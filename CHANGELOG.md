@@ -4,6 +4,22 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.19 (2026-11-28)
+
+### Highlights
+
+- **Stacked Pointed-Ear Dogs Pals SVG Icon (`web/{index.html,app.js}`, `internal/collie/v0311_peer_modal_test.go`, `docs/demo/`)**:
+  - Replaced all 5 Pals icon slots (`#nav-peers`, `#rail-peers`, and `INT_ICONS.peers` covering the desktop sidebar, narrow rail, mobile sidebar, Automation Integrations card, modal header, and empty state) with a crisp 24×24 thin-stroke stacked pointed-ear dogs silhouette SVG (with solid `currentColor` eye dot) tuned for 16px–20px legibility, and updated SVG regression tests to lock the new icon.
+- **Improved Default `ROUTER.md` Rich-Text Block Guidance (`internal/collie/{cli.go,rich_visuals_test.go}`)**:
+  - Refined the default `ROUTER.md` template (and its synced `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` mirrors) with concise per-line syntax hints for fenced `metrics` KPI strips, `steps` timelines, 5-tier callouts (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`), collapsible `<details>` blocks, Markdown tables, `mermaid`/`svg`/`html-card` (`--collie-*`), KaTeX math, code blocks, and `--file` inline image galleries / video cards / file cards, replacing discouraging phrasing with natural scenario-to-format guidance (+310 bytes net).
+
+### Client / API Changes
+
+- None (Web UI icon refresh, default `ROUTER.md` prompt guidance refinement, and synced static demo only; no HTTP API, SSE event, JSON schema, or agent `kind` changes).
+- **Breaking changes**: None.
+
+---
+
 ## v0.3.18 (2026-11-28)
 
 ### Highlights

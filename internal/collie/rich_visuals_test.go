@@ -1114,25 +1114,33 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 		t.Fatalf("ROUTER.md missing expected section boundaries:\n%s", routerStr)
 	}
 	talkingSection := routerStr[start:end]
+	normalizedTalking := strings.Join(strings.Fields(talkingSection), " ")
 	for _, want := range []string{
-		"Markdown tables",
-		"KPI strips (`metrics`)",
-		"step timelines (`steps`)",
-		"callouts (`> [!NOTE]`/`[!TIP]`/`[!IMPORTANT]`/`[!WARNING]`/`[!CAUTION]`)",
-		"collapsible `<details>` blocks",
-		"Mermaid diagrams (`mermaid`)",
-		"inline SVG (`svg`)",
-		"lightweight HTML blocks (`html-card`",
-		"`--collie-*` CSS variables",
+		"fenced `metrics`, each line `Label | Value | +Delta` or `Label | Value`",
+		"fenced `steps`, each line `[x]`/`[~]`/`[!]`/`[ ] Title | Note` for done/active/error/todo",
+		"`<details><summary>…</summary>…</details>`",
+		"callouts (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`)",
+		"Markdown tables for multi-dimensional comparisons",
+		"fenced `mermaid`, `svg`, `html-card` (auto-themed with `--collie-*` CSS variables)",
 		"KaTeX math",
-		"fenced code blocks",
-		"`--file` images render inline as a gallery",
-		"plain text",
-		"heavy visualizations or long HTML",
+		"code blocks",
+		"`--file` renders inline image galleries, video cards, and file cards",
+		"Keep routine short replies plain text",
+		"delegate heavy visualizations or long HTML to a worker via `--file`",
 	} {
-		if !strings.Contains(talkingSection, want) {
+		if !strings.Contains(normalizedTalking, want) {
 			t.Fatalf("ROUTER.md Talking to the human section missing %q:\n%s", want, talkingSection)
 		}
+	}
+	if strings.Contains(talkingSection, "Use them only when") {
+		t.Fatalf("ROUTER.md should use intuitive scenario guidance instead of discouraging 'Use them only when':\n%s", talkingSection)
+	}
+	richStart := strings.Index(talkingSection, "- Chat natively renders rich blocks")
+	if richStart < 0 {
+		t.Fatalf("ROUTER.md Talking to the human section missing rich blocks bullet:\n%s", talkingSection)
+	}
+	if richLen := len(strings.TrimSpace(talkingSection[richStart:])); richLen > 1100 {
+		t.Fatalf("ROUTER.md rich blocks guidance too verbose (%d bytes > 1100):\n%s", richLen, talkingSection[richStart:])
 	}
 	for _, mirror := range []string{"AGENTS.md", "GEMINI.md", "CLAUDE.md"} {
 		b, err := os.ReadFile(filepath.Join(sp.routerDir(), mirror))

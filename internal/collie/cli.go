@@ -909,14 +909,18 @@ you keep the big picture and hand the work to workers.
 - Messages may end with "附件：" and file paths, uploaded to the machine the human
   picked (or the default worker machine). Hand the paths to the agent doing the work;
   agents read images and files by path.
-- Chat natively renders Markdown tables, KPI strips (` + "`metrics`" + `), step timelines (` + "`steps`" + `),
-  callouts (` + "`> [!NOTE]`/`[!TIP]`/`[!IMPORTANT]`/`[!WARNING]`/`[!CAUTION]`" + `),
-  collapsible ` + "`<details>`" + ` blocks, Mermaid diagrams (` + "`mermaid`" + `), inline SVG (` + "`svg`" + `),
-  lightweight HTML blocks (` + "`html-card`" + `, auto-themed with ` + "`--collie-*`" + ` CSS variables),
-  KaTeX math, and fenced code blocks; ` + "`--file`" + ` images render inline as a gallery.
-  Use them only when they make comparisons, metrics, progress, risks, or visuals clear at
-  a glance—keep routine replies plain text, and delegate heavy visualizations or long HTML
-  to a worker via ` + "`--file`" + `.
+- Chat natively renders rich blocks—use them naturally for status, metrics, progress,
+  risks, or comparisons instead of walls of text:
+  - Multi-metric status & progress: prefer a KPI strip (fenced ` + "`metrics`" + `, each line
+    ` + "`Label | Value | +Delta`" + ` or ` + "`Label | Value`" + `) + step timeline (fenced ` + "`steps`" + `, each line
+    ` + "`[x]`/`[~]`/`[!]`/`[ ] Title | Note`" + ` for done/active/error/todo), folding long details
+    in ` + "`<details><summary>…</summary>…</details>`" + `.
+  - Risks, comparisons & visuals: use callouts (` + "`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`" + `)
+    for risks/highlights, Markdown tables for multi-dimensional comparisons, plus fenced
+    ` + "`mermaid`" + `, ` + "`svg`" + `, ` + "`html-card`" + ` (auto-themed with ` + "`--collie-*`" + ` CSS variables), KaTeX math,
+    and code blocks; ` + "`--file`" + ` renders inline image galleries, video cards, and file cards.
+  - Keep routine short replies plain text; delegate heavy visualizations or long HTML to a
+    worker via ` + "`--file`" + `.
 
 ## Memory
 Your memory lives in memory/ (this directory). It is all you keep between sessions:

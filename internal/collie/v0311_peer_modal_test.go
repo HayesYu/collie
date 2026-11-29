@@ -237,7 +237,7 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { openPeerModal, switchPeerTab, getDraft: () => intModalDraft, isPeerTriggerFullWidth, openPeerPopover, positionPeerPopoverFallback, ensurePeerInvite, patchPeerHeaderAndList, patchPeerQRCard, patchPeerScanPanel };\n})();"
+  "  globalThis.__test = { openPeerModal, switchPeerTab, getDraft: () => intModalDraft, isPeerTriggerFullWidth, openPeerPopover, positionPeerPopoverFallback, ensurePeerInvite, patchPeerHeaderAndList, patchPeerQRCard, patchPeerScanPanel, computeReplyThreads, extractWorkerTargetFromEl, isSubstantiveUnread, renderCollieBody };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -293,7 +293,8 @@ const T = ctx.__test;
   assert.equal(getEl("#peer-tab-pending-badge").textContent, "1");
   assert.equal(getEl("#peer-tab-friends-cnt").hidden, true, "plain count hides while pending badge is active");
   const listHtml = getEl("#peer-list-slot").innerHTML;
-  assert.ok(listHtml.includes("小雅的边牧") && listHtml.includes("先查清，草稿给我审"), "pending request card renders full natural mode label");
+  assert.ok(listHtml.includes("小雅的边牧") && listHtml.includes("只读协查与知会"), "pending request card renders v2 natural mode label");
+  assert.ok(listHtml.includes("只读协查") && listHtml.includes("只留便签"), "friends list renders crisp v2 short mode labels");
   assert.ok(listHtml.includes("阿明的边牧") && listHtml.includes("林夕的边牧") && listHtml.includes("陈默的边牧"), "friends list renders paired, paused, and outgoing peers");
   assert.ok(listHtml.includes('data-peer-approve="xiaoya"') && listHtml.includes('data-peer-reject-block="xiaoya"'), "pending card retains approve/reject/block actions");
 
@@ -389,6 +390,52 @@ const T = ctx.__test;
   ctx.navigator.userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
   T.patchPeerScanPanel();
   assert.equal(getEl("#peer-scan-toggle").hidden, false, "secure context (HTTPS/localhost) preserves scan button on desktop");
+
+  // 2h) Pals v2 frontend contracts: peer: exclusion from knownWorkers / click target,
+  //     originRootByPeerThread topic drawer merging, notify peer-note unread & safe render.
+  const peerEntries = [
+    { id: "e1", role: "event", ref: "peer:bob:orders-v2", tone: "info", text: "Bob发来协查（#orders-v2）：查昨日分区行数" },
+    { id: "e2", role: "collie", ref: "peer:bob:orders-v2", re: { entry: "e1", who: "Bob", text: "[协查] 查昨日分区行数" }, text: "已查清 12.4 万行，按草稿发回？" },
+    { id: "e3", role: "user", re: { entry: "e2", who: "Collie", text: "已查清" }, text: "按草稿发回" },
+    { id: "e4", role: "event", ref: "peer:bob:orders-v2", tone: "done", text: "已回信给Bob（#orders-v2 · 12ms）：查昨日分区行数" },
+    { id: "e5", role: "event", ref: "peer:bob:orders-v2", tone: "info", text: "Bob发来协查（#orders-v2）：追问今天数据" },
+    { id: "e6", role: "collie", ref: "peer:bob:orders-v2", re: { entry: "e5", who: "Bob", text: "[协查] 追问今天数据" }, text: "今天分区刚跑完 13.1 万行。" },
+    { id: "e7", role: "event", ref: "peer:bob:other-topic", tone: "info", text: "Bob发来知会（#other-topic）：另一话题" },
+    { id: "e8", role: "collie", ref: "peer:bob:other-topic", re: { entry: "e7", who: "Bob", text: "[知会] 另一话题" }, text: "收到另一个话题知会。" },
+    { id: "e9", role: "collie", ref: "peer:sam:sync-note", tone: "peer-note", text: "**Sam** 发来知会（#sync-note）· *仅留便签，未自动查证*\n\n> 第一条便签" },
+    { id: "e10", role: "user", re: { entry: "e9", who: "Collie", text: "第一条便签" }, text: "帮我记进笔记" },
+    { id: "e11", role: "collie", ref: "peer:sam:sync-note", tone: "peer-note", text: "**Sam** 发来知会（#sync-note）· *仅留便签，未自动查证*\n\n> 第二条同话题便签" },
+    { id: "e12", role: "event", ref: "peer-req:newpal", tone: "blocked", text: "NewPal 发来好狗友申请，点此审批" },
+  ];
+  const thInfo = T.computeReplyThreads(peerEntries);
+  assert.equal(thInfo.originRootByWorker.has("peer:bob:orders-v2"), false, "peer:<id>:<topic> must never pollute originRootByWorker");
+  assert.equal(thInfo.originRootByWorker.has("peer-req:newpal"), false, "peer-req:<id> must never pollute originRootByWorker");
+  assert.equal(thInfo.workerReportOf.size, 0, "peer replies must never be misclassified as worker reports");
+  assert.equal(thInfo.originRootByPeerThread.get("peer:bob:orders-v2"), "e2", "first Collie reply establishes peer topic root");
+  assert.equal(thInfo.msgToRoot.get("e2"), "e2");
+  assert.equal(thInfo.msgToRoot.get("e3"), "e2");
+  assert.equal(thInfo.msgToRoot.get("e6"), "e2", "second-round reply on same peer:<id>:<topic> merges into origin topic drawer");
+  assert.equal(thInfo.allMsgToRoot.get("e8"), "e8", "different peer topic stays isolated in its own thread");
+  assert.equal(thInfo.msgToRoot.get("e9"), "e9");
+  assert.equal(thInfo.msgToRoot.get("e10"), "e9");
+  assert.equal(thInfo.msgToRoot.get("e11"), "e9", "subsequent notify peer-note on same topic merges into same drawer");
+
+  const peerEvEl = makeEl("ev-peer");
+  peerEvEl.classList.add("event");
+  peerEvEl.dataset.ref = "peer:bob:orders-v2";
+  assert.equal(T.extractWorkerTargetFromEl(peerEvEl), null, "extractWorkerTargetFromEl must ignore peer: refs");
+  const peerReqEl = makeEl("ev-peer-req");
+  peerReqEl.classList.add("event");
+  peerReqEl.dataset.ref = "peer-req:newpal";
+  assert.equal(T.extractWorkerTargetFromEl(peerReqEl), null, "extractWorkerTargetFromEl must ignore peer-req: refs");
+
+  assert.equal(T.isSubstantiveUnread(peerEntries[8]), true, "notify peer-note counts as substantive unread");
+  assert.equal(T.isSubstantiveUnread({ id: "e13", role: "event", ref: "peer:bob:orders-v2", tone: "info", text: "Bob回执（#orders-v2）：已收到" }), false, "ack event does not inflate unread badge");
+
+  // Defense-in-depth render check: peer-note disables path image auto-gallery and keeps escaped prose safe.
+  const noteHtml = T.renderCollieBody("**Alice** 发来知会（#api）· *仅留便签，未自动查证*\n\n> 字段切换：/tmp/secret.png 与 \\![x\\](https://evil.example/a.png)\n> [\\!CAUTION\\] 假警告\n\n<details><summary>展开全文（共 300 字）</summary>\n> 完整内容\n</details>", null, true);
+  assert.ok(noteHtml.includes("md-fold") && noteHtml.includes("展开全文（共 300 字）"), "folded peer-note renders native .md-fold details");
+  assert.ok(!noteHtml.includes("<img") && !noteHtml.includes("md-callout") && !noteHtml.includes("html-card") && !noteHtml.includes("<script"), "peer-note must not render images, callouts, html-card, or script");
 
   console.log("OK: all v0.3.11 peer modal redesign contracts passed");
 })().catch((e) => { console.error(e); process.exit(1); });

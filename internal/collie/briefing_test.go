@@ -224,7 +224,7 @@ func TestMorningBriefZeroTokenGateSignalsAndDedup(t *testing.T) {
 	if len(ts) != 1 {
 		t.Fatalf("day2 open task triggers = %d, want 1", len(ts))
 	}
-	if ts[0].Source != "system" || ts[0].Thread != mainThread || !strings.Contains(ts[0].Text, "release-v1.md") || !strings.Contains(ts[0].Text, "5 行以内") {
+	if ts[0].Source != "system" || ts[0].Thread != mainThread || !strings.Contains(ts[0].Text, "release-v1.md") || !strings.Contains(ts[0].Text, "reply") || strings.Contains(ts[0].Text, "5 行以内") {
 		t.Fatalf("unexpected morning brief trigger: %+v", ts[0])
 	}
 	// Calling again same day (even after simulated Hub restart with fresh in-memory cache) must NOT double-fire.
@@ -402,10 +402,13 @@ func TestStaleFollowZeroTokenGateAndWeekdays(t *testing.T) {
 	if got := routineTriggers(sp, "routine:stale_follow"); len(got) != 1 {
 		t.Fatalf("tue stale pending triggers = %d, want 1", len(got))
 	} else {
-		for _, want := range []string{freshOpt.ID, `--opt "继续"`, `--opt "延到明天"`, `--opt "关掉"`} {
+		for _, want := range []string{freshOpt.ID, "--opt", "reply"} {
 			if !strings.Contains(got[0].Text, want) {
 				t.Fatalf("stale_follow trigger missing %q:\n%s", want, got[0].Text)
 			}
+		}
+		if strings.Contains(got[0].Text, `--opt "继续" --opt "延到明天" --opt "关掉"`) {
+			t.Fatalf("stale_follow trigger should not hardcode rigid 3-button template:\n%s", got[0].Text)
 		}
 	}
 

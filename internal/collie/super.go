@@ -325,7 +325,14 @@ func (sp *Super) ReplyFiles(thread, text, reID string, options []string, check b
 			}
 		}
 	}
-	e := sp.addEntryReplyLocked("collie", thread, text, "", "", re, opts, check, fs...)
+	peerRef, suppressMention := sp.peerReplyMetaLocked(reID, re)
+	e := sp.addEntryReplyLocked("collie", thread, text, peerRef, "", re, opts, check, fs...)
+	if suppressMention {
+		e.suppressFeishuMention = true
+		if len(sp.notifyBuf) > 0 && sp.notifyBuf[len(sp.notifyBuf)-1].entryID == e.ID {
+			sp.notifyBuf[len(sp.notifyBuf)-1].suppressMention = true
+		}
+	}
 	instant := sp.feishu != nil && sp.feishu.ShouldInstantSync(e, reFromFeishu)
 	if instant && len(sp.notifyBuf) > 0 && sp.notifyBuf[len(sp.notifyBuf)-1].entryID == e.ID {
 		sp.notifyBuf[len(sp.notifyBuf)-1].instantSent = true
@@ -434,6 +441,17 @@ func (sp *Super) IngestIntegration(source, thread, from, text, key, target, ref,
 // waking Router (status="done") and posts a concise summary to the user stream
 // and configured notification channels.
 func (sp *Super) IngestNotify(source, thread, from, text, key, ref, summary, tone string) *Trigger {
+	return sp.ingestNotify(source, thread, from, text, key, ref, summary, tone, true)
+}
+
+// IngestSilentNotify records a lightweight event in the inbox and user stream
+// without waking Router and without pushing to Feishu/webhook outboxes (e.g.
+// peer ack receipts).
+func (sp *Super) IngestSilentNotify(source, thread, from, text, key, ref, summary, tone string) *Trigger {
+	return sp.ingestNotify(source, thread, from, text, key, ref, summary, tone, false)
+}
+
+func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, tone string, pushOutbox bool) *Trigger {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	if key != "" {
@@ -464,7 +482,7 @@ func (sp *Super) IngestNotify(source, thread, from, text, key, ref, summary, ton
 	}
 	e := sp.addEntryLocked("event", mainThread, sum, ref, tone)
 	t.Entry = e.ID
-	if tone == "info" {
+	if pushOutbox && tone == "info" {
 		// addEntryLocked only auto-queues error/blocked events; notify-only
 		// summaries should still reach Feishu/webhook outbox when away.
 		sp.queueNotifyLocked("event", sum, tone, nil, false)
@@ -474,6 +492,93 @@ func (sp *Super) IngestNotify(source, thread, from, text, key, ref, summary, ton
 	}
 	sp.changed()
 	return t
+}
+
+// IngestPeerNote records a sanitized, visible notify-mode pal message directly
+// in the main conversation without waking Router (0 tokens), queuing only a
+// quiet plain-text summary for away Feishu/webhook batches (no <at> mention).
+func (sp *Super) IngestPeerNote(source, thread, from, triggerText, key, ref, noteMarkdown, notifySummary string) *Trigger {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if key != "" {
+		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
+			if sp.st.Triggers[i].Key == key {
+				return nil
+			}
+		}
+	}
+	if thread == "" {
+		thread = mainThread
+	}
+	now := time.Now()
+	t := &Trigger{
+		ID: sp.st.nextID("t"), Source: source, Thread: thread, From: from, Text: triggerText,
+		At: now, Action: "notify", Status: "done", Key: key, Ref: ref,
+	}
+	sp.st.Triggers = append(sp.st.Triggers, t)
+	th := sp.threadLocked(thread)
+	th.LastAt = now
+	th.Triggers = append(th.Triggers, t.ID)
+
+	e := &Entry{
+		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
+		Text: noteMarkdown, At: now, Ref: ref, Tone: "peer-note",
+	}
+	sp.st.Entries = append(sp.st.Entries, e)
+	t.Entry = e.ID
+
+	sum := strings.TrimSpace(notifySummary)
+	if sum == "" {
+		sum = clip(oneLine(stripPeerNoteMarkup(noteMarkdown)), 220)
+	}
+	sp.queueNotifyLocked("event", sum, "info", nil, false)
+	if n := len(sp.notifyBuf); n > 0 {
+		sp.notifyBuf[n-1].entryID = e.ID
+	}
+	sp.changed()
+	return t
+}
+
+func (sp *Super) peerReplyMetaLocked(reID string, re *Quote) (peerRef string, suppressMention bool) {
+	if tid := strings.TrimPrefix(strings.TrimSpace(reID), "#"); tid != "" {
+		if trig := sp.findTriggerLocked(tid); trig != nil && strings.HasPrefix(trig.Source, "peer:") {
+			if strings.HasPrefix(trig.Thread, "peer:") {
+				peerRef = trig.Thread
+			}
+			if peerTriggerKind(trig) == "fyi" {
+				suppressMention = true
+			}
+			return peerRef, suppressMention
+		}
+	}
+	if re != nil && re.Entry != "" {
+		if refEntry := sp.findEntryLocked(re.Entry); refEntry != nil && strings.HasPrefix(refEntry.Ref, "peer:") {
+			peerRef = refEntry.Ref
+			for i := len(sp.st.Triggers) - 1; i >= 0; i-- {
+				trig := sp.st.Triggers[i]
+				if trig.Entry == refEntry.ID && strings.HasPrefix(trig.Source, "peer:") {
+					if peerTriggerKind(trig) == "fyi" {
+						suppressMention = true
+					}
+					return peerRef, suppressMention
+				}
+			}
+			if refEntry.Role == "event" && strings.Contains(refEntry.Text, "发来知会（#") {
+				suppressMention = true
+			}
+		}
+	}
+	return peerRef, suppressMention
+}
+
+func (sp *Super) isPeerFYIEntry(entryID string) bool {
+	if sp == nil || strings.TrimSpace(entryID) == "" {
+		return false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	_, suppress := sp.peerReplyMetaLocked("", &Quote{Entry: entryID})
+	return suppress
 }
 
 func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref string) *Trigger {
@@ -960,20 +1065,89 @@ func replace(list []string, from, to string) []string {
 	return out
 }
 
-// deliver submits all pending triggers for one session as a single prompt.
-func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
-	sort.Slice(list, func(i, j int) bool { return list[i].At.Before(list[j].At) })
-	if len(list) > 20 {
-		list = list[:20]
+func (sp *Super) cliBin() string {
+	if sp != nil && strings.TrimSpace(sp.bin) != "" {
+		return sp.bin
+	}
+	return "collie"
+}
+
+func (sp *Super) isLocalMachine(machine string) bool {
+	m := strings.TrimSpace(machine)
+	if m == "" || m == "hub" {
+		return true
+	}
+	if sp != nil && sp.s != nil && sp.s.herdr != nil {
+		if mc, err := sp.s.herdr.machine(m); err == nil {
+			return mc.Local
+		}
+	}
+	return false
+}
+
+func (sp *Super) binForTarget(target string) string {
+	if sp == nil || target == "" || target == routerName {
+		return sp.cliBin()
 	}
 	sp.mu.Lock()
-	fresh := target == routerName && sp.routerFresh
-	words := sp.st.Settings.ReplyChars
+	var machine string
+	if sp.st != nil {
+		if w := sp.st.Workers[target]; w != nil {
+			machine = w.Machine
+		}
+	}
 	sp.mu.Unlock()
+	if machine != "" && sp.s != nil && sp.s.herdr != nil {
+		if m, err := sp.s.herdr.machine(machine); err == nil && !m.Local {
+			return orStr(strings.TrimSpace(m.Bin), "collie")
+		}
+	}
+	return sp.cliBin()
+}
 
+const (
+	defaultDeliverSpillRunes     = 700
+	workerBriefDeliverSpillRunes = 6000
+)
+
+func formatTriggerBody(target string, t *Trigger, bin string) string {
+	bin = orStr(strings.TrimSpace(bin), "collie")
+	text := strings.TrimSpace(t.Text)
+	limit := defaultDeliverSpillRunes
+	isWorkerSystem := target != routerName && t.Source == "system"
+	if isWorkerSystem {
+		limit = workerBriefDeliverSpillRunes
+	}
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	spillNote := fmt.Sprintf(" … [spilled; run `%s show %s`]", bin, t.ID)
+	// For oversized worker initial briefs (>6000 runes), spill only the task body and
+	// preserve the trailing "How this works:" protocol so the worker never loses its
+	// report/BLOCKED instructions.
+	if isWorkerSystem {
+		if idx := strings.Index(text, "\n\nHow this works:\n"); idx > 0 {
+			head := []rune(text[:idx])
+			foot := text[idx:]
+			headLimit := limit - len([]rune(foot))
+			if headLimit < 400 {
+				headLimit = 400
+			}
+			if len(head) > headLimit {
+				return string(head[:headLimit]) + spillNote + foot
+			}
+			return text
+		}
+	}
+	return string(runes[:limit]) + spillNote
+}
+
+func formatDeliverPrompt(target string, fresh bool, sessionPreamble string, words int, bin string, list []*Trigger) string {
+	bin = orStr(strings.TrimSpace(bin), "collie")
 	var b strings.Builder
 	if fresh {
-		b.WriteString(sp.sessionStart())
+		b.WriteString(sessionPreamble)
 		b.WriteString("\n")
 	}
 	if len(list) == 1 {
@@ -990,18 +1164,35 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 			b.WriteString(" · candidate (act only if a rule or memory says so; otherwise stay silent)")
 		}
 		fmt.Fprintf(&b, " · %s\n", t.At.Format("15:04"))
-		text := strings.TrimSpace(t.Text)
-		if len([]rune(text)) > 700 { // Inline & Spill
-			text = string([]rune(text)[:700]) + fmt.Sprintf(" … [spilled; run `collie show %s`]", t.ID)
-		}
+		text := formatTriggerBody(target, t, bin)
 		b.WriteString(indent(text, "  "))
 		b.WriteString("\n")
 	}
 	if target == routerName {
-		fmt.Fprintf(&b, "\nReply with `collie reply`, usually ≤%d characters.", words)
+		fmt.Fprintf(&b, "\nUse `%s reply` only when the human needs a response (usually ≤%d chars for plain updates).", bin, words)
 	}
+	return b.String()
+}
 
-	err := sp.s.herdr.Prompt(ctx, target, b.String())
+// deliver submits all pending triggers for one session as a single prompt.
+func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
+	sort.Slice(list, func(i, j int) bool { return list[i].At.Before(list[j].At) })
+	if len(list) > 20 {
+		list = list[:20]
+	}
+	sp.mu.Lock()
+	fresh := target == routerName && sp.routerFresh
+	words := sp.st.Settings.ReplyChars
+	sp.mu.Unlock()
+
+	preamble := ""
+	if fresh {
+		preamble = sp.sessionStart()
+	}
+	bin := sp.binForTarget(target)
+	prompt := formatDeliverPrompt(target, fresh, preamble, words, bin, list)
+
+	err := sp.s.herdr.Prompt(ctx, target, prompt)
 	var he *HerdrError
 	if err != nil && errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
 		return
@@ -1132,7 +1323,7 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool) {
 	defer sp.mu.Unlock()
 	if blocked {
 		sp.ingestLocked("worker", w.Thread, w.Name,
-			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `collie answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, sp.choicesText(ctx, w.PaneID), w.Name), "", "", w.Name)
+			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `%s answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, sp.choicesText(ctx, w.PaneID), sp.cliBin(), w.Name), "", "", w.Name)
 		sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
 		return
 	}
@@ -1357,12 +1548,39 @@ func (sp *Super) writeRouterFiles() error {
 		return err
 	}
 	sp.mu.Lock()
-	words := sp.st.Settings.ReplyChars
-	wkind := sp.st.Settings.WorkerKind
-	wcwd := sp.s.tilde(sp.st.Settings.WorkerCwd)
+	st := sp.st.Settings
 	sp.mu.Unlock()
+	words := st.ReplyChars
+	wkind := st.WorkerKind
+	wcwd := sp.s.tilde(st.WorkerCwd)
+	bin := sp.cliBin()
+	permsMode := "bypass"
+	if st.AskPermissions {
+		permsMode = "ask-before-tool"
+	}
+	defaultsParts := []string{"kind " + wkind, "cwd " + wcwd}
+	if m := strings.TrimSpace(st.WorkerMachine); m != "" {
+		defaultsParts = append(defaultsParts, "machine "+m)
+	}
+	if m := strings.TrimSpace(st.WorkerModel); m != "" {
+		defaultsParts = append(defaultsParts, "model "+m)
+	}
+	if e := strings.TrimSpace(st.WorkerEffort); e != "" {
+		defaultsParts = append(defaultsParts, "effort "+e)
+	}
+	defaultsParts = append(defaultsParts, "permissions "+permsMode)
+	wdefaults := strings.Join(defaultsParts, ", ")
 	layout := "   " + strings.ReplaceAll(memoryLayout, "\n", "\n   ")
-	doc := strings.NewReplacer("{{LAYOUT}}", layout, "{{BIN}}", sp.bin, "{{WORDS}}", fmt.Sprint(words), "{{WKIND}}", wkind, "{{WCWD}}", wcwd, "{{BUDGET}}", fmt.Sprint(upFrontBudget>>10)).Replace(routerDoc)
+	doc := strings.NewReplacer(
+		"{{LAYOUT}}", layout,
+		"{{BIN}}", bin,
+		"{{WORDS}}", fmt.Sprint(words),
+		"{{WKIND}}", wkind,
+		"{{WCWD}}", wcwd,
+		"{{WDEFAULTS}}", wdefaults,
+		"{{PERMS}}", permsMode,
+		"{{BUDGET}}", fmt.Sprint(upFrontBudget>>10),
+	).Replace(routerDoc)
 	for _, name := range []string{"ROUTER.md", "CLAUDE.md", "AGENTS.md", "GEMINI.md"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o600); err != nil {
 			return err
@@ -1774,7 +1992,7 @@ func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent, router
 			m.flag = true
 			sp.lastScreen[w.Name] = m
 			sp.Ingest("system", w.Thread, "watchdog",
-				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `collie show %s`; send guidance, stop it, or tell the human.", w.Name, int(stall.Minutes()), w.Name), "", "", w.Name)
+				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `%s show %s`; send guidance, stop it, or tell the human.", w.Name, int(stall.Minutes()), sp.cliBin(), w.Name), "", "", w.Name)
 		}
 	}
 	sp.watchRouter(ctx, live, stall)
@@ -1896,12 +2114,13 @@ func (sp *Super) queueNotifyLocked(role, text, tone string, re *Quote, check boo
 // A notice is one thing to tell you: what Collie said (and what about), or
 // what needs you.
 type notice struct {
-	tone, text  string
-	re          *Quote
-	options     []string
-	check       bool
-	entryID     string
-	instantSent bool
+	tone, text      string
+	re              *Quote
+	options         []string
+	check           bool
+	entryID         string
+	instantSent     bool
+	suppressMention bool
 }
 
 func (n notice) needsYou() bool {
@@ -2204,7 +2423,7 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		}
 		if e.Role == "event" {
 			who, worker, text := "事件", "", strings.TrimSpace(e.Text)
-			if e.Ref != "" && !strings.HasPrefix(e.Ref, "h:") {
+			if e.Ref != "" && !strings.HasPrefix(e.Ref, "h:") && !strings.HasPrefix(e.Ref, "peer:") && !strings.HasPrefix(e.Ref, "peer-req:") {
 				who = e.Ref
 				if e.Ref != routerName {
 					worker = e.Ref
@@ -2248,6 +2467,11 @@ func (sp *Super) quoteLocked(id string) *Quote {
 			body := strings.TrimSpace(t.Text)
 			if idx := strings.Index(body, "\n反馈内容：\n"); idx >= 0 {
 				body = strings.TrimSpace(body[idx+len("\n反馈内容：\n"):])
+			}
+			for _, cut := range []string{"\n\n[群聊最近上下文]", "\n\n[受控回群"} {
+				if idx := strings.Index(body, cut); idx >= 0 {
+					body = strings.TrimSpace(body[:idx])
+				}
 			}
 			return &Quote{Who: who, Text: clip(oneLine(body), 300)}
 		}
@@ -3141,7 +3365,11 @@ func (sp *Super) Show(id string) (string, bool) {
 		if w.Note != "" {
 			fmt.Fprintf(&b, "\nnote: %s\n", w.Note)
 		}
-		fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source recent-unwrapped --lines 80\n", w.Name)
+		if sp.isLocalMachine(w.Machine) {
+			fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source recent-unwrapped --lines 80\n", w.Name)
+		} else {
+			fmt.Fprintf(&b, "\nmachine: %s (remote worker; local `herdr agent read` only works on hub workers)\n", w.Machine)
+		}
 		return b.String(), true
 	}
 	return "", false
@@ -3151,17 +3379,19 @@ func (sp *Super) List() string {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	var b strings.Builder
-	b.WriteString("machines (pass the name to `collie spawn -machine`):\n")
-	for _, m := range sp.s.herdr.Machines() {
-		state := "online"
-		if !m.Local && !m.Online {
-			state = "offline"
+	fmt.Fprintf(&b, "machines (pass the name to `%s spawn --machine`):\n", sp.cliBin())
+	if sp.s != nil && sp.s.herdr != nil {
+		for _, m := range sp.s.herdr.Machines() {
+			state := "online"
+			if !m.Local && !m.Online {
+				state = "offline"
+			}
+			id := m.ID
+			if m.Local {
+				id = "hub"
+			}
+			fmt.Fprintf(&b, "  %-14s %-8s %s  home=%s\n", id, state, m.Name, m.Home)
 		}
-		id := m.ID
-		if m.Local {
-			id = "hub"
-		}
-		fmt.Fprintf(&b, "  %-14s %-8s %s  home=%s\n", id, state, m.Name, m.Home)
 	}
 	b.WriteString("workers:\n")
 	names := make([]string, 0, len(sp.st.Workers))
@@ -3374,7 +3604,7 @@ func routerScreenError(screen string) string {
 	// Only look at what the agent printed after our prompt, never at the event text itself.
 	start := 0
 	for i, l := range lines {
-		if strings.Contains(l, "collie reply") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) {
+		if strings.Contains(l, "collie reply") || strings.Contains(l, " reply`") || strings.Contains(l, "only when the human needs a response") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) {
 			start = i + 1
 		}
 	}

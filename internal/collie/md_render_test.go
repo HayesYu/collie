@@ -321,7 +321,12 @@ const stripTags = (h) => h.replace(/<[^>]+>/g, "");
   ].join("\n"));
   assert.ok(longCodeTbl.includes('class="md-table"'), "long code table renders md-table wrapper");
   assert.ok(longCodeTbl.includes("<code>cluster-east / root.serverless_ml_pretrain_pipeline_v2</code>"), "middle-column inline code preserved");
-  assert.ok(longCodeTbl.includes('class="code-link">~/code/shop-api/internal/orders/very_long_report_filename.md</code>'), "table clickable path code preserved");
+  assert.ok(
+    longCodeTbl.includes('data-path="~/code/shop-api/internal/orders/very_long_report_filename.md"')
+      && longCodeTbl.includes('title="~/code/shop-api/internal/orders/very_long_report_filename.md"')
+      && longCodeTbl.includes('<code class="code-link is-compact-path"><span class="fpath-name">very_long_report_filename.md</span></code>'),
+    "table clickable long path renders compact short filename while preserving full data-path and title"
+  );
   assert.ok(longCodeTbl.includes('class="code-link">https://metrics.example.com/pipelines/very/long/run-20261125-0001</code>'), "table clickable URL code preserved");
 
   // XSS safety inside math (trust: false disables \href; HTML tags escaped)

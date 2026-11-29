@@ -146,6 +146,8 @@ type piRPCBridge struct {
 	rpcErr   io.ReadCloser
 	writeMu  sync.Mutex
 	outMu    sync.Mutex
+	dialogMu sync.Mutex
+	reportMu sync.Mutex
 	nextID   atomic.Int64
 	herdrSeq atomic.Int64
 
@@ -715,6 +717,7 @@ func (b *piRPCBridge) handleEvent(evType string, raw []byte) {
 		if ev.ToolCallID != "" {
 			b.toolNames[ev.ToolCallID] = title
 		}
+		canReportWorking := b.working && b.activeDialog == nil
 		b.stateMu.Unlock()
 		if hadStream {
 			b.printRaw("\n")
@@ -727,7 +730,9 @@ func (b *piRPCBridge) handleEvent(evType string, raw []byte) {
 			Input:  input,
 		})
 		b.printf("\x1b[2m● %s\x1b[0m\n", title)
-		b.reportAgent("working", title)
+		if canReportWorking {
+			b.reportAgent("working", title)
+		}
 
 	case "tool_execution_end":
 		var ev struct {
@@ -913,9 +918,17 @@ func (b *piRPCBridge) handleExtUIRequest(raw []byte) {
 }
 
 func (b *piRPCBridge) handleExtDialog(id, method, title, message string, options []string) {
-	for len(b.permReply) > 0 {
-		<-b.permReply
+	// Serialize interactive extension dialogs so concurrent requests queue
+	// cleanly instead of overwriting activeDialog or racing on permReply.
+	b.dialogMu.Lock()
+	defer b.dialogMu.Unlock()
+	select {
+	case <-b.done:
+		return
+	default:
 	}
+
+	drainBridgeReplies(b.permReply)
 
 	b.stateMu.Lock()
 	hadStream := b.streamedText
@@ -958,15 +971,24 @@ func (b *piRPCBridge) handleExtDialog(id, method, title, message string, options
 
 	b.stateMu.Lock()
 	b.activeDialog = nil
+	stillWorking := b.working
 	b.stateMu.Unlock()
 
 	if seq := eraseBridgeMenuSeq(b.tty, menuLines); seq != "" {
 		b.printRaw(seq)
 	}
 
+	reportResume := func(msg string) {
+		if stillWorking {
+			b.reportAgent("working", msg)
+		} else {
+			b.reportAgent("idle", "")
+		}
+	}
+
 	if choice == "esc" {
 		b.printf("\x1b[33m[✗ 已取消: %s]\x1b[0m\n", title)
-		b.reportAgent("working", "Cancelled")
+		reportResume("Cancelled")
 		_ = b.sendJSON(map[string]any{
 			"type":      "extension_ui_response",
 			"id":        id,
@@ -990,7 +1012,7 @@ func (b *piRPCBridge) handleExtDialog(id, method, title, message string, options
 			label = "Yes"
 		}
 		b.printf("\x1b[32m[✓ 已选择: %s · %s]\x1b[0m\n", label, title)
-		b.reportAgent("working", "Continuing…")
+		reportResume("Continuing…")
 		_ = b.sendJSON(map[string]any{
 			"type":      "extension_ui_response",
 			"id":        id,
@@ -1004,7 +1026,7 @@ func (b *piRPCBridge) handleExtDialog(id, method, title, message string, options
 		picked = options[idx-1]
 	}
 	b.printf("\x1b[32m[✓ 已选择: %s · %s]\x1b[0m\n", picked, title)
-	b.reportAgent("working", "Continuing…")
+	reportResume("Continuing…")
 	_ = b.sendJSON(map[string]any{
 		"type":  "extension_ui_response",
 		"id":    id,
@@ -1230,7 +1252,16 @@ func (b *piRPCBridge) reportAgent(state, msg string) {
 	if sid != "" {
 		argv = b.resumeArgv()
 	}
-	reportBridgeAgent(b.herdrSock, b.paneID, piBridgeSource, "pi", state, msg, sid, lp, argv, &b.herdrSeq)
+	var allow func() bool
+	if state == "working" {
+		allow = func() bool {
+			b.stateMu.Lock()
+			ok := b.working && b.activeDialog == nil
+			b.stateMu.Unlock()
+			return ok
+		}
+	}
+	reportBridgeAgent(&b.reportMu, b.herdrSock, b.paneID, piBridgeSource, "pi", state, msg, sid, lp, argv, &b.herdrSeq, allow)
 }
 
 func (b *piRPCBridge) reportSession() {
@@ -1241,9 +1272,9 @@ func (b *piRPCBridge) reportSession() {
 		return
 	}
 	b.writePaneMeta()
-	reportBridgeSession(b.herdrSock, b.paneID, piBridgeSource, "pi", sid, lp, b.resumeArgv(), &b.herdrSeq)
+	reportBridgeSession(&b.reportMu, b.herdrSock, b.paneID, piBridgeSource, "pi", sid, lp, b.resumeArgv(), &b.herdrSeq)
 }
 
 func (b *piRPCBridge) reportRelease() {
-	reportBridgeRelease(b.herdrSock, b.paneID, piBridgeSource, "pi", &b.herdrSeq)
+	reportBridgeRelease(&b.reportMu, b.herdrSock, b.paneID, piBridgeSource, "pi", &b.herdrSeq)
 }

@@ -9,14 +9,25 @@ import (
 func TestPeerModeLabelHumanCopy(t *testing.T) {
 	t.Parallel()
 	cases := map[string]string{
-		"advise":  "先帮我查清，草稿给我审",
-		"notify":  "只留个便签，不自动回复",
-		"propose": "查完给方案，批准再干活",
-		"":        "先帮我查清，草稿给我审",
+		"advise":  "只读协查与知会",
+		"notify":  "只留便签，不唤醒 Collie",
+		"propose": "协查并可提议执行",
+		"":        "只读协查与知会",
 	}
 	for mode, want := range cases {
 		if got := peerModeLabel(mode); got != want {
 			t.Fatalf("peerModeLabel(%q) = %q, want %q", mode, got, want)
+		}
+	}
+	shortCases := map[string]string{
+		"advise":  "只读协查",
+		"notify":  "只留便签",
+		"propose": "查完给方案",
+		"":        "只读协查",
+	}
+	for mode, want := range shortCases {
+		if got := peerModeShortLabel(mode); got != want {
+			t.Fatalf("peerModeShortLabel(%q) = %q, want %q", mode, got, want)
 		}
 	}
 }

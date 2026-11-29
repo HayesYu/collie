@@ -275,6 +275,29 @@ assert.ok(!cleaned.body.includes("collie show t14762"), "must strip raw collie s
 assert.ok(cleaned.body.endsWith("…"), "truncated excerpt ends cleanly with ellipsis");
 assert.ok(!cleaned.body.includes("**"), "unclosed trailing ** marker must be stripped cleanly");
 
+// 2b2) Absolute binary path in [spilled; run /path/to/collie show ...] before preserved How this works footer is also stripped cleanly
+const absSpillBrief = [
+  "[collie] 1 new event",
+  "",
+  "#t14763 · chat:main · system · from collie · 13:42",
+  '  You are worker "fix-ui", managed by Collie (thread chat:main). Your task:',
+  "  ",
+  "  Refactor the parser pipeline to keep clean module boundaries.",
+  "  ",
+  "  - Reference \x60pkg/extract/pipeline.go\x60 and existing module layout.",
+  "  1. **Zero regressions**: keep all unit ... [spilled; run \x60/opt/bin/collie show t14763\x60]",
+  "  ",
+  "  How this works:",
+  '  - Collie relays between you and the human, through /opt/bin/collie report "…".',
+].join("\n");
+const absRestored = T.parseWorkerPromptEnvelope(absSpillBrief, { fullTask: fullTaskMd });
+assert.equal(absRestored.isTaskBrief, true);
+assert.equal(absRestored.restoredFull, true);
+assert.equal(absRestored.spilled, false);
+assert.ok(!absRestored.body.includes("[spilled;"), "must strip abs-path spilled tail before How this works");
+assert.ok(!absRestored.body.includes("How this works:"), "must strip How this works footer");
+assert.ok(absRestored.body.includes("Clean Markdown"), "must restore complete fullTask body for abs-path spill");
+
 // 2c) Direct spawn brief strips How this works boilerplate; short human message stays plain & uncollapsed
 const directBrief = 'You are worker "fix-ui", managed by Collie (thread chat:main). Your task:\n\nFix header alignment.\n\nHow this works:\n- Collie relays between you and the human, through collie report "…".\n- Follow-ups arrive with [collie].';
 const directRes = T.parseWorkerPromptEnvelope(directBrief);

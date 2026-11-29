@@ -2726,8 +2726,27 @@
     return { text: tx("side.autoSubDefault", "接入与定时"), err: false, title: "" };
   }
   let sideRenderedOnce = false;
-  function syncNavPendingBadge(allEntries = null) {
+  let _lastAppBadgeCount = -1;
+  function syncDocTitleAndBadge(pendingCount, blockedCount) {
+    const needYou = Math.max(0, (Number(pendingCount) || 0) + (Number(blockedCount) || 0));
+    const baseDocTitle = window.__collieDemo ? tx("demo.title", "Collie 演示") : tx("app.title", "Collie");
+    const wantDocTitle = needYou > 0 ? `(${needYou}) ${baseDocTitle}` : baseDocTitle;
+    if (view !== "file" && document.title !== wantDocTitle) document.title = wantDocTitle;
+    if (!window.__collieDemo && needYou !== _lastAppBadgeCount) {
+      _lastAppBadgeCount = needYou;
+      try {
+        if (needYou > 0 && typeof navigator.setAppBadge === "function") {
+          Promise.resolve(navigator.setAppBadge(needYou)).catch(() => {});
+        } else if (needYou === 0 && typeof navigator.clearAppBadge === "function") {
+          Promise.resolve(navigator.clearAppBadge()).catch(() => {});
+        }
+      } catch {}
+    }
+  }
+  function syncNavPendingBadge(allEntries = null, blockedCount = null) {
     const pend = activePending();
+    const bCount = blockedCount === null ? (state.agents || []).filter((a) => a.status === "blocked").length : blockedCount;
+    syncDocTitleAndBadge(pend.length, bCount);
     const unreadCount = pend.length === 0 && view !== "collie" ? computeUnreadInfo(allEntries || chatEntries()).count : 0;
     const np = $("#nav-pending");
     if (!np) return;
@@ -2854,9 +2873,6 @@
     for (const el of [$("#nav-devices"), $("#rail-devices")]) {
       if (el && el.title !== devTip) el.title = devTip;
     }
-    const baseDocTitle = window.__collieDemo ? tx("demo.title", "Collie 演示") : tx("app.title", "Collie");
-    const wantDocTitle = blocked.length ? `(${blocked.length}) ${baseDocTitle}` : baseDocTitle;
-    if (view !== "file" && document.title !== wantDocTitle) document.title = wantDocTitle;
 
     const r = sup.router || {};
     const active = sup.workers.filter((w) => !w.ended);
@@ -2876,7 +2892,7 @@
     }
     const dotCls = "dot " + collieDot(r.status);
     if ($("#nav-collie-dot").className !== dotCls) $("#nav-collie-dot").className = dotCls;
-    syncNavPendingBadge(allEntries);
+    syncNavPendingBadge(allEntries, blocked.length);
     const intErr = sup.integrations_summary?.error || 0;
     const nie = $("#nav-int-err");
     if (nie) {
@@ -4972,8 +4988,17 @@
     _stWfpCache = { wRef: workers, wLen: workers.length, aRef: agents, aLen: agents.length, hRef: hs, hLen: hs.length, fp };
     return fp;
   }
+  const isPeerRef = (raw) => typeof raw === "string" && (raw.startsWith("peer:") || raw.startsWith("peer-req:"));
+  const peerThreadKey = (raw) => {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    if (!s.startsWith("peer:")) return "";
+    const rest = s.slice(5);
+    const sep = rest.indexOf(":");
+    return sep > 0 && sep < rest.length - 1 ? s : "";
+  };
   // Group user/collie messages connected by `re.entry` into natural reply threads,
-  // and fold background worker report replies back into their worker's origin topic thread.
+  // fold background worker report replies back into their worker's origin topic thread,
+  // and fold multi-turn pal exchanges sharing the same `peer:<id>:<topic>` together.
   function computeReplyThreads(allEntries) {
     const entries = allEntries || [];
     const cacheKey = `${entriesFingerprint(entries)}|${knownWorkersFingerprint()}`;
@@ -4984,7 +5009,7 @@
     const knownWorkers = new Set();
     const addKnownWorker = (raw) => {
       const name = typeof raw === "string" ? raw.trim() : "";
-      if (!name || THREAD_IGNORED_WORKERS.has(name) || name.startsWith("h:")) return;
+      if (!name || THREAD_IGNORED_WORKERS.has(name) || name.startsWith("h:") || isPeerRef(name)) return;
       knownWorkers.add(name);
     };
     for (const w of sup.workers || []) addKnownWorker(w?.name);
@@ -5007,7 +5032,7 @@
       const q = m.re;
       const pick = (raw, requireKnown = false) => {
         const name = typeof raw === "string" ? raw.trim() : "";
-        if (!name || THREAD_IGNORED_WORKERS.has(name) || name.startsWith("h:")) return "";
+        if (!name || THREAD_IGNORED_WORKERS.has(name) || name.startsWith("h:") || isPeerRef(name)) return "";
         if (requireKnown && !knownWorkers.has(name)) return "";
         return name;
       };
@@ -5045,9 +5070,23 @@
     const knownWorkerNames = [...knownWorkers];
     const knownNamesKey = knownWorkerNames.join("\0");
     const missingRoots = new Map();
-    const mergedRoot = new Map(); // entryKey -> origin thread rootId (for worker-report replies)
+    const mergedRoot = new Map(); // entryKey -> origin thread rootId (for worker-report & peer-topic replies)
     const workerReportOf = new Map(); // entryKey -> worker name (for Collie replies quoting a worker report)
     const originRootByWorker = new Map(); // worker name -> origin thread rootId
+    const originRootByPeerThread = new Map(); // peer:<id>:<topic> -> origin thread rootId
+    const peerThreadOf = (m) => {
+      if (!m) return "";
+      const direct = peerThreadKey(m.ref);
+      if (direct) return direct;
+      if (m.re?.entry) {
+        const target = byId.get(m.re.entry);
+        if (target) {
+          const tPeer = peerThreadKey(target.ref);
+          if (tPeer) return tPeer;
+        }
+      }
+      return "";
+    };
     const resolvedRootCache = new Map();
     const resolveRoot = (id) => {
       if (resolvedRootCache.has(id)) return resolvedRootCache.get(id);
@@ -5099,6 +5138,7 @@
       const directPid = parentOf(m);
       const repW = !directPid ? replyQuoteWorker(m) : "";
       if (repW) workerReportOf.set(k, repW);
+      const peerTh = peerThreadOf(m);
       let r;
       if (repW) {
         const existingOrigin = originRootByWorker.get(repW);
@@ -5110,8 +5150,21 @@
           r = resolveRoot(k);
           originRootByWorker.set(repW, r);
         }
+      } else if (!directPid && peerTh) {
+        const existingPeerOrigin = originRootByPeerThread.get(peerTh);
+        if (existingPeerOrigin) {
+          r = existingPeerOrigin;
+          mergedRoot.set(k, r);
+          resolvedRootCache.set(k, r);
+        } else {
+          r = resolveRoot(k);
+          originRootByPeerThread.set(peerTh, r);
+        }
       } else {
         r = resolveRoot(k);
+        if (peerTh && !originRootByPeerThread.has(peerTh)) {
+          originRootByPeerThread.set(peerTh, r);
+        }
       }
       // Track first dispatch/mention origin for each worker in chronological order.
       recordOrigin(m.worker, r);
@@ -5186,7 +5239,7 @@
       const nextR = i + 1 < visibleTalk.length ? msgToRoot.get(entryKey(visibleTalk[i + 1])) : null;
       if (nextR !== r) showEntryOn.add(k);
     }
-    const out = { byId, threads, allThreads, msgToRoot, allMsgToRoot, showEntryOn, parentOf, workerReportOf, originRootByWorker };
+    const out = { byId, threads, allThreads, msgToRoot, allMsgToRoot, showEntryOn, parentOf, workerReportOf, originRootByWorker, originRootByPeerThread };
     _replyThreadsCache = { key: cacheKey, val: out };
     return out;
   }
@@ -7576,7 +7629,7 @@
               render: () => {
                 const pinBadge = pinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
-                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}"${rootAttr}><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${renderQuoteHtml(qi, e)}${renderCollieBody(e.text, e.files)}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}"${rootAttr}><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${renderQuoteHtml(qi, e)}${renderCollieBody(e.text, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
               },
             });
             sinceUser++; lastEvent = ""; lastEventId = ""; lastCollie = eKey; sinceCollie = 0;
@@ -7585,9 +7638,10 @@
             lastEventId = e.id || "";
             const hid = e.ref?.startsWith("h:") ? e.ref.slice(2)
               : (!e.ref && (e.text?.includes("换了一个新会话") || (e.text?.includes("睡一会儿") && e.text?.includes("做梦"))) ? routerHist(e.at)?.id : "");
-            const past = !hid && e.ref && e.ref !== ROUTER ? workerHist(e.ref, e.at) : null;
             const isPeerReq = typeof e.ref === "string" && e.ref.startsWith("peer-req:");
-            const pane = !hid && !past && !isPeerReq && e.ref ? paneOf(e.ref) : null;
+            const isPeerEv = isPeerRef(e.ref);
+            const past = !hid && !isPeerEv && e.ref && e.ref !== ROUTER ? workerHist(e.ref, e.at) : null;
+            const pane = !hid && !past && !isPeerEv && e.ref ? paneOf(e.ref) : null;
             const hTitle = e.text?.includes("做梦") ? tx("collie.evDreamHist", "翻看做梦前的对话") : tx("collie.evHandoverHist", "翻看交接前的对话");
             const evHref = hid ? `#/h/${encodeURIComponent(hid)}`
               : past ? `#/h/${encodeURIComponent(past.id)}`
@@ -8368,7 +8422,7 @@
     }
     if (a.classList?.contains("event")) {
       const ref = String(a.dataset?.ref || "").trim();
-      if (ref && ref !== ROUTER && !ref.startsWith("h:") && !ref.startsWith("peer-req:")) {
+      if (ref && ref !== ROUTER && !ref.startsWith("h:") && !isPeerRef(ref)) {
         const paneId = href.startsWith("#/p/") ? decodeURIComponent(href.slice(4)) : (paneOf(ref) || "");
         const histId = href.startsWith("#/h/") ? decodeURIComponent(href.slice(4)) : "";
         return { worker: ref, paneId, histId };
@@ -8392,7 +8446,7 @@
       const histId = decodeURIComponent(href.slice(4)).trim();
       const hRec = histId ? hist.find((x) => x.id === histId) : null;
       const wName = String(a.dataset?.ref || hRec?.name || "").trim();
-      if (wName && wName !== ROUTER && !wName.startsWith("h:") && (getWorkerLookup().byName.has(wName) || a.classList?.contains("event") || a.closest?.(".mem-crew"))) {
+      if (wName && wName !== ROUTER && !wName.startsWith("h:") && !isPeerRef(wName) && (getWorkerLookup().byName.has(wName) || a.classList?.contains("event") || a.closest?.(".mem-crew"))) {
         return { worker: wName, paneId: "", histId };
       }
     }
@@ -9457,24 +9511,24 @@
   const PEER_MODES_ZH = [
     {
       id: "advise",
-      label: "先查清，草稿给我审",
-      short: "查清审草稿",
+      label: "只读协查与知会",
+      short: "只读协查",
       rec: "推荐",
-      desc: "只读查证并拟好回复，你确认才发送",
+      desc: "查清并拟回复、建议记笔记，不提议本机改动",
     },
     {
       id: "notify",
-      label: "只留便签，不自动回复",
+      label: "只留便签，不唤醒 Collie",
       short: "只留便签",
       rec: "",
-      desc: "仅在聊天里记一条提醒，不自动查证",
+      desc: "把来信原文留在聊天里，不自动查证、不耗额度",
     },
     {
       id: "propose",
-      label: "查完给方案，批准再干活",
+      label: "协查并可提议执行",
       short: "查完给方案",
       rec: "",
-      desc: "先评估并提议方案，动手和回复都等你拍板",
+      desc: "协查、记笔记，协助/接力时先核条件并给方案，批准再干活",
     },
   ];
   const getPeerModes = () => PEER_MODES_ZH.map((m) => ({
@@ -10355,7 +10409,7 @@
             <button type="button" class="switch" role="switch" aria-checked="${peerInfo.enabled ? "true" : "false"}" aria-label="${esc(tx("peer.cardToggleAria", "开关 狗友收件箱"))}" data-peer-global-toggle></button>
           </div>
         </div>
-        <p class="int-desc">${esc(tx("peer.cardDesc", "各自保留本机工作区与记忆，只收发受控消息；默认先帮你查清并拟好草稿，确认后才回复对方。"))}</p>
+        <p class="int-desc">${esc(tx("peer.cardDesc", "各自保留本机工作区与记忆，用于跨人协查、变更知会与上游接力；所有回复、记笔记与动手均需你确认。"))}</p>
         <div class="int-foot">
           <span class="int-status is-${esc(peerInfo.state)}">
             <span class="sdot ${esc(peerInfo.state)}" aria-hidden="true"></span>
@@ -10470,7 +10524,10 @@
             <p class="adv-block-hint">${esc(tx("int.advScriptHint", "给本地 CI、定时脚本或监控工具向 Collie 推送事件，带上密钥直接 POST JSON 即可。"))}</p>
             <div class="int-code-line">
               <span id="int-local-hook-url">${esc(hookURL)}</span>
-              <button type="button" class="btn ghost small" data-copy="${esc(hookURL)}">${esc(tx("common.copy", "复制"))}</button>
+              <div class="int-code-acts">
+                <button type="button" class="btn ghost small" data-copy="${esc(hookURL)}">${esc(tx("common.copy", "复制"))}</button>
+                <button type="button" class="btn ghost small" data-copy-hook-ai>${esc(tx("int.advScriptCopyAi", "复制 AI 提示词"))}</button>
+              </div>
             </div>
           </div>
           <div class="adv-block">
@@ -10819,9 +10876,119 @@
     return tx("gf.hintAdvisePr", "按当前模式：Collie 自动调研 {pr} 改动与评审意见并给拍板选项，严禁擅自评论或合并", { pr: termPR });
   }
 
+  const CLI_PROVIDER_SCHEMA_EXAMPLE = `{
+  "kind": "myforge",
+  "name": "My Git Forge",
+  "cli_label": "mycli",
+  "term_pr": "MR",
+  "probe": {
+    "cmd": ["mycli", "whoami", "--json"],
+    "user_path": "username",
+    "repos_path": "repos",
+    "repo_field": "path"
+  },
+  "sources": [
+    {
+      "id": "reviews",
+      "scope": "global",
+      "event_kind": "mr",
+      "tag": "Review",
+      "cmd": ["mycli", "mr", "list", "--reviewer", "@me", "--json"],
+      "items_path": "items",
+      "map": {
+        "id": "id",
+        "number": "iid",
+        "repo": "repo",
+        "title": "title",
+        "author": "author.username",
+        "url": "web_url",
+        "at": "updated_at"
+      }
+    }
+  ],
+  "comment_cmd": {
+    "cmd": ["mycli", "mr", "comment", "{{repo}}", "{{number}}"],
+    "stdin_body": true,
+    "id_path": "id",
+    "url_path": "url"
+  }
+}`;
+
+  function openCliGuideModal() {
+    if (!intModal) return;
+    intModal.removeAttribute("data-modal-kind");
+    const tabsEl = $("#int-modal-tabs");
+    if (tabsEl) { tabsEl.hidden = true; tabsEl.innerHTML = ""; }
+    intModalKind = "cli-guide";
+    intModalDraft = { kind: "cli-guide", schemaOpen: false };
+    renderCliGuideIntModal();
+    if (!intModal.open) intModal.showModal();
+    $("#int-modal-body").scrollTop = 0;
+  }
+
+  function renderCliGuideIntModal() {
+    if (!intModal || !intModalDraft || intModalKind !== "cli-guide") return;
+    const d = intModalDraft;
+    const cliHintCard = getIntCliHintCard();
+    $("#int-modal-icon").innerHTML = INT_ICONS.gitforge;
+    $("#int-modal-title").textContent = cliHintCard.name;
+    $("#int-modal-sub").textContent = cliHintCard.subtitle;
+    $("#int-modal-state").innerHTML = `<span class="sdot unconfigured" aria-hidden="true"></span><span>${esc(tx("int.pluggable", "可插拔"))}</span>`;
+
+    $("#int-modal-body").innerHTML = `
+      <section class="int-sec">
+        <p class="int-cli-guide-lead">${tx("int.cliGuideLeadHtml", "在 <code>~/.collie/providers/&lt;kind&gt;.json</code> 放入声明式 JSON 插件，即可复用本机已登录的代码托管 CLI（零公网、零明文令牌）。无需手写配置，复制下方提示词发给本机 AI 自动探测字段、落盘并先在本地自测。")}</p>
+        <details class="adv-fold int-cli-schema-fold" id="cli-schema-fold"${d.schemaOpen ? " open" : ""}>
+          <summary><span class="adv-sum-title">${esc(tx("int.cliGuideSchemaSummary", "查看精简插件 Schema 骨架"))}</span></summary>
+          <div class="int-cli-schema-body">
+            <pre class="int-schema-pre" tabindex="0"><code>${esc(CLI_PROVIDER_SCHEMA_EXAMPLE)}</code></pre>
+            <p class="int-field-help">${esc(tx("int.cliGuideSchemaNote", "拉取方式支持声明式 sources[]，或自定义 poll_cmd / sample_cmd；comment_cmd 可选。"))}</p>
+          </div>
+        </details>
+      </section>
+    `;
+
+    $("#int-modal-foot").innerHTML = `
+      <span class="int-test-status" id="cli-guide-copy-status" role="status"></span>
+      <div class="int-sheet-foot-right">
+        <button type="button" class="btn" id="cli-guide-close">${esc(tx("common.close", "关闭"))}</button>
+        <button type="button" class="btn primary" id="cli-guide-copy-ai">${esc(tx("int.cliGuideCopyBtn", "复制给 AI 自动生成并自测"))}</button>
+      </div>
+    `;
+
+    $("#cli-schema-fold")?.addEventListener("toggle", (ev) => {
+      d.schemaOpen = !!ev.target.open;
+    });
+    $("#cli-guide-close")?.addEventListener("click", () => closeIntModal("cancel"));
+    let copyResetTimer = 0;
+    let lastStatusMsg = "";
+    $("#cli-guide-copy-ai")?.addEventListener("click", async () => {
+      const prompt = tx("int.cliGuidePrompt", "请帮我为 Collie 生成一个本机自定义代码托管 CLI 接入插件并先在本地自测。");
+      const ok = await copyText(prompt);
+      const stEl = $("#cli-guide-copy-status");
+      clearTimeout(copyResetTimer);
+      if (stEl) {
+        let msg = ok ? tx("common.copied", "已复制") : tx("common.copyFailed", "复制失败");
+        if (msg === lastStatusMsg) msg += "\u00A0";
+        lastStatusMsg = msg;
+        stEl.className = "int-test-status " + (ok ? "ok" : "err");
+        stEl.textContent = "";
+        requestAnimationFrame(() => { if (stEl.isConnected) stEl.textContent = msg; });
+        copyResetTimer = setTimeout(() => {
+          if (!stEl.isConnected) return;
+          stEl.textContent = "";
+          stEl.className = "int-test-status";
+        }, 2000);
+      }
+      toast(ok ? tx("int.cliGuideCopiedToast", "已复制 AI 配置与自测提示词，可直接粘贴给本机 AI") : tx("common.copyFailed", "复制失败"), ok ? "" : "attn");
+    });
+  }
+
   function renderIntModal(item) {
     if (!intModal || !intModalDraft) return;
-    if (intModalDraft.kind === "feishu") {
+    if (intModalDraft.kind === "cli-guide") {
+      renderCliGuideIntModal();
+    } else if (intModalDraft.kind === "feishu") {
       renderFeishuIntModal(item);
     } else {
       renderGitForgeIntModal(item);
@@ -13042,7 +13209,7 @@
         <div class="pm-empty-state">
           <div class="pm-empty-glyph" aria-hidden="true">${INT_ICONS.peers}</div>
           <h3>${esc(tx("peer.emptyTitle", "还没有好狗友"))}</h3>
-          <p>${esc(tx("peer.emptyDesc", "把你的名片分享给信任的伙伴，或粘贴对方发来的邀请链接。对方仅能向收件箱发消息，无法触碰你的终端与文件。"))}</p>
+          <p>${esc(tx("peer.emptyDesc", "分享名片给信任的伙伴，或粘贴对方邀请链接，即可跨人协查、同步变更知会与接力协作；对方无法触碰你的终端与文件。"))}</p>
           <div class="pm-empty-acts">
             <button type="button" class="btn primary sm" data-peer-jump-tab="card">${esc(tx("peer.emptyViewCard", "查看 Collie 名片"))}</button>
             <button type="button" class="btn sm" data-peer-jump-tab="add">${esc(tx("peer.emptyAdd", "添加狗友"))}</button>
@@ -15767,7 +15934,13 @@
       return;
     }
     if (t.hasAttribute("data-int-cli-hint")) {
-      toast(tx("int.cliHintToast", "将声明式插件 JSON 放入 ~/.collie/providers/ 并重启 Hub 即可自动出现在这里"));
+      openCliGuideModal();
+      return;
+    }
+    if (t.hasAttribute("data-copy-hook-ai")) {
+      const prompt = tx("int.advScriptPrompt", "帮我把本地脚本 / CI 事件接入 Collie Webhook（密钥通过环境变量 COLLIE_HOOK_KEY 注入）：POST {origin}/hooks/<source>?key=$COLLIE_HOOK_KEY", { origin: location.origin });
+      const ok = await copyText(prompt);
+      toast(ok ? tx("int.advScriptPromptCopied", "已复制 AI 接入提示词（密钥已用占位符保护）") : tx("common.copyFailed", "复制失败"), ok ? "" : "attn");
       return;
     }
     if (t.dataset.peerOpen) {
@@ -17504,7 +17677,7 @@
 
         <div class="card pair-card">
           <div class="card-h">${esc(tx("dev.pairMachineTitle", "连接一台电脑"))}</div>
-          <p class="pair-hint">${esc(tx("dev.pairMachineIntro", "在那台电脑上装好 herdr、git 和 Go 1.25+，然后运行（从源码编译 Collie，并作为后台服务常驻）："))}</p>
+          <p class="pair-hint">${esc(tx("dev.pairMachineIntro", "在那台电脑（macOS / Linux / WSL2）上运行下面命令，自动下载预编译程序、补装 herdr 并注册后台服务常驻："))}</p>
           ${pm ? `<div class="code big"><span>${esc(installCmd)}</span><button class="icon-btn" data-copy="${esc(installCmd)}" title="${esc(tx("common.copy", "复制"))}"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
                <p class="pair-hint">${esc(tx("dev.pairMachineInstalled", "已经装了 collie 的话："))}</p>
                <div class="code"><span>${esc(nodeCmd)}</span><button class="icon-btn" data-copy="${esc(nodeCmd)}" title="${esc(tx("common.copy", "复制"))}"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
@@ -18730,7 +18903,7 @@
   const WORKER_TRIGGER_HEAD_RE = /^#(t\d+)\s*·\s*([^\n]+)\n/;
   const WORKER_BRIEF_HEAD_RE = /^You are worker "([^"]+)", managed by Collie \([^)]+\)\.\s*Your task:\s*\n*/i;
   const WORKER_BRIEF_FOOT_RE = /\n+How this works:\s*\n[\s\S]*Collie relays between you and the human[\s\S]*$/i;
-  const WORKER_SPILLED_TAIL_RE = /(?:\s*(?:…|\.\.\.)\s*)?\[spilled;\s*run\s+`?collie\s+show\s+([a-z0-9_-]+)`?\]\s*$/i;
+  const WORKER_SPILLED_TAIL_RE = /(?:\s*(?:…|\.\.\.)\s*)?\[spilled;\s*run\s+`?(?:[^\s`]*\/)?collie\s+show\s+([a-z0-9_-]+)`?\]\s*$/i;
   const WORKER_MD_SIGNAL_RE = /(?:^|\n)\s*(?:#{1,4}\s|[-*+]\s|\d+\.\s|>\s|```)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]]+\]\(https?:\/\//m;
 
   function cleanSpilledMarkdownTail(src) {
@@ -19716,9 +19889,41 @@
     return HTML_EXT.test(rawPath)
       ? `class="fpath html-link${ext}" href="${esc(htmlFileURL(rawPath))}" data-path="${escapedPath}" title="${esc(tx("file.previewHtmlTip", "预览 HTML：{path}", { path: rawPath }))}"`
       : IMG_EXT.test(rawPath)
-      ? `class="fpath img-link${ext}" href="#" data-path="${escapedPath}" title="${esc(tx("file.viewImgTip", "查看大图 {name}", { name: rawPath.split("/").pop() || rawPath }))}"`
+      ? `class="fpath img-link${ext}" href="#" data-path="${escapedPath}" title="${esc(tx("file.viewImgTip", "查看大图 {name}", { name: rawPath }))}"`
       : `class="fpath${ext}" href="#" data-path="${escapedPath}" title="${titleText}"`;
   };
+  const GENERIC_PATH_FILE_RE = /^(?:(?:readme|changelog)(?:\.[a-z0-9-]+)?|summary|design|plan|skill|spec|prd|rfc|notes|todo|agents|claude|gemini|router|overview|architecture)\.(?:md|mdx|txt)$|^(?:index\.[a-z0-9]{1,8}|prototype\.html?|main\.(?:go|py|rs|ts|tsx|js|jsx|c|cc|cpp)|(?:lib|mod)\.rs|__init__\.py|package\.json|tsconfig\.json|go\.mod|cargo\.toml|pyproject\.toml|(?:config|settings)\.(?:json|ya?ml|toml))$/i;
+  function compactFilePathParts(rawPath) {
+    const p = String(rawPath || "").trim();
+    if (!p) return { compact: false, dir: "", name: p };
+    const isHome = p.startsWith("~/");
+    const isRoot = p.startsWith("/");
+    if (!isHome && !isRoot) return { compact: false, dir: "", name: p };
+    const body = isHome ? p.slice(2) : p.slice(1);
+    const segs = body.split("/").filter(Boolean);
+    if (segs.length < 2) return { compact: false, dir: "", name: p };
+    const dirCount = segs.length - 1;
+    if (dirCount < 3 && p.length <= 28) return { compact: false, dir: "", name: p };
+    const name = segs[segs.length - 1];
+    const parent = segs[segs.length - 2];
+    const showParent = !!parent && GENERIC_PATH_FILE_RE.test(name);
+    return { compact: true, dir: showParent ? parent : "", name };
+  }
+  function renderCompactPathInner(parts) {
+    if (!parts.dir) return `<span class="fpath-name">${esc(parts.name)}</span>`;
+    return `<span class="fpath-name">${esc(parts.name)}</span><span class="fpath-sep" aria-hidden="true">·</span><span class="fpath-dir">${esc(parts.dir)}</span>`;
+  }
+  function renderInlineFilePathLink(rawPath, escapedLabel, asCodeChip = false, extraAttrs = "", displayPath = "") {
+    const ep = esc(rawPath);
+    const parts = compactFilePathParts(displayPath || rawPath);
+    if (parts.compact) {
+      return `<a ${fileLinkAttrs(rawPath, ep, ep, "has-code-link is-compact-path")}${extraAttrs}><code class="code-link is-compact-path">${renderCompactPathInner(parts)}</code></a>`;
+    }
+    if (asCodeChip) {
+      return `<a ${fileLinkAttrs(rawPath, ep, ep, "has-code-link")}${extraAttrs}><code class="code-link">${escapedLabel}</code></a>`;
+    }
+    return `<a ${fileLinkAttrs(rawPath, ep, ep)}${extraAttrs}>${escapedLabel}</a>`;
+  }
   // Strict RFC 4180 parser for CSV / TSV: handles quoted commas/tabs, escaped "" quotes,
   // and embedded CR/LF newlines inside quoted fields, with a row cap for huge files.
   function parseDelimitedTable(rawText, delimiter = ",", maxRows = CSV_MAX_PARSE_ROWS) {
@@ -19832,6 +20037,195 @@
     const ext = String(p || "").split(".").pop().toLowerCase();
     return IMG_TYPE[ext] || "image/" + ext;
   };
+  const NON_FILE_SCHEME_RE = /^(?:https?|mailto|tel|javascript|vbscript|data|blob|about|ftps?|ssh|wss?|sms|geo|collie):/i;
+  function dirnameLocalPath(filePath) {
+    let s = String(filePath || "").trim();
+    if (!s) return "";
+    if (s === "/" || s === "~") return s;
+    s = s.replace(/\/+$/, "");
+    if (!s) return "/";
+    const idx = s.lastIndexOf("/");
+    if (idx < 0) return "";
+    if (idx === 0) return "/";
+    return s.slice(0, idx);
+  }
+  function parseLocalLinkTarget(rawHref, opts = {}) {
+    const allowRelative = !!opts.allowRelative;
+    const allowSpaces = !!opts.allowSpaces;
+    let s = String(rawHref || "").trim();
+    if (!s || /[\x00-\x1f\x7f\\]/.test(s)) return null;
+    if (s.startsWith("<")) {
+      const end = s.indexOf(">");
+      if (end <= 1) return null;
+      s = s.slice(1, end).trim();
+    } else if (!allowSpaces) {
+      const ws = s.search(/\s/);
+      if (ws > 0) {
+        const tail = s.slice(ws).trim();
+        if ((tail.startsWith('"') && tail.endsWith('"')) || (tail.startsWith("'") && tail.endsWith("'"))) {
+          s = s.slice(0, ws);
+        } else {
+          return null;
+        }
+      }
+    }
+    if (!s || s.startsWith("#")) return null;
+    let fromFileScheme = false;
+    if (/^file:\/\//i.test(s)) {
+      fromFileScheme = true;
+      const rest = s.slice(7);
+      if (/^localhost\//i.test(rest)) s = rest.slice(9);
+      else if (rest.startsWith("/") || rest.startsWith("~/")) s = rest;
+      else return null;
+    } else if (NON_FILE_SCHEME_RE.test(s)) {
+      return null;
+    } else if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(s)) {
+      const colon = s.indexOf(":");
+      const before = s.slice(0, colon);
+      const after = s.slice(colon + 1);
+      if (!((before.includes(".") || before.includes("/")) && /^\d+(?:[-:]\d+)?$/.test(after))) {
+        return null;
+      }
+    }
+    let line = "";
+    const hashIdx = s.indexOf("#");
+    if (hashIdx >= 0) {
+      const frag = s.slice(hashIdx + 1);
+      const lm = frag.match(/^L(\d+(?:-L?\d+)?)$/i);
+      if (lm) line = lm[1];
+      s = s.slice(0, hashIdx);
+    }
+    const qIdx = s.indexOf("?");
+    if (qIdx >= 0) s = s.slice(0, qIdx);
+    if (!line) {
+      const lm = s.match(/:(\d+(?:[-:]\d+)?)$/);
+      if (lm) {
+        line = lm[1];
+        s = s.slice(0, -lm[0].length);
+      }
+    }
+    if (!s || s.endsWith("/")) return null;
+    const decSegs = [];
+    for (const seg of s.split("/")) {
+      if (/%00|%2f|%5c/i.test(seg)) return null;
+      let d = seg;
+      try { d = decodeURIComponent(seg); } catch {}
+      if (/[\x00-\x1f\x7f\/\\]/.test(d)) return null;
+      decSegs.push(d);
+    }
+    const decoded = decSegs.join("/");
+    if (!decoded || decoded === "." || decoded === ".." || decoded === "~" || decoded === "/") return null;
+    const isAbs = decoded.startsWith("/") || decoded.startsWith("~/");
+    if (!isAbs && (!allowRelative || fromFileScheme)) return null;
+    return { path: decoded, line, isAbs };
+  }
+  function normalizeLocalPath(rawPath, baseFilePath = "") {
+    const raw = String(rawPath || "").trim();
+    if (!raw || /[\x00-\x1f\x7f\\]/.test(raw)) return null;
+    let root = "";
+    let stack = [];
+    let rest = "";
+    if (raw.startsWith("~/")) {
+      root = "~";
+      rest = raw.slice(2);
+    } else if (raw.startsWith("/")) {
+      root = "/";
+      rest = raw.slice(1);
+    } else {
+      const baseDir = dirnameLocalPath(baseFilePath);
+      if (!baseDir) return null;
+      if (baseDir === "~") {
+        root = "~";
+      } else if (baseDir.startsWith("~/")) {
+        root = "~";
+        stack = baseDir.slice(2).split("/").filter(Boolean);
+      } else if (baseDir === "/") {
+        root = "/";
+      } else if (baseDir.startsWith("/")) {
+        root = "/";
+        stack = baseDir.slice(1).split("/").filter(Boolean);
+      } else {
+        return null;
+      }
+      rest = raw;
+    }
+    for (const seg of rest.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (!stack.length) return null;
+        stack.pop();
+      } else {
+        stack.push(seg);
+      }
+    }
+    if (!stack.length) return null;
+    return root === "~" ? "~/" + stack.join("/") : "/" + stack.join("/");
+  }
+  function fileContextCwd(originEl = null) {
+    if (originEl?.closest?.("#worker-drawer")) {
+      if (wdMoreState?.rawCwd) return wdMoreState.rawCwd;
+      const w = wdWorkerName ? (sup.workers || []).find((x) => x.name === wdWorkerName) : null;
+      const a = wdPaneId ? find(wdPaneId) : null;
+      if (a?.cwd) return a.cwd;
+      if (w?.cwd) return w.cwd;
+    }
+    if (view === "pane") {
+      const a = find(current);
+      if (a?.cwd) return a.cwd;
+    }
+    if (view === "ext") {
+      const id = extCur || "";
+      const x = id.startsWith("h:") ? hist.find((h) => h.id === id.slice(2)) : ext.find((e) => e.id === id);
+      if (x?.cwd) return x.cwd;
+    }
+    return "";
+  }
+  function buildFileOpenCandidates(rawPath, opts = {}) {
+    const out = [];
+    const seen = new Set();
+    const push = (p) => {
+      if (p && !seen.has(p)) { seen.add(p); out.push(p); }
+    };
+    const basePath = String(opts.basePath || "").trim();
+    const cwd = String(opts.cwd || "").trim().replace(/\/+$/, "");
+    const rawRel = String(opts.rawRelPath || "").trim();
+    const input = String(rawPath || "").trim();
+    if (!input) return out;
+    if (input.startsWith("/") || input.startsWith("~/")) {
+      push(normalizeLocalPath(input, ""));
+    } else if (basePath) {
+      push(normalizeLocalPath(input, basePath));
+    } else if (cwd && (cwd.startsWith("/") || cwd.startsWith("~/"))) {
+      push(normalizeLocalPath(input, cwd + "/_"));
+    }
+    const rel = rawRel || (!input.startsWith("/") && !input.startsWith("~/") ? input : "");
+    const isBareRel = rel && !rel.startsWith("/") && !rel.startsWith("~/") && !rel.startsWith("./") && !rel.startsWith("../") && !rel.split("/").includes("..");
+    if (isBareRel) {
+      if (cwd && (cwd.startsWith("/") || cwd.startsWith("~/"))) {
+        push(normalizeLocalPath(rel, cwd + "/_"));
+      }
+      if (rel.includes("/") && basePath) {
+        const baseDir = dirnameLocalPath(basePath);
+        const isTilde = baseDir.startsWith("~/");
+        const isAbs = baseDir.startsWith("/");
+        if (isTilde || isAbs) {
+          const segs = (isTilde ? baseDir.slice(2) : baseDir.slice(1)).split("/").filter(Boolean);
+          const minDepth = isTilde ? 1 : 2;
+          for (let step = 1; step <= 3 && segs.length - step >= minDepth; step++) {
+            const parentDir = (isTilde ? "~/" : "/") + segs.slice(0, segs.length - step).join("/");
+            push(normalizeLocalPath(rel, parentDir + "/_"));
+          }
+        }
+      }
+      if (rel.includes("/") || !basePath) {
+        push(normalizeLocalPath("~/" + rel, ""));
+      }
+    } else if (!out.length && !basePath && !input.startsWith("../") && !input.split("/").includes("..")) {
+      const trimmed = input.replace(/^\.\//, "");
+      if (trimmed && !trimmed.startsWith("/")) push(normalizeLocalPath("~/" + trimmed, ""));
+    }
+    return out.slice(0, 6);
+  }
   function fileContextMachine() {
     if (view === "pane") return find(current)?.machine;
     if (view === "ext") {
@@ -19850,16 +20244,91 @@
       path: decodeURIComponent(res.headers.get("X-File-Path") || path), blob: await res.blob(), machine };
   }
   // Where the message came from first, then the hub, then every other computer.
-  const fileTries = () => {
+  const fileTries = (preferMachine = null) => {
     const ms = (state.machines || []).filter((m) => !m.hub && (m.local || m.online)).map((m) => m.local ? "" : m.id);
-    return [...new Set([fileContextMachine() ?? "", "", ...ms])];
+    const head = preferMachine !== null && preferMachine !== undefined ? [preferMachine] : [];
+    return [...new Set([...head, fileContextMachine() ?? "", "", ...ms])];
   };
   async function findFile(path, tries = fileTries()) {
     for (const m of tries) { const f = await fetchFile(path, m); if (f) return f; }
     return null;
   }
+  async function findFileCandidates(candidates, tries = fileTries()) {
+    for (const m of tries) {
+      for (const p of candidates) {
+        const f = await fetchFile(p, m);
+        if (f) return { file: f, reqPath: p };
+      }
+    }
+    return null;
+  }
+  async function fetchHtmlFileCandidates(candidates, tries = fileTries()) {
+    for (const m of tries) {
+      for (const p of candidates) {
+        const hf = await fetchHtmlFile(p, [m]);
+        if (hf) return { file: hf, reqPath: p };
+      }
+    }
+    return null;
+  }
+  async function probeVideoFileCandidates(candidates, tries = fileTries()) {
+    for (const m of tries) {
+      for (const p of candidates) {
+        const vf = await probeVideoFile(p, [m]);
+        if (vf) return { file: vf, reqPath: p };
+      }
+    }
+    return null;
+  }
   let fileUrl = "", wideFileUrl = "", fileSeq = 0, wideSeq = 0;
   let fvCur = null, rvCur = null;
+  let fileNavStack = [], fvLastReqPath = "", fvLastMachine = "";
+  const FILE_NAV_MAX = 30;
+  function captureFileNavEntry() {
+    if (!fvCur) return null;
+    const p = fvCur.path || fvCur.reqPath || "";
+    if (!p) return null;
+    const body = $("#fv-body");
+    return {
+      path: p,
+      reqPath: fvCur.reqPath || p,
+      machine: fvCur.machine || "",
+      name: cleanAttachName(p),
+      scrollTop: body ? Math.max(0, Math.round(body.scrollTop || 0)) : 0,
+      scrollLeft: body ? Math.max(0, Math.round(body.scrollLeft || 0)) : 0,
+      csvMode: fvCur.isCsv ? (fvCur.viewMode || "table") : "",
+      csvPage: fvCur.isCsv ? (fvCur.csvPage || 0) : 0,
+    };
+  }
+  function renderFileErrorHtml(msg, attemptedPath = "", { allowNavBack = false, isWide = false } = {}) {
+    const pathHtml = attemptedPath ? `<p class="fv-err-path">${esc(attemptedPath)}</p>` : "";
+    let btnHtml = "";
+    if (allowNavBack && fileNavStack.length > 0) {
+      const prev = fileNavStack[fileNavStack.length - 1];
+      const prevName = prev?.name || cleanAttachName(prev?.path || prev?.reqPath || "");
+      const lbl = prevName ? tx("file.navBackTo", "返回 {name}", { name: prevName }) : tx("file.navBack", "返回上一个文件");
+      btnHtml = `<button type="button" class="fv-err-back" data-fv-nav-back><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span>${esc(lbl)}</span></button>`;
+    } else if (isWide && navCur > 0) {
+      const lbl = tx("file.navBack", "返回上一个文件");
+      btnHtml = `<button type="button" class="fv-err-back" data-rv-nav-back><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span>${esc(lbl)}</span></button>`;
+    }
+    return `<div class="fv-err"><p class="fv-note">${esc(msg)}</p>${pathHtml}${btnHtml}</div>`;
+  }
+  function applyFileScroll(bodyEl, seqId, opts = {}) {
+    if (!bodyEl) return;
+    const top = opts.restoringFileNav ? Math.max(0, Number(opts.restoreScrollTop) || 0) : 0;
+    const left = opts.restoringFileNav ? Math.max(0, Number(opts.restoreScrollLeft) || 0) : 0;
+    bodyEl.scrollTop = top;
+    bodyEl.scrollLeft = left;
+    if (opts.restoringFileNav && (top > 0 || left > 0) && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (seqId === fileSeq && bodyEl) {
+          bodyEl.scrollTop = top;
+          bodyEl.scrollLeft = left;
+        }
+      });
+    }
+  }
   const FILE_DL_MAX = 100 * (1 << 20), FILE_COPY_MAX = 20 * (1 << 20);
   const wideFileHash = (path, machine = "") => {
     const q = new URLSearchParams({ path });
@@ -20045,38 +20514,75 @@
     return lang;
   }
   async function openFile(path, opts = {}) {
-    if (IMG_EXT.test(path)) { openLightbox([{ path }], 0); return; }
-    const body = $("#fv-body"), seq = ++fileSeq;
-    fvCur = null;
-    body.classList.remove("is-code", "is-html", "is-csv");
-    const initMachine = fileContextMachine() || "";
-    const isHtml = HTML_EXT.test(path);
-    const isVideo = VIDEO_EXT.test(path);
-    const vExt = isVideo ? (cleanAttachName(path).split(".").pop() || "mp4").toUpperCase() : "";
-    syncFileBar("fv", { isHtml, langLabel: isHtml ? "HTML" : vExt, wideHref: isHtml ? htmlFileURL(path, initMachine) : wideFileHash(path, initMachine) });
-    $("#fv-name").textContent = cleanAttachName(path);
-    $("#fv-path").textContent = path;
-    body.innerHTML = `<p class="fv-note muted">${esc(tx("common.reading", "读取中…"))}</p>`;
-    showFilePane(opts);
-    const tries = fileTries();
-    if (isVideo) {
-      let vf = null;
-      try {
-        vf = await probeVideoFile(path, tries);
-      } catch (e) { syncFileBar("fv", {}); body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
-      if (seq !== fileSeq) return;
-      if (!vf) { syncFileBar("fv", {}); body.innerHTML = `<p class="fv-note">${esc(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"))}</p>`; return; }
-      const where = (state.machines || []).length > 1 || vf.machine ? machineName(vf.machine) + " · " : "";
-      $("#fv-path").textContent = where + vf.path + (vf.size ? " · " + fmtSize(vf.size) : "");
-      const canDl = !vf.size || vf.size <= FILE_DL_MAX;
-      fvCur = { reqPath: path, path: vf.path, machine: vf.machine || "", kind: "video", size: vf.size, rawText: "", truncated: false };
-      syncFileBar("fv", { langLabel: vExt, downloadable: canDl, wideHref: wideFileHash(path, vf.machine || "") });
-      if (vf.tooBig) {
-        body.innerHTML = `<p class="fv-note">${esc(tx("file.videoTooBig", "视频超过 100 MB，无法在线预览（可点右上角下载原件）。"))}</p>`;
-        if (view === "collie") syncActiveFileMarks($("#super-thread"), vf.path || path);
+    const rawInput = String(path || "").trim();
+    const candidates = opts.invalid ? [] : buildFileOpenCandidates(rawInput, opts);
+    const primaryPath = candidates[0] || rawInput;
+    if (!opts.invalid && IMG_EXT.test(primaryPath)) { openLightbox([{ path: primaryPath }], 0); return; }
+    const body = $("#fv-body");
+    if (opts.fromFileNav && !opts.invalid && fvCur) {
+      const sameCur = (fvCur.path && fvCur.path === primaryPath) || (fvCur.reqPath && fvCur.reqPath === primaryPath);
+      if (sameCur) {
+        if (body) body.scrollTop = 0;
         return;
       }
-      body.innerHTML = `<div class="fv-video"><video class="att-video-el" controls playsinline webkit-playsinline preload="metadata" width="640" height="360" aria-label="${esc(tx("file.videoAria", "视频 {name}", { name: cleanAttachName(path) }))}"></video></div>`;
+    }
+    const prevEntry = opts.fromFileNav ? captureFileNavEntry() : null;
+    if (opts.fromFileNav) {
+      if (prevEntry) {
+        fileNavStack.push(prevEntry);
+        if (fileNavStack.length > FILE_NAV_MAX) fileNavStack.shift();
+        if (isDrawerReturnStackEnabled()) pushDrawerHistoryDepth(totalDrawerReturnDepth());
+      }
+    } else if (!opts.restoringFileNav) {
+      if (fileNavStack.length && isDrawerReturnStackEnabled() && !drawerReturnStack.length && currentDrawerHistoryDepth() > 0) {
+        drawerHistoryGen++;
+      }
+      fileNavStack = [];
+    }
+    const seq = ++fileSeq;
+    fvCur = null;
+    fvLastReqPath = primaryPath;
+    fvLastMachine = opts.machine || "";
+    body.classList.remove("is-code", "is-html", "is-csv");
+    const initMachine = opts.machine || fileContextMachine() || "";
+    const isHtml = HTML_EXT.test(primaryPath);
+    const isVideo = VIDEO_EXT.test(primaryPath);
+    const vExt = isVideo ? (cleanAttachName(primaryPath).split(".").pop() || "mp4").toUpperCase() : "";
+    syncFileBar("fv", { isHtml, langLabel: isHtml ? "HTML" : vExt, wideHref: opts.invalid ? "" : (isHtml ? htmlFileURL(primaryPath, initMachine) : wideFileHash(primaryPath, initMachine)) });
+    $("#fv-name").textContent = cleanAttachName(primaryPath || rawInput);
+    $("#fv-path").textContent = primaryPath || rawInput;
+    $("#fv-path").title = primaryPath || rawInput;
+    if (opts.invalid || !candidates.length) {
+      showFilePane(opts);
+      syncFileBar("fv", {});
+      body.innerHTML = renderFileErrorHtml(tx("file.invalidPath", "无效或越界的文件路径，无法打开。"), rawInput, { allowNavBack: true });
+      return;
+    }
+    body.innerHTML = `<p class="fv-note muted">${esc(tx("common.reading", "读取中…"))}</p>`;
+    showFilePane(opts);
+    const tries = fileTries(opts.machine !== undefined ? opts.machine : null);
+    if (isVideo) {
+      let hit = null;
+      try {
+        hit = await probeVideoFileCandidates(candidates, tries);
+      } catch (e) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { allowNavBack: true }); return; }
+      if (seq !== fileSeq) return;
+      if (!hit) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { allowNavBack: true }); return; }
+      const vf = hit.file, usedPath = hit.reqPath;
+      const where = (state.machines || []).length > 1 || vf.machine ? machineName(vf.machine) + " · " : "";
+      $("#fv-path").textContent = where + vf.path + (vf.size ? " · " + fmtSize(vf.size) : "");
+      $("#fv-path").title = vf.path;
+      const canDl = !vf.size || vf.size <= FILE_DL_MAX;
+      fvCur = { reqPath: usedPath, path: vf.path, machine: vf.machine || "", kind: "video", size: vf.size, rawText: "", truncated: false };
+      fvLastReqPath = vf.path || usedPath;
+      fvLastMachine = vf.machine || "";
+      syncFileBar("fv", { langLabel: vExt, downloadable: canDl, wideHref: wideFileHash(usedPath, vf.machine || "") });
+      if (vf.tooBig) {
+        body.innerHTML = `<p class="fv-note">${esc(tx("file.videoTooBig", "视频超过 100 MB，无法在线预览（可点右上角下载原件）。"))}</p>`;
+        if (view === "collie") syncActiveFileMarks($("#super-thread"), vf.path || usedPath);
+        return;
+      }
+      body.innerHTML = `<div class="fv-video"><video class="att-video-el" controls playsinline webkit-playsinline preload="metadata" width="640" height="360" aria-label="${esc(tx("file.videoAria", "视频 {name}", { name: cleanAttachName(usedPath) }))}"></video></div>`;
       const vid = body.querySelector("video");
       if (vid) {
         const showErr = () => {
@@ -20084,23 +20590,27 @@
           body.innerHTML = `<p class="fv-note">${esc(tx("file.videoCantPlay", "这段视频暂时无法在浏览器直接播放（可点右上角下载原件）。"))}</p>`;
         };
         vid.addEventListener("error", showErr, { once: true });
-        bindVideoSource(vid, path, vf.machine || "", showErr);
+        bindVideoSource(vid, usedPath, vf.machine || "", showErr);
       }
-      if (view === "collie") syncActiveFileMarks($("#super-thread"), vf.path || path);
+      if (view === "collie") syncActiveFileMarks($("#super-thread"), vf.path || usedPath);
       return;
     }
     if (isHtml) {
-      let hf = null;
+      let hit = null;
       try {
-        hf = await fetchHtmlFile(path, tries);
-      } catch (e) { syncFileBar("fv", {}); body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
+        hit = await fetchHtmlFileCandidates(candidates, tries);
+      } catch (e) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { allowNavBack: true }); return; }
       if (seq !== fileSeq) return;
-      if (!hf) { syncFileBar("fv", {}); body.innerHTML = `<p class="fv-note">${esc(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"))}</p>`; return; }
+      if (!hit) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { allowNavBack: true }); return; }
+      const hf = hit.file, usedPath = hit.reqPath;
       const where = (state.machines || []).length > 1 || hf.machine ? machineName(hf.machine) + " · " : "";
       $("#fv-path").textContent = where + hf.path + " · " + fmtSize(hf.size);
+      $("#fv-path").title = hf.path;
       const canDl = hf.size <= FILE_DL_MAX;
-      fvCur = { reqPath: path, path: hf.path, machine: hf.machine || "", kind: "html", size: hf.size, rawText: hf.htmlText, truncated: false };
-      syncFileBar("fv", { langLabel: "HTML", isHtml: true, copyable: true, copyTitle: tx("file.copyHtml", "复制 HTML 源码"), downloadable: canDl, wideHref: htmlFileURL(path, hf.machine || "") });
+      fvCur = { reqPath: usedPath, path: hf.path, machine: hf.machine || "", kind: "html", size: hf.size, rawText: hf.htmlText, truncated: false };
+      fvLastReqPath = hf.path || usedPath;
+      fvLastMachine = hf.machine || "";
+      syncFileBar("fv", { langLabel: "HTML", isHtml: true, copyable: true, copyTitle: tx("file.copyHtml", "复制 HTML 源码"), downloadable: canDl, wideHref: htmlFileURL(usedPath, hf.machine || "") });
       body.classList.add("is-html");
       body.innerHTML = `<iframe class="fv-html-sandbox" sandbox="${HTML_SANDBOX_ATTR}" referrerpolicy="no-referrer" title="${esc(baseFileName(hf.path))}"></iframe>`;
       const frame = body.querySelector("iframe");
@@ -20109,26 +20619,31 @@
         if (frame.style) frame.style.colorScheme = t;
         frame.srcdoc = buildSandboxedCardSrcdoc(hf.htmlText, { frameId: "", token: "", isFragment: false, isDark: t === "dark", measure: false });
       }
-      if (view === "collie") syncActiveFileMarks($("#super-thread"), hf.path || path);
+      if (view === "collie") syncActiveFileMarks($("#super-thread"), hf.path || usedPath);
       return;
     }
-    let f = null;
+    let hit = null;
     try {
-      f = await findFile(path, tries);
-    } catch (e) { syncFileBar("fv", {}); body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
+      hit = await findFileCandidates(candidates, tries);
+    } catch (e) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { allowNavBack: true }); return; }
     if (seq !== fileSeq) return;
-    if (!f) { syncFileBar("fv", {}); body.innerHTML = `<p class="fv-note">${esc(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"))}</p>`; return; }
+    if (!hit) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { allowNavBack: true }); return; }
+    const f = hit.file, usedPath = hit.reqPath;
     const where = (state.machines || []).length > 1 || f.machine ? machineName(f.machine) + " · " : "";
     $("#fv-path").textContent = where + f.path + " · " + fmtSize(f.size);
+    $("#fv-path").title = f.path;
     if (fileUrl) URL.revokeObjectURL(fileUrl), fileUrl = "";
     const canDl = f.size <= FILE_DL_MAX;
-    const wHref = wideFileHash(path, f.machine || "");
-    fvCur = { reqPath: path, path: f.path, machine: f.machine || "", kind: f.kind, size: f.size, blob: f.blob, rawText: "", truncated: false };
+    const wHref = wideFileHash(usedPath, f.machine || "");
+    fvCur = { reqPath: usedPath, path: f.path, machine: f.machine || "", kind: f.kind, size: f.size, blob: f.blob, rawText: "", truncated: false };
+    fvLastReqPath = f.path || usedPath;
+    fvLastMachine = f.machine || "";
     if (f.kind === "image") {
       syncFileBar("fv", { downloadable: canDl, wideHref: wHref });
-      const ext = path.split(".").pop().toLowerCase();
+      const ext = usedPath.split(".").pop().toLowerCase();
       fileUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
       body.innerHTML = `<div class="fv-img"><img src="${fileUrl}" alt=""></div>`;
+      applyFileScroll(body, seq, opts);
       return;
     }
     if (f.kind !== "text") {
@@ -20143,30 +20658,31 @@
     fvCur.truncated = truncated;
     const cut = truncated ? `<p class="fv-note muted">${esc(tx("file.truncatedPreview", "文件有 {size}，这里只预览前 1 MB（点右上角下载可获取完整原件）。", { size: fmtSize(f.size) }))}</p>` : "";
     fvCur.cutHtml = cut;
-    if (CSV_EXT.test(path)) {
-      const isTsv = TSV_EXT.test(path);
+    if (CSV_EXT.test(usedPath)) {
+      const isTsv = TSV_EXT.test(usedPath);
       fvCur.isCsv = true;
       fvCur.csvDelimiter = isTsv ? "\t" : ",";
-      fvCur.viewMode = "table";
-      fvCur.csvPage = 0;
+      fvCur.viewMode = opts.restoreCsvMode === "raw" ? "raw" : "table";
+      fvCur.csvPage = opts.restoringFileNav ? Math.max(0, Number(opts.restoreCsvPage) || 0) : 0;
       fvCur.csvParsed = null;
-      syncFileBar("fv", { langLabel: isTsv ? "TSV" : "CSV", modeSeg: true, activeMode: "table", copyable: true, copyTitle: tx("file.copyFullRaw", "复制完整原文"), downloadable: canDl, wideHref: wHref });
+      syncFileBar("fv", { langLabel: isTsv ? "TSV" : "CSV", modeSeg: true, activeMode: fvCur.viewMode, copyable: true, copyTitle: tx("file.copyFullRaw", "复制完整原文"), downloadable: canDl, wideHref: wHref });
       renderDelimitedStage("fv", fvCur, body, cut);
-      if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || path);
+      applyFileScroll(body, seq, opts);
+      if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || usedPath);
       return;
     }
-    if (MD_EXT.test(path)) {
+    if (MD_EXT.test(usedPath)) {
       syncFileBar("fv", { langLabel: "Markdown", copyable: true, copyTitle: tx("file.copyMd", "复制 Markdown 源码"), downloadable: canDl, wideHref: wHref });
-      body.innerHTML = `<div class="msg assistant fv-md" id="fv-code-src">${md(text)}</div>${cut}`;
+      body.innerHTML = `<div class="msg assistant fv-md" id="fv-code-src">${md(text, { basePath: f.path || usedPath })}</div>${cut}`;
       hydrateRichContent(body);
-      body.scrollTop = body.scrollLeft = 0;
-      if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || path);
+      applyFileScroll(body, seq, opts);
+      if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || usedPath);
       return;
     }
-    const lang = renderCodeBody(body, path, text, cut, "fv-code-src", false);
+    const lang = renderCodeBody(body, usedPath, text, cut, "fv-code-src", false);
     syncFileBar("fv", { langLabel: lang ? lang.label : "", copyable: true, copyTitle: tx("file.copyAll", "复制全文"), downloadable: canDl, wideHref: wHref });
-    body.scrollTop = body.scrollLeft = 0;
-    if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || path);
+    applyFileScroll(body, seq, opts);
+    if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || usedPath);
   }
   async function openWideFile(rawQuery, restore = null) {
     const q = new URLSearchParams(String(rawQuery || "").replace(/^\?/, ""));
@@ -20183,30 +20699,37 @@
       body.innerHTML = `<p class="fv-note muted">${esc(tx("file.missingPath", "缺少文件路径参数。"))}</p>`;
       return;
     }
-    const name = path.split("/").pop() || path;
+    const candidates = buildFileOpenCandidates(path);
+    const primaryPath = candidates[0] || path;
+    const name = primaryPath.split("/").pop() || primaryPath;
     $("#rv-name").textContent = name;
-    $("#rv-path").textContent = (machineHint ? machineName(machineHint) + " · " : "") + path;
+    $("#rv-path").textContent = (machineHint ? machineName(machineHint) + " · " : "") + primaryPath;
     document.title = `${name} · Collie`;
+    if (!candidates.length) {
+      body.innerHTML = renderFileErrorHtml(tx("file.invalidPath", "无效或越界的文件路径，无法打开。"), path, { isWide: true });
+      return;
+    }
     body.innerHTML = `<p class="fv-note muted">${esc(tx("common.reading", "读取中…"))}</p>`;
-    const tries = [...new Set([machineHint, ...fileTries()])];
-    if (VIDEO_EXT.test(path)) {
-      let vf = null;
+    const tries = fileTries(machineHint || null);
+    if (VIDEO_EXT.test(primaryPath)) {
+      let hit = null;
       try {
-        vf = await probeVideoFile(path, tries);
-      } catch (e) { body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
+        hit = await probeVideoFileCandidates(candidates, tries);
+      } catch (e) { body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { isWide: true }); return; }
       if (seq !== wideSeq || view !== "file") return;
-      if (!vf) { body.innerHTML = `<p class="fv-note">${esc(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"))}</p>`; return; }
+      if (!hit) { body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { isWide: true }); return; }
+      const vf = hit.file, usedPath = hit.reqPath;
       const where = (state.machines || []).length > 1 || vf.machine ? machineName(vf.machine) + " · " : "";
       $("#rv-path").textContent = where + vf.path + (vf.size ? " · " + fmtSize(vf.size) : "");
       const canDl = !vf.size || vf.size <= FILE_DL_MAX;
-      const vExt = (cleanAttachName(path).split(".").pop() || "mp4").toUpperCase();
-      rvCur = { reqPath: path, path: vf.path, machine: vf.machine || "", kind: "video", size: vf.size, rawText: "", truncated: false };
+      const vExt = (cleanAttachName(usedPath).split(".").pop() || "mp4").toUpperCase();
+      rvCur = { reqPath: usedPath, path: vf.path, machine: vf.machine || "", kind: "video", size: vf.size, rawText: "", truncated: false };
       syncFileBar("rv", { langLabel: vExt, downloadable: canDl });
       if (vf.tooBig) {
         body.innerHTML = `<p class="fv-note">${esc(tx("file.videoTooBig", "视频超过 100 MB，无法在线预览（可点右上角下载原件）。"))}</p>`;
         return;
       }
-      body.innerHTML = `<div class="rv-video"><video class="att-video-el" controls playsinline webkit-playsinline preload="metadata" width="640" height="360" aria-label="${esc(tx("file.videoAria", "视频 {name}", { name: cleanAttachName(path) }))}"></video></div>`;
+      body.innerHTML = `<div class="rv-video"><video class="att-video-el" controls playsinline webkit-playsinline preload="metadata" width="640" height="360" aria-label="${esc(tx("file.videoAria", "视频 {name}", { name: cleanAttachName(usedPath) }))}"></video></div>`;
       const vid = body.querySelector("video");
       if (vid) {
         const showErr = () => {
@@ -20214,22 +20737,23 @@
           body.innerHTML = `<p class="fv-note">${esc(tx("file.videoCantPlay", "这段视频暂时无法在浏览器直接播放（可点右上角下载原件）。"))}</p>`;
         };
         vid.addEventListener("error", showErr, { once: true });
-        bindVideoSource(vid, path, vf.machine || "", showErr);
+        bindVideoSource(vid, usedPath, vf.machine || "", showErr);
       }
       if (restore) restoreSimpleScroll(sc, restore); else sc.scrollTop = 0;
       return;
     }
-    if (HTML_EXT.test(path)) {
-      let hf = null;
+    if (HTML_EXT.test(primaryPath)) {
+      let hit = null;
       try {
-        hf = await fetchHtmlFile(path, tries);
-      } catch (e) { body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
+        hit = await fetchHtmlFileCandidates(candidates, tries);
+      } catch (e) { body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { isWide: true }); return; }
       if (seq !== wideSeq || view !== "file") return;
-      if (!hf) { body.innerHTML = `<p class="fv-note">${esc(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"))}</p>`; return; }
+      if (!hit) { body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { isWide: true }); return; }
+      const hf = hit.file, usedPath = hit.reqPath;
       const where = (state.machines || []).length > 1 || hf.machine ? machineName(hf.machine) + " · " : "";
       $("#rv-path").textContent = where + hf.path + " · " + fmtSize(hf.size);
       const canDl = hf.size <= FILE_DL_MAX;
-      rvCur = { reqPath: path, path: hf.path, machine: hf.machine || "", kind: "html", size: hf.size, rawText: hf.htmlText, truncated: false };
+      rvCur = { reqPath: usedPath, path: hf.path, machine: hf.machine || "", kind: "html", size: hf.size, rawText: hf.htmlText, truncated: false };
       syncFileBar("rv", { langLabel: "HTML", isHtml: true, copyable: true, copyTitle: tx("file.copyHtml", "复制 HTML 源码"), downloadable: canDl });
       body.classList.add("is-html");
       body.innerHTML = `<iframe class="fv-html-sandbox" style="min-height:calc(var(--vh) - 120px);border:1px solid var(--line);border-radius:12px;" sandbox="${HTML_SANDBOX_ATTR}" referrerpolicy="no-referrer" title="${esc(name)}"></iframe>`;
@@ -20241,22 +20765,23 @@
       }
       return;
     }
-    let f = null;
+    let hit = null;
     try {
-      f = await findFile(path, tries);
-    } catch (e) { body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
+      hit = await findFileCandidates(candidates, tries);
+    } catch (e) { body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { isWide: true }); return; }
     if (seq !== wideSeq || view !== "file") return;
-    if (!f) { body.innerHTML = `<p class="fv-note">${esc(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"))}</p>`; return; }
+    if (!hit) { body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { isWide: true }); return; }
+    const f = hit.file, usedPath = hit.reqPath;
     const where = (state.machines || []).length > 1 || f.machine ? machineName(f.machine) + " · " : "";
     $("#rv-path").textContent = where + f.path + " · " + fmtSize(f.size);
     if (wideFileUrl) URL.revokeObjectURL(wideFileUrl), wideFileUrl = "";
     const canDl = f.size <= FILE_DL_MAX;
-    rvCur = { reqPath: path, path: f.path, machine: f.machine || "", kind: f.kind, size: f.size, blob: f.blob, rawText: "", truncated: false };
+    rvCur = { reqPath: usedPath, path: f.path, machine: f.machine || "", kind: f.kind, size: f.size, blob: f.blob, rawText: "", truncated: false };
     if (f.kind === "image") {
       syncFileBar("rv", { downloadable: canDl });
-      const ext = path.split(".").pop().toLowerCase();
+      const ext = usedPath.split(".").pop().toLowerCase();
       wideFileUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
-      body.innerHTML = `<div class="rv-img"><img src="${wideFileUrl}" alt="${esc(name)}" data-wide-img="${esc(path)}"></div>`;
+      body.innerHTML = `<div class="rv-img"><img src="${wideFileUrl}" alt="${esc(name)}" data-wide-img="${esc(usedPath)}"></div>`;
       if (restore) restoreSimpleScroll(sc, restore); else sc.scrollTop = 0;
       return;
     }
@@ -20272,8 +20797,8 @@
     rvCur.truncated = truncated;
     const cut = truncated ? `<p class="fv-note muted">${esc(tx("file.truncatedView", "文件有 {size}，这里只显示前 1 MB（点右上角下载可获取完整原件）。", { size: fmtSize(f.size) }))}</p>` : "";
     rvCur.cutHtml = cut;
-    if (CSV_EXT.test(path)) {
-      const isTsv = TSV_EXT.test(path);
+    if (CSV_EXT.test(usedPath)) {
+      const isTsv = TSV_EXT.test(usedPath);
       rvCur.isCsv = true;
       rvCur.csvDelimiter = isTsv ? "\t" : ",";
       rvCur.viewMode = "table";
@@ -20281,12 +20806,12 @@
       rvCur.csvParsed = null;
       syncFileBar("rv", { langLabel: isTsv ? "TSV" : "CSV", modeSeg: true, activeMode: "table", copyable: true, copyTitle: tx("file.copyFullRaw", "复制完整原文"), downloadable: canDl });
       renderDelimitedStage("rv", rvCur, body, cut);
-    } else if (MD_EXT.test(path)) {
+    } else if (MD_EXT.test(usedPath)) {
       syncFileBar("rv", { langLabel: "Markdown", copyable: true, copyTitle: tx("file.copyMd", "复制 Markdown 源码"), downloadable: canDl });
-      body.innerHTML = `<article class="msg assistant rv-md" id="rv-code-src">${md(text)}</article>${cut}`;
+      body.innerHTML = `<article class="msg assistant rv-md" id="rv-code-src">${md(text, { basePath: f.path || usedPath })}</article>${cut}`;
       hydrateRichContent(body);
     } else {
-      const lang = renderCodeBody(body, path, text, cut, "rv-code-src", true);
+      const lang = renderCodeBody(body, usedPath, text, cut, "rv-code-src", true);
       syncFileBar("rv", { langLabel: lang ? lang.label : "", copyable: true, copyTitle: tx("file.copyAll", "复制全文"), downloadable: canDl });
     }
     if (restore) restoreSimpleScroll(sc, restore);
@@ -20411,6 +20936,12 @@
       ev.preventDefault();
       goBack();
     }
+  });
+  $("#rv-body")?.addEventListener("click", (ev) => {
+    const backBtn = ev.target.closest?.("[data-rv-nav-back]");
+    if (!backBtn) return;
+    ev.preventDefault();
+    if (navCur > 0) goBack();
   });
   // Images a message carries ("[image:~/.collie/images/….png]", saved from the
   // agent's transcript on its computer) show as thumbnails; tap for the lightbox.
@@ -22204,6 +22735,7 @@
       syncFileBar("fv", { langLabel: "HTML" });
       $("#fv-name").textContent = path.split("/").pop();
       $("#fv-path").textContent = path;
+      $("#fv-path").title = path;
       const body = $("#fv-body");
       body.classList.remove("is-code");
       body.innerHTML = `<iframe class="fv-html-sandbox" sandbox="${sb}"></iframe>`;
@@ -22218,6 +22750,64 @@
       if (win && !win.closed) try { win.close(); } catch {}
       toast(err.message, "attn");
     }
+  }
+  function resolveClickedFileTarget(el, rawPath, rawRelAttr = "") {
+    const inFv = !!el?.closest?.("#file-view");
+    const inRv = view === "file" && !!el?.closest?.("#v-file");
+    const basePath = inFv
+      ? (fvCur?.path || fvCur?.reqPath || fvLastReqPath || "")
+      : (inRv ? (rvCur?.path || rvCur?.reqPath || "") : "");
+    const baseMachine = inFv
+      ? (fvCur?.machine ?? fvLastMachine ?? "")
+      : (inRv ? (rvCur?.machine || "") : undefined);
+    const cwd = fileContextCwd(el);
+    const raw = String(rawPath || "").trim();
+    const rawRel = String(rawRelAttr || "").trim();
+    const parsed = parseLocalLinkTarget(raw, { allowRelative: true, allowSpaces: true });
+    if (!parsed) {
+      return { path: raw, rawRelPath: rawRel, basePath, cwd, machine: baseMachine, inFv, inRv, invalid: true };
+    }
+    if (parsed.isAbs) {
+      const norm = normalizeLocalPath(parsed.path, "");
+      if (!norm) {
+        return { path: raw, rawRelPath: rawRel, basePath, cwd, machine: baseMachine, inFv, inRv, invalid: true };
+      }
+      return { path: norm, rawRelPath: rawRel, basePath, cwd, machine: baseMachine, inFv, inRv, invalid: false };
+    }
+    const norm = basePath
+      ? normalizeLocalPath(parsed.path, basePath)
+      : (cwd && (cwd.startsWith("/") || cwd.startsWith("~/")) ? normalizeLocalPath(parsed.path, cwd + "/_") : null);
+    if (!norm) {
+      const hasParentEscape = parsed.path.split("/").includes("..");
+      if (basePath || hasParentEscape) {
+        return { path: parsed.path, rawRelPath: rawRel || parsed.path, basePath, cwd, machine: baseMachine, inFv, inRv, invalid: true };
+      }
+      return { path: parsed.path, rawRelPath: rawRel || parsed.path, basePath, cwd, machine: baseMachine, inFv, inRv, invalid: false };
+    }
+    return { path: norm, rawRelPath: rawRel || parsed.path, basePath, cwd, machine: baseMachine, inFv, inRv, invalid: false };
+  }
+  function buildFileOpenOrigin(el, resolved) {
+    const extra = {};
+    if (resolved.rawRelPath) extra.rawRelPath = resolved.rawRelPath;
+    if (resolved.basePath) extra.basePath = resolved.basePath;
+    if (resolved.cwd) extra.cwd = resolved.cwd;
+    if (resolved.machine !== undefined) extra.machine = resolved.machine;
+    if (resolved.invalid) extra.invalid = true;
+    if (resolved.inFv) {
+      return { ...extra, fromFileNav: true, preserveReturnStack: true };
+    }
+    if (el.closest?.("#thread-drawer") && activeThreadRoot) {
+      return { ...extra, returnTo: captureThreadReturnTo() };
+    }
+    if (el.closest?.("#notes-pane") && notesOpen) {
+      const ret = captureNotesReturnTo();
+      if (!isWideNotesViewport()) sidePaneOverlay = "";
+      return ret ? { ...extra, returnTo: ret } : (Object.keys(extra).length ? extra : undefined);
+    }
+    if (el.closest?.("#worker-drawer")) {
+      return { ...extra, preserveReturnStack: true };
+    }
+    return Object.keys(extra).length ? extra : undefined;
   }
   document.addEventListener("click", (e) => {
     const t = e.target.closest(".thumb[data-img]");
@@ -22239,25 +22829,23 @@
       e.preventDefault();
       const fp = openBtn.dataset.openFile || "";
       if (fp) {
+        const resolved = resolveClickedFileTarget(openBtn, fp, openBtn.dataset.rawPath || "");
         if (view === "file") {
-          location.hash = wideFileHash(fp, rvCur?.machine || "");
+          if (resolved.invalid) { toast(tx("file.invalidPath", "无效或越界的文件路径，无法打开。"), "attn"); return; }
+          location.hash = wideFileHash(resolved.path, rvCur?.machine || "");
           return;
         }
-        const origin = openBtn.closest?.("#thread-drawer") && activeThreadRoot
-          ? { returnTo: captureThreadReturnTo() }
-          : (openBtn.closest?.("#file-view") || openBtn.closest?.("#worker-drawer"))
-            ? { preserveReturnStack: true }
-            : undefined;
-        openFile(fp, origin);
+        openFile(resolved.path, buildFileOpenOrigin(openBtn, resolved));
       }
       return;
     }
     const a = e.target.closest("a.fpath");
     if (a) {
-      const path = a.dataset.path || "";
-      if (HTML_EXT.test(path)) {
-        const modClick = e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0;
-        const ctxMachine = (view === "file" ? rvCur?.machine : fileContextMachine()) || "";
+      const resolved = resolveClickedFileTarget(a, a.dataset.path || "", a.dataset.rawPath || "");
+      const path = resolved.path;
+      const modClick = e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0;
+      if (!resolved.invalid && HTML_EXT.test(path)) {
+        const ctxMachine = (view === "file" ? rvCur?.machine : (resolved.machine ?? fileContextMachine())) || "";
         const hub = hubOf(ctxMachine);
         if (modClick) {
           if (!hub && (!window.__collieDemo || window.__collieDemoHtmlUrl?.(path))) {
@@ -22277,34 +22865,27 @@
           location.hash = wideFileHash(path, rvCur?.machine || "");
           return;
         }
-        const htmlOrigin = a.closest?.("#thread-drawer") && activeThreadRoot
-          ? { returnTo: captureThreadReturnTo() }
-          : (a.closest?.("#notes-pane") && notesOpen)
-            ? (() => { const ret = captureNotesReturnTo(); if (!isWideNotesViewport()) sidePaneOverlay = ""; return ret ? { returnTo: ret } : undefined; })()
-            : (a.closest?.("#file-view") || a.closest?.("#worker-drawer"))
-              ? { preserveReturnStack: true }
-              : undefined;
-        openFile(path, htmlOrigin);
+        openFile(path, buildFileOpenOrigin(a, resolved));
         return;
       }
       e.preventDefault();
-      if (IMG_EXT.test(path)) {
+      if (!resolved.invalid && IMG_EXT.test(path)) {
         const { items, index } = collectGallery(a, { path });
         openLightbox(items, index);
         return;
       }
+      if (!resolved.invalid && modClick) {
+        const ctxMachine = (view === "file" ? rvCur?.machine : (resolved.machine ?? fileContextMachine())) || "";
+        const href = wideFileHash(path, ctxMachine);
+        const win = window.open(href, "_blank");
+        if (win) { try { win.opener = null; } catch {} return; }
+      }
       if (view === "file") {
+        if (resolved.invalid) { toast(tx("file.invalidPath", "无效或越界的文件路径，无法打开。"), "attn"); return; }
         location.hash = wideFileHash(path, rvCur?.machine || "");
         return;
       }
-      const fileOrigin = a.closest?.("#thread-drawer") && activeThreadRoot
-        ? { returnTo: captureThreadReturnTo() }
-        : (a.closest?.("#notes-pane") && notesOpen)
-          ? (() => { const ret = captureNotesReturnTo(); if (!isWideNotesViewport()) sidePaneOverlay = ""; return ret ? { returnTo: ret } : undefined; })()
-          : (a.closest?.("#file-view") || a.closest?.("#worker-drawer"))
-            ? { preserveReturnStack: true }
-            : undefined;
-      openFile(path, fileOrigin);
+      openFile(path, buildFileOpenOrigin(a, resolved));
       return;
     }
     const wideImg = e.target.closest(".rv-img img[data-wide-img]");
@@ -22935,6 +23516,34 @@
       scrollTop: tdBodyEl ? Math.max(0, Math.round(tdBodyEl.scrollTop || 0)) : 0,
     };
   }
+  function totalDrawerReturnDepth() {
+    return drawerReturnStack.length + (isDrawerReturnStackEnabled() ? fileNavStack.length : 0);
+  }
+  function popFileNavStack(opts = {}) {
+    if (!fileNavStack.length) return false;
+    const fromHistory = !!opts.fromHistory;
+    const targetFileDepth = typeof opts.targetDepth === "number"
+      ? Math.max(0, Math.min(opts.targetDepth - drawerReturnStack.length, fileNavStack.length - 1))
+      : fileNavStack.length - 1;
+    let entry = null;
+    while (fileNavStack.length > targetFileDepth) {
+      entry = fileNavStack.pop();
+    }
+    if (!entry) return false;
+    if (!fromHistory && isDrawerReturnStackEnabled()) {
+      unwindDrawerHistoryTo(totalDrawerReturnDepth());
+    }
+    openFile(entry.reqPath || entry.path, {
+      restoringFileNav: true,
+      preserveReturnStack: true,
+      machine: entry.machine || "",
+      restoreScrollTop: Math.max(0, Number(entry.scrollTop) || 0),
+      restoreScrollLeft: Math.max(0, Number(entry.scrollLeft) || 0),
+      restoreCsvMode: entry.csvMode || "",
+      restoreCsvPage: Math.max(0, Number(entry.csvPage) || 0),
+    });
+    return true;
+  }
   function syncDrawerBackButtons() {
     const top = isDrawerReturnStackEnabled() ? peekDrawerReturn() : null;
     const meta = top ? drawerReturnMeta(top) : null;
@@ -22948,6 +23557,21 @@
     ]) {
       const btn = $(btnId);
       if (!btn) continue;
+      if (kind === "file" && activeKind === "file" && fileNavStack.length > 0) {
+        const prev = fileNavStack[fileNavStack.length - 1];
+        const prevName = prev?.name || cleanAttachName(prev?.path || prev?.reqPath || "");
+        const aria = prevName ? tx("file.navBackTo", "返回 {name}", { name: prevName }) : tx("file.navBack", "返回上一个文件");
+        if (btn.hidden) btn.hidden = false;
+        btn.classList?.add("is-file-nav");
+        btn.parentElement?.classList?.add("has-back");
+        btn.dataset.returnKind = "file";
+        btn.setAttribute("aria-label", aria);
+        btn.title = aria;
+        const lbl = $(lblId);
+        if (lbl) lbl.textContent = prevName || tx("common.back", "返回");
+        continue;
+      }
+      if (kind === "file") btn.classList?.remove("is-file-nav");
       const show = !!(meta && activeKind === kind && meta.kind !== kind);
       if (btn.hidden !== !show) btn.hidden = !show;
       btn.parentElement?.classList?.toggle("has-back", show);
@@ -23150,14 +23774,25 @@
       }
       return view === "collie" && location.hash === "#/collie";
     }
-    if (!isDrawerReturnStackEnabled() || !drawerReturnStack.length) return false;
+    const totalDepth = totalDrawerReturnDepth();
+    if (!isDrawerReturnStackEnabled() || totalDepth <= 0) return false;
     if (view === "collie" && location.hash !== "#/collie") {
+      fileNavStack = [];
       clearDrawerReturnStack({ syncHistory: false });
       return false;
     }
     const targetDepth = currentDrawerHistoryDepth();
-    if (targetDepth < drawerReturnStack.length) {
-      popDrawerReturnStack({ fromHistory: true, targetDepth });
+    if (targetDepth < totalDepth) {
+      if (fileNavStack.length > 0 && targetDepth >= drawerReturnStack.length) {
+        popFileNavStack({ fromHistory: true, targetDepth });
+        return true;
+      }
+      fileNavStack = [];
+      if (drawerReturnStack.length > 0) {
+        popDrawerReturnStack({ fromHistory: true, targetDepth });
+      } else {
+        syncDrawerBackButtons();
+      }
       return true;
     }
     return false;
@@ -23166,6 +23801,7 @@
     $(id)?.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (id === "#fv-return" && popFileNavStack()) return;
       popDrawerReturnStack();
     });
   }
@@ -23405,11 +24041,18 @@
     const switching = !!opts.switching;
     const desktopMode = isDesktopDrawerViewport();
     const dismissAll = !!opts.dismissAll;
+    const hadFileNav = fileNavStack.length > 0;
+    fileNavStack = [];
+    fvCur = null;
+    fvLastReqPath = "";
+    fvLastMachine = "";
     if (!switching && !opts.immediate && !dismissAll && hadFile && isDrawerReturnStackEnabled() && drawerReturnStack.length > 0) {
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
       clearDrawerReturnStack({ syncHistory: dismissAll });
+    } else if (!switching && hadFileNav && isDrawerReturnStackEnabled()) {
+      unwindDrawerHistoryTo(drawerReturnStack.length);
     }
     const ae = document.activeElement;
     if (ae && pane?.contains?.(ae) && typeof ae.blur === "function") ae.blur();
@@ -23484,7 +24127,14 @@
       beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240 });
     }
   }
-  pane?.addEventListener("click", (e) => { if (e.target.closest("[data-fv-close]")) closeFilePane(); });
+  pane?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-fv-nav-back]")) {
+      e.preventDefault();
+      popFileNavStack();
+      return;
+    }
+    if (e.target.closest("[data-fv-close]")) closeFilePane();
+  });
   fileScrim?.addEventListener("click", () => closeFilePane({ dismissAll: true }));
   fvWidenBtn?.addEventListener("click", () => {
     if (!isDesktopDrawerViewport() || pane?.hidden) return;
@@ -25065,7 +25715,7 @@
     const eventsByThread = new Map();
     for (const ev of entries) {
       if (!ev || ev.role !== "event") continue;
-      if (ev.ref && ev.ref !== ROUTER && !ev.ref.startsWith("h:")) {
+      if (ev.ref && ev.ref !== ROUTER && !ev.ref.startsWith("h:") && !isPeerRef(ev.ref)) {
         const t = +new Date(ev.at) || 0;
         if (t > (latestEventAtByName.get(ev.ref) || 0)) latestEventAtByName.set(ev.ref, t);
       }
@@ -25104,7 +25754,7 @@
     const found = new Map(); // name -> { lastMentionAt, structured }
     const record = (rawName, atMs, viaStructured) => {
       const name = typeof rawName === "string" ? rawName.trim() : "";
-      if (!name || THREAD_IGNORED_WORKERS.has(name) || name.startsWith("h:")) return;
+      if (!name || THREAD_IGNORED_WORKERS.has(name) || name.startsWith("h:") || isPeerRef(name)) return;
       if (viaStructured) {
         const known = workerByName.has(name) || liveAgentByName.has(name) || histNames.has(name);
         if (!known) return;
@@ -25782,7 +26432,7 @@
             const artifactsHtml = renderEntryArtifacts(m);
             const bodyHtml = m.role === "user"
               ? `<div class="td-text td-user-text">${rootQuoteHtml}${userText(m.text)}</div>`
-              : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files)}${artifactsHtml}${optsHtml}</div>`;
+              : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files, m.tone === "peer-note")}${artifactsHtml}${optsHtml}</div>`;
             return `<article class="td-node${isBranch ? " is-branch" : ""}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
           <div class="td-rail">${avHtml}</div>
           <div class="td-content">
@@ -28327,24 +28977,36 @@
     }
   }
   function parseMdCacheKey(cacheKey) {
-    if (!cacheKey.startsWith("\u0002")) return { rawKey: cacheKey, opts: null };
-    const rest = cacheKey.slice(1);
+    let s = cacheKey;
+    let basePath = "";
+    if (s.startsWith("\u0004")) {
+      const end = s.indexOf("\u0005");
+      if (end > 0) {
+        basePath = s.slice(1, end);
+        s = s.slice(end + 1);
+      }
+    }
+    const baseOpts = basePath ? { basePath } : null;
+    if (!s.startsWith("\u0002")) return { rawKey: s, opts: baseOpts };
+    const rest = s.slice(1);
     const sep = rest.indexOf("\u0003");
     if (sep >= 0) {
       const exStr = rest.slice(0, sep);
       const excludePathImages = exStr ? new Set(exStr.split("\u001f").filter(Boolean)) : null;
-      return { rawKey: rest.slice(sep + 1), opts: { includePathImages: true, excludePathImages } };
+      return { rawKey: rest.slice(sep + 1), opts: { ...(baseOpts || {}), includePathImages: true, excludePathImages } };
     }
-    return { rawKey: rest, opts: { includePathImages: true } };
+    return { rawKey: rest, opts: { ...(baseOpts || {}), includePathImages: true } };
   }
   function md(src, opts = null) {
     syncMdWorkerCache();
     const includePathImages = !!(opts && opts.includePathImages);
+    const basePath = opts && typeof opts.basePath === "string" ? opts.basePath.trim() : "";
     const rawKey = String(src || "");
     const exArr = includePathImages && opts?.excludePathImages?.size ? [...opts.excludePathImages].sort() : null;
-    const key = includePathImages
+    const basePrefix = basePath ? "\u0004" + basePath + "\u0005" : "";
+    const key = basePrefix + (includePathImages
       ? (exArr ? "\u0002" + exArr.join("\u001f") + "\u0003" + rawKey : "\u0002" + rawKey)
-      : rawKey;
+      : rawKey);
     let out = mdCache.get(key);
     if (out === undefined) {
       const prevCands = _mdCurWorkerCandidates;
@@ -28528,14 +29190,41 @@
     };
   };
   const FILE_LINE_RE = /(?<![A-Za-z0-9_/.~:\\-])((?:~\/|\/|\.\/)?(?:[\w.\-+@%~]+\/)+[\w.\-+@%~]+\.[A-Za-z][A-Za-z0-9]{0,9}(?:#L\d+(?:-L?\d+)?|:\d+(?:[-:]\d+)?))(?![A-Za-z0-9_\/])/g;
-  function parseFileLineRef(raw) {
-    if (!raw || raw.includes("://") || raw.includes("//") || /[\s<>"'`*?;$&|()\\]/.test(raw)) return null;
-    const lm = raw.match(/(?:#L(\d+(?:-L?\d+)?)|:(\d+(?:[-:]\d+)?))$/i);
+  const REL_FILE_RE = /(^|[\s(（：，、；>;])((?:\.\.?\/)(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*[\w.\-+@%~\u4e00-\u9fff]+\.[A-Za-z][A-Za-z0-9]{0,9}(?:#L\d+(?:-L?\d+)?|#[\w.\-]+|:\d+(?:[-:]\d+)?)?)(?![\w\/])/g;
+  const KNOWN_INLINE_EXT_RE = /\.(?:md|markdown|mdx|html?|csv|tsv|txt|pdf|json|ya?ml|toml|xml|js|mjs|cjs|ts|tsx|jsx|go|py|rs|java|kt|c|cc|cpp|h|hpp|sh|bash|zsh|sql|css|scss|ini|env|rb|php|swift|dart|vue|svelte|diff|patch|log|png|jpe?g|webp|gif|svg|avif|mp4|mov|webm|m4v)$/i;
+  const SINGLE_FILE_EXT_RE = /\.(?:md|markdown|mdx|html?|csv|tsv|txt|pdf|png|jpe?g|webp|gif|svg)$/i;
+  function parseFileLineRef(raw, basePath = "") {
+    if (!raw || /[\s<>"'`*?;$&|()\\]/.test(raw)) return null;
+    let src = raw;
+    if (basePath && /^file:\/\//i.test(src)) {
+      const rest = src.slice(7);
+      if (/^localhost\//i.test(rest)) src = rest.slice(9);
+      else if (rest.startsWith("/") || rest.startsWith("~/")) src = rest;
+      else return null;
+    }
+    if (src.includes("://") || src.includes("//")) return null;
+    const lm = src.match(/(?:#L(\d+(?:-L?\d+)?)|:(\d+(?:[-:]\d+)?))$/i);
     if (!lm) return null;
     const lineRaw = lm[1] || lm[2];
     const lineSuffix = lm[0];
-    const base = raw.slice(0, -lineSuffix.length);
+    const base = src.slice(0, -lineSuffix.length);
     if (!base || base.startsWith("http:") || base.startsWith("https:")) return null;
+    if (basePath) {
+      if (!/^(?:~\/|\/|\.\.?\/)?(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(base)) {
+        return null;
+      }
+      if (!base.includes("/") && !SINGLE_FILE_EXT_RE.test(base)) return null;
+      const isAbs = base.startsWith("/") || base.startsWith("~/");
+      const resolved = isAbs ? normalizeLocalPath(base, "") : normalizeLocalPath(base, basePath);
+      if (!resolved) return null;
+      return {
+        path: resolved,
+        rawPath: isAbs ? "" : base,
+        displayPath: base,
+        line: lineRaw,
+        displayLine: lm[1] ? "#L" + lm[1] : ":" + lm[2],
+      };
+    }
     if (!/^(?:~\/|\/|\.\/)?(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(base)) {
       return null;
     }
@@ -28546,18 +29235,58 @@
   }
   function renderFileLinePill(ref) {
     const ep = esc(ref.path);
+    const dispRaw = ref.displayPath || ref.path;
+    const disp = esc(dispRaw);
+    const rawAttr = ref.rawPath && ref.rawPath !== ref.path ? ` data-raw-path="${esc(ref.rawPath)}"` : "";
     const tip = tx("md.openFileLine", "打开文件 {path} 第 {line} 行", { path: ref.path, line: ref.line });
-    return `<a ${fileLinkAttrs(ref.path, ep, esc(tip), "has-code-link")} data-line="${esc(ref.line)}"><code class="code-link is-fref"><span class="fref-path">${ep}</span><span class="fref-line">${esc(ref.displayLine)}</span></code></a>`;
-  }
-  function parseInlineCodePath(raw) {
-    if (!raw || raw.includes("://") || raw.includes("//") || /[\s<>"'`*?;$&|()\\]/.test(raw)) return "";
-    const base = raw.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:[-:]\d+)?)$/i, "");
-    if (!/^(?:~\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*|\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+)[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(base)) {
-      return "";
+    const parts = compactFilePathParts(dispRaw);
+    if (!parts.compact) {
+      return `<a ${fileLinkAttrs(ref.path, ep, esc(tip), "has-code-link")}${rawAttr} data-line="${esc(ref.line)}"><code class="code-link is-fref"><span class="fref-path">${disp}</span><span class="fref-line">${esc(ref.displayLine)}</span></code></a>`;
     }
-    const segs = (base.startsWith("~/") ? base.slice(2) : base.slice(1)).split("/");
-    if (segs.some((seg) => !seg || seg === "." || /^\.{2,}$/.test(seg))) return "";
-    return base;
+    const dirTail = parts.dir ? `<span class="fpath-sep" aria-hidden="true">·</span><span class="fpath-dir">${esc(parts.dir)}</span>` : "";
+    return `<a ${fileLinkAttrs(ref.path, ep, esc(tip), "has-code-link is-compact-path")}${rawAttr} data-line="${esc(ref.line)}"><code class="code-link is-fref is-compact-path"><span class="fref-path"><span class="fpath-name">${esc(parts.name)}</span></span><span class="fref-line">${esc(ref.displayLine)}</span>${dirTail}</code></a>`;
+  }
+  function parseInlineCodePath(raw, basePath = "") {
+    if (!raw || /[\s<>"'`*?;$&|()\\]/.test(raw)) return "";
+    if (!basePath) {
+      if (raw.includes("://") || raw.includes("//")) return "";
+      const base = raw.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:[-:]\d+)?)$/i, "");
+      if (!/^(?:~\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*|\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+)[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(base)) {
+        return "";
+      }
+      const segs = (base.startsWith("~/") ? base.slice(2) : base.slice(1)).split("/");
+      if (segs.some((seg) => !seg || seg === "." || /^\.{2,}$/.test(seg))) return "";
+      return base;
+    }
+    const parsed = parseLocalLinkTarget(raw, { allowRelative: true });
+    if (!parsed) return "";
+    const p = parsed.path;
+    if (p.startsWith("~/") || p.startsWith("/")) {
+      if (!/^(?:~\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*|\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+)[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) {
+        return "";
+      }
+      const resolved = normalizeLocalPath(p, "");
+      return resolved ? { path: resolved, rawPath: "" } : "";
+    }
+    if (p.startsWith("./") || p.startsWith("../")) {
+      if (!/^(?:\.\.?\/)+(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) {
+        return "";
+      }
+      const resolved = normalizeLocalPath(p, basePath);
+      return resolved ? { path: resolved, rawPath: p } : "";
+    }
+    if (p.includes("/")) {
+      if (!/^(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) {
+        return "";
+      }
+      if (!KNOWN_INLINE_EXT_RE.test(p)) return "";
+      const resolved = normalizeLocalPath(p, basePath);
+      return resolved ? { path: resolved, rawPath: p } : "";
+    }
+    if (!/^[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) return "";
+    if (!SINGLE_FILE_EXT_RE.test(p)) return "";
+    const resolved = normalizeLocalPath(p, basePath);
+    return resolved ? { path: resolved, rawPath: p } : "";
   }
   function isPureHttpUrl(raw) {
     if (!/^https?:\/\/[^\x00-\x20<>"'`]+$/i.test(raw)) return false;
@@ -30352,8 +31081,8 @@
       : "";
     return `<div class="md-gallery ${sizeCls}" data-count="${n}" role="group" aria-label="${esc(tx("md.galleryAria", "图片画廊（{n} 张）", { n }))}">${tilesHtml}${hiddenHtml}</div>`;
   }
-  const MD_IMG_TOKEN_RE = /!\[([^\]\n]*)\]\((?:(https?:\/\/(?:[^()\s"]|\([^()\s"]*\))+)|(?:file:\/\/)?((?:\/|~\/)[^)\s"#]+)(?:#[^)\s"]*)?)\)/g;
-  function parseImageOnlyLine(escapedLine) {
+  const MD_IMG_TOKEN_RE = /!\[([^\]\n]*)\]\((?:(https?:\/\/(?:[^()\s"]|\([^()\s"]*\))+)|(&lt;(?:(?!&gt;)[^\n])+&gt;|(?:[^()\s]|\([^()\s]*\))+))(?:\s+(?:&quot;(?:(?!&quot;)[^\n])*&quot;|&#39;(?:(?!&#39;)[^\n])*&#39;))?\)/g;
+  function parseImageOnlyLine(escapedLine, basePath = "") {
     const trimmed = String(escapedLine || "").trim();
     if (!trimmed || !trimmed.includes("![")) return null;
     MD_IMG_TOKEN_RE.lastIndex = 0;
@@ -30365,10 +31094,11 @@
       if (m[2]) {
         items.push({ url: unesc(m[2]), alt });
       } else if (m[3]) {
-        let p = unesc(m[3]).replace(/:\d+(?:[-:]\d+)?$/, "");
-        try { p = decodeURI(p); } catch {}
-        if (!IMG_EXT.test(p)) return null;
-        items.push({ path: p, alt });
+        const parsed = parseLocalLinkTarget(unesc(m[3]), { allowRelative: !!basePath });
+        if (!parsed) return null;
+        const resolved = parsed.isAbs ? normalizeLocalPath(parsed.path, "") : normalizeLocalPath(parsed.path, basePath);
+        if (!resolved || !IMG_EXT.test(resolved)) return null;
+        items.push({ path: resolved, alt });
       }
       pos = MD_IMG_TOKEN_RE.lastIndex;
     }
@@ -30386,6 +31116,7 @@
     const blocks = [];
     const mdImgPaths = new Set();
     const rawSrc = String(src || "");
+    const basePath = opts && typeof opts.basePath === "string" ? opts.basePath.trim() : "";
     const applyInlineStyle = (t) => t
       .replace(MD_MARK_RE, '<mark class="md-mark">$1</mark>')
       .replace(/\*\*\*([^*\n]+?)\*\*\*/g, "<strong><em>$1</em></strong>")
@@ -30416,14 +31147,25 @@
               c = c.slice(1, -1);
             }
             const raw = unesc(c).trim();
-            const fref = parseFileLineRef(raw);
+            const prevOpenBr = s.lastIndexOf("[", i - 1);
+            const prevCloseBr = s.lastIndexOf("]", i - 1);
+            const nextCloseBr = s.indexOf("]", close + ticks);
+            const insideMdLink = prevOpenBr > prevCloseBr && nextCloseBr >= close + ticks && s[nextCloseBr + 1] === "(";
+            if (insideMdLink) {
+              scanned += keep(`<code>${c}</code>`);
+              i = close + ticks;
+              continue;
+            }
+            const fref = parseFileLineRef(raw, basePath);
             if (fref) {
               scanned += keep(renderFileLinePill(fref));
             } else {
-              const cleanP = parseInlineCodePath(raw);
+              const parsedCodePath = parseInlineCodePath(raw, basePath);
+              const cleanP = typeof parsedCodePath === "string" ? parsedCodePath : (parsedCodePath?.path || "");
+              const rawRelP = typeof parsedCodePath === "object" && parsedCodePath ? (parsedCodePath.rawPath || "") : "";
               if (cleanP) {
-                const ep = esc(cleanP);
-                scanned += keep(`<a ${fileLinkAttrs(cleanP, ep, tx("file.openThisFile", "打开这个文件"), "has-code-link")}><code class="code-link">${c}</code></a>`);
+                const rawAttr = rawRelP && rawRelP !== cleanP ? ` data-raw-path="${esc(rawRelP)}"` : "";
+                scanned += keep(renderInlineFilePathLink(cleanP, c, true, rawAttr, rawRelP));
               } else if (isPureHttpUrl(raw)) {
                 const eu = esc(raw);
                 scanned += keep(`<a class="url has-code-link" href="${eu}" target="_blank" rel="noopener noreferrer" title="${eu}"><code class="code-link">${c}</code></a>`);
@@ -30527,13 +31269,16 @@
           const loadCls = decodedThumbs.has(rawU) ? "" : " is-img-loading";
           return keep(`<button type="button" class="md-img-btn" data-img-url="${eu}" data-img-alt="${alt}" aria-label="${alt || esc(tx("file.viewImg", "查看大图"))}"><img class="md-img${loadCls}" src="${eu}" alt="${alt}" loading="lazy" decoding="async"></button>`);
         })
-        .replace(/!\[([^\]\n]*)\]\((?:file:\/\/)?((?:\/|~\/)[^)\s"#]+)(?:#[^)\s"]*)?\)/g, (_, alt, p) => {
-          p = unesc(p).replace(/:\d+(?:[-:]\d+)?$/, "");
-          try { p = decodeURI(p); } catch {}
-          const ep = esc(p);
-          if (!IMG_EXT.test(p)) return keep(`<a ${fileLinkAttrs(p, ep, ep)}>${alt || ep}</a>`);
-          mdImgPaths.add(p);
-          return keep(`<button type="button" class="thumb md-thumb" data-img="${ep}" data-img-alt="${alt}" aria-label="${alt || esc(tx("file.viewImgTip", "查看大图 {name}", { name: p.split("/").pop() || tx("lb.image", "图片") }))}"><img alt="${alt}" decoding="async"${thumbImgAttrs(p, "md-img")}></button>`);
+        .replace(/!\[([^\]\n]*)\]\((&lt;(?:(?!&gt;)[^\n])+&gt;|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:&quot;(?:(?!&quot;)[^\n])*&quot;|&#39;(?:(?!&#39;)[^\n])*&#39;))?\)/g, (full, alt, rawTargetEsc) => {
+          const parsed = parseLocalLinkTarget(unesc(rawTargetEsc), { allowRelative: !!basePath });
+          if (!parsed) return full;
+          const resolved = parsed.isAbs ? normalizeLocalPath(parsed.path, "") : normalizeLocalPath(parsed.path, basePath);
+          if (!resolved) return full;
+          const ep = esc(resolved);
+          const rawAttr = !parsed.isAbs ? ` data-raw-path="${esc(parsed.path)}"` : "";
+          if (!IMG_EXT.test(resolved)) return keep(alt ? `<a ${fileLinkAttrs(resolved, ep, ep)}${rawAttr}>${alt}</a>` : renderInlineFilePathLink(resolved, ep, false, rawAttr, !parsed.isAbs ? parsed.path : ""));
+          mdImgPaths.add(resolved);
+          return keep(`<button type="button" class="thumb md-thumb" data-img="${ep}" data-img-alt="${alt}" aria-label="${alt || esc(tx("file.viewImgTip", "查看大图 {name}", { name: resolved.split("/").pop() || tx("lb.image", "图片") }))}"><img alt="${alt}" decoding="async"${thumbImgAttrs(resolved, "md-img")}></button>`);
         })
         .replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^()\s"]|\([^()\s"]*\))+)\)/g, (_, l, u) => {
           const rawU = unesc(u);
@@ -30543,25 +31288,43 @@
           }
           return keep(`<a href="${u}" target="_blank" rel="noopener noreferrer">${applyInlineStyle(l)}</a>`);
         })
-        // [MergeStatus.tsx](file:///…/MergeStatus.tsx#L67-L84): the name, opening the file.
-        .replace(/\[([^\]\n]+)\]\((?:file:\/\/)?((?:\/|~\/)[^)\s"#]+)(?:#[^)\s"]*)?\)/g, (_, label, p) => {
-          p = unesc(p).replace(/:\d+(?:[-:]\d+)?$/, "");
-          try { p = decodeURI(p); } catch {}
-          const ep = esc(p);
-          return keep(`<a ${fileLinkAttrs(p, ep, ep)}>${applyInlineStyle(label)}</a>`);
+        // Local Markdown links: [MergeStatus.tsx](file:///…/MergeStatus.tsx#L67-L84), [foo](./foo.md), [bar](../bar.md), [baz](sub/baz.md#L10)
+        .replace(/\[([^\]\n]+)\]\((&lt;(?:(?!&gt;)[^\n])+&gt;|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:&quot;(?:(?!&quot;)[^\n])*&quot;|&#39;(?:(?!&#39;)[^\n])*&#39;))?\)/g, (full, label, rawTargetEsc) => {
+          const parsed = parseLocalLinkTarget(unesc(rawTargetEsc), { allowRelative: !!basePath });
+          if (!parsed) return full;
+          const resolved = parsed.isAbs ? normalizeLocalPath(parsed.path, "") : normalizeLocalPath(parsed.path, basePath);
+          if (!resolved) return full;
+          const ep = esc(resolved);
+          const rawAttr = !parsed.isAbs ? ` data-raw-path="${esc(parsed.path)}"` : "";
+          const lineAttr = parsed.line ? ` data-line="${esc(parsed.line)}"` : "";
+          if (parsed.isAbs && !parsed.line && unesc(label).trim() === resolved) {
+            return keep(renderInlineFilePathLink(resolved, ep, false, rawAttr + lineAttr));
+          }
+          return keep(`<a ${fileLinkAttrs(resolved, ep, ep)}${rawAttr}${lineAttr}>${applyInlineStyle(label)}</a>`);
         })
         .replace(URL_RE, (m) => {
           const hit = linkifyUrlMatch(m);
           return hit ? keep(hit.anchor) + hit.suffix : m;
         })
         .replace(FILE_LINE_RE, (m) => {
-          const fref = parseFileLineRef(unesc(m));
+          const fref = parseFileLineRef(unesc(m), basePath);
           return fref ? keep(renderFileLinePill(fref)) : m;
         })
         .replace(FILE_RE, (_, pre, p) => {
           const rawP = unesc(p);
-          return `${pre}${keep(`<a ${fileLinkAttrs(rawP, p, tx("file.openThisFile", "打开这个文件"))}>${p}</a>`)}`;
+          return `${pre}${keep(renderInlineFilePathLink(rawP, p, false))}`;
         });
+      if (basePath) {
+        r = r.replace(REL_FILE_RE, (full, pre, rawP) => {
+          const parsed = parseLocalLinkTarget(unesc(rawP), { allowRelative: true });
+          if (!parsed || parsed.isAbs) return full;
+          const resolved = normalizeLocalPath(parsed.path, basePath);
+          if (!resolved) return full;
+          const ep = esc(resolved);
+          const lineAttr = parsed.line ? ` data-line="${esc(parsed.line)}"` : "";
+          return `${pre}${keep(`<a ${fileLinkAttrs(resolved, ep, ep)} data-raw-path="${esc(parsed.path)}"${lineAttr}>${rawP}</a>`)}`;
+        });
+      }
       r = applyInlineStyle(r);
       while (r.includes("\u0001")) r = r.replace(/\u0001(\d+)\u0001/g, (_, n) => stash[+n]);
       return r;
@@ -30673,7 +31436,7 @@
           }
         }
         // Standalone Markdown image lines -> unified adaptive .md-gallery
-        const imgItems = parseImageOnlyLine(line);
+        const imgItems = parseImageOnlyLine(line, basePath);
         if (imgItems) {
           flushPara(); flushList();
           for (const it of imgItems) {
@@ -30686,7 +31449,7 @@
           if (!line.trim()) {
             let nextIdx = li + 1;
             while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
-            if (nextIdx < lines.length && parseImageOnlyLine(lines[nextIdx])) continue;
+            if (nextIdx < lines.length && parseImageOnlyLine(lines[nextIdx], basePath)) continue;
             if (nextIdx >= lines.length && trailingImgs?.length) continue;
           }
           flushGallery();
@@ -31800,7 +32563,8 @@
     }
     return set;
   }
-  function renderCollieBody(t, files = null) {
+  function renderCollieBody(t, files = null, peerNote = false) {
+    if (peerNote) return md(t);
     const excludePathImages = explicitImagePathSet(files);
     return md(t, excludePathImages ? { includePathImages: true, excludePathImages } : { includePathImages: true });
   }
@@ -31824,7 +32588,7 @@
         const fref = parseFileLineRef(unesc(m));
         return fref ? keep(renderFileLinePill(fref)) : m;
       })
-      .replace(FILE_RE, (_, pre, p) => `${pre}${keep(`<a ${fileLinkAttrs(unesc(p), p, tx("file.openThisFile", "打开这个文件"))}>${p}</a>`)}`);
+      .replace(FILE_RE, (_, pre, p) => `${pre}${keep(renderInlineFilePathLink(unesc(p), p, false))}`);
     while (out.includes("\u0001")) out = out.replace(/\u0001(\d+)\u0001/g, (_, n) => stash[+n]);
     return out;
   };

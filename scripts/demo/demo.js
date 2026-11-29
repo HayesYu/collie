@@ -156,7 +156,7 @@
       primary_addr: "http://192.168.1.42:7788",
       mode: "advise",
       status: "active",
-      protocol_ver: 1,
+      protocol_ver: 2,
       today_count: 2,
       last_ok_at: ago(4),
       last_active_at: ago(6),
@@ -171,7 +171,7 @@
       primary_addr: "http://192.168.1.58:7788",
       mode: "notify",
       status: "active",
-      protocol_ver: 1,
+      protocol_ver: 2,
       today_count: 1,
       last_ok_at: ago(18),
       last_active_at: ago(28),
@@ -1215,7 +1215,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           if (Array.isArray(obj.a) && obj.a[0]) parsedAddr = obj.a[0].includes("://") ? obj.a[0] : "http://" + obj.a[0];
         }
       } catch {}
-      const np = { id, hub_id: parsedHubId, name: body.name || parsedName || (window.CollieI18n?.getLang?.() === "en" ? "New Pal" : "新狗友"), addrs: [parsedAddr], primary_addr: parsedAddr, mode: body.mode || "advise", status: "pending_outgoing", protocol_ver: 1, today_count: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+      const np = { id, hub_id: parsedHubId, name: body.name || parsedName || (window.CollieI18n?.getLang?.() === "en" ? "New Pal" : "新狗友"), addrs: [parsedAddr], primary_addr: parsedAddr, mode: body.mode || "advise", status: "pending_outgoing", protocol_ver: 2, today_count: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
       demoPeers.push(np);
       pushAll();
       return json({ ok: true, pending: true, peer: np });

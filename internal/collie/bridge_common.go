@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -565,8 +566,25 @@ func buildBridgeResumeArgv(kind, bypassFlag string, supportsEffort bool, cfg acp
 	return argv
 }
 
-func reportBridgeAgent(sock, paneID, source, kind, state, msg, sid, logPath string, resumeArgv []string, seq *atomic.Int64) {
+func drainBridgeReplies(ch <-chan string) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func reportBridgeAgent(mu *sync.Mutex, sock, paneID, source, kind, state, msg, sid, logPath string, resumeArgv []string, seq *atomic.Int64, allow func() bool) {
 	if sock == "" || paneID == "" {
+		return
+	}
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if allow != nil && !allow() {
 		return
 	}
 	n := seq.Add(1)
@@ -602,9 +620,13 @@ func reportBridgeAgent(sock, paneID, source, kind, state, msg, sid, logPath stri
 	}
 }
 
-func reportBridgeSession(sock, paneID, source, kind, sid, logPath string, resumeArgv []string, seq *atomic.Int64) {
+func reportBridgeSession(mu *sync.Mutex, sock, paneID, source, kind, sid, logPath string, resumeArgv []string, seq *atomic.Int64) {
 	if sock == "" || paneID == "" || sid == "" {
 		return
+	}
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
 	}
 	n := seq.Add(1)
 	params := map[string]any{
@@ -622,9 +644,13 @@ func reportBridgeSession(sock, paneID, source, kind, sid, logPath string, resume
 	_ = callHerdrSocket(sock, kind, n, "pane.report_agent_session", params)
 }
 
-func reportBridgeRelease(sock, paneID, source, kind string, seq *atomic.Int64) {
+func reportBridgeRelease(mu *sync.Mutex, sock, paneID, source, kind string, seq *atomic.Int64) {
 	if sock == "" || paneID == "" {
 		return
+	}
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
 	}
 	n := seq.Add(1)
 	_ = callHerdrSocket(sock, kind, n, "pane.release_agent", map[string]any{

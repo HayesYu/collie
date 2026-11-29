@@ -628,9 +628,136 @@ func (s *Server) superClap(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var richVisualFenceLangs = map[string]bool{
+	"metrics":   true,
+	"steps":     true,
+	"mermaid":   true,
+	"svg":       true,
+	"html-card": true,
+}
+
+// stripRichBlocksForLen removes fenced rich visual blocks (metrics/steps/mermaid/
+// svg/html-card) and collapsed <details> bodies (keeping visible <summary> text)
+// so replyLen measures only the human-visible prose summary.
+func stripRichBlocksForLen(s string) string {
+	// 1. Strip fenced rich visual blocks line-by-line.
+	lines := strings.Split(s, "\n")
+	kept := make([]string, 0, len(lines))
+	inRich := false
+	var fenceChar byte
+	fenceLen := 0
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if !inRich {
+			if len(trim) >= 3 && (trim[0] == '`' || trim[0] == '~') {
+				ch := trim[0]
+				n := 0
+				for n < len(trim) && trim[n] == ch {
+					n++
+				}
+				if n >= 3 {
+					info := strings.Fields(strings.TrimSpace(trim[n:]))
+					if len(info) > 0 && richVisualFenceLangs[strings.ToLower(info[0])] {
+						inRich = true
+						fenceChar = ch
+						fenceLen = n
+						continue
+					}
+				}
+			}
+			kept = append(kept, line)
+		} else {
+			if len(trim) >= fenceLen && trim[0] == fenceChar {
+				allFence := true
+				for i := 0; i < len(trim); i++ {
+					if trim[i] != fenceChar {
+						allFence = false
+						break
+					}
+				}
+				if allFence {
+					inRich = false
+				}
+			}
+		}
+	}
+	out := strings.Join(kept, "\n")
+
+	// 2. Replace <details ...>...</details> with only its visible <summary> text.
+	var b strings.Builder
+	rem := out
+	for {
+		low := strings.ToLower(rem)
+		idx := strings.Index(low, "<details")
+		if idx < 0 {
+			b.WriteString(rem)
+			break
+		}
+		afterTag := idx + len("<details")
+		if afterTag < len(rem) {
+			c := rem[afterTag]
+			if c != '>' && c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '/' {
+				b.WriteString(rem[:afterTag])
+				rem = rem[afterTag:]
+				continue
+			}
+		}
+		b.WriteString(rem[:idx])
+		openGT := strings.IndexByte(rem[afterTag:], '>')
+		if openGT < 0 {
+			break
+		}
+		bodyStart := afterTag + openGT + 1
+		closeIdx := strings.Index(strings.ToLower(rem[bodyStart:]), "</details>")
+		var inner string
+		if closeIdx < 0 {
+			inner = rem[bodyStart:]
+			rem = ""
+		} else {
+			inner = rem[bodyStart : bodyStart+closeIdx]
+			rem = rem[bodyStart+closeIdx+len("</details>"):]
+		}
+		if summary := extractDetailsSummary(inner); summary != "" {
+			b.WriteByte(' ')
+			b.WriteString(summary)
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	return b.String()
+}
+
+func extractDetailsSummary(inner string) string {
+	low := strings.ToLower(inner)
+	start := strings.Index(low, "<summary")
+	if start < 0 {
+		return ""
+	}
+	after := start + len("<summary")
+	if after < len(inner) {
+		c := inner[after]
+		if c != '>' && c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			return ""
+		}
+	}
+	gt := strings.IndexByte(inner[after:], '>')
+	if gt < 0 {
+		return ""
+	}
+	contentStart := after + gt + 1
+	end := strings.Index(strings.ToLower(inner[contentStart:]), "</summary>")
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(inner[contentStart : contentStart+end])
+}
+
 // replyLen is a reply's length as people read it: each Chinese/Japanese/Korean
 // character counts one, and so does each run of Latin text (a word).
+// Fenced rich visual blocks and collapsed <details> bodies are excluded.
 func replyLen(s string) int {
+	s = stripRichBlocksForLen(s)
 	n, cjk := 0, 0
 	for _, f := range strings.Fields(s) {
 		ascii := true

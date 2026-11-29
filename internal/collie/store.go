@@ -138,6 +138,9 @@ type Entry struct {
 	// Claps records lightweight user applause on a Collie reply (0..maxEntryClaps);
 	// purely a zero-token UI/memory signal that never wakes the router or creates triggers.
 	Claps int `json:"claps,omitempty"`
+	// suppressFeishuMention silences <at> push on Feishu cards for low-urgency
+	// replies (e.g. peer FYI change notices) while preserving interactive buttons.
+	suppressFeishuMention bool
 }
 
 const maxEntryClaps = 50

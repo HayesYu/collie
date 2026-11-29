@@ -207,7 +207,7 @@ assert.ok(cssSrc.includes("#v-collie.is-parked") && cssSrc.includes("contain: st
 assert.ok(cssSrc.includes(".pm-qr-plate") && cssSrc.includes("width: 138px") && cssSrc.includes("height: 138px"), "peer QR plate must keep stable dimensions to prevent tab/mode flicker");
 assert.ok(cssSrc.includes('dialog.int-sheet[data-modal-kind="peers"]') && cssSrc.includes("max-height: min(680px, calc(100dvh - 40px))") && !cssSrc.includes("min-height: min(620px, calc(var(--vh) - 180px))"), "peer modal must enforce clean max-height and flex scroll without clipping");
 assert.ok(!appSrc.includes("窄权令牌存 secrets.json"), "peer modal must never expose secrets.json engineering jargon");
-assert.ok(appSrc.includes("先查清，草稿给我审") && appSrc.includes("只留便签，不自动回复") && appSrc.includes("查完给方案，批准再干活"), "peer reception modes must use plain human language");
+assert.ok(appSrc.includes("只读协查与知会") && appSrc.includes("只留便签，不唤醒 Collie") && appSrc.includes("协查并可提议执行"), "peer reception modes must use plain human language");
 assert.ok(cssSrc.includes(".app.has-thread #v-collie .viewer") && cssSrc.includes(".is-main-focused"), "desktop side-by-side thread drawer must gently dim left main stream and restore on hover/focus/click");
 assert.ok(cssSrc.includes(".mine-media") && cssSrc.includes(".msg.user.is-media-only"), "user image messages must render detached rounded media cards above compact text bubble or standalone without dark box");
 assert.ok(appSrc.includes("function syncPeerModalTabs") && appSrc.includes("function patchPeerQRCard") && appSrc.includes("invitesByMode"), "peer modal must mount once, cache invites, and patch in-place");

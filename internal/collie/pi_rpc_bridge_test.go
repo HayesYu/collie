@@ -584,3 +584,262 @@ for raw in sys.stdin:
 		t.Fatalf("Esc did not send clear_queue + abort in order:\n%s", out)
 	}
 }
+
+func TestPiBridgeConcurrentToolAndDialogGuards(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	fakeSock := filepath.Join(tmp, "herdr.sock")
+
+	ln, err := net.Listen("unix", fakeSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	type herdrEvent struct {
+		Seq     int64
+		State   string
+		Message string
+	}
+	var rpcMu sync.Mutex
+	var events []herdrEvent
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				line, err := r.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req map[string]any
+				if json.Unmarshal(line, &req) == nil {
+					if req["method"] == "pane.report_agent" {
+						if p, ok := req["params"].(map[string]any); ok {
+							seqF, _ := p["seq"].(float64)
+							st, _ := p["state"].(string)
+							msg, _ := p["message"].(string)
+							rpcMu.Lock()
+							events = append(events, herdrEvent{Seq: int64(seqF), State: st, Message: msg})
+							rpcMu.Unlock()
+						}
+					}
+					resp, _ := json.Marshal(map[string]any{"id": req["id"], "result": map[string]any{"type": "ok"}})
+					_, _ = c.Write(append(resp, '\n'))
+				}
+			}(conn)
+		}
+	}()
+
+	rpcInR, rpcInW := io.Pipe()
+	defer rpcInR.Close()
+	defer rpcInW.Close()
+
+	var sentMu sync.Mutex
+	var sentFrames []map[string]any
+	sentDone := make(chan struct{})
+	go func() {
+		defer close(sentDone)
+		sc := bufio.NewScanner(rpcInR)
+		for sc.Scan() {
+			var f map[string]any
+			if json.Unmarshal(sc.Bytes(), &f) == nil {
+				sentMu.Lock()
+				sentFrames = append(sentFrames, f)
+				sentMu.Unlock()
+			}
+		}
+	}()
+
+	var out bytes.Buffer
+	b := &piRPCBridge{
+		herdrSock:   fakeSock,
+		paneID:      "w10:p1",
+		rpcIn:       rpcInW,
+		stdout:      &out,
+		stderr:      &out,
+		toolNames:   map[string]string{},
+		permReply:   make(chan string, 4),
+		done:        make(chan struct{}),
+		sessionID:   "pi-race-1",
+		working:     true,
+		promptQueue: make(chan string, 4),
+	}
+	defer close(b.done)
+
+	b.reportAgent("working", "Thinking…")
+
+	mustJSON := func(v any) []byte {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	waitForEventCount := func(want int) {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			rpcMu.Lock()
+			n := len(events)
+			rpcMu.Unlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d herdr events", want)
+	}
+	waitForActiveDialog := func(notID string) string {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			b.stateMu.Lock()
+			dlg := b.activeDialog
+			b.stateMu.Unlock()
+			if dlg != nil && dlg.ID != notID {
+				return dlg.ID
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for activeDialog (not %q)", notID)
+		return ""
+	}
+
+	// 1) Fire two concurrent extension UI dialogs.
+	b.dispatchLine(mustJSON(map[string]any{
+		"type":    "extension_ui_request",
+		"id":      "dlg-1",
+		"method":  "confirm",
+		"title":   "Apply patch?",
+		"message": "Modify main.go",
+	}))
+	firstID := waitForActiveDialog("")
+	waitForEventCount(2) // working("Thinking…"), blocked(dlg-1)
+	b.dispatchLine(mustJSON(map[string]any{
+		"type":    "extension_ui_request",
+		"id":      "dlg-2",
+		"method":  "select",
+		"title":   "Target env",
+		"options": []string{"Dev", "Staging"},
+	}))
+	time.Sleep(30 * time.Millisecond)
+
+	b.stateMu.Lock()
+	curDlg := b.activeDialog
+	b.stateMu.Unlock()
+	if curDlg == nil || curDlg.ID != firstID {
+		t.Fatalf("second concurrent dialog overwrote activeDialog: got %+v, want %s", curDlg, firstID)
+	}
+
+	// 2) Concurrent tool_execution_start while dialog is blocked must NOT overwrite blocked.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			b.dispatchLine(mustJSON(map[string]any{
+				"type":       "tool_execution_start",
+				"toolCallId": "tc-conc-" + itoa(i),
+				"toolName":   "bash",
+				"args":       map[string]any{"command": "echo " + itoa(i)},
+			}))
+			b.reportAgent("working", "Direct working "+itoa(i))
+		}(i)
+	}
+	wg.Wait()
+
+	rpcMu.Lock()
+	if len(events) != 2 || events[len(events)-1].State != "blocked" {
+		t.Fatalf("concurrent tool events clobbered blocked state: events=%+v", events)
+	}
+	rpcMu.Unlock()
+
+	// 3) Answer first dialog ("1" -> confirmed=true); second queued dialog must open next.
+	b.permReply <- "1"
+	secondID := waitForActiveDialog(firstID)
+	if secondID == firstID {
+		t.Fatalf("expected queued second dialog, still saw %s", secondID)
+	}
+	waitForEventCount(4) // working(Continuing…), blocked(dlg-2)
+
+	// Tool start during second dialog is also suppressed.
+	b.dispatchLine(mustJSON(map[string]any{
+		"type":       "tool_execution_start",
+		"toolCallId": "tc-during-2",
+		"toolName":   "read",
+	}))
+	rpcMu.Lock()
+	if len(events) != 4 || events[len(events)-1].State != "blocked" {
+		t.Fatalf("tool event clobbered second blocked dialog: events=%+v", events)
+	}
+	rpcMu.Unlock()
+
+	// Answer second dialog ("2" -> value="Staging").
+	b.permReply <- "2"
+	waitForEventCount(5) // working(Continuing…)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sentMu.Lock()
+		n := len(sentFrames)
+		sentMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sentMu.Lock()
+	if len(sentFrames) != 2 {
+		t.Fatalf("expected 2 dialog responses, got %d: %+v", len(sentFrames), sentFrames)
+	}
+	byID := map[string]map[string]any{}
+	for _, f := range sentFrames {
+		if id, ok := f["id"].(string); ok {
+			byID[id] = f
+		}
+	}
+	sentMu.Unlock()
+	if byID["dlg-1"] == nil || byID["dlg-1"]["confirmed"] != true {
+		t.Fatalf("unexpected dlg-1 response: %+v", byID["dlg-1"])
+	}
+	if byID["dlg-2"] == nil || byID["dlg-2"]["value"] != "Staging" {
+		t.Fatalf("unexpected dlg-2 response: %+v", byID["dlg-2"])
+	}
+
+	// 4) Turn ends -> idle; late tool_execution_start must NOT flip back to working.
+	b.stateMu.Lock()
+	b.working = false
+	b.stateMu.Unlock()
+	b.reportAgent("idle", "")
+	waitForEventCount(6)
+
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			b.dispatchLine(mustJSON(map[string]any{
+				"type":       "tool_execution_start",
+				"toolCallId": "tc-late-" + itoa(i),
+				"toolName":   "bash",
+			}))
+			b.reportAgent("working", "Late direct "+itoa(i))
+		}(i)
+	}
+	wg.Wait()
+
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+	if len(events) != 6 || events[len(events)-1].State != "idle" {
+		t.Fatalf("late tool events flipped idle back to working: events=%+v", events)
+	}
+	for i := 1; i < len(events); i++ {
+		if events[i].Seq <= events[i-1].Seq {
+			t.Fatalf("herdr reports delivered out of seq order: %+v", events)
+		}
+	}
+	_ = rpcInW.Close()
+	<-sentDone
+}

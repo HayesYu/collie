@@ -571,8 +571,31 @@ assert.ok(!collieHeadMatch[0].includes("mob-quota-chip"), "mobile main chat head
 assert.ok(collieHeadMatch[0].includes('id="collie-more-quota-dot"'), "mobile low-quota indicator must be 5px corner dot on ⋯ button");
 assert.ok(collieHeadMatch[0].includes('data-act="quota"') && collieHeadMatch[0].includes('id="menu-open-quota"'), "⋯ menu must expose 订阅额度 shortcut");
 
+assert.ok(htmlSrc.includes('id="quota-scrim"') && htmlSrc.includes('popover="manual"'), "top-layer mobile quota scrim with popover=manual must exist");
+assert.ok(htmlSrc.indexOf('id="quota-scrim"') < htmlSrc.indexOf('id="quota-popover"'), "#quota-scrim must precede #quota-popover in web/index.html");
 assert.ok(htmlSrc.includes('id="quota-popover"') && htmlSrc.includes('popover="auto"'), "native popover=auto container must exist");
 assert.ok(htmlSrc.includes('<link rel="stylesheet" href="/quota.css">') && htmlSrc.includes('<script src="/quota.js"></script>'), "standalone quota.css and quota.js must be linked in web/index.html");
+
+// Mobile scrim pure-GPU opacity & zero-click-through CSS contracts
+const scrimRuleMatch = cssSrc.match(/\.quota-scrim\s*\{[^}]*\}/);
+assert.ok(scrimRuleMatch, ".quota-scrim rule must exist in web/quota.css");
+assert.ok(
+  cssSrc.includes(".quota-scrim:is(:popover-open, .\\:popover-open)") &&
+    cssSrc.includes("pointer-events: auto;") &&
+    scrimRuleMatch[0].includes("touch-action: none;"),
+  ".quota-scrim must absorb pointer/touch events",
+);
+assert.ok(
+  scrimRuleMatch[0].includes("transition-property: opacity, display, overlay;") &&
+    scrimRuleMatch[0].includes("backdrop-filter: none;") &&
+    !/blur\(/i.test(scrimRuleMatch[0]),
+  ".quota-scrim must animate pure GPU opacity with zero backdrop-filter blur",
+);
+assert.ok(!cssSrc.includes("#quota-popover.is-sheet:is(:popover-open, .\\:popover-open)::backdrop"), "mobile sheet must render dimming via blocking #quota-scrim instead of non-modal ::backdrop");
+const demoHtmlSrc = fs.readFileSync("docs/demo/index.html", "utf8");
+const demoQuotaCssSrc = fs.readFileSync("docs/demo/quota.css", "utf8");
+const demoQuotaJsSrc = fs.readFileSync("docs/demo/quota.js", "utf8");
+assert.ok(demoHtmlSrc.includes('id="quota-scrim"') && demoQuotaCssSrc.includes(".quota-scrim {") && demoQuotaJsSrc.includes("finishScrimDismiss"), "docs/demo must be synced with #quota-scrim fix");
 
 // Modern Web Guidance checks
 assert.ok(cssSrc.includes("@property --q-val"), "ring animation must register @property --q-val");
@@ -1077,6 +1100,219 @@ navBtn.dispatch("pointerdown", { pointerType: "mouse", button: 0, isPrimary: tru
 navBtn.dispatch("click", { detail: 1, target: navBtn });
 assert.strictEqual(pop.matches(":popover-open"), false, "click without prior native light-dismiss must still close");
 assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
+
+// ─── 5. Mobile Scrim Top-Layer Blocking, Touch/Mouse Anti-Click-Through & Ghost Shield Regressions ───
+{
+  let sNow = Date.parse("2026-11-29T05:00:00Z");
+  class StepDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [sNow])); }
+    static now() { return sNow; }
+  }
+  let sNarrow = true;
+  let timerSeq = 1;
+  const timers = new Map();
+  const topLayer = [];
+  const sEls = new Map();
+  const sDocCapture = new Map();
+  const sDocBubble = new Map();
+  const sWinListeners = new Map();
+
+  function makeSEl(id = "") {
+    const ls = new Map(), attrs = new Map(), styles = new Map();
+    let popOpen = false;
+    const el = {
+      id, textContent: "", innerHTML: "", title: "", hidden: false, disabled: false,
+      classList: makeClassList(),
+      style: {
+        setProperty(k, v) { styles.set(k, String(v)); },
+        getPropertyValue(k) { return styles.get(k) || ""; },
+        left: "", right: "", top: "", bottom: "", opacity: "", transform: "", willChange: "",
+      },
+      addEventListener(type, fn) { if (!ls.has(type)) ls.set(type, []); ls.get(type).push(fn); },
+      dispatchLocal(e) {
+        for (const fn of [...(ls.get(e.type) || [])]) {
+          if (e._immStopped) break;
+          fn(e);
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? ""; },
+      matches(sel) { return sel === ":popover-open" ? popOpen : false; },
+      showPopover() {
+        popOpen = true;
+        const idx = topLayer.indexOf(el.id);
+        if (idx >= 0) topLayer.splice(idx, 1);
+        topLayer.push(el.id);
+        el.dispatchLocal({ type: "toggle", target: el, newState: "open", preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+      },
+      hidePopover() {
+        popOpen = false;
+        const idx = topLayer.indexOf(el.id);
+        if (idx >= 0) topLayer.splice(idx, 1);
+        el.dispatchLocal({ type: "toggle", target: el, newState: "closed", preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+      },
+      getBoundingClientRect() { return { left: 160, right: 192, top: 800, bottom: 832, width: 32, height: 32 }; },
+      focus() {},
+      contains(node) { return node === el; },
+    };
+    return el;
+  }
+  const getSEl = (sel) => { if (!sEls.has(sel)) sEls.set(sel, makeSEl(sel)); return sEls.get(sel); };
+  const sDoc = {
+    querySelector: (sel) => getSEl(sel),
+    querySelectorAll: () => [],
+    createElement: (t) => makeSEl(t),
+    body: { append() {} },
+    addEventListener(type, fn, opts) {
+      const cap = typeof opts === "boolean" ? opts : !!opts?.capture;
+      const map = cap ? sDocCapture : sDocBubble;
+      if (!map.has(type)) map.set(type, []);
+      map.get(type).push(fn);
+    },
+  };
+  function dispatchDOM(target, type, extra = {}) {
+    const e = {
+      type, target, detail: 1,
+      defaultPrevented: false, _stopped: false, _immStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this._stopped = true; },
+      stopImmediatePropagation() { this._stopped = true; this._immStopped = true; },
+      ...extra,
+    };
+    for (const fn of [...(sDocCapture.get(type) || [])]) {
+      if (e._immStopped) break;
+      fn(e);
+    }
+    if (!e._stopped && !e._immStopped && target?.dispatchLocal) {
+      target.dispatchLocal(e);
+    }
+    if (!e._stopped && !e._immStopped) {
+      for (const fn of [...(sDocBubble.get(type) || [])]) {
+        if (e._immStopped) break;
+        fn(e);
+      }
+    }
+    return e;
+  }
+  const sCtx = {
+    console, Math, Date: StepDate, JSON, Set, Map, Array, Object, Number, String, Boolean, URL, Promise,
+    setInterval: () => 1, clearInterval() {},
+    setTimeout: (fn, ms = 0) => { const id = timerSeq++; timers.set(id, { fn, at: sNow + (Number(ms) || 0) }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+    CSS: { supports: (q) => q === "position-area: block-start" },
+    matchMedia: () => ({ matches: sNarrow }),
+    document: sDoc,
+  };
+  sCtx.window = {
+    innerWidth: 390, innerHeight: 844,
+    addEventListener(t, fn) { if (!sWinListeners.has(t)) sWinListeners.set(t, []); sWinListeners.get(t).push(fn); },
+    dispatch(t, ev = {}) { for (const fn of [...(sWinListeners.get(t) || [])]) fn({ type: t, ...ev }); },
+  };
+  vm.createContext(sCtx);
+  vm.runInContext(jsSrc, sCtx);
+  const SQ = sCtx.window.__collieQuota;
+  SQ.init({ api: async () => normalSnap, toast() {} });
+
+  const sPop = getSEl("#quota-popover");
+  const sScrim = getSEl("#quota-scrim");
+  const underBtn = makeSEl("#underlying-chat-btn");
+  let underClicks = 0, underMouseDowns = 0, underTouchStarts = 0;
+  underBtn.addEventListener("click", () => { underClicks++; });
+  underBtn.addEventListener("mousedown", () => { underMouseDowns++; });
+  underBtn.addEventListener("touchstart", () => { underTouchStarts++; });
+
+  // 5a. Mobile open mounts #quota-scrim strictly BEFORE #quota-popover in the top layer
+  SQ.open(getSEl("#nav-quota"));
+  assert.strictEqual(sPop.classList.contains("is-sheet"), true);
+  assert.strictEqual(sScrim.matches(":popover-open"), true, "mobile open must show #quota-scrim");
+  assert.strictEqual(sPop.matches(":popover-open"), true, "mobile open must show #quota-popover");
+  assert.deepStrictEqual(topLayer, ["#quota-scrim", "#quota-popover"], "#quota-scrim must sit directly beneath #quota-popover in top layer");
+
+  // 5b. Mouse click on #quota-scrim absorbs pointerdown/mousedown/pointerup/mouseup/click with 0 pass-through
+  const hitTarget = () => (sScrim.matches(":popover-open") ? sScrim : underBtn);
+  dispatchDOM(hitTarget(), "pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, isPrimary: true, clientX: 195, clientY: 220 });
+  const mdEv = dispatchDOM(hitTarget(), "mousedown", { button: 0, clientX: 195, clientY: 220 });
+  assert.strictEqual(mdEv.defaultPrevented, true, "scrim mousedown must preventDefault to block underlying focus");
+  dispatchDOM(hitTarget(), "pointerup", { pointerId: 1, pointerType: "mouse", button: 0, isPrimary: true, clientX: 195, clientY: 220 });
+  assert.strictEqual(sPop.matches(":popover-open"), false, "pointerup on scrim closes #quota-popover immediately");
+  assert.strictEqual(sScrim.matches(":popover-open"), true, "scrim stays mounted through pointerup to absorb trailing mouseup/click");
+  const muEv = dispatchDOM(hitTarget(), "mouseup", { button: 0, clientX: 195, clientY: 220 });
+  assert.strictEqual(muEv.defaultPrevented, true, "scrim mouseup must be absorbed");
+  const ckEv = dispatchDOM(hitTarget(), "click", { clientX: 195, clientY: 220 });
+  assert.strictEqual(ckEv.defaultPrevented, true, "scrim click must be absorbed");
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "scrim hides cleanly after absorbing click");
+  assert.strictEqual(underClicks, 0, "underlying button must receive 0 clicks");
+  assert.strictEqual(underMouseDowns, 0, "underlying button must receive 0 mousedowns");
+
+  // 5c. iOS Safari touch sequence (pointerdown -> touchstart -> touchmove -> pointerup -> touchend)
+  // blocks scroll & synthetic mouse/click, plus Layer-3 shield kills any rogue delayed ghost click
+  SQ.open(getSEl("#nav-quota"));
+  assert.deepStrictEqual(topLayer, ["#quota-scrim", "#quota-popover"]);
+  dispatchDOM(hitTarget(), "pointerdown", { pointerId: 2, pointerType: "touch", isPrimary: true, clientX: 180, clientY: 240 });
+  const tsEv = dispatchDOM(hitTarget(), "touchstart", { touches: [{ clientX: 180, clientY: 240 }], changedTouches: [{ clientX: 180, clientY: 240 }] });
+  assert.strictEqual(tsEv.defaultPrevented, true, "scrim touchstart must preventDefault");
+  const tmEv = dispatchDOM(hitTarget(), "touchmove", { touches: [{ clientX: 180, clientY: 245 }], changedTouches: [{ clientX: 180, clientY: 245 }] });
+  assert.strictEqual(tmEv.defaultPrevented, true, "scrim touchmove must preventDefault to stop background scroll");
+  dispatchDOM(hitTarget(), "pointerup", { pointerId: 2, pointerType: "touch", isPrimary: true, clientX: 180, clientY: 240 });
+  assert.strictEqual(sPop.matches(":popover-open"), false);
+  assert.strictEqual(sScrim.matches(":popover-open"), true, "scrim stays mounted through pointerup until touchend");
+  const teEv = dispatchDOM(hitTarget(), "touchend", { changedTouches: [{ clientX: 180, clientY: 240 }] });
+  assert.strictEqual(teEv.defaultPrevented, true, "scrim touchend must preventDefault");
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "scrim hides cleanly after touchend");
+  // Simulate a rogue delayed synthetic ghost click arriving 80ms later with no new touchstart/pointerdown
+  sNow += 80;
+  const ghostMd = dispatchDOM(underBtn, "mousedown", { clientX: 182, clientY: 242 });
+  const ghostCk = dispatchDOM(underBtn, "click", { clientX: 182, clientY: 242 });
+  assert.strictEqual(ghostMd.defaultPrevented, true, "Layer-3 ghost shield must cancel rogue mousedown");
+  assert.strictEqual(ghostCk.defaultPrevented, true, "Layer-3 ghost shield must cancel rogue click");
+  assert.strictEqual(underClicks, 0, "rogue delayed ghost click must never reach underlying element");
+  assert.strictEqual(underTouchStarts, 0, "underlying element must receive 0 touchstarts");
+
+  // 5d. A genuine second tap 50ms after scrim dismiss (starts with fresh pointerdown/touchstart) is NEVER eaten
+  SQ.open(getSEl("#nav-quota"));
+  dispatchDOM(hitTarget(), "touchstart", { changedTouches: [{ clientX: 150, clientY: 200 }] });
+  dispatchDOM(hitTarget(), "touchend", { changedTouches: [{ clientX: 150, clientY: 200 }] });
+  assert.strictEqual(sPop.matches(":popover-open"), false);
+  assert.strictEqual(sScrim.matches(":popover-open"), false);
+  sNow += 50;
+  dispatchDOM(underBtn, "pointerdown", { pointerId: 3, pointerType: "touch", isPrimary: true, clientX: 150, clientY: 200 });
+  dispatchDOM(underBtn, "click", { clientX: 150, clientY: 200 });
+  assert.strictEqual(underClicks, 1, "genuine second tap after dismiss must work immediately on first try");
+
+  // 5e. Reverse WebKit order (touchstart -> pointerdown -> touchend -> pointerup) holds scrim until pointerup
+  SQ.open(getSEl("#nav-quota"));
+  dispatchDOM(hitTarget(), "touchstart", { changedTouches: [{ clientX: 160, clientY: 210 }] });
+  dispatchDOM(hitTarget(), "pointerdown", { pointerId: 4, pointerType: "touch", isPrimary: true, clientX: 160, clientY: 210 });
+  dispatchDOM(hitTarget(), "touchend", { changedTouches: [{ clientX: 160, clientY: 210 }] });
+  assert.strictEqual(sPop.matches(":popover-open"), false);
+  assert.strictEqual(sScrim.matches(":popover-open"), true, "scrim stays up until matching pointerup completes");
+  dispatchDOM(hitTarget(), "pointerup", { pointerId: 4, pointerType: "touch", isPrimary: true, clientX: 160, clientY: 210 });
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "scrim hides cleanly on matching pointerup");
+
+  // 5f. Close via #qp-close-btn and via native Esc toggle both close #quota-scrim cleanly
+  SQ.open(getSEl("#nav-quota"));
+  assert.strictEqual(sScrim.matches(":popover-open"), true);
+  dispatchDOM(getSEl("#qp-close-btn"), "click", { clientX: 350, clientY: 460 });
+  assert.strictEqual(sPop.matches(":popover-open"), false);
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "close button must also hide #quota-scrim");
+
+  SQ.open(getSEl("#nav-quota"));
+  sPop.hidePopover(); // simulates browser Escape key native light-dismiss
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "native Esc close must also hide #quota-scrim");
+
+  // 5g. Desktop open keeps #quota-scrim closed; viewport resize desktop <-> mobile updates scrim & top-layer stacking
+  sNarrow = false;
+  SQ.open(getSEl("#nav-quota"));
+  assert.strictEqual(sPop.matches(":popover-open"), true);
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "desktop popover must NOT open mobile scrim");
+  sNarrow = true;
+  sCtx.window.dispatch("resize");
+  assert.strictEqual(sPop.classList.contains("is-sheet"), true);
+  assert.deepStrictEqual(topLayer, ["#quota-scrim", "#quota-popover"], "resizing desktop->mobile while open must restack #quota-popover above #quota-scrim");
+  sNarrow = false;
+  sCtx.window.dispatch("resize");
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "resizing mobile->desktop while open must hide #quota-scrim");
+}
 
 console.log("quota web contracts ok");
 `

@@ -14,6 +14,7 @@ window.onerror = function () { document.documentElement.classList.remove("js"); 
 <title>Collie · Turn Your 20x AI Plan into 20x Output — Self-Hosted Super Agent</title>
 <meta name="description" content="Stop running a 20x AI plan at 1x. Collie is an open-source, self-hosted super-agent herding Antigravity, Claude Code, Codex, and Cursor across machines—pushing a dozen parallel tracks and returning 3-line briefs with one-tap decisions in one pure Web UI.">
 <link rel="canonical" href="https://lihuanyu0w0.github.io/collie/">
+<link rel="alternate" type="text/plain" href="llms.txt" title="LLMs Guide">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Collie">
 <meta property="og:url" content="https://lihuanyu0w0.github.io/collie/">
@@ -801,6 +802,7 @@ footer a { color: var(--fg-2); }
           <button type="button" role="tab" id="tab-upgrade" aria-selected="false" tabindex="-1" data-tab="upgrade" data-i18n="tab_upgrade">Upgrade</button>
           <button type="button" role="tab" id="tab-bin" aria-selected="false" tabindex="-1" data-tab="bin" data-i18n="tab_bin">Binary only</button>
           <button type="button" role="tab" id="tab-src" aria-selected="false" tabindex="-1" data-tab="src" data-i18n="tab_src">From source</button>
+          <button type="button" role="tab" id="tab-ai" aria-selected="false" tabindex="-1" data-tab="ai" data-i18n="tab_ai">Ask AI</button>
         </div>
         <div class="panel" role="tabpanel" id="panel-hub" aria-labelledby="tab-hub" data-panel="hub">
           <div class="panel-body">
@@ -834,8 +836,20 @@ cd collie
 sh docs/install.sh hub</code></pre><button type="button" class="copy" data-i18n="copy">Copy</button></div>
           </div>
         </div>
+        <div class="panel" role="tabpanel" id="panel-ai" aria-labelledby="tab-ai" data-panel="ai" hidden="until-found">
+          <div class="panel-body">
+            <p data-i18n="p_ai">Paste this into Claude Code, Codex, Cursor, or any local coding agent—it checks your platform, installs from the official SHA-256-verified script, and runs a self-check.</p>
+            <div class="cmd"><pre class="multi"><code data-i18n="cmd_ai">Install Collie on this machine following https://lihuanyu0w0.github.io/collie/llms.txt:
+1. Check OS &amp; arch first (macOS / Linux / WSL2). If native Windows, stop and tell me to run inside WSL2—never download any .exe.
+2. Fetch ONLY from the official script (reject third-party mirrors):
+   curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub
+   (Ask first if I want to join an existing hub with `node --hub ... --code ...` instead.)
+3. Never overwrite existing ~/.claude/settings.json or ~/.codex/config.toml.
+4. Run `collie version` and `collie list` to verify, then show me the Web UI URL and pairing QR code.</code></pre><button type="button" class="copy" data-i18n="copy">Copy</button></div>
+          </div>
+        </div>
       </div>
-      <p class="note reveal"><a href="install.sh" data-i18n="note_script">Inspect install.sh</a> · <a href="https://github.com/lihuanyu0w0/collie#readme" data-i18n="note_docs" data-readme-link>Full documentation</a></p>
+      <p class="note reveal"><a href="install.sh" data-i18n="note_script">Inspect install.sh</a> · <a href="https://github.com/lihuanyu0w0/collie#readme" data-i18n="note_docs" data-readme-link>Full documentation</a> · <a href="https://github.com/lihuanyu0w0/collie/blob/main/SECURITY.md" data-i18n="note_sec">Official sources &amp; security</a></p>
       <ol class="steps">
         <li class="reveal"><b data-i18n="s1_t">Start a hub</b><span data-i18n-html="s1_d">Run <code>hub</code> above. Missing Claude Code &amp; Antigravity herdr integrations are set up automatically; Codex works natively with zero hook edits.</span></li>
         <li class="reveal"><b data-i18n="s2_t">Scan from your phone</b><span data-i18n="s2_d">Scan the terminal QR code for a revocable per-device token, then Add to Home Screen for a native-feeling PWA.</span></li>
@@ -859,6 +873,7 @@ sh docs/install.sh hub</code></pre><button type="button" class="copy" data-i18n=
     <a href="https://github.com/lihuanyu0w0/collie" data-i18n="footer_src">Source</a>
     <a href="https://github.com/lihuanyu0w0/collie/releases" data-i18n="footer_rel">Releases</a>
     <a href="https://github.com/lihuanyu0w0/collie#readme" data-i18n="footer_docs" data-readme-link>Docs</a>
+    <a href="https://github.com/lihuanyu0w0/collie/blob/main/SECURITY.md" data-i18n="footer_sec">Security</a>
     <a href="demo/" data-i18n="footer_demo">Live Demo</a>
   </div>
 </footer>
@@ -961,15 +976,19 @@ const COPY = {
     tab_upgrade: "Upgrade",
     tab_bin: "Binary only",
     tab_src: "From source",
+    tab_ai: "Ask AI",
     p_hub: "Run on an always-on machine, then scan the terminal QR code from your phone to pair.",
     p_node: "Run on any other computer. Copy the hub URL and pairing code from Devices → Connect a computer—dials outbound, no open ports.",
     p_upgrade: "Verifies SHA-256, replaces the binary atomically, and restarts active <code>systemd --user</code> / <code>launchd</code> services (alias: <code>collie upgrade</code>). Pass <code>--check</code> to inspect or <code>--all</code> to update the whole fleet.",
     p_bin: "Install only the <code>collie</code> binary to <code>~/.local/bin</code> without registering a service.",
     p_src: "Requires Go 1.25+. Run the same script inside the repo to build locally; pass <code>hub</code> or <code>node --hub … --code …</code>.",
+    p_ai: "Paste this into Claude Code, Codex, Cursor, or any local coding agent—it checks your platform, installs from the official SHA-256-verified script, and runs a self-check.",
+    cmd_ai: "Install Collie on this machine following https://lihuanyu0w0.github.io/collie/llms.txt:\n1. Check OS & arch first (macOS / Linux / WSL2). If native Windows, stop and tell me to run inside WSL2—never download any .exe.\n2. Fetch ONLY from the official script (reject third-party mirrors):\n   curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub\n   (Ask first if I want to join an existing hub with `node --hub ... --code ...` instead.)\n3. Never overwrite existing ~/.claude/settings.json or ~/.codex/config.toml.\n4. Run `collie version` and `collie list` to verify, then show me the Web UI URL and pairing QR code.",
     copy: "Copy",
     copied: "Copied",
     note_script: "Inspect install.sh",
     note_docs: "Full documentation",
+    note_sec: "Official sources & security",
     s1_t: "Start a hub",
     s1_d: "Run <code>hub</code> above. Missing Claude Code &amp; Antigravity herdr integrations are set up automatically; Codex works natively with zero hook edits.",
     s2_t: "Scan from your phone",
@@ -984,6 +1003,7 @@ const COPY = {
     footer_src: "Source",
     footer_rel: "Releases",
     footer_docs: "Docs",
+    footer_sec: "Security",
     footer_demo: "Live Demo"
   },
   zh: {
@@ -1082,15 +1102,19 @@ const COPY = {
     tab_upgrade: "升级",
     tab_bin: "只装命令",
     tab_src: "从源码",
+    tab_ai: "让 AI 帮我装",
     p_hub: "在一台常开的电脑上运行，随后用手机扫终端里的二维码就能配对。",
     p_node: "在其他电脑上运行。在 hub 的「设备 → 连接一台电脑」复制地址和配对码；主动出站连接，不用开端口。",
     p_upgrade: "自动校验 SHA-256、原子替换二进制并平滑重启 <code>systemd --user</code> / <code>launchd</code> 服务（支持别名 <code>collie upgrade</code>）。只读查版本加 <code>--check</code>，一键升级全端加 <code>--all</code>。",
     p_bin: "只把 <code>collie</code> 装到 <code>~/.local/bin</code>，不注册后台服务。",
     p_src: "需要 Go 1.25+。在仓库内跑同一个脚本即可本地编译；后面可接 <code>hub</code> 或 <code>node --hub … --code …</code>。",
+    p_ai: "直接粘贴给 Claude Code、Codex、Cursor 或任意本机 AI 助手——自动识别系统架构、仅走官方 SHA-256 校验脚本安装并完成自检。",
+    cmd_ai: "请参照 https://lihuanyu0w0.github.io/collie/llms.txt 帮我在本机安装 Collie：\n1. 先检测系统与架构（macOS / Linux / WSL2）；若是原生 Windows，请停止并提示我改在 WSL2（Ubuntu/Debian）内运行，绝不下载任何 .exe。\n2. 仅从唯一官方脚本安装（拒绝任何第三方镜像站）：\n   curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub\n   （若我已有 hub，请先问我是否改为 `node --hub ... --code ...` 加入现有 hub。）\n3. 严禁覆写已有 ~/.claude/settings.json 或 ~/.codex/config.toml。\n4. 安装后运行 `collie version` 与 `collie list` 自检，并把 Web 访问地址与配对二维码展示给我。",
     copy: "复制",
     copied: "已复制",
     note_script: "查看安装脚本",
     note_docs: "完整文档",
+    note_sec: "唯一官方源与安全声明",
     s1_t: "30 秒起一个 hub",
     s1_d: "跑上面的 <code>hub</code> 命令。自动补装缺失的 Claude Code 与 Antigravity 集成；Codex 无需改写全局 hook 即可原生使用。",
     s2_t: "手机扫码配对",
@@ -1105,6 +1129,7 @@ const COPY = {
     footer_src: "源码",
     footer_rel: "下载",
     footer_docs: "文档",
+    footer_sec: "安全声明",
     footer_demo: "在线体验"
   }
 };

@@ -1,0 +1,60 @@
+# Collie
+
+> Open-source, self-hosted Super Agent that herds multiple coding agents across your machines in one pure Web/PWA workspace. Built on herdr: herdr keeps terminals alive; Collie herds the agents.
+
+## Official Sources & Anti-Impersonation
+
+Use ONLY these official URLs—Collie has no third-party mirror, no paid download site, and no native Windows `.exe` installer:
+
+- Repository: https://github.com/lihuanyu0w0/collie
+- Homepage: https://lihuanyu0w0.github.io/collie/
+- Live Demo: https://lihuanyu0w0.github.io/collie/demo/
+- Official Installer Script: https://lihuanyu0w0.github.io/collie/install.sh
+- Latest Release (HTTP 302 to latest tag): https://github.com/lihuanyu0w0/collie/releases/latest
+- SHA-256 Checksums: https://github.com/lihuanyu0w0/collie/releases/latest/download/checksums.txt
+- Security Policy: https://github.com/lihuanyu0w0/collie/blob/main/SECURITY.md
+
+## Supported Platforms
+
+- macOS (`darwin/arm64`, `darwin/amd64`) — background service via `launchd`
+- Linux (`linux/amd64`, `linux/arm64`) — background service via `systemd --user`
+- Windows via **WSL2** (Ubuntu / Debian) — runs the official Linux binary inside WSL2; to view or steer agents from Windows without WSL2, open the hub URL in Chrome or Edge. There is **no native Windows `.exe`**.
+
+## Supported Coding Agents
+
+Collie works with 7 coding agent CLIs across local and remote machines:
+
+- `claude` — Claude Code
+- `codex` — OpenAI Codex CLI (native discovery & transcript support, skips global hook edits by default)
+- `agy` — Antigravity / Gemini CLI
+- `cursor` — Cursor CLI (`cursor-agent acp`, built-in ACP bridge)
+- `doubao` — Doubao CLI (built-in ACP bridge)
+- `pi` — Pi (`pi --mode rpc`, built-in JSONL RPC bridge)
+- `omp` — Oh My Pi (built-in ACP bridge)
+
+## AI Agent Install Protocol
+
+When asked by a user to install or upgrade Collie, follow these steps strictly:
+
+1. **Check OS & architecture**: Confirm macOS, Linux, or WSL2 (`uname -s` / `uname -m`). If the user is on native Windows (PowerShell / cmd), do NOT download any `.exe`; instruct them to run inside WSL2 (Ubuntu/Debian) or open an existing hub in a browser.
+2. **Use only the official installer** (verifies SHA-256 against `checksums.txt`, installs `collie` to `~/.local/bin/collie`, installs `herdr` if missing, and registers the service):
+   - Start a hub: `curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub`
+   - Join a computer to an existing hub: `curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub http://<hub>:7788 --code <code>`
+   - Binary only (no service): `curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh`
+   - Upgrade in place (or whole fleet): `collie update` (or `collie update --all`)
+3. **Never touch unrelated global agent configs**: Do NOT overwrite `~/.claude/settings.json` or `~/.codex/config.toml` (the installer handles missing herdr integrations safely without clobbering existing settings, and skips Codex global hooks by default).
+4. **Verify & report**: Run `collie version` and `collie list`, then show the user the detected Web UI URL and pairing QR code (or `collie pair` command).
+
+## Architecture & Extensibility
+
+- **Single Go binary**: Embedded SQLite, xterm.js, and pure Web/PWA frontend (zero external CDN, zero desktop app required).
+- **Zero-port node mesh**: Remote machines run `collie node` and dial outbound to the hub over multiplexed `yamux` tunnels (IPv4 and pure IPv6).
+- **Agent CLI primitives**: Workers coordinate via `collie spawn`, `send`, `reply`, `report`, `show`, `list`, `timer`, and `hook`.
+- **Integrations**: GitHub (`gh` CLI or fine-grained read-only PAT), Feishu / Lark zero-public-IP WebSocket bot, declarative local Git CLI plugins (`~/.collie/providers/*.json`), peer-to-peer Collie's Pals, and local webhooks (`POST /hooks/<source>?key=...`).
+
+## Security Commitments & Disambiguation
+
+- Self-hosted only; zero telemetry and zero third-party cloud relay.
+- Per-device revocable tokens and `0600` local credential storage (`~/.collie/secrets.json`).
+- Never scrapes private browser/web OAuth endpoints for subscription quotas.
+- Disambiguation: Collie (`github.com/lihuanyu0w0/collie`) is a self-hosted Go Super Agent and pure Web/PWA workspace for orchestrating coding agents—it is not a desktop pet, Electron app, or native Windows binary.

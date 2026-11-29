@@ -333,13 +333,59 @@ progress.q-ring.is-unknown {
 }
 
 #quota-popover::backdrop {
-  background-color: transparent;
+  background: transparent;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  transition-property: background-color, display, overlay;
+  pointer-events: none;
+}
+
+/* Top-layer blocking scrim for mobile quota bottom sheet (pure GPU opacity, 0 backdrop-filter).
+   Native popover="auto" ::backdrop is non-modal and lets taps pass through to underlying UI;
+   showing #quota-scrim (popover="manual") directly under #quota-popover in the top layer
+   absorbs the full touch/pointer/click chain so nothing underneath is triggered. */
+.quota-scrim {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background: var(--q-scrim);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  pointer-events: none;
+  touch-action: none;
+  overscroll-behavior: contain;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 0;
+  display: none;
+  transition-property: opacity, display, overlay;
   transition-duration: .24s;
   transition-timing-function: cubic-bezier(.32, .72, 0, 1);
   transition-behavior: allow-discrete;
+}
+.quota-scrim::backdrop {
+  display: none;
+}
+.quota-scrim:is(:popover-open, .\:popover-open) {
+  display: block;
+  opacity: 1;
+  pointer-events: auto;
+}
+@starting-style {
+  .quota-scrim:is(:popover-open, .\:popover-open) {
+    opacity: 0;
+  }
+}
+.quota-scrim.is-dragging {
+  transition: none !important;
+  will-change: opacity;
 }
 
 /* Gate inset:auto and margin inside @supports for CSS Anchor Positioning */
@@ -392,8 +438,11 @@ progress.q-ring.is-unknown {
 }
 @media (prefers-reduced-motion: reduce) {
   #quota-popover.is-sheet,
-  #quota-popover::backdrop {
+  .quota-scrim {
     transition-duration: .1s;
+  }
+  .quota-scrim.is-dragging {
+    will-change: auto;
   }
 }
 :root[data-theme="dark"] #quota-popover.is-sheet {
@@ -408,21 +457,10 @@ progress.q-ring.is-unknown {
   transition: none !important;
   will-change: transform;
 }
-#quota-popover.is-sheet:is(:popover-open, .\:popover-open)::backdrop {
-  background-color: var(--q-scrim);
-}
-@starting-style {
-  #quota-popover.is-sheet:is(:popover-open, .\:popover-open)::backdrop {
-    background-color: transparent;
-  }
-}
 
-/* Fallback scrim when browser lacks native top-layer popover */
-.quota-fallback-scrim {
-  position: fixed;
-  inset: 0;
+/* Fallback stacking when browser lacks native top-layer popover */
+.quota-scrim.\:popover-open {
   z-index: 998;
-  background: var(--q-scrim);
 }
 #quota-popover.\:popover-open {
   z-index: 999;

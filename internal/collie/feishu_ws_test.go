@@ -3721,7 +3721,104 @@ func TestFeishuCardMentionPushTriggerAndSanitization(t *testing.T) {
 		if strings.Contains(missingOpenID, "<at") {
 			t.Fatalf("notice batch with missing open_id must degrade safely without <at>:\n%s", missingOpenID)
 		}
+
+		fyiOnly := buildFeishuNoticesCard([]notice{
+			{text: "收到变更知会", options: []string{"记进笔记", "忽略"}, suppressMention: true},
+		}, "http://127.0.0.1:7788/#/collie", ownerID)
+		if strings.Contains(fyiOnly, "<at") {
+			t.Fatalf("FYI-only notice batch must suppress <at>:\n%s", fyiOnly)
+		}
+
+		fyiPlusAsk := buildFeishuNoticesCard([]notice{
+			{text: "收到变更知会", options: []string{"记进笔记"}, suppressMention: true},
+			{text: "收到协查请求", options: []string{"按草稿发回"}},
+		}, "http://127.0.0.1:7788/#/collie", ownerID)
+		if strings.Count(fyiPlusAsk, wantTag) != 1 {
+			t.Fatalf("mixed FYI + Ask notice batch must keep <at> once:\n%s", fyiPlusAsk)
+		}
 	})
+}
+
+func TestFeishuPeerFYISuppressesMentionWhileKeepingButtons(t *testing.T) {
+	t.Parallel()
+	_, sp, fa, ff, _ := setupFeishuTestHarness(t)
+	ctx := context.Background()
+
+	ownerID := "ou_fyi_owner_01"
+	cfgJSON, _ := json.Marshal(FeishuConfig{
+		Region:           "cn",
+		AppID:            "cli_fyi_test",
+		AllowOpenIDs:     []string{ownerID},
+		GroupMentionOnly: true,
+		InstantChatSync:  true,
+	})
+	sp.integrations.mu.Lock()
+	sp.integrations.records[feishuKind] = IntegrationRecord{Kind: feishuKind, Enabled: true, Config: cfgJSON}
+	sp.integrations.mu.Unlock()
+	if err := sp.secrets.Update(feishuKind, map[string]string{"app_secret": "sec_fyi_test"}); err != nil {
+		t.Fatalf("seed feishu secret: %v", err)
+	}
+	fa.mu.Lock()
+	fa.lastInbound = feishuRoute{chatID: "oc_p2p_fyi", chatType: "p2p", openID: ownerID, at: time.Now()}
+	fa.lastP2P = fa.lastInbound
+	fa.mu.Unlock()
+
+	p := &Peer{ID: "wang", Name: "小王的边牧", Mode: "advise", Status: "active"}
+
+	// 1) Peer FYI inbound -> Collie replies with --opt buttons -> card keeps buttons, suppresses <at>.
+	fyiThread := "peer:wang:checkout-api"
+	fyiGuard := buildPeerGuardText(p, PeerInboxPayload{
+		MsgID: "pm_fyi_1", TopicID: "checkout-api", Kind: "fyi",
+		Subject: "废弃 legacy_id 改 work_id", Body: "下周一接口切 work_id",
+	}, fyiThread)
+	fyiTrig := sp.IngestIntegration("peer:wang", fyiThread, p.Name, fyiGuard, "peer:wang:pm_fyi_1", routerName, fyiThread, "respond")
+	sp.mu.Lock()
+	fyiEv := sp.addEntryLocked("event", mainThread, "小王的边牧发来知会（#checkout-api）：废弃 legacy_id 改 work_id", fyiThread, "info")
+	fyiTrig.Entry = fyiEv.ID
+	sp.mu.Unlock()
+
+	fyiEntry, _ := sp.Reply(mainThread, "收到小王的变更知会，建议更新 notes/checkout-api.md。", fyiTrig.ID, []string{"记进 notes/checkout-api.md", "记下并回已收到", "忽略"})
+	if !fyiEntry.suppressFeishuMention || fyiEntry.Ref != fyiThread {
+		t.Fatalf("FYI reply must set suppressFeishuMention=true and ref=%q, got suppress=%v ref=%q", fyiThread, fyiEntry.suppressFeishuMention, fyiEntry.Ref)
+	}
+	fyiCall := ff.waitForCall(t, func(c fakeFeishuCall) bool {
+		return c.Method == http.MethodPost && strings.Contains(c.Path, "/open-apis/im/v1/messages") && strings.Contains(extractCardContent(c.Body), "notes/checkout-api.md")
+	})
+	fyiCard := extractCardContent(fyiCall.Body)
+	if strings.Contains(fyiCard, "<at") {
+		t.Fatalf("peer FYI Feishu card must NOT contain <at> mention:\n%s", fyiCard)
+	}
+	if !strings.Contains(fyiCard, "记进 notes/checkout-api.md") || !strings.Contains(fyiCard, "记下并回已收到") {
+		t.Fatalf("peer FYI Feishu card must preserve interactive --opt buttons:\n%s", fyiCard)
+	}
+
+	// Verify SendNotices single-entry path ALSO suppresses <at> even when invoked via fallback lookup.
+	if err := fa.SendNotices(ctx, []notice{{entryID: fyiEntry.ID, text: fyiEntry.Text, options: fyiEntry.Options, suppressMention: true}}, "http://127.0.0.1:7788/#/collie"); err != nil {
+		t.Fatalf("SendNotices FYI: %v", err)
+	}
+	// Verify peer Ask inbound STILL includes <at> for urgent push!
+	askThread := "peer:wang:orders-gap"
+	askGuard := buildPeerGuardText(p, PeerInboxPayload{
+		MsgID: "pm_ask_1", TopicID: "orders-gap", Kind: "ask",
+		Subject: "查昨日分区行数", Body: "帮忙看下昨日分区行数",
+	}, askThread)
+	askTrig := sp.IngestIntegration("peer:wang", askThread, p.Name, askGuard, "peer:wang:pm_ask_1", routerName, askThread, "respond")
+	sp.mu.Lock()
+	askEv := sp.addEntryLocked("event", mainThread, "小王的边牧发来协查（#orders-gap）：查昨日分区行数", askThread, "info")
+	askTrig.Entry = askEv.ID
+	sp.mu.Unlock()
+
+	askEntry, _ := sp.Reply(mainThread, "已查清昨日分区 12.4 万行，按草稿发回？", askTrig.ID, []string{"按草稿发回", "先不回"})
+	if askEntry.suppressFeishuMention {
+		t.Fatalf("peer Ask reply must NOT suppress <at>")
+	}
+	askCall := ff.waitForCall(t, func(c fakeFeishuCall) bool {
+		return c.Method == http.MethodPost && strings.Contains(c.Path, "/open-apis/im/v1/messages") && strings.Contains(extractCardContent(c.Body), "12.4 万行")
+	})
+	askCard := extractCardContent(askCall.Body)
+	if !strings.Contains(askCard, "<at id="+ownerID+"></at>") {
+		t.Fatalf("peer Ask Feishu card MUST keep <at> mention:\n%s", askCard)
+	}
 }
 
 func TestFeishuOutboundMentionPriorityAndLifecycle(t *testing.T) {

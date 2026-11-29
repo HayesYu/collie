@@ -4,6 +4,41 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.21 (2026-11-29)
+
+### Highlights
+
+- **Markdown Preview Relative Link Resolution & Multi-Level Back Stack (`web/{app.js,app.css,i18n.js}`, `internal/collie/md_preview_nav_test.go`, `docs/demo/`)**:
+  - Resolved relative Markdown links (`./foo.md`, `../bar.md`, `sub/baz.md#L10`, `file:///abs/path.md`, URL-encoded paths, inline path chips, and relative images) against `dirname(currentPath)` with safe root-boundary normalization (blocking traversal past `/` or `~`, non-file schemes, and encoded separator smuggling), plus ordered workspace/ancestor/cwd/home fallback candidates for bare relative paths while keeping explicit `./` and `../` strict.
+  - Added a multi-level preview navigation stack (`fileNavStack`) on desktop and mobile with a top-left back arrow (`#fv-return.is-file-nav`), scroll position restoration across multi-hop preview chains, mobile history integration, outer fallback to Notes/Thread drawer return stacks, and preserved preview history with one-click back on 404/invalid paths.
+- **Pals v2 Protocol, Safe Notify Notes, Gentle Feishu `fyi` & Topic Threading (`internal/collie/{peer.go,super.go,feishu_ws.go,cli.go,memory.go,store.go,peer_test.go,feishu_ws_test.go}`, `web/{app.js,i18n.js}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Upgraded Peer Hub to `protocol_ver = 2` (backward compatible with v1 peers), converging message kinds onto `ask | assist | fyi | reply | ack` (normalizing legacy `handoff` to `assist` with automatic fallback to v1 peers), streamlining `kind × mode` guardrails, and silencing Feishu pushes for `ack`.
+  - Fixed `notify` reception mode to emit sanitized, zero-token visible main-chat notes (`Entry.tone = "peer-note"`, HTML/script/Markdown neutralized, auto-folded in `<details>` over 260 runes, tagged as untrusted notes in `memory/messages.md`), suppressed `<at>` mentions on Feishu cards for `fyi` triggers while keeping interactive options, and linked multi-turn `peer:<id>:<topic>` turns into the same topic drawer while excluding `peer:` / `peer-req:` refs from worker lists.
+- **Default Prompt & CLI Reliability Fixes + 32% Leaner `ROUTER.md` (`internal/collie/{cli.go,super.go,superapi.go,dream.go,briefing.go,gitforge.go,feishu_ws.go,memory.go,peer.go,prompts_audit_test.go}`, `web/app.js`)**:
+  - Fixed `timer add` flag order and added `reorderKnownFlagsFirst` across `timer add`, `reply`, `spawn`, `feishu reply`, and `forge comment` so trailing flags after positional text are never swallowed; hoisted GitForge and Feishu feedback guardrails ahead of long context and raised worker brief spill threshold to 6,000 runes while preserving the trailing protocol footer.
+  - Genericized built-in templates by removing 3 non-generic leftovers, injected effective permission mode (`bypass` vs `ask-before-tool`) and full default worker settings (`machine`/`model`/`effort`), kept unattended `dream` runs from blocking on approval prompts when `AskPermissions=true`, avoided double-loading `ROUTER.md`, trimmed rendered `ROUTER.md` by 32.4%, excluded fenced rich visual blocks and `<details>` bodies from `replyLen()` warnings, and added explicit `Attention:` / `待关注：` markers in morning briefings to avoid routine-cleanup false alerts.
+- **Compact Inline File Path Chips & `--file` Card Preference (`web/{app.css,app.js}`, `internal/collie/{cli.go,compact_path_chip_test.go,md_render_test.go}`, `docs/demo/`)**:
+  - Rendered long absolute inline file paths as single-line compact chips showing short filenames (with a muted 1-level parent directory hint for generic filenames such as `DESIGN.md`, `README.md`, `SKILL.md`, and `index.html`), preserving the full path in `data-path`, hover `title`, and preview header while keeping short/relative paths and fenced code blocks verbatim; updated default `ROUTER.md` guidance to prefer `--file PATH` cards over long inline paths.
+- **Bridge Concurrency Hardening, AI Setup Prompts, AI Install Docs & Pending Tab/PWA Badge (`internal/collie/{acp_bridge.go,pi_rpc_bridge.go,bridge_common.go,cursor_bridge_test.go,pi_rpc_bridge_test.go}`, `web/{app.js,app.css,i18n.js}`, `docs/{llms.txt,index.html,demo/}`, `SECURITY.md`, `README.md`, `README.zh-CN.md`)**:
+  - Serialized interactive permission/extension dialogs (`permMu`/`dialogMu`) and Herdr socket sequence reporting (`reportMu`) across ACP and Pi RPC bridges, guarding `"working"` state reports so concurrent or late tool events cannot clobber blocked or idle states.
+  - Upgraded the Custom Git CLI integration card into a guided `#int-modal` with collapsible `CLIProviderSpec` schema and a one-click AI setup & self-test prompt, added a secondary "Copy AI prompt" action for local script webhooks, and updated outdated machine-pairing copy to match the prebuilt `install.sh` one-liner.
+  - Added `docs/llms.txt`, `SECURITY.md` (declaring official sources and no native Windows `.exe`), an "Ask AI" homepage install tab, and AI install protocol guidance in both READMEs; updated browser `document.title` (`(N) Collie`) and progressive PWA `navigator.setAppBadge()` / `clearAppBadge()` to reflect pending decisions alongside blocked terminals.
+- **Mobile Quota Sheet Top-Layer Click-Through Fix (`web/{index.html,quota.css,quota.js}`, `internal/collie/quota_test.go`, `docs/demo/`)**:
+  - Added a dedicated top-layer `#quota-scrim` (`popover="manual"`) beneath `#quota-popover.is-sheet` on mobile viewports with pure-GPU opacity transitions (zero `backdrop-filter` blur, zero forced layout reads during drag-to-dismiss) and three-layer touch/pointer/ghost-click shielding so tapping outside the quota sheet never passes through to underlying chat or sidebar controls.
+
+### Client / API Changes
+
+- **Peer Hub protocol upgraded to `protocol_ver = 2` (additive, backward compatible with `1`)**:
+  - `POST /api/peer/inbox` and `POST /api/super/peers/{id}/send` accept new `kind` values `assist` (legacy `handoff` normalized to `assist`) and `fyi` alongside `ask | reply | ack`, with automatic fallback to v1 peers.
+  - `POST /api/peer/inbox` adds `delivery: "ack"` when handling `ack` frames.
+  - `notify` reception mode writes sanitized main-thread entries with `Entry.tone = "peer-note"`.
+- **CLI & reply length warning (additive, backward compatible)**:
+  - CLI commands (`reply`, `spawn`, `timer add`, `feishu reply`, `forge comment`) now accept known flags placed after positional arguments.
+  - `POST /api/super/reply` length warning excludes fenced rich blocks (`metrics`, `steps`, `mermaid`, `svg`, `html-card`) and `<details>` bodies.
+- **Breaking changes**: None (no breaking HTTP API, SSE event, or agent `kind` changes).
+
+---
+
 ## v0.3.20 (2026-11-29)
 
 ### Highlights

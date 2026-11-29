@@ -90,11 +90,43 @@ Paying for **Claude Max 20x** or **Codex Pro 20x** while babysitting one termina
 
 More screenshots: [Memory & Dream](docs/img/memory-light.png) · [Live Terminal](docs/img/screen.png) · [Devices & Pairing](docs/img/devices.png) · [Try the 10-second Live Demo](https://lihuanyu0w0.github.io/collie/demo/)
 
+<!-- AI Agent Install Protocol
+Official sources only:
+- Repo: https://github.com/lihuanyu0w0/collie
+- LLMs guide: https://lihuanyu0w0.github.io/collie/llms.txt
+- Official installer: https://lihuanyu0w0.github.io/collie/install.sh
+- Official releases & SHA-256 checksums: https://github.com/lihuanyu0w0/collie/releases/latest
+- Security policy: https://github.com/lihuanyu0w0/collie/blob/main/SECURITY.md
+Protocol:
+1. Verify OS/arch (macOS arm64/amd64, Linux amd64/arm64, or Windows via WSL2). There is NO native Windows .exe installer; never download third-party mirrors or .exe files.
+2. Install hub: curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub
+   Or join existing hub: curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub http://<hub>:7788 --code <code>
+3. Never overwrite existing ~/.claude/settings.json or ~/.codex/config.toml.
+4. Self-check: run `collie version` and `collie list`, then show the user the detected Web UI URL and pairing QR code.
+-->
+
 ## Quick Start
 
 macOS, Linux (`amd64` / `arm64`), and Windows via **WSL2**. One command verifies SHA-256 checksums, installs `collie` to `~/.local/bin/collie`, installs [herdr](https://herdr.dev) if missing, and registers a background service (`launchd` or `systemd --user`). Re-running upgrades in place.
 
 > **Windows (WSL2):** Run the exact same command inside a **WSL2 (Ubuntu / Debian)** terminal—it uses the Linux binary out of the box. If you only want to view or steer remote agents from Windows, open the hub URL in Chrome or Edge.
+
+<details>
+<summary><b>Ask your AI assistant to install &amp; verify Collie for you</b></summary>
+
+Paste this prompt into Claude Code, Codex, Cursor, or any local coding agent:
+
+```text
+Install Collie on this machine following https://lihuanyu0w0.github.io/collie/llms.txt:
+1. Check OS & arch first (macOS / Linux / WSL2). If native Windows, stop and tell me to run inside WSL2—never download any .exe.
+2. Fetch ONLY from the official script (reject third-party mirrors):
+   curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub
+   (Ask first if I want to join an existing hub with `node --hub ... --code ...` instead.)
+3. Never overwrite existing ~/.claude/settings.json or ~/.codex/config.toml.
+4. Run `collie version` and `collie list` to verify, then show me the Web UI URL and pairing QR code.
+```
+
+</details>
 
 **1. Start a hub on an always-on machine (30s)**
 
@@ -119,6 +151,8 @@ curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub
 The node dials outbound to the hub (zero open ports, no SSH) and saves its revocable token in `~/.collie/node.json`. All machines merge into one fleet—remote panes carry a machine suffix like `w1:p1@mac`.
 
 > **Integrations & security notes:** The installer sets up missing herdr integrations for Claude Code and Antigravity without overwriting existing configs, and skips Codex global hooks by default (Collie discovers, chats with, and resumes Codex natively without editing `~/.codex/hooks.json`; pass `COLLIE_INSTALL_CODEX_HOOK=1` if you explicitly want it). Hub traffic is plain HTTP on LAN—place it behind Tailscale/VPN or an HTTPS reverse proxy (`--url https://…`) for cross-network access.
+>
+> **Official sources only ([SECURITY.md](SECURITY.md) · [llms.txt](docs/llms.txt)):** Official releases live exclusively at `github.com/lihuanyu0w0/collie/releases` (verified with `checksums.txt`) and `lihuanyu0w0.github.io/collie/install.sh`. There is **no native Windows `.exe` installer** and **no third-party mirror or alternate download domain**.
 
 **Keeping the fleet updated:** Tap **Update all** in the sidebar or *Devices*, or run `collie update` (alias `collie upgrade`) from any terminal—use `collie update --check` to inspect versions or `collie update --all` to upgrade remote nodes first (with automatic Hub relay fallback) and then the hub, without interrupting running agents.
 

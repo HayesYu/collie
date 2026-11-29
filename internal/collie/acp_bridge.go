@@ -114,6 +114,8 @@ type acpBridge struct {
 	acpErr   io.ReadCloser
 	writeMu  sync.Mutex
 	outMu    sync.Mutex
+	permMu   sync.Mutex
+	reportMu sync.Mutex
 	nextID   atomic.Int64
 	herdrSeq atomic.Int64
 
@@ -685,6 +687,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 			if hadStream {
 				b.streamedText = false
 			}
+			canReportWorking := b.working && b.activePerm == nil
 			b.stateMu.Unlock()
 
 			if hadStream {
@@ -702,7 +705,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 				} else {
 					b.printf("\x1b[2m● %s\x1b[0m\n", title)
 				}
-				if !isPlaceholder {
+				if !isPlaceholder && canReportWorking {
 					b.reportAgent("working", title)
 				}
 			} else if strings.EqualFold(u.Status, "completed") {
@@ -849,10 +852,18 @@ func (b *acpBridge) handleServerRequest(f rpcFrame) {
 		cmdSummary = strings.Join(locs, ", ")
 	}
 
-	// Drain any stale reply before waiting.
-	for len(b.permReply) > 0 {
-		<-b.permReply
+	// Serialize interactive permission menus so concurrent requests queue
+	// cleanly instead of overwriting activePerm or racing on permReply.
+	b.permMu.Lock()
+	defer b.permMu.Unlock()
+	select {
+	case <-b.done:
+		return
+	default:
 	}
+
+	// Drain any stale reply before waiting.
+	drainBridgeReplies(b.permReply)
 
 	b.stateMu.Lock()
 	hadStream := b.streamedText
@@ -904,6 +915,7 @@ func (b *acpBridge) handleServerRequest(f rpcFrame) {
 
 	b.stateMu.Lock()
 	b.activePerm = nil
+	stillWorking := b.working
 	b.stateMu.Unlock()
 
 	// Erase the temporary approval menu so screenAsks() never false-triggers later.
@@ -911,15 +923,23 @@ func (b *acpBridge) handleServerRequest(f rpcFrame) {
 		b.printRaw(seq)
 	}
 
+	reportResume := func(msg string) {
+		if stillWorking {
+			b.reportAgent("working", msg)
+		} else {
+			b.reportAgent("idle", "")
+		}
+	}
+
 	if choice == "esc" {
 		if opt, ok := pickRejectOption(p.Options); ok {
 			b.printf("\x1b[33m[✗ 已拒绝: %s]\x1b[0m\n", title)
-			b.reportAgent("working", "Permission rejected")
+			reportResume("Permission rejected")
 			b.sendPermOutcome(f.ID, "selected", opt.OptionID)
 			return
 		}
 		b.printf("\x1b[33m[✗ 已取消: %s]\x1b[0m\n", title)
-		b.reportAgent("working", "Permission cancelled")
+		reportResume("Permission cancelled")
 		b.sendPermOutcome(f.ID, "cancelled", "")
 		return
 	}
@@ -937,7 +957,7 @@ func (b *acpBridge) handleServerRequest(f rpcFrame) {
 		picked = p.Options[0]
 	}
 	b.printf("\x1b[32m[✓ 已选择: %s · %s]\x1b[0m\n", orStr(picked.Name, picked.OptionID), title)
-	b.reportAgent("working", "Continuing…")
+	reportResume("Continuing…")
 	b.sendPermOutcome(f.ID, "selected", picked.OptionID)
 }
 
@@ -1175,7 +1195,16 @@ func (b *acpBridge) reportAgent(state, msg string) {
 	if sid != "" {
 		argv = b.resumeArgv()
 	}
-	reportBridgeAgent(b.herdrSock, b.paneID, b.provider.Source(), b.provider.Kind(), state, msg, sid, lp, argv, &b.herdrSeq)
+	var allow func() bool
+	if state == "working" {
+		allow = func() bool {
+			b.stateMu.Lock()
+			ok := b.working && b.activePerm == nil
+			b.stateMu.Unlock()
+			return ok
+		}
+	}
+	reportBridgeAgent(&b.reportMu, b.herdrSock, b.paneID, b.provider.Source(), b.provider.Kind(), state, msg, sid, lp, argv, &b.herdrSeq, allow)
 }
 
 func (b *acpBridge) reportSession() {
@@ -1188,9 +1217,9 @@ func (b *acpBridge) reportSession() {
 	// Persist local pane->session metadata so Collie resolves transcripts &
 	// session IDs reliably even when herdr does not echo custom agent_session.
 	b.writePaneMeta()
-	reportBridgeSession(b.herdrSock, b.paneID, b.provider.Source(), b.provider.Kind(), sid, lp, b.resumeArgv(), &b.herdrSeq)
+	reportBridgeSession(&b.reportMu, b.herdrSock, b.paneID, b.provider.Source(), b.provider.Kind(), sid, lp, b.resumeArgv(), &b.herdrSeq)
 }
 
 func (b *acpBridge) reportRelease() {
-	reportBridgeRelease(b.herdrSock, b.paneID, b.provider.Source(), b.provider.Kind(), &b.herdrSeq)
+	reportBridgeRelease(&b.reportMu, b.herdrSock, b.paneID, b.provider.Source(), b.provider.Kind(), &b.herdrSeq)
 }

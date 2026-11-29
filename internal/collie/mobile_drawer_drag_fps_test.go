@@ -534,6 +534,7 @@ qHandle.dispatch("pointerup", { target: qHandle, pointerId: 1, pointerType: "tou
 qTrackReads = false;
 assert.equal(qReadCount, 0, "quota sheet performs 0 layout reads on release");
 assert.equal(qPop.matches(":popover-open"), false, "quota sheet dismisses cleanly past threshold");
+assert.equal(getQEl("#quota-scrim").matches(":popover-open"), false, "quota sheet scrim closes cleanly on drag dismiss");
 assert.equal(qPop.style.willChange, "", "quota sheet clears will-change on close");
 
 console.log("ALL_MOBILE_DRAWER_DRAG_FPS_TESTS_OK");

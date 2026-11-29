@@ -728,3 +728,265 @@ func TestSuperSaveSettingsCursorWorkerOnlyAndParameterizedModel(t *testing.T) {
 		t.Fatalf("WorkerEffort = %q, want empty for cursor", got.WorkerEffort)
 	}
 }
+
+func TestACPBridgeConcurrentToolAndPermGuards(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	fakeSock := filepath.Join(tmp, "herdr.sock")
+
+	ln, err := net.Listen("unix", fakeSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	type herdrEvent struct {
+		Seq     int64
+		State   string
+		Message string
+	}
+	var rpcMu sync.Mutex
+	var events []herdrEvent
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				line, err := r.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req map[string]any
+				if json.Unmarshal(line, &req) == nil {
+					if req["method"] == "pane.report_agent" {
+						if p, ok := req["params"].(map[string]any); ok {
+							seqF, _ := p["seq"].(float64)
+							st, _ := p["state"].(string)
+							msg, _ := p["message"].(string)
+							rpcMu.Lock()
+							events = append(events, herdrEvent{Seq: int64(seqF), State: st, Message: msg})
+							rpcMu.Unlock()
+						}
+					}
+					resp, _ := json.Marshal(map[string]any{"id": req["id"], "result": map[string]any{"type": "ok"}})
+					_, _ = c.Write(append(resp, '\n'))
+				}
+			}(conn)
+		}
+	}()
+
+	acpInR, acpInW := io.Pipe()
+	defer acpInR.Close()
+	defer acpInW.Close()
+
+	var sentMu sync.Mutex
+	var sentFrames []map[string]any
+	sentDone := make(chan struct{})
+	go func() {
+		defer close(sentDone)
+		sc := bufio.NewScanner(acpInR)
+		for sc.Scan() {
+			var f map[string]any
+			if json.Unmarshal(sc.Bytes(), &f) == nil {
+				sentMu.Lock()
+				sentFrames = append(sentFrames, f)
+				sentMu.Unlock()
+			}
+		}
+	}()
+
+	var out bytes.Buffer
+	b := &acpBridge{
+		provider:    cursorProvider{},
+		herdrSock:   fakeSock,
+		paneID:      "w9:p1",
+		acpIn:       acpInW,
+		stdout:      &out,
+		stderr:      &out,
+		toolTitles:  map[string]string{},
+		permReply:   make(chan string, 4),
+		done:        make(chan struct{}),
+		sessionID:   "sess-race-1",
+		working:     true,
+		promptQueue: make(chan string, 4),
+	}
+	defer close(b.done)
+
+	b.reportAgent("working", "Thinking…")
+
+	makePermFrame := func(id int, tcID, title string) rpcFrame {
+		params, _ := json.Marshal(map[string]any{
+			"sessionId": "sess-race-1",
+			"toolCall": map[string]any{
+				"toolCallId": tcID,
+				"title":      title,
+				"kind":       "execute",
+			},
+			"options": []acpPermOption{
+				{OptionID: "allow-once", Name: "Allow once", Kind: "allow_once"},
+				{OptionID: "reject-once", Name: "Reject", Kind: "reject_once"},
+			},
+		})
+		return rpcFrame{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage(itoa(id)),
+			Method:  "session/request_permission",
+			Params:  params,
+		}
+	}
+	makeToolFrame := func(tcID, title, status string) rpcFrame {
+		params, _ := json.Marshal(map[string]any{
+			"sessionId": "sess-race-1",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    tcID,
+				"title":         title,
+				"kind":          "execute",
+				"status":        status,
+			},
+		})
+		return rpcFrame{JSONRPC: "2.0", Method: "session/update", Params: params}
+	}
+
+	waitForEventCount := func(want int) {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			rpcMu.Lock()
+			n := len(events)
+			rpcMu.Unlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d herdr events", want)
+	}
+	waitForActivePerm := func(notID string) string {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			b.stateMu.Lock()
+			p := b.activePerm
+			b.stateMu.Unlock()
+			if p != nil && string(p.ID) != notID {
+				return string(p.ID)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for activePerm (not %q)", notID)
+		return ""
+	}
+
+	// 1) Fire two concurrent permission requests while working.
+	b.dispatchACP(makePermFrame(201, "p-1", "Run build"))
+	firstID := waitForActivePerm("")
+	waitForEventCount(2) // working("Thinking…"), blocked(first)
+	b.dispatchACP(makePermFrame(202, "p-2", "Run tests"))
+	time.Sleep(30 * time.Millisecond)
+
+	// Confirm the second request is queued and did NOT clobber activePerm.
+	b.stateMu.Lock()
+	curPerm := b.activePerm
+	b.stateMu.Unlock()
+	if curPerm == nil || string(curPerm.ID) != firstID {
+		t.Fatalf("second concurrent perm overwrote activePerm: got %+v, want ID %s", curPerm, firstID)
+	}
+
+	// 2) While blocked, fire concurrent tool notifications and direct working reports.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			b.handleNotification(makeToolFrame("tc-conc-"+itoa(i), "Concurrent tool "+itoa(i), "in_progress"))
+			b.reportAgent("working", "Direct working "+itoa(i))
+		}(i)
+	}
+	wg.Wait()
+
+	rpcMu.Lock()
+	afterBlockedCount := len(events)
+	lastDuringBlock := events[len(events)-1]
+	rpcMu.Unlock()
+	if afterBlockedCount != 2 || lastDuringBlock.State != "blocked" {
+		t.Fatalf("concurrent tool events clobbered blocked state: events=%+v", events)
+	}
+
+	// 3) Answer first permission; second queued permission must become active next.
+	b.permReply <- "1"
+	secondID := waitForActivePerm(firstID)
+	if secondID == firstID {
+		t.Fatalf("expected queued second permission, still saw %s", secondID)
+	}
+	waitForEventCount(4) // working(Continuing…), blocked(second)
+
+	// Concurrent tool update during second blocked prompt must also be suppressed.
+	b.handleNotification(makeToolFrame("tc-during-second", "Second concurrent tool", "in_progress"))
+	rpcMu.Lock()
+	if len(events) != 4 || events[len(events)-1].State != "blocked" {
+		t.Fatalf("tool event clobbered second blocked prompt: events=%+v", events)
+	}
+	rpcMu.Unlock()
+
+	// Answer second permission -> both JSON-RPC responses must be sent.
+	b.permReply <- "1"
+	waitForEventCount(5) // working(Continuing…)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sentMu.Lock()
+		n := len(sentFrames)
+		sentMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sentMu.Lock()
+	if len(sentFrames) != 2 {
+		t.Fatalf("expected 2 permission responses, got %d: %+v", len(sentFrames), sentFrames)
+	}
+	gotIDs := map[int]bool{}
+	for _, f := range sentFrames {
+		if idF, ok := f["id"].(float64); ok {
+			gotIDs[int(idF)] = true
+		}
+	}
+	sentMu.Unlock()
+	if !gotIDs[201] || !gotIDs[202] {
+		t.Fatalf("missing permission response IDs: %+v", gotIDs)
+	}
+
+	// 4) Turn completes -> idle; late tool events must NOT flip state back to working.
+	b.stateMu.Lock()
+	b.working = false
+	b.stateMu.Unlock()
+	b.reportAgent("idle", "")
+	waitForEventCount(6)
+
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			b.handleNotification(makeToolFrame("tc-late-"+itoa(i), "Late tool "+itoa(i), "in_progress"))
+			b.reportAgent("working", "Late direct "+itoa(i))
+		}(i)
+	}
+	wg.Wait()
+
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+	if len(events) != 6 || events[len(events)-1].State != "idle" {
+		t.Fatalf("late tool events flipped idle back to working: events=%+v", events)
+	}
+	for i := 1; i < len(events); i++ {
+		if events[i].Seq <= events[i-1].Seq {
+			t.Fatalf("herdr reports delivered out of seq order: %+v", events)
+		}
+	}
+	_ = acpInW.Close()
+	<-sentDone
+}

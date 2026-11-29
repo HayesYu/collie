@@ -100,6 +100,13 @@ func (g *GitForgeAdapter) termPR() string {
 	return "PR"
 }
 
+func (g *GitForgeAdapter) cliBin() string {
+	if g != nil && g.sp != nil {
+		return g.sp.cliBin()
+	}
+	return "collie"
+}
+
 func (g *GitForgeAdapter) defaultAuthMode() string {
 	if m, ok := g.provider.(ForgeProviderMeta); ok && strings.TrimSpace(m.DefaultAuthMode()) != "" {
 		return strings.TrimSpace(m.DefaultAuthMode())
@@ -817,21 +824,29 @@ func (g *GitForgeAdapter) emitItem(ctx context.Context, fc ForgeConfig, it Forge
 	if t := strings.TrimSpace(it.Title); t != "" {
 		fmt.Fprintf(&head, ": %s", t)
 	}
-	var full strings.Builder
-	full.WriteString(head.String())
-	if from != "" && from != g.Kind() {
-		fmt.Fprintf(&full, "\n作者：%s", from)
-	}
-	if it.Conclusion != "" {
-		fmt.Fprintf(&full, "\n结果：%s", it.Conclusion)
-	}
-	if b := strings.TrimSpace(it.Body); b != "" {
-		fmt.Fprintf(&full, "\n内容：%s", clip(b, 1200))
-	}
-	if u := strings.TrimSpace(it.URL); u != "" {
-		fmt.Fprintf(&full, "\n链接：%s", u)
+	buildBody := func(guardrail string) string {
+		var full strings.Builder
+		full.WriteString(head.String())
+		if guardrail != "" {
+			full.WriteString("\n")
+			full.WriteString(guardrail)
+		}
+		if from != "" && from != g.Kind() {
+			fmt.Fprintf(&full, "\n作者：%s", from)
+		}
+		if it.Conclusion != "" {
+			fmt.Fprintf(&full, "\n结果：%s", it.Conclusion)
+		}
+		if u := strings.TrimSpace(it.URL); u != "" {
+			fmt.Fprintf(&full, "\n链接：%s", u)
+		}
+		if b := strings.TrimSpace(it.Body); b != "" {
+			fmt.Fprintf(&full, "\n内容：%s", clip(b, 1200))
+		}
+		return full.String()
 	}
 
+	bin := g.cliBin()
 	mode := normalizeHandleMode(fc.HandleMode)
 	switch mode {
 	case forgeModeNotify:
@@ -848,7 +863,7 @@ func (g *GitForgeAdapter) emitItem(ctx context.Context, fc ForgeConfig, it Forge
 			DedupKey:   dedup,
 			Thread:     thread,
 			From:       from,
-			Text:       full.String(),
+			Text:       buildBody(""),
 			Ref:        it.URL,
 			Action:     "notify",
 			NotifyOnly: true,
@@ -859,39 +874,39 @@ func (g *GitForgeAdapter) emitItem(ctx context.Context, fc ForgeConfig, it Forge
 	case forgeModeAgent:
 		subs := g.activeSubscribers(thread)
 		if len(subs) > 0 {
-			text := full.String() + fmt.Sprintf("\n\n[处理模式：已订阅 %s 的 Agent 跟进 · 线程 %s]", g.termPR(), thread)
+			guardrail := fmt.Sprintf("[模式：已订阅 %s 的 Agent 跟进 · 线程 %s]", g.termPR(), thread)
 			return sink.EmitEvent(ctx, ExternalEvent{
 				Source:   g.Kind(),
 				DedupKey: dedup,
 				Thread:   thread,
 				From:     from,
-				Text:     text,
+				Text:     buildBody(guardrail),
 				Ref:      it.URL,
 				Action:   "respond",
 				Target:   "", // empty -> Super.tick() fast-path delivers directly to Thread.Subscribers
 			})
 		}
 		// No active subscribed worker: degrade cleanly to advise mode.
-		guardrail := fmt.Sprintf("\n\n[处理模式：未找到订阅 %s 的在线 Agent，自动降级为只读调研建议 · 严禁未经人类确认擅自评论、审批、关闭或合并；仅做只读调研后通过 collie reply 汇报结论，如需回评请附上评论草稿与 --opt 确认按钮，仅在主人明确确认后调用 collie forge comment --thread %s --confirm \"<确认后的评论>\" 原地发表]", thread, thread)
+		guardrail := fmt.Sprintf("[模式：无在线订阅 Agent，降级为只读调研建议 · 线程 %s · 严禁未经人类确认擅自评论/审批/关闭/合并；确认后调用 `%s forge comment --thread %s --confirm \"…\"` 原地发表]", thread, bin, thread)
 		return sink.EmitEvent(ctx, ExternalEvent{
 			Source:   g.Kind(),
 			DedupKey: dedup,
 			Thread:   thread,
 			From:     from,
-			Text:     full.String() + guardrail,
+			Text:     buildBody(guardrail),
 			Ref:      it.URL,
 			Action:   "respond",
 			Target:   routerName,
 		})
 
 	default: // advise
-		guardrail := fmt.Sprintf("\n\n[处理模式：自动调研出建议 · 严禁未经人类确认擅自在远端发表评论、审批、关闭或合并；仅做只读调研（看 diff / 评论 / 失败日志）后通过 collie reply 汇报结论，如需回评请附上评论草稿与 --opt 确认按钮，仅在主人明确确认后调用 collie forge comment --thread %s --confirm \"<确认后的评论>\" 原地发表；稳定线程：%s]", thread, thread)
+		guardrail := fmt.Sprintf("[模式：只读调研建议 · 线程 %s · 严禁未经人类确认擅自评论/审批/关闭/合并；确认后调用 `%s forge comment --thread %s --confirm \"…\"` 原地发表]", thread, bin, thread)
 		return sink.EmitEvent(ctx, ExternalEvent{
 			Source:   g.Kind(),
 			DedupKey: dedup,
 			Thread:   thread,
 			From:     from,
-			Text:     full.String() + guardrail,
+			Text:     buildBody(guardrail),
 			Ref:      it.URL,
 			Action:   "respond",
 			Target:   routerName,

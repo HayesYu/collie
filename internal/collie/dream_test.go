@@ -157,8 +157,7 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		"memory/instructions.md",
 		"unavailable or actually failed on that",
 		"NEVER override or upgrade to another (especially",
-		"subjective quality preferences in notes/agents.md",
-		"strictly honoring the human's",
+		"subjective quality preferences in `notes/agents.md`",
 	} {
 		if !strings.Contains(routerStr, want) {
 			t.Fatalf("ROUTER.md missing strict default model policy %q:\n%s", want, routerStr)
@@ -395,10 +394,7 @@ func TestRecoverActiveDreamClosesOrphanWorkspaceOnHubRestart(t *testing.T) {
 func TestDreamPromptEnvironmentHygieneContractAndNoInternalTerms(t *testing.T) {
 	t.Parallel()
 
-	rendered := strings.ReplaceAll(dreamPrompt, "{{DATE}}", "2026-11-28-0400")
-	rendered = strings.ReplaceAll(rendered, "{{BIN}}", "collie")
-	rendered = strings.ReplaceAll(rendered, "{{BUDGET}}", "10")
-	rendered = strings.ReplaceAll(rendered, "{{MIGRATE}}", "")
+	rendered := renderDreamPrompt("2026-11-28-0400", "collie", 10, "", false)
 
 	if strings.Contains(rendered, "{{") || strings.Contains(rendered, "}}") {
 		t.Fatalf("rendered dreamPrompt still has unreplaced template placeholders:\n%s", rendered)

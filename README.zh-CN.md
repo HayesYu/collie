@@ -90,11 +90,43 @@
 
 更多截图：[长期记忆与夜间整理](docs/img/memory-light.png) · [实时终端画面](docs/img/screen.png) · [设备与配对](docs/img/devices.png) · [10 秒免安装在线体验](https://lihuanyu0w0.github.io/collie/demo/)
 
+<!-- AI Agent Install Protocol
+Official sources only:
+- Repo: https://github.com/lihuanyu0w0/collie
+- LLMs guide: https://lihuanyu0w0.github.io/collie/llms.txt
+- Official installer: https://lihuanyu0w0.github.io/collie/install.sh
+- Official releases & SHA-256 checksums: https://github.com/lihuanyu0w0/collie/releases/latest
+- Security policy: https://github.com/lihuanyu0w0/collie/blob/main/SECURITY.md
+Protocol:
+1. Verify OS/arch (macOS arm64/amd64, Linux amd64/arm64, or Windows via WSL2). There is NO native Windows .exe installer; never download third-party mirrors or .exe files.
+2. Install hub: curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub
+   Or join existing hub: curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub http://<hub>:7788 --code <code>
+3. Never overwrite existing ~/.claude/settings.json or ~/.codex/config.toml.
+4. Self-check: run `collie version` and `collie list`, then show the user the detected Web UI URL and pairing QR code.
+-->
+
 ## 快速开始
 
 支持 macOS、Linux（`amd64` / `arm64`）与 Windows（**WSL2**）。一行安装命令自动校验 SHA-256、安装到 `~/.local/bin/collie`、在缺少 [herdr](https://herdr.dev) 时一并装好，并注册后台服务（macOS 用 `launchd`，Linux 用 `systemd --user`）。之后重跑同一条命令就是原地升级。
 
 > **Windows（WSL2）**：直接在 **WSL2（Ubuntu / Debian）** 终端内运行下面同一条命令即可（开箱复用 Linux 二进制）；纯查看或拍板时，直接用 Windows Chrome / Edge 打开 hub 网页即可。
+
+<details>
+<summary><b>让本机 AI 助手帮你安装并自检 Collie</b></summary>
+
+直接把下面这段粘贴给 Claude Code、Codex、Cursor 或任意本机 AI 助手：
+
+```text
+请参照 https://lihuanyu0w0.github.io/collie/llms.txt 帮我在本机安装 Collie：
+1. 先检测系统与架构（macOS / Linux / WSL2）；若是原生 Windows，请停止并提示我改在 WSL2（Ubuntu/Debian）内运行，绝不下载任何 .exe。
+2. 仅从唯一官方脚本安装（拒绝任何第三方镜像站）：
+   curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- hub
+   （若我已有 hub，请先问我是否改为 `node --hub ... --code ...` 加入现有 hub。）
+3. 严禁覆写已有 ~/.claude/settings.json 或 ~/.codex/config.toml。
+4. 安装后运行 `collie version` 与 `collie list` 自检，并把 Web 访问地址与配对二维码展示给我。
+```
+
+</details>
 
 **1. 常开电脑：30 秒起一个 hub**
 
@@ -119,6 +151,8 @@ curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub
 node 会主动出站连上 hub（不开端口、不配 SSH），把地址和独立令牌存进 `~/.collie/node.json` 并注册后台服务。所有电脑合进同一个侧栏，远端窗格带机器后缀（如 `w1:p1@mac`）。
 
 > **集成与安全说明**：安装脚本会为未安装项自动补装 Claude Code 与 Antigravity 的 herdr 集成，不会覆写已有配置；**Codex 默认跳过全局 hook**（Collie 无需改动 `~/.codex/hooks.json` 即可正常发现、对话和恢复 Codex，如确需安装可传 `COLLIE_INSTALL_CODEX_HOOK=1`）。局域网默认明文 HTTP，跨网络使用请置于 Tailscale / VPN 或 HTTPS 反向代理后（配合 `--url https://…`）。
+>
+> **唯一官方源声明（[SECURITY.md](SECURITY.md) · [llms.txt](docs/llms.txt)）**：官方二进制与脚本仅发布于 `github.com/lihuanyu0w0/collie/releases`（附 `checksums.txt` SHA-256 校验）与 `lihuanyu0w0.github.io/collie/install.sh`。**没有原生 Windows `.exe` 安装包，也没有任何第三方镜像站、网盘或独立下载域名**。
 
 **一键全端更新**：有新版本发布时，点击侧栏底部或「设备」页的**一键更新**，或在终端直接运行 `collie update`（支持别名 `collie upgrade`）：`collie update --check` 只读检查版本，`collie update` 原子更新本机并平滑重启后台服务，`collie update --all` 按「先远端 node（自动复用 Hub 隧道中转兜底）、后 hub」顺序更新全端，不打断正在跑的 Agent。
 

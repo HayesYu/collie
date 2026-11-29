@@ -525,9 +525,7 @@ func TestWorkerLabelSpawnResumeStateListShowAndRouterDoc(t *testing.T) {
 	for _, want := range []string{
 		"[--label L]",
 		"pass a concise `--label` in the human's language",
-		"4–6 Chinese",
-		"~2 English words",
-		"zero extra",
+		"keep `--name` ASCII",
 		"spawn --resume WORKER [--label L]",
 	} {
 		if !strings.Contains(routerStr, want) {

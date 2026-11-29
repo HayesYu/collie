@@ -227,6 +227,13 @@ func newFeishuAdapter(sp *Super, mgr *IntegrationManager) *FeishuAdapter {
 
 func (f *FeishuAdapter) Kind() string { return feishuKind }
 
+func (f *FeishuAdapter) cliBin() string {
+	if f != nil && f.sp != nil {
+		return f.sp.cliBin()
+	}
+	return "collie"
+}
+
 func (f *FeishuAdapter) Meta() IntegrationMeta {
 	return IntegrationMeta{
 		Kind:        feishuKind,
@@ -684,6 +691,11 @@ func formatFeishuGroupFeedback(senderLabel, chatID, messageID, text string) stri
 }
 
 func formatFeishuGroupFeedbackWithContext(senderLabel, chatID, messageID, text, groupCtx string) string {
+	return formatFeishuGroupFeedbackWithBin("collie", senderLabel, chatID, messageID, text, groupCtx)
+}
+
+func formatFeishuGroupFeedbackWithBin(bin, senderLabel, chatID, messageID, text, groupCtx string) string {
+	bin = orStr(strings.TrimSpace(bin), "collie")
 	var b strings.Builder
 	b.WriteString(feishuGroupFeedbackTag)
 	fmt.Fprintf(&b, "\n发送者：%s", senderLabel)
@@ -693,12 +705,12 @@ func formatFeishuGroupFeedbackWithContext(senderLabel, chatID, messageID, text, 
 	if messageID != "" {
 		fmt.Fprintf(&b, "\n消息 ID：%s", messageID)
 	}
-	if ctxBlock := strings.TrimSpace(groupCtx); ctxBlock != "" {
-		fmt.Fprintf(&b, "\n%s", ctxBlock)
+	if chatID != "" && messageID != "" {
+		fmt.Fprintf(&b, "\n[受控回群指引：私下用 `%s reply` 汇报结论、草稿与 --opt；仅经人类明确确认后，才可调用 `%s feishu reply --chat %s --reply-to %s --confirm \"…\"` 原地回群]", bin, bin, chatID, messageID)
 	}
 	fmt.Fprintf(&b, "\n反馈内容：\n%s", strings.TrimSpace(text))
-	if chatID != "" && messageID != "" {
-		fmt.Fprintf(&b, "\n\n[受控回群指引：仅私下通过 collie reply 汇报调研结论、附上建议回群草稿及 --opt 确认按钮；仅在主人明确确认后，才可调用 collie feishu reply --chat %s --reply-to %s --confirm \"<确认后的草稿>\" 原地回群]", chatID, messageID)
+	if ctxBlock := strings.TrimSpace(groupCtx); ctxBlock != "" {
+		fmt.Fprintf(&b, "\n\n%s", ctxBlock)
 	}
 	return b.String()
 }
@@ -816,7 +828,7 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 				DedupKey: eventID,
 				Thread:   mainThread,
 				From:     senderFrom,
-				Text:     formatFeishuGroupFeedbackWithContext(senderLabel, chatID, messageID, text, groupCtx),
+				Text:     formatFeishuGroupFeedbackWithBin(f.cliBin(), senderLabel, chatID, messageID, text, groupCtx),
 				Ref:      chatID,
 				Action:   "respond",
 				Target:   routerName,
@@ -3647,6 +3659,11 @@ func (f *FeishuAdapter) SendReply(ctx context.Context, e *Entry, link string) (O
 	if recvID == "" {
 		return OutboundReceipt{}, errors.New("no target Feishu chat_id or allow_open_id available")
 	}
+	if !e.suppressFeishuMention && f.sp != nil && e.Re != nil && e.Re.Entry != "" && f.sp.isPeerFYIEntry(e.Re.Entry) {
+		cp := *e
+		cp.suppressFeishuMention = true
+		e = &cp
+	}
 	card := buildFeishuEntryCardWithMention(e, link, "", mentionOpenID)
 	msgID, err := f.sendCard(ctx, client, recvType, recvID, replyMsgID, card)
 	if err != nil {
@@ -3968,10 +3985,16 @@ func entryNeedsFeishuMention(e *Entry, opts []string) bool {
 	if e == nil {
 		return false
 	}
+	if e.suppressFeishuMention && e.Tone != "blocked" && e.Tone != "error" {
+		return false
+	}
 	return len(opts) > 0 || e.Check || e.Tone == "blocked" || e.Tone == "error"
 }
 
 func noticeNeedsFeishuMention(n notice) bool {
+	if n.suppressMention && n.tone != "blocked" && n.tone != "error" {
+		return false
+	}
 	return len(cleanOptions(n.options)) > 0 || n.check || n.tone == "blocked" || n.tone == "error"
 }
 

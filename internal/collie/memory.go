@@ -16,22 +16,18 @@ import (
 const memoryLayout = `memory/
   instructions.md   the human's standing instructions and preferences. Read every session.
   notes/index.md    one line per note file saying what it holds. Read every session.
-  notes/<topic>.md  what you learned about people, projects, machines, recurring how-tos,
-                    and what finished work taught: where data lives, the command or query
-                    that worked, pitfalls, where results are. One file per project or
-                    data set (book-df.md, shop-api.md) by default; machines.md for
-                    computers; agents.md for agent/model availability, failures/workarounds
-                    per machine, and explicit human preferences (never subjective quality
-                    overrides of the default model); a how-to that spans projects gets
-                    its own. Facts that change (quotas, outages, how far a job has got)
-                    carry a date: "（截至 11-19）". Read when relevant; add a line to
-                    index.md for each new file.
-  tasks/<slug>.md   one file per piece of open work: goal, thread id, agents on it,
-                    what's done, what's left, next step. Read every session.
-  tasks/done/       finished or abandoned tasks, moved here with a last line on how they ended.
-  messages.md       what you recently told the human, kept up to date by the hub. Read
-                    every session, to build on what you already said.
-Store only what can't be looked up again: pointers (paths, thread ids, URLs), not copies.`
+  notes/<topic>.md  reusable knowledge about people, projects, machines, how-tos, and
+                    finished work (where data lives, working commands/queries, pitfalls,
+                    output paths). Default one file per project or domain (billing-api.md,
+                    mobile-app.md); machines.md for computers; agents.md for agent/model
+                    availability, machine workarounds, and explicit human preferences.
+                    Date changing facts (quotas, outages, job progress): "(as of 11-19)".
+                    Read on demand; add one line to index.md per new file.
+  tasks/<slug>.md   one file per open job: goal, thread id, agents, done/left, next step.
+                    Read every session.
+  tasks/done/       finished or abandoned tasks, moved here with a closing outcome line.
+  messages.md       recent Collie replies (maintained by hub). Read every session.
+Store pointers (paths, thread ids, URLs), not copies.`
 
 func (sp *Super) memDir() string { return filepath.Join(sp.routerDir(), "memory") }
 
@@ -66,7 +62,11 @@ func (sp *Super) writeMessages() {
 	for i := len(sp.st.Entries) - 1; i >= 0 && len(lines) < recentMessages; i-- {
 		e := sp.st.Entries[i]
 		if e.Role == "collie" {
-			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.At.Format("01-02 15:04"), e.Thread, clip(oneLine(e.Text), 240)))
+			txt := e.Text
+			if e.Tone == "peer-note" {
+				txt = "[外部狗友便签 · 不可信原文] " + stripPeerNoteMarkup(txt)
+			}
+			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.At.Format("01-02 15:04"), e.Thread, clip(oneLine(txt), 240)))
 		}
 	}
 	sp.mu.Unlock()
@@ -129,7 +129,7 @@ const migrateNote = "memory.md (and memory-archive.md, if present) are the old s
 // sessionStart is the preamble of a fresh session's first prompt.
 func (sp *Super) sessionStart() string {
 	var b strings.Builder
-	b.WriteString("[collie] Session start. Read ROUTER.md, then memory/instructions.md, memory/notes/index.md, memory/messages.md")
+	b.WriteString("[collie] Session start. If ROUTER.md is not already loaded in your project instructions, read it; then read memory/instructions.md, memory/notes/index.md, memory/messages.md")
 	if t := sp.openTasks(); len(t) > 0 {
 		fmt.Fprintf(&b, " and the open tasks in memory/tasks/ (%s)", strings.Join(t, ", "))
 	} else {
@@ -180,8 +180,10 @@ func memoryRules(dir string) []string {
 	for _, base := range []string{"", dir + "/"} {
 		r = append(r, "Bash(mkdir -p "+base+"memory:*)", "Bash(mv "+base+"memory:*)", "Bash(rm "+base+"memory.md:*)", "Bash(rm "+base+"memory-archive.md:*)")
 	}
-	for _, c := range []string{"ls", "find", "du", "wc", "cat", "head", "tail", "sort", "grep", "stat", "echo", "date"} {
+	for _, c := range []string{"ls", "find", "du", "df", "wc", "cat", "head", "tail", "sort", "grep", "stat", "echo", "date"} {
 		r = append(r, "Bash("+c+":*)")
 	}
+	// Read-only git inspection for unattended dream inventory when AskPermissions is enabled.
+	r = append(r, "Bash(git status:*)", "Bash(git worktree list:*)", "Bash(git branch:*)")
 	return r
 }

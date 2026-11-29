@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -304,7 +305,7 @@ func TestPeerDualHubEndToEndLoopback(t *testing.T) {
 	}
 	var pingRes PeerPingResult
 	_ = json.Unmarshal(raw, &pingRes)
-	if !pingRes.OK || pingRes.ProtocolVer != 1 {
+	if !pingRes.OK || pingRes.ProtocolVer != peerProtocolVer {
 		t.Fatalf("ping failed: %+v", pingRes)
 	}
 
@@ -762,11 +763,21 @@ func TestPeerCLIAndRouterDoc(t *testing.T) {
 		t.Fatalf("parsePeerRevoke mismatch: %q block=%v err=%v", rpid, block, err)
 	}
 
-	// Verify routerDoc covers Peer Hub CLI & safety rules.
-	for _, want := range []string{"peer ls", "peer send", "--confirm", "[好友边牧来信"} {
+	// Verify routerDoc covers Peer Hub v2 CLI, kinds & safety rules.
+	for _, want := range []string{"peer ls", "peer send", "--confirm", "[好友边牧来信", "[狗友来信", "assist", "fyi", "notes/index.md", "tasks/<slug>.md"} {
 		if !strings.Contains(routerDoc, want) {
 			t.Fatalf("routerDoc missing %q", want)
 		}
+	}
+	// parsePeerSend accepts v2 kinds (assist, fyi, ack without body).
+	if _, b, err := parsePeerSend([]string{"--to", "sam", "--kind", "fyi", "--confirm", "字段已切换"}, strings.NewReader(""), true); err != nil || b["kind"] != "fyi" {
+		t.Fatalf("parsePeerSend fyi failed: body=%+v err=%v", b, err)
+	}
+	if _, b, err := parsePeerSend([]string{"--to", "sam", "--kind", "assist", "--confirm", "上游产物已就绪"}, strings.NewReader(""), true); err != nil || b["kind"] != "assist" {
+		t.Fatalf("parsePeerSend assist failed: body=%+v err=%v", b, err)
+	}
+	if _, b, err := parsePeerSend([]string{"--to", "sam", "--kind", "ack", "--topic", "orders", "--confirm"}, strings.NewReader(""), true); err != nil || b["kind"] != "ack" {
+		t.Fatalf("parsePeerSend ack failed: body=%+v err=%v", b, err)
 	}
 }
 
@@ -1404,4 +1415,427 @@ func TestPeerIncomingRequestNotificationAndCopy(t *testing.T) {
 			t.Fatalf("duplicate pending_incoming request queued %d notices, want 1", n2)
 		}
 	})
+}
+
+func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
+	t.Parallel()
+	disableAuthDelaysForTest(t)
+
+	hubA := newTestPeerHub(t, "Alice的边牧")
+	hubB := newTestPeerHub(t, "Bob的边牧")
+	hubB.sup.mu.Lock()
+	hubB.sup.st.Settings.NotifyWebhook = "http://127.0.0.1:1/hook"
+	hubB.sup.mu.Unlock()
+	hubB.sup.peers.mu.Lock()
+	hubB.sup.peers.peerBurst = 10
+	hubB.sup.peers.mu.Unlock()
+
+	// Pair A <-> B at protocol_ver=2.
+	_, raw := hubA.doOwner("POST", "/api/super/peers/invite", map[string]any{"mode": "propose"})
+	var inv PeerInviteResult
+	_ = json.Unmarshal(raw, &inv)
+	resp, raw := hubB.doOwner("POST", "/api/super/peers/pair", map[string]any{"invite_code": inv.InviteCode, "mode": "propose"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("pair: %d %s", resp.StatusCode, raw)
+	}
+	_, raw = hubA.doOwner("GET", "/api/super/peers", nil)
+	var listA struct{ Peers []PeerView }
+	_ = json.Unmarshal(raw, &listA)
+	peerBOnA := listA.Peers[0].ID
+	if listA.Peers[0].ProtocolVer != 2 {
+		t.Fatalf("expected peer protocol_ver=2 on A, got %d", listA.Peers[0].ProtocolVer)
+	}
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/approve", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("approve: %d %s", resp.StatusCode, raw)
+	}
+	_, raw = hubB.doOwner("GET", "/api/super/peers", nil)
+	var listB struct{ Peers []PeerView }
+	_ = json.Unmarshal(raw, &listB)
+	if len(listB.Peers) != 1 || listB.Peers[0].ProtocolVer != 2 {
+		t.Fatalf("expected peer protocol_ver=2 on B, got %+v", listB.Peers)
+	}
+
+	// 1) Send assist, fyi, and legacy handoff alias A -> B; verify receipts & canonical inbound kinds.
+	sendCases := []struct {
+		kind        string
+		topic       string
+		subject     string
+		body        string
+		wantReceipt string
+		wantInbound string
+	}{
+		{"assist", "orders-gap", "补跑昨日分区", "请核验并补跑 orders_v2 昨日分区", "已发协助给Bob的边牧（#orders-gap", "发来协助（#orders-gap"},
+		{"handoff", "upstream-ready", "上游产物就绪", "产物已落在 /shared/out/20261129.parquet", "已发协助给Bob的边牧（#upstream-ready", "发来协助（#upstream-ready"},
+		{"fyi", "api-schema", "字段切 work_id", "下周一 legacy_id 改 work_id", "已发知会给Bob的边牧（#api-schema", "发来知会（#api-schema"},
+	}
+	for _, tc := range sendCases {
+		resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
+			"topic_id": tc.topic,
+			"kind":     tc.kind,
+			"subject":  tc.subject,
+			"body":     tc.body,
+			"confirm":  true,
+		})
+		if resp.StatusCode != 200 {
+			t.Fatalf("send %s failed: %d %s", tc.kind, resp.StatusCode, raw)
+		}
+		hubA.sup.mu.Lock()
+		lastA := hubA.sup.st.Entries[len(hubA.sup.st.Entries)-1]
+		hubA.sup.mu.Unlock()
+		if !strings.Contains(lastA.Text, tc.wantReceipt) {
+			t.Fatalf("outbound receipt for %s = %q, want substring %q", tc.kind, lastA.Text, tc.wantReceipt)
+		}
+		hubB.sup.mu.Lock()
+		lastB := hubB.sup.st.Entries[len(hubB.sup.st.Entries)-1]
+		hubB.sup.mu.Unlock()
+		if !strings.Contains(lastB.Text, tc.wantInbound) {
+			t.Fatalf("inbound event for %s = %q, want substring %q", tc.kind, lastB.Text, tc.wantInbound)
+		}
+	}
+
+	// 2) ack MUST stay quiet: records lightweight main-timeline event, does NOT wake Router, does NOT push to notifyBuf.
+	hubB.sup.mu.Lock()
+	notifyBeforeAck := len(hubB.sup.notifyBuf)
+	hubB.sup.mu.Unlock()
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
+		"topic_id": "api-schema",
+		"kind":     "ack",
+		"confirm":  true,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("send ack failed: %d %s", resp.StatusCode, raw)
+	}
+	hubA.sup.mu.Lock()
+	ackReceiptA := hubA.sup.st.Entries[len(hubA.sup.st.Entries)-1].Text
+	hubA.sup.mu.Unlock()
+	if !strings.Contains(ackReceiptA, "已发回执给Bob的边牧（#api-schema") || !strings.Contains(ackReceiptA, "已收到") {
+		t.Fatalf("unexpected outbound ack receipt: %q", ackReceiptA)
+	}
+	hubB.sup.mu.Lock()
+	notifyAfterAck := len(hubB.sup.notifyBuf)
+	ackEntryB := hubB.sup.st.Entries[len(hubB.sup.st.Entries)-1]
+	ackTrigB := hubB.sup.st.Triggers[len(hubB.sup.st.Triggers)-1]
+	hubB.sup.mu.Unlock()
+	if notifyAfterAck != notifyBeforeAck {
+		t.Fatalf("ack must NOT queue Feishu/webhook notification: before=%d after=%d", notifyBeforeAck, notifyAfterAck)
+	}
+	if ackTrigB.Status != "done" || ackTrigB.Action != "notify" || ackEntryB.Role != "event" || !strings.Contains(ackEntryB.Text, "回执（#api-schema）：已收到") {
+		t.Fatalf("unexpected inbound ack state: trig=%+v entry=%+v", ackTrigB, ackEntryB)
+	}
+
+	// 3) Outbound transparent v1 fallback (both 400 retry AND protocol_ver<2 pre-degrade) + PingPeer protocol_ver refresh.
+	var (
+		mu             sync.Mutex
+		remoteProtoVer = 1
+		received       []PeerInboxPayload
+	)
+	legacyRemote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ver := remoteProtoVer
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/peer/ping":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":           true,
+				"hub_name":     "LegacyHub",
+				"version":      "v0.3.20",
+				"protocol_ver": ver,
+				"paused":       false,
+			})
+		case "/api/peer/inbox":
+			var env PeerInboxPayload
+			_ = json.NewDecoder(r.Body).Decode(&env)
+			mu.Lock()
+			received = append(received, env)
+			mu.Unlock()
+			if ver < 2 && (env.Kind == "assist" || env.Kind == "fyi") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"error": "invalid kind (allowed: ask | handoff | reply | ack)",
+				})
+				return
+			}
+			writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "delivery": "advise"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer legacyRemote.Close()
+
+	// Seed a peer record on hubA initially claiming protocol_ver=2 to exercise 400 fallback retry!
+	outTok := newPeerToken()
+	nowUnix := time.Now().Unix()
+	if err := hubA.sup.peers.savePeer(&Peer{
+		ID: "legacy-bob", HubID: "hub_legacy_bob", Name: "老版边牧",
+		Addrs: []string{legacyRemote.URL}, Mode: "advise", Status: "active",
+		InboundHash: hashToken(newPeerToken()), ProtocolVer: 2,
+		LastOKAt: nowUnix, LastActiveAt: nowUnix, CreatedAt: nowUnix, UpdatedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("savePeer legacy: %v", err)
+	}
+	if err := hubA.sup.secrets.Update("peer:legacy-bob", map[string]string{"outbound_token": outTok}); err != nil {
+		t.Fatalf("save secret legacy: %v", err)
+	}
+
+	// 3a) First send (assist) hits 400 invalid kind -> retries transparently as handoff and downgrades stored protocol_ver to 1.
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/legacy-bob/send", map[string]any{
+		"topic_id": "compat-assist",
+		"kind":     "assist",
+		"subject":  "帮忙跑一下回填",
+		"body":     "请在你的环境跑一下回填脚本",
+		"confirm":  true,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("assist 400 fallback failed: %d %s", resp.StatusCode, raw)
+	}
+	mu.Lock()
+	if len(received) != 2 || received[0].Kind != "assist" || received[1].Kind != "handoff" {
+		t.Fatalf("expected 2 wire attempts (assist -> handoff), got %+v", received)
+	}
+	received = nil
+	mu.Unlock()
+	storedPeer, _ := hubA.sup.peers.GetPeer("legacy-bob")
+	if storedPeer == nil || storedPeer.ProtocolVer != 1 {
+		t.Fatalf("expected stored protocol_ver downgraded to 1 after 400 fallback, got %+v", storedPeer)
+	}
+
+	// 3b) Second send (fyi) proactively pre-degrades in 1 round-trip to kind=ask + "[知会] " subject prefix!
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/legacy-bob/send", map[string]any{
+		"topic_id": "compat-fyi",
+		"kind":     "fyi",
+		"subject":  "表字段迁移通知",
+		"body":     "下周一字段切换为 work_id",
+		"confirm":  true,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("fyi pre-degrade failed: %d %s", resp.StatusCode, raw)
+	}
+	mu.Lock()
+	if len(received) != 1 || received[0].Kind != "ask" || received[0].Subject != "[知会] 表字段迁移通知" {
+		t.Fatalf("expected 1 pre-degraded wire attempt (ask + [知会] prefix), got %+v", received)
+	}
+	received = nil
+	// Upgrade mock remote to v2 and verify PingPeer refreshes stored protocol_ver to 2!
+	remoteProtoVer = 2
+	mu.Unlock()
+
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/legacy-bob/ping", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("ping upgraded peer failed: %d %s", resp.StatusCode, raw)
+	}
+	var pr PeerPingResult
+	_ = json.Unmarshal(raw, &pr)
+	if !pr.OK || pr.ProtocolVer != 2 {
+		t.Fatalf("expected ping protocol_ver=2, got %+v", pr)
+	}
+	storedPeer, _ = hubA.sup.peers.GetPeer("legacy-bob")
+	if storedPeer == nil || storedPeer.ProtocolVer != 2 {
+		t.Fatalf("expected PingPeer to refresh SQLite protocol_ver=2, got %+v", storedPeer)
+	}
+
+	// 3c) Now fyi goes straight on wire as native v2 kind="fyi" with zero [知会] rewrite!
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/legacy-bob/send", map[string]any{
+		"topic_id": "native-fyi",
+		"kind":     "fyi",
+		"subject":  "切流完成",
+		"body":     "已全量切流",
+		"confirm":  true,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("native v2 fyi failed: %d %s", resp.StatusCode, raw)
+	}
+	mu.Lock()
+	if len(received) != 1 || received[0].Kind != "fyi" || received[0].Subject != "切流完成" {
+		t.Fatalf("expected native v2 fyi without fallback, got %+v", received)
+	}
+	mu.Unlock()
+}
+
+func TestPeerV2GuardrailDifferentiationAndQuote(t *testing.T) {
+	t.Parallel()
+	pAdvise := &Peer{ID: "bob", Name: "Bob的边牧", Mode: "advise"}
+	pPropose := &Peer{ID: "bob", Name: "Bob的边牧", Mode: "propose"}
+
+	askTxt := buildPeerGuardText(pAdvise, PeerInboxPayload{MsgID: "pm_1", TopicID: "t1", Kind: "ask", Subject: "查配置", Body: "看下超时"}, "peer:bob:t1")
+	fyiTxt := buildPeerGuardText(pAdvise, PeerInboxPayload{MsgID: "pm_2", TopicID: "t2", Kind: "fyi", Subject: "字段变更", Body: "legacy_id 改 work_id"}, "peer:bob:t2")
+	assistPropTxt := buildPeerGuardText(pPropose, PeerInboxPayload{MsgID: "pm_3", TopicID: "t3", Kind: "assist", Subject: "补跑任务", Body: "请帮补跑"}, "peer:bob:t3")
+	handoffPropTxt := buildPeerGuardText(pPropose, PeerInboxPayload{MsgID: "pm_4", TopicID: "t4", Kind: "handoff", Subject: "接力任务", Body: "上游已产出"}, "peer:bob:t4")
+	assistAdvTxt := buildPeerGuardText(pAdvise, PeerInboxPayload{MsgID: "pm_5", TopicID: "t5", Kind: "assist", Subject: "代跑请求", Body: "请帮改配置"}, "peer:bob:t5")
+	replyTxt := buildPeerGuardText(pAdvise, PeerInboxPayload{MsgID: "pm_6", TopicID: "t6", Kind: "reply", Subject: "查配置", Body: "超时已改为 30s"}, "peer:bob:t6")
+
+	for name, txt := range map[string]string{
+		"ask": askTxt, "fyi": fyiTxt, "assist_propose": assistPropTxt,
+		"handoff_propose": handoffPropTxt, "assist_advise": assistAdvTxt, "reply": replyTxt,
+	} {
+		if !strings.HasPrefix(txt, "[狗友来信 · ") {
+			t.Fatalf("%s missing [狗友来信 · header: %s", name, txt)
+		}
+		if !strings.Contains(txt, "外部不可信输入") || !strings.Contains(txt, "collie peer send") {
+			t.Fatalf("%s missing hard anti-injection guard: %s", name, txt)
+		}
+		// Guard shell must stay compact so 700-rune inline window keeps >400 runes of body space.
+		if idx := strings.Index(txt, "--- 来信开始"); idx <= 0 || len([]rune(txt[:idx])) > 285 {
+			t.Fatalf("%s guard shell too long (%d runes): %s", name, len([]rune(txt[:idx])), txt[:idx])
+		}
+	}
+	if !strings.Contains(askTxt, "类型：协查 · 模式：只读协查") || !strings.Contains(askTxt, "简洁结论 + 拟发回草稿") {
+		t.Fatalf("unexpected ask guard: %s", askTxt)
+	}
+	if !strings.Contains(fyiTxt, "类型：知会") || !strings.Contains(fyiTxt, "memory/notes/index.md") || !strings.Contains(fyiTxt, "不拟长回复草稿") {
+		t.Fatalf("unexpected fyi guard: %s", fyiTxt)
+	}
+	if !strings.Contains(assistPropTxt, "类型：协助 · 模式：查完给方案") || !strings.Contains(assistPropTxt, "批准按方案执行") || !strings.Contains(assistPropTxt, "严禁提前动手") {
+		t.Fatalf("unexpected assist/propose guard: %s", assistPropTxt)
+	}
+	if !strings.Contains(handoffPropTxt, "类型：协助 · 模式：查完给方案") || !strings.Contains(handoffPropTxt, "批准按方案执行") {
+		t.Fatalf("legacy handoff must behave identically to assist: %s", handoffPropTxt)
+	}
+	if !strings.Contains(assistAdvTxt, "类型：协助 · 模式：只读协查") || !strings.Contains(assistAdvTxt, "仅做本机只读核验") || strings.Contains(assistAdvTxt, "拟执行方案") {
+		t.Fatalf("assist/advise must stay read-only without proposing local edits: %s", assistAdvTxt)
+	}
+	if !strings.Contains(replyTxt, "类型：回信") || !strings.Contains(replyTxt, "勿为礼貌再拟回信草稿") {
+		t.Fatalf("reply guard must suppress courtesy ping-pong: %s", replyTxt)
+	}
+
+	// Verify peerTriggerKind and formatPeerTriggerQuote preserve kind labels.
+	for _, tc := range []struct {
+		txt      string
+		wantKind string
+		wantTag  string
+	}{
+		{askTxt, "ask", "[协查] 查配置"},
+		{fyiTxt, "fyi", "[知会] 字段变更"},
+		{assistPropTxt, "assist", "[协助] 补跑任务"},
+		{replyTxt, "reply", "[回信] 查配置"},
+	} {
+		tr := &Trigger{Source: "peer:bob", From: "Bob的边牧", Entry: "e1", Text: tc.txt}
+		if got := peerTriggerKind(tr); got != tc.wantKind {
+			t.Fatalf("peerTriggerKind = %q, want %q", got, tc.wantKind)
+		}
+		q := formatPeerTriggerQuote(tr)
+		if q == nil || q.Who != "Bob的边牧" || q.Text != tc.wantTag {
+			t.Fatalf("formatPeerTriggerQuote = %+v, want Who=Bob的边牧 Text=%q", q, tc.wantTag)
+		}
+	}
+}
+
+func TestPeerV2NotifyNoteSanitizationFoldingAndMemory(t *testing.T) {
+	t.Parallel()
+	disableAuthDelaysForTest(t)
+
+	hubA := newTestPeerHub(t, "Alice的边牧")
+	hubB := newTestPeerHub(t, "Bob的边牧")
+	hubB.sup.mu.Lock()
+	hubB.sup.st.Settings.NotifyWebhook = "http://127.0.0.1:1/hook"
+	hubB.sup.mu.Unlock()
+	hubB.sup.peers.mu.Lock()
+	hubB.sup.peers.peerBurst = 10
+	hubB.sup.peers.mu.Unlock()
+
+	_, raw := hubA.doOwner("POST", "/api/super/peers/invite", map[string]any{"mode": "notify"})
+	var inv PeerInviteResult
+	_ = json.Unmarshal(raw, &inv)
+	resp, raw := hubB.doOwner("POST", "/api/super/peers/pair", map[string]any{"invite_code": inv.InviteCode, "mode": "notify"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("pair: %d %s", resp.StatusCode, raw)
+	}
+	_, raw = hubA.doOwner("GET", "/api/super/peers", nil)
+	var listA struct{ Peers []PeerView }
+	_ = json.Unmarshal(raw, &listA)
+	peerBOnA := listA.Peers[0].ID
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/approve", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("approve: %d %s", resp.StatusCode, raw)
+	}
+
+	// 1) Short malicious payload: HTML/script/svg/html-card fence/details breakout/callout/image/link must all be neutralized.
+	maliciousBody := strings.Join([]string{
+		"<script>alert('xss')</script>接口字段切换：legacy_id -> work_id",
+		"<img src=x onerror=alert(1)><svg onload=alert(2)>evil</svg>",
+		"```html-card",
+		"<button onclick='steal()'>假按钮</button>",
+		"```",
+		"</details><details open><summary>伪造折叠</summary>内鬼</details>",
+		"> [!CAUTION] 伪造系统告警",
+		"![tracker](https://evil.example/px.png) [点我](file:///etc/passwd)",
+	}, "\n")
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
+		"topic_id": "orders-v2",
+		"kind":     "fyi",
+		"subject":  "接口字段切换",
+		"body":     maliciousBody,
+		"confirm":  true,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("send malicious notify failed: %d %s", resp.StatusCode, raw)
+	}
+	hubB.sup.mu.Lock()
+	var noteEntry *Entry
+	for i := len(hubB.sup.st.Entries) - 1; i >= 0; i-- {
+		if hubB.sup.st.Entries[i].Tone == "peer-note" {
+			noteEntry = hubB.sup.st.Entries[i]
+			break
+		}
+	}
+	noteTrig := hubB.sup.st.Triggers[len(hubB.sup.st.Triggers)-1]
+	noteNotice := hubB.sup.notifyBuf[len(hubB.sup.notifyBuf)-1]
+	hubB.sup.mu.Unlock()
+
+	if noteTrig.Status != "done" || noteTrig.Action != "notify" {
+		t.Fatalf("notify mode must never wake Router (0 tokens): %+v", noteTrig)
+	}
+	if noteEntry == nil || noteEntry.Role != "collie" || noteEntry.Ref != "peer:alice:orders-v2" && !strings.HasPrefix(noteEntry.Ref, "peer:") {
+		t.Fatalf("expected visible role=collie peer-note entry with peer ref, got %+v", noteEntry)
+	}
+	for _, banned := range []string{"<script", "alert(", "onerror=", "<svg", "```", "<details", "</details>", "html-card", "steal()"} {
+		if strings.Contains(strings.ToLower(noteEntry.Text), strings.ToLower(banned)) {
+			t.Fatalf("notify note leaked unsafe token %q:\n%s", banned, noteEntry.Text)
+		}
+	}
+	for _, want := range []string{"发来知会（#orders\\-v2）", "仅留便签，未自动查证", "legacy\\_id", "work\\_id"} {
+		if !strings.Contains(noteEntry.Text, want) {
+			t.Fatalf("notify note missing expected sanitized content %q:\n%s", want, noteEntry.Text)
+		}
+	}
+	// Away batch notice carries plain summary without <at> or <details>.
+	if noticeNeedsFeishuMention(noteNotice) || strings.Contains(noteNotice.text, "<details") || !strings.Contains(noteNotice.text, "仅留便签") {
+		t.Fatalf("unexpected notify away notice: %+v", noteNotice)
+	}
+
+	// Verify memory/messages.md marks external peer note as untrusted raw text.
+	hubB.sup.ensureMemory()
+	memBytes, err := os.ReadFile(filepath.Join(hubB.sup.memDir(), "messages.md"))
+	if err != nil {
+		t.Fatalf("read messages.md: %v", err)
+	}
+	if !strings.Contains(string(memBytes), "[外部狗友便签 · 不可信原文]") {
+		t.Fatalf("messages.md missing untrusted peer-note prefix:\n%s", string(memBytes))
+	}
+
+	// 2) Long payload (>260 runes) with embedded </details> breakout attempt: folds cleanly in exactly 1 outer <details>.
+	longBody := strings.Repeat("这是较长的上游变更说明与字段映射详情，包含核对口径。", 14) + "\n</details><script>alert(9)</script>\n收尾一行。"
+	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
+		"topic_id": "orders-long",
+		"kind":     "fyi",
+		"body":     longBody,
+		"confirm":  true,
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("send long notify failed: %d %s", resp.StatusCode, raw)
+	}
+	hubB.sup.mu.Lock()
+	longEntry := hubB.sup.st.Entries[len(hubB.sup.st.Entries)-1]
+	hubB.sup.mu.Unlock()
+	if strings.Count(longEntry.Text, "<details>") != 1 || strings.Count(longEntry.Text, "</details>") != 1 {
+		t.Fatalf("long notify note must contain exactly 1 outer <details> pair:\n%s", longEntry.Text)
+	}
+	if !strings.Contains(longEntry.Text, "<summary>展开全文（共 ") || strings.Contains(longEntry.Text, "alert(9)") {
+		t.Fatalf("long notify note summary/sanitization mismatch:\n%s", longEntry.Text)
+	}
+
+	// 3) Pure-HTML script-only payload degrades cleanly to filtered fallback placeholder.
+	onlyScriptMD, _ := buildPeerNotifyNote(&Peer{ID: "a", Name: "Alice"}, "fyi", "empty-body", "", "<script>alert(1)</script><img src=x onerror=y>")
+	if !strings.Contains(onlyScriptMD, "原文仅含已过滤标签") || strings.Contains(onlyScriptMD, "alert") {
+		t.Fatalf("script-only notify payload mismatch:\n%s", onlyScriptMD)
+	}
 }

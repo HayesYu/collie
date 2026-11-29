@@ -285,7 +285,7 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 			continue
 		}
 
-		prompt := buildRoutinePrompt(it.kind, now, sig.Summary)
+		prompt := buildRoutinePrompt(sp.cliBin(), it.kind, now, sig.Summary)
 		sp.mu.Lock()
 		if sp.routineDates != nil && sp.routineDates[it.kind] == today {
 			sp.mu.Unlock()
@@ -353,27 +353,50 @@ var dreamNegationTokens = []string{
 	"无待关注", "无告警", "无风险", "无报错", "无失败", "无需处理",
 	"一切正常", "均正常", "0 error", "no anomalies", "no anomaly",
 	"no issues", "no warnings", "nothing needs attention",
+	// Routine cleanup / normal inventory phrasing should never trigger anomaly alerts.
+	"已清理", "已删除", "已回收", "已归档", "已清除", "常规清理", "常规巡检",
+	"cleaned up", "cleaned ", "pruned ", "removed stale", "routine cleanup", "normal inventory",
+}
+
+var dreamExplicitAttentionPrefixes = []string{
+	dreamAttentionPrefixZH,
+	"待关注:",
+	dreamAttentionPrefixEN,
+	"attention：",
+	"环境异常：",
+	"环境异常:",
+	"anomaly:",
+	"anomaly：",
 }
 
 var dreamAttentionTokens = []string{
 	"待关注", "环境异常", "需关注", "需处理", "待处理", "待拍板", "待确认",
-	"告警", "告急", "空间不足", "磁盘", "占盘", "异常", "警告", "失败",
-	"报错", "超时", "泄漏", "孤儿", "遗留", "风险",
+	"告警", "告急", "空间不足", "磁盘告急", "磁盘已满", "占盘过高", "异常", "警告",
+	"报错", "超时", "泄漏", "风险",
 	"warning", "alert", "anomaly", "needs attention", "action required",
 	"disk full", "failed", "error", "todo", "fixme", "⚠",
 }
 
+func hasDreamExplicitAttentionPrefix(l string) bool {
+	for _, p := range dreamExplicitAttentionPrefixes {
+		if _, ok := trimDreamPrefix(l, p); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func dreamAttentionLines(content string) []string {
-	var hits []string
+	var explicit []string
+	var fallback []string
 	for _, raw := range strings.Split(content, "\n") {
 		l := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), ">-*• "))
 		if l == "" || strings.HasPrefix(l, "#") {
 			continue
 		}
-		if strings.HasPrefix(l, dreamSkillsPrefix) || strings.HasPrefix(l, dreamFixPrefix) {
-			hits = append(hits, clip(oneLine(l), 140))
-			if len(hits) >= 3 {
-				break
+		if isDreamStructuredLine(l) || hasDreamExplicitAttentionPrefix(l) {
+			if len(explicit) < 3 {
+				explicit = append(explicit, clip(oneLine(l), 140))
 			}
 			continue
 		}
@@ -395,14 +418,14 @@ func dreamAttentionLines(content string) []string {
 				break
 			}
 		}
-		if matched {
-			hits = append(hits, clip(oneLine(l), 140))
-			if len(hits) >= 3 {
-				break
-			}
+		if matched && len(fallback) < 3 {
+			fallback = append(fallback, clip(oneLine(l), 140))
 		}
 	}
-	return hits
+	if len(explicit) > 0 {
+		return explicit
+	}
+	return fallback
 }
 
 func (sp *Super) latestDreamAttention(since time.Time, loc *time.Location) (string, []string) {
@@ -674,28 +697,29 @@ func (sp *Super) evalStaleFollowGate(now time.Time) routineSignal {
 	return routineSignal{Fired: true, Summary: summary}
 }
 
-func buildRoutinePrompt(kind string, now time.Time, signals []string) string {
+func buildRoutinePrompt(bin, kind string, now time.Time, signals []string) string {
+	bin = orStr(strings.TrimSpace(bin), "collie")
 	stamp := now.Format("2006-01-02 15:04")
 	var b strings.Builder
 	switch kind {
 	case routineMorningBrief:
-		fmt.Fprintf(&b, "[官方定时 · 每日晨报] 现在是 %s，门控检测到近 24h 动态：\n", stamp)
+		fmt.Fprintf(&b, "[Official Routine · Morning Brief] %s — near-24h signals detected:\n", stamp)
 		for _, s := range slices.Compact(signals) {
 			b.WriteString("- " + s + "\n")
 		}
-		b.WriteString("请结合 memory/tasks/ 与最新 dreams/ 日志，用 `collie reply` 给人类端一份 **5 行以内**的精简早报（过夜进展 + 待拍板项 + 做梦盘点出的环境异常，无则略去）。若核实后并无需关注的事项，可保持静默。")
+		fmt.Fprintf(&b, "Review memory/tasks/ and the latest dreams/ journal, then send a concise, scannable morning brief via `%s reply` in the human's language (lead with overnight progress, pending decisions, and any flagged anomalies from dreams/; omit empty sections; use rich blocks like `metrics`/`steps` when helpful). Stay silent if verification shows nothing needs attention.", bin)
 	case routineWeeklyReview:
-		fmt.Fprintf(&b, "[官方定时 · 每周复盘] 现在是 %s，门控检测到本周可复盘事项：\n", stamp)
+		fmt.Fprintf(&b, "[Official Routine · Weekly Review] %s — weekly signals detected:\n", stamp)
 		for _, s := range slices.Compact(signals) {
 			b.WriteString("- " + s + "\n")
 		}
-		b.WriteString("请结合 memory/tasks/done/、memory/tasks/ 与近期 dreams/ 日志，用 `collie reply` 给人类汇总本周产出、滞留旧坑以及可沉淀为 Skill 的建议（若有建议可附 `--opt` 一键决策）。若核实无实质内容，可保持静默。")
+		fmt.Fprintf(&b, "Review memory/tasks/done/, memory/tasks/, and recent dreams/ journals, then summarize weekly accomplishments, stalled items, and candidate Skill improvements via `%s reply` in the human's language (attach `--opt` for actionable proposals). Stay silent if nothing substantial needs a recap.", bin)
 	case routineStaleFollow:
-		fmt.Fprintf(&b, "[官方定时 · 滞留事项轻提醒] 现在是 %s，门控检测到滞留事项：\n", stamp)
+		fmt.Fprintf(&b, "[Official Routine · Stale Follow-up] %s — stale items detected:\n", stamp)
 		for _, s := range slices.Compact(signals) {
 			b.WriteString("- " + s + "\n")
 		}
-		b.WriteString("请核对这些事项是否仍需推进，用 `collie reply` 轻轻提醒人类一句，并附一键选项 `--opt \"继续\" --opt \"延到明天\" --opt \"关掉\"` 方便单点决定。若核实均已处理，可保持静默。")
+		fmt.Fprintf(&b, "Check whether these items still need action. If so, send a brief, gentle nudge via `%s reply` in the human's language with 2–4 concise `--opt` choices tailored to the specific items (e.g. continue, defer, or close). Stay silent if everything is already resolved.", bin)
 	}
 	return b.String()
 }

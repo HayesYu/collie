@@ -467,7 +467,11 @@
   let cooldownUntil = 0;
   let cooldownTimer = null;
   let openTickTimer = null;
-  let fallbackScrim = null;
+  let scrimPress = null;
+  let scrimHold = false;
+  let scrimHoldTimer = 0;
+  let lastScrimDismiss = null;
+  let restackingSheet = false;
 
   function setContext(nextCtx, { silent = false } = {}) {
     const norm = normActiveContext(nextCtx);
@@ -841,20 +845,85 @@
     }
   }
 
-  function removeFallbackScrim() {
-    if (fallbackScrim) {
-      fallbackScrim.remove();
-      fallbackScrim = null;
+  function getScrim() {
+    return $("#quota-scrim");
+  }
+
+  function isScrimOpen(scrim) {
+    if (!scrim) return false;
+    if (hasNativePopover(scrim)) {
+      try { return scrim.matches(":popover-open"); } catch {}
+    }
+    return scrim.classList.contains(":popover-open");
+  }
+
+  function clearScrimHold() {
+    scrimHold = false;
+    scrimPress = null;
+    if (scrimHoldTimer) {
+      clearTimeout(scrimHoldTimer);
+      scrimHoldTimer = 0;
     }
   }
 
+  function showScrim() {
+    const scrim = getScrim();
+    if (!scrim) return;
+    clearScrimHold();
+    lastScrimDismiss = null;
+    scrim.classList.remove("is-dragging");
+    if (scrim.style) scrim.style.opacity = "";
+    if (isScrimOpen(scrim)) return;
+    if (hasNativePopover(scrim)) {
+      try { scrim.showPopover(); } catch {}
+    } else {
+      scrim.classList.add(":popover-open");
+    }
+  }
+
+  function hideScrim() {
+    clearScrimHold();
+    const scrim = getScrim();
+    if (!scrim) return;
+    scrim.classList.remove("is-dragging");
+    if (scrim.style) scrim.style.opacity = "";
+    if (!isScrimOpen(scrim)) return;
+    if (hasNativePopover(scrim)) {
+      try { scrim.hidePopover(); } catch {}
+    } else {
+      scrim.classList.remove(":popover-open");
+    }
+  }
+
+  function ensureSheetStacking(pop) {
+    const scrim = getScrim();
+    if (!pop || !scrim) return;
+    if (hasNativePopover(pop) && hasNativePopover(scrim) && isPopoverOpen(pop)) {
+      if (isScrimOpen(scrim)) return;
+      restackingSheet = true;
+      try {
+        pop.hidePopover();
+        showScrim();
+        pop.showPopover();
+      } finally {
+        restackingSheet = false;
+      }
+      return;
+    }
+    showScrim();
+  }
+
   function hidePopoverEl(pop) {
-    if (!pop || !isPopoverOpen(pop)) return;
+    if (!pop || !isPopoverOpen(pop)) {
+      if (!scrimHold) hideScrim();
+      return;
+    }
     if (hasNativePopover(pop)) {
       pop.hidePopover();
+      if (!scrimHold) hideScrim();
     } else {
       pop.classList.remove(":popover-open");
-      removeFallbackScrim();
+      if (!scrimHold) hideScrim();
       setExpandedAria(false);
       stopOpenTicker();
     }
@@ -862,17 +931,13 @@
 
   function showPopoverEl(pop) {
     if (!pop) return;
+    const wantScrim = pop.classList.contains("is-sheet");
+    if (wantScrim) showScrim();
+    else hideScrim();
     if (hasNativePopover(pop)) {
       pop.showPopover();
     } else {
       pop.classList.add(":popover-open");
-      if (pop.classList.contains("is-sheet")) {
-        removeFallbackScrim();
-        fallbackScrim = document.createElement("div");
-        fallbackScrim.className = "quota-fallback-scrim";
-        fallbackScrim.addEventListener("click", () => hidePopoverEl(pop));
-        document.body.append(fallbackScrim);
-      }
       setExpandedAria(true);
       startOpenTicker();
     }
@@ -963,9 +1028,15 @@
     }
     renderTriggers();
     renderPopoverBody();
+    const wasSheet = pop.classList.contains("is-sheet");
     positionPopover(pop, resolved);
+    const nowSheet = pop.classList.contains("is-sheet");
     if (!isPopoverOpen(pop)) {
       showPopoverEl(pop);
+    } else if (nowSheet && !wasSheet) {
+      ensureSheetStacking(pop);
+    } else if (!nowSheet && wasSheet) {
+      hideScrim();
     }
     setExpandedAria(true);
     if (isSnapshotStale()) {
@@ -980,9 +1051,167 @@
     const navBtn = $("#nav-quota");
     const railBtn = $("#rail-quota");
     const pop = $("#quota-popover");
+    const scrim = getScrim();
     const refreshBtn = $("#qp-refresh-btn");
     const closeBtn = $("#qp-close-btn");
     const body = $("#qp-body");
+
+    const GHOST_SHIELD_MS = 450;
+    const GHOST_SHIELD_PX = 36;
+    const armGhostShield = (x, y) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      if (x === 0 && y === 0) return;
+      lastScrimDismiss = { x, y, at: Date.now() };
+    };
+    const isNearGhost = (e) => {
+      if (!lastScrimDismiss) return false;
+      if (e.type === "click" && e.detail === 0 && e.clientX === 0 && e.clientY === 0) return false;
+      if (Date.now() - lastScrimDismiss.at > GHOST_SHIELD_MS) {
+        lastScrimDismiss = null;
+        return false;
+      }
+      const x = e.clientX;
+      const y = e.clientY;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return true;
+      return Math.hypot(x - lastScrimDismiss.x, y - lastScrimDismiss.y) <= GHOST_SHIELD_PX;
+    };
+    const finishScrimDismiss = (x, y) => {
+      pendingCloseTrigger = null;
+      armGhostShield(x, y);
+      clearScrimHold();
+      if (isPopoverOpen(pop)) hidePopoverEl(pop);
+      hideScrim();
+    };
+    const scheduleScrimHoldFallback = (x, y, delayMs = 120) => {
+      if (scrimHoldTimer) clearTimeout(scrimHoldTimer);
+      scrimHoldTimer = setTimeout(() => {
+        scrimHoldTimer = 0;
+        if (!isPopoverOpen(pop)) {
+          finishScrimDismiss(x, y);
+        } else {
+          clearScrimHold();
+        }
+      }, delayMs);
+    };
+
+    if (scrim) {
+      // Touch path (iOS Safari / Android Chrome): preventDefault on touchstart/touchmove/touchend
+      // prevents background scroll/rubber-band AND suppresses synthetic mousedown/focus/click events.
+      scrim.addEventListener("touchstart", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        pendingCloseTrigger = null;
+        const t = e.changedTouches?.[0] || e.touches?.[0];
+        scrimHold = true;
+        scrimPress = {
+          pointerId: scrimPress?.pointerId ?? null,
+          pointerType: "touch",
+          x: t ? t.clientX : (scrimPress?.x ?? NaN),
+          y: t ? t.clientY : (scrimPress?.y ?? NaN),
+          sawPointerUp: !!scrimPress?.sawPointerUp,
+          sawTouchEnd: false,
+        };
+      }, { passive: false });
+
+      scrim.addEventListener("touchmove", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }, { passive: false });
+
+      scrim.addEventListener("touchend", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const t = e.changedTouches?.[0];
+        const x = t ? t.clientX : (scrimPress?.x ?? NaN);
+        const y = t ? t.clientY : (scrimPress?.y ?? NaN);
+        if (scrimPress && scrimPress.pointerId !== null && !scrimPress.sawPointerUp) {
+          scrimPress.sawTouchEnd = true;
+          if (isPopoverOpen(pop)) hidePopoverEl(pop);
+          scheduleScrimHoldFallback(x, y, 40);
+          return;
+        }
+        finishScrimDismiss(x, y);
+      }, { passive: false });
+
+      scrim.addEventListener("touchcancel", (e) => {
+        e.stopPropagation();
+        clearScrimHold();
+        if (!isPopoverOpen(pop)) hideScrim();
+      }, { passive: true });
+
+      // Pointer / Mouse path (narrow desktop, iPad trackpad/mouse, pen, browser automation)
+      scrim.addEventListener("pointerdown", (e) => {
+        if (e.isPrimary === false) return;
+        e.stopPropagation();
+        pendingCloseTrigger = null;
+        scrimHold = true;
+        scrimPress = {
+          pointerId: e.pointerId ?? null,
+          pointerType: e.pointerType || "mouse",
+          x: e.clientX,
+          y: e.clientY,
+          sawPointerUp: false,
+          sawTouchEnd: !!scrimPress?.sawTouchEnd,
+        };
+      });
+
+      scrim.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+
+      scrim.addEventListener("pointerup", (e) => {
+        if (e.isPrimary === false) return;
+        e.stopPropagation();
+        const x = Number.isFinite(e.clientX) ? e.clientX : (scrimPress?.x ?? NaN);
+        const y = Number.isFinite(e.clientY) ? e.clientY : (scrimPress?.y ?? NaN);
+        if (scrimPress) scrimPress.sawPointerUp = true;
+        if (scrimPress?.sawTouchEnd) {
+          finishScrimDismiss(x, y);
+          return;
+        }
+        if (isPopoverOpen(pop)) {
+          // Dismiss sheet immediately while holding scrim to absorb trailing mouseup/click/touchend.
+          hidePopoverEl(pop);
+        }
+        scheduleScrimHoldFallback(x, y, 120);
+      });
+
+      scrim.addEventListener("mouseup", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+
+      scrim.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const x = Number.isFinite(e.clientX) ? e.clientX : (scrimPress?.x ?? NaN);
+        const y = Number.isFinite(e.clientY) ? e.clientY : (scrimPress?.y ?? NaN);
+        finishScrimDismiss(x, y);
+      });
+    }
+
+    // Belt-and-suspenders capture shield against rogue delayed touch ghost-clicks without ever eating a fresh tap.
+    const clearGhostOnNewGesture = (e) => {
+      if (!lastScrimDismiss) return;
+      if (scrim && (e.target === scrim || scrim.contains?.(e.target))) return;
+      lastScrimDismiss = null;
+    };
+    document.addEventListener("touchstart", clearGhostOnNewGesture, true);
+    document.addEventListener("pointerdown", clearGhostOnNewGesture, true);
+    document.addEventListener("keydown", () => { lastScrimDismiss = null; }, true);
+    for (const evName of ["mousedown", "mouseup", "click"]) {
+      document.addEventListener(evName, (e) => {
+        if (!lastScrimDismiss) return;
+        if (pop && (e.target === pop || pop.contains?.(e.target))) return;
+        if (scrim && (e.target === scrim || scrim.contains?.(e.target))) return;
+        if (!isNearGhost(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (evName === "click") lastScrimDismiss = null;
+      }, true);
+    }
 
     const bindQuotaTrigger = (btn) => {
       if (!btn) return;
@@ -1025,6 +1254,7 @@
     });
 
     pop?.addEventListener("toggle", (e) => {
+      if (restackingSheet) return;
       const open = e.newState === "open";
       setExpandedAria(open);
       if (open) startOpenTicker();
@@ -1035,6 +1265,13 @@
           pop.style.willChange = "";
         }
         pop.classList.remove("is-dragging");
+        if (scrim) {
+          scrim.classList.remove("is-dragging");
+          if (scrim.style) scrim.style.opacity = "";
+        }
+        if (!scrimHold && !isPopoverOpen(pop)) {
+          hideScrim();
+        }
       }
     });
 
@@ -1048,7 +1285,7 @@
       };
       for (const zone of zones) {
         let startY = 0, startX = 0, startT = 0, lastY = 0, pid = null;
-        let dragging = false, applied = false, pendingDy = 0, rafId = 0, threshold = 96;
+        let dragging = false, applied = false, pendingDy = 0, rafId = 0, threshold = 96, fadeDist = 306;
         const cancelRaf = () => {
           if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
           rafId = 0;
@@ -1061,8 +1298,12 @@
             if (wcTimer) { clearTimeout(wcTimer); wcTimer = 0; }
             pop.style.willChange = "transform";
             pop.classList.add("is-dragging");
+            if (scrim) scrim.classList.add("is-dragging");
           }
           pop.style.transform = `translate3d(0, ${pendingDy}px, 0)`;
+          if (scrim && scrim.style) {
+            scrim.style.opacity = String(Math.max(0, 1 - pendingDy / fadeDist));
+          }
         };
         zone.addEventListener("pointerdown", (e) => {
           if (!pop.classList.contains("is-sheet") || !isPopoverOpen(pop)) return;
@@ -1076,7 +1317,9 @@
           dragging = false;
           applied = false;
           pendingDy = 0;
-          threshold = Math.min(110, (pop.offsetHeight || 360) * 0.24);
+          const sheetH = pop.offsetHeight || 360;
+          threshold = Math.min(110, sheetH * 0.24);
+          fadeDist = Math.max(180, sheetH * 0.85);
         });
         zone.addEventListener("pointermove", (e) => {
           if (pid !== e.pointerId) return;
@@ -1108,6 +1351,10 @@
           const shouldClose = wasDragging && !cancelled && (dy > threshold || (dy > 40 && vy > 0.45));
           pop.classList.remove("is-dragging");
           pop.style.transform = "";
+          if (scrim) {
+            scrim.classList.remove("is-dragging");
+            if (scrim.style) scrim.style.opacity = "";
+          }
           if (hadApplied) {
             const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
             if (reduced) clearWC();
@@ -1124,12 +1371,24 @@
       if (pendingCloseTrigger && e.target !== pendingCloseTrigger && !pendingCloseTrigger.contains?.(e.target)) {
         pendingCloseTrigger = null;
       }
+      if (scrimHold && (!scrim || (e.target !== scrim && !scrim.contains?.(e.target)))) {
+        clearScrimHold();
+        if (!isPopoverOpen(pop)) hideScrim();
+      }
     });
     document.addEventListener("pointercancel", () => {
       pendingCloseTrigger = null;
+      if (scrimHold) {
+        clearScrimHold();
+        if (!isPopoverOpen(pop)) hideScrim();
+      }
     });
     window.addEventListener("blur", () => {
       pendingCloseTrigger = null;
+      if (scrimHold) {
+        clearScrimHold();
+        if (!isPopoverOpen(pop)) hideScrim();
+      }
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && pop && !hasNativePopover(pop) && isPopoverOpen(pop)) {
@@ -1144,7 +1403,11 @@
     });
     window.addEventListener("resize", () => {
       if (pop && isPopoverOpen(pop)) {
+        const wasSheet = pop.classList.contains("is-sheet");
         positionPopover(pop, lastTrigger);
+        const nowSheet = pop.classList.contains("is-sheet");
+        if (nowSheet && !wasSheet) ensureSheetStacking(pop);
+        else if (!nowSheet && wasSheet) hideScrim();
       }
     });
   }

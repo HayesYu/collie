@@ -26688,6 +26688,7 @@
       wdLiveEl.innerHTML = "";
       wdLiveEl._html = "";
       wdLiveEl._lastTail = "";
+      wdLiveEl._paneId = "";
     }
     resetWdChatStateOnly();
   }
@@ -26917,19 +26918,91 @@
       }
     });
   }
-  function clearWdLive(paneId = wdPaneId) {
+  function clearWdLive(paneId = wdPaneId, opts = {}) {
     wdLastLive = null;
     wdPendingLive = null;
-    if (paneId) wdLiveCache.delete(paneId);
-    if (wdLastLivePaneId) wdLiveCache.delete(wdLastLivePaneId);
+    if (!opts.keepCache) {
+      if (paneId) wdLiveCache.delete(paneId);
+      if (wdLastLivePaneId) wdLiveCache.delete(wdLastLivePaneId);
+    }
     if (wdLiveEl) {
       wdLiveEl.hidden = true;
       wdLiveEl.classList?.remove("is-working");
       wdLiveEl.innerHTML = "";
       wdLiveEl._html = "";
       wdLiveEl._lastTail = "";
+      wdLiveEl._paneId = "";
     }
     wdThreadEl?.classList?.remove("asking");
+  }
+  function mountWdWorkingBar(tail = "", meta = "") {
+    if (!wdLiveEl) return;
+    // Single-line fixed-height status strip (35px): patch text in place without innerHTML churn
+    // and keep the bar mounted across transient empty tail ticks so #wd-thread never pumps.
+    const flatTail = String(tail || "").replace(/\s*\n+\s*/g, " · ").trim();
+    if (flatTail) wdLiveEl._lastTail = flatTail;
+    const shownTail = flatTail || wdLiveEl._lastTail || tx("st.working", "工作中…");
+    const metaStr = String(meta || "");
+    let row = wdLiveEl.querySelector?.(".live-working");
+    if (!row) {
+      const shell = `<div class="live-working"><span class="dot working"></span><pre></pre><span class="meta"></span></div>`;
+      wdLiveEl._html = shell;
+      wdLiveEl.innerHTML = shell;
+      row = wdLiveEl.querySelector?.(".live-working");
+    }
+    const pre = row?.querySelector?.("pre");
+    const metaEl = row?.querySelector?.(".meta");
+    if (pre && pre.textContent !== shownTail) pre.textContent = shownTail;
+    if (metaEl && metaEl.textContent !== metaStr) metaEl.textContent = metaStr;
+    wdLiveEl.classList?.add("is-working");
+    wdLiveEl.hidden = false;
+  }
+  function primeWdLiveForOpen(id, liveAgent, supW) {
+    if (!wdLiveEl) return;
+    wdPendingLive = null;
+    const cachedLive = id ? wdLiveCache.get(id) : null;
+    const liveStatus = liveAgent?.status || supW?.status || "";
+    if (liveStatus === "working") {
+      // Reserve the exact 35px bottom execution strip on Frame 0 (including mobile offscreen
+      // .is-sheet-prep with 0 forced reflows) so #wd-thread never jumps up when SSE live arrives.
+      const cachedWorking = cachedLive && cachedLive.status === "working" ? cachedLive : null;
+      wdThreadEl?.classList?.remove("asking");
+      if (wdLiveEl._paneId !== id) {
+        wdLiveEl._lastTail = "";
+        wdLiveEl._paneId = id;
+      }
+      mountWdWorkingBar(cachedWorking?.tail || "", cachedWorking?.meta || "");
+      return;
+    }
+    if (liveStatus === "blocked" && cachedLive && cachedLive.status === "blocked" && cachedLive.approval) {
+      if (isWdSheetPrepping()) {
+        wdThreadEl?.classList?.add("asking");
+        wdLiveEl.classList?.remove("is-working");
+        wdLiveEl._lastTail = "";
+        wdLiveEl._paneId = id;
+        const savedRaw = showRaw;
+        showRaw = wdShowRaw;
+        const html = askHTML(cachedLive.approval, liveAgent ? title(liveAgent) : (wdWorkerName || "agent"));
+        showRaw = savedRaw;
+        if (html !== wdLiveEl._html) {
+          wdLiveEl._html = html;
+          wdLiveEl.innerHTML = html;
+        }
+        wdLiveEl.hidden = !html;
+      } else {
+        drawWdLive(cachedLive);
+      }
+      return;
+    }
+    // Idle / waiting / done / unknown: clear any stale cached working bar so non-working workers leave zero void.
+    if (cachedLive && cachedLive.status !== liveStatus) wdLiveCache.delete(id);
+    wdThreadEl?.classList?.remove("asking");
+    wdLiveEl.hidden = true;
+    wdLiveEl.classList?.remove("is-working");
+    wdLiveEl.innerHTML = "";
+    wdLiveEl._html = "";
+    wdLiveEl._lastTail = "";
+    wdLiveEl._paneId = "";
   }
   function flushWdPendingLive() {
     if (!wdPendingLive) return;
@@ -26958,8 +27031,12 @@
     }
     wdLastLive = l;
     if (wdPaneId) {
-      if (l && (l.status === "working" || l.tail || l.approval)) wdLiveCache.set(wdPaneId, l);
-      else wdLiveCache.delete(wdPaneId);
+      if (l && (l.status === "working" || l.tail || l.approval)) {
+        wdLiveCache.set(wdPaneId, l);
+        while (wdLiveCache.size > 24) wdLiveCache.delete(wdLiveCache.keys().next().value);
+      } else {
+        wdLiveCache.delete(wdPaneId);
+      }
     }
     if (!wdLiveEl || !wdThreadEl) return;
     if (isWdSlidePending()) {
@@ -26967,36 +27044,23 @@
       return;
     }
     wdPendingLive = null;
-    const was = nearBottom(wdThreadEl);
     const wasHidden = !!wdLiveEl.hidden;
     const wasWorking = !!wdLiveEl.classList?.contains("is-working");
     const isBlockedAsk = l.status === "blocked" && !!l.approval;
     wdThreadEl.classList.toggle("asking", isBlockedAsk);
 
     if (l.status === "working") {
-      // Single-line fixed-height status strip: patch text in place without innerHTML churn
-      // and keep the bar mounted across transient empty tail ticks so #wd-thread never pumps.
-      const flatTail = String(l.tail || "").replace(/\s*\n+\s*/g, " · ").trim();
-      if (flatTail) wdLiveEl._lastTail = flatTail;
-      const shownTail = flatTail || wdLiveEl._lastTail || tx("st.working", "工作中…");
-      const metaStr = String(l.meta || "");
-      let row = wdLiveEl.querySelector?.(".live-working");
-      if (!row) {
-        const shell = `<div class="live-working"><span class="dot working"></span><pre></pre><span class="meta"></span></div>`;
-        wdLiveEl._html = shell;
-        wdLiveEl.innerHTML = shell;
-        row = wdLiveEl.querySelector?.(".live-working");
+      const was = (wasHidden || !wasWorking) ? nearBottom(wdThreadEl) : false;
+      if (wdLiveEl._paneId !== wdPaneId) {
+        wdLiveEl._lastTail = "";
+        wdLiveEl._paneId = wdPaneId;
       }
-      const pre = row?.querySelector?.("pre");
-      const meta = row?.querySelector?.(".meta");
-      if (pre && pre.textContent !== shownTail) pre.textContent = shownTail;
-      if (meta && meta.textContent !== metaStr) meta.textContent = metaStr;
-      wdLiveEl.classList?.add("is-working");
-      wdLiveEl.hidden = false;
+      mountWdWorkingBar(l.tail, l.meta);
       if (wasHidden || !wasWorking) stick(wdThreadEl, was);
       return;
     }
 
+    const was = nearBottom(wdThreadEl);
     wdLiveEl.classList?.remove("is-working");
     wdLiveEl._lastTail = "";
     let html = "";
@@ -27381,6 +27445,9 @@
       }
       resetEarlier(wdThreadEl, (c) => paneURL(id, "earlier") + "?before=" + c);
       wdThreadEl.classList.remove("asking");
+      // Reserve #wd-live height BEFORE mounting/sticking #wd-thread so initial layout matches final height.
+      const wasLiveHidden = !!wdLiveEl?.hidden;
+      primeWdLiveForOpen(id, liveAgent, supW);
       if (!sameRendered) {
         if (cached) {
           const cachedRawSig = workerMsgsRawSig(cached, 0);
@@ -27405,20 +27472,13 @@
       } else if (isWdSheetPrepping() && wdDrawer) {
         wdDrawer._onPrepFrame = () => {
           if (!alive() || !wdThreadEl) return;
-          if (wdThreadEl._trackedAtBottom !== false && wdThreadEl.scrollTop === 0 && wdThreadEl.scrollHeight > wdThreadEl.clientHeight) {
+          if (wdThreadEl._trackedAtBottom !== false && (wdThreadEl.scrollHeight - wdThreadEl.scrollTop - wdThreadEl.clientHeight) > 1) {
             markProgrammaticScroll(80);
             wdThreadEl.scrollTop = wdThreadEl.scrollHeight;
           }
         };
-      }
-      const cachedLive = wdLiveCache.get(id);
-      if (cachedLive) drawWdLive(cachedLive);
-      else if (wdLiveEl) {
-        wdLiveEl.hidden = true;
-        wdLiveEl.classList?.remove("is-working");
-        wdLiveEl.innerHTML = "";
-        wdLiveEl._html = "";
-        wdLiveEl._lastTail = "";
+      } else if (!isWdSlidePending() && wasLiveHidden && wdLiveEl && !wdLiveEl.hidden && wdThreadEl._trackedAtBottom !== false) {
+        stick(wdThreadEl, true);
       }
       wdThreadEl._redraw = () => {
         if (!alive()) return;
@@ -27778,10 +27838,17 @@
     if (wdLogEl) wdLogEl._lastText = "";
     wdSeq++;
     const prevWdPane = wdPaneId || wdLastLivePaneId;
+    const prevStillLive = !!(prevWdPane && find(prevWdPane));
     wdWasLive = false;
     wdLastLiveTitle = "";
     wdLastLivePaneId = "";
-    clearWdLive(prevWdPane);
+    if (!desktopCloseAnim && !overlayCloseAnim) {
+      clearWdLive(prevWdPane, { keepCache: prevStillLive });
+    } else {
+      wdLastLive = null;
+      wdPendingLive = null;
+      if (!prevStillLive) clearWdLive(prevWdPane);
+    }
     if (!overlayCloseAnim && wdGoneEl) wdGoneEl.hidden = true;
     closeWorkerDrawerStream();
     activeWorkerKey = null;
@@ -27820,6 +27887,7 @@
     clearTimeout(wdHideTimer);
     const hideNow = () => {
       resetDrawerMotion(wdDrawer);
+      if (!activeWorkerKey) clearWdLive("", { keepCache: true });
       if (wdGoneEl) wdGoneEl.hidden = true;
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;

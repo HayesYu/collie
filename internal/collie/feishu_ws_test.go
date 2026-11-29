@@ -577,6 +577,8 @@ func TestFeishuFullBidirectionalLoopAndReverseSync(t *testing.T) {
 	// Confirm pending item exists before button click.
 	sp.mu.Lock()
 	pendBefore := sp.pendingLocked(time.Now())
+	entriesBeforeClick := len(sp.st.Entries)
+	triggersBeforeClick := len(sp.st.Triggers)
 	sp.mu.Unlock()
 	if len(pendBefore) != 1 || pendBefore[0].ID != replyEntry.ID {
 		t.Fatalf("expected 1 pending item before click, got %+v", pendBefore)
@@ -609,20 +611,44 @@ func TestFeishuFullBidirectionalLoopAndReverseSync(t *testing.T) {
 		t.Fatalf("updated card should show resolved choice with buttons removed: %s", string(cardBytes))
 	}
 
-	// Pending bar must now be cleared, and chat:main must hold quoted user choice.
+	// Pending bar must now be cleared, target entry stamped in-place with DecisionPick,
+	// and NO extra user message bubble added (consistent with Web UI silent pick).
 	sp.mu.Lock()
 	pendAfter := sp.pendingLocked(time.Now())
-	lastEntry := sp.st.Entries[len(sp.st.Entries)-1]
+	entriesAfterClick := len(sp.st.Entries)
+	triggersAfterClick := len(sp.st.Triggers)
+	pickedEntry := sp.findEntryLocked(replyEntry.ID)
+	var pickedCopy Entry
+	if pickedEntry != nil {
+		pickedCopy = *pickedEntry
+		if pickedEntry.Pick != nil {
+			p := *pickedEntry.Pick
+			pickedCopy.Pick = &p
+		}
+	}
+	var pickTrig Trigger
+	if triggersAfterClick > 0 {
+		pickTrig = *sp.st.Triggers[triggersAfterClick-1]
+	}
 	sp.mu.Unlock()
 	if len(pendAfter) != 0 {
 		t.Fatalf("expected pending cleared after Feishu button click, got %+v", pendAfter)
 	}
-	if lastEntry.Role != "user" || lastEntry.Text != "按方案一修复" || lastEntry.Re == nil || lastEntry.Re.Entry != replyEntry.ID {
-		t.Fatalf("unexpected user choice entry: %+v", lastEntry)
+	if entriesAfterClick != entriesBeforeClick {
+		t.Fatalf("Feishu pick_opt must not add a user bubble: entries=%d, want %d", entriesAfterClick, entriesBeforeClick)
+	}
+	if pickedCopy.Pick == nil || pickedCopy.Pick.State != "picked" || pickedCopy.Pick.Text != "按方案一修复" || pickedCopy.Pick.At.IsZero() {
+		t.Fatalf("expected in-place DecisionPick{State: picked, Text: 按方案一修复}, got %+v", pickedCopy.Pick)
+	}
+	if triggersAfterClick != triggersBeforeClick+1 || pickTrig.Source != "chat" || pickTrig.From != feishuKind || pickTrig.Ref != replyEntry.ID {
+		t.Fatalf("unexpected pick trigger: count=%d->%d trig=%+v", triggersBeforeClick, triggersAfterClick, pickTrig)
+	}
+	wantPickText := "[The human picked option \"按方案一修复\" in reply to your message \"定位到了，要怎么修？\"]\n按方案一修复"
+	if pickTrig.Text != wantPickText {
+		t.Fatalf("pick trigger text = %q, want %q", pickTrig.Text, wantPickText)
 	}
 
-	// Double-click must be idempotent (no second user message created).
-	entriesBeforeDup := len(sp.st.Entries)
+	// Double-click must be idempotent (no extra entry or trigger created).
 	dupResp, err := fa.handleCardAction(ctx, &larkcallback.CardActionTriggerEvent{
 		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_cb_2"}},
 		Event: &larkcallback.CardActionTriggerRequest{
@@ -634,8 +660,12 @@ func TestFeishuFullBidirectionalLoopAndReverseSync(t *testing.T) {
 	if err != nil || dupResp.Toast == nil || dupResp.Toast.Type != "info" {
 		t.Fatalf("expected info toast on double-click, got %+v err=%v", dupResp, err)
 	}
-	if len(sp.st.Entries) != entriesBeforeDup {
-		t.Fatal("double-click created duplicate entry")
+	sp.mu.Lock()
+	entriesAfterDup := len(sp.st.Entries)
+	triggersAfterDup := len(sp.st.Triggers)
+	sp.mu.Unlock()
+	if entriesAfterDup != entriesAfterClick || triggersAfterDup != triggersAfterClick {
+		t.Fatalf("double-click mutated state: entries=%d->%d triggers=%d->%d", entriesAfterClick, entriesAfterDup, triggersAfterClick, triggersAfterDup)
 	}
 
 	// Stage D1: Reverse sync on Web Dismiss -> PATCH old Feishu card to resolved gray.
@@ -1210,9 +1240,13 @@ func TestFeishuReadCursorAckAndUnquotedReplySync(t *testing.T) {
 		t.Fatalf("LastReadEntryID regressed on older ack: got %q, want %q", got, chkNew.ID)
 	}
 
-	// 3) Feishu pick_opt callback advances read cursor to the new user choice entry.
+	// 3) Feishu pick_opt callback silently stamps DecisionPick in-place without
+	// adding a user bubble, and advances read cursor monotonically to optCard.ID.
 	optCard, _ := sp.Reply(mainThread, "要现在切流量吗？", "", []string{"切 10%", "先观望"}, false)
 	waitMapping(optCard.ID)
+	sp.mu.Lock()
+	entriesBeforePickOpt := len(sp.st.Entries)
+	sp.mu.Unlock()
 	if _, err := fa.handleCardAction(ctx, &larkcallback.CardActionTriggerEvent{
 		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_opt_1"}},
 		Event: &larkcallback.CardActionTriggerRequest{
@@ -1224,10 +1258,21 @@ func TestFeishuReadCursorAckAndUnquotedReplySync(t *testing.T) {
 		t.Fatalf("pick_opt: %v", err)
 	}
 	sp.mu.Lock()
-	optUserEntry := sp.st.Entries[len(sp.st.Entries)-1]
+	entriesAfterPickOpt := len(sp.st.Entries)
+	pickedOpt := sp.findEntryLocked(optCard.ID)
+	var pickedOptState, pickedOptText string
+	if pickedOpt != nil && pickedOpt.Pick != nil {
+		pickedOptState, pickedOptText = pickedOpt.Pick.State, pickedOpt.Pick.Text
+	}
 	sp.mu.Unlock()
-	if got := sp.LastReadEntryID(); got != optUserEntry.ID || idNum(got) <= idNum(optCard.ID) {
-		t.Fatalf("LastReadEntryID after pick_opt = %q, want %q (> %q)", got, optUserEntry.ID, optCard.ID)
+	if entriesAfterPickOpt != entriesBeforePickOpt {
+		t.Fatalf("pick_opt added unexpected entry: entries %d -> %d", entriesBeforePickOpt, entriesAfterPickOpt)
+	}
+	if pickedOptState != "picked" || pickedOptText != "切 10%" {
+		t.Fatalf("optCard.Pick = (%q, %q), want (picked, 切 10%%)", pickedOptState, pickedOptText)
+	}
+	if got := sp.LastReadEntryID(); got != optCard.ID || idNum(got) <= idNum(chkNew.ID) {
+		t.Fatalf("LastReadEntryID after pick_opt = %q, want %q (> %q)", got, optCard.ID, chkNew.ID)
 	}
 
 	// 4) Unquoted Feishu text reply right after an --opt card must NOT clear
@@ -3887,6 +3932,278 @@ func TestFeishuOutboundMentionPriorityAndLifecycle(t *testing.T) {
 	if strings.Contains(extractCardContent(noIDNoticeCall.Body), "<at") {
 		t.Fatalf("missing open_id notice card must degrade safely without <at>:\n%s", extractCardContent(noIDNoticeCall.Body))
 	}
+}
+
+func TestFeishuPickOptSilentReceiptRoutingSSEAndIdempotency(t *testing.T) {
+	t.Parallel()
+	_, sp, fa, ff, sink := setupFeishuTestHarness(t)
+	ctx := context.Background()
+
+	// Subscribe to Super state notifications (same channel backing GET /api/super/stream SSE).
+	subCh, unsub := sp.subscribe()
+	defer unsub()
+	drainSub := func() {
+		for {
+			select {
+			case <-subCh:
+			default:
+				return
+			}
+		}
+	}
+
+	// 1) P2P decision card: click option 0 in Feishu -> silent in-place pick.
+	optCard, _ := sp.Reply(mainThread, "发现线上异常，要怎么处理？", "", []string{"派人去修", "先观望"}, false)
+	sp.mu.Lock()
+	entriesBefore := len(sp.st.Entries)
+	triggersBefore := len(sp.st.Triggers)
+	pendBefore := sp.pendingLocked(time.Now())
+	sp.mu.Unlock()
+	if len(pendBefore) != 1 || pendBefore[0].ID != optCard.ID {
+		t.Fatalf("expected 1 pending item before pick_opt, got %+v", pendBefore)
+	}
+
+	drainSub()
+	cbResp, err := fa.handleCardAction(ctx, &larkcallback.CardActionTriggerEvent{
+		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_silent_p2p_1"}},
+		Event: &larkcallback.CardActionTriggerRequest{
+			Operator: &larkcallback.Operator{OpenID: "ou_allowed_owner"},
+			Context:  &larkcallback.Context{OpenChatID: "oc_p2p_silent", OpenMessageID: "om_card_silent_1"},
+			Action:   &larkcallback.CallBackAction{Value: map[string]any{"action": "pick_opt", "entry_id": optCard.ID, "opt_idx": "0"}},
+		},
+	}, sink)
+	if err != nil {
+		t.Fatalf("handleCardAction pick_opt: %v", err)
+	}
+	if cbResp.Toast == nil || cbResp.Toast.Type != "success" || !strings.Contains(cbResp.Toast.Content, "派人去修") {
+		t.Fatalf("unexpected toast: %+v", cbResp.Toast)
+	}
+
+	// SSE subscriber must be woken immediately.
+	select {
+	case <-subCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected SSE notification after Feishu silent pick_opt")
+	}
+
+	// Verify in-memory state: zero extra user bubble, in-place DecisionPick, pending cleared,
+	// read cursor advanced, trigger text aligned with Web UI silent pick & source=feishu.
+	sp.mu.Lock()
+	entriesAfter := len(sp.st.Entries)
+	triggersAfter := len(sp.st.Triggers)
+	pendAfter := sp.pendingLocked(time.Now())
+	target := sp.findEntryLocked(optCard.ID)
+	var pickCopy *DecisionPick
+	if target != nil && target.Pick != nil {
+		p := *target.Pick
+		pickCopy = &p
+	}
+	var pickTrig Trigger
+	if triggersAfter > 0 {
+		pickTrig = *sp.st.Triggers[triggersAfter-1]
+	}
+	sp.mu.Unlock()
+
+	if entriesAfter != entriesBefore {
+		t.Fatalf("pick_opt must not append a user bubble: entries=%d, want %d", entriesAfter, entriesBefore)
+	}
+	if pickCopy == nil || pickCopy.State != "picked" || pickCopy.Text != "派人去修" || pickCopy.At.IsZero() {
+		t.Fatalf("unexpected in-place Pick: %+v", pickCopy)
+	}
+	if len(pendAfter) != 0 {
+		t.Fatalf("expected pending cleared, got %+v", pendAfter)
+	}
+	if got := sp.LastReadEntryID(); got != optCard.ID {
+		t.Fatalf("LastReadEntryID = %q, want %q", got, optCard.ID)
+	}
+	if triggersAfter != triggersBefore+1 {
+		t.Fatalf("triggers = %d, want %d", triggersAfter, triggersBefore+1)
+	}
+	wantPrompt := "[The human picked option \"派人去修\" in reply to your message \"发现线上异常，要怎么处理？\"]\n派人去修"
+	if pickTrig.Source != "chat" || pickTrig.Thread != mainThread || pickTrig.From != feishuKind || pickTrig.Ref != optCard.ID || pickTrig.Text != wantPrompt {
+		t.Fatalf("unexpected pick trigger: %+v", pickTrig)
+	}
+
+	// Verify SQLite persistence immediately (survives restart without needing an extra manual flush).
+	reloaded, err := loadState(sp.db, sp.dir)
+	if err != nil {
+		t.Fatalf("loadState: %v", err)
+	}
+	if len(reloaded.Entries) != entriesAfter {
+		t.Fatalf("reloaded entries = %d, want %d", len(reloaded.Entries), entriesAfter)
+	}
+	var reloadedOpt *Entry
+	for _, e := range reloaded.Entries {
+		if e.ID == optCard.ID {
+			reloadedOpt = e
+		}
+	}
+	if reloadedOpt == nil || reloadedOpt.Pick == nil || reloadedOpt.Pick.State != "picked" || reloadedOpt.Pick.Text != "派人去修" {
+		t.Fatalf("DecisionPick did not persist to SQLite: %+v", reloadedOpt)
+	}
+
+	// Verify Feishu origin binding for optCard.ID.
+	fa.mu.RLock()
+	orig, hasOrig := fa.origins[optCard.ID]
+	fa.mu.RUnlock()
+	if !hasOrig || orig.chatID != "oc_p2p_silent" || orig.chatType != "p2p" || orig.messageID != "om_card_silent_1" || orig.openID != "ou_allowed_owner" {
+		t.Fatalf("unexpected origins[%s]: found=%v route=%+v", optCard.ID, hasOrig, orig)
+	}
+
+	// Age lastInbound past feishuInstantSyncWindow to prove follow-up routing relies on
+	// bound origin & trigger source rather than transient recency alone.
+	fa.mu.Lock()
+	fa.lastInbound.at = time.Now().Add(-2 * feishuInstantSyncWindow)
+	fa.mu.Unlock()
+
+	follow, _ := sp.Reply(mainThread, "收到，已派出 worker 去修。", pickTrig.ID, nil, false)
+	if follow.Re == nil || follow.Re.Entry != optCard.ID || follow.Re.Who != "你选择了" || follow.Re.Text != "「派人去修」" {
+		t.Fatalf("unexpected follow-up quote: %+v", follow.Re)
+	}
+	followCall := ff.waitForCall(t, func(c fakeFeishuCall) bool {
+		return c.Method == http.MethodPost && c.Path == "/open-apis/im/v1/messages" && strings.Contains(extractCardContent(c.Body), "收到，已派出 worker 去修。")
+	})
+	var sendPayload struct {
+		ReceiveID string `json:"receive_id"`
+	}
+	_ = json.Unmarshal([]byte(followCall.Body), &sendPayload)
+	if sendPayload.ReceiveID != "oc_p2p_silent" {
+		t.Fatalf("follow-up receive_id = %q, want oc_p2p_silent", sendPayload.ReceiveID)
+	}
+	if !strings.Contains(extractCardContent(followCall.Body), "你选择了") {
+		t.Fatalf("follow-up Feishu card should quote chosen option: %s", extractCardContent(followCall.Body))
+	}
+
+	// 2) Duplicate clicks (same or different opt_idx) must be idempotent and keep chosen summary.
+	for i, optIdx := range []string{"0", "1"} {
+		dupResp, err := fa.handleCardAction(ctx, &larkcallback.CardActionTriggerEvent{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_silent_dup_" + optIdx}},
+			Event: &larkcallback.CardActionTriggerRequest{
+				Operator: &larkcallback.Operator{OpenID: "ou_allowed_owner"},
+				Context:  &larkcallback.Context{OpenChatID: "oc_p2p_silent", OpenMessageID: "om_card_silent_1"},
+				Action:   &larkcallback.CallBackAction{Value: map[string]any{"action": "pick_opt", "entry_id": optCard.ID, "opt_idx": optIdx}},
+			},
+		}, sink)
+		if err != nil || dupResp.Toast == nil || dupResp.Toast.Type != "info" {
+			t.Fatalf("dup click %d: resp=%+v err=%v", i, dupResp, err)
+		}
+		dupCardBytes, _ := json.Marshal(dupResp.Card.Data)
+		if !strings.Contains(string(dupCardBytes), "已选择：派人去修") {
+			t.Fatalf("dup click %d card lost chosen summary: %s", i, string(dupCardBytes))
+		}
+	}
+	sp.mu.Lock()
+	if len(sp.st.Triggers) != triggersAfter {
+		t.Fatalf("duplicate clicks created extra triggers: got %d, want %d", len(sp.st.Triggers), triggersAfter)
+	}
+	if cur := sp.findEntryLocked(optCard.ID); cur == nil || cur.Pick == nil || cur.Pick.Text != "派人去修" {
+		t.Fatalf("duplicate clicks altered DecisionPick: %+v", cur)
+	}
+	sp.mu.Unlock()
+
+	// 3) Group chat decision card: pick_opt stays silent AND binds group origin so Collie's
+	// follow-up replies directly to the card in that group without leaking fallback routing.
+	grpIn := &larkim.P2MessageReceiveV1{
+		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_grp_silent_in"}},
+		Event: &larkim.P2MessageReceiveV1Data{
+			Sender: &larkim.EventSender{SenderId: &larkim.UserId{OpenId: strPtr("ou_allowed_owner")}},
+			Message: &larkim.EventMessage{
+				MessageId:   strPtr("om_grp_user_1"),
+				ChatId:      strPtr("oc_grp_silent"),
+				ChatType:    strPtr("group"),
+				MessageType: strPtr("text"),
+				Content:     strPtr(`{"text":"@_user_1 帮我看下这个报错"}`),
+				Mentions: []*larkim.MentionEvent{{
+					Key:           strPtr("@_user_1"),
+					Id:            &larkim.UserId{OpenId: strPtr("ou_bot_collie")},
+					MentionedType: strPtr("bot"),
+					Name:          strPtr("Collie"),
+				}},
+			},
+		},
+	}
+	if err := fa.handleMessageReceive(ctx, grpIn, sink); err != nil {
+		t.Fatalf("handleMessageReceive group: %v", err)
+	}
+	sp.mu.Lock()
+	grpUserEntry := sp.st.Entries[len(sp.st.Entries)-1]
+	sp.mu.Unlock()
+
+	grpOpt, _ := sp.Reply(mainThread, "群里报错定位到了，怎么处理？", grpUserEntry.ID, []string{"立刻回滚", "先补日志"}, false)
+	ff.waitForCall(t, func(c fakeFeishuCall) bool {
+		return c.Method == http.MethodPost && c.Path == "/open-apis/im/v1/messages/om_grp_user_1/reply"
+	})
+
+	sp.mu.Lock()
+	grpEntriesBefore := len(sp.st.Entries)
+	sp.mu.Unlock()
+	if _, err := fa.handleCardAction(ctx, &larkcallback.CardActionTriggerEvent{
+		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_grp_silent_pick"}},
+		Event: &larkcallback.CardActionTriggerRequest{
+			Operator: &larkcallback.Operator{OpenID: "ou_allowed_owner"},
+			Context:  &larkcallback.Context{OpenChatID: "oc_grp_silent", OpenMessageID: "om_grp_card_1"},
+			Action:   &larkcallback.CallBackAction{Value: map[string]any{"action": "pick_opt", "entry_id": grpOpt.ID, "opt_idx": "0"}},
+		},
+	}, sink); err != nil {
+		t.Fatalf("group pick_opt: %v", err)
+	}
+	sp.mu.Lock()
+	grpEntriesAfter := len(sp.st.Entries)
+	grpPickTrig := sp.st.Triggers[len(sp.st.Triggers)-1]
+	sp.mu.Unlock()
+	if grpEntriesAfter != grpEntriesBefore {
+		t.Fatalf("group pick_opt must not add a user bubble: entries %d -> %d", grpEntriesBefore, grpEntriesAfter)
+	}
+	_, _ = sp.Reply(mainThread, "好的，立刻回滚中。", grpPickTrig.ID, nil, false)
+	ff.waitForCall(t, func(c fakeFeishuCall) bool {
+		return c.Method == http.MethodPost && c.Path == "/open-apis/im/v1/messages/om_grp_card_1/reply" && strings.Contains(extractCardContent(c.Body), "好的，立刻回滚中。")
+	})
+
+	// 4) Card already picked on Web UI before Feishu card PATCH arrives must be rejected idempotently.
+	webOpt, _ := sp.Reply(mainThread, "要顺手清缓存吗？", "", []string{"清理", "保留"}, false)
+	sp.mu.Lock()
+	webOptTarget := sp.findEntryLocked(webOpt.ID)
+	webOptTarget.Pick = &DecisionPick{State: "picked", Text: "保留", At: time.Now()}
+	webTriggersBefore := len(sp.st.Triggers)
+	sp.mu.Unlock()
+	staleResp, err := fa.handleCardAction(ctx, &larkcallback.CardActionTriggerEvent{
+		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_web_already_picked"}},
+		Event: &larkcallback.CardActionTriggerRequest{
+			Operator: &larkcallback.Operator{OpenID: "ou_allowed_owner"},
+			Context:  &larkcallback.Context{OpenChatID: "oc_p2p_silent", OpenMessageID: "om_web_picked_card"},
+			Action:   &larkcallback.CallBackAction{Value: map[string]any{"action": "pick_opt", "entry_id": webOpt.ID, "opt_idx": "0"}},
+		},
+	}, sink)
+	if err != nil || staleResp.Toast == nil || staleResp.Toast.Type != "info" {
+		t.Fatalf("expected info toast when already picked on Web UI, got resp=%+v err=%v", staleResp, err)
+	}
+	staleBytes, _ := json.Marshal(staleResp.Card.Data)
+	if !strings.Contains(string(staleBytes), "已选择：保留") {
+		t.Fatalf("stale Feishu click card should reflect existing Web UI pick: %s", string(staleBytes))
+	}
+	sp.mu.Lock()
+	if len(sp.st.Triggers) != webTriggersBefore || webOptTarget.Pick.Text != "保留" {
+		t.Fatalf("stale Feishu click mutated Web UI pick: triggers=%d->%d pick=%+v", webTriggersBefore, len(sp.st.Triggers), webOptTarget.Pick)
+	}
+	sp.mu.Unlock()
+
+	// Direct EmitHuman with Pick=true on an already-picked entry must also be a no-op even with a fresh DedupKey.
+	if err := sink.EmitHuman(ctx, HumanEvent{
+		Source:    feishuKind,
+		DedupKey:  "card:direct_dup_guard",
+		Thread:    mainThread,
+		From:      feishuKind,
+		Text:      "清理",
+		ReEntryID: webOpt.ID,
+		Pick:      true,
+	}); err != nil {
+		t.Fatalf("direct EmitHuman Pick guard: %v", err)
+	}
+	sp.mu.Lock()
+	if len(sp.st.Triggers) != webTriggersBefore || webOptTarget.Pick.Text != "保留" {
+		t.Fatalf("direct EmitHuman Pick overwrote already-picked card: triggers=%d->%d pick=%+v", webTriggersBefore, len(sp.st.Triggers), webOptTarget.Pick)
+	}
+	sp.mu.Unlock()
 }
 
 func TestOpenSourceRepoZeroInternalTerms(t *testing.T) {

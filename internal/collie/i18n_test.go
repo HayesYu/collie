@@ -278,11 +278,18 @@ assert.ok(!/Peer Collie/i.test(joinSrc), "docs/join/index.html must not contain 
 assert.ok(!joinSrc.includes("边牧名片"), "docs/join/index.html must unify '边牧名片' to 'Collie 名片'");
 assert.ok(joinSrc.includes("还没养自己的边牧？"), "docs/join/index.html must preserve external slogan '养一只边牧'");
 
-// Historical backend event localization compatibility
+// Historical & unified 好狗友 backend event localization compatibility
 assert.equal(I.localizeEventText("[好友边牧来信 · Alice] 帮忙查下构建", "zh"), "[狗友来信 · Alice] 帮忙查下构建");
 assert.equal(I.localizeEventText("[好友边牧来信 · Alice] check build", "en"), "[Pal mail · Alice] check build");
 assert.equal(I.localizeEventText("Alice（hub_1）发来好友边牧申请，点此审批", "zh"), "Alice（hub_1）发来狗友申请，点此审批");
 assert.equal(I.localizeEventText("Alice（hub_1）发来好友边牧申请，点此审批", "en"), "Alice (hub_1) sent a pal request — click to review");
+assert.equal(I.localizeEventText("Alice（http://192.168.1.2:7788）发来好狗友申请，点此审批", "zh"), "Alice（http://192.168.1.2:7788）发来好狗友申请，点此审批");
+assert.equal(I.localizeEventText("Alice（http://192.168.1.2:7788）发来好狗友申请，点此审批", "en"), "Alice (http://192.168.1.2:7788) sent a pal request — click to review");
+assert.equal(I.localizeEventText("已通过 Alice 的好狗友申请，双方已直连", "en"), "Approved pal request from Alice — now connected");
+assert.equal(I.localizeEventText("Alice 已通过你的好狗友申请，现在可以双向协作了", "en"), "Alice approved your pal request — ready to collaborate");
+assert.equal(I.localizeEventText("Alice 已解除好狗友连接", "en"), "Alice disconnected as a pal");
+assert.equal(I.localizeEventText("Alice 拒绝了你的好狗友申请", "en"), "Alice declined your pal request");
+assert.equal(I.localizeEventText("好狗友 Alice 触发频率限制，过去 1 分钟已折叠 3 条来信", "en"), "Pal Alice hit rate limit — folded 3 messages in the past minute");
 
 // ─── 5. Live zero-reload switching in web/app.js + web/quota.js together ───
 function makeClassList() {

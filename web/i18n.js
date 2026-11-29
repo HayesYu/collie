@@ -3446,22 +3446,22 @@
         .replace(/好友边牧/g, "狗友");
     }
     let m;
-    if ((m = raw.match(/^(.+?)（([^）]+)）发来(?:好友边牧|狗友)申请，点此审批$/))) {
+    if ((m = raw.match(/^(.+?)（([^）]+)）发来(?:好友边牧|好?狗友)申请，点此审批$/))) {
       return `${m[1]} (${m[2]}) sent a pal request — click to review`;
     }
-    if ((m = raw.match(/^已通过\s*(.+?)\s*的(?:好友边牧|狗友)申请，双方已直连$/))) {
+    if ((m = raw.match(/^已通过\s*(.+?)\s*的(?:好友边牧|好?狗友)申请，双方已直连$/))) {
       return `Approved pal request from ${m[1]} — now connected`;
     }
-    if ((m = raw.match(/^(.+?)\s*已通过你的(?:好友边牧|狗友)申请，现在可以双向协作了$/))) {
+    if ((m = raw.match(/^(.+?)\s*已通过你的(?:好友边牧|好?狗友)申请，现在可以双向协作了$/))) {
       return `${m[1]} approved your pal request — ready to collaborate`;
     }
-    if ((m = raw.match(/^(.+?)\s*已解除(?:好友边牧|狗友)连接$/))) {
+    if ((m = raw.match(/^(.+?)\s*已解除(?:好友边牧|好?狗友)连接$/))) {
       return `${m[1]} disconnected as a pal`;
     }
-    if ((m = raw.match(/^(.+?)\s*拒绝了你的(?:好友边牧|狗友)申请$/))) {
+    if ((m = raw.match(/^(.+?)\s*拒绝了你的(?:好友边牧|好?狗友)申请$/))) {
       return `${m[1]} declined your pal request`;
     }
-    if ((m = raw.match(/^(?:好友边牧|狗友)\s*(.+?)\s*触发频率限制，过去 1 分钟已折叠 (\d+) 条来信$/))) {
+    if ((m = raw.match(/^(?:好友边牧|好?狗友)\s*(.+?)\s*触发频率限制，过去 1 分钟已折叠 (\d+) 条来信$/))) {
       return `Pal ${m[1]} hit rate limit — folded ${m[2]} messages in the past minute`;
     }
     if ((m = raw.match(/^派出\s+([^\s（(]+)(?:[（(]([^）)]+)[）)])?$/))) {
@@ -3470,7 +3470,7 @@
     if ((m = raw.match(/^([^\s]+)\s+回报[：:]\s*([\s\S]+)$/))) {
       return `${m[1]} reported: ${m[2]}`;
     }
-    return raw.replace(/\[(?:好友边牧|狗友)来信\s*·/g, "[Pal mail ·");
+    return raw.replace(/\[(?:好友边牧|好?狗友)来信\s*·/g, "[Pal mail ·");
   }
 
   function setLeadingText(el, text) {

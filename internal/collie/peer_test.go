@@ -1056,3 +1056,352 @@ func TestPeerInviteV2CompactAndCompat(t *testing.T) {
 		t.Fatalf("expected expired v2 once invite to fail")
 	}
 }
+
+func attachFakeFeishuToPeerHub(t *testing.T, h *testPeerHub, ownerOpenID string) *fakeFeishuServer {
+	t.Helper()
+	ff := newFakeFeishuServer(t)
+	fa := h.sup.feishu
+	fa.baseURLOverride = ff.srv.URL
+	fa.httpClient = ff.srv.Client()
+
+	cfgJSON, _ := json.Marshal(FeishuConfig{
+		Region:           "cn",
+		AppID:            "cli_test_app",
+		AllowOpenIDs:     []string{ownerOpenID},
+		GroupMentionOnly: true,
+		InstantChatSync:  true,
+	})
+	if err := h.sup.secrets.Update(feishuKind, map[string]string{
+		"app_id":     "cli_test_app",
+		"app_secret": "sec_valid_feishu_test",
+	}); err != nil {
+		t.Fatalf("update feishu secrets: %v", err)
+	}
+	rec := IntegrationRecord{Kind: feishuKind, Enabled: true, Config: cfgJSON}
+	if err := saveIntegration(h.sup.db, rec); err != nil {
+		t.Fatalf("save feishu integration: %v", err)
+	}
+	h.sup.integrations.mu.Lock()
+	h.sup.integrations.records[feishuKind] = rec
+	h.sup.integrations.mu.Unlock()
+
+	client := fa.newSDKClient("cli_test_app", "sec_valid_feishu_test", "cn")
+	fa.mu.Lock()
+	fa.activeCfg = parseFeishuConfig(cfgJSON)
+	fa.activeSecret = "sec_valid_feishu_test"
+	fa.activeClient = client
+	fa.botOpenID = "ou_bot_collie"
+	fa.botName = "Collie Test Bot"
+	fa.mu.Unlock()
+	return ff
+}
+
+func TestPeerIncomingRequestNotificationAndCopy(t *testing.T) {
+	t.Parallel()
+	disableAuthDelaysForTest(t)
+
+	t.Run("feishu_ws_immediate_push_dedup_and_resolve", func(t *testing.T) {
+		t.Parallel()
+		hubA := newTestPeerHub(t, "Alice的边牧")
+		hubB := newTestPeerHub(t, "Bob的边牧")
+		ff := attachFakeFeishuToPeerHub(t, hubA, "ou_peer_owner")
+
+		// Simulate active Web UI tab (seenAt < 75s) AND no recent Feishu inbound chat:
+		// incoming pal request must STILL immediately push a Feishu card with <at>.
+		hubA.sup.Seen(hubA.http.URL)
+
+		resp, raw := hubA.doOwner("POST", "/api/super/peers/invite", map[string]any{"mode": "advise"})
+		if resp.StatusCode != 200 {
+			t.Fatalf("invite failed: %d %s", resp.StatusCode, raw)
+		}
+		var inv PeerInviteResult
+		if err := json.Unmarshal(raw, &inv); err != nil {
+			t.Fatalf("unmarshal invite: %v", err)
+		}
+
+		// 1. Hub B sends a new pal request to Hub A.
+		resp, raw = hubB.doOwner("POST", "/api/super/peers/pair", map[string]any{
+			"invite_code": inv.JoinURL,
+			"mode":        "advise",
+		})
+		if resp.StatusCode != 200 {
+			t.Fatalf("pair B->A failed: %d %s", resp.StatusCode, raw)
+		}
+
+		var listA struct{ Peers []PeerView }
+		_, raw = hubA.doOwner("GET", "/api/super/peers", nil)
+		if err := json.Unmarshal(raw, &listA); err != nil || len(listA.Peers) != 1 || listA.Peers[0].Status != "pending_incoming" {
+			t.Fatalf("expected 1 pending_incoming peer on A, got %s", raw)
+		}
+		peerBOnA := listA.Peers[0].ID
+
+		// Verify main-chat event wording & notifyBuf entry.
+		hubA.sup.mu.Lock()
+		var reqEntries []*Entry
+		for _, e := range hubA.sup.st.Entries {
+			if e.Ref == "peer-req:"+peerBOnA {
+				reqEntries = append(reqEntries, e)
+			}
+		}
+		bufSnap := append([]notice(nil), hubA.sup.notifyBuf...)
+		hubA.sup.mu.Unlock()
+
+		if len(reqEntries) != 1 {
+			t.Fatalf("expected 1 peer-req entry on A, got %d", len(reqEntries))
+		}
+		reqEntry := reqEntries[0]
+		if reqEntry.Role != "event" || reqEntry.Thread != mainThread || reqEntry.Tone != "blocked" {
+			t.Fatalf("unexpected peer-req entry metadata: %+v", reqEntry)
+		}
+		if !strings.Contains(reqEntry.Text, "Bob的边牧（") || !strings.Contains(reqEntry.Text, "）发来好狗友申请，点此审批") {
+			t.Fatalf("peer-req text must use 好狗友申请 copy, got %q", reqEntry.Text)
+		}
+		if strings.Contains(reqEntry.Text, "好友边牧") {
+			t.Fatalf("peer-req text must not contain legacy 好友边牧 wording: %q", reqEntry.Text)
+		}
+		if len(bufSnap) != 1 || bufSnap[0].entryID != reqEntry.ID || bufSnap[0].tone != "blocked" || !bufSnap[0].instantSent {
+			t.Fatalf("expected 1 instantSent blocked notice in notifyBuf, got %+v", bufSnap)
+		}
+
+		// Verify immediate Feishu card push with <at>, orange header, copy, and Collie jump link.
+		sendCall := ff.waitForCall(t, func(c fakeFeishuCall) bool {
+			return c.Method == http.MethodPost && c.Path == "/open-apis/im/v1/messages" && strings.Contains(extractCardContent(c.Body), "发来好狗友申请，点此审批")
+		})
+		cardRaw := extractCardContent(sendCall.Body)
+		if !strings.Contains(cardRaw, "<at id=ou_peer_owner></at>") {
+			t.Fatalf("Feishu peer-req card must mention owner for push alert:\n%s", cardRaw)
+		}
+		if !strings.Contains(cardRaw, `"Collie · 需要你"`) || !strings.Contains(cardRaw, `"template":"orange"`) {
+			t.Fatalf("Feishu peer-req card must use orange needs-action header:\n%s", cardRaw)
+		}
+		if !strings.Contains(cardRaw, "lk_mobile_jump_to_browser=true") || !strings.Contains(cardRaw, "#/collie") {
+			t.Fatalf("Feishu peer-req card must include external-browser jump link to Collie:\n%s", cardRaw)
+		}
+		if strings.Contains(cardRaw, "好友边牧") {
+			t.Fatalf("Feishu peer-req card must not contain legacy 好友边牧 wording:\n%s", cardRaw)
+		}
+
+		// Wait until outbound message mapping is persisted in SQLite so SyncResolved can patch it later.
+		var sentMsgID string
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if m, _ := getIntegrationMessage(hubA.sup.db, reqEntry.ID, feishuKind); m != nil && m.ExternalID != "" {
+				sentMsgID = m.ExternalID
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if sentMsgID == "" {
+			t.Fatal("peer-req outbound Feishu message mapping was not persisted")
+		}
+
+		// Running sendNotifications() after going away must NOT send a duplicate Feishu card.
+		hubA.sup.mu.Lock()
+		hubA.sup.seenAt = time.Now().Add(-5 * time.Minute)
+		hubA.sup.notifyAt = time.Now().Add(-5 * time.Minute)
+		hubA.sup.mu.Unlock()
+		hubA.sup.sendNotifications()
+
+		// 2. Duplicate pair request from Hub B while already pending_incoming must NOT spam events or Feishu.
+		hubBID, hubBName, _ := hubB.sup.peers.Identity()
+		origTok := hubA.sup.secrets.GetKey("peer:"+peerBOnA, "outbound_token")
+		hubB.sup.peers.registerPendingToken(origTok, inv.HubID)
+		defer hubB.sup.peers.unregisterPendingToken(origTok)
+		dupBody, _ := json.Marshal(peerPairAcceptReq{
+			Code:              inv.Code,
+			HubID:             hubBID,
+			HubName:           hubBName,
+			Addrs:             []string{hubB.http.URL},
+			OutboundTokenForA: origTok,
+			ProtocolVer:       peerProtocolVer,
+			RequestApproval:   true,
+		})
+		dupResp, err := hubB.client.Post(hubA.http.URL+"/api/peer/pair/accept", "application/json", bytes.NewReader(dupBody))
+		if err != nil {
+			t.Fatalf("duplicate accept request: %v", err)
+		}
+		dupResp.Body.Close()
+		if dupResp.StatusCode != http.StatusOK {
+			t.Fatalf("duplicate accept expected 200, got %d", dupResp.StatusCode)
+		}
+
+		// Allow any stray goroutine to run, then verify strict 1-shot counts.
+		time.Sleep(80 * time.Millisecond)
+		hubA.sup.mu.Lock()
+		dupEventCount := 0
+		for _, e := range hubA.sup.st.Entries {
+			if e.Ref == "peer-req:"+peerBOnA {
+				dupEventCount++
+			}
+		}
+		dupBufLen := len(hubA.sup.notifyBuf)
+		hubA.sup.mu.Unlock()
+		if dupEventCount != 1 {
+			t.Fatalf("duplicate request created %d peer-req entries, want 1", dupEventCount)
+		}
+		if dupBufLen != 0 {
+			t.Fatalf("duplicate request queued %d extra notices, want 0", dupBufLen)
+		}
+		ff.mu.Lock()
+		postCount := 0
+		for _, c := range ff.calls {
+			if c.Method == http.MethodPost && c.Path == "/open-apis/im/v1/messages" {
+				postCount++
+			}
+		}
+		ff.mu.Unlock()
+		if postCount != 1 {
+			t.Fatalf("expected exactly 1 Feishu card send across initial + flush + duplicate, got %d", postCount)
+		}
+
+		// 3. Approving the request updates both hubs' copy and patches the Feishu card to resolved without <at>.
+		resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/approve", map[string]any{"mode": "advise"})
+		if resp.StatusCode != 200 {
+			t.Fatalf("approve failed: %d %s", resp.StatusCode, raw)
+		}
+		patchCall := ff.waitForCall(t, func(c fakeFeishuCall) bool {
+			return c.Method == http.MethodPatch && c.Path == "/open-apis/im/v1/messages/"+sentMsgID
+		})
+		patchCard := extractCardContent(patchCall.Body)
+		if !strings.Contains(patchCard, `"Collie · 已处理"`) || strings.Contains(patchCard, "<at") {
+			t.Fatalf("approved peer-req card should resolve to grey without <at>:\n%s", patchCard)
+		}
+		hubA.sup.mu.Lock()
+		foundApproveA := false
+		for _, e := range hubA.sup.st.Entries {
+			if strings.Contains(e.Text, "已通过 Bob的边牧 的好狗友申请，双方已直连") {
+				foundApproveA = true
+			}
+		}
+		hubA.sup.mu.Unlock()
+		if !foundApproveA {
+			t.Fatal("Hub A missing unified 好狗友 approve event")
+		}
+		hubB.sup.mu.Lock()
+		foundApproveB := false
+		for _, e := range hubB.sup.st.Entries {
+			if strings.Contains(e.Text, "Alice的边牧 已通过你的好狗友申请，现在可以双向协作了") {
+				foundApproveB = true
+			}
+		}
+		hubB.sup.mu.Unlock()
+		if !foundApproveB {
+			t.Fatal("Hub B missing unified 好狗友 activated event")
+		}
+	})
+
+	t.Run("feishu_ws_fallback_link_when_unseen_and_reject_resolves", func(t *testing.T) {
+		t.Parallel()
+		hubA := newTestPeerHub(t, "Alice的边牧")
+		hubB := newTestPeerHub(t, "Charlie的边牧")
+		ff := attachFakeFeishuToPeerHub(t, hubA, "ou_peer_owner_2")
+		// Intentionally do NOT call hubA.sup.Seen(...) so seenURL is empty.
+
+		resp, raw := hubA.doOwner("POST", "/api/super/peers/invite", map[string]any{"mode": "advise"})
+		if resp.StatusCode != 200 {
+			t.Fatalf("invite failed: %d %s", resp.StatusCode, raw)
+		}
+		var inv PeerInviteResult
+		_ = json.Unmarshal(raw, &inv)
+
+		resp, raw = hubB.doOwner("POST", "/api/super/peers/pair", map[string]any{"invite_code": inv.InviteCode})
+		if resp.StatusCode != 200 {
+			t.Fatalf("pair failed: %d %s", resp.StatusCode, raw)
+		}
+
+		sendCall := ff.waitForCall(t, func(c fakeFeishuCall) bool {
+			return c.Method == http.MethodPost && c.Path == "/open-apis/im/v1/messages" && strings.Contains(extractCardContent(c.Body), "Charlie的边牧")
+		})
+		cardRaw := extractCardContent(sendCall.Body)
+		if !strings.Contains(cardRaw, hubA.http.URL) || !strings.Contains(cardRaw, "#/collie") {
+			t.Fatalf("Feishu card must fall back to Hub selfAddrs when seenURL is empty:\n%s", cardRaw)
+		}
+
+		var listA struct{ Peers []PeerView }
+		_, raw = hubA.doOwner("GET", "/api/super/peers", nil)
+		_ = json.Unmarshal(raw, &listA)
+		peerID := listA.Peers[0].ID
+
+		hubA.sup.mu.Lock()
+		reqEntryID := hubA.sup.latestEntryIDByRefLocked("peer-req:" + peerID)
+		hubA.sup.mu.Unlock()
+		var sentMsgID string
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if m, _ := getIntegrationMessage(hubA.sup.db, reqEntryID, feishuKind); m != nil && m.ExternalID != "" {
+				sentMsgID = m.ExternalID
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if sentMsgID == "" {
+			t.Fatal("missing Feishu message mapping before reject")
+		}
+
+		resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerID+"/reject", map[string]any{"block": false})
+		if resp.StatusCode != 200 {
+			t.Fatalf("reject failed: %d %s", resp.StatusCode, raw)
+		}
+		patchCall := ff.waitForCall(t, func(c fakeFeishuCall) bool {
+			return c.Method == http.MethodPatch && c.Path == "/open-apis/im/v1/messages/"+sentMsgID
+		})
+		if patchCard := extractCardContent(patchCall.Body); !strings.Contains(patchCard, "已拒绝 Charlie的边牧 的好狗友申请") || strings.Contains(patchCard, "<at") {
+			t.Fatalf("rejected peer-req card should resolve cleanly without <at>:\n%s", patchCard)
+		}
+	})
+
+	t.Run("webhook_outbox_queues_once_without_feishu_ws", func(t *testing.T) {
+		t.Parallel()
+		hubA := newTestPeerHub(t, "Alice的边牧")
+		hubB := newTestPeerHub(t, "Dora的边牧")
+		hubA.sup.mu.Lock()
+		hubA.sup.st.Settings.NotifyWebhook = "http://127.0.0.1:1/hook"
+		hubA.sup.mu.Unlock()
+
+		resp, raw := hubA.doOwner("POST", "/api/super/peers/invite", map[string]any{"mode": "advise"})
+		if resp.StatusCode != 200 {
+			t.Fatalf("invite failed: %d %s", resp.StatusCode, raw)
+		}
+		var inv PeerInviteResult
+		_ = json.Unmarshal(raw, &inv)
+
+		resp, raw = hubB.doOwner("POST", "/api/super/peers/pair", map[string]any{"invite_code": inv.InviteCode})
+		if resp.StatusCode != 200 {
+			t.Fatalf("pair failed: %d %s", resp.StatusCode, raw)
+		}
+
+		hubA.sup.mu.Lock()
+		n1 := append([]notice(nil), hubA.sup.notifyBuf...)
+		hubA.sup.mu.Unlock()
+		if len(n1) != 1 || n1[0].tone != "blocked" || n1[0].entryID == "" || n1[0].instantSent || !strings.Contains(n1[0].text, "发来好狗友申请，点此审批") {
+			t.Fatalf("expected 1 non-instant blocked notice in webhook outbox, got %+v", n1)
+		}
+
+		// Duplicate request while pending_incoming must NOT enqueue a second notice.
+		hubBID, hubBName, _ := hubB.sup.peers.Identity()
+		dupTok := newPeerToken()
+		hubB.sup.peers.registerPendingToken(dupTok, inv.HubID)
+		defer hubB.sup.peers.unregisterPendingToken(dupTok)
+		dupBody, _ := json.Marshal(peerPairAcceptReq{
+			Code:              inv.Code,
+			HubID:             hubBID,
+			HubName:           hubBName,
+			Addrs:             []string{hubB.http.URL},
+			OutboundTokenForA: dupTok,
+			ProtocolVer:       peerProtocolVer,
+			RequestApproval:   true,
+		})
+		dupResp, err := hubB.client.Post(hubA.http.URL+"/api/peer/pair/accept", "application/json", bytes.NewReader(dupBody))
+		if err != nil {
+			t.Fatalf("duplicate accept: %v", err)
+		}
+		dupResp.Body.Close()
+
+		hubA.sup.mu.Lock()
+		n2 := len(hubA.sup.notifyBuf)
+		hubA.sup.mu.Unlock()
+		if n2 != 1 {
+			t.Fatalf("duplicate pending_incoming request queued %d notices, want 1", n2)
+		}
+	})
+}

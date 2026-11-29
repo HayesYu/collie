@@ -209,6 +209,7 @@ type HumanEvent struct {
 	Text      string
 	Prompt    string
 	ReEntryID string
+	Pick      bool // true when tapping a decision option button: collapse card in-place without a user bubble
 	ChatID    string
 	MessageID string
 	ChatType  string
@@ -1228,29 +1229,57 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		beforePending = sp.pendingLocked(now)
 	}
 	re := sp.sayQuoteLocked(ev.ReEntryID)
-	e := sp.addEntryReLocked("user", thread, text, "", "", re)
-	e.Channel = src
+	var pickTarget *Entry
+	if re != nil && re.Entry != "" {
+		if cand := sp.findEntryLocked(re.Entry); cand != nil && cand.Role == "collie" && len(cand.Options) > 0 {
+			pickTarget = cand
+		}
+	}
+	isSilentPick := ev.Pick && pickTarget != nil
+	if isSilentPick && pickTarget.Pick != nil {
+		sp.mu.Unlock()
+		return nil
+	}
+	var entryID string
 	promptText := strings.TrimSpace(ev.Prompt)
 	if promptText == "" {
 		promptText = text
 	}
-	if re != nil {
-		if re.Who == "你" {
-			promptText = "[In reply to what the human said earlier: \"" + clip(re.Text, 300) + "\"]\n" + promptText
-		} else {
-			promptText = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + promptText
+	if isSilentPick {
+		pickTarget.Pick = &DecisionPick{State: "picked", Text: text, At: now}
+		entryID = pickTarget.ID
+		sp.changed()
+		promptText = "[The human picked option \"" + clip(oneLine(text), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + promptText
+	} else {
+		e := sp.addEntryReLocked("user", thread, text, "", "", re)
+		e.Channel = src
+		entryID = e.ID
+		if pickTarget != nil && pickTarget.Pick == nil {
+			pickTarget.Pick = &DecisionPick{State: "custom", Text: text, At: now}
+			sp.changed()
+		}
+		if re != nil {
+			if re.Who == "你" {
+				promptText = "[In reply to what the human said earlier: \"" + clip(re.Text, 300) + "\"]\n" + promptText
+			} else {
+				promptText = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + promptText
+			}
 		}
 	}
 	// Source "chat" guarantees human-interrupt priority in Super.tick() (fromHuman).
-	sp.ingestLocked("chat", thread, from, promptText, "", "", e.ID)
+	sp.ingestLocked("chat", thread, from, promptText, "", "", entryID)
 	var afterPending []PendingItem
 	if thread == mainThread {
 		afterPending = sp.pendingLocked(now)
 	}
+	hasDB := sp.db != nil
 	sp.mu.Unlock()
 
-	if thread == mainThread && e != nil && e.ID != "" {
-		_, _, _ = sp.MarkChatRead(e.ID)
+	if thread == mainThread && entryID != "" {
+		_, _, _ = sp.MarkChatRead(entryID)
+	}
+	if isSilentPick && hasDB {
+		sp.flush()
 	}
 	s.mgr.recordActivity(s.kind)
 	if thread == mainThread {
@@ -1268,18 +1297,28 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 			resolvedIDs[ev.ReEntryID] = true
 		}
 		if len(resolvedIDs) > 0 {
-			directSummary := "已回复：" + clip(oneLine(text), 40)
+			directPrefix := "已回复："
+			reSummary := "已回复处理"
+			if isSilentPick {
+				directPrefix = "已选择："
+				reSummary = "已选择：" + clip(oneLine(text), 40)
+			}
+			directSummary := directPrefix + clip(oneLine(text), 40)
 			for rid := range resolvedIDs {
 				id := rid
-				if id == ev.ReEntryID {
-					go s.mgr.SyncResolved(context.Background(), id, "已回复处理", src)
+				if id == ev.ReEntryID || (isSilentPick && id == entryID) {
+					go s.mgr.SyncResolved(context.Background(), id, reSummary, src)
 				} else {
 					go s.mgr.SyncResolved(context.Background(), id, directSummary, "")
 				}
 			}
 		}
 	} else if ev.ReEntryID != "" {
-		go s.mgr.SyncResolved(context.Background(), ev.ReEntryID, "已回复处理", src)
+		reSummary := "已回复处理"
+		if isSilentPick {
+			reSummary = "已选择：" + clip(oneLine(text), 40)
+		}
+		go s.mgr.SyncResolved(context.Background(), ev.ReEntryID, reSummary, src)
 	}
 	return nil
 }

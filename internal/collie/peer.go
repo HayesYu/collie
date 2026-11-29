@@ -61,7 +61,7 @@ var (
 		re    *regexp.Regexp
 	}{
 		{"私钥内容", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)},
-		{"好友边牧令牌", regexp.MustCompile(`\bclp_[A-Za-z0-9_-]{32,}\b`)},
+		{"好狗友令牌", regexp.MustCompile(`\bclp_[A-Za-z0-9_-]{32,}\b`)},
 		{"GitHub 令牌", regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)},
 		{"API 密钥", regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)},
 		{"Bearer 凭据", regexp.MustCompile(`(?i)\bAuthorization:\s*Bearer\s+[A-Za-z0-9._-]{20,}`)},
@@ -1508,10 +1508,19 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		}
 	}
 	committed = true
+	cleanSelfAddrs := sanitizePeerAddrs(selfAddrs, 4)
 	if pm.sp != nil && !alreadyPending {
-		pm.sp.mu.Lock()
-		pm.sp.addEntryLocked("event", mainThread, fmt.Sprintf("%s（%s）发来好友边牧申请，点此审批", remoteName, chosenBAddr), "peer-req:"+peerID, "blocked")
-		pm.sp.mu.Unlock()
+		fallbackBase := ""
+		if len(cleanSelfAddrs) > 0 {
+			fallbackBase = cleanSelfAddrs[0]
+		}
+		pm.sp.notifyEventImmediate(
+			mainThread,
+			fmt.Sprintf("%s（%s）发来好狗友申请，点此审批", remoteName, chosenBAddr),
+			"peer-req:"+peerID,
+			"blocked",
+			fallbackBase,
+		)
 	}
 	pm.notifyChanged()
 
@@ -1520,7 +1529,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		Status:            "pending",
 		HubID:             selfHubID,
 		HubName:           selfHubName,
-		Addrs:             sanitizePeerAddrs(selfAddrs, 4),
+		Addrs:             cleanSelfAddrs,
 		ChosenAddr:        chosenBAddr,
 		OutboundTokenForB: tokForB,
 		ProtocolVer:       peerProtocolVer,
@@ -1803,8 +1812,13 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 	}
 	if pm.sp != nil {
 		pm.sp.mu.Lock()
-		pm.sp.addEntryLocked("event", mainThread, fmt.Sprintf("已通过 %s 的好友边牧申请，双方已直连", p.Name), "peer:"+p.ID, "done")
+		reqEntryID := pm.sp.latestEntryIDByRefLocked("peer-req:" + p.ID)
+		pm.sp.addEntryLocked("event", mainThread, fmt.Sprintf("已通过 %s 的好狗友申请，双方已直连", p.Name), "peer:"+p.ID, "done")
+		mgr := pm.sp.integrations
 		pm.sp.mu.Unlock()
+		if reqEntryID != "" && mgr != nil {
+			go mgr.SyncResolved(context.Background(), reqEntryID, fmt.Sprintf("已通过 %s 的好狗友申请", p.Name), "")
+		}
 	}
 	pm.notifyChanged()
 	counts := pm.todayCountsByPeer()
@@ -1844,7 +1858,7 @@ func (pm *PeerManager) ActivateOutgoingPeer(p *Peer, req peerPairActivateReq, se
 	}
 	if pm.sp != nil {
 		pm.sp.mu.Lock()
-		pm.sp.addEntryLocked("event", mainThread, fmt.Sprintf("%s 已通过你的好友边牧申请，现在可以双向协作了", p.Name), "peer:"+p.ID, "done")
+		pm.sp.addEntryLocked("event", mainThread, fmt.Sprintf("%s 已通过你的好狗友申请，现在可以双向协作了", p.Name), "peer:"+p.ID, "done")
 		pm.sp.mu.Unlock()
 	}
 	pm.notifyChanged()
@@ -1910,6 +1924,19 @@ func (pm *PeerManager) RejectPeer(ctx context.Context, id string, block bool) (b
 	pm.mu.Lock()
 	delete(pm.peerBuckets, p.ID)
 	pm.mu.Unlock()
+	if pm.sp != nil {
+		pm.sp.mu.Lock()
+		reqEntryID := pm.sp.latestEntryIDByRefLocked("peer-req:" + p.ID)
+		mgr := pm.sp.integrations
+		pm.sp.mu.Unlock()
+		if reqEntryID != "" && mgr != nil {
+			summary := fmt.Sprintf("已拒绝 %s 的好狗友申请", p.Name)
+			if block {
+				summary = fmt.Sprintf("已拒绝并拉黑 %s 的好狗友申请", p.Name)
+			}
+			go mgr.SyncResolved(context.Background(), reqEntryID, summary, "")
+		}
+	}
 	pm.notifyChanged()
 
 	if outTok != "" && len(p.Addrs) > 0 {
@@ -2072,6 +2099,19 @@ func (pm *PeerManager) RevokePeer(ctx context.Context, id string, block bool) (b
 	pm.mu.Lock()
 	delete(pm.peerBuckets, p.ID)
 	pm.mu.Unlock()
+	if pm.sp != nil && p.Status == "pending_incoming" {
+		pm.sp.mu.Lock()
+		reqEntryID := pm.sp.latestEntryIDByRefLocked("peer-req:" + p.ID)
+		mgr := pm.sp.integrations
+		pm.sp.mu.Unlock()
+		if reqEntryID != "" && mgr != nil {
+			summary := fmt.Sprintf("已拒绝 %s 的好狗友申请", p.Name)
+			if block {
+				summary = fmt.Sprintf("已拒绝并拉黑 %s 的好狗友申请", p.Name)
+			}
+			go mgr.SyncResolved(context.Background(), reqEntryID, summary, "")
+		}
+	}
 	pm.notifyChanged()
 
 	// Best-effort remote revoke notification (3s timeout, never blocks local revocation).
@@ -2121,9 +2161,9 @@ func (pm *PeerManager) HandleRemoteRevoke(p *Peer, reason string) error {
 		_ = pm.secrets.Delete("peer:" + p.ID)
 	}
 	if pm.sp != nil {
-		msg := fmt.Sprintf("%s 已解除好友边牧连接", p.Name)
+		msg := fmt.Sprintf("%s 已解除好狗友连接", p.Name)
 		if p.Status == "pending_outgoing" && (reason == "rejected" || reason == "blocked") {
-			msg = fmt.Sprintf("%s 拒绝了你的好友边牧申请", p.Name)
+			msg = fmt.Sprintf("%s 拒绝了你的好狗友申请", p.Name)
 		}
 		pm.sp.mu.Lock()
 		pm.sp.addEntryLocked("event", mainThread, msg, "peer:"+p.ID, "info")
@@ -2351,7 +2391,7 @@ func (pm *PeerManager) HandleInbound(p *Peer, msg PeerInboxPayload) (map[string]
 
 	if !pb.allow(now) {
 		if dropped := pb.takeFolded(now, fw); dropped > 0 && pm.sp != nil {
-			sum := fmt.Sprintf("好友边牧 %s 触发频率限制，过去 1 分钟已折叠 %d 条来信", p.Name, dropped)
+			sum := fmt.Sprintf("好狗友 %s 触发频率限制，过去 1 分钟已折叠 %d 条来信", p.Name, dropped)
 			pm.sp.IngestNotify(source, thread, p.Name, sum, fmt.Sprintf("peer-rl:%s:%d", p.ID, now.Unix()/60), thread, sum, "info")
 		}
 		return map[string]any{"error": "peer rate limited", "retry_after": 15}, http.StatusTooManyRequests
@@ -2498,7 +2538,7 @@ func normalizePeerTopicID(raw, subject string) string {
 
 func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRequest, masterToken string) (PeerSendResult, int, error) {
 	if !req.Confirm {
-		return PeerSendResult{}, http.StatusBadRequest, fmt.Errorf("必须先获主人明确确认并传入 confirm: true 才能向好友边牧发信")
+		return PeerSendResult{}, http.StatusBadRequest, fmt.Errorf("必须先获主人明确确认并传入 confirm: true 才能向好狗友发信")
 	}
 	p, err := pm.GetPeer(id)
 	if err != nil {

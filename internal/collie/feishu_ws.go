@@ -3131,8 +3131,12 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 	var entryCopy Entry
 	if entry != nil {
 		entryCopy = *entry
+		if entry.Pick != nil {
+			p := *entry.Pick
+			entryCopy.Pick = &p
+		}
 	}
-	alreadyDismissed := f.sp.st.Dismissed[entryID]
+	alreadyDismissed := f.sp.st.Dismissed[entryID] || (entry != nil && entry.Pick != nil)
 	f.sp.mu.Unlock()
 	if entry == nil {
 		return &larkcallback.CardActionTriggerResponse{
@@ -3160,21 +3164,27 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 		}
 	}
 	if alreadyResolved {
-		card := buildFeishuEntryCard(&entryCopy, f.jumpLink(), "已处理")
+		resolvedSummary := "已处理"
+		if entryCopy.Pick != nil && entryCopy.Pick.State == "picked" && entryCopy.Pick.Text != "" {
+			resolvedSummary = "已选择：" + entryCopy.Pick.Text
+		}
+		card := buildFeishuEntryCard(&entryCopy, f.jumpLink(), resolvedSummary)
 		return &larkcallback.CardActionTriggerResponse{
 			Toast: &larkcallback.Toast{Type: "info", Content: "这条消息已经处理过了"},
 			Card:  &larkcallback.Card{Type: "raw", Data: card},
 		}, nil
 	}
 
+	var route feishuRoute
 	if openChatID != "" {
-		f.recordInboundRoute(feishuRoute{
+		route = feishuRoute{
 			at:        time.Now(),
 			chatID:    openChatID,
 			chatType:  f.knownChatType(openChatID, cfg),
 			messageID: openMsgID,
 			openID:    opOpenID,
-		})
+		}
+		f.recordInboundRoute(route)
 	}
 
 	switch action {
@@ -3191,6 +3201,9 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 		if event.EventV2Base != nil && event.EventV2Base.Header != nil && event.EventV2Base.Header.EventID != "" {
 			dedupID = "card:" + entryID
 		}
+		if route.chatID != "" {
+			f.bindEntryOrigin(entryID, route)
+		}
 		if sink != nil {
 			_ = sink.EmitHuman(ctx, HumanEvent{
 				Source:    feishuKind,
@@ -3199,8 +3212,10 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 				From:      "feishu",
 				Text:      choice,
 				ReEntryID: entryID,
+				Pick:      true,
 				ChatID:    openChatID,
 				MessageID: openMsgID,
+				ChatType:  route.chatType,
 			})
 		}
 		if entryCopy.Thread == "" || entryCopy.Thread == mainThread {

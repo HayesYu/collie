@@ -4,6 +4,27 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.20 (2026-11-29)
+
+### Highlights
+
+- **Silent In-Place Feishu Decision-Card Option Picks (`internal/collie/{feishu_ws.go,integration.go,super.go,feishu_ws_test.go}`)**:
+  - Aligned Feishu card `pick_opt` clicks with Web UI in-place selection by stamping `DecisionPick` directly on the target decision entry without appending a standalone user bubble in the main thread, while persisting to SQLite, advancing the read cursor, and notifying SSE subscribers.
+  - Bound originating Feishu chat/message context before emitting the trigger so follow-up replies route back reliably across both direct messages and group chats, and treated already-picked cards idempotently while preserving the chosen option summary.
+- **Zero-CLS Frame-0 Worker Drawer Bottom Live Strip (`web/{app.css,app.js}`, `internal/collie/mobile_worker_drawer_jank_test.go`, `docs/demo/`)**:
+  - Reserved the fixed `35px` `.wd-live.is-working` bottom strip on Frame 0 before mounting or pinning `#wd-thread` (using cached live status or default working text with zero forced reflows during mobile/tablet offscreen `.is-sheet-prep`), preserved the live cache across manual closes while the worker stays running, and skipped redundant layout reads when already mounted so live SSE ticks patch in place with `0px` upward jump across desktop, tablet, and mobile.
+  - Kept `#wd-live` collapsed (`0px`) for idle, waiting, and ended workers and matched `.wd-peek-note` line-height to `.wd-interject-btn` (`26px` desktop / `32px` mobile / `36px` coarse pointer) so `#wd-peek-foot` height remains invariant across worker states.
+- **Immediate Feishu Alerts for Incoming Pal Requests & Unified Copy (`internal/collie/{peer.go,super.go,peer_test.go,i18n_test.go}`, `web/i18n.js`, `docs/demo/`)**:
+  - Added immediate Feishu interactive alert delivery for new incoming Pal requests (orange needs-action card with `<at>` push mention and direct link back to Collie) without waiting on the 20s batch timer or being suppressed by recent Web UI activity, while avoiding duplicate sends and keeping existing webhook channels intact.
+  - Updated pushed Feishu Pal request cards in place to a grey resolved state (without `<at>`) once the owner approves, rejects, or revokes the request on Web UI, and unified Chinese/English Pal event and error copy (`好狗友` / `Pals`).
+
+### Client / API Changes
+
+- None (Feishu decision-card silent selection, immediate Pal request alert mirroring and in-place resolution, worker drawer Frame-0 layout stability, and copy alignment with synced static demo only; no HTTP API, SSE event, JSON schema, or agent `kind` changes).
+- **Breaking changes**: None.
+
+---
+
 ## v0.3.19 (2026-11-28)
 
 ### Highlights

@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -395,5 +396,145 @@ func TestBridgeTranscriptPiAndOmp(t *testing.T) {
 		if len(msgs) != 3 || msgs[0].Text != "hello "+kind || msgs[1].Name != "read" || msgs[1].Output != "ok" || msgs[2].Text != "hi there" {
 			t.Fatalf("%s transcript msgs = %+v", kind, msgs)
 		}
+	}
+}
+
+func TestUnwrapPastedContent(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain text unchanged", "fix the tests", "fix the tests"},
+		{"other harness xml untouched", "<system-reminder>\nCodebase instructions\n</system-reminder>", "<system-reminder>\nCodebase instructions\n</system-reminder>"},
+		{"command tag untouched", "<command-name>/clear</command-name>", "<command-name>/clear</command-name>"},
+		{
+			"real brief shape with id on both tags and outer whitespace",
+			"\n\n<pasted_content id=\"25c2\">\n按 SKILL.md 阶段一修复硬伤（#t16416）。\n</pasted_content id=\"25c2\">\n",
+			"按 SKILL.md 阶段一修复硬伤（#t16416）。",
+		},
+		{
+			"queued follow shape without outer whitespace",
+			"<pasted_content id=\"25c2\">\n[collie] Follow-up for this task\n\n#t16491 · 15:54\n去掉角标点。\n</pasted_content id=\"25c2\">",
+			"[collie] Follow-up for this task\n\n#t16491 · 15:54\n去掉角标点。",
+		},
+		{"idless tags", "<pasted_content>\nhello\n</pasted_content>", "hello"},
+		{
+			"multiple envelopes concatenated",
+			"<pasted_content id=\"1\">\nA\n</pasted_content><pasted_content id=\"2\">\nB\n</pasted_content>",
+			"A\n\nB",
+		},
+		{"text around envelopes preserved", "before <pasted_content id=\"1\">mid</pasted_content> after", "before mid after"},
+		{"unclosed envelope left intact", "<pasted_content id=\"1\">oops", "<pasted_content id=\"1\">oops"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := unwrapPastedContent(tc.in); got != tc.want {
+				t.Errorf("unwrapPastedContent() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClaudePastedContentMessages reproduces the #t16525 regression from the
+// real fix-opt-click-jitter transcript: Collie's herdr delivers the first task
+// brief and later `collie send` follow-ups through bracketed paste, which
+// Claude Code logs wrapped in <pasted_content>. noise() used to swallow the
+// whole wrapped string because it starts with "<", so the worker drawer showed
+// neither the brief nor any follow-up.
+func TestClaudePastedContentMessages(t *testing.T) {
+	t.Parallel()
+
+	briefBody := "按 ~/.gemini/config/skills/collie-release-upgrade/SKILL.md 的阶段一修复硬伤（#t16525）。\n\n" +
+		"Local collaboration notes for worker \"fix-claude-pasted-msg\" (thread chat:main):\n" +
+		"- When the task is done, report the outcome with collie report.\n" +
+		"- Follow-up messages for this thread arrive as plain messages starting with `[collie]`."
+	followBody := "[collie] Follow-up for this task\n\n#t16491 · 15:54\n顺手去掉角标点，只保留圆环自身变色。"
+	blockBody := "用户手动多行粘贴的内容\n第二行"
+
+	wrapUser := func(id, body string) string {
+		return "\n\n<pasted_content id=\"" + id + "\">\n" + body + "\n</pasted_content id=\"" + id + "\">\n"
+	}
+	wrapQueued := func(id, body string) string {
+		return "<pasted_content id=\"" + id + "\">\n" + body + "\n</pasted_content id=\"" + id + "\">"
+	}
+
+	records := []any{
+		// Harness XML that must still be filtered by noise().
+		map[string]any{"type": "user", "message": map[string]any{"content": "<command-name>/clear</command-name>"}},
+		map[string]any{"type": "user", "message": map[string]any{"content": "<system-reminder>\nCodebase and user instructions\n</system-reminder>"}},
+		// First Collie task brief: user message with a plain string content.
+		map[string]any{"type": "user", "message": map[string]any{"content": wrapUser("9035", briefBody)}},
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "m1", "content": []any{
+			map[string]any{"type": "text", "text": "收到任务，开始修复。"},
+		}}},
+		// Mid-turn collie send follow-up: queued_command attachment, string prompt.
+		map[string]any{"type": "attachment", "attachment": map[string]any{
+			"type":   "queued_command",
+			"origin": map[string]any{"kind": "human"},
+			"prompt": wrapQueued("25c2", followBody),
+		}},
+		// Manually pasted multi-line text as content blocks.
+		map[string]any{"type": "user", "message": map[string]any{"content": []any{
+			map[string]any{"type": "text", "text": wrapQueued("7", blockBody)},
+		}}},
+		// Same queued follow-up shape but with block-form prompt.
+		map[string]any{"type": "attachment", "attachment": map[string]any{
+			"type":   "queued_command",
+			"origin": map[string]any{"kind": "human"},
+			"prompt": []any{map[string]any{"type": "text", "text": wrapQueued("8", "block 形式的追发")}},
+		}},
+	}
+
+	lines := make([]string, 0, len(records))
+	for _, r := range records {
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, string(b))
+	}
+	msgs := parse(t, "claude", strings.Join(lines, "\n")+"\n")
+
+	var users []*Message
+	for _, m := range msgs {
+		if m.Kind == "user" {
+			users = append(users, m)
+		}
+	}
+	if len(users) != 4 {
+		t.Fatalf("user messages = %d (%+v), want 4: brief, string follow-up, block paste, block queued follow-up", len(users), users)
+	}
+
+	want := []string{
+		strings.TrimSpace(briefBody),
+		strings.TrimSpace(followBody),
+		blockBody,
+		"block 形式的追发",
+	}
+	for i, w := range want {
+		if users[i].Text != w {
+			t.Errorf("user[%d].Text = %q, want %q", i, users[i].Text, w)
+		}
+		if strings.Contains(users[i].Text, "<pasted_content") || strings.HasPrefix(strings.TrimSpace(users[i].Text), "<") {
+			t.Errorf("user[%d].Text still carries harness wrapper/tag: %q", i, users[i].Text)
+		}
+	}
+
+	// The brief keeps its Collie collaboration footer for the frontend envelope
+	// parser to fold into the "任务指令" card; only the paste tags are stripped.
+	if !strings.Contains(users[0].Text, "#t16525") || !strings.Contains(users[0].Text, `Local collaboration notes for worker "fix-claude-pasted-msg"`) {
+		t.Errorf("brief body lost its task/footer content: %q", users[0].Text)
+	}
+	if !strings.HasPrefix(users[1].Text, "[collie] Follow-up for this task") || !strings.Contains(users[1].Text, "#t16491 · 15:54") {
+		t.Errorf("follow-up body not restored correctly: %q", users[1].Text)
+	}
+
+	// The assistant turn between brief and follow-up must survive in order.
+	if len(msgs) != 5 || msgs[1].Kind != "assistant" || msgs[1].Text != "收到任务，开始修复。" {
+		t.Fatalf("full message order = %+v, want user(brief), assistant, user(follow), user(block), user(block-queued)", msgs)
 	}
 }

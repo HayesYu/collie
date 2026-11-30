@@ -768,7 +768,7 @@ func TestPeerCLIAndRouterDoc(t *testing.T) {
 		"Collie's Pals (好狗友)",
 		"Automation → Integrations → Collie's Pals",
 		"`notify`", "`advise`", "`propose`",
-		"peer ls", "peer config", "peer enable|disable", "peer invite", "peer ping",
+		"peer ls", "peer config", "peer enable|disable", "peer invite", "peer ping", "peer rename",
 		"peer pair", "peer approve", "peer reject|revoke", "peer send", "--confirm",
 		"[好友边牧来信", "[狗友来信", "assist", "fyi", "notes/index.md", "tasks/<slug>.md",
 		"pair [--computer]", "update --check", "memory export|import", "`hook`", "--help",
@@ -1409,8 +1409,14 @@ func TestPeerIncomingRequestNotificationAndCopy(t *testing.T) {
 		if reqEntry.Role != "event" || reqEntry.Thread != mainThread || reqEntry.Tone != "blocked" {
 			t.Fatalf("unexpected peer-req entry metadata: %+v", reqEntry)
 		}
-		if !strings.Contains(reqEntry.Text, "Bob的边牧（") || !strings.Contains(reqEntry.Text, "）发来好狗友申请，点此审批") {
-			t.Fatalf("peer-req text must use 好狗友申请 copy, got %q", reqEntry.Text)
+		// v0.3.24: the peer-request event copy carries only the nickname — the
+		// remote peer's advertised address must no longer be embedded (it used
+		// to render as `Bob的边牧（http://…）发来…` and leaked into the Feishu card).
+		if reqEntry.Text != "Bob的边牧发来好狗友申请，点此审批" {
+			t.Fatalf("peer-req text must use address-free 好狗友申请 copy, got %q", reqEntry.Text)
+		}
+		if strings.ContainsAny(reqEntry.Text, "（）()") || strings.Contains(reqEntry.Text, "http") || strings.Contains(reqEntry.Text, "://") {
+			t.Fatalf("peer-req text must not embed the remote peer address/wrapper: %q", reqEntry.Text)
 		}
 		if strings.Contains(reqEntry.Text, "好友边牧") {
 			t.Fatalf("peer-req text must not contain legacy 好友边牧 wording: %q", reqEntry.Text)
@@ -1435,6 +1441,15 @@ func TestPeerIncomingRequestNotificationAndCopy(t *testing.T) {
 		}
 		if strings.Contains(cardRaw, "好友边牧") {
 			t.Fatalf("Feishu peer-req card must not contain legacy 好友边牧 wording:\n%s", cardRaw)
+		}
+		// The approval card body must carry the address-free copy and never the
+		// old `name（addr）发来…` wrapper (the remote address is stripped at the
+		// source and again by sanitizeFeishuCardText).
+		if !strings.Contains(cardRaw, "Bob的边牧发来好狗友申请，点此审批") {
+			t.Fatalf("Feishu peer-req card must contain the address-free copy:\n%s", cardRaw)
+		}
+		if strings.Contains(cardRaw, "）发来好狗友申请") || strings.Contains(cardRaw, "Bob的边牧（") {
+			t.Fatalf("Feishu peer-req card must not embed the remote address wrapper:\n%s", cardRaw)
 		}
 
 		// Wait until outbound message mapping is persisted in SQLite so SyncResolved can patch it later.

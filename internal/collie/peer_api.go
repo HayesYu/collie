@@ -245,6 +245,7 @@ func (s *Server) superPeersList(w http.ResponseWriter, r *http.Request) {
 	writeJSONETag(w, r, map[string]any{
 		"hub_id":        hubID,
 		"hub_name":      hubName,
+		"hub_bio":       s.sup.peers.HubBio(),
 		"enabled":       enabled,
 		"default_mode":  s.sup.peers.DefaultMode(),
 		"addrs":         s.peerAddrs(r),
@@ -263,6 +264,7 @@ func (s *Server) superPeersSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled     *bool   `json:"enabled"`
 		HubName     *string `json:"hub_name"`
+		Bio         *string `json:"bio"`
 		DefaultMode *string `json:"default_mode"`
 		Mode        *string `json:"mode"`
 	}
@@ -287,7 +289,13 @@ func (s *Server) superPeersSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	name, enabled, mode, err := s.sup.peers.UpdateSettingsFull(body.Enabled, body.HubName, modePtr)
+	if body.Bio != nil {
+		if err := validatePeerBioLength(*body.Bio); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	name, bio, enabled, mode, err := s.sup.peers.UpdateSettingsFull(body.Enabled, body.HubName, modePtr, body.Bio)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -297,6 +305,7 @@ func (s *Server) superPeersSettings(w http.ResponseWriter, r *http.Request) {
 		"ok":           true,
 		"hub_id":       hubID,
 		"hub_name":     name,
+		"hub_bio":      bio,
 		"enabled":      enabled,
 		"default_mode": mode,
 		"summary":      s.sup.peers.Summary(),
@@ -360,8 +369,9 @@ func (s *Server) superPeersApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name string `json:"name"`
-		Mode string `json:"mode"`
+		Name string  `json:"name"`
+		Mode string  `json:"mode"`
+		Note *string `json:"note"`
 	}
 	raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 	if len(strings.TrimSpace(string(raw))) > 0 {
@@ -372,7 +382,7 @@ func (s *Server) superPeersApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	view, code, err := s.sup.peers.ApprovePeer(ctx, r.PathValue("id"), body.Name, body.Mode, s.peerAddrs(r))
+	view, code, err := s.sup.peers.ApprovePeer(ctx, r.PathValue("id"), body.Name, body.Mode, body.Note, s.peerAddrs(r))
 	if err != nil {
 		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
@@ -413,11 +423,12 @@ func (s *Server) superPeersUpdate(w http.ResponseWriter, r *http.Request) {
 		Name   *string `json:"name"`
 		Mode   *string `json:"mode"`
 		Status *string `json:"status"`
+		Note   *string `json:"note"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	view, blocked, code, err := s.sup.peers.UpdatePeer(r.Context(), r.PathValue("id"), body.Name, body.Mode, body.Status)
+	view, blocked, code, err := s.sup.peers.UpdatePeer(r.Context(), r.PathValue("id"), body.Name, body.Mode, body.Status, body.Note)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return

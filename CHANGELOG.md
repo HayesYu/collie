@@ -4,6 +4,57 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.24 (2026-11-30)
+
+### Highlights
+
+- **Style A Frameless Empty-Chat Onboarding & Inline Boot Watchdog (`web/{index.html,app.js,app.css,i18n.js}`, `internal/collie/{onboarding.go,superapi.go,super.go,server.go,onboarding_test.go,onboarding_contract_test.go}`, `docs/demo/`)**:
+  - Replaced empty/not-ready chat states with a centered, frameless four-phase onboarding flow (`ready`, `pick`, `none`, `fail`) scoped strictly to history-free conversations: ready state surfaces the Border Collie mark, clickable engine status (opening the real header popover), and three one-click starter prompts; `pick` offers detected engines and model chips to launch Collie directly; `none` provides a supported-CLI checklist (`Claude Code`, `Codex`, `Antigravity`, `Cursor`) with copy-install commands and full rescan; `fail` shows a localized reason keyed by a stable 7-code classifier, collapsible technical diagnostics, one-click alternate engine switch, and retry launch.
+  - Added a zero-dependency inline boot watchdog (~3.5s) in `web/index.html` that displays a light/dark, bilingual reload alert if the app bundle fails to initialize, cancelled immediately once `web/app.js` boots.
+- **Plan B Immersive Header, Scalable Engine Dropdown & Co-Located Thinking Ring (`web/{index.html,app.js,app.css,i18n.js}`, `internal/collie/{engine_switch.go,handover.go,superapi.go,engine_switch_test.go,engine_switch_contract_test.go,handover_api_test.go,mobile_header_polish_test.go}`, `docs/demo/`)**:
+  - Streamlined the top bar into a status-only bar (Collie wordmark, living dot, human-readable status, and an amber micro-nudge only when context usage reaches `≥75%`), moving engine/model selection, exact context token meter, and manual memory handover into a Top-Layer native Popover (`popover="auto"`) with CSS Anchor Positioning + mobile/WebKit JS clamp fallback and a scrollable model list keeping the context meter pinned.
+  - Added a lightweight vertical engine dropdown directly beneath the Collie wordmark inside the header popover (scales cleanly from 2 to 10+ installed engines; static text when `≤1` engine) with a preview-before-confirm handover guard, full keyboard navigation, and an exactly co-located header/popover thinking ring (static under `prefers-reduced-motion`).
+- **Sidebar Collapsed-Boot TDZ White-Screen Fix (`web/app.js`, `internal/collie/tdz_boot_regression_test.go`, `docs/demo/`)**:
+  - Hoisted `NOTES_WIDE_MIN`, `isWideNotesViewport`, and `currentColW` ahead of the synchronous `collie.sideCollapsed=true` boot restoration path, eliminating the startup `ReferenceError: Cannot access 'currentColW' before initialization` white screen in persisted collapsed-sidebar sessions (locked by a multi-width Node VM regression matrix).
+- **Collie's Pals Upgrades: Pending Inline Rename, Readable Default Hub Name, Card Bio & Per-Peer Notes, Light Banner & Popover Exit Fix (`web/{app.js,app.css,i18n.js}`, `internal/collie/{peer.go,peer_api.go,peer_default_name.go,db.go,cli.go,feishu_card_sanitize.go,peer_rename_test.go,default_hub_name_test.go,feishu_card_sanitize_test.go,v0324_peer_rename_polish_test.go,v0325_peer_bio_note_test.go,v0325_web_peer_bio_note_test.go}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Added borderless inline rename and note editing on both pending approval cards and added pal rows (with synchronous cross-cell editor flush and IME/Safari guards so clicking Approve or switching cells never loses edits), plus an optional one-line card `bio` (≤80 runes, carried in the invite/pair handshake to seed the remote peer's initial note) and local per-peer `note` (≤120 runes), backed by new `collie peer rename` / `collie peer note` / `collie peer config --bio` / `collie peer approve --note` CLI commands.
+  - Replaced cold hostnames with a human-readable first-time default Hub nickname (`git user.name` → OS real name → cleaned login name → trimmed hostname, filtering generic placeholder names), softened `.peer-req-bar` into a restrained neutral strip, omitted bare peer addresses from pal-request alerts while sanitizing bare IPv6 endpoints on Feishu cards, and added a synchronous close-pin guard (`pinPopoverForClose` / `guardPopoverClosePin`) so anchored popovers fade out in place instead of jumping to `(0, 0)`.
+- **Notification Channel Deduplication (`web/{app.js,i18n.js}`, `internal/collie/notify_dedup_test.go`, `docs/demo/`)**:
+  - Removed duplicate `notify_lark` and `notify_webhook` controls from Settings while passing persisted channel fields through Settings autosave so saves never wipe configured channels; consolidated both channels under Automation → Integrations (advanced) with a direct jump link from Settings and a Feishu-bot fallback hint when Feishu is connected.
+- **Decision Receipt Single-Play Animation, Balanced 240px Option Capsules & Cleaner Quota Triggers (`web/{index.html,app.js,app.css,quota.js,quota.css}`, `internal/collie/{opt_click_jitter_test.go,quota_test.go}`, `docs/demo/`)**:
+  - Eliminated double receipt entrance/checkmark animation on option clicks via a bounded `receiptAnimSeen` tracker and in-place `patchReplyReceiptInPlace` reconciliation (preserving node identity and `<details open>` without out-of-band class mutations).
+  - Capped `.reply-opt` capsules at `max-inline-size: min(100%, 240px)` with `text-wrap: balance`, and removed redundant `#nav-quota-dot` / `#rail-quota-dot` corner dots already encoded by the quota ring.
+- **Root-Relative Image Extraction Filter, Claude `<pasted_content>` Unwrap & Probe-First `/join` Invite Page (`web/app.js`, `internal/collie/{chat.go,chat_test.go,inline_image_gallery_test.go,join_page_test.go,v033_join_card_test.go}`, `docs/join/index.html`, `docs/demo/`)**:
+  - Excluded single-segment root-relative web routes (e.g., `/icon.svg`, `/logo.png`) from automatic local-image gallery extraction (`isLocalDiskPathToken`) so code mentions no longer render broken image tiles while multi-segment and `~/` local paths keep working.
+  - Unwrapped `<pasted_content ...>...</pasted_content>` envelopes before `noise()` filtering in `chat.go` so Claude Code worker drawers display Collie task briefs and follow-up sends reliably.
+  - Upgraded the static `/join` invite page to run concurrent 700ms loopback probes (`127.0.0.1:17788` / `127.0.0.1:7788`) before launching locally and show a bilingual, theme-adaptive in-place guide (install command, custom/remote address, direct fallback) on miss instead of hitting browser connection-refused dead links.
+
+### Client / API Changes
+
+- **`GET /api/super/onboarding` (new, auth required, additive)**:
+  - Returns fast PATH-only Style A onboarding state: `{clis: [{id, name, bin, kind?, router, recommended, install_cmd, installed, path?, version?}], engines: [{kind, label, bin, installed}], current, model?, error?, scanned_at}`.
+- **`POST /api/super/onboarding/detect` (new, auth required, additive)**:
+  - Runs a serialized full rescan (login-shell binary resolution + bounded `--version` probes) and returns the same onboarding payload shape as `GET /api/super/onboarding`.
+- **`GET /api/super` (`router` / `routerView`, additive, backward compatible)**:
+  - Adds optional `error` (`routerView.Error *RouterErrorView`, omitted when healthy): `{code, kind?, detail?, at?, retries?}` with stable `code` values `not_installed | auth | rate | quota | network | launch_failed | unknown`, cleared on healthy launch/reply, restart, confirmed engine switch, or settings engine/model update.
+  - Adds optional integer fields `context_used` and `context_window` (`omitempty`) carrying exact transcript token usage.
+- **`GET /api/super/engines` (new, auth required, additive)**:
+  - Returns `{"engines": [{"kind", "label", "bin?", "installed"}], "current"}` listing installed router-capable engines in fixed order (`claude`, `codex`, `antigravity`).
+- **`POST /api/super/router/engine` (new, auth required, additive)**:
+  - Accepts `{"kind", "model", "effort", "confirm"}`. Same-engine updates return HTTP `200` (`{"ok": true, "settings": ..., "kind", "current", "switched": false, "mode": "model"}`); cross-engine switches return HTTP `202` (`"mode": "restart"` or `"mode": "handover"` with `"pct"`). Structured error codes: `400 invalid_engine | engine_not_installed`, `409 confirm_required | handover_in_progress | router_busy`, `503 hub_updating | router_down`.
+- **`POST /api/super/handover` (new, auth required, additive)**:
+  - Triggers an immediate manual memory handover: HTTP `202 {"ok": true, "pct": <int>}`, or structured errors `409 handover_in_progress | router_busy`, `503 hub_updating | router_down`, `502 handover_failed`.
+- **Collie's Pals API, DB Schema & CLI (additive, with stricter rename validation)**:
+  - Automatic idempotent SQLite migration adds `peers.note TEXT NOT NULL DEFAULT ''`; `GET /api/super/peers` adds `hub_bio` and per-peer `note`; `POST /api/super/peers/settings` adds optional `bio` (`*string`, ≤80 runes; absent preserves, `""` clears) and returns `hub_bio`.
+  - `PATCH /api/super/peers/{id}` tightens `name` validation (blank or >40-rune names now return HTTP `400` instead of silent no-op/truncation) and adds optional `note` (`*string`, ≤120 runes); `POST /api/super/peers/{id}/approve` adds optional `note` (`*string`, ≤120 runes) alongside `name`.
+  - Invite/pair handshake adds optional `hub_bio` (compact v2 key `b`) to seed initial peer notes compatibly; peer-request notifications and Feishu approval cards omit remote peer addresses and sanitize bare IPv6 endpoints.
+  - CLI adds `collie peer rename <peer_id> <new_name>`, `collie peer note <peer_id> "<note>"`, `collie peer config --bio "<text>"`, and `collie peer approve --note "<text>"`; `collie peer ls` appends non-empty notes.
+- **Web boot watchdog (web-only, additive)**:
+  - Inline ~3.5s watchdog in `web/index.html` exposes `window.__collieBootWatchdog.cancel()` and renders `#boot-watchdog` / `#boot-watchdog-reload` if the main bundle fails to boot.
+- **Breaking changes**: None (no breaking SSE event, storage, or agent `kind` changes; note stricter HTTP `400` validation for blank or >40-rune `name` on `PATCH /api/super/peers/{id}`).
+
+---
+
 ## v0.3.23 (2026-11-30)
 
 ### Highlights

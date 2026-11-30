@@ -2658,7 +2658,16 @@ func TestFeishuMergeForwardResourceFallbackFilesAndSenderMapping(t *testing.T) {
 			t.Fatalf("merge_forward fallback output missing %q:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "ou_un") || strings.Contains(got, "115") || strings.Contains(got, "491") {
+	// The open_id leak guard covers the rendered transcript only. The
+	// attachment footer lists absolute t.TempDir() paths, and MkdirTemp's
+	// random numeric suffix can coincidentally contain fixture digits such as
+	// "115" (e.g. ...Mapping2115876451/001/...), which must not trip the
+	// sender-id guard.
+	transcript := got
+	if footer := "\n\n附件：\n"; strings.Contains(got, footer) {
+		transcript = strings.SplitN(got, footer, 2)[0]
+	}
+	if strings.Contains(transcript, "ou_un") || strings.Contains(transcript, "115") || strings.Contains(transcript, "491") {
 		t.Fatalf("merge_forward leaked raw/masked open_id instead of readable labels:\n%s", got)
 	}
 

@@ -278,6 +278,27 @@ func noise(s string) bool {
 		strings.HasPrefix(s, "Caveat: ")
 }
 
+// pastedContentRe matches the <pasted_content> envelope Claude Code writes
+// around text delivered through bracketed paste into its PTY — the mechanism
+// Collie's herdr uses for worker task briefs and later `collie send`
+// follow-ups. The closing tag repeats the id attribute in real transcripts
+// (e.g. </pasted_content id="25c2">), so the tag tail is matched loosely.
+var pastedContentRe = regexp.MustCompile(`(?s)<pasted_content\b[^>]*>(.*?)</pasted_content\b[^>]*>`)
+
+// unwrapPastedContent strips Claude Code's <pasted_content> wrapper and
+// returns the pasted body. Every envelope in s is unwrapped (multiple pastes
+// concatenate), while text outside the envelopes is preserved; strings without
+// the marker are returned unchanged. Other harness XML such as
+// <system-reminder> or <command-name> is never touched, so noise() still
+// filters those. An unclosed/malformed envelope is left intact (the safe
+// pre-fix behavior: noise() drops it).
+func unwrapPastedContent(s string) string {
+	if !strings.Contains(s, "<pasted_content") {
+		return s
+	}
+	return strings.TrimSpace(pastedContentRe.ReplaceAllString(s, "$1"))
+}
+
 var (
 	subagentIDRe = regexp.MustCompile(`"(?:conversationId|agentId|conversation_id|agent_id)"\s*:\s*"([^"]+)"`)
 	uuidPrefixRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -859,7 +880,10 @@ func (t *transcript) claudeLine(line []byte) bool {
 		if a.Origin != nil {
 			kind = a.Origin.Kind
 		}
-		text := promptText(a.Prompt)
+		// Bracketed-paste delivery (Collie briefs and collie send follow-ups)
+		// is logged wrapped in <pasted_content>; unwrap before collieBody/noise
+		// or noise() drops the whole message as an XML tag.
+		text := unwrapPastedContent(promptText(a.Prompt))
 		if body, ok := collieBody(text); ok {
 			text, kind = body, "human"
 		}
@@ -890,6 +914,7 @@ func (t *transcript) claudeLine(line []byte) bool {
 	case "user":
 		var s string
 		if json.Unmarshal(e.Message.Content, &s) == nil {
+			s = unwrapPastedContent(s)
 			if body, ok := collieBody(s); ok {
 				s = body // a message Collie delivered through the peer inbox
 			}
@@ -919,8 +944,9 @@ func (t *transcript) claudeLine(line []byte) bool {
 					changed = true
 				}
 			case "text":
-				if !noise(b.Text) {
-					text = append(text, b.Text)
+				bt := unwrapPastedContent(b.Text)
+				if !noise(bt) {
+					text = append(text, bt)
 				}
 			case "image":
 				text = append(text, imageToken(b.Source))
@@ -1893,8 +1919,8 @@ func promptText(raw json.RawMessage) string {
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
-			if !noise(b.Text) {
-				out = append(out, b.Text)
+			if bt := unwrapPastedContent(b.Text); !noise(bt) {
+				out = append(out, bt)
 			}
 		case "image":
 			out = append(out, imageToken(b.Source))

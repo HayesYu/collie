@@ -39,6 +39,12 @@ assert.ok(cssSrc.includes(".lb-nav:disabled { opacity: .28; cursor: default; }")
 assert.ok(!appSrc.includes("((idx % lbItems.length) + lbItems.length) % lbItems.length"), "showLbSlide must not wrap around via modulo");
 assert.ok(i18nSrc.includes('"file.galMoreAria": "查看大图') && i18nSrc.includes('"file.galMoreAria": "View image'), "zh/en i18n must both define file.galMoreAria");
 
+// #t16517/#t16518: single-segment root-relative web routes (/icon.svg,
+// /logo.png, /app.js) must be filtered out of automatic local-image extraction.
+assert.ok(appSrc.includes("function isLocalDiskPathToken(p)"), "isLocalDiskPathToken segment-depth guard must exist");
+assert.ok(appSrc.includes(".filter(isLocalDiskPathToken)"), "extractImagePaths must apply the isLocalDiskPathToken filter");
+assert.ok(!appSrc.includes('return [...new Set([...clean.matchAll(IMG_PATH)].map((m) => m[1]))].slice(0, 24);'), "extractImagePaths must no longer return IMG_PATH matches unfiltered");
+
 // 2. Minimal DOM harness supporting querySelector, closest, classList, dataset, events, dialog & fetch
 let bootFinished = false;
 const docListeners = new Map();
@@ -932,6 +938,37 @@ async function main() {
     "#wd-thread collects its own 3-image stream independently from #super-thread and #td-list"
   );
   assert.equal(wdStream.index, 1, "clicking 2nd image in #wd-thread lands on 2 / 3");
+
+  // ─── Case 12 (#t16517/#t16518): single-segment root-relative web routes
+  // (/icon.svg, /logo.png, /app.js) are prose/code references, NOT local disk
+  // files: no auto md-gallery tile, no thumb data-img, and the backticked tokens
+  // stay plain inline code. Multi-segment absolute paths and ~/ paths still
+  // extract as local images. ───
+  // NOTE: this JS lives inside a Go raw string (backtick-delimited), so the
+  // literal backticks that delimit the sample code spans are written as \x60.
+  const rootRelMsg = "邀请页探测走 no-cors + \x60/icon.svg\x60 双通道，资源还有 \x60/logo.png\x60 与 \x60/app.js\x60；" +
+    "本机截图在 \x60/tmp/collie-verify/a.png\x60，家目录图 \x60~/shots/b.jpg\x60。";
+  const rootRelHtml = G.renderCollieBody(rootRelMsg);
+  const rootImgPaths = [...rootRelHtml.matchAll(/data-img="([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(
+    [...rootImgPaths].sort(),
+    ["/tmp/collie-verify/a.png", "~/shots/b.jpg"].sort(),
+    "auto gallery keeps only multi-segment absolute and ~/ local paths; single-segment /icon.svg /logo.png are dropped"
+  );
+  assert.ok(!rootRelHtml.includes('data-img="/icon.svg"'), "/icon.svg must not bind a thumb data-img");
+  assert.ok(!rootRelHtml.includes('data-img="/logo.png"'), "/logo.png must not bind a thumb data-img");
+  assert.ok(rootRelHtml.includes("<code>/icon.svg</code>"), "backticked /icon.svg stays a plain inline code chip");
+  assert.ok(rootRelHtml.includes("<code>/app.js</code>"), "backticked /app.js stays a plain inline code chip");
+  assert.ok(rootRelHtml.includes('data-img="/tmp/collie-verify/a.png"'), "multi-segment absolute /tmp/a.png still auto-extracts as a local image");
+  assert.ok(rootRelHtml.includes('data-img="~/shots/b.jpg"'), "~/shots/b.jpg still auto-extracts as a local image");
+
+  // Exact shape of the reported production message (Chinese report with a
+  // backticked /icon.svg among other code tokens) must render no gallery/broken tile.
+  const reportedShape = "好狗友邀请页零死链改造已推上 GitHub Pages 生效（7583bfa）：先 700ms 并发探活 17788 / 7788（no-cors + \x60/icon.svg\x60 双通道），哪个通直跳哪个。";
+  const reportedHtml = G.renderCollieBody(reportedShape);
+  assert.ok(!reportedHtml.includes("md-gallery"), "reported /icon.svg message must not render an auto gallery");
+  assert.ok(!reportedHtml.includes("broken"), "reported /icon.svg message must not render a broken-image tile");
+  assert.ok(reportedHtml.includes("<code>/icon.svg</code>"), "reported message keeps /icon.svg as inline code");
 }
 
 main().catch((err) => {

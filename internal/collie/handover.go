@@ -2,6 +2,7 @@ package collie
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -9,6 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+)
+
+// Manual handover guard errors, mapped to HTTP status codes by the API layer.
+var (
+	ErrHandoverRouterDown  = errors.New("collie router is not running")
+	ErrHandoverInProgress  = errors.New("a handover is already in progress")
+	ErrHandoverRouterBusy  = errors.New("collie is still answering; wait for the turn to finish")
+	ErrHandoverHubUpdating = errors.New("hub is updating")
 )
 
 // Collie's own session grows with every event it handles. Before it fills up,
@@ -97,20 +106,7 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		kind = "agy"
 	}
 	sess := a.Session
-	var u ctxUsage
-	if sess != "" || kind == "agy" || kind == "codex" {
-		if path, format := sp.s.findTranscript(kind, "id", sess, a.Pane, sp.routerDir()); path != "" {
-			u = contextUsage(path, format, window)
-			if sess == "" {
-				switch kind {
-				case "codex":
-					sess = codexSessionID(path)
-				case "agy":
-					sess = filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
-				}
-			}
-		}
-	}
+	u, sess := sp.routerContextUsage(a, window)
 	sp.mu.Lock()
 	sp.routerUsage = u
 	sp.mu.Unlock()
@@ -134,17 +130,7 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 	if at <= 0 || paused || hubUpdating || !idle || queued || !asked.IsZero() || u.Pct() < at || time.Since(launched) < 5*time.Minute || sess == "" {
 		return
 	}
-	prompt := fmt.Sprintf(`[collie] Handover. Your context window is %d%% full, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
-- instructions.md: every standing instruction or preference the human gave; merge duplicates.
-- tasks/: one file per piece of open work, saying where it stands and the next step. Move finished ones to tasks/done/.
-- notes/: what you learned that will matter later; keep notes/index.md in step.
-Keep the up-front files (instructions, notes/index.md, open tasks) under ~%d KB together.%s
-This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, u.Pct(), upFrontBudget/1024, func() string {
-		if sp.legacyMemory() {
-			return "\n" + migrateNote
-		}
-		return ""
-	}())
+	prompt := sp.handoverPrompt(u)
 	if err := sp.writeRouterFiles(); err != nil {
 		log.Printf("router files: %v", err)
 	}
@@ -156,6 +142,91 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	sp.handover = &handover{at: time.Now(), kind: kind, session: sess, pct: u.Pct()}
 	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
 	sp.mu.Unlock()
+}
+
+// routerContextUsage reads the router transcript usage and backfills the
+// session id for kinds whose live agent does not report one.
+func (sp *Super) routerContextUsage(a liveAgent, window int) (u ctxUsage, sess string) {
+	kind := a.Kind
+	if kind == "antigravity" {
+		kind = "agy"
+	}
+	sess = a.Session
+	if sess != "" || kind == "agy" || kind == "codex" {
+		if path, format := sp.s.findTranscript(kind, "id", sess, a.Pane, sp.routerDir()); path != "" {
+			u = contextUsage(path, format, window)
+			if sess == "" {
+				switch kind {
+				case "codex":
+					sess = codexSessionID(path)
+				case "agy":
+					sess = filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
+				}
+			}
+		}
+	}
+	return u, sess
+}
+
+// handoverPrompt is the memory-flush instruction delivered to the router.
+func (sp *Super) handoverPrompt(u ctxUsage) string {
+	return fmt.Sprintf(`[collie] Handover. Your context window is %d%% full, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
+- instructions.md: every standing instruction or preference the human gave; merge duplicates.
+- tasks/: one file per piece of open work, saying where it stands and the next step. Move finished ones to tasks/done/.
+- notes/: what you learned that will matter later; keep notes/index.md in step.
+Keep the up-front files (instructions, notes/index.md, open tasks) under ~%d KB together.%s
+This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, u.Pct(), upFrontBudget/1024, func() string {
+		if sp.legacyMemory() {
+			return "\n" + migrateNote
+		}
+		return ""
+	}())
+}
+
+// RequestHandover starts a memory handover at the human's explicit request,
+// bypassing the automatic rotate threshold and the launch/queue timing guards.
+// The router must be alive and idle/done; no handover, dream or hub update
+// may already be in flight. It returns the measured context percentage.
+func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
+	live, _ := sp.liveAgents(ctx)
+	a, alive := live[routerName]
+	sp.mu.Lock()
+	switch {
+	case sp.handover != nil:
+		sp.mu.Unlock()
+		return 0, ErrHandoverInProgress
+	case sp.dream != nil:
+		sp.mu.Unlock()
+		return 0, ErrHandoverInProgress
+	case sp.hubUpdating:
+		sp.mu.Unlock()
+		return 0, ErrHandoverHubUpdating
+	}
+	window := sp.s.claudeWindow(sp.routerArgsLocked())
+	sp.mu.Unlock()
+	if !alive {
+		return 0, ErrHandoverRouterDown
+	}
+	if a.Status != "idle" && a.Status != "done" {
+		return 0, ErrHandoverRouterBusy
+	}
+	u, sess := sp.routerContextUsage(a, window)
+	kind := a.Kind
+	if kind == "antigravity" {
+		kind = "agy"
+	}
+	if err := sp.writeRouterFiles(); err != nil {
+		log.Printf("router files: %v", err)
+	}
+	if err := sp.s.herdr.Prompt(ctx, routerName, sp.handoverPrompt(u)); err != nil {
+		log.Printf("manual handover prompt: %v", err)
+		return 0, fmt.Errorf("deliver handover prompt: %w", err)
+	}
+	sp.mu.Lock()
+	sp.handover = &handover{at: time.Now(), kind: kind, session: sess, pct: u.Pct()}
+	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
+	sp.mu.Unlock()
+	return u.Pct(), nil
 }
 
 func (sp *Super) finishHandover(ctx context.Context, h *handover) {

@@ -135,7 +135,6 @@
               <span class="q-ring-box" aria-hidden="true">
                 <progress class="q-ring is-unknown" id="nav-quota-ring" value="0" max="100" tabindex="-1"></progress>
               </span>
-              <span class="sf-badge-dot" id="nav-quota-dot" aria-hidden="true" hidden></span>
             </button>
             <button type="button" class="icon-btn sf-btn" id="nav-peers" data-i18n-title="side.pals" data-i18n-aria="side.pals" title="狗友" aria-label="狗友">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5V10.5L6.8 5.2L10.2 8.8H12.2L16.2 10.6C17 11 17 12.2 16.2 12.8L13.8 14.3C12.4 15.1 11.4 16.5 11.4 18.2V19.5"/><circle cx="10.4" cy="11.2" r="0.85" fill="currentColor" stroke="none"/><path d="M10.5 7.2L12.5 3.8L15.4 7H17.2L20.8 8.7C21.5 9.1 21.5 10.2 20.8 10.7L18.5 12.1"/></svg>
@@ -176,7 +175,6 @@
           <span class="q-ring-box" aria-hidden="true">
             <progress class="q-ring is-unknown" id="rail-quota-ring" value="0" max="100" tabindex="-1"></progress>
           </span>
-          <span class="sr-badge-dot" id="rail-quota-dot" aria-hidden="true" hidden></span>
         </button>
         <a class="sr-btn" id="rail-devices" href="#/devices" data-i18n-title="side.devicesConn" data-i18n-aria="side.devicesConn" title="设备与连接" aria-label="设备与连接">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12.5" rx="2"/><path d="M8 20h8M12 17v3"/></svg>
@@ -200,9 +198,31 @@
       <div class="collie-top">
       <header class="d-head">
         <button type="button" class="icon-btn back" data-i18n-aria="common.back" data-i18n-title="common.back" aria-label="返回" title="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
-        <div class="d-title">
-          <div class="d-name">Collie <span class="kind" id="router-kind"></span></div>
-          <div class="d-meta"><span class="status" id="router-status"></span><span class="muted" id="router-model"></span><span class="muted" id="router-queue"></span><span class="muted ctx" id="router-ctx"></span></div>
+        <div class="d-title chp-title">
+          <button type="button" class="hdr-btn plan-b-btn" id="collie-head-btn"
+                  popovertarget="collie-head-pop" aria-haspopup="dialog" aria-expanded="false"
+                  aria-controls="collie-head-pop" data-i18n-aria="collie.head.popAria"
+                  aria-label="Collie 模型与上下文">
+            <span class="plan-title">Collie</span>
+            <span class="dot sm online" id="collie-head-dot" aria-hidden="true"></span>
+            <span class="plan-b-human" id="collie-head-human">在线</span>
+            <span class="plan-b-nudge" id="collie-head-nudge" hidden>
+              <svg class="c-ring-svg" id="collie-head-ring" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                <circle class="c-ring-track" cx="8" cy="8" r="6"></circle>
+                <circle class="c-ring-fill" id="collie-head-ring-fill" cx="8" cy="8" r="6"
+                        stroke-dasharray="37.7" stroke-dashoffset="8.29"></circle>
+              </svg>
+              <span class="nudge-txt" data-i18n="collie.head.nudge">临近交接</span>
+              <span class="nudge-pct" id="collie-head-nudge-pct">78%</span>
+            </span>
+            <svg class="hdr-chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div class="d-meta chp-legacy" hidden aria-hidden="true">
+            <div class="d-name">Collie <span class="kind" id="router-kind"></span></div>
+            <span class="status" id="router-status"></span><span class="muted" id="router-model"></span><span class="muted" id="router-queue"></span><span class="muted ctx" id="router-ctx"></span>
+          </div>
         </div>
         <div class="d-head-acts">
           <button type="button" class="head-text-btn notes-head-btn" id="open-notes-btn" data-i18n-aria="collie.notes" data-i18n-title="collie.notes" aria-label="小本本" aria-pressed="false" aria-controls="notes-pane" title="小本本">
@@ -1067,8 +1087,116 @@
 </div>
 <div class="visually-hidden" role="status" aria-live="polite" id="quota-live-status"></div>
 
+<div id="collie-head-pop" class="collie-pop chp-pop" popover="auto" role="dialog"
+     data-i18n-aria="collie.head.popAria" aria-label="Collie 模型与上下文"></div>
+
 <div class="toasts" id="toasts" popover="manual" role="region" data-i18n-aria="common.notifRegion" aria-label="通知" aria-live="polite" aria-atomic="false"></div>
 
+<!-- #t16637 ultra-light boot watchdog: if /app.js never executes (hub restart
+     or a network switch mid-load), #app and #login stay hidden and this inline
+     fallback surfaces a bilingual reload prompt instead of a silent white page.
+     app.js cancels the timer on its very first statement. Zero dependencies. -->
+<style>
+  #boot-watchdog{position:fixed;inset:0;z-index:99999;display:none;align-items:center;justify-content:center;padding:24px;
+    background:#ffffff;color:#111111;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+  #boot-watchdog.is-show{display:flex;}
+  #boot-watchdog .bw-card{max-width:360px;width:100%;text-align:center;}
+  #boot-watchdog .bw-mark{width:46px;height:46px;margin:0 auto 14px;border-radius:13px;border:1px solid #e9e9e6;
+    display:grid;place-items:center;color:#111111;background:#ffffff;}
+  #boot-watchdog .bw-mark svg{width:27px;height:27px;}
+  #boot-watchdog h1{margin:0 0 7px;font-size:16px;font-weight:600;letter-spacing:-.01em;line-height:1.4;}
+  #boot-watchdog p{margin:0 0 20px;font-size:13px;line-height:1.65;color:#555555;}
+  #boot-watchdog button{height:38px;padding:0 20px;border-radius:9px;border:1px solid #dcdcd8;
+    background:#111111;color:#ffffff;font-size:13.5px;font-weight:500;cursor:pointer;
+    font-family:inherit;transition:transform .12s ease,opacity .15s ease;}
+  #boot-watchdog button:hover{opacity:.9;}
+  #boot-watchdog button:active{transform:scale(.98);}
+  :root[data-theme="dark"] #boot-watchdog{background:#111113;color:#ededeb;}
+  :root[data-theme="dark"] #boot-watchdog .bw-mark{background:#18181b;border-color:#26262b;color:#ededeb;}
+  :root[data-theme="dark"] #boot-watchdog p{color:#a8a8a3;}
+  :root[data-theme="dark"] #boot-watchdog button{background:#dcdcd9;color:#111113;border-color:#dcdcd9;}
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]) #boot-watchdog{background:#111113;color:#ededeb;}
+    :root:not([data-theme="light"]) #boot-watchdog .bw-mark{background:#18181b;border-color:#26262b;color:#ededeb;}
+    :root:not([data-theme="light"]) #boot-watchdog p{color:#a8a8a3;}
+    :root:not([data-theme="light"]) #boot-watchdog button{background:#dcdcd9;color:#111113;border-color:#dcdcd9;}
+  }
+</style>
+<script>
+(function () {
+  "use strict";
+  var TIMEOUT_MS = 3500;
+  var timer = 0, shown = false;
+
+  function watchdogLang() {
+    var ds = document.documentElement && document.documentElement.dataset;
+    var dl = ds && ds.lang ? String(ds.lang) : "";
+    if (dl === "zh" || dl.indexOf("zh") === 0) return "zh";
+    if (dl === "en" || dl.indexOf("en") === 0) return "en";
+    var n = navigator.language || (navigator.languages && navigator.languages[0]) || "";
+    return /^zh(?:[-_]|$)/i.test(n) ? "zh" : "en";
+  }
+
+  function buildWatchdog() {
+    var zh = watchdogLang() === "zh";
+    var box = document.createElement("div");
+    box.id = "boot-watchdog";
+    box.setAttribute("role", "alert");
+    box.innerHTML =
+      '<div class="bw-card">' +
+        '<div class="bw-mark" aria-hidden="true">' +
+          '<svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+            '<path d="M9.5 31.5c6.5-1.4 12-3.2 17-6.2 2.6-3 5.2-5 8.4-5.9L38.4 10l6.4 10.4c4.6 3.2 7.2 8.4 7.4 14.6.2 3.6 1.4 6 2.8 8.2-1.6 1.4-2.4 3.4-2.4 5.8 0 2.2-.6 4-1.6 5.6"/>' +
+            '<path d="M38.4 10l-3.6 3.2"/>' +
+            '<path d="M9.5 31.5c1.2 2.6 4.6 4 10 4 3.4 0 6.4 1 8.8 3"/>' +
+            '<path d="M28.3 38.5c-.4 2.8.6 4.6 2.6 5.8-.8 2.2-.2 4.2 1.8 5.6-.2 1.8.4 3.2 1.6 4.4"/>' +
+            '<path d="M37 37c2 2.4 2.6 5.2 2 8.4M44 35c2.2 2.6 3 5.6 2.4 9"/>' +
+          '</svg>' +
+        '</div>' +
+        '<h1>' + (zh ? "页面资源加载失败" : "Failed to load Collie") + '</h1>' +
+        '<p>' + (zh
+          ? "Collie 的界面脚本未能加载，通常是 Hub 重启或网络切换瞬间中断。请重新加载页面。"
+          : "Collie’s interface script failed to load, usually because the hub restarted or the network changed. Please reload the page.") + '</p>' +
+        '<button type="button" id="boot-watchdog-reload">' + (zh ? "重新加载" : "Reload") + '</button>' +
+      '</div>';
+    document.body.appendChild(box);
+    var btn = box.querySelector("#boot-watchdog-reload");
+    if (btn) {
+      btn.addEventListener("click", function () {
+        try { location.reload(); } catch (e) { location.href = location.href; }
+      });
+    }
+    return box;
+  }
+
+  function rootVisible(id) {
+    var el = document.getElementById(id);
+    if (!el || el.hasAttribute("hidden")) return false;
+    try {
+      var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (cs && cs.display === "none") return false;
+    } catch (e) {}
+    return true;
+  }
+
+  function fireWatchdog() {
+    timer = 0;
+    if (shown) return;
+    // app.js boots and cancels this timer; reaching here means the bundle never
+    // ran. Re-check the roots in case a later inline path already un-hid them.
+    if (rootVisible("app") || rootVisible("login")) return;
+    shown = true;
+    var box = buildWatchdog();
+    box.classList.add("is-show");
+  }
+
+  window.__collieBootWatchdog = {
+    cancel: function () { if (timer) { clearTimeout(timer); timer = 0; } },
+    fire: fireWatchdog
+  };
+  timer = setTimeout(fireWatchdog, TIMEOUT_MS);
+})();
+</script>
 <script src="i18n.js"></script>
 <script src="cache.js"></script>
 <script src="quota.js"></script>

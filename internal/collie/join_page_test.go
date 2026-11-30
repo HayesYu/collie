@@ -25,14 +25,42 @@ assert.ok(html.includes("http://127.0.0.1:17788"), "must include local Node prox
 assert.ok(html.includes("http://127.0.0.1:7788"), "must include local Hub preset");
 assert.ok(html.includes("http://your-hub:7788"), "must include neutral custom placeholder");
 assert.ok(html.includes("web+collie://"), "must integrate web+collie:// PWA protocol");
-assert.ok(!/fetch\(|XMLHttpRequest|new WebSocket/.test(html), "must NEVER perform outbound network requests");
+// Privacy contract (refined for the probe-first fix): the page may only probe
+// the standard loopback Collie presets via a short no-cors fetch / icon
+// channel. XHR and WebSocket stay forbidden, no fetch may target a hard-coded
+// remote URL, and the failure guide must ship the official installer + exits.
+assert.ok(!/XMLHttpRequest|new WebSocket/.test(html), "join page must never use XMLHttpRequest or WebSocket");
+assert.ok(html.includes('mode: "no-cors"'), "local probe must use no-cors fetch");
+assert.ok(!html.includes('redirect: "manual"'), "probe fetch must not set redirect:manual (Chromium fails no-cors+manual before sending)");
+assert.ok(html.includes("PROBE_TIMEOUT_MS = 700"), "probe timeout must stay within the 500-800ms budget");
+assert.ok(!/fetch\(\s*["']https?:\/\//.test(html), "probe fetch must target computed loopback bases, never hard-coded remote URLs");
+assert.ok(html.includes("curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh"), "guide must include the official one-line installer");
+assert.ok(html.includes('<a class="probe-home-link" href="../"'), "install exit must link to the official site via ../");
+for (const probeId of ["probe-guide", "probe-retry-btn", "probe-custom-btn", "probe-copy-code-btn", "probe-fallback-btn", "copy-install-btn", "install-cmd", "probe-fallback-host"]) {
+  assert.ok(html.includes('id="' + probeId + '"'), "probe guide must contain #" + probeId);
+}
+// At phone width the install row stacks; the code block must reclaim full
+// width instead of keeping the row-layout width:0 flex trick (which rendered
+// the command one character per line at 390px).
+assert.ok(html.includes("@media (max-width: 520px)") && html.includes(".install-cmd { flex: none; width: 100%; }"), "mobile media query must give the install command full width when stacked");
 
 // Extract main inline script (last <script>...</script>)
 const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
 assert.ok(scripts.length >= 2, "expected FOUC theme script + main script");
 const mainSrc = scripts[scripts.length - 1][1];
 
-function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36", maxTouchPoints = 0, clipboardFail = false, execCopyOk = true } = {}) {
+// Map id -> data-i18n key for tags carrying both, so the VM harness's
+// querySelectorAll("[data-i18n]") populates the same cached stub elements
+// that getElementById returns (the harness stubs the DOM rather than parsing).
+const i18nById = new Map();
+for (const tagMatch of html.matchAll(/<[a-zA-Z][^>]*>/g)) {
+  const tag = tagMatch[0];
+  const idMatch = tag.match(/\bid="([^"]+)"/);
+  const keyMatch = tag.match(/\bdata-i18n="([a-z0-9_]+)"/);
+  if (idMatch && keyMatch) i18nById.set(idMatch[1], keyMatch[1]);
+}
+
+function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36", maxTouchPoints = 0, clipboardFail = false, execCopyOk = true, reachable = [] } = {}) {
   const storage = new Map();
   if (savedHub !== null) storage.set("collie-join-hub-url", savedHub);
 
@@ -91,10 +119,39 @@ function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "
   const docListeners = new Map();
   let clipboardText = "";
 
+  // Configurable loopback probe fake. reachable lists host:port strings that
+  // answer the no-cors probe (e.g. "127.0.0.1:17788"); every other host
+  // rejects like ECONNREFUSED. The returned Set is mutable so a test can flip
+  // reachability between the first submit and the Recheck retry.
+  const probeCalls = [];
+  const reachableHosts = new Set((reachable || []).map((r) => String(r).replace(/^https?:\/\//, "").replace(/\/+$/, "")));
+  const fakeFetch = async (url, opts) => {
+    probeCalls.push({ url: String(url), mode: opts && opts.mode, cache: opts && opts.cache, redirect: opts && opts.redirect });
+    let host = "";
+    try { host = new URL(String(url)).host; } catch { host = ""; }
+    if (reachableHosts.has(host)) return { type: "opaque", ok: true, status: 0 };
+    const err = new Error("probe fetch failed: ECONNREFUSED " + host);
+    err.name = "TypeError";
+    err.cause = { code: "ECONNREFUSED" };
+    throw err;
+  };
+  class FakeAbortController {
+    constructor() { this.signal = { aborted: false }; }
+    abort() { this.signal.aborted = true; }
+  }
+
+  // Controllable timer queue: the page's setTimeout calls are recorded instead
+  // of dropped, and a test can flush the pending restore callbacks (e.g. the
+  // 2200ms copy-done label restore) deterministically.
+  const timerQueue = [];
+  let timerSeq = 1;
+
   const ctx = {
     console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, Object, Array, Number, String, Boolean,
     Uint8Array, TextDecoder, atob, encodeURIComponent, decodeURIComponent,
-    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    setTimeout: (fn) => { const id = timerSeq++; timerQueue.push({ id, fn }); return id; },
+    clearTimeout: (id) => { const i = timerQueue.findIndex((t) => t.id === id); if (i >= 0) timerQueue.splice(i, 1); },
+    setInterval: () => 1, clearInterval() {},
     requestAnimationFrame: (fn) => { fn(); return 1; },
     document: {
       title: "",
@@ -106,7 +163,18 @@ function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "
       createTextNode: (txt) => ({ textContent: String(txt) }),
       getElementById: (id) => getEl(id),
       querySelector: (sel) => (sel.includes("color-scheme") ? metaScheme : null),
-      querySelectorAll: (sel) => (sel.includes('hub_mode') ? radios : []),
+      querySelectorAll: (sel) => {
+        if (sel.includes('hub_mode')) return radios;
+        if (sel.includes("data-i18n-placeholder")) return [];
+        if (sel.includes("data-i18n")) {
+          return [...i18nById.entries()].map(([id, key]) => {
+            const el = getEl(id);
+            el.dataset.i18n = key;
+            return el;
+          });
+        }
+        return [];
+      },
       addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
       removeEventListener() {},
       execCommand() { return execCopyOk; },
@@ -128,6 +196,8 @@ function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "
         },
       },
     },
+    fetch: fakeFetch,
+    AbortController: FakeAbortController,
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -142,7 +212,7 @@ function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "
 
   const instrumented = mainSrc.replace(
     "syncFromHash();\n})();",
-    "syncFromHash();\nglobalThis.__join = { getState: () => cardState, getMode: () => selectedMode, isMobileClient, detectMobileClient, extractInviteFromInput, parseCardFromHash, buildPwaLaunchUrl, buildHttpLaunchUrl, normalizeUserHubUrl };\n})();"
+    "syncFromHash();\nglobalThis.__join = { getState: () => cardState, getMode: () => selectedMode, isMobileClient, detectMobileClient, extractInviteFromInput, parseCardFromHash, buildPwaLaunchUrl, buildHttpLaunchUrl, normalizeUserHubUrl, COPY, INSTALL_CMD, PROBE_TIMEOUT_MS, isLoopbackUrl, localProbeCandidates, probeLocalBase, probeLocalCandidates, launchLocalWithProbe, showProbeGuide, hideProbeGuide };\n})();"
   );
   vm.runInNewContext(instrumented, ctx, { filename: "docs/join/index.html" });
 
@@ -152,6 +222,8 @@ function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "
     storage,
     winListeners,
     getClipboard: () => clipboardText,
+    flushTimers: () => { const pending = timerQueue.splice(0, timerQueue.length); for (const t of pending) t.fn(); },
+    probe: { calls: probeCalls, reachable: reachableHosts },
     J: ctx.__join,
   };
 }
@@ -183,12 +255,15 @@ assert.equal(runV2.getEl("open-section").hidden, false);
 assert.equal(runV2.getEl("mode-node").checked, true, "default preset should be local Node proxy 127.0.0.1:17788");
 assert.equal(runV2.getEl("custom-wrap").hidden, true, "custom input must remain hidden by default");
 
-// Submitting default form jumps to 127.0.0.1:17788 with collie-peer://v2/<b64>
+// Submitting the default desktop form now enters the probe-first flow
+// synchronously: the primary button shows its spinner and is disabled while
+// the local ports are checked. The async hit/jump and miss/guide outcomes are
+// asserted in section 6 below (this runV2 harness defaults to a fail-closed
+// probe fake, so its continuation settles as a miss during later flushes).
 runV2.getEl("hub-form").dispatch("submit", { preventDefault() {} });
-assert.equal(
-  runV2.ctx.location.href,
-  "http://127.0.0.1:17788/?peer_invite=" + encodeURIComponent("collie-peer://v2/" + v2B64)
-);
+assert.equal(runV2.getEl("open-btn").classList.contains("is-probing"), true, "primary button gets is-probing while probes run");
+assert.equal(runV2.getEl("open-btn").disabled, true, "primary button is disabled during probe");
+assert.equal(runV2.getEl("open-btn-text").textContent, "正在探测本机 Collie…", "probing label uses zh probe_checking");
 
 // Copy invite code copies collie-peer://v2/<b64>
 runV2.getEl("copy-code-btn").dispatch("click");
@@ -338,7 +413,176 @@ assert.deepEqual(runV2.J.extractInviteFromInput("collie-peer://v1/" + v1B64), { 
   assert.equal(runFail.getEl("mobile-copy-fallback-code").hidden, false);
   assert.equal(runFail.getEl("mobile-copy-fallback-code").value, "collie-peer://v2/" + v2B64);
 
-  console.log("OK: all join page v1/v2/PWA & mobile UX contracts passed");
+  // 6) Probe-first desktop launch (task #t16469): never blind-jump a dead
+  //    loopback port. Concurrent no-cors probes of the selected port and the
+  //    other preset; first answer wins; a miss expands the in-place bilingual
+  //    guide with the install / remote / explicit-fallback exits.
+  const flushProbe = () => new Promise((r) => setTimeout(r, 20));
+  const inviteV2 = "collie-peer://v2/" + v2B64;
+  const launch17788 = "http://127.0.0.1:17788/?peer_invite=" + encodeURIComponent(inviteV2);
+  const launch7788 = "http://127.0.0.1:7788/?peer_invite=" + encodeURIComponent(inviteV2);
+
+  // 6a) Preferred 17788 answers → smooth jump carrying the invite; both
+  //     preset ports were probed with no-cors; spinner/guide cleaned up and
+  //     the hit port persisted as the node preset.
+  const runHit = runJoinPage({ hash: "#2." + v2B64, lang: "en-US", reachable: ["127.0.0.1:17788"] });
+  runHit.getEl("hub-form").dispatch("submit", { preventDefault() {} });
+  assert.equal(runHit.getEl("open-btn").classList.contains("is-probing"), true, "spinner shown while probing");
+  await flushProbe();
+  assert.equal(runHit.ctx.location.href, launch17788, "probe hit on 17788 must jump with the invite");
+  assert.equal(runHit.probe.calls.length, 2, "default node mode probes exactly [17788 preferred, 7788]");
+  assert.ok(runHit.probe.calls.some((c) => c.url === "http://127.0.0.1:17788/?collie_probe=1"), "probe URL for 17788");
+  assert.ok(runHit.probe.calls.some((c) => c.url === "http://127.0.0.1:7788/?collie_probe=1"), "probe URL for 7788");
+  assert.ok(runHit.probe.calls.every((c) => c.mode === "no-cors" && c.cache === "no-store" && c.redirect !== "manual"), "probes use no-cors/no-store and must not force redirect:manual (Chromium rejects the no-cors+manual combo before dispatch)");
+  assert.equal(runHit.getEl("probe-guide").hidden, true, "guide stays hidden on probe hit");
+  assert.equal(runHit.getEl("open-btn").classList.contains("is-probing"), false, "spinner cleared after probe");
+  assert.equal(runHit.getEl("open-btn").disabled, false, "button re-enabled after probe");
+  assert.equal(runHit.getEl("open-btn-text").textContent, "Open in my Collie & Request", "primary label restored after probe");
+  assert.equal(runHit.storage.get("collie-join-hub-url"), "http://127.0.0.1:17788", "hit node port persisted");
+  assert.equal(runHit.J.getMode(), "node");
+
+  // 6b) Only the Hub preset 7788 answers (node proxy absent) → auto-switch,
+  //     persist hub mode and jump to 7788 with the same invite.
+  const runHub = runJoinPage({ hash: "#2." + v2B64, lang: "en-US", reachable: ["127.0.0.1:7788"] });
+  runHub.getEl("mode-hub").checked = true;
+  runHub.getEl("mode-hub").dispatch("change", {});
+  assert.equal(runHub.J.getMode(), "hub");
+  runHub.getEl("hub-form").dispatch("submit", { preventDefault() {} });
+  await flushProbe();
+  assert.equal(runHub.ctx.location.href, launch7788, "probe must auto-select the answering 7788 Hub");
+  assert.equal(runHub.J.getMode(), "hub");
+  assert.equal(runHub.storage.get("collie-join-hub-url"), "http://127.0.0.1:7788", "hub port persisted");
+  assert.ok(runHub.probe.calls.some((c) => c.url.indexOf("http://127.0.0.1:7788/?collie_probe=1") === 0));
+  assert.ok(runHub.probe.calls.some((c) => c.url.indexOf("http://127.0.0.1:17788/?collie_probe=1") === 0));
+
+  // 6c) Nothing answers → stay on the page; the zh guide renders with the
+  //     exact installer command copy, guide invite-code copy, the custom
+  //     address exit and the explicit forced fallback jump.
+  const runMiss = runJoinPage({ hash: "#2." + v2B64 });
+  const missHref = runMiss.ctx.location.href;
+  runMiss.getEl("hub-form").dispatch("submit", { preventDefault() {} });
+  await flushProbe();
+  assert.equal(runMiss.ctx.location.href, missHref, "miss must never navigate to a dead loopback URL");
+  assert.equal(runMiss.getEl("probe-guide").hidden, false, "in-place probe guide shown");
+  assert.equal(runMiss.getEl("probe-guide-title").textContent, "未检测到可连接的本机 Collie", "zh guide title localized");
+  assert.ok(runMiss.J.COPY.zh.probe_sub.includes("127.0.0.1:17788") && runMiss.J.COPY.zh.probe_sub.includes("127.0.0.1:7788"), "zh guide sub copy lists both ports");
+  assert.ok(html.includes('data-i18n="probe_sub"'), "guide sub element is wired to the probe_sub key");
+  assert.equal(runMiss.getEl("probe-fallback-host").textContent, "(127.0.0.1:17788)", "fallback labels the attempted preferred port");
+  assert.equal(runMiss.J.INSTALL_CMD, "curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh", "installer constant is the official one-liner");
+  assert.ok(html.includes('<code class="install-cmd" id="install-cmd">curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh</code>'), "install command rendered verbatim in the guide");
+  assert.ok(html.includes('<a class="probe-home-link" href="../"'), "official-site exit uses ../");
+
+  runMiss.getEl("copy-install-btn").dispatch("click");
+  await flushProbe();
+  assert.equal(runMiss.getClipboard(), runMiss.J.INSTALL_CMD, "copy-install copies the official one-liner");
+  assert.equal(runMiss.getEl("copy-install-text").textContent, "命令已复制", "install copy done label localized");
+  assert.ok(runMiss.getEl("copy-install-btn").classList.contains("done"), "install button shows done state");
+
+  runMiss.getEl("probe-copy-code-btn").dispatch("click");
+  await flushProbe();
+  assert.equal(runMiss.getClipboard(), inviteV2, "guide invite-copy copies the canonical invite code");
+  assert.equal(runMiss.getEl("probe-copy-code-text").textContent, "邀请码已复制", "guide code-copy done label localized");
+
+  // 6c-timers) Each copy button owns its restore timer: the second copy must
+  //     not cancel the first button's 2200ms done-state restore (a shared
+  //     timer id left the install button stuck on "命令已复制" in the browser).
+  assert.ok(runMiss.getEl("copy-install-btn").classList.contains("done"), "install button still in done state before timer flush");
+  runMiss.flushTimers();
+  assert.equal(runMiss.getEl("copy-install-btn").classList.contains("done"), false, "install copy button restores its done class independently");
+  assert.equal(runMiss.getEl("copy-install-text").textContent, runMiss.J.COPY.zh.probe_copy_cmd, "install label restores to the idle copy-command label");
+  assert.equal(runMiss.getEl("probe-copy-code-btn").classList.contains("done"), false, "code copy button restores its done class independently");
+  assert.equal(runMiss.getEl("probe-copy-code-text").textContent, runMiss.J.COPY.zh.copy_code, "code label restores to the idle copy-code label");
+
+  runMiss.getEl("probe-custom-btn").dispatch("click");
+  assert.equal(runMiss.getEl("addr-details").open, true, "custom exit expands the address disclosure");
+  assert.equal(runMiss.J.getMode(), "custom", "custom exit switches to custom mode");
+
+  runMiss.getEl("probe-fallback-btn").dispatch("click");
+  assert.equal(runMiss.ctx.location.href, launch17788, "explicit fallback forces the direct local jump");
+
+  // 6c-retry) Recheck after Collie starts on 17788 → probe hits and jumps.
+  const runRetry = runJoinPage({ hash: "#2." + v2B64, lang: "en-US" });
+  runRetry.getEl("hub-form").dispatch("submit", { preventDefault() {} });
+  await flushProbe();
+  assert.equal(runRetry.getEl("probe-guide").hidden, false, "retry scenario starts with guide visible");
+  runRetry.probe.reachable.add("127.0.0.1:17788");
+  runRetry.getEl("probe-retry-btn").dispatch("click");
+  await flushProbe();
+  assert.equal(runRetry.ctx.location.href, launch17788, "Recheck must recover once a local Collie answers");
+  assert.equal(runRetry.getEl("probe-guide").hidden, true, "guide dismissed after retry hit");
+
+  // 6d) Explicit remote custom URL keeps the original direct-jump path and
+  //     must not issue any loopback probe. The real UI reaches custom mode
+  //     via the custom radio (which reveals the input) before Save.
+  const runRemote = runJoinPage({ hash: "#2." + v2B64, lang: "en-US" });
+  runRemote.getEl("mode-custom").checked = true;
+  runRemote.getEl("mode-custom").dispatch("change", {});
+  assert.equal(runRemote.J.getMode(), "custom");
+  runRemote.getEl("hub-url").value = "https://collie.example.com";
+  runRemote.getEl("save-custom-btn").dispatch("click");
+  assert.equal(runRemote.J.getMode(), "custom");
+  runRemote.getEl("hub-form").dispatch("submit", { preventDefault() {} });
+  await flushProbe();
+  assert.equal(runRemote.probe.calls.length, 0, "remote custom target skips probing entirely");
+  assert.equal(runRemote.ctx.location.href, "https://collie.example.com/?peer_invite=" + encodeURIComponent(inviteV2), "remote custom keeps direct jump");
+  assert.equal(runRemote.getEl("probe-guide").hidden, true);
+
+  // 6e) A custom loopback port is itself a this-machine target: probe it
+  //     first together with both standard presets, then jump to the port.
+  const runLoop = runJoinPage({ hash: "#2." + v2B64, reachable: ["127.0.0.1:18080"] });
+  runLoop.getEl("mode-custom").checked = true;
+  runLoop.getEl("mode-custom").dispatch("change", {});
+  runLoop.getEl("hub-url").value = "http://127.0.0.1:18080";
+  runLoop.getEl("save-custom-btn").dispatch("click");
+  assert.equal(runLoop.J.getMode(), "custom");
+  runLoop.getEl("hub-form").dispatch("submit", { preventDefault() {} });
+  await flushProbe();
+  assert.equal(runLoop.probe.calls.length, 3, "custom loopback preferred + 17788 + 7788");
+  assert.ok(runLoop.probe.calls.some((c) => c.url.indexOf("http://127.0.0.1:18080/?collie_probe=1") === 0), "custom port probed");
+  assert.equal(runLoop.ctx.location.href, "http://127.0.0.1:18080/?peer_invite=" + encodeURIComponent(inviteV2), "custom loopback hit jumps to the custom port");
+  assert.equal(runLoop.storage.get("collie-join-hub-url"), "http://127.0.0.1:18080");
+
+  // 6f) Probe engine unit contracts with injected deps: candidate order /
+  //     dedupe, fetch-channel selection, image-channel hit/miss and helpers.
+  assert.deepEqual(runV2.J.localProbeCandidates("http://127.0.0.1:7788"), ["http://127.0.0.1:7788", "http://127.0.0.1:17788"]);
+  assert.deepEqual(runV2.J.localProbeCandidates("http://127.0.0.1:18080"), ["http://127.0.0.1:18080", "http://127.0.0.1:17788", "http://127.0.0.1:7788"]);
+  const fetchOnlyHub = async (url) => {
+    if (new URL(String(url)).host === "127.0.0.1:7788") return { ok: true };
+    throw new Error("ECONNREFUSED");
+  };
+  const pickedHub = await runV2.J.probeLocalCandidates("http://127.0.0.1:17788", { fetchImpl: fetchOnlyHub });
+  assert.equal(pickedHub, "http://127.0.0.1:7788", "injected concurrent probes select the answering preset");
+  const blockedFetch = async () => { throw new Error("mixed-content/PNA blocked"); };
+  class FakeImageOk {
+    constructor() { this.onload = null; this.onerror = null; }
+    set src(v) { const u = String(v); queueMicrotask(() => { if (u.indexOf("/icon.svg?collie_probe=1") >= 0 && this.onload) this.onload(); }); }
+  }
+  class FakeImageBad {
+    constructor() { this.onload = null; this.onerror = null; }
+    set src(_v) { queueMicrotask(() => { if (this.onerror) this.onerror(); }); }
+  }
+  const imgHit = await runV2.J.probeLocalBase("http://127.0.0.1:17788/", { fetchImpl: blockedFetch, ImageCtor: FakeImageOk, timeoutMs: 50 });
+  assert.equal(imgHit, "http://127.0.0.1:17788", "image onload is a positive probe and trailing slash is stripped");
+  const imgMiss = await runV2.J.probeLocalBase("http://127.0.0.1:17788", { fetchImpl: blockedFetch, ImageCtor: FakeImageBad, timeoutMs: 50 });
+  assert.equal(imgMiss, "", "image onerror is ambiguous and counts as miss");
+  assert.equal(runV2.J.PROBE_TIMEOUT_MS, 700);
+  assert.equal(runV2.J.isLoopbackUrl("http://127.0.0.1:7788"), true);
+  assert.equal(runV2.J.isLoopbackUrl("https://collie.example.com"), false);
+
+  // 6g) Every data-i18n key used by the page exists as a non-empty string in
+  //     both dictionaries (the new probe guide keys included).
+  const i18nKeys = [...html.matchAll(/data-i18n="([a-z0-9_]+)"/g)].map((m) => m[1]);
+  assert.ok(i18nKeys.length >= 35, "expected the full join page key set, got " + i18nKeys.length);
+  for (const k of i18nKeys) {
+    assert.equal(typeof runV2.J.COPY.en[k], "string", "COPY.en missing data-i18n key: " + k);
+    assert.ok(runV2.J.COPY.en[k].length > 0, "COPY.en empty for key: " + k);
+    assert.equal(typeof runV2.J.COPY.zh[k], "string", "COPY.zh missing data-i18n key: " + k);
+    assert.ok(runV2.J.COPY.zh[k].length > 0, "COPY.zh empty for key: " + k);
+  }
+  assert.equal(runV2.J.COPY.zh.probe_fallback_btn, "仍然尝试本机打开");
+  assert.ok(runV2.J.COPY.en.probe_install_title.indexOf("Install Collie") >= 0);
+
+  console.log("OK: all join page v1/v2/PWA, mobile UX & probe-first contracts passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
 	cmd := exec.Command("node", "-e", script)

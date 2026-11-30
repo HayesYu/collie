@@ -56,8 +56,14 @@ type Super struct {
 	routerAskedAt   time.Time // last delivery to the router not yet followed by a reply or check
 	routerAskedChat bool      // whether the active router turn includes a human chat trigger
 	routerRetries   int       // turns in a row that ended on an API error, each retried
-	routerNudged    bool      // the watchdog interrupted this turn once already
-	routerUsage     ctxUsage
+	// routerErr is the classified last hard router failure (launch failure or
+	// exhausted API-error retries), surfaced as router.error for the Style A
+	// onboarding fail state. Cleared on successful launch, recovery, restart
+	// and engine switch. Guarded by mu; the pointed-to view is immutable once
+	// published (replace the pointer, never mutate).
+	routerErr    *RouterErrorView
+	routerNudged bool // the watchdog interrupted this turn once already
+	routerUsage  ctxUsage
 	// The model and effort the running router was launched with (unknown after a hub restart).
 	routerRun          *[2]string
 	routerLaunch       *routerLaunchConfig
@@ -1516,9 +1522,11 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 			if strings.Contains(err.Error(), "没装") {
 				msg += "。装上它，或在 自动化 → 设置 → Collie 自己 里换一个 agent"
 			}
+			sp.routerErr = classifyRouterError(kind, msg, 0)
 			sp.addEntryLocked("event", mainThread, msg, routerName, "error")
 			return
 		}
+		sp.routerErr = nil
 		sp.routerFresh = true
 		sp.routerWasAlive = true
 		sp.addEntryLocked("event", mainThread, "Collie 已唤醒（"+kind+"）", routerName, "info")
@@ -1538,6 +1546,7 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	}
 	sp.mu.Lock()
 	sp.routerLaunchAt = time.Time{}
+	sp.routerErr = nil
 	sp.mu.Unlock()
 	sp.ensureRouter(ctx)
 	return nil
@@ -3725,6 +3734,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		}
 		if e.Role == "collie" {
 			sp.routerRetries = 0
+			sp.routerErr = nil // a real reply means the router recovered
 			sp.mu.Unlock()
 			return
 		}
@@ -3756,11 +3766,13 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 			}
 		}
 		sp.addEntryLocked("event", mainThread, text, routerName, "error")
+		sp.routerErr = classifyRouterError(sp.st.Settings.RouterKind, text, len(routerRetryWait))
 		sp.mu.Unlock()
 		return
 	}
 	sp.mu.Lock()
 	sp.routerRetries = 0 // a quiet turn, no error: it is working again
+	sp.routerErr = nil
 	sp.mu.Unlock()
 }
 
@@ -3861,7 +3873,7 @@ func (sp *Super) setRouterRun(run [2]string) {
 }
 
 func (sp *Super) routerRunLocked() *[2]string {
-	if sp.routerRun == nil {
+	if sp.routerRun == nil && sp.db != nil {
 		var raw string
 		var run [2]string
 		if sp.db.QueryRow(`SELECT v FROM kv WHERE k='router_run'`).Scan(&raw) == nil && json.Unmarshal([]byte(raw), &run) == nil {

@@ -145,6 +145,7 @@
   });
   let demoPeersEnabled = true;
   let demoPeerHubName = "Alex的边牧";
+  let demoPeerHubBio = "帮你放牧一群 Agent 的边牧｜盯进度、收结论，只把关键决策端给你";
   let demoPeerCardCode = "DEMO2026CARD";
   const demoPeerHubID = "hub_4c8e91a2d301";
   const demoPeers = [
@@ -152,6 +153,7 @@
       id: "sam",
       hub_id: "hub_9f2a4c8e1d7b",
       name: "Sam的边牧",
+      note: "擅长把复杂系统讲清楚，偏好结论先行",
       addrs: ["http://192.168.1.42:7788"],
       primary_addr: "http://192.168.1.42:7788",
       mode: "advise",
@@ -167,6 +169,7 @@
       id: "lin",
       hub_id: "hub_3b7e1d5c8a20",
       name: "Lin的边牧",
+      note: "",
       addrs: ["http://192.168.1.58:7788"],
       primary_addr: "http://192.168.1.58:7788",
       mode: "notify",
@@ -177,6 +180,22 @@
       last_active_at: ago(28),
       created_at: ago(60 * 24 * 2),
       updated_at: ago(28),
+    },
+    {
+      id: "zhou",
+      hub_id: "hub_6e1c9a47b0d3",
+      name: "周远的边牧",
+      note: "线上问题找我，Go / 分布式 / 可观测",
+      addrs: ["http://192.168.1.77:7788"],
+      primary_addr: "http://192.168.1.77:7788",
+      mode: "advise",
+      status: "pending_incoming",
+      protocol_ver: 2,
+      today_count: 0,
+      last_ok_at: null,
+      last_active_at: ago(12),
+      created_at: ago(12),
+      updated_at: ago(12),
     },
   ];
   const demoPeerBlocklist = [];
@@ -1170,6 +1189,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json({
         hub_id: demoPeerHubID,
         hub_name: demoPeerHubName,
+        hub_bio: demoPeerHubBio,
         enabled: demoPeersEnabled,
         addrs: ["http://192.168.1.20:7788", "http://100.64.0.18:7788"],
         peers: demoPeers,
@@ -1181,24 +1201,26 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/peers/settings" && method === "POST") {
       if (typeof body.enabled === "boolean") demoPeersEnabled = body.enabled;
       if (typeof body.hub_name === "string" && body.hub_name.trim()) demoPeerHubName = body.hub_name.trim();
+      if (typeof body.bio === "string") demoPeerHubBio = body.bio.trim().slice(0, 80);
       pushAll();
-      return json({ ok: true, hub_name: demoPeerHubName, enabled: demoPeersEnabled, summary: sup().peers_summary });
+      return json({ ok: true, hub_name: demoPeerHubName, hub_bio: demoPeerHubBio, enabled: demoPeersEnabled, summary: sup().peers_summary });
     }
     if (p === "/api/super/peers/invite" && method === "POST") {
       const mode = body.mode || "advise";
       if (body.reset) demoPeerCardCode = "DEMO" + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 12);
-      const compact = { h: demoPeerHubID, n: demoPeerHubName, a: ["192.168.1.20:7788", "100.64.0.18:7788"], t: demoPeerCardCode };
+      const compact = { h: demoPeerHubID, n: demoPeerHubName, b: demoPeerHubBio, a: ["192.168.1.20:7788", "100.64.0.18:7788"], t: demoPeerCardCode };
       const bytes = new TextEncoder().encode(JSON.stringify(compact));
       let bin = "";
       bytes.forEach((b) => { bin += String.fromCharCode(b); });
       const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       const inv = "collie-peer://v2/" + b64;
       const joinUrl = "https://lihuanyu0w0.github.io/collie/join/#2." + b64;
-      return json({ invite_code: inv, join_url: joinUrl, code: compact.t, hub_id: demoPeerHubID, hub_name: demoPeerHubName, mode, addrs: ["http://192.168.1.20:7788", "http://100.64.0.18:7788"], permanent: true });
+      return json({ invite_code: inv, join_url: joinUrl, code: compact.t, hub_id: demoPeerHubID, hub_name: demoPeerHubName, hub_bio: demoPeerHubBio, mode, addrs: ["http://192.168.1.20:7788", "http://100.64.0.18:7788"], permanent: true });
     }
     if (p === "/api/super/peers/pair" && method === "POST") {
       const id = "peer-" + (demoPeers.length + 1);
       let parsedName = "";
+      let parsedBio = "";
       let parsedHubId = "hub_demo_" + (demoPeers.length + 1);
       let parsedAddr = "http://192.168.1.88:7788";
       try {
@@ -1211,11 +1233,12 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
           const obj = JSON.parse(new TextDecoder().decode(bytes));
           if (obj.n) parsedName = obj.n;
+          if (obj.b) parsedBio = String(obj.b);
           if (obj.h) parsedHubId = obj.h;
           if (Array.isArray(obj.a) && obj.a[0]) parsedAddr = obj.a[0].includes("://") ? obj.a[0] : "http://" + obj.a[0];
         }
       } catch {}
-      const np = { id, hub_id: parsedHubId, name: body.name || parsedName || (window.CollieI18n?.getLang?.() === "en" ? "New Pal" : "新狗友"), addrs: [parsedAddr], primary_addr: parsedAddr, mode: body.mode || "advise", status: "pending_outgoing", protocol_ver: 2, today_count: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+      const np = { id, hub_id: parsedHubId, name: body.name || parsedName || (window.CollieI18n?.getLang?.() === "en" ? "New Pal" : "新狗友"), note: typeof body.note === "string" ? body.note : parsedBio, addrs: [parsedAddr], primary_addr: parsedAddr, mode: body.mode || "advise", status: "pending_outgoing", protocol_ver: 2, today_count: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
       demoPeers.push(np);
       pushAll();
       return json({ ok: true, pending: true, peer: np });
@@ -1226,7 +1249,8 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const target = demoPeers.find((x) => x.id === pid);
       if (!target) return json({ error: "not found" }, 404);
       if (body.mode) target.mode = body.mode;
-      if (body.name) target.name = body.name;
+      if (typeof body.name === "string" && body.name.trim()) target.name = body.name.trim();
+      if (typeof body.note === "string") target.note = body.note.trim().slice(0, 120);
       target.status = "active";
       target.last_ok_at = new Date().toISOString();
       pushAll();
@@ -1264,7 +1288,8 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (method === "PATCH") {
         if (body.mode) demoPeers[idx].mode = body.mode;
         if (body.status) demoPeers[idx].status = body.status;
-        if (body.name) demoPeers[idx].name = body.name;
+        if (typeof body.name === "string" && body.name.trim()) demoPeers[idx].name = body.name.trim();
+        if (typeof body.note === "string") demoPeers[idx].note = body.note.trim().slice(0, 120);
         pushAll();
         return json({ ok: true, peer: demoPeers[idx], blocked: false });
       }

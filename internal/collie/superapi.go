@@ -57,7 +57,12 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/memory/export", s.memoryExport)
 	api("POST /api/memory/import", s.memoryImport)
 	api("POST /api/super/dream", s.superDream)
+	api("POST /api/super/handover", s.superHandover)
 	api("POST /api/super/router/restart", s.superRestartRouter)
+	api("GET /api/super/engines", s.superRouterEngines)
+	api("POST /api/super/router/engine", s.superSwitchRouterEngine)
+	api("GET /api/super/onboarding", s.superOnboarding)
+	api("POST /api/super/onboarding/detect", s.superOnboardingDetect)
 	api("GET /api/super/integrations", s.superIntegrations)
 	api("POST /api/super/integrations/{kind}", s.superSaveIntegration)
 	api("POST /api/super/integrations/{kind}/test", s.superTestIntegration)
@@ -82,10 +87,13 @@ type routerView struct {
 	PaneID string `json:"pane_id,omitempty"`
 	Kind   string `json:"kind"`
 	// How full its context is (percent), and when it rotates to a fresh session.
-	Context  int  `json:"context,omitempty"`
-	RotateAt int  `json:"rotate_at"`
-	Handover bool `json:"handover,omitempty"`
-	Dreaming bool `json:"dreaming,omitempty"`
+	Context  int `json:"context,omitempty"`
+	RotateAt int `json:"rotate_at"`
+	// Exact token usage behind Context, for the header popover.
+	ContextUsed   int  `json:"context_used,omitempty"`
+	ContextWindow int  `json:"context_window,omitempty"`
+	Handover      bool `json:"handover,omitempty"`
+	Dreaming      bool `json:"dreaming,omitempty"`
 	// It has already replied this turn, and is only wrapping up (memory…).
 	Replied bool `json:"replied,omitempty"`
 	// TurnKind distinguishes human-chat turns ("chat") from background worker/timer/system turns ("background").
@@ -95,6 +103,10 @@ type routerView struct {
 	Model   string `json:"model,omitempty"`
 	Effort  string `json:"effort,omitempty"`
 	Pending bool   `json:"pending,omitempty"`
+	// Error is the classified last router launch/turn failure for the Style A
+	// onboarding fail state; nil once the router is healthy or a switch/restart
+	// clears it.
+	Error *RouterErrorView `json:"error,omitempty"`
 }
 
 type superView struct {
@@ -179,10 +191,12 @@ func (s *Server) superState(ctx context.Context) superView {
 		v.Router.Status = "starting"
 	}
 	v.Router.Context, v.Router.RotateAt, v.Router.Handover = sp.routerUsage.Pct(), sp.rotateAtLocked(), sp.handover != nil
+	v.Router.ContextUsed, v.Router.ContextWindow = sp.routerUsage.Used, sp.routerUsage.Window
 	v.Router.Dreaming = sp.dream != nil
 	st := sp.st.Settings
 	routerEff := effectiveEffort(st.RouterKind, st.RouterModel, st.RouterEffort)
 	v.Router.Model, v.Router.Effort = st.RouterModel, routerEff
+	v.Router.Error = sp.routerErr
 	if v.Router.Alive {
 		if run := sp.routerRunLocked(); run != nil {
 			v.Router.Model, v.Router.Effort = run[0], run[1]
@@ -1413,6 +1427,10 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			sp.setRouterLaunch(prevLaunch)
 		}
 		sp.st.Settings = ns
+		if ns.RouterKind != prev.RouterKind || ns.RouterModel != prev.RouterModel {
+			// A settings-driven engine/model change is also a recovery attempt.
+			sp.routerErr = nil
+		}
 	}
 	if body.Policies != nil {
 		valid := []Policy{}
@@ -1440,6 +1458,18 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) superRestartRouter(w http.ResponseWriter, r *http.Request) {
 	s.sup.RestartRouter(r.Context())
 	writeJSON(w, 202, map[string]any{"ok": true})
+}
+
+// superHandover starts a human-requested memory handover immediately. The
+// guards in RequestHandover map to 409 (state conflict) or 503 (dependency
+// unavailable); the prompt delivery failure maps to 502.
+func (s *Server) superHandover(w http.ResponseWriter, r *http.Request) {
+	pct, err := s.sup.RequestHandover(r.Context())
+	if err != nil {
+		writeHandoverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "pct": pct})
 }
 
 // ---------------------------------------------------------------- integrations

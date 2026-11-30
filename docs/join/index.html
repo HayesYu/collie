@@ -1206,6 +1206,259 @@ footer {
 }
 .join-toast-x:hover { opacity: 1; background: rgba(255, 255, 255, .12); }
 
+/* ── Primary-button probe spinner (probe-first local launch) ── */
+.btn-spinner {
+  display: none;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--on-accent) 32%, transparent);
+  border-top-color: var(--on-accent);
+  animation: btn-spin .7s linear infinite;
+}
+#open-btn.is-probing .btn-spinner { display: inline-block; }
+#open-btn.is-probing .arrow-ic,
+#open-btn.is-probing .ic-copy,
+#open-btn.is-probing .ic-check { display: none; }
+@keyframes btn-spin { to { transform: rotate(360deg); } }
+
+/* ── Inline "no local Collie" recovery guide (zero dead-link navigation) ── */
+.probe-guide {
+  margin-top: 14px;
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  text-align: left;
+  animation: probe-guide-in .22s ease both;
+}
+.probe-guide[hidden] { display: none; }
+@keyframes probe-guide-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.probe-guide-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.probe-guide-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--fg);
+}
+.probe-guide-icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.probe-guide-head-text { flex: 1 1 auto; min-width: 0; }
+.probe-guide-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 660;
+  letter-spacing: -.015em;
+  line-height: 1.35;
+  color: var(--fg);
+  outline: none;
+}
+.probe-guide-sub {
+  margin: 3px 0 0;
+  font-size: 0.78rem;
+  line-height: 1.55;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.probe-retry-btn {
+  flex: none;
+  min-block-size: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--fg-2);
+  font: 550 0.75rem/1 var(--sans);
+  cursor: pointer;
+  transition: color .15s ease, border-color .15s ease, background-color .15s ease;
+}
+.probe-retry-btn:hover { color: var(--fg); border-color: var(--fg); background: var(--surface-3); }
+
+.probe-options {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.probe-opt {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+.probe-opt h3 {
+  margin: 0 0 4px;
+  font-size: 0.82rem;
+  font-weight: 640;
+  letter-spacing: -.01em;
+  line-height: 1.4;
+  color: var(--fg);
+}
+.probe-opt > p {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.55;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+
+.install-cmd-row {
+  margin-top: 9px;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.install-cmd {
+  flex: 1 1 0%;
+  width: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: all;
+}
+.copy-cmd-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-block-size: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 560 0.75rem/1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .15s ease, transform .15s ease;
+}
+.copy-cmd-btn:hover { background: var(--accent-hover); }
+.copy-cmd-btn:active { transform: translateY(0); }
+.copy-cmd-btn svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.copy-cmd-btn .ic-check { display: none; }
+.copy-cmd-btn.done .ic-copy { display: none; }
+.copy-cmd-btn.done .ic-check { display: block; }
+.probe-home-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 0.76rem;
+  font-weight: 560;
+  color: var(--fg-2);
+  text-decoration: none;
+  transition: color .15s ease;
+}
+.probe-home-link:hover { color: var(--fg); }
+
+.probe-actions {
+  margin-top: 9px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.probe-actions .btn {
+  width: auto;
+  flex: 1 1 168px;
+  min-width: 0;
+  min-block-size: 40px;
+  padding: 9px 12px;
+  font-size: 0.8rem;
+}
+.probe-actions .btn svg { width: 14px; height: 14px; }
+
+.probe-fallback-btn {
+  margin-top: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font: 500 0.78rem/1.45 var(--sans);
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--line-2);
+  cursor: pointer;
+  transition: color .15s ease, text-decoration-color .15s ease;
+}
+.probe-fallback-btn:hover { color: var(--fg); text-decoration-color: var(--fg); }
+.probe-fallback-ic {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.probe-fallback-btn code {
+  font-family: var(--mono);
+  font-size: 0.71rem;
+  color: var(--fg-3);
+  text-decoration: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-spinner { animation-duration: 1.6s; }
+  .probe-guide { animation: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .btn, .btn .arrow-ic, .ctrl, .nav-link, .addr-summary, .tech-summary, .chev, .addr-opt, .radio-dot, .radio-dot::after, .text-input, .save-btn, .clear-custom-btn, .pwa-quick-btn, .join-toast, .join-toast-x {
     transition: none;
@@ -1251,6 +1504,14 @@ footer {
   }
   .meta-val { text-align: left; }
   .addr-chips { align-items: flex-start; }
+  .probe-guide { padding: 14px; gap: 11px; }
+  .probe-opt { padding: 11px; }
+  .probe-guide-head { flex-wrap: wrap; }
+  .probe-retry-btn { order: 3; }
+  .install-cmd-row { flex-direction: column; }
+  .install-cmd { flex: none; width: 100%; }
+  .copy-cmd-btn { width: 100%; min-block-size: 38px; }
+  .probe-actions .btn { flex-basis: 100%; }
 }
 </style>
 </head>
@@ -1323,6 +1584,7 @@ footer {
       <div class="open-section" id="open-section" hidden>
         <form class="hub-form" id="hub-form" novalidate>
           <button type="submit" class="btn primary" id="open-btn">
+            <span class="btn-spinner" aria-hidden="true"></span>
             <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
             <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
             <span id="open-btn-text" data-i18n="open_btn">Open in my Collie &amp; Request</span>
@@ -1438,6 +1700,64 @@ footer {
             <p class="pwa-hint" id="pwa-hint" hidden></p>
           </div>
         </form>
+
+        <!-- Inline recovery guide: revealed in place only when no local Collie
+             probe succeeds. The page never navigates to a dead loopback URL;
+             users get install / remote-address / explicit-fallback exits. -->
+        <div class="probe-guide" id="probe-guide" role="region" aria-labelledby="probe-guide-title" hidden>
+          <div class="probe-guide-head">
+            <span class="probe-guide-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.1"/><path d="M12 4.6a7.4 7.4 0 0 1 7.4 7.4"/><path d="M12 2.2a9.8 9.8 0 0 1 9.8 9.8"/><path d="M12 19.4a7.4 7.4 0 0 1-7.4-7.4"/><path d="M12 21.8A9.8 9.8 0 0 1 2.2 12"/></svg>
+            </span>
+            <div class="probe-guide-head-text">
+              <h2 class="probe-guide-title" id="probe-guide-title" tabindex="-1" data-i18n="probe_title">No local Collie answered</h2>
+              <p class="probe-guide-sub" data-i18n="probe_sub">Checked 127.0.0.1:17788 and 127.0.0.1:7788 on this device — no Collie is reachable there.</p>
+            </div>
+            <button type="button" class="probe-retry-btn" id="probe-retry-btn" data-i18n="probe_retry">Recheck</button>
+          </div>
+
+          <ol class="probe-options">
+            <li class="probe-opt">
+              <h3 data-i18n="probe_install_title">1 · Install Collie on this computer</h3>
+              <p data-i18n="probe_install_desc">Copy the official one-line installer, run it in a terminal, then press the main button again.</p>
+              <div class="install-cmd-row">
+                <code class="install-cmd" id="install-cmd">curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh</code>
+                <button type="button" class="copy-cmd-btn" id="copy-install-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="copy-install-text" data-i18n="probe_copy_cmd">Copy command</span>
+                </button>
+              </div>
+              <a class="probe-home-link" href="../" data-i18n="probe_home_link">Learn about Collie on the official site →</a>
+            </li>
+
+            <li class="probe-opt">
+              <h3 data-i18n="probe_remote_title">2 · Collie runs on another computer or a remote Hub</h3>
+              <p data-i18n="probe_remote_desc">Enter its LAN / Tailscale / HTTPS address, or copy the invite code and paste it into your own Collie.</p>
+              <div class="probe-actions">
+                <button type="button" class="btn secondary probe-inline-btn" id="probe-custom-btn">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                  <span data-i18n="probe_use_custom">Enter custom Collie address</span>
+                </button>
+                <button type="button" class="btn secondary probe-inline-btn" id="probe-copy-code-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="probe-copy-code-text" data-i18n="copy_code">Copy invite code</span>
+                </button>
+              </div>
+            </li>
+
+            <li class="probe-opt probe-opt-fallback">
+              <h3 data-i18n="probe_fallback_title">3 · Collie is running here but the probe may be blocked</h3>
+              <p data-i18n="probe_fallback_desc">Some browsers block local probes from HTTPS pages. If Collie really is open on this machine, force the direct launch:</p>
+              <button type="button" class="probe-fallback-btn" id="probe-fallback-btn">
+                <svg class="probe-fallback-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+                <span data-i18n="probe_fallback_btn">Still try opening on this computer</span>
+                <code id="probe-fallback-host">(127.0.0.1:17788)</code>
+              </button>
+            </li>
+          </ol>
+        </div>
       </div>
 
       <!-- Manual paste fallback (shown only on empty / invalid / expired state) -->
@@ -1579,7 +1899,24 @@ const COPY = {
     promo_kicker: "New to Collie?",
     promo_home: "Explore Collie →",
     promo_demo: "Live demo",
-    footer_privacy: "100% client-side · # hash never leaves your browser"
+    footer_privacy: "100% client-side · # hash never leaves your browser",
+    probe_checking: "Checking local Collie…",
+    probe_title: "No local Collie answered",
+    probe_sub: "Checked 127.0.0.1:17788 and 127.0.0.1:7788 on this device — no Collie is reachable there.",
+    probe_retry: "Recheck",
+    probe_copy_cmd: "Copy command",
+    probe_cmd_copied: "Command copied",
+    probe_home_link: "Learn about Collie on the official site",
+    probe_install_title: "1 · Install Collie on this computer",
+    probe_install_desc: "Copy the official one-line installer, run it in a terminal, then press the main button again.",
+    probe_remote_title: "2 · Collie runs on another computer or a remote Hub",
+    probe_remote_desc: "Enter its LAN / Tailscale / HTTPS address, or copy the invite code and paste it into your own Collie.",
+    probe_use_custom: "Enter custom Collie address",
+    probe_custom_focus: "Custom Collie address input opened",
+    probe_fallback_title: "3 · Collie is running here but the probe may be blocked",
+    probe_fallback_desc: "Some browsers block local probes from HTTPS pages. If Collie really is open on this machine, force the direct launch:",
+    probe_fallback_btn: "Still try opening on this computer",
+    probe_code_copied: "Invite code copied"
   },
   zh: {
     _lang: "zh-CN",
@@ -1649,7 +1986,24 @@ const COPY = {
     promo_kicker: "还没养自己的边牧？",
     promo_home: "了解 Collie →",
     promo_demo: "在线体验",
-    footer_privacy: "纯前端零服务器 · # 锚点永不离开浏览器"
+    footer_privacy: "纯前端零服务器 · # 锚点永不离开浏览器",
+    probe_checking: "正在探测本机 Collie…",
+    probe_title: "未检测到可连接的本机 Collie",
+    probe_sub: "已检查本机 127.0.0.1:17788 与 127.0.0.1:7788，均无 Collie 响应。",
+    probe_retry: "重新检测",
+    probe_copy_cmd: "复制命令",
+    probe_cmd_copied: "命令已复制",
+    probe_home_link: "前往 Collie 官网了解",
+    probe_install_title: "1 · 在这台电脑安装 Collie",
+    probe_install_desc: "复制官方一键安装命令，在终端中执行，完成后再点上方主按钮。",
+    probe_remote_title: "2 · Collie 跑在远程或另一台电脑",
+    probe_remote_desc: "填写它的局域网 / Tailscale / HTTPS 地址；或复制邀请码，手动粘贴到你自己的 Collie。",
+    probe_use_custom: "填写自定义 Collie 地址",
+    probe_custom_focus: "已展开自定义 Collie 地址输入框",
+    probe_fallback_title: "3 · 本机确实开着 Collie（探活可能被浏览器拦截）",
+    probe_fallback_desc: "部分浏览器会拦截 HTTPS 页面发起的本机探活；若 Collie 已在本机运行，可显式强制直跳：",
+    probe_fallback_btn: "仍然尝试本机打开",
+    probe_code_copied: "邀请码已复制"
   }
 };
 
@@ -1662,7 +2016,6 @@ let cardState = { status: "empty", version: 0, kind: "card", inviteCode: "", has
 let legacyTimer = null;
 let selectedMode = "node"; // desktop: "node" | "hub" | "pwa" | "custom"; mobile: "mobile_copy" | "custom"
 let customSavedUrl = "";
-let copyTimer = null;
 let flashTimer = null;
 let pwaHintTimer = null;
 let toastTimer = 0;
@@ -1888,6 +2241,189 @@ function buildPwaLaunchUrl(state) {
 function buildHttpLaunchUrl(baseUrl, state) {
   if (!baseUrl || !state || !state.inviteCode) return "";
   return `${baseUrl}/?peer_invite=${encodeURIComponent(state.inviteCode)}`;
+}
+
+/* ── Local-first probe ─────────────────────────────────────────────────────
+ * The invite page is served over HTTPS (GitHub Pages) while the local Collie
+ * listens on plain http://127.0.0.1. Browsers may delay or block loopback
+ * probes via mixed-content / Private Network Access rules, and a closed port
+ * must never produce a blind location.href → ERR_CONNECTION_REFUSED page.
+ * Probes are short-timeout, no-cors and target ONLY the standard loopback
+ * presets (17788 node proxy / 7788 hub) — never any remote host. */
+const PROBE_TIMEOUT_MS = 700;
+const INSTALL_CMD = "curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh";
+let probeGuideAttemptBase = "";
+let probeInFlight = false;
+
+function isLoopbackUrl(rawUrl) {
+  try {
+    return isLoopbackHost(new URL(String(rawUrl)).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/* Probe one local base. Resolves to the base when any HTTP answer is seen.
+ * Dependencies are injectable for unit tests (fetchImpl / ImageCtor / timeoutMs). */
+async function probeLocalBase(baseUrl, deps = {}) {
+  const base = String(baseUrl || "").replace(/\/+$/, "");
+  if (!base) return "";
+  const timeoutMs = Number(deps.timeoutMs) > 0 ? Number(deps.timeoutMs) : PROBE_TIMEOUT_MS;
+  const fetchImpl = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+
+  // Channel 1: no-cors fetch. An opaque response still proves a TCP/HTTP
+  // server answered; refusal / mixed-content / PNA blocking all reject.
+  // Do NOT set redirect:"manual": in Chromium the no-cors + manual combo
+  // fails with TypeError before the request is even sent; default follow is
+  // safe because any redirect target that answers still means a local server
+  // is there (and a dead redirect target simply rejects into the image channel).
+  if (fetchImpl) {
+    let ctrl = null;
+    let timer = 0;
+    try {
+      if (typeof AbortController === "function") {
+        ctrl = new AbortController();
+        timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, timeoutMs);
+      }
+      await fetchImpl(`${base}/?collie_probe=1`, {
+        mode: "no-cors",
+        cache: "no-store",
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
+      return base;
+    } catch {
+      // Refused, timed out, or blocked by the browser — try the image channel.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  // Channel 2: <img> load of the hub icon. Only a positive onload counts;
+  // onerror is ambiguous (closed port and non-image response both error).
+  const ImageCtor = deps.ImageCtor || (typeof Image === "function" ? Image : null);
+  if (ImageCtor) {
+    const ok = await new Promise((resolve) => {
+      let settled = false;
+      let timer = 0;
+      const finish = (v) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(v);
+      };
+      try {
+        const img = new ImageCtor();
+        timer = setTimeout(() => finish(false), timeoutMs);
+        img.onload = () => finish(true);
+        img.onerror = () => finish(false);
+        img.src = `${base}/icon.svg?collie_probe=1`;
+      } catch {
+        finish(false);
+      }
+    });
+    if (ok) return base;
+  }
+  return "";
+}
+
+/* Candidate local bases in preference order: the mode the user selected first,
+ * then the other standard port, so 17788 ↔ 7788 auto-selection is automatic. */
+function localProbeCandidates(preferredBase) {
+  const out = [];
+  for (const b of [preferredBase, PRESET_NODE, PRESET_HUB]) {
+    if (b && !out.includes(b)) out.push(b);
+  }
+  return out;
+}
+
+/* Probe all candidates concurrently; the first that answers wins (array order
+ * preserves the user's selected port as the tie-break preference). */
+async function probeLocalCandidates(preferredBase, deps = {}) {
+  const candidates = localProbeCandidates(preferredBase);
+  const results = await Promise.all(candidates.map(async (base) => ({
+    base,
+    hit: await probeLocalBase(base, deps),
+  })));
+  const found = results.find((r) => r.hit);
+  return found ? found.base : "";
+}
+
+function currentLocalPreferredBase() {
+  if (selectedMode === "hub") return PRESET_HUB;
+  if (selectedMode === "custom") {
+    const input = $("hub-url");
+    const active = (input && input.value.trim()) || customSavedUrl;
+    if (active && isLoopbackUrl(active)) return active;
+  }
+  return PRESET_NODE;
+}
+
+function setPrimaryProbing(on) {
+  const btn = $("open-btn");
+  const text = $("open-btn-text");
+  if (!btn) return;
+  btn.classList.toggle("is-probing", !!on);
+  btn.disabled = !!on;
+  if (text) text.textContent = on ? COPY[currentLang].probe_checking : COPY[currentLang].open_btn;
+  if (!on) syncActionButtons();
+}
+
+function showProbeGuide(attemptedBase) {
+  probeGuideAttemptBase = attemptedBase || currentLocalPreferredBase() || PRESET_NODE;
+  const guide = $("probe-guide");
+  const host = $("probe-fallback-host");
+  if (host) host.textContent = "(" + compactUrlLabel(probeGuideAttemptBase) + ")";
+  if (guide) guide.hidden = false;
+  const copyBtn = $("probe-copy-code-btn");
+  if (copyBtn) copyBtn.classList.remove("done");
+  const copyText = $("probe-copy-code-text");
+  if (copyText) copyText.textContent = COPY[currentLang].copy_code;
+  announce(COPY[currentLang].probe_title);
+  const title = $("probe-guide-title");
+  if (title && typeof title.focus === "function") {
+    requestAnimationFrame(() => { try { title.focus(); } catch {} });
+  }
+}
+
+function hideProbeGuide() {
+  const guide = $("probe-guide");
+  if (guide) guide.hidden = true;
+}
+
+function rememberLocalHit(base) {
+  if (base === PRESET_NODE) {
+    applyHubMode("node", { persist: true });
+  } else if (base === PRESET_HUB) {
+    applyHubMode("hub", { persist: true });
+  } else {
+    writeStored(HUB_URL_KEY, base);
+  }
+}
+
+/* Probe-first desktop local launch. Returns true when a live local base was
+ * found and the launch navigation was triggered; false when the inline guide
+ * is shown instead (the caller must not navigate). */
+async function launchLocalWithProbe(preferredBase) {
+  if (probeInFlight) return false;
+  probeInFlight = true;
+  hideProbeGuide();
+  setPrimaryProbing(true);
+  let hit = "";
+  try {
+    hit = await probeLocalCandidates(preferredBase);
+  } catch {
+    hit = "";
+  } finally {
+    probeInFlight = false;
+    setPrimaryProbing(false);
+  }
+  if (hit) {
+    rememberLocalHit(hit);
+    location.href = buildHttpLaunchUrl(hit, cardState);
+    return true;
+  }
+  showProbeGuide(preferredBase);
+  return false;
 }
 
 function formatRemain(expSec) {
@@ -2438,23 +2974,40 @@ function legacyCopyText(text) {
   return ok;
 }
 
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  return legacyCopyText(text);
+}
+
+// Brief "copied" confirmation on a copy button. Each button owns its own
+// restore timer (stored on the element) so copying one thing never cancels
+// the done-state restore of another copy button.
+function flashCopyDone(btn, label, doneText, restoreText, onRestore) {
+  if (!btn) return;
+  clearTimeout(btn._copyDoneTimer);
+  btn.classList.add("done");
+  if (label && doneText != null) label.textContent = doneText;
+  btn._copyDoneTimer = setTimeout(() => {
+    btn.classList.remove("done");
+    btn._copyDoneTimer = 0;
+    if (label && restoreText != null) label.textContent = restoreText;
+    if (typeof onRestore === "function") onRestore();
+  }, 2200);
+}
+
 async function copyInviteCode({ fromPrimary = false } = {}) {
   if (!cardState.inviteCode) return;
   const dict = COPY[currentLang];
   const btn = fromPrimary ? $("open-btn") : $("copy-code-btn");
   const label = fromPrimary ? $("open-btn-text") : $("copy-code-text");
-  let copied = false;
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    try {
-      await navigator.clipboard.writeText(cardState.inviteCode);
-      copied = true;
-    } catch {}
-  }
-  if (!copied) {
-    copied = legacyCopyText(cardState.inviteCode);
-  }
+  const copied = await copyTextToClipboard(cardState.inviteCode);
 
-  clearTimeout(copyTimer);
   if (!copied) {
     copyGuideState = "failed";
     syncCopyGuide();
@@ -2462,8 +3015,7 @@ async function copyInviteCode({ fromPrimary = false } = {}) {
     return;
   }
 
-  if (btn) btn.classList.add("done");
-  if (label) label.textContent = dict.copied;
+  flashCopyDone(btn, label, dict.copied, null, () => syncActionButtons());
 
   if (isMobileClient) {
     copyGuideState = "copied";
@@ -2474,11 +3026,6 @@ async function copyInviteCode({ fromPrimary = false } = {}) {
     syncCopyGuide();
     announce(dict.copied);
   }
-
-  copyTimer = setTimeout(() => {
-    if (btn) btn.classList.remove("done");
-    syncActionButtons();
-  }, 2200);
 }
 
 function launchPwaDirect({ rememberOnHandoff = true } = {}) {
@@ -2643,7 +3190,7 @@ $("join-toast-close")?.addEventListener("click", () => hideJoinToast({ restoreFo
 $("join-toast")?.addEventListener("mouseenter", () => { toastHover = true; });
 $("join-toast")?.addEventListener("mouseleave", () => { toastHover = false; });
 
-$("hub-form").addEventListener("submit", (e) => {
+$("hub-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!isActionableStatus(cardState.status)) return;
 
@@ -2659,9 +3206,11 @@ $("hub-form").addEventListener("submit", (e) => {
   }
 
   let targetBase = PRESET_NODE;
+  let localPreferred = null;
   if (!isMobileClient && selectedMode === "hub") {
     targetBase = PRESET_HUB;
     writeStored(HUB_URL_KEY, targetBase);
+    localPreferred = PRESET_HUB;
   } else if (selectedMode === "custom") {
     const saved = saveCustomUrl({ collapse: false });
     if (!saved) {
@@ -2675,12 +3224,67 @@ $("hub-form").addEventListener("submit", (e) => {
       return;
     }
     targetBase = saved;
+    // A loopback custom port is still a "this machine" target: probe it first.
+    if (!isMobileClient && isLoopbackUrl(saved)) localPreferred = saved;
   } else {
     targetBase = PRESET_NODE;
     writeStored(HUB_URL_KEY, targetBase);
+    localPreferred = PRESET_NODE;
   }
 
+  // Desktop loopback targets: probe before navigating so a dead port never
+  // lands on the browser's 127.0.0.1 ERR_CONNECTION_REFUSED page.
+  if (localPreferred) {
+    await launchLocalWithProbe(localPreferred);
+    return;
+  }
+
+  // Explicit remote custom URL (and mobile custom URLs, which reject loopback):
+  // keep the original smooth direct-jump behaviour untouched.
   location.href = buildHttpLaunchUrl(targetBase, cardState);
+});
+
+/* Probe-guide action wiring */
+$("probe-retry-btn").addEventListener("click", () => {
+  launchLocalWithProbe(probeGuideAttemptBase || currentLocalPreferredBase());
+});
+
+$("probe-custom-btn").addEventListener("click", () => {
+  $("addr-details").open = true;
+  applyHubMode("custom", { persist: false, focusCustom: true });
+  announce(COPY[currentLang].probe_custom_focus);
+});
+
+$("probe-fallback-btn").addEventListener("click", () => {
+  // Explicit user override: skip probing and navigate straight to the local
+  // address (covers browsers where PNA/mixed-content blocks the probe itself).
+  const base = probeGuideAttemptBase || currentLocalPreferredBase() || PRESET_NODE;
+  location.href = buildHttpLaunchUrl(base, cardState);
+});
+
+$("copy-install-btn").addEventListener("click", async () => {
+  const btn = $("copy-install-btn");
+  const label = $("copy-install-text");
+  const ok = await copyTextToClipboard(INSTALL_CMD);
+  if (!ok) {
+    showJoinToast(COPY[currentLang].copy_failed, { isErr: true, triggerEl: btn });
+    return;
+  }
+  announce(COPY[currentLang].probe_cmd_copied);
+  flashCopyDone(btn, label, COPY[currentLang].probe_cmd_copied, COPY[currentLang].probe_copy_cmd);
+});
+
+$("probe-copy-code-btn").addEventListener("click", async () => {
+  if (!cardState.inviteCode) return;
+  const btn = $("probe-copy-code-btn");
+  const label = $("probe-copy-code-text");
+  const ok = await copyTextToClipboard(cardState.inviteCode);
+  if (!ok) {
+    showJoinToast(COPY[currentLang].copy_failed, { isErr: true, triggerEl: btn });
+    return;
+  }
+  announce(COPY[currentLang].copied);
+  flashCopyDone(btn, label, COPY[currentLang].probe_code_copied, COPY[currentLang].copy_code);
 });
 
 $("pwa-direct-btn").addEventListener("click", () => {
@@ -2704,6 +3308,7 @@ $("manual-parse-btn").addEventListener("click", () => {
 function syncFromHash() {
   copyGuideState = "";
   hideJoinToast();
+  hideProbeGuide();
   cardState = parseCardFromHash(location.hash);
   renderCard();
   syncActionButtons();

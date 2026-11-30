@@ -86,6 +86,51 @@ assert.ok(
 assert.ok(!/\.reply-opt\s*\{[^}]*overflow-wrap:\s*anywhere/.test(cssSrc), ".reply-opt must not use overflow-wrap: anywhere which allows mid-word flex crushing");
 assert.ok(cssSrc.includes(".decision-wrap { margin: 2px 0 6px; display: grid; gap: 7px; min-width: 0; max-width: 100%; }"), ".decision-wrap must constrain grid width to prevent overflow");
 
+// 1f) Plan B head pop: long real catalog scrolls inside the model section so the
+//     context meter + manual handover CTA stay visible; JS clamp coordinates must
+//     neutralize CSS anchor area geometry (otherwise anchor resolution overrides
+//     the clamped phone rect), and phones always take the JS clamp path.
+assert.match(
+  cssSrc,
+  /\.chp-pop:is\(:popover-open, \.chp-fallback-open\)\s*\{[^}]*display:\s*flex;\s*flex-direction:\s*column;/,
+  "open Plan B pop must be a flex column",
+);
+assert.match(
+  cssSrc,
+  /\.chp-pop \.pop-sec-models\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*display:\s*flex;\s*flex-direction:\s*column;/,
+  "model section must be the shrinkable flex middle",
+);
+assert.match(
+  cssSrc,
+  /\.chp-pop \.model-list\s*\{[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/,
+  "model list must scroll internally with min-height:0",
+);
+assert.ok(cssSrc.includes(".chp-pop .pop-sec-ctx { flex: none; }"), "context/handover section must stay pinned (flex:none)");
+assert.match(
+  cssSrc,
+  /\.chp-pop\.is-js-pos\s*\{[^}]*position-area:\s*none;\s*position-anchor:\s*auto;/,
+  "JS clamp class must neutralize anchor area/anchor so explicit left/top win",
+);
+assert.ok(appSrc.includes('class="pop-sec pop-sec-models"') && appSrc.includes('class="pop-sec pop-sec-ctx"'), "pop template must tag model/context sections");
+assert.ok(
+  appSrc.includes("if (!supportsChpNativeAnchor() || window.innerWidth <= 430)"),
+  "phones (<=430px) must always use the JS clamp path on open",
+);
+assert.ok(appSrc.includes("setTimeout(clipClampIfNeeded, 260)"), "anchor path must re-check clipping after the entrance animation settles");
+// Open-time data arrival (async catalog + /api/super/settings) can change
+// which row is aria-checked after the first paint focused the snapshot-model
+// row. The settled refresh must force focus onto the checked radio instead of
+// letting renderCollieHeadPop's focus restore pin the stale row.
+assert.match(
+  appSrc,
+  /function chpFocusInsidePop\(force\) \{[\s\S]*?if \(!force && document\.activeElement && pop\.contains/,
+  "chpFocusInsidePop must support a force flag that bypasses the in-pop focus guard",
+);
+assert.ok(
+  appSrc.includes("chpPopSig = \"\"; renderCollieHeadPop(); chpFocusInsidePop(true);"),
+  "open data-settled refresh must force-focus the aria-checked row",
+);
+
 // ─── 2. Runtime VM Tests ───
 function makeClassList() {
   const set = new Set();

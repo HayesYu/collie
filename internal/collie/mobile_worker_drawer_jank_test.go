@@ -317,6 +317,13 @@ const expose = [
   "    setSup: (s) => { sup = s; },",
   "    setHist: (h) => { hist = h; },",
   "    setView: (v) => { view = v; },",
+  // This harness is scoped to the worker-drawer jank/animation contract. The
+  // Style-A onboarding state machine has its own VM contract and browser
+  // matrix; park it in its settled fallback so its lazy aggregate loader and
+  // catch-path re-render cannot leak unrelated /api/super/* fetches across the
+  // fetch-count windows below (the generic mock answers {} which would make
+  // the aggregate payload invalid and schedule a failure re-render).
+  "    quietOnboarding: () => { onb.loadState = \"fail\"; onb.fetchSeq += 1; },",
   "    openWorkerDrawer, closeWorkerDrawer, drawWdLive, drawWdScreen, fitWdTerm, drawThread,",
   "    prefetchWdHistory, prefetchWdFromTarget, isWdSheetPrepping,",
   "    isWdSlidePending, isWdSheetAnimating, isAnyMobileSheetAnimating, scheduleLiveUpdates,",
@@ -355,6 +362,7 @@ T.setSup({
 T.setHist([
   { id: "h-wk-hist", name: "wk-hist", kind: "agy", session: "sess-1", cwd: "/tmp/work" },
 ]);
+T.quietOnboarding();
 
 // ─── 3a) openWorkerDrawer flushes pending --vh timer, primes Frame-0 GPU layer & #wd-live working strip, skips kbFlip, defers live updates ───
 T.setPendingVH("780px");
@@ -517,6 +525,9 @@ assert.equal(term.buffer.active.viewportY, 10, "scrolled-up terminal preserves s
   T.setWdMode("chat");
   nowMs = 5000;
   fetchCalls = [];
+  // The prefetch contract counts transcript requests only; unrelated background
+  // catalog/settings fetches from the persistent super render are not part of it.
+  const transcriptCalls = () => fetchCalls.filter((u) => String(u).includes("/api/transcript"));
   nextTranscriptResp = {
     messages: Array.from({ length: 24 }, (_, i) => ({
       kind: i % 2 === 0 ? "user" : "assistant",
@@ -526,7 +537,7 @@ assert.equal(term.buffer.active.viewportY, 10, "scrolled-up terminal preserves s
   };
   T.prefetchWdHistory({ id: "h-wk-hist", name: "wk-hist", kind: "agy", session: "sess-1", cwd: "/tmp/work" });
   await new Promise((r) => setImmediate(r));
-  assert.equal(fetchCalls.length, 1, "prefetchWdHistory fires exactly one /api/transcript request");
+  assert.equal(transcriptCalls().length, 1, "prefetchWdHistory fires exactly one /api/transcript request; calls=" + JSON.stringify(fetchCalls));
 
   // 100ms later user finger lifts -> click opens worker drawer
   nowMs = 5100;
@@ -536,7 +547,7 @@ assert.equal(term.buffer.active.viewportY, 10, "scrolled-up terminal preserves s
   trackReflow = false;
   const wdThread = getEl("#wd-thread");
   assert.equal(reflowReads.length, 0, "prefetched mobile openWorkerDrawer triggers 0 synchronous forced reflows: " + reflowReads.join(","));
-  assert.equal(fetchCalls.length, 1, "recent (<3s) prefetched transcript skips redundant /api/transcript request");
+  assert.equal(transcriptCalls().length, 1, "recent (<3s) prefetched transcript skips redundant /api/transcript request; calls=" + JSON.stringify(fetchCalls));
   assert.ok(!wdThread.innerHTML.includes("thread-skel"), "prefetched mobile open mounts real tail content on Frame 0 instead of skeleton");
   assert.ok(wdThread.innerHTML.includes("Worker message #24"), "Frame-0 tail includes latest message #24");
   assert.ok(!wdThread.innerHTML.includes("Worker message #1<"), "Frame-0 tail defers older messages above viewport until slide settles");
@@ -571,7 +582,13 @@ assert.equal(term.buffer.active.viewportY, 10, "scrolled-up terminal preserves s
   const origFetch = ctx.fetch;
   ctx.fetch = (url) => {
     fetchCalls.push(String(url));
-    return new Promise((res) => { resolveCold = res; });
+    // Only the cold transcript is held pending; unrelated background fetches
+    // (model catalog / settings from the persistent super render) must pass
+    // through to the generic mock so they cannot overwrite resolveCold.
+    if (String(url).includes("/api/transcript")) {
+      return new Promise((res) => { resolveCold = res; });
+    }
+    return origFetch(url);
   };
   T.openWorkerDrawer({ worker: "wk-cold", histId: "h-wk-cold" });
   flushKind("raf");

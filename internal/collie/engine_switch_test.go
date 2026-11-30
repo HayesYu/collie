@@ -1,0 +1,343 @@
+package collie
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// waitRouterFilesSettled waits for the handler's fire-and-forget
+// writeRouterFiles goroutine to finish: router/.claude/settings.json is the
+// last file it writes, and its mtime must stay unchanged across several
+// polls so no earlier switch goroutine is still landing writes. This keeps
+// t.TempDir cleanup from racing the async side effect.
+func waitRouterFilesSettled(t *testing.T, dir string) {
+	t.Helper()
+	marker := filepath.Join(dir, "router", ".claude", "settings.json")
+	deadline := time.Now().Add(5 * time.Second)
+	var lastMod time.Time
+	stable := 0
+	for time.Now().Before(deadline) {
+		if fi, err := os.Stat(marker); err == nil {
+			if !fi.ModTime().Equal(lastMod) {
+				lastMod = fi.ModTime()
+				stable = 0
+			} else {
+				stable++
+				if stable >= 6 {
+					return
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("router files did not settle at %s", marker)
+}
+
+// engineTestLookup builds a deterministic binary resolver from a set of
+// installed canonical bin names.
+func engineTestLookup(installed ...string) func(string) string {
+	have := map[string]bool{}
+	for _, b := range installed {
+		have[b] = true
+	}
+	return func(name string) string {
+		if have[name] {
+			return "/fake/bin/" + name
+		}
+		return ""
+	}
+}
+
+func engineSwitchRequest(t *testing.T, srv *Server, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	mux := http.NewServeMux()
+	srv.superRoutes(mux)
+	var r *http.Request
+	if body == "" {
+		r = httptest.NewRequest(method, path, nil)
+	} else {
+		r = httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+	}
+	r.Header.Set("Authorization", "Bearer handover-test-tok")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, r)
+	return rec
+}
+
+func decodeEngineBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode response %q: %v", rec.Body.String(), err)
+	}
+	return out
+}
+
+func TestRouterEngineViewsDetection(t *testing.T) {
+	t.Parallel()
+
+	views := routerEngineViews(engineTestLookup("agy", "claude"))
+	if len(views) != 3 {
+		t.Fatalf("views len = %d, want 3 (fixed web-kind order)", len(views))
+	}
+	wantKinds := []string{"claude", "codex", "antigravity"}
+	for i, want := range wantKinds {
+		if views[i].Kind != want {
+			t.Fatalf("views[%d].Kind = %q, want %q", i, views[i].Kind, want)
+		}
+	}
+	byKind := map[string]RouterEngineView{}
+	for _, v := range views {
+		byKind[v.Kind] = v
+	}
+	if !byKind["claude"].Installed || byKind["claude"].Bin != "/fake/bin/claude" {
+		t.Fatalf("claude view wrong: %+v", byKind["claude"])
+	}
+	if byKind["codex"].Installed {
+		t.Fatalf("codex should be missing: %+v", byKind["codex"])
+	}
+	if !byKind["antigravity"].Installed || byKind["antigravity"].Label != "Antigravity" {
+		t.Fatalf("antigravity view wrong: %+v", byKind["antigravity"])
+	}
+
+	// A nil lookup must not panic and reports nothing installed.
+	for _, v := range routerEngineViews(nil) {
+		if v.Installed {
+			t.Fatalf("nil lookup reported installed %+v", v)
+		}
+	}
+}
+
+func TestSuperRouterEnginesEndpoint(t *testing.T) {
+	t.Parallel()
+
+	srv, sp := newHandoverTestSuper(t)
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex")
+	sp.st.Settings.RouterKind = "antigravity"
+
+	rec := engineSwitchRequest(t, srv, http.MethodGet, "/api/super/engines", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET engines status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeEngineBody(t, rec)
+	if body["current"] != "antigravity" {
+		t.Fatalf("current = %v, want antigravity", body["current"])
+	}
+	engines, ok := body["engines"].([]any)
+	if !ok || len(engines) != 3 {
+		t.Fatalf("engines = %#v, want 3 installed", body["engines"])
+	}
+	first := engines[0].(map[string]any)
+	if first["kind"] != "claude" || first["installed"] != true {
+		t.Fatalf("first engine = %#v", first)
+	}
+
+	// Only one installed -> the UI contract is a static label; the API still
+	// returns the single view so the frontend can branch on length.
+	srv.engineLookup = engineTestLookup("agy")
+	rec = engineSwitchRequest(t, srv, http.MethodGet, "/api/super/engines", "")
+	body = decodeEngineBody(t, rec)
+	engines = body["engines"].([]any)
+	if len(engines) != 1 || engines[0].(map[string]any)["kind"] != "antigravity" {
+		t.Fatalf("single-engine list = %#v", body["engines"])
+	}
+}
+
+func TestSuperSwitchRouterEngineValidation(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newHandoverTestSuper(t)
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex")
+
+	// Unknown / bridge kinds are rejected as invalid_engine.
+	for _, kind := range []string{"", "doubao", "cursor", "pi", "omp", "gemini"} {
+		rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+			`{"kind":"`+kind+`","confirm":true}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("kind %q: status = %d, want 400", kind, rec.Code)
+		}
+		if code := decodeEngineBody(t, rec)["code"]; code != "invalid_engine" {
+			t.Fatalf("kind %q: code = %v, want invalid_engine", kind, code)
+		}
+	}
+
+	// Missing explicit confirmation is a 409 confirm_required and must be
+	// checked before the installed gate.
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","confirm":false}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("no-confirm status = %d, want 409", rec.Code)
+	}
+	if code := decodeEngineBody(t, rec)["code"]; code != "confirm_required" {
+		t.Fatalf("no-confirm code = %v, want confirm_required", code)
+	}
+
+	// An engine not present on this machine is rejected.
+	srv.engineLookup = engineTestLookup("claude")
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5","confirm":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("not-installed status = %d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	if code := decodeEngineBody(t, rec)["code"]; code != "engine_not_installed" {
+		t.Fatalf("not-installed code = %v, want engine_not_installed", code)
+	}
+
+	// Malformed JSON is a 400 from decode.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine", `{not json`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad json status = %d, want 400", rec.Code)
+	}
+}
+
+func TestSuperSwitchRouterEnginePersistsAndRestarts(t *testing.T) {
+	t.Parallel()
+
+	srv, sp := newHandoverTestSuper(t)
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex")
+	sp.st.Settings.RouterKind = "antigravity"
+	sp.st.Settings.RouterModel = "agy-old-model"
+
+	// Fresh fixture has no herdr -> preflight is router_down: settings persist
+	// and the handler takes the non-blocking direct-restart mode.
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5.1","effort":"high","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("switch status = %d, want 202 body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeEngineBody(t, rec)
+	if body["mode"] != "restart" || body["switched"] != true {
+		t.Fatalf("response = %#v, want mode restart switched true", body)
+	}
+	if body["kind"] != "codex" || body["current"] != "codex" {
+		t.Fatalf("response kind/current = %v/%v", body["kind"], body["current"])
+	}
+
+	sp.mu.Lock()
+	got := sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "codex" {
+		t.Fatalf("persisted RouterKind = %q, want codex", got.RouterKind)
+	}
+	if got.RouterModel != "gpt-5.1" {
+		t.Fatalf("persisted RouterModel = %q, want gpt-5.1", got.RouterModel)
+	}
+	if got.RouterEffort != effectiveEffort("codex", "gpt-5.1", "high") {
+		t.Fatalf("persisted RouterEffort = %q, want normalized high", got.RouterEffort)
+	}
+
+	// An empty model selects the engine default rather than a stale model.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"claude","model":"","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("second switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "claude" || got.RouterModel != "" {
+		t.Fatalf("default-model persist = kind %q model %q", got.RouterKind, got.RouterModel)
+	}
+
+	// Same-kind request is a model-only update: 200 mode=model, no restart.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"claude","model":"claude-sonnet-4-5","confirm":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-kind status = %d, want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	body = decodeEngineBody(t, rec)
+	if body["mode"] != "model" || body["switched"] != false {
+		t.Fatalf("same-kind response = %#v", body)
+	}
+
+	waitRouterFilesSettled(t, sp.dir)
+}
+
+func TestSuperSwitchRouterEngineBusyPreventsMutation(t *testing.T) {
+	t.Parallel()
+
+	srv, sp := newHandoverTestSuper(t)
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex")
+	sp.st.Settings.RouterKind = "antigravity"
+	sp.st.Settings.RouterModel = "keep-me"
+
+	// An in-flight handover is rejected by preflight BEFORE persistence.
+	sp.handover = &handover{at: time.Now(), kind: "agy", session: "s", pct: 10}
+	rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","model":"gpt-5","confirm":true}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("busy status = %d, want 409 body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeEngineBody(t, rec)
+	if body["code"] != "handover_in_progress" {
+		t.Fatalf("busy code = %v, want handover_in_progress", body["code"])
+	}
+	sp.mu.Lock()
+	got := sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "antigravity" || got.RouterModel != "keep-me" {
+		t.Fatalf("settings mutated under busy guard: %+v", got)
+	}
+
+	// Hub self-update window maps to 503 hub_updating and also leaves settings.
+	sp.handover = nil
+	sp.hubUpdating = true
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"codex","confirm":true}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("updating status = %d, want 503", rec.Code)
+	}
+	if code := decodeEngineBody(t, rec)["code"]; code != "hub_updating" {
+		t.Fatalf("updating code = %v, want hub_updating", code)
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "antigravity" {
+		t.Fatalf("settings mutated under hub-updating guard: %+v", got)
+	}
+}
+
+func TestWriteHandoverErrorMapping(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		err    error
+		code   string
+		status int
+	}{
+		{ErrHandoverInProgress, "handover_in_progress", http.StatusConflict},
+		{ErrHandoverRouterBusy, "router_busy", http.StatusConflict},
+		{ErrHandoverHubUpdating, "hub_updating", http.StatusServiceUnavailable},
+		{ErrHandoverRouterDown, "router_down", http.StatusServiceUnavailable},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		writeHandoverError(rec, tc.err)
+		if rec.Code != tc.status {
+			t.Fatalf("%v: status = %d, want %d", tc.err, rec.Code, tc.status)
+		}
+		body := decodeEngineBody(t, rec)
+		if body["code"] != tc.code {
+			t.Fatalf("%v: code = %v, want %s", tc.err, body["code"], tc.code)
+		}
+	}
+
+	// An unwrapped generic failure maps to 502 handover_failed.
+	rec := httptest.NewRecorder()
+	writeHandoverError(rec, errors.New("deliver prompt: boom"))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("generic status = %d, want 502", rec.Code)
+	}
+	if code := decodeEngineBody(t, rec)["code"]; code != "handover_failed" {
+		t.Fatalf("generic code = %v, want handover_failed", code)
+	}
+}

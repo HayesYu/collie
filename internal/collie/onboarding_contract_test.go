@@ -1,0 +1,658 @@
+package collie
+
+import (
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestWebOnboardingStyleAContracts pins the #t16604 Style A centered
+// frameless onboarding wiring (web/app.js + app.css + i18n.js + index.html
+// boot watchdog from #t16637) and the additive Go API contract in
+// onboarding.go / superapi.go. It also runs the real app.js IIFE in a Node VM
+// with a mocked DOM and programmable fetch to render all four phases and drive
+// the launch/rescan actions, asserting the exact request bodies. The browser
+// matrix in the verify harness then exercises real clicks, themes and the
+// watchdog abort/reload flow.
+func TestWebOnboardingStyleAContracts(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+(async () => {
+  const fs = require("fs");
+  const vm = require("vm");
+  const assert = require("assert");
+
+  const appSrc = fs.readFileSync("web/app.js", "utf8");
+  const cssSrc = fs.readFileSync("web/app.css", "utf8");
+  const htmlSrc = fs.readFileSync("web/index.html", "utf8");
+  const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+  const onbGo = fs.readFileSync("internal/collie/onboarding.go", "utf8");
+  const supGo = fs.readFileSync("internal/collie/superapi.go", "utf8");
+  const srvGo = fs.readFileSync("internal/collie/server.go", "utf8");
+  const superGo = fs.readFileSync("internal/collie/super.go", "utf8");
+  const engGo = fs.readFileSync("internal/collie/engine_switch.go", "utf8");
+
+  // ─── A. app.js module + integration contract ───────────────────────────
+  for (const fn of [
+    "const onb = {",
+    "function onbPhase()",
+    "function onbActive(historyFree)",
+    "function onbHistoryFree(entries)",
+    "async function loadOnboarding(force, silent)",
+    "function renderOnboardingItem()",
+    "function onbRenderReady(enterCls)",
+    "function onbRenderPick(enterCls)",
+    "function onbRenderNone(enterCls)",
+    "function onbRenderFail(enterCls)",
+    "function onbRetryHint(code, kind)",
+    "function onbEnsureBound()",
+    "async function onbThreadClick(e)",
+    "function onbOpenHeadPop()",
+    "async function onbLaunchEngine(kind, model, opts = {})",
+    "async function onbRetryLaunch()",
+    "async function onbRescan()",
+    "function applyOnbComposer(phase)",
+    "function onbItemSig()",
+    "function onbDiagnosticText()",
+  ]) {
+    assert.ok(appSrc.includes(fn), "missing onboarding symbol: " + fn);
+  }
+  for (const hook of [
+    "data-onb-open-pop", "data-onb-select", "data-onb-model", "data-onb-launch",
+    "data-onb-quick-launch", "data-onb-copy-cli", "data-onb-goto-pick",
+    "data-onb-rescan", "data-onb-copy-diag", "data-onb-switch-recover", "data-onb-retry",
+  ]) {
+    assert.ok(appSrc.includes(hook), "missing DOM hook " + hook);
+  }
+  // API contracts: aggregate + rescan + reused confirmed switch/restart.
+  assert.ok(appSrc.includes('api("/api/super/onboarding", { timeout: 8000 })'),
+    "aggregate GET must be bounded by an 8s timeout");
+  assert.ok(appSrc.includes("for (let attempt = 0; attempt < 2; attempt += 1)"),
+    "aggregate GET must retry exactly once before falling back");
+  assert.ok(appSrc.includes('api("/api/super/onboarding/detect", { method: "POST" })'), "must POST /api/super/onboarding/detect");
+  assert.ok(appSrc.includes('body: { kind: wk, model: model || "", effort: "", confirm: true }'),
+    "launch must POST the confirmed engine contract with empty effort");
+  assert.ok(appSrc.includes('api("/api/super/router/restart", { method: "POST", body: {} })'),
+    "retry must POST /api/super/router/restart");
+  // Ready pill drives the REAL header popover trigger (native popover path).
+  assert.ok(appSrc.includes("const btn = chpBtnEl();") && appSrc.includes("btn.click()"),
+    "ready pill must click the canonical #collie-head-btn");
+  assert.ok(appSrc.includes("chpPopEl()") && appSrc.includes('pop.showPopover()'),
+    "ready pill must fall back to showPopover");
+  // Idea buttons keep the existing [data-idea] delegation (no competing handler).
+  assert.ok(appSrc.includes('class="idea-btn" data-idea="${esc(tx(idea.promptKey, idea.promptZh))}"'),
+    "ready ideas must render data-idea prompts through the existing delegation");
+  // Activation gate: real collie view, past pre-auth cache boot, history-free.
+  assert.ok(appSrc.includes('const onbHistoryFreeNow = onbHistoryFree(allEntries);'), "must compute history-free gate");
+  assert.ok(appSrc.includes('const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);'),
+    "activation must require view=collie, !cachePreAuth and history-free");
+  assert.ok(appSrc.includes("if (onbActiveNow && onb.loadState === \"\") loadOnboarding();"),
+    "must lazy-load the aggregate on first active render");
+  assert.ok(appSrc.includes("applyOnbComposer(onbActiveNow ? onbPhase() : \"inactive\");"),
+    "every render must sync the marker-owned composer gate");
+  assert.ok(appSrc.includes('onbActiveNow ? onbBodyPart() : "onb-off"'), "body key must include the onboarding fingerprint");
+  assert.ok(appSrc.includes('key: "__onboarding__"') && appSrc.includes("render: renderOnboardingItem"),
+    "empty chat must mount the single __onboarding__ item");
+  assert.ok(appSrc.includes('} else if (isEmptyChat) {\n        items.push({\n          key: "__hello__",'),
+    "legacy hello must remain the fallback for inactive/non-empty renders");
+  // Stable code map drives all localized fail copies (no dynamic tx key concatenation).
+  for (const code of ["not_installed", "auth", "rate", "quota", "network", "launch_failed", "unknown"]) {
+    assert.ok(appSrc.includes('"' + code + '"'), "onb code map missing " + code);
+  }
+  // Stale-error guard for launch/retry watcher.
+  assert.ok(appSrc.includes("launchErrSig") && appSrc.includes("sig !== onb.launchErrSig"),
+    "launch watcher must ignore the pre-launch stale router error signature");
+  // Watchdog cancel hook is the first statement after strict mode.
+  assert.ok(appSrc.includes('try { window.__collieBootWatchdog?.cancel?.(); } catch {}'),
+    "app.js must cancel the boot watchdog immediately on execution");
+  // The details toggle event is non-bubbling in Chromium/Firefox; the
+  // thread delegate must subscribe in capture phase so onb.diagOpen survives
+  // the re-renders that rebuild the details element (copy-diag / launch / alt).
+  assert.ok(/box\.addEventListener\("toggle", \(e\) => \{[\s\S]*?\}, true\);/.test(appSrc),
+    "details toggle delegate must be registered with capture=true");
+
+  // ─── B. index.html boot watchdog (#t16637) ───────────────────────────
+  for (const needle of [
+    'box.id = "boot-watchdog"', "boot-watchdog-reload", "__collieBootWatchdog",
+    "TIMEOUT_MS = 3500", 'box.setAttribute("role", "alert")',
+    "页面资源加载失败", "Failed to load Collie",
+    "重新加载", "Reload", "location.reload()",
+    'rootVisible("app")', 'rootVisible("login")',
+    ':root[data-theme="dark"] #boot-watchdog',
+    ':root:not([data-theme="light"]) #boot-watchdog',
+    "watchdogLang",
+  ]) {
+    assert.ok(htmlSrc.includes(needle), "index.html watchdog missing: " + needle);
+  }
+  // The watchdog block must precede the bundle script so the timer is armed
+  // before /app.js is requested.
+  const wdPos = htmlSrc.indexOf("__collieBootWatchdog");
+  const appJsPos = htmlSrc.indexOf('src="/app.js"');
+  assert.ok(wdPos > 0 && appJsPos > wdPos, "watchdog inline block must appear before /app.js script tag");
+
+  // ─── C. CSS contract ────────────────────────────────────────────────────
+  for (const sel of [
+    ".onb-shell", ".onb-shell.is-ready-shell", ".onb-surface", ".onb-mark-wrap",
+    ".onb-mark-wrap.is-lg", ".onb-mark-wrap.is-muted", ".onb-head-center",
+    ".onb-head-left", ".onb-title", ".onb-sub", ".onb-ready-sub",
+    ".ready-status-btn", ".ready-engine-name", ".ready-switch-hint", ".onb-chev",
+    ".ready-ideas", ".onb-shell .idea-btn", ".idea-btn-arrow", ".onb-loading-row",
+    ".btn-spin", "@keyframes onb-spin", "@keyframes onb-enter",
+    ".engine-list", ".engine-row", ".engine-row.is-selected", ".engine-row-btn",
+    ".radio-circle", ".engine-info", ".engine-name-line", ".engine-name",
+    ".engine-cmd", ".engine-rec-pill", ".engine-sub", ".engine-state-tag",
+    ".engine-models-bar", ".engine-models-label", ".model-chip",
+    '.model-chip[aria-pressed="true"]',
+    ".onb-foot", ".onb-foot-note", ".onb-shell .btn.sm",
+    ".cli-list", ".cli-row", ".cli-left", ".cli-text", ".cli-name-row",
+    ".cli-name", ".cli-bin", ".cli-status-txt", ".cli-copy-btn", ".cli-copy-btn.is-copied",
+    ".cli-state-ok", ".cli-found-banner", ".cli-found-msg",
+    ".err-pill", ".tech-details", ".tech-details > summary", ".tech-pre",
+    ".tech-foot", ".tech-hint", ".alt-section", ".alt-label", ".alt-grid",
+    ".alt-btn", ".alt-btn.is-primary-alt", ".alt-btn-left", ".alt-btn-txt",
+    ".alt-btn-name", ".alt-btn-sub", ".alt-btn-cta", ".alt-btn.is-alt-active",
+    ".alt-cta-spin", ".tech-foot code.tech-cmd", ".fail-actions",
+    ".composer.is-onb-gated",
+  ]) {
+    assert.ok(cssSrc.includes(sel), "app.css missing selector/rule: " + sel);
+  }
+  // Entrance motion is gated behind reduced-motion: no-preference and the
+  // reduced block disables the entrance/spinner.
+  const onbCssAll = cssSrc.slice(cssSrc.indexOf("#t16604 Style A"));
+  assert.match(onbCssAll, /@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\.onb-shell\.is-entering\s*\{\s*animation:\s*onb-enter\s+\.42s/,
+    "onb enter animation must be motion-gated");
+  assert.ok(cssSrc.includes("@media (prefers-reduced-motion: reduce) {\n  .onb-shell.is-entering { animation: none; }\n  .btn-spin { animation: none; }\n}"),
+    "reduced-motion block must disable onb entrance and spinner");
+  // Mobile stacking for the foot CTA and fail actions.
+  assert.ok(cssSrc.includes("@media (max-width: 640px)"), "must ship a <=640px onboarding media block");
+  assert.match(cssSrc, /\.onb-foot \{ flex-direction: column; align-items: stretch; \}/,
+    "mobile foot must stack and stretch the primary CTA");
+  // Theme tokens only (no hardcoded theme colors in the onboarding section).
+  const onbCss = cssSrc.slice(cssSrc.indexOf("#t16604 Style A"));
+  assert.ok(onbCss.includes("var(--danger-soft)") && onbCss.includes("var(--ok-soft)")
+    && onbCss.includes("color-mix(in srgb, var(--danger) 30%"), "fail/none surfaces must use theme tokens");
+
+  // ─── D. i18n: every onb key referenced from app.js is bilingual + parity ─
+  const storage = new Map();
+  const i18nDoc = {
+    documentElement: { lang: "", dataset: {}, setAttribute() {}, getAttribute() { return null; } },
+    title: "Collie", querySelectorAll: () => [], querySelector: () => null, getElementById: () => null,
+  };
+  const i18nWin = {
+    navigator: { language: "zh-CN", languages: ["zh-CN"] },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    document: i18nDoc, addEventListener() {}, dispatchEvent() {},
+    console, Math, Date, JSON, Set, Map, RegExp, Object, Array, String, Number, Boolean, Error,
+    Intl: { DateTimeFormat: function () { return { resolvedOptions: () => ({ locale: "zh-CN" }) }; } },
+  };
+  i18nWin.window = i18nWin; i18nWin.globalThis = i18nWin;
+  vm.runInNewContext(i18nSrc, i18nWin, { filename: "web/i18n.js" });
+  const I = i18nWin.CollieI18n;
+  const usedKeys = new Set([...appSrc.matchAll(/["'](collie\.onb\.[A-Za-z0-9_.]+)["']/g)].map((m) => m[1]));
+  assert.ok(usedKeys.size >= 80, "expected ~87 referenced onb keys, got " + usedKeys.size);
+  for (const k of usedKeys) {
+    assert.ok(Object.prototype.hasOwnProperty.call(I.D.zh, k), "missing zh i18n key " + k);
+    assert.ok(Object.prototype.hasOwnProperty.call(I.D.en, k), "missing en i18n key " + k);
+    const zp = [...String(I.D.zh[k]).matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+    const ep = [...String(I.D.en[k]).matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+    assert.deepEqual(zp, ep, "placeholder parity mismatch for " + k);
+  }
+  // Exact approved copies (prototype / task mandate).
+  assert.equal(I.D.zh["collie.onb.launch"], "用它启动 Collie");
+  assert.equal(I.D.zh["collie.onb.failBadge.auth"], "凭据已过期");
+  assert.equal(I.D.zh["collie.onb.failTitle.auth"], "{engine} 登录态已过期");
+  assert.equal(I.D.zh["collie.onb.launchStarting"], "正在启动…");
+  assert.equal(I.D.en["collie.onb.launchStarting"], "Starting…");
+  assert.equal(I.D.zh["collie.onb.readyPrefix"], "Collie 已就绪");
+  assert.equal(I.D.zh["collie.onb.idea1Prompt"], "看一下工作区里最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。");
+  assert.equal(I.D.zh["collie.onb.idea2Prompt"], "每天早上 9 点帮我看一下各个任务的进展，有卡住的就告诉我。");
+  assert.equal(I.D.zh["collie.onb.idea3Prompt"], "帮我把今天的待办按优先级理顺，拆出可以并行交给 agent 做的部分。");
+  assert.equal(I.D.zh["collie.onb.composer.pick"], "选好引擎并启动后，即可在这里直接对话…");
+  assert.ok(I.D.en["collie.onb.idea1Prompt"].includes("three projects"), "en idea1 prompt must match approved intent");
+
+  // ─── E. Go additive API + error-code wiring ────────────────────────────
+  assert.ok(onbGo.includes("type RouterErrorView struct") && onbGo.includes('json:"code"'),
+    "RouterErrorView must be the stable code contract");
+  assert.ok(onbGo.includes("func (s *Server) superOnboarding("), "GET handler");
+  assert.ok(onbGo.includes("func (s *Server) superOnboardingDetect("), "POST detect handler");
+  assert.ok(onbGo.includes("func classifyRouterErrorCode(detail string) string"), "code classifier");
+  for (const code of ["not_installed", "auth", "rate", "quota", "network", "launch_failed", "unknown"]) {
+    assert.ok(onbGo.includes('return "' + code + '"'), "classifier must emit " + code);
+  }
+  assert.ok(supGo.includes('api("GET /api/super/onboarding", s.superOnboarding)'), "route GET onboarding");
+  assert.ok(supGo.includes('api("POST /api/super/onboarding/detect", s.superOnboardingDetect)'), "route POST detect");
+  assert.ok(supGo.includes("Error *RouterErrorView") && supGo.includes('json:"error,omitempty"'), "routerView must embed error");
+  assert.ok(supGo.includes("v.Router.Error = sp.routerErr"), "snapshot must carry sp.routerErr");
+  assert.ok(srvGo.includes("onbVersionProbe func(bin, path string) string"), "Server must carry the version-probe seam");
+  assert.match(superGo, /routerErr\s+\*RouterErrorView/, "Super must hold the mutable router error");
+  assert.ok(engGo.includes("sp.routerErr = nil"), "engine switch must clear the router error");
+  assert.ok(onbGo.includes('InstallCmd: "npm i -g @anthropic-ai/claude-code"')
+    && onbGo.includes('InstallCmd: "npm i -g @openai/codex"')
+    && onbGo.includes('InstallCmd: "brew install antigravity-cli"')
+    && onbGo.includes('InstallCmd: "curl https://cursor.com/install -fsS | bash"'),
+    "catalog install commands must match the approved prototype exactly");
+
+  // ─── F. Node VM behavioral smoke: four phases + actions + boundary ──────
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...cs) => cs.forEach((c) => c && set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+      contains: (c) => set.has(c),
+    };
+  }
+  function makeEl(id) {
+    const listeners = new Map();
+    const attrs = new Map();
+    const el = {
+      id, tagName: "DIV", value: "", textContent: "", innerHTML: "", hidden: false,
+      disabled: false, checked: false, className: "", title: "",
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {}, classList: makeClassList(), children: [],
+      scrollTop: 0, scrollHeight: 200, clientHeight: 200, offsetWidth: 400,
+      offsetParent: {}, isConnected: true, _qs: {}, _qsa: {},
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      removeEventListener() {},
+      dispatch(type, ev = {}) {
+        const e = { type, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of [...(listeners.get(type) || [])]) fn(e);
+        return e;
+      },
+      querySelector(sel) { if (el._qs[sel]) return el._qs[sel]; const child = makeEl(id + ":" + sel); el._qs[sel] = child; return child; },
+      querySelectorAll(sel) { return el._qsa[sel] || []; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? ""; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      closest() { return null; }, contains() { return false; },
+      append() {}, remove() {}, after() {}, focus() {}, click() {}, scrollIntoView() {},
+      getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
+    };
+    return el;
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const CLI_ROWS = {
+    claude: { id: "claude", name: "Claude Code", bin: "claude", kind: "claude", router: true, recommended: true, install_cmd: "npm i -g @anthropic-ai/claude-code", installed: true, path: "/fake/claude", version: "claude 1.0" },
+    codex: { id: "codex", name: "Codex", bin: "codex", kind: "codex", router: true, install_cmd: "npm i -g @openai/codex", installed: true, path: "/fake/codex", version: "codex 0.2" },
+    agy: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: "brew install antigravity-cli", installed: true, path: "/fake/agy", version: "agy 0.9" },
+    cursor: { id: "cursor", name: "Cursor", bin: "cursor-agent", router: false, install_cmd: "curl https://cursor.com/install -fsS | bash", installed: false },
+    claudeMissing: { id: "claude", name: "Claude Code", bin: "claude", kind: "claude", router: true, recommended: true, install_cmd: "npm i -g @anthropic-ai/claude-code", installed: false },
+    codexMissing: { id: "codex", name: "Codex", bin: "codex", kind: "codex", router: true, install_cmd: "npm i -g @openai/codex", installed: false },
+    agyMissing: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: "brew install antigravity-cli", installed: false },
+  };
+  const ENG = {
+    claude: { kind: "claude", label: "Claude Code", bin: "/fake/claude", installed: true },
+    codex: { kind: "codex", label: "Codex", bin: "/fake/codex", installed: true },
+    agy: { kind: "antigravity", label: "Antigravity", bin: "/fake/agy", installed: true },
+  };
+  const MODELS = {
+    claude: { models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4.5" }], default: "claude-sonnet-4" },
+    codex: { models: [{ id: "codex-model-1", label: "Codex Model One" }], default: "codex-model-1" },
+    agy: { models: [{ id: "agy-model-x", label: "Antigravity 2.0" }], default: "agy-model-x" },
+  };
+
+  function makeHarness(routes) {
+    const bySel = new Map();
+    function getEl(sel) {
+      if (!bySel.has(sel)) {
+        const el = makeEl(sel);
+        el.parentElement = makeEl(sel + ":parent");
+        bySel.set(sel, el);
+      }
+      return bySel.get(sel);
+    }
+    for (const [formSel, inputSel] of [["#super-composer", "#super-input"]]) {
+      const f = getEl(formSel);
+      f._qs["textarea"] = getEl(inputSel);
+      f._qs[".send"] = makeEl(formSel + " .send");
+    }
+    const storage = new Map();
+    const copied = [];
+    const fetchLog = [];
+    const doc = {
+      documentElement: makeEl("html"), body: makeEl("body"), hidden: false, hasFocus: () => true,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (sel) => (sel === "dialog[open]" ? null : getEl(sel)),
+      querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+    };
+    const ctx = {
+      console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
+      setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, queueMicrotask,
+      requestAnimationFrame: (fn) => { fn(Date.now()); return 1; }, cancelAnimationFrame() {},
+      document: doc,
+      location: { hash: "#/collie", origin: "http://127.0.0.1:8080", href: "http://127.0.0.1:8080/#/collie", pathname: "/", search: "" },
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      navigator: { platform: "Linux", language: "zh-CN", languages: ["zh-CN"], clipboard: { writeText: async (t) => { copied.push(String(t)); } } },
+      isSecureContext: true, innerWidth: 1440, innerHeight: 900,
+      visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
+      CSS: { escape: (s) => String(s), supports: () => true },
+      HTMLDialogElement: { prototype: {} },
+      Blob, Uint8Array, TextEncoder, atob, AbortController,
+      crypto: { randomUUID: () => "onb-uuid" }, performance: { now: () => 0 },
+      Event: class Event { constructor(t) { this.type = t; } },
+      CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d && d.detail; } },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      IntersectionObserver: class { observe() {} disconnect() {} },
+      EventSource: class { addEventListener() {} close() {} },
+      Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+      localStorage: {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => storage.set(k, String(v)),
+        removeItem: (k) => storage.delete(k),
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+      fetch: async (url, opts) => {
+        const u = String(url);
+        fetchLog.push({ url: u, method: (opts && opts.method) || "GET", body: (opts && opts.body) || null });
+        // F5 fault injection: the first N aggregate GET attempts reject with a
+        // network error so the bounded single-retry path is exercised.
+        if (u.indexOf("/api/super/onboarding") >= 0 && u.indexOf("/detect") < 0
+          && Number(routes.onbFailCalls || 0) > 0) {
+          routes.onbFailCalls -= 1;
+          throw new Error("simulated network reset");
+        }
+        let payload = { ok: true };
+        if (u.indexOf("/api/super/onboarding/detect") >= 0) payload = routes.detect || routes.onb;
+        else if (u.indexOf("/api/super/onboarding") >= 0) payload = routes.onb;
+        else if (u.indexOf("/api/models") >= 0) {
+          if (routes.modelsFail) throw new Error("simulated models catalog reset");
+          const kind = new URL(u, "http://x").searchParams.get("kind") || "";
+          if (routes.modelsEmpty) payload = { models: [], default: "" };
+          else payload = MODELS[kind] || MODELS[kind === "agy" ? "agy" : kind] || { models: [], default: "" };
+        } else if (u.indexOf("/api/super/router/engine") >= 0) payload = routes.engine || { ok: true, kind: "codex", mode: "model" };
+        else if (u.indexOf("/api/super/router/restart") >= 0) payload = { ok: true };
+        else if (u.indexOf("/api/super") >= 0) payload = routes.super || { router: { status: "asleep" }, entries: [] };
+        return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(payload), json: async () => payload };
+      },
+    };
+    ctx.window = ctx; ctx.globalThis = ctx;
+    const marker = "  boot();\n})();";
+    assert.ok(appSrc.indexOf(marker) >= 0, "expected boot() tail marker");
+    const instrumented = appSrc.replace(marker,
+      "  globalThis.__test = { setView: (v) => { view = v; }, setSup: (s) => { sup = normSup(s); }, renderSuper, onb, loadOnboarding, onbLaunchEngine, onbRetryLaunch, onbRescan, onbThreadClick };\n})();");
+    vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
+    const T = ctx.__test;
+    T.setView("collie");
+    T.setSup({ router: { status: "asleep" }, entries: [] });
+    T.renderSuper({ force: true });
+    return { T, getEl, fetchLog, copied };
+  }
+
+  const READY_ONB = {
+    clis: [CLI_ROWS.claude, CLI_ROWS.codex, CLI_ROWS.agy, CLI_ROWS.cursor],
+    engines: [ENG.claude, ENG.codex, ENG.agy],
+    current: "antigravity", model: "agy-model-x", scanned_at: "2026-11-30T09:00:00Z",
+  };
+  const PICK_ONB = {
+    clis: [CLI_ROWS.claudeMissing, CLI_ROWS.codex, CLI_ROWS.agy, CLI_ROWS.cursor],
+    engines: [ENG.codex, ENG.agy],
+    current: "claude", model: "", scanned_at: "2026-11-30T09:00:00Z",
+  };
+  const NONE_ONB = {
+    clis: [CLI_ROWS.claudeMissing, CLI_ROWS.codexMissing, CLI_ROWS.agyMissing, CLI_ROWS.cursor],
+    engines: [], current: "antigravity", model: "", scanned_at: "2026-11-30T09:00:00Z",
+  };
+  const FOUND_ONB = {
+    clis: [CLI_ROWS.claudeMissing, CLI_ROWS.codex, CLI_ROWS.agyMissing, CLI_ROWS.cursor],
+    engines: [ENG.codex], current: "claude", model: "", scanned_at: "2026-11-30T09:00:00Z",
+  };
+  const FAIL_ONB = {
+    clis: [CLI_ROWS.claude, CLI_ROWS.codex, CLI_ROWS.agy, CLI_ROWS.cursor],
+    engines: [ENG.claude, ENG.codex, ENG.agy],
+    current: "antigravity", model: "agy-model-x",
+    error: { code: "auth", kind: "antigravity", detail: "401 Unauthorized: token expired", at: "2026-11-30T10:00:00Z", retries: 2 },
+    scanned_at: "2026-11-30T10:01:00Z",
+  };
+
+  // F1. Ready phase: mark, real pop trigger, exact ideas, usable composer, boundary.
+  {
+    const h = makeHarness({ onb: READY_ONB });
+    await sleep(120);
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase="ready"') >= 0, "ready phase must render");
+    assert.ok(html.indexOf("Collie 已就绪") >= 0, "ready prefix copy");
+    assert.ok(html.indexOf("Antigravity") >= 0, "ready pill must name the current engine");
+    assert.ok(html.indexOf("Antigravity 2.0") >= 0, "ready sub must name the resolved model label");
+    assert.ok(html.indexOf("data-onb-open-pop") >= 0, "ready pill must carry the pop-open hook");
+    assert.ok(html.indexOf('aria-controls="collie-head-pop"') >= 0, "ready pill must aria-control the real pop");
+    assert.equal((html.match(/class="idea-btn"/g) || []).length, 3, "must render exactly 3 idea buttons");
+    assert.ok(html.indexOf(READY_ONB ? "看一下工作区里最近改动最多的三个项目" : "") >= 0, "idea1 prompt");
+    assert.ok(html.indexOf("每天早上 9 点帮我看一下各个任务的进展") >= 0, "idea2 prompt");
+    assert.ok(html.indexOf("帮我把今天的待办按优先级理顺") >= 0, "idea3 prompt");
+    assert.equal(h.getEl("#super-input").disabled, false, "ready composer must stay enabled");
+    assert.ok(!h.getEl("#super-input").dataset.onbGated, "ready composer must not carry the gate marker");
+    // System/wake/event entries do NOT count as history: onboarding stays.
+    h.T.setSup({ router: { status: "asleep" }, entries: [{ id: "ev1", role: "event", text: "wake" }] });
+    h.T.renderSuper({ force: true });
+    assert.ok(h.getEl("#super-thread").innerHTML.indexOf('data-onb-phase="ready"') >= 0,
+      "event-only entries must not hide onboarding");
+    // A real user turn crosses the boundary: onboarding unmounts, legacy thread takes over.
+    h.T.setSup({ router: { status: "asleep" }, entries: [{ id: "u1", role: "user", text: "hello from history" }] });
+    h.T.renderSuper({ force: true });
+    const histHtml = h.getEl("#super-thread").innerHTML;
+    assert.ok(histHtml.indexOf("data-onb-phase") < 0, "real user history must unmount onboarding");
+    assert.ok(histHtml.indexOf("hello from history") >= 0, "real entry must render in the thread");
+  }
+
+  // F1b. Catalog-degraded ready frame: when /api/models returns an empty
+  // catalog or rejects (slow probe, aborted fetch, older backend), the ready
+  // sub must still show a human-readable model name derived from the stable
+  // aggregate model id — never the raw kebab id. Resolved catalog labels
+  // still take precedence (covered by F1's "Antigravity 2.0" assertion).
+  {
+    const GEMINI_ONB = { ...READY_ONB, model: "gemini-4-neon-medium" };
+    const hEmpty = makeHarness({ onb: GEMINI_ONB, modelsEmpty: true });
+    await sleep(120);
+    const emptyHtml = hEmpty.getEl("#super-thread").innerHTML;
+    assert.ok(emptyHtml.indexOf('data-onb-phase="ready"') >= 0, "F1b empty-catalog ready phase");
+    assert.ok(emptyHtml.indexOf("Gemini 4 Neon (Medium)") >= 0,
+      "F1b empty catalog must humanize the raw model id to Gemini 4 Neon (Medium)");
+    assert.ok(emptyHtml.indexOf("gemini-4-neon-medium") < 0,
+      "F1b ready shell must not leak the raw kebab model id");
+
+    const hFail = makeHarness({ onb: GEMINI_ONB, modelsFail: true });
+    await sleep(120);
+    const failHtml = hFail.getEl("#super-thread").innerHTML;
+    assert.ok(failHtml.indexOf('data-onb-phase="ready"') >= 0, "F1b failed-catalog ready phase");
+    assert.ok(failHtml.indexOf("Gemini 4 Neon (Medium)") >= 0,
+      "F1b models fetch failure must still yield the humanized model label");
+  }
+
+  // F2. Pick phase: radios, model chips, gated composer, launch POST contract + launching paint.
+  {
+    const h = makeHarness({ onb: PICK_ONB });
+    await sleep(120);
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase="pick"') >= 0, "pick phase must render");
+    assert.ok(html.indexOf("选一个本机引擎，马上开始") >= 0, "pick title");
+    assert.ok(html.indexOf('data-onb-select="codex"') >= 0 && html.indexOf('data-onb-select="antigravity"') >= 0,
+      "pick must list installed engines only");
+    assert.ok(html.indexOf('data-onb-select="claude"') < 0, "missing claude must not be an engine row");
+    assert.ok(html.indexOf('data-onb-model="codex:codex-model-1"') >= 0, "codex model chip");
+    assert.ok(html.indexOf('data-onb-launch') >= 0, "launch CTA");
+    const input = h.getEl("#super-input");
+    const send = h.getEl("#super-composer")._qs[".send"];
+    assert.equal(input.disabled, true, "pick composer input must be gated");
+    assert.equal(input.dataset.onbGated, "1", "input must carry the gate marker");
+    assert.equal(send.disabled, true, "pick send button must be gated");
+    assert.equal(send.dataset.onbGated, "1", "send must carry the gate marker");
+    assert.equal(h.getEl("#super-composer").classList.contains("is-onb-gated"), true, "form must carry gated class");
+    assert.equal(input.placeholder, "选好引擎并启动后，即可在这里直接对话…", "pick placeholder");
+    // Drive the real launch action and verify the exact confirmed request.
+    await h.T.onbLaunchEngine("codex", "codex-model-1", { switched: false });
+    const post = h.fetchLog.filter((r) => r.url.indexOf("/api/super/router/engine") >= 0).pop();
+    assert.ok(post, "launch must POST the engine switch endpoint");
+    assert.equal(post.method, "POST");
+    assert.deepEqual(JSON.parse(post.body), { kind: "codex", model: "codex-model-1", effort: "", confirm: true },
+      "launch request body must match the header switch contract");
+    const launchHtml = h.getEl("#super-thread").innerHTML;
+    assert.ok(launchHtml.indexOf("正在启动 Collie，马上就能开始对话…") >= 0, "launching state must paint");
+    assert.ok(launchHtml.indexOf('data-onb-launch disabled') >= 0 || launchHtml.indexOf('data-onb-launch" disabled') >= 0
+      || /data-onb-launch[^>]*disabled/.test(launchHtml), "launch CTA must disable while launching");
+  }
+
+  // F3. None phase: checklist, copy commands, rescan POST; found-banner override variant.
+  {
+    const h = makeHarness({ onb: NONE_ONB });
+    await sleep(120);
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase="none"') >= 0, "none phase must render");
+    assert.ok(html.indexOf("未检测到可用的本机 CLI") >= 0, "none title");
+    for (const id of ["claude", "codex", "antigravity", "cursor"]) {
+      assert.ok(html.indexOf('data-onb-copy-cli="' + id + '"') >= 0, "missing copy hook for " + id);
+    }
+    // Install commands are catalog data copied through the real click branch.
+    const cliById = Object.fromEntries(h.T.onb.data.clis.map((c) => [c.id, c]));
+    assert.equal(cliById.claude.install_cmd, "npm i -g @anthropic-ai/claude-code", "claude catalog command");
+    assert.equal(cliById.codex.install_cmd, "npm i -g @openai/codex", "codex catalog command");
+    assert.equal(cliById.antigravity.install_cmd, "brew install antigravity-cli", "antigravity catalog command");
+    assert.equal(cliById.cursor.install_cmd, "curl https://cursor.com/install -fsS | bash", "cursor catalog command");
+    const fakeCopyBtn = {
+      disabled: false,
+      hasAttribute: (a) => a === "data-onb-copy-cli",
+      getAttribute: (a) => (a === "data-onb-copy-cli" ? "claude" : null),
+      closest: () => fakeCopyBtn,
+    };
+    await h.T.onbThreadClick({ target: fakeCopyBtn, preventDefault() {}, stopPropagation() {} });
+    await sleep(30);
+    assert.ok(h.copied.includes("npm i -g @anthropic-ai/claude-code"), "copy-cli click must copy the exact install command");
+    assert.equal(h.T.onb.copiedCli, "claude", "copiedCli state must mark the copied row");
+    assert.ok(h.getEl("#super-thread").innerHTML.indexOf("is-copied") >= 0, "copied row must repaint with is-copied");
+    assert.ok(html.indexOf("data-onb-rescan") >= 0, "rescan CTA");
+    assert.ok(html.indexOf("data-onb-quick-launch") < 0, "zero engines must not offer quick launch");
+    assert.equal(h.getEl("#super-input").placeholder, "安装并检测到任意一个本机 CLI 后即可开始输入…", "none placeholder");
+    await h.T.onbRescan();
+    const det = h.fetchLog.filter((r) => r.url.indexOf("/api/super/onboarding/detect") >= 0).pop();
+    assert.ok(det && det.method === "POST", "rescan must POST /api/super/onboarding/detect");
+    // Found variant reached via explicit phase override (e.g. view-all from fail).
+    const h2 = makeHarness({ onb: FOUND_ONB });
+    await sleep(120);
+    h2.T.onb.phaseOverride = "none";
+    h2.T.renderSuper({ force: true });
+    const foundHtml = h2.getEl("#super-thread").innerHTML;
+    assert.ok(foundHtml.indexOf("cli-found-banner") >= 0, "found CLI banner must render");
+    assert.ok(foundHtml.indexOf("已检测到") >= 0, "found banner copy");
+    assert.ok(foundHtml.indexOf("data-onb-goto-pick") >= 0, "found banner must offer goto-pick");
+    assert.ok(foundHtml.indexOf('data-onb-quick-launch="codex"') >= 0, "installed router CLI gets quick launch");
+  }
+
+  // F4. Fail phase: code badge, localized reason, diagnostics, alt switches, retry POST.
+  {
+    const h = makeHarness({ onb: FAIL_ONB });
+    await sleep(120);
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase="fail"') >= 0, "fail phase must render");
+    assert.ok(html.indexOf('data-onb-code="auth"') >= 0, "fail shell must carry the stable code");
+    assert.ok(html.indexOf("凭据已过期") >= 0, "auth badge copy");
+    assert.ok(html.indexOf("Antigravity 登录态已过期") >= 0, "auth title parameterized by engine (prototype wording)");
+    assert.ok(html.indexOf("tech-details") >= 0 && html.indexOf("查看技术细节") >= 0, "collapsed diagnostics");
+    assert.ok(html.indexOf("code: auth") >= 0 && html.indexOf("401 Unauthorized: token expired") >= 0,
+      "diagnostic pre must include code and raw detail");
+    // Prototype-faithful recovery foot: the auth chip is the real re-login
+    // command, not a prose sentence.
+    assert.ok(html.indexOf('<code class="tech-cmd">agy auth login</code>') >= 0,
+      "auth tech-foot chip must pin the prototype re-login command");
+    assert.ok(html.indexOf('data-onb-switch-recover="claude"') >= 0
+      && html.indexOf('data-onb-switch-recover="codex"') >= 0, "alt engines exclude the failed one");
+    assert.ok(html.indexOf('data-onb-switch-recover="antigravity"') < 0, "failed engine must not be its own alt");
+    assert.ok(html.indexOf("is-primary-alt") >= 0, "first alt gets the primary-alt emphasis");
+    assert.ok(html.indexOf('data-onb-retry') >= 0 && html.indexOf("重试启动 Antigravity") >= 0, "retry label names engine");
+    assert.ok(html.indexOf('data-onb-goto-pick') >= 0, "view-all engines action");
+    assert.equal(h.getEl("#super-input").placeholder, "切换其他已装引擎或重试启动后，即可继续对话…", "fail placeholder");
+    await h.T.onbRetryLaunch();
+    const restart = h.fetchLog.filter((r) => r.url.indexOf("/api/super/router/restart") >= 0).pop();
+    assert.ok(restart && restart.method === "POST", "retry must POST router restart");
+    // Retry action keeps the retry-specific label and must not light up an alt row.
+    const retryBusy = h.getEl("#super-thread").innerHTML;
+    assert.equal(h.T.onb.launchAction, "retry", "retry sets launchAction=retry");
+    assert.ok(retryBusy.indexOf("正在重试启动…") >= 0, "retry busy frame keeps the retrying label");
+    assert.ok(retryBusy.indexOf("is-alt-active") < 0, "retry action must not mark any alt row active");
+    assert.ok(retryBusy.indexOf('data-onb-retry disabled') >= 0, "retry CTA must disable while launching");
+  }
+
+  // F4b. Alt-switch busy frame: only the clicked row shows its spinner and
+  // Switching label; sibling alt rows keep the idle CTA (disabled); the retry
+  // primary uses the generic Starting label for a non-retry launch action.
+  {
+    const h = makeHarness({ onb: FAIL_ONB });
+    await sleep(120);
+    await h.T.onbLaunchEngine("codex", "codex-model-1", { switched: true });
+    const altPost = h.fetchLog.filter((r) => r.url.indexOf("/api/super/router/engine") >= 0).pop();
+    assert.ok(altPost && altPost.method === "POST", "alt switch must POST the engine endpoint");
+    assert.deepEqual(JSON.parse(altPost.body), { kind: "codex", model: "codex-model-1", effort: "", confirm: true },
+      "alt switch body must match the confirmed engine contract");
+    assert.equal(h.T.onb.launchAction, "alt", "alt click sets launchAction=alt");
+    assert.equal(h.T.onb.launchKind, "codex");
+    const busy = h.getEl("#super-thread").innerHTML;
+    assert.equal((busy.match(/is-alt-active/g) || []).length, 1, "exactly the clicked alt row is active");
+    assert.ok(busy.indexOf('data-onb-switch-recover="codex"') >= 0
+      && busy.indexOf("alt-cta-spin") >= 0 && busy.indexOf("切换中…") >= 0,
+      "clicked codex row must show spinner + Switching label");
+    assert.equal((busy.match(/一键切换 →/g) || []).length, 1,
+      "the non-clicked claude row keeps the idle CTA");
+    assert.ok(busy.indexOf("正在启动…") >= 0, "retry primary uses generic Starting during an alt action");
+    assert.ok(busy.indexOf("正在重试启动…") < 0, "alt action must not use the retry-specific label");
+    assert.ok(busy.indexOf('data-onb-switch-recover="claude" disabled') >= 0
+      && busy.indexOf('data-onb-switch-recover="codex"') >= 0, "all alt buttons disable while launching");
+    assert.ok(busy.indexOf('data-onb-retry disabled') >= 0
+      && busy.indexOf('data-onb-goto-pick disabled') >= 0, "fail actions disable while launching");
+  }
+
+  // F5. Aggregate fetch resilience: the first GET rejects (hub restart /
+  // network switch), the bounded immediate retry succeeds and the ready shell
+  // paints — the empty chat must never be trapped on the loading skeleton.
+  {
+    const h = makeHarness({ onb: READY_ONB, onbFailCalls: 1 });
+    await sleep(150);
+    const onbGets = h.fetchLog.filter((r) => r.url.indexOf("/api/super/onboarding") >= 0
+      && r.url.indexOf("/detect") < 0);
+    assert.equal(onbGets.length, 2, "aggregate GET must be attempted twice (initial + one retry)");
+    assert.equal(h.T.onb.loadState, "ok", "retry success must settle loadState=ok");
+    assert.ok(h.T.onb.data && Array.isArray(h.T.onb.data.clis), "onb data must be populated after retry");
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase="ready"') >= 0, "ready shell must paint after a recovered first failure");
+    assert.ok(html.indexOf("正在检测本机引擎") < 0, "loading skeleton must be gone after recovery");
+  }
+
+  // F5b. Two consecutive aggregate failures fall back to the legacy hello
+  // (onboarding unmounts) instead of spinning forever.
+  {
+    const h = makeHarness({ onb: READY_ONB, onbFailCalls: 2 });
+    await sleep(150);
+    const onbGets = h.fetchLog.filter((r) => r.url.indexOf("/api/super/onboarding") >= 0
+      && r.url.indexOf("/detect") < 0);
+    assert.equal(onbGets.length, 2, "two attempts max before fallback");
+    assert.equal(h.T.onb.loadState, "fail", "double failure must set loadState=fail");
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase') < 0, "failed aggregate must unmount the onboarding shell");
+  }
+
+  console.log("onboarding Style A contract ok: symbols/hooks/css/i18n(" + usedKeys.size + " keys)/go-api/vm-phases");
+})().catch((e) => {
+  console.error("ONB_CONTRACT_FAIL:", (e && e.stack) || e);
+  process.exit(1);
+});
+`
+	cmd := exec.Command("node", "-e", script)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("onboarding Style A contract failed: %v\n%s", err, string(out))
+	}
+	t.Logf("%s", strings.TrimSpace(string(out)))
+}

@@ -93,19 +93,10 @@
   --fill: var(--q-ring-fill-hover);
 }
 
-.sf-quota-btn .sf-badge-dot.is-danger,
-.sr-quota-btn .sr-badge-dot.is-danger {
-  background: var(--q-danger);
-}
-
 @media (max-width: 760px) {
   .sf-quota-btn .q-ring-box {
     --ring-size: 20px;
     --ring-stroke: 2.2px;
-  }
-  .sf-quota-btn .sf-badge-dot {
-    top: 8px;
-    right: 8px;
   }
 }
 

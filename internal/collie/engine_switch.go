@@ -1,0 +1,251 @@
+package collie
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+// routerEngineWebKinds are the web-facing RouterKind values that map to the
+// three native Router-capable agents. Bridge kinds (doubao/cursor/pi/omp) run
+// through `collie _bridge` and are rejected as RouterKind by
+// superSaveSettings; they can never be the Collie router.
+var routerEngineWebKinds = []string{"claude", "codex", "antigravity"}
+
+// RouterEngineView is one installed, Router-capable engine offered by the
+// Plan B header switcher. Kind is the web Settings.RouterKind value
+// ("antigravity" maps to the herdr canonical kind "agy").
+type RouterEngineView struct {
+	Kind      string `json:"kind"`
+	Label     string `json:"label"`
+	Bin       string `json:"bin,omitempty"`
+	Installed bool   `json:"installed"`
+}
+
+// routerEngineViews detects the Router-capable engines through `lookup`
+// (binary name -> resolved path, "" when missing). Production binds lookup to
+// findBin against the server home; tests inject a deterministic map.
+func routerEngineViews(lookup func(binName string) string) []RouterEngineView {
+	views := make([]RouterEngineView, 0, len(routerEngineWebKinds))
+	for _, webKind := range routerEngineWebKinds {
+		canon := kinds[webKind]
+		bin := ""
+		if lookup != nil {
+			bin = strings.TrimSpace(lookup(binForKind(canon)))
+		}
+		views = append(views, RouterEngineView{
+			Kind:      webKind,
+			Label:     agentNames[canon],
+			Bin:       bin,
+			Installed: bin != "",
+		})
+	}
+	return views
+}
+
+// engineBinLookup returns the configured/test-injected binary lookup.
+func (s *Server) engineBinLookup() func(string) string {
+	if s.engineLookup != nil {
+		return s.engineLookup
+	}
+	return func(name string) string { return findBin(name, s.home) }
+}
+
+// superRouterEngines reports the Router-capable engines actually installed on
+// this machine, in fixed UI order, plus the currently persisted RouterKind.
+// The header renders a static label when exactly one engine is available and
+// the segmented switcher only when there is a real choice.
+func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
+	sp := s.sup
+	sp.mu.Lock()
+	current := sp.st.Settings.RouterKind
+	sp.mu.Unlock()
+	views := routerEngineViews(s.engineBinLookup())
+	installed := slices.DeleteFunc(views, func(v RouterEngineView) bool { return !v.Installed })
+	writeJSON(w, http.StatusOK, map[string]any{
+		"engines": installed,
+		"current": current,
+	})
+}
+
+type switchRouterEngineRequest struct {
+	Kind    string `json:"kind"`
+	Model   string `json:"model"`
+	Effort  string `json:"effort"`
+	Confirm bool   `json:"confirm"`
+}
+
+// superSwitchRouterEngine persists a cross-engine router choice and then
+// hands memory over to the old session (RequestHandover -> finishHandover ->
+// RestartRouter boots the new engine) or restarts directly when no router is
+// live. The client must preview the target catalog and send confirm:true;
+// busy/in-flight guards are preflighted before any settings mutation so a
+// rejected switch leaves the persisted configuration untouched.
+func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request) {
+	var body switchRouterEngineRequest
+	if !decode(w, r, &body) {
+		return
+	}
+	webKind := strings.TrimSpace(body.Kind)
+	canon, ok := kinds[webKind]
+	if !ok || isBridgeKind(canon) || !slices.Contains(routerEngineWebKinds, webKind) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "unsupported router engine", "code": "invalid_engine",
+		})
+		return
+	}
+	if !body.Confirm {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "engine switch requires explicit confirmation", "code": "confirm_required",
+		})
+		return
+	}
+	lookup := s.engineBinLookup()
+	if lookup(binForKind(canon)) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "that engine is not installed on this machine", "code": "engine_not_installed",
+		})
+		return
+	}
+
+	sp := s.sup
+	ctx := r.Context()
+	preflightErr := sp.handoverPreflight(ctx)
+	switch {
+	case errors.Is(preflightErr, ErrHandoverInProgress), errors.Is(preflightErr, ErrHandoverRouterBusy):
+		writeHandoverError(w, preflightErr)
+		return
+	case errors.Is(preflightErr, ErrHandoverHubUpdating):
+		writeHandoverError(w, preflightErr)
+		return
+		// ErrHandoverRouterDown and nil are both switchable: down -> direct
+		// restart with the new engine; idle/done -> memory handover first.
+	}
+
+	sp.mu.Lock()
+	prev := sp.st.Settings
+	curKind := prev.RouterKind
+	ns := prev // scalar-only mutation below; slices/maps are never touched
+	ns.RouterKind = webKind
+	model := strings.TrimSpace(body.Model)
+	if !modelNameRe.MatchString(model) {
+		model = ""
+	}
+	effort := strings.TrimSpace(body.Effort)
+	if !modelNameRe.MatchString(effort) {
+		effort = ""
+	}
+	ns.RouterModel = model
+	ns.RouterEffort = effectiveEffort(webKind, model, effort)
+	// Keep the launch-snapshot bookkeeping in sync with superSaveSettings so
+	// router.pending is accurate for a pre-upgrade running router.
+	if sp.routerLaunchLocked() == nil && !routerLaunchEqual(routerLaunchOf(prev), routerLaunchOf(ns)) {
+		prevLaunch := routerLaunchOf(prev)
+		if run := sp.routerRunLocked(); run != nil {
+			prevLaunch.Model, prevLaunch.Effort = run[0], run[1]
+		}
+		sp.setRouterLaunch(prevLaunch)
+	}
+	sp.st.Settings = ns
+	// A confirmed engine choice is a recovery action: clear the Style A fail
+	// state immediately so the next SSE snapshot carries router.error:null
+	// while the new engine launches.
+	sp.routerErr = nil
+	respSettings := sp.st.Settings
+	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
+	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow = respSettings.effectiveRoutines()
+	sp.changed()
+	sp.mu.Unlock()
+
+	go func() { // ROUTER.md quotes settings; rewrite for the new engine.
+		if err := sp.writeRouterFiles(); err != nil {
+			log.Printf("router files: %v", err)
+		}
+	}()
+
+	resp := map[string]any{
+		"ok":       true,
+		"settings": respSettings,
+		"kind":     webKind,
+		"current":  webKind,
+	}
+	sameKind := curKind == webKind
+	if sameKind {
+		resp["switched"] = false
+		resp["mode"] = "model"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp["switched"] = true
+	if errors.Is(preflightErr, ErrHandoverRouterDown) {
+		// No live router to flush memory from: relaunch directly with the
+		// persisted new engine. RestartRouter is non-blocking (ensureRouter
+		// spawns in a goroutine).
+		if err := sp.RestartRouter(ctx); err != nil {
+			log.Printf("engine switch restart: %v", err)
+		}
+		resp["mode"] = "restart"
+		writeJSON(w, http.StatusAccepted, resp)
+		return
+	}
+	pct, err := sp.RequestHandover(ctx)
+	if err != nil {
+		// A race with a turn starting between preflight and prompt delivery:
+		// the new settings are persisted; surface the guard so the UI can
+		// offer a retry without losing the chosen engine.
+		writeHandoverError(w, err)
+		return
+	}
+	resp["mode"] = "handover"
+	resp["pct"] = pct
+	writeJSON(w, http.StatusAccepted, resp)
+}
+
+// handoverPreflight runs the same state guards as RequestHandover without
+// delivering the memory-flush prompt, so a caller can decide whether a
+// handover can start before mutating persisted settings.
+func (sp *Super) handoverPreflight(ctx context.Context) error {
+	live, _ := sp.liveAgents(ctx)
+	a, alive := live[routerName]
+	sp.mu.Lock()
+	switch {
+	case sp.handover != nil, sp.dream != nil:
+		sp.mu.Unlock()
+		return ErrHandoverInProgress
+	case sp.hubUpdating:
+		sp.mu.Unlock()
+		return ErrHandoverHubUpdating
+	}
+	sp.mu.Unlock()
+	if !alive {
+		return ErrHandoverRouterDown
+	}
+	if a.Status != "idle" && a.Status != "done" {
+		return ErrHandoverRouterBusy
+	}
+	return nil
+}
+
+// writeHandoverError maps RequestHandover sentinel errors to the shared
+// 409/503/502 contract used by /api/super/handover and the engine switch.
+func writeHandoverError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrHandoverInProgress), errors.Is(err, ErrHandoverRouterBusy):
+		code := "handover_in_progress"
+		if errors.Is(err, ErrHandoverRouterBusy) {
+			code = "router_busy"
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": code})
+	case errors.Is(err, ErrHandoverHubUpdating), errors.Is(err, ErrHandoverRouterDown):
+		code := "hub_updating"
+		if errors.Is(err, ErrHandoverRouterDown) {
+			code = "router_down"
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "code": code})
+	default:
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "code": "handover_failed"})
+	}
+}

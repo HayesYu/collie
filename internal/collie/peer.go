@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -83,6 +82,7 @@ type Peer struct {
 	ID           string   `json:"id"`
 	HubID        string   `json:"hub_id"`
 	Name         string   `json:"name"`
+	Note         string   `json:"note"` // local one-line remark for this pal (seeded from the peer's bio)
 	Addrs        []string `json:"addrs"`
 	Mode         string   `json:"mode"`   // notify | advise | propose
 	Status       string   `json:"status"` // active | paused | revoked_by_peer
@@ -100,6 +100,7 @@ type PeerView struct {
 	ID           string     `json:"id"`
 	HubID        string     `json:"hub_id"`
 	Name         string     `json:"name"`
+	Note         string     `json:"note"`
 	Addrs        []string   `json:"addrs"`
 	PrimaryAddr  string     `json:"primary_addr"`
 	Mode         string     `json:"mode"`
@@ -150,6 +151,7 @@ type PeerInvitePayload struct {
 	Code    string   `json:"code"`
 	HubID   string   `json:"hub_id"`
 	HubName string   `json:"hub_name"`
+	Bio     string   `json:"bio,omitempty"` // optional one-line self intro, seeds the other side's note
 	Addrs   []string `json:"addrs"`
 	Kind    string   `json:"kind,omitempty"` // "card" (default) | "once"
 	Exp     int64    `json:"exp,omitempty"`  // 0 / omitted = permanent business card; >0 = expiring invite
@@ -160,6 +162,7 @@ type PeerInvitePayload struct {
 type peerInviteCompactV2 struct {
 	H string   `json:"h,omitempty"` // hub_id
 	N string   `json:"n,omitempty"` // hub_name
+	B string   `json:"b,omitempty"` // one-line self intro (bio)
 	A []string `json:"a,omitempty"` // compact addrs ("http://" stripped, "https://" kept)
 	T string   `json:"t,omitempty"` // token / card secret
 	K string   `json:"k,omitempty"` // kind: omitted for "card", "once" for one-time invite
@@ -172,6 +175,7 @@ type PeerInviteResult struct {
 	Code       string     `json:"code"`
 	HubID      string     `json:"hub_id"`
 	HubName    string     `json:"hub_name"`
+	HubBio     string     `json:"hub_bio,omitempty"`
 	Mode       string     `json:"mode"`
 	Addrs      []string   `json:"addrs"`
 	Permanent  bool       `json:"permanent"`
@@ -195,6 +199,7 @@ type peerPairAcceptReq struct {
 	Code              string   `json:"code"`
 	HubID             string   `json:"hub_id"`
 	HubName           string   `json:"hub_name"`
+	Bio               string   `json:"bio,omitempty"`
 	Addrs             []string `json:"addrs"`
 	OutboundTokenForA string   `json:"outbound_token_for_a"`
 	ProtocolVer       int      `json:"protocol_ver"`
@@ -206,6 +211,7 @@ type peerPairAcceptResp struct {
 	Status            string   `json:"status,omitempty"` // "pending" for approval-first; "" / "active" for legacy immediate
 	HubID             string   `json:"hub_id"`
 	HubName           string   `json:"hub_name"`
+	Bio               string   `json:"bio,omitempty"`
 	Addrs             []string `json:"addrs,omitempty"`
 	ChosenAddr        string   `json:"chosen_addr"`
 	OutboundTokenForB string   `json:"outbound_token_for_b,omitempty"`
@@ -216,6 +222,7 @@ type peerPairAcceptResp struct {
 type peerPairActivateReq struct {
 	HubID             string   `json:"hub_id"`
 	HubName           string   `json:"hub_name"`
+	Bio               string   `json:"bio,omitempty"`
 	Addrs             []string `json:"addrs,omitempty"`
 	OutboundTokenForB string   `json:"outbound_token_for_b"`
 	ProtocolVer       int      `json:"protocol_ver"`
@@ -301,6 +308,7 @@ type PeerManager struct {
 	mu             sync.Mutex
 	hubID          string
 	hubName        string
+	hubBio         string
 	enabled        bool
 	cardSecret     string
 	cardMode       string
@@ -345,6 +353,7 @@ func (pm *PeerManager) initIdentity() {
 	if pm == nil || pm.db == nil {
 		pm.hubID = newHubID()
 		pm.hubName = defaultHubDisplayName()
+		pm.hubBio = ""
 		pm.enabled = true
 		pm.cardSecret = newPeerInviteCodeSecret()
 		pm.cardMode = "advise"
@@ -367,6 +376,12 @@ func (pm *PeerManager) initIdentity() {
 		pm.hubName = strings.TrimSpace(name)
 	} else {
 		pm.hubName = defaultHubDisplayName()
+	}
+	// The optional one-line bio is stored verbatim (normalized on write); an
+	// absent key simply means the card shows the placeholder.
+	var bio string
+	if pm.db.QueryRow(`SELECT v FROM kv WHERE k='peer_hub_bio'`).Scan(&bio) == nil {
+		pm.hubBio = normalizePeerBio(bio)
 	}
 	var en string
 	if pm.db.QueryRow(`SELECT v FROM kv WHERE k='peer_enabled'`).Scan(&en) == nil {
@@ -394,18 +409,6 @@ func (pm *PeerManager) initIdentity() {
 	if pm.cardMode == "" {
 		pm.cardMode = "advise"
 	}
-}
-
-func defaultHubDisplayName() string {
-	host, _ := os.Hostname()
-	host = strings.TrimSpace(strings.TrimSuffix(host, ".local"))
-	if host == "" || host == "localhost" {
-		return "我的 Collie"
-	}
-	if r := []rune(host); len(r) > 20 {
-		host = string(r[:20])
-	}
-	return host + "的边牧"
 }
 
 func newHubID() string {
@@ -449,6 +452,63 @@ func isValidPeerTokenFormat(tok string) bool {
 // `peer config --name` validates against it, and UpdateSettingsFull keeps
 // the defensive rune cap for direct API callers.
 const peerHubNameMaxRunes = 40
+
+// peerBioMaxRunes caps the hub's optional one-line self intro (Collie 名片
+// bio). The web input uses maxlength="80", the CLI `peer config --bio`
+// validates against it, and normalizePeerBio applies the defensive cap.
+const peerBioMaxRunes = 80
+
+// peerNoteMaxRunes caps the local one-line remark attached to each peer.
+// The web inline inputs use maxlength="120", `collie peer note` and the
+// approve/PATCH handlers validate against it.
+const peerNoteMaxRunes = 120
+
+// normalizeOneLineText trims outer whitespace, collapses every internal run of
+// whitespace (including newlines/tabs) to a single space, and truncates to
+// maxRunes. It is shared by the hub bio and per-peer note so wire/DB values
+// stay single-line and bounded.
+func normalizeOneLineText(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range s {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+			if !prevSpace {
+				b.WriteRune(' ')
+			}
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+		b.WriteRune(r)
+	}
+	return capRunes(strings.TrimSpace(b.String()), maxRunes)
+}
+
+func normalizePeerBio(raw string) string  { return normalizeOneLineText(raw, peerBioMaxRunes) }
+func normalizePeerNote(raw string) string { return normalizeOneLineText(raw, peerNoteMaxRunes) }
+
+// validatePeerNoteLength returns a Chinese user-facing error when raw exceeds
+// the note rune cap; empty notes are always valid (they clear the remark).
+func validatePeerNoteLength(raw string) error {
+	if n := len([]rune(strings.TrimSpace(raw))); n > peerNoteMaxRunes {
+		return fmt.Errorf("备注最长 %d 个字符（当前 %d 个 rune）", peerNoteMaxRunes, n)
+	}
+	return nil
+}
+
+// validatePeerBioLength returns a Chinese user-facing error when raw exceeds
+// the hub bio rune cap; empty bios are always valid (they clear the card line).
+func validatePeerBioLength(raw string) error {
+	if n := len([]rune(strings.TrimSpace(raw))); n > peerBioMaxRunes {
+		return fmt.Errorf("一句话简介最长 %d 个字符（当前 %d 个 rune）", peerBioMaxRunes, n)
+	}
+	return nil
+}
 
 func normalizePeerMode(mode string) (string, bool) {
 	m := strings.ToLower(strings.TrimSpace(mode))
@@ -627,6 +687,13 @@ func (pm *PeerManager) Identity() (hubID, hubName string, enabled bool) {
 	return pm.hubID, pm.hubName, pm.enabled
 }
 
+// HubBio returns this hub's optional one-line business-card intro.
+func (pm *PeerManager) HubBio() string {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	return pm.hubBio
+}
+
 // DefaultMode returns the persisted default inbound handling mode for this hub's business card.
 func (pm *PeerManager) DefaultMode() string {
 	pm.mu.Lock()
@@ -639,24 +706,31 @@ func (pm *PeerManager) DefaultMode() string {
 
 // UpdateSettings updates the global inbox enabled flag and/or hub display name.
 func (pm *PeerManager) UpdateSettings(enabled *bool, hubName *string) (string, bool, error) {
-	name, curEnabled, _, err := pm.UpdateSettingsFull(enabled, hubName, nil)
+	name, _, curEnabled, _, err := pm.UpdateSettingsFull(enabled, hubName, nil, nil)
 	return name, curEnabled, err
 }
 
 // UpdateSettingsFull updates the global inbox enabled flag, hub display name,
-// and/or default inbound handling mode (cardMode).
-func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaultMode *string) (string, bool, string, error) {
+// default inbound handling mode (cardMode), and/or the optional one-line bio.
+// A nil bio leaves the stored bio untouched; a non-nil bio (including "")
+// replaces it, so an explicit empty string clears the intro.
+func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaultMode *string, bio *string) (string, string, bool, string, error) {
 	var normMode string
 	if defaultMode != nil {
 		raw := strings.TrimSpace(*defaultMode)
 		if raw == "" {
-			return "", false, "", fmt.Errorf("不支持的接待级别 %q（可选 notify | advise | propose）", *defaultMode)
+			return "", "", false, "", fmt.Errorf("不支持的接待级别 %q（可选 notify | advise | propose）", *defaultMode)
 		}
 		m, ok := normalizePeerMode(raw)
 		if !ok {
-			return "", false, "", fmt.Errorf("不支持的接待级别 %q（可选 notify | advise | propose）", *defaultMode)
+			return "", "", false, "", fmt.Errorf("不支持的接待级别 %q（可选 notify | advise | propose）", *defaultMode)
 		}
 		normMode = m
+	}
+
+	var normBio string
+	if bio != nil {
+		normBio = normalizePeerBio(*bio)
 	}
 
 	pm.mu.Lock()
@@ -675,10 +749,14 @@ func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaul
 	if normMode != "" {
 		pm.cardMode = normMode
 	}
+	if bio != nil {
+		pm.hubBio = normBio
+	}
 	if pm.cardMode == "" {
 		pm.cardMode = "advise"
 	}
 	curName := pm.hubName
+	curBio := pm.hubBio
 	curEnabled := pm.enabled
 	curMode := pm.cardMode
 	pm.mu.Unlock()
@@ -690,22 +768,28 @@ func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaul
 				v = "1"
 			}
 			if _, err := pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_enabled',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, v); err != nil {
-				return curName, curEnabled, curMode, err
+				return curName, curBio, curEnabled, curMode, err
 			}
 		}
 		if hubName != nil && strings.TrimSpace(*hubName) != "" {
 			if _, err := pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_hub_name',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, curName); err != nil {
-				return curName, curEnabled, curMode, err
+				return curName, curBio, curEnabled, curMode, err
 			}
 		}
 		if normMode != "" {
 			if _, err := pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_card_mode',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, curMode); err != nil {
-				return curName, curEnabled, curMode, err
+				return curName, curBio, curEnabled, curMode, err
+			}
+		}
+		if bio != nil {
+			// Always upsert, including the empty string, so a cleared bio persists.
+			if _, err := pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_hub_bio',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, curBio); err != nil {
+				return curName, curBio, curEnabled, curMode, err
 			}
 		}
 	}
 	pm.notifyChanged()
-	return curName, curEnabled, curMode, nil
+	return curName, curBio, curEnabled, curMode, nil
 }
 
 func (pm *PeerManager) notifyChanged() {
@@ -887,6 +971,7 @@ func encodePeerInvite(p PeerInvitePayload) (string, error) {
 	compact := peerInviteCompactV2{
 		H: strings.TrimSpace(p.HubID),
 		N: strings.TrimSpace(p.HubName),
+		B: normalizePeerBio(p.Bio),
 		A: compactPeerAddrsForV2(p.Addrs),
 		T: strings.TrimSpace(p.Code),
 		K: kind,
@@ -937,6 +1022,7 @@ func decodePeerInvite(raw string, now time.Time) (*PeerInvitePayload, error) {
 			Code:    strings.TrimSpace(c.T),
 			HubID:   strings.TrimSpace(c.H),
 			HubName: strings.TrimSpace(c.N),
+			Bio:     strings.TrimSpace(c.B),
 			Addrs:   expandPeerAddrsFromV2(c.A),
 			Kind:    kind,
 			Exp:     c.E,
@@ -956,6 +1042,9 @@ func decodePeerInvite(raw string, now time.Time) (*PeerInvitePayload, error) {
 			p.Kind = "card"
 		}
 	}
+	// Bio is optional and absent in invites from older peers; normalize the
+	// decoded value so downstream seeding always gets a bounded one-liner.
+	p.Bio = normalizePeerBio(p.Bio)
 	if p.Code == "" || p.HubID == "" || len(p.Addrs) == 0 {
 		return nil, fmt.Errorf("邀请码缺少必要字段（code / hub_id / addrs）")
 	}
@@ -973,6 +1062,7 @@ func scanPeer(scan func(dest ...any) error) (*Peer, error) {
 	if err := scan(
 		&p.ID, &p.HubID, &p.Name, &addrsRaw, &p.Mode, &p.Status,
 		&p.InboundHash, &p.ProtocolVer, &p.LastOKAt, &p.LastActiveAt, &p.CreatedAt, &p.UpdatedAt,
+		&p.Note,
 	); err != nil {
 		return nil, err
 	}
@@ -995,7 +1085,7 @@ func (pm *PeerManager) ListPeers() ([]*Peer, error) {
 	}
 	rows, err := pm.db.Query(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at
+		       last_ok_at, last_active_at, created_at, updated_at, note
 		FROM peers ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -1022,7 +1112,7 @@ func (pm *PeerManager) GetPeer(id string) (*Peer, error) {
 	}
 	row := pm.db.QueryRow(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at
+		       last_ok_at, last_active_at, created_at, updated_at, note
 		FROM peers WHERE id = ?`, id)
 	p, err := scanPeer(row.Scan)
 	if err == sql.ErrNoRows {
@@ -1041,7 +1131,7 @@ func (pm *PeerManager) GetPeerByHubID(hubID string) (*Peer, error) {
 	}
 	row := pm.db.QueryRow(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at
+		       last_ok_at, last_active_at, created_at, updated_at, note
 		FROM peers WHERE hub_id = ?`, hubID)
 	p, err := scanPeer(row.Scan)
 	if err == sql.ErrNoRows {
@@ -1083,11 +1173,12 @@ func (pm *PeerManager) uniquePeerID(name, hubID string) string {
 func (pm *PeerManager) savePeer(p *Peer) error {
 	addrsJSON, _ := json.Marshal(sanitizePeerAddrs(p.Addrs, 6))
 	_, err := pm.db.Exec(`
-		INSERT INTO peers(id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
+		INSERT INTO peers(id, hub_id, name, note, addrs, mode, status, inbound_hash, protocol_ver,
 		                  last_ok_at, last_active_at, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(hub_id) DO UPDATE SET
 			name=excluded.name,
+			note=excluded.note,
 			addrs=excluded.addrs,
 			mode=excluded.mode,
 			status=excluded.status,
@@ -1096,7 +1187,7 @@ func (pm *PeerManager) savePeer(p *Peer) error {
 			last_ok_at=excluded.last_ok_at,
 			last_active_at=excluded.last_active_at,
 			updated_at=excluded.updated_at`,
-		p.ID, p.HubID, p.Name, string(addrsJSON), p.Mode, p.Status, p.InboundHash, p.ProtocolVer,
+		p.ID, p.HubID, p.Name, p.Note, string(addrsJSON), p.Mode, p.Status, p.InboundHash, p.ProtocolVer,
 		p.LastOKAt, p.LastActiveAt, p.CreatedAt, p.UpdatedAt)
 	return err
 }
@@ -1173,6 +1264,7 @@ func peerToView(p *Peer, todayCount int) PeerView {
 		ID:          p.ID,
 		HubID:       p.HubID,
 		Name:        p.Name,
+		Note:        p.Note,
 		Addrs:       append([]string{}, p.Addrs...),
 		Mode:        p.Mode,
 		Status:      p.Status,
@@ -1358,7 +1450,7 @@ func (pm *PeerManager) Authenticate(tok string, scope peerAuthScope) peerAuthOut
 	}
 	row := pm.db.QueryRow(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at
+		       last_ok_at, last_active_at, created_at, updated_at, note
 		FROM peers WHERE inbound_hash = ?`, gotHash)
 	p, err := scanPeer(row.Scan)
 	if err == nil && p != nil && subtle.ConstantTimeCompare([]byte(p.InboundHash), []byte(gotHash)) == 1 {
@@ -1446,6 +1538,7 @@ func (pm *PeerManager) CreateInviteWithReset(mode string, addrs []string, reset 
 	curMode := pm.cardMode
 	hubID := pm.hubID
 	hubName := pm.hubName
+	hubBio := pm.hubBio
 	pm.mu.Unlock()
 
 	if pm.db != nil {
@@ -1466,6 +1559,7 @@ func (pm *PeerManager) CreateInviteWithReset(mode string, addrs []string, reset 
 		Code:    code,
 		HubID:   hubID,
 		HubName: hubName,
+		Bio:     hubBio,
 		Addrs:   cleanAddrs,
 	}
 	encoded, err := encodePeerInvite(payload)
@@ -1478,6 +1572,7 @@ func (pm *PeerManager) CreateInviteWithReset(mode string, addrs []string, reset 
 		Code:       code,
 		HubID:      hubID,
 		HubName:    hubName,
+		HubBio:     hubBio,
 		Mode:       curMode,
 		Addrs:      cleanAddrs,
 		Permanent:  true,
@@ -1492,6 +1587,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 	code := strings.TrimSpace(req.Code)
 	remoteHubID := strings.TrimSpace(req.HubID)
 	remoteName := strings.TrimSpace(req.HubName)
+	remoteBio := normalizePeerBio(req.Bio)
 	remoteAddrs := sanitizePeerAddrs(req.Addrs, 6)
 	outboundForA := strings.TrimSpace(req.OutboundTokenForA)
 
@@ -1506,6 +1602,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 	}
 
 	selfHubID, selfHubName, _ := pm.Identity()
+	selfHubBio := pm.HubBio()
 	if remoteHubID == selfHubID {
 		return nil, http.StatusBadRequest, fmt.Errorf("不能添加自己的 Collie")
 	}
@@ -1624,10 +1721,24 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		remoteProtoVer = 1
 	}
 
+	// The requester's one-line bio seeds this pal's local note. A fresh bio
+	// refreshes the seed on repeated requests; when the peer sends no bio
+	// (older client or empty card), any note already stored on the pending row
+	// is preserved. The owner can edit the note again on the approval card.
+	seedNote := ""
+	if existing != nil {
+		seedNote = existing.Note
+	}
+	if remoteBio != "" {
+		seedNote = remoteBio
+	}
+	seedNote = normalizePeerNote(seedNote)
+
 	p := &Peer{
 		ID:           peerID,
 		HubID:        remoteHubID,
 		Name:         remoteName,
+		Note:         seedNote,
 		Addrs:        orderedRemoteAddrs,
 		Mode:         inviteMode,
 		Status:       "pending_incoming",
@@ -1655,7 +1766,9 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		}
 		pm.sp.notifyEventImmediate(
 			mainThread,
-			fmt.Sprintf("%s（%s）发来好狗友申请，点此审批", remoteName, chosenBAddr),
+			// 只展示狗友昵称/机器名；探测到的裸 IPv6 地址不得进入事件正文，
+			// 否则会原样透传到飞书审批卡片（见 sanitizeFeishuCardText 兜底）。
+			fmt.Sprintf("%s发来好狗友申请，点此审批", remoteName),
 			"peer-req:"+peerID,
 			"blocked",
 			fallbackBase,
@@ -1668,6 +1781,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		Status:            "pending",
 		HubID:             selfHubID,
 		HubName:           selfHubName,
+		Bio:               selfHubBio,
 		Addrs:             cleanSelfAddrs,
 		ChosenAddr:        chosenBAddr,
 		OutboundTokenForB: tokForB,
@@ -1723,6 +1837,7 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		Code:              inv.Code,
 		HubID:             selfHubID,
 		HubName:           selfHubName,
+		Bio:               pm.HubBio(),
 		Addrs:             cleanSelfAddrs,
 		OutboundTokenForA: tokBIn,
 		ProtocolVer:       peerProtocolVer,
@@ -1812,10 +1927,26 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		remoteProtoVer = 1
 	}
 
+	// Side A's bio reaches us either in the accept response (live card) or in
+	// the invite payload (the shared card); use whichever is present as the
+	// initial local note. Older peers omit both; keep a note already stored on
+	// a re-paired pending_outgoing row.
+	seedNote := ""
+	if existing != nil {
+		seedNote = existing.Note
+	}
+	if b := normalizePeerBio(acceptResp.Bio); b != "" {
+		seedNote = b
+	} else if b := normalizePeerBio(inv.Bio); b != "" {
+		seedNote = b
+	}
+	seedNote = normalizePeerNote(seedNote)
+
 	p := &Peer{
 		ID:           peerID,
 		HubID:        inv.HubID,
 		Name:         displayName,
+		Note:         seedNote,
 		Addrs:        mergedAddrs,
 		Mode:         m,
 		Status:       peerStatus,
@@ -1848,7 +1979,7 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 // mints Side A's fresh inbound token for Side B, activates Side B over
 // `POST /api/peer/pair/activate` (or probes `/api/peer/ping` for legacy v0.3.0-v0.3.2
 // requesters), and transitions Side A to `active`.
-func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOverride string, selfAddrs []string) (*PeerView, int, error) {
+func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOverride string, noteOverride *string, selfAddrs []string) (*PeerView, int, error) {
 	p, err := pm.GetPeer(id)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
@@ -1873,6 +2004,14 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 		}
 		p.Name = n
 	}
+	// A non-nil note override applies the approval-card edit (an explicit ""
+	// clears the handshake-seeded note); nil keeps the seeded note.
+	if noteOverride != nil {
+		if err := validatePeerNoteLength(*noteOverride); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+		p.Note = normalizePeerNote(*noteOverride)
+	}
 
 	tokAtoB := ""
 	if pm.secrets != nil {
@@ -1883,6 +2022,7 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 	}
 
 	selfHubID, selfHubName, _ := pm.Identity()
+	selfHubBio := pm.HubBio()
 	cleanSelfAddrs := sanitizePeerAddrs(selfAddrs, 4)
 	nowUnix := pm.now().Unix()
 
@@ -1899,6 +2039,7 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 		actBody, _ := json.Marshal(peerPairActivateReq{
 			HubID:             selfHubID,
 			HubName:           selfHubName,
+			Bio:               selfHubBio,
 			Addrs:             cleanSelfAddrs,
 			OutboundTokenForB: tokForB,
 			ProtocolVer:       peerProtocolVer,
@@ -1993,6 +2134,13 @@ func (pm *PeerManager) ActivateOutgoingPeer(p *Peer, req peerPairActivateReq, se
 	}
 	if req.ProtocolVer > 0 {
 		p.ProtocolVer = req.ProtocolVer
+	}
+	// The activate push carries the approver's bio as a late seed for older
+	// accept responses; only fill an empty note so owner edits are preserved.
+	if p.Note == "" {
+		if b := normalizePeerBio(req.Bio); b != "" {
+			p.Note = normalizePeerNote(b)
+		}
 	}
 	p.Status = "active"
 	p.LastOKAt = nowUnix
@@ -2148,7 +2296,7 @@ func moveAddrFirst(addrs []string, target string) []string {
 
 // ---------------------------------------------------------------- management (update / ping / revoke / block)
 
-func (pm *PeerManager) UpdatePeer(ctx context.Context, id string, name, mode, status *string) (*PeerView, bool, int, error) {
+func (pm *PeerManager) UpdatePeer(ctx context.Context, id string, name, mode, status, note *string) (*PeerView, bool, int, error) {
 	p, err := pm.GetPeer(id)
 	if err != nil {
 		return nil, false, http.StatusInternalServerError, err
@@ -2185,12 +2333,19 @@ func (pm *PeerManager) UpdatePeer(ctx context.Context, id string, name, mode, st
 	}
 	if name != nil {
 		n := strings.TrimSpace(*name)
-		if r := []rune(n); len(r) > 40 {
-			n = string(r[:40])
+		if n == "" {
+			return nil, false, http.StatusBadRequest, fmt.Errorf("备注名不能为空")
 		}
-		if n != "" {
-			p.Name = n
+		if r := []rune(n); len(r) > peerHubNameMaxRunes {
+			return nil, false, http.StatusBadRequest, fmt.Errorf("备注名最长 %d 个字符（当前 %d 个 rune）", peerHubNameMaxRunes, len(r))
 		}
+		p.Name = n
+	}
+	if note != nil {
+		if err := validatePeerNoteLength(*note); err != nil {
+			return nil, false, http.StatusBadRequest, err
+		}
+		p.Note = normalizePeerNote(*note)
 	}
 	p.UpdatedAt = pm.now().Unix()
 	if err := pm.savePeer(p); err != nil {

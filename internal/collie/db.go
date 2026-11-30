@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS peers (
     id              TEXT PRIMARY KEY,
     hub_id          TEXT NOT NULL UNIQUE,
     name            TEXT NOT NULL,
+    note            TEXT NOT NULL DEFAULT '',
     addrs           TEXT NOT NULL DEFAULT '[]',
     mode            TEXT NOT NULL DEFAULT 'advise',
     status          TEXT NOT NULL DEFAULT 'active',
@@ -131,6 +132,15 @@ func migrateDB(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS entries_claps ON entries(claps) WHERE claps > 0`); err != nil {
 		return err
+	}
+	hasPeerNote, err := tableHasColumn(db, "peers", "note")
+	if err != nil {
+		return err
+	}
+	if !hasPeerNote {
+		if _, err := db.Exec(`ALTER TABLE peers ADD COLUMN note TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
 	}
 	return nil
 }

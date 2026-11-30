@@ -1788,11 +1788,13 @@ html.is-idle .working-row .wk-t {
 .reply-opt {
   flex: 0 1 auto;
   display: inline-flex; align-items: center; justify-content: center;
-  min-block-size: 32px; min-inline-size: 32px; max-inline-size: 100%; height: auto;
+  /* Cap over-wide solid accent capsules for long labels (#t16418); min() keeps
+     the cap from exceeding the available row on narrow phone viewports. */
+  min-block-size: 32px; min-inline-size: 32px; max-inline-size: min(100%, 240px); height: auto;
   padding: 6px 14px; border: 1px solid var(--line-2); border-radius: 16px;
   background: var(--bg); color: var(--fg-2); font-size: 13px; line-height: 1.4;
   white-space: normal; text-align: left; overflow: visible; text-overflow: clip;
-  overflow-wrap: break-word; word-break: normal;
+  overflow-wrap: break-word; word-break: normal; text-wrap: balance;
   transition: background .14s, border-color .14s, color .14s, transform .1s, opacity .14s;
 }
 .reply-opt:first-child {
@@ -1806,13 +1808,14 @@ html.is-idle .working-row .wk-t {
 @media (max-width: 760px) {
   .reply-opt {
     flex: 0 1 auto;
-    max-inline-size: 100%;
+    max-inline-size: min(100%, 240px);
     height: auto;
     white-space: normal;
     overflow: visible;
     text-overflow: clip;
     overflow-wrap: break-word;
     word-break: normal;
+    text-wrap: balance;
     border-radius: 18px;
   }
 }
@@ -3537,7 +3540,12 @@ body.dragging { cursor: col-resize; user-select: none; }
 }
 @supports (position-area: block-end) {
   .workerpane:not(.is-sheet-opening):not(.is-dragging):not(.is-closing) .wd-more-btn { anchor-name: --wd-more-anchor; }
-  .wd-more-pop[popover]:is(:popover-open, .\:popover-open) {
+  /* Keep anchor geometry active for the whole exit fade: the popover leaves
+     :popover-open immediately on close while the opacity transition still
+     paints it. Gating these declarations on :popover-open made the closing
+     menu collapse to the static origin (0,0) before the JS close-pin ran.
+     Mirrors the ungated .pm-pop anchor block. */
+  .wd-more-pop[popover] {
     position-anchor: --wd-more-anchor;
     inset: auto; margin: 6px 0 0;
     position-area: block-end span-inline-start;
@@ -7237,6 +7245,12 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
 
 .int-set-note { margin: 0; font-size: 12.5px; color: var(--fg-3); line-height: 1.55; }
 .int-set-note button { border: 0; background: none; padding: 0; color: var(--fg); font-weight: 500; text-decoration: underline; text-underline-offset: 2px; }
+.set-notify-channels { margin-top: 10px; }
+.int-toggle-row .adv-lark-managed { display: flex; align-items: center; gap: 6px; margin-top: 3px; font-size: 11.5px; color: var(--fg-2); line-height: 1.45; }
+.adv-lark-managed-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 16%, transparent); }
+@media (max-width: 560px) {
+  .int-toggle-row .adv-lark-managed { font-size: 11px; }
+}
 
 /* Feishu one-click onboarding card, QR light surface & collapsible manual fallback */
 .sr-only {
@@ -8293,7 +8307,211 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-compact-input::placeholder { color
   border-radius: 8px; transition: background .14s ease;
 }
 .event.is-peer-req:hover { background: var(--bg-2); }
-.peer-req-bar { border-color: color-mix(in srgb, var(--attn) 30%, var(--line)); }
+/* Peer request top banner — deliberately light and neutral. The shared
+   .router-pending-bar skin is an amber alert strip (router restart); the
+   peer-approval bar is a quiet informational line: thinner height, a near
+   neutral 3% tint, one 1px separator, a calm neutral dot and an outline
+   button. Every colour is a theme token so light/dark and accent variants
+   adapt; only static properties change (no layout/animation/GPU work). */
+.peer-req-bar {
+  gap: 9px;
+  padding: 4px 16px;
+  background: color-mix(in srgb, var(--fg) 3%, var(--bg));
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--fg-2);
+}
+.peer-req-bar .dot.blocked {
+  width: 6px;
+  height: 6px;
+  background: var(--fg-3);
+  box-shadow: none;
+}
+.peer-req-bar .rp-text { color: var(--fg-2); }
+.peer-req-bar .rp-btn {
+  min-block-size: 24px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  color: var(--fg);
+  font: 500 12px/1 var(--sans);
+}
+.peer-req-bar .rp-btn:hover:not(:disabled) {
+  background: var(--bg-2);
+  border-color: var(--fg-3);
+}
+.peer-req-bar .rp-btn:disabled { opacity: .55; cursor: progress; }
+@media (pointer: coarse) {
+  .peer-req-bar { padding-block: 5px; }
+  .peer-req-bar .rp-btn { min-block-size: 32px; padding: 0 13px; }
+}
+@media (max-width: 600px) {
+  .peer-req-bar { gap: 8px; padding: 5px 14px; font-size: 12px; }
+  .peer-req-bar .rp-btn { min-block-size: 28px; padding: 0 10px; }
+}
+
+/* Inline note rename inside the added-pal rows: the name itself is the
+   trigger (same typography as .pm-peer-name); the pencil only appears on
+   hover / keyboard focus / coarse pointers to keep the row noise-free. */
+.pm-rename-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.pm-rename-trigger:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--pm-fg) 30%, transparent);
+  outline-offset: 2px;
+}
+.pm-rename-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm-rename-pencil {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--pm-fg-3);
+  opacity: 0;
+  transition: opacity .13s ease, color .13s ease;
+}
+.pm-rename-trigger:hover .pm-rename-pencil,
+.pm-rename-trigger:focus-visible .pm-rename-pencil { opacity: .75; color: var(--pm-fg-2); }
+@media (hover: none) {
+  .pm-rename-pencil { opacity: .45; }
+}
+.pm-rename-form { width: 100%; min-width: 0; }
+/* The inline note editor inherits the modal's standard input metrics
+   (34px / 13.5px desktop; 36px / 16px at <=760px or coarse pointers, which
+   also keeps iOS Safari from auto-zooming on focus). Only the peer-modal
+   token skin and the focus ring are layered here. */
+.pm-rename-input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--pm-line-strong);
+  border-radius: 8px;
+  background: var(--pm-surface);
+  color: var(--pm-fg);
+  font-weight: 550;
+  outline: none;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--pm-fg) 7%, transparent);
+  transition: border-color .13s, box-shadow .13s;
+}
+.pm-rename-input:focus {
+  border-color: var(--pm-line-strong);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--pm-fg) 10%, transparent);
+}
+
+/* ── v0.3.25 card bio + per-peer one-line note ───────────────────────────
+   The card bio is a quiet profile line directly under the card nickname;
+   the row note is a very faint single-line subtext under a pal's name.
+   Both display cells are themselves the inline-edit triggers and swap to
+   borderless inputs that inherit the modal's standard input metrics (the
+   same contract as .pm-rename-input above; no hardcoded mobile font-size
+   in the base rule — the shared int-sheet media blocks supply 16px). */
+.pm-bio-row { width: 100%; min-width: 0; }
+.pm-bio-display-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  max-width: 100%; min-width: 0;
+  padding: 2px 6px 2px 0; margin: -2px 0;
+  border: 0; border-radius: 7px; background: transparent;
+  color: var(--pm-fg-2);
+  font-size: 12.5px; line-height: 1.45; text-align: left; cursor: pointer;
+  transition: background .13s ease, color .13s ease;
+}
+.pm-bio-display-btn:hover {
+  background: color-mix(in srgb, var(--pm-fg) 5%, transparent);
+  padding-left: 7px; margin-left: -7px; color: var(--pm-fg);
+}
+.pm-bio-display-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--pm-fg) 28%, transparent);
+  outline-offset: 1px;
+}
+.pm-bio-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pm-bio-text.is-empty { color: var(--pm-fg-3); }
+.pm-bio-pencil {
+  width: 12px; height: 12px; flex: none;
+  color: var(--pm-fg-3); opacity: 0;
+  transition: opacity .13s ease, color .13s ease;
+}
+.pm-bio-display-btn:hover .pm-bio-pencil,
+.pm-bio-display-btn:focus-visible .pm-bio-pencil { opacity: .75; color: var(--pm-fg-2); }
+@media (hover: none) {
+  .pm-bio-pencil { opacity: .4; }
+}
+.pm-bio-editor { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; }
+.pm-bio-editor[hidden], .pm-bio-display-btn[hidden] { display: none; }
+dialog.int-sheet[data-modal-kind="peers"] .pm-bio-input {
+  flex: 1; min-width: 0; height: 30px; padding: 0 9px;
+  border: 1px solid var(--pm-line-strong); border-radius: 7px;
+  background: var(--pm-surface); color: var(--pm-fg);
+  font-size: 14.5px; font-weight: 450; outline: none;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--pm-fg) 7%, transparent);
+  transition: border-color .13s, box-shadow .13s;
+}
+dialog.int-sheet[data-modal-kind="peers"] .pm-bio-input:focus {
+  border-color: var(--pm-line-strong);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--pm-fg) 10%, transparent);
+}
+
+.pm-peer-note {
+  display: flex; align-items: center; gap: 6px;
+  max-width: 100%; min-width: 0;
+  margin-top: 1px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--pm-fg-3);
+  font-size: 11.5px; line-height: 1.4; text-align: left; cursor: pointer;
+  transition: color .13s ease, background .13s ease;
+}
+.pm-peer-note:hover { color: var(--pm-fg-2); }
+.pm-peer-note:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--pm-fg) 26%, transparent);
+  outline-offset: 2px;
+}
+.pm-peer-note.is-empty { opacity: .9; }
+.pm-peer-note.is-empty:hover { opacity: 1; }
+.pm-note-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pm-note-pencil {
+  width: 12px; height: 12px; flex: none;
+  color: var(--pm-fg-3); opacity: 0;
+  transition: opacity .13s ease, color .13s ease;
+}
+.pm-peer-note:hover .pm-note-pencil,
+.pm-peer-note:focus-visible .pm-note-pencil { opacity: .7; color: var(--pm-fg-2); }
+@media (hover: none) {
+  .pm-note-pencil { opacity: .4; }
+}
+.pm-note-form { width: 100%; min-width: 0; margin-top: 1px; }
+.pm-note-input {
+  width: 100%; min-width: 0;
+  border: 1px solid var(--pm-line-strong);
+  border-radius: 8px;
+  background: var(--pm-surface);
+  color: var(--pm-fg);
+  font-weight: 450;
+  outline: none;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--pm-fg) 7%, transparent);
+  transition: border-color .13s, box-shadow .13s;
+}
+.pm-note-input:focus {
+  border-color: var(--pm-line-strong);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--pm-fg) 10%, transparent);
+}
 
 @media (max-width: 760px) {
   .peer-ov-row { gap: 8px; padding: 11px 14px; }
@@ -8323,6 +8541,9 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-compact-input::placeholder { color
   .pm-pick { width: 100%; height: 36px; font-size: 13px; }
   dialog.int-sheet[data-modal-kind="peers"] .pm-compact-input { width: 100%; height: 36px; font-size: 14px; }
   dialog.int-sheet[data-modal-kind="peers"] .pm-inline-name-input { height: 34px; font-size: 15px; }
+  dialog.int-sheet[data-modal-kind="peers"] .pm-bio-input { height: 34px; font-size: 15px; }
+  .pm-bio-row { display: flex; justify-content: center; }
+  .pm-bio-editor { width: 100%; }
   .pm-paste-box { padding: 8px 8px 8px 12px; gap: 8px; }
   dialog.int-sheet[data-modal-kind="peers"] .pm-paste-area { font-size: 16px; min-height: 56px; }
   .pm-paste-btn { min-height: 36px; padding: 0 12px; font-size: 13px; border-radius: 8px; }
@@ -10885,6 +11106,1270 @@ a.url.entity-pill .ep-ref { font-weight: 550; color: var(--fg); font-variant-num
 }
 @keyframes cm-chk-draw {
   to { stroke-dashoffset: 0; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   方案 B · 极致拟人沉浸顶栏 (Plan B immersive header)
+   Trigger keeps only Collie + living dot + human status (+ restrained amber
+   nudge at >=75%). Model catalog / context meter / manual handover live in
+   the native #collie-head-pop Popover. Every color is an existing token;
+   motion uses transform/opacity only (plus a paint-only SVG dash transition).
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── Trigger: the whole title area is the popover button ─────────────── */
+#collie-head-btn.hdr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  anchor-name: --chp-anchor;
+  transition: background-color .14s ease, transform .08s ease;
+}
+#collie-head-btn.hdr-btn:hover { background: var(--bg-2); }
+#collie-head-btn.hdr-btn[aria-expanded="true"] { background: var(--bg-2); }
+#collie-head-btn.hdr-btn:active { transform: scale(.985); }
+#collie-head-btn.hdr-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent);
+  outline-offset: 1px;
+}
+#collie-head-btn .plan-title {
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: -.01em;
+  color: var(--fg);
+  white-space: nowrap;
+}
+#collie-head-btn .dot.sm { width: 7px; height: 7px; flex: none; }
+#collie-head-human {
+  font-size: 12.5px;
+  font-weight: 450;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+  transition: color .14s ease;
+}
+#collie-head-human.is-active { color: var(--fg-2); }
+#collie-head-btn .hdr-chev {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--fg-3);
+  opacity: .55;
+  transition: transform .18s var(--ease-out-expo);
+}
+#collie-head-btn[aria-expanded="true"] .hdr-chev { transform: rotate(180deg); }
+
+/* ── Restrained amber near-handover nudge (micro ring + label + pct) ─── */
+.plan-b-nudge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  flex: none;
+  padding: 2px 6px 2px 5px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--attn);
+  font-variant-numeric: tabular-nums;
+  background: var(--attn-soft);
+  border: 1px solid var(--attn-line);
+}
+.plan-b-nudge .c-ring-svg { flex: none; transform: rotate(-90deg); }
+.plan-b-nudge .c-ring-track { fill: none; stroke: var(--line-2); stroke-width: 2; }
+.plan-b-nudge .c-ring-fill {
+  fill: none;
+  stroke: var(--attn);
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: stroke-dashoffset .3s var(--ease-out-expo);
+}
+.plan-b-nudge .nudge-pct { font-weight: 600; }
+
+/* True container-width adaptation: at 390px the nudge keeps ring + pct only. */
+@container collie-top (inline-size <= 430px) {
+  #collie-head-btn.hdr-btn { gap: 5.5px; padding: 5px 6px; margin-left: -6px; }
+  #collie-head-human { font-size: 12px; max-width: 96px; }
+  .plan-b-nudge { gap: 4px; padding: 2px 5px; }
+  .plan-b-nudge .nudge-txt { display: none; }
+}
+@media (max-width: 760px) {
+  #collie-head-human { max-width: 110px; }
+}
+@media (max-width: 360px) {
+  #collie-head-human { max-width: 70px; }
+}
+
+/* ── Popover surface (native Top Layer; tokens shared with .pm-pop) ──── */
+.chp-pop {
+  box-sizing: border-box;
+  /* 336px fits the head wordmark + lightweight engine trigger beside the
+     common status badges and the dropdown's ~168px vertical list; phones
+     keep calc(100vw - 24px) via the max-width:430px media query below. */
+  width: min(336px, calc(100vw - 24px));
+  max-height: min(460px, calc(100dvh - 32px));
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--pin-list-line);
+  border-radius: 14px;
+  background: var(--pin-list-bg);
+  color: var(--fg);
+  box-shadow: var(--pin-list-shadow);
+  transform-origin: top left;
+}
+.chp-pop::backdrop { background: transparent; }
+.chp-pop[popover]:not(:popover-open):not(.chp-fallback-open) { display: none; }
+.chp-pop:is(:popover-open, .chp-fallback-open) {
+  /* Flex column so a long real catalog (28 rows) scrolls inside the model
+     list while the context meter and handover CTA stay pinned in view.
+     With few rows the box still shrinks to its content. */
+  display: flex;
+  flex-direction: column;
+}
+.chp-pop.chp-fallback-open { display: block; z-index: 90; }
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes chp-pop-in {
+    from { opacity: 0; transform: translateY(-4px) scale(.96); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .chp-pop:is(:popover-open, .chp-fallback-open) {
+    animation: chp-pop-in .18s var(--ease-out-expo) both;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chp-pop:is(:popover-open, .chp-fallback-open) { animation: none; }
+}
+
+/* CSS Anchor Positioning where supported; JS clamp mirrors it elsewhere.
+   The area keyword/gate mirror the approved Plan B prototype exactly:
+   block-end places the pop below the trigger (flipping above via
+   position-try-fallbacks when space is tight); span-inline-end resolves to
+   the pop's inline-start edge aligning with the trigger's inline-start. */
+@supports (position-area: block-end) {
+  .chp-pop[popover] {
+    position-anchor: --chp-anchor;
+    inset: auto;
+    margin: 8px 0 0;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+@supports not (position-area: block-end) {
+  .chp-pop[popover] {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    z-index: 90;
+  }
+}
+.chp-pop.is-js-pos {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 90;
+  /* The JS clamp writes explicit left/top; anchor area geometry must not
+     keep resolving the box against --chp-anchor (which would override the
+     clamped coordinates, e.g. the full-width phone pop). */
+  position-area: none;
+  position-anchor: auto;
+}
+
+/* Amber status dot used by the pop badge (token-only, mirrors .dot.blocked). */
+.chp-pop .dot.warn {
+  background: var(--attn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--attn) 22%, transparent);
+}
+
+/* ── Pop head: brand + engine + live state badge ─────────────────────── */
+.chp-pop .pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.chp-pop .pop-id { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.chp-pop .chp-logo {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  flex: none;
+  display: block;
+}
+.chp-pop .pop-id-text { min-width: 0; }
+.chp-pop .pop-id-name { font-size: 13px; font-weight: 600; color: var(--fg); line-height: 1.25; }
+.chp-pop .pop-id-engine {
+  font-size: 11.5px;
+  color: var(--fg-3);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chp-pop .pop-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 64%;
+  padding: 3px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--fg-2);
+  background: var(--bg-2);
+  white-space: nowrap;
+}
+.chp-pop .pop-state-badge-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chp-pop .pop-state-badge.is-warn { background: var(--attn-soft); color: var(--attn); }
+.chp-pop .pop-state-badge .dot.sm { width: 6px; height: 6px; }
+
+/* ── Sections + model radio list ─────────────────────────────────────── */
+.chp-pop .pop-sec { padding: 10px; }
+.chp-pop .pop-sec + .pop-sec { border-top: 1px solid var(--line); }
+/* The model section is the flexible middle of the pop column: it absorbs
+   the pop's max-height cap and its list scrolls internally, keeping the
+   context/handover section (pop-sec-ctx) visible without scrolling past
+   dozens of catalog rows. */
+.chp-pop .pop-sec-models {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.chp-pop .pop-sec-ctx { flex: none; }
+.chp-pop .pop-sec-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 6px 6px;
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: .01em;
+  color: var(--fg-3);
+}
+.chp-pop .pop-sec-hint { font-weight: 400; white-space: nowrap; }
+.chp-pop .model-list {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.chp-pop .model-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .12s ease, transform .08s ease, opacity .12s ease;
+}
+.chp-pop .model-opt:hover,
+.chp-pop .model-opt:focus-visible,
+.chp-pop .model-opt[aria-checked="true"] { background: var(--bg-2); }
+.chp-pop .model-opt:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent);
+  outline-offset: -1px;
+}
+.chp-pop .model-opt:active { transform: scale(.985); }
+.chp-pop .model-opt.is-saving { opacity: .65; cursor: progress; }
+.chp-pop .model-opt-txt { display: flex; flex-direction: column; min-width: 0; }
+.chp-pop .model-opt-name {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chp-pop .model-opt-sub {
+  display: block;
+  margin-top: 1px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chp-pop .model-check {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--fg);
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.chp-pop .model-opt[aria-checked="true"] .model-check { opacity: 1; }
+
+/* ── Context meter + handover action ────────────────────────────────── */
+.chp-pop .ctx-box { padding: 2px 6px 4px; }
+.chp-pop .ctx-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.chp-pop .ctx-pct-big {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+.chp-pop .ctx-pct-big.is-warn { color: var(--attn); }
+.chp-pop .ctx-tokens {
+  font-size: 11.5px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chp-pop .ctx-bar {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+.chp-pop .ctx-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--fg);
+  transition: width .3s var(--ease-out-expo), background-color .2s ease;
+}
+.chp-pop .ctx-bar-fill.is-warn { background: var(--attn); }
+.chp-pop .ctx-desc {
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-3);
+}
+.chp-pop .pop-actions { display: flex; align-items: center; gap: 8px; }
+.chp-pop .pop-btn {
+  flex: 1;
+  height: 32px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color .12s ease, border-color .12s ease, transform .08s ease, opacity .12s ease;
+}
+.chp-pop .pop-btn:hover { background: var(--bg-2); border-color: var(--fg-3); }
+.chp-pop .pop-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent);
+  outline-offset: 1px;
+}
+.chp-pop .pop-btn:active { transform: scale(.97); }
+.chp-pop .pop-btn:disabled { opacity: .55; cursor: default; }
+.chp-pop .pop-btn.is-warn-cta {
+  background: var(--attn-soft);
+  color: var(--attn);
+  border-color: var(--attn-line);
+}
+.chp-pop .pop-btn.is-warn-cta:hover {
+  border-color: var(--attn);
+  background: color-mix(in srgb, var(--attn) 15%, var(--attn-soft));
+}
+
+/* Phone: keep the pop within the viewport and give the action full width. */
+@media (max-width: 430px) {
+  .chp-pop { width: calc(100vw - 24px); max-height: min(440px, calc(100dvh - 24px)); }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   #t16566 · Plan B thinking indicator: one strictly concentric thin ring.
+   The global .dot.working composite (thick inset "o" + a 2x-radius rotating
+   arc on a rounded square) could catch a frame where the arc reads as a
+   detached "(" glued to the "o" — the crooked "(o" screenshot. Header and
+   pop-badge scoped rules replace BOTH layers with a single co-radius track
+   ring plus an exactly overlaid rotating arc (same box, same border width,
+   same center). Global .dot.working stays untouched for sidebar/crew surfaces.
+   ═══════════════════════════════════════════════════════════════════════ */
+#collie-head-btn .dot.sm.working,
+#collie-head-btn .dot.sm.starting {
+  --chp-ring-size: 11px;
+  --chp-ring-bw: 1.5px;
+  flex: none;
+  width: var(--chp-ring-size);
+  height: var(--chp-ring-size);
+  background: transparent;
+  box-shadow: none;
+  border: var(--chp-ring-bw) solid var(--line-2);
+  border-radius: 50%;
+}
+#collie-head-btn .dot.sm.working::after,
+#collie-head-btn .dot.sm.starting::after {
+  content: "";
+  position: absolute;
+  box-sizing: border-box;
+  /* Center on the dot's center: the containing block is the padding box,
+     but symmetric borders make its center identical to the border-box
+     center, so the arc box exactly overlays the track ring at any border
+     width / pixel snapping. */
+  left: 50%;
+  top: 50%;
+  width: var(--chp-ring-size);
+  height: var(--chp-ring-size);
+  margin-left: calc(var(--chp-ring-size) / -2);
+  margin-top: calc(var(--chp-ring-size) / -2);
+  border-radius: 50%;
+  border: var(--chp-ring-bw) solid transparent;
+  border-top-color: var(--fg);
+  transform-origin: 50% 50%;
+  contain: none;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #collie-head-btn .dot.sm.working::after,
+  #collie-head-btn .dot.sm.starting::after {
+    animation: chp-head-ring-spin .85s linear infinite;
+  }
+}
+@keyframes chp-head-ring-spin { to { transform: rotate(360deg); } }
+
+/* Same concentric treatment for the status dot inside the pop badge. */
+.chp-pop .pop-state-badge .dot.sm.working,
+.chp-pop .pop-state-badge .dot.sm.starting {
+  --chp-ring-size: 9px;
+  --chp-ring-bw: 1.25px;
+  flex: none;
+  width: var(--chp-ring-size);
+  height: var(--chp-ring-size);
+  background: transparent;
+  box-shadow: none;
+  border: var(--chp-ring-bw) solid var(--line-2);
+  border-radius: 50%;
+}
+.chp-pop .pop-state-badge .dot.sm.working::after,
+.chp-pop .pop-state-badge .dot.sm.starting::after {
+  content: "";
+  position: absolute;
+  box-sizing: border-box;
+  /* Same center-anchored co-location as the header ring. */
+  left: 50%;
+  top: 50%;
+  width: var(--chp-ring-size);
+  height: var(--chp-ring-size);
+  margin-left: calc(var(--chp-ring-size) / -2);
+  margin-top: calc(var(--chp-ring-size) / -2);
+  border-radius: 50%;
+  border: var(--chp-ring-bw) solid transparent;
+  border-top-color: var(--fg);
+  transform-origin: 50% 50%;
+  contain: none;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .chp-pop .pop-state-badge .dot.sm.working::after,
+  .chp-pop .pop-state-badge .dot.sm.starting::after {
+    animation: chp-head-ring-spin .85s linear infinite;
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   #t16729 · Minimal lightweight engine dropdown in the pop head.
+   The old horizontal solid-black pills are gone: a low-weight text trigger
+   sits directly under the "Collie" wordmark with its label's left edge
+   exactly aligned to the wordmark; clicking expands a clean vertical list
+   (any engine count stacks without wrapping; the panel scrolls for 10+)
+   with a single ✓ on the live engine. The list is an in-pop absolute
+   panel — no nested popover, no close-jump/clipping traps. Motion uses
+   opacity/transform only.
+   ═══════════════════════════════════════════════════════════════════════ */
+/* The brand + engine cluster keeps its natural width on the head row;
+   under a long status badge the badge is the only flex item allowed to
+   shrink and ellipsize. */
+.chp-pop .pop-head .pop-id { flex: 0 0 auto; }
+
+/* Dropdown wrapper: positioning context for the floating list; the base
+   .pop-id-engine ellipsis/clip must not clip the menu. */
+.chp-pop .pop-id-engine.chp-engine-dd {
+  position: relative;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+/* Trigger: quiet secondary text + a hairline caret, no filled capsule.
+   The -4px left margin paired with 4px left padding keeps the label glyph
+   edge exactly on the .pop-id-name ("Collie") left edge while the faint
+   hover wash extends 4px to the left of the alignment line. */
+.chp-eng-trigger {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: -4px;
+  padding: 2px 6px 2px 4px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-3);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: -.005em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color .12s ease, color .12s ease;
+}
+.chp-eng-trigger:hover { color: var(--fg-2); background: var(--bg-2); }
+.chp-eng-trigger[aria-expanded="true"] { color: var(--fg-2); background: var(--bg-2); }
+.chp-eng-trigger:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent);
+  outline-offset: 1px;
+}
+.chp-eng-trigger-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chp-eng-caret {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  color: var(--fg-3);
+  opacity: .85;
+  transition: transform .16s var(--ease-out-expo);
+}
+.chp-eng-trigger[aria-expanded="true"] .chp-eng-caret { transform: rotate(180deg); }
+
+/* Expanded vertical engine list: compact floating panel inside the pop,
+   overlaying the model section. Width follows the longest label up to a
+   cap; with many engines the panel scrolls internally instead of crowding
+   the pop or wrapping rows. */
+.chp-eng-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: -4px;
+  z-index: 6;
+  box-sizing: border-box;
+  min-width: 168px;
+  max-width: min(248px, calc(100vw - 56px));
+  max-height: min(224px, 42vh);
+  padding: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--pin-list-line);
+  border-radius: 12px;
+  background: var(--pin-list-bg);
+  box-shadow: var(--pin-list-shadow);
+  transform-origin: top left;
+  animation: chp-eng-menu-in .14s var(--ease-out-expo) both;
+}
+@keyframes chp-eng-menu-in {
+  from { opacity: 0; transform: translateY(-3px) scale(.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chp-eng-menu { animation: none; }
+  .chp-eng-caret { transition: none; }
+}
+
+/* Every engine is a full-width row on its own line: any count stacks with
+   no wrapping and no horizontal crowding; the check column is reserved so
+   names never shift when the live engine changes. */
+.chp-eng-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+.chp-eng-opt:hover,
+.chp-eng-opt:focus-visible { background: var(--bg-2); }
+.chp-eng-opt:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent);
+  outline-offset: -1px;
+}
+.chp-eng-opt-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chp-eng-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--fg);
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.chp-eng-opt.is-current .chp-eng-check { opacity: 1; }
+.chp-eng-opt.is-current .chp-eng-opt-name { font-weight: 600; }
+/* The engine currently being previewed (inline confirm bar visible) gets a
+   quiet amber tint; the ✓ stays on the live engine until confirm succeeds. */
+.chp-eng-opt.is-preview { color: var(--attn); }
+.chp-eng-opt.is-preview .chp-eng-opt-name { color: var(--attn); }
+.chp-eng-opt.is-preview:hover,
+.chp-eng-opt.is-preview:focus-visible { background: var(--attn-soft); }
+
+/* Long status badges (handover/done copy, esp. English) leave less room in
+   the head row: compact the badge and trigger so the wordmark cluster stays
+   on one line; the badge text still ellipsizes as a last guard. */
+.chp-pop .pop-head.is-long-badge { gap: 8px; }
+.chp-pop .pop-head.is-long-badge .pop-state-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  gap: 4px;
+}
+.chp-pop .pop-head.is-long-badge .chp-eng-trigger { font-size: 11px; }
+@media (max-width: 360px) {
+  .chp-eng-trigger { font-size: 11px; }
+  .chp-eng-menu { min-width: 156px; }
+}
+
+/* Inline cross-engine confirm card: transient, inside the model section,
+   never part of the default pop height. */
+.chp-eng-confirm {
+  flex: none;
+  margin: 0 6px 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chp-eng-confirm-title {
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--fg);
+}
+.chp-eng-confirm-warn {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg-2);
+}
+.chp-eng-confirm-err {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--attn);
+}
+.chp-eng-confirm-acts { display: flex; align-items: center; gap: 8px; }
+.chp-eng-confirm-acts .pop-btn {
+  flex: 1 1 0;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+/* Prefix with .chp-pop to out-specify the base `.chp-pop .pop-btn` skin. */
+.chp-pop .chp-eng-confirm-primary {
+  background: var(--fg);
+  border-color: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
+.chp-pop .chp-eng-confirm-primary:hover {
+  background: color-mix(in srgb, var(--fg) 88%, var(--bg));
+  border-color: var(--fg);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+   #t16604 Style A · centered frameless onboarding (empty / not-ready chat).
+   Scoped under .onb-shell; only GPU-friendly opacity/transform motion and
+   color/background transitions. No layout reads/writes in JS.
+   ───────────────────────────────────────────────────────────────────────── */
+.onb-shell {
+  width: 100%;
+  max-width: 472px;
+  margin: auto;
+  will-change: transform, opacity;
+}
+.onb-shell.is-ready-shell { max-width: 488px; }
+.onb-surface { padding: 6px 2px; background: transparent; }
+
+@keyframes onb-enter {
+  from { opacity: 0; transform: translate3d(0, 10px, 0); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .onb-shell.is-entering { animation: onb-enter .42s var(--ease-out-expo) both; }
+  .idea-btn-arrow { transition: transform .18s var(--ease-out-expo); }
+  .idea-btn:hover .idea-btn-arrow { transform: translate3d(2px, 0, 0); }
+  .engine-row-btn, .engine-row, .model-chip, .cli-copy-btn, .alt-btn,
+  .ready-status-btn, .cli-found-banner .btn {
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
+  }
+  .radio-circle::after { transition: transform .18s var(--ease-out-expo); }
+  .tech-details > summary::before { transition: rotate .24s var(--ease-out-expo); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .onb-shell.is-entering { animation: none; }
+  .btn-spin { animation: none; }
+}
+
+.onb-mark-wrap {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  flex: none;
+}
+.onb-mark-wrap.is-lg { width: 52px; height: 52px; border-radius: 14px; }
+.onb-mark-wrap.is-muted { opacity: .72; }
+.onb-mark-wrap .collie-mark { width: 38px; height: 38px; display: block; }
+.onb-mark-wrap.is-lg .collie-mark { width: 44px; height: 44px; }
+
+.onb-head-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+.onb-head-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.onb-head-copy { min-width: 0; flex: 1; }
+.onb-title {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 600;
+  letter-spacing: -.018em;
+  line-height: 1.35;
+  color: var(--fg);
+}
+.onb-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--fg-3);
+}
+.onb-ready-sub { margin-top: -2px; max-width: 360px; }
+
+/* Ready phase: clickable status pill that opens the real header engine popover. */
+.ready-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px 5px 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.ready-status-btn:hover,
+.ready-status-btn[aria-expanded="true"] {
+  background: var(--bg-2);
+  border-color: var(--line);
+}
+.ready-engine-name { color: var(--fg-2); font-weight: 450; }
+.ready-switch-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 2px;
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--fg-3);
+}
+.ready-status-btn:hover .ready-switch-hint { color: var(--fg-2); }
+.onb-chev {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Ready phase: three ultra-light one-click example fills (existing [data-idea] path). */
+.ready-ideas {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+.onb-shell .idea-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+}
+.onb-shell .idea-btn:last-child { border-bottom-color: transparent; }
+.onb-shell .idea-btn:hover {
+  background: var(--bg-2);
+  border-radius: 10px;
+  padding-inline: 11px;
+  color: var(--fg);
+}
+.idea-btn-arrow {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  color: var(--fg-3);
+  opacity: .55;
+}
+
+.onb-loading-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-3);
+  font-size: 13px;
+}
+.btn-spin {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 1.6px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  animation: onb-spin .75s linear infinite;
+  flex: none;
+}
+@keyframes onb-spin { to { transform: rotate(360deg); } }
+
+/* Pick phase: engine radio list + model chips + primary launch. */
+.engine-list {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.engine-row {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid transparent;
+}
+.engine-row:hover { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
+.engine-row.is-selected { background: var(--bg-2); border-color: var(--line); }
+.engine-row-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 12px;
+  border: 0;
+  background: transparent;
+  border-radius: 11px;
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+  color: inherit;
+}
+.engine-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.radio-circle {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-2);
+  flex: none;
+  position: relative;
+}
+.engine-row.is-selected .radio-circle { border-color: var(--accent); }
+.radio-circle::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: scale(0);
+}
+.engine-row.is-selected .radio-circle::after { transform: scale(1); }
+.engine-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.engine-name-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.engine-name { font-size: 13.5px; font-weight: 550; color: var(--fg); white-space: nowrap; }
+.engine-cmd { font-family: var(--mono); font-size: 11px; color: var(--fg-3); }
+.engine-rec-pill {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--fg-2);
+}
+.engine-sub {
+  font-size: 12px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.engine-state-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  flex: none;
+}
+.onb-shell .dot.sm { width: 7px; height: 7px; }
+.onb-shell .dot.err,
+.onb-dot-err { background: var(--danger); }
+
+.engine-models-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 11px 38px;
+}
+.engine-models-label { font-size: 11.5px; color: var(--fg-3); margin-right: 2px; }
+.model-chip {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 450;
+  cursor: pointer;
+}
+.model-chip:hover { border-color: var(--line-2); color: var(--fg); }
+.model-chip[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--fg) 38%, var(--line));
+  color: var(--fg);
+  font-weight: 550;
+  box-shadow: var(--shadow-sm);
+}
+
+.onb-foot {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+}
+.onb-foot-note { font-size: 12px; line-height: 1.45; color: var(--fg-3); }
+.onb-shell .btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+.onb-shell .btn.sm {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.onb-shell .btn:disabled { opacity: .58; pointer-events: none; }
+.onb-shell button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--fg) 18%, transparent);
+}
+
+/* None phase: supported-CLI checklist with detection status + copy commands. */
+.cli-list { margin-top: 16px; display: flex; flex-direction: column; }
+.cli-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.cli-row:last-child { border-bottom: 0; }
+.cli-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.cli-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.cli-name-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.cli-name { font-size: 13px; font-weight: 550; color: var(--fg); white-space: nowrap; }
+.cli-bin {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cli-status-txt { font-size: 11.5px; color: var(--fg-3); }
+.cli-status-txt.is-err { color: var(--danger); }
+.cli-status-txt.is-ok { color: var(--ok); }
+.cli-copy-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 450;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cli-copy-btn:hover { border-color: var(--line-2); color: var(--fg); background: var(--bg-2); }
+.cli-copy-btn.is-copied {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--line));
+  background: var(--ok-soft);
+}
+.cli-state-ok { font-size: 11.5px; color: var(--ok); white-space: nowrap; }
+.cli-found-banner {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--ok-soft);
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, var(--line));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.cli-found-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ok);
+}
+
+/* Fail phase: stable-code badge, localized reason, collapsed diagnostics, alts. */
+.err-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line));
+  color: var(--danger);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+.tech-details {
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  border-radius: 0;
+}
+.tech-details > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: .55ch;
+  padding: 9px 2px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.tech-details > summary::-webkit-details-marker { display: none; }
+.tech-details > summary:hover { color: var(--fg); }
+.tech-details > summary::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  flex: none;
+  background: currentColor;
+  opacity: .72;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  rotate: -90deg;
+}
+.tech-details[open] > summary::before { rotate: 0deg; }
+.tech-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+.tech-details:not([open])::details-content { block-size: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .tech-details::details-content { transition: block-size .24s var(--ease-out-expo) allow-discrete; }
+}
+.tech-body { padding: 2px 0 10px; }
+.tech-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--code-bg);
+  color: var(--code-fg);
+  font: 11.5px/1.6 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+.tech-foot {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  flex-wrap: wrap;
+}
+.tech-hint { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tech-foot code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--code-bg);
+  padding: 1px 5px;
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+}
+.tech-foot code.tech-cmd { font-weight: 600; }
+.alt-section { margin-top: 16px; }
+.alt-label { font-size: 11.5px; font-weight: 500; color: var(--fg-3); margin-bottom: 8px; }
+.alt-grid { display: flex; flex-direction: column; gap: 6px; }
+.alt-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  cursor: pointer;
+  font-family: inherit;
+  text-align: left;
+}
+.alt-btn:hover { background: var(--bg-2); border-color: var(--line-2); }
+.alt-btn.is-primary-alt { border-color: color-mix(in srgb, var(--fg) 30%, var(--line)); }
+.alt-btn-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+.alt-btn-txt { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.alt-btn-name { font-size: 13px; font-weight: 550; color: var(--fg); }
+.alt-btn-sub {
+  font-size: 11.5px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.alt-btn-cta { font-size: 12px; font-weight: 500; color: var(--fg-2); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.alt-btn.is-alt-active { border-color: color-mix(in srgb, var(--fg) 42%, var(--line)); }
+.alt-btn.is-alt-active .alt-btn-cta { color: var(--fg); }
+.alt-cta-spin { width: 12px; height: 12px; border-width: 1.5px; }
+.fail-actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Gated composer while pick/none/fail is unresolved: disabled controls + hint. */
+.composer.is-onb-gated #super-input,
+.composer.is-onb-gated .send { cursor: not-allowed; }
+.composer.is-onb-gated #super-input:disabled { opacity: .7; }
+
+@media (max-width: 760px) {
+  .onb-shell { max-width: 100%; }
+  .onb-title { font-size: 15.5px; }
+  .onb-sub { font-size: 12.5px; }
+}
+@media (max-width: 640px) {
+  .onb-foot { flex-direction: column; align-items: stretch; }
+  .onb-foot .btn.primary { width: 100%; height: 40px; }
+  .onb-foot-note { text-align: center; }
+  .engine-models-bar { padding-left: 12px; }
+  .fail-actions .btn { flex: 1 1 auto; }
+  .cli-row { gap: 8px; }
+  .cli-copy-btn { padding: 0 8px; }
 }
 
 /* demo only */

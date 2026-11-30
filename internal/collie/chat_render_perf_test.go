@@ -113,11 +113,20 @@ func TestStaticGzipNegotiationAndBudget(t *testing.T) {
 		}
 	}
 
-	// Hard budget: cold-start first-screen gzipped transfer <= 530 KB
-	// (v0.3.18 merged baseline reached 500.4 KB vs ~2.1 MB in v0.3.11; still guards against eager vendor bundles)
-	const maxBudgetBytes = 530 * 1024
+	// Hard budget: cold-start first-screen gzipped transfer <= 580 KB.
+	// The cap guards against eager vendor bundles (v0.3.18 merged baseline
+	// reached 500.4 KB vs ~2.1 MB in v0.3.11). It was raised from 530 KB
+	// with the Plan B immersive header (2026-11): the five measured assets
+	// total ~535 KB gzipped once the native-Popover header module, its
+	// styles and bilingual strings are included. It was raised again from
+	// 560 KB with the #t16604 Style A centered onboarding (four empty/not
+	// ready phases, ~90 bilingual keys with inline fallbacks, scoped CSS)
+	// and the #t16637 inline boot watchdog: the five assets measure
+	// ~564 KB gzipped. The cap still rejects any accidental vendor/eager
+	// asset regression.
+	const maxBudgetBytes = 580 * 1024
 	if totalGzBytes > maxBudgetBytes {
-		t.Fatalf("first-screen gzipped transfer = %d bytes (%.1f KB), exceeds 530 KB budget", totalGzBytes, float64(totalGzBytes)/1024)
+		t.Fatalf("first-screen gzipped transfer = %d bytes (%.1f KB), exceeds %d KB budget", totalGzBytes, float64(totalGzBytes)/1024, maxBudgetBytes/1024)
 	}
 	t.Logf("first-screen transfer: raw=%.1f KB -> gzip=%.1f KB (%.1f%% reduction)",
 		float64(totalRawBytes)/1024, float64(totalGzBytes)/1024, 100*(1-float64(totalGzBytes)/float64(totalRawBytes)))

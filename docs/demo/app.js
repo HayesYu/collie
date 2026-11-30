@@ -2,6 +2,12 @@
 (() => {
   "use strict";
 
+  // #t16637: the inline boot watchdog in index.html arms a 3.5s timer that
+  // surfaces a reload prompt when /app.js never executes (hub restart / network
+  // switch mid-load). The bundle running at all means the white-screen failure
+  // mode is over, so disarm it immediately — before any async boot work.
+  try { window.__collieBootWatchdog?.cancel?.(); } catch {}
+
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
   const store = {
@@ -384,7 +390,10 @@
     }
     if (!res.ok) {
       const fallback = raw && !/^\s*</.test(raw) ? raw.trim().slice(0, 240) : "";
-      throw new Error(data.error || fallback || res.statusText || `HTTP ${res.status}`);
+      const err = new Error(data.error || fallback || res.statusText || `HTTP ${res.status}`);
+      err.status = res.status;
+      if (data && typeof data.code === "string") err.code = data.code;
+      throw err;
     }
     if (etagKey) {
       const et = res.headers?.get?.("ETag");
@@ -2114,6 +2123,12 @@
   // ─── Main chat micro-motion helpers (compositor-only, reduced-motion aware) ───
   const SUPER_ANIM_MAX_KEYS = 800;
   const superAnimatedKeys = new Set();
+  // Decision receipts play their entrance/check animation at most once per pick
+  // lifecycle. The 440ms just-settled window keeps requesting
+  // data-just-settled="1" on every re-markup; this seen-set lets only the first
+  // generated receipt carry the attribute so SSE reconciliation cannot restart
+  // cm-receipt-in / cm-chk-draw (the double-play "jitter" on option click).
+  const receiptAnimSeen = new Set();
   const justSettledDecisions = new Set();
   const justSettledTimers = new Map();
   let _supportsDisplayTransition;
@@ -2172,6 +2187,19 @@
       }
     }, 440);
     justSettledTimers.set(id, tid);
+  }
+  // Mirrors markSuperAnimatedKey's bounded insertion-order eviction so a long
+  // session with hundreds of decisions cannot grow the seen-set without bound.
+  function markReceiptAnimSeen(k) {
+    if (!k) return;
+    if (receiptAnimSeen.size >= SUPER_ANIM_MAX_KEYS) {
+      let drop = 200;
+      for (const old of receiptAnimSeen) {
+        receiptAnimSeen.delete(old);
+        if (--drop <= 0) break;
+      }
+    }
+    receiptAnimSeen.add(k);
   }
   function rollCounterSlot(el, nextText, animate = false) {
     if (!el) return;
@@ -3873,6 +3901,1018 @@
     el.title = tx("collie.modelTitle", "Collie 自己用的模型{model}{effort}（自动化 → 设置 → Collie 自己）", { model: model ? tx("collie.modelColon", "：{model}", { model }) : "", effort: r.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: r.effort }) : "" });
     syncQuotaContext();
   }
+
+  // ───────────────────────────── 方案 B：极致拟人沉浸顶栏 (Plan B header)
+  // The visible top bar keeps only "Collie" + a living dot + one human status
+  // line. Model catalog, context meter and manual memory handover live in a
+  // native Popover anchored to the title button. At >=75% context a restrained
+  // amber nudge appears on the trigger; everything else stays silent.
+  const CHP_NUDGE_PCT = 75;
+  const CHP_RING_C = 2 * Math.PI * 6;
+  const CHP_DONE_WINDOW_MS = 90000;
+  let chpSig = "", chpPopSig = "", chpOpen = false, chpInitBound = false;
+  let chpModelsInfo = null, chpModelsKind = "";
+  let chpSettingsBase = null, chpSettingsLoaded = false, chpSettingsLoading = false;
+  let chpBusy = false, chpModelSaving = null;
+  let chpOptimisticHandover = false, chpOptimisticTimer = 0;
+  let chpHandoverDoneAt = 0, chpPrevHandover = false;
+  let chpReposRaf = 0;
+  // Lightweight engine switcher: installed Router-capable engines from
+  // GET /api/super/engines, plus the transient cross-engine preview state.
+  let chpEngines = null, chpEnginesLoaded = false;
+  let chpEnginePreview = "";        // web kind currently previewed ("" = live engine)
+  let chpPreviewInfo = null;        // modelsFor() catalog of the preview kind
+  let chpPreviewKind = "";         // canonical kind the preview catalog belongs to
+  let chpPreviewModel = "";        // selected preview model id ("" = engine default)
+  let chpEngineSaving = false;
+  let chpEngineErr = "";
+  // The minimal lightweight dropdown (replacing the old horizontal pills)
+  // has its own open state; the vertical list is rendered in-place inside
+  // the pop head and overlays the model section (no nested popover).
+  let chpEngineMenuOpen = false;
+
+  const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
+
+  const chpPopEl = () => $("#collie-head-pop");
+  const chpBtnEl = () => $("#collie-head-btn");
+  const chpClampPct = (v) => { const n = Number(v) || 0; return Math.max(0, Math.min(100, Math.round(n))); };
+  function chpCompactTokens(n) {
+    n = Number(n) || 0;
+    if (n >= 1_000_000) { const v = n / 1_000_000; return (v >= 10 ? Math.round(v) : Math.round(v * 10) / 10) + "M"; }
+    if (n >= 1000) return Math.round(n / 1000) + "k";
+    return String(n);
+  }
+  function chpCssEsc(v) {
+    try { if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(String(v)); } catch {}
+    return String(v).replace(/["\\]/g, "\\$&");
+  }
+  function chpPopShown(pop) {
+    if (!pop) return false;
+    if (pop.classList && pop.classList.contains("chp-fallback-open")) return true;
+    return isPopoverShown(pop);
+  }
+  function supportsChpNativeAnchor() {
+    // Mirrors the approved prototype gate: anchor positioning (position-area)
+    // alone is sufficient; the CSS block gates the anchor geometry and the
+    // JS fixed-clamp path remains the fallback for everything else.
+    try {
+      return typeof CSS !== "undefined" && !!CSS.supports
+        && CSS.supports("position-area: block-end");
+    } catch { return false; }
+  }
+  const chpKindKey = (k) => (k === "antigravity" ? "agy" : (k || "claude"));
+  function chpCurrentKind() {
+    return chpKindKey((chpSettingsBase && chpSettingsBase.router_kind) || (sup.router && sup.router.kind) || "claude");
+  }
+  // Inverse of chpKindKey for the web-facing Settings.RouterKind vocabulary
+  // ("antigravity" is the web name; herdr canonical is "agy").
+  const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : (k || "claude"));
+  function chpCurrentWebKind() {
+    const fromSettings = chpSettingsBase && chpSettingsBase.router_kind;
+    if (fromSettings) return chpWebKindOf(fromSettings);
+    return chpWebKindOf((sup.router && sup.router.kind) || "claude");
+  }
+  function chpEngineLabel(webKind) {
+    const e = (chpEngines || []).find((x) => x && x.kind === webKind);
+    return (e && e.label) || CHP_ENGINE_SHORT[webKind] || webKind;
+  }
+
+  // Installed Router-capable engines. Fail closed to an empty list so the
+  // slot keeps the exact static「引擎 · …」label if the endpoint is unavailable.
+  async function ensureChpEngines(force) {
+    if (chpEnginesLoaded && !force) return chpEngines;
+    try {
+      const data = await api("/api/super/engines");
+      chpEngines = Array.isArray(data && data.engines) ? data.engines : [];
+    } catch {
+      chpEngines = [];
+    }
+    chpEnginesLoaded = true;
+    chpPopSig = "";
+    if (chpOpen) renderCollieHeadPop();
+    return chpEngines;
+  }
+
+  // Single source of truth for the trigger's dot + human-readable status.
+  function chpHeadState(r) {
+    const pct = chpClampPct(r && r.context);
+    const handover = !!(r && r.handover) || chpOptimisticHandover;
+    if (handover) {
+      return { dot: "working", human: tx("collie.head.handoverBusy", "正在整理记忆…"), active: true, warn: false, pct, handover: true };
+    }
+    const st = (r && r.status) || "idle";
+    if (st === "working" || st === "waiting") {
+      return { dot: "working", human: tx("collie.head.thinking", "思考中…"), active: true, warn: false, pct, handover: false };
+    }
+    if (st === "starting" || st === "dreaming") {
+      return { dot: collieDot(st), human: collieStatus(st), active: true, warn: false, pct, handover: false };
+    }
+    if (st === "blocked") {
+      return { dot: "blocked", human: collieStatus("blocked"), active: false, warn: false, pct, handover: false };
+    }
+    if (st === "failed") {
+      return { dot: "failed", human: collieStatus("failed"), active: false, warn: false, pct, handover: false };
+    }
+    const n = (sup.workers || []).filter((w) => workerBusy(w)).length;
+    const alive = !!(r && r.alive);
+    const warn = alive && pct >= CHP_NUDGE_PCT;
+    if (n > 0) {
+      return { dot: "running", human: tx("collie.head.tasksRunning", "{n} 个任务在跑", { n }), active: true, warn, pct, handover: false };
+    }
+    if (sup.paused) {
+      return { dot: "idle", human: tx("collie.head.paused", "已暂停"), active: false, warn, pct, handover: false };
+    }
+    if (!alive) {
+      return { dot: "asleep", human: tx("collie.head.asleep", "休眠中"), active: false, warn: false, pct, handover: false };
+    }
+    return { dot: "online", human: tx("collie.head.online", "在线"), active: false, warn, pct, handover: false };
+  }
+
+  // Called from renderSuper on every snapshot/SSE-driven render. Signature-gated
+  // so the DOM writes below only happen when the visible state actually changes.
+  function renderCollieHead(r) {
+    const btn = chpBtnEl(), dot = $("#collie-head-dot"), human = $("#collie-head-human");
+    const nudge = $("#collie-head-nudge"), nudgePct = $("#collie-head-nudge-pct");
+    const ringFill = $("#collie-head-ring-fill"), ringSvg = $("#collie-head-ring");
+    if (!btn || !dot || !human) return;
+    r = r || (sup.router || {});
+    if (r.handover) {
+      chpOptimisticHandover = false;
+      chpPrevHandover = true;
+    } else if (chpPrevHandover) {
+      chpPrevHandover = false;
+      chpHandoverDoneAt = Date.now();
+    }
+    const st = chpHeadState(r);
+    const sig = [curLang(), st.dot, st.human, st.active ? 1 : 0, st.warn ? 1 : 0, st.pct, chpOpen ? 1 : 0].join("|");
+    if (sig !== chpSig) {
+      chpSig = sig;
+      dot.className = "dot sm " + st.dot;
+      human.textContent = st.human;
+      human.classList.toggle("is-active", !!st.active);
+      if (nudge) nudge.hidden = !st.warn;
+      if (nudgePct) nudgePct.textContent = st.pct + "%";
+      if (ringFill) {
+        ringFill.style.setProperty("stroke-dasharray", CHP_RING_C.toFixed(2));
+        ringFill.style.setProperty("stroke-dashoffset", (CHP_RING_C * (1 - st.pct / 100)).toFixed(2));
+      }
+      if (ringSvg) ringSvg.classList.toggle("is-warn", !!st.warn);
+    }
+    btn.setAttribute("aria-expanded", chpOpen ? "true" : "false");
+    if (chpOpen) renderCollieHeadPop();
+  }
+
+  async function ensureChpPopData(kind) {
+    const key = chpKindKey(kind);
+    if (chpModelsKind !== key) {
+      chpModelsKind = key;
+      chpModelsInfo = null;
+      chpPopSig = "";
+    }
+    if (!chpModelsInfo) {
+      try { chpModelsInfo = await modelsFor(key, ""); }
+      catch { chpModelsInfo = { models: [], efforts: [] }; }
+    }
+    if (!chpSettingsLoaded && !chpSettingsLoading) {
+      chpSettingsLoading = true;
+      try {
+        const data = await api("/api/super/settings");
+        if (data && data.settings && typeof data.settings === "object") chpSettingsBase = data.settings;
+        chpSettingsLoaded = true;
+      } catch {
+        // Catalog + live router model still render; the picker falls back to r.model.
+      } finally {
+        chpSettingsLoading = false;
+      }
+    }
+  }
+
+  // @@ENGINE_DROPDOWN_START@@
+  // Pure renderer for the minimal engine dropdown in the pop head (#t16729,
+  // replacing the heavy horizontal black pills). With 0/1 installed engines
+  // it returns the static secondary label (no caret, no control); with 2+
+  // it returns a low-weight trigger whose label left edge is aligned with
+  // the "Collie" wordmark, plus an optional in-place vertical list with a
+  // single ✓ on the live engine. The list supports any engine count (rows
+  // stack and the panel scrolls); no nested popover is used. The Go contract
+  // test extracts this marked block and table-tests it in Node. In production
+  // `esc` is the shared HTML escaper; the Node harness stubs it.
+  function chpEngineDropdownHtml(st) {
+    const engines = Array.isArray(st.engines) ? st.engines : [];
+    const cur = st.cur || "";
+    const preview = st.preview || "";
+    const open = !!st.open;
+    const ariaLabel = st.ariaLabel || "Switch Collie engine";
+    if (engines.length <= 1) {
+      return `<div class="pop-id-engine chp-engine-static">${esc(st.staticText || "")}</div>`;
+    }
+    const curEng = engines.find((e) => e && e.kind === cur);
+    const triggerName = (st.triggerName)
+      || (curEng && (curEng.label || curEng.kind))
+      || cur;
+    const caretSvg = `<svg class="chp-eng-caret" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false"><path d="M2.6 4.6 6 8l3.4-3.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const checkSvg = `<svg class="chp-eng-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path d="M3.2 8.4l3.1 3.1 6.5-6.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const optsHtml = engines.map((e) => {
+      if (!e || !e.kind) return "";
+      const k = e.kind;
+      const isCur = k === cur;
+      const isPrev = k === preview;
+      const name = e.label || k;
+      const cls = ["chp-eng-opt"];
+      if (isCur) cls.push("is-current");
+      if (isPrev) cls.push("is-preview");
+      return `<button type="button" class="${cls.join(" ")}" role="option" aria-selected="${isCur ? "true" : "false"}" tabindex="${isCur ? "0" : "-1"}" data-engine-opt="${esc(k)}">
+          <span class="chp-eng-opt-name">${esc(name)}</span>
+          ${checkSvg}
+        </button>`;
+    }).join("");
+    const menuHtml = open
+      ? `<div class="chp-eng-menu" id="chp-engine-menu" role="listbox" aria-label="${esc(ariaLabel)}">${optsHtml}</div>`
+      : "";
+    return `<div class="pop-id-engine chp-engine-dd" data-engine-dd>
+        <button type="button" class="chp-eng-trigger" data-engine-menu-toggle aria-haspopup="listbox" aria-expanded="${open ? "true" : "false"}" aria-controls="chp-engine-menu" aria-label="${esc(st.triggerAria || triggerName)}">
+          <span class="chp-eng-trigger-name">${esc(triggerName)}</span>
+          ${caretSvg}
+        </button>
+        ${menuHtml}
+      </div>`;
+  }
+  // @@ENGINE_DROPDOWN_END@@
+
+  function chpPopHtml(r, ctx) {
+    const { pct, warn, doneNow, kindKey } = ctx;
+    const handoverActive = !!(r.handover || chpBusy || chpOptimisticHandover);
+    const headSt = chpHeadState(r);
+    const badgeDot = handoverActive ? "working" : warn ? "warn" : headSt.dot;
+    const badgeText = handoverActive
+      ? tx("collie.head.handoverBusy", "正在整理记忆…")
+      : doneNow
+        ? tx("collie.head.handoverDone", "已交接 · 新会话已开启")
+        : warn
+          ? tx("collie.head.nudge", "临近交接")
+          : headSt.human;
+    const engine = AGENT_LABEL[kindKey] || AGENT_LABEL[r.kind] || KIND_LABEL[r.kind] || r.kind || "claude";
+    const rotate = Number(r.rotate_at) || 0;
+
+    // Estimate the badge's intrinsic outer width (locale-aware: CJK and
+    // full-width glyphs are ~1em, latin ~0.53em). The head row keeps the
+    // brand+engine cluster at its natural width (`.pop-id { flex:none }`);
+    // only the badge shrinks/ellipsizes. Flip to compact pill+badge metrics
+    // early enough that the common tight states (zh 正在整理记忆… / N 个任务
+    // 在跑, en tasks/thinking) fit the 336px desktop pop with no clipping;
+    // only the longest transient handover/done copy still ellipsizes.
+    const chpBadgeEstW = (s) => {
+      let w = 0;
+      for (const ch of String(s)) {
+        const c = ch.codePointAt(0);
+        if (ch === "…" || ch === "·") w += 11.5;
+        else if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0x3000 && c <= 0x303f) || (c >= 0xff00 && c <= 0xffef)) w += 11.5;
+        else if (ch === " ") w += 3.4;
+        else w += 6.1;
+      }
+      return w;
+    };
+    const badgeOuterEst = 14 + 6 + 5 + chpBadgeEstW(badgeText); // badge padding 7*2 + dot 6 + gap 5
+    const longBadge = badgeOuterEst > 90;
+
+    const preview = !!chpEnginePreview;
+    const curWeb = chpCurrentWebKind();
+    const info = preview ? (chpPreviewInfo || { models: [], default: "" }) : (chpModelsInfo || { models: [], default: "" });
+    const catalog = Array.isArray(info.models) ? info.models : [];
+    const settingsReady = chpSettingsLoaded && !!chpSettingsBase;
+    const settingsModel = settingsReady && typeof chpSettingsBase.router_model === "string" ? chpSettingsBase.router_model : "";
+    const runningModel = r.model || "";
+    const checkedId = settingsReady ? settingsModel : runningModel;
+    const defaultChecked = settingsReady ? !settingsModel : !runningModel;
+    const catalogIds = new Set(catalog.map((m) => m && m.id).filter(Boolean));
+    const rows = [{
+      id: "",
+      name: tx("collie.head.modelDefault", "默认模型"),
+      sub: defaultModelName(info)
+        ? tx("collie.nowModelDefault", "现在是 {name} · 默认", { name: defaultModelName(info) })
+        : tx("collie.agentOwnSettingDot", "agent 自己的设置 · 默认"),
+      checked: preview ? chpPreviewModel === "" : defaultChecked,
+    }];
+    for (const m of catalog) {
+      if (!m || !m.id) continue;
+      const name = m.label || m.id;
+      const subParts = [];
+      if (m.note) subParts.push(m.note);
+      if (m.label && m.label !== m.id) subParts.push(m.id);
+      if (m.id === info.default) subParts.push(tx("common.default", "默认"));
+      rows.push({
+        id: m.id, name, sub: subParts.join(" · "),
+        checked: preview ? m.id === chpPreviewModel : m.id === checkedId,
+      });
+    }
+    if (!preview) {
+      const extraId = settingsModel || runningModel;
+      if (extraId && !catalogIds.has(extraId)) {
+        rows.push({ id: extraId, name: String(extraId).split("/").pop(), sub: extraId, checked: extraId === checkedId });
+      }
+    } else if (chpPreviewModel && !catalogIds.has(chpPreviewModel)) {
+      rows.push({ id: chpPreviewModel, name: String(chpPreviewModel).split("/").pop(), sub: chpPreviewModel, checked: true });
+    }
+    const modelRowsHtml = rows.map((row) => {
+      const checked = !!row.checked;
+      if (preview) {
+        return `<button type="button" class="model-opt" role="radio" aria-checked="${checked ? "true" : "false"}" tabindex="${checked ? "0" : "-1"}" data-preview-model="${esc(row.id)}">
+          <span class="model-opt-txt">
+            <span class="model-opt-name">${esc(row.name)}</span>
+            ${row.sub ? `<span class="model-opt-sub">${esc(row.sub)}</span>` : ""}
+          </span>
+          <svg class="model-check" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>`;
+      }
+      const saving = chpModelSaving === row.id;
+      return `<button type="button" class="model-opt${saving ? " is-saving" : ""}" role="radio" aria-checked="${checked ? "true" : "false"}" tabindex="${checked ? "0" : "-1"}" data-pick-model="${esc(row.id)}">
+        <span class="model-opt-txt">
+          <span class="model-opt-name">${esc(row.name)}</span>
+          ${row.sub ? `<span class="model-opt-sub">${esc(row.sub)}</span>` : ""}
+        </span>
+        <svg class="model-check" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>`;
+    }).join("");
+
+    // Engine slot (#t16729): 2+ installed Router-capable engines render the
+    // minimal lightweight dropdown — a low-weight trigger aligned with the
+    // Collie wordmark plus an in-place vertical list (✓ on the live engine);
+    // 0/1 engines (or while loading / API failure) keep the static secondary
+    //「引擎 · …」label with no caret and no interaction.
+    const engineList = Array.isArray(chpEngines) ? chpEngines : [];
+    const engineSlotHtml = chpEngineDropdownHtml({
+      engines: engineList,
+      cur: curWeb,
+      preview: chpEnginePreview,
+      open: chpEngineMenuOpen,
+      ariaLabel: tx("collie.head.engineSwitchAria", "切换 Collie 引擎"),
+      triggerName: chpEngineLabel(curWeb),
+      triggerAria: tx("collie.head.engineTriggerAria", "切换引擎（当前：{engine}）", { engine: chpEngineLabel(curWeb) }),
+      staticText: tx("collie.head.engine", "引擎 · {engine}", { engine }),
+    });
+
+    const confirmBarHtml = preview ? `
+        <div class="chp-eng-confirm" role="alertdialog" aria-labelledby="chp-eng-confirm-title">
+          <div class="chp-eng-confirm-title" id="chp-eng-confirm-title">${esc(tx("collie.head.enginePreviewTitle", "切换到 {engine}", { engine: chpEngineLabel(chpEnginePreview) }))}</div>
+          <div class="chp-eng-confirm-warn">${esc(tx("collie.head.engineSwitchConfirm", "切换引擎将交接并重启新会话（记忆自动保留）"))}</div>
+          ${chpEngineErr ? `<div class="chp-eng-confirm-err" role="alert">${esc(chpEngineErr)}</div>` : ""}
+          <div class="chp-eng-confirm-acts">
+            <button type="button" class="pop-btn chp-eng-confirm-cancel" data-engine-cancel${chpEngineSaving ? " disabled" : ""}>${esc(tx("collie.head.engineCancel", "取消"))}</button>
+            <button type="button" class="pop-btn chp-eng-confirm-primary" data-engine-confirm${chpEngineSaving ? " disabled" : ""}>${esc(chpEngineSaving ? tx("collie.head.engineSwitching", "正在切换…") : tx("collie.head.engineConfirm", "确认切换"))}</button>
+          </div>
+        </div>` : "";
+
+    const modelHint = r.pending
+      ? tx("collie.head.modelPending", "重启后生效")
+      : tx("collie.head.modelInstant", "即时生效");
+    const rotateHint = rotate > 0
+      ? tx("collie.head.autoRotate", "自动交接 {pct}%", { pct: rotate })
+      : tx("collie.head.autoRotateOff", "自动交接已关");
+    let desc;
+    if (doneNow) {
+      desc = tx("collie.head.ctxDescDone", "记忆已整理写入笔记并开启新会话，当前上下文非常充裕。");
+    } else if (warn) {
+      desc = tx("collie.head.ctxDescWarn", "接近 {pct}% 自动交接阈值，可现在整理记忆并开启新会话。", { pct: rotate > 0 ? rotate : CHP_NUDGE_PCT });
+    } else if (rotate > 0) {
+      desc = tx("collie.head.ctxDescNormal", "用到 {pct}% 时自动整理记忆并切换新会话，平时无需刻意关注。", { pct: rotate });
+    } else {
+      desc = tx("collie.head.ctxDescOff", "自动交接已关闭；需要时可点下方按钮，立即整理记忆并开启新会话。");
+    }
+    const tokensHtml = (r.context_used > 0 && r.context_window > 0)
+      ? `<span class="ctx-tokens">${esc(tx("collie.head.tokens", "{used} / {window} tokens", { used: chpCompactTokens(r.context_used), window: chpCompactTokens(r.context_window) }))}</span>`
+      : "";
+    const handoverLabel = handoverActive
+      ? tx("collie.head.handoverBusy", "正在整理记忆…")
+      : doneNow
+        ? tx("collie.head.handoverDone", "已交接 · 新会话已开启")
+        : tx("collie.head.handoverBtn", "立即手动交接记忆");
+
+    return `
+      <div class="pop-head${longBadge ? " is-long-badge" : ""}">
+        <div class="pop-id">
+          <img src="icon.svg" class="chp-logo" alt="">
+          <div class="pop-id-text">
+            <div class="pop-id-name">Collie</div>
+            ${engineSlotHtml}
+          </div>
+        </div>
+        <span class="pop-state-badge${warn ? " is-warn" : ""}">
+          <span class="dot sm ${esc(badgeDot)}" aria-hidden="true"></span><span class="pop-state-badge-txt">${esc(badgeText)}</span>
+        </span>
+      </div>
+      <div class="pop-sec pop-sec-models">
+        <div class="pop-sec-label">
+          <span>${preview ? esc(tx("collie.head.enginePreviewSection", "预览 {engine} 的模型", { engine: chpEngineLabel(chpEnginePreview) })) : esc(tx("collie.head.modelSection", "切换模型"))}</span>
+          <span class="pop-sec-hint">${preview ? "" : esc(modelHint)}</span>
+        </div>
+        ${confirmBarHtml}
+        <div class="model-list" role="radiogroup" aria-label="${esc(preview ? tx("collie.head.enginePreviewAria", "预览目标引擎的模型") : tx("collie.head.modelAria", "选择 Collie 模型"))}">
+          ${modelRowsHtml}
+        </div>
+      </div>
+      <div class="pop-sec pop-sec-ctx">
+        <div class="pop-sec-label">
+          <span>${esc(tx("collie.head.ctxSection", "当前会话上下文"))}</span>
+          <span class="pop-sec-hint">${esc(rotateHint)}</span>
+        </div>
+        <div class="ctx-box">
+          <div class="ctx-row">
+            <span class="ctx-pct-big${warn ? " is-warn" : ""}">${pct}%</span>
+            ${tokensHtml}
+          </div>
+          <div class="ctx-bar" aria-hidden="true">
+            <div class="ctx-bar-fill${warn ? " is-warn" : ""}" style="width:${pct}%"></div>
+          </div>
+          <p class="ctx-desc">${esc(desc)}</p>
+          <div class="pop-actions">
+            <button type="button" class="pop-btn${warn && !handoverActive ? " is-warn-cta" : ""}" data-handover-btn${handoverActive ? " disabled" : ""}>
+              ${esc(handoverLabel)}
+            </button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderCollieHeadPop() {
+    const pop = chpPopEl();
+    if (!pop) return;
+    const r = sup.router || {};
+    const pct = chpClampPct(r.context);
+    const warn = !!r.alive && !r.handover && !chpOptimisticHandover && pct >= CHP_NUDGE_PCT;
+    const doneNow = !!(chpHandoverDoneAt && Date.now() - chpHandoverDoneAt < CHP_DONE_WINDOW_MS);
+    const kindKey = chpCurrentKind();
+    const sig = [
+      curLang(), kindKey,
+      r.model || "", r.pending ? 1 : 0, r.context || 0, r.context_used || 0, r.context_window || 0,
+      r.rotate_at || 0, r.handover ? 1 : 0, r.status || "", r.alive ? 1 : 0,
+      chpBusy ? 1 : 0, chpModelSaving === null ? "" : chpModelSaving,
+      chpOptimisticHandover ? 1 : 0, doneNow ? 1 : 0,
+      chpSettingsLoaded ? 1 : 0, (chpSettingsBase && chpSettingsBase.router_model) || "",
+      (chpModelsInfo && chpModelsInfo.default) || "",
+      ((chpModelsInfo && chpModelsInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
+      chpEnginesLoaded ? 1 : 0,
+      (chpEngines || []).map((e) => e.kind + (e.installed ? "1" : "0")).join(","),
+      chpEngineMenuOpen ? 1 : 0,
+      chpEnginePreview, chpPreviewKind, chpPreviewModel,
+      (chpPreviewInfo && chpPreviewInfo.default) || "",
+      ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
+      chpEngineSaving ? 1 : 0, chpEngineErr,
+    ].join("|");
+    if (sig === chpPopSig && pop.innerHTML) return;
+    chpPopSig = sig;
+
+    // Preserve keyboard focus and scroll position across signature-driven re-renders.
+    const activeEl = document.activeElement;
+    let activeSel = null;
+    if (activeEl && activeEl.closest && pop.contains && pop.contains(activeEl)) {
+      if (activeEl.dataset && activeEl.dataset.pickModel !== undefined) {
+        activeSel = `[data-pick-model="${chpCssEsc(activeEl.dataset.pickModel)}"]`;
+      } else if (activeEl.dataset && activeEl.dataset.previewModel !== undefined) {
+        activeSel = `[data-preview-model="${chpCssEsc(activeEl.dataset.previewModel)}"]`;
+      } else if (activeEl.dataset && activeEl.dataset.engineMenuToggle !== undefined) {
+        activeSel = "[data-engine-menu-toggle]";
+      } else if (activeEl.dataset && activeEl.dataset.engineOpt !== undefined) {
+        activeSel = `[data-engine-opt="${chpCssEsc(activeEl.dataset.engineOpt)}"]`;
+      } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-engine-confirm")) {
+        activeSel = "[data-engine-confirm]";
+      } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-engine-cancel")) {
+        activeSel = "[data-engine-cancel]";
+      } else if (activeEl.hasAttribute && activeEl.hasAttribute("data-handover-btn")) {
+        activeSel = "[data-handover-btn]";
+      }
+    }
+    const scrollTop = pop.scrollTop || 0;
+    pop.innerHTML = chpPopHtml(r, { pct, warn, doneNow, kindKey });
+    pop.scrollTop = scrollTop;
+    if (activeSel) {
+      const restored = pop.querySelector(activeSel);
+      if (restored && typeof restored.focus === "function" && !restored.disabled) {
+        try { restored.focus({ preventScroll: true }); } catch { try { restored.focus(); } catch {} }
+      }
+    }
+  }
+
+  // JS fixed-position clamp for engines without CSS Anchor Positioning (notably
+  // older Safari/WebKit) and as a clip-safety net on anchor-capable browsers.
+  function positionChpPopJS() {
+    const pop = chpPopEl(), btn = chpBtnEl();
+    if (!pop || !btn || !btn.getBoundingClientRect) return;
+    pop.classList.add("is-js-pos");
+    try { pop.style.setProperty("position", "fixed"); } catch {}
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 1024;
+    const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 768;
+    const pw = Math.min(pop.offsetWidth || 296, vw - 24);
+    const ph = Math.min(pop.offsetHeight || 380, vh - 32);
+    let left = Math.round(rect.left);
+    if (left + pw > vw - 12) left = Math.round(vw - pw - 12);
+    if (left < 12) left = 12;
+    let top = Math.round(rect.bottom + 8);
+    if (top + ph > vh - 12 && rect.top - ph - 8 >= 12) {
+      top = Math.round(rect.top - ph - 8);
+      pop.style.setProperty("transform-origin", "bottom left");
+    } else {
+      pop.style.setProperty("transform-origin", "top left");
+    }
+    pop.style.setProperty("left", left + "px");
+    pop.style.setProperty("top", top + "px");
+  }
+  function queueChpReposition() {
+    if (chpReposRaf) return;
+    chpReposRaf = requestAnimationFrame(() => {
+      chpReposRaf = 0;
+      const pop = chpPopEl();
+      if (!chpOpen || !pop) return;
+      if (pop.classList.contains("chp-fallback-open") || !supportsChpNativeAnchor() || pop.classList.contains("is-js-pos")) {
+        positionChpPopJS();
+      }
+    });
+  }
+
+  function closeCollieHeadPop() {
+    chpOpen = false;
+    chpEngineMenuOpen = false;
+    const btn = chpBtnEl(), pop = chpPopEl();
+    if (btn) btn.setAttribute("aria-expanded", "false");
+    if (pop) {
+      pop.classList.remove("chp-fallback-open");
+      if (hasNativePopover && typeof pop.hidePopover === "function") {
+        try { if (isPopoverShown(pop)) pop.hidePopover(); } catch {}
+      } else {
+        pop.hidden = true;
+      }
+    }
+  }
+
+  // Move keyboard focus into the popover's selected radio (or the handover
+  // action) once it is painted. Re-renders preserve an existing in-pop focus.
+  // `force` is used by the open-time data-settled refresh: the first paint may
+  // have focused the snapshot-model row before the async settings arrived and
+  // changed which row is aria-checked, and renderCollieHeadPop's focus restore
+  // would otherwise pin focus to that stale row via the guard below.
+  function chpFocusInsidePop(force) {
+    const pop = chpPopEl();
+    if (!chpOpen || !pop || !pop.querySelector) return;
+    if (!force && document.activeElement && pop.contains && pop.contains(document.activeElement)) return;
+    const target = pop.querySelector('.model-opt[aria-checked="true"]') || pop.querySelector("[data-handover-btn]:not([disabled])");
+    if (target && typeof target.focus === "function") {
+      try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+    }
+  }
+
+  async function chpPickModel(id) {
+    if (chpModelSaving !== null) return;
+    // Radio semantics: activating the already-checked row is a no-op (also
+    // covers the roving-arrow handler landing back on the current choice).
+    const currentChecked = chpSettingsLoaded && chpSettingsBase
+      ? (chpSettingsBase.router_model || "")
+      : ((sup.router && sup.router.model) || "");
+    if (id === currentChecked) return;
+    chpModelSaving = id;
+    chpPopSig = "";
+    renderCollieHeadPop();
+    try {
+      if (!chpSettingsBase) {
+        const data = await api("/api/super/settings");
+        if (data && data.settings && typeof data.settings === "object") chpSettingsBase = data.settings;
+        chpSettingsLoaded = true;
+      }
+      // Round-trip the full persisted Settings struct with only router_model
+      // changed — the same payload the settings form produces via its collect().
+      const payload = { ...(chpSettingsBase || {}), router_model: id };
+      const res = await api("/api/super/settings", { body: { settings: payload } });
+      if (res && res.settings && typeof res.settings === "object") chpSettingsBase = res.settings;
+      chpSettingsLoaded = true;
+      chpModelSaving = null;
+      if (sup.router) {
+        sup.router.model = id;
+        sup.router.pending = !!sup.router.alive;
+      }
+      chpPopSig = "";
+      renderCollieHead();
+      renderCollieHeadPop();
+      const opt = ((chpModelsInfo && chpModelsInfo.models) || []).find((m) => m.id === id);
+      const name = id === "" ? tx("collie.head.modelDefault", "默认模型") : (opt && opt.label) || String(id).split("/").pop();
+      toast(tx("collie.head.modelSwitched", "已切换模型为 {name}", { name }));
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    } catch (err) {
+      chpModelSaving = null;
+      chpPopSig = "";
+      renderCollieHeadPop();
+      toast(tx("collie.head.modelSwitchFailed", "模型切换失败，请稍后重试") + "：" + ((err && err.message) || ""), "attn");
+    }
+  }
+
+  function chpHandoverErrText(code, err) {
+    switch (code) {
+      case "handover_in_progress": return tx("collie.head.handoverErrInProgress", "已经在交接中了");
+      case "router_busy": return tx("collie.head.handoverErrBusy", "Collie 还在回复，等这一轮结束再交接");
+      case "router_down": return tx("collie.head.handoverErrDown", "Collie 终端还没运行，发一条消息唤醒它");
+      case "hub_updating": return tx("collie.head.handoverErrUpdating", "Hub 正在更新，稍后再试");
+      default: return tx("collie.head.handoverErrFailed", "交接失败，请稍后重试") + ((err && err.message) ? "：" + err.message : "");
+    }
+  }
+
+  async function chpManualHandover() {
+    if (chpBusy || chpOptimisticHandover) return;
+    chpBusy = true;
+    chpOptimisticHandover = true;
+    if (chpOptimisticTimer) clearTimeout(chpOptimisticTimer);
+    // Safety net: never leave the trigger stuck in the busy state if the
+    // snapshot/SSE transition is missed (the real r.handover clears it sooner).
+    chpOptimisticTimer = setTimeout(() => {
+      chpOptimisticHandover = false;
+      chpOptimisticTimer = 0;
+      chpSig = "";
+      chpPopSig = "";
+      renderCollieHead();
+    }, 15000);
+    chpPopSig = "";
+    renderCollieHead();
+    renderCollieHeadPop();
+    try {
+      const res = await api("/api/super/handover", { method: "POST", body: {} });
+      if (chpOptimisticTimer) { clearTimeout(chpOptimisticTimer); chpOptimisticTimer = 0; }
+      // 202 means the flush *started*; stay optimistic until r.handover confirms
+      // (renderCollieHead clears the flag on the first snapshot carrying it).
+      if (res && typeof res.pct === "number" && sup.router) sup.router.context = res.pct;
+      toast(tx("collie.head.handoverOk", "已开始交接：Collie 正在整理记忆，完成后自动开启新会话"));
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    } catch (err) {
+      if (chpOptimisticTimer) { clearTimeout(chpOptimisticTimer); chpOptimisticTimer = 0; }
+      chpOptimisticHandover = false;
+      chpPopSig = "";
+      renderCollieHead();
+      renderCollieHeadPop();
+      toast(chpHandoverErrText(err && err.code, err), "attn");
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    } finally {
+      chpBusy = false;
+      chpPopSig = "";
+      renderCollieHeadPop();
+    }
+  }
+
+  // ── Lightweight engine switcher (#t16563) ──────────────────────────────
+  // Clicking a non-current engine only enters preview: the target catalog is
+  // loaded and an inline confirm bar carries the exact handover/restart
+  // warning. Nothing is persisted until the explicit confirm action.
+  function chpEngineErrText(code, err) {
+    switch (code) {
+      case "invalid_engine": return tx("collie.head.engineErrInvalid", "不支持的引擎");
+      case "engine_not_installed": return tx("collie.head.engineErrNotInstalled", "这台机器上没有安装该引擎");
+      case "confirm_required": return tx("collie.head.engineErrConfirm", "请先确认切换");
+      case "handover_in_progress": return tx("collie.head.handoverErrInProgress", "已经在交接中了");
+      case "router_busy": return tx("collie.head.handoverErrBusy", "Collie 还在回复，等这一轮结束再切换");
+      case "router_down": return tx("collie.head.handoverErrDown", "Collie 终端还没运行，切换后会直接开启新会话");
+      case "hub_updating": return tx("collie.head.handoverErrUpdating", "Hub 正在更新，稍后再试");
+      default: return tx("collie.head.engineSwitchFailed", "引擎切换失败，请稍后重试") + ((err && err.message) ? "：" + err.message : "");
+    }
+  }
+
+  // ── Lightweight engine dropdown (#t16729) ─────────────────────────────
+  // The dropdown is a plain in-pop vertical list (no nested popover): the
+  // trigger toggles chpEngineMenuOpen; choosing a row closes the list and
+  // enters the same preview state as the old pills — target catalog loads and
+  // the inline confirm bar carries the exact handover/restart warning.
+  // Nothing is persisted until the explicit confirm action.
+  function chpSetEngineMenuOpen(open) {
+    const next = !!open;
+    if (chpEngineMenuOpen === next) return;
+    chpEngineMenuOpen = next;
+    chpPopSig = "";
+    if (chpOpen) renderCollieHeadPop();
+  }
+  function chpToggleEngineMenu() { chpSetEngineMenuOpen(!chpEngineMenuOpen); }
+
+  // Keyboard roving inside the engine list. Returns true when the key was
+  // handled so the pop's generic radio-arrow routing does not hijack it.
+  function chpEngineMenuKey(e) {
+    const pop = chpPopEl();
+    const dd = e.target && e.target.closest ? e.target.closest("[data-engine-dd]") : null;
+    if (!dd || !pop || !pop.contains(dd)) return false;
+    const trigger = dd.querySelector("[data-engine-menu-toggle]");
+    const opts = Array.from(dd.querySelectorAll("[data-engine-opt]"));
+    const onTrigger = !!(e.target.closest && e.target.closest("[data-engine-menu-toggle]"));
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      chpSetEngineMenuOpen(false);
+      if (trigger && typeof trigger.focus === "function") {
+        try { trigger.focus({ preventScroll: true }); } catch { try { trigger.focus(); } catch {} }
+      }
+      return true;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!chpEngineMenuOpen) {
+        chpSetEngineMenuOpen(true);
+        // The re-render rebuilds the list; focus the live row (or first)
+        // after the paint so roving starts on a real option.
+        requestAnimationFrame(() => {
+          const menu = chpPopEl() && chpPopEl().querySelector("[data-engine-dd]");
+          const rows = menu ? Array.from(menu.querySelectorAll("[data-engine-opt]")) : [];
+          const target = rows.find((r) => r.getAttribute("aria-selected") === "true") || rows[0];
+          if (target) target.focus({ preventScroll: true });
+        });
+        return true;
+      }
+      const idx = opts.indexOf(document.activeElement);
+      const next = idx < 0
+        ? (e.key === "ArrowDown" ? 0 : opts.length - 1)
+        : (idx + (e.key === "ArrowDown" ? 1 : opts.length - 1)) % opts.length;
+      if (opts[next]) opts[next].focus({ preventScroll: true });
+      return true;
+    }
+    if ((e.key === "Enter" || e.key === " ") && onTrigger) {
+      // Native button activation already toggles via the click delegation;
+      // prevent the page scroll for Space and let the click happen.
+      if (e.key === " ") e.preventDefault();
+      return false;
+    }
+    if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const target = e.key === "Home" ? opts[0] : opts[opts.length - 1];
+      if (target) target.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
+  }
+
+  async function chpChooseEngine(kind) {
+    if (chpEngineSaving || !kind) return;
+    const cur = chpCurrentWebKind();
+    if (kind === cur) { chpCancelEnginePreview(); return; }
+    if (chpEnginePreview === kind) return;
+    chpEnginePreview = kind;
+    chpPreviewInfo = null;
+    chpPreviewKind = "";
+    chpPreviewModel = "";
+    chpEngineErr = "";
+    chpPopSig = "";
+    renderCollieHeadPop();
+    const key = chpKindKey(kind);
+    try {
+      const info = await modelsFor(key, "");
+      // A newer option/cancel action may have superseded this catalog load.
+      if (chpEnginePreview !== kind) return;
+      chpPreviewInfo = info || { models: [], default: "" };
+      chpPreviewKind = key;
+      chpPreviewModel = (info && info.default) || "";
+    } catch {
+      if (chpEnginePreview !== kind) return;
+      chpPreviewInfo = { models: [], efforts: [] };
+      chpPreviewKind = key;
+      chpPreviewModel = "";
+    }
+    chpPopSig = "";
+    renderCollieHeadPop();
+  }
+
+  function chpPickPreviewModel(id) {
+    if (chpEngineSaving || !chpEnginePreview) return;
+    chpPreviewModel = id || "";
+    chpEngineErr = "";
+    chpPopSig = "";
+    renderCollieHeadPop();
+  }
+
+  function chpCancelEnginePreview() {
+    if (chpEngineSaving) return;
+    chpEnginePreview = "";
+    chpPreviewInfo = null;
+    chpPreviewKind = "";
+    chpPreviewModel = "";
+    chpEngineErr = "";
+    chpPopSig = "";
+    renderCollieHeadPop();
+    const pop = chpPopEl();
+    const trigger = pop && pop.querySelector ? pop.querySelector("[data-engine-menu-toggle]") : null;
+    if (trigger && typeof trigger.focus === "function") {
+      try { trigger.focus({ preventScroll: true }); } catch { try { trigger.focus(); } catch {} }
+    }
+  }
+
+  async function chpConfirmEngineSwitch() {
+    if (chpEngineSaving || !chpEnginePreview) return;
+    const kind = chpEnginePreview;
+    const model = chpPreviewModel || "";
+    chpEngineSaving = true;
+    chpEngineErr = "";
+    chpPopSig = "";
+    renderCollieHeadPop();
+    try {
+      const res = await api("/api/super/router/engine", {
+        method: "POST",
+        body: { kind, model, effort: "", confirm: true },
+      });
+      if (res && res.settings && typeof res.settings === "object") {
+        chpSettingsBase = res.settings;
+        chpSettingsLoaded = true;
+      }
+      const switchedKind = (res && res.kind) || kind;
+      // Leave preview mode and drop the old catalog cache; the pop re-renders
+      // with the new engine's live model list.
+      chpEnginePreview = "";
+      chpPreviewInfo = null;
+      chpPreviewKind = "";
+      chpPreviewModel = "";
+      chpEngineErr = "";
+      chpEngineSaving = false;
+      chpEngineMenuOpen = false;
+      chpModelsInfo = null;
+      chpModelsKind = "";
+      chpPopSig = "";
+      ensureChpEngines(true);
+      if (res && res.mode === "handover") {
+        // Same optimistic handover pattern as the manual CTA: the trigger dot
+        // stays in the working state until the snapshot carries r.handover.
+        chpOptimisticHandover = true;
+        if (chpOptimisticTimer) clearTimeout(chpOptimisticTimer);
+        chpOptimisticTimer = setTimeout(() => {
+          chpOptimisticHandover = false;
+          chpOptimisticTimer = 0;
+          chpSig = "";
+          chpPopSig = "";
+          renderCollieHead();
+        }, 15000);
+        if (typeof res.pct === "number" && sup.router) sup.router.context = res.pct;
+      } else if (sup.router) {
+        sup.router.kind = chpKindKey(switchedKind);
+        sup.router.model = model;
+        sup.router.pending = !!sup.router.alive;
+      }
+      renderCollieHead();
+      renderCollieHeadPop();
+      ensureChpPopData(chpKindKey(switchedKind)).then(() => {
+        if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
+      }).catch(() => {});
+      toast(tx("collie.head.engineSwitched", "已切换到 {engine}，记忆自动保留，正在开启新会话", { engine: chpEngineLabel(switchedKind) }));
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    } catch (err) {
+      chpEngineSaving = false;
+      chpEngineErr = chpEngineErrText(err && err.code, err);
+      chpPopSig = "";
+      renderCollieHeadPop();
+      toast(chpEngineErr, "attn");
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    }
+  }
+
+  function initCollieHeadPop() {
+    if (chpInitBound) return;
+    const btn = chpBtnEl(), pop = chpPopEl();
+    if (!btn || !pop) return;
+    chpInitBound = true;
+
+    const openPop = () => {
+      chpOpen = true;
+      btn.setAttribute("aria-expanded", "true");
+      try { closeCollieMenus(); } catch {}
+      try { if (superSearchOpen && typeof closeSuperSearchFn === "function") closeSuperSearchFn(false); } catch {}
+      renderCollieHead();
+      renderCollieHeadPop();
+      requestAnimationFrame(chpFocusInsidePop);
+      ensureChpPopData(chpCurrentKind()).then(() => {
+        if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); chpFocusInsidePop(true); }
+      }).catch(() => {});
+      ensureChpEngines().then(() => {
+        if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
+      }).catch(() => {});
+      // Phones use the full-width pop (calc(100vw - 24px)); the anchor area's
+      // inline alignment cannot guarantee symmetric 12px gutters there, so the
+      // JS clamp owns placement from the first frame. Older engines without
+      // anchor positioning take the same path.
+      if (!supportsChpNativeAnchor() || window.innerWidth <= 430) {
+        requestAnimationFrame(() => { if (chpOpen) positionChpPopJS(); });
+      } else {
+        // Anchor positioning + position-try fallbacks normally keep it on-screen;
+        // re-check after the top-layer paint and JS-clamp only if clipped.
+        const clipClampIfNeeded = () => {
+          if (!chpOpen || !pop.getBoundingClientRect || pop.classList.contains("is-js-pos")) return;
+          const rc = pop.getBoundingClientRect();
+          if (rc.left < 8 || rc.right > window.innerWidth - 8 || rc.top < 8 || rc.bottom > window.innerHeight - 8) {
+            positionChpPopJS();
+          }
+        };
+        requestAnimationFrame(clipClampIfNeeded);
+        // The 180ms entrance animation starts at scale(.96) with a top-left
+        // origin, so the first painted rect is temporarily ~4% narrower and
+        // can hide a real right-edge clip. Re-check once it has settled.
+        setTimeout(clipClampIfNeeded, 260);
+      }
+    };
+
+    pop.addEventListener("beforetoggle", (e) => {
+      const opening = e && e.newState === "open";
+      if (opening) openPop();
+      else { chpOpen = false; btn.setAttribute("aria-expanded", "false"); }
+    });
+    pop.addEventListener("toggle", (e) => {
+      const open = !!(e && e.newState === "open");
+      chpOpen = open;
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (!open) {
+        pop.classList.remove("chp-fallback-open");
+        chpEngineMenuOpen = false;
+      }
+    });
+    pop.addEventListener("keydown", (e) => {
+      // The engine dropdown owns Escape/arrows/Home/End while focus is in
+      // its trigger/list so the generic radio roving never hijacks them.
+      if (chpEngineMenuKey(e)) return;
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        closeCollieHeadPop();
+        try { btn.focus({ preventScroll: true }); } catch { try { btn.focus(); } catch {} }
+        return;
+      }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      const rows = $$('[role="radio"]', pop);
+      if (!rows.length) return;
+      const idx = rows.indexOf(document.activeElement);
+      const next = idx < 0 ? 0 : (idx + (e.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length;
+      e.preventDefault();
+      try { rows[next].focus({ preventScroll: true }); } catch { try { rows[next].focus(); } catch {} }
+      rows[next].click();
+    });
+
+    window.addEventListener("resize", queueChpReposition, { passive: true });
+    window.addEventListener("scroll", (e) => {
+      if (e.target && pop.contains && pop.contains(e.target)) return;
+      queueChpReposition();
+    }, { passive: true, capture: true });
+    window.addEventListener("collie:lang", () => {
+      chpSig = "";
+      chpPopSig = "";
+      renderCollieHead();
+      if (chpOpen) renderCollieHeadPop();
+    });
+
+    if (!hasNativePopover) {
+      // Progressive-enhancement path for engines without the Popover API.
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (chpPopShown(pop)) { closeCollieHeadPop(); return; }
+        pop.hidden = false;
+        pop.classList.add("chp-fallback-open");
+        openPop();
+      });
+      document.addEventListener("click", (e) => {
+        if (!chpOpen || !e.target || !e.target.closest) return;
+        if (e.target.closest("#collie-head-pop") || e.target.closest("#collie-head-btn")) return;
+        closeCollieHeadPop();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && chpOpen) {
+          closeCollieHeadPop();
+          try { btn.focus(); } catch {}
+        }
+      });
+    }
+
+    // Action delegation: the pop body is replaced wholesale on every signature
+    // change, so model/engine/handover clicks are handled at document level.
+    document.addEventListener("click", (e) => {
+      if (!e.target || !e.target.closest) return;
+      // Click outside the engine dropdown closes its list. Defer the
+      // re-render to a microtask so the same click can still activate a pop
+      // action underneath the overlay (that action's own render picks up
+      // the cleared open flag via the signature).
+      if (chpEngineMenuOpen && !e.target.closest("[data-engine-dd]")) {
+        chpEngineMenuOpen = false;
+        chpPopSig = "";
+        queueMicrotask(() => { if (chpOpen) renderCollieHeadPop(); });
+      }
+      const engToggle = e.target.closest("[data-engine-menu-toggle]");
+      if (engToggle && pop.contains(engToggle)) { chpToggleEngineMenu(); return; }
+      const engOpt = e.target.closest("[data-engine-opt]");
+      if (engOpt && pop.contains(engOpt)) {
+        chpSetEngineMenuOpen(false);
+        chpChooseEngine(engOpt.dataset.engineOpt || "");
+        return;
+      }
+      const previewModel = e.target.closest("[data-preview-model]");
+      if (previewModel && pop.contains(previewModel)) { chpPickPreviewModel(previewModel.dataset.previewModel || ""); return; }
+      const engCancel = e.target.closest("[data-engine-cancel]");
+      if (engCancel && pop.contains(engCancel) && !engCancel.disabled) { chpCancelEnginePreview(); return; }
+      const engConfirm = e.target.closest("[data-engine-confirm]");
+      if (engConfirm && pop.contains(engConfirm) && !engConfirm.disabled) { chpConfirmEngineSwitch(); return; }
+      const pick = e.target.closest("[data-pick-model]");
+      if (pick && pop.contains(pick)) { chpPickModel(pick.dataset.pickModel || ""); return; }
+      const ho = e.target.closest("[data-handover-btn]");
+      if (ho && pop.contains(ho) && !ho.disabled) chpManualHandover();
+    });
+    // Opening the other top-right surfaces must dismiss the head pop first.
+    document.addEventListener("click", (e) => {
+      if (e.target && e.target.closest && (e.target.closest("#collie-menu-btn") || e.target.closest("#super-search-btn"))) {
+        closeCollieHeadPop();
+      }
+    }, true);
+  }
+  initCollieHeadPop();
+
   // A worker's comings and goings: its spawn line shows where it stands, and
   // a dialog waiting on the human shows as a card below. Reports and errors stay.
   const CHATTER = /\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$/;
@@ -4274,7 +5314,54 @@
     }
     return !!focusInlineDecisionInput(snap.id, snap);
   }
+  // Receipt -> receipt reconciliation: reuse the same <details> node when the
+  // reconciled receipt is the same decision and the same picked option. A
+  // replaceChild here while cm-receipt-in / cm-chk-draw are still running would
+  // destroy the node and restart both animations (the double-play jitter).
+  // Only state classes and text spans are synced in place; the SVG check path,
+  // the data-just-settled hook and the <details open> state are preserved.
+  // Custom/dismissed/changed-choice receipts return null so the caller falls
+  // back to a full replace (A1 already prevents any animation replay there).
+  function patchReplyReceiptInPlace(oldR, newR) {
+    if (!oldR || !newR || oldR.nodeType !== 1 || newR.nodeType !== 1) return null;
+    if (!oldR.classList?.contains?.("reply-receipt") || !newR.classList?.contains?.("reply-receipt")) return null;
+    const id = oldR.dataset?.entry || "";
+    if (!id || id !== newR.dataset?.entry) return null;
+    const oldPicked = oldR.querySelector?.(".rr-orig-opt.is-picked");
+    const newPicked = newR.querySelector?.(".rr-orig-opt.is-picked");
+    if (!oldPicked || !newPicked) return null;
+    const pickedTextOf = (el) => String(el.textContent || "").replace(/^✓\s*/, "").trim();
+    const oldOptText = pickedTextOf(oldPicked);
+    const newOptText = pickedTextOf(newPicked);
+    if (!oldOptText || oldOptText !== newOptText) return null;
+    const oldVal = oldR.querySelector?.(".rr-val");
+    const newVal = newR.querySelector?.(".rr-val");
+    if (oldVal && newVal && (oldVal.textContent || "") !== (newVal.textContent || "")) return null;
+    // Sync the state classes driven by resolveDecisionInfo (sending / replied / dismissed).
+    for (const cls of ["is-sending", "is-replied", "is-dismissed"]) {
+      if (newR.classList.contains(cls)) oldR.classList.add(cls);
+      else oldR.classList.remove(cls);
+    }
+    // Sync summary text spans only; never rebuild the SVG <path> (its
+    // stroke-dash draw animation would restart) and never touch <details open>.
+    const syncSpan = (sel) => {
+      const a = oldR.querySelector?.(sel);
+      const b = newR.querySelector?.(sel);
+      if (a && b && a.textContent !== b.textContent) a.textContent = b.textContent;
+    };
+    syncSpan(".rr-lbl");
+    syncSpan(".rr-val");
+    syncSpan(".rr-time");
+    const oldNote = oldR.querySelector?.(".rr-custom-note");
+    const newNote = newR.querySelector?.(".rr-custom-note");
+    if (oldNote && newNote && oldNote.textContent !== newNote.textContent) oldNote.textContent = newNote.textContent;
+    return { layoutChanged: false };
+  }
   function patchDecisionWrapInPlace(oldOpts, newOpts) {
+    // A2: both sides are settled receipts -> targeted node reuse (see helper).
+    if (oldOpts?.classList?.contains?.("reply-receipt") && newOpts?.classList?.contains?.("reply-receipt")) {
+      return patchReplyReceiptInPlace(oldOpts, newOpts);
+    }
     const id = oldOpts?.dataset?.decision || "";
     if (!id || id !== newOpts?.dataset?.decision) return null;
     const oBtns = oldOpts.querySelectorAll?.(".reply-opt") || [];
@@ -4426,7 +5513,13 @@
         }).join("");
         const lblHtml = lbl ? `<span class="rr-lbl">${esc(lbl)}</span>` : "";
         const valHtml = val ? `<span class="rr-val">${esc(val)}</span>` : "";
-        const justSettled = !isDismissed && justSettledDecisions.has(e.id);
+        // Emit the settle hook exactly once per decision pick: the first markup
+        // (optimistic local receipt) starts the entrance/check animations; later
+        // reconciliations within the 440ms window must omit the attribute even
+        // though justSettledDecisions still holds the id.
+        const settleRequested = !isDismissed && justSettledDecisions.has(e.id);
+        const justSettled = settleRequested && !receiptAnimSeen.has(e.id);
+        if (justSettled) markReceiptAnimSeen(e.id);
         const noteHtml = isInPlaceCustom && res.text ? `<div class="rr-custom-note">${esc(res.text)}</div>` : "";
         return `<details class="reply-receipt${isDismissed ? " is-dismissed" : ""}${isCustom ? " is-replied" : ""}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${justSettled ? ' data-just-settled="1"' : ""}><summary>${ICON_RECEIPT_CHK}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
       }
@@ -6175,6 +7268,7 @@
   function closeAllColliePopovers() {
     closeCollieMenus();
     if (superSearchOpen) closeSuperSearchFn?.(false);
+    closeCollieHeadPop();
   }
   let searchQuery = "", searchHits = [], searchTotal = 0, searchHasMore = false, searchIdx = -1;
   {
@@ -7403,6 +8497,866 @@
     return true;
   }
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // #t16604 Style A · centered frameless onboarding for the empty Collie chat.
+  // State machine: loading → ready | pick | none | fail. Aggregate data comes
+  // from the additive GET /api/super/onboarding; the fail phase also reads the
+  // live sup.router.error pushed through the super snapshot/SSE. Every mutation
+  // reuses the existing engine-switch / router-restart / onboarding-detect APIs.
+  // Code-suffixed i18n keys are reached through the literal maps below so the
+  // tx() key scanner in i18n_test.go only ever captures real dictionary keys.
+  // ─────────────────────────────────────────────────────────────────────────
+  const ONB_CODES = ["not_installed", "auth", "rate", "quota", "network", "launch_failed", "unknown"];
+  const ONB_BADGE = {
+    not_installed: { key: "collie.onb.failBadge.not_installed", zh: "引擎未安装" },
+    auth: { key: "collie.onb.failBadge.auth", zh: "凭据已过期" },
+    rate: { key: "collie.onb.failBadge.rate", zh: "额度暂受限" },
+    quota: { key: "collie.onb.failBadge.quota", zh: "额度不足" },
+    network: { key: "collie.onb.failBadge.network", zh: "网络连接异常" },
+    launch_failed: { key: "collie.onb.failBadge.launch_failed", zh: "启动失败" },
+    unknown: { key: "collie.onb.failBadge.unknown", zh: "启动遇到问题" },
+  };
+  const ONB_TITLE = {
+    not_installed: { key: "collie.onb.failTitle.not_installed", zh: "没有找到可用的引擎" },
+    auth: { key: "collie.onb.failTitle.auth", zh: "{engine} 登录态已过期" },
+    rate: { key: "collie.onb.failTitle.rate", zh: "{engine} 当前触发频率限制" },
+    quota: { key: "collie.onb.failTitle.quota", zh: "{engine} 额度已用完" },
+    network: { key: "collie.onb.failTitle.network", zh: "{engine} 连接网络失败" },
+    launch_failed: { key: "collie.onb.failTitle.launch_failed", zh: "{engine} 启动失败" },
+    unknown: { key: "collie.onb.failTitle.unknown", zh: "{engine} 暂时无法启动" },
+  };
+  const ONB_HUMAN = {
+    not_installed: { key: "collie.onb.failHuman.not_installed", zh: "没有在本机找到 {engine} 的可执行文件。请先安装该引擎并完成登录，或一键切换到其他已安装引擎。" },
+    auth: { key: "collie.onb.failHuman.auth", zh: "当前本机登录凭据已失效，暂时无法建立对话。你可以先一键切到其他已就绪引擎，或在终端重新登录后重试。" },
+    rate: { key: "collie.onb.failHuman.rate", zh: "上游接口返回了临时限流，预计几分钟后自动恢复。你可以先切到本机已就绪的其他引擎继续对话。" },
+    quota: { key: "collie.onb.failHuman.quota", zh: "{engine} 账户额度或余额已用完，暂时无法发起请求。请在对应账户补充额度后重试，或切换到其他已装引擎。" },
+    network: { key: "collie.onb.failHuman.network", zh: "{engine} 无法连接到网络服务，可能是网络、代理或 DNS 问题。检查网络后重试，或切换到其他已装引擎。" },
+    launch_failed: { key: "collie.onb.failHuman.launch_failed", zh: "{engine} 进程启动后未能就绪。可展开技术细节查看原始诊断，或重试启动、切换其他引擎。" },
+    unknown: { key: "collie.onb.failHuman.unknown", zh: "{engine} 启动时遇到未预期的问题。展开技术细节查看诊断，或重试启动、切换其他已装引擎。" },
+  };
+  const ONB_HINT = {
+    rate: { key: "collie.onb.hint.rate", zh: "等待几分钟后点击重试。" },
+    quota: { key: "collie.onb.hint.quota", zh: "在对应 CLI 账户中补充额度后重试。" },
+    network: { key: "collie.onb.hint.network", zh: "检查网络或代理设置后重试。" },
+    generic: { key: "collie.onb.hint.generic", zh: "查看上方诊断，或切换其他引擎。" },
+  };
+  // Recovery foot for the fail shell. The approved Style A prototype pins a
+  // real re-login command in the <code> chip for the credential case
+  // (`agy auth login` for Antigravity); other codes keep the short localized
+  // action sentence. Returns { cmd } for a neutral command chip or { text }.
+  function onbRetryHint(code, kind) {
+    if (code === "auth") {
+      const cmd = kind === "antigravity" ? "agy auth login"
+        : kind === "claude" ? "claude auth login"
+        : kind === "codex" ? "codex login"
+        : kind === "cursor" ? "cursor-agent login"
+        : "";
+      if (cmd) return { cmd };
+    }
+    if (code === "not_installed") {
+      const cli = onbCliRows().find((c) => onbWebKind(c.kind) === kind || c.id === kind);
+      if (cli && cli.install_cmd) return { cmd: String(cli.install_cmd) };
+    }
+    const hint = ONB_HINT[code] || ONB_HINT.generic;
+    return { text: tx(hint.key, hint.zh) };
+  }
+  const ONB_COMPOSER_PH = {
+    pick: { key: "collie.onb.composer.pick", zh: "选好引擎并启动后，即可在这里直接对话…" },
+    none: { key: "collie.onb.composer.none", zh: "安装并检测到任意一个本机 CLI 后即可开始输入…" },
+    fail: { key: "collie.onb.composer.fail", zh: "切换其他已装引擎或重试启动后，即可继续对话…" },
+  };
+  const ONB_IDEAS = [
+    { labelKey: "collie.onb.idea1Label", labelZh: "并行检查最近三个项目的测试状态", promptKey: "collie.onb.idea1Prompt", promptZh: "看一下工作区里最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。" },
+    { labelKey: "collie.onb.idea2Label", labelZh: "每天早上 9 点帮我巡检任务进展", promptKey: "collie.onb.idea2Prompt", promptZh: "每天早上 9 点帮我看一下各个任务的进展，有卡住的就告诉我。" },
+    { labelKey: "collie.onb.idea3Label", labelZh: "把今天的待办拆出可并行的事项", promptKey: "collie.onb.idea3Prompt", promptZh: "帮我把今天的待办按优先级理顺，拆出可以并行交给 agent 做的部分。" },
+  ];
+  // Approved Style-A border-collie mark (prototype COLLIE_SVG), currentColor so
+  // it follows --fg in both themes.
+  const ONB_MARK_SVG = `<svg class="collie-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+    <g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9.5 31.5c6.5-1.4 12-3.2 17-6.2 2.6-3 5.2-5 8.4-5.9L38.4 10l6.4 10.4c4.6 3.2 7.2 8.4 7.4 14.6.2 3.6 1.4 6 2.8 8.2-1.6 1.4-2.4 3.4-2.4 5.8 0 2.2-.6 4-1.6 5.6"/>
+      <path d="M38.4 10l-3.6 3.2"/>
+      <path d="M9.5 31.5c1.2 2.6 4.6 4 10 4 3.4 0 6.4 1 8.8 3"/>
+      <path d="M28.3 38.5c-.4 2.8.6 4.6 2.6 5.8-.8 2.2-.2 4.2 1.8 5.6-.2 1.8.4 3.2 1.6 4.4"/>
+      <path d="M37 37c2 2.4 2.6 5.2 2 8.4M44 35c2.2 2.6 3 5.6 2.4 9"/>
+    </g>
+    <circle cx="30.6" cy="26.2" r="1.6" fill="currentColor"/>
+    <circle cx="10" cy="31.6" r="1.9" fill="currentColor"/>
+  </svg>`;
+  const ONB_CHEV_SVG = `<svg class="onb-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 6.25L8 9.75l3.5-3.5"/></svg>`;
+  const ONB_ARROW_SVG = `<svg class="idea-btn-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 8h9M8.75 4.25L12.5 8l-3.75 3.75"/></svg>`;
+
+  const onb = {
+    loadState: "",        // "" (not fetched) | "loading" | "ok" | "fail"
+    data: null,
+    fetchSeq: 0,
+    phaseOverride: "",    // "" | "pick" | "none" — explicit "view all" from fail
+    launching: false,
+    launchKind: "",
+    launchAction: "",     // "" | "launch" (pick/quick) | "alt" (fail alt row) | "retry"
+    launchTimer: 0,
+    launchErrSig: "",
+    selectedKind: "",
+    selectedModel: "",
+    models: {},           // webKind -> /api/models info
+    modelsLoaded: {},
+    scanning: false,
+    copiedCli: "",
+    copiedDiag: false,
+    diagOpen: false,
+    copyTimer: 0,
+    diagTimer: 0,
+    bound: false,
+    renderedPhase: "",
+  };
+
+  function onbWebKind(k) {
+    if (k === "agy") return "antigravity";
+    if (k === "claude" || k === "codex" || k === "antigravity") return k;
+    return "";
+  }
+  // Only real human/Collie turns count as history; system/wake/error events do not.
+  function onbHistoryFree(entries) {
+    return !entries || !entries.some((e) => e && (e.role === "user" || e.role === "collie"));
+  }
+  function onbActive(historyFree) {
+    return !!historyFree && onb.loadState !== "fail";
+  }
+  function onbError() {
+    return (sup.router && sup.router.error) || (onb.data && onb.data.error) || null;
+  }
+  function onbCliRows() { return Array.isArray(onb.data?.clis) ? onb.data.clis : []; }
+  function onbEngineRows() { return Array.isArray(onb.data?.engines) ? onb.data.engines : []; }
+  function onbCliById(id) { return onbCliRows().find((c) => c.id === id) || null; }
+  function onbEngineName(kind) {
+    const wk = onbWebKind(kind) || kind || "";
+    const eng = onbEngineRows().find((e) => e.kind === wk);
+    if (eng && eng.label) return eng.label;
+    const cli = onbCliRows().find((c) => c.kind === wk || c.id === wk);
+    if (cli && cli.name) return cli.name;
+    return CHP_ENGINE_SHORT[wk] || kind || "";
+  }
+  function onbModelInfo(kind) { return onb.models[kind] || { models: [], default: "" }; }
+  // Human-readable fallback for raw model ids when the catalog has not
+  // resolved (slow/failed /api/models probe, aborted fetch, or an older
+  // backend). Catalog labels such as "Gemini 4 Neon (Medium)" always win;
+  // this keeps the ready sentence readable instead of leaking a kebab id.
+  function onbHumanModelId(raw) {
+    const id = String(raw || "").split("/").pop().replace(/_/g, "-").trim();
+    if (!id) return "";
+    const EFFORT_WORDS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
+    const ACRONYM = { gpt: "GPT", xhigh: "XHigh" };
+    const tokens = id.split("-").filter(Boolean);
+    let effort = "";
+    if (tokens.length > 1 && EFFORT_WORDS.has(tokens[tokens.length - 1].toLowerCase())) {
+      effort = tokens.pop().toLowerCase();
+    }
+    const pretty = tokens.map((tok) => {
+      const low = tok.toLowerCase();
+      if (ACRONYM[low]) return ACRONYM[low];
+      if (/^\d+(\.\d+)*$/.test(tok)) return tok;
+      return tok.charAt(0).toUpperCase() + tok.slice(1);
+    }).join(" ");
+    if (!pretty) return id;
+    if (!effort) return pretty;
+    const effortLabel = ACRONYM[effort] || effort.charAt(0).toUpperCase() + effort.slice(1);
+    return `${pretty} (${effortLabel})`;
+  }
+  function onbModelLabel(kind, modelId) {
+    const info = onbModelInfo(kind);
+    const m = (info.models || []).find((x) => x.id === modelId);
+    if (m && m.label) return m.label;
+    if (modelId) return onbHumanModelId(modelId);
+    return defaultModelName(info) || tx("collie.onb.modelDefault", "默认模型");
+  }
+  function onbDefaultModelId(kind) {
+    const info = onbModelInfo(kind);
+    if (info.default) return info.default;
+    return (info.models || [])[0]?.id || "";
+  }
+  function onbDefaultModelLabel(kind) {
+    const info = onbModelInfo(kind);
+    return defaultModelName(info) || (info.models || [])[0]?.label || tx("collie.onb.modelDefault", "默认模型");
+  }
+  function onbPreferredModel(kind) {
+    if (onb.selectedKind === kind && onb.selectedModel) return onb.selectedModel;
+    const d = onb.data;
+    if (d && onbWebKind(d.current) === kind && d.model) return d.model;
+    return onbDefaultModelId(kind);
+  }
+  function onbReadyModel() {
+    const d = onb.data;
+    const kind = onbWebKind((sup.router && sup.router.kind) || d?.current || onb.selectedKind);
+    const modelId = (sup.router && sup.router.model) || d?.model || (kind ? onbDefaultModelId(kind) : "");
+    return { kind, modelId, label: modelId ? onbModelLabel(kind, modelId) : "" };
+  }
+  function onbPhase() {
+    if (onb.loadState !== "ok") return "loading";
+    if (onb.phaseOverride === "pick" || onb.phaseOverride === "none") return onb.phaseOverride;
+    const err = onbError();
+    if (err && ONB_BADGE[err.code]) return "fail";
+    const engines = onbEngineRows();
+    if (!engines.length) return "none";
+    const cur = onbWebKind(onb.data?.current);
+    const rk = onbWebKind(sup.router && sup.router.kind);
+    const r = sup.router || {};
+    if ((cur && engines.some((e) => e.kind === cur))
+      || (rk && engines.some((e) => e.kind === rk))
+      || r.alive || r.status === "starting" || r.status === "working") {
+      return "ready";
+    }
+    return "pick";
+  }
+  function onbDiagnosticText() {
+    const err = onbError();
+    const lines = ["Collie onboarding diagnostic", "time: " + new Date().toISOString()];
+    if (err) {
+      lines.push("code: " + err.code);
+      if (err.kind) lines.push("engine: " + err.kind);
+      if (err.at) lines.push("error_at: " + err.at);
+      if (err.retries) lines.push("retries: " + err.retries);
+      if (err.detail) lines.push("detail: " + err.detail);
+    }
+    const d = onb.data;
+    if (d) {
+      lines.push("current: " + (d.current || ""));
+      lines.push("model: " + (d.model || ""));
+      lines.push("clis: " + onbCliRows().map((c) =>
+        `${c.id}=${c.installed ? (c.path || "installed") : "missing"}${c.version ? "(" + c.version + ")" : ""}`).join(", "));
+    }
+    return lines.join("\n");
+  }
+  function onbItemSig() {
+    const err = onbError();
+    const errSig = err ? [err.code, err.kind || "", err.detail || "", err.at || "", err.retries || 0].join("~") : "";
+    const cliSig = onbCliRows().map((c) =>
+      [c.id, c.installed ? 1 : 0, c.path || "", c.version || "", c.kind || "", c.router ? 1 : 0].join(":")).join(",");
+    const engSig = onbEngineRows().map((x) => `${x.kind}=${x.installed ? 1 : 0}/${x.label || ""}`).join(",");
+    const modelSig = onbEngineRows().map((x) => {
+      const info = onb.models[x.kind] || {};
+      const ids = (info.models || []).map((m) => m.id + "|" + (m.label || "")).join(";");
+      return `${x.kind}=[${ids}]#def=${info.default || ""}`;
+    }).join(",");
+    return [
+      curLang(),
+      onbPhase(),
+      onb.loadState,
+      onb.phaseOverride,
+      onb.launching ? 1 : 0,
+      onb.launchKind,
+      onb.scanning ? 1 : 0,
+      onb.copiedCli,
+      onb.copiedDiag ? 1 : 0,
+      onb.diagOpen ? 1 : 0,
+      onb.selectedKind,
+      onb.selectedModel,
+      onb.data ? [onb.data.current || "", onb.data.model || "", onb.data.scanned_at || ""].join("|") : "",
+      cliSig,
+      engSig,
+      modelSig,
+      errSig,
+      (sup.router && sup.router.status) || "",
+      sup.router && sup.router.alive ? 1 : 0,
+    ].join("§");
+  }
+  function onbBodyPart() { return "onb:" + onbItemSig(); }
+
+  async function ensureOnbModels(kind) {
+    if (!kind) return onb.models[kind] || { models: [] };
+    if (onb.modelsLoaded[kind]) return onb.models[kind] || { models: [] };
+    try {
+      const info = await modelsFor(chpKindKey(kind), "");
+      onb.models[kind] = info || { models: [] };
+    } catch {
+      onb.models[kind] = { models: [] };
+    }
+    onb.modelsLoaded[kind] = true;
+    return onb.models[kind];
+  }
+
+  // force=true refreshes after a launch/rescan action; silent keeps the current
+  // phase painted (no full-screen loading flip) while data is revalidated.
+  async function loadOnboarding(force, silent) {
+    if (!force && onb.loadState !== "") return;
+    const seq = ++onb.fetchSeq;
+    if (!silent) onb.loadState = "loading";
+    try {
+      // Bounded single-retry aggregate fetch: a request wedged by a hub
+      // restart or a network switch must never leave the empty chat on the
+      // infinite "detecting engines" skeleton. Each attempt is capped at 8s;
+      // a hung first attempt pays the timeout before the immediate retry, and
+      // a fast failure retries once right away. Two failures fall through to
+      // the legacy hello via the catch below; the composer stays live.
+      let d = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (seq !== onb.fetchSeq) return;
+        try {
+          d = await api("/api/super/onboarding", { timeout: 8000 });
+          break;
+        } catch (err) {
+          if (attempt === 1) throw err;
+          d = null;
+        }
+      }
+      if (seq !== onb.fetchSeq) return;
+      if (!d || !Array.isArray(d.clis)) throw new Error("bad onboarding payload");
+      onb.data = d;
+      onb.loadState = "ok";
+      const kinds = onbEngineRows().map((e) => e.kind);
+      if (!onb.selectedKind || !kinds.includes(onb.selectedKind)) {
+        const cur = onbWebKind(d.current);
+        onb.selectedKind = cur && kinds.includes(cur) ? cur : (kinds[0] || "");
+      }
+      if (!onb.selectedModel) onb.selectedModel = "";
+      // Paint the data-driven phase NOW (ready/pick/none/fail shell with the
+      // real CLI checklist / engine rows / error reason) instead of blocking the
+      // first data render on every model-catalog fetch. Model chips and the
+      // ready model label refine in the follow-up force render below; a slow
+      // /api/models probe can never leave the guide on the loading skeleton.
+      try { renderSuper({ force: true }); } catch {}
+      await Promise.all(kinds.map((kind) => ensureOnbModels(kind)));
+      if (seq !== onb.fetchSeq) return;
+      try { renderSuper({ force: true }); } catch {}
+    } catch {
+      if (seq !== onb.fetchSeq) return;
+      if (!silent) {
+        // Old backend / mock / transient failure: fall back to the legacy hello
+        // rather than trapping the user on a broken guide.
+        onb.loadState = "fail";
+        try { renderSuper({ force: true }); } catch {}
+      }
+    }
+  }
+
+  function onbRenderLoading(enterCls) {
+    return `<div class="onb-shell${enterCls}" data-onb-phase="loading">
+      <div class="onb-surface">
+        <div class="onb-head-center">
+          <span class="onb-mark-wrap is-lg" aria-hidden="true">${ONB_MARK_SVG}</span>
+          <div class="onb-loading-row"><span class="btn-spin" aria-hidden="true"></span><span>${esc(tx("collie.onb.loading", "正在检测本机引擎…"))}</span></div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function onbRenderReady(enterCls) {
+    const rm = onbReadyModel();
+    const sub = rm.label
+      ? tx("collie.onb.readySub", "当前使用 {model}。直接发一句话，它会理解上下文并在本机并行推进。", { model: rm.label })
+      : tx("collie.onb.readySubNoModel", "已检测到本机可用引擎。直接发一句话，它会理解上下文并在本机并行推进。");
+    const engName = onbEngineName(rm.kind || onb.selectedKind);
+    const ideas = ONB_IDEAS.map((idea) => `
+          <button type="button" class="idea-btn" data-idea="${esc(tx(idea.promptKey, idea.promptZh))}">
+            <span>${esc(tx(idea.labelKey, idea.labelZh))}</span>
+            ${ONB_ARROW_SVG}
+          </button>`).join("");
+    return `<div class="onb-shell is-ready-shell${enterCls}" data-onb-phase="ready">
+      <div class="onb-surface">
+        <div class="onb-head-center">
+          <span class="onb-mark-wrap is-lg" aria-hidden="true">${ONB_MARK_SVG}</span>
+          <button type="button" class="ready-status-btn" data-onb-open-pop aria-expanded="false" aria-controls="collie-head-pop" aria-label="${esc(tx("collie.onb.openPopAria", "打开引擎与模型切换"))}">
+            <span class="dot sm online" aria-hidden="true"></span>
+            <span>${esc(tx("collie.onb.readyPrefix", "Collie 已就绪"))} · <span class="ready-engine-name">${esc(engName)}</span></span>
+            <span class="ready-switch-hint"><span>${esc(tx("collie.onb.switchHint", "换引擎"))}</span>${ONB_CHEV_SVG}</span>
+          </button>
+          <p class="onb-sub onb-ready-sub">${esc(sub)}</p>
+        </div>
+        <div class="ready-ideas" role="group" aria-label="${esc(tx("collie.onb.ideasAria", "一键开聊示例"))}">${ideas}
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function onbRenderPick(enterCls) {
+    const engines = onbEngineRows();
+    if (!onb.selectedKind || !engines.some((e) => e.kind === onb.selectedKind)) {
+      const cur = onbWebKind(onb.data?.current);
+      onb.selectedKind = cur && engines.some((e) => e.kind === cur) ? cur : (engines[0]?.kind || "");
+    }
+    const selKind = onb.selectedKind;
+    const rows = engines.map((eng) => {
+      const kind = eng.kind;
+      const selected = kind === selKind;
+      const info = onbModelInfo(kind);
+      const models = info.models || [];
+      const activeId = (onb.selectedModel && selected) ? onb.selectedModel : (info.default || models[0]?.id || "");
+      const cli = onbCliById(kind);
+      const defaultLabel = defaultModelName(info) || models[0]?.label || tx("collie.onb.modelDefault", "默认模型");
+      const chips = selected ? `<div class="engine-models-bar" role="group" aria-label="${esc(tx("collie.onb.modelAria", "{engine} 推荐模型", { engine: eng.label || onbEngineName(kind) }))}">
+            <span class="engine-models-label">${esc(tx("collie.onb.modelLabel", "模型"))}</span>
+            ${models.length ? models.map((m) => `
+            <button type="button" class="model-chip" data-onb-model="${esc(kind + ":" + m.id)}" aria-pressed="${(onb.selectedModel || activeId) === m.id}">${esc(m.label || m.id)}</button>`).join("")
+        : `<button type="button" class="model-chip" data-onb-model="${esc(kind + ":")}" aria-pressed="true">${esc(tx("collie.onb.modelDefault", "默认模型"))}</button>`}
+          </div>` : "";
+      return `
+        <div class="engine-row${selected ? " is-selected" : ""}">
+          <button type="button" class="engine-row-btn" role="radio" aria-checked="${selected ? "true" : "false"}" data-onb-select="${esc(kind)}"${onb.launching ? " disabled" : ""}>
+            <span class="engine-left">
+              <span class="radio-circle" aria-hidden="true"></span>
+              <span class="engine-info">
+                <span class="engine-name-line">
+                  <span class="engine-name">${esc(eng.label || onbEngineName(kind))}</span>
+                  <span class="engine-cmd">${esc(cli?.bin || chpKindKey(kind))}</span>
+                  ${cli?.recommended ? `<span class="engine-rec-pill">${esc(tx("collie.onb.recPill", "推荐"))}</span>` : ""}
+                </span>
+                <span class="engine-sub">${esc(tx("collie.onb.rowDefaultSub", "默认 · {model}", { model: defaultLabel }))}</span>
+              </span>
+            </span>
+            <span class="engine-state-tag"><span class="dot sm online" aria-hidden="true"></span>${esc(tx("collie.onb.engineReadyTag", "可用"))}</span>
+          </button>
+          ${chips}
+        </div>`;
+    }).join("");
+    return `<div class="onb-shell${enterCls}" data-onb-phase="pick">
+      <div class="onb-surface">
+        <div class="onb-head-left">
+          <span class="onb-mark-wrap" aria-hidden="true">${ONB_MARK_SVG}</span>
+          <div class="onb-head-copy">
+            <h2 class="onb-title">${esc(tx("collie.onb.pickTitle", "选一个本机引擎，马上开始"))}</h2>
+            <p class="onb-sub">${esc(tx("collie.onb.pickSub", "检测到 {n} 个本机可用引擎，直接复用现有登录凭据，不会改动原配置。", { n: engines.length }))}</p>
+          </div>
+        </div>
+        <div class="engine-list" role="radiogroup" aria-label="${esc(tx("collie.onb.pickAria", "选择本机 CLI 引擎"))}">${rows}
+        </div>
+        <div class="onb-foot">
+          <span class="onb-foot-note">${esc(tx("collie.onb.footNotePick", "随时可在左上角顶栏切换引擎与模型"))}</span>
+          <button type="button" class="btn primary" data-onb-launch${onb.launching || !selKind ? " disabled" : ""}>
+            ${onb.launching
+              ? `<span class="btn-spin" aria-hidden="true"></span><span>${esc(tx("collie.onb.launching", "正在启动 Collie，马上就能开始对话…"))}</span>`
+              : `<span>${esc(tx("collie.onb.launch", "用它启动 Collie"))}</span>`}
+          </button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function onbRenderNone(enterCls) {
+    const clis = onbCliRows();
+    const routerInstalled = clis.filter((c) => c.router && c.installed);
+    const found = routerInstalled.length > 0;
+    const names = routerInstalled.map((c) => c.name).join(curLang() === "en" ? ", " : "、");
+    const rows = clis.map((cli) => {
+      const copied = onb.copiedCli === cli.id;
+      let dotCls = "idle", statusTxt = tx("collie.onb.cliMissing", "未安装"), statusCls = "";
+      if (cli.installed) {
+        dotCls = "online";
+        statusCls = "is-ok";
+        statusTxt = cli.version || tx("collie.onb.cliInstalled", "已安装");
+      }
+      let right;
+      if (cli.router && cli.installed) {
+        right = `<button type="button" class="btn sm primary" data-onb-quick-launch="${esc(cli.kind)}"${onb.launching ? " disabled" : ""}>${esc(tx("collie.onb.quickLaunch", "直接启动"))}</button>`;
+      } else if (cli.installed) {
+        // Detected bridge CLI (Cursor) that is not a RouterKind: static status only.
+        right = `<span class="cli-state-ok">${esc(cli.version || tx("collie.onb.cliInstalled", "已安装"))}</span>`;
+      } else {
+        right = `<button type="button" class="cli-copy-btn${copied ? " is-copied" : ""}" data-onb-copy-cli="${esc(cli.id)}">${copied ? esc(tx("collie.onb.copied", "✓ 已复制")) : esc(tx("collie.onb.copyInstall", "复制安装命令"))}</button>`;
+      }
+      return `
+        <div class="cli-row">
+          <div class="cli-left">
+            <span class="dot sm ${dotCls}" aria-hidden="true"></span>
+            <div class="cli-text">
+              <div class="cli-name-row">
+                <span class="cli-name">${esc(cli.name)}</span>
+                <span class="cli-bin">${esc(cli.bin)}</span>
+              </div>
+              <span class="cli-status-txt ${statusCls}">${esc(statusTxt)}</span>
+            </div>
+          </div>
+          ${right}
+        </div>`;
+    }).join("");
+    const banner = found ? `<div class="cli-found-banner">
+          <span class="cli-found-msg"><span class="dot sm online" aria-hidden="true"></span>${esc(tx("collie.onb.foundBanner", "已检测到 {names}", { names }))}</span>
+          <button type="button" class="btn sm" data-onb-goto-pick>${esc(tx("collie.onb.gotoPick", "去选引擎"))}</button>
+        </div>` : "";
+    return `<div class="onb-shell${enterCls}" data-onb-phase="none">
+      <div class="onb-surface">
+        <div class="onb-head-left">
+          <span class="onb-mark-wrap is-muted" aria-hidden="true">${ONB_MARK_SVG}</span>
+          <div class="onb-head-copy">
+            <h2 class="onb-title">${esc(found ? tx("collie.onb.foundTitle", "已找到可用 CLI 引擎") : tx("collie.onb.noneTitle", "未检测到可用的本机 CLI"))}</h2>
+            <p class="onb-sub">${esc(found ? tx("collie.onb.foundSub", "点右侧「直接启动」即可原地开聊，或点「去选引擎」挑选默认模型。") : tx("collie.onb.noneSub", "Collie 需要调用本机已安装的代理 CLI 来对话。装好任意一个并完成登录后，点下方重新检测即可。"))}</p>
+          </div>
+        </div>
+        <div class="cli-list" role="group" aria-label="${esc(tx("collie.onb.cliAria", "支持的本机 CLI 状态列表"))}">${rows}
+        </div>
+        ${banner}
+        <div class="onb-foot">
+          <span class="onb-foot-note">${esc(tx("collie.onb.footNoteNone", "支持本机 PATH 中任意已安装的代理 CLI"))}</span>
+          <button type="button" class="btn primary" data-onb-rescan${onb.scanning ? " disabled" : ""}>
+            ${onb.scanning
+              ? `<span class="btn-spin" aria-hidden="true"></span><span>${esc(tx("collie.onb.rescanning", "正在扫描本机 CLI…"))}</span>`
+              : `<span>${esc(tx("collie.onb.rescan", "重新检测"))}</span>`}
+          </button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function onbRenderFail(enterCls) {
+    const err = onbError() || { code: "unknown" };
+    const code = ONB_BADGE[err.code] ? err.code : "unknown";
+    const errKind = onbWebKind(err.kind || onb.data?.current || onb.launchKind);
+    const engineName = errKind ? onbEngineName(errKind) : "";
+    const engineVar = { engine: engineName || "Collie" };
+    const badgeText = tx(ONB_BADGE[code].key, ONB_BADGE[code].zh);
+    const titleText = tx(ONB_TITLE[code].key, ONB_TITLE[code].zh, engineVar);
+    const humanText = tx(ONB_HUMAN[code].key, ONB_HUMAN[code].zh, engineVar);
+    const hint = onbRetryHint(code, errKind);
+    const hintChip = hint.cmd
+      ? `<code class="tech-cmd">${esc(hint.cmd)}</code>`
+      : `<code>${esc(hint.text || "")}</code>`;
+    const altEngines = onbEngineRows().filter((e) => onbWebKind(e.kind) !== errKind);
+    const altCtaIdle = esc(tx("collie.onb.altCta", "一键切换 →"));
+    const altCtaBusy = esc(tx("collie.onb.altSwitching", "切换中…"));
+    const altsHtml = altEngines.map((alt, i) => {
+      const altKind = onbWebKind(alt.kind);
+      // Only the row the user actually clicked shows its busy state; every
+      // other alt stays labeled and is disabled for the duration of the call.
+      const activeAlt = !!onb.launching && onb.launchAction === "alt" && onb.launchKind === altKind;
+      const cta = activeAlt
+        ? `<span class="btn-spin alt-cta-spin" aria-hidden="true"></span><span>${altCtaBusy}</span>`
+        : `<span>${altCtaIdle}</span>`;
+      return `
+          <button type="button" class="alt-btn${i === 0 ? " is-primary-alt" : ""}${activeAlt ? " is-alt-active" : ""}" data-onb-switch-recover="${esc(alt.kind)}"${onb.launching ? " disabled" : ""}>
+            <span class="alt-btn-left">
+              <span class="dot sm online" aria-hidden="true"></span>
+              <span class="alt-btn-txt">
+                <span class="alt-btn-name">${esc(alt.label || onbEngineName(alt.kind))}</span>
+                <span class="alt-btn-sub">${esc(tx("collie.onb.altReadySub", "{model} · 已就绪", { model: onbDefaultModelLabel(alt.kind) }))}</span>
+              </span>
+            </span>
+            <span class="alt-btn-cta">${cta}</span>
+          </button>`;
+    }).join("");
+    const retryLabel = !onb.launching
+      ? (errKind ? tx("collie.onb.retry", "重试启动 {engine}", { engine: engineName || "Collie" }) : tx("collie.onb.retryDefault", "重试启动"))
+      : onb.launchAction === "retry"
+        ? tx("collie.onb.launchRetry", "正在重试启动…")
+        : tx("collie.onb.launchStarting", "正在启动…");
+    return `<div class="onb-shell${enterCls}" data-onb-phase="fail" data-onb-code="${esc(code)}">
+      <div class="onb-surface">
+        <div class="err-pill"><span class="dot sm err" aria-hidden="true"></span><span>${esc(badgeText)}</span></div>
+        <div class="onb-head-left">
+          <span class="onb-mark-wrap is-muted" aria-hidden="true">${ONB_MARK_SVG}</span>
+          <div class="onb-head-copy">
+            <h2 class="onb-title">${esc(titleText)}</h2>
+            <p class="onb-sub">${esc(humanText)}</p>
+          </div>
+        </div>
+        <details class="tech-details"${onb.diagOpen ? " open" : ""}>
+          <summary>${esc(tx("collie.onb.techDetails", "查看技术细节"))}</summary>
+          <div class="tech-body">
+            <pre class="tech-pre">${esc(onbDiagnosticText())}</pre>
+            <div class="tech-foot">
+              <span class="tech-hint">${esc(tx("collie.onb.techHint", "建议处理："))}${hintChip}</span>
+              <button type="button" class="cli-copy-btn${onb.copiedDiag ? " is-copied" : ""}" data-onb-copy-diag>${onb.copiedDiag ? esc(tx("collie.onb.diagCopied", "✓ 已复制")) : esc(tx("collie.onb.copyDiag", "复制诊断"))}</button>
+            </div>
+          </div>
+        </details>
+        ${altEngines.length ? `<div class="alt-section">
+          <div class="alt-label">${esc(tx("collie.onb.altLabel", "本机还有其他已就绪引擎，可直接切换继续对话"))}</div>
+          <div class="alt-grid">${altsHtml}
+          </div>
+        </div>` : ""}
+        <div class="fail-actions">
+          <button type="button" class="btn primary" data-onb-retry${onb.launching ? " disabled" : ""}>
+            ${onb.launching ? `<span class="btn-spin" aria-hidden="true"></span>` : ""}<span>${esc(retryLabel)}</span>
+          </button>
+          <button type="button" class="btn ghost" data-onb-goto-pick${onb.launching ? " disabled" : ""}>${esc(tx("collie.onb.viewAll", "查看全部引擎"))}</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderOnboardingItem() {
+    onbEnsureBound();
+    const phase = onbPhase();
+    // Replay the entrance only on first mount or a real phase change; feedback
+    // re-renders (copy timers, selection) must not re-animate the whole shell.
+    const enterCls = onb.renderedPhase !== phase ? " is-entering" : "";
+    onb.renderedPhase = phase;
+    if (phase === "ready") return onbRenderReady(enterCls);
+    if (phase === "pick") return onbRenderPick(enterCls);
+    if (phase === "none") return onbRenderNone(enterCls);
+    if (phase === "fail") return onbRenderFail(enterCls);
+    return onbRenderLoading(enterCls);
+  }
+
+  function onbOpenHeadPop() {
+    // Route through the canonical header trigger so the whole real popover
+    // subsystem (native popovertarget toggle, openPop content/focus/positioning)
+    // runs exactly as when the user clicks the top-bar button.
+    const btn = chpBtnEl();
+    try {
+      if (btn && typeof btn.click === "function") { btn.click(); return; }
+    } catch {}
+    const pop = chpPopEl();
+    try {
+      if (pop && typeof pop.showPopover === "function") pop.showPopover();
+    } catch {}
+  }
+
+  function onbEnsureBound() {
+    if (onb.bound) return;
+    const box = $("#super-thread");
+    if (!box || typeof box.addEventListener !== "function") return;
+    onb.bound = true;
+    box.addEventListener("click", (e) => { void onbThreadClick(e); });
+    // The <details> `toggle` event is non-bubbling in Chromium/Firefox, so a
+    // bubble-phase delegate on #super-thread never sees it. Capture phase on
+    // the persistent thread box still receives it and keeps onb.diagOpen in
+    // sync across the re-renders that rebuild the <details> (copy-diag,
+    // launch/alt switching), otherwise the panel collapses on every action.
+    box.addEventListener("toggle", (e) => {
+      const d = e.target && e.target.closest ? e.target.closest("details.tech-details") : null;
+      if (d) onb.diagOpen = !!d.open;
+    }, true);
+  }
+
+  async function onbThreadClick(e) {
+    let el = null;
+    try {
+      el = e.target && e.target.closest ? e.target.closest(
+        "[data-onb-open-pop],[data-onb-select],[data-onb-model],[data-onb-launch],[data-onb-quick-launch],"
+        + "[data-onb-copy-cli],[data-onb-goto-pick],[data-onb-rescan],[data-onb-copy-diag],"
+        + "[data-onb-switch-recover],[data-onb-retry]") : null;
+    } catch { el = null; }
+    if (!el || el.disabled) return;
+    try {
+      if (el.hasAttribute("data-onb-open-pop")) { onbOpenHeadPop(); return; }
+      if (el.hasAttribute("data-onb-select")) {
+        const kind = el.getAttribute("data-onb-select");
+        if (!kind || onb.launching) return;
+        onb.selectedKind = kind;
+        onb.selectedModel = "";
+        onb.phaseOverride = "";
+        void ensureOnbModels(kind).then(() => { try { renderSuper({ force: true }); } catch {} });
+        try { renderSuper({ force: true }); } catch {}
+        return;
+      }
+      if (el.hasAttribute("data-onb-model")) {
+        const raw = el.getAttribute("data-onb-model") || "";
+        const ci = raw.indexOf(":");
+        const kind = ci >= 0 ? raw.slice(0, ci) : raw;
+        const model = ci >= 0 ? raw.slice(ci + 1) : "";
+        if (!kind) return;
+        onb.selectedKind = kind;
+        onb.selectedModel = model;
+        try { renderSuper({ force: true }); } catch {}
+        return;
+      }
+      if (el.hasAttribute("data-onb-launch")) {
+        void onbLaunchEngine(onb.selectedKind, onbPreferredModel(onb.selectedKind), { switched: false });
+        return;
+      }
+      if (el.hasAttribute("data-onb-quick-launch")) {
+        const kind = el.getAttribute("data-onb-quick-launch");
+        void onbLaunchEngine(kind, onbPreferredModel(kind), { switched: false });
+        return;
+      }
+      if (el.hasAttribute("data-onb-switch-recover")) {
+        const kind = el.getAttribute("data-onb-switch-recover");
+        void onbLaunchEngine(kind, onbPreferredModel(kind), { switched: true });
+        return;
+      }
+      if (el.hasAttribute("data-onb-retry")) { void onbRetryLaunch(); return; }
+      if (el.hasAttribute("data-onb-rescan")) { void onbRescan(); return; }
+      if (el.hasAttribute("data-onb-copy-cli")) {
+        const id = el.getAttribute("data-onb-copy-cli");
+        const cli = onbCliById(id);
+        if (!cli || !cli.install_cmd) return;
+        const ok = await copyText(cli.install_cmd);
+        if (ok) {
+          onb.copiedCli = id;
+          toast(tx("collie.onb.toast.copyOk", "安装命令已复制"));
+          clearTimeout(onb.copyTimer);
+          onb.copyTimer = setTimeout(() => {
+            onb.copiedCli = "";
+            try { renderSuper({ force: true }); } catch {}
+          }, 1800);
+          try { renderSuper({ force: true }); } catch {}
+        } else {
+          toast(tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");
+        }
+        return;
+      }
+      if (el.hasAttribute("data-onb-copy-diag")) {
+        const ok = await copyText(onbDiagnosticText());
+        if (ok) {
+          onb.copiedDiag = true;
+          toast(tx("collie.onb.toast.diagOk", "诊断信息已复制"));
+          clearTimeout(onb.diagTimer);
+          onb.diagTimer = setTimeout(() => {
+            onb.copiedDiag = false;
+            try { renderSuper({ force: true }); } catch {}
+          }, 1800);
+          try { renderSuper({ force: true }); } catch {}
+        } else {
+          toast(tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");
+        }
+        return;
+      }
+      if (el.hasAttribute("data-onb-goto-pick")) {
+        // With zero installed router engines the checklist (none phase) is the
+        // useful destination; otherwise the engine picker.
+        onb.phaseOverride = onbEngineRows().length ? "pick" : "none";
+        try { renderSuper({ force: true }); } catch {}
+        return;
+      }
+    } catch (err) {
+      try { toast(err?.message || tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn"); } catch {}
+    }
+  }
+
+  function onbWatchLaunch(kind, errSig0) {
+    if (onb.launchTimer) { clearInterval(onb.launchTimer); onb.launchTimer = 0; }
+    const startedAt = Date.now();
+    onb.launchErrSig = errSig0 || "";
+    onb.launchTimer = setInterval(() => {
+      const err = onbError();
+      const sig = err ? [err.code, err.kind || "", err.at || ""].join("~") : "";
+      // Only a NEW error (different code/at from the pre-launch snapshot) settles
+      // into the fail phase; a stale error from the previous attempt is ignored.
+      if (err && sig !== onb.launchErrSig) { onbLaunchSettled(); return; }
+      const r = sup.router || {};
+      const rk = onbWebKind(r.kind);
+      const target = onbWebKind(kind);
+      if ((r.alive || r.status === "starting" || r.status === "working") && (!target || !rk || rk === target)) {
+        onbLaunchSettled();
+        return;
+      }
+      if (Date.now() - startedAt > 90000) onbLaunchSettled();
+    }, 1000);
+  }
+  function onbLaunchSettled() {
+    if (onb.launchTimer) { clearInterval(onb.launchTimer); onb.launchTimer = 0; }
+    onb.launching = false;
+    onb.launchAction = "";
+    try { renderSuper({ force: true }); } catch {}
+  }
+
+  async function onbLaunchEngine(kind, model, opts = {}) {
+    const wk = onbWebKind(kind);
+    if (onb.launching || !wk) return;
+    onb.launching = true;
+    onb.launchKind = wk;
+    onb.launchAction = opts.launchAction || (opts.switched ? "alt" : "launch");
+    onb.phaseOverride = "";
+    const err0 = onbError();
+    const errSig0 = err0 ? [err0.code, err0.kind || "", err0.at || ""].join("~") : "";
+    try { renderSuper({ force: true }); } catch {}
+    onbWatchLaunch(wk, errSig0);
+    const engineName = onbEngineName(wk);
+    toast(opts.switched
+      ? tx("collie.onb.toast.switched", "已切换到 {engine}，正在启动…", { engine: engineName })
+      : tx("collie.onb.toast.launchStarted", "正在用 {engine} 启动 Collie…", { engine: engineName }));
+    try {
+      await api("/api/super/router/engine", {
+        method: "POST",
+        body: { kind: wk, model: model || "", effort: "", confirm: true },
+      });
+    } catch (err) {
+      onbLaunchSettled();
+      toast(err?.message || tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");
+      return;
+    }
+    try { await loadOnboarding(true, true); } catch {}
+    try { const snap = await api("/api/super"); applyLiveSuper(snap); } catch {}
+    try { renderSuper({ force: true }); } catch {}
+  }
+
+  async function onbRetryLaunch() {
+    if (onb.launching) return;
+    const err = onbError();
+    const kind = onbWebKind(err?.kind || onb.data?.current || onb.launchKind || onb.selectedKind);
+    if (!kind) return;
+    onb.launching = true;
+    onb.launchKind = kind;
+    onb.launchAction = "retry";
+    onb.phaseOverride = "";
+    const errSig0 = err ? [err.code, err.kind || "", err.at || ""].join("~") : "";
+    try { renderSuper({ force: true }); } catch {}
+    onbWatchLaunch(kind, errSig0);
+    try {
+      await api("/api/super/router/restart", { method: "POST", body: {} });
+    } catch (err2) {
+      onbLaunchSettled();
+      toast(err2?.message || tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");
+      return;
+    }
+    try { await loadOnboarding(true, true); } catch {}
+    try { const snap = await api("/api/super"); applyLiveSuper(snap); } catch {}
+    try { renderSuper({ force: true }); } catch {}
+  }
+
+  async function onbRescan() {
+    if (onb.scanning) return;
+    onb.scanning = true;
+    try { renderSuper({ force: true }); } catch {}
+    try {
+      const d = await api("/api/super/onboarding/detect", { method: "POST" });
+      if (d && Array.isArray(d.clis)) {
+        onb.data = d;
+        onb.loadState = "ok";
+        const kinds = (d.engines || []).map((e) => e.kind).filter(Boolean);
+        if (!onb.selectedKind || !kinds.includes(onb.selectedKind)) {
+          const cur = onbWebKind(d.current);
+          onb.selectedKind = cur && kinds.includes(cur) ? cur : (kinds[0] || "");
+        }
+        onb.selectedModel = "";
+        onb.modelsLoaded = {};
+        await Promise.all(kinds.map((kind) => ensureOnbModels(kind)));
+        const n = kinds.length;
+        toast(n
+          ? tx("collie.onb.toast.rescanDone", "检测完成：发现 {n} 个可用引擎", { n })
+          : tx("collie.onb.toast.rescanNone", "仍未检测到可用的本机 CLI"));
+      } else {
+        toast(tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");
+      }
+    } catch (err) {
+      toast(err?.message || tx("collie.onb.toast.actionFailed", "操作失败，请稍后重试"), "attn");
+    } finally {
+      onb.scanning = false;
+      try { renderSuper({ force: true }); } catch {}
+    }
+  }
+
+  // Marker-owned composer gating: only this module ever sets/clears the
+  // data-onbgated markers, so bindComposer's private sending state and the
+  // normal placeholder are never fought over.
+  function applyOnbComposer(phase) {
+    const form = $("#super-composer");
+    const input = $("#super-input");
+    if (!form || !input) return;
+    const send = (typeof $(".send", form) === "object" && $(".send", form)) || (form.querySelector ? form.querySelector(".send") : null);
+    const gated = phase === "pick" || phase === "none" || phase === "fail";
+    if (gated) {
+      const ph = ONB_COMPOSER_PH[phase];
+      input.disabled = true;
+      if (input.dataset) input.dataset.onbGated = "1";
+      input.placeholder = tx(ph.key, ph.zh);
+      if (send) {
+        send.disabled = true;
+        if (send.dataset) send.dataset.onbGated = "1";
+      }
+      if (form.classList && form.classList.add) form.classList.add("is-onb-gated");
+    } else if (input.dataset && input.dataset.onbGated === "1") {
+      delete input.dataset.onbGated;
+      input.disabled = false;
+      input.placeholder = tx("collie.inputPlaceholder", "告诉 Collie 你要做什么…");
+      if (send) {
+        if (send.dataset) delete send.dataset.onbGated;
+        send.disabled = false;
+      }
+      if (form.classList && form.classList.remove) form.classList.remove("is-onb-gated");
+    } else if (form.classList && form.classList.remove) {
+      form.classList.remove("is-onb-gated");
+    }
+  }
+
   function renderSuper(opts) {
     const force = opts === true || !!opts?.force;
     const forceBottom = !!opts?.scrollBottom;
@@ -7492,6 +9446,7 @@
     const cxTitle = r.rotate_at > 0 ? tx("collie.ctxTitleAuto", "用到 {pct}% 时，Collie 会把要记住的事写进 memory/，然后换一个新会话", { pct: r.rotate_at }) : tx("collie.ctxTitleOff", "自动换会话已关闭（自动化 → 设置）");
     if (cx.title !== cxTitle) cx.title = cxTitle;
     renderRouterModel(r);
+    renderCollieHead(r);
     renderRouterPendingBars();
     const pauseLabel = sup.paused ? tx("collie.menuResume", "恢复投递") : tx("collie.menuPause", "暂停投递");
     $$('[data-act="pause"]').forEach((b) => setText(b, pauseLabel));
@@ -7508,6 +9463,15 @@
     }
 
     const isEmptyChat = !sup.entries.length && !pendingSays.length;
+    // #t16604 Style A onboarding gate: only the real Collie view after the
+    // pre-auth cache boot, and only when the conversation has no real
+    // user/Collie turns (system/wake/error events do not count). Every other
+    // render path (VM harnesses with view=null, pre-auth paint, active chats)
+    // keeps the exact legacy __hello__/thread rendering.
+    const onbHistoryFreeNow = onbHistoryFree(allEntries);
+    const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);
+    if (onbActiveNow && onb.loadState === "") loadOnboarding();
+    applyOnbComposer(onbActiveNow ? onbPhase() : "inactive");
     let curThreadInfo = { threads: new Map(), allThreads: new Map(), msgToRoot: new Map(), allMsgToRoot: new Map() };
     const pendList = activePending();
     const pinList = activePinned();
@@ -7558,6 +9522,7 @@
       clapLocalFingerprint(),
       superThreadWorkerFingerprint(),
       superAsksGen,
+      onbActiveNow ? onbBodyPart() : "onb-off",
     ].join("|");
 
     lastSuperFastSig = computeSuperFastSig(allEntries);
@@ -7587,7 +9552,13 @@
       if (olderShowRow) {
         items.push({ key: "__earlier__", sig: "earlier|" + curLang(), render: () => `<div class="earlier-row">${esc(tx("common.loading", "加载中…"))}</div>` });
       }
-      if (isEmptyChat) {
+      if (onbActiveNow) {
+        items.push({
+          key: "__onboarding__",
+          sig: onbItemSig(),
+          render: renderOnboardingItem,
+        });
+      } else if (isEmptyChat) {
         items.push({
           key: "__hello__",
           sig: "hello|" + curLang(),
@@ -9325,17 +11296,21 @@
           onRollback: () => {
             pickedReplyOpts.delete(id);
             justSettledDecisions.delete(id);
+            receiptAnimSeen.delete(id);
             setInlineDraft(id, prevDraft || text);
           },
         },
       );
+      // Let renderSuper / patchReplyReceiptInPlace drive is-sending from state;
+      // a manual classList mutation here would desync the _collieOptsHtml cache.
       const picked = pickedReplyOpts.get(id);
       if (picked) {
         picked.sending = false;
-        document.querySelectorAll(`.reply-receipt[data-entry="${CSS.escape(id)}"]`).forEach((el) => el.classList.remove("is-sending"));
       }
     } catch (err) {
       pickedReplyOpts.delete(id);
+      receiptAnimSeen.delete(id);
+      justSettledDecisions.delete(id);
       setInlineDraft(id, prevDraft || text);
       toast(err.message, "attn");
     } finally {
@@ -9489,17 +11464,25 @@
           scrollBottom: nearBot && !opts.inDrawer,
           commitRead: shouldCommitRead,
           restore: keepSnap,
-          onRollback: () => { pickedReplyOpts.delete(id); justSettledDecisions.delete(id); },
+          onRollback: () => {
+            pickedReplyOpts.delete(id);
+            justSettledDecisions.delete(id);
+            receiptAnimSeen.delete(id);
+          },
         },
       );
+      // State-only flip: the SSE reconciliation render (or the next renderSuper)
+      // syncs is-sending on the reused receipt via patchReplyReceiptInPlace.
+      // Manually stripping the class here mutated the DOM outside the keyed
+      // patch cache and could fight the in-place reconciliation.
       const picked = pickedReplyOpts.get(id);
       if (picked) {
         picked.sending = false;
-        document.querySelectorAll(`.reply-receipt[data-entry="${CSS.escape(id)}"]`).forEach((el) => el.classList.remove("is-sending"));
       }
     } catch (err) {
       pickedReplyOpts.delete(id);
       justSettledDecisions.delete(id);
+      receiptAnimSeen.delete(id);
       b.classList?.remove("is-chosen");
       grp.classList?.remove("is-settling");
       delete grp.dataset.busy;
@@ -9641,8 +11624,8 @@
       if (marksDecision) {
         const picked = pickedReplyOpts.get(targetEntry.id);
         if (picked) {
+          // renderSuper / receipt patch drives the is-sending class uniformly.
           picked.sending = false;
-          document.querySelectorAll(`.reply-receipt[data-entry="${CSS.escape(targetEntry.id)}"]`).forEach((el) => el.classList.remove("is-sending"));
         }
       }
     } catch (err) {
@@ -9919,7 +11902,6 @@
       body._tabRendered = true;
       body.innerHTML = settingsHTML(r);
       if (restore) restoreSimpleScroll(body, restore);
-      loadLarkStatus("#lark-who", "settings", false);
       return true;
     }
     return false;
@@ -10505,7 +12487,6 @@
         } else if (restore) {
           restoreSimpleScroll(body, restore);
         }
-        loadLarkStatus("#lark-who", "settings", false);
       }
     } catch (err) {
       if (err?.aborted) return;
@@ -10576,6 +12557,10 @@
     const hasCLIProvider = live.some((x) => x.extra?.provider_type === "cli");
     const notify = r?.notify || {};
     const hasWebhook = !!String(notify.notify_webhook || "").trim();
+    // Mirror the backend notification branch (super.go sendNotifications):
+    // once the Feishu bot long connection is ready it owns outbound pushes and
+    // the legacy lark-cli switch is only the disconnect fallback.
+    const feishuManaged = live.some((x) => x.kind === "feishu" && intEffectiveState(x) === "connected");
     const peerInfo = peerCardSummary(pr);
     const peerList = Array.isArray(pr?.peers) ? pr.peers : [];
     const okCount = live.filter((x) => intEffectiveState(x) === "connected").length + (hasWebhook ? 1 : 0) + (peerInfo.state === "connected" ? 1 : 0);
@@ -10725,6 +12710,7 @@
               <div class="tl">
                 <b>${esc(tx("int.advLarkTitle", "保留本机 lark-cli 单向提醒作为兜底"))}</b>
                 <small>${esc(tx("int.advLarkHint", "仅在未启用上方「飞书机器人」长连接时生效，启用长连接后会自动接管双向卡片推送。"))}<span id="int-adv-lark-who"></span></small>
+                ${feishuManaged ? `<small class="adv-lark-managed"><span class="adv-lark-managed-dot" aria-hidden="true"></span>${esc(tx("int.advLarkManagedNote", "已由飞书机器人推送，此处仅作断连兜底"))}</small>` : ""}
               </div>
               <button type="button" class="switch" role="switch" aria-checked="${notify.notify_lark ? "true" : "false"}" aria-label="${esc(tx("int.advLarkAria", "保留本机 lark-cli 兜底"))}" data-int-adv-lark></button>
             </div>
@@ -10789,6 +12775,89 @@
   let peerPopOpenMeta = { pop: null, trigger: null, fromPointer: false };
   const isPeerPopOpen = (pop) => !!(pop && (pop.matches?.(":popover-open") || pop.classList?.contains(":popover-open")));
   const anyPeerPopOpen = () => isPeerPopOpen($("#peer-mode-popover")) || isPeerPopOpen($("#peer-action-popover"));
+
+  // ─── Popover close-position freeze ────────────────────────────────────────
+  // Exit animations keep a popover painted for ~120-160ms after
+  // hidePopover(). Its position must stay frozen at the open spot for that
+  // whole window: tearing down the CSS-anchor name on the trigger (peer menus)
+  // or clearing inline fixed coordinates (worker "more" menu fallback) at
+  // close start makes anchor/inset resolution collapse to the static origin,
+  // so the fading menu flashes to the page corner (reported as the mode
+  // dropdown "flying to (0,0)" over the sidebar). The helper captures the last
+  // on-screen rect and pins explicit fixed insets until the fade ends, then
+  // restores the previous inline positioning state.
+  function releasePopoverClosePin(pop) {
+    const pin = pop?._closePin;
+    if (!pin) return;
+    pop._closePin = null;
+    clearTimeout(pin.timer);
+    try { pop.removeEventListener("transitionend", pin.onEnd); } catch {}
+    const s = pop.style;
+    for (const [key, value] of Object.entries(pin.prev)) {
+      try {
+        if (value === "") s.removeProperty(key);
+        else s.setProperty(key, value);
+      } catch {}
+    }
+  }
+  function pinPopoverForClose(pop) {
+    if (!pop?.style || pop._closePin) return;
+    let rect = null;
+    try { rect = pop.getBoundingClientRect(); } catch {}
+    if (!rect || (!rect.width && !rect.height)) return;
+    const s = pop.style;
+    const prev = {
+      position: s.getPropertyValue("position"),
+      left: s.getPropertyValue("left"),
+      top: s.getPropertyValue("top"),
+      right: s.getPropertyValue("right"),
+      bottom: s.getPropertyValue("bottom"),
+      margin: s.getPropertyValue("margin"),
+      width: s.getPropertyValue("width"),
+      "min-width": s.getPropertyValue("min-width"),
+      "max-width": s.getPropertyValue("max-width"),
+      "position-area": s.getPropertyValue("position-area"),
+      "position-anchor": s.getPropertyValue("position-anchor"),
+    };
+    s.setProperty("position", "fixed");
+    s.setProperty("left", `${Math.round(rect.left)}px`);
+    s.setProperty("top", `${Math.round(rect.top)}px`);
+    s.setProperty("right", "auto");
+    s.setProperty("bottom", "auto");
+    s.setProperty("margin", "0");
+    if (rect.width) {
+      s.setProperty("width", `${Math.round(rect.width)}px`);
+      s.setProperty("min-width", `${Math.round(rect.width)}px`);
+    }
+    // Neutralize CSS anchor positioning for the freeze. While position-area
+    // stays active, Chrome composes the anchor-derived alignment with the
+    // explicit top/left insets (the pinned box lands offset by the anchor
+    // position), so the captured rect would not be reproduced. `none`/`auto`
+    // are the valid initial keywords (position-area's initial is `none`).
+    // The top-layer popover's fixed containing block is the viewport even
+    // when DOM ancestors carry contain/transform, so viewport coords map 1:1.
+    s.setProperty("position-area", "none");
+    s.setProperty("position-anchor", "auto");
+    // Match the safety window to the actual (possibly slowed/tested) fade.
+    let maxDur = 160;
+    try {
+      for (const part of getComputedStyle(pop).transitionDuration.split(",")) {
+        const ms = parseFloat(part) * (part.includes("ms") ? 1 : 1000);
+        if (Number.isFinite(ms)) maxDur = Math.max(maxDur, ms);
+      }
+    } catch {}
+    const pin = { prev, timer: 0, onEnd: null };
+    pin.onEnd = (ev) => {
+      if (ev.target !== pop) return;
+      if (ev.propertyName === "opacity" || ev.propertyName === "display" || ev.propertyName === "overlay") {
+        releasePopoverClosePin(pop);
+      }
+    };
+    pop.addEventListener("transitionend", pin.onEnd);
+    pin.timer = setTimeout(() => releasePopoverClosePin(pop), Math.min(2600, maxDur + 180));
+    pop._closePin = pin;
+  }
+
   function clearPeerPopAnchor() {
     if (peerPopAnchorEl) {
       try { peerPopAnchorEl.style.removeProperty("anchor-name"); } catch {}
@@ -10800,12 +12869,42 @@
     for (const id of ["#peer-mode-popover", "#peer-action-popover"]) {
       const pop = $(id);
       if (isPeerPopOpen(pop)) {
+        // Pin while the menu is still fully anchored/painted; the modal-close
+        // path tears the anchor down right after hidePopover().
+        pinPopoverForClose(pop);
         try { pop.hidePopover(); } catch {}
       }
     }
     clearPeerPopAnchor();
     peerPopOpenMeta = { pop: null, trigger: null, fromPointer: false };
   }
+  // Close-pin chokepoint for every anchored, fade-out popover in the app
+  // (the two peer menus and the worker-drawer "more" menu). Wrapping the
+  // native hidePopover() makes pinPopoverForClose() run SYNCHRONOUSLY before
+  // the close state changes, for every call site — including menu-item
+  // handlers that call hidePopover() and then synchronously re-render their
+  // row/card (rename/addr/revoke, mode picks with optimistic patches). Those
+  // re-renders destroy the CSS-anchor trigger in the same task; the popover
+  // `toggle` event (whose closed handler also pins) is dispatched async, so a
+  // pin taken there could capture the snapped (0,0) origin and the exit fade
+  // would ghost over the sidebar. The pin helper is idempotent via _closePin,
+  // so the toggle handler's own pin and the explicit pins stay no-ops. The
+  // native popovertarget default-action close (wd-more button) does not call
+  // this wrapper and is covered by the early pin in its click listener;
+  // native light-dismiss is covered by the toggle-handler pin because no
+  // anchor-destroying re-render runs in that path.
+  function guardPopoverClosePin(pop) {
+    if (!pop || pop.__closePinGuarded || typeof pop.hidePopover !== "function") return;
+    pop.__closePinGuarded = true;
+    const nativeHidePopover = pop.hidePopover;
+    pop.hidePopover = function guardedHidePopover(...args) {
+      try { pinPopoverForClose(pop); } catch {}
+      return nativeHidePopover.apply(pop, args);
+    };
+  }
+  guardPopoverClosePin($("#peer-mode-popover"));
+  guardPopoverClosePin($("#peer-action-popover"));
+  guardPopoverClosePin($("#wd-more-menu"));
   function stopPeerModalResources() {
     stopPeerCameraScan();
     hidePeerPopovers();
@@ -12539,7 +14638,9 @@
     // default_mode is part of the card's persisted settings: CLI / another
     // device may change it while this modal is open, so the signature must
     // cover it or refreshPeerModalData() would never re-sync genMode.
-    return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.enabled !== false, pr.default_mode || "", pr.peers || [], pr.blocklist || []]);
+    // hub_bio and per-peer note are the v0.3.25 one-line bio/note fields;
+    // they must likewise trigger a list/card re-patch when changed elsewhere.
+    return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.hub_bio || "", pr.enabled !== false, pr.default_mode || "", pr.peers || [], pr.blocklist || []]);
   }
 
   function preloadPeerQRImage(url) {
@@ -12584,6 +14685,14 @@
         d.hubNameInput = pr.hub_name || "";
         const nameInput = $("#peer-hub-name");
         if (nameInput && nameInput.value !== d.hubNameInput) nameInput.value = d.hubNameInput;
+      }
+      // Mirror the persisted card bio (CLI `peer config --bio` / another
+      // device) without clobbering an open bio editor. The display text is
+      // also re-synced inside patchPeerQRCard() below on signature changes.
+      if (!d.editingHubBio) {
+        d.hubBioInput = pr.hub_bio || "";
+        const bioInput = $("#peer-bio-input");
+        if (bioInput && bioInput.value !== d.hubBioInput) bioInput.value = d.hubBioInput;
       }
       if (nextSig !== prevSig) {
         patchPeerHeaderAndList();
@@ -12685,6 +14794,11 @@
       hubNameInput: data?.hub_name || "",
       editingHubName: false,
       savingHubName: false,
+      // v0.3.25 one-line card bio (POST /api/super/peers/settings {bio}).
+      hubBioInput: data?.hub_bio || "",
+      editingHubBio: false,
+      savingHubBio: false,
+      bioBlurTimer: 0,
       invite: null,
       invitesByMode: {},
       inviteSeq: 0,
@@ -12706,6 +14820,28 @@
       busyPeerId: "",
       activeModeTarget: null, // { kind: "default" | "add" | "approve" | "peer", peerId?, triggerEl }
       activeActionPeerId: "",
+      // Inline note rename for an already-added pal: the name cell itself is
+      // the trigger; draft/busy state drives the per-row editor re-render.
+      renamingPeerId: "",
+      renameDraft: "",
+      renameBusyId: "",
+      renameBlurTimer: 0,
+      // v0.3.25 per-peer one-line note on added rows: the faint subtext under
+      // the name is itself the inline-edit trigger; saves PATCH {note}.
+      noteEditingId: "",
+      noteDraft: "",
+      noteBusyId: "",
+      noteBlurTimer: 0,
+      // v0.3.25 pending-approval card: the requester name and the handshake-
+      // seeded note are edited inline and STAGED here; runPeerApprove submits
+      // both with the approve call (note always sent, "" = explicit clear).
+      pendingDraft: {}, // peerId -> { name, note }
+      pendingNameEditingId: "",
+      pendingNameDraft: "",
+      pendingNameBlurTimer: 0,
+      pendingNoteEditingId: "",
+      pendingNoteDraft: "",
+      pendingNoteBlurTimer: 0,
     };
     renderPeerModal();
     if (!intModal.open) intModal.showModal();
@@ -12934,6 +15070,9 @@
 
   function openPeerPopover(pop, triggerEl, { fromPointer = false } = {}) {
     if (!pop || !triggerEl) return;
+    // A rapid reopen may race the previous close-fade pin; hand positioning
+    // back to the normal anchor/fallback path.
+    releasePopoverClosePin(pop);
     // Close any other open peer popover first.
     for (const id of ["#peer-mode-popover", "#peer-action-popover"]) {
       const other = $(id);
@@ -12985,6 +15124,9 @@
       if (!pop) continue;
       pop.addEventListener("toggle", (ev) => {
         if (ev.newState !== "closed") return;
+        // Freeze the closing menu at its open spot BEFORE the anchor name is
+        // torn down below; otherwise the exit fade plays out at (0,0).
+        pinPopoverForClose(pop);
         const meta = peerPopOpenMeta;
         if (meta.pop !== pop) return;
         const trig = meta.trigger;
@@ -13157,6 +15299,10 @@
     const roleMenu = supportsFocusGroup() ? "" : ' role="menu"';
     const roleItem = supportsFocusGroup() ? "" : ' role="menuitem"';
     pop.innerHTML = `<div class="pm-pop-list" focusgroup="menu nomemory"${roleMenu}>
+      <button type="button" class="pm-pop-act"${roleItem} data-pm-act="rename">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        <span>${esc(tx("peer.renameMenu", "修改备注名"))}</span>
+      </button>
       ${!isRevoked ? `<button type="button" class="pm-pop-act"${roleItem} data-pm-act="ping" ${pingBusy ? "disabled" : ""}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14 0M8.5 16.05a6 6 0 0 1 7 0"/><circle cx="12" cy="19.5" r=".8" fill="currentColor" stroke="none"/></svg>
         <span>${esc(pingBusy ? tx("peer.pingBusy", "探测中…") : tx("peer.pingBtn", "测试连通"))}</span>
@@ -13199,6 +15345,8 @@
               patchPeerHeaderAndList();
             }
           }
+        } else if (act === "rename") {
+          startPeerRename(p.id);
         } else if (act === "addr") {
           d.showAddrIds[p.id] = !d.showAddrIds[p.id];
           patchPeerHeaderAndList();
@@ -13298,6 +15446,24 @@
     if (!d.editingHubName) {
       const inp = $("#peer-hub-name");
       if (inp && inp.value !== displayName) inp.value = displayName;
+    }
+
+    // The card bio's source of truth is the peers payload (GET
+    // /api/super/peers, the same persisted kv the settings POST writes).
+    // The invite echo carries the same bio for the handshake but can be one
+    // refetch stale right after a save (ensurePeerInvite patches the card
+    // before the new invite lands). Prefer data and use nullish checks so an
+    // explicit "" (bio cleared) is respected instead of falling through to the
+    // stale invite's non-empty bio and reverting the just-saved display.
+    const displayBio = String(
+      data.hub_bio != null ? data.hub_bio
+        : (inv?.hub_bio != null ? inv.hub_bio : (d.hubBioInput || ""))
+    );
+    syncPeerBioDisplay(d.editingHubBio ? (d.hubBioInput || displayBio) : displayBio);
+    if (!d.editingHubBio) {
+      d.hubBioInput = displayBio;
+      const bioInp = $("#peer-bio-input");
+      if (bioInp && bioInp.value !== displayBio) bioInp.value = displayBio;
     }
 
     const errEl = $("#peer-card-err");
@@ -13438,6 +15604,96 @@
     }
   }
 
+  // Pencil glyph for the inline rename trigger (also reused by the action
+  // popover item).
+  const PEER_RENAME_PENCIL_SVG = `<svg class="pm-rename-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+  // Same quiet pencil glyph for the one-line note / bio cells; the CSS hides
+  // it until hover / focus / coarse pointers so faint subtext stays clean.
+  const PEER_NOTE_PENCIL_SVG = `<svg class="pm-note-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+  const PEER_BIO_PENCIL_SVG = `<svg class="pm-bio-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+
+  // Name cell for a known pal: the name itself is a quiet inline-rename
+  // trigger by default (pencil appears on hover / focus / coarse pointers),
+  // and swaps to an inline input while renaming. Pending incoming cards keep
+  // the static requester name — naming happens through the Approve flow.
+  function peerNameCellHTML(p, d) {
+    const pid = esc(p.id);
+    if (d.renamingPeerId === p.id) {
+      const draft = d.renameDraft != null ? d.renameDraft : (p.name || "");
+      return `<form class="pm-rename-form" data-peer-rename-form="${pid}">
+        <input type="text" class="pm-rename-input" data-peer-rename-input="${pid}" maxlength="40" autocomplete="off" spellcheck="false" aria-label="${esc(tx("peer.renameInputAria", "狗友备注名"))}" value="${esc(draft)}">
+      </form>`;
+    }
+    return `<button type="button" class="pm-peer-name pm-rename-trigger" data-peer-rename="${pid}" title="${esc(tx("peer.renameNameTitle", "点击修改备注名"))}" aria-label="${esc(tx("peer.renameAria", "修改狗友备注名 {name}", { name: p.name }))}">
+      <span class="pm-rename-text">${esc(p.name)}</span>${PEER_RENAME_PENCIL_SVG}
+    </button>`;
+  }
+
+  // Faint one-line note subtext for an already-added pal row. When a note
+  // exists it is shown as a single ellipsized line; when empty the quiet
+  //「添加一句备注…」affordance is the trigger. Both swap to the same
+  // borderless inline editor as the name cell; saves PATCH {note} and an
+  // empty value clears the note.
+  function peerNoteCellHTML(p, d) {
+    const pid = esc(p.id);
+    if (d.noteEditingId === p.id) {
+      const draft = d.noteDraft != null ? d.noteDraft : (p.note || "");
+      return `<form class="pm-note-form" data-peer-note-form="${pid}">
+        <input type="text" class="pm-note-input" data-peer-note-input="${pid}" maxlength="120" autocomplete="off" spellcheck="false" aria-label="${esc(tx("peer.noteInputAria", "狗友一句话备注"))}" value="${esc(draft)}">
+      </form>`;
+    }
+    const note = String(p.note || "").trim();
+    return `<button type="button" class="pm-peer-note${note ? "" : " is-empty"}" data-peer-note="${pid}" title="${esc(tx("peer.noteEditTitle", "点击修改备注"))}" aria-label="${esc(tx("peer.noteAria", "修改狗友备注 {name}", { name: p.name }))}">
+      <span class="pm-note-text">${note ? esc(note) : esc(tx("peer.noteAdd", "添加一句备注…"))}</span>${PEER_NOTE_PENCIL_SVG}
+    </button>`;
+  }
+
+  // Staged edits for a pending incoming card. The stage is seeded lazily from
+  // the server row (name = requester card name, note = handshake-seeded bio)
+  // and survives list refreshes; runPeerApprove() submits both fields.
+  function pendingStage(p) {
+    const d = intModalDraft;
+    if (!d.pendingDraft[p.id]) d.pendingDraft[p.id] = { name: p.name || "", note: p.note || "" };
+    return d.pendingDraft[p.id];
+  }
+
+  function pendingNameCellHTML(p, d) {
+    const pid = esc(p.id);
+    if (d.pendingNameEditingId === p.id) {
+      const draft = d.pendingNameDraft != null ? d.pendingNameDraft : pendingStage(p).name;
+      return `<form class="pm-rename-form" data-peer-pending-name-form="${pid}">
+        <input type="text" class="pm-rename-input" data-peer-pending-name-input="${pid}" maxlength="40" autocomplete="off" spellcheck="false" aria-label="${esc(tx("peer.pendingNameInputAria", "申请人昵称"))}" value="${esc(draft)}">
+      </form>`;
+    }
+    const stage = d.pendingDraft[p.id] || { name: p.name || "" };
+    return `<button type="button" class="pm-peer-name pm-rename-trigger" data-peer-pending-rename="${pid}" title="${esc(tx("peer.pendingRenameTitle", "点击修改申请昵称"))}" aria-label="${esc(tx("peer.pendingRenameAria", "修改申请人昵称 {name}", { name: p.name }))}">
+      <span class="pm-rename-text">${esc(stage.name || p.name)}</span>${PEER_RENAME_PENCIL_SVG}
+    </button>`;
+  }
+
+  function pendingNoteCellHTML(p, d) {
+    const pid = esc(p.id);
+    if (d.pendingNoteEditingId === p.id) {
+      const draft = d.pendingNoteDraft != null ? d.pendingNoteDraft : pendingStage(p).note;
+      return `<form class="pm-note-form" data-peer-pending-note-form="${pid}">
+        <input type="text" class="pm-note-input" data-peer-pending-note-input="${pid}" maxlength="120" autocomplete="off" spellcheck="false" aria-label="${esc(tx("peer.noteInputAria", "狗友一句话备注"))}" value="${esc(draft)}">
+      </form>`;
+    }
+    const stage = d.pendingDraft[p.id] || { note: p.note || "" };
+    const note = String(stage.note || "").trim();
+    return `<button type="button" class="pm-peer-note${note ? "" : " is-empty"}" data-peer-pending-note="${pid}" title="${esc(tx("peer.noteEditTitle", "点击修改备注"))}" aria-label="${esc(tx("peer.noteAria", "修改狗友备注 {name}", { name: p.name }))}">
+      <span class="pm-note-text">${note ? esc(note) : esc(tx("peer.noteAdd", "添加一句备注…"))}</span>${PEER_NOTE_PENCIL_SVG}
+    </button>`;
+  }
+
+  function focusPeerEditorInput(sel) {
+    const inp = $("#peer-list-slot")?.querySelector?.(sel);
+    if (inp) {
+      inp.focus?.();
+      if (typeof inp.select === "function") inp.select();
+    }
+  }
+
   function patchPeerHeaderAndList() {
     const d = intModalDraft;
     if (!d || intModalKind !== "peers" || !intModal) return;
@@ -13506,7 +15762,8 @@
               <div class="pm-peer-ident">
                 <span class="pm-sdot attn" aria-hidden="true"></span>
                 <div class="pm-peer-name-col">
-                  <div class="pm-peer-name">${esc(p.name)}</div>
+                  ${pendingNameCellHTML(p, d)}
+                  ${pendingNoteCellHTML(p, d)}
                   <div class="pm-peer-meta"><span>${esc(metaNote)}</span></div>
                 </div>
               </div>
@@ -13533,7 +15790,8 @@
             <div class="pm-peer-ident">
               <span class="pm-sdot wait" aria-hidden="true"></span>
               <div class="pm-peer-name-col">
-                <div class="pm-peer-name">${esc(p.name)}</div>
+                ${peerNameCellHTML(p, d)}
+                ${peerNoteCellHTML(p, d)}
                 <div class="pm-peer-meta"><span>${esc(tx("peer.outWaiting", "已发申请，等待对方通过"))}</span></div>
               </div>
             </div>
@@ -13567,7 +15825,8 @@
           <div class="pm-peer-ident">
             <span class="pm-sdot ${dotCls}" aria-hidden="true"></span>
             <div class="pm-peer-name-col">
-              <div class="pm-peer-name">${esc(p.name)}</div>
+              ${peerNameCellHTML(p, d)}
+              ${peerNoteCellHTML(p, d)}
               <div class="pm-peer-meta tnum">
                 <span>${esc(statusText)}</span>
                 ${ping?.msg ? `<span class="${ping.busy ? "" : ping.ok ? "pm-ping-ok" : "pm-ping-err"}" role="status">· ${esc(ping.msg)}</span>` : ""}
@@ -13615,6 +15874,438 @@
     bindPeerListEvents(slot);
   }
 
+  // ── Inline note rename for added pals (name cell trigger + ⋯ menu) ──
+  async function startPeerRename(pid) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !intModal?.open) return;
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    if (!p) return;
+    // Switching from the note cell: finalize its pending PATCH first so its
+    // 80ms blur commit cannot fire across the re-render and cascade-close the
+    // rename editor being opened. If the save failed and kept the note editor
+    // mounted, stay put for retry / Esc.
+    if (d.noteEditingId === pid) {
+      await commitPeerNote(pid, true);
+      if (d.noteEditingId === pid) return;
+    }
+    const cur = (d.data?.peers || []).find((x) => x.id === pid) || p;
+    clearTimeout(d.renameBlurTimer);
+    d.renameBlurTimer = 0;
+    d.renamingPeerId = pid;
+    d.renameDraft = cur.name || "";
+    d.renameBusyId = "";
+    patchPeerHeaderAndList();
+    // The editor is parsed synchronously by innerHTML above; focus/select so
+    // typing replaces the old note immediately.
+    const inp = $("#peer-list-slot")?.querySelector?.(`[data-peer-rename-input="${pid}"]`);
+    if (inp) {
+      inp.focus?.();
+      if (typeof inp.select === "function") inp.select();
+    }
+  }
+
+  async function commitPeerRename(pid, save) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
+    if (d.renamingPeerId !== pid || d.renameBusyId === pid) return;
+    clearTimeout(d.renameBlurTimer);
+    d.renameBlurTimer = 0;
+    const slot = $("#peer-list-slot");
+    const inp = slot?.querySelector?.(`[data-peer-rename-input="${pid}"]`);
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    const curName = String(p?.name || "").trim();
+    const next = String(inp?.value != null ? inp.value : (d.renameDraft || "")).trim();
+
+    // Esc, blur-cancel intent, empty or unchanged: leave edit mode without a
+    // request. Empty explicit save gets a gentle bilingual toast.
+    if (!save || !next || next === curName) {
+      const emptySave = save && !next;
+      d.renamingPeerId = "";
+      d.renameDraft = "";
+      patchPeerHeaderAndList();
+      if (emptySave) toast(tx("peer.renameEmptyToast", "备注名不能为空"), "attn");
+      const trig = $("#peer-list-slot")?.querySelector?.(`[data-peer-rename="${pid}"]`);
+      trig?.focus?.();
+      return;
+    }
+
+    d.renameBusyId = pid;
+    d.renameDraft = next;
+    if (inp) inp.disabled = true;
+    try {
+      const res = await api(`/api/super/peers/${encodeURIComponent(pid)}`, {
+        method: "PATCH",
+        body: { name: next },
+      });
+      const pr = await api("/api/super/peers");
+      peersPayload = pr;
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
+      d.data = pr;
+      d._dataSig = peerDataSig(pr);
+      // A newer rename session may have taken over the row while the request
+      // was in flight; only clear our own editor state in that case.
+      if (d.renamingPeerId === pid) {
+        d.renamingPeerId = "";
+        d.renameDraft = "";
+      }
+      d.renameBusyId = "";
+      patchPeerHeaderAndList();
+      toast(tx("peer.renamedToast", "已更新「{name}」的备注名", { name: res?.peer?.name || next }));
+      if (view === "auto" && autoTab === "integrations") loadAuto();
+    } catch (err) {
+      if (intModalDraft !== d) return;
+      d.renameBusyId = "";
+      if (d.renamingPeerId === pid) {
+        // Keep the editor mounted with the attempted value for retry / Esc.
+        d.renameDraft = next;
+        patchPeerHeaderAndList();
+        const again = $("#peer-list-slot")?.querySelector?.(`[data-peer-rename-input="${pid}"]`);
+        if (again) {
+          again.focus?.();
+          if (typeof again.select === "function") again.select();
+        }
+      } else {
+        patchPeerHeaderAndList();
+      }
+      toast(err.message, "attn");
+    }
+  }
+
+  // ── Inline one-line note for added pals (faint subtext cell) ──
+  async function startPeerNote(pid) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !intModal?.open) return;
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    if (!p) return;
+    // Switching from the name cell: finalize the pending rename PATCH first
+    // (the click just blurred the rename input and armed its 80ms commit) so
+    // the delayed commit cannot re-render over the note editor being opened.
+    // If the rename save failed and kept the name editor mounted, stay put.
+    if (d.renamingPeerId === pid) {
+      await commitPeerRename(pid, true);
+      if (d.renamingPeerId === pid) return;
+    }
+    const cur = (d.data?.peers || []).find((x) => x.id === pid) || p;
+    clearTimeout(d.noteBlurTimer);
+    d.noteBlurTimer = 0;
+    d.noteEditingId = pid;
+    d.noteDraft = cur.note || "";
+    d.noteBusyId = "";
+    patchPeerHeaderAndList();
+    focusPeerEditorInput(`[data-peer-note-input="${pid}"]`);
+  }
+
+  async function commitPeerNote(pid, save) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
+    if (d.noteEditingId !== pid || d.noteBusyId === pid) return;
+    clearTimeout(d.noteBlurTimer);
+    d.noteBlurTimer = 0;
+    const slot = $("#peer-list-slot");
+    const inp = slot?.querySelector?.(`[data-peer-note-input="${pid}"]`);
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    const curNote = String(p?.note || "").trim();
+    const next = String(inp?.value != null ? inp.value : (d.noteDraft || "")).trim();
+
+    // Esc or unchanged: leave edit mode without a request. Unlike the name
+    // cell, an empty value is a legitimate save (clear the note).
+    if (!save || next === curNote) {
+      d.noteEditingId = "";
+      d.noteDraft = "";
+      patchPeerHeaderAndList();
+      const trig = slot?.querySelector?.(`[data-peer-note="${pid}"]`);
+      trig?.focus?.();
+      return;
+    }
+
+    d.noteBusyId = pid;
+    d.noteDraft = next;
+    if (inp) inp.disabled = true;
+    try {
+      const res = await api(`/api/super/peers/${encodeURIComponent(pid)}`, {
+        method: "PATCH",
+        body: { note: next },
+      });
+      const pr = await api("/api/super/peers");
+      peersPayload = pr;
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
+      d.data = pr;
+      d._dataSig = peerDataSig(pr);
+      if (d.noteEditingId === pid) {
+        d.noteEditingId = "";
+        d.noteDraft = "";
+      }
+      d.noteBusyId = "";
+      patchPeerHeaderAndList();
+      const name = res?.peer?.name || p?.name || "";
+      toast(next
+        ? tx("peer.noteSavedToast", "已更新「{name}」的备注", { name })
+        : tx("peer.noteClearedToast", "已清除「{name}」的备注", { name }));
+      if (view === "auto" && autoTab === "integrations") loadAuto();
+    } catch (err) {
+      if (intModalDraft !== d) return;
+      d.noteBusyId = "";
+      if (d.noteEditingId === pid) {
+        // Keep the editor mounted with the attempted value for retry / Esc.
+        d.noteDraft = next;
+        patchPeerHeaderAndList();
+        const again = $("#peer-list-slot")?.querySelector?.(`[data-peer-note-input="${pid}"]`);
+        if (again) {
+          again.focus?.();
+          if (typeof again.select === "function") again.select();
+        }
+      } else {
+        patchPeerHeaderAndList();
+      }
+      toast(err.message, "attn");
+    }
+  }
+
+  // ── Pending approval card: staged name + note, submitted on Approve ──
+  // Fold any still-mounted pending name/note inputs into the staged draft and
+  // disarm their 80ms blur commits. Switching between the two cells must call
+  // this BEFORE the full-slot re-render: the click on the other cell blurs the
+  // open input and arms its delayed commit, while the re-render remounts the
+  // cell from its edit-start seed; the stale delayed commit would otherwise
+  // revert the typed value and its re-render would cascade-close the newly
+  // opened editor (real-browser acceptance regression on the fast click path).
+  function flushPendingStageInputs(pid) {
+    const d = intModalDraft;
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    const stage = d.pendingDraft[pid] || { name: p?.name || "", note: p?.note || "" };
+    const slot = $("#peer-list-slot");
+    const nameInp = slot?.querySelector?.(`[data-peer-pending-name-input="${pid}"]`);
+    const noteInp = slot?.querySelector?.(`[data-peer-pending-note-input="${pid}"]`);
+    if (nameInp) {
+      const nv = String(nameInp.value ?? "").trim();
+      // Names are required: a blank mounted value keeps the seeded/staged name.
+      if (nv) stage.name = nv;
+    }
+    if (noteInp) stage.note = String(noteInp.value ?? "").trim();
+    d.pendingDraft[pid] = stage;
+    clearTimeout(d.pendingNameBlurTimer);
+    d.pendingNameBlurTimer = 0;
+    clearTimeout(d.pendingNoteBlurTimer);
+    d.pendingNoteBlurTimer = 0;
+    return stage;
+  }
+
+  function startPendingNameEdit(pid) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !intModal?.open) return;
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    if (!p || p.status !== "pending_incoming") return;
+    // Switching from the note cell: flush its mounted value and close that
+    // cell so the re-render shows the staged note trigger instead of a
+    // remounted note editor seeded from its old draft with a pending timer.
+    if (d.pendingNoteEditingId === pid) {
+      flushPendingStageInputs(pid);
+      d.pendingNoteEditingId = "";
+      d.pendingNoteDraft = "";
+    }
+    const stage = pendingStage(p);
+    clearTimeout(d.pendingNameBlurTimer);
+    d.pendingNameBlurTimer = 0;
+    d.pendingNameEditingId = pid;
+    d.pendingNameDraft = stage.name;
+    patchPeerHeaderAndList();
+    focusPeerEditorInput(`[data-peer-pending-name-input="${pid}"]`);
+  }
+
+  function commitPendingNameEdit(pid, save) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
+    if (d.pendingNameEditingId !== pid) return;
+    clearTimeout(d.pendingNameBlurTimer);
+    d.pendingNameBlurTimer = 0;
+    const slot = $("#peer-list-slot");
+    const inp = slot?.querySelector?.(`[data-peer-pending-name-input="${pid}"]`);
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    const stage = p ? pendingStage(p) : (d.pendingDraft[pid] ||= { name: "", note: "" });
+    const next = String(inp?.value != null ? inp.value : (d.pendingNameDraft || "")).trim();
+    d.pendingNameEditingId = "";
+    d.pendingNameDraft = "";
+    if (save && next) {
+      stage.name = next;
+    } else if (save && !next) {
+      // Names are required: keep the seeded/staged name and nudge the user.
+      toast(tx("peer.renameEmptyToast", "备注名不能为空"), "attn");
+    }
+    patchPeerHeaderAndList();
+    const trig = slot?.querySelector?.(`[data-peer-pending-rename="${pid}"]`);
+    trig?.focus?.();
+  }
+
+  function startPendingNoteEdit(pid) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !intModal?.open) return;
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    if (!p || p.status !== "pending_incoming") return;
+    // Switching from the name cell: flush the mounted name into the stage and
+    // close the name cell before re-rendering (see flushPendingStageInputs).
+    if (d.pendingNameEditingId === pid) {
+      flushPendingStageInputs(pid);
+      d.pendingNameEditingId = "";
+      d.pendingNameDraft = "";
+    }
+    const stage = pendingStage(p);
+    clearTimeout(d.pendingNoteBlurTimer);
+    d.pendingNoteBlurTimer = 0;
+    d.pendingNoteEditingId = pid;
+    d.pendingNoteDraft = stage.note;
+    patchPeerHeaderAndList();
+    focusPeerEditorInput(`[data-peer-pending-note-input="${pid}"]`);
+  }
+
+  function commitPendingNoteEdit(pid, save) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
+    if (d.pendingNoteEditingId !== pid) return;
+    clearTimeout(d.pendingNoteBlurTimer);
+    d.pendingNoteBlurTimer = 0;
+    const slot = $("#peer-list-slot");
+    const inp = slot?.querySelector?.(`[data-peer-pending-note-input="${pid}"]`);
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    const stage = p ? pendingStage(p) : (d.pendingDraft[pid] ||= { name: "", note: "" });
+    const next = String(inp?.value != null ? inp.value : (d.pendingNoteDraft || "")).trim();
+    d.pendingNoteEditingId = "";
+    d.pendingNoteDraft = "";
+    // Enter/blur stages the value (empty = staged clear); Esc leaves the
+    // previous stage untouched.
+    if (save) stage.note = next;
+    patchPeerHeaderAndList();
+    const trig = slot?.querySelector?.(`[data-peer-pending-note="${pid}"]`);
+    trig?.focus?.();
+  }
+
+  // Read any still-mounted pending editors synchronously (the 80ms blur
+  // commit may not have fired when the Approve click lands), fold their
+  // values into the stage, and disarm the blur timers.
+  function collectPendingStage(pid) {
+    const d = intModalDraft;
+    const stage = flushPendingStageInputs(pid);
+    d.pendingNameEditingId = "";
+    d.pendingNameDraft = "";
+    d.pendingNoteEditingId = "";
+    d.pendingNoteDraft = "";
+    return stage;
+  }
+
+  // Approve a pending card, submitting the staged inline name/note together
+  // with the chosen reception mode. The note key is always present: the
+  // backend treats a JSON "" as an explicit clear of the handshake-seeded bio.
+  async function runPeerApprove(pid) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
+    const p = (d.data?.peers || []).find((x) => x.id === pid);
+    if (!p || p.status !== "pending_incoming") return;
+    const stage = collectPendingStage(pid);
+    const mode = d.approveModes[pid] || "";
+    d.busyPeerId = pid;
+    patchPeerHeaderAndList();
+    try {
+      const body = { name: stage.name || p.name || "", note: stage.note || "" };
+      if (mode) body.mode = mode;
+      const res = await api(`/api/super/peers/${encodeURIComponent(pid)}/approve`, {
+        method: "POST",
+        body,
+      });
+      const pr = await api("/api/super/peers");
+      peersPayload = pr;
+      if (intModalDraft !== d) return;
+      d.data = pr;
+      d._dataSig = peerDataSig(pr);
+      delete d.approveModes[pid];
+      delete d.pendingDraft[pid];
+      d.pendingNameEditingId = "";
+      d.pendingNameDraft = "";
+      d.pendingNoteEditingId = "";
+      d.pendingNoteDraft = "";
+      d.busyPeerId = "";
+      patchPeerHeaderAndList();
+      toast(tx("peer.approvedToast", "已通过「{name}」的狗友申请", { name: res.peer?.name || stage.name || tx("peer.short", "狗友") }));
+      if (view === "auto" && autoTab === "integrations") loadAuto();
+    } catch (err) {
+      if (intModalDraft === d) { d.busyPeerId = ""; patchPeerHeaderAndList(); }
+      toast(err.message, "attn");
+    }
+  }
+
+  // ── One-line bio on the local Collie card (settings {bio}) ──
+  function syncPeerBioDisplay(bio) {
+    const textEl = $("#peer-bio-text");
+    if (!textEl) return;
+    const value = String(bio || "").trim();
+    textEl.textContent = value || tx("peer.bioPlaceholder", "一句话简介（可选，告诉狗友你擅长什么）");
+    textEl.classList.toggle("is-empty", !value);
+  }
+
+  function startPeerBioEdit() {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !intModal?.open) return;
+    clearTimeout(d.bioBlurTimer);
+    d.bioBlurTimer = 0;
+    d.editingHubBio = true;
+    const dispBtn = $("#peer-bio-display-btn");
+    const form = $("#peer-bio-editor-form");
+    const inp = $("#peer-bio-input");
+    if (dispBtn) dispBtn.hidden = true;
+    if (form) form.hidden = false;
+    if (inp) {
+      inp.value = d.data?.hub_bio || d.hubBioInput || "";
+      inp.focus?.();
+      if (typeof inp.select === "function") inp.select();
+    }
+  }
+
+  async function commitPeerBio(save) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
+    if (!d.editingHubBio || d.savingHubBio) return;
+    clearTimeout(d.bioBlurTimer);
+    d.bioBlurTimer = 0;
+    const form = $("#peer-bio-editor-form");
+    const dispBtn = $("#peer-bio-display-btn");
+    const inp = $("#peer-bio-input");
+    if (form) form.hidden = true;
+    if (dispBtn) dispBtn.hidden = false;
+    d.editingHubBio = false;
+    const curBio = String(d.data?.hub_bio || d.hubBioInput || "").trim();
+    const next = String(inp?.value != null ? inp.value : (d.hubBioInput || "")).trim();
+    if (!save || next === curBio) {
+      if (inp) inp.value = curBio;
+      syncPeerBioDisplay(curBio);
+      return;
+    }
+    d.savingHubBio = true;
+    d.hubBioInput = next;
+    syncPeerBioDisplay(next);
+    try {
+      await api("/api/super/peers/settings", { body: { bio: next } });
+      const pr = await api("/api/super/peers");
+      peersPayload = pr;
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
+      d.data = pr;
+      d._dataSig = peerDataSig(pr);
+      d.hubBioInput = pr.hub_bio || next;
+      // The invite payload encodes the bio as the other side's initial note;
+      // drop the cached invite so the QR/link regenerate with the new bio.
+      d.invitesByMode = {};
+      d.savingHubBio = false;
+      syncPeerBioDisplay(d.hubBioInput);
+      await ensurePeerInvite(false);
+      toast(next
+        ? tx("peer.bioUpdatedToast", "名片简介已更新，新的狗友申请会看到它")
+        : tx("peer.bioClearedToast", "已清除名片简介"));
+    } catch (err) {
+      if (intModalDraft !== d) return;
+      d.savingHubBio = false;
+      d.hubBioInput = curBio;
+      syncPeerBioDisplay(curBio);
+      toast(err.message, "attn");
+    }
+  }
+
   function switchPeerTab(next) {
     const d = intModalDraft;
     if (!d || intModalKind !== "peers") return;
@@ -13622,6 +16313,27 @@
     hidePeerPopovers();
     stopPeerCameraScan();
     d.tab = next;
+    // Leaving the friends list abandons any in-flight inline rename editor.
+    clearTimeout(d.renameBlurTimer);
+    d.renameBlurTimer = 0;
+    d.renamingPeerId = "";
+    d.renameDraft = "";
+    // Same for the one-line note editor and the pending-card staged editors.
+    // d.pendingDraft (the staged values themselves) is kept so a tab round-trip
+    // does not lose edits; only the mounted-editor flags are cleared.
+    clearTimeout(d.noteBlurTimer);
+    d.noteBlurTimer = 0;
+    d.noteEditingId = "";
+    d.noteDraft = "";
+    d.noteBusyId = "";
+    clearTimeout(d.pendingNameBlurTimer);
+    d.pendingNameBlurTimer = 0;
+    d.pendingNameEditingId = "";
+    d.pendingNameDraft = "";
+    clearTimeout(d.pendingNoteBlurTimer);
+    d.pendingNoteBlurTimer = 0;
+    d.pendingNoteEditingId = "";
+    d.pendingNoteDraft = "";
     d.pairErr = "";
     syncPeerModalTabs();
     $("#int-modal-body").scrollTop = 0;
@@ -13685,6 +16397,17 @@
                   <form class="pm-inline-name-editor" id="peer-name-editor-form" hidden>
                     <input type="text" class="pm-inline-name-input" id="peer-hub-name" maxlength="40" aria-label="${esc(tx("peer.nameInputAria", "名片昵称"))}" placeholder="${esc(tx("peer.nameInputPlaceholder", "输入 Collie 昵称"))}" value="${esc(d.hubNameInput)}">
                     <button type="submit" class="icon-btn" id="peer-hub-name-save" aria-label="${esc(tx("peer.saveNameAria", "保存昵称"))}" title="${esc(tx("peer.saveNameTitle", "保存 (Enter)"))}">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
+                    </button>
+                  </form>
+                </div>
+                <div class="pm-bio-row">
+                  <button type="button" class="pm-bio-display-btn" id="peer-bio-display-btn" title="${esc(tx("peer.bioEditTitle", "点击修改一句话简介"))}" aria-label="${esc(tx("peer.bioEditTitle", "点击修改一句话简介"))}">
+                    <span class="pm-bio-text${data.hub_bio ? "" : " is-empty"}" id="peer-bio-text">${esc(data.hub_bio || tx("peer.bioPlaceholder", "一句话简介（可选，告诉狗友你擅长什么）"))}</span>${PEER_BIO_PENCIL_SVG}
+                  </button>
+                  <form class="pm-bio-editor" id="peer-bio-editor-form" hidden>
+                    <input type="text" class="pm-bio-input" id="peer-bio-input" maxlength="80" autocomplete="off" spellcheck="false" aria-label="${esc(tx("peer.bioInputAria", "一句话简介"))}" placeholder="${esc(tx("peer.bioPlaceholder", "一句话简介（可选，告诉狗友你擅长什么）"))}" value="${esc(d.hubBioInput)}">
+                    <button type="submit" class="icon-btn" id="peer-bio-save" aria-label="${esc(tx("peer.saveBioAria", "保存简介"))}" title="${esc(tx("peer.saveBioTitle", "保存 (Enter)"))}">
                       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
                     </button>
                   </form>
@@ -13929,6 +16652,38 @@
       nameBlurTimer = setTimeout(() => { commitNameEditor(true); }, 80);
     });
 
+    // One-line card bio: the same borderless inline-edit interaction as the
+    // card nickname, but an empty save is allowed (clears the bio) and the
+    // settings POST carries only {bio}.
+    const bioInput = $("#peer-bio-input");
+    const bioIme = trackIME(bioInput);
+    $("#peer-bio-display-btn")?.addEventListener("click", startPeerBioEdit);
+    $("#peer-bio-editor-form")?.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      if (isIMEComposing(ev, bioIme)) return;
+      commitPeerBio(true);
+    });
+    $("#peer-bio-save")?.addEventListener("mousedown", (ev) => {
+      // Prevent blur from firing before the submit button click.
+      ev.preventDefault();
+    });
+    bioInput?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        commitPeerBio(false);
+        $("#peer-bio-display-btn")?.focus();
+        return;
+      }
+      if (ev.key === "Enter" && (isIMEComposing(ev, bioIme) || isPostCompositionSafariEnter(ev, bioIme))) {
+        ev.preventDefault();
+      }
+    });
+    bioInput?.addEventListener("blur", () => {
+      clearTimeout(d.bioBlurTimer);
+      d.bioBlurTimer = setTimeout(() => { commitPeerBio(true); }, 80);
+    });
+
     // Primary CTA: copy invite link
     $("#peer-copy-invite")?.addEventListener("click", async () => {
       if (!d.invite?.invite_code) return;
@@ -14135,6 +16890,129 @@
       });
     });
 
+    // Inline note rename: click the name (or the popover item) to edit;
+    // Enter / blur saves, Esc cancels, with the same IME guards as the card
+    // name editor so CJK composition is never committed mid-composition.
+    slot.querySelectorAll("[data-peer-rename]").forEach((btn) => {
+      btn.addEventListener("click", () => startPeerRename(btn.dataset.peerRename));
+    });
+    slot.querySelectorAll("[data-peer-rename-form]").forEach((form) => {
+      const pid = form.dataset.peerRenameForm;
+      const inp = form.querySelector("[data-peer-rename-input]");
+      const ime = trackIME(inp);
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        if (isIMEComposing(ev, ime)) return;
+        commitPeerRename(pid, true);
+      });
+      inp?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          commitPeerRename(pid, false);
+          return;
+        }
+        if (ev.key === "Enter" && (isIMEComposing(ev, ime) || isPostCompositionSafariEnter(ev, ime))) {
+          ev.preventDefault();
+        }
+      });
+      inp?.addEventListener("blur", () => {
+        clearTimeout(d.renameBlurTimer);
+        d.renameBlurTimer = setTimeout(() => { commitPeerRename(pid, true); }, 80);
+      });
+    });
+
+    // One-line note subtext on added rows: click the faint line (or its
+    // pencil) to edit; Enter / blur saves via PATCH {note}, Esc cancels.
+    slot.querySelectorAll("[data-peer-note]").forEach((btn) => {
+      btn.addEventListener("click", () => startPeerNote(btn.dataset.peerNote));
+    });
+    slot.querySelectorAll("[data-peer-note-form]").forEach((form) => {
+      const pid = form.dataset.peerNoteForm;
+      const inp = form.querySelector("[data-peer-note-input]");
+      const ime = trackIME(inp);
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        if (isIMEComposing(ev, ime)) return;
+        commitPeerNote(pid, true);
+      });
+      inp?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          commitPeerNote(pid, false);
+          return;
+        }
+        if (ev.key === "Enter" && (isIMEComposing(ev, ime) || isPostCompositionSafariEnter(ev, ime))) {
+          ev.preventDefault();
+        }
+      });
+      inp?.addEventListener("blur", () => {
+        clearTimeout(d.noteBlurTimer);
+        d.noteBlurTimer = setTimeout(() => { commitPeerNote(pid, true); }, 80);
+      });
+    });
+
+    // Pending approval cards: the requester name and the seeded note are
+    // inline-edited into staged drafts and submitted together with Approve.
+    slot.querySelectorAll("[data-peer-pending-rename]").forEach((btn) => {
+      btn.addEventListener("click", () => startPendingNameEdit(btn.dataset.peerPendingRename));
+    });
+    slot.querySelectorAll("[data-peer-pending-name-form]").forEach((form) => {
+      const pid = form.dataset.peerPendingNameForm;
+      const inp = form.querySelector("[data-peer-pending-name-input]");
+      const ime = trackIME(inp);
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        if (isIMEComposing(ev, ime)) return;
+        commitPendingNameEdit(pid, true);
+      });
+      inp?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          commitPendingNameEdit(pid, false);
+          return;
+        }
+        if (ev.key === "Enter" && (isIMEComposing(ev, ime) || isPostCompositionSafariEnter(ev, ime))) {
+          ev.preventDefault();
+        }
+      });
+      inp?.addEventListener("blur", () => {
+        clearTimeout(d.pendingNameBlurTimer);
+        d.pendingNameBlurTimer = setTimeout(() => { commitPendingNameEdit(pid, true); }, 80);
+      });
+    });
+
+    slot.querySelectorAll("[data-peer-pending-note]").forEach((btn) => {
+      btn.addEventListener("click", () => startPendingNoteEdit(btn.dataset.peerPendingNote));
+    });
+    slot.querySelectorAll("[data-peer-pending-note-form]").forEach((form) => {
+      const pid = form.dataset.peerPendingNoteForm;
+      const inp = form.querySelector("[data-peer-pending-note-input]");
+      const ime = trackIME(inp);
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        if (isIMEComposing(ev, ime)) return;
+        commitPendingNoteEdit(pid, true);
+      });
+      inp?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          commitPendingNoteEdit(pid, false);
+          return;
+        }
+        if (ev.key === "Enter" && (isIMEComposing(ev, ime) || isPostCompositionSafariEnter(ev, ime))) {
+          ev.preventDefault();
+        }
+      });
+      inp?.addEventListener("blur", () => {
+        clearTimeout(d.pendingNoteBlurTimer);
+        d.pendingNoteBlurTimer = setTimeout(() => { commitPendingNoteEdit(pid, true); }, 80);
+      });
+    });
+
     slot.querySelectorAll("[data-peer-hide-addr]").forEach((btn) => {
       btn.addEventListener("click", () => {
         delete d.showAddrIds[btn.dataset.peerHideAddr];
@@ -14143,31 +17021,7 @@
     });
 
     slot.querySelectorAll("[data-peer-approve]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const pid = btn.dataset.peerApprove;
-        const mode = d.approveModes[pid] || "";
-        d.busyPeerId = pid;
-        patchPeerHeaderAndList();
-        try {
-          const res = await api(`/api/super/peers/${encodeURIComponent(pid)}/approve`, {
-            method: "POST",
-            body: mode ? { mode } : {},
-          });
-          const pr = await api("/api/super/peers");
-          peersPayload = pr;
-          if (intModalDraft !== d) return;
-          d.data = pr;
-          d._dataSig = peerDataSig(pr);
-          delete d.approveModes[pid];
-          d.busyPeerId = "";
-          patchPeerHeaderAndList();
-          toast(tx("peer.approvedToast", "已通过「{name}」的狗友申请", { name: res.peer?.name || tx("peer.short", "狗友") }));
-          if (view === "auto" && autoTab === "integrations") loadAuto();
-        } catch (err) {
-          if (intModalDraft === d) { d.busyPeerId = ""; patchPeerHeaderAndList(); }
-          toast(err.message, "attn");
-        }
-      });
+      btn.addEventListener("click", () => runPeerApprove(btn.dataset.peerApprove));
     });
 
     const runReject = async (pid, block) => {
@@ -15855,8 +18709,12 @@
         enabled: !!form.stale_follow_enabled?.checked,
         at: form.stale_follow_at?.value || base.stale_follow?.at || "17:30",
       },
-      notify_webhook: form.notify_webhook.value.trim(),
-      notify_lark: form.notify_lark.checked,
+      // notify_lark / notify_webhook now live only in Automation → Integrations
+      // → advanced section; the settings form no longer renders those controls.
+      // The settings POST replaces the whole Settings struct, so pass the
+      // persisted channel values through from base instead of reading form fields.
+      notify_lark: !!base.notify_lark,
+      notify_webhook: String(base.notify_webhook || ""),
       notify_level: form.notify_level.value,
       paused: form.paused.checked,
       ask_permissions: !form.bypass.checked,
@@ -15941,7 +18799,7 @@
     });
 
     // Selects and checkboxes save immediately on change.
-    for (const name of ["rotate_pct", "dream_at", "weekly_review_day", "notify_level", "notify_lark", "bypass", "paused"]) {
+    for (const name of ["rotate_pct", "dream_at", "weekly_review_day", "notify_level", "bypass", "paused"]) {
       form[name]?.addEventListener("change", () => saver.flush());
     }
     const nativeSwitch = typeof HTMLInputElement !== "undefined" && "switch" in HTMLInputElement.prototype;
@@ -15965,7 +18823,7 @@
       el.addEventListener("blur", saveClock);
     }
     // Text & number inputs auto-save after 500ms debounce or immediately on blur / IME-safe Enter.
-    for (const name of ["router_args", "worker_cwd", "notify_webhook", "reply_chars", "stall_minutes"]) {
+    for (const name of ["router_args", "worker_cwd", "reply_chars", "stall_minutes"]) {
       const el = form[name];
       if (!el) continue;
       el.addEventListener("input", () => saver.schedule(500));
@@ -16108,12 +18966,10 @@
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.notifyTitle", "通知"))}</h4></header>
-        <p class="int-set-note">${tx("set.notifyFeishuNoteHtml", '想在飞书里双向对话、直接点交互卡片按钮拍板？前往 <button type="button" data-go-tab="integrations">接入 → 飞书机器人</button> 一键配置。')}</p>
         <div class="set-grid">
-          <label class="check span3"><input type="checkbox" name="notify_lark" ${s.notify_lark ? "checked" : ""}> ${esc(tx("set.notifyLarkLabel", "用 hub 上的 lark-cli 发飞书消息给你"))}<small id="lark-who" class="muted">${esc(tx("set.notifyLarkChecking", "· 正在看 hub 上的 lark-cli…"))}</small></label>
-          <label>Webhook<input name="notify_webhook" value="${esc(s.notify_webhook || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…" autocorrect="off" autocapitalize="off" spellcheck="false"><small>${esc(tx("set.notifyWebhookHelp", "飞书 / Lark 机器人或 Slack"))}</small></label>
           <label>${esc(tx("set.notifyWhenLabel", "什么时候推送"))}<select name="notify_level" data-pick="compact" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select><small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small></label>
         </div>
+        <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 外部接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
       </section>
 
       <section class="card set-sec">
@@ -16208,6 +19064,20 @@
       autoTab = normalizeAutoTab(t.dataset.goTab);
       store.set("autoTab", autoTab);
       openAuto();
+      // The Settings jump hint targets the advanced notification block: once the
+      // Integrations tab renders, expand the <details> and hydrate its status.
+      if (t.dataset.goAdv) {
+        const openAdvFold = (tries) => {
+          const d = $("#int-adv-fold");
+          if (d) {
+            d.open = true;
+            loadLarkStatus("#int-adv-lark-who", "integrations", false);
+          } else if (tries < 25) {
+            setTimeout(() => openAdvFold(tries + 1), 100);
+          }
+        };
+        setTimeout(() => openAdvFold(0), 0);
+      }
       return;
     }
     if (t.hasAttribute("data-int-cli-hint")) {
@@ -23333,6 +26203,13 @@
   let _lastDrawerW = 460;
 
   const SIDE_RAIL_W = 54;
+  // Wide-viewport threshold for the right floating notes card. Kept with the
+  // early layout constants (before the synchronous side-collapsed boot restore
+  // in the sidebar setup block): isWideNotesViewport is a hoisted function
+  // reachable from setSideCollapsed during initial IIFE evaluation, so a late
+  // const here would still be in the TDZ and white-screen the whole bundle
+  // (#t16694).
+  const NOTES_WIDE_MIN = 1360;
   const expandedSideW = () => Math.max(268, Math.min(300, 108 + innerWidth * 0.16));
   const isOverlaySidebarViewport = () => {
     if (typeof matchMedia === "function" && matchMedia("(min-width: 1px)").matches) {
@@ -25070,7 +27947,8 @@
   syncSideOverlayMode();
 
   // ───────────────────────────── Unified Minimalist Right Floating Side Card（「小本本」第一组内联斜杠切换：进行中 / 话题）
-  const NOTES_WIDE_MIN = 1360;
+  // NOTES_WIDE_MIN is declared up with the early layout constants so the
+  // hoisted isWideNotesViewport()/currentColW() boot path is TDZ-safe (#t16694).
   const NOTES_COMPACT_TASKS = 3;
   const NOTES_COMPACT_FILES = 2;
   const NOTES_COMPACT_TIMERS = 1;
@@ -25117,8 +27995,16 @@
   let _collieShiftRAF = 0;
   let _npModeAnimTimer = 0;
 
-  const isWideNotesViewport = () => innerWidth >= NOTES_WIDE_MIN;
-  const currentColW = () => Math.max(780, Math.min(880, 480 + innerWidth * (100 / 480)));
+  // Hoisted function declarations rather than late const arrows: the
+  // synchronous side-collapsed restore (if (sideCollapsed) setSideCollapsed(...)
+  // in the sidebar setup block) runs during the IIFE's initial evaluation,
+  // before this source position is reached. A const arrow would still be in
+  // the TDZ there and throw "Cannot access 'currentColW' before
+  // initialization", aborting app.js before boot() and leaving #app/#login
+  // hidden — the Mac PWA permanent white screen (#t16694). Their free
+  // variable NOTES_WIDE_MIN is initialized with the early layout constants.
+  function isWideNotesViewport() { return innerWidth >= NOTES_WIDE_MIN; }
+  function currentColW() { return Math.max(780, Math.min(880, 480 + innerWidth * (100 / 480))); }
   function computeCollieShiftPx(reservePx = 280) {
     if (reservePx <= 0) return 0;
     const sideW = currentSideW();
@@ -27694,6 +30580,10 @@
   }
   function clearWdMoreInlinePos() {
     if (!wdMoreMenu?.style) return;
+    // While the close-fade freeze pin owns the coordinates, do not wipe them:
+    // clearing left/top here would make the fading menu snap to its static
+    // origin (the same corner-jump bug as the peer mode menu).
+    if (wdMoreMenu._closePin) return;
     wdMoreMenu.style.top = "";
     wdMoreMenu.style.right = "";
     wdMoreMenu.style.left = "";
@@ -27723,8 +30613,11 @@
   function closeWdMoreMenu() {
     if (!wdMoreMenu) return;
     const wasOpen = isWdMoreOpen();
-    if (typeof wdMoreMenu.hidePopover === "function") {
-      if (wasOpen) {
+    if (wasOpen) {
+      // Freeze before hidePopover/coordinate cleanup so the exit fade stays
+      // in place (the toggle-closed handler also pins as a backstop).
+      pinPopoverForClose(wdMoreMenu);
+      if (typeof wdMoreMenu.hidePopover === "function") {
         try { wdMoreMenu.hidePopover(); } catch {}
       }
     }
@@ -29236,19 +32129,28 @@
     });
     if (wdMoreBtn && wdMoreMenu) {
       wdMoreBtn.addEventListener("click", () => {
+        // Freeze at the live anchored rect BEFORE the native popovertarget
+        // default action toggles the menu closed: the close state drops
+        // :popover-open (and, in older CSS, the anchor block) before the
+        // toggle-event handler runs, so a pin taken there could capture the
+        // snapped (0,0) origin. On an opening click the menu is still
+        // display:none and pinPopoverForClose self-skips.
+        pinPopoverForClose(wdMoreMenu);
         if (typeof wdMoreMenu.showPopover === "function") return;
         const willOpen = !wdMoreMenu.classList.contains("is-open");
         wdMoreMenu.classList.toggle("is-open", willOpen);
         wdMoreBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
-        if (willOpen) positionWdMoreMenuFallback();
-        else { clearWdMoreInlinePos(); disarmInterrupt("worker-more"); }
+        if (willOpen) { releasePopoverClosePin(wdMoreMenu); positionWdMoreMenuFallback(); }
+        else { pinPopoverForClose(wdMoreMenu); clearWdMoreInlinePos(); disarmInterrupt("worker-more"); }
       });
       wdMoreMenu.addEventListener("toggle", (ev) => {
         const isOpen = ev.newState === "open";
         wdMoreBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
         if (isOpen) {
+          releasePopoverClosePin(wdMoreMenu);
           positionWdMoreMenuFallback();
         } else {
+          pinPopoverForClose(wdMoreMenu);
           wdMoreClosedAt = performance.now();
           clearWdMoreInlinePos();
           disarmInterrupt("worker-more");
@@ -33087,9 +35989,26 @@
   // Images a Collie message points at (a screenshot a worker took) show
   // under it, so you need not open each one.
   const IMG_PATH = /(?:^|[\s(（`"'：:，、,;；>])((?:~|\/)[^\s`"'()（）<>，、,;；]*\.(?:png|jpe?g|gif|webp|svg))(?=$|[\s)）`"'，。、,;；!?！？])/gim;
+  // Segment-depth guard for automatic path extraction (#t16517/#t16518): a
+  // single-segment leading-slash token such as /icon.svg, /logo.png or
+  // /app.js is a root-relative WEB route (the embedded web app serves
+  // /icon.svg etc.), not a local disk file. A real absolute filesystem path
+  // has at least one directory segment (/tmp/a.png, /home/u/x.png,
+  // /data00/...); "~/name.ext" is home-relative and stays a local reference.
+  // Without this guard the auto gallery requested /api/file?path=/icon.svg,
+  // got 404 and left a broken "图片读不到" card under the message.
+  function isLocalDiskPathToken(p) {
+    const s = String(p || "").trim();
+    if (!s) return false;
+    if (s.charAt(0) === "~") return true;
+    if (s.charAt(0) === "/") return s.slice(1).includes("/");
+    return false;
+  }
   function extractImagePaths(t) {
     const clean = stripFencedBlocks(String(t || ""), " ").replace(/!\[[^\]\n]*\]\([^)\n]+\)/g, " ");
-    return [...new Set([...clean.matchAll(IMG_PATH)].map((m) => m[1]))].slice(0, 24);
+    return [...new Set([...clean.matchAll(IMG_PATH)].map((m) => m[1]))]
+      .filter(isLocalDiskPathToken)
+      .slice(0, 24);
   }
   function imagesIn(t) {
     const ps = extractImagePaths(t);

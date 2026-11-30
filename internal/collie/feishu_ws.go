@@ -4354,7 +4354,7 @@ func buildFeishuEntryCardWithMention(e *Entry, link, resolvedSummary, mentionOpe
 	}
 
 	var els []any
-	bodyText := clip(e.Text, 3500)
+	bodyText := clip(sanitizeFeishuCardText(e.Text), 3500)
 	if mentionTag != "" {
 		bodyText = prependFeishuMention(bodyText, mentionTag)
 	}

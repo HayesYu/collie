@@ -552,6 +552,7 @@ const assert = require("assert");
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
 const cssSrc = fs.readFileSync("web/quota.css", "utf8");
+const appCssSrc = fs.readFileSync("web/app.css", "utf8");
 const jsSrc = fs.readFileSync("web/quota.js", "utf8");
 const appSrc = fs.readFileSync("web/app.js", "utf8");
 const demoSrc = fs.readFileSync("scripts/demo/demo.js", "utf8");
@@ -575,6 +576,19 @@ assert.ok(htmlSrc.includes('id="quota-scrim"') && htmlSrc.includes('popover="man
 assert.ok(htmlSrc.indexOf('id="quota-scrim"') < htmlSrc.indexOf('id="quota-popover"'), "#quota-scrim must precede #quota-popover in web/index.html");
 assert.ok(htmlSrc.includes('id="quota-popover"') && htmlSrc.includes('popover="auto"'), "native popover=auto container must exist");
 assert.ok(htmlSrc.includes('<link rel="stylesheet" href="/quota.css">') && htmlSrc.includes('<script src="/quota.js"></script>'), "standalone quota.css and quota.js must be linked in web/index.html");
+
+// #t16489/#t16491: the two q-ring corner badge dots (#nav-quota-dot /
+// #rail-quota-dot) were redundant double encoding — the q-ring itself changes
+// color by remaining quota. They must be gone from markup, logic and quota CSS;
+// the shared badge-dot classes still serve the peers/nav dots and the mobile
+// ⋯ dot remains the only mobile low-quota signal.
+assert.ok(!htmlSrc.includes('id="nav-quota-dot"'), "#nav-quota-dot corner badge must be removed from web/index.html");
+assert.ok(!htmlSrc.includes('id="rail-quota-dot"'), "#rail-quota-dot corner badge must be removed from web/index.html");
+assert.ok(!jsSrc.includes("nav-quota-dot") && !jsSrc.includes("rail-quota-dot"), "web/quota.js must no longer read or write the removed quota corner dots");
+assert.ok(!cssSrc.includes("sf-quota-btn .sf-badge-dot") && !cssSrc.includes("sr-quota-btn .sr-badge-dot"), "web/quota.css must drop the quota-specific corner-dot rules");
+assert.ok(appCssSrc.includes(".sf-badge-dot {") && appCssSrc.includes(".sr-badge-dot {"), "shared .sf-badge-dot/.sr-badge-dot base rules must remain for peers/nav dots");
+assert.ok(htmlSrc.includes('id="nav-peers-dot"') && htmlSrc.includes('id="rail-peers-dot"') && htmlSrc.includes('id="rail-collie-dot"'), "sibling badge dots (peers/collie) must remain");
+assert.ok(cssSrc.includes(".mob-more-dot") && htmlSrc.includes('id="collie-more-quota-dot"'), "mobile ⋯ quota dot must remain as the mobile low-quota signal");
 
 // Mobile scrim pure-GPU opacity & zero-click-through CSS contracts
 const scrimRuleMatch = cssSrc.match(/\.quota-scrim\s*\{[^}]*\}/);
@@ -727,7 +741,7 @@ assert.strictEqual(Q.formatResetCountdown("2026-11-28T12:30:00Z", 88, nowMs), "2
 assert.strictEqual(Q.formatResetCountdown("2026-11-28T09:00:00Z", 10, nowMs), "已到重置点，待刷新");
 assert.strictEqual(Q.formatUpdatedAgo("2026-11-28T09:58:00Z", nowMs), "2 分钟前");
 
-// Init & normal state UI checks (quiet grayscale, dots hidden)
+// Init & normal state UI checks (quiet grayscale ring; the redundant corner dots are gone)
 const calls = [];
 Q.init({
   api: async (path, opts) => {
@@ -738,14 +752,14 @@ Q.init({
   toast() {},
 });
 Q.onEvent(normalSnap);
-assert.strictEqual(getEl("#nav-quota-dot").hidden, true, "normal state must hide footer dot");
-assert.strictEqual(getEl("#rail-quota-dot").hidden, true, "normal state must hide rail dot");
 assert.strictEqual(getEl("#collie-more-quota-dot").hidden, true, "normal state must hide mobile ⋯ dot");
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), false);
+assert.strictEqual(getEl("#rail-quota-ring").classList.contains("is-low"), false);
 assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "62");
 assert.strictEqual(getEl("#nav-quota").title, "订阅额度 · agy 78% · codex 62%");
 
-// Low quota (<20%) turns ring amber and reveals corner dots (including 5px mobile ⋯ dot)
+// Low quota (<20%) turns both q-rings amber (the ring is the sole desktop/rail
+// state encoding after #t16489) and reveals the 5px mobile ⋯ corner dot.
 const lowSnap = {
   updated_at: "2026-11-28T09:59:00Z",
   agents: [
@@ -756,8 +770,7 @@ const lowSnap = {
 };
 Q.onEvent(lowSnap);
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), true);
-assert.strictEqual(getEl("#nav-quota-dot").hidden, false);
-assert.strictEqual(getEl("#rail-quota-dot").hidden, false);
+assert.strictEqual(getEl("#rail-quota-ring").classList.contains("is-low"), true);
 assert.strictEqual(getEl("#collie-more-quota-dot").hidden, false);
 assert.strictEqual(getEl("#menu-quota-sub").textContent, "最低 14%");
 
@@ -958,7 +971,7 @@ const sumFallbackUntracked = Q.summarizeQuota(normalSnap, nowMs, { kind: "doubao
 assert.strictEqual(sumFallbackUntracked.min, 62);
 assert.strictEqual(sumFallbackUntracked.scope, "fallback");
 
-// 3i. Live switching via setContext / onContextChange updates ring, warning dots, and open popover highlight immediately
+// 3i. Live switching via setContext / onContextChange updates ring and open popover highlight immediately
 narrowMode = false;
 Q.onEvent(multiSnap);
 Q.close();
@@ -966,23 +979,20 @@ Q.open(getEl("#nav-quota"));
 assert.strictEqual(pop.matches(":popover-open"), true, "popover must be open for live switching test");
 Q.setContext({ kind: "agy", model: "gemini-4-neon-xhigh", source: "router" });
 assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "39");
-assert.strictEqual(getEl("#nav-quota-dot").hidden, true);
 assert.ok(getEl("#qp-body").innerHTML.includes('data-quota-bottleneck="true"'), "popover must mark bottleneck bucket");
 assert.ok(getEl("#qp-body").innerHTML.includes("当前最低"), "popover must label active bottleneck");
 assert.ok(getEl("#qp-body").innerHTML.includes("gemini-4-neon-xhigh"), "active agent header must reflect current model");
 
-// Switch to Claude (5h = 10% -> amber warning dot turns on, bottleneck shifts to Claude 5h)
+// Switch to Claude (5h = 10% -> amber ring turns on, bottleneck shifts to Claude 5h)
 Q.setContext({ kind: "claude", model: "sonnet", source: "dispatch" });
 assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "10");
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), true);
-assert.strictEqual(getEl("#nav-quota-dot").hidden, false);
 assert.strictEqual(getEl("#menu-quota-sub").textContent, "最低 10%");
 
 // Switch to Antigravity Claude/GPT model (compact_full 100% -> warning clears, compact pool highlighted)
 Q.setContext({ kind: "agy", model: "claude-opus-5-5-high", source: "dispatch" });
 assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "100");
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), false);
-assert.strictEqual(getEl("#nav-quota-dot").hidden, true);
 assert.ok(getEl("#qp-body").innerHTML.includes('class="qm-compact is-bottleneck"'), "matched compact_full pool must be highlighted");
 
 // Expired window inside matched pool is ignored

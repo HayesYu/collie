@@ -184,7 +184,7 @@ func larkCard(ns []notice, link string) string {
 		if i > 0 {
 			els = append(els, map[string]any{"tag": "hr"})
 		}
-		t := clip(n.text, 1500)
+		t := clip(sanitizeFeishuCardText(n.text), 1500)
 		if n.re != nil {
 			t = "<font color='grey'>↩ " + larkEscape(n.re.line()) + "</font>\n" + t
 		}
@@ -240,7 +240,7 @@ func cardSummary(ns []notice) string {
 			pick = n
 		}
 	}
-	for _, l := range strings.Split(pick.text, "\n") {
+	for _, l := range strings.Split(sanitizeFeishuCardText(pick.text), "\n") {
 		l = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l), "#>-*• "))
 		if l = strings.TrimSpace(mdMarks.Replace(l)); l != "" {
 			return l

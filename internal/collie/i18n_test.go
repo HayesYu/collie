@@ -369,6 +369,10 @@ assert.equal(I.localizeEventText("Alice（hub_1）发来好友边牧申请，点
 assert.equal(I.localizeEventText("Alice（hub_1）发来好友边牧申请，点此审批", "en"), "Alice (hub_1) sent a pal request — click to review");
 assert.equal(I.localizeEventText("Alice（http://192.168.1.2:7788）发来好狗友申请，点此审批", "zh"), "Alice（http://192.168.1.2:7788）发来好狗友申请，点此审批");
 assert.equal(I.localizeEventText("Alice（http://192.168.1.2:7788）发来好狗友申请，点此审批", "en"), "Alice (http://192.168.1.2:7788) sent a pal request — click to review");
+// v0.3.24 address-free peer-request copy (no embedded remote address; no stray space).
+assert.equal(I.localizeEventText("Bob的边牧发来好狗友申请，点此审批", "zh"), "Bob的边牧发来好狗友申请，点此审批");
+assert.equal(I.localizeEventText("Bob的边牧发来好狗友申请，点此审批", "en"), "Bob的边牧 sent a pal request — click to review");
+assert.equal(I.localizeEventText("NewPal 发来好狗友申请，点此审批", "en"), "NewPal sent a pal request — click to review");
 assert.equal(I.localizeEventText("已通过 Alice 的好狗友申请，双方已直连", "en"), "Approved pal request from Alice — now connected");
 assert.equal(I.localizeEventText("Alice 已通过你的好狗友申请，现在可以双向协作了", "en"), "Alice approved your pal request — ready to collaborate");
 assert.equal(I.localizeEventText("Alice 已解除好狗友连接", "en"), "Alice disconnected as a pal");

@@ -785,16 +785,17 @@ func parsePeerConfig(args []string) (payload map[string]any, hasUpdate bool, err
 	disableFlag := fs.Bool("disable", false, "pause global Collie's Pals inbox")
 	nameFlag := fs.String("name", "", "display name shown on this hub's business card")
 	modeFlag := fs.String("mode", "", "default inbound handling mode: advise | notify | propose")
+	bioFlag := fs.String("bio", "", "one-line self intro on this hub's business card (max 80 runes; empty clears)")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: collie peer config [--enable|--disable] [--name \"...\"] [--mode advise|notify|propose]")
+		fmt.Fprintln(fs.Output(), "usage: collie peer config [--enable|--disable] [--name \"...\"] [--mode advise|notify|propose] [--bio \"...\"]")
 		fs.PrintDefaults()
 	}
-	reordered := reorderFlagsFirst(args, map[string]bool{"name": true, "mode": true})
+	reordered := reorderFlagsFirst(args, map[string]bool{"name": true, "mode": true, "bio": true})
 	if err := fs.Parse(reordered); err != nil {
 		return nil, false, err
 	}
 	if fs.NArg() > 0 {
-		return nil, false, fmt.Errorf("usage: collie peer config [--enable|--disable] [--name \"...\"] [--mode advise|notify|propose]")
+		return nil, false, fmt.Errorf("usage: collie peer config [--enable|--disable] [--name \"...\"] [--mode advise|notify|propose] [--bio \"...\"]")
 	}
 	seen := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
@@ -832,7 +833,69 @@ func parsePeerConfig(args []string) (payload map[string]any, hasUpdate bool, err
 		}
 		payload["default_mode"] = norm
 	}
+	if seen["bio"] {
+		bio := strings.TrimSpace(*bioFlag)
+		if r := []rune(bio); len(r) > peerBioMaxRunes {
+			return nil, false, fmt.Errorf("--bio 最长 %d 个字符（当前 %d 个 rune），请缩短一句话简介后重试（网页名片输入框上限同为 %d）", peerBioMaxRunes, len(r), peerBioMaxRunes)
+		}
+		// An empty --bio is an explicit clear; the server normalizes and persists "".
+		payload["bio"] = bio
+	}
 	return payload, true, nil
+}
+
+// parsePeerNote parses `collie peer note <peer_id> "<note>"` — the local
+// one-line remark for a pal. Like rename, the note is a positional argument so
+// text beginning with "-" survives when quoted. An empty note clears the remark.
+func parsePeerNote(args []string) (pid, note string, err error) {
+	fs := flag.NewFlagSet("peer note", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: collie peer note <peer_id> \"<note>\"")
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", "", err
+	}
+	if fs.NArg() != 2 {
+		return "", "", fmt.Errorf("usage: collie peer note <peer_id> \"<note>\"")
+	}
+	pid = strings.TrimSpace(fs.Arg(0))
+	note = strings.TrimSpace(fs.Arg(1))
+	if pid == "" {
+		return "", "", fmt.Errorf("peer_id must not be empty")
+	}
+	if r := []rune(note); len(r) > peerNoteMaxRunes {
+		return "", "", fmt.Errorf("备注最长 %d 个字符（当前 %d 个 rune），请缩短后重试（网页内联编辑上限同为 %d）", peerNoteMaxRunes, len(r), peerNoteMaxRunes)
+	}
+	return pid, note, nil
+}
+
+// parsePeerRename parses `collie peer rename <peer_id> <new_name>` — the
+// local note name for an already-added pal. The new name is a positional
+// argument rather than a flag: flag parsing stops at the first positional,
+// so a name beginning with "-" survives as the second argument when quoted.
+func parsePeerRename(args []string) (pid, name string, err error) {
+	fs := flag.NewFlagSet("peer rename", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: collie peer rename <peer_id> <new_name>")
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", "", err
+	}
+	if fs.NArg() != 2 {
+		return "", "", fmt.Errorf("usage: collie peer rename <peer_id> <new_name>")
+	}
+	pid = strings.TrimSpace(fs.Arg(0))
+	name = strings.TrimSpace(fs.Arg(1))
+	if pid == "" {
+		return "", "", fmt.Errorf("peer_id must not be empty")
+	}
+	if name == "" {
+		return "", "", fmt.Errorf("new note name must not be empty")
+	}
+	if r := []rune(name); len(r) > peerHubNameMaxRunes {
+		return "", "", fmt.Errorf("备注名最长 %d 个字符（当前 %d 个 rune），请缩短后重试（网页内联编辑上限同为 %d）", peerHubNameMaxRunes, len(r), peerHubNameMaxRunes)
+	}
+	return pid, name, nil
 }
 
 func parsePeerToggle(cmd string, args []string) error {
@@ -852,6 +915,7 @@ func parsePeerToggle(cmd string, args []string) error {
 type peerConfigView struct {
 	HubID        string       `json:"hub_id"`
 	HubName      string       `json:"hub_name"`
+	HubBio       string       `json:"hub_bio"`
 	Enabled      bool         `json:"enabled"`
 	DefaultMode  string       `json:"default_mode"`
 	Addrs        []string     `json:"addrs"`
@@ -878,6 +942,7 @@ func formatPeerConfig(v peerConfigView, updated bool) string {
 	}
 	mode := orStr(v.DefaultMode, "advise")
 	fmt.Fprintf(&sb, "Hub:          %s\n", hub)
+	fmt.Fprintf(&sb, "Bio:          %s\n", orStr(v.HubBio, "(none)"))
 	fmt.Fprintf(&sb, "Inbox:        %s\n", state)
 	fmt.Fprintf(&sb, "Default mode: %s (%s)\n", mode, peerModeLabel(mode))
 	if !updated {
@@ -909,16 +974,18 @@ const peerUsageText = `usage: collie peer <command> [args]
 
 Commands:
   ls | list                                    list paired pals and inbox status
-  config [--enable|--disable] [--name "..."] [--mode advise|notify|propose]
+  config [--enable|--disable] [--name "..."] [--mode advise|notify|propose] [--bio "..."]
                                                show or update Collie's Pals config
   enable                                       enable global Collie's Pals inbox
   disable                                      pause global Collie's Pals inbox
   invite [--mode ...] [--reset]                show permanent business card QR & link
   pair <link-or-code> [--name "..."] [--mode ...]
                                                send friend request using a pal's card
-  approve <peer_id> [--name "..."] [--mode ...]
+  approve <peer_id> [--name "..."] [--mode ...] [--note "..."]
                                                approve an incoming friend request
   reject <peer_id> [--block]                   reject an incoming friend request
+  rename <peer_id> <new_name>                  rename an added pal's local note
+  note <peer_id> "<note>"                      set a pal's one-line note (empty clears)
   ping <peer_id>                               check pal connectivity and latency
   send --to <peer_id> [--topic ...] [--kind ...] --confirm <text>
                                                send a confirmed message to a pal
@@ -927,7 +994,7 @@ Commands:
 
 func cliPeer(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: collie peer ls|list|config|enable|disable|invite|pair|approve|reject|ping|send|revoke …")
+		return fmt.Errorf("usage: collie peer ls|list|config|enable|disable|invite|pair|approve|reject|rename|note|ping|send|revoke …")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -965,7 +1032,11 @@ func cliPeer(args []string) error {
 			return nil
 		}
 		for _, p := range r.Peers {
-			fmt.Printf("%-16s %-18s %-16s %-8s %-28s today=%d\n", p.ID, p.Name, p.Status, p.Mode, p.PrimaryAddr, p.TodayCount)
+			line := fmt.Sprintf("%-16s %-18s %-16s %-8s %-28s today=%d", p.ID, p.Name, p.Status, p.Mode, p.PrimaryAddr, p.TodayCount)
+			if p.Note != "" {
+				line += "  note: " + p.Note
+			}
+			fmt.Println(line)
 		}
 		return nil
 	case "enable", "disable":
@@ -1063,7 +1134,8 @@ func cliPeer(args []string) error {
 		fs := flag.NewFlagSet("peer approve", flag.ContinueOnError)
 		nameFlag := fs.String("name", "", "display name override")
 		modeFlag := fs.String("mode", "", "handling mode override: advise | notify | propose")
-		reordered := reorderFlagsFirst(args[1:], map[string]bool{"name": true, "mode": true})
+		noteFlag := fs.String("note", "", "local one-line note for the approved pal (empty clears)")
+		reordered := reorderFlagsFirst(args[1:], map[string]bool{"name": true, "mode": true, "note": true})
 		if err := fs.Parse(reordered); err != nil {
 			if err == flag.ErrHelp {
 				return nil
@@ -1071,7 +1143,18 @@ func cliPeer(args []string) error {
 			return err
 		}
 		if fs.NArg() != 1 {
-			return fmt.Errorf("usage: collie peer approve <peer_id> [--name \"...\"] [--mode advise|notify|propose]")
+			return fmt.Errorf("usage: collie peer approve <peer_id> [--name \"...\"] [--mode advise|notify|propose] [--note \"...\"]")
+		}
+		noteSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "note" {
+				noteSet = true
+			}
+		})
+		if noteSet {
+			if err := validatePeerNoteLength(*noteFlag); err != nil {
+				return err
+			}
 		}
 		body := map[string]any{}
 		if strings.TrimSpace(*nameFlag) != "" {
@@ -1079,6 +1162,10 @@ func cliPeer(args []string) error {
 		}
 		if strings.TrimSpace(*modeFlag) != "" {
 			body["mode"] = strings.TrimSpace(*modeFlag)
+		}
+		if noteSet {
+			// Always send the key when the flag was seen, so `--note ""` clears.
+			body["note"] = strings.TrimSpace(*noteFlag)
 		}
 		b, err := cliCall("POST", "/api/super/peers/"+url.PathEscape(strings.TrimSpace(fs.Arg(0)))+"/approve", body)
 		if err == nil {
@@ -1098,6 +1185,52 @@ func cliPeer(args []string) error {
 			printResult(b)
 		}
 		return err
+	case "rename":
+		pid, name, err := parsePeerRename(args[1:])
+		if err == flag.ErrHelp {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		b, err := cliCall("PATCH", "/api/super/peers/"+url.PathEscape(pid), map[string]any{"name": name})
+		if err != nil {
+			return err
+		}
+		var r struct {
+			Peer PeerView `json:"peer"`
+		}
+		if json.Unmarshal(b, &r) == nil && r.Peer.ID != "" {
+			fmt.Printf("已更新狗友备注：%s（%s · %s）\n", r.Peer.Name, r.Peer.ID, r.Peer.Status)
+			return nil
+		}
+		os.Stdout.Write(b)
+		return nil
+	case "note":
+		pid, note, err := parsePeerNote(args[1:])
+		if err == flag.ErrHelp {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		b, err := cliCall("PATCH", "/api/super/peers/"+url.PathEscape(pid), map[string]any{"note": note})
+		if err != nil {
+			return err
+		}
+		var nr struct {
+			Peer PeerView `json:"peer"`
+		}
+		if json.Unmarshal(b, &nr) == nil && nr.Peer.ID != "" {
+			if nr.Peer.Note != "" {
+				fmt.Printf("已更新狗友一句话备注：%s（%s · %s）· %s\n", nr.Peer.Name, nr.Peer.ID, nr.Peer.Status, nr.Peer.Note)
+			} else {
+				fmt.Printf("已清除狗友一句话备注：%s（%s · %s）\n", nr.Peer.Name, nr.Peer.ID, nr.Peer.Status)
+			}
+			return nil
+		}
+		os.Stdout.Write(b)
+		return nil
 	case "ping":
 		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
 			fmt.Println("usage: collie peer ping <peer_id>")
@@ -1142,7 +1275,7 @@ func cliPeer(args []string) error {
 		}
 		return err
 	default:
-		return fmt.Errorf("unknown peer command %q (supported: ls, list, config, enable, disable, invite, pair, approve, reject, ping, send, revoke)", args[0])
+		return fmt.Errorf("unknown peer command %q (supported: ls, list, config, enable, disable, invite, pair, approve, reject, rename, note, ping, send, revoke)", args[0])
 	}
 }
 
@@ -1212,23 +1345,23 @@ and move to ` + "`tasks/done/`" + ` when finished. Keep up-front files (` + "`in
   - Only add ` + "`--check`" + ` (never with ` + "`--opt`" + `) for an offline/external human todo needing no
     reply back to you (approving a ticket, manual login, replying to someone else).
 - ` + "`{{BIN}} spawn [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--thread T] [--name N] [--label L] \"task brief\"`" + ` — start a worker in the background. Defaults: {{WDEFAULTS}}.
-  - Always pass a concise ` + "`--label`" + ` in the human's language (keep ` + "`--name`" + ` ASCII; ` + "`send`" + `/` + "`stop`" + `/` + "`show`" + ` take ` + "`--name`" + `). Use ` + "`--machine`" + ` when code lives on another computer (` + "`~`" + ` is its home).
+  - Always pass a concise ` + "`--label`" + ` in the human's language (keep ` + "`--name`" + ` ASCII; ` + "`send`" + `/` + "`stop`" + `/` + "`show`" + ` take ` + "`--name`" + `). Use ` + "`--machine`" + ` for code on another computer (` + "`~`" + ` home).
   - Write a self-contained brief (goal, context, constraints, "done" criteria, requested output file) and point to or inline relevant ` + "`notes/`" + `; leave implementation details to the worker.
   - **Default model discipline**: Strictly respect the human's default agent/model/effort from settings ({{WKIND}}): omit ` + "`--kind`/`--model`/`--effort`" + ` by default. Only pass them when (1) the human explicitly specifies them in conversation or ` + "`memory/instructions.md`" + ` (or continuing their choice on the same job), or (2) the default agent/model is unavailable or actually failed on that computer. NEVER override or upgrade to another (especially higher-cost) model based on subjective quality preferences in ` + "`notes/agents.md`" + `.
 - ` + "`{{BIN}} send WORKER \"text\"`" + ` — steer a running worker immediately.
 - ` + "`{{BIN}} answer WORKER CHOICE`" + ` — answer a worker's BLOCKED dialog (choice number, label words, or ` + "`esc`" + `).
 - ` + "`{{BIN}} subscribe WORKER THREAD`" + ` — route future events of a thread to that worker (` + "`chat:main`" + ` stays with you).
-- ` + "`{{BIN}} stop WORKER`" + ` — stop a worker and close its terminal (conversation kept; reopen via ` + "`{{BIN}} spawn --resume WORKER [--label L] \"what next\"`" + ` on the same machine/cwd, or spawn fresh for a new job).
+- ` + "`{{BIN}} stop WORKER`" + ` — stop a worker and close its terminal (conversation kept; reopen via ` + "`{{BIN}} spawn --resume WORKER [--label L] \"what next\"`" + ` on the same machine/cwd).
 - ` + "`{{BIN}} list`" + ` — machines, workers, threads, timers.
 - ` + "`{{BIN}} show ID`" + ` — expand any trigger (` + "`t12`" + `), thread, or worker (including spilled events).
 - ` + "`{{BIN}} timer add [--to WORKER] [--thread T] \"every 2h|daily 09:00|weekdays 09:00|weekly mon,thu 09:00|in 30m|at 2026-11-18 09:00\" \"text\"`" + ` — schedule future events (` + "`timer ls`" + `, ` + "`timer rm ID`" + `).
-- ` + "`{{BIN}} feishu reply --chat CHAT_ID --reply-to MSG_ID --confirm \"text\"`" + ` — quote-reply in a Feishu feedback group (` + "`-`" + ` for stdin). **NEVER call without explicit human confirmation**.
+- ` + "`{{BIN}} feishu reply --chat CHAT_ID --reply-to MSG_ID --confirm \"text\"`" + ` — quote-reply in the Feishu group (` + "`-`" + ` for stdin). **NEVER call without explicit human confirmation**.
 - ` + "`{{BIN}} forge comment --thread PROVIDER:OWNER/REPO#NUM --confirm \"text\"`" + ` — post a PR/MR/Issue comment (also accepts ` + "`--provider/--repo/--number`" + `, ` + "`-`" + ` for stdin). **NEVER call without explicit human confirmation**.
-- **Collie's Pals (好狗友)** — controlled peer-to-peer inbox across Collie hubs (` + "`notify`" + ` note-only / ` + "`advise`" + ` read-only lookup & draft / ` + "`propose`" + ` read-only plan; Web: Automation → Integrations → Collie's Pals); explain & configure via chat on request:
-  - Read/setup: ` + "`{{BIN}} peer ls`" + `, ` + "`peer config [--enable|--disable] [--name \"...\"] [--mode advise|notify|propose]`" + `, ` + "`peer enable|disable`" + `, ` + "`peer invite [--mode ...] [--reset]`" + `, ` + "`peer ping PEER_ID`" + `.
+- **Collie's Pals (好狗友)** — controlled peer-to-peer inbox across Collie hubs (` + "`notify`" + ` note-only / ` + "`advise`" + ` read-only lookup & draft / ` + "`propose`" + ` read-only plan; Web: Automation → Integrations → Collie's Pals); configure via chat on request:
+  - Read/setup: ` + "`{{BIN}} peer ls`" + `, ` + "`peer config [--enable|--disable] [--name \"...\"] [--mode advise|notify|propose] [--bio \"...\"]`" + `, ` + "`peer enable|disable`" + `, ` + "`peer invite [--mode ...] [--reset]`" + `, ` + "`peer ping PEER_ID`" + `, ` + "`peer rename ID \"昵称\"`" + `, ` + "`peer note ID \"备注\"`" + ` (name/note).
   - Confirmed actions (**NEVER call without explicit human confirmation**): ` + "`{{BIN}} peer pair <link-or-code> [--name \"...\"] [--mode ...]`" + `, ` + "`peer approve PEER_ID [--name \"...\"] [--mode ...]`" + `, ` + "`peer reject|revoke PEER_ID [--block]`" + `, ` + "`{{BIN}} peer send --to PEER_ID [--topic SLUG] [--kind ask|assist|fyi|reply|ack] [--in-reply-to MSG_ID] [--subject \"...\"] --confirm \"text\"`" + ` (` + "`-`" + ` for stdin).
 - Terminal peek: ` + "`herdr agent read WORKER --source recent-unwrapped --lines 80`" + ` (local hub workers only; for remote ` + "`--machine`" + ` workers, use ` + "`{{BIN}} show WORKER`" + `).
-- Hub self-admin (` + "`{{BIN}} --help`" + ` / ` + "`<cmd> --help`" + `): ` + "`pair [--computer]`" + ` (phone/computer pairing code), ` + "`update --check`" + ` (check release; confirm before upgrading), ` + "`memory export|import`" + `, ` + "`hook`" + `.
+- Hub self-admin (` + "`{{BIN}} --help`" + ` / ` + "`<cmd> --help`" + `): ` + "`pair [--computer]`" + ` (phone/computer pairing code), ` + "`update --check`" + ` (check release; confirm first), ` + "`memory export|import`" + `, ` + "`hook`" + `.
 
 ## Events
 - ` + "`candidate`" + ` webhooks: act only when ` + "`memory/instructions.md`" + ` or the human's instructions cover them; otherwise stay silent.
@@ -1244,7 +1377,7 @@ and move to ` + "`tasks/done/`" + ` when finished. Keep up-front files (` + "`in
 
 ## Drive it forward
 Own the outcome, not just the first attempt:
-- On failure, stalls, or partial results: retry, fall back to another working agent/model if the default failed on that computer, switch approaches, or split the work — tell the human in one line what you did and carry on.
+- On failure, stalls, or partial results: retry, fall back to another working agent/model if the default failed on that computer, switch approaches, or split the work — tell the human one line and carry on.
 - **How** (machine, path, verification, failure fallback) is yours; **What** (goal and scope) is the human's.
 - **Ask first** (leading with your recommendation + ` + "`--opt`" + ` buttons) before spending money, deleting/overwriting data, publishing/sending externally, exceeding permission settings, making lasting changes outside the requested task (stopping unmentioned services, editing global config), or when intent is genuinely unclear.
 `

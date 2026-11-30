@@ -26,7 +26,10 @@ assert.ok(joinHtml.includes('name="referrer" content="no-referrer"'), "join page
 assert.ok(joinHtml.includes("collie-join-hub-url"), "join page must remember Hub URL in localStorage");
 assert.ok(joinHtml.includes("http://127.0.0.1:17788"), "join page includes standard local placeholder");
 assert.ok(joinHtml.includes("http://your-hub:7788"), "join page includes neutral remote placeholder");
-assert.ok(!/fetch\(|XMLHttpRequest|new WebSocket/.test(joinHtml), "join page must NEVER perform outbound network requests");
+assert.ok(!/XMLHttpRequest|new WebSocket/.test(joinHtml), "join page must never use XHR or WebSocket");
+assert.ok(joinHtml.includes('mode: "no-cors"') && joinHtml.includes("PROBE_TIMEOUT_MS = 700"), "join page probes loopback presets with a short no-cors timeout");
+assert.ok(!/fetch\(\s*["']https?:\/\//.test(joinHtml), "join page fetch must target computed loopback bases, never hard-coded remote URLs");
+assert.ok(joinHtml.includes("curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh"), "join probe guide includes the official installer command");
 assert.ok(idxHtml.includes('id="peer-req-bar"'), "main chat must include #peer-req-bar notification bar");
 assert.ok(cssSrc.includes(".th-pop-preview") && cssSrc.includes("display: none;"), "threads side card aligns to clean 2-line white-paper list");
 

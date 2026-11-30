@@ -529,30 +529,23 @@
     const warn = sum.level === "low" || sum.level === "exhausted";
     const danger = sum.level === "exhausted";
 
+    // The sidebar footer and narrow-rail quota triggers carry only the q-ring,
+    // whose own color/value already encodes low/exhausted state (#t16489): the
+    // former corner badge dots were redundant double encoding and are removed.
     const navBtn = $("#nav-quota");
     const navRing = $("#nav-quota-ring");
-    const navDot = $("#nav-quota-dot");
     if (navBtn) {
       applyRing(navRing, sum.min, sum.level);
       navBtn.title = sum.tooltip;
       navBtn.setAttribute("aria-label", sum.tooltip);
-      if (navDot) {
-        navDot.hidden = !warn;
-        navDot.classList.toggle("is-danger", danger);
-      }
     }
 
     const railBtn = $("#rail-quota");
     const railRing = $("#rail-quota-ring");
-    const railDot = $("#rail-quota-dot");
     if (railBtn) {
       applyRing(railRing, sum.min, sum.level);
       railBtn.title = sum.tooltip;
       railBtn.setAttribute("aria-label", sum.tooltip);
-      if (railDot) {
-        railDot.hidden = !warn;
-        railDot.classList.toggle("is-danger", danger);
-      }
     }
 
     // Mobile main chat header: 0 extra widgets; only a 5px corner dot on ⋯ when <20%.

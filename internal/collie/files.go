@@ -100,6 +100,32 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	fi, err := os.Stat(p)
 	switch {
 	case os.IsNotExist(err):
+		// Multi-repo workspace fallback: a repo-relative path such as
+		// web/app.js clicked under a workspace root ~/agent-workspace may
+		// really live one subdirectory deeper (~/agent-workspace/collie/web/
+		// app.js). Resolve only a unique one-level non-hidden hit; multiple
+		// hits are an ambiguity the UI must surface instead of guessing.
+		if resolved, candidates, found := s.resolveFileSubdirFallback(r); found {
+			if len(candidates) > 1 {
+				shown := make([]string, 0, len(candidates))
+				for _, c := range candidates {
+					shown = append(shown, s.tilde(c))
+				}
+				writeJSON(w, http.StatusNotFound, map[string]any{
+					"error":      "多个子目录下都存在该相对路径，无法自动确定，请改用包含仓库目录的完整路径",
+					"candidates": shown,
+				})
+				return
+			}
+			if len(candidates) == 1 {
+				if fi2, err2 := os.Stat(resolved); err2 == nil && !fi2.IsDir() {
+					p = resolved
+					fi = fi2
+					w.Header().Set("X-Collie-Resolved-Path", url.PathEscape(resolved))
+					break
+				}
+			}
+		}
 		if !s.node && s.herdr != nil {
 			if download && s.tryRemoteDownloadFile(w, r, rawPath) {
 				return
@@ -210,7 +236,7 @@ func (s *Server) tryRemoteDownloadFile(w http.ResponseWriter, r *http.Request, r
 		if err != nil {
 			continue
 		}
-		u := "http://node/api/file?download=1&path=" + url.QueryEscape(rawPath)
+		u := "http://node/api/file?download=1&path=" + url.QueryEscape(rawPath) + fileRelContextSuffix(r)
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
 		if err != nil {
 			continue
@@ -225,7 +251,7 @@ func (s *Server) tryRemoteDownloadFile(w http.ResponseWriter, r *http.Request, r
 		}
 		defer resp.Body.Close()
 		h := w.Header()
-		for _, k := range []string{"Content-Type", "Content-Disposition", "Content-Security-Policy", "Cache-Control", "Content-Length", "X-File-Kind", "X-File-Size", "X-File-Path"} {
+		for _, k := range []string{"Content-Type", "Content-Disposition", "Content-Security-Policy", "Cache-Control", "Content-Length", "X-File-Kind", "X-File-Size", "X-File-Path", "X-Collie-Resolved-Path"} {
 			if v := resp.Header.Get(k); v != "" {
 				h.Set(k, v)
 			}
@@ -255,7 +281,7 @@ func (s *Server) tryRemoteHTMLFile(w http.ResponseWriter, r *http.Request, rawPa
 		if err != nil {
 			continue
 		}
-		u := "http://node/api/file?as=html&path=" + url.QueryEscape(rawPath)
+		u := "http://node/api/file?as=html&path=" + url.QueryEscape(rawPath) + fileRelContextSuffix(r)
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
 		if err != nil {
 			continue
@@ -270,7 +296,7 @@ func (s *Server) tryRemoteHTMLFile(w http.ResponseWriter, r *http.Request, rawPa
 		}
 		defer resp.Body.Close()
 		h := w.Header()
-		for _, k := range []string{"Content-Type", "Content-Security-Policy", "Cache-Control", "X-File-Kind", "X-File-Size", "X-File-Path"} {
+		for _, k := range []string{"Content-Type", "Content-Security-Policy", "Cache-Control", "X-File-Kind", "X-File-Size", "X-File-Path", "X-Collie-Resolved-Path"} {
 			if v := resp.Header.Get(k); v != "" {
 				h.Set(k, v)
 			}
@@ -297,7 +323,7 @@ func (s *Server) tryRemoteVideoFile(w http.ResponseWriter, r *http.Request, rawP
 		if err != nil {
 			continue
 		}
-		u := "http://node/api/file?as=video&path=" + url.QueryEscape(rawPath)
+		u := "http://node/api/file?as=video&path=" + url.QueryEscape(rawPath) + fileRelContextSuffix(r)
 		method := r.Method
 		if method != http.MethodHead {
 			method = http.MethodGet
@@ -321,7 +347,7 @@ func (s *Server) tryRemoteVideoFile(w http.ResponseWriter, r *http.Request, rawP
 		}
 		defer resp.Body.Close()
 		h := w.Header()
-		for _, k := range []string{"Content-Type", "Content-Range", "Accept-Ranges", "Content-Length", "Last-Modified", "Content-Security-Policy", "Cache-Control", "X-File-Kind", "X-File-Size", "X-File-Path"} {
+		for _, k := range []string{"Content-Type", "Content-Range", "Accept-Ranges", "Content-Length", "Last-Modified", "Content-Security-Policy", "Cache-Control", "X-File-Kind", "X-File-Size", "X-File-Path", "X-Collie-Resolved-Path"} {
 			if v := resp.Header.Get(k); v != "" {
 				h.Set(k, v)
 			}

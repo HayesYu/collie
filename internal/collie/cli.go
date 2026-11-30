@@ -816,6 +816,9 @@ func parsePeerConfig(args []string) (payload map[string]any, hasUpdate bool, err
 		if n == "" {
 			return nil, false, fmt.Errorf("--name must not be empty")
 		}
+		if r := []rune(n); len(r) > peerHubNameMaxRunes {
+			return nil, false, fmt.Errorf("--name 最长 %d 个字符（当前 %d 个 rune），请缩短名片昵称后重试（网页名片输入框上限同为 %d）", peerHubNameMaxRunes, len(r), peerHubNameMaxRunes)
+		}
 		payload["hub_name"] = n
 	}
 	if seen["mode"] {

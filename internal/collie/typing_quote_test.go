@@ -151,7 +151,10 @@ const locatePos = htmlSrc.indexOf('id="td-locate-root"');
 const widenPos = htmlSrc.indexOf('id="td-widen"');
 const closePos = htmlSrc.indexOf('id="td-close"');
 assert.ok(locatePos > 0 && widenPos > locatePos && closePos > widenPos, "#td-widen sits immediately left of #td-close");
-assert.ok(/@media\s*\(max-width:\s*1000px\)[\s\S]*?\.td-widen\s*\{\s*display:\s*none;\s*\}/.test(cssSrc), ".td-widen hidden at <=1000px");
+// #td-widen is the desktop side-by-side widen toggle. It must be hidden in
+// the iPad-overlay-and-narrower regime (<=1180px), the same threshold the
+// runtime widen cases below use (1024 exits wide mode; 1220/1440 keep it).
+assert.ok(/@media\s*\(max-width:\s*1180px\)[\s\S]*?\.td-widen\s*\{\s*display:\s*none;\s*\}/.test(cssSrc), ".td-widen hidden at <=1180px");
 assert.ok(cssSrc.includes("#super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }"), "main chat rows isolate layout and style containment");
 assert.ok(!/#super-thread\s*>\s*\.say:nth-last-child[\s\S]*?content-visibility:\s*auto/.test(cssSrc), "main chat rows must NOT use content-visibility: auto above the viewport");
 assert.ok(/\.viewer\.chatbg\s*\{[^}]*overscroll-behavior-y:\s*contain/.test(cssSrc), "main chat scroller contains vertical overscroll");

@@ -812,10 +812,39 @@ func TestParsePeerConfigAndToggle(t *testing.T) {
 		t.Fatalf("parsePeerConfig --disable: payload=%v hasUpdate=%v err=%v", payload, hasUpdate, err)
 	}
 
+	// --name rune cap must match the web maxlength=40 / backend cap:
+	// exactly 40 runes is accepted (including multibyte names), 41 is a
+	// clear error instead of silent truncation.
+	name40ASCII := strings.Repeat("a", peerHubNameMaxRunes)
+	payload, hasUpdate, err = parsePeerConfig([]string{"--name", name40ASCII})
+	if err != nil || !hasUpdate || payload["hub_name"] != name40ASCII {
+		t.Fatalf("parsePeerConfig --name with %d ASCII runes failed: payload=%+v err=%v", peerHubNameMaxRunes, payload, err)
+	}
+	name40CJK := strings.Repeat("边", peerHubNameMaxRunes)
+	payload, hasUpdate, err = parsePeerConfig([]string{"--name", name40CJK})
+	if err != nil || !hasUpdate || payload["hub_name"] != name40CJK {
+		t.Fatalf("parsePeerConfig --name with %d CJK runes failed: payload=%+v err=%v", peerHubNameMaxRunes, payload, err)
+	}
+	for _, tooLong := range []string{strings.Repeat("a", peerHubNameMaxRunes+1), strings.Repeat("边", peerHubNameMaxRunes+1)} {
+		_, _, err := parsePeerConfig([]string{"--name", tooLong})
+		if err == nil {
+			t.Fatalf("parsePeerConfig --name with %d runes expected error, got nil", len([]rune(tooLong)))
+		}
+		if !strings.Contains(err.Error(), "40") {
+			t.Fatalf("parsePeerConfig --name overlong error should state the 40-rune limit, got: %v", err)
+		}
+	}
+	// Surrounding whitespace is trimmed before the rune count.
+	payload, hasUpdate, err = parsePeerConfig([]string{"--name", "  " + name40CJK + "  "})
+	if err != nil || !hasUpdate || payload["hub_name"] != name40CJK {
+		t.Fatalf("parsePeerConfig --name trims before length check: payload=%+v err=%v", payload, err)
+	}
+
 	// Validation failures.
 	for _, bad := range [][]string{
 		{"--enable", "--disable"},
 		{"--name", "   "},
+		{"--name", strings.Repeat("x", peerHubNameMaxRunes+1)},
 		{"--mode", ""},
 		{"--mode", "auto"},
 		{"extra-arg"},

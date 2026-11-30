@@ -3743,6 +3743,7 @@
 
     document.body.classList.toggle("reading-file", next === "file");
     document.body.classList.toggle("show-main", !!next);
+    ensureDockedSidebarInteractive();
     const colEl = $("#v-collie");
     const wasCollieParked = !!colEl?.classList?.contains("is-parked");
     // Sync notebook steady state BEFORE revealing #v-collie so returning from another route
@@ -3999,6 +4000,53 @@
   const ICON_TD_LOCATE = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>`;
   const ICON_TD_USER = `<svg viewBox="0 0 64 64" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.2 24.4c.4-6.8 5.2-11.2 14.4-11.4 7.2-.2 12.2 2.5 13.8 8.3"/><path d="M18.2 24.4c9.2-3.2 22.2-4.2 35-2.4"/><path d="M43.2 21.5c.2 2.4.8 4.2 3.6 7.4.6.7.1 1.7-.9 2l-2 .5c.2 2.8-.8 5.2-3.6 6.4-2.8 1.2-6.4 1-9.2-.3"/><path d="M20.2 24c-1.6 3.8-1.2 7.8 1.8 10.4"/><path d="M24.2 35.2c.2 2.4-.2 4.6-.8 6.4-5.4 2-9.2 5.8-10.9 11.9"/><path d="M23.4 41.6c4.2 3.6 10.2 3.8 15.2.6 4.6 2.1 8.5 5.6 10.9 11.3"/></g><circle cx="39.4" cy="27.2" r="1.45" fill="currentColor" stroke="none"/></svg>`;
   const entryKey = (e) => (e && (e.id || e._localId)) || "";
+  // @@MSG_GROUP_BOUNDARY_START@@
+  // Consecutive Collie rows stay merged (avatar rail quiet, cont rhythm) only
+  // while they are the same reply run: same reply anchor, no decision/check
+  // card on either side, no rendered quote bar on the later row, and inside
+  // the shared 10-minute window. Any other boundary is a new independent row
+  // (avatar restored, full thread rhythm). Pure descriptor logic; the Go UI
+  // contract test extracts this marked block and table-tests it in Node.
+  const COLLIE_CONT_MAX_GAP_MS = 10 * 60 * 1000;
+  function collieQuoteTargetKey(re) {
+    if (!re || typeof re !== "object") return "";
+    if (re.entry) return "entry:" + re.entry;
+    if (re.worker) return "worker:" + re.worker;
+    const who = String(re.who || "").trim();
+    const text = String(re.text || "").trim().slice(0, 80);
+    return who || text ? "quote:" + who + "|" + text : "";
+  }
+  function collieEntryHasDecisionCard(e) {
+    return !!e && e.role === "collie" &&
+      ((Array.isArray(e.options) && e.options.length > 0) || !!e.check);
+  }
+  // prev/cur are plain descriptors: { role, key, at, re, hasDecisionCard,
+  // quoteVisible, hasThreadEntry }. Returns { join: boolean, reason: string }.
+  function collieGroupBoundary(prev, cur) {
+    if (!cur || cur.role !== "collie") return { join: false, reason: "not-collie" };
+    if (!prev || prev.role !== "collie") return { join: false, reason: "not-consecutive" };
+    if (prev.hasThreadEntry) return { join: false, reason: "thread-entry" };
+    if (cur.hasDecisionCard) return { join: false, reason: "decision-card-current" };
+    if (prev.hasDecisionCard) return { join: false, reason: "decision-card-prev" };
+    if (cur.quoteVisible) return { join: false, reason: "quote-bar" };
+    const curTarget = collieQuoteTargetKey(cur.re);
+    const prevTarget = collieQuoteTargetKey(prev.re);
+    // A quote pointing at the immediately previous Collie row is the
+    // redundant self-quote analyzeQuote suppresses; it stays in the group.
+    const redundantSelfQuote = !!cur.re && !!cur.re.entry && cur.re.entry === prev.key;
+    if (!redundantSelfQuote) {
+      if (curTarget && prevTarget && curTarget !== prevTarget) {
+        return { join: false, reason: "reply-target" };
+      }
+      if (curTarget && !prevTarget) return { join: false, reason: "reply-target" };
+    }
+    const gap = (cur.at || 0) - (prev.at || 0);
+    if (cur.at && prev.at && gap > COLLIE_CONT_MAX_GAP_MS) {
+      return { join: false, reason: "time-gap" };
+    }
+    return { join: true, reason: "same-run" };
+  }
+  // @@MSG_GROUP_BOUNDARY_END@@
   const threadWhoLabel = (e) => (e?.role === "user" ? tx("common.you", "你") : "Collie");
   const isWorkerActiveStatus = (w) => !!w && !w.ended && ["working", "starting", "waiting", "blocked"].includes(w.status);
   const META_PAREN_TOKEN_RE = /^(?:claude|codex|agy|antigravity|doubao|cursor|pi|omp|oh-my-pi|shell|hub|local|mac|macbook|devbox|linux|darwin|amd64|arm64|worker|agent|main|worktree|v?\d+(?:\.\d+)*|#t\d+|t\d+)$/i;
@@ -7689,7 +7737,7 @@
             return `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_CHK}<span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}</button>`;
           }).join("")}</div>`;
         };
-        let prevCollieRoot = "", prevCollieHasEntry = false;
+        let prevCollieInfo = null;
         for (let ei = 0; ei < allEntries.length; ei++) {
           const e = allEntries[ei];
           if (isHiddenSuperEntry(e)) continue;
@@ -7702,8 +7750,7 @@
               render: () => `<div class="unread-sep" id="unread-sep" data-first-unread="${esc(uId)}" role="separator" aria-label="${esc(tx("collie.unreadSep", "以下为未读消息"))}"><span>${esc(tx("collie.unreadSep", "以下为未读消息"))}</span></div>`,
             });
             prev = "";
-            prevCollieRoot = "";
-            prevCollieHasEntry = false;
+            prevCollieInfo = null;
           }
           const at = +new Date(e.at) || 0;
           const talk = e.role === "user" || e.role === "collie";
@@ -7716,8 +7763,7 @@
               render: () => `<div class="time-sep">${esc(tLabel)}</div>`,
             });
             prev = "";
-            prevCollieRoot = "";
-            prevCollieHasEntry = false;
+            prevCollieInfo = null;
           }
           if (at) lastAt = at;
           const pinned = !!(e.id && pinIds.has(e.id));
@@ -7725,20 +7771,36 @@
           const showEntry = !!(eKey && threadInfo.showEntryOn.has(eKey));
           const teRoot = showEntry ? (threadInfo.msgToRoot.get(eKey) || "") : "";
           const teCount = teRoot ? (threadInfo.threads.get(teRoot)?.replyCount || 0) : 0;
-          const hasNewQuote = e.role === "collie" && !!(e.re && (!e.re.entry || e.re.entry !== lastCollie));
-          const sameCollieTopic = !!(eRoot && prevCollieRoot && eRoot === prevCollieRoot);
-          const cont = e.role === "collie" && prev === "collie" && !prevCollieHasEntry && !(hasNewQuote && !sameCollieTopic);
+          const qi = (e.role === "user" || e.role === "collie") ? analyzeQuote(e, ei) : null;
+          const hasDecisionCard = e.role === "collie" &&
+            ((Array.isArray(e.options) && e.options.length > 0) || !!e.check);
+          const curCollieInfo = e.role === "collie" ? {
+            role: "collie",
+            key: eKey,
+            at,
+            re: e.re || null,
+            hasDecisionCard,
+            quoteVisible: !!qi,
+          } : null;
+          const boundary = e.role === "collie"
+            ? collieGroupBoundary(prevCollieInfo, curCollieInfo)
+            : { join: false, reason: "not-collie" };
+          const cont = e.role === "collie" && prev === "collie" && boundary.join;
           prev = e.role;
           if (e.role === "collie") {
-            prevCollieRoot = eRoot;
-            prevCollieHasEntry = !!(teRoot && teCount > 0);
+            prevCollieInfo = {
+              role: "collie",
+              key: eKey,
+              at,
+              re: e.re || null,
+              hasDecisionCard,
+              hasThreadEntry: !!(teRoot && teCount > 0),
+            };
           } else {
-            prevCollieRoot = "";
-            prevCollieHasEntry = false;
+            prevCollieInfo = null;
           }
 
           if (e.role === "user") {
-            const qi = analyzeQuote(e, ei);
             const qSig = qi ? qi.sig : "";
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const vidVerSig = VIDEO_EXT.test(e.text || "") ? `|vf:${failedMediaVideosVer}` : "";
@@ -7778,10 +7840,8 @@
             });
             lastUser = eKey; sinceUser = 0; lastEvent = ""; lastEventId = ""; sinceCollie++;
           } else if (e.role === "collie") {
-            const qi = analyzeQuote(e, ei);
             const qSig = qi ? qi.sig : "";
-            const hasOptsField = (Array.isArray(e.options) && e.options.length > 0) || !!e.check;
-            const optsHtml = hasOptsField ? replyOptsMarkup(e, ei, allEntries, pendIds) : "";
+            const optsHtml = hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, pendIds) : "";
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const artifactsHtml = renderEntryArtifacts(e, "");
             const claps = effectiveClaps(e.id, e);
@@ -12527,7 +12587,10 @@
 
   function peerDataSig(pr) {
     if (!pr) return "";
-    return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.enabled !== false, pr.peers || [], pr.blocklist || []]);
+    // default_mode is part of the card's persisted settings: CLI / another
+    // device may change it while this modal is open, so the signature must
+    // cover it or refreshPeerModalData() would never re-sync genMode.
+    return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.enabled !== false, pr.default_mode || "", pr.peers || [], pr.blocklist || []]);
   }
 
   function preloadPeerQRImage(url) {
@@ -12559,6 +12622,15 @@
       peersPayload = pr;
       d.data = pr;
       d._dataSig = nextSig;
+      // Mirror the persisted default_mode (e.g. changed via `collie peer
+      // config --mode` or another device). Never clobber an in-flight pick
+      // whose settings POST has not settled yet.
+      if (!d.defaultModeSaving) {
+        const serverMode = peerModeInfo(pr?.default_mode).id;
+        if (serverMode && serverMode !== d.genMode) {
+          d.genMode = serverMode;
+        }
+      }
       if (!d.editingHubName) {
         d.hubNameInput = pr.hub_name || "";
         const nameInput = $("#peer-hub-name");
@@ -12571,8 +12643,10 @@
     } catch {}
   }
 
+  // Returns true when the card is available (cache hit or fresh fetch),
+  // false when the fetch failed or the modal/sequence was superseded.
   async function ensurePeerInvite(reset = false) {
-    if (!intModal?.open || intModalKind !== "peers" || !intModalDraft) return;
+    if (!intModal?.open || intModalKind !== "peers" || !intModalDraft) return false;
     const d = intModalDraft;
     const hubNameKey = d.data?.hub_name || d.hubNameInput || "";
     const cacheKey = `${hubNameKey}|${d.genMode}`;
@@ -12584,7 +12658,7 @@
         d.inviteLoading = false;
         d.inviteErr = "";
         patchPeerQRCard();
-        return;
+        return true;
       }
     }
     const seq = ++d.inviteSeq;
@@ -12592,12 +12666,19 @@
     d.inviteErr = "";
     patchPeerQRCard();
     try {
-      const inv = await api("/api/super/peers/invite", { body: { mode: d.genMode, reset: !!reset } });
-      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return;
+      // Do NOT send `mode` here on plain card open/refresh: the invite
+      // endpoint inherits the persisted peer_card_mode (written by
+      // POST /api/super/peers/settings or `collie peer config --mode`).
+      // Sending the draft's optimistic genMode (hardcoded "advise" before
+      // this fix) overwrote a CLI-selected propose/notify the moment the
+      // card page was opened. Explicit mode changes go through the settings
+      // endpoint first (see the default-mode popover handler).
+      const inv = await api("/api/super/peers/invite", { body: { reset: !!reset } });
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return false;
       const qrTarget = peerInviteJoinURL(inv) || inv?.invite_code || "";
       const qrSrc = qrTarget ? `/api/qr?text=${encodeURIComponent(qrTarget)}` : "";
       if (qrSrc) await preloadPeerQRImage(qrSrc);
-      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return;
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return false;
       if (reset) {
         d.invitesByMode = {};
         d.resetConfirm = false;
@@ -12608,11 +12689,13 @@
       d.inviteErr = "";
       patchPeerQRCard();
       if (reset) toast(tx("peer.resetToast", "已重置名片密钥，旧链接已失效"));
+      return true;
     } catch (err) {
-      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return;
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return false;
       d.inviteLoading = false;
       d.inviteErr = err.message;
       patchPeerQRCard();
+      return false;
     }
   }
 
@@ -12645,7 +12728,11 @@
       _dataSig: peerDataSig(data),
       _mounted: false,
       tab, // friends | card | add
-      genMode: "advise",
+      // Echo the hub's persisted default reception mode (CLI `peer config
+      // --mode` / settings API). peerModeInfo normalizes unknown values to
+      // the "advise" fallback, matching the backend default.
+      genMode: peerModeInfo(data?.default_mode).id,
+      defaultModeSaving: false,
       hubNameInput: data?.hub_name || "",
       editingHubName: false,
       savingHubName: false,
@@ -13030,11 +13117,51 @@
         if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
 
         if (tgt.kind === "default") {
-          if (d.genMode === next) return;
+          if (d.genMode === next || d.defaultModeSaving) return;
+          const prevMode = d.genMode || "advise";
+          d.defaultModeSaving = true;
+          // Optimistic echo so the label and popover selection move at once.
           d.genMode = next;
           patchPeerQRCard();
-          await ensurePeerInvite(false);
-          toast(tx("peer.defaultModeSaved", "默认接待方式已设为「{mode}」", { mode: peerModeInfo(next).short }));
+          try {
+            // Persist the default mode through the settings contract (same
+            // endpoint `collie peer config --mode` uses), then refresh the
+            // card. The invite call itself no longer carries a mode.
+            const res = await api("/api/super/peers/settings", { method: "POST", body: { default_mode: next } });
+            const savedMode = peerModeInfo(res?.default_mode || next).id;
+            d.genMode = savedMode;
+            if (d.data) d.data.default_mode = savedMode;
+            // The settings response omits the peer list; re-fetch the full
+            // payload so signature/list stay aligned with server truth.
+            const pr = await api("/api/super/peers").catch(() => null);
+            if (pr && intModal?.open && intModalKind === "peers" && intModalDraft === d) {
+              peersPayload = pr;
+              d.data = pr;
+              d.genMode = peerModeInfo(pr?.default_mode || savedMode).id;
+            }
+            d._dataSig = peerDataSig(d.data);
+            const cardOk = await ensurePeerInvite(false);
+            if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
+            if (!cardOk) {
+              // The mode is persisted, but the card/QR refresh failed: say so
+              // explicitly instead of claiming the whole switch succeeded.
+              toast(tx("peer.defaultModeCardRefreshFailed", "默认模式已保存，但名片刷新失败，请点名片上的重试"), "attn");
+            } else {
+              toast(tx("peer.defaultModeSaved", "默认接待方式已设为「{mode}」", { mode: peerModeInfo(d.genMode).short }));
+            }
+          } catch (err) {
+            if (intModalDraft === d) {
+              // Persistence failed: roll the optimistic selection back and
+              // surface the real error — never show the success toast.
+              d.genMode = prevMode;
+              if (d.data) d.data.default_mode = prevMode;
+              d._dataSig = peerDataSig(d.data);
+              patchPeerQRCard();
+            }
+            toast(err?.message || tx("peer.defaultModeSaveFailed", "默认接待方式保存失败，请稍后重试"), "attn");
+          } finally {
+            d.defaultModeSaving = false;
+          }
         } else if (tgt.kind === "add") {
           d.pairMode = next;
           patchPeerScanPanel();
@@ -19102,8 +19229,18 @@
 
   const WORKER_EVENT_WRAP_RE = /^\[collie\]\s+\d+\s+new\s+events?(?:\s*\([^)]*\))?\s*\n+/i;
   const WORKER_TRIGGER_HEAD_RE = /^#(t\d+)\s*·\s*([^\n]+)\n/;
+  // Light Worker follow-up batches (post fix-worker-brief-wrap): the wrap names
+  // follow-ups only and each section header carries just "#id · HH:MM".
+  const WORKER_FOLLOW_WRAP_RE = /^\[collie\]\s+(?:Follow-up for this task|\d+\s+follow-ups for this task\s*\([^)]*\))\s*\n+/i;
+  const WORKER_FOLLOW_HEAD_RE = /^#(t\d+)\s*·\s*(\d{1,2}:\d{2})\s*\n/;
+  const WORKER_FOLLOW_SECTION_RE = /\n*#(t\d+)\s*·\s*\d{1,2}:\d{2}\s*\n/g;
   const WORKER_BRIEF_HEAD_RE = /^You are worker "([^"]+)", managed by Collie \([^)]+\)\.\s*Your task:\s*\n*/i;
   const WORKER_BRIEF_FOOT_RE = /\n+How this works:\s*\n[\s\S]*Collie relays between you and the human[\s\S]*$/i;
+  // Task-first briefs (post fix-worker-brief-wrap): the task body leads and the
+  // stable "Local collaboration notes for worker … (thread …):" footer closes
+  // the prompt. Stripping that footer leaves the clean task for the bubble.
+  // In a mixed batch the footer is followed by another "#id · time" section.
+  const WORKER_BRIEF_FOOT_NEW_RE = /\n+Local collaboration notes for worker\s+"([^"]+)"\s*\(thread\s+[^)]+\)\s*:\s*\n[\s\S]*?(?=\n*#t\d+\s*·\s*\d{1,2}:\d{2}\s*\n|$)/i;
   const WORKER_SPILLED_TAIL_RE = /(?:\s*(?:…|\.\.\.)\s*)?\[spilled;\s*run\s+`?(?:[^\s`]*\/)?collie\s+show\s+([a-z0-9_-]+)`?\]\s*$/i;
   const WORKER_MD_SIGNAL_RE = /(?:^|\n)\s*(?:#{1,4}\s|[-*+]\s|\d+\.\s|>\s|```)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]]+\]\(https?:\/\//m;
 
@@ -19132,6 +19269,7 @@
     let body = String(raw || "").replace(/\r\n/g, "\n").trim();
     let isEventEnvelope = false;
     let isTaskBrief = false;
+    let isWorkerFollow = false;
     let triggerId = "";
     let time = "";
     let spilled = false;
@@ -19151,10 +19289,37 @@
       body = body.replace(/^  /gm, "").trim();
     }
 
+    // New light Worker follow-up batches: strip the "[collie] Follow-up …"
+    // wrap and the first "#id · HH:MM" section header; remaining section
+    // headers are removed after the brief-footer pass below.
+    if (WORKER_FOLLOW_WRAP_RE.test(body)) {
+      isWorkerFollow = true;
+      isEventEnvelope = true;
+      body = body.replace(WORKER_FOLLOW_WRAP_RE, "").trimStart();
+      const headM = WORKER_FOLLOW_HEAD_RE.exec(body);
+      if (headM) {
+        triggerId = headM[1] || "";
+        time = headM[2] || "";
+        body = body.slice(headM[0].length).trim();
+      }
+    }
+
     if (WORKER_BRIEF_HEAD_RE.test(body)) {
       isTaskBrief = true;
       body = body.replace(WORKER_BRIEF_HEAD_RE, "").trim();
       body = body.replace(WORKER_BRIEF_FOOT_RE, "").trim();
+    }
+
+    // New task-first brief: remove the trailing collaboration footer before the
+    // spill-tail detection so an oversized brief still restores fullTask.
+    const newFootM = WORKER_BRIEF_FOOT_NEW_RE.exec(body);
+    if (newFootM) {
+      isTaskBrief = true;
+      body = body.slice(0, newFootM.index).trim();
+    }
+
+    if (isWorkerFollow) {
+      body = body.replace(WORKER_FOLLOW_SECTION_RE, "\n\n").replace(/\n{3,}/g, "\n\n").trim();
     }
 
     const spillM = WORKER_SPILLED_TAIL_RE.exec(body);
@@ -20015,17 +20180,50 @@
   const CSV_MAX_PARSE_ROWS = 5000;
   const CSV_PAGE_SIZE = 100;
   const CSV_NUM_RE = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
-  const htmlFileURL = (path, machine = "") => {
+  // Relative-path fallback context for clicks originating in a Worker/Thread
+  // drawer: the clicked spelling is repo-relative (e.g. web/app.js) and the
+  // drawer knows the workspace cwd (e.g. ~/agent-workspace). When the direct
+  // cwd/rel join misses, the backend scans exactly one level of non-hidden
+  // subdirectories for a unique hit and announces the real path via
+  // X-Collie-Resolved-Path; multiple hits come back as a 404 JSON body with
+  // a candidates list and must be surfaced instead of guessed.
+  function fileRelContextFromOpts(opts = {}) {
+    const cwd = String(opts.cwd || "").trim();
+    const rel = String(opts.rawRelPath || "").trim();
+    return cwd && rel ? { cwd, rel } : null;
+  }
+  function fileRelQuerySuffix(relCtx) {
+    if (!relCtx || !relCtx.cwd || !relCtx.rel) return "";
+    return "&cwd=" + encodeURIComponent(relCtx.cwd) + "&rel=" + encodeURIComponent(relCtx.rel);
+  }
+  function ambiguousSubdirError(body) {
+    const candidates = body && Array.isArray(body.candidates)
+      ? body.candidates.map((c) => String(c == null ? "" : c)).filter(Boolean)
+      : [];
+    if (candidates.length > 1) {
+      return Object.assign(
+        new Error(tx("file.subdirAmbiguous", "多个子目录中都存在该相对路径，无法自动确定，请改用包含仓库目录的完整路径：{paths}", { paths: candidates.join("、") })),
+        { candidates }
+      );
+    }
+    return null;
+  }
+  function resolvedPathFromHeaders(res) {
+    const v = res.headers.get("X-Collie-Resolved-Path");
+    if (!v) return "";
+    try { return decodeURIComponent(v); } catch { return v; }
+  }
+  const htmlFileURL = (path, machine = "", relQS = "") => {
     if (typeof window.__collieDemoHtmlUrl === "function") {
       const u = window.__collieDemoHtmlUrl(path);
       if (u) return u;
     }
-    return `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}&as=html`;
+    return `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}&as=html${relQS}`;
   };
-  const videoFileURL = (path, machine = "") => `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}&as=video`;
-  async function probeVideoFile(path, tries = fileTries()) {
+  const videoFileURL = (path, machine = "", relQS = "") => `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}&as=video${relQS}`;
+  async function probeVideoFile(path, tries = fileTries(), relQS = "") {
     for (const m of tries) {
-      const q = videoFileURL(path, m);
+      const q = videoFileURL(path, m, relQS);
       const r = routeReq(q);
       const res = await authFetch(r.url, {
         method: "HEAD",
@@ -20043,6 +20241,7 @@
         tooBig: false,
         size: +res.headers.get("X-File-Size") || +res.headers.get("Content-Length") || 0,
         path: decodeURIComponent(res.headers.get("X-File-Path") || path),
+        resolvedPath: resolvedPathFromHeaders(res),
         machine: m,
       };
     }
@@ -20214,19 +20413,26 @@
     });
     return { headers, rows, colCount, capped };
   }
-  async function fetchHtmlFile(path, tries = fileTries()) {
+  async function fetchHtmlFile(path, tries = fileTries(), relQS = "") {
     for (const m of tries) {
-      const q = `/api/file?path=${encodeURIComponent(path)}${m ? "&machine=" + encodeURIComponent(m) : ""}&as=html`;
+      const q = `/api/file?path=${encodeURIComponent(path)}${m ? "&machine=" + encodeURIComponent(m) : ""}&as=html${relQS}`;
       const r = routeReq(q);
       const res = await authFetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" }, !!r.hub);
       if (res.status === 401 && !r.hub) { showLogin(); throw new Error("unauthorized"); }
-      if (res.status === 404) continue;
+      if (res.status === 404) {
+        let body = null;
+        try { body = await res.json(); } catch {}
+        const amb = ambiguousSubdirError(body);
+        if (amb) throw amb;
+        continue;
+      }
       if (!res.ok) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || tx("file.cantOpenHtml", "打不开这个 HTML 文件")); }
       const htmlText = await res.text();
       return {
         kind: "html",
         size: +res.headers.get("X-File-Size") || new Blob([htmlText]).size,
         path: decodeURIComponent(res.headers.get("X-File-Path") || path),
+        resolvedPath: resolvedPathFromHeaders(res),
         htmlText,
         machine: m,
       };
@@ -20434,15 +20640,23 @@
       return (id.startsWith("h:") ? hist.find((h) => h.id === id.slice(2)) : ext.find((x) => x.id === id))?.machine;
     }
   }
-  async function fetchFile(path, machine) {
-    const q = `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}${IMG_EXT.test(path) ? "&as=image" : ""}`;
+  async function fetchFile(path, machine, relQS = "") {
+    const q = `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}${IMG_EXT.test(path) ? "&as=image" : ""}${relQS}`;
     const r = routeReq(q);
     const res = await authFetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" }, !!r.hub);
     if (res.status === 401 && !r.hub) { showLogin(); throw new Error("unauthorized"); }
-    if (res.status === 404) return null;
+    if (res.status === 404) {
+      let body = null;
+      try { body = await res.json(); } catch {}
+      const amb = ambiguousSubdirError(body);
+      if (amb) throw amb;
+      return null;
+    }
     if (!res.ok) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || tx("file.cantOpen", "打不开这个文件")); }
     return { kind: res.headers.get("X-File-Kind"), size: +res.headers.get("X-File-Size") || 0,
-      path: decodeURIComponent(res.headers.get("X-File-Path") || path), blob: await res.blob(), machine };
+      path: decodeURIComponent(res.headers.get("X-File-Path") || path),
+      resolvedPath: resolvedPathFromHeaders(res),
+      blob: await res.blob(), machine };
   }
   // Where the message came from first, then the hub, then every other computer.
   const fileTries = (preferMachine = null) => {
@@ -20450,32 +20664,32 @@
     const head = preferMachine !== null && preferMachine !== undefined ? [preferMachine] : [];
     return [...new Set([...head, fileContextMachine() ?? "", "", ...ms])];
   };
-  async function findFile(path, tries = fileTries()) {
-    for (const m of tries) { const f = await fetchFile(path, m); if (f) return f; }
+  async function findFile(path, tries = fileTries(), relQS = "") {
+    for (const m of tries) { const f = await fetchFile(path, m, relQS); if (f) return f; }
     return null;
   }
-  async function findFileCandidates(candidates, tries = fileTries()) {
+  async function findFileCandidates(candidates, tries = fileTries(), relQS = "") {
     for (const m of tries) {
       for (const p of candidates) {
-        const f = await fetchFile(p, m);
+        const f = await fetchFile(p, m, relQS);
         if (f) return { file: f, reqPath: p };
       }
     }
     return null;
   }
-  async function fetchHtmlFileCandidates(candidates, tries = fileTries()) {
+  async function fetchHtmlFileCandidates(candidates, tries = fileTries(), relQS = "") {
     for (const m of tries) {
       for (const p of candidates) {
-        const hf = await fetchHtmlFile(p, [m]);
+        const hf = await fetchHtmlFile(p, [m], relQS);
         if (hf) return { file: hf, reqPath: p };
       }
     }
     return null;
   }
-  async function probeVideoFileCandidates(candidates, tries = fileTries()) {
+  async function probeVideoFileCandidates(candidates, tries = fileTries(), relQS = "") {
     for (const m of tries) {
       for (const p of candidates) {
-        const vf = await probeVideoFile(p, [m]);
+        const vf = await probeVideoFile(p, [m], relQS);
         if (vf) return { file: vf, reqPath: p };
       }
     }
@@ -20718,6 +20932,9 @@
     const rawInput = String(path || "").trim();
     const candidates = opts.invalid ? [] : buildFileOpenCandidates(rawInput, opts);
     const primaryPath = candidates[0] || rawInput;
+    // cwd/rel context for the backend one-level subdir fallback (Worker
+    // drawer clicks under a multi-repo workspace root).
+    const relQS = fileRelQuerySuffix(fileRelContextFromOpts(opts));
     if (!opts.invalid && IMG_EXT.test(primaryPath)) { openLightbox([{ path: primaryPath }], 0); return; }
     const body = $("#fv-body");
     if (opts.fromFileNav && !opts.invalid && fvCur) {
@@ -20732,10 +20949,10 @@
       if (prevEntry) {
         fileNavStack.push(prevEntry);
         if (fileNavStack.length > FILE_NAV_MAX) fileNavStack.shift();
-        if (isDrawerReturnStackEnabled()) pushDrawerHistoryDepth(totalDrawerReturnDepth());
+        if (isDrawerHistorySyncEnabled()) pushDrawerHistoryDepth(totalDrawerReturnDepth());
       }
     } else if (!opts.restoringFileNav) {
-      if (fileNavStack.length && isDrawerReturnStackEnabled() && !drawerReturnStack.length && currentDrawerHistoryDepth() > 0) {
+      if (fileNavStack.length && isDrawerHistorySyncEnabled() && !drawerReturnStack.length && currentDrawerHistoryDepth() > 0) {
         drawerHistoryGen++;
       }
       fileNavStack = [];
@@ -20749,7 +20966,7 @@
     const isHtml = HTML_EXT.test(primaryPath);
     const isVideo = VIDEO_EXT.test(primaryPath);
     const vExt = isVideo ? (cleanAttachName(primaryPath).split(".").pop() || "mp4").toUpperCase() : "";
-    syncFileBar("fv", { isHtml, langLabel: isHtml ? "HTML" : vExt, wideHref: opts.invalid ? "" : (isHtml ? htmlFileURL(primaryPath, initMachine) : wideFileHash(primaryPath, initMachine)) });
+    syncFileBar("fv", { isHtml, langLabel: isHtml ? "HTML" : vExt, wideHref: opts.invalid ? "" : (isHtml ? htmlFileURL(primaryPath, initMachine, relQS) : wideFileHash(primaryPath, initMachine)) });
     $("#fv-name").textContent = cleanAttachName(primaryPath || rawInput);
     $("#fv-path").textContent = primaryPath || rawInput;
     $("#fv-path").title = primaryPath || rawInput;
@@ -20765,11 +20982,11 @@
     if (isVideo) {
       let hit = null;
       try {
-        hit = await probeVideoFileCandidates(candidates, tries);
+        hit = await probeVideoFileCandidates(candidates, tries, relQS);
       } catch (e) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { allowNavBack: true }); return; }
       if (seq !== fileSeq) return;
       if (!hit) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { allowNavBack: true }); return; }
-      const vf = hit.file, usedPath = hit.reqPath;
+      const vf = hit.file, usedPath = vf.resolvedPath || vf.path || hit.reqPath;
       const where = (state.machines || []).length > 1 || vf.machine ? machineName(vf.machine) + " · " : "";
       $("#fv-path").textContent = where + vf.path + (vf.size ? " · " + fmtSize(vf.size) : "");
       $("#fv-path").title = vf.path;
@@ -20799,11 +21016,11 @@
     if (isHtml) {
       let hit = null;
       try {
-        hit = await fetchHtmlFileCandidates(candidates, tries);
+        hit = await fetchHtmlFileCandidates(candidates, tries, relQS);
       } catch (e) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { allowNavBack: true }); return; }
       if (seq !== fileSeq) return;
       if (!hit) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { allowNavBack: true }); return; }
-      const hf = hit.file, usedPath = hit.reqPath;
+      const hf = hit.file, usedPath = hf.resolvedPath || hf.path || hit.reqPath;
       const where = (state.machines || []).length > 1 || hf.machine ? machineName(hf.machine) + " · " : "";
       $("#fv-path").textContent = where + hf.path + " · " + fmtSize(hf.size);
       $("#fv-path").title = hf.path;
@@ -20825,11 +21042,11 @@
     }
     let hit = null;
     try {
-      hit = await findFileCandidates(candidates, tries);
+      hit = await findFileCandidates(candidates, tries, relQS);
     } catch (e) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { allowNavBack: true }); return; }
     if (seq !== fileSeq) return;
     if (!hit) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { allowNavBack: true }); return; }
-    const f = hit.file, usedPath = hit.reqPath;
+    const f = hit.file, usedPath = f.resolvedPath || f.path || hit.reqPath;
     const where = (state.machines || []).length > 1 || f.machine ? machineName(f.machine) + " · " : "";
     $("#fv-path").textContent = where + f.path + " · " + fmtSize(f.size);
     $("#fv-path").title = f.path;
@@ -23006,7 +23223,8 @@
       return ret ? { ...extra, returnTo: ret } : (Object.keys(extra).length ? extra : undefined);
     }
     if (el.closest?.("#worker-drawer")) {
-      return { ...extra, preserveReturnStack: true };
+      const ret = captureWorkerReturnTo();
+      return ret ? { ...extra, returnTo: ret } : { ...extra, preserveReturnStack: true };
     }
     return Object.keys(extra).length ? extra : undefined;
   }
@@ -23154,6 +23372,10 @@
   let wdFromThread = "";
   let wdTaskTitle = "";
   let wdTaskNote = "";
+  // Generation token for Worker drawer scroll restoration (scheduleWdScrollRestore).
+  // Bumped on every open/close so retry callbacks from a previous round-trip
+  // cannot overwrite the scroll position of a newer drawer state.
+  let wdScrollRestoreGen = 0;
   let wdMode = store.get("wdMode", "chat");
   let wdComposerOpen = false;
   let wdWasLive = false;
@@ -23165,7 +23387,12 @@
 
   const SIDE_RAIL_W = 54;
   const expandedSideW = () => Math.max(268, Math.min(300, 108 + innerWidth * 0.16));
-  const isOverlaySidebarViewport = () => typeof innerWidth === "number" && innerWidth > 760 && innerWidth <= 1000;
+  const isOverlaySidebarViewport = () => {
+    if (typeof matchMedia === "function" && matchMedia("(min-width: 1px)").matches) {
+      return matchMedia("(max-width: 1000px)").matches && !matchMedia("(max-width: 760px)").matches;
+    }
+    return typeof innerWidth === "number" && innerWidth > 760 && innerWidth <= 1000;
+  };
   const isDesktopDrawerViewport = () => {
     if (innerWidth <= THREAD_DESKTOP_MIN) return false;
     if (typeof matchMedia === "function" && matchMedia("(min-width: 1px)").matches) {
@@ -23674,26 +23901,52 @@
     }
   };
 
-  // ───────────────────────────── Mobile Lightweight Drawer Return Stack (returnTo)
+  // ───────────────────────────── Drawer Return Stack (returnTo), all viewports
   // Zero stacked multi-drawer DOM: only one drawer is rendered at a time;
-  // parent origin is kept in a tiny acyclic in-memory stack (max depth 2: notes -> thread).
-  const DRAWER_RETURN_MAX_W = 1000;
+  // parent origin is kept in a tiny acyclic in-memory stack ordered by drawer
+  // rank (notes -> thread -> worker). A file preview opened from any drawer
+  // captures that drawer as its returnTo origin, including the Worker drawer.
+  //
+  // The in-memory stack and the drawer top-bar ← button are width-independent:
+  // the right drawer slot is mutually exclusive on every viewport (desktop
+  // 1440, iPad landscape 1194, portrait and phone), so opening a .md/code page
+  // always hands the slot to #file-viewer and ← must return to the exact origin
+  // with its scroll preserved. Only the browser history.pushState/popstate sync
+  // (physical back gesture) stays gated to narrow sheet viewports (<=1000px);
+  // on wide screens browser Back keeps driving hash routing exactly as before.
+  const DRAWER_HISTORY_MAX_W = 1000;
+  // The in-memory return stack and the drawer top-bar ← button are enabled
+  // unconditionally at every width (there is no width predicate for them):
+  // the right drawer slot is mutually exclusive on desktop 1440, iPad
+  // landscape 1194, portrait and phone alike. Only the browser history sync
+  // below stays gated to narrow sheet viewports.
+  const isDrawerHistorySyncEnabled = () => innerWidth <= DRAWER_HISTORY_MAX_W;
   const DRAWER_RETURN_LABELS = {
     notes: "小本本",
     thread: "话题",
+    worker: "任务",
   };
-  const isDrawerReturnStackEnabled = () => innerWidth <= DRAWER_RETURN_MAX_W;
+  // Lower rank = outer/parent drawer. Pushing an entry drops every existing
+  // entry of equal-or-higher rank, so the stack stays an acyclic chain such as
+  // [worker], [notes, worker] or [notes, thread, worker].
+  const DRAWER_KIND_RANK = { notes: 0, thread: 1, worker: 2 };
   let drawerReturnStack = [];
   let drawerHistoryGen = 0;
+  // Tracks which width regime the synthetic drawer history lineage belongs to,
+  // so crossing the 1000px boundary (rotation / window resize) detaches the
+  // lineage without discarding the in-memory return stack.
+  let drawerHistorySyncActive = isDrawerHistorySyncEnabled();
   let _pendingDrawerUnwind = 0;
   let _pendingDrawerUnwindTimer = 0;
   let _notesReturnAnimTimer = 0;
 
   function drawerReturnMeta(entry) {
-    const kind = entry?.kind === "thread" ? "thread" : "notes";
+    const kind = DRAWER_KIND_RANK[entry?.kind] !== undefined ? entry.kind : "notes";
     const label = kind === "thread"
       ? tx("drawer.returnThread", DRAWER_RETURN_LABELS.thread)
-      : tx("drawer.returnNotes", DRAWER_RETURN_LABELS.notes);
+      : kind === "worker"
+        ? tx("drawer.returnWorker", DRAWER_RETURN_LABELS.worker)
+        : tx("drawer.returnNotes", DRAWER_RETURN_LABELS.notes);
     const ariaLabel = tx("drawer.returnTo", "返回{label}", { label });
     return { kind, label, ariaLabel, title: ariaLabel };
   }
@@ -23701,7 +23954,7 @@
     return drawerReturnStack.length ? drawerReturnStack[drawerReturnStack.length - 1] : null;
   }
   function captureNotesReturnTo() {
-    if (!isDrawerReturnStackEnabled() || !notesOpen) return null;
+    if (!notesOpen) return null;
     return {
       kind: "notes",
       tab: sidePaneActiveMode === "threads" ? "threads" : "notes",
@@ -23709,7 +23962,7 @@
     };
   }
   function captureThreadReturnTo() {
-    if (!isDrawerReturnStackEnabled() || !activeThreadRoot) return null;
+    if (!activeThreadRoot) return null;
     return {
       kind: "thread",
       entryId: activeThreadRoot,
@@ -23717,8 +23970,25 @@
       scrollTop: tdBodyEl ? Math.max(0, Math.round(tdBodyEl.scrollTop || 0)) : 0,
     };
   }
+  // Captures the currently open Worker drawer as a return origin. The Worker
+  // scroll container is #wd-thread.thread (flex:1; overflow:auto), not the
+  // #wd-viewer wrapper, so scroll position is read from wdThreadEl.
+  function captureWorkerReturnTo() {
+    if (!activeWorkerKey) return null;
+    return {
+      kind: "worker",
+      key: activeWorkerKey,
+      worker: wdWorkerName || "",
+      paneId: wdPaneId || "",
+      histId: wdHistId || "",
+      fromThreadRoot: wdFromThread || "",
+      title: wdTaskTitle || "",
+      note: wdTaskNote || "",
+      scrollTop: wdThreadEl ? Math.max(0, Math.round(wdThreadEl.scrollTop || 0)) : 0,
+    };
+  }
   function totalDrawerReturnDepth() {
-    return drawerReturnStack.length + (isDrawerReturnStackEnabled() ? fileNavStack.length : 0);
+    return drawerReturnStack.length + (isDrawerHistorySyncEnabled() ? fileNavStack.length : 0);
   }
   function popFileNavStack(opts = {}) {
     if (!fileNavStack.length) return false;
@@ -23731,7 +24001,7 @@
       entry = fileNavStack.pop();
     }
     if (!entry) return false;
-    if (!fromHistory && isDrawerReturnStackEnabled()) {
+    if (!fromHistory && isDrawerHistorySyncEnabled()) {
       unwindDrawerHistoryTo(totalDrawerReturnDepth());
     }
     openFile(entry.reqPath || entry.path, {
@@ -23746,7 +24016,7 @@
     return true;
   }
   function syncDrawerBackButtons() {
-    const top = isDrawerReturnStackEnabled() ? peekDrawerReturn() : null;
+    const top = peekDrawerReturn();
     const meta = top ? drawerReturnMeta(top) : null;
     const activeKind = activeThreadRoot ? "thread"
       : activeWorkerKey ? "worker"
@@ -23797,6 +24067,10 @@
   }
   function pushDrawerHistoryDepth(depth) {
     if (depth <= 0 || typeof history?.pushState !== "function") return;
+    // Synthetic drawer history (and the physical back-gesture sync) is only
+    // used on narrow sheet viewports. Wide desktop/iPad-landscape keep browser
+    // Back bound to hash routing; the in-memory ← stack works without it.
+    if (!isDrawerHistorySyncEnabled()) return;
     if (!drawerHistoryGen || depth === 1) drawerHistoryGen++;
     try {
       const base = history.state && typeof history.state === "object" ? history.state : {};
@@ -23834,36 +24108,28 @@
     syncDrawerBackButtons();
   }
   function trimDrawerReturnToKind(keepKind) {
-    if (!isDrawerReturnStackEnabled()) {
-      clearDrawerReturnStack({ syncHistory: false });
-      return;
-    }
     const prevLen = drawerReturnStack.length;
     drawerReturnStack = drawerReturnStack.filter((e) => e.kind === keepKind);
-    if (drawerReturnStack.length < prevLen) {
+    if (drawerReturnStack.length < prevLen && isDrawerHistorySyncEnabled()) {
       unwindDrawerHistoryTo(drawerReturnStack.length);
     }
     syncDrawerBackButtons();
   }
   function pushDrawerReturn(entry) {
-    if (!entry || !isDrawerReturnStackEnabled()) return false;
-    if (entry.kind !== "notes" && entry.kind !== "thread") return false;
-    // Enforce acyclic hierarchy (notes -> thread) with max depth 2.
-    if (entry.kind === "notes") {
-      drawerReturnStack = [entry];
-    } else {
-      const notesBase = drawerReturnStack.find((e) => e.kind === "notes");
-      drawerReturnStack = notesBase ? [notesBase, entry] : [entry];
-    }
+    if (!entry) return false;
+    const rank = DRAWER_KIND_RANK[entry.kind];
+    if (rank === undefined) return false;
+    // Enforce an acyclic parent chain by rank: drop entries at the same rank
+    // or deeper (e.g. re-entering a Worker from a Worker origin replaces the
+    // old Worker slot) and keep outer parents such as notes/thread.
+    drawerReturnStack = drawerReturnStack
+      .filter((e) => (DRAWER_KIND_RANK[e.kind] ?? -1) < rank)
+      .concat([entry]);
     pushDrawerHistoryDepth(drawerReturnStack.length);
     return true;
   }
   function applyDrawerReturnOnOpen(opts = {}) {
     if (opts.restoring) return;
-    if (!isDrawerReturnStackEnabled()) {
-      if (drawerReturnStack.length) clearDrawerReturnStack({ syncHistory: false });
-      return;
-    }
     if (opts.returnTo) {
       pushDrawerReturn(opts.returnTo);
     } else if (!opts.preserveReturnStack) {
@@ -23887,7 +24153,7 @@
     drawerEl.classList.remove("is-drill-in", "is-return-in");
   }
   function playMobileSheetSwap(drawerEl, dir) {
-    if (!drawerEl || !isDrawerReturnStackEnabled()) return;
+    if (!drawerEl || isDesktopDrawerViewport()) return;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced) return;
     const cls = dir === "return" ? "is-return-in" : "is-drill-in";
@@ -23939,10 +24205,23 @@
       });
       return !!activeThreadRoot;
     }
+    if (entry.kind === "worker") {
+      openWorkerDrawer({
+        worker: entry.worker || "",
+        paneId: entry.paneId || "",
+        histId: entry.histId || "",
+        fromThreadRoot: entry.fromThreadRoot || "",
+        title: entry.title || "",
+        note: entry.note || "",
+        restoring: true,
+        restoreScrollTop: Math.max(0, Number(entry.scrollTop) || 0),
+      });
+      return !!activeWorkerKey;
+    }
     return false;
   }
   function popDrawerReturnStack(opts = {}) {
-    if (!isDrawerReturnStackEnabled() || !drawerReturnStack.length) return false;
+    if (!drawerReturnStack.length) return false;
     const fromHistory = !!opts.fromHistory;
     const targetDepth = typeof opts.targetDepth === "number"
       ? Math.max(0, Math.min(opts.targetDepth, drawerReturnStack.length - 1))
@@ -23955,11 +24234,11 @@
     if (appEl?.classList?.contains("has-file")) closeFilePane({ immediate: true, switching: true });
     if (activeThreadRoot) closeThreadDrawer({ immediate: true, rerender: false, switching: true });
     if (activeWorkerKey) closeWorkerDrawer({ immediate: true, switching: true });
-    if (!fromHistory) unwindDrawerHistoryTo(drawerReturnStack.length);
+    if (!fromHistory && isDrawerHistorySyncEnabled()) unwindDrawerHistoryTo(drawerReturnStack.length);
     while (entry) {
       if (restoreDrawerReturnEntry(entry)) return true;
       entry = drawerReturnStack.pop() || null;
-      if (!fromHistory && entry) unwindDrawerHistoryTo(drawerReturnStack.length);
+      if (!fromHistory && entry && isDrawerHistorySyncEnabled()) unwindDrawerHistoryTo(drawerReturnStack.length);
     }
     syncAppDrawerClasses();
     syncNotebookVisibility({ immediate: true });
@@ -23976,7 +24255,9 @@
       return view === "collie" && location.hash === "#/collie";
     }
     const totalDepth = totalDrawerReturnDepth();
-    if (!isDrawerReturnStackEnabled() || totalDepth <= 0) return false;
+    // Wide viewports never created synthetic drawer history entries, so let
+    // the popstate fall through to the normal hash router (desktop Back).
+    if (!isDrawerHistorySyncEnabled() || totalDepth <= 0) return false;
     if (view === "collie" && location.hash !== "#/collie") {
       fileNavStack = [];
       clearDrawerReturnStack({ syncHistory: false });
@@ -24191,7 +24472,7 @@
       if (pane?.style) pane.style.width = "";
       clearCollieShiftInline();
     }
-    const mobileSwap = !desktopMode && isDrawerReturnStackEnabled() && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
+    const mobileSwap = !desktopMode && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
     if (!desktopMode && rootVHSyncTimer) syncRootVHNow();
     const wasHidden = !!pane.hidden;
     if (wasHidden) pane.hidden = false;
@@ -24201,8 +24482,12 @@
       clearMobileSheetOpen(fileScrim);
       fileScrim.classList.remove("is-dragging");
       fileScrim.style.opacity = "";
-      if (mobileSwap) holdScrimImmediate(fileScrim);
-      fileScrim.hidden = false;
+      if (desktopMode) {
+        fileScrim.hidden = true;
+      } else {
+        if (mobileSwap) holdScrimImmediate(fileScrim);
+        fileScrim.hidden = false;
+      }
     }
     if (!desktopMode && !hadFile) {
       if (wasHidden && !mobileSwap && !opts.immediate) {
@@ -24247,12 +24532,12 @@
     fvCur = null;
     fvLastReqPath = "";
     fvLastMachine = "";
-    if (!switching && !opts.immediate && !dismissAll && hadFile && isDrawerReturnStackEnabled() && drawerReturnStack.length > 0) {
+    if (!switching && !opts.immediate && !dismissAll && hadFile && drawerReturnStack.length > 0) {
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
       clearDrawerReturnStack({ syncHistory: dismissAll });
-    } else if (!switching && hadFileNav && isDrawerReturnStackEnabled()) {
+    } else if (!switching && hadFileNav && isDrawerHistorySyncEnabled()) {
       unwindDrawerHistoryTo(drawerReturnStack.length);
     }
     const ae = document.activeElement;
@@ -24283,11 +24568,13 @@
       fileScrim.style.opacity = "";
       if (overlayCloseAnim) promoteSheetWillChange(fileScrim, "opacity", 320);
       else clearSheetWillChange(fileScrim);
+      if (desktopMode) fileScrim.hidden = true;
     }
     appEl?.classList?.remove("has-file");
     if (!switching) syncAppDrawerClasses();
     syncFileWidenUI();
     if (!switching) syncDrawerBackButtons();
+    if (!switching) ensureDockedSidebarInteractive();
     pane?.setAttribute?.("aria-hidden", "true");
     if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim });
     let userScrolled = false;
@@ -24524,15 +24811,57 @@
     sideOverlayOpen = want;
     if (sf) {
       if (ov && !want && opts.restoreFocus && sf.contains?.(document.activeElement)) $("#side-expand-btn")?.focus?.({ preventScroll: true });
-      sf.inert = ov && !want;
+      const shouldInert = ov && !want;
+      sf.inert = shouldInert;
+      if (!shouldInert) sf.removeAttribute?.("inert");
       const setA = (k, v) => (v == null ? sf.removeAttribute?.(k) : sf.setAttribute?.(k, v));
-      setA("aria-hidden", ov && !want ? "true" : null);
+      setA("aria-hidden", shouldInert ? "true" : null);
       setA("role", ov && want ? "dialog" : null);
       setA("aria-modal", ov && want ? "true" : null);
       setA("aria-label", ov && want ? tx("side.primaryNav", "主导航") : null);
     }
     appEl.classList.toggle("side-overlay-open", want);
     if (ov) syncSideToggleAria(!want);
+  }
+  function isDockedSidebarStaleLocked(appEl) {
+    if (!appEl || isOverlaySidebarViewport()) return false;
+    const sf = $("#side-full") || $(".side .side-full");
+    const sideEl = $(".side");
+    return !!(
+      sideOverlayOpen
+      || appEl.classList.contains("side-overlay-open")
+      || sf?.inert
+      || sf?.hasAttribute?.("inert")
+      || sf?.getAttribute?.("aria-hidden") === "true"
+      || sf?.getAttribute?.("role") === "dialog"
+      || (!_sideGlideCleanup && (sideEl?.classList?.contains("is-side-closing") || appEl.classList.contains("is-side-opening")))
+    );
+  }
+  function syncDrawerScrimsForViewport() {
+    const appEl = $("#app");
+    if (!appEl) return;
+    const desktopMode = isDesktopDrawerViewport();
+    const pairs = [
+      [fileScrim, pane, "has-file"],
+      [$("#thread-scrim"), $("#thread-drawer"), "has-thread"],
+      [$("#worker-scrim"), $("#worker-drawer"), "has-worker"],
+    ];
+    for (const [sc, dr, cls] of pairs) {
+      if (!sc) continue;
+      const open = appEl.classList.contains(cls);
+      if (desktopMode) {
+        if (!sc.hidden) sc.hidden = true;
+      } else if (open) {
+        if (sc.hidden) sc.hidden = false;
+      } else if (!dr || dr.hidden) {
+        if (!sc.hidden) sc.hidden = true;
+      }
+    }
+  }
+  function ensureDockedSidebarInteractive() {
+    const appEl = $("#app");
+    if (!appEl || !isDockedSidebarStaleLocked(appEl)) return;
+    syncSideOverlayMode();
   }
   function syncSideOverlayMode() {
     const appEl = $("#app");
@@ -24544,9 +24873,16 @@
       finishSideGlide(true);
       setSideOverlayOpen(sideOverlayOpen, { immediate: true });
     } else {
-      if (sideOverlayOpen || appEl.classList.contains("side-overlay-open") || $("#side-full")?.inert) setSideOverlayOpen(false, { immediate: true });
+      if (isDockedSidebarStaleLocked(appEl)) {
+        setSideOverlayOpen(false, { immediate: true });
+        if (!_sideGlideCleanup) {
+          $(".side")?.classList?.remove("is-side-closing");
+          appEl.classList.remove("is-side-opening");
+        }
+      }
       syncSideToggleAria(sideCollapsed);
     }
+    syncDrawerScrimsForViewport();
     if (modeChanged && view === "collie") {
       syncCollieTopHeight();
       const crewEl = $("#crew");
@@ -24770,9 +25106,16 @@
     if (isOverlaySidebarViewport()) setSideOverlayOpen(!sideOverlayOpen);
     else setSideCollapsed(!sideCollapsed);
   }, true);
+  const sideOverlayMQLs = [];
   if (typeof matchMedia === "function") {
-    for (const q of ["(max-width: 1000px)", "(max-width: 760px)"]) {
-      try { matchMedia(q)?.addEventListener?.("change", syncSideOverlayMode); } catch {}
+    for (const q of ["(max-width: 1000px)", "(max-width: 760px)", "(min-width: 1181px)"]) {
+      try {
+        const mql = matchMedia(q);
+        if (!mql) continue;
+        sideOverlayMQLs.push(mql);
+        if (typeof mql.addEventListener === "function") mql.addEventListener("change", syncSideOverlayMode);
+        else if (typeof mql.addListener === "function") mql.addListener(syncSideOverlayMode);
+      } catch {}
     }
   }
   addEventListener("resize", syncSideOverlayMode);
@@ -25526,11 +25869,16 @@
       syncNotebookVisibility({ immediate: true });
     }
     if (wChanged) {
-      if (!isDrawerReturnStackEnabled() && drawerReturnStack.length) {
-        clearDrawerReturnStack({ syncHistory: false });
-      } else {
-        syncDrawerBackButtons();
+      // The memory return stack and ← survive every width change (rotation /
+      // window resize) — the drawer slot is mutually exclusive at all widths.
+      // Only the synthetic history lineage is detached when crossing the
+      // narrow/desktop sync boundary, so wide browser Back stays on routing.
+      const histSyncNow = isDrawerHistorySyncEnabled();
+      if (histSyncNow !== drawerHistorySyncActive) {
+        drawerHistorySyncActive = histSyncNow;
+        if (!histSyncNow) drawerHistoryGen++;
       }
+      syncDrawerBackButtons();
     }
     const desktopMode = isDesktopDrawerViewport();
     if (!desktopMode) {
@@ -26708,7 +27056,7 @@
     const appEl = $("#app");
     const hadThread = !!appEl.classList.contains("has-thread");
     const wasAnyDrawer = isAnyRightDrawerOpen();
-    const desktopMode = innerWidth > THREAD_DESKTOP_MIN;
+    const desktopMode = isDesktopDrawerViewport();
     const closingNotesOverlay = !isWideNotesViewport() && notesOpen;
     const prevOpenW = wasAnyDrawer ? (_drawerGlideState ? _drawerGlideState.targetW : _lastDrawerW) : 0;
     const prevVisualShift = desktopMode ? captureCollieVisualShift(wasAnyDrawer, prevOpenW) : 0;
@@ -26736,7 +27084,7 @@
     }
     applyThreadWidth();
     const nextW = _lastThreadW || _lastDrawerW || 432;
-    const mobileSwap = !isDesktopDrawerViewport() && isDrawerReturnStackEnabled() && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
+    const mobileSwap = !isDesktopDrawerViewport() && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
     clearTimeout(tdDrawer._fullRenderTimer);
     tdDrawer._fullRenderTimer = 0;
     if (tdDrawer._fullRenderRAF && typeof cancelAnimationFrame === "function") {
@@ -26751,8 +27099,12 @@
       clearMobileSheetOpen(tdScrim);
       tdScrim.classList.remove("is-dragging");
       tdScrim.style.opacity = "";
-      if (mobileSwap) holdScrimImmediate(tdScrim);
-      tdScrim.hidden = false;
+      if (desktopMode) {
+        tdScrim.hidden = true;
+      } else {
+        if (mobileSwap) holdScrimImmediate(tdScrim);
+        tdScrim.hidden = false;
+      }
     }
     if (!desktopMode && !hadThread && !opts.immediate) {
       if (wasHidden && !mobileSwap) {
@@ -26845,9 +27197,9 @@
     const wasOpen = !!activeThreadRoot || !tdDrawer.hidden;
     const hadThread = appEl.classList.contains("has-thread");
     const switching = !!opts.switching;
-    const desktopMode = innerWidth > THREAD_DESKTOP_MIN;
+    const desktopMode = isDesktopDrawerViewport();
     const dismissAll = !!opts.dismissAll;
-    if (!switching && !opts.immediate && !dismissAll && activeThreadRoot && isDrawerReturnStackEnabled() && drawerReturnStack.length > 0) {
+    if (!switching && !opts.immediate && !dismissAll && activeThreadRoot && drawerReturnStack.length > 0) {
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
@@ -26894,6 +27246,7 @@
       tdScrim.style.opacity = "";
       if (overlayCloseAnim) promoteSheetWillChange(tdScrim, "opacity", 320);
       else clearSheetWillChange(tdScrim);
+      if (desktopMode) tdScrim.hidden = true;
     }
     appEl.classList.remove("has-thread");
     appEl.classList.remove("thread-wide");
@@ -26901,6 +27254,7 @@
     $("#v-collie")?.classList?.remove("is-main-focused");
     syncThreadWideUI();
     if (!switching) syncDrawerBackButtons();
+    if (!switching) ensureDockedSidebarInteractive();
     if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim });
     tdDrawer.setAttribute("aria-hidden", "true");
     clearTimeout(tdHideTimer);
@@ -28168,6 +28522,41 @@
     flushWdPendingLive();
     return false;
   }
+  // Clear any pending Worker scroll-restore attempt and drop the restore hook
+  // so a later drawThread falls back to its normal stick-to-bottom behavior.
+  function clearWdScrollRestore() {
+    wdScrollRestoreGen++;
+    if (wdThreadEl) wdThreadEl._restore = null;
+  }
+  // Restore the Worker transcript scroll position after a file round-trip
+  // (Worker -> file -> back). The transcript is remounted asynchronously
+  // (cached mount, history fetch or SSE messages) and drawThread would
+  // otherwise pin to the newest message. We arm the same `_restore` hook
+  // drawThread consumes via restoreSimpleScroll, apply the target immediately
+  // and on animation frames, and retry through the open/layout settle window.
+  // Every callback is guarded by a generation token and the active Worker key.
+  function scheduleWdScrollRestore(top) {
+    if (!wdThreadEl) return;
+    const target = Math.max(0, Math.round(Number(top) || 0));
+    const gen = ++wdScrollRestoreGen;
+    const apply = () => {
+      if (gen !== wdScrollRestoreGen || !activeWorkerKey) return;
+      markProgrammaticScroll(160);
+      wdThreadEl.scrollTop = target;
+    };
+    wdThreadEl._restore = { scrollTop: target, atBottom: false };
+    apply();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(apply);
+      requestAnimationFrame(() => requestAnimationFrame(apply));
+    }
+    for (const delay of [60, 220, 520]) {
+      setTimeout(() => {
+        if (gen !== wdScrollRestoreGen || !activeWorkerKey) return;
+        apply();
+      }, delay);
+    }
+  }
   function mountWdThread(msgs, emptyMsg, opts = {}) {
     if (!wdThreadEl) return;
     const { cacheKey = "", rawSig = "", isAlive = null, allowReveal = false } = opts;
@@ -28564,6 +28953,7 @@
   }
   function openWorkerDrawer(opts = {}) {
     if (!wdDrawer) return;
+    clearWdScrollRestore();
     const worker = String(opts.worker || "").trim();
     const paneHint = String(opts.paneId || "").trim();
     const histHint = String(opts.histId || "").trim();
@@ -28583,6 +28973,9 @@
       syncWorkerSendBtn();
       syncDrawerBackButtons();
       syncSideActive({ skipBadge: true });
+      if (typeof opts.restoreScrollTop === "number") {
+        scheduleWdScrollRestore(opts.restoreScrollTop);
+      }
       return;
     }
     const wasAnyDrawer = isAnyRightDrawerOpen();
@@ -28639,14 +29032,18 @@
     }
     applyWorkerWidth();
     const nextW = _lastWorkerW || _lastDrawerW || 480;
-    const mobileSwap = !desktopMode && isDrawerReturnStackEnabled() && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
+    const mobileSwap = !desktopMode && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
     const handoffScrim = (wasAnyDrawer || closingNotesOverlay) && !desktopMode;
     if (wdScrim && !handoffScrim) {
       clearMobileSheetOpen(wdScrim);
       wdScrim.classList.remove("is-dragging");
       wdScrim.style.opacity = "";
-      if (mobileSwap) holdScrimImmediate(wdScrim);
-      wdScrim.hidden = false;
+      if (desktopMode) {
+        wdScrim.hidden = true;
+      } else {
+        if (mobileSwap) holdScrimImmediate(wdScrim);
+        wdScrim.hidden = false;
+      }
     }
     if (!desktopMode && rootVHSyncTimer) syncRootVHNow();
     const wasHidden = !!wdDrawer.hidden;
@@ -28693,6 +29090,9 @@
     syncWorkerSendBtn();
     if (innerWidth > 760) syncSideActive({ skipBadge: true });
     openWorkerDrawerStream({ preserve: hadWorker && switchedTarget });
+    if (typeof opts.restoreScrollTop === "number") {
+      scheduleWdScrollRestore(opts.restoreScrollTop);
+    }
   }
   function closeWorkerDrawer(opts = {}) {
     if (!wdDrawer) return;
@@ -28702,7 +29102,7 @@
     const switching = !!opts.switching;
     const desktopMode = isDesktopDrawerViewport();
     const dismissAll = !!opts.dismissAll;
-    if (!switching && !opts.immediate && !dismissAll && activeWorkerKey && isDrawerReturnStackEnabled() && drawerReturnStack.length > 0) {
+    if (!switching && !opts.immediate && !dismissAll && activeWorkerKey && drawerReturnStack.length > 0) {
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
@@ -28755,6 +29155,7 @@
     }
     if (!overlayCloseAnim && wdGoneEl) wdGoneEl.hidden = true;
     closeWorkerDrawerStream();
+    clearWdScrollRestore();
     activeWorkerKey = null;
     wdPaneId = "";
     wdWorkerName = "";
@@ -28779,11 +29180,13 @@
       wdScrim.style.opacity = "";
       if (overlayCloseAnim) promoteSheetWillChange(wdScrim, "opacity", 320);
       else clearSheetWillChange(wdScrim);
+      if (desktopMode) wdScrim.hidden = true;
     }
     appEl.classList.remove("has-worker");
     if (!switching) syncAppDrawerClasses();
     syncWorkerWidenUI();
     if (!switching) syncDrawerBackButtons();
+    if (!switching) ensureDockedSidebarInteractive();
     syncSideActive({ skipBadge: true });
     if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim });
     wdDrawer.setAttribute("aria-hidden", "true");
@@ -28861,7 +29264,7 @@
     wdThreadBtn?.addEventListener("click", () => {
       const rootId = wdThreadBtn.dataset.wdThread || "";
       if (!rootId) return;
-      if (view === "collie" && isDrawerReturnStackEnabled()) {
+      if (view === "collie") {
         const top = peekDrawerReturn();
         if (top?.kind === "thread") {
           const info = computeReplyThreads(chatEntries());
@@ -33567,6 +33970,7 @@
       }
     }, 130);
   }
+  let orientSettleUntil = 0, orientSyncRAF = 0, orientSyncTimer1 = 0, orientSyncTimer2 = 0;
   function setVH() {
     const v = window.visualViewport, isN = narrow();
     const appEl = $("#app");
@@ -33598,7 +34002,8 @@
     let nextSideLockH = "";
     if (!isN) {
       const maxCurH = Math.max(fh, appH, nextVHNum);
-      if (!lastBaseH || widthChanged || modeChg) {
+      const settlingOrient = orientSettleUntil > 0 && performance.now() < orientSettleUntil && !editable && !lastKI;
+      if (!lastBaseH || widthChanged || modeChg || settlingOrient) {
         nextBaseH = maxCurH;
       } else if (maxCurH >= lastBaseH) {
         nextBaseH = maxCurH;
@@ -33621,6 +34026,7 @@
     const vhChanged = nextVH !== lastVH, vtopChanged = nextVTop !== lastVTop;
     const kbChg = ki !== lastKI || kt !== lastKT;
     const baseChg = nextBaseH !== lastBaseH, lockChg = nextSideLockH !== lastSideLockH;
+    if (!isN) ensureDockedSidebarInteractive();
     if (!vhChanged && !vtopChanged && !widthChanged && !modeChg && !kbChg && !baseChg && !lockChg) return;
     const root = document.documentElement.style;
     const isInitial = !lastVH, prevVHNum = lastVHNum, deltaH = isInitial ? 0 : (visH - prevVHNum);
@@ -33772,16 +34178,39 @@
     if (!t?.matches?.("input, textarea, [contenteditable]")) return;
     if (kbFlipDir > 0 || t !== kbFlipFocusedEl) clearKbFlip();
   }, true);
+  function scheduleOrientationReconcile() {
+    orientSettleUntil = performance.now() + 600;
+    syncSideOverlayMode();
+    scheduleSetVH();
+    if (view === "collie") reanchorCollieOnViewportChange(true);
+    if (orientSyncRAF && typeof cancelAnimationFrame === "function") cancelAnimationFrame(orientSyncRAF);
+    if (orientSyncTimer1) clearTimeout(orientSyncTimer1);
+    if (orientSyncTimer2) clearTimeout(orientSyncTimer2);
+    const reconcile = () => {
+      syncSideOverlayMode();
+      scheduleSetVH();
+    };
+    if (typeof requestAnimationFrame === "function") {
+      orientSyncRAF = requestAnimationFrame(() => { orientSyncRAF = 0; reconcile(); });
+    }
+    orientSyncTimer1 = setTimeout(() => { orientSyncTimer1 = 0; reconcile(); }, 180);
+    orientSyncTimer2 = setTimeout(() => { orientSyncTimer2 = 0; reconcile(); }, 420);
+  }
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden && (kbFlipEls.length || kbFlipPendingContent)) clearKbFlip();
+    if (document.hidden) {
+      if (kbFlipEls.length || kbFlipPendingContent) clearKbFlip();
+    } else {
+      syncSideOverlayMode();
+      scheduleSetVH();
+    }
   });
   window.visualViewport?.addEventListener("resize", scheduleSetVH);
   window.visualViewport?.addEventListener("scroll", scheduleSetVH);
   addEventListener("resize", scheduleSetVH);
-  addEventListener("orientationchange", () => {
-    scheduleSetVH();
+  addEventListener("orientationchange", scheduleOrientationReconcile);
+  addEventListener("pageshow", () => {
     syncSideOverlayMode();
-    if (view === "collie") reanchorCollieOnViewportChange(true);
+    scheduleSetVH();
   });
   setVH();
 

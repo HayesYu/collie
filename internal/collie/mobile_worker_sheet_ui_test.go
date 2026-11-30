@@ -310,6 +310,81 @@ assert.equal(shortHuman.isDispatched, false);
 assert.equal(shortHuman.useMarkdown, false);
 assert.equal(shortHuman.collapsible, false);
 
+// 2c-new) Task-first brief (post fix-worker-brief-wrap): the plain
+// "Local collaboration notes" footer is stripped and the bare task remains.
+const newBriefTask = "Refactor the worker brief wrapper so the task body comes first.";
+const newBrief = [
+  newBriefTask,
+  "",
+  'Local collaboration notes for worker "fix-worker-brief-wrap" (thread chat:main):',
+  '- When the task is done, report the outcome with \x60collie report "…"\x60: what you found or changed, and where the details are.',
+  "- When you need a decision, report \x60BLOCKED: <what you need> · tried: <what you tried> · I'd pick: <your choice>\x60; Collie decides or asks the human.",
+  "- Follow-up messages for this thread arrive as plain messages starting with \x60[collie]\x60.",
+].join("\n");
+const newRes = T.parseWorkerPromptEnvelope(newBrief);
+assert.equal(newRes.isTaskBrief, true, "new footer identifies the first task brief");
+assert.equal(newRes.isDispatched, true);
+assert.equal(newRes.body, newBriefTask, "new footer must be stripped leaving the bare task");
+assert.equal(newRes.collapsible, false, "short task stays uncollapsed");
+assert.ok(!newRes.body.includes("Local collaboration notes"), "footer heading must not leak into body");
+assert.ok(!newRes.body.includes("BLOCKED"), "BLOCKED notes must not leak into the task bubble");
+assert.ok(!newRes.body.includes("report"), "report notes must not leak into the task bubble");
+assert.ok(!newRes.body.includes("You are worker") && !newRes.body.includes("managed by Collie"), "legacy role wording must stay absent");
+
+// Rendered bubble for the new brief carries the task-brief class and only the task.
+const newBubbleHtml = T.renderWorkerUserBubble(T.parseUserParts(newBrief), getEl("#wd-thread"), 0, true, newBriefTask);
+assert.ok(newBubbleHtml.includes("is-task-brief"), "new brief bubble gets task-brief class");
+assert.ok(newBubbleHtml.includes("Refactor the worker brief wrapper"), "task text renders in bubble HTML");
+assert.ok(!newBubbleHtml.includes("Local collaboration notes") && !newBubbleHtml.includes("BLOCKED"), "footer must not render in bubble HTML");
+
+// 2c-spill) Oversized task-first brief: the spill tail precedes the preserved
+// footer; the parser strips footer and spill tail and restores fullTask.
+const newFullTask = "Refactor the worker brief wrapper so the task body comes first. "
+  + "Detailed specification paragraph covering truncation, footer preservation, router envelope compatibility, and regression tests. ".repeat(120);
+const newSpillHead = newFullTask.slice(0, 5200);
+const newSpilledBrief = [
+  newSpillHead + " … [spilled; run \x60collie show t16309\x60]",
+  "",
+  'Local collaboration notes for worker "fix-worker-brief-wrap" (thread chat:main):',
+  '- When the task is done, report the outcome with \x60collie report "…"\x60.',
+  "- Report \x60BLOCKED: <what you need> · tried: <what you tried>\x60 when stuck.",
+  "- Follow-up messages arrive starting with \x60[collie]\x60.",
+].join("\n");
+const newSpillRes = T.parseWorkerPromptEnvelope(newSpilledBrief, { fullTask: newFullTask });
+assert.equal(newSpillRes.isTaskBrief, true);
+assert.equal(newSpillRes.restoredFull, true, "oversized new brief restores fullTask");
+assert.equal(newSpillRes.spilled, false);
+assert.equal(newSpillRes.body, newFullTask.trim(), "restored body is the clean worker task");
+assert.ok(!newSpillRes.body.includes("Local collaboration notes") && !newSpillRes.body.includes("BLOCKED"), "preserved footer stripped after spill");
+assert.ok(!newSpillRes.body.includes("[spilled;"), "spill machine tail must not leak");
+
+// 2c-follow) New light worker follow-up header is cleaned and tagged dispatched.
+const newFollow = "[collie] Follow-up for this task\n\n#t16320 · 14:04\nPlease also add the regression test.";
+const followRes = T.parseWorkerPromptEnvelope(newFollow);
+assert.equal(followRes.isTaskBrief, false);
+assert.equal(followRes.isDispatched, true, "light follow-up counts as dispatched event");
+assert.equal(followRes.time, "14:04");
+assert.equal(followRes.triggerId, "t16320");
+assert.equal(followRes.body, "Please also add the regression test.");
+assert.ok(!followRes.body.includes("[collie]") && !followRes.body.includes("#t16320"), "follow header must be stripped");
+
+// Batched light follow-ups keep every message body and drop all section headers.
+const newBatchFollow = [
+  "[collie] 2 follow-ups for this task (batched)",
+  "",
+  "#t16320 · 14:04",
+  "one: add the regression test",
+  "",
+  "#t16321 · 14:05",
+  "two: update the changelog",
+].join("\n");
+const batchFollowRes = T.parseWorkerPromptEnvelope(newBatchFollow);
+assert.equal(batchFollowRes.isDispatched, true);
+assert.ok(batchFollowRes.body.includes("one: add the regression test"), "first follow body kept");
+assert.ok(batchFollowRes.body.includes("two: update the changelog"), "second follow body kept");
+assert.ok(!batchFollowRes.body.includes("#t16320") && !batchFollowRes.body.includes("#t16321"), "all section headers stripped");
+assert.ok(!batchFollowRes.body.includes("follow-ups for this task"), "batch wrap stripped");
+
 // 2d) Rendered bubble uses clean HTML (<strong>, <code>, <ul>/<ol>) with zero raw ** or backticks and zero [spilled
 const bubbleHtml = T.renderWorkerUserBubble(T.parseUserParts(spilledEnvelope), getEl("#wd-thread"), 0, true, fullTaskMd);
 assert.ok(bubbleHtml.includes("is-md") && bubbleHtml.includes("is-collapsible") && bubbleHtml.includes("wd-prompt-toggle"));

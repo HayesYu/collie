@@ -51,7 +51,13 @@ type agyMeta struct {
 	isRouter   bool
 }
 
-var agyWorkerLineRe = regexp.MustCompile(`You are worker "([^"]+)", managed by Collie`)
+var (
+	// agyWorkerLineRe matches the legacy role-override brief first line.
+	agyWorkerLineRe = regexp.MustCompile(`You are worker "([^"]+)", managed by Collie`)
+	// agyWorkerBriefRe matches the task-first brief's collaboration footer,
+	// which carries the same immutable worker identity.
+	agyWorkerBriefRe = regexp.MustCompile(`Local collaboration notes for worker "([^"]+)"`)
+)
 
 // agyTranscriptMeta reads only the first line of an Antigravity transcript to
 // recover its immutable creation timestamp (dir mtime mutates on Linux whenever
@@ -87,6 +93,8 @@ func agyTranscriptMeta(path string) agyMeta {
 		m.subagent = true
 	}
 	if match := agyWorkerLineRe.FindStringSubmatch(e.Content); match != nil {
+		m.workerName = match[1]
+	} else if match := agyWorkerBriefRe.FindStringSubmatch(e.Content); match != nil {
 		m.workerName = match[1]
 	}
 	if strings.Contains(e.Content, "[collie] Session start.") {

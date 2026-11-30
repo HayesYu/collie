@@ -145,7 +145,9 @@ func TestDeliverSpillPreservesGuardrailsAndWorkerBrief(t *testing.T) {
 		t.Fatalf("feedback trigger quote = %+v, want clean feedback text only", q)
 	}
 
-	// 3. Worker initial brief (2000 runes) is NOT spilled at 700 runes; full task + How this works preserved.
+	// 3. Worker initial brief (2000 runes) is NOT spilled at 700 runes; the
+	// task leads and the new plain collaboration footer (report / BLOCKED) is
+	// preserved, with none of the old role-override / fake-system wording.
 	w := &Worker{Name: "wk-long", Thread: mainThread, Task: strings.Repeat("Implement step detail. ", 90)}
 	brief := workerBrief("/remote/bin/collie", w)
 	wkTrig := &Trigger{ID: "t77", Source: "system", Thread: mainThread, From: routerName, Text: brief, At: time.Now()}
@@ -153,11 +155,28 @@ func TestDeliverSpillPreservesGuardrailsAndWorkerBrief(t *testing.T) {
 	if strings.Contains(deliveredWk, "[spilled;") {
 		t.Fatalf("normal 2000-rune worker brief should not be spilled:\n%s", deliveredWk)
 	}
-	if !strings.Contains(deliveredWk, "How this works:") || !strings.Contains(deliveredWk, `/remote/bin/collie report`) {
-		t.Fatalf("worker brief missing How this works protocol:\n%s", deliveredWk)
+	for _, want := range []string{
+		workerBriefFooterHeading + ` for worker "wk-long" (thread ` + mainThread + `):`,
+		"`/remote/bin/collie report \"…\"`",
+		"BLOCKED:",
+		"`[collie]`",
+	} {
+		if !strings.Contains(deliveredWk, want) {
+			t.Fatalf("worker brief missing collaboration note %q:\n%s", want, deliveredWk)
+		}
+	}
+	for _, banned := range []string{"You are worker", "managed by Collie", "Collie relays between you and the human", "system · from collie", "How this works:"} {
+		if strings.Contains(deliveredWk, banned) {
+			t.Fatalf("task-first worker brief must not contain old injection-shaped wording %q:\n%s", banned, deliveredWk)
+		}
+	}
+	if !strings.HasPrefix(deliveredWk, strings.TrimSpace(w.Task)[:32]) {
+		t.Fatalf("worker brief must lead with the task body:\n%s", deliveredWk)
 	}
 
-	// 4. Oversized worker brief (>6500 runes) spills task body with target bin while preserving How this works footer.
+	// 4. Oversized worker brief (>6500 runes) spills only the task body with
+	// the target bin while preserving the trailing collaboration footer
+	// (report / BLOCKED notes) after the spill note.
 	wHuge := &Worker{Name: "wk-huge", Thread: mainThread, Task: strings.Repeat("Very long specification line.\n", 260)}
 	hugeBrief := workerBrief("/remote/bin/collie", wHuge)
 	wkHugeTrig := &Trigger{ID: "t78", Source: "system", Thread: mainThread, From: routerName, Text: hugeBrief, At: time.Now()}
@@ -165,11 +184,22 @@ func TestDeliverSpillPreservesGuardrailsAndWorkerBrief(t *testing.T) {
 	if !strings.Contains(deliveredHuge, "[spilled; run `/remote/bin/collie show t78`]") {
 		t.Fatalf("oversized worker brief missing target-bin spill note:\n%s", deliveredHuge)
 	}
-	if !strings.Contains(deliveredHuge, "How this works:") || !strings.Contains(deliveredHuge, `/remote/bin/collie report`) {
-		t.Fatalf("oversized worker brief lost How this works footer:\n%s", deliveredHuge)
+	for _, want := range []string{
+		workerBriefFooterHeading,
+		"`/remote/bin/collie report \"…\"`",
+		"BLOCKED:",
+	} {
+		if !strings.Contains(deliveredHuge, want) {
+			t.Fatalf("oversized worker brief lost collaboration footer %q:\n%s", want, deliveredHuge)
+		}
 	}
-	if strings.Index(deliveredHuge, "[spilled;") > strings.Index(deliveredHuge, "How this works:") {
-		t.Fatalf("spill note must precede How this works footer:\n%s", deliveredHuge)
+	spillIdx := strings.Index(deliveredHuge, "[spilled;")
+	footIdx := strings.Index(deliveredHuge, workerBriefFooterHeading)
+	if spillIdx < 0 || footIdx < 0 || spillIdx > footIdx {
+		t.Fatalf("spill note must precede the preserved collaboration footer (spill=%d foot=%d):\n%s", spillIdx, footIdx, deliveredHuge)
+	}
+	if !strings.HasSuffix(deliveredHuge, "starting with `[collie]`.") {
+		t.Fatalf("oversized brief must keep the footer's final [collie] follow-up note as its tail:\n%s", deliveredHuge)
 	}
 }
 

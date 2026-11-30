@@ -11,16 +11,39 @@
     return VALID_PREFS.has(s) ? s : "auto";
   }
 
+  const ZH_LOCALE_RE = /^zh(?:[-_]|$)/i;
+
+  function isZhLocale(value) {
+    return ZH_LOCALE_RE.test(String(value ?? "").trim());
+  }
+
+  // Resolve the system language for "auto" mode.
+  // - Explicit argument (tests / external callers): deterministic contract —
+  //   a string is matched as one locale; an array is "zh" when ANY item matches.
+  // - No argument (real browser auto-detection): combine every available signal —
+  //   navigator.language, every entry of navigator.languages and
+  //   Intl.DateTimeFormat().resolvedOptions().locale. Any signal matching the
+  //   Chinese prefix wins, so a Chinese system with an English-first browser list
+  //   (e.g. ["en-US", "zh-CN"]) or a zh-Hans-CN Intl locale stays Chinese.
   function detectSystemLang(navLang) {
-    let raw = navLang;
-    if (raw === undefined) {
-      try {
-        raw = navigator.language || (Array.isArray(navigator.languages) ? navigator.languages[0] : "") || "";
-      } catch {
-        raw = "";
-      }
+    if (navLang !== undefined) {
+      if (Array.isArray(navLang)) return navLang.some(isZhLocale) ? "zh" : "en";
+      return isZhLocale(navLang) ? "zh" : "en";
     }
-    return /^zh(?:[-_]|$)/i.test(String(raw || "").trim()) ? "zh" : "en";
+    const signals = [];
+    try {
+      if (typeof navigator !== "undefined") {
+        if (navigator.language) signals.push(navigator.language);
+        if (Array.isArray(navigator.languages)) signals.push(...navigator.languages);
+      }
+    } catch {}
+    try {
+      if (typeof Intl !== "undefined" && Intl && typeof Intl.DateTimeFormat === "function") {
+        const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+        if (intlLocale) signals.push(intlLocale);
+      }
+    } catch {}
+    return signals.some(isZhLocale) ? "zh" : "en";
   }
 
   function readPref() {
@@ -497,6 +520,7 @@
       "drawer.workerOpenTerm": "打开终端",
       "drawer.returnNotes": "小本本",
       "drawer.returnThread": "话题",
+      "drawer.returnWorker": "任务",
       "drawer.returnTo": "返回{label}",
       "drawer.returnNotesAria": "返回小本本",
 
@@ -908,6 +932,8 @@
       "peer.imgErr": "图片识别失败（{reason}），请直接粘贴邀请码。",
       "peer.imgUnsupported": "不支持该格式",
       "peer.defaultModeSaved": "默认接待方式已设为「{mode}」",
+      "peer.defaultModeSaveFailed": "默认接待方式保存失败，请稍后重试",
+      "peer.defaultModeCardRefreshFailed": "默认模式已保存，但名片刷新失败，请点名片上的重试",
       "peer.peerModeSaved": "已调整「{name}」为{mode}",
       "peer.pingBusy": "探测中…",
       "peer.pingBtn": "测试连通",
@@ -1522,6 +1548,7 @@
       "file.csvRegionAria": "{name} 表格预览",
       "file.notFoundOne": "在这台电脑上都没找到这个文件。",
       "file.notFoundMany": "在各台电脑上都没找到这个文件。",
+      "file.subdirAmbiguous": "多个子目录中都存在该相对路径，无法自动确定，请改用包含仓库目录的完整路径：{paths}",
       "file.notText": "这个文件不是文本{tooBig}，没法在这里预览{canDl}。",
       "file.tooBigClause": "，也太大了",
       "file.canDlClause": "（可点右上角下载原件）",
@@ -2160,6 +2187,7 @@
       "drawer.workerOpenTerm": "Open terminal",
       "drawer.returnNotes": "Notes",
       "drawer.returnThread": "Thread",
+      "drawer.returnWorker": "Worker",
       "drawer.returnTo": "Back to {label}",
       "drawer.returnNotesAria": "Back to Notes",
 
@@ -2571,6 +2599,8 @@
       "peer.imgErr": "Image scan failed ({reason}) — paste the invite code directly.",
       "peer.imgUnsupported": "unsupported format",
       "peer.defaultModeSaved": "Default handling set to \"{mode}\"",
+      "peer.defaultModeSaveFailed": "Failed to save the default handling mode. Please try again.",
+      "peer.defaultModeCardRefreshFailed": "Default mode saved, but the card refresh failed — use Retry on the card.",
       "peer.peerModeSaved": "Set \"{name}\" to {mode}",
       "peer.pingBusy": "Pinging…",
       "peer.pingBtn": "Test connection",
@@ -3185,6 +3215,7 @@
       "file.csvRegionAria": "{name} table preview",
       "file.notFoundOne": "File not found on this machine.",
       "file.notFoundMany": "File not found on any connected machine.",
+      "file.subdirAmbiguous": "This relative path exists in multiple subdirectories; use a path that includes the repository folder: {paths}",
       "file.notText": "This file isn't plain text{tooBig} and can't be previewed here{canDl}.",
       "file.tooBigClause": " and is too large",
       "file.canDlClause": " (download original above)",

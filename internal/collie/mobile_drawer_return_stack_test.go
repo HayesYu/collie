@@ -3,10 +3,11 @@ package collie
 import (
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestWebMobileDrawerReturnStack(t *testing.T) {
+func TestWebDrawerReturnStackAllViewports(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed")
@@ -31,16 +32,27 @@ for (const [name, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html",
   assert.ok(!src.includes("np-back"), name + " must keep #notes-pane free of np-back");
 }
 for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
-  assert.ok(src.includes("@media (min-width: 1001px) {\n  .sd-back { display: none !important; }\n}"), name + " must hide .sd-back on desktop (>1000px)");
-  assert.ok(src.includes("@media (max-width: 1000px) {\n  .sd-back:not([hidden]) { display: inline-flex; }\n}"), name + " must show .sd-back on <=1000px when not hidden");
+  // The drawer ← chrome is enabled at EVERY width (desktop 1440 and iPad
+  // landscape 1194 included): a width-independent show rule replaces the old
+  // min-width:1001px blanket display:none !important hide (removed).
+  assert.ok(src.includes(".sd-back:not([hidden]) { display: inline-flex; }"), name + " must show .sd-back:not([hidden]) at every viewport width");
+  assert.ok(!src.includes("@media (min-width: 1001px) {\n  .sd-back { display: none !important; }\n}"), name + " must not blanket-hide .sd-back on desktop (>1000px)");
+  assert.ok(src.includes("@media (min-width: 1001px) {\n  .sd-back {") && src.includes("max-width: 132px"), name + " must ship a polished wide-viewport .sd-back treatment");
   assert.ok(src.includes("@keyframes sd-drill-in") && src.includes("@keyframes sd-return-in"), name + " must define pure-GPU sd-drill-in / sd-return-in keyframes");
   const sdBackBlock = src.slice(src.indexOf(".sd-back {"), src.indexOf(".sd-title-wrap, .td-title-wrap"));
-  assert.ok(!sdBackBlock.includes("backdrop-filter"), name + " mobile drawer return UI/animations must not use backdrop-filter");
+  assert.ok(!sdBackBlock.includes("backdrop-filter"), name + " drawer return UI/animations must not use backdrop-filter");
   assert.ok(sdBackBlock.includes("@media (prefers-reduced-motion: no-preference)"), name + " swap animations must respect prefers-reduced-motion");
 }
+// Gate split: the in-memory return stack + ← buttons are unconditional; only
+// the synthetic history.pushState/popstate sync stays narrow (<=1000px) gated.
+assert.ok(appSrc.includes("const isDrawerHistorySyncEnabled = () => innerWidth <= DRAWER_HISTORY_MAX_W;"), "web/app.js must gate only drawer history sync to <=1000px");
+assert.ok(!appSrc.includes("DRAWER_RETURN_MAX_W"), "web/app.js must remove the old DRAWER_RETURN_MAX_W memory-stack width gate");
+assert.ok(!/isDrawerReturnStackEnabled\s*=\s*\(\)\s*=>\s*innerWidth/.test(appSrc), "web/app.js must not width-gate the drawer return stack/buttons");
+assert.ok(demoAppSrc.includes("isDrawerHistorySyncEnabled"), "docs/demo/app.js must be synced with the history-sync gate split");
+assert.ok(demoCssSrc.includes(".sd-back:not([hidden]) { display: inline-flex; }"), "docs/demo/app.css must carry the all-width back-button rule");
 assert.ok(demoAppSrc.includes("DRAWER_RETURN_LABELS") && demoAppSrc.includes("popDrawerReturnStack"), "docs/demo/app.js must be synced");
 
-// ─── 2. Runtime VM Tests (Mobile 390x844 + History + Desktop 1440x900) ───
+// ─── 2. Runtime VM Tests (Phone 390x844 + History; iPad 1194x834; Desktop 1440x900) ───
 function makeClassList() {
   const set = new Set();
   return {
@@ -210,6 +222,99 @@ function firePopstate() {
 }
 let timers = [];
 const fetchedFileUrls = [];
+
+// ─── Worker-file-nav scenario controller (Cases 8-11) ───
+// Simulates the backend one-level subdir fallback contract at the fetch
+// boundary: unique hit answers 200 with X-Collie-Resolved-Path, a missing
+// file answers plain 404, and an ambiguous multi-repo hit answers 404 with
+// the candidate list the UI turns into the no-guess message.
+const NAV_WS = "/tmp/demo/ws/agent-workspace";
+const NAV_APP_REAL = NAV_WS + "/collie/web/app.js";
+const NAV_OTHER_REAL = NAV_WS + "/collie/web/other.js";
+let workerNavMode = "legacy"; // legacy | resolved | chain | missing | ambiguous
+const workerNavUrls = [];
+function navJsonResponse(status, payload) {
+  const body = JSON.stringify(payload);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "application/json" : "") },
+    json: async () => JSON.parse(body),
+    blob: async () => new Blob([body]),
+  };
+}
+function navFileResponse(opts) {
+  const text = opts.text || "";
+  const headers = {
+    "content-type": opts.contentType || "application/octet-stream",
+    "x-file-kind": opts.kind || "text",
+    "x-file-size": String(new Blob([text]).size),
+    "x-file-path": encodeURIComponent(opts.filePath || opts.reqPath || ""),
+  };
+  if (opts.resolvedPath) headers["x-collie-resolved-path"] = encodeURIComponent(opts.resolvedPath);
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (k) => headers[String(k).toLowerCase()] || "" },
+    blob: async () => new Blob([text]),
+  };
+}
+// Returns a scenario response for Worker-nav URLs, or null to fall back to the
+// legacy stub so in-flight chains from Cases 1-7 keep their old answers.
+function workerNavResponse(urlStr, u, reqPath, relCtx) {
+  if (workerNavMode === "legacy") return null;
+  if (workerNavMode === "resolved") {
+    if (relCtx === "web/app.js" || reqPath === NAV_WS + "/web/app.js") {
+      workerNavUrls.push(urlStr);
+      return navFileResponse({
+        reqPath,
+        text: "// COLLIE_WORKER_NAV_APP_FIXTURE\nconst collieWorkerNavApp = true;\n",
+        filePath: "~/agent-workspace/collie/web/app.js",
+        resolvedPath: NAV_APP_REAL,
+      });
+    }
+    return null;
+  }
+  if (workerNavMode === "chain") {
+    if (relCtx === "web/app.js" || reqPath === NAV_WS + "/web/app.js" || reqPath === NAV_APP_REAL) {
+      workerNavUrls.push(urlStr);
+      return navFileResponse({
+        reqPath,
+        text: "// COLLIE_WORKER_NAV_APP_FIXTURE\nconst collieWorkerNavApp = true;\n",
+        filePath: "~/agent-workspace/collie/web/app.js",
+        resolvedPath: NAV_APP_REAL,
+      });
+    }
+    if (reqPath === NAV_OTHER_REAL) {
+      workerNavUrls.push(urlStr);
+      return navFileResponse({
+        reqPath,
+        text: "// COLLIE_WORKER_NAV_OTHER_FIXTURE\nconst collieWorkerNavOther = true;\n",
+        filePath: "~/agent-workspace/collie/web/other.js",
+        resolvedPath: NAV_OTHER_REAL,
+      });
+    }
+    return null;
+  }
+  if (workerNavMode === "missing") {
+    if (relCtx === "web/missing-404.js" || reqPath === NAV_WS + "/web/missing-404.js") {
+      workerNavUrls.push(urlStr);
+      return navJsonResponse(404, { error: "找不到这个文件" });
+    }
+    return null;
+  }
+  if (workerNavMode === "ambiguous") {
+    if (relCtx === "web/ambiguous.js" || reqPath === NAV_WS + "/web/ambiguous.js") {
+      workerNavUrls.push(urlStr);
+      return navJsonResponse(404, {
+        error: "多个子目录下都存在该相对路径，无法自动确定，请改用包含仓库目录的完整路径",
+        candidates: ["~/agent-workspace/repo-a/web/ambiguous.js", "~/agent-workspace/repo-b/web/ambiguous.js"],
+      });
+    }
+    return null;
+  }
+  return null;
+}
 const ctx = {
   console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
   setTimeout: (fn) => { const id = timers.length + 1; timers.push({ id, fn, cleared: false }); return id; },
@@ -274,6 +379,9 @@ const ctx = {
       fetchedFileUrls.push(String(url));
       const u = new URL(String(url), "http://127.0.0.1:7788");
       const reqPath = u.searchParams.get("path") || "";
+      const relCtx = u.searchParams.get("rel") || "";
+      const navResp = workerNavResponse(String(url), u, reqPath, relCtx);
+      if (navResp) return navResp;
       const text = reqPath.includes("no-worker.md")
         ? "# 无 Worker 任务详情\n- **状态**：待人工确认\n- [ ] 检查最终交付物\n"
         : "# Notes\nhello world";
@@ -302,7 +410,7 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { getView: () => view, setSup: (s) => { sup = normSup(s); }, setState: (s) => { state = s; }, setNotebookData: (d) => { notebookData = d; }, getNotesOpen: () => notesOpen, getSidePaneActiveMode: () => sidePaneActiveMode, setSidePanePref: (v) => { sidePanePref = v; }, setSidePaneOverlay: (v) => { sidePaneOverlay = v; }, getActiveThreadRoot: () => activeThreadRoot, getActiveWorkerKey: () => activeWorkerKey, getReturnStack: () => drawerReturnStack.map((x) => ({ ...x })), route, syncNotebookVisibility, switchNotebookTab, openThreadDrawer, closeThreadDrawer, openWorkerDrawer, closeWorkerDrawer, openFile, closeFilePane };\n})();"
+  "  globalThis.__test = { getView: () => view, setSup: (s) => { sup = normSup(s); }, setState: (s) => { state = s; }, setNotebookData: (d) => { notebookData = d; }, getNotesOpen: () => notesOpen, getSidePaneActiveMode: () => sidePaneActiveMode, setSidePanePref: (v) => { sidePanePref = v; }, setSidePaneOverlay: (v) => { sidePaneOverlay = v; }, getActiveThreadRoot: () => activeThreadRoot, getActiveWorkerKey: () => activeWorkerKey, getReturnStack: () => drawerReturnStack.map((x) => ({ ...x })), route, syncNotebookVisibility, switchNotebookTab, openThreadDrawer, closeThreadDrawer, openWorkerDrawer, closeWorkerDrawer, openFile, closeFilePane, captureWorkerReturnTo, buildFileOpenOrigin, drawerReturnMeta, getFvCur: () => fvCur, getFileNavStack: () => fileNavStack.map((x) => ({ ...x })), setWorkerCwd: (c) => { wdMoreState.rawCwd = c; } };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -611,56 +719,354 @@ assert.equal(T.getReturnStack().length, 0, "new top-level entry clears stale ret
 assert.equal(tdBack.hidden, true);
 T.closeThreadDrawer({ immediate: true });
 
-// ── Case 7: Desktop (>1000px) zero side effects ──
-ctx.innerWidth = 1440; ctx.innerHeight = 900;
-T.setSidePanePref("notes");
-T.route();
-T.syncNotebookVisibility({ immediate: true });
-assert.equal(T.getNotesOpen(), true);
-const histDesktopBefore = histIdx;
+// ── Case 7: All-width return stack — Desktop 1440x900 + iPad landscape 1194x834 ──
+// The in-memory stack and the ← chrome are enabled at every width (the right
+// drawer slot is mutually exclusive everywhere). Only history sync is narrow
+// gated, so wide flows never pushState and in-app ← never calls history.back.
+function setWideViewport(w, h) {
+  ctx.innerWidth = w; ctx.innerHeight = h;
+  ctx.location.hash = "#/collie";
+  T.route();
+}
+function resetWideDrawers() {
+  T.closeFilePane({ immediate: true });
+  T.closeThreadDrawer({ immediate: true });
+  T.closeWorkerDrawer({ immediate: true });
+  T.setSidePaneOverlay("");
+  T.syncNotebookVisibility({ immediate: true });
+}
+function openNotesAtWidth(w, h, tab, scrollTop) {
+  setWideViewport(w, h);
+  T.setSidePanePref(tab === "threads" ? "threads" : "notes");
+  T.syncNotebookVisibility({ immediate: true });
+  if (tab !== T.getSidePaneActiveMode()) T.switchNotebookTab(tab);
+  npBody.scrollTop = scrollTop;
+  assert.equal(T.getNotesOpen(), true, "notes pane open at " + w + "x" + h);
+}
+function wideWorkerFileRoundTrip(w, h, scrollTop) {
+  setWideViewport(w, h);
+  resetWideDrawers();
+  T.openWorkerDrawer({ worker: "fix-alpha", paneId: "p-live-1", fromThreadRoot: "e1", title: "修分页任务", note: "备注" });
+  assert.equal(T.getActiveWorkerKey(), "fix-alpha", "Worker drawer opens at " + w);
+  getEl("#wd-thread").scrollTop = scrollTop;
+  const histBefore = histIdx;
+  const chip = navChip("/tmp/demo/plan.md", "worker");
+  doc.dispatch("click", { target: chip, button: 0 });
+  assert.equal(getEl("#app").classList.contains("has-file"), true, w + " Worker->.md opens #file-viewer");
+  assert.equal(T.getActiveWorkerKey(), null, w + " Worker hands the drawer slot to the file pane");
+  assert.equal(fvBack.hidden, false, w + "x" + h + " #fv-return is visible for a Worker-origin file");
+  assert.equal(fvBack.classList.contains("is-file-nav"), false, w + " Worker-origin back is the drawer return, not file-nav");
+  assert.equal(getEl("#fv-return-label").textContent, "任务", w + " fv back label is 任务");
+  assert.equal(fvBack.getAttribute("aria-label"), "返回任务");
+  assert.equal(fvBack.dataset.returnKind, "worker");
+  assert.deepEqual(T.getReturnStack()[0], {
+    kind: "worker", key: "fix-alpha", worker: "fix-alpha", paneId: "p-live-1",
+    histId: "", fromThreadRoot: "e1", title: "修分页任务", note: "备注", scrollTop,
+  }, w + " Worker return entry preserves scrollTop=" + scrollTop);
+  assert.equal(histIdx, histBefore, w + " wide Worker->file must not push drawer history");
+  fvBack.dispatch("click");
+  assert.equal(getEl("#app").classList.contains("has-file"), false, w + " ← closes the file pane");
+  assert.equal(T.getActiveWorkerKey(), "fix-alpha", w + " ← restores the original Worker drawer");
+  assert.equal(T.getReturnStack().length, 0, w + " Worker return entry is popped");
+  assert.equal(getEl("#wd-thread").scrollTop, scrollTop, w + " Worker scroll restored to " + scrollTop);
+  assert.equal(wdBack.hidden, true, w + " restored top-level Worker has no #wd-return");
+  assert.equal(histIdx, histBefore, w + " wide in-app ← must not unwind browser history");
+  T.closeWorkerDrawer({ immediate: true });
+}
+
+// 7A) Desktop 1440x900: 小本本(scroll 303) -> Worker -> ← 小本本 with scroll kept;
+//     the wide flow creates zero synthetic history entries.
+openNotesAtWidth(1440, 900, "notes", 303);
+const hist7A = histIdx;
 notesPane.dispatch("click", { target: npTask, button: 0 });
-assert.equal(T.getActiveWorkerKey(), "fix-alpha");
-assert.equal(T.getReturnStack().length, 0, "desktop (>1000px) never pushes returnTo stack");
-assert.equal(wdBack.hidden, true, "desktop (>1000px) never shows #wd-back");
-assert.equal(histIdx, histDesktopBefore, "desktop (>1000px) never pushes drawer history");
+assert.equal(T.getActiveWorkerKey(), "fix-alpha", "1440 notes->Worker opens Worker");
+assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "notes", scrollTop: 303 }], "1440 captures 小本本 return origin");
+assert.equal(wdBack.hidden, false, "1440 #wd-return visible after 小本本->Worker");
+assert.equal(getEl("#wd-return-label").textContent, "小本本");
+assert.equal(wdBack.getAttribute("aria-label"), "返回小本本");
+assert.equal(wdBack.dataset.returnKind, "notes");
+assert.equal(histIdx, hist7A, "1440 notes->Worker pushes no drawer history");
+wdBack.dispatch("click");
+assert.equal(T.getActiveWorkerKey(), null, "1440 ← leaves the Worker drawer");
+assert.equal(T.getNotesOpen(), true, "1440 ← returns to 小本本");
+assert.equal(T.getSidePaneActiveMode(), "notes");
+assert.equal(npBody.scrollTop, 303, "1440 小本本 scroll preserved");
+assert.equal(T.getReturnStack().length, 0);
+assert.equal(wdBack.hidden, true, "restored top-level 小本本 flow hides #wd-return");
+assert.equal(histIdx, hist7A, "1440 in-app ← touches no history");
 T.closeWorkerDrawer({ immediate: true });
 
-T.openThreadDrawer("e1", "e3", "e3");
-getEl("#td-list").dispatch("click", { target: tdFileBtn, button: 0 });
-assert.equal(getEl("#app").classList.contains("has-file"), true);
-assert.equal(T.getReturnStack().length, 0, "desktop thread->file does not push returnTo stack");
-assert.equal(fvBack.hidden, true, "desktop never shows #fv-back");
-T.closeFilePane({ immediate: true });
+// 7B) The headline regression: Worker -> click .md -> visible ← 任务 -> back to
+//     the exact Worker with scroll, at BOTH 1440x900 and 1194x834 (iPad landscape).
+wideWorkerFileRoundTrip(1440, 900, 402);
+wideWorkerFileRoundTrip(1194, 834, 318);
 
-// Desktop (>1000px) hollow-dot task click opens #file-view directly without jumping to #/auto or pushing mobile stack
-T.setSidePanePref("notes");
-T.syncNotebookVisibility({ immediate: true });
+// 7C) iPad landscape 1194x834: 话题(scroll 246) -> .md -> ← 话题 restores thread.
+setWideViewport(1194, 834);
+resetWideDrawers();
+T.openThreadDrawer("e1", "e3", "e3");
+assert.equal(T.getActiveThreadRoot(), "e1", "1194 top-level thread opens");
+assert.equal(tdBack.hidden, true, "top-level thread at 1194 has no back button");
+tdBody.scrollTop = 246;
+const hist7C = histIdx;
+getEl("#td-list").dispatch("click", { target: tdFileBtn, button: 0 });
+assert.equal(getEl("#app").classList.contains("has-file"), true, "1194 话题->.md opens file");
+assert.equal(T.getActiveThreadRoot(), null);
+assert.equal(fvBack.hidden, false, "1194 thread->file shows #fv-return");
+assert.equal(getEl("#fv-return-label").textContent, "话题");
+assert.equal(fvBack.getAttribute("aria-label"), "返回话题");
+assert.equal(fvBack.dataset.returnKind, "thread");
+assert.equal(T.getReturnStack()[0].kind, "thread");
+assert.equal(T.getReturnStack()[0].entryId, "e1");
+assert.equal(T.getReturnStack()[0].scrollTop, 246);
+assert.equal(histIdx, hist7C, "1194 thread->file pushes no drawer history");
+fvBack.dispatch("click");
+assert.equal(getEl("#app").classList.contains("has-file"), false);
+assert.equal(T.getActiveThreadRoot(), "e1", "1194 ← restores 话题 drawer");
+assert.equal(tdBody.scrollTop, 246, "1194 话题 scroll preserved");
+assert.equal(tdBack.hidden, true, "restored top-level thread hides #td-return");
+assert.equal(T.getReturnStack().length, 0);
+assert.equal(histIdx, hist7C, "1194 in-app ← touches no history");
+T.closeThreadDrawer({ immediate: true });
+
+// 7D) Desktop 1440: a hollow-dot 小本本 task whose only path is a task .md
+//     opens #file-viewer with ← 小本本 (pre-fix the button was force-hidden).
+openNotesAtWidth(1440, 900, "notes", 271);
 fetchedFileUrls.length = 0;
 notesPane.dispatch("click", { target: npIdleTask, button: 0 });
-assert.equal(ctx.location.hash, "#/collie", "desktop hollow-dot task must not jump to #/auto");
-assert.equal(getEl("#app").classList.contains("has-file"), true, "desktop hollow-dot task opens #file-view");
-assert.equal(T.getReturnStack().length, 0, "desktop hollow-dot task never pushes mobile returnTo stack");
-assert.equal(fvBack.hidden, true, "desktop never shows #fv-return");
-assert.equal(fetchedFileUrls.length, 1);
+assert.equal(ctx.location.hash, "#/collie", "1440 hollow-dot task stays on #/collie");
+assert.equal(T.getView(), "collie");
+assert.equal(getEl("#app").classList.contains("has-file"), true, "1440 hollow-dot task opens #file-viewer");
+assert.equal(fvBack.hidden, false, "1440 hollow-dot task shows #fv-return");
+assert.equal(getEl("#fv-return-label").textContent, "小本本");
+assert.equal(fvBack.getAttribute("aria-label"), "返回小本本");
+assert.deepEqual(T.getReturnStack()[0], { kind: "notes", tab: "notes", scrollTop: 271 });
+assert.equal(fetchedFileUrls.length, 1, "task markdown fetched once");
+fvBack.dispatch("click");
+assert.equal(getEl("#app").classList.contains("has-file"), false);
+assert.equal(T.getNotesOpen(), true, "1440 ← returns to 小本本 after task markdown");
+assert.equal(npBody.scrollTop, 271, "1440 小本本 scroll preserved after task md");
+assert.equal(T.getReturnStack().length, 0);
 T.closeFilePane({ immediate: true });
 
-// Resizing from mobile with active stack to desktop (>1000px) auto-clears stack & hides back buttons
+// 7E) Rotation 390 (phone, history lineage active) -> 1194 (iPad landscape):
+//     the memory stack and ← survive the resize (rotation continuity) and the
+//     button still performs the pure-memory return with scroll; the narrow
+//     history lineage is detached at the 1000px boundary.
 openMobileNotes("notes", 50);
 notesPane.dispatch("click", { target: npTask, button: 0 });
-assert.equal(T.getReturnStack().length, 1);
+assert.equal(T.getReturnStack().length, 1, "phone notes->worker stack exists before rotation");
 assert.equal(wdBack.hidden, false);
-ctx.innerWidth = 1280; ctx.innerHeight = 900;
+const histAfterMobilePush = histIdx;
+ctx.innerWidth = 1194; ctx.innerHeight = 834;
 ctx.dispatchEvent({ type: "resize" });
-assert.equal(T.getReturnStack().length, 0, "resizing to >1000px clears mobile return stack");
-assert.equal(wdBack.hidden, true, "resizing to >1000px hides back button");
+assert.equal(T.getReturnStack().length, 1, "rotation 390->1194 keeps the memory return stack");
+assert.equal(wdBack.hidden, false, "rotation 390->1194 keeps #wd-return visible");
+assert.equal(getEl("#wd-return-label").textContent, "小本本");
+wdBack.dispatch("click");
+assert.equal(T.getActiveWorkerKey(), null, "after rotation ← leaves Worker");
+assert.equal(T.getNotesOpen(), true, "after rotation ← restores 小本本");
+assert.equal(npBody.scrollTop, 50, "rotation return preserves 小本本 scroll");
+assert.equal(T.getReturnStack().length, 0);
+assert.equal(histIdx, histAfterMobilePush, "wide post-rotation ← does not unwind the detached narrow history");
 T.closeWorkerDrawer({ immediate: true });
 
-console.log("ALL_MOBILE_DRAWER_RETURN_STACK_TESTS_OK");
+console.log("ALL_DRAWER_RETURN_STACK_TESTS_OK");
+
+// ─── Cases 8-11: Worker-drawer file nav return stack + subdir resolution ───
+// These run in the outer Node realm so real timers flush the VM promise
+// chains (the VM's own setTimeout is a recording stub that never fires).
+const flushNav = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 20));
+function navChip(path, origin) {
+  const chip = makeEl("nav-chip-" + String(path).replace(/[^a-z0-9]+/gi, "-"), "BUTTON");
+  chip.dataset.openFile = path;
+  chip.closest = (sel) => {
+    if (sel.includes("[data-open-file]")) return chip;
+    if (origin === "worker") {
+      if (sel === "#worker-drawer") return wdDrawer;
+      return null;
+    }
+    if (origin === "file") {
+      if (sel === "#file-view") return fvDrawer;
+      return null;
+    }
+    return null;
+  };
+  return chip;
+}
+function resetNavToWorker(scrollTop) {
+  ctx.innerWidth = 390; ctx.innerHeight = 844;
+  ctx.location.hash = "#/collie";
+  T.route();
+  T.closeFilePane({ immediate: true });
+  T.closeThreadDrawer({ immediate: true });
+  T.setSidePaneOverlay("");
+  T.syncNotebookVisibility({ immediate: true });
+  T.openWorkerDrawer({ worker: "fix-alpha", paneId: "p-live-1", fromThreadRoot: "e1", title: "修分页任务", note: "备注" });
+  // syncWorkerDrawerMeta derives rawCwd from the seeded agent (/tmp/demo);
+  // override it AFTER open so fileContextCwd sees the multi-repo workspace.
+  T.setWorkerCwd(NAV_WS);
+  getEl("#wd-thread").scrollTop = scrollTop;
+  return getEl("#wd-thread");
+}
+function assertFvBackToWorker() {
+  assert.equal(fvBack.hidden, false, "#fv-return visible for Worker-origin file");
+  assert.equal(fvBack.classList.contains("is-file-nav"), false, "Worker-origin back is drawer return, not file-nav");
+  assert.equal(getEl("#fv-return-label").textContent, "任务", "fv back label is the Worker label");
+  assert.equal(fvBack.getAttribute("aria-label"), "返回任务");
+  assert.equal(fvBack.dataset.returnKind, "worker");
+}
+
+(async () => {
+  // Case 8: Worker -> repo-relative web/app.js penetrates the one subdir
+  // (simulated 200 + X-Collie-Resolved-Path), the top bar shows the real
+  // path, and < 任务 returns to the original Worker with scroll 321.
+  workerNavMode = "resolved";
+  workerNavUrls.length = 0;
+  const histBefore8 = histIdx;
+  resetNavToWorker(321);
+  assert.equal(T.getActiveWorkerKey(), "fix-alpha");
+  assert.equal(T.getReturnStack().length, 0, "fresh top-level Worker has no ghost stack");
+  const chip8 = navChip("web/app.js", "worker");
+  doc.dispatch("click", { target: chip8, button: 0 });
+  assert.equal(getEl("#app").classList.contains("has-file"), true, "Worker chip opens the file pane");
+  assert.equal(T.getActiveWorkerKey(), null, "Worker drawer hands off to the file pane");
+  assertFvBackToWorker();
+  assert.deepEqual(T.getReturnStack()[0], {
+    kind: "worker", key: "fix-alpha", worker: "fix-alpha", paneId: "p-live-1",
+    histId: "", fromThreadRoot: "e1", title: "修分页任务", note: "备注", scrollTop: 321,
+  });
+  assert.equal(histIdx, histBefore8 + 1, "Worker->file pushes one history depth");
+  await flushNav(30);
+  assert.ok(workerNavUrls.length >= 1, "scenario fetch was observed");
+  const nu = new URL(workerNavUrls[0], "http://127.0.0.1:7788");
+  assert.equal(nu.searchParams.get("rel"), "web/app.js", "request carries rel context: " + workerNavUrls[0]);
+  assert.equal(nu.searchParams.get("cwd"), NAV_WS, "request carries cwd context: " + workerNavUrls[0]);
+  assert.equal(nu.searchParams.get("path"), NAV_WS + "/web/app.js", "primary path is the cwd-joined miss: " + workerNavUrls[0]);
+  assert.ok(getEl("#fv-path").textContent.includes("~/agent-workspace/collie/web/app.js"),
+    "top bar shows the real tilde path: " + getEl("#fv-path").textContent);
+  assert.equal(T.getFvCur().reqPath, NAV_APP_REAL, "fvCur.reqPath canonicalized to the resolved absolute path");
+  assert.equal(T.getFvCur().path, "~/agent-workspace/collie/web/app.js");
+  assert.ok(getEl("#fv-body").innerHTML.includes("COLLIE_WORKER_NAV_APP_FIXTURE"), "code body renders the fixture marker");
+  fvBack.dispatch("click");
+  assert.equal(getEl("#app").classList.contains("has-file"), false);
+  assert.equal(T.getActiveWorkerKey(), "fix-alpha", "< 任务 restores the Worker drawer");
+  assert.equal(T.getReturnStack().length, 0, "Worker return entry popped");
+  assert.equal(getEl("#wd-thread").scrollTop, 321, "Worker scrollTop restored to 321");
+  assert.equal(wdBack.hidden, true, "restored top-level Worker has no #wd-back");
+  assert.equal(histIdx, histBefore8, "in-app back unwinds the pushed history");
+
+  // Case 9: full chain Worker -> A(app.js) -> B(other.js from #file-view,
+  // fromFileNav) -> < app.js (file-nav) -> < 任务 (Worker, scroll 321).
+  workerNavMode = "chain";
+  workerNavUrls.length = 0;
+  const histBefore9 = histIdx;
+  resetNavToWorker(321);
+  const chip9a = navChip("web/app.js", "worker");
+  doc.dispatch("click", { target: chip9a, button: 0 });
+  assertFvBackToWorker();
+  await flushNav(30);
+  assert.ok(getEl("#fv-body").innerHTML.includes("COLLIE_WORKER_NAV_APP_FIXTURE"), "chain A rendered");
+  assert.equal(T.getFileNavStack().length, 0, "A opened from the Worker is the file-nav root");
+  const chip9b = navChip(NAV_OTHER_REAL, "file");
+  doc.dispatch("click", { target: chip9b, button: 0 });
+  assert.equal(T.getFileNavStack().length, 1, "opening B captures A into fileNavStack");
+  assert.equal(fvBack.classList.contains("is-file-nav"), true, "B back button uses file-nav styling");
+  assert.equal(getEl("#fv-return-label").textContent, "app.js", "file-nav label names previous file A");
+  assert.equal(fvBack.getAttribute("aria-label"), "返回 app.js");
+  assert.equal(histIdx, histBefore9 + 2, "Worker->A and A->B push two history depths");
+  await flushNav(30);
+  assert.ok(getEl("#fv-body").innerHTML.includes("COLLIE_WORKER_NAV_OTHER_FIXTURE"), "chain B rendered");
+  assert.ok(getEl("#fv-path").textContent.includes("~/agent-workspace/collie/web/other.js"), "B top bar shows real path");
+  fvBack.dispatch("click");
+  await flushNav(30);
+  assert.ok(getEl("#fv-body").innerHTML.includes("COLLIE_WORKER_NAV_APP_FIXTURE"), "first back re-renders A");
+  assert.equal(T.getFileNavStack().length, 0, "file-nav stack popped back to root A");
+  assertFvBackToWorker();
+  fvBack.dispatch("click");
+  assert.equal(T.getActiveWorkerKey(), "fix-alpha", "second back restores the Worker");
+  assert.equal(T.getReturnStack().length, 0);
+  assert.equal(getEl("#wd-thread").scrollTop, 321, "Worker scroll preserved through the full chain");
+  assert.equal(histIdx, histBefore9, "both history depths unwound to the chain start");
+
+  // Case 10: nonexistent repo-relative path renders the 404 state, and the
+  // chrome < 任务 back button (present on the error page too) returns to the
+  // original Worker with its scroll.
+  workerNavMode = "missing";
+  workerNavUrls.length = 0;
+  const histBefore10 = histIdx;
+  resetNavToWorker(260);
+  const chip10 = navChip("web/missing-404.js", "worker");
+  doc.dispatch("click", { target: chip10, button: 0 });
+  assertFvBackToWorker();
+  assert.equal(T.getReturnStack()[0].scrollTop, 260);
+  assert.equal(histIdx, histBefore10 + 1);
+  await flushNav(30);
+  const errHtml10 = getEl("#fv-body").innerHTML;
+  assert.ok(errHtml10.includes("在这台电脑上都没找到这个文件。"), "404 renders the not-found message: " + errHtml10.slice(0, 200));
+  assert.ok(errHtml10.includes("web/missing-404.js"), "404 page shows the attempted path");
+  fvBack.dispatch("click");
+  assert.equal(T.getActiveWorkerKey(), "fix-alpha", "404 chrome back returns to Worker");
+  assert.equal(T.getReturnStack().length, 0);
+  assert.equal(getEl("#wd-thread").scrollTop, 260, "Worker scroll restored after the 404 return");
+  assert.equal(histIdx, histBefore10);
+
+  // Case 11: ambiguous multi-hit answer surfaces both candidate repos and
+  // never guesses; < 任务 still returns to the Worker drawer.
+  workerNavMode = "ambiguous";
+  workerNavUrls.length = 0;
+  const histBefore11 = histIdx;
+  resetNavToWorker(188);
+  const chip11 = navChip("web/ambiguous.js", "worker");
+  doc.dispatch("click", { target: chip11, button: 0 });
+  assertFvBackToWorker();
+  await flushNav(30);
+  const errHtml11 = getEl("#fv-body").innerHTML;
+  assert.ok(errHtml11.includes("多个子目录"), "ambiguity message rendered: " + errHtml11.slice(0, 300));
+  assert.ok(errHtml11.includes("repo-a/web/ambiguous.js"), "ambiguity lists candidate repo A");
+  assert.ok(errHtml11.includes("repo-b/web/ambiguous.js"), "ambiguity lists candidate repo B");
+  assert.ok(!errHtml11.includes("COLLIE_WORKER_NAV_APP_FIXTURE") && !errHtml11.includes("COLLIE_WORKER_NAV_OTHER_FIXTURE"),
+    "ambiguity response must not render any file content");
+  fvBack.dispatch("click");
+  assert.equal(T.getActiveWorkerKey(), "fix-alpha", "ambiguity chrome back returns to Worker");
+  assert.equal(T.getReturnStack().length, 0);
+  assert.equal(getEl("#wd-thread").scrollTop, 188, "Worker scroll restored after ambiguity return");
+  assert.equal(histIdx, histBefore11);
+
+  // Static contracts: the i18n keys ship in both source and the synced demo,
+  // and the Worker return capture / rank table / resolved-header handling
+  // are present in both app sources.
+  const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+  const demoI18nSrc = fs.readFileSync("docs/demo/i18n.js", "utf8");
+  for (const pair of [["web/i18n.js", i18nSrc], ["docs/demo/i18n.js", demoI18nSrc]]) {
+    assert.ok(pair[1].includes('"drawer.returnWorker"'), pair[0] + " must define drawer.returnWorker");
+    assert.ok(pair[1].includes('"file.subdirAmbiguous"'), pair[0] + " must define file.subdirAmbiguous");
+  }
+  assert.ok(appSrc.includes("function captureWorkerReturnTo"), "web/app.js must define captureWorkerReturnTo");
+  assert.ok(appSrc.includes("const DRAWER_KIND_RANK"), "web/app.js must define DRAWER_KIND_RANK");
+  assert.ok(appSrc.includes("X-Collie-Resolved-Path"), "web/app.js must read X-Collie-Resolved-Path");
+  assert.ok(demoAppSrc.includes("captureWorkerReturnTo"), "docs/demo/app.js must be synced with the Worker return capture");
+  assert.ok(demoAppSrc.includes("X-Collie-Resolved-Path"), "docs/demo/app.js must be synced with resolved-header handling");
+
+  console.log("ALL_WORKER_FILE_NAV_TESTS_OK");
+})().catch((e) => {
+  console.error("WORKER_FILE_NAV_CASE_FAILED:", e && e.stack ? e.stack : e);
+  process.exit(1);
+});
 `
 	cmd := exec.Command("node", "-e", script)
 	cmd.Dir = filepath.Join("..", "..")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("mobile drawer return stack test failed: %v\n%s", err, out)
+		t.Fatalf("drawer return stack (all viewports) test failed: %v\n%s", err, out)
+	}
+	outStr := string(out)
+	for _, marker := range []string{
+		"ALL_DRAWER_RETURN_STACK_TESTS_OK",
+		"ALL_WORKER_FILE_NAV_TESTS_OK",
+	} {
+		if !strings.Contains(outStr, marker) {
+			t.Fatalf("drawer return stack test missing completion marker %q\n%s", marker, out)
+		}
 	}
 }

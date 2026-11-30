@@ -1408,6 +1408,13 @@
         const nowSheet = pop.classList.contains("is-sheet");
         if (nowSheet && !wasSheet) ensureSheetStacking(pop);
         else if (!nowSheet && wasSheet) hideScrim();
+      } else if (!isNarrow() || (!scrimHold && isScrimOpen(getScrim()))) {
+        hideScrim();
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && (!isNarrow() || (!scrimHold && !isPopoverOpen(pop))) && isScrimOpen(getScrim())) {
+        hideScrim();
       }
     });
   }

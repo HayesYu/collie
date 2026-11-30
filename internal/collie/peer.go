@@ -444,6 +444,12 @@ func isValidPeerTokenFormat(tok string) bool {
 	return true
 }
 
+// peerHubNameMaxRunes is the single source of truth for the business-card
+// display name length cap: the web input uses maxlength="40", the CLI
+// `peer config --name` validates against it, and UpdateSettingsFull keeps
+// the defensive rune cap for direct API callers.
+const peerHubNameMaxRunes = 40
+
 func normalizePeerMode(mode string) (string, bool) {
 	m := strings.ToLower(strings.TrimSpace(mode))
 	if m == "" {
@@ -659,8 +665,8 @@ func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaul
 	}
 	if hubName != nil {
 		n := strings.TrimSpace(*hubName)
-		if r := []rune(n); len(r) > 40 {
-			n = string(r[:40])
+		if r := []rune(n); len(r) > peerHubNameMaxRunes {
+			n = string(r[:peerHubNameMaxRunes])
 		}
 		if n != "" {
 			pm.hubName = n

@@ -1108,6 +1108,14 @@ func (sp *Super) binForTarget(target string) string {
 const (
 	defaultDeliverSpillRunes     = 700
 	workerBriefDeliverSpillRunes = 6000
+	// workerBriefFooterHeading is the plain heading that starts the local
+	// collaboration notes appended after the task body of every Worker's
+	// first brief. It is the stable anchor for the oversized-brief spill
+	// logic and for the web drawer's prompt cleaner / agy transcript pairing.
+	workerBriefFooterHeading = "Local collaboration notes"
+	// workerBriefFooterMarker is the blank-line anchor immediately before
+	// the footer heading.
+	workerBriefFooterMarker = "\n\n" + workerBriefFooterHeading
 )
 
 func formatTriggerBody(target string, t *Trigger, bin string) string {
@@ -1124,10 +1132,10 @@ func formatTriggerBody(target string, t *Trigger, bin string) string {
 	}
 	spillNote := fmt.Sprintf(" … [spilled; run `%s show %s`]", bin, t.ID)
 	// For oversized worker initial briefs (>6000 runes), spill only the task body and
-	// preserve the trailing "How this works:" protocol so the worker never loses its
+	// preserve the trailing collaboration footer so the worker never loses its
 	// report/BLOCKED instructions.
 	if isWorkerSystem {
-		if idx := strings.Index(text, "\n\nHow this works:\n"); idx > 0 {
+		if idx := strings.Index(text, workerBriefFooterMarker); idx > 0 {
 			head := []rune(text[:idx])
 			foot := text[idx:]
 			headLimit := limit - len([]rune(foot))
@@ -1145,6 +1153,13 @@ func formatTriggerBody(target string, t *Trigger, bin string) string {
 
 func formatDeliverPrompt(target string, fresh bool, sessionPreamble string, words int, bin string, list []*Trigger) string {
 	bin = orStr(strings.TrimSpace(bin), "collie")
+	// Worker agents receive a plain, task-first prompt: the spawn brief is
+	// the task itself followed by local collaboration notes, and later
+	// follow-ups use a light [collie] header. The Router keeps the historical
+	// "[collie] N new event(s)" batch envelope exactly as before.
+	if target != routerName {
+		return formatWorkerDeliverPrompt(target, bin, list)
+	}
 	var b strings.Builder
 	if fresh {
 		b.WriteString(sessionPreamble)
@@ -1170,6 +1185,40 @@ func formatDeliverPrompt(target string, fresh bool, sessionPreamble string, word
 	}
 	if target == routerName {
 		fmt.Fprintf(&b, "\nUse `%s reply` only when the human needs a response (usually ≤%d chars for plain updates).", bin, words)
+	}
+	return b.String()
+}
+
+// isWorkerInitialBrief reports whether a worker-directed trigger is the
+// spawn-time first task brief. That brief is ingested as
+// source=system/from=collie with the worker name as target and ref; no other
+// worker-directed trigger shares the pair (send follow-ups are source
+// "router", the stall watchdog is source "system" from "watchdog").
+func isWorkerInitialBrief(t *Trigger) bool {
+	return t != nil && t.Source == "system" && t.From == routerName
+}
+
+// formatWorkerDeliverPrompt renders prompts destined for a Worker agent
+// without the event envelope's "#id · thread · source · from collie" header.
+// Embedded inside a user turn, that metadata line impersonated a system
+// message and tripped model safety classifiers as an unauthenticated
+// injected instruction. The lone initial brief is delivered verbatim (task
+// body first, collaboration footer last); batches and later follow-ups get a
+// plain [collie] header carrying only the trigger id and time.
+func formatWorkerDeliverPrompt(target, bin string, list []*Trigger) string {
+	if len(list) == 1 && isWorkerInitialBrief(list[0]) {
+		return formatTriggerBody(target, list[0], bin)
+	}
+	var b strings.Builder
+	if len(list) == 1 {
+		b.WriteString("[collie] Follow-up for this task\n")
+	} else {
+		fmt.Fprintf(&b, "[collie] %d follow-ups for this task (batched)\n", len(list))
+	}
+	for _, t := range list {
+		fmt.Fprintf(&b, "\n#%s · %s\n", t.ID, t.At.Format("15:04"))
+		b.WriteString(formatTriggerBody(target, t, bin))
+		b.WriteString("\n")
 	}
 	return b.String()
 }
@@ -1857,16 +1906,24 @@ func firstLine(s string) string {
 	return s
 }
 
+// workerBrief builds the first task prompt handed to a freshly spawned
+// Worker. The task body leads; the closing notes are plain local CLI
+// collaboration guidance (the report command, the BLOCKED convention and
+// the [collie] follow-up hint). It deliberately avoids role-override
+// phrasing ("You are worker …, managed by Collie") and the fake system
+// event envelope, which model safety classifiers flagged as a prompt
+// injection attempt.
 func workerBrief(bin string, w *Worker) string {
-	return fmt.Sprintf(`You are worker %q, managed by Collie (thread %s). Your task:
-
-%s
-
-How this works:
-- Collie relays between you and the human, through %s report "…".
-- When the task is done, report the outcome: what you found or changed, and where the details are.
-- When you need what only the human can give (a decision, access), or the same failure keeps coming back after a few different approaches, report "BLOCKED: <what you need> · tried: <what you tried> · I'd pick: <your choice>". Collie decides or asks them, and tells you.
-- Follow-ups for your thread arrive as messages starting with [collie].`, w.Name, w.Thread, strings.TrimSpace(w.Task), bin)
+	bin = orStr(strings.TrimSpace(bin), "collie")
+	task := strings.TrimSpace(w.Task)
+	var b strings.Builder
+	b.WriteString(task)
+	b.WriteString("\n\n")
+	fmt.Fprintf(&b, "%s for worker %q (thread %s):\n", workerBriefFooterHeading, w.Name, w.Thread)
+	fmt.Fprintf(&b, "- When the task is done, report the outcome with `%s report \"…\"`: what you found or changed, and where the details are.\n", bin)
+	b.WriteString("- When you need a decision or access only the human can give, or the same failure keeps coming back after several different approaches, report `BLOCKED: <what you need> · tried: <what you tried> · I'd pick: <your choice>`; Collie decides or asks the human and tells you.\n")
+	b.WriteString("- Follow-up messages for this thread arrive as plain messages starting with `[collie]`.\n")
+	return b.String()
 }
 
 func (sp *Super) Report(name, text string) error {
@@ -2386,8 +2443,13 @@ func workerQuoteText(t *Trigger, linked *Entry, w *Worker, name string) string {
 				return clip(strings.TrimSpace(body), 600)
 			}
 		}
-		if t.Source == "system" && strings.HasPrefix(raw, "You are worker ") && w != nil && strings.TrimSpace(w.Task) != "" {
-			return clip(strings.TrimSpace(w.Task), 600)
+		if t.Source == "system" && t.From == routerName && w != nil && strings.TrimSpace(w.Task) != "" {
+			// The spawn brief wraps the clean task in collaboration notes
+			// (legacy role-override wording or the new task-first footer):
+			// quote the worker's task itself for the sidebar/timeline.
+			if strings.HasPrefix(raw, "You are worker ") || strings.Contains(raw, workerBriefFooterMarker) {
+				return clip(strings.TrimSpace(w.Task), 600)
+			}
 		}
 		return clip(raw, 600)
 	}

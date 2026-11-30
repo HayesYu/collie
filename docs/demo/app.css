@@ -516,8 +516,8 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   display: flex; flex-direction: column; min-height: 0;
   border-right: 1px solid var(--line); background: var(--bg-2); padding-top: env(safe-area-inset-top);
 }
-.side-full { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; contain: layout style paint; }
-.side-rail { display: none; contain: layout style paint; }
+.side-full { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; contain: layout style; }
+.side-rail { display: none; contain: layout style; }
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 12px 10px 10px 10px; }
 .side-head-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .brand-wrap { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
@@ -553,6 +553,9 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 :root[data-theme="dark"] .side-scrim { background: rgba(0, 0, 0, .44); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .side-scrim { background: rgba(0, 0, 0, .44); }
+}
+@media (min-width: 1001px), (max-width: 760px) {
+  .side-scrim { display: none !important; pointer-events: none !important; }
 }
 @media (min-width: 761px) and (hover: hover) {
   .brand-toggle:hover { background: var(--bg-3); color: var(--fg); }
@@ -654,7 +657,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .sr-dot.idle, .sr-dot.unknown { background: transparent; box-shadow: inset 0 0 0 1.4px var(--fg-3), 0 0 0 1.5px var(--bg-2); }
 }
 @media (min-width: 1001px) {
-  .app > .side { grid-column: 1; grid-row: 1; position: relative; z-index: auto; box-shadow: none; }
+  .app > .side { grid-column: 1; grid-row: 1; position: relative; z-index: 2; box-shadow: none; }
   .app > .main { grid-column: 2; grid-row: 1; }
   /* Collapsed desktop sidebar keeps a calm 54px icon rail on the same plane (#t12760, #t12772) */
   .app.side-collapsed { --side-w: 54px; }
@@ -736,7 +739,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
     background: var(--bg-2); border-right: 1px solid var(--line-2); box-shadow: var(--shadow);
     padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left);
     transform: translate3d(-100%, 0, 0); visibility: hidden; pointer-events: none;
-    overscroll-behavior: contain; contain: layout style paint; transition: none;
+    overscroll-behavior: contain; contain: layout style; transition: none;
   }
   .app.side-overlay-open > .side .side-full { transform: translate3d(0, 0, 0); visibility: visible; pointer-events: auto; }
   .side-scrim { display: block; }
@@ -779,7 +782,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 }
 .nav-item:hover .count-pill.unread { background: color-mix(in oklab, var(--attn) 14%, var(--bg)); }
 
-.side-scroll { flex: 1; overflow: auto; padding: 0 8px 16px; border-top: 1px solid var(--line); margin-top: 4px; contain: layout style; }
+.side-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; touch-action: pan-y; padding: 0 8px 16px; border-top: 1px solid var(--line); margin-top: 4px; contain: layout style; }
 .group { margin-top: 14px; }
 .group h2, .group summary {
   font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em;
@@ -1896,8 +1899,26 @@ html.is-idle .working-row .wk-t {
 .avatar { width: var(--say-av, 26px); height: var(--say-av, 26px); border-radius: 8px; border: 1px solid var(--line); display: grid; place-items: center; background: var(--bg); margin-top: 2px; }
 .avatar img { display: block; width: 20px; height: 20px; }
 
-.thread > .say.cont { margin-top: calc(10px - var(--thread-gap)); }
+/* Same-run Collie supplements stay grouped (empty quiet avatar rail), but the
+   boundary is deliberately airier than an in-message paragraph (~1em) and gets
+   an extremely restrained hairline aligned to the message column. The margin
+   formula cancels the flex --thread-gap so the effective rhythm is 22px on
+   desktop (gap 28 + margin -6) and on phones (gap 22 + margin 0); the line
+   sits at the midpoint of that rhythm. Split boundaries drop .cont entirely
+   and keep the full 28/22px turn gap plus the restored avatar. The hairline
+   uses ::after because ::before is reserved for the in-active-thread cue. */
+.thread > .say.cont { margin-top: calc(22px - var(--thread-gap)); }
 .say.cont .avatar { border-color: transparent; background: none; }
+#v-collie .thread > .say.cont::after {
+  content: "";
+  position: absolute;
+  top: -11px;
+  left: calc(var(--say-av, 26px) + var(--say-gap, 12px));
+  right: 0;
+  height: 1px;
+  background: color-mix(in srgb, var(--line-2) 60%, var(--bg));
+  pointer-events: none;
+}
 
 /* system events in the super-agent conversation: one quiet row each,
    lined up with the messages (dot under the avatar column) */
@@ -3059,6 +3080,7 @@ dialog.sheet > form { flex: 1 1 auto; min-height: 0; max-height: none; }
    tablet (761-1180px): right slide-over sheet; mobile (<= 760px): bottom sheet with grabber. */
 @media (min-width: 1181px) {
   .app { grid-template-columns: var(--side-w) minmax(0, 1fr) 0px; }
+  .drawer-scrim, .file-scrim, .thread-scrim, .worker-scrim { display: none !important; pointer-events: none !important; }
   .app.has-drawer,
   .app.has-file,
   .app.has-thread,
@@ -3238,13 +3260,29 @@ body.dragging { cursor: col-resize; user-select: none; }
   :root:not([data-theme="light"]) .sd-back { background: var(--bg-3); }
   :root:not([data-theme="light"]) .sd-back:hover { background: color-mix(in srgb, var(--fg) 12%, var(--bg-3)); color: var(--fg); }
 }
-@media (min-width: 1001px) {
-  .sd-back { display: none !important; }
-}
-@media (max-width: 1000px) {
-  .sd-back:not([hidden]) { display: inline-flex; }
-}
+/* The drawer ← return chrome is available at EVERY viewport. The right
+   drawer slot is mutually exclusive on desktop (1440) and iPad landscape
+   (1194) too: opening a markdown/code page replaces the Worker/话题/小本本
+   drawer, so the ← button must be visible and return to the exact origin.
+   The base rule above keeps display:none; [hidden] still wins with !important. */
+.sd-back:not([hidden]) { display: inline-flex; }
 .fv-head.has-back { gap: 8px; padding-left: 12px; }
+/* Wide desktop / iPad-landscape polish: a roomier labeled pill aligned to the
+   60px header. The <=760px block keeps the compact icon-only Worker variant,
+   and .sd-back.is-file-nav keeps its square icon-only treatment (higher
+   specificity) at every width. */
+@media (min-width: 1001px) {
+  .sd-back {
+    height: 32px; min-block-size: 32px;
+    padding: 0 11px 0 7px; margin-left: -2px;
+    max-width: 132px;
+    font-size: 13px;
+  }
+  .sd-back svg { width: 15px; height: 15px; }
+  .fv-head.has-back,
+  .td-head.has-back,
+  .wd-head.has-back { gap: 9px; padding-left: 14px; }
+}
 .sd-back.is-file-nav {
   width: 30px; min-inline-size: 30px; height: 30px; min-block-size: 30px;
   padding: 0; margin-left: 0; justify-content: center;

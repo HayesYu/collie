@@ -109,13 +109,44 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.slice(overlayIdx, overlayIdx + 320).includes("height: var(--side-full-h, 100%);"), name + " portrait overlay .side-full must pin height to --side-full-h");
   // <=760px only hides .side-rail (not <=1000px, so iPad portrait 761-1000px keeps 54px rail)
   assert.ok(!/@media\s*\(max-width:\s*1000px\)\s*\{\s*\.side-rail\s*\{\s*display:\s*none/.test(src), name + " must NOT hide .side-rail on 761-1000px tablet portrait");
+  // Prevent iPadOS WebKit compositing/hit-test/scroll-tree freeze on .side-full / .side-scroll
+  assert.ok(
+    src.includes(".side-full { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; contain: layout style; }")
+      && !src.slice(overlayIdx, overlayIdx + 700).includes("contain: layout style paint;"),
+    name + " .side-full must use contain: layout style (NO paint containment around .side-scroll on iPadOS WebKit)",
+  );
+  assert.ok(
+    src.includes(".side-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; touch-action: pan-y;"),
+    name + " .side-scroll must explicitly isolate vertical touch scroll via overflow-y: auto + overscroll-behavior-y: contain + touch-action: pan-y",
+  );
+  assert.ok(
+    src.includes("@media (min-width: 1001px), (max-width: 760px) {\n  .side-scrim { display: none !important; pointer-events: none !important; }\n}"),
+    name + " .side-scrim must be hard-disabled outside 761-1000px",
+  );
+  assert.ok(
+    src.includes("@media (min-width: 1181px) {\n  .app { grid-template-columns: var(--side-w) minmax(0, 1fr) 0px; }\n  .drawer-scrim, .file-scrim, .thread-scrim, .worker-scrim { display: none !important; pointer-events: none !important; }"),
+    name + " desktop >=1181px must hard-disable drawer scrims",
+  );
+}
+
+const quotaCssSrc = fs.readFileSync(path.join(rootDir, "web", "quota.css"), "utf8");
+const demoQuotaCssSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "quota.css"), "utf8");
+for (const [name, src] of [["web/quota.css", quotaCssSrc], ["docs/demo/quota.css", demoQuotaCssSrc]]) {
+  assert.ok(
+    /@media\s*\(min-width:\s*761px\)\s*\{\s*\.quota-scrim\s*\{\s*display:\s*none\s*!important;\s*pointer-events:\s*none\s*!important;\s*\}\s*\}/.test(src),
+    name + " must hard-disable .quota-scrim on tablet/desktop >=761px",
+  );
 }
 
 for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
   assert.ok(
-    src.includes('const isOverlaySidebarViewport = () => typeof innerWidth === "number" && innerWidth > 760 && innerWidth <= 1000;'),
-    name + " must strictly scope isOverlaySidebarViewport to 761-1000px",
+    src.includes('matchMedia("(max-width: 1000px)").matches && !matchMedia("(max-width: 760px)").matches')
+      && src.includes('typeof innerWidth === "number" && innerWidth > 760 && innerWidth <= 1000'),
+    name + " must strictly scope isOverlaySidebarViewport to 761-1000px via CSS matchMedia with innerWidth fallback",
   );
+  assert.ok(src.includes("const sideOverlayMQLs = [];"), name + " must retain MediaQueryList references against WebKit GC");
+  assert.ok(src.includes("function ensureDockedSidebarInteractive("), name + " must define ensureDockedSidebarInteractive self-healing guard");
+  assert.ok(src.includes("function syncDrawerScrimsForViewport("), name + " must define syncDrawerScrimsForViewport");
   assert.ok(src.includes("function setSideOverlayOpen("), name + " must define setSideOverlayOpen");
   assert.ok(src.includes("function applyWideKeyboardInsets("), name + " must define applyWideKeyboardInsets");
   assert.ok(src.includes("function applyWideBaseHeight("), name + " must define applyWideBaseHeight");
@@ -124,7 +155,8 @@ for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppS
     name + " applyWideBaseHeight must ONLY lock .side and #side-full (NEVER #app or drawers)",
   );
   assert.ok(src.includes("function hasWideRootVHOverlayOpen("), name + " must define hasWideRootVHOverlayOpen");
-  assert.ok(src.includes('addEventListener("orientationchange"'), name + " must wire orientationchange handler");
+  assert.ok(src.includes('addEventListener("orientationchange", scheduleOrientationReconcile)'), name + " must wire multi-tick orientationchange reconcile handler");
+  assert.ok(src.includes('addEventListener("pageshow"'), name + " must reconcile sidebar state on pageshow resume");
   assert.ok(!src.includes('if (innerWidth <= 1000) {\n      e.preventDefault();'), name + " [data-toggle-side] must NOT block 761-1000px tablet portrait toggle");
 }
 
@@ -204,15 +236,19 @@ function getEl(sel) {
 for (const sel of [
   "#app", ".side", "#side-full", "#side-rail", "#side-scrim", "#side-toggle-btn", "#side-expand-btn",
   ".main", "#v-collie", "#super-thread", "#super-composer", "#super-input", "#crew",
-  "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane", "#super-search", "#quota-popover", "#wd-more-menu",
+  "#file-view", "#file-scrim", "#thread-drawer", "#thread-scrim", "#worker-drawer", "#worker-scrim",
+  "#notes-pane", "#super-search", "#quota-popover", "#wd-more-menu",
 ]) {
   getEl(sel);
 }
 getEl(".side")._qs[".side-full"] = getEl("#side-full");
 getEl(".side")._qs[".side-rail"] = getEl("#side-rail");
 getEl("#file-view").hidden = true;
+getEl("#file-scrim").hidden = true;
 getEl("#thread-drawer").hidden = true;
+getEl("#thread-scrim").hidden = true;
 getEl("#worker-drawer").hidden = true;
+getEl("#worker-scrim").hidden = true;
 getEl("#super-search").hidden = true;
 getEl("#super-input").tagName = "TEXTAREA";
 getEl("#super-input").matches = (s) => /textarea|input/.test(s);
@@ -278,6 +314,8 @@ const doc = {
   },
 };
 
+let mockMediaWidthOverride = null;
+const effectiveMediaW = () => (mockMediaWidthOverride !== null ? mockMediaWidthOverride : ctx.innerWidth);
 const ctx = {
   console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
   setTimeout: (fn, ms = 0) => { const id = timerSeq++; timers.set(id, { id, fn, at: nowMs + (Number(ms) || 0) }); return id; },
@@ -318,9 +356,9 @@ const ctx = {
   localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
   matchMedia: (q) => ({
     matches:
-      (q === "(max-width: 760px)" && ctx.innerWidth <= 760)
-      || (q === "(max-width: 1000px)" && ctx.innerWidth <= 1000)
-      || (q === "(min-width: 1181px)" && ctx.innerWidth >= 1181)
+      (q === "(max-width: 760px)" && effectiveMediaW() <= 760)
+      || (q === "(max-width: 1000px)" && effectiveMediaW() <= 1000)
+      || (q === "(min-width: 1181px)" && effectiveMediaW() >= 1181)
       || (q === "(min-width: 1px)")
       || (q === "(hover: none)" && mockTouch)
       || (q === "(pointer: coarse)" && mockTouch)
@@ -356,7 +394,7 @@ function fireResizeObserver(target, width, height) {
 }
 
 const marker = "  boot();\n})();";
-const hook = "  globalThis.__ipadTest = { isOverlaySidebarViewport, currentSideW, setSideOverlayOpen, syncSideOverlayMode, setSideCollapsed, setVH, syncCollieResizeBaseline, reanchorCollieOnViewportChange, getSideOverlayOpen: () => sideOverlayOpen, getSideCollapsed: () => sideCollapsed, setView: (v) => { view = v; }, setNotesOpen: (v) => { notesOpen = v; }, getCollieStickBottom: () => collieStickBottom, setCollieStickBottom: (v) => { collieStickBottom = !!v; } };\n})();";
+const hook = "  globalThis.__ipadTest = { isOverlaySidebarViewport, isDesktopDrawerViewport, currentSideW, setSideOverlayOpen, syncSideOverlayMode, ensureDockedSidebarInteractive, syncDrawerScrimsForViewport, setSideCollapsed, setVH, syncCollieResizeBaseline, reanchorCollieOnViewportChange, showFilePane, closeFilePane, openWorkerDrawer, closeWorkerDrawer, getSideOverlayOpen: () => sideOverlayOpen, getSideCollapsed: () => sideCollapsed, setView: (v) => { view = v; }, setNotesOpen: (v) => { notesOpen = v; }, getCollieStickBottom: () => collieStickBottom, setCollieStickBottom: (v) => { collieStickBottom = !!v; } };\n})();";
 vm.runInNewContext(appSrc.replace(marker, hook), ctx, { filename: "web/app.js" });
 const T = ctx.__ipadTest;
 const appEl = getEl("#app");
@@ -741,6 +779,145 @@ ctx.innerHeight = 650; fakeVV.height = 650;
 T.setVH();
 assert.equal(sideEl.style.getPropertyValue("--side-full-h"), "", "desktop vertical resize keeps .side at 100% so .side-foot is never clipped");
 assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", "desktop vertical resize never injects fake keyboard inset");
+
+// ─── 2f) P0 Regression Guard: Stale innerWidth on orientationchange & PWA visibilitychange/pageshow resume NEVER leaves #side-full inert ───
+mockTouch = true;
+mockPlatform = "iPad";
+mockMaxTouchPoints = 5;
+doc.activeElement = null;
+for (const [landW, landH, portW, portH] of [
+  [1194, 834, 834, 1194],
+  [1180, 820, 820, 1180],
+  [1024, 768, 768, 1024],
+]) {
+  // Start in portrait -> overlay mode marks #side-full inert
+  mockMediaWidthOverride = null;
+  ctx.innerWidth = portW; ctx.innerHeight = portH; fakeVV.width = portW; fakeVV.height = portH; fakeVV.offsetTop = 0;
+  T.syncSideOverlayMode();
+  T.setVH();
+  assert.equal(T.isOverlaySidebarViewport(), true, "portrait " + portW + "x" + portH + " enters overlay mode");
+  assert.equal(sideFull.inert, true, "portrait " + portW + "x" + portH + " marks closed #side-full inert");
+
+  // Case A: orientationchange fires while innerWidth is STILL stale portrait width (no window.resize follows);
+  // delayed rAF / 180ms settle after innerWidth updates must unlock #side-full cleanly.
+  ctx.dispatchEvent({ type: "orientationchange" });
+  assert.equal(sideFull.inert, true, "pre-update orientationchange tick sees portrait width");
+  ctx.innerWidth = landW; ctx.innerHeight = landH; fakeVV.width = landW; fakeVV.height = landH;
+  flushRAF(16);
+  advanceTimers(200);
+  assert.equal(sideFull.inert, false, "delayed orientationchange reconcile unlocks #side-full on " + landW + "x" + landH);
+  assert.equal(sideFull.hasAttribute("inert"), false, "#side-full inert attribute removed on " + landW + "x" + landH);
+  assert.equal(sideFull.getAttribute("aria-hidden"), null, "#side-full aria-hidden cleared on " + landW + "x" + landH);
+  assert.equal(sideFull.getAttribute("role"), null, "#side-full dialog role cleared on " + landW + "x" + landH);
+  assert.equal(appEl.classList.contains("side-overlay-open"), false);
+
+  // Case B: CSS matchMedia already reports landscape while window.innerWidth is transiently stale portrait width
+  mockMediaWidthOverride = landW;
+  ctx.innerWidth = portW;
+  assert.equal(T.isOverlaySidebarViewport(), false, "matchMedia landscape overrides transiently stale innerWidth " + portW + " -> " + landW);
+  mockMediaWidthOverride = null;
+  ctx.innerWidth = landW;
+
+  // Case C: PWA background resume (visibilitychange -> visible / pageshow) self-heals stranded inert or is-side-closing
+  sideFull.inert = true;
+  sideFull.setAttribute("inert", "");
+  sideFull.setAttribute("aria-hidden", "true");
+  sideEl.classList.add("is-side-closing");
+  doc.hidden = false;
+  doc.dispatch("visibilitychange");
+  assert.equal(sideFull.inert, false, "visibilitychange resume heals stranded #side-full.inert on " + landW + "x" + landH);
+  assert.equal(sideFull.hasAttribute("inert"), false);
+  assert.equal(sideFull.getAttribute("aria-hidden"), null);
+  assert.equal(sideEl.classList.contains("is-side-closing"), false, "visibilitychange resume clears stranded .is-side-closing");
+
+  sideFull.inert = true;
+  ctx.dispatchEvent({ type: "pageshow" });
+  assert.equal(sideFull.inert, false, "pageshow resume heals stranded #side-full.inert on " + landW + "x" + landH);
+}
+
+// ─── 2g) Staggered orientationchange frames (vv.width updates to 1180 before innerHeight drops 1180 -> 820) must NOT lock --side-full-h to 1180px ───
+ctx.innerWidth = 820; ctx.innerHeight = 1180; fakeVV.width = 820; fakeVV.height = 1180; fakeVV.offsetTop = 0;
+T.syncSideOverlayMode();
+T.setVH();
+assert.equal(sideEl.style.getPropertyValue("--side-full-h"), "1180px");
+ctx.dispatchEvent({ type: "orientationchange" });
+// Staggered Frame 1: width becomes 1180 while height is transiently still 1180
+ctx.innerWidth = 1180; fakeVV.width = 1180;
+flushRAF(16);
+// Staggered Frame 2: 50ms later height settles to 820 (no editable focus)
+ctx.innerHeight = 820; fakeVV.height = 820;
+fakeVV.dispatch("resize");
+flushRAF(50);
+assert.equal(sideEl.style.getPropertyValue("--side-full-h"), "820px", "staggered portrait->landscape settle resets --side-full-h to 820px (never trapped at 1180px)");
+advanceTimers(650);
+
+// ─── 2h) Full iPad worker -> file preview -> close drawer scrim & sidebar interactivity checks across 1194x834, 1180x820, 1024x768, 768x1024 ───
+const fileViewEl = getEl("#file-view");
+const fileScrimEl = getEl("#file-scrim");
+const wdScrimEl = getEl("#worker-scrim");
+const tdScrimEl = getEl("#thread-scrim");
+T.setView("collie");
+
+for (const [w, h, expectDesktopDrawer, expectOverlaySide] of [
+  [1194, 834, true, false],
+  [1180, 820, false, false],
+  [1024, 768, false, false],
+  [768, 1024, false, true],
+]) {
+  ctx.innerWidth = w; ctx.innerHeight = h; fakeVV.width = w; fakeVV.height = h; fakeVV.offsetTop = 0;
+  T.syncSideOverlayMode();
+  T.setVH();
+  assert.equal(T.isDesktopDrawerViewport(), expectDesktopDrawer, w + "x" + h + " desktop drawer mode");
+  assert.equal(T.isOverlaySidebarViewport(), expectOverlaySide, w + "x" + h + " overlay sidebar mode");
+
+  // Open worker drawer -> switch directly into file preview (simulating tapping a file chip in worker drawer) -> close file preview
+  T.openWorkerDrawer({ worker: "w-ipad-test", paneId: "p-ipad-1" });
+  flushRAF(16); flushRAF(16); advanceTimers(320);
+  assert.equal(wdScrimEl.hidden, expectDesktopDrawer, w + "x" + h + " worker scrim hidden=" + expectDesktopDrawer);
+
+  T.showFilePane({ preserveReturnStack: true });
+  flushRAF(16); flushRAF(16); advanceTimers(320);
+  assert.equal(wdScrimEl.hidden, true, w + "x" + h + " worker scrim hidden after switching to file preview");
+  assert.equal(fileScrimEl.hidden, expectDesktopDrawer, w + "x" + h + " file scrim hidden=" + expectDesktopDrawer);
+
+  // Inject stranded inert before closeFilePane on landscape to verify close self-healing
+  if (!expectOverlaySide) {
+    sideFull.inert = true;
+    sideFull.setAttribute("inert", "");
+  }
+  T.closeFilePane();
+  if (expectDesktopDrawer) {
+    assert.equal(fileScrimEl.hidden, true, w + "x" + h + " desktop closeFilePane hides #file-scrim immediately");
+  }
+  flushRAF(16); advanceTimers(350);
+  assert.equal(fileViewEl.hidden, true, w + "x" + h + " #file-view hidden after close");
+  assert.equal(fileScrimEl.hidden, true, w + "x" + h + " #file-scrim hidden after close");
+  assert.equal(wdScrimEl.hidden, true, w + "x" + h + " #worker-scrim hidden after close");
+  assert.equal(tdScrimEl.hidden, true, w + "x" + h + " #thread-scrim hidden after close");
+  assert.equal(appEl.classList.contains("has-file"), false);
+  assert.equal(appEl.classList.contains("has-worker"), false);
+  assert.equal(appEl.classList.contains("has-drawer"), false);
+  if (!expectOverlaySide) {
+    assert.equal(sideFull.inert, false, w + "x" + h + " landscape docked #side-full remains non-inert after drawer close");
+    assert.equal(sideFull.hasAttribute("inert"), false);
+  } else {
+    // Portrait: opening overlay sidebar after drawer close makes #side-full interactive, dismissing re-locks cleanly
+    T.setSideOverlayOpen(true);
+    assert.equal(sideFull.inert, false, "768x1024 opened overlay #side-full is interactive");
+    T.setSideOverlayOpen(false);
+    assert.equal(sideFull.inert, true, "768x1024 dismissed overlay #side-full returns to inert");
+  }
+}
+
+// Resizing 1180x820 (drawer open with scrim) -> 1194x834 hides drawer scrim cleanly
+ctx.innerWidth = 1180; ctx.innerHeight = 820; fakeVV.width = 1180; fakeVV.height = 820;
+T.syncSideOverlayMode();
+T.showFilePane();
+assert.equal(fileScrimEl.hidden, false, "1180x820 open file pane shows #file-scrim");
+ctx.innerWidth = 1194; ctx.innerHeight = 834; fakeVV.width = 1194; fakeVV.height = 834;
+T.syncSideOverlayMode();
+assert.equal(fileScrimEl.hidden, true, "widening 1180->1194 with file pane open hides #file-scrim");
+T.closeFilePane({ immediate: true });
 
 console.log("OK: all iPad sidebar overlay & keyboard isolation tests passed");
 `

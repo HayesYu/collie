@@ -387,6 +387,12 @@ progress.q-ring.is-unknown {
   transition: none !important;
   will-change: opacity;
 }
+@media (min-width: 761px) {
+  .quota-scrim {
+    display: none !important;
+    pointer-events: none !important;
+  }
+}
 
 /* Gate inset:auto and margin inside @supports for CSS Anchor Positioning */
 @supports (position-area: block-start) {

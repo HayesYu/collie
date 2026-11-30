@@ -4,6 +4,42 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.23 (2026-11-30)
+
+### Highlights
+
+- **All-Viewport Drawer Return Stack & Multi-Repo Relative Path Resolution (`web/{app.js,app.css}`, `internal/collie/{file_resolve.go,files.go,server.go,file_resolve_test.go,mobile_drawer_return_stack_test.go}`, `docs/demo/`)**:
+  - Enabled the in-memory right-drawer return stack (`notes < thread < worker`) and top-bar `←` back button unconditionally across desktop, iPad landscape, and mobile viewports (keeping `history.pushState`/`popstate` sync scoped to `≤1000px` so desktop browser Back keeps its existing routing), preserving scroll positions across multi-hop chains (including `Worker → A → B → A → Worker`) and keeping the return button visible on 404/ambiguity preview pages.
+  - Added a bounded one-level non-hidden subdirectory fallback on `GET /api/file` when a repo-relative path (`cwd` + `rel`) misses at the workspace root: a single unique match is served transparently with `X-Collie-Resolved-Path`, while multiple matches return HTTP `404` with a tilde-formatted `candidates` list surfaced in the preview UI instead of guessing (rejecting traversal, symlinks, dot-dirs, and control bytes; forwarding `cwd`/`rel` and the resolved header across remote-node proxies).
+- **Topic & Decision-Card Splitting for Consecutive Collie Replies (`web/{app.js,app.css}`, `internal/collie/msg_group_sep_ui_test.go`, `docs/demo/`)**:
+  - Replaced coarse continuation grouping with a boundary classifier (`collieGroupBoundary`) that splits consecutive Collie messages into standalone rows (with avatar restored) whenever the later row has a quote bar, reply anchors differ, either row carries a decision card (`--opt`/`--check`), the previous row has a thread-entry pill, or the gap exceeds 10 minutes.
+  - Expanded same-group continuation spacing to `22px` (distinct from intra-message paragraph gaps) with a restrained, theme-adaptive hairline divider.
+- **Plain Task-First Worker Briefs (`internal/collie/{super.go,agy.go,external.go,prompts_audit_test.go,worker_brief_wrap_test.go}`, `web/app.js`, `docs/demo/`)**:
+  - Removed the fake `system · from collie` envelope and `"You are worker …, managed by Collie"` role-override wrapper from Worker initial task prompts so model safety classifiers do not misidentify dispatched tasks as unauthenticated indirect instructions; initial briefs now lead with the task body followed by a plain `Local collaboration notes` footer (`collie report`, `BLOCKED`, `[collie]` follow-up convention), while later follow-ups use a lightweight `[collie]` + `#id · time` header.
+  - Preserved exact Router `"[collie] N new event(s)"` batch formatting and retained legacy transcript parsers/regexes for existing sessions on disk.
+- **iPad Landscape Sidebar Unfreeze & Stale `inert`/Scrim Cleanup (`web/{app.js,app.css,quota.js,quota.css}`, `internal/collie/{ipad_sidebar_overlay_kb_test.go,quota_test.go}`, `docs/demo/`)**:
+  - Reconciled docked sidebar state from CSS `matchMedia` across rotation, resize, `pageshow`, `visibilitychange`, route changes, and drawer close so `#side-full` is never stranded with `inert=true` in iPad landscape (`>1000px`).
+  - Downgraded `.side-full`/`.side-rail` from `contain: layout style paint` to `contain: layout style` to prevent WebKit sidebar scroll freezing, isolated `.side-scroll` touch scrolling, and added responsive hard-disable guards for orphaned sidebar, drawer, and quota scrims.
+- **Collie's Pals `default_mode` Sync, CLI 40-Rune Validation & Error Feedback (`web/{app.js,i18n.js}`, `internal/collie/{cli.go,peer.go,peer_test.go,v0323_peer_default_mode_sync_test.go}`, `docs/demo/`)**:
+  - Seeded and re-synced the Pals card `default_mode` from `GET /api/super/peers` without sending a hardcoded mode override on card open/refresh, preventing Web UI visits from clobbering CLI-configured modes.
+  - Enforced the shared 40-rune limit (`peerHubNameMaxRunes = 40`, matching Web UI `maxlength="40"`) in `collie peer config --name` with a clear error message instead of silent truncation, and rolled back optimistic mode switches with explicit error/retry toasts when saving settings or refreshing the card fails.
+- **Multi-Signal Chinese Auto-Detection (`web/i18n.js`, `docs/demo/i18n.js`, `internal/collie/i18n_test.go`)**:
+  - Updated `detectSystemLang()` to inspect `navigator.language`, all `navigator.languages` entries, and `Intl.DateTimeFormat().resolvedOptions().locale`, fixing Chinese-OS users with English-first browser locale lists being switched to English automatically while keeping explicit `collie.lang` preferences authoritative.
+
+### Client / API Changes
+
+- **`GET /api/file` (additive, backward compatible)**:
+  - Accepts optional `cwd` and `rel` query parameters to trigger bounded one-level non-hidden subdirectory resolution when direct `<cwd>/<rel>` lookup misses (also forwarded when proxying across remote nodes).
+  - Adds response header `X-Collie-Resolved-Path` (URL path-escaped absolute path, exposed in `Access-Control-Expose-Headers` and forwarded on remote-node file proxy responses) when a unique subdirectory fallback hit is served.
+  - On multi-repository ambiguity (more than one subdirectory matches), returns HTTP `404` JSON with an added `candidates` string array (tilde-abbreviated matching paths) alongside `error`.
+- **CLI `collie peer config --name` (validation tightening, backward compatible for valid ≤40-rune names)**:
+  - Rejects `--name` values exceeding 40 runes with a descriptive error instead of silently truncating them, matching the Web UI input cap (`maxlength="40"`).
+- **Worker initial prompt & follow-up delivery format (internal prompt delivery change, backward compatible with stored transcripts)**:
+  - Initial Worker briefs are now delivered directly as `<task>\n\nLocal collaboration notes for worker "<name>" (thread <thread>): ...` without the `[collie]` `system · from collie` wrapper or `"You are worker ..."` preamble; subsequent Worker follow-ups use `[collie] Follow-up for this task` + `#<id> · <HH:MM>` without `source`/`from` metadata. Router batch envelopes are unchanged, and transcript parsers retain legacy pattern support.
+- **Breaking changes**: None (no breaking HTTP API, SSE event, JSON schema, or agent `kind` changes).
+
+---
+
 ## v0.3.22 (2026-11-30)
 
 ### Highlights

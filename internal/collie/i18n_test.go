@@ -61,9 +61,15 @@ assert.ok(demoHtmlSrc.includes('<script src="i18n.js"></script>') &&
 assert.ok(joinSrc.includes('localStorage.getItem("collie.lang")'), "docs/join/index.html must honor collie.lang preference before paint");
 
 // ─── 2. Load CollieI18n module & verify 100% dictionary completeness & parity ───
-function loadI18n({ navLang = "zh-CN", savedPref = null } = {}) {
+// signals controls the three auto-detection sources: navigator.language (navLang),
+// the full navigator.languages list (languages, defaults to [navLang]) and the
+// Intl resolved locale (intlLocale, defaults to navLang; intlPresent=false
+// simulates a runtime without Intl).
+function loadI18n({ navLang = "zh-CN", languages = null, savedPref = null, intlLocale = undefined, intlPresent = true } = {}) {
   const storage = new Map();
   if (savedPref !== null) storage.set("collie.lang", savedPref);
+  const navLanguages = languages !== null ? languages : [navLang];
+  const resolvedIntlLocale = intlLocale === undefined ? navLang : intlLocale;
   const attrs = new Map();
   const docEl = {
     lang: "",
@@ -98,7 +104,7 @@ function loadI18n({ navLang = "zh-CN", savedPref = null } = {}) {
     getElementById() { return null; },
   };
   const win = {
-    navigator: { language: navLang, languages: [navLang] },
+    navigator: { language: navLang, languages: navLanguages },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -112,6 +118,15 @@ function loadI18n({ navLang = "zh-CN", savedPref = null } = {}) {
     dispatchEvent() {},
     console, Math, Date, JSON, Set, Map, RegExp, Object, Array, String, Number, Boolean, Error,
   };
+  if (intlPresent) {
+    win.Intl = {
+      DateTimeFormat: function () {
+        return { resolvedOptions: () => ({ locale: resolvedIntlLocale }) };
+      },
+    };
+  } else {
+    win.Intl = undefined;
+  }
   win.window = win;
   win.globalThis = win;
   vm.runInNewContext(i18nSrc, win, { filename: "web/i18n.js" });
@@ -164,6 +179,73 @@ for (const [nav, wantLang, wantHtmlLang] of [
   assert.equal(r.I.getPref(), "auto");
   assert.equal(r.I.getLang(), wantLang, "auto detection failed for navigator.language=" + nav);
   assert.equal(r.docEl.lang, wantHtmlLang, "html lang failed for navigator.language=" + nav);
+}
+
+// ─── 3b. Multi-signal system detection regression: scan the full navigator.languages
+// list and the Intl resolved locale, not just navigator.language's first item.
+// Reproduces the Chinese-system / English-first-browser case (e.g. ["en-US","zh-CN"]). ───
+// Explicit-argument contract stays deterministic: string uses the zh prefix rule;
+// array is "zh" when ANY item matches.
+assert.equal(I.detectSystemLang("en-US"), "en", "explicit string detectSystemLang(\"en-US\") stays en");
+assert.equal(I.detectSystemLang("zh-CN"), "zh", "explicit string detectSystemLang(\"zh-CN\") stays zh");
+assert.equal(I.detectSystemLang("zh-Hans-CN"), "zh", "explicit string zh-Hans-CN matches the zh prefix");
+assert.equal(I.detectSystemLang(["en-US", "zh-CN"]), "zh", "explicit array [en-US, zh-CN] -> zh");
+assert.equal(I.detectSystemLang(["en-US", "en-GB"]), "en", "explicit all-English array -> en");
+assert.equal(I.detectSystemLang([]), "en", "explicit empty array -> en");
+
+// Reported macOS scenario: navigator.language is English but the languages list
+// carries zh-CN; the Intl locale is English too. The full list must win.
+{
+  const r = loadI18n({ navLang: "en-US", languages: ["en-US", "zh-CN"], intlLocale: "en-US" });
+  assert.equal(r.I.getPref(), "auto");
+  assert.equal(r.I.getLang(), "zh", '["en-US","zh-CN"] must resolve to zh via navigator.languages');
+  assert.equal(r.docEl.lang, "zh-CN", "html lang must be zh-CN for the mixed-list case");
+  assert.equal(r.I.detectSystemLang(), "zh", "auto detectSystemLang() reads the mocked full signal set");
+}
+
+// Only the Intl.DateTimeFormat resolved locale is Chinese (all navigator signals English).
+{
+  const r = loadI18n({ navLang: "en-US", languages: ["en-US"], intlLocale: "zh-Hans-CN" });
+  assert.equal(r.I.getLang(), "zh", "Intl locale zh-Hans-CN alone must resolve to zh");
+  assert.equal(r.docEl.lang, "zh-CN");
+  assert.equal(r.I.detectSystemLang(), "zh");
+}
+
+// Pure English signals across navigator.language, languages and Intl -> en.
+{
+  const r = loadI18n({ navLang: "en-US", languages: ["en-US"], intlLocale: "en-US" });
+  assert.equal(r.I.getLang(), "en", "pure English signals must resolve to en");
+  assert.equal(r.docEl.lang, "en");
+  assert.equal(r.I.detectSystemLang(), "en");
+}
+
+// A runtime without Intl must still detect via the navigator list and never throw.
+{
+  const r = loadI18n({ navLang: "en-US", languages: ["en-US", "zh-CN"], intlPresent: false });
+  assert.equal(r.I.getLang(), "zh", "navigator.languages scan still catches zh when Intl is absent");
+}
+
+// Explicit user preference stored in localStorage is 100% authoritative over system signals.
+{
+  const r = loadI18n({
+    navLang: "zh-CN",
+    languages: ["zh-CN", "zh-Hans-CN"],
+    intlLocale: "zh-Hans-CN",
+    savedPref: JSON.stringify("en"),
+  });
+  assert.equal(r.I.getPref(), "en");
+  assert.equal(r.I.getLang(), "en", 'saved preference "en" must override all-Chinese system signals');
+  assert.equal(r.docEl.lang, "en");
+
+  const r2 = loadI18n({
+    navLang: "en-US",
+    languages: ["en-US"],
+    intlLocale: "en-US",
+    savedPref: JSON.stringify("zh"),
+  });
+  assert.equal(r2.I.getPref(), "zh");
+  assert.equal(r2.I.getLang(), "zh", 'saved preference "zh" must override an English system');
+  assert.equal(r2.docEl.lang, "zh-CN");
 }
 
 // Explicit preference overrides navigator.language and updates DOM without reload

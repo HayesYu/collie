@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -296,12 +297,15 @@ func (s *Server) externalSessions() []*External {
 	// The desktop apps' conversations, running or resting (desktop.go).
 	list = append(list, s.desktopSessions(regs, listed, now)...)
 	// Collie's own workers (a herdr pane while they run, its history after)
-	// are listed as Collie's, not as the computer's other sessions.
+	// are listed as Collie's, not as the computer's other sessions. Task-first
+	// briefs no longer start with a "[collie]" title prefix, so the transcript
+	// body is checked for the stable brief/envelope markers as well.
 	kept := list[:0]
 	for _, e := range list {
-		if !collieSession(e.Title) {
-			kept = append(kept, e)
+		if collieSession(e.Title) || collieTranscriptMarked(e.path) {
+			continue
 		}
+		kept = append(kept, e)
 	}
 	list = kept
 	if cached != nil {
@@ -802,6 +806,60 @@ func lastActive(e *External) time.Time {
 func collieSession(title string) bool {
 	t := strings.TrimSpace(title)
 	return strings.HasPrefix(t, "[collie]") || strings.HasPrefix(t, "You are worker ")
+}
+
+// collieTranscriptMarkers are stable substrings that only appear in prompts
+// Collie itself delivered: the task-first brief's collaboration footer, the
+// legacy role-override brief opening, the Router event-batch headers and the
+// Router session preamble. They are matched in the transcript's head so a
+// Worker conversation whose first line is now the bare task body is still
+// recognised as Collie-owned and kept out of the computer's external list.
+var collieTranscriptMarkers = []string{
+	workerBriefFooterHeading, // "Local collaboration notes" (new task-first briefs)
+	`You are worker "`,       // legacy role-override briefs still on disk
+	"[collie] 1 new event",   // Router single-event envelope
+	"new events (batched)",   // Router multi-event envelope ("[collie] N new events (batched)")
+	"[collie] Follow-up",     // Worker follow-up batch headers
+	"[collie] Session start.",
+}
+
+var collieMarkCache = struct {
+	sync.Mutex
+	m map[string]bool
+}{m: map[string]bool{}}
+
+// collieTranscriptMarked reports whether the head of a transcript file
+// contains a Collie-delivered prompt marker. Results are cached by path: the
+// identifying prompt lives in the first message and is immutable.
+func collieTranscriptMarked(path string) bool {
+	if path == "" {
+		return false
+	}
+	collieMarkCache.Lock()
+	marked, ok := collieMarkCache.m[path]
+	collieMarkCache.Unlock()
+	if ok {
+		return marked
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	headText, _ := io.ReadAll(io.LimitReader(f, 1<<20))
+	f.Close()
+	for _, marker := range collieTranscriptMarkers {
+		if strings.Contains(string(headText), marker) {
+			marked = true
+			break
+		}
+	}
+	collieMarkCache.Lock()
+	if len(collieMarkCache.m) > 2000 {
+		collieMarkCache.m = map[string]bool{}
+	}
+	collieMarkCache.m[path] = marked
+	collieMarkCache.Unlock()
+	return marked
 }
 
 // revealExternal brings the session up in the app it runs in, on this

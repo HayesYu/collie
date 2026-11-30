@@ -1312,6 +1312,26 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
   sNarrow = false;
   sCtx.window.dispatch("resize");
   assert.strictEqual(sScrim.matches(":popover-open"), false, "resizing mobile->desktop while open must hide #quota-scrim");
+
+  // 5h. Orphaned #quota-scrim left open when popover is closed is cleared on resize & visibilitychange
+  SQ.close();
+  sNarrow = true;
+  SQ.open(getSEl("#nav-quota"));
+  assert.strictEqual(sScrim.matches(":popover-open"), true);
+  // Simulate stray scrim remaining open after popover closed
+  sPop.hidePopover();
+  sScrim.showPopover();
+  assert.strictEqual(sPop.matches(":popover-open"), false);
+  assert.strictEqual(sScrim.matches(":popover-open"), true);
+  sNarrow = false;
+  sCtx.window.dispatch("resize");
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "resizing to >760px must clear orphaned #quota-scrim");
+  // Simulate stray scrim on resume (visibilitychange -> visible)
+  sScrim.showPopover();
+  assert.strictEqual(sScrim.matches(":popover-open"), true);
+  sDoc.hidden = false;
+  dispatchDOM(sDoc, "visibilitychange");
+  assert.strictEqual(sScrim.matches(":popover-open"), false, "visibilitychange visible must clear orphaned #quota-scrim");
 }
 
 console.log("quota web contracts ok");

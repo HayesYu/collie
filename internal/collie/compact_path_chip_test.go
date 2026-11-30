@@ -236,9 +236,44 @@ const prePlain = preMatch ? preMatch[0].replace(/<[^>]+>/g, "") : "";
 assert.ok(preMatch && prePlain.includes(designPath) && prePlain.includes(appPath) && !preMatch[0].includes("is-compact-path") && !preMatch[0].includes("data-path="), "fenced code blocks must NEVER compact paths: " + (preMatch ? preMatch[0] : "no pre"));
 
 // 2c) User bubble & thread userText also compact long bare paths while keeping full data-path & title
-const up = T.parseUserParts("帮忙看 " + designPath + " 和 " + pdfPath);
+const up = T.parseUserParts("帮忙看 " + designPath + " 和 " + pdfPath + "，以及裸文件名 ROUTER.md、cli.go、peer.go:42");
 assert.ok(up.textHtml.includes('data-path="' + designPath + '"') && up.textHtml.includes('<span class="fpath-name">DESIGN.md</span><span class="fpath-sep" aria-hidden="true">·</span><span class="fpath-dir">design-collie-pals-v2-20261129</span>'), "user bubble compacts long DESIGN.md path");
 assert.ok(up.textHtml.includes('data-path="' + pdfPath + '"') && up.textHtml.includes('<span class="fpath-name">report.pdf</span>'), "user bubble compacts long report.pdf path");
+assert.ok(up.textHtml.includes("以及裸文件名 ROUTER.md、cli.go、peer.go:42") && !up.textHtml.includes('data-path="ROUTER.md"') && !up.textHtml.includes('data-path="peer.go"'), "user bubble must not link bare filenames without slash");
+
+// 2c-2) Bare filenames without slash must NOT become chips in chat OR MD preview (basePath), while explicit [label](target) & slash paths stay clickable
+const bareSample = [
+  "裸名：" + bt + "ROUTER.md" + bt + "、" + bt + "cli.go" + bt + "、" + bt + "app.js" + bt + "、" + bt + "SUMMARY.md" + bt + "、" + bt + "peer.go:42" + bt + "、" + bt + "ROUTER.md:42" + bt + "。",
+  "正文裸名：ROUTER.md、cli.go、SUMMARY.md、peer.go:42。",
+  "显式链接：[说明](ROUTER.md)、[下一篇](./sub/B.md)、[上篇](../A.md)、[绝对](file://" + designPath + ")。",
+  "带斜杠路径：" + bt + "notes/collie-dev.md" + bt + "、" + bt + "./foo.md" + bt + "、" + bt + "../bar.md" + bt + "、" + bt + "web/app.js" + bt + "、" + bt + "~/agent-workspace/proj/REPORT.md" + bt + "、" + bt + designPath + bt + "。",
+].join("\n");
+const bareChat = T.mdRender(bareSample);
+const barePreview = T.mdRender(bareSample, { basePath: "/home/alice/agent-workspace/docs/sub/CURRENT.md" });
+for (const [mode, out] of [["chat", bareChat], ["md-preview", barePreview]]) {
+  for (const name of ["ROUTER.md", "cli.go", "app.js", "SUMMARY.md", "peer.go:42", "ROUTER.md:42"]) {
+    assert.ok(out.includes("<code>" + name + "</code>"), mode + " must render bare code filename as plain <code>: " + name + "\n" + out);
+  }
+  assert.ok(out.includes("正文裸名：ROUTER.md、cli.go、SUMMARY.md、peer.go:42。"), mode + " must leave bare prose filenames as plain text: " + out);
+  assert.ok(out.includes('data-path="' + designPath + '"') && out.includes('data-path="~/agent-workspace/proj/REPORT.md"'), mode + " keeps absolute/home paths clickable: " + out);
+  assert.ok(out.includes('data-path="' + designPath + '" title="' + designPath + '">绝对</a>'), mode + " keeps file:/// markdown link clickable: " + out);
+}
+assert.ok(barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/ROUTER.md" title="/home/alice/agent-workspace/docs/sub/ROUTER.md" data-raw-path="ROUTER.md">说明</a>'), "md-preview keeps explicit [说明](ROUTER.md) clickable: " + barePreview);
+assert.ok(barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/sub/B.md"') && barePreview.includes('data-path="/home/alice/agent-workspace/docs/A.md"'), "md-preview keeps explicit ./ and ../ markdown links clickable: " + barePreview);
+assert.ok(
+  barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/notes/collie-dev.md"')
+    && barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/foo.md"')
+    && barePreview.includes('data-path="/home/alice/agent-workspace/docs/bar.md"')
+    && barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/web/app.js"'),
+  "md-preview keeps slash-containing relative inline paths clickable: " + barePreview
+);
+assert.ok(
+  !barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/SUMMARY.md"')
+    && !barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/cli.go"')
+    && !barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/app.js"')
+    && !barePreview.includes('data-path="/home/alice/agent-workspace/docs/sub/peer.go"'),
+  "md-preview must never emit data-path for bare filenames: " + barePreview
+);
 
 // 2d) Clicking a compact path chip invokes openFile with full absolute path and populates #fv-path + title
 let prevented = false;

@@ -49,8 +49,9 @@ When asked by a user to install or upgrade Collie, follow these steps strictly:
 
 - **Single Go binary**: Embedded SQLite, xterm.js, and pure Web/PWA frontend (zero external CDN, zero desktop app required).
 - **Zero-port node mesh**: Remote machines run `collie node` and dial outbound to the hub over multiplexed `yamux` tunnels (IPv4 and pure IPv6).
-- **Agent CLI primitives**: Workers coordinate via `collie spawn`, `send`, `reply`, `report`, `show`, `list`, `timer`, and `hook`.
+- **Agent CLI primitives**: Workers coordinate via `collie spawn`, `send`, `reply`, `report`, `show`, `list`, `timer`, `hook`, and `peer`.
 - **Integrations**: GitHub (`gh` CLI or fine-grained read-only PAT), Feishu / Lark zero-public-IP WebSocket bot, declarative local Git CLI plugins (`~/.collie/providers/*.json`), peer-to-peer Collie's Pals, and local webhooks (`POST /hooks/<source>?key=...`).
+- **Collie's Pals (peer-to-peer inbox)**: Zero-relay controlled inbox between private Collie hubs with three safety modes (`notify` note-only, `advise` read-only lookup & draft, `propose` read-only plan) and explicit human confirmation before pairing, approving, sending, or revoking. Configure in Web UI (`Automation → Integrations → Collie's Pals`) or via CLI (`collie peer ls|config|enable|disable|invite|pair|approve|reject|ping|send --confirm|revoke`).
 
 ## Security Commitments & Disambiguation
 

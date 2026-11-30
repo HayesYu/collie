@@ -246,6 +246,7 @@ func (s *Server) superPeersList(w http.ResponseWriter, r *http.Request) {
 		"hub_id":        hubID,
 		"hub_name":      hubName,
 		"enabled":       enabled,
+		"default_mode":  s.sup.peers.DefaultMode(),
 		"addrs":         s.peerAddrs(r),
 		"peers":         peers,
 		"blocklist":     blocked,
@@ -260,22 +261,45 @@ func (s *Server) superPeersSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Enabled *bool   `json:"enabled"`
-		HubName *string `json:"hub_name"`
+		Enabled     *bool   `json:"enabled"`
+		HubName     *string `json:"hub_name"`
+		DefaultMode *string `json:"default_mode"`
+		Mode        *string `json:"mode"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	name, enabled, err := s.sup.peers.UpdateSettings(body.Enabled, body.HubName)
+	modePtr := body.DefaultMode
+	if modePtr == nil {
+		modePtr = body.Mode
+	} else if body.Mode != nil && strings.TrimSpace(*body.Mode) != "" && !strings.EqualFold(strings.TrimSpace(*body.Mode), strings.TrimSpace(*body.DefaultMode)) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "default_mode 与 mode 字段冲突"})
+		return
+	}
+	if modePtr != nil {
+		raw := strings.TrimSpace(*modePtr)
+		if raw == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的接待级别 \"\"（可选 notify | advise | propose）"})
+			return
+		}
+		if _, ok := normalizePeerMode(raw); !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "不支持的接待级别 " + strconv.Quote(*modePtr) + "（可选 notify | advise | propose）"})
+			return
+		}
+	}
+	name, enabled, mode, err := s.sup.peers.UpdateSettingsFull(body.Enabled, body.HubName, modePtr)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	hubID, _, _ := s.sup.peers.Identity()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"hub_name": name,
-		"enabled":  enabled,
-		"summary":  s.sup.peers.Summary(),
+		"ok":           true,
+		"hub_id":       hubID,
+		"hub_name":     name,
+		"enabled":      enabled,
+		"default_mode": mode,
+		"summary":      s.sup.peers.Summary(),
 	})
 }
 

@@ -29,6 +29,7 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.includes(".fv-err-back"), name + " must style .fv-err-back one-click return button");
 }
 assert.ok(demoAppSrc.includes("popFileNavStack") && demoAppSrc.includes("normalizeLocalPath"), "docs/demo/app.js must be synced");
+assert.ok(!appSrc.includes("SINGLE_FILE_EXT_RE") && !demoAppSrc.includes("SINGLE_FILE_EXT_RE"), "bare single-segment filename auto-linking must be removed in both web and demo");
 
 // ─── 2. VM Harness ───
 function makeClassList() {
@@ -332,22 +333,42 @@ async function flush() {
   // ─── 4. Markdown Rendering with basePath vs without basePath ───
   const renderedA = T.md(
     [
-      "Links: [B](./sub/B.md), [Up](../C.md), [Line](sub/baz.md#L10-L20), [Space](./my%20doc.md#sec), [Abs](file:///abs/p.md#L5).",
-      "Nested code label: [" + bt + "./sub/B.md" + bt + "](./sub/B.md).",
-      "Chips: " + bt + "./sub/B.md" + bt + ", " + bt + "../C.md" + bt + ", " + bt + "sub/baz.md#L10" + bt + ", " + bt + "B.md" + bt + ", " + bt + "v0.3.20" + bt + ", " + bt + "go test ./..." + bt + ".",
-      "Prose rel: 详见 ./sub/B.md 与 ../C.md。",
+      "Links: [B](./sub/B.md), [Up](../C.md), [Line](sub/baz.md#L10-L20), [Space](./my%20doc.md#sec), [Abs](file:///abs/p.md#L5), [说明](ROUTER.md).",
+      "Nested code label: [" + bt + "./sub/B.md" + bt + "](./sub/B.md) and [" + bt + "ROUTER.md" + bt + "](ROUTER.md).",
+      "Chips: " + bt + "./sub/B.md" + bt + ", " + bt + "../C.md" + bt + ", " + bt + "notes/collie-dev.md" + bt + ", " + bt + "web/app.js" + bt + ", " + bt + "sub/baz.md#L10" + bt + ", " + bt + "~/agent-workspace/demo/REPORT.md" + bt + ", " + bt + "/home/alice/DESIGN.md" + bt + ".",
+      "Bare code non-links: " + bt + "B.md" + bt + ", " + bt + "ROUTER.md" + bt + ", " + bt + "cli.go" + bt + ", " + bt + "app.js" + bt + ", " + bt + "SUMMARY.md" + bt + ", " + bt + "peer.go:42" + bt + ", " + bt + "ROUTER.md:42" + bt + ", " + bt + "SUMMARY.md#L10" + bt + ", " + bt + "v0.3.20" + bt + ", " + bt + "go test ./..." + bt + ".",
+      "Prose rel: 详见 ./sub/B.md 与 ../C.md；裸文件名 B.md、ROUTER.md、cli.go、SUMMARY.md、peer.go:42 不做成链接。",
       "Unsafe: [XSS](javascript:alert(1)), [Escape](../../../../../../etc/passwd), [EscapeExt](../../../../../../etc/hosts.txt), [Anchor](#top).",
     ].join("\n"),
     { basePath: "/tmp/docs/A.md" }
   );
   assert.ok(renderedA.includes('data-path="/tmp/docs/sub/B.md"') && renderedA.includes('data-raw-path="./sub/B.md"'), "renders ./sub/B.md resolved against basePath: " + renderedA);
   assert.ok(renderedA.includes('data-path="/tmp/C.md"') && renderedA.includes('data-raw-path="../C.md"'), "renders ../C.md resolved against basePath: " + renderedA);
+  assert.ok(renderedA.includes('data-path="/tmp/docs/notes/collie-dev.md"') && renderedA.includes('data-raw-path="notes/collie-dev.md"'), "renders slash-containing notes/collie-dev.md chip: " + renderedA);
+  assert.ok(renderedA.includes('data-path="/tmp/docs/web/app.js"') && renderedA.includes('data-raw-path="web/app.js"'), "renders slash-containing web/app.js chip: " + renderedA);
   assert.ok(renderedA.includes('data-path="/tmp/docs/sub/baz.md"') && renderedA.includes('data-raw-path="sub/baz.md"') && renderedA.includes('data-line="10-L20"'), "strips #L10-L20 and records data-line: " + renderedA);
+  assert.ok(renderedA.includes('data-path="~/agent-workspace/demo/REPORT.md"') && renderedA.includes('data-path="/home/alice/DESIGN.md"'), "renders ~/ and / absolute chips: " + renderedA);
   assert.ok(renderedA.includes('data-path="/tmp/docs/my doc.md"'), "decodes %20 and strips #sec: " + renderedA);
   assert.ok(renderedA.includes('data-path="/abs/p.md"') && renderedA.includes('data-line="5"'), "handles file:///abs/p.md#L5: " + renderedA);
+  assert.ok(renderedA.includes('data-path="/tmp/docs/ROUTER.md" title="/tmp/docs/ROUTER.md" data-raw-path="ROUTER.md">说明</a>'), "explicit markdown link [说明](ROUTER.md) stays clickable: " + renderedA);
+  assert.ok(renderedA.includes('data-path="/tmp/docs/ROUTER.md" title="/tmp/docs/ROUTER.md" data-raw-path="ROUTER.md"><code>ROUTER.md</code></a>'), "explicit markdown link with backtick label [code](ROUTER.md) stays clickable: " + renderedA);
   assert.ok(!/<a\b[^>]*><a\b/.test(renderedA), "must never nest <a> inside <a> for backtick md link label: " + renderedA);
   assert.ok(renderedA.includes('<code>./sub/B.md</code></a>'), "renders backtick md link label inside single anchor: " + renderedA);
-  assert.ok(renderedA.includes('data-path="/tmp/docs/B.md"') && renderedA.includes('data-raw-path="B.md"'), "renders single-segment doc chip B.md when basePath is set: " + renderedA);
+  for (const bare of ["B.md", "ROUTER.md", "cli.go", "app.js", "SUMMARY.md", "peer.go:42", "ROUTER.md:42", "SUMMARY.md#L10"]) {
+    assert.ok(renderedA.includes("<code>" + bare + "</code>"), "bare filename without slash must stay plain inline code: " + bare + "\n" + renderedA);
+  }
+  assert.ok(
+    !renderedA.includes('data-path="/tmp/docs/B.md"')
+      && !renderedA.includes('data-path="/tmp/docs/cli.go"')
+      && !renderedA.includes('data-path="/tmp/docs/app.js"')
+      && !renderedA.includes('data-path="/tmp/docs/SUMMARY.md"')
+      && !renderedA.includes('data-path="/tmp/docs/peer.go"')
+      && !renderedA.includes('data-raw-path="B.md"')
+      && !renderedA.includes('data-raw-path="SUMMARY.md"')
+      && !renderedA.includes('data-raw-path="peer.go"'),
+    "bare filenames in prose or backticks must never become clickable chips: " + renderedA
+  );
+  assert.ok(renderedA.includes("裸文件名 B.md、ROUTER.md、cli.go、SUMMARY.md、peer.go:42 不做成链接"), "prose bare filenames remain plain text: " + renderedA);
   assert.ok(renderedA.includes("<code>v0.3.20</code>") && renderedA.includes("<code>go test ./...</code>"), "non-path inline code stays plain code");
   assert.ok(!renderedA.includes("javascript:alert") || !renderedA.includes('href="javascript:'), "never links javascript: scheme");
   assert.ok(!renderedA.includes('data-path="/etc/passwd"') && !renderedA.includes('data-path="/etc/hosts.txt"') && !renderedA.includes('data-raw-path="../../../../../../etc/'), "never resolves out-of-bounds traversal into link: " + renderedA);

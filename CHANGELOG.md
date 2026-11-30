@@ -4,6 +4,37 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.22 (2026-11-30)
+
+### Highlights
+
+- **Modal `<dialog>` Top-Layer Popovers & Zero-Offset Dropdowns (`web/{app.css,app.js}`, `docs/demo/{app.css,app.js}`, `internal/collie/dialog_popover_offset_test.go`)**:
+  - Settled open-state `<dialog>` modals (`dialog.sheet`, `dialog.mem-io-sheet`, `dialog.tm-sheet`, `dialog.int-sheet`, `dialog.lightbox`) to `transform: none` and `contain: style` while preserving GPU entry/exit transitions, stopping open dialogs from creating a local containing block for fixed descendants (fixes #7).
+  - Promoted `.dir-pop`/`.dir-back` and `.pick-pop`/`.pick-back` into the native browser Top Layer via `popover="manual"` (with non-popover fallback) inside `dialog[open]` so directory pickers and select menus across all modals stay unclipped by `overflow: hidden` and aligned to their anchors; added `positionPick()` alongside `positionDirPop()` for scroll/resize/visualViewport/transition tracking with upward flip and out-of-view auto-close, and guarded capture-phase `Escape`/`cancel` so closing a dropdown never dismisses its parent dialog.
+  - Replaced `scrollIntoView({ block: 'nearest' })` in `openPick()` with direct `pickPop.scrollTop` positioning so opening custom selects inside modal dialogs never scrolls the parent dialog or triggers outside-scroll dismissal (thanks to `@Tdcle` for reporting #7 and contributing this improvement in PR #8).
+- **Collie's Pals CLI Controls, Persisted `default_mode` & `ROUTER.md` Self-Setup Guidance (`internal/collie/{peer.go,peer_api.go,cli.go,main.go,peer_test.go}`, `docs/llms.txt`)**:
+  - Added `collie peer enable`, `collie peer disable`, `collie peer config [--enable|--disable] [--name "..."] [--mode advise|notify|propose]`, and `collie peer --help`, backed by persisted `default_mode` (`peer_card_mode` in SQLite `kv`).
+  - Updated default `ROUTER.md` (and `docs/llms.txt`) with conversational Collie's Pals introduction/configuration guidance (distinguishing read/setup commands from explicit-confirmation pairing and messaging actions) plus a compact 1-line hub self-admin CLI help index (`pair`, `update --check`, `memory export|import`, `hook`).
+- **Feishu Concurrent Quoted-Image Deduplication (`internal/collie/{feishu_ws.go,integration.go,feishu_ws_test.go}`)**:
+  - Registered inbound Feishu `message_id`s in-flight (`inFlightMsgs`/`parentWaiters`) before media download and quote resolution so back-to-back or out-of-order forwarded images with follow-up comments wait for parent ingestion and link natively instead of re-downloading and duplicating the same image attachment.
+  - Added `HumanEvent.OnEntry` and cached inbound attachment metadata (`feishuInboundEntry`) so quoted local attachments deduplicate cleanly across concurrent message bursts.
+- **Stop Auto-Linking Bare Filenames Without `/` (`web/app.js`, `docs/demo/app.js`, `internal/collie/{md_render_test.go,compact_path_chip_test.go,md_preview_nav_test.go}`)**:
+  - Removed the bare-filename (`SINGLE_FILE_EXT_RE`) fallback in `parseInlineCodePath` and `parseFileLineRef` across both main chat and Markdown file preview so prose mentions like `` `README.md` `` are no longer misclassified as clickable file chips, while keeping explicit Markdown links and slash-containing relative/absolute paths clickable.
+
+### Client / API Changes
+
+- **`GET /api/super/peers` (additive, backward compatible)**:
+  - Adds top-level `default_mode` (`"advise" | "notify" | "propose"`) reflecting the hub's persisted default inbound handling mode.
+- **`POST /api/super/peers/settings` (additive, backward compatible)**:
+  - Accepts optional `default_mode` (or alias `mode`; returns HTTP `400` on invalid values or conflicting `default_mode` and `mode`) and persists it to SQLite (`peer_card_mode`).
+  - Adds `hub_id` and `default_mode` to the `200 OK` response alongside existing `ok`, `hub_name`, `enabled`, and `summary`.
+- **CLI & Router prompt (additive, backward compatible)**:
+  - Adds `collie peer enable`, `collie peer disable`, `collie peer config [--enable|--disable] [--name "..."] [--mode advise|notify|propose]`, and `collie peer --help`.
+  - Updates default `ROUTER.md` with Collie's Pals conversational setup guidance and a 1-line hub self-admin CLI index.
+- **Breaking changes**: None (no breaking HTTP API, SSE event, JSON schema, or agent `kind` changes).
+
+---
+
 ## v0.3.21 (2026-11-29)
 
 ### Highlights

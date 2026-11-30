@@ -59,6 +59,9 @@ var (
 	feishuMaxFileBytes          = int64(maxUpload)
 	feishuFileTimeout           = 25 * time.Second
 	feishuMergeForwardMaxFiles  = 6
+	feishuInFlightParentWait    = 20 * time.Second
+	feishuParentReorderWindow   = 10 * time.Second
+	feishuParentReorderWait     = 600 * time.Millisecond
 )
 
 // FeishuConfig holds the non-sensitive settings for Feishu/Lark WebSocket mode.
@@ -178,6 +181,13 @@ type feishuSenderCache struct {
 	at   time.Time
 }
 
+type feishuInboundEntry struct {
+	entryID     string
+	chatID      string
+	attachments []string
+	summary     string
+}
+
 // FeishuAdapter implements Integration, OutboundIntegration, and
 // IntegrationDescriptor using the official Feishu/Lark WebSocket SDK.
 type FeishuAdapter struct {
@@ -201,9 +211,11 @@ type FeishuAdapter struct {
 	lastFeedbackAt   time.Time
 	origins          map[string]feishuRoute // entry_id -> originating Feishu chat/message
 	originOrder      []string
-	msgEntries       map[string]string // inbound Feishu message_id -> Collie entry_id
+	msgEntries       map[string]feishuInboundEntry // inbound Feishu message_id -> Collie entry & cached metadata
 	msgEntryOrder    []string
-	sentCards        map[string]string // outbound Feishu message_id -> clean text (fallback for quoted Card 2.0)
+	inFlightMsgs     map[string]chan struct{}   // inbound Feishu message_id currently being processed
+	parentWaiters    map[string][]chan struct{} // parent message_id awaited by out-of-order child
+	sentCards        map[string]string          // outbound Feishu message_id -> clean text (fallback for quoted Card 2.0)
 	sentCardOrder    []string
 	feedbackMsgChats map[string]string // inbound feedback message_id -> feedback chat_id (cross-chat guard)
 	feedbackMsgOrder []string
@@ -218,7 +230,9 @@ func newFeishuAdapter(sp *Super, mgr *IntegrationManager) *FeishuAdapter {
 		sp:               sp,
 		mgr:              mgr,
 		origins:          map[string]feishuRoute{},
-		msgEntries:       map[string]string{},
+		msgEntries:       map[string]feishuInboundEntry{},
+		inFlightMsgs:     map[string]chan struct{}{},
+		parentWaiters:    map[string][]chan struct{}{},
 		sentCards:        map[string]string{},
 		feedbackMsgChats: map[string]string{},
 		senderNames:      map[string]feishuSenderCache{},
@@ -449,7 +463,7 @@ func (f *FeishuAdapter) Run(ctx context.Context, cfg IntegrationConfig, sink Eve
 		f.lastP2P = feishuRoute{}
 		f.origins = map[string]feishuRoute{}
 		f.originOrder = nil
-		f.msgEntries = map[string]string{}
+		f.msgEntries = map[string]feishuInboundEntry{}
 		f.msgEntryOrder = nil
 		f.senderNames = map[string]feishuSenderCache{}
 	}
@@ -847,29 +861,86 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 		}
 	}
 
+	// Register this inbound message_id as in-flight before any media download or
+	// quote lookup so a back-to-back child quoting it waits for ingestion and
+	// links natively instead of re-fetching/re-downloading the same attachment.
+	finishInbound, alreadyHandled := f.beginInboundMessage(ctx, messageID)
+	if alreadyHandled {
+		return nil
+	}
+	defer finishInbound()
+
 	// 4. Extract message text, attachments, and optional quoted parent message.
 	var text, promptText, reEntryID string
-	if parentID != "" && parentID != messageID {
-		if localEntryID, parentPaths, ok := f.lookupLocalUserAttachmentParent(parentID); ok {
-			mainText, mainPaths, err := f.extractMessageContentPartsWithSender(ctx, client, messageID, msgType, deref(msg.Content), msg.Mentions, senderOpenID)
-			if err != nil {
-				log.Printf("feishu-ws: extract content (%s): %v", msgType, err)
-			}
-			display := composeFeishuInboundText(mainText, mainPaths, nil)
-			if display != "" {
-				reEntryID = localEntryID
-				text = display
-				allPaths := append(append([]string{}, parentPaths...), mainPaths...)
-				promptText = composeFeishuInboundText(mainText, allPaths, nil)
-			}
+	var mainText string
+	var mainPaths []string
+	var mainExtracted bool
+	extractMain := func() {
+		if mainExtracted {
+			return
 		}
-	}
-	if text == "" {
+		mainExtracted = true
 		var err error
-		text, err = f.extractInboundTextWithSender(ctx, client, messageID, parentID, msgType, deref(msg.Content), msg.Mentions, senderOpenID)
+		mainText, mainPaths, err = f.extractMessageContentPartsWithSender(ctx, client, messageID, msgType, deref(msg.Content), msg.Mentions, senderOpenID)
 		if err != nil {
 			log.Printf("feishu-ws: extract content (%s): %v", msgType, err)
 		}
+	}
+	applyLocalParent := func(localParent feishuInboundEntry) {
+		extractMain()
+		display := composeFeishuInboundText(mainText, mainPaths, nil)
+		if display == "" && botMentioned {
+			display = "请看引用的消息"
+		}
+		if display == "" {
+			return
+		}
+		reEntryID = localParent.entryID
+		text = display
+		promptText = composeFeishuLocalQuotedPrompt(display, localParent.attachments)
+	}
+
+	if parentID != "" && parentID != messageID {
+		// Wait if the quoted parent is concurrently downloading/ingesting in
+		// another WebSocket handler goroutine (e.g. Feishu forward image + caption).
+		f.waitInFlightParent(ctx, parentID)
+		if localParent, ok := f.lookupLocalInboundParent(parentID); ok {
+			applyLocalParent(localParent)
+		} else {
+			extractMain()
+			if ownText, ok := f.lookupOwnQuotedCard(parentID); ok {
+				text = composeFeishuInboundText(mainText, mainPaths, &feishuQuotedParent{text: ownText})
+			} else {
+				var quote *feishuQuotedParent
+				if client != nil {
+					totalTimeout := feishuQuoteTotalTimeout
+					if totalTimeout <= 0 {
+						totalTimeout = 25 * time.Second
+					}
+					totalCtx, totalCancel := context.WithTimeout(ctx, totalTimeout)
+					items, ferr := f.fetchMessageItems(totalCtx, client, parentID)
+					if ferr != nil {
+						log.Printf("feishu-ws: fetch quoted parent %s failed: %v", parentID, ferr)
+					}
+					parentItem := findFeishuMessageItem(items, parentID)
+					if localParent, ok := f.resolveLocalParentAfterFetch(ctx, parentID, chatID, chatType, senderOpenID, cfg, msg.CreateTime, parentItem); ok {
+						totalCancel()
+						applyLocalParent(localParent)
+					} else {
+						if len(items) > 0 {
+							quote = f.buildQuotedParentFromItems(totalCtx, client, parentID, items, senderOpenID)
+						}
+						totalCancel()
+						text = composeFeishuInboundText(mainText, mainPaths, quote)
+					}
+				} else {
+					text = composeFeishuInboundText(mainText, mainPaths, nil)
+				}
+			}
+		}
+	} else {
+		extractMain()
+		text = composeFeishuInboundText(mainText, mainPaths, nil)
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -908,12 +979,12 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 			ChatID:    chatID,
 			MessageID: messageID,
 			ChatType:  chatType,
+			OnEntry: func(eid string) {
+				f.bindEntryOrigin(eid, route)
+				f.recordInboundEntry(messageID, chatID, eid, extractAttachmentPaths(text), humanText(text))
+			},
 		}); err != nil {
 			return err
-		}
-		if eid := f.latestFeishuUserEntryID(); eid != "" {
-			f.bindEntryOrigin(eid, route)
-			f.recordInboundEntry(messageID, chatID, eid)
 		}
 	}
 
@@ -1172,15 +1243,232 @@ func extractAttachmentPaths(text string) []string {
 	return dedupNonEmpty(paths)
 }
 
-func (f *FeishuAdapter) recordInboundEntry(messageID, chatID, entryID string) {
+func composeFeishuLocalQuotedPrompt(display string, parentPaths []string) string {
+	parentPaths = dedupNonEmpty(parentPaths)
+	if len(parentPaths) == 0 {
+		return ""
+	}
+	display = strings.TrimSpace(display)
+	prefix := "[引用前文附件：" + strings.Join(parentPaths, ", ") + "]"
+	if display == "" {
+		return prefix
+	}
+	return prefix + "\n" + display
+}
+
+func (f *FeishuAdapter) beginInboundMessage(ctx context.Context, messageID string) (finish func(), alreadyHandled bool) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return func() {}, false
+	}
+	for {
+		f.mu.Lock()
+		existing, busy := f.inFlightMsgs[messageID]
+		if !busy {
+			if f.inFlightMsgs == nil {
+				f.inFlightMsgs = map[string]chan struct{}{}
+			}
+			done := make(chan struct{})
+			f.inFlightMsgs[messageID] = done
+			waiters := f.parentWaiters[messageID]
+			delete(f.parentWaiters, messageID)
+			f.mu.Unlock()
+			for _, w := range waiters {
+				close(w)
+			}
+			return func() {
+				f.mu.Lock()
+				if f.inFlightMsgs[messageID] == done {
+					delete(f.inFlightMsgs, messageID)
+				}
+				f.mu.Unlock()
+				close(done)
+			}, false
+		}
+		f.mu.Unlock()
+
+		waitTimeout := feishuInFlightParentWait
+		if waitTimeout <= 0 {
+			waitTimeout = 20 * time.Second
+		}
+		timer := time.NewTimer(waitTimeout)
+		select {
+		case <-existing:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			return func() {}, false
+		case <-timer.C:
+			return func() {}, false
+		}
+		if _, ok := f.lookupLocalInboundParent(messageID); ok {
+			return func() {}, true
+		}
+	}
+}
+
+func (f *FeishuAdapter) waitInFlightParent(ctx context.Context, parentID string) bool {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return false
+	}
+	f.mu.RLock()
+	done, ok := f.inFlightMsgs[parentID]
+	f.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	waitTimeout := feishuInFlightParentWait
+	if waitTimeout <= 0 {
+		waitTimeout = 20 * time.Second
+	}
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func (f *FeishuAdapter) shouldWaitForParentReorder(cfg FeishuConfig, chatID, chatType, senderOpenID string, childCreateTime *string, parentItem *larkim.Message) bool {
+	if parentItem == nil || (parentItem.Deleted != nil && *parentItem.Deleted) {
+		return false
+	}
+	// Only chats where every owner message enters handleMessageReceive can have an
+	// out-of-order parent arriving concurrently (in mention-only groups an image
+	// without @Collie is never ingested locally).
+	if chatType == "group" && cfg.GroupMentionOnly {
+		return false
+	}
+	if parentChatID := strings.TrimSpace(deref(parentItem.ChatId)); parentChatID != "" && chatID != "" && parentChatID != chatID {
+		return false
+	}
+	if parentItem.Sender != nil {
+		st := strings.ToLower(strings.TrimSpace(deref(parentItem.Sender.SenderType)))
+		if st == "bot" || st == "app" {
+			return false
+		}
+		idType := strings.ToLower(strings.TrimSpace(deref(parentItem.Sender.IdType)))
+		pid := strings.TrimSpace(deref(parentItem.Sender.Id))
+		if pid != "" && (idType == "" || idType == "open_id" || strings.HasPrefix(pid, "ou_")) && pid != senderOpenID && !f.allowSender(cfg, pid) {
+			return false
+		}
+	}
+	parentTS := normalizeFeishuEpochMillis(parseFeishuCreateTime(parentItem.CreateTime))
+	if parentTS <= 0 {
+		return false
+	}
+	refTS := normalizeFeishuEpochMillis(parseFeishuCreateTime(childCreateTime))
+	if refTS <= 0 {
+		refTS = time.Now().UnixMilli()
+	}
+	winMs := feishuParentReorderWindow.Milliseconds()
+	if winMs <= 0 {
+		winMs = 10000
+	}
+	deltaMs := refTS - parentTS
+	return deltaMs >= -5000 && deltaMs <= winMs
+}
+
+func normalizeFeishuEpochMillis(ts int64) int64 {
+	if ts > 0 && ts < 1e12 {
+		return ts * 1000
+	}
+	return ts
+}
+
+func (f *FeishuAdapter) resolveLocalParentAfterFetch(ctx context.Context, parentID, chatID, chatType, senderOpenID string, cfg FeishuConfig, childCreateTime *string, parentItem *larkim.Message) (feishuInboundEntry, bool) {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return feishuInboundEntry{}, false
+	}
+	f.mu.Lock()
+	_, inMem := f.msgEntries[parentID]
+	inFlightDone, inFlight := f.inFlightMsgs[parentID]
+	var waiter chan struct{}
+	waitDur := feishuParentReorderWait
+	if !inMem && !inFlight && waitDur > 0 && f.shouldWaitForParentReorder(cfg, chatID, chatType, senderOpenID, childCreateTime, parentItem) {
+		waiter = make(chan struct{})
+		if f.parentWaiters == nil {
+			f.parentWaiters = map[string][]chan struct{}{}
+		}
+		f.parentWaiters[parentID] = append(f.parentWaiters[parentID], waiter)
+	}
+	f.mu.Unlock()
+
+	if inMem {
+		return f.lookupLocalInboundParent(parentID)
+	}
+	if inFlight {
+		waitTimeout := feishuInFlightParentWait
+		if waitTimeout <= 0 {
+			waitTimeout = 20 * time.Second
+		}
+		timer := time.NewTimer(waitTimeout)
+		select {
+		case <-inFlightDone:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			return feishuInboundEntry{}, false
+		case <-timer.C:
+			return feishuInboundEntry{}, false
+		}
+		return f.lookupLocalInboundParent(parentID)
+	}
+	if waiter == nil {
+		return f.lookupLocalInboundParent(parentID)
+	}
+
+	timer := time.NewTimer(waitDur)
+	select {
+	case <-waiter:
+		timer.Stop()
+	case <-ctx.Done():
+		timer.Stop()
+	case <-timer.C:
+	}
+
+	// Clean up waiter entry if beginInboundMessage did not already consume it.
+	f.mu.Lock()
+	if ws := f.parentWaiters[parentID]; len(ws) > 0 {
+		filtered := ws[:0]
+		for _, w := range ws {
+			if w != waiter {
+				filtered = append(filtered, w)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(f.parentWaiters, parentID)
+		} else {
+			f.parentWaiters[parentID] = filtered
+		}
+	}
+	f.mu.Unlock()
+
+	f.waitInFlightParent(ctx, parentID)
+	return f.lookupLocalInboundParent(parentID)
+}
+
+func (f *FeishuAdapter) recordInboundEntry(messageID, chatID, entryID string, attachments []string, summary string) {
 	messageID = strings.TrimSpace(messageID)
 	entryID = strings.TrimSpace(entryID)
 	if messageID == "" || entryID == "" {
 		return
 	}
+	rec := feishuInboundEntry{
+		entryID:     entryID,
+		chatID:      strings.TrimSpace(chatID),
+		attachments: slices.Clone(dedupNonEmpty(attachments)),
+		summary:     clipRunes(summary, 200),
+	}
 	f.mu.Lock()
 	if f.msgEntries == nil {
-		f.msgEntries = map[string]string{}
+		f.msgEntries = map[string]feishuInboundEntry{}
 	}
 	if _, exists := f.msgEntries[messageID]; !exists {
 		f.msgEntryOrder = append(f.msgEntryOrder, messageID)
@@ -1190,7 +1478,7 @@ func (f *FeishuAdapter) recordInboundEntry(messageID, chatID, entryID string) {
 			delete(f.msgEntries, drop)
 		}
 	}
-	f.msgEntries[messageID] = entryID
+	f.msgEntries[messageID] = rec
 	f.mu.Unlock()
 	if f.mgr != nil && f.mgr.db != nil {
 		_ = saveIntegrationMessage(f.mgr.db, IntegrationMessage{
@@ -1204,21 +1492,23 @@ func (f *FeishuAdapter) recordInboundEntry(messageID, chatID, entryID string) {
 	}
 }
 
-func (f *FeishuAdapter) lookupLocalUserAttachmentParent(parentID string) (string, []string, bool) {
+func (f *FeishuAdapter) lookupLocalInboundParent(parentID string) (feishuInboundEntry, bool) {
 	parentID = strings.TrimSpace(parentID)
 	if parentID == "" || f.sp == nil {
-		return "", nil, false
+		return feishuInboundEntry{}, false
 	}
 	f.mu.RLock()
-	entryID := strings.TrimSpace(f.msgEntries[parentID])
+	cached := f.msgEntries[parentID]
 	f.mu.RUnlock()
+	entryID := strings.TrimSpace(cached.entryID)
 	if entryID == "" && f.mgr != nil && f.mgr.db != nil {
 		if rec, err := getIntegrationMessageByExternal(f.mgr.db, feishuKind, parentID); err == nil && rec != nil {
 			entryID = strings.TrimSpace(rec.EntryID)
+			cached.chatID = strings.TrimSpace(rec.ChatID)
 		}
 	}
 	if entryID == "" {
-		return "", nil, false
+		return feishuInboundEntry{}, false
 	}
 	f.sp.mu.Lock()
 	var role, text string
@@ -1228,13 +1518,22 @@ func (f *FeishuAdapter) lookupLocalUserAttachmentParent(parentID string) (string
 	}
 	f.sp.mu.Unlock()
 	if role != "user" {
-		return "", nil, false
+		return feishuInboundEntry{}, false
 	}
-	paths := extractAttachmentPaths(text)
+	paths := cached.attachments
 	if len(paths) == 0 {
-		return "", nil, false
+		paths = extractAttachmentPaths(text)
 	}
-	return entryID, paths, true
+	summary := cached.summary
+	if summary == "" {
+		summary = humanText(text)
+	}
+	return feishuInboundEntry{
+		entryID:     entryID,
+		chatID:      cached.chatID,
+		attachments: dedupNonEmpty(paths),
+		summary:     summary,
+	}, true
 }
 
 func (f *FeishuAdapter) lookupOwnQuotedCard(parentID string) (string, bool) {
@@ -1246,7 +1545,7 @@ func (f *FeishuAdapter) lookupOwnQuotedCard(parentID string) (string, bool) {
 		if rec, err := getIntegrationMessageByExternal(f.mgr.db, feishuKind, parentID); err == nil && rec != nil && rec.EntryID != "" {
 			f.sp.mu.Lock()
 			var text string
-			if e := f.sp.findEntryLocked(rec.EntryID); e != nil {
+			if e := f.sp.findEntryLocked(rec.EntryID); e != nil && e.Role != "user" {
 				text = strings.TrimSpace(e.Text)
 			}
 			f.sp.mu.Unlock()
@@ -2243,6 +2542,22 @@ func (f *FeishuAdapter) fetchMergeForwardWithSender(ctx context.Context, client 
 	return text, res.attachments, nil
 }
 
+func findFeishuMessageItem(items []*larkim.Message, targetID string) *larkim.Message {
+	var item *larkim.Message
+	for _, cand := range items {
+		if cand == nil {
+			continue
+		}
+		if strings.TrimSpace(deref(cand.MessageId)) == targetID {
+			return cand
+		}
+		if item == nil {
+			item = cand
+		}
+	}
+	return item
+}
+
 func (f *FeishuAdapter) fetchQuotedParent(ctx context.Context, client *larksdk.Client, parentID string) *feishuQuotedParent {
 	return f.fetchQuotedParentWithSender(ctx, client, parentID, "")
 }
@@ -2276,20 +2591,11 @@ func (f *FeishuAdapter) fetchQuotedParentWithSender(ctx context.Context, client 
 	if len(items) == 0 {
 		return nil
 	}
+	return f.buildQuotedParentFromItems(totalCtx, client, parentID, items, selfOpenID)
+}
 
-	var item *larkim.Message
-	for _, cand := range items {
-		if cand == nil {
-			continue
-		}
-		if strings.TrimSpace(deref(cand.MessageId)) == parentID {
-			item = cand
-			break
-		}
-		if item == nil {
-			item = cand
-		}
-	}
+func (f *FeishuAdapter) buildQuotedParentFromItems(totalCtx context.Context, client *larksdk.Client, parentID string, items []*larkim.Message, selfOpenID string) *feishuQuotedParent {
+	item := findFeishuMessageItem(items, parentID)
 	if item == nil {
 		return nil
 	}
@@ -3492,21 +3798,6 @@ func (f *FeishuAdapter) recordSentCard(msgID, text string) {
 		}
 	}
 	f.sentCards[msgID] = text
-}
-
-func (f *FeishuAdapter) latestFeishuUserEntryID() string {
-	if f.sp == nil {
-		return ""
-	}
-	f.sp.mu.Lock()
-	defer f.sp.mu.Unlock()
-	for i := len(f.sp.st.Entries) - 1; i >= 0; i-- {
-		e := f.sp.st.Entries[i]
-		if e.Role == "user" && e.Channel == feishuKind {
-			return e.ID
-		}
-	}
-	return ""
 }
 
 // ShouldInstantSync reports whether Collie's reply should be mirrored immediately

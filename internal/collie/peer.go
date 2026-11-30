@@ -621,8 +621,38 @@ func (pm *PeerManager) Identity() (hubID, hubName string, enabled bool) {
 	return pm.hubID, pm.hubName, pm.enabled
 }
 
+// DefaultMode returns the persisted default inbound handling mode for this hub's business card.
+func (pm *PeerManager) DefaultMode() string {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if pm.cardMode == "" {
+		return "advise"
+	}
+	return pm.cardMode
+}
+
 // UpdateSettings updates the global inbox enabled flag and/or hub display name.
 func (pm *PeerManager) UpdateSettings(enabled *bool, hubName *string) (string, bool, error) {
+	name, curEnabled, _, err := pm.UpdateSettingsFull(enabled, hubName, nil)
+	return name, curEnabled, err
+}
+
+// UpdateSettingsFull updates the global inbox enabled flag, hub display name,
+// and/or default inbound handling mode (cardMode).
+func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaultMode *string) (string, bool, string, error) {
+	var normMode string
+	if defaultMode != nil {
+		raw := strings.TrimSpace(*defaultMode)
+		if raw == "" {
+			return "", false, "", fmt.Errorf("不支持的接待级别 %q（可选 notify | advise | propose）", *defaultMode)
+		}
+		m, ok := normalizePeerMode(raw)
+		if !ok {
+			return "", false, "", fmt.Errorf("不支持的接待级别 %q（可选 notify | advise | propose）", *defaultMode)
+		}
+		normMode = m
+	}
+
 	pm.mu.Lock()
 	if enabled != nil {
 		pm.enabled = *enabled
@@ -636,8 +666,15 @@ func (pm *PeerManager) UpdateSettings(enabled *bool, hubName *string) (string, b
 			pm.hubName = n
 		}
 	}
+	if normMode != "" {
+		pm.cardMode = normMode
+	}
+	if pm.cardMode == "" {
+		pm.cardMode = "advise"
+	}
 	curName := pm.hubName
 	curEnabled := pm.enabled
+	curMode := pm.cardMode
 	pm.mu.Unlock()
 
 	if pm.db != nil {
@@ -647,17 +684,22 @@ func (pm *PeerManager) UpdateSettings(enabled *bool, hubName *string) (string, b
 				v = "1"
 			}
 			if _, err := pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_enabled',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, v); err != nil {
-				return curName, curEnabled, err
+				return curName, curEnabled, curMode, err
 			}
 		}
 		if hubName != nil && strings.TrimSpace(*hubName) != "" {
 			if _, err := pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_hub_name',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, curName); err != nil {
-				return curName, curEnabled, err
+				return curName, curEnabled, curMode, err
+			}
+		}
+		if normMode != "" {
+			if _, err := pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_card_mode',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, curMode); err != nil {
+				return curName, curEnabled, curMode, err
 			}
 		}
 	}
 	pm.notifyChanged()
-	return curName, curEnabled, nil
+	return curName, curEnabled, curMode, nil
 }
 
 func (pm *PeerManager) notifyChanged() {

@@ -2994,7 +2994,7 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 .sheet {
   width: min(560px, calc(100vw - 32px)); max-height: calc(var(--vh) - 48px); padding: 0;
   border: 1px solid var(--line); border-radius: 18px; background: var(--bg); color: var(--fg); box-shadow: var(--shadow-lg);
-  contain: layout style;
+  contain: style;
 }
 .sheet::backdrop {
   background: rgba(10, 10, 12, .34);
@@ -3031,7 +3031,7 @@ dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)[open] {
   opacity: 1;
   @starting-style { opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: none;
     @starting-style { transform: translate3d(0, 12px, 0) scale(.985); }
   }
   &::backdrop {
@@ -4699,7 +4699,7 @@ dialog.lightbox::backdrop {
   opacity: 1;
   @starting-style { opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
-    transform: scale(1);
+    transform: none;
     @starting-style { transform: scale(.985); }
   }
   &::backdrop {
@@ -4902,16 +4902,25 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
 .dir-field-btn:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 .dir-field-btn svg { width: 15px; height: 15px; stroke-width: 1.7; }
 
-.dir-back { position: fixed; inset: 0; z-index: 71; background: rgba(0, 0, 0, .28); animation: pick-fade .15s; }
+.dir-back {
+  position: fixed; inset: 0; z-index: 71;
+  width: 100%; height: 100%; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; overflow: hidden;
+  background: rgba(0, 0, 0, .28); animation: pick-fade .15s;
+}
 .dir-pop {
-  position: fixed; z-index: 72; display: flex; flex-direction: column;
-  width: min(460px, calc(100vw - 16px)); max-height: min(440px, calc(var(--vh) - 24px));
-  background: var(--bg); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--shadow-lg);
-  overflow: hidden; animation: pick-in .12s ease-out;
+  position: fixed; inset: auto; z-index: 72; margin: 0; padding: 0;
+  display: flex; flex-direction: column;
+  width: min(460px, calc(100vw - 16px)); height: auto; max-height: min(440px, calc(var(--vh) - 24px));
+  background: var(--bg); color: var(--fg); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--shadow-lg);
+  overflow: hidden; box-sizing: border-box; animation: pick-in .12s ease-out;
 }
 .dir-pop[hidden], .dir-back[hidden] { display: none; }
+.dir-pop[popover]:not(:is(:popover-open, .\:popover-open)),
+.dir-back[popover]:not(:is(:popover-open, .\:popover-open)) { display: none; }
+.dir-pop[popover]::backdrop, .dir-back[popover]::backdrop { display: none; }
 .dir-pop.sheet {
-  left: 0; right: 0; bottom: 0; top: auto; width: auto; max-width: none;
+  inset: auto 0 0 0; width: 100%; max-width: 100%; height: auto;
   max-height: min(76dvh, calc(var(--vh) - 20px));
   border-radius: 18px 18px 0 0; border-left: 0; border-right: 0; border-bottom: 0;
   box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
@@ -5268,7 +5277,7 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
     width: 100vw; max-width: 100vw; max-height: 92dvh; margin: auto 0 0;
     border-radius: 18px 18px 0 0; border-bottom: 0; border-left: 0; border-right: 0;
     box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
-    contain: layout style;
+    contain: style;
   }
   :root[data-theme="dark"] .sheet { box-shadow: 0 -2px 14px rgba(0, 0, 0, .36); }
   @media (prefers-reduced-motion: no-preference) {
@@ -5277,7 +5286,7 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
       transition-duration: .26s;
     }
     dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)[open] {
-      transform: translate3d(0, 0, 0);
+      transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
     }
   }
@@ -5578,12 +5587,17 @@ select.picked { display: none !important; }
 .pick.chip .pi svg { width: 14px; height: 14px; }
 
 .pick-pop {
-  position: fixed; z-index: 70; max-width: min(360px, calc(100vw - 16px)); max-height: min(380px, calc(var(--vh) - 24px)); overflow: auto;
-  padding: 5px; background: var(--bg); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--shadow-lg);
-  scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
+  position: fixed; inset: auto; z-index: 70; margin: 0;
+  width: auto; height: auto; max-width: min(360px, calc(100vw - 16px)); max-height: min(380px, calc(var(--vh) - 24px)); overflow: auto;
+  padding: 5px; background: var(--bg); color: var(--fg); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--shadow-lg);
+  box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
   animation: pick-in .12s ease-out;
 }
-@keyframes pick-in { from { opacity: 0; transform: translateY(-3px); } }
+@keyframes pick-in { from { opacity: 0; transform: translate3d(0, -3px, 0); } }
+.pick-pop[hidden], .pick-back[hidden] { display: none; }
+.pick-pop[popover]:not(:is(:popover-open, .\:popover-open)),
+.pick-back[popover]:not(:is(:popover-open, .\:popover-open)) { display: none; }
+.pick-pop[popover]::backdrop, .pick-back[popover]::backdrop { display: none; }
 .pick-pop .ph { padding: 6px 10px 4px; font-size: 11.5px; font-weight: 500; color: var(--fg-3); }
 .po {
   display: flex; align-items: center; gap: 8px; width: 100%; min-block-size: 32px; padding: 6px 10px; border: 0; border-radius: 7px;
@@ -5599,10 +5613,16 @@ select.picked { display: none !important; }
 .po.on { font-weight: 500; background: color-mix(in srgb, var(--fg) 4%, transparent); }
 .po.on:hover, .po.on:focus-visible { background: var(--bg-2); }
 .po.on .ck { visibility: visible; }
-.pick-back { position: fixed; inset: 0; z-index: 69; background: rgba(0, 0, 0, .28); animation: pick-fade .15s; }
+.pick-back {
+  position: fixed; inset: 0; z-index: 69;
+  width: 100%; height: 100%; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; overflow: hidden;
+  background: rgba(0, 0, 0, .28); animation: pick-fade .15s;
+}
 @keyframes pick-fade { from { opacity: 0; } }
 .pick-pop.sheet {
-  left: 0; right: 0; bottom: 0; top: auto; max-width: none; max-height: min(72dvh, calc(var(--vh) - 20px)); border-radius: 18px 18px 0 0; border-left: 0; border-right: 0; border-bottom: 0;
+  inset: auto 0 0 0; width: 100%; max-width: 100%; height: auto;
+  max-height: min(72dvh, calc(var(--vh) - 20px)); border-radius: 18px 18px 0 0; border-left: 0; border-right: 0; border-bottom: 0;
   padding: 8px 8px calc(12px + env(safe-area-inset-bottom));
   box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
   contain: layout style;
@@ -6066,7 +6086,7 @@ dialog.mem-io-sheet {
   transition-behavior: allow-discrete;
 }
 @media (prefers-reduced-motion: no-preference) {
-  dialog.mem-io-sheet { transform: translateY(10px) scale(.985); }
+  dialog.mem-io-sheet { transform: translate3d(0, 10px, 0) scale(.985); }
 }
 dialog.mem-io-sheet::backdrop {
   background-color: rgba(10, 10, 12, .34);
@@ -6085,8 +6105,8 @@ dialog.mem-io-sheet::backdrop {
   opacity: 1;
   @starting-style { opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
-    transform: translateY(0) scale(1);
-    @starting-style { transform: translateY(10px) scale(.985); }
+    transform: none;
+    @starting-style { transform: translate3d(0, 10px, 0) scale(.985); }
   }
   &::backdrop {
     opacity: 1;
@@ -6169,7 +6189,7 @@ dialog.mem-io-sheet[open][data-closing] { display: flex; flex-direction: column;
     width: 100vw; max-width: 100vw; max-height: 92dvh;
     margin: auto 0 0; border-radius: 18px 18px 0 0; border-bottom: 0; border-left: 0; border-right: 0;
     box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
-    contain: layout style;
+    contain: style;
   }
   :root[data-theme="dark"] dialog.mem-io-sheet { box-shadow: 0 -2px 14px rgba(0, 0, 0, .36); }
   @media (prefers-reduced-motion: no-preference) {
@@ -6179,7 +6199,7 @@ dialog.mem-io-sheet[open][data-closing] { display: flex; flex-direction: column;
       transition-timing-function: cubic-bezier(.32, .72, 0, 1);
     }
     :is(dialog.mem-io-sheet[open]):where(:not([data-closing])) {
-      transform: translate3d(0, 0, 0);
+      transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
     }
   }
@@ -6248,7 +6268,7 @@ dialog.tm-sheet {
   transition-behavior: allow-discrete;
 }
 @media (prefers-reduced-motion: no-preference) {
-  dialog.tm-sheet { transform: translateY(10px) scale(.985); }
+  dialog.tm-sheet { transform: translate3d(0, 10px, 0) scale(.985); }
 }
 dialog.tm-sheet::backdrop {
   background-color: rgba(10, 10, 12, .34);
@@ -6267,8 +6287,8 @@ dialog.tm-sheet::backdrop {
   opacity: 1;
   @starting-style { opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
-    transform: translateY(0) scale(1);
-    @starting-style { transform: translateY(10px) scale(.985); }
+    transform: none;
+    @starting-style { transform: translate3d(0, 10px, 0) scale(.985); }
   }
   &::backdrop {
     opacity: 1;
@@ -6318,7 +6338,7 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
     width: 100vw; max-width: 100vw; max-height: 92dvh;
     margin: auto 0 0; border-radius: 18px 18px 0 0; border-bottom: 0; border-left: 0; border-right: 0;
     box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
-    contain: layout style;
+    contain: style;
   }
   :root[data-theme="dark"] dialog.tm-sheet { box-shadow: 0 -2px 14px rgba(0, 0, 0, .36); }
   @media (prefers-reduced-motion: no-preference) {
@@ -6328,7 +6348,7 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
       transition-timing-function: cubic-bezier(.32, .72, 0, 1);
     }
     :is(dialog.tm-sheet[open]):where(:not([data-closing])) {
-      transform: translate3d(0, 0, 0);
+      transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
     }
   }
@@ -6979,7 +6999,7 @@ dialog.int-sheet {
   transition-behavior: allow-discrete;
 }
 @media (prefers-reduced-motion: no-preference) {
-  dialog.int-sheet { transform: translateY(10px) scale(.985); }
+  dialog.int-sheet { transform: translate3d(0, 10px, 0) scale(.985); }
 }
 dialog.int-sheet:modal {
   overscroll-behavior: contain;
@@ -7003,8 +7023,8 @@ dialog.int-sheet::backdrop {
   opacity: 1;
   @starting-style { opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
-    transform: translateY(0) scale(1);
-    @starting-style { transform: translateY(10px) scale(.985); }
+    transform: none;
+    @starting-style { transform: translate3d(0, 10px, 0) scale(.985); }
   }
   &::backdrop {
     opacity: 1;
@@ -7453,7 +7473,7 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
     width: 100vw; max-width: 100vw; max-height: 92dvh;
     margin: auto 0 0; border-radius: 18px 18px 0 0; border-bottom: 0; border-left: 0; border-right: 0;
     box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
-    contain: layout style;
+    contain: style;
   }
   :root[data-theme="dark"] dialog.int-sheet { box-shadow: 0 -2px 14px rgba(0, 0, 0, .36); }
   @media (prefers-reduced-motion: no-preference) {
@@ -7463,7 +7483,7 @@ a.int-forge-title:hover { text-decoration: underline; text-underline-offset: 2px
       transition-timing-function: cubic-bezier(.32, .72, 0, 1);
     }
     :is(dialog.int-sheet[open]):where(:not([data-closing])) {
-      transform: translate3d(0, 0, 0);
+      transform: none;
       @starting-style { opacity: 0; transform: translate3d(0, 24px, 0); }
     }
   }

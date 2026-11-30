@@ -213,6 +213,7 @@ type HumanEvent struct {
 	ChatID    string
 	MessageID string
 	ChatType  string
+	OnEntry   func(entryID string) // optional: invoked with the exact created entry ID for non-pick user messages
 }
 
 // ExternalEvent represents an automated event from an external platform (PR/MR,
@@ -1275,6 +1276,9 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 	hasDB := sp.db != nil
 	sp.mu.Unlock()
 
+	if !isSilentPick && entryID != "" && ev.OnEntry != nil {
+		ev.OnEntry(entryID)
+	}
 	if thread == mainThread && entryID != "" {
 		_, _, _ = sp.MarkChatRead(entryID)
 	}

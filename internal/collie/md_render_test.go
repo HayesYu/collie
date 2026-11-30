@@ -329,6 +329,37 @@ const stripTags = (h) => h.replace(/<[^>]+>/g, "");
   );
   assert.ok(longCodeTbl.includes('class="code-link">https://metrics.example.com/pipelines/very/long/run-20261125-0001</code>'), "table clickable URL code preserved");
 
+  // Bare filenames without "/" must NOT auto-link in chat or MD preview, while explicit markdown links and slash paths stay clickable
+  const bareDoc = [
+    "检查 \x60ROUTER.md\x60、\x60cli.go\x60、\x60app.js\x60、\x60SUMMARY.md\x60、\x60peer.go:42\x60、\x60ROUTER.md#L10\x60，以及正文里的 ROUTER.md 和 peer.go:42。",
+    "保留：[说明](ROUTER.md)、[下一篇](./sub/B.md)、[上篇](../A.md)、[绝对](file:///tmp/docs/C.md)、\x60notes/collie-dev.md\x60、\x60./foo.md\x60、\x60../bar.md\x60、\x60web/app.js\x60、\x60~/repo/REPORT.md\x60、\x60/tmp/demo.go\x60。",
+  ].join("\n");
+  for (const [label, html] of [["chat", mdRender(bareDoc)], ["preview", mdRender(bareDoc, { basePath: "/tmp/docs/sub/cur.md" })]]) {
+    for (const bare of ["ROUTER.md", "cli.go", "app.js", "SUMMARY.md", "peer.go:42", "ROUTER.md#L10"]) {
+      assert.ok(html.includes("<code>" + bare + "</code>"), label + " must keep bare code token plain: " + bare + "\n" + html);
+    }
+    assert.ok(html.includes("以及正文里的 ROUTER.md 和 peer.go:42。"), label + " must keep bare prose filenames plain: " + html);
+    assert.ok(html.includes('data-path="/tmp/docs/C.md"') && html.includes('data-path="~/repo/REPORT.md"') && html.includes('data-path="/tmp/demo.go"'), label + " keeps absolute/home/file:// paths clickable: " + html);
+  }
+  const barePreview = mdRender(bareDoc, { basePath: "/tmp/docs/sub/cur.md" });
+  assert.ok(
+    barePreview.includes('data-path="/tmp/docs/sub/ROUTER.md" title="/tmp/docs/sub/ROUTER.md" data-raw-path="ROUTER.md">说明</a>')
+      && barePreview.includes('data-path="/tmp/docs/sub/sub/B.md"')
+      && barePreview.includes('data-path="/tmp/docs/A.md"')
+      && barePreview.includes('data-path="/tmp/docs/sub/notes/collie-dev.md"')
+      && barePreview.includes('data-path="/tmp/docs/sub/foo.md"')
+      && barePreview.includes('data-path="/tmp/docs/bar.md"')
+      && barePreview.includes('data-path="/tmp/docs/sub/web/app.js"'),
+    "preview keeps explicit markdown links and slash-containing paths clickable: " + barePreview
+  );
+  assert.ok(
+    !barePreview.includes('data-path="/tmp/docs/sub/SUMMARY.md"')
+      && !barePreview.includes('data-path="/tmp/docs/sub/cli.go"')
+      && !barePreview.includes('data-path="/tmp/docs/sub/app.js"')
+      && !barePreview.includes('data-path="/tmp/docs/sub/peer.go"'),
+    "preview must not auto-link bare filenames: " + barePreview
+  );
+
   // XSS safety inside math (trust: false disables \href; HTML tags escaped)
   const xss1 = mdRender("$$\\href{javascript:alert(1)}{click}$$");
   assert.ok(!/<a[\s>]/i.test(xss1) && !xss1.includes("href="), "KaTeX trust:false must not emit anchor/href: " + xss1);

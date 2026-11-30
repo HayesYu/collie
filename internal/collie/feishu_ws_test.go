@@ -2765,7 +2765,7 @@ func TestFeishuQuotedLocalImageUsesNativeReplyWithoutDuplication(t *testing.T) {
 
 	// Step 3: Simulate hub restart (clear in-memory msgEntries); DB fallback still links natively.
 	fa.mu.Lock()
-	fa.msgEntries = map[string]string{}
+	fa.msgEntries = map[string]feishuInboundEntry{}
 	fa.msgEntryOrder = nil
 	fa.mu.Unlock()
 
@@ -2778,6 +2778,523 @@ func TestFeishuQuotedLocalImageUsesNativeReplyWithoutDuplication(t *testing.T) {
 	if !strings.Contains(trig2.Text, savedPaths[0]) {
 		t.Fatalf("router trigger after restart missing image path %q:\n%s", savedPaths[0], trig2.Text)
 	}
+}
+
+func TestFeishuForwardImageAndCaptionDeduplication(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("concurrent_burst_waits_for_inflight_parent_image", func(t *testing.T) {
+		t.Parallel()
+		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
+		sp.integrations.humanBurst = 20
+
+		pngBytes := []byte("\x89PNG\r\n\x1a\nforwarded-screenshot-bytes")
+		ff.mu.Lock()
+		ff.messages["om_fwd_img"] = fakeFeishuMessage{
+			MessageID: "om_fwd_img",
+			MsgType:   "image",
+			Content:   `{"image_key":"img_fwd_1"}`,
+		}
+		ff.resources["om_fwd_img/img_fwd_1"] = fakeFeishuResource{
+			Data:     pngBytes,
+			FileName: "forwarded.png",
+			Delay:    120 * time.Millisecond,
+		}
+		ff.mu.Unlock()
+
+		evImg := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_fwd_1"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_fwd_img"),
+					ChatId:      strPtr("oc_fwd_p2p"),
+					ChatType:    strPtr("p2p"),
+					MessageType: strPtr("image"),
+					Content:     strPtr(`{"image_key":"img_fwd_1"}`),
+				},
+			},
+		}
+		evCaption := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_fwd_2"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_fwd_caption"),
+					ParentId:    strPtr("om_fwd_img"),
+					ChatId:      strPtr("oc_fwd_p2p"),
+					ChatType:    strPtr("p2p"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"和 Collie 的用法有关系不"}`),
+				},
+			},
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fa.handleMessageReceive(ctx, evImg, sink); err != nil {
+				errCh <- err
+			}
+		}()
+
+		// Wait deterministically until parent image is actively in-flight (downloading).
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			fa.mu.RLock()
+			_, busy := fa.inFlightMsgs["om_fwd_img"]
+			fa.mu.RUnlock()
+			if busy {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// Deliver the quoted caption concurrently while the image download is still running.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fa.handleMessageReceive(ctx, evCaption, sink); err != nil {
+				errCh <- err
+			}
+		}()
+
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent handleMessageReceive failed: %v", err)
+		}
+
+		// Verify image was downloaded exactly once and parent metadata was never re-fetched.
+		ff.mu.Lock()
+		resGets := 0
+		parentMsgGets := 0
+		for _, c := range ff.calls {
+			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages/om_fwd_img/resources/img_fwd_1" {
+				resGets++
+			}
+			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages/om_fwd_img" {
+				parentMsgGets++
+			}
+		}
+		ff.mu.Unlock()
+		if resGets != 1 {
+			t.Fatalf("expected exactly 1 image resource download, got %d", resGets)
+		}
+		if parentMsgGets != 0 {
+			t.Fatalf("expected 0 redundant parent message GET calls, got %d", parentMsgGets)
+		}
+
+		sp.mu.Lock()
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		triggers := append([]*Trigger(nil), sp.st.Triggers...)
+		sp.mu.Unlock()
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 chat entries, got %d", len(entries))
+		}
+		imgEntry, captionEntry := entries[0], entries[1]
+		savedPaths := extractAttachmentPaths(imgEntry.Text)
+		if len(savedPaths) != 1 {
+			t.Fatalf("first entry should hold the single image attachment, got %q", imgEntry.Text)
+		}
+		if captionEntry.Text != "和 Collie 的用法有关系不" {
+			t.Fatalf("second entry must not duplicate image attachment, got %q", captionEntry.Text)
+		}
+		if captionEntry.Re == nil || captionEntry.Re.Entry != imgEntry.ID {
+			t.Fatalf("second entry must link via Re to %s, got %+v", imgEntry.ID, captionEntry.Re)
+		}
+		if len(triggers) != 2 {
+			t.Fatalf("expected 2 router triggers, got %d", len(triggers))
+		}
+		if !strings.Contains(triggers[1].Text, savedPaths[0]) || !strings.Contains(triggers[1].Text, "和 Collie 的用法有关系不") {
+			t.Fatalf("router trigger must reference existing image path %q and caption:\n%s", savedPaths[0], triggers[1].Text)
+		}
+		if strings.Contains(triggers[1].Text, "附件：\n") {
+			t.Fatalf("router trigger should reference parent attachment pointer instead of duplicating 附件： block:\n%s", triggers[1].Text)
+		}
+
+		// Verify exact OnEntry binding even under concurrent delivery.
+		fa.mu.RLock()
+		gotImgRec := fa.msgEntries["om_fwd_img"]
+		gotCapRec := fa.msgEntries["om_fwd_caption"]
+		fa.mu.RUnlock()
+		if gotImgRec.entryID != imgEntry.ID || len(gotImgRec.attachments) != 1 || gotImgRec.attachments[0] != savedPaths[0] {
+			t.Fatalf("msgEntries[om_fwd_img] mismatch: %+v", gotImgRec)
+		}
+		if gotCapRec.entryID != captionEntry.ID || len(gotCapRec.attachments) != 0 {
+			t.Fatalf("msgEntries[om_fwd_caption] mismatch: %+v", gotCapRec)
+		}
+	})
+
+	t.Run("out_of_order_caption_before_parent_still_deduplicates", func(t *testing.T) {
+		t.Parallel()
+		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
+		sp.integrations.humanBurst = 20
+
+		nowMs := time.Now().UnixMilli()
+		parentTS := strconv.FormatInt(nowMs-25, 10)
+		childTS := strconv.FormatInt(nowMs, 10)
+		pngBytes := []byte("\x89PNG\r\n\x1a\nreordered-screenshot-bytes")
+
+		ff.mu.Lock()
+		ff.messages["om_ooo_img"] = fakeFeishuMessage{
+			Items: []map[string]any{{
+				"message_id":  "om_ooo_img",
+				"chat_id":     "oc_ooo_p2p",
+				"msg_type":    "image",
+				"create_time": parentTS,
+				"sender": map[string]any{
+					"id":          "ou_allowed_owner",
+					"id_type":     "open_id",
+					"sender_type": "user",
+				},
+				"body": map[string]any{"content": `{"image_key":"img_ooo_1"}`},
+			}},
+		}
+		ff.resources["om_ooo_img/img_ooo_1"] = fakeFeishuResource{
+			Data:     pngBytes,
+			FileName: "reordered.png",
+			Delay:    50 * time.Millisecond,
+		}
+		ff.mu.Unlock()
+
+		evCaption := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_ooo_2"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_ooo_caption"),
+					ParentId:    strPtr("om_ooo_img"),
+					CreateTime:  strPtr(childTS),
+					ChatId:      strPtr("oc_ooo_p2p"),
+					ChatType:    strPtr("p2p"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"和 Collie 的用法有关系不"}`),
+				},
+			},
+		}
+		evImg := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_ooo_1"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_ooo_img"),
+					CreateTime:  strPtr(parentTS),
+					ChatId:      strPtr("oc_ooo_p2p"),
+					ChatType:    strPtr("p2p"),
+					MessageType: strPtr("image"),
+					Content:     strPtr(`{"image_key":"img_ooo_1"}`),
+				},
+			},
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		// Deliberately start child BEFORE parent enters handleMessageReceive.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fa.handleMessageReceive(ctx, evCaption, sink); err != nil {
+				errCh <- err
+			}
+		}()
+
+		// Wait until child registers its parent waiter (proving true out-of-order execution).
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			fa.mu.RLock()
+			waiting := len(fa.parentWaiters["om_ooo_img"]) > 0
+			fa.mu.RUnlock()
+			if waiting {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fa.handleMessageReceive(ctx, evImg, sink); err != nil {
+				errCh <- err
+			}
+		}()
+
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("out-of-order handleMessageReceive failed: %v", err)
+		}
+
+		ff.mu.Lock()
+		resGets := 0
+		for _, c := range ff.calls {
+			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages/om_ooo_img/resources/img_ooo_1" {
+				resGets++
+			}
+		}
+		ff.mu.Unlock()
+		if resGets != 1 {
+			t.Fatalf("expected exactly 1 image resource download under out-of-order arrival, got %d", resGets)
+		}
+
+		sp.mu.Lock()
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		triggers := append([]*Trigger(nil), sp.st.Triggers...)
+		sp.mu.Unlock()
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 entries, got %d", len(entries))
+		}
+		if len(extractAttachmentPaths(entries[0].Text)) != 1 {
+			t.Fatalf("expected image entry first, got %q", entries[0].Text)
+		}
+		if entries[1].Text != "和 Collie 的用法有关系不" || entries[1].Re == nil || entries[1].Re.Entry != entries[0].ID {
+			t.Fatalf("expected clean caption entry second linked to %s, got text=%q re=%+v", entries[0].ID, entries[1].Text, entries[1].Re)
+		}
+		savedPath := extractAttachmentPaths(entries[0].Text)[0]
+		if !strings.Contains(triggers[1].Text, savedPath) {
+			t.Fatalf("router trigger missing reused parent image path %q:\n%s", savedPath, triggers[1].Text)
+		}
+	})
+
+	t.Run("local_text_and_file_quotes_use_native_re_and_respect_cache_cap", func(t *testing.T) {
+		t.Parallel()
+		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
+		sp.integrations.humanBurst = 20
+
+		pdfBytes := []byte("%PDF-1.4 sample-spec")
+		ff.mu.Lock()
+		ff.resources["om_local_file/file_spec_1"] = fakeFeishuResource{Data: pdfBytes, FileName: "spec.pdf"}
+		ff.mu.Unlock()
+
+		send := func(evID, msgID, parentID, msgType, content string) {
+			t.Helper()
+			ev := &larkim.P2MessageReceiveV1{
+				EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: evID}},
+				Event: &larkim.P2MessageReceiveV1Data{
+					Sender: &larkim.EventSender{
+						SenderType: strPtr("user"),
+						SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+					},
+					Message: &larkim.EventMessage{
+						MessageId:   strPtr(msgID),
+						ParentId:    strPtr(parentID),
+						ChatId:      strPtr("oc_local_misc"),
+						ChatType:    strPtr("p2p"),
+						MessageType: strPtr(msgType),
+						Content:     strPtr(content),
+					},
+				},
+			}
+			if err := fa.handleMessageReceive(ctx, ev, sink); err != nil {
+				t.Fatalf("handleMessageReceive(%s): %v", evID, err)
+			}
+		}
+
+		// 1) Local text-only parent quoted -> native Re, zero Feishu GET.
+		send("evt_lt_1", "om_local_txt", "", "text", `{"text":"昨晚发布后 QPS 掉了一半"}`)
+		txtEntry := sp.st.Entries[len(sp.st.Entries)-1]
+
+		ff.mu.Lock()
+		callsBeforeTxtQuote := len(ff.calls)
+		ff.mu.Unlock()
+
+		send("evt_lt_2", "om_local_txt_reply", "om_local_txt", "text", `{"text":"顺便查下日志"}`)
+		txtReply := sp.st.Entries[len(sp.st.Entries)-1]
+		if txtReply.Text != "顺便查下日志" {
+			t.Fatalf("quoted local text bubble should be clean, got %q", txtReply.Text)
+		}
+		if txtReply.Re == nil || txtReply.Re.Entry != txtEntry.ID || !strings.Contains(txtReply.Re.Text, "QPS 掉了一半") {
+			t.Fatalf("quoted local text expected native Re -> %s, got %+v", txtEntry.ID, txtReply.Re)
+		}
+		ff.mu.Lock()
+		for _, c := range ff.calls[callsBeforeTxtQuote:] {
+			if c.Method == http.MethodGet {
+				ff.mu.Unlock()
+				t.Fatalf("unexpected Feishu GET when quoting local text entry: %s %s", c.Method, c.Path)
+			}
+		}
+		ff.mu.Unlock()
+
+		// 2) Local file parent quoted -> native Re, zero re-download, router gets reused file path.
+		send("evt_lf_1", "om_local_file", "", "file", `{"file_key":"file_spec_1","file_name":"spec.pdf"}`)
+		fileEntry := sp.st.Entries[len(sp.st.Entries)-1]
+		filePaths := extractAttachmentPaths(fileEntry.Text)
+		if len(filePaths) != 1 {
+			t.Fatalf("expected 1 saved file path, got %q", fileEntry.Text)
+		}
+
+		ff.mu.Lock()
+		callsBeforeFileQuote := len(ff.calls)
+		ff.mu.Unlock()
+
+		send("evt_lf_2", "om_local_file_reply", "om_local_file", "text", `{"text":"总结第 3 节"}`)
+		fileReply := sp.st.Entries[len(sp.st.Entries)-1]
+		if fileReply.Text != "总结第 3 节" || fileReply.Re == nil || fileReply.Re.Entry != fileEntry.ID {
+			t.Fatalf("quoted local file expected clean native Re -> %s, got text=%q re=%+v", fileEntry.ID, fileReply.Text, fileReply.Re)
+		}
+		fileTrig := sp.st.Triggers[len(sp.st.Triggers)-1]
+		if !strings.Contains(fileTrig.Text, filePaths[0]) || !strings.Contains(fileTrig.Text, "总结第 3 节") {
+			t.Fatalf("router trigger missing reused file path %q:\n%s", filePaths[0], fileTrig.Text)
+		}
+		ff.mu.Lock()
+		for _, c := range ff.calls[callsBeforeFileQuote:] {
+			if c.Method == http.MethodGet {
+				ff.mu.Unlock()
+				t.Fatalf("unexpected Feishu GET when quoting local file entry: %s %s", c.Method, c.Path)
+			}
+		}
+		ff.mu.Unlock()
+
+		// 3) Bounded in-memory cache stays capped at feishuMaxTrackedOrigins (200).
+		for i := 0; i < feishuMaxTrackedOrigins+10; i++ {
+			fa.recordInboundEntry("om_cap_"+strconv.Itoa(i), "oc_cap", "e_cap_"+strconv.Itoa(i), nil, "msg")
+		}
+		fa.mu.RLock()
+		nMap := len(fa.msgEntries)
+		nOrd := len(fa.msgEntryOrder)
+		_, stillHasOldest := fa.msgEntries["om_local_txt"]
+		fa.mu.RUnlock()
+		if nMap != feishuMaxTrackedOrigins || nOrd != feishuMaxTrackedOrigins {
+			t.Fatalf("msgEntries cap violated: map=%d order=%d want=%d", nMap, nOrd, feishuMaxTrackedOrigins)
+		}
+		if stillHasOldest {
+			t.Fatal("expected oldest entry om_local_txt to be evicted from in-memory map")
+		}
+	})
+
+	t.Run("historical_unrecorded_image_and_feedback_group_quote_preserved", func(t *testing.T) {
+		t.Parallel()
+		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
+		sp.integrations.humanBurst = 20
+
+		cfgJSON, _ := json.Marshal(FeishuConfig{
+			Region:           "cn",
+			AppID:            "cli_test_app",
+			AllowOpenIDs:     []string{"ou_allowed_owner"},
+			FeedbackChatIDs:  []string{"oc_fb_keep"},
+			GroupMentionOnly: true,
+			InstantChatSync:  true,
+		})
+		fa.mu.Lock()
+		fa.activeCfg = parseFeishuConfig(cfgJSON)
+		fa.mu.Unlock()
+
+		oldTS := strconv.FormatInt(time.Now().Add(-2*time.Hour).UnixMilli(), 10)
+		histPNG := []byte("\x89PNG\r\n\x1a\nhistorical-unrecorded-image")
+		extPNG := []byte("\x89PNG\r\n\x1a\nfeedback-colleague-image")
+		ff.mu.Lock()
+		ff.messages["om_hist_img"] = fakeFeishuMessage{
+			Items: []map[string]any{{
+				"message_id":  "om_hist_img",
+				"chat_id":     "oc_hist_p2p",
+				"msg_type":    "image",
+				"create_time": oldTS,
+				"sender":      map[string]any{"id": "ou_allowed_owner", "id_type": "open_id", "sender_type": "user"},
+				"body":        map[string]any{"content": `{"image_key":"img_hist_1"}`},
+			}},
+		}
+		ff.messages["om_fb_ext_img"] = fakeFeishuMessage{
+			MessageID: "om_fb_ext_img",
+			MsgType:   "image",
+			Content:   `{"image_key":"img_fb_ext_1"}`,
+		}
+		ff.resources["om_hist_img/img_hist_1"] = fakeFeishuResource{Data: histPNG, FileName: "old.png"}
+		ff.resources["om_fb_ext_img/img_fb_ext_1"] = fakeFeishuResource{Data: extPNG, FileName: "bug.png"}
+		ff.mu.Unlock()
+
+		// 1) Owner quotes an unrecorded historical image -> downloads & attaches immediately (no reorder wait).
+		start := time.Now()
+		evHist := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_hist_1"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_hist_child"),
+					ParentId:    strPtr("om_hist_img"),
+					CreateTime:  strPtr(strconv.FormatInt(time.Now().UnixMilli(), 10)),
+					ChatId:      strPtr("oc_hist_p2p"),
+					ChatType:    strPtr("p2p"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"再帮我看看之前那张旧图"}`),
+				},
+			},
+		}
+		if err := fa.handleMessageReceive(ctx, evHist, sink); err != nil {
+			t.Fatalf("historical quote failed: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+			t.Fatalf("historical quote waited unexpectedly long (%v)", elapsed)
+		}
+		histEntry := sp.st.Entries[len(sp.st.Entries)-1]
+		if histEntry.Re != nil {
+			t.Fatalf("unrecorded historical image should not set local Re, got %+v", histEntry.Re)
+		}
+		histPaths := extractAttachmentPaths(histEntry.Text)
+		if len(histPaths) != 1 {
+			t.Fatalf("expected fallback downloaded historical image path, got %q", histEntry.Text)
+		}
+		if got, err := os.ReadFile(histPaths[0]); err != nil || !bytes.Equal(got, histPNG) {
+			t.Fatalf("historical image bytes mismatch: err=%v", err)
+		}
+
+		// 2) Feedback group colleague quotes external image -> unaffected, read-only trigger carries image.
+		entriesBefore := len(sp.st.Entries)
+		evFB := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_fb_ext_1"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_colleague_named")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_fb_child"),
+					ParentId:    strPtr("om_fb_ext_img"),
+					ChatId:      strPtr("oc_fb_keep"),
+					ChatType:    strPtr("group"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"@_user_1 这里按钮错位了"}`),
+					Mentions: []*larkim.MentionEvent{{
+						Key:           strPtr("@_user_1"),
+						Id:            &larkim.UserId{OpenId: strPtr("ou_bot_collie")},
+						MentionedType: strPtr("bot"),
+						Name:          strPtr("Collie Test Bot"),
+					}},
+				},
+			},
+		}
+		if err := fa.handleMessageReceive(ctx, evFB, sink); err != nil {
+			t.Fatalf("feedback quote failed: %v", err)
+		}
+		if len(sp.st.Entries) != entriesBefore {
+			t.Fatal("feedback group quote must not add owner chat entry")
+		}
+		fbTrig := sp.st.Triggers[len(sp.st.Triggers)-1]
+		fbPaths := extractAttachmentPaths(fbTrig.Text)
+		if len(fbPaths) != 1 || !strings.Contains(fbTrig.Text, feishuGroupFeedbackTag) || !strings.Contains(fbTrig.Text, "这里按钮错位了") {
+			t.Fatalf("feedback group trigger missing expected quoted image/context:\n%s", fbTrig.Text)
+		}
+		if got, err := os.ReadFile(fbPaths[0]); err != nil || !bytes.Equal(got, extPNG) {
+			t.Fatalf("feedback image bytes mismatch: err=%v", err)
+		}
+	})
 }
 
 func TestFeishuNeverFallbackToGroupChat(t *testing.T) {

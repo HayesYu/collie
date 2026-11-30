@@ -406,10 +406,120 @@
   // Every <select> keeps its value (forms read it as before) but shows a quiet
   // button and a menu that matches the app; on a phone the menu is a sheet.
   // Options may carry data-glyph (agent icon), data-dot (status) and data-sub.
+  const hasNativePopover = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
+  function initManualPopover(el) {
+    if (hasNativePopover && el && typeof el.setAttribute === "function") {
+      el.setAttribute("popover", "manual");
+    }
+  }
+  function isPopoverShown(el) {
+    if (!el) return false;
+    try { return !!el.matches?.(":popover-open"); } catch { return false; }
+  }
+  function showManualPopover(el) {
+    if (!el) return;
+    el.hidden = false;
+    if (hasNativePopover && typeof el.showPopover === "function") {
+      try {
+        if (!isPopoverShown(el)) el.showPopover();
+      } catch {}
+    }
+  }
+  function hideManualPopover(el) {
+    if (!el) return;
+    if (hasNativePopover && typeof el.hidePopover === "function") {
+      try {
+        if (isPopoverShown(el)) el.hidePopover();
+      } catch {}
+    }
+    el.hidden = true;
+  }
+  // Mount overlays inside any open modal <dialog> (so they stay non-inert) while
+  // promoting them into the browser Top Layer via popover="manual" so ancestor
+  // transforms, containment, or overflow:hidden never offset or clip them.
+  function syncOverlayLayer(pop, back, { showPop, showBack, host }) {
+    const targetHost = host || document.body;
+    if (showPop) {
+      if (pop.parentNode !== targetHost) {
+        hideManualPopover(pop);
+        hideManualPopover(back);
+        targetHost.append(back, pop);
+      }
+      if (showBack) {
+        if (hasNativePopover && isPopoverShown(pop) && !isPopoverShown(back)) {
+          hideManualPopover(pop);
+        }
+        showManualPopover(back);
+      } else {
+        hideManualPopover(back);
+      }
+      showManualPopover(pop);
+    } else {
+      hideManualPopover(pop);
+      hideManualPopover(back);
+      if (document.body && pop.parentNode && pop.parentNode !== document.body) {
+        try { document.body.append(back, pop); } catch {}
+      }
+    }
+  }
+  let overlayAnimRAF = 0;
+  function cancelOverlayAnimTrack() {
+    if (overlayAnimRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(overlayAnimRAF);
+    }
+    overlayAnimRAF = 0;
+  }
+  function trackOverlayDuringDialogAnim(dialog, repositionFn) {
+    cancelOverlayAnimTrack();
+    if (!dialog || typeof requestAnimationFrame !== "function") return;
+    const isAnimating = () => {
+      try {
+        if (typeof dialog.getAnimations === "function" && dialog.getAnimations().some((a) => a.playState === "running")) {
+          return true;
+        }
+        const tf = typeof getComputedStyle === "function" ? getComputedStyle(dialog).transform : "none";
+        return !!tf && tf !== "none";
+      } catch {
+        return false;
+      }
+    };
+    if (!isAnimating()) return;
+    const deadline = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 400;
+    const tick = () => {
+      overlayAnimRAF = 0;
+      repositionFn();
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now < deadline && isAnimating()) {
+        overlayAnimRAF = requestAnimationFrame(tick);
+      } else {
+        overlayAnimRAF = requestAnimationFrame(() => {
+          overlayAnimRAF = 0;
+          repositionFn();
+        });
+      }
+    };
+    overlayAnimRAF = requestAnimationFrame(tick);
+  }
+  function anchorVisibleInViewport(el, rect) {
+    if (!rect || !rect.width || !rect.height) return false;
+    const vv = window.visualViewport;
+    const vh = vv ? vv.height : innerHeight;
+    const vtop = vv ? vv.offsetTop : 0;
+    if (rect.bottom <= vtop + 2 || rect.top >= vtop + vh - 2) return false;
+    const scroller = el?.closest?.(".sheet-body, .tm-sheet-body, .int-sheet-body, .mem-io-body");
+    if (scroller) {
+      const sr = scroller.getBoundingClientRect();
+      if (sr.height > 0 && (rect.bottom <= sr.top + 2 || rect.top >= sr.bottom - 2)) return false;
+    }
+    return true;
+  }
+
   const pickPop = document.createElement("div");
   pickPop.className = "pick-pop"; pickPop.hidden = true; pickPop.setAttribute("role", "listbox");
+  initManualPopover(pickPop);
   const pickBack = document.createElement("div");
   pickBack.className = "pick-back"; pickBack.hidden = true;
+  initManualPopover(pickBack);
   document.body.append(pickBack, pickPop);
   let pickOpen = null;
   const optIcon = (o) => o.dataset.glyph ? `<span class="pi">${GLYPHS[o.dataset.glyph] || ""}</span>`
@@ -443,14 +553,63 @@
     });
     syncPick(sel);
   }
+  function clearPickDesktopStyles() {
+    pickPop.style.left = "";
+    pickPop.style.right = "";
+    pickPop.style.top = "";
+    pickPop.style.bottom = "";
+    pickPop.style.minWidth = "";
+    pickPop.style.maxWidth = "";
+    pickPop.style.maxHeight = "";
+  }
+  function positionPick() {
+    if (!pickOpen || pickPop.hidden) return;
+    const sel = pickOpen;
+    const sheetMode = narrow();
+    pickPop.classList.toggle("sheet", sheetMode);
+    const host = sel.closest("dialog[open]") || document.body;
+    syncOverlayLayer(pickPop, pickBack, { showPop: true, showBack: sheetMode, host });
+    if (sheetMode) {
+      clearPickDesktopStyles();
+      return;
+    }
+    const r = sel._pick.getBoundingClientRect();
+    if (!anchorVisibleInViewport(sel._pick, r)) {
+      closePick(false);
+      return;
+    }
+    const vv = window.visualViewport;
+    const vw = document.documentElement?.clientWidth || innerWidth;
+    const vh = vv ? vv.height : innerHeight;
+    const vtop = vv ? vv.offsetTop : 0;
+    const rich = [...sel.options].some((o) => o.dataset.sub);
+    const maxW = Math.min(360, vw - 16);
+    pickPop.style.minWidth = Math.min(Math.max(Math.round(r.width), rich ? 200 : 124), maxW) + "px";
+    pickPop.style.maxWidth = maxW + "px";
+    pickPop.style.right = "auto";
+    pickPop.style.bottom = "auto";
+    const below = Math.max(0, vh - (r.bottom - vtop) - 10);
+    const above = Math.max(0, (r.top - vtop) - 10);
+    const rawH = Math.min(pickPop.scrollHeight + 10, 380);
+    const openBelow = below >= Math.min(rawH, 220) + 6 || below >= above;
+    const avail = Math.min(380, Math.max(96, (openBelow ? below : above) - 6));
+    pickPop.style.maxHeight = Math.round(avail) + "px";
+    const w = pickPop.offsetWidth, h = Math.min(pickPop.offsetHeight, avail);
+    const left = Math.min(Math.max(8, r.left), vw - w - 8);
+    pickPop.style.left = Math.round(left) + "px";
+    if (openBelow) {
+      pickPop.style.top = Math.round(r.bottom + 6) + "px";
+      pickPop.style.bottom = "auto";
+    } else {
+      pickPop.style.top = Math.max(8, Math.round(r.top - h - 6)) + "px";
+      pickPop.style.bottom = "auto";
+    }
+  }
   function openPick(sel) {
     closePick();
     closeDirPick(false);
     pickOpen = sel;
-    // A modal <dialog> sits in the top layer, above any z-index: the menu has
-    // to live inside it to show.
     const host = sel.closest("dialog[open]") || document.body;
-    if (pickPop.parentNode !== host) host.append(pickBack, pickPop);
     const row = (o) => `<button type="button" class="po${o.selected ? " on" : ""}" role="option" aria-selected="${o.selected}" data-v="${esc(o.value)}" ${o.disabled ? "disabled" : ""}>
       ${optIcon(o)}<span class="pl"><span>${esc(o.textContent)}</span>${o.dataset.sub ? `<small>${esc(o.dataset.sub)}</small>` : ""}</span>
       <svg class="ck" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>`;
@@ -459,49 +618,22 @@
       html += c.tagName === "OPTGROUP" ? `<div class="ph">${esc(c.label)}</div>` + [...c.children].map(row).join("") : row(c);
     }
     pickPop.innerHTML = html;
-    const sheet = narrow();
-    pickPop.classList.toggle("sheet", sheet);
-    pickBack.hidden = !sheet;
+    clearPickDesktopStyles();
     pickPop.hidden = false;
     sel._pick.setAttribute("aria-expanded", "true");
-    if (sheet) {
-      pickPop.style.cssText = "";
-    } else {
-      pickPop.style.cssText = "";
-      const r = sel._pick.getBoundingClientRect();
-      const vv = window.visualViewport;
-      const vh = vv ? vv.height : innerHeight;
-      const vtop = vv ? vv.offsetTop : 0;
-      const rich = [...sel.options].some((o) => o.dataset.sub);
-      const maxW = Math.min(360, innerWidth - 16);
-      pickPop.style.minWidth = Math.min(Math.max(r.width, rich ? 200 : 124), maxW) + "px";
-      pickPop.style.maxWidth = maxW + "px";
-      const below = Math.max(0, vh - (r.bottom - vtop) - 10);
-      const above = Math.max(0, (r.top - vtop) - 10);
-      const rawH = Math.min(pickPop.scrollHeight + 10, 380);
-      const openBelow = below >= Math.min(rawH, 220) + 6 || below >= above;
-      const avail = Math.max(120, Math.min(380, (openBelow ? below : above) - 6));
-      pickPop.style.maxHeight = avail + "px";
-      const w = pickPop.offsetWidth, h = Math.min(pickPop.offsetHeight, avail);
-      const left = Math.min(Math.max(8, r.left), innerWidth - w - 8);
-      pickPop.style.left = left + "px";
-      if (openBelow) {
-        pickPop.style.top = Math.round(r.bottom + 6) + "px";
-        pickPop.style.bottom = "auto";
-      } else {
-        pickPop.style.top = Math.max(8, Math.round(r.top - h - 6)) + "px";
-        pickPop.style.bottom = "auto";
-      }
-    }
-    ($(".po.on", pickPop) || $(".po", pickPop))?.focus({ preventScroll: true });
-    $(".po.on", pickPop)?.scrollIntoView({ block: "nearest" });
+    positionPick();
+    if (host.tagName === "DIALOG") trackOverlayDuringDialogAnim(host, positionPick);
+    const selected = $(".po.on", pickPop);
+    (selected || $(".po", pickPop))?.focus({ preventScroll: true });
+    // Reveal the selected row without scrolling (and dismissing) the dialog.
+    pickPop.scrollTop = selected ? Math.max(0, selected.offsetTop + selected.offsetHeight - pickPop.clientHeight) : 0;
   }
   function closePick(refocus) {
     if (!pickOpen) return;
+    cancelOverlayAnimTrack();
     const sel = pickOpen;
     pickOpen = null;
-    pickPop.hidden = true;
-    pickBack.hidden = true;
+    syncOverlayLayer(pickPop, pickBack, { showPop: false, showBack: false });
     sel._pick.setAttribute("aria-expanded", "false");
     if (refocus) sel._pick.focus({ preventScroll: true });
   }
@@ -519,7 +651,7 @@
   pickPop.addEventListener("keydown", (e) => {
     const items = $$(".po:not([disabled])", pickPop);
     if (!items.length) {
-      if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); closePick(true); }
+      if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); closePick(true); }
       return;
     }
     const i = items.indexOf(document.activeElement);
@@ -532,14 +664,20 @@
     } else if (e.key === "End") {
       e.preventDefault();
       items[items.length - 1]?.focus();
-    } else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); closePick(true); }
+    } else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); closePick(true); }
   });
-  pickBack.addEventListener("click", () => closePick());
+  pickBack.addEventListener("click", (e) => { e.stopPropagation(); closePick(); });
   document.addEventListener("mousedown", (e) => {
     if (pickOpen && !pickPop.contains(e.target) && !pickOpen._pick.contains(e.target)) closePick();
   });
-  addEventListener("resize", () => closePick());
-  document.addEventListener("scroll", (e) => { if (pickOpen && !pickPop.contains(e.target)) closePick(); }, { capture: true, passive: true });
+  addEventListener("resize", () => positionPick());
+  window.visualViewport?.addEventListener("resize", () => positionPick());
+  window.visualViewport?.addEventListener("scroll", () => positionPick());
+  document.addEventListener("scroll", (e) => {
+    if (!pickOpen || pickPop.hidden || pickPop.classList.contains("sheet")) return;
+    if (pickPop.contains(e.target)) return;
+    positionPick();
+  }, { capture: true, passive: true });
   document.addEventListener("change", (e) => { if (e.target.tagName === "SELECT") syncPick(e.target); });
   const NO_SELECT_IDS = new Set(["super-thread", "td-list", "live-list", "recent-list", "attention", "shells", "crew", "rail-live", "collie-threads-list", "np-tasks-list", "np-files-list", "np-timers-list", "screen", "log"]);
   let _screenSkipHost = null;
@@ -569,8 +707,10 @@
   const DIR_CHEV_SVG = '<svg class="dp-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6.5L15 12l-5.5 5.5"/></svg>';
   const dirBack = document.createElement("div");
   dirBack.className = "dir-back"; dirBack.hidden = true;
+  initManualPopover(dirBack);
   const dirPop = document.createElement("div");
   dirPop.className = "dir-pop"; dirPop.id = "dir-pop"; dirPop.hidden = true;
+  initManualPopover(dirPop);
   dirPop.setAttribute("role", "dialog");
   dirPop.setAttribute("aria-label", tx("dir.title", "选择目录"));
   dirPop.innerHTML = `
@@ -657,39 +797,52 @@
   let dirCtx = null; // { input, btn, wrap, opts, machine, showHidden, reqSeq, data, hiIndex, debounce, loadTimer }
   const dpSheetInput = $("#dp-sheet-input", dirPop);
 
+  function clearDirDesktopStyles() {
+    dirPop.style.width = "";
+    dirPop.style.left = "";
+    dirPop.style.right = "";
+    dirPop.style.top = "";
+    dirPop.style.bottom = "";
+    dirPop.style.maxHeight = "";
+  }
+
   function positionDirPop() {
     if (!dirCtx || dirPop.hidden) return;
     const sheetMode = narrow();
     dirPop.classList.toggle("sheet", sheetMode);
-    dirBack.hidden = !sheetMode;
+    const host = dirCtx.input.closest("dialog[open]") || document.body;
+    syncOverlayLayer(dirPop, dirBack, { showPop: true, showBack: sheetMode, host });
     if (sheetMode) {
-      dirPop.style.cssText = "";
+      clearDirDesktopStyles();
       return;
     }
     const anchor = dirCtx.wrap.getBoundingClientRect();
-    if (!anchor.width || anchor.bottom < 0 || anchor.top > innerHeight) {
+    if (!anchorVisibleInViewport(dirCtx.wrap, anchor)) {
       closeDirPick(false);
       return;
     }
     const vv = window.visualViewport;
+    const vw = document.documentElement?.clientWidth || innerWidth;
     const vh = vv ? vv.height : innerHeight;
     const vtop = vv ? vv.offsetTop : 0;
+    const layoutH = document.documentElement?.clientHeight || innerHeight;
     const margin = 10;
-    const w = Math.min(Math.max(anchor.width, 360), Math.min(480, innerWidth - 16));
-    const left = Math.min(Math.max(8, anchor.left), innerWidth - w - 8);
-    const below = vh - (anchor.bottom - vtop) - margin;
-    const above = (anchor.top - vtop) - margin;
+    const w = Math.min(Math.max(Math.round(anchor.width), 360), Math.min(480, vw - 16));
+    const left = Math.min(Math.max(8, anchor.left), vw - w - 8);
+    const below = Math.max(0, vh - (anchor.bottom - vtop) - margin);
+    const above = Math.max(0, (anchor.top - vtop) - margin);
     const openBelow = below >= 260 || below >= above;
-    const avail = Math.max(180, Math.min(440, (openBelow ? below : above) - 6));
+    const avail = Math.min(440, Math.max(120, (openBelow ? below : above) - 6));
     dirPop.style.width = w + "px";
-    dirPop.style.left = left + "px";
-    dirPop.style.maxHeight = avail + "px";
+    dirPop.style.left = Math.round(left) + "px";
+    dirPop.style.right = "auto";
+    dirPop.style.maxHeight = Math.round(avail) + "px";
     if (openBelow) {
       dirPop.style.top = Math.round(anchor.bottom + 6) + "px";
       dirPop.style.bottom = "auto";
     } else {
       dirPop.style.top = "auto";
-      dirPop.style.bottom = Math.round(innerHeight - anchor.top + 6) + "px";
+      dirPop.style.bottom = Math.round(layoutH - anchor.top + 6) + "px";
     }
   }
 
@@ -844,7 +997,6 @@
     closePick();
     if (dirCtx && dirCtx.input !== input) closeDirPick(false);
     const host = input.closest("dialog[open]") || document.body;
-    if (dirPop.parentNode !== host) host.append(dirBack, dirPop);
     const machine = ctrl.opts.getMachine?.() || "";
     const changedMachine = !dirCtx || dirCtx.machine !== machine;
     if (!dirCtx) {
@@ -860,6 +1012,7 @@
     ctrl.btn.setAttribute("aria-expanded", "true");
     dpSheetInput.value = input.value;
     renderDirPop();
+    if (host.tagName === "DIALOG") trackOverlayDuringDialogAnim(host, positionDirPop);
     loadDirPop(input.value);
     if (narrow()) {
       if (focusSheet) setTimeout(() => { dpSheetInput.focus(); dpSheetInput.setSelectionRange?.(dpSheetInput.value.length, dpSheetInput.value.length); }, 20);
@@ -869,19 +1022,27 @@
 
   function closeDirPick(refocus = false) {
     if (!dirCtx) return;
+    cancelOverlayAnimTrack();
     const ctx = dirCtx;
+    const focusTarget = document.activeElement === ctx.btn ? ctx.btn : ctx.input;
     clearTimeout(ctx.debounce);
     clearTimeout(ctx.loadTimer);
     ctx.btn.setAttribute("aria-expanded", "false");
     dirCtx = null;
-    dirPop.hidden = true;
-    dirBack.hidden = true;
-    if (refocus) ctx.input.focus({ preventScroll: true });
+    syncOverlayLayer(dirPop, dirBack, { showPop: false, showBack: false });
+    if (refocus) focusTarget.focus({ preventScroll: true });
   }
 
   dirPop.addEventListener("mousedown", (e) => {
     // Keep desktop input focus stable while clicking navigation buttons inside the dropdown.
     if (!dirPop.classList.contains("sheet") && !e.target.closest("input")) e.preventDefault();
+  });
+  dirPop.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeDirPick(!narrow());
+    }
   });
   dirPop.addEventListener("click", (e) => {
     if (!dirCtx) return;
@@ -908,7 +1069,7 @@
       loadDirPop(next, { syncInput: true });
     }
   });
-  dirBack.addEventListener("click", () => closeDirPick(false));
+  dirBack.addEventListener("click", (e) => { e.stopPropagation(); closeDirPick(false); });
   dpSheetInput.addEventListener("input", () => {
     if (!dirCtx) return;
     dirCtx.input.value = dpSheetInput.value;
@@ -917,13 +1078,27 @@
     dirCtx.debounce = setTimeout(() => loadDirPop(dpSheetInput.value), 180);
   });
   dpSheetInput.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { e.preventDefault(); closeDirPick(false); return; }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeDirPick(false); return; }
     if (e.key === "Enter") {
       e.preventDefault();
       if (e.isComposing || e.keyCode === 229) return;
       commitDirChoice(dpSheetInput.value);
     }
   });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+    if (dirCtx) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeDirPick(!narrow());
+      return;
+    }
+    if (pickOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      closePick(true);
+    }
+  }, true);
   document.addEventListener("mousedown", (e) => {
     if (dirCtx && !dirPop.contains(e.target) && !dirCtx.wrap.contains(e.target)) closeDirPick(false);
   });
@@ -975,6 +1150,12 @@
       e.stopPropagation();
       if (dirCtx?.input === input) closeDirPick(!narrow());
       else openDirPick(input, { focusSheet: false });
+    });
+    btn.addEventListener("keydown", (e) => {
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && dirCtx?.input !== input) {
+        e.preventDefault();
+        openDirPick(input, { focusSheet: false });
+      }
     });
     input.addEventListener("focus", () => {
       if (!narrow()) openDirPick(input, { focusSheet: false });
@@ -10630,6 +10811,8 @@
     intPairTimer = null;
     stopOnboardTimers();
     stopPeerModalResources();
+    if (pickOpen && intModal.contains(pickOpen)) closePick();
+    if (dirCtx && intModal.contains(dirCtx.input)) closeDirPick(false);
     if (!supportsTopLayerExit()) {
       intModal.setAttribute("data-closing", "");
       const anims = intModal.getAnimations({ subtree: true });
@@ -10652,10 +10835,20 @@
         const r = intModal.getBoundingClientRect();
         return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
       };
-      intModal.addEventListener("pointerdown", (ev) => { pressedOutside = !anyPeerPopOpen() && ev.target === intModal && outside(ev); });
-      intModal.addEventListener("pointerup", (ev) => { if (pressedOutside && !anyPeerPopOpen() && outside(ev)) closeIntModal("cancel"); pressedOutside = false; });
+      intModal.addEventListener("pointerdown", (ev) => { pressedOutside = !anyPeerPopOpen() && !pickOpen && !dirCtx && ev.target === intModal && outside(ev); });
+      intModal.addEventListener("pointerup", (ev) => { if (pressedOutside && !anyPeerPopOpen() && !pickOpen && !dirCtx && outside(ev)) closeIntModal("cancel"); pressedOutside = false; });
     }
     intModal.addEventListener("cancel", (ev) => {
+      if (dirCtx && intModal.contains(dirCtx.input)) {
+        ev.preventDefault();
+        closeDirPick(!narrow());
+        return;
+      }
+      if (pickOpen && intModal.contains(pickOpen)) {
+        ev.preventDefault();
+        closePick(true);
+        return;
+      }
       if (anyPeerPopOpen()) {
         ev.preventDefault();
         hidePeerPopovers();
@@ -10671,6 +10864,8 @@
       intPairTimer = null;
       stopOnboardTimers();
       stopPeerModalResources();
+      if (pickOpen && intModal.contains(pickOpen)) closePick();
+      if (dirCtx && intModal.contains(dirCtx.input)) closeDirPick(false);
       const tabsEl = $("#int-modal-tabs");
       if (tabsEl) { tabsEl.hidden = true; tabsEl.innerHTML = ""; }
       intModal.returnValue = "";
@@ -15289,10 +15484,15 @@
         const r = timerModal.getBoundingClientRect();
         return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
       };
-      timerModal.addEventListener("pointerdown", (ev) => { pressedOutside = ev.target === timerModal && outside(ev); });
-      timerModal.addEventListener("pointerup", (ev) => { if (pressedOutside && outside(ev)) closeTimerModal("cancel"); pressedOutside = false; });
+      timerModal.addEventListener("pointerdown", (ev) => { pressedOutside = !pickOpen && !dirCtx && ev.target === timerModal && outside(ev); });
+      timerModal.addEventListener("pointerup", (ev) => { if (pressedOutside && !pickOpen && !dirCtx && outside(ev)) closeTimerModal("cancel"); pressedOutside = false; });
     }
     timerModal.addEventListener("cancel", (ev) => {
+      if (dirCtx && timerModal.contains(dirCtx.input)) {
+        ev.preventDefault();
+        closeDirPick(!narrow());
+        return;
+      }
       if (pickOpen && timerModal.contains(pickOpen)) {
         ev.preventDefault();
         closePick(true);
@@ -15305,6 +15505,7 @@
     });
     timerModal.addEventListener("close", () => {
       if (pickOpen && timerModal.contains(pickOpen)) closePick();
+      if (dirCtx && timerModal.contains(dirCtx.input)) closeDirPick(false);
       timerModal.returnValue = "";
       timerModal.removeAttribute("data-closing");
     });
@@ -29192,7 +29393,6 @@
   const FILE_LINE_RE = /(?<![A-Za-z0-9_/.~:\\-])((?:~\/|\/|\.\/)?(?:[\w.\-+@%~]+\/)+[\w.\-+@%~]+\.[A-Za-z][A-Za-z0-9]{0,9}(?:#L\d+(?:-L?\d+)?|:\d+(?:[-:]\d+)?))(?![A-Za-z0-9_\/])/g;
   const REL_FILE_RE = /(^|[\s(（：，、；>;])((?:\.\.?\/)(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*[\w.\-+@%~\u4e00-\u9fff]+\.[A-Za-z][A-Za-z0-9]{0,9}(?:#L\d+(?:-L?\d+)?|#[\w.\-]+|:\d+(?:[-:]\d+)?)?)(?![\w\/])/g;
   const KNOWN_INLINE_EXT_RE = /\.(?:md|markdown|mdx|html?|csv|tsv|txt|pdf|json|ya?ml|toml|xml|js|mjs|cjs|ts|tsx|jsx|go|py|rs|java|kt|c|cc|cpp|h|hpp|sh|bash|zsh|sql|css|scss|ini|env|rb|php|swift|dart|vue|svelte|diff|patch|log|png|jpe?g|webp|gif|svg|avif|mp4|mov|webm|m4v)$/i;
-  const SINGLE_FILE_EXT_RE = /\.(?:md|markdown|mdx|html?|csv|tsv|txt|pdf|png|jpe?g|webp|gif|svg)$/i;
   function parseFileLineRef(raw, basePath = "") {
     if (!raw || /[\s<>"'`*?;$&|()\\]/.test(raw)) return null;
     let src = raw;
@@ -29210,10 +29410,10 @@
     const base = src.slice(0, -lineSuffix.length);
     if (!base || base.startsWith("http:") || base.startsWith("https:")) return null;
     if (basePath) {
+      if (!base.includes("/")) return null;
       if (!/^(?:~\/|\/|\.\.?\/)?(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(base)) {
         return null;
       }
-      if (!base.includes("/") && !SINGLE_FILE_EXT_RE.test(base)) return null;
       const isAbs = base.startsWith("/") || base.startsWith("~/");
       const resolved = isAbs ? normalizeLocalPath(base, "") : normalizeLocalPath(base, basePath);
       if (!resolved) return null;
@@ -29261,6 +29461,7 @@
     const parsed = parseLocalLinkTarget(raw, { allowRelative: true });
     if (!parsed) return "";
     const p = parsed.path;
+    if (!p.includes("/")) return "";
     if (p.startsWith("~/") || p.startsWith("/")) {
       if (!/^(?:~\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)*|\/(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+)[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) {
         return "";
@@ -29275,16 +29476,10 @@
       const resolved = normalizeLocalPath(p, basePath);
       return resolved ? { path: resolved, rawPath: p } : "";
     }
-    if (p.includes("/")) {
-      if (!/^(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) {
-        return "";
-      }
-      if (!KNOWN_INLINE_EXT_RE.test(p)) return "";
-      const resolved = normalizeLocalPath(p, basePath);
-      return resolved ? { path: resolved, rawPath: p } : "";
+    if (!/^(?:[\w.\-+@%~\u4e00-\u9fff]+\/)+[\w.\-+@%~\u4e00-\u9fff]*[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) {
+      return "";
     }
-    if (!/^[A-Za-z0-9_\u4e00-\u9fff][\w.\-+@%~\u4e00-\u9fff]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(p)) return "";
-    if (!SINGLE_FILE_EXT_RE.test(p)) return "";
+    if (!KNOWN_INLINE_EXT_RE.test(p)) return "";
     const resolved = normalizeLocalPath(p, basePath);
     return resolved ? { path: resolved, rawPath: p } : "";
   }
@@ -33081,6 +33276,17 @@
     sheet.showModal();
     if (prefs.notify() && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
   }
+  sheet.addEventListener("cancel", (e) => {
+    if (dirCtx && sheet.contains(dirCtx.input)) {
+      e.preventDefault();
+      closeDirPick(!narrow());
+      return;
+    }
+    if (pickOpen && sheet.contains(pickOpen)) {
+      e.preventDefault();
+      closePick(true);
+    }
+  });
   sheet.addEventListener("close", () => { closePick(); launchDirCtrl?.close(); });
   $("#new-btn").addEventListener("click", openLauncher);
   $$("input[name=kind]").forEach((r) => r.addEventListener("change", suggestName));

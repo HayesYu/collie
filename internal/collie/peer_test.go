@@ -763,8 +763,16 @@ func TestPeerCLIAndRouterDoc(t *testing.T) {
 		t.Fatalf("parsePeerRevoke mismatch: %q block=%v err=%v", rpid, block, err)
 	}
 
-	// Verify routerDoc covers Peer Hub v2 CLI, kinds & safety rules.
-	for _, want := range []string{"peer ls", "peer send", "--confirm", "[好友边牧来信", "[狗友来信", "assist", "fyi", "notes/index.md", "tasks/<slug>.md"} {
+	// Verify routerDoc covers Peer Hub v2 CLI, self-setup guidance, self-admin index & safety rules.
+	for _, want := range []string{
+		"Collie's Pals (好狗友)",
+		"Automation → Integrations → Collie's Pals",
+		"`notify`", "`advise`", "`propose`",
+		"peer ls", "peer config", "peer enable|disable", "peer invite", "peer ping",
+		"peer pair", "peer approve", "peer reject|revoke", "peer send", "--confirm",
+		"[好友边牧来信", "[狗友来信", "assist", "fyi", "notes/index.md", "tasks/<slug>.md",
+		"pair [--computer]", "update --check", "memory export|import", "`hook`", "--help",
+	} {
 		if !strings.Contains(routerDoc, want) {
 			t.Fatalf("routerDoc missing %q", want)
 		}
@@ -778,6 +786,214 @@ func TestPeerCLIAndRouterDoc(t *testing.T) {
 	}
 	if _, b, err := parsePeerSend([]string{"--to", "sam", "--kind", "ack", "--topic", "orders", "--confirm"}, strings.NewReader(""), true); err != nil || b["kind"] != "ack" {
 		t.Fatalf("parsePeerSend ack failed: body=%+v err=%v", b, err)
+	}
+}
+
+func TestParsePeerConfigAndToggle(t *testing.T) {
+	t.Parallel()
+
+	// No args -> read-only summary mode.
+	payload, hasUpdate, err := parsePeerConfig(nil)
+	if err != nil || hasUpdate || payload != nil {
+		t.Fatalf("parsePeerConfig(nil) = (%v, %v, %v), want (nil, false, nil)", payload, hasUpdate, err)
+	}
+
+	// Single & combined update flags.
+	payload, hasUpdate, err = parsePeerConfig([]string{"--enable", "--name", "Alice的边牧", "--mode", "PROPOSE"})
+	if err != nil || !hasUpdate {
+		t.Fatalf("parsePeerConfig valid failed: payload=%v hasUpdate=%v err=%v", payload, hasUpdate, err)
+	}
+	if payload["enabled"] != true || payload["hub_name"] != "Alice的边牧" || payload["default_mode"] != "propose" {
+		t.Fatalf("unexpected parsePeerConfig payload: %+v", payload)
+	}
+
+	payload, hasUpdate, err = parsePeerConfig([]string{"--disable"})
+	if err != nil || !hasUpdate || payload["enabled"] != false {
+		t.Fatalf("parsePeerConfig --disable: payload=%v hasUpdate=%v err=%v", payload, hasUpdate, err)
+	}
+
+	// Validation failures.
+	for _, bad := range [][]string{
+		{"--enable", "--disable"},
+		{"--name", "   "},
+		{"--mode", ""},
+		{"--mode", "auto"},
+		{"extra-arg"},
+	} {
+		if _, _, err := parsePeerConfig(bad); err == nil {
+			t.Fatalf("parsePeerConfig(%v) expected error, got nil", bad)
+		}
+	}
+
+	// Toggle parser.
+	if err := parsePeerToggle("enable", nil); err != nil {
+		t.Fatalf("parsePeerToggle valid: %v", err)
+	}
+	if err := parsePeerToggle("disable", []string{"unexpected"}); err == nil {
+		t.Fatalf("parsePeerToggle with positional arg expected error")
+	}
+
+	// Output formatting sanity.
+	summary := formatPeerConfig(peerConfigView{
+		HubID:        "hub_abc123",
+		HubName:      "Demo Hub",
+		Enabled:      false,
+		DefaultMode:  "notify",
+		Addrs:        []string{"http://127.0.0.1:7788"},
+		BlockedCount: 1,
+		Summary:      PeersSummary{Total: 3, Active: 2, Paused: 1, PendingIncoming: 1},
+	}, false)
+	for _, want := range []string{"Demo Hub (hub_abc123)", "Inbox:        paused", "Default mode: notify", "total=3 active=2 paused=1 pending_in=1 pending_out=0 blocked=1", "http://127.0.0.1:7788"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("formatPeerConfig missing %q:\n%s", want, summary)
+		}
+	}
+	toggleOut := formatPeerToggle(peerConfigView{HubName: "Demo Hub", Enabled: true, DefaultMode: "propose"})
+	if !strings.Contains(toggleOut, "inbox enabled") || !strings.Contains(toggleOut, "Demo Hub") || !strings.Contains(toggleOut, "propose") {
+		t.Fatalf("unexpected formatPeerToggle: %q", toggleOut)
+	}
+}
+
+func TestPeerSettingsDefaultModeAPIAndCLIEndToEnd(t *testing.T) {
+	hub := newTestPeerHub(t, "InitialHub")
+
+	// 1) GET /api/super/peers returns default_mode=advise initially.
+	resp, raw := hub.doOwner("GET", "/api/super/peers", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /api/super/peers: %d %s", resp.StatusCode, raw)
+	}
+	var listRes peerConfigView
+	if err := json.Unmarshal(raw, &listRes); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if listRes.HubName != "InitialHub" || !listRes.Enabled || listRes.DefaultMode != "advise" {
+		t.Fatalf("unexpected initial peer config: %+v", listRes)
+	}
+
+	// 2) POST /api/super/peers/settings rejects invalid/empty/conflicting default_mode with 400.
+	for _, badBody := range []map[string]any{
+		{"default_mode": "invalid"},
+		{"default_mode": ""},
+		{"default_mode": "notify", "mode": "propose"},
+	} {
+		resp, raw = hub.doOwner("POST", "/api/super/peers/settings", badBody)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %+v, got %d: %s", badBody, resp.StatusCode, raw)
+		}
+	}
+
+	// 3) POST /api/super/peers/settings persists default_mode, hub_name, enabled to SQLite & reflects in invite.
+	resp, raw = hub.doOwner("POST", "/api/super/peers/settings", map[string]any{
+		"enabled":      false,
+		"hub_name":     "RenamedHub",
+		"default_mode": "propose",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("POST settings failed: %d %s", resp.StatusCode, raw)
+	}
+	var setRes peerConfigView
+	if err := json.Unmarshal(raw, &setRes); err != nil || setRes.HubName != "RenamedHub" || setRes.Enabled || setRes.DefaultMode != "propose" || setRes.HubID == "" {
+		t.Fatalf("unexpected settings response: %s", raw)
+	}
+
+	// Verify persistence across reload via newPeerManager.
+	reloaded := newPeerManager(hub.sup, hub.sup.db, hub.sup.secrets)
+	_, rName, rEnabled := reloaded.Identity()
+	if rName != "RenamedHub" || rEnabled || reloaded.DefaultMode() != "propose" {
+		t.Fatalf("persisted config mismatch after reload: name=%q enabled=%v mode=%q", rName, rEnabled, reloaded.DefaultMode())
+	}
+
+	// Invite without explicit mode inherits persisted default_mode.
+	resp, raw = hub.doOwner("POST", "/api/super/peers/invite", map[string]any{})
+	if resp.StatusCode != 200 {
+		t.Fatalf("POST invite failed: %d %s", resp.StatusCode, raw)
+	}
+	var inv PeerInviteResult
+	if err := json.Unmarshal(raw, &inv); err != nil || inv.Mode != "propose" {
+		t.Fatalf("invite did not inherit persisted default_mode: %s", raw)
+	}
+
+	// 4) Exercise cliPeer subcommands end-to-end against hub via isolated COLLIE_HOME.
+	cliHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cliHome, "token"), []byte(hub.token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliHome, "addr"), []byte(hub.http.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COLLIE_HOME", cliHome)
+
+	capturePeerCLI := func(args ...string) (string, error) {
+		oldOut := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = w
+		runErr := cliPeer(args)
+		_ = w.Close()
+		os.Stdout = oldOut
+		out, _ := io.ReadAll(r)
+		_ = r.Close()
+		return string(out), runErr
+	}
+
+	// Usage / help checks.
+	if err := cliPeer(nil); err == nil || !strings.Contains(err.Error(), "config|enable|disable") {
+		t.Fatalf("cliPeer(nil) usage mismatch: %v", err)
+	}
+	if err := cliPeer([]string{"bogus"}); err == nil || !strings.Contains(err.Error(), "config, enable, disable") {
+		t.Fatalf("cliPeer(bogus) usage mismatch: %v", err)
+	}
+	helpOut, err := capturePeerCLI("--help")
+	if err != nil || !strings.Contains(helpOut, "config [--enable|--disable]") || !strings.Contains(helpOut, "enable") || !strings.Contains(helpOut, "disable") {
+		t.Fatalf("cliPeer --help failed: err=%v out=%q", err, helpOut)
+	}
+
+	// Read summary.
+	out, err := capturePeerCLI("config")
+	if err != nil {
+		t.Fatalf("cliPeer config read: %v", err)
+	}
+	for _, want := range []string{"RenamedHub", "Inbox:        paused", "Default mode: propose"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("cliPeer config read missing %q:\n%s", want, out)
+		}
+	}
+
+	// Enable via shortcut command.
+	out, err = capturePeerCLI("enable")
+	if err != nil || !strings.Contains(out, "inbox enabled") {
+		t.Fatalf("cliPeer enable: err=%v out=%q", err, out)
+	}
+	_, _, curEnabled := hub.sup.peers.Identity()
+	if !curEnabled {
+		t.Fatalf("expected hub peers enabled after `collie peer enable`")
+	}
+
+	// Disable via shortcut command.
+	out, err = capturePeerCLI("disable")
+	if err != nil || !strings.Contains(out, "inbox paused") {
+		t.Fatalf("cliPeer disable: err=%v out=%q", err, out)
+	}
+	_, _, curEnabled = hub.sup.peers.Identity()
+	if curEnabled {
+		t.Fatalf("expected hub peers paused after `collie peer disable`")
+	}
+
+	// Combined update via `collie peer config`.
+	out, err = capturePeerCLI("config", "--enable", "--name", "CLIHero", "--mode", "notify")
+	if err != nil {
+		t.Fatalf("cliPeer config update: %v", err)
+	}
+	for _, want := range []string{"Updated Collie's Pals config:", "CLIHero", "Inbox:        enabled", "Default mode: notify"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("cliPeer config update missing %q:\n%s", want, out)
+		}
+	}
+	_, curName, curEnabled := hub.sup.peers.Identity()
+	if curName != "CLIHero" || !curEnabled || hub.sup.peers.DefaultMode() != "notify" {
+		t.Fatalf("hub state after cliPeer config update: name=%q enabled=%v mode=%q", curName, curEnabled, hub.sup.peers.DefaultMode())
 	}
 }
 

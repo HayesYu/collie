@@ -47,13 +47,25 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 		}
 	}
 
-	// ── i18n: new partition + moved-note copy in both dictionaries ──────────
+	// ── i18n: partition, collapsible summary, and upgraded copy in both dicts ─
 	contains(i18n, `"auto.timersRecTitle": "推荐定时"`, "zh recommended partition title")
 	contains(i18n, `"auto.timersRecDesc": "官方预设的三条节奏`, "zh recommended partition description")
+	contains(i18n, `"auto.timersRecPresets": "{n} 个预设"`, "zh collapsible presets count copy")
+	contains(i18n, `"auto.timersRecOnCount": "已开 {on}/{total}"`, "zh collapsible enabled count copy")
+	contains(i18n, `"auto.timersRecExpand": "展开"`, "zh collapsible expand hint")
+	contains(i18n, `"auto.timersRecCollapse": "收起"`, "zh collapsible collapse hint")
 	contains(i18n, `"auto.timersCustomTitle": "自定义定时"`, "zh custom partition title")
 	contains(i18n, `"auto.timersRecTitle": "Recommended"`, "en recommended partition title")
 	contains(i18n, `"auto.timersRecDesc": "Three built-in rhythms that summarize`, "en recommended partition description")
+	contains(i18n, `"auto.timersRecPresets": "{n} presets"`, "en collapsible presets count copy")
+	contains(i18n, `"auto.timersRecOnCount": "{on}/{total} on"`, "en collapsible enabled count copy")
+	contains(i18n, `"auto.timersRecExpand": "Expand"`, "en collapsible expand hint")
+	contains(i18n, `"auto.timersRecCollapse": "Collapse"`, "en collapsible collapse hint")
 	contains(i18n, `"auto.timersCustomTitle": "Custom schedules"`, "en custom partition title")
+	contains(i18n, `"set.morningDesc": "大主线进度 + 近 24h 完工、在跑、待拍板与今日节点，无事零打扰"`, "zh upgraded morning brief desc")
+	contains(i18n, `"set.weeklyDesc": "汇总本周主线跃迁、超一周搁置债与下周主攻；与晨报同点自动合并为一条"`, "zh upgraded weekly review desc")
+	contains(i18n, `"set.morningDesc": "Big-picture tracks plus 24h completions`, "en upgraded morning brief desc")
+	contains(i18n, `"set.weeklyDesc": "Weekly track milestones, >7d stalled debt`, "en upgraded weekly review desc")
 	contains(i18n, `"set.routinesMovedNoteHtml": "每日晨报、每周复盘、滞留事项轻提醒已统一到 <button type=\"button\" data-go-tab=\"timers\">自动化 → 定时</button> 的「推荐定时」分区。"`, "zh moved-location note with timers jump button")
 	contains(i18n, `"set.routinesMovedNoteHtml": "Morning brief, weekly review, and the stale-item nudge now live in <button type=\"button\" data-go-tab=\"timers\">Automation → Timers</button> under “Recommended”."`, "en moved-location note with timers jump button")
 	// The memory section description no longer advertises the routines that moved.
@@ -64,12 +76,19 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	// Regenerated demo bundle must carry the same keys.
 	contains(demoI18n, `"auto.timersRecTitle": "推荐定时"`, "docs/demo i18n zh synced")
 	contains(demoI18n, `"auto.timersRecTitle": "Recommended"`, "docs/demo i18n en synced")
+	contains(demoI18n, `"auto.timersRecOnCount": "已开 {on}/{total}"`, "docs/demo i18n zh collapsible count synced")
+	contains(demoI18n, `"auto.timersRecOnCount": "{on}/{total} on"`, "docs/demo i18n en collapsible count synced")
 	contains(demoI18n, `"set.routinesMovedNoteHtml"`, "docs/demo i18n moved note synced")
 
-	// ── app.js: the Timers tab owns the Recommended renderer ────────────────
-	contains(app, "function recommendedRoutinesHTML(routines)", "recommended renderer exists")
-	contains(app, "return `${recommendedRoutinesHTML(opts.routines)}", "timersHTML prepends the Recommended partition")
+	// ── app.js: the Timers tab owns the Recommended renderer & hierarchy (#t17774) ─
+	contains(app, "function recommendedRoutinesHTML(routines, opts = {})", "recommended renderer accepts collapsible/open options")
+	contains(app, "const hasCustomTimers = active.length > 0;", "hierarchy branches on active custom timers")
+	contains(app, "recommendedRoutinesHTML(opts.routines, { collapsible: hasCustomTimers, open: recOpen })", "timersHTML passes collapsible + session open state")
+	contains(app, "let recommendedFoldOpen = false;", "per-session fold state remembered across refreshes")
+	contains(app, `if (d.id === "tm-rec-fold")`, "toggle capture listener persists recommended fold state on both open and close")
+	contains(app, "syncRecommendedSummaryMeta(recRoot);", "switch toggles refresh summary meta badge in place")
 	contains(app, `id="tm-recommended" aria-labelledby="tm-rec-title"`, "Recommended section has stable id + heading association")
+	contains(app, `class="tm-rec-fold" id="tm-rec-fold"`, "collapsible mode mounts native details fold")
 	contains(app, `id="tm-rec-title">${esc(tx("auto.timersRecTitle", "推荐定时"))}`, "section title uses the new i18n key")
 	contains(app, `tx("auto.timersRecDesc", "官方预设的三条节奏`, "section description uses the new i18n key")
 	contains(app, `class="tm-custom-title">${esc(tx("auto.timersCustomTitle", "自定义定时"))}`, "custom timers get a partition heading")
@@ -116,20 +135,25 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	contains(app, `tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。")`, "settings header fallback copy updated")
 	notContains(app, "夜间自动整理记忆，按需开启官方定时", "old settings header fallback routine clause removed")
 
-	// ── app.css: partition styling reuses the .set-sec routine rules ─────────
+	// ── app.css: partition styling + compact collapsible disclosure rules ────
 	contains(css, ".tm-rec { margin-bottom: 16px; }", "recommended card spacing")
 	contains(css, ".tm-rec-head-row { display: flex;", "recommended header row layout")
 	contains(css, ".tm-rec-state.saved { color: var(--ok);", "saved state uses the success token")
 	contains(css, ".tm-rec-state.error { color: var(--attn);", "error state uses the attention token")
+	contains(css, ".tm-rec.is-collapsible {", "collapsible recommended strip container rule")
+	contains(css, ".tm-rec-fold::details-content { interpolate-size: allow-keywords; overflow: clip; contain: layout; }", "smooth GPU/intrinsic disclosure content animation rule")
+	contains(css, ".tm-rec-summary::before {", "rotated chevron marker for collapsible summary")
 	contains(css, ".tm-custom-title {", "custom partition heading style")
 	contains(css, ".set-routines-moved { margin-top: 2px; }", "moved note spacing")
 	contains(css, "@media (max-width: 760px) {\n  .tm-rec { padding: 16px; }", "mobile padding rule for the recommended card")
+	contains(css, ".tm-rec.is-collapsible { padding: 0; }", "mobile collapsible row resets outer padding")
 	// The original routine row/switch/time CSS must remain (now scoped via .set-sec on .tm-rec).
 	contains(css, ".set-routine-row {", "routine row styles retained")
 	contains(css, `input[type="checkbox"][switch].set-switch:checked { background: var(--accent); }`, "switch checked styling retained")
 
 	// ── docs/demo bundle regenerated with the new UI ────────────────────────
 	contains(demoApp, `id="tm-recommended"`, "docs/demo/app.js carries the Recommended section")
+	contains(demoApp, `id="tm-rec-fold"`, "docs/demo/app.js carries the collapsible fold")
 	contains(demoApp, "recommendedRoutinesHTML", "docs/demo/app.js carries the moved renderer")
 	contains(demoApp, "set.routinesMovedNoteHtml", "docs/demo/app.js carries the moved note")
 	notContains(demoApp, "routinesSettingsHTML", "docs/demo/app.js no longer carries the old renderer")

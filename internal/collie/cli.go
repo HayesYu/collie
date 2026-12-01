@@ -180,9 +180,12 @@ func parseReply(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	var files flagList
 	fs.Var(&files, "file", "deliverable file path to attach as a preview chip (repeatable)")
 	check := fs.Bool("check", false, "mark as an external human todo (no --opt; silently checkable)")
+	sourceLabel := fs.String("source-label", "", "optional external origin badge label (e.g. \"Bridge · #ops\")")
+	sourceURL := fs.String("source-url", "", "optional http(s):// link to the original external message")
+	sourceHandoff := fs.Bool("source-handoff", false, "hint that --source-url hands off to an external app so temporary browser stub tabs auto-close")
 	reordered := reorderKnownFlagsFirst(args,
-		map[string]bool{"thread": true, "re": true, "opt": true, "file": true},
-		map[string]bool{"check": true, "h": true, "help": true},
+		map[string]bool{"thread": true, "re": true, "opt": true, "file": true, "source-label": true, "source-url": true},
+		map[string]bool{"check": true, "source-handoff": true, "h": true, "help": true},
 	)
 	if err := fs.Parse(reordered); err != nil {
 		return nil, err
@@ -208,6 +211,15 @@ func parseReply(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	if *check {
 		body["check"] = true
 	}
+	if sl := cleanSourceLabel(*sourceLabel); sl != "" {
+		body["source_label"] = sl
+	}
+	if su := strings.TrimSpace(*sourceURL); su != "" {
+		body["source_url"] = su
+	}
+	if *sourceHandoff {
+		body["source_handoff"] = true
+	}
 	return body, nil
 }
 
@@ -226,14 +238,51 @@ func cliReply(args []string) error {
 	return err
 }
 
+func parseSay(args []string, in io.Reader, tty bool) (map[string]any, error) {
+	fs := flag.NewFlagSet("say", flag.ContinueOnError)
+	sourceLabel := fs.String("source-label", "", "optional external origin badge label (e.g. \"Bridge · #ops\")")
+	sourceURL := fs.String("source-url", "", "optional http(s):// link to the original external message")
+	sourceHandoff := fs.Bool("source-handoff", false, "hint that --source-url hands off to an external app so temporary browser stub tabs auto-close")
+	reordered := reorderKnownFlagsFirst(args,
+		map[string]bool{"source-label": true, "source-url": true},
+		map[string]bool{"source-handoff": true, "h": true, "help": true},
+	)
+	if err := fs.Parse(reordered); err != nil {
+		return nil, err
+	}
+	t := strings.Join(fs.Args(), " ")
+	if t == "-" || (t == "" && !tty && in != nil) {
+		b, err := io.ReadAll(in)
+		if err != nil {
+			return nil, err
+		}
+		t = string(b)
+	}
+	if strings.TrimSpace(t) == "" {
+		return nil, fmt.Errorf("text is required")
+	}
+	body := map[string]any{"text": t}
+	if sl := cleanSourceLabel(*sourceLabel); sl != "" {
+		body["source_label"] = sl
+	}
+	if su := strings.TrimSpace(*sourceURL); su != "" {
+		body["source_url"] = su
+	}
+	if *sourceHandoff {
+		body["source_handoff"] = true
+	}
+	return body, nil
+}
+
 func cliSay(args []string) error {
-	fs := flag.NewFlagSet("say", flag.ExitOnError)
-	fs.Parse(args)
-	t, err := textArg(fs)
+	body, err := parseSay(args, os.Stdin, isTerminal(os.Stdin))
+	if err == flag.ErrHelp {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	b, err := cliCall("POST", "/api/super/say", map[string]any{"text": t})
+	b, err := cliCall("POST", "/api/super/say", body)
 	if err == nil {
 		printResult(b)
 	}

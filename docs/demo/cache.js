@@ -185,12 +185,26 @@
     if (e.check) out.check = true;
     if (e.client_msg_id) out.client_msg_id = String(e.client_msg_id);
     if (typeof e.claps === "number" && e.claps > 0) out.claps = e.claps;
+    if (typeof e.source_label === "string" && e.source_label.trim()) {
+      out.source_label = clipChars(e.source_label.trim(), 80);
+    }
+    if (typeof e.source_url === "string" && /^https?:\/\//i.test(e.source_url.trim())) {
+      out.source_url = e.source_url.trim().slice(0, 2048);
+      if (e.source_handoff) out.source_handoff = true;
+    }
     if (e.re && typeof e.re === "object") {
       const re = {};
       if (e.re.entry) re.entry = String(e.re.entry);
       if (e.re.worker) re.worker = String(e.re.worker);
       if (e.re.who) re.who = String(e.re.who);
       if (e.re.text) re.text = clipChars(e.re.text, 240);
+      if (typeof e.re.source_label === "string" && e.re.source_label.trim()) {
+        re.source_label = clipChars(e.re.source_label.trim(), 80);
+      }
+      if (typeof e.re.source_url === "string" && /^https?:\/\//i.test(e.re.source_url.trim())) {
+        re.source_url = e.re.source_url.trim().slice(0, 2048);
+        if (e.re.source_handoff) re.source_handoff = true;
+      }
       if (Object.keys(re).length) out.re = re;
     }
     if (Array.isArray(e.options) && e.options.length) {

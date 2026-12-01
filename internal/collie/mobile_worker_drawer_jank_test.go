@@ -376,7 +376,8 @@ assert.equal(wdLiveEl.hidden, false, "working worker reserves #wd-live on Frame 
 assert.equal(wdLiveEl.classList.contains("is-working"), true, "Frame-0 reserved #wd-live marks .is-working (35px)");
 assert.equal(liveInnerHTMLWrites, 1, "Frame-0 reservation mounts .live-working once via innerHTML");
 assert.equal(T.hasRootVHTimer(), false, "openWorkerDrawer must flush stale rootVHSyncTimer before unhiding");
-assert.equal(ctx.document.documentElement.style.getPropertyValue("--vh"), "780px", "root --vh updated synchronously before sheet opens");
+assert.equal(getEl("#worker-drawer").style.getPropertyValue("--vh"), "780px", "drawer consumer --vh updated synchronously before sheet opens");
+assert.equal(ctx.document.documentElement.style.getPropertyValue("--vh"), "844px", "mobile syncRootVHNow avoids mutating :root inline --vh (prevents full-tree style recalc)");
 assert.equal(getEl("#worker-drawer").classList.contains("is-sheet-opening"), true, "worker drawer starts GPU sheet opening state");
 assert.equal(getEl("#worker-drawer").classList.contains("is-sheet-prep"), true, "worker drawer holds Frame-0 offscreen GPU prep class");
 assert.equal(getEl("#worker-scrim").classList.contains("is-scrim-prep"), true, "worker scrim holds Frame-0 prep class");

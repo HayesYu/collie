@@ -163,19 +163,53 @@ func TestPickDefaultHubBaseNameTable(t *testing.T) {
 
 func TestFormatDefaultHubDisplayName(t *testing.T) {
 	t.Parallel()
-	if got := formatDefaultHubDisplayName("Lin"); got != "Lin的边牧" {
-		t.Fatalf("format with base = %q", got)
+
+	cases := []struct {
+		name string
+		base string
+		want string
+	}{
+		{name: "CJK name stays compact", base: "林晓", want: "林晓的 Collie"},
+		{name: "CJK name with surrounding whitespace", base: "  周远  ", want: "周远的 Collie"},
+		{name: "ASCII English name adds space", base: "Lin", want: "Lin 的 Collie"},
+		{name: "ASCII lowercase handle adds space", base: "alex", want: "alex 的 Collie"},
+		{name: "ASCII multi-word English name adds space", base: "Lin Xiao", want: "Lin Xiao 的 Collie"},
+		{name: "ASCII name with whitespace trimmed", base: "  Sam  ", want: "Sam 的 Collie"},
+		{name: "numeric ID adds space", base: "dev01", want: "dev01 的 Collie"},
+		{name: "pure digits ID adds space", base: "42", want: "42 的 Collie"},
+		{name: "hyphenated numeric host adds space", base: "build-node-42", want: "build-node-42 的 Collie"},
+		{name: "mixed ASCII then CJK stays compact", base: "Alex林", want: "Alex林的 Collie"},
+		{name: "mixed Latin then CJK stays compact", base: "Lin晓", want: "Lin晓的 Collie"},
+		{name: "mixed CJK then ASCII letter adds space", base: "小Lin", want: "小Lin 的 Collie"},
+		{name: "mixed CJK then ASCII digit adds space", base: "林晓2", want: "林晓2 的 Collie"},
+		{name: "mixed CJK then numeric tag adds space", base: "小王01", want: "小王01 的 Collie"},
+		{name: "trailing underscore (non-ASCII-alnum) stays compact", base: "foo_bar_", want: "foo_bar_的 Collie"},
+		{name: "trailing hyphen (non-ASCII-alnum) stays compact", base: "小王-", want: "小王-的 Collie"},
+		{name: "trailing emoji stays compact", base: "小猫🐱", want: "小猫🐱的 Collie"},
+		{name: "full-width Latin letter (non-ASCII) stays compact", base: "全角Ａ", want: "全角Ａ的 Collie"},
+		{name: "whitespace-only falls back to neutral", base: "   ", want: "我的 Collie"},
+		{name: "empty falls back to neutral", base: "", want: "我的 Collie"},
 	}
-	if got := formatDefaultHubDisplayName("   "); got != "我的 Collie" {
-		t.Fatalf("format empty base = %q, want fallback", got)
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := formatDefaultHubDisplayName(tc.base); got != tc.want {
+				t.Fatalf("formatDefaultHubDisplayName(%q) = %q, want %q", tc.base, got, tc.want)
+			}
+		})
 	}
-	if got := formatDefaultHubDisplayName(""); got != "我的 Collie" {
-		t.Fatalf("format empty string = %q, want fallback", got)
-	}
-	// Full card name must stay within the persisted name cap.
-	full := formatDefaultHubDisplayName(strings.Repeat("长", peerDefaultBaseMaxRunes))
-	if len([]rune(full)) > peerHubNameMaxRunes {
-		t.Fatalf("full default name %q is %d runes, cap %d", full, len([]rune(full)), peerHubNameMaxRunes)
+
+	// Full card name must stay within the persisted name cap for both CJK and ASCII max-length bases.
+	for _, sample := range []string{
+		strings.Repeat("长", peerDefaultBaseMaxRunes),
+		strings.Repeat("a", peerDefaultBaseMaxRunes),
+	} {
+		full := formatDefaultHubDisplayName(sample)
+		if len([]rune(full)) > peerHubNameMaxRunes {
+			t.Fatalf("full default name %q is %d runes, cap %d", full, len([]rune(full)), peerHubNameMaxRunes)
+		}
 	}
 }
 
@@ -203,9 +237,13 @@ func TestDefaultHubDisplayNameUsesInjectableGitRunner(t *testing.T) {
 	injectEmptyIdentityProbes(t)
 	gitUserNameRunner = func() string { return "  林晓  " }
 
-	got := defaultHubDisplayName()
-	if got != "林晓的边牧" {
-		t.Fatalf("defaultHubDisplayName() with injected git name = %q, want %q", got, "林晓的边牧")
+	if got := defaultHubDisplayName(); got != "林晓的 Collie" {
+		t.Fatalf("defaultHubDisplayName() with CJK git name = %q, want %q", got, "林晓的 Collie")
+	}
+
+	gitUserNameRunner = func() string { return "  alex01  " }
+	if got := defaultHubDisplayName(); got != "alex01 的 Collie" {
+		t.Fatalf("defaultHubDisplayName() with ASCII git name = %q, want %q", got, "alex01 的 Collie")
 	}
 }
 
@@ -219,10 +257,10 @@ func TestDefaultHubDisplayNameNeverReturnsGenericHostname(t *testing.T) {
 	if got == "" {
 		t.Fatal("defaultHubDisplayName() returned empty")
 	}
-	if got != "我的 Collie" && !strings.HasSuffix(got, "的边牧") {
+	if got != "我的 Collie" && !strings.HasSuffix(got, "的 Collie") {
 		t.Fatalf("defaultHubDisplayName() = %q, expected a composed card name", got)
 	}
-	base := strings.TrimSuffix(got, "的边牧")
+	base := strings.TrimSpace(strings.TrimSuffix(got, "的 Collie"))
 	if isGenericDefaultHubName(base) {
 		t.Fatalf("default name base %q is a generic placeholder", base)
 	}

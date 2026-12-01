@@ -337,16 +337,19 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text        string `json:"text"`
-		Machine     string `json:"machine"` // where to dispatch this time, "" = the default
-		Kind        string `json:"kind"`
-		Model       string `json:"model"`
-		Effort      string `json:"effort"`
-		Re          string `json:"re"`            // a message of Collie's this answers
-		ReplyTo     string `json:"reply_to"`      // optional alias for re
-		Pick        bool   `json:"pick"`          // true when tapping a --opt button: collapse card in-place without a user bubble
-		InPlace     bool   `json:"in_place"`      // true when replying to an earlier message while scrolled up: settle under target & thread without a main-bottom bubble
-		ClientMsgID string `json:"client_msg_id"` // optional client idempotency token
+		Text          string `json:"text"`
+		Machine       string `json:"machine"` // where to dispatch this time, "" = the default
+		Kind          string `json:"kind"`
+		Model         string `json:"model"`
+		Effort        string `json:"effort"`
+		Re            string `json:"re"`             // a message of Collie's this answers
+		ReplyTo       string `json:"reply_to"`       // optional alias for re
+		Pick          bool   `json:"pick"`           // true when tapping a --opt button: collapse card in-place without a user bubble
+		InPlace       bool   `json:"in_place"`       // true when replying to an earlier message while scrolled up: settle under target & thread without a main-bottom bubble
+		ClientMsgID   string `json:"client_msg_id"`  // optional client idempotency token
+		SourceLabel   string `json:"source_label"`   // optional external origin badge label (e.g. "Bridge · #ops")
+		SourceURL     string `json:"source_url"`     // optional http(s):// link to the original external message
+		SourceHandoff bool   `json:"source_handoff"` // optional hint that source_url hands off to an external app so stub tabs auto-close
 	}
 	if !decode(w, r, &body) || strings.TrimSpace(body.Text) == "" {
 		if strings.TrimSpace(body.Text) == "" {
@@ -362,6 +365,11 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if len(cid) > 128 {
 		cid = cid[:128]
 	}
+	srcMeta := cleanSourceMeta(SourceMeta{
+		Label:   body.SourceLabel,
+		URL:     body.SourceURL,
+		Handoff: body.SourceHandoff,
+	})
 	now := time.Now()
 	sp := s.sup
 	sp.mu.Lock()
@@ -404,6 +412,15 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 		if isInPlace {
 			e.InPlace = true
+		}
+		if srcMeta.Label != "" {
+			e.SourceLabel = srcMeta.Label
+		}
+		if srcMeta.URL != "" {
+			e.SourceURL = srcMeta.URL
+		}
+		if srcMeta.Handoff {
+			e.SourceHandoff = true
 		}
 		entryID = e.ID
 		if reTarget != nil {
@@ -541,12 +558,15 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text    string   `json:"text"`
-		Thread  string   `json:"thread"`
-		Re      string   `json:"re"`
-		Options []string `json:"options"`
-		Files   []string `json:"files"`
-		Check   bool     `json:"check"`
+		Text          string   `json:"text"`
+		Thread        string   `json:"thread"`
+		Re            string   `json:"re"`
+		Options       []string `json:"options"`
+		Files         []string `json:"files"`
+		Check         bool     `json:"check"`
+		SourceLabel   string   `json:"source_label"`
+		SourceURL     string   `json:"source_url"`
+		SourceHandoff bool     `json:"source_handoff"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -555,7 +575,11 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "empty reply"})
 		return
 	}
-	e, warn := s.sup.ReplyFiles(body.Thread, body.Text, body.Re, body.Options, body.Check, body.Files)
+	e, warn := s.sup.ReplyWithSource(body.Thread, body.Text, body.Re, body.Options, body.Check, body.Files, SourceMeta{
+		Label:   body.SourceLabel,
+		URL:     body.SourceURL,
+		Handoff: body.SourceHandoff,
+	})
 	res := map[string]any{"ok": true, "entry": e.ID}
 	if warn != "" {
 		res["warning"] = warn
@@ -1388,7 +1412,7 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	var es []*Entry
 	var more bool
 	if until := idNum(r.URL.Query().Get("until")); until > 0 && until < before {
-		es, more = entryHistoryUntil(sp.db, mainThread, before, until, 24, 10000)
+		es, more = entryHistoryUntil(sp.db, mainThread, before, until, 36, 10000)
 	} else {
 		es = entryHistory(sp.db, mainThread, before, page+1)
 		more = len(es) > page
@@ -1447,7 +1471,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ns.EngineOverrides = ov
-		if canon, ok := kinds[ns.RouterKind]; !ok || isBridgeKind(canon) {
+		ns.RouterKind = strings.TrimSpace(ns.RouterKind)
+		if ns.RouterKind == "cursor-agent" {
+			ns.RouterKind = "cursor"
+		}
+		if canon, ok := kinds[ns.RouterKind]; !ok || !isRouterKind(canon) {
 			if p := s.localStandalonePlugin(ns.RouterKind); p != nil {
 				ns.RouterKind = p.ID
 			} else {

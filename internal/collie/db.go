@@ -134,6 +134,33 @@ func migrateDB(db *sql.DB) error {
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS entries_claps ON entries(claps) WHERE claps > 0`); err != nil {
 		return err
 	}
+	hasSourceLabel, err := tableHasColumn(db, "entries", "source_label")
+	if err != nil {
+		return err
+	}
+	if !hasSourceLabel {
+		if _, err := db.Exec(`ALTER TABLE entries ADD COLUMN source_label TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	hasSourceURL, err := tableHasColumn(db, "entries", "source_url")
+	if err != nil {
+		return err
+	}
+	if !hasSourceURL {
+		if _, err := db.Exec(`ALTER TABLE entries ADD COLUMN source_url TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	hasSourceHandoff, err := tableHasColumn(db, "entries", "source_handoff")
+	if err != nil {
+		return err
+	}
+	if !hasSourceHandoff {
+		if _, err := db.Exec(`ALTER TABLE entries ADD COLUMN source_handoff INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	hasPeerNote, err := tableHasColumn(db, "peers", "note")
 	if err != nil {
 		return err
@@ -221,9 +248,9 @@ func loadEntryRows(db *sql.DB, q string, into func(*Entry), args ...any) error {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var data string
-		var colClaps int
-		if err := rows.Scan(&data, &colClaps); err != nil {
+		var data, colSourceLabel, colSourceURL string
+		var colClaps, colSourceHandoff int
+		if err := rows.Scan(&data, &colClaps, &colSourceLabel, &colSourceURL, &colSourceHandoff); err != nil {
 			return err
 		}
 		v := new(Entry)
@@ -232,24 +259,46 @@ func loadEntryRows(db *sql.DB, q string, into func(*Entry), args ...any) error {
 				v.Claps = colClaps
 			}
 			v.Claps = clampClaps(v.Claps)
+			if v.SourceLabel == "" && colSourceLabel != "" {
+				v.SourceLabel = colSourceLabel
+			}
+			if v.SourceURL == "" && colSourceURL != "" {
+				v.SourceURL = colSourceURL
+			}
+			if !v.SourceHandoff && colSourceHandoff != 0 {
+				v.SourceHandoff = true
+			}
+			sm := cleanSourceMeta(SourceMeta{Label: v.SourceLabel, URL: v.SourceURL, Handoff: v.SourceHandoff})
+			v.SourceLabel, v.SourceURL, v.SourceHandoff = sm.Label, sm.URL, sm.Handoff
 			into(v)
 		}
 	}
 	return rows.Err()
 }
 
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func upsertEntryClaps(db *sql.DB, e *Entry) error {
 	if db == nil || e == nil || e.ID == "" {
 		return nil
 	}
-	b, err := json.Marshal(e)
+	cp := *e
+	cp.Claps = clampClaps(cp.Claps)
+	sm := cleanSourceMeta(SourceMeta{Label: cp.SourceLabel, URL: cp.SourceURL, Handoff: cp.SourceHandoff})
+	cp.SourceLabel, cp.SourceURL, cp.SourceHandoff = sm.Label, sm.URL, sm.Handoff
+	b, err := json.Marshal(&cp)
 	if err != nil {
 		return err
 	}
 	_, err = db.Exec(
-		`INSERT INTO entries(id,n,at,thread,data,claps) VALUES(?,?,?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps`,
-		e.ID, idNum(e.ID), e.At.Unix(), e.Thread, string(b), clampClaps(e.Claps),
+		`INSERT INTO entries(id,n,at,thread,data,claps,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`,
+		cp.ID, idNum(cp.ID), cp.At.Unix(), cp.Thread, string(b), cp.Claps, cp.SourceLabel, cp.SourceURL, boolToInt(cp.SourceHandoff),
 	)
 	return err
 }
@@ -379,7 +428,7 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 		}
 	})
 	st.Triggers = trig
-	loadEntryRows(db, `SELECT data, claps FROM (SELECT data, claps, n FROM entries ORDER BY n DESC LIMIT 600) ORDER BY n`, func(e *Entry) { st.Entries = append(st.Entries, e) })
+	loadEntryRows(db, `SELECT data, claps, source_label, source_url, source_handoff FROM (SELECT data, claps, source_label, source_url, source_handoff, n FROM entries ORDER BY n DESC LIMIT 600) ORDER BY n`, func(e *Entry) { st.Entries = append(st.Entries, e) })
 	loadRows(db, `SELECT data FROM threads ORDER BY last_at DESC LIMIT 500`, func(t *Thread) { st.Threads[t.ID] = t })
 	if err := loadWorkers(db, func(w *Worker) { st.Workers[w.Name] = w }); err != nil {
 		return nil, false, err
@@ -601,17 +650,21 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 		if err != nil {
 			break
 		}
-		raw := js(e)
+		cp := *e
+		cp.Claps = clampClaps(cp.Claps)
+		sm := cleanSourceMeta(SourceMeta{Label: cp.SourceLabel, URL: cp.SourceURL, Handoff: cp.SourceHandoff})
+		cp.SourceLabel, cp.SourceURL, cp.SourceHandoff = sm.Label, sm.URL, sm.Handoff
+		raw := js(&cp)
 		if cache != nil && cache.entries[e.ID] == raw {
 			continue
 		}
 		if entryStmt == nil {
-			entryStmt, err = tx.Prepare(`INSERT INTO entries(id,n,at,thread,data,claps) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps`)
+			entryStmt, err = tx.Prepare(`INSERT INTO entries(id,n,at,thread,data,claps,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`)
 			if err != nil {
 				break
 			}
 		}
-		if _, err = entryStmt.Exec(e.ID, idNum(e.ID), e.At.Unix(), e.Thread, raw, clampClaps(e.Claps)); err == nil && nextEntries != nil {
+		if _, err = entryStmt.Exec(cp.ID, idNum(cp.ID), cp.At.Unix(), cp.Thread, raw, cp.Claps, cp.SourceLabel, cp.SourceURL, boolToInt(cp.SourceHandoff)); err == nil && nextEntries != nil {
 			nextEntries[e.ID] = raw
 		}
 	}
@@ -693,8 +746,11 @@ func threadHistory(db *sql.DB, thread string, before int64, limit int) []*Trigge
 // entryHistory reads a thread's chat from before entry number `before`,
 // newest first, straight from the DB (memory keeps only the recent ones).
 func entryHistory(db *sql.DB, thread string, before int64, limit int) []*Entry {
+	if db == nil {
+		return nil
+	}
 	var out []*Entry
-	loadEntryRows(db, `SELECT data, claps FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n < ? ORDER BY n DESC LIMIT ?`,
+	loadEntryRows(db, `SELECT data, claps, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n < ? ORDER BY n DESC LIMIT ?`,
 		func(e *Entry) { out = append(out, e) }, thread, thread, before, limit)
 	return out
 }
@@ -702,8 +758,11 @@ func entryHistory(db *sql.DB, thread string, before int64, limit int) []*Entry {
 // entryHistoryUntil reads a thread's chat from before `before` down to `until`
 // (inclusive) plus up to `pad` older context entries, newest first, capped at maxRows.
 func entryHistoryUntil(db *sql.DB, thread string, before, until int64, pad, maxRows int) ([]*Entry, bool) {
+	if db == nil {
+		return nil, false
+	}
 	var out []*Entry
-	loadEntryRows(db, `SELECT data, claps FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n < ? AND n >= ? ORDER BY n DESC LIMIT ?`,
+	loadEntryRows(db, `SELECT data, claps, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n < ? AND n >= ? ORDER BY n DESC LIMIT ?`,
 		func(e *Entry) { out = append(out, e) }, thread, thread, before, until, maxRows+1)
 	if len(out) > maxRows {
 		return out[:maxRows], true
@@ -722,8 +781,11 @@ func entryHistoryUntil(db *sql.DB, thread string, before, until int64, pad, maxR
 
 // threadEntries reads all stored entries of a thread from SQLite, newest first.
 func threadEntries(db *sql.DB, thread string) []*Entry {
+	if db == nil {
+		return nil
+	}
 	var out []*Entry
-	loadEntryRows(db, `SELECT data, claps FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) ORDER BY n DESC`,
+	loadEntryRows(db, `SELECT data, claps, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) ORDER BY n DESC`,
 		func(e *Entry) { out = append(out, e) }, thread, thread)
 	return out
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // First-time Collie card nicknames must read like a real person instead of a
@@ -489,14 +490,51 @@ func pickDefaultHubBaseName(src defaultNameSources) string {
 	return base
 }
 
+// legacyDefaultHubNameSuffix is the older Chinese default card suffix that
+// unconfirmed seeds upgrade from silently on startup.
+const legacyDefaultHubNameSuffix = "的边牧"
+
+// isASCIIAlnum reports whether r is an ASCII letter (A-Z, a-z) or digit (0-9).
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
 // formatDefaultHubDisplayName appends the product suffix to a resolved base
 // name, with a neutral fallback when no identity source yielded anything.
+// When base ends with an ASCII letter or digit (e.g. an English name or
+// alphanumeric ID), a space is inserted before "的 Collie" ("Lin 的 Collie");
+// CJK and other non-ASCII endings stay compact ("林晓的 Collie").
 func formatDefaultHubDisplayName(base string) string {
 	base = strings.TrimSpace(base)
 	if base == "" {
 		return "我的 Collie"
 	}
-	return base + "的边牧"
+	last, _ := utf8.DecodeLastRuneInString(base)
+	if isASCIIAlnum(last) {
+		return base + " 的 Collie"
+	}
+	return base + "的 Collie"
+}
+
+// migrateLegacyDefaultHubName converts an unconfirmed legacy `<prefix>的边牧`
+// card nickname to the current `<prefix>的 Collie` / `<prefix> 的 Collie`
+// format using the same trailing-character spacing rule (`我的边牧` and bare
+// `的边牧` normalize to `我的 Collie`). Returns ("", false) when name does not
+// end with the legacy suffix.
+func migrateLegacyDefaultHubName(name string) (string, bool) {
+	trimmed := strings.TrimSpace(name)
+	if !strings.HasSuffix(trimmed, legacyDefaultHubNameSuffix) {
+		return "", false
+	}
+	prefix := strings.TrimSpace(strings.TrimSuffix(trimmed, legacyDefaultHubNameSuffix))
+	if prefix == "" || prefix == "我" {
+		return "我的 Collie", true
+	}
+	// Guarantee the migrated name fits inside peerHubNameMaxRunes even for
+	// unusually long legacy values (" 的 Collie" is 9 runes).
+	maxPrefix := peerHubNameMaxRunes - utf8.RuneCountInString(" 的 Collie")
+	prefix = capRunes(prefix, maxPrefix)
+	return formatDefaultHubDisplayName(prefix), true
 }
 
 // gatherDefaultNameSources collects the external identity probes concurrently

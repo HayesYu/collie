@@ -356,7 +356,8 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     claude: { id: "claude", name: "Claude Code", bin: "claude", kind: "claude", router: true, recommended: true, install_cmd: "npm i -g @anthropic-ai/claude-code", installed: true, path: "/fake/claude", version: "claude 1.0" },
     codex: { id: "codex", name: "Codex", bin: "codex", kind: "codex", router: true, install_cmd: "npm i -g @openai/codex", installed: true, path: "/fake/codex", version: "codex 0.2" },
     agy: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: AGY_INSTALL_CMD, installed: true, path: "/fake/agy", version: "agy 1.5" },
-    cursor: { id: "cursor", name: "Cursor", bin: "cursor-agent", router: false, install_cmd: "curl https://cursor.com/install -fsS | bash", installed: false },
+    cursor: { id: "cursor", name: "Cursor", bin: "cursor-agent", kind: "cursor", router: true, install_cmd: "curl https://cursor.com/install -fsS | bash", installed: false },
+    cursorInstalled: { id: "cursor", name: "Cursor", bin: "cursor-agent", kind: "cursor", router: true, install_cmd: "curl https://cursor.com/install -fsS | bash", installed: true, path: "/fake/cursor-agent", version: "cursor-agent 1.0" },
     claudeMissing: { id: "claude", name: "Claude Code", bin: "claude", kind: "claude", router: true, recommended: true, install_cmd: "npm i -g @anthropic-ai/claude-code", installed: false },
     codexMissing: { id: "codex", name: "Codex", bin: "codex", kind: "codex", router: true, install_cmd: "npm i -g @openai/codex", installed: false },
     agyMissing: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: AGY_INSTALL_CMD, installed: false },
@@ -370,11 +371,13 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     claude: { kind: "claude", label: "Claude Code", bin: "/fake/claude", installed: true },
     codex: { kind: "codex", label: "Codex", bin: "/fake/codex", installed: true },
     agy: { kind: "antigravity", label: "Antigravity", bin: "/fake/agy", installed: true },
+    cursor: { kind: "cursor", label: "Cursor", bin: "/fake/cursor-agent", installed: true },
   };
   const MODELS = {
     claude: { models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4.5" }], default: "claude-sonnet-4" },
     codex: { models: [{ id: "codex-model-1", label: "Codex Model One" }], default: "codex-model-1" },
     agy: { models: [{ id: "agy-model-x", label: "Antigravity 2.0" }], default: "agy-model-x" },
+    cursor: { models: [{ id: "auto", label: "Auto" }, { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }], default: "auto" },
   };
 
   function makeHarness(routes, i18nStub) {
@@ -843,6 +846,36 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
       "F7 expanded EN guide hint must interpolate the row name");
     assert.ok(g1.indexOf('data-onb-guide-cli="future-cli" aria-expanded="true"') >= 0,
       "F7 en guide button must expand");
+  }
+
+  // F8. Cursor as a router engine: pick + launch + auth-failure recovery.
+  {
+    const CURSOR_PICK_ONB = {
+      clis: [CLI_ROWS.claudeMissing, CLI_ROWS.codexMissing, CLI_ROWS.agyMissing, CLI_ROWS.cursorInstalled],
+      engines: [ENG.cursor], current: "claude", model: "", scanned_at: "2026-11-30T09:00:00Z",
+    };
+    const h = makeHarness({ onb: CURSOR_PICK_ONB, routerStatus: "asleep" });
+    await sleep(120);
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase="pick"') >= 0, "F8 cursor-only machine must enter pick phase");
+    assert.ok(html.indexOf('data-onb-select="cursor"') >= 0, "F8 pick phase must render cursor engine row");
+    await h.T.onbLaunchEngine("cursor", "gpt-5.3-codex");
+    const post = h.fetchLog.filter((r) => r.url.indexOf("/api/super/router/engine") >= 0).pop();
+    assert.ok(post && post.method === "POST", "F8 cursor launch must POST /api/super/router/engine");
+    assert.deepEqual(JSON.parse(post.body), { kind: "cursor", model: "gpt-5.3-codex", effort: "", confirm: true },
+      "F8 cursor launch body must match confirmed engine contract");
+
+    const CURSOR_FAIL_ONB = {
+      clis: [CLI_ROWS.claude, CLI_ROWS.codexMissing, CLI_ROWS.agyMissing, CLI_ROWS.cursorInstalled],
+      engines: [ENG.claude, ENG.cursor], current: "cursor", model: "auto", scanned_at: "2026-11-30T09:00:00Z",
+      error: { code: "auth", kind: "cursor", detail: "401 Unauthorized: token expired", at: "2026-11-30T09:00:00Z", retries: 1 },
+    };
+    const hf = makeHarness({ onb: CURSOR_FAIL_ONB, routerStatus: "asleep" });
+    await sleep(120);
+    const fhtml = hf.getEl("#super-thread").innerHTML;
+    assert.ok(fhtml.indexOf('data-onb-phase="fail"') >= 0, "F8 cursor fail phase must render");
+    assert.ok(fhtml.indexOf('<code class="tech-cmd">cursor-agent login</code>') >= 0,
+      "F8 cursor auth failure must show cursor-agent login hint");
   }
 
   console.log("onboarding Style A contract ok: symbols/hooks/css/i18n(" + usedKeys.size + " keys)/go-api/vm-phases");

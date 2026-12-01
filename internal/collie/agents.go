@@ -135,11 +135,13 @@ func (s *Server) agentMissing(machine, kind string) error {
 			}
 			return fmt.Errorf("找不到可执行的 Claude SG 启动器：%s", claudeSGLauncher())
 		}
-		if ov, _, ok := s.effectiveEngineOverride(kind); ok && strings.TrimSpace(ov.Command) != "" {
-			if resolvePluginCommand(ov.Command, s.home) != "" {
-				return nil
+		if !isBridgeKind(kind) {
+			if ov, _, ok := s.effectiveEngineOverride(kind); ok && strings.TrimSpace(ov.Command) != "" {
+				if resolvePluginCommand(ov.Command, s.home) != "" {
+					return nil
+				}
+				return fmt.Errorf("这台电脑上找不到 %s 的自定义启动命令（%s）", name, ov.Command)
 			}
-			return fmt.Errorf("这台电脑上找不到 %s 的自定义启动命令（%s）", name, ov.Command)
 		}
 		if findBin(bin, s.home) != "" {
 			return nil
@@ -148,8 +150,10 @@ func (s *Server) agentMissing(machine, kind string) error {
 	}
 	// When a hub-wide Settings override is configured for this built-in kind,
 	// let the remote shell resolve the override command directly.
-	if ov, src, ok := s.effectiveEngineOverride(kind); ok && src == "settings" && strings.TrimSpace(ov.Command) != "" {
-		return nil
+	if !isBridgeKind(kind) {
+		if ov, src, ok := s.effectiveEngineOverride(kind); ok && src == "settings" && strings.TrimSpace(ov.Command) != "" {
+			return nil
+		}
 	}
 	m, err := s.herdr.machine(machine)
 	if err != nil || m.Agents == nil || slices.Contains(m.Agents, kind) {

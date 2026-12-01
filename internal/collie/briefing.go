@@ -18,9 +18,10 @@ import (
 // zero-token gate before ever waking the Router.
 
 const (
-	routineMorningBrief = "morning_brief"
-	routineWeeklyReview = "weekly_review"
-	routineStaleFollow  = "stale_follow"
+	routineMorningBrief  = "morning_brief"
+	routineWeeklyReview  = "weekly_review"
+	routineMorningWeekly = "morning_weekly"
+	routineStaleFollow   = "stale_follow"
 
 	defaultMorningBriefAt  = "09:00"
 	defaultWeeklyReviewDay = "mon"
@@ -257,7 +258,63 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 	}
 
 	today := now.Format("2006-01-02")
+
+	// When morning_brief and weekly_review are both enabled and due at the exact
+	// same scheduled clock on the same day (e.g. Monday 09:00), evaluate both
+	// pure-Go gates together and merge into a single combined trigger if both
+	// fire, avoiding back-to-back briefing noise.
+	mergedHandled := false
+	if routineDueAt(routineMorningBrief, morningCfg, now) &&
+		routineDueAt(routineWeeklyReview, weeklyCfg, now) &&
+		morningCfg.At == weeklyCfg.At {
+		mDone, mPrev := sp.routineDoneOnDate(routineMorningBrief, today)
+		wDone, _ := sp.routineDoneOnDate(routineWeeklyReview, today)
+		if !mDone && !wDone {
+			mergedHandled = true
+			var prevTriggered time.Time
+			if mPrev.Outcome == "triggered" {
+				prevTriggered = mPrev.At
+			}
+			mSig := sp.evalMorningBriefGate(now, prevTriggered)
+			wSig := sp.evalWeeklyReviewGate(now)
+
+			switch {
+			case mSig.Fired && wSig.Fired:
+				prompt := buildCombinedMorningWeeklyPrompt(sp.cliBin(), now, mSig.Summary, wSig.Summary)
+				sp.mu.Lock()
+				already := sp.routineDates != nil && (sp.routineDates[routineMorningBrief] == today || sp.routineDates[routineWeeklyReview] == today)
+				if !already {
+					if sp.routineDates == nil {
+						sp.routineDates = map[string]string{}
+					}
+					sp.routineDates[routineMorningBrief] = today
+					sp.routineDates[routineWeeklyReview] = today
+					sp.ingestLocked("system", mainThread, "routine:"+routineMorningWeekly, prompt, "routine:"+routineMorningWeekly+":"+today, "", "routine:"+routineMorningWeekly)
+				}
+				sp.mu.Unlock()
+				if !already {
+					rs := routineState{Date: today, Outcome: "triggered", At: now}
+					sp.saveRoutineState(routineMorningBrief, rs)
+					sp.saveRoutineState(routineWeeklyReview, rs)
+				}
+			case mSig.Fired:
+				sp.saveRoutineState(routineWeeklyReview, routineState{Date: today, Outcome: "skipped", At: now})
+				sp.fireSingleRoutine(routineMorningBrief, today, now, mSig.Summary)
+			case wSig.Fired:
+				sp.saveRoutineState(routineMorningBrief, routineState{Date: today, Outcome: "skipped", At: now})
+				sp.fireSingleRoutine(routineWeeklyReview, today, now, wSig.Summary)
+			default:
+				rs := routineState{Date: today, Outcome: "skipped", At: now}
+				sp.saveRoutineState(routineMorningBrief, rs)
+				sp.saveRoutineState(routineWeeklyReview, rs)
+			}
+		}
+	}
+
 	for _, it := range items {
+		if mergedHandled && (it.kind == routineMorningBrief || it.kind == routineWeeklyReview) {
+			continue
+		}
 		if !routineDueAt(it.kind, it.cfg, now) {
 			continue
 		}
@@ -284,21 +341,24 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 			sp.saveRoutineState(it.kind, routineState{Date: today, Outcome: "skipped", At: now})
 			continue
 		}
-
-		prompt := buildRoutinePrompt(sp.cliBin(), it.kind, now, sig.Summary)
-		sp.mu.Lock()
-		if sp.routineDates != nil && sp.routineDates[it.kind] == today {
-			sp.mu.Unlock()
-			continue
-		}
-		if sp.routineDates == nil {
-			sp.routineDates = map[string]string{}
-		}
-		sp.routineDates[it.kind] = today
-		sp.ingestLocked("system", mainThread, "routine:"+it.kind, prompt, "routine:"+it.kind+":"+today, "", "routine:"+it.kind)
-		sp.mu.Unlock()
-		sp.saveRoutineState(it.kind, routineState{Date: today, Outcome: "triggered", At: now})
+		sp.fireSingleRoutine(it.kind, today, now, sig.Summary)
 	}
+}
+
+func (sp *Super) fireSingleRoutine(kind, today string, now time.Time, signals []string) {
+	prompt := buildRoutinePrompt(sp.cliBin(), kind, now, signals)
+	sp.mu.Lock()
+	if sp.routineDates != nil && sp.routineDates[kind] == today {
+		sp.mu.Unlock()
+		return
+	}
+	if sp.routineDates == nil {
+		sp.routineDates = map[string]string{}
+	}
+	sp.routineDates[kind] = today
+	sp.ingestLocked("system", mainThread, "routine:"+kind, prompt, "routine:"+kind+":"+today, "", "routine:"+kind)
+	sp.mu.Unlock()
+	sp.saveRoutineState(kind, routineState{Date: today, Outcome: "triggered", At: now})
 }
 
 // ---------------------------------------------------------------- pure-Go zero-token gates
@@ -484,15 +544,39 @@ func formatAgeZH(d time.Duration) string {
 	return fmt.Sprintf("%d 天", int(d/(24*time.Hour)))
 }
 
+func formatPendingSignalLine(items []PendingItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(items))
+	for _, p := range items {
+		ids = append(ids, p.ID)
+	}
+	return fmt.Sprintf("当前已有独立待拍板/待确认卡片（%d 项：%s）", len(items), joinClipNames(ids, 6))
+}
+
+func dedupStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
 // evalMorningBriefGate checks near-24h signals purely in Go (0 tokens):
-// (a) open tasks in memory/tasks/,
+// (a) open tasks in memory/tasks/ or tasks completed in memory/tasks/done/ within 24h,
 // (b) recent 24h worker activity (running/finished/errored/reported) or active main chat,
 // (c) latest dreams/ journal (within 24h) containing attention items or env anomalies.
 func (sp *Super) evalMorningBriefGate(now time.Time, prevTriggeredAt time.Time) routineSignal {
 	since := now.Add(-24 * time.Hour)
 	var summary []string
 
-	// (a) Open tasks.
+	// (a) Open tasks and near-24h completed tasks.
 	openFiles := listNonEmptyMarkdown(filepath.Join(sp.memDir(), "tasks"))
 	if len(openFiles) > 0 {
 		names := make([]string, 0, len(openFiles))
@@ -500,6 +584,21 @@ func (sp *Super) evalMorningBriefGate(now time.Time, prevTriggeredAt time.Time) 
 			names = append(names, f.Name)
 		}
 		summary = append(summary, fmt.Sprintf("未关闭任务（%d 项）：%s", len(names), joinClipNames(names, 6)))
+	}
+	doneFiles := listNonEmptyMarkdown(filepath.Join(sp.memDir(), "tasks", "done"))
+	var recentDone24h []datedFile
+	for _, f := range doneFiles {
+		if !f.Mod.Before(since) {
+			recentDone24h = append(recentDone24h, f)
+		}
+	}
+	sort.Slice(recentDone24h, func(i, j int) bool { return recentDone24h[i].Mod.After(recentDone24h[j].Mod) })
+	if len(recentDone24h) > 0 {
+		names := make([]string, 0, len(recentDone24h))
+		for _, f := range recentDone24h {
+			names = append(names, f.Name)
+		}
+		summary = append(summary, fmt.Sprintf("近 24h 完工归档（%d 项）：%s", len(names), joinClipNames(names, 6)))
 	}
 
 	// (b) Recent 24h worker activity or main session activity.
@@ -573,7 +672,19 @@ func (sp *Super) evalMorningBriefGate(now time.Time, prevTriggeredAt time.Time) 
 			workerTriggers++
 		}
 	}
-	pendingNow := len(sp.pendingLocked(now))
+	pendingItems := sp.pendingLocked(now)
+	var todayTimers []string
+	ny, nm, nd := now.Date()
+	for _, tm := range sortedTimers(sp.st.Timers) {
+		if tm == nil || !tm.Enabled || tm.NextRun.IsZero() {
+			continue
+		}
+		nr := tm.NextRun.In(now.Location())
+		ty, tmMonth, td := nr.Date()
+		if ty == ny && tmMonth == nm && td == nd && !nr.Before(now) {
+			todayTimers = append(todayTimers, fmt.Sprintf("%s %s", nr.Format("15:04"), clip(oneLine(tm.Text), 32)))
+		}
+	}
 	sp.mu.Unlock()
 
 	if len(workerNotes) > 0 || workerEvents > 0 || workerTriggers > 0 {
@@ -595,8 +706,11 @@ func (sp *Super) evalMorningBriefGate(now time.Time, prevTriggeredAt time.Time) 
 	if len(summary) == 0 {
 		return routineSignal{Fired: false}
 	}
-	if pendingNow > 0 {
-		summary = append(summary, fmt.Sprintf("当前有 %d 项待拍板/待确认事项", pendingNow))
+	if line := formatPendingSignalLine(pendingItems); line != "" {
+		summary = append(summary, line)
+	}
+	if len(todayTimers) > 0 {
+		summary = append(summary, fmt.Sprintf("今日待触发定时（%d 项）：%s", len(todayTimers), joinClipNames(todayTimers, 5)))
 	}
 	return routineSignal{Fired: true, Summary: summary}
 }
@@ -643,6 +757,12 @@ func (sp *Super) evalWeeklyReviewGate(now time.Time) routineSignal {
 
 	if len(summary) == 0 {
 		return routineSignal{Fired: false}
+	}
+	sp.mu.Lock()
+	pendingItems := sp.pendingLocked(now)
+	sp.mu.Unlock()
+	if line := formatPendingSignalLine(pendingItems); line != "" {
+		summary = append(summary, line)
 	}
 	return routineSignal{Fired: true, Summary: summary}
 }
@@ -704,22 +824,55 @@ func buildRoutinePrompt(bin, kind string, now time.Time, signals []string) strin
 	switch kind {
 	case routineMorningBrief:
 		fmt.Fprintf(&b, "[Official Routine · Morning Brief] %s — near-24h signals detected:\n", stamp)
-		for _, s := range slices.Compact(signals) {
+		for _, s := range slices.Compact(dedupStrings(signals)) {
 			b.WriteString("- " + s + "\n")
 		}
-		fmt.Fprintf(&b, "Review memory/tasks/ and the latest dreams/ journal, then send a concise, scannable morning brief via `%s reply` in the human's language (lead with overnight progress, pending decisions, and any flagged anomalies from dreams/; omit empty sections; use rich blocks like `metrics`/`steps` when helpful). Stay silent if verification shows nothing needs attention.", bin)
+		fmt.Fprintf(&b, "Send a 30-second mobile-scannable morning brief combining big-picture tracks and near-24h progress via `%s reply` in the human's language (use rich blocks like `metrics`/`steps` when helpful; omit any empty section):\n"+
+			"1. Active long-term tracks — cross-check memory/notes/*.md and memory/tasks/*.md; one crisp line per active track stating its current stage and what remains to reach the next milestone.\n"+
+			"2. Completed in the last 24h — scan memory/tasks/done/ and memory/messages.md; synthesize key numbers and artifact paths instead of dumping a raw log.\n"+
+			"3. In-flight & pending decisions — list running workers, blocked items, and any flagged anomalies from the latest dreams/ journal. Anti-duplicate `--opt` rule: if an item already has an open pending decision card earlier in chat, remind in plain text only and do NOT attach duplicate `--opt` buttons for the same unresolved decision.\n"+
+			"4. Today's scheduled checkpoints — list upcoming timers due today (omit if none).\n"+
+			"Stay silent if verification shows nothing needs attention.", bin)
 	case routineWeeklyReview:
 		fmt.Fprintf(&b, "[Official Routine · Weekly Review] %s — weekly signals detected:\n", stamp)
-		for _, s := range slices.Compact(signals) {
+		for _, s := range slices.Compact(dedupStrings(signals)) {
 			b.WriteString("- " + s + "\n")
 		}
-		fmt.Fprintf(&b, "Review memory/tasks/done/, memory/tasks/, and recent dreams/ journals, then summarize weekly accomplishments, stalled items, and candidate Skill improvements via `%s reply` in the human's language (attach `--opt` for actionable proposals). Stay silent if nothing substantial needs a recap.", bin)
+		fmt.Fprintf(&b, "Review the last 7 days of memory/tasks/done/, open memory/tasks/*.md, memory/notes/*.md, and recent dreams/ journals, then send a big-picture weekly review via `%s reply` in the human's language (omit empty sections):\n"+
+			"1. Main-track stage transitions — summarize key milestones and stage leaps achieved across active tracks this week with concrete numbers/deliverables.\n"+
+			"2. Stalled debt (>7 days idle) & cleanup proposals — surface tasks idle for over a week with concrete continue-vs-close recommendations, attaching concise `--opt` choices (skip `--opt` for any item that already has an open pending decision card earlier in chat so you never duplicate pending buttons).\n"+
+			"3. Next week's primary focus — recommend 1–3 top priorities and any candidate Skill or workflow improvements surfaced this week.\n"+
+			"Stay silent if nothing substantial needs a recap.", bin)
 	case routineStaleFollow:
 		fmt.Fprintf(&b, "[Official Routine · Stale Follow-up] %s — stale items detected:\n", stamp)
-		for _, s := range slices.Compact(signals) {
+		for _, s := range slices.Compact(dedupStrings(signals)) {
 			b.WriteString("- " + s + "\n")
 		}
-		fmt.Fprintf(&b, "Check whether these items still need action. If so, send a brief, gentle nudge via `%s reply` in the human's language with 2–4 concise `--opt` choices tailored to the specific items (e.g. continue, defer, or close). Stay silent if everything is already resolved.", bin)
+		fmt.Fprintf(&b, "Check whether these items still need action. If so, send a brief, gentle nudge via `%s reply` in the human's language:\n"+
+			"- Anti-duplicate `--opt` rule: for items that already have an open pending decision card earlier in chat (such as unanswered >24h pending cards), remind in plain text referencing the existing card and do NOT attach duplicate `--opt` buttons for the same unresolved decision.\n"+
+			"- For stalled open tasks that do not yet have an open pending card, attach 2–4 concise `--opt` choices tailored to the specific items (e.g. continue, defer, or close).\n"+
+			"Stay silent if everything is already resolved.", bin)
 	}
+	return b.String()
+}
+
+func buildCombinedMorningWeeklyPrompt(bin string, now time.Time, morningSignals, weeklySignals []string) string {
+	bin = orStr(strings.TrimSpace(bin), "collie")
+	stamp := now.Format("2006-01-02 15:04")
+	merged := make([]string, 0, len(weeklySignals)+len(morningSignals))
+	merged = append(merged, weeklySignals...)
+	merged = append(merged, morningSignals...)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Official Routine · Weekly Review + Morning Brief] %s — weekly & near-24h signals detected (merged):\n", stamp)
+	for _, s := range dedupStrings(merged) {
+		b.WriteString("- " + s + "\n")
+	}
+	fmt.Fprintf(&b, "Both Weekly Review and Morning Brief triggered at the same scheduled slot. Send ONE combined, mobile-scannable weekly review + morning brief via `%s reply` in the human's language (do NOT send two separate messages; use rich blocks like `metrics`/`steps` when helpful; omit empty sections):\n"+
+		"1. Active long-term tracks & weekly stage transitions — cross-check memory/notes/*.md, memory/tasks/*.md, and the last 7 days of memory/tasks/done/; one line per active track noting its current stage, weekly leap, and gap to the next milestone.\n"+
+		"2. Key completions (last 24h & past 7 days) — scan memory/tasks/done/ and memory/messages.md; synthesize key numbers and artifact paths instead of dumping a raw log.\n"+
+		"3. In-flight, pending decisions & >7d stalled debt — list running workers, dreams/ anomalies, and tasks idle for over a week with continue-vs-close proposals. Anti-duplicate `--opt` rule: attach concise `--opt` choices only for items without an existing open pending decision card; if an item already has an open pending card earlier in chat, remind in plain text only without duplicating `--opt`.\n"+
+		"4. This week's primary focus & today's checkpoints — recommend 1–3 top priorities (plus any candidate Skill improvements) and note upcoming timers due today if any.\n"+
+		"Stay silent if verification shows nothing substantial needs attention.", bin)
 	return b.String()
 }

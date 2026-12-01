@@ -523,7 +523,7 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { renderMemoryHTML, renderMemCrewHTML, inboxHTML, timersHTML, recommendedRoutinesHTML, syncInboxOverflow, setupInboxInfiniteScroll, selectInboxThread, openAuto, loadAuto, autoCache, getInboxLimit: () => inboxRenderLimit, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getBody: () => $(\"#auto-body\") };\n})();"
+  "  globalThis.__test = { renderMemoryHTML, renderMemCrewHTML, inboxHTML, timersHTML, recommendedRoutinesHTML, syncRecommendedSummaryMeta, syncInboxOverflow, setupInboxInfiniteScroll, selectInboxThread, openAuto, loadAuto, autoCache, getInboxLimit: () => inboxRenderLimit, getRecommendedFoldOpen: () => recommendedFoldOpen, setRecommendedFoldOpen: (v) => { recommendedFoldOpen = !!v; }, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getBody: () => $(\"#auto-body\") };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -566,12 +566,79 @@ const sumRes = T.renderMemoryHTML({ dir: "~/.collie", summary_mode: true, done_c
 assert.ok(sumRes.html.includes('data-done-lazy="1"'), "summary mode must render lazy done section");
 assert.ok(sumRes.html.includes("350 件"), "lazy done section must show accurate archive count");
 
-// 3) Timers lazy ended section & Inbox 40-row pagination
+// 3) Timers lazy ended section, #t17774 hierarchy order + collapsible recommended fold & Inbox 40-row pagination
 const tmHtml = T.timersHTML([{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }], { endedCount: 120, endedHasMore: true, endedList: [], endedLoaded: false });
 assert.ok(tmHtml.includes('data-ended-lazy="1"') && tmHtml.includes("120 个"), "timers must defer ended rows when ended_count > 0");
 assert.equal((tmHtml.match(/class="tm-row is-ended"/g) || []).length, 0, "0 ended timer rows should render before expand");
 
-// 3a) Recommended official-routine partition renders inside the Timers tab with
+// 3a) #t17774 hierarchy when customTimers.length > 0 vs === 0:
+//     - customTimers > 0: custom timers render FIRST, Recommended moves BELOW and collapses by default.
+assert.ok(tmHtml.indexOf('class="tm-custom-title"') < tmHtml.indexOf('id="tm-recommended"'), "with custom timers, custom section must render above Recommended");
+assert.ok(tmHtml.indexOf('id="tm-recommended"') < tmHtml.indexOf('data-ended-timers'), "collapsible Recommended sits below active custom list and above archived ended fold");
+assert.ok(tmHtml.includes('class="card set-sec tm-rec is-collapsible"'), "with custom timers, Recommended must use collapsible strip class");
+assert.ok(tmHtml.includes('<details class="tm-rec-fold" id="tm-rec-fold">'), "collapsible Recommended must start closed by default");
+assert.ok(tmHtml.includes('id="tm-rec-meta">3 个预设</span>') && tmHtml.includes("展开") && tmHtml.includes("收起"), "0-enabled collapsible summary must show 3 个预设 and expand/collapse hints");
+assert.ok(!/<summary[^>]*>[\s\S]*?<h[1-6]\b/i.test(tmHtml), "summary must not nest heading tags (a11y accordion rule)");
+
+//     - customTimers > 0 with enabled presets shows 已开 N/3 with .is-active
+const tmHtmlWithOn = T.timersHTML(
+  [{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }],
+  {
+    routines: {
+      morning_brief: { enabled: true, at: "08:30" },
+      weekly_review: { enabled: false, day: "mon", at: "09:00" },
+      stale_follow: { enabled: true, at: "17:30" },
+    },
+  }
+);
+assert.ok(tmHtmlWithOn.includes('class="tm-rec-sum-meta is-active" id="tm-rec-meta">已开 2/3</span>'), "collapsible summary must show active count 已开 2/3");
+
+//     - customTimers === 0: Recommended stays at TOP and expanded (non-collapsible card).
+const tmZeroHtml = T.timersHTML([], { endedCount: 0, endedList: [], endedLoaded: true });
+assert.ok(tmZeroHtml.indexOf('id="tm-recommended"') < tmZeroHtml.indexOf('class="tm-custom-title"'), "with 0 custom timers, Recommended must render on top");
+assert.ok(tmZeroHtml.includes('<header class="tm-rec-head">') && !tmZeroHtml.includes('id="tm-rec-fold"'), "with 0 custom timers, Recommended must render expanded without fold wrapper");
+
+//     - Session toggle persistence: toggling #tm-rec-fold open persists across re-renders (e.g. SSE refresh),
+//       and toggling closed persists closed state.
+{
+  const body = T.getBody();
+  const mockFold = makeEl("tm-rec-fold", "DETAILS");
+  mockFold.open = true;
+  body.dispatch("toggle", { target: mockFold });
+  assert.equal(T.getRecommendedFoldOpen(), true, "opening #tm-rec-fold must persist session expand state");
+  const rerenderedOpen = T.timersHTML([{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }], {});
+  assert.ok(rerenderedOpen.includes('<details class="tm-rec-fold" id="tm-rec-fold" open>'), "subsequent timersHTML re-render must preserve open state across SSE/refresh");
+  mockFold.open = false;
+  body.dispatch("toggle", { target: mockFold });
+  assert.equal(T.getRecommendedFoldOpen(), false, "closing #tm-rec-fold must persist session collapsed state");
+  const rerenderedClosed = T.timersHTML([{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }], {});
+  assert.ok(rerenderedClosed.includes('<details class="tm-rec-fold" id="tm-rec-fold">'), "subsequent timersHTML re-render after close must stay collapsed");
+
+  // Live switch change updates #tm-rec-meta in place without rebuilding DOM
+  const recRoot = makeEl("tm-recommended", "SECTION");
+  const metaEl = makeEl("tm-rec-meta", "SPAN");
+  metaEl.textContent = "3 个预设";
+  const mbChk = makeEl("routine-morning-enabled", "INPUT");
+  mbChk.type = "checkbox"; mbChk.name = "morning_brief_enabled"; mbChk.checked = true; mbChk.classList.add("set-switch");
+  const wrChk = makeEl("routine-weekly-enabled", "INPUT");
+  wrChk.type = "checkbox"; wrChk.name = "weekly_review_enabled"; wrChk.checked = false;
+  const sfChk = makeEl("routine-stale-enabled", "INPUT");
+  sfChk.type = "checkbox"; sfChk.name = "stale_follow_enabled"; sfChk.checked = false;
+  recRoot._qs["#tm-rec-meta"] = metaEl;
+  recRoot._qs['[name="morning_brief_enabled"]'] = mbChk;
+  recRoot._qs['[name="weekly_review_enabled"]'] = wrChk;
+  recRoot._qs['[name="stale_follow_enabled"]'] = sfChk;
+  mbChk.closest = (s) => (s === "#tm-recommended" ? recRoot : null);
+  body.dispatch("change", { target: mbChk });
+  assert.equal(metaEl.textContent, "已开 1/3", "toggling a switch must update summary meta in place to 已开 1/3");
+  assert.equal(metaEl.classList.contains("is-active"), true, "meta gets .is-active when >=1 preset enabled");
+  mbChk.checked = false;
+  body.dispatch("change", { target: mbChk });
+  assert.equal(metaEl.textContent, "3 个预设", "turning off last switch must restore 3 个预设");
+  assert.equal(metaEl.classList.contains("is-active"), false, "meta drops .is-active when 0 presets enabled");
+}
+
+// 3a-cont) Recommended official-routine partition renders inside the Timers tab with
 //     all seven field names, bilingual fallbacks and safe defaults (no routines opt).
 assert.ok(tmHtml.includes('id="tm-recommended"') && tmHtml.includes('id="tm-rec-title"'), "timers HTML must mount the Recommended section");
 assert.ok(tmHtml.includes("推荐定时") && tmHtml.includes("每日晨报") && tmHtml.includes("每周复盘") && tmHtml.includes("滞留事项轻提醒"), "recommended section must carry the full zh routine copy");

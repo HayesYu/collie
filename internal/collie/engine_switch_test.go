@@ -84,11 +84,11 @@ func decodeEngineBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]a
 func TestRouterEngineViewsDetection(t *testing.T) {
 	t.Parallel()
 
-	views := routerEngineViews(engineTestLookup("agy", "claude"))
-	if len(views) != 3 {
-		t.Fatalf("views len = %d, want 3 (fixed web-kind order)", len(views))
+	views := routerEngineViews(engineTestLookup("agy", "claude", "cursor-agent"))
+	if len(views) != 4 {
+		t.Fatalf("views len = %d, want 4 (fixed web-kind order)", len(views))
 	}
-	wantKinds := []string{"claude", "codex", "antigravity"}
+	wantKinds := []string{"claude", "codex", "antigravity", "cursor"}
 	for i, want := range wantKinds {
 		if views[i].Kind != want {
 			t.Fatalf("views[%d].Kind = %q, want %q", i, views[i].Kind, want)
@@ -107,6 +107,9 @@ func TestRouterEngineViewsDetection(t *testing.T) {
 	if !byKind["antigravity"].Installed || byKind["antigravity"].Label != "Antigravity" {
 		t.Fatalf("antigravity view wrong: %+v", byKind["antigravity"])
 	}
+	if !byKind["cursor"].Installed || byKind["cursor"].Bin != "/fake/bin/cursor-agent" || byKind["cursor"].Label != "Cursor" {
+		t.Fatalf("cursor view wrong: %+v", byKind["cursor"])
+	}
 
 	// A nil lookup must not panic and reports nothing installed.
 	for _, v := range routerEngineViews(nil) {
@@ -120,7 +123,7 @@ func TestSuperRouterEnginesEndpoint(t *testing.T) {
 	t.Parallel()
 
 	srv, sp := newHandoverTestSuper(t)
-	srv.engineLookup = engineTestLookup("agy", "claude", "codex")
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent")
 	sp.st.Settings.RouterKind = "antigravity"
 
 	rec := engineSwitchRequest(t, srv, http.MethodGet, "/api/super/engines", "")
@@ -132,21 +135,25 @@ func TestSuperRouterEnginesEndpoint(t *testing.T) {
 		t.Fatalf("current = %v, want antigravity", body["current"])
 	}
 	engines, ok := body["engines"].([]any)
-	if !ok || len(engines) != 3 {
-		t.Fatalf("engines = %#v, want 3 installed", body["engines"])
+	if !ok || len(engines) != 4 {
+		t.Fatalf("engines = %#v, want 4 installed", body["engines"])
 	}
 	first := engines[0].(map[string]any)
 	if first["kind"] != "claude" || first["installed"] != true {
 		t.Fatalf("first engine = %#v", first)
 	}
+	last := engines[3].(map[string]any)
+	if last["kind"] != "cursor" || last["installed"] != true {
+		t.Fatalf("last engine = %#v", last)
+	}
 
 	// Only one installed -> the UI contract is a static label; the API still
 	// returns the single view so the frontend can branch on length.
-	srv.engineLookup = engineTestLookup("agy")
+	srv.engineLookup = engineTestLookup("cursor-agent")
 	rec = engineSwitchRequest(t, srv, http.MethodGet, "/api/super/engines", "")
 	body = decodeEngineBody(t, rec)
 	engines = body["engines"].([]any)
-	if len(engines) != 1 || engines[0].(map[string]any)["kind"] != "antigravity" {
+	if len(engines) != 1 || engines[0].(map[string]any)["kind"] != "cursor" {
 		t.Fatalf("single-engine list = %#v", body["engines"])
 	}
 }
@@ -155,10 +162,10 @@ func TestSuperSwitchRouterEngineValidation(t *testing.T) {
 	t.Parallel()
 
 	srv, _ := newHandoverTestSuper(t)
-	srv.engineLookup = engineTestLookup("agy", "claude", "codex")
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent")
 
-	// Unknown / bridge kinds are rejected as invalid_engine.
-	for _, kind := range []string{"", "doubao", "cursor", "pi", "omp", "gemini"} {
+	// Unknown / worker-only bridge kinds are rejected as invalid_engine.
+	for _, kind := range []string{"", "doubao", "pi", "omp", "gemini", "cursor-agent"} {
 		rec := engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
 			`{"kind":"`+kind+`","confirm":true}`)
 		if rec.Code != http.StatusBadRequest {
@@ -182,13 +189,15 @@ func TestSuperSwitchRouterEngineValidation(t *testing.T) {
 
 	// An engine not present on this machine is rejected.
 	srv.engineLookup = engineTestLookup("claude")
-	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
-		`{"kind":"codex","model":"gpt-5","confirm":true}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("not-installed status = %d, want 400 body=%s", rec.Code, rec.Body.String())
-	}
-	if code := decodeEngineBody(t, rec)["code"]; code != "engine_not_installed" {
-		t.Fatalf("not-installed code = %v, want engine_not_installed", code)
+	for _, missing := range []string{"codex", "cursor"} {
+		rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+			`{"kind":"`+missing+`","model":"gpt-5","confirm":true}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("not-installed %s status = %d, want 400 body=%s", missing, rec.Code, rec.Body.String())
+		}
+		if code := decodeEngineBody(t, rec)["code"]; code != "engine_not_installed" {
+			t.Fatalf("not-installed %s code = %v, want engine_not_installed", missing, code)
+		}
 	}
 
 	// Malformed JSON is a 400 from decode.
@@ -202,7 +211,7 @@ func TestSuperSwitchRouterEnginePersistsAndRestarts(t *testing.T) {
 	t.Parallel()
 
 	srv, sp := newHandoverTestSuper(t)
-	srv.engineLookup = engineTestLookup("agy", "claude", "codex")
+	srv.engineLookup = engineTestLookup("agy", "claude", "codex", "cursor-agent")
 	sp.st.Settings.RouterKind = "antigravity"
 	sp.st.Settings.RouterModel = "agy-old-model"
 
@@ -234,6 +243,23 @@ func TestSuperSwitchRouterEnginePersistsAndRestarts(t *testing.T) {
 		t.Fatalf("persisted RouterEffort = %q, want normalized high", got.RouterEffort)
 	}
 
+	// Switching to Cursor persists parameterized model and clears effort.
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"cursor","model":"claude-opus-4-8[context=1m,effort=high,fast=false]","effort":"high","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("cursor switch status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body = decodeEngineBody(t, rec)
+	if body["kind"] != "cursor" || body["current"] != "cursor" || body["switched"] != true {
+		t.Fatalf("cursor switch response = %#v", body)
+	}
+	sp.mu.Lock()
+	got = sp.st.Settings
+	sp.mu.Unlock()
+	if got.RouterKind != "cursor" || got.RouterModel != "claude-opus-4-8[context=1m,effort=high,fast=false]" || got.RouterEffort != "" {
+		t.Fatalf("cursor persist = kind %q model %q effort %q", got.RouterKind, got.RouterModel, got.RouterEffort)
+	}
+
 	// An empty model selects the engine default rather than a stale model.
 	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
 		`{"kind":"claude","model":"","confirm":true}`)
@@ -258,6 +284,76 @@ func TestSuperSwitchRouterEnginePersistsAndRestarts(t *testing.T) {
 		t.Fatalf("same-kind response = %#v", body)
 	}
 
+	waitRouterFilesSettled(t, sp.dir)
+}
+
+func TestBridgeKindCursorIgnoresEngineOverride(t *testing.T) {
+	t.Parallel()
+
+	srv, sp := newHandoverTestSuper(t)
+	// Configure both a Settings EngineOverride and a file-based TUI override for cursor.
+	sp.st.Settings.EngineOverrides = map[string]EngineLaunchOverride{
+		"cursor": {Command: "my-cursor-wrapper"},
+	}
+	agentsDir := filepath.Join(sp.dir, "agents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "cursor.json"),
+		[]byte(`{"id":"cursor","protocol":"tui","command":"file-cursor-wrapper"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Wrapper commands exist, but real cursor-agent is absent:
+	// cursor must NOT appear installed and switching must return engine_not_installed.
+	srv.engineLookup = engineTestLookup("claude", "my-cursor-wrapper", "file-cursor-wrapper")
+	rec := engineSwitchRequest(t, srv, http.MethodGet, "/api/super/engines", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET engines = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Engines []RouterEngineView `json:"engines"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range listResp.Engines {
+		if e.Kind == "cursor" {
+			t.Fatalf("cursor must not resolve via TUI override when cursor-agent is absent: %+v", e)
+		}
+	}
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"cursor","confirm":true}`)
+	if rec.Code != http.StatusBadRequest || decodeEngineBody(t, rec)["code"] != "engine_not_installed" {
+		t.Fatalf("switch cursor without cursor-agent = %d %s, want 400 engine_not_installed", rec.Code, rec.Body.String())
+	}
+
+	// 2) Real cursor-agent IS installed: cursor appears with real bin and Custom=false,
+	// and switching succeeds without consulting effectiveEngineOverride.
+	srv.engineLookup = engineTestLookup("claude", "cursor-agent")
+	rec = engineSwitchRequest(t, srv, http.MethodGet, "/api/super/engines", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET engines with cursor-agent = %d body=%s", rec.Code, rec.Body.String())
+	}
+	listResp.Engines = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	var curView *RouterEngineView
+	for i := range listResp.Engines {
+		if listResp.Engines[i].Kind == "cursor" {
+			curView = &listResp.Engines[i]
+			break
+		}
+	}
+	if curView == nil || !curView.Installed || curView.Bin != "/fake/bin/cursor-agent" || curView.Custom || curView.OverrideCommand != "" {
+		t.Fatalf("cursor view with real cursor-agent wrong: %+v", curView)
+	}
+	rec = engineSwitchRequest(t, srv, http.MethodPost, "/api/super/router/engine",
+		`{"kind":"cursor","confirm":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("switch cursor with cursor-agent = %d body=%s, want 202", rec.Code, rec.Body.String())
+	}
 	waitRouterFilesSettled(t, sp.dir)
 }
 

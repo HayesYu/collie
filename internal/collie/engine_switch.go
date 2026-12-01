@@ -9,11 +9,22 @@ import (
 	"strings"
 )
 
-// routerEngineWebKinds are the web-facing RouterKind values that map to the
-// three native Router-capable agents. Bridge kinds (doubao/cursor/pi/omp) run
-// through `collie _bridge` and are rejected as RouterKind by
-// superSaveSettings; they can never be the Collie router.
-var routerEngineWebKinds = []string{"claude", "codex", "antigravity"}
+// routerEngineWebKinds are the web-facing RouterKind values that can run as
+// the Collie router: the three native Router-capable agents plus Cursor via
+// the built-in ACP bridge (`collie _bridge cursor`). Other bridge kinds
+// (doubao/pi/omp) remain worker-only and are rejected as RouterKind.
+var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor"}
+
+// isRouterKind reports whether a canonical herdr kind is allowed to run as
+// the Collie router.
+func isRouterKind(canon string) bool {
+	for _, webKind := range routerEngineWebKinds {
+		if kinds[webKind] == canon {
+			return true
+		}
+	}
+	return false
+}
 
 // RouterEngineView is one installed, Router-capable engine offered by the
 // Plan B header switcher. Kind is the web Settings.RouterKind value
@@ -78,6 +89,9 @@ func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
 	views := routerEngineViews(s.engineBinLookup())
 	for i := range views {
 		canon := kinds[views[i].Kind]
+		if isBridgeKind(canon) {
+			continue
+		}
 		if ov, _, ok := s.effectiveEngineOverride(canon); ok && strings.TrimSpace(ov.Command) != "" {
 			bin := s.engineCmdLookup(ov.Command)
 			views[i].OverrideCommand = ov.Command
@@ -131,7 +145,7 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	webKind := strings.TrimSpace(body.Kind)
 	canon, ok := kinds[webKind]
 	var plugin *AgentPluginSpec
-	if !ok || isBridgeKind(canon) || !slices.Contains(routerEngineWebKinds, webKind) {
+	if !ok || !slices.Contains(routerEngineWebKinds, webKind) {
 		plugin = s.localStandalonePlugin(webKind)
 		if plugin == nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -149,13 +163,17 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var resolvedBin string
-	if plugin != nil {
+	switch {
+	case plugin != nil:
 		resolvedBin = s.engineCmdLookup(plugin.Command)
-	} else if ov, _, hasOv := s.effectiveEngineOverride(canon); hasOv && strings.TrimSpace(ov.Command) != "" {
-		resolvedBin = s.engineCmdLookup(ov.Command)
-	} else {
-		lookup := s.engineBinLookup()
-		resolvedBin = lookup(binForKind(canon))
+	case !isBridgeKind(canon):
+		if ov, _, hasOv := s.effectiveEngineOverride(canon); hasOv && strings.TrimSpace(ov.Command) != "" {
+			resolvedBin = s.engineCmdLookup(ov.Command)
+		} else {
+			resolvedBin = s.engineBinLookup()(binForKind(canon))
+		}
+	default:
+		resolvedBin = s.engineBinLookup()(binForKind(canon))
 	}
 	if resolvedBin == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{

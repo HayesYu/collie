@@ -407,6 +407,16 @@ func (pm *PeerManager) initIdentity() {
 	default:
 		pm.hubNameConfirmed = false
 	}
+	// Silently upgrade an unconfirmed legacy `<prefix>的边牧` default name
+	// persisted in kv while keeping hubNameConfirmed=false. Confirmed names
+	// (including legacy pre-marker rows treated as confirmed above) are never
+	// modified.
+	if nameFound && !pm.hubNameConfirmed {
+		if migrated, ok := migrateLegacyDefaultHubName(pm.hubName); ok {
+			pm.hubName = migrated
+			_, _ = pm.db.Exec(`INSERT INTO kv(k,v) VALUES('peer_hub_name',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, pm.hubName)
+		}
+	}
 	// The optional one-line bio is stored verbatim (normalized on write); an
 	// absent key simply means the card shows the placeholder.
 	var bio string
@@ -1668,7 +1678,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		return nil, http.StatusBadRequest, fmt.Errorf("配对请求参数不完整或令牌格式无效")
 	}
 	if remoteName == "" {
-		remoteName = "好友的边牧"
+		remoteName = "好友的 Collie"
 	}
 	if r := []rune(remoteName); len(r) > 40 {
 		remoteName = string(r[:40])
@@ -1985,7 +1995,7 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		displayName = strings.TrimSpace(inv.HubName)
 	}
 	if displayName == "" {
-		displayName = "好友的边牧"
+		displayName = "好友的 Collie"
 	}
 	if r := []rune(displayName); len(r) > 40 {
 		displayName = string(r[:40])

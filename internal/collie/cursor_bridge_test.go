@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -678,7 +679,7 @@ for raw in sys.stdin:
 	}
 }
 
-func TestSuperSaveSettingsCursorWorkerOnlyAndParameterizedModel(t *testing.T) {
+func TestSuperSaveSettingsCursorRouterAndParameterizedModel(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "herd.db"))
@@ -699,6 +700,8 @@ func TestSuperSaveSettingsCursorWorkerOnlyAndParameterizedModel(t *testing.T) {
 	payload := map[string]any{
 		"settings": map[string]any{
 			"router_kind":   "cursor",
+			"router_model":  "claude-opus-4-8[context=1m,effort=high,fast=false]",
+			"router_effort": "high",
 			"worker_kind":   "cursor",
 			"worker_model":  "claude-opus-4-8[context=1m,effort=high,fast=false]",
 			"worker_effort": "high",
@@ -715,8 +718,14 @@ func TestSuperSaveSettingsCursorWorkerOnlyAndParameterizedModel(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	got := srv.sup.st.Settings
-	if got.RouterKind != "claude" {
-		t.Fatalf("RouterKind = %q, want claude (cursor forbidden as router)", got.RouterKind)
+	if got.RouterKind != "cursor" {
+		t.Fatalf("RouterKind = %q, want cursor", got.RouterKind)
+	}
+	if got.RouterModel != "claude-opus-4-8[context=1m,effort=high,fast=false]" {
+		t.Fatalf("RouterModel = %q, want parameterized Cursor model preserved", got.RouterModel)
+	}
+	if got.RouterEffort != "" {
+		t.Fatalf("RouterEffort = %q, want empty for cursor", got.RouterEffort)
 	}
 	if got.WorkerKind != "cursor" {
 		t.Fatalf("WorkerKind = %q, want cursor", got.WorkerKind)
@@ -726,6 +735,227 @@ func TestSuperSaveSettingsCursorWorkerOnlyAndParameterizedModel(t *testing.T) {
 	}
 	if got.WorkerEffort != "" {
 		t.Fatalf("WorkerEffort = %q, want empty for cursor", got.WorkerEffort)
+	}
+
+	// Legacy/CLI alias "cursor-agent" normalizes to "cursor".
+	payloadAlias := map[string]any{
+		"settings": map[string]any{
+			"router_kind":  "cursor-agent",
+			"router_model": "gpt-5.3-codex",
+			"worker_kind":  "cursor",
+			"worker_cwd":   dir,
+			"notify_level": "quiet",
+			"dream_at":     "04:00",
+		},
+	}
+	rawAlias, _ := json.Marshal(payloadAlias)
+	reqAlias := httptest.NewRequest(http.MethodPost, "/api/super/settings", bytes.NewReader(rawAlias))
+	recAlias := httptest.NewRecorder()
+	srv.superSaveSettings(recAlias, reqAlias)
+	if recAlias.Code != 200 {
+		t.Fatalf("alias status = %d, body = %s", recAlias.Code, recAlias.Body.String())
+	}
+	if srv.sup.st.Settings.RouterKind != "cursor" {
+		t.Fatalf("alias RouterKind = %q, want cursor", srv.sup.st.Settings.RouterKind)
+	}
+	waitRouterFilesSettled(t, dir)
+}
+
+func TestCursorRouterLaunchArgsScreenErrorAndHandoverSession(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st := defaultState(dir)
+	st.Settings.RouterKind = "cursor"
+	st.Settings.RouterModel = "claude-opus-4-8[context=1m,effort=high,fast=false]"
+	st.Settings.RouterEffort = "high"
+	st.Settings.AskPermissions = false
+	srv := &Server{
+		home:  dir,
+		herdr: &Herdr{local: &Machine{Local: true, Name: "hub", Home: dir}, remote: map[string]*Machine{}},
+	}
+	sp := &Super{s: srv, dir: dir, db: db, st: st, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+
+	// Launch args pass --model and --force (bypass), never --effort.
+	args := sp.routerArgsLocked()
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--model claude-opus-4-8[context=1m,effort=high,fast=false]") {
+		t.Fatalf("routerArgsLocked missing --model: %v", args)
+	}
+	if !strings.Contains(joined, "--force") {
+		t.Fatalf("routerArgsLocked missing --force when AskPermissions=false: %v", args)
+	}
+	if strings.Contains(joined, "--effort") {
+		t.Fatalf("routerArgsLocked must not pass --effort for cursor: %v", args)
+	}
+
+	launch := routerLaunchOf(st.Settings)
+	if launch.Kind != "cursor" || launch.Model != st.Settings.RouterModel || launch.Effort != "" || launch.AskPermissions {
+		t.Fatalf("routerLaunchOf mismatch: %+v", launch)
+	}
+	if win := sp.routerWindowLocked(); win != 1000000 {
+		t.Fatalf("routerWindowLocked for context=1m = %d, want 1000000", win)
+	}
+
+	// ACP bridge echoes "> [collie] ..." as turn boundary; errors before it
+	// must not trip routerScreenError on a later clean turn.
+	cleanTurn := strings.Join([]string{
+		"> [collie] earlier turn",
+		"⚠ Error: transient 502 from earlier turn",
+		"> [collie] new turn without reply suffix",
+		"Done silently.",
+	}, "\n")
+	if got := routerScreenError(cleanTurn); got != "" {
+		t.Fatalf("routerScreenError falsely matched stale error: %q", got)
+	}
+	failedTurn := strings.Join([]string{
+		"> [collie] current turn",
+		"⚠ Error: 401 Unauthorized: token expired",
+	}, "\n")
+	if got := routerScreenError(failedTurn); !strings.Contains(got, "401 Unauthorized") {
+		t.Fatalf("routerScreenError missed current turn error: %q", got)
+	}
+
+	// routerContextUsage resolves Cursor bridge transcript, parses real usage,
+	// and backfills session ID when a.Session is empty via .panes metadata.
+	sid := "cur-router-1111-2222-3333"
+	trDir := filepath.Join(dir, "transcripts", "cursor")
+	if err := os.MkdirAll(trDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trPath := filepath.Join(trDir, sid+".jsonl")
+	trLine := `{"ts":"2026-11-30T10:00:00Z","type":"usage","input_tokens":120000,"output_tokens":3000}` + "\n"
+	if err := os.WriteFile(trPath, []byte(trLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeACPPaneMeta(trDir, acpPaneMeta{
+		PaneID:    "pane-cur-router",
+		SessionID: sid,
+		Path:      trPath,
+		Cwd:       sp.routerDir(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	u, resolvedSess := sp.routerContextUsage(liveAgent{Kind: "cursor", Pane: "pane-cur-router"}, 200000)
+	if resolvedSess != sid {
+		t.Fatalf("routerContextUsage session = %q, want %q", resolvedSess, sid)
+	}
+	if u.Used != 123000 || u.Window != 200000 || u.Pct() != 61 {
+		t.Fatalf("routerContextUsage = %+v (pct=%d), want used=123000 window=200000 pct=61", u, u.Pct())
+	}
+}
+
+func TestACPBridgePersistsUsageToTranscript(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	tmp := t.TempDir()
+	collieHome := filepath.Join(tmp, "collie")
+	trDir := filepath.Join(collieHome, "transcripts", "cursor")
+	if err := os.MkdirAll(trDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeCursor := filepath.Join(tmp, "fake-cursor-usage")
+	script := `#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+turn = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "cur-usage-sess-01"}})
+    elif method == "session/prompt":
+        turn += 1
+        if turn == 1:
+            # Turn 1: emits ACP standard usage_update notification (authoritative window + used)
+            # alongside cumulative PromptResponse.usage that must NOT clobber usage_update.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "cur-usage-sess-01",
+                    "update": {"sessionUpdate": "usage_update", "used": 80000, "size": 200000},
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 190000, "outputTokens": 500}}})
+        else:
+            # Turn 2: no usage_update, only PromptResponse.usage -> bridge persists it and
+            # contextUsage carries forward the 200k window from Turn 1.
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 120000, "cachedReadTokens": 10000, "outputTokens": 2000}}})
+`
+	if err := os.WriteFile(fakeCursor, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Run Turn 1 only first to verify usage_update wins over PromptResponse.usage.
+	b1 := &acpBridge{
+		provider: cursorProvider{},
+		cfg: acpBridgeConfig{
+			Cwd:        tmp,
+			CollieHome: collieHome,
+			Bin:        fakeCursor,
+			Bypass:     true,
+		},
+		paneID:        "pane-usage-1",
+		transcriptDir: trDir,
+		stdin:         strings.NewReader("first prompt\n"),
+		stdout:        &out,
+		stderr:        &out,
+	}
+	if err := b1.run(ctx); err != nil {
+		t.Fatalf("b1.run failed: %v\n%s", err, out.String())
+	}
+	logPath := filepath.Join(trDir, "cur-usage-sess-01.jsonl")
+	if u := contextUsage(logPath, "cursor", 200000); u.Used != 80000 || u.Window != 200000 || u.Pct() != 40 {
+		t.Fatalf("after turn 1 usage_update: got %+v (pct=%d), want used=80000 window=200000 pct=40", u, u.Pct())
+	}
+
+	// Run two turns together to verify Turn 2 PromptResponse.usage persists and lifts pct to 66%.
+	_ = os.Remove(logPath)
+	out.Reset()
+	b2 := &acpBridge{
+		provider: cursorProvider{},
+		cfg: acpBridgeConfig{
+			Cwd:        tmp,
+			CollieHome: collieHome,
+			Bin:        fakeCursor,
+			Bypass:     true,
+		},
+		paneID:        "pane-usage-2",
+		transcriptDir: trDir,
+		stdin:         strings.NewReader("turn one\nturn two\n"),
+		stdout:        &out,
+		stderr:        &out,
+	}
+	if err := b2.run(ctx); err != nil {
+		t.Fatalf("b2.run failed: %v\n%s", err, out.String())
+	}
+	if u := contextUsage(logPath, "cursor", 200000); u.Used != 132000 || u.Window != 200000 || u.Pct() != 66 {
+		t.Fatalf("after turn 2 prompt usage: got %+v (pct=%d), want used=132000 window=200000 pct=66", u, u.Pct())
 	}
 }
 

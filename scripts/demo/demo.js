@@ -160,7 +160,7 @@
     },
   });
   let demoPeersEnabled = true;
-  let demoPeerHubName = "Alex的边牧";
+  let demoPeerHubName = "Alex 的 Collie";
   let demoPeerHubBio = "帮你放牧一群 Agent 的边牧｜盯进度、收结论，只把关键决策端给你";
   let demoPeerCardCode = "DEMO2026CARD";
   const demoPeerHubID = "hub_4c8e91a2d301";
@@ -190,7 +190,7 @@
     {
       id: "sam",
       hub_id: "hub_9f2a4c8e1d7b",
-      name: "Sam的边牧",
+      name: "Sam 的 Collie",
       avatar: "avatars/pine.png",
       note: "擅长把复杂系统讲清楚，偏好结论先行",
       addrs: ["http://192.168.1.42:7788"],
@@ -207,7 +207,7 @@
     {
       id: "lin",
       hub_id: "hub_3b7e1d5c8a20",
-      name: "Lin的边牧",
+      name: "Lin 的 Collie",
       avatar: "avatars/plum.png",
       note: "",
       addrs: ["http://192.168.1.58:7788"],
@@ -224,7 +224,7 @@
     {
       id: "zhou",
       hub_id: "hub_6e1c9a47b0d3",
-      name: "周远的边牧",
+      name: "周远的 Collie",
       avatar: "avatars/terracotta.png",
       note: "线上问题找我，Go / 分布式 / 可观测",
       addrs: ["http://192.168.1.77:7788"],
@@ -1404,7 +1404,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (peerPingM && method === "POST") {
       const pid = decodeURIComponent(peerPingM[1]);
       const target = demoPeers.find((x) => x.id === pid);
-      return json({ ok: true, peer_id: pid, addr: target?.primary_addr || "http://192.168.1.42:7788", latency_ms: 12, remote_name: target?.name || "Sam的边牧", remote_version: "v0.3.11", protocol_ver: 1 });
+      return json({ ok: true, peer_id: pid, addr: target?.primary_addr || "http://192.168.1.42:7788", latency_ms: 12, remote_name: target?.name || "Sam 的 Collie", remote_version: "v0.3.11", protocol_ver: 1 });
     }
     const peerBlockDelM = /^\/api\/super\/peers\/blocklist\/([^/]+)$/.exec(p);
     if (peerBlockDelM && method === "DELETE") {

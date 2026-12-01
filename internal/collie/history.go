@@ -262,9 +262,7 @@ func (s *Server) deleteHistory(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getTranscript(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	kind, session := q.Get("kind"), q.Get("session")
-	if kind == "antigravity" {
-		kind = "agy"
-	}
+	kind = normalizeRouterLiveKind(kind)
 	if session == "" || strings.ContainsAny(session, "/\\*?[") {
 		writeJSON(w, 400, map[string]any{"error": "bad session"})
 		return

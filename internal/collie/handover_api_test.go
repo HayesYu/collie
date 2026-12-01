@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -122,5 +124,104 @@ func TestHandoverPromptAndUsageHelper(t *testing.T) {
 	}
 	if u.Pct() != 0 {
 		t.Fatalf("usage = %+v, want zero without transcript", u)
+	}
+}
+
+func TestRouterContextUsageAndHandoverBridgeAndACPPlugin(t *testing.T) {
+	t.Parallel()
+	srv, sp := newHandoverTestSuper(t)
+
+	// Register a local standalone ACP plugin and a standalone TUI plugin.
+	agentsDir := filepath.Join(sp.dir, "agents")
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "custom-acp.json"),
+		[]byte(`{"id":"custom-acp","label":"Custom ACP","protocol":"acp","command":"/bin/true"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "custom-tui.json"),
+		[]byte(`{"id":"custom-tui","label":"Custom TUI","protocol":"tui","command":"/bin/true"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if !isACPBridgeRouterKind(srv, "cursor") {
+		t.Fatal("cursor must be treated as an ACP bridge router kind")
+	}
+	if !isACPBridgeRouterKind(srv, "custom-acp") {
+		t.Fatal("standalone ACP plugin must be treated as an ACP bridge router kind")
+	}
+	if isACPBridgeRouterKind(srv, "custom-tui") {
+		t.Fatal("standalone TUI plugin must not be treated as an ACP bridge router kind")
+	}
+	if isACPBridgeRouterKind(srv, "claude") {
+		t.Fatal("native claude must not be treated as an ACP bridge router kind")
+	}
+
+	// 1) Built-in Cursor router with empty a.Session backfills session from .panes
+	// and computes non-zero usage percentage from bridge JSONL.
+	curSID := "cur-ho-001"
+	curDir := filepath.Join(sp.dir, "transcripts", "cursor")
+	if err := os.MkdirAll(curDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	curLog := filepath.Join(curDir, curSID+".jsonl")
+	if err := os.WriteFile(curLog, []byte(`{"type":"usage","used":140000,"window":200000}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeACPPaneMeta(curDir, acpPaneMeta{
+		PaneID:    "w1:p-cur",
+		SessionID: curSID,
+		Path:      curLog,
+		Cwd:       sp.routerDir(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uCur, sessCur := sp.routerContextUsage(liveAgent{Kind: "cursor-agent", Pane: "w1:p-cur"}, 200000)
+	if sessCur != curSID || uCur.Used != 140000 || uCur.Window != 200000 || uCur.Pct() != 70 {
+		t.Fatalf("cursor routerContextUsage = (%+v, %q), want used=140000 window=200000 pct=70 sid=%q", uCur, sessCur, curSID)
+	}
+
+	// 2) Local standalone ACP plugin router with empty a.Session backfills session
+	// from .panes and computes real context usage via format="acp".
+	plugSID := "plug-ho-002"
+	plugDir := filepath.Join(sp.dir, "transcripts", "custom-acp")
+	if err := os.MkdirAll(plugDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plugLog := filepath.Join(plugDir, plugSID+".jsonl")
+	if err := os.WriteFile(plugLog, []byte(`{"type":"usage","input_tokens":150000,"output_tokens":4000}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeACPPaneMeta(plugDir, acpPaneMeta{
+		PaneID:    "w2:p-plug",
+		SessionID: plugSID,
+		Path:      plugLog,
+		Cwd:       sp.routerDir(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	uPlug, sessPlug := sp.routerContextUsage(liveAgent{Kind: "custom-acp", Pane: "w2:p-plug"}, 200000)
+	if sessPlug != plugSID || uPlug.Used != 154000 || uPlug.Window != 200000 || uPlug.Pct() != 77 {
+		t.Fatalf("acp plugin routerContextUsage = (%+v, %q), want used=154000 window=200000 pct=77 sid=%q", uPlug, sessPlug, plugSID)
+	}
+
+	// 3) Cursor routerWindowLocked never bleeds ~/.claude/settings.json 1M setting
+	// onto standard Cursor models, while honoring Cursor's context=1m parameter.
+	if err := os.MkdirAll(filepath.Join(srv.home, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srv.home, ".claude", "settings.json"),
+		[]byte(`{"model":"claude-opus[1m]"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sp.st.Settings.RouterKind = "cursor"
+	sp.st.Settings.RouterModel = "gpt-5.3-codex"
+	if win := sp.routerWindowLocked(); win != 200000 {
+		t.Fatalf("cursor standard model window = %d, want 200000 (must not bleed claude settings)", win)
+	}
+	sp.st.Settings.RouterModel = "claude-opus-4-8[context=1m,effort=high,fast=false]"
+	if win := sp.routerWindowLocked(); win != 1000000 {
+		t.Fatalf("cursor context=1m model window = %d, want 1000000", win)
 	}
 }

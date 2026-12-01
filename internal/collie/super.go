@@ -339,12 +339,19 @@ func (sp *Super) Reply(thread, text, reID string, options []string, check ...boo
 
 // ReplyFiles posts Collie's message with optional attached deliverable file paths.
 func (sp *Super) ReplyFiles(thread, text, reID string, options []string, check bool, files []string) (*Entry, string) {
+	return sp.ReplyWithSource(thread, text, reID, options, check, files, SourceMeta{})
+}
+
+// ReplyWithSource posts Collie's message with optional deliverable file paths
+// and optional external source badge metadata (source_label + http(s) source_url + source_handoff).
+func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, check bool, files []string, src SourceMeta) (*Entry, string) {
 	text = strings.TrimSpace(text)
 	if thread == "" {
 		thread = mainThread
 	}
 	opts := cleanOptions(options)
 	fs := cleanFiles(files)
+	sm := cleanSourceMeta(src)
 	sp.mu.Lock()
 	limit := sp.st.Settings.ReplyChars
 	re := sp.quoteLocked(reID)
@@ -363,6 +370,9 @@ func (sp *Super) ReplyFiles(thread, text, reID string, options []string, check b
 	}
 	peerRef, suppressMention := sp.peerReplyMetaLocked(reID, re)
 	e := sp.addEntryReplyLocked("collie", thread, text, peerRef, "", re, opts, check, fs...)
+	e.SourceLabel = sm.Label
+	e.SourceURL = sm.URL
+	e.SourceHandoff = sm.Handoff
 	if suppressMention {
 		e.suppressFeishuMention = true
 		if len(sp.notifyBuf) > 0 && sp.notifyBuf[len(sp.notifyBuf)-1].entryID == e.ID {
@@ -1949,14 +1959,16 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, label, by, machine, model,
 			have = localAgents(sp.s.home, false)
 		}
 		hasOverride := false
-		if m.Local {
-			if ov, ok := sp.st.Settings.EngineOverrides[canon]; ok && strings.TrimSpace(ov.Command) != "" && resolvePluginCommand(ov.Command, sp.s.home) != "" {
-				hasOverride = true
-			} else if fp := sp.s.localBuiltinOverridePlugin(canon); fp != nil && resolvePluginCommand(fp.Command, sp.s.home) != "" {
+		if !isBridgeKind(canon) {
+			if m.Local {
+				if ov, ok := sp.st.Settings.EngineOverrides[canon]; ok && strings.TrimSpace(ov.Command) != "" && resolvePluginCommand(ov.Command, sp.s.home) != "" {
+					hasOverride = true
+				} else if fp := sp.s.localBuiltinOverridePlugin(canon); fp != nil && resolvePluginCommand(fp.Command, sp.s.home) != "" {
+					hasOverride = true
+				}
+			} else if ov, ok := sp.st.Settings.EngineOverrides[canon]; ok && strings.TrimSpace(ov.Command) != "" {
 				hasOverride = true
 			}
-		} else if ov, ok := sp.st.Settings.EngineOverrides[canon]; ok && strings.TrimSpace(ov.Command) != "" {
-			hasOverride = true
 		}
 		if !hasOverride && have != nil && !slices.Contains(have, canon) {
 			sp.mu.Unlock()
@@ -2754,13 +2766,29 @@ func (sp *Super) quoteLocked(id string) *Quote {
 			return nil
 		}
 		if e.Role == "user" {
-			return &Quote{Entry: e.ID, Who: "你", Text: humanText(e.Text)}
+			sm := cleanSourceMeta(SourceMeta{Label: e.SourceLabel, URL: e.SourceURL, Handoff: e.SourceHandoff})
+			return &Quote{
+				Entry:         e.ID,
+				Who:           "你",
+				Text:          humanText(e.Text),
+				SourceLabel:   sm.Label,
+				SourceURL:     sm.URL,
+				SourceHandoff: sm.Handoff,
+			}
 		}
 		if !allowAny {
 			return nil
 		}
 		if e.Role == "collie" {
-			return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
+			sm := cleanSourceMeta(SourceMeta{Label: e.SourceLabel, URL: e.SourceURL, Handoff: e.SourceHandoff})
+			return &Quote{
+				Entry:         e.ID,
+				Who:           "Collie",
+				Text:          clip(e.Text, 600),
+				SourceLabel:   sm.Label,
+				SourceURL:     sm.URL,
+				SourceHandoff: sm.Handoff,
+			}
 		}
 		if e.Role == "event" {
 			who, worker, text := "事件", "", strings.TrimSpace(e.Text)
@@ -2845,15 +2873,41 @@ func (sp *Super) collieQuoteLocked(id string) *Quote {
 	}
 	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
 		if e := sp.st.Entries[i]; e.ID == id && e.Role == "collie" {
-			return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
+			sm := cleanSourceMeta(SourceMeta{Label: e.SourceLabel, URL: e.SourceURL, Handoff: e.SourceHandoff})
+			return &Quote{
+				Entry:         e.ID,
+				Who:           "Collie",
+				Text:          clip(e.Text, 600),
+				SourceLabel:   sm.Label,
+				SourceURL:     sm.URL,
+				SourceHandoff: sm.Handoff,
+			}
 		}
 	}
 	if sp.db != nil {
-		var raw string
+		var raw, colSourceLabel, colSourceURL string
+		var colSourceHandoff int
 		var e Entry
-		if sp.db.QueryRow(`SELECT data FROM entries WHERE id = ?`, id).Scan(&raw) == nil &&
+		if sp.db.QueryRow(`SELECT data, source_label, source_url, source_handoff FROM entries WHERE id = ?`, id).Scan(&raw, &colSourceLabel, &colSourceURL, &colSourceHandoff) == nil &&
 			json.Unmarshal([]byte(raw), &e) == nil && e.Role == "collie" {
-			return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
+			if e.SourceLabel == "" {
+				e.SourceLabel = colSourceLabel
+			}
+			if e.SourceURL == "" {
+				e.SourceURL = colSourceURL
+			}
+			if !e.SourceHandoff && colSourceHandoff != 0 {
+				e.SourceHandoff = true
+			}
+			sm := cleanSourceMeta(SourceMeta{Label: e.SourceLabel, URL: e.SourceURL, Handoff: e.SourceHandoff})
+			return &Quote{
+				Entry:         e.ID,
+				Who:           "Collie",
+				Text:          clip(e.Text, 600),
+				SourceLabel:   sm.Label,
+				SourceURL:     sm.URL,
+				SourceHandoff: sm.Handoff,
+			}
 		}
 	}
 	return nil
@@ -2871,11 +2925,26 @@ func (sp *Super) sayQuoteLocked(id string) *Quote {
 	if e == nil {
 		return nil
 	}
+	sm := cleanSourceMeta(SourceMeta{Label: e.SourceLabel, URL: e.SourceURL, Handoff: e.SourceHandoff})
 	switch e.Role {
 	case "collie":
-		return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
+		return &Quote{
+			Entry:         e.ID,
+			Who:           "Collie",
+			Text:          clip(e.Text, 600),
+			SourceLabel:   sm.Label,
+			SourceURL:     sm.URL,
+			SourceHandoff: sm.Handoff,
+		}
 	case "user":
-		return &Quote{Entry: e.ID, Who: "你", Text: humanText(e.Text)}
+		return &Quote{
+			Entry:         e.ID,
+			Who:           "你",
+			Text:          humanText(e.Text),
+			SourceLabel:   sm.Label,
+			SourceURL:     sm.URL,
+			SourceHandoff: sm.Handoff,
+		}
 	default:
 		return nil
 	}
@@ -3080,15 +3149,26 @@ func (sp *Super) ClapEntry(entryID string, delta int, setVal *int) (int, bool, e
 		}
 	}
 	if target == nil && sp.db != nil {
-		var raw string
-		var colClaps int
-		if err := sp.db.QueryRow(`SELECT data, claps FROM entries WHERE id = ?`, id).Scan(&raw, &colClaps); err == nil {
+		var raw, colSourceLabel, colSourceURL string
+		var colClaps, colSourceHandoff int
+		if err := sp.db.QueryRow(`SELECT data, claps, source_label, source_url, source_handoff FROM entries WHERE id = ?`, id).Scan(&raw, &colClaps, &colSourceLabel, &colSourceURL, &colSourceHandoff); err == nil {
 			var e Entry
 			if json.Unmarshal([]byte(raw), &e) == nil {
 				if colClaps > 0 && e.Claps == 0 {
 					e.Claps = colClaps
 				}
 				e.Claps = clampClaps(e.Claps)
+				if e.SourceLabel == "" && colSourceLabel != "" {
+					e.SourceLabel = colSourceLabel
+				}
+				if e.SourceURL == "" && colSourceURL != "" {
+					e.SourceURL = colSourceURL
+				}
+				if !e.SourceHandoff && colSourceHandoff != 0 {
+					e.SourceHandoff = true
+				}
+				sm := cleanSourceMeta(SourceMeta{Label: e.SourceLabel, URL: e.SourceURL, Handoff: e.SourceHandoff})
+				e.SourceLabel, e.SourceURL, e.SourceHandoff = sm.Label, sm.URL, sm.Handoff
 				target = &e
 			}
 		}
@@ -3244,20 +3324,84 @@ const (
 )
 
 var (
-	searchCodeFenceRe   = regexp.MustCompile("(?s)```[^\\n`]*\\n?(.*?)(?:```|$)")
-	searchLinkKeepURLRe = regexp.MustCompile(`\[([^\]\n]+)\]\(([^)\n]+)\)`)
-	searchQuoteLeadRe   = regexp.MustCompile(`^\s*[#>*•]+\s+`)
-	searchBulletRe      = regexp.MustCompile(`^\s*-\s+`)
+	searchCodeFenceRe     = regexp.MustCompile("(?s)```[^\\n`]*\\n?(.*?)(?:```|$)")
+	searchLinkKeepURLRe   = regexp.MustCompile(`\[([^\]\n]+)\]\(([^)\n]+)\)`)
+	searchQuoteLeadRe     = regexp.MustCompile(`^\s*[#>*•]+\s+`)
+	searchBulletRe        = regexp.MustCompile(`^\s*-\s+`)
+	searchWorkerChatterRe = regexp.MustCompile(`\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$`)
 )
 
-func searchableEntry(e *Entry, thread string) bool {
-	if e == nil || e.ID == "" || (e.Role != "user" && e.Role != "collie") {
+func entryInThread(e *Entry, thread string) bool {
+	if e == nil || e.ID == "" {
 		return false
 	}
 	if thread == mainThread {
 		return e.Thread == "" || e.Thread == mainThread
 	}
 	return e.Thread == thread
+}
+
+func searchableEntry(e *Entry, thread string) bool {
+	if e == nil || e.ID == "" || (e.Role != "user" && e.Role != "collie") {
+		return false
+	}
+	return entryInThread(e, thread)
+}
+
+// isHiddenMainEntry mirrors the frontend's isHiddenSuperEntry so main-chat
+// search never returns an un-jumpable hidden target.
+func isHiddenMainEntry(e *Entry) bool {
+	if e == nil || e.ID == "" {
+		return true
+	}
+	if e.Role == "user" && e.InPlace && e.Re != nil && e.Re.Entry != "" {
+		return true
+	}
+	if e.Ref == routerName && e.Tone == "info" && e.Role != "user" && e.Role != "collie" {
+		return true
+	}
+	if e.Role == "event" && e.Ref != "" && e.Ref != routerName &&
+		(e.Tone == "done" || e.Tone == "info" || e.Tone == "blocked") &&
+		searchWorkerChatterRe.MatchString(e.Text) {
+		return true
+	}
+	return false
+}
+
+// resolveSearchTarget maps a matched entry to the visible DOM entry ID it
+// renders under in chat:main. Normal entries map to themselves; hidden in_place
+// user replies walk re.entry until reaching their visible parent bubble.
+func resolveSearchTarget(e *Entry, byID map[string]*Entry, thread string) (string, bool) {
+	if e == nil || e.ID == "" {
+		return "", false
+	}
+	if thread != mainThread {
+		return e.ID, true
+	}
+	if !isHiddenMainEntry(e) {
+		return e.ID, true
+	}
+	if e.Role != "user" || !e.InPlace || e.Re == nil || e.Re.Entry == "" {
+		return "", false
+	}
+	seen := map[string]bool{e.ID: true}
+	cur := e.Re.Entry
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		parent := byID[cur]
+		if parent == nil || !entryInThread(parent, thread) {
+			return "", false
+		}
+		if !isHiddenMainEntry(parent) {
+			return parent.ID, true
+		}
+		if parent.Role == "user" && parent.InPlace && parent.Re != nil && parent.Re.Entry != "" {
+			cur = parent.Re.Entry
+			continue
+		}
+		return "", false
+	}
+	return "", false
 }
 
 func toLowerRunes(s string) []rune {
@@ -3334,6 +3478,11 @@ func cleanSearchText(e *Entry, includeURLs bool) string {
 	}
 	if includeURLs && len(e.Options) > 0 {
 		parts = append(parts, strings.Join(e.Options, " / "))
+	}
+	if includeURLs {
+		if sl := cleanSourceLabel(e.SourceLabel); sl != "" {
+			parts = append(parts, sl)
+		}
 	}
 	out := oneLine(strings.Join(parts, " "))
 	if out == "" {
@@ -3433,6 +3582,7 @@ func (sp *Super) Search(thread, query string, limit int) SearchResult {
 	sp.mu.Unlock()
 
 	seenID := make(map[string]bool, len(mem))
+	allByID := make(map[string]*Entry, len(mem))
 	var candidates []*Entry
 	for i := len(mem) - 1; i >= 0; i-- {
 		e := mem[i]
@@ -3440,8 +3590,11 @@ func (sp *Super) Search(thread, query string, limit int) SearchResult {
 			continue
 		}
 		seenID[e.ID] = true
-		if searchableEntry(e, thread) {
-			candidates = append(candidates, e)
+		if entryInThread(e, thread) {
+			allByID[e.ID] = e
+			if searchableEntry(e, thread) {
+				candidates = append(candidates, e)
+			}
 		}
 	}
 	if sp.db != nil {
@@ -3450,18 +3603,26 @@ func (sp *Super) Search(thread, query string, limit int) SearchResult {
 				continue
 			}
 			seenID[e.ID] = true
-			if searchableEntry(e, thread) {
-				candidates = append(candidates, e)
+			if entryInThread(e, thread) {
+				allByID[e.ID] = e
+				if searchableEntry(e, thread) {
+					candidates = append(candidates, e)
+				}
 			}
 		}
 	}
 
 	type hitPair struct {
-		e       *Entry
-		snippet string
+		e        *Entry
+		snippet  string
+		targetID string
 	}
 	var hits []hitPair
 	for _, e := range candidates {
+		targetID, okTarget := resolveSearchTarget(e, allByID, thread)
+		if !okTarget {
+			continue
+		}
 		clean := cleanSearchText(e, false)
 		snip, ok := matchTermsSnippet(clean, terms)
 		if !ok {
@@ -3471,7 +3632,7 @@ func (sp *Super) Search(thread, query string, limit int) SearchResult {
 			}
 		}
 		if ok {
-			hits = append(hits, hitPair{e: e, snippet: snip})
+			hits = append(hits, hitPair{e: e, snippet: snip, targetID: targetID})
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool {
@@ -3488,12 +3649,21 @@ func (sp *Super) Search(thread, query string, limit int) SearchResult {
 	}
 	res := make([]SearchHit, len(hits))
 	for i, h := range hits {
-		res[i] = SearchHit{
-			ID:      h.e.ID,
-			Role:    h.e.Role,
-			At:      h.e.At,
-			Snippet: h.snippet,
+		sm := cleanSourceMeta(SourceMeta{Label: h.e.SourceLabel, URL: h.e.SourceURL, Handoff: h.e.SourceHandoff})
+		hit := SearchHit{
+			ID:            h.e.ID,
+			Role:          h.e.Role,
+			At:            h.e.At,
+			Snippet:       h.snippet,
+			SourceLabel:   sm.Label,
+			SourceURL:     sm.URL,
+			SourceHandoff: sm.Handoff,
 		}
+		if h.e.InPlace && h.targetID != "" && h.targetID != h.e.ID {
+			hit.InPlace = true
+			hit.TargetID = h.targetID
+		}
+		res[i] = hit
 	}
 	return SearchResult{
 		Query:   q,
@@ -3897,7 +4067,7 @@ func routerScreenError(screen string) string {
 	// Only look at what the agent printed after our prompt, never at the event text itself.
 	start := 0
 	for i, l := range lines {
-		if strings.Contains(l, "collie reply") || strings.Contains(l, " reply`") || strings.Contains(l, "only when the human needs a response") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) {
+		if strings.Contains(l, "collie reply") || strings.Contains(l, " reply`") || strings.Contains(l, "only when the human needs a response") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) || strings.HasPrefix(strings.TrimSpace(l), "> [collie]") {
 			start = i + 1
 		}
 	}
@@ -4136,8 +4306,10 @@ func routerLaunchOf(st Settings) routerLaunchConfig {
 		}
 	}
 	ovCmd := ""
-	if ov, ok := st.EngineOverrides[k]; ok {
-		ovCmd = strings.TrimSpace(ov.Command)
+	if !isBridgeKind(k) {
+		if ov, ok := st.EngineOverrides[k]; ok {
+			ovCmd = strings.TrimSpace(ov.Command)
+		}
 	}
 	return routerLaunchConfig{
 		Kind:           k,

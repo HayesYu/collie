@@ -231,7 +231,7 @@ function runJoinPage({ hash = "", savedHub = null, lang = "zh-CN", userAgent = "
 // 1) Compact v2 permanent card (#2.<b64>): auto http:// prefix + https:// preserved + web+collie://join/2.<b64> + collie-peer://v2/<b64>
 const v2Obj = {
   h: "hub_demo002",
-  n: "Alex的边牧",
+  n: "Alex 的 Collie",
   a: ["198.51.100.12:7788", "[2001:db8::12]:7788", "https://collie.example.com"],
   t: "TOKEN_V2_DEMO",
 };
@@ -248,8 +248,8 @@ assert.deepEqual(stV2.payload.addrs, [
   "https://collie.example.com",
 ]);
 assert.equal(runV2.J.buildPwaLaunchUrl(stV2), "web+collie://join/2." + v2B64);
-assert.equal(runV2.getEl("card-title").textContent, "Alex的边牧 邀请你成为好狗友");
-assert.equal(runV2.ctx.document.title, "Alex的边牧 · Collie 好狗友邀请");
+assert.equal(runV2.getEl("card-title").textContent, "Alex 的 Collie 邀请你成为好狗友");
+assert.equal(runV2.ctx.document.title, "Alex 的 Collie · Collie 好狗友邀请");
 assert.equal(runV2.getEl("meta-hub-id").textContent, "hub_demo002");
 assert.equal(runV2.getEl("open-section").hidden, false);
 assert.equal(runV2.getEl("mode-node").checked, true, "default preset should be local Node proxy 127.0.0.1:17788");

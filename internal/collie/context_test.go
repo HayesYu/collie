@@ -26,6 +26,39 @@ func TestContextUsage(t *testing.T) {
 	if u := contextUsage(cx, "codex", 0); u.Used != 21619 || u.Window != 475000 || u.Pct() != 4 {
 		t.Fatalf("codex: %+v", u)
 	}
+
+	// ACP bridge transcripts (built-in cursor and standalone local ACP plugins):
+	// 1) Token counts without an explicit window use fallbackWindow (default 200k).
+	cur := filepath.Join(dir, "cursor.jsonl")
+	os.WriteFile(cur, []byte(`{"type":"user","text":"we should inspect usage later"}
+{"type":"assistant_chunk","text":"checking usage now"}
+{"ts":"2026-11-30T10:00:00Z","type":"usage","input_tokens":12000,"output_tokens":300}
+`), 0o600)
+	if u := contextUsage(cur, "cursor", 200000); u.Used != 12300 || u.Window != 200000 || u.Pct() != 6 {
+		t.Fatalf("cursor token usage: %+v", u)
+	}
+	if u := contextUsage(cur, "cursor", 1000000); u.Used != 12300 || u.Window != 1000000 || u.Pct() != 1 {
+		t.Fatalf("cursor 1m fallback window: %+v", u)
+	}
+
+	// 2) Explicit window/size from ACP usage_update is preserved and carried forward
+	// across subsequent usage records that omit window.
+	acp := filepath.Join(dir, "plugin.jsonl")
+	os.WriteFile(acp, []byte(`{"type":"usage","used":53000,"size":1000000}
+{"type":"usage","usage":{"inputTokens":600000,"cachedReadTokens":50000,"outputTokens":2000}}
+`), 0o600)
+	if u := contextUsage(acp, "acp", 200000); u.Used != 652000 || u.Window != 1000000 || u.Pct() != 65 {
+		t.Fatalf("acp carry-forward window: %+v", u)
+	}
+
+	// 3) Transcript without any usage records stays zero (never guesses from prose).
+	plain := filepath.Join(dir, "plain.jsonl")
+	os.WriteFile(plain, []byte(`{"type":"user","text":"usage is 99%"}
+{"type":"assistant_chunk","text":"ok"}
+`), 0o600)
+	if u := contextUsage(plain, "cursor", 200000); u.Used != 0 || u.Window != 0 || u.Pct() != 0 {
+		t.Fatalf("plain acp transcript must stay zero: %+v", u)
+	}
 }
 
 func TestCollieBody(t *testing.T) {

@@ -205,8 +205,15 @@ func TestMorningBriefZeroTokenGateSignalsAndDedup(t *testing.T) {
 		t.Fatalf("same-day dedup failed after skip: %+v", ts)
 	}
 
-	// Day 2 (2026-11-24 09:05): signal (a) open task triggers morning brief once.
+	// Day 2 (2026-11-24 09:05): signal (a) open task triggers morning brief once,
+	// including today's scheduled custom timer and upgraded 4-part prompt rules.
 	day2 := time.Date(2026, 11, 24, 9, 5, 0, 0, loc)
+	sp.mu.Lock()
+	sp.st.Timers = append(sp.st.Timers, &Timer{
+		ID: "tm1", Spec: "daily 14:00", Text: "检查构建与回归进度", Enabled: true,
+		NextRun: time.Date(2026, 11, 24, 14, 0, 0, 0, loc),
+	})
+	sp.mu.Unlock()
 	// Defer while dreaming; do not skip or lose the day's run.
 	sp.mu.Lock()
 	sp.dream = &dreamRun{at: day2.Add(-5 * time.Minute)}
@@ -224,7 +231,16 @@ func TestMorningBriefZeroTokenGateSignalsAndDedup(t *testing.T) {
 	if len(ts) != 1 {
 		t.Fatalf("day2 open task triggers = %d, want 1", len(ts))
 	}
-	if ts[0].Source != "system" || ts[0].Thread != mainThread || !strings.Contains(ts[0].Text, "release-v1.md") || !strings.Contains(ts[0].Text, "reply") || strings.Contains(ts[0].Text, "5 行以内") {
+	for _, want := range []string{
+		"release-v1.md", "reply",
+		"memory/notes/*.md", "memory/tasks/done/", "memory/messages.md",
+		"Anti-duplicate `--opt` rule", "14:00 检查构建与回归进度",
+	} {
+		if !strings.Contains(ts[0].Text, want) {
+			t.Fatalf("morning brief trigger missing %q:\n%s", want, ts[0].Text)
+		}
+	}
+	if ts[0].Source != "system" || ts[0].Thread != mainThread || strings.Contains(ts[0].Text, "5 行以内") {
 		t.Fatalf("unexpected morning brief trigger: %+v", ts[0])
 	}
 	// Calling again same day (even after simulated Hub restart with fresh in-memory cache) must NOT double-fire.
@@ -243,6 +259,7 @@ func TestMorningBriefZeroTokenGateSignalsAndDedup(t *testing.T) {
 	// with open task removed and NO user/worker activity -> anti-self-echo must skip (0 tokens).
 	_ = os.Remove(taskPath)
 	sp.mu.Lock()
+	sp.st.Timers = nil
 	sp.st.Entries = append(sp.st.Entries, &Entry{
 		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
 		Text: "早安，昨晚进展汇总…", At: day2.Add(time.Minute + 20*time.Second),
@@ -334,8 +351,12 @@ func TestWeeklyReviewZeroTokenGateAndWeekday(t *testing.T) {
 	sp.checkRoutinesAt(context.Background(), wed2, nil, false)
 	if got := routineTriggers(sp, "routine:weekly_review"); len(got) != 1 {
 		t.Fatalf("wed2 recent done task triggers = %d, want 1", len(got))
-	} else if !strings.Contains(got[0].Text, "ship-search.md") || !strings.Contains(got[0].Text, "Skill") {
-		t.Fatalf("unexpected weekly_review prompt: %s", got[0].Text)
+	} else {
+		for _, want := range []string{"ship-search.md", "Skill", "memory/notes/*.md", ">7 days idle", "never duplicate pending buttons"} {
+			if !strings.Contains(got[0].Text, want) {
+				t.Fatalf("weekly_review prompt missing %q:\n%s", want, got[0].Text)
+			}
+		}
 	}
 
 	// Next Wednesday: no recent done, but open task untouched >3 days triggers weekly review!
@@ -402,7 +423,7 @@ func TestStaleFollowZeroTokenGateAndWeekdays(t *testing.T) {
 	if got := routineTriggers(sp, "routine:stale_follow"); len(got) != 1 {
 		t.Fatalf("tue stale pending triggers = %d, want 1", len(got))
 	} else {
-		for _, want := range []string{freshOpt.ID, "--opt", "reply"} {
+		for _, want := range []string{freshOpt.ID, "--opt", "reply", "Anti-duplicate `--opt` rule", "do NOT attach duplicate `--opt` buttons"} {
 			if !strings.Contains(got[0].Text, want) {
 				t.Fatalf("stale_follow trigger missing %q:\n%s", want, got[0].Text)
 			}
@@ -423,4 +444,180 @@ func TestStaleFollowZeroTokenGateAndWeekdays(t *testing.T) {
 	} else if !strings.Contains(got[1].Text, "active-work.md") {
 		t.Fatalf("wed trigger missing stale task name: %s", got[1].Text)
 	}
+}
+
+func TestMorningWeeklySameSlotMergeAndDedup(t *testing.T) {
+	t.Parallel()
+	loc := time.FixedZone("CST", 8*3600)
+
+	// 1) Same day & same clock (Mon 09:00), both enabled & both gates fire ->
+	//    merged into ONE single routine:morning_weekly trigger, both marked triggered,
+	//    restart does not double-fire, and Tuesday's morning anti-self-echo still holds.
+	t.Run("both_fire_merged_into_single_trigger", func(t *testing.T) {
+		t.Parallel()
+		sp, db, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: true, At: "09:00"}
+		sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: true, Day: "mon", At: "09:00"}
+		sp.st.Entries = append(sp.st.Entries, &Entry{
+			ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
+			Text: "要不要切新方案？", Options: []string{"切", "维持现状"},
+			At: time.Date(2026, 11, 22, 20, 0, 0, 0, loc),
+		})
+		sp.mu.Unlock()
+
+		mon := time.Date(2026, 11, 23, 9, 5, 0, 0, loc)
+		openTask := filepath.Join(sp.memDir(), "tasks", "long-track.md")
+		doneTask := filepath.Join(sp.memDir(), "tasks", "done", "ship-index.md")
+		mustWriteFileWithMod(t, openTask, "# Long Track\nWaiting on milestone 2.\n", mon.Add(-9*24*time.Hour))
+		mustWriteFileWithMod(t, doneTask, "# Ship Index\nCompleted.\n", mon.Add(-2*24*time.Hour))
+
+		sp.checkRoutinesAt(context.Background(), mon, nil, false)
+		if got := routineTriggers(sp, "routine:morning_brief"); len(got) != 0 {
+			t.Fatalf("expected 0 standalone morning_brief triggers when merged, got %d", len(got))
+		}
+		if got := routineTriggers(sp, "routine:weekly_review"); len(got) != 0 {
+			t.Fatalf("expected 0 standalone weekly_review triggers when merged, got %d", len(got))
+		}
+		merged := routineTriggers(sp, "routine:morning_weekly")
+		if len(merged) != 1 {
+			t.Fatalf("merged routine:morning_weekly triggers = %d, want 1", len(merged))
+		}
+		for _, want := range []string{
+			"Weekly Review + Morning Brief",
+			"long-track.md", "ship-index.md",
+			"do NOT send two separate messages",
+			"Anti-duplicate `--opt` rule",
+			"memory/notes/*.md", "memory/messages.md",
+		} {
+			if !strings.Contains(merged[0].Text, want) {
+				t.Fatalf("merged trigger missing %q:\n%s", want, merged[0].Text)
+			}
+		}
+		if rs := sp.loadRoutineState(routineMorningBrief); rs.Date != "2026-11-23" || rs.Outcome != "triggered" {
+			t.Fatalf("morning_brief state = %+v, want triggered on 2026-11-23", rs)
+		}
+		if rs := sp.loadRoutineState(routineWeeklyReview); rs.Date != "2026-11-23" || rs.Outcome != "triggered" {
+			t.Fatalf("weekly_review state = %+v, want triggered on 2026-11-23", rs)
+		}
+
+		// Simulated Hub restart same morning must NOT fire merged or individual triggers again.
+		sp.flush()
+		st2, err := loadState(db, sp.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted := &Super{s: sp.s, db: db, dir: sp.dir, st: st2, subs: map[chan struct{}]bool{}}
+		restarted.checkRoutinesAt(context.Background(), mon.Add(20*time.Minute), nil, false)
+		if len(routineTriggers(restarted, "")) != 1 {
+			t.Fatalf("same-day restart fired extra routine trigger: total=%d", len(routineTriggers(restarted, "")))
+		}
+
+		// Tuesday 09:05: clear open/done tasks & add Monday's reply echo -> anti-self-echo must skip.
+		_ = os.Remove(openTask)
+		_ = os.Remove(doneTask)
+		sp.mu.Lock()
+		sp.st.Entries = append(sp.st.Entries, &Entry{
+			ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
+			Text: "周一综合周报与晨报…", At: mon.Add(30 * time.Second),
+		})
+		sp.mu.Unlock()
+		tue := time.Date(2026, 11, 24, 9, 5, 0, 0, loc)
+		sp.checkRoutinesAt(context.Background(), tue, nil, false)
+		if got := routineTriggers(sp, "routine:morning_brief"); len(got) != 0 {
+			t.Fatalf("tuesday anti-self-echo failed after monday merge: got %d", len(got))
+		}
+	})
+
+	// 2) Same day & same clock, only morning fires (weekly gate silent) -> standalone morning_brief only.
+	t.Run("same_slot_only_morning_fires", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: true, At: "09:00"}
+		sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: true, Day: "mon", At: "09:00"}
+		sp.mu.Unlock()
+		mon := time.Date(2026, 11, 23, 9, 5, 0, 0, loc)
+		// Fresh open task (12h old): triggers morning_brief, does NOT trigger weekly_review (<3d, no done).
+		mustWriteFileWithMod(t, filepath.Join(sp.memDir(), "tasks", "fresh-task.md"), "# Fresh\nActive.\n", mon.Add(-12*time.Hour))
+
+		sp.checkRoutinesAt(context.Background(), mon, nil, false)
+		if len(routineTriggers(sp, "routine:morning_weekly")) != 0 {
+			t.Fatalf("unexpected merged trigger when weekly gate was silent")
+		}
+		if len(routineTriggers(sp, "routine:morning_brief")) != 1 {
+			t.Fatalf("expected 1 morning_brief trigger, got %d", len(routineTriggers(sp, "routine:morning_brief")))
+		}
+		if rs := sp.loadRoutineState(routineWeeklyReview); rs.Date != "2026-11-23" || rs.Outcome != "skipped" {
+			t.Fatalf("expected weekly_review skipped, got %+v", rs)
+		}
+	})
+
+	// 3) Same day & same clock, only weekly fires (recent 4-day-old done task, no 24h activity) -> standalone weekly_review only.
+	t.Run("same_slot_only_weekly_fires", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: true, At: "09:00"}
+		sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: true, Day: "mon", At: "09:00"}
+		sp.mu.Unlock()
+		mon := time.Date(2026, 11, 23, 9, 5, 0, 0, loc)
+		mustWriteFileWithMod(t, filepath.Join(sp.memDir(), "tasks", "done", "midweek-done.md"), "# Done\nShipped.\n", mon.Add(-4*24*time.Hour))
+
+		sp.checkRoutinesAt(context.Background(), mon, nil, false)
+		if len(routineTriggers(sp, "routine:morning_weekly")) != 0 {
+			t.Fatalf("unexpected merged trigger when morning gate was silent")
+		}
+		if len(routineTriggers(sp, "routine:weekly_review")) != 1 {
+			t.Fatalf("expected 1 weekly_review trigger, got %d", len(routineTriggers(sp, "routine:weekly_review")))
+		}
+		if rs := sp.loadRoutineState(routineMorningBrief); rs.Date != "2026-11-23" || rs.Outcome != "skipped" {
+			t.Fatalf("expected morning_brief skipped, got %+v", rs)
+		}
+	})
+
+	// 4) Same day & same clock, neither fires -> 0 triggers, both skipped.
+	t.Run("same_slot_neither_fires", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: true, At: "09:00"}
+		sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: true, Day: "mon", At: "09:00"}
+		sp.mu.Unlock()
+		mon := time.Date(2026, 11, 23, 9, 5, 0, 0, loc)
+
+		sp.checkRoutinesAt(context.Background(), mon, nil, false)
+		if len(routineTriggers(sp, "")) != 0 {
+			t.Fatalf("expected 0 triggers when both gates silent, got %d", len(routineTriggers(sp, "")))
+		}
+		if rs := sp.loadRoutineState(routineMorningBrief); rs.Outcome != "skipped" {
+			t.Fatalf("morning_brief state = %+v, want skipped", rs)
+		}
+		if rs := sp.loadRoutineState(routineWeeklyReview); rs.Outcome != "skipped" {
+			t.Fatalf("weekly_review state = %+v, want skipped", rs)
+		}
+	})
+
+	// 5) Same day with DIFFERENT clocks (08:00 vs 10:00) -> fired independently, NOT merged.
+	t.Run("different_clocks_stay_separate", func(t *testing.T) {
+		t.Parallel()
+		sp, _, _ := newPendingTestEnv(t)
+		sp.mu.Lock()
+		sp.st.Settings.MorningBrief = &RoutineConfig{Enabled: true, At: "08:00"}
+		sp.st.Settings.WeeklyReview = &RoutineConfig{Enabled: true, Day: "mon", At: "10:00"}
+		sp.mu.Unlock()
+		mon8 := time.Date(2026, 11, 23, 8, 5, 0, 0, loc)
+		mon10 := time.Date(2026, 11, 23, 10, 5, 0, 0, loc)
+		mustWriteFileWithMod(t, filepath.Join(sp.memDir(), "tasks", "steady.md"), "# Steady\nHanging.\n", mon8.Add(-5*24*time.Hour))
+
+		sp.checkRoutinesAt(context.Background(), mon8, nil, false)
+		sp.checkRoutinesAt(context.Background(), mon10, nil, false)
+		if len(routineTriggers(sp, "routine:morning_weekly")) != 0 {
+			t.Fatalf("different clocks must not merge")
+		}
+		if len(routineTriggers(sp, "routine:morning_brief")) != 1 || len(routineTriggers(sp, "routine:weekly_review")) != 1 {
+			t.Fatalf("expected 1 morning_brief + 1 weekly_review, got morning=%d weekly=%d",
+				len(routineTriggers(sp, "routine:morning_brief")), len(routineTriggers(sp, "routine:weekly_review")))
+		}
+	})
 }

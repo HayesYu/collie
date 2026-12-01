@@ -360,7 +360,10 @@ assert.ok(apiGo.includes('api("GET /api/super/engines", s.superRouterEngines)'),
 assert.ok(apiGo.includes('api("POST /api/super/router/engine", s.superSwitchRouterEngine)'), "superapi must register POST /api/super/router/engine");
 assert.ok(engGo.includes("func (s *Server) superRouterEngines"), "engine_switch.go must implement superRouterEngines");
 assert.ok(engGo.includes("func (s *Server) superSwitchRouterEngine"), "engine_switch.go must implement superSwitchRouterEngine");
-assert.ok(engGo.includes('var routerEngineWebKinds = []string{"claude", "codex", "antigravity"}'), "router engine web kinds must be fixed to claude/codex/antigravity");
+assert.ok(engGo.includes('var routerEngineWebKinds = []string{"claude", "codex", "antigravity", "cursor"}'), "router engine web kinds must include claude/codex/antigravity/cursor");
+assert.ok(app.includes('cursor: "Cursor"'), "CHP_ENGINE_SHORT must include Cursor");
+assert.ok(app.includes('["cursor", "Cursor", "cursor"]'), "settingsRouterKindOptsHTML must include Cursor");
+assert.ok(app.includes('k === "claude" || k === "codex" || k === "antigravity" || k === "cursor"'), "onbWebKind must allow cursor");
 for (const code of ["invalid_engine", "confirm_required", "engine_not_installed", "handover_in_progress", "router_busy", "hub_updating", "router_down", "handover_failed"]) {
   assert.ok(engGo.includes('"' + code + '"'), "engine_switch.go must emit error code " + code);
 }

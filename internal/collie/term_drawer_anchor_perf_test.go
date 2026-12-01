@@ -834,6 +834,24 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.strictEqual(nodesAfterSse[100], optTdNode, "optimistic user drawer node promoted in-place via promotedPendingKeys");
   assert.equal(nodesAfterSse[100].dataset.entryId, "e501", "promoted drawer node received server entry id");
   assert.ok(nodesAfterSse[100].querySelector(".td-node-acts"), "promoted drawer node gained reply/locate actions");
+
+  // Appending a sibling branch (replying to e50 instead of e502) adds ONLY the new branch node
+  // with .is-branch + .td-branch-break while reusing ALL 102 prior DOM nodes untouched!
+  const entries103 = [
+    ...entries102,
+    mkEntry(503, "user", "从 e50 另起兄弟分支，验证旧节点 100% 复用", { re: { entry: "e50", who: "Collie", text: "prev" } }),
+  ];
+  liveES.emit("super", { router: { status: "idle", alive: true }, entries: entries103, workers: [], pending: [], pinned: [] });
+  const nodesAfterBranch = [...tdList.querySelectorAll(".td-node")];
+  assert.equal(nodesAfterBranch.length, 103, "sibling branch node appended");
+  assert.equal(tdList._tdPatchStats.fullRebuilds, 1, "branch append must NEVER full-rebuild #td-list");
+  assert.equal(tdList._tdPatchStats.lastAdded, 1, "branch append adds exactly 1 node");
+  assert.equal(tdList._tdPatchStats.lastReused, 102, "all 102 prior drawer nodes reused untouched (rail break handled purely via CSS :has)");
+  for (let i = 0; i < 102; i++) {
+    assert.strictEqual(nodesAfterBranch[i], nodesAfterSse[i], "prior drawer node identity preserved on branch append at " + i);
+  }
+  assert.ok(nodesAfterBranch[102].classList.contains("is-branch"), "appended sibling branch node marked .is-branch");
+  assert.ok(nodesAfterBranch[102].querySelector(".td-branch-break"), "appended sibling branch node renders .td-branch-break");
   T.closeThreadDrawer({ immediate: true });
 
   // ═══════════════════════════════════════════════════════════════════════

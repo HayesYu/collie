@@ -140,6 +140,7 @@ type acpBridge struct {
 	skipReplayLog bool
 	working       bool
 	streamedText  bool
+	turnUsageSeen bool
 	activePerm    *acpPermRequest
 	toolTitles    map[string]string
 	lastCtrlC     time.Time
@@ -709,6 +710,23 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 	case "agent_thought_chunk":
 		// Thought deltas are intentionally not persisted into assistant replies.
 
+	case "usage_update":
+		used, win, inTok, outTok := parseACPUsagePayload(params.Update)
+		if used > 0 {
+			b.stateMu.Lock()
+			b.turnUsageSeen = true
+			b.stateMu.Unlock()
+			if !skipLog {
+				b.appendLog(acpLogEntry{
+					Type:         "usage",
+					Used:         used,
+					Window:       win,
+					InputTokens:  inTok,
+					OutputTokens: outTok,
+				})
+			}
+		}
+
 	case "session_info_update":
 		var u struct {
 			Title string `json:"title"`
@@ -1116,6 +1134,7 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 	sid := b.sessionID
 	b.working = true
 	b.streamedText = false
+	b.turnUsageSeen = false
 	b.stateMu.Unlock()
 
 	// Real-time session/prompt does not echo user_message_chunk, so bridge logs it.
@@ -1123,7 +1142,7 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 	b.printf("\n\x1b[1m> %s\x1b[0m\n", clip(oneLine(text), 120))
 	b.reportAgent("working", "Thinking…")
 
-	_, err := b.callACP(ctx, "session/prompt", map[string]any{
+	resRaw, err := b.callACP(ctx, "session/prompt", map[string]any{
 		"sessionId": sid,
 		"prompt": []map[string]any{
 			{"type": "text", "text": text},
@@ -1132,9 +1151,22 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 
 	b.stateMu.Lock()
 	hadStream := b.streamedText
+	sawUsage := b.turnUsageSeen
 	b.streamedText = false
 	b.working = false
 	b.stateMu.Unlock()
+
+	if err == nil && len(resRaw) > 0 && !sawUsage {
+		if used, win, inTok, outTok := parseACPUsagePayload(resRaw); used > 0 {
+			b.appendLog(acpLogEntry{
+				Type:         "usage",
+				Used:         used,
+				Window:       win,
+				InputTokens:  inTok,
+				OutputTokens: outTok,
+			})
+		}
+	}
 
 	if hadStream {
 		b.printRaw("\n")

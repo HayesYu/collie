@@ -223,3 +223,153 @@ func TestSuperSearchFullHistoryAndEarlierUntil(t *testing.T) {
 		t.Fatalf("expected more=false when cushion reached e0, got true")
 	}
 }
+
+func TestSuperSearchInPlaceTargetResolutionAndHiddenFiltering(t *testing.T) {
+	t.Parallel()
+	sp, _, call := newPendingTestEnv(t)
+
+	base := time.Date(2026, 11, 21, 10, 0, 0, 0, time.Local)
+	add := func(e *Entry) *Entry {
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		e.ID = sp.st.nextID("e")
+		if e.Thread == "" {
+			e.Thread = mainThread
+		}
+		sp.st.Entries = append(sp.st.Entries, e)
+		sp.changed()
+		return e
+	}
+
+	parent := add(&Entry{
+		Role:    "collie",
+		Text:    "Parent decision card for release checklist",
+		At:      base,
+		Options: []string{"Proceed", "Hold"},
+	})
+	inPlaceOld := add(&Entry{
+		Role:    "user",
+		Text:    "INPLACE_ALPHA_TOKEN confirm with extra notes",
+		At:      base.Add(time.Minute),
+		InPlace: true,
+		Re:      &Quote{Entry: parent.ID, Who: "Collie", Text: parent.Text},
+	})
+	inPlaceChained := add(&Entry{
+		Role:    "user",
+		Text:    "INPLACE_CHAINED_TOKEN follow-up note",
+		At:      base.Add(2 * time.Minute),
+		InPlace: true,
+		Re:      &Quote{Entry: inPlaceOld.ID, Who: "你", Text: inPlaceOld.Text},
+	})
+	chatterEv := add(&Entry{
+		Role: "event",
+		Ref:  "worker-1",
+		Tone: "done",
+		Text: "worker-1 完成了一轮",
+		At:   base.Add(3 * time.Minute),
+	})
+	// Broken/hidden parent in_place entries must be filtered so search never yields un-jumpable ghosts.
+	add(&Entry{
+		Role:    "user",
+		Text:    "INPLACE_BROKEN_PARENT_TOKEN",
+		At:      base.Add(4 * time.Minute),
+		InPlace: true,
+		Re:      &Quote{Entry: "e999999", Who: "Collie", Text: "missing"},
+	})
+	add(&Entry{
+		Role:    "user",
+		Text:    "INPLACE_CHATTER_PARENT_TOKEN",
+		At:      base.Add(5 * time.Minute),
+		InPlace: true,
+		Re:      &Quote{Entry: chatterEv.ID, Who: "worker-1", Text: chatterEv.Text},
+	})
+	// Standalone entry with InPlace=true but empty Re renders visibly in main chat (not hidden).
+	standalone := add(&Entry{
+		Role:    "user",
+		Text:    "STANDALONE_INPLACE_NO_RE_TOKEN",
+		At:      base.Add(6 * time.Minute),
+		InPlace: true,
+	})
+
+	// Push 700 filler rows and flush so parent + inPlaceOld + inPlaceChained live only in SQLite.
+	for i := 0; i < 700; i++ {
+		add(&Entry{
+			Role: "event",
+			Ref:  fmt.Sprintf("w-%d", i),
+			Tone: "done",
+			Text: fmt.Sprintf("w-%d 完成了一轮", i),
+			At:   base.Add(time.Duration(10+i) * time.Minute),
+		})
+	}
+	sp.flush()
+
+	// Recent in-memory in_place reply pointing way back to SQLite-only parent.
+	inPlaceRecent := add(&Entry{
+		Role:    "user",
+		Text:    "INPLACE_RECENT_TO_OLD_TOKEN",
+		At:      base.Add(800 * time.Minute),
+		InPlace: true,
+		Re:      &Quote{Entry: parent.ID, Who: "Collie", Text: parent.Text},
+	})
+	normalRecent := add(&Entry{
+		Role: "collie",
+		Text: "NORMAL_VISIBLE_TOKEN plain reply",
+		At:   base.Add(801 * time.Minute),
+	})
+
+	searchRaw := func(q string) ([]byte, SearchResult) {
+		t.Helper()
+		rec := call("GET", "/api/super/search?q="+url.QueryEscape(q), nil)
+		if rec.Code != 200 {
+			t.Fatalf("search %q status=%d body=%s", q, rec.Code, rec.Body.String())
+		}
+		var out SearchResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode search %q: %v", q, err)
+		}
+		return rec.Body.Bytes(), out
+	}
+
+	_, r1 := searchRaw("INPLACE_ALPHA_TOKEN")
+	if r1.Total != 1 || r1.Results[0].ID != inPlaceOld.ID || !r1.Results[0].InPlace || r1.Results[0].TargetID != parent.ID {
+		t.Fatalf("SQLite in_place hit = %+v, want id=%s in_place=true target_id=%s", r1, inPlaceOld.ID, parent.ID)
+	}
+
+	_, r2 := searchRaw("INPLACE_CHAINED_TOKEN")
+	if r2.Total != 1 || r2.Results[0].ID != inPlaceChained.ID || !r2.Results[0].InPlace || r2.Results[0].TargetID != parent.ID {
+		t.Fatalf("chained in_place hit = %+v, want target_id=%s", r2, parent.ID)
+	}
+
+	_, r3 := searchRaw("INPLACE_RECENT_TO_OLD_TOKEN")
+	if r3.Total != 1 || r3.Results[0].ID != inPlaceRecent.ID || !r3.Results[0].InPlace || r3.Results[0].TargetID != parent.ID {
+		t.Fatalf("recent->old in_place hit = %+v, want target_id=%s", r3, parent.ID)
+	}
+
+	if _, r4 := searchRaw("INPLACE_BROKEN_PARENT_TOKEN"); r4.Total != 0 {
+		t.Fatalf("broken-parent in_place must be excluded, got %+v", r4)
+	}
+	if _, r5 := searchRaw("INPLACE_CHATTER_PARENT_TOKEN"); r5.Total != 0 {
+		t.Fatalf("chatter-parent in_place must be excluded, got %+v", r5)
+	}
+
+	rawStandalone, r6 := searchRaw("STANDALONE_INPLACE_NO_RE_TOKEN")
+	if r6.Total != 1 || r6.Results[0].ID != standalone.ID || r6.Results[0].InPlace || r6.Results[0].TargetID != "" {
+		t.Fatalf("standalone no-re entry = %+v (%s)", r6, rawStandalone)
+	}
+
+	rawNormal, r7 := searchRaw("NORMAL_VISIBLE_TOKEN")
+	if r7.Total != 1 || r7.Results[0].ID != normalRecent.ID || strings.Contains(string(rawNormal), `"target_id"`) || strings.Contains(string(rawNormal), `"in_place"`) {
+		t.Fatalf("normal hit must omit in_place/target_id, got %s", rawNormal)
+	}
+
+	// Nil-DB defensive guards must never panic.
+	if got := entryHistory(nil, mainThread, 100, 10); len(got) != 0 {
+		t.Fatalf("entryHistory(nil) = %v, want empty", got)
+	}
+	if got, more := entryHistoryUntil(nil, mainThread, 100, 10, 10, 100); len(got) != 0 || more {
+		t.Fatalf("entryHistoryUntil(nil) = (%v, %v), want empty/false", got, more)
+	}
+	if got := threadEntries(nil, mainThread); len(got) != 0 {
+		t.Fatalf("threadEntries(nil) = %v, want empty", got)
+	}
+}

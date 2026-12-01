@@ -35,8 +35,8 @@ type OnbCliView struct {
 	ID          string `json:"id"` // claude|codex|antigravity|cursor
 	Name        string `json:"name"`
 	Bin         string `json:"bin"`            // executable name probed on disk
-	WebKind     string `json:"kind,omitempty"` // web RouterKind for the three router CLIs; "" for Cursor (bridge)
-	Router      bool   `json:"router"`         // Router-capable (claude/codex/antigravity)
+	WebKind     string `json:"kind,omitempty"` // web RouterKind for router-capable CLIs
+	Router      bool   `json:"router"`         // Router-capable (claude/codex/antigravity/cursor)
 	Recommended bool   `json:"recommended"`
 	InstallCmd  string `json:"install_cmd"`
 	Installed   bool   `json:"installed"`
@@ -92,8 +92,7 @@ var onbCLICatalog = []OnbCliView{
 	},
 	{
 		ID: "cursor", Name: "Cursor", Bin: "cursor-agent",
-		// Cursor runs through the collie bridge, never as the RouterKind.
-		Router:     false,
+		WebKind: "cursor", Router: true,
 		InstallCmd: "curl https://cursor.com/install -fsS | bash",
 	},
 }
@@ -262,8 +261,8 @@ func buildOnboardingView(s *Server, full bool) OnboardingView {
 			})
 		}
 	}
-	// routerEngineWebKinds order is claude, codex, antigravity, which matches
-	// the catalog's router rows; re-order explicitly to keep the contract.
+	// routerEngineWebKinds order is claude, codex, antigravity, cursor, which
+	// matches the catalog's router rows; re-order explicitly to keep the contract.
 	ordered := make([]RouterEngineView, 0, len(routerEngineWebKinds))
 	for _, webKind := range routerEngineWebKinds {
 		for _, e := range engines {

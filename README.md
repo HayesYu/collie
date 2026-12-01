@@ -183,7 +183,7 @@ One **hub** runs on an always-on machine; other computers run `collie node` to d
    Worker × N (isolated herdr workspaces across machines, report back via collie report)
 ```
 
-- **Router / Worker split** — The Router only coordinates and briefs you (concise by default, configurable budget) so it runs cheaply on a fast model while Workers use your strongest coding models.
+- **Router / Worker split** — The Router only coordinates and briefs you (concise by default, configurable budget) so it runs cheaply on a fast model while Workers use your strongest coding models. The main Router session supports **Claude Code**, **Codex**, **Antigravity**, and **Cursor** (via the built-in `cursor-agent acp` bridge), selectable in *Settings → Collie* or the top-bar engine switcher.
 - **Inbox, thread subscriptions & batching** — Chats, GitHub PR/CI events, Feishu/Lark messages, webhooks, cron timers, and worker reports all land as **Triggers**. Unsolicited external events default to `candidate` (acted on only when covered by your rules or memory). Workers subscribed to a PR or thread receive follow-ups directly.
 - **Inline & Spill** — Payloads over 700 chars inline a preview and spill the rest to `collie show <id>` so every event stays traceable without bloating context.
 - **Watchdog, recovery & nightly dream** — Stalled workers trigger a watchdog alert so Collie retries or changes strategy before bothering you. All state lives in SQLite, while long-term knowledge lives in `~/.collie/router/memory/` (automatically tidied overnight and exportable/importable as a ZIP).

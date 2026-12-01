@@ -285,10 +285,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		// Collie's current session ends here; its log is part of what gets reviewed.
 		if live, ok := sp.liveAgents(bg); ok {
 			if a, ok := live[routerName]; ok && a.Session != "" {
-				k := a.Kind
-				if k == "antigravity" {
-					k = "agy"
-				}
+				k := normalizeRouterLiveKind(a.Kind)
 				e := &Ended{Kind: k, Cwd: sp.routerDir(), Name: routerName, Session: a.Session, Ended: time.Now(),
 					Title: "Collie · 做梦前的会话（" + time.Now().Format("01-02 15:04") + "）"}
 				sp.s.remember(e)
@@ -458,7 +455,7 @@ func journalName(at time.Time) string { return at.Format("2006-01-02-1504") }
 // judgement work that runs once a day with nobody waiting.
 func (sp *Super) dreamArgsLocked() []string {
 	st := sp.st.Settings
-	if st.WorkerModel == "" || kinds[st.WorkerKind] != kinds[st.RouterKind] {
+	if st.WorkerModel == "" || kinds[st.RouterKind] == "" || kinds[st.WorkerKind] != kinds[st.RouterKind] {
 		return sp.routerArgsLocked()
 	}
 	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.WorkerModel, st.WorkerEffort)...)

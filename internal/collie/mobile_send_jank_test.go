@@ -29,6 +29,18 @@ assert.ok(
   "--vtop must register as non-inheriting @property with computationally independent initial-value",
 );
 assert.ok(
+  /@property\s+--vh\s*\{[\s\S]*?inherits:\s*false;[\s\S]*?initial-value:\s*100%;/.test(cssSrc),
+  "--vh must register as non-inheriting @property with computationally independent initial-value",
+);
+assert.ok(
+  cssSrc.includes(".app.kb-flip-open .main { overflow: visible; clip-path: inset(0 0 -100vh 0); }"),
+  "kb-flip-open must clip top/sides via clip-path while leaving bottom open for GPU lift",
+);
+assert.ok(
+  /@media\s*\(max-width:\s*760px\),\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.cbox,\s*\.td-cbox,\s*\.composer textarea,\s*\.td-ta\s*\{\s*transition:\s*none;\s*\}/.test(cssSrc),
+  "mobile/coarse composers must disable non-composited border-color/box-shadow focus transitions",
+);
+assert.ok(
   cssSrc.includes("transform: translate3d(0, var(--vtop, 0px), 0);"),
   "coarse pointer .app must translate via GPU translate3d(0, var(--vtop, 0px), 0)",
 );
@@ -117,6 +129,7 @@ class DomNode {
     this._focusCount = 0;
     const self = this;
     let _height = "";
+    let _marginBottom = "";
     this.style = {
       get height() { return _height; },
       set height(v) {
@@ -124,9 +137,15 @@ class DomNode {
         self._heightWrites++;
         if (trackReflow) layoutDirty = true;
       },
+      get marginBottom() { return _marginBottom; },
+      set marginBottom(v) {
+        _marginBottom = String(v);
+        if (trackReflow) layoutDirty = true;
+      },
       opacity: "",
       transform: "",
       transition: "",
+      willChange: "",
       top: "",
       overflow: "",
       setProperty(k, v) {
@@ -605,6 +624,9 @@ const hook = [
   "    setView: (v) => { view = v; },",
   "    grow: (el) => grow(el),",
   "    isVVTransitioning: () => vvTransitioning,",
+  "    isKbFlipActive: () => isKbFlipActive(),",
+  "    setFakeActiveJump: () => { activeJump = { seq: ++jumpSeq, id: 'e45', phase: 'settling', timer: 0, raf: 0, deadline: Date.now() + 2000 }; },",
+  "    hasActiveJump: () => !!activeJump,",
   "  };",
 ].join("\n");
 const marker = "  boot();\n})();";
@@ -684,6 +706,7 @@ const mkEntry = (n, role, text) => ({
   scroller.scrollHeight = 12000;
   scroller.clientHeight = 700;
   scroller.scrollTop = 11300; // at bottom (dist=0)
+  const rootWritesAtStartB = rootEl._styleWrites;
 
   // Open keyboard: 844 -> 508 (shrink)
   trackReflow = true;
@@ -692,18 +715,25 @@ const mkEntry = (n, role, text) => ({
   fakeVV.height = 508;
   fakeVV.offsetTop = 0;
   fakeVV.dispatch("resize");
-  flushRAF(); // Frame 1: setVH read -> write #app height (0 post-write reflows!)
+  flushRAF(); // Frame 1: setVH read -> write #app height + scroller negative margin hold (0 post-write reflows!)
   assert.equal(forcedReflows.length, 0, "keyboard shrink setVH must perform 0 forced reflows; got " + JSON.stringify(forcedReflows));
   assert.equal(appEl.style.height, "508px", "#app height tracks visualViewport shrink");
+  assert.equal(scroller.style.marginBottom, "-336px", "open FLIP holds pre-shrink scroller height via negative marginBottom");
+  assert.equal(superThread.style.transform, "", "#super-thread must NEVER be transformed during keyboard FLIP");
+  assert.equal(rootEl._styleWrites, rootWritesAtStartB, "keyboard open must perform 0 :root inline style writes");
+
+  // Finish open FLIP (Frame 2 starts glide -> wait > 240ms -> final rAF settles) -> atomically clears marginBottom/transform and commits scrollTop
+  flushRAF(); // Frame 2: starts synchronized rAF glide
+  await wait(260);
+  flushRAF(); // Final frame: p >= 1 -> clearKbFlip({ flushVH: true })
   scroller.clientHeight = 364;
-  flushRAF(); // Frame 2: clean post-layout pin
-  assert.equal(scroller.scrollTop, 12000, "bottom-pinned scroller stays pinned after keyboard shrink");
+  assert.equal(scroller.style.marginBottom, "", "open FLIP clears scroller marginBottom on settle");
+  assert.equal(scroller.style.transform, "", "open FLIP clears scroller transform on settle");
+  assert.equal(scroller.scrollTop, 11636, "bottom-pinned scroller atomically commits exact post-shrink scrollTop on settle");
+  assert.equal(superInput.style.getPropertyValue("--vh"), "508px", "consumer --vh syncs cleanly to 508px after open FLIP settles");
+  assert.equal(rootEl._styleWrites, rootWritesAtStartB, "mobile --vh settle must perform 0 :root inline style writes");
 
-  // Wait for single shrink settle timer, then run 20-frame keyboard dismiss storm (508 -> 844, offsetTop 28 -> 0)
-  await wait(160);
-  flushRAF();
-
-  scroller.scrollTop = 11636; // clamped at bottom for clientHeight=364
+  // Run 20-frame keyboard dismiss storm (508 -> 844, offsetTop 28 -> 0)
   const rootWritesBefore = rootEl._styleWrites;
   const scReadsBefore = scroller._scrollHeightReads;
   const scWritesBefore = scroller._scrollTopWrites;
@@ -742,18 +772,23 @@ const mkEntry = (n, role, text) => ({
   assert.equal(appEl.style.height, "844px", "#app height lands at exact 844px");
   assert.equal(appEl.style.getPropertyValue("--vtop"), "0px", "#app --vtop lands at 0px");
 
-  // After settle (~140ms), :root --vh syncs ONCE and deferred SSE flushes cleanly!
+  // After settle (~140ms), consumer --vh syncs ONCE (0 :root writes!) and deferred SSE flushes cleanly!
   await wait(170);
   flushRAF();
   assert.equal(T.isVVTransitioning(), false, "vvTransitioning clears after settle");
-  assert.equal(rootEl.style.getPropertyValue("--vh"), "844px", ":root --vh syncs cleanly to 844px after settle");
+  assert.equal(superInput.style.getPropertyValue("--vh"), "844px", "consumer --vh syncs cleanly to 844px after settle");
+  assert.equal(rootEl._styleWrites, rootWritesBefore, "mobile post-settle --vh sync performs 0 :root inline style writes");
   assert.equal(superThread._colliePatchStats.renders, rendersBeforeDismiss + 1, "deferred SSE flushes once after keyboard settles");
   assert.ok(superThread.querySelector('.msg[data-id="e201"]'), "deferred SSE message e201 rendered after settle");
   assert.equal(superForm.style.transform, "", "20-frame progressive dismiss leaves 0 residual transform on #super-composer");
   assert.equal(superForm.style.transition, "", "20-frame progressive dismiss leaves 0 residual transition on #super-composer");
 
-  // ─── Test C: Bidirectional Pure GPU FLIP Keyboard Open & Dismiss Animation (0 forced reflows) ───
+  // ─── Test C: Bidirectional Pure GPU FLIP Keyboard Open & Dismiss Animation (0 forced reflows, 0 InfiniteIntRect) ───
   const KB_CURVE = "transform 240ms cubic-bezier(0.32, 0.72, 0, 1)";
+  const parseTY = (tr) => {
+    const m = /translate3d\(0(?:px)?,\s*(-?[\d.]+)px,\s*0(?:px)?\)/.exec(String(tr || ""));
+    return m ? Number(m[1]) : NaN;
+  };
 
   // C1: Discrete keyboard OPEN (844 -> 508, delta=-336) while bottom-pinned
   scroller.scrollHeight = 12000;
@@ -761,36 +796,44 @@ const mkEntry = (n, role, text) => ({
   scroller.scrollTop = 11300;
   forcedReflows = [];
   layoutDirty = false;
+  const rootWritesC1 = rootEl._styleWrites;
   fakeVV.height = 508;
   fakeVV.offsetTop = 0;
   fakeVV.dispatch("resize");
-  flushRAF(); // Frame 1: #app height=508, composer +336px, thread waits for applyPin
+  flushRAF(); // Frame 1: #app height=508, composer +336px, viewport-sized scroller holds -336px marginBottom
   assert.equal(forcedReflows.length, 0, "discrete keyboard open Frame 1 must perform 0 forced reflows; got " + JSON.stringify(forcedReflows));
   assert.equal(appEl.style.height, "508px");
   assert.equal(appEl.classList.contains("kb-flip-open"), true, "keyboard open relaxes clip via .kb-flip-open during lift");
   assert.equal(superForm.style.transition, "none");
   assert.equal(superForm.style.transform, "translate3d(0, 336px, 0)", "composer starts +336px down for GPU lift");
-  assert.equal(superThread.style.transform, "", "thread waits for Frame 2 applyPin so 0 blank gap occurs");
+  assert.equal(scroller.style.marginBottom, "-336px", "scroller holds pre-shrink height via negative marginBottom");
+  assert.equal(scroller.style.transform, "translate3d(0, 0px, 0)", "scroller starts at 0px for synchronized upward GPU lift");
+  assert.equal(superThread.style.transform, "", "#super-thread must NEVER be transformed (avoids 20k+ px layer repaint)");
 
-  scroller.clientHeight = 364;
-  flushRAF(); // Frame 2: applyPin updates scrollTop -> thread gets +336px in lockstep
+  flushRAF(); // Frame 2: synchronized rAF glide begins immediately on Frame 2 (no CSS transform transition on scroller!)
   assert.equal(forcedReflows.length, 0, "discrete keyboard open Frame 2 must perform 0 forced reflows; got " + JSON.stringify(forcedReflows));
-  assert.equal(scroller.scrollTop, 12000);
-  assert.equal(superThread.style.transition, "none");
-  assert.equal(superThread.style.transform, "translate3d(0, 336px, 0)", "bottom-pinned thread lifts in lockstep with composer");
+  assert.equal(scroller.style.transition, "none", "scroller must NOT use CSS transform transition (prevents Blink InfiniteIntRect paint)");
+  assert.equal(superThread.style.transform, "", "#super-thread stays untransformed during glide");
+  const f2BarY = parseTY(superForm.style.transform);
+  const f2ScY = parseTY(scroller.style.transform);
+  assert.ok(f2BarY > 0 && f2BarY < 336, "composer advances smoothly on Frame 2, got " + superForm.style.transform);
+  assert.ok(f2ScY < 0 && f2ScY > -336, "scroller advances smoothly upward on Frame 2, got " + scroller.style.transform);
+  assert.ok(Math.abs((f2BarY - f2ScY) - 336) < 0.1, "composer and scroller stay in pixel lockstep (" + f2BarY + " - " + f2ScY + ")");
 
-  flushRAF(); // Frame 3: GPU transition starts on both composer and thread
-  assert.equal(superForm.style.transition, KB_CURVE);
-  assert.equal(superForm.style.transform, "translate3d(0, 0, 0)");
-  assert.equal(superThread.style.transition, KB_CURVE);
-  assert.equal(superThread.style.transform, "translate3d(0, 0, 0)");
+  // Mid-FLIP consumer --vh stays deferred until FLIP completes (0 mid-animation :root writes!)
+  assert.equal(rootEl._styleWrites, rootWritesC1, "mid-FLIP performs 0 :root inline style writes");
 
-  superForm.dispatch("transitionend", { propertyName: "transform" });
-  assert.equal(superForm.style.transform, "", "open FLIP clears composer transform on transitionend");
-  assert.equal(superForm.style.transition, "", "open FLIP clears composer transition on transitionend");
-  assert.equal(superThread.style.transform, "", "open FLIP clears thread transform on transitionend");
-  assert.equal(superThread.style.transition, "", "open FLIP clears thread transition on transitionend");
-  assert.equal(appEl.classList.contains("kb-flip-open"), false, "open FLIP removes .kb-flip-open on end");
+  // User touchstart on scroller settles open FLIP immediately, atomically committing scrollTop & flushing consumer --vh
+  scroller.dispatch("touchstart");
+  assert.equal(T.isKbFlipActive(), false, "touchstart on scroller settles active kbFlip immediately");
+  assert.equal(superForm.style.transform, "", "open FLIP clears composer transform on settle");
+  assert.equal(superForm.style.transition, "", "open FLIP clears composer transition on settle");
+  assert.equal(scroller.style.transform, "", "open FLIP clears scroller transform on settle");
+  assert.equal(scroller.style.marginBottom, "", "open FLIP clears scroller marginBottom on settle");
+  assert.equal(scroller.scrollTop, 11636, "open FLIP atomically commits exact pinScrollTop on settle");
+  assert.equal(appEl.classList.contains("kb-flip-open"), false, "open FLIP removes .kb-flip-open on settle");
+  assert.equal(superInput.style.getPropertyValue("--vh"), "508px", "deferred consumer --vh flushes on settle");
+  assert.equal(rootEl._styleWrites, rootWritesC1, "settle performs 0 :root inline style writes");
 
   // Wait past vvSettleTimer so next discrete jump is not treated as rapid multi-frame burst
   await wait(160);
@@ -805,51 +848,106 @@ const mkEntry = (n, role, text) => ({
   fakeVV.height = 844;
   fakeVV.offsetTop = 28;
   fakeVV.dispatch("resize");
-  flushRAF(); // Frame 1: #app height=844, composer & thread jump to -336px
+  flushRAF(); // Frame 1: #app height=844, composer & scroller jump to -336px
   assert.equal(forcedReflows.length, 0, "discrete keyboard dismiss Frame 1 must perform 0 forced reflows; got " + JSON.stringify(forcedReflows));
   assert.equal(appEl.style.height, "844px");
   assert.equal(superForm.style.transition, "none");
   assert.equal(superForm.style.transform, "translate3d(0, -336px, 0)", "composer starts -336px up for GPU slide-down");
-  assert.equal(superThread.style.transition, "none");
-  assert.equal(superThread.style.transform, "translate3d(0, -336px, 0)", "bottom-pinned thread starts -336px up in lockstep");
+  assert.equal(scroller.style.transition, "none");
+  assert.equal(scroller.style.transform, "translate3d(0, -336px, 0)", "bottom-pinned scroller starts -336px up in lockstep");
+  assert.equal(superThread.style.transform, "", "#super-thread stays untransformed on dismiss");
 
-  flushRAF(); // Frame 2: GPU transition starts
-  assert.equal(superForm.style.transition, KB_CURVE);
-  assert.equal(superForm.style.transform, "translate3d(0, 0, 0)");
-  assert.equal(superThread.style.transition, KB_CURVE);
-  assert.equal(superThread.style.transform, "translate3d(0, 0, 0)");
+  flushRAF(); // Frame 2: synchronized rAF glide begins
+  assert.equal(scroller.style.transition, "none", "dismiss scroller uses rAF glide (no CSS transform transition)");
+  const d2BarY = parseTY(superForm.style.transform);
+  const d2ScY = parseTY(scroller.style.transform);
+  assert.ok(d2BarY < 0 && d2BarY > -336, "dismiss composer glides toward 0, got " + superForm.style.transform);
+  assert.ok(Math.abs(d2BarY - d2ScY) < 0.1, "dismiss composer and scroller stay in lockstep");
 
   // Follow-up iOS visualViewport.scroll (offsetTop 28 -> 0, height unchanged) must NOT cancel the dismiss glide!
   fakeVV.offsetTop = 0;
   fakeVV.dispatch("scroll");
   flushRAF();
-  assert.equal(superForm.style.transition, KB_CURVE, "offsetTop-only scroll settle must not abort active dismiss FLIP");
+  assert.equal(T.isKbFlipActive(), true, "offsetTop-only scroll settle must not abort active dismiss FLIP");
 
   // Re-focusing an input mid-dismiss immediately cancels inline transform/transition with 0 residue!
   doc.dispatch("focusin", { target: superInput });
+  assert.equal(T.isKbFlipActive(), false, "focusin mid-dismiss settles active FLIP immediately");
   assert.equal(superForm.style.transform, "", "focusin mid-dismiss clears composer transform immediately");
   assert.equal(superForm.style.transition, "", "focusin mid-dismiss clears composer transition immediately");
-  assert.equal(superThread.style.transform, "", "focusin mid-dismiss clears thread transform immediately");
+  assert.equal(scroller.style.transform, "", "focusin mid-dismiss clears scroller transform immediately");
 
-  // C3: Dismiss when scrolled UP in history (scrollTop=5000) moves composer ONLY (0 bogus thread jump) + clamps >360px
+  // C3: Dismiss when scrolled UP in history (scrollTop=5000) moves composer ONLY via pure CSS GPU transition + clamps >360px
   await wait(160);
   fakeVV.height = 400;
   fakeVV.dispatch("resize");
   flushRAF();
   flushRAF();
-  superForm.dispatch("transitionend", { propertyName: "transform" });
+  scroller.dispatch("touchstart");
   await wait(160);
 
   scroller.clientHeight = 256;
-  scroller.scrollTop = 5000; // far from bottom -> native clamping won't shift thread
+  scroller.scrollTop = 5000; // far from bottom -> native clamping won't shift scroller
   fakeVV.height = 844; // +444px -> clamped to 360px!
   fakeVV.dispatch("resize");
   flushRAF();
   assert.equal(superForm.style.transform, "translate3d(0, -360px, 0)", "large jump clamped to max 360px");
+  assert.equal(scroller.style.transform, "", "scrolled-up scroller must NOT translate during dismiss");
   assert.equal(superThread.style.transform, "", "scrolled-up thread must NOT translate during dismiss");
   flushRAF();
+  assert.equal(superForm.style.transition, KB_CURVE, "bars-only FLIP uses pure CSS compositor transition");
   superForm.dispatch("transitionend", { propertyName: "transform" });
   assert.equal(superForm.style.transform, "");
+
+  // C3b: Short conversation (content fits inside pre-shrink viewport) moves composer ONLY (never flies short chat off screen)
+  await wait(160);
+  scroller.scrollHeight = 700;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 0;
+  superThread.offsetTop = 0;
+  superThread.offsetHeight = 160;
+  fakeVV.height = 508;
+  fakeVV.dispatch("resize");
+  flushRAF();
+  assert.equal(superForm.style.transform, "translate3d(0, 336px, 0)", "short conversation still lifts composer smoothly");
+  assert.equal(scroller.style.transform, "", "short conversation scroller must NOT translate when messages stay above keyboard");
+  assert.equal(scroller.style.marginBottom, "", "short conversation must NOT apply negative marginBottom");
+  flushRAF();
+  superForm.dispatch("transitionend", { propertyName: "transform" });
+  await wait(160);
+  fakeVV.height = 844;
+  fakeVV.dispatch("resize");
+  flushRAF();
+  flushRAF();
+  superForm.dispatch("transitionend", { propertyName: "transform" });
+  scroller.scrollHeight = 12000;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 11300;
+  superThread.offsetHeight = 12000;
+
+  // C3c: Rapid dismiss mid-open-FLIP reverses smoothly from current visual offset (no bogus -336px snap!)
+  await wait(160);
+  fakeVV.height = 508;
+  fakeVV.dispatch("resize");
+  flushRAF(); // Frame 1
+  flushRAF(); // Frame 2: scroller at ~-59px, bar at ~+277px
+  const midScY = parseTY(scroller.style.transform);
+  assert.ok(midScY < 0 && midScY > -150, "mid-open scroller partially lifted before rapid dismiss");
+  fakeVV.height = 844;
+  fakeVV.dispatch("resize");
+  flushRAF();
+  const revScY = parseTY(scroller.style.transform);
+  // Note: the already-queued rAF step may advance 1–2ms before setVH runs in the same flushRAF(),
+  // so revScY matches the exact live visual Y (slightly further along mid-glide, never -336px!).
+  assert.ok(revScY <= midScY + 0.1 && revScY > -200, "mid-open dismiss reversal starts from live mid-glide visual scroller Y (" + revScY + " vs " + midScY + ", must not snap to -336)");
+  doc.dispatch("focusin", { target: superInput });
+
+  // C3d: Focusing #super-input cancels any lingering activeJump so keyboard open FLIP is never suppressed
+  await wait(160);
+  T.setFakeActiveJump();
+  assert.equal(T.hasActiveJump(), true);
+  doc.dispatch("focusin", { target: superInput });
+  assert.equal(T.hasActiveJump(), false, "focusing #super-input cancels lingering activeJump settle loop");
 
   // C4: Orientation width change, prefers-reduced-motion, and desktop wide viewport must NOT trigger FLIP
   await wait(160);

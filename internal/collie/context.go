@@ -39,9 +39,82 @@ type usageMark struct {
 	u    ctxUsage
 }
 
-// contextUsage returns the latest usage in a transcript; claudeWindow is the
-// window to assume for Claude (its logs don't say).
-func contextUsage(path, format string, claudeWindow int) ctxUsage {
+// isACPUsageFormat reports whether a transcript format uses Collie's JSONL
+// bridge log (built-in bridges or standalone local ACP plugins).
+func isACPUsageFormat(format string) bool {
+	switch format {
+	case "doubao", "cursor", "pi", "omp", "acp":
+		return true
+	}
+	return false
+}
+
+func firstPositive(nums ...int) int {
+	for _, n := range nums {
+		if n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+type acpUsageFields struct {
+	Used       int `json:"used"`
+	Window     int `json:"window"`
+	Size       int `json:"size"`
+	CtxWin     int `json:"context_window"`
+	CtxWinC    int `json:"contextWindow"`
+	ModelWin   int `json:"model_context_window"`
+	Total      int `json:"total_tokens"`
+	TotalC     int `json:"totalTokens"`
+	In         int `json:"input_tokens"`
+	InC        int `json:"inputTokens"`
+	CacheRead  int `json:"cache_read_input_tokens"`
+	CacheReadC int `json:"cachedReadTokens"`
+	CacheRdC2  int `json:"cacheReadInputTokens"`
+	CacheWr    int `json:"cache_creation_input_tokens"`
+	CacheWrC   int `json:"cachedWriteTokens"`
+	CacheWrC2  int `json:"cacheCreationInputTokens"`
+	Out        int `json:"output_tokens"`
+	OutC       int `json:"outputTokens"`
+}
+
+func (f acpUsageFields) extract() (used, window, inTok, outTok int) {
+	inTok = firstPositive(f.In, f.InC)
+	cacheRead := firstPositive(f.CacheRead, f.CacheReadC, f.CacheRdC2)
+	cacheWr := firstPositive(f.CacheWr, f.CacheWrC, f.CacheWrC2)
+	outTok = firstPositive(f.Out, f.OutC)
+	used = firstPositive(f.Used, f.Total, f.TotalC, inTok+cacheRead+cacheWr+outTok)
+	window = firstPositive(f.Window, f.Size, f.CtxWin, f.CtxWinC, f.ModelWin)
+	return used, window, inTok, outTok
+}
+
+// parseACPUsagePayload extracts token occupancy and context window size from
+// an ACP usage_update notification, session/prompt result, or bridge JSONL
+// usage record, accepting both snake_case and camelCase field names.
+func parseACPUsagePayload(raw []byte) (used, window, inTok, outTok int) {
+	var e struct {
+		acpUsageFields
+		Usage *acpUsageFields `json:"usage"`
+	}
+	if json.Unmarshal(raw, &e) != nil {
+		return 0, 0, 0, 0
+	}
+	used, window, inTok, outTok = e.acpUsageFields.extract()
+	if e.Usage != nil {
+		nu, nw, ni, no := e.Usage.extract()
+		used = firstPositive(used, nu)
+		window = firstPositive(window, nw)
+		inTok = firstPositive(inTok, ni)
+		outTok = firstPositive(outTok, no)
+	}
+	return used, window, inTok, outTok
+}
+
+// contextUsage returns the latest usage in a transcript; fallbackWindow is the
+// window to assume when the log format omits it (Claude, or ACP usage lines
+// that report token counts without a context window size).
+func contextUsage(path, format string, fallbackWindow int) ctxUsage {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return ctxUsage{}
@@ -57,10 +130,15 @@ func contextUsage(path, format string, claudeWindow int) ctxUsage {
 	}
 	u := m.u
 	if format == "claude" {
-		if claudeWindow <= 0 {
-			claudeWindow = 200000
+		if fallbackWindow <= 0 {
+			fallbackWindow = 200000
 		}
-		u.Window = claudeWindow
+		u.Window = fallbackWindow
+	} else if isACPUsageFormat(format) && u.Used > 0 && u.Window <= 0 {
+		if fallbackWindow <= 0 {
+			fallbackWindow = 200000
+		}
+		u.Window = fallbackWindow
 	}
 	return u
 }
@@ -127,6 +205,22 @@ func readUsage(path, format string, size int64) ctxUsage {
 			}
 			if e.Payload.Info.Last.Total > 0 {
 				last = ctxUsage{Used: e.Payload.Info.Last.Total, Window: e.Payload.Info.Window}
+			}
+		case "doubao", "cursor", "pi", "omp", "acp":
+			if !bytes.Contains(line, []byte(`"usage"`)) && !bytes.Contains(line, []byte(`"usage_update"`)) {
+				continue
+			}
+			var head struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(line, &head) != nil || (head.Type != "usage" && head.Type != "usage_update") {
+				continue
+			}
+			if used, win, _, _ := parseACPUsagePayload(line); used > 0 {
+				last.Used = used
+				if win > 0 {
+					last.Window = win
+				}
 			}
 		}
 	}

@@ -85,6 +85,65 @@ func (s *Server) claudeWindow(args []string) int {
 	return 200000
 }
 
+// normalizeRouterLiveKind canonicalizes a live router agent kind reported by
+// Herdr or settings into the transcript/history canonical kind.
+func normalizeRouterLiveKind(kind string) string {
+	switch kind {
+	case "antigravity":
+		return "agy"
+	case "cursor-agent":
+		return "cursor"
+	case "oh-my-pi":
+		return "omp"
+	default:
+		return kind
+	}
+}
+
+// isACPBridgeRouterKind reports whether kind runs through Collie's ACP bridge
+// transcript pipeline (`collie _bridge <kind>`): either a built-in bridge kind
+// (such as Cursor) or a local standalone ACP plugin. Native engines and local
+// standalone TUI plugins return false.
+func isACPBridgeRouterKind(s *Server, kind string) bool {
+	if isBridgeKind(kind) {
+		return true
+	}
+	if kind == "" || kind == "claude" || kind == "codex" || kind == "agy" || kind == "antigravity" {
+		return false
+	}
+	if s != nil {
+		if p := s.localStandalonePlugin(kind); p != nil {
+			return p.Protocol == "acp"
+		}
+	}
+	return true
+}
+
+// routerWindowLocked returns the fallback context window for the configured
+// router when its transcript omits an explicit window size. Claude consults
+// ~/.claude/settings.json; Cursor and ACP bridge routers derive 1M vs 200k
+// solely from their own model selection so Claude settings never bleed across.
+func (sp *Super) routerWindowLocked() int {
+	kind := normalizeRouterLiveKind(sp.st.Settings.RouterKind)
+	args := sp.routerArgsLocked()
+	if kind == "" || kind == "claude" {
+		return sp.s.claudeWindow(args)
+	}
+	model := strings.TrimSpace(sp.st.Settings.RouterModel)
+	for i, a := range args {
+		if a == "--model" && i+1 < len(args) {
+			model = args[i+1]
+		} else if strings.HasPrefix(a, "--model=") {
+			model = strings.TrimPrefix(a, "--model=")
+		}
+	}
+	low := strings.ToLower(model)
+	if strings.Contains(low, "[1m]") || strings.Contains(low, "context=1m") {
+		return 1000000
+	}
+	return 200000
+}
+
 func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, queued bool) {
 	a, alive := live[routerName]
 	sp.mu.Lock()
@@ -94,18 +153,14 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		sp.mu.Unlock()
 		return
 	}
-	window := sp.s.claudeWindow(sp.routerArgsLocked())
+	window := sp.routerWindowLocked()
 	at := sp.rotateAtLocked()
 	paused := sp.st.Settings.Paused
 	hubUpdating := sp.hubUpdating
 	launched, asked := sp.routerLaunchAt, sp.routerAskedAt
 	sp.mu.Unlock()
 
-	kind := a.Kind
-	if kind == "antigravity" {
-		kind = "agy"
-	}
-	sess := a.Session
+	kind := normalizeRouterLiveKind(a.Kind)
 	u, sess := sp.routerContextUsage(a, window)
 	sp.mu.Lock()
 	sp.routerUsage = u
@@ -147,12 +202,10 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 // routerContextUsage reads the router transcript usage and backfills the
 // session id for kinds whose live agent does not report one.
 func (sp *Super) routerContextUsage(a liveAgent, window int) (u ctxUsage, sess string) {
-	kind := a.Kind
-	if kind == "antigravity" {
-		kind = "agy"
-	}
+	kind := normalizeRouterLiveKind(a.Kind)
 	sess = a.Session
-	if sess != "" || kind == "agy" || kind == "codex" {
+	bridgeOrACP := isACPBridgeRouterKind(sp.s, kind)
+	if sess != "" || kind == "agy" || kind == "codex" || bridgeOrACP {
 		if path, format := sp.s.findTranscript(kind, "id", sess, a.Pane, sp.routerDir()); path != "" {
 			u = contextUsage(path, format, window)
 			if sess == "" {
@@ -161,6 +214,10 @@ func (sp *Super) routerContextUsage(a liveAgent, window int) (u ctxUsage, sess s
 					sess = codexSessionID(path)
 				case "agy":
 					sess = filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
+				default:
+					if bridgeOrACP || isACPUsageFormat(format) {
+						sess = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+					}
 				}
 			}
 		}
@@ -202,7 +259,7 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 		sp.mu.Unlock()
 		return 0, ErrHandoverHubUpdating
 	}
-	window := sp.s.claudeWindow(sp.routerArgsLocked())
+	window := sp.routerWindowLocked()
 	sp.mu.Unlock()
 	if !alive {
 		return 0, ErrHandoverRouterDown
@@ -211,10 +268,7 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 		return 0, ErrHandoverRouterBusy
 	}
 	u, sess := sp.routerContextUsage(a, window)
-	kind := a.Kind
-	if kind == "antigravity" {
-		kind = "agy"
-	}
+	kind := normalizeRouterLiveKind(a.Kind)
 	if err := sp.writeRouterFiles(); err != nil {
 		log.Printf("router files: %v", err)
 	}

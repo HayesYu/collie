@@ -202,18 +202,21 @@ type ForgeItem struct {
 // HumanEvent represents a trusted human message or card action from an external
 // chat channel that enters chat:main with full human-interrupt priority.
 type HumanEvent struct {
-	Source    string
-	DedupKey  string
-	Thread    string
-	From      string
-	Text      string
-	Prompt    string
-	ReEntryID string
-	Pick      bool // true when tapping a decision option button: collapse card in-place without a user bubble
-	ChatID    string
-	MessageID string
-	ChatType  string
-	OnEntry   func(entryID string) // optional: invoked with the exact created entry ID for non-pick user messages
+	Source        string
+	DedupKey      string
+	Thread        string
+	From          string
+	Text          string
+	Prompt        string
+	ReEntryID     string
+	Pick          bool // true when tapping a decision option button: collapse card in-place without a user bubble
+	ChatID        string
+	MessageID     string
+	ChatType      string
+	SourceLabel   string
+	SourceURL     string
+	SourceHandoff bool
+	OnEntry       func(entryID string) // optional: invoked with the exact created entry ID for non-pick user messages
 }
 
 // ExternalEvent represents an automated event from an external platform (PR/MR,
@@ -1256,6 +1259,8 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		beforeIdx := len(sp.st.Entries)
 		e := sp.addEntryReLocked("user", thread, text, "", "", re)
 		e.Channel = src
+		sm := cleanSourceMeta(SourceMeta{Label: ev.SourceLabel, URL: ev.SourceURL, Handoff: ev.SourceHandoff})
+		e.SourceLabel, e.SourceURL, e.SourceHandoff = sm.Label, sm.URL, sm.Handoff
 		entryID = e.ID
 		if reTarget != nil {
 			// #t17337 Rule 1: quoted text reply settles the referenced --opt or --check card.

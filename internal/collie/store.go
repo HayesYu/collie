@@ -3,9 +3,11 @@ package collie
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -143,19 +145,119 @@ type Entry struct {
 	// Claps records lightweight user applause on a Collie reply (0..maxEntryClaps);
 	// purely a zero-token UI/memory signal that never wakes the router or creates triggers.
 	Claps int `json:"claps,omitempty"`
+	// Optional external origin badge shown on messages pushed by external
+	// sidecars, plugins, bridges, or webhooks (e.g. "Bridge · #ops").
+	SourceLabel string `json:"source_label,omitempty"`
+	// Optional http(s):// deep link back to the original external message.
+	SourceURL string `json:"source_url,omitempty"`
+	// Optional hint that SourceURL hands off to an external app (e.g. Universal Link
+	// or app launcher redirector) so temporary browser stub tabs auto-close on return.
+	SourceHandoff bool `json:"source_handoff,omitempty"`
 	// suppressFeishuMention silences <at> push on Feishu cards for low-urgency
 	// replies (e.g. peer FYI change notices) while preserving interactive buttons.
 	suppressFeishuMention bool
 }
 
-const maxEntryClaps = 50
+// SourceMeta carries optional external message origin metadata.
+type SourceMeta struct {
+	Label   string
+	URL     string
+	Handoff bool
+}
+
+func cleanSourceMeta(m SourceMeta) SourceMeta {
+	out := SourceMeta{
+		Label: cleanSourceLabel(m.Label),
+		URL:   cleanSourceURL(m.URL),
+	}
+	if out.URL != "" {
+		out.Handoff = m.Handoff
+	}
+	return out
+}
+
+const (
+	maxEntryClaps       = 50
+	sourceLabelMaxRunes = 80
+	sourceURLMaxBytes   = 2048
+)
+
+// cleanSourceLabel normalizes an optional external origin badge label:
+// strips control characters, collapses whitespace/newlines, and caps rune length
+// so arbitrarily long bridge headers cannot break bubble layout.
+func cleanSourceLabel(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	if len(s) <= sourceLabelMaxRunes || utf8.RuneCountInString(s) <= sourceLabelMaxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == sourceLabelMaxRunes {
+			return strings.TrimSpace(s[:i])
+		}
+		n++
+	}
+	return s
+}
+
+// cleanSourceURL validates an optional external origin link with a strict
+// http/https scheme allowlist, blocking javascript:, data:, relative, control-char,
+// credential-bearing, or hostless URLs.
+func cleanSourceURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > sourceURLMaxBytes {
+		return ""
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if u.Host == "" || u.Hostname() == "" || u.User != nil || strings.ContainsRune(u.Host, '\\') {
+		return ""
+	}
+	u.Scheme = scheme
+	out := u.String()
+	if len(out) > sourceURLMaxBytes {
+		return ""
+	}
+	return out
+}
 
 // SearchHit is one matched user/collie message in a conversation search.
 type SearchHit struct {
-	ID      string    `json:"id"`
-	Role    string    `json:"role"`
-	At      time.Time `json:"at"`
-	Snippet string    `json:"snippet"`
+	ID            string    `json:"id"`
+	Role          string    `json:"role"`
+	At            time.Time `json:"at"`
+	Snippet       string    `json:"snippet"`
+	InPlace       bool      `json:"in_place,omitempty"`
+	TargetID      string    `json:"target_id,omitempty"`
+	SourceLabel   string    `json:"source_label,omitempty"`
+	SourceURL     string    `json:"source_url,omitempty"`
+	SourceHandoff bool      `json:"source_handoff,omitempty"`
 }
 
 // SearchResult is the response payload of GET /api/super/search.
@@ -168,10 +270,13 @@ type SearchResult struct {
 
 // A Quote is what a reply answers: a message of yours, a worker report/event, or a timer.
 type Quote struct {
-	Entry  string `json:"entry,omitempty"`  // main-chat entry (message or timeline event) to locate
-	Worker string `json:"worker,omitempty"` // worker involved, if any
-	Who    string `json:"who"`              // 你 | Collie | the worker's name | 定时
-	Text   string `json:"text"`
+	Entry         string `json:"entry,omitempty"`  // main-chat entry (message or timeline event) to locate
+	Worker        string `json:"worker,omitempty"` // worker involved, if any
+	Who           string `json:"who"`              // 你 | Collie | the worker's name | 定时
+	Text          string `json:"text"`
+	SourceLabel   string `json:"source_label,omitempty"`   // copied from the quoted entry when it carries external origin metadata
+	SourceURL     string `json:"source_url,omitempty"`     // copied http(s):// origin link so replies keep jumpability even after parent trims
+	SourceHandoff bool   `json:"source_handoff,omitempty"` // copied app-handoff hint from the quoted entry
 }
 
 type Timer struct {

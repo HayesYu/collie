@@ -4,6 +4,61 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.27 (2026-12-01)
+
+### Highlights
+
+- **Generic External Source Badge, One-Click "Copy & open ↗" Reply Action & Zero-Blank-Tab App Handoff (`internal/collie/{cli.go,db.go,integration.go,store.go,super.go,superapi.go,source_badge_test.go}`, `web/{app.js,app.css,cache.js,i18n.js}`, `docs/demo/`)**:
+  - Added optional external origin metadata (`source_label`, `source_url`, `source_handoff`) with idempotent SQLite `entries` column migrations, strict `http://`/`https://` allowlist validation (blocking `javascript:`, `data:`, embedded credentials, control characters, and relative or oversized URLs), 80-rune normalized label caps, and quote inheritance so replies remain jumpable even after history trims.
+  - Rendered restrained monochrome `.src-badge` origin capsules in main chat bubbles, the focus thread drawer, and search results while leaving plain messages untouched; added a compact one-click `Copy & open ↗` (`复制并跳转 ↗`) action on Collie replies with a direct or inherited `source_url`; and automatically reclaimed temporary browser/PWA app-handoff stub tabs on return (`source_handoff: true`) while preserving native Universal Link dispatch on iOS/iPadOS WebKit.
+- **Thread Drawer Title Prefix Skipping & Sibling Branch Rail Separation (`web/{app.js,app.css}`, `internal/collie/{reply_thread_test.go,term_drawer_anchor_perf_test.go}`, `docs/demo/`)**:
+  - Upgraded thread title extraction (`threadTitleFromText` / `threadFullTitleText`) to skip leading short Chinese and English acknowledgments/greetings (e.g., `收到`, `好的`, `明白`, `OK`, `Got it`, `Sure`, `Thanks`, including chained or multi-line prefixes) when substantive content follows, while preserving standalone acknowledgments, contrast conjunctions, non-delimited phrases, and worker-topic prefixes, and clipping long titles cleanly by visual width without splitting surrogate pairs.
+  - Separated sibling reply branches in the thread drawer by breaking the left vertical rail via CSS `:has(+ .td-node.is-branch)` (preserving keyed DOM reuse with zero forced reflow), adding a restrained monochrome branch-origin divider strictly inside the node border-box (safe under `content-visibility: auto`), and removing the double vertical border on branched content across light and dark themes.
+- **Mobile Keyboard Open/Close Jank Elimination (`web/{app.js,app.css}`, `internal/collie/{chat_render_perf_test.go,mobile_send_jank_test.go,mobile_worker_drawer_jank_test.go}`, `docs/demo/`)**:
+  - Eliminated full-document style recalculations and giant clip repaints during iOS/iPadOS/Android soft-keyboard transitions by registering non-inheriting `@property --vh` and mirroring `--vh` onto fixed overlay/composer consumers after FLIP settles, holding pre-shrink height on the viewport-sized scroller with a synchronized rAF `translate3d` glide instead of transforming `#super-thread`, disabling non-composited focus transitions on coarse-pointer composers, and guarding `ResizeObserver`/resize/SSE contention and active jump loops while keyboard animations run.
+- **Main-Chat Search Jump Accuracy, Cross-Page `in_place` Resolution & Keyboard Dismiss Convergence (`internal/collie/{db.go,store.go,super.go,superapi.go,search_test.go,search_jump_positioning_test.go}`, `web/{app.js,app.css}`, `docs/demo/`)**:
+  - Mapped hidden `in_place` user replies in `GET /api/super/search` to their visible parent bubbles (`in_place` / `target_id`), filtered un-jumpable orphan/hidden entries so every search hit maps 1:1 to a rendered DOM element, and increased `GET /api/super/earlier` context cushion to 36 entries with nil-DB guards.
+  - Added an `activeJump` lifecycle independent of `.flash` with multi-frame `rAF` + `ResizeObserver` + `visualViewport` convergence (within 2px across async Mermaid/image/math expansion and delayed mobile soft-keyboard dismissal), cross-page `in_place` target re-resolution without infinite paging or `olderMore` poisoning on transient errors, and synchronized `.flash` highlights on both target bubbles and matched `in_place` receipts.
+
+### Client / API Changes
+
+- **External Source Metadata (additive, backward compatible)**:
+  - `POST /api/super/say` and `POST /api/super/reply` accept optional JSON fields `source_label` (`string`, control characters stripped, whitespace normalized, max 80 runes), `source_url` (`string`, strict `http://` or `https://` allowlist up to 2048 bytes; invalid schemes/credentials/relative URLs are dropped), and `source_handoff` (`bool`, ignored unless a valid `source_url` is present).
+  - `GET /api/super`, `GET /api/super/events` (SSE), `GET /api/super/earlier`, `GET /api/super/thread`, and `GET /api/super/search` emit optional `omitempty` `source_label`, `source_url`, and `source_handoff` fields on entries, embedded quotes (`re`), and search hits; older clients safely ignore these fields and existing SQLite databases migrate idempotently on startup.
+  - `collie say` and `collie reply` accept optional `--source-label`, `--source-url`, and `--source-handoff` CLI flags (before or after positional arguments); Go `HumanEvent` adds matching optional `SourceLabel`, `SourceURL`, and `SourceHandoff` fields.
+- **Main-Chat Search Hit Resolution (additive, backward compatible)**:
+  - `GET /api/super/search` (`SearchHit`) adds optional `omitempty` `in_place` (`bool`) and `target_id` (`string`) fields when a match resolves a hidden `in_place` user reply to its visible parent bubble; `GET /api/super/earlier` raises its context cushion to 36 entries.
+- **Breaking changes**: None (all new fields, CLI flags, and SQLite column migrations are additive and backward compatible).
+
+---
+
+## v0.3.26 (2026-12-01)
+
+### Highlights
+
+- **Cursor as Main Router Agent with ACP Context Usage & Handover (`internal/collie/{acp_bridge.go,agents.go,bridge_common.go,context.go,dream.go,engine_switch.go,handover.go,history.go,onboarding.go,super.go,superapi.go,context_test.go,cursor_bridge_test.go,engine_switch_test.go,engine_switch_contract_test.go,handover_api_test.go,onboarding_test.go,onboarding_contract_test.go}`, `web/{app.js,i18n.js}`, `README.md`, `README.zh-CN.md`, `docs/demo/`)**:
+  - Enabled Cursor (`cursor-agent acp`) as a built-in Collie main router agent alongside Claude Code, Codex, Antigravity, and standalone local plugins — selectable in Settings → Collie Agent, the top-bar engine switcher, and zero-CLI onboarding — while keeping `doubao`/`pi`/`omp` worker-only and preserving default auto-detection (thanks to `@patric-lynn` for contributing PR #9).
+  - Hardened three boundary integrations on top of the unified local engine plugin architecture: persisted ACP `usage_update` notifications and `session/prompt` usage payloads for accurate context metering and automatic/manual handover on Cursor and standalone ACP plugins without leaking Claude window settings; retained the `> [collie]` ACP turn-boundary anchor in `routerScreenError` so stale errors never bleed into clean turns; and skipped TUI `engine_overrides` lookup for built-in bridge kinds (`cursor`) so overrides never shadow `cursor-agent`.
+- **Reordered & Collapsible Recommended Timers + Upgraded Official Routine Prompts (`internal/collie/{briefing.go,briefing_test.go,memory_perf_test.go,recommended_timers_contract_test.go}`, `web/{app.js,app.css,i18n.js}`, `docs/demo/`)**:
+  - Reordered Automation → Timers when custom schedules exist so user-created schedules appear first while the built-in Recommended section moves below and collapses by default into a compact expandable summary (`{n} presets` / `{on}/{total} on`), with live SSE updates that preserve open modals and selects.
+  - Upgraded the three official routine prompt kernels (`morning_brief`, `weekly_review`, `stale_follow`): Morning Brief combines active long-term tracks, 24h completions, in-flight/pending items, and today's checkpoints; Weekly Review focuses on weekly track milestones, >7d stalled debt, and next-week priorities; when Weekly Review and Morning Brief share the exact same scheduled time slot (e.g., Monday 09:00), both gates evaluate together and merge into a single combined `morning_weekly` brief; and all routine prompts enforce an anti-duplicate `--opt` rule so open pending decision cards are reminded in plain text without spawning duplicate option buttons.
+- **Chinese Default Pals Card Names (`<name>的 Collie`) & Silent Startup Migration (`internal/collie/{peer_default_name.go,peer.go,default_hub_name_test.go,pal_default_name_chain_test.go,i18n_test.go,join_page_test.go}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Upgraded Chinese default Collie's Pals hub card names to `<name>的 Collie` for CJK/non-ASCII endings and `<name> 的 Collie` with automatic spacing after ASCII letters/digits (with neutral fallbacks `我的 Collie` and `好友的 Collie`).
+  - Added a silent, idempotent startup migration for existing unconfirmed (`!hubNameConfirmed`) legacy `<prefix>的边牧` card names while leaving manually renamed or confirmed card names untouched.
+
+### Client / API Changes
+
+- **Cursor Main Router Support (additive, backward compatible)**:
+  - `GET /api/super/engines`, `GET /api/super/onboarding`, and `POST /api/super/onboarding/detect` now expose `"cursor"` (`router: true`, `kind: "cursor"`, binary `cursor-agent`) as a router-capable built-in engine.
+  - `POST /api/super/router/engine` accepts `{"kind": "cursor", ...}`, and `POST /api/super/settings` accepts `router_kind: "cursor"` (normalizing `"cursor-agent"` to `"cursor"`, preserving parameterized models, and clearing unsupported `router_effort`).
+  - `GET /api/super` (`router.context_used`, `router.context_window`) and `POST /api/super/handover` now parse and surface ACP bridge transcript usage (`type: "usage"` log entries) for both built-in `cursor` and standalone local ACP plugin routers.
+- **Official Routines & Pals Default Name (additive / behavioral)**:
+  - When `morning_brief` and `weekly_review` fire together on the same scheduled time slot, the combined system trigger uses source/key `routine:morning_weekly` and records both routines complete for that date.
+  - Unconfirmed (`peer_hub_name_confirmed != "1"`) legacy `peer_hub_name` values ending with `的边牧` are silently migrated on startup to `<prefix>的 Collie` / `<prefix> 的 Collie` (`我的 Collie` fallback); `GET /api/super/peers` schema is unchanged.
+- **Breaking changes**: None.
+
+---
+
 ## v0.3.25 (2026-12-01)
 
 ### Highlights

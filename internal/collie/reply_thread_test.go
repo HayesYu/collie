@@ -1465,6 +1465,212 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   assert.equal(getEl("#live-count").textContent, "");
   assert.match(getEl("#live-list").innerHTML, /empty-hint/);
 
+  // ─── 14. Thread title short-ack skipping, short-clause continuation, & sibling branch visual break ───
+  // 14a) Chinese & English short acknowledgments / greetings skipped when substantive text follows
+  assert.equal(
+    T.threadTitleFromText("收到！渠道侧 \x60/collie\x60 触发已实时接通，下一步准备验收。"),
+    "渠道侧 /collie 触发已实时接通，下一步准备验收",
+    "Chinese short ack prefix before exclamation skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("好的，把话题抽屉的兄弟分支隔断一起优化。"),
+    "把话题抽屉的兄弟分支隔断一起优化",
+    "Chinese short ack prefix before comma skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("明白。明天补齐四象限验收截图。"),
+    "明天补齐四象限验收截图",
+    "Chinese short ack prefix before period skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("收到！👍 夜间定时任务日志已恢复正常。"),
+    "夜间定时任务日志已恢复正常",
+    "Chinese short ack with trailing emoji skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("收到，好的！先把边界单测补齐。"),
+    "先把边界单测补齐",
+    "chained Chinese short ack prefixes skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("收到！\n渠道侧 /collie 触发已实时接通，准备进入验收阶段。"),
+    "渠道侧 /collie 触发已实时接通，准备进入验收阶段",
+    "multi-line Chinese ack line skipped in favor of line 2",
+  );
+  assert.equal(
+    T.threadTitleFromText("嗯嗯，收到！\n明天上午一起回归抽屉交互。"),
+    "明天上午一起回归抽屉交互",
+    "multi-line chained Chinese ack line skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("收到！feat-drawer-ux（抽屉分支视觉隔断）已完成单测。"),
+    "抽屉分支视觉隔断 · 已完成单测",
+    "short ack stripped before worker-topic prefix extraction",
+  );
+  assert.equal(
+    T.threadTitleFromText("OK! Fix the thread drawer branch divider."),
+    "Fix the thread drawer branch divider",
+    "English OK! ack prefix skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("Got it. The build pipeline passed after clearing cache."),
+    "The build pipeline passed after clearing cache",
+    "English Got it. ack prefix skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("Sure! Here is the migration plan for v0.3.27."),
+    "Here is the migration plan for v0.3.27",
+    "English Sure! skipped and version dots preserved",
+  );
+  assert.equal(
+    T.threadTitleFromText("Hi, quick question about the retry backoff policy."),
+    "quick question about the retry backoff policy",
+    "English greeting before comma skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("Thanks! The memory leak patch is ready for review."),
+    "The memory leak patch is ready for review",
+    "English Thanks! skipped",
+  );
+  assert.equal(
+    T.threadTitleFromText("Got it!\nNext step is verifying dark mode contrast."),
+    "Next step is verifying dark mode contrast",
+    "multi-line English ack line skipped",
+  );
+
+  // 14b) Contrast conjunctions & real words NOT falsely stripped
+  assert.equal(
+    T.threadTitleFromText("可以，但需要先测移动端兼容性。"),
+    "可以，但需要先测移动端兼容性",
+    "soft-comma ack before contrast conjunction preserved",
+  );
+  assert.equal(
+    T.threadTitleFromText("Sure, but we should keep backward compatibility."),
+    "Sure, but we should keep backward compatibility",
+    "English soft-comma ack before contrast conjunction preserved",
+  );
+  assert.equal(
+    T.threadTitleFromText("好的设计应该保持极简"),
+    "好的设计应该保持极简",
+    "non-delimited Chinese adjective phrase preserved",
+  );
+  assert.equal(
+    T.threadTitleFromText("收到通知后立刻触发告警"),
+    "收到通知后立刻触发告警",
+    "non-delimited Chinese verb-object phrase preserved",
+  );
+  assert.equal(
+    T.threadTitleFromText("Hi-DPI scaling looks blurry on external monitors."),
+    "Hi-DPI scaling looks blurry on external monitors",
+    "hyphenated English compound word preserved",
+  );
+  assert.equal(
+    T.threadTitleFromText("ok.js has a syntax error on line 12"),
+    "ok.js has a syntax error on line 12",
+    "filename starting with ok. preserved",
+  );
+
+  // 14c) Non-ack short clauses continue past first punctuation; standalone acks stay preserved
+  assert.equal(
+    T.threadTitleFromText("P0！线上服务延迟突增排查。详情看日志"),
+    "P0！线上服务延迟突增排查",
+    "short non-ack prefix continues into next sentence",
+  );
+  assert.equal(
+    T.threadTitleFromText("注意！升级前请先备份配置。否则可能覆盖"),
+    "注意！升级前请先备份配置",
+    "short Chinese warning prefix continues into next sentence",
+  );
+  assert.equal(
+    T.threadTitleFromText("Done! The build passed and artifacts are ready. Ready to ship."),
+    "Done! The build passed and artifacts are ready",
+    "short English status prefix continues into next sentence",
+  );
+  assert.equal(
+    T.threadTitleFromText("P0！\n线上接口延迟突增排查。"),
+    "P0！线上接口延迟突增排查",
+    "multi-line short non-ack prefix joins line 2",
+  );
+  assert.equal(T.threadTitleFromText("收到！"), "收到", "standalone Chinese ack preserved");
+  assert.equal(T.threadTitleFromText("好的"), "好的", "standalone Chinese ack without punctuation preserved");
+  assert.equal(T.threadTitleFromText("OK!"), "OK", "standalone English ack preserved");
+  assert.equal(T.threadTitleFromText("收到，好的！"), "好的", "chained standalone acks stay non-empty");
+
+  // 14d) Visual-width clipping (~28 CJK / ~48 ASCII) with clean word boundaries
+  const longZhTitle = T.threadTitleFromText("收到！今天上午把话题抽屉的标题截断与兄弟分支隔断一起优化并完成全部回归验证。");
+  assert.ok(longZhTitle.startsWith("今天上午把话题抽屉的标题截断"), "long Chinese title skips ack: " + longZhTitle);
+  assert.ok(longZhTitle.endsWith("…"), "long Chinese title clips with ellipsis: " + longZhTitle);
+  assert.ok(longZhTitle.length >= 22 && longZhTitle.length <= 29, "long Chinese title clipped to ~20-28 chars: " + longZhTitle);
+
+  const longEnTitle = T.threadTitleFromText("OK! The new thread drawer branch divider needs thorough visual verification across desktop and mobile.");
+  assert.ok(longEnTitle.startsWith("The new thread drawer branch divider"), "long English title skips ack: " + longEnTitle);
+  assert.ok(longEnTitle.endsWith("…") && !longEnTitle.endsWith("th…") && !longEnTitle.endsWith("tho…"), "long English title avoids ugly mid-word slice: " + longEnTitle);
+  assert.ok(longEnTitle.length <= 50, "long English title capped cleanly: " + longEnTitle);
+
+  // 14e) 9-message sibling-branch thread: title, fullTitle, branch breaks, and CSS contracts
+  const bTs = (m) => new Date(now - m * 60000).toISOString();
+  const siblingEntries = [
+    { id: "sb0", role: "user", text: "收到！渠道侧 \x60/collie\x60 触发已实时接通，准备推进下一步验收。", at: bTs(20) },
+    { id: "sb1", role: "collie", text: "太好了，目前有两个方向可以并行看：A. 标题截取优化；B. 分支隔断样式。", at: bTs(19), re: { entry: "sb0", who: "你", text: "收到！" } },
+    { id: "sb2", role: "user", text: "先看分支 A：标题截取逻辑怎么处理短词？", at: bTs(18), re: { entry: "sb1", who: "Collie", text: "太好了" } },
+    { id: "sb3", role: "collie", text: "遇到短确认前缀直接跳过，继续保留后续正文到合理长度。", at: bTs(17), re: { entry: "sb2", who: "你", text: "先看分支 A" } },
+    { id: "sb4", role: "user", text: "可以", at: bTs(16), re: { entry: "sb3", who: "Collie", text: "遇到短确认前缀" } },
+    { id: "sb5", role: "user", text: "再看分支 B：同一父消息分出两条兄弟分支时，左侧竖线怎么断开？", at: bTs(15), re: { entry: "sb1", who: "Collie", text: "太好了" } },
+    { id: "sb6", role: "collie", text: "紧邻两条消息发生分支切换时断开左侧竖线，并加上轻量隔断与分支起点标记。", at: bTs(14), re: { entry: "sb5", who: "你", text: "再看分支 B" } },
+    { id: "sb7", role: "user", text: "回到分支 A 补充一句：英文的 Got it 和 Sure 也一并覆盖。", at: bTs(13), re: { entry: "sb4", who: "你", text: "可以" } },
+    { id: "sb8", role: "collie", text: "没问题，中英文短词前缀和边界单测会一起补齐。", at: bTs(12), re: { entry: "sb7", who: "你", text: "回到分支 A" } },
+  ];
+  T.resetChat();
+  T.setView("collie");
+  T.setSup({ router: { status: "idle", alive: true }, entries: siblingEntries, workers: [] });
+  T.renderSuper({ force: true });
+  T.openThreadDrawer("sb0", "sb8", "sb8");
+  assert.equal(
+    getEl("#td-title").textContent,
+    "渠道侧 /collie 触发已实时接通，准备推进下一步验收",
+    "drawer title skips leading 收到！ and expresses real topic",
+  );
+  assert.ok(
+    getEl("#td-meta").textContent.includes("共 9 条消息") && getEl("#td-meta").textContent.includes("含 2 处分支"),
+    "drawer meta reports 9 messages and 2 branch switches",
+  );
+  const sbHtml = getEl("#td-list").innerHTML;
+  const branchArticles = [...sbHtml.matchAll(/<article class="td-node is-branch" data-td-id="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(branchArticles, ["sb5", "sb7"], "ONLY branch-switch nodes sb5 and sb7 receive .is-branch");
+  const breakCount = (sbHtml.match(/class="td-branch-break"/g) || []).length;
+  const nodeMarkCount = (sbHtml.match(/class="td-branch-node"/g) || []).length;
+  const ruleCount = (sbHtml.match(/class="td-branch-rule"/g) || []).length;
+  assert.equal(breakCount, 2, "exactly 2 .td-branch-break separators rendered");
+  assert.equal(nodeMarkCount, 2, "exactly 2 .td-branch-node origin rings rendered");
+  assert.equal(ruleCount, 2, "exactly 2 .td-branch-rule dashed hairlines rendered");
+  assert.ok(sbHtml.includes('data-jump-drawer="sb1"') && sbHtml.includes('data-jump-drawer="sb4"'), "both sibling branch switches render parent jump links");
+  T.closeThreadDrawer({ immediate: true });
+
+  // Multi-line ack root thread computes meaningful title AND complete fullTitle tooltip
+  const mlEntries = [
+    { id: "ml0", role: "user", text: "收到！\n抽屉兄弟分支视觉隔断已确认上线方案。", at: bTs(6) },
+    { id: "ml1", role: "collie", text: "好的，这就开始实现并补齐单测。", at: bTs(5), re: { entry: "ml0", who: "你", text: "收到！" } },
+    { id: "ml2", role: "user", text: "做完一起做四象限实机验收。", at: bTs(4), re: { entry: "ml1", who: "Collie", text: "好的" } },
+  ];
+  const mlInfo = T.computeReplyThreads(mlEntries);
+  const mlTh = mlInfo.threads.get("ml0");
+  assert.equal(mlTh.title, "抽屉兄弟分支视觉隔断已确认上线方案", "multi-line ack root thread derives title from line 2");
+  assert.ok(mlTh.fullTitle.includes("抽屉兄弟分支视觉隔断已确认上线方案"), "multi-line ack root thread fullTitle keeps substantive line 2");
+
+  // 14f) CSS contracts for branch-switch rail break & paint-containment safety
+  assert.ok(
+    appCss.includes(".td-node:not(:last-child):not(:has(+ .td-node.is-branch)) .td-rail::after"),
+    "CSS breaks vertical rail strictly before any .td-node.is-branch via :has() without mutating prior DOM nodes",
+  );
+  assert.ok(
+    appCss.includes(".td-branch-break {") && appCss.includes(".td-branch-node {") && appCss.includes(".td-branch-rule {"),
+    "CSS defines .td-branch-break, .td-branch-node, and .td-branch-rule",
+  );
+  assert.ok(
+    !appCss.includes(".td-node.is-branch .td-content { padding-left: 10px; border-left: 1.5px solid var(--line-2); }"),
+    "removed legacy double-line border-left on .td-node.is-branch .td-content so branch blocks align cleanly",
+  );
+
   console.log("OK: all reply-thread, focus-drawer, filter, agent-card, worker-fold, memoization, settings, and notification JS tests passed");
 })().catch((err) => {
   console.error(err);

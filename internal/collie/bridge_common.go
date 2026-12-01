@@ -332,17 +332,21 @@ func removeACPPaneMeta(transcriptDir, paneID string, pid int) {
 // ---------------------------------------------------------------- JSONL transcript & formatting
 
 type acpLogEntry struct {
-	Type      string   `json:"type"` // user | assistant_chunk | tool | error
-	ID        string   `json:"id,omitempty"`
-	Text      string   `json:"text,omitempty"`
-	Title     string   `json:"title,omitempty"`
-	Kind      string   `json:"kind,omitempty"`
-	Status    string   `json:"status,omitempty"`
-	Locations []string `json:"locations,omitempty"`
-	Input     string   `json:"input,omitempty"`
-	Output    string   `json:"output,omitempty"`
-	Error     bool     `json:"error,omitempty"`
-	TS        int64    `json:"ts,omitempty"`
+	Type         string   `json:"type"` // user | assistant_chunk | tool | error | usage
+	ID           string   `json:"id,omitempty"`
+	Text         string   `json:"text,omitempty"`
+	Title        string   `json:"title,omitempty"`
+	Kind         string   `json:"kind,omitempty"`
+	Status       string   `json:"status,omitempty"`
+	Locations    []string `json:"locations,omitempty"`
+	Input        string   `json:"input,omitempty"`
+	Output       string   `json:"output,omitempty"`
+	Error        bool     `json:"error,omitempty"`
+	Used         int      `json:"used,omitempty"`
+	Window       int      `json:"window,omitempty"`
+	InputTokens  int      `json:"input_tokens,omitempty"`
+	OutputTokens int      `json:"output_tokens,omitempty"`
+	TS           int64    `json:"ts,omitempty"`
 }
 
 func marshalBridgeLogEntry(e acpLogEntry) ([]byte, error) {

@@ -183,7 +183,7 @@ node 会主动出站连上 hub（不开端口、不配 SSH），把地址和独�
    Worker × N（跨电脑隔离的 herdr 工作区并行干活，collie report 回报）
 ```
 
-- **Router / Worker 分层** — Router 只负责和你沟通、拆活与汇总（回复默认精炼，字数预算可调），用轻量快速模型就够，把最强模型留给真正干活的 Worker。
+- **Router / Worker 分层** — Router 只负责和你沟通、拆活与汇总（回复默认精炼，字数预算可调），用轻量快速模型就够，把最强模型留给真正干活的 Worker。主会话 Router 支持 **Claude Code**、**Codex**、**Antigravity** 与 **Cursor**（通过内置 `cursor-agent acp` 桥接运行），可在「设置 → Collie 自己」或顶栏引擎切换器中按需切换。
 - **统一收件箱与线程订阅** — 对话、GitHub PR / CI 事件、飞书消息、Webhook、定时巡检和 Worker 回报统一进入收件箱。未经请求的外部事件默认走 `candidate`（命中你的规则或记忆才行动）；订阅了 PR 或话题线程的 Worker 直接收到后续跟进。
 - **长文自动溢出（Inline & Spill）** — 超过 700 字的事件只内联摘要，完整内容按需通过 `collie show <id>` 拉取，全链路带 ID 可回溯又不撑爆上下文。
 - **卡点自愈与夜间整理（dream）** — Worker 长时间无进展会自动触发提醒，Collie 优先重试或换思路，只有值得你拍板的决定才推给你。所有状态落在 SQLite，长期记忆落在 `~/.collie/router/memory/`，每晚自动整理，支持一键 ZIP 导出导入。

@@ -252,8 +252,8 @@ func TestBuildOnboardingViewCatalog(t *testing.T) {
 		}
 	}
 	cursor := byID["cursor"]
-	if !cursor.Installed || cursor.Bin != "cursor-agent" || cursor.Router || cursor.WebKind != "" {
-		t.Fatalf("cursor row wrong (must be a non-router bridge CLI): %+v", cursor)
+	if !cursor.Installed || cursor.Bin != "cursor-agent" || !cursor.Router || cursor.WebKind != "cursor" {
+		t.Fatalf("cursor row wrong (must be a router-capable CLI): %+v", cursor)
 	}
 	if cursor.InstallCmd != "curl https://cursor.com/install -fsS | bash" {
 		t.Fatalf("cursor install cmd wrong: %q", cursor.InstallCmd)
@@ -263,10 +263,10 @@ func TestBuildOnboardingViewCatalog(t *testing.T) {
 	}
 
 	// Engines are the installed router subset in fixed web-kind order.
-	if len(view.Engines) != 2 {
-		t.Fatalf("engines = %#v, want claude + antigravity", view.Engines)
+	if len(view.Engines) != 3 {
+		t.Fatalf("engines = %#v, want claude + antigravity + cursor", view.Engines)
 	}
-	if view.Engines[0].Kind != "claude" || view.Engines[1].Kind != "antigravity" {
+	if view.Engines[0].Kind != "claude" || view.Engines[1].Kind != "antigravity" || view.Engines[2].Kind != "cursor" {
 		t.Fatalf("engine order wrong: %+v", view.Engines)
 	}
 	if view.Current != "antigravity" || view.Model != "agy-model-x" {
@@ -296,6 +296,13 @@ func TestBuildOnboardingViewCatalog(t *testing.T) {
 	}
 	if fullByID["codex"].Version != "" {
 		t.Fatalf("missing codex must not get a version: %q", fullByID["codex"].Version)
+	}
+
+	// Cursor-only machine exposes cursor as the sole selectable router engine.
+	srv.engineLookup = engineTestLookup("cursor-agent")
+	cursorOnly := buildOnboardingView(srv, false)
+	if len(cursorOnly.Engines) != 1 || cursorOnly.Engines[0].Kind != "cursor" {
+		t.Fatalf("cursor-only engines = %+v, want [cursor]", cursorOnly.Engines)
 	}
 }
 

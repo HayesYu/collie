@@ -16,7 +16,8 @@ import (
 var workerRetryWait = []time.Duration{15 * time.Second, 45 * time.Second}
 
 const (
-	defaultWorkerFastSettleDelay = 4 * time.Second
+	defaultWorkerFastSettleDelay   = 4 * time.Second
+	defaultWorkerBgRecheckInterval = 5 * time.Second
 	// workerRetryMark starts every automatic worker retry prompt. It intentionally
 	// contains no API error keywords so wrapped prompt lines on the terminal never
 	// self-trigger error detection, and serves as the screen-scan anchor.
@@ -263,6 +264,13 @@ func (sp *Super) fastSettleDelay() time.Duration {
 	return defaultWorkerFastSettleDelay
 }
 
+func (sp *Super) bgRecheckInterval() time.Duration {
+	if sp != nil && sp.workerBgRecheckInterval > 0 {
+		return sp.workerBgRecheckInterval
+	}
+	return defaultWorkerBgRecheckInterval
+}
+
 func (sp *Super) initWorkerRetryMapsLocked() {
 	if sp.workerRetryGen == nil {
 		sp.workerRetryGen = map[string]uint64{}
@@ -281,6 +289,9 @@ func (sp *Super) initWorkerRetryMapsLocked() {
 	}
 	if sp.workerPromptAt == nil {
 		sp.workerPromptAt = map[string]time.Time{}
+	}
+	if sp.workerBgCheckAt == nil {
+		sp.workerBgCheckAt = map[string]time.Time{}
 	}
 }
 
@@ -513,9 +524,10 @@ func (sp *Super) noteWorkerPrompted(paneOrName string) {
 	}
 	sp.cancelWorkerRetryLocked(w.Name)
 	sp.initWorkerRetryMapsLocked()
+	delete(sp.workerBgCheckAt, w.Name)
 	sp.workerPromptAt[w.Name] = now
 	sp.workerTurnAt[w.Name] = now
-	if w.Status == "error" || w.Status == "retrying" {
+	if w.Status == "error" || w.Status == "retrying" || w.Status == "waiting" {
 		w.Status = "idle"
 		w.LastError = ""
 		w.RetryCount = 0

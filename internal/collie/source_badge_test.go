@@ -1228,15 +1228,20 @@ assert.ok(cleanedChat.includes("维度 | 结果\n延迟 | 24ms"), "flattens mark
 assert.ok(cleanedChat.includes("# keep_code_verbatim\nval = a * b + foo_bar"), "preserves fenced code block body verbatim");
 assert.strictEqual(H.markdownToChatPlainText("这是 _italic_ 和 2*3*4 与 my_var_name"), "这是 italic 和 2*3*4 与 my_var_name");
 
-// Copy-and-open appends "\n\n— Collie" signature once (deduplicated if already present);
+// Copy-and-open normalizes any trailing "— Collie" signature (inline, single-newline,
+// or double-newline) to a standalone "\n\n— Collie" (or "— Collie" when body is empty);
 // regular [data-copy] remains raw Markdown (e.text) untouched.
 assert.strictEqual(H.formatCopyOpenPlainText(""), "");
 assert.strictEqual(H.formatCopyOpenPlainText("   "), "");
 assert.strictEqual(H.formatCopyOpenPlainText("**已处理完成**，详见 " + BT + "v2" + BT + "。"), "已处理完成，详见 v2。\n\n— Collie");
 assert.strictEqual(H.formatCopyOpenPlainText("已发给 Collie 处理"), "已发给 Collie 处理\n\n— Collie");
 assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。\n\n— Collie"), "好的，马上看。\n\n— Collie");
-assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。\n— Collie"), "好的，马上看。\n— Collie");
-assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。 — Collie  "), "好的，马上看。 — Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。\n— Collie"), "好的，马上看。\n\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。 — Collie  "), "好的，马上看。\n\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("确实是好事儿啊 — Collie"), "确实是好事儿啊\n\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("确实是好事儿啊—Collie"), "确实是好事儿啊\n\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("— Collie"), "— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("  —Collie  "), "— Collie");
 assert.ok(appSrc.includes("const plain = entry ? formatCopyOpenPlainText(entry.text) : \"\";"), "copy-open must format plain text with Collie signature via formatCopyOpenPlainText");
 assert.ok(appSrc.includes("if (e) toast(await copyText(e.text) ? tx(\"common.copied\""), "regular copy button must keep raw e.text untouched");
 
@@ -2067,5 +2072,824 @@ console.log("web auto-source reply quote suppression & no-copy-open ok");
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node web auto-source reply test failed: %v\n%s", err, out)
+	}
+}
+
+func TestSourceBadgeCopyOpenAutoCheckContract(t *testing.T) {
+	t.Parallel()
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
+
+// ─── 1. Static parity, zero-TDZ & CSS layout contracts (web + docs/demo) ───
+for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
+  for (const fn of [
+    "isPureCheckEntry",
+    "isPendingCheckOnlyEntry",
+    "canTransitionDisplay",
+    "hideInlineAck",
+    "patchCopyOpenCheckRowInPlace",
+    "patchThreadDrawerCollieInPlace",
+  ]) {
+    assert.match(src, new RegExp("\\bfunction\\s+" + fn + "\\s*\\("), name + ": " + fn + " must be a hoisted function declaration");
+    assert.ok(!new RegExp("\\bconst\\s+" + fn + "\\s*=").test(src), name + ": " + fn + " must not be a const arrow");
+  }
+  assert.ok(src.includes("void dismissPending(entryId, { silent: true, keepalive: true });"), name + ": copy-open must invoke silent keepalive dismissPending");
+  assert.ok(src.includes("...(opts.keepalive ? { keepalive: true } : {})"), name + ": api() must forward keepalive option");
+}
+for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
+  assert.ok(css.includes("#v-collie .say.has-copy-open .msg-acts { margin-bottom: 0; }"), name + ": has-copy-open .msg-acts must not hang below .msg box");
+  assert.ok(css.includes("#v-collie .say.has-copy-open .reply-opts:not(.is-done) { margin-bottom: 10px; }"), name + ": coarse touch pointer must separate --opt from copy-open ::after hitbox");
+  assert.ok(css.includes(".td-act.td-copy-open { width: auto; min-width: 34px; padding: 0 6px; }"), name + ": mobile thread drawer copy-open must not squish dual icons into 28px");
+  assert.ok(css.includes("--co-pri-bg:") && css.includes("--co-pri-border:") && css.includes("--co-pri-fg:"), name + ": light/dark primary copy-open tokens must be defined");
+  assert.ok(css.includes(".reply-opts.reply-check-co"), name + ": unified inline copy-open + --check row rule must exist");
+  assert.ok(css.includes(".reply-check-co .copy-open-btn.is-check-primary"), name + ": pending copy-open primary capsule rule must exist");
+  assert.ok(css.includes(".reply-ack-inline"), name + ": lightweight inline mark-as-done text button rule must exist");
+  assert.ok(css.includes("transition-behavior: allow-discrete;"), name + ": discrete display transition must be declared separately");
+  assert.ok(css.includes(".reply-ack-inline:where([hidden], [data-closing])"), name + ": closing fallback for browsers without discrete display transition must exist");
+  assert.ok(css.includes(".reply-ack-inline { min-block-size: 36px; min-inline-size: 44px;"), name + ": coarse pointer inline ack touch target must be >=36px");
+  assert.ok(css.includes(".reply-opts.reply-check-co { gap: 12px; min-block-size: 36px; }"), name + ": coarse pointer inline row must keep safe horizontal gap");
+}
+
+// ─── 2. Lightweight DOM + VM Harness ───
+const VOID_TAGS = new Set(["IMG", "INPUT", "BR", "HR", "META", "LINK", "PATH", "CIRCLE", "RECT", "ELLIPSE"]);
+const unescAttr = (s) => String(s || "").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const escAttr = (s) => String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, ">");
+const camelToDataAttr = (prop) => "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+
+class TextNode {
+  constructor(text) { this.nodeType = 3; this.textContent = String(text ?? ""); this.parentNode = null; }
+  get outerHTML() { return this.textContent; }
+}
+
+let threadReplaceChildCalls = 0;
+let drawerReplaceChildCalls = 0;
+
+class DomNode {
+  constructor(tag = "DIV", id = "") {
+    this.nodeType = tag === "#fragment" ? 11 : 1;
+    this.tagName = String(tag).toUpperCase();
+    this.childNodes = [];
+    this.parentNode = null;
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this._classes = new Set();
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this._value = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 1200;
+    this.scrollLeft = 0;
+    this.clientWidth = 1000;
+    this.clientHeight = 680;
+    this.offsetWidth = 1000;
+    this.offsetHeight = 680;
+    this.offsetParent = {};
+    this._styleProps = new Map();
+    const self = this;
+    this.style = {
+      opacity: "", transform: "", transition: "", top: "", overflow: "", cssText: "",
+      setProperty(k, v) { self._styleProps.set(k, String(v)); },
+      getPropertyValue(k) { return self._styleProps.get(k) || ""; },
+      removeProperty(k) { self._styleProps.delete(k); },
+    };
+    this.classList = {
+      add: (...cs) => { for (const c of cs) if (c) self._classes.add(c); self._syncClassAttr(); },
+      remove: (...cs) => { for (const c of cs) self._classes.delete(c); self._syncClassAttr(); },
+      toggle: (c, f) => {
+        const on = f === undefined ? !self._classes.has(c) : !!f;
+        if (on) self._classes.add(c); else self._classes.delete(c);
+        self._syncClassAttr();
+        return on;
+      },
+      contains: (c) => self._classes.has(c),
+      toString: () => [...self._classes].join(" "),
+    };
+    this.dataset = new Proxy({}, {
+      get(_, prop) { return typeof prop === "string" ? self._attrs.get(camelToDataAttr(prop)) : undefined; },
+      set(_, prop, val) { self._attrs.set(camelToDataAttr(prop), String(val)); return true; },
+      deleteProperty(_, prop) { self._attrs.delete(camelToDataAttr(prop)); return true; },
+      has(_, prop) { return typeof prop === "string" && self._attrs.has(camelToDataAttr(prop)); },
+    });
+    if (id) this.setAttribute("id", id);
+    if (this.tagName === "TEMPLATE") this.content = new DomNode("#fragment");
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) { if (cur === rootEl || cur === bodyEl) return true; cur = cur.parentNode; }
+    return false;
+  }
+  get value() { return this._value; }
+  set value(v) { this._value = String(v ?? ""); }
+  _syncClassAttr() {
+    const s = [...this._classes].join(" ");
+    if (s) this._attrs.set("class", s); else this._attrs.delete("class");
+  }
+  get id() { return this._attrs.get("id") || ""; }
+  set id(v) { if (v) this._attrs.set("id", String(v)); else this._attrs.delete("id"); }
+  get className() { return this._attrs.get("class") || ""; }
+  set className(v) { this._classes = new Set(String(v || "").trim().split(/\s+/).filter(Boolean)); this._syncClassAttr(); }
+  get title() { return this._attrs.get("title") || ""; }
+  set title(v) { this._attrs.set("title", String(v)); }
+  get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+  get childElementCount() { return this.children.length; }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.children[0] || null; }
+  get lastElementChild() { const cs = this.children; return cs[cs.length - 1] || null; }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const cs = this.parentNode.childNodes;
+    const i = cs.indexOf(this);
+    for (let j = i + 1; j < cs.length; j++) if (cs[j].nodeType === 1) return cs[j];
+    return null;
+  }
+  contains(node) { let cur = node; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; }
+  setAttribute(k, v) {
+    k = String(k); v = String(v);
+    if (k === "class") { this.className = v; return; }
+    if (k === "hidden") { this.hidden = true; this._attrs.set(k, v); return; }
+    if (k === "disabled") { this.disabled = true; this._attrs.set(k, v); return; }
+    this._attrs.set(k, v);
+  }
+  getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+  hasAttribute(k) { return this._attrs.has(k); }
+  removeAttribute(k) {
+    if (k === "class") this._classes.clear();
+    if (k === "hidden") this.hidden = false;
+    if (k === "disabled") this.disabled = false;
+    this._attrs.delete(k);
+  }
+  appendChild(node) {
+    if (node.nodeType === 11) { for (const ch of [...node.childNodes]) this.appendChild(ch); return node; }
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this;
+    this.childNodes.push(node);
+    return node;
+  }
+  append(...nodes) { for (const n of nodes) if (n != null) this.appendChild(typeof n === "string" ? new TextNode(n) : n); }
+  insertBefore(node, ref) {
+    if (!ref) return this.appendChild(node);
+    if (node.nodeType === 11) { for (const ch of [...node.childNodes]) this.insertBefore(ch, ref); return node; }
+    if (node.parentNode) node.parentNode.removeChild(node);
+    const idx = this.childNodes.indexOf(ref);
+    if (idx < 0) return this.appendChild(node);
+    node.parentNode = this;
+    this.childNodes.splice(idx, 0, node);
+    return node;
+  }
+  removeChild(node) {
+    const idx = this.childNodes.indexOf(node);
+    if (idx >= 0) { this.childNodes.splice(idx, 1); node.parentNode = null; }
+    return node;
+  }
+  replaceChild(fresh, old) {
+    if (this.id === "super-thread") threadReplaceChildCalls++;
+    if (this.id === "td-list") drawerReplaceChildCalls++;
+    const idx = this.childNodes.indexOf(old);
+    if (idx < 0) return old;
+    if (fresh.parentNode) fresh.parentNode.removeChild(fresh);
+    fresh.parentNode = this;
+    old.parentNode = null;
+    this.childNodes[idx] = fresh;
+    return old;
+  }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  get textContent() { return this.childNodes.map((c) => c.textContent).join(""); }
+  set textContent(v) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; if (v !== "" && v != null) this.appendChild(new TextNode(String(v))); }
+  get innerHTML() { return this.childNodes.map((c) => c.outerHTML).join(""); }
+  set innerHTML(html) {
+    const target = this.tagName === "TEMPLATE" ? this.content : this;
+    for (const c of target.childNodes) c.parentNode = null;
+    target.childNodes = [];
+    parseHtmlInto(target, String(html || ""));
+  }
+  get outerHTML() {
+    const tag = this.tagName.toLowerCase();
+    let attrs = "";
+    for (const [k, v] of this._attrs) attrs += " " + k + '="' + escAttr(v) + '"';
+    if (VOID_TAGS.has(this.tagName)) return "<" + tag + attrs + ">";
+    return "<" + tag + attrs + ">" + this.innerHTML + "</" + tag + ">";
+  }
+  addEventListener(type, fn) { if (!this._listeners.has(type)) this._listeners.set(type, []); this._listeners.get(type).push(fn); }
+  removeEventListener(type, fn) { const ls = this._listeners.get(type); if (!ls) return; const i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); }
+  focus() { doc.activeElement = this; }
+  blur() { if (doc.activeElement === this) doc.activeElement = bodyEl; }
+  select() { lastSelectedTextarea = this; }
+  setSelectionRange() {}
+  click() { if (this.tagName === "A") openedUrls.push({ via: "anchor", href: this.href, target: this.target }); }
+  getAnimations() { return []; }
+  getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 800, width: 800, height: 40 }; }
+  matches(sel) { return String(sel).split(",").some((p) => matchSimple(this, p.trim())); }
+  closest(sel) { let cur = this; while (cur && cur.nodeType === 1) { if (cur.matches(sel)) return cur; cur = cur.parentElement; } return null; }
+  querySelectorAll(sel) {
+    const parts = String(sel).split(",").map((s) => s.trim()).filter(Boolean);
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.childNodes) {
+        if (ch.nodeType !== 1) continue;
+        if (parts.some((p) => matchComplex(ch, p, this))) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+function parseHtmlInto(parent, html) {
+  const stack = [parent];
+  const re = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const cur = stack[stack.length - 1];
+    if (m[5] !== undefined) cur.appendChild(new TextNode(m[5]));
+    else if (m[1]) {
+      const closeTag = m[1].toUpperCase();
+      for (let i = stack.length - 1; i > 0; i--) { if (stack[i].tagName === closeTag) { stack.length = i; break; } }
+    } else if (m[2]) {
+      const el = new DomNode(m[2]);
+      const attrStr = m[3] || "";
+      const are = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+)))?/g;
+      let am;
+      while ((am = are.exec(attrStr))) el.setAttribute(am[1], unescAttr(am[2] ?? am[3] ?? am[4] ?? ""));
+      cur.appendChild(el);
+      if (!m[4] && !VOID_TAGS.has(el.tagName)) stack.push(el);
+    }
+  }
+}
+function matchSimple(el, sel) {
+  if (!sel) return false;
+  sel = sel.replace(/^:scope\s*/, "");
+  if (!sel || sel === "*") return true;
+  if (sel.includes(":not(")) {
+    const m = sel.match(/^(.*?):not\(([^)]+)\)(.*)$/);
+    if (m) return matchSimple(el, (m[1] + m[3]).trim() || "*") && !matchSimple(el, m[2].trim());
+  }
+  let rest = sel;
+  const tagM = rest.match(/^([a-zA-Z][a-zA-Z0-9-]*)/);
+  if (tagM) { if (el.tagName !== tagM[1].toUpperCase()) return false; rest = rest.slice(tagM[0].length); }
+  const idRe = /#([a-zA-Z0-9_-]+)/g;
+  let im;
+  while ((im = idRe.exec(rest))) if (el.id !== im[1]) return false;
+  rest = rest.replace(idRe, "");
+  const attrRe = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
+  let am;
+  while ((am = attrRe.exec(rest))) {
+    const k = am[1], want = am[2] ?? am[3] ?? am[4];
+    if (!el._attrs.has(k)) return false;
+    if (want !== undefined && el._attrs.get(k) !== want) return false;
+  }
+  rest = rest.replace(attrRe, "");
+  const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+  let cm;
+  while ((cm = clsRe.exec(rest))) if (!el._classes.has(cm[1])) return false;
+  return true;
+}
+function matchComplex(el, sel, root) {
+  const s = sel.trim();
+  if (s.startsWith(":scope >")) return el.parentNode === root && matchSimple(el, s.slice(8).trim());
+  const toks = s.split(/\s+/).filter(Boolean);
+  if (toks.length === 1) return matchSimple(el, toks[0]);
+  if (!matchSimple(el, toks[toks.length - 1])) return false;
+  let cur = el.parentElement;
+  for (let i = toks.length - 2; i >= 0; i--) {
+    if (toks[i] === ">") continue;
+    let ok = false;
+    while (cur) { if (matchSimple(cur, toks[i])) { ok = true; cur = cur.parentElement; break; } cur = cur.parentElement; }
+    if (!ok) return false;
+  }
+  return true;
+}
+
+const byId = new Map();
+const bySel = new Map();
+const rootEl = new DomNode("HTML");
+const bodyEl = new DomNode("BODY");
+rootEl.appendChild(bodyEl);
+const getEl = (sel) => {
+  const m = /^#([a-zA-Z0-9_-]+)$/.exec(sel);
+  if (m) {
+    const id = m[1];
+    if (!byId.has(id)) {
+      const tag = id.endsWith("-input") || id === "input" ? "TEXTAREA" : id.endsWith("-composer") || id === "composer" ? "FORM" : "DIV";
+      const n = new DomNode(tag, id);
+      byId.set(id, n);
+      bodyEl.appendChild(n);
+    }
+    return byId.get(id);
+  }
+  if (!bySel.has(sel)) bySel.set(sel, new DomNode("DIV"));
+  return bySel.get(sel);
+};
+
+const appEl = getEl("#app");
+const vCollie = getEl("#v-collie");
+const scroller = new DomNode("DIV");
+scroller.className = "viewer chatbg";
+const superThread = getEl("#super-thread");
+const superWorking = getEl("#super-working");
+const crewEl = getEl("#crew");
+const pendingWrap = getEl("#pending-wrap");
+const pendingBar = getEl("#pending-bar");
+const pendingList = getEl("#pending-list");
+pendingWrap.append(pendingList, pendingBar);
+const navPending = getEl("#nav-pending");
+const railDot = getEl("#rail-collie-dot");
+const toastEl = getEl("#toast");
+const tdDrawer = getEl("#thread-drawer");
+const tdBody = getEl("#td-body");
+const tdList = getEl("#td-list");
+tdBody.appendChild(tdList);
+tdDrawer.appendChild(tdBody);
+appEl.appendChild(vCollie);
+vCollie.append(crewEl, scroller, pendingWrap, tdDrawer);
+scroller.append(superThread, superWorking);
+
+const reDraft = getEl("#re-draft");
+reDraft.hidden = true;
+const reWho = new DomNode("SPAN"); reWho.className = "re-who";
+const reText = new DomNode("SPAN"); reText.className = "re-t";
+const reCancel = new DomNode("BUTTON");
+reDraft.append(reWho, reText, reCancel);
+
+for (const [formSel, inputSel] of [
+  ["#super-composer", "#super-input"],
+  ["#composer", "#input"],
+  ["#x-composer", "#x-input"],
+  ["#td-composer", "#td-input"],
+  ["#wd-composer", "#wd-input"],
+]) {
+  const f = getEl(formSel);
+  const ta = getEl(inputSel);
+  const sendBtn = new DomNode("BUTTON"); sendBtn.className = "send";
+  const filesDiv = new DomNode("DIV"); filesDiv.className = "files";
+  const attachBtn = new DomNode("BUTTON"); attachBtn.className = "attach";
+  const fileIn = new DomNode("INPUT"); fileIn.setAttribute("type", "file");
+  f.append(ta, sendBtn, filesDiv, attachBtn, fileIn);
+}
+for (const id of ["#super-search", "#collie-menu", "#file-view", "#thread-drawer", "#worker-drawer"]) {
+  getEl(id).hidden = true;
+}
+
+let lastSelectedTextarea = null;
+let execCopyResult = true;
+let clipboardWriteResult = true;
+let blockPopup = false;
+let failDismissApi = false;
+const copiedTexts = [];
+const openedUrls = [];
+const fetchCalls = [];
+const storage = new Map();
+
+const docListeners = new Map();
+const doc = {
+  documentElement: rootEl,
+  body: bodyEl,
+  hidden: false,
+  visibilityState: "visible",
+  title: "Collie",
+  activeElement: bodyEl,
+  hasFocus: () => true,
+  execCommand(cmd) {
+    if (cmd === "copy" && execCopyResult && lastSelectedTextarea) {
+      copiedTexts.push(lastSelectedTextarea.value);
+      return true;
+    }
+    return false;
+  },
+  createElement: (tag) => new DomNode(tag),
+  createDocumentFragment: () => new DomNode("#fragment"),
+  getElementById: (id) => getEl("#" + id),
+  querySelector: (sel) => {
+    if (sel === "dialog[open]") return null;
+    if (sel.startsWith("#") && !sel.includes(" ")) return getEl(sel);
+    const hit = rootEl.querySelector(sel);
+    return hit || getEl(sel);
+  },
+  querySelectorAll: (sel) => rootEl.querySelectorAll(sel),
+  addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
+  removeEventListener() {},
+  dispatch(type, ev = {}) {
+    const e = {
+      type, target: ev.target || bodyEl, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {}, composedPath: () => [ev.target || bodyEl], ...ev,
+    };
+    for (const fn of [...(docListeners.get(type) || [])]) fn(e);
+    return e;
+  },
+};
+
+const ctx = {
+  console, Math, Date, JSON, Set, Map, WeakMap, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean, Symbol,
+  setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
+  requestAnimationFrame: (fn) => { fn(Date.now()); return 1; },
+  cancelAnimationFrame() {},
+  document: doc,
+  location: { hash: "#/collie", origin: "http://127.0.0.1:7788", href: "http://127.0.0.1:7788/#/collie", pathname: "/", search: "" },
+  history: { state: null, pushState() {}, replaceState() {}, back() {} },
+  navigator: {
+    userAgent: "Mozilla/5.0", platform: "MacIntel", language: "zh-CN",
+    clipboard: {
+      writeText: async (txt) => {
+        if (!clipboardWriteResult) throw new Error("NotAllowedError");
+        if (!execCopyResult) copiedTexts.push(txt);
+      },
+    },
+  },
+  isSecureContext: true, innerWidth: 1440, innerHeight: 900,
+  visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
+  CSS: { escape: (s) => String(s), supports: () => true },
+  HTMLDialogElement: { prototype: {} },
+  Blob, Uint8Array, TextEncoder, TextDecoder, atob, btoa, AbortController,
+  crypto: { randomUUID: () => "copy-open-auto-check-uuid" },
+  performance: { now: () => 1000 },
+  Event: class Event { constructor(t) { this.type = t; } },
+  CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } },
+  ResizeObserver: class { observe() {} disconnect() {} },
+  MutationObserver: class { observe() {} disconnect() {} },
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+  EventSource: class { addEventListener() {} close() {} },
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  getSelection: () => ({ toString: () => "" }),
+  open(url, target, features) {
+    if (blockPopup) return null;
+    const w = { url, target, features, closed: false, opener: {}, focus() {}, close() { this.closed = true; } };
+    openedUrls.push({ via: "window.open", url, target, features });
+    return w;
+  },
+  addEventListener() {},
+  removeEventListener() {},
+  dispatchEvent() {},
+  fetch: async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    fetchCalls.push({ url, method: init.method || "GET", body, keepalive: !!init.keepalive });
+    if (url === "/api/super/dismiss" && failDismissApi) {
+      return { ok: false, status: 500, json: async () => ({ error: "boom" }), text: async () => '{"error":"boom"}' };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{"ok":true}' };
+  },
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+const marker = "  boot();\n})();";
+assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
+const exposed = appSrc.replace(
+  marker,
+  "  globalThis.__test = { setSup: (s) => { sup = normSup(s); }, setState: (st) => { localState = st; state = mergedState(); }, setView: (v) => { view = v; }, renderSuper, renderSide, openThreadDrawer, closeThreadDrawer, activePending, isCopyOpenUsed, isPendingCheckOnlyEntry, hasDismissedLocal: (id) => dismissedLocal.has(id), clearLocal: () => { dismissedLocal.clear(); pickedReplyOpts.clear(); _copyOpenUsedList = null; _copyOpenUsedSet = null; storage.clear(); } };\n})();"
+);
+vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
+vm.runInNewContext(exposed, ctx, { filename: "web/app.js" });
+const T = ctx.__test;
+
+const flushMicrotasks = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+
+(async () => {
+  const now = Date.now();
+  const iso = (d) => new Date(now + d).toISOString();
+  T.setState({ agents: [], shells: [], machines: [] });
+  T.setView("collie");
+
+  const entries = [
+    {
+      id: "e1", role: "user", thread: "chat:main", text: "请帮我起草回复发到群里", at: iso(-60000),
+      source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true,
+    },
+    {
+      id: "e2", role: "collie", thread: "chat:main", text: "**已排查完成**，服务恢复正常。", at: iso(-50000),
+      check: true,
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e2b", role: "collie", thread: "chat:main", text: "可选回复草稿（不想发时点轻文字标为已处理）。", at: iso(-48000),
+      check: true,
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e_chk", role: "collie", thread: "chat:main", text: "纯 --check 无外部来源待办。", at: iso(-47000),
+      check: true,
+    },
+    {
+      id: "e3", role: "collie", thread: "chat:main", text: "已完成旧待办草稿。", at: iso(-45000),
+      check: true,
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e4", role: "collie", thread: "chat:main", text: "已文字回复过的待办草稿。", at: iso(-40000),
+      check: true, pick: { state: "custom", text: "已发", at: iso(-35000) },
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e5", role: "collie", thread: "chat:main", text: "发哪个版本？", at: iso(-30000),
+      options: ["直接发出", "先等等"],
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e6", role: "collie", thread: "chat:main", text: "同时带选项和 check 标记的决策卡", at: iso(-25000),
+      options: ["方案 A", "方案 B"], check: true,
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e7", role: "collie", thread: "chat:main", text: "普通无待办草稿回复。", at: iso(-20000),
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e8", role: "collie", thread: "chat:main", text: "抽屉内未完成待办草稿。", at: iso(-15000),
+      check: true,
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e8b", role: "collie", thread: "chat:main", text: "抽屉内不想发直接标为已处理草稿。", at: iso(-12000),
+      check: true,
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+    {
+      id: "e9", role: "collie", thread: "chat:main", text: "拦截/失败保护待办草稿。", at: iso(-10000),
+      check: true,
+      re: { entry: "e1", who: "你", text: "请帮我起草回复发到群里", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
+    },
+  ];
+  const pending = [
+    { id: "e2", at: entries[1].at, summary: "已排查完成", check: true },
+    { id: "e2b", at: entries[2].at, summary: "可选回复草稿", check: true },
+    { id: "e_chk", at: entries[3].at, summary: "纯 check 待办", check: true },
+    { id: "e5", at: entries[6].at, summary: "发哪个版本？", options: ["直接发出", "先等等"] },
+    { id: "e6", at: entries[7].at, summary: "方案选择", options: ["方案 A", "方案 B"], check: true },
+    { id: "e8", at: entries[9].at, summary: "抽屉内未完成待办草稿", check: true },
+    { id: "e8b", at: entries[10].at, summary: "抽屉内不想发草稿", check: true },
+    { id: "e9", at: entries[11].at, summary: "拦截/失败保护待办草稿", check: true },
+  ];
+
+  const dispatchNodeClick = (container, target) => {
+    const e = { target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+    for (const fn of [...(container._listeners.get("click") || [])]) fn(e);
+    return e;
+  };
+
+  T.setSup({ router: { alive: true, status: "idle" }, entries, pending, pinned: [], workers: [] });
+  T.renderSide();
+  T.renderSuper({ force: true });
+
+  // Verify predicate directly
+  assert.strictEqual(T.isPendingCheckOnlyEntry(entries[1]), true, "e2 pending pure --check");
+  assert.strictEqual(T.isPendingCheckOnlyEntry(entries[3]), true, "e_chk pending pure --check without source");
+  assert.strictEqual(T.isPendingCheckOnlyEntry(entries[4]), false, "e3 server-settled --check");
+  assert.strictEqual(T.isPendingCheckOnlyEntry(entries[5]), false, "e4 quoted-replied --check");
+  assert.strictEqual(T.isPendingCheckOnlyEntry(entries[6]), false, "e5 --opt decision card");
+  assert.strictEqual(T.isPendingCheckOnlyEntry(entries[7]), false, "e6 --opt + check is still decision card");
+  assert.strictEqual(T.isPendingCheckOnlyEntry(entries[8]), false, "e7 plain reply without --check");
+
+  // ─── Scenario 1: Main chat pending --check + copy-open uses unified single-row primary+inline layout & auto-dismisses in place ───
+  const msg2 = superThread.querySelector('.msg[data-id="e2"]');
+  const say2 = msg2.parentElement;
+  const acts2 = msg2.querySelector(".msg-acts");
+  const row2 = msg2.querySelector(".reply-check-co");
+  const coBtn2 = row2?.querySelector('.copy-open-btn[data-copy-open="e2"]');
+  const ackInline2 = row2?.querySelector('.reply-ack-inline[data-ack="e2"]');
+  assert.strictEqual(say2.classList.contains("has-copy-open"), true, "e2 keeps has-copy-open class");
+  assert.strictEqual(say2.classList.contains("has-co-check"), true, "e2 gets has-co-check class");
+  assert.ok(row2 && row2.classList.contains("is-pending"), "e2 renders single-row .reply-check-co.is-pending");
+  assert.ok(coBtn2 && coBtn2.classList.contains("is-check-primary"), "e2 left primary button has is-check-primary");
+  assert.ok(ackInline2 && ackInline2.textContent === "标为已处理", "e2 right inline text button reads 标为已处理");
+  assert.strictEqual(msg2.querySelector(".reply-ack"), null, "e2 must NOT stack legacy .reply-ack capsule");
+  assert.strictEqual(acts2.querySelector(".copy-open-btn"), null, "e2 .msg-acts must NOT render duplicate copy-open button");
+  assert.strictEqual(navPending.textContent, "8", "nav pending badge starts at 8");
+
+  threadReplaceChildCalls = 0;
+  doc.dispatch("click", { target: coBtn2 });
+  await flushMicrotasks();
+
+  assert.strictEqual(copiedTexts.length, 1, "e2 copied formatted plain text");
+  assert.strictEqual(copiedTexts[0], "已排查完成，服务恢复正常。\n\n— Collie", "copied text normalized cleanly");
+  assert.strictEqual(openedUrls.length, 1, "e2 opened external URL synchronously");
+  assert.strictEqual(T.isCopyOpenUsed("e2"), true, "e2 marked copy-open used");
+  assert.strictEqual(T.hasDismissedLocal("e2"), true, "e2 added to dismissedLocal");
+  const dismissCalls1 = fetchCalls.filter((c) => c.url === "/api/super/dismiss");
+  assert.strictEqual(dismissCalls1.length, 1, "exactly 1 /api/super/dismiss POST sent for e2");
+  assert.deepStrictEqual(dismissCalls1[0].body, { id: "e2" });
+  assert.strictEqual(dismissCalls1[0].keepalive, true, "auto-dismiss POST sets keepalive: true");
+  assert.strictEqual(navPending.textContent, "7", "nav pending badge decremented immediately");
+  assert.strictEqual(threadReplaceChildCalls, 0, "main chat row must NOT rebuild on auto-dismiss");
+  assert.strictEqual(superThread.querySelector('.msg[data-id="e2"]'), msg2, "msg2 DOM node reused in place");
+  assert.strictEqual(msg2.parentElement, say2, "say2 DOM node reused in place");
+  assert.strictEqual(msg2.querySelector(".msg-acts"), acts2, ".msg-acts reused in place");
+  assert.strictEqual(msg2.querySelector(".reply-check-co"), row2, ".reply-check-co row reused in place");
+  assert.strictEqual(row2.querySelector('.copy-open-btn[data-copy-open="e2"]'), coBtn2, "copy-open button reused in place");
+  assert.strictEqual(row2.classList.contains("is-pending"), false, "row2 cleared is-pending");
+  assert.strictEqual(row2.classList.contains("is-done"), true, "row2 switched to is-done");
+  assert.strictEqual(coBtn2.classList.contains("is-check-primary"), false, "coBtn2 dropped primary weight");
+  assert.strictEqual(coBtn2.classList.contains("is-copied"), true, "copy-open button receded to is-copied");
+  assert.strictEqual(row2.querySelector('.reply-ack-inline[data-ack="e2"]'), null, "right inline ack button collapsed & removed");
+  assert.strictEqual(msg2.querySelector(".reply-ack-done"), null, "e2 must NOT pop a second stacked receipt row");
+
+  // ─── Scenario 1b: Clicking right-side lightweight「标为已处理」dismisses without copying/jumping, recedes pill in place ───
+  const msg2b = superThread.querySelector('.msg[data-id="e2b"]');
+  const row2b = msg2b.querySelector(".reply-check-co");
+  const coBtn2b = row2b.querySelector('.copy-open-btn[data-copy-open="e2b"]');
+  const ackInline2b = row2b.querySelector('.reply-ack-inline[data-ack="e2b"]');
+  assert.ok(coBtn2b.classList.contains("is-check-primary") && ackInline2b, "e2b starts in primary+inline state");
+
+  threadReplaceChildCalls = 0;
+  dispatchNodeClick(superThread, ackInline2b);
+  await flushMicrotasks();
+
+  assert.strictEqual(copiedTexts.length, 1, "clicking 标为已处理 must NOT copy");
+  assert.strictEqual(openedUrls.length, 1, "clicking 标为已处理 must NOT open URL");
+  assert.strictEqual(T.hasDismissedLocal("e2b"), true, "e2b dismissed locally");
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 2, "sent 1 /api/super/dismiss for e2b");
+  assert.strictEqual(navPending.textContent, "6", "nav pending badge decremented to 6");
+  assert.strictEqual(threadReplaceChildCalls, 0, "e2b row must NOT rebuild when clicking inline ack");
+  assert.strictEqual(msg2b.querySelector(".reply-check-co"), row2b, "e2b .reply-check-co reused in place");
+  assert.strictEqual(row2b.querySelector('.copy-open-btn[data-copy-open="e2b"]'), coBtn2b, "e2b copy-open button reused in place");
+  assert.strictEqual(coBtn2b.classList.contains("is-check-primary"), false, "e2b primary pill receded to resting style");
+  assert.strictEqual(coBtn2b.classList.contains("is-copied"), false, "e2b stays uncopied since user did not copy");
+  assert.strictEqual(row2b.querySelector(".reply-ack-inline"), null, "e2b right inline ack collapsed & removed");
+
+  // User can still click the receded copy-open button later -> copies & opens with ZERO duplicate dismiss
+  doc.dispatch("click", { target: coBtn2b });
+  await flushMicrotasks();
+  assert.strictEqual(copiedTexts.length, 2, "later click on e2b still copies");
+  assert.strictEqual(openedUrls.length, 2, "later click on e2b still opens URL");
+  assert.strictEqual(coBtn2b.classList.contains("is-copied"), true, "e2b now flips to is-copied");
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 2, "later click sends 0 duplicate dismiss");
+
+  // ─── Scenario 2: Re-clicking copy-open on now-settled e2 still copies & opens with ZERO duplicate dismiss ───
+  doc.dispatch("click", { target: coBtn2 });
+  await flushMicrotasks();
+  assert.strictEqual(copiedTexts.length, 3, "2nd click on e2 still copies");
+  assert.strictEqual(openedUrls.length, 3, "2nd click on e2 still opens URL");
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 2, "2nd click must NOT send duplicate dismiss");
+
+  // ─── Scenario 3: Already server-settled --check + copy-open (e3, e4) -> quiet receded pill, ZERO ack, ZERO dismiss ───
+  for (const id of ["e3", "e4"]) {
+    const msg = superThread.querySelector('.msg[data-id="' + id + '"]');
+    const row = msg.querySelector(".reply-check-co");
+    const btn = row?.querySelector('.copy-open-btn[data-copy-open="' + id + '"]');
+    assert.ok(row && row.classList.contains("is-done") && btn, id + " renders settled .reply-check-co");
+    assert.strictEqual(btn.classList.contains("is-check-primary"), false, id + " must NOT show primary pending style");
+    assert.strictEqual(row.querySelector(".reply-ack-inline"), null, id + " must NOT show inline ack");
+    assert.strictEqual(msg.querySelector(".msg-acts .copy-open-btn"), null, id + " must NOT duplicate copy-open in .msg-acts");
+    doc.dispatch("click", { target: btn });
+    await flushMicrotasks();
+  }
+  assert.strictEqual(copiedTexts.length, 5, "e3 and e4 both copied");
+  assert.strictEqual(openedUrls.length, 5, "e3 and e4 both opened");
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 2, "already-settled e3/e4 must NOT send dismiss");
+
+  // ─── Scenario 3b: Pure --check WITHOUT copy-open (e_chk) keeps original 「□ 标为已处理」capsule untouched ───
+  const msgChk = superThread.querySelector('.msg[data-id="e_chk"]');
+  assert.strictEqual(msgChk.parentElement.classList.contains("has-co-check"), false, "e_chk must NOT get has-co-check");
+  assert.strictEqual(msgChk.querySelector(".reply-check-co"), null, "e_chk must NOT use .reply-check-co");
+  const legacyAck = msgChk.querySelector('.reply-check .reply-ack[data-ack="e_chk"]');
+  assert.ok(legacyAck && legacyAck.querySelector(".reply-ack-box"), "e_chk keeps original hollow-box .reply-ack capsule");
+  dispatchNodeClick(superThread, legacyAck);
+  await flushMicrotasks();
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 3, "e_chk dismissed via legacy ack");
+  assert.ok(msgChk.querySelector(".reply-ack-done"), "e_chk settles into original .reply-ack-done receipt");
+  assert.strictEqual(navPending.textContent, "5", "nav pending badge decremented to 5");
+
+  // ─── Scenario 4: --opt decision cards + copy-open (e5, e6) -> keep .decision-wrap + .msg-acts copy-open, NEVER auto-dismiss ───
+  for (const id of ["e5", "e6"]) {
+    const msg = superThread.querySelector('.msg[data-id="' + id + '"]');
+    assert.strictEqual(msg.parentElement.classList.contains("has-co-check"), false, id + " --opt card must NOT get has-co-check");
+    assert.strictEqual(msg.querySelector(".reply-check-co"), null, id + " --opt card must NOT use .reply-check-co");
+    const btn = msg.querySelector('.msg-acts .copy-open-btn[data-copy-open="' + id + '"]');
+    assert.ok(btn && msg.querySelector(".reply-opt"), id + " renders both .msg-acts copy-open and --opt buttons");
+    doc.dispatch("click", { target: btn });
+    await flushMicrotasks();
+    assert.strictEqual(T.hasDismissedLocal(id), false, id + " --opt card must NOT be auto-dismissed");
+    assert.ok(msg.querySelector(".reply-opt"), id + " --opt buttons stay intact");
+  }
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 3, "--opt clicks must NOT send dismiss");
+  assert.strictEqual(navPending.textContent, "5", "pending count unchanged after clicking copy-open on --opt cards");
+
+  // ─── Scenario 5: Plain Collie reply without --check (e7) -> .msg-acts copy-open, ZERO dismiss ───
+  const msg7 = superThread.querySelector('.msg[data-id="e7"]');
+  assert.strictEqual(msg7.parentElement.classList.contains("has-co-check"), false, "e7 plain reply must NOT get has-co-check");
+  const coBtn7 = msg7.querySelector('.msg-acts .copy-open-btn[data-copy-open="e7"]');
+  assert.ok(coBtn7, "e7 keeps .msg-acts copy-open button");
+  doc.dispatch("click", { target: coBtn7 });
+  await flushMicrotasks();
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 3, "plain reply without --check must NOT send dismiss");
+
+  // ─── Scenario 6: Thread drawer pending --check + copy-open uses unified inline row & patches WITHOUT rebuilding <article> ───
+  T.openThreadDrawer("e1", "e8", "e8");
+  await flushMicrotasks();
+  const tdNode8 = tdList.querySelector('.td-node[data-entry-id="e8"]');
+  const tdRow8 = tdNode8?.querySelector(".reply-check-co");
+  const tdBtn8 = tdRow8?.querySelector('.copy-open-btn[data-copy-open="e8"]');
+  const tdAck8 = tdRow8?.querySelector('.reply-ack-inline[data-ack="e8"]');
+  assert.ok(tdNode8 && tdRow8 && tdBtn8 && tdBtn8.classList.contains("is-check-primary"), "thread drawer e8 renders unified primary .reply-check-co");
+  assert.ok(tdAck8 && tdAck8.textContent === "标为已处理", "thread drawer e8 renders inline 标为已处理");
+  assert.strictEqual(tdNode8.querySelector(".td-copy-open"), null, "drawer e8 must NOT duplicate .td-copy-open in header acts");
+  assert.strictEqual(tdNode8.querySelector(".reply-ack"), null, "drawer e8 must NOT render legacy .reply-ack capsule");
+
+  // Also verify non-co-check drawer nodes (e5 --opt, e7 plain) keep .td-copy-open in header acts!
+  assert.ok(tdList.querySelector('.td-node[data-entry-id="e5"] .td-copy-open'), "drawer e5 --opt card keeps header .td-copy-open");
+  assert.ok(tdList.querySelector('.td-node[data-entry-id="e7"] .td-copy-open'), "drawer e7 plain reply keeps header .td-copy-open");
+
+  drawerReplaceChildCalls = 0;
+  threadReplaceChildCalls = 0;
+  doc.dispatch("click", { target: tdBtn8 });
+  await flushMicrotasks();
+
+  const dismissCallsAfterTd = fetchCalls.filter((c) => c.url === "/api/super/dismiss");
+  assert.strictEqual(dismissCallsAfterTd.length, 4, "drawer copy-open sent 1 /api/super/dismiss for e8");
+  assert.deepStrictEqual(dismissCallsAfterTd[3].body, { id: "e8" });
+  assert.strictEqual(dismissCallsAfterTd[3].keepalive, true, "drawer auto-dismiss keeps keepalive: true");
+  assert.strictEqual(navPending.textContent, "4", "nav pending badge decremented after drawer auto-dismiss");
+  assert.strictEqual(drawerReplaceChildCalls, 0, "thread drawer must patch Collie node in place without rebuilding <article>");
+  assert.strictEqual(threadReplaceChildCalls, 0, "main thread must also patch in place");
+  assert.strictEqual(tdList.querySelector('.td-node[data-entry-id="e8"]'), tdNode8, "drawer <article> DOM node reused");
+  assert.strictEqual(tdNode8.querySelector(".reply-check-co"), tdRow8, "drawer .reply-check-co reused");
+  assert.strictEqual(tdRow8.querySelector('.copy-open-btn[data-copy-open="e8"]'), tdBtn8, "drawer copy-open button reused");
+  assert.strictEqual(tdBtn8.classList.contains("is-check-primary"), false, "drawer copy-open dropped primary weight");
+  assert.strictEqual(tdBtn8.classList.contains("is-copied"), true, "drawer copy-open flipped to is-copied");
+  assert.strictEqual(tdRow8.querySelector('.reply-ack-inline[data-ack="e8"]'), null, "drawer e8 inline ack removed");
+
+  // Re-click in drawer -> no duplicate dismiss
+  doc.dispatch("click", { target: tdBtn8 });
+  await flushMicrotasks();
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 4, "re-click in drawer must NOT send duplicate dismiss");
+
+  // Scenario 6b: Clicking inline「标为已处理」in thread drawer (e8b) dismisses in place without copying
+  const tdNode8b = tdList.querySelector('.td-node[data-entry-id="e8b"]');
+  const tdRow8b = tdNode8b?.querySelector(".reply-check-co");
+  const tdBtn8b = tdRow8b?.querySelector('.copy-open-btn[data-copy-open="e8b"]');
+  const tdAck8b = tdRow8b?.querySelector('.reply-ack-inline[data-ack="e8b"]');
+  assert.ok(tdNode8b && tdBtn8b?.classList.contains("is-check-primary") && tdAck8b, "drawer e8b starts pending");
+  const copiesBefore8b = copiedTexts.length;
+  drawerReplaceChildCalls = 0;
+  threadReplaceChildCalls = 0;
+  dispatchNodeClick(tdList, tdAck8b);
+  await flushMicrotasks();
+  assert.strictEqual(copiedTexts.length, copiesBefore8b, "drawer inline ack must NOT copy");
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 5, "drawer inline ack sent dismiss for e8b");
+  assert.strictEqual(drawerReplaceChildCalls, 0, "drawer inline ack must NOT rebuild <article>");
+  assert.strictEqual(threadReplaceChildCalls, 0, "main thread must NOT rebuild on drawer inline ack");
+  assert.strictEqual(tdBtn8b.classList.contains("is-check-primary"), false, "drawer e8b primary pill receded");
+  assert.strictEqual(tdRow8b.querySelector(".reply-ack-inline"), null, "drawer e8b inline ack removed");
+  assert.strictEqual(navPending.textContent, "3", "nav pending badge decremented to 3");
+  T.closeThreadDrawer({ rerender: false });
+
+  // ─── Scenario 7: Guardrails (popup blocked / silent network rollback without error toast) ───
+  const msg9 = superThread.querySelector('.msg[data-id="e9"]');
+  const coBtn9 = msg9.querySelector('.reply-check-co .copy-open-btn[data-copy-open="e9"]');
+  blockPopup = true;
+  doc.dispatch("click", { target: coBtn9 });
+  await flushMicrotasks();
+  assert.strictEqual(T.hasDismissedLocal("e9"), false, "blocked popup must NOT auto-dismiss e9");
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 5, "blocked popup sends 0 dismiss");
+  assert.strictEqual(coBtn9.classList.contains("is-check-primary"), true, "blocked popup keeps primary state");
+  assert.ok(msg9.querySelector('.reply-ack-inline[data-ack="e9"]'), "blocked popup keeps inline ack");
+  blockPopup = false;
+
+  // Network failure on silent dismiss -> rolls back pending state cleanly WITHOUT attn error toast
+  failDismissApi = true;
+  toastEl.textContent = "";
+  toastEl.className = "";
+  doc.dispatch("click", { target: coBtn9 });
+  await flushMicrotasks();
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/super/dismiss").length, 6, "attempted dismiss for e9");
+  assert.strictEqual(T.hasDismissedLocal("e9"), false, "failed silent dismiss rolled back dismissedLocal");
+  assert.strictEqual(coBtn9.classList.contains("is-check-primary"), true, "failed silent dismiss restored primary state");
+  assert.ok(msg9.querySelector('.reply-ack-inline[data-ack="e9"]'), "failed silent dismiss restored inline ack button");
+  assert.ok(!toastEl.classList.contains("attn"), "silent auto-dismiss failure must not interrupt user with an attn error toast");
+
+  console.log("copy-open auto-check contract ok");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node copy-open auto-check test failed: %v\n%s", err, out)
 	}
 }

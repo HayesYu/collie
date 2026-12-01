@@ -9,22 +9,35 @@ import (
 )
 
 // An agent that has stopped may still have work going: Antigravity sets a
-// timer and ends its turn, Claude leaves a shell running in the background.
-// herdr calls that done or idle; the agent's footer says "1 task(s)" or
-// "1 background task". Such an agent shows as waiting.
+// timer or subagent and ends its turn, Claude leaves a shell or agent running
+// in the background, Codex keeps a background terminal running. herdr calls
+// that done or idle; the agent's footer says "1 task(s)", "1 background task",
+// "1 timer running", etc. Such an agent shows as waiting.
 
-var bgFooter = regexp.MustCompile(`(?i)\b[1-9]\d*\s+(background\s+(task|shell|job)s?\b|task\(s\)|shells?\s+running\b)`)
+var bgFooter = regexp.MustCompile(
+	`(?i)(\b[1-9]\d*\s+(?:background\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\b|task\(s\)|timer\(s\)|subagent\(s\)|agent\(s\)|(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\s+running\b|active\s+timers?\b|local\s+agents?\b|running\s+(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\b)` +
+		`|\bbackground\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\s+running\b|\btimer\s+(?:running|active|pending)\b)`,
+)
 
-// hasBackground looks at the bottom few lines of a screen, where the footer is.
+var bgPromptLineRe = regexp.MustCompile(`^[❯›>](?:\s|$)`)
+
+// hasBackground looks at the bottom status area of a screen (skipping box
+// borders and assistant prose above the prompt when a footer is present) to
+// detect running background tasks, shells, subagents, or timers.
 func hasBackground(screen string) bool {
-	lines := strings.Split(strings.TrimRight(screen, "\n "), "\n")
-	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 3; i-- {
-		l := strings.TrimSpace(lines[i])
-		if l == "" {
+	lines := bottomNonEmptyLines(screen, 4)
+	sawFooter := false
+	for _, l := range lines {
+		if bgPromptLineRe.MatchString(l) {
+			if sawFooter {
+				break
+			}
 			continue
 		}
-		seen++
+		if strings.HasPrefix(l, "●") || strings.HasPrefix(l, "⏺") {
+			continue
+		}
+		sawFooter = true
 		if bgFooter.MatchString(l) {
 			return true
 		}

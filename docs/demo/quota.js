@@ -12,7 +12,11 @@
   const locQ = (s) => (window.CollieI18n?.localizeQuotaText ? window.CollieI18n.localizeQuotaText(s) : String(s ?? ""));
 
   const CACHE_TTL_MS = 3 * 60 * 1000;
+  const AGENT_STALE_MS = 10 * 60 * 1000;
   const LOW_THRESHOLD = 20;
+  const REMOTE_REFRESH_POLL_MS = 3000;
+  const MAX_REMOTE_REFRESH_POLLS = 3;
+  const STALE_NOTE_RE = /超时.*保留.*缓存|保留上次缓存|kept previous cache|refresh timed out|cached quota/i;
   const getClaudeOptinGuide = () => tr("quota.claudeGuide", "Collie 绝不修改 ~/.claude/settings.json，也不抓取私有 OAuth 接口；若你自行配置了 Claude Code 官方 statusLine 写入本地缓存，Collie 会自动读取并展示 5 小时与 7 天余量。");
 
   function isNarrow() {
@@ -32,6 +36,154 @@
     if (!win?.resets_at) return false;
     const t = Date.parse(win.resets_at);
     return Number.isFinite(t) && t <= nowMs;
+  }
+
+  function isWindowOver(win) {
+    if (!win || typeof win !== "object") return false;
+    if (win.over === true) return true;
+    return typeof win.remaining_pct === "number" && Number.isFinite(win.remaining_pct) && win.remaining_pct <= 0;
+  }
+
+  function isAgentStale(ag, nowMs = Date.now(), fallbackUpdatedAt = "") {
+    if (!ag || typeof ag !== "object") return false;
+    if (ag.stale === true) return true;
+    if (typeof ag.note === "string" && STALE_NOTE_RE.test(ag.note)) return true;
+    const ts = ag.updated_at || fallbackUpdatedAt || "";
+    if (ts) {
+      const t = Date.parse(ts);
+      if (Number.isFinite(t) && nowMs - t >= AGENT_STALE_MS) return true;
+    }
+    return false;
+  }
+
+  function getMachineGroups(snap) {
+    if (Array.isArray(snap?.machines) && snap.machines.length > 0) {
+      return snap.machines.map((m) => ({
+        machine: String(m?.machine || ""),
+        name: String(m?.name || m?.machine || ""),
+        local: !!m?.local || !m?.machine,
+        online: m?.online !== false,
+        updated_at: m?.updated_at || "",
+        stale: !!m?.stale,
+        refreshing: !!m?.refreshing,
+        refresh_cooldown_sec: Number(m?.refresh_cooldown_sec) || 0,
+        error: String(m?.error || ""),
+        agents: Array.isArray(m?.agents) ? m.agents : [],
+      }));
+    }
+    return [{
+      machine: "",
+      name: "",
+      local: true,
+      online: true,
+      updated_at: snap?.updated_at || "",
+      stale: !!snap?.stale,
+      refreshing: !!snap?.refreshing,
+      refresh_cooldown_sec: Number(snap?.refresh_cooldown_sec) || 0,
+      error: "",
+      agents: Array.isArray(snap?.agents) ? snap.agents : [],
+    }];
+  }
+
+  function collectOverAlerts(snap, nowMs = Date.now()) {
+    const groups = getMachineGroups(snap);
+    const out = [];
+    for (const mg of groups) {
+      for (const ag of mg.agents) {
+        if (!ag || !Array.isArray(ag.pools)) continue;
+        if (ag.status !== "ok" && ag.status !== "degraded") continue;
+        for (const pool of ag.pools) {
+          for (const w of (pool?.windows || [])) {
+            if (isWindowExpired(w, nowMs)) continue;
+            if (!isWindowOver(w)) continue;
+            const rawPct = typeof w.remaining_pct === "number" && Number.isFinite(w.remaining_pct) ? w.remaining_pct : 0;
+            const pct = Math.max(0, Math.min(100, Math.round(rawPct)));
+            out.push({
+              machine: mg.machine,
+              machineName: mg.name || (mg.local ? tr("quota.localMachine", "本机") : mg.machine),
+              local: mg.local,
+              kind: ag.kind || "",
+              agentName: ag.name || ag.kind || "",
+              group: pool?.group || "",
+              label: w.label || w.id || "",
+              pct,
+              resetsAt: w.resets_at || "",
+              enforcing: !!w.enforcing,
+              over: !!w.over,
+            });
+          }
+        }
+      }
+    }
+    out.sort((a, b) => {
+      if (a.enforcing !== b.enforcing) return a.enforcing ? -1 : 1;
+      if (a.local !== b.local) return a.local ? -1 : 1;
+      return a.pct - b.pct;
+    });
+    return out;
+  }
+
+  function summarizeFreshness(snap, nowMs = Date.now()) {
+    const groups = getMachineGroups(snap);
+    const staleAgents = [];
+    let oldestValidTs = "";
+    let oldestValidMs = Infinity;
+    let oldestKind = "";
+
+    for (const mg of groups) {
+      const mgFallback = mg.updated_at || snap?.updated_at || "";
+      for (const ag of mg.agents) {
+        if (!ag) continue;
+        const tsStr = ag.updated_at || mgFallback;
+        const tsMs = tsStr ? Date.parse(tsStr) : NaN;
+        if (Number.isFinite(tsMs) && tsMs < oldestValidMs) {
+          oldestValidMs = tsMs;
+          oldestValidTs = tsStr;
+          oldestKind = ag.kind || ag.name || "";
+        }
+        if (isAgentStale(ag, nowMs, mgFallback)) {
+          staleAgents.push({
+            kind: ag.kind || ag.name || "",
+            name: ag.name || ag.kind || "",
+            machine: mg.machine,
+            updatedAt: tsStr,
+            tsMs: Number.isFinite(tsMs) ? tsMs : Infinity,
+          });
+        }
+      }
+    }
+
+    if (staleAgents.length > 0) {
+      staleAgents.sort((a, b) => a.tsMs - b.tsMs);
+      const oldest = staleAgents[0];
+      const ago = oldest.updatedAt ? formatUpdatedAgo(oldest.updatedAt, nowMs) : tr("quota.staleBadge", "滞后");
+      const text = staleAgents.length === 1
+        ? tr("quota.headerStaleOne", "{kind} 滞后 · {ago}", { kind: oldest.kind || oldest.name, ago })
+        : tr("quota.headerStaleMulti", "部分滞后 · 最旧 {ago}", { ago });
+      const title = tr("quota.headerStaleTitle", "面板刷新于 {env}；最旧缓存 {kind} 更新于 {ago}", {
+        env: formatUpdatedAgo(snap?.updated_at, nowMs),
+        kind: oldest.kind || oldest.name,
+        ago,
+      });
+      return { text, title, stale: true, oldestAgent: oldest, staleCount: staleAgents.length };
+    }
+
+    // Even before the 10m stale threshold, avoid disguising a multi-minute older agent bucket as "刚刚同步".
+    const envTs = snap?.updated_at || "";
+    const envMs = envTs ? Date.parse(envTs) : NaN;
+    let displayTs = envTs;
+    if (Number.isFinite(oldestValidMs) && (!Number.isFinite(envMs) || envMs - oldestValidMs >= 60 * 1000)) {
+      displayTs = oldestValidTs;
+    }
+    const text = formatUpdatedAgo(displayTs, nowMs);
+    const title = oldestKind && displayTs && displayTs !== envTs
+      ? tr("quota.headerStaleTitle", "面板刷新于 {env}；最旧缓存 {kind} 更新于 {ago}", {
+          env: formatUpdatedAgo(envTs, nowMs),
+          kind: oldestKind,
+          ago: text,
+        })
+      : text;
+    return { text, title, stale: false, oldestAgent: null, staleCount: 0 };
   }
 
   function formatResetCountdown(resetsAt, remainingPct, nowMs = Date.now()) {
@@ -268,11 +420,14 @@
       const wins = Array.isArray(pool?.windows) ? pool.windows : [];
       for (let winIndex = 0; winIndex < wins.length; winIndex++) {
         const win = wins[winIndex];
-        if (typeof win?.remaining_pct !== "number" || !Number.isFinite(win.remaining_pct)) continue;
+        const over = isWindowOver(win);
+        const hasNumPct = typeof win?.remaining_pct === "number" && Number.isFinite(win.remaining_pct);
+        if (!hasNumPct && !over) continue;
         if (isWindowExpired(win, nowMs)) continue;
         const winScopes = collectWindowScopes(win);
         const allScopes = [...poolScopes, ...winScopes];
-        const pct = Math.max(0, Math.min(100, Math.round(win.remaining_pct)));
+        const pct = hasNumPct ? Math.max(0, Math.min(100, Math.round(win.remaining_pct))) : 0;
+        const effectivePct = over ? 0 : pct;
         entries.push({
           kind: ag.kind || "",
           agentName: ag.name || ag.kind || "",
@@ -281,6 +436,9 @@
           pool,
           win,
           pct,
+          effectivePct,
+          over,
+          enforcing: !!win?.enforcing,
           poolIsScoped,
           isScoped: allScopes.length > 0,
           allScopes,
@@ -322,8 +480,9 @@
     } else {
       const hasScopedPool = entries.some((e) => e.poolIsScoped);
       const unscoped = entries.filter((e) => !e.isScoped);
+      const scopedOver = entries.filter((e) => e.over);
       if (hasScopedPool && unscoped.length > 0) {
-        candidates = unscoped;
+        candidates = scopedOver.length > 0 ? [...unscoped, ...scopedOver.filter((e) => e.isScoped)] : unscoped;
         matchMode = "agent";
       } else {
         candidates = entries;
@@ -331,18 +490,25 @@
       }
     }
 
+    const isMoreSevere = (a, b) => {
+      if (a.effectivePct !== b.effectivePct) return a.effectivePct < b.effectivePct;
+      if (a.over !== b.over) return a.over;
+      if (a.enforcing !== b.enforcing) return a.enforcing;
+      return a.pct < b.pct;
+    };
     let best = candidates[0];
     for (let i = 1; i < candidates.length; i++) {
-      if (candidates[i].pct < best.pct) best = candidates[i];
+      if (isMoreSevere(candidates[i], best)) best = candidates[i];
     }
-    return { best, candidates, matchMode, min: best.pct };
+    return { best, candidates, matchMode, min: best.effectivePct, over: best.over, enforcing: best.enforcing };
   }
 
   function normActiveContext(ctx) {
-    if (!ctx || typeof ctx !== "object") return { kind: "", model: "", source: "" };
+    if (!ctx || typeof ctx !== "object") return { kind: "", model: "", machine: "", source: "" };
     return {
       kind: normalizeQuotaKind(ctx.kind),
       model: String(ctx.model || "").trim(),
+      machine: String(ctx.machine || "").trim(),
       source: String(ctx.source || "").trim(),
     };
   }
@@ -355,56 +521,141 @@
   }
 
   // summarizeQuota extracts the bottleneck remaining % scoped to the active
-  // Agent & Model (when provided and available), falling back safely to the
-  // lowest remaining window across all numeric agents otherwise.
+  // Agent & Model (and machine when multi-machine). When an active engine is
+  // set but has no valid numeric quota, it stays honest (unknown/unavailable)
+  // rather than silently showing an unrelated engine's percentage.
   function summarizeQuota(snap, nowMs = Date.now(), activeCtx = null) {
-    const agents = Array.isArray(snap?.agents) ? snap.agents : [];
+    const groups = getMachineGroups(snap);
     const ctx = normActiveContext(activeCtx);
+    const overAlerts = collectOverAlerts(snap, nowMs);
 
     if (ctx.kind) {
-      const activeAg = agents.find((ag) => normalizeQuotaKind(ag?.kind) === ctx.kind && ag?.status === "ok");
-      const sel = activeAg ? selectAgentBottleneck(activeAg, ctx.model, nowMs) : null;
-      if (sel) {
+      let targetGroup = null;
+      if (ctx.machine) {
+        targetGroup = groups.find((g) => g.machine === ctx.machine) || null;
+      } else {
+        targetGroup = groups.find((g) => g.local || !g.machine) || groups[0] || null;
+      }
+      const matchedAg = targetGroup
+        ? targetGroup.agents.find((ag) => normalizeQuotaKind(ag?.kind) === ctx.kind)
+        : null;
+      const sel = matchedAg && matchedAg.status === "ok"
+        ? selectAgentBottleneck(matchedAg, ctx.model, nowMs)
+        : null;
+      if (sel && matchedAg && targetGroup) {
         const minVal = sel.min;
-        const level = minVal === 0 ? "exhausted" : minVal < LOW_THRESHOLD ? "low" : "normal";
+        const level = (sel.over || minVal === 0) ? "exhausted" : minVal < LOW_THRESHOLD ? "low" : "normal";
         const prefix = level === "exhausted"
           ? tr("quota.exhaustedPrefix", "额度已用尽")
           : level === "low"
             ? tr("quota.lowPrefix", "额度偏低")
             : tr("quota.title", "订阅额度");
         const bTitle = formatBucketTitle(sel.best.pool, sel.best.win);
-        const summary = bTitle ? `${activeAg.kind} · ${bTitle} ${minVal}%` : `${activeAg.kind} ${minVal}%`;
+        const summary = bTitle ? `${matchedAg.kind} · ${bTitle} ${minVal}%` : `${matchedAg.kind} ${minVal}%`;
+        const agTs = matchedAg.updated_at || targetGroup.updated_at || snap?.updated_at || "";
+        const stale = isAgentStale(matchedAg, nowMs, targetGroup.updated_at || snap?.updated_at || "");
+        const staleAgo = stale && agTs ? formatUpdatedAgo(agTs, nowMs) : "";
+        const staleSuffix = staleAgo ? ` · ${tr("quota.staleTooltip", "滞后（{ago}）", { ago: staleAgo })}` : "";
+        const warn = level === "low" || level === "exhausted";
         return {
           known: true,
           min: minVal,
           level,
-          tooltip: `${prefix} · ${summary}`,
+          stale,
+          staleAgo,
+          tooltip: `${prefix} · ${summary}${staleSuffix}`,
           shortPct: `${minVal}%`,
+          shortLabel: warn ? tr("quota.minPct", "最低 {pct}", { pct: `${minVal}%` }) : `${minVal}%`,
           summary,
           scope: sel.matchMode,
           activeKind: ctx.kind,
           activeModel: ctx.model,
+          activeMachine: ctx.machine,
+          hasGlobalAlert: overAlerts.length > 0,
           bottleneck: {
-            kind: activeAg.kind || "",
+            machine: targetGroup.machine,
+            kind: matchedAg.kind || "",
             poolIndex: sel.best.poolIndex,
             winIndex: sel.best.winIndex,
             group: sel.best.pool?.group || "",
             label: sel.best.win?.label || sel.best.win?.id || "",
             compact: !!sel.best.pool?.compact_full,
             pct: minVal,
+            over: !!sel.over,
+            enforcing: !!sel.enforcing,
           },
         };
       }
+
+      // Active engine has no valid numeric quota: stay honest instead of masquerading another engine's %.
+      const agLabel = matchedAg?.name || ctx.kind;
+      let reason = "";
+      let shortLabel = "";
+      if (matchedAg) {
+        const detail = matchedAg.plan ? locQ(matchedAg.plan) : (matchedAg.note ? locQ(matchedAg.note) : tr("quota.unavailShort", "无额度"));
+        reason = tr("quota.activeNoQuotaWithDetail", "{agent} 当前无周期额度（{detail}）", { agent: agLabel, detail });
+        shortLabel = tr("quota.unavailShort", "无额度");
+      } else {
+        reason = tr("quota.activeUntracked", "{agent} 未接入额度", { agent: agLabel });
+        shortLabel = tr("quota.untrackedShort", "未接入");
+      }
+      let overSuffix = "";
+      if (overAlerts.length > 0) {
+        const a0 = overAlerts[0];
+        const overSum = `${a0.kind} ${a0.pct}%`;
+        overSuffix = ` · ${tr("quota.otherOverHint", "另有引擎已触限：{summary}", { summary: overSum })}`;
+      }
+      return {
+        known: false,
+        min: null,
+        level: "unknown",
+        stale: false,
+        staleAgo: "",
+        tooltip: `${tr("quota.title", "订阅额度")} · ${reason}${overSuffix}`,
+        shortPct: "",
+        shortLabel,
+        summary: reason,
+        scope: "unavailable",
+        activeKind: ctx.kind,
+        activeModel: ctx.model,
+        activeMachine: ctx.machine,
+        hasGlobalAlert: overAlerts.length > 0,
+        bottleneck: null,
+      };
     }
 
     const items = [];
+    const kindCounts = new Map();
     let globalBest = null;
-    for (const ag of agents) {
-      const sel = selectAgentBottleneck(ag, "", nowMs);
-      if (!sel) continue;
-      items.push({ kind: ag.kind || "", name: ag.name || ag.kind || "", min: sel.min, best: sel.best });
-      if (!globalBest || sel.min < globalBest.pct) {
-        globalBest = sel.best;
+    for (const mg of groups) {
+      for (const ag of mg.agents) {
+        const sel = selectAgentBottleneck(ag, "", nowMs);
+        if (!sel) continue;
+        const kind = ag.kind || "";
+        kindCounts.set(kind, (kindCounts.get(kind) || 0) + 1);
+        const agTs = ag.updated_at || mg.updated_at || snap?.updated_at || "";
+        const stale = isAgentStale(ag, nowMs, mg.updated_at || snap?.updated_at || "");
+        const item = {
+          machine: mg.machine,
+          machineName: mg.name || (mg.local ? tr("quota.localMachine", "本机") : mg.machine),
+          kind,
+          name: ag.name || kind,
+          min: sel.min,
+          over: !!sel.over,
+          enforcing: !!sel.enforcing,
+          stale,
+          staleAgo: stale && agTs ? formatUpdatedAgo(agTs, nowMs) : "",
+          best: sel.best,
+        };
+        items.push(item);
+        if (
+          !globalBest ||
+          item.min < globalBest.min ||
+          (item.min === globalBest.min && item.over && !globalBest.over) ||
+          (item.min === globalBest.min && item.enforcing && !globalBest.enforcing)
+        ) {
+          globalBest = item;
+        }
       }
     }
     if (!items.length || !globalBest) {
@@ -412,42 +663,67 @@
         known: false,
         min: null,
         level: "unknown",
+        stale: false,
+        staleAgo: "",
         tooltip: tr("quota.clickToView", "订阅额度 · 点击查看"),
         shortPct: "",
+        shortLabel: tr("common.view", "查看"),
         summary: tr("common.view", "查看"),
         scope: "unknown",
         activeKind: ctx.kind,
         activeModel: ctx.model,
+        activeMachine: ctx.machine,
+        hasGlobalAlert: overAlerts.length > 0,
         bottleneck: null,
       };
     }
-    const overallMin = globalBest.pct;
-    const level = overallMin === 0 ? "exhausted" : overallMin < LOW_THRESHOLD ? "low" : "normal";
+    const overallMin = globalBest.min;
+    const level = (globalBest.over || overallMin === 0) ? "exhausted" : overallMin < LOW_THRESHOLD ? "low" : "normal";
     const ordered = level === "normal" ? items : [...items].sort((a, b) => a.min - b.min);
-    const summary = ordered.slice(0, 3).map((x) => `${x.kind} ${x.min}%`).join(" · ");
+    const multiMach = groups.length > 1;
+    const labelItem = (x) => {
+      const showMach = multiMach && (kindCounts.get(x.kind) || 0) > 1 && x.machineName;
+      return showMach ? `${x.machineName}/${x.kind} ${x.min}%` : `${x.kind} ${x.min}%`;
+    };
+    const summary = ordered.slice(0, 3).map(labelItem).join(" · ");
     const prefix = level === "exhausted"
       ? tr("quota.exhaustedPrefix", "额度已用尽")
       : level === "low"
         ? tr("quota.lowPrefix", "额度偏低")
         : tr("quota.title", "订阅额度");
+    const staleSuffix = globalBest.staleAgo
+      ? ` · ${tr("quota.staleTooltip", "滞后（{ago}）", { ago: globalBest.staleAgo })}`
+      : "";
+    const warn = level === "low" || level === "exhausted";
+    const shortLabel = warn
+      ? tr("quota.globalMinEngine", "最低 {kind} {pct}", { kind: globalBest.kind, pct: `${overallMin}%` })
+      : `${globalBest.kind} ${overallMin}%`;
     return {
       known: true,
       min: overallMin,
       level,
-      tooltip: `${prefix} · ${summary}`,
+      stale: !!globalBest.stale,
+      staleAgo: globalBest.staleAgo || "",
+      tooltip: `${prefix} · ${summary}${staleSuffix}`,
       shortPct: `${overallMin}%`,
+      shortLabel,
       summary,
-      scope: ctx.kind ? "fallback" : "all",
+      scope: "all",
       activeKind: ctx.kind,
       activeModel: ctx.model,
+      activeMachine: ctx.machine,
+      hasGlobalAlert: overAlerts.length > 0,
       bottleneck: {
-        kind: globalBest.kind || "",
-        poolIndex: globalBest.poolIndex,
-        winIndex: globalBest.winIndex,
-        group: globalBest.pool?.group || "",
-        label: globalBest.win?.label || globalBest.win?.id || "",
-        compact: !!globalBest.pool?.compact_full,
+        machine: globalBest.machine,
+        kind: globalBest.kind,
+        poolIndex: globalBest.best.poolIndex,
+        winIndex: globalBest.best.winIndex,
+        group: globalBest.best.pool?.group || "",
+        label: globalBest.best.win?.label || globalBest.best.win?.id || "",
+        compact: !!globalBest.best.pool?.compact_full,
         pct: overallMin,
+        over: !!globalBest.over,
+        enforcing: !!globalBest.enforcing,
       },
     };
   }
@@ -455,11 +731,11 @@
   let hostAPI = null;
   let hostToast = null;
   let hostGetContext = null;
-  let activeContext = { kind: "", model: "", source: "" };
+  let activeContext = { kind: "", model: "", machine: "", source: "" };
   let activeContextSig = "";
   let initialized = false;
   let wired = false;
-  let snapshot = { updated_at: "", agents: [] };
+  let snapshot = { updated_at: "", agents: [], machines: null };
   let isRefreshing = false;
   let lastTrigger = null;
   let pendingCloseTrigger = null;
@@ -467,6 +743,8 @@
   let cooldownUntil = 0;
   let cooldownTimer = null;
   let openTickTimer = null;
+  let remotePollTimer = null;
+  let remotePollCount = 0;
   let scrimPress = null;
   let scrimHold = false;
   let scrimHoldTimer = 0;
@@ -475,7 +753,7 @@
 
   function setContext(nextCtx, { silent = false } = {}) {
     const norm = normActiveContext(nextCtx);
-    const sig = `${norm.kind}|${norm.model}|${norm.source}`;
+    const sig = `${norm.kind}|${norm.model}|${norm.machine}|${norm.source}`;
     if (sig === activeContextSig) return false;
     activeContextSig = sig;
     activeContext = norm;
@@ -548,16 +826,17 @@
       railBtn.setAttribute("aria-label", sum.tooltip);
     }
 
-    // Mobile main chat header: 0 extra widgets; only a 5px corner dot on ⋯ when <20%.
+    // Mobile main chat header: 0 extra widgets; only a 5px corner dot on ⋯ when <20% or over-limit alert.
     const mobMoreDot = $("#collie-more-quota-dot");
     if (mobMoreDot) {
-      mobMoreDot.hidden = !warn;
-      mobMoreDot.classList.toggle("is-danger", danger);
+      const showDot = warn || !!sum.hasGlobalAlert;
+      mobMoreDot.hidden = !showDot;
+      mobMoreDot.classList.toggle("is-danger", danger || !!sum.hasGlobalAlert);
     }
 
     const menuSub = $("#menu-quota-sub");
     if (menuSub) {
-      menuSub.textContent = sum.known ? (warn ? tr("quota.minPct", "最低 {pct}", { pct: sum.shortPct }) : sum.shortPct) : tr("common.view", "查看");
+      menuSub.textContent = sum.shortLabel || (sum.known ? (warn ? tr("quota.minPct", "最低 {pct}", { pct: sum.shortPct }) : sum.shortPct) : tr("common.view", "查看"));
       menuSub.classList.toggle("is-low", sum.level === "low");
       menuSub.classList.toggle("is-exhausted", danger);
     }
@@ -573,7 +852,16 @@
       btn.disabled = isRefreshing || remSec > 0;
     }
     if (upd) {
-      upd.textContent = isRefreshing ? tr("quota.syncing", "同步中…") : formatUpdatedAgo(snapshot?.updated_at, nowMs);
+      if (isRefreshing) {
+        upd.textContent = tr("quota.syncing", "同步中…");
+        upd.title = tr("quota.syncing", "同步中…");
+        upd.classList.remove("is-stale");
+      } else {
+        const fresh = summarizeFreshness(snapshot, nowMs);
+        upd.textContent = fresh.text;
+        upd.title = fresh.title;
+        upd.classList.toggle("is-stale", !!fresh.stale);
+      }
     }
     if (cd) {
       cd.textContent = !isRefreshing && remSec > 0 ? tr("quota.cooldown", "{s}s 后可再刷", { s: remSec }) : "";
@@ -594,13 +882,184 @@
     }
   }
 
+  function renderAgentSection(ag, mg, { nowMs, sum, bn, isScopedActive, bnTagText }) {
+    let agMin = Infinity;
+    let anyExpired = false;
+    let anyOver = false;
+    let activeWin = 0;
+    if (ag.status === "ok" && Array.isArray(ag.pools)) {
+      for (const p of ag.pools) {
+        for (const w of (p.windows || [])) {
+          if (isWindowExpired(w, nowMs)) {
+            anyExpired = true;
+            continue;
+          }
+          const over = isWindowOver(w);
+          if (over) anyOver = true;
+          if (typeof w.remaining_pct === "number" || over) {
+            activeWin++;
+            const val = over ? 0 : w.remaining_pct;
+            if (val < agMin) agMin = val;
+          }
+        }
+      }
+    }
+    const agLevel = activeWin > 0
+      ? ((anyOver || agMin === 0) ? "exhausted" : agMin < LOW_THRESHOLD ? "low" : "normal")
+      : (anyExpired ? "expired" : "normal");
+
+    let stateHtml = "";
+    if (agLevel === "exhausted") stateHtml = `<span class="qa-state is-exhausted">${esc(tr("quota.stateExhausted", "已触限"))}</span>`;
+    else if (agLevel === "low") stateHtml = `<span class="qa-state is-low">${esc(tr("quota.stateLow", "余量偏低"))}</span>`;
+    else if (agLevel === "expired") stateHtml = `<span class="qa-state">${esc(tr("quota.stateExpired", "已到重置点"))}</span>`;
+
+    const sameMachine = !bn || (bn.machine || "") === (mg.machine || "");
+    const isActiveAg = !!(bn && sameMachine && ag.kind === bn.kind && isScopedActive);
+    const activeModelBadge = isActiveAg && sum.activeModel
+      ? `<span class="qa-model" title="${esc(sum.activeModel)}">${esc(shortModelLabel(sum.activeModel))}</span>`
+      : "";
+
+    const agUpdatedAt = ag.updated_at || mg.updated_at || snapshot?.updated_at || "";
+    const agStale = isAgentStale(ag, nowMs, mg.updated_at || snapshot?.updated_at || "");
+    const updatedHtml = agUpdatedAt
+      ? `<time class="qa-updated${agStale ? " is-stale" : ""}" datetime="${esc(agUpdatedAt)}" title="${esc(agUpdatedAt)}">${esc(formatUpdatedAgo(agUpdatedAt, nowMs))}</time>`
+      : "";
+    const staleHtml = agStale
+      ? `<span class="qa-stale" data-quota-stale="true">${esc(tr("quota.staleBadge", "滞后"))}</span>`
+      : "";
+
+    const idPrefix = mg.machine ? `${mg.machine}-` : "";
+    let innerHtml = "";
+    if (ag.status === "ok" && Array.isArray(ag.pools) && ag.pools.length) {
+      const rows = [];
+      let wIdx = 0;
+      for (let poolIdx = 0; poolIdx < ag.pools.length; poolIdx++) {
+        const pool = ag.pools[poolIdx];
+        if (pool.compact_full) {
+          const label = pool.group
+            ? tr("quota.poolFullGroup", "{group} 池 · 100% 满额", { group: pool.group })
+            : tr("quota.poolFullOther", "其余模型池 · 100% 满额");
+          const isBnPool = !!(bn && sameMachine && bn.kind === ag.kind && bn.poolIndex === poolIdx);
+          if (isBnPool) {
+            rows.push(`
+              <div class="qm-compact is-bottleneck" data-quota-bottleneck="true">
+                <span class="qm-left">
+                  <span class="qm-lbl">${esc(label)}</span>
+                  <span class="qm-tag">${esc(bnTagText)}</span>
+                </span>
+              </div>
+            `);
+          } else {
+            rows.push(`<div class="qm-compact"><span>${esc(label)}</span></div>`);
+          }
+          continue;
+        }
+        const wins = pool.windows || [];
+        for (let winIdx = 0; winIdx < wins.length; winIdx++) {
+          const w = wins[winIdx];
+          wIdx++;
+          const over = isWindowOver(w);
+          const pct = typeof w.remaining_pct === "number" && Number.isFinite(w.remaining_pct)
+            ? Math.max(0, Math.min(100, Math.round(w.remaining_pct)))
+            : 0;
+          const expired = isWindowExpired(w, nowMs);
+          const wLevel = expired ? "normal" : ((over || pct === 0) ? "exhausted" : pct < LOW_THRESHOLD ? "low" : "normal");
+          const cls = wLevel === "low" ? "is-low" : wLevel === "exhausted" ? "is-exhausted" : "";
+          const isBnWin = !expired && !!(bn && sameMachine && bn.kind === ag.kind && bn.poolIndex === poolIdx && bn.winIndex === winIdx);
+          const winLbl = locQ(w.label || w.id);
+          const title = pool.group ? `${pool.group} · ${winLbl}` : winLbl;
+          const resetTxt = formatResetCountdown(w.resets_at, pct, nowMs);
+          const lblId = `qm-${esc(idPrefix + ag.kind)}-${wIdx}`;
+          const baseValText = tr("quota.progressAria", "剩余 {pct}%{reset}", {
+            pct,
+            reset: resetTxt ? tr("quota.progressComma", "，{reset}", { reset: resetTxt }) : "",
+          });
+          const valText = isBnWin
+            ? baseValText + tr("quota.progressBottleneck", "，{tag}", { tag: bnTagText })
+            : baseValText;
+          const rowCls = [
+            "qm-row",
+            expired ? "is-expired" : "",
+            !expired && over ? "is-over" : "",
+            isBnWin ? "is-bottleneck" : "",
+            (isBnWin || (!expired && over)) && cls ? cls : "",
+          ].filter(Boolean).join(" ");
+          const overTagHtml = !expired && over
+            ? (w.enforcing
+                ? `<span class="qm-tag is-exhausted">${esc(tr("quota.enforcingTag", "强制限流"))}</span>`
+                : (w.over ? `<span class="qm-tag is-exhausted">${esc(tr("quota.overTag", "已超限"))}</span>` : ""))
+            : "";
+          rows.push(`
+            <div class="${rowCls}"${isBnWin ? ' data-quota-bottleneck="true"' : ""}${!expired && over ? ' data-quota-over="true"' : ""}>
+              <div class="qm-top">
+                <span class="qm-left">
+                  <span class="qm-lbl" id="${lblId}">${esc(title)}</span>
+                  ${overTagHtml}
+                  ${isBnWin ? `<span class="qm-tag${cls ? " " + cls : ""}">${esc(bnTagText)}</span>` : ""}
+                  ${resetTxt ? `<span class="qm-reset">${esc(resetTxt)}</span>` : ""}
+                </span>
+                <span class="qm-pct ${cls}">${pct}%</span>
+              </div>
+              <progress class="q-bar ${cls}" value="${pct}" max="100" aria-labelledby="${lblId}" aria-valuetext="${esc(valText)}"></progress>
+            </div>
+          `);
+        }
+      }
+      innerHtml = `<div class="qa-meters">${rows.join("")}</div>`;
+      if (ag.note) {
+        innerHtml += `<div class="qa-note is-sub"><span>${esc(locQ(ag.note))}</span></div>`;
+      }
+    } else if (ag.status === "optin") {
+      const toggleTxt = claudeGuideOpen ? tr("quota.hideGuide", "收起说明") : tr("int.guide", "说明");
+      innerHtml = `
+        <div class="qa-note">
+          <span>${esc(ag.note ? locQ(ag.note) : tr("quota.optinFallback", "按对话被动同步 · 未开启状态行采集"))}</span>
+          <button type="button" class="qa-link" data-quota-guide="claude" aria-expanded="${claudeGuideOpen ? "true" : "false"}">${esc(toggleTxt)}</button>
+        </div>
+        ${claudeGuideOpen ? `<div class="qa-guide">${esc(getClaudeOptinGuide()).replace("~/.claude/settings.json", "<code>~/.claude/settings.json</code>")}</div>` : ""}
+      `;
+    } else if (ag.status === "external") {
+      const link = isSafeHttpsURL(ag.link_url)
+        ? `<a class="qa-link" href="${esc(ag.link_url)}" target="_blank" rel="noopener noreferrer">${esc(ag.link_text ? locQ(ag.link_text) : tr("quota.consoleLink", "控制台 ↗"))}</a>`
+        : "";
+      innerHtml = `
+        <div class="qa-note">
+          <span>${esc(ag.note ? locQ(ag.note) : tr("quota.externalFallback", "CLI 未开放实时额度接口"))}</span>
+          ${link}
+        </div>
+      `;
+    } else {
+      innerHtml = `<div class="qa-note"><span>${esc(ag.note ? locQ(ag.note) : tr("quota.unavailFallback", "暂不可用"))}</span></div>`;
+    }
+
+    return `
+      <section class="qa-sec${isActiveAg ? " is-active-agent" : ""}${agStale ? " is-stale" : ""}" data-quota-kind="${esc(ag.kind)}"${mg.machine ? ` data-quota-machine="${esc(mg.machine)}"` : ""}>
+        <div class="qa-head">
+          <div class="qa-id">
+            <h3 class="qa-name">${esc(ag.name || ag.kind)}</h3>
+            ${ag.plan ? `<span class="qa-plan">${esc(locQ(ag.plan))}</span>` : ""}
+            ${activeModelBadge}
+          </div>
+          <div class="qa-meta">
+            ${updatedHtml}
+            ${staleHtml}
+            ${stateHtml}
+          </div>
+        </div>
+        ${innerHtml}
+      </section>
+    `;
+  }
+
   function renderPopoverBody(nowMs = Date.now()) {
     const body = $("#qp-body");
     if (!body) return;
     syncRefreshControls(nowMs);
 
-    const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
-    if (!agents.length) {
+    const groups = getMachineGroups(snapshot);
+    const totalAgents = groups.reduce((acc, g) => acc + g.agents.length, 0);
+    const anyError = groups.some((g) => !!g.error);
+    if (!totalAgents && !anyError) {
       const msg = isRefreshing || snapshot?.refreshing
         ? tr("quota.emptyLoading", "正在读取本机 Agent 订阅额度…")
         : tr("quota.emptyNone", "未检测到支持额度查询的本机 Agent");
@@ -614,145 +1073,85 @@
     const bnTagText = isScopedActive
       ? tr("quota.activeMinTag", "当前最低")
       : tr("quota.minTag", "最低");
-
+    const multiMach = groups.length > 1;
     const parts = [];
-    for (const ag of agents) {
-      let agMin = Infinity;
-      let anyExpired = false;
-      let activeWin = 0;
-      if (ag.status === "ok" && Array.isArray(ag.pools)) {
-        for (const p of ag.pools) {
-          for (const w of (p.windows || [])) {
-            if (isWindowExpired(w, nowMs)) {
-              anyExpired = true;
-              continue;
-            }
-            if (typeof w.remaining_pct === "number") {
-              activeWin++;
-              if (w.remaining_pct < agMin) agMin = w.remaining_pct;
-            }
-          }
-        }
-      }
-      const agLevel = activeWin > 0
-        ? (agMin === 0 ? "exhausted" : agMin < LOW_THRESHOLD ? "low" : "normal")
-        : (anyExpired ? "expired" : "normal");
 
-      let stateHtml = "";
-      if (agLevel === "exhausted") stateHtml = `<span class="qa-state is-exhausted">${esc(tr("quota.stateExhausted", "已触限"))}</span>`;
-      else if (agLevel === "low") stateHtml = `<span class="qa-state is-low">${esc(tr("quota.stateLow", "余量偏低"))}</span>`;
-      else if (agLevel === "expired") stateHtml = `<span class="qa-state">${esc(tr("quota.stateExpired", "已到重置点"))}</span>`;
-
-      const isActiveAg = !!(bn && ag.kind === bn.kind && isScopedActive);
-      const activeModelBadge = isActiveAg && sum.activeModel
-        ? `<span class="qa-model" title="${esc(sum.activeModel)}">${esc(shortModelLabel(sum.activeModel))}</span>`
+    // 1. Pinned top alert banner whenever any active window has remaining_pct <= 0 or over == true
+    const alerts = collectOverAlerts(snapshot, nowMs);
+    if (alerts.length > 0) {
+      const maxItems = 4;
+      const shown = alerts.slice(0, maxItems);
+      const itemRows = shown.map((a) => {
+        const winLbl = locQ(a.label);
+        const bucket = a.group ? `${a.group} · ${winLbl}` : winLbl;
+        const machPref = multiMach && a.machineName ? `${a.machineName} · ` : "";
+        const label = bucket ? `${machPref}${a.agentName} · ${bucket}` : `${machPref}${a.agentName}`;
+        const tag = a.enforcing
+          ? `<span class="qm-tag is-exhausted">${esc(tr("quota.enforcingTag", "强制限流"))}</span>`
+          : `<span class="qm-tag is-exhausted">${esc(tr("quota.overTag", "已超限"))}</span>`;
+        const resetTxt = a.resetsAt ? formatResetCountdown(a.resetsAt, 0, nowMs) : "";
+        return `
+          <div class="qp-alert-item">
+            <span class="qp-alert-lbl" title="${esc(label)}">${esc(label)}</span>
+            <span class="qp-alert-right">
+              ${tag}
+              ${resetTxt ? `<span>${esc(resetTxt)}</span>` : `<span>${a.pct}%</span>`}
+            </span>
+          </div>
+        `;
+      }).join("");
+      const moreHtml = alerts.length > maxItems
+        ? `<div class="qp-alert-more">${esc(tr("quota.moreOverAlerts", "其余 {n} 项已触限", { n: alerts.length - maxItems }))}</div>`
         : "";
-
-      let innerHtml = "";
-      if (ag.status === "ok" && Array.isArray(ag.pools) && ag.pools.length) {
-        const rows = [];
-        let wIdx = 0;
-        for (let poolIdx = 0; poolIdx < ag.pools.length; poolIdx++) {
-          const pool = ag.pools[poolIdx];
-          if (pool.compact_full) {
-            const label = pool.group
-              ? tr("quota.poolFullGroup", "{group} 池 · 100% 满额", { group: pool.group })
-              : tr("quota.poolFullOther", "其余模型池 · 100% 满额");
-            const isBnPool = !!(bn && bn.kind === ag.kind && bn.poolIndex === poolIdx);
-            if (isBnPool) {
-              rows.push(`
-                <div class="qm-compact is-bottleneck" data-quota-bottleneck="true">
-                  <span class="qm-left">
-                    <span class="qm-lbl">${esc(label)}</span>
-                    <span class="qm-tag">${esc(bnTagText)}</span>
-                  </span>
-                </div>
-              `);
-            } else {
-              rows.push(`<div class="qm-compact"><span>${esc(label)}</span></div>`);
-            }
-            continue;
-          }
-          const wins = pool.windows || [];
-          for (let winIdx = 0; winIdx < wins.length; winIdx++) {
-            const w = wins[winIdx];
-            wIdx++;
-            const pct = Math.max(0, Math.min(100, Math.round(Number(w.remaining_pct) || 0)));
-            const expired = isWindowExpired(w, nowMs);
-            const wLevel = expired ? "normal" : (pct === 0 ? "exhausted" : pct < LOW_THRESHOLD ? "low" : "normal");
-            const cls = wLevel === "low" ? "is-low" : wLevel === "exhausted" ? "is-exhausted" : "";
-            const isBnWin = !expired && !!(bn && bn.kind === ag.kind && bn.poolIndex === poolIdx && bn.winIndex === winIdx);
-            const winLbl = locQ(w.label || w.id);
-            const title = pool.group ? `${pool.group} · ${winLbl}` : winLbl;
-            const resetTxt = formatResetCountdown(w.resets_at, pct, nowMs);
-            const lblId = `qm-${esc(ag.kind)}-${wIdx}`;
-            const baseValText = tr("quota.progressAria", "剩余 {pct}%{reset}", {
-              pct,
-              reset: resetTxt ? tr("quota.progressComma", "，{reset}", { reset: resetTxt }) : "",
-            });
-            const valText = isBnWin
-              ? baseValText + tr("quota.progressBottleneck", "，{tag}", { tag: bnTagText })
-              : baseValText;
-            const rowCls = [
-              "qm-row",
-              expired ? "is-expired" : "",
-              isBnWin ? "is-bottleneck" : "",
-              isBnWin && cls ? cls : "",
-            ].filter(Boolean).join(" ");
-            rows.push(`
-              <div class="${rowCls}"${isBnWin ? ' data-quota-bottleneck="true"' : ""}>
-                <div class="qm-top">
-                  <span class="qm-left">
-                    <span class="qm-lbl" id="${lblId}">${esc(title)}</span>
-                    ${isBnWin ? `<span class="qm-tag${cls ? " " + cls : ""}">${esc(bnTagText)}</span>` : ""}
-                    ${resetTxt ? `<span class="qm-reset">${esc(resetTxt)}</span>` : ""}
-                  </span>
-                  <span class="qm-pct ${cls}">${pct}%</span>
-                </div>
-                <progress class="q-bar ${cls}" value="${pct}" max="100" aria-labelledby="${lblId}" aria-valuetext="${esc(valText)}"></progress>
-              </div>
-            `);
-          }
-        }
-        innerHtml = `<div class="qa-meters">${rows.join("")}</div>`;
-        if (ag.note) {
-          innerHtml += `<div class="qa-note is-sub"><span>${esc(locQ(ag.note))}</span></div>`;
-        }
-      } else if (ag.status === "optin") {
-        const toggleTxt = claudeGuideOpen ? tr("quota.hideGuide", "收起说明") : tr("int.guide", "说明");
-        innerHtml = `
-          <div class="qa-note">
-            <span>${esc(ag.note ? locQ(ag.note) : tr("quota.optinFallback", "按对话被动同步 · 未开启状态行采集"))}</span>
-            <button type="button" class="qa-link" data-quota-guide="claude" aria-expanded="${claudeGuideOpen ? "true" : "false"}">${esc(toggleTxt)}</button>
-          </div>
-          ${claudeGuideOpen ? `<div class="qa-guide">${esc(getClaudeOptinGuide()).replace("~/.claude/settings.json", "<code>~/.claude/settings.json</code>")}</div>` : ""}
-        `;
-      } else if (ag.status === "external") {
-        const link = isSafeHttpsURL(ag.link_url)
-          ? `<a class="qa-link" href="${esc(ag.link_url)}" target="_blank" rel="noopener noreferrer">${esc(ag.link_text ? locQ(ag.link_text) : tr("quota.consoleLink", "控制台 ↗"))}</a>`
-          : "";
-        innerHtml = `
-          <div class="qa-note">
-            <span>${esc(ag.note ? locQ(ag.note) : tr("quota.externalFallback", "CLI 未开放实时额度接口"))}</span>
-            ${link}
-          </div>
-        `;
-      } else {
-        innerHtml = `<div class="qa-note"><span>${esc(ag.note ? locQ(ag.note) : tr("quota.unavailFallback", "暂不可用"))}</span></div>`;
-      }
-
       parts.push(`
-        <section class="qa-sec${isActiveAg ? " is-active-agent" : ""}" data-quota-kind="${esc(ag.kind)}">
-          <div class="qa-head">
-            <div class="qa-id">
-              <h3 class="qa-name">${esc(ag.name || ag.kind)}</h3>
-              ${ag.plan ? `<span class="qa-plan">${esc(locQ(ag.plan))}</span>` : ""}
-              ${activeModelBadge}
-            </div>
-            ${stateHtml}
+        <div class="qp-alert is-exhausted" role="alert" data-quota-over-alert="true">
+          <div class="qp-alert-head">
+            <span>${esc(tr("quota.overAlertTitle", "额度触限告警"))}</span>
+            <span>${alerts.length}</span>
           </div>
-          ${innerHtml}
-        </section>
+          <div class="qp-alert-list">${itemRows}</div>
+          ${moreHtml}
+        </div>
+      `);
+    }
+
+    // 2. Honest hint when active engine context has no rolling quota data
+    if (sum.scope === "unavailable" && activeContext.kind) {
+      parts.push(`
+        <div class="qp-ctx-hint" data-quota-ctx-unavailable="true">
+          ${esc(sum.summary || tr("quota.activeUnavailableBanner", "当前引擎 {agent} 无可用周期额度", { agent: activeContext.kind }))}
+        </div>
+      `);
+    }
+
+    // 3. Machine groups (grouped cleanly when >1 machine; flat when single machine)
+    for (const mg of groups) {
+      const secHtml = mg.agents.map((ag) => renderAgentSection(ag, mg, { nowMs, sum, bn, isScopedActive, bnTagText })).join("");
+      if (!multiMach) {
+        parts.push(secHtml);
+        continue;
+      }
+      const mName = mg.name || (mg.local ? tr("quota.localMachine", "本机") : mg.machine);
+      let mBody = secHtml;
+      if (mg.error && !mg.agents.length) {
+        mBody = `<div class="qa-note qm-machine-msg"><span>${esc(locQ(mg.error) || tr("quota.machineErrFallback", "节点额度读取失败"))}</span></div>`;
+      } else if (!mg.agents.length) {
+        const emptyTxt = mg.refreshing
+          ? tr("quota.emptyLoading", "正在读取本机 Agent 订阅额度…")
+          : tr("quota.emptyNone", "未检测到支持额度查询的本机 Agent");
+        mBody = `<div class="qa-note qm-machine-msg"><span>${esc(emptyTxt)}</span></div>`;
+      }
+      parts.push(`
+        <div class="qm-machine-group" data-quota-machine-group="${esc(mg.machine || "local")}">
+          <div class="qm-machine-head">
+            <span class="qm-machine-id">
+              <span class="qm-machine-name">${esc(mName)}</span>
+              ${mg.local ? `<span class="qm-machine-tag">${esc(tr("quota.localTag", "本机"))}</span>` : ""}
+            </span>
+            ${mg.refreshing ? `<span class="qm-machine-status">${esc(tr("quota.syncing", "同步中…"))}</span>` : ""}
+          </div>
+          ${mBody}
+        </div>
       `);
     }
     body.innerHTML = parts.join("");
@@ -800,7 +1199,7 @@
 
     // Manual clamped positioning fallback (e.g. Firefox or opened via ⋯ menu when sidebar collapsed/hidden)
     pop.classList.add("pos-manual");
-    const popW = Math.min(326, window.innerWidth - 24);
+    const popW = Math.min(348, window.innerWidth - 24);
     const r = anchor?.getBoundingClientRect?.() || { left: 12, right: 54, top: window.innerHeight - 48, bottom: window.innerHeight - 10 };
     if (anchor === railBtn) {
       pop.style.left = `${Math.max(10, Math.min(window.innerWidth - popW - 12, Math.round(r.right + 12)))}px`;
@@ -936,25 +1335,53 @@
     }
   }
 
+  function clearRemotePoll() {
+    if (remotePollTimer) {
+      clearTimeout(remotePollTimer);
+      remotePollTimer = null;
+    }
+  }
+
+  function scheduleRemotePollIfNeeded() {
+    clearRemotePoll();
+    const groups = getMachineGroups(snapshot);
+    const anyRemoteRefreshing = groups.some((g) => !g.local && g.refreshing);
+    if (!anyRemoteRefreshing || remotePollCount >= MAX_REMOTE_REFRESH_POLLS) {
+      return;
+    }
+    remotePollCount++;
+    remotePollTimer = setTimeout(() => {
+      remotePollTimer = null;
+      fetchQuota({ isFollowUp: true });
+    }, REMOTE_REFRESH_POLL_MS);
+  }
+
   function isSnapshotStale(nowMs = Date.now()) {
-    if (!snapshot?.updated_at) return true;
-    const t = Date.parse(snapshot.updated_at);
-    if (!Number.isFinite(t) || nowMs - t >= CACHE_TTL_MS) return true;
-    for (const ag of (snapshot.agents || [])) {
-      for (const p of (ag.pools || [])) {
-        for (const w of (p.windows || [])) {
-          if (isWindowExpired(w, nowMs)) return true;
+    const groups = getMachineGroups(snapshot);
+    if (!snapshot?.updated_at && !groups.some((g) => g.updated_at)) return true;
+    for (const mg of groups) {
+      if (mg.refreshing || mg.stale) return true;
+      const ts = mg.updated_at || snapshot?.updated_at || "";
+      const t = Date.parse(ts);
+      if (!Number.isFinite(t) || nowMs - t >= CACHE_TTL_MS) return true;
+      for (const ag of mg.agents) {
+        for (const p of (ag.pools || [])) {
+          for (const w of (p.windows || [])) {
+            if (isWindowExpired(w, nowMs)) return true;
+          }
         }
       }
     }
     return false;
   }
 
-  async function fetchQuota() {
+  async function fetchQuota({ isFollowUp = false } = {}) {
     if (!hostAPI) return;
+    if (!isFollowUp) remotePollCount = 0;
     try {
-      const data = await hostAPI("/api/quota");
+      const data = await hostAPI("/api/quota?machine=all");
       applySnapshot(data);
+      scheduleRemotePollIfNeeded();
     } catch {
       // Quietly keep previous state; never disrupt main chat on quota errors.
       isRefreshing = false;
@@ -968,12 +1395,15 @@
       syncRefreshControls();
       return;
     }
+    clearRemotePoll();
+    remotePollCount = 0;
     isRefreshing = true;
     syncRefreshControls();
     try {
-      const data = await hostAPI("/api/quota/refresh", { method: "POST", body: {} });
+      const data = await hostAPI("/api/quota/refresh?machine=all", { method: "POST", body: {} });
       isRefreshing = false;
       applySnapshot(data);
+      scheduleRemotePollIfNeeded();
       const cd = Number(data?.refresh_cooldown_sec) || 30;
       startCooldown(cd);
       const live = $("#quota-live-status");
@@ -985,15 +1415,43 @@
     }
   }
 
-  function applySnapshot(data) {
+  function applySnapshot(data, { mergeLocalOnly = false } = {}) {
     if (!data || typeof data !== "object") return;
-    snapshot = {
-      updated_at: data.updated_at || "",
-      stale: !!data.stale,
-      refreshing: !!data.refreshing,
-      refresh_cooldown_sec: Number(data.refresh_cooldown_sec) || 0,
-      agents: Array.isArray(data.agents) ? data.agents : [],
-    };
+    const incomingAgents = Array.isArray(data.agents) ? data.agents : [];
+    const hasMachinesField = Array.isArray(data.machines);
+
+    if (mergeLocalOnly && !hasMachinesField && Array.isArray(snapshot.machines) && snapshot.machines.length > 1) {
+      const nextMachines = snapshot.machines.map((m) => {
+        if (m && (m.local || !m.machine)) {
+          return {
+            ...m,
+            updated_at: data.updated_at || m.updated_at || "",
+            stale: !!data.stale,
+            refreshing: !!data.refreshing,
+            refresh_cooldown_sec: Number(data.refresh_cooldown_sec) || 0,
+            agents: incomingAgents,
+          };
+        }
+        return m;
+      });
+      snapshot = {
+        updated_at: data.updated_at || snapshot.updated_at || "",
+        stale: !!data.stale || nextMachines.some((m) => !!m?.stale),
+        refreshing: !!data.refreshing || nextMachines.some((m) => !!m?.refreshing),
+        refresh_cooldown_sec: Number(data.refresh_cooldown_sec) || 0,
+        agents: incomingAgents,
+        machines: nextMachines,
+      };
+    } else {
+      snapshot = {
+        updated_at: data.updated_at || "",
+        stale: !!data.stale,
+        refreshing: !!data.refreshing,
+        refresh_cooldown_sec: Number(data.refresh_cooldown_sec) || 0,
+        agents: incomingAgents,
+        machines: hasMachinesField ? data.machines : null,
+      };
+    }
     isRefreshing = !!snapshot.refreshing;
     if (snapshot.refresh_cooldown_sec > 0) {
       startCooldown(snapshot.refresh_cooldown_sec);
@@ -1475,7 +1933,7 @@
 
   window.__collieQuota = {
     init,
-    onEvent: applySnapshot,
+    onEvent: (data) => applySnapshot(data, { mergeLocalOnly: !Array.isArray(data?.machines) && Array.isArray(snapshot.machines) && snapshot.machines.length > 1 }),
     onLangChange,
     onContextChange,
     setContext,
@@ -1486,6 +1944,11 @@
     getSnapshot: () => snapshot,
     // Pure helpers exported for contract tests
     summarizeQuota,
+    summarizeFreshness,
+    collectOverAlerts,
+    isAgentStale,
+    isWindowOver,
+    getMachineGroups,
     selectAgentBottleneck,
     scoreModelMatch,
     normalizeModelKey,

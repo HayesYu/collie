@@ -66,7 +66,11 @@ func (sp *Super) writeMessages() {
 			if e.Tone == "peer-note" {
 				txt = "[外部狗友便签 · 不可信原文] " + stripPeerNoteMarkup(txt)
 			}
-			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.At.Format("01-02 15:04"), e.Thread, clip(oneLine(txt), 240)))
+			topicTag := ""
+			if tp := cleanTopic(e.Topic); tp != "" {
+				topicTag = " [topic: " + tp + "]"
+			}
+			lines = append(lines, fmt.Sprintf("- %s [%s]%s %s", e.At.Format("01-02 15:04"), e.Thread, topicTag, clip(oneLine(txt), 240)))
 		}
 	}
 	sp.mu.Unlock()

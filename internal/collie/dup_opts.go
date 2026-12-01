@@ -198,6 +198,13 @@ func (sp *Super) supersedeDuplicatesOnWriteLocked(newE *Entry) []string {
 	if newIdx < 0 {
 		return nil
 	}
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	for _, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+		}
+	}
+	newTopic := effectiveEntryTopicInMap(newE, byID, sp.st.Workers)
 	var closed []string
 	closedSet := map[string]bool{}
 	sameThreadScanned := 0
@@ -211,6 +218,9 @@ func (sp *Super) supersedeDuplicatesOnWriteLocked(newE *Entry) []string {
 			continue
 		}
 		if !old.At.IsZero() && now.Sub(old.At) > dupOptScanAge {
+			continue
+		}
+		if effectiveEntryTopicInMap(old, byID, sp.st.Workers) != newTopic {
 			continue
 		}
 		if optionSetsDuplicate(old.Options, newE.Options) {
@@ -245,6 +255,13 @@ func (sp *Super) supersedeExactPeersOnPickLocked(target *Entry, now time.Time) [
 	if targetIdx < 0 {
 		return nil
 	}
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	for _, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+		}
+	}
+	targetTopic := effectiveEntryTopicInMap(target, byID, sp.st.Workers)
 	var closed []string
 	closedSet := map[string]bool{}
 	consider := func(old *Entry) {
@@ -255,6 +272,9 @@ func (sp *Super) supersedeExactPeersOnPickLocked(target *Entry, now time.Time) [
 			return
 		}
 		if !old.At.IsZero() && now.Sub(old.At) > dupOptScanAge {
+			return
+		}
+		if effectiveEntryTopicInMap(old, byID, sp.st.Workers) != targetTopic {
 			return
 		}
 		if sameOptionSet(old.Options, target.Options) {
@@ -297,6 +317,12 @@ func (sp *Super) reconcileDuplicateOptionsLocked(now time.Time) []string {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	for _, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+		}
+	}
 	var closed []string
 	closedSet := map[string]bool{}
 	// openByThread holds chronological open cards per thread; cards closed
@@ -313,8 +339,11 @@ func (sp *Super) reconcileDuplicateOptionsLocked(now time.Time) []string {
 		if !e.At.IsZero() && now.Sub(e.At) > pendingMaxAge {
 			continue
 		}
+		eTopic := effectiveEntryTopicInMap(e, byID, sp.st.Workers)
 		for _, old := range openByThread[thread] {
-			if sp.optionCardOpenLocked(old) && optionSetsDuplicate(old.Options, e.Options) {
+			if sp.optionCardOpenLocked(old) &&
+				effectiveEntryTopicInMap(old, byID, sp.st.Workers) == eTopic &&
+				optionSetsDuplicate(old.Options, e.Options) {
 				if sp.markSupersededLocked(old, e.ID, e.At) {
 					closed = append(closed, old.ID)
 					closedSet[old.ID] = true

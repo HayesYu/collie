@@ -150,8 +150,11 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 	if !strings.Contains(routerStr, "~10 KB") || strings.Contains(routerStr, "6 KB") {
 		t.Fatalf("ROUTER.md budget text unexpected:\n%s", routerStr)
 	}
-	if !strings.Contains(routerStr, "create a timer + a notes/ workflow directly,") || !strings.Contains(routerStr, "propose an actionable suggestion") {
-		t.Fatalf("ROUTER.md missing timer-in-notes or proactive --opt guidance:\n%s", routerStr)
+	if !strings.Contains(routerStr, "create a timer + a notes/ workflow directly,") ||
+		!strings.Contains(routerStr, "worthwhile one-tap next step") ||
+		!strings.Contains(routerStr, "do low-risk in-scope steps yourself") ||
+		strings.Contains(routerStr, "whenever you propose an actionable suggestion") {
+		t.Fatalf("ROUTER.md missing timer-in-notes or disciplined --opt guidance:\n%s", routerStr)
 	}
 	for _, want := range []string{
 		"Strictly respect the human's default agent/model/effort from settings",

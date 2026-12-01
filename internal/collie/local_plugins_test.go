@@ -653,3 +653,228 @@ func TestLocalPluginInstallUpdateUninstallAndLegacyCompat(t *testing.T) {
 		t.Fatalf("expected 409 Conflict on manifest change after preview, got %d %s", tamperRec.Code, tamperRec.Body.String())
 	}
 }
+
+func TestLocalPluginManagedLegacyFilesDuplicateWarning(t *testing.T) {
+	t.Parallel()
+	s, home, collieDir := newTestPluginServer(t)
+	h := s.Routes()
+
+	if err := os.MkdirAll(filepath.Join(collieDir, "providers"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(collieDir, "agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writePlugin := func(id, manifest string) string {
+		t.Helper()
+		dir := filepath.Join(collieDir, "plugins", id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// 1) Bridge plugin explicitly referencing ~/.collie/agents/managed-acp.json -> NO duplicate_warning.
+	_ = os.WriteFile(filepath.Join(collieDir, "agents", "managed-acp.json"), []byte(
+		`{"id":"managed-acp","label":"Managed ACP","protocol":"acp","command":"sh"}`,
+	), 0o600)
+	writePlugin("managed-acp", `{
+		"id": "managed-acp",
+		"name": "Managed ACP",
+		"description": "Bridge plugin managing legacy agent file directly.",
+		"kind": "bridge",
+		"version": "1.0.0",
+		"agent_file": "~/.collie/agents/managed-acp.json"
+	}`)
+
+	// 2) Provider plugin explicitly referencing ~/.collie/providers/managed-git.json -> NO duplicate_warning.
+	_ = os.WriteFile(filepath.Join(collieDir, "providers", "managed-git.json"), []byte(
+		`{"kind":"managed-git","name":"Managed Git","probe":{"cmd":["sh","-c","echo ok"]},"poll_cmd":["echo","[]"]}`,
+	), 0o600)
+	writePlugin("managed-git", `{
+		"id": "managed-git",
+		"name": "Managed Git",
+		"description": "Provider plugin managing legacy provider file directly.",
+		"kind": "provider",
+		"version": "1.0.0",
+		"provider_file": "~/.collie/providers/managed-git.json"
+	}`)
+
+	// 3) Bridge plugin referencing ${COLLIE_DIR}/agents/envref-acp.json -> NO duplicate_warning.
+	_ = os.WriteFile(filepath.Join(collieDir, "agents", "envref-acp.json"), []byte(
+		`{"id":"envref-acp","label":"EnvRef ACP","protocol":"acp","command":"sh"}`,
+	), 0o600)
+	writePlugin("envref-acp", `{
+		"id": "envref-acp",
+		"name": "EnvRef ACP",
+		"description": "Bridge plugin managing agent file via COLLIE_DIR placeholder.",
+		"kind": "bridge",
+		"version": "1.0.0",
+		"agent_file": "${COLLIE_DIR}/agents/envref-acp.json"
+	}`)
+
+	// 4) Bridge plugin with its own ${PLUGIN_DIR}/agent.json + legacy agents/split-acp.json -> MUST warn.
+	_ = os.WriteFile(filepath.Join(collieDir, "agents", "split-acp.json"), []byte(
+		`{"id":"split-acp","label":"Legacy Split ACP","protocol":"acp","command":"sh"}`,
+	), 0o600)
+	splitBridgeDir := writePlugin("split-acp", `{
+		"id": "split-acp",
+		"name": "Split ACP",
+		"description": "Bridge plugin with independent agent_file.",
+		"kind": "bridge",
+		"version": "1.0.0",
+		"agent_file": "${PLUGIN_DIR}/agent.json"
+	}`)
+	_ = os.WriteFile(filepath.Join(splitBridgeDir, "agent.json"), []byte(
+		`{"id":"split-acp","label":"Plugin Split ACP","protocol":"acp","command":"sh"}`,
+	), 0o600)
+
+	// 5) Provider plugin with its own ${PLUGIN_DIR}/provider.json + legacy providers/split-git.json -> MUST warn.
+	_ = os.WriteFile(filepath.Join(collieDir, "providers", "split-git.json"), []byte(
+		`{"kind":"split-git","name":"Legacy Split Git","probe":{"cmd":["sh","-c","echo ok"]},"poll_cmd":["echo","[]"]}`,
+	), 0o600)
+	splitProvDir := writePlugin("split-git", `{
+		"id": "split-git",
+		"name": "Split Git",
+		"description": "Provider plugin with independent provider_file.",
+		"kind": "provider",
+		"version": "1.0.0",
+		"provider_file": "${PLUGIN_DIR}/provider.json"
+	}`)
+	_ = os.WriteFile(filepath.Join(splitProvDir, "provider.json"), []byte(
+		`{"kind":"split-git","name":"Plugin Split Git","probe":{"cmd":["sh","-c","echo ok"]},"poll_cmd":["echo","[]"]}`,
+	), 0o600)
+
+	// 6) Provider plugin with inline provider (no provider_file) + legacy providers/inline-git.json -> MUST warn.
+	_ = os.WriteFile(filepath.Join(collieDir, "providers", "inline-git.json"), []byte(
+		`{"kind":"inline-git","name":"Legacy Inline Git","probe":{"cmd":["sh","-c","echo ok"]},"poll_cmd":["echo","[]"]}`,
+	), 0o600)
+	writePlugin("inline-git", `{
+		"id": "inline-git",
+		"name": "Inline Git",
+		"description": "Provider plugin with inline spec.",
+		"kind": "provider",
+		"version": "1.0.0",
+		"provider": {"kind":"inline-git","name":"Inline Git","probe":{"cmd":["sh","-c","echo ok"]},"poll_cmd":["echo","[]"]}
+	}`)
+
+	// 7) Bridge plugin omitting agent_file + legacy agents/unmanaged-acp.json -> MUST warn.
+	_ = os.WriteFile(filepath.Join(collieDir, "agents", "unmanaged-acp.json"), []byte(
+		`{"id":"unmanaged-acp","label":"Legacy Unmanaged","protocol":"acp","command":"sh"}`,
+	), 0o600)
+	writePlugin("unmanaged-acp", `{
+		"id": "unmanaged-acp",
+		"name": "Unmanaged ACP",
+		"description": "Bridge plugin without agent_file.",
+		"kind": "bridge",
+		"version": "1.0.0"
+	}`)
+
+	rec := doPluginReq(t, h, "GET", "/api/super/plugins?refresh=1", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/super/plugins -> %d: %s", rec.Code, rec.Body.String())
+	}
+	var listResp LocalPluginsListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]LocalPluginView{}
+	for _, p := range listResp.Plugins {
+		byID[p.ID] = p
+	}
+
+	for _, id := range []string{"managed-acp", "managed-git", "envref-acp"} {
+		p, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing plugin %q in /api/super/plugins", id)
+		}
+		if p.DuplicateWarning != "" {
+			t.Fatalf("plugin %q referencing managed legacy file should have empty duplicate_warning, got %q", id, p.DuplicateWarning)
+		}
+	}
+	for _, tc := range []struct {
+		id   string
+		want string
+	}{
+		{"split-acp", "~/.collie/agents/split-acp.json"},
+		{"split-git", "~/.collie/providers/split-git.json"},
+		{"inline-git", "~/.collie/providers/inline-git.json"},
+		{"unmanaged-acp", "~/.collie/agents/unmanaged-acp.json"},
+	} {
+		p, ok := byID[tc.id]
+		if !ok {
+			t.Fatalf("missing plugin %q in /api/super/plugins", tc.id)
+		}
+		if p.DuplicateWarning == "" || !strings.Contains(p.DuplicateWarning, tc.want) {
+			t.Fatalf("plugin %q expected duplicate_warning containing %q, got %q", tc.id, tc.want, p.DuplicateWarning)
+		}
+	}
+
+	// Verify DiscoverAgentPlugins & /api/agent-plugins work with "~/.collie/agents/..." without errors
+	// and expose accurate source_file paths.
+	cat := DiscoverAgentPlugins(collieDir)
+	if len(cat.Errors) != 0 {
+		t.Fatalf("DiscoverAgentPlugins returned unexpected errors: %+v", cat.Errors)
+	}
+	agentByID := map[string]*AgentPluginSpec{}
+	for _, sp := range cat.Plugins {
+		agentByID[sp.ID] = sp
+	}
+	if sp := agentByID["managed-acp"]; sp == nil || sp.SourceFile != "agents/managed-acp.json" {
+		t.Fatalf("managed-acp spec = %+v, want source_file=agents/managed-acp.json", sp)
+	}
+	if sp := agentByID["split-acp"]; sp == nil || sp.Label != "Plugin Split ACP" || sp.SourceFile != "plugins/split-acp/agent.json" {
+		t.Fatalf("split-acp spec = %+v, want Plugin Split ACP from plugins/split-acp/agent.json", sp)
+	}
+
+	// Verify DiscoverCLIProviders loads managed-git cleanly via ~/.collie/providers/... without duplicates.
+	provs := DiscoverCLIProviders(collieDir)
+	provCount := map[string]int{}
+	for _, p := range provs {
+		provCount[p.Name()]++
+	}
+	if provCount["managed-git"] != 1 || provCount["split-git"] != 1 || provCount["inline-git"] != 1 {
+		t.Fatalf("unexpected CLIProvider discovery counts: %+v", provCount)
+	}
+
+	// Verify symlinked home directory (e.g. /home/user -> /srv/home/user) still matches managed files.
+	symParent := t.TempDir()
+	homeLink := filepath.Join(symParent, "home-link")
+	if err := os.Symlink(home, homeLink); err != nil {
+		t.Fatal(err)
+	}
+	symMgr := newLocalPluginManager(collieDir, homeLink, nil, nil, nil)
+	symItems, symErrs := symMgr.discover()
+	if len(symErrs) != 0 {
+		t.Fatalf("symlinked home discover errors: %+v", symErrs)
+	}
+	for _, it := range symItems {
+		if (it.id == "managed-acp" || it.id == "managed-git") && it.duplicateWarning != "" {
+			t.Fatalf("symlinked home: plugin %q should have empty duplicateWarning, got %q", it.id, it.duplicateWarning)
+		}
+		if (it.id == "split-acp" || it.id == "split-git") && it.duplicateWarning == "" {
+			t.Fatalf("symlinked home: plugin %q should keep duplicateWarning", it.id)
+		}
+	}
+
+	// Verify disabling a bridge or provider plugin does not silently fall back to legacy files.
+	if err := writeLocalPluginMeta(filepath.Join(collieDir, "plugins", "managed-acp"), LocalPluginMeta{Disabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLocalPluginMeta(filepath.Join(collieDir, "plugins", "managed-git"), LocalPluginMeta{Disabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sp := range DiscoverAgentPlugins(collieDir).Plugins {
+		if sp.ID == "managed-acp" {
+			t.Fatalf("disabled bridge plugin managed-acp must not resurrect from legacy agents/")
+		}
+	}
+	for _, p := range DiscoverCLIProviders(collieDir) {
+		if p.Name() == "managed-git" {
+			t.Fatalf("disabled provider plugin managed-git must not resurrect from legacy providers/")
+		}
+	}
+}

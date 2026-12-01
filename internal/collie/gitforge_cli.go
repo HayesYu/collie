@@ -146,17 +146,26 @@ type CLIProvider struct {
 // so a bad user plugin never prevents Collie from starting.
 func DiscoverCLIProviders(collieDir string) []*CLIProvider {
 	seen := map[string]bool{feishuKind: true, githubKind: true}
+	seenSource := map[string]string{}
 	var out []*CLIProvider
-	for _, p := range discoverPluginCLIProviders(collieDir) {
+	plugProvs, disabledIDs := discoverPluginCLIProviders(collieDir)
+	for id := range disabledIDs {
+		seen[id] = true
+	}
+	for _, p := range plugProvs {
 		if seen[p.Name()] {
 			log.Printf("skip duplicate plugin provider kind %q", p.Name())
 			continue
 		}
 		seen[p.Name()] = true
+		seenSource[p.Name()] = p.sourcePath
 		out = append(out, p)
 	}
 	for _, p := range discoverLegacyCLIProviders(collieDir) {
 		if seen[p.Name()] {
+			if disabledIDs[p.Name()] || sameLocalPluginFile(seenSource[p.Name()], p.sourcePath) {
+				continue
+			}
 			log.Printf("skip duplicate legacy provider kind %q from %s (shadowed by plugins/)", p.Name(), p.sourcePath)
 			continue
 		}
@@ -295,10 +304,8 @@ func (p *CLIProvider) ExtraView(_ IntegrationConfig) map[string]any {
 	if cliLabel == "" && len(p.spec.Probe.Cmd) > 0 {
 		cliLabel = p.spec.Probe.Cmd[0]
 	}
-	displayPath := p.sourcePath
-	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(displayPath, home+string(os.PathSeparator)) {
-		displayPath = "~" + displayPath[len(home):]
-	}
+	home, _ := os.UserHomeDir()
+	displayPath := displayPathInHome(home, p.sourcePath)
 	out := map[string]any{
 		"supports_pat":     false,
 		"supports_gh":      false,
@@ -378,10 +385,8 @@ func (p *CLIProvider) runCmdWithInput(ctx context.Context, argv []string, stdin 
 // comment_cmd template after explicit human confirmation.
 func (p *CLIProvider) PostComment(ctx context.Context, _ ForgeConfig, target ForgeCommentTarget, body string) (ForgeCommentResult, error) {
 	if p.spec.CommentCmd == nil || len(p.spec.CommentCmd.Cmd) == 0 {
-		displayPath := p.sourcePath
-		if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(displayPath, home+string(os.PathSeparator)) {
-			displayPath = "~" + displayPath[len(home):]
-		}
+		home, _ := os.UserHomeDir()
+		displayPath := displayPathInHome(home, p.sourcePath)
 		return ForgeCommentResult{}, fmt.Errorf("插件 %s 未配置 comment_cmd，无法自动回评（请在 %s 中补充 comment_cmd）", p.spec.Name, displayPath)
 	}
 	repo := normalizeForgeRepo(target.Repo)

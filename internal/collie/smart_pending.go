@@ -35,19 +35,77 @@ const (
 	adjacentRecedeMaxAge = 5 * time.Minute
 )
 
+// effectiveEntryTopicInMap resolves an entry's canonical topic key by checking
+// its own Topic first, then its quoted worker's Topic, then walking its
+// Re.Entry parent chain (cycle-safe, max 64 hops). Returns "" when untagged.
+func effectiveEntryTopicInMap(e *Entry, byID map[string]*Entry, workers map[string]*Worker) string {
+	cur := e
+	for step := 0; step < 64 && cur != nil; step++ {
+		if k := normalizeTopicKey(cur.Topic); k != "" {
+			return k
+		}
+		if cur.Re != nil && cur.Re.Worker != "" && workers != nil {
+			if w := workers[cur.Re.Worker]; w != nil {
+				if k := normalizeTopicKey(w.Topic); k != "" {
+					return k
+				}
+			}
+		}
+		if cur.Re == nil || cur.Re.Entry == "" || byID == nil {
+			break
+		}
+		cur = byID[cur.Re.Entry]
+	}
+	return ""
+}
+
+// effectiveEntryTopicLocked resolves e's canonical topic key under sp.mu.
+func (sp *Super) effectiveEntryTopicLocked(e *Entry) string {
+	if e == nil {
+		return ""
+	}
+	if k := normalizeTopicKey(e.Topic); k != "" {
+		return k
+	}
+	if e.Re != nil && e.Re.Worker != "" && sp.st.Workers != nil {
+		if w := sp.st.Workers[e.Re.Worker]; w != nil {
+			if k := normalizeTopicKey(w.Topic); k != "" {
+				return k
+			}
+		}
+	}
+	if e.Re == nil || e.Re.Entry == "" {
+		return ""
+	}
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	for _, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+		}
+	}
+	return effectiveEntryTopicInMap(e, byID, sp.st.Workers)
+}
+
 // pendingForThreadLocked computes unanswered --opt and --check Collie messages
 // in thread (empty defaults to chat:main).
 //
 // An item leaves pending when:
 //  1. the human dismissed it (/api/super/dismiss or /api/super/dismiss-all),
 //  2. it has any DecisionPick (picked, custom, dismissed, superseded, receded),
-//  3. the human replied on its reply chain (re.entry reaches e.id or vice versa).
+//  3. the human replied directly to e (re.entry == e.id) or replied on its
+//     same-topic reply chain (never resolved by an indirect reply belonging to
+//     a different topic).
 func (sp *Super) pendingForThreadLocked(thread string, now time.Time) []PendingItem {
 	th := normalizeThreadID(thread)
 	es := sp.st.Entries
 	parentOf := make(map[string]string, len(es))
+	byID := make(map[string]*Entry, len(es))
 	for _, x := range es {
-		if x != nil && x.ID != "" && x.Re != nil && x.Re.Entry != "" {
+		if x == nil || x.ID == "" {
+			continue
+		}
+		byID[x.ID] = x
+		if x.Re != nil && x.Re.Entry != "" {
 			parentOf[x.ID] = x.Re.Entry
 		}
 	}
@@ -66,6 +124,7 @@ func (sp *Super) pendingForThreadLocked(thread string, now time.Time) []PendingI
 		if len(opts) == 0 && !e.Check {
 			continue
 		}
+		eTopic := effectiveEntryTopicInMap(e, byID, sp.st.Workers)
 		resolved := false
 		for j := i + 1; j < len(es); j++ {
 			next := es[j]
@@ -76,7 +135,15 @@ func (sp *Super) pendingForThreadLocked(thread string, now time.Time) []PendingI
 				continue
 			}
 			reID := next.Re.Entry
+			if reID == e.ID {
+				resolved = true
+				break
+			}
 			if inReplyChain(reID, e.ID, parentOf) || inReplyChain(e.ID, reID, parentOf) {
+				nextTopic := effectiveEntryTopicInMap(next, byID, sp.st.Workers)
+				if topicsConflict(eTopic, nextTopic) {
+					continue
+				}
 				resolved = true
 				break
 			}
@@ -135,13 +202,16 @@ func (sp *Super) resolveQuotedPendingLocked(target *Entry, thread, text string, 
 
 // recedeAdjacentOptionLocked implements Rule 2: when the human sends an
 // unquoted plain-text message in thread, inspect ONLY the immediately
-// preceding chat message (user or collie; system/worker events are skipped)
-// before beforeIdx. If that single entry is an open --opt card created within
+// preceding same-topic chat message (user or collie; system/worker events —
+// and, when userEntry has an explicit topic, entries from conflicting topics —
+// are skipped) before beforeIdx. If that single entry is an open --opt card
+// sharing the exact same effective topic (or both untagged) created within
 // adjacentRecedeMaxAge (5 minutes), mark it PickStateReceded so it leaves the
 // pending count/bar while staying softly dimmed and clickable in the stream.
-// Earlier pending cards and --check cards are never touched.
-// Returns the receded entry ID, or "" if nothing changed. Caller holds sp.mu.
-func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, now time.Time) string {
+// Cross-topic cards, earlier pending cards, and --check cards are never
+// touched. Returns the receded entry ID, or "" if nothing changed.
+// Caller holds sp.mu.
+func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, userEntry *Entry, now time.Time) string {
 	th := normalizeThreadID(thread)
 	if beforeIdx > len(sp.st.Entries) {
 		beforeIdx = len(sp.st.Entries)
@@ -152,7 +222,15 @@ func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, now ti
 	if now.IsZero() {
 		now = time.Now()
 	}
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	for _, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+		}
+	}
+	uTopic := effectiveEntryTopicInMap(userEntry, byID, sp.st.Workers)
 	var prev *Entry
+	var prevTopic string
 	for i := beforeIdx - 1; i >= 0; i-- {
 		e := sp.st.Entries[i]
 		if e == nil || normalizeThreadID(e.Thread) != th {
@@ -161,10 +239,23 @@ func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, now ti
 		if e.Role == "event" {
 			continue
 		}
+		eTopic := effectiveEntryTopicInMap(e, byID, sp.st.Workers)
+		if uTopic != "" && topicsConflict(eTopic, uTopic) {
+			continue
+		}
 		prev = e
+		prevTopic = eTopic
 		break
 	}
 	if prev == nil || prev.Role != "collie" || prev.ID == "" {
+		return ""
+	}
+	// Cross-topic safety: require the exact same effective topic (or both
+	// untagged). An unquoted user message arriving before topic classification
+	// (uTopic == "") must never prematurely recede a named-topic --opt card;
+	// if the router later binds the same topic onto the user message,
+	// recedeAdjacentOptionForEntryLocked handles the recede then.
+	if prevTopic != uTopic {
 		return ""
 	}
 	// Strictly --opt cards only: pure --check todos never auto-recede.
@@ -189,6 +280,21 @@ func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, now ti
 	sp.dropNotifyBufLocked(map[string]bool{prev.ID: true})
 	sp.changed()
 	return prev.ID
+}
+
+// recedeAdjacentOptionForEntryLocked re-evaluates Rule 2 for an unquoted user
+// entry after a topic is backbound onto it (e.g. via reply/spawn --topic).
+// Caller holds sp.mu.
+func (sp *Super) recedeAdjacentOptionForEntryLocked(eid string) string {
+	idx := sp.entryIndexLocked(eid)
+	if idx <= 0 {
+		return ""
+	}
+	u := sp.st.Entries[idx]
+	if u == nil || u.Role != "user" || u.Re != nil {
+		return ""
+	}
+	return sp.recedeAdjacentOptionLocked(u.Thread, idx, u, u.At)
 }
 
 // DismissAll implements Rule 3: idempotently marks all currently pending items

@@ -81,12 +81,63 @@ type Worker struct {
 	// card) that originated this worker, so outbound adapters (such as Feishu)
 	// can route worker reports back to the originating conversation topic.
 	OriginEntry string `json:"origin_entry,omitempty"`
+	// Topic is an optional short topic title declared by the router to group
+	// this worker with related messages in the UI.
+	Topic string `json:"topic,omitempty"`
 	// Session is its agent's conversation id, kept after it stops so a later
 	// `spawn --resume` can carry on where it left off.
 	Session string `json:"session,omitempty"`
 }
 
-const workerLabelMaxRunes = 64
+const (
+	workerLabelMaxRunes = 64
+	topicMaxRunes       = 64
+)
+
+// cleanTopic normalizes an optional short topic title: strips control
+// characters, collapses whitespace/newlines to a single line, and caps rune length.
+func cleanTopic(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	if len(s) <= topicMaxRunes || utf8.RuneCountInString(s) <= topicMaxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == topicMaxRunes {
+			return strings.TrimSpace(s[:i])
+		}
+		n++
+	}
+	return s
+}
+
+// normalizeTopicKey returns the canonical case-insensitive topic key used for
+// cross-topic boundaries and thread grouping, or "" when untagged.
+func normalizeTopicKey(s string) string {
+	return strings.ToLower(cleanTopic(s))
+}
+
+// topicsConflict reports whether two topic labels are both non-empty and refer
+// to different topics (case-insensitive after cleanTopic normalization).
+func topicsConflict(a, b string) bool {
+	ka, kb := normalizeTopicKey(a), normalizeTopicKey(b)
+	return ka != "" && kb != "" && ka != kb
+}
 
 // cleanWorkerLabel normalizes an optional short human-facing worker label:
 // collapses whitespace/newlines and bounds extreme inputs without trimming
@@ -163,6 +214,9 @@ type Entry struct {
 	// Explicit flag set via `collie reply --no-copy-open` (e.g. intermediate progress
 	// receipts to external chats) to hide the Copy & open button on this reply.
 	NoCopyOpen bool `json:"no_copy_open,omitempty"`
+	// Optional short topic title declared via `collie reply/spawn --topic` (or
+	// auto-backbound to the originating message) for UI thread grouping & naming.
+	Topic string `json:"topic,omitempty"`
 	// suppressFeishuMention silences <at> push on Feishu cards for low-urgency
 	// replies (e.g. peer FYI change notices) while preserving interactive buttons.
 	suppressFeishuMention bool

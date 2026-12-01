@@ -93,19 +93,28 @@ const demoCssSrc = fs.readFileSync(path.join(root, "docs/demo/app.css"), "utf8")
 assert.ok(cssSrc.includes(".rv-mermaid") && cssSrc.includes(".rv-svg") && cssSrc.includes(".rv-html-card"), "CSS must style Mermaid, SVG, and inline HTML cards");
 assert.ok(cssSrc.includes(".rv-float-acts") && cssSrc.includes(".rv-html-foot") && !cssSrc.includes(".rv-bar {") && !cssSrc.includes(".rv-html-head {"), "CSS must use frameless micro-actions instead of persistent top bars");
 assert.ok(cssSrc.includes(".md-table-card > .md-float-acts {\n  position: static;") && cssSrc.includes("align-self: flex-end;\n  margin: 0 0 4px;") && cssSrc.includes(".rv-float-acts {\n  position: static;\n  z-index: 4;\n  display: inline-flex; align-items: center; gap: 4px;\n  align-self: flex-end;\n  margin: 0 0 4px;") && cssSrc.includes("background: transparent;\n  -webkit-backdrop-filter: none;"), "tables, html-card, and Mermaid/SVG must park transparent micro-actions outside the top-right edge on both desktop and touch without blocking headers/iframes/diagrams");
-assert.ok(demoCssSrc.includes(".md-table-card > .md-float-acts {\n  position: static;") && demoCssSrc.includes(".rv-float-acts {\n  position: static;"), "docs/demo/app.css must stay synced with unified outside top-right micro-actions");
+assert.ok(demoCssSrc.includes(".md-table-card > .md-float-acts {\n  position: static;") && demoCssSrc.includes(".rv-float-acts {\n  position: static;") && demoCssSrc.includes(".md-code-bar {") && demoCssSrc.includes("--collie-bg: var(--bg);"), "docs/demo/app.css must stay synced with outside top-right micro-actions, .md-code-bar, and --collie-* root aliases");
 assert.ok(cssSrc.includes(".rv-mermaid.is-fallback") && cssSrc.includes(".rv-svg.is-fallback"), "CSS must style silent fallback for invalid Mermaid/SVG blocks");
 assert.ok(cssSrc.includes(".lb-svg") && cssSrc.includes(".rv-svg-stage.is-light-canvas"), "CSS must style lightbox SVG stage and dark-mode light canvas fallback");
 assert.ok(cssSrc.includes("--rv-html-max, 460px") && cssSrc.includes("--rv-html-max: 380px"), "CSS must clamp desktop/mobile HTML card heights");
 assert.ok(cssSrc.includes(".say { display: grid; grid-template-columns: var(--say-av, 26px) minmax(0, 1fr); gap: var(--say-gap, 12px); align-items: start; }") && cssSrc.includes("#v-collie {\n    --say-av: 22px;\n    --say-gap: 8px;\n  }"), "mobile main chat must keep Collie avatar inline beside first line on a compact 22px + 8px rail without stacking avatar above prose");
 assert.ok(cssSrc.includes(".rv-mermaid-stage svg,\n.rv-svg-stage svg {\n  display: block;\n  width: clamp(var(--rv-min-w, 0px), 100%, var(--rv-vb-w, 100%));\n  max-width: none;"), "Mermaid/SVG stages must enforce readable clamp() vector sizing without crushing wide diagrams");
+assert.ok(cssSrc.includes(".rv-svg-stage { contain: layout style; }") && cssSrc.includes(".rv-card.is-scrollable .rv-svg-stage { text-align: left; }") && !/^\.rv-svg-stage\s*\{[^}]*text-align:\s*left/m.test(cssSrc) && !cssSrc.includes(".rv-svg-stage svg,\n.rv-card.is-scrollable .rv-mermaid-stage svg"), "non-scrollable .rv-svg-stage must stay centered via margin:0 auto and only left-align when .is-scrollable");
+assert.ok(cssSrc.includes(".rv-svg-stage svg {\n  width: clamp(var(--rv-min-w, 0px), 100%, var(--rv-max-w, 100%));\n  max-height: min(68dvh, 560px);\n}") && demoCssSrc.includes(".rv-svg-stage svg {\n  width: clamp(var(--rv-min-w, 0px), 100%, var(--rv-max-w, 100%));\n  max-height: min(68dvh, 560px);\n}"), "inline SVG stages must scale fluidly beyond viewBox width with portrait height cap and stay synced in docs/demo/app.css");
 assert.ok(cssSrc.includes(".md-table-card, .md-math-block,\n    .rv-card,"), "entry blur animation must skip .md-table-card and .rv-card to keep crisp edges");
-assert.ok(cssSrc.includes(".md-code.has-tag pre"), "code/diff blocks with corner tag must reserve top clearance via static .has-tag class without :has() invalidation");
+// Root --collie-* semantic CSS variable aliases (15 tokens shared by inline SVG and html-card)
+for (const v of ["--collie-bg:", "--collie-surface:", "--collie-surface-2:", "--collie-ink:", "--collie-fg:", "--collie-fg-2:", "--collie-muted:", "--collie-line:", "--collie-line-2:", "--collie-accent:", "--collie-ok:", "--collie-attn:", "--collie-danger:", "--collie-font:", "--collie-mono:"]) {
+  assert.ok(cssSrc.includes(v), "web/app.css :root must expose " + v);
+}
+assert.ok(cssSrc.includes("--code-bg: #f6f6f5;") && cssSrc.includes("--code-bg: #161619;") && cssSrc.includes("--code-ring: rgba(17, 17, 17, .05);") && cssSrc.includes("--code-ring: rgba(255, 255, 255, .06);"), "code surface uses warm light #f6f6f5 / deep graphite #161619 with subtle inset ring");
+assert.ok(cssSrc.includes(".md-code-bar {") && cssSrc.includes(".md-code-surface {") && !cssSrc.includes(".md-code.has-tag pre") && !cssSrc.includes(".md-code::before"), "code blocks use outside top-right .md-code-bar and .md-code-surface with no legacy padding-top:25px hack or dead scroll shadows");
+assert.ok(cssSrc.includes(".diff-line.is-hunk { background: var(--hl-hunk-bg); color: var(--fg-3);") && cssSrc.includes(".diff-line.is-meta { color: var(--fg-2); }") && cssSrc.includes("border-left: 2px solid transparent;"), "diff uses neutral cool grays for @@/meta headers and 2px semantic rail");
+assert.ok(cssSrc.includes(".rv-svg-stage svg :is(circle, ellipse, rect, polygon, path, g)") && cssSrc.includes("transform-box: fill-box;") && cssSrc.includes(".rv-svg.is-anim-paused .rv-svg-stage svg *") && cssSrc.includes(".rv-svg.is-offscreen .rv-svg-stage svg *") && cssSrc.includes("animation-play-state: paused !important;"), "animated SVG enforces Safari transform-box: fill-box plus pause and offscreen suspension");
 assert.ok(cssSrc.includes(".md-table-vp.can-scroll-l thead th:first-child"), "table sticky divider shadow must appear only when horizontally scrolled");
 assert.ok(cssSrc.includes('.md-table-card:is([data-cols="1"], [data-cols="2"], [data-cols="3"]) table {\n    width: 100%; min-width: 0; table-layout: fixed;'), "mobile <=3-col tables must use 100% fixed auto-wrap layout without horizontal scroll");
 assert.ok(cssSrc.includes("white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;") && cssSrc.includes(".md-code.is-diff .diff-line.has-sig"), "code and diff blocks must soft-wrap with hanging +/- indent via static .has-sig class");
 {
-  const codeBlockCssIdx = cssSrc.indexOf(".md-code pre,\n.msg .md-code pre {");
+  const codeBlockCssIdx = cssSrc.indexOf(".md-code pre,\n.msg .md-code pre");
   const mobileCodeMediaIdx = cssSrc.indexOf("@media (max-width: 760px) {", codeBlockCssIdx);
   assert.ok(codeBlockCssIdx > 0 && mobileCodeMediaIdx > codeBlockCssIdx, "default .md-code pre rules must precede mobile @media");
   const defaultCodeCss = cssSrc.slice(codeBlockCssIdx, mobileCodeMediaIdx);
@@ -114,7 +123,7 @@ assert.ok(cssSrc.includes("white-space: pre-wrap; overflow-wrap: anywhere; word-
   assert.ok(cssSrc.includes(":is(.msg, .td-text, .mem-body, .fv-md, .rv-md) .katex {\n  font-size: 1.18em; line-height: 1.25;") && cssSrc.includes(":is(.msg.assistant, .td-text, .mem-body, .fv-md, .rv-md) .katex { color: var(--fg); }") && cssSrc.includes(".msg.user .katex { color: inherit; }") && cssSrc.includes(".md-math-block .katex { font-size: 1.24em; }") && cssSrc.includes(".katex .mfrac .frac-line { border-bottom-width: max(0.055em, 1px); }"), "KaTeX must use crisp 1.18em/1.24em optical scale, primary ink contrast, and solid fraction rules across all containers");
 }
 assert.ok(cssSrc.includes(".md-table-card {\n  position: relative;\n  margin: 12px 0 16px;\n  border: 0;\n  border-radius: 0;\n  background: transparent;"), "Markdown tables must be frameless and blended natively into the canvas");
-assert.ok(cssSrc.includes(".md-code {\n  position: relative;\n  margin: 12px 0 16px;\n  border: 0;\n  border-radius: 10px;\n  background: var(--code-bg);"), "code/diff blocks must use borderless soft-surface blending");
+assert.ok(cssSrc.includes(".md-code {\n  position: relative;\n  margin: 12px 0 16px;\n  display: flex;\n  flex-direction: column;\n  border: 0;\n  border-radius: 0;\n  background: transparent;"), "code/diff outer wrapper must stay frameless and transparent while .md-code-surface carries surface styling");
 assert.ok(cssSrc.includes(".rv-card {\n  position: relative;\n  margin: 12px 0 16px;\n  border: 0;\n  border-radius: 0;\n  background: transparent;\n  box-shadow: none;"), "Mermaid/SVG containers must remain completely borderless and transparent");
 assert.ok(cssSrc.includes(".md-callout {\n  --co-bar: var(--co-note);\n  --co-fg: var(--co-note);\n  margin: 10px 0 14px;\n  padding: 7px 12px 8px 13px;\n  border: 0;\n  border-left: 2px solid var(--co-bar);") && cssSrc.includes(".md-callout.is-important { --co-bar: var(--co-important); --co-fg: var(--co-important); }"), "Callouts must use frameless 2px left bar and include 5th IMPORTANT semantic tier");
 assert.ok(cssSrc.includes("details.md-fold {\n  margin: 8px 0 12px;\n  border: 0;\n  border-radius: 0;\n  background: transparent;") && cssSrc.includes("details.md-fold[open] > summary::before { transform: rotate(90deg); }") && cssSrc.includes("border-left: 1px solid var(--line);") && !cssSrc.includes("details.md-fold::details-content"), "Native <details> disclosure must be frameless with pure GPU transform: rotate() chevron and hairline left guide (no reflow block-size animation)");
@@ -257,6 +266,7 @@ function makeEl(tag = "div") {
     after() {},
     cloneNode(deep = false) {
       const cp = makeEl(this.localName || this.tagName);
+      cp.namespaceURI = this.namespaceURI;
       for (const [k, v] of attrs.entries()) cp.setAttribute(k, v);
       cp._text = this._text;
       cp._html = this._html;
@@ -319,16 +329,20 @@ function makeEl(tag = "div") {
     options: [],
     selectedOptions: [],
     contentWindow: null,
+    _animPaused: false,
+    pauseAnimations() { this._animPaused = true; },
+    unpauseAnimations() { this._animPaused = false; },
   };
   return el;
 }
 
-// Lightweight XML parser for DOMParser("image/svg+xml") unit testing
+// Lightweight namespace-aware XML parser for DOMParser("image/svg+xml") unit testing
 class MiniXmlDOMParser {
   parseFromString(raw) {
     const src = String(raw || "").trim();
     const doc = makeEl("#document");
     const stack = [doc];
+    const nsStack = [{ "": null }];
     const tokRe = /<!--[\s\S]*?-->|<\/([A-Za-z_][\w:.-]*)\s*>|<([A-Za-z_][\w:.-]*)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g;
     let m, pos = 0;
     while ((m = tokRe.exec(src))) {
@@ -344,26 +358,43 @@ class MiniXmlDOMParser {
         continue;
       }
       if (m[1]) {
-        const closing = m[1].toLowerCase();
+        const closingRaw = m[1];
+        const closingLocal = (closingRaw.includes(":") ? closingRaw.split(":")[1] : closingRaw).toLowerCase();
         const top = stack[stack.length - 1];
-        if (!top || stack.length <= 1 || top.localName !== closing) {
+        if (!top || stack.length <= 1 || top.localName !== closingLocal) {
           const err = makeEl("parsererror");
           doc.replaceChildren(err);
           return { documentElement: err, getElementsByTagName: (n) => doc.getElementsByTagName(n), getElementsByTagNameNS: (_ns, n) => doc.getElementsByTagName(n) };
         }
         stack.pop();
+        nsStack.pop();
         continue;
       }
       if (m[2]) {
         const tagName = m[2];
         const attrPart = m[3] || "";
         const selfClose = m[4] === "/";
-        const el = makeEl(tagName);
+        const nsScope = Object.assign({}, nsStack[nsStack.length - 1]);
+        const parsedAttrs = [];
         for (const am of attrPart.matchAll(/([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-          el.setAttribute(am[1], am[2] ?? am[3] ?? "");
+          const k = am[1], v = am[2] ?? am[3] ?? "";
+          parsedAttrs.push([k, v]);
+          if (k === "xmlns") nsScope[""] = v;
+          else if (k.startsWith("xmlns:")) nsScope[k.slice(6)] = v;
         }
+        const colonIdx = tagName.indexOf(":");
+        const prefix = colonIdx > 0 ? tagName.slice(0, colonIdx) : "";
+        const local = colonIdx > 0 ? tagName.slice(colonIdx + 1) : tagName;
+        const el = makeEl(local);
+        el.tagName = tagName;
+        el.localName = local.toLowerCase();
+        el.namespaceURI = nsScope[prefix] ?? null;
+        for (const [k, v] of parsedAttrs) el.setAttribute(k, v);
         stack[stack.length - 1].appendChild(el);
-        if (!selfClose) stack.push(el);
+        if (!selfClose) {
+          stack.push(el);
+          nsStack.push(nsScope);
+        }
         continue;
       }
       if (m[5]) {
@@ -409,7 +440,7 @@ function matchesAtom(el, atom) {
   let s = atom;
   const tagM = s.match(/^([a-z][a-z0-9-]*)/i);
   if (tagM) {
-    if (el.tagName !== tagM[1].toUpperCase()) return false;
+    if (el.tagName.toUpperCase() !== tagM[1].toUpperCase() && el.localName !== tagM[1].toLowerCase()) return false;
     s = s.slice(tagM[1].length);
   }
   for (const m of s.matchAll(/#([a-zA-Z0-9_-]+)/g)) {
@@ -543,7 +574,7 @@ const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__rv = { mdRender, stripFencedBlocks, parseHtmlCardInfo, renderEntryArtifacts, HTML_SANDBOX_ATTR, mermaidConfig, renderMermaidCard, rewriteMermaidLrToTd, extractSvgViewBoxWidth, onRichVisualViewportChange, sanitizeSvgElement, applyResponsiveSvgSizing, computeResponsiveSvgMetrics, renderSvgCard, svgSanitizedCache, mountHtmlCard, handleRichCardMessage, setRichCardMode, buildSandboxedCardSrcdoc, htmlCardFrames, mermaidSvgCache, onRichVisualThemeChange, renderSuper, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, syncActiveFileMarks, isWrappedCodeBlock, syncCodeBlocksBatch, hydrateCodeBlocks };\n})();"
+  "  globalThis.__rv = { mdRender, stripFencedBlocks, parseHtmlCardInfo, renderEntryArtifacts, HTML_SANDBOX_ATTR, mermaidConfig, renderMermaidCard, rewriteMermaidLrToTd, extractSvgViewBoxWidth, onRichVisualViewportChange, sanitizeSvgElement, serializeSvgForExport, syncSvgAnimState, applyResponsiveSvgSizing, computeResponsiveSvgMetrics, renderSvgCard, svgSanitizedCache, mountHtmlCard, handleRichCardMessage, setRichCardMode, buildSandboxedCardSrcdoc, htmlCardFrames, mermaidSvgCache, onRichVisualThemeChange, renderSuper, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, syncActiveFileMarks, isWrappedCodeBlock, syncCodeBlocksBatch, hydrateCodeBlocks };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 bootFinished = true;
@@ -626,11 +657,17 @@ async function testMermaidLifecycle() {
   assert.equal(lightCfg.flowchart.htmlLabels, false, "Flowchart htmlLabels must stay false");
   assert.equal(lightCfg.flowchart.useMaxWidth, false, "Flowchart must not force useMaxWidth shrink");
   assert.equal(lightCfg.themeVariables.background, "#ffffff");
+  assert.equal(lightCfg.themeVariables.clusterBkg, "#f7f7f6");
+  assert.equal(lightCfg.themeVariables.primaryColor, "#ffffff");
+  assert.equal(lightCfg.themeVariables.primaryBorderColor, "#cecec8");
   assert.equal(darkCfg.themeVariables.background, "#111113");
+  assert.equal(darkCfg.themeVariables.clusterBkg, "#151518");
+  assert.equal(darkCfg.themeVariables.primaryColor, "#1c1c21");
+  assert.equal(darkCfg.themeVariables.primaryBorderColor, "#363640");
   assert.equal(lightCfg.themeVariables.fontSize, "14px", "Light Mermaid must use crisp 14px base font size");
   assert.equal(darkCfg.themeVariables.fontSize, "14px", "Dark Mermaid must use crisp 14px base font size");
-  assert.ok(lightCfg.themeCSS.includes("stroke-width: 1px") && lightCfg.themeCSS.includes("rx: 8px"), "Mermaid themeCSS enforces 1px hairline strokes and 8px rounded corners");
-  assert.ok(lightCfg.themeCSS.includes("font-weight: 500 !important; font-size: 14px !important;") && !lightCfg.themeCSS.includes("font-weight: 450"), "Mermaid nodes must use standard 500 weight and 14px font size (avoiding synthetic 450 weight)");
+  assert.ok(lightCfg.themeCSS.includes("stroke-width: 1px") && lightCfg.themeCSS.includes("rx: 8px") && lightCfg.themeCSS.includes("stroke-dasharray: 4 3") && lightCfg.themeCSS.includes(".arrowheadPath, .marker"), "Mermaid themeCSS defines hairline strokes, 8px corners, dashed subgraphs, and tuned arrowheads");
+  assert.ok(lightCfg.themeCSS.includes("font-weight: 500; font-size: 14px;") && !lightCfg.themeCSS.includes("font-weight: 450") && !lightCfg.themeCSS.includes("!important") && !darkCfg.themeCSS.includes("!important"), "Mermaid themeCSS uses low-specificity :where() without !important so author classDef status nodes are preserved");
 
   // Responsive vector sizing floor: never crush wide Mermaid or text-bearing SVG into tiny blurry ants
   {
@@ -925,45 +962,100 @@ async function testHtmlCards() {
   drawerFrame.remove();
 }
 
-// 4. Safe SVG direct rendering (svg fence) + strict XSS sanitization + silent fallback + hash cache reuse
+// 4. Safe SVG direct rendering (svg fence) + strict whitelist XSS sanitization + CSS anti-bypass + ID isolation + pure-CSS motion + export vars
 async function testSvgSafeDirectRender() {
   const bt3 = "\x60\x60\x60";
   const safeSvgMd = R.mdRender(bt3 + 'svg\n<svg width="120" height="40"><rect width="120" height="40" fill="currentColor"/></svg>\n' + bt3);
-  assert.ok(safeSvgMd.includes('data-rv-kind="svg"') && safeSvgMd.includes('data-rv-toggle="source"') && safeSvgMd.includes('data-rv-expand="svg"'), "svg fence emits rv-svg card with source toggle & lightbox button");
+  assert.ok(safeSvgMd.includes('data-rv-kind="svg"') && safeSvgMd.includes('data-rv-toggle="source"') && safeSvgMd.includes('data-rv-expand="svg"') && safeSvgMd.includes('data-rv-anim-toggle'), "svg fence emits rv-svg card with hidden motion toggle, source toggle & lightbox button");
+  assert.ok(!/data-rv-anim-toggle[^>]*aria-pressed/i.test(safeSvgMd), "motion toggle button must NOT set aria-pressed alongside dynamic Pause/Play label (WCAG 2.2.2)");
 
-  // XSS attack vector sanitization audit
+  // XSS & anti-bypass vector sanitization audit
   const xssSvg = [
     '<svg width="160" height="60" onload="alert(1)" onclick="steal()">',
-    '  <defs><linearGradient id="g1"><stop offset="0%" stop-color="#111"/></linearGradient></defs>',
-    '  <style>@import url(https://evil.example/x.css); .a { fill: url(#g1); background: url(https://evil.example/t.png); }</style>',
+    '  <defs><linearGradient id="g1"><stop offset="0%" stop-color="#111"/></linearGradient><filter id="f1"><feImage href="https://evil.example/f.png"/><feGaussianBlur stdDeviation="2"/></filter></defs>',
+    '  <style>@import url(https://evil.example/x.css); \\40import url(https://evil.example/esc.css); @font-face { font-family: evil; src: url(https://evil.example/f.woff); } body { display: none !important; } html { fill: red; } :root { --bg: red; } [data-theme="dark"] .a { fill: red; } .a { fill: url(#g1); stroke: u/**/rl(https://evil.example/c.png); clip-path: \\75rl(https://evil.example/h.png); mask: u\\2f\\2a c\\2a\\2frl(data:text/html,1); position: fixed; z-index: 9999; background: url(https://evil.example/t.png); animation: spin 1s linear infinite; }</style>',
     '  <script>alert("xss")</script>',
     '  <foreignObject width="100" height="50"><body xmlns="http://www.w3.org/1999/xhtml"><img src="x" onerror="alert(2)"/></body></foreignObject>',
+    '  <g xmlns="http://www.w3.org/1999/xhtml"><a href="javascript:alert(9)">xhtml-g</a></g>',
+    '  <x:rect xmlns:x="http://www.w3.org/1999/xhtml" width="10" height="10"/>',
     '  <iframe src="https://evil.example"></iframe>',
     '  <object data="javascript:alert(3)"></object>',
     '  <embed src="data:text/html,evil"/>',
     '  <a href="java&#x09;script:alert(4)" xlink:href="javascript:alert(5)"><rect width="40" height="20" onmouseover="alert(6)" fill="url(#g1)"/></a>',
+    '  <a href="https://example.com/docs"><rect width="20" height="10"/></a>',
     '  <image href="data:image/svg+xml;base64,PHN2Zz4=" xlink:href="https://evil.example/track.png" width="10" height="10"/>',
     '  <use href="#g1" xlink:href="https://evil.example/sprite.svg#a"/>',
     '  <set attributeName="href" to="javascript:alert(7)"/>',
-    '  <circle cx="80" cy="30" r="18" stroke="currentColor" fill="none" onerror="alert(8)"/>',
+    '  <animate attributeName="href" to="javascript:alert(10)" dur="1s"/>',
+    '  <animate attributeName="opacity" begin="accessKey(a)" from="1" to="0" dur="1s"/>',
+    '  <circle cx="80" cy="30" r="18" stroke="currentColor" fill="none" onerror="alert(8)" style="position:fixed;fill:u/**/rl(https://evil.example/s)"/>',
     '</svg>',
   ].join("\n");
 
   const sanitized = R.sanitizeSvgElement(xssSvg);
   assert.ok(sanitized && sanitized.node, "valid svg root with dangerous children sanitizes cleanly");
+  const scope = sanitized.scopeId;
+  assert.ok(/^s_[0-9a-f]{8}$/.test(scope), "sanitized SVG receives s_<hash8> scope id: " + scope);
   const out = sanitized.node.outerHTML;
   assert.ok(!/<script\b/i.test(out), "must strip <script>: " + out);
   assert.ok(!/<foreignObject\b/i.test(out), "must strip <foreignObject>: " + out);
   assert.ok(!/<iframe\b/i.test(out), "must strip <iframe>: " + out);
   assert.ok(!/<object\b/i.test(out), "must strip <object>: " + out);
   assert.ok(!/<embed\b/i.test(out), "must strip <embed>: " + out);
-  assert.ok(!/<set\b/i.test(out), "must strip malicious SMIL <set>: " + out);
+  assert.ok(!/<image\b/i.test(out), "must strip <image>: " + out);
+  assert.ok(!/<feImage\b/i.test(out), "must strip <feImage>: " + out);
+  assert.ok(!/<set\b/i.test(out), "must strip SMIL <set>: " + out);
+  assert.ok(!/<animate\b/i.test(out), "must strip unsafe SMIL <animate> (href / accessKey): " + out);
+  assert.ok(!out.includes("xhtml-g") && !out.includes("x:rect"), "must strip non-SVG namespace nodes: " + out);
   assert.ok(!/\bon[a-z]+\s*=/i.test(out), "must strip ALL on* event attributes: " + out);
-  assert.ok(!/javascript:|data:|@import|evil\.example/i.test(out), "must strip javascript:/data:/@import/external URLs: " + out);
-  assert.ok(out.includes('xmlns="http://www.w3.org/2000/svg"'), "must inject SVG XML namespace before DOMParser parsing: " + out);
-  assert.ok(out.includes('href="#g1"') && out.includes("url(#g1)"), "must preserve safe internal #fragment refs: " + out);
-  assert.ok(out.includes('viewBox="0 0 160 60"') && out.includes("<circle"), "must synthesize viewBox and keep safe SVG shapes: " + out);
+  assert.ok(!/javascript:|data:|@import|@font-face|evil\.example|position:|z-index:|body\s*\{|html\s*\{|:root|\[data-theme|animation:\s*spin/i.test(out), "must strip external URLs, comment/hex bypasses, host selectors, layout props & host keyframes: " + out);
+  assert.ok(out.includes('xmlns="http://www.w3.org/2000/svg"') && out.includes('data-svg-scope="' + scope + '"'), "must stamp SVG XML namespace and data-svg-scope: " + out);
+  const scopedG1 = scope + "_g1";
+  assert.ok(out.includes('id="' + scopedG1 + '"') && out.includes('href="#' + scopedG1 + '"') && out.includes("url(#" + scopedG1 + ")"), "must scope internal id and all #fragment refs consistently: " + out);
+  assert.ok(out.includes('[data-svg-scope="' + scope + '"] .a{fill:url(#' + scopedG1 + ')}'), "must prefix allowed CSS selector with [data-svg-scope] and keep only safe scoped declarations: " + out);
+  assert.ok(out.includes('href="https://example.com/docs"') && out.includes('target="_blank"') && out.includes('rel="noopener noreferrer"'), "safe https <a> link kept with target=_blank rel=noopener noreferrer: " + out);
+  assert.ok(out.includes('viewBox="0 0 160 60"') && out.includes("<circle") && out.includes("<fegaussianblur"), "must synthesize viewBox and keep safe SVG shapes/filters: " + out);
   assert.equal(sanitized.lightCanvas, false, "SVG using currentColor adapts directly without forced light paper box");
+  assert.equal(sanitized.animated, false, "static SVG with blocked host-keyframe animation is NOT marked animated");
+
+  // Dual-SVG same-ID & same-@keyframes collision isolation + pure-CSS motion + reflow-keyframe stripping
+  const animSvgA = [
+    '<svg viewBox="0 0 240 80">',
+    '  <defs><marker id="arr" viewBox="0 0 10 10"><path d="M0 0 L10 5 L0 10 z" fill="var(--collie-ok)"/></marker></defs>',
+    '  <style>',
+    '    @keyframes flow { from { stroke-dashoffset: 24; width: 100px; font-size: 20px; } to { stroke-dashoffset: 0; height: 50px; } }',
+    '    @media (prefers-reduced-motion: no-preference) { .line { animation: flow 2.2s linear infinite; } }',
+    '  </style>',
+    '  <path class="line" d="M10 40 L220 40" stroke="var(--collie-ok)" stroke-dasharray="4 8" marker-end="url(#arr)"/>',
+    '</svg>',
+  ].join("\n");
+  const animSvgB = animSvgA.replace("L220 40", "L230 40");
+  const resA = R.sanitizeSvgElement(animSvgA);
+  const resB = R.sanitizeSvgElement(animSvgB);
+  assert.ok(resA && resB && resA.scopeId !== resB.scopeId, "distinct SVGs get distinct scope IDs");
+  assert.equal(resA.animated, true, "pure-CSS @keyframes SVG is marked animated");
+  assert.equal(resA.lightCanvas, false, "--collie-* SVG skips forced light canvas");
+  const outA = resA.node.outerHTML;
+  const outB = resB.node.outerHTML;
+  assert.ok(outA.includes('id="' + resA.scopeId + '_arr"') && outA.includes('marker-end="url(#' + resA.scopeId + '_arr)"'), "SVG A scopes marker id and url(#arr)");
+  assert.ok(outB.includes('id="' + resB.scopeId + '_arr"') && !outB.includes(resA.scopeId + '_arr'), "SVG B isolates marker id from SVG A");
+  assert.ok(outA.includes("@keyframes " + resA.scopeId + "_flow{") && outA.includes("animation:" + resA.scopeId + "_flow 2.2s linear infinite"), "SVG A scopes @keyframes name and animation shorthand");
+  assert.ok(outA.includes("@media (prefers-reduced-motion:no-preference)") && outA.includes('[data-svg-scope="' + resA.scopeId + '"] .line'), "SVG A preserves safe reduced-motion media query with scoped selector");
+  assert.ok(!/width:|height:|font-size:/.test(outA), "disallowed layout-reflow properties stripped from @keyframes: " + outA);
+
+  // Safe SMIL subset retained & marks animated
+  const smilSvg = '<svg viewBox="0 0 120 40"><path d="M0 20 L120 20" stroke="var(--collie-ink)" stroke-dasharray="6 6"><animate attributeName="stroke-dashoffset" from="12" to="0" dur="2s" repeatCount="indefinite"/></path></svg>';
+  const smilRes = R.sanitizeSvgElement(smilSvg);
+  assert.ok(smilRes && smilRes.animated === true && smilRes.hasSmil === true && smilRes.node.outerHTML.includes("<animate"), "safe SMIL stroke-dashoffset animate preserved and marked animated");
+
+  // Export serializer inlines active --collie-* computed vars without duplicating style attribute
+  docEl.dataset.theme = "dark";
+  const exportedDark = R.serializeSvgForExport('<svg viewBox="0 0 100 40" style="width:100%"><rect fill="var(--collie-surface)" stroke="var(--collie-line-2)"/></svg>');
+  assert.ok(exportedDark.includes('xmlns="http://www.w3.org/2000/svg"') && exportedDark.includes("--collie-bg:#111113") && exportedDark.includes("--collie-surface:#151518") && exportedDark.includes("width:100%"), "export inlines dark --collie-* vars into existing style attr: " + exportedDark);
+  assert.equal((exportedDark.match(/\bstyle="/g) || []).length, 1, "export must not emit duplicate style attributes");
+  docEl.dataset.theme = "light";
+  const exportedLight = R.serializeSvgForExport('<svg viewBox="0 0 100 40"><rect fill="var(--collie-surface)"/></svg>');
+  assert.ok(exportedLight.includes("--collie-bg:#ffffff") && exportedLight.includes("--collie-surface:#f7f7f6"), "export inlines light --collie-* vars: " + exportedLight);
 
   // Hardcoded dark-ink SVG without dark background triggers lightCanvas readability safeguard
   const darkInk = R.sanitizeSvgElement('<svg viewBox="0 0 100 40"><path d="M0 20 L100 20" stroke="#111111" fill="none"/></svg>');
@@ -980,23 +1072,44 @@ async function testSvgSafeDirectRender() {
     card.setAttribute("data-rv-hash", hash);
     card.setAttribute("data-rv-mode", "diagram");
     const acts = makeEl("div"); acts.className = "rv-float-acts";
+    const animBtn = makeEl("button"); animBtn.className = "rv-ico"; animBtn.setAttribute("data-rv-anim-toggle", ""); animBtn.hidden = true;
+    const icoPause = makeEl("svg"); icoPause.className = "ico-pause";
+    const icoPlay = makeEl("svg"); icoPlay.className = "ico-play"; icoPlay.hidden = true;
+    animBtn.appendChild(icoPause); animBtn.appendChild(icoPlay);
     const toggleBtn = makeEl("button"); toggleBtn.className = "rv-ico"; toggleBtn.setAttribute("data-rv-toggle", "source"); toggleBtn.title = "查看源码";
     const expBtn = makeEl("button"); expBtn.className = "rv-ico"; expBtn.setAttribute("data-rv-expand", "svg"); expBtn.hidden = true;
-    acts.appendChild(toggleBtn); acts.appendChild(expBtn);
+    acts.appendChild(animBtn); acts.appendChild(toggleBtn); acts.appendChild(expBtn);
     const stage = makeEl("div"); stage.className = "rv-stage rv-svg-stage";
     const pre = makeEl("pre"); pre.className = "rv-source"; pre.hidden = true;
     const codeEl = makeEl("code"); codeEl.textContent = code;
     pre.appendChild(codeEl);
     card.appendChild(acts); card.appendChild(stage); card.appendChild(pre);
     bodyEl.appendChild(card);
-    return { card, acts, stage, pre, toggleBtn, expBtn };
+    return { card, acts, stage, pre, animBtn, icoPause, icoPlay, toggleBtn, expBtn };
   }
 
+  // Static SVG keeps motion toggle hidden
   const okSvgCard = makeSvgCardDom('<svg viewBox="0 0 80 30"><rect width="80" height="30" fill="currentColor"/></svg>', "svg-ok-1");
   R.renderSvgCard(okSvgCard.card);
   assert.ok(okSvgCard.card.classList.contains("is-ready"), "valid svg card renders ready");
   assert.equal(okSvgCard.expBtn.hidden, false, "svg expand button enabled after render");
+  assert.equal(okSvgCard.animBtn.hidden, true, "static SVG keeps motion pause button hidden");
+  assert.equal(okSvgCard.card.dataset.rvAnimated, undefined, "static SVG omits data-rv-animated");
   assert.ok(okSvgCard.stage.querySelector("svg"), "sanitized svg element mounted directly via DOM node");
+
+  // Responsive vector sizing: landscape diagram expands past 560px viewBox for wide/iPad columns while portrait diagram caps height
+  const wideColSvgCard = makeSvgCardDom('<svg viewBox="0 0 560 280"><rect width="560" height="280" fill="none" stroke="currentColor"/><text x="20" y="40" font-size="14">Flow</text></svg>', "svg-wide-col");
+  R.renderSvgCard(wideColSvgCard.card);
+  const wideSvgEl = wideColSvgCard.stage.querySelector("svg");
+  assert.equal(wideSvgEl.dataset.rvNatW, "560", "records viewBox natural width");
+  assert.equal(wideSvgEl.dataset.rvMaxW, "1120", "landscape 560x280 SVG unlocks fluid width up to 1120px instead of locking at 560px");
+  assert.ok(String(wideSvgEl.style.width).includes("1120px") && !String(wideSvgEl.style.width).endsWith("560px)"), "inline width must not cap 560x280 SVG at 560px: " + wideSvgEl.style.width);
+
+  const tallSvgCard = makeSvgCardDom('<svg viewBox="0 0 320 640"><rect width="320" height="640" fill="none" stroke="currentColor"/></svg>', "svg-tall-cap");
+  R.renderSvgCard(tallSvgCard.card);
+  const tallSvgEl = tallSvgCard.stage.querySelector("svg");
+  assert.equal(tallSvgEl.dataset.rvMaxW, "280", "portrait 320x640 SVG caps width at 280px (<=560px tall)");
+  assert.equal(tallSvgEl.style.width, "min(100%, 280px)", "portrait SVG uses min(100%, 280px) so it centers cleanly without vertical sprawl");
   R.setRichCardMode(okSvgCard.card, "source");
   assert.equal(okSvgCard.stage.hidden, true);
   assert.equal(okSvgCard.pre.hidden, false);
@@ -1004,6 +1117,26 @@ async function testSvgSafeDirectRender() {
   R.setRichCardMode(okSvgCard.card, "visual");
   assert.equal(okSvgCard.stage.hidden, false);
   assert.equal(okSvgCard.pre.hidden, true);
+
+  // Animated SVG reveals pause button and toggles pause/play state cleanly
+  const animSvgCard = makeSvgCardDom(animSvgA, "svg-anim-1");
+  R.renderSvgCard(animSvgCard.card);
+  assert.equal(animSvgCard.card.dataset.rvAnimated, "1", "animated SVG sets data-rv-animated=1");
+  assert.equal(animSvgCard.animBtn.hidden, false, "animated SVG reveals motion pause micro-button");
+  assert.equal(animSvgCard.animBtn.getAttribute("aria-label"), "暂停动效");
+  assert.equal(animSvgCard.animBtn.getAttribute("aria-pressed"), null, "pause button must not set aria-pressed");
+  animSvgCard.card.classList.add("is-anim-paused");
+  R.syncSvgAnimState(animSvgCard.card);
+  assert.equal(animSvgCard.animBtn.getAttribute("aria-label"), "播放动效");
+  assert.equal(animSvgCard.icoPause.hidden, true);
+  assert.equal(animSvgCard.icoPlay.hidden, false);
+  assert.equal(animSvgCard.stage.querySelector("svg")._animPaused, true, "pausing calls svg.pauseAnimations()");
+  animSvgCard.card.classList.remove("is-anim-paused");
+  R.syncSvgAnimState(animSvgCard.card);
+  assert.equal(animSvgCard.animBtn.getAttribute("aria-label"), "暂停动效");
+  assert.equal(animSvgCard.icoPause.hidden, false);
+  assert.equal(animSvgCard.icoPlay.hidden, true);
+  assert.equal(animSvgCard.stage.querySelector("svg")._animPaused, false, "resuming calls svg.unpauseAnimations()");
 
   const badSvgCard = makeSvgCardDom("<div>not an svg</div>", "svg-bad-1");
   R.renderSvgCard(badSvgCard.card);
@@ -1120,13 +1253,15 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 		"fenced `steps`, each line `[x]`/`[~]`/`[!]`/`[ ] Title | Note` for done/active/error/todo",
 		"`<details><summary>…</summary>…</details>`",
 		"callouts (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`)",
-		"Markdown tables for multi-dimensional comparisons",
-		"fenced `mermaid`, `svg`, `html-card` (auto-themed with `--collie-*` CSS variables)",
+		"Markdown tables",
 		"KaTeX math",
 		"code blocks",
-		"`--file` renders inline image galleries, video cards, and file cards",
-		"Keep routine short replies plain text",
-		"delegate heavy visualizations or long HTML to a worker via `--file`",
+		"keep routine short replies plain text",
+		"prefer one diagram over bullet walls",
+		"`mermaid` (flow/sequence/state)",
+		"`svg` (`--collie-*` + pure-CSS motion, no scripts)",
+		"`html-card`",
+		"heavy charts/full reports via worker `--file`",
 	} {
 		if !strings.Contains(normalizedTalking, want) {
 			t.Fatalf("ROUTER.md Talking to the human section missing %q:\n%s", want, talkingSection)

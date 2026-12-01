@@ -273,6 +273,9 @@ func loadWorkers(db *sql.DB, into func(*Worker)) error {
 			} else if w.OriginEntry != "" {
 				w.OriginEntry = strings.TrimSpace(w.OriginEntry)
 			}
+			if w.Topic != "" {
+				w.Topic = cleanTopic(w.Topic)
+			}
 			into(w)
 		}
 	}
@@ -318,6 +321,9 @@ func loadEntryRows(db *sql.DB, q string, into func(*Entry), args ...any) error {
 			}
 			sm := cleanSourceMeta(SourceMeta{Label: v.SourceLabel, URL: v.SourceURL, Handoff: v.SourceHandoff})
 			v.SourceLabel, v.SourceURL, v.SourceHandoff = sm.Label, sm.URL, sm.Handoff
+			if v.Topic != "" {
+				v.Topic = cleanTopic(v.Topic)
+			}
 			into(v)
 		}
 	}
@@ -339,6 +345,7 @@ func upsertEntryClaps(db *sql.DB, e *Entry) error {
 	cp.Claps = clampClaps(cp.Claps)
 	sm := cleanSourceMeta(SourceMeta{Label: cp.SourceLabel, URL: cp.SourceURL, Handoff: cp.SourceHandoff})
 	cp.SourceLabel, cp.SourceURL, cp.SourceHandoff = sm.Label, sm.URL, sm.Handoff
+	cp.Topic = cleanTopic(cp.Topic)
 	b, err := json.Marshal(&cp)
 	if err != nil {
 		return err
@@ -679,7 +686,9 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 		if err != nil {
 			break
 		}
-		raw := js(w)
+		cp := *w
+		cp.Topic = cleanTopic(cp.Topic)
+		raw := js(&cp)
 		if cache != nil && cache.workers[w.Name] == raw {
 			continue
 		}
@@ -689,7 +698,7 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 				break
 			}
 		}
-		if _, err = workerStmt.Exec(w.Name, w.CreatedAt.Unix(), w.Label, w.OriginEntry, raw); err == nil && nextWorkers != nil {
+		if _, err = workerStmt.Exec(cp.Name, cp.CreatedAt.Unix(), cp.Label, cp.OriginEntry, raw); err == nil && nextWorkers != nil {
 			nextWorkers[w.Name] = raw
 		}
 	}
@@ -702,6 +711,7 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 		cp.Claps = clampClaps(cp.Claps)
 		sm := cleanSourceMeta(SourceMeta{Label: cp.SourceLabel, URL: cp.SourceURL, Handoff: cp.SourceHandoff})
 		cp.SourceLabel, cp.SourceURL, cp.SourceHandoff = sm.Label, sm.URL, sm.Handoff
+		cp.Topic = cleanTopic(cp.Topic)
 		raw := js(&cp)
 		if cache != nil && cache.entries[e.ID] == raw {
 			continue

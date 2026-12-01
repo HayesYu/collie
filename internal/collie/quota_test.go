@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -541,6 +542,431 @@ func TestQuotaHTTPAPIContract(t *testing.T) {
 	}
 }
 
+func TestQuotaTimeoutsAndRetryOnTimeout(t *testing.T) {
+	// 1. Default graded timeouts satisfy the relaxed bounds (>=35s for agy/codex, >=60s for full refresh).
+	if quotaAgyTimeout < 35*time.Second || quotaAgyTimeout > 45*time.Second {
+		t.Fatalf("expected quotaAgyTimeout in [35s,45s], got %s", quotaAgyTimeout)
+	}
+	if quotaCodexTimeout < 35*time.Second || quotaCodexTimeout > 45*time.Second {
+		t.Fatalf("expected quotaCodexTimeout in [35s,45s], got %s", quotaCodexTimeout)
+	}
+	if quotaAllRefreshTimeout < 60*time.Second || quotaWorkerRefreshTimeout < 60*time.Second {
+		t.Fatalf("expected full/worker refresh timeouts >= 60s, got all=%s worker=%s", quotaAllRefreshTimeout, quotaWorkerRefreshTimeout)
+	}
+
+	t.Run("timeout triggers 1 short retry and recovers cleanly", func(t *testing.T) {
+		qm := newQuotaManager(t.TempDir(), t.TempDir())
+		qm.retryBackoff = 5 * time.Millisecond
+		qm.retryTimeout = 500 * time.Millisecond
+		qm.detect = func() []string { return []string{"agy", "codex"} }
+		var agyCalls, codexCalls atomic.Int32
+		qm.collectors = map[string]quotaCollectorFunc{
+			"agy": func(ctx context.Context) AgentQuota {
+				if agyCalls.Add(1) == 1 {
+					return AgentQuota{Kind: "agy", Name: "Antigravity", Status: "error", Source: "cli", Note: "读取额度超时", timedOut: true}
+				}
+				return AgentQuota{
+					Kind: "agy", Name: "Antigravity", Status: "ok", Source: "cli",
+					Pools: []QuotaPool{{Group: "Gemini", Windows: []QuotaWindow{{ID: "5h", Label: "5 小时", RemainingPct: 80}}}},
+				}
+			},
+			"codex": func(ctx context.Context) AgentQuota {
+				codexCalls.Add(1)
+				// Non-timeout error must not waste a retry.
+				return AgentQuota{Kind: "codex", Name: "Codex", Status: "error", Source: "app-server", Note: "invalid json"}
+			},
+		}
+
+		snap := qm.Get(context.Background(), true)
+		if agyCalls.Load() != 2 {
+			t.Fatalf("expected agy 1 retry after timeout (2 calls), got %d", agyCalls.Load())
+		}
+		if codexCalls.Load() != 1 {
+			t.Fatalf("expected non-timeout codex error not to retry (1 call), got %d", codexCalls.Load())
+		}
+		if len(snap.Agents) != 2 || snap.Agents[0].Status != "ok" || snap.Agents[0].Stale || snap.Agents[0].Pools[0].Windows[0].RemainingPct != 80 {
+			t.Fatalf("expected recovered agy snapshot, got %+v", snap.Agents)
+		}
+	})
+
+	t.Run("double timeout preserves previous valid cache with stale flag", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 13, 27, 0, 0, time.UTC)
+		qm := newQuotaManager(t.TempDir(), t.TempDir())
+		qm.now = func() time.Time { return now }
+		qm.retryBackoff = 5 * time.Millisecond
+		qm.retryTimeout = 200 * time.Millisecond
+		qm.detect = func() []string { return []string{"agy"} }
+
+		var fail atomic.Bool
+		var calls atomic.Int32
+		qm.collectors = map[string]quotaCollectorFunc{
+			"agy": func(ctx context.Context) AgentQuota {
+				calls.Add(1)
+				if fail.Load() {
+					return AgentQuota{Kind: "agy", Name: "Antigravity", Status: "error", Source: "cli", Note: "读取额度超时", timedOut: true}
+				}
+				return AgentQuota{
+					Kind: "agy", Name: "Antigravity", Status: "ok", Source: "cli",
+					UpdatedAt: now.Format(time.RFC3339),
+					Pools:     []QuotaPool{{Group: "Gemini", Windows: []QuotaWindow{{ID: "5h", Label: "5 小时", RemainingPct: 82}}}},
+				}
+			},
+		}
+
+		s1 := qm.Get(context.Background(), true)
+		if s1.Agents[0].Stale || s1.Agents[0].UpdatedAt != "2026-12-01T13:27:00Z" {
+			t.Fatalf("unexpected initial snap: %+v", s1.Agents[0])
+		}
+
+		now = now.Add(30 * time.Minute)
+		fail.Store(true)
+		before := calls.Load()
+		s2 := qm.Refresh(context.Background())
+		if calls.Load() != before+2 {
+			t.Fatalf("expected 2 attempts on persistent timeout, got %d", calls.Load()-before)
+		}
+		ag := s2.Agents[0]
+		if ag.Status != "ok" || !ag.Stale || ag.UpdatedAt != "2026-12-01T13:27:00Z" || !strings.Contains(ag.Note, "保留上次缓存") {
+			t.Fatalf("expected preserved stale cache with original updated_at, got %+v", ag)
+		}
+	})
+
+	t.Run("collectAgy SIGKILL timeout is classified as timeout error not API Key mode", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgy := filepath.Join(binDir, "agy")
+		script := "#!/bin/sh\nsleep 2\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		qm := newQuotaManager(home, t.TempDir())
+		qm.agyTimeout = 80 * time.Millisecond
+		ag := qm.collectAgy(context.Background())
+		if ag.Status != "error" || !ag.timedOut || strings.Contains(ag.Plan, "API") {
+			t.Fatalf("expected timeout error (timedOut=true), got %+v", ag)
+		}
+	})
+}
+
+func TestLocalPluginQuotaProtocol(t *testing.T) {
+	home := t.TempDir()
+	collieDir := t.TempDir()
+	pluginsDir := filepath.Join(collieDir, "plugins")
+
+	// 1. Enabled plugin emitting structured `quota` with over+enforcing window, shorthand window, and unsafe URL guard.
+	gwDir := filepath.Join(pluginsDir, "custom-gw")
+	if err := os.MkdirAll(gwDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	statusScript := filepath.Join(gwDir, "status.sh")
+	flagFile := filepath.Join(gwDir, "fail.flag")
+	scriptBody := `#!/bin/sh
+if [ -f "` + flagFile + `" ]; then
+  echo "upstream timeout" >&2
+  exit 1
+fi
+cat <<'JSON'
+{
+  "state": "ready",
+  "summary": "Gateway online",
+  "version": "1.2.0",
+  "quota": {
+    "status": "over",
+    "plan": "Workspace Gateway",
+    "note": "Daily model cap reached",
+    "link_text": "Bad Link",
+    "link_url": "javascript:alert(1)",
+    "updated_at": "2026-12-01T13:52:08Z",
+    "pools": [
+      {
+        "group": "Model Alpha",
+        "models": ["model-alpha", "model-alpha-fast"],
+        "windows": [
+          {
+            "id": "model-alpha-daily",
+            "label": "Daily Limit",
+            "remaining_pct": 0,
+            "reset_at": "2026-12-01T16:00:00Z",
+            "enforcing": true,
+            "over": true
+          },
+          {
+            "id": "model-alpha-nodata",
+            "label": "No Data",
+            "enforcing": false,
+            "over": false
+          }
+        ]
+      }
+    ],
+    "windows": [
+      {
+        "id": "shared-5h",
+        "label": "5h Shared",
+        "remaining_pct": 64.6,
+        "reset_at": "2026-12-01T18:00:00Z"
+      }
+    ]
+  }
+}
+JSON
+`
+	if err := os.WriteFile(statusScript, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifestJSON := `{
+  "id": "custom-gw",
+  "name": "Custom Gateway",
+  "description": "Local gateway bridge with quota telemetry",
+  "kind": "service",
+  "version": "1.2.0",
+  "status_cmd": ["${PLUGIN_DIR}/status.sh"]
+}`
+	if err := os.WriteFile(filepath.Join(gwDir, "plugin.json"), []byte(manifestJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Disabled plugin with quota MUST NOT be collected.
+	disDir := filepath.Join(pluginsDir, "disabled-gw")
+	if err := os.MkdirAll(disDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	disScript := filepath.Join(disDir, "status.sh")
+	if err := os.WriteFile(disScript, []byte("#!/bin/sh\necho '{\"state\":\"ready\",\"quota\":{\"windows\":[{\"id\":\"d\",\"remaining_pct\":10}]}}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disDir, "plugin.json"), []byte(`{"id":"disabled-gw","name":"Disabled GW","description":"disabled","kind":"service","version":"1.0.0","status_cmd":["${PLUGIN_DIR}/status.sh"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disDir, ".meta.json"), []byte(`{"managed":true,"disabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Enabled plugin WITHOUT quota block MUST NOT pollute /api/quota.
+	plainDir := filepath.Join(pluginsDir, "plain-svc")
+	if err := os.MkdirAll(plainDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plainScript := filepath.Join(plainDir, "status.sh")
+	if err := os.WriteFile(plainScript, []byte("#!/bin/sh\necho '{\"state\":\"ready\",\"summary\":\"running\"}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, "plugin.json"), []byte(`{"id":"plain-svc","name":"Plain Svc","description":"plain","kind":"service","version":"1.0.0","status_cmd":["${PLUGIN_DIR}/status.sh"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	qm := newQuotaManager(home, collieDir)
+	qm.detect = func() []string { return nil } // No built-in CLIs installed; plugin must still be collected!
+	qm.retryBackoff = 5 * time.Millisecond
+
+	snap := qm.Get(context.Background(), true)
+	if len(snap.Agents) != 1 {
+		t.Fatalf("expected exactly 1 plugin quota agent, got %d: %+v", len(snap.Agents), snap.Agents)
+	}
+	ag := snap.Agents[0]
+	if ag.Kind != "custom-gw" || ag.Name != "Custom Gateway" || ag.Status != "ok" || ag.Source != "plugin" || ag.Plan != "Workspace Gateway" {
+		t.Fatalf("unexpected plugin AgentQuota header: %+v", ag)
+	}
+	if ag.UpdatedAt != "2026-12-01T13:52:08Z" {
+		t.Fatalf("expected plugin updated_at preserved, got %q", ag.UpdatedAt)
+	}
+	if ag.LinkURL != "" {
+		t.Fatalf("unsafe javascript: link_url must be stripped, got %q", ag.LinkURL)
+	}
+	if len(ag.Pools) != 2 {
+		t.Fatalf("expected 2 pools (shorthand top windows + Model Alpha pool), got %+v", ag.Pools)
+	}
+	if ag.Pools[0].Group != "" || len(ag.Pools[0].Windows) != 1 || ag.Pools[0].Windows[0].RemainingPct != 65 {
+		t.Fatalf("unexpected shorthand window pool: %+v", ag.Pools[0])
+	}
+	alphaPool := ag.Pools[1]
+	if alphaPool.Group != "Model Alpha" || len(alphaPool.Windows) != 1 {
+		t.Fatalf("expected no_data window skipped and 1 over window kept, got %+v", alphaPool)
+	}
+	overWin := alphaPool.Windows[0]
+	if overWin.ID != "model-alpha-daily" || overWin.RemainingPct != 0 || !overWin.Over || !overWin.Enforcing || overWin.ResetsAt == nil || *overWin.ResetsAt != "2026-12-01T16:00:00Z" {
+		t.Fatalf("unexpected over/enforcing plugin window: %+v", overWin)
+	}
+
+	// When plugin status_cmd subsequently fails, previous valid plugin cache is preserved with Stale=true.
+	if err := os.WriteFile(flagFile, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	qm.cooldown = 0
+	snap2 := qm.Refresh(context.Background())
+	if len(snap2.Agents) != 1 || snap2.Agents[0].Status != "ok" || !snap2.Agents[0].Stale || len(snap2.Agents[0].Pools) != 2 {
+		t.Fatalf("expected failed plugin probe to preserve cached pools with stale=true, got %+v", snap2.Agents)
+	}
+}
+
+type rewriteHostTransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (rt *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = rt.target.Scheme
+	clone.URL.Host = rt.target.Host
+	return rt.base.RoundTrip(clone)
+}
+
+func TestQuotaMultiMachineAllEndpoint(t *testing.T) {
+	var remoteRefreshCalls atomic.Int32
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/quota" && r.Method == http.MethodGet:
+			writeJSON(w, http.StatusOK, QuotaSnapshot{
+				UpdatedAt: "2026-12-01T13:55:00Z",
+				Agents: []AgentQuota{
+					{
+						Kind: "agy", Name: "Antigravity", Plan: "Pro", Status: "ok", Source: "cli",
+						UpdatedAt: "2026-12-01T13:55:00Z",
+						Pools:     []QuotaPool{{Group: "Gemini", Windows: []QuotaWindow{{ID: "5h", Label: "5 小时", RemainingPct: 60}}}},
+					},
+					{
+						Kind: "claude", Name: "Claude Code", Plan: "未登录", Status: "degraded", Source: "auth-status",
+						UpdatedAt: "2026-12-01T13:55:00Z", Note: "本机 Claude Code 尚未登录",
+					},
+				},
+			})
+		case r.URL.Path == "/api/quota/refresh" && r.Method == http.MethodPost:
+			remoteRefreshCalls.Add(1)
+			writeJSON(w, http.StatusOK, QuotaSnapshot{
+				UpdatedAt:          "2026-12-01T13:56:00Z",
+				RefreshCooldownSec: 30,
+				Agents: []AgentQuota{
+					{
+						Kind: "agy", Name: "Antigravity", Plan: "Pro", Status: "ok", Source: "cli",
+						UpdatedAt: "2026-12-01T13:56:00Z",
+						Pools:     []QuotaPool{{Group: "Gemini", Windows: []QuotaWindow{{ID: "5h", Label: "5 小时", RemainingPct: 58}}}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteSrv.Close()
+
+	remoteURL, err := url.Parse(remoteSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClient := &http.Client{
+		Transport: &rewriteHostTransport{target: remoteURL, base: remoteSrv.Client().Transport},
+	}
+
+	home := t.TempDir()
+	dataDir := t.TempDir()
+	herdr := newHerdr(filepath.Join(home, "missing.sock"), "hub-host", home)
+	herdr.attach(&Machine{ID: "remote-mac", Name: "MacBook", Online: true, client: remoteClient})
+	herdr.attach(&Machine{ID: "sleep-laptop", Name: "Offline Laptop", Online: false})
+
+	s := &Server{
+		herdr:    herdr,
+		token:    "test-secret-token",
+		home:     home,
+		quotaDir: dataDir,
+	}
+	qm := newQuotaManager(home, dataDir)
+	qm.detect = func() []string { return []string{"agy", "codex"} }
+	qm.collectors = map[string]quotaCollectorFunc{
+		"agy": func(ctx context.Context) AgentQuota {
+			return AgentQuota{
+				Kind: "agy", Name: "Antigravity", Plan: "Pro", Status: "ok", Source: "cli",
+				UpdatedAt: "2026-12-01T13:54:00Z",
+				Pools:     []QuotaPool{{Group: "Gemini", Windows: []QuotaWindow{{ID: "5h", Label: "5 小时", RemainingPct: 80}}}},
+			}
+		},
+		"codex": func(ctx context.Context) AgentQuota {
+			return AgentQuota{
+				Kind: "codex", Name: "Codex", Plan: "Free", Status: "ok", Source: "app-server",
+				UpdatedAt: "2026-12-01T13:54:00Z",
+				Pools:     []QuotaPool{{Windows: []QuotaWindow{{ID: "30d", Label: "30 天窗口", RemainingPct: 99}}}},
+			}
+		},
+	}
+	s.quota = qm
+	routes := s.Routes()
+
+	// 1. GET /api/quota?sync=1 (without machine) keeps legacy single-machine shape (no machines array).
+	req := httptest.NewRequest(http.MethodGet, "/api/quota?sync=1", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on local GET /api/quota, got %d", rec.Code)
+	}
+	var localOnly QuotaSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &localOnly); err != nil {
+		t.Fatal(err)
+	}
+	if len(localOnly.Machines) != 0 || len(localOnly.Agents) != 2 {
+		t.Fatalf("expected legacy single-machine snapshot without machines[], got %+v", localOnly)
+	}
+
+	// 2. GET /api/quota?machine=all returns both local and online remote grouped without overwriting.
+	req = httptest.NewRequest(http.MethodGet, "/api/quota?machine=all&sync=1", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec = httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/quota?machine=all, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var allSnap QuotaSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &allSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(allSnap.Machines) != 2 {
+		t.Fatalf("expected 2 online machines (local + remote-mac, skipping offline), got %d: %+v", len(allSnap.Machines), allSnap.Machines)
+	}
+	if !allSnap.Machines[0].Local || allSnap.Machines[0].Name != "hub-host" || allSnap.Machines[0].Agents[0].Pools[0].Windows[0].RemainingPct != 80 {
+		t.Fatalf("unexpected local machine entry: %+v", allSnap.Machines[0])
+	}
+	if allSnap.Machines[1].Local || allSnap.Machines[1].Machine != "remote-mac" || allSnap.Machines[1].Name != "MacBook" || allSnap.Machines[1].Agents[0].Pools[0].Windows[0].RemainingPct != 60 {
+		t.Fatalf("unexpected remote machine entry: %+v", allSnap.Machines[1])
+	}
+
+	// 3. GET /api/quota?machine=remote-mac still forwards directly to remote-mac.
+	req = httptest.NewRequest(http.MethodGet, "/api/quota?machine=remote-mac", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec = httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 forwarding ?machine=remote-mac, got %d", rec.Code)
+	}
+	var forwarded QuotaSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &forwarded); err != nil {
+		t.Fatal(err)
+	}
+	if len(forwarded.Agents) != 2 || forwarded.Agents[0].Pools[0].Windows[0].RemainingPct != 60 {
+		t.Fatalf("unexpected forwarded remote snapshot: %+v", forwarded)
+	}
+
+	// 4. POST /api/quota/refresh?machine=all fans out refresh to remote node as well.
+	req = httptest.NewRequest(http.MethodPost, "/api/quota/refresh?machine=all", nil)
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	rec = httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /api/quota/refresh?machine=all, got %d", rec.Code)
+	}
+	if remoteRefreshCalls.Load() != 1 {
+		t.Fatalf("expected remote /api/quota/refresh invoked once, got %d", remoteRefreshCalls.Load())
+	}
+	var refreshedAll QuotaSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &refreshedAll); err != nil {
+		t.Fatal(err)
+	}
+	if len(refreshedAll.Machines) != 2 || refreshedAll.Machines[1].Agents[0].Pools[0].Windows[0].RemainingPct != 58 {
+		t.Fatalf("expected refreshed remote value 58%%, got %+v", refreshedAll.Machines)
+	}
+}
+
 func TestWebQuotaBadgeContracts(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed")
@@ -746,17 +1172,19 @@ const calls = [];
 Q.init({
   api: async (path, opts) => {
     calls.push({ path, method: opts?.method || "GET" });
-    if (path === "/api/quota/refresh") return { ...normalSnap, updated_at: "2026-11-28T10:00:00Z", refresh_cooldown_sec: 30 };
+    if (path.startsWith("/api/quota/refresh")) return { ...normalSnap, updated_at: "2026-11-28T10:00:00Z", refresh_cooldown_sec: 30 };
     return normalSnap;
   },
   toast() {},
 });
+assert.ok(calls.some((c) => c.path === "/api/quota?machine=all"), "init must fetch multi-machine /api/quota?machine=all");
 Q.onEvent(normalSnap);
 assert.strictEqual(getEl("#collie-more-quota-dot").hidden, true, "normal state must hide mobile ⋯ dot");
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), false);
 assert.strictEqual(getEl("#rail-quota-ring").classList.contains("is-low"), false);
 assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "62");
 assert.strictEqual(getEl("#nav-quota").title, "订阅额度 · agy 78% · codex 62%");
+assert.strictEqual(getEl("#menu-quota-sub").textContent, "codex 62%", "global view menu subtitle must explicitly label engine name");
 
 // Low quota (<20%) turns both q-rings amber (the ring is the sole desktop/rail
 // state encoding after #t16489) and reveals the 5px mobile ⋯ corner dot.
@@ -772,7 +1200,7 @@ Q.onEvent(lowSnap);
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), true);
 assert.strictEqual(getEl("#rail-quota-ring").classList.contains("is-low"), true);
 assert.strictEqual(getEl("#collie-more-quota-dot").hidden, false);
-assert.strictEqual(getEl("#menu-quota-sub").textContent, "最低 14%");
+assert.strictEqual(getEl("#menu-quota-sub").textContent, "最低 agy 14%", "global view low-quota subtitle must explicitly label engine name");
 
 // Open desktop popover from #nav-quota -> anchored upward (pos-anchor-full)
 Q.onEvent(normalSnap);
@@ -962,14 +1390,22 @@ assert.strictEqual(sumCodexMain.level, "normal");
 assert.strictEqual(sumCodexMain.bottleneck.poolIndex, 0);
 assert.strictEqual(sumCodexMain.bottleneck.winIndex, 1);
 
-// 3h. Fallback when active agent has no numeric quota (optin/external/untracked)
-const sumFallbackOptin = Q.summarizeQuota(normalSnap, nowMs, { kind: "claude", model: "sonnet" });
-assert.strictEqual(sumFallbackOptin.min, 62, "optin active agent must safely fall back to global numeric min");
-assert.strictEqual(sumFallbackOptin.scope, "fallback");
+// 3h. Honest unavailable state when active agent has no numeric quota (never masquerades another engine's %)
+const sumUnavailOptin = Q.summarizeQuota(normalSnap, nowMs, { kind: "claude", model: "sonnet" });
+assert.strictEqual(sumUnavailOptin.known, false, "optin active agent must NOT silently impersonate another engine's %");
+assert.strictEqual(sumUnavailOptin.min, null);
+assert.strictEqual(sumUnavailOptin.level, "unknown");
+assert.strictEqual(sumUnavailOptin.scope, "unavailable");
+assert.strictEqual(sumUnavailOptin.bottleneck, null);
+assert.ok(sumUnavailOptin.tooltip.includes("Claude Code") && !sumUnavailOptin.tooltip.includes("62%"));
 
-const sumFallbackUntracked = Q.summarizeQuota(normalSnap, nowMs, { kind: "doubao", model: "Auto" });
-assert.strictEqual(sumFallbackUntracked.min, 62);
-assert.strictEqual(sumFallbackUntracked.scope, "fallback");
+const sumUnavailUntracked = Q.summarizeQuota(normalSnap, nowMs, { kind: "doubao", model: "Auto" });
+assert.strictEqual(sumUnavailUntracked.known, false, "untracked active agent must NOT silently impersonate another engine's %");
+assert.strictEqual(sumUnavailUntracked.min, null);
+assert.strictEqual(sumUnavailUntracked.level, "unknown");
+assert.strictEqual(sumUnavailUntracked.scope, "unavailable");
+assert.strictEqual(sumUnavailUntracked.shortLabel, "未接入");
+assert.ok(sumUnavailUntracked.tooltip.includes("doubao") && !sumUnavailUntracked.tooltip.includes("62%"));
 
 // 3i. Live switching via setContext / onContextChange updates ring and open popover highlight immediately
 narrowMode = false;
@@ -1342,6 +1778,174 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
   sDoc.hidden = false;
   dispatchDOM(sDoc, "visibilitychange");
   assert.strictEqual(sScrim.matches(":popover-open"), false, "visibilitychange visible must clear orphaned #quota-scrim");
+}
+
+// ─── 6. Stale Cache Visibility, Over-Limit Pinned Alerts, Cross-Engine Honesty & Multi-Machine Grouping ───
+{
+  narrowMode = false;
+  Q.setContext({ kind: "", model: "", machine: "", source: "" });
+
+  // 6a. Stale per-agent timestamp & micro-badge; header #qp-updated must never disguise 32m frozen bucket as "刚刚同步"
+  const staleSnap = {
+    updated_at: "2026-11-28T10:00:00Z", // envelope refreshed 0s ago
+    agents: [
+      {
+        kind: "agy", name: "Antigravity", plan: "Pro", status: "ok", stale: true,
+        updated_at: "2026-11-28T09:28:00Z", // 32 minutes old!
+        note: "最近刷新超时，保留上次缓存",
+        pools: [{ group: "Gemini", windows: [{ id: "5h", label: "5 小时", remaining_pct: 82, resets_at: "2026-11-28T12:00:00Z" }] }],
+      },
+      {
+        kind: "codex", name: "Codex", plan: "Free", status: "ok",
+        updated_at: "2026-11-28T10:00:00Z",
+        pools: [{ group: "", windows: [{ id: "30d", label: "30 天窗口", remaining_pct: 99, resets_at: "2026-12-28T10:00:00Z" }] }],
+      },
+    ],
+  };
+  Q.onEvent(staleSnap);
+  Q.close();
+  Q.open(getEl("#nav-quota"));
+  const updEl = getEl("#qp-updated");
+  assert.ok(!updEl.textContent.includes("刚刚同步"), "header #qp-updated must NOT disguise a 32m stale bucket as 刚刚同步");
+  assert.ok(updEl.textContent.includes("agy") && updEl.textContent.includes("32 分钟前"), "header must report stale agent and age, got: " + updEl.textContent);
+  assert.strictEqual(updEl.classList.contains("is-stale"), true);
+  const staleBody = getEl("#qp-body").innerHTML;
+  assert.ok(staleBody.includes("32 分钟前") && staleBody.includes('data-quota-stale="true"') && staleBody.includes("滞后"), "stale agent row must show per-agent age and 滞后 badge");
+  assert.ok(staleBody.includes("刚刚同步"), "fresh codex row must show its own fresh updated_at");
+  const agySumStale = Q.summarizeQuota(staleSnap, nowMs, { kind: "agy", model: "gemini-4" });
+  assert.strictEqual(agySumStale.stale, true);
+  assert.ok(agySumStale.tooltip.includes("滞后"), "stale bottleneck tooltip must mention 滞后");
+
+  // 6b. Plugin quota over==true / enforcing==true pinned alert banner & bottleneck participation
+  const pluginOverSnap = {
+    updated_at: "2026-11-28T10:00:00Z",
+    agents: [
+      {
+        kind: "agy", name: "Antigravity", plan: "Pro", status: "ok", updated_at: "2026-11-28T09:59:00Z",
+        pools: [{ group: "Gemini", windows: [{ id: "5h", label: "5 小时", remaining_pct: 80, resets_at: "2026-11-28T12:00:00Z" }] }],
+      },
+      {
+        kind: "custom-gw", name: "Custom Gateway", plan: "Workspace", status: "ok", source: "plugin",
+        updated_at: "2026-11-28T10:00:00Z",
+        pools: [
+          {
+            group: "Model Alpha", models: ["model-alpha"],
+            windows: [
+              { id: "daily", label: "日限额", remaining_pct: 0, resets_at: "2026-11-28T16:00:00Z", enforcing: true, over: true },
+            ],
+          },
+          {
+            group: "Model Beta", models: ["model-beta"],
+            windows: [
+              { id: "daily-beta", label: "日限额", remaining_pct: 5, resets_at: "2026-11-28T16:00:00Z", enforcing: false, over: true },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const sumOverAlpha = Q.summarizeQuota(pluginOverSnap, nowMs, { kind: "custom-gw", model: "model-alpha" });
+  assert.strictEqual(sumOverAlpha.min, 0);
+  assert.strictEqual(sumOverAlpha.level, "exhausted");
+  assert.strictEqual(sumOverAlpha.bottleneck.over, true);
+  assert.strictEqual(sumOverAlpha.bottleneck.enforcing, true);
+
+  const sumOverBeta = Q.summarizeQuota(pluginOverSnap, nowMs, { kind: "custom-gw", model: "model-beta" });
+  assert.strictEqual(sumOverBeta.min, 0, "over==true window must be treated as exhausted bottleneck even if remaining_pct > 0");
+  assert.strictEqual(sumOverBeta.level, "exhausted");
+
+  Q.onEvent(pluginOverSnap);
+  Q.setContext({ kind: "custom-gw", model: "model-alpha", source: "pane" });
+  const overHtml = getEl("#qp-body").innerHTML;
+  const alertIdx = overHtml.indexOf('data-quota-over-alert="true"');
+  const firstSecIdx = overHtml.indexOf('<section class="qa-sec');
+  assert.ok(alertIdx >= 0 && alertIdx < firstSecIdx, "over-limit alert banner must be pinned at top before first agent section");
+  assert.ok(overHtml.includes("额度触限告警") && overHtml.includes("强制限流"), "over-limit alert must display clear title and enforcing tag");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-exhausted"), true);
+
+  // 6c. Cross-engine active context without numeric quota renders honest unknown ring + popover context hint
+  const gatewayClaudeSnap = {
+    updated_at: "2026-11-28T10:00:00Z",
+    agents: [
+      {
+        kind: "agy", name: "Antigravity", status: "ok", updated_at: "2026-11-28T09:59:00Z",
+        pools: [{ group: "Gemini", windows: [{ id: "5h", label: "5 小时", remaining_pct: 75 }] }],
+      },
+      {
+        kind: "claude", name: "Claude Code", plan: "API / 网关模式", status: "degraded",
+        updated_at: "2026-11-28T10:00:00Z", note: "当前走 API 通道，无订阅周期窗口",
+      },
+    ],
+  };
+  Q.onEvent(gatewayClaudeSnap);
+  Q.setContext({ kind: "claude", model: "custom-model", source: "pane" });
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true, "unavailable active engine must render dashed unknown ring, never 75%");
+  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "0");
+  assert.strictEqual(getEl("#menu-quota-sub").textContent, "无额度");
+  assert.ok(getEl("#nav-quota").title.includes("Claude Code") && !getEl("#nav-quota").title.includes("75%"));
+  const unavailHtml = getEl("#qp-body").innerHTML;
+  assert.ok(unavailHtml.includes('data-quota-ctx-unavailable="true"'), "popover must show honest context hint when active engine has no quota");
+  assert.ok(!unavailHtml.includes("当前最低"), "unrelated engine must not be highlighted as active bottleneck");
+
+  // 6d. Multi-machine grouping keeps per-machine values separate & SSE local updates preserve remote machines
+  const multiMachineSnap = {
+    updated_at: "2026-11-28T10:00:00Z",
+    agents: [
+      {
+        kind: "agy", name: "Antigravity", status: "ok", updated_at: "2026-11-28T09:59:00Z",
+        pools: [{ group: "Gemini", windows: [{ id: "5h", label: "5 小时", remaining_pct: 80 }] }],
+      },
+    ],
+    machines: [
+      {
+        machine: "", name: "hub-host", local: true, online: true, updated_at: "2026-11-28T09:59:00Z",
+        agents: [
+          {
+            kind: "agy", name: "Antigravity", status: "ok", updated_at: "2026-11-28T09:59:00Z",
+            pools: [{ group: "Gemini", windows: [{ id: "5h", label: "5 小时", remaining_pct: 80 }] }],
+          },
+        ],
+      },
+      {
+        machine: "mac", name: "MacBook", local: false, online: true, updated_at: "2026-11-28T09:58:00Z",
+        agents: [
+          {
+            kind: "agy", name: "Antigravity", status: "ok", updated_at: "2026-11-28T09:58:00Z",
+            pools: [{ group: "Gemini", windows: [{ id: "5h", label: "5 小时", remaining_pct: 60 }] }],
+          },
+          {
+            kind: "claude", name: "Claude Code", plan: "未登录", status: "degraded", updated_at: "2026-11-28T09:58:00Z",
+            note: "本机 Claude Code 尚未登录",
+          },
+        ],
+      },
+    ],
+  };
+  Q.onEvent(multiMachineSnap);
+  Q.setContext({ kind: "agy", model: "gemini-4", machine: "mac", source: "pane" });
+  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "60", "active context on remote machine mac must use mac's 60%, not local 80%");
+  Q.setContext({ kind: "agy", model: "gemini-4", machine: "", source: "router" });
+  assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "80", "active context on local hub must use local 80%");
+  const mmHtml = getEl("#qp-body").innerHTML;
+  assert.ok(mmHtml.includes('data-quota-machine-group="local"') && mmHtml.includes('data-quota-machine-group="mac"'), "popover must render separate groups for local and remote machines");
+  assert.ok(mmHtml.includes("hub-host") && mmHtml.includes("MacBook") && mmHtml.includes("80%") && mmHtml.includes("60%"), "both machines' distinct quota values must be displayed without overwriting");
+
+  // Local-only SSE quota push updates local machine while preserving remote machine group
+  Q.onEvent({
+    updated_at: "2026-11-28T10:00:00Z",
+    agents: [
+      {
+        kind: "agy", name: "Antigravity", status: "ok", updated_at: "2026-11-28T10:00:00Z",
+        pools: [{ group: "Gemini", windows: [{ id: "5h", label: "5 小时", remaining_pct: 77 }] }],
+      },
+    ],
+  });
+  const afterSseHtml = getEl("#qp-body").innerHTML;
+  assert.ok(afterSseHtml.includes("77%") && afterSseHtml.includes("60%") && afterSseHtml.includes("MacBook"), "local SSE quota event must update local machine while preserving remote machine");
+
+  // 6e. docs/demo sync check for updated quota.js, quota.css & demo.js
+  assert.ok(demoQuotaJsSrc.includes("summarizeFreshness") && demoQuotaJsSrc.includes("collectOverAlerts") && demoQuotaJsSrc.includes("/api/quota?machine=all"), "docs/demo/quota.js must be synced");
+  assert.ok(demoQuotaCssSrc.includes(".qa-stale") && demoQuotaCssSrc.includes(".qp-alert") && demoQuotaCssSrc.includes(".qm-machine-group"), "docs/demo/quota.css must be synced");
 }
 
 console.log("quota web contracts ok");

@@ -504,14 +504,14 @@ function createHarness({ withKatex = false, mobile = false } = {}) {
   assert.equal(mob.T.thumbs.size, 60, "mobile thumbs LRU caps at 60");
   assert.equal(mob.revokedUrls.length, 15, "mobile LRU revoked 15 oldest offscreen URLs");
 
-  // ─── 6. P0-1: Code Block 2.0 (headerless, quiet corner tag, floating copy, >18 fold to 14 + until-found, Diff) ───
+  // ─── 6. P0-1: Code Block 2.1 (outside top-right micro-slot, 0 overlap, >18 fold to 14 + until-found, Diff) ───
   const shortCode = T.mdRender("\x60\x60\x60go main.go\npackage main\nfunc main() {}\n\x60\x60\x60");
   assert.ok(shortCode.includes('class="md-code has-tag"') && !shortCode.includes("md-code-head"), "short code renders headerless card without persistent gray bar");
-  assert.ok(shortCode.includes('class="md-code-tag"') && shortCode.includes('<span class="md-code-lang">Go</span>'), "quiet corner language label rendered");
-  assert.ok(shortCode.includes('class="md-float-acts md-code-acts"') && shortCode.includes('data-copy-code'), "floating copy button rendered");
+  assert.ok(shortCode.includes('class="md-code-bar"') && shortCode.includes('<span class="md-code-lang">Go</span>') && shortCode.includes('class="md-code-sep"'), "outside top-right language label rendered in micro-slot");
+  assert.ok(shortCode.includes('class="md-code-surface"') && shortCode.includes('data-copy-code') && !shortCode.includes('class="md-code-tag"'), "frameless copy button parked outside code surface without legacy inner corner overlay");
   assert.ok(!shortCode.includes("data-code-fold"), "short block <=18 lines is not collapsed");
   const plainCode = T.mdRender("\x60\x60\x60\nplain output\n\x60\x60\x60");
-  assert.ok(!plainCode.includes('class="md-code-tag"') && plainCode.includes('data-copy-code'), "unlabeled code omits resting corner tag while keeping hover copy");
+  assert.ok(plainCode.includes('class="md-code-bar"') && !plainCode.includes('class="md-code-lang"') && !plainCode.includes('class="md-code-sep"') && plainCode.includes('data-copy-code'), "unlabeled code omits lang/sep while keeping outside top-right copy button (0 overlap)");
 
   const longLines = ["/* multi-line comment"];
   for (let i = 2; i <= 21; i++) longLines.push("line " + i);
@@ -540,7 +540,7 @@ function createHarness({ withKatex = false, mobile = false } = {}) {
   ].join("\n");
   const diffHtml = T.mdRender(diffMd);
   assert.ok(diffHtml.includes("md-code is-diff") && !diffHtml.includes("md-code-head"), "diff block gets is-diff class without top bar");
-  assert.ok(diffHtml.includes('class="md-code-tag"') && diffHtml.includes('<span class="add">+3</span><span class="del">−1</span>'), "diff quiet corner tag displays +3 −1 stats");
+  assert.ok(diffHtml.includes('class="md-code-bar"') && diffHtml.includes('<span class="add">+3</span><span class="del">−1</span>'), "diff outside top-right micro-slot displays +3 −1 stats");
   assert.ok(diffHtml.includes("diff-line is-hunk") && diffHtml.includes("diff-line is-add") && diffHtml.includes("diff-line is-del"), "diff lines get full-row semantics");
 
   // ─── 7. P0-2: Adaptive Multi-Image Gallery (1/2/3/4/5-6/6+ & merge with imagesIn) ───

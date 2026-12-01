@@ -52,9 +52,9 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
     "a:is(.fpath, .url, .worker-link).has-code-link",
     ".md-table td.has-code",
     '.md-table-card[data-cols="2"].is-last-num',
-    ".md-code.has-tag pre",
+    ".md-code-bar",
     ".md-code.is-diff .diff-line.has-sig",
-    ".md-code.is-copy-done .md-float-acts",
+    ".md-code.is-copy-done .md-code-bar .md-copy-btn",
     ".md-table-card.is-copy-done .md-float-acts",
   ]) {
     assert.ok(src.includes(required), name + " must define static class replacement " + required);

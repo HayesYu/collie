@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -35,24 +36,50 @@ import (
 //     debounced workerSettled events.
 
 const (
-	quotaCacheTTL         = 3 * time.Minute
-	quotaRefreshCooldown  = 30 * time.Second
-	quotaWorkerDebounce   = 5 * time.Minute
-	quotaCLITimeout       = 10 * time.Second
-	quotaStatusTimeout    = 8 * time.Second
-	quotaCursorTimeout    = 5 * time.Second
-	quotaCursorConsoleURL = "https://cursor.com/settings"
+	quotaCacheTTL             = 3 * time.Minute
+	quotaRefreshCooldown      = 30 * time.Second
+	quotaWorkerDebounce       = 5 * time.Minute
+	quotaCLITimeout           = 40 * time.Second // legacy alias; agy/codex use graded timeouts below
+	quotaAgyTimeout           = 40 * time.Second
+	quotaCodexTimeout         = 35 * time.Second
+	quotaStatusTimeout        = 8 * time.Second
+	quotaCursorTimeout        = 5 * time.Second
+	quotaAllRefreshTimeout    = 75 * time.Second
+	quotaWorkerRefreshTimeout = 65 * time.Second
+	quotaRetryTimeout         = 20 * time.Second
+	quotaRetryBackoff         = 500 * time.Millisecond
+	quotaRemoteFetchTimeout   = 8 * time.Second
+	quotaRemoteRefreshTimeout = 60 * time.Second
+	quotaCursorConsoleURL     = "https://cursor.com/settings"
 )
 
 var quotaAgentOrder = []string{"agy", "codex", "claude", "cursor"}
 
 // QuotaSnapshot is the normalized, PII-free response returned by GET /api/quota,
 // POST /api/quota/refresh, and pushed over /api/events ("event: quota").
+// When queried with ?machine=all on a hub, Machines contains one grouped entry
+// per online machine (local hub first, followed by connected remote nodes).
 type QuotaSnapshot struct {
+	UpdatedAt          string         `json:"updated_at,omitempty"`
+	Stale              bool           `json:"stale,omitempty"`
+	Refreshing         bool           `json:"refreshing,omitempty"`
+	RefreshCooldownSec int            `json:"refresh_cooldown_sec,omitempty"`
+	Agents             []AgentQuota   `json:"agents"`
+	Machines           []MachineQuota `json:"machines,omitempty"`
+}
+
+// MachineQuota groups one machine's subscription quota snapshot so multi-machine
+// views never overwrite agents across hosts.
+type MachineQuota struct {
+	Machine            string       `json:"machine"`
+	Name               string       `json:"name"`
+	Local              bool         `json:"local,omitempty"`
+	Online             bool         `json:"online"`
 	UpdatedAt          string       `json:"updated_at,omitempty"`
 	Stale              bool         `json:"stale,omitempty"`
 	Refreshing         bool         `json:"refreshing,omitempty"`
 	RefreshCooldownSec int          `json:"refresh_cooldown_sec,omitempty"`
+	Error              string       `json:"error,omitempty"`
 	Agents             []AgentQuota `json:"agents"`
 }
 
@@ -64,10 +91,13 @@ type AgentQuota struct {
 	Status    string      `json:"status"` // "ok" | "degraded" | "optin" | "external" | "error"
 	Source    string      `json:"source,omitempty"`
 	UpdatedAt string      `json:"updated_at,omitempty"`
+	Stale     bool        `json:"stale,omitempty"`
 	Note      string      `json:"note,omitempty"`
 	LinkText  string      `json:"link_text,omitempty"`
 	LinkURL   string      `json:"link_url,omitempty"`
 	Pools     []QuotaPool `json:"pools,omitempty"`
+
+	timedOut bool // internal marker: collection hit timeout (drives 1x retry & stale cache note)
 }
 
 // QuotaPool groups related rolling windows (e.g. Antigravity Gemini vs Claude/GPT).
@@ -80,10 +110,14 @@ type QuotaPool struct {
 
 // QuotaWindow is one rolling quota window normalized to remaining percentage (0..100).
 type QuotaWindow struct {
-	ID           string  `json:"id"`
-	Label        string  `json:"label"`
-	RemainingPct int     `json:"remaining_pct"`
-	ResetsAt     *string `json:"resets_at,omitempty"`
+	ID           string   `json:"id"`
+	Label        string   `json:"label"`
+	Model        string   `json:"model,omitempty"`
+	Models       []string `json:"models,omitempty"`
+	RemainingPct int      `json:"remaining_pct"`
+	ResetsAt     *string  `json:"resets_at,omitempty"`
+	Enforcing    bool     `json:"enforcing,omitempty"`
+	Over         bool     `json:"over,omitempty"`
 }
 
 type quotaCollectorFunc func(ctx context.Context) AgentQuota
@@ -93,17 +127,27 @@ type quotaFlight struct {
 }
 
 type quotaManager struct {
-	mu              sync.Mutex
-	home            string
-	cacheDir        string
-	codexHome       string
-	claudeConfigDir string
-	now             func() time.Time
-	detect          func() []string
-	collectors      map[string]quotaCollectorFunc
-	ttl             time.Duration
-	cooldown        time.Duration
-	workerDebounce  time.Duration
+	mu                   sync.Mutex
+	home                 string
+	collieDir            string
+	cacheDir             string
+	codexHome            string
+	claudeConfigDir      string
+	pluginMgr            *LocalPluginManager
+	now                  func() time.Time
+	detect               func() []string
+	collectors           map[string]quotaCollectorFunc
+	pluginCollect        func(ctx context.Context, forceRefresh bool) []pluginQuotaProbeResult
+	pluginCollectOne     func(ctx context.Context, kind string, forceRefresh bool) (pluginQuotaProbeResult, bool)
+	ttl                  time.Duration
+	cooldown             time.Duration
+	workerDebounce       time.Duration
+	agyTimeout           time.Duration
+	codexTimeout         time.Duration
+	allRefreshTimeout    time.Duration
+	workerRefreshTimeout time.Duration
+	retryTimeout         time.Duration
+	retryBackoff         time.Duration
 
 	loaded            bool
 	snapshot          QuotaSnapshot
@@ -121,18 +165,25 @@ func newQuotaManager(home, dataDir string) *quotaManager {
 		cacheDir = filepath.Join(dataDir, "cache")
 	}
 	qm := &quotaManager{
-		home:              home,
-		cacheDir:          cacheDir,
-		codexHome:         envOr("CODEX_HOME", filepath.Join(home, ".codex")),
-		claudeConfigDir:   envOr("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude")),
-		now:               time.Now,
-		ttl:               quotaCacheTTL,
-		cooldown:          quotaRefreshCooldown,
-		workerDebounce:    quotaWorkerDebounce,
-		snapshot:          QuotaSnapshot{Agents: []AgentQuota{}},
-		lastWorkerRefresh: map[string]time.Time{},
-		agentFlights:      map[string]*quotaFlight{},
-		subs:              map[chan struct{}]struct{}{},
+		home:                 home,
+		collieDir:            dataDir,
+		cacheDir:             cacheDir,
+		codexHome:            envOr("CODEX_HOME", filepath.Join(home, ".codex")),
+		claudeConfigDir:      envOr("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude")),
+		now:                  time.Now,
+		ttl:                  quotaCacheTTL,
+		cooldown:             quotaRefreshCooldown,
+		workerDebounce:       quotaWorkerDebounce,
+		agyTimeout:           quotaAgyTimeout,
+		codexTimeout:         quotaCodexTimeout,
+		allRefreshTimeout:    quotaAllRefreshTimeout,
+		workerRefreshTimeout: quotaWorkerRefreshTimeout,
+		retryTimeout:         quotaRetryTimeout,
+		retryBackoff:         quotaRetryBackoff,
+		snapshot:             QuotaSnapshot{Agents: []AgentQuota{}},
+		lastWorkerRefresh:    map[string]time.Time{},
+		agentFlights:         map[string]*quotaFlight{},
+		subs:                 map[chan struct{}]struct{}{},
 	}
 	qm.detect = func() []string {
 		return detectQuotaAgents(qm.home)
@@ -144,6 +195,93 @@ func newQuotaManager(home, dataDir string) *quotaManager {
 		"cursor": qm.collectCursor,
 	}
 	return qm
+}
+
+func (qm *quotaManager) getAgyTimeout() time.Duration {
+	if qm != nil && qm.agyTimeout > 0 {
+		return qm.agyTimeout
+	}
+	return quotaAgyTimeout
+}
+
+func (qm *quotaManager) getCodexTimeout() time.Duration {
+	if qm != nil && qm.codexTimeout > 0 {
+		return qm.codexTimeout
+	}
+	return quotaCodexTimeout
+}
+
+func (qm *quotaManager) getAllRefreshTimeout() time.Duration {
+	if qm != nil && qm.allRefreshTimeout > 0 {
+		return qm.allRefreshTimeout
+	}
+	return quotaAllRefreshTimeout
+}
+
+func (qm *quotaManager) getWorkerRefreshTimeout() time.Duration {
+	if qm != nil && qm.workerRefreshTimeout > 0 {
+		return qm.workerRefreshTimeout
+	}
+	return quotaWorkerRefreshTimeout
+}
+
+func (qm *quotaManager) getRetryTimeout() time.Duration {
+	if qm != nil && qm.retryTimeout > 0 {
+		return qm.retryTimeout
+	}
+	return quotaRetryTimeout
+}
+
+func (qm *quotaManager) getRetryBackoff() time.Duration {
+	if qm != nil && qm.retryBackoff >= 0 {
+		return qm.retryBackoff
+	}
+	return quotaRetryBackoff
+}
+
+func (qm *quotaManager) effectivePluginManager() *LocalPluginManager {
+	if qm == nil {
+		return nil
+	}
+	if qm.pluginMgr != nil {
+		return qm.pluginMgr
+	}
+	if strings.TrimSpace(qm.collieDir) == "" {
+		return nil
+	}
+	if !isDir(filepath.Join(qm.collieDir, "plugins")) {
+		return nil
+	}
+	ss, _ := openSecretStore(qm.collieDir)
+	return newLocalPluginManager(qm.collieDir, qm.home, ss, nil, nil)
+}
+
+func (qm *quotaManager) collectPlugins(ctx context.Context, forceRefresh bool) []pluginQuotaProbeResult {
+	if qm == nil {
+		return nil
+	}
+	if qm.pluginCollect != nil {
+		return qm.pluginCollect(ctx, forceRefresh)
+	}
+	mgr := qm.effectivePluginManager()
+	if mgr == nil {
+		return nil
+	}
+	return mgr.CollectPluginQuotas(ctx, forceRefresh, qm.now())
+}
+
+func (qm *quotaManager) collectPluginOne(ctx context.Context, kind string, forceRefresh bool) (pluginQuotaProbeResult, bool) {
+	if qm == nil {
+		return pluginQuotaProbeResult{}, false
+	}
+	if qm.pluginCollectOne != nil {
+		return qm.pluginCollectOne(ctx, kind, forceRefresh)
+	}
+	mgr := qm.effectivePluginManager()
+	if mgr == nil {
+		return pluginQuotaProbeResult{}, false
+	}
+	return mgr.CollectPluginQuotaByKind(ctx, kind, forceRefresh, qm.now())
 }
 
 func detectQuotaAgents(home string) []string {
@@ -163,10 +301,13 @@ func (s *Server) quotaMgr() *quotaManager {
 	s.quotaOnce.Do(func() {
 		if s.quota == nil {
 			dir := s.quotaDir
-			if dir == "" && s.sup != nil {
-				dir = s.sup.dir
+			if dir == "" {
+				dir = s.collieDataDir()
 			}
 			s.quota = newQuotaManager(s.home, dir)
+			if s.sup != nil && s.sup.plugins != nil {
+				s.quota.pluginMgr = s.sup.plugins
+			}
 		}
 	})
 	return s.quota
@@ -181,6 +322,11 @@ func (s *Server) getQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	syncMode := r.URL.Query().Get("sync") == "1"
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("machine")), "all") {
+		snap := s.collectAllMachinesQuota(r.Context(), false, syncMode)
+		writeJSON(w, 200, snap)
+		return
+	}
 	snap := qm.Get(r.Context(), syncMode)
 	writeJSON(w, 200, snap)
 }
@@ -191,8 +337,178 @@ func (s *Server) refreshQuota(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, QuotaSnapshot{Agents: []AgentQuota{}})
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("machine")), "all") {
+		snap := s.collectAllMachinesQuota(r.Context(), true, true)
+		writeJSON(w, 200, snap)
+		return
+	}
 	snap := qm.Refresh(r.Context())
 	writeJSON(w, 200, snap)
+}
+
+func quotaMachineDisplayName(m Machine) string {
+	if a := strings.TrimSpace(m.Alias); a != "" {
+		return a
+	}
+	if n := strings.TrimSpace(m.Name); n != "" {
+		return n
+	}
+	if strings.TrimSpace(m.ID) != "" {
+		return strings.TrimSpace(m.ID)
+	}
+	return "local"
+}
+
+func nonNilAgentQuotas(in []AgentQuota) []AgentQuota {
+	if in == nil {
+		return []AgentQuota{}
+	}
+	return in
+}
+
+func (s *Server) collectAllMachinesQuota(ctx context.Context, refresh, syncMode bool) QuotaSnapshot {
+	qm := s.quotaMgr()
+	var localMachine Machine
+	var remotes []Machine
+	if s.herdr != nil {
+		for _, m := range s.herdr.Machines() {
+			if m.Local {
+				localMachine = m
+			} else if m.Online {
+				remotes = append(remotes, m)
+			}
+		}
+	}
+	if localMachine.Name == "" && !localMachine.Local {
+		localMachine = Machine{ID: "", Name: "local", Local: true, Online: true}
+	}
+
+	outMachines := make([]MachineQuota, 1+len(remotes))
+	var localSnap QuotaSnapshot
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if refresh {
+			localSnap = qm.Refresh(ctx)
+		} else {
+			localSnap = qm.Get(ctx, syncMode)
+		}
+		outMachines[0] = MachineQuota{
+			Machine:            "",
+			Name:               quotaMachineDisplayName(localMachine),
+			Local:              true,
+			Online:             true,
+			UpdatedAt:          localSnap.UpdatedAt,
+			Stale:              localSnap.Stale,
+			Refreshing:         localSnap.Refreshing,
+			RefreshCooldownSec: localSnap.RefreshCooldownSec,
+			Agents:             nonNilAgentQuotas(localSnap.Agents),
+		}
+	}()
+
+	for i, rm := range remotes {
+		wg.Add(1)
+		go func(idx int, m Machine) {
+			defer wg.Done()
+			outMachines[idx] = s.fetchRemoteMachineQuota(ctx, m, refresh, syncMode)
+		}(i+1, rm)
+	}
+	wg.Wait()
+
+	mergedUpdated := localSnap.UpdatedAt
+	anyStale := localSnap.Stale
+	anyRefreshing := localSnap.Refreshing
+	for _, mq := range outMachines[1:] {
+		if mq.Stale {
+			anyStale = true
+		}
+		if mq.Refreshing {
+			anyRefreshing = true
+		}
+		if mergedUpdated == "" && mq.UpdatedAt != "" {
+			mergedUpdated = mq.UpdatedAt
+		}
+	}
+
+	return QuotaSnapshot{
+		UpdatedAt:          mergedUpdated,
+		Stale:              anyStale,
+		Refreshing:         anyRefreshing,
+		RefreshCooldownSec: localSnap.RefreshCooldownSec,
+		Agents:             nonNilAgentQuotas(localSnap.Agents),
+		Machines:           outMachines,
+	}
+}
+
+func (s *Server) fetchRemoteMachineQuota(ctx context.Context, m Machine, refresh, syncMode bool) MachineQuota {
+	base := MachineQuota{
+		Machine: m.ID,
+		Name:    quotaMachineDisplayName(m),
+		Local:   false,
+		Online:  m.Online,
+		Agents:  []AgentQuota{},
+	}
+	if s.herdr == nil {
+		base.Error = "远端节点连接不可用"
+		return base
+	}
+	client, err := s.herdr.Client(m.ID)
+	if err != nil {
+		base.Online = false
+		base.Error = "节点离线"
+		return base
+	}
+
+	timeout := quotaRemoteFetchTimeout
+	method := http.MethodGet
+	endpoint := "http://node/api/quota"
+	if refresh {
+		timeout = quotaRemoteRefreshTimeout
+		method = http.MethodPost
+		endpoint = "http://node/api/quota/refresh"
+	} else if syncMode {
+		timeout = quotaRemoteRefreshTimeout
+		endpoint = "http://node/api/quota?sync=1"
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(rctx, method, endpoint, nil)
+	if err != nil {
+		base.Error = "构建节点请求失败"
+		return base
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		dur := time.Since(start).Round(time.Millisecond)
+		timedOut := errors.Is(rctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
+		log.Printf("quota remote machine=%s refresh=%v dur=%s timed_out=%v err=%v", m.ID, refresh, dur, timedOut, err)
+		if timedOut {
+			base.Error = "节点额度查询超时"
+		} else {
+			base.Error = "节点额度查询失败"
+		}
+		return base
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		base.Error = fmt.Sprintf("节点返回 HTTP %d", resp.StatusCode)
+		return base
+	}
+	var snap QuotaSnapshot
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&snap); err != nil {
+		base.Error = "解析节点额度响应失败"
+		return base
+	}
+	base.UpdatedAt = snap.UpdatedAt
+	base.Stale = snap.Stale
+	base.Refreshing = snap.Refreshing
+	base.RefreshCooldownSec = snap.RefreshCooldownSec
+	base.Agents = nonNilAgentQuotas(snap.Agents)
+	return base
 }
 
 func (s *Server) onWorkerSettledQuota(kind string) {
@@ -260,7 +576,7 @@ func (qm *quotaManager) Get(ctx context.Context, syncMode bool) QuotaSnapshot {
 		fl := &quotaFlight{done: make(chan struct{})}
 		qm.inFlight = fl
 		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			bgCtx, cancel := context.WithTimeout(context.Background(), qm.getAllRefreshTimeout())
 			defer cancel()
 			qm.executeAllRefresh(bgCtx, fl)
 		}()
@@ -296,8 +612,8 @@ func (qm *quotaManager) Refresh(ctx context.Context) QuotaSnapshot {
 }
 
 // OnWorkerSettled refreshes quota for the settled worker kind without blocking
-// the caller. Codex and Claude try 0ms local reads first; Antigravity is
-// debounced to at least quotaWorkerDebounce (5m) between automatic CLI probes.
+// the caller. Codex and Claude try 0ms local reads first; Antigravity and local
+// plugins are debounced to at least quotaWorkerDebounce (5m) between automatic probes.
 func (qm *quotaManager) OnWorkerSettled(kind string) {
 	k := normalizeQuotaKind(kind)
 	if k == "" {
@@ -306,14 +622,15 @@ func (qm *quotaManager) OnWorkerSettled(kind string) {
 	qm.mu.Lock()
 	qm.ensureLoadedLocked()
 	now := qm.now()
-	if _, ok := qm.collectors[k]; !ok {
+	_, isBuiltin := qm.collectors[k]
+	if !isBuiltin && qm.pluginCollectOne == nil && qm.effectivePluginManager() == nil {
 		qm.mu.Unlock()
 		return
 	}
-	// Fast 0ms local path for codex/claude, or debounced CLI probe for agy/codex.
+	// Fast 0ms local path for codex/claude, or debounced CLI/plugin probe for agy/codex/plugins.
 	lastAuto := qm.lastWorkerRefresh[k]
 	canProbeCLI := now.Sub(lastAuto) >= qm.workerDebounce
-	if k == "agy" && !canProbeCLI {
+	if (k == "agy" || !isBuiltin) && !canProbeCLI {
 		qm.mu.Unlock()
 		return
 	}
@@ -337,30 +654,60 @@ func (qm *quotaManager) OnWorkerSettled(kind string) {
 			close(fl.done)
 			qm.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), qm.getWorkerRefreshTimeout())
 		defer cancel()
-		var res AgentQuota
+		if !isBuiltin {
+			start := time.Now()
+			pr, ok := qm.collectPluginOne(ctx, k, true)
+			attempts := 1
+			if ok && pr.TimedOut && pr.ProbeFailed && !pr.HasQuota && ctx.Err() == nil {
+				if qm.sleepRetryBackoff(ctx) {
+					attempts = 2
+					rctx, rcancel := context.WithTimeout(ctx, qm.getRetryTimeout())
+					pr, ok = qm.collectPluginOne(rctx, k, true)
+					rcancel()
+				}
+			}
+			if !ok || !pr.HasQuota {
+				return
+			}
+			keptCache := qm.mergeAgentResult(pr.Quota.Kind, pr.Quota)
+			log.Printf("quota collect trigger=worker kind=%s status=%s source=%s dur=%s attempts=%d timed_out=%v kept_cache=%v",
+				pr.Quota.Kind, pr.Quota.Status, pr.Quota.Source, time.Since(start).Round(time.Millisecond), attempts, pr.TimedOut, keptCache)
+			return
+		}
+		var (
+			res      AgentQuota
+			dur      time.Duration
+			attempts int
+			timedOut bool
+		)
 		switch k {
 		case "codex":
 			if local, ok := qm.collectCodexRolloutOnly(); ok {
-				res = local
+				res, attempts = local, 1
 			} else if canProbeCLI {
-				res = qm.collectors[k](ctx)
+				res, dur, attempts, timedOut = qm.runCollectorWithRetry(ctx, k, qm.collectors[k])
 			} else {
 				return
 			}
 		case "claude":
 			if local, ok := qm.collectClaudeLocalOnly(); ok {
-				res = local
+				res, attempts = local, 1
 			} else if canProbeCLI {
-				res = qm.collectors[k](ctx)
+				res, dur, attempts, timedOut = qm.runCollectorWithRetry(ctx, k, qm.collectors[k])
 			} else {
 				return
 			}
 		default:
-			res = qm.collectors[k](ctx)
+			res, dur, attempts, timedOut = qm.runCollectorWithRetry(ctx, k, qm.collectors[k])
 		}
-		qm.mergeAgentResult(k, res)
+		if res.Kind == "" {
+			return
+		}
+		keptCache := qm.mergeAgentResult(k, res)
+		log.Printf("quota collect trigger=worker kind=%s status=%s source=%s dur=%s attempts=%d timed_out=%v kept_cache=%v",
+			k, res.Status, res.Source, dur.Round(time.Millisecond), attempts, timedOut, keptCache)
 	}()
 }
 
@@ -383,7 +730,7 @@ func (qm *quotaManager) runAllSingleflight(ctx context.Context) QuotaSnapshot {
 
 	// Run with a bounded context decoupled from short client disconnects so
 	// singleflight completes cleanly, while still respecting caller cancellation.
-	runCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	runCtx, cancel := context.WithTimeout(context.Background(), qm.getAllRefreshTimeout())
 	done := make(chan struct{})
 	go func() {
 		defer cancel()
@@ -401,6 +748,54 @@ func (qm *quotaManager) runAllSingleflight(ctx context.Context) QuotaSnapshot {
 	return qm.viewLocked(qm.now())
 }
 
+func isQuotaTimeoutResult(ag AgentQuota) bool {
+	if ag.timedOut {
+		return true
+	}
+	if ag.Status != "error" {
+		return false
+	}
+	low := strings.ToLower(ag.Note)
+	return strings.Contains(low, "timeout") || strings.Contains(low, "timed out") ||
+		strings.Contains(low, "deadline") || strings.Contains(ag.Note, "超时")
+}
+
+func (qm *quotaManager) sleepRetryBackoff(ctx context.Context) bool {
+	delay := qm.getRetryBackoff()
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (qm *quotaManager) runCollectorWithRetry(ctx context.Context, kind string, collect quotaCollectorFunc) (AgentQuota, time.Duration, int, bool) {
+	start := time.Now()
+	res := collect(ctx)
+	attempts := 1
+	timedOut := isQuotaTimeoutResult(res)
+	if res.Status == "error" && timedOut && ctx.Err() == nil {
+		log.Printf("quota collect retry kind=%s attempt=1 dur=%s timed_out=true", kind, time.Since(start).Round(time.Millisecond))
+		if qm.sleepRetryBackoff(ctx) {
+			attempts = 2
+			rctx, cancel := context.WithTimeout(ctx, qm.getRetryTimeout())
+			retryRes := collect(rctx)
+			cancel()
+			if retryRes.Kind != "" {
+				res = retryRes
+			}
+			timedOut = isQuotaTimeoutResult(res)
+		}
+	}
+	return res, time.Since(start), attempts, timedOut
+}
+
 func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) {
 	defer func() {
 		qm.mu.Lock()
@@ -412,21 +807,16 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 	}()
 
 	installed := qm.detect()
-	if len(installed) == 0 {
-		now := qm.now().UTC()
-		qm.mu.Lock()
-		qm.snapshot = QuotaSnapshot{
-			UpdatedAt: now.Format(time.RFC3339),
-			Agents:    []AgentQuota{},
-		}
-		qm.fetchedAt = now
-		qm.saveDiskLocked()
-		qm.notifyLocked()
-		qm.mu.Unlock()
-		return
-	}
 
-	results := make([]AgentQuota, len(installed))
+	type collectOutcome struct {
+		agent    AgentQuota
+		dur      time.Duration
+		attempts int
+		timedOut bool
+	}
+	outcomes := make([]collectOutcome, len(installed))
+	var pluginResults []pluginQuotaProbeResult
+
 	var wg sync.WaitGroup
 	for i, k := range installed {
 		fn, ok := qm.collectors[k]
@@ -436,9 +826,34 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 		wg.Add(1)
 		go func(idx int, kind string, collect quotaCollectorFunc) {
 			defer wg.Done()
-			results[idx] = collect(ctx)
+			ag, dur, attempts, timedOut := qm.runCollectorWithRetry(ctx, kind, collect)
+			outcomes[idx] = collectOutcome{agent: ag, dur: dur, attempts: attempts, timedOut: timedOut}
 		}(i, k, fn)
 	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pluginResults = qm.collectPlugins(ctx, true)
+		// Perform 1 short retry for timed-out local plugin probes.
+		for i := range pluginResults {
+			pr := pluginResults[i]
+			if !pr.TimedOut || !pr.ProbeFailed || pr.HasQuota || ctx.Err() != nil {
+				continue
+			}
+			log.Printf("quota collect retry kind=%s source=plugin attempt=1 dur=%s timed_out=true", pr.Kind, pr.Duration.Round(time.Millisecond))
+			if !qm.sleepRetryBackoff(ctx) {
+				break
+			}
+			rctx, cancel := context.WithTimeout(ctx, qm.getRetryTimeout())
+			retried, ok := qm.collectPluginOne(rctx, pr.Kind, true)
+			cancel()
+			if ok {
+				retried.Duration += pr.Duration
+				pluginResults[i] = retried
+			}
+		}
+	}()
 	wg.Wait()
 
 	now := qm.now().UTC()
@@ -447,13 +862,77 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 	for _, a := range qm.snapshot.Agents {
 		prevByKind[a.Kind] = a
 	}
-	merged := make([]AgentQuota, 0, len(results))
-	for _, cur := range results {
-		if cur.Kind == "" {
+
+	type pendingEntry struct {
+		cur      AgentQuota
+		dur      time.Duration
+		attempts int
+		timedOut bool
+	}
+	byKind := make(map[string]int, len(outcomes)+len(pluginResults))
+	pending := make([]pendingEntry, 0, len(outcomes)+len(pluginResults))
+
+	for _, oc := range outcomes {
+		if oc.agent.Kind == "" {
 			continue
 		}
-		merged = append(merged, reconcileQuotaAgent(prevByKind[cur.Kind], cur, now))
+		byKind[oc.agent.Kind] = len(pending)
+		pending = append(pending, pendingEntry{
+			cur:      oc.agent,
+			dur:      oc.dur,
+			attempts: oc.attempts,
+			timedOut: oc.timedOut,
+		})
 	}
+
+	for _, pr := range pluginResults {
+		if pr.HasQuota && pr.Quota.Kind != "" {
+			if idx, exists := byKind[pr.Quota.Kind]; exists {
+				// Allow a plugin returning live numeric quota to enrich a degraded/optin/external/error built-in entry.
+				existing := pending[idx].cur
+				if (existing.Status != "ok" || len(existing.Pools) == 0) && pr.Quota.Status == "ok" && len(pr.Quota.Pools) > 0 {
+					pending[idx] = pendingEntry{cur: pr.Quota, dur: pr.Duration, attempts: 1, timedOut: pr.TimedOut}
+				}
+				continue
+			}
+			byKind[pr.Quota.Kind] = len(pending)
+			pending = append(pending, pendingEntry{cur: pr.Quota, dur: pr.Duration, attempts: 1, timedOut: pr.TimedOut})
+			continue
+		}
+		if pr.ProbeFailed && pr.Kind != "" {
+			if _, exists := byKind[pr.Kind]; exists {
+				continue
+			}
+			if prev, hadPrev := prevByKind[pr.Kind]; hadPrev && prev.Source == "plugin" && prev.Status == "ok" && len(prev.Pools) > 0 {
+				errNote := orStr(pr.ErrNote, "读取插件额度超时")
+				byKind[pr.Kind] = len(pending)
+				pending = append(pending, pendingEntry{
+					cur: AgentQuota{
+						Kind:      pr.Kind,
+						Name:      orStr(prev.Name, pr.Name),
+						Status:    "error",
+						Source:    "plugin",
+						UpdatedAt: now.Format(time.RFC3339),
+						Note:      errNote,
+						timedOut:  pr.TimedOut,
+					},
+					dur:      pr.Duration,
+					attempts: 1,
+					timedOut: pr.TimedOut,
+				})
+			}
+		}
+	}
+
+	merged := make([]AgentQuota, 0, len(pending))
+	for _, pe := range pending {
+		reconciled, keptCache := reconcileQuotaAgent(prevByKind[pe.cur.Kind], pe.cur, now)
+		merged = append(merged, reconciled)
+		log.Printf("quota collect trigger=all kind=%s status=%s source=%s dur=%s attempts=%d timed_out=%v kept_cache=%v",
+			reconciled.Kind, reconciled.Status, reconciled.Source, pe.dur.Round(time.Millisecond), pe.attempts, pe.timedOut, keptCache)
+	}
+	sortAgentQuotas(merged)
+
 	qm.snapshot = QuotaSnapshot{
 		UpdatedAt: now.Format(time.RFC3339),
 		Agents:    merged,
@@ -464,9 +943,9 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 	qm.mu.Unlock()
 }
 
-func (qm *quotaManager) mergeAgentResult(kind string, cur AgentQuota) {
+func (qm *quotaManager) mergeAgentResult(kind string, cur AgentQuota) bool {
 	if cur.Kind == "" {
-		return
+		return false
 	}
 	now := qm.now().UTC()
 	qm.mu.Lock()
@@ -483,35 +962,53 @@ func (qm *quotaManager) mergeAgentResult(kind string, cur AgentQuota) {
 	if idx >= 0 {
 		prev = qm.snapshot.Agents[idx]
 	}
-	next := reconcileQuotaAgent(prev, cur, now)
+	next, keptCache := reconcileQuotaAgent(prev, cur, now)
 	if idx >= 0 {
 		qm.snapshot.Agents[idx] = next
 	} else {
 		qm.snapshot.Agents = append(qm.snapshot.Agents, next)
-		sort.SliceStable(qm.snapshot.Agents, func(i, j int) bool {
-			return quotaKindRank(qm.snapshot.Agents[i].Kind) < quotaKindRank(qm.snapshot.Agents[j].Kind)
-		})
+		sortAgentQuotas(qm.snapshot.Agents)
 	}
 	qm.snapshot.UpdatedAt = now.Format(time.RFC3339)
 	qm.fetchedAt = now
 	qm.saveDiskLocked()
 	qm.notifyLocked()
+	return keptCache
 }
 
 // reconcileQuotaAgent preserves previous valid pools on transient errors so a
-// CLI timeout never wipes known quota numbers.
-func reconcileQuotaAgent(prev, cur AgentQuota, now time.Time) AgentQuota {
+// CLI or plugin timeout never wipes known quota numbers, while explicitly
+// flagging the preserved cache as stale.
+func reconcileQuotaAgent(prev, cur AgentQuota, now time.Time) (AgentQuota, bool) {
 	if cur.UpdatedAt == "" {
 		cur.UpdatedAt = now.Format(time.RFC3339)
 	}
 	if cur.Status == "error" && prev.Status == "ok" && len(prev.Pools) > 0 {
 		kept := cloneAgentQuota(prev)
+		kept.Stale = true
 		if kept.Note == "" {
-			kept.Note = "最近刷新超时，保留上次缓存"
+			if isQuotaTimeoutResult(cur) {
+				kept.Note = "最近刷新超时，保留上次缓存"
+			} else {
+				kept.Note = "最近刷新失败，保留上次缓存"
+			}
 		}
-		return kept
+		return kept, true
 	}
-	return cur
+	if cur.Status == "ok" {
+		cur.Stale = false
+	}
+	return cur, false
+}
+
+func sortAgentQuotas(agents []AgentQuota) {
+	sort.SliceStable(agents, func(i, j int) bool {
+		ri, rj := quotaKindRank(agents[i].Kind), quotaKindRank(agents[j].Kind)
+		if ri != rj {
+			return ri < rj
+		}
+		return agents[i].Kind < agents[j].Kind
+	})
 }
 
 func quotaKindRank(kind string) int {
@@ -524,7 +1021,8 @@ func quotaKindRank(kind string) int {
 }
 
 func normalizeQuotaKind(kind string) string {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
+	low := strings.ToLower(strings.TrimSpace(kind))
+	switch low {
 	case "agy", "antigravity":
 		return "agy"
 	case "codex":
@@ -534,6 +1032,9 @@ func normalizeQuotaKind(kind string) string {
 	case "cursor", "cursor-agent":
 		return "cursor"
 	default:
+		if low != "" && pluginIDRe.MatchString(low) && !pluginReservedID[low] {
+			return low
+		}
 		return ""
 	}
 }
@@ -605,6 +1106,9 @@ func cloneAgentQuota(a AgentQuota) AgentQuota {
 				cp.Windows = make([]QuotaWindow, len(p.Windows))
 				for j, w := range p.Windows {
 					cw := w
+					if len(w.Models) > 0 {
+						cw.Models = slices.Clone(w.Models)
+					}
 					if w.ResetsAt != nil {
 						s := *w.ResetsAt
 						cw.ResetsAt = &s
@@ -702,7 +1206,7 @@ func (qm *quotaManager) collectAgy(ctx context.Context) AgentQuota {
 	if bin == "" {
 		return AgentQuota{}
 	}
-	cctx, cancel := context.WithTimeout(ctx, quotaCLITimeout)
+	cctx, cancel := context.WithTimeout(ctx, qm.getAgyTimeout())
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, "-p", "/usage", "--output-format", "json")
 	cmd.WaitDelay = 500 * time.Millisecond
@@ -710,6 +1214,12 @@ func (qm *quotaManager) collectAgy(ctx context.Context) AgentQuota {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if errors.Is(cctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return AgentQuota{
+			Kind: "agy", Name: "Antigravity", Status: "error", Source: "cli",
+			UpdatedAt: nowStr, Note: "读取额度超时", timedOut: true,
+		}
+	}
 	exitCode := 0
 	if err != nil {
 		var ee *exec.ExitError
@@ -1012,10 +1522,11 @@ func (qm *quotaManager) collectCodex(ctx context.Context) AgentQuota {
 	if bin == "" {
 		return AgentQuota{}
 	}
-	cctx, cancel := context.WithTimeout(ctx, quotaCLITimeout)
+	cctx, cancel := context.WithTimeout(ctx, qm.getCodexTimeout())
 	defer cancel()
 
 	raw, err := fetchCodexAppServerRateLimits(cctx, bin)
+	timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 	if err == nil && len(raw) > 0 {
 		ag := parseCodexAppServerRateLimits(raw, nowStr)
 		if ag.Status == "ok" {
@@ -1031,9 +1542,13 @@ func (qm *quotaManager) collectCodex(ctx context.Context) AgentQuota {
 	if local, ok := qm.collectCodexRolloutOnly(); ok {
 		return local
 	}
+	note := "读取 Codex 额度超时或服务不可用"
+	if timedOut {
+		note = "读取 Codex 额度超时"
+	}
 	return AgentQuota{
 		Kind: "codex", Name: "Codex", Status: "error", Source: "app-server",
-		UpdatedAt: nowStr, Note: "读取 Codex 额度超时或服务不可用",
+		UpdatedAt: nowStr, Note: note, timedOut: timedOut,
 	}
 }
 

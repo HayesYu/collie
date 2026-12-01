@@ -1295,10 +1295,10 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		if reTarget != nil {
 			// #t17337 Rule 1: quoted text reply settles the referenced --opt or --check card.
 			sp.resolveQuotedPendingLocked(reTarget, thread, text, now, false)
-		} else if re == nil {
+		} else if re == nil && strings.TrimSpace(ev.ReEntryID) == "" {
 			// #t17337 Rule 2: unquoted reply gently recedes ONLY an immediately
-			// preceding --opt card sent within 5 minutes (keeping buttons clickable).
-			recededID = sp.recedeAdjacentOptionLocked(thread, beforeIdx, now)
+			// preceding same-topic --opt card sent within 5 minutes (keeping buttons clickable).
+			recededID = sp.recedeAdjacentOptionLocked(thread, beforeIdx, e, now)
 		}
 		if re != nil {
 			if re.Who == "你" {

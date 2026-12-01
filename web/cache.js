@@ -217,6 +217,9 @@
     if (e.in_place) out.in_place = true;
     if (e.check) out.check = true;
     if (e.no_copy_open) out.no_copy_open = true;
+    if (typeof e.topic === "string" && e.topic.trim()) {
+      out.topic = clipChars(e.topic.trim(), 64);
+    }
     if (e.client_msg_id) out.client_msg_id = String(e.client_msg_id);
     if (typeof e.claps === "number" && e.claps > 0) out.claps = e.claps;
     if (typeof e.source_label === "string" && e.source_label.trim()) {
@@ -269,6 +272,12 @@
       status: String(w.status || ""),
     };
     if (w.label) out.label = String(w.label);
+    if (typeof w.topic === "string" && w.topic.trim()) {
+      out.topic = clipChars(w.topic.trim(), 64);
+    }
+    if (typeof w.origin_entry === "string" && w.origin_entry.trim()) {
+      out.origin_entry = w.origin_entry.trim();
+    }
     if (w.kind) out.kind = String(w.kind);
     if (w.pane_id) out.pane_id = String(w.pane_id);
     if (w.workspace_id) out.workspace_id = String(w.workspace_id);

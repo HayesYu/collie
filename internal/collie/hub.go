@@ -47,6 +47,9 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		switch {
 		case r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/agent-plugins", r.URL.Path == "/api/quota", r.URL.Path == "/api/quota/refresh", r.URL.Path == "/api/trust", r.URL.Path == "/api/update":
 			machine = r.URL.Query().Get("machine")
+			if (r.URL.Path == "/api/quota" || r.URL.Path == "/api/quota/refresh") && strings.EqualFold(strings.TrimSpace(machine), "all") {
+				machine = ""
+			}
 		case r.URL.Path == "/api/agents" && r.Method == "POST":
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 			var b struct {

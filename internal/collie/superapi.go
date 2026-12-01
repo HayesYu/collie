@@ -476,10 +476,10 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		if reTarget != nil {
 			// #t17337 Rule 1: quoted text reply settles the referenced --opt or --check card.
 			sp.resolveQuotedPendingLocked(reTarget, mainThread, body.Text, now, isInPlace)
-		} else if re == nil {
+		} else if re == nil && reRef == "" {
 			// #t17337 Rule 2: unquoted reply gently recedes ONLY an immediately
-			// preceding --opt card sent within 5 minutes (keeping buttons clickable).
-			recededID = sp.recedeAdjacentOptionLocked(mainThread, beforeIdx, now)
+			// preceding same-topic --opt card sent within 5 minutes (keeping buttons clickable).
+			recededID = sp.recedeAdjacentOptionLocked(mainThread, beforeIdx, e, now)
 		}
 		if re != nil { // which message they mean: Collie need not guess
 			if re.Who == "你" {
@@ -639,6 +639,7 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		Text          string   `json:"text"`
 		Thread        string   `json:"thread"`
 		Re            string   `json:"re"`
+		Topic         string   `json:"topic"`
 		Options       []string `json:"options"`
 		Files         []string `json:"files"`
 		Check         bool     `json:"check"`
@@ -654,12 +655,15 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "empty reply"})
 		return
 	}
-	e, warn := s.sup.ReplyWithSource(body.Thread, body.Text, body.Re, body.Options, body.Check, body.Files, SourceMeta{
+	e, warn := s.sup.ReplyWithTopic(body.Thread, body.Text, body.Re, body.Options, body.Check, body.Files, SourceMeta{
 		Label:   body.SourceLabel,
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,
-	}, body.NoCopyOpen)
+	}, body.NoCopyOpen, body.Topic)
 	res := map[string]any{"ok": true, "entry": e.ID}
+	if e.Topic != "" {
+		res["topic"] = e.Topic
+	}
 	if warn != "" {
 		res["warning"] = warn
 	}
@@ -966,11 +970,13 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		Subscribe *bool   `json:"subscribe"`
 		Resume    string  `json:"resume"` // a stopped worker to carry on from
 		Origin    string  `json:"origin"` // optional originating trigger or entry id
+		Topic     string  `json:"topic"`  // optional short topic title for thread grouping
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	body.Label = cleanWorkerLabel(body.Label)
+	body.Topic = cleanTopic(body.Topic)
 	session := ""
 	if body.Resume != "" {
 		old, err := s.sup.resumeFrom(body.Resume)
@@ -987,6 +993,9 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.Label == "" {
 			body.Label = old.Label
+		}
+		if body.Topic == "" {
+			body.Topic = cleanTopic(old.Topic)
 		}
 		if body.Model == "" && body.Effort == "" {
 			body.Model, body.Effort = old.Model, old.Effort
@@ -1024,7 +1033,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	} else if body.Machine != nil {
 		machine = s.machineByName(*body.Machine)
 	}
-	wk, started, err := s.sup.Spawn(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.Label, body.By, machine, body.Model, body.Effort, sub, session, body.Origin)
+	wk, started, err := s.sup.SpawnWithTopic(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.Label, body.By, machine, body.Model, body.Effort, sub, session, body.Origin, body.Topic)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
@@ -1045,6 +1054,9 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		"note": "its agent is starting; you will get a [collie] event when it reports, finishes, gets blocked or fails. Tell the human it is on its way, not that it is done"}
 	if wk.Label != "" {
 		res["label"] = wk.Label
+	}
+	if wk.Topic != "" {
+		res["topic"] = wk.Topic
 	}
 	if wk.OriginEntry != "" {
 		res["origin_entry"] = wk.OriginEntry
@@ -1723,6 +1735,20 @@ func (s *Server) superHandover(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- integrations
 
+// hookBaseURL returns the hub's best non-loopback HTTP(S) base URL for
+// external webhook callers (CI, cron scripts, monitors). Reuses peerAddrs so
+// explicit -url / COLLIE_URL, non-loopback request hosts, and detected LAN
+// addresses follow the same sanitization and priority rules. Returns "" when
+// only loopback addresses exist so callers fall back to location.origin.
+func (s *Server) hookBaseURL(r *http.Request) string {
+	for _, a := range s.peerAddrs(r) {
+		if classifyPeerAddr(a) != peerAddrLoopback {
+			return a
+		}
+	}
+	return ""
+}
+
 func (s *Server) superIntegrations(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	var list []IntegrationView
@@ -1736,7 +1762,7 @@ func (s *Server) superIntegrations(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Lock()
 	st := sp.st.Settings
 	sp.mu.Unlock()
-	writeJSONETag(w, r, map[string]any{
+	resp := map[string]any{
 		"integrations": list,
 		"summary":      sum,
 		"hook_key":     s.hookKey(),
@@ -1746,7 +1772,11 @@ func (s *Server) superIntegrations(w http.ResponseWriter, r *http.Request) {
 			"always_notify":  st.AlwaysNotify,
 			"notify_level":   st.NotifyLevel,
 		},
-	})
+	}
+	if base := s.hookBaseURL(r); base != "" {
+		resp["hook_base_url"] = base
+	}
+	writeJSONETag(w, r, resp)
 }
 
 func (s *Server) superSaveIntegration(w http.ResponseWriter, r *http.Request) {

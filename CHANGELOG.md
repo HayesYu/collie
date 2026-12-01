@@ -4,6 +4,47 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.31 (2026-12-02)
+
+### Highlights
+
+- **Router Topic Tagging, 3-Tier Unclosed Topic Pinning & Cross-Topic Pending Safety (`internal/collie/{cli.go,db.go,dup_opts.go,integration.go,memory.go,smart_pending.go,store.go,super.go,superapi.go,router_topic_test.go,unclosed_topic_cue_test.go}`, `web/{app.js,app.css,cache.js,i18n.js}`, `docs/demo/`)**:
+  - Added lightweight model-driven topic tagging (`--topic "short title"` on `collie reply` and `collie spawn`, persisted as optional single-line `<= 64`-rune `topic` on `Entry` and `Worker` with zero new SQLite tables): auto-backbinds untagged originating messages via copy-on-write, inherits/preserves `Worker.Topic` across `spawn --resume`, logs `[topic: ...]` in `memory/messages.md` across router rotations, and upgrades `computeReplyThreads` to merge unquoted follow-ups and linked workers chronologically in place without full drawer rebuilds while preserving full fallback for untagged chains.
+  - Added 3-tier pinning and restrained status cues in Sidebar Threads: Tier 0 (unclosed `--opt` / `--check` pending, DESC activity) > Tier 1 (active running workers, DESC) > Tier 2 (settled history), scanning all thread entries for pending cues (`Needs decision` / `待拍板` vs `To do` / `待处理`) and rebuilding cues cleanly on live language switches.
+  - Prioritized topic titles (`<topic> · Needs decision / To do`) in both collapsed `#pending-bar` and expanded `#pending-list`, and hardened `smart_pending` / `dup_opts` across backend and frontend optimistic checks so unquoted or cross-topic messages never prematurely dismiss or supersede another topic's open `--opt` / `--check` cards.
+- **Rich Visuals: Outside Code/Diff Micro-Slot, Grayscale Mermaid Theme & Safe Adaptive Pure-CSS Animated SVG (`web/{app.js,app.css,i18n.js}`, `internal/collie/{cli.go,rich_visuals_test.go,chat_render_perf_test.go,mobile_expand_anim_fps_test.go}`, `docs/demo/`)**:
+  - Moved code language tags, Diff stats, and frameless copy micro-buttons into an outside top-right `.md-code-bar` slot above `.md-code-surface` (zero code overlap, symmetric padding, warm light `#f6f6f5` / deep graphite `#161619` surfaces, default soft-wrap), and converged Diff `@@` hunks and headers to neutral grays with 2px full-height semantic left rails and hanging `+/-` indents.
+  - Refined Border Collie Light and Linear Deep Graphite Dark three-tier grayscale Mermaid themes with dashed subgraphs and low-specificity `:where()` defaults so author `classDef` status nodes remain intact.
+  - Exposed all 15 `--collie-*` semantic theme variables on `:root` (inlined on SVG export), hardened SVG sanitization with a strict SVG-namespace element/attribute allowlist (blocking `<script>`/`<foreignObject>`/`<image>`/`<feImage>`/`on*`/external URLs, stripping CSS comments and decoding hex escapes before scoping `[data-svg-scope]`, IDs, compositor-only `@keyframes`, and safe SMIL subsets), added accessible pause/play micro-buttons with 360px offscreen `IntersectionObserver` auto-pause and `prefers-reduced-motion` freeze, and centered non-scrollable inline SVGs (`.rv-svg-stage`) to scale responsively across reading columns with portrait height capped at `min(68dvh, 560px)`.
+- **Subscription Quota Resilience, Generic Plugin Quota Protocol, Freshness UI & Multi-Machine Aggregation (`internal/collie/{quota.go,local_plugins.go,hub.go,quota_test.go}`, `web/{quota.js,quota.css,app.js,i18n.js}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Relaxed CLI quota collection timeouts (`agy` 40s, `codex` 35s, full/worker refresh `>= 65s`), classified SIGKILL deadline expirations accurately as timeouts with 1 short retry and structured per-agent collection metrics, and preserved cached data instead of clobbering fresh snapshots on transient probe errors.
+  - Extended the generic local plugin `status_cmd` JSON contract with an optional `quota` payload so enabled local plugins can report subscription/gateway quota pools and windows directly into `/api/quota` (`source: "plugin"`), pinning top-level alerts when any active window reaches `remaining_pct <= 0` or `over == true`.
+  - Surfaced per-agent `updated_at` timestamps and restrained stale badges (`>= 10m` or timeout-preserved cache) in the quota popover, eliminated cross-engine silent fallback in the quota ring/menu (explicitly showing untracked/unavailable state and labeling engine names in global views), and added Hub multi-machine quota aggregation (`GET /api/quota?machine=all`, `POST /api/quota/refresh?machine=all`) grouped per online machine while preserving remote machine groups across local SSE pushes.
+- **Calm Router Signals, Human-First Event Queue & Concise `ROUTER.md` (`internal/collie/{background.go,super.go,worker_error.go,cli.go,calm_router_signal_test.go,dream_test.go}`)**:
+  - Expanded terminal status-footer detection for running background tasks, shells, terminals, subagents, and timers (skipping box borders and prose above the prompt), transitioning workers with active background work into `waiting` without noisy mid-turn `finished a turn` router wakes while periodically re-checking so silent background completions, reports, `BLOCKED` dialogs, API errors, and exits are never missed.
+  - Prioritized human `chat:main` messages ahead of urgent worker/system events and low-priority background pings before the 20-event batch cap (deferring fresh low-priority pings when human chat is queued, with a 3-minute anti-starvation ceiling) and delivered human router turns ahead of worker RPCs.
+  - Tightened `ROUTER.md` guidance so `--opt` focuses on decisions and worthwhile one-tap next steps while low-risk in-scope steps run directly, paired waiting tasks with follow-up timers, and encouraged concise Mermaid / adaptive pure-CSS SVG visuals over bullet walls within existing byte budgets.
+- **Copy-Open & `--check` Single-Row Ergonomics, Managed Plugin Deduplication & Reachable Webhook URL (`internal/collie/{local_plugins.go,agent_plugin.go,gitforge_cli.go,superapi.go,source_badge_test.go,local_plugins_test.go,hook_base_url_test.go}`, `web/{app.js,app.css}`, `docs/demo/`)**:
+  - Unified unfinished pure `--check` todos that also have a copy-open target into a single-row `.reply-opts.reply-check-co` layout (monochrome primary copy-open capsule + borderless inline `Mark as done`), silently auto-dismissing the pure `--check` todo on copy-open click with zero row rebuilds or vertical shift, and normalized trailing `— Collie` signatures onto their own double-newline paragraph.
+  - Canonicalized `provider_file` / `agent_file` paths in local plugin manifests before emitting `duplicate_warning` so plugins explicitly managing legacy `~/.collie/{providers,agents}/*.json` files do not trigger false warnings while preserving warnings for unmanaged duplicates.
+  - Preferred the hub's non-loopback reachable HTTP(S) base URL (`hook_base_url`) for local script `/hooks/ci` endpoints and `Copy AI prompt` when viewing the Web UI through a local loopback reverse proxy.
+
+### Client / API Changes
+
+- **Generic Local Plugin `quota` Protocol (new, additive, backward compatible)**:
+  - Local plugin `status_cmd` stdout JSON now supports an optional `quota` object (`kind`, `name`, `status`, `plan`, `note`, `link_text`, `link_url`, `updated_at`, `pools`, `windows` with `id`, `label`, `model`, `models`, `remaining_pct`, `reset_at` / `resets_at`, `enforcing`, `over`). Enabled plugins emitting `quota` are automatically collected into `/api/quota` with `source: "plugin"` and preserved across transient probe failures.
+- **Multi-Machine Quota Aggregation & Freshness Fields (new/additive, backward compatible)**:
+  - `GET /api/quota?machine=all` and `POST /api/quota/refresh?machine=all` aggregate quota snapshots across the local hub and connected online nodes, returning optional `machines[]` (`machine`, `name`, `local`, `online`, `updated_at`, `stale`, `refreshing`, `refresh_cooldown_sec`, `error`, `agents`) alongside local `agents` for backward compatibility. Single-machine `GET /api/quota`, `GET /api/quota?machine=<id>`, and `POST /api/quota/refresh` remain unchanged.
+  - Added optional fields on `/api/quota` items: `AgentQuota.stale` (`bool`, `omitempty`) and `QuotaWindow.{model, models, enforcing, over}` (`omitempty`).
+- **Optional Router Topic Tagging (additive, backward compatible)**:
+  - `Entry` (`GET /api/super`, `GET /api/super/earlier`, `GET /api/super/thread`, `GET /api/super/search`, SSE `super` snapshots) and `Worker` (`GET /api/super`, SSE `super` snapshots) add optional string field `topic` (`omitempty`).
+  - `POST /api/super/reply` and `POST /api/super/spawn` accept optional request field `topic` (`string`) and return optional response field `topic` when non-empty; CLI adds `collie reply --topic` and `collie spawn --topic`.
+- **Integrations Reachable Webhook Base URL (additive, backward compatible)**:
+  - `GET /api/super/integrations` adds optional string field `hook_base_url` carrying the hub's preferred non-loopback HTTP(S) base URL (omitted when only loopback addresses are available).
+- **Breaking changes**: None (all new routes/query parameters, optional JSON fields, plugin `quota` contract, and CLI flags are strictly additive and backward compatible).
+
+---
+
 ## v0.3.30 (2026-12-01)
 
 ### Highlights

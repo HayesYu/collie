@@ -663,12 +663,8 @@
 
   let demoQuotaUpdatedAt = ago(2);
   let demoQuotaLastManual = 0;
-  const demoQuota = () => ({
-    updated_at: demoQuotaUpdatedAt,
-    stale: false,
-    refreshing: false,
-    refresh_cooldown_sec: demoQuotaLastManual ? Math.max(0, Math.ceil((demoQuotaLastManual + 30000 - Date.now()) / 1000)) : 0,
-    agents: [
+  const demoQuota = (allMachines = false) => {
+    const localAgents = [
       {
         kind: "agy",
         name: "Antigravity",
@@ -731,8 +727,68 @@
         link_text: "控制台 ↗",
         link_url: "https://cursor.com/settings",
       },
-    ],
-  });
+    ];
+    const cd = demoQuotaLastManual ? Math.max(0, Math.ceil((demoQuotaLastManual + 30000 - Date.now()) / 1000)) : 0;
+    const snap = {
+      updated_at: demoQuotaUpdatedAt,
+      stale: false,
+      refreshing: false,
+      refresh_cooldown_sec: cd,
+      agents: localAgents,
+    };
+    if (allMachines) {
+      snap.machines = [
+        {
+          machine: "",
+          name: machines[0]?.name || "linux-hub",
+          local: true,
+          online: true,
+          updated_at: demoQuotaUpdatedAt,
+          stale: false,
+          refreshing: false,
+          refresh_cooldown_sec: cd,
+          agents: localAgents,
+        },
+        {
+          machine: machines[1]?.id || "macbook",
+          name: machines[1]?.name || "MacBook",
+          local: false,
+          online: true,
+          updated_at: demoQuotaUpdatedAt,
+          stale: false,
+          refreshing: false,
+          agents: [
+            {
+              kind: "codex",
+              name: "Codex",
+              plan: "Plus",
+              status: "ok",
+              source: "app-server",
+              updated_at: demoQuotaUpdatedAt,
+              pools: [
+                {
+                  group: "",
+                  windows: [
+                    { id: "5h", label: "5 小时窗口", remaining_pct: 91, resets_at: later(198) },
+                  ],
+                },
+              ],
+            },
+            {
+              kind: "claude",
+              name: "Claude Code",
+              plan: "未登录",
+              status: "degraded",
+              source: "auth-status",
+              updated_at: demoQuotaUpdatedAt,
+              note: "本机 Claude Code 尚未登录",
+            },
+          ],
+        },
+      ];
+    }
+    return snap;
+  };
 
   // ───────────────────────────── streams
   const streams = new Set();
@@ -1797,14 +1853,15 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/local-app") return json({ url: "" });
     if (p === "/api/models") { const k = q.get("kind") === "antigravity" ? "agy" : q.get("kind"); return json(models[k] || { models: [], efforts: [] }); }
     if (p === "/api/agent-plugins") return json({ dir: "~/.collie/agents", plugins: [], errors: [] });
-    if (p === "/api/quota") return json(demoQuota());
+    if (p === "/api/quota") return json(demoQuota(q.get("machine") === "all"));
     if (p === "/api/quota/refresh" && method === "POST") {
       if (!demoQuotaLastManual || Date.now() - demoQuotaLastManual >= 30000) {
         demoQuotaUpdatedAt = new Date().toISOString();
         demoQuotaLastManual = Date.now();
       }
-      const snap = demoQuota();
-      for (const s of streams) { if (s.path === "/api/events") s.emit("quota", snap); }
+      const snap = demoQuota(q.get("machine") === "all");
+      const sseSnap = demoQuota(false);
+      for (const s of streams) { if (s.path === "/api/events") s.emit("quota", sseSnap); }
       return json(snap);
     }
     if (p === "/api/file") {

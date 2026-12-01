@@ -263,8 +263,8 @@ progress.q-ring.is-unknown {
   background: var(--pin-list-bg);
   color: var(--fg);
   box-shadow: var(--pin-list-shadow);
-  width: min(326px, calc(100vw - 24px));
-  max-height: min(540px, calc(100dvh - 32px));
+  width: min(348px, calc(100vw - 24px));
+  max-height: min(580px, calc(100dvh - 32px));
   overflow: hidden;
   flex-direction: column;
   transform-origin: bottom left;
@@ -514,6 +514,16 @@ progress.q-ring.is-unknown {
   color: var(--fg-3);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+#qp-updated {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#qp-updated.is-stale {
+  color: var(--attn);
+  font-weight: 500;
 }
 
 .qp-refresh,
@@ -602,12 +612,160 @@ progress.q-ring.is-unknown {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 8px;
+  min-width: 0;
 }
 .qa-id {
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
   min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.qa-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.qa-updated {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.qa-updated.is-stale {
+  color: var(--attn);
+}
+.qa-stale {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--q-attn-soft);
+  box-shadow: inset 0 0 0 1px var(--q-attn-line);
+  color: var(--attn);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* ─── Pinned Over-Limit Alert & Active Context Hint ─── */
+.qp-alert {
+  margin: 8px 12px 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--q-danger-soft);
+  box-shadow: inset 0 0 0 1px var(--q-danger-line);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  overflow: hidden;
+  gap: 5px;
+}
+.qp-alert-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--q-danger);
+}
+.qp-alert-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 4px;
+}
+.qp-alert-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--fg);
+}
+.qp-alert-lbl {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qp-alert-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 10.5px;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.qp-alert-more {
+  font-size: 10.5px;
+  color: var(--fg-3);
+}
+.qp-ctx-hint {
+  margin: 8px 12px 2px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--q-bn-bg);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--fg-2);
+}
+
+/* ─── Multi-Machine Grouping ─── */
+.qm-machine-group + .qm-machine-group {
+  border-top: 1px solid var(--line);
+}
+.qm-machine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px 5px;
+  background: color-mix(in srgb, var(--bg-2) 72%, var(--pin-list-bg));
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+.qm-machine-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.qm-machine-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qm-machine-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--q-bn-tag-bg);
+  color: var(--fg-2);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.qm-machine-status {
+  font-size: 10.5px;
+  font-weight: 450;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.qm-machine-msg {
+  padding: 10px 14px;
 }
 .qa-name {
   margin: 0;
@@ -812,8 +970,11 @@ progress.q-bar::-moz-progress-bar {
     outline: 1px solid Highlight;
     box-shadow: none;
   }
-  .qm-tag {
+  .qm-tag,
+  .qa-stale,
+  .qp-alert {
     border: 1px solid CanvasText;
+    box-shadow: none;
   }
 }
 

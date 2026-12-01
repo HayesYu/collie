@@ -385,8 +385,11 @@ func DiscoverAgentPlugins(collieDir string) AgentPluginCatalog {
 		return cat
 	}
 	seen := map[string]bool{}
-	plugSpecs, plugErrs := discoverPluginAgentSpecs(collieDir)
+	plugSpecs, disabledIDs, plugErrs := discoverPluginAgentSpecs(collieDir)
 	cat.Errors = append(cat.Errors, plugErrs...)
+	for id := range disabledIDs {
+		seen[id] = true
+	}
 	for _, spec := range plugSpecs {
 		if seen[spec.ID] {
 			continue

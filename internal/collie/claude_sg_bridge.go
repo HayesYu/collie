@@ -86,6 +86,49 @@ func claudeSGEventFile(stateDir, paneID string) string {
 	return filepath.Join(stateDir, "events", safePaneFileName(paneID)+".json")
 }
 
+func claudeSGStopFile(stateDir, paneID string) string {
+	if stateDir == "" || paneID == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, "stop", safePaneFileName(paneID)+".stop")
+}
+
+func writeClaudeSGStopFlag(path string) {
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d", time.Now().UnixNano())), 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func forwardClaudeSGBridgeSignal(sigCh <-chan os.Signal, doneCh <-chan struct{}, stopFile string, proc *os.Process, killAfter time.Duration) {
+	select {
+	case <-sigCh:
+		// Signal the container-side tmp-session.py supervisor first: killing
+		// the host `docker exec` client does not forward signals into the container.
+		writeClaudeSGStopFlag(stopFile)
+		if proc != nil {
+			_ = proc.Signal(syscall.SIGTERM)
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(killAfter):
+			if proc != nil {
+				_ = proc.Kill()
+			}
+		}
+	case <-doneCh:
+	}
+}
+
 type claudeSGEvent struct {
 	PaneID              string `json:"pane_id"`
 	State               string `json:"state"`
@@ -232,6 +275,10 @@ func runClaudeSGBridge(args []string) {
 	if evFile != "" {
 		_ = os.Remove(evFile)
 	}
+	stopFile := claudeSGStopFile(stateDir, paneID)
+	if stopFile != "" {
+		_ = os.Remove(stopFile)
+	}
 
 	collieBin, _ := os.Executable()
 	if r, err := filepath.EvalSymlinks(collieBin); err == nil && r != "" {
@@ -270,22 +317,7 @@ func runClaudeSGBridge(args []string) {
 
 	var seq atomic.Int64
 	doneCh := make(chan struct{})
-	go func() {
-		select {
-		case <-sigCh:
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
-			select {
-			case <-doneCh:
-			case <-time.After(2 * time.Second):
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-				}
-			}
-		case <-doneCh:
-		}
-	}()
+	go forwardClaudeSGBridgeSignal(sigCh, doneCh, stopFile, cmd.Process, 2*time.Second)
 
 	watchDone := make(chan struct{})
 	go func() {
@@ -314,7 +346,11 @@ func runClaudeSGBridge(args []string) {
 			code = ee.ExitCode()
 		}
 		if code != 0 {
-			fmt.Fprintf(os.Stderr, "\n[claude-sg-bridge] fatal: launcher exited with code %d: %v\n", code, waitErr)
+			hint := ""
+			if code == 137 || code == 247 {
+				hint = " (SIGKILL / possible OOM)"
+			}
+			fmt.Fprintf(os.Stderr, "\n[claude-sg-bridge] fatal: launcher exited with code %d%s: %v\n", code, hint, waitErr)
 		}
 		os.Exit(code)
 	}

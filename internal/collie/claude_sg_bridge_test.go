@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -484,5 +486,74 @@ func TestNodeAssistedHubSelfUpdate(t *testing.T) {
 	got2, _ := os.ReadFile(exe2)
 	if string(got2) != newScript {
 		t.Fatalf("exe2 = %q, want %q", string(got2), newScript)
+	}
+}
+
+func TestClaudeSGStopFlagAndSignalForwarding(t *testing.T) {
+	stateDir := t.TempDir()
+	if got := claudeSGStopFile("", "w1:p1"); got != "" {
+		t.Fatalf("empty stateDir should return empty path, got %q", got)
+	}
+	if got := claudeSGStopFile(stateDir, ""); got != "" {
+		t.Fatalf("empty paneID should return empty path, got %q", got)
+	}
+	stopFile := claudeSGStopFile(stateDir, "w4C:p1")
+	want := filepath.Join(stateDir, "stop", "w4C_p1.stop")
+	if stopFile != want {
+		t.Fatalf("claudeSGStopFile = %q, want %q", stopFile, want)
+	}
+
+	// 1. Normal completion (doneCh closes without signal) must NOT write stop flag.
+	sigCh1 := make(chan os.Signal, 1)
+	doneCh1 := make(chan struct{})
+	close(doneCh1)
+	forwardClaudeSGBridgeSignal(sigCh1, doneCh1, stopFile, nil, 200*time.Millisecond)
+	if _, err := os.Stat(stopFile); !os.IsNotExist(err) {
+		t.Fatalf("expected no stop file on clean exit, err=%v", err)
+	}
+
+	// 2. Receiving SIGHUP/SIGTERM writes stop flag immediately and terminates child.
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+	sigCh2 := make(chan os.Signal, 1)
+	doneCh2 := make(chan struct{})
+	fwdDone := make(chan struct{})
+	go func() {
+		defer close(fwdDone)
+		forwardClaudeSGBridgeSignal(sigCh2, doneCh2, stopFile, cmd.Process, 500*time.Millisecond)
+	}()
+
+	sigCh2 <- syscall.SIGHUP
+	waitDone := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		close(doneCh2)
+		waitDone <- err
+	}()
+
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("child process was not terminated in time")
+	}
+	select {
+	case <-fwdDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("forwardClaudeSGBridgeSignal did not exit after child exited")
+	}
+	b, err := os.ReadFile(stopFile)
+	if err != nil {
+		t.Fatalf("expected stop flag at %s: %v", stopFile, err)
+	}
+	if strings.TrimSpace(string(b)) == "" {
+		t.Fatalf("expected non-empty timestamp payload in stop flag")
 	}
 }

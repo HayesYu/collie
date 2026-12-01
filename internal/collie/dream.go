@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -26,6 +27,290 @@ const (
 	activeDreamKVKey      = "active_dream"
 	lastDreamOutcomeKVKey = "last_dream_outcome"
 )
+
+var (
+	dreamLaunchTimeout        = 4 * time.Minute
+	dreamPromptTimeout        = 90 * time.Second
+	dreamPromptFirstTimeout   = 60 * time.Second
+	dreamPromptPoll           = 2 * time.Second
+	dreamStaleWorkingSettle   = 6 * time.Second
+	dreamRelaunchAfterWorking = 20 * time.Second
+	dreamRelaunchStaticMin    = 10 * time.Second
+	dreamNightlyRetryWaits    = []time.Duration{5 * time.Minute, 15 * time.Minute}
+	dreamMaxLaunchAttempts    = 2
+
+	routerStaleLaunchGrace   = 2 * time.Minute
+	routerStaleQuietAfter    = 5 * time.Minute
+	routerStaleObserveWindow = 20 * time.Second
+	routerStaleReadInterval  = 5 * time.Second
+	routerStaleScreenSettle  = 15 * time.Second
+	routerStaleLongQuiet     = 15 * time.Minute
+	routerStaleLongSettle    = 15 * time.Minute
+)
+
+var (
+	activeInterruptRe    = regexp.MustCompile(`(?i)\b(esc|ctrl\+c)\s+to\s+(interrupt|cancel)\b`)
+	brailleSpinnerRe     = regexp.MustCompile(`^[\x{2801}-\x{28ff}]`)
+	activeGlyphSpinnerRe = regexp.MustCompile(`^[✻✽✢✶✳✺✹✸✷◐◓◑◒◔◕]`)
+	completedSummaryRe   = regexp.MustCompile(`(?i)\bfor\s+\d+\s*[hms]\b`)
+	activeWorkingVerbRe  = regexp.MustCompile(`(?i)\b(working|thinking|pondering|running|interrupting|connecting|loading|compacting|searching|reading|writing|editing|executing|fetching)\b`)
+	idlePromptLineRe     = regexp.MustCompile(`(?i)^\s*[❯›>](?:\s*$|\s+(?:try\s+|ask\s+|type\s+|message\s+|what\s+|describe\s+|enter\s+|auto mode:))`)
+	idleFooterLineRe     = regexp.MustCompile(`(?i)\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b|\bbypass permissions on\b|\baccept edits on\b|\bplan mode on\b|\bauto mode on\b`)
+)
+
+func bottomNonEmptyLines(screen string, n int) []string {
+	raw := strings.Split(screen, "\n")
+	out := make([]string, 0, n)
+	for i := len(raw) - 1; i >= 0 && len(out) < n; i-- {
+		l := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw[i]), "│┃|"))
+		if l == "" || strings.Trim(l, "─━═╭╮╰╯┌┐└┘╌┄┈ ") == "" {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// hasWorkingSpinnerTitle reports whether a terminal title starts with an
+// animated working spinner (e.g. Braille frames left behind in OSC title).
+// Static idle glyphs such as Claude's "✳" are intentionally excluded.
+func hasWorkingSpinnerTitle(title string) bool {
+	for _, r := range strings.TrimSpace(title) {
+		if (r >= 0x2801 && r <= 0x28ff) || (r >= 0x25d0 && r <= 0x25d5) {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+// screenLooksActivelyWorking reports whether the bottom area of a detection
+// screen displays a live working/interrupt cue (as opposed to finished output
+// or a static completed-turn summary such as "✻ Worked for 12s").
+func screenLooksActivelyWorking(screen string) bool {
+	for _, l := range bottomNonEmptyLines(screen, 12) {
+		if activeInterruptRe.MatchString(l) || brailleSpinnerRe.MatchString(l) {
+			return true
+		}
+		if activeGlyphSpinnerRe.MatchString(l) {
+			if completedSummaryRe.MatchString(l) &&
+				!strings.Contains(l, "…") &&
+				!strings.Contains(l, "...") &&
+				!strings.Contains(l, "↓") {
+				continue
+			}
+			return true
+		}
+		if strings.HasPrefix(l, "•") || strings.HasPrefix(l, "·") || strings.HasPrefix(l, "*") {
+			if _, meta := splitCounters(l); meta != "" {
+				return true
+			}
+			if activeWorkingVerbRe.MatchString(l) && (strings.Contains(l, "…") || strings.Contains(l, "...")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// screenLooksIdle reports whether a pane's screen positively shows an idle
+// prompt or shortcut footer with no dialog, no active working cue, and no
+// background-task footer.
+func screenLooksIdle(screen string) bool {
+	if strings.TrimSpace(screen) == "" {
+		return false
+	}
+	if screenAsks(screen) || screenLooksActivelyWorking(screen) || hasBackground(screen) {
+		return false
+	}
+	for _, l := range bottomNonEmptyLines(screen, 8) {
+		if idlePromptLineRe.MatchString(l) || idleFooterLineRe.MatchString(l) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAgentBlockedWorkingErr(err error) bool {
+	var he *HerdrError
+	if !errors.As(err, &he) || he.Code != "agent_blocked" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(he.Message), "working")
+}
+
+func isDreamRetryableStartErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isHerdrUnavailableErr(err) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var he *HerdrError
+	if errors.As(err, &he) {
+		switch he.Code {
+		case "agent_not_ready", "agent_not_found":
+			return true
+		case "agent_blocked":
+			return isAgentBlockedWorkingErr(he)
+		}
+	}
+	return false
+}
+
+func friendlyDreamStartError(err error) string {
+	if err == nil {
+		return "整理记忆暂时没能开始，Collie 已先恢复日常对话，稍后可手动再试"
+	}
+	var he *HerdrError
+	if errors.As(err, &he) {
+		low := strings.ToLower(he.Message)
+		switch he.Code {
+		case "agent_blocked":
+			if strings.Contains(low, "working") {
+				return "整理记忆暂时没能开始：会话状态一直显示忙碌，多次等待并重建会话后仍未恢复空闲，Collie 已先恢复日常对话，稍后可手动再试"
+			}
+			return "整理记忆暂时没能开始：整理会话停在了一个需要确认的界面，无法自动继续，Collie 已先恢复日常对话"
+		case "agent_not_ready", "agent_not_found":
+			return "整理记忆暂时没能开始：整理会话启动超时，重试后仍未就绪，Collie 已先恢复日常对话，稍后可手动再试"
+		case "machine_offline":
+			return "整理记忆暂时没能开始：运行环境暂时离线，Collie 已先恢复日常对话"
+		}
+	}
+	if isHerdrUnavailableErr(err) {
+		return "整理记忆暂时没能开始：本地终端服务暂时不可用，Collie 已先恢复日常对话，稍后可手动再试"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "整理记忆暂时没能开始：等待整理会话就绪超时，Collie 已先恢复日常对话，稍后可手动再试"
+	}
+	msg := strings.TrimSpace(err.Error())
+	if msg == "" {
+		return "整理记忆暂时没能开始，Collie 已先恢复日常对话，稍后可手动再试"
+	}
+	return "整理记忆暂时没能开始：" + msg
+}
+
+func (sp *Super) lastCollieReplyAtLocked() time.Time {
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		if sp.st.Entries[i].Role == "collie" {
+			return sp.st.Entries[i].At
+		}
+	}
+	return time.Time{}
+}
+
+func (sp *Super) routerStalePane() (string, bool) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.routerWorkingPane, sp.routerStaleWorking
+}
+
+// detectRouterStaleWorking distinguishes a genuinely busy router turn from a
+// false "working" status (e.g. a leftover spinner glyph in the terminal title
+// after an earlier session switch or finished turn).
+func (sp *Super) detectRouterStaleWorking(ctx context.Context, live map[string]liveAgent, now time.Time) bool {
+	a, alive := live[routerName]
+	if !alive || a.Status != "working" || a.Pane == "" {
+		sp.mu.Lock()
+		sp.routerWorkingSince = time.Time{}
+		sp.routerWorkingPane = ""
+		sp.routerIdleScreen = screenMark{}
+		sp.routerIdleCheckedAt = time.Time{}
+		sp.routerStaleWorking = false
+		sp.mu.Unlock()
+		return false
+	}
+	sp.mu.Lock()
+	if sp.handover != nil || sp.dream != nil {
+		sp.routerIdleScreen = screenMark{}
+		sp.routerStaleWorking = false
+		sp.mu.Unlock()
+		return false
+	}
+	if sp.routerWorkingSince.IsZero() || sp.routerWorkingPane != a.Pane {
+		sp.routerWorkingSince = now
+		sp.routerWorkingPane = a.Pane
+		sp.routerIdleScreen = screenMark{}
+		sp.routerIdleCheckedAt = time.Time{}
+		sp.routerStaleWorking = false
+	}
+	if !sp.routerLaunchAt.IsZero() && now.Sub(sp.routerLaunchAt) < routerStaleLaunchGrace {
+		sp.routerIdleScreen = screenMark{}
+		sp.routerStaleWorking = false
+		sp.mu.Unlock()
+		return false
+	}
+	lastReplyAt := sp.lastCollieReplyAtLocked()
+	recentTurn := !sp.routerAskedAt.IsZero() && now.Sub(sp.routerAskedAt) < routerStaleQuietAfter
+	recentReply := !lastReplyAt.IsZero() && now.Sub(lastReplyAt) < routerStaleQuietAfter
+	if recentTurn || recentReply || now.Sub(sp.routerWorkingSince) < routerStaleObserveWindow {
+		sp.routerIdleScreen = screenMark{}
+		sp.routerStaleWorking = false
+		sp.mu.Unlock()
+		return false
+	}
+	if !sp.routerIdleCheckedAt.IsZero() && now.Sub(sp.routerIdleCheckedAt) < routerStaleReadInterval {
+		stale := sp.routerStaleWorking
+		sp.mu.Unlock()
+		return stale
+	}
+	sp.routerIdleCheckedAt = now
+	longQuiet := (sp.routerAskedAt.IsZero() || now.Sub(sp.routerAskedAt) >= routerStaleLongQuiet) &&
+		(lastReplyAt.IsZero() || now.Sub(lastReplyAt) >= routerStaleLongQuiet) &&
+		(sp.routerLaunchAt.IsZero() || now.Sub(sp.routerLaunchAt) >= routerStaleLongQuiet)
+	workingSince := sp.routerWorkingSince
+	sp.mu.Unlock()
+
+	if sp.s == nil || sp.s.herdr == nil {
+		return false
+	}
+	res, err := sp.s.herdr.Read(ctx, a.Pane, "detection", "text", 0)
+	if err != nil {
+		sp.mu.Lock()
+		stale := sp.routerStaleWorking
+		sp.mu.Unlock()
+		return stale
+	}
+	if screenAsks(res.Text) || screenLooksActivelyWorking(res.Text) || hasBackground(res.Text) {
+		sp.mu.Lock()
+		sp.routerIdleScreen = screenMark{}
+		sp.routerStaleWorking = false
+		sp.mu.Unlock()
+		return false
+	}
+	idlePrompt := screenLooksIdle(res.Text)
+	spinnerTitleFallback := !idlePrompt && longQuiet && hasWorkingSpinnerTitle(a.TerminalTitle)
+	if !idlePrompt && !spinnerTitleFallback {
+		sp.mu.Lock()
+		sp.routerIdleScreen = screenMark{}
+		sp.routerStaleWorking = false
+		sp.mu.Unlock()
+		return false
+	}
+	h := progressHash(res.Text)
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.routerWorkingPane != a.Pane {
+		return false
+	}
+	if sp.routerIdleScreen.hash != h {
+		sp.routerIdleScreen = screenMark{hash: h, since: now}
+		sp.routerStaleWorking = false
+		return false
+	}
+	needSettle := routerStaleScreenSettle
+	if !idlePrompt {
+		needSettle = routerStaleLongSettle
+	}
+	if now.Sub(sp.routerIdleScreen.since) >= needSettle {
+		if !sp.routerStaleWorking {
+			log.Printf("router: stale working detected on %s (title=%q, idle_prompt=%v, static=%s, working_since=%s)",
+				a.Pane, a.TerminalTitle, idlePrompt, now.Sub(sp.routerIdleScreen.since).Round(time.Second), now.Sub(workingSince).Round(time.Second))
+		}
+		sp.routerStaleWorking = true
+	}
+	return sp.routerStaleWorking
+}
 
 type activeDreamMarker struct {
 	At     time.Time `json:"at"`
@@ -211,8 +496,19 @@ func (sp *Super) somethingHappenedLocked(t time.Time) bool {
 	return false
 }
 
+// nightlyDreamWindowEndLocked returns the end of today's 3-hour nightly dream
+// window (zero when dreaming is disabled).
+func (sp *Super) nightlyDreamWindowEndLocked(now time.Time) time.Time {
+	h, m, ok := sp.dreamAtLocked()
+	if !ok {
+		return time.Time{}
+	}
+	t := time.Date(now.Year(), now.Month(), now.Day(), h, m, 0, 0, now.Location())
+	return t.Add(3 * time.Hour)
+}
+
 // checkDream runs every tick: drives a dream in progress, or starts the nightly one.
-func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queued bool) {
+func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queued, routerStale bool) {
 	sp.mu.Lock()
 	d := sp.dream
 	pendingRecovery := sp.activeDreamPending
@@ -231,8 +527,13 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 	}
 	a, alive := live[routerName]
 	sp.mu.Lock()
-	busy := sp.handover != nil || sp.hubUpdating || sp.st.Settings.Paused || queued || !sp.routerAskedAt.IsZero() ||
-		(alive && a.Status != "idle" && a.Status != "done")
+	if !sp.dreamRetryAfter.IsZero() && now.Before(sp.dreamRetryAfter) {
+		sp.mu.Unlock()
+		return
+	}
+	routerBusy := alive && a.Status != "idle" && a.Status != "done" && !(a.Status == "working" && routerStale)
+	askedBusy := !sp.routerAskedAt.IsZero() && !routerStale
+	busy := sp.handover != nil || sp.hubUpdating || sp.st.Settings.Paused || queued || askedBusy || routerBusy
 	happened := sp.somethingHappenedLocked(sp.lastDream())
 	sp.mu.Unlock()
 	if busy {
@@ -242,6 +543,9 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 		sp.setLastDream(now) // a quiet day: nothing to dream about
 		sp.setLastDreamOutcome("skipped")
 		return
+	}
+	if alive && a.Status == "working" && routerStale {
+		log.Printf("dream: router %s appears stale-working (title=%q); proceeding with nightly dream", a.Pane, a.TerminalTitle)
 	}
 	sp.StartDream(ctx, "nightly")
 }
@@ -257,46 +561,95 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		sp.mu.Unlock()
 		return errors.New("Collie 正在整理记忆")
 	}
-	sp.dream = &dreamRun{at: time.Now(), reason: reason}
+	at := time.Now()
+	sp.dream = &dreamRun{at: at, reason: reason}
 	kind := sp.st.Settings.RouterKind
 	args := sp.dreamArgsLocked()
-	at := sp.dream.at
-	entry := sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", "", "info")
+	if reason != "nightly" {
+		sp.dreamRetryAfter = time.Time{}
+		sp.dreamNightlyRetries = 0
+		sp.dreamRetryDay = ""
+	}
+	var entry *Entry
+	if reason != "nightly" {
+		entry = sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", "", "info")
+	}
 	sp.mu.Unlock()
 	sp.setActiveDream(at, reason)
 
 	go func() {
-		bg, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		bg, cancel := context.WithTimeout(context.Background(), dreamLaunchTimeout)
 		defer cancel()
+		var preDreamRef string
 		fail := func(err error) {
-			log.Printf("dream: %v", err)
-			sp.closeWorkspaces(context.Background(), dreamLabel)
+			log.Printf("dream (%s): %v", reason, err)
+			sp.closeDreamWorkspaces(context.Background())
 			sp.clearActiveDream()
-			if reason == "nightly" {
-				// Always advance nightly watermark on failure to avoid a 2-minute retry spin.
-				sp.setLastDream(time.Now())
-			}
-			sp.setLastDreamOutcome("failed")
+			retryScheduled := false
 			sp.mu.Lock()
 			sp.dream = nil
-			sp.addEntryLocked("event", mainThread, "整理记忆没能开始："+err.Error(), "", "error")
+			sp.routerLaunchAt = time.Time{}
+			sp.resetRouterTurnStateLocked()
+			if reason == "nightly" && isDreamRetryableStartErr(err) {
+				nowFail := time.Now()
+				today := nowFail.Format("2006-01-02")
+				if sp.dreamRetryDay != today {
+					sp.dreamRetryDay = today
+					sp.dreamNightlyRetries = 0
+				}
+				if sp.dreamNightlyRetries < len(dreamNightlyRetryWaits) {
+					wait := dreamNightlyRetryWaits[sp.dreamNightlyRetries]
+					if winEnd := sp.nightlyDreamWindowEndLocked(nowFail); !winEnd.IsZero() && nowFail.Add(wait).Before(winEnd) {
+						sp.dreamNightlyRetries++
+						sp.dreamRetryAfter = nowFail.Add(wait)
+						retryScheduled = true
+						log.Printf("dream: nightly start deferred (%d/%d), retrying in %s", sp.dreamNightlyRetries, len(dreamNightlyRetryWaits), wait)
+					}
+				}
+			}
+			if !retryScheduled {
+				if reason == "nightly" {
+					sp.dreamRetryAfter = time.Time{}
+					sp.dreamNightlyRetries = 0
+					sp.dreamRetryDay = ""
+				}
+				sp.addEntryLocked("event", mainThread, friendlyDreamStartError(err), "", "error")
+			}
 			sp.mu.Unlock()
+			if !retryScheduled {
+				if reason == "nightly" {
+					// Always advance nightly watermark on final failure to avoid a 2-minute retry spin.
+					sp.setLastDream(time.Now())
+				}
+				sp.setLastDreamOutcome("failed")
+			}
+			sp.ensureRouter(context.Background())
 		}
 		// Collie's current session ends here; its log is part of what gets reviewed.
+		var routerPane string
 		if live, ok := sp.liveAgents(bg); ok {
-			if a, ok := live[routerName]; ok && a.Session != "" {
-				k := normalizeRouterLiveKind(a.Kind)
-				e := &Ended{Kind: k, Cwd: sp.routerDir(), Name: routerName, Session: a.Session, Ended: time.Now(),
-					Title: "Collie · 做梦前的会话（" + time.Now().Format("01-02 15:04") + "）"}
-				sp.s.remember(e)
-				sp.mu.Lock()
-				entry.Ref = "h:" + e.ID
-				sp.changed()
-				sp.mu.Unlock()
+			if a, ok := live[routerName]; ok {
+				routerPane = a.Pane
+				if a.Session != "" {
+					k := normalizeRouterLiveKind(a.Kind)
+					e := &Ended{Kind: k, Cwd: sp.routerDir(), Name: routerName, Session: a.Session, Ended: time.Now(),
+						Title: "Collie · 做梦前的会话（" + time.Now().Format("01-02 15:04") + "）"}
+					sp.s.remember(e)
+					preDreamRef = "h:" + e.ID
+					if entry != nil {
+						sp.mu.Lock()
+						entry.Ref = preDreamRef
+						sp.changed()
+						sp.mu.Unlock()
+					}
+				}
 			}
 		}
-		sp.closeWorkspaces(bg, routerLabel)
-		sp.closeWorkspaces(bg, dreamLabel)
+		sp.closeRouterWorkspaces(bg, routerPane)
+		sp.closeDreamWorkspaces(bg)
+		sp.mu.Lock()
+		sp.resetRouterTurnStateLocked()
+		sp.mu.Unlock()
 		if err := sp.writeRouterFiles(); err != nil {
 			log.Printf("router files: %v", err)
 		}
@@ -309,13 +662,6 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		if dreamKind == "" {
 			dreamKind = kind
 		}
-		if _, _, err := sp.s.startAgent(bg, "", dreamKind, dreamName, sp.routerDir(), dreamLabel, args); err != nil {
-			var he *HerdrError
-			if !(errors.As(err, &he) && he.Code == "agent_not_ready") {
-				fail(err)
-				return
-			}
-		}
 		migrate := ""
 		if sp.legacyMemory() {
 			migrate = "\nFirst: " + migrateNote + "\n"
@@ -324,27 +670,158 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		askPerms := sp.st.Settings.AskPermissions
 		sp.mu.Unlock()
 		prompt := renderDreamPrompt(journalName(at), sp.cliBin(), upFrontBudget>>10, migrate, askPerms)
-		deadline := time.Now().Add(90 * time.Second)
-		for {
-			err := sp.s.herdr.Prompt(bg, dreamName, prompt)
-			var he *HerdrError
-			if err == nil {
-				break
-			}
-			if !errors.As(err, &he) || (he.Code != "agent_not_ready" && he.Code != "agent_not_found") || time.Now().After(deadline) {
-				sp.closeWorkspaces(context.Background(), dreamLabel)
-				fail(err)
-				return
-			}
-			time.Sleep(2 * time.Second)
+		if err := sp.launchAndPromptDream(bg, dreamKind, args, prompt); err != nil {
+			fail(err)
+			return
 		}
 		sp.mu.Lock()
 		if sp.dream != nil {
 			sp.dream.started = true
 		}
+		if reason == "nightly" {
+			sp.dreamRetryAfter = time.Time{}
+			sp.dreamNightlyRetries = 0
+			sp.dreamRetryDay = ""
+			if entry == nil {
+				sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", preDreamRef, "info")
+			}
+		}
 		sp.mu.Unlock()
 	}()
 	return nil
+}
+
+func (sp *Super) launchAndPromptDream(ctx context.Context, dreamKind string, args []string, prompt string) error {
+	if sp.s == nil || sp.s.herdr == nil {
+		return errors.New("herdr unavailable")
+	}
+	attempts := dreamMaxLaunchAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return lastErr
+			}
+			return ctx.Err()
+		}
+		if attempt > 0 {
+			log.Printf("dream: relaunching clean dream session (attempt %d/%d, prev=%v)", attempt+1, attempts, lastErr)
+		}
+		sp.closeDreamWorkspaces(ctx)
+		paneID, _, err := sp.s.startAgent(ctx, "", dreamKind, dreamName, sp.routerDir(), dreamLabel, args)
+		if err != nil {
+			var he *HerdrError
+			if !(errors.As(err, &he) && he.Code == "agent_not_ready") {
+				lastErr = err
+				if isDreamRetryableStartErr(err) && attempt+1 < attempts {
+					continue
+				}
+				return err
+			}
+		}
+		timeout := dreamPromptTimeout
+		if attempt+1 < attempts && dreamPromptFirstTimeout > 0 && dreamPromptFirstTimeout < timeout {
+			timeout = dreamPromptFirstTimeout
+		}
+		err, relaunch := sp.promptDreamSession(ctx, paneID, prompt, timeout, attempt+1 < attempts)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !relaunch || attempt+1 >= attempts {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func (sp *Super) promptDreamSession(ctx context.Context, paneID, prompt string, timeout time.Duration, canRelaunch bool) (error, bool) {
+	deadline := time.Now().Add(timeout)
+	poll := dreamPromptPoll
+	if poll <= 0 {
+		poll = 2 * time.Second
+	}
+	var (
+		workingSince time.Time
+		lastHash     string
+		hashSince    time.Time
+		lastErr      error
+	)
+	for {
+		err := sp.s.herdr.Prompt(ctx, dreamName, prompt)
+		if err == nil {
+			return nil, false
+		}
+		lastErr = err
+		var he *HerdrError
+		if !errors.As(err, &he) {
+			return err, isHerdrUnavailableErr(err) && canRelaunch
+		}
+		now := time.Now()
+		pane := paneID
+		if pane == "" {
+			pane = sp.s.herdr.paneOfName(ctx, dreamName)
+		}
+		switch he.Code {
+		case "agent_not_ready", "agent_not_found":
+			workingSince = time.Time{}
+			lastHash = ""
+			hashSince = time.Time{}
+			if pane != "" {
+				sp.trustOwnDir(ctx, pane)
+			}
+		case "agent_blocked":
+			if isAgentBlockedWorkingErr(he) {
+				if workingSince.IsZero() {
+					workingSince = now
+				}
+				if pane != "" {
+					if rr, rerr := sp.s.herdr.Read(ctx, pane, "detection", "text", 0); rerr == nil {
+						h := progressHash(rr.Text)
+						if h != lastHash {
+							lastHash = h
+							hashSince = now
+						}
+						if screenLooksIdle(rr.Text) && now.Sub(hashSince) >= dreamStaleWorkingSettle {
+							if derr := sp.s.herdr.PromptPaneDirect(ctx, pane, prompt); derr == nil {
+								log.Printf("dream: recovered from stale working status on %s via direct dispatch", pane)
+								return nil, false
+							} else {
+								lastErr = derr
+							}
+						}
+						if canRelaunch && now.Sub(workingSince) >= dreamRelaunchAfterWorking && now.Sub(hashSince) >= dreamRelaunchStaticMin {
+							return lastErr, true
+						}
+					} else if canRelaunch && now.Sub(workingSince) >= dreamRelaunchAfterWorking {
+						return lastErr, true
+					}
+				} else if canRelaunch && now.Sub(workingSince) >= dreamRelaunchAfterWorking {
+					return lastErr, true
+				}
+			} else {
+				workingSince = time.Time{}
+				lastHash = ""
+				hashSince = time.Time{}
+				if pane != "" && sp.answerTrust(ctx, pane, sp.routerDir()) {
+					log.Printf("dream: trusted router directory %s on %s", sp.routerDir(), pane)
+				}
+			}
+		default:
+			return err, false
+		}
+		if now.After(deadline) || ctx.Err() != nil {
+			return lastErr, canRelaunch && isDreamRetryableStartErr(lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return lastErr, false
+		case <-time.After(poll):
+		}
+	}
 }
 
 func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]liveAgent) {
@@ -392,7 +869,7 @@ func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]li
 }
 
 func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
-	sp.closeWorkspaces(ctx, dreamLabel)
+	sp.closeDreamWorkspaces(ctx)
 	sp.clearActiveDream()
 	summary, skills, fixes := "", "", ""
 	if ok {
@@ -411,7 +888,11 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 	}
 	sp.mu.Lock()
 	sp.dream = nil
+	sp.dreamRetryAfter = time.Time{}
+	sp.dreamNightlyRetries = 0
+	sp.dreamRetryDay = ""
 	sp.routerLaunchAt = time.Time{}
+	sp.resetRouterTurnStateLocked()
 	switch {
 	case !ok:
 		sp.addEntryLocked("event", mainThread, "这次整理记忆没有完成，Collie 先醒过来了", "", "error")
@@ -525,6 +1006,14 @@ func dreamSummary(path string) string {
 		return l
 	}
 	return ""
+}
+
+func (sp *Super) closeDreamWorkspaces(ctx context.Context) {
+	if sp.s == nil || sp.s.herdr == nil {
+		return
+	}
+	sp.closeWorkspaces(ctx, dreamLabel)
+	sp.s.herdr.ForgetName(dreamName)
 }
 
 func (sp *Super) closeWorkspaces(ctx context.Context, label string) {

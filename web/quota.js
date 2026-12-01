@@ -1279,6 +1279,7 @@
       for (const zone of zones) {
         let startY = 0, startX = 0, startT = 0, lastY = 0, pid = null;
         let dragging = false, applied = false, pendingDy = 0, rafId = 0, threshold = 96, fadeDist = 306;
+        let winBound = false, lastMoveEv = null;
         const cancelRaf = () => {
           if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
           rafId = 0;
@@ -1298,28 +1299,13 @@
             scrim.style.opacity = String(Math.max(0, 1 - pendingDy / fadeDist));
           }
         };
-        zone.addEventListener("pointerdown", (e) => {
-          if (!pop.classList.contains("is-sheet") || !isPopoverOpen(pop)) return;
-          if (e.pointerType === "mouse" && e.button !== 0) return;
-          if (e.target?.closest?.("button, a")) return;
-          cancelRaf();
-          pid = e.pointerId;
-          startY = lastY = e.clientY;
-          startX = e.clientX;
-          startT = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
-          dragging = false;
-          applied = false;
-          pendingDy = 0;
-          const sheetH = pop.offsetHeight || 360;
-          threshold = Math.min(110, sheetH * 0.24);
-          fadeDist = Math.max(180, sheetH * 0.85);
-        });
-        zone.addEventListener("pointermove", (e) => {
-          if (pid !== e.pointerId) return;
+        const onMove = (e) => {
+          if (e === lastMoveEv || pid !== e.pointerId) return;
+          lastMoveEv = e;
           const dy = e.clientY - startY, dx = e.clientX - startX;
           lastY = e.clientY;
           if (!dragging) {
-            if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) { pid = null; return; }
+            if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) { endDrag(e, true); return; }
             if (dy <= 8) return;
             dragging = true;
             try { zone.setPointerCapture?.(e.pointerId); } catch {}
@@ -1329,13 +1315,41 @@
             if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(flush);
             else flush();
           }
-        });
+        };
+        const onWinUp = (e) => endDrag(e, false);
+        const onWinCancel = (e) => endDrag(e, true);
+        const onAbort = () => {
+          if (pid !== null || dragging || applied) endDrag(null, true);
+        };
+        const onVisChange = () => {
+          if (document.hidden) onAbort();
+        };
+        const unbindWin = () => {
+          if (!winBound) return;
+          winBound = false;
+          window.removeEventListener?.("pointermove", onMove);
+          window.removeEventListener?.("pointerup", onWinUp);
+          window.removeEventListener?.("pointercancel", onWinCancel);
+          window.removeEventListener?.("blur", onAbort);
+          document.removeEventListener?.("visibilitychange", onVisChange);
+        };
+        const bindWin = () => {
+          if (winBound) return;
+          winBound = true;
+          window.addEventListener?.("pointermove", onMove);
+          window.addEventListener?.("pointerup", onWinUp);
+          window.addEventListener?.("pointercancel", onWinCancel);
+          window.addEventListener?.("blur", onAbort);
+          document.addEventListener?.("visibilitychange", onVisChange);
+        };
         const endDrag = (e, cancelled) => {
-          if (pid !== e.pointerId) return;
+          if (pid === null || (e && typeof e.pointerId === "number" && pid !== e.pointerId)) return;
+          unbindWin();
           cancelRaf();
           const wasDragging = dragging;
           const hadApplied = applied;
           pid = null;
+          lastMoveEv = null;
           dragging = false;
           applied = false;
           const nowT = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
@@ -1355,8 +1369,31 @@
           }
           if (shouldClose) hidePopoverEl(pop);
         };
+        zone.addEventListener("pointerdown", (e) => {
+          if (!pop.classList.contains("is-sheet") || !isPopoverOpen(pop)) return;
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          if (e.target?.closest?.("button, a")) return;
+          cancelRaf();
+          pid = e.pointerId;
+          lastMoveEv = null;
+          startY = lastY = e.clientY;
+          startX = e.clientX;
+          startT = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+          dragging = false;
+          applied = false;
+          pendingDy = 0;
+          const sheetH = pop.offsetHeight || 360;
+          threshold = Math.min(110, sheetH * 0.24);
+          fadeDist = Math.max(180, sheetH * 0.85);
+          bindWin();
+        });
+        zone.addEventListener("pointermove", onMove);
         zone.addEventListener("pointerup", (e) => endDrag(e, false));
         zone.addEventListener("pointercancel", (e) => endDrag(e, true));
+        zone.addEventListener("lostpointercapture", (e) => {
+          if (pid === null || (e && typeof e.pointerId === "number" && pid !== e.pointerId)) return;
+          endDrag(e, false);
+        });
       }
     }
 

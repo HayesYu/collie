@@ -70,6 +70,14 @@ type Super struct {
 	handover              *handover            // set while the router writes its memory before a fresh session
 	dream                 *dreamRun            // set while Collie sleeps and a dream session tidies its memory
 	activeDreamPending    bool                 // persisted active_dream marker waiting for restart cleanup
+	dreamRetryAfter       time.Time            // backoff gate before retrying a deferred nightly dream
+	dreamNightlyRetries   int                  // deferred nightly dream attempts used today
+	dreamRetryDay         string               // local YYYY-MM-DD for dreamNightlyRetries
+	routerWorkingSince    time.Time            // when router was first seen continuously "working"
+	routerWorkingPane     string               // pane id tied to routerWorkingSince
+	routerIdleScreen      screenMark           // static idle-looking screen observed while router reports "working"
+	routerIdleCheckedAt   time.Time            // throttle pane.read checks during stale-working detection
+	routerStaleWorking    bool                 // router is verified idle despite herdr reporting "working"
 	routineDates          map[string]string    // official routine kind → last evaluated local YYYY-MM-DD
 	hubUpdating           bool                 // set while Hub self-update has reserved an idle restart window
 	lastTrust             map[string]time.Time // pane → when its trust dialog was last answered
@@ -342,9 +350,10 @@ func (sp *Super) ReplyFiles(thread, text, reID string, options []string, check b
 	return sp.ReplyWithSource(thread, text, reID, options, check, files, SourceMeta{})
 }
 
-// ReplyWithSource posts Collie's message with optional deliverable file paths
-// and optional external source badge metadata (source_label + http(s) source_url + source_handoff).
-func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, check bool, files []string, src SourceMeta) (*Entry, string) {
+// ReplyWithSource posts Collie's message with optional deliverable file paths,
+// external source badge metadata (source_label + http(s):// or native app scheme://
+// source_url + source_handoff), and optional noCopyOpen opt-out flag.
+func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, check bool, files []string, src SourceMeta, noCopyOpen ...bool) (*Entry, string) {
 	text = strings.TrimSpace(text)
 	if thread == "" {
 		thread = mainThread
@@ -352,6 +361,7 @@ func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, ch
 	opts := cleanOptions(options)
 	fs := cleanFiles(files)
 	sm := cleanSourceMeta(src)
+	hideCopyOpen := len(noCopyOpen) > 0 && noCopyOpen[0]
 	sp.mu.Lock()
 	limit := sp.st.Settings.ReplyChars
 	re := sp.quoteLocked(reID)
@@ -373,6 +383,9 @@ func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, ch
 	e.SourceLabel = sm.Label
 	e.SourceURL = sm.URL
 	e.SourceHandoff = sm.Handoff
+	if hideCopyOpen {
+		e.NoCopyOpen = true
+	}
 	if suppressMention {
 		e.suppressFeishuMention = true
 		if len(sp.notifyBuf) > 0 && sp.notifyBuf[len(sp.notifyBuf)-1].entryID == e.ID {
@@ -731,11 +744,13 @@ func (sp *Super) Run(ctx context.Context) {
 }
 
 type liveAgent struct {
-	Pane    string
-	Status  string
-	Ready   bool
-	Kind    string
-	Session string
+	Pane          string
+	Status        string
+	Ready         bool
+	Kind          string
+	Session       string
+	TerminalTitle string
+	LaunchPending bool
 }
 
 var uuidRe = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
@@ -776,7 +791,14 @@ func (sp *Super) liveAgentsWithStatus(ctx context.Context) (map[string]liveAgent
 			if name == "" || (isHubSystemName(name) && !isHubLocalPane(a.PaneID)) {
 				continue
 			}
-			la := liveAgent{Pane: a.PaneID, Status: a.AgentStatus, Ready: a.Ready, Kind: deref(a.Agent)}
+			la := liveAgent{
+				Pane:          a.PaneID,
+				Status:        a.AgentStatus,
+				Ready:         a.Ready,
+				Kind:          deref(a.Agent),
+				TerminalTitle: a.TerminalTitle,
+				LaunchPending: a.LaunchPending,
+			}
 			if a.Session != nil {
 				la.Session = sessionID(a.Session.Kind, a.Session.Value)
 			}
@@ -1128,6 +1150,8 @@ func (sp *Super) tick(parent context.Context) {
 		sp.ensureRouter(ctx)
 	}
 
+	routerStale := sp.detectRouterStaleWorking(ctx, live, now)
+
 	// 4. Deliver batches to free sessions.
 	for target, list := range deliveries {
 		if target == routerName && (!localOK || sp.handingOver() || sp.dreaming() || sp.isHubUpdating()) {
@@ -1167,7 +1191,7 @@ func (sp *Super) tick(parent context.Context) {
 		if a.Status == "blocked" || (!a.Ready && a.Status == "unknown") {
 			continue
 		}
-		if a.Status == "working" && target == routerName {
+		if a.Status == "working" && target == routerName && !routerStale {
 			if list = fromHuman(list); len(list) == 0 {
 				continue
 			}
@@ -1175,15 +1199,15 @@ func (sp *Super) tick(parent context.Context) {
 		sp.deliver(ctx, target, list)
 	}
 
-	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle") {
+	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle" || routerStale) {
 		sp.routerSettled(ctx, a.Pane)
 	}
 	sp.checkHandover(ctx, live, len(deliveries[routerName]) > 0)
-	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0)
+	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0, routerStale)
 	sp.checkRoutines(ctx, live, len(deliveries[routerName]) > 0)
 
 	// 5. Watchdog & lossless worker hibernation GC.
-	sp.watchdog(ctx, live, routerAlive)
+	sp.watchdog(ctx, live, routerAlive, routerStale)
 	sp.maybeRunWorkerGC(parent, live, answered, now)
 }
 
@@ -1285,29 +1309,38 @@ func formatTriggerBody(target string, t *Trigger, bin string) string {
 	if isWorkerSystem {
 		limit = workerBriefDeliverSpillRunes
 	}
+	body := text
 	runes := []rune(text)
-	if len(runes) <= limit {
-		return text
-	}
-	spillNote := fmt.Sprintf(" … [spilled; run `%s show %s`]", bin, t.ID)
-	// For oversized worker initial briefs (>6000 runes), spill only the task body and
-	// preserve the trailing collaboration footer so the worker never loses its
-	// report/BLOCKED instructions.
-	if isWorkerSystem {
-		if idx := strings.Index(text, workerBriefFooterMarker); idx > 0 {
-			head := []rune(text[:idx])
-			foot := text[idx:]
-			headLimit := limit - len([]rune(foot))
-			if headLimit < 400 {
-				headLimit = 400
+	if len(runes) > limit {
+		spillNote := fmt.Sprintf(" … [spilled; run `%s show %s`]", bin, t.ID)
+		// For oversized worker initial briefs (>6000 runes), spill only the task body and
+		// preserve the trailing collaboration footer so the worker never loses its
+		// report/BLOCKED instructions.
+		if isWorkerSystem {
+			if idx := strings.Index(text, workerBriefFooterMarker); idx > 0 {
+				head := []rune(text[:idx])
+				foot := text[idx:]
+				headLimit := limit - len([]rune(foot))
+				if headLimit < 400 {
+					headLimit = 400
+				}
+				if len(head) > headLimit {
+					body = string(head[:headLimit]) + spillNote + foot
+				}
+			} else {
+				body = string(runes[:limit]) + spillNote
 			}
-			if len(head) > headLimit {
-				return string(head[:headLimit]) + spillNote + foot
-			}
-			return text
+		} else {
+			body = string(runes[:limit]) + spillNote
 		}
 	}
-	return string(runes[:limit]) + spillNote
+	if sc := cleanSourceContext(t.SourceContext); sc != "" {
+		if body == "" {
+			return "[context]\n" + sc
+		}
+		return "[context]\n" + sc + "\n\n" + body
+	}
+	return body
 }
 
 func formatDeliverPrompt(target string, fresh bool, sessionPreamble string, words int, bin string, list []*Trigger) string {
@@ -1333,6 +1366,9 @@ func formatDeliverPrompt(target string, fresh bool, sessionPreamble string, word
 		fmt.Fprintf(&b, "\n#%s · %s · %s", t.ID, t.Thread, t.Source)
 		if t.From != "" {
 			fmt.Fprintf(&b, " · from %s", t.From)
+		}
+		if lbl := cleanSourceLabel(t.SourceLabel); lbl != "" {
+			fmt.Fprintf(&b, " · via %s", lbl)
 		}
 		if t.Action == "candidate" {
 			b.WriteString(" · candidate (act only if a rule or memory says so; otherwise stay silent)")
@@ -1402,6 +1438,16 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 
 	err := sp.s.herdr.Prompt(ctx, target, prompt)
 	var he *HerdrError
+	if err != nil && target == routerName && errors.As(err, &he) && isAgentBlockedWorkingErr(he) {
+		if pane, stale := sp.routerStalePane(); stale && pane != "" {
+			if err2 := sp.s.herdr.PromptPaneDirect(ctx, pane, prompt); err2 == nil {
+				log.Printf("deliver to %s: recovered from stale working status on %s via direct dispatch", target, pane)
+				err = nil
+			} else {
+				err = err2
+			}
+		}
+	}
 	if err != nil && errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
 		return
 	}
@@ -1415,6 +1461,10 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 		sp.routerFresh = false
 	}
 	if target == routerName {
+		now := time.Now()
+		sp.routerStaleWorking = false
+		sp.routerIdleScreen = screenMark{}
+		sp.routerWorkingSince = now
 		hasChat := false
 		for _, t := range list {
 			if t.Source == "chat" {
@@ -1423,7 +1473,7 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 			}
 		}
 		if sp.routerAskedAt.IsZero() {
-			sp.routerAskedAt = time.Now() // a message mid-turn keeps the turn's start
+			sp.routerAskedAt = now // a message mid-turn keeps the turn's start
 			sp.routerAskedChat = hasChat
 		} else if hasChat {
 			sp.routerAskedChat = true
@@ -1668,6 +1718,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 	go func() {
 		defer func() { sp.mu.Lock(); sp.routerLaunching = false; sp.mu.Unlock() }()
 		sp.closeStaleRouterWorkspaces(context.Background())
+		sp.s.herdr.ForgetName(routerName)
 		if err := sp.writeRouterFiles(); err != nil {
 			log.Printf("router files: %v", err)
 		}
@@ -1698,6 +1749,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 			sp.addEntryLocked("event", mainThread, msg, routerName, "error")
 			return
 		}
+		sp.resetRouterTurnStateLocked()
 		sp.routerErr = nil
 		sp.routerFresh = true
 		sp.routerWasAlive = true
@@ -1705,18 +1757,47 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 	}()
 }
 
-func (sp *Super) RestartRouter(ctx context.Context) error {
-	if live, ok := sp.liveAgents(ctx); ok {
-		if a, ok := live[routerName]; ok {
-			var p Pane
-			if err := sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": a.Pane}, &struct {
-				Pane *Pane `json:"pane"`
-			}{&p}); err == nil && p.WorkspaceID != "" {
-				sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": p.WorkspaceID}, nil)
-			}
+// resetRouterTurnStateLocked clears ephemeral per-session turn and stale-working
+// tracking whenever the router session is closed, rotated, or freshly launched.
+func (sp *Super) resetRouterTurnStateLocked() {
+	sp.routerAskedAt = time.Time{}
+	sp.routerAskedChat = false
+	sp.routerNudged = false
+	sp.routerRetries = 0
+	sp.routerWorkingSince = time.Time{}
+	sp.routerWorkingPane = ""
+	sp.routerIdleScreen = screenMark{}
+	sp.routerIdleCheckedAt = time.Time{}
+	sp.routerStaleWorking = false
+	delete(sp.lastScreen, routerName)
+}
+
+func (sp *Super) closeRouterWorkspaces(ctx context.Context, paneID string) {
+	if sp.s == nil || sp.s.herdr == nil {
+		return
+	}
+	if paneID != "" {
+		var p Pane
+		if err := sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": paneID}, &struct {
+			Pane *Pane `json:"pane"`
+		}{&p}); err == nil && p.WorkspaceID != "" {
+			sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": p.WorkspaceID}, nil)
 		}
 	}
+	sp.closeWorkspaces(ctx, routerLabel)
+	sp.s.herdr.ForgetName(routerName)
+}
+
+func (sp *Super) RestartRouter(ctx context.Context) error {
+	var routerPane string
+	if live, ok := sp.liveAgents(ctx); ok {
+		if a, ok := live[routerName]; ok {
+			routerPane = a.Pane
+		}
+	}
+	sp.closeRouterWorkspaces(ctx, routerPane)
 	sp.mu.Lock()
+	sp.resetRouterTurnStateLocked()
 	sp.routerLaunchAt = time.Time{}
 	sp.routerErr = nil
 	sp.mu.Unlock()
@@ -2311,7 +2392,7 @@ func (sp *Super) workerCreatedAt() (byPane, byName map[string]time.Time) {
 
 // watchdog is the external control loop: it restarts the router when work is
 // waiting and flags workers that look stuck (screen unchanged while working).
-func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent, routerAlive bool) {
+func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent, routerAlive, routerStale bool) {
 	sp.mu.Lock()
 	stall := time.Duration(sp.st.Settings.StallMinutes) * time.Minute
 	var watch []*Worker
@@ -2343,7 +2424,7 @@ func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent, router
 				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `%s show %s`; send guidance, stop it, or tell the human.", w.Name, int(stall.Minutes()), sp.cliBin(), w.Name), "", "", w.Name)
 		}
 	}
-	sp.watchRouter(ctx, live, stall)
+	sp.watchRouter(ctx, live, stall, routerStale)
 }
 
 // workerCollieBin is the collie command a worker of kind on machine m is
@@ -2371,12 +2452,12 @@ func workerCollieBin(hubBin string, m *Machine, kind string) string {
 // ends, a tool that never returns): nothing but the timer moves on its screen.
 // The first time it interrupts and tells Collie to carry on; if that turn
 // hangs again, it tells the human instead of looping.
-func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, stall time.Duration) {
+func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, stall time.Duration, routerStale bool) {
 	a, ok := live[routerName]
-	if !ok || stall <= 0 || a.Status != "working" {
+	if !ok || stall <= 0 || a.Status != "working" || routerStale {
 		sp.mu.Lock()
 		delete(sp.lastScreen, routerName)
-		if ok && (a.Status == "done" || a.Status == "idle") {
+		if ok && (a.Status == "done" || a.Status == "idle" || routerStale) {
 			sp.routerNudged = false
 		}
 		sp.mu.Unlock()
@@ -3793,8 +3874,14 @@ func (sp *Super) Show(id string) (string, bool) {
 	var b strings.Builder
 	if t := sp.st.trigger(id); t != nil {
 		fmt.Fprintf(&b, "trigger %s\nsource: %s  thread: %s  from: %s  at: %s  status: %s  action: %s\n", t.ID, t.Source, t.Thread, t.From, t.At.Format(time.RFC3339), t.Status, t.Action)
+		if lbl := cleanSourceLabel(t.SourceLabel); lbl != "" {
+			fmt.Fprintf(&b, "via: %s\n", lbl)
+		}
 		if t.Ref != "" {
 			fmt.Fprintf(&b, "ref: %s\n", t.Ref)
+		}
+		if sc := cleanSourceContext(t.SourceContext); sc != "" {
+			fmt.Fprintf(&b, "\n[context]\n%s\n", sc)
 		}
 		fmt.Fprintf(&b, "\n%s\n", t.Text)
 		return b.String(), true

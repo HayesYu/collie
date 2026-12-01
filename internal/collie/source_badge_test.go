@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -33,13 +34,16 @@ func TestCleanSourceMetaSecurity(t *testing.T) {
 		t.Fatalf("clipped label runes=%d valid=%v, want %d", utf8.RuneCountInString(clipped), utf8.ValidString(clipped), sourceLabelMaxRunes)
 	}
 
-	// Strict http(s):// allowlist.
+	// Strict http(s):// + safe native custom app scheme:// allowlist.
 	validURLs := []struct {
 		in, want string
 	}{
 		{"https://chat.example.com/channels/ops/messages/42?tab=thread#m9", "https://chat.example.com/channels/ops/messages/42?tab=thread#m9"},
 		{"HTTP://Bridge.Example.org:8080/thread/7", "http://Bridge.Example.org:8080/thread/7"},
 		{"  https://[::1]:8443/msg/1  ", "https://[::1]:8443/msg/1"},
+		{"myapp://client/chat/open?room=ops&msg=42", "myapp://client/chat/open?room=ops&msg=42"},
+		{"My-App.v2+beta://open_chat/item?user=a@b.com#top", "my-app.v2+beta://open_chat/item?user=a@b.com#top"},
+		{"chatapp:///open/room/42?tab=1", "chatapp:///open/room/42?tab=1"},
 	}
 	for _, tc := range validURLs {
 		if got := cleanSourceURL(tc.in); got != tc.want {
@@ -52,15 +56,43 @@ func TestCleanSourceMetaSecurity(t *testing.T) {
 		"   ",
 		"javascript:alert(1)",
 		"  JaVaScRiPt:alert(document.domain)",
+		"javascript://%0aalert(1)",
+		"JAVASCRIPT://comment/%0aalert(1)",
 		"java\nscript:alert(1)",
 		"java\tscript:alert(1)",
 		"data:text/html,<script>alert(1)</script>",
+		"data://text/html,<script>alert(1)</script>",
 		"vbscript:msgbox(1)",
+		"vbscript://msgbox(1)",
 		"file:///etc/passwd",
+		"file://localhost/etc/passwd",
 		"ftp://files.example.com/a",
+		"ws://example.com/socket",
+		"wss://example.com/socket",
 		"mailto:user@example.com",
 		"blob:https://example.com/abc",
-		"customapp://open?id=1",
+		"blob://https://example.com/abc",
+		"about:blank",
+		"about://blank",
+		"chrome://settings",
+		"chrome-extension://abcdef/popup.html",
+		"edge://settings",
+		"view-source:https://example.com",
+		"view-source://https://example.com",
+		"1bad://open?id=1",
+		"+bad://open?id=1",
+		"-bad://open?id=1",
+		"bad_scheme://open?id=1",
+		"myapp://",
+		"myapp:///",
+		"myapp://?id=1",
+		"myapp://:8080/no-host",
+		"myapp://user:pass@open/chat",
+		"myapp://@open/chat",
+		"myapp://host\\evil/path",
+		"myapp://open space",
+		"myapp://open\nline",
+		"myapp://open\x00nul",
 		"//evil.example.com/path",
 		"/relative/path",
 		"https://",
@@ -68,6 +100,7 @@ func TestCleanSourceMetaSecurity(t *testing.T) {
 		"https://user:pass@example.com/secret",
 		"https://example.com/space here",
 		"https://example.com/" + strings.Repeat("a", sourceURLMaxBytes+10),
+		"myapp://open/" + strings.Repeat("a", sourceURLMaxBytes+10),
 	}
 	for _, bad := range invalidURLs {
 		if got := cleanSourceURL(bad); got != "" {
@@ -83,6 +116,27 @@ func TestCleanSourceMetaSecurity(t *testing.T) {
 	smGood := cleanSourceMeta(SourceMeta{Label: "Bridge · #ops", URL: "https://chat.example.com/m/1", Handoff: true})
 	if smGood.Label != "Bridge · #ops" || smGood.URL != "https://chat.example.com/m/1" || !smGood.Handoff {
 		t.Fatalf("cleanSourceMeta valid = %+v", smGood)
+	}
+	smNative := cleanSourceMeta(SourceMeta{Label: "Bridge · #ops", URL: "MyApp://client/chat/open?id=7", Handoff: true})
+	if smNative.Label != "Bridge · #ops" || smNative.URL != "myapp://client/chat/open?id=7" || !smNative.Handoff {
+		t.Fatalf("cleanSourceMeta native = %+v", smNative)
+	}
+
+	// SourceContext normalization: CRLF -> LF, strip unsafe controls while keeping newlines/tabs, cap at 4000 runes.
+	if got := cleanSourceContext("   \r\n\t  "); got != "" {
+		t.Fatalf("cleanSourceContext blank = %q, want empty", got)
+	}
+	if got := cleanSourceContext("  Alice:\thello\r\nBob: world\x00\x1b  "); got != "Alice:\thello\nBob: world" {
+		t.Fatalf("cleanSourceContext normalized = %q", got)
+	}
+	exactCtx := strings.Repeat("前", sourceContextMaxRunes)
+	if got := cleanSourceContext(exactCtx); got != exactCtx {
+		t.Fatalf("cleanSourceContext exact cap altered length=%d", utf8.RuneCountInString(got))
+	}
+	overCtx := strings.Repeat("语境", sourceContextMaxRunes/2+50)
+	clippedCtx := cleanSourceContext(overCtx)
+	if !utf8.ValidString(clippedCtx) || utf8.RuneCountInString(clippedCtx) > sourceContextMaxRunes || !strings.HasSuffix(clippedCtx, "…") {
+		t.Fatalf("clipped context invalid: runes=%d valid=%v suffix=%q", utf8.RuneCountInString(clippedCtx), utf8.ValidString(clippedCtx), clippedCtx[max(0, len(clippedCtx)-6):])
 	}
 }
 
@@ -423,35 +477,319 @@ func TestSourceBadgeAPISSEHistorySearch(t *testing.T) {
 		!sr.Results[0].SourceHandoff {
 		t.Fatalf("search hit mismatch: %+v", sr)
 	}
+
+	// Verify router trigger surfaces source_label via `· via <label>` in formatDeliverPrompt and `via:` in Show,
+	// while plain messages without source_label omit `via`.
+	sp.mu.Lock()
+	var trigWithSrc, trigPlain *Trigger
+	for _, tr := range sp.st.Triggers {
+		if tr.Ref == say1.Entry {
+			trigWithSrc = tr
+		} else if tr.Ref == snap.Entries[2].ID {
+			trigPlain = tr
+		}
+	}
+	sp.mu.Unlock()
+	if trigWithSrc == nil || trigWithSrc.SourceLabel != "Bridge · #ops" {
+		t.Fatalf("expected trigger for say1 to carry SourceLabel, got %+v", trigWithSrc)
+	}
+	promptWithSrc := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{trigWithSrc})
+	if !strings.Contains(promptWithSrc, " · from you · via Bridge · #ops · ") {
+		t.Fatalf("formatDeliverPrompt missing via source_label header:\n%s", promptWithSrc)
+	}
+	shown, ok := sp.Show(trigWithSrc.ID)
+	if !ok || !strings.Contains(shown, "via: Bridge · #ops\n") {
+		t.Fatalf("Show(%s) missing via line (ok=%v):\n%s", trigWithSrc.ID, ok, shown)
+	}
+	if trigPlain == nil || trigPlain.SourceLabel != "" {
+		t.Fatalf("plain trigger unexpectedly carried SourceLabel: %+v", trigPlain)
+	}
+	promptPlain := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{trigPlain})
+	if strings.Contains(promptPlain, " · via ") {
+		t.Fatalf("plain trigger should omit via header:\n%s", promptPlain)
+	}
+}
+
+func TestEmitHumanSourceLabelInTriggerAndRouterDoc(t *testing.T) {
+	t.Parallel()
+	sp, _, _ := newPendingTestEnv(t)
+
+	// 1) Default ROUTER.md includes concise positive external-chat ready-to-paste convention.
+	if err := sp.writeRouterFiles(); err != nil {
+		t.Fatalf("writeRouterFiles: %v", err)
+	}
+	if !strings.Contains(routerDoc, "When a message arrives from an external chat (`via …`) asking for text to send back there, reply directly with the ready-to-paste text itself.") {
+		t.Fatalf("routerDoc missing concise positive external-chat drafting convention")
+	}
+
+	// 2) Integration EmitHuman propagates sanitized SourceLabel + SourceContext into Trigger + router prompt
+	// without polluting the visible user bubble text.
+	mgr := newIntegrationManager(sp, sp.db, nil)
+	sink := &managerSink{mgr: mgr, kind: "bridge"}
+	if err := sink.EmitHuman(context.Background(), HumanEvent{
+		From:          "alice",
+		Text:          "Summarize the rollout status for the ops room.",
+		SourceLabel:   "  Chat\t·\n#ops-room  ",
+		SourceURL:     "myapp://client/chat/open?room=ops&msg=1",
+		SourceHandoff: true,
+		SourceContext: "Bob: Canary p99 spiked to 180ms.\r\nCarol: Rollback build 41 completed.",
+	}); err != nil {
+		t.Fatalf("EmitHuman: %v", err)
+	}
+	sp.mu.Lock()
+	var lastTrig *Trigger
+	if len(sp.st.Triggers) > 0 {
+		lastTrig = sp.st.Triggers[len(sp.st.Triggers)-1]
+	}
+	var lastEntry *Entry
+	if len(sp.st.Entries) > 0 {
+		lastEntry = sp.st.Entries[len(sp.st.Entries)-1]
+	}
+	sp.mu.Unlock()
+	if lastEntry == nil || lastEntry.Text != "Summarize the rollout status for the ops room." ||
+		strings.Contains(lastEntry.Text, "Canary p99") ||
+		lastEntry.SourceURL != "myapp://client/chat/open?room=ops&msg=1" {
+		t.Fatalf("EmitHuman entry mismatch (context leaked or native URL lost): %+v", lastEntry)
+	}
+	if lastTrig == nil || lastTrig.SourceLabel != "Chat · #ops-room" ||
+		lastTrig.SourceContext != "Bob: Canary p99 spiked to 180ms.\nCarol: Rollback build 41 completed." {
+		t.Fatalf("EmitHuman trigger metadata mismatch = %+v", lastTrig)
+	}
+	prompt := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{lastTrig})
+	if !strings.Contains(prompt, " · from alice · via Chat · #ops-room · ") {
+		t.Fatalf("EmitHuman router prompt missing via label:\n%s", prompt)
+	}
+	ctxIdx := strings.Index(prompt, "[context]\n  Bob: Canary p99 spiked to 180ms.\n  Carol: Rollback build 41 completed.")
+	msgIdx := strings.Index(prompt, "Summarize the rollout status for the ops room.")
+	if ctxIdx < 0 || msgIdx < 0 || ctxIdx >= msgIdx {
+		t.Fatalf("EmitHuman router prompt must render [context] block before user message:\n%s", prompt)
+	}
+	shown, ok := sp.Show(lastTrig.ID)
+	if !ok || !strings.Contains(shown, "[context]\nBob: Canary p99 spiked to 180ms.\nCarol: Rollback build 41 completed.\n\nSummarize the rollout status for the ops room.") {
+		t.Fatalf("Show(%s) missing [context] block (ok=%v):\n%s", lastTrig.ID, ok, shown)
+	}
+}
+
+func TestSourceContextAndNativeSchemeAPI(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	herdr := newHerdr(filepath.Join(dir, "missing-herdr.sock"), "devbox", dir)
+	herdr.local.conn.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("offline") }
+	srv := &Server{
+		herdr: herdr,
+		token: "test-tok",
+		home:  dir,
+		web:   fstest.MapFS{},
+		auths: newAuth(db, "test-tok"),
+	}
+	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	call := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var rd *bytes.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rd = bytes.NewReader(raw)
+		} else {
+			rd = bytes.NewReader(nil)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer test-tok")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes()
+	}
+
+	longContext := "Alice: " + strings.Repeat("前文讨论", 300) + "\nBob: 等你拍板是否灰度。"
+	code, raw := call("POST", "/api/super/say", map[string]any{
+		"text":           "帮我回一下可以先灰度 10%",
+		"source_label":   "Bridge · #release",
+		"source_url":     "MyApp://client/chat/open?room=release&msg=88",
+		"source_handoff": true,
+		"source_context": longContext,
+	})
+	if code != 200 {
+		t.Fatalf("say with source_context status=%d body=%s", code, raw)
+	}
+	var sayCtx struct {
+		Entry   string `json:"entry"`
+		Trigger string `json:"trigger"`
+	}
+	_ = json.Unmarshal(raw, &sayCtx)
+
+	// Plain message without source_context keeps 100% identical backward-compatible behavior.
+	code, raw = call("POST", "/api/super/say", map[string]any{
+		"text": "普通提问不带上下文",
+	})
+	if code != 200 {
+		t.Fatalf("plain say status=%d body=%s", code, raw)
+	}
+	var sayPlain struct {
+		Entry   string `json:"entry"`
+		Trigger string `json:"trigger"`
+	}
+	_ = json.Unmarshal(raw, &sayPlain)
+
+	// Reply quoting native-scheme user entry inherits normalized myapp:// source_url.
+	code, raw = call("POST", "/api/super/reply", map[string]any{
+		"text": "收到，先灰度 10%，观察半小时无异常再扩量。",
+		"re":   sayCtx.Entry,
+	})
+	if code != 200 {
+		t.Fatalf("reply status=%d body=%s", code, raw)
+	}
+
+	// GET /api/super snapshot must keep entry.Text clean (zero source_context leak) and preserve native scheme URL.
+	code, raw = call("GET", "/api/super", nil)
+	if code != 200 {
+		t.Fatalf("GET /api/super status=%d", code)
+	}
+	if strings.Contains(string(raw), "前文讨论") || strings.Contains(string(raw), "source_context") || strings.Contains(string(raw), "[context]") {
+		t.Fatalf("source_context leaked into UI snapshot payload: %s", raw)
+	}
+	var snap superView
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Entries) != 3 {
+		t.Fatalf("entries len=%d, want 3", len(snap.Entries))
+	}
+	if snap.Entries[0].Text != "帮我回一下可以先灰度 10%" ||
+		snap.Entries[0].SourceURL != "myapp://client/chat/open?room=release&msg=88" ||
+		!snap.Entries[0].SourceHandoff {
+		t.Fatalf("entry 0 mismatch: %+v", snap.Entries[0])
+	}
+	if snap.Entries[2].Re == nil || snap.Entries[2].Re.SourceURL != "myapp://client/chat/open?room=release&msg=88" {
+		t.Fatalf("reply quote did not inherit native app source_url: %+v", snap.Entries[2].Re)
+	}
+
+	// Verify Trigger delivery prompt renders [context] before the user message WITHOUT spilling/dropping the user message.
+	sp.mu.Lock()
+	trCtx := sp.st.trigger(sayCtx.Trigger)
+	trPlain := sp.st.trigger(sayPlain.Trigger)
+	sp.mu.Unlock()
+	if trCtx == nil || trCtx.SourceContext != longContext {
+		t.Fatalf("trigger missing source_context: %+v", trCtx)
+	}
+	promptCtx := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{trCtx})
+	cPos := strings.Index(promptCtx, "[context]\n  Alice: ")
+	mPos := strings.Index(promptCtx, "Bob: 等你拍板是否灰度。\n  \n  帮我回一下可以先灰度 10%")
+	if cPos < 0 || mPos < 0 || cPos >= mPos {
+		t.Fatalf("formatDeliverPrompt must place [context] before complete user message:\n%s", promptCtx)
+	}
+	if strings.Contains(promptCtx, "[spilled;") {
+		t.Fatalf("short user message must NOT be spilled by long source_context:\n%s", promptCtx)
+	}
+	shownCtx, ok := sp.Show(sayCtx.Trigger)
+	if !ok || !strings.Contains(shownCtx, "[context]\n"+longContext+"\n\n帮我回一下可以先灰度 10%") {
+		t.Fatalf("Show(%s) missing [context] (ok=%v):\n%s", sayCtx.Trigger, ok, shownCtx)
+	}
+
+	// Oversized user message (>700 runes) paired with source_context still preserves [context] and spills only the long user body.
+	bigMsg := "正文开头：" + strings.Repeat("详细需求", 220) + "正文结尾"
+	code, raw = call("POST", "/api/super/say", map[string]any{
+		"text":           bigMsg,
+		"source_context": "Alice: background context line",
+	})
+	if code != 200 {
+		t.Fatalf("big say status=%d body=%s", code, raw)
+	}
+	var sayBig struct {
+		Trigger string `json:"trigger"`
+	}
+	_ = json.Unmarshal(raw, &sayBig)
+	sp.mu.Lock()
+	trBig := sp.st.trigger(sayBig.Trigger)
+	sp.mu.Unlock()
+	promptBig := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{trBig})
+	if !strings.Contains(promptBig, "[context]\n  Alice: background context line\n  \n  正文开头：") || !strings.Contains(promptBig, "[spilled; run `collie show "+sayBig.Trigger+"`]") {
+		t.Fatalf("oversized user message with context formatted unexpectedly:\n%s", promptBig)
+	}
+	shownBig, ok := sp.Show(sayBig.Trigger)
+	if !ok || !strings.Contains(shownBig, "[context]\nAlice: background context line\n\n"+bigMsg) {
+		t.Fatalf("Show(%s) missing full context+message (ok=%v)", sayBig.Trigger, ok)
+	}
+
+	// Backward compatibility: plain trigger has zero [context] block in prompt or Show.
+	promptPlain := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{trPlain})
+	if strings.Contains(promptPlain, "[context]") {
+		t.Fatalf("plain trigger prompt unexpectedly contained [context]:\n%s", promptPlain)
+	}
+	shownPlain, ok := sp.Show(sayPlain.Trigger)
+	if !ok || strings.Contains(shownPlain, "[context]") {
+		t.Fatalf("plain trigger Show unexpectedly contained [context] (ok=%v):\n%s", ok, shownPlain)
+	}
+
+	// Persistence round-trip through SQLite preserves both Trigger.SourceContext and Entry native scheme URL.
+	sp.flush()
+	reloaded, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.trigger(sayCtx.Trigger); got == nil || got.SourceContext != longContext {
+		t.Fatalf("reloaded trigger lost SourceContext: %+v", got)
+	}
+	if len(reloaded.Entries) != 4 || reloaded.Entries[0].SourceURL != "myapp://client/chat/open?room=release&msg=88" {
+		t.Fatalf("reloaded entry lost native SourceURL: %+v", reloaded.Entries)
+	}
 }
 
 func TestParseSayAndReplySourceFlags(t *testing.T) {
 	t.Parallel()
 
-	// Flags before and after positional message for `collie say`.
+	// Flags before and after positional message for `collie say` (including native scheme URL and --source-context).
 	sayBody, err := parseSay([]string{
 		"hello", "from", "bridge",
 		"--source-label", "Bridge · #ops",
-		"--source-url", "https://chat.example.com/c/1",
+		"--source-url", "myapp://client/chat/open?id=1",
 		"--source-handoff",
+		"--source-context", "Alice: deploy?\r\nBob: waiting",
 	}, nil, true)
 	if err != nil {
 		t.Fatalf("parseSay: %v", err)
 	}
 	if sayBody["text"] != "hello from bridge" ||
 		sayBody["source_label"] != "Bridge · #ops" ||
-		sayBody["source_url"] != "https://chat.example.com/c/1" ||
-		sayBody["source_handoff"] != true {
+		sayBody["source_url"] != "myapp://client/chat/open?id=1" ||
+		sayBody["source_handoff"] != true ||
+		sayBody["source_context"] != "Alice: deploy?\nBob: waiting" {
 		t.Fatalf("parseSay body = %#v", sayBody)
 	}
 
-	// Piped stdin for `collie say`.
+	// Piped stdin for `collie say` without --source-context omits source_context cleanly.
 	sayStdin, err := parseSay([]string{"--source-label", "Webhook · CI"}, strings.NewReader("build passed"), false)
 	if err != nil {
 		t.Fatalf("parseSay stdin: %v", err)
 	}
 	if sayStdin["text"] != "build passed" || sayStdin["source_label"] != "Webhook · CI" {
 		t.Fatalf("parseSay stdin body = %#v", sayStdin)
+	}
+	if _, exists := sayStdin["source_context"]; exists {
+		t.Fatalf("parseSay stdin unexpectedly set source_context: %#v", sayStdin)
 	}
 
 	// Flags before and after positional text for `collie reply`.
@@ -485,18 +823,31 @@ const vm = require("vm");
 const assert = require("assert");
 
 const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = fs.readFileSync("web/app.css", "utf8");
 const cacheSrc = fs.readFileSync("web/cache.js", "utf8");
 
-// 1) Zero TDZ: core source-badge & handoff helpers must be hoisted function declarations.
+// 1) Zero TDZ: core source-badge, markdown cleaner & handoff helpers must be hoisted function declarations.
 for (const fn of [
   "cleanSourceBadgeLabel",
+  "isBlockedSourceScheme",
   "parseSafeSourceUrl",
+  "isNativeAppSourceUrl",
   "renderSourceBadgeHtml",
   "resolveEntrySourceTarget",
+  "loadCopyOpenUsed",
+  "isCopyOpenUsed",
+  "markCopyOpenUsed",
+  "copyOpenIconHtml",
+  "copyOpenBtnMeta",
+  "applyCopyOpenBtnState",
+  "syncCopyOpenButtons",
   "renderCopyOpenBtnHtml",
+  "markdownToChatPlainText",
+  "formatCopyOpenPlainText",
   "copyTextForGesture",
   "isIOSWebKit",
   "openViaGestureAnchor",
+  "openNativeAppUrl",
   "closePendingHandoff",
   "trackHandoffWindow",
   "openHandoffExternalUrl",
@@ -548,23 +899,39 @@ const helpersCode = [
   "function setTimeout(fn, ms) { const rec = { fn, ms, cleared: false }; timers.push(rec); return rec; }",
   "function clearTimeout(rec) { if (rec) rec.cleared = true; }",
   "var _pendingHandoff = null;",
+  "var _copyOpenUsedList = null, _copyOpenUsedSet = null, _copyOpenFlashTimers = null;",
+  "const _lsMap = new Map(); let _lsThrow = false;",
+  "const localStorage = { getItem(k) { if (_lsThrow) throw new Error('SecurityError'); return _lsMap.has(k) ? _lsMap.get(k) : null; }, setItem(k, v) { if (_lsThrow) throw new Error('QuotaExceededError'); _lsMap.set(k, String(v)); } };",
   extractFn(appSrc, "cleanSourceBadgeLabel"),
+  extractFn(appSrc, "isBlockedSourceScheme"),
   extractFn(appSrc, "parseSafeSourceUrl"),
+  extractFn(appSrc, "isNativeAppSourceUrl"),
   extractFn(appSrc, "srcExtIconHtml"),
   extractFn(appSrc, "renderSourceBadgeHtml"),
   extractFn(appSrc, "resolveEntrySourceTarget"),
+  extractFn(appSrc, "resolveCopyOpenTarget"),
+  extractFn(appSrc, "loadCopyOpenUsed"),
+  extractFn(appSrc, "isCopyOpenUsed"),
+  extractFn(appSrc, "markCopyOpenUsed"),
+  extractFn(appSrc, "copyOpenIconHtml"),
+  extractFn(appSrc, "copyOpenBtnMeta"),
+  extractFn(appSrc, "applyCopyOpenBtnState"),
+  extractFn(appSrc, "syncCopyOpenButtons"),
   extractFn(appSrc, "renderCopyOpenBtnHtml"),
+  extractFn(appSrc, "markdownToChatPlainText"),
+  extractFn(appSrc, "formatCopyOpenPlainText"),
   extractFn(appSrc, "parseSafeExternalUrl"),
   extractFn(appSrc, "openViaGestureAnchor"),
+  extractFn(appSrc, "openNativeAppUrl"),
   extractFn(appSrc, "closePendingHandoff"),
   extractFn(appSrc, "trackHandoffWindow"),
   extractFn(appSrc, "notifyExtLinkBlocked"),
   extractFn(appSrc, "openHandoffExternalUrl"),
   extractFn(appSrc, "openSafeExternalUrl"),
-  "module.exports = { cleanSourceBadgeLabel, parseSafeSourceUrl, renderSourceBadgeHtml, resolveEntrySourceTarget, renderCopyOpenBtnHtml, openSafeExternalUrl, openHandoffExternalUrl, openedCalls, fakeListeners, timers, setEnv(o) { if ('standalone' in o) _isStandalone = o.standalone; if ('ios' in o) _isIOS = o.ios; if ('hidden' in o) _docHidden = o.hidden; if ('vis' in o) _docVis = o.vis; if ('focused' in o) _docFocused = o.focused; } };",
+  "module.exports = { cleanSourceBadgeLabel, parseSafeSourceUrl, isNativeAppSourceUrl, renderSourceBadgeHtml, resolveEntrySourceTarget, resolveCopyOpenTarget, loadCopyOpenUsed, isCopyOpenUsed, markCopyOpenUsed, copyOpenIconHtml, copyOpenBtnMeta, applyCopyOpenBtnState, syncCopyOpenButtons, renderCopyOpenBtnHtml, markdownToChatPlainText, formatCopyOpenPlainText, openNativeAppUrl, openSafeExternalUrl, openHandoffExternalUrl, openedCalls, fakeListeners, timers, lsMap: _lsMap, setLSThrow(v) { _lsThrow = !!v; }, resetCopyOpenUsed() { _copyOpenUsedList = null; _copyOpenUsedSet = null; _lsMap.clear(); }, setEnv(o) { if ('standalone' in o) _isStandalone = o.standalone; if ('ios' in o) _isIOS = o.ios; if ('hidden' in o) _docHidden = o.hidden; if ('vis' in o) _docVis = o.vis; if ('focused' in o) _docFocused = o.focused; } };",
 ].join("\n");
 
-const sandbox = { module: { exports: {} }, URL, Date, Math, Number, String, Array, Map, Set, Promise, Object, RegExp };
+const sandbox = { module: { exports: {} }, URL, Date, Math, Number, String, Array, Map, Set, WeakMap, Promise, Object, RegExp, JSON };
 vm.runInNewContext(helpersCode, sandbox);
 const H = sandbox.module.exports;
 
@@ -578,6 +945,73 @@ assert.ok(linked.includes('data-source-handoff="1"'), "handoff badge carries dat
 const badJs = H.renderSourceBadgeHtml({ source_label: "Webhook · Test", source_url: "javascript:alert(1)", source_handoff: true });
 assert.ok(badJs.startsWith('<span class="src-badge"'), "javascript: URL must downgrade to non-link span");
 assert.ok(!badJs.includes("href=") && !badJs.includes("javascript:"), "no href or javascript: in rendered markup");
+
+// 2b) Native custom app scheme allowlist & dangerous scheme denylist parity.
+assert.strictEqual(H.parseSafeSourceUrl("myapp://client/chat/open?room=ops&msg=42"), "myapp://client/chat/open?room=ops&msg=42");
+assert.strictEqual(H.parseSafeSourceUrl("My-App.v2+beta://open_chat/item?user=a@b.com#top"), "my-app.v2+beta://open_chat/item?user=a@b.com#top");
+assert.strictEqual(H.parseSafeSourceUrl("chatapp:///open/room/42"), "chatapp:///open/room/42");
+assert.strictEqual(H.isNativeAppSourceUrl("myapp://client/chat/open?id=1"), true);
+assert.strictEqual(H.isNativeAppSourceUrl("https://chat.example.com/m/1"), false);
+for (const dangerous of [
+  "javascript:alert(1)",
+  "javascript://%0aalert(1)",
+  "data:text/html,<script>alert(1)</script>",
+  "data://text/html,hi",
+  "vbscript:msgbox(1)",
+  "vbscript://msgbox(1)",
+  "file:///etc/passwd",
+  "blob:https://example.com/1",
+  "blob://https://example.com/1",
+  "about:blank",
+  "about://blank",
+  "chrome://settings",
+  "chrome-extension://abc/page.html",
+  "edge://settings",
+  "view-source:https://example.com",
+  "view-source://https://example.com",
+  "ftp://files.example.com/a",
+  "1bad://open",
+  "bad_scheme://open",
+  "myapp://",
+  "myapp:///",
+  "myapp://user:pass@open/chat",
+  "myapp://@open/chat",
+  "myapp://host\\evil/path",
+  "myapp://open space",
+  "myapp://open\nline",
+  "myapp://open/" + "a".repeat(2050),
+]) {
+  assert.strictEqual(H.parseSafeSourceUrl(dangerous), "", "must reject unsafe URL: " + dangerous);
+  assert.strictEqual(H.openSafeExternalUrl(dangerous), false, "openSafeExternalUrl must reject unsafe URL: " + dangerous);
+}
+
+// Native app scheme badge always renders target="_self" + data-source-native="1" (never target="_blank") on every platform.
+for (const env of [
+  { standalone: false, ios: false },
+  { standalone: true, ios: false },
+  { standalone: false, ios: true },
+  { standalone: true, ios: true },
+]) {
+  H.setEnv(env);
+  for (const handoff of [false, true]) {
+    const nb = H.renderSourceBadgeHtml({ source_label: "Bridge · #ops", source_url: "myapp://client/chat/open?id=9", source_handoff: handoff });
+    assert.ok(nb.startsWith('<a class="src-badge is-link"'), "native scheme renders clickable badge");
+    assert.ok(nb.includes('href="myapp://client/chat/open?id=9"'), "native scheme href preserved");
+    assert.ok(nb.includes('target="_self" rel="noreferrer" data-source-native="1"'), "native badge must use target=_self and data-source-native=1");
+    assert.ok(!nb.includes('target="_blank"'), "native badge must never use target=_blank");
+
+    const beforeCount = H.openedCalls.length;
+    const ok = H.openSafeExternalUrl("myapp://client/chat/open?id=9", { handoff, preferPopup: true, fromButton: true });
+    assert.strictEqual(ok, true);
+    assert.strictEqual(H.openedCalls.length, beforeCount + 1);
+    const call = H.openedCalls.at(-1);
+    assert.strictEqual(call.anchorHref, "myapp://client/chat/open?id=9", "native scheme must dispatch via same-window anchor");
+    assert.strictEqual(call.target, "_self", "native scheme must never open _blank");
+    assert.strictEqual(call.rel, "noreferrer");
+    assert.strictEqual(call.features, undefined, "native scheme must never invoke window.open popup");
+  }
+}
+H.setEnv({ standalone: false, ios: false });
 
 // 3) Parent source_url inheritance for Collie replies.
 const parentMap = new Map([
@@ -601,6 +1035,100 @@ assert.strictEqual(H.resolveEntrySourceTarget({ id: "e13", role: "collie", re: {
 
 const btnHtml = H.renderCopyOpenBtnHtml("e11", tParent, "main");
 assert.ok(btnHtml.includes('data-copy-open="e11"') && btnHtml.includes('data-source-handoff="1"') && btnHtml.includes("复制并跳转"), "copy-open button markup");
+assert.ok(!btnHtml.includes("is-copied") && !btnHtml.includes("disabled"), "unclicked button has no is-copied or disabled");
+
+// 3b) Persistent clicked state in localStorage (200-item LRU cap, private-mode safe, repeat clicks always enabled).
+assert.strictEqual(H.isCopyOpenUsed("e11"), false);
+H.markCopyOpenUsed("e11");
+assert.strictEqual(H.isCopyOpenUsed("e11"), true);
+assert.deepStrictEqual(JSON.parse(H.lsMap.get("collie.copyOpenUsed")), ["e11"]);
+
+const usedMainHtml = H.renderCopyOpenBtnHtml("e11", tParent, "main");
+assert.ok(usedMainHtml.includes('class="copy-open-btn is-copied"'), "clicked main button gets is-copied class");
+assert.ok(usedMainHtml.includes('data-copy-open-used="1"') && usedMainHtml.includes("co-ico-check") && usedMainHtml.includes("已复制"), "clicked main button swaps icon and label");
+assert.ok(!usedMainHtml.includes("disabled"), "clicked button must stay enabled for repeat clicks");
+
+const usedDrawerHtml = H.renderCopyOpenBtnHtml("e11", tParent, "drawer");
+assert.ok(usedDrawerHtml.includes('class="td-act td-copy-open is-copied"'), "clicked drawer button gets is-copied class");
+assert.ok(usedDrawerHtml.includes("co-ico-check") && usedDrawerHtml.includes("已复制"), "clicked drawer button matches main chat state");
+
+// Reload from localStorage (clearing in-memory cache) preserves clicked state.
+H.resetCopyOpenUsed();
+H.lsMap.set("collie.copyOpenUsed", JSON.stringify(["e11", "e12", "e11"]));
+assert.strictEqual(H.isCopyOpenUsed("e11"), true, "persisted entry restored after reload");
+assert.strictEqual(H.isCopyOpenUsed("e12"), true);
+assert.strictEqual(H.isCopyOpenUsed("e99"), false);
+
+// 200-item LRU cap: evicts oldest entries while keeping most-recently clicked entries.
+H.resetCopyOpenUsed();
+for (let i = 1; i <= 205; i++) H.markCopyOpenUsed("id-" + i);
+const stored200 = JSON.parse(H.lsMap.get("collie.copyOpenUsed"));
+assert.strictEqual(stored200.length, 200, "localStorage list must cap at 200 entries");
+assert.strictEqual(H.isCopyOpenUsed("id-1"), false, "oldest entries beyond 200 must be evicted");
+assert.strictEqual(H.isCopyOpenUsed("id-5"), false);
+assert.strictEqual(H.isCopyOpenUsed("id-6"), true);
+assert.strictEqual(H.isCopyOpenUsed("id-205"), true);
+// Re-clicking an older retained ID promotes it to tail so the next eviction drops id-7 instead of id-6.
+H.markCopyOpenUsed("id-6");
+H.markCopyOpenUsed("id-206");
+assert.strictEqual(H.isCopyOpenUsed("id-6"), true, "re-clicked entry refreshed in LRU order");
+assert.strictEqual(H.isCopyOpenUsed("id-7"), false, "least-recently used entry evicted next");
+
+// Private browsing / storage quota errors must not throw and still track in memory.
+H.resetCopyOpenUsed();
+H.setLSThrow(true);
+assert.doesNotThrow(() => H.markCopyOpenUsed("priv-1"));
+assert.strictEqual(H.isCopyOpenUsed("priv-1"), true, "in-memory fallback keeps clicked state when localStorage throws");
+H.setLSThrow(false);
+H.resetCopyOpenUsed();
+
+// Repeat-click flash timer resets cleanly without stacking and updates attributes in place.
+const mkFakeBtn = () => {
+  const classes = new Set(["copy-open-btn"]);
+  const attrs = { "data-copy-open": "e11", "data-source-label": "Bridge · #ops" };
+  const lbl = { textContent: "复制并跳转" };
+  const ico = { classList: { contains: (c) => c === "co-ico" }, parentNode: { replaceChild(next) { btn._ico = next; } } };
+  const btn = {
+    dataset: { copyOpen: "e11", sourceLabel: "Bridge · #ops" },
+    offsetWidth: 42,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, v) { if (v === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (v) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    removeAttribute(k) { delete attrs[k]; },
+    querySelector(sel) { return sel === ".co-lbl" ? lbl : sel === ".co-ico" ? ico : null; },
+    _attrs: attrs,
+    _lbl: lbl,
+  };
+  return btn;
+};
+const fBtn = mkFakeBtn();
+const timerStart = H.timers.length;
+H.applyCopyOpenBtnState(fBtn, true, { label: "Bridge · #ops" }, true);
+assert.ok(fBtn.classList.contains("is-copied") && fBtn.classList.contains("is-just-copied"));
+assert.strictEqual(fBtn._lbl.textContent, "已复制");
+assert.strictEqual(fBtn._attrs["data-copy-open-used"], "1");
+assert.ok(fBtn._attrs["aria-label"].includes("已复制"), "aria-label must include visible label");
+const firstFlash = H.timers[timerStart];
+assert.ok(firstFlash && !firstFlash.cleared);
+H.applyCopyOpenBtnState(fBtn, true, { label: "Bridge · #ops" }, true);
+assert.strictEqual(firstFlash.cleared, true, "repeat click must clear prior flash timer instead of stacking");
+const secondFlash = H.timers[H.timers.length - 1];
+secondFlash.fn();
+assert.ok(fBtn.classList.contains("is-copied") && !fBtn.classList.contains("is-just-copied"), "after flash ends, persistent is-copied remains");
+
+// CSS & i18n & docs/demo sync contracts for clicked copy-open state.
+assert.ok(cssSrc.includes(".msg-acts .copy-open-btn.is-copied"), "CSS must style muted clicked main button");
+assert.ok(cssSrc.includes(".td-copy-open.is-copied"), "CSS must style muted clicked drawer button");
+assert.ok(cssSrc.includes(".msg-acts .copy-open-btn.is-copied:is(:hover, :focus-visible)"), "hover/focus must restore full contrast on clicked button");
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+assert.ok(i18nSrc.includes('"collie.copyAndOpenDone": "已复制"') && i18nSrc.includes('"collie.copyAndOpenDone": "Copied"'), "i18n must include zh/en clicked labels");
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
+assert.ok(demoAppSrc.includes("function markCopyOpenUsed(") && demoCssSrc.includes(".copy-open-btn.is-copied"), "docs/demo must be synced with clicked copy-open state");
 
 // 4) Handoff auto-reclaim vs normal web link preservation.
 H.setEnv({ standalone: false, ios: false, hidden: true, vis: "hidden", focused: false });
@@ -629,16 +1157,118 @@ assert.strictEqual(pwaWin.closed, false);
 for (const fn of [...H.fakeListeners.visibilitychange]) fn();
 assert.strictEqual(pwaWin.closed, true, "PWA return visibilitychange must immediately close handoff stub");
 
-// iOS Safari / iOS PWA uses native gesture anchor (no window.open SFSafariViewController trap).
+// iOS/iPadOS Safari & Standalone PWA: handoff Universal Link uses same-window anchor (target=_self, NO _blank)
+// to avoid spawning an orphaned blank tab or stuck SFSafariViewController sheet on return.
+for (const standalone of [false, true]) {
+  H.setEnv({ standalone, ios: true });
+  const beforeCount = H.openedCalls.length;
+  H.openSafeExternalUrl("https://chat.example.com/universal/3", { handoff: true });
+  assert.strictEqual(H.openedCalls.length, beforeCount + 1);
+  assert.strictEqual(H.openedCalls.at(-1).anchorHref, "https://chat.example.com/universal/3");
+  assert.strictEqual(H.openedCalls.at(-1).target, "_self", "iOS handoff must use same-window _self (standalone=" + standalone + ")");
+  assert.strictEqual(H.openedCalls.at(-1).rel, "noreferrer");
+}
+// iOS source badge with source_handoff omits target="_blank" while non-handoff keeps target="_blank".
 H.setEnv({ standalone: true, ios: true });
-const beforeCount = H.openedCalls.length;
-H.openSafeExternalUrl("https://chat.example.com/universal/3", { handoff: true });
-assert.strictEqual(H.openedCalls.length, beforeCount + 1);
-assert.strictEqual(H.openedCalls.at(-1).anchorHref, "https://chat.example.com/universal/3");
+const iosHandoffBadge = H.renderSourceBadgeHtml({ source_label: "Bridge · #ops", source_url: "https://chat.example.com/u/1", source_handoff: true });
+assert.ok(!iosHandoffBadge.includes('target="_blank"'), "iOS handoff badge must omit target=_blank");
+assert.ok(iosHandoffBadge.includes('rel="noreferrer"'), "iOS handoff badge keeps rel=noreferrer");
+const iosNormalBadge = H.renderSourceBadgeHtml({ source_label: "Docs · Guide", source_url: "https://docs.example.com/a", source_handoff: false });
+assert.ok(iosNormalBadge.includes('target="_blank" rel="noopener noreferrer"'), "iOS non-handoff badge keeps target=_blank");
+// Non-handoff web link from button in iOS standalone PWA still opens externally with _blank.
+H.openSafeExternalUrl("https://docs.example.com/normal", { handoff: false, fromButton: true });
+assert.strictEqual(H.openedCalls.at(-1).target, "_blank");
 assert.strictEqual(H.openedCalls.at(-1).rel, "noopener noreferrer");
+H.setEnv({ standalone: false, ios: false });
 
-// 5) Snapshot cache preserves valid source metadata and drops unsafe URLs.
-const cacheCtx = { window: {}, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, location: { origin: "https://collie.example.com" }, TextEncoder };
+// 4b) Copy-and-open Markdown-to-chat plain text cleaner (and regular copy stays raw Markdown).
+const BT = String.fromCharCode(96);
+const FENCE = BT + BT + BT;
+const sampleMd = [
+  "---",
+  "### **发布结论** ###",
+  "",
+  "",
+  "1. **模型与配置已锁定**：全面使用 **" + BT + "lite-v2" + BT + "（关闭思考）+ 1,800 字截断**。",
+  "  - 效果：盲测准确率 **100%**，误判率 *0%*，详见 [**评测文档** (" + BT + "v2" + BT + ")](https://docs.example.com/eval_report_(v2)).",
+  "  - 成本：仅为 " + BT + "pro-60b" + BT + " 的 **1/9——跑 5,500 万约 **3 万**（全量约 **6 万**），耗时 ~1.5 天。",
+  "  - [x] 已完成 " + BT + "dwd_catalog_df" + BT + " 验收，表达式 2**10 与 2 * 3 * 4 和 snake_case_key 保持原样。",
+  "  - [ ] 待确认 __发布时间__ 与 ~~旧方案~~，见 <https://status.example.com/run_42> 与 [https://status.example.com/run_42](https://status.example.com/run_42)。",
+  "",
+  "> [!NOTE]",
+  "> 引用说明：保留转义 \\*星号\\* 与下方代码块。",
+  "",
+  "| 维度 | 结果 |",
+  "| --- | :---: |",
+  "| **延迟** | " + BT + "24ms" + BT + " |",
+  "",
+  FENCE + "python",
+  "# keep_code_verbatim",
+  "val = a * b + foo_bar",
+  FENCE,
+  "---",
+].join("\n");
+const cleanedChat = H.markdownToChatPlainText(sampleMd);
+assert.ok(!cleanedChat.replace("2**10", "").includes("**"), "must strip all bold markers (including malformed nested **):\n" + cleanedChat);
+assert.ok(!cleanedChat.includes("__"), "must strip __ bold markers:\n" + cleanedChat);
+assert.ok(!cleanedChat.includes("~~"), "must strip ~~ strikethrough:\n" + cleanedChat);
+assert.ok(!cleanedChat.includes(BT), "must strip inline & fenced backticks:\n" + cleanedChat);
+assert.ok(!/^###/m.test(cleanedChat), "must strip heading # prefixes:\n" + cleanedChat);
+assert.ok(!/^---$/m.test(cleanedChat), "must strip horizontal rules:\n" + cleanedChat);
+assert.ok(!cleanedChat.includes("\n\n\n"), "must collapse excess blank lines:\n" + cleanedChat);
+assert.ok(!cleanedChat.includes("[!NOTE]"), "must strip callout tag:\n" + cleanedChat);
+assert.ok(cleanedChat.includes("发布结论"), "keeps heading text");
+assert.ok(cleanedChat.includes("1. 模型与配置已锁定：全面使用 lite-v2（关闭思考）+ 1,800 字截断。"), "strips nested code inside bold cleanly");
+assert.ok(cleanedChat.includes("  • 效果：盲测准确率 100%，误判率 0%，详见 评测文档 (v2) (https://docs.example.com/eval_report_(v2))."), "converts bullets & markdown links with balanced parens");
+assert.ok(cleanedChat.includes("  • 成本：仅为 pro-60b 的 1/9——跑 5,500 万约 3 万（全量约 6 万），耗时 ~1.5 天。"), "handles malformed nested bold cleanly");
+assert.ok(cleanedChat.includes("  ✓ 已完成 dwd_catalog_df 验收，表达式 2**10 与 2 * 3 * 4 和 snake_case_key 保持原样。"), "preserves snake_case and math expressions");
+assert.ok(cleanedChat.includes("  • 待确认 发布时间 与 旧方案，见 https://status.example.com/run_42 与 https://status.example.com/run_42。"), "preserves URL underscores and deduplicates [url](url)");
+assert.ok(cleanedChat.includes("引用说明：保留转义 *星号* 与下方代码块。"), "unescapes escaped asterisks without stripping them");
+assert.ok(cleanedChat.includes("维度 | 结果\n延迟 | 24ms"), "flattens markdown tables cleanly");
+assert.ok(cleanedChat.includes("# keep_code_verbatim\nval = a * b + foo_bar"), "preserves fenced code block body verbatim");
+assert.strictEqual(H.markdownToChatPlainText("这是 _italic_ 和 2*3*4 与 my_var_name"), "这是 italic 和 2*3*4 与 my_var_name");
+
+// Copy-and-open appends "\n\n— Collie" signature once (deduplicated if already present);
+// regular [data-copy] remains raw Markdown (e.text) untouched.
+assert.strictEqual(H.formatCopyOpenPlainText(""), "");
+assert.strictEqual(H.formatCopyOpenPlainText("   "), "");
+assert.strictEqual(H.formatCopyOpenPlainText("**已处理完成**，详见 " + BT + "v2" + BT + "。"), "已处理完成，详见 v2。\n\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("已发给 Collie 处理"), "已发给 Collie 处理\n\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。\n\n— Collie"), "好的，马上看。\n\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。\n— Collie"), "好的，马上看。\n— Collie");
+assert.strictEqual(H.formatCopyOpenPlainText("好的，马上看。 — Collie  "), "好的，马上看。 — Collie");
+assert.ok(appSrc.includes("const plain = entry ? formatCopyOpenPlainText(entry.text) : \"\";"), "copy-open must format plain text with Collie signature via formatCopyOpenPlainText");
+assert.ok(appSrc.includes("if (e) toast(await copyText(e.text) ? tx(\"common.copied\""), "regular copy button must keep raw e.text untouched");
+
+// 4c) Persistent .has-copy-open visibility & CSS contract (desktop + touch + coexists with .has-claps).
+assert.ok(appSrc.includes('${copyOpenTarget ? " has-copy-open" : ""}'), "initial Collie render must attach has-copy-open class");
+assert.ok(appSrc.includes('${item.copyOpenUrl ? " has-copy-open" : ""}'), "in-place promotion must maintain has-copy-open class");
+assert.ok(appSrc.includes("const copyOpenTarget = resolveCopyOpenTarget(e, entryById);"), "main chat Collie render must gate copy-open through resolveCopyOpenTarget");
+assert.ok(appSrc.includes('const copyOpenTarget = m.role === "collie" ? resolveCopyOpenTarget(m, info.byId) : null;'), "thread drawer Collie render must gate copy-open through resolveCopyOpenTarget");
+assert.ok(cssSrc.includes("#v-collie .say.has-copy-open .msg-acts"), "CSS must persistently show .msg-acts for has-copy-open");
+assert.ok(cssSrc.includes("#v-collie .say.has-copy-open .msg-acts > .copy-open-btn"), "CSS must keep copy-open-btn visible while sibling actions stay hidden at rest");
+assert.ok(cssSrc.includes("#v-collie .say.has-copy-open .msg:not(.show-time) .msg-acts > .copy-open-btn"), "touch @media (hover: none) must keep copy-open-btn persistently visible");
+assert.ok(!/\.msg-acts\s*\{[^}]*transition:\s*opacity/.test(cssSrc), ".msg-acts itself must not animate opacity transition");
+
+// 4d) Explicit opt-out: hide copy-and-open ONLY when entry.no_copy_open === true (no frontend body guessing).
+assert.ok(!appSrc.includes("bodyHtmlHasWorkerChip"), "frontend must not guess via bodyHtmlHasWorkerChip");
+assert.strictEqual(
+  H.resolveCopyOpenTarget({ id: "e14", role: "collie", re: { entry: "e1" }, no_copy_open: true }, parentMap),
+  null,
+  "Collie reply with no_copy_open=true must hide copy-open button (inherited source_url)",
+);
+assert.strictEqual(
+  H.resolveCopyOpenTarget({ id: "e15", role: "collie", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/15", no_copy_open: true }, parentMap),
+  null,
+  "Collie reply with no_copy_open=true must hide copy-open button (own source_url)",
+);
+const finalTarget = H.resolveCopyOpenTarget({ id: "e16", role: "collie", re: { entry: "e1" } }, parentMap);
+assert.ok(finalTarget && finalTarget.url === "https://chat.example.com/m/1" && finalTarget.handoff === true, "reply without no_copy_open must keep copy-open button");
+const falseFlagTarget = H.resolveCopyOpenTarget({ id: "e17", role: "collie", re: { entry: "e1" }, no_copy_open: false }, parentMap);
+assert.ok(falseFlagTarget && falseFlagTarget.url === "https://chat.example.com/m/1", "no_copy_open=false must keep copy-open button");
+
+// 5) Snapshot cache preserves valid http(s) + native app source metadata, no_copy_open, and drops unsafe URLs.
+const cacheCtx = { window: {}, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, location: { origin: "https://collie.example.com" }, TextEncoder, URL };
 vm.runInNewContext(cacheSrc, cacheCtx);
 const compacted = cacheCtx.window.__collieCache.compactPayload({
   entries: [
@@ -649,7 +1279,21 @@ const compacted = cacheCtx.window.__collieCache.compactPayload({
     },
     {
       id: "e2", role: "user", at: "2026-12-01T00:01:00Z", text: "bad",
-      source_label: "Webhook", source_url: "javascript:alert(1)", source_handoff: true,
+      source_label: "Webhook", source_url: "javascript://%0aalert(1)", source_handoff: true,
+    },
+    {
+      id: "e3", role: "user", at: "2026-12-01T00:02:00Z", text: "native",
+      source_label: "Bridge · #app", source_url: "MyApp://client/chat/open?id=7", source_handoff: true,
+      re: { entry: "e0b", who: "你", text: "prev2", source_label: "Bridge · #app", source_url: "myapp://client/chat/open?id=6" },
+    },
+    {
+      id: "e4", role: "user", at: "2026-12-01T00:03:00Z", text: "bad-chrome",
+      source_label: "Internal", source_url: "chrome://settings", source_handoff: true,
+    },
+    {
+      id: "e5", role: "collie", at: "2026-12-01T00:04:00Z", text: "收到，正在派人排查。",
+      no_copy_open: true,
+      re: { entry: "e1", who: "你", text: "hi", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/1", source_handoff: true },
     },
   ],
 }, {});
@@ -661,6 +1305,13 @@ assert.strictEqual(compacted.sup.entries[0].re.source_handoff, true);
 assert.strictEqual(compacted.sup.entries[1].source_label, "Webhook");
 assert.strictEqual(compacted.sup.entries[1].source_url, undefined);
 assert.strictEqual(compacted.sup.entries[1].source_handoff, undefined);
+assert.strictEqual(compacted.sup.entries[2].source_url, "myapp://client/chat/open?id=7");
+assert.strictEqual(compacted.sup.entries[2].source_handoff, true);
+assert.strictEqual(compacted.sup.entries[2].re.source_url, "myapp://client/chat/open?id=6");
+assert.strictEqual(compacted.sup.entries[3].source_url, undefined);
+assert.strictEqual(compacted.sup.entries[3].source_handoff, undefined);
+assert.strictEqual(compacted.sup.entries[4].no_copy_open, true, "snapshot cache must preserve no_copy_open=true");
+assert.strictEqual(compacted.sup.entries[0].no_copy_open, undefined, "snapshot cache must omit falsy no_copy_open");
 console.log("source-badge web contract ok");
 `
 	cmd := exec.Command("node", "-e", script)
@@ -668,5 +1319,214 @@ console.log("source-badge web contract ok");
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node web contract test failed: %v\n%s", err, out)
+	}
+}
+
+func TestReplyNoCopyOpenCLIApiDBAndRouterDoc(t *testing.T) {
+	t.Parallel()
+
+	// 1) CLI parseReply supports --no-copy-open (before or after text) and omits it by default.
+	plainBody, err := parseReply([]string{"--re", "t10", "已完成排查，结果如下。"}, nil, true)
+	if err != nil {
+		t.Fatalf("parseReply plain: %v", err)
+	}
+	if _, has := plainBody["no_copy_open"]; has {
+		t.Fatalf("plain reply should omit no_copy_open: %+v", plainBody)
+	}
+	flagBody, err := parseReply([]string{"--re", "t10", "收到，已派人排查。", "--no-copy-open"}, nil, true)
+	if err != nil {
+		t.Fatalf("parseReply --no-copy-open: %v", err)
+	}
+	if flagBody["no_copy_open"] != true || flagBody["re"] != "t10" || flagBody["text"] != "收到，已派人排查。" {
+		t.Fatalf("unexpected --no-copy-open body: %+v", flagBody)
+	}
+
+	// 2) HTTP POST /api/super/reply persists no_copy_open through SQLite flush + reload + GET /api/super.
+	sp, db, call := newPendingTestEnv(t)
+	sp.bin = "collie"
+	sayRec := call("POST", "/api/super/say", map[string]any{
+		"text":           "帮我看下日志",
+		"source_label":   "Bridge · #ops",
+		"source_url":     "https://chat.example.com/m/10",
+		"source_handoff": true,
+	})
+	if sayRec.Code != 200 {
+		t.Fatalf("say status = %d: %s", sayRec.Code, sayRec.Body.String())
+	}
+	var sayOut struct {
+		Entry string `json:"entry"`
+	}
+	if err := json.Unmarshal(sayRec.Body.Bytes(), &sayOut); err != nil {
+		t.Fatal(err)
+	}
+
+	recHide := call("POST", "/api/super/reply", map[string]any{
+		"text":         "收到，正在派 worker 排查。",
+		"re":           sayOut.Entry,
+		"no_copy_open": true,
+	})
+	if recHide.Code != 200 {
+		t.Fatalf("reply hide status = %d: %s", recHide.Code, recHide.Body.String())
+	}
+	recShow := call("POST", "/api/super/reply", map[string]any{
+		"text": "排查完成，worker 已确认原因如下。",
+		"re":   sayOut.Entry,
+	})
+	if recShow.Code != 200 {
+		t.Fatalf("reply show status = %d: %s", recShow.Code, recShow.Body.String())
+	}
+
+	snapRec := call("GET", "/api/super", nil)
+	if snapRec.Code != 200 {
+		t.Fatalf("GET /api/super = %d", snapRec.Code)
+	}
+	var snap superView
+	if err := json.Unmarshal(snapRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Entries) != 3 {
+		t.Fatalf("entries len = %d, want 3", len(snap.Entries))
+	}
+	if !snap.Entries[1].NoCopyOpen {
+		t.Fatalf("expected Entries[1].NoCopyOpen = true, got %+v", snap.Entries[1])
+	}
+	if snap.Entries[2].NoCopyOpen {
+		t.Fatalf("expected Entries[2].NoCopyOpen = false, got %+v", snap.Entries[2])
+	}
+
+	sp.flush()
+	reloaded, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Entries) != 3 || !reloaded.Entries[1].NoCopyOpen || reloaded.Entries[2].NoCopyOpen {
+		t.Fatalf("reloaded entries lost no_copy_open fidelity: %+v", reloaded.Entries)
+	}
+
+	// 3) ROUTER.md documents --no-copy-open clearly.
+	if err := sp.writeRouterFiles(); err != nil {
+		t.Fatal(err)
+	}
+	docBytes, err := os.ReadFile(filepath.Join(sp.routerDir(), "ROUTER.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(docBytes), "--no-copy-open") {
+		t.Fatalf("ROUTER.md must document --no-copy-open:\n%s", string(docBytes))
+	}
+}
+
+func TestWebCopyOpenExplicitNoCopyOpenRuntime(t *testing.T) {
+	t.Parallel()
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const appSrc = fs.readFileSync("web/app.js", "utf8");
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+assert.ok(!appSrc.includes("bodyHtmlHasWorkerChip"), "web/app.js must not contain bodyHtmlHasWorkerChip heuristic");
+assert.ok(!demoAppSrc.includes("bodyHtmlHasWorkerChip"), "docs/demo/app.js must be synced without bodyHtmlHasWorkerChip");
+assert.ok(demoAppSrc.includes("function resolveCopyOpenTarget(") && demoAppSrc.includes("e.no_copy_open === true"), "docs/demo/app.js must gate copy-open on explicit no_copy_open === true");
+
+const noop = () => {};
+const stubEl = () => ({
+  hidden: false, className: "", dataset: {}, style: { setProperty: noop },
+  classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+  setAttribute: noop, getAttribute: () => "", addEventListener: noop, removeEventListener: noop,
+  querySelector: () => stubEl(), querySelectorAll: () => [], append: noop, after: noop,
+  closest: () => null, contains: () => false,
+  getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  focus: noop, scrollIntoView: noop, options: [], selectedOptions: [], children: [],
+});
+const doc = {
+  documentElement: stubEl(), body: stubEl(), hidden: false,
+  createElement: () => stubEl(), getElementById: () => stubEl(),
+  querySelector: () => stubEl(), querySelectorAll: () => [],
+  addEventListener: noop, hasFocus: () => false,
+};
+const ctx = {
+  console: { log: noop, info: noop, warn: noop, error: noop },
+  document: doc, window: null,
+  location: { hash: "", search: "", pathname: "/", origin: "http://127.0.0.1", hostname: "127.0.0.1" },
+  history: { state: {}, replaceState: noop, back: noop },
+  navigator: { userAgent: "NodeTest" },
+  localStorage: { getItem: () => null, setItem: noop },
+  matchMedia: () => ({ matches: false, addEventListener: noop }),
+  MutationObserver: class { observe() {} },
+  EventSource: class { addEventListener() {} close() {} },
+  CSS: { escape: (s) => String(s) },
+  URL, URLSearchParams, performance: { now: () => 0 },
+  requestAnimationFrame: () => 0, setTimeout: () => 0, clearTimeout: noop,
+  setInterval: () => 0, clearInterval: noop,
+  addEventListener: noop, removeEventListener: noop, dispatchEvent: noop,
+  Event, HTMLDialogElement: { prototype: {} },
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  innerWidth: 1440, innerHeight: 900,
+  fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+const marker = "  boot();\n})();";
+assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
+const hook = "  window.__copyOpenExplicitTest = { renderCollieBody, resolveCopyOpenTarget, resolveEntrySourceTarget, setSup: (s) => { sup = s; }, setState: (s) => { state = s; } };\n})();";
+vm.runInNewContext(appSrc.replace(marker, hook), ctx, { filename: "web/app.js" });
+const T = ctx.__copyOpenExplicitTest;
+
+const inbound = {
+  id: "e1",
+  role: "user",
+  source_label: "Bridge · #ops",
+  source_url: "https://chat.example.com/m/1",
+  source_handoff: true,
+  text: "帮我查一下这个线上问题",
+};
+const byId = new Map([["e1", inbound]]);
+T.setState({ agents: [], shells: [], machines: [] });
+T.setSup({
+  workers: [
+    { name: "fix-alpha", status: "working", pane_id: "w2:p1", ended: false },
+    { name: "done-beta", status: "done", pane_id: "", ended: true },
+  ],
+  entries: [inbound],
+});
+
+// 1) Explicit --no-copy-open progress receipt hides copy-and-open.
+const progressOptOut = {
+  id: "e2",
+  role: "collie",
+  re: { entry: "e1" },
+  no_copy_open: true,
+  text: "已派 ` + "`fix-alpha`" + ` 排查，有进展第一时间回报。",
+};
+assert.ok(T.resolveEntrySourceTarget(progressOptOut, byId), "raw source target still resolves");
+assert.strictEqual(T.resolveCopyOpenTarget(progressOptOut, byId), null, "explicit no_copy_open=true must hide copy-open");
+
+// 2) Final deliverable mentioning a worker name (renders a worker chip!) WITHOUT no_copy_open MUST keep copy-and-open.
+const finalMentioningWorker = {
+  id: "e3",
+  role: "collie",
+  re: { entry: "e1" },
+  text: "` + "`done-beta`" + ` 已跑完排查：根因是缓存未刷新，现已修复。",
+};
+assert.ok(T.renderCollieBody(finalMentioningWorker.text).includes('data-open-worker="done-beta"'), "worker chip renders normally");
+const target = T.resolveCopyOpenTarget(finalMentioningWorker, byId);
+assert.ok(target && target.url === "https://chat.example.com/m/1" && target.handoff === true, "final deliverable mentioning a worker chip without no_copy_open must keep copy-open button");
+
+// 3) Truthy non-boolean values must not hide copy-open (strict === true check).
+const nonStrict = { id: "e4", role: "collie", re: { entry: "e1" }, no_copy_open: 1, text: "ready" };
+assert.ok(T.resolveCopyOpenTarget(nonStrict, byId), "only strict no_copy_open === true hides copy-open");
+console.log("copy-open explicit no_copy_open runtime ok");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node copy-open explicit runtime test failed: %v\n%s", err, out)
 	}
 }

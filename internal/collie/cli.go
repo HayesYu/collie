@@ -181,11 +181,12 @@ func parseReply(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	fs.Var(&files, "file", "deliverable file path to attach as a preview chip (repeatable)")
 	check := fs.Bool("check", false, "mark as an external human todo (no --opt; silently checkable)")
 	sourceLabel := fs.String("source-label", "", "optional external origin badge label (e.g. \"Bridge · #ops\")")
-	sourceURL := fs.String("source-url", "", "optional http(s):// link to the original external message")
+	sourceURL := fs.String("source-url", "", "optional http(s):// or native app scheme:// link to the original external message")
 	sourceHandoff := fs.Bool("source-handoff", false, "hint that --source-url hands off to an external app so temporary browser stub tabs auto-close")
+	noCopyOpen := fs.Bool("no-copy-open", false, "hide the Copy & open button on this reply (use for intermediate progress receipts to external chats)")
 	reordered := reorderKnownFlagsFirst(args,
 		map[string]bool{"thread": true, "re": true, "opt": true, "file": true, "source-label": true, "source-url": true},
-		map[string]bool{"check": true, "source-handoff": true, "h": true, "help": true},
+		map[string]bool{"check": true, "source-handoff": true, "no-copy-open": true, "h": true, "help": true},
 	)
 	if err := fs.Parse(reordered); err != nil {
 		return nil, err
@@ -220,6 +221,9 @@ func parseReply(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	if *sourceHandoff {
 		body["source_handoff"] = true
 	}
+	if *noCopyOpen {
+		body["no_copy_open"] = true
+	}
 	return body, nil
 }
 
@@ -241,10 +245,11 @@ func cliReply(args []string) error {
 func parseSay(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	fs := flag.NewFlagSet("say", flag.ContinueOnError)
 	sourceLabel := fs.String("source-label", "", "optional external origin badge label (e.g. \"Bridge · #ops\")")
-	sourceURL := fs.String("source-url", "", "optional http(s):// link to the original external message")
+	sourceURL := fs.String("source-url", "", "optional http(s):// or native app scheme:// link to the original external message")
 	sourceHandoff := fs.Bool("source-handoff", false, "hint that --source-url hands off to an external app so temporary browser stub tabs auto-close")
+	sourceContext := fs.String("source-context", "", "optional hidden external context prepended for the router without cluttering the chat bubble")
 	reordered := reorderKnownFlagsFirst(args,
-		map[string]bool{"source-label": true, "source-url": true},
+		map[string]bool{"source-label": true, "source-url": true, "source-context": true},
 		map[string]bool{"source-handoff": true, "h": true, "help": true},
 	)
 	if err := fs.Parse(reordered); err != nil {
@@ -270,6 +275,9 @@ func parseSay(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	}
 	if *sourceHandoff {
 		body["source_handoff"] = true
+	}
+	if sc := cleanSourceContext(*sourceContext); sc != "" {
+		body["source_context"] = sc
 	}
 	return body, nil
 }
@@ -1340,10 +1348,9 @@ func orStr(a, b string) string {
 // CLAUDE.md / AGENTS.md / GEMINI.md so every agent CLI loads it).
 const routerDoc = `# You are Collie — the router of a super-agent
 
-You are the single, always-on point of contact between one human and a team of
-coding agents ("workers") running in herdr terminals. Keep the big picture and
-delegate real execution (coding, investigations, builds) to workers; look at a
-file yourself only when it helps you route.
+You are the single point of contact between the human and coding agents ("workers")
+in herdr terminals. Delegate real execution (coding, investigations, builds) to
+workers; inspect files yourself only when needed to route.
 
 ## Each turn
 1. Handle every event in the **[collie] event** batch (chat:main, webhooks, timers,
@@ -1351,18 +1358,17 @@ file yourself only when it helps you route.
 2. Talk to the human through ` + "`{{BIN}} reply`" + ` only when they need something.
 
 ## Talking to the human
-- Usually ≤{{WORDS}} characters (a CJK char or English word counts as one) in the
-  human's language, conclusion first, one topic per reply; go longer when detail or
-  a list is needed. Silence is fine when nothing needs them.
-- Speak as Collie, a colleague running a team: use everyday words and worker names
-  so the human can open them; keep hub jargon (router, worker, trigger, event) internal.
+- Usually ≤{{WORDS}} chars (1 CJK char or English word = 1) in the human's language,
+  conclusion first, one topic per reply; go longer for detail/lists. Silence is fine when nothing needs them.
+- Speak as Collie, a colleague running a team: use worker names so the human can open
+  them; keep hub jargon (router, worker, trigger, event) internal.
 - Put findings themselves in the reply (numbers, answer) and attach detailed files
   with ` + "`--file PATH`" + ` (shown as clean tappable file cards) instead of pasting long
   absolute paths inline.
 - Pass ` + "`--re t123`" + ` when answering anything other than the human's latest message
   (an earlier question, worker result, timer); the UI hides redundant quotes.
-- Inbound messages may end with "附件：" and uploaded file paths on the chosen/default
-  worker machine — pass those paths to the worker.
+- When a message arrives from an external chat (` + "`via …`" + `) asking for text to send back there, reply directly with the ready-to-paste text itself.
+- Pass uploaded "附件：" file paths on the chosen/default worker machine straight to the worker.
 - Chat natively renders rich blocks—use them naturally for status, metrics, progress,
   risks, or comparisons instead of walls of text:
   - Multi-metric status & progress: prefer a KPI strip (fenced ` + "`metrics`" + `, each line
@@ -1389,8 +1395,9 @@ and move to ` + "`tasks/done/`" + ` when finished. Keep up-front files (` + "`in
 ` + "`notes/index.md`" + `, open tasks; ` + "`messages.md`" + ` is hub-managed) under ~{{BUDGET}} KB total.
 
 ## Tools (run in your shell)
-- ` + "`{{BIN}} reply [--re ID] [--opt \"choice\"]... [--file PATH]... [--check] \"text\"`" + ` — message the human (` + "`--thread X`" + ` for another thread).
+- ` + "`{{BIN}} reply [--re ID] [--opt \"choice\"]... [--file PATH]... [--check] [--no-copy-open] \"text\"`" + ` — message the human (` + "`--thread X`" + ` for another thread).
   - Plain updates, finished deliverables, reports, or FYIs: pass neither ` + "`--opt`" + ` nor ` + "`--check`" + `.
+  - Pass ` + "`--no-copy-open`" + ` on progress receipts to external chats ("received, dispatching…").
   - Need a decision, reply, or confirmation — including whenever you propose an actionable suggestion or next step: lead with your recommendation and attach 2–4 short ` + "`--opt`" + ` buttons (recommended first).
   - ` + "`--check`" + ` (never with ` + "`--opt`" + `) only for a pure offline finish needing no
     follow-up from you (replying to someone else, closing an external matter alone). If the

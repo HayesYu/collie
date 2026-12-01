@@ -168,6 +168,39 @@
     return s.slice(0, Math.max(0, maxChars - 1)).trimEnd() + "…";
   }
 
+  function cleanCachedSourceUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return "";
+    const raw = rawUrl.trim();
+    if (!raw || raw.length > 2048 || /[\u0000-\u0020\u007F-\u009F\s]/.test(raw)) return "";
+    const sm = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+    if (!sm) return "";
+    const scheme = sm[1].toLowerCase();
+    if (/^(?:javascript|data|vbscript|file|blob|about|chrome|chrome-extension|chrome-search|chrome-untrusted|edge|view-source|moz-extension|safari-extension|safari-web-extension|devtools|filesystem|ftp|ftps|ws|wss|jar|wyciwyg|ms-msdt|search-ms|jscript|livescript)$/.test(scheme)) {
+      return "";
+    }
+    const after = raw.slice(sm[0].length);
+    if (!after) return "";
+    const authEnd = after.search(/[/?#]/);
+    const authority = authEnd >= 0 ? after.slice(0, authEnd) : after;
+    if (/[\\@]/.test(authority)) return "";
+    if (typeof URL === "function") {
+      let parsed;
+      try { parsed = new URL(raw); } catch { return ""; }
+      if (parsed.protocol !== `${scheme}:` || parsed.username || parsed.password) return "";
+      if (scheme === "http" || scheme === "https") {
+        if (!parsed.hostname) return "";
+      } else {
+        if (parsed.host && !parsed.hostname) return "";
+        const pathTrimmed = String(parsed.pathname || "").replace(/^\/+/, "");
+        if (!parsed.hostname && !pathTrimmed) return "";
+      }
+      return parsed.href.length <= 2048 ? parsed.href : "";
+    }
+    if ((scheme === "http" || scheme === "https") && !authority) return "";
+    if (!authority && !after.replace(/^\/+/, "").split(/[?#]/, 1)[0]) return "";
+    return `${scheme}://${after}`;
+  }
+
   function compactEntry(e) {
     if (!e || typeof e !== "object" || !e.id) return null;
     const out = {
@@ -183,13 +216,15 @@
     if (e.from) out.from = String(e.from);
     if (e.in_place) out.in_place = true;
     if (e.check) out.check = true;
+    if (e.no_copy_open) out.no_copy_open = true;
     if (e.client_msg_id) out.client_msg_id = String(e.client_msg_id);
     if (typeof e.claps === "number" && e.claps > 0) out.claps = e.claps;
     if (typeof e.source_label === "string" && e.source_label.trim()) {
       out.source_label = clipChars(e.source_label.trim(), 80);
     }
-    if (typeof e.source_url === "string" && /^https?:\/\//i.test(e.source_url.trim())) {
-      out.source_url = e.source_url.trim().slice(0, 2048);
+    const cleanUrl = cleanCachedSourceUrl(e.source_url);
+    if (cleanUrl) {
+      out.source_url = cleanUrl;
       if (e.source_handoff) out.source_handoff = true;
     }
     if (e.re && typeof e.re === "object") {
@@ -201,8 +236,9 @@
       if (typeof e.re.source_label === "string" && e.re.source_label.trim()) {
         re.source_label = clipChars(e.re.source_label.trim(), 80);
       }
-      if (typeof e.re.source_url === "string" && /^https?:\/\//i.test(e.re.source_url.trim())) {
-        re.source_url = e.re.source_url.trim().slice(0, 2048);
+      const cleanReUrl = cleanCachedSourceUrl(e.re.source_url);
+      if (cleanReUrl) {
+        re.source_url = cleanReUrl;
         if (e.re.source_handoff) re.source_handoff = true;
       }
       if (Object.keys(re).length) out.re = re;

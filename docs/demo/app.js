@@ -4169,11 +4169,18 @@
         col.removeAttribute("aria-hidden");
       }
     } else {
+      const wasParked = col.classList.contains("is-parked");
       collieMounted = true;
-      if (!col.hidden && !col.classList.contains("is-parked")) return;
+      if ("inert" in col && col.inert) col.inert = false;
+      if (!col.hidden && !wasParked) return;
       col.hidden = false;
       col.classList.remove("is-parked");
       col.removeAttribute("aria-hidden");
+      if (wasParked && typeof isIOSWebKit === "function" && isIOSWebKit()) {
+        // Force WebKit to refresh hit-test & compositor layer geometry when returning to #/collie.
+        void col.offsetHeight;
+        reconcileMobileViewportAfterReturn();
+      }
     }
   }
   function computeSuperFastSig(allEntries = null) {
@@ -4328,6 +4335,7 @@
     // never flashes an un-shifted frame or replays the notebook open transition.
     if (next === "collie") syncNotebookVisibility({ immediate: true });
     setCollieParked(next !== "collie");
+    syncDrawerScrimsForViewport({ force: next === "collie" && !activeWorkerKey && !activeThreadRoot && !$("#app")?.classList?.contains("has-file") });
     $("#v-auto").hidden = next !== "auto";
     $("#v-devices").hidden = next !== "devices";
     $("#v-prefs").hidden = next !== "prefs";
@@ -5660,15 +5668,38 @@
     const chars = Array.from(s);
     return chars.length > 80 ? chars.slice(0, 80).join("").trim() : s;
   }
+  function isBlockedSourceScheme(scheme) {
+    return /^(?:javascript|data|vbscript|file|blob|about|chrome|chrome-extension|chrome-search|chrome-untrusted|edge|view-source|moz-extension|safari-extension|safari-web-extension|devtools|filesystem|ftp|ftps|ws|wss|jar|wyciwyg|ms-msdt|search-ms|jscript|livescript)$/.test(scheme);
+  }
   function parseSafeSourceUrl(rawUrl) {
     const raw = String(rawUrl ?? "").trim();
-    if (!raw || raw.length > 2048 || /[\u0000-\u0020\u007F]/.test(raw)) return "";
-    if (!/^https?:\/\//i.test(raw)) return "";
+    if (!raw || raw.length > 2048 || /[\u0000-\u0020\u007F-\u009F\s]/.test(raw)) return "";
+    const sm = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+    if (!sm) return "";
+    const scheme = sm[1].toLowerCase();
+    if (isBlockedSourceScheme(scheme)) return "";
+    const after = raw.slice(sm[0].length);
+    if (!after) return "";
+    const authEnd = after.search(/[/?#]/);
+    const authority = authEnd >= 0 ? after.slice(0, authEnd) : after;
+    if (/[\\@]/.test(authority)) return "";
     let parsed;
     try { parsed = new URL(raw); } catch { return ""; }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    if (!parsed.hostname || parsed.username || parsed.password) return "";
-    return parsed.href;
+    if (parsed.protocol !== `${scheme}:` || parsed.username || parsed.password) return "";
+    if (scheme === "http" || scheme === "https") {
+      if (!parsed.hostname) return "";
+    } else {
+      if (parsed.host && !parsed.hostname) return "";
+      const pathTrimmed = String(parsed.pathname || "").replace(/^\/+/, "");
+      if (!parsed.hostname && !pathTrimmed) return "";
+    }
+    const href = parsed.href;
+    if (!href || href.length > 2048) return "";
+    return href;
+  }
+  function isNativeAppSourceUrl(rawUrl) {
+    const safe = parseSafeSourceUrl(rawUrl);
+    return !!safe && !/^https?:\/\//i.test(safe);
   }
   function srcExtIconHtml(cls) {
     return `<svg class="${cls}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 10.5 11 5M6.5 5H11v4.5"/></svg>`;
@@ -5681,7 +5712,13 @@
     const cls = extraCls ? `src-badge ${extraCls}` : "src-badge";
     const ico = `<svg class="src-badge-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/><path d="M5.1 10.9a4.1 4.1 0 0 1 0-5.8M10.9 5.1a4.1 4.1 0 0 1 0 5.8"/></svg>`;
     if (safeHref) {
-      return `<a class="${cls} is-link" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer"${e.source_handoff ? ` data-source-handoff="1"` : ""} title="${esc(tx("collie.sourceOpenTitle", "{label} — 打开原消息", { label }))}" aria-label="${esc(tx("collie.sourceOpenAria", "{label} · 打开原消息", { label }))}">${ico}<span class="src-badge-lbl">${esc(label)}</span>${srcExtIconHtml("src-badge-ext")}</a>`;
+      const isNative = isNativeAppSourceUrl(safeHref);
+      const linkAttrs = isNative
+        ? `target="_self" rel="noreferrer" data-source-native="1"${e.source_handoff ? ` data-source-handoff="1"` : ""}`
+        : (e.source_handoff && isIOSWebKit()
+          ? `rel="noreferrer" data-source-handoff="1"`
+          : `target="_blank" rel="noopener noreferrer"${e.source_handoff ? ` data-source-handoff="1"` : ""}`);
+      return `<a class="${cls} is-link" href="${esc(safeHref)}" ${linkAttrs} title="${esc(tx("collie.sourceOpenTitle", "{label} — 打开原消息", { label }))}" aria-label="${esc(tx("collie.sourceOpenAria", "{label} · 打开原消息", { label }))}">${ico}<span class="src-badge-lbl">${esc(label)}</span>${srcExtIconHtml("src-badge-ext")}</a>`;
     }
     return `<span class="${cls}" title="${esc(label)}">${ico}<span class="src-badge-lbl">${esc(label)}</span></span>`;
   }
@@ -5698,14 +5735,370 @@
     const reUrl = parseSafeSourceUrl(re.source_url);
     return reUrl ? { url: reUrl, label: cleanSourceBadgeLabel(re.source_label), handoff: !!re.source_handoff, inherited: true } : null;
   }
+  function resolveCopyOpenTarget(e, entryById = null) {
+    if (!e || e.no_copy_open === true) return null;
+    return resolveEntrySourceTarget(e, entryById);
+  }
+  var _copyOpenUsedList = null;
+  var _copyOpenUsedSet = null;
+  var _copyOpenFlashTimers = null;
+  function loadCopyOpenUsed() {
+    if (_copyOpenUsedSet) return _copyOpenUsedSet;
+    const list = [];
+    const seen = new Set();
+    try {
+      const raw = typeof localStorage !== "undefined" ? localStorage.getItem("collie.copyOpenUsed") : null;
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(parsed)) {
+        for (let i = parsed.length - 1; i >= 0; i--) {
+          const id = typeof parsed[i] === "string" ? parsed[i].trim() : "";
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          list.unshift(id);
+          if (list.length >= 200) break;
+        }
+      }
+    } catch {}
+    _copyOpenUsedList = list;
+    _copyOpenUsedSet = new Set(list);
+    return _copyOpenUsedSet;
+  }
+  function isCopyOpenUsed(entryId) {
+    const id = typeof entryId === "string" ? entryId.trim() : "";
+    if (!id) return false;
+    return loadCopyOpenUsed().has(id);
+  }
+  function markCopyOpenUsed(entryId) {
+    const id = typeof entryId === "string" ? entryId.trim() : "";
+    if (!id) return false;
+    loadCopyOpenUsed();
+    if (_copyOpenUsedSet.has(id)) {
+      const idx = _copyOpenUsedList.indexOf(id);
+      if (idx >= 0) _copyOpenUsedList.splice(idx, 1);
+    }
+    _copyOpenUsedList.push(id);
+    if (_copyOpenUsedList.length > 200) {
+      const dropped = _copyOpenUsedList.splice(0, _copyOpenUsedList.length - 200);
+      for (const oldId of dropped) _copyOpenUsedSet.delete(oldId);
+    }
+    _copyOpenUsedSet.add(id);
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("collie.copyOpenUsed", JSON.stringify(_copyOpenUsedList));
+      }
+    } catch {}
+    return true;
+  }
+  function copyOpenIconHtml(used) {
+    if (used) {
+      return `<svg class="co-ico co-ico-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
+    }
+    return `<svg class="co-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
+  }
+  function copyOpenBtnMeta(target, used) {
+    const label = target?.label ? cleanSourceBadgeLabel(target.label) : "";
+    if (used) {
+      const lbl = tx("collie.copyAndOpenDone", "已复制");
+      const title = label
+        ? tx("collie.copyAndOpenDoneTargetTitle", "已复制并跳转（点击可再次复制并打开来源：{label}）", { label })
+        : tx("collie.copyAndOpenDoneTitle", "已复制并跳转（点击可再次复制并打开来源链接）");
+      const aria = label ? tx("collie.copyAndOpenDoneTargetAria", "已复制 · {label}", { label }) : lbl;
+      return { lbl, title, aria, label };
+    }
+    const lbl = tx("collie.copyAndOpen", "复制并跳转");
+    const title = label
+      ? tx("collie.copyAndOpenTargetTitle", "复制回复正文并打开来源：{label}", { label })
+      : tx("collie.copyAndOpenTitle", "复制回复正文并打开来源链接");
+    const aria = label ? tx("collie.copyAndOpenTargetAria", "复制并跳转 · {label}", { label }) : lbl;
+    return { lbl, title, aria, label };
+  }
+  function applyCopyOpenBtnState(btn, used, target = null, flash = false) {
+    if (!btn) return;
+    const isUsed = !!used;
+    const label = target?.label || btn.dataset?.sourceLabel || "";
+    const meta = copyOpenBtnMeta({ label }, isUsed);
+    btn.classList?.toggle("is-copied", isUsed);
+    if (isUsed) btn.setAttribute?.("data-copy-open-used", "1");
+    else btn.removeAttribute?.("data-copy-open-used");
+    btn.setAttribute?.("title", meta.title);
+    btn.setAttribute?.("aria-label", meta.aria);
+    const lblEl = btn.querySelector?.(".co-lbl");
+    if (lblEl && lblEl.textContent !== meta.lbl) lblEl.textContent = meta.lbl;
+    const oldIco = btn.querySelector?.(".co-ico");
+    const wantCheck = isUsed;
+    const hasCheck = !!oldIco?.classList?.contains("co-ico-check");
+    if (oldIco && wantCheck !== hasCheck && typeof document !== "undefined" && document.createElement) {
+      const wrap = document.createElement("span");
+      wrap.innerHTML = copyOpenIconHtml(isUsed);
+      const nextIco = wrap.firstElementChild;
+      if (nextIco && oldIco.parentNode) oldIco.parentNode.replaceChild(nextIco, oldIco);
+    }
+    if (flash && btn.classList) {
+      if (!_copyOpenFlashTimers) _copyOpenFlashTimers = new WeakMap();
+      const prev = _copyOpenFlashTimers.get(btn);
+      if (prev) clearTimeout(prev);
+      btn.classList.remove("is-just-copied");
+      void btn.offsetWidth;
+      btn.classList.add("is-just-copied");
+      _copyOpenFlashTimers.set(btn, setTimeout(() => {
+        btn.classList.remove("is-just-copied");
+        _copyOpenFlashTimers?.delete(btn);
+      }, 1400));
+    }
+  }
+  function syncCopyOpenButtons(entryId, target = null, flash = false) {
+    const id = typeof entryId === "string" ? entryId.trim() : "";
+    if (!id || typeof document === "undefined" || !document.querySelectorAll) return;
+    const used = isCopyOpenUsed(id);
+    const sel = typeof CSS !== "undefined" && CSS.escape
+      ? `[data-copy-open="${CSS.escape(id)}"]`
+      : `[data-copy-open="${id.replace(/["\\]/g, "\\$&")}"]`;
+    for (const btn of document.querySelectorAll(sel)) {
+      applyCopyOpenBtnState(btn, used, target, flash);
+    }
+  }
   function renderCopyOpenBtnHtml(entryId, target, variant = "main") {
     const safeHref = entryId && target ? parseSafeSourceUrl(target.url) : "";
     if (!safeHref) return "";
-    const lbl = tx("collie.copyAndOpen", "复制并跳转");
-    const title = target.label ? tx("collie.copyAndOpenTargetTitle", "复制回复正文并打开来源：{label}", { label: target.label }) : tx("collie.copyAndOpenTitle", "复制回复正文并打开来源链接");
-    const aria = target.label ? tx("collie.copyAndOpenTargetAria", "复制并跳转 · {label}", { label: target.label }) : lbl;
-    const copyIco = `<svg class="co-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
-    return `<button type="button" class="${variant === "drawer" ? "td-act td-copy-open" : "copy-open-btn"}" data-copy-open="${esc(entryId)}" data-source-url="${esc(safeHref)}"${target.handoff ? ` data-source-handoff="1"` : ""} title="${esc(title)}" aria-label="${esc(aria)}">${copyIco}<span class="co-lbl">${esc(lbl)}</span>${srcExtIconHtml("co-ext")}</button>`;
+    const used = typeof isCopyOpenUsed === "function" && isCopyOpenUsed(entryId);
+    const meta = copyOpenBtnMeta(target, used);
+    const copyIco = copyOpenIconHtml(used);
+    const baseCls = variant === "drawer" ? "td-act td-copy-open" : "copy-open-btn";
+    const cls = used ? `${baseCls} is-copied` : baseCls;
+    const labelAttr = meta.label ? ` data-source-label="${esc(meta.label)}"` : "";
+    const usedAttr = used ? ` data-copy-open-used="1"` : "";
+    return `<button type="button" class="${cls}" data-copy-open="${esc(entryId)}" data-source-url="${esc(safeHref)}"${target.handoff ? ` data-source-handoff="1"` : ""}${labelAttr}${usedAttr} title="${esc(meta.title)}" aria-label="${esc(meta.aria)}">${copyIco}<span class="co-lbl">${esc(meta.lbl)}</span>${srcExtIconHtml("co-ext")}</button>`;
+  }
+  // Convert Markdown reply text into clean plain text suitable for pasting
+  // directly into external chat apps (copy-and-open channel only; regular copy
+  // keeps raw Markdown intact). Hoisted function declaration for zero TDZ.
+  function markdownToChatPlainText(raw) {
+    const src = String(raw ?? "").replace(/\r\n?/g, "\n");
+    if (!src.trim()) return "";
+
+    function cleanInline(text, sharedSlots = null) {
+      let s = String(text || "");
+      const slots = sharedSlots || [];
+      const isRoot = !sharedSlots;
+      const hold = (val) => {
+        const id = slots.length;
+        slots.push(val);
+        return `\uE000${id}\uE001`;
+      };
+
+      // 1) Strip & protect inline code spans (`code` or ``code with ` tick``)
+      //    so underscores/asterisks inside code stay intact while backticks vanish.
+      s = s.replace(/(`+)([^\n`][\s\S]*?)\1/g, (_m, _ticks, inner) => {
+        let body = inner;
+        if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) {
+          body = body.slice(1, -1);
+        }
+        return hold(body);
+      });
+
+      // 2) Convert Markdown images ![alt](url) and links [label](url) to
+      //    "label (url)" (deduplicating [url](url) -> url), handling balanced parens.
+      function replaceLinks(str) {
+        let out = "";
+        for (let i = 0; i < str.length; ) {
+          const isImg = str[i] === "!" && str[i + 1] === "[";
+          if (isImg || str[i] === "[") {
+            const labelStart = isImg ? i + 2 : i + 1;
+            let j = labelStart, brDepth = 1;
+            while (j < str.length && brDepth > 0) {
+              if (str[j] === "\\") { j += 2; continue; }
+              if (str[j] === "[") brDepth++;
+              else if (str[j] === "]") brDepth--;
+              if (brDepth > 0) j++;
+            }
+            if (brDepth === 0 && str[j + 1] === "(") {
+              const rawLabel = str.slice(labelStart, j);
+              let k = j + 2, pDepth = 1;
+              while (k < str.length && pDepth > 0) {
+                if (str[k] === "\\") { k += 2; continue; }
+                if (str[k] === "\n") break;
+                if (str[k] === "(") pDepth++;
+                else if (str[k] === ")") pDepth--;
+                if (pDepth > 0) k++;
+              }
+              if (pDepth === 0) {
+                const dest = str.slice(j + 2, k).trim();
+                const destMatch = dest.match(/^<([^>\n]+)>/) || dest.match(/^(\S+)/);
+                const url = destMatch ? destMatch[1] : dest;
+                if (url) {
+                  const rawLblTrim = rawLabel.trim();
+                  if (!rawLblTrim || rawLblTrim === url) {
+                    out += hold(url);
+                  } else {
+                    const cleanLbl = cleanInline(rawLabel, slots).trim();
+                    if (!cleanLbl || cleanLbl === url) out += hold(url);
+                    else out += `${cleanLbl} (${hold(url)})`;
+                  }
+                  i = k + 1;
+                  continue;
+                }
+              }
+            }
+          }
+          out += str[i++];
+        }
+        return out;
+      }
+      s = replaceLinks(s);
+
+      // 3) Unwrap Markdown autolinks (<https://...>) and protect bare URLs from emphasis rules.
+      s = s.replace(/<(https?:\/\/[^\s<>]+)>/g, (_m, u) => hold(u));
+      s = s.replace(/https?:\/\/[^\x00-\x20<>()\uE000\uE001\x7f-\uffff]+/g, (u) => hold(u));
+
+      // 4) Unescape backslash-escaped Markdown punctuation as literal characters.
+      s = s.replace(/\\([\\`*_{}[\]()#+\-.!~|<>])/g, (_m, ch) => hold(ch));
+
+      // 5) Strip light inline HTML (<br>, <details>, <summary>, <strong>, etc.)
+      //    without disturbing <placeholders> or comparisons like a < b.
+      s = s.replace(/<br\s*\/?>/gi, "\n");
+      s = s.replace(/<\/?(?:details|summary|strong|em|b|i|code|del|s)(?:\s[^>]*)?>/gi, "");
+
+      // 6) Strip bold / italic / strikethrough markers cleanly.
+      for (let pass = 0; pass < 3; pass++) {
+        const prev = s;
+        s = s.replace(/\*\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*\*/g, "$1");
+        s = s.replace(/(^|[^\w])___([^\s_](?:[^_\n]*?[^\s_])?)___(?=$|[^\w])/g, "$1$2");
+        s = s.replace(/\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*/g, "$1");
+        s = s.replace(/(^|[^\w])__([^\s_](?:[^_\n]*?[^\s_])?)__(?=$|[^\w])/g, "$1$2");
+        s = s.replace(/~~([^\s~](?:[^~\n]*?[^\s~])?)~~/g, "$1");
+        if (s === prev) break;
+      }
+      // Remove stray unclosed ** adjacent to whitespace/punctuation/CJK while keeping 2**10 intact.
+      s = s.replace(/(^|[^A-Za-z0-9])\*\*(?=\S)/g, "$1");
+      s = s.replace(/(?<=\S)\*\*(?=$|[^A-Za-z0-9])/g, "");
+      // Single * italic: preserve spacing/math like "2 * 3" and "2*3*4".
+      for (let pass = 0; pass < 2; pass++) {
+        const prev = s;
+        s = s.replace(/(?<![\d*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![\d*])/g, "$1");
+        if (s === prev) break;
+      }
+      // Single _ italic: strict non-word boundaries so snake_case_identifiers stay intact.
+      for (let pass = 0; pass < 2; pass++) {
+        const prev = s;
+        s = s.replace(/(^|[^\w])_([^\s_](?:[^_\n]*?[^\s_])?)_(?=$|[^\w])/g, "$1$2");
+        if (s === prev) break;
+      }
+
+      if (isRoot) {
+        for (let pass = 0; pass < 4 && s.includes("\uE000"); pass++) {
+          s = s.replace(/\uE000(\d+)\uE001/g, (_m, idx) => slots[Number(idx)] ?? "");
+        }
+      }
+      return s;
+    }
+
+    const lines = src.split("\n");
+    const out = [];
+    const isTableSep = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
+    const parseTableRow = (line) => {
+      const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+      return trimmed.split(/(?<!\\)\|/).map((c) => cleanInline(c.replace(/\\\|/g, "|")).trim());
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      // Fenced code blocks (``` or ~~~): strip fence lines, preserve inner lines verbatim.
+      const fm = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (fm && !(fm[1][0] === "`" && fm[2].includes("`"))) {
+        const fenceCh = fm[1][0];
+        const fenceLen = fm[1].length;
+        const closeRe = new RegExp(`^ {0,3}${fenceCh}{${fenceLen},}[ \\t]*$`);
+        let j = i + 1;
+        while (j < lines.length && !closeRe.test(lines[j])) {
+          out.push(lines[j].replace(/[ \t]+$/, ""));
+          j++;
+        }
+        i = j;
+        continue;
+      }
+
+      // Standalone horizontal rules / thematic breaks (---, ***, ___, - - -, ===).
+      if (/^\s*(?:[-*_](?:\s*[-*_]){2,}|={3,})\s*$/.test(line)) {
+        out.push("");
+        continue;
+      }
+
+      // Markdown tables (header + separator + body rows).
+      if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headerCells = parseTableRow(line);
+        if (headerCells.some(Boolean)) out.push(headerCells.join(" | "));
+        i += 2;
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+          if (!isTableSep(lines[i])) {
+            const rowCells = parseTableRow(lines[i]);
+            if (rowCells.some(Boolean)) out.push(rowCells.join(" | "));
+          }
+          i++;
+        }
+        i--;
+        continue;
+      }
+
+      // Blockquotes and callout tags (> [!NOTE], > quote).
+      let work = line;
+      if (/^\s*>/.test(work)) {
+        work = work.replace(/^\s*(?:>[ \t]?)+/, "");
+        if (/^\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i.test(work)) continue;
+        work = work.replace(/^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, "");
+      }
+
+      // Wrapper-only <details> / <summary> lines.
+      if (/^\s*<\/?(?:details|summary)(?:\s[^>]*)?>\s*$/i.test(work)) continue;
+      work = work.replace(/^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>\s*$/i, "$1");
+
+      // ATX headings (# Title ###) -> clean text.
+      const hm = work.match(/^\s{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/);
+      if (hm) {
+        out.push(cleanInline(hm[1]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      // Task list items (- [x] / - [ ]) -> ✓ / • with preserved indent.
+      const tm = work.match(/^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$/);
+      if (tm) {
+        const ind = tm[1].replace(/\t/g, "  ");
+        const mark = tm[2].toLowerCase() === "x" ? "✓ " : "• ";
+        out.push(ind + mark + cleanInline(tm[3]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      // Unordered list items (- / * / +) -> • with preserved indent.
+      const um = work.match(/^([ \t]*)[-*+][ \t]+(.*)$/);
+      if (um) {
+        const ind = um[1].replace(/\t/g, "  ");
+        out.push(ind + "• " + cleanInline(um[2]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      // Ordered list items (1. ...) -> preserve numbering, clean inline text.
+      const om = work.match(/^([ \t]*\d+[.)])[ \t]+(.*)$/);
+      if (om) {
+        const ind = om[1].replace(/\t/g, "  ");
+        out.push(ind + " " + cleanInline(om[2]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      out.push(cleanInline(work).replace(/[ \t]+$/, ""));
+    }
+
+    return out
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+  function formatCopyOpenPlainText(raw) {
+    const rawText = String(raw ?? "").trim();
+    if (!rawText) return "";
+    const plain = (markdownToChatPlainText(rawText) || rawText).trim();
+    if (!plain) return "";
+    if (/—[ \t]*Collie$/.test(plain)) return plain;
+    return `${plain}\n\n— Collie`;
   }
   const threadWhoLabel = (e) => (e?.role === "user" ? tx("common.you", "你") : "Collie");
   const isWorkerActiveStatus = (w) => !!w && !w.ended && ["working", "starting", "waiting", "blocked", "retrying"].includes(workerStatus(w));
@@ -9064,7 +9457,8 @@
     if (!msgEl) return null;
     const prevPinned = !!el.classList?.contains("is-pinned");
     const prevCont = !!el.classList?.contains("cont");
-    const nextCls = `say${item.cont ? " cont" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}`;
+    const prevHasCopyOpen = !!el.classList?.contains("has-copy-open");
+    const nextCls = `say${item.cont ? " cont" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (prevCont !== !!item.cont) {
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
@@ -9091,7 +9485,7 @@
     }
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
-    let layoutChanged = prevPinned !== !!item.pinned || prevCont !== !!item.cont;
+    let layoutChanged = prevPinned !== !!item.pinned || prevCont !== !!item.cont || prevHasCopyOpen !== !!item.copyOpenUrl;
     const curPin = msgEl.querySelector?.(":scope > .pin-ind") || msgEl.querySelector?.(".pin-ind");
     if (item.pinned && !curPin) {
       const pinEl = parseSuperNode(`<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>`);
@@ -9152,6 +9546,7 @@
       }
       const clapBtn = oldFoot.querySelector?.(".clap-btn[data-clap]");
       if (clapBtn) applyClapBtnState(clapBtn, item.claps);
+      if (oldCopyOpenBtn) applyCopyOpenBtnState(oldCopyOpenBtn, !!item.copyOpenUsed);
     } else {
       const footHtml = item.renderFoot ? item.renderFoot() : "";
       if (footHtml) {
@@ -11095,15 +11490,16 @@
           } else if (e.role === "collie") {
             const qSig = qi ? qi.sig : "";
             const srcSig = `${e.source_label || ""}\x1f${e.source_url || ""}\x1f${e.source_handoff ? 1 : 0}`;
-            const copyOpenTarget = resolveEntrySourceTarget(e, entryById);
+            const copyOpenTarget = resolveCopyOpenTarget(e, entryById);
             const copyOpenUrl = copyOpenTarget ? copyOpenTarget.url : "";
             const copyOpenHandoff = !!(copyOpenTarget && copyOpenTarget.handoff);
+            const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(e.id));
             const optsHtml = hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, pendIds) : "";
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const artifactsHtml = renderEntryArtifacts(e, "");
             const claps = effectiveClaps(e.id, e);
             const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${curDayStamp}|${qSig}|${srcSig}|${artifactsHtml}|${inPlaceHtml}|${e.text || ""}`;
-            const sig = `${msgSig}|${cont ? 1 : 0}|${optsHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+            const sig = `${msgSig}|${cont ? 1 : 0}|${optsHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
             const renderFoot = () => {
               const entryBtn = renderThreadEntryBtn(eKey, teRoot, teCount);
               const acts = msgActs(e, at, pinned, entryBtn ? "" : eRoot, claps, copyOpenTarget);
@@ -11122,6 +11518,7 @@
               claps,
               copyOpenUrl,
               copyOpenHandoff,
+              copyOpenUsed,
               rootId: eRoot,
               teRoot,
               teCount,
@@ -11130,7 +11527,7 @@
                 const pinBadge = pinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
                 const srcBadgeHtml = renderSourceBadgeHtml(e);
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
-                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(e.text, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${copyOpenTarget ? " has-copy-open" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(e.text, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
               },
             });
             sinceUser++; lastEvent = ""; lastEventId = ""; lastCollie = eKey; sinceCollie = 0;
@@ -14255,7 +14652,7 @@
     }
   }
   function pinPopoverForClose(pop) {
-    if (!pop?.style || pop._closePin) return;
+    if (!pop?.style || pop._closePin || pop._skipClosePin) return;
     let rect = null;
     try { rect = pop.getBoundingClientRect(); } catch {}
     if (!rect || (!rect.width && !rect.height)) return;
@@ -27202,9 +27599,9 @@
   const pinActBtn = (id, pinned) => `<button type="button" class="pin-btn${pinned ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${pinned}" title="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null) => e.id ? `<div class="msg-acts">
+      ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
       <button type="button" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}</button>
-      ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       <button type="button" class="re-btn" data-re="${esc(e.id)}" title="${esc(tx("collie.quoteReply", "引用回复"))}" aria-label="${esc(tx("collie.quoteReply", "引用回复"))}">${ICON_QUOTE}</button>
       ${focusActBtn(e.id, focusRoot)}
       ${pinActBtn(e.id, pinned)}
@@ -27417,22 +27814,32 @@
     const coBtn = ev.target.closest("[data-copy-open]");
     if (coBtn) {
       ev.preventDefault();
-      const all = chatEntries(), entry = all.find((x) => x?.id === (coBtn.dataset.copyOpen || ""));
+      const entryId = coBtn.dataset.copyOpen || "";
+      const all = chatEntries(), entry = all.find((x) => x?.id === entryId);
       const byId = new Map();
       for (const x of all) if (x?.id) byId.set(x.id, x);
       const resolved = entry ? resolveEntrySourceTarget(entry, byId) : null;
       const safeHref = resolved?.url || parseSafeSourceUrl(coBtn.dataset.sourceUrl);
       if (!safeHref) return;
-      const plain = entry ? String(entry.text || "").trim() : "";
+      const plain = entry ? formatCopyOpenPlainText(entry.text) : "";
       const copyRes = plain ? copyTextForGesture(plain) : { syncOk: false, promise: Promise.resolve(false) };
       const openOpts = { handoff: resolved ? !!resolved.handoff : coBtn.dataset.sourceHandoff === "1", preferPopup: !isStandaloneMode(), preserveClipboard: true, fromButton: true };
       openSafeExternalUrl(safeHref, openOpts);
+      const onCopyOpenDone = (ok) => {
+        if (!ok || !entryId) return;
+        markCopyOpenUsed(entryId);
+        syncCopyOpenButtons(entryId, resolved || { url: safeHref, label: coBtn.dataset.sourceLabel || "", handoff: openOpts.handoff }, true);
+      };
       if (openOpts.blocked) {
         copyRes.promise.then((ok) => toast(ok ? tx("collie.copiedPopupBlocked", "已复制回复，浏览器拦截了外部窗口") : tx("common.extLinkBlocked", "未能打开外部链接，请右键选择在浏览器中打开"), "attn"));
       } else if (copyRes.syncOk) {
+        onCopyOpenDone(true);
         toast(tx("collie.copiedAndOpened", "已复制并跳转"), "");
       } else {
-        copyRes.promise.then((ok) => toast(ok ? tx("collie.copiedAndOpened", "已复制并跳转") : tx("collie.openedCopyFailed", "已打开来源，复制失败"), ok ? "" : "attn"));
+        copyRes.promise.then((ok) => {
+          onCopyOpenDone(ok);
+          toast(ok ? tx("collie.copiedAndOpened", "已复制并跳转") : tx("collie.openedCopyFailed", "已打开来源，复制失败"), ok ? "" : "attn");
+        });
       }
       return;
     }
@@ -29059,13 +29466,19 @@
   function isIOSWebKit() {
     try {
       const ua = navigator.userAgent || "";
-      return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1);
+      return /iPad|iPhone|iPod/.test(ua) || ((/Macintosh|MacIntel/i.test(ua) || navigator.platform === "MacIntel") && (navigator.maxTouchPoints || 0) > 1);
     } catch { return false; }
   }
-  function openViaGestureAnchor(href) {
+  function openViaGestureAnchor(href, opts = null) {
     const host = document.body || document.documentElement;
     if (!host) return false;
-    const a = Object.assign(document.createElement("a"), { href, target: "_blank", rel: "noopener noreferrer" });
+    const sameWindow = !!opts?.sameWindow;
+    const a = Object.assign(
+      document.createElement("a"),
+      sameWindow
+        ? { href, target: "_self", rel: "noreferrer" }
+        : { href, target: "_blank", rel: "noopener noreferrer" },
+    );
     a.style.display = "none";
     host.appendChild(a);
     try { a.click(); return true; } catch { return false; } finally { a.remove(); }
@@ -29115,10 +29528,24 @@
     }
     return true;
   }
+  function openNativeAppUrl(rawUrl) {
+    const safeHref = parseSafeSourceUrl(rawUrl);
+    if (!safeHref || /^https?:\/\//i.test(safeHref)) return false;
+    // Native custom app schemes (e.g. myapp://...) invoke the OS handler
+    // directly in-place via same-window trigger on every platform
+    // (iOS/iPadOS/macOS/desktop), never opening a _blank tab or popup stub.
+    if (openViaGestureAnchor(safeHref, { sameWindow: true })) return true;
+    try { window.location.href = safeHref; return true; } catch { return false; }
+  }
   function openHandoffExternalUrl(rawUrl, opts = null) {
+    if (isNativeAppSourceUrl(rawUrl)) return openNativeAppUrl(rawUrl);
     const parsed = parseSafeExternalUrl(rawUrl);
     if (!parsed) return false;
-    if (isIOSWebKit()) return openViaGestureAnchor(parsed.href);
+    // On iOS/iPadOS Safari & Standalone PWA, target="_blank" allocates a new
+    // blank tab or SFSafariViewController sheet before Universal Link handoff
+    // and leaves it stuck open on return. Same-window anchor dispatch triggers
+    // Universal Link interception in-flight while keeping Collie intact.
+    if (isIOSWebKit()) return openViaGestureAnchor(parsed.href, { sameWindow: true });
     closePendingHandoff({ close: true });
     let win = null;
     const preferPopup = typeof opts?.preferPopup === "boolean" ? opts.preferPopup : !isStandaloneMode();
@@ -29130,6 +29557,7 @@
     return true;
   }
   function openSafeExternalUrl(rawUrl, opts = null) {
+    if (isNativeAppSourceUrl(rawUrl)) return openNativeAppUrl(rawUrl);
     const parsed = parseSafeExternalUrl(rawUrl);
     if (!parsed) return false;
     if (opts?.handoff) return openHandoffExternalUrl(parsed.href, opts);
@@ -29165,13 +29593,27 @@
   document.addEventListener("click", (e) => {
     const a = e.target?.closest?.("a[href]");
     if (!a) return;
+    const rawHref = (a.getAttribute?.("href") || "").trim();
+    if (a.dataset?.sourceNative === "1" || (a.classList?.contains?.("src-badge") && isNativeAppSourceUrl(rawHref))) {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      if (window.getSelection?.()?.toString()) return;
+      const safeNative = parseSafeSourceUrl(rawHref);
+      if (!safeNative || /^https?:\/\//i.test(safeNative)) {
+        e.preventDefault();
+        return;
+      }
+      if (a.getAttribute?.("target") !== "_self") a.setAttribute?.("target", "_self");
+      return;
+    }
     if (a.dataset?.sourceHandoff === "1") {
       if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       if (window.getSelection?.()?.toString()) return;
-      const rawHref = (a.getAttribute?.("href") || "").trim();
       const parsed = parseSafeExternalUrl(rawHref);
       if (!parsed) return;
-      if (isIOSWebKit()) return;
+      if (isIOSWebKit()) {
+        if (a.getAttribute?.("target") === "_blank") a.removeAttribute?.("target");
+        return;
+      }
       e.preventDefault();
       openHandoffExternalUrl(parsed.href, { preferPopup: !isStandaloneMode() });
       return;
@@ -30227,6 +30669,7 @@
   }
   const resetDrawerMotion = (el, opts = {}) => {
     if (!el) return;
+    if (!opts.fromDragReset && typeof el._cancelSheetDrag === "function") el._cancelSheetDrag();
     clearTimeout(el._sdAnimTimer);
     el._sdAnimTimer = 0;
     clearMobileSheetOpen(el);
@@ -30291,6 +30734,8 @@
       syncNotebookVisibility({ immediate: true });
     }
     clearTimeout(paneTimer);
+    paneTimer = 0;
+    if (pane) pane._sdHideTimer = 0;
     resetDrawerMotion(pane);
     const baseW = unifiedDrawerW();
     if (desktopMode) {
@@ -30301,6 +30746,7 @@
     }
     const mobileSwap = !desktopMode && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
     if (!desktopMode && rootVHSyncTimer) syncRootVHNow();
+    else if (!desktopMode && rootVHSyncPending) syncRootVHNow(true);
     const wasHidden = !!pane.hidden;
     if (wasHidden) pane.hidden = false;
     if ("inert" in pane) pane.inert = false;
@@ -30376,6 +30822,8 @@
     if (switching) finishDrawerGlide(true);
     fileSeq++;
     clearTimeout(paneTimer);
+    paneTimer = 0;
+    if (pane) pane._sdHideTimer = 0;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadFile && desktopMode && pane && !pane.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && pane && !pane.hidden;
@@ -30408,7 +30856,10 @@
     const onUserScroll = () => { if (!isProgrammaticScroll()) userScrolled = true; };
     if (sc && lockSnap) sc.addEventListener("scroll", onUserScroll, { passive: true });
     const hideNow = () => {
+      paneTimer = 0;
+      if (pane) pane._sdHideTimer = 0;
       if (sc) sc.removeEventListener("scroll", onUserScroll);
+      if (appEl?.classList?.contains("has-file")) return;
       resetDrawerMotion(pane);
       if (pane) {
         pane.hidden = true;
@@ -30416,7 +30867,7 @@
         if (pane.style) pane.style.width = "";
       }
       if (fileScrim) {
-        fileScrim.classList.remove("is-dragging");
+        fileScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
         clearSheetWillChange(fileScrim);
         fileScrim.style.opacity = "";
         fileScrim.hidden = true;
@@ -30425,6 +30876,8 @@
       if (desktopMode && !switching && view === "collie") {
         const useRestore = lockSnap && !userScrolled ? { restore: lockSnap, once: true } : undefined;
         renderSuper(useRestore);
+      } else if (!desktopMode && !switching) {
+        reconcileMobileViewportAfterReturn();
       }
     };
     let glided = false;
@@ -30434,9 +30887,14 @@
       const targetShift = view === "collie" && $("#v-collie")?.classList?.contains("has-notes") && isWideNotesViewport()
         ? computeCollieShiftPx(280) : 0;
       glided = runDesktopDrawerGlide({ kind: "close", drawerEl: pane, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
-      if (!glided) paneTimer = setTimeout(hideNow, 170);
+      if (!glided) { paneTimer = setTimeout(hideNow, 170); if (pane) pane._sdHideTimer = paneTimer; }
     } else {
       paneTimer = setTimeout(hideNow, innerWidth <= 760 ? 280 : 270);
+      if (pane) pane._sdHideTimer = paneTimer;
+    }
+    if (!desktopMode && !switching) {
+      if (isKbFlipActive()) clearKbFlip({ flushVH: true });
+      reconcileMobileViewportAfterReturn();
     }
     if (desktopMode && lockSnap && view === "collie") {
       beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240 });
@@ -30506,6 +30964,10 @@
   function bindDrawerSheetDrag(drawerEl, scrimEl, zones, isOpenFn, closeFn) {
     if (!drawerEl) return;
     let skipClickUntil = 0;
+    const cancelers = drawerEl._sheetDragCancelers || (drawerEl._sheetDragCancelers = []);
+    drawerEl._cancelSheetDrag = () => {
+      for (const fn of cancelers) fn();
+    };
     const handleBtn = zones[0];
     handleBtn?.addEventListener("click", () => {
       if (performance.now() < skipClickUntil) return;
@@ -30516,6 +30978,7 @@
       let startY = 0, startX = 0, startT = 0, lastY = 0, pid = null;
       let dragging = false, appliedDrag = false, pendingDy = 0, rafId = 0;
       let cachedH = 600, cachedFadeDist = 300, cachedThreshold = 120;
+      let winBound = false, lastMoveEv = null;
       const cancelFrame = () => {
         if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
         rafId = 0;
@@ -30550,9 +31013,51 @@
           flushFrame();
         }
       };
+      const onMove = (e) => {
+        if (e === lastMoveEv || pid !== e.pointerId) return;
+        lastMoveEv = e;
+        const dy = e.clientY - startY, dx = e.clientX - startX;
+        lastY = e.clientY;
+        if (!dragging) {
+          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) { resetDrag(false); return; }
+          if (dy <= 8) return;
+          dragging = true;
+          try { zone.setPointerCapture(e.pointerId); } catch {}
+        }
+        pendingDy = Math.max(0, dy);
+        scheduleFrame();
+      };
+      const onWinUp = (e) => finish(e, false);
+      const onWinCancel = (e) => finish(e, true);
+      const onAbort = () => {
+        if (pid !== null || dragging || appliedDrag) resetDrag(false);
+      };
+      const onVisChange = () => {
+        if (document.hidden) onAbort();
+      };
+      const unbindWin = () => {
+        if (!winBound) return;
+        winBound = false;
+        window.removeEventListener?.("pointermove", onMove);
+        window.removeEventListener?.("pointerup", onWinUp);
+        window.removeEventListener?.("pointercancel", onWinCancel);
+        window.removeEventListener?.("blur", onAbort);
+        document.removeEventListener?.("visibilitychange", onVisChange);
+      };
+      const bindWin = () => {
+        if (winBound) return;
+        winBound = true;
+        window.addEventListener?.("pointermove", onMove);
+        window.addEventListener?.("pointerup", onWinUp);
+        window.addEventListener?.("pointercancel", onWinCancel);
+        window.addEventListener?.("blur", onAbort);
+        document.addEventListener?.("visibilitychange", onVisChange);
+      };
       const resetDrag = (keepWillChangeForSettle = false) => {
+        unbindWin();
         cancelFrame();
         pid = null;
+        lastMoveEv = null;
         dragging = false;
         const hadApplied = appliedDrag;
         appliedDrag = false;
@@ -30572,38 +31077,8 @@
           }
         }
       };
-      zone.addEventListener("pointerdown", (e) => {
-        if (innerWidth > 760 || !isOpenFn()) return;
-        if (e.pointerType === "mouse" && e.button !== 0) return;
-        if (e.target.closest("button:not(.sd-handle):not(.np-handle), a, [popover]")) return;
-        cancelFrame();
-        pid = e.pointerId;
-        startY = lastY = e.clientY;
-        startX = e.clientX;
-        startT = performance.now();
-        dragging = false;
-        appliedDrag = false;
-        pendingDy = 0;
-        // Cache layout height once on pointerdown: zero layout reads during pointermove or release.
-        cachedH = drawerEl.offsetHeight || 600;
-        cachedFadeDist = Math.max(240, cachedH * 0.5);
-        cachedThreshold = Math.min(120, cachedH * 0.22);
-      });
-      zone.addEventListener("pointermove", (e) => {
-        if (pid !== e.pointerId) return;
-        const dy = e.clientY - startY, dx = e.clientX - startX;
-        lastY = e.clientY;
-        if (!dragging) {
-          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) { pid = null; return; }
-          if (dy <= 8) return;
-          dragging = true;
-          try { zone.setPointerCapture(e.pointerId); } catch {}
-        }
-        pendingDy = Math.max(0, dy);
-        scheduleFrame();
-      });
       const finish = (e, cancelled) => {
-        if (pid !== e.pointerId) return;
+        if (pid === null || (e && typeof e.pointerId === "number" && pid !== e.pointerId)) return;
         const wasDragging = dragging;
         const dy = Math.max(0, lastY - startY);
         const dt = Math.max(1, performance.now() - startT);
@@ -30615,8 +31090,39 @@
           if (shouldClose) closeFn();
         }
       };
+      cancelers.push(() => {
+        if (pid !== null || dragging || appliedDrag || drawerEl.classList?.contains("is-dragging")) {
+          resetDrag(false);
+        }
+      });
+      zone.addEventListener("pointerdown", (e) => {
+        if (innerWidth > 760 || !isOpenFn()) return;
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        if (e.target.closest("button:not(.sd-handle):not(.np-handle), a, [popover]")) return;
+        cancelFrame();
+        pid = e.pointerId;
+        lastMoveEv = null;
+        startY = lastY = e.clientY;
+        startX = e.clientX;
+        startT = performance.now();
+        dragging = false;
+        appliedDrag = false;
+        pendingDy = 0;
+        // Cache layout height once on pointerdown: zero layout reads during pointermove or release.
+        cachedH = drawerEl.offsetHeight || 600;
+        cachedFadeDist = Math.max(240, cachedH * 0.5);
+        cachedThreshold = Math.min(120, cachedH * 0.22);
+        bindWin();
+      });
+      zone.addEventListener("pointermove", onMove);
       zone.addEventListener("pointerup", (e) => finish(e, false));
       zone.addEventListener("pointercancel", (e) => finish(e, true));
+      zone.addEventListener("lostpointercapture", (e) => {
+        if (pid === null || (e && typeof e.pointerId === "number" && pid !== e.pointerId)) return;
+        // Capture dropped mid-drag (e.g. iOS Safari edge/home-bar gesture hijack without pointerup):
+        // never leave .is-dragging or an invisible opacity:0 scrim blocking #v-collie.
+        finish(e, false);
+      });
     }
   }
   bindDrawerSheetDrag(pane, fileScrim, [$("#fv-handle"), pane?.querySelector(".fv-head")], () => !!pane && !pane.hidden, () => closeFilePane());
@@ -30664,25 +31170,77 @@
       || (!_sideGlideCleanup && (sideEl?.classList?.contains("is-side-closing") || appEl.classList.contains("is-side-opening")))
     );
   }
-  function syncDrawerScrimsForViewport() {
+  function syncDrawerScrimsForViewport(opts = {}) {
     const appEl = $("#app");
     if (!appEl) return;
     const desktopMode = isDesktopDrawerViewport();
+    const forceHeal = !!opts.force;
     const pairs = [
-      [fileScrim, pane, "has-file"],
-      [$("#thread-scrim"), $("#thread-drawer"), "has-thread"],
-      [$("#worker-scrim"), $("#worker-drawer"), "has-worker"],
+      [fileScrim, pane, "has-file", false],
+      [$("#thread-scrim"), $("#thread-drawer"), "has-thread", !!activeThreadRoot],
+      [$("#worker-scrim"), $("#worker-drawer"), "has-worker", !!activeWorkerKey],
     ];
-    for (const [sc, dr, cls] of pairs) {
-      if (!sc) continue;
+    for (const [sc, dr, cls, isActive] of pairs) {
       const open = appEl.classList.contains(cls);
+      // Self-heal any orphaned closed drawer/scrim (e.g. if iOS WebKit suspended a close timer
+      // across app switch / bfcache resume or a drag gesture lost capture).
+      if (!open && !isActive && dr && (forceHeal || !dr._sdHideTimer)) {
+        if (dr._sdHideTimer) {
+          clearTimeout(dr._sdHideTimer);
+          dr._sdHideTimer = 0;
+        }
+        if (!dr.hidden || dr.classList?.contains("is-dragging") || dr.classList?.contains("is-sheet-opening") || dr.classList?.contains("is-sheet-prep") || dr.style?.transform) {
+          resetDrawerMotion(dr);
+          dr.hidden = true;
+          if ("inert" in dr) dr.inert = true;
+          dr.setAttribute?.("aria-hidden", "true");
+        }
+      }
+      if (!sc) continue;
       if (desktopMode) {
         if (!sc.hidden) sc.hidden = true;
+        sc.classList?.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
+        if (sc.style?.opacity) sc.style.opacity = "";
       } else if (open) {
         if (sc.hidden) sc.hidden = false;
-      } else if (!dr || dr.hidden) {
+      } else if (!dr || dr.hidden || forceHeal) {
+        clearMobileSheetOpen(sc);
+        clearSheetWillChange(sc);
+        sc.classList?.remove("is-dragging", "is-scrim-hold");
+        if (sc.style?.opacity) sc.style.opacity = "";
         if (!sc.hidden) sc.hidden = true;
       }
+    }
+    const colEl = $("#v-collie");
+    const npEl = $("#notes-pane");
+    const nsEl = $("#notes-scrim");
+    if (npEl && !colEl?.classList?.contains("has-notes") && npEl.classList?.contains("is-hidden")) {
+      if (npEl.classList?.contains("is-dragging") || npEl.style?.transform) {
+        npEl._cancelSheetDrag?.();
+        npEl.classList.remove("is-dragging");
+        npEl.style.transform = "";
+      }
+      if (nsEl && (nsEl.classList?.contains("is-dragging") || nsEl.style?.opacity)) {
+        nsEl.classList.remove("is-dragging");
+        nsEl.style.opacity = "";
+      }
+    }
+    const wdDr = $("#worker-drawer");
+    const wdPop = $("#wd-more-menu");
+    if (wdDr?.hidden && wdPop && (wdPop.matches?.(":popover-open") || wdPop.classList?.contains("is-open"))) {
+      try {
+        releasePopoverClosePin(wdPop);
+        wdPop._skipClosePin = true;
+        wdPop.hidePopover?.();
+      } catch {}
+      finally {
+        wdPop._skipClosePin = false;
+        wdPop.classList?.remove("is-open");
+      }
+    }
+    if (view === "collie" && colEl && !document.hidden) {
+      if ("inert" in colEl && colEl.inert) colEl.inert = false;
+      if (colEl.hidden || colEl.classList?.contains("is-parked")) setCollieParked(false);
     }
   }
   function ensureDockedSidebarInteractive() {
@@ -32728,8 +33286,9 @@
         const picked = m.id ? pickedReplyOpts.get(m.id) : null;
         const srvPick = m.pick ? `${m.pick.state || ""}:${m.pick.text || ""}` : "";
         const filesSig = Array.isArray(m.files) && m.files.length ? m.files.join(",") : "";
-        const coTarget = m.role === "collie" ? resolveEntrySourceTarget(m, info.byId) : null;
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0];
+        const coTarget = m.role === "collie" ? resolveCopyOpenTarget(m, info.byId) : null;
+        const coUsed = !!(coTarget && isCopyOpenUsed(m.id));
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -32781,8 +33340,9 @@
         const filesSig = Array.isArray(m.files) && m.files.length ? m.files.join(",") : "";
         const branchSig = isBranch && parent ? `${entryKey(parent)}|${parent.at || ""}|${threadWhoLabel(parent)}|${parent.text || ""}` : "";
         const rootQuoteSig = hasRootQuote ? `${m.re.who || ""}|${m.re.text}` : "";
-        const copyOpenTarget = m.role === "collie" ? resolveEntrySourceTarget(m, info.byId) : null;
-        const copyOpenSig = copyOpenTarget ? `${copyOpenTarget.url}|${copyOpenTarget.handoff ? 1 : 0}` : "";
+        const copyOpenTarget = m.role === "collie" ? resolveCopyOpenTarget(m, info.byId) : null;
+        const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(m.id));
+        const copyOpenSig = copyOpenTarget ? `${copyOpenTarget.url}|${copyOpenTarget.handoff ? 1 : 0}|${copyOpenUsed ? 1 : 0}` : "";
         const msgSig = [
           m.role, who, m.text || "", m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, copyOpenSig, isRoot ? 1 : 0, isBranch ? 1 : 0,
           branchSig, rootQuoteSig, filesSig,
@@ -32924,6 +33484,8 @@
       syncNotebookVisibility({ immediate: true });
     }
     clearTimeout(tdHideTimer);
+    tdHideTimer = 0;
+    if (tdDrawer) tdDrawer._sdHideTimer = 0;
     resetDrawerMotion(tdDrawer);
     const switched = activeThreadRoot !== realRoot;
     if (tdDraftRoot && tdDraftRoot !== realRoot) tdComposer?._clearFiles?.();
@@ -32946,6 +33508,7 @@
     }
     tdDrawer._fullRenderRAF = 0;
     if (!desktopMode && rootVHSyncTimer) syncRootVHNow();
+    else if (!desktopMode && rootVHSyncPending) syncRootVHNow(true);
     const wasHidden = !!tdDrawer.hidden;
     if (wasHidden) tdDrawer.hidden = false;
     if ("inert" in tdDrawer) tdDrawer.inert = false;
@@ -33112,17 +33675,23 @@
     if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim });
     tdDrawer.setAttribute("aria-hidden", "true");
     clearTimeout(tdHideTimer);
+    tdHideTimer = 0;
+    if (tdDrawer) tdDrawer._sdHideTimer = 0;
     const hideNow = () => {
+      tdHideTimer = 0;
+      if (tdDrawer) tdDrawer._sdHideTimer = 0;
+      if (activeThreadRoot || appEl.classList.contains("has-thread")) return;
       resetDrawerMotion(tdDrawer);
       if (tdWorkersEl) { tdWorkersEl.hidden = true; tdWorkersEl.innerHTML = ""; }
       tdDrawer.hidden = true;
       if ("inert" in tdDrawer) tdDrawer.inert = true;
       if (tdScrim) {
-        tdScrim.classList.remove("is-dragging");
+        tdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
         clearSheetWillChange(tdScrim);
         tdScrim.style.opacity = "";
         tdScrim.hidden = true;
       }
+      if (!desktopMode && !switching) reconcileMobileViewportAfterReturn();
     };
     let glided = false;
     if (opts.immediate || switching || reduced) {
@@ -33131,9 +33700,14 @@
       const targetShift = view === "collie" && $("#v-collie")?.classList?.contains("has-notes") && isWideNotesViewport()
         ? computeCollieShiftPx(280) : 0;
       glided = runDesktopDrawerGlide({ kind: "close", drawerEl: tdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
-      if (!glided) tdHideTimer = setTimeout(hideNow, 170);
+      if (!glided) { tdHideTimer = setTimeout(hideNow, 170); if (tdDrawer) tdDrawer._sdHideTimer = tdHideTimer; }
     } else {
       tdHideTimer = setTimeout(hideNow, innerWidth <= 760 ? 280 : 270);
+      if (tdDrawer) tdDrawer._sdHideTimer = tdHideTimer;
+    }
+    if (!desktopMode && !switching) {
+      if (isKbFlipActive()) clearKbFlip({ flushVH: true });
+      reconcileMobileViewportAfterReturn();
     }
     if (desktopMode && lockSnap && view === "collie") {
       beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240 });
@@ -33633,15 +34207,25 @@
     wdMoreMenu.style.right = right + "px";
     wdMoreMenu.style.top = top + "px";
   }
-  function closeWdMoreMenu() {
+  function closeWdMoreMenu(opts = {}) {
     if (!wdMoreMenu) return;
+    const immediate = !!opts.immediate;
     const wasOpen = isWdMoreOpen();
+    if (immediate) releasePopoverClosePin(wdMoreMenu);
     if (wasOpen) {
-      // Freeze before hidePopover/coordinate cleanup so the exit fade stays
-      // in place (the toggle-closed handler also pins as a backstop).
-      pinPopoverForClose(wdMoreMenu);
+      if (immediate) {
+        wdMoreMenu._skipClosePin = true;
+      } else {
+        // Freeze before hidePopover/coordinate cleanup so the exit fade stays
+        // in place (the toggle-closed handler also pins as a backstop).
+        pinPopoverForClose(wdMoreMenu);
+      }
       if (typeof wdMoreMenu.hidePopover === "function") {
         try { wdMoreMenu.hidePopover(); } catch {}
+      }
+      if (immediate) {
+        wdMoreMenu._skipClosePin = false;
+        releasePopoverClosePin(wdMoreMenu);
       }
     }
     wdMoreMenu.classList?.remove("is-open");
@@ -34923,6 +35507,8 @@
       }
     }
     clearTimeout(wdHideTimer);
+    wdHideTimer = 0;
+    if (wdDrawer) wdDrawer._sdHideTimer = 0;
     if (!hadWorker) resetDrawerMotion(wdDrawer);
     if (switchedTarget) {
       disarmInterrupt("worker");
@@ -34970,6 +35556,7 @@
       }
     }
     if (!desktopMode && rootVHSyncTimer) syncRootVHNow();
+    else if (!desktopMode && rootVHSyncPending) syncRootVHNow(true);
     const wasHidden = !!wdDrawer.hidden;
     if (wasHidden) wdDrawer.hidden = false;
     if ("inert" in wdDrawer) wdDrawer.inert = false;
@@ -34984,6 +35571,7 @@
     wdDrawer.setAttribute("aria-hidden", "false");
     appEl.classList.add("has-worker");
     if (wdScrim && handoffScrim) {
+      clearMobileSheetOpen(wdScrim);
       wdScrim.classList.remove("is-dragging");
       wdScrim.style.opacity = "";
       if (mobileSwap) holdScrimImmediate(wdScrim);
@@ -35043,7 +35631,7 @@
 
     disarmInterrupt("worker");
     disarmInterrupt("worker-more");
-    closeWdMoreMenu();
+    closeWdMoreMenu({ immediate: true });
     if (wdModelEl) wdModelEl._key = "";
     wdPeekMode = "";
     const ae = document.activeElement;
@@ -35117,7 +35705,12 @@
     wdDrawer.setAttribute("aria-hidden", "true");
     syncQuotaContext();
     clearTimeout(wdHideTimer);
+    wdHideTimer = 0;
+    if (wdDrawer) wdDrawer._sdHideTimer = 0;
     const hideNow = () => {
+      wdHideTimer = 0;
+      if (wdDrawer) wdDrawer._sdHideTimer = 0;
+      if (activeWorkerKey || appEl.classList.contains("has-worker")) return;
       resetDrawerMotion(wdDrawer);
       if (!activeWorkerKey) {
         clearWdLive("", { keepCache: true });
@@ -35127,11 +35720,12 @@
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;
       if (wdScrim) {
-        wdScrim.classList.remove("is-dragging");
+        wdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
         clearSheetWillChange(wdScrim);
         wdScrim.style.opacity = "";
         wdScrim.hidden = true;
       }
+      if (!desktopMode && !switching) reconcileMobileViewportAfterReturn();
     };
     let glided = false;
     if (opts.immediate || switching || reduced) {
@@ -35140,9 +35734,14 @@
       const targetShift = view === "collie" && $("#v-collie")?.classList?.contains("has-notes") && isWideNotesViewport()
         ? computeCollieShiftPx(280) : 0;
       glided = runDesktopDrawerGlide({ kind: "close", drawerEl: wdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
-      if (!glided) wdHideTimer = setTimeout(hideNow, 170);
+      if (!glided) { wdHideTimer = setTimeout(hideNow, 170); if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer; }
     } else {
       wdHideTimer = setTimeout(hideNow, innerWidth <= 760 ? 280 : 270);
+      if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer;
+    }
+    if (!desktopMode && !switching) {
+      if (isKbFlipActive()) clearKbFlip({ flushVH: true });
+      reconcileMobileViewportAfterReturn();
     }
     if (desktopMode && lockSnap && view === "collie") {
       beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240 });
@@ -35238,7 +35837,8 @@
           releasePopoverClosePin(wdMoreMenu);
           positionWdMoreMenuFallback();
         } else {
-          pinPopoverForClose(wdMoreMenu);
+          if (wdDrawer.hidden || !activeWorkerKey) releasePopoverClosePin(wdMoreMenu);
+          else pinPopoverForClose(wdMoreMenu);
           wdMoreClosedAt = performance.now();
           clearWdMoreInlinePos();
           disarmInterrupt("worker-more");
@@ -35275,7 +35875,7 @@
         openWorkerDrawerStream();
       });
       wdMpPopout?.addEventListener("click", (e) => {
-        closeWdMoreMenu();
+        closeWdMoreMenu({ immediate: true });
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
         closeWorkerDrawer({ immediate: true });
       });
@@ -40100,7 +40700,7 @@
   function syncVHConsumers(v) {
     if (!v) return;
     for (const sel of [
-      "#super-input", "#input", "#x-input",
+      "#super-input", "#input", "#x-input", "#wd-input",
       "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane",
       "#super-search-card", "#super-search-list",
     ]) setVHProp($(sel), v);
@@ -40385,6 +40985,13 @@
       setVH();
     }
   }
+  function reconcileMobileViewportAfterReturn() {
+    if (!narrow() || isEditableFocused()) return;
+    if ((window.scrollY || 0) > 0 || (window.scrollX || 0) > 0) {
+      try { window.scrollTo?.(0, 0); } catch {}
+    }
+    scheduleSetVH();
+  }
   document.addEventListener("focusin", (e) => {
     const t = e.target;
     if (!t?.matches?.("input, textarea, [contenteditable]")) return;
@@ -40417,6 +41024,8 @@
       if (isKbFlipActive()) clearKbFlip();
     } else {
       syncSideOverlayMode();
+      syncDrawerScrimsForViewport({ force: true });
+      reconcileMobileViewportAfterReturn();
       scheduleSetVH();
     }
   });
@@ -40426,6 +41035,8 @@
   addEventListener("orientationchange", scheduleOrientationReconcile);
   addEventListener("pageshow", () => {
     syncSideOverlayMode();
+    syncDrawerScrimsForViewport({ force: true });
+    reconcileMobileViewportAfterReturn();
     scheduleSetVH();
   });
   setVH();

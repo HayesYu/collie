@@ -980,6 +980,17 @@ html.is-idle .working-row .wk-t {
     pointer-events: none;
   }
 }
+@supports (-webkit-touch-callout: none) {
+  /* iOS Safari / WebKit PWA: avoid content-visibility: hidden skipped-subtree
+     hit-test desync when returning from full-screen worker (#/p, #/h) or
+     other views back to #/collie. */
+  #v-collie.is-parked {
+    content-visibility: visible;
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
 .collie-top {
   position: relative; z-index: 6; flex: none; background: var(--bg);
   padding-top: env(safe-area-inset-top);
@@ -1492,19 +1503,22 @@ html.is-idle .working-row .wk-t {
 }
 .clap-n:empty { display: none; }
 .clap-n .num-cur, .super-jump .sj-badge .num-cur { display: inline-block; }
-/* Persistently show clapped count on desktop while keeping sibling actions calm until hover/focus-visible */
-#v-collie .say.has-claps .msg-acts {
+/* Persistently show clapped count / copy-and-open on desktop while keeping sibling actions calm until hover/focus-visible */
+#v-collie .say.has-claps .msg-acts,
+#v-collie .say.has-copy-open .msg-acts {
   opacity: 1;
   pointer-events: auto;
 }
-#v-collie .say.has-claps .msg-acts > :not(.clap-btn) {
+#v-collie .say:is(.has-claps, .has-copy-open) .msg-acts > * {
   opacity: 0;
   pointer-events: none;
   transition: opacity .14s ease;
 }
-#v-collie .say.has-claps:hover .msg-acts > :not(.clap-btn),
-#v-collie .say.has-claps .msg.show-time .msg-acts > :not(.clap-btn),
-#v-collie .say.has-claps .msg-acts:has(:focus-visible) > :not(.clap-btn) {
+#v-collie .say.has-claps .msg-acts > .clap-btn,
+#v-collie .say.has-copy-open .msg-acts > .copy-open-btn,
+#v-collie .say:is(.has-claps, .has-copy-open):hover .msg-acts > *,
+#v-collie .say:is(.has-claps, .has-copy-open) .msg.show-time .msg-acts > *,
+#v-collie .say:is(.has-claps, .has-copy-open) .msg-acts:has(:focus-visible) > * {
   opacity: 1;
   pointer-events: auto;
 }
@@ -1701,28 +1715,52 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 #v-collie .msg.assistant > .src-badge { display: flex; width: fit-content; max-width: min(100%, 340px); margin: 0 0 6px; }
 .td-content > .src-badge { display: flex; width: fit-content; max-width: 100%; margin: 1px 0 6px; }
 .msg-acts .copy-open-btn {
-  display: inline-flex; gap: 3.5px; width: auto; height: 26px; padding: 0 7px 0 6px;
-  color: var(--fg-2); font-size: 11.5px; font-weight: 500; line-height: 1; white-space: nowrap;
-  touch-action: manipulation; transition: background-color .14s ease, color .14s ease, transform .12s var(--ease-out-expo);
+  position: relative; display: inline-flex; align-items: center; gap: 3.5px;
+  width: auto; height: 24px; min-block-size: 24px; padding: 0 7.5px 0 6.5px; margin: 0 2px 0 6px;
+  border: 1px solid color-mix(in oklab, var(--line) 82%, transparent); border-radius: 999px;
+  background: color-mix(in oklab, var(--bg-2) 55%, transparent); color: var(--fg-3);
+  font-size: 11.5px; font-weight: 500; line-height: 1; white-space: nowrap;
+  touch-action: manipulation; transition: background-color .14s ease, border-color .14s ease, color .14s ease, transform .12s var(--ease-out-expo);
 }
-.msg-acts .copy-open-btn:hover .co-ext { color: var(--fg-2); }
-.msg-acts .copy-open-btn .co-ico { width: 13.5px; height: 13.5px; flex: none; }
+#v-collie .msg-foot .msg-acts .copy-open-btn { margin-left: 0; }
+.msg-acts .copy-open-btn.is-copied {
+  background: transparent;
+  border-color: color-mix(in oklab, var(--line) 46%, transparent);
+  color: color-mix(in oklab, var(--fg-3) 76%, transparent);
+  font-weight: 450;
+}
+.msg-acts .copy-open-btn.is-copied :is(.co-ico, .co-ext) { opacity: .72; }
+.msg-acts .copy-open-btn:is(:hover, :focus-visible),
+.msg-acts .copy-open-btn.is-copied:is(:hover, :focus-visible),
+.msg-acts .copy-open-btn.is-just-copied { background: var(--bg-2); border-color: var(--line-2); color: var(--fg); }
+.msg-acts .copy-open-btn:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
+.msg-acts .copy-open-btn.is-copied:is(:hover, :focus-visible) :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg-2); }
+.msg-acts .copy-open-btn.is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg); }
+.msg-acts .copy-open-btn .co-ico { width: 13px; height: 13px; flex: none; transition: color .14s ease, opacity .14s ease; }
 .td-copy-open { gap: 3px; color: var(--fg-2); font-weight: 500; white-space: nowrap; }
-.td-copy-open .co-ico { width: 12.5px; height: 12.5px; flex: none; }
+.td-copy-open .co-ico { width: 12.5px; height: 12.5px; flex: none; transition: color .14s ease, opacity .14s ease; }
 .td-copy-open .co-ext { width: 10.5px; height: 10.5px; }
-.td-copy-open:hover .co-ext { color: var(--fg); }
+.td-copy-open.is-copied { color: color-mix(in oklab, var(--fg-3) 78%, transparent); font-weight: 450; }
+.td-copy-open.is-copied :is(.co-ico, .co-ext) { opacity: .72; }
+.td-copy-open:is(:hover, :focus-visible),
+.td-copy-open.is-copied:is(:hover, :focus-visible),
+.td-copy-open.is-just-copied { color: var(--fg); }
+.td-copy-open:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
+.td-copy-open.is-copied:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
+.td-copy-open.is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg); }
 @media (max-width: 760px) {
   #v-collie .mine > .src-badge { max-width: min(86%, 260px); }
   #v-collie .msg.assistant > .src-badge { max-width: 100%; }
   .td-copy-open .co-lbl { display: none; }
 }
-@media (max-width: 480px) { .msg-acts .copy-open-btn { padding: 0 6px 0 5.5px; font-size: 11px; } }
+@media (max-width: 480px) { .msg-acts .copy-open-btn { padding: 0 7px 0 6px; font-size: 11px; } }
 @media (pointer: coarse) {
   a.src-badge.is-link { min-block-size: 28px; padding: 3px 10px 3px 8px; }
-  .msg-acts .copy-open-btn { height: 32px; padding: 0 8px 0 7px; }
+  .msg-acts .copy-open-btn { height: 26px; min-block-size: 26px; padding: 0 8.5px 0 7.5px; }
+  .msg-acts .copy-open-btn::after { content: ""; position: absolute; inset: -9px 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.src-badge.is-link, .src-badge-ico, .src-badge-ext, .copy-open-btn, .co-ext) { transition: none; }
+  :is(.src-badge.is-link, .src-badge-ico, .src-badge-ext, .copy-open-btn, .co-ico, .co-ext) { transition: none; }
   :is(a.src-badge.is-link, .copy-open-btn, .td-copy-open):is(:hover, :active),
   :is(a.src-badge.is-link, .copy-open-btn, .td-copy-open):hover :is(.src-badge-ext, .co-ext) { transform: none; }
 }
@@ -1730,17 +1768,22 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   .src-badge { border: 1px solid CanvasText; background: Canvas; color: CanvasText; }
   a.src-badge.is-link { border-color: LinkText; color: LinkText; }
   :is(.src-badge-ico, .src-badge-ext) { color: currentColor; opacity: 1; }
-  :is(.copy-open-btn, .td-copy-open) { border: 1px solid ButtonBorder; color: ButtonText; }
+  :is(.copy-open-btn, .td-copy-open, .copy-open-btn.is-copied, .td-copy-open.is-copied) { border: 1px solid ButtonBorder; color: ButtonText; }
+  :is(.copy-open-btn.is-copied, .td-copy-open.is-copied) :is(.co-ico, .co-ext) { opacity: 1; }
 }
 @media (hover: none) {
   .msg-acts, #v-collie .mine .msg-acts { display: none; margin-bottom: 0; }
   #v-collie .msg.show-time .msg-acts, #v-collie .mine .msg.show-time + .msg-acts,
   #v-collie .msg.show-time .msg-foot .msg-acts, #v-collie .mine .msg.show-time + .msg-foot .msg-acts { display: flex; opacity: 1; pointer-events: auto; }
-  #v-collie .say.has-claps .msg-acts { display: flex; opacity: 1; pointer-events: auto; margin-top: 2px; margin-bottom: 0; }
-  #v-collie .say.has-claps .msg:not(.show-time) .msg-acts > :not(.clap-btn) { display: none; }
-  #v-collie .say.has-claps .msg.show-time .msg-acts > :not(.clap-btn) { display: grid; opacity: 1; pointer-events: auto; }
-  #v-collie .say.has-claps .msg.show-time .msg-acts > .copy-open-btn { display: inline-flex; opacity: 1; pointer-events: auto; }
-  #v-collie .say.has-claps .msg.show-time .msg-acts > .t { display: inline; opacity: 1; pointer-events: auto; }
+  #v-collie .say.has-claps .msg-acts,
+  #v-collie .say.has-copy-open .msg-acts { display: flex; opacity: 1; pointer-events: auto; margin-top: 4px; margin-bottom: 0; }
+  #v-collie .say:is(.has-claps, .has-copy-open) .msg-foot .msg-acts { margin-top: 0; }
+  #v-collie .say:is(.has-claps, .has-copy-open) .msg:not(.show-time) .msg-acts > * { display: none; }
+  #v-collie .say.has-claps .msg:not(.show-time) .msg-acts > .clap-btn,
+  #v-collie .say.has-copy-open .msg:not(.show-time) .msg-acts > .copy-open-btn { display: inline-flex; opacity: 1; pointer-events: auto; }
+  #v-collie .say:is(.has-claps, .has-copy-open) .msg.show-time .msg-acts > * { display: grid; opacity: 1; pointer-events: auto; }
+  #v-collie .say:is(.has-claps, .has-copy-open) .msg.show-time .msg-acts > :is(.clap-btn, .copy-open-btn) { display: inline-flex; opacity: 1; pointer-events: auto; }
+  #v-collie .say:is(.has-claps, .has-copy-open) .msg.show-time .msg-acts > .t { display: inline; opacity: 1; pointer-events: auto; }
 }
 /* Quiet inline reply-chain footer: only shown on messages in a >=2 reply chain */
 #v-collie .say, #v-collie .mine { position: relative; }
@@ -4343,6 +4386,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     border-left: 1px solid var(--line);
     box-shadow: var(--shadow-lg);
     overscroll-behavior: contain;
+    pointer-events: none;
     transform: translate3d(100%, 0, 0);
     will-change: auto;
     transition: transform 260ms cubic-bezier(.22, 1, .36, 1);
@@ -4364,7 +4408,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   }
   .app.has-file .filepane,
   .app.has-thread .threadpane,
-  .app.has-worker .workerpane { transform: translate3d(0, 0, 0); }
+  .app.has-worker .workerpane { transform: translate3d(0, 0, 0); pointer-events: auto; }
   @starting-style {
     .app.has-file .filepane.is-sheet-opening:not(.is-sheet-prep),
     .app.has-thread .threadpane.is-sheet-opening:not(.is-sheet-prep),
@@ -4410,6 +4454,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
     contain: layout style;
     overscroll-behavior: contain;
+    pointer-events: none;
     transform: translate3d(0, 100%, 0);
     will-change: auto;
     transition: transform 260ms cubic-bezier(.32, .72, 0, 1);
@@ -4422,6 +4467,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     box-shadow: 0 -2px 12px rgba(0, 0, 0, .08);
     contain: layout style;
     overscroll-behavior: contain;
+    pointer-events: none;
     transform: translate3d(0, 100%, 0);
     will-change: auto;
     transition: transform 260ms cubic-bezier(.32, .72, 0, 1);
@@ -4455,6 +4501,16 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
       transition: none;
     }
   }
+  @supports (-webkit-touch-callout: none) {
+    /* iOS Safari / WebKit PWA: tear down closed fixed overlay drawers via
+       display: none instead of retaining a z-index: 50 display: flex layer
+       under content-visibility: hidden, preventing WebKit ScrollingTree /
+       compositor ghost hit-test regions from swallowing #v-collie taps. */
+    .side-drawer[hidden] {
+      display: none;
+      content-visibility: visible;
+    }
+  }
   @supports (content-visibility: auto) {
     #td-list > .td-node:nth-last-child(n+6) {
       content-visibility: auto;
@@ -4479,7 +4535,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   :root[data-theme="dark"] .workerpane { box-shadow: 0 -2px 14px rgba(0, 0, 0, .36); }
   .app.has-file .filepane,
   .app.has-thread .threadpane,
-  .app.has-worker .workerpane { transform: translate3d(0, 0, 0); }
+  .app.has-worker .workerpane { transform: translate3d(0, 0, 0); pointer-events: auto; }
   @starting-style {
     .app.has-file .filepane.is-sheet-opening:not(.is-sheet-prep),
     .app.has-thread .threadpane.is-sheet-opening:not(.is-sheet-prep),
@@ -5673,6 +5729,13 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
     .main { display: none; }
     body.show-main .side { display: none; }
     body.show-main .main { display: flex; }
+  }
+  @supports (-webkit-touch-callout: none) {
+    /* iOS Safari / WebKit PWA: avoid content-visibility: hidden hit-test lock
+       when toggling between #/ sidebar and #/collie main view. */
+    .main { content-visibility: visible; visibility: hidden; pointer-events: none; }
+    body.show-main .side { content-visibility: visible; visibility: hidden; pointer-events: none; }
+    body.show-main .main { content-visibility: visible; visibility: visible; pointer-events: auto; }
   }
   .rv-head { background: var(--bg); }
   .rv-head, .set-save-state { backdrop-filter: none; -webkit-backdrop-filter: none; }

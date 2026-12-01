@@ -4,6 +4,42 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.28 (2026-12-01)
+
+### Highlights
+
+- **Mobile Main-Chat Freeze & Unresponsive Tap Fix After Returning from Worker (`web/{app.js,app.css,index.html,quota.js}`, `internal/collie/mobile_worker_return_freeze_test.go`, `docs/demo/`)**:
+  - Eliminated mobile (especially iOS Safari / WebKit PWA) main-chat freezes and dead taps when returning from a Worker screen (`#/p`, `#/h`, or worker drawer) back to `#/collie`.
+  - Replaced `content-visibility: hidden` on `#v-collie.is-parked`, `.side-drawer[hidden]`, and mobile `.main`/`.side` panels under `@supports (-webkit-touch-callout: none)` with `visibility: hidden` / `display: none` + `pointer-events: none` so WebKit never retains ghost compositor hit-test layers; forced hit-test geometry refresh and viewport reconciliation on return; marked initially hidden drawers (`#file-view`, `#worker-drawer`) `inert`; cleared lingering drawer scrims and pending hide timers (`syncDrawerScrimsForViewport`, `_cancelSheetDrag`); and added window-level pointer release, cancel, blur, and visibility-change cleanup to sheet drag gestures in `web/quota.js`.
+- **Stale `working` Recovery & Nightly Memory Dream Resilience (`internal/collie/{dream.go,fleet.go,super.go,dream_test.go}`)**:
+  - Added screen-verified stale-`working` detection (`screenLooksIdle`, `screenLooksActivelyWorking`, `hasWorkingSpinnerTitle`, `PromptPaneDirect`, `ForgetName`, `resetRouterTurnStateLocked`): when a router pane remains labeled `working` (e.g., from a leftover terminal title spinner) while its detection screen has settled on an idle prompt with no active working, dialog, or background-task cues, turn delivery and nightly memory dreams proceed cleanly instead of stalling or triggering false watchdog nudges, while genuinely busy turns smoothly defer nightly dreams without interruption.
+  - Hardened nightly dream launch and retry handling (`launchAndPromptDream`, `nightlyDreamWindowEndLocked`): automatically relaunches a clean dream session on transient startup failures, backs off nightly retries (`5m → 15m`) within the 3-hour nightly window, defers the main-chat start event until the dream session actually launches, and surfaces human-friendly failure messages without raw internal error codes.
+- **Always-Visible "Copy & open ↗", Persistent Clicked State, Explicit `--no-copy-open`, Native App Handoff & Hidden `source_context` (`internal/collie/{cli.go,integration.go,store.go,super.go,superapi.go,source_badge_test.go}`, `web/{app.js,app.css,cache.js,i18n.js}`, `docs/demo/`)**:
+  - Kept the restrained monochrome `Copy & open ↗` (`复制并跳转 ↗`) action always visible on eligible Collie replies across desktop and touch (`@media (hover: none)`) while sibling buttons stay reveal-on-hover/focus; persisted clicked entries in `localStorage` (`collie.copyOpenUsed`, bounded to 200 IDs) as `✓ Copied ↗` (`✓ 已复制 ↗`) synchronized across main chat and thread drawer while remaining re-clickable; automatically hid the button on progress replies containing worker chips; and added an explicit `collie reply --no-copy-open` (`Entry.NoCopyOpen`) opt-out for intermediate receipts.
+  - Formatted copy-and-open text via `markdownToChatPlainText` for clean pasting into external chat apps (stripping emphasis/headings/rules/callouts while preserving code fences, `snake_case`/math, formatted lists, and `label (url)` links, plus a deduplicated `\n\n— Collie` signature) without altering regular Copy raw Markdown or visible chat bubbles.
+  - Extended `source_url` validation across backend, frontend, and cache compaction to allow safe RFC 3986 custom native app schemes (`<scheme>://`) alongside `http(s)://` while continuing to block dangerous/browser-internal schemes (`javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `about:`, `chrome:`, `edge:`, `view-source:`, etc.), credentials, control/whitespace characters, and oversized URLs; dispatched native app links and iOS/iPadOS Safari/PWA Universal Link handoffs (`source_handoff: true`) via same-window gesture navigation (`target="_self"`, `rel="noreferrer"`) with zero blank tabs or stuck `SFSafariViewController`.
+  - Added optional hidden `source_context` (4,000-rune UTF-8-safe cap) on `POST /api/super/say`, `collie say --source-context`, and `HumanEvent` so external background context is prepended as a `[context]` block in Router triggers and `collie show` while keeping `Entry.Text` and UI bubbles clean, and surfaced `source_label` (`· via <source_label>`) in router trigger headers and `collie show`.
+- **Installer `COLLIE_NO_HERDR` Opt-Out & Leak-Free Install Tests (`docs/install.sh`, `internal/collie/{install_script_test.go,ipv6_test.go}`)**:
+  - Updated `check_herdr()` in `docs/install.sh` to return immediately whenever `COLLIE_NO_HERDR` is set and non-zero (POSIX `/bin/sh` compatible), preventing opted-out installs on hosts with an existing `herdr` binary from probing `herdr` status, spawning orphan `herdr server` daemons, or inspecting agent integrations.
+  - Isolated `HERDR_SOCKET_PATH` in `t.TempDir()` across all `install.sh` unit tests with `t.Cleanup` leak checks verifying zero lingering `herdr` sockets, state files, or background processes.
+
+### Client / API Changes
+
+- **Copy & Open Opt-Out & Persistent Clicked State (additive, backward compatible)**:
+  - `POST /api/super/reply` accepts optional JSON boolean `no_copy_open` (`bool`, `omitempty`).
+  - `Entry` JSON emitted by `GET /api/super`, `GET /api/super/events` (SSE), `GET /api/super/earlier`, `GET /api/super/thread`, and `GET /api/super/search` adds optional `no_copy_open` (`bool`, `omitempty`), persisted inside the entry JSON payload with no SQLite schema migration required.
+  - CLI adds `collie reply --no-copy-open`; Go `Super.ReplyWithSource` adds an optional trailing variadic `noCopyOpen ...bool` parameter.
+  - Web UI persists clicked copy-and-open entry IDs client-side in `localStorage` under `collie.copyOpenUsed` (capped at the 200 most recent IDs).
+- **Native App `source_url` Schemes & Hidden `source_context` (additive, backward compatible)**:
+  - `source_url` on `POST /api/super/say`, `POST /api/super/reply`, `collie say --source-url`, and `collie reply --source-url` now accepts safe RFC 3986 custom native app schemes (`<scheme>://...`) in addition to `http://` and `https://` while blocking dangerous/browser-internal schemes, embedded credentials, control/whitespace characters, and URLs exceeding 2048 bytes.
+  - `POST /api/super/say` accepts optional JSON field `source_context` (`string`, normalized and capped at 4,000 runes); never emitted on `Entry` or UI snapshots, and carried as `omitempty` `source_context` (alongside `omitempty` `source_label`) on internal `Trigger` JSON for Router delivery and `collie show`.
+  - CLI adds `collie say --source-context`; Go `HumanEvent` adds optional `SourceContext` (`string`) field.
+- **Installer Opt-Out Behavior**:
+  - `docs/install.sh` skips all `check_herdr()` probes, daemon launches, and integration checks when `COLLIE_NO_HERDR` is set and non-zero (`0` or unset preserves default behavior).
+- **Breaking changes**: None (all new fields, URL scheme support, and CLI flags are additive and backward compatible).
+
+---
+
 ## v0.3.27 (2026-12-01)
 
 ### Highlights

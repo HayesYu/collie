@@ -427,6 +427,7 @@ func TestInstallScriptIPv6(t *testing.T) {
 		herdrMockDir := filepath.Join(tmp, "herdr-mock")
 		stubBin := filepath.Join(tmp, "collie-stub")
 		pairLog := filepath.Join(tmp, "pair.log")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 		for _, d := range []string{homeDir, herdrMockDir} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				t.Fatal(err)
@@ -448,6 +449,7 @@ func TestInstallScriptIPv6(t *testing.T) {
 		cmd.Env = []string{
 			"PATH=" + pathVal,
 			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
 			"COLLIE_BIN_DIR=" + binDir,
 			"COLLIE_BINARY=" + stubBin,
 			"COLLIE_DRY_SERVICE=1",
@@ -623,6 +625,7 @@ func TestInstallScriptHubAutoLoginBrowser(t *testing.T) {
 		mockDir := filepath.Join(tmp, "mock")
 		stubBin := filepath.Join(tmp, "collie-stub")
 		openLog := filepath.Join(tmp, "open.log")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 		for _, d := range []string{homeDir, mockDir} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				t.Fatal(err)
@@ -660,6 +663,7 @@ func TestInstallScriptHubAutoLoginBrowser(t *testing.T) {
 		cmd.Env = []string{
 			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
 			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
 			"COLLIE_BIN_DIR=" + binDir,
 			"COLLIE_BINARY=" + stubBin,
 			"COLLIE_NO_HERDR=1",

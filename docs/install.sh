@@ -15,7 +15,7 @@
 #     sh docs/install.sh [hub | node …]
 #
 # 环境变量：COLLIE_BIN_DIR（默认 ~/.local/bin）、COLLIE_BINARY（直接安装这个现成的文件）、
-# COLLIE_VERSION（下载时的版本，默认 latest）、COLLIE_NO_HERDR（设为 1 跳过自动装 herdr 和集成）、
+# COLLIE_VERSION（下载时的版本，默认 latest）、COLLIE_NO_HERDR（设为 1 跳过 herdr 检查、自动安装、拉起服务端与集成）、
 # COLLIE_NO_INTEGRATION（设为 1 跳过自动装 herdr 的 agent 集成）、
 # COLLIE_INSTALL_CODEX_HOOK（默认不装 Codex hook；设为 1 才装，注意会改 ~/.codex/hooks.json 并触发 Codex 信任确认弹窗）、
 # COLLIE_NO_OPEN（设为 1 不在 macOS 桌面自动打开浏览器）。
@@ -351,19 +351,22 @@ warn() { printf '\033[33m!\033[0m %s\n' "$*"; }
 # check_herdr: Collie drives agents through herdr. Install herdr, start its
 # server, and install missing agent integrations unless opted out.
 check_herdr() {
+  if [ -n "${COLLIE_NO_HERDR:-}" ] && [ "${COLLIE_NO_HERDR:-}" != "0" ]; then
+    return 0
+  fi
   hb=$(command -v herdr 2>/dev/null || true)
-  [ -z "$hb" ] && [ -x "$HOME/.local/bin/herdr" ] && hb=$HOME/.local/bin/herdr
+  [ -z "${hb}" ] && [ -x "${HOME}/.local/bin/herdr" ] && hb="${HOME}/.local/bin/herdr"
   # Collie talks to herdr (the CLI at herdr.dev/install.sh), not to the Herdr
   # app or herdr-core that releases.herdr.dev/app/install.sh puts in.
-  if [ -z "$hb" ] && [ -z "${COLLIE_NO_HERDR:-}" ]; then
+  if [ -z "${hb}" ]; then
     step "安装 herdr（Collie 通过它看到和管理 agent；不想装就设 COLLIE_NO_HERDR=1）"
-    if curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR="$HOME/.local/bin" sh >/dev/null; then
-      hb=$HOME/.local/bin/herdr
+    if curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR="${HOME}/.local/bin" sh >/dev/null; then
+      hb="${HOME}/.local/bin/herdr"
     else
       warn "herdr 没装上，可以稍后自己装：curl -fsSL https://herdr.dev/install.sh | sh"
     fi
   fi
-  if [ -z "$hb" ]; then
+  if [ -z "${hb}" ]; then
     warn "没找到 herdr：没有它，这台电脑上的 agent 不会出现在 Collie 里${1:+（${1}）}。"
     say "    安装：curl -fsSL https://herdr.dev/install.sh | sh"
     return 0
@@ -409,8 +412,8 @@ check_herdr() {
       *) ;; # current, unknown to this herdr version, or already configured
     esac
   done
-  if [ -n "$missing" ]; then
-    if [ -z "${COLLIE_NO_HERDR:-}" ] && [ -z "${COLLIE_NO_INTEGRATION:-}" ]; then
+  if [ -n "${missing}" ]; then
+    if [ -z "${COLLIE_NO_INTEGRATION:-}" ]; then
       list=${missing# }
       step "安装 herdr 的 agent 集成：${list}（不想自动改 agent 配置可设 COLLIE_NO_INTEGRATION=1）"
       case " ${missing} " in

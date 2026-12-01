@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,18 +18,20 @@ import (
 // restarted at any time without losing what the system knows (state).
 
 type Trigger struct {
-	ID      string    `json:"id"`
-	Source  string    `json:"source"` // chat | timer | worker | webhook:<name> | system
-	Thread  string    `json:"thread"`
-	From    string    `json:"from,omitempty"`
-	Text    string    `json:"text"`
-	At      time.Time `json:"at"`
-	Action  string    `json:"action"` // respond | candidate | ignore (fast-path decision)
-	Status  string    `json:"status"` // queued | delivered | ignored
-	Targets []string  `json:"targets,omitempty"`
-	Key     string    `json:"key,omitempty"`   // idempotency key
-	Ref     string    `json:"ref,omitempty"`   // related object id (worker, timer…)
-	Entry   string    `json:"entry,omitempty"` // main-chat timeline entry created for this trigger, if any
+	ID            string    `json:"id"`
+	Source        string    `json:"source"` // chat | timer | worker | webhook:<name> | system
+	Thread        string    `json:"thread"`
+	From          string    `json:"from,omitempty"`
+	SourceLabel   string    `json:"source_label,omitempty"`   // optional external origin label (e.g. "Bridge · #ops")
+	SourceContext string    `json:"source_context,omitempty"` // optional hidden external context delivered to Router before the message
+	Text          string    `json:"text"`
+	At            time.Time `json:"at"`
+	Action        string    `json:"action"` // respond | candidate | ignore (fast-path decision)
+	Status        string    `json:"status"` // queued | delivered | ignored
+	Targets       []string  `json:"targets,omitempty"`
+	Key           string    `json:"key,omitempty"`   // idempotency key
+	Ref           string    `json:"ref,omitempty"`   // related object id (worker, timer…)
+	Entry         string    `json:"entry,omitempty"` // main-chat timeline entry created for this trigger, if any
 }
 
 type Thread struct {
@@ -148,11 +151,14 @@ type Entry struct {
 	// Optional external origin badge shown on messages pushed by external
 	// sidecars, plugins, bridges, or webhooks (e.g. "Bridge · #ops").
 	SourceLabel string `json:"source_label,omitempty"`
-	// Optional http(s):// deep link back to the original external message.
+	// Optional http(s):// or native app scheme:// deep link back to the original external message.
 	SourceURL string `json:"source_url,omitempty"`
 	// Optional hint that SourceURL hands off to an external app (e.g. Universal Link
 	// or app launcher redirector) so temporary browser stub tabs auto-close on return.
 	SourceHandoff bool `json:"source_handoff,omitempty"`
+	// Explicit flag set via `collie reply --no-copy-open` (e.g. intermediate progress
+	// receipts to external chats) to hide the Copy & open button on this reply.
+	NoCopyOpen bool `json:"no_copy_open,omitempty"`
 	// suppressFeishuMention silences <at> push on Feishu cards for low-urgency
 	// replies (e.g. peer FYI change notices) while preserving interactive buttons.
 	suppressFeishuMention bool
@@ -177,9 +183,47 @@ func cleanSourceMeta(m SourceMeta) SourceMeta {
 }
 
 const (
-	maxEntryClaps       = 50
-	sourceLabelMaxRunes = 80
-	sourceURLMaxBytes   = 2048
+	maxEntryClaps         = 50
+	sourceLabelMaxRunes   = 80
+	sourceURLMaxBytes     = 2048
+	sourceContextMaxRunes = 4000
+)
+
+var (
+	// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+	// followed immediately by "://".
+	sourceURLSchemeRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
+
+	// Explicitly forbidden schemes even when written with "://" (e.g. javascript://%0aalert(1)).
+	blockedSourceURLSchemes = map[string]bool{
+		"javascript":           true,
+		"data":                 true,
+		"vbscript":             true,
+		"file":                 true,
+		"blob":                 true,
+		"about":                true,
+		"chrome":               true,
+		"chrome-extension":     true,
+		"chrome-search":        true,
+		"chrome-untrusted":     true,
+		"edge":                 true,
+		"view-source":          true,
+		"moz-extension":        true,
+		"safari-extension":     true,
+		"safari-web-extension": true,
+		"devtools":             true,
+		"filesystem":           true,
+		"ftp":                  true,
+		"ftps":                 true,
+		"ws":                   true,
+		"wss":                  true,
+		"jar":                  true,
+		"wyciwyg":              true,
+		"ms-msdt":              true,
+		"search-ms":            true,
+		"jscript":              true,
+		"livescript":           true,
+	}
 )
 
 // cleanSourceLabel normalizes an optional external origin badge label:
@@ -215,9 +259,13 @@ func cleanSourceLabel(s string) string {
 	return s
 }
 
-// cleanSourceURL validates an optional external origin link with a strict
-// http/https scheme allowlist, blocking javascript:, data:, relative, control-char,
-// credential-bearing, or hostless URLs.
+// cleanSourceURL validates an optional external origin link. It allows
+// http:// and https:// web URLs as well as safe native custom app URL schemes
+// (RFC 3986 scheme + "://"), while strictly rejecting dangerous or
+// browser-internal schemes (javascript:, data:, vbscript:, file:, blob:,
+// about:, chrome:, edge:, view-source:, etc.), whitespace/control characters,
+// embedded credentials, backslashes in authority, empty targets, and oversized
+// values.
 func cleanSourceURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || len(raw) > sourceURLMaxBytes {
@@ -228,16 +276,47 @@ func cleanSourceURL(raw string) string {
 			return ""
 		}
 	}
+	if !sourceURLSchemeRe.MatchString(raw) {
+		return ""
+	}
+	sepIdx := strings.Index(raw, "://")
+	if sepIdx <= 0 {
+		return ""
+	}
+	scheme := strings.ToLower(raw[:sepIdx])
+	if blockedSourceURLSchemes[scheme] {
+		return ""
+	}
+	after := raw[sepIdx+3:]
+	if after == "" {
+		return ""
+	}
+	authEnd := strings.IndexAny(after, "/?#")
+	authority := after
+	if authEnd >= 0 {
+		authority = after[:authEnd]
+	}
+	if strings.ContainsAny(authority, "\\@") {
+		return ""
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if strings.ToLower(u.Scheme) != scheme || u.User != nil || strings.ContainsRune(u.Host, '\\') {
 		return ""
 	}
-	if u.Host == "" || u.Hostname() == "" || u.User != nil || strings.ContainsRune(u.Host, '\\') {
-		return ""
+	if scheme == "http" || scheme == "https" {
+		if u.Host == "" || u.Hostname() == "" {
+			return ""
+		}
+	} else {
+		if u.Host != "" && u.Hostname() == "" {
+			return ""
+		}
+		if u.Hostname() == "" && strings.TrimLeft(u.Path, "/") == "" {
+			return ""
+		}
 	}
 	u.Scheme = scheme
 	out := u.String()
@@ -245,6 +324,44 @@ func cleanSourceURL(raw string) string {
 		return ""
 	}
 	return out
+}
+
+// cleanSourceContext normalizes optional hidden external conversation context
+// delivered to the Router before the user's message (never shown in the UI
+// chat bubble). It normalizes line endings, strips unsafe control characters
+// while keeping newlines and tabs, trims outer whitespace, and truncates safely
+// on a rune boundary at sourceContextMaxRunes.
+func cleanSourceContext(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= sourceContextMaxRunes || utf8.RuneCountInString(s) <= sourceContextMaxRunes {
+		return s
+	}
+	limit := sourceContextMaxRunes - 1
+	n := 0
+	for i := range s {
+		if n == limit {
+			return strings.TrimRightFunc(s[:i], unicode.IsSpace) + "…"
+		}
+		n++
+	}
+	return s
 }
 
 // SearchHit is one matched user/collie message in a conversation search.
@@ -275,7 +392,7 @@ type Quote struct {
 	Who           string `json:"who"`              // 你 | Collie | the worker's name | 定时
 	Text          string `json:"text"`
 	SourceLabel   string `json:"source_label,omitempty"`   // copied from the quoted entry when it carries external origin metadata
-	SourceURL     string `json:"source_url,omitempty"`     // copied http(s):// origin link so replies keep jumpability even after parent trims
+	SourceURL     string `json:"source_url,omitempty"`     // copied http(s):// or native app scheme:// origin link so replies keep jumpability even after parent trims
 	SourceHandoff bool   `json:"source_handoff,omitempty"` // copied app-handoff hint from the quoted entry
 }
 

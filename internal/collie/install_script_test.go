@@ -40,6 +40,158 @@ func TestInstallScriptPortHelper(t *testing.T) {
 	}
 }
 
+type leakedHerdrProc struct {
+	pid int
+	cmd string
+}
+
+// guardInstallTestHerdrLeak returns an isolated HERDR_SOCKET_PATH inside tmpDir
+// and registers a t.Cleanup guard (running before t.TempDir removes tmpDir)
+// verifying that install.sh did not create herdr sockets/state or leave any
+// live herdr process scoped to tmpDir. Any leaked process matched to tmpDir is
+// terminated before failing the test so regressions cannot leave host orphans.
+func guardInstallTestHerdrLeak(t *testing.T, tmpDir, homeDir string) string {
+	t.Helper()
+	herdrSock := filepath.Join(tmpDir, "herdr.sock")
+	t.Cleanup(func() {
+		if _, err := os.Stat(herdrSock); err == nil {
+			t.Errorf("install.sh leaked isolated herdr socket at %s", herdrSock)
+		}
+		if homeDir != "" {
+			for _, rel := range []string{
+				filepath.Join(".config", "herdr"),
+				filepath.Join(".local", "state", "herdr"),
+			} {
+				p := filepath.Join(homeDir, rel)
+				if _, err := os.Stat(p); err == nil {
+					t.Errorf("install.sh unexpectedly created herdr state path %s", p)
+				}
+			}
+		}
+		leaked := findLeakedInstallTestHerdrProcs(tmpDir)
+		if len(leaked) == 0 {
+			return
+		}
+		for _, p := range leaked {
+			_ = syscall.Kill(p.pid, syscall.SIGTERM)
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			alive := false
+			for _, p := range leaked {
+				if err := syscall.Kill(p.pid, 0); err == nil {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		for _, p := range leaked {
+			if err := syscall.Kill(p.pid, 0); err == nil {
+				_ = syscall.Kill(p.pid, syscall.SIGKILL)
+			}
+		}
+		var desc []string
+		for _, p := range leaked {
+			desc = append(desc, fmt.Sprintf("pid=%d cmd=%q", p.pid, p.cmd))
+		}
+		t.Errorf("install.sh leaked %d herdr process(es) scoped to %s: %s", len(leaked), tmpDir, strings.Join(desc, ", "))
+	})
+	return herdrSock
+}
+
+func findLeakedInstallTestHerdrProcs(tmpDir string) []leakedHerdrProc {
+	if tmpDir == "" {
+		return nil
+	}
+	needles := []string{tmpDir}
+	if realDir, err := filepath.EvalSymlinks(tmpDir); err == nil && realDir != "" && realDir != tmpDir {
+		needles = append(needles, realDir)
+	}
+	containsNeedle := func(s string) bool {
+		for _, n := range needles {
+			if strings.Contains(s, n) {
+				return true
+			}
+		}
+		return false
+	}
+	selfPID := os.Getpid()
+	switch runtime.GOOS {
+	case "linux":
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return nil
+		}
+		var leaked []leakedHerdrProc
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			pid, err := strconv.Atoi(e.Name())
+			if err != nil || pid <= 0 || pid == selfPID {
+				continue
+			}
+			rawCmd, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+			if err != nil || len(rawCmd) == 0 {
+				continue
+			}
+			args := strings.Split(strings.TrimRight(string(rawCmd), "\x00"), "\x00")
+			if len(args) == 0 || filepath.Base(args[0]) != "herdr" {
+				continue
+			}
+			cmdStr := strings.Join(args, " ")
+			matched := containsNeedle(cmdStr)
+			if !matched {
+				if rawEnv, err := os.ReadFile(filepath.Join("/proc", e.Name(), "environ")); err == nil {
+					matched = containsNeedle(string(rawEnv))
+				}
+			}
+			if !matched {
+				if cwd, err := os.Readlink(filepath.Join("/proc", e.Name(), "cwd")); err == nil {
+					matched = containsNeedle(cwd)
+				}
+			}
+			if matched {
+				leaked = append(leaked, leakedHerdrProc{pid: pid, cmd: cmdStr})
+			}
+		}
+		return leaked
+	case "darwin":
+		out, err := exec.Command("ps", "eww", "-axo", "pid=,command=").Output()
+		if err != nil {
+			return nil
+		}
+		var leaked []leakedHerdrProc
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			pid, err := strconv.Atoi(fields[0])
+			if err != nil || pid <= 0 || pid == selfPID {
+				continue
+			}
+			if filepath.Base(fields[1]) != "herdr" {
+				continue
+			}
+			if containsNeedle(line) {
+				leaked = append(leaked, leakedHerdrProc{pid: pid, cmd: strings.Join(fields[1:min(len(fields), 4)], " ")})
+			}
+		}
+		return leaked
+	default:
+		return nil
+	}
+}
+
 func TestInstallScriptContainerFallback(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" {
@@ -146,6 +298,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 		binDir := filepath.Join(tmp, "bin")
 		mockDir := filepath.Join(tmp, "mock")
 		stubBin := filepath.Join(tmp, "collie-stub")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 		for _, d := range []string{homeDir, mockDir} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				t.Fatal(err)
@@ -167,6 +320,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 		cmd.Env = []string{
 			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
 			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
 			"COLLIE_BIN_DIR=" + binDir,
 			"COLLIE_BINARY=" + stubBin,
 			"COLLIE_NO_HERDR=1",
@@ -197,6 +351,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 		binDir := filepath.Join(tmp, "bin")
 		mockDir := filepath.Join(tmp, "mock")
 		stubBin := filepath.Join(tmp, "collie-stub")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 		for _, d := range []string{homeDir, mockDir} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				t.Fatal(err)
@@ -217,6 +372,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 			cmd.Env = []string{
 				"PATH=" + mockDir + ":" + os.Getenv("PATH"),
 				"HOME=" + homeDir,
+				"HERDR_SOCKET_PATH=" + herdrSock,
 				"COLLIE_BIN_DIR=" + binDir,
 				"COLLIE_BINARY=" + stubBin,
 				"COLLIE_NO_HERDR=1",
@@ -292,6 +448,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 		binDir := filepath.Join(tmp, "bin")
 		cleanPathDir := filepath.Join(tmp, "cleanbin")
 		stubBin := filepath.Join(tmp, "collie-stub")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 		for _, d := range []string{homeDir, cleanPathDir} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				t.Fatal(err)
@@ -324,6 +481,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 		cmd.Env = []string{
 			"PATH=" + cleanPathDir,
 			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
 			"COLLIE_BIN_DIR=" + binDir,
 			"COLLIE_BINARY=" + stubBin,
 			"COLLIE_NO_HERDR=1",
@@ -361,6 +519,7 @@ func TestInstallScriptDarwinLaunchdProcessTypeAndBootoutRetry(t *testing.T) {
 	mockDir := filepath.Join(tmp, "mock")
 	stubBin := filepath.Join(tmp, "collie-stub")
 	stateDir := filepath.Join(tmp, "state")
+	herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 	for _, d := range []string{homeDir, mockDir, stateDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
@@ -426,6 +585,7 @@ esac
 	dryCmd.Env = []string{
 		"PATH=" + mockDir + ":" + os.Getenv("PATH"),
 		"HOME=" + homeDir,
+		"HERDR_SOCKET_PATH=" + herdrSock,
 		"COLLIE_BIN_DIR=" + binDir,
 		"COLLIE_BINARY=" + stubBin,
 		"COLLIE_DRY_SERVICE=1",
@@ -450,6 +610,7 @@ esac
 	runCmd.Env = []string{
 		"PATH=" + mockDir + ":" + os.Getenv("PATH"),
 		"HOME=" + homeDir,
+		"HERDR_SOCKET_PATH=" + herdrSock,
 		"COLLIE_BIN_DIR=" + binDir,
 		"COLLIE_BINARY=" + stubBin,
 		"COLLIE_NO_HERDR=1",
@@ -523,6 +684,7 @@ func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
 		homeDir := filepath.Join(tmp, "home")
 		binDir := filepath.Join(tmp, "bin")
 		stubBin := filepath.Join(tmp, "collie-stub")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 		if err := os.MkdirAll(homeDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -536,6 +698,7 @@ func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
 			cmd.Env = []string{
 				"PATH=" + os.Getenv("PATH"),
 				"HOME=" + homeDir,
+				"HERDR_SOCKET_PATH=" + herdrSock,
 				"COLLIE_BIN_DIR=" + binDir,
 				"COLLIE_BINARY=" + stubBin,
 				"COLLIE_DRY_SERVICE=1",
@@ -593,6 +756,7 @@ func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
 		binDir := filepath.Join(tmp, "bin")
 		mockDir := filepath.Join(tmp, "mock")
 		stubBin := filepath.Join(tmp, "collie-stub")
+		herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
 		for _, d := range []string{homeDir, mockDir} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
 				t.Fatal(err)
@@ -610,6 +774,7 @@ func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
 		cmd.Env = []string{
 			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
 			"HOME=" + homeDir,
+			"HERDR_SOCKET_PATH=" + herdrSock,
 			"COLLIE_BIN_DIR=" + binDir,
 			"COLLIE_BINARY=" + stubBin,
 			"COLLIE_DRY_SERVICE=1",
@@ -637,4 +802,142 @@ func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestInstallScriptNoHerdrOptOut verifies that setting COLLIE_NO_HERDR=1 makes
+// docs/install.sh's check_herdr() return immediately without probing PATH or
+// ~/.local/bin/herdr, without launching `herdr server`, and without running
+// integration checks — while leaving normal non-opt-out behavior intact.
+func TestInstallScriptNoHerdrOptOut(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("POSIX shell test")
+	}
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "docs", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-n", scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n docs/install.sh failed: %v\n%s", err, string(out))
+	}
+
+	modes := []struct {
+		name string
+		args []string
+	}{
+		{name: "binary_only", args: nil},
+		{name: "hub", args: []string{"hub"}},
+		{name: "node", args: []string{"node", "--hub", "http://127.0.0.1:7788", "--code", "TESTCODE"}},
+	}
+
+	for _, tc := range modes {
+		tc := tc
+		t.Run("opt_out_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmp := t.TempDir()
+			homeDir := filepath.Join(tmp, "home")
+			homeLocalBin := filepath.Join(homeDir, ".local", "bin")
+			binDir := filepath.Join(tmp, "bin")
+			mockDir := filepath.Join(tmp, "mock")
+			stubBin := filepath.Join(tmp, "collie-stub")
+			herdrLog := filepath.Join(tmp, "herdr-calls.log")
+			herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
+			for _, d := range []string{homeLocalBin, mockDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(stubBin, []byte("#!/bin/sh\necho 'collie v0.0-noherdr-test'\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Plant canary herdr scripts in both PATH and ~/.local/bin/herdr:
+			// any invocation under COLLIE_NO_HERDR=1 must fail this test.
+			canaryHerdr := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 99\n", herdrLog)
+			for _, p := range []string{filepath.Join(mockDir, "herdr"), filepath.Join(homeLocalBin, "herdr")} {
+				if err := os.WriteFile(p, []byte(canaryHerdr), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", append([]string{scriptPath}, tc.args...)...)
+			cmd.Env = []string{
+				"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+				"HOME=" + homeDir,
+				"HERDR_SOCKET_PATH=" + herdrSock,
+				"COLLIE_BIN_DIR=" + binDir,
+				"COLLIE_BINARY=" + stubBin,
+				"COLLIE_DRY_SERVICE=1",
+				"COLLIE_NO_HERDR=1",
+				"COLLIE_NO_OPEN=1",
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("install.sh %v failed under COLLIE_NO_HERDR=1: %v\n%s", tc.args, err, string(out))
+			}
+			if b, err := os.ReadFile(herdrLog); err == nil {
+				t.Fatalf("COLLIE_NO_HERDR=1 must not invoke herdr, but recorded calls:\n%s", string(b))
+			}
+		})
+	}
+
+	for _, envVal := range []string{"", "0"} {
+		envVal := envVal
+		name := "enabled_when_unset"
+		if envVal == "0" {
+			name = "enabled_when_zero"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tmp := t.TempDir()
+			homeDir := filepath.Join(tmp, "home")
+			binDir := filepath.Join(tmp, "bin")
+			mockDir := filepath.Join(tmp, "mock")
+			stubBin := filepath.Join(tmp, "collie-stub")
+			herdrLog := filepath.Join(tmp, "herdr-calls.log")
+			herdrSock := guardInstallTestHerdrLeak(t, tmp, homeDir)
+			for _, d := range []string{homeDir, mockDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(stubBin, []byte("#!/bin/sh\necho 'collie v0.0-herdr-on-test'\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stubHerdr := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nif [ \"${1:-}\" = \"status\" ]; then echo 'status: running'; fi\nexit 0\n", herdrLog)
+			if err := os.WriteFile(filepath.Join(mockDir, "herdr"), []byte(stubHerdr), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", scriptPath, "hub")
+			env := []string{
+				"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+				"HOME=" + homeDir,
+				"HERDR_SOCKET_PATH=" + herdrSock,
+				"COLLIE_BIN_DIR=" + binDir,
+				"COLLIE_BINARY=" + stubBin,
+				"COLLIE_DRY_SERVICE=1",
+				"COLLIE_NO_INTEGRATION=1",
+				"COLLIE_NO_OPEN=1",
+			}
+			if envVal != "" {
+				env = append(env, "COLLIE_NO_HERDR="+envVal)
+			}
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("install.sh hub failed with COLLIE_NO_HERDR=%q: %v\n%s", envVal, err, string(out))
+			}
+			calls, err := os.ReadFile(herdrLog)
+			if err != nil {
+				t.Fatalf("expected check_herdr to invoke herdr when COLLIE_NO_HERDR=%q: %v", envVal, err)
+			}
+			if !strings.Contains(string(calls), "status") {
+				t.Fatalf("expected herdr status probe when COLLIE_NO_HERDR=%q, got calls:\n%s", envVal, string(calls))
+			}
+		})
+	}
 }

@@ -156,7 +156,7 @@ let mockPeersState = {
   hub_id: "hub_self_01",
   hub_name: "小屿的边牧",
   enabled: true,
-  addrs: ["http://192.168.1.42:7788", "http://100.64.0.18:7788"],
+  addrs: ["http://192.168.1.42:7788", "http://100.64.0.18:7788", "http://[2001:db8::42]:7788"],
   peers: [],
   blocklist: [],
 };
@@ -216,7 +216,7 @@ const ctx = {
     }
     if (u === "/api/super/peers/invite" && method === "POST") {
       inviteSeqMock++;
-      const payload = { h: mockPeersState.hub_id, n: mockPeersState.hub_name, a: ["192.168.1.42:7788"], t: "card_" + inviteSeqMock };
+      const payload = { h: mockPeersState.hub_id, n: mockPeersState.hub_name, a: ["192.168.1.42:7788", "[2001:db8::42]:7788"], t: "card_" + inviteSeqMock };
       const b64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
       return okJson({
         invite_code: "collie-peer://v2/" + b64,
@@ -254,7 +254,7 @@ const T = ctx.__test;
   assert.ok(!getEl("#int-modal-body").innerHTML.includes("名片码"), "peer modal must not expose legacy 名片码 label");
   assert.equal(getEl("#peer-tab-friends-cnt").hidden, true, "0 peers must hide redundant friend count");
   assert.equal(getEl("#peer-tab-pending-badge").hidden, true, "0 pending must hide amber badge");
-  assert.ok(getEl("#peer-adv-addrs").textContent.includes("192.168.1.42:7788"), "advanced details populate normalized addrs");
+  assert.ok(getEl("#peer-adv-addrs").textContent.includes("192.168.1.42:7788") && getEl("#peer-adv-addrs").textContent.includes("[2001:db8::42]:7788"), "advanced details populate dual-stack normalized addrs");
   assert.ok(getEl("#peer-adv-code").textContent.startsWith("collie-peer://v2/"), "advanced details populate invite code");
 
   // 2a-2) Inline nickname edit saves via /api/super/peers/settings & refreshes invite QR

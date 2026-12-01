@@ -128,19 +128,22 @@ func TestGuessCodexTimeWindowAndReuseRetirement(t *testing.T) {
 	cwd := filepath.Join(root, "proj")
 	now := time.Now().UTC()
 
-	// An older active session (born 3m ago, still written now) must not be
-	// matched by a brand-new pane in the same directory.
+	// Older active sessions (even just 4s before pane start and still written now)
+	// must NEVER be matched by a brand-new pane in the same directory.
 	oldActive := writeRollout(t, root, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", cwd, now.Add(-3*time.Minute), now, "")
-	// A rollout within the 10s pre-start clock-skew slack IS eligible.
-	slack := writeRollout(t, root, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", cwd, now.Add(-4*time.Second), now, "")
+	preStart := writeRollout(t, root, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", cwd, now.Add(-4*time.Second), now, "")
 
 	s := &Server{
 		started: map[string]time.Time{
 			"w1:p1": now,
 		},
 	}
-	if got := s.guessCodex(root, "w1:p1", cwd); got != slack {
-		t.Fatalf("got %q, want slack rollout %q (must reject oldActive %q)", got, slack, oldActive)
+	if got := s.guessCodex(root, "w1:p1", cwd); got != "" {
+		t.Fatalf("got %q before fresh rollout exists, want empty (must reject oldActive %q and preStart %q)", got, oldActive, preStart)
+	}
+	fresh := writeRollout(t, root, "b1b1b1b1-bbbb-bbbb-bbbb-bbbbbbbbbbbb", cwd, now.Add(1*time.Second), now.Add(1*time.Second), "")
+	if got := s.guessCodex(root, "w1:p1", cwd); got != fresh {
+		t.Fatalf("got %q, want fresh rollout %q", got, fresh)
 	}
 
 	// When herdr reuses pane w1:p1, markStarted retires the previous claim so
@@ -150,7 +153,7 @@ func TestGuessCodexTimeWindowAndReuseRetirement(t *testing.T) {
 		t.Fatalf("reused pane got stale rollout %q, want empty", got)
 	}
 	s.startMu.Lock()
-	s.started["w9:p1"] = now.Add(-5 * time.Second)
+	s.started["w9:p1"] = now
 	s.startMu.Unlock()
 	if got := s.guessCodex(root, "w9:p1", cwd); got != "" {
 		t.Fatalf("another pane stole retired rollout %q", got)

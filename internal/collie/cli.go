@@ -248,8 +248,20 @@ func parseSay(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	sourceURL := fs.String("source-url", "", "optional http(s):// or native app scheme:// link to the original external message")
 	sourceHandoff := fs.Bool("source-handoff", false, "hint that --source-url hands off to an external app so temporary browser stub tabs auto-close")
 	sourceContext := fs.String("source-context", "", "optional hidden external context prepended for the router without cluttering the chat bubble")
+	sourceChannel := fs.String("source-channel", "", "optional external channel identifier (e.g. \"feishu\")")
+	sourceChatID := fs.String("source-chat-id", "", "optional external chat/group ID for outbound topic anchoring")
+	sourceChatType := fs.String("source-chat-type", "", "optional external chat type (\"p2p\" | \"group\")")
+	sourceMessageID := fs.String("source-message-id", "", "optional external message ID to anchor replies to")
+	sourceRootID := fs.String("source-root-id", "", "optional external thread root message ID")
+	sourceThreadID := fs.String("source-thread-id", "", "optional external thread/topic ID")
+	sourceOpenID := fs.String("source-open-id", "", "optional sender open_id for outbound mention targeting")
 	reordered := reorderKnownFlagsFirst(args,
-		map[string]bool{"source-label": true, "source-url": true, "source-context": true},
+		map[string]bool{
+			"source-label": true, "source-url": true, "source-context": true,
+			"source-channel": true, "source-chat-id": true, "source-chat-type": true,
+			"source-message-id": true, "source-root-id": true, "source-thread-id": true,
+			"source-open-id": true,
+		},
 		map[string]bool{"source-handoff": true, "h": true, "help": true},
 	)
 	if err := fs.Parse(reordered); err != nil {
@@ -278,6 +290,27 @@ func parseSay(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	}
 	if sc := cleanSourceContext(*sourceContext); sc != "" {
 		body["source_context"] = sc
+	}
+	if v := strings.TrimSpace(*sourceChannel); v != "" {
+		body["source_channel"] = v
+	}
+	if v := strings.TrimSpace(*sourceChatID); v != "" {
+		body["source_chat_id"] = v
+	}
+	if v := strings.TrimSpace(*sourceChatType); v != "" {
+		body["source_chat_type"] = v
+	}
+	if v := strings.TrimSpace(*sourceMessageID); v != "" {
+		body["source_message_id"] = v
+	}
+	if v := strings.TrimSpace(*sourceRootID); v != "" {
+		body["source_root_id"] = v
+	}
+	if v := strings.TrimSpace(*sourceThreadID); v != "" {
+		body["source_thread_id"] = v
+	}
+	if v := strings.TrimSpace(*sourceOpenID); v != "" {
+		body["source_open_id"] = v
 	}
 	return body, nil
 }
@@ -309,10 +342,11 @@ func parseSpawn(args []string, in io.Reader, tty bool) (map[string]any, error) {
 	effort := fs.String("effort", "", "thinking effort: low | medium | high | xhigh | max ...")
 	sub := fs.Bool("subscribe", false, "route later events of --thread straight to this worker")
 	resume := fs.String("resume", "", "a stopped worker to carry on from: its computer, directory and conversation")
+	origin := fs.String("origin", "", "optional trigger or entry id (e.g. #t123 or e123) that originated this worker")
 	reordered := reorderKnownFlagsFirst(args,
 		map[string]bool{
 			"kind": true, "cwd": true, "thread": true, "name": true, "label": true,
-			"machine": true, "model": true, "effort": true, "resume": true,
+			"machine": true, "model": true, "effort": true, "resume": true, "origin": true,
 		},
 		map[string]bool{"subscribe": true, "h": true, "help": true},
 	)
@@ -340,6 +374,7 @@ func parseSpawn(args []string, in io.Reader, tty bool) (map[string]any, error) {
 		"model":  *model,
 		"effort": *effort,
 		"resume": *resume,
+		"origin": *origin,
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "subscribe" {
@@ -1090,7 +1125,14 @@ func cliPeer(args []string) error {
 			return nil
 		}
 		for _, p := range r.Peers {
-			line := fmt.Sprintf("%-16s %-18s %-16s %-8s %-28s today=%d", p.ID, p.Name, p.Status, p.Mode, p.PrimaryAddr, p.TodayCount)
+			addrCol := p.PrimaryAddr
+			if addrCol == "" {
+				addrCol = "-"
+			}
+			line := fmt.Sprintf("%-16s %-18s %-16s %-8s %-28s today=%d", p.ID, p.Name, p.Status, p.Mode, addrCol, p.TodayCount)
+			if p.OutboxPending > 0 {
+				line += fmt.Sprintf("  queued=%d", p.OutboxPending)
+			}
 			if p.Note != "" {
 				line += "  note: " + p.Note
 			}
@@ -1405,7 +1447,7 @@ and move to ` + "`tasks/done/`" + ` when finished. Keep up-front files (` + "`in
     CLI login so you re-test, or files an approval ticket so you continue), do not use
     ` + "`--check`" + `: attach a short ` + "`--opt`" + ` button labeled "Done — check/continue"
     (「已办好，继续」); one tap clears the todo and wakes you to take over.
-- ` + "`{{BIN}} spawn [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--thread T] [--name N] [--label L] \"task brief\"`" + ` — start a worker in the background. Defaults: {{WDEFAULTS}}.
+- ` + "`{{BIN}} spawn [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--thread T] [--name N] [--label L] [--origin ID] \"task brief\"`" + ` — start a worker in the background. Defaults: {{WDEFAULTS}}.
   - Always pass a concise ` + "`--label`" + ` in the human's language (keep ` + "`--name`" + ` ASCII; ` + "`send`" + `/` + "`stop`" + `/` + "`show`" + ` take ` + "`--name`" + `). Use ` + "`--machine`" + ` for code on another computer (` + "`~`" + ` home).
   - Write a self-contained brief (goal, context, constraints, "done" criteria, requested output file) and point to or inline relevant ` + "`notes/`" + `; leave implementation details to the worker.
   - **Default model discipline**: Strictly respect the human's default agent/model/effort from settings ({{WKIND}}): omit ` + "`--kind`/`--model`/`--effort`" + ` by default. Only pass them when (1) the human explicitly specifies them in conversation or ` + "`memory/instructions.md`" + ` (or continuing their choice on the same job), or (2) the default agent/model is unavailable or actually failed on that computer. NEVER override or upgrade to another (especially higher-cost) model based on subjective quality preferences in ` + "`notes/agents.md`" + `.

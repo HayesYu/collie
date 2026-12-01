@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,13 +36,20 @@ type Server struct {
 	auths *Auth // hub only: paired devices and computers
 	node  bool  // serving the node API inside a tunnel (no auth, no super)
 
-	port       int      // hub only: listening port, for addresses
-	localAddr  string   // hub only: local host:port for CLI and loopback links
-	publicURLs []string // hub only: addresses given with -url, shown first
+	port       int               // hub only: listening port, for addresses
+	listenIP   net.IP            // hub only: bound socket IP (nil or :: = dual-stack wildcard; 0.0.0.0 = IPv4-only wildcard; specific IP = bound-only)
+	localAddr  string            // hub only: local host:port for CLI and loopback links
+	publicURLs []string          // hub only: addresses given with -url, shown first
+	lanIfaces  func() []lanIface // optional override for tests; nil uses systemLanIfaces
 
-	startMu   sync.Mutex
-	started   map[string]time.Time // pane → when Collie started an agent there
-	firstSeen map[string]time.Time // pane → first observation time for non-Collie panes
+	startMu          sync.Mutex
+	started          map[string]time.Time        // pane → when Collie started an agent there (recorded before launch)
+	firstSeen        map[string]time.Time        // pane → first observation time for non-Collie panes
+	observedNames    map[string]string           // pane → latest agent name observed from herdr
+	panePrompts      map[string]string           // pane → expected initial prompt/task for concurrent disambiguation
+	paneSessions     map[string]paneBoundSession // pane → explicit session binding (--resume/--conversation/--session-id)
+	excludedSessions map[string]bool             // "kind:session_id" retired or synced exclusions
+	liveHerdrSess    map[string]livePaneSession  // local pane → explicit herdr agent_session snapshot
 
 	agyResuming sync.Map // CLI history IDs currently starting in herdr
 
@@ -77,29 +85,70 @@ func (s *Server) markStarted(pane string) {
 	if pane != local {
 		delete(s.firstSeen, pane)
 	}
+	if s.panePrompts != nil {
+		delete(s.panePrompts, local)
+		delete(s.panePrompts, pane)
+	}
+	if s.paneSessions != nil {
+		delete(s.paneSessions, local)
+		delete(s.paneSessions, pane)
+	}
+	if s.observedNames != nil {
+		delete(s.observedNames, local)
+		delete(s.observedNames, pane)
+	}
 	s.startMu.Unlock()
 
 	// Retire any transcript previously claimed by this pane id (herdr reuses
 	// pane ids) while keeping it marked taken so a fast restart won't steal it.
+	var retired [][2]string
 	claimed.Lock()
 	for p, owner := range claimed.m {
 		if owner != "" && (owner == pane || owner == local) {
 			claimed.m[p] = ""
+			if k, sid := pathSessionIDForClaim(p); k != "" && sid != "" {
+				retired = append(retired, [2]string{k, sid})
+			}
 		}
 	}
 	claimed.Unlock()
+	for _, r := range retired {
+		s.excludeSession(r[0], r[1])
+	}
 	forgetAgySession(pane)
+	forgetTitlePane(pane)
 }
 
 func (s *Server) startedAt(pane string) (time.Time, bool) {
-	local, _ := split(pane)
+	local, machine := split(pane)
 	s.startMu.Lock()
-	defer s.startMu.Unlock()
 	if t, ok := s.started[pane]; ok {
+		s.startMu.Unlock()
 		return t, true
 	}
-	t, ok := s.started[local]
-	return t, ok
+	if t, ok := s.started[local]; ok {
+		s.startMu.Unlock()
+		return t, true
+	}
+	s.startMu.Unlock()
+	// Survive hub restarts: fall back to the durable worker CreatedAt recorded
+	// in Super when the in-memory started map was cleared.
+	if machine == "" && s.sup != nil {
+		s.sup.mu.Lock()
+		for _, w := range s.sup.st.Workers {
+			if w == nil || w.Ended || w.Machine != "" || w.PaneID == "" || w.CreatedAt.IsZero() {
+				continue
+			}
+			wLocal, _ := split(w.PaneID)
+			if w.PaneID == pane || wLocal == local {
+				t := w.CreatedAt
+				s.sup.mu.Unlock()
+				return t, true
+			}
+		}
+		s.sup.mu.Unlock()
+	}
+	return time.Time{}, false
 }
 
 // agentCreatedAt returns a stable creation timestamp for an agent pane: the
@@ -242,6 +291,7 @@ func (s *Server) NodeRoutes() http.Handler {
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return h })
 	mux.HandleFunc("POST /api/update/relay", s.relayUpdate)
 	mux.HandleFunc("GET /api/update/fetch", s.serveRelayAsset)
+	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)
 	return mux
 }
 
@@ -832,6 +882,7 @@ func (s *Server) launchAgent(w http.ResponseWriter, r *http.Request) {
 	var mArgs []string
 	var paneID, wsID string
 	var err error
+	initialPrompt := strings.TrimSpace(body.Prompt)
 	if plugin != nil {
 		if plugin.supportsEffort() {
 			effort = strings.TrimSpace(body.Effort)
@@ -843,10 +894,10 @@ func (s *Server) launchAgent(w http.ResponseWriter, r *http.Request) {
 		if plugin.Protocol == "tui" {
 			if err = s.agentMissing("", kind); err == nil {
 				ov := applyTUIPluginEnv(plugin.toLaunchOverride(), plugin, body.Model, effort, false)
-				paneID, wsID, err = s.startCustomCommandAgent(ctx, "", kind, ov, body.Name, cwd, label, args)
+				paneID, wsID, err = s.startCustomCommandAgentWithPrompt(ctx, "", kind, ov, body.Name, cwd, label, args, initialPrompt)
 			}
 		} else {
-			paneID, wsID, err = s.startAgent(ctx, "", kind, body.Name, cwd, label, args)
+			paneID, wsID, err = s.startAgentWithPrompt(ctx, "", kind, body.Name, cwd, label, args, initialPrompt)
 		}
 	} else {
 		effort = effectiveEffort(body.Kind, body.Model, body.Effort)
@@ -854,7 +905,7 @@ func (s *Server) launchAgent(w http.ResponseWriter, r *http.Request) {
 			mArgs = modelArgs(body.Kind, body.Model, effort)
 		}
 		args := append(mArgs, body.Args...)
-		paneID, wsID, err = s.startAgent(ctx, "", kind, body.Name, cwd, label, args)
+		paneID, wsID, err = s.startAgentWithPrompt(ctx, "", kind, body.Name, cwd, label, args, initialPrompt)
 	}
 	if paneID != "" {
 		s.herdr.RememberRun(paneID, body.Model, effort)
@@ -910,9 +961,55 @@ func (s *Server) openShell(w http.ResponseWriter, r *http.Request, dir, label st
 	writeJSON(w, 200, map[string]any{"pane_id": paneID, "workspace_id": wsID})
 }
 
+// preparePaneLaunch records pre-launch birth time, retires any previous claims
+// for a reused pane ID, binds explicit session IDs (or initial prompt
+// fingerprints), and pushes the same guard context to remote nodes BEFORE the
+// agent process starts.
+func (s *Server) preparePaneLaunch(ctx context.Context, machine, kind, paneID, name, cwd, initialPrompt string, args []string) string {
+	kind = canonicalSessionKind(kind)
+	s.markStarted(paneID)
+	explicitSess := explicitSessionArg(kind, args)
+	promptForMatch := ""
+	if explicitSess != "" {
+		s.rememberPaneSession(paneID, kind, explicitSess)
+		if machine == "" && kind == "agy" {
+			s.rememberAgySession(paneID, explicitSess)
+		}
+		if machine == "" {
+			if p, _ := s.findTranscriptByExplicitID(kind, explicitSess); p != "" {
+				claimTranscript(p, paneID)
+			}
+		}
+	} else if p := strings.TrimSpace(initialPrompt); p != "" {
+		promptForMatch = p
+		s.rememberPanePrompt(paneID, p)
+	}
+	if name != "" {
+		s.setObservedPaneName(paneID, name)
+	}
+	if machine != "" {
+		localPane, _ := split(paneID)
+		s.syncRemotePaneContext(ctx, machine, nodePaneContext{
+			PaneID:          localPane,
+			Name:            name,
+			Kind:            kind,
+			Cwd:             cwd,
+			Prompt:          promptForMatch,
+			ExplicitSession: explicitSess,
+			MarkStarted:     true,
+			ExcludeSessions: s.collectRemoteExcludeSessions(machine),
+		})
+	}
+	return explicitSess
+}
+
 // startAgent creates a workspace in cwd and starts a herdr agent in its pane.
 // An "agent_not_ready" error means the agent is up but sitting on a dialog.
 func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string) (paneID, wsID string, err error) {
+	return s.startAgentWithPrompt(ctx, machine, herdrKind, name, cwd, label, args, "")
+}
+
+func (s *Server) startAgentWithPrompt(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string, initialPrompt string) (paneID, wsID string, err error) {
 	if err := s.agentMissing(machine, herdrKind); err != nil {
 		return "", "", err
 	}
@@ -927,26 +1024,33 @@ func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, 
 			if p.Protocol == "acp" {
 				return s.startBridgeAgent(ctx, "", p.ID, name, cwd, label, args)
 			}
-			return s.startCustomCommandAgent(ctx, "", p.ID, p.toLaunchOverride(), name, cwd, label, args)
+			return s.startCustomCommandAgentWithPrompt(ctx, "", p.ID, p.toLaunchOverride(), name, cwd, label, args, initialPrompt)
 		}
 		if ov, _, ok := s.effectiveEngineOverride(herdrKind); ok {
-			return s.startCustomCommandAgent(ctx, "", herdrKind, ov, name, cwd, label, args)
+			return s.startCustomCommandAgentWithPrompt(ctx, "", herdrKind, ov, name, cwd, label, args, initialPrompt)
 		}
 	} else {
 		if ov, src, ok := s.effectiveEngineOverride(herdrKind); ok && src == "settings" {
-			return s.startCustomCommandAgent(ctx, machine, herdrKind, ov, name, cwd, label, args)
+			return s.startCustomCommandAgentWithPrompt(ctx, machine, herdrKind, ov, name, cwd, label, args, initialPrompt)
 		}
 	}
-	s.trustForStart(ctx, machine, herdrKind, cwd, args)
+	launchArgs := append([]string(nil), args...)
+	if herdrKind == "claude" && !hasClaudeSessionFlag(launchArgs) {
+		// Pin fresh Claude Code sessions to an explicit UUID so concurrent
+		// sessions in the same directory never need heuristic matching.
+		launchArgs = append(launchArgs, "--session-id", newUUIDv4())
+	}
+	s.trustForStart(ctx, machine, herdrKind, cwd, launchArgs)
 	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
 	if err != nil {
 		return "", "", err
 	}
+	explicitSess := s.preparePaneLaunch(ctx, machine, herdrKind, paneID, name, cwd, initialPrompt, launchArgs)
 	// A brand-new shell needs a moment to reach its prompt; retry until herdr
 	// accepts the pane or we run out of patience.
 	params := map[string]any{"name": name, "kind": herdrKind, "pane_id": paneID, "timeout_ms": 60000}
-	if len(args) > 0 {
-		params["args"] = args
+	if len(launchArgs) > 0 {
+		params["args"] = launchArgs
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -960,15 +1064,9 @@ func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, 
 	}
 	var he *HerdrError
 	if err == nil || (errors.As(err, &he) && he.Code == "agent_not_ready") {
-		s.markStarted(paneID)
-		if machine == "" && herdrKind == "codex" && len(args) >= 2 && args[0] == "resume" && args[1] != "" {
-			if p, _ := s.findTranscript("codex", "id", args[1], paneID, cwd); p != "" {
+		if machine == "" && explicitSess != "" {
+			if p, _ := s.findTranscriptByExplicitID(herdrKind, explicitSess); p != "" {
 				claimTranscript(p, paneID)
-			}
-		}
-		if machine == "" && herdrKind == "agy" {
-			if sess := agyConversationArg(args); sess != "" {
-				s.rememberAgySession(paneID, sess)
 			}
 		}
 		s.herdr.Remember(paneID, name)
@@ -1005,6 +1103,10 @@ func (s *Server) bridgeTranscriptDir(kind string) string {
 // shell input, injecting `HERDR_AGENT=<detect_as>` so Herdr identifies the
 // foreground process and applies the expected screen manifest.
 func (s *Server) startCustomCommandAgent(ctx context.Context, machine, herdrKind string, ov EngineLaunchOverride, name, cwd, label string, args []string) (paneID, wsID string, err error) {
+	return s.startCustomCommandAgentWithPrompt(ctx, machine, herdrKind, ov, name, cwd, label, args, "")
+}
+
+func (s *Server) startCustomCommandAgentWithPrompt(ctx context.Context, machine, herdrKind string, ov EngineLaunchOverride, name, cwd, label string, args []string, initialPrompt string) (paneID, wsID string, err error) {
 	detectKind := strings.TrimSpace(ov.DetectAs)
 	if detectKind == "" {
 		detectKind = herdrKind
@@ -1019,6 +1121,7 @@ func (s *Server) startCustomCommandAgent(ctx context.Context, machine, herdrKind
 	if err != nil {
 		return "", "", err
 	}
+	explicitSess := s.preparePaneLaunch(ctx, machine, trustKind, paneID, name, cwd, initialPrompt, args)
 
 	targetHome := s.home
 	if machine != "" {
@@ -1049,15 +1152,9 @@ func (s *Server) startCustomCommandAgent(ctx context.Context, machine, herdrKind
 	expectDetect := !strings.EqualFold(detectKind, "none")
 	finish := func(blocked bool) (string, string, error) {
 		_ = s.herdr.Call(ctx, "agent.rename", map[string]any{"target": paneID, "name": name}, nil)
-		s.markStarted(paneID)
-		if machine == "" && (herdrKind == "codex" || detectKind == "codex") && len(args) >= 2 && args[0] == "resume" && args[1] != "" {
-			if p, _ := s.findTranscript("codex", "id", args[1], paneID, cwd); p != "" {
+		if machine == "" && explicitSess != "" {
+			if p, _ := s.findTranscriptByExplicitID(trustKind, explicitSess); p != "" {
 				claimTranscript(p, paneID)
-			}
-		}
-		if machine == "" && (herdrKind == "agy" || detectKind == "agy") {
-			if sess := agyConversationArg(args); sess != "" {
-				s.rememberAgySession(paneID, sess)
 			}
 		}
 		s.herdr.Remember(paneID, name)
@@ -1121,6 +1218,7 @@ func (s *Server) startBridgeAgent(ctx context.Context, machine, kind, name, cwd,
 	if err != nil {
 		return "", "", err
 	}
+	s.preparePaneLaunch(ctx, machine, kind, paneID, name, cwd, "", args)
 	cmdArgs := []string{s.collieBinFor(machine), "_bridge", kind, "--name", name}
 	if machine == "" {
 		if dir := s.bridgeTranscriptDir(kind); dir != "" {
@@ -1164,7 +1262,6 @@ func (s *Server) startBridgeAgent(ctx context.Context, machine, kind, name, cwd,
 		if callErr := s.herdr.Call(ctx, "agent.get", map[string]any{"target": paneID}, &info); callErr == nil &&
 			info.Agent.Agent != nil && *info.Agent.Agent == kind {
 			_ = s.herdr.Call(ctx, "agent.rename", map[string]any{"target": paneID, "name": name}, nil)
-			s.markStarted(paneID)
 			s.herdr.Remember(paneID, name)
 			if info.Agent.Status == "blocked" {
 				return paneID, wsID, &HerdrError{Code: "agent_not_ready", Message: kind + " agent blocked on startup"}

@@ -1,0 +1,3315 @@
+package collie
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	localPluginMaxManifestBytes = 64 * 1024
+	localPluginMaxLogBytes      = 64 * 1024
+	localPluginDefaultLogLines  = 120
+	localPluginMaxLogLines      = 500
+	localPluginStatusTimeout    = 5 * time.Second
+	localPluginActionTimeout    = 20 * time.Second
+	localPluginLogsTimeout      = 10 * time.Second
+	localPluginInstallTimeout   = 120 * time.Second
+	localPluginProbeCacheTTL    = 10 * time.Second
+	localPluginPreviewTTL       = 5 * time.Minute
+	localPluginProbeConcurrency = 4
+	localPluginMaxCmdArgs       = 64
+	localPluginMaxCmdArgLen     = 1024
+	localPluginMaxPackCount     = 32
+)
+
+var (
+	localPluginIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	localPluginSemverRe = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$`)
+	localPluginFieldKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
+	localPluginRefRe    = regexp.MustCompile(`^[A-Za-z0-9._/@+-]{1,128}$`)
+	localPluginGitAtRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._/@~+-]+$`)
+	localPluginReserved = map[string]bool{
+		"peers": true, "feishu": true, "github": true, "webhook": true, "lark": true,
+		"install": true, "preview": true, "update": true, "action": true, "config": true, "logs": true,
+		"all": true, "default": true, "none": true, "collie": true, "shell": true, "dream": true,
+	}
+	localPluginIcons = map[string]bool{
+		"plug": true, "chat": true, "git": true, "cpu": true, "terminal": true,
+	}
+	localPluginKinds = map[string]bool{
+		"service": true, "provider": true, "bridge": true,
+	}
+	localPluginFieldTypes = map[string]bool{
+		"string": true, "secret": true, "number": true, "boolean": true, "select": true, "string_list": true,
+	}
+
+	// Generic secret redaction patterns applied on top of SecretStore.Redact.
+	redactPEMRe    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	redactBearerRe = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	redactKVSecRe  = regexp.MustCompile(`(?i)(\b(?:access_token|refresh_token|api_key|apikey|api_secret|client_secret|app_secret|webhook_secret|signing_secret|secret_key|private_key|password|passwd|token|secret)\s*[:=]\s*["']?)([^\s"',;&\r\n]{4,})(["']?)`)
+	redactPrefixRe = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr|glpat|xoxb|xoxp|xoxa|sk)-[A-Za-z0-9_-]{8,}\b`)
+)
+
+// Typed errors for clean HTTP status code mapping.
+type localPluginConflictError struct{ msg string }
+
+func (e *localPluginConflictError) Error() string { return e.msg }
+
+type localPluginNotFoundError struct{ msg string }
+
+func (e *localPluginNotFoundError) Error() string { return e.msg }
+
+type localPluginBadRequestError struct{ msg string }
+
+func (e *localPluginBadRequestError) Error() string { return e.msg }
+
+// ---------------------------------------------------------------- Manifest schema
+
+type LocalPluginPlatformOverride struct {
+	StatusCmd  []string             `json:"status_cmd,omitempty"`
+	StartCmd   []string             `json:"start_cmd,omitempty"`
+	StopCmd    []string             `json:"stop_cmd,omitempty"`
+	RestartCmd []string             `json:"restart_cmd,omitempty"`
+	Logs       *LocalPluginLogsSpec `json:"logs,omitempty"`
+}
+
+type LocalPluginLogsSpec struct {
+	Type      string   `json:"type"` // "file" | "cmd"
+	Path      string   `json:"path,omitempty"`
+	Cmd       []string `json:"cmd,omitempty"`
+	TailLines int      `json:"tail_lines,omitempty"`
+}
+
+type LocalPluginSelectOpt struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+type LocalPluginField struct {
+	Key      string                 `json:"key"`
+	Label    string                 `json:"label"`
+	Type     string                 `json:"type"` // string | secret | number | boolean | select | string_list
+	Default  any                    `json:"default,omitempty"`
+	Min      *float64               `json:"min,omitempty"`
+	Max      *float64               `json:"max,omitempty"`
+	Help     string                 `json:"help,omitempty"`
+	Required bool                   `json:"required,omitempty"`
+	Target   string                 `json:"target,omitempty"` // "config" (default) | "agent_env"
+	Env      string                 `json:"env,omitempty"`    // env var name for secret injection
+	Options  []LocalPluginSelectOpt `json:"options,omitempty"`
+}
+
+// LocalPluginManifest is the declarative schema loaded from ~/.collie/plugins/<id>/plugin.json.
+type LocalPluginManifest struct {
+	ID           string                                  `json:"id"`
+	Name         string                                  `json:"name"`
+	Subtitle     string                                  `json:"subtitle,omitempty"`
+	Description  string                                  `json:"description"`
+	Kind         string                                  `json:"kind"` // "service" | "provider" | "bridge"
+	Version      string                                  `json:"version"`
+	Icon         string                                  `json:"icon,omitempty"`
+	Manager      string                                  `json:"manager,omitempty"`
+	StatusCmd    []string                                `json:"status_cmd,omitempty"`
+	StartCmd     []string                                `json:"start_cmd,omitempty"`
+	StopCmd      []string                                `json:"stop_cmd,omitempty"`
+	RestartCmd   []string                                `json:"restart_cmd,omitempty"`
+	Platforms    map[string]*LocalPluginPlatformOverride `json:"platforms,omitempty"`
+	Logs         *LocalPluginLogsSpec                    `json:"logs,omitempty"`
+	ConfigFile   string                                  `json:"config_file,omitempty"`
+	ConfigSchema []LocalPluginField                      `json:"config_schema,omitempty"`
+	ProviderFile string                                  `json:"provider_file,omitempty"`
+	Provider     *CLIProviderSpec                        `json:"provider,omitempty"`
+	AgentFile    string                                  `json:"agent_file,omitempty"`
+	Agent        *AgentPluginSpec                        `json:"agent,omitempty"`
+	InstallCmd   []string                                `json:"install_cmd,omitempty"`
+	UpdateCmd    []string                                `json:"update_cmd,omitempty"`
+	UninstallCmd []string                                `json:"uninstall_cmd,omitempty"`
+}
+
+// LocalPluginMeta is written by Hub to ~/.collie/plugins/<id>/.meta.json.
+type LocalPluginMeta struct {
+	Managed     bool   `json:"managed"`
+	Source      string `json:"source,omitempty"`
+	SourceType  string `json:"source_type,omitempty"`
+	Ref         string `json:"ref,omitempty"`
+	Commit      string `json:"commit,omitempty"`
+	Subpath     string `json:"subpath,omitempty"`
+	InstalledAt string `json:"installed_at,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+	Disabled    bool   `json:"disabled,omitempty"`
+}
+
+type localPluginPackManifest struct {
+	Plugins []string `json:"plugins"`
+}
+
+// ---------------------------------------------------------------- API views & DTOs
+
+type LocalPluginCapabilities struct {
+	Start     bool `json:"start"`
+	Stop      bool `json:"stop"`
+	Restart   bool `json:"restart"`
+	Check     bool `json:"check"`
+	Logs      bool `json:"logs"`
+	Config    bool `json:"config"`
+	Update    bool `json:"update"`
+	Uninstall bool `json:"uninstall"`
+	Toggle    bool `json:"toggle"`
+}
+
+type LocalPluginView struct {
+	ID               string                  `json:"id"`
+	Name             string                  `json:"name"`
+	Subtitle         string                  `json:"subtitle,omitempty"`
+	Description      string                  `json:"description"`
+	Kind             string                  `json:"kind"`
+	Version          string                  `json:"version"`
+	Icon             string                  `json:"icon"`
+	Enabled          bool                    `json:"enabled"`
+	State            string                  `json:"state"` // connected | connecting | disabled | error | unconfigured
+	RawState         string                  `json:"raw_state,omitempty"`
+	Summary          string                  `json:"summary"`
+	Error            string                  `json:"error,omitempty"`
+	PID              int                     `json:"pid,omitempty"`
+	UptimeSec        int64                   `json:"uptime_sec,omitempty"`
+	InstallDir       string                  `json:"install_dir"`
+	Source           string                  `json:"source,omitempty"`
+	Manager          string                  `json:"manager,omitempty"`
+	ConfigPath       string                  `json:"config_path,omitempty"`
+	LogSource        string                  `json:"log_source,omitempty"`
+	ReadOnly         bool                    `json:"readonly,omitempty"`
+	LegacySource     string                  `json:"legacy_source,omitempty"`
+	DuplicateWarning string                  `json:"duplicate_warning,omitempty"`
+	RegisteredForge  bool                    `json:"registered_forge,omitempty"`
+	Capabilities     LocalPluginCapabilities `json:"capabilities"`
+	ConfigSchema     []LocalPluginField      `json:"config_schema,omitempty"`
+	UpdatedAt        string                  `json:"updated_at,omitempty"`
+}
+
+type LocalPluginLoadError struct {
+	ID    string `json:"id,omitempty"`
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+type LocalPluginsSummary struct {
+	Total   int `json:"total"`
+	Running int `json:"running"`
+	Stopped int `json:"stopped"`
+	Error   int `json:"error"`
+}
+
+type LocalPluginsListResponse struct {
+	Plugins []LocalPluginView      `json:"plugins"`
+	Errors  []LocalPluginLoadError `json:"errors"`
+	Summary LocalPluginsSummary    `json:"summary"`
+}
+
+type LocalPluginConfigResponse struct {
+	Schema     []LocalPluginField `json:"schema"`
+	Values     map[string]any     `json:"values"`
+	SecretSet  map[string]bool    `json:"secret_set"`
+	ConfigPath string             `json:"config_path"`
+}
+
+type LocalPluginConfigSaveRequest struct {
+	Values       map[string]any    `json:"values"`
+	Secrets      map[string]string `json:"secrets"`
+	ClearSecrets []string          `json:"clear_secrets"`
+	ApplyRestart bool              `json:"apply_restart"`
+}
+
+type LocalPluginLogsResponse struct {
+	Lines     []string `json:"lines"`
+	Source    string   `json:"source"`
+	Truncated bool     `json:"truncated"`
+	UpdatedAt string   `json:"updated_at"`
+}
+
+type LocalPluginPreviewManifest struct {
+	ID               string              `json:"id"`
+	Name             string              `json:"name"`
+	Subtitle         string              `json:"subtitle,omitempty"`
+	Description      string              `json:"description"`
+	Kind             string              `json:"kind"`
+	Version          string              `json:"version"`
+	Icon             string              `json:"icon"`
+	TargetDir        string              `json:"target_dir"`
+	AlreadyInstalled bool                `json:"already_installed"`
+	ExistingVersion  string              `json:"existing_version,omitempty"`
+	ManifestSHA256   string              `json:"manifest_sha256"`
+	Commands         map[string][]string `json:"commands"`
+	ConfigSchema     []LocalPluginField  `json:"config_schema,omitempty"`
+}
+
+type LocalPluginPreviewResponse struct {
+	PreviewToken string                       `json:"preview_token"`
+	SourceType   string                       `json:"source_type"`
+	ResolvedRef  string                       `json:"resolved_ref,omitempty"`
+	Commit       string                       `json:"commit,omitempty"`
+	Plugins      []LocalPluginPreviewManifest `json:"plugins"`
+}
+
+type LocalPluginInstallRequest struct {
+	PreviewToken string   `json:"preview_token"`
+	SelectedIDs  []string `json:"selected_ids"`
+}
+
+type LocalPluginUpdateRequest struct {
+	DryRun       bool   `json:"dry_run"`
+	PreviewToken string `json:"preview_token"`
+}
+
+type LocalPluginUpdateResponse struct {
+	HasUpdate      bool                        `json:"has_update"`
+	CurrentVersion string                      `json:"current_version"`
+	LatestVersion  string                      `json:"latest_version"`
+	CurrentCommit  string                      `json:"current_commit,omitempty"`
+	LatestCommit   string                      `json:"latest_commit,omitempty"`
+	PreviewToken   string                      `json:"preview_token,omitempty"`
+	Manifest       *LocalPluginPreviewManifest `json:"manifest,omitempty"`
+	Plugin         *LocalPluginView            `json:"plugin,omitempty"`
+	Output         string                      `json:"output,omitempty"`
+}
+
+// ---------------------------------------------------------------- Internal record types
+
+type discoveredLocalPlugin struct {
+	id               string
+	dir              string // ~/.collie/plugins/<id>
+	resolvedDir      string // symlink-resolved dir
+	manifestPath     string
+	manifest         LocalPluginManifest
+	meta             LocalPluginMeta
+	isSymlink        bool
+	readOnly         bool
+	legacySource     string
+	legacyProvider   *CLIProvider
+	legacyAgent      *AgentPluginSpec
+	duplicateWarning string
+	permError        string
+}
+
+type cachedPluginProbe struct {
+	at        time.Time
+	state     string
+	rawState  string
+	enabled   bool
+	summary   string
+	errMsg    string
+	pid       int
+	uptimeSec int64
+	version   string
+}
+
+type stagedPreviewItem struct {
+	id             string
+	srcDir         string
+	subpath        string
+	manifestPath   string
+	manifestSHA256 string
+	manifest       LocalPluginManifest
+}
+
+type pendingPluginPreview struct {
+	token      string
+	source     string
+	sourceType string
+	ref        string
+	commit     string
+	tempDir    string // non-empty if Hub created a temp clone dir to clean up
+	createdAt  time.Time
+	forPlugin  string // non-empty if bound to a specific plugin update
+	items      map[string]*stagedPreviewItem
+}
+
+// ---------------------------------------------------------------- Manager
+
+type LocalPluginManager struct {
+	collieDir    string
+	home         string
+	secrets      *SecretStore
+	integrations *IntegrationManager
+	onChange     func()
+
+	mu          sync.Mutex
+	pluginLocks map[string]*sync.Mutex
+	probeCache  map[string]cachedPluginProbe
+	previews    map[string]*pendingPluginPreview
+	lastSummary LocalPluginsSummary
+	hasSummary  bool
+}
+
+func newLocalPluginManager(collieDir, home string, secrets *SecretStore, integrations *IntegrationManager, onChange func()) *LocalPluginManager {
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return &LocalPluginManager{
+		collieDir:    collieDir,
+		home:         home,
+		secrets:      secrets,
+		integrations: integrations,
+		onChange:     onChange,
+		pluginLocks:  map[string]*sync.Mutex{},
+		probeCache:   map[string]cachedPluginProbe{},
+		previews:     map[string]*pendingPluginPreview{},
+	}
+}
+
+func (m *LocalPluginManager) lockFor(id string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk := m.pluginLocks[id]
+	if lk == nil {
+		lk = &sync.Mutex{}
+		m.pluginLocks[id] = lk
+	}
+	return lk
+}
+
+func (m *LocalPluginManager) pluginsRoot() string {
+	return filepath.Join(m.collieDir, "plugins")
+}
+
+func (m *LocalPluginManager) configBackupsRoot() string {
+	return filepath.Join(m.pluginsRoot(), ".config-backups")
+}
+
+func (m *LocalPluginManager) secretNamespace(id string) string {
+	return "plugin:" + id
+}
+
+func (m *LocalPluginManager) displayPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	clean := filepath.Clean(p)
+	if m.home != "" {
+		h := filepath.Clean(m.home)
+		if clean == h {
+			return "~"
+		}
+		if strings.HasPrefix(clean, h+string(os.PathSeparator)) {
+			return "~" + clean[len(h):]
+		}
+	}
+	return clean
+}
+
+func (m *LocalPluginManager) notifyChanged() {
+	if m.onChange != nil {
+		m.onChange()
+	}
+}
+
+func (m *LocalPluginManager) invalidateCache(id string) {
+	m.mu.Lock()
+	if id == "" {
+		m.probeCache = map[string]cachedPluginProbe{}
+	} else {
+		delete(m.probeCache, id)
+	}
+	m.mu.Unlock()
+}
+
+// Summary returns the cached local plugin counts without blocking on subprocesses.
+// Used by GET /api/super & SSE ticks so the sidebar badge reacts without polling.
+func (m *LocalPluginManager) Summary() LocalPluginsSummary {
+	if m == nil {
+		return LocalPluginsSummary{}
+	}
+	m.mu.Lock()
+	if m.hasSummary {
+		s := m.lastSummary
+		m.mu.Unlock()
+		return s
+	}
+	m.mu.Unlock()
+
+	// Fast filesystem-only count before first full List().
+	items, errs := m.discover()
+	var s LocalPluginsSummary
+	s.Total = len(items)
+	for _, it := range items {
+		if it.permError != "" {
+			s.Error++
+		}
+	}
+	s.Error += len(errs)
+	return s
+}
+
+// ---------------------------------------------------------------- Redaction & validation
+
+// redactPluginText scrubs both registered secrets from SecretStore and generic
+// bearer tokens / key=value secrets / PEM private keys before text leaves Hub.
+func redactPluginText(secrets *SecretStore, text string) string {
+	if text == "" {
+		return ""
+	}
+	out := text
+	if secrets != nil {
+		out = secrets.Redact(out)
+	}
+	out = redactPEMRe.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
+	out = redactBearerRe.ReplaceAllString(out, "${1}[REDACTED]")
+	out = redactKVSecRe.ReplaceAllString(out, "${1}[REDACTED]${3}")
+	out = redactPrefixRe.ReplaceAllString(out, "[REDACTED]")
+	return out
+}
+
+func validateLocalPluginID(id string) error {
+	if id == "" {
+		return &localPluginBadRequestError{"plugin id is required"}
+	}
+	if !localPluginIDRe.MatchString(id) {
+		return &localPluginBadRequestError{fmt.Sprintf("invalid plugin id %q (must match ^[a-z0-9][a-z0-9_-]{0,31}$)", id)}
+	}
+	if localPluginReserved[id] {
+		return &localPluginBadRequestError{fmt.Sprintf("plugin id %q is reserved", id)}
+	}
+	return nil
+}
+
+func defaultIconForKind(kind string) string {
+	switch kind {
+	case "provider":
+		return "git"
+	case "bridge":
+		return "cpu"
+	default:
+		return "plug"
+	}
+}
+
+func validateCmdArgv(field string, argv []string) error {
+	if len(argv) == 0 {
+		return nil
+	}
+	if len(argv) > localPluginMaxCmdArgs {
+		return fmt.Errorf("%s has too many arguments (max %d)", field, localPluginMaxCmdArgs)
+	}
+	if strings.TrimSpace(argv[0]) == "" {
+		return fmt.Errorf("%s[0] executable cannot be empty", field)
+	}
+	for i, arg := range argv {
+		if len(arg) > localPluginMaxCmdArgLen {
+			return fmt.Errorf("%s[%d] exceeds max length %d", field, i, localPluginMaxCmdArgLen)
+		}
+		if strings.ContainsAny(arg, "\x00\r\n") {
+			return fmt.Errorf("%s[%d] contains forbidden control character", field, i)
+		}
+	}
+	// Reject shell metacharacters or unknown variable expansions in argv[0].
+	exe := strings.TrimSpace(argv[0])
+	stripped := exe
+	for _, ph := range []string{"${PLUGIN_DIR}", "${CONFIG_FILE}", "${COLLIE_DIR}", "${UID}"} {
+		stripped = strings.ReplaceAll(stripped, ph, "")
+	}
+	if strings.ContainsAny(stripped, " \t;&|`$<>()*?[]{}!\"'\\") {
+		return fmt.Errorf("%s[0] %q contains forbidden shell characters (use argv array, no shell string)", field, exe)
+	}
+	return nil
+}
+
+func hasPathTraversalSegment(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return true
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' })
+	for _, p := range parts {
+		if p == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func validateLocalPluginManifest(mf *LocalPluginManifest, expectedID string) error {
+	mf.ID = strings.ToLower(strings.TrimSpace(mf.ID))
+	if err := validateLocalPluginID(mf.ID); err != nil {
+		return err
+	}
+	if expectedID != "" && mf.ID != expectedID {
+		return fmt.Errorf("manifest id %q does not match directory name %q", mf.ID, expectedID)
+	}
+	mf.Name = strings.TrimSpace(mf.Name)
+	if mf.Name == "" {
+		return errors.New("name is required")
+	}
+	if utf8.RuneCountInString(mf.Name) > 64 {
+		return errors.New("name is too long (max 64 characters)")
+	}
+	mf.Subtitle = strings.TrimSpace(mf.Subtitle)
+	mf.Description = strings.TrimSpace(mf.Description)
+	if mf.Description == "" {
+		return errors.New("description is required")
+	}
+	if utf8.RuneCountInString(mf.Description) > 400 {
+		return errors.New("description is too long (max 400 characters)")
+	}
+	mf.Kind = strings.ToLower(strings.TrimSpace(mf.Kind))
+	if !localPluginKinds[mf.Kind] {
+		return fmt.Errorf("invalid kind %q (must be service, provider, or bridge)", mf.Kind)
+	}
+	mf.Version = strings.TrimSpace(mf.Version)
+	if mf.Version == "" || !localPluginSemverRe.MatchString(mf.Version) {
+		return fmt.Errorf("invalid version %q (expected SemVer like 1.0.0)", mf.Version)
+	}
+	mf.Icon = strings.ToLower(strings.TrimSpace(mf.Icon))
+	if mf.Icon == "" {
+		mf.Icon = defaultIconForKind(mf.Kind)
+	} else if !localPluginIcons[mf.Icon] {
+		mf.Icon = defaultIconForKind(mf.Kind)
+	}
+
+	for _, pair := range []struct {
+		name string
+		argv []string
+	}{
+		{"status_cmd", mf.StatusCmd},
+		{"start_cmd", mf.StartCmd},
+		{"stop_cmd", mf.StopCmd},
+		{"restart_cmd", mf.RestartCmd},
+		{"install_cmd", mf.InstallCmd},
+		{"update_cmd", mf.UpdateCmd},
+		{"uninstall_cmd", mf.UninstallCmd},
+	} {
+		if err := validateCmdArgv(pair.name, pair.argv); err != nil {
+			return err
+		}
+	}
+	if mf.Logs != nil {
+		if err := validateLogsSpec("logs", mf.Logs); err != nil {
+			return err
+		}
+	}
+	for plat, ov := range mf.Platforms {
+		if ov == nil {
+			continue
+		}
+		if plat != "linux" && plat != "darwin" && plat != "windows" {
+			return fmt.Errorf("unsupported platform override %q", plat)
+		}
+		for _, pair := range []struct {
+			name string
+			argv []string
+		}{
+			{"platforms." + plat + ".status_cmd", ov.StatusCmd},
+			{"platforms." + plat + ".start_cmd", ov.StartCmd},
+			{"platforms." + plat + ".stop_cmd", ov.StopCmd},
+			{"platforms." + plat + ".restart_cmd", ov.RestartCmd},
+		} {
+			if err := validateCmdArgv(pair.name, pair.argv); err != nil {
+				return err
+			}
+		}
+		if ov.Logs != nil {
+			if err := validateLogsSpec("platforms."+plat+".logs", ov.Logs); err != nil {
+				return err
+			}
+		}
+	}
+
+	if hasPathTraversalSegment(mf.ConfigFile) {
+		return fmt.Errorf("config_file %q must not contain path traversal", mf.ConfigFile)
+	}
+	if hasPathTraversalSegment(mf.ProviderFile) {
+		return fmt.Errorf("provider_file %q must not contain path traversal", mf.ProviderFile)
+	}
+	if hasPathTraversalSegment(mf.AgentFile) {
+		return fmt.Errorf("agent_file %q must not contain path traversal", mf.AgentFile)
+	}
+
+	seenKeys := map[string]bool{}
+	for i := range mf.ConfigSchema {
+		f := &mf.ConfigSchema[i]
+		f.Key = strings.TrimSpace(f.Key)
+		if !localPluginFieldKey.MatchString(f.Key) {
+			return fmt.Errorf("config_schema[%d]: invalid key %q", i, f.Key)
+		}
+		if seenKeys[f.Key] {
+			return fmt.Errorf("config_schema: duplicate key %q", f.Key)
+		}
+		seenKeys[f.Key] = true
+		f.Label = strings.TrimSpace(f.Label)
+		if f.Label == "" {
+			f.Label = f.Key
+		}
+		f.Type = strings.ToLower(strings.TrimSpace(f.Type))
+		if !localPluginFieldTypes[f.Type] {
+			return fmt.Errorf("config_schema[%s]: unsupported type %q", f.Key, f.Type)
+		}
+		f.Target = strings.ToLower(strings.TrimSpace(f.Target))
+		if f.Type == "secret" {
+			// Secrets ALWAYS live in secrets.json and never in config.json/agent.json.
+			f.Target = ""
+			f.Env = strings.TrimSpace(f.Env)
+			if f.Env != "" && !pluginEnvKeyRe.MatchString(f.Env) {
+				return fmt.Errorf("config_schema[%s]: invalid env %q", f.Key, f.Env)
+			}
+		} else {
+			if f.Target == "" {
+				f.Target = "config"
+			}
+			if f.Target != "config" && f.Target != "agent_env" {
+				return fmt.Errorf("config_schema[%s]: invalid target %q", f.Key, f.Target)
+			}
+			if f.Target == "agent_env" && !pluginEnvKeyRe.MatchString(f.Key) {
+				return fmt.Errorf("config_schema[%s]: agent_env key must be a valid env identifier", f.Key)
+			}
+		}
+		if f.Type == "select" && len(f.Options) == 0 {
+			return fmt.Errorf("config_schema[%s]: select field requires options", f.Key)
+		}
+		if f.Type == "number" && f.Min != nil && f.Max != nil && *f.Min > *f.Max {
+			return fmt.Errorf("config_schema[%s]: min cannot exceed max", f.Key)
+		}
+	}
+	return nil
+}
+
+func validateLogsSpec(field string, l *LocalPluginLogsSpec) error {
+	l.Type = strings.ToLower(strings.TrimSpace(l.Type))
+	switch l.Type {
+	case "file":
+		l.Path = strings.TrimSpace(l.Path)
+		if l.Path == "" {
+			return fmt.Errorf("%s.path is required when type is file", field)
+		}
+		if hasPathTraversalSegment(l.Path) {
+			return fmt.Errorf("%s.path %q must not contain path traversal", field, l.Path)
+		}
+	case "cmd":
+		if len(l.Cmd) == 0 {
+			return fmt.Errorf("%s.cmd is required when type is cmd", field)
+		}
+		if err := validateCmdArgv(field+".cmd", l.Cmd); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("%s.type %q must be file or cmd", field, l.Type)
+	}
+	if l.TailLines < 0 || l.TailLines > localPluginMaxLogLines {
+		l.TailLines = clampLogLines(l.TailLines)
+	}
+	return nil
+}
+
+func clampLogLines(n int) int {
+	if n <= 0 {
+		return localPluginDefaultLogLines
+	}
+	if n > localPluginMaxLogLines {
+		return localPluginMaxLogLines
+	}
+	return n
+}
+
+func checkSafeFilePerms(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("insecure file permissions (%#o) on %s; run chmod go-w to allow execution", fi.Mode().Perm(), path)
+	}
+	return nil
+}
+
+func isWithinDir(target, root string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	rClean := filepath.Clean(root)
+	tClean := filepath.Clean(target)
+	if rEval, err := filepath.EvalSymlinks(rClean); err == nil {
+		rClean = rEval
+	}
+	if tEval, err := filepath.EvalSymlinks(tClean); err == nil {
+		tClean = tEval
+	} else {
+		// Target file may not exist yet: resolve parent directory if possible.
+		if pEval, err := filepath.EvalSymlinks(filepath.Dir(tClean)); err == nil {
+			tClean = filepath.Join(pEval, filepath.Base(tClean))
+		}
+	}
+	rel, err := filepath.Rel(rClean, tClean)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+// ---------------------------------------------------------------- Effective manifest helpers
+
+func (m *LocalPluginManager) effectiveCommands(mf *LocalPluginManifest) (status, start, stop, restart []string, logs *LocalPluginLogsSpec) {
+	status = mf.StatusCmd
+	start = mf.StartCmd
+	stop = mf.StopCmd
+	restart = mf.RestartCmd
+	logs = mf.Logs
+	if ov := mf.Platforms[runtime.GOOS]; ov != nil {
+		if len(ov.StatusCmd) > 0 {
+			status = ov.StatusCmd
+		}
+		if len(ov.StartCmd) > 0 {
+			start = ov.StartCmd
+		}
+		if len(ov.StopCmd) > 0 {
+			stop = ov.StopCmd
+		}
+		if len(ov.RestartCmd) > 0 {
+			restart = ov.RestartCmd
+		}
+		if ov.Logs != nil {
+			logs = ov.Logs
+		}
+	}
+	return
+}
+
+func (m *LocalPluginManager) resolvePlaceholderPath(raw, pluginDir, configPath string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "${PLUGIN_DIR}", pluginDir)
+	s = strings.ReplaceAll(s, "${COLLIE_DIR}", m.collieDir)
+	if configPath != "" {
+		s = strings.ReplaceAll(s, "${CONFIG_FILE}", configPath)
+	}
+	s = strings.ReplaceAll(s, "${UID}", strconv.Itoa(os.Getuid()))
+	if (s == "~" || strings.HasPrefix(s, "~/")) && m.home != "" {
+		s = expandIn(m.home, s)
+	} else if !filepath.IsAbs(s) && pluginDir != "" && (strings.HasPrefix(s, "./") || strings.Contains(s, "/")) {
+		s = filepath.Join(pluginDir, s)
+	}
+	return filepath.Clean(s)
+}
+
+func (m *LocalPluginManager) resolveConfigPath(it *discoveredLocalPlugin) (string, error) {
+	defaultPath := filepath.Join(it.resolvedDir, "config.json")
+	raw := strings.TrimSpace(it.manifest.ConfigFile)
+	if raw == "" {
+		return defaultPath, nil
+	}
+	if hasPathTraversalSegment(raw) {
+		return "", &localPluginBadRequestError{"config_file contains path traversal"}
+	}
+	resolved := m.resolvePlaceholderPath(raw, it.resolvedDir, defaultPath)
+	if !isWithinDir(resolved, it.resolvedDir) && !isWithinDir(resolved, m.collieDir) && !isWithinDir(resolved, m.home) {
+		return "", &localPluginBadRequestError{"config_file must reside within plugin directory, ~/.collie, or home directory"}
+	}
+	return resolved, nil
+}
+
+func (m *LocalPluginManager) resolveSubSpecPath(raw, pluginDir string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if hasPathTraversalSegment(raw) {
+		return "", fmt.Errorf("path %q must not contain '..'", raw)
+	}
+	resolved := m.resolvePlaceholderPath(raw, pluginDir, "")
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(pluginDir, resolved)
+	}
+	resolved = filepath.Clean(resolved)
+	if !isWithinDir(resolved, pluginDir) && !isWithinDir(resolved, m.collieDir) {
+		return "", fmt.Errorf("referenced file %q escapes plugin and ~/.collie directories", raw)
+	}
+	return resolved, nil
+}
+
+func (m *LocalPluginManager) resolveLogFilePath(raw string, it *discoveredLocalPlugin, configPath string) (string, error) {
+	if hasPathTraversalSegment(raw) {
+		return "", &localPluginBadRequestError{"log path contains path traversal"}
+	}
+	resolved := m.resolvePlaceholderPath(raw, it.resolvedDir, configPath)
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(it.resolvedDir, resolved)
+	}
+	resolved = filepath.Clean(resolved)
+	tmpDir := os.TempDir()
+	if !isWithinDir(resolved, it.resolvedDir) && !isWithinDir(resolved, m.collieDir) && !isWithinDir(resolved, m.home) && !isWithinDir(resolved, tmpDir) {
+		return "", &localPluginBadRequestError{"log file path must reside within plugin directory, ~/.collie, home, or temp directory"}
+	}
+	return resolved, nil
+}
+
+func (m *LocalPluginManager) expandArgv(argv []string, pluginDir, configPath string, extraReplace map[string]string) ([]string, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("empty command")
+	}
+	out := make([]string, len(argv))
+	uidStr := strconv.Itoa(os.Getuid())
+	for i, a := range argv {
+		s := a
+		s = strings.ReplaceAll(s, "${PLUGIN_DIR}", pluginDir)
+		s = strings.ReplaceAll(s, "${COLLIE_DIR}", m.collieDir)
+		if configPath != "" {
+			s = strings.ReplaceAll(s, "${CONFIG_FILE}", configPath)
+		}
+		s = strings.ReplaceAll(s, "${UID}", uidStr)
+		for k, v := range extraReplace {
+			s = strings.ReplaceAll(s, k, v)
+		}
+		if (s == "~" || strings.HasPrefix(s, "~/")) && m.home != "" {
+			s = expandIn(m.home, s)
+		} else if i == 0 && strings.HasPrefix(s, "./") && pluginDir != "" {
+			s = filepath.Clean(filepath.Join(pluginDir, s))
+		}
+		if strings.ContainsAny(s, "\x00\r\n") {
+			return nil, fmt.Errorf("expanded argument %d contains forbidden control character", i)
+		}
+		out[i] = s
+	}
+	// If argv[0] is a local path inside pluginDir or explicit path, verify safe permissions.
+	if strings.Contains(out[0], string(os.PathSeparator)) {
+		if fi, err := os.Stat(out[0]); err == nil && !fi.IsDir() {
+			if fi.Mode().Perm()&0o022 != 0 {
+				return nil, fmt.Errorf("insecure executable permissions (%#o) on %s; run chmod go-w", fi.Mode().Perm(), m.displayPath(out[0]))
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *LocalPluginManager) secretEnvForPlugin(id string, schema []LocalPluginField) map[string]string {
+	if m.secrets == nil {
+		return nil
+	}
+	stored := m.secrets.Get(m.secretNamespace(id))
+	if len(stored) == 0 {
+		return nil
+	}
+	envMap := map[string]string{}
+	for _, f := range schema {
+		if f.Type != "secret" {
+			continue
+		}
+		val := strings.TrimSpace(stored[f.Key])
+		if val == "" {
+			continue
+		}
+		envName := strings.TrimSpace(f.Env)
+		if envName == "" && pluginEnvKeyRe.MatchString(f.Key) {
+			envName = f.Key
+		}
+		if envName != "" && pluginEnvKeyRe.MatchString(envName) {
+			envMap[envName] = val
+		}
+	}
+	return envMap
+}
+
+func (m *LocalPluginManager) runPluginCmd(ctx context.Context, it *discoveredLocalPlugin, rawArgv []string, timeout time.Duration, extraReplace map[string]string) (stdout, stderr []byte, exitCode int, err error) {
+	if it.permError != "" {
+		return nil, nil, -1, errors.New(it.permError)
+	}
+	cfgPath, err := m.resolveConfigPath(it)
+	if err != nil {
+		return nil, nil, -1, err
+	}
+	argv, err := m.expandArgv(rawArgv, it.resolvedDir, cfgPath, extraReplace)
+	if err != nil {
+		return nil, nil, -1, err
+	}
+	exe := argv[0]
+	if !strings.Contains(exe, string(os.PathSeparator)) {
+		if found := findBin(exe, m.home); found != "" {
+			exe = found
+		}
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, exe, argv[1:]...)
+	cmd.Dir = it.resolvedDir
+	configureCLIProcGroup(cmd)
+	baseEnv := os.Environ()
+	pluginMetaEnv := map[string]string{
+		"COLLIE_PLUGIN_ID":   it.id,
+		"COLLIE_PLUGIN_DIR":  it.resolvedDir,
+		"COLLIE_CONFIG_FILE": cfgPath,
+		"COLLIE_DIR":         m.collieDir,
+	}
+	secEnv := m.secretEnvForPlugin(it.id, it.manifest.ConfigSchema)
+	cmd.Env = mergePluginEnv(baseEnv, pluginMetaEnv, secEnv)
+
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &outBuf, max: localPluginMaxLogBytes + 4096}
+	cmd.Stderr = &limitedWriter{w: &errBuf, max: 32 * 1024}
+
+	runErr := cmd.Run()
+	if runErr == nil {
+		return outBuf.Bytes(), errBuf.Bytes(), 0, nil
+	}
+	if errors.Is(tctx.Err(), context.DeadlineExceeded) {
+		return outBuf.Bytes(), errBuf.Bytes(), -1, fmt.Errorf("command timed out after %s", timeout)
+	}
+	var ee *exec.ExitError
+	if errors.As(runErr, &ee) {
+		return outBuf.Bytes(), errBuf.Bytes(), ee.ExitCode(), runErr
+	}
+	return outBuf.Bytes(), errBuf.Bytes(), -1, runErr
+}
+
+type limitedWriter struct {
+	w   io.Writer
+	n   int
+	max int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if l.n >= l.max {
+		return len(p), nil
+	}
+	rem := l.max - l.n
+	if len(p) > rem {
+		p = p[:rem]
+	}
+	n, err := l.w.Write(p)
+	l.n += n
+	return len(p), err
+}
+
+// ---------------------------------------------------------------- Discovery & legacy projection
+
+func readLocalPluginMeta(dir string) LocalPluginMeta {
+	raw, err := os.ReadFile(filepath.Join(dir, ".meta.json"))
+	if err != nil {
+		return LocalPluginMeta{}
+	}
+	var meta LocalPluginMeta
+	_ = json.Unmarshal(raw, &meta)
+	return meta
+}
+
+func writeLocalPluginMeta(dir string, meta LocalPluginMeta) error {
+	b, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return writeFileAtomic0600(filepath.Join(dir, ".meta.json"), b)
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func loadLocalPluginManifestFile(path, expectedID string) (LocalPluginManifest, string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return LocalPluginManifest{}, "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return LocalPluginManifest{}, "", errors.New("plugin.json is not a regular file")
+	}
+	if fi.Size() > localPluginMaxManifestBytes {
+		return LocalPluginManifest{}, "", fmt.Errorf("plugin.json too large (%d bytes; max %d)", fi.Size(), localPluginMaxManifestBytes)
+	}
+	permErr := ""
+	if fi.Mode().Perm()&0o022 != 0 {
+		permErr = fmt.Sprintf("plugin.json has insecure permissions (%#o); run chmod go-w %s", fi.Mode().Perm(), path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return LocalPluginManifest{}, permErr, err
+	}
+	var mf LocalPluginManifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		return LocalPluginManifest{}, permErr, fmt.Errorf("parse plugin.json: %w", err)
+	}
+	if err := validateLocalPluginManifest(&mf, expectedID); err != nil {
+		return LocalPluginManifest{}, permErr, err
+	}
+	return mf, permErr, nil
+}
+
+func (m *LocalPluginManager) discover() ([]*discoveredLocalPlugin, []LocalPluginLoadError) {
+	var out []*discoveredLocalPlugin
+	var errs []LocalPluginLoadError
+	byID := map[string]*discoveredLocalPlugin{}
+
+	// 1. Primary registry: ~/.collie/plugins/<id>/plugin.json
+	root := m.pluginsRoot()
+	if entries, err := os.ReadDir(root); err == nil {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, ent := range entries {
+			name := ent.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			entryPath := filepath.Join(root, name)
+			lfi, err := os.Lstat(entryPath)
+			if err != nil {
+				continue
+			}
+			isSym := lfi.Mode()&os.ModeSymlink != 0
+			resolved := entryPath
+			if isSym {
+				r, err := filepath.EvalSymlinks(entryPath)
+				if err != nil {
+					errs = append(errs, LocalPluginLoadError{ID: name, Path: m.displayPath(entryPath), Error: "broken symlink: " + err.Error()})
+					continue
+				}
+				resolved = r
+			}
+			fi, err := os.Stat(resolved)
+			if err != nil || !fi.IsDir() {
+				continue
+			}
+			if err := validateLocalPluginID(name); err != nil {
+				errs = append(errs, LocalPluginLoadError{ID: name, Path: m.displayPath(entryPath), Error: err.Error()})
+				continue
+			}
+			mfPath := filepath.Join(resolved, "plugin.json")
+			mf, permErr, err := loadLocalPluginManifestFile(mfPath, name)
+			if err != nil {
+				errs = append(errs, LocalPluginLoadError{ID: name, Path: m.displayPath(mfPath), Error: err.Error()})
+				continue
+			}
+			meta := readLocalPluginMeta(resolved)
+			it := &discoveredLocalPlugin{
+				id:           mf.ID,
+				dir:          entryPath,
+				resolvedDir:  resolved,
+				manifestPath: mfPath,
+				manifest:     mf,
+				meta:         meta,
+				isSymlink:    isSym,
+				permError:    permErr,
+			}
+			byID[it.id] = it
+			out = append(out, it)
+		}
+	}
+
+	// 2. Legacy read-only projection: ~/.collie/providers/*.json
+	for _, cp := range discoverLegacyCLIProviders(m.collieDir) {
+		id := cp.Name()
+		legacyDisp := m.displayPath(cp.sourcePath)
+		if existing := byID[id]; existing != nil {
+			existing.duplicateWarning = fmt.Sprintf("检测到旧目录存在同名配置 %s，当前以 ~/.collie/plugins/%s/ 为权威视图。", legacyDisp, id)
+			continue
+		}
+		meta := cp.Meta()
+		it := &discoveredLocalPlugin{
+			id:             id,
+			dir:            filepath.Dir(cp.sourcePath),
+			resolvedDir:    filepath.Dir(cp.sourcePath),
+			manifestPath:   cp.sourcePath,
+			readOnly:       true,
+			legacySource:   legacyDisp,
+			legacyProvider: cp,
+			manifest: LocalPluginManifest{
+				ID:          id,
+				Name:        meta.Name,
+				Subtitle:    meta.Subtitle,
+				Description: meta.Description,
+				Kind:        "provider",
+				Version:     "legacy",
+				Icon:        "git",
+				Manager:     "CLIProvider (" + filepath.Base(cp.sourcePath) + ")",
+			},
+		}
+		byID[id] = it
+		out = append(out, it)
+	}
+
+	// 3. Legacy read-only projection: ~/.collie/agents/*.json
+	legacyAgents := discoverLegacyAgentPlugins(m.collieDir)
+	for _, spec := range legacyAgents.Plugins {
+		if spec.BuiltinOverride {
+			continue
+		}
+		id := spec.ID
+		legacyPath := filepath.Join(m.collieDir, "agents", spec.SourceFile)
+		legacyDisp := m.displayPath(legacyPath)
+		if existing := byID[id]; existing != nil {
+			existing.duplicateWarning = fmt.Sprintf("检测到旧目录存在同名引擎 %s，当前以 ~/.collie/plugins/%s/ 为权威视图。", legacyDisp, id)
+			continue
+		}
+		desc := strings.TrimSpace(spec.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("本机 %s 引擎配置（%s）。", strings.ToUpper(spec.Protocol), spec.Command)
+		}
+		sub := strings.TrimSpace(spec.Subtitle)
+		if sub == "" {
+			sub = strings.ToUpper(spec.Protocol) + " · " + spec.Command
+		}
+		it := &discoveredLocalPlugin{
+			id:           id,
+			dir:          filepath.Join(m.collieDir, "agents"),
+			resolvedDir:  filepath.Join(m.collieDir, "agents"),
+			manifestPath: legacyPath,
+			readOnly:     true,
+			legacySource: legacyDisp,
+			legacyAgent:  spec,
+			manifest: LocalPluginManifest{
+				ID:          id,
+				Name:        spec.Label,
+				Subtitle:    sub,
+				Description: desc,
+				Kind:        "bridge",
+				Version:     "legacy",
+				Icon:        orStr(spec.Icon, "cpu"),
+				Manager:     strings.ToUpper(spec.Protocol) + " bridge (" + spec.SourceFile + ")",
+			},
+		}
+		byID[id] = it
+		out = append(out, it)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].readOnly != out[j].readOnly {
+			return !out[i].readOnly
+		}
+		return out[i].id < out[j].id
+	})
+	return out, errs
+}
+
+func (m *LocalPluginManager) findByID(id string) (*discoveredLocalPlugin, error) {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if err := validateLocalPluginID(norm); err != nil {
+		return nil, err
+	}
+	items, _ := m.discover()
+	for _, it := range items {
+		if it.id == norm {
+			return it, nil
+		}
+	}
+	return nil, &localPluginNotFoundError{fmt.Sprintf("unknown plugin %q", norm)}
+}
+
+// ---------------------------------------------------------------- Status probing & views
+
+type statusCmdJSON struct {
+	State     string `json:"state"`
+	Summary   string `json:"summary"`
+	PID       int    `json:"pid"`
+	UptimeSec int64  `json:"uptime_sec"`
+	Version   string `json:"version"`
+	Error     string `json:"error"`
+}
+
+func firstRedactedLine(secrets *SecretStore, raw []byte, maxRunes int) string {
+	s := redactPluginText(secrets, string(raw))
+	for _, ln := range strings.Split(s, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln != "" {
+			return clipWorkerSummaryRunes(ln, maxRunes)
+		}
+	}
+	return ""
+}
+
+func mapRawStatusState(raw string, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "running", "ready", "ok", "connected", "active":
+		return "connected"
+	case "stopped", "disabled", "inactive", "off":
+		return "disabled"
+	case "starting", "stopping", "connecting", "pending":
+		return "connecting"
+	case "error", "failed", "degraded":
+		return "error"
+	case "unconfigured":
+		return "unconfigured"
+	default:
+		return fallback
+	}
+}
+
+func formatDurationBrief(sec int64) string {
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%dm", sec/60)
+	}
+	if sec < 86400 {
+		return fmt.Sprintf("%dh", sec/3600)
+	}
+	return fmt.Sprintf("%dd", sec/86400)
+}
+
+func (m *LocalPluginManager) probeOne(ctx context.Context, it *discoveredLocalPlugin, refresh bool) cachedPluginProbe {
+	now := time.Now()
+	if !refresh {
+		m.mu.Lock()
+		c, ok := m.probeCache[it.id]
+		m.mu.Unlock()
+		if ok && now.Sub(c.at) < localPluginProbeCacheTTL {
+			return c
+		}
+	}
+
+	res := m.runProbe(ctx, it)
+	res.at = now
+	m.mu.Lock()
+	m.probeCache[it.id] = res
+	m.mu.Unlock()
+	return res
+}
+
+func (m *LocalPluginManager) runProbe(ctx context.Context, it *discoveredLocalPlugin) cachedPluginProbe {
+	if it.permError != "" {
+		return cachedPluginProbe{
+			state:    "error",
+			rawState: "error",
+			enabled:  !it.meta.Disabled,
+			summary:  "文件权限不安全，需 chmod go-w",
+			errMsg:   redactPluginText(m.secrets, it.permError),
+		}
+	}
+
+	// Legacy read-only provider projection
+	if it.readOnly && it.legacyProvider != nil {
+		if m.integrations != nil {
+			if iv, ok := m.integrations.View(it.id); ok {
+				st := string(iv.Health.State)
+				if st == "" {
+					st = "unconfigured"
+				}
+				sum := iv.Health.Detail
+				if st == "error" && iv.Health.LastError != "" {
+					sum = iv.Health.LastError
+				}
+				if sum == "" {
+					sum = it.legacySource
+				}
+				return cachedPluginProbe{
+					state:    st,
+					rawState: st,
+					enabled:  iv.Enabled,
+					summary:  clipWorkerSummaryRunes(redactPluginText(m.secrets, sum), 80),
+					errMsg:   redactPluginText(m.secrets, iv.Health.LastError),
+				}
+			}
+		}
+		if len(it.legacyProvider.spec.Probe.Cmd) > 0 {
+			if bin := resolvePluginCommand(it.legacyProvider.spec.Probe.Cmd[0], m.home); bin != "" {
+				return cachedPluginProbe{state: "connected", rawState: "ready", enabled: true, summary: it.legacySource}
+			}
+		}
+		return cachedPluginProbe{state: "error", rawState: "error", enabled: false, summary: "未找到 CLI 可执行文件", errMsg: "无法在 PATH 中定位 " + it.legacyProvider.spec.Probe.Cmd[0]}
+	}
+
+	// Legacy read-only agent bridge projection
+	if it.readOnly && it.legacyAgent != nil {
+		bin := resolvePluginCommand(it.legacyAgent.Command, m.home)
+		if bin != "" {
+			return cachedPluginProbe{
+				state:    "connected",
+				rawState: "ready",
+				enabled:  true,
+				summary:  fmt.Sprintf("%s · %s", strings.ToUpper(it.legacyAgent.Protocol), it.legacyAgent.Command),
+			}
+		}
+		return cachedPluginProbe{
+			state:    "error",
+			rawState: "error",
+			enabled:  true,
+			summary:  "未找到可执行文件 " + it.legacyAgent.Command,
+			errMsg:   fmt.Sprintf("无法在 PATH 或指定路径定位可执行文件 %q", it.legacyAgent.Command),
+		}
+	}
+
+	statusCmd, startCmd, stopCmd, _, _ := m.effectiveCommands(&it.manifest)
+
+	// Disabled non-service plugin (or service without status_cmd explicitly disabled)
+	if it.meta.Disabled && len(startCmd) == 0 && len(stopCmd) == 0 {
+		return cachedPluginProbe{
+			state:    "disabled",
+			rawState: "stopped",
+			enabled:  false,
+			summary:  "已停用",
+		}
+	}
+
+	// Execute status_cmd when declared.
+	if len(statusCmd) > 0 {
+		stdout, stderr, exitCode, err := m.runPluginCmd(ctx, it, statusCmd, localPluginStatusTimeout, nil)
+		trimmed := bytes.TrimSpace(stdout)
+		var parsed statusCmdJSON
+		hasJSON := false
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			if json.Unmarshal(trimmed, &parsed) == nil {
+				hasJSON = true
+			}
+		}
+		var state, rawState string
+		switch {
+		case err == nil && exitCode == 0:
+			state, rawState = "connected", "running"
+		case exitCode == 3:
+			state, rawState = "disabled", "stopped"
+		default:
+			state, rawState = "error", "error"
+		}
+		if hasJSON && strings.TrimSpace(parsed.State) != "" {
+			rawState = strings.TrimSpace(parsed.State)
+			state = mapRawStatusState(rawState, state)
+		}
+		summary := ""
+		errMsg := ""
+		if hasJSON {
+			summary = redactPluginText(m.secrets, strings.TrimSpace(parsed.Summary))
+			errMsg = redactPluginText(m.secrets, strings.TrimSpace(parsed.Error))
+		}
+		if summary == "" && state != "error" {
+			summary = firstRedactedLine(m.secrets, stdout, 80)
+		}
+		if state == "error" && errMsg == "" {
+			errMsg = firstRedactedLine(m.secrets, stderr, 180)
+			if errMsg == "" {
+				errMsg = firstRedactedLine(m.secrets, stdout, 180)
+			}
+			if errMsg == "" && err != nil {
+				errMsg = redactPluginText(m.secrets, err.Error())
+			}
+		}
+		if summary == "" {
+			switch state {
+			case "connected":
+				if parsed.PID > 0 && parsed.UptimeSec > 0 {
+					summary = fmt.Sprintf("PID %d · 运行 %s", parsed.PID, formatDurationBrief(parsed.UptimeSec))
+				} else if parsed.PID > 0 {
+					summary = fmt.Sprintf("PID %d", parsed.PID)
+				} else {
+					summary = "运行正常"
+				}
+			case "disabled":
+				summary = "已停止"
+			case "error":
+				summary = clipWorkerSummaryRunes(orStr(errMsg, fmt.Sprintf("status_cmd 退出码 %d", exitCode)), 80)
+			default:
+				summary = state
+			}
+		}
+		return cachedPluginProbe{
+			state:     state,
+			rawState:  rawState,
+			enabled:   state == "connected" || (state == "error" && !it.meta.Disabled),
+			summary:   clipWorkerSummaryRunes(summary, 80),
+			errMsg:    errMsg,
+			pid:       parsed.PID,
+			uptimeSec: parsed.UptimeSec,
+			version:   strings.TrimSpace(parsed.Version),
+		}
+	}
+
+	// Fallbacks when status_cmd is omitted.
+	switch it.manifest.Kind {
+	case "provider":
+		if m.integrations != nil {
+			if iv, ok := m.integrations.View(it.id); ok {
+				st := string(iv.Health.State)
+				if st == "" {
+					st = "unconfigured"
+				}
+				return cachedPluginProbe{
+					state:    st,
+					rawState: st,
+					enabled:  iv.Enabled,
+					summary:  orStr(redactPluginText(m.secrets, iv.Health.Detail), "CLI 代码源插件"),
+					errMsg:   redactPluginText(m.secrets, iv.Health.LastError),
+				}
+			}
+		}
+		if cp, err := m.loadProviderSpec(it); err == nil && cp != nil && len(cp.spec.Probe.Cmd) > 0 {
+			if resolvePluginCommand(cp.spec.Probe.Cmd[0], m.home) != "" {
+				return cachedPluginProbe{state: "connected", rawState: "ready", enabled: !it.meta.Disabled, summary: "CLI 就绪 · " + cp.spec.Probe.Cmd[0]}
+			}
+			return cachedPluginProbe{state: "error", rawState: "error", enabled: !it.meta.Disabled, summary: "未找到 " + cp.spec.Probe.Cmd[0], errMsg: "未找到 CLI 可执行文件 " + cp.spec.Probe.Cmd[0]}
+		}
+		return cachedPluginProbe{state: "connected", rawState: "ready", enabled: !it.meta.Disabled, summary: "已就绪"}
+
+	case "bridge":
+		if spec, err := m.loadAgentSpec(it); err == nil && spec != nil {
+			if resolvePluginCommand(spec.Command, m.home) != "" {
+				return cachedPluginProbe{state: "connected", rawState: "ready", enabled: !it.meta.Disabled, summary: fmt.Sprintf("%s · %s", strings.ToUpper(spec.Protocol), spec.Command)}
+			}
+			return cachedPluginProbe{state: "error", rawState: "error", enabled: !it.meta.Disabled, summary: "未找到 " + spec.Command, errMsg: "无法定位可执行文件 " + spec.Command}
+		}
+		return cachedPluginProbe{state: "connected", rawState: "ready", enabled: !it.meta.Disabled, summary: "桥接已就绪"}
+
+	default:
+		if it.meta.Disabled {
+			return cachedPluginProbe{state: "disabled", rawState: "stopped", enabled: false, summary: "已停止"}
+		}
+		return cachedPluginProbe{state: "unconfigured", rawState: "stopped", enabled: false, summary: "已安装 · 未声明 status_cmd"}
+	}
+}
+
+func inferPluginManager(it *discoveredLocalPlugin, startCmd []string) string {
+	if s := strings.TrimSpace(it.manifest.Manager); s != "" {
+		return s
+	}
+	if len(startCmd) > 0 {
+		base := filepath.Base(startCmd[0])
+		switch base {
+		case "systemctl":
+			unit := startCmd[len(startCmd)-1]
+			return "systemd --user (" + unit + ")"
+		case "launchctl":
+			return "launchd (" + startCmd[len(startCmd)-1] + ")"
+		default:
+			return base
+		}
+	}
+	switch it.manifest.Kind {
+	case "provider":
+		if it.manifest.ProviderFile != "" {
+			return "CLIProvider (" + filepath.Base(it.manifest.ProviderFile) + ")"
+		}
+		return "CLIProvider"
+	case "bridge":
+		if it.manifest.AgentFile != "" {
+			return "ACP/TUI bridge (" + filepath.Base(it.manifest.AgentFile) + ")"
+		}
+		return "ACP/TUI bridge"
+	default:
+		return "local command"
+	}
+}
+
+func (m *LocalPluginManager) buildView(it *discoveredLocalPlugin, probe cachedPluginProbe) LocalPluginView {
+	_, startCmd, stopCmd, restartCmd, logsSpec := m.effectiveCommands(&it.manifest)
+	hasStart := !it.readOnly && len(startCmd) > 0
+	hasStop := !it.readOnly && len(stopCmd) > 0
+	hasRestart := !it.readOnly && (len(restartCmd) > 0 || (hasStart && hasStop))
+	hasToggle := !it.readOnly && (hasStart && hasStop || it.manifest.Kind != "service")
+	hasLogs := !it.readOnly && logsSpec != nil
+	hasUpdate := !it.readOnly && it.meta.Managed && strings.TrimSpace(it.meta.Source) != ""
+	hasConfig := !it.readOnly && len(it.manifest.ConfigSchema) > 0
+
+	cfgPath := ""
+	if !it.readOnly {
+		if p, err := m.resolveConfigPath(it); err == nil {
+			cfgPath = m.displayPath(p)
+		}
+	} else {
+		cfgPath = it.legacySource
+	}
+
+	logSrc := ""
+	if logsSpec != nil {
+		if logsSpec.Type == "file" {
+			logSrc = m.displayPath(m.resolvePlaceholderPath(logsSpec.Path, it.resolvedDir, ""))
+		} else if len(logsSpec.Cmd) > 0 {
+			logSrc = strings.Join(logsSpec.Cmd, " ")
+		}
+	}
+
+	sourceDisp := ""
+	if it.readOnly {
+		sourceDisp = it.legacySource
+	} else if it.meta.Source != "" {
+		sourceDisp = it.meta.Source
+		if it.meta.Ref != "" && it.meta.Commit != "" {
+			sourceDisp = fmt.Sprintf("%s (%s@%s)", it.meta.Source, it.meta.Ref, it.meta.Commit)
+		} else if it.meta.Commit != "" {
+			sourceDisp = fmt.Sprintf("%s (%s)", it.meta.Source, it.meta.Commit)
+		} else if it.meta.Ref != "" {
+			sourceDisp = fmt.Sprintf("%s (%s)", it.meta.Source, it.meta.Ref)
+		}
+	} else if it.isSymlink {
+		sourceDisp = m.displayPath(it.resolvedDir) + " (symlink)"
+	} else {
+		sourceDisp = m.displayPath(it.dir)
+	}
+
+	ver := it.manifest.Version
+	if probe.version != "" && ver != "legacy" {
+		ver = probe.version
+	}
+
+	registeredForge := false
+	if it.manifest.Kind == "provider" && m.integrations != nil {
+		registeredForge = m.integrations.Adapter(it.id) != nil
+	}
+
+	return LocalPluginView{
+		ID:               it.id,
+		Name:             it.manifest.Name,
+		Subtitle:         it.manifest.Subtitle,
+		Description:      it.manifest.Description,
+		Kind:             it.manifest.Kind,
+		Version:          ver,
+		Icon:             orStr(it.manifest.Icon, defaultIconForKind(it.manifest.Kind)),
+		Enabled:          probe.enabled,
+		State:            orStr(probe.state, "unconfigured"),
+		RawState:         probe.rawState,
+		Summary:          probe.summary,
+		Error:            probe.errMsg,
+		PID:              probe.pid,
+		UptimeSec:        probe.uptimeSec,
+		InstallDir:       m.displayPath(it.dir),
+		Source:           sourceDisp,
+		Manager:          inferPluginManager(it, startCmd),
+		ConfigPath:       cfgPath,
+		LogSource:        logSrc,
+		ReadOnly:         it.readOnly,
+		LegacySource:     it.legacySource,
+		DuplicateWarning: it.duplicateWarning,
+		RegisteredForge:  registeredForge,
+		Capabilities: LocalPluginCapabilities{
+			Start:     hasStart,
+			Stop:      hasStop,
+			Restart:   hasRestart,
+			Check:     true,
+			Logs:      hasLogs,
+			Config:    hasConfig,
+			Update:    hasUpdate,
+			Uninstall: !it.readOnly,
+			Toggle:    hasToggle,
+		},
+		ConfigSchema: it.manifest.ConfigSchema,
+		UpdatedAt:    it.meta.UpdatedAt,
+	}
+}
+
+// List scans all local plugins + legacy projections and probes their status concurrently.
+func (m *LocalPluginManager) List(ctx context.Context, refresh bool) LocalPluginsListResponse {
+	items, errs := m.discover()
+	if errs == nil {
+		errs = []LocalPluginLoadError{}
+	}
+	views := make([]LocalPluginView, len(items))
+	sem := make(chan struct{}, localPluginProbeConcurrency)
+	var wg sync.WaitGroup
+	for i, it := range items {
+		wg.Add(1)
+		go func(idx int, item *discoveredLocalPlugin) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			probe := m.probeOne(ctx, item, refresh)
+			views[idx] = m.buildView(item, probe)
+		}(i, it)
+	}
+	wg.Wait()
+
+	var sum LocalPluginsSummary
+	sum.Total = len(views)
+	for _, v := range views {
+		switch v.State {
+		case "connected":
+			sum.Running++
+		case "error":
+			sum.Error++
+		default:
+			sum.Stopped++
+		}
+	}
+	sum.Error += len(errs)
+
+	m.mu.Lock()
+	prev := m.lastSummary
+	had := m.hasSummary
+	m.lastSummary = sum
+	m.hasSummary = true
+	m.mu.Unlock()
+	if !had || prev != sum {
+		m.notifyChanged()
+	}
+
+	return LocalPluginsListResponse{
+		Plugins: views,
+		Errors:  errs,
+		Summary: sum,
+	}
+}
+
+// ---------------------------------------------------------------- Action (start / stop / restart / check)
+
+func (m *LocalPluginManager) Action(ctx context.Context, id, action string) (LocalPluginView, string, error) {
+	action = strings.ToLower(strings.TrimSpace(action))
+	if action != "start" && action != "stop" && action != "restart" && action != "check" {
+		return LocalPluginView{}, "", &localPluginBadRequestError{fmt.Sprintf("unsupported action %q", action)}
+	}
+	it, err := m.findByID(id)
+	if err != nil {
+		return LocalPluginView{}, "", err
+	}
+	lk := m.lockFor(it.id)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if it.readOnly && action != "check" {
+		return LocalPluginView{}, "", &localPluginConflictError{fmt.Sprintf("plugin %q is a read-only projection of %s; only check is supported", it.id, it.legacySource)}
+	}
+	if it.permError != "" {
+		return LocalPluginView{}, "", &localPluginBadRequestError{it.permError}
+	}
+
+	_, startCmd, stopCmd, restartCmd, _ := m.effectiveCommands(&it.manifest)
+	var outLines []string
+
+	runStep := func(argv []string) error {
+		stdout, stderr, _, rerr := m.runPluginCmd(ctx, it, argv, localPluginActionTimeout, nil)
+		if s := firstRedactedLine(m.secrets, stdout, 160); s != "" {
+			outLines = append(outLines, s)
+		}
+		if rerr != nil {
+			errTxt := firstRedactedLine(m.secrets, stderr, 180)
+			if errTxt == "" {
+				errTxt = redactPluginText(m.secrets, rerr.Error())
+			}
+			return errors.New(errTxt)
+		}
+		return nil
+	}
+
+	switch action {
+	case "start":
+		if len(startCmd) > 0 {
+			if err := runStep(startCmd); err != nil {
+				return LocalPluginView{}, strings.Join(outLines, "\n"), err
+			}
+		} else if it.manifest.Kind == "service" {
+			return LocalPluginView{}, "", &localPluginBadRequestError{"plugin does not declare start_cmd"}
+		}
+		if !it.readOnly {
+			it.meta.Disabled = false
+			_ = writeLocalPluginMeta(it.resolvedDir, it.meta)
+			m.syncProviderRegistration(it)
+		}
+
+	case "stop":
+		if len(stopCmd) > 0 {
+			if err := runStep(stopCmd); err != nil {
+				return LocalPluginView{}, strings.Join(outLines, "\n"), err
+			}
+		} else if it.manifest.Kind == "service" {
+			return LocalPluginView{}, "", &localPluginBadRequestError{"plugin does not declare stop_cmd"}
+		}
+		if !it.readOnly {
+			it.meta.Disabled = true
+			_ = writeLocalPluginMeta(it.resolvedDir, it.meta)
+			m.syncProviderRegistration(it)
+		}
+
+	case "restart":
+		if len(restartCmd) > 0 {
+			if err := runStep(restartCmd); err != nil {
+				return LocalPluginView{}, strings.Join(outLines, "\n"), err
+			}
+		} else if len(stopCmd) > 0 && len(startCmd) > 0 {
+			if err := runStep(stopCmd); err != nil {
+				return LocalPluginView{}, strings.Join(outLines, "\n"), err
+			}
+			if err := runStep(startCmd); err != nil {
+				return LocalPluginView{}, strings.Join(outLines, "\n"), err
+			}
+		} else if it.manifest.Kind == "service" {
+			return LocalPluginView{}, "", &localPluginBadRequestError{"plugin does not declare restart_cmd or stop_cmd+start_cmd"}
+		} else if !it.readOnly {
+			it.meta.Disabled = false
+			_ = writeLocalPluginMeta(it.resolvedDir, it.meta)
+			m.syncProviderRegistration(it)
+		}
+
+	case "check":
+		// Just force a fresh status probe below.
+	}
+
+	m.invalidateCache(it.id)
+	probe := m.probeOne(ctx, it, true)
+	view := m.buildView(it, probe)
+	m.refreshSummaryAsync(ctx)
+	return view, redactPluginText(m.secrets, strings.Join(outLines, "\n")), nil
+}
+
+func (m *LocalPluginManager) refreshSummaryAsync(_ context.Context) {
+	// Update cached summary based on current probe cache + discovery without blocking.
+	items, errs := m.discover()
+	var sum LocalPluginsSummary
+	sum.Total = len(items)
+	m.mu.Lock()
+	for _, it := range items {
+		if it.permError != "" {
+			sum.Error++
+			continue
+		}
+		if p, ok := m.probeCache[it.id]; ok {
+			switch p.state {
+			case "connected":
+				sum.Running++
+			case "error":
+				sum.Error++
+			default:
+				sum.Stopped++
+			}
+		} else {
+			sum.Stopped++
+		}
+	}
+	sum.Error += len(errs)
+	m.lastSummary = sum
+	m.hasSummary = true
+	m.mu.Unlock()
+	m.notifyChanged()
+}
+
+// ---------------------------------------------------------------- Config read / write
+
+func (m *LocalPluginManager) readJSONMapFile(path string) map[string]any {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+func (m *LocalPluginManager) GetConfig(id string) (LocalPluginConfigResponse, error) {
+	it, err := m.findByID(id)
+	if err != nil {
+		return LocalPluginConfigResponse{}, err
+	}
+	if it.readOnly {
+		return LocalPluginConfigResponse{
+			Schema:     []LocalPluginField{},
+			Values:     map[string]any{},
+			SecretSet:  map[string]bool{},
+			ConfigPath: it.legacySource,
+		}, nil
+	}
+	cfgPath, err := m.resolveConfigPath(it)
+	if err != nil {
+		return LocalPluginConfigResponse{}, err
+	}
+	rawCfg := m.readJSONMapFile(cfgPath)
+
+	var agentEnv map[string]string
+	if it.manifest.Kind == "bridge" {
+		if spec, err := m.loadAgentSpec(it); err == nil && spec != nil {
+			agentEnv = spec.Env
+		}
+	}
+
+	values := map[string]any{}
+	secretSet := map[string]bool{}
+	ns := m.secretNamespace(it.id)
+	for _, f := range it.manifest.ConfigSchema {
+		if f.Type == "secret" {
+			secretSet[f.Key] = m.secrets != nil && m.secrets.HasKey(ns, f.Key)
+			continue
+		}
+		if f.Target == "agent_env" {
+			if v, ok := agentEnv[f.Key]; ok {
+				values[f.Key] = v
+			} else if f.Default != nil {
+				values[f.Key] = f.Default
+			} else {
+				values[f.Key] = ""
+			}
+			continue
+		}
+		if v, ok := rawCfg[f.Key]; ok {
+			values[f.Key] = v
+		} else if f.Default != nil {
+			values[f.Key] = f.Default
+		} else {
+			switch f.Type {
+			case "boolean":
+				values[f.Key] = false
+			case "string_list":
+				values[f.Key] = []string{}
+			default:
+				values[f.Key] = ""
+			}
+		}
+	}
+	schema := it.manifest.ConfigSchema
+	if schema == nil {
+		schema = []LocalPluginField{}
+	}
+	return LocalPluginConfigResponse{
+		Schema:     schema,
+		Values:     values,
+		SecretSet:  secretSet,
+		ConfigPath: m.displayPath(cfgPath),
+	}, nil
+}
+
+func coerceSchemaValue(f LocalPluginField, raw any) (any, error) {
+	switch f.Type {
+	case "boolean":
+		b, ok := raw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("field %q must be boolean", f.Key)
+		}
+		return b, nil
+	case "number":
+		var n float64
+		switch x := raw.(type) {
+		case float64:
+			n = x
+		case int:
+			n = float64(x)
+		case string:
+			s := strings.TrimSpace(x)
+			if s == "" {
+				if f.Required {
+					return nil, fmt.Errorf("field %q is required", f.Key)
+				}
+				return f.Default, nil
+			}
+			parsed, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return nil, fmt.Errorf("field %q must be a number", f.Key)
+			}
+			n = parsed
+		default:
+			return nil, fmt.Errorf("field %q must be a number", f.Key)
+		}
+		if f.Min != nil && n < *f.Min {
+			return nil, fmt.Errorf("field %q must be >= %v", f.Key, *f.Min)
+		}
+		if f.Max != nil && n > *f.Max {
+			return nil, fmt.Errorf("field %q must be <= %v", f.Key, *f.Max)
+		}
+		return n, nil
+	case "select":
+		s, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("field %q must be a string", f.Key)
+		}
+		s = strings.TrimSpace(s)
+		if s == "" && !f.Required {
+			return "", nil
+		}
+		for _, opt := range f.Options {
+			if opt.Value == s {
+				return s, nil
+			}
+		}
+		return nil, fmt.Errorf("field %q has invalid option %q", f.Key, s)
+	case "string_list":
+		var out []string
+		switch x := raw.(type) {
+		case []any:
+			for _, elem := range x {
+				s, ok := elem.(string)
+				if !ok {
+					return nil, fmt.Errorf("field %q items must be strings", f.Key)
+				}
+				s = strings.TrimSpace(s)
+				if strings.ContainsAny(s, "\x00\r\n") {
+					return nil, fmt.Errorf("field %q contains forbidden control character", f.Key)
+				}
+				if s != "" && !slices.Contains(out, s) {
+					out = append(out, s)
+				}
+			}
+		case []string:
+			for _, s := range x {
+				s = strings.TrimSpace(s)
+				if s != "" && !slices.Contains(out, s) {
+					out = append(out, s)
+				}
+			}
+		case nil:
+			out = []string{}
+		default:
+			return nil, fmt.Errorf("field %q must be a list of strings", f.Key)
+		}
+		if f.Required && len(out) == 0 {
+			return nil, fmt.Errorf("field %q requires at least one item", f.Key)
+		}
+		if out == nil {
+			out = []string{}
+		}
+		return out, nil
+	default: // "string"
+		s, ok := raw.(string)
+		if !ok {
+			if raw == nil {
+				s = ""
+			} else {
+				return nil, fmt.Errorf("field %q must be a string", f.Key)
+			}
+		}
+		s = strings.TrimSpace(s)
+		if strings.ContainsAny(s, "\x00\r\n") {
+			return nil, fmt.Errorf("field %q must be single-line without NUL bytes", f.Key)
+		}
+		if f.Required && s == "" {
+			return nil, fmt.Errorf("field %q is required", f.Key)
+		}
+		return s, nil
+	}
+}
+
+func (m *LocalPluginManager) SaveConfig(ctx context.Context, id string, req LocalPluginConfigSaveRequest) (LocalPluginConfigResponse, *LocalPluginView, error) {
+	it, err := m.findByID(id)
+	if err != nil {
+		return LocalPluginConfigResponse{}, nil, err
+	}
+	if it.readOnly {
+		return LocalPluginConfigResponse{}, nil, &localPluginConflictError{fmt.Sprintf("plugin %q is a read-only projection of %s", it.id, it.legacySource)}
+	}
+	lk := m.lockFor(it.id)
+	lk.Lock()
+	defer lk.Unlock()
+
+	cfgPath, err := m.resolveConfigPath(it)
+	if err != nil {
+		return LocalPluginConfigResponse{}, nil, err
+	}
+
+	schemaByKey := map[string]LocalPluginField{}
+	for _, f := range it.manifest.ConfigSchema {
+		schemaByKey[f.Key] = f
+	}
+
+	configUpdates := map[string]any{}
+	agentEnvUpdates := map[string]string{}
+	secretUpdates := map[string]string{}
+	var secretClears []string
+
+	// Validate non-secret values against config_schema.
+	for k, rawVal := range req.Values {
+		f, ok := schemaByKey[k]
+		if !ok {
+			return LocalPluginConfigResponse{}, nil, &localPluginBadRequestError{fmt.Sprintf("unknown config field %q", k)}
+		}
+		if f.Type == "secret" {
+			return LocalPluginConfigResponse{}, nil, &localPluginBadRequestError{fmt.Sprintf("secret field %q must be passed in secrets, not values", k)}
+		}
+		val, err := coerceSchemaValue(f, rawVal)
+		if err != nil {
+			return LocalPluginConfigResponse{}, nil, &localPluginBadRequestError{err.Error()}
+		}
+		if f.Target == "agent_env" {
+			agentEnvUpdates[k] = fmt.Sprint(val)
+		} else {
+			configUpdates[k] = val
+		}
+	}
+
+	// Validate required non-secret fields if not present in existing file either.
+	existingCfg := m.readJSONMapFile(cfgPath)
+	for _, f := range it.manifest.ConfigSchema {
+		if f.Type == "secret" || !f.Required {
+			continue
+		}
+		if _, sent := req.Values[f.Key]; sent {
+			continue
+		}
+		if f.Target == "config" {
+			if v, ok := existingCfg[f.Key]; !ok || v == nil || v == "" {
+				return LocalPluginConfigResponse{}, nil, &localPluginBadRequestError{fmt.Sprintf("field %q is required", f.Key)}
+			}
+		}
+	}
+
+	// Validate secrets & clear_secrets (secrets ONLY touch SecretStore, never config.json/agent.json).
+	for _, k := range req.ClearSecrets {
+		f, ok := schemaByKey[k]
+		if !ok || f.Type != "secret" {
+			return LocalPluginConfigResponse{}, nil, &localPluginBadRequestError{fmt.Sprintf("invalid secret key %q in clear_secrets", k)}
+		}
+		secretClears = append(secretClears, k)
+	}
+	for k, v := range req.Secrets {
+		f, ok := schemaByKey[k]
+		if !ok || f.Type != "secret" {
+			return LocalPluginConfigResponse{}, nil, &localPluginBadRequestError{fmt.Sprintf("invalid secret key %q", k)}
+		}
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return LocalPluginConfigResponse{}, nil, &localPluginBadRequestError{fmt.Sprintf("secret %q contains forbidden control character", k)}
+		}
+		if strings.TrimSpace(v) != "" {
+			secretUpdates[k] = strings.TrimSpace(v)
+		}
+	}
+
+	// 1) Persist secrets to 0600 secrets.json.
+	ns := m.secretNamespace(it.id)
+	if len(secretClears) > 0 && m.secrets != nil {
+		if err := m.secrets.DeleteKeys(ns, secretClears...); err != nil {
+			return LocalPluginConfigResponse{}, nil, fmt.Errorf("clear secrets: %w", err)
+		}
+	}
+	if len(secretUpdates) > 0 && m.secrets != nil {
+		if err := m.secrets.Update(ns, secretUpdates); err != nil {
+			return LocalPluginConfigResponse{}, nil, fmt.Errorf("save secrets: %w", err)
+		}
+	}
+
+	// 2) Atomically write non-secret config.json (0600), scrubbing any secret keys defensively.
+	if len(configUpdates) > 0 {
+		for k, v := range configUpdates {
+			existingCfg[k] = v
+		}
+		for _, f := range it.manifest.ConfigSchema {
+			if f.Type == "secret" {
+				delete(existingCfg, f.Key)
+			}
+		}
+		b, err := json.MarshalIndent(existingCfg, "", "  ")
+		if err != nil {
+			return LocalPluginConfigResponse{}, nil, err
+		}
+		b = append(b, '\n')
+		if err := writeFileAtomic0600(cfgPath, b); err != nil {
+			return LocalPluginConfigResponse{}, nil, fmt.Errorf("write config: %w", err)
+		}
+	}
+
+	// 3) Atomically update non-secret agent.json env for target == "agent_env".
+	if len(agentEnvUpdates) > 0 {
+		if err := m.updatePluginAgentEnv(it, agentEnvUpdates); err != nil {
+			return LocalPluginConfigResponse{}, nil, err
+		}
+	}
+
+	// 4) Optional restart for running services.
+	var updatedView *LocalPluginView
+	if req.ApplyRestart && it.manifest.Kind == "service" {
+		_, startCmd, stopCmd, restartCmd, _ := m.effectiveCommands(&it.manifest)
+		if len(restartCmd) > 0 {
+			_, _, _, _ = m.runPluginCmd(ctx, it, restartCmd, localPluginActionTimeout, nil)
+		} else if len(stopCmd) > 0 && len(startCmd) > 0 {
+			_, _, _, _ = m.runPluginCmd(ctx, it, stopCmd, localPluginActionTimeout, nil)
+			_, _, _, _ = m.runPluginCmd(ctx, it, startCmd, localPluginActionTimeout, nil)
+		}
+	}
+	if it.manifest.Kind == "provider" {
+		m.syncProviderRegistration(it)
+	}
+	m.invalidateCache(it.id)
+	probe := m.probeOne(ctx, it, true)
+	v := m.buildView(it, probe)
+	updatedView = &v
+	m.refreshSummaryAsync(ctx)
+
+	cfgResp, err := m.GetConfig(it.id)
+	if err != nil {
+		return LocalPluginConfigResponse{}, updatedView, err
+	}
+	return cfgResp, updatedView, nil
+}
+
+func (m *LocalPluginManager) updatePluginAgentEnv(it *discoveredLocalPlugin, updates map[string]string) error {
+	if it.manifest.AgentFile == "" {
+		return &localPluginBadRequestError{"agent_env target requires agent_file in plugin.json"}
+	}
+	agentPath, err := m.resolveSubSpecPath(it.manifest.AgentFile, it.resolvedDir)
+	if err != nil {
+		return &localPluginBadRequestError{err.Error()}
+	}
+	raw, err := os.ReadFile(agentPath)
+	if err != nil {
+		return fmt.Errorf("read agent_file: %w", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return fmt.Errorf("parse agent_file: %w", err)
+	}
+	envMap, _ := doc["env"].(map[string]any)
+	if envMap == nil {
+		envMap = map[string]any{}
+	}
+	for k, v := range updates {
+		if !pluginEnvKeyRe.MatchString(k) {
+			return &localPluginBadRequestError{fmt.Sprintf("invalid env key %q", k)}
+		}
+		if strings.TrimSpace(v) == "" {
+			delete(envMap, k)
+		} else {
+			envMap[k] = v
+		}
+	}
+	// Never keep secret fields inside agent.json.
+	for _, f := range it.manifest.ConfigSchema {
+		if f.Type == "secret" {
+			delete(envMap, f.Key)
+			if f.Env != "" {
+				delete(envMap, f.Env)
+			}
+		}
+	}
+	doc["env"] = envMap
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return writeFileAtomic0600(agentPath, b)
+}
+
+// ---------------------------------------------------------------- Logs
+
+func (m *LocalPluginManager) GetLogs(ctx context.Context, id string, reqLines int) (LocalPluginLogsResponse, error) {
+	it, err := m.findByID(id)
+	if err != nil {
+		return LocalPluginLogsResponse{}, err
+	}
+	_, _, _, _, logsSpec := m.effectiveCommands(&it.manifest)
+	if it.readOnly || logsSpec == nil {
+		return LocalPluginLogsResponse{}, &localPluginBadRequestError{"plugin does not declare a logs source"}
+	}
+	lines := reqLines
+	if lines <= 0 {
+		lines = clampLogLines(logsSpec.TailLines)
+	} else {
+		lines = clampLogLines(lines)
+	}
+
+	cfgPath, err := m.resolveConfigPath(it)
+	if err != nil {
+		return LocalPluginLogsResponse{}, err
+	}
+
+	var rawBytes []byte
+	var truncated bool
+	var source string
+
+	switch logsSpec.Type {
+	case "file":
+		logPath, err := m.resolveLogFilePath(logsSpec.Path, it, cfgPath)
+		if err != nil {
+			return LocalPluginLogsResponse{}, err
+		}
+		source = m.displayPath(logPath)
+		data, trunc, rerr := readTailBytes(logPath, localPluginMaxLogBytes)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				return LocalPluginLogsResponse{
+					Lines:     []string{},
+					Source:    source,
+					Truncated: false,
+					UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+				}, nil
+			}
+			return LocalPluginLogsResponse{}, fmt.Errorf("read log file: %w", rerr)
+		}
+		rawBytes = data
+		truncated = trunc
+
+	case "cmd":
+		source = strings.Join(logsSpec.Cmd, " ")
+		stdout, stderr, _, rerr := m.runPluginCmd(ctx, it, logsSpec.Cmd, localPluginLogsTimeout, map[string]string{
+			"{{lines}}": strconv.Itoa(lines),
+		})
+		if rerr != nil && len(stdout) == 0 {
+			errTxt := firstRedactedLine(m.secrets, stderr, 200)
+			if errTxt == "" {
+				errTxt = redactPluginText(m.secrets, rerr.Error())
+			}
+			return LocalPluginLogsResponse{}, errors.New(errTxt)
+		}
+		if len(stdout) > localPluginMaxLogBytes {
+			rawBytes = stdout[len(stdout)-localPluginMaxLogBytes:]
+			truncated = true
+		} else {
+			rawBytes = stdout
+		}
+	default:
+		return LocalPluginLogsResponse{}, &localPluginBadRequestError{"unsupported logs type"}
+	}
+
+	redacted := redactPluginText(m.secrets, string(rawBytes))
+	redacted = strings.ReplaceAll(redacted, "\r\n", "\n")
+	allLines := strings.Split(strings.TrimRight(redacted, "\n"), "\n")
+	if len(allLines) == 1 && allLines[0] == "" {
+		allLines = []string{}
+	}
+	if len(allLines) > lines {
+		allLines = allLines[len(allLines)-lines:]
+		truncated = true
+	}
+	return LocalPluginLogsResponse{
+		Lines:     allLines,
+		Source:    source,
+		Truncated: truncated,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+func readTailBytes(path string, maxBytes int64) ([]byte, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, false, errors.New("log path is not a regular file")
+	}
+	size := fi.Size()
+	if size == 0 {
+		return nil, false, nil
+	}
+	truncated := false
+	start := int64(0)
+	if size > maxBytes {
+		start = size - maxBytes
+		truncated = true
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, false, err
+	}
+	// If we started mid-line, drop the partial first line for readability.
+	if truncated {
+		if idx := bytes.IndexByte(data, '\n'); idx >= 0 && idx+1 < len(data) {
+			data = data[idx+1:]
+		}
+	}
+	return data, truncated, nil
+}
+
+// ---------------------------------------------------------------- Install preview & confirm (2-step)
+
+func validateSourceURLOrPath(raw, home string) (sourceType string, normalized string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", &localPluginBadRequestError{"source path or Git URL is required"}
+	}
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return "", "", &localPluginBadRequestError{"source contains forbidden control characters"}
+	}
+	if strings.HasPrefix(s, "-") {
+		return "", "", &localPluginBadRequestError{"source cannot start with '-'"}
+	}
+	low := strings.ToLower(s)
+	for _, bad := range []string{"http://", "file://", "ext::", "ftp://", "git://"} {
+		if strings.HasPrefix(low, bad) {
+			return "", "", &localPluginBadRequestError{fmt.Sprintf("unsupported or insecure source protocol (%s); only local paths, https://, ssh://, or git@ are allowed", bad)}
+		}
+	}
+	if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "ssh://") {
+		if strings.ContainsAny(s, " \t") {
+			return "", "", &localPluginBadRequestError{"Git URL cannot contain whitespace"}
+		}
+		u, uerr := url.Parse(s)
+		if uerr != nil || u.Host == "" {
+			return "", "", &localPluginBadRequestError{"invalid Git URL"}
+		}
+		if strings.HasPrefix(low, "https://") {
+			return "git_https", s, nil
+		}
+		return "git_ssh", s, nil
+	}
+	if localPluginGitAtRe.MatchString(s) {
+		return "git_ssh", s, nil
+	}
+	if strings.Contains(s, "://") {
+		return "", "", &localPluginBadRequestError{"unsupported URL scheme; only local paths, https://, ssh://, or git@ are allowed"}
+	}
+	// Local path: must be absolute or ~/...
+	if s == "~" || strings.HasPrefix(s, "~/") {
+		if home == "" {
+			return "", "", &localPluginBadRequestError{"cannot expand '~': home directory unavailable"}
+		}
+		s = expandIn(home, s)
+	} else if !filepath.IsAbs(s) {
+		return "", "", &localPluginBadRequestError{"local plugin source must be an absolute path or start with ~/"}
+	}
+	clean := filepath.Clean(s)
+	fi, serr := os.Stat(clean)
+	if serr != nil {
+		return "", "", &localPluginBadRequestError{"source path does not exist: " + serr.Error()}
+	}
+	if !fi.IsDir() {
+		return "", "", &localPluginBadRequestError{"local plugin source must be a directory"}
+	}
+	return "local", clean, nil
+}
+
+func validateGitRef(ref string) error {
+	if ref == "" {
+		return nil
+	}
+	if strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || !localPluginRefRe.MatchString(ref) {
+		return &localPluginBadRequestError{fmt.Sprintf("invalid git ref %q", ref)}
+	}
+	return nil
+}
+
+func (m *LocalPluginManager) pruneExpiredPreviewsLocked(now time.Time) {
+	for tok, pv := range m.previews {
+		if now.Sub(pv.createdAt) > localPluginPreviewTTL {
+			if pv.tempDir != "" {
+				_ = os.RemoveAll(pv.tempDir)
+			}
+			delete(m.previews, tok)
+		}
+	}
+}
+
+func (m *LocalPluginManager) collectPreviewCommands(mf *LocalPluginManifest) map[string][]string {
+	status, start, stop, restart, logs := m.effectiveCommands(mf)
+	cmds := map[string][]string{}
+	if len(mf.InstallCmd) > 0 {
+		cmds["install_cmd"] = slices.Clone(mf.InstallCmd)
+	}
+	if len(mf.UpdateCmd) > 0 {
+		cmds["update_cmd"] = slices.Clone(mf.UpdateCmd)
+	}
+	if len(mf.UninstallCmd) > 0 {
+		cmds["uninstall_cmd"] = slices.Clone(mf.UninstallCmd)
+	}
+	if len(status) > 0 {
+		cmds["status_cmd"] = slices.Clone(status)
+	}
+	if len(start) > 0 {
+		cmds["start_cmd"] = slices.Clone(start)
+	}
+	if len(stop) > 0 {
+		cmds["stop_cmd"] = slices.Clone(stop)
+	}
+	if len(restart) > 0 {
+		cmds["restart_cmd"] = slices.Clone(restart)
+	}
+	if logs != nil && logs.Type == "cmd" && len(logs.Cmd) > 0 {
+		cmds["logs_cmd"] = slices.Clone(logs.Cmd)
+	}
+	return cmds
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func randomHexToken(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (m *LocalPluginManager) stageSourceReadOnly(ctx context.Context, source, ref string) (sourceType, resolvedDir, tempDir, resolvedRef, commit string, err error) {
+	sourceType, norm, err := validateSourceURLOrPath(source, m.home)
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	ref = strings.TrimSpace(ref)
+	if err := validateGitRef(ref); err != nil {
+		return "", "", "", "", "", err
+	}
+
+	if sourceType == "local" {
+		commit = "local directory"
+		if gitDir, gerr := os.Stat(filepath.Join(norm, ".git")); gerr == nil && gitDir != nil {
+			if out, cerr := runGitReadOnly(ctx, norm, "rev-parse", "--short", "HEAD"); cerr == nil && strings.TrimSpace(out) != "" {
+				commit = strings.TrimSpace(out)
+			}
+			if out, cerr := runGitReadOnly(ctx, norm, "rev-parse", "--abbrev-ref", "HEAD"); cerr == nil && strings.TrimSpace(out) != "" {
+				resolvedRef = strings.TrimSpace(out)
+			}
+		}
+		return sourceType, norm, "", resolvedRef, commit, nil
+	}
+
+	// Git URL: shallow clone into isolated temp dir with strict protocol restrictions.
+	tmp, err := os.MkdirTemp("", "collie-plugin-preview-*")
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	cloneDir := filepath.Join(tmp, "repo")
+	args := []string{"clone", "--depth=1", "--single-branch", "--no-recurse-submodules"}
+	if ref != "" {
+		args = append(args, "--branch", ref)
+	}
+	args = append(args, "--", norm, cloneDir)
+	if _, err := runGitReadOnly(ctx, tmp, args...); err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", "", "", "", "", fmt.Errorf("git clone failed: %s", redactPluginText(m.secrets, err.Error()))
+	}
+	commit, _ = runGitReadOnly(ctx, cloneDir, "rev-parse", "--short", "HEAD")
+	commit = strings.TrimSpace(commit)
+	resolvedRef = ref
+	if resolvedRef == "" {
+		if b, berr := runGitReadOnly(ctx, cloneDir, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil {
+			resolvedRef = strings.TrimSpace(b)
+		}
+	}
+	return sourceType, cloneDir, tmp, resolvedRef, commit, nil
+}
+
+func runGitReadOnly(ctx context.Context, cwd string, args ...string) (string, error) {
+	tctx, cancel := context.WithTimeout(ctx, localPluginInstallTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, "git", args...)
+	cmd.Dir = cwd
+	configureCLIProcGroup(cmd)
+	cmd.Env = mergePluginEnv(os.Environ(), map[string]string{
+		"GIT_PROTOCOL_FROM_USER": "0",
+		"GIT_ALLOW_PROTOCOL":     "https:ssh",
+		"GIT_TERMINAL_PROMPT":    "0",
+		"GIT_CONFIG_NOSYSTEM":    "1",
+	})
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &outBuf, max: 64 * 1024}
+	cmd.Stderr = &limitedWriter{w: &errBuf, max: 32 * 1024}
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", errors.New(msg)
+	}
+	return outBuf.String(), nil
+}
+
+func (m *LocalPluginManager) scanStagedManifests(rootDir string) ([]*stagedPreviewItem, error) {
+	var manifestPaths []struct {
+		rel  string
+		full string
+	}
+	packFile := filepath.Join(rootDir, "collie-plugins.json")
+	if raw, err := os.ReadFile(packFile); err == nil {
+		if len(raw) > localPluginMaxManifestBytes {
+			return nil, &localPluginBadRequestError{"collie-plugins.json is too large"}
+		}
+		var pack localPluginPackManifest
+		if err := json.Unmarshal(raw, &pack); err != nil {
+			return nil, &localPluginBadRequestError{"parse collie-plugins.json: " + err.Error()}
+		}
+		if len(pack.Plugins) == 0 {
+			return nil, &localPluginBadRequestError{"collie-plugins.json lists no plugins"}
+		}
+		if len(pack.Plugins) > localPluginMaxPackCount {
+			return nil, &localPluginBadRequestError{fmt.Sprintf("too many plugins in pack (max %d)", localPluginMaxPackCount)}
+		}
+		for _, rel := range pack.Plugins {
+			rel = strings.TrimSpace(rel)
+			if rel == "" || filepath.IsAbs(rel) || hasPathTraversalSegment(rel) {
+				return nil, &localPluginBadRequestError{fmt.Sprintf("invalid plugin path %q in collie-plugins.json", rel)}
+			}
+			full := filepath.Clean(filepath.Join(rootDir, rel))
+			if !isWithinDir(full, rootDir) {
+				return nil, &localPluginBadRequestError{fmt.Sprintf("plugin path %q escapes repository root", rel)}
+			}
+			manifestPaths = append(manifestPaths, struct{ rel, full string }{rel: rel, full: full})
+		}
+	} else {
+		single := filepath.Join(rootDir, "plugin.json")
+		if _, serr := os.Stat(single); serr != nil {
+			return nil, &localPluginBadRequestError{"source directory contains neither plugin.json nor collie-plugins.json"}
+		}
+		manifestPaths = append(manifestPaths, struct{ rel, full string }{rel: "plugin.json", full: single})
+	}
+
+	var items []*stagedPreviewItem
+	seen := map[string]bool{}
+	for _, entry := range manifestPaths {
+		mf, _, err := loadLocalPluginManifestFile(entry.full, "")
+		if err != nil {
+			return nil, &localPluginBadRequestError{fmt.Sprintf("%s: %v", entry.rel, err)}
+		}
+		if seen[mf.ID] {
+			return nil, &localPluginBadRequestError{fmt.Sprintf("duplicate plugin id %q in source", mf.ID)}
+		}
+		seen[mf.ID] = true
+		hash, err := fileSHA256Hex(entry.full)
+		if err != nil {
+			return nil, err
+		}
+		subpath := filepath.Dir(entry.rel)
+		if subpath == "." {
+			subpath = ""
+		}
+		items = append(items, &stagedPreviewItem{
+			id:             mf.ID,
+			srcDir:         filepath.Dir(entry.full),
+			subpath:        subpath,
+			manifestPath:   entry.full,
+			manifestSHA256: hash,
+			manifest:       mf,
+		})
+	}
+	return items, nil
+}
+
+// PreviewInstall performs Step 1 read-only inspection without executing any scripts.
+func (m *LocalPluginManager) PreviewInstall(ctx context.Context, source, ref string) (LocalPluginPreviewResponse, error) {
+	return m.createPreview(ctx, source, ref, "")
+}
+
+func (m *LocalPluginManager) createPreview(ctx context.Context, source, ref, forPlugin string) (LocalPluginPreviewResponse, error) {
+	sourceType, resolvedDir, tempDir, resolvedRef, commit, err := m.stageSourceReadOnly(ctx, source, ref)
+	if err != nil {
+		return LocalPluginPreviewResponse{}, err
+	}
+	staged, err := m.scanStagedManifests(resolvedDir)
+	if err != nil {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+		return LocalPluginPreviewResponse{}, err
+	}
+
+	// Build existing version lookup for UI "will upgrade" hints.
+	existingByID := map[string]string{}
+	existingItems, _ := m.discover()
+	for _, ex := range existingItems {
+		if !ex.readOnly {
+			existingByID[ex.id] = ex.manifest.Version
+		}
+	}
+
+	tok, err := randomHexToken(24)
+	if err != nil {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+		return LocalPluginPreviewResponse{}, err
+	}
+
+	pv := &pendingPluginPreview{
+		token:      tok,
+		source:     strings.TrimSpace(source),
+		sourceType: sourceType,
+		ref:        resolvedRef,
+		commit:     commit,
+		tempDir:    tempDir,
+		createdAt:  time.Now(),
+		forPlugin:  forPlugin,
+		items:      map[string]*stagedPreviewItem{},
+	}
+
+	respPlugins := make([]LocalPluginPreviewManifest, 0, len(staged))
+	for _, st := range staged {
+		if forPlugin != "" && st.id != forPlugin {
+			continue
+		}
+		pv.items[st.id] = st
+		exVer, already := existingByID[st.id]
+		respPlugins = append(respPlugins, LocalPluginPreviewManifest{
+			ID:               st.id,
+			Name:             st.manifest.Name,
+			Subtitle:         st.manifest.Subtitle,
+			Description:      st.manifest.Description,
+			Kind:             st.manifest.Kind,
+			Version:          st.manifest.Version,
+			Icon:             orStr(st.manifest.Icon, defaultIconForKind(st.manifest.Kind)),
+			TargetDir:        m.displayPath(filepath.Join(m.pluginsRoot(), st.id)),
+			AlreadyInstalled: already,
+			ExistingVersion:  exVer,
+			ManifestSHA256:   st.manifestSHA256,
+			Commands:         m.collectPreviewCommands(&st.manifest),
+			ConfigSchema:     st.manifest.ConfigSchema,
+		})
+	}
+	if len(respPlugins) == 0 {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+		return LocalPluginPreviewResponse{}, &localPluginNotFoundError{fmt.Sprintf("plugin %q not found in source", forPlugin)}
+	}
+
+	m.mu.Lock()
+	m.pruneExpiredPreviewsLocked(time.Now())
+	m.previews[tok] = pv
+	m.mu.Unlock()
+
+	return LocalPluginPreviewResponse{
+		PreviewToken: tok,
+		SourceType:   sourceType,
+		ResolvedRef:  resolvedRef,
+		Commit:       commit,
+		Plugins:      respPlugins,
+	}, nil
+}
+
+func (m *LocalPluginManager) takePreview(token string) (*pendingPluginPreview, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, &localPluginBadRequestError{"preview_token is required"}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredPreviewsLocked(time.Now())
+	pv, ok := m.previews[token]
+	if !ok {
+		return nil, &localPluginBadRequestError{"preview_token is invalid or expired; please preview again"}
+	}
+	delete(m.previews, token)
+	return pv, nil
+}
+
+func copyPluginDirSafely(srcRoot, dstRoot string) error {
+	srcEval, err := filepath.EvalSymlinks(srcRoot)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dstRoot, 0o700); err != nil {
+		return err
+	}
+	return filepath.WalkDir(srcEval, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcEval, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		base := filepath.Base(path)
+		if base == ".git" || base == ".meta.json" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		dst := filepath.Join(dstRoot, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			// Disallow symlinks that escape the staged plugin directory.
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil || !isWithinDir(resolved, srcEval) {
+				return fmt.Errorf("refusing symlink %q escaping plugin root", rel)
+			}
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(target, dst)
+		}
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		perm := info.Mode().Perm() &^ 0o022 // strip group/world write bits for safety
+		if perm&0o400 == 0 {
+			perm |= 0o600
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return os.Chmod(dst, perm)
+	})
+}
+
+func (m *LocalPluginManager) installStagedItem(ctx context.Context, pv *pendingPluginPreview, st *stagedPreviewItem, isUpdate bool) (LocalPluginView, string, error) {
+	// Re-verify manifest digest matches preview to prevent TOCTOU tampering.
+	curHash, err := fileSHA256Hex(st.manifestPath)
+	if err != nil {
+		return LocalPluginView{}, "", fmt.Errorf("read staged manifest: %w", err)
+	}
+	if curHash != st.manifestSHA256 {
+		return LocalPluginView{}, "", &localPluginConflictError{"manifest changed since preview; please re-run preview"}
+	}
+
+	lk := m.lockFor(st.id)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if err := os.MkdirAll(m.pluginsRoot(), 0o700); err != nil {
+		return LocalPluginView{}, "", err
+	}
+	targetDir := filepath.Join(m.pluginsRoot(), st.id)
+
+	// Preserve existing config.json (or restore from uninstall backup if absent).
+	var preservedConfig []byte
+	existingCfgPath := filepath.Join(targetDir, "config.json")
+	if b, err := os.ReadFile(existingCfgPath); err == nil {
+		preservedConfig = b
+	} else {
+		backupPath := filepath.Join(m.configBackupsRoot(), st.id+".config.json")
+		if b, err := os.ReadFile(backupPath); err == nil {
+			preservedConfig = b
+		}
+	}
+
+	// Preserve existing installed_at & disabled flags if upgrading.
+	oldMeta := readLocalPluginMeta(targetDir)
+
+	// Stage copy into sibling temp dir then atomically swap in.
+	stageDir, err := os.MkdirTemp(m.pluginsRoot(), ".stage-"+st.id+"-*")
+	if err != nil {
+		return LocalPluginView{}, "", err
+	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+	if err := copyPluginDirSafely(st.srcDir, stageDir); err != nil {
+		return LocalPluginView{}, "", fmt.Errorf("stage plugin files: %w", err)
+	}
+	if preservedConfig != nil {
+		if err := writeFileAtomic0600(filepath.Join(stageDir, "config.json"), preservedConfig); err != nil {
+			return LocalPluginView{}, "", fmt.Errorf("preserve config.json: %w", err)
+		}
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	installedAt := oldMeta.InstalledAt
+	if installedAt == "" {
+		installedAt = nowStr
+	}
+	newMeta := LocalPluginMeta{
+		Managed:     true,
+		Source:      pv.source,
+		SourceType:  pv.sourceType,
+		Ref:         pv.ref,
+		Commit:      pv.commit,
+		Subpath:     st.subpath,
+		InstalledAt: installedAt,
+		UpdatedAt:   nowStr,
+		Disabled:    oldMeta.Disabled,
+	}
+	if err := writeLocalPluginMeta(stageDir, newMeta); err != nil {
+		return LocalPluginView{}, "", fmt.Errorf("write .meta.json: %w", err)
+	}
+
+	// Atomic swap (with backup rollback if final rename fails).
+	var oldSwap string
+	if lfi, err := os.Lstat(targetDir); err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(targetDir); err != nil {
+				return LocalPluginView{}, "", err
+			}
+		} else {
+			oldSwap = filepath.Join(m.pluginsRoot(), fmt.Sprintf(".old-%s-%d", st.id, time.Now().UnixNano()))
+			if err := os.Rename(targetDir, oldSwap); err != nil {
+				return LocalPluginView{}, "", err
+			}
+		}
+	}
+	if err := os.Rename(stageDir, targetDir); err != nil {
+		if oldSwap != "" {
+			_ = os.Rename(oldSwap, targetDir)
+		}
+		return LocalPluginView{}, "", err
+	}
+	cleanupStage = false
+	if oldSwap != "" {
+		_ = os.RemoveAll(oldSwap)
+	}
+
+	// Run optional install_cmd / update_cmd lifecycle hook after landing files.
+	it, err := m.findByID(st.id)
+	if err != nil {
+		return LocalPluginView{}, "", err
+	}
+	var hookOut string
+	hookCmd := it.manifest.InstallCmd
+	if isUpdate && len(it.manifest.UpdateCmd) > 0 {
+		hookCmd = it.manifest.UpdateCmd
+	}
+	if len(hookCmd) > 0 {
+		stdout, stderr, _, rerr := m.runPluginCmd(ctx, it, hookCmd, localPluginInstallTimeout, nil)
+		hookOut = firstRedactedLine(m.secrets, stdout, 200)
+		if rerr != nil {
+			errTxt := firstRedactedLine(m.secrets, stderr, 200)
+			if errTxt == "" {
+				errTxt = redactPluginText(m.secrets, rerr.Error())
+			}
+			return LocalPluginView{}, hookOut, fmt.Errorf("lifecycle hook failed: %s", errTxt)
+		}
+	}
+
+	m.syncProviderRegistration(it)
+	m.invalidateCache(it.id)
+	probe := m.probeOne(ctx, it, true)
+	view := m.buildView(it, probe)
+	m.refreshSummaryAsync(ctx)
+	return view, hookOut, nil
+}
+
+// ConfirmInstall executes Step 2 after explicit human review and confirmation.
+func (m *LocalPluginManager) ConfirmInstall(ctx context.Context, req LocalPluginInstallRequest) ([]LocalPluginView, string, error) {
+	pv, err := m.takePreview(req.PreviewToken)
+	if err != nil {
+		return nil, "", err
+	}
+	if pv.tempDir != "" {
+		defer os.RemoveAll(pv.tempDir)
+	}
+	if pv.forPlugin != "" {
+		return nil, "", &localPluginBadRequestError{"preview_token belongs to an update flow, not install"}
+	}
+
+	selected := req.SelectedIDs
+	if len(selected) == 0 {
+		for id := range pv.items {
+			selected = append(selected, id)
+		}
+		sort.Strings(selected)
+	}
+
+	var installed []LocalPluginView
+	var outputs []string
+	for _, rawID := range selected {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		st := pv.items[id]
+		if st == nil {
+			return installed, strings.Join(outputs, "\n"), &localPluginBadRequestError{fmt.Sprintf("selected plugin %q was not part of this preview", rawID)}
+		}
+		v, out, err := m.installStagedItem(ctx, pv, st, false)
+		if err != nil {
+			return installed, strings.Join(outputs, "\n"), err
+		}
+		installed = append(installed, v)
+		if out != "" {
+			outputs = append(outputs, out)
+		}
+	}
+	return installed, strings.Join(outputs, "\n"), nil
+}
+
+// ---------------------------------------------------------------- Update
+
+func (m *LocalPluginManager) Update(ctx context.Context, id string, req LocalPluginUpdateRequest) (LocalPluginUpdateResponse, error) {
+	it, err := m.findByID(id)
+	if err != nil {
+		return LocalPluginUpdateResponse{}, err
+	}
+	if it.readOnly {
+		return LocalPluginUpdateResponse{}, &localPluginConflictError{fmt.Sprintf("plugin %q is read-only (%s)", it.id, it.legacySource)}
+	}
+	if !it.meta.Managed || strings.TrimSpace(it.meta.Source) == "" {
+		return LocalPluginUpdateResponse{}, &localPluginBadRequestError{"plugin has no recorded installation source for update"}
+	}
+
+	// Step 1: dry_run check & diff preview.
+	if req.DryRun || strings.TrimSpace(req.PreviewToken) == "" {
+		pvResp, err := m.createPreview(ctx, it.meta.Source, it.meta.Ref, it.id)
+		if err != nil {
+			return LocalPluginUpdateResponse{}, err
+		}
+		mf := pvResp.Plugins[0]
+		hasUpdate := mf.Version != it.manifest.Version || (pvResp.Commit != "" && it.meta.Commit != "" && pvResp.Commit != it.meta.Commit)
+		return LocalPluginUpdateResponse{
+			HasUpdate:      hasUpdate,
+			CurrentVersion: it.manifest.Version,
+			LatestVersion:  mf.Version,
+			CurrentCommit:  it.meta.Commit,
+			LatestCommit:   pvResp.Commit,
+			PreviewToken:   pvResp.PreviewToken,
+			Manifest:       &mf,
+		}, nil
+	}
+
+	// Step 2: apply confirmed update.
+	pv, err := m.takePreview(req.PreviewToken)
+	if err != nil {
+		return LocalPluginUpdateResponse{}, err
+	}
+	if pv.tempDir != "" {
+		defer os.RemoveAll(pv.tempDir)
+	}
+	if pv.forPlugin != it.id {
+		return LocalPluginUpdateResponse{}, &localPluginBadRequestError{"preview_token does not match target plugin"}
+	}
+	st := pv.items[it.id]
+	if st == nil {
+		return LocalPluginUpdateResponse{}, &localPluginNotFoundError{"staged plugin missing from preview"}
+	}
+	view, out, err := m.installStagedItem(ctx, pv, st, true)
+	if err != nil {
+		return LocalPluginUpdateResponse{}, err
+	}
+	return LocalPluginUpdateResponse{
+		HasUpdate:      false,
+		CurrentVersion: view.Version,
+		LatestVersion:  view.Version,
+		CurrentCommit:  pv.commit,
+		LatestCommit:   pv.commit,
+		Plugin:         &view,
+		Output:         out,
+	}, nil
+}
+
+// ---------------------------------------------------------------- Uninstall
+
+func (m *LocalPluginManager) Uninstall(ctx context.Context, id string, keepConfig bool) error {
+	it, err := m.findByID(id)
+	if err != nil {
+		return err
+	}
+	if it.readOnly {
+		return &localPluginConflictError{fmt.Sprintf("只读投影项不可通过界面卸载，请手动管理文件：%s", it.legacySource)}
+	}
+	lk := m.lockFor(it.id)
+	lk.Lock()
+	defer lk.Unlock()
+
+	// Verify target path is strictly a direct child of ~/.collie/plugins/.
+	expectedDir := filepath.Join(m.pluginsRoot(), it.id)
+	if filepath.Clean(it.dir) != filepath.Clean(expectedDir) {
+		return &localPluginBadRequestError{"refusing to uninstall path outside ~/.collie/plugins/"}
+	}
+
+	// Best-effort stop running service first.
+	_, _, stopCmd, _, _ := m.effectiveCommands(&it.manifest)
+	if len(stopCmd) > 0 && it.permError == "" {
+		_, _, _, _ = m.runPluginCmd(ctx, it, stopCmd, localPluginActionTimeout, nil)
+	}
+
+	// Run optional uninstall_cmd before removing files.
+	if len(it.manifest.UninstallCmd) > 0 && it.permError == "" {
+		_, stderr, _, rerr := m.runPluginCmd(ctx, it, it.manifest.UninstallCmd, localPluginInstallTimeout, nil)
+		if rerr != nil {
+			errTxt := firstRedactedLine(m.secrets, stderr, 200)
+			if errTxt == "" {
+				errTxt = redactPluginText(m.secrets, rerr.Error())
+			}
+			return fmt.Errorf("uninstall_cmd failed: %s", errTxt)
+		}
+	}
+
+	cfgPath, cfgErr := m.resolveConfigPath(it)
+	backupPath := filepath.Join(m.configBackupsRoot(), it.id+".config.json")
+	if keepConfig {
+		if cfgErr == nil && isWithinDir(cfgPath, it.resolvedDir) {
+			if b, err := os.ReadFile(cfgPath); err == nil {
+				_ = writeFileAtomic0600(backupPath, b)
+			}
+		}
+	} else {
+		_ = os.Remove(backupPath)
+		if cfgErr == nil && (isWithinDir(cfgPath, it.resolvedDir) || isWithinDir(cfgPath, m.collieDir)) {
+			_ = os.Remove(cfgPath)
+		}
+		if m.secrets != nil {
+			_ = m.secrets.Delete(m.secretNamespace(it.id))
+		}
+	}
+
+	// Remove symlink (unlink only, NEVER delete symlink target) or managed directory.
+	lfi, err := os.Lstat(expectedDir)
+	if err != nil {
+		return err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(expectedDir); err != nil {
+			return err
+		}
+	} else {
+		if !it.meta.Managed {
+			// Verify directory only sits under ~/.collie/plugins/<id> and remove safely.
+			if !isWithinDir(expectedDir, m.pluginsRoot()) {
+				return &localPluginBadRequestError{"refusing to delete unmanaged directory outside plugins root"}
+			}
+		}
+		if err := os.RemoveAll(expectedDir); err != nil {
+			return err
+		}
+	}
+
+	if m.integrations != nil && it.manifest.Kind == "provider" {
+		m.integrations.Unregister(it.id)
+	}
+	m.invalidateCache(it.id)
+	m.refreshSummaryAsync(ctx)
+	return nil
+}
+
+// ---------------------------------------------------------------- Zero-breaking provider & agent bridge integration
+
+func (m *LocalPluginManager) loadProviderSpec(it *discoveredLocalPlugin) (*CLIProvider, error) {
+	if it.manifest.Provider != nil {
+		spec := *it.manifest.Provider
+		if spec.Kind == "" {
+			spec.Kind = it.id
+		}
+		if spec.Name == "" {
+			spec.Name = it.manifest.Name
+		}
+		return buildCLIProviderFromSpec(spec, it.manifestPath)
+	}
+	if it.manifest.ProviderFile != "" {
+		p, err := m.resolveSubSpecPath(it.manifest.ProviderFile, it.resolvedDir)
+		if err != nil {
+			return nil, err
+		}
+		return loadCLIProvider(p)
+	}
+	return nil, nil
+}
+
+func (m *LocalPluginManager) loadAgentSpec(it *discoveredLocalPlugin) (*AgentPluginSpec, error) {
+	if it.manifest.Agent != nil {
+		spec := *it.manifest.Agent
+		if spec.ID == "" && spec.Kind == "" {
+			spec.ID = it.id
+		}
+		if spec.Label == "" && spec.Name == "" {
+			spec.Label = it.manifest.Name
+		}
+		if err := normalizeAndValidatePluginSpec(&spec); err != nil {
+			return nil, err
+		}
+		spec.SourceFile = filepath.Join("plugins", it.id, "plugin.json")
+		return &spec, nil
+	}
+	if it.manifest.AgentFile != "" {
+		p, err := m.resolveSubSpecPath(it.manifest.AgentFile, it.resolvedDir)
+		if err != nil {
+			return nil, err
+		}
+		spec, err := loadAgentPluginFile(p)
+		if err != nil {
+			return nil, err
+		}
+		spec.SourceFile = filepath.Join("plugins", it.id, filepath.Base(p))
+		return spec, nil
+	}
+	return nil, nil
+}
+
+func (m *LocalPluginManager) syncProviderRegistration(it *discoveredLocalPlugin) {
+	if m.integrations == nil || it.manifest.Kind != "provider" {
+		return
+	}
+	if it.meta.Disabled {
+		m.integrations.Unregister(it.id)
+		return
+	}
+	cp, err := m.loadProviderSpec(it)
+	if err != nil || cp == nil {
+		return
+	}
+	m.integrations.Register(newGitForgeAdapter(m.integrations.sp, m.integrations, cp))
+	m.integrations.Reload(it.id)
+}
+
+// discoverPluginCLIProviders scans <collieDir>/plugins/<id>/plugin.json for enabled
+// kind=="provider" plugins so DiscoverCLIProviders stays 100% compatible with both layouts.
+func discoverPluginCLIProviders(collieDir string) []*CLIProvider {
+	if strings.TrimSpace(collieDir) == "" {
+		return nil
+	}
+	home, _ := os.UserHomeDir()
+	mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+	root := mgr.pluginsRoot()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	var out []*CLIProvider
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		entryPath := filepath.Join(root, name)
+		resolved, err := filepath.EvalSymlinks(entryPath)
+		if err != nil {
+			continue
+		}
+		fi, err := os.Stat(resolved)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		mf, permErr, err := loadLocalPluginManifestFile(filepath.Join(resolved, "plugin.json"), name)
+		if err != nil || permErr != "" || mf.Kind != "provider" {
+			continue
+		}
+		meta := readLocalPluginMeta(resolved)
+		if meta.Disabled {
+			continue
+		}
+		it := &discoveredLocalPlugin{
+			id:           mf.ID,
+			dir:          entryPath,
+			resolvedDir:  resolved,
+			manifestPath: filepath.Join(resolved, "plugin.json"),
+			manifest:     mf,
+			meta:         meta,
+		}
+		cp, err := mgr.loadProviderSpec(it)
+		if err != nil {
+			log.Printf("skip plugin provider %s: %v", name, err)
+			continue
+		}
+		if cp != nil {
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+// discoverPluginAgentSpecs scans <collieDir>/plugins/<id>/plugin.json for enabled
+// kind=="bridge" plugins so DiscoverAgentPlugins supports both agents/*.json and plugins/<id>/.
+func discoverPluginAgentSpecs(collieDir string) ([]*AgentPluginSpec, []AgentPluginError) {
+	if strings.TrimSpace(collieDir) == "" {
+		return nil, nil
+	}
+	home, _ := os.UserHomeDir()
+	mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+	root := mgr.pluginsRoot()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, nil
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	var out []*AgentPluginSpec
+	var errs []AgentPluginError
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		entryPath := filepath.Join(root, name)
+		resolved, err := filepath.EvalSymlinks(entryPath)
+		if err != nil {
+			continue
+		}
+		fi, err := os.Stat(resolved)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		mfPath := filepath.Join(resolved, "plugin.json")
+		mf, permErr, err := loadLocalPluginManifestFile(mfPath, name)
+		if err != nil || permErr != "" || mf.Kind != "bridge" {
+			continue
+		}
+		meta := readLocalPluginMeta(resolved)
+		if meta.Disabled {
+			continue
+		}
+		it := &discoveredLocalPlugin{
+			id:           mf.ID,
+			dir:          entryPath,
+			resolvedDir:  resolved,
+			manifestPath: mfPath,
+			manifest:     mf,
+			meta:         meta,
+		}
+		spec, err := mgr.loadAgentSpec(it)
+		if err != nil {
+			errs = append(errs, AgentPluginError{File: filepath.Join("plugins", name, "plugin.json"), Error: err.Error()})
+			continue
+		}
+		if spec != nil {
+			out = append(out, spec)
+		}
+	}
+	return out, errs
+}
+
+// pluginSecretEnvLookup returns secret env vars declared for a bridge plugin in secrets.json.
+func pluginSecretEnvLookup(collieDir, pluginID string) map[string]string {
+	if collieDir == "" || pluginID == "" {
+		return nil
+	}
+	ss, err := openSecretStore(collieDir)
+	if err != nil || ss == nil {
+		return nil
+	}
+	home, _ := os.UserHomeDir()
+	mgr := newLocalPluginManager(collieDir, home, ss, nil, nil)
+	it, err := mgr.findByID(pluginID)
+	if err != nil || it.readOnly {
+		return nil
+	}
+	return mgr.secretEnvForPlugin(pluginID, it.manifest.ConfigSchema)
+}

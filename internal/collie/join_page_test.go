@@ -360,9 +360,11 @@ assert.deepEqual(runV2.J.extractInviteFromInput("collie-peer://v1/" + v1B64), { 
   assert.ok(runMob.getEl("join-toast-msg").textContent.includes("狗友"), "toast guides back to Collie peer modal");
   assert.equal(runMob.getEl("mobile-copy-guide").hidden, false, "inline copy guide remains visible");
 
-  // Rejects web+collie:// and 127.0.0.1 in mobile custom URL input
+  // Rejects web+collie:// and 127.0.0.1 / [::1] in mobile custom URL input, and accepts bracketed IPv6 literals
   assert.equal(runMob.J.normalizeUserHubUrl("web+collie://").ok, false, "mobile rejects web+collie://");
   assert.equal(runMob.J.normalizeUserHubUrl("http://127.0.0.1:7788").ok, false, "mobile rejects 127.0.0.1");
+  assert.equal(runMob.J.normalizeUserHubUrl("http://[::1]:7788").ok, false, "mobile rejects [::1]");
+  assert.deepEqual(runMob.J.normalizeUserHubUrl("[2001:db8::42]:7788"), { ok: true, normalized: "http://[2001:db8::42]:7788" }, "mobile accepts bracketed IPv6 literal");
 
   // Saving LAN/Tailscale URL remembers it & transitions live to direct http(s) launch + secondary copy button
   runMob.getEl("hub-url").value = "192.168.1.42:7788";

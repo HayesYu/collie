@@ -169,8 +169,8 @@ const instrumented = appSrc.replace(
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
 
-// Extract & parse all supported formats: v1 legacy + v2 compact + web+collie:// PWA protocol handler
-const v2Obj = { h: "hub_alice001", n: "Alice的边牧", a: ["100.64.1.2:7788", "https://hub.example.com"], t: "aBcDeFgHiJkLmNoPqRsTuV" };
+// Extract & parse all supported formats: v1 legacy + v2 compact (including dual-stack IPv6 literals) + web+collie:// PWA protocol handler
+const v2Obj = { h: "hub_alice001", n: "Alice的边牧", a: ["100.64.1.2:7788", "[2001:db8::1]:7788", "https://hub.example.com"], t: "aBcDeFgHiJkLmNoPqRsTuV" };
 const b64V2 = Buffer.from(JSON.stringify(v2Obj)).toString("base64url");
 const canonicalV2 = "collie-peer://v2/" + b64V2;
 const joinUrlV2 = "https://lihuanyu0w0.github.io/collie/join/#2." + b64V2;
@@ -208,7 +208,7 @@ for (const sample of [
   assert.equal(parsed.payload.hub_name, "Alice的边牧");
   assert.equal(parsed.payload.code, "aBcDeFgHiJkLmNoPqRsTuV");
   assert.equal(parsed.payload.kind, "card");
-  assert.deepEqual(parsed.payload.addrs, ["http://100.64.1.2:7788", "https://hub.example.com"]);
+  assert.deepEqual(parsed.payload.addrs, ["http://100.64.1.2:7788", "http://[2001:db8::1]:7788", "https://hub.example.com"]);
 }
 assert.equal(T.peerInviteJoinURL({ invite_code: canonicalV2 }), joinUrlV2, "v2 fallback join URL must use #2.<b64>");
 

@@ -539,12 +539,20 @@ func (sp *Super) archiveWorkerSession(wk *Worker, subs []string, reason string, 
 	if title == "" {
 		title = clip(firstLine(wk.Task), 80)
 	}
+	machine := workerMachineID(wk)
 	sp.s.remember(&Ended{
-		Kind: kind, Machine: workerMachineID(wk), Cwd: wk.Cwd, Title: title,
+		Kind: kind, Machine: machine, Cwd: wk.Cwd, Title: title,
 		Name: wk.Name, Label: wk.Label, Model: model, Effort: effort,
 		Thread: wk.Thread, CreatedBy: wk.CreatedBy, Subscribers: subs,
 		Reason: reason, Session: wk.Session, Ended: now,
 	})
+	if machine == "" {
+		sp.s.excludeSession(kind, wk.Session)
+	} else if key := sessionExcludeKey(kind, wk.Session); key != "" {
+		go sp.s.syncRemotePaneContext(context.Background(), machine, nodePaneContext{
+			ExcludeSessions: []string{key},
+		})
+	}
 }
 
 func (sp *Super) finalizeHibernatedWorker(name, reason string, fault bool, now time.Time) {
@@ -557,6 +565,7 @@ func (sp *Super) finalizeHibernatedWorker(name, reason string, fault bool, now t
 	wkCopy, subs := *w, sp.workerSubscribersLocked(name)
 	sp.recordRecentlyClosedPaneLocked(w.PaneID, now)
 	sp.mu.Unlock()
+	sp.forgetWorkerTranscripts(name)
 
 	if !fault && strings.TrimSpace(wkCopy.Session) != "" {
 		sp.archiveWorkerSession(&wkCopy, subs, "hibernated", now)

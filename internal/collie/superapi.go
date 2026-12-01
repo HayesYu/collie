@@ -77,6 +77,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/integrations/feishu/reply", s.superFeishuReply)
 	api("POST /api/super/integrations/{kind}/comment", s.superForgeComment)
 	api("POST /api/super/notify/test", s.superTestNotify)
+	s.localPluginRoutes(mux)
 	mux.HandleFunc("POST /hooks/{source}", s.webhook)
 }
 
@@ -133,6 +134,8 @@ type superView struct {
 	IntegrationsSummary *IntegrationsSummary `json:"integrations_summary,omitempty"`
 	// PeersSummary: live counts of paired peer hubs for UI card & SSE updates.
 	PeersSummary *PeersSummary `json:"peers_summary,omitempty"`
+	// PluginsSummary: cached counts of local plugins for sidebar & UI badges.
+	PluginsSummary *LocalPluginsSummary `json:"plugins_summary,omitempty"`
 }
 
 type followView struct {
@@ -176,6 +179,11 @@ func slimEndedWorkerView(cp *Worker) {
 func (s *Server) superState(ctx context.Context) superView {
 	sp := s.sup
 	live, _ := sp.liveAgents(ctx)
+	var pluginsSum *LocalPluginsSummary
+	if sp.plugins != nil {
+		ps := sp.plugins.Summary()
+		pluginsSum = &ps
+	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Status: "asleep"}, Paused: sp.st.Settings.Paused}
@@ -275,6 +283,9 @@ func (s *Server) superState(ctx context.Context) superView {
 		psum := sp.peers.Summary()
 		v.PeersSummary = &psum
 	}
+	if pluginsSum != nil {
+		v.PluginsSummary = pluginsSum
+	}
 	hasQueuedChat := false
 	for _, t := range sp.st.Triggers {
 		if t.Status == "queued" {
@@ -337,20 +348,28 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text          string `json:"text"`
-		Machine       string `json:"machine"` // where to dispatch this time, "" = the default
-		Kind          string `json:"kind"`
-		Model         string `json:"model"`
-		Effort        string `json:"effort"`
-		Re            string `json:"re"`             // a message of Collie's this answers
-		ReplyTo       string `json:"reply_to"`       // optional alias for re
-		Pick          bool   `json:"pick"`           // true when tapping a --opt button: collapse card in-place without a user bubble
-		InPlace       bool   `json:"in_place"`       // true when replying to an earlier message while scrolled up: settle under target & thread without a main-bottom bubble
-		ClientMsgID   string `json:"client_msg_id"`  // optional client idempotency token
-		SourceLabel   string `json:"source_label"`   // optional external origin badge label (e.g. "Bridge · #ops")
-		SourceURL     string `json:"source_url"`     // optional http(s):// or native app scheme:// link to the original external message
-		SourceHandoff bool   `json:"source_handoff"` // optional hint that source_url hands off to an external app so stub tabs auto-close
-		SourceContext string `json:"source_context"` // optional hidden external context delivered to Router before the message (never shown in UI bubble)
+		Text            string             `json:"text"`
+		Machine         string             `json:"machine"` // where to dispatch this time, "" = the default
+		Kind            string             `json:"kind"`
+		Model           string             `json:"model"`
+		Effort          string             `json:"effort"`
+		Re              string             `json:"re"`                // a message of Collie's this answers
+		ReplyTo         string             `json:"reply_to"`          // optional alias for re
+		Pick            bool               `json:"pick"`              // true when tapping a --opt button: collapse card in-place without a user bubble
+		InPlace         bool               `json:"in_place"`          // true when replying to an earlier message while scrolled up: settle under target & thread without a main-bottom bubble
+		ClientMsgID     string             `json:"client_msg_id"`     // optional client idempotency token
+		SourceLabel     string             `json:"source_label"`      // optional external origin badge label (e.g. "Bridge · #ops")
+		SourceURL       string             `json:"source_url"`        // optional http(s):// or native app scheme:// link to the original external message
+		SourceHandoff   bool               `json:"source_handoff"`    // optional hint that source_url hands off to an external app so stub tabs auto-close
+		SourceContext   string             `json:"source_context"`    // optional hidden external context delivered to Router before the message (never shown in UI bubble)
+		SourceChannel   string             `json:"source_channel"`    // optional external channel identifier (e.g. "feishu")
+		SourceChatID    string             `json:"source_chat_id"`    // optional external chat/group ID for outbound topic anchoring
+		SourceChatType  string             `json:"source_chat_type"`  // optional chat type ("p2p" | "group")
+		SourceMessageID string             `json:"source_message_id"` // optional external message ID to anchor replies to
+		SourceRootID    string             `json:"source_root_id"`    // optional external thread root message ID
+		SourceThreadID  string             `json:"source_thread_id"`  // optional external thread/topic ID
+		SourceOpenID    string             `json:"source_open_id"`    // optional sender open_id for outbound mention targeting
+		ReplyTarget     *FeishuOriginInput `json:"reply_target"`      // optional structured reply-target anchor (alias for source_* anchor fields)
 	}
 	if !decode(w, r, &body) || strings.TrimSpace(body.Text) == "" {
 		if strings.TrimSpace(body.Text) == "" {
@@ -374,6 +393,32 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	srcContext := cleanSourceContext(body.SourceContext)
 	now := time.Now()
 	sp := s.sup
+	var originIn FeishuOriginInput
+	if body.ReplyTarget != nil {
+		originIn = *body.ReplyTarget
+	}
+	if v := strings.TrimSpace(body.SourceChannel); v != "" {
+		originIn.Channel = v
+	}
+	if v := strings.TrimSpace(body.SourceChatID); v != "" {
+		originIn.ChatID = v
+	}
+	if v := strings.TrimSpace(body.SourceChatType); v != "" {
+		originIn.ChatType = v
+	}
+	if v := strings.TrimSpace(body.SourceMessageID); v != "" {
+		originIn.MessageID = v
+	}
+	if v := strings.TrimSpace(body.SourceRootID); v != "" {
+		originIn.RootID = v
+	}
+	if v := strings.TrimSpace(body.SourceThreadID); v != "" {
+		originIn.ThreadID = v
+	}
+	if v := strings.TrimSpace(body.SourceOpenID); v != "" {
+		originIn.OpenID = v
+	}
+	feishuOrigin, hasFeishuOrigin := normalizeFeishuOriginInput(originIn, sp.feishu, now)
 	sp.mu.Lock()
 	if prev, ok := sp.lookupSayDedupLocked(cid, now); ok {
 		sp.mu.Unlock()
@@ -423,6 +468,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 		if srcMeta.Handoff {
 			e.SourceHandoff = true
+		}
+		if hasFeishuOrigin {
+			e.Channel = feishuKind
 		}
 		entryID = e.ID
 		if reTarget != nil {
@@ -520,7 +568,27 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	}
 	afterPending := sp.pendingLocked(now)
 	mgr := sp.integrations
+	feishu := sp.feishu
+	db := sp.db
 	sp.mu.Unlock()
+	if hasFeishuOrigin && entryID != "" {
+		if feishu != nil {
+			feishu.bindEntryOrigin(entryID, feishuOrigin)
+		} else if db != nil {
+			if err := saveFeishuOrigin(db, FeishuOriginRecord{
+				EntryID:   entryID,
+				ChatID:    feishuOrigin.chatID,
+				ChatType:  feishuOrigin.chatType,
+				MessageID: feishuOrigin.messageID,
+				RootID:    feishuOrigin.rootID,
+				ThreadID:  feishuOrigin.threadID,
+				OpenID:    feishuOrigin.openID,
+				CreatedAt: feishuOrigin.at.Unix(),
+			}); err != nil {
+				log.Printf("super say: save feishu origin (%s): %v", entryID, err)
+			}
+		}
+	}
 	if mgr != nil {
 		stillPending := make(map[string]bool, len(afterPending))
 		for _, p := range afterPending {
@@ -897,6 +965,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		Effort    string  `json:"effort"`
 		Subscribe *bool   `json:"subscribe"`
 		Resume    string  `json:"resume"` // a stopped worker to carry on from
+		Origin    string  `json:"origin"` // optional originating trigger or entry id
 	}
 	if !decode(w, r, &body) {
 		return
@@ -955,7 +1024,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	} else if body.Machine != nil {
 		machine = s.machineByName(*body.Machine)
 	}
-	wk, started, err := s.sup.Spawn(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.Label, body.By, machine, body.Model, body.Effort, sub, session)
+	wk, started, err := s.sup.Spawn(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.Label, body.By, machine, body.Model, body.Effort, sub, session, body.Origin)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
@@ -976,6 +1045,9 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		"note": "its agent is starting; you will get a [collie] event when it reports, finishes, gets blocked or fails. Tell the human it is on its way, not that it is done"}
 	if wk.Label != "" {
 		res["label"] = wk.Label
+	}
+	if wk.OriginEntry != "" {
+		res["origin_entry"] = wk.OriginEntry
 	}
 	writeJSON(w, 202, res)
 }
@@ -1090,7 +1162,11 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		// herdr does not always know (Antigravity, or Codex without hook): ask the pane's machine.
 		local, m := split(wk.PaneID)
 		sess := s.titlesFor(m, r.Context())[local].Session
-		if sess == "" && m == "" && kinds[wk.Kind] == "codex" {
+		if sess == "" && m == "" && kinds[wk.Kind] == "claude" {
+			if p, _ := s.findTranscript("claude", "", "", local, wk.Cwd); p != "" {
+				sess = claudeSessionID(p)
+			}
+		} else if sess == "" && m == "" && kinds[wk.Kind] == "codex" {
 			if p, _ := s.findTranscript("codex", "", "", local, wk.Cwd); p != "" {
 				sess = codexSessionID(p)
 			}
@@ -1127,7 +1203,11 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Unlock()
 	if wkCopy.Session != "" {
 		sp.archiveWorkerSession(&wkCopy, subs, "stopped", now)
+		if wkCopy.Machine == "" {
+			s.excludeSession(wkCopy.Kind, wkCopy.Session)
+		}
 	}
+	sp.forgetWorkerTranscripts(wkCopy.Name)
 	sp.mu.Lock()
 	sp.cancelWorkerRetryLocked(wk.Name)
 	wk.Ended, wk.Hibernating, wk.Status = true, false, "gone"
@@ -1581,9 +1661,52 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"settings": respSettings, "policies": sp.st.Policies})
 }
 
+type restartRouterRequest struct {
+	Handover bool `json:"handover,omitempty"`
+}
+
 func (s *Server) superRestartRouter(w http.ResponseWriter, r *http.Request) {
-	s.sup.RestartRouter(r.Context())
-	writeJSON(w, 202, map[string]any{"ok": true})
+	var body restartRouterRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+	}
+	ctx := r.Context()
+	if !body.Handover {
+		s.sup.RestartRouter(ctx)
+		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "mode": "restart"})
+		return
+	}
+	// Applying pending settings (e.g. same-engine model switch) prefers a
+	// memory handover first so finishHandover relaunches the new model without
+	// losing in-session context. Direct RestartRouter remains the fallback when
+	// no live router can accept a handover prompt (and remains the sole path
+	// when handover is omitted for fault-recovery/force restarts).
+	preflightErr := s.sup.handoverPreflight(ctx)
+	switch {
+	case errors.Is(preflightErr, ErrHandoverInProgress),
+		errors.Is(preflightErr, ErrHandoverRouterBusy),
+		errors.Is(preflightErr, ErrHandoverHubUpdating):
+		writeHandoverError(w, preflightErr)
+		return
+	case errors.Is(preflightErr, ErrHandoverRouterDown):
+		s.sup.RestartRouter(ctx)
+		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "mode": "restart"})
+		return
+	}
+	pct, err := s.sup.RequestHandover(ctx)
+	if err != nil {
+		if errors.Is(err, ErrHandoverRouterDown) {
+			s.sup.RestartRouter(ctx)
+			writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "mode": "restart"})
+			return
+		}
+		writeHandoverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "mode": "handover", "pct": pct})
 }
 
 // superHandover starts a human-requested memory handover immediately. The

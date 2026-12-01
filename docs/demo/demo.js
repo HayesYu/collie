@@ -128,6 +128,7 @@
     return out;
   }
   let routerRun = { kind: "claude", model: "sonnet", effort: "", args: "", ask_permissions: false };
+  let routerHandover = false;
   const routerSig = (s) => ({
     kind: s.router_kind === "antigravity" ? "agy" : (s.router_kind || "claude"),
     model: s.router_model || "",
@@ -140,7 +141,7 @@
     return cur.kind !== routerRun.kind || cur.model !== routerRun.model || cur.effort !== routerRun.effort || cur.args !== routerRun.args || cur.ask_permissions !== routerRun.ask_permissions;
   };
   const sup = () => ({
-    router: { alive: true, status: routerStatus, pane_id: "w1:p1", kind: routerRun.kind, context: 23, rotate_at: 70, model: routerRun.model, effort: routerRun.effort, pending: routerPending() },
+    router: { alive: true, status: routerStatus, pane_id: "w1:p1", kind: routerRun.kind, context: 23, rotate_at: 70, model: routerRun.model, effort: routerRun.effort, pending: routerPending(), handover: routerHandover },
     entries, pending: computePending(), pinned: computePinned(), ...(lastReadEntryId ? { last_read_entry_id: lastReadEntryId } : {}), workers, queued: 0, queued_router: 0, paused: !!settings.settings.paused, earlier: true,
     follow: { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
     timers_count: timers.filter((t) => t.enabled).length,
@@ -157,6 +158,12 @@
       pending_incoming: demoPeers.filter((x) => x.status === "pending_incoming").length,
       pending_outgoing: demoPeers.filter((x) => x.status === "pending_outgoing").length,
       enabled: demoPeersEnabled,
+    },
+    plugins_summary: {
+      total: demoPlugins.length,
+      running: demoPlugins.filter((x) => x.state === "connected").length,
+      stopped: demoPlugins.filter((x) => x.state !== "connected" && x.state !== "error").length,
+      error: demoPlugins.filter((x) => x.state === "error").length,
     },
   });
   let demoPeersEnabled = true;
@@ -343,6 +350,78 @@
       provider_path: "~/.collie/providers/git-cli.json",
     },
   };
+  let demoPlugins = [
+    {
+      id: "custom-chat-bridge",
+      name: "Custom Chat Bridge",
+      subtitle: "只读消息轮询 · 转发至主会话",
+      description: "通过本机已登录会话轮询外部聊天频道，命中前缀指令后附带前文上下文转发至 Collie 主会话。",
+      kind: "service",
+      version: "0.4.2",
+      icon: "chat",
+      enabled: true,
+      state: "connected",
+      raw_state: "running",
+      summary: "PID 41820 · 运行 3d",
+      error: "",
+      install_dir: "~/.collie/plugins/custom-chat-bridge",
+      source: "https://github.com/example/custom-chat-bridge.git (main@8f3a19c)",
+      manager: "systemd --user (collie-custom-chat-bridge.service)",
+      config_path: "~/.collie/plugins/custom-chat-bridge/config.json",
+      log_source: "journalctl --user -u collie-custom-chat-bridge.service",
+      capabilities: { start: true, stop: true, restart: true, check: true, logs: true, config: true, update: true, uninstall: true, toggle: true },
+      config_schema: [
+        { key: "trigger_prefixes", label: "触发前缀", type: "string_list", default: ["/collie", "/c"], help: "仅命中前缀且满足词边界的消息才入站" },
+        { key: "poll_interval_sec", label: "轮询间隔（秒）", type: "number", default: 3, min: 1, max: 120 },
+        { key: "allow_self_only", label: "仅响应本人消息", type: "boolean", default: true },
+        { key: "delivery_mode", label: "投递方式", type: "select", default: "super_say", options: [{ value: "super_say", label: "主会话直达（推荐）" }, { value: "webhook", label: "仅写入收件箱 Webhook" }] },
+        { key: "webhook_secret", label: "回调签名密钥", type: "secret", env: "CHAT_BRIDGE_SECRET", help: "保存在 ~/.collie/secrets.json (0600)，界面永不回显明文" },
+      ],
+      _config: { trigger_prefixes: ["/collie", "/c"], poll_interval_sec: 3, allow_self_only: true, delivery_mode: "super_say" },
+      _secretSet: { webhook_secret: true },
+      _logs: [
+        "2026-12-01 17:38:04 INFO  bridge ready · pid=41820 · mode=super_say · secret=[REDACTED]",
+        "2026-12-01 17:39:11 INFO  poll ok · channels=6 · matched=0 · elapsed=142ms",
+        "2026-12-01 17:40:02 INFO  hit prefix='/c' channel='dev-ops' -> delivered /api/super/say (200)",
+      ],
+    },
+    {
+      id: "self-hosted-git",
+      name: "Self-Hosted Git",
+      subtitle: "PR 评审 · 评论 @我 · CI 追踪",
+      description: "复用本机 self-git CLI 登录态，定时增量拉取待评审变更、评论提及与失败流水线。",
+      kind: "provider",
+      version: "1.1.0",
+      icon: "git",
+      enabled: true,
+      state: "connected",
+      raw_state: "ready",
+      summary: "1 分钟前拉取 · 2 个仓库",
+      error: "",
+      install_dir: "~/.collie/plugins/self-hosted-git",
+      source: "~/dev/collie-self-hosted-git (symlink)",
+      manager: "CLIProvider (provider.json)",
+      config_path: "~/.collie/plugins/self-hosted-git/config.json",
+      log_source: "~/.collie/plugins/self-hosted-git/sync.log",
+      capabilities: { start: false, stop: false, restart: false, check: true, logs: true, config: true, update: true, uninstall: true, toggle: true },
+      config_schema: [
+        { key: "repos", label: "关注仓库", type: "string_list", default: ["team/backend-core", "team/web-console"] },
+        { key: "poll_interval", label: "轮询周期（秒）", type: "number", default: 60, min: 15, max: 600 },
+        { key: "api_token", label: "个人访问令牌（可选）", type: "secret", env: "SELF_GIT_TOKEN" },
+      ],
+      _config: { repos: ["team/backend-core", "team/web-console"], poll_interval: 60 },
+      _secretSet: { api_token: false },
+      _logs: [
+        "2026-12-01 17:37:00 INFO  auth probe ok · user=alex · cli=self-git v2.4.1",
+        "2026-12-01 17:40:00 INFO  poll repos=2 · new_events=1 -> queued candidate",
+      ],
+    },
+  ];
+  const demoPluginView = (x) => {
+    const { _config, _secretSet, _logs, ...pub } = x;
+    return pub;
+  };
+  let demoPluginPreviewMap = new Map();
   let routerStatus = "idle";
 
   // Conversations, by pane. Tool steps read as one quiet line in the app.
@@ -1019,10 +1098,28 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json(settings);
     }
     if (p === "/api/super/router/restart" && method === "POST") {
+      if (body && body.handover) {
+        if (routerHandover) {
+          return json({ error: "a handover is already in progress", code: "handover_in_progress" }, 409);
+        }
+        if (routerStatus !== "idle" && routerStatus !== "done") {
+          return json({ error: "collie is still answering; wait for the turn to finish", code: "router_busy" }, 409);
+        }
+        routerHandover = true;
+        pushAll();
+        setTimeout(() => {
+          routerHandover = false;
+          routerRun = routerSig(settings.settings);
+          routerStatus = "idle";
+          pushAll();
+        }, 900);
+        return json({ ok: true, mode: "handover", pct: 23 }, 202);
+      }
+      routerHandover = false;
       routerRun = routerSig(settings.settings);
       routerStatus = "idle";
       pushAll();
-      return json({ ok: true });
+      return json({ ok: true, mode: "restart" }, 202);
     }
     if (p === "/api/super/seen") return json({ ok: true });
     if (p === "/api/chat/read" && method === "POST") {
@@ -1149,6 +1246,125 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           notify_level: settings.settings.notify_level || "quiet",
         },
       });
+    }
+    if (p === "/api/super/plugins" && method === "GET") {
+      return json({
+        plugins: demoPlugins.map(demoPluginView),
+        errors: [],
+        summary: sup().plugins_summary,
+      });
+    }
+    if (p === "/api/super/plugins/install/preview" && method === "POST") {
+      const src = String(body.source || "").trim();
+      if (!src || /^(?:http:\/\/|file:\/\/|ext::|git:\/\/|-)/i.test(src)) {
+        return json({ error: "unsupported or insecure source protocol" }, 400);
+      }
+      const slug = src.replace(/\.git$/i, "").split(/[\\/]/).filter(Boolean).pop() || "local-webhook-relay";
+      const id = slug.toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "local-plugin";
+      const tok = "demo-pv-" + Math.random().toString(36).slice(2, 10);
+      const item = {
+        id,
+        name: id.split(/[-_]/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : "")).join(" "),
+        subtitle: "本地声明式插件",
+        description: `从 ${src} 预检的声明式本地插件清单（演示模式）。`,
+        kind: "service",
+        version: "0.1.0",
+        icon: "plug",
+        target_dir: `~/.collie/plugins/${id}`,
+        already_installed: demoPlugins.some((x) => x.id === id),
+        manifest_sha256: "demo-sha256",
+        commands: {
+          status_cmd: [`~/.collie/plugins/${id}/bin/ctl`, "status", "--json"],
+          start_cmd: [`~/.collie/plugins/${id}/bin/ctl`, "start"],
+          stop_cmd: [`~/.collie/plugins/${id}/bin/ctl`, "stop"],
+        },
+        config_schema: [{ key: "endpoint", label: "服务地址", type: "string", default: "http://127.0.0.1:9440" }],
+      };
+      demoPluginPreviewMap.set(tok, { source: src, ref: body.ref || "", items: [item] });
+      return json({
+        preview_token: tok,
+        source_type: /^https:\/\//i.test(src) ? "git_https" : /^(?:ssh:\/\/|git@)/i.test(src) ? "git_ssh" : "local",
+        resolved_ref: body.ref || "main",
+        commit: "local directory",
+        plugins: [item],
+      });
+    }
+    if (p === "/api/super/plugins/install" && method === "POST") {
+      const pv = demoPluginPreviewMap.get(body.preview_token);
+      if (!pv) return json({ error: "preview_token expired" }, 400);
+      demoPluginPreviewMap.delete(body.preview_token);
+      const sel = new Set(Array.isArray(body.selected_ids) && body.selected_ids.length ? body.selected_ids : pv.items.map((x) => x.id));
+      const added = [];
+      for (const item of pv.items) {
+        if (!sel.has(item.id)) continue;
+        const created = {
+          id: item.id, name: item.name, subtitle: item.subtitle, description: item.description,
+          kind: item.kind, version: item.version, icon: item.icon, enabled: false, state: "disabled",
+          raw_state: "stopped", summary: "已安装 · 尚未启动", error: "",
+          install_dir: item.target_dir, source: pv.source, manager: "local command",
+          config_path: `${item.target_dir}/config.json`, log_source: `${item.target_dir}/plugin.log`,
+          capabilities: { start: true, stop: true, restart: true, check: true, logs: true, config: true, update: true, uninstall: true, toggle: true },
+          config_schema: item.config_schema, _config: { endpoint: "http://127.0.0.1:9440" }, _secretSet: {},
+          _logs: [`${new Date().toISOString()} INFO installed ${item.id} v${item.version}`],
+        };
+        const idx = demoPlugins.findIndex((x) => x.id === item.id);
+        if (idx >= 0) demoPlugins[idx] = created; else demoPlugins.push(created);
+        added.push(demoPluginView(created));
+      }
+      pushAll();
+      return json({ ok: true, plugins: added });
+    }
+    const plugActM = /^\/api\/super\/plugins\/([^/]+)\/action$/.exec(p);
+    if (plugActM && method === "POST") {
+      const pid = decodeURIComponent(plugActM[1]);
+      const item = demoPlugins.find((x) => x.id === pid);
+      if (!item) return json({ error: "unknown plugin" }, 404);
+      const act = String(body.action || "");
+      if (act === "stop") { item.enabled = false; item.state = "disabled"; item.summary = "已停止"; }
+      else { item.enabled = true; item.state = "connected"; item.error = ""; item.summary = "运行正常（演示模式）"; }
+      item._logs.push(`${new Date().toISOString()} INFO action=${act} ok`);
+      pushAll();
+      return json({ ok: true, plugin: demoPluginView(item), output: "ok" });
+    }
+    const plugCfgM = /^\/api\/super\/plugins\/([^/]+)\/config$/.exec(p);
+    if (plugCfgM) {
+      const pid = decodeURIComponent(plugCfgM[1]);
+      const item = demoPlugins.find((x) => x.id === pid);
+      if (!item) return json({ error: "unknown plugin" }, 404);
+      if (method === "GET") {
+        return json({ schema: item.config_schema || [], values: item._config || {}, secret_set: item._secretSet || {}, config_path: item.config_path });
+      }
+      if (method === "POST") {
+        item._config = { ...(item._config || {}), ...(body.values || {}) };
+        for (const k of body.clear_secrets || []) item._secretSet[k] = false;
+        for (const [k, v] of Object.entries(body.secrets || {})) { if (String(v).trim()) item._secretSet[k] = true; }
+        item._logs.push(`${new Date().toISOString()} INFO config saved · secrets=[REDACTED]`);
+        return json({ ok: true, schema: item.config_schema || [], values: item._config, secret_set: item._secretSet, config_path: item.config_path, plugin: demoPluginView(item) });
+      }
+    }
+    const plugLogsM = /^\/api\/super\/plugins\/([^/]+)\/logs$/.exec(p);
+    if (plugLogsM && method === "GET") {
+      const pid = decodeURIComponent(plugLogsM[1]);
+      const item = demoPlugins.find((x) => x.id === pid);
+      if (!item) return json({ error: "unknown plugin" }, 404);
+      return json({ lines: item._logs || [], source: item.log_source || "stdout", truncated: false, updated_at: new Date().toISOString() });
+    }
+    const plugUpdM = /^\/api\/super\/plugins\/([^/]+)\/update$/.exec(p);
+    if (plugUpdM && method === "POST") {
+      const pid = decodeURIComponent(plugUpdM[1]);
+      const item = demoPlugins.find((x) => x.id === pid);
+      if (!item) return json({ error: "unknown plugin" }, 404);
+      if (body.dry_run || !body.preview_token) {
+        return json({ has_update: false, current_version: item.version, latest_version: item.version });
+      }
+      return json({ has_update: false, current_version: item.version, latest_version: item.version, plugin: demoPluginView(item) });
+    }
+    const plugDelM = /^\/api\/super\/plugins\/([^/]+)$/.exec(p);
+    if (plugDelM && method === "DELETE") {
+      const pid = decodeURIComponent(plugDelM[1]);
+      demoPlugins = demoPlugins.filter((x) => x.id !== pid);
+      pushAll();
+      return json({ ok: true, id: pid });
     }
     if (p === "/api/super/integrations/feishu" && method === "POST") {
       if (body.clear_secret) {

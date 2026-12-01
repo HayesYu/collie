@@ -148,6 +148,10 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 		}
 		s.herdr.pruneRuns(alive, func(m string) bool { return m == "" })
 	}
+	// Pass 1: record live agent names and claim all explicit herdr sessions
+	// before any heuristic guess runs so an unbound pane can never steal a
+	// sibling pane's explicit session.
+	s.recordLiveHerdrSessions(agents)
 	for _, a := range agents {
 		local, machine := split(a.PaneID)
 		if machine != "" {
@@ -162,12 +166,18 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 		kind := deref(a.Agent)
 		var t string
 		switch kind {
+		case "claude":
+			if sess == "" {
+				if p, _ := s.findTranscript("claude", "", "", local, deref(a.Cwd)); p != "" {
+					sess = claudeSessionID(p)
+				}
+			}
 		case "codex":
 			if sess == "" {
 				if tt := codexTitlePart(a.TerminalTitle); cleanTitle(tt) != "" {
 					if id := s.codexIDByName(tt); id != "" {
-						sess = id
-						if p, _ := s.findTranscript("codex", "id", sess, local, deref(a.Cwd)); p != "" {
+						if p, ok := s.canBindCodexTitleSession(local, deref(a.Cwd), id); ok {
+							sess = id
 							claimTranscript(p, local)
 						}
 					}
@@ -204,9 +214,6 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 			if kind == "codex" {
 				// codex titles its terminal "<thread name> | <user>"
 				tt = codexTitlePart(tt)
-				if sess == "" {
-					sess = s.codexIDByName(tt)
-				}
 			}
 			t = cleanTitle(tt)
 		}
@@ -234,6 +241,30 @@ var titles = struct {
 	sync.Mutex
 	by map[string]*titleCache
 }{by: map[string]*titleCache{}}
+
+func forgetTitlePane(pane string) {
+	if pane == "" {
+		return
+	}
+	local, machine := split(pane)
+	titles.Lock()
+	defer titles.Unlock()
+	c := titles.by[machine]
+	if c == nil || c.m == nil {
+		return
+	}
+	if _, ok := c.m[local]; !ok {
+		return
+	}
+	// Copy-on-write so concurrent readers of the previously returned map never race.
+	cp := make(map[string]paneSession, len(c.m)-1)
+	for k, v := range c.m {
+		if k != local {
+			cp[k] = v
+		}
+	}
+	c.m = cp
+}
 
 func (s *Server) titlesFor(machine string, ctx context.Context) map[string]paneSession {
 	titles.Lock()

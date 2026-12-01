@@ -140,10 +140,33 @@ type CLIProvider struct {
 	lastUser string
 }
 
-// DiscoverCLIProviders scans <collieDir>/providers/*.json and returns all valid
-// CLIProvider instances. Missing directory or malformed files are ignored with
-// a log line so a bad user plugin never prevents Collie from starting.
+// DiscoverCLIProviders scans <collieDir>/plugins/<id>/plugin.json (authoritative)
+// and <collieDir>/providers/*.json (legacy) and returns all valid CLIProvider
+// instances. Missing directories or malformed files are ignored with a log line
+// so a bad user plugin never prevents Collie from starting.
 func DiscoverCLIProviders(collieDir string) []*CLIProvider {
+	seen := map[string]bool{feishuKind: true, githubKind: true}
+	var out []*CLIProvider
+	for _, p := range discoverPluginCLIProviders(collieDir) {
+		if seen[p.Name()] {
+			log.Printf("skip duplicate plugin provider kind %q", p.Name())
+			continue
+		}
+		seen[p.Name()] = true
+		out = append(out, p)
+	}
+	for _, p := range discoverLegacyCLIProviders(collieDir) {
+		if seen[p.Name()] {
+			log.Printf("skip duplicate legacy provider kind %q from %s (shadowed by plugins/)", p.Name(), p.sourcePath)
+			continue
+		}
+		seen[p.Name()] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func discoverLegacyCLIProviders(collieDir string) []*CLIProvider {
 	dir := filepath.Join(collieDir, "providers")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -182,6 +205,10 @@ func loadCLIProvider(path string) (*CLIProvider, error) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return nil, fmt.Errorf("parse json: %w", err)
 	}
+	return buildCLIProviderFromSpec(spec, path)
+}
+
+func buildCLIProviderFromSpec(spec CLIProviderSpec, sourcePath string) (*CLIProvider, error) {
 	spec.Kind = strings.ToLower(strings.TrimSpace(spec.Kind))
 	if !cliKindRe.MatchString(spec.Kind) {
 		return nil, fmt.Errorf("invalid kind %q", spec.Kind)
@@ -208,7 +235,7 @@ func loadCLIProvider(path string) (*CLIProvider, error) {
 	}
 	return &CLIProvider{
 		spec:       spec,
-		sourcePath: path,
+		sourcePath: sourcePath,
 		timeout:    timeout,
 		sem:        make(chan struct{}, conc),
 	}, nil

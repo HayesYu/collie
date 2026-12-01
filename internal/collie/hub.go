@@ -522,6 +522,10 @@ func lanAddresses(port int, extra []string) []string {
 }
 
 func lanAddressesFrom(port int, extra []string, ifaces []lanIface) []string {
+	return lanAddressesFiltered(port, extra, ifaces, true)
+}
+
+func lanAddressesFiltered(port int, extra []string, ifaces []lanIface, includeIPv6 bool) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(u string) {
@@ -553,7 +557,7 @@ func lanAddressesFrom(port int, extra []string, ifaces []lanIface) []string {
 				}
 				if raw.To4() != nil {
 					hasLoopbackV4 = true
-				} else if raw.To16() != nil {
+				} else if includeIPv6 && raw.To16() != nil {
 					hasLoopbackV6 = true
 				}
 			}
@@ -581,13 +585,15 @@ func lanAddressesFrom(port int, extra []string, ifaces []lanIface) []string {
 				cs = append(cs, cand{ip4, rank})
 				continue
 			}
-			if ip16 := raw.To16(); ip16 != nil {
-				hasV6 = true
-				rank := 5
-				if ip16.IsPrivate() { // ULA fc00::/7
-					rank = 6
+			if includeIPv6 {
+				if ip16 := raw.To16(); ip16 != nil {
+					hasV6 = true
+					rank := 5
+					if ip16.IsPrivate() { // ULA fc00::/7
+						rank = 6
+					}
+					cs = append(cs, cand{ip16, rank})
 				}
-				cs = append(cs, cand{ip16, rank})
 			}
 		}
 	}
@@ -596,7 +602,7 @@ func lanAddressesFrom(port int, extra []string, ifaces []lanIface) []string {
 	for _, c := range cs {
 		add("http://" + net.JoinHostPort(c.ip.String(), portStr))
 	}
-	if !hasV4 && !hasLoopbackV4 && (hasV6 || hasLoopbackV6) {
+	if includeIPv6 && !hasV4 && !hasLoopbackV4 && (hasV6 || hasLoopbackV6) {
 		add("http://" + net.JoinHostPort("::1", portStr))
 	} else {
 		add("http://" + net.JoinHostPort("127.0.0.1", portStr))
@@ -727,8 +733,41 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api("POST /api/hubs", s.setHubs)
 }
 
+func (s *Server) detectedLanIfaces() []lanIface {
+	if s != nil && s.lanIfaces != nil {
+		return s.lanIfaces()
+	}
+	return systemLanIfaces()
+}
+
 func (s *Server) addresses(r *http.Request) []string {
-	list := lanAddresses(s.port, s.publicURLs)
+	var list []string
+	switch {
+	case s.listenIP != nil && !s.listenIP.IsUnspecified():
+		// Bound to a specific IP (e.g. 127.0.0.1:7788, 10.1.2.3:7788, or
+		// [2001:db8::1]:7788): advertise explicit -url plus only that bound
+		// endpoint so unreachable NIC addresses (including IPv6 on an
+		// IPv4-bound socket) are never added.
+		seen := map[string]bool{}
+		add := func(u string) {
+			if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" && !seen[u] {
+				seen[u] = true
+				list = append(list, u)
+			}
+		}
+		for _, e := range s.publicURLs {
+			add(e)
+		}
+		if s.port > 0 {
+			add("http://" + net.JoinHostPort(s.listenIP.String(), strconv.Itoa(s.port)))
+		}
+	case s.listenIP != nil && s.listenIP.IsUnspecified() && s.listenIP.To4() != nil:
+		// Socket bound strictly to IPv4 wildcard (AF_INET 0.0.0.0): scan IPv4 only.
+		list = lanAddressesFiltered(s.port, s.publicURLs, s.detectedLanIfaces(), false)
+	default:
+		// Dual-stack wildcard (:: or unset in tests): scan both IPv4 and routable IPv6.
+		list = lanAddressesFiltered(s.port, s.publicURLs, s.detectedLanIfaces(), true)
+	}
 	// The address this browser already uses works for it; keep it visible.
 	if r != nil && r.Host != "" {
 		cur := "http://" + r.Host
@@ -1013,6 +1052,7 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 		m.ui = u
 	}
 	s.herdr.attach(m)
+	go s.syncRemoteMachineSessions(m.ID)
 	log.Printf("node %s (%s) connected from %s", m.ID, m.Name, r.RemoteAddr)
 	<-sess.CloseChan()
 	s.herdr.detach(m.ID, m)

@@ -3,6 +3,7 @@ package collie
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,9 @@ const (
 	feishuInstantSyncWindow        = 15 * time.Minute
 	feishuDefaultPairWindow        = 2 * time.Minute
 	feishuMaxTrackedOrigins        = 200
+	feishuMaxMemoryOrigins         = 1000
+	feishuMaxPersistedOrigins      = 4000
+	feishuOriginPruneInterval      = 100
 	feishuReactionEmoji            = "OK"
 	feishuGroupFeedbackTag         = "[群只读反馈 · 仅调研出建议，严禁未经确认直接执行或向群内回复]"
 	feishuSenderCacheTTL           = time.Hour
@@ -173,7 +177,17 @@ type feishuRoute struct {
 	chatID    string
 	chatType  string // "p2p" | "group"
 	messageID string
+	rootID    string // Feishu root_id (top-most message in a reply/topic chain, if any)
+	threadID  string // Feishu thread_id (omt_... topic/thread identifier, if any)
 	openID    string
+}
+
+type feishuDeliveryTarget struct {
+	recvType      string
+	recvID        string
+	replyMsgID    string
+	replyInThread bool
+	mentionOpenID string
 }
 
 type feishuSenderCache struct {
@@ -195,8 +209,9 @@ type FeishuAdapter struct {
 	mgr *IntegrationManager
 
 	// Test-only overrides (never set in production).
-	baseURLOverride string
-	httpClient      *http.Client
+	baseURLOverride  string
+	httpClient       *http.Client
+	maxMemoryOrigins int
 
 	mu           sync.RWMutex
 	activeCfg    FeishuConfig
@@ -206,27 +221,28 @@ type FeishuAdapter struct {
 	botOpenID    string
 	botName      string
 
-	lastInbound      feishuRoute
-	lastP2P          feishuRoute
-	lastFeedbackAt   time.Time
-	origins          map[string]feishuRoute // entry_id -> originating Feishu chat/message
-	originOrder      []string
-	msgEntries       map[string]feishuInboundEntry // inbound Feishu message_id -> Collie entry & cached metadata
-	msgEntryOrder    []string
-	inFlightMsgs     map[string]chan struct{}   // inbound Feishu message_id currently being processed
-	parentWaiters    map[string][]chan struct{} // parent message_id awaited by out-of-order child
-	sentCards        map[string]string          // outbound Feishu message_id -> clean text (fallback for quoted Card 2.0)
-	sentCardOrder    []string
-	feedbackMsgChats map[string]string // inbound feedback message_id -> feedback chat_id (cross-chat guard)
-	feedbackMsgOrder []string
-	senderNames      map[string]feishuSenderCache
+	lastInbound        feishuRoute
+	lastP2P            feishuRoute
+	lastFeedbackAt     time.Time
+	origins            map[string]feishuRoute // entry_id -> originating Feishu chat/message
+	originOrder        []string
+	originPersistCount int
+	msgEntries         map[string]feishuInboundEntry // inbound Feishu message_id -> Collie entry & cached metadata
+	msgEntryOrder      []string
+	inFlightMsgs       map[string]chan struct{}   // inbound Feishu message_id currently being processed
+	parentWaiters      map[string][]chan struct{} // parent message_id awaited by out-of-order child
+	sentCards          map[string]string          // outbound Feishu message_id -> clean text (fallback for quoted Card 2.0)
+	sentCardOrder      []string
+	feedbackMsgChats   map[string]string // inbound feedback message_id -> feedback chat_id (cross-chat guard)
+	feedbackMsgOrder   []string
+	senderNames        map[string]feishuSenderCache
 
 	pairUntil    time.Time
 	pairCaptured string
 }
 
 func newFeishuAdapter(sp *Super, mgr *IntegrationManager) *FeishuAdapter {
-	return &FeishuAdapter{
+	fa := &FeishuAdapter{
 		sp:               sp,
 		mgr:              mgr,
 		origins:          map[string]feishuRoute{},
@@ -237,6 +253,8 @@ func newFeishuAdapter(sp *Super, mgr *IntegrationManager) *FeishuAdapter {
 		feedbackMsgChats: map[string]string{},
 		senderNames:      map[string]feishuSenderCache{},
 	}
+	fa.rehydrateOrigins("")
+	return fa
 }
 
 func (f *FeishuAdapter) Kind() string { return feishuKind }
@@ -454,7 +472,8 @@ func (f *FeishuAdapter) Run(ctx context.Context, cfg IntegrationConfig, sink Eve
 	apiClient := f.newSDKClient(fc.AppID, secret, fc.Region)
 	f.mu.Lock()
 	prevAppID := strings.TrimSpace(f.activeCfg.AppID)
-	if prevAppID != "" && prevAppID != fc.AppID {
+	appSwitched := prevAppID != "" && prevAppID != fc.AppID
+	if appSwitched {
 		// Switching to a different Feishu app invalidates app-scoped bot identity,
 		// p2p chat routes, and cached user display names from the previous app.
 		f.botOpenID = ""
@@ -472,6 +491,9 @@ func (f *FeishuAdapter) Run(ctx context.Context, cfg IntegrationConfig, sink Eve
 	f.activeClient = apiClient
 	f.activeSink = sink
 	f.mu.Unlock()
+	if appSwitched {
+		f.rehydrateOrigins(fc.AppID)
+	}
 
 	defer func() {
 		f.mu.Lock()
@@ -784,6 +806,8 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 	chatType := strings.ToLower(strings.TrimSpace(deref(msg.ChatType)))
 	messageID := strings.TrimSpace(deref(msg.MessageId))
 	parentID := strings.TrimSpace(deref(msg.ParentId))
+	rootID := strings.TrimSpace(deref(msg.RootId))
+	threadID := strings.TrimSpace(deref(msg.ThreadId))
 	msgType := strings.ToLower(strings.TrimSpace(deref(msg.MessageType)))
 	eventID := ""
 	if event.EventV2Base != nil && event.EventV2Base.Header != nil {
@@ -963,6 +987,8 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 		chatID:    chatID,
 		chatType:  chatType,
 		messageID: messageID,
+		rootID:    rootID,
+		threadID:  threadID,
 		openID:    senderOpenID,
 	}
 	f.recordInboundRoute(route)
@@ -3495,11 +3521,31 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 
 	var route feishuRoute
 	if openChatID != "" {
+		chatType := f.knownChatType(openChatID, cfg)
+		rootID := ""
+		threadID := ""
+		msgID := openMsgID
+		prevOrigin, hasPrev := f.lookupFirstOrigin([]string{entryCopy.ID}, cfg.AppID)
+		if !hasPrev {
+			prevOrigin, hasPrev = f.resolveOriginForEntry(&entryCopy, cfg.AppID)
+		}
+		if hasPrev && prevOrigin.chatID == openChatID {
+			if prevOrigin.chatType != "" {
+				chatType = prevOrigin.chatType
+			}
+			rootID = nonEmpty(prevOrigin.rootID, prevOrigin.messageID)
+			threadID = prevOrigin.threadID
+			if msgID == "" {
+				msgID = prevOrigin.messageID
+			}
+		}
 		route = feishuRoute{
 			at:        time.Now(),
 			chatID:    openChatID,
-			chatType:  f.knownChatType(openChatID, cfg),
-			messageID: openMsgID,
+			chatType:  chatType,
+			messageID: msgID,
+			rootID:    rootID,
+			threadID:  threadID,
 			openID:    opOpenID,
 		}
 		f.recordInboundRoute(route)
@@ -3625,12 +3671,126 @@ func (f *FeishuAdapter) knownChatType(chatID string, cfg FeishuConfig) string {
 	return "p2p"
 }
 
+// isFeishuFallbackSafeP2P reports whether r is an explicit plain P2P chat
+// (never a group, topic/thread, or unknown chat type) eligible as an unanchored
+// fallback delivery target.
+func isFeishuFallbackSafeP2P(r feishuRoute) bool {
+	return r.chatID != "" && r.chatType == "p2p" && r.threadID == ""
+}
+
+// FeishuOriginInput carries optional Feishu source-anchor metadata passed by
+// external collectors (e.g. via POST /api/super/say).
+type FeishuOriginInput struct {
+	Channel   string `json:"channel"`
+	ChatID    string `json:"chat_id"`
+	ChatType  string `json:"chat_type"`
+	MessageID string `json:"message_id"`
+	RootID    string `json:"root_id"`
+	ThreadID  string `json:"thread_id"`
+	OpenID    string `json:"open_id"`
+}
+
+func normalizeFeishuChatType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "group", "topic_group", "group_chat":
+		return "group"
+	case "p2p", "private", "dm":
+		return "p2p"
+	default:
+		return ""
+	}
+}
+
+// normalizeFeishuOriginInput validates optional external Feishu origin anchor
+// metadata. Both chat_id and message_id are required so persisted anchors
+// always support message-level replies. When chat_type is omitted and unknown,
+// it defaults conservatively to "group" so unverified external chats can never
+// become unanchored fallback targets.
+func normalizeFeishuOriginInput(in FeishuOriginInput, fa *FeishuAdapter, at time.Time) (feishuRoute, bool) {
+	channel := strings.ToLower(strings.TrimSpace(in.Channel))
+	switch channel {
+	case "", feishuKind, "lark":
+	default:
+		return feishuRoute{}, false
+	}
+	chatID := strings.TrimSpace(in.ChatID)
+	messageID := strings.TrimSpace(in.MessageID)
+	if !feishuSafeIDRe.MatchString(chatID) || !feishuSafeIDRe.MatchString(messageID) {
+		return feishuRoute{}, false
+	}
+	if channel == "" && (!strings.HasPrefix(chatID, "oc_") || !strings.HasPrefix(messageID, "om_")) {
+		return feishuRoute{}, false
+	}
+	rootID := strings.TrimSpace(in.RootID)
+	if rootID != "" && !feishuSafeIDRe.MatchString(rootID) {
+		rootID = ""
+	}
+	threadID := strings.TrimSpace(in.ThreadID)
+	if threadID != "" && !feishuSafeIDRe.MatchString(threadID) {
+		threadID = ""
+	}
+	openID := sanitizeFeishuMentionOpenID(in.OpenID)
+	chatType := normalizeFeishuChatType(in.ChatType)
+	if chatType == "" {
+		if threadID != "" || rootID != "" {
+			chatType = "group"
+		} else if fa != nil {
+			chatType = fa.exactKnownChatType(chatID)
+		}
+	}
+	if chatType == "" {
+		chatType = "group"
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return feishuRoute{
+		at:        at,
+		chatID:    chatID,
+		chatType:  chatType,
+		messageID: messageID,
+		rootID:    rootID,
+		threadID:  threadID,
+		openID:    openID,
+	}, true
+}
+
+// exactKnownChatType returns the observed chat type ("p2p" or "group") only
+// when chatID has been explicitly seen before; unlike knownChatType it returns
+// "" when unknown so external callers never misclassify a group as P2P.
+func (f *FeishuAdapter) exactKnownChatType(chatID string) string {
+	if f == nil {
+		return ""
+	}
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return ""
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.isFeedbackChat(f.activeCfg, chatID) {
+		return "group"
+	}
+	if f.lastP2P.chatID == chatID {
+		return "p2p"
+	}
+	if f.lastInbound.chatID == chatID && (f.lastInbound.chatType == "p2p" || f.lastInbound.chatType == "group") {
+		return f.lastInbound.chatType
+	}
+	for _, r := range f.origins {
+		if r.chatID == chatID && (r.chatType == "p2p" || r.chatType == "group") {
+			return r.chatType
+		}
+	}
+	return ""
+}
+
 func (f *FeishuAdapter) recordInboundRoute(r feishuRoute) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if r.chatID != "" {
 		f.lastInbound = r
-		if r.chatType == "p2p" {
+		if isFeishuFallbackSafeP2P(r) {
 			f.lastP2P = r
 		}
 	}
@@ -3758,8 +3918,84 @@ func (f *FeishuAdapter) ReplyFeedbackGroup(ctx context.Context, chatID, replyToM
 	}, nil
 }
 
-func (f *FeishuAdapter) bindEntryOrigin(entryID string, r feishuRoute) {
-	if entryID == "" || r.chatID == "" {
+func (f *FeishuAdapter) memoryOriginCap() int {
+	if f != nil && f.maxMemoryOrigins > 0 {
+		return f.maxMemoryOrigins
+	}
+	return feishuMaxMemoryOrigins
+}
+
+func (f *FeishuAdapter) db() *sql.DB {
+	if f == nil {
+		return nil
+	}
+	if f.mgr != nil && f.mgr.db != nil {
+		return f.mgr.db
+	}
+	if f.sp != nil {
+		return f.sp.db
+	}
+	return nil
+}
+
+func (f *FeishuAdapter) savedAppID(db *sql.DB) string {
+	f.mu.RLock()
+	id := strings.TrimSpace(f.activeCfg.AppID)
+	f.mu.RUnlock()
+	if id != "" {
+		return id
+	}
+	if db != nil {
+		var rawCfg string
+		if db.QueryRow(`SELECT config FROM integrations WHERE kind=? LIMIT 1`, feishuKind).Scan(&rawCfg) == nil {
+			if cfg := parseFeishuConfig(json.RawMessage(rawCfg)); cfg.AppID != "" {
+				return cfg.AppID
+			}
+		}
+	}
+	if f.mgr != nil && f.mgr.secrets != nil {
+		if secID := strings.TrimSpace(f.mgr.secrets.Get(feishuKind)["app_id"]); secID != "" {
+			return secID
+		}
+	}
+	return ""
+}
+
+func feishuRouteFromRecord(rec FeishuOriginRecord) feishuRoute {
+	var at time.Time
+	if rec.CreatedAt > 0 {
+		at = time.Unix(rec.CreatedAt, 0)
+	}
+	return feishuRoute{
+		at:        at,
+		chatID:    rec.ChatID,
+		chatType:  rec.ChatType,
+		messageID: rec.MessageID,
+		rootID:    rec.RootID,
+		threadID:  rec.ThreadID,
+		openID:    rec.OpenID,
+	}
+}
+
+func (f *FeishuAdapter) rehydrateOrigins(appID string) {
+	db := f.db()
+	if db == nil {
+		return
+	}
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		appID = f.savedAppID(db)
+	}
+	if _, err := pruneFeishuOrigins(db, feishuMaxPersistedOrigins); err != nil {
+		log.Printf("feishu-ws: prune origins on boot: %v", err)
+	}
+	memCap := f.memoryOriginCap()
+	recs, err := loadFeishuOrigins(db, appID, memCap)
+	if err != nil {
+		log.Printf("feishu-ws: rehydrate origins: %v", err)
+		return
+	}
+	if len(recs) == 0 {
 		return
 	}
 	f.mu.Lock()
@@ -3767,15 +4003,177 @@ func (f *FeishuAdapter) bindEntryOrigin(entryID string, r feishuRoute) {
 	if f.origins == nil {
 		f.origins = map[string]feishuRoute{}
 	}
+	for _, rec := range recs {
+		r := feishuRouteFromRecord(rec)
+		if _, exists := f.origins[rec.EntryID]; !exists {
+			f.originOrder = append(f.originOrder, rec.EntryID)
+			if len(f.originOrder) > memCap {
+				drop := f.originOrder[0]
+				f.originOrder = f.originOrder[1:]
+				delete(f.origins, drop)
+			}
+		}
+		f.origins[rec.EntryID] = r
+		if r.chatID != "" {
+			if f.lastInbound.chatID == "" || !r.at.Before(f.lastInbound.at) {
+				f.lastInbound = r
+			}
+			if isFeishuFallbackSafeP2P(r) && (f.lastP2P.chatID == "" || !r.at.Before(f.lastP2P.at)) {
+				f.lastP2P = r
+			}
+		}
+	}
+}
+
+func (f *FeishuAdapter) bindEntryOrigin(entryID string, r feishuRoute) {
+	entryID = strings.TrimSpace(entryID)
+	if entryID == "" || r.chatID == "" {
+		return
+	}
+	if r.at.IsZero() {
+		r.at = time.Now()
+	}
+	memCap := f.memoryOriginCap()
+	f.mu.Lock()
+	if f.origins == nil {
+		f.origins = map[string]feishuRoute{}
+	}
 	if _, exists := f.origins[entryID]; !exists {
 		f.originOrder = append(f.originOrder, entryID)
-		if len(f.originOrder) > feishuMaxTrackedOrigins {
+		for len(f.originOrder) > memCap {
 			drop := f.originOrder[0]
 			f.originOrder = f.originOrder[1:]
 			delete(f.origins, drop)
 		}
 	}
 	f.origins[entryID] = r
+	appID := strings.TrimSpace(f.activeCfg.AppID)
+	f.originPersistCount++
+	shouldPrune := f.originPersistCount%feishuOriginPruneInterval == 0
+	f.mu.Unlock()
+
+	if db := f.db(); db != nil {
+		if appID == "" {
+			appID = f.savedAppID(db)
+		}
+		if err := saveFeishuOrigin(db, FeishuOriginRecord{
+			EntryID:   entryID,
+			AppID:     appID,
+			ChatID:    r.chatID,
+			ChatType:  r.chatType,
+			MessageID: r.messageID,
+			RootID:    r.rootID,
+			ThreadID:  r.threadID,
+			OpenID:    r.openID,
+			CreatedAt: r.at.Unix(),
+		}); err != nil {
+			log.Printf("feishu-ws: save origin (%s): %v", entryID, err)
+		} else if shouldPrune {
+			if _, err := pruneFeishuOrigins(db, feishuMaxPersistedOrigins); err != nil {
+				log.Printf("feishu-ws: prune origins: %v", err)
+			}
+		}
+	}
+}
+
+func (f *FeishuAdapter) lookupFirstOrigin(candidates []string, appID string) (feishuRoute, bool) {
+	if f == nil || len(candidates) == 0 {
+		return feishuRoute{}, false
+	}
+	f.mu.RLock()
+	curAppID := strings.TrimSpace(appID)
+	if curAppID == "" {
+		curAppID = strings.TrimSpace(f.activeCfg.AppID)
+	}
+	for _, eid := range candidates {
+		if r, ok := f.origins[eid]; ok && r.chatID != "" {
+			f.mu.RUnlock()
+			return r, true
+		}
+	}
+	f.mu.RUnlock()
+
+	db := f.db()
+	if db == nil {
+		return feishuRoute{}, false
+	}
+	for _, eid := range candidates {
+		rec, err := getFeishuOrigin(db, eid, curAppID)
+		if err != nil || rec == nil || rec.ChatID == "" {
+			continue
+		}
+		r := feishuRouteFromRecord(*rec)
+		memCap := f.memoryOriginCap()
+		f.mu.Lock()
+		if f.origins == nil {
+			f.origins = map[string]feishuRoute{}
+		}
+		if _, exists := f.origins[eid]; !exists {
+			f.originOrder = append(f.originOrder, eid)
+			for len(f.originOrder) > memCap {
+				drop := f.originOrder[0]
+				f.originOrder = f.originOrder[1:]
+				delete(f.origins, drop)
+			}
+		}
+		f.origins[eid] = r
+		f.mu.Unlock()
+		return r, true
+	}
+	return feishuRoute{}, false
+}
+
+func entryOriginCandidatesNoSuperLock(e *Entry) []string {
+	if e == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if e.Re != nil && e.Re.Entry != "" {
+		add(e.Re.Entry)
+	}
+	for _, id := range e.feishuOriginChain {
+		add(id)
+	}
+	return out
+}
+
+// resolveOriginForEntry resolves the originating Feishu route for an outbound
+// reply entry by walking e.Re (including worker reports via worker.OriginEntry
+// and reply chains) against both the in-memory cache and persisted feishu_origins.
+// Must NOT be called while holding f.mu (it acquires f.sp.mu briefly).
+func (f *FeishuAdapter) resolveOriginForEntry(e *Entry, appID string) (feishuRoute, bool) {
+	if f == nil || e == nil {
+		return feishuRoute{}, false
+	}
+	var candidates []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			candidates = append(candidates, id)
+		}
+	}
+	if f.sp != nil && e.Re != nil {
+		for _, id := range f.sp.originEntryChain(e) {
+			add(id)
+		}
+	}
+	for _, id := range entryOriginCandidatesNoSuperLock(e) {
+		add(id)
+	}
+	if len(candidates) == 0 {
+		return feishuRoute{}, false
+	}
+	return f.lookupFirstOrigin(candidates, appID)
 }
 
 func (f *FeishuAdapter) recordSentCard(msgID, text string) {
@@ -3825,19 +4223,17 @@ func (f *FeishuAdapter) ShouldInstantSync(e *Entry, reFromFeishu bool) bool {
 		return true
 	}
 
+	if candidates := entryOriginCandidatesNoSuperLock(e); len(candidates) > 0 {
+		if _, ok := f.lookupFirstOrigin(candidates, fc.AppID); ok {
+			return true
+		}
+	}
+
 	f.mu.RLock()
 	last := f.lastInbound
-	var reOrigin feishuRoute
-	hasReOrigin := false
-	if e.Re != nil && e.Re.Entry != "" {
-		reOrigin, hasReOrigin = f.origins[e.Re.Entry]
-	}
 	f.mu.RUnlock()
 
-	if hasReOrigin && reOrigin.chatID != "" {
-		return true
-	}
-	if !last.at.IsZero() && last.chatType != "group" && time.Since(last.at) <= feishuInstantSyncWindow {
+	if !last.at.IsZero() && isFeishuFallbackSafeP2P(last) && time.Since(last.at) <= feishuInstantSyncWindow {
 		return true
 	}
 	return false
@@ -3861,7 +4257,7 @@ func (f *FeishuAdapter) CanSendFallback() bool {
 	}
 	fc := parseFeishuConfig(rec.Config)
 	f.mu.RLock()
-	hasChat := (f.lastInbound.chatID != "" && f.lastInbound.chatType != "group") || f.lastP2P.chatID != ""
+	hasChat := isFeishuFallbackSafeP2P(f.lastInbound) || isFeishuFallbackSafeP2P(f.lastP2P)
 	f.mu.RUnlock()
 	return len(fc.AllowOpenIDs) > 0 || hasChat
 }
@@ -3893,16 +4289,23 @@ func (f *FeishuAdapter) sdkClientForOutbound() (*larksdk.Client, FeishuConfig, e
 }
 
 func (f *FeishuAdapter) targetForEntry(e *Entry, cfg FeishuConfig) (recvType, recvID, replyMsgID string) {
-	recvType, recvID, replyMsgID, _ = f.routeTargetForEntry(e, cfg)
-	return recvType, recvID, replyMsgID
+	t := f.resolveDeliveryTarget(e, cfg)
+	return t.recvType, t.recvID, t.replyMsgID
 }
 
 func (f *FeishuAdapter) routeTargetForEntry(e *Entry, cfg FeishuConfig) (recvType, recvID, replyMsgID, mentionOpenID string) {
-	f.mu.RLock()
+	t := f.resolveDeliveryTarget(e, cfg)
+	return t.recvType, t.recvID, t.replyMsgID, t.mentionOpenID
+}
+
+func (f *FeishuAdapter) resolveDeliveryTarget(e *Entry, cfg FeishuConfig) feishuDeliveryTarget {
 	var origin feishuRoute
-	if e != nil && e.Re != nil && e.Re.Entry != "" {
-		origin = f.origins[e.Re.Entry]
+	var hasOrigin bool
+	if e != nil {
+		origin, hasOrigin = f.resolveOriginForEntry(e, cfg.AppID)
 	}
+
+	f.mu.RLock()
 	last := f.lastInbound
 	lastP2P := f.lastP2P
 	f.mu.RUnlock()
@@ -3915,25 +4318,49 @@ func (f *FeishuAdapter) routeTargetForEntry(e *Entry, cfg FeishuConfig) (recvTyp
 		return fallbackOpenID
 	}
 
-	if origin.chatID != "" {
-		if origin.chatType == "group" && origin.messageID != "" {
-			return "chat_id", origin.chatID, origin.messageID, pickOpenID(origin.openID)
+	if hasOrigin && origin.chatID != "" {
+		replyID := nonEmpty(origin.messageID, origin.rootID)
+		inThread := origin.threadID != ""
+		if (origin.chatType == "group" || inThread) && replyID != "" {
+			return feishuDeliveryTarget{
+				recvType:      "chat_id",
+				recvID:        origin.chatID,
+				replyMsgID:    replyID,
+				replyInThread: inThread,
+				mentionOpenID: pickOpenID(origin.openID),
+			}
 		}
-		return "chat_id", origin.chatID, "", pickOpenID(origin.openID)
+		return feishuDeliveryTarget{
+			recvType:      "chat_id",
+			recvID:        origin.chatID,
+			mentionOpenID: pickOpenID(origin.openID),
+		}
 	}
-	// Never route fallback replies or unsolicited notices into a group chat:
-	// group chats are ONLY valid when explicitly replying to a tracked group origin.
-	allowLast := last.chatID != "" && last.chatType != "group"
-	if allowLast {
-		return "chat_id", last.chatID, "", pickOpenID(last.openID)
+	// Never route fallback replies or unsolicited notices into a group chat or
+	// Feishu topic/thread: group and thread destinations are ONLY valid when
+	// explicitly replying to a tracked origin (including via worker OriginEntry).
+	if isFeishuFallbackSafeP2P(last) {
+		return feishuDeliveryTarget{
+			recvType:      "chat_id",
+			recvID:        last.chatID,
+			mentionOpenID: pickOpenID(last.openID),
+		}
 	}
-	if lastP2P.chatID != "" {
-		return "chat_id", lastP2P.chatID, "", pickOpenID(lastP2P.openID)
+	if isFeishuFallbackSafeP2P(lastP2P) {
+		return feishuDeliveryTarget{
+			recvType:      "chat_id",
+			recvID:        lastP2P.chatID,
+			mentionOpenID: pickOpenID(lastP2P.openID),
+		}
 	}
 	if len(cfg.AllowOpenIDs) > 0 {
-		return "open_id", cfg.AllowOpenIDs[0], "", pickOpenID(cfg.AllowOpenIDs[0])
+		return feishuDeliveryTarget{
+			recvType:      "open_id",
+			recvID:        cfg.AllowOpenIDs[0],
+			mentionOpenID: pickOpenID(cfg.AllowOpenIDs[0]),
+		}
 	}
-	return "", "", "", ""
+	return feishuDeliveryTarget{}
 }
 
 // SendReply mirrors one Collie reply (including --opt buttons and --check) to
@@ -3946,8 +4373,8 @@ func (f *FeishuAdapter) SendReply(ctx context.Context, e *Entry, link string) (O
 	if err != nil {
 		return OutboundReceipt{}, err
 	}
-	recvType, recvID, replyMsgID, mentionOpenID := f.routeTargetForEntry(e, cfg)
-	if recvID == "" {
+	target := f.resolveDeliveryTarget(e, cfg)
+	if target.recvID == "" {
 		return OutboundReceipt{}, errors.New("no target Feishu chat_id or allow_open_id available")
 	}
 	if !e.suppressFeishuMention && f.sp != nil && e.Re != nil && e.Re.Entry != "" && f.sp.isPeerFYIEntry(e.Re.Entry) {
@@ -3955,15 +4382,15 @@ func (f *FeishuAdapter) SendReply(ctx context.Context, e *Entry, link string) (O
 		cp.suppressFeishuMention = true
 		e = &cp
 	}
-	card := buildFeishuEntryCardWithMention(e, link, "", mentionOpenID)
-	msgID, err := f.sendCard(ctx, client, recvType, recvID, replyMsgID, card)
+	card := buildFeishuEntryCardWithMention(e, link, "", target.mentionOpenID)
+	msgID, err := f.sendCardWithThread(ctx, client, target.recvType, target.recvID, target.replyMsgID, target.replyInThread, card)
 	if err != nil {
 		return OutboundReceipt{}, err
 	}
 	f.recordSentCard(msgID, e.Text)
 	return OutboundReceipt{
 		Kind:       feishuKind,
-		ChatID:     recvID,
+		ChatID:     target.recvID,
 		ExternalID: msgID,
 	}, nil
 }
@@ -4084,27 +4511,49 @@ func (f *FeishuAdapter) SyncResolved(ctx context.Context, receipt OutboundReceip
 }
 
 func (f *FeishuAdapter) sendCard(ctx context.Context, client *larksdk.Client, recvType, recvID, replyMsgID string, card map[string]any) (string, error) {
+	return f.sendCardWithThread(ctx, client, recvType, recvID, replyMsgID, false, card)
+}
+
+func (f *FeishuAdapter) sendCardWithThread(ctx context.Context, client *larksdk.Client, recvType, recvID, replyMsgID string, replyInThread bool, card map[string]any) (string, error) {
 	raw, err := marshalCardJSON(card)
 	if err != nil {
 		return "", err
 	}
-	return f.sendRawCard(ctx, client, recvType, recvID, replyMsgID, raw)
+	return f.sendRawCardWithThread(ctx, client, recvType, recvID, replyMsgID, replyInThread, raw)
 }
 
 func (f *FeishuAdapter) sendRawCard(ctx context.Context, client *larksdk.Client, recvType, recvID, replyMsgID, cardJSON string) (string, error) {
+	return f.sendRawCardWithThread(ctx, client, recvType, recvID, replyMsgID, false, cardJSON)
+}
+
+func (f *FeishuAdapter) sendRawCardWithThread(ctx context.Context, client *larksdk.Client, recvType, recvID, replyMsgID string, replyInThread bool, cardJSON string) (string, error) {
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if replyMsgID != "" {
-		req := larkim.NewReplyMessageReqBuilder().
-			MessageId(replyMsgID).
-			Body(larkim.NewReplyMessageReqBodyBuilder().
+		doReply := func(inThread bool) (*larkim.ReplyMessageResp, error) {
+			body := larkim.NewReplyMessageReqBodyBuilder().
 				MsgType("interactive").
-				Content(cardJSON).
-				Build()).
-			Build()
-		resp, err := client.Im.V1.Message.Reply(sctx, req)
+				Content(cardJSON)
+			if inThread {
+				body.ReplyInThread(true)
+			}
+			req := larkim.NewReplyMessageReqBuilder().
+				MessageId(replyMsgID).
+				Body(body.Build()).
+				Build()
+			return client.Im.V1.Message.Reply(sctx, req)
+		}
+		resp, err := doReply(replyInThread)
 		if err != nil {
 			return "", err
+		}
+		// Error 230071: target chat does not support reply_in_thread; degrade cleanly
+		// to a regular quote-reply on the same message_id without leaving the chat.
+		if !resp.Success() && replyInThread && resp.Code == 230071 {
+			resp, err = doReply(false)
+			if err != nil {
+				return "", err
+			}
 		}
 		if !resp.Success() {
 			return "", fmt.Errorf("feishu reply failed: code=%d msg=%s", resp.Code, resp.Msg)

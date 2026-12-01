@@ -375,10 +375,38 @@ func cloneEngineOverrides(m map[string]EngineLaunchOverride) map[string]EngineLa
 
 // ---------------------------------------------------------------- discovery
 
-// DiscoverAgentPlugins scans <collieDir>/agents/*.json and returns all valid
+// DiscoverAgentPlugins scans <collieDir>/plugins/<id>/plugin.json (bridge kind,
+// authoritative) and <collieDir>/agents/*.json (legacy) and returns all valid
 // plugin specs plus non-fatal per-file errors. Missing directories or malformed
 // files never block Collie from starting.
 func DiscoverAgentPlugins(collieDir string) AgentPluginCatalog {
+	var cat AgentPluginCatalog
+	if strings.TrimSpace(collieDir) == "" {
+		return cat
+	}
+	seen := map[string]bool{}
+	plugSpecs, plugErrs := discoverPluginAgentSpecs(collieDir)
+	cat.Errors = append(cat.Errors, plugErrs...)
+	for _, spec := range plugSpecs {
+		if seen[spec.ID] {
+			continue
+		}
+		seen[spec.ID] = true
+		cat.Plugins = append(cat.Plugins, spec)
+	}
+	legacy := discoverLegacyAgentPlugins(collieDir)
+	cat.Errors = append(cat.Errors, legacy.Errors...)
+	for _, spec := range legacy.Plugins {
+		if seen[spec.ID] {
+			continue
+		}
+		seen[spec.ID] = true
+		cat.Plugins = append(cat.Plugins, spec)
+	}
+	return cat
+}
+
+func discoverLegacyAgentPlugins(collieDir string) AgentPluginCatalog {
 	var cat AgentPluginCatalog
 	if strings.TrimSpace(collieDir) == "" {
 		return cat
@@ -826,15 +854,16 @@ func (s *Server) pluginModels(ctx context.Context, info *ModelInfo, spec *AgentP
 // ---------------------------------------------------------------- ACP plugin provider
 
 type pluginProvider struct {
-	spec *AgentPluginSpec
-	home string
+	spec       *AgentPluginSpec
+	home       string
+	collieHome string
 }
 
 func pluginACPProviderForKind(kind, collieHome, home string) acpProvider {
 	cat := DiscoverAgentPlugins(collieHome)
 	for _, spec := range cat.Plugins {
 		if !spec.BuiltinOverride && spec.Protocol == "acp" && spec.ID == kind {
-			return &pluginProvider{spec: spec, home: home}
+			return &pluginProvider{spec: spec, home: home, collieHome: collieHome}
 		}
 	}
 	return nil
@@ -920,10 +949,11 @@ func (p *pluginProvider) BuildEnv(base []string, cfg acpBridgeConfig) []string {
 			dyn[p.spec.EffortEnv] = e
 		}
 	}
+	secEnv := pluginSecretEnvLookup(p.collieHome, p.spec.ID)
 	if cfg.Bypass && len(p.spec.BypassEnv) > 0 {
-		return mergePluginEnv(base, p.spec.Env, p.spec.BypassEnv, dyn)
+		return mergePluginEnv(base, p.spec.Env, p.spec.BypassEnv, secEnv, dyn)
 	}
-	return mergePluginEnv(base, p.spec.Env, dyn)
+	return mergePluginEnv(base, p.spec.Env, secEnv, dyn)
 }
 
 func (p *pluginProvider) FilterStderrLine(line string) (string, bool) {

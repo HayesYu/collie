@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at
 CREATE INDEX IF NOT EXISTS triggers_status ON triggers(status);
 CREATE INDEX IF NOT EXISTS triggers_thread ON triggers(thread, n);
 CREATE TABLE IF NOT EXISTS threads  (id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS workers  (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workers  (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', origin_entry TEXT NOT NULL DEFAULT '', data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries  (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS entries_thread ON entries(thread, n);
 CREATE TABLE IF NOT EXISTS timers   (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -53,6 +53,18 @@ CREATE TABLE IF NOT EXISTS integration_messages (
     PRIMARY KEY (entry_id, kind)
 );
 CREATE INDEX IF NOT EXISTS integration_messages_ext ON integration_messages(kind, external_id);
+CREATE TABLE IF NOT EXISTS feishu_origins (
+    entry_id   TEXT PRIMARY KEY,
+    app_id     TEXT NOT NULL DEFAULT '',
+    chat_id    TEXT NOT NULL,
+    chat_type  TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    root_id    TEXT NOT NULL DEFAULT '',
+    thread_id  TEXT NOT NULL DEFAULT '',
+    open_id    TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS feishu_origins_created ON feishu_origins(created_at DESC);
 CREATE TABLE IF NOT EXISTS peers (
     id              TEXT PRIMARY KEY,
     hub_id          TEXT NOT NULL UNIQUE,
@@ -62,6 +74,7 @@ CREATE TABLE IF NOT EXISTS peers (
     addrs           TEXT NOT NULL DEFAULT '[]',
     mode            TEXT NOT NULL DEFAULT 'advise',
     status          TEXT NOT NULL DEFAULT 'active',
+    link_mode       TEXT NOT NULL DEFAULT 'direct',
     inbound_hash    TEXT NOT NULL DEFAULT '',
     protocol_ver    INTEGER NOT NULL DEFAULT 1,
     last_ok_at      INTEGER NOT NULL DEFAULT 0,
@@ -70,6 +83,18 @@ CREATE TABLE IF NOT EXISTS peers (
     updated_at      INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS peers_inbound_hash ON peers(inbound_hash) WHERE inbound_hash != '';
+CREATE TABLE IF NOT EXISTS peer_outbox (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    id          TEXT NOT NULL UNIQUE,
+    peer_id     TEXT NOT NULL,
+    event_type  TEXT NOT NULL,
+    msg_id      TEXT NOT NULL DEFAULT '',
+    payload     TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS peer_outbox_peer_seq ON peer_outbox(peer_id, seq);
+CREATE INDEX IF NOT EXISTS peer_outbox_expires  ON peer_outbox(expires_at);
 CREATE TABLE IF NOT EXISTS peer_messages (
     msg_id          TEXT PRIMARY KEY,
     peer_id         TEXT NOT NULL,
@@ -119,6 +144,15 @@ func migrateDB(db *sql.DB) error {
 	}
 	if !hasLabel {
 		if _, err := db.Exec(`ALTER TABLE workers ADD COLUMN label TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	hasOriginEntry, err := tableHasColumn(db, "workers", "origin_entry")
+	if err != nil {
+		return err
+	}
+	if !hasOriginEntry {
+		if _, err := db.Exec(`ALTER TABLE workers ADD COLUMN origin_entry TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -182,6 +216,15 @@ func migrateDB(db *sql.DB) error {
 			return err
 		}
 	}
+	hasPeerLinkMode, err := tableHasColumn(db, "peers", "link_mode")
+	if err != nil {
+		return err
+	}
+	if !hasPeerLinkMode {
+		if _, err := db.Exec(`ALTER TABLE peers ADD COLUMN link_mode TEXT NOT NULL DEFAULT 'direct'`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -208,14 +251,14 @@ func tableHasColumn(db *sql.DB, table, col string) (bool, error) {
 }
 
 func loadWorkers(db *sql.DB, into func(*Worker)) error {
-	rows, err := db.Query(`SELECT label, data FROM workers`)
+	rows, err := db.Query(`SELECT label, origin_entry, data FROM workers`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var colLabel, data string
-		if err := rows.Scan(&colLabel, &data); err != nil {
+		var colLabel, colOrigin, data string
+		if err := rows.Scan(&colLabel, &colOrigin, &data); err != nil {
 			return err
 		}
 		w := new(Worker)
@@ -224,6 +267,11 @@ func loadWorkers(db *sql.DB, into func(*Worker)) error {
 				w.Label = cleanWorkerLabel(colLabel)
 			} else if w.Label != "" {
 				w.Label = cleanWorkerLabel(w.Label)
+			}
+			if w.OriginEntry == "" && colOrigin != "" {
+				w.OriginEntry = strings.TrimSpace(colOrigin)
+			} else if w.OriginEntry != "" {
+				w.OriginEntry = strings.TrimSpace(w.OriginEntry)
 			}
 			into(w)
 		}
@@ -636,12 +684,12 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 			continue
 		}
 		if workerStmt == nil {
-			workerStmt, err = tx.Prepare(`INSERT INTO workers(name,created_at,label,data) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET label=excluded.label, data=excluded.data`)
+			workerStmt, err = tx.Prepare(`INSERT INTO workers(name,created_at,label,origin_entry,data) VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET label=excluded.label, origin_entry=excluded.origin_entry, data=excluded.data`)
 			if err != nil {
 				break
 			}
 		}
-		if _, err = workerStmt.Exec(w.Name, w.CreatedAt.Unix(), w.Label, raw); err == nil && nextWorkers != nil {
+		if _, err = workerStmt.Exec(w.Name, w.CreatedAt.Unix(), w.Label, w.OriginEntry, raw); err == nil && nextWorkers != nil {
 			nextWorkers[w.Name] = raw
 		}
 	}
@@ -1033,4 +1081,136 @@ func markIntegrationMessageResolved(db *sql.DB, entryID, kind string) (bool, err
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// FeishuOriginRecord persists the mapping from a Collie chat entry ID to the
+// originating Feishu chat/message/thread anchor so topic replies survive Hub
+// restarts and exceed the small in-memory cache.
+type FeishuOriginRecord struct {
+	EntryID   string
+	AppID     string
+	ChatID    string
+	ChatType  string
+	MessageID string
+	RootID    string
+	ThreadID  string
+	OpenID    string
+	CreatedAt int64
+}
+
+func saveFeishuOrigin(db *sql.DB, rec FeishuOriginRecord) error {
+	if db == nil {
+		return nil
+	}
+	rec.EntryID = strings.TrimSpace(rec.EntryID)
+	rec.ChatID = strings.TrimSpace(rec.ChatID)
+	if rec.EntryID == "" || rec.ChatID == "" {
+		return nil
+	}
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = time.Now().Unix()
+	}
+	_, err := db.Exec(`
+		INSERT INTO feishu_origins(entry_id, app_id, chat_id, chat_type, message_id, root_id, thread_id, open_id, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(entry_id) DO UPDATE SET
+			app_id=CASE WHEN excluded.app_id!='' THEN excluded.app_id ELSE feishu_origins.app_id END,
+			chat_id=excluded.chat_id,
+			chat_type=excluded.chat_type,
+			message_id=excluded.message_id,
+			root_id=excluded.root_id,
+			thread_id=excluded.thread_id,
+			open_id=excluded.open_id,
+			created_at=excluded.created_at`,
+		rec.EntryID, strings.TrimSpace(rec.AppID), rec.ChatID,
+		strings.ToLower(strings.TrimSpace(rec.ChatType)),
+		strings.TrimSpace(rec.MessageID), strings.TrimSpace(rec.RootID),
+		strings.TrimSpace(rec.ThreadID), strings.TrimSpace(rec.OpenID), rec.CreatedAt)
+	return err
+}
+
+func getFeishuOrigin(db *sql.DB, entryID, appID string) (*FeishuOriginRecord, error) {
+	if db == nil {
+		return nil, nil
+	}
+	entryID = strings.TrimSpace(entryID)
+	appID = strings.TrimSpace(appID)
+	if entryID == "" {
+		return nil, nil
+	}
+	var rec FeishuOriginRecord
+	err := db.QueryRow(`
+		SELECT entry_id, app_id, chat_id, chat_type, message_id, root_id, thread_id, open_id, created_at
+		FROM feishu_origins
+		WHERE entry_id=? AND (?='' OR app_id='' OR app_id=?)`,
+		entryID, appID, appID).Scan(
+		&rec.EntryID, &rec.AppID, &rec.ChatID, &rec.ChatType,
+		&rec.MessageID, &rec.RootID, &rec.ThreadID, &rec.OpenID, &rec.CreatedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// loadFeishuOrigins returns up to limit most recent persisted Feishu origins
+// ordered chronologically (oldest first) so callers can rehydrate caches and
+// last-seen route markers deterministically.
+func loadFeishuOrigins(db *sql.DB, appID string, limit int) ([]FeishuOriginRecord, error) {
+	if db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	appID = strings.TrimSpace(appID)
+	rows, err := db.Query(`
+		SELECT entry_id, app_id, chat_id, chat_type, message_id, root_id, thread_id, open_id, created_at
+		FROM (
+			SELECT rowid, entry_id, app_id, chat_id, chat_type, message_id, root_id, thread_id, open_id, created_at
+			FROM feishu_origins
+			WHERE (?='' OR app_id='' OR app_id=?)
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT ?
+		)
+		ORDER BY created_at ASC, rowid ASC`,
+		appID, appID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FeishuOriginRecord
+	for rows.Next() {
+		var rec FeishuOriginRecord
+		if err := rows.Scan(
+			&rec.EntryID, &rec.AppID, &rec.ChatID, &rec.ChatType,
+			&rec.MessageID, &rec.RootID, &rec.ThreadID, &rec.OpenID, &rec.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// pruneFeishuOrigins keeps at most maxRows newest rows in feishu_origins so
+// the table stays strictly bounded across long-lived hubs.
+func pruneFeishuOrigins(db *sql.DB, maxRows int) (int64, error) {
+	if db == nil || maxRows <= 0 {
+		return 0, nil
+	}
+	res, err := db.Exec(`
+		DELETE FROM feishu_origins
+		WHERE entry_id NOT IN (
+			SELECT entry_id FROM feishu_origins
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT ?
+		)`, maxRows)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

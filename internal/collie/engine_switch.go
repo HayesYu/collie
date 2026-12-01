@@ -292,7 +292,7 @@ func (sp *Super) handoverPreflight(ctx context.Context) error {
 		return ErrHandoverHubUpdating
 	}
 	sp.mu.Unlock()
-	if !alive {
+	if !alive || isRouterDeadStatus(a.Status) {
 		return ErrHandoverRouterDown
 	}
 	if a.Status != "idle" && a.Status != "done" {

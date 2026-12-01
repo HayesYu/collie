@@ -96,6 +96,7 @@ func serve() {
 	}
 	tcp := ln.Addr().(*net.TCPAddr)
 	srv.port = tcp.Port
+	srv.listenIP = tcp.IP
 	srv.localAddr = localDialAddr(tcp, hasIPv4Loopback)
 	// The CLI (used by router and worker sessions) finds the server here.
 	os.WriteFile(filepath.Join(dir, "addr"), []byte(srv.localAddr+"\n"), 0o600)

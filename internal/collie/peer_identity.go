@@ -84,6 +84,11 @@ func (pm *PeerManager) PushCardToPeer(ctx context.Context, p *Peer, avatar strin
 	if p == nil {
 		return errors.New("nil peer")
 	}
+	card := PeerCardPayload{HubID: pm.hubID, Avatar: SanitizePeerAvatar(avatar)}
+	raw, _ := json.Marshal(card)
+	if normalizePeerLinkMode(p.LinkMode) == peerLinkPullServer {
+		return pm.enqueueOutboxCard(p.ID, raw)
+	}
 	outTok := ""
 	if pm.secrets != nil {
 		outTok = pm.secrets.GetKey("peer:"+p.ID, "outbound_token")
@@ -91,8 +96,6 @@ func (pm *PeerManager) PushCardToPeer(ctx context.Context, p *Peer, avatar strin
 	if outTok == "" {
 		return errors.New("缺少出站令牌，请重新配对")
 	}
-	card := PeerCardPayload{HubID: pm.hubID, Avatar: SanitizePeerAvatar(avatar)}
-	raw, _ := json.Marshal(card)
 
 	client := newPeerHTTPClient(4 * time.Second)
 	var lastErr error

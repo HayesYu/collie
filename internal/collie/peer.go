@@ -85,9 +85,10 @@ type Peer struct {
 	Note         string   `json:"note"`             // local one-line remark for this pal (seeded from the peer's bio)
 	Avatar       string   `json:"avatar,omitempty"` // peer-synced assistant bitmap data URL (sanitized; "" = default border collie)
 	Addrs        []string `json:"addrs"`
-	Mode         string   `json:"mode"`   // notify | advise | propose
-	Status       string   `json:"status"` // active | paused | revoked_by_peer
-	InboundHash  string   `json:"-"`      // SHA-256 hex of remote's inbound clp_ token
+	Mode         string   `json:"mode"`      // notify | advise | propose
+	Status       string   `json:"status"`    // active | paused | revoked_by_peer
+	LinkMode     string   `json:"link_mode"` // direct | pull_server | pull_client
+	InboundHash  string   `json:"-"`         // SHA-256 hex of remote's inbound clp_ token
 	ProtocolVer  int      `json:"protocol_ver"`
 	LastOKAt     int64    `json:"last_ok_at"`
 	LastActiveAt int64    `json:"last_active_at"`
@@ -98,21 +99,24 @@ type Peer struct {
 // PeerView is the sanitized HTTP/CLI representation of a paired peer.
 // It never exposes any inbound hash or outbound token.
 type PeerView struct {
-	ID           string     `json:"id"`
-	HubID        string     `json:"hub_id"`
-	Name         string     `json:"name"`
-	Note         string     `json:"note"`
-	Avatar       string     `json:"avatar,omitempty"`
-	Addrs        []string   `json:"addrs"`
-	PrimaryAddr  string     `json:"primary_addr"`
-	Mode         string     `json:"mode"`
-	Status       string     `json:"status"`
-	ProtocolVer  int        `json:"protocol_ver"`
-	TodayCount   int        `json:"today_count"`
-	LastOKAt     *time.Time `json:"last_ok_at,omitempty"`
-	LastActiveAt *time.Time `json:"last_active_at,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	ID            string     `json:"id"`
+	HubID         string     `json:"hub_id"`
+	Name          string     `json:"name"`
+	Note          string     `json:"note"`
+	Avatar        string     `json:"avatar,omitempty"`
+	Addrs         []string   `json:"addrs"`
+	PrimaryAddr   string     `json:"primary_addr"`
+	Mode          string     `json:"mode"`
+	Status        string     `json:"status"`
+	LinkMode      string     `json:"link_mode,omitempty"`
+	PullOnline    bool       `json:"pull_online,omitempty"`
+	OutboxPending int        `json:"outbox_pending,omitempty"`
+	ProtocolVer   int        `json:"protocol_ver"`
+	TodayCount    int        `json:"today_count"`
+	LastOKAt      *time.Time `json:"last_ok_at,omitempty"`
+	LastActiveAt  *time.Time `json:"last_active_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // PeersSummary is embedded in superView so the UI badge and card update over SSE.
@@ -198,15 +202,16 @@ type peerPendingToken struct {
 }
 
 type peerPairAcceptReq struct {
-	Code              string   `json:"code"`
-	HubID             string   `json:"hub_id"`
-	HubName           string   `json:"hub_name"`
-	Bio               string   `json:"bio,omitempty"`
-	Avatar            string   `json:"avatar,omitempty"` // sender's custom assistant avatar (whitelist-validated)
-	Addrs             []string `json:"addrs"`
-	OutboundTokenForA string   `json:"outbound_token_for_a"`
-	ProtocolVer       int      `json:"protocol_ver"`
-	RequestApproval   bool     `json:"request_approval,omitempty"`
+	Code               string   `json:"code"`
+	HubID              string   `json:"hub_id"`
+	HubName            string   `json:"hub_name"`
+	Bio                string   `json:"bio,omitempty"`
+	Avatar             string   `json:"avatar,omitempty"` // sender's custom assistant avatar (whitelist-validated)
+	Addrs              []string `json:"addrs"`
+	OutboundTokenForA  string   `json:"outbound_token_for_a"`
+	ProtocolVer        int      `json:"protocol_ver"`
+	RequestApproval    bool     `json:"request_approval,omitempty"`
+	AcceptPullFallback bool     `json:"accept_pull_fallback,omitempty"`
 }
 
 type peerPairAcceptResp struct {
@@ -219,6 +224,7 @@ type peerPairAcceptResp struct {
 	Addrs             []string `json:"addrs,omitempty"`
 	ChosenAddr        string   `json:"chosen_addr"`
 	OutboundTokenForB string   `json:"outbound_token_for_b,omitempty"`
+	LinkMode          string   `json:"link_mode,omitempty"`
 	ProtocolVer       int      `json:"protocol_ver"`
 	Error             string   `json:"error,omitempty"`
 }
@@ -288,6 +294,9 @@ type PeerPingResult struct {
 	Avatar        string `json:"avatar,omitempty"`
 	ProtocolVer   int    `json:"protocol_ver,omitempty"`
 	Paused        bool   `json:"paused,omitempty"`
+	LinkMode      string `json:"link_mode,omitempty"`
+	PullOnline    bool   `json:"pull_online,omitempty"`
+	OutboxPending int    `json:"outbox_pending,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
 
@@ -298,6 +307,7 @@ const (
 	peerAuthPing
 	peerAuthActivate
 	peerAuthRevoke
+	peerAuthPoll
 )
 
 // peerAuthOutcome classifies an incoming /api/peer/* Bearer token check.
@@ -320,36 +330,59 @@ type PeerManager struct {
 	// nickname (or a legacy persisted peer_hub_name predates the marker).
 	// While false the current hubName is an auto-generated generic seed and
 	// the UI shows the first-run rename guidance.
-	hubNameConfirmed bool
-	hubBio           string
-	enabled          bool
-	cardSecret       string
-	cardMode         string
-	invites          map[string]*peerInviteRecord
-	pendingTokens    map[string]peerPendingToken // sha256(tok) -> pending handshake token
-	peerBuckets      map[string]*tokenBucket
-	globalBucket     *tokenBucket
-	peerRatePerMin   float64
-	peerBurst        float64
-	foldWindow       time.Duration
-	nowFn            func() time.Time
+	hubNameConfirmed   bool
+	hubBio             string
+	enabled            bool
+	cardSecret         string
+	cardMode           string
+	invites            map[string]*peerInviteRecord
+	pendingTokens      map[string]peerPendingToken // sha256(tok) -> pending handshake token
+	peerBuckets        map[string]*tokenBucket
+	globalBucket       *tokenBucket
+	pairAcceptBucket   *tokenBucket
+	peerRatePerMin     float64
+	peerBurst          float64
+	foldWindow         time.Duration
+	nowFn              func() time.Time
+	pollWaiters        map[string]*pollWaiter
+	lastPollAt         map[string]time.Time
+	lastPollDBSync     map[string]time.Time
+	clientPollOnline   map[string]bool
+	pollers            map[string]*peerPoller
+	pollerCtx          context.Context
+	pollerCancel       context.CancelFunc
+	pollerWG           sync.WaitGroup
+	started            bool
+	stopped            bool
+	pollWaitSec        int
+	pollOnlineWindow   time.Duration
+	pollRetry429       time.Duration
+	pollPausedInterval time.Duration
+	pollBackoffBase    time.Duration
 }
 
 func newPeerManager(sp *Super, db *sql.DB, secrets *SecretStore) *PeerManager {
 	pm := &PeerManager{
-		sp:             sp,
-		db:             db,
-		secrets:        secrets,
-		enabled:        true,
-		cardMode:       "advise",
-		invites:        map[string]*peerInviteRecord{},
-		pendingTokens:  map[string]peerPendingToken{},
-		peerBuckets:    map[string]*tokenBucket{},
-		globalBucket:   newTokenBucket(20.0/60.0, 8),
-		peerRatePerMin: 6,
-		peerBurst:      3,
-		foldWindow:     time.Minute,
-		nowFn:          time.Now,
+		sp:               sp,
+		db:               db,
+		secrets:          secrets,
+		enabled:          true,
+		cardMode:         "advise",
+		invites:          map[string]*peerInviteRecord{},
+		pendingTokens:    map[string]peerPendingToken{},
+		peerBuckets:      map[string]*tokenBucket{},
+		globalBucket:     newTokenBucket(20.0/60.0, 8),
+		pairAcceptBucket: newTokenBucket(peerPairAcceptRatePerMin/60.0, peerPairAcceptBurst),
+		peerRatePerMin:   6,
+		peerBurst:        3,
+		foldWindow:       time.Minute,
+		nowFn:            time.Now,
+		pollWaiters:      map[string]*pollWaiter{},
+		lastPollAt:       map[string]time.Time{},
+		lastPollDBSync:   map[string]time.Time{},
+		clientPollOnline: map[string]bool{},
+		pollers:          map[string]*peerPoller{},
+		pollWaitSec:      peerPollDefaultWaitSec,
 	}
 	pm.initIdentity()
 	return pm
@@ -675,6 +708,26 @@ func sanitizePeerURL(raw string) (string, bool) {
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return "", false
 	}
+	host := u.Hostname()
+	if host == "" || strings.Contains(host, "%") {
+		return "", false
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		ip := net.ParseIP(host)
+		if ip == nil || ip.To4() != nil || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return "", false
+		}
+		canonHost := "[" + ip.String() + "]"
+		if port := u.Port(); port != "" {
+			canonHost = net.JoinHostPort(ip.String(), port)
+		}
+		return u.Scheme + "://" + canonHost, true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() == nil || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return "", false
+		}
+	}
 	return u.Scheme + "://" + u.Host, true
 }
 
@@ -698,6 +751,79 @@ func sanitizePeerAddrs(raw []string, limit int) []string {
 	return out
 }
 
+type peerAddrClass int
+
+const (
+	peerAddrPrimary  peerAddrClass = iota // non-loopback hostname or IPv4
+	peerAddrIPv6                          // non-loopback routable IPv6 (global unicast or ULA)
+	peerAddrLoopback                      // localhost, 127.0.0.0/8, or ::1
+)
+
+func classifyPeerAddr(raw string) peerAddrClass {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return peerAddrPrimary
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return peerAddrLoopback
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return peerAddrPrimary
+	}
+	if ip.IsLoopback() {
+		return peerAddrLoopback
+	}
+	if ip.To4() == nil {
+		return peerAddrIPv6
+	}
+	return peerAddrPrimary
+}
+
+// selectPeerAddrs sanitizes, deduplicates, and caps candidate peer URLs to
+// limit while preserving dual-stack diversity: when both non-IPv6
+// (hostname/IPv4) and routable IPv6 addresses exist, neither family is starved
+// out by excess entries of the other family.
+func selectPeerAddrs(raw []string, limit int) []string {
+	if limit <= 0 {
+		limit = 4
+	}
+	clean := sanitizePeerAddrs(raw, 16)
+	if len(clean) <= limit || limit < 2 {
+		if len(clean) > limit {
+			return clean[:limit]
+		}
+		return clean
+	}
+	out := append([]string(nil), clean[:limit]...)
+	hasPrimary, hasV6 := false, false
+	for _, a := range out {
+		switch classifyPeerAddr(a) {
+		case peerAddrPrimary:
+			hasPrimary = true
+		case peerAddrIPv6:
+			hasV6 = true
+		}
+	}
+	if !hasV6 {
+		for _, a := range clean[limit:] {
+			if classifyPeerAddr(a) == peerAddrIPv6 {
+				out[limit-1] = a
+				break
+			}
+		}
+	} else if !hasPrimary {
+		for _, a := range clean[limit:] {
+			if classifyPeerAddr(a) == peerAddrPrimary {
+				out[limit-1] = a
+				break
+			}
+		}
+	}
+	return out
+}
+
 func newPeerHTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 4 * time.Second
@@ -711,6 +837,17 @@ func newPeerHTTPClient(timeout time.Duration) *http.Client {
 	// Peer Hub links are direct LAN / Tailscale / loopback connections and must
 	// never be hijacked by outbound HTTP_PROXY environment variables.
 	tr.Proxy = nil
+	// Cap TCP dial time per candidate so a blackholed/firewalled IPv4 fails
+	// over promptly to IPv6 while preserving the full timeout for the HTTP
+	// response once connected (e.g. /pair/accept reverse probing).
+	dialTimeout := 2500 * time.Millisecond
+	if timeout < dialTimeout {
+		dialTimeout = timeout
+	}
+	tr.DialContext = (&net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: tr,
@@ -843,6 +980,9 @@ func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaul
 			}
 		}
 	}
+	if enabled != nil {
+		pm.reconcilePollers()
+	}
 	pm.notifyChanged()
 	return curName, curBio, curEnabled, curMode, nil
 }
@@ -858,39 +998,71 @@ func (pm *PeerManager) notifyChanged() {
 // ---------------------------------------------------------------- invite encoding
 
 func compactPeerAddrsForV2(addrs []string) []string {
-	clean := sanitizePeerAddrs(addrs, 6)
+	clean := sanitizePeerAddrs(addrs, 16)
 	if len(clean) == 0 {
 		return nil
 	}
-	var primary, loopback, ipv6 []string
+	var nonLoop, loopback []string
+	var primaryCount, ipv6Count int
 	for _, a := range clean {
-		u, err := url.Parse(a)
-		if err != nil {
-			continue
-		}
-		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-		ip := net.ParseIP(host)
-		switch {
-		case ip != nil && ip.To4() == nil:
-			ipv6 = append(ipv6, a)
-		case host == "localhost" || (ip != nil && ip.IsLoopback()):
+		switch classifyPeerAddr(a) {
+		case peerAddrLoopback:
 			loopback = append(loopback, a)
+		case peerAddrIPv6:
+			nonLoop = append(nonLoop, a)
+			ipv6Count++
 		default:
-			primary = append(primary, a)
+			nonLoop = append(nonLoop, a)
+			primaryCount++
 		}
 	}
+
 	var chosen []string
-	switch {
-	case len(primary) > 0:
-		chosen = primary
-	case len(loopback) > 0:
+	if len(nonLoop) > 0 {
+		// Preserve caller order (e.g. explicit -url first) while keeping QR
+		// payloads compact and dual-stack reachable:
+		//   - Dual-stack (both primary and routable IPv6 present): keep up to 2
+		//     primary + at least 1 routable IPv6 (cap 3 total).
+		//   - Single-stack (only primary or only IPv6): keep up to 2 addresses.
+		if primaryCount > 0 && ipv6Count > 0 {
+			chosen = make([]string, 0, 3)
+			usedPrimary, usedV6 := 0, 0
+			maxV6 := 1
+			if primaryCount == 1 {
+				maxV6 = 2
+			}
+			for _, a := range nonLoop {
+				if len(chosen) >= 3 {
+					break
+				}
+				if classifyPeerAddr(a) == peerAddrIPv6 {
+					if usedPrimary == 0 && len(chosen) >= 2 {
+						continue
+					}
+					if usedV6 >= maxV6 {
+						continue
+					}
+					chosen = append(chosen, a)
+					usedV6++
+				} else {
+					if usedPrimary >= 2 {
+						continue
+					}
+					chosen = append(chosen, a)
+					usedPrimary++
+				}
+			}
+		} else if len(nonLoop) > 2 {
+			chosen = nonLoop[:2]
+		} else {
+			chosen = nonLoop
+		}
+	} else if len(loopback) > 2 {
+		chosen = loopback[:2]
+	} else {
 		chosen = loopback
-	default:
-		chosen = ipv6
 	}
-	if len(chosen) > 2 {
-		chosen = chosen[:2]
-	}
+
 	out := make([]string, 0, len(chosen))
 	for _, a := range chosen {
 		if strings.HasPrefix(a, "http://") {
@@ -910,11 +1082,15 @@ func expandPeerAddrsFromV2(raw []string) []string {
 			continue
 		}
 		if !strings.Contains(s, "://") {
-			s = "http://" + s
+			if ip := net.ParseIP(s); ip != nil && ip.To4() == nil {
+				s = "http://[" + s + "]"
+			} else {
+				s = "http://" + s
+			}
 		}
 		expanded = append(expanded, s)
 	}
-	return sanitizePeerAddrs(expanded, 6)
+	return selectPeerAddrs(expanded, 6)
 }
 
 func peerJoinURL(inviteCode string) string {
@@ -1092,7 +1268,7 @@ func decodePeerInvite(raw string, now time.Time) (*PeerInvitePayload, error) {
 		p.Code = strings.TrimSpace(p.Code)
 		p.HubID = strings.TrimSpace(p.HubID)
 		p.HubName = strings.TrimSpace(p.HubName)
-		p.Addrs = sanitizePeerAddrs(p.Addrs, 6)
+		p.Addrs = selectPeerAddrs(p.Addrs, 6)
 		if p.Kind == "" {
 			p.Kind = "card"
 		}
@@ -1117,7 +1293,7 @@ func scanPeer(scan func(dest ...any) error) (*Peer, error) {
 	if err := scan(
 		&p.ID, &p.HubID, &p.Name, &addrsRaw, &p.Mode, &p.Status,
 		&p.InboundHash, &p.ProtocolVer, &p.LastOKAt, &p.LastActiveAt, &p.CreatedAt, &p.UpdatedAt,
-		&p.Note, &p.Avatar,
+		&p.Note, &p.Avatar, &p.LinkMode,
 	); err != nil {
 		return nil, err
 	}
@@ -1134,6 +1310,7 @@ func scanPeer(scan func(dest ...any) error) (*Peer, error) {
 	if p.Status == "" {
 		p.Status = "active"
 	}
+	p.LinkMode = normalizePeerLinkMode(p.LinkMode)
 	return &p, nil
 }
 
@@ -1143,7 +1320,7 @@ func (pm *PeerManager) ListPeers() ([]*Peer, error) {
 	}
 	rows, err := pm.db.Query(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at, note, avatar
+		       last_ok_at, last_active_at, created_at, updated_at, note, avatar, link_mode
 		FROM peers ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -1170,7 +1347,7 @@ func (pm *PeerManager) GetPeer(id string) (*Peer, error) {
 	}
 	row := pm.db.QueryRow(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at, note, avatar
+		       last_ok_at, last_active_at, created_at, updated_at, note, avatar, link_mode
 		FROM peers WHERE id = ?`, id)
 	p, err := scanPeer(row.Scan)
 	if err == sql.ErrNoRows {
@@ -1189,7 +1366,7 @@ func (pm *PeerManager) GetPeerByHubID(hubID string) (*Peer, error) {
 	}
 	row := pm.db.QueryRow(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at, note, avatar
+		       last_ok_at, last_active_at, created_at, updated_at, note, avatar, link_mode
 		FROM peers WHERE hub_id = ?`, hubID)
 	p, err := scanPeer(row.Scan)
 	if err == sql.ErrNoRows {
@@ -1229,12 +1406,13 @@ func (pm *PeerManager) uniquePeerID(name, hubID string) string {
 }
 
 func (pm *PeerManager) savePeer(p *Peer) error {
-	addrsJSON, _ := json.Marshal(sanitizePeerAddrs(p.Addrs, 6))
+	addrsJSON, _ := json.Marshal(selectPeerAddrs(p.Addrs, 6))
 	avatar := SanitizePeerAvatar(p.Avatar)
+	linkMode := normalizePeerLinkMode(p.LinkMode)
 	_, err := pm.db.Exec(`
-		INSERT INTO peers(id, hub_id, name, note, avatar, addrs, mode, status, inbound_hash, protocol_ver,
+		INSERT INTO peers(id, hub_id, name, note, avatar, addrs, mode, status, link_mode, inbound_hash, protocol_ver,
 		                  last_ok_at, last_active_at, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(hub_id) DO UPDATE SET
 			name=excluded.name,
 			note=excluded.note,
@@ -1242,12 +1420,13 @@ func (pm *PeerManager) savePeer(p *Peer) error {
 			addrs=excluded.addrs,
 			mode=excluded.mode,
 			status=excluded.status,
+			link_mode=excluded.link_mode,
 			inbound_hash=excluded.inbound_hash,
 			protocol_ver=excluded.protocol_ver,
 			last_ok_at=excluded.last_ok_at,
 			last_active_at=excluded.last_active_at,
 			updated_at=excluded.updated_at`,
-		p.ID, p.HubID, p.Name, p.Note, avatar, string(addrsJSON), p.Mode, p.Status, p.InboundHash, p.ProtocolVer,
+		p.ID, p.HubID, p.Name, p.Note, avatar, string(addrsJSON), p.Mode, p.Status, linkMode, p.InboundHash, p.ProtocolVer,
 		p.LastOKAt, p.LastActiveAt, p.CreatedAt, p.UpdatedAt)
 	return err
 }
@@ -1350,6 +1529,7 @@ func peerToView(p *Peer, todayCount int) PeerView {
 		Addrs:       append([]string{}, p.Addrs...),
 		Mode:        p.Mode,
 		Status:      p.Status,
+		LinkMode:    normalizePeerLinkMode(p.LinkMode),
 		ProtocolVer: p.ProtocolVer,
 		TodayCount:  todayCount,
 		CreatedAt:   time.Unix(p.CreatedAt, 0),
@@ -1369,15 +1549,32 @@ func peerToView(p *Peer, todayCount int) PeerView {
 	return v
 }
 
+func (pm *PeerManager) enrichPeerView(v *PeerView, p *Peer, outboxPending int) {
+	if pm == nil || v == nil || p == nil {
+		return
+	}
+	mode := normalizePeerLinkMode(p.LinkMode)
+	v.LinkMode = mode
+	if mode == peerLinkPullServer || mode == peerLinkPullClient {
+		v.PullOnline = p.Status == "active" && pm.isPullOnline(p.ID)
+	}
+	if mode == peerLinkPullServer {
+		v.OutboxPending = outboxPending
+	}
+}
+
 func (pm *PeerManager) ListViews() ([]PeerView, error) {
 	list, err := pm.ListPeers()
 	if err != nil {
 		return nil, err
 	}
 	counts := pm.todayCountsByPeer()
+	outboxCounts := pm.outboxCountsByPeer()
 	out := make([]PeerView, 0, len(list))
 	for _, p := range list {
-		out = append(out, peerToView(p, counts[p.ID]))
+		v := peerToView(p, counts[p.ID])
+		pm.enrichPeerView(&v, p, outboxCounts[p.ID])
+		out = append(out, v)
 	}
 	return out, nil
 }
@@ -1395,7 +1592,12 @@ func (pm *PeerManager) Summary() PeersSummary {
 		switch p.Status {
 		case "active":
 			s.Active++
-			if p.LastOKAt >= cutoff {
+			mode := normalizePeerLinkMode(p.LinkMode)
+			if mode == peerLinkPullServer || mode == peerLinkPullClient {
+				if pm.isPullOnline(p.ID) {
+					s.Online++
+				}
+			} else if p.LastOKAt >= cutoff {
 				s.Online++
 			}
 		case "paused":
@@ -1532,7 +1734,7 @@ func (pm *PeerManager) Authenticate(tok string, scope peerAuthScope) peerAuthOut
 	}
 	row := pm.db.QueryRow(`
 		SELECT id, hub_id, name, addrs, mode, status, inbound_hash, protocol_ver,
-		       last_ok_at, last_active_at, created_at, updated_at, note, avatar
+		       last_ok_at, last_active_at, created_at, updated_at, note, avatar, link_mode
 		FROM peers WHERE inbound_hash = ?`, gotHash)
 	p, err := scanPeer(row.Scan)
 	if err == nil && p != nil && subtle.ConstantTimeCompare([]byte(p.InboundHash), []byte(gotHash)) == 1 {
@@ -1548,6 +1750,24 @@ func (pm *PeerManager) Authenticate(tok string, scope peerAuthScope) peerAuthOut
 				return peerAuthOutcome{peer: p, statusCode: http.StatusOK}
 			case "blocked":
 				return peerAuthOutcome{peer: p, statusCode: http.StatusForbidden, errMsg: "peer blocked"}
+			default:
+				return peerAuthOutcome{statusCode: http.StatusUnauthorized, errMsg: "peer revoked"}
+			}
+		case peerAuthPoll:
+			switch p.Status {
+			case "active":
+				return peerAuthOutcome{peer: p, statusCode: http.StatusOK}
+			case "pending_incoming":
+				if normalizePeerLinkMode(p.LinkMode) == peerLinkPullServer {
+					return peerAuthOutcome{peer: p, pending: true, statusCode: http.StatusOK}
+				}
+				return peerAuthOutcome{peer: p, statusCode: http.StatusForbidden, errMsg: "peer pending approval"}
+			case "paused":
+				return peerAuthOutcome{peer: p, statusCode: http.StatusForbidden, errMsg: "peer paused"}
+			case "blocked":
+				return peerAuthOutcome{peer: p, statusCode: http.StatusForbidden, errMsg: "peer blocked"}
+			case "pending_outgoing":
+				return peerAuthOutcome{peer: p, statusCode: http.StatusForbidden, errMsg: "peer pending approval"}
 			default:
 				return peerAuthOutcome{statusCode: http.StatusUnauthorized, errMsg: "peer revoked"}
 			}
@@ -1600,7 +1820,7 @@ func (pm *PeerManager) CreateInviteWithReset(mode string, addrs []string, reset 
 		}
 		m = norm
 	}
-	cleanAddrs := sanitizePeerAddrs(addrs, 4)
+	cleanAddrs := selectPeerAddrs(addrs, 4)
 	if len(cleanAddrs) == 0 {
 		return PeerInviteResult{}, fmt.Errorf("当前 Hub 无可用直连地址，请使用 -url 指定或检查网络接口")
 	}
@@ -1666,15 +1886,25 @@ func (pm *PeerManager) CreateInviteWithReset(mode string, addrs []string, reset 
 // It NEVER activates inbound inbox permissions directly: the peer is recorded
 // as `pending_incoming` until Side A explicitly clicks Approve.
 func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, selfAddrs []string) (*peerPairAcceptResp, int, error) {
+	if !pm.allowPairAccept(pm.now()) {
+		return nil, http.StatusTooManyRequests, fmt.Errorf("配对请求过于频繁，请稍后再试")
+	}
 	code := strings.TrimSpace(req.Code)
 	remoteHubID := strings.TrimSpace(req.HubID)
 	remoteName := strings.TrimSpace(req.HubName)
 	remoteBio := normalizePeerBio(req.Bio)
 	remoteAvatar := SanitizePeerAvatar(req.Avatar)
-	remoteAddrs := sanitizePeerAddrs(req.Addrs, 6)
+	remoteAddrs := selectPeerAddrs(req.Addrs, 6)
 	outboundForA := strings.TrimSpace(req.OutboundTokenForA)
 
-	if code == "" || remoteHubID == "" || len(remoteAddrs) == 0 || !isValidPeerTokenFormat(outboundForA) {
+	if code == "" || remoteHubID == "" {
+		return nil, http.StatusBadRequest, fmt.Errorf("配对请求参数不完整或令牌格式无效")
+	}
+	if !req.AcceptPullFallback {
+		if len(remoteAddrs) == 0 || !isValidPeerTokenFormat(outboundForA) {
+			return nil, http.StatusBadRequest, fmt.Errorf("配对请求参数不完整或令牌格式无效")
+		}
+	} else if outboundForA != "" && !isValidPeerTokenFormat(outboundForA) {
 		return nil, http.StatusBadRequest, fmt.Errorf("配对请求参数不完整或令牌格式无效")
 	}
 	if remoteName == "" {
@@ -1758,33 +1988,57 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 	if existing != nil && (existing.Status == "active" || existing.Status == "paused") {
 		return nil, http.StatusConflict, fmt.Errorf("已与 %s 配对，无需重复申请", existing.Name)
 	}
+	if (existing == nil || existing.Status != "pending_incoming") && pm.countPendingIncoming() >= peerMaxPendingIncoming {
+		return nil, http.StatusTooManyRequests, fmt.Errorf("待审批好友申请数量已达上限（%d 条），请先处理现有申请", peerMaxPendingIncoming)
+	}
 
 	// Reverse connectivity check: verify A can actually reach B's /api/peer/ping
-	// using the token B just offered, preventing spoofed or unreachable requests.
-	chosenBAddr, probeErr := probeRemotePing(ctx, remoteAddrs, outboundForA, 2*time.Second)
-	if probeErr != nil {
-		return nil, http.StatusUnprocessableEntity, fmt.Errorf("双向连通性校验失败（对方无法被反向访问，请检查防火墙或端口可达性；已探测 %s）：%v", strings.Join(remoteAddrs, ", "), probeErr)
+	// using the token B just offered. If B has no reachable inbound address and
+	// opted into pull fallback, transparently degrade to pull_server mode.
+	linkMode := peerLinkDirect
+	chosenBAddr := ""
+	if len(remoteAddrs) > 0 && isValidPeerTokenFormat(outboundForA) {
+		addr, probeErr := probeRemotePing(ctx, remoteAddrs, outboundForA, 2*time.Second)
+		if probeErr == nil {
+			chosenBAddr = addr
+		} else if req.AcceptPullFallback {
+			linkMode = peerLinkPullServer
+		} else {
+			return nil, http.StatusUnprocessableEntity, fmt.Errorf("双向连通性校验失败（对方无法被反向访问，请检查防火墙或端口可达性；已探测 %s）：%v", strings.Join(remoteAddrs, ", "), probeErr)
+		}
+	} else {
+		linkMode = peerLinkPullServer
 	}
 
 	// Approval-first security boundary:
-	// - Modern v0.3.3+ requesters (RequestApproval=true): mint ZERO inbound
+	// - pull_server: mint a single 256-bit token now so Side B can long-poll
+	//   GET /api/peer/poll while pending_incoming (strictly blocked from /inbox,
+	//   /card, /ping, and poll ACK until Side A clicks Approve).
+	// - Modern direct v0.3.3+ requesters (RequestApproval=true): mint ZERO inbound
 	//   credentials now; `tokForB` is minted and delivered via /pair/activate
 	//   only after owner A explicitly clicks Approve.
-	// - Legacy v0.3.0-v0.3.2 requesters (RequestApproval=false): still stored as
+	// - Legacy direct v0.3.0-v0.3.2 requesters (RequestApproval=false): still stored as
 	//   `pending_incoming` (strictly 403-blocked on /inbox and /ping until A
 	//   clicks Approve), with a gated token returned so older clients can complete
 	//   once approved without forcing an immediate upgrade first.
 	var (
-		tokForB     string
-		inboundHash string
+		tokForB            string
+		inboundHash        string
+		orderedRemoteAddrs []string
 	)
-	if !req.RequestApproval {
+	if linkMode == peerLinkPullServer {
 		tokForB = newPeerToken()
 		inboundHash = hashToken(tokForB)
+		orderedRemoteAddrs = []string{}
+	} else {
+		if !req.RequestApproval {
+			tokForB = newPeerToken()
+			inboundHash = hashToken(tokForB)
+		}
+		orderedRemoteAddrs = moveAddrFirst(remoteAddrs, chosenBAddr)
 	}
 
 	nowUnix := pm.now().Unix()
-	orderedRemoteAddrs := moveAddrFirst(remoteAddrs, chosenBAddr)
 
 	peerID := pm.uniquePeerID(remoteName, remoteHubID)
 	createdAt := nowUnix
@@ -1833,6 +2087,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		Addrs:        orderedRemoteAddrs,
 		Mode:         inviteMode,
 		Status:       "pending_incoming",
+		LinkMode:     linkMode,
 		InboundHash:  inboundHash,
 		ProtocolVer:  remoteProtoVer,
 		LastOKAt:     nowUnix,
@@ -1843,13 +2098,21 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 	if err := pm.savePeer(p); err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("保存好友申请失败：%w", err)
 	}
-	if pm.secrets != nil {
+	if linkMode == peerLinkPullServer {
+		if pm.secrets != nil {
+			_ = pm.secrets.Delete("peer:" + peerID)
+		}
+		if pm.db != nil {
+			_, _ = pm.db.Exec(`DELETE FROM peer_outbox WHERE peer_id = ?`, peerID)
+		}
+		pm.closePollWaiter(peerID)
+	} else if pm.secrets != nil {
 		if err := pm.secrets.Update("peer:"+peerID, map[string]string{"outbound_token": outboundForA}); err != nil {
 			return nil, http.StatusInternalServerError, fmt.Errorf("保存握手令牌失败：%w", err)
 		}
 	}
 	committed = true
-	cleanSelfAddrs := sanitizePeerAddrs(selfAddrs, 4)
+	cleanSelfAddrs := selectPeerAddrs(selfAddrs, 4)
 	if pm.sp != nil && !alreadyPending {
 		fallbackBase := ""
 		if len(cleanSelfAddrs) > 0 {
@@ -1877,6 +2140,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 		Addrs:             cleanSelfAddrs,
 		ChosenAddr:        chosenBAddr,
 		OutboundTokenForB: tokForB,
+		LinkMode:          linkMode,
 		ProtocolVer:       peerProtocolVer,
 	}, http.StatusOK, nil
 }
@@ -1915,26 +2179,34 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		}
 	}
 
-	cleanSelfAddrs := sanitizePeerAddrs(selfAddrs, 4)
-	if len(cleanSelfAddrs) == 0 {
-		return nil, http.StatusBadRequest, fmt.Errorf("本机 Hub 缺少可达地址，无法完成双向握手")
+	cleanSelfAddrs := selectPeerAddrs(selfAddrs, 4)
+	advertisedSelfAddrs := cleanSelfAddrs
+	// When pairing with a remote hub while this node only has loopback addrs,
+	// omit local addrs so the remote hub skips the futile 2s reverse probe and
+	// falls back immediately.
+	if hasNonLoopbackAddr(inv.Addrs) && !hasNonLoopbackAddr(cleanSelfAddrs) {
+		advertisedSelfAddrs = nil
 	}
 
-	// Mint B's inbound token and temporarily allow ONLY /api/peer/ping during reverse probe.
-	tokBIn := newPeerToken()
-	pm.registerPendingToken(tokBIn, inv.HubID)
-	defer pm.unregisterPendingToken(tokBIn)
+	var tokBIn string
+	if len(advertisedSelfAddrs) > 0 {
+		// Mint B's inbound token and temporarily allow ONLY /api/peer/ping during reverse probe.
+		tokBIn = newPeerToken()
+		pm.registerPendingToken(tokBIn, inv.HubID)
+		defer pm.unregisterPendingToken(tokBIn)
+	}
 
 	reqBody, _ := json.Marshal(peerPairAcceptReq{
-		Code:              inv.Code,
-		HubID:             selfHubID,
-		HubName:           selfHubName,
-		Bio:               pm.HubBio(),
-		Avatar:            pm.localAssistantAvatar(),
-		Addrs:             cleanSelfAddrs,
-		OutboundTokenForA: tokBIn,
-		ProtocolVer:       peerProtocolVer,
-		RequestApproval:   true,
+		Code:               inv.Code,
+		HubID:              selfHubID,
+		HubName:            selfHubName,
+		Bio:                pm.HubBio(),
+		Avatar:             pm.localAssistantAvatar(),
+		Addrs:              advertisedSelfAddrs,
+		OutboundTokenForA:  tokBIn,
+		ProtocolVer:        peerProtocolVer,
+		RequestApproval:    true,
+		AcceptPullFallback: true,
 	})
 
 	client := newPeerHTTPClient(8 * time.Second)
@@ -1969,6 +2241,9 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 			if status < 400 || status >= 600 {
 				status = http.StatusBadGateway
 			}
+			if (status == http.StatusUnprocessableEntity || (status == http.StatusBadRequest && len(advertisedSelfAddrs) == 0)) && !strings.Contains(msg, "升级") {
+				msg += "（如当前设备无法被对方直连，请确保对方已升级至最新版 Collie）"
+			}
 			return nil, status, fmt.Errorf("%s", msg)
 		}
 		chosenAAddr = addr
@@ -1983,7 +2258,11 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 	}
 
 	isPending := strings.EqualFold(strings.TrimSpace(acceptResp.Status), "pending")
-	if !isPending && !isValidPeerTokenFormat(acceptResp.OutboundTokenForB) {
+	localLinkMode := peerLinkDirect
+	if normalizePeerLinkMode(acceptResp.LinkMode) == peerLinkPullServer {
+		localLinkMode = peerLinkPullClient
+	}
+	if (localLinkMode == peerLinkPullClient || !isPending) && !isValidPeerTokenFormat(acceptResp.OutboundTokenForB) {
 		return nil, http.StatusBadGateway, fmt.Errorf("对端返回的令牌格式异常")
 	}
 
@@ -2001,7 +2280,7 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		displayName = string(r[:40])
 	}
 
-	mergedAddrs := moveAddrFirst(sanitizePeerAddrs(append(inv.Addrs, acceptResp.Addrs...), 6), chosenAAddr)
+	mergedAddrs := moveAddrFirst(selectPeerAddrs(append(inv.Addrs, acceptResp.Addrs...), 6), chosenAAddr)
 	nowUnix := pm.now().Unix()
 	peerID := pm.uniquePeerID(displayName, inv.HubID)
 	createdAt := nowUnix
@@ -2041,6 +2320,11 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		seedAvatar = existing.Avatar
 	}
 
+	inboundHash := ""
+	if localLinkMode == peerLinkDirect && tokBIn != "" {
+		inboundHash = hashToken(tokBIn)
+	}
+
 	p := &Peer{
 		ID:           peerID,
 		HubID:        inv.HubID,
@@ -2050,7 +2334,8 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		Addrs:        mergedAddrs,
 		Mode:         m,
 		Status:       peerStatus,
-		InboundHash:  hashToken(tokBIn),
+		LinkMode:     localLinkMode,
+		InboundHash:  inboundHash,
 		ProtocolVer:  remoteProtoVer,
 		LastOKAt:     nowUnix,
 		LastActiveAt: nowUnix,
@@ -2061,17 +2346,21 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		return nil, http.StatusInternalServerError, fmt.Errorf("保存好友记录失败：%w", err)
 	}
 	if pm.secrets != nil {
-		if isPending {
-			// Do not retain any outbound token until Side A explicitly approves.
-			_ = pm.secrets.Delete("peer:" + peerID)
-		} else {
+		if localLinkMode == peerLinkPullClient || !isPending {
 			if err := pm.secrets.Update("peer:"+peerID, map[string]string{"outbound_token": acceptResp.OutboundTokenForB}); err != nil {
 				return nil, http.StatusInternalServerError, fmt.Errorf("保存出站令牌失败：%w", err)
 			}
+		} else {
+			// Direct approval-first flow: do not retain any outbound token until Side A explicitly approves.
+			_ = pm.secrets.Delete("peer:" + peerID)
 		}
+	}
+	if localLinkMode == peerLinkPullClient {
+		pm.reconcilePollers()
 	}
 	pm.notifyChanged()
 	v := peerToView(p, 0)
+	pm.enrichPeerView(&v, p, 0)
 	return &v, http.StatusOK, nil
 }
 
@@ -2113,6 +2402,73 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 		p.Note = normalizePeerNote(*noteOverride)
 	}
 
+	selfHubID, selfHubName, _ := pm.Identity()
+	selfHubBio := pm.HubBio()
+	cleanSelfAddrs := selectPeerAddrs(selfAddrs, 4)
+	now := pm.now()
+	nowUnix := now.Unix()
+
+	if normalizePeerLinkMode(p.LinkMode) == peerLinkPullServer {
+		if p.InboundHash == "" {
+			return nil, http.StatusConflict, fmt.Errorf("缺少对端握手凭证，请拒绝后让对方重新发起申请")
+		}
+		actPayload, _ := json.Marshal(peerPairActivateReq{
+			HubID:       selfHubID,
+			HubName:     selfHubName,
+			Bio:         selfHubBio,
+			Avatar:      pm.localAssistantAvatar(),
+			Addrs:       cleanSelfAddrs,
+			ProtocolVer: peerProtocolVer,
+		})
+		tx, err := pm.db.Begin()
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("激活好友状态失败：%w", err)
+		}
+		defer tx.Rollback()
+		res, err := tx.Exec(`
+			UPDATE peers
+			SET name=?, note=?, mode=?, status='active', last_ok_at=?, last_active_at=?, updated_at=?
+			WHERE id=? AND status='pending_incoming'`,
+			p.Name, p.Note, p.Mode, nowUnix, nowUnix, nowUnix, p.ID)
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("激活好友状态失败：%w", err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return nil, http.StatusConflict, fmt.Errorf("%s 当前不在待审批状态", p.Name)
+		}
+		expUnix := now.Add(peerOutboxTTL).Unix()
+		if _, err := tx.Exec(`
+			INSERT INTO peer_outbox(id, peer_id, event_type, msg_id, payload, created_at, expires_at)
+			VALUES(?,?,?,?,?,?,?)`,
+			newPeerOutboxID(), p.ID, "activate", "", string(actPayload), nowUnix, expUnix); err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("写入激活事件失败：%w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("激活好友状态失败：%w", err)
+		}
+
+		p.Status = "active"
+		p.LastOKAt = nowUnix
+		p.LastActiveAt = nowUnix
+		p.UpdatedAt = nowUnix
+		pm.wakePollWaiter(p.ID, pollWakeSignal{kind: pollWakeEvent})
+		if pm.sp != nil {
+			pm.sp.mu.Lock()
+			reqEntryID := pm.sp.latestEntryIDByRefLocked("peer-req:" + p.ID)
+			pm.sp.addEntryLocked("event", mainThread, fmt.Sprintf("已通过 %s 的好狗友申请", p.Name), "peer:"+p.ID, "done")
+			mgr := pm.sp.integrations
+			pm.sp.mu.Unlock()
+			if reqEntryID != "" && mgr != nil {
+				go mgr.SyncResolved(context.Background(), reqEntryID, fmt.Sprintf("已通过 %s 的好狗友申请", p.Name), "")
+			}
+		}
+		pm.notifyChanged()
+		counts := pm.todayCountsByPeer()
+		v := peerToView(p, counts[p.ID])
+		pm.enrichPeerView(&v, p, pm.outboxPendingForPeer(p.ID))
+		return &v, http.StatusOK, nil
+	}
+
 	tokAtoB := ""
 	if pm.secrets != nil {
 		tokAtoB = pm.secrets.GetKey("peer:"+p.ID, "outbound_token")
@@ -2120,11 +2476,6 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 	if tokAtoB == "" {
 		return nil, http.StatusConflict, fmt.Errorf("缺少对端握手凭证，请拒绝后让对方重新发起申请")
 	}
-
-	selfHubID, selfHubName, _ := pm.Identity()
-	selfHubBio := pm.HubBio()
-	cleanSelfAddrs := sanitizePeerAddrs(selfAddrs, 4)
-	nowUnix := pm.now().Unix()
 
 	if p.InboundHash != "" {
 		// Legacy v0.3.0-v0.3.2 requester already holds the gated token; verify reachability before activating.
@@ -2186,7 +2537,7 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 			return nil, http.StatusBadGateway, fmt.Errorf("无法联系对方完成激活（对方 Hub 当前不在线），请待对方在线后重试：%v", lastDialErr)
 		}
 		p.InboundHash = hashToken(tokForB)
-		p.Addrs = moveAddrFirst(sanitizePeerAddrs(append(p.Addrs, actResp.Addrs...), 6), chosenAddr)
+		p.Addrs = moveAddrFirst(selectPeerAddrs(append(p.Addrs, actResp.Addrs...), 6), chosenAddr)
 		if actResp.ProtocolVer > 0 {
 			p.ProtocolVer = actResp.ProtocolVer
 		}
@@ -2236,7 +2587,7 @@ func (pm *PeerManager) ActivateOutgoingPeer(p *Peer, req peerPairActivateReq, se
 
 	nowUnix := pm.now().Unix()
 	if len(req.Addrs) > 0 {
-		p.Addrs = sanitizePeerAddrs(append(p.Addrs, req.Addrs...), 6)
+		p.Addrs = selectPeerAddrs(append(p.Addrs, req.Addrs...), 6)
 	}
 	if req.ProtocolVer > 0 {
 		p.ProtocolVer = req.ProtocolVer
@@ -2277,7 +2628,7 @@ func (pm *PeerManager) ActivateOutgoingPeer(p *Peer, req peerPairActivateReq, se
 		HubID:       selfHubID,
 		HubName:     selfHubName,
 		Avatar:      pm.localAssistantAvatar(),
-		Addrs:       sanitizePeerAddrs(selfAddrs, 4),
+		Addrs:       selectPeerAddrs(selfAddrs, 4),
 		ProtocolVer: peerProtocolVer,
 	}, http.StatusOK, nil
 }
@@ -2317,6 +2668,9 @@ func (pm *PeerManager) RejectPeer(ctx context.Context, id string, block bool) (b
 			return false, http.StatusInternalServerError, err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM peer_outbox WHERE peer_id = ?`, p.ID); err != nil {
+		return false, http.StatusInternalServerError, err
+	}
 	if _, err := tx.Exec(`UPDATE peers SET inbound_hash = '' WHERE id = ?`, p.ID); err != nil {
 		return false, http.StatusInternalServerError, err
 	}
@@ -2332,7 +2686,17 @@ func (pm *PeerManager) RejectPeer(ctx context.Context, id string, block bool) (b
 	}
 	pm.mu.Lock()
 	delete(pm.peerBuckets, p.ID)
+	delete(pm.lastPollAt, p.ID)
+	delete(pm.lastPollDBSync, p.ID)
+	delete(pm.clientPollOnline, p.ID)
 	pm.mu.Unlock()
+	reason := "rejected"
+	if block {
+		reason = "blocked"
+	}
+	if normalizePeerLinkMode(p.LinkMode) == peerLinkPullServer {
+		pm.wakePollWaiter(p.ID, pollWakeSignal{kind: pollWakeRevoke, reason: reason})
+	}
 	if pm.sp != nil {
 		pm.sp.mu.Lock()
 		reqEntryID := pm.sp.latestEntryIDByRefLocked("peer-req:" + p.ID)
@@ -2350,10 +2714,6 @@ func (pm *PeerManager) RejectPeer(ctx context.Context, id string, block bool) (b
 
 	if outTok != "" && len(p.Addrs) > 0 {
 		addrs := append([]string(nil), p.Addrs...)
-		reason := "rejected"
-		if block {
-			reason = "blocked"
-		}
 		go notifyRemoteRevoke(addrs, outTok, reason)
 	}
 	return block, http.StatusOK, nil
@@ -2462,9 +2822,19 @@ func (pm *PeerManager) UpdatePeer(ctx context.Context, id string, name, mode, st
 	if err := pm.savePeer(p); err != nil {
 		return nil, false, http.StatusInternalServerError, err
 	}
+	if status != nil {
+		if normalizePeerLinkMode(p.LinkMode) == peerLinkPullServer && p.Status == "paused" {
+			pm.closePollWaiter(p.ID)
+			pm.mu.Lock()
+			delete(pm.lastPollAt, p.ID)
+			pm.mu.Unlock()
+		}
+		pm.reconcilePollers()
+	}
 	pm.notifyChanged()
 	counts := pm.todayCountsByPeer()
 	v := peerToView(p, counts[p.ID])
+	pm.enrichPeerView(&v, p, pm.outboxPendingForPeer(p.ID))
 	return &v, false, http.StatusOK, nil
 }
 
@@ -2499,6 +2869,9 @@ func (pm *PeerManager) RevokePeer(ctx context.Context, id string, block bool) (b
 			return false, http.StatusInternalServerError, err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM peer_outbox WHERE peer_id = ?`, p.ID); err != nil {
+		return false, http.StatusInternalServerError, err
+	}
 	if _, err := tx.Exec(`UPDATE peers SET inbound_hash = '' WHERE id = ?`, p.ID); err != nil {
 		return false, http.StatusInternalServerError, err
 	}
@@ -2514,7 +2887,20 @@ func (pm *PeerManager) RevokePeer(ctx context.Context, id string, block bool) (b
 	}
 	pm.mu.Lock()
 	delete(pm.peerBuckets, p.ID)
+	delete(pm.lastPollAt, p.ID)
+	delete(pm.lastPollDBSync, p.ID)
+	delete(pm.clientPollOnline, p.ID)
 	pm.mu.Unlock()
+	reason := "revoked"
+	if block {
+		reason = "blocked"
+	}
+	switch normalizePeerLinkMode(p.LinkMode) {
+	case peerLinkPullServer:
+		pm.wakePollWaiter(p.ID, pollWakeSignal{kind: pollWakeRevoke, reason: reason})
+	case peerLinkPullClient:
+		pm.reconcilePollers()
+	}
 	if pm.sp != nil && p.Status == "pending_incoming" {
 		pm.sp.mu.Lock()
 		reqEntryID := pm.sp.latestEntryIDByRefLocked("peer-req:" + p.ID)
@@ -2533,10 +2919,6 @@ func (pm *PeerManager) RevokePeer(ctx context.Context, id string, block bool) (b
 	// Best-effort remote revoke notification (3s timeout, never blocks local revocation).
 	if outTok != "" && len(p.Addrs) > 0 {
 		addrs := append([]string(nil), p.Addrs...)
-		reason := "revoked"
-		if block {
-			reason = "blocked"
-		}
 		go notifyRemoteRevoke(addrs, outTok, reason)
 	}
 	return block, http.StatusOK, nil
@@ -2570,12 +2952,20 @@ func (pm *PeerManager) HandleRemoteRevoke(p *Peer, reason string) error {
 		return nil
 	}
 	nowUnix := pm.now().Unix()
+	_, _ = pm.db.Exec(`DELETE FROM peer_outbox WHERE peer_id = ?`, p.ID)
 	if _, err := pm.db.Exec(`UPDATE peers SET status='revoked_by_peer', inbound_hash='', updated_at=? WHERE id=?`, nowUnix, p.ID); err != nil {
 		return err
 	}
 	if pm.secrets != nil {
 		_ = pm.secrets.Delete("peer:" + p.ID)
 	}
+	pm.closePollWaiter(p.ID)
+	pm.mu.Lock()
+	delete(pm.lastPollAt, p.ID)
+	delete(pm.lastPollDBSync, p.ID)
+	delete(pm.clientPollOnline, p.ID)
+	pm.mu.Unlock()
+	pm.reconcilePollers()
 	if pm.sp != nil {
 		msg := fmt.Sprintf("%s 已解除好狗友连接", p.Name)
 		if p.Status == "pending_outgoing" && (reason == "rejected" || reason == "blocked") {
@@ -2597,21 +2987,70 @@ func (pm *PeerManager) PingPeer(ctx context.Context, id string) (PeerPingResult,
 	if p == nil {
 		return PeerPingResult{OK: false, PeerID: id, Error: fmt.Sprintf("未找到好友 %q", id)}, http.StatusNotFound
 	}
+	linkMode := normalizePeerLinkMode(p.LinkMode)
 	if p.Status == "pending_incoming" {
-		return PeerPingResult{OK: false, PeerID: p.ID, Error: "好友申请待你审批"}, http.StatusOK
+		return PeerPingResult{OK: false, PeerID: p.ID, LinkMode: linkMode, Error: "好友申请待你审批"}, http.StatusOK
 	}
 	if p.Status == "pending_outgoing" {
-		return PeerPingResult{OK: false, PeerID: p.ID, Error: "已发送好友申请，等待对方通过"}, http.StatusOK
+		return PeerPingResult{OK: false, PeerID: p.ID, LinkMode: linkMode, Error: "已发送好友申请，等待对方通过"}, http.StatusOK
 	}
 	if p.Status == "revoked_by_peer" {
-		return PeerPingResult{OK: false, PeerID: p.ID, Error: "对方已解除连接"}, http.StatusOK
+		return PeerPingResult{OK: false, PeerID: p.ID, LinkMode: linkMode, Error: "对方已解除连接"}, http.StatusOK
+	}
+	if linkMode == peerLinkPullServer {
+		pending := pm.outboxPendingForPeer(p.ID)
+		if p.Status == "paused" {
+			return PeerPingResult{
+				OK:            false,
+				PeerID:        p.ID,
+				LinkMode:      peerLinkPullServer,
+				PullOnline:    false,
+				OutboxPending: pending,
+				RemoteName:    p.Name,
+				Avatar:        p.Avatar,
+				ProtocolVer:   p.ProtocolVer,
+				Paused:        true,
+				Error:         "已暂停接收该好友连接",
+			}, http.StatusOK
+		}
+		if pm.isPullOnline(p.ID) {
+			return PeerPingResult{
+				OK:            true,
+				PeerID:        p.ID,
+				LinkMode:      peerLinkPullServer,
+				PullOnline:    true,
+				OutboxPending: pending,
+				RemoteName:    p.Name,
+				Avatar:        p.Avatar,
+				ProtocolVer:   p.ProtocolVer,
+			}, http.StatusOK
+		}
+		errMsg := "对方当前离线，消息会暂存待其上线自动送达"
+		if p.LastOKAt > 0 {
+			ago := pm.now().Sub(time.Unix(p.LastOKAt, 0))
+			if ago < 0 {
+				ago = 0
+			}
+			errMsg = fmt.Sprintf("对方当前离线（上次在线于 %s），消息会暂存待其上线自动送达", formatPeerOfflineAgo(ago))
+		}
+		return PeerPingResult{
+			OK:            false,
+			PeerID:        p.ID,
+			LinkMode:      peerLinkPullServer,
+			PullOnline:    false,
+			OutboxPending: pending,
+			RemoteName:    p.Name,
+			Avatar:        p.Avatar,
+			ProtocolVer:   p.ProtocolVer,
+			Error:         errMsg,
+		}, http.StatusOK
 	}
 	outTok := ""
 	if pm.secrets != nil {
 		outTok = pm.secrets.GetKey("peer:"+p.ID, "outbound_token")
 	}
 	if outTok == "" {
-		return PeerPingResult{OK: false, PeerID: p.ID, Error: "缺少出站令牌，请重新配对"}, http.StatusOK
+		return PeerPingResult{OK: false, PeerID: p.ID, LinkMode: linkMode, Error: "缺少出站令牌，请重新配对"}, http.StatusOK
 	}
 
 	client := newPeerHTTPClient(4 * time.Second)
@@ -2668,6 +3107,8 @@ func (pm *PeerManager) PingPeer(ctx context.Context, id string) (PeerPingResult,
 				Avatar:        remoteAvatar,
 				ProtocolVer:   remoteVer,
 				Paused:        pr.Paused,
+				LinkMode:      linkMode,
+				PullOnline:    linkMode == peerLinkPullClient && pm.isPullOnline(p.ID),
 			}, http.StatusOK
 		}
 		if resp.StatusCode == http.StatusForbidden {
@@ -2675,17 +3116,17 @@ func (pm *PeerManager) PingPeer(ctx context.Context, id string) (PeerPingResult,
 			if strings.Contains(pr.Error, "blocked") {
 				msg = "对方已拉黑当前连接"
 			}
-			return PeerPingResult{OK: false, PeerID: p.ID, Addr: addr, LatencyMs: lat, Paused: true, Error: msg}, http.StatusOK
+			return PeerPingResult{OK: false, PeerID: p.ID, Addr: addr, LatencyMs: lat, Paused: true, LinkMode: linkMode, Error: msg}, http.StatusOK
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
-			return PeerPingResult{OK: false, PeerID: p.ID, Addr: addr, LatencyMs: lat, Error: "对方已撤销令牌或解除好友"}, http.StatusOK
+			return PeerPingResult{OK: false, PeerID: p.ID, Addr: addr, LatencyMs: lat, LinkMode: linkMode, Error: "对方已撤销令牌或解除好友"}, http.StatusOK
 		}
 		lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
 	}
 	if lastErr == "" {
 		lastErr = "所有地址均不可达"
 	}
-	return PeerPingResult{OK: false, PeerID: p.ID, Error: fmt.Sprintf("%s当前不在线（已探测 %d 个地址）：%s", p.Name, len(p.Addrs), lastErr)}, http.StatusOK
+	return PeerPingResult{OK: false, PeerID: p.ID, LinkMode: linkMode, Error: fmt.Sprintf("%s当前不在线（已探测 %d 个地址）：%s", p.Name, len(p.Addrs), lastErr)}, http.StatusOK
 }
 
 // ---------------------------------------------------------------- inbound controlled inbox
@@ -2756,7 +3197,15 @@ func buildPeerGuardTextWithBin(bin string, p *Peer, msg PeerInboxPayload, thread
 	return b.String()
 }
 
+type inboundOpts struct {
+	fromPull bool
+}
+
 func (pm *PeerManager) HandleInbound(p *Peer, msg PeerInboxPayload) (map[string]any, int) {
+	return pm.handleInboundWithOpts(p, msg, inboundOpts{})
+}
+
+func (pm *PeerManager) handleInboundWithOpts(p *Peer, msg PeerInboxPayload, opts inboundOpts) (map[string]any, int) {
 	if p == nil {
 		return map[string]any{"error": "unauthorized"}, http.StatusUnauthorized
 	}
@@ -2806,11 +3255,18 @@ func (pm *PeerManager) HandleInbound(p *Peer, msg PeerInboxPayload) (map[string]
 	if err != nil {
 		return map[string]any{"error": "invalid sent_at timestamp"}, http.StatusBadRequest
 	}
-	skew := now.Sub(sentAt)
-	if skew < 0 {
-		skew = -skew
+	age := now.Sub(sentAt)
+	if age < -peerClockSkewMax {
+		return map[string]any{"error": "sent_at clock skew exceeds 10 minutes"}, http.StatusBadRequest
 	}
-	if skew > peerClockSkewMax {
+	maxPast := peerClockSkewMax
+	if opts.fromPull {
+		maxPast = peerOutboxTTL
+	}
+	if age > maxPast {
+		if opts.fromPull {
+			return map[string]any{"error": "sent_at exceeds 7 day outbox window"}, http.StatusBadRequest
+		}
 		return map[string]any{"error": "sent_at clock skew exceeds 10 minutes"}, http.StatusBadRequest
 	}
 
@@ -3004,12 +3460,15 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 	if p.Status == "revoked_by_peer" {
 		return PeerSendResult{}, http.StatusConflict, fmt.Errorf("%s 已解除好友连接，无法发信", p.Name)
 	}
+	isPullServer := normalizePeerLinkMode(p.LinkMode) == peerLinkPullServer
 	outTok := ""
-	if pm.secrets != nil {
-		outTok = pm.secrets.GetKey("peer:"+p.ID, "outbound_token")
-	}
-	if outTok == "" {
-		return PeerSendResult{}, http.StatusBadRequest, fmt.Errorf("缺少发往 %s 的出站令牌，请重新配对", p.Name)
+	if !isPullServer {
+		if pm.secrets != nil {
+			outTok = pm.secrets.GetKey("peer:"+p.ID, "outbound_token")
+		}
+		if outTok == "" {
+			return PeerSendResult{}, http.StatusBadRequest, fmt.Errorf("缺少发往 %s 的出站令牌，请重新配对", p.Name)
+		}
 	}
 
 	rawKind := strings.ToLower(strings.TrimSpace(req.Kind))
@@ -3084,6 +3543,66 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 		}
 	}
 	rawPayload, _ := json.Marshal(wireEnv)
+
+	if isPullServer {
+		msgRec := PeerMessage{
+			MsgID:     msgID,
+			PeerID:    p.ID,
+			TopicID:   topicID,
+			Thread:    thread,
+			Direction: "out",
+			Kind:      kind,
+			Subject:   subject,
+			InReplyTo: inReplyTo,
+			Status:    "queued",
+			Hop:       req.Hop,
+			CreatedAt: now,
+		}
+		if err := pm.enqueueOutboxInbox(p.ID, msgID, rawPayload, msgRec); err != nil {
+			if errors.Is(err, errPeerOutboxFull) {
+				return PeerSendResult{}, http.StatusTooManyRequests, err
+			}
+			return PeerSendResult{}, http.StatusInternalServerError, fmt.Errorf("写入暂存队列失败：%w", err)
+		}
+		nowUnix := now.Unix()
+		_, _ = pm.db.Exec(`UPDATE peers SET last_active_at=?, updated_at=? WHERE id=?`, nowUnix, nowUnix, p.ID)
+
+		var entryID string
+		if pm.sp != nil {
+			online := pm.isPullOnline(p.ID)
+			pm.sp.mu.Lock()
+			th := pm.sp.threadLocked(thread)
+			th.LastAt = now
+			if th.Title == "" && subject != "" {
+				th.Title = subject
+			}
+			actionWord := peerOutboundActionWord(kind)
+			receiptSub := subject
+			if kind == "ack" {
+				receiptSub = orStr(receiptSub, "已收到")
+			}
+			receipt := fmt.Sprintf("%s%s（#%s）：%s", actionWord, p.Name, topicID, receiptSub)
+			if !online {
+				receipt = fmt.Sprintf("%s%s（#%s · 已暂存，待上线送达）：%s", actionWord, p.Name, topicID, receiptSub)
+			}
+			e := pm.sp.addEntryLocked("event", mainThread, receipt, thread, "done")
+			entryID = e.ID
+			pm.sp.mu.Unlock()
+		}
+		if entryID != "" && pm.db != nil {
+			_, _ = pm.db.Exec(`UPDATE peer_messages SET entry_id=? WHERE msg_id=?`, entryID, msgID)
+		}
+		pm.notifyChanged()
+		return PeerSendResult{
+			OK:       true,
+			MsgID:    msgID,
+			PeerID:   p.ID,
+			PeerName: p.Name,
+			TopicID:  topicID,
+			Thread:   thread,
+			Delivery: "queued",
+		}, http.StatusOK, nil
+	}
 
 	client := newPeerHTTPClient(4 * time.Second)
 	var lastDialErr error

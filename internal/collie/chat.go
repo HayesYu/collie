@@ -1232,6 +1232,7 @@ func (t *transcript) acpLine(line []byte) bool {
 // ---------------------------------------------------------------- locating
 
 type agentDetail struct {
+	Name    *string `json:"name"`
 	Agent   *string `json:"agent"`
 	Status  string  `json:"agent_status"`
 	Cwd     *string `json:"cwd"`
@@ -1248,12 +1249,23 @@ var claimed = struct {
 
 // transcriptFor resolves (and caches) the transcript for the agent in a pane.
 func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string]*transcript) *transcript {
+	if pane != "" {
+		if nm := deref(a.Name); nm != "" {
+			s.observePaneName(pane, nm)
+		}
+	}
 	kind := deref(a.Agent)
 	sessKind, value := "", ""
 	if a.Session != nil {
 		sessKind, value = a.Session.Kind, a.Session.Value
 	}
-	ck := key + "|" + kind + "|" + sessKind + ":" + value
+	var epoch int64
+	if pane != "" {
+		if t, ok := s.startedAt(pane); ok {
+			epoch = t.UnixNano()
+		}
+	}
+	ck := fmt.Sprintf("%s|%s|%d|%s|%s:%s", key, pane, epoch, kind, sessKind, value)
 	if tr := cache[ck]; tr != nil {
 		return tr
 	}
@@ -1274,6 +1286,9 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	}
 	if sessKind == "path" {
 		if isFile(value) {
+			if pane != "" {
+				claimTranscript(value, pane)
+			}
 			return value, format
 		}
 		return "", ""
@@ -1287,6 +1302,9 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 			dir := claudeSGStateDir(s.home)
 			if isSafeSessionID(value) {
 				if p := filepath.Join(dir, "transcripts", value+".jsonl"); isFile(p) {
+					if pane != "" {
+						claimTranscript(p, pane)
+					}
 					return p, "claude"
 				}
 			}
@@ -1294,23 +1312,34 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 				local, _ := split(pane)
 				if ev, ok := readClaudeSGEvent(claudeSGEventFile(dir, local)); ok && isSafeSessionID(ev.SessionID) {
 					if p := filepath.Join(dir, "transcripts", ev.SessionID+".jsonl"); isFile(p) {
+						claimTranscript(p, pane)
 						return p, "claude"
 					}
 				}
 			}
 		}
-		if value == "" {
+		root := s.claudeConfigDir()
+		if value != "" {
+			if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", value+".jsonl")); len(m) > 0 {
+				if pane != "" {
+					claimTranscript(m[0], pane)
+				}
+				return m[0], "claude"
+			}
 			return "", ""
 		}
-		root := envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude"))
-		if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", value+".jsonl")); len(m) > 0 {
-			return m[0], "claude"
+		if p := s.guessClaude(root, pane, cwd); p != "" {
+			return p, "claude"
 		}
 	case "codex":
 		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
 		if value != "" {
 			if m, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+".jsonl")); len(m) > 0 {
-				return m[len(m)-1], "codex"
+				p := m[len(m)-1]
+				if pane != "" {
+					claimTranscript(p, pane)
+				}
+				return p, "codex"
 			}
 			return "", ""
 		}
@@ -1322,9 +1351,15 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 		if value != "" {
 			for _, b := range []string{brain, filepath.Join(s.home, ".gemini", "antigravity", "brain")} {
 				if p := filepath.Join(b, value, ".system_generated", "logs", "transcript.jsonl"); isFile(p) {
+					if pane != "" {
+						claimTranscript(p, pane)
+					}
 					return p, "agy"
 				}
 			}
+			// Explicit conversation ID was requested but not found on disk:
+			// never fall through to guessing an unrelated conversation.
+			return "", ""
 		}
 		return s.guessAgy(brain, pane, cwd), "agy"
 	default:
@@ -1823,6 +1858,14 @@ func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
 		Agent agentDetail `json:"agent"`
 	}
 	if s.herdr.Call(r.Context(), "agent.get", map[string]any{"target": id}, &info) == nil {
+		if info.Agent.Session == nil {
+			if hint := strings.TrimSpace(r.URL.Query().Get("session")); hint != "" && !strings.ContainsAny(hint, "/*?[") {
+				info.Agent.Session = &struct {
+					Kind  string `json:"kind"`
+					Value string `json:"value"`
+				}{Kind: "id", Value: hint}
+			}
+		}
 		if tr := s.transcriptFor("last:"+id, id, info.Agent, map[string]*transcript{}); tr != nil {
 			tr.update()
 			msgs := tr.view()

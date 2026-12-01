@@ -45,10 +45,12 @@ func forgetAgyIndex() {
 }
 
 type agyMeta struct {
-	born       time.Time
-	subagent   bool
-	workerName string
-	isRouter   bool
+	born        time.Time
+	subagent    bool
+	workerName  string
+	isRouter    bool
+	firstPrompt string
+	parsed      bool
 }
 
 var (
@@ -59,11 +61,7 @@ var (
 	agyWorkerBriefRe = regexp.MustCompile(`Local collaboration notes for worker "([^"]+)"`)
 )
 
-// agyTranscriptMeta reads only the first line of an Antigravity transcript to
-// recover its immutable creation timestamp (dir mtime mutates on Linux whenever
-// artifacts are saved in brain/<id>/), detect subagent transcripts started by a
-// parent SYSTEM_MESSAGE, and identify Collie worker/router prompts.
-func agyTranscriptMeta(path string) agyMeta {
+func parseAgyMetaFile(path string) agyMeta {
 	f, err := os.Open(path)
 	if err != nil {
 		return agyMeta{}
@@ -83,11 +81,9 @@ func agyTranscriptMeta(path string) agyMeta {
 	if json.Unmarshal(line, &e) != nil {
 		return agyMeta{}
 	}
-	var m agyMeta
-	if e.CreatedAt != "" {
-		if t, err := time.Parse(time.RFC3339Nano, e.CreatedAt); err == nil {
-			m.born = t
-		}
+	m := agyMeta{parsed: true}
+	if t, ok := parseRFC3339Any(e.CreatedAt); ok {
+		m.born = t
 	}
 	if e.Type == "SYSTEM_MESSAGE" || (e.Source == "SYSTEM" && e.Type != "" && e.Type != "USER_INPUT") {
 		m.subagent = true
@@ -100,7 +96,34 @@ func agyTranscriptMeta(path string) agyMeta {
 	if strings.Contains(e.Content, "[collie] Session start.") {
 		m.isRouter = true
 	}
+	if !m.subagent && (e.Type == "USER_INPUT" || e.Type == "") && e.Content != "" {
+		text := e.Content
+		if um := agyRequestRe.FindStringSubmatch(text); um != nil {
+			text = um[1]
+		} else if noise(text) {
+			text = ""
+		}
+		m.firstPrompt = strings.TrimSpace(text)
+	}
 	return m
+}
+
+// agyTranscriptMeta reads only the first line of an Antigravity transcript to
+// recover its immutable creation timestamp (dir mtime mutates on Linux whenever
+// artifacts are saved in brain/<id>/), detect subagent transcripts started by a
+// parent SYSTEM_MESSAGE, and identify Collie worker/router prompts. When
+// transcript_full.jsonl sits next to transcript.jsonl, it is preferred so long
+// briefs truncated in transcript.jsonl keep their full body and worker footer.
+func agyTranscriptMeta(path string) agyMeta {
+	if strings.HasSuffix(path, "transcript.jsonl") {
+		full := strings.TrimSuffix(path, "transcript.jsonl") + "transcript_full.jsonl"
+		if full != path && isFile(full) {
+			if m := parseAgyMetaFile(full); m.parsed {
+				return m
+			}
+		}
+	}
+	return parseAgyMetaFile(path)
 }
 
 // agySummaryColumns inspects conversation_summaries columns so queries work
@@ -146,10 +169,21 @@ func agyTopLevelWhere(cols map[string]bool) string {
 }
 
 func (s *Server) paneName(pane string) string {
-	if s == nil || s.herdr == nil || pane == "" {
+	if s == nil || pane == "" {
 		return ""
 	}
-	return s.herdr.Name(pane)
+	if s.herdr != nil {
+		if n := s.herdr.Name(pane); n != "" {
+			return n
+		}
+	}
+	local, _ := split(pane)
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if n := s.observedNames[pane]; n != "" {
+		return n
+	}
+	return s.observedNames[local]
 }
 
 // agyPaneSessions remembers the conversation id Collie explicitly passed to
@@ -302,19 +336,28 @@ func (s *Server) agyTranscriptByID(brain, id string) string {
 }
 
 func (s *Server) guessAgy(brain, pane, cwd string) string {
-	if sess := agySessionForPane(pane); sess != "" {
+	if sess := s.boundSessionFor("agy", pane); sess != "" {
 		if p := s.agyTranscriptByID(brain, sess); p != "" {
+			claimTranscript(p, pane)
 			return p
 		}
+		// Explicitly bound session (--conversation/--resume) not on disk yet:
+		// never fall through and steal an unrelated conversation.
+		return ""
 	}
 	pane, _ = split(pane)
 	if pane == "" {
 		return ""
 	}
+	since, known := s.startedAt(pane)
+	wantName := s.paneName(pane)
+	expectedPrompt := s.expectedPromptFor(pane, wantName)
+	excluded := s.collectExcludedSessions("agy", pane)
+
 	claimed.Lock()
 	defer claimed.Unlock()
 	for p, owner := range claimed.m {
-		if owner == pane && isFile(p) {
+		if owner == pane && (filepath.Base(p) == "transcript.jsonl" || filepath.Base(p) == "transcript_full.jsonl") && isFile(p) {
 			return p
 		}
 	}
@@ -322,29 +365,29 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 		return ""
 	}
 	cwd = normPath(cwd)
-	since, known := s.startedAt(pane)
-	if !known {
-		since = time.Now().Add(-6 * time.Hour)
-	}
-	wantName := s.paneName(pane)
+	cutoff6h := time.Now().Add(-6 * time.Hour)
 	index := agyWorkspaces(filepath.Dir(brain))
 
 	files, _ := filepath.Glob(filepath.Join(brain, "*", ".system_generated", "logs", "transcript.jsonl"))
 	type cand struct {
-		path  string
-		born  time.Time
-		mod   time.Time
-		exact bool
+		path        string
+		born        time.Time
+		mod         time.Time
+		exact       bool
+		promptScore int
 	}
 	var cs []cand
-	cutoff := since.Add(-10 * time.Second)
 	for _, f := range files {
-		if _, taken := claimed.m[f]; taken {
+		if isPathClaimedByOtherLocked(f, pane) {
 			continue
 		}
 		dir := filepath.Dir(filepath.Dir(filepath.Dir(f)))
+		sid := filepath.Base(dir)
+		if excluded[sid] {
+			continue
+		}
 		match := false
-		for _, w := range index[filepath.Base(dir)] {
+		for _, w := range index[sid] {
 			if normPath(w) == cwd {
 				match = true
 				break
@@ -353,9 +396,13 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 		if !match {
 			continue
 		}
+		fi, err := os.Stat(f)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+			continue
+		}
 		meta := agyTranscriptMeta(f)
-		// Never pair a child subagent transcript with a parent worker pane.
-		if meta.subagent {
+		// Never pair an unparseable or child subagent transcript with a parent pane.
+		if !meta.parsed || meta.subagent {
 			continue
 		}
 		// Prevent cross-talk between sibling Collie workers (or router) running
@@ -371,47 +418,52 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 				continue
 			}
 		}
-		di, err := os.Stat(dir)
-		if err != nil {
-			continue
+		pm := 0
+		if expectedPrompt != "" {
+			if meta.firstPrompt == "" {
+				continue
+			}
+			pm = promptMatch(expectedPrompt, meta.firstPrompt)
+			if pm < 0 {
+				continue
+			}
 		}
 		born := meta.born
 		if born.IsZero() {
-			born = di.ModTime()
-			if bt := birthTime(di); !bt.IsZero() {
+			// Never fall back to brain/<id>/ dir mtime (it mutates on artifact writes).
+			if bt := birthTime(fi); !bt.IsZero() {
 				born = bt
+			} else {
+				born = fi.ModTime()
 			}
 		}
-		if born.Before(cutoff) {
+		if known {
+			if bornBeforeStart(born, since) {
+				continue
+			}
+		} else if born.Before(cutoff6h) {
 			continue
 		}
-		mod := di.ModTime()
-		if fi, err := os.Stat(f); err == nil {
-			mod = fi.ModTime()
-		}
 		exact := wantName != "" && (meta.workerName == wantName || (wantName == routerName && meta.isRouter))
-		cs = append(cs, cand{path: f, born: born, mod: mod, exact: exact})
+		cs = append(cs, cand{path: f, born: born, mod: fi.ModTime(), exact: exact, promptScore: pm})
 	}
 	if len(cs) == 0 {
 		return ""
 	}
 	sort.Slice(cs, func(i, j int) bool {
+		if cs[i].promptScore != cs[j].promptScore {
+			return cs[i].promptScore > cs[j].promptScore
+		}
 		if cs[i].exact != cs[j].exact {
 			return cs[i].exact
 		}
 		if known {
-			// Prefer conversations born at/after pane start (earliest first),
-			// then those within the 10s pre-start clock-skew slack (closest first).
-			ai, aj := !cs[i].born.Before(since), !cs[j].born.Before(since)
-			if ai != aj {
-				return ai
-			}
-			if ai {
+			if !cs[i].born.Equal(cs[j].born) {
 				return cs[i].born.Before(cs[j].born)
 			}
-			return cs[i].born.After(cs[j].born)
+			return cs[i].mod.After(cs[j].mod)
 		}
-		// Unknown start time (e.g. after hub restart): prefer the most recently active.
+		// Unknown start time (e.g. non-Collie agent): prefer the most recently active.
 		if !cs[i].mod.Equal(cs[j].mod) {
 			return cs[i].mod.After(cs[j].mod)
 		}

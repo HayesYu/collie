@@ -240,6 +240,17 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	}())
 }
 
+// isRouterDeadStatus reports whether a live agent status already indicates a
+// dead/errored process that cannot process a memory-flush handover prompt.
+func isRouterDeadStatus(status string) bool {
+	switch status {
+	case "gone", "stopped", "error", "failed":
+		return true
+	default:
+		return false
+	}
+}
+
 // RequestHandover starts a memory handover at the human's explicit request,
 // bypassing the automatic rotate threshold and the launch/queue timing guards.
 // The router must be alive and idle/done; no handover, dream or hub update
@@ -261,7 +272,7 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	}
 	window := sp.routerWindowLocked()
 	sp.mu.Unlock()
-	if !alive {
+	if !alive || isRouterDeadStatus(a.Status) {
 		return 0, ErrHandoverRouterDown
 	}
 	if a.Status != "idle" && a.Status != "done" {

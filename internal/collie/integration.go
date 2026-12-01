@@ -409,6 +409,34 @@ func (m *IntegrationManager) Register(adapter Integration) {
 	}
 }
 
+// Unregister stops and removes a dynamically registered integration (such as a
+// local provider plugin) without touching other active integrations.
+func (m *IntegrationManager) Unregister(kind string) {
+	if m == nil || kind == "" {
+		return
+	}
+	m.mu.Lock()
+	item := m.items[kind]
+	if item == nil {
+		m.mu.Unlock()
+		return
+	}
+	oldCancel := item.cancel
+	oldDone := item.done
+	delete(m.items, kind)
+	m.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldDone != nil {
+		select {
+		case <-oldDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	m.notifyChanged()
+}
+
 func (m *IntegrationManager) Adapter(kind string) Integration {
 	m.mu.Lock()
 	defer m.mu.Unlock()

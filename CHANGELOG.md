@@ -4,6 +4,56 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.30 (2026-12-01)
+
+### Highlights
+
+- **Generic Local Plugins Management Plane under Automation → Integrations (`internal/collie/{local_plugins.go,local_plugins_api.go,local_plugins_test.go,agent_plugin.go,gitforge_cli.go,integration.go,super.go,superapi.go}`, `web/{index.html,app.js,app.css,i18n.js}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Added a declarative local plugin manager (`~/.collie/plugins/<id>/plugin.json`) supporting `service`, `provider`, and `bridge` plugins alongside zero-breaking read-only projections for legacy `~/.collie/providers/*.json` and `~/.collie/agents/*.json`.
+  - Enforced strict manifest validation (ID/SemVer/path-traversal/write-bit guards), direct `argv` execution without shell interpolation, per-plugin mutexes, bounded timeouts, cached concurrent status probes, secret isolation in `~/.collie/secrets.json` (`0600`) under `plugin:<id>` (never echoed over HTTP and redacted from logs/errors), two-step read-only preview + confirmed install/update flows (local paths and HTTPS/SSH Git sources with TOCTOU manifest digest verification), and safe uninstall with optional config backup/restore.
+  - Added Built-in integrations and Local plugins sections under Automation → Integrations with live status dots, toggle switches, a 3-tab Overview/Config/Logs modal, and a 2-step Install Local Plugin modal with bilingual copy, Safari/WebKit top-layer parity, mobile single-column grid fit, and static `docs/demo/` sync.
+- **Outbound-Only Pals Long-Poll Fallback, Dual-Stack IPv6 Auto-Discovery & Collapsed Overview List (`internal/collie/{peer.go,peer_api.go,peer_pull.go,peer_identity.go,hub.go,server.go,main.go,db.go,cli.go,super.go,peer_pull_test.go,peer_ipv6_test.go,peer_overview_collapse_test.go,chat_render_perf_test.go}`, `web/{app.js,app.css,i18n.js}`, `docs/demo/`)**:
+  - Enabled Collie hubs behind NAT, corporate Wi-Fi, or loopback-only setups to pair and exchange bidirectional messages with a reachable hub without inbound ports or relay servers: pairing omits loopback-only addresses or probes for 2s before falling back transparently to `pull_server`/`pull_client`, served by single-endpoint long-poll (`GET /api/peer/poll`) backed by a transient SQLite `peer_outbox` (per-peer 64 msgs / 4 MB, global 512 msgs / 32 MB, 7-day TTL, card coalescing, peer-scoped transactional delete-on-ACK) while preserving the approval-first `403` boundary on `pending_incoming` peers and surfacing zero-jargon Web UI status dots, queued counts, and loopback guidance.
+  - Added dual-stack IPv6 auto-discovery and multi-address failover: records the bound listener IP to distinguish dual-stack wildcards (`:7788` / `0.0.0.0:7788` / `[::]:7788`) from explicit IPv4 binds, carries routable global unicast / ULA IPv6 candidates alongside IPv4/`-url` addresses in `peerAddrs`, compact v2 invites, and handshake merges (rejecting link-local, multicast, unspecified, and zoned literals), bounds per-candidate TCP dial timeout for prompt IPv4↔IPv6 failover while persisting the working address first, and wraps long IPv6 addresses cleanly on mobile.
+  - Collapsed the Automation → Integrations Connected pals overview list (`.peer-ov-list`) to 5 rows by default while keeping all `pending_incoming` requests pinned and visible at the top, adding an inline monochrome expand/collapse footer toggle that preserves expanded state across live SSE/poll refreshes.
+- **Same-CWD Transcript Cross-Read Prevention, Claude Transcript Fallback & Worker Startup Timeout Degradation (`internal/collie/{session_guard.go,agy.go,claude_guess.go,codex_guess.go,chat.go,server.go,super.go,superapi.go,titles.go,worker_gc.go,hub.go,transcript_cross_read_test.go,claude_guess_test.go,codex_guess_test.go,worker_startup_term_test.go}`, `web/{app.js,app.css,i18n.js}`, `docs/demo/`)**:
+  - Prevented newly spawned agents in the same working directory from misbinding to earlier or sibling transcripts across Antigravity, Codex, Claude Code, and remote `collie node` machines via an exclusive claimed-session set (live herdr sessions, canonicalized claims, active/ended workers, and archived history), a strict birth-time lower bound (`markStarted` before launch, whole-second RFC3339 granularity, removing 10s backward slack), concurrent same-second disambiguation (worker identity, first-prompt matching, Codex subagent exclusion, Antigravity `transcript_full.jsonl` reads, and explicit `--session-id` UUIDs for fresh Claude Code launches), node tunnel metadata sync, and pane/name reuse guards on `Super.transcripts` and title lookups.
+  - Added `guessClaude` transcript discovery fallback when Claude Code's `SessionStart` hook is missing or overwritten, and added Web UI worker startup timeout degradation showing latest terminal output and direct terminal shortcuts when structured transcripts do not appear promptly.
+- **Persistent Feishu Inbound Topic Anchoring, Worker Report Tracing & `/api/super/say` Anchor Persistence (`internal/collie/{db.go,feishu_ws.go,store.go,super.go,superapi.go,cli.go,feishu_origin_test.go}`)**:
+  - Persisted inbound Feishu chat/topic/message anchors in SQLite (`feishu_origins`) and recorded originating entries on workers (`workers.origin_entry`, `spawn --origin` or unambiguous auto-capture) so replies, worker reports, and post-restart rehydration (`rehydrateOrigins`) route back to the originating chat/topic without cross-talk into unrelated group chats.
+  - Preserved a resumed worker's existing `origin_entry` on `spawn --resume` when no explicit `--origin` is passed and automatic capture is empty/ambiguous, and persisted optional Feishu source-anchor fields submitted via `POST /api/super/say` / `collie say` while blocking group or unknown chats from becoming unanchored fallback targets.
+- **Model-Switch Memory Handover, Toast Banner Clearance, Reliable Quote Clicks & Adaptive Markdown Tables / Safe `<br>` (`internal/collie/{engine_switch.go,handover.go,superapi.go,toast_banner_handover_test.go,quote_click_regression_test.go,md_table_br_render_test.go}`, `web/{app.js,app.css,i18n.js}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Upgraded pending settings/model-switch restarts (`POST /api/super/router/restart` with `handover: true`) to run a memory handover before relaunching on the new model/settings (falling back to direct restart when the router is unavailable, and rejecting dead/errored router statuses in handover preflight), and cleared active top banners below toast notifications so toasts never obscure the restart/handover bar.
+  - Preserved quote button (`.re-btn`) clicks across active text selections and live SSE redraws by removing the stale `window.getSelection()` guard, patching assistant footers/actions/bodies in place, and adding a last-rendered `allEntries` fallback in `findChatEntryById()`.
+  - Whitelisted safe attribute-free `<br>` / `<br/>` / `<br />` line breaks in Markdown rendering (preserving `<br>` on Markdown table copy and flattening cleanly in plain quotes/TSV copy) alongside adaptive Markdown table column sizing and layout.
+
+### Client / API Changes
+
+- **Local Plugins Management API (new, auth required, additive)**:
+  - `GET /api/super/plugins` (`?refresh=1`, ETag supported): lists managed local plugins (`~/.collie/plugins/<id>/plugin.json`) and read-only legacy projections (`~/.collie/providers/*.json`, `~/.collie/agents/*.json`) with aggregated summary, probe state, and capabilities.
+  - `POST /api/super/plugins/install/preview` and `POST /api/super/plugins/install`: two-step read-only manifest inspection (with TOCTOU digest check) and confirmed installation from local paths or HTTPS/SSH Git repositories.
+  - `POST /api/super/plugins/{id}/action`: executes lifecycle actions (`start` / `stop` / `restart` / `check`).
+  - `GET /api/super/plugins/{id}/config` and `POST /api/super/plugins/{id}/config`: reads/updates schema-driven plugin configuration using `secret_set` flags only (plaintext secrets live in `~/.collie/secrets.json` and are never echoed).
+  - `GET /api/super/plugins/{id}/logs` (`?lines=N`): returns redacted bounded plugin logs.
+  - `POST /api/super/plugins/{id}/update`: supports dry-run update check and confirmed upgrade preserving existing `config.json`.
+  - `DELETE /api/super/plugins/{id}` (`?keep_config=1|0`): uninstalls a managed local plugin with optional config retention.
+  - `GET /api/super` and `GET /api/super/events` (SSE) snapshots add optional `plugins_summary` (`total`, `connected`, `error`, `disabled`, `unconfigured`).
+- **Outbound-Only Pals Long-Poll & Dual-Stack IPv6 (new/additive, backward compatible)**:
+  - `GET /api/peer/poll?wait=<0..30>&ack=<comma-separated-ids>` (new, peer `Bearer clp_` auth): single-endpoint long-poll delivering queued outbox events with piggybacked transactional ACK deletion; strictly returns `403` on `ack` while `pending_incoming`.
+  - `POST /api/peer/pair/accept` accepts optional `accept_pull_fallback` (`bool`) and returns additive `link_mode` (`"direct"` | `"pull_server"`).
+  - `PeerView` (`GET /api/super/peers`) and `PeerPingResult` add optional `link_mode`, `pull_online`, and `outbox_pending`; `SendToPeer` returns `delivery: "queued"` for `pull_server` peers; `collie peer ls` renders `-` when `primary_addr` is empty and appends `queued=N` when `outbox_pending > 0`.
+  - Automatic idempotent SQLite migrations add `peers.link_mode` (`DEFAULT 'direct'`) and the transient `peer_outbox` table.
+- **Feishu Source-Anchor Metadata & Worker Origin Tracing (additive, backward compatible)**:
+  - `POST /api/super/say` accepts optional Feishu source-anchor fields (`source_channel`, `source_chat_id`, `source_chat_type`, `source_message_id`, `source_root_id`, `source_thread_id`, `source_open_id`, and structured `reply_target` object alias) to persist inbound chat/topic anchors in `feishu_origins`.
+  - `collie say` adds matching optional flags (`--source-channel`, `--source-chat-id`, `--source-chat-type`, `--source-message-id`, `--source-root-id`, `--source-thread-id`, `--source-open-id`).
+  - `POST /api/super/spawn` and `collie spawn` accept optional `origin` / `--origin` (entry or trigger ID) and expose optional `origin_entry` (`omitempty`) in spawn `202` responses and `Worker` JSON payloads.
+  - Automatic idempotent SQLite migrations add the `feishu_origins` table and `workers.origin_entry` column.
+- **Router Restart Handover Option (additive, backward compatible)**:
+  - `POST /api/super/router/restart` accepts optional JSON `{"handover": true}`: returns `202 {"ok": true, "mode": "handover", "pct": <int>}` when a live idle router enters memory handover (or structured `409`/`503` handover errors when busy/in-progress/updating), and falls back to `202 {"ok": true, "mode": "restart"}` when the router is unavailable or `handover` is omitted.
+- **Breaking changes**: None (all new routes, optional JSON fields, CLI flags, and SQLite migrations are strictly additive and backward compatible).
+
+---
+
 ## v0.3.29 (2026-12-01)
 
 ### Highlights

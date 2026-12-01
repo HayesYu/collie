@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1212,7 +1213,8 @@ func TestPeerInviteV2CompactAndCompat(t *testing.T) {
 		t.Fatalf("expected 16-byte base64url card secret (22 chars), got len=%d (%q)", len(secret), secret)
 	}
 
-	// 1. Compact v2 omits http://, keeps https://, caps to top-2 non-IPv6 addrs, omits k for "card" and e=0.
+	// 1. Compact v2 omits http://, keeps https://, preserves dual-stack IPv6
+	// alongside top-2 primary addrs (cap 3, drops extra IPv4 & loopback), and omits k for "card" and e=0.
 	p := PeerInvitePayload{
 		HubID:   "hub_a1b2c3d4e5f6",
 		HubName: "Alice",
@@ -1261,8 +1263,8 @@ func TestPeerInviteV2CompactAndCompat(t *testing.T) {
 		t.Fatalf("unexpected v2 compact fields: %s", rawJSON)
 	}
 	rawAddrs, _ := m["a"].([]any)
-	if len(rawAddrs) != 2 || rawAddrs[0] != "100.64.1.2:7788" || rawAddrs[1] != "https://hub.example.com" {
-		t.Fatalf("unexpected v2 compact addrs (want http:// stripped, https:// kept, max 2): %s", rawJSON)
+	if len(rawAddrs) != 3 || rawAddrs[0] != "100.64.1.2:7788" || rawAddrs[1] != "https://hub.example.com" || rawAddrs[2] != "[fd7a:115c:a1e0::1]:7788" {
+		t.Fatalf("unexpected v2 compact addrs (want top-2 primary + routable IPv6, http:// stripped, https:// kept): %s", rawJSON)
 	}
 
 	// 2. Round-trip decode for v2, /join/#2., web+collie://join/2., ?peer_invite=, and legacy v1.
@@ -1287,7 +1289,7 @@ func TestPeerInviteV2CompactAndCompat(t *testing.T) {
 		if dec.HubID != p.HubID || dec.HubName != p.HubName || dec.Code != secret || dec.Kind != "card" {
 			t.Fatalf("decoded mismatch for %q: %+v", sample, dec)
 		}
-		if len(dec.Addrs) < 2 || dec.Addrs[0] != "http://100.64.1.2:7788" || dec.Addrs[1] != "https://hub.example.com" {
+		if len(dec.Addrs) < 3 || dec.Addrs[0] != "http://100.64.1.2:7788" || dec.Addrs[1] != "https://hub.example.com" || !slices.Contains(dec.Addrs, "http://[fd7a:115c:a1e0::1]:7788") {
 			t.Fatalf("expanded addrs mismatch for %q: %+v", sample, dec.Addrs)
 		}
 	}

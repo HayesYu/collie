@@ -77,6 +77,10 @@ type Worker struct {
 	StartupFailed bool `json:"startup_failed,omitempty"`
 	// Keep exempts a worker from automatic idle/LRU hibernation GC.
 	Keep bool `json:"keep,omitempty"`
+	// OriginEntry is the chat entry ID (e.g. a human message or picked option
+	// card) that originated this worker, so outbound adapters (such as Feishu)
+	// can route worker reports back to the originating conversation topic.
+	OriginEntry string `json:"origin_entry,omitempty"`
 	// Session is its agent's conversation id, kept after it stops so a later
 	// `spawn --resume` can carry on where it left off.
 	Session string `json:"session,omitempty"`
@@ -162,6 +166,9 @@ type Entry struct {
 	// suppressFeishuMention silences <at> push on Feishu cards for low-urgency
 	// replies (e.g. peer FYI change notices) while preserving interactive buttons.
 	suppressFeishuMention bool
+	// feishuOriginChain carries pre-resolved candidate origin entry IDs for
+	// ShouldInstantSync (which runs while sp.mu is held and must not re-lock sp.mu).
+	feishuOriginChain []string
 }
 
 // SourceMeta carries optional external message origin metadata.

@@ -2,8 +2,12 @@ package collie
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -188,10 +192,23 @@ func withBypass(args []string, kind string, ask bool) []string {
 
 func strconvQuote(s string) string { b, _ := json.Marshal(s); return string(b) }
 
+const modelCacheTTL = 10 * time.Minute
+
+var modelProbeTimeout = 25 * time.Second
+
+type modelFlight struct {
+	done chan struct{}
+	info *ModelInfo
+}
+
 var modelCache = struct {
 	sync.Mutex
-	m map[string]modelMark
-}{m: map[string]modelMark{}}
+	m        map[string]modelMark
+	inflight map[string]*modelFlight
+}{
+	m:        map[string]modelMark{},
+	inflight: map[string]*modelFlight{},
+}
 
 type modelMark struct {
 	at   time.Time
@@ -199,6 +216,55 @@ type modelMark struct {
 	// fallback marks a list that could not be read from the agent itself;
 	// it is retried sooner than a real one.
 	fallback bool
+}
+
+// probeModels also reports whether the list is a static fallback rather than
+// one read from the agent itself (only claude distinguishes the two today).
+func (s *Server) probeModels(ctx context.Context, kind string, plugin *AgentPluginSpec) (*ModelInfo, bool) {
+	info := &ModelInfo{Kind: kind, Efforts: allEfforts}
+	fallback := false
+	if plugin != nil {
+		s.pluginModels(ctx, info, plugin)
+	} else {
+		switch kind {
+		case "claude":
+			fallback = !s.claudeModels(ctx, info)
+		case "codex":
+			s.codexModels(ctx, info)
+		case "agy":
+			s.agyModels(ctx, info)
+		case "doubao":
+			s.doubaoModels(ctx, info)
+		case "cursor":
+			s.cursorModels(ctx, info)
+		case "pi":
+			s.piModels(ctx, info)
+		case "omp":
+			s.ompModels(ctx, info)
+		}
+	}
+	if info.Models == nil {
+		info.Models = []ModelOpt{}
+	}
+	if info.Efforts == nil {
+		info.Efforts = []string{}
+	}
+	return info, fallback
+}
+
+// modelFallbackTTL is how long a static fallback list (e.g. claude-sg when the
+// container probe failed) is served before the agent is probed again.
+const modelFallbackTTL = time.Minute
+
+func (m modelMark) fresh() bool {
+	if m.info == nil || len(m.info.Models) == 0 {
+		return false
+	}
+	ttl := modelCacheTTL
+	if m.fallback {
+		ttl = modelFallbackTTL
+	}
+	return time.Since(m.at) <= ttl
 }
 
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
@@ -220,50 +286,66 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	if plugin != nil {
 		cacheKey = "plugin:" + plugin.fingerprint()
 	}
+	refresh := r.URL.Query().Get("refresh") != ""
+
 	modelCache.Lock()
 	mk := modelCache.m[cacheKey]
-	modelCache.Unlock()
-	ttl := 10 * time.Minute
-	if mk.fallback {
-		ttl = time.Minute
-	}
-	if mk.info == nil || time.Since(mk.at) > ttl || r.URL.Query().Get("refresh") != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-		defer cancel()
-		info := &ModelInfo{Kind: kind, Efforts: allEfforts}
-		fallback := false
-		if plugin != nil {
-			s.pluginModels(ctx, info, plugin)
-		} else {
-			switch kind {
-			case "claude":
-				fallback = !s.claudeModels(ctx, info)
-			case "codex":
-				s.codexModels(ctx, info)
-			case "agy":
-				s.agyModels(ctx, info)
-			case "doubao":
-				s.doubaoModels(ctx, info)
-			case "cursor":
-				s.cursorModels(ctx, info)
-			case "pi":
-				s.piModels(ctx, info)
-			case "omp":
-				s.ompModels(ctx, info)
-			}
-		}
-		if info.Models == nil {
-			info.Models = []ModelOpt{}
-		}
-		if info.Efforts == nil {
-			info.Efforts = []string{}
-		}
-		mk = modelMark{at: time.Now(), info: info, fallback: fallback}
-		modelCache.Lock()
-		modelCache.m[cacheKey] = mk
+	if !refresh && mk.fresh() {
+		info := mk.info
 		modelCache.Unlock()
+		writeJSON(w, 200, info)
+		return
 	}
-	writeJSON(w, 200, mk.info)
+	fl := modelCache.inflight[cacheKey]
+	if fl == nil {
+		fl = &modelFlight{done: make(chan struct{})}
+		modelCache.inflight[cacheKey] = fl
+		go func(fl *modelFlight) {
+			ctx, cancel := context.WithTimeout(context.Background(), modelProbeTimeout)
+			defer cancel()
+			var info *ModelInfo
+			fallback := false
+			defer func() {
+				if info == nil {
+					info = &ModelInfo{Kind: kind, Models: []ModelOpt{}, Efforts: []string{}}
+				}
+				modelCache.Lock()
+				prev := modelCache.m[cacheKey]
+				prevGood := prev.info != nil && len(prev.info.Models) > 0
+				if len(info.Models) > 0 && !fallback {
+					modelCache.m[cacheKey] = modelMark{at: time.Now(), info: info}
+					fl.info = info
+				} else if prevGood && (!prev.fallback || len(info.Models) == 0) {
+					// Preserve the last known-good catalog on transient probe failures
+					// instead of poisoning the cache with an empty list for 10 minutes.
+					// A real catalog also beats a static fallback (claude-sg probe miss).
+					fl.info = prev.info
+				} else if len(info.Models) > 0 {
+					// Static fallback: cache briefly so the agent is re-probed soon.
+					modelCache.m[cacheKey] = modelMark{at: time.Now(), info: info, fallback: true}
+					fl.info = info
+				} else {
+					// Never cache an empty catalog so the next request can retry
+					// immediately once the CLI or upstream recovers.
+					fl.info = info
+				}
+				delete(modelCache.inflight, cacheKey)
+				close(fl.done)
+				modelCache.Unlock()
+			}()
+			info, fallback = s.probeModels(ctx, kind, plugin)
+		}(fl)
+	}
+	modelCache.Unlock()
+
+	select {
+	case <-fl.done:
+		writeJSON(w, 200, fl.info)
+	case <-r.Context().Done():
+		// Caller disconnected; let the detached singleflight probe finish and
+		// warm modelCache for the next caller instead of aborting it mid-flight.
+		return
+	}
 }
 
 // claudeSettings is the part of Claude Code's settings.json that matters here.
@@ -479,7 +561,10 @@ func codexModelList(ctx context.Context, bin string) []ModelOpt {
 	return list
 }
 
-var agyModelRe = regexp.MustCompile(`^(\S+)\t(.+)$`)
+var (
+	agyModelTabRe   = regexp.MustCompile(`^(\S+)\t+(.+)$`)
+	agyModelSpaceRe = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._/-]{1,119})\s{2,}(.+)$`)
+)
 
 func orderedAgyEfforts(set map[string]bool) []string {
 	out := []string{}
@@ -501,14 +586,70 @@ func (s *Server) readAgyDefaultModel() string {
 	return strings.TrimSpace(cfg.Model)
 }
 
-func parseAgyModels(raw string) []ModelOpt {
-	var out []ModelOpt
-	for _, l := range strings.Split(raw, "\n") {
-		if m := agyModelRe.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
-			out = append(out, ModelOpt{ID: m[1], Label: strings.TrimSpace(m[2])})
+func isValidAgyModelID(id string) bool {
+	if id == "" || strings.HasSuffix(id, ":") || !modelNameRe.MatchString(id) {
+		return false
+	}
+	switch strings.ToLower(id) {
+	case "id", "model", "name", "error", "warning":
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			return true
 		}
 	}
+	return false
+}
+
+func parseAgyModels(raw string) []ModelOpt {
+	cleaned := strings.ReplaceAll(stripANSI(raw), "\r\n", "\n")
+	seen := map[string]bool{}
+	var out []ModelOpt
+	for _, l := range strings.Split(cleaned, "\n") {
+		if idx := strings.LastIndexByte(l, '\r'); idx >= 0 {
+			l = l[idx+1:]
+		}
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		m := agyModelTabRe.FindStringSubmatch(l)
+		if m == nil {
+			m = agyModelSpaceRe.FindStringSubmatch(l)
+		}
+		if m == nil {
+			continue
+		}
+		id := strings.TrimSpace(m[1])
+		label := strings.TrimSpace(m[2])
+		if !isValidAgyModelID(id) || label == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, ModelOpt{ID: id, Label: label})
+	}
 	return out
+}
+
+func lastAgyStderrLine(raw string) string {
+	cleaned := strings.ReplaceAll(stripANSI(raw), "\r\n", "\n")
+	lines := strings.Split(cleaned, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := lines[i]
+		if idx := strings.LastIndexByte(l, '\r'); idx >= 0 {
+			l = l[idx+1:]
+		}
+		l = strings.TrimSpace(l)
+		if l != "" {
+			if len(l) > 200 {
+				l = l[:200]
+			}
+			return l
+		}
+	}
+	return ""
 }
 
 // applyAgyModelCapabilities annotates agy models and default-model efforts.
@@ -566,19 +707,30 @@ func applyAgyModelCapabilities(info *ModelInfo, defaultSetting string) {
 	}
 }
 
-// fetchAgyModels runs `<bin> models` within ctx and parses its tab-separated
-// model list.
+// fetchAgyModels runs `<bin> models` within ctx and parses its model list.
 func fetchAgyModels(ctx context.Context, bin string) ([]ModelOpt, error) {
 	if bin == "" {
 		return nil, nil
 	}
 	cmd := exec.CommandContext(ctx, bin, "models")
 	cmd.WaitDelay = 500 * time.Millisecond
-	out, err := cmd.Output()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	models := parseAgyModels(stdout.String())
 	if err != nil {
+		// If agy exited cleanly after printing models, a lingering child holding
+		// stdout/stderr open triggers ErrWaitDelay; keep the parsed catalog.
+		if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil && len(models) > 0 {
+			return models, nil
+		}
+		if msg := lastAgyStderrLine(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("%w (%s)", err, msg)
+		}
 		return nil, err
 	}
-	return parseAgyModels(string(out)), nil
+	return models, nil
 }
 
 func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
@@ -589,6 +741,11 @@ func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
 	}
 	models, err := fetchAgyModels(ctx, bin)
 	if err != nil {
+		log.Printf("agy models probe failed: %v", err)
+		return
+	}
+	if len(models) == 0 {
+		log.Printf("agy models probe returned 0 models")
 		return
 	}
 	info.Models = models

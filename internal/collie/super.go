@@ -260,6 +260,10 @@ const (
 	maxReplyFiles       = 12
 	sayDedupTTL         = 2 * time.Minute
 	maxSayDedup         = 512
+	// autoSourceReMaxAge bounds how old the human's latest external chat:main
+	// message may be for an unquoted Collie reply (`collie reply` without --re)
+	// to automatically inherit its quote so the UI Copy & open button resolves.
+	autoSourceReMaxAge = time.Hour
 )
 
 func cleanOptions(raw []string) []string {
@@ -363,8 +367,12 @@ func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, ch
 	sm := cleanSourceMeta(src)
 	hideCopyOpen := len(noCopyOpen) > 0 && noCopyOpen[0]
 	sp.mu.Lock()
+	now := time.Now()
 	limit := sp.st.Settings.ReplyChars
 	re := sp.quoteLocked(reID)
+	if re == nil && strings.TrimSpace(reID) == "" && sm.URL == "" && normalizeThreadID(thread) == mainThread {
+		re = sp.autoExternalSourceQuoteLocked(now)
+	}
 	reFromFeishu := false
 	if re != nil && re.Entry != "" {
 		if ref := sp.findEntryLocked(re.Entry); ref != nil && ref.Channel == feishuKind {
@@ -2945,6 +2953,171 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		return &Quote{Entry: entryID, Worker: name, Who: name, Text: text}
 	}
 	return nil
+}
+
+// autoExternalSourceQuoteLocked implements a conservative fallback for unquoted
+// Collie replies (`collie reply` without --re) in chat:main. Because ROUTER.md
+// instructs the router to omit --re when answering the human's latest message,
+// an unquoted reply to an external inbound message carrying a valid source_url
+// would otherwise lack re and lose the Copy & open button.
+//
+// Guardrails against false attachment:
+//   - Only inspects chat:main (caller guarantees empty reID and own src.URL).
+//   - Stops at the very latest human (`role == "user"`) entry in chat:main; if
+//     that entry is in-place or lacks a valid source_url, returns nil (never
+//     skips past a newer non-external human message to an older external one).
+//   - Enforces autoSourceReMaxAge so stale external messages are never linked.
+//   - Rejects if the human silently picked an unrelated option card after the
+//     external message, or if a conflicting non-human trigger (router timer,
+//     webhook, peer, routine briefing, or pre-existing worker report) was
+//     delivered to the router after the external message.
+func (sp *Super) autoExternalSourceQuoteLocked(now time.Time) *Quote {
+	var latestUser *Entry
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		e := sp.st.Entries[i]
+		if e == nil || normalizeThreadID(e.Thread) != mainThread {
+			continue
+		}
+		if e.Role == "user" {
+			latestUser = e
+			break
+		}
+	}
+	if latestUser == nil || latestUser.ID == "" || latestUser.InPlace {
+		return nil
+	}
+	sm := cleanSourceMeta(SourceMeta{
+		Label:   latestUser.SourceLabel,
+		URL:     latestUser.SourceURL,
+		Handoff: latestUser.SourceHandoff,
+	})
+	if sm.URL == "" {
+		return nil
+	}
+	if !now.IsZero() && !latestUser.At.IsZero() && now.Sub(latestUser.At) > autoSourceReMaxAge {
+		return nil
+	}
+
+	isLinkedToLatestUser := func(entryID string) bool {
+		if entryID == "" {
+			return false
+		}
+		if entryID == latestUser.ID {
+			return true
+		}
+		cur := entryID
+		for steps := 0; steps < 8 && cur != ""; steps++ {
+			ent := sp.findEntryLocked(cur)
+			if ent == nil || ent.Re == nil || ent.Re.Entry == "" {
+				return false
+			}
+			if ent.Re.Entry == latestUser.ID {
+				return true
+			}
+			cur = ent.Re.Entry
+		}
+		return false
+	}
+
+	// Guard against a silent --opt pick on an unrelated earlier card after latestUser.
+	if !latestUser.At.IsZero() {
+		for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+			e := sp.st.Entries[i]
+			if e == nil || e.Role != "collie" || normalizeThreadID(e.Thread) != mainThread {
+				continue
+			}
+			if e.Pick == nil || (e.Pick.State != "picked" && e.Pick.State != "custom") {
+				continue
+			}
+			if !e.Pick.At.IsZero() && e.Pick.At.After(latestUser.At) && !isLinkedToLatestUser(e.ID) {
+				return nil
+			}
+		}
+	}
+
+	// Guard against conflicting router triggers arriving after latestUser.
+	uTrigIdx := -1
+	for i := len(sp.st.Triggers) - 1; i >= 0; i-- {
+		t := sp.st.Triggers[i]
+		if t != nil && t.Source == "chat" && t.Ref == latestUser.ID {
+			uTrigIdx = i
+			break
+		}
+	}
+	isWorkerTimer := func(timerID string) bool {
+		if timerID == "" {
+			return false
+		}
+		for _, tm := range sp.st.Timers {
+			if tm != nil && tm.ID == timerID {
+				return tm.Target != "" && tm.Target != routerName
+			}
+		}
+		return false
+	}
+	for i := len(sp.st.Triggers) - 1; i >= 0; i-- {
+		if uTrigIdx >= 0 && i <= uTrigIdx {
+			break
+		}
+		t := sp.st.Triggers[i]
+		if t == nil || t.Status == "ignored" {
+			continue
+		}
+		if uTrigIdx < 0 {
+			if latestUser.At.IsZero() || t.At.IsZero() || !t.At.After(latestUser.At) {
+				continue
+			}
+		}
+		// Skip triggers directed exclusively at workers (never delivered to router).
+		if t.Source == "router" {
+			continue
+		}
+		if len(t.Targets) > 0 && !contains(t.Targets, routerName) {
+			continue
+		}
+		switch {
+		case t.Source == "chat":
+			// A newer chat trigger (even while still queued, e.g. a silent pick)
+			// for an unrelated entry supersedes latestUser.
+			if !isLinkedToLatestUser(t.Ref) {
+				return nil
+			}
+		case t.Source == "system":
+			// Ignore silent ROUTER.md reload, worker spawn briefs, and worker watchdog;
+			// block delivered scheduled routine briefings (morning/weekly/stale-follow).
+			if strings.HasPrefix(t.From, "routine:") && t.Status == "delivered" {
+				return nil
+			}
+		case t.Source == "timer":
+			if t.Status == "delivered" && !isWorkerTimer(t.Ref) {
+				return nil
+			}
+		case strings.HasPrefix(t.Source, "webhook:") || strings.HasPrefix(t.Source, "peer:"):
+			if t.Status == "delivered" {
+				return nil
+			}
+		case t.Source == "worker":
+			if t.Status == "delivered" {
+				name := strings.TrimSpace(t.Ref)
+				if name == "" {
+					name = strings.TrimSpace(t.From)
+				}
+				w := sp.st.Workers[name]
+				if w == nil || w.CreatedAt.IsZero() || (!latestUser.At.IsZero() && w.CreatedAt.Before(latestUser.At)) {
+					return nil
+				}
+			}
+		}
+	}
+
+	return &Quote{
+		Entry:         latestUser.ID,
+		Who:           "你",
+		Text:          humanText(latestUser.Text),
+		SourceLabel:   sm.Label,
+		SourceURL:     sm.URL,
+		SourceHandoff: sm.Handoff,
+	}
 }
 
 // collieQuoteLocked is a message of Collie's you answer, as a Quote.

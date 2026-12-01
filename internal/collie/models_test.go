@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -671,5 +676,514 @@ func TestParseAndFetchOmpModels(t *testing.T) {
 	b, _ := json.Marshal(info.Models[0])
 	if !strings.Contains(string(b), `"efforts":[]`) {
 		t.Fatalf("non-reasoning omp model JSON = %s, want efforts:[]", string(b))
+	}
+}
+
+func TestParseAgyModelsFormats(t *testing.T) {
+	t.Parallel()
+	raw := strings.Join([]string{
+		"\r⠋ Fetching available models...\r\x1b[32mgemini-4-neon-high\x1b[0m\tGemini 4 Neon (High)",
+		"gemini-4-carbon-high             Gemini 4 Carbon (High)",
+		"claude-opus-5-5-medium\t\tClaude Opus 5.5 (Medium)",
+		"claude-opus-5-5-medium\tDuplicate Should Be Ignored",
+		"⠋ Fetching available models...",
+		"MODEL   DESCRIPTION",
+		"Error:   failed to reach upstream",
+		"",
+	}, "\n")
+	got := parseAgyModels(raw)
+	want := []ModelOpt{
+		{ID: "gemini-4-neon-high", Label: "Gemini 4 Neon (High)"},
+		{ID: "gemini-4-carbon-high", Label: "Gemini 4 Carbon (High)"},
+		{ID: "claude-opus-5-5-medium", Label: "Claude Opus 5.5 (Medium)"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseAgyModels = %#v, want %#v", got, want)
+	}
+}
+
+func TestFetchAgyModelsWaitDelayKeepsValidOutput(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "agy")
+	// Print models, fork a child that briefly holds stdout open beyond WaitDelay
+	// (500ms), and exit 0 immediately so exec.ErrWaitDelay triggers on clean exit.
+	script := "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\nclaude-opus-5-5-medium\\tClaude Opus 5.5 (Medium)\\n'\n(sleep 1) &\nexit 0\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	models, err := fetchAgyModels(ctx, fakeBin)
+	if err != nil {
+		t.Fatalf("fetchAgyModels unexpected error on WaitDelay with valid stdout: %v", err)
+	}
+	if time.Since(start) < 400*time.Millisecond {
+		t.Fatalf("expected WaitDelay path (>=400ms), finished in %v", time.Since(start))
+	}
+	if len(models) != 2 || models[0].ID != "gemini-4-neon-high" || models[1].ID != "claude-opus-5-5-medium" {
+		t.Fatalf("fetchAgyModels = %#v", models)
+	}
+}
+
+func TestListModelsCacheResilienceAndSingleflight(t *testing.T) {
+	home := t.TempDir()
+	agyCfgDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyCfgDir, "settings.json"), []byte(`{"model":"Gemini 4 Carbon (High)"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	modeFile := filepath.Join(home, "mode")
+	countFile := filepath.Join(home, "count")
+	fakeBin := filepath.Join(home, "agy")
+	script := "#!/bin/sh\n" +
+		"n=0\n" +
+		"if [ -f \"" + countFile + "\" ]; then n=$(cat \"" + countFile + "\"); fi\n" +
+		"n=$((n + 1))\n" +
+		"printf '%s' \"$n\" > \"" + countFile + "\"\n" +
+		"mode=$(cat \"" + modeFile + "\")\n" +
+		"case \"$mode\" in\n" +
+		"  fail) echo 'upstream unavailable' >&2; exit 1 ;;\n" +
+		"  slow) sleep 0.25; printf 'gemini-4-carbon-high\\tGemini 4 Carbon (High)\\nclaude-opus-5-5-medium\\tClaude Opus 5.5 (Medium)\\n' ;;\n" +
+		"  ok)   printf 'gemini-4-carbon-high\\tGemini 4 Carbon (High)\\nclaude-opus-5-5-medium\\tClaude Opus 5.5 (Medium)\\n' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	prevBin, hadBin := binCache.Load("agy")
+	binCache.Store("agy", fakeBin)
+	resetCache := func() {
+		modelCache.Lock()
+		delete(modelCache.m, "agy")
+		delete(modelCache.inflight, "agy")
+		modelCache.Unlock()
+	}
+	resetCache()
+	t.Cleanup(func() {
+		resetCache()
+		if hadBin {
+			binCache.Store("agy", prevBin)
+		} else {
+			binCache.Delete("agy")
+		}
+	})
+
+	s := &Server{home: home}
+	call := func(ctx context.Context, path string) (*httptest.ResponseRecorder, ModelInfo) {
+		req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		s.listModels(rec, req)
+		var out ModelInfo
+		if rec.Body.Len() > 0 {
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		}
+		return rec, out
+	}
+	readCount := func() int {
+		b, err := os.ReadFile(countFile)
+		if err != nil {
+			return 0
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+		return n
+	}
+
+	// 1) Initial probe failure must NOT poison modelCache; immediate retry recovers without refresh=1.
+	if err := os.WriteFile(modeFile, []byte("fail"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec1, out1 := call(context.Background(), "/api/models?kind=agy")
+	if rec1.Code != 200 || len(out1.Models) != 0 {
+		t.Fatalf("failed probe = %d %+v, want 200 empty", rec1.Code, out1)
+	}
+	if err := os.WriteFile(modeFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec2, out2 := call(context.Background(), "/api/models?kind=antigravity")
+	if rec2.Code != 200 || len(out2.Models) != 2 || out2.Default != "gemini-4-carbon-high" {
+		t.Fatalf("recovery probe = %d %+v, want 2 models + default", rec2.Code, out2)
+	}
+	if got := readCount(); got != 2 {
+		t.Fatalf("probe count after fail+recover = %d, want 2", got)
+	}
+
+	// 2) After cache expiry, a transient failure must preserve the last known-good catalog.
+	modelCache.Lock()
+	mk := modelCache.m["agy"]
+	mk.at = time.Now().Add(-20 * time.Minute)
+	modelCache.m["agy"] = mk
+	modelCache.Unlock()
+
+	if err := os.WriteFile(modeFile, []byte("fail"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec3, out3 := call(context.Background(), "/api/models?kind=agy")
+	if rec3.Code != 200 || len(out3.Models) != 2 || out3.Default != "gemini-4-carbon-high" {
+		t.Fatalf("stale fallback on transient error = %d %+v, want preserved 2 models", rec3.Code, out3)
+	}
+
+	// 3) Client disconnect mid-probe must NOT abort the detached singleflight probe,
+	// concurrent callers share a single CLI invocation, and the warmed cache serves follow-ups.
+	resetCache()
+	if err := os.WriteFile(countFile, []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modeFile, []byte("slow"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctxCancel, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		call(ctxCancel, "/api/models?kind=agy")
+	}()
+	var recJoin *httptest.ResponseRecorder
+	var outJoin ModelInfo
+	go func() {
+		defer wg.Done()
+		time.Sleep(15 * time.Millisecond)
+		recJoin, outJoin = call(context.Background(), "/api/models?kind=antigravity")
+	}()
+	wg.Wait()
+
+	if recJoin == nil || recJoin.Code != 200 || len(outJoin.Models) != 2 {
+		t.Fatalf("concurrent join after peer cancel = %v %+v, want 2 models", recJoin, outJoin)
+	}
+	recCached, outCached := call(context.Background(), "/api/models?kind=agy")
+	if recCached.Code != 200 || len(outCached.Models) != 2 {
+		t.Fatalf("post-singleflight cached call = %d %+v, want 2 models", recCached.Code, outCached)
+	}
+	if got := readCount(); got != 1 {
+		t.Fatalf("singleflight probe invocations = %d, want 1", got)
+	}
+}
+
+func TestWebModelCatalogRetryAndPopoverRecovery(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const appSrc = fs.readFileSync("web/app.js", "utf8");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => c && set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+    contains: (c) => set.has(c),
+    toString: () => [...set].join(" "),
+  };
+}
+function makeEl(id = "", tagName = "DIV") {
+  const listeners = new Map(), attrs = new Map(), styles = new Map();
+  let _innerHTML = "";
+  const el = {
+    id, tagName, value: "", textContent: "",
+    get innerHTML() { return _innerHTML; },
+    set innerHTML(v) { _innerHTML = String(v); },
+    hidden: false, disabled: false, checked: false, open: false, inert: false, tabIndex: 0,
+    className: "", title: "", href: "",
+    style: {
+      setProperty(k, v) { styles.set(k, String(v)); },
+      getPropertyValue(k) { return styles.get(k) || ""; },
+      removeProperty(k) { styles.delete(k); },
+    },
+    dataset: {}, classList: makeClassList(), children: [], selectedOptions: [], options: [],
+    scrollTop: 0, scrollHeight: 400, clientHeight: 400, scrollWidth: 390, clientWidth: 390,
+    offsetWidth: 390, offsetHeight: 40, offsetLeft: 0, offsetParent: {}, isConnected: true,
+    _qs: {}, _qsa: {},
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    removeEventListener(type, fn) { const l = listeners.get(type); if (!l) return; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); },
+    querySelector(sel) { if (el._qs[sel]) return el._qs[sel]; const c = makeEl(id + ":" + sel); el._qs[sel] = c; return c; },
+    querySelectorAll(sel) { return el._qsa[sel] || []; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k) ?? ""; },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    closest() { return null; }, contains(node) { return node === el; },
+    append() {}, appendChild(c) { el.children.push(c); return c; }, remove() {}, after() {},
+    focus() {}, blur() {}, click() {}, scrollIntoView() {}, showModal() {}, close() {},
+    getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 390, width: 390, height: 40 }; },
+  };
+  return el;
+}
+const bySel = new Map();
+function getEl(sel) {
+  if (!bySel.has(sel)) {
+    const el = makeEl(sel);
+    el.parentElement = makeEl(sel + ":parent");
+    bySel.set(sel, el);
+  }
+  return bySel.get(sel);
+}
+for (const [formSel, inputSel] of [
+  ["#super-composer", "#super-input"],
+  ["#composer", "#input"],
+  ["#x-composer", "#x-input"],
+  ["#td-composer", "#td-input"],
+  ["#wd-composer", "#wd-input"],
+]) {
+  const f = getEl(formSel);
+  f._qs["textarea"] = getEl(inputSel);
+  f._qs[".send"] = makeEl(formSel + " .send");
+  f._qs[".files"] = makeEl(formSel + " .files");
+  f._qs[".attach"] = makeEl(formSel + " .attach");
+  f._qs['input[type="file"]'] = makeEl(formSel + " input[type=file]");
+}
+getEl("#re-draft")._qs[".re-t"] = makeEl("#re-draft .re-t");
+getEl("#re-draft")._qs["button"] = makeEl("#re-draft button");
+getEl("#collie-menu").hidden = true;
+
+function okJSON(data) {
+  const raw = JSON.stringify(data);
+  return { ok: true, status: 200, headers: { get: () => "application/json" }, text: async () => raw, json: async () => data };
+}
+function makeDeferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const fullAgyCatalog = {
+  kind: "agy",
+  default: "gemini-4-carbon-high",
+  default_effort: "high",
+  efforts: ["low", "medium", "high"],
+  models: [
+    { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)", efforts: [] },
+    { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", efforts: [] },
+    { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)", efforts: [] },
+  ],
+};
+
+let modelsBehavior = () => Promise.reject(new Error("network down"));
+const modelRequests = [];
+let settingsPayload = { settings: { router_kind: "antigravity", router_model: "claude-opus-5-5-medium" } };
+
+const storage = new Map();
+const doc = {
+  documentElement: makeEl("html"),
+  body: makeEl("body"),
+  activeElement: null,
+  hidden: false,
+  hasFocus: () => true,
+  createElement: (tag) => makeEl(tag, tag.toUpperCase()),
+  createDocumentFragment: () => makeEl("frag", "FRAGMENT"),
+  getElementById: (id) => getEl("#" + id),
+  querySelector: (sel) => (sel === "dialog[open]" ? null : getEl(sel)),
+  querySelectorAll: () => [],
+  addEventListener() {}, removeEventListener() {},
+};
+doc.activeElement = doc.body;
+const ctx = {
+  console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
+  setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
+  requestAnimationFrame: (fn) => { fn(Date.now()); return 1; }, cancelAnimationFrame() {},
+  document: doc,
+  location: { hash: "#/collie", origin: "http://127.0.0.1:7788", href: "http://127.0.0.1:7788/#/collie", pathname: "/", search: "" },
+  history: { state: null, pushState() {}, replaceState() {}, back() {} },
+  navigator: { platform: "iPhone", clipboard: { writeText: async () => {} } },
+  isSecureContext: true, innerWidth: 390, innerHeight: 844,
+  CSS: { escape: (s) => String(s), supports: () => true },
+  HTMLDialogElement: { prototype: {} },
+  Blob, Uint8Array, TextEncoder, TextDecoder, atob, AbortController,
+  crypto: { randomUUID: () => "model-retry-uuid" },
+  performance: { now: () => 1000 },
+  Event: class Event { constructor(t) { this.type = t; } },
+  CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } },
+  ResizeObserver: class { observe() {} disconnect() {} },
+  MutationObserver: class { observe() {} disconnect() {} },
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  EventSource: class { addEventListener() {} close() {} },
+  Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+  localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  getSelection: () => ({ isCollapsed: true, toString: () => "" }),
+  addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+  fetch: async (url) => {
+    const u = String(url);
+    if (u.startsWith("/api/models?")) {
+      modelRequests.push(u);
+      return modelsBehavior(u);
+    }
+    if (u === "/api/super/settings") {
+      return okJSON(settingsPayload);
+    }
+    return okJSON({ ok: true });
+  },
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+const marker = "  boot();\n})();";
+const instrumented = appSrc.replace(
+  marker,
+  "  globalThis.__test = { setSup: (s) => { sup = normSup(s); }, setChpOpen: (v) => { chpOpen = !!v; }, modelsFor, ensureChpPopData, renderCollieHeadPop, modelInfo, modelInfoResolved };\n})();",
+);
+vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
+const T = ctx.__test;
+
+(async () => {
+  // 1) Transient network failure must NOT poison modelInfo / modelInfoResolved,
+  // and antigravity + agy must normalize onto the same cache key.
+  const failInfo = await T.modelsFor("agy", "");
+  assert.deepEqual(failInfo.models, [], "failed fetch degrades cleanly to empty models");
+  assert.equal(T.modelInfo["agy@"], undefined, "failed fetch must clear modelInfo cache entry");
+  assert.equal(T.modelInfoResolved["agy@"], undefined, "failed fetch must not poison modelInfoResolved");
+
+  // 2) Server returning empty catalog must render retry affordance and recover on next open.
+  T.setSup({ router: { kind: "agy", model: "claude-opus-5-5-medium", alive: true, status: "idle" } });
+  T.setChpOpen(true);
+  modelsBehavior = async () => okJSON({ kind: "agy", models: [], efforts: [] });
+  await T.ensureChpPopData("agy");
+  T.renderCollieHeadPop();
+  const pop = getEl("#collie-head-pop");
+  assert.ok(pop.innerHTML.includes("data-models-retry"), "empty catalog must surface inline retry control");
+  assert.equal(T.modelInfo["agy@"], undefined, "empty server catalog must not be pinned in modelInfo");
+
+  // 3) Slow fetch shows loading hint (without noisy aria-live) and then populates full catalog.
+  const slowDef = makeDeferred();
+  modelsBehavior = async () => okJSON(await slowDef.promise);
+  const loadP = T.ensureChpPopData("antigravity");
+  assert.ok(pop.innerHTML.includes('aria-busy="true"') && pop.innerHTML.includes("正在读取可选模型…"), "loading state must show calm busy hint");
+  assert.ok(!pop.innerHTML.includes('aria-live="polite"'), "interstitial loading state must not spam aria-live");
+  slowDef.resolve(fullAgyCatalog);
+  await loadP;
+  T.renderCollieHeadPop();
+
+  assert.ok(pop.innerHTML.includes("Gemini 4 Neon (XHigh)"), "recovered popover must render full Antigravity catalog");
+  assert.ok(pop.innerHTML.includes("Claude Opus 5.5 (Medium)"), "current model must upgrade from raw id to catalog label");
+  assert.ok(pop.innerHTML.includes("现在是 Gemini 4 Carbon (High) · 默认"), "default row must reflect resolved default model");
+  assert.ok(!pop.innerHTML.includes("data-models-retry"), "retry affordance clears once catalog loads");
+  assert.ok(T.modelInfoResolved["agy@"] && T.modelInfoResolved["agy@"].models.length === 3, "non-empty catalog is cached under normalized agy@ key");
+
+  // 4) Explicit refresh passes refresh=1 and falls back to cached non-empty catalog on error.
+  const beforeReqs = modelRequests.length;
+  modelsBehavior = () => Promise.reject(new Error("transient blip"));
+  const kept = await T.modelsFor("antigravity", "", { refresh: true });
+  assert.ok(modelRequests[beforeReqs].includes("kind=agy") && modelRequests[beforeReqs].includes("refresh=1"), "refresh must send normalized kind=agy&refresh=1");
+  assert.equal(kept.models.length, 3, "failed refresh must preserve previously resolved non-empty catalog");
+
+  console.log("web model catalog retry & popover recovery ok");
+})();
+`
+	cmd := exec.Command("node", "-e", script)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web model catalog retry test failed: %v\n%s", err, string(out))
+	}
+}
+
+// The claude-sg static fallback (opus/sonnet/haiku when the container probe
+// fails) must be cached only briefly, must never overwrite a real catalog, and
+// must still go through the upstream singleflight/last-known-good cache.
+func TestListModelsClaudeSGFallbackCache(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv(claudeSGBinEnv, filepath.Join(home, "fake-claude-sg"))
+
+	var mu sync.Mutex
+	probeOK, calls := false, 0
+	claudeModelProbe = func(context.Context, []string) ([]claudeProbeModel, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if !probeOK {
+			return nil, errors.New("container probe failed")
+		}
+		return []claudeProbeModel{
+			{Value: "claude-opus-5-5", DisplayName: "Opus 5.5"},
+			{Value: "claude-sonnet-5-5", DisplayName: "Sonnet 5.5"},
+		}, nil
+	}
+	setProbe := func(ok bool) { mu.Lock(); probeOK = ok; mu.Unlock() }
+	probeCalls := func() int { mu.Lock(); defer mu.Unlock(); return calls }
+	resetCache := func() {
+		modelCache.Lock()
+		delete(modelCache.m, "claude")
+		delete(modelCache.inflight, "claude")
+		modelCache.Unlock()
+	}
+	resetCache()
+	t.Cleanup(func() {
+		claudeModelProbe = probeClaudeModels
+		resetCache()
+	})
+	age := func(d time.Duration) {
+		modelCache.Lock()
+		mk := modelCache.m["claude"]
+		mk.at = time.Now().Add(-d)
+		modelCache.m["claude"] = mk
+		modelCache.Unlock()
+	}
+	cached := func() modelMark {
+		modelCache.Lock()
+		defer modelCache.Unlock()
+		return modelCache.m["claude"]
+	}
+
+	s := &Server{home: home}
+	call := func() []string {
+		req := httptest.NewRequest(http.MethodGet, "/api/models?kind=claude", nil)
+		rec := httptest.NewRecorder()
+		s.listModels(rec, req)
+		var out ModelInfo
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("listModels = %d %s", rec.Code, rec.Body.String())
+		}
+		ids := []string{}
+		for _, m := range out.Models {
+			ids = append(ids, m.ID)
+		}
+		return ids
+	}
+	static := []string{"opus", "sonnet", "haiku"}
+	realIDs := []string{"claude-opus-5-5", "claude-sonnet-5-5"}
+
+	// 1) Probe fails: static fallback is served and cached as fallback.
+	if got := call(); !reflect.DeepEqual(got, static) {
+		t.Fatalf("fallback models = %v, want %v", got, static)
+	}
+	if mk := cached(); mk.info == nil || !mk.fallback {
+		t.Fatalf("fallback cache mark = %+v, want fallback", mk)
+	}
+	// Within the short fallback TTL the cache is reused.
+	setProbe(true)
+	if got := call(); !reflect.DeepEqual(got, static) || probeCalls() != 1 {
+		t.Fatalf("within fallback TTL = %v (calls %d), want cached static", got, probeCalls())
+	}
+
+	// 2) After the fallback TTL the probe runs again and the real list replaces it.
+	age(2 * modelFallbackTTL)
+	if got := call(); !reflect.DeepEqual(got, realIDs) || probeCalls() != 2 {
+		t.Fatalf("after fallback TTL = %v (calls %d), want real %v", got, probeCalls(), realIDs)
+	}
+	if mk := cached(); mk.fallback {
+		t.Fatalf("real catalog cached as fallback: %+v", mk)
+	}
+
+	// 3) Real list expired + probe fails again: last known-good real list wins
+	// over the static fallback and is not overwritten in the cache.
+	age(modelCacheTTL + time.Minute)
+	setProbe(false)
+	if got := call(); !reflect.DeepEqual(got, realIDs) || probeCalls() != 3 {
+		t.Fatalf("transient sg failure = %v (calls %d), want last known-good %v", got, probeCalls(), realIDs)
+	}
+	if mk := cached(); mk.fallback || len(mk.info.Models) != len(realIDs) {
+		t.Fatalf("last known-good overwritten: %+v", mk)
 	}
 }

@@ -1,0 +1,501 @@
+package collie
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestSidebarTaskSearchContract locks the lightweight A+B task search contracts:
+//   - Plan A: #super-search renders a restrained Tasks group (top 3 + expand toggle)
+//     above Conversations with 0ms local matches, async merge selection preservation,
+//     cross-group keyboard navigation, zero English slug leakage, and task drawer open.
+//   - Plan B: #recent-group stays pixel-identical at rest (only one understated
+//     magnifying glass on the heading row), transforms in-place into a hairline
+//     input, filters recent items + ended Collie workers (and optional status
+//     prefixes like 等我 / blocked), handles IME/Safari 229 safely, and restores
+//     the 3-row default view on Esc or clear.
+func TestSidebarTaskSearchContract(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	root := filepath.Join("..", "..")
+	readRepo := func(rel string) string {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(b)
+	}
+	indexHTML := readRepo(filepath.Join("web", "index.html"))
+	appCSS := readRepo(filepath.Join("web", "app.css"))
+	appJS := readRepo(filepath.Join("web", "app.js"))
+	i18nJS := readRepo(filepath.Join("web", "i18n.js"))
+
+	mustContain := func(haystack, needle, what string) {
+		t.Helper()
+		if !strings.Contains(haystack, needle) {
+			t.Errorf("task search static contract: %s missing %q", what, needle)
+		}
+	}
+	mustNotContain := func(haystack, needle, what string) {
+		t.Helper()
+		if strings.Contains(haystack, needle) {
+			t.Errorf("task search static contract: %s must not contain %q", what, needle)
+		}
+	}
+
+	// ── Static markup / CSS / i18n checks ──
+	mustContain(indexHTML, `class="recent-head"`, "recent heading wrapper")
+	mustContain(indexHTML, `id="recent-title"`, "recent heading title id")
+	mustContain(indexHTML, `id="recent-find-btn"`, "recent inline search trigger")
+	mustContain(indexHTML, `id="recent-inline" hidden`, "recent inline input container hidden by default")
+	mustContain(indexHTML, `class="recent-inline-field"`, "recent inline field wrapper for zero-shift mobile scaling")
+	mustContain(indexHTML, `id="recent-find-input"`, "recent inline search input")
+	mustContain(indexHTML, `placeholder="筛选任务"`, "clean jargon-free ZH placeholder")
+	mustNotContain(indexHTML, `或输入「等我」`, "placeholder must not expose status-prefix jargon")
+	mustContain(indexHTML, `id="recent-inline-cnt"`, "recent inline count badge")
+	mustContain(indexHTML, `id="recent-find-clear"`, "recent inline clear button")
+
+	mustContain(appCSS, `.ss-group-head`, "Plan A search group heading CSS")
+	mustContain(appCSS, `.ss-group-head.has-sep`, "Plan A group separator CSS")
+	mustContain(appCSS, `.ss-group-more`, "Plan A expand-all toggle CSS")
+	mustContain(appCSS, `.ss-dot`, "Plan A static status dot CSS")
+	mustContain(appCSS, `.ss-state-txt`, "Plan A inline status text CSS")
+	mustContain(appCSS, `color-mix(in srgb, var(--accent) 10%, transparent)`, "light-mode faint accent highlight wash")
+	mustContain(appCSS, `color-mix(in srgb, var(--accent) 16%, transparent)`, "dark-mode faint accent highlight wash")
+	mustContain(appCSS, `@keyframes recent-inline-fade { from { opacity: 0; } to { opacity: 1; } }`, "opacity-only fade animation")
+	mustContain(appCSS, `.side.is-plan-a .recent-head`, "Plan B recent heading CSS")
+	mustContain(appCSS, `height: 24px; margin: 0 0 5px;`, "locked 24px row height for 0px expand/collapse shift")
+	mustContain(appCSS, `.side.is-plan-a .recent-find-btn,`, "Plan B trigger and clear icon share identical spec")
+	mustContain(appCSS, `.side.is-plan-a .recent-find-clear:hover {`, "transparent hover without gray box")
+	mustContain(appCSS, `.side.is-plan-a .recent-inline::after`, "zero-height var(--line) hairline divider")
+	mustContain(appCSS, `height: 1px; background: var(--line);`, "faint existing divider color hairline")
+	mustContain(appCSS, `.side.is-plan-a .recent-inline-input`, "Plan B inline input CSS")
+	mustContain(appCSS, `font-size: 11px; font-weight: 500; line-height: 24px;`, "desktop input matches heading font-size and baseline")
+	mustContain(appCSS, `font-size: 16px; height: 24px; line-height: 24px;`, "mobile iOS Safari 16px anti-zoom with locked 24px height")
+	mustContain(appCSS, `transform: scale(0.6875); transform-origin: left center;`, "mobile visual scale matches 11px heading without zoom")
+	mustNotContain(appCSS, `.recent-inline:focus-within`, "no heavy darkened bottom focus border")
+	mustContain(appJS, `if (document.activeElement?.id === "recent-find-input") return null;`, "keyboard FLIP guard for sidebar inline filter")
+
+	mustContain(i18nJS, `"side.recentFindPh": "筛选任务"`, "clean ZH placeholder in i18n")
+	mustContain(i18nJS, `"side.recentFindPh": "Filter tasks"`, "clean EN placeholder in i18n")
+	mustNotContain(i18nJS, `或输入「等我」`, "i18n ZH placeholder must not expose prefix jargon")
+	mustNotContain(i18nJS, `or type “blocked”`, "i18n EN placeholder must not expose prefix jargon")
+
+	keys := []string{
+		"side.recentFindAria", "side.recentFindPh", "side.recentFindClose",
+		"side.recentFindEmpty", "side.recentFindClear",
+		"search.groupTasks", "search.groupChats",
+		"search.tasksExpandAll", "search.tasksCollapse",
+		"search.taskStatusActive", "search.taskStatusBlocked", "search.taskStatusEnded",
+	}
+	for _, k := range keys {
+		if n := strings.Count(i18nJS, `"`+k+`":`); n < 2 {
+			t.Errorf("i18n key %s must be defined in both D.zh and D.en (found %d)", k, n)
+		}
+	}
+
+	// ── Runtime VM behavioral contract ──
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert/strict");
+
+const appSrc = fs.readFileSync("web/app.js", "utf8");
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+const marker = "  boot();\n})();";
+assert.ok(appSrc.includes(marker), "app.js keeps the boot tail marker");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add() { for (const c of arguments) if (c) set.add(c); },
+    remove() { for (const c of arguments) set.delete(c); },
+    toggle(c, f) { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+    contains(c) { return set.has(c); },
+    toString() { return Array.from(set).join(" "); },
+  };
+}
+
+function parseButtonItems(html) {
+  const items = [];
+  const re = /<button\b([^>]*)>/g;
+  let m;
+  while ((m = re.exec(String(html || "")))) {
+    const attrStr = m[1];
+    const clsM = attrStr.match(/class="([^"]*)"/);
+    if (!clsM || !clsM[1].split(/\s+/).includes("ss-item")) continue;
+    const idM = attrStr.match(/id="([^"]*)"/);
+    const taskM = attrStr.match(/data-task-idx="([^"]*)"/);
+    const hitM = attrStr.match(/data-hit-id="([^"]*)"/);
+    const el = makeEl(idM ? idM[1] : "");
+    el.dataset = {};
+    if (taskM) el.dataset.taskIdx = taskM[1];
+    if (hitM) el.dataset.hitId = hitM[1];
+    items.push(el);
+  }
+  return items;
+}
+
+function makeEl(rawId) {
+  const id = String(rawId || "").replace(/^#/, "");
+  const listeners = new Map();
+  const attrs = new Map();
+  const el = {
+    id, tagName: "DIV", value: "", textContent: "", innerHTML: "",
+    hidden: false, disabled: false, checked: false, className: "", title: "",
+    style: { setProperty() {}, removeProperty() {} },
+    dataset: {}, classList: makeClassList(), children: [],
+    scrollTop: 0, scrollHeight: 200, clientHeight: 200, clientWidth: 400,
+    offsetWidth: 400, offsetHeight: 40, offsetParent: {}, isConnected: true,
+    _qs: {}, _qsa: {},
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    removeEventListener(type, fn) { const l = listeners.get(type); if (!l) return; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); },
+    dispatch(type, ev) {
+      ev = ev || {};
+      const e = { type, target: el, currentTarget: el, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {}, composedPath() { return [el]; } };
+      for (const k of Object.keys(ev)) e[k] = ev[k];
+      for (const fn of (listeners.get(type) || []).slice()) fn(e);
+      return e;
+    },
+    requestSubmit() { el.dispatch("submit", {}); },
+    querySelector(sel) {
+      if (el._qs[sel]) return el._qs[sel];
+      const c = makeEl(id + ":" + sel);
+      el._qs[sel] = c;
+      return c;
+    },
+    querySelectorAll(sel) {
+      if (sel === ".ss-item" && el.id === "super-search-list") return parseButtonItems(el.innerHTML);
+      return el._qsa[sel] || [];
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ""; },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    closest() { return null; },
+    contains() { return false; },
+    append() {}, remove() {}, after() {},
+    focus() { if (el._doc) el._doc.activeElement = el; },
+    blur() { if (el._doc && el._doc.activeElement === el) el._doc.activeElement = null; },
+    select() {},
+    click() { el.dispatch("click", { button: 0 }); },
+    scrollIntoView() {},
+    getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
+  };
+  return el;
+}
+
+let pendingFetchResolve = null;
+const timers = new Map();
+let nextTimerId = 1;
+
+function buildEnv() {
+  const storage = new Map();
+  const bySel = new Map();
+  const doc = {
+    documentElement: makeEl("html"), body: makeEl("body"), activeElement: null,
+    hidden: false, hasFocus() { return true; },
+    createElement(tag) { return makeEl(tag); },
+    getElementById(id) { return getEl("#" + id); },
+    querySelector(sel) {
+      if (sel === "dialog[open]") return null;
+      if (sel === "#recent-list a.item") {
+        const list = getEl("#recent-list");
+        const m = String(list.innerHTML || "").match(/<a\b[^>]*>/);
+        if (!m) return null;
+        const a = makeEl("first-recent-a");
+        const wM = m[0].match(/data-side-worker="([^"]*)"/);
+        const pM = m[0].match(/data-pane-id="([^"]*)"/);
+        const hM = m[0].match(/data-hist-id="([^"]*)"/);
+        a.dataset = {
+          sideWorker: wM ? wM[1] : "",
+          paneId: pM ? pM[1] : "",
+          histId: hM ? hM[1] : "",
+        };
+        a.closest = (s) => (s === "a.item[data-side-worker]" && a.dataset.sideWorker ? a : null);
+        a.click = () => list.dispatch("click", { target: a, button: 0 });
+        return a;
+      }
+      return getEl(sel);
+    },
+    querySelectorAll(sel) {
+      if (sel === ".ss-item") return parseButtonItems(getEl("#super-search-list").innerHTML);
+      return [];
+    },
+    addEventListener() {}, removeEventListener() {},
+  };
+  function getEl(sel) {
+    if (!bySel.has(sel)) {
+      const el = makeEl(sel);
+      el._doc = doc;
+      el.parentElement = makeEl(sel + ":parent");
+      if (sel === "#super-search" || sel === "#super-search-panel" || sel === "#recent-inline" || sel === "#recent-inline-cnt") {
+        el.hidden = true;
+      }
+      bySel.set(sel, el);
+    }
+    return bySel.get(sel);
+  }
+  const ctx = {
+    console: { log() {}, info() {}, warn() {}, error() { console.error.apply(console, arguments); } },
+    document: doc, window: null, globalThis: null,
+    location: { hash: "#/collie", search: "", pathname: "/", origin: "http://127.0.0.1:7788", href: "http://127.0.0.1:7788/#/collie" },
+    history: { state: {}, replaceState() {}, pushState() {}, back() {} },
+    navigator: { userAgent: "NodeTest", platform: "Linux", language: "zh-CN", languages: ["zh-CN", "zh"] },
+    localStorage: {
+      getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+      setItem(k, v) { storage.set(k, String(v)); },
+      removeItem(k) { storage.delete(k); },
+    },
+    matchMedia() { return { matches: false, addEventListener() {}, addListener() {}, removeEventListener() {} }; },
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    EventSource: class { addEventListener() {} close() {} },
+    Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+    isSecureContext: true, innerWidth: 1440, innerHeight: 900,
+    CSS: { escape(s) { return String(s); }, supports() { return true; } },
+    URL, URLSearchParams, Blob, Uint8Array, TextEncoder, atob, AbortController,
+    crypto: { randomUUID() { return "ts-uuid-" + storage.size; } },
+    performance: { now() { return 1000; } },
+    requestAnimationFrame(fn) { try { fn(1000); } catch (e) {} return 0; },
+    cancelAnimationFrame() {},
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return 0; }, clearInterval() {},
+    queueMicrotask,
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+    Event, CustomEvent,
+    HTMLDialogElement: { prototype: {} },
+    getComputedStyle() { return { getPropertyValue() { return ""; } }; },
+    getSelection() { return { isCollapsed: true, toString() { return ""; } }; },
+    fetch: (url) => {
+      if (String(url).startsWith("/api/super/search")) {
+        return new Promise((resolve) => { pendingFetchResolve = resolve; });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: { get() { return ""; } }, json: async () => ({ ok: true }) });
+    },
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
+  const expose = "  globalThis.__ts = { setState: (s) => { state = s; }, setSup: (s) => { sup = normSup(s); }, setExt: (e) => { ext = e; }, setHist: (h) => { hist = h || []; }, setView: (v) => { view = v; }, renderSide, searchTasksLocal, getSearchIdx: () => searchIdx, getSearchFlat: () => searchFlat, getActiveWorker: () => ({ key: activeWorkerKey, name: wdWorkerName, paneId: wdPaneId, histId: wdHistId }), readKbFlipPlan };\n})();";
+  vm.runInNewContext(appSrc.replace(marker, expose), ctx, { filename: "web/app.js" });
+  return { ctx, doc, getEl, T: ctx.__ts };
+}
+
+(async () => {
+  const { ctx, doc, getEl, T } = buildEnv();
+  const base = Date.parse("2026-12-01T12:00:00Z");
+  const iso = (minAgo) => new Date(base - minAgo * 60000).toISOString();
+
+  T.setView("collie");
+  T.setState({
+    herdr: true,
+    machines: [{ id: "local", name: "local", online: true }],
+    agents: [
+      { pane_id: "w1:p1", name: "cache-hotfix", label: "修复缓存穿透与锁超时", is_agent: true, kind: "codex", status: "blocked", cwd: "/repo/api", created_at: iso(10) },
+      { pane_id: "w2:p1", name: "cache-metrics", label: "补充缓存命中率指标面板", is_agent: true, kind: "claude", status: "working", cwd: "/repo/metrics", created_at: iso(20) },
+      { pane_id: "w3:p1", name: "auth-audit", label: "审计令牌刷新逻辑", is_agent: true, kind: "codex", status: "working", cwd: "/repo/auth", created_at: iso(30) },
+    ],
+    shells: [],
+  });
+  T.setSup({
+    entries: [],
+    workers: [
+      { name: "cache-hotfix", label: "修复缓存穿透与锁超时", pane_id: "w1:p1", task: "排查并修复热点 key 缓存穿透问题", status: "blocked", ended: false, created_at: iso(10) },
+      { name: "cache-metrics", label: "补充缓存命中率指标面板", pane_id: "w2:p1", task: "增加二级缓存命中率统计与告警阈值", status: "working", ended: false, created_at: iso(20) },
+      { name: "cache-eviction-old", label: "排查缓存淘汰策略回归", task: "验证 LRU 淘汰在高峰流量下的缓存命中表现", status: "done", ended: true, kind: "codex", created_at: iso(120), ended_at: iso(90) },
+      { name: "cache-warmup-cli", label: "编写缓存预热命令行工具", task: "实现离线缓存预热脚本并补充单元测试", status: "done", ended: true, kind: "claude", created_at: iso(180), ended_at: iso(150) },
+      { name: "cache-bench-suite", label: "压测缓存分片扩容吞吐", task: "基准测试缓存分片扩容时的尾延迟", status: "done", ended: true, kind: "codex", created_at: iso(240), ended_at: iso(210) },
+    ],
+    pending: [],
+    pinned: [],
+    router: { status: "idle" },
+  });
+  T.setExt([]);
+  T.setHist([
+    { id: "h-collie-1", name: "cache-eviction-old", kind: "codex", cwd: "/repo/cache", ended: iso(90) },
+    { id: "h-user-1", name: "notes-1", title: "整理前端性能优化笔记", kind: "claude", cwd: "/repo/web", ended: iso(15) },
+    { id: "h-user-2", name: "notes-2", title: "数据库索引迁移记录", kind: "codex", cwd: "/repo/db", ended: iso(25) },
+    { id: "h-user-3", name: "notes-3", title: "移动端手势排查", kind: "claude", cwd: "/repo/app", ended: iso(35) },
+    { id: "h-user-4", name: "notes-4", title: "缓存配置对照清单", kind: "codex", cwd: "/repo/cfg", ended: iso(45) },
+  ]);
+  T.renderSide();
+
+  // ── 1. Plan B resting state preserves Plan A 3-row default ──
+  assert.equal(getEl("#recent-title").hidden, false, "recent title visible at rest");
+  assert.equal(getEl("#recent-find-btn").hidden, false, "recent find icon visible at rest");
+  assert.equal(getEl("#recent-inline").hidden, true, "recent inline input hidden at rest");
+  const restRecentHtml = getEl("#recent-list").innerHTML;
+  assert.ok(restRecentHtml.includes('data-act="recent-expand"'), "resting recent list keeps expand button");
+  assert.ok(!restRecentHtml.includes("cache-eviction-old"), "resting recent list excludes ended Collie workers");
+  assert.ok(!restRecentHtml.includes("缓存配置对照清单"), "4th recent item collapsed at rest");
+
+  // ── 2. Plan B in-place filtering: 0px row height / first-item shift + ended Collie discovery + zero slug leak ──
+  // Verify CSS geometry locks .recent-head and .recent-inline to identical 24px height with 0px border/padding delta
+  const cssSrc = fs.readFileSync("web/app.css", "utf8");
+  const headRule = cssSrc.match(/\.side\.is-plan-a \.recent-head\s*\{([^}]+)\}/)?.[1] || "";
+  const inlineRule = cssSrc.match(/\.side\.is-plan-a \.recent-inline\s*\{([^}]+)\}/)?.[1] || "";
+  const headH = Number(headRule.match(/(?:^|;)\s*height:\s*(\d+)px/)?.[1] || 0);
+  const inlineH = Number(inlineRule.match(/(?:^|;)\s*height:\s*(\d+)px/)?.[1] || 0);
+  assert.equal(headH, 24, ".recent-head must lock height to 24px");
+  assert.equal(inlineH, headH, ".recent-inline height must match .recent-head exactly (0px height jump)");
+  assert.ok(/\bborder:\s*0\b/.test(inlineRule) && /\bpadding:\s*0\b/.test(inlineRule), ".recent-inline adds 0px border/padding height");
+  // Track scrollIntoView calls and first-item HTML/position invariance on expand
+  let recentScrolled = 0;
+  getEl("#recent-group").scrollIntoView = () => { recentScrolled++; };
+  const sideScrollBefore = getEl(".side-scroll").scrollTop;
+  const firstRowBefore = getEl("#recent-list").innerHTML.match(/<li[\s\S]*?<\/li>/)?.[0] || "";
+  getEl("#recent-find-btn").dispatch("click", { button: 0 });
+  assert.equal(getEl("#recent-title").hidden, true, "recent title hidden when inline search opens");
+  assert.equal(getEl("#recent-inline").hidden, false, "recent inline input shown when opened");
+  assert.equal(recentScrolled, 0, "opening inline search must not scroll-jump #recent-group");
+  assert.equal(getEl(".side-scroll").scrollTop, sideScrollBefore, "opening inline search must not shift .side-scroll");
+  assert.equal(getEl("#recent-list").innerHTML.match(/<li[\s\S]*?<\/li>/)?.[0] || "", firstRowBefore, "opening empty inline search keeps first list item unchanged");
+  assert.equal(T.readKbFlipPlan(-260, null), null, "keyboard FLIP suppressed while recent-find-input is focused");
+
+  // IME composing must NOT trigger premature filtering
+  const rInp = getEl("#recent-find-input");
+  rInp.dispatch("compositionstart", {});
+  rInp.value = "huan";
+  rInp.dispatch("input", {});
+  assert.equal(getEl("#recent-inline-cnt").hidden, true, "IME composing defers filtering");
+
+  // Commit IME composition -> filters recent + ended Collie workers
+  rInp.value = "缓存";
+  rInp.dispatch("compositionend", {});
+  const filteredHtml = getEl("#recent-list").innerHTML;
+  assert.equal(getEl("#recent-inline-cnt").hidden, false, "count badge shown while filtering");
+  assert.equal(getEl("#recent-inline-cnt").textContent, "4", "3 ended Collie workers + 1 matching user history = 4");
+  assert.ok(filteredHtml.includes("<mark>缓存</mark>"), "matched term highlighted with <mark>");
+  assert.ok(filteredHtml.includes("排查<mark>缓存</mark>淘汰策略回归"), "ended Collie worker surfaced in filtered recent list");
+  assert.ok(filteredHtml.includes("<mark>缓存</mark>配置对照清单"), "4th recent history item surfaced past 3-row cap");
+  assert.ok(!filteredHtml.includes('data-act="recent-expand"'), "expand button hidden while filtering");
+  // Slug must NEVER be rendered in visible .name / .sub text
+  const visibleTextOnly = filteredHtml.replace(/<[^>]+>/g, " ");
+  assert.ok(!visibleTextOnly.includes("cache-eviction-old"), "English slug must not leak into visible recent rows");
+  assert.ok(!visibleTextOnly.includes("cache-warmup-cli"), "English slug must not leak into visible recent rows");
+
+  // Searching by internal slug still matches without rendering the slug
+  rInp.value = "cache-eviction-old";
+  rInp.dispatch("input", {});
+  const slugFilteredHtml = getEl("#recent-list").innerHTML;
+  assert.equal(getEl("#recent-inline-cnt").textContent, "1", "slug query finds ended Collie worker");
+  assert.ok(slugFilteredHtml.includes("排查缓存淘汰策略回归"), "displays readable Chinese label");
+  assert.ok(!slugFilteredHtml.replace(/<[^>]+>/g, " ").includes("cache-eviction-old"), "slug stays hidden in rendered text");
+
+  // Clicking filtered ended Collie worker opens right Task Drawer with worker + histId
+  const clickItem = {
+    dataset: { sideWorker: "cache-eviction-old", paneId: "", histId: "h-collie-1" },
+    closest: (sel) => (sel === "a.item[data-side-worker]" ? clickItem : null),
+  };
+  getEl("#recent-list").dispatch("click", { target: clickItem, button: 0 });
+  const openedW = T.getActiveWorker();
+  assert.equal(openedW.name, "cache-eviction-old", "clicking filtered ended worker opens Task Drawer for worker");
+  assert.equal(openedW.histId, "h-collie-1", "ended worker passes linked histId to Task Drawer");
+
+  // Optional zero-UI status prefix: 等我 -> surfaces blocked tasks without status buttons
+  rInp.value = "等我";
+  rInp.dispatch("input", {});
+  const blockedHtml = getEl("#recent-list").innerHTML;
+  assert.equal(getEl("#recent-inline-cnt").textContent, "1", "等我 prefix surfaces blocked task");
+  assert.ok(blockedHtml.includes("修复缓存穿透与锁超时"), "blocked task visible via prefix");
+  assert.ok(!blockedHtml.includes("<mark>等我</mark>"), "status prefix itself is not highlighted as keyword");
+
+  // Empty state + Esc restores heading and exact 3-row default
+  rInp.value = "不存在的关键词xyz";
+  rInp.dispatch("input", {});
+  const emptyHtml = getEl("#recent-list").innerHTML;
+  assert.ok(emptyHtml.includes('data-act="recent-find-clear"'), "empty hint renders clear link");
+  // Safari keyCode === 229 must be ignored
+  rInp.dispatch("keydown", { key: "Escape", keyCode: 229 });
+  assert.equal(getEl("#recent-inline").hidden, false, "Safari 229 Escape ignored during composition");
+  rInp.dispatch("keydown", { key: "Escape", keyCode: 27 });
+  assert.equal(getEl("#recent-inline").hidden, true, "Esc closes inline search");
+  assert.equal(getEl("#recent-title").hidden, false, "Esc restores recent heading");
+  assert.ok(getEl("#recent-list").innerHTML.includes('data-act="recent-expand"'), "Esc restores 3-row default view");
+
+  // ── 3. Plan A (#super-search): 0ms local tasks + top-3 cap + expand + async merge + keyboard ──
+  getEl("#super-search-btn").dispatch("click", { button: 0 });
+  const sInp = getEl("#super-search-input");
+  sInp.value = "缓存";
+  sInp.dispatch("input", {});
+
+  // 0ms local task hits render immediately before remote /api/super/search resolves
+  const ssList = getEl("#super-search-list");
+  const localHtml = ssList.innerHTML;
+  assert.equal(getEl("#super-search-panel").hidden, false, "Plan A opens panel immediately on local task hit");
+  assert.ok(localHtml.includes("ss-group-head"), "Plan A renders Tasks group heading");
+  assert.ok(localHtml.includes('data-act="ss-tasks-toggle"'), "more than 3 task matches renders expand toggle");
+  assert.equal((localHtml.match(/class="ss-item"/g) || []).length, 3, "Plan A caps visible tasks to 3 by default");
+  assert.ok(localHtml.includes("ss-dot blocked"), "blocked task ranked first with subtle dot");
+  assert.ok(!localHtml.replace(/<[^>]+>/g, " ").includes("cache-hotfix"), "Plan A never leaks English slug");
+
+  // User navigates down to 2nd task while remote search is still in-flight
+  sInp.dispatch("keydown", { key: "ArrowDown" });
+  assert.equal(T.getSearchIdx(), 1, "ArrowDown moves selection to 2nd task");
+
+  // Fire debounced /api/super/search timer and resolve remote conversation hits
+  for (const [id, t] of Array.from(timers.entries())) {
+    if (t.ms === 180) { timers.delete(id); t.fn(); }
+  }
+  assert.ok(pendingFetchResolve, "debounced /api/super/search was fired");
+  pendingFetchResolve({
+    ok: true, status: 200,
+    headers: { get() { return ""; } },
+    json: async () => ({
+      results: [
+        { id: "e101", role: "user", at: iso(5), snippet: "刚才提到的缓存穿透先按方案 B 压测" },
+      ],
+      total: 1,
+      has_more: false,
+    }),
+  });
+  await new Promise((r) => setImmediate(r));
+
+  const mergedHtml = ssList.innerHTML;
+  assert.ok(mergedHtml.includes("ss-group-head has-sep"), "Conversations group separated below Tasks");
+  assert.equal(T.getSearchIdx(), 1, "async merge preserves user's ArrowDown task selection");
+  assert.equal(T.getSearchFlat().length, 4, "3 collapsed tasks + 1 conversation hit = 4 flat items");
+
+  // Click expand-all toggle -> shows all 6 matching tasks + 1 conversation hit = 7 items
+  const toggleBtn = { closest: (sel) => (sel === "[data-act=ss-tasks-toggle]" ? toggleBtn : null) };
+  ssList.dispatch("click", { target: toggleBtn, button: 0 });
+  assert.equal(T.getSearchFlat().length, 7, "expand toggle reveals all 6 tasks + 1 conversation hit");
+  assert.ok(ssList.innerHTML.includes("收起"), "expanded toggle switches label to collapse");
+
+  // Live EN language switch updates Plan A group headings & status words
+  ctx.CollieI18n.setLang("en", { notify: false, persist: false });
+  ctx.window.__collieRefreshSearchLang();
+  const enHtml = ssList.innerHTML;
+  assert.ok(enHtml.includes(">Tasks<"), "EN Tasks group heading");
+  assert.ok(enHtml.includes(">Conversations<"), "EN Conversations group heading");
+  assert.ok(enHtml.includes("Needs you"), "EN blocked status text");
+
+  // Press Enter on selected task (index 1 -> cache-metrics) closes search and opens Task Drawer
+  sInp.dispatch("keydown", { key: "Enter" });
+  assert.equal(getEl("#super-search").hidden, true, "Enter on task closes super-search");
+  assert.equal(T.getActiveWorker().name, "cache-metrics", "Enter opens selected task in Task Drawer");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command("node", "-e", script)
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sidebar task search contract VM test failed: %v\n%s", err, string(out))
+	}
+}

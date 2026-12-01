@@ -4,6 +4,32 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.29 (2026-12-01)
+
+### Highlights
+
+- **Lightweight Sidebar Recent Task Filter & Command Palette Tasks Group (`web/{index.html,app.js,app.css,i18n.js}`, `internal/collie/{sidebar_task_search_contract_test.go,chat_render_perf_test.go}`, `docs/demo/`)**:
+  - Added an in-place zero-layout-shift inline filter to the sidebar Recent section: at rest it places a single quiet magnifying-glass button in the locked 24px heading row (`#recent-head`), fades into a hairline search input (`#recent-find-input`, with mobile iOS Safari 16px anti-zoom scaling and IME/composition guards) to filter recent tasks and ended Collie workers (supporting optional status prefixes), and restores the default 3-row list cleanly on `Esc` or clear.
+  - Added a restrained `Tasks` (`任务`) group above `Conversations` (`对话`) in the `#super-search` command palette with 0ms local matching (top 3 shown by default with an inline expand-all toggle), static status indicators, cross-group keyboard navigation with async merge selection preservation, and direct task-drawer opening on selection.
+- **Model Catalog Cache Poisoning Fix & Popover Retry (`internal/collie/{models.go,models_test.go}`, `web/{app.js,app.css,i18n.js}`, `docs/demo/`)**:
+  - Prevented transient CLI probe failures or timeouts from poisoning the 10-minute `GET /api/models` cache with empty lists: added per-key in-flight singleflight deduplication decoupled from individual client cancellations, preserved the last known-good non-empty catalog on transient probe errors, stopped caching empty catalogs so subsequent requests retry immediately, and hardened `agy models` output parsing (ANSI/CR stripping, tab and multi-space column matching, and `exec.ErrWaitDelay` recovery when models were already printed).
+  - Loaded persisted router settings in parallel with model catalogs in the top-bar Collie popover, avoided caching empty catalogs client-side, and added loading and empty-state feedback with a one-click Retry button (`refresh=1`).
+- **Auto-Link Unquoted `chat:main` Replies to Latest External `source_url` (`internal/collie/{super.go,source_badge_test.go}`, `web/app.js`, `docs/demo/`)**:
+  - Added a conservative `autoExternalSourceQuoteLocked` fallback in `Super.ReplyWithSource` so unquoted Collie replies in `chat:main` (when `--re` is omitted) automatically inherit a `Quote` pointing to the latest human entry carrying a valid external `source_url`, enabling the `Copy & open ↗` action while continuing to honor explicit `--re`, explicit reply `source_url`, and `--no-copy-open`.
+  - Guarded against false attachment via a 1-hour recency window, stopping at the latest human entry (skipping non-external or in-place entries) and blocking when an unrelated silent option pick or a conflicting non-human trigger (router timer, scheduled routine briefing, webhook, peer message, or pre-existing worker report) arrived after that external message; suppressed redundant quote bars on consecutive Collie replies targeting the same latest human message in `web/app.js`.
+
+### Client / API Changes
+
+- **`GET /api/models` Caching & Refresh Behavior (behavioral, backward compatible)**:
+  - Server-side `GET /api/models` deduplicates concurrent probes per normalized engine/plugin key, preserves the last known-good non-empty catalog on transient probe errors, and never caches empty catalogs for the 10-minute TTL; clients may pass `?refresh=1` to trigger a fresh probe. `ModelInfo` response JSON schema is unchanged.
+- **Unquoted Main-Chat External Source Inheritance (behavioral, backward compatible)**:
+  - Unquoted replies sent to `chat:main` via `POST /api/super/reply` / `collie reply` (without explicit `--re` or explicit reply `source_url`) may now carry an auto-attached `re` (`Quote`) populated with the latest external human entry's `source_label`, `source_url`, and `source_handoff` when inside the conservative 1-hour guard window. `Entry` and `Quote` JSON schemas and `--no-copy-open` opt-out semantics are unchanged.
+- **Web UI Task Search**:
+  - Client-only sidebar Recent inline filter and `#super-search` `Tasks` group operate on already-loaded snapshot/worker state with no new HTTP endpoints or SSE payload changes.
+- **Breaking changes**: None.
+
+---
+
 ## v0.3.28 (2026-12-01)
 
 ### Highlights

@@ -1530,3 +1530,542 @@ console.log("copy-open explicit no_copy_open runtime ok");
 		t.Fatalf("node copy-open explicit runtime test failed: %v\n%s", err, out)
 	}
 }
+
+func TestReplyAutoAttachExternalSource(t *testing.T) {
+	t.Parallel()
+
+	// 1) Auto-attach on unquoted chat:main reply (including across an intervening
+	//    event entry), native custom app scheme, --no-copy-open preservation, and
+	//    SQLite reload fidelity.
+	sp, db, call := newPendingTestEnv(t)
+	say1Rec := call("POST", "/api/super/say", map[string]any{
+		"text":           "Can you draft a short reply for the release channel?",
+		"source_label":   "Bridge · #ops",
+		"source_url":     "https://chat.example.com/channels/ops/msg/901",
+		"source_handoff": true,
+	})
+	if say1Rec.Code != 200 {
+		t.Fatalf("say1 status=%d: %s", say1Rec.Code, say1Rec.Body.String())
+	}
+	var say1 struct {
+		Entry string `json:"entry"`
+	}
+	if err := json.Unmarshal(say1Rec.Body.Bytes(), &say1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an intervening timeline event (e.g. worker spawn) between user msg and reply.
+	sp.mu.Lock()
+	sp.addEntryLocked("event", mainThread, "spawned worker-check", "worker-check", "spawn")
+	sp.mu.Unlock()
+
+	// Progress receipt without --re and with --no-copy-open: keeps NoCopyOpen=true.
+	receiptRec := call("POST", "/api/super/reply", map[string]any{
+		"text":         "Got it, checking logs now.",
+		"no_copy_open": true,
+	})
+	if receiptRec.Code != 200 {
+		t.Fatalf("receipt status=%d: %s", receiptRec.Code, receiptRec.Body.String())
+	}
+
+	// Final reply without --re: auto-links to say1 with full source metadata and NoCopyOpen=false.
+	finalRec := call("POST", "/api/super/reply", map[string]any{
+		"text": "Checked: canary p99 is back to normal and safe to proceed.",
+	})
+	if finalRec.Code != 200 {
+		t.Fatalf("final status=%d: %s", finalRec.Code, finalRec.Body.String())
+	}
+
+	// Reply with its own explicit source_url must not fabricate Re pointing at say1.
+	ownSrcRec := call("POST", "/api/super/reply", map[string]any{
+		"text":         "Posted summary to issue tracker.",
+		"source_label": "Tracker · #42",
+		"source_url":   "https://tracker.example.com/issues/42",
+	})
+	if ownSrcRec.Code != 200 {
+		t.Fatalf("ownSrc status=%d: %s", ownSrcRec.Code, ownSrcRec.Body.String())
+	}
+
+	// Reply in a non-main thread must not inherit chat:main's external source.
+	otherThreadEntry, _ := sp.ReplyWithSource("peer:p1:topic1", "Off-thread reply", "", nil, false, nil, SourceMeta{})
+	if otherThreadEntry.Re != nil {
+		t.Fatalf("non-main thread reply unexpectedly auto-attached Re: %+v", otherThreadEntry.Re)
+	}
+
+	snapRec := call("GET", "/api/super", nil)
+	if snapRec.Code != 200 {
+		t.Fatalf("GET /api/super = %d", snapRec.Code)
+	}
+	var snap superView
+	if err := json.Unmarshal(snapRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Entries) != 6 {
+		t.Fatalf("entries len=%d, want 6", len(snap.Entries))
+	}
+	receipt := snap.Entries[2]
+	final := snap.Entries[3]
+	ownSrc := snap.Entries[4]
+	otherThreadSnap := snap.Entries[5]
+	if otherThreadSnap.ID != otherThreadEntry.ID || otherThreadSnap.Re != nil {
+		t.Fatalf("other-thread entry mismatch: %+v", otherThreadSnap)
+	}
+	if receipt.Re == nil || receipt.Re.Entry != say1.Entry || receipt.Re.SourceURL != "https://chat.example.com/channels/ops/msg/901" || !receipt.NoCopyOpen {
+		t.Fatalf("receipt mismatch: re=%+v no_copy_open=%v", receipt.Re, receipt.NoCopyOpen)
+	}
+	if final.Re == nil || final.Re.Entry != say1.Entry || final.Re.Who != "你" ||
+		final.Re.SourceLabel != "Bridge · #ops" ||
+		final.Re.SourceURL != "https://chat.example.com/channels/ops/msg/901" ||
+		!final.Re.SourceHandoff || final.NoCopyOpen {
+		t.Fatalf("final reply auto-re mismatch: re=%+v no_copy_open=%v", final.Re, final.NoCopyOpen)
+	}
+	if ownSrc.Re != nil || ownSrc.SourceURL != "https://tracker.example.com/issues/42" {
+		t.Fatalf("reply with own source_url should not auto-attach Re: %+v", ownSrc)
+	}
+
+	sp.flush()
+	reloaded, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var relFinal *Entry
+	for _, e := range reloaded.Entries {
+		if e.ID == final.ID {
+			relFinal = e
+			break
+		}
+	}
+	if relFinal == nil || relFinal.Re == nil || relFinal.Re.Entry != say1.Entry || relFinal.Re.SourceURL != "https://chat.example.com/channels/ops/msg/901" || !relFinal.Re.SourceHandoff {
+		t.Fatalf("reloaded final reply lost auto-attached source Re: %+v", relFinal)
+	}
+
+	// 2) Explicit --re is NEVER overwritten (earlier plain user message, worker trigger, or unknown ID).
+	sp2, _, call2 := newPendingTestEnv(t)
+	plainRec := call2("POST", "/api/super/say", map[string]any{"text": "Earlier local web question"})
+	var plainOut struct {
+		Entry string `json:"entry"`
+	}
+	_ = json.Unmarshal(plainRec.Body.Bytes(), &plainOut)
+
+	extRec := call2("POST", "/api/super/say", map[string]any{
+		"text":           "Latest external message",
+		"source_label":   "Bridge · #release",
+		"source_url":     "MyApp://client/chat/open?room=release&msg=7",
+		"source_handoff": true,
+	})
+	var extOut struct {
+		Entry string `json:"entry"`
+	}
+	_ = json.Unmarshal(extRec.Body.Bytes(), &extOut)
+
+	// Explicit --re pointing to earlier plain user entry keeps that target (no external URL).
+	rePlain, _ := sp2.ReplyWithSource(mainThread, "Answering your earlier web question.", plainOut.Entry, nil, false, nil, SourceMeta{})
+	if rePlain.Re == nil || rePlain.Re.Entry != plainOut.Entry || rePlain.Re.SourceURL != "" {
+		t.Fatalf("explicit --re to plain entry was overwritten: %+v", rePlain.Re)
+	}
+
+	// Explicit --re pointing to a worker trigger keeps the worker quote.
+	sp2.mu.Lock()
+	sp2.st.Workers["worker-a"] = &Worker{Name: "worker-a", Thread: mainThread, Task: "run audit", CreatedAt: time.Now()}
+	wTrig := sp2.ingestLocked("worker", mainThread, "worker-a", "report from worker-a:\nall green", "", "", "worker-a")
+	sp2.mu.Unlock()
+	reWorker, _ := sp2.ReplyWithSource(mainThread, "worker-a finished cleanly.", wTrig.ID, nil, false, nil, SourceMeta{})
+	if reWorker.Re == nil || reWorker.Re.Worker != "worker-a" || reWorker.Re.SourceURL != "" {
+		t.Fatalf("explicit --re to worker trigger was overwritten: %+v", reWorker.Re)
+	}
+
+	// Explicit unknown --re keeps Re==nil and returns soft warning instead of hijacking to extOut.
+	reBogus, warn := sp2.ReplyWithSource(mainThread, "Unknown ref reply.", "e999999", nil, false, nil, SourceMeta{})
+	if reBogus.Re != nil || !strings.Contains(warn, "e999999") {
+		t.Fatalf("explicit unknown --re should not auto-attach: re=%+v warn=%q", reBogus.Re, warn)
+	}
+
+	// Unquoted reply after native-scheme extOut (with worker spawned after extOut) auto-attaches normalized myapp:// URL.
+	reNative, _ := sp2.ReplyWithSource(mainThread, "Ready to paste back to release chat.", "", nil, false, nil, SourceMeta{})
+	if reNative.Re == nil || reNative.Re.Entry != extOut.Entry || reNative.Re.SourceURL != "myapp://client/chat/open?room=release&msg=7" || !reNative.Re.SourceHandoff {
+		t.Fatalf("expected auto-attached native app source_url, got %+v", reNative.Re)
+	}
+
+	// 3) Latest human message non-external (newer plain message after older external message,
+	//    or unsafe stripped URL, or in-place reply) MUST NOT auto-attach.
+	sp3, _, call3 := newPendingTestEnv(t)
+	_ = call3("POST", "/api/super/say", map[string]any{
+		"text":         "Older external message",
+		"source_label": "Bridge · #ops",
+		"source_url":   "https://chat.example.com/m/old",
+	})
+	_ = call3("POST", "/api/super/say", map[string]any{
+		"text": "Newer direct web message without source_url",
+	})
+	afterPlain, _ := sp3.ReplyWithSource(mainThread, "Direct web answer.", "", nil, false, nil, SourceMeta{})
+	if afterPlain.Re != nil {
+		t.Fatalf("must not skip newer plain user message to attach older external source: %+v", afterPlain.Re)
+	}
+
+	// Unsafe source_url stripped on ingest -> must not auto-attach.
+	_ = call3("POST", "/api/super/say", map[string]any{
+		"text":         "Unsafe external link",
+		"source_label": "Webhook · Bad",
+		"source_url":   "javascript:alert(1)",
+	})
+	afterUnsafe, _ := sp3.ReplyWithSource(mainThread, "Answer after unsafe link.", "", nil, false, nil, SourceMeta{})
+	if afterUnsafe.Re != nil {
+		t.Fatalf("must not auto-attach stripped unsafe source_url: %+v", afterUnsafe.Re)
+	}
+
+	// Latest human message with in_place=true -> must not auto-attach.
+	sp3.mu.Lock()
+	inPlaceUser := sp3.addEntryLocked("user", mainThread, "In-place note", "", "")
+	inPlaceUser.InPlace = true
+	inPlaceUser.SourceLabel = "Bridge · #ops"
+	inPlaceUser.SourceURL = "https://chat.example.com/m/inplace"
+	sp3.mu.Unlock()
+	afterInPlace, _ := sp3.ReplyWithSource(mainThread, "Answer after in-place entry.", "", nil, false, nil, SourceMeta{})
+	if afterInPlace.Re != nil {
+		t.Fatalf("must not auto-attach in_place user entry: %+v", afterInPlace.Re)
+	}
+}
+
+func TestReplyAutoAttachExternalSourceGuardrails(t *testing.T) {
+	t.Parallel()
+
+	newExternalEnv := func(t *testing.T) (*Super, string) {
+		t.Helper()
+		sp, _, call := newPendingTestEnv(t)
+		rec := call("POST", "/api/super/say", map[string]any{
+			"text":           "External request needing a reply",
+			"source_label":   "Bridge · #support",
+			"source_url":     "https://chat.example.com/m/500",
+			"source_handoff": true,
+		})
+		if rec.Code != 200 {
+			t.Fatalf("say status=%d: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Entry string `json:"entry"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return sp, out.Entry
+	}
+
+	// 1) Stale external message beyond autoSourceReMaxAge must NOT auto-attach.
+	spStale, extID := newExternalEnv(t)
+	spStale.mu.Lock()
+	spStale.findEntryLocked(extID).At = time.Now().Add(-(autoSourceReMaxAge + 5*time.Minute))
+	spStale.mu.Unlock()
+	if e, _ := spStale.ReplyWithSource(mainThread, "Later unprompted update.", "", nil, false, nil, SourceMeta{}); e.Re != nil {
+		t.Fatalf("stale external message must not auto-attach: %+v", e.Re)
+	}
+
+	// 2) Delivered router timer trigger after external message blocks auto-attach,
+	//    while queued (undelivered) timer, worker-targeted timer, and silent
+	//    ROUTER.md reload triggers do NOT falsely block it.
+	spTimer, extID := newExternalEnv(t)
+	spTimer.mu.Lock()
+	spTimer.st.Timers = append(spTimer.st.Timers, &Timer{ID: "tm-worker", Target: "bg-w", Thread: mainThread})
+	workerTmTrig := spTimer.ingestLocked("timer", mainThread, "tm-worker", "ping worker", "", "bg-w", "tm-worker")
+	workerTmTrig.Status = "delivered"
+	workerTmTrig.Targets = nil
+	queuedTmTrig := spTimer.ingestLocked("timer", mainThread, "tm-queued", "daily check", "", "", "tm-queued")
+	_ = queuedTmTrig // stays queued
+	reloadTrig := spTimer.ingestLocked("system", mainThread, routerName, "ROUTER.md changed", "", "", "")
+	reloadTrig.Status = "delivered"
+	spTimer.mu.Unlock()
+	if e, _ := spTimer.ReplyWithSource(mainThread, "Still answering the human.", "", nil, false, nil, SourceMeta{}); e.Re == nil || e.Re.Entry != extID {
+		t.Fatalf("non-conflicting triggers should not block auto-attach, got %+v", e.Re)
+	}
+	spTimer.mu.Lock()
+	queuedTmTrig.Status = "delivered"
+	queuedTmTrig.Targets = nil
+	spTimer.mu.Unlock()
+	if e, _ := spTimer.ReplyWithSource(mainThread, "Scheduled timer summary.", "", nil, false, nil, SourceMeta{}); e.Re != nil {
+		t.Fatalf("delivered router timer trigger must block auto-attach: %+v", e.Re)
+	}
+
+	// 3) Delivered routine briefing, webhook, and peer triggers block auto-attach.
+	for _, tc := range []struct {
+		name   string
+		source string
+		thread string
+		from   string
+	}{
+		{"routine", "system", mainThread, "routine:morning"},
+		{"webhook", "webhook:github", mainThread, "octocat"},
+		{"peer", "peer:pal1", "peer:pal1:sync", "pal1"},
+	} {
+		spC, _ := newExternalEnv(t)
+		spC.mu.Lock()
+		tr := spC.ingestLocked(tc.source, tc.thread, tc.from, "non-human event", "", "", tc.from)
+		tr.Status = "delivered"
+		tr.Targets = nil
+		spC.mu.Unlock()
+		if e, _ := spC.ReplyWithSource(mainThread, "Non-human reply.", "", nil, false, nil, SourceMeta{}); e.Re != nil {
+			t.Fatalf("%s delivered trigger must block auto-attach: %+v", tc.name, e.Re)
+		}
+	}
+
+	// 4) Delivered worker trigger: pre-existing worker blocks; worker spawned AFTER
+	//    the external message still allows auto-attach.
+	spWorker, extID := newExternalEnv(t)
+	spWorker.mu.Lock()
+	extAt := spWorker.findEntryLocked(extID).At
+	spWorker.st.Workers["after-w"] = &Worker{Name: "after-w", Thread: mainThread, CreatedAt: extAt.Add(time.Second)}
+	afterTr := spWorker.ingestLocked("worker", mainThread, "after-w", "report from after-w:\ndone", "", "", "after-w")
+	afterTr.Status = "delivered"
+	afterTr.Targets = nil
+	spWorker.mu.Unlock()
+	if e, _ := spWorker.ReplyWithSource(mainThread, "Draft ready from after-w.", "", nil, false, nil, SourceMeta{}); e.Re == nil || e.Re.Entry != extID {
+		t.Fatalf("worker spawned after external message should allow auto-attach, got %+v", e.Re)
+	}
+
+	spOldWorker, extID := newExternalEnv(t)
+	spOldWorker.mu.Lock()
+	oldExtAt := spOldWorker.findEntryLocked(extID).At
+	spOldWorker.st.Workers["old-w"] = &Worker{Name: "old-w", Thread: mainThread, CreatedAt: oldExtAt.Add(-10 * time.Minute)}
+	oldTr := spOldWorker.ingestLocked("worker", mainThread, "old-w", "report from old-w:\ndone", "", "", "old-w")
+	oldTr.Status = "delivered"
+	oldTr.Targets = nil
+	spOldWorker.mu.Unlock()
+	if e, _ := spOldWorker.ReplyWithSource(mainThread, "Unrelated old-w finished.", "", nil, false, nil, SourceMeta{}); e.Re != nil {
+		t.Fatalf("pre-existing worker report must block auto-attach: %+v", e.Re)
+	}
+
+	// 5) Silent --opt pick on an unrelated earlier card blocks auto-attach, while a
+	//    silent --opt pick on a clarifying card that quoted extID still allows it.
+	spPick, _, callPick := newPendingTestEnv(t)
+	earlierCard, _ := spPick.ReplyWithSource(mainThread, "Earlier unrelated decision?", "", []string{"Approve", "Skip"}, false, nil, SourceMeta{})
+	sayExt := callPick("POST", "/api/super/say", map[string]any{
+		"text":         "External question needing tone choice",
+		"source_label": "Bridge · #ops",
+		"source_url":   "https://chat.example.com/m/601",
+	})
+	var sayExtOut struct {
+		Entry string `json:"entry"`
+	}
+	_ = json.Unmarshal(sayExt.Body.Bytes(), &sayExtOut)
+
+	// Clarifying --opt card replying to sayExt -> picking an option on it keeps auto-attach.
+	clarifyCard, _ := spPick.ReplyWithSource(mainThread, "Should the reply be concise or detailed?", "", []string{"Concise", "Detailed"}, false, nil, SourceMeta{})
+	if clarifyCard.Re == nil || clarifyCard.Re.Entry != sayExtOut.Entry {
+		t.Fatalf("clarifying card should auto-link to sayExt: %+v", clarifyCard.Re)
+	}
+	pickClarify := callPick("POST", "/api/super/say", map[string]any{
+		"text": "Concise",
+		"re":   clarifyCard.ID,
+		"pick": true,
+	})
+	if pickClarify.Code != 200 {
+		t.Fatalf("pickClarify status=%d: %s", pickClarify.Code, pickClarify.Body.String())
+	}
+	afterClarify, _ := spPick.ReplyWithSource(mainThread, "Concise final answer ready to paste.", "", nil, false, nil, SourceMeta{})
+	if afterClarify.Re == nil || afterClarify.Re.Entry != sayExtOut.Entry {
+		t.Fatalf("reply after picking clarifying option on ext chain should auto-attach, got %+v", afterClarify.Re)
+	}
+
+	// Now pick an option on the UNRELATED earlierCard -> must block auto-attach!
+	pickUnrelated := callPick("POST", "/api/super/say", map[string]any{
+		"text": "Approve",
+		"re":   earlierCard.ID,
+		"pick": true,
+	})
+	if pickUnrelated.Code != 200 {
+		t.Fatalf("pickUnrelated status=%d: %s", pickUnrelated.Code, pickUnrelated.Body.String())
+	}
+	afterUnrelated, _ := spPick.ReplyWithSource(mainThread, "Approved earlier unrelated task.", "", nil, false, nil, SourceMeta{})
+	if afterUnrelated.Re != nil {
+		t.Fatalf("silent pick on unrelated earlier card must block auto-attach: %+v", afterUnrelated.Re)
+	}
+}
+
+func TestWebAutoSourceReplyQuoteSuppressionAndNoCopyOpen(t *testing.T) {
+	t.Parallel()
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+for (const file of ["web/app.js", "docs/demo/app.js"]) {
+  const src = fs.readFileSync(file, "utf8");
+  assert.ok(
+    src.includes('e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry'),
+    file + " must suppress redundant quote bars on consecutive Collie replies to the latest human message"
+  );
+}
+
+const appSrc = fs.readFileSync("web/app.js", "utf8");
+const marker = "  boot();\n})();";
+assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
+
+// Minimal DOM stub capable of capturing innerHTML rendered into #thread.
+function makeEl(id = "") {
+  const el = {
+    id,
+    hidden: false,
+    className: "",
+    dataset: {},
+    style: { setProperty: () => {} },
+    innerHTML: "",
+    textContent: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 600,
+    children: [],
+    options: [],
+    selectedOptions: [],
+    classList: {
+      _s: new Set(),
+      add(...xs) { xs.forEach((x) => this._s.add(x)); },
+      remove(...xs) { xs.forEach((x) => this._s.delete(x)); },
+      toggle(x, f) { if (f === undefined) { this._s.has(x) ? this._s.delete(x) : this._s.add(x); } else if (f) this._s.add(x); else this._s.delete(x); },
+      contains(x) { return this._s.has(x); },
+    },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    removeAttribute() {},
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector(sel) { return sel === ".re" ? null : makeEl(); },
+    querySelectorAll() { return []; },
+    append() {},
+    after() {},
+    closest() { return null; },
+    contains() { return false; },
+    getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; },
+    focus() {},
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+const els = new Map();
+const getEl = (sel) => {
+  if (!els.has(sel)) {
+    const el = makeEl(sel.replace(/^#/, ""));
+    el.parentElement = makeEl("parent-" + el.id);
+    els.set(sel, el);
+  }
+  return els.get(sel);
+};
+const noop = () => {};
+const doc = {
+  documentElement: makeEl("html"),
+  body: makeEl("body"),
+  hidden: false,
+  createElement: () => makeEl(),
+  getElementById: (id) => getEl("#" + id),
+  querySelector: (sel) => getEl(sel),
+  querySelectorAll: () => [],
+  addEventListener: noop,
+  hasFocus: () => false,
+};
+const ctx = {
+  console: { log: noop, info: noop, warn: noop, error: noop },
+  document: doc,
+  window: null,
+  location: { hash: "", search: "", pathname: "/", origin: "http://127.0.0.1", hostname: "127.0.0.1" },
+  history: { state: {}, replaceState: noop, back: noop },
+  navigator: { userAgent: "NodeTest" },
+  localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+  matchMedia: () => ({ matches: false, addEventListener: noop }),
+  MutationObserver: class { observe() {} },
+  EventSource: class { addEventListener() {} close() {} },
+  CSS: { escape: (s) => String(s) },
+  URL,
+  URLSearchParams,
+  performance: { now: () => 0 },
+  requestAnimationFrame: () => 0,
+  setTimeout: () => 0,
+  clearTimeout: noop,
+  setInterval: () => 0,
+  clearInterval: noop,
+  addEventListener: noop,
+  removeEventListener: noop,
+  dispatchEvent: noop,
+  Event,
+  HTMLDialogElement: { prototype: {} },
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  innerWidth: 1440,
+  innerHeight: 900,
+  fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+const hook = "  window.__autoSourceUiTest = { renderSuper, resolveCopyOpenTarget, setSup: (s) => { sup = s; }, setState: (s) => { state = s; } };\n})();";
+vm.runInNewContext(appSrc.replace(marker, hook), ctx, { filename: "web/app.js" });
+const T = ctx.__autoSourceUiTest;
+
+const t0 = "2026-12-01T10:00:00Z";
+const t1 = "2026-12-01T10:00:05Z";
+const t2 = "2026-12-01T10:00:10Z";
+const t3 = "2026-12-01T10:00:25Z";
+const t4 = "2026-12-01T10:00:40Z";
+
+const entries = [
+  { id: "e1", role: "user", thread: "chat:main", text: "Earlier local question", at: t0 },
+  {
+    id: "e2", role: "user", thread: "chat:main", text: "Please draft an update for the ops channel", at: t1,
+    source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/2", source_handoff: true,
+  },
+  { id: "e3", role: "event", thread: "chat:main", ref: "check-ops", tone: "spawn", text: "spawned check-ops", at: t2 },
+  {
+    id: "e4", role: "collie", thread: "chat:main", text: "Got it, looking into it.", at: t3,
+    no_copy_open: true,
+    re: { entry: "e2", who: "你", text: "Please draft an update for the ops channel", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/2", source_handoff: true },
+  },
+  {
+    id: "e5", role: "collie", thread: "chat:main", text: "All metrics are green; safe to announce.", at: t4,
+    re: { entry: "e2", who: "你", text: "Please draft an update for the ops channel", source_label: "Bridge · #ops", source_url: "https://chat.example.com/m/2", source_handoff: true },
+  },
+  {
+    id: "e6", role: "collie", thread: "chat:main", text: "Also answering your earlier question.", at: "2026-12-01T10:00:50Z",
+    re: { entry: "e1", who: "你", text: "Earlier local question" },
+  },
+];
+
+T.setState({ agents: [], shells: [], machines: [] });
+T.setSup({ entries, workers: [], pending: [], pins: [], triggers: [], queued: 0, queued_router: 0 });
+T.renderSuper({ force: true });
+
+const html = getEl("#super-thread").innerHTML;
+assert.ok(html.includes('data-id="e4"') && html.includes('data-id="e5"') && html.includes('data-id="e6"'), "rendered entries missing");
+
+const sliceSay = (id) => {
+  const idx = html.indexOf('data-id="' + id + '"');
+  assert.ok(idx >= 0, "missing msg " + id);
+  const start = html.lastIndexOf('<div class="say', idx);
+  assert.ok(start >= 0, "missing .say wrapper for " + id);
+  const next = html.indexOf('<div class="say', idx);
+  return next >= 0 ? html.slice(start, next) : html.slice(start);
+};
+
+const m4 = sliceSay("e4");
+const m5 = sliceSay("e5");
+const m6 = sliceSay("e6");
+
+assert.ok(!m4.includes('class="re"'), "auto-linked progress receipt right after latest user + event must not render redundant quote bar:\n" + m4);
+assert.ok(!m4.includes('data-copy-open="e4"'), "--no-copy-open receipt must not render copy-open button:\n" + m4);
+
+assert.ok(!m5.includes('class="re"'), "consecutive auto-linked final reply to same latest user must not render redundant quote bar:\n" + m5);
+assert.ok(m5.includes('class="say cont has-copy-open"'), "consecutive auto-linked final reply must keep cont grouping and has-copy-open:\n" + m5);
+assert.ok(m5.includes('data-copy-open="e5"') && m5.includes('data-source-url="https://chat.example.com/m/2"'), "auto-linked final reply must render copy-open button:\n" + m5);
+assert.ok(!m5.includes('class="src-badge'), "auto-linked Collie reply must not duplicate user src-badge:\n" + m5);
+
+assert.ok(m6.includes('class="re"') && m6.includes('data-goto="e1"'), "reply quoting an earlier non-latest user message must still render quote bar:\n" + m6);
+assert.ok(!m6.includes('data-copy-open="e6"'), "reply to non-external earlier message must not render copy-open button:\n" + m6);
+
+console.log("web auto-source reply quote suppression & no-copy-open ok");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node web auto-source reply test failed: %v\n%s", err, out)
+	}
+}

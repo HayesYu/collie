@@ -152,13 +152,15 @@ func TestStaticGzipNegotiationAndBudget(t *testing.T) {
 	// A) the combined five-asset total measures 603.5 KB gzipped (raw
 	// 2497.1 KB, 75.8% reduction) — both UI batches together push past the
 	// old 600 KB edge.
-	// push past the old 600 KB edge. The cap was raised to 620 KB, and then to
+	// push past the old 600 KB edge. The cap was raised to 620 KB, then to
 	// 640 KB after the combined search-jump positioning, generic external source
 	// badge + copy-and-open handoff, thread-drawer title/rail UX, and mobile
 	// keyboard zero-reflow FLIP batches landed together (~625.3 KB gzipped
-	// across the five first-screen assets); it still rejects any accidental
-	// vendor/eager asset regression.
-	const maxBudgetBytes = 640 * 1024
+	// across the five first-screen assets), and to 660 KB after the model
+	// catalog popover retry and lightweight sidebar/command-palette task search
+	// landed (~641.1 KB gzipped); it still rejects any accidental vendor/eager
+	// asset regression.
+	const maxBudgetBytes = 660 * 1024
 	if totalGzBytes > maxBudgetBytes {
 		t.Fatalf("first-screen gzipped transfer = %d bytes (%.1f KB), exceeds %d KB budget", totalGzBytes, float64(totalGzBytes)/1024, maxBudgetBytes/1024)
 	}

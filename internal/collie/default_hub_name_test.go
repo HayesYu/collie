@@ -9,124 +9,140 @@ func TestPickDefaultHubBaseNameTable(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name      string
-		gitName   string
-		gecosName string
-		loginName string
-		hostName  string
-		want      string
+		name string
+		src  defaultNameSources
+		want string
 	}{
 		{
-			name:      "git user.name wins over everything",
-			gitName:   "Li Huanyu",
-			gecosName: "Root,Office",
-			loginName: "root",
-			hostName:  "root-box",
-			want:      "Li Huanyu",
+			name: "git user.name wins over everything",
+			src: defaultNameSources{
+				GitUserName: "Lin Xiao",
+				GECOSName:   "Root,Office",
+				LoginName:   "root",
+				HostName:    "root-box",
+			},
+			want: "Lin Xiao",
 		},
 		{
-			name:      "git empty falls back to GECOS real name before comma",
-			gitName:   "   ",
-			gecosName: "张三,工程部,北京",
-			loginName: "root",
-			hostName:  "host-1",
-			want:      "张三",
+			name: "git empty falls back to GECOS real name before comma",
+			src: defaultNameSources{
+				GitUserName: "   ",
+				GECOSName:   "张三,工程部,北京",
+				LoginName:   "root",
+				HostName:    "host-1",
+			},
+			want: "张三",
 		},
 		{
-			name:      "git generic falls through GECOS then dot-suffix login",
-			gitName:   "root",
-			gecosName: "Administrator",
-			loginName: "lihuanyu.0w0",
-			hostName:  "build-node-42",
-			want:      "lihuanyu",
+			name: "git generic falls through GECOS then dot-suffix login",
+			src: defaultNameSources{
+				GitUserName: "root",
+				GECOSName:   "Administrator",
+				LoginName:   "lin.xia",
+				HostName:    "build-node-42",
+			},
+			want: "lin",
 		},
 		{
-			name:      "generic git and GECOS and login fall back to hostname",
-			gitName:   "admin",
-			gecosName: "ubuntu",
-			loginName: "ec2-user",
-			hostName:  "build-node-42",
-			want:      "build-node-42",
+			name: "generic git and GECOS and login fall back to hostname",
+			src: defaultNameSources{
+				GitUserName: "admin",
+				GECOSName:   "ubuntu",
+				LoginName:   "ec2-user",
+				HostName:    "build-node-42",
+			},
+			want: "build-node-42",
 		},
 		{
-			name:      "hostname .local suffix trimmed",
-			gitName:   "",
-			gecosName: "",
-			loginName: "",
-			hostName:  "MacBook-Pro.local",
-			want:      "MacBook-Pro",
+			name: "hostname .local suffix trimmed",
+			src: defaultNameSources{
+				HostName: "xiaoman-mac.local",
+			},
+			want: "xiaoman-mac",
 		},
 		{
-			name:      "all sources empty or generic yields empty",
-			gitName:   "USER",
-			gecosName: "Admin",
-			loginName: "nobody",
-			hostName:  "localhost",
-			want:      "",
+			name: "macbook family hostname is generic and skipped",
+			src: defaultNameSources{
+				HostName: "MacBook-Pro.local",
+			},
+			want: "",
 		},
 		{
-			name:      "generic exact match is case-insensitive after trim",
-			gitName:   "  GitHub-Runner  ",
-			gecosName: "Tester",
-			loginName: "default",
-			hostName:  "guest",
-			want:      "",
+			name: "all sources empty or generic yields empty",
+			src: defaultNameSources{
+				GitUserName: "USER",
+				GECOSName:   "Admin",
+				LoginName:   "nobody",
+				HostName:    "localhost",
+			},
+			want: "",
 		},
 		{
-			name:      "GECOS comma split trims surrounding spaces",
-			gitName:   "",
-			gecosName: "  Grace Hopper, US Navy  ",
-			loginName: "ghopper",
-			hostName:  "gh",
-			want:      "Grace Hopper",
+			name: "generic exact match is case-insensitive after trim",
+			src: defaultNameSources{
+				GitUserName: "  GitHub-Runner  ",
+				GECOSName:   "Tester",
+				LoginName:   "default",
+				HostName:    "guest",
+			},
+			want: "",
 		},
 		{
-			name:      "plain login without dot suffix kept",
-			gitName:   "",
-			gecosName: "",
-			loginName: "ada",
-			hostName:  "ada-box",
-			want:      "ada",
+			name: "GECOS comma split trims surrounding spaces",
+			src: defaultNameSources{
+				GECOSName: "  Grace Hopper, US Navy  ",
+				LoginName: "ghopper",
+				HostName:  "gh",
+			},
+			want: "Grace Hopper",
 		},
 		{
-			name:      "multi-dot login is not rewritten",
-			gitName:   "",
-			gecosName: "",
-			loginName: "foo.bar.baz",
-			hostName:  "h",
-			want:      "foo.bar.baz",
+			name: "plain login without dot suffix kept",
+			src: defaultNameSources{
+				LoginName: "ada",
+				HostName:  "ada-box",
+			},
+			want: "ada",
 		},
 		{
-			name:      "short numeric dot tag is tidied",
-			gitName:   "",
-			gecosName: "",
-			loginName: "devbox.01",
-			hostName:  "h",
-			want:      "devbox",
+			name: "multi-dot login is not rewritten",
+			src: defaultNameSources{
+				LoginName: "foo.bar.baz",
+				HostName:  "h",
+			},
+			want: "foo.bar.baz",
 		},
 		{
-			name:      "overlong git name is rune-capped",
-			gitName:   strings.Repeat("长", 30),
-			gecosName: "",
-			loginName: "",
-			hostName:  "",
-			want:      strings.Repeat("长", peerDefaultBaseMaxRunes),
+			name: "short numeric dot tag is tidied",
+			src: defaultNameSources{
+				LoginName: "devbox.01",
+				HostName:  "h",
+			},
+			want: "devbox",
 		},
 		{
-			name:      "overlong hostname is rune-capped",
-			gitName:   "",
-			gecosName: "",
-			loginName: "",
-			hostName:  strings.Repeat("h", 40),
-			want:      strings.Repeat("h", peerDefaultBaseMaxRunes),
+			name: "overlong git name is rune-capped",
+			src: defaultNameSources{
+				GitUserName: strings.Repeat("长", 30),
+			},
+			want: strings.Repeat("长", peerDefaultBaseMaxRunes),
 		},
 		{
-			name:      "whitespace-only candidates skipped",
-			gitName:   "\t\n",
-			gecosName: "  ",
-			loginName: "\n",
-			hostName:  "  ",
-			want:      "",
+			name: "overlong hostname is rune-capped",
+			src: defaultNameSources{
+				HostName: strings.Repeat("h", 40),
+			},
+			want: strings.Repeat("h", peerDefaultBaseMaxRunes),
+		},
+		{
+			name: "whitespace-only candidates skipped",
+			src: defaultNameSources{
+				GitUserName: "\t\n",
+				GECOSName:   "  ",
+				LoginName:   "\n",
+				HostName:    "  ",
+			},
+			want: "",
 		},
 	}
 
@@ -134,9 +150,9 @@ func TestPickDefaultHubBaseNameTable(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := pickDefaultHubBaseName(tc.gitName, tc.gecosName, tc.loginName, tc.hostName)
+			got := pickDefaultHubBaseName(tc.src)
 			if got != tc.want {
-				t.Fatalf("pickDefaultHubBaseName() = %q, want %q", got, tc.want)
+				t.Fatalf("pickDefaultHubBaseName(%+v) = %q, want %q", tc.src, got, tc.want)
 			}
 			if r := []rune(got); len(r) > peerDefaultBaseMaxRunes {
 				t.Fatalf("base %q exceeds cap %d runes", got, peerDefaultBaseMaxRunes)
@@ -147,7 +163,7 @@ func TestPickDefaultHubBaseNameTable(t *testing.T) {
 
 func TestFormatDefaultHubDisplayName(t *testing.T) {
 	t.Parallel()
-	if got := formatDefaultHubDisplayName("Li"); got != "Li的边牧" {
+	if got := formatDefaultHubDisplayName("Lin"); got != "Lin的边牧" {
 		t.Fatalf("format with base = %q", got)
 	}
 	if got := formatDefaultHubDisplayName("   "); got != "我的 Collie" {
@@ -163,12 +179,29 @@ func TestFormatDefaultHubDisplayName(t *testing.T) {
 	}
 }
 
+// injectEmptyIdentityProbes forces every external command-backed source to
+// empty so resolver tests depend only on the OS fields they set explicitly.
+func injectEmptyIdentityProbes(t *testing.T) {
+	t.Helper()
+	oldLark := larkUserNameRunner
+	oldGitName := gitUserNameRunner
+	oldGitEmail := gitUserEmailRunner
+	larkUserNameRunner = func() string { return "" }
+	gitUserNameRunner = func() string { return "" }
+	gitUserEmailRunner = func() string { return "" }
+	t.Cleanup(func() {
+		larkUserNameRunner = oldLark
+		gitUserNameRunner = oldGitName
+		gitUserEmailRunner = oldGitEmail
+	})
+}
+
 func TestDefaultHubDisplayNameUsesInjectableGitRunner(t *testing.T) {
 	// The orchestrator must consult the injectable git runner and compose the
-	// suffix; OS sources are real but the injected git value has priority.
-	old := gitUserNameRunner
+	// suffix; the lark/email probes are forced empty so the injected git value
+	// has deterministic priority.
+	injectEmptyIdentityProbes(t)
 	gitUserNameRunner = func() string { return "  林晓  " }
-	t.Cleanup(func() { gitUserNameRunner = old })
 
 	got := defaultHubDisplayName()
 	if got != "林晓的边牧" {
@@ -177,12 +210,10 @@ func TestDefaultHubDisplayNameUsesInjectableGitRunner(t *testing.T) {
 }
 
 func TestDefaultHubDisplayNameNeverReturnsGenericHostname(t *testing.T) {
-	// With git unavailable and the process owner resolvable, the result must
-	// be a composed card name (or the neutral fallback) — never a bare
-	// generic placeholder like "root" / "localhost".
-	old := gitUserNameRunner
-	gitUserNameRunner = func() string { return "" }
-	t.Cleanup(func() { gitUserNameRunner = old })
+	// With all command probes unavailable and the process owner resolvable, the
+	// result must be a composed card name (or the neutral fallback) — never a
+	// bare generic placeholder like "root" / "localhost".
+	injectEmptyIdentityProbes(t)
 
 	got := defaultHubDisplayName()
 	if got == "" {

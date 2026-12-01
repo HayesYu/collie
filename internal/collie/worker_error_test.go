@@ -1,0 +1,661 @@
+package collie
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type workerErrMockPane struct {
+	name   string
+	paneID string
+	wsID   string
+	kind   string
+	status string
+	cwd    string
+	screen string
+}
+
+type workerErrMockHerdr struct {
+	mu       sync.Mutex
+	panes    []workerErrMockPane
+	prompts  []struct{ target, text string }
+	onPrompt func(target, text string)
+}
+
+func (m *workerErrMockHerdr) conn() *herdrConn {
+	return &herdrConn{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				line, err := bufio.NewReader(c2).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID     string         `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				_ = json.Unmarshal(line, &req)
+				res, herr := m.handle(req.Method, req.Params)
+				env := map[string]any{"id": req.ID}
+				if herr != nil {
+					if he, ok := herr.(*HerdrError); ok {
+						env["error"] = he
+					} else {
+						return
+					}
+				} else {
+					env["result"] = res
+				}
+				b, _ := json.Marshal(env)
+				_, _ = c2.Write(append(b, '\n'))
+			}()
+			return c1, nil
+		},
+	}
+}
+
+func (m *workerErrMockHerdr) handle(method string, params map[string]any) (any, error) {
+	m.mu.Lock()
+	switch method {
+	case "workspace.list":
+		wss := make([]map[string]any, 0, len(m.panes))
+		for i, p := range m.panes {
+			wss = append(wss, map[string]any{"workspace_id": p.wsID, "label": p.name, "number": i + 1})
+		}
+		m.mu.Unlock()
+		return map[string]any{"workspaces": wss}, nil
+	case "agent.list":
+		as := make([]map[string]any, 0, len(m.panes))
+		for _, p := range m.panes {
+			as = append(as, map[string]any{
+				"name":              p.name,
+				"pane_id":           p.paneID,
+				"workspace_id":      p.wsID,
+				"agent":             p.kind,
+				"agent_status":      p.status,
+				"cwd":               p.cwd,
+				"interactive_ready": true,
+			})
+		}
+		m.mu.Unlock()
+		return map[string]any{"agents": as}, nil
+	case "pane.list":
+		ps := make([]map[string]any, 0, len(m.panes))
+		for _, p := range m.panes {
+			ps = append(ps, map[string]any{
+				"pane_id":      p.paneID,
+				"workspace_id": p.wsID,
+				"agent":        p.kind,
+				"agent_status": p.status,
+				"cwd":          p.cwd,
+			})
+		}
+		m.mu.Unlock()
+		return map[string]any{"panes": ps}, nil
+	case "agent.get":
+		target, _ := params["target"].(string)
+		for _, p := range m.panes {
+			if p.name == target || p.paneID == target {
+				res := map[string]any{
+					"agent": map[string]any{
+						"agent":        p.kind,
+						"agent_status": p.status,
+						"cwd":          p.cwd,
+					},
+				}
+				m.mu.Unlock()
+				return res, nil
+			}
+		}
+		m.mu.Unlock()
+		return nil, &HerdrError{Code: "not_found", Message: "agent not found"}
+	case "pane.read":
+		pid, _ := params["pane_id"].(string)
+		for _, p := range m.panes {
+			if p.paneID == pid {
+				txt := p.screen
+				m.mu.Unlock()
+				return map[string]any{"read": map[string]any{"text": txt, "revision": 1}}, nil
+			}
+		}
+		m.mu.Unlock()
+		return nil, &HerdrError{Code: "pane_not_found", Message: "pane not found"}
+	case "agent.prompt":
+		target, _ := params["target"].(string)
+		text, _ := params["text"].(string)
+		m.prompts = append(m.prompts, struct{ target, text string }{target: target, text: text})
+		cb := m.onPrompt
+		m.mu.Unlock()
+		if cb != nil {
+			cb(target, text)
+		}
+		return map[string]any{"ok": true}, nil
+	default:
+		m.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	}
+}
+
+func (m *workerErrMockHerdr) setPane(name, status, screen string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.panes {
+		if m.panes[i].name == name {
+			m.panes[i].status = status
+			m.panes[i].screen = screen
+			return
+		}
+	}
+}
+
+func (m *workerErrMockHerdr) promptCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.prompts)
+}
+
+func (m *workerErrMockHerdr) lastPrompt() (string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.prompts) == 0 {
+		return "", ""
+	}
+	p := m.prompts[len(m.prompts)-1]
+	return p.target, p.text
+}
+
+func newWorkerErrTestEnv(t *testing.T, panes []workerErrMockPane) (*Server, *Super, *workerErrMockHerdr) {
+	t.Helper()
+	home := t.TempDir()
+	db, err := openDB(filepath.Join(home, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mock := &workerErrMockHerdr{panes: panes}
+	h := newHerdr(filepath.Join(home, "unused.sock"), "test-host", home)
+	h.local.conn = mock.conn()
+	s := &Server{herdr: h, home: home}
+	st := defaultState(home)
+	st.Settings.WorkerIdleGCMinutes = -1
+	st.Settings.StallMinutes = 0
+	sp := &Super{
+		s:                     s,
+		db:                    db,
+		dir:                   home,
+		st:                    st,
+		subs:                  map[chan struct{}]bool{},
+		routerLaunching:       true, // keep router triggers queued without spawning a real router binary
+		lastScreen:            map[string]screenMark{},
+		transcripts:           map[string]*transcript{},
+		noAgent:               map[string]time.Time{},
+		sayDedup:              map[string]sayReceipt{},
+		workerRetryWaits:      []time.Duration{25 * time.Millisecond, 40 * time.Millisecond},
+		workerFastSettleDelay: 20 * time.Millisecond,
+	}
+	s.sup = sp
+	t.Cleanup(func() {
+		sp.cancelAllWorkerRetries()
+	})
+	return s, sp, mock
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestWorkerAPIErrorDetectionAndClassification(t *testing.T) {
+	t.Parallel()
+
+	retryableCases := []struct {
+		name    string
+		summary string
+		screen  string
+	}{
+		{"claude 502 screen", "Checking files", "⏺ Checking files\n⎿  API Error: 502 {\"error\":{\"message\":\"Bad Gateway\"}}\n❯ "},
+		{"summary 502", "API Error: 502 Bad Gateway", ""},
+		{"summary 503", "⚠ API Error: 503 Service Unavailable", ""},
+		{"summary 504", "API Error: 504 Gateway Timeout", ""},
+		{"summary 429", "■ stream error: unexpected status 429 Too Many Requests", ""},
+		{"upstream stream error", "⚠ upstream stream error: unexpected EOF", ""},
+		{"overloaded", "⎿  API Error: 529 overloaded", ""},
+		{"rate limit", "Error: rate limit exceeded, please retry later", ""},
+		{"service unavailable", "Error: service unavailable", ""},
+		{"connection reset", "⚠ Error: connection reset by peer", ""},
+	}
+	for _, tc := range retryableCases {
+		t.Run("retryable/"+tc.name, func(t *testing.T) {
+			msg := workerSummaryError(tc.summary)
+			if msg == "" {
+				msg = agentStopLine(tc.screen, tc.summary)
+			}
+			if msg == "" {
+				t.Fatalf("expected API error match for summary=%q screen=%q", tc.summary, tc.screen)
+			}
+			cls := classifyWorkerAPIError(msg)
+			if cls.Message == "" || !cls.Retryable {
+				t.Fatalf("classifyWorkerAPIError(%q) = %+v, want retryable=true", msg, cls)
+			}
+		})
+	}
+
+	nonRetryableCases := []struct {
+		name    string
+		summary string
+		screen  string
+	}{
+		{"401 unauthorized", "API Error: 401 Unauthorized", ""},
+		{"403 forbidden", "API Error: 403 Forbidden", ""},
+		{"invalid model", "Error: invalid model \"unknown-v9\"", ""},
+		{"model not found", "⚠ Error: Model not found: provider/missing", ""},
+		{"failed precondition", "⚠ FAILED_PRECONDITION: user location is not supported", ""},
+		{"invalid api key", "⚠ Warning: The provided API key is invalid.", ""},
+		{"usage limit screen", "Working on task", "⏺ Working on task\n  ⎿  You've hit your usage limit · resets 5am\n> "},
+		{"credit balance", "⚠ Credit balance is too low", ""},
+	}
+	for _, tc := range nonRetryableCases {
+		t.Run("non-retryable/"+tc.name, func(t *testing.T) {
+			msg := workerSummaryError(tc.summary)
+			if msg == "" {
+				msg = agentStopLine(tc.screen, tc.summary)
+			}
+			if msg == "" {
+				t.Fatalf("expected API error match for summary=%q screen=%q", tc.summary, tc.screen)
+			}
+			cls := classifyWorkerAPIError(msg)
+			if cls.Message == "" || cls.Retryable {
+				t.Fatalf("classifyWorkerAPIError(%q) = %+v, want retryable=false", msg, cls)
+			}
+		})
+	}
+
+	falsePositiveCases := []struct {
+		name    string
+		summary string
+		screen  string
+	}{
+		{"prose mentioning 502", "我修复了 API Error: 502 被误标成已完成的问题，单测全部通过。", "⏺ 我修复了 API Error: 502 被误标成已完成的问题，单测全部通过。\n❯ "},
+		{"prose mentioning rate limit", "加了 rate limit 中间件，测试通过", "⏺ 加了 rate limit 中间件，测试通过\n> "},
+		{"prose mentioning 401/403", "Fixed 401/403 auth handling and added unit tests.", "⏺ Fixed 401/403 auth handling and added unit tests.\n❯ "},
+		{"tool ENOENT then clean reply", "改好了", "  ⎿  Error: ENOENT no such file\n⏺ 改好了\n> "},
+		{
+			"old 502 before retry prompt then clean reply",
+			"全部测试已通过。",
+			"⎿  API Error: 502 Bad Gateway\n❯ " + workerRetryPrompt + "\n⏺ 全部测试已通过。\n❯ ",
+		},
+	}
+	for _, tc := range falsePositiveCases {
+		t.Run("non-error/"+tc.name, func(t *testing.T) {
+			if got := workerSummaryError(tc.summary); got != "" {
+				t.Fatalf("workerSummaryError(%q) = %q, want empty", tc.summary, got)
+			}
+			if got := agentStopLine(tc.screen, tc.summary); got != "" {
+				t.Fatalf("agentStopLine(%q, %q) = %q, want empty", tc.screen, tc.summary, got)
+			}
+		})
+	}
+}
+
+func TestWorkerAutoRetryRecoversAfterTwoRetries(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+		{name: "wk-recover", paneID: "w1:p1", wsID: "w1", kind: "claude", status: "working", cwd: "/tmp", screen: "Working..."},
+	})
+	sp.st.Workers["wk-recover"] = &Worker{
+		Name: "wk-recover", Kind: "claude", Cwd: "/tmp", Task: "fix parser",
+		Thread: mainThread, PaneID: "w1:p1", WorkspaceID: "w1",
+		CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+	}
+
+	// Turn 1 hits transient 502 -> enters retrying (attempt 1/2), never "done", 0 router triggers.
+	mock.setPane("wk-recover", "done", "⏺ Reading file\n⎿  API Error: 502 Bad Gateway\n❯ ")
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	w := sp.st.Workers["wk-recover"]
+	if w.Status != "retrying" || w.RetryCount != 1 || !strings.Contains(w.LastError, "502") {
+		t.Fatalf("after 1st 502: status=%q retry=%d last_error=%q", w.Status, w.RetryCount, w.LastError)
+	}
+	if len(sp.st.Triggers) != 0 {
+		t.Fatalf("expected 0 router triggers during retry backoff, got %d", len(sp.st.Triggers))
+	}
+	sp.mu.Unlock()
+
+	// Subsequent ticks while herdr still reports "done" must preserve "retrying" and /api/state must overlay it.
+	sp.tick(ctx)
+	st := s.state(ctx)
+	if len(st.Agents) != 1 || st.Agents[0].Status != "retrying" || !strings.Contains(st.Agents[0].LastError, "502") {
+		t.Fatalf("/api/state during retry = %+v, want status=retrying with 502 last_error", st.Agents)
+	}
+
+	// Wait for retry #1 prompt.
+	waitUntil(t, 2*time.Second, "retry #1 prompt", func() bool { return mock.promptCount() == 1 })
+	tgt, promptTxt := mock.lastPrompt()
+	if (tgt != "wk-recover" && tgt != "w1:p1") || !strings.Contains(promptTxt, workerRetryMark) {
+		t.Fatalf("retry #1 prompt = (%q, %q)", tgt, promptTxt)
+	}
+
+	// Retry #1 starts working, then hits transient 429 -> enters retrying (attempt 2/2).
+	mock.setPane("wk-recover", "working", "❯ "+workerRetryPrompt+"\nThinking...")
+	sp.tick(ctx)
+	sp.mu.Lock()
+	if w.Status != "working" || w.RetryCount != 1 {
+		t.Fatalf("during retry #1 work: status=%q retry=%d, want working/1", w.Status, w.RetryCount)
+	}
+	sp.mu.Unlock()
+
+	mock.setPane("wk-recover", "idle", "❯ "+workerRetryPrompt+"\n■ stream error: unexpected status 429 Too Many Requests\n❯ ")
+	sp.tick(ctx)
+	sp.mu.Lock()
+	if w.Status != "retrying" || w.RetryCount != 2 || !strings.Contains(w.LastError, "429") {
+		t.Fatalf("after 2nd transient error: status=%q retry=%d last_error=%q", w.Status, w.RetryCount, w.LastError)
+	}
+	if len(sp.st.Triggers) != 0 {
+		t.Fatalf("expected 0 router triggers before retry #2 completes, got %d", len(sp.st.Triggers))
+	}
+	sp.mu.Unlock()
+
+	// Wait for retry #2 prompt, then succeed cleanly with non-error output.
+	waitUntil(t, 2*time.Second, "retry #2 prompt", func() bool { return mock.promptCount() == 2 })
+	mock.setPane("wk-recover", "working", "❯ "+workerRetryPrompt+"\nRunning tests...")
+	sp.tick(ctx)
+	mock.setPane("wk-recover", "done", "■ stream error: unexpected status 429 Too Many Requests\n❯ "+workerRetryPrompt+"\n⏺ All 14 unit tests passed.\n❯ ")
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if w.Status != "done" || w.RetryCount != 0 || w.LastError != "" {
+		t.Fatalf("after recovery: status=%q retry=%d last_error=%q, want done/0/empty", w.Status, w.RetryCount, w.LastError)
+	}
+	if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "finished a turn") {
+		t.Fatalf("expected 1 normal turn-finished trigger, got %+v", sp.st.Triggers)
+	}
+	for _, e := range sp.st.Entries {
+		if e.Tone == "error" {
+			t.Fatalf("unexpected error timeline entry after recovery: %+v", e)
+		}
+	}
+}
+
+func TestWorkerAutoRetryExhaustedMarksErrorAndNotifiesRouter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+		{name: "wk-exhaust", paneID: "w2:p1", wsID: "w2", kind: "codex", status: "working", cwd: "/tmp", screen: "Working..."},
+	})
+	sp.st.Workers["wk-exhaust"] = &Worker{
+		Name: "wk-exhaust", Kind: "codex", Cwd: "/tmp", Task: "run audit",
+		Thread: mainThread, PaneID: "w2:p1", WorkspaceID: "w2",
+		CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+	}
+
+	// Failure #0 (502) -> retry #1.
+	mock.setPane("wk-exhaust", "done", "■ stream error: unexpected status 502 Bad Gateway\n❯ ")
+	sp.tick(ctx)
+	waitUntil(t, 2*time.Second, "retry #1", func() bool { return mock.promptCount() == 1 })
+
+	// Retry #1 works and fails (503) -> retry #2.
+	mock.setPane("wk-exhaust", "working", "❯ "+workerRetryPrompt+"\n...")
+	sp.tick(ctx)
+	mock.setPane("wk-exhaust", "done", "❯ "+workerRetryPrompt+"\nAPI Error: 503 Service Unavailable\n❯ ")
+	sp.tick(ctx)
+	waitUntil(t, 2*time.Second, "retry #2", func() bool { return mock.promptCount() == 2 })
+
+	// Retry #2 works and fails (504) -> exhausted, must become explicit "error" and notify router.
+	mock.setPane("wk-exhaust", "working", "❯ "+workerRetryPrompt+"\n...")
+	sp.tick(ctx)
+	mock.setPane("wk-exhaust", "done", "❯ "+workerRetryPrompt+"\nAPI Error: 504 Gateway Timeout\n❯ ")
+	sp.tick(ctx)
+
+	// Wait a bit longer than another backoff interval to ensure NO 3rd retry is scheduled.
+	time.Sleep(80 * time.Millisecond)
+	if got := mock.promptCount(); got != 2 {
+		t.Fatalf("expected exactly 2 retries (no loop), got %d", got)
+	}
+
+	// Repeated ticks with herdr reporting "done" or "idle" must NEVER clear "error".
+	sp.tick(ctx)
+	mock.setPane("wk-exhaust", "idle", "❯ "+workerRetryPrompt+"\nAPI Error: 504 Gateway Timeout\n❯ ")
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	w := sp.st.Workers["wk-exhaust"]
+	if w.Status != "error" || w.RetryCount != 2 || !strings.Contains(w.LastError, "504") {
+		t.Fatalf("after exhaustion: status=%q retry=%d last_error=%q", w.Status, w.RetryCount, w.LastError)
+	}
+	if len(sp.st.Triggers) != 1 {
+		t.Fatalf("expected 1 router error trigger, got %d: %+v", len(sp.st.Triggers), sp.st.Triggers)
+	}
+	trigText := sp.st.Triggers[0].Text
+	if !strings.Contains(trigText, "stopped on an error") || !strings.Contains(trigText, "504") || !strings.Contains(trigText, "after 2 automatic retries") {
+		t.Fatalf("unexpected router trigger text: %q", trigText)
+	}
+	hasErrEntry := false
+	for _, e := range sp.st.Entries {
+		if e.Tone == "error" && e.Ref == "wk-exhaust" && strings.Contains(e.Text, "504") {
+			hasErrEntry = true
+		}
+	}
+	sp.mu.Unlock()
+	if !hasErrEntry {
+		t.Fatalf("expected visible error timeline entry for wk-exhaust")
+	}
+
+	// Both /api/state and /api/super must surface status="error" and last_error.
+	st := s.state(ctx)
+	if len(st.Agents) != 1 || st.Agents[0].Status != "error" || !strings.Contains(st.Agents[0].LastError, "504") {
+		t.Fatalf("/api/state = %+v, want error with 504", st.Agents)
+	}
+	sv := s.superState(ctx)
+	if len(sv.Workers) != 1 || sv.Workers[0].Status != "error" || !strings.Contains(sv.Workers[0].LastError, "504") {
+		t.Fatalf("/api/super workers = %+v, want error with 504", sv.Workers)
+	}
+}
+
+func TestWorkerNonRetryableErrorMarksErrorImmediatelyWithoutRetry(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		screen string
+		want   string
+	}{
+		{"401 unauthorized", "⎿  API Error: 401 Unauthorized\n❯ ", "401"},
+		{"403 forbidden", "⎿  API Error: 403 Forbidden\n❯ ", "403"},
+		{"invalid model", "⚠ Error: invalid model \"nonexistent-v9\"\n❯ ", "invalid model"},
+		{"failed precondition", "⚠ FAILED_PRECONDITION: request precondition not met\n❯ ", "FAILED_PRECONDITION"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			s, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+				{name: "wk-perm", paneID: "w3:p1", wsID: "w3", kind: "claude", status: "working", cwd: "/tmp", screen: "Working..."},
+			})
+			sp.st.Workers["wk-perm"] = &Worker{
+				Name: "wk-perm", Kind: "claude", Cwd: "/tmp", Task: "check api",
+				Thread: mainThread, PaneID: "w3:p1", WorkspaceID: "w3",
+				CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+			}
+
+			mock.setPane("wk-perm", "done", tc.screen)
+			sp.tick(ctx)
+			time.Sleep(60 * time.Millisecond)
+
+			if got := mock.promptCount(); got != 0 {
+				t.Fatalf("non-retryable error %q triggered %d retries, want 0", tc.name, got)
+			}
+			sp.mu.Lock()
+			w := sp.st.Workers["wk-perm"]
+			if w.Status != "error" || w.RetryCount != 0 || !strings.Contains(w.LastError, tc.want) {
+				t.Fatalf("worker state = (status=%q retry=%d last_error=%q), want error/0/%q", w.Status, w.RetryCount, w.LastError, tc.want)
+			}
+			if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, tc.want) {
+				t.Fatalf("expected immediate router trigger containing %q, got %+v", tc.want, sp.st.Triggers)
+			}
+			sp.mu.Unlock()
+
+			st := s.state(ctx)
+			if len(st.Agents) != 1 || st.Agents[0].Status != "error" {
+				t.Fatalf("/api/state = %+v, want status=error", st.Agents)
+			}
+		})
+	}
+}
+
+func TestWorkerNormalReportRemainsDone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+		{name: "wk-ok", paneID: "w4:p1", wsID: "w4", kind: "claude", status: "working", cwd: "/tmp", screen: "Working..."},
+	})
+	sp.st.Workers["wk-ok"] = &Worker{
+		Name: "wk-ok", Kind: "claude", Cwd: "/tmp", Task: "fix 502 retry handling",
+		Thread: mainThread, PaneID: "w4:p1", WorkspaceID: "w4",
+		CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+	}
+
+	// Worker calls `collie report` cleanly, then settles to "done" even though
+	// its screen discusses 502/429 test output.
+	if err := sp.Report("wk-ok", "Fixed 502 and 429 retry handling; all tests passed."); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	mock.setPane("wk-ok", "done", "PASS TestWorker502\nAPI Error: 502 mock\n❯ ")
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	w := sp.st.Workers["wk-ok"]
+	if w.Status != "done" || w.LastError != "" || w.RetryCount != 0 {
+		t.Fatalf("reported worker = (status=%q retry=%d last_error=%q), want done/0/empty", w.Status, w.RetryCount, w.LastError)
+	}
+	for _, e := range sp.st.Entries {
+		if e.Tone == "error" {
+			t.Fatalf("unexpected error entry after normal report: %+v", e)
+		}
+	}
+	sp.mu.Unlock()
+
+	if mock.promptCount() != 0 {
+		t.Fatalf("reported worker triggered %d retries, want 0", mock.promptCount())
+	}
+	st := s.state(ctx)
+	if len(st.Agents) != 1 || st.Agents[0].Status != "done" {
+		t.Fatalf("/api/state = %+v, want status=done", st.Agents)
+	}
+}
+
+func TestWorkerErrorFrontendContract(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	root := filepath.Join("..", "..")
+	for _, pair := range [][2]string{
+		{"web/app.js", "docs/demo/app.js"},
+		{"web/app.css", "docs/demo/app.css"},
+		{"web/i18n.js", "docs/demo/i18n.js"},
+	} {
+		if _, err := os.Stat(filepath.Join(root, pair[1])); err != nil {
+			t.Fatalf("%s missing: %v", pair[1], err)
+		}
+	}
+
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
+
+// 1. Bilingual status copy & event localization contracts
+for (const lang of ["zh", "en"]) {
+  const storage = new Map([["collie.lang", lang]]);
+  const win = {
+    navigator: { language: lang === "zh" ? "zh-CN" : "en-US", languages: [lang] },
+    localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    document: { documentElement: { lang: "", dataset: {}, setAttribute() {}, getAttribute() { return null; } }, querySelectorAll: () => [], querySelector: () => null, getElementById: () => null },
+    addEventListener() {}, dispatchEvent() {}, console, Math, Date, JSON, Set, Map, RegExp, Object, Array, String, Number, Boolean, Error,
+  };
+  win.window = win;
+  win.globalThis = win;
+  vm.runInNewContext(i18nSrc, win, { filename: "web/i18n.js" });
+  const I = win.CollieI18n;
+  if (lang === "zh") {
+    assert.equal(I.t("st.error"), "出错");
+    assert.equal(I.t("st.retrying"), "重试中");
+    assert.equal(I.t("st.done"), "已完成");
+    assert.equal(I.t("worker.errorToast", { title: "w1" }), "w1 已出错");
+  } else {
+    assert.equal(I.t("st.error"), "Error");
+    assert.equal(I.t("st.retrying"), "Retrying");
+    assert.equal(I.t("st.done"), "Done");
+    assert.equal(I.t("worker.errorToast", { title: "w1" }), "w1 errored");
+    assert.equal(
+      I.localizeEventText("wk-1 出错了（已自动重试 2 次）：API Error: 502 Bad Gateway", "en"),
+      "wk-1 errored (after 2 auto-retries): API Error: 502 Bad Gateway",
+    );
+  }
+}
+
+// 2. CSS distinct visual rules for error / retrying vs done (including forced-colors fallback)
+for (const token of [
+  ".dot.error {",
+  ".dot.retrying {",
+  ".status.error {",
+  ".status.retrying {",
+  ".sr-dot.error {",
+  ".item.is-error {",
+  ".item .name .item-st-badge.is-error {",
+  ".chip.is-error {",
+  ".td-worker.is-error {",
+  'a.worker-link[data-worker-status="error"]',
+]) {
+  assert.ok(cssSrc.includes(token), "web/app.css missing " + token);
+  assert.ok(demoCssSrc.includes(token), "docs/demo/app.css out of sync for " + token);
+}
+
+// 3. Frontend status precedence: never let raw "done"/"idle" agent status hide worker "error"/"retrying"
+assert.ok(appSrc.includes("function resolveEffectiveWorkerStatus("), "resolveEffectiveWorkerStatus helper required");
+assert.ok(appSrc.includes("function effectiveAgentStatus("), "effectiveAgentStatus helper required");
+assert.ok(appSrc.includes('error: "出错", retrying: "重试中"'), "STATUS_ZH must define error & retrying");
+
+const fnMatch = appSrc.match(/const isErrorLikeStatus[\s\S]*?function resolveEffectiveWorkerStatus\(w, liveAgent\)\s*\{[\s\S]*?\n  \}/);
+assert.ok(fnMatch, "resolveEffectiveWorkerStatus body found");
+const resolver = vm.runInNewContext("(function(){\n" + fnMatch[0] + "\nreturn resolveEffectiveWorkerStatus;\n})()");
+assert.equal(resolver({ status: "error", ended: false }, { status: "done" }), "error");
+assert.equal(resolver({ status: "error", ended: false }, { status: "idle" }), "error");
+assert.equal(resolver({ status: "retrying", ended: false }, { status: "done" }), "retrying");
+assert.equal(resolver({ status: "error", ended: false }, { status: "working" }), "working");
+assert.equal(resolver({ status: "done", ended: false }, { status: "done" }), "done");
+assert.equal(resolver({ status: "error", ended: true }, null), "error");
+`
+	cmd := exec.Command("node", "-e", script)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("frontend contract failed: %v\n%s", err, string(out))
+	}
+}

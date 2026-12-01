@@ -17,7 +17,12 @@ import (
 //	(b) the Integrations advanced area is the sole home for those channels and
 //	    the ultra-light "Feishu bot is managing pushes" note switches on only
 //	    when a Feishu integration reports a connected long connection, in both
-//	    Chinese and English.
+//	    Chinese and English;
+//	(b2) the minimal "Always notify / 始终推送" switch (#t17167) renders with
+//	    the exact restrained bilingual copy, the shared switch markup and the
+//	    persisted always_notify aria state;
+//	(c) the Settings autosave payload still carries every persisted channel
+//	    value (including always_notify) through.
 //
 // The repo has no JS toolchain, so — like i18n_test.go / v0295_test.go — the
 // contract runs the real web/i18n.js + web/app.js inside a Node VM with a
@@ -141,6 +146,7 @@ let baseSettings = {
   router_kind: "claude", router_args: [], router_model: "", router_effort: "",
   worker_kind: "claude", worker_cwd: "~", worker_model: "", worker_effort: "", worker_machine: "",
   notify_lark: true, notify_webhook: "https://open.feishu.cn/open-apis/bot/v2/hook/regression",
+  always_notify: false,
   notify_level: "quiet", reply_chars: 200, stall_minutes: 0, rotate_pct: 50, dream_at: "07:00",
   paused: false, ask_permissions: true,
   morning_brief: { enabled: false, at: "09:00" },
@@ -282,10 +288,31 @@ async function waitFor(pred, timeoutMs) {
   assert.ok(html.includes("The Feishu bot handles pushes now — fallback only"), "en managed note copy missing");
   I18n.setLang("zh");
 
+  // ── (b2) Minimal "Always notify" switch (#t17167): exact restrained copy,
+  //         shared switch markup, persisted aria state, bilingual. ──
+  html = T.integrationsHTML(payload(feishuConnected, { notify_lark: true, notify_webhook: "https://example/hook", always_notify: true }), peers);
+  assert.ok(html.includes("data-int-adv-always"), "always-notify switch must render in the advanced area");
+  assert.ok(html.includes('class="switch" role="switch" aria-checked="true" aria-label="始终推送" data-int-adv-always'),
+    "zh always switch must reuse the shared switch markup and reflect always_notify=true");
+  assert.ok(html.includes(">始终推送<"), "zh title must be the minimal 始终推送");
+  assert.ok(html.includes("Web 在线时也推送"), "zh subtitle must be the one-line Web-active hint");
+
+  html = T.integrationsHTML(payload([], { notify_lark: false, notify_webhook: "", always_notify: false }), peers);
+  assert.ok(html.includes('aria-checked="false" aria-label="始终推送" data-int-adv-always'),
+    "always switch must render off (aria-checked=false) when always_notify is false/absent");
+
+  I18n.setLang("en");
+  html = T.integrationsHTML(payload(feishuConnected, { notify_lark: true, always_notify: true }), peers);
+  assert.ok(html.includes('class="switch" role="switch" aria-checked="true" aria-label="Always notify" data-int-adv-always'),
+    "en always switch aria-label/state missing");
+  assert.ok(html.includes(">Always notify<"), "en title must be the minimal Always notify");
+  assert.ok(html.includes("Also notify when Web is active"), "en subtitle copy missing");
+  I18n.setLang("zh");
+
   // ── (c) Settings autosave must passthrough persisted channels with no form controls ──
   const WEBHOOK = "https://open.feishu.cn/open-apis/bot/v2/hook/regression";
   const form1 = fakeForm({ notify_level: ctrl("quiet") });
-  const initial1 = Object.assign({}, baseSettings, { notify_lark: true, notify_webhook: WEBHOOK, notify_level: "quiet" });
+  const initial1 = Object.assign({}, baseSettings, { notify_lark: true, notify_webhook: WEBHOOK, notify_level: "quiet", always_notify: true });
   const saver1 = T.createSettingsAutoSaver(form1, initial1); // construction runs collect(): must not touch missing controls
   form1.notify_level.value = "normal";
   const before1 = postBodies.length;
@@ -295,11 +322,12 @@ async function waitFor(pred, timeoutMs) {
   const sent1 = JSON.parse(postBodies[postBodies.length - 1]);
   assert.equal(sent1.settings.notify_lark, true, "Settings save must passthrough notify_lark=true");
   assert.equal(sent1.settings.notify_webhook, WEBHOOK, "Settings save must passthrough notify_webhook unchanged");
+  assert.equal(sent1.settings.always_notify, true, "Settings save must passthrough always_notify=true");
   assert.equal(sent1.settings.notify_level, "normal", "the changed notify_level must still be sent");
 
   // Falsy channel values must round-trip as false / "" rather than being dropped.
   const form2 = fakeForm({ reply_chars: ctrl("200") });
-  const initial2 = Object.assign({}, baseSettings, { notify_lark: false, notify_webhook: "", reply_chars: 200 });
+  const initial2 = Object.assign({}, baseSettings, { notify_lark: false, notify_webhook: "", reply_chars: 200, always_notify: false });
   const saver2 = T.createSettingsAutoSaver(form2, initial2);
   form2.reply_chars.value = "321";
   const before2 = postBodies.length;
@@ -308,6 +336,7 @@ async function waitFor(pred, timeoutMs) {
   const sent2 = JSON.parse(postBodies[postBodies.length - 1]);
   assert.equal(sent2.settings.notify_lark, false, "Settings save must passthrough notify_lark=false");
   assert.equal(sent2.settings.notify_webhook, "", "Settings save must passthrough empty notify_webhook");
+  assert.equal(sent2.settings.always_notify, false, "Settings save must passthrough always_notify=false");
   assert.equal(sent2.settings.reply_chars, 321, "unrelated changed field must still be sent");
 
   // Let the fire-and-forget post-save refresh chain (renderSide/renderTarget) settle.

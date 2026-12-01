@@ -1275,27 +1275,36 @@ func TestFeishuReadCursorAckAndUnquotedReplySync(t *testing.T) {
 		t.Fatalf("LastReadEntryID after pick_opt = %q, want %q (> %q)", got, optCard.ID, chkNew.ID)
 	}
 
-	// 4) Unquoted Feishu text reply right after an --opt card must NOT clear
-	// pending or gray-patch the card; an explicit dismiss/option/quote resolves it.
+	// 4) #t17337 Rule 2: unquoted Feishu text right after an immediate <5m --opt
+	// card gently recedes ONLY that card out of pending (Pick.State="receded")
+	// WITHOUT gray-patching the Feishu card so its buttons stay clickable;
+	// an earlier async --opt stays pending, and explicit dismiss still gray-patches.
+	optAsyncOld, _ := sp.Reply(mainThread, "异步旧问题：要归档日志吗？", "", []string{"归档", "保留"}, false)
 	optDirect, _ := sp.Reply(mainThread, "日志级别要调回 info 吗？", "", []string{"调回 info", "保持 debug"}, false)
 	optDirectMsgID := waitMapping(optDirect.ID)
 	sendP2P("evt_rc_direct_opt", "om_rc_direct_opt", "顺便查下今天的构建状态")
 	sp.mu.Lock()
 	pendAfterUnquoted := sp.pendingLocked(time.Now())
+	optDirectPick := sp.findEntryLocked(optDirect.ID).Pick
 	sp.mu.Unlock()
-	if len(pendAfterUnquoted) != 1 || pendAfterUnquoted[0].ID != optDirect.ID {
-		t.Fatalf("unquoted Feishu text must keep --opt card pending, got %+v", pendAfterUnquoted)
+	if len(pendAfterUnquoted) != 1 || pendAfterUnquoted[0].ID != optAsyncOld.ID {
+		t.Fatalf("unquoted Feishu text must recede only immediate optDirect and keep optAsyncOld pending, got %+v", pendAfterUnquoted)
+	}
+	if optDirectPick == nil || optDirectPick.State != PickStateReceded {
+		t.Fatalf("optDirect.Pick = %+v, want state=%q", optDirectPick, PickStateReceded)
 	}
 	time.Sleep(80 * time.Millisecond)
 	ff.mu.Lock()
 	for _, c := range ff.calls {
 		if c.Method == http.MethodPatch && c.Path == "/open-apis/im/v1/messages/"+optDirectMsgID {
 			ff.mu.Unlock()
-			t.Fatalf("unquoted Feishu text must NOT gray-patch --opt card: %s", extractCardContent(c.Body))
+			t.Fatalf("soft-receded Feishu card must NOT be gray-patched (buttons stay clickable): %s", extractCardContent(c.Body))
 		}
 	}
 	ff.mu.Unlock()
-	// Dismissing optDirect resolves it and gray-patches the Feishu card cleanly.
+	// Dismissing optDirect (even from receded) resolves it and gray-patches the Feishu card cleanly;
+	// also dismiss optAsyncOld so stage 5 starts with clean pending.
+	sp.Dismiss(optAsyncOld.ID)
 	sp.Dismiss(optDirect.ID)
 	patchOpt := ff.waitForCall(t, func(c fakeFeishuCall) bool {
 		return c.Method == http.MethodPatch && c.Path == "/open-apis/im/v1/messages/"+optDirectMsgID

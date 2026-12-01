@@ -199,20 +199,22 @@ vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
   assert.equal(tReset.hidden, true);
   assert.equal(tToggle.classList.contains("is-override"), false);
 
-  // 3) Unquoted sendSuper must NOT optimistically clear pending --opt card
+  // 3) #t17337 Rule 2 guard: unquoted sendSuper recedes ONLY an immediately
+  //    preceding <5m --opt card; >5m --opt and earlier async cards stay pending.
   const nowIso = new Date().toISOString();
+  const oldIso = new Date(Date.now() - 6 * 60 * 1000).toISOString();
   const entries = [
-    { id: "e1", role: "collie", text: "要直接合并吗？", at: nowIso, options: ["合并", "再看看"] },
+    { id: "e1", role: "collie", text: "要直接合并吗？", at: oldIso, options: ["合并", "再看看"] },
   ];
   T.setSup({
     router: { alive: true, status: "idle" },
     entries,
-    pending: [{ id: "e1", at: nowIso, summary: "要直接合并吗？", options: ["合并", "再看看"] }],
+    pending: [{ id: "e1", at: oldIso, summary: "要直接合并吗？", options: ["合并", "再看看"] }],
     pinned: [],
     workers: [],
   });
   await T.sendSuper("顺便帮我查下另一个报错", null, false);
-  assert.equal(T.activePending().length, 1, "unquoted sendSuper must keep --opt pending");
+  assert.equal(T.activePending().length, 1, "unquoted sendSuper must keep >5m --opt pending");
   assert.equal(T.activePending()[0].id, "e1");
   const lastSay = fetchLog.filter((x) => x.url === "/api/super/say").pop();
   assert.equal(lastSay.body.kind, "", "reset dispatch bar must send empty kind");

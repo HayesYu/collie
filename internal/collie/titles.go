@@ -187,13 +187,15 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 				}
 			}
 			t = s.agyTitle(sess)
-		case "doubao", "cursor", "pi", "omp":
-			if meta, ok := readACPPaneMeta(s.bridgeTranscriptDir(kind), local); ok {
-				if sess == "" {
-					sess = meta.SessionID
-				}
-				if meta.Title != "" {
-					t = meta.Title
+		default:
+			if kind != "" && kind != "claude" {
+				if meta, ok := readACPPaneMeta(s.bridgeTranscriptDir(kind), local); ok {
+					if sess == "" {
+						sess = meta.SessionID
+					}
+					if meta.Title != "" {
+						t = meta.Title
+					}
 				}
 			}
 		}

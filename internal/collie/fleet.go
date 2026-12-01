@@ -18,13 +18,18 @@ import (
 type Machine struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
-	OS   string `json:"os,omitempty"`
+	// Alias is the human-chosen display name; "" falls back to Name (the
+	// node-reported hostname). It never participates in routing or identity.
+	Alias string `json:"alias,omitempty"`
+	OS    string `json:"os,omitempty"`
 	// Version of collie it runs; "" for nodes from before v0.2.5.
 	Version string `json:"version,omitempty"`
 	// Agents it has installed (herdr kinds); nil when not known.
 	Agents []string `json:"agents"`
-	Home   string   `json:"home,omitempty"`
-	Bin    string   `json:"-"`
+	// PluginAgents are installed standalone local plugin IDs (~/.collie/agents/*.json).
+	PluginAgents []string `json:"plugin_agents,omitempty"`
+	Home         string   `json:"home,omitempty"`
+	Bin          string   `json:"-"`
 	// ClaudeBin is how its claude sessions run collie when they cannot use
 	// Bin: under claude-sg they live in a container that has a relay shim
 	// on its PATH instead. "" means Bin.
@@ -63,6 +68,12 @@ type Herdr struct {
 	named     map[string]string // pane id → name
 	saveNames func(map[string]string)
 
+	// aliases remembers human-chosen computer display names keyed by machine
+	// id ("" is the hub's own machine). The raw hostname in Machine.Name is
+	// untouched and stays available as the secondary/tooltip name.
+	aliases     map[string]string
+	saveAliases func(map[string]string)
+
 	// runs: the model and effort Collie started an agent with ("" = the
 	// agent's own default), by pane id. What it runs now may differ if the
 	// human switched models inside the agent.
@@ -79,6 +90,7 @@ func newHerdr(socket, hostname, home string) *Herdr {
 		remote:     map[string]*Machine{},
 		names:      map[string]string{},
 		named:      map[string]string{},
+		aliases:    map[string]string{},
 		runs:       map[string][2]string{},
 		asks:       map[string]askCheck{},
 		lastListOK: map[string]bool{},
@@ -260,6 +272,46 @@ func (h *Herdr) persistNamesLocked() {
 	h.saveNames(cp)
 }
 
+// LoadMachineAliases restores custom computer display names (keyed by machine
+// id, "" = the hub itself) and installs the persistence callback.
+func (h *Herdr) LoadMachineAliases(m map[string]string, save func(map[string]string)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for k, v := range m {
+		h.aliases[k] = v
+	}
+	h.saveAliases = save
+}
+
+// MachineAlias returns the custom display name for machine id ("" = hub).
+// It returns "" when no alias is set, so callers fall back to Machine.Name.
+func (h *Herdr) MachineAlias(id string) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.aliases[id]
+}
+
+// SetMachineAlias stores a custom display name for machine id. An empty alias
+// deletes the entry and restores the reported hostname. The map is copied
+// before the persistence callback runs (which may take the DB lock).
+func (h *Herdr) SetMachineAlias(id, alias string) {
+	h.mu.Lock()
+	if alias == "" {
+		delete(h.aliases, id)
+	} else {
+		h.aliases[id] = alias
+	}
+	cp := make(map[string]string, len(h.aliases))
+	for k, v := range h.aliases {
+		cp[k] = v
+	}
+	save := h.saveAliases
+	h.mu.Unlock()
+	if save != nil {
+		save(cp)
+	}
+}
+
 // split turns "w1:p1@mac" into ("w1:p1", "mac").
 func split(id string) (local, machine string) {
 	if i := strings.LastIndexByte(id, '@'); i >= 0 {
@@ -295,9 +347,13 @@ func (h *Herdr) Machines() []Machine {
 	out := []Machine{*h.local}
 	out[0].Version = version
 	out[0].Agents = localAgents(h.local.Home, false)
+	out[0].PluginAgents = localPluginAgentIDs(localPluginDirForHome(h.local.Home), h.local.Home)
+	out[0].Alias = h.aliases[""]
 	var rs []Machine
 	for _, m := range h.remote {
-		rs = append(rs, *m)
+		cp := *m
+		cp.Alias = h.aliases[m.ID]
+		rs = append(rs, cp)
 	}
 	sort.Slice(rs, func(i, j int) bool { return rs[i].Name < rs[j].Name })
 	return append(out, rs...)

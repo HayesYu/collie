@@ -385,7 +385,7 @@ func TestIPv6LoopbackListenCLIAndLocalUI(t *testing.T) {
 	// startLocalUI bound to [::1]:0 forwarding to IPv6 hub.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	uiURL := startLocalUI(ctx, "[::1]:0", base)
+	uiURL := startLocalUI(ctx, "[::1]:0", nodeConfig{Hub: base})
 	if !strings.HasPrefix(uiURL, "http://[::1]:") {
 		t.Fatalf("startLocalUI([::1]:0) = %q", uiURL)
 	}

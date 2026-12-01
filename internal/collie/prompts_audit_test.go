@@ -247,9 +247,10 @@ func TestWriteRouterFilesInjectsPermissionsDefaultsAndOpenSourceClean(t *testing
 			t.Fatalf("ROUTER.md must not contain leftover %q", bad)
 		}
 	}
-	// Slimming check: rendered ROUTER.md stays well under 12.5 KB (down from ~17 KB).
-	if len(b) > 12500 {
-		t.Fatalf("ROUTER.md size = %d bytes, expected <= 12500 bytes after slimming", len(b))
+	// Size guard: rendered ROUTER.md stays under 13 KB (slimmed from ~17 KB; the
+	// #t17280 --check/--opt follow-up clarification added a compact two-case rule).
+	if len(b) > 13000 {
+		t.Fatalf("ROUTER.md size = %d bytes, expected <= 13000 bytes after slimming", len(b))
 	}
 
 	// 2. AskPermissions=true updates ROUTER.md permissions mode to ask-before-tool.

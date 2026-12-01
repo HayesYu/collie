@@ -523,7 +523,7 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { renderMemoryHTML, renderMemCrewHTML, inboxHTML, timersHTML, syncInboxOverflow, setupInboxInfiniteScroll, selectInboxThread, openAuto, loadAuto, autoCache, getInboxLimit: () => inboxRenderLimit, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getBody: () => $(\"#auto-body\") };\n})();"
+  "  globalThis.__test = { renderMemoryHTML, renderMemCrewHTML, inboxHTML, timersHTML, recommendedRoutinesHTML, syncInboxOverflow, setupInboxInfiniteScroll, selectInboxThread, openAuto, loadAuto, autoCache, getInboxLimit: () => inboxRenderLimit, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getBody: () => $(\"#auto-body\") };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -570,6 +570,36 @@ assert.ok(sumRes.html.includes("350 件"), "lazy done section must show accurate
 const tmHtml = T.timersHTML([{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }], { endedCount: 120, endedHasMore: true, endedList: [], endedLoaded: false });
 assert.ok(tmHtml.includes('data-ended-lazy="1"') && tmHtml.includes("120 个"), "timers must defer ended rows when ended_count > 0");
 assert.equal((tmHtml.match(/class="tm-row is-ended"/g) || []).length, 0, "0 ended timer rows should render before expand");
+
+// 3a) Recommended official-routine partition renders inside the Timers tab with
+//     all seven field names, bilingual fallbacks and safe defaults (no routines opt).
+assert.ok(tmHtml.includes('id="tm-recommended"') && tmHtml.includes('id="tm-rec-title"'), "timers HTML must mount the Recommended section");
+assert.ok(tmHtml.includes("推荐定时") && tmHtml.includes("每日晨报") && tmHtml.includes("每周复盘") && tmHtml.includes("滞留事项轻提醒"), "recommended section must carry the full zh routine copy");
+assert.ok(tmHtml.includes('class="tm-custom-title"') && tmHtml.includes("自定义定时"), "custom timers must keep a partition heading");
+for (const name of ["morning_brief_enabled", "morning_brief_at", "weekly_review_enabled", "weekly_review_day", "weekly_review_at", "stale_follow_enabled", "stale_follow_at"]) {
+  assert.equal((tmHtml.match(new RegExp('name="' + name + '"', "g")) || []).length, 1, "recommended field " + name + " must render exactly once");
+}
+assert.ok(!/id="routine-morning-enabled"[^>]*\bchecked/.test(tmHtml), "cold default morning switch must be off");
+assert.ok(!/id="routine-weekly-enabled"[^>]*\bchecked/.test(tmHtml), "cold default weekly switch must be off");
+assert.ok(!/id="routine-stale-enabled"[^>]*\bchecked/.test(tmHtml), "cold default stale switch must be off");
+assert.ok(tmHtml.includes('name="morning_brief_at" value="09:00"'), "morning default time 09:00");
+assert.ok(tmHtml.includes('name="weekly_review_day"') && tmHtml.includes('<option value="mon" selected>'), "weekly default weekday mon");
+assert.ok(tmHtml.includes('name="stale_follow_at" value="17:30"'), "stale default time 17:30");
+
+// Populated routines must reflect persisted enabled/time/day state.
+const recHtml = T.recommendedRoutinesHTML({
+  morning_brief: { enabled: true, at: "07:15" },
+  weekly_review: { enabled: true, day: "wed", at: "09:30" },
+  stale_follow: { enabled: false, at: "17:30" },
+});
+assert.ok(recHtml.includes('id="routine-morning-enabled" name="morning_brief_enabled" aria-describedby="routine-morning-desc" checked'), "enabled morning switch must render checked");
+assert.ok(recHtml.includes('name="morning_brief_at" value="07:15"'), "morning time must reflect persisted value");
+assert.ok(recHtml.includes('<option value="wed" selected>'), "weekly weekday must reflect persisted day");
+assert.ok(recHtml.includes('name="weekly_review_at" value="09:30"'), "weekly time must reflect persisted value");
+assert.ok(recHtml.includes('name="stale_follow_at" value="17:30"'), "stale time must render");
+assert.ok(!/id="routine-stale-enabled"[^>]*\bchecked/.test(recHtml), "disabled stale switch must stay unchecked");
+assert.equal((recHtml.match(/class="set-routine-row is-on"/g) || []).length, 2, "exactly the two enabled rows get is-on");
+assert.ok(recHtml.includes('data-pick="compact"') && recHtml.includes('name="weekly_review_day"'), "weekday pick keeps the compact enhancement hook");
 
 const manyTriggers = Array.from({ length: 120 }, (_, i) => ({
   id: "t" + (i + 1),
@@ -700,6 +730,9 @@ assert.ok(inbHtml.includes('data-inbox-sentinel="more"') && inbHtml.includes("�
   await new Promise((r) => setImmediate(r));
   assert.equal(body.classList.contains("is-integrations"), false, "after timers fetch resolves, .is-integrations clears atomically");
   assert.equal(body._renderedTab, "timers");
+  assert.ok(body.innerHTML.includes('id="tm-recommended"'), "cold timers load must render the Recommended partition even when settings fetch is a generic mock");
+  assert.ok(body.innerHTML.includes('name="morning_brief_enabled"') && body.innerHTML.includes('name="weekly_review_day"'), "cold timers load must include all recommended controls");
+  assert.ok(fetchLog.some((u) => u.includes("/api/super/settings")), "timers load must warm the settings envelope for recommended routines");
 
   // Warm switch back to integrations: renders SYNCHRONOUSLY in Frame 0 from autoCache with atomic class toggle!
   T.setAutoTab("integrations");

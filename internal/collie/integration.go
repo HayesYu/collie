@@ -1230,18 +1230,19 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		beforePending = sp.pendingLocked(now)
 	}
 	re := sp.sayQuoteLocked(ev.ReEntryID)
-	var pickTarget *Entry
+	var reTarget, pickTarget *Entry
 	if re != nil && re.Entry != "" {
-		if cand := sp.findEntryLocked(re.Entry); cand != nil && cand.Role == "collie" && len(cand.Options) > 0 {
-			pickTarget = cand
+		reTarget = sp.findEntryLocked(re.Entry)
+		if reTarget != nil && reTarget.Role == "collie" && len(reTarget.Options) > 0 {
+			pickTarget = reTarget
 		}
 	}
 	isSilentPick := ev.Pick && pickTarget != nil
-	if isSilentPick && pickTarget.Pick != nil {
+	if isSilentPick && pickTarget.Pick != nil && pickTarget.Pick.State != PickStateReceded {
 		sp.mu.Unlock()
 		return nil
 	}
-	var entryID string
+	var entryID, recededID string
 	promptText := strings.TrimSpace(ev.Prompt)
 	if promptText == "" {
 		promptText = text
@@ -1252,12 +1253,17 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		sp.changed()
 		promptText = "[The human picked option \"" + clip(oneLine(text), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + promptText
 	} else {
+		beforeIdx := len(sp.st.Entries)
 		e := sp.addEntryReLocked("user", thread, text, "", "", re)
 		e.Channel = src
 		entryID = e.ID
-		if pickTarget != nil && pickTarget.Pick == nil {
-			pickTarget.Pick = &DecisionPick{State: "custom", Text: text, At: now}
-			sp.changed()
+		if reTarget != nil {
+			// #t17337 Rule 1: quoted text reply settles the referenced --opt or --check card.
+			sp.resolveQuotedPendingLocked(reTarget, thread, text, now, false)
+		} else if re == nil {
+			// #t17337 Rule 2: unquoted reply gently recedes ONLY an immediately
+			// preceding --opt card sent within 5 minutes (keeping buttons clickable).
+			recededID = sp.recedeAdjacentOptionLocked(thread, beforeIdx, now)
 		}
 		if re != nil {
 			if re.Who == "你" {
@@ -1266,6 +1272,14 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 				promptText = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + promptText
 			}
 		}
+	}
+	// #t17087: answering one card of an exact-duplicate cluster from an
+	// external channel closes the other recent copies too; the pending diff
+	// below syncs their cards (the originating card is patched by the
+	// callback handler itself).
+	var sweptPeerIDs []string
+	if pickTarget != nil && len(pickTarget.Options) > 0 {
+		sweptPeerIDs = sp.supersedeExactPeersOnPickLocked(pickTarget, now)
 	}
 	// Source "chat" guarantees human-interrupt priority in Super.tick() (fromHuman).
 	sp.ingestLocked("chat", thread, from, promptText, "", "", entryID)
@@ -1293,7 +1307,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		}
 		resolvedIDs := map[string]bool{}
 		for _, p := range beforePending {
-			if !stillPending[p.ID] {
+			if !stillPending[p.ID] && p.ID != recededID {
 				resolvedIDs[p.ID] = true
 			}
 		}
@@ -1308,11 +1322,21 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 				reSummary = "已选择：" + clip(oneLine(text), 40)
 			}
 			directSummary := directPrefix + clip(oneLine(text), 40)
+			sweptSet := make(map[string]bool, len(sweptPeerIDs))
+			for _, id := range sweptPeerIDs {
+				sweptSet[id] = true
+			}
+			supersededSummary := "相同选项组已随该提问的回答自动顶替"
 			for rid := range resolvedIDs {
 				id := rid
-				if id == ev.ReEntryID || (isSilentPick && id == entryID) {
+				switch {
+				case sweptSet[id]:
+					// A twin card auto-closed by the answer sweep: refresh every
+					// channel (including the originating one) with the real reason.
+					go s.mgr.SyncResolved(context.Background(), id, supersededSummary, "")
+				case id == ev.ReEntryID || (isSilentPick && id == entryID):
 					go s.mgr.SyncResolved(context.Background(), id, reSummary, src)
-				} else {
+				default:
 					go s.mgr.SyncResolved(context.Background(), id, directSummary, "")
 				}
 			}

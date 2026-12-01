@@ -53,12 +53,12 @@ func TestParseClaudeSGBridgeArgs(t *testing.T) {
 }
 
 func TestResolveClaudeSGTarget(t *testing.T) {
-	pinned := "/Users/bytedance/Code"
-	home := "/Users/bytedance"
+	pinned := "/Users/alice/Code"
+	home := "/Users/alice"
 
 	// Unpinned keeps requested cwd with no extra workdir override.
-	p, w := resolveClaudeSGTargetCase("", "/Users/bytedance/code/foo", home, true)
-	if p != "/Users/bytedance/code/foo" || w != "" {
+	p, w := resolveClaudeSGTargetCase("", "/Users/alice/code/foo", home, true)
+	if p != "/Users/alice/code/foo" || w != "" {
 		t.Fatalf("unpinned = (%q, %q)", p, w)
 	}
 
@@ -69,13 +69,13 @@ func TestResolveClaudeSGTarget(t *testing.T) {
 		wantWork string
 	}{
 		{"", true, pinned, "/workspace"},
-		{"/Users/bytedance/Code", true, pinned, "/workspace"},
-		{"/Users/bytedance/code", true, pinned, "/workspace"},
-		{"/Users/bytedance/code/agent/collie", true, pinned, "/workspace/agent/collie"},
-		{"/Users/bytedance/Code/agent/collie", false, pinned, "/workspace/agent/collie"},
-		{"/Users/bytedance/personal/foo", true, pinned, "/mac-home/personal/foo"},
-		{"/Users/bytedance", true, pinned, "/mac-home"},
-		{"/Users/bytedance/Code2", true, pinned, "/mac-home/Code2"},
+		{"/Users/alice/Code", true, pinned, "/workspace"},
+		{"/Users/alice/code", true, pinned, "/workspace"},
+		{"/Users/alice/code/agent/collie", true, pinned, "/workspace/agent/collie"},
+		{"/Users/alice/Code/agent/collie", false, pinned, "/workspace/agent/collie"},
+		{"/Users/alice/personal/foo", true, pinned, "/mac-home/personal/foo"},
+		{"/Users/alice", true, pinned, "/mac-home"},
+		{"/Users/alice/Code2", true, pinned, "/mac-home/Code2"},
 		{"/tmp/other", true, pinned, "/workspace"},
 	}
 	for _, tc := range cases {

@@ -1217,7 +1217,6 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   T.renderSide();
 
   const liveListHtml = getEl("#live-list").innerHTML;
-  const attnListHtml = getEl("#attention").innerHTML;
 
   // wk-run: uniform 2-line card — line 2 prioritizes Chinese bracket topic "查询索引优化" (no 3rd meta line) + hover full description includes task goal & machine/path + linked topic q1
   assert.ok(liveListHtml.includes('class="sub item-sum"') && liveListHtml.includes(">查询索引优化</div>"), "wk-run displays Chinese bracket topic summary on unified line 2: " + liveListHtml);
@@ -1228,9 +1227,21 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   assert.ok(liveListHtml.includes('</a><button type="button" class="item-th-btn"'), "topic button rendered immediately after </a>");
   assert.ok(!/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*<button\b/.test(liveListHtml), "topic button must be a sibling of <a>, never nested inside <a>");
 
-  // wk-blk (blocked -> #attention): extracts 任务目标 summary + direct topic button to 2-msg thread q10
-  assert.ok(attnListHtml.includes("修复登录态刷新回调"), "blocked wk-blk extracts explicit 任务目标 summary");
-  assert.ok(attnListHtml.includes('data-agent-thread="q10"'), "blocked wk-blk gets direct topic button to 2-msg thread q10");
+  // wk-blk (blocked -> Plan A pinned top of #live-list): restrained amber row
+  // with 等你确认 cue, extracts 任务目标 summary + direct topic button to q10.
+  const wkBlkItem = liveListHtml.match(/<li[^>]*>(?:(?!<\/li>)[\s\S])*w32%3Ap1(?:(?!<\/li>)[\s\S])*<\/li>/)?.[0] || "";
+  assert.ok(wkBlkItem, "blocked wk-blk card rendered inside #live-list");
+  assert.ok(/<a class="item[^"]*\bis-blocked\b"/.test(wkBlkItem), "blocked wk-blk row carries is-blocked class: " + wkBlkItem);
+  assert.ok(wkBlkItem.includes('class="sub-attn"') && wkBlkItem.includes("等你确认"), "blocked wk-blk shows restrained 等你确认 cue: " + wkBlkItem);
+  assert.ok(wkBlkItem.includes("修复登录态刷新回调"), "blocked wk-blk extracts explicit 任务目标 summary");
+  assert.ok(wkBlkItem.includes('data-agent-thread="q10"'), "blocked wk-blk gets direct topic button to 2-msg thread q10");
+  // Plan A pinning: the blocked row's href precedes every stream row in #live-list.
+  const blkHrefPos = liveListHtml.indexOf("w32%3Ap1");
+  const runHrefPos = liveListHtml.indexOf("w31%3Ap1");
+  const finHrefPos = liveListHtml.indexOf("w33%3Ap1");
+  assert.ok(blkHrefPos >= 0 && runHrefPos > blkHrefPos && finHrefPos > blkHrefPos, "blocked wk-blk pinned before wk-run/wk-fin in #live-list");
+  // The old standalone attention container is gone from the rendered sidebar.
+  assert.equal(getEl("#attention").innerHTML, "", "removed #attention section no longer renders rows");
 
   // wk-fin: task summary + linked to 1-msg pending thread q20
   assert.ok(liveListHtml.includes("清理历史废弃脚本") && liveListHtml.includes('data-agent-thread="q20"'), "wk-fin gets summary and topic link to q20");
@@ -1384,7 +1395,6 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   };
   const liveWrites = trackWrites("#live-list");
   const recentWrites = trackWrites("#recent-list");
-  const attnWrites = trackWrites("#attention");
   const pendListWrites = trackWrites("#pending-list");
   const mainWritesBefore = innerWrites;
   for (let i = 0; i < 5; i++) {
@@ -1393,7 +1403,6 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   }
   assert.equal(liveWrites(), 0, "idle renderSide() must not rewrite #live-list.innerHTML");
   assert.equal(recentWrites(), 0, "idle renderSide() must not rewrite #recent-list.innerHTML");
-  assert.equal(attnWrites(), 0, "idle renderSide() must not rewrite #attention.innerHTML");
   assert.equal(pendListWrites(), 0, "idle renderSuper() must not rewrite collapsed #pending-list.innerHTML");
   assert.equal(innerWrites, mainWritesBefore, "idle renderSuper() must not rewrite #super-thread.innerHTML");
 

@@ -45,7 +45,7 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		}
 		var body []byte
 		switch {
-		case r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/quota", r.URL.Path == "/api/quota/refresh", r.URL.Path == "/api/trust", r.URL.Path == "/api/update":
+		case r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/agent-plugins", r.URL.Path == "/api/quota", r.URL.Path == "/api/quota/refresh", r.URL.Path == "/api/trust", r.URL.Path == "/api/update":
 			machine = r.URL.Query().Get("machine")
 		case r.URL.Path == "/api/agents" && r.Method == "POST":
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -187,9 +187,13 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 // A Device is something allowed in: a phone or browser (cookie) or a computer
 // running `collie node` (bearer token, may also use the CLI).
 type Device struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"` // "browser" | "machine"
-	Name      string    `json:"name"`
+	ID   string `json:"id"`
+	Kind string `json:"kind"` // "browser" | "machine"
+	Name string `json:"name"`
+	// Alias is the human-chosen display name for a browser/phone device.
+	// Empty means the default UA/device-derived Name is shown. Computer
+	// aliases live in Herdr.aliases (keyed by the same stable id).
+	Alias     string    `json:"alias,omitempty"`
 	OS        string    `json:"os,omitempty"`
 	Hash      string    `json:"hash"`
 	CreatedAt time.Time `json:"created_at"`
@@ -350,6 +354,44 @@ func (a *Auth) redeem(code, kind, name, osName string) (*Device, string, error) 
 	return d, token, nil
 }
 
+// PairCodeStatus is the lifecycle state of one displayed pairing code. The
+// devices page polls it so a code consumed by the install command (or by a
+// second browser) is detected immediately and replaced instead of staying on
+// screen and being pasted into the login gate.
+type PairCodeStatus struct {
+	Code    string    `json:"code"`
+	Kind    string    `json:"kind,omitempty"`
+	State   string    `json:"state"` // active | used | expired | unknown
+	Expires time.Time `json:"expires,omitempty"`
+}
+
+// pairCodeStatus reports the current state of a code without consuming it.
+// Codes are normalized exactly like redeem does (upper-case, trimmed).
+func (a *Auth) pairCodeStatus(code string) PairCodeStatus {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	out := PairCodeStatus{Code: code, State: "unknown"}
+	if code == "" {
+		return out
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p, ok := a.codes[code]
+	if !ok {
+		return out
+	}
+	out.Kind = p.kind
+	out.Expires = p.expires
+	switch {
+	case !p.usedAt.IsZero():
+		out.State = "used"
+	case a.nowTime().After(p.expires):
+		out.State = "expired"
+	default:
+		out.State = "active"
+	}
+	return out
+}
+
 var slugRe = regexp.MustCompile(`[^a-z0-9-]+`)
 
 func (a *Auth) uniqueID(kind, name string) string {
@@ -390,6 +432,35 @@ func (a *Auth) remove(id string) *Device {
 			delete(a.devices, h)
 			a.dirty = true
 			return d
+		}
+	}
+	return nil
+}
+
+// get returns a copy of the paired device with the given stable id, or nil.
+func (a *Auth) get(id string) *Device {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, d := range a.devices {
+		if d.ID == id {
+			cp := *d
+			return &cp
+		}
+	}
+	return nil
+}
+
+// rename sets a paired browser/phone device's custom display alias. An empty
+// alias clears it back to the default name. The caller persists via save().
+func (a *Auth) rename(id, alias string) *Device {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, d := range a.devices {
+		if d.ID == id {
+			d.Alias = alias
+			a.dirty = true
+			cp := *d
+			return &cp
 		}
 	}
 	return nil
@@ -640,7 +711,9 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
 	mux.HandleFunc("POST /api/pair", s.pair)
 	mux.HandleFunc("GET /api/node/connect", s.nodeConnect)
+	mux.HandleFunc("POST /api/node/local-session", s.nodeLocalSession)
 	api("POST /api/pair/new", s.pairNew)
+	api("GET /api/pair/status", s.pairStatus)
 	api("GET /api/local-app", s.localApp)
 	api("GET /api/qr", s.qr)
 	api("GET /api/devices", s.listDevices)
@@ -648,6 +721,8 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api("GET /api/history", s.listHistory)
 	api("POST /api/history/{id}/delete", s.deleteHistory)
 	api("POST /api/devices/{id}/delete", s.deleteDevice)
+	api("POST /api/devices/{id}/rename", s.renameDevice)
+	api("POST /api/machine/rename", s.renameMachine)
 	api("GET /api/hubs", s.getHubs)
 	api("POST /api/hubs", s.setHubs)
 }
@@ -683,6 +758,70 @@ func (s *Server) pairNew(w http.ResponseWriter, r *http.Request) {
 	}
 	code, exp := s.auths.newCode(body.Kind)
 	writeJSON(w, 200, map[string]any{"code": code, "expires": exp, "kind": body.Kind, "addresses": s.addresses(r)})
+}
+
+// pairStatus lets the authenticated devices page check whether the code it is
+// showing has already been consumed (e.g. by the node install command) or
+// expired, so it can rotate to a fresh code without a manual page reload.
+func (s *Server) pairStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" || len(code) > 32 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "bad code"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.auths.pairCodeStatus(code))
+}
+
+// nodeLocalSession exchanges a paired node's machine identity for a browser
+// session token. The node's loopback UI proxy calls it server-to-server and
+// seeds the cookie of the browser the installer auto-opens at
+// 127.0.0.1:17788, so that page lands in the main UI instead of asking for a
+// second pairing code. The route is self-authenticating: only a live machine
+// device token is accepted (the machine-token allowlist in authed() stays
+// unchanged). The returned token is an ordinary browser device credential; the
+// node persists and reuses it, so one node install keeps one browser device.
+func (s *Server) nodeLocalSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	_, d := s.identity(r)
+	if d == nil || d.Kind != "machine" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "node identity required"})
+		return
+	}
+	var body struct {
+		UIToken string `json:"ui_token"`
+	}
+	// Body is optional; a missing/garbage body simply mints a fresh session.
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
+	}
+	if t := strings.TrimSpace(body.UIToken); t != "" {
+		if _, bd := s.auths.who(t); bd != nil && bd.Kind == "browser" {
+			writeJSON(w, http.StatusOK, map[string]any{"token": t})
+			return
+		}
+	}
+	token := randomToken()
+	now := s.auths.nowTime()
+	name := d.Name + " · 本机界面"
+	if rn := []rune(name); len(rn) > 40 {
+		name = string(rn[:40])
+	}
+	dev := &Device{
+		ID:        s.auths.uniqueID("browser", "local-ui-"+d.ID),
+		Kind:      "browser",
+		Name:      name,
+		OS:        "node-local-ui",
+		Hash:      hashToken(token),
+		CreatedAt: now,
+		LastSeen:  now,
+	}
+	s.auths.mu.Lock()
+	s.auths.devices[dev.Hash] = dev
+	s.auths.dirty = true
+	s.auths.mu.Unlock()
+	go s.auths.save()
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "id": dev.ID})
 }
 
 func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
@@ -758,19 +897,25 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	type view struct {
 		Device
-		Online  bool     `json:"online"`
-		Current bool     `json:"current"`
-		Home    string   `json:"home,omitempty"`
-		Version string   `json:"version,omitempty"`
-		Agents  []string `json:"agents"`
+		Online       bool     `json:"online"`
+		Current      bool     `json:"current"`
+		Home         string   `json:"home,omitempty"`
+		Version      string   `json:"version,omitempty"`
+		Agents       []string `json:"agents"`
+		PluginAgents []string `json:"plugin_agents,omitempty"`
 	}
 	_, me := s.identity(r)
 	out := []view{}
 	for _, d := range s.auths.list() {
 		v := view{Device: d}
 		v.Hash = ""
-		if m, ok := machines[d.ID]; ok && d.Kind == "machine" {
-			v.Online, v.Home, v.Version, v.Agents = m.Online, m.Home, m.Version, m.Agents
+		if d.Kind == "machine" {
+			// Computer aliases live in the fleet store keyed by the stable
+			// pairing id, so they render even while the node is offline.
+			v.Alias = s.herdr.MachineAlias(d.ID)
+			if m, ok := machines[d.ID]; ok {
+				v.Online, v.Home, v.Version, v.Agents, v.PluginAgents = m.Online, m.Home, m.Version, m.Agents, m.PluginAgents
+			}
 		}
 		v.Current = me != nil && me.ID == d.ID
 		out = append(out, v)
@@ -778,8 +923,16 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 	local := s.herdr.Machines()[0]
 	_, herdrErr := s.herdr.local.conn.call(r.Context(), "workspace.list", nil)
 	writeJSON(w, 200, map[string]any{
-		"devices":   out,
-		"hub":       map[string]any{"name": local.Name, "home": local.Home, "herdr": herdrErr == nil, "version": version, "agents": localAgents(local.Home, true)},
+		"devices": out,
+		"hub": map[string]any{
+			"name":          local.Name,
+			"alias":         s.herdr.MachineAlias(""),
+			"home":          local.Home,
+			"herdr":         herdrErr == nil,
+			"version":       version,
+			"agents":        localAgents(local.Home, true),
+			"plugin_agents": localPluginAgentIDs(s.collieDataDir(), local.Home),
+		},
 		"addresses": s.addresses(r),
 		"latest":    latestVersion(true),
 	})
@@ -792,6 +945,7 @@ func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if d.Kind == "machine" {
+		s.herdr.SetMachineAlias(d.ID, "")
 		s.herdr.detach(d.ID, nil)
 	}
 	go s.auths.save()
@@ -837,7 +991,9 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 	httpDial := streamDialer(open, "http")
 	m := &Machine{
 		ID: d.ID, Name: d.Name, OS: r.Header.Get("X-Collie-OS"), Home: r.Header.Get("X-Collie-Home"),
-		Bin: r.Header.Get("X-Collie-Bin"), ClaudeBin: r.Header.Get("X-Collie-Claude-Bin"), Version: r.Header.Get("X-Collie-Version"), Agents: parseAgentsHeader(r.Header.Get("X-Collie-Agents")), Online: true, Since: time.Now(),
+		Bin: r.Header.Get("X-Collie-Bin"), ClaudeBin: r.Header.Get("X-Collie-Claude-Bin"), Version: r.Header.Get("X-Collie-Version"),
+		Agents: parseAgentsHeader(r.Header.Get("X-Collie-Agents")), PluginAgents: parsePluginAgentsHeader(r.Header.Get("X-Collie-Agent-Plugins")),
+		Online: true, Since: time.Now(),
 		relayUpdate: r.Header.Get("X-Collie-Relay-Update") == "1",
 		conn:        &herdrConn{dial: streamDialer(open, "herdr")},
 		client: &http.Client{Transport: &http.Transport{

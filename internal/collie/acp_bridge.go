@@ -32,12 +32,19 @@ type acpProvider interface {
 	BypassFlag() string
 	SupportsEffort() bool
 	BuildACPArgs(cfg acpBridgeConfig) []string
-	BuildEnv(base []string) []string
+	BuildEnv(base []string, cfg acpBridgeConfig) []string
 	FilterStderrLine(line string) (string, bool)
 	PlaceholderToolTitle() string
 	DefaultBannerModel(cfg acpBridgeConfig) string
 	DefaultBannerEffort(cfg acpBridgeConfig) string
 	FormatSessionOpenError(op string, err error) error
+}
+
+// acpModelSetter is optionally implemented by providers (such as local ACP
+// plugins) that wish to apply the chosen model via ACP `session/config/set`
+// when the server's reported model differs from the requested model.
+type acpModelSetter interface {
+	RequestedModel(cfg acpBridgeConfig) string
 }
 
 func acpProviderFor(kind string) acpProvider {
@@ -240,7 +247,7 @@ func (b *acpBridge) startACP(ctx context.Context) error {
 	acpArgs := b.provider.BuildACPArgs(b.cfg)
 	cmd := exec.CommandContext(ctx, b.cfg.Bin, acpArgs...)
 	cmd.Dir = b.cfg.Cwd
-	cmd.Env = b.provider.BuildEnv(os.Environ())
+	cmd.Env = b.provider.BuildEnv(os.Environ(), b.cfg)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -360,7 +367,9 @@ func (b *acpBridge) openSession(ctx context.Context) error {
 		b.logFile = f
 	}
 	// Resolve human-friendly model & effort labels for the banner.
+	currentModelID := ""
 	if res.Models != nil {
+		currentModelID = res.Models.CurrentModelID
 		b.modelLabel = res.Models.CurrentModelID
 		for _, m := range res.Models.AvailableModels {
 			if m.ModelID == res.Models.CurrentModelID && m.Name != "" {
@@ -373,17 +382,68 @@ func (b *acpBridge) openSession(ctx context.Context) error {
 		if b.provider.SupportsEffort() && (opt.ID == "effort" || opt.ID == "thinking" || opt.Category == "thought_level") && opt.CurrentValue != "" {
 			b.effortLabel = opt.CurrentValue
 		}
-		if (opt.ID == "model" || opt.Category == "model") && b.modelLabel == "" && opt.CurrentValue != "" {
-			b.modelLabel = opt.CurrentValue
-			for _, o := range opt.Options {
-				if o.Value == opt.CurrentValue && o.Name != "" {
-					b.modelLabel = o.Name
-					break
+		if (opt.ID == "model" || opt.Category == "model") && opt.CurrentValue != "" {
+			if currentModelID == "" {
+				currentModelID = opt.CurrentValue
+			}
+			if b.modelLabel == "" {
+				b.modelLabel = opt.CurrentValue
+				for _, o := range opt.Options {
+					if o.Value == opt.CurrentValue && o.Name != "" {
+						b.modelLabel = o.Name
+						break
+					}
 				}
 			}
 		}
 	}
+	sid := b.sessionID
 	b.stateMu.Unlock()
+
+	// Best-effort ACP `session/config/set` for providers requesting a specific
+	// model when the server opened on a different model (or didn't honor model_env).
+	if ms, ok := b.provider.(acpModelSetter); ok {
+		if wantModel := strings.TrimSpace(ms.RequestedModel(b.cfg)); wantModel != "" && currentModelID != wantModel {
+			setCtx, setCancel := context.WithTimeout(ctx, 15*time.Second)
+			_, setErr := b.callACP(setCtx, "session/config/set", map[string]any{
+				"sessionId": sid,
+				"configId":  "model",
+				"value":     wantModel,
+			})
+			setCancel()
+			if setErr == nil {
+				label := wantModel
+				if res.Models != nil {
+					for _, m := range res.Models.AvailableModels {
+						if m.ModelID == wantModel && m.Name != "" {
+							label = m.Name
+							break
+						}
+					}
+				}
+				for _, opt := range res.ConfigOptions {
+					if opt.ID == "model" || opt.Category == "model" {
+						for _, o := range opt.Options {
+							if o.Value == wantModel && o.Name != "" {
+								label = o.Name
+								break
+							}
+						}
+					}
+				}
+				b.stateMu.Lock()
+				b.modelLabel = label
+				b.stateMu.Unlock()
+			} else {
+				var rpcErr *rpcError
+				// Silently ignore -32601 (method not supported) so plugins relying on
+				// model_env or CLI flags work cleanly without implementing config/set.
+				if !(errors.As(setErr, &rpcErr) && rpcErr.Code == -32601) {
+					b.printf("\x1b[33m%s warning: session/config/set model=%s: %v\x1b[0m\n", b.provider.LogPrefix(), wantModel, setErr)
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -494,11 +554,39 @@ func (b *acpBridge) notifyACP(method string, params any) {
 	})
 }
 
-// readACPLoop reads newline-delimited JSON-RPC frames using bufio.Reader.ReadBytes('\n')
-// so large frames (such as ~60KB+ available_commands_update) never hit bufio.Scanner's
-// 64KB token limit.
+const (
+	acpReadBufBytes  = 256 * 1024
+	acpMaxFrameBytes = 2 * 1024 * 1024 // 2 MiB single-line frame limit for large tool outputs
+)
+
+// readACPLine reads one newline-delimited JSON-RPC frame up to maxBytes.
+// If a frame exceeds maxBytes, the remainder of that line is drained cleanly
+// and oversize=true is returned so the bridge stays alive instead of tearing down.
+func readACPLine(r *bufio.Reader, maxBytes int) (line []byte, oversize bool, err error) {
+	if maxBytes <= 0 {
+		maxBytes = acpMaxFrameBytes
+	}
+	for {
+		frag, rerr := r.ReadSlice('\n')
+		if !oversize {
+			if len(line)+len(frag) > maxBytes {
+				oversize = true
+				line = nil
+			} else if len(frag) > 0 {
+				line = append(line, frag...)
+			}
+		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
+		return line, oversize, rerr
+	}
+}
+
+// readACPLoop reads newline-delimited JSON-RPC frames up to acpMaxFrameBytes (2 MiB)
+// so large tool outputs and command lists never disconnect the bridge.
 func (b *acpBridge) readACPLoop() {
-	r := bufio.NewReaderSize(b.acpOut, 256*1024)
+	r := bufio.NewReaderSize(b.acpOut, acpReadBufBytes)
 	defer func() {
 		b.pendMu.Lock()
 		for id, ch := range b.pending {
@@ -508,8 +596,10 @@ func (b *acpBridge) readACPLoop() {
 		b.pendMu.Unlock()
 	}()
 	for {
-		line, err := r.ReadBytes('\n')
-		if len(line) > 0 {
+		line, oversize, err := readACPLine(r, acpMaxFrameBytes)
+		if oversize {
+			b.printf("\x1b[33m%s warning: skipped ACP frame exceeding %d bytes\x1b[0m\n", b.provider.LogPrefix(), acpMaxFrameBytes)
+		} else if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
 				var frame rpcFrame

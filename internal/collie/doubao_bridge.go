@@ -141,7 +141,7 @@ func (doubaoProvider) BuildACPArgs(cfg acpBridgeConfig) []string {
 	return doubaoACPArgs(cfg)
 }
 
-func (doubaoProvider) BuildEnv(base []string) []string {
+func (doubaoProvider) BuildEnv(base []string, _ acpBridgeConfig) []string {
 	return doubaoEnv(base)
 }
 

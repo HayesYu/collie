@@ -96,11 +96,12 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 		t.Fatalf("pending after option/quote reply = %v, want empty", got)
 	}
 
-	// Rule ③: plain unquoted user messages (starting a new topic from the bottom
-	// composer) MUST NOT silently dismiss unanswered --opt cards, even when no
+	// Rule ③ (#t17337 Rule 2 boundary): plain unquoted user messages MUST NOT
+	// silently dismiss unanswered --opt cards older than 5 minutes, even when no
 	// intervening Collie reply sits between them.
 	e2, _ := sp.Reply(mainThread, "要重跑全量算子还是复用打分表？", "", []string{"复用打分表", "重跑算子"})
 	sp.mu.Lock()
+	e2.At = time.Now().Add(-6 * time.Minute)
 	sp.addEntryLocked("event", mainThread, "df-check 完成了一轮", "df-check", "done")
 	sp.addEntryLocked("event", mainThread, "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话", "h:1", "info")
 	sp.mu.Unlock()
@@ -111,7 +112,7 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 		t.Fatalf("say status = %d", rec.Code)
 	}
 	if got := pendingIDs(t, call); !slices.Equal(got, []string{e2.ID}) {
-		t.Fatalf("unquoted new topic must NOT resolve --opt e2, got %v", got)
+		t.Fatalf("unquoted new topic must NOT resolve >5m --opt e2, got %v", got)
 	}
 
 	// Explicit reply along the SAME reply chain (quoting a follow-up Collie note
@@ -143,21 +144,28 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 		t.Fatalf("e3 should stay pending when Collie spoke in between, got %v", got)
 	}
 
-	// Two consecutive option messages in the same turn: an unquoted message keeps
-	// ALL unanswered --opt cards pending until explicitly answered or dismissed.
+	// Two consecutive option messages in the same turn (#t17337 Rule 2): an
+	// unquoted message recedes ONLY the immediately preceding <5m card (e5, still
+	// clickable/quotable) while keeping earlier async cards e3 and e4 pending!
 	e4, _ := sp.Reply(mainThread, "问题 A：要不要升级依赖？", "", []string{"升", "不升"})
 	e5, _ := sp.Reply(mainThread, "问题 B：要不要顺手发版？", "", []string{"发版", "先不发"})
 	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID, e5.ID}) {
 		t.Fatalf("pending before plain reply to consecutive = %v", got)
 	}
 	call("POST", "/api/super/say", map[string]any{"text": "先看下另一个仓库的报错"})
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID, e5.ID}) {
-		t.Fatalf("unquoted message must keep e3, e4, e5 pending, got %v", got)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID}) {
+		t.Fatalf("unquoted message must recede only immediate e5 and keep e3, e4 pending, got %v", got)
 	}
-	// Explicitly clicking/quoting e5 resolves only e5.
+	sp.mu.Lock()
+	if p := sp.findEntryLocked(e5.ID).Pick; p == nil || p.State != PickStateReceded {
+		sp.mu.Unlock()
+		t.Fatalf("e5.Pick = %+v, want receded", p)
+	}
+	sp.mu.Unlock()
+	// Explicitly clicking/quoting the receded e5 still settles e5 cleanly without touching e3/e4.
 	call("POST", "/api/super/say", map[string]any{"text": "先不发", "re": e5.ID})
 	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID}) {
-		t.Fatalf("quoting e5 should resolve e5 only, got %v", got)
+		t.Fatalf("quoting receded e5 should keep e3, e4 pending, got %v", got)
 	}
 
 	// Quoting e3 many turns later resolves e3 (Rule ②).
@@ -352,11 +360,26 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 		t.Fatalf("explicit quote should resolve cDirect, got %v", got)
 	}
 
-	// Verify routerDoc explicitly steers plain updates/reports away from --check and
-	// narrows --check strictly to offline/external human todos.
-	if !strings.Contains(routerDoc, "Plain updates, finished deliverables, reports, or FYIs: pass neither `--opt` nor `--check`") ||
-		!strings.Contains(routerDoc, "Only add `--check` (never with `--opt`) for an offline/external human todo") {
-		t.Fatalf("routerDoc missing narrowed --check guidance")
+	// Verify routerDoc steers plain updates away from both flags, reserves --check for
+	// pure offline wrap-ups with no Collie follow-up, and routes follow-up-needed
+	// offline actions (login re-test, approval continuation) to a one-tap --opt button
+	// that clears the todo and wakes the router.
+	for _, want := range []string{
+		"Plain updates, finished deliverables, reports, or FYIs: pass neither `--opt` nor `--check`",
+		"`--check` (never with `--opt`) only for a pure offline finish needing no",
+		"follow-up from you (replying to someone else, closing an external matter alone)",
+		"still needs you to verify or push the next step",
+		`button labeled "Done — check/continue"`,
+		"(「已办好，继续」)",
+		"one tap clears the todo and wakes you to take over",
+	} {
+		if !strings.Contains(routerDoc, want) {
+			t.Fatalf("routerDoc missing --check/--opt follow-up guidance %q", want)
+		}
+	}
+	// The old wording wrongly grouped manual login under silent --check.
+	if strings.Contains(routerDoc, "approving a ticket, manual login") {
+		t.Fatalf("routerDoc must not present manual login as a --check-only example")
 	}
 
 	// Persistence across SQLite saveState/loadState and /api/super/earlier, plus 7-day cutoff.

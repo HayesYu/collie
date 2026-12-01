@@ -24,6 +24,7 @@ func (s *Server) peerRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/peer/pair/activate", s.peerAuth(s.peerPairActivate, peerAuthActivate))
 	mux.Handle("GET /api/peer/ping", s.peerAuth(s.peerPing, peerAuthPing))
 	mux.Handle("POST /api/peer/inbox", s.peerAuth(s.peerInbox, peerAuthInbox))
+	mux.Handle("POST /api/peer/card", s.peerAuth(s.peerCard, peerAuthInbox))
 	mux.Handle("POST /api/peer/revoke", s.peerAuth(s.peerRevokeInbound, peerAuthRevoke))
 
 	// Owner management surface (standard s.auth).
@@ -142,7 +143,7 @@ func (s *Server) peerPairAccept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req peerPairAcceptReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, peerMaxReqBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
 		return
 	}
@@ -164,7 +165,7 @@ func (s *Server) peerPairActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req peerPairActivateReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, peerMaxReqBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
 		return
 	}
@@ -184,6 +185,7 @@ func (s *Server) peerPing(w http.ResponseWriter, r *http.Request) {
 		"version":      version,
 		"protocol_ver": peerProtocolVer,
 		"paused":       !enabled,
+		"avatar":       s.sup.peers.localAssistantAvatar(),
 	})
 }
 
@@ -195,7 +197,7 @@ func (s *Server) peerInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	var payload PeerInboxPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, peerMaxReqBytes)).Decode(&payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or oversized JSON body (max 32 KB)"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or oversized JSON body (max 256 KB)"})
 		return
 	}
 	resp, code := s.sup.peers.HandleInbound(p, payload)
@@ -246,6 +248,8 @@ func (s *Server) superPeersList(w http.ResponseWriter, r *http.Request) {
 		"hub_id":        hubID,
 		"hub_name":      hubName,
 		"hub_bio":       s.sup.peers.HubBio(),
+		"name_auto":     s.sup.peers.NameAuto(),
+		"hub_avatar":    s.sup.peers.localAssistantAvatar(),
 		"enabled":       enabled,
 		"default_mode":  s.sup.peers.DefaultMode(),
 		"addrs":         s.peerAddrs(r),
@@ -306,6 +310,7 @@ func (s *Server) superPeersSettings(w http.ResponseWriter, r *http.Request) {
 		"hub_id":       hubID,
 		"hub_name":     name,
 		"hub_bio":      bio,
+		"name_auto":    s.sup.peers.NameAuto(),
 		"enabled":      enabled,
 		"default_mode": mode,
 		"summary":      s.sup.peers.Summary(),

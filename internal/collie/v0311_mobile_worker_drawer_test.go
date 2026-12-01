@@ -255,12 +255,13 @@ assert.equal(T.getActiveWorkerKey(), "fix-alpha");
 assert.equal(getEl("#wd-popout").hidden, false, "#wd-popout remains visible for explicit full-screen escape");
 assert.equal(getEl("#wd-popout").href, "#/p/p-live-1");
 
-// Switching worker via #attention on mobile switches in-place cleanly
+// Switching worker via the pinned blocked row inside #live-list (Plan A merged
+// the old #attention section into 工作中) switches in-place cleanly.
 const attnItem = makeEl("attn-w2", "A");
 attnItem.dataset.sideWorker = "fix-beta";
 attnItem.dataset.paneId = "p-live-2";
 attnItem.closest = (sel) => (sel === "a.item[data-side-worker]" ? attnItem : null);
-getEl("#attention").dispatch("click", { target: attnItem, button: 0 });
+getEl("#live-list").dispatch("click", { target: attnItem, button: 0 });
 assert.equal(T.getActiveWorkerKey(), "fix-beta");
 assert.equal(getEl("#wd-title").textContent, "写日志");
 

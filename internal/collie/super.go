@@ -65,24 +65,32 @@ type Super struct {
 	routerNudged bool // the watchdog interrupted this turn once already
 	routerUsage  ctxUsage
 	// The model and effort the running router was launched with (unknown after a hub restart).
-	routerRun          *[2]string
-	routerLaunch       *routerLaunchConfig
-	handover           *handover            // set while the router writes its memory before a fresh session
-	dream              *dreamRun            // set while Collie sleeps and a dream session tidies its memory
-	activeDreamPending bool                 // persisted active_dream marker waiting for restart cleanup
-	routineDates       map[string]string    // official routine kind → last evaluated local YYYY-MM-DD
-	hubUpdating        bool                 // set while Hub self-update has reserved an idle restart window
-	lastTrust          map[string]time.Time // pane → when its trust dialog was last answered
-	lastAnswer         map[string]time.Time // pane → when a dialog there was just answered
-	lastScreen         map[string]screenMark
-	transcripts        map[string]*transcript
-	noAgent            map[string]time.Time  // worker → since when its pane has had no agent in it
-	pinnedCache        map[string]*Entry     // older pinned entries resolved from SQLite
-	sayDedup           map[string]sayReceipt // client_msg_id → recent /api/super/say receipt
-	notifyBuf          []notice
-	notifyAt           time.Time
-	seenAt             time.Time // when a page of Collie was last open in front of you
-	seenURL            string    // where that page was, for the link in a notification
+	routerRun             *[2]string
+	routerLaunch          *routerLaunchConfig
+	handover              *handover            // set while the router writes its memory before a fresh session
+	dream                 *dreamRun            // set while Collie sleeps and a dream session tidies its memory
+	activeDreamPending    bool                 // persisted active_dream marker waiting for restart cleanup
+	routineDates          map[string]string    // official routine kind → last evaluated local YYYY-MM-DD
+	hubUpdating           bool                 // set while Hub self-update has reserved an idle restart window
+	lastTrust             map[string]time.Time // pane → when its trust dialog was last answered
+	lastAnswer            map[string]time.Time // pane → when a dialog there was just answered
+	lastScreen            map[string]screenMark
+	transcripts           map[string]*transcript
+	noAgent               map[string]time.Time   // worker → since when its pane has had no agent in it
+	workerRetryWaits      []time.Duration        // optional test override for worker API error retry backoff
+	workerFastSettleDelay time.Duration          // optional test override for fast-settle detection delay
+	workerRetryGen        map[string]uint64      // worker → monotonic retry generation token
+	workerRetryTimers     map[string]*time.Timer // worker → active backoff retry timer
+	workerRetryInFlight   map[string]bool        // worker → retry prompt delivery in progress / just sent
+	workerRetrySentAt     map[string]time.Time   // worker → when the latest retry prompt was delivered
+	workerTurnAt          map[string]time.Time   // worker → when the current turn started
+	workerPromptAt        map[string]time.Time   // worker → when a prompt was delivered, awaiting work/settle
+	pinnedCache           map[string]*Entry      // older pinned entries resolved from SQLite
+	sayDedup              map[string]sayReceipt  // client_msg_id → recent /api/super/say receipt
+	notifyBuf             []notice
+	notifyAt              time.Time
+	seenAt                time.Time // when a page of Collie was last open in front of you
+	seenURL               string    // where that page was, for the link in a notification
 
 	secrets       *SecretStore
 	integrations  *IntegrationManager
@@ -124,12 +132,18 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	bin = stableBin(bin, dir)
 	sp := &Super{
 		s: s, dir: dir, bin: bin,
-		subs:        map[chan struct{}]bool{},
-		lastScreen:  map[string]screenMark{},
-		transcripts: map[string]*transcript{},
-		noAgent:     map[string]time.Time{},
-		sayDedup:    map[string]sayReceipt{},
-		gc:          workerGCState{startedAt: time.Now()},
+		subs:                map[chan struct{}]bool{},
+		lastScreen:          map[string]screenMark{},
+		transcripts:         map[string]*transcript{},
+		noAgent:             map[string]time.Time{},
+		workerRetryGen:      map[string]uint64{},
+		workerRetryTimers:   map[string]*time.Timer{},
+		workerRetryInFlight: map[string]bool{},
+		workerRetrySentAt:   map[string]time.Time{},
+		workerTurnAt:        map[string]time.Time{},
+		workerPromptAt:      map[string]time.Time{},
+		sayDedup:            map[string]sayReceipt{},
+		gc:                  workerGCState{startedAt: time.Now()},
 	}
 	db, err := openDB(filepath.Join(dir, "herd.db")) // ~/.collie/collie.db belongs to another app
 	if err != nil {
@@ -154,6 +168,22 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		sp.integrations.Register(newGitForgeAdapter(sp, sp.integrations, cliProv))
 	}
 	sp.peers = newPeerManager(sp, db, sec)
+	// #t17087: collapse duplicate open option groups already in the loaded
+	// state (stacks accumulated before this feature or cards written through
+	// direct entry paths) so the first snapshot after upgrade is clean.
+	sp.mu.Lock()
+	reconciledIDs := sp.reconcileDuplicateOptionsLocked(time.Now())
+	sp.mu.Unlock()
+	if len(reconciledIDs) > 0 {
+		sp.flush()
+		if sp.integrations != nil {
+			summary := "相同选项组已被更新的重复提问自动顶替"
+			for _, id := range reconciledIDs {
+				id := id
+				go sp.integrations.SyncResolved(context.Background(), id, summary, "")
+			}
+		}
+	}
 	return sp, nil
 }
 
@@ -343,11 +373,28 @@ func (sp *Super) ReplyFiles(thread, text, reID string, options []string, check b
 	if instant && len(sp.notifyBuf) > 0 && sp.notifyBuf[len(sp.notifyBuf)-1].entryID == e.ID {
 		sp.notifyBuf[len(sp.notifyBuf)-1].instantSent = true
 	}
+	// #t17087: a new option card that duplicates an open card in the same
+	// thread auto-supersedes the older one(s) before the snapshot is served.
+	supersededIDs := sp.supersedeDuplicatesOnWriteLocked(e)
 	link := sp.jumpLinkLocked()
 	eCopy := *e
 	sp.mu.Unlock()
 	if instant && sp.integrations != nil {
 		go sp.integrations.SendReply(context.Background(), &eCopy, link)
+	}
+	if len(supersededIDs) > 0 {
+		// Persist the supersession receipts promptly (the 2s flush loop is a
+		// backstop) and refresh already-sent external cards to resolved state.
+		if sp.db != nil {
+			sp.flush()
+		}
+		if sp.integrations != nil {
+			summary := "相同选项组已被更新的重复提问自动顶替"
+			for _, id := range supersededIDs {
+				id := id
+				go sp.integrations.SyncResolved(context.Background(), id, summary, "")
+			}
+		}
 	}
 	var warn string
 	if strings.TrimSpace(reID) != "" && re == nil {
@@ -648,6 +695,7 @@ func (sp *Super) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			sp.cancelAllWorkerRetries()
 			if sp.feishuOnboard != nil {
 				sp.feishuOnboard.Close()
 			}
@@ -722,7 +770,8 @@ func (sp *Super) liveAgentsWithStatus(ctx context.Context) (map[string]liveAgent
 			if a.Session != nil {
 				la.Session = sessionID(a.Session.Kind, a.Session.Value)
 			}
-			if la.Session == "" && (la.Kind == "codex" || la.Kind == "agy" || la.Kind == "antigravity" || isBridgeKind(la.Kind)) {
+			isBridgeOrPlugin := isBridgeKind(la.Kind) || (la.Kind != "" && la.Kind != "claude" && la.Kind != "codex" && la.Kind != "agy" && la.Kind != "antigravity")
+			if la.Session == "" && (la.Kind == "codex" || la.Kind == "agy" || la.Kind == "antigravity" || isBridgeOrPlugin) {
 				local, machine := split(a.PaneID)
 				if byMachine == nil {
 					byMachine = map[string]map[string]paneSession{}
@@ -738,7 +787,7 @@ func (sp *Super) liveAgentsWithStatus(ctx context.Context) (map[string]liveAgent
 					if p, _ := sp.s.findTranscript("codex", "", "", local, deref(a.Cwd)); p != "" {
 						la.Session = codexSessionID(p)
 					}
-				} else if machine == "" && isBridgeKind(la.Kind) {
+				} else if machine == "" && isBridgeOrPlugin {
 					if meta, ok := readACPPaneMeta(sp.s.bridgeTranscriptDir(la.Kind), local); ok {
 						la.Session = meta.SessionID
 					}
@@ -764,8 +813,11 @@ func (sp *Super) tick(parent context.Context) {
 	localOK := answered[""]
 
 	type finished struct {
-		w       *Worker
-		blocked bool
+		w             *Worker
+		blocked       bool
+		settledStatus string
+		turnAt        time.Time
+		errorOnly     bool
 	}
 	var fin []finished
 	var dead []*Worker         // the agent never started, or quit, leaving a shell
@@ -830,6 +882,7 @@ func (sp *Super) tick(parent context.Context) {
 		a, alive := live[w.Name]
 		if !alive {
 			if w.Status != "starting" && w.Status != "failed" {
+				sp.cancelWorkerRetryLocked(w.Name)
 				w.Ended, w.Status = true, "gone"
 				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s exited (its herdr pane is gone).", w.Name), "", "", w.Name)
 				sp.addEntryLocked("event", w.Thread, w.Name+" 已退出", w.Name, "info")
@@ -845,6 +898,7 @@ func (sp *Super) tick(parent context.Context) {
 			}
 			if now.Sub(since) > 30*time.Second && now.Sub(w.CreatedAt) > 45*time.Second {
 				delete(sp.noAgent, w.Name)
+				sp.cancelWorkerRetryLocked(w.Name)
 				w.Ended, w.Status, w.PaneID = true, "failed", a.Pane
 				if w.Session == "" {
 					w.StartupFailed = true
@@ -872,9 +926,94 @@ func (sp *Super) tick(parent context.Context) {
 		if a.Status == "blocked" && now.Sub(sp.lastAnswer[a.Pane]) < 2*time.Second {
 			continue // give a just-answered dialog a moment to clear (or show the next one)
 		}
-		if a.Status != prev {
-			w.Status = a.Status
+		if prev == "error" || prev == "retrying" {
 			w.PaneID = a.Pane
+			switch a.Status {
+			case "working":
+				if prev == "error" {
+					sp.cancelWorkerRetryLocked(w.Name)
+					w.LastError = ""
+					w.RetryCount = 0
+				} else if !sp.workerRetryInFlight[w.Name] && sp.workerRetrySentAt[w.Name].IsZero() {
+					// Someone manually woke the worker during backoff wait: cancel our retry timer.
+					sp.cancelWorkerRetryLocked(w.Name)
+					w.LastError = ""
+					w.RetryCount = 0
+				} else {
+					// Our scheduled retry started executing; keep RetryCount until this turn settles cleanly.
+					delete(sp.workerRetryInFlight, w.Name)
+					delete(sp.workerRetrySentAt, w.Name)
+					w.LastError = ""
+				}
+				w.Status = "working"
+				w.IdleSince = nil
+				sp.initWorkerRetryMapsLocked()
+				sp.workerTurnAt[w.Name] = now
+				delete(sp.workerPromptAt, w.Name)
+				sp.changed()
+			case "blocked":
+				sp.cancelWorkerRetryLocked(w.Name)
+				w.Status = "blocked"
+				w.IdleSince = nil
+				sp.changed()
+				fin = append(fin, finished{w: w, blocked: true})
+			default:
+				// Keep "error" or "retrying" sticky while herdr reports "idle"/"done"/"unknown"
+				// so an errored worker is never mislabeled as "done".
+				if prev == "retrying" {
+					sentAt := sp.workerRetrySentAt[w.Name]
+					if !sentAt.IsZero() && now.Sub(sentAt) >= sp.fastSettleDelay() && (a.Status == "idle" || a.Status == "done") {
+						turnAt := sp.workerTurnAt[w.Name]
+						delete(sp.workerRetrySentAt, w.Name)
+						delete(sp.workerRetryInFlight, w.Name)
+						if sp.workerReportedSinceLocked(w, turnAt, now) {
+							w.Status = a.Status
+							w.LastError = ""
+							w.RetryCount = 0
+							t := now
+							w.IdleSince = &t
+							sp.changed()
+						} else {
+							fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt})
+						}
+					} else if sentAt.IsZero() && !sp.workerRetryInFlight[w.Name] && sp.workerRetryTimers[w.Name] == nil && !paused {
+						// Orphaned "retrying" restored across a hub restart: resume backoff or fail cleanly.
+						waits := sp.retryWaits()
+						if w.RetryCount > 0 && w.RetryCount <= len(waits) {
+							sp.scheduleWorkerRetryLocked(w.Name, waits[w.RetryCount-1], w.LastError)
+						} else {
+							sp.failWorkerAPIErrorLocked(w, w.LastError, "", w.RetryCount)
+						}
+					}
+				}
+			}
+			continue
+		}
+		if a.Status != prev {
+			w.PaneID = a.Pane
+			if prev == "working" && (a.Status == "done" || a.Status == "idle") {
+				turnAt := sp.workerTurnAt[w.Name]
+				delete(sp.workerPromptAt, w.Name)
+				if sp.workerReportedSinceLocked(w, turnAt, now) {
+					w.Status = a.Status
+					w.LastError = ""
+					w.RetryCount = 0
+					t := now
+					w.IdleSince = &t
+					sp.changed()
+				} else {
+					// Defer setting w.Status until workerSettled checks for model API errors
+					// so an errored turn never flickers through "done".
+					fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt})
+				}
+				continue
+			}
+			w.Status = a.Status
+			if a.Status == "working" {
+				sp.initWorkerRetryMapsLocked()
+				sp.workerTurnAt[w.Name] = now
+				delete(sp.workerPromptAt, w.Name)
+			}
 			if a.Status == "idle" || a.Status == "done" {
 				t := now
 				w.IdleSince = &t
@@ -882,13 +1021,8 @@ func (sp *Super) tick(parent context.Context) {
 				w.IdleSince = nil
 			}
 			sp.changed()
-			switch {
-			case a.Status == "blocked":
-				fin = append(fin, finished{w, true})
-			case prev == "working" && (a.Status == "done" || a.Status == "idle"):
-				if now.Sub(w.ReportAt) > 90*time.Second {
-					fin = append(fin, finished{w, false})
-				}
+			if a.Status == "blocked" {
+				fin = append(fin, finished{w: w, blocked: true})
 			}
 		} else {
 			if (a.Status == "idle" || a.Status == "done") && w.IdleSince == nil {
@@ -905,6 +1039,15 @@ func (sp *Super) tick(parent context.Context) {
 				// transition status; still check folder trust proactively.
 				w.PaneID = a.Pane
 				trustWorkers = append(trustWorkers, w)
+			}
+			if a.Status == "idle" || a.Status == "done" {
+				if asked := sp.workerPromptAt[w.Name]; !asked.IsZero() && now.Sub(asked) >= sp.fastSettleDelay() {
+					turnAt := sp.workerTurnAt[w.Name]
+					delete(sp.workerPromptAt, w.Name)
+					if !sp.workerReportedSinceLocked(w, turnAt, now) {
+						fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, errorOnly: true})
+					}
+				}
 			}
 		}
 	}
@@ -961,7 +1104,7 @@ func (sp *Super) tick(parent context.Context) {
 		sp.reconcileHibernatingWorker(ctx, r.name, r.alive, now)
 	}
 	for _, f := range fin {
-		sp.workerSettled(ctx, f.w, f.blocked)
+		sp.workerSettled(ctx, f.w, f.blocked, f.settledStatus, f.turnAt, f.errorOnly)
 	}
 	for _, w := range dead {
 		sp.workerDead(ctx, w)
@@ -1277,7 +1420,19 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 		}
 	}
 	if target != routerName {
-		sp.touchWorkerActivityLocked(target, time.Now(), true)
+		now := time.Now()
+		sp.touchWorkerActivityLocked(target, now, true)
+		sp.cancelWorkerRetryLocked(target)
+		sp.initWorkerRetryMapsLocked()
+		sp.workerPromptAt[target] = now
+		sp.workerTurnAt[target] = now
+		if w := sp.st.Workers[target]; w != nil && !w.Ended {
+			if w.Status == "error" || w.Status == "retrying" {
+				w.Status = "idle"
+			}
+			w.LastError = ""
+			w.RetryCount = 0
+		}
 	}
 	for _, t := range list {
 		t.Targets = remove(t.Targets, target)
@@ -1359,7 +1514,7 @@ func deathReason(screen string) string {
 	return loose
 }
 
-func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool) {
+func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, settledStatus string, turnAt time.Time, errorOnly bool) {
 	// The human chose to bypass permissions in settings, so a worker's
 	// "trust this folder?" (the folder Collie started it in) isn't theirs to
 	// click. Anything else still goes to them.
@@ -1374,68 +1529,71 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool) {
 		return
 	}
 	summary := sp.lastAssistant(ctx, w)
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	if blocked {
+		choices := sp.choicesText(ctx, w.PaneID)
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
 		sp.ingestLocked("worker", w.Thread, w.Name,
-			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `%s answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, sp.choicesText(ctx, w.PaneID), sp.cliBin(), w.Name), "", "", w.Name)
+			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `%s answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, choices, sp.cliBin(), w.Name), "", "", w.Name)
 		sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
 		return
 	}
-	if msg := sp.workerAgentError(ctx, w, summary); msg != "" {
-		// Its agent stopped it (out of quota, logged out, the API down):
-		// the turn ended, the work did not.
-		t := sp.ingestLocked("worker", w.Thread, w.Name,
-			fmt.Sprintf("worker %s stopped on an error from its agent, not because it was done:\n%s\nLast message before it:\n%s\nIf this is a usage limit, a login or an outage, it won't get better by itself soon: hand the job to another kind of agent (spawn a fresh one with the brief and what this one got done; --resume only works with the same agent), then tell the human in one line what happened and who carries on.", w.Name, msg, summary), "", "", w.Name)
-		e := sp.addEntryLocked("event", w.Thread, w.Name+" 出错了："+msg, w.Name, "error")
-		if t != nil {
-			t.Entry = e.ID
-		}
+	errInfo := sp.detectWorkerAPIError(ctx, w, summary)
+	now := time.Now()
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if w.Ended {
 		return
 	}
+	if sp.workerReportedSinceLocked(w, turnAt, now) {
+		if settledStatus == "" {
+			settledStatus = "done"
+		}
+		w.Status = settledStatus
+		w.LastError = ""
+		w.RetryCount = 0
+		t := now
+		w.IdleSince = &t
+		sp.changed()
+		return
+	}
+	if errInfo.Message != "" {
+		// Its agent stopped on a model API error (outage, rate limit, auth,
+		// quota, invalid model...): the turn ended, the work did not.
+		waits := sp.retryWaits()
+		if errInfo.Retryable && !sp.st.Settings.Paused && w.RetryCount < len(waits) {
+			wait := waits[w.RetryCount]
+			w.RetryCount++
+			w.Status = "retrying"
+			w.LastError = errInfo.Message
+			w.IdleSince = nil
+			sp.scheduleWorkerRetryLocked(w.Name, wait, errInfo.Message)
+			sp.changed()
+			log.Printf("worker %s: transient API error (%s); scheduling retry %d/%d in %s", w.Name, errInfo.Message, w.RetryCount, len(waits), wait)
+			return
+		}
+		sp.failWorkerAPIErrorLocked(w, errInfo.Message, summary, w.RetryCount)
+		return
+	}
+	if errorOnly {
+		return
+	}
+	sp.cancelWorkerRetryLocked(w.Name)
+	w.RetryCount = 0
+	w.LastError = ""
+	if settledStatus == "" {
+		settledStatus = "idle"
+	}
+	w.Status = settledStatus
+	t := now
+	w.IdleSince = &t
+	sp.changed()
 	sp.ingestLocked("worker", w.Thread, w.Name,
 		fmt.Sprintf("worker %s finished a turn. Last message:\n%s", w.Name, summary), "", "", w.Name)
 	sp.addEntryLocked("event", w.Thread, w.Name+" 完成了一轮", w.Name, "done")
 	if sp.s != nil {
 		sp.s.onWorkerSettledQuota(w.Kind)
 	}
-}
-
-// workerQuotaRe is an agent CLI saying it can't go on: a usage limit, the
-// login, the API. Narrower than agentErrRe: a worker's screen is full of its
-// work, and "error:" there is mostly the work's own.
-var workerQuotaRe = regexp.MustCompile(`(?i)(usage limit|spending limit|free trial|limit reached|hit your( \w+)? limit|reached your( \w+)? limit|quota exceeded|exceeded your( current)? quota|resource.?exhausted|daily limit|rate.?limit(ed)?\b|credit balance|insufficient balance|out of credits|please run /login|run ['"]?(cursor-)?agent login['"]?|cursor login|not logged in|not authenticated|authentication required|authentication failed|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|failed to initialize session services|model not found|no models? (available|configured)|api error|overloaded|unexpected status \d{3}|try again (at|in) |auth_unavailable|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?用完|配额不足|登录二维码已过期|请求频率过高)`)
-
-// workerAgentError reads the bottom of a worker's terminal after a turn:
-// what its agent printed when it gave up, or "". A line that is also in its
-// last message is the work talking about such things, not the agent.
-func (sp *Super) workerAgentError(ctx context.Context, w *Worker, summary string) string {
-	if w.PaneID == "" {
-		return ""
-	}
-	rr, err := sp.s.herdr.Read(ctx, w.PaneID, "recent", "text", 40)
-	if err != nil {
-		return ""
-	}
-	return agentStopLine(rr.Text, summary)
-}
-
-func agentStopLine(screen, summary string) string {
-	var tail []string
-	for _, l := range strings.Split(screen, "\n") {
-		if t := strings.TrimSpace(l); t != "" {
-			tail = append(tail, t)
-		}
-	}
-	if len(tail) > 12 {
-		tail = tail[len(tail)-12:]
-	}
-	for _, l := range tail {
-		if workerQuotaRe.MatchString(l) && !strings.Contains(summary, strings.Trim(l, "⎿⏺●•✗✘⚠■│ ")) {
-			return clip(strings.Trim(l, "⎿⏺●•✗✘⚠■│ "), 200)
-		}
-	}
-	return ""
 }
 
 func (sp *Super) lastAssistant(ctx context.Context, w *Worker) string {
@@ -1506,7 +1664,11 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 		sp.routerReadsFresh()
 		lctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		_, _, err := sp.s.startAgent(lctx, "", kinds[kind], routerName, sp.routerDir(), routerLabel, args)
+		rkind := kinds[kind]
+		if rkind == "" {
+			rkind = kind
+		}
+		_, _, err := sp.s.startAgent(lctx, "", rkind, routerName, sp.routerDir(), routerLabel, args)
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
 		var he *HerdrError
@@ -1739,18 +1901,67 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, label, by, machine, model,
 	if kind == "" {
 		kind = sp.st.Settings.WorkerKind
 	}
-	if _, ok := kinds[kind]; !ok {
-		sp.mu.Unlock()
-		return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity, doubao, cursor, pi, omp)", kind)
-	}
-	// Say so now, while the router can still pick another computer or kind.
-	have := m.Agents
-	if m.Local {
-		have = localAgents(sp.s.home, false)
-	}
-	if have != nil && !slices.Contains(have, kinds[kind]) {
-		sp.mu.Unlock()
-		return nil, nil, fmt.Errorf("%s has no %s installed (it has: %s); pick another computer or kind", m.Name, kind, strings.Join(append(have, "none")[:max(len(have), 1)], ", "))
+	canon, isBuiltin := kinds[kind]
+	var localPlugin *AgentPluginSpec
+	var remotePlugin *AgentPluginView
+	if !isBuiltin {
+		norm := strings.ToLower(strings.TrimSpace(kind))
+		if m.Local {
+			localPlugin = sp.s.localStandalonePlugin(norm)
+			if localPlugin == nil {
+				sp.mu.Unlock()
+				return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity, doubao, cursor, pi, omp, or a local plugin id)", kind)
+			}
+			if resolvePluginCommand(localPlugin.Command, sp.s.home) == "" {
+				sp.mu.Unlock()
+				return nil, nil, fmt.Errorf("%s has no %s installed (command %q not found)", m.Name, localPlugin.Label, localPlugin.Command)
+			}
+			canon = localPlugin.ID
+			kind = localPlugin.ID
+		} else {
+			sp.mu.Unlock()
+			rlist, rerr := sp.s.remoteAgentPlugins(context.Background(), m.ID)
+			sp.mu.Lock()
+			if rerr == nil {
+				for i := range rlist {
+					if !rlist[i].BuiltinOverride && rlist[i].ID == norm {
+						cp := rlist[i]
+						remotePlugin = &cp
+						break
+					}
+				}
+			}
+			if remotePlugin == nil {
+				sp.mu.Unlock()
+				return nil, nil, fmt.Errorf("unknown kind %q on %s (claude, codex, antigravity, doubao, cursor, pi, omp, or a registered plugin id)", kind, m.Name)
+			}
+			if !remotePlugin.Installed {
+				sp.mu.Unlock()
+				return nil, nil, fmt.Errorf("%s has no %s installed (command %q not found)", m.Name, remotePlugin.Label, remotePlugin.Command)
+			}
+			canon = remotePlugin.ID
+			kind = remotePlugin.ID
+		}
+	} else {
+		// Say so now, while the router can still pick another computer or kind.
+		have := m.Agents
+		if m.Local {
+			have = localAgents(sp.s.home, false)
+		}
+		hasOverride := false
+		if m.Local {
+			if ov, ok := sp.st.Settings.EngineOverrides[canon]; ok && strings.TrimSpace(ov.Command) != "" && resolvePluginCommand(ov.Command, sp.s.home) != "" {
+				hasOverride = true
+			} else if fp := sp.s.localBuiltinOverridePlugin(canon); fp != nil && resolvePluginCommand(fp.Command, sp.s.home) != "" {
+				hasOverride = true
+			}
+		} else if ov, ok := sp.st.Settings.EngineOverrides[canon]; ok && strings.TrimSpace(ov.Command) != "" {
+			hasOverride = true
+		}
+		if !hasOverride && have != nil && !slices.Contains(have, canon) {
+			sp.mu.Unlock()
+			return nil, nil, fmt.Errorf("%s has no %s installed (it has: %s); pick another computer or kind", m.Name, kind, strings.Join(append(have, "none")[:max(len(have), 1)], ", "))
+		}
 	}
 	if cwd == "" && (m.ID == sp.st.Settings.WorkerMachine || (m.Local && sp.st.Settings.WorkerMachine == "")) {
 		cwd = sp.st.Settings.WorkerCwd
@@ -1790,6 +2001,9 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, label, by, machine, model,
 		return nil, nil, fmt.Errorf("directory not found: %s", dir)
 	}
 	w := &Worker{Name: name, Label: cleanWorkerLabel(label), Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Task: task, Thread: thread, CreatedBy: by, CreatedAt: time.Now(), Status: "starting", Session: resume}
+	sp.cancelWorkerRetryLocked(name)
+	delete(sp.workerTurnAt, name)
+	delete(sp.workerPromptAt, name)
 	sp.st.Workers[name] = w
 	if subscribe {
 		th := sp.threadLocked(thread)
@@ -1808,12 +2022,16 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, label, by, machine, model,
 	sp.addEntryLocked("event", thread, fmt.Sprintf("%s %s（%s%s）：%s", verb, name, kind, where, clip(firstLine(task), 120)), name, "spawn")
 	sp.mu.Unlock()
 	if resume != "" && sp.s != nil {
-		sp.s.forgetSession(kinds[kind], m.ID, resume)
+		sp.s.forgetSession(canon, m.ID, resume)
 	}
 
 	// The default model applies to the default kind of worker.
 	sp.mu.Lock()
-	if kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
+	defWorkerCanon := kinds[sp.st.Settings.WorkerKind]
+	if defWorkerCanon == "" {
+		defWorkerCanon = sp.st.Settings.WorkerKind
+	}
+	if canon == defWorkerCanon {
 		if model == "" {
 			model = sp.st.Settings.WorkerModel
 		}
@@ -1821,11 +2039,40 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, label, by, machine, model,
 			effort = sp.st.Settings.WorkerEffort
 		}
 	}
-	effort = effectiveEffort(kind, model, effort)
+	if localPlugin != nil {
+		if !localPlugin.supportsEffort() {
+			effort = ""
+		}
+	} else if remotePlugin != nil {
+		if len(remotePlugin.Efforts) == 0 {
+			effort = ""
+		}
+	} else {
+		effort = effectiveEffort(kind, model, effort)
+	}
 	w.Run = &[2]string{model, effort}
 	ask := sp.st.Settings.AskPermissions
 	sp.mu.Unlock()
-	wargs := withBypass(modelArgs(kind, model, effort), kind, ask)
+
+	var wargs []string
+	switch {
+	case localPlugin != nil:
+		wargs = withBypassPlugin(modelArgsForPlugin(localPlugin, model, effort), localPlugin, ask)
+	case remotePlugin != nil:
+		if remotePlugin.Protocol == "acp" {
+			if strings.TrimSpace(model) != "" {
+				wargs = append(wargs, "--model", strings.TrimSpace(model))
+			}
+			if strings.TrimSpace(effort) != "" {
+				wargs = append(wargs, "--effort", strings.TrimSpace(effort))
+			}
+			if !ask {
+				wargs = append(wargs, "-y")
+			}
+		}
+	default:
+		wargs = withBypass(modelArgs(kind, model, effort), kind, ask)
+	}
 
 	// started answers whoever is still waiting on the spawn (superSpawn waits
 	// a few seconds): a failure it hears it can say at once, as the spawn's
@@ -1843,13 +2090,27 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, label, by, machine, model,
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		bin := workerCollieBin(sp.bin, m, kind)
-		// codex's resume is a subcommand: it goes first, the flags after it.
-		args := append(resumeArgs(kinds[kind], resume), wargs...)
-		if kinds[kind] == "claude" {
-			// Reporting back is part of the job; don't make it a permission prompt.
-			args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
+		var pane, ws string
+		var err error
+		switch {
+		case remotePlugin != nil && remotePlugin.Protocol == "acp":
+			args := append(resumeArgs(canon, resume), wargs...)
+			pane, ws, err = sp.s.startBridgeAgent(ctx, m.ID, canon, name, dir, name, args)
+		case remotePlugin != nil && remotePlugin.Protocol == "tui":
+			pane, ws, err = sp.s.launchRemoteNodeAgent(ctx, m.ID, canon, name, dir, name, resumeArgs(canon, resume), model, effort)
+		case localPlugin != nil && localPlugin.Protocol == "tui":
+			ov := applyTUIPluginEnv(localPlugin.toLaunchOverride(), localPlugin, model, effort, !ask)
+			args := append(resumeArgs(canon, resume), wargs...)
+			pane, ws, err = sp.s.startCustomCommandAgent(ctx, "", canon, ov, name, dir, name, args)
+		default:
+			// codex's resume is a subcommand: it goes first, the flags after it.
+			args := append(resumeArgs(canon, resume), wargs...)
+			if canon == "claude" {
+				// Reporting back is part of the job; don't make it a permission prompt.
+				args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
+			}
+			pane, ws, err = sp.s.startAgent(ctx, m.ID, canon, name, dir, name, args)
 		}
-		pane, ws, err := sp.s.startAgent(ctx, m.ID, kinds[kind], name, dir, name, args)
 		if pane != "" {
 			sp.s.herdr.RememberRun(pane, model, effort)
 		}
@@ -1943,7 +2204,16 @@ func (sp *Super) Report(name, text string) error {
 		return fmt.Errorf("unknown worker %s", name)
 	}
 	now := time.Now()
+	sp.cancelWorkerRetryLocked(name)
+	delete(sp.workerPromptAt, name)
 	w.LastReport, w.ReportAt = text, now
+	w.LastError = ""
+	w.RetryCount = 0
+	if w.Status == "error" || w.Status == "retrying" {
+		w.Status = "done"
+		t := now
+		w.IdleSince = &t
+	}
 	sp.touchWorkerActivityLocked(name, now, false)
 	t := sp.ingestLocked("worker", w.Thread, name, fmt.Sprintf("report from %s:\n%s", name, text), "", "", name)
 	e := sp.addEntryLocked("event", w.Thread, name+" 回报："+clip(text, 160), name, "done")
@@ -2885,7 +3155,7 @@ func (sp *Super) dismiss(id string, syncExternal bool) {
 		sp.st.Dismissed = map[string]bool{}
 	}
 	changed := !sp.st.Dismissed[id]
-	if e := sp.findEntryLocked(id); e != nil && e.Role == "collie" && len(e.Options) > 0 && e.Pick == nil {
+	if e := sp.findEntryLocked(id); e != nil && e.Role == "collie" && len(e.Options) > 0 && (e.Pick == nil || e.Pick.State == PickStateReceded) {
 		e.Pick = &DecisionPick{State: "dismissed", At: time.Now()}
 		changed = true
 	}
@@ -2921,61 +3191,8 @@ func inReplyChain(startID, targetID string, parentOf map[string]string) bool {
 }
 
 // pendingLocked computes unanswered --opt and --check Collie messages in chat:main.
-// An item resolves ONLY on explicit action:
-//  1. the human tapped「已处理」or × (/api/super/dismiss),
-//  2. the human tapped one of its options or explicitly replied on its reply
-//     chain (re.entry points to e.id or an ancestor/descendant on the same chain).
-//
-// Plain unquoted new topics never auto-clear unanswered --opt or --check cards.
 func (sp *Super) pendingLocked(now time.Time) []PendingItem {
-	es := sp.st.Entries
-	parentOf := make(map[string]string, len(es))
-	for _, x := range es {
-		if x.ID != "" && x.Re != nil && x.Re.Entry != "" {
-			parentOf[x.ID] = x.Re.Entry
-		}
-	}
-	var out []PendingItem
-	for i, e := range es {
-		if e.Role != "collie" || (e.Thread != "" && e.Thread != mainThread) || (len(e.Options) == 0 && !e.Check) || e.ID == "" {
-			continue
-		}
-		if sp.st.Dismissed[e.ID] || e.Pick != nil {
-			continue
-		}
-		if !now.IsZero() && !e.At.IsZero() && now.Sub(e.At) > pendingMaxAge {
-			continue
-		}
-		opts := cleanOptions(e.Options)
-		if len(opts) == 0 && !e.Check {
-			continue
-		}
-		resolved := false
-		for j := i + 1; j < len(es); j++ {
-			next := es[j]
-			if next.Thread != "" && next.Thread != mainThread {
-				continue
-			}
-			if next.Role != "user" || next.Re == nil || next.Re.Entry == "" {
-				continue
-			}
-			reID := next.Re.Entry
-			if inReplyChain(reID, e.ID, parentOf) || inReplyChain(e.ID, reID, parentOf) {
-				resolved = true
-				break
-			}
-		}
-		if !resolved {
-			out = append(out, PendingItem{
-				ID:      e.ID,
-				At:      e.At,
-				Summary: pendingSummary(e.Text, opts),
-				Options: opts,
-				Check:   e.Check,
-			})
-		}
-	}
-	return out
+	return sp.pendingForThreadLocked(mainThread, now)
 }
 
 var (
@@ -3338,7 +3555,8 @@ func (sp *Super) jumpLink() string {
 
 // sendNotifications paces outgoing notifications: messages are coalesced and
 // sent at most every 20 seconds, and not at all while you are looking at
-// Collie (you see them there).
+// Collie (you see them there) unless AlwaysNotify is on, in which case the
+// Web-active silence is skipped and every configured channel still pushes.
 func (sp *Super) sendNotifications() {
 	sp.mu.Lock()
 	if len(sp.notifyBuf) == 0 || time.Since(sp.notifyAt) < 20*time.Second {
@@ -3348,13 +3566,14 @@ func (sp *Super) sendNotifications() {
 	notices := sp.notifyBuf
 	text := noticesText(notices)
 	url, toLark := sp.st.Settings.NotifyWebhook, sp.st.Settings.NotifyLark
+	alwaysNotify := sp.st.Settings.AlwaysNotify
 	looking := time.Since(sp.seenAt) < 75*time.Second
 	link := sp.seenURL
 	feishuWS := sp.feishu
 	useFeishuWS := feishuWS != nil && feishuWS.CanSendFallback()
 	sp.notifyBuf, sp.notifyAt = nil, time.Now()
 	sp.mu.Unlock()
-	if looking {
+	if looking && !alwaysNotify {
 		return
 	}
 	if link != "" {
@@ -3430,6 +3649,9 @@ func (sp *Super) Show(id string) (string, bool) {
 		}
 		fmt.Fprintf(&b, "status: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", w.Status, w.Thread, w.PaneID, w.Cwd, w.CreatedAt.Format("01-02 15:04"), w.CreatedBy)
 		fmt.Fprintf(&b, "\ntask:\n%s\n", w.Task)
+		if w.LastError != "" {
+			fmt.Fprintf(&b, "\nlast error: %s\n", w.LastError)
+		}
 		if w.LastReport != "" {
 			fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", w.ReportAt.Format("01-02 15:04"), w.LastReport)
 		}
@@ -3861,6 +4083,12 @@ func collieAllow(bin string, extra ...string) []string {
 // routerArgsLocked: the extra launch flags plus the chosen model and effort.
 func (sp *Super) routerArgsLocked() []string {
 	st := sp.st.Settings
+	if sp.s != nil {
+		if p := sp.s.localStandalonePlugin(st.RouterKind); p != nil {
+			args := append(append([]string{}, st.RouterArgs...), modelArgsForPlugin(p, st.RouterModel, st.RouterEffort)...)
+			return withBypassPlugin(args, p, st.AskPermissions)
+		}
+	}
 	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.RouterModel, st.RouterEffort)...)
 	return withBypass(args, st.RouterKind, st.AskPermissions)
 }
@@ -3868,8 +4096,10 @@ func (sp *Super) routerArgsLocked() []string {
 // The model and effort the router was launched with, kept across hub restarts.
 func (sp *Super) setRouterRun(run [2]string) {
 	sp.routerRun = &run
-	b, _ := json.Marshal(run)
-	sp.db.Exec(`INSERT INTO kv(k,v) VALUES('router_run',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
+	if sp.db != nil {
+		b, _ := json.Marshal(run)
+		sp.db.Exec(`INSERT INTO kv(k,v) VALUES('router_run',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
+	}
 }
 
 func (sp *Super) routerRunLocked() *[2]string {
@@ -3891,6 +4121,7 @@ type routerLaunchConfig struct {
 	Effort         string   `json:"effort,omitempty"`
 	Args           []string `json:"args,omitempty"`
 	AskPermissions bool     `json:"ask_permissions,omitempty"`
+	OverrideCmd    string   `json:"override_cmd,omitempty"`
 }
 
 func routerLaunchOf(st Settings) routerLaunchConfig {
@@ -3904,17 +4135,22 @@ func routerLaunchOf(st Settings) routerLaunchConfig {
 			args = append(args, t)
 		}
 	}
+	ovCmd := ""
+	if ov, ok := st.EngineOverrides[k]; ok {
+		ovCmd = strings.TrimSpace(ov.Command)
+	}
 	return routerLaunchConfig{
 		Kind:           k,
 		Model:          strings.TrimSpace(st.RouterModel),
 		Effort:         effectiveEffort(st.RouterKind, st.RouterModel, st.RouterEffort),
 		Args:           args,
 		AskPermissions: st.AskPermissions,
+		OverrideCmd:    ovCmd,
 	}
 }
 
 func routerLaunchEqual(a, b routerLaunchConfig) bool {
-	if a.Kind != b.Kind || a.Model != b.Model || a.Effort != b.Effort || a.AskPermissions != b.AskPermissions {
+	if a.Kind != b.Kind || a.Model != b.Model || a.Effort != b.Effort || a.AskPermissions != b.AskPermissions || a.OverrideCmd != b.OverrideCmd {
 		return false
 	}
 	return slices.Equal(a.Args, b.Args)

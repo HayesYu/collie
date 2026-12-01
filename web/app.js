@@ -38,6 +38,340 @@
     _mdCache.clear();
   }
   rebuildTimeFormatters();
+
+  // ───────────────────────────── custom assistant identity (#t17083 / #t17085)
+  // Restrained nickname + avatar for the local Collie. The server is the
+  // security boundary: only data: URLs with png/jpeg/webp MIME, strict
+  // base64 and a 64 KiB decoded cap (plus magic-byte sniffing) are accepted.
+  // The client pre-crops a center square to 128×128 and compresses to
+  // <=48 KiB so the stored payload and every Pals wire copy stay tiny.
+  const COLLIE_DEFAULT_ICON_HTML = '<img src="/icon.svg" alt="">';
+  const IDENTITY_AVATAR_PX = 128;
+  const IDENTITY_AVATAR_MAX_BYTES = 48 * 1024;
+  const IDENTITY_AVATAR_DATA_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+  // The static GitHub Pages demo ships relative avatar fixtures; the real hub
+  // only ever stores canonical data URLs (backend ValidateAssistantAvatar).
+  const IDENTITY_DEMO_AVATAR_RE = /^avatars\/[A-Za-z0-9._-]+\.(?:png|jpe?g|webp)$/i;
+  const identityProfile = {
+    name: "Collie", assistant_name: "", assistant_avatar: "",
+    default_name: "Collie", max_name_runes: 32, max_avatar_bytes: 65536,
+    loaded: false, rev: 0,
+  };
+  let identityLoadPromise = null;
+  const peerAvatarMap = new Map(); // peer id -> sanitized avatar src ("" = default)
+  let peerHubAvatarSrc = "";
+  // Compact change fingerprint so render signatures can invalidate when synced
+  // peer avatars arrive (full data URLs must never go into sig strings).
+  let peerAvatarVersion = 0;
+  let peerAvatarFingerprint = "";
+  function peerAvatarFingerprintOf() {
+    let h = 0x811c9dc5;
+    const mix = (s) => {
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+      }
+    };
+    mix(peerHubAvatarSrc || "");
+    const ids = Array.from(peerAvatarMap.keys()).sort();
+    for (const id of ids) mix(id + ":" + (peerAvatarMap.get(id) || ""));
+    return (h >>> 0).toString(16);
+  }
+
+  function isSafeIdentityAvatar(src) {
+    const s = String(src || "");
+    return IDENTITY_AVATAR_DATA_RE.test(s) || IDENTITY_DEMO_AVATAR_RE.test(s);
+  }
+  function identityDisplayName() {
+    const custom = String(identityProfile.assistant_name || "").trim();
+    return custom || identityProfile.default_name || "Collie";
+  }
+  function collieAvatarSrc() {
+    return isSafeIdentityAvatar(identityProfile.assistant_avatar) ? identityProfile.assistant_avatar : "/icon.svg";
+  }
+  function avatarIsBitmapSrc(src) {
+    return /^data:image\/(?:png|jpeg|webp);base64,/i.test(String(src || ""));
+  }
+  // Raster photo source: canonical data URL in the real hub, or a relative
+  // avatar fixture shipped by the static Pages demo. Both must opt out of the
+  // legacy monochrome icon invert in dark mode.
+  function avatarIsRasterSrc(src) {
+    return avatarIsBitmapSrc(src) || IDENTITY_DEMO_AVATAR_RE.test(String(src || ""));
+  }
+  // Decorative Collie avatar <img> for chat/rail surfaces. The default mark
+  // keeps the legacy literal markup (and its dark-mode invert treatment).
+  function collieAvatarImgHTML() {
+    const src = collieAvatarSrc();
+    if (src === "/icon.svg") return COLLIE_DEFAULT_ICON_HTML;
+    return `<img src="${esc(src)}" alt=""${avatarIsRasterSrc(src) ? ' class="av-bitmap"' : ""}>`;
+  }
+  function identityPreviewImgHTML() {
+    const src = collieAvatarSrc();
+    if (src === "/icon.svg") return COLLIE_DEFAULT_ICON_HTML;
+    return `<img src="${esc(src)}" alt="${esc(tx("identity.avatarPreviewAlt", "当前 Collie 头像预览"))}"${avatarIsRasterSrc(src) ? ' class="av-bitmap"' : ""}>`;
+  }
+  function peerAvatarSrcFor(p) {
+    const id = p && typeof p === "object" ? p.id : p;
+    const direct = p && typeof p === "object" ? String(p.avatar || "") : "";
+    const fromMap = id ? String(peerAvatarMap.get(id) || "") : "";
+    const a = direct || fromMap;
+    return isSafeIdentityAvatar(a) ? a : "";
+  }
+  // Peer (pal) avatar <img>; absent/invalid synced avatar falls back to the
+  // same default border-collie mark every Collie ships with.
+  function peerAvatarImgHTML(p, altName) {
+    const a = peerAvatarSrcFor(p);
+    if (!a) return COLLIE_DEFAULT_ICON_HTML;
+    const alt = altName
+      ? ` alt="${esc(tx("peer.rowAvatarAlt", "{name} 的头像", { name: altName }))}"`
+      : ' alt=""';
+    return `<img src="${esc(a)}"${alt}${avatarIsRasterSrc(a) ? ' class="av-bitmap"' : ""}>`;
+  }
+  // Wrapped avatar for Pals list rows (stable 30px circle layout).
+  function peerAvatarSpanHTML(p) {
+    return `<span class="pm-peer-av">${peerAvatarImgHTML(p, p && p.name)}</span>`;
+  }
+  // Chat-row avatar for a Collie-role entry. Inbound pal letters are stored as
+  // peer-note entries with ref "peer:<peerID>:<topic>"; those rows carry the
+  // *sender pal's* synced avatar (default mark when absent). Everything else
+  // (normal Collie replies, thinking-adjacent rows) uses the local identity.
+  function collieRowAvatarHTML(e) {
+    const ref = String(e && e.ref || "");
+    if (e && e.tone === "peer-note") {
+      const m = /^peer:([^:]+):/.exec(ref);
+      if (m) return peerAvatarImgHTML({ id: m[1], avatar: peerAvatarMap.get(m[1]) || "" });
+    }
+    return collieAvatarImgHTML();
+  }
+  function seedPeerAvatarData(pr) {
+    if (!pr || typeof pr !== "object") return false;
+    peerHubAvatarSrc = isSafeIdentityAvatar(pr.hub_avatar) ? pr.hub_avatar : "";
+    for (const p of Array.isArray(pr.peers) ? pr.peers : []) {
+      if (p && p.id) peerAvatarMap.set(p.id, isSafeIdentityAvatar(p.avatar) ? p.avatar : "");
+    }
+    const fp = peerAvatarFingerprintOf();
+    if (fp !== peerAvatarFingerprint) {
+      peerAvatarFingerprint = fp;
+      peerAvatarVersion++;
+      return true;
+    }
+    return false;
+  }
+  // Repaint surfaces that embed peer avatars after an async seed lands.
+  function repaintPeerAvatarSurfaces() {
+    try {
+      for (const sel of ["#super-thread", "#td-list"]) {
+        const el = $(sel);
+        if (el) { el._html = ""; el._sig = ""; }
+      }
+      try { renderSuper({ force: true }); } catch {}
+      try { renderThreadDrawer(); } catch {}
+      try {
+        if (intModal?.open && intModalKind === "peers") {
+          patchPeerCardAvatar();
+          patchPeerHeaderAndList();
+        }
+      } catch {}
+    } catch {}
+  }
+  async function loadPeerAvatarMap() {
+    try {
+      const pr = await api("/api/super/peers");
+      if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
+      return pr;
+    } catch { return null; }
+  }
+  function applyIdentityView(v) {
+    if (!v || typeof v !== "object") return;
+    identityProfile.default_name = v.default_name || "Collie";
+    identityProfile.name = v.name || identityProfile.default_name;
+    identityProfile.assistant_name = typeof v.assistant_name === "string" ? v.assistant_name : "";
+    identityProfile.assistant_avatar = isSafeIdentityAvatar(v.assistant_avatar) ? v.assistant_avatar : "";
+    identityProfile.max_name_runes = Number(v.max_name_runes) > 0 ? Number(v.max_name_runes) : 32;
+    identityProfile.max_avatar_bytes = Number(v.max_avatar_bytes) > 0 ? Number(v.max_avatar_bytes) : 65536;
+    identityProfile.loaded = true;
+    identityProfile.rev++;
+  }
+  async function loadIdentity(force) {
+    if (identityLoadPromise && !force) return identityLoadPromise;
+    identityLoadPromise = (async () => {
+      try {
+        const v = await api("/api/identity");
+        applyIdentityView(v);
+        applyIdentityToChrome();
+      } catch {
+        // Old hub / offline / demo mock gap: built-in defaults keep the UI usable.
+        identityProfile.loaded = true;
+      } finally {
+        identityLoadPromise = null;
+      }
+    })();
+    return identityLoadPromise;
+  }
+  async function saveIdentityPatch(patch) {
+    const v = await api("/api/identity", { method: "POST", body: patch });
+    applyIdentityView(v);
+    applyIdentityToChrome();
+    loadPeerAvatarMap().catch(() => {});
+    return v;
+  }
+  function identityErrorText(err) {
+    const code = err?.identityKey || err?.message || "";
+    if (code === "assistant_name_invalid" || code === "identity.errNameInvalid") {
+      return tx("identity.errNameInvalid", "昵称包含不允许的字符");
+    }
+    if (code === "assistant_avatar_invalid" || code === "identity.errBadImage") {
+      return tx("identity.errBadImage", "仅支持 PNG / JPEG / WebP 图片，且文件内容必须与格式一致");
+    }
+    if (code === "identity.errImageTooBig") {
+      return tx("identity.errImageTooBig", "裁剪压缩后仍超过 48KB，请换一张画面更简单的图片");
+    }
+    if (code === "identity.errProcess") return tx("identity.errProcess", "图片处理失败，请换一张试试");
+    if (code === "identity.errNameTooLong") {
+      return tx("identity.errNameTooLong", "昵称最多 {max} 个字符", { max: identityProfile.max_name_runes });
+    }
+    return tx("identity.saveFailed", "保存失败，请稍后重试");
+  }
+  // Center-square crop → 128×128 → WebP/JPEG compression under 48 KiB.
+  // Throws an Error tagged with identityKey (an i18n key) on any failure.
+  async function processAvatarFile(file) {
+    const fail = (key) => { const e = new Error(key); e.identityKey = key; return e; };
+    if (!file || !/^image\//i.test(String(file.type || ""))) throw fail("identity.errBadImage");
+    let rawBuf;
+    try { rawBuf = await file.arrayBuffer(); } catch { throw fail("identity.errProcess"); }
+    if (!rawBuf || rawBuf.byteLength < 8) throw fail("identity.errBadImage");
+    const magic = sniffImageMime(rawBuf);
+    if (magic !== "image/png" && magic !== "image/jpeg" && magic !== "image/webp") {
+      throw fail("identity.errBadImage");
+    }
+    const sourceBlob = new Blob([rawBuf], { type: magic });
+    let source = null;
+    let sw = 0, sh = 0;
+    try {
+      if (typeof createImageBitmap === "function") {
+        source = await createImageBitmap(sourceBlob);
+        sw = source.width; sh = source.height;
+      } else if (typeof URL !== "undefined" && URL.createObjectURL && typeof Image === "function") {
+        const url = URL.createObjectURL(sourceBlob);
+        try {
+          source = await new Promise((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = () => reject(new Error("decode"));
+            im.src = url;
+          });
+          sw = im.naturalWidth || im.width;
+          sh = im.naturalHeight || im.height;
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      } else {
+        throw new Error("no image decoder");
+      }
+    } catch {
+      throw fail("identity.errProcess");
+    }
+    if (!sw || !sh) { try { source?.close?.(); } catch {} throw fail("identity.errProcess"); }
+    const side = Math.min(sw, sh);
+    const sx = (sw - side) / 2;
+    const sy = (sh - side) / 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = IDENTITY_AVATAR_PX;
+    canvas.height = IDENTITY_AVATAR_PX;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) { try { source?.close?.(); } catch {} throw fail("identity.errProcess"); }
+    ctx.imageSmoothingEnabled = true;
+    try { ctx.imageSmoothingQuality = "high"; } catch {}
+    const drawCropped = (c, cctx, matte) => {
+      if (matte) {
+        cctx.fillStyle = "#ffffff";
+        cctx.fillRect(0, 0, IDENTITY_AVATAR_PX, IDENTITY_AVATAR_PX);
+      }
+      cctx.drawImage(source, sx, sy, side, side, 0, 0, IDENTITY_AVATAR_PX, IDENTITY_AVATAR_PX);
+    };
+    const toBlob = (c, mime, quality) => new Promise((resolve) => {
+      try { c.toBlob((b) => resolve(b), mime, quality); } catch { resolve(null); }
+    });
+    drawCropped(canvas, ctx, false);
+    let outBlob = null;
+    let outMime = "";
+    for (const q of [0.92, 0.85, 0.78, 0.7, 0.6, 0.5, 0.4]) {
+      const b = await toBlob(canvas, "image/webp", q);
+      if (b && b.size > 0 && b.size <= IDENTITY_AVATAR_MAX_BYTES) { outBlob = b; outMime = "image/webp"; break; }
+    }
+    if (!outBlob) {
+      // JPEG has no alpha: composite the crop over a white matte first.
+      const jc = document.createElement("canvas");
+      jc.width = IDENTITY_AVATAR_PX;
+      jc.height = IDENTITY_AVATAR_PX;
+      const jctx = jc.getContext("2d");
+      if (jctx) {
+        jctx.imageSmoothingEnabled = true;
+        try { jctx.imageSmoothingQuality = "high"; } catch {}
+        drawCropped(jc, jctx, true);
+        for (const q of [0.92, 0.85, 0.78, 0.7, 0.6, 0.5, 0.4]) {
+          const b = await toBlob(jc, "image/jpeg", q);
+          if (b && b.size > 0 && b.size <= IDENTITY_AVATAR_MAX_BYTES) { outBlob = b; outMime = "image/jpeg"; break; }
+        }
+      }
+    }
+    try { source?.close?.(); } catch {}
+    if (!outBlob) throw fail("identity.errImageTooBig");
+    const outBuf = await outBlob.arrayBuffer();
+    if (sniffImageMime(outBuf) !== outMime) throw fail("identity.errProcess");
+    const bytes = new Uint8Array(outBuf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return `data:${outMime};base64,${btoa(bin)}`;
+  }
+  function patchPeerCardAvatar() {
+    const box = $("#peer-card-av");
+    if (!box) return;
+    // The Collie 名片 is this Hub's own card, so its mark is the live local
+    // assistant identity: identityProfile is applied synchronously from every
+    // identity GET/POST (boot load, save, reset). Do NOT resolve it from the
+    // async peers caches (peerHubAvatarSrc / intModalDraft.data.hub_avatar):
+    // after a reset those can be cleared while a previously opened modal's
+    // draft still carries the old data URL, and the `||` chain would
+    // resurrect the stale custom avatar on reopen.
+    box.innerHTML = collieAvatarImgHTML();
+  }
+  // Repaint every surface that shows the Collie name/mark after an identity
+  // change. Signature-gated renderers get their caches invalidated first.
+  function applyIdentityToChrome() {
+    try {
+      const title = $(".plan-title");
+      if (title) title.textContent = identityDisplayName();
+    } catch {}
+    try {
+      const prev = $("#id-av-preview");
+      if (prev) prev.innerHTML = identityPreviewImgHTML();
+    } catch {}
+    try {
+      // The sidebar "和 Collie 对话" entry icon is the assistant's own mark
+      // (a chat-entry surface, unlike the excluded top product brand logo),
+      // so it follows the custom nickname/avatar like the chat rows do.
+      const navIco = $("#nav-collie .nav-ico");
+      if (navIco) navIco.innerHTML = collieAvatarImgHTML();
+    } catch {}
+    for (const sel of ["#super-thread", "#crew", "#td-list"]) {
+      const el = $(sel);
+      if (el) { el._html = ""; el._sig = ""; }
+    }
+    try { renderSide(); } catch {}
+    try { renderSuper({ force: true }); } catch {}
+    try { renderThreadDrawer(); } catch {}
+    try { if (typeof view !== "undefined" && view === "prefs") renderPrefs(); } catch {}
+    try {
+      if (intModal?.open && intModalKind === "peers") {
+        patchPeerCardAvatar();
+        patchPeerHeaderAndList();
+      }
+    } catch {}
+  }
+
   let _dayBoundsAt = 0, _todayStart = 0, _yestStart = 0, _tomorrowStart = 0, _dayStamp = "";
   function dayBounds() {
     const now = Date.now();
@@ -114,7 +448,12 @@
   const setText = (el, txt) => {
     if (!el) return;
     const s = String(txt ?? "");
-    if (el.textContent !== s) el.textContent = s;
+    if (el._html) {
+      el._html = "";
+      el.textContent = s;
+    } else if (el.textContent !== s) {
+      el.textContent = s;
+    }
   };
 
   // ───────────────────────────── icons & labels
@@ -127,12 +466,70 @@
     pi: '<svg viewBox="0 0 32 32"><path d="M7 10h18M12 10v13.5c0 1.4-.6 2.5-2 2.5M20 10v12.5c0 2 1 3.5 2.8 3.5.7 0 1.4-.2 2-.6"/></svg>',
     omp: '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="11.5"/><path d="M10.5 12.5h11M13.5 12.5v7.5c0 1-.4 1.6-1.2 1.8M18.5 12.5v7c0 1.2.6 2 1.8 2"/></svg>',
     agent: '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="10"/><path d="M12 15h.01M20 15h.01M12 20c2.4 1.8 5.6 1.8 8 0"/></svg>',
+    plugin: '<svg viewBox="0 0 32 32"><path d="M12 6v6M20 6v6M8 12h16v3a8 8 0 0 1-16 0v-3zM16 23v4"/></svg>',
+    code: '<svg viewBox="0 0 32 32"><path d="M11 10l-6 6 6 6M21 10l6 6-6 6M18 7l-4 18"/></svg>',
+    spark: '<svg viewBox="0 0 32 32"><path d="M16 4l2.8 8.2L27 15l-8.2 2.8L16 26l-2.8-8.2L5 15l8.2-2.8z"/></svg>',
     shell: '<svg viewBox="0 0 32 32"><rect x="4" y="6" width="24" height="20" rx="3"/><path d="M9 13l4 3-4 3M15 20h7"/></svg>',
     collie: '<img src="/icon.svg" alt="" style="width:20px;height:20px">',
   };
   const KIND_LABEL = { claude: "claude", codex: "codex", agy: "antigravity", antigravity: "antigravity", doubao: "doubao", cursor: "cursor", pi: "pi", omp: "omp", "oh-my-pi": "omp" };
+  const pluginCatalogByMachine = new Map();
+  const pluginById = new Map();
+  const pluginInFlight = new Map();
+  function pluginGlyph(p) {
+    const ic = String(p?.icon || "").toLowerCase();
+    if (ic === "code") return GLYPHS.code;
+    if (ic === "terminal" || ic === "shell") return GLYPHS.shell;
+    if (ic === "spark") return GLYPHS.spark;
+    if (ic === "bot" || ic === "agent") return GLYPHS.agent;
+    return GLYPHS.plugin;
+  }
+  function pluginGlyphKey(p) {
+    const ic = String(p?.icon || "").toLowerCase();
+    if (ic === "code" || ic === "spark" || ic === "shell") return ic;
+    if (ic === "terminal") return "shell";
+    if (ic === "bot" || ic === "agent") return "agent";
+    return "plugin";
+  }
+  function standalonePluginsFor(machine = "") {
+    const rec = pluginCatalogByMachine.get(machine || "");
+    if (!rec || !Array.isArray(rec.plugins)) return [];
+    return rec.plugins.filter((p) => p && p.id && !p.builtin_override);
+  }
+  function builtinFileOverrideFor(canonKind, machine = "") {
+    const rec = pluginCatalogByMachine.get(machine || "");
+    if (!rec || !Array.isArray(rec.plugins)) return null;
+    return rec.plugins.find((p) => p && p.builtin_override && p.id === canonKind) || null;
+  }
+  function pluginLabelOf(kind) {
+    const p = pluginById.get(kind);
+    return (p && p.label) || KIND_LABEL[kind] || kind || "";
+  }
+  async function loadAgentPlugins(machine = "", force = false) {
+    const key = machine || "";
+    const cached = pluginCatalogByMachine.get(key);
+    if (!force && cached && Date.now() - cached.at < 30000) return cached;
+    if (!force && pluginInFlight.has(key)) return pluginInFlight.get(key);
+    const q = key ? "?" + new URLSearchParams({ machine: key }) : "";
+    const req = api("/api/agent-plugins" + q).then((data) => {
+      const rec = {
+        dir: (data && data.dir) || "~/.collie/agents",
+        plugins: Array.isArray(data?.plugins) ? data.plugins : [],
+        errors: Array.isArray(data?.errors) ? data.errors : [],
+        at: Date.now(),
+      };
+      pluginCatalogByMachine.set(key, rec);
+      for (const p of rec.plugins) {
+        if (p && p.id && !p.builtin_override) pluginById.set(p.id, p);
+      }
+      return rec;
+    }).catch(() => cached || { dir: "~/.collie/agents", plugins: [], errors: [], at: 0 })
+      .finally(() => { pluginInFlight.delete(key); });
+    pluginInFlight.set(key, req);
+    return req;
+  }
   const STATUS_ZH = {
-    idle: "空闲", working: "工作中", waiting: "在等后台任务", blocked: "等你确认", done: "已完成", unknown: "运行中", shell: "终端",
+    idle: "空闲", working: "工作中", waiting: "在等后台任务", blocked: "等你确认", done: "已完成", error: "出错", retrying: "重试中", unknown: "运行中", shell: "终端",
     asleep: "休眠中", starting: "启动中", gone: "已退出", failed: "启动失败",
   };
   const STATUS_LABEL = new Proxy(STATUS_ZH, {
@@ -154,7 +551,15 @@
   });
   const collieStatus = (s) => (Object.prototype.hasOwnProperty.call(COLLIE_STATUS_ZH, s) ? tx("collie.st." + s, COLLIE_STATUS_ZH[s]) : tx("collie.st.idle", "空闲"));
   const collieDot = (s) => (s === "done" || s === "unknown" ? "idle" : s === "dreaming" ? "starting" : s || "asleep");
-  const glyph = (v) => v.name === ROUTER ? GLYPHS.collie : !v.is_agent ? GLYPHS.shell : (GLYPHS[v.kind] || GLYPHS.agent);
+  // #t17083: the router row in the side list carries the same custom
+  // nickname avatar as the chat surfaces (GLYPHS.collie stays the default).
+  function collieGlyphHTML() {
+    const src = collieAvatarSrc();
+    if (src === "/icon.svg") return GLYPHS.collie;
+    return `<img src="${esc(src)}" alt="" style="width:20px;height:20px" class="av-bitmap">`;
+  }
+  // #t17107: unknown agent kinds fall back to a unified local engine plugin glyph.
+  const glyph = (v) => v.name === ROUTER ? collieGlyphHTML() : !v.is_agent ? GLYPHS.shell : (GLYPHS[v.kind] || (pluginById.has(v.kind) ? pluginGlyph(pluginById.get(v.kind)) : GLYPHS.agent));
 
   // ───────────────────────────── api
   // A page left open keeps its old code after the hub is updated: when the
@@ -1433,10 +1838,13 @@
       // Each hub has its own Collie; only this hub's is "Collie" here.
       ...(a.name === ROUTER ? { name: "Collie · " + h.name, topic: "Collie · " + h.name } : {}) });
     const ms = s.machines && s.machines.length ? s.machines : [{ id: "", name: h.name, local: true, online: s.ok !== false }];
+    // A machine's custom alias (set on that hub) wins over its reported
+    // hostname when composing the federated "hub · machine" label.
+    const dispOf = (m) => String(m?.alias || "").trim() || m?.name || "";
     return {
       agents: (s.agents || []).map(fix), shells: (s.shells || []).map(fix),
       machines: ms.map((m) => ({ ...m, hub: k, id: tagged(m.id, k), local: false,
-        name: m.local ? h.name : h.name + " · " + m.name,
+        name: m.local ? h.name : h.name + " · " + dispOf(m),
         online: online && (m.local ? s.ok !== false : m.online) })),
     };
   }
@@ -2675,13 +3083,39 @@
   };
   const paneOf = (name) => (name ? getAgentByName().get(name)?.pane_id : undefined);
   // A worker's status as the sidebar shows it (which knows when it waits on
-  // background work), else as Collie last saw it.
-  const workerStatus = (w) => (!w.ended && w.name && getAgentByName().get(w.name)?.status) || w.status;
-  const workerBusy = (w) => !w.ended && ["working", "starting", "waiting"].includes(workerStatus(w));
+  // background work), while never letting a raw "done"/"idle" herdr pane status
+  // mask an explicit "error" or "retrying" worker state.
+  const isErrorLikeStatus = (st) => st === "error" || st === "retrying";
+  const isSoftSettledStatus = (st) => !st || st === "idle" || st === "done" || st === "unknown";
+  function resolveEffectiveWorkerStatus(w, liveAgent) {
+    if (w?.ended) return (w.status === "failed" || w.status === "error") ? w.status : "gone";
+    const wSt = w?.status || "";
+    const aSt = liveAgent?.status || "";
+    if (isErrorLikeStatus(wSt) && isSoftSettledStatus(aSt)) return wSt;
+    return aSt || wSt || "unknown";
+  }
+  function effectiveAgentStatus(v) {
+    if (!v) return "";
+    if (!v.is_agent || v.name === ROUTER) return v.status || "";
+    const w = findWorkerForAgent(v);
+    if (w && !w.ended) return resolveEffectiveWorkerStatus(w, v);
+    return v.status || "";
+  }
+  function effectiveAgentLastError(v, supW = null) {
+    const w = supW || (v && v.is_agent && v.name !== ROUTER ? findWorkerForAgent(v) : null);
+    return String(v?.last_error || w?.last_error || "").trim();
+  }
+  const workerStatus = (w) => resolveEffectiveWorkerStatus(w, (!w?.ended && w?.name) ? getAgentByName().get(w.name) : null);
+  const workerBusy = (w) => !w.ended && ["working", "starting", "waiting", "retrying"].includes(workerStatus(w));
   const find = (id) => state.agents.find((a) => a.pane_id === id) || state.shells.find((a) => a.pane_id === id);
   // What to call an agent: the session's own title; a handle like "agy-1" says
   // nothing, so until there's a title use the folder it works in.
-  const autoName = (n) => /^(claude|codex|agy|antigravity|doubao|cursor|pi|omp|oh-my-pi)-\d+$/.test(n || "");
+  const autoName = (n) => {
+    const s = n || "";
+    if (/^(claude|codex|agy|antigravity|doubao|cursor|pi|omp|oh-my-pi)-\d+$/.test(s)) return true;
+    const m = /^([a-z0-9][a-z0-9_-]*)-\d+$/.exec(s);
+    return !!(m && pluginById.has(m[1]));
+  };
   const base = (p) => (p || "").replace(/\/+$/, "").split("/").pop() || "~";
   const cleanLabel = (s) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
   const workerLabelOf = (w) => cleanLabel(w?.label);
@@ -2703,7 +3137,7 @@
     return v.topic || (v.name && !autoName(v.name) ? v.name : base(tilde(v.cwd))) || v.pane_id;
   }
 
-  // Keyed in-place list patcher for sidebar lists (#live-list, #attention, #shells, #recent-list, #rail-live):
+  // Keyed in-place list patcher for sidebar lists (#live-list, #shells, #recent-list, #rail-live):
   // reuses untouched rows and patches changed worker cards in-place so .active state and .dot.working spin phase never flicker.
   function patchSidebarItemInPlace(li, item) {
     if (!item?.patch || !li || typeof li.querySelector !== "function") return false;
@@ -2729,9 +3163,19 @@
     }
     const nameEl = a.querySelector(".name");
     if (nameEl) {
-      if (p.isCollieWorker) {
+      const stBadge = nameEl.querySelector(".item-st-badge");
+      if (!!stBadge !== !!p.hasStBadge) return false;
+      if (p.hasStBadge) {
         const nm = nameEl.querySelector(".nm");
         if (!nm) return false;
+        if (nm.textContent !== p.label) nm.textContent = p.label;
+        if (nm.title !== p.nmTitle) nm.title = p.nmTitle;
+        const wantBadgeCls = "item-st-badge is-" + p.status;
+        if (stBadge.className !== wantBadgeCls) stBadge.className = wantBadgeCls;
+        if (stBadge.textContent !== p.stBadgeText) stBadge.textContent = p.stBadgeText;
+      } else if (p.isCollieWorker) {
+        const nm = nameEl.querySelector(".nm");
+        if (!nm || !nameEl.querySelector(".by-collie")) return false;
         if (nm.textContent !== p.label) nm.textContent = p.label;
         if (nm.title !== p.nmTitle) nm.title = p.nmTitle;
       } else {
@@ -2741,19 +3185,24 @@
     }
     const subEl = a.querySelector(".sub");
     if (subEl) {
-      const wantSubCls = p.sumText ? "sub item-sum" : "sub";
+      const wantSubCls = p.subCls || (p.subHtml != null || p.sumText ? "sub item-sum" : "sub");
       if (subEl.className !== wantSubCls) subEl.className = wantSubCls;
-      const wantSubText = p.sumText || p.sub;
-      if (subEl.textContent !== wantSubText) subEl.textContent = wantSubText;
-      if (p.sumFull) {
-        if (subEl.title !== p.sumFull) subEl.title = p.sumFull;
+      if (p.subHtml != null) {
+        if (subEl.innerHTML !== p.subHtml) subEl.innerHTML = p.subHtml;
+      } else {
+        const wantSubText = p.subText || p.sumText || p.sub;
+        if (subEl.textContent !== wantSubText) subEl.textContent = wantSubText;
+      }
+      const wantSubTitle = p.subTitle || p.sumFull || "";
+      if (wantSubTitle) {
+        if (subEl.title !== wantSubTitle) subEl.title = wantSubTitle;
       } else if (subEl.hasAttribute?.("title")) {
         subEl.removeAttribute("title");
       }
     }
     const dotEl = a.querySelector(".dot");
     if (dotEl) {
-      const wantDotCls = "dot " + p.status;
+      const wantDotCls = p.dotCls || ("dot " + p.status);
       if (dotEl.className !== wantDotCls) dotEl.className = wantDotCls;
       if (dotEl.title !== p.statusTitle) dotEl.title = p.statusTitle;
     }
@@ -2859,25 +3308,71 @@
     const hasAlias = !!(workerLbl && v.name && workerLbl !== v.name);
     const entries = isRealAgent ? (allEntries || chatEntries()) : null;
     const linked = isRealAgent ? ((workerThreadMap || computeWorkerThreadMap(null, entries)).get(v.name) || null) : null;
+    const effStatus = effectiveAgentStatus(v);
+    const lastErr = (effStatus === "error" || effStatus === "retrying") ? effectiveAgentLastError(v) : "";
+    const hasStBadge = effStatus === "error" || effStatus === "retrying";
+    const stBadgeText = hasStBadge ? (STATUS_LABEL[effStatus] || effStatus) : "";
     const sum = isRealAgent ? agentTaskSummary(v, findWorkerForAgent(v), linked, entries) : null;
     const sumText = sum && sum.short && sum.short !== label ? sum.short : "";
     const sumFull = sumText ? (sum.full || sumText) : "";
     const nameTip = hasAlias ? `${label} (${v.name})` : label;
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
-    const cardTitle = sub && sub !== sumFull ? `${nmTitle} · ${sub}` : nmTitle;
-    const line2Html = sumText
-      ? `<div class="sub item-sum" title="${esc(sumFull)}">${esc(sumText)}</div>`
-      : `<div class="sub">${esc(sub)}</div>`;
-    const itemCls = `item${sumText ? " has-sum" : ""}${linked ? " has-th" : ""}`;
+    const baseCardTitle = sub && sub !== sumFull ? `${nmTitle} · ${sub}` : nmTitle;
+    const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : baseCardTitle;
+    // Plan A (#t16992): unified 工作中 herd carries a restrained three-state
+    // cue. Blocked rows get the amber micro-bar + 等你确认 cue and are pinned
+    // by the list builder; finished rows split into 刚完工未读 (solid dot +
+    // halo + cue) and 已读完工 (muted glyph + hollow ring). Explicit error /
+    // retrying states always override done/idle cues.
+    const herd = herdStateOf(v);
+    const herdCls = herd ? ` is-${herd}` : "";
+    let dotCls = `dot ${effStatus || ""}`;
+    let statusTitle = lastErr ? `${STATUS_LABEL[effStatus] || effStatus}：${lastErr}` : (STATUS_LABEL[effStatus] || effStatus);
+    let subHtml = null; // when set, the .sub line renders this rich inner HTML
+    let subCls = sumText ? "sub item-sum" : "sub";
+    let subText = sumText || sub;
+    let subTitle = sumFull || "";
+    if (effStatus === "error" || effStatus === "retrying") {
+      if (lastErr) {
+        subCls = effStatus === "error" ? "sub is-err-danger" : "sub is-err";
+        subText = lastErr;
+        subTitle = lastErr;
+      }
+    } else if (herd === "blocked") {
+      statusTitle = tx("side.herdBlockedCue", "等你确认");
+      const cue = esc(tx("side.herdBlockedCue", "等你确认"));
+      const rest = esc((sumText || sub).replace(/^等待确认[：:]\s*/, ""));
+      subHtml = `<span class="sub-attn">${cue}</span> · ${rest}`;
+      subCls = "sub item-sum";
+    } else if (herd === "unread") {
+      dotCls = "dot unread-done";
+      statusTitle = tx("side.herdDoneUnreadTip", "刚完工未读");
+      const cue = esc(tx("side.herdDoneUnreadCue", "刚完工"));
+      subHtml = `<span class="sub-done-cue">${cue}</span> · ${esc(sumText || sub)}`;
+      subCls = "sub item-sum";
+    } else if (herd === "read-done") {
+      dotCls = "dot read-done";
+      statusTitle = tx("side.herdReadDoneTip", "已完成 · 已读");
+    }
+    const line2Html = subHtml != null
+      ? `<div class="${subCls}"${subTitle ? ` title="${esc(subTitle)}"` : ""}>${subHtml}</div>`
+      : subTitle
+        ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
+        : `<div class="${subCls}">${esc(subText)}</div>`;
+    const itemCls = `item${sumText || lastErr ? " has-sum" : ""}${linked ? " has-th" : ""}${herdCls}`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
-    const statusTitle = STATUS_LABEL[v.status] || v.status;
+    const nameInner = hasStBadge
+      ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>`
+      : isCollieWorker
+        ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="by-collie">${esc(tx("side.byCollie", "Collie 派出"))}</span>`
+        : esc(label);
     const card = `<a class="${itemCls}" href="${href}"${workerAttr}${paneAttr} title="${esc(cardTitle)}">
       <span class="glyph">${glyph(v)}</span>
-      <span class="body"><div class="name">${isCollieWorker ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="by-collie">${esc(tx("side.byCollie", "Collie 派出"))}</span>` : esc(label)}</div>${line2Html}</span>
-      <span class="dot ${esc(v.status)}" title="${esc(statusTitle)}"></span></a>`;
+      <span class="body"><div class="name">${nameInner}</div>${line2Html}</span>
+      <span class="${dotCls}" title="${esc(statusTitle)}" aria-hidden="true"></span></a>`;
     const thTip = linked ? (linked.title ? tx("side.openLinkedThread", "打开关联话题：{title}", { title: linked.title }) : tx("side.openLinkedThreadDefault", "打开关联话题抽屉")) : "";
     const thAria = linked ? (linked.title ? tx("side.openLinkedThreadAria", "打开 {label} 关联的话题抽屉：{title}", { label, title: linked.title }) : tx("side.openLinkedThreadAriaDefault", "打开 {label} 关联的话题抽屉", { label })) : "";
     const html = !linked
@@ -2891,8 +3386,10 @@
         itemCls, href, cardTitle,
         sideWorker: isCollieWorker ? v.name : "",
         paneId: v.pane_id || "",
-        isCollieWorker, label, nmTitle, sub, sumText, sumFull,
-        status: v.status || "", statusTitle,
+        isCollieWorker, hasStBadge, stBadgeText, label, nmTitle, sub, sumText, sumFull,
+        subCls, subText, subTitle,
+        status: effStatus || "", statusTitle,
+        dotCls, subHtml,
         linked, thTip, thAria,
       },
     };
@@ -2901,7 +3398,16 @@
     return itemSpec(v, workerThreadMap, allEntries).html;
   }
 
-  const machineName = (id) => (state.machines || []).find((m) => m.id === (id || ""))?.name || id || tx("common.localMachine", "本机");
+  // Preferred human label for a machine: the user's custom alias first, then
+  // the raw reported hostname. Identity/routing always use m.id / m.name.
+  const machineDisplay = (m) => (String(m?.alias || "").trim()) || (m?.name || "") || "";
+  // Federated (other-hub) machines already carry the "hub · name" composition
+  // in m.name from tagState; local-hub machines prefer their additive alias.
+  const machineName = (id) => {
+    const m = (state.machines || []).find((x) => x.id === (id || ""));
+    if (!m) return id || tx("common.localMachine", "本机");
+    return m.hub ? (m.name || id) : (machineDisplay(m) || m.name || id);
+  };
   const isCollieOwned = (v) => v.name === ROUTER || isWorker(v.name);
 
   // "09:00", "明天 09:00", "11月24日 09:00".
@@ -2914,6 +3420,7 @@
     const intSum = s?.integrations_summary || {};
     const peerSum = s?.peers_summary || null;
     const intErr = Number(intSum.error) || 0;
+    const queuedCount = Math.max(0, Number(s?.queued) || 0);
     const peerPendingIn = Number(peerSum?.pending_incoming) || 0;
     const peerConnected = peerSum && peerSum.enabled !== false && (Number(peerSum.active) || 0) > 0 ? 1 : 0;
     const okCount = (Number(intSum.connected) || 0) + peerConnected;
@@ -2922,18 +3429,79 @@
       : (s?.follow?.next ? 1 : 0);
     if (intErr > 0) {
       const text = timersCount > 0 ? tx("side.autoErrTimers", "{err} 接入异常 · {timers} 定时", { err: intErr, timers: timersCount }) : tx("side.autoErrOnly", "{err} 接入异常", { err: intErr });
-      return { text, err: true, title: tx("side.autoErrTip", "{err} 个外部接入异常，点开检查接入状态", { err: intErr }) };
+      const title = queuedCount > 0
+        ? tx("side.autoErrQueuedTip", "{err} 个外部接入异常 · {n} 条消息排队中，点开检查", { err: intErr, n: queuedCount })
+        : tx("side.autoErrTip", "{err} 个外部接入异常，点开检查接入状态", { err: intErr });
+      return { text, err: true, title };
     }
-    if (peerPendingIn > 0) {
-      const text = timersCount > 0 ? tx("side.autoPeerReqTimers", "{n} 条狗友申请 · {timers} 定时", { n: peerPendingIn, timers: timersCount }) : tx("side.autoPeerReqOnly", "{n} 条狗友申请", { n: peerPendingIn });
-      return { text, err: false, title: tx("side.autoPeerReqTip", "收到 {n} 条狗友申请，点击去审批", { n: peerPendingIn }) };
-    }
+    const peerText = peerPendingIn > 0
+      ? (timersCount > 0 ? tx("side.autoPeerReqTimers", "{n} 条狗友申请 · {timers} 定时", { n: peerPendingIn, timers: timersCount }) : tx("side.autoPeerReqOnly", "{n} 条狗友申请", { n: peerPendingIn }))
+      : "";
     const parts = [];
     if (okCount > 0) parts.push(tx("side.autoIntCount", "{n} 接入", { n: okCount }));
     if (timersCount > 0) parts.push(tx("side.autoTimerCount", "{n} 定时", { n: timersCount }));
-    if (parts.length) return { text: parts.join(" · "), err: false, title: "" };
+    const baseText = peerText || parts.join(" · ");
+    if (queuedCount > 0) {
+      const title = baseText
+        ? tx("side.autoQueuedTipSub", "自动化 · {n} 条消息排队中 · {sub}", { n: queuedCount, sub: baseText })
+        : tx("side.autoQueuedTip", "自动化 · {n} 条消息排队中", { n: queuedCount });
+      return { text: tx("side.autoQueued", "排队 {n}", { n: queuedCount }), err: false, queued: true, title };
+    }
+    if (peerPendingIn > 0) {
+      return { text: peerText, err: false, title: tx("side.autoPeerReqTip", "收到 {n} 条狗友申请，点击去审批", { n: peerPendingIn }) };
+    }
+    if (parts.length) return { text: baseText, err: false, title: "" };
     return { text: tx("side.autoSubDefault", "接入与定时"), err: false, title: "" };
   }
+
+  // ── Plan A (#t16992): unified 工作中 three-state herd + tightened Recent ──
+  // Recent collapses to the first N rows; the expand/collapse choice reuses the
+  // persisted `extAll` store key (localStorage collie.extAll).
+  const RECENT_PLAN_A_N = 3;
+  // Per-pane completion signatures for the 刚完工未读 → 已读完工 transition.
+  // Keyed `p:<pane_id>`; value `<status>@<createdMs>`. A status/creation change
+  // (a fresh episode on the same pane) re-arms the unread cue.
+  const HERD_SEEN_STORE_KEY = "planAHerdSeen";
+  function herdSeenMap() {
+    const m = store.get(HERD_SEEN_STORE_KEY, {});
+    return m && typeof m === "object" && !Array.isArray(m) ? m : {};
+  }
+  function herdPaneKey(v) {
+    return "p:" + (v?.pane_id || v?.name || "");
+  }
+  function herdSigOf(v) {
+    return `${effectiveAgentStatus(v) || ""}@${liveCreatedMs(v)}`;
+  }
+  // "" for rows that never get a herd state (shells / router); otherwise one of
+  // error | retrying | blocked | running | unread | read-done.
+  function herdStateOf(v) {
+    if (!v || !v.is_agent || v.name === ROUTER) return "";
+    const st = effectiveAgentStatus(v);
+    if (st === "error") return "error";
+    if (st === "retrying") return "retrying";
+    if (st === "blocked") return "blocked";
+    if (st === "done") {
+      return herdSeenMap()[herdPaneKey(v)] === herdSigOf(v) ? "read-done" : "unread";
+    }
+    return "running";
+  }
+  function markHerdSeen(paneId, sig) {
+    if (!paneId) return;
+    const m = herdSeenMap();
+    const key = "p:" + paneId;
+    if (m[key] === sig) return;
+    m[key] = sig;
+    store.set(HERD_SEEN_STORE_KEY, m);
+  }
+  function markHerdSeenForPane(paneId) {
+    const av = (state.agents || []).find((a) => a.pane_id === paneId);
+    if (av) markHerdSeen(paneId, herdSigOf(av));
+  }
+  function markActiveHerdSeen() {
+    if (view !== "pane" || !current) return;
+    markHerdSeenForPane(current);
+  }
+
   let sideRenderedOnce = false;
   let _lastAppBadgeCount = -1;
   function syncDocTitleAndBadge(pendingCount, blockedCount) {
@@ -2984,7 +3552,7 @@
     if (railCollieDot) railCollieDot.hidden = !(pend.length > 0 || unreadCount > 0);
   }
   // O(1)-ish click-frame sidebar active sync: toggles only active classes + unread badge
-  // without rebuilding #live-list/#recent-list/#attention/#shells innerHTML on route changes.
+  // without rebuilding #live-list/#recent-list/#shells innerHTML on route changes.
   function syncSideActive(opts = {}) {
     const syncNavAct = (el, on) => {
       if (!el) return;
@@ -3057,9 +3625,9 @@
     sideRenderedOnce = true;
     const allEntries = chatEntries();
     const wtMap = computeWorkerThreadMap(null, allEntries);
-    const blocked = state.agents.filter((a) => a.status === "blocked").sort(compareLiveSession);
-    $("#attention-group").hidden = blocked.length === 0;
-    patchKeyedList($("#attention"), blocked.map((a) => itemSpec(a, wtMap, allEntries)));
+    const blocked = state.agents.filter((a) => effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
+    // Plan A: the separate #attention section is gone; blocked rows are pinned
+    // to the top of #live-list inside renderSessions() (same stable order).
 
     const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
     const multi = machines.length > 1;
@@ -3071,14 +3639,24 @@
 
     const online = machines.filter((m) => m.local ? state.ok : m.online).length;
     setConnDotState(online > 0);
-    const devStatus = !online
+    // Rich long text stays in the tooltip; the visible footer label is the Plan A
+    // noun-led compact form 「设备 · 本机在线」 / 「设备 · N 在线」 (single inline
+    // line, zero height gain vs the old status-text span).
+    const devStatusLong = !online
       ? tx("side.herdrUnavailable", "herdr 不可用")
       : multi
         ? tx("side.machinesOnline", "{online}/{total} 台电脑在线", { online, total: machines.length })
         : (state.agents.length ? tx("side.localOnlineAgents", "本机在线 · {n} 个 agent", { n: state.agents.length }) : tx("side.localOnline", "本机在线"));
-    setText($("#herdr-status"), devStatus);
-    if (!state.ok && state.error && $("#herdr-status")) $("#herdr-status").title = state.error;
-    const devTip = !state.ok && state.error ? tx("side.devTip", "设备与连接 · {text}", { text: state.error }) : tx("side.devTip", "设备与连接 · {text}", { text: devStatus });
+    const devLabel = !online
+      ? tx("side.devOffline", "离线")
+      : multi
+        ? tx("side.devNOnline", "{n} 在线", { n: online })
+        : tx("side.devLocalOnline", "本机在线");
+    setText($("#herdr-dev-noun"), tx("side.devNoun", "设备"));
+    setText($("#herdr-dev-cnt"), devLabel);
+    const herdrStatusEl = $("#herdr-status");
+    if (herdrStatusEl && !state.ok && state.error) herdrStatusEl.title = state.error;
+    const devTip = !state.ok && state.error ? tx("side.devTip", "设备与连接 · {text}", { text: state.error }) : tx("side.devTip", "设备与连接 · {text}", { text: devStatusLong });
     for (const el of [$("#nav-devices"), $("#rail-devices")]) {
       if (el && el.title !== devTip) el.title = devTip;
     }
@@ -3092,7 +3670,8 @@
     if (autoSubEl) {
       setText(autoSubEl, autoSub.text);
       if (autoSubEl.title !== autoSub.title) autoSubEl.title = autoSub.title;
-      autoSubEl.classList.toggle("is-err", autoSub.err);
+      autoSubEl.classList.toggle("is-err", !!autoSub.err);
+      autoSubEl.classList.toggle("is-queued", !!autoSub.queued);
       autoSubEl.classList.remove("follow");
     }
     const autoTip = autoSub.title || tx("side.autoTip", "自动化 · {text}", { text: autoSub.text });
@@ -3125,10 +3704,11 @@
     if (navPeersDot) navPeersDot.hidden = !(peerPending > 0);
     const railPeersDot = $("#rail-peers-dot");
     if (railPeersDot) railPeersDot.hidden = !(peerPending > 0);
+    // Keep #nav-queue hidden: queued count replaces #nav-auto-sub in place (#t17505).
     const navQueue = $("#nav-queue");
     if (navQueue) {
-      navQueue.hidden = !sup.queued;
-      setText(navQueue, sup.queued);
+      navQueue.hidden = true;
+      setText(navQueue, "");
     }
     syncSideActive({ skipBadge: true });
   }
@@ -3763,6 +4343,9 @@
     }
     if (next !== "pane" || id !== current) disarmInterrupt("detail");
     view = next; current = next === "ext" ? null : id;
+    // Plan A: navigating to a pane is a view event — settle its herd cue so a
+    // finished row the user opens transitions 刚完工未读 → 已读完工.
+    if (next === "pane" && id) markHerdSeenForPane(id);
     liveRevealTarget = next === "pane" || (next === "ext" && !id.startsWith("h:")) ? id : null;
     const nextKey = routeKeyFor(next, id);
     const byIdx = wasExistingIdx ? scrollByIdx.get(navCur) : null;
@@ -3870,6 +4453,7 @@
         $("#gone").hidden = true;
         const paneChanged = lastRenderedPaneId !== id;
         lastRenderedPaneId = id;
+        if (paneChanged) clearDetailModel(true);
         applyMode();
         renderHead();
         const m = curMode();
@@ -3936,13 +4520,22 @@
   });
   async function renderRouterModel(r) {
     const el = $("#router-model");
+    if (!el) return;
     const key = [r.kind, r.model, r.effort].join("|");
     if (el._key === key) return;
     el._key = key;
     let model = r.model;
     if (!model && r.kind) {
       if (cachePreAuth) { el._key = ""; return; }
-      model = (await modelsFor(r.kind === "antigravity" ? "agy" : r.kind, "")).default || "";
+      const kind = normModelKind(r.kind);
+      const cached = modelInfoResolved[kind + "@"];
+      if (cached) {
+        model = cached.default || "";
+      } else {
+        el.innerHTML = "";
+        el.title = "";
+        model = (await modelsFor(kind, "")).default || "";
+      }
     }
     if (el._key !== key) return;
     const parts = [];
@@ -4053,7 +4646,7 @@
     }
     const st = (r && r.status) || "idle";
     if (st === "working" || st === "waiting") {
-      return { dot: "working", human: tx("collie.head.thinking", "思考中…"), active: true, warn: false, pct, handover: false };
+      return { dot: "working", human: tx("collie.head.thinking", "在想…"), active: true, warn: false, pct, handover: false };
     }
     if (st === "starting" || st === "dreaming") {
       return { dot: collieDot(st), human: collieStatus(st), active: true, warn: false, pct, handover: false };
@@ -4202,7 +4795,7 @@
         : warn
           ? tx("collie.head.nudge", "临近交接")
           : headSt.human;
-    const engine = AGENT_LABEL[kindKey] || AGENT_LABEL[r.kind] || KIND_LABEL[r.kind] || r.kind || "claude";
+    const engine = AGENT_LABEL[kindKey] || AGENT_LABEL[r.kind] || pluginById.get(r.kind)?.label || KIND_LABEL[r.kind] || r.kind || "claude";
     const rotate = Number(r.rotate_at) || 0;
 
     // Estimate the badge's intrinsic outer width (locale-aware: CJK and
@@ -4337,13 +4930,15 @@
       : doneNow
         ? tx("collie.head.handoverDone", "已交接 · 新会话已开启")
         : tx("collie.head.handoverBtn", "立即手动交接记忆");
+    const chpAvatarSrc = collieAvatarSrc();
+    const chpAvatarCls = `chp-logo${avatarIsRasterSrc(chpAvatarSrc) ? " av-bitmap" : ""}`;
 
     return `
       <div class="pop-head${longBadge ? " is-long-badge" : ""}">
         <div class="pop-id">
-          <img src="/icon.svg" class="chp-logo" alt="">
+          <img src="${esc(chpAvatarSrc)}" class="${chpAvatarCls}" alt="">
           <div class="pop-id-text">
-            <div class="pop-id-name">Collie</div>
+            <div class="pop-id-name">${esc(identityDisplayName())}</div>
             ${engineSlotHtml}
           </div>
         </div>
@@ -5088,7 +5683,7 @@
   }
   // @@MSG_GROUP_BOUNDARY_END@@
   const threadWhoLabel = (e) => (e?.role === "user" ? tx("common.you", "你") : "Collie");
-  const isWorkerActiveStatus = (w) => !!w && !w.ended && ["working", "starting", "waiting", "blocked"].includes(w.status);
+  const isWorkerActiveStatus = (w) => !!w && !w.ended && ["working", "starting", "waiting", "blocked", "retrying"].includes(workerStatus(w));
   const META_PAREN_TOKEN_RE = /^(?:claude|codex|agy|antigravity|doubao|cursor|pi|omp|oh-my-pi|shell|hub|local|mac|macbook|devbox|linux|darwin|amd64|arm64|worker|agent|main|worktree|v?\d+(?:\.\d+)*|#t\d+|t\d+)$/i;
   function isMetaParen(inner) {
     const parts = String(inner || "").split(/[\s·•\/,|｜\-—–+]+/).filter(Boolean);
@@ -5434,7 +6029,11 @@
       const a = oBox.querySelector?.(sel), b = nBox.querySelector?.(sel);
       if (a && b) { a.title = b.title; const ar = b.getAttribute?.("aria-label"); if (ar != null) a.setAttribute?.("aria-label", ar); }
     }
-    if (wasOpen) return { layoutChanged: false };
+    if (wasOpen) {
+      oldOpts.classList?.toggle?.("is-receded", !!newOpts.classList?.contains?.("is-receded"));
+      oldOpts.querySelector?.(".reply-opts")?.classList?.toggle?.("is-receded", !!newOpts.classList?.contains?.("is-receded"));
+      return { layoutChanged: false };
+    }
     const draft = getInlineDraft(id), pill = inlinePillLayout(draft);
     oBox.style?.setProperty?.("--ri-w", pill.width + "px");
     oBox.classList?.toggle?.("is-multiline", pill.multi);
@@ -5464,6 +6063,11 @@
   };
   const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
+  // #t16866: hollow rounded-square = actionable "mark as done" (never a filled
+  // check, which reads as already-handled); the solid check is reserved for the
+  // quiet settled receipt.
+  const ICON_CHECK_BOX = `<svg class="reply-ack-box" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/></svg>`;
+  const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
   const ICON_CLOSE_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
   const ICON_SPLIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M13 4v16"/></svg>`;
@@ -5539,7 +6143,10 @@
     if (!e || e.role !== "collie" || !e.id) return "";
     const optList = Array.isArray(e.options) ? e.options.filter((o) => typeof o === "string" && o.trim()) : [];
     if (optList.length) {
-      if (entryPendingNow(allEntries, idx, e.id, pendIds, true)) {
+      const isPending = entryPendingNow(allEntries, idx, e.id, pendIds, true);
+      const isReceded = !isPending && !dismissedLocal.has(e.id) && !pickedReplyOpts.has(e.id)
+        && (e.pick?.state === "receded" || optimisticallyReceded(e.id, allEntries));
+      if (isPending || isReceded) {
         const inDrawer = !!opts?.inDrawer;
         const isMobileTarget = !inDrawer && replyTo?.entry === e.id && replyTo?.mode === "supplement";
         const inlineOpen = openInlineDecisionId === e.id && (inDrawer || !narrow());
@@ -5547,37 +6154,64 @@
         const hasDraft = !inlineOpen && !isMobileTarget && savedDraft.trim().length > 0;
         const taId = (inDrawer ? "ri-td-" : "ri-") + e.id;
         const pill = inlinePillLayout(savedDraft);
-        return `<div class="decision-wrap" data-decision="${esc(e.id)}"><div class="reply-opts" data-entry="${esc(e.id)}">${optList.map((o) =>
-          `<button type="button" class="reply-opt" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}<button type="button" class="reply-more-btn${isMobileTarget ? " is-active-target" : ""}" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen || isMobileTarget ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>${esc(tx("collie.addNote", "补充一句"))}</span>${hasDraft ? `<span class="draft-dot" aria-label="${esc(tx("collie.hasDraft", "有草稿"))}"></span>` : ""}</button><form class="reply-inline${pill.multi ? " is-multiline" : ""}" data-inline-box="${esc(e.id)}" style="--ri-w:${pill.width}px"${inlineOpen ? "" : " hidden"}><label for="${esc(taId)}" class="visually-hidden">${esc(tx("collie.addNote", "补充一句"))}</label><div class="ri-ta-wrap" data-replicated-value="${esc(savedDraft)}"><textarea id="${esc(taId)}" class="ri-ta" data-inline-input="${esc(e.id)}" rows="1" placeholder="${esc(tx("collie.addNotePlaceholder", "补充一句…"))}" enterkeyhint="send">${esc(savedDraft)}</textarea></div><div class="ri-acts"><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="${esc(tx("common.cancelEsc", "取消 (Esc)"))}" aria-label="${esc(tx("common.cancel", "取消"))}">${ICON_CLOSE_MINI}</button><button type="submit" class="reply-inline-send" data-inline-send="${esc(e.id)}" title="${esc(tx("common.sendEnter", "发送 (Enter)"))}" aria-label="${esc(tx("common.send", "发送"))}"${savedDraft.trim() ? "" : " disabled"}>${ICON_SEND_UP}</button></div></form></div></div>`;
+        const recCls = isReceded ? " is-receded" : "";
+        return `<div class="decision-wrap${recCls}${inlineOpen ? " is-inline-open" : ""}" data-decision="${esc(e.id)}"><div class="reply-opts${recCls}" data-entry="${esc(e.id)}">${optList.map((o) =>
+          `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<button type="button" class="reply-more-btn${isMobileTarget ? " is-active-target" : ""}" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen || isMobileTarget ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>${esc(tx("collie.addNote", "补充一句"))}</span>${hasDraft ? `<span class="draft-dot" aria-label="${esc(tx("collie.hasDraft", "有草稿"))}"></span>` : ""}</button><form class="reply-inline${pill.multi ? " is-multiline" : ""}" data-inline-box="${esc(e.id)}" style="--ri-w:${pill.width}px"${inlineOpen ? "" : " hidden"}><label for="${esc(taId)}" class="visually-hidden">${esc(tx("collie.addNote", "补充一句"))}</label><div class="ri-ta-wrap" data-replicated-value="${esc(savedDraft)}"><textarea id="${esc(taId)}" class="ri-ta" data-inline-input="${esc(e.id)}" rows="1" placeholder="${esc(tx("collie.addNotePlaceholder", "补充一句…"))}" enterkeyhint="send">${esc(savedDraft)}</textarea></div><div class="ri-acts"><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="${esc(tx("common.cancelEsc", "取消 (Esc)"))}" aria-label="${esc(tx("common.cancel", "取消"))}">${ICON_CLOSE_MINI}</button><button type="submit" class="reply-inline-send" data-inline-send="${esc(e.id)}" title="${esc(tx("common.sendEnter", "发送 (Enter)"))}" aria-label="${esc(tx("common.send", "发送"))}"${savedDraft.trim() ? "" : " disabled"}>${ICON_SEND_UP}</button></div></form></div></div>`;
       }
       const res = resolveDecisionInfo(e, idx, allEntries);
       if (res) {
         const isDismissed = res.state === "dismissed";
+        const isSuperseded = res.state === "superseded";
         const isCustom = res.state === "custom";
         const isInPlaceCustom = isCustom && !!res.inPlace;
-        const lbl = isDismissed ? tx("collie.receiptDismissed", "已划掉") : isInPlaceCustom ? "" : isCustom ? tx("collie.receiptReplied", "已回复") : tx("collie.receiptPicked", "已选：");
-    const val = isDismissed ? tx("collie.receiptDismissedVal", "暂不处理") : isInPlaceCustom ? plainLine(res.text || "") : isCustom ? "" : (res.text || "");
+        const lbl = isSuperseded ? tx("collie.receiptSuperseded", "已被新选项顶替")
+          : isDismissed ? tx("collie.receiptDismissed", "已划掉")
+          : isInPlaceCustom ? "" : isCustom ? tx("collie.receiptReplied", "已文字回复") : tx("collie.receiptPicked", "已选：");
+        const val = isSuperseded ? ""
+          : isDismissed ? tx("collie.receiptDismissedVal", "暂不处理")
+          : isInPlaceCustom ? plainLine(res.text || "") : isCustom ? "" : (res.text || "");
         const atStr = res.at ? hhmm(res.at) : "";
         const origHtml = optList.map((o) => {
-          const hit = !isDismissed && !isCustom && o === res.text;
+          const hit = !isDismissed && !isSuperseded && !isCustom && o === res.text;
           return `<span class="rr-orig-opt${hit ? " is-picked" : ""}">${hit ? "✓ " : ""}${esc(o)}</span>`;
         }).join("");
         const lblHtml = lbl ? `<span class="rr-lbl">${esc(lbl)}</span>` : "";
         const valHtml = val ? `<span class="rr-val">${esc(val)}</span>` : "";
+        // #t17087: an auto-superseded card carries the ID of the newer live
+        // duplicate (backend chain-compresses By to the terminal card); the
+        // chip stays visible in the collapsed summary and jumps to it.
+        const gotoHtml = isSuperseded && e.pick && e.pick.by
+          ? `<button type="button" class="rr-goto-new" data-superseded-goto="${esc(e.pick.by)}">${esc(tx("collie.receiptGotoNew", "查看新提问"))}<span class="rr-goto-arrow" aria-hidden="true">→</span></button>`
+          : "";
         // Emit the settle hook exactly once per decision pick: the first markup
         // (optimistic local receipt) starts the entrance/check animations; later
         // reconciliations within the 440ms window must omit the attribute even
         // though justSettledDecisions still holds the id.
-        const settleRequested = !isDismissed && justSettledDecisions.has(e.id);
+        const settleRequested = !isDismissed && !isSuperseded && justSettledDecisions.has(e.id);
         const justSettled = settleRequested && !receiptAnimSeen.has(e.id);
         if (justSettled) markReceiptAnimSeen(e.id);
         const noteHtml = isInPlaceCustom && res.text ? `<div class="rr-custom-note">${esc(res.text)}</div>` : "";
-        return `<details class="reply-receipt${isDismissed ? " is-dismissed" : ""}${isCustom ? " is-replied" : ""}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${justSettled ? ' data-just-settled="1"' : ""}><summary>${ICON_RECEIPT_CHK}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
+        const stateClass = isSuperseded ? " is-superseded" : isDismissed ? " is-dismissed" : isCustom ? " is-replied" : "";
+        return `<details class="reply-receipt${stateClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${justSettled ? ' data-just-settled="1"' : ""}><summary>${ICON_RECEIPT_CHK}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
       }
       return "";
     }
-    if (e.check && entryPendingNow(allEntries, idx, e.id, pendIds, false)) {
-      return `<div class="reply-opts reply-check" data-entry="${esc(e.id)}"><button type="button" class="reply-ack" data-ack="${esc(e.id)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>${esc(tx("collie.handledBtn", "已处理"))}</button></div>`;
+    if (e.check) {
+      // #t16866: the unclicked --check card is an ACTION, so it gets a hollow
+      // box glyph plus an explicit「标为已处理 / Mark as done」label in a real
+      // button. Once settled it collapses to a borderless, weakened plain
+      //「✓ 已处理 / Done」receipt (or「✓ 已文字回复 / Replied」when settled by
+      // a quoted text reply, #t17337) — the two states must never look alike.
+      if (entryPendingNow(allEntries, idx, e.id, pendIds, false)) {
+        return `<div class="reply-opts reply-check" data-entry="${esc(e.id)}"><button type="button" class="reply-ack" data-ack="${esc(e.id)}">${ICON_CHECK_BOX}<span class="reply-ack-label">${esc(tx("collie.markHandled", "标为已处理"))}</span></button></div>`;
+      }
+      const isReplied = e.pick?.state === "custom"
+        || (!dismissedLocal.has(e.id) && e.pick?.state !== "dismissed" && (
+          getEntryGraph(allEntries).replyByTarget.has(e.id)
+          || pendingSays.some((m) => m.re?.entry && inEntryReplyChain(m.re.entry, e.id, allEntries))
+        ));
+      const doneLbl = isReplied ? tx("collie.receiptReplied", "已文字回复") : tx("collie.handledBtn", "已处理");
+      return `<div class="reply-opts reply-check is-done${isReplied ? " is-replied" : ""}" data-entry="${esc(e.id)}"><span class="reply-ack-done">${ICON_ACK_DONE}<span>${esc(doneLbl)}</span></span></div>`;
     }
     return "";
   }
@@ -6082,13 +6716,13 @@
   }
   function entryHasConfirmMarker(e) {
     if (!e || e.role !== "collie") return false;
-    if (e.picked || e.resolved || e.dismissed) return false;
+    if (e.pick || e.picked || e.resolved || e.dismissed) return false;
     return entryConfirmOptions(e).length > 0 || !!e.check || !!e.pending;
   }
   function isThreadPending(th, allEntries = chatEntries(), pendIds = null, idxByEntry = null) {
     const e = th?.latest;
     if (!e || e.role !== "collie") return false;
-    if (e.picked || e.resolved || e.dismissed) return false;
+    if (e.pick || e.picked || e.resolved || e.dismissed) return false;
     const id = e.id || "";
     if (id && dismissedLocal.has(id)) return false;
     if (id && optimisticallyResolved(e, allEntries)) return false;
@@ -6251,6 +6885,7 @@
       h = fnvHashStr(h, w.name || "");
       h = fnvHashStr(h, w.label || "");
       h = fnvHashStr(h, w.status || "");
+      h = fnvHashStr(h, w.last_error || "");
       h = fnvHashStr(h, w.pane_id || "");
       h = fnvHashStr(h, w.thread || "");
       h = fnvHashStr(h, w.created_at || "");
@@ -6263,6 +6898,7 @@
       h = fnvHashStr(h, a.name || "");
       h = fnvHashStr(h, a.label || "");
       h = fnvHashStr(h, a.status || "");
+      h = fnvHashStr(h, a.last_error || "");
       h = fnvHashStr(h, a.pane_id || "");
       h = fnvHashStr(h, a.kind || "");
       h = fnvHashStr(h, a.topic || "");
@@ -6290,7 +6926,8 @@
     for (let i = 0; i < workers.length; i++) {
       const w = workers[i];
       if (!w) continue;
-      const flags = (workerBusy(w) ? 1 : 0) | (!w.ended && workerStatus(w) === "blocked" ? 2 : 0) | (w.ended ? 4 : 0);
+      const stW = workerStatus(w);
+      const flags = (workerBusy(w) ? 1 : 0) | (!w.ended && stW === "blocked" ? 2 : 0) | (w.ended ? 4 : 0) | (!w.ended && stW === "error" ? 8 : 0) | (!w.ended && stW === "retrying" ? 16 : 0);
       h = fnvHashStr(h, w.name || "");
       h = fnvHashStr(h, w.label || "");
       h = fnvHashStr(h, w.pane_id || "");
@@ -6857,11 +7494,44 @@
     }, delayMs);
   }
 
+  const ADJACENT_RECEDE_MAX_MS = 5 * 60 * 1000;
+  function findAdjacentRecedeTarget(list, userMsgIdx) {
+    if (!Array.isArray(list) || userMsgIdx <= 0) return null;
+    const u = list[userMsgIdx];
+    if (!u || u.role !== "user" || u.re?.entry) return null;
+    for (let j = userMsgIdx - 1; j >= 0; j--) {
+      const prev = list[j];
+      if (!prev || prev.role === "event") continue;
+      if (prev.role !== "collie" || !prev.id) return null;
+      const hasOpts = Array.isArray(prev.options) && prev.options.some((o) => typeof o === "string" && o.trim());
+      if (!hasOpts) return null;
+      if (prev.pick && prev.pick.state) return null;
+      if (dismissedLocal.has(prev.id) || pickedReplyOpts.has(prev.id)) return null;
+      const prevAt = +new Date(prev.at) || 0;
+      const uAt = +new Date(u.at) || Date.now();
+      if (!prevAt) return null;
+      const age = Math.max(0, uAt - prevAt);
+      return age <= ADJACENT_RECEDE_MAX_MS ? prev : null;
+    }
+    return null;
+  }
+  function optimisticallyReceded(id, list = chatEntries()) {
+    if (!id || !pendingSays.length || !Array.isArray(list) || !list.length) return false;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (!m || !m._localId) continue;
+      if (m.role !== "user" || m.re?.entry) continue;
+      const hit = findAdjacentRecedeTarget(list, i);
+      if (hit && hit.id === id) return true;
+    }
+    return false;
+  }
   function optimisticallyResolved(p, list = chatEntries()) {
     const id = typeof p === "string" ? p : p?.id;
     if (!id) return false;
     if (dismissedLocal.has(id)) return true;
     if (!pendingSays.length) return false;
+    if (optimisticallyReceded(id, list)) return true;
     return pendingSays.some((m) => m.re?.entry && inEntryReplyChain(m.re.entry, id, list));
   }
   function activePending() {
@@ -6953,7 +7623,7 @@
       const mainBtn = `<button type="button" class="pending-main" data-goto-pending="${esc(activeItem.id)}" title="${esc(sum)}">${lead}<span class="pending-sum">${esc(sum)}</span></button>`;
       if (total === 1) {
         const xBtn = lastPend
-          ? `<button type="button" class="pending-x" data-dismiss="${esc(activeItem.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_X}</button>`
+          ? `<button type="button" class="pending-done" data-dismiss="${esc(activeItem.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>`
       : `<button type="button" class="pending-x" data-unpin="${esc(activeItem.id)}" title="${esc(tx("collie.unpin", "取消钉住"))}" aria-label="${esc(tx("collie.unpin", "取消钉住"))}">${ICON_X}</button>`;
         bar.innerHTML = `${mainBtn}${xBtn}`;
       } else {
@@ -6967,7 +7637,10 @@
           : P
             ? tx("collie.expandAllPending", "展开全部 {p} 条待处理消息", { p: P })
             : tx("collie.expandAllPin", "展开全部 {m} 条已钉住消息", { m: M });
-        bar.innerHTML = `${mainBtn}<button type="button" class="pending-more" data-toggle-pending aria-expanded="${pendingOpen}" aria-controls="pending-list" title="${esc(moreTitle)}" aria-label="${esc(moreAria)}"><span class="pending-count">${total}</span><svg class="pending-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14l5-5 5 5"/></svg></button>`;
+        const dismissAllBtn = P >= 2
+          ? `<button type="button" class="pending-dismiss-all" data-dismiss-all title="${esc(tx("collie.dismissAllTitle", "略过全部 {n} 条待处理", { n: P }))}" aria-label="${esc(tx("collie.dismissAllAria", "全部略过（{n} 条待处理）", { n: P }))}">${esc(tx("collie.dismissAll", "全部略过"))}</button>`
+          : "";
+        bar.innerHTML = `${mainBtn}<button type="button" class="pending-more" data-toggle-pending aria-expanded="${pendingOpen}" aria-controls="pending-list" title="${esc(moreTitle)}" aria-label="${esc(moreAria)}"><span class="pending-count">${total}</span><svg class="pending-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14l5-5 5 5"/></svg></button>${dismissAllBtn}`;
       }
     } else {
       bar.querySelector("[data-toggle-pending]")?.setAttribute("aria-expanded", String(pendingOpen));
@@ -6984,7 +7657,7 @@
         const pendRows = [...pend].reverse().map((p) => `<div class="pending-item">
           <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" title="${esc(p.summary)}">
             <span class="pending-dot" aria-hidden="true"></span>${pinIds.has(p.id) ? `<span class="pending-both-pin" title="${esc(tx("collie.pinned", "已钉住"))}" aria-hidden="true">${ICON_PIN}</span>` : ""}<span class="pending-sum">${esc(p.summary)}</span><span class="pending-time">${esc(sepTime(p.at))}</span>
-          </button><button type="button" class="pending-x" data-dismiss="${esc(p.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_X}</button>
+          </button><button type="button" class="pending-done" data-dismiss="${esc(p.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>
         </div>`);
         const pinRows = [...pinsOnly].reverse().map((p) => {
           const ps = pinDisplaySummary(p);
@@ -7031,6 +7704,46 @@
       renderSide();
       if (view === "collie") renderSuper();
       toast(err.message, "attn");
+    }
+  }
+  let dismissAllBusy = false;
+  async function dismissAllPending() {
+    if (dismissAllBusy) return;
+    const targets = activePending().map((p) => p.id).filter((id) => id && !dismissedLocal.has(id));
+    if (!targets.length) return;
+    dismissAllBusy = true;
+    const sc = view === "collie" ? viewScroller("collie") : null;
+    let keepSnap = null;
+    if (sc && !activeThreadRoot && !isCollieNearBottom(sc)) {
+      cancelCollieLayoutLock();
+      cancelInitialAnchor();
+      activeCollieRestore = null;
+      unreadAnchorApplied = true;
+      keepSnap = captureColliePos(sc);
+      if (keepSnap) keepSnap.atBottom = false;
+    }
+    const added = [];
+    for (const id of targets) {
+      dismissedLocal.add(id);
+      added.push(id);
+      if (replyTo?.entry === id) setReply(null);
+      if (openInlineDecisionId === id) {
+        openInlineDecisionId = null;
+        lastInlineFocusMeta = null;
+      }
+    }
+    pendingOpen = false;
+    renderSide();
+    if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
+    try {
+      await api("/api/super/dismiss-all", { body: { thread: "chat:main" } });
+    } catch (err) {
+      for (const id of added) dismissedLocal.delete(id);
+      renderSide();
+      if (view === "collie") renderSuper();
+      toast(err.message, "attn");
+    } finally {
+      dismissAllBusy = false;
     }
   }
 
@@ -7849,7 +8562,26 @@
     if (el.className !== nextCls) el.className = nextCls;
     if (prevCont !== !!item.cont) {
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
-      if (av) av.innerHTML = item.cont ? "" : `<img src="/icon.svg" alt="">`;
+      if (av) {
+        if (item.cont) {
+          av.innerHTML = "";
+        } else {
+          const entry = item.entryId ? chatEntries().find((en) => en && en.id === item.entryId) : null;
+          av.innerHTML = entry ? collieRowAvatarHTML(entry) : collieAvatarImgHTML();
+        }
+      }
+    } else {
+      // Avatar-only signature changes (#t17083 identity upload/restore bumps
+      // identityProfile.rev; #t17085 async Pals seed bumps peerAvatarVersion)
+      // keep msgSig/cont unchanged, so the sig-diff path lands here. Sync the
+      // avatar markup whenever it actually differs instead of stamping the new
+      // sig over a stale default mark.
+      const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
+      if (av && !item.cont) {
+        const entry = item.entryId ? chatEntries().find((en) => en && en.id === item.entryId) : null;
+        const wantAv = entry ? collieRowAvatarHTML(entry) : collieAvatarImgHTML();
+        if (av.innerHTML !== wantAv) av.innerHTML = wantAv;
+      }
     }
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
@@ -8326,7 +9058,7 @@
   function resolveSuperBusy(r, allEntries, opts = {}) {
     if (hydratedFromCache && !liveSuperSynced) return null;
     const rawBusy = r.replied ? null : {
-      working: tx("collie.banner.working", "Collie 在想…"),
+      working: tx("collie.banner.workingName", "{name} 在想…", { name: identityDisplayName() }),
       starting: tx("collie.banner.starting", "Collie 正在醒来…"),
       blocked: tx("collie.banner.blocked", "Collie 在等你在电脑上确认"),
       dreaming: tx("collie.banner.dreaming", "Collie 在做梦，整理完记忆会自己醒来"),
@@ -8413,18 +9145,21 @@
       const kindLbl = KIND_LABEL[w.kind] || w.kind;
       const status = workerStatus(w);
       const stLbl = STATUS_LABEL[status] || "";
+      const lastErr = (status === "error" || status === "retrying") ? effectiveAgentLastError(getAgentByName().get(w.name), w) : "";
       const metaTip = [w.name, kindLbl, stLbl].filter(Boolean).join(" · ");
       const goal = w.task ? extractGoalFromTask(w.task).goal : "";
-      const tip = goal && goal !== disp && goal !== w.name ? `${metaTip} — ${goal}` : metaTip;
+      const tipBase = goal && goal !== disp && goal !== w.name ? `${metaTip} — ${goal}` : metaTip;
+      const tip = lastErr ? `${metaTip} — ${lastErr}` : tipBase;
       const href = pane ? `#/p/${encodeURIComponent(pane)}` : "";
       const sig = `${w.name}|${href}|${disp}|${kindLbl}|${status}|${tip}`;
       return { name: w.name, href, disp, kindLbl, status, tip, sig };
     });
     const crewSig = items.map((x) => x.sig).join("\n");
+    const chipCls = (st) => `chip${st === "blocked" ? " is-blocked" : st === "error" ? " is-error" : st === "retrying" ? " is-retrying" : ""}`;
     if (!canPatchSuperDom(crew)) {
       const prevCrew = crew._html ?? crew.innerHTML;
       const crewHTML = items.map((x) =>
-        `<a class="chip${x.status === "blocked" ? " is-blocked" : ""}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`
+        `<a class="${chipCls(x.status)}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`
       ).join("");
       const crewWillChange = crewHTML !== prevCrew;
       if (crewWillChange && onBeforeMutate) onBeforeMutate();
@@ -8441,7 +9176,7 @@
       while (crew.firstChild) crew.removeChild(crew.firstChild);
       const frag = document.createDocumentFragment();
       for (const x of items) {
-        const el = parseSuperNode(`<a class="chip${x.status === "blocked" ? " is-blocked" : ""}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`);
+        const el = parseSuperNode(`<a class="${chipCls(x.status)}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`);
         if (!el) continue;
         el._workerStatus = x.status;
         el._chipSig = x.sig;
@@ -8517,6 +9252,8 @@
           const kindEl = el.querySelector?.(".k");
           if (kindEl && kindEl.textContent !== x.kindLbl) kindEl.textContent = x.kindLbl;
           el.classList?.toggle("is-blocked", x.status === "blocked");
+          el.classList?.toggle("is-error", x.status === "error");
+          el.classList?.toggle("is-retrying", x.status === "retrying");
           if (x.status === "blocked" && prevStatus && prevStatus !== "blocked" && !document.hidden && !prefersReducedMotion()) {
             el.classList?.remove("ping-blocked");
             void el.offsetWidth;
@@ -8531,7 +9268,7 @@
           el._chipSig = x.sig;
         }
       } else {
-        el = parseSuperNode(`<a class="chip${x.status === "blocked" ? " is-blocked" : ""}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`);
+        el = parseSuperNode(`<a class="${chipCls(x.status)}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`);
         if (!el) continue;
         el._workerStatus = x.status;
         el._chipSig = x.sig;
@@ -8635,7 +9372,6 @@
     <circle cx="10" cy="31.6" r="1.9" fill="currentColor"/>
   </svg>`;
   const ONB_CHEV_SVG = `<svg class="onb-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4.5 6.25L8 9.75l3.5-3.5"/></svg>`;
-  const ONB_ARROW_SVG = `<svg class="idea-btn-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 8h9M8.75 4.25L12.5 8l-3.75 3.75"/></svg>`;
 
   const onb = {
     loadState: "",        // "" (not fetched) | "loading" | "ok" | "fail"
@@ -8655,6 +9391,7 @@
     copiedCli: "",
     copiedDiag: false,
     diagOpen: false,
+    guideCli: "",        // cli id whose no-command guidance panel is expanded
     copyTimer: 0,
     diagTimer: 0,
     bound: false,
@@ -8781,7 +9518,8 @@
     const err = onbError();
     const errSig = err ? [err.code, err.kind || "", err.detail || "", err.at || "", err.retries || 0].join("~") : "";
     const cliSig = onbCliRows().map((c) =>
-      [c.id, c.installed ? 1 : 0, c.path || "", c.version || "", c.kind || "", c.router ? 1 : 0].join(":")).join(",");
+      [c.id, c.installed ? 1 : 0, c.path || "", c.version || "", c.kind || "", c.router ? 1 : 0,
+        c.desktop_installed ? 1 : 0, c.install_cmd ? 1 : 0].join(":")).join(",");
     const engSig = onbEngineRows().map((x) => `${x.kind}=${x.installed ? 1 : 0}/${x.label || ""}`).join(",");
     const modelSig = onbEngineRows().map((x) => {
       const info = onb.models[x.kind] || {};
@@ -8799,6 +9537,7 @@
       onb.copiedCli,
       onb.copiedDiag ? 1 : 0,
       onb.diagOpen ? 1 : 0,
+      onb.guideCli,
       onb.selectedKind,
       onb.selectedModel,
       onb.data ? [onb.data.current || "", onb.data.model || "", onb.data.scanned_at || ""].join("|") : "",
@@ -8899,7 +9638,6 @@
     const ideas = ONB_IDEAS.map((idea) => `
           <button type="button" class="idea-btn" data-idea="${esc(tx(idea.promptKey, idea.promptZh))}">
             <span>${esc(tx(idea.labelKey, idea.labelZh))}</span>
-            ${ONB_ARROW_SVG}
           </button>`).join("");
     return `<div class="onb-shell is-ready-shell${enterCls}" data-onb-phase="ready">
       <div class="onb-surface">
@@ -8988,6 +9726,9 @@
     const names = routerInstalled.map((c) => c.name).join(curLang() === "en" ? ", " : "、");
     const rows = clis.map((cli) => {
       const copied = onb.copiedCli === cli.id;
+      const desktopOnly = !cli.installed && !!cli.desktop_installed;
+      const hasCmd = !!cli.install_cmd;
+      const guideOpen = onb.guideCli === cli.id;
       let dotCls = "idle", statusTxt = tx("collie.onb.cliMissing", "未安装"), statusCls = "";
       if (cli.installed) {
         dotCls = "online";
@@ -9000,11 +9741,20 @@
       } else if (cli.installed) {
         // Detected bridge CLI (Cursor) that is not a RouterKind: static status only.
         right = `<span class="cli-state-ok">${esc(cli.version || tx("collie.onb.cliInstalled", "已安装"))}</span>`;
-      } else {
+      } else if (hasCmd) {
         right = `<button type="button" class="cli-copy-btn${copied ? " is-copied" : ""}" data-onb-copy-cli="${esc(cli.id)}">${copied ? esc(tx("collie.onb.copied", "✓ 已复制")) : esc(tx("collie.onb.copyInstall", "复制安装命令"))}</button>`;
+      } else {
+        // No verified one-line command for this row: expand a guidance panel
+        // with the official-site instruction instead of a dead copy button.
+        right = `<button type="button" class="cli-copy-btn cli-guide-btn" data-onb-guide-cli="${esc(cli.id)}" aria-expanded="${guideOpen ? "true" : "false"}" aria-controls="cli-guide-${esc(cli.id)}">${esc(tx("collie.onb.guideBtn", "查看安装指引"))}</button>`;
       }
+      const desktopHint = desktopOnly
+        ? `<span class="cli-desktop-hint">${esc(tx("collie.onb.desktopHint", "检测到已装桌面端，仍需安装 CLI"))}</span>` : "";
+      const guidePanel = (!cli.installed && !hasCmd && guideOpen)
+        ? `<div class="cli-guide" id="cli-guide-${esc(cli.id)}">${esc(tx("collie.onb.guideHint", "「{name}」暂无一键安装命令，请从其官方网站下载命令行版本并加入 PATH，安装完成后点下方「重新检测」。", { name: cli.name }))}</div>`
+        : "";
       return `
-        <div class="cli-row">
+        <div class="cli-row${desktopOnly ? " has-desktop-hint" : ""}">
           <div class="cli-left">
             <span class="dot sm ${dotCls}" aria-hidden="true"></span>
             <div class="cli-text">
@@ -9013,6 +9763,8 @@
                 <span class="cli-bin">${esc(cli.bin)}</span>
               </div>
               <span class="cli-status-txt ${statusCls}">${esc(statusTxt)}</span>
+              ${desktopHint}
+              ${guidePanel}
             </div>
           </div>
           ${right}
@@ -9028,7 +9780,7 @@
           <span class="onb-mark-wrap is-muted" aria-hidden="true">${ONB_MARK_SVG}</span>
           <div class="onb-head-copy">
             <h2 class="onb-title">${esc(found ? tx("collie.onb.foundTitle", "已找到可用 CLI 引擎") : tx("collie.onb.noneTitle", "未检测到可用的本机 CLI"))}</h2>
-            <p class="onb-sub">${esc(found ? tx("collie.onb.foundSub", "点右侧「直接启动」即可原地开聊，或点「去选引擎」挑选默认模型。") : tx("collie.onb.noneSub", "Collie 需要调用本机已安装的代理 CLI 来对话。装好任意一个并完成登录后，点下方重新检测即可。"))}</p>
+            <p class="onb-sub">${esc(found ? tx("collie.onb.foundSub", "点右侧「直接启动」即可原地开聊，或点「去选引擎」挑选默认模型。") : tx("collie.onb.noneSub", "Collie 通过命令行驱动 Agent：仅装桌面端 App（如 IDE 或桌面客户端）无法直接启动；请先安装任意一个 CLI，再点「重新检测」。"))}</p>
           </div>
         </div>
         <div class="cli-list" role="group" aria-label="${esc(tx("collie.onb.cliAria", "支持的本机 CLI 状态列表"))}">${rows}
@@ -9172,7 +9924,7 @@
     try {
       el = e.target && e.target.closest ? e.target.closest(
         "[data-onb-open-pop],[data-onb-select],[data-onb-model],[data-onb-launch],[data-onb-quick-launch],"
-        + "[data-onb-copy-cli],[data-onb-goto-pick],[data-onb-rescan],[data-onb-copy-diag],"
+        + "[data-onb-copy-cli],[data-onb-guide-cli],[data-onb-goto-pick],[data-onb-rescan],[data-onb-copy-diag],"
         + "[data-onb-switch-recover],[data-onb-retry]") : null;
     } catch { el = null; }
     if (!el || el.disabled) return;
@@ -9215,6 +9967,14 @@
       }
       if (el.hasAttribute("data-onb-retry")) { void onbRetryLaunch(); return; }
       if (el.hasAttribute("data-onb-rescan")) { void onbRescan(); return; }
+      if (el.hasAttribute("data-onb-guide-cli")) {
+        const id = el.getAttribute("data-onb-guide-cli") || "";
+        // Toggle the inline guidance panel for a row whose catalog entry has
+        // no one-line install command (graceful no-command rendering).
+        onb.guideCli = onb.guideCli === id ? "" : id;
+        try { renderSuper({ force: true }); } catch {}
+        return;
+      }
       if (el.hasAttribute("data-onb-copy-cli")) {
         const id = el.getAttribute("data-onb-copy-cli");
         const cli = onbCliById(id);
@@ -9476,7 +10236,7 @@
     st.hidden = !!busy;
     if (busy) {
       if (wk.className !== busyInfo.cls) wk.className = busyInfo.cls;
-      if (busy !== prevBusy) wk.innerHTML = `<span class="avatar"><img src="/icon.svg" alt=""></span><span class="wk-t">${esc(busy)}</span>`;
+      if (busy !== prevBusy) wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-t">${esc(busy)}</span>`;
       if (!wasWorking && view === "collie" && !document.hidden && !prefersReducedMotion()) {
         if (wk.dataset) wk.dataset.entering = "1";
         if (wk._enterTimer) clearTimeout(wk._enterTimer);
@@ -9612,8 +10372,8 @@
       } else if (isEmptyChat) {
         items.push({
           key: "__hello__",
-          sig: "hello|" + curLang(),
-          render: () => `<div class="hello"><img src="/icon.svg" alt="">
+          sig: "hello|" + curLang() + "|av:" + identityProfile.rev,
+          render: () => `<div class="hello">${collieAvatarImgHTML()}
           <h3>${esc(tx("collie.welcomeTitle", "一个入口，管一群 agent"))}</h3>
           <p>${esc(tx("collie.welcomeDesc", "把事情告诉 Collie。它会理解上下文、拆好活，交给 Claude、Codex 或 Antigravity 在你的机器上并行去做，只在需要你决定或验收时出声。"))}</p>
           <div class="ideas">
@@ -9817,7 +10577,7 @@
             const artifactsHtml = renderEntryArtifacts(e, "");
             const claps = effectiveClaps(e.id, e);
             const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${curDayStamp}|${qSig}|${artifactsHtml}|${inPlaceHtml}|${e.text || ""}`;
-            const sig = `${msgSig}|${cont ? 1 : 0}|${optsHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}`;
+            const sig = `${msgSig}|${cont ? 1 : 0}|${optsHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|av:${identityProfile.rev}:${peerAvatarVersion}`;
             const renderFoot = () => {
               const entryBtn = renderThreadEntryBtn(eKey, teRoot, teCount);
               const acts = msgActs(e, at, pinned, entryBtn ? "" : eRoot, claps);
@@ -9841,7 +10601,7 @@
               render: () => {
                 const pinBadge = pinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
-                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}"${rootAttr}><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${renderQuoteHtml(qi, e)}${renderCollieBody(e.text, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${renderQuoteHtml(qi, e)}${renderCollieBody(e.text, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
               },
             });
             sinceUser++; lastEvent = ""; lastEventId = ""; lastCollie = eKey; sinceCollie = 0;
@@ -9863,10 +10623,13 @@
             const tag = evTagName === "a" ? `a href="${evHref}"${evTitle ? ` title="${evTitle}"` : ""}`
               : evTagName === "button" ? `button type="button" title="${evTitle}"` : "div";
             const w = e.tone === "spawn" ? (workerByNameMap.get(e.ref) || null) : null;
+            const wSt = w ? workerStatus(w) : "";
             const busyW = w && workerBusy(w);
-            const stuck = w && !w.ended && w.status === "blocked";
-            const tone = e.tone === "blocked" ? "blocked" : e.tone === "done" ? "done" : e.tone === "spawn" ? (busyW ? "running" : stuck ? "blocked" : "unknown") : e.tone === "error" ? "failed" : "unknown";
-            const wstate = w ? (w.ended ? tx("st.ended", "已结束") : busyW ? tx("collie.evStillRunning", "还在跑") : stuck ? tx("st.blocked", "等你确认") : "") : "";
+            const stuck = w && !w.ended && wSt === "blocked";
+            const erroredW = w && !w.ended && wSt === "error";
+            const retryingW = w && !w.ended && wSt === "retrying";
+            const tone = e.tone === "blocked" ? "blocked" : e.tone === "done" ? "done" : e.tone === "spawn" ? (retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : erroredW ? "error" : "unknown") : e.tone === "error" ? "error" : "unknown";
+            const wstate = w ? (w.ended ? (w.status === "error" || w.status === "failed" ? tx("st.error", "出错") : tx("st.ended", "已结束")) : retryingW ? tx("st.retrying", "重试中") : busyW ? tx("collie.evStillRunning", "还在跑") : stuck ? tx("st.blocked", "等你确认") : erroredW ? tx("st.error", "出错") : "") : "";
             const whenStr = hhmm(at || e.at);
             const cls = `event${e.tone === "error" ? " error" : ""}${isPeerReq ? " is-peer-req" : ""}`;
             const evDisplayText = locEv(e.text);
@@ -10741,6 +11504,30 @@
     const m = (info?.models || []).find((x) => x.id === def);
     return m?.label || def.split("/").pop();
   }
+  function normModelKind(kind) {
+    const k = String(kind || "").trim();
+    if (k === "antigravity") return "agy";
+    if (k === "cursor-agent") return "cursor";
+    if (k === "oh-my-pi") return "omp";
+    return k;
+  }
+  function formatRunModelDisplay(run, kind, info = {}) {
+    let [model, effort] = run;
+    const own = !model;
+    if (own) model = info.default || "";
+    if (!effort && info.default_effort && effortsFor(info, kind, model).includes(info.default_effort)) {
+      effort = info.default_effort;
+    }
+    // The model list's own name ("Gemini 4 Neon (XHigh)"), its bracket read
+    // as the thinking level when the id carries one, as Antigravity's do.
+    let name = (info.models || []).find((m) => m.id === model)?.label || model.split("/").pop();
+    const b = name.match(/^(.*\S)\s*\(([^)]+)\)$/);
+    if (b && EFFORT_LABEL[b[2].toLowerCase()]) { name = b[1]; effort ||= b[2].toLowerCase(); }
+    const modelMain = model ? name + (own ? tx("common.defaultParen", "（默认）") : "") : tx("common.defaultModel", "默认模型");
+    const modelEffort = effort ? tx("effort.prefix", "思考 {v}", { v: EFFORT_LABEL[effort] || effort }) : "";
+    const modelStr = modelEffort ? `${modelMain} · ${modelEffort}` : modelMain;
+    return { model, effort, own, modelMain, modelEffort, modelStr };
+  }
   const modelInfo = {};
   const modelInfoResolved = {};
   async function modelsFor(kind, machine) {
@@ -10796,8 +11583,8 @@
     const d = ov.d;
     const ms = (state.machines || []).filter((m) => !m.hub);
     const defMachineObj = ms.find((m) => m.id === d.machine);
-    const defMachineName = defMachineObj ? defMachineObj.name : (d.machine || tx("common.localMachine", "本机"));
-    const defKindLabel = KIND_LABEL[d.kind] || d.kind || "Claude";
+    const defMachineName = defMachineObj ? machineDisplay(defMachineObj) : (d.machine || tx("common.localMachine", "本机"));
+    const defKindLabel = pluginLabelOf(d.kind) || "Claude";
     const defModelShort = d.model ? d.model.split("/").pop() : tx("common.defaultModel", "默认模型");
     const defParts = [ms.length > 1 ? defMachineName : "", defKindLabel, defModelShort].filter(Boolean);
     const fallbackDesc = tx("collie.dispatchFallbackTip", "按记忆偏好优先，未命中时兜底：{parts}（点击可临时指定本次派活目标）", { parts: defParts.join(" · ") });
@@ -10809,7 +11596,7 @@
     } else if (ov.any) {
       const chosen = [];
       if (ov.machineChanged && lastTargetEffState.machineName) chosen.push(lastTargetEffState.machineName);
-      if (ov.kindChanged || ov.modelChanged || ov.effortChanged) chosen.push(KIND_LABEL[ov.t.kind] || ov.t.kind);
+      if (ov.kindChanged || ov.modelChanged || ov.effortChanged) chosen.push(pluginLabelOf(ov.t.kind));
       if (ov.modelChanged && lastTargetEffState.modelLabel) chosen.push(lastTargetEffState.modelLabel);
       if (ov.effortChanged && ov.eff) chosen.push(tx("effort.colonPrefix", "思考:{v}", { v: EFFORT_LABEL[ov.eff] || ov.eff }));
       if (lbl) lbl.textContent = tx("collie.dispatchChosen", "本次 · {parts}", { parts: chosen.filter(Boolean).join(" · ") || tx("collie.dispatchSpecified", "已指定") });
@@ -10954,7 +11741,29 @@
     // computer at its default, not unset.
     const t = targetNow();
     const ms = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true }]).filter((m) => !m.hub && (m.local ? state.ok !== false : m.online || m.id === t.machine));
-    const sig = `${t.machine}|${t.kind}|${t.model ?? ""}|${t.effort ?? ""}|${targetDefault.machine}|${targetDefault.kind}|${targetDefault.model}|${targetDefault.effort}|${state.ok}|${ms.map((m) => `${m.id}:${m.name}:${m.online}:${(m.agents || []).join(",")}`).join(";")}`;
+    // Kick off non-blocking plugin catalog load for the chosen machine if not yet cached.
+    if (!pluginCatalogByMachine.has(t.machine || "")) {
+      loadAgentPlugins(t.machine || "").then((rec) => {
+        if ((rec?.plugins || []).length && targetNow().machine === t.machine) {
+          _renderTargetSig = "";
+          renderTarget();
+        }
+      }).catch(() => {});
+    }
+    const targetPlugins = standalonePluginsFor(t.machine || "");
+    // Custom alias is the option label; keep the raw hostname as the
+    // secondary distinction (plus hub/OS and the default marker).
+    const mPickSub = (m) => {
+      const parts = [];
+      const alias = String(m.alias || "").trim();
+      const raw = String(m.name || "").trim();
+      if (alias && raw && raw !== alias) parts.push(raw);
+      parts.push(m.local ? "hub" : (m.os || ""));
+      if (m.id === targetDefault.machine) parts.push(tx("collie.defaultSuffixDot", " · 默认").replace(/^[ ·]+/, ""));
+      return parts.filter(Boolean).join(" · ");
+    };
+    const pSig = targetPlugins.map((p) => `${p.id}:${p.label}:${p.installed ? 1 : 0}`).join(",");
+    const sig = `${t.machine}|${t.kind}|${t.model ?? ""}|${t.effort ?? ""}|${targetDefault.machine}|${targetDefault.kind}|${targetDefault.model}|${targetDefault.effort}|${state.ok}|${pSig}|${ms.map((m) => `${m.id}:${m.name}:${m.alias || ""}:${m.online}:${(m.agents || []).join(",")}`).join(";")}`;
     if (!fresh && sig === _renderTargetSig) {
       updateDispatchBar();
       return;
@@ -10963,19 +11772,25 @@
     const fill = (sel, html) => { if (sel._html !== html) { sel._html = html; sel.innerHTML = html; } };
     const mSel = $("#t-machine"), kSel = $("#t-kind");
     fill(mSel, ms.map((m) => `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"
-      data-sub="${m.local ? "hub" : m.os || ""}${m.id === targetDefault.machine ? esc(tx("collie.defaultSuffixDot", " · 默认")) : ""}" ${m.id === t.machine ? "selected" : ""}>${esc(m.name)}</option>`).join(""));
+      data-sub="${esc(mPickSub(m))}" ${m.id === t.machine ? "selected" : ""}>${esc(machineDisplay(m))}</option>`).join(""));
     const have = ms.find((m) => m.id === t.machine)?.agents;
-    fill(kSel, [["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"], ["doubao", "Doubao"], ["cursor", "Cursor"], ["pi", "Pi"], ["omp", "Oh My Pi"]].map(([k, l]) => {
+    const builtinOpts = [["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"], ["doubao", "Doubao"], ["cursor", "Cursor"], ["pi", "Pi"], ["omp", "Oh My Pi"]].map(([k, l]) => {
       const missing = Array.isArray(have) && !have.includes(k);
       const sub = [missing ? tx("collie.notInstalledHere", "这台电脑没装") : "", k === targetDefault.kind ? tx("common.default", "默认") : ""].filter(Boolean).join(" · ");
       return `<option value="${k}" data-glyph="${k}" data-short="${KIND_LABEL[k]}" ${sub ? `data-sub="${sub}"` : ""} ${missing && k !== t.kind ? "disabled" : ""} ${k === t.kind ? "selected" : ""}>${l}</option>`;
-    }).join(""));
+    });
+    const pluginOpts = targetPlugins.map((p) => {
+      const missing = !p.installed;
+      const sub = [missing ? tx("collie.notInstalledHere", "这台电脑没装") : String(p.protocol || "acp").toUpperCase(), p.id === targetDefault.kind ? tx("common.default", "默认") : ""].filter(Boolean).join(" · ");
+      return `<option value="${esc(p.id)}" data-glyph="${esc(pluginGlyphKey(p))}" data-short="${esc(p.label || p.id)}" ${sub ? `data-sub="${esc(sub)}"` : ""} ${missing && p.id !== t.kind ? "disabled" : ""} ${p.id === t.kind ? "selected" : ""}>${esc(p.label || p.id)}</option>`;
+    });
+    fill(kSel, builtinOpts.concat(pluginOpts).join(""));
     mSel.value = t.machine; kSel.value = t.kind;
     mSel.hidden = ms.length < 2;
     syncPick(mSel); syncPick(kSel);
     mSel._pick?.classList.toggle("changed", t.machine !== targetDefault.machine);
     kSel._pick?.classList.toggle("changed", t.kind !== targetDefault.kind);
-    lastTargetEffState.machineName = ms.find((m) => m.id === t.machine)?.name || (t.machine || tx("common.localMachine", "本机"));
+    lastTargetEffState.machineName = machineDisplay(ms.find((m) => m.id === t.machine)) || (t.machine || tx("common.localMachine", "本机"));
     lastTargetEffState.manyMachines = ms.length > 1;
     updateDispatchBar();
     renderModelChips();
@@ -11103,7 +11918,7 @@
     for (let i = (allEntries?.length || 0) - 1; i >= 0; i--) {
       const e = allEntries[i];
       if (!e) continue;
-      if (e.id === targetId && !replyToHadPick && e.pick) {
+      if (e.id === targetId && !replyToHadPick && e.pick && e.pick.state !== "receded") {
         setReply(null);
         return;
       }
@@ -11369,6 +12184,16 @@
     }
   }
   async function handleQuickOptionClick(ev, opts = {}) {
+    // #t17087: jump from a greyed "superseded" receipt to the newer live
+    // duplicate card. The chip lives inside <summary>, so preventDefault also
+    // stops the details toggle.
+    const gotoNew = ev.target.closest("[data-superseded-goto]");
+    if (gotoNew) {
+      ev.preventDefault();
+      const targetId = gotoNew.dataset.supersededGoto;
+      if (targetId) await jumpToEntry(targetId);
+      return true;
+    }
     const openFileBtn = ev.target.closest("[data-open-file]");
     if (openFileBtn) {
       ev.preventDefault();
@@ -11629,6 +12454,8 @@
   });
 
   $("#pending-wrap").addEventListener("click", (ev) => {
+    const disAll = ev.target.closest("[data-dismiss-all]");
+    if (disAll) { ev.preventDefault(); ev.stopPropagation(); dismissAllPending(); return; }
     const dis = ev.target.closest("[data-dismiss]");
     if (dis) { ev.preventDefault(); ev.stopPropagation(); dismissPending(dis.dataset.dismiss); return; }
     const unpin = ev.target.closest("[data-unpin]");
@@ -11657,7 +12484,8 @@
     const re = ctx?.re || null;
     const isInPlace = !!(re?.entry && !ctx?.nearBot);
     const targetEntry = re?.entry ? chatEntries().find((x) => x.id === re.entry) : null;
-    const marksDecision = !!(targetEntry && targetEntry.role === "collie" && Array.isArray(targetEntry.options) && targetEntry.options.length && !targetEntry.pick && !pickedReplyOpts.has(targetEntry.id));
+    const canSettleOpt = !targetEntry?.pick || targetEntry.pick.state === "receded";
+    const marksDecision = !!(targetEntry && targetEntry.role === "collie" && Array.isArray(targetEntry.options) && targetEntry.options.length && canSettleOpt && !pickedReplyOpts.has(targetEntry.id));
     if (marksDecision) {
       pickedReplyOpts.set(targetEntry.id, { state: "custom", text: String(text || "").trim(), at: new Date().toISOString(), sending: true, inPlace: isInPlace });
     }
@@ -12449,7 +13277,13 @@
         }
         return;
       } else if (targetTab === "timers") {
-        const r = await api("/api/super/timers?ended_limit=0", { etagKey: "timers" });
+        // The Recommended partition renders the three official routines from the
+        // same Settings envelope the Settings tab uses; load it in parallel and
+        // never let its failure block the custom-timer list.
+        const [r, routines] = await Promise.all([
+          api("/api/super/timers?ended_limit=0", { etagKey: "timers" }),
+          loadRecommendedRoutines().catch(() => null),
+        ]);
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "timers") return;
         let cacheObj = autoCache.timers;
         if (r?._notModified) {
@@ -12468,6 +13302,7 @@
           };
           autoCache.timers = cacheObj;
         }
+        cacheObj.routines = routines || recommendedRoutinesFrom(recommendedBaseSnapshot());
         const sig = computeTimersSig(cacheObj);
         if (sig === body._timersSig && body._renderedTab === "timers" && body._tabRendered) {
           if (restore) restoreSimpleScroll(body, restore);
@@ -12522,12 +13357,20 @@
           $("#int-adv-webhook").value = draftWebhook;
         }
       } else {
-        const r = await api("/api/super/settings", { etagKey: "settings" });
+        const [r] = await Promise.all([
+          api("/api/super/settings", { etagKey: "settings" }),
+          loadAgentPlugins("", true),
+        ]);
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "settings") return;
         const nextSet = r?._notModified ? autoCache.settings?.data : r;
         if (!nextSet) return;
+        const wm = nextSet.settings?.worker_machine || "";
+        if (wm) await loadAgentPlugins(wm, true);
+        if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "settings") return;
         autoCache.settings = { data: nextSet };
-        const sig = JSON.stringify(nextSet);
+        const pRec = pluginCatalogByMachine.get("") || { plugins: [], errors: [] };
+        const wRec = wm ? (pluginCatalogByMachine.get(wm) || { plugins: [] }) : pRec;
+        const sig = JSON.stringify({ s: nextSet, p: pRec.plugins, e: pRec.errors, wp: wRec.plugins });
         if (sig !== body._settingsSig || body._renderedTab !== "settings" || !body._tabRendered) {
           applyAutoBodyMode(body, "settings");
           body._settingsSig = sig;
@@ -12764,6 +13607,15 @@
                 ${feishuManaged ? `<small class="adv-lark-managed"><span class="adv-lark-managed-dot" aria-hidden="true"></span>${esc(tx("int.advLarkManagedNote", "已由飞书机器人推送，此处仅作断连兜底"))}</small>` : ""}
               </div>
               <button type="button" class="switch" role="switch" aria-checked="${notify.notify_lark ? "true" : "false"}" aria-label="${esc(tx("int.advLarkAria", "保留本机 lark-cli 兜底"))}" data-int-adv-lark></button>
+            </div>
+          </div>
+          <div class="adv-block">
+            <div class="int-toggle-row">
+              <div class="tl">
+                <b>${esc(tx("int.advAlwaysTitle", "始终推送"))}</b>
+                <small>${esc(tx("int.advAlwaysHint", "Web 在线时也推送"))}</small>
+              </div>
+              <button type="button" class="switch" role="switch" aria-checked="${notify.always_notify ? "true" : "false"}" aria-label="${esc(tx("int.advAlwaysAria", "始终推送"))}" data-int-adv-always></button>
             </div>
           </div>
         </div>
@@ -14691,7 +15543,12 @@
     // cover it or refreshPeerModalData() would never re-sync genMode.
     // hub_bio and per-peer note are the v0.3.25 one-line bio/note fields;
     // they must likewise trigger a list/card re-patch when changed elsewhere.
-    return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.hub_bio || "", pr.enabled !== false, pr.default_mode || "", pr.peers || [], pr.blocklist || []]);
+    // name_auto drives the first-run name guidance; the marker flips once the
+    // user saves a name and must re-patch the hint without a full re-render.
+    // hub_avatar is this hub's custom assistant avatar snapshot; an identity
+    // save changes it and must re-patch the Collie card mark via the same
+    // signature-driven refresh.
+    return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.hub_bio || "", pr.hub_avatar || "", pr.enabled !== false, pr.default_mode || "", pr.name_auto === true ? "1" : "0", pr.peers || [], pr.blocklist || []]);
   }
 
   function preloadPeerQRImage(url) {
@@ -14723,6 +15580,9 @@
       peersPayload = pr;
       d.data = pr;
       d._dataSig = nextSig;
+      // Keep the global peer-avatar map (used by main-chat peer-note rows) in
+      // sync with every modal refresh; a changed fingerprint repaints surfaces.
+      if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
       // Mirror the persisted default_mode (e.g. changed via `collie peer
       // config --mode` or another device). Never clobber an in-flight pick
       // whose settings POST has not settled yet.
@@ -14745,6 +15605,7 @@
         const bioInput = $("#peer-bio-input");
         if (bioInput && bioInput.value !== d.hubBioInput) bioInput.value = d.hubBioInput;
       }
+      patchPeerNameGuidance();
       if (nextSig !== prevSig) {
         patchPeerHeaderAndList();
         patchPeerQRCard();
@@ -14831,12 +15692,15 @@
     }
     intModal.setAttribute("data-modal-kind", "peers");
     intModalKind = "peers";
-    intModalDraft = {
+    const d = {
       kind: "peers",
       data,
       _dataSig: peerDataSig(data),
       _mounted: false,
       tab, // friends | card | add
+      // When opened from the first-run Pals enable toggle, auto-focus the
+      // card name editor so the user can set a recognizable name immediately.
+      focusNameOnce: !!opts.focusName,
       // Echo the hub's persisted default reception mode (CLI `peer config
       // --mode` / settings API). peerModeInfo normalizes unknown values to
       // the "advise" fallback, matching the backend default.
@@ -14894,12 +15758,22 @@
       pendingNoteDraft: "",
       pendingNoteBlurTimer: 0,
     };
+    intModalDraft = d;
     renderPeerModal();
     if (!intModal.open) intModal.showModal();
     $("#int-modal-body").scrollTop = 0;
     if (tab === "card") ensurePeerInvite(false);
     // Refresh live peers data in the background in case another device changed it.
     refreshPeerModalData();
+    if (d.focusNameOnce) {
+      // Wait for showModal's default focus settlement and the mounted card
+      // controls, then open the inline name editor via its canonical trigger.
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (intModal?.open && intModalKind === "peers" && intModalDraft === d) {
+          $("#peer-name-display-btn")?.click();
+        }
+      }));
+    }
   }
 
   function isPeerSecureContext() {
@@ -15811,6 +16685,7 @@
           return `<article class="pm-req-card">
             <div class="pm-req-top">
               <div class="pm-peer-ident">
+                ${peerAvatarSpanHTML(p)}
                 <span class="pm-sdot attn" aria-hidden="true"></span>
                 <div class="pm-peer-name-col">
                   ${pendingNameCellHTML(p, d)}
@@ -15839,6 +16714,7 @@
         return `<div class="pm-friend-row">
           <div class="pm-friend-main is-single-act">
             <div class="pm-peer-ident">
+              ${peerAvatarSpanHTML(p)}
               <span class="pm-sdot wait" aria-hidden="true"></span>
               <div class="pm-peer-name-col">
                 ${peerNameCellHTML(p, d)}
@@ -15874,6 +16750,7 @@
       return `<div class="pm-friend-row${isPaused || isRevoked ? " is-paused" : ""}">
         <div class="pm-friend-main">
           <div class="pm-peer-ident">
+            ${peerAvatarSpanHTML(p)}
             <span class="pm-sdot ${dotCls}" aria-hidden="true"></span>
             <div class="pm-peer-name-col">
               ${peerNameCellHTML(p, d)}
@@ -16440,6 +17317,16 @@
             <section class="pm-card-hero" aria-label="${esc(tx("peer.cardHeroAria", "Collie 名片"))}">
               <div class="pm-qr-plate" id="peer-qr-plate" aria-label="${esc(tx("peer.qrPlateAria", "Collie 名片二维码"))}"></div>
               <div class="pm-card-info">
+                <div class="pm-card-id">
+                  <span class="pm-card-av" id="peer-card-av" role="img" aria-label="${esc(tx("peer.cardAvatarAria", "我的 Collie 头像"))}"></span>
+                  <button type="button" class="pm-card-customize" data-peer-goto-prefs>
+                    <span class="pm-card-customize-txt">
+                      <span class="pm-card-customize-title">${esc(tx("peer.cardCustomize", "个性化昵称与头像"))}</span>
+                      <span class="pm-card-customize-sub">${esc(tx("peer.cardCustomizeSub", "在偏好设置里修改，名片与聊天同步生效"))}</span>
+                    </span>
+                    <svg class="pm-card-customize-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+                  </button>
+                </div>
                 <div class="pm-inline-name-row">
                   <button type="button" class="pm-inline-name-btn" id="peer-name-display-btn" title="${esc(tx("peer.editNameTitle", "点击修改名片昵称"))}">
                     <span class="pm-inline-name-text" id="peer-hub-name-text">${esc(data.hub_name || tx("peer.myCollie", "我的 Collie"))}</span>
@@ -16452,6 +17339,11 @@
                     </button>
                   </form>
                 </div>
+                <button type="button" class="pm-name-hint" id="peer-name-hint" hidden>
+                  <svg class="pm-name-hint-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6"/><path d="M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.2 1.1 2h5c.1-.8.5-1.5 1.1-2A6 6 0 0 0 12 3Z"/></svg>
+                  <span class="pm-name-hint-txt">${esc(tx("peer.nameHint", "建议填一个好认的名字，方便狗友认出你"))}</span>
+                  <span class="pm-name-hint-cta">${esc(tx("peer.nameHintCta", "去填写"))}</span>
+                </button>
                 <div class="pm-bio-row">
                   <button type="button" class="pm-bio-display-btn" id="peer-bio-display-btn" title="${esc(tx("peer.bioEditTitle", "点击修改一句话简介"))}" aria-label="${esc(tx("peer.bioEditTitle", "点击修改一句话简介"))}">
                     <span class="pm-bio-text${data.hub_bio ? "" : " is-empty"}" id="peer-bio-text">${esc(data.hub_bio || tx("peer.bioPlaceholder", "一句话简介（可选，告诉狗友你擅长什么）"))}</span>${PEER_BIO_PENCIL_SVG}
@@ -16593,7 +17485,30 @@
     syncPeerModalTabs();
     patchPeerHeaderAndList();
     patchPeerQRCard();
+    patchPeerCardAvatar();
     patchPeerScanPanel();
+    patchPeerNameGuidance();
+  }
+
+  // patchPeerNameGuidance shows the lightweight first-run name hint whenever
+  // the card nickname is still the unconfirmed auto seed (name_auto). It only
+  // toggles classes/attributes — it never rewrites the input or the name.
+  function patchPeerNameGuidance() {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers") return;
+    const auto = d.data?.name_auto === true;
+    const hint = $("#peer-name-hint");
+    if (hint) hint.hidden = !auto;
+    document.querySelector(".pm-inline-name-row")?.classList.toggle("is-name-unconfirmed", auto);
+  }
+
+  // nudgePeerNameHint replays the amber attention animation on the hint.
+  function nudgePeerNameHint() {
+    const hint = $("#peer-name-hint");
+    if (!hint) return;
+    hint.classList.remove("is-nudge");
+    void hint.offsetWidth;
+    hint.classList.add("is-nudge");
   }
 
   function bindPeerModalStaticEvents() {
@@ -16619,6 +17534,13 @@
         switchPeerTab(target.dataset.peerTab);
         target.focus();
       });
+    });
+
+    // #t17085 quick entry: card avatar/name personalization lives in Settings.
+    $("#int-modal-body [data-peer-goto-prefs]")?.addEventListener("click", async () => {
+      try { await closeIntModal("cancel"); } catch {}
+      if (location.hash !== "#/prefs") location.hash = "#/prefs";
+      else route();
     });
 
     // Inline nickname editing (click -> input -> Enter / blur auto-save, Esc cancel)
@@ -16647,7 +17569,15 @@
       form.hidden = true;
       if (dispBtn) dispBtn.hidden = false;
       d.editingHubName = false;
-      if (!save || !next || next === curName) {
+      // While the seed is unconfirmed, accepting the prefilled auto name
+      // unchanged (Enter / blur after opening the guidance editor) is an
+      // explicit confirmation and must persist the marker.
+      const nameUnconfirmed = d.data?.name_auto === true;
+      if (!save || !next) {
+        if (inp) inp.value = curName;
+        return;
+      }
+      if (next === curName && !nameUnconfirmed) {
         if (inp) inp.value = curName;
         return;
       }
@@ -16664,6 +17594,7 @@
         d.hubNameInput = pr.hub_name || next;
         d.invitesByMode = {};
         d.savingHubName = false;
+        patchPeerNameGuidance();
         await ensurePeerInvite(false);
         toast(tx("peer.nameUpdatedToast", "已更新名片昵称并刷新二维码"));
       } catch (err) {
@@ -16676,6 +17607,7 @@
     const nameInput = $("#peer-hub-name");
     const nameIme = trackIME(nameInput);
     $("#peer-name-display-btn")?.addEventListener("click", openNameEditor);
+    $("#peer-name-hint")?.addEventListener("click", openNameEditor);
     $("#peer-name-editor-form")?.addEventListener("submit", (ev) => {
       ev.preventDefault();
       if (isIMEComposing(ev, nameIme)) return;
@@ -16738,6 +17670,16 @@
     // Primary CTA: copy invite link
     $("#peer-copy-invite")?.addEventListener("click", async () => {
       if (!d.invite?.invite_code) return;
+      // First-run guidance: with the auto seed still unconfirmed, focus the
+      // name editor and nudge the hint instead of copying a card whose name
+      // the user has not recognized/confirmed. Non-blocking: the next click
+      // after saving proceeds to copy.
+      if (d.data?.name_auto === true) {
+        openNameEditor();
+        nudgePeerNameHint();
+        toast(tx("peer.nameGuideToast", "先填个好认的名字吧，狗友更容易认出你"));
+        return;
+      }
       const share = peerShareText(d.invite, d.data?.hub_name || tx("peer.myCollie", "我的 Collie"));
       const ok = await copyText(share);
       if (!ok) {
@@ -16768,6 +17710,14 @@
     });
     $("#peer-adv-copy-code")?.addEventListener("click", async () => {
       if (!d.invite?.invite_code) return;
+      // Same first-run guard as the primary copy CTA: an unconfirmed auto
+      // name should be recognized before the invite code is copied.
+      if (d.data?.name_auto === true) {
+        openNameEditor();
+        nudgePeerNameHint();
+        toast(tx("peer.nameGuideToast", "先填个好认的名字吧，狗友更容易认出你"));
+        return;
+      }
       const ok = await copyText(d.invite.invite_code);
       toast(ok ? tx("peer.copiedCode", "已复制邀请码") : tx("common.copyFailed", "复制失败"), ok ? undefined : "attn");
     });
@@ -17739,7 +18689,8 @@
       const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : `#/w/${encodeURIComponent(w.name)}`;
       const st = workerStatus(w);
       const disp = workerDisplayName(w);
-      const tip = [w.name, KIND_LABEL[w.kind] || w.kind, STATUS_LABEL[st] || st].filter(Boolean).join(" · ");
+      const lastErr = (st === "error" || st === "retrying") ? effectiveAgentLastError(getAgentByName().get(w.name), w) : "";
+      const tip = [w.name, KIND_LABEL[w.kind] || w.kind, STATUS_LABEL[st] || st, lastErr].filter(Boolean).join(" · ");
       return `<a href="${href}" data-open-worker="${esc(w.name)}"${pane ? ` data-pane-id="${esc(pane)}"` : ""}${past ? ` data-hist-id="${esc(past.id)}"` : ""} title="${esc(tip)}"><span class="dot ${esc(st)}"></span>${esc(disp)}</a>`;
     }).join("")}</span>`;
   }
@@ -18565,7 +19516,9 @@
     const endedTotal = typeof opts.endedCount === "number" ? Math.max(opts.endedCount, endedList.length) : endedList.length;
     const endedLazy = endedTotal > 0 && endedList.length === 0;
     const endedHasMore = opts.endedHasMore || endedTotal > endedList.length;
-    return `<div class="tm-bar">
+    return `${recommendedRoutinesHTML(opts.routines)}
+      <h4 class="tm-custom-title">${esc(tx("auto.timersCustomTitle", "自定义定时"))}</h4>
+      <div class="tm-bar">
         <span class="tm-bar-stat">${esc(active.length ? tx("timer.activeStat", "启用中 · {n}", { n: active.length }) : tx("timer.barTitle", "定时任务"))}</span>
         <button type="button" class="btn primary small tm-new-btn" id="tm-open-btn" data-act="timer-open">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
@@ -18624,6 +19577,190 @@
         btn.textContent = tx("timer.endedLoadMore", "加载更多（已显示 {shown} / {total} 个）", { shown: (autoCache.timers.endedList || []).length, total: autoCache.timers.endedCount || 0 });
       }
     }
+  }
+
+  // ───────────────────────────── recommended official routines
+  // The three built-in rhythm presets (daily morning brief, weekly review,
+  // stale-item nudge) live in the Timers tab's "Recommended" partition. They
+  // keep persisting through the same /api/super/settings full-struct contract;
+  // this controller always builds the complete Settings payload from a fetched
+  // base so unrelated Settings fields are never wiped by a partial POST.
+  const RECOMMENDED_ROUTINE_NAMES = new Set([
+    "morning_brief_enabled", "morning_brief_at",
+    "weekly_review_enabled", "weekly_review_day", "weekly_review_at",
+    "stale_follow_enabled", "stale_follow_at",
+  ]);
+  const RECOMMENDED_ROUTINE_DEFAULTS = {
+    morning_brief: { enabled: false, at: "09:00" },
+    weekly_review: { enabled: false, day: "mon", at: "09:00" },
+    stale_follow: { enabled: false, at: "17:30" },
+  };
+  const RECOMMENDED_TIME_FALLBACK = { morning_brief_at: "09:00", weekly_review_at: "09:00", stale_follow_at: "17:30" };
+  let recommendedBase = null;        // last complete Settings struct from the server
+  let recommendedDraft = null;       // latest routine values read from the live controls
+  let recommendedSaveTimer = null;
+  let recommendedStateTimer = null;
+  let recommendedSaving = false;
+  let recommendedQueued = false;
+  let recommendedLastSig = "";
+
+  function recommendedRoutinesFrom(routines) {
+    const r = routines && typeof routines === "object" ? routines : {};
+    return {
+      morning_brief: { ...RECOMMENDED_ROUTINE_DEFAULTS.morning_brief, ...(r.morning_brief || {}) },
+      weekly_review: { ...RECOMMENDED_ROUTINE_DEFAULTS.weekly_review, ...(r.weekly_review || {}) },
+      stale_follow: { ...RECOMMENDED_ROUTINE_DEFAULTS.stale_follow, ...(r.stale_follow || {}) },
+    };
+  }
+  function recommendedBaseSnapshot() {
+    if (recommendedBase && typeof recommendedBase === "object") return recommendedBase;
+    const cached = autoCache.settings?.data?.settings;
+    if (cached && typeof cached === "object") return cached;
+    if (latestSettingsBase && typeof latestSettingsBase === "object") return latestSettingsBase;
+    return { ...RECOMMENDED_ROUTINE_DEFAULTS };
+  }
+  // Loads the Settings envelope alongside the timers list. Tolerates 304s,
+  // missing envelopes and fetch failures so the Timers tab always renders.
+  async function loadRecommendedRoutines() {
+    try {
+      const r = await api("/api/super/settings", { etagKey: "settings" });
+      const resp = r?._notModified ? autoCache.settings?.data : r;
+      const settings = resp?.settings;
+      if (settings && typeof settings === "object") {
+        recommendedBase = { ...(recommendedBase || {}), ...settings };
+        if (autoCache.settings) autoCache.settings.data = resp;
+        else autoCache.settings = { data: resp };
+        return recommendedRoutinesFrom(settings);
+      }
+    } catch (err) {
+      if (err?.aborted) throw err;
+    }
+    return recommendedRoutinesFrom(recommendedBaseSnapshot());
+  }
+  function recommendedReadDraft(root) {
+    const val = (name) => root?.querySelector?.(`[name="${name}"]`)?.value ?? "";
+    const checked = (name) => !!root?.querySelector?.(`[name="${name}"]`)?.checked;
+    return {
+      morning_brief: { enabled: checked("morning_brief_enabled"), at: val("morning_brief_at") || RECOMMENDED_ROUTINE_DEFAULTS.morning_brief.at },
+      weekly_review: {
+        enabled: checked("weekly_review_enabled"),
+        day: val("weekly_review_day") || RECOMMENDED_ROUTINE_DEFAULTS.weekly_review.day,
+        at: val("weekly_review_at") || RECOMMENDED_ROUTINE_DEFAULTS.weekly_review.at,
+      },
+      stale_follow: { enabled: checked("stale_follow_enabled"), at: val("stale_follow_at") || RECOMMENDED_ROUTINE_DEFAULTS.stale_follow.at },
+    };
+  }
+  function recommendedPayload() {
+    const base = recommendedBase && typeof recommendedBase === "object" ? recommendedBase : recommendedBaseSnapshot();
+    const root = document.getElementById("tm-recommended");
+    const draft = root && root.isConnected ? recommendedReadDraft(root) : (recommendedDraft || recommendedRoutinesFrom(base));
+    return { ...base, ...draft };
+  }
+  function recommendedSetState(mode, text) {
+    const el = document.getElementById("tm-rec-state");
+    if (!el) return;
+    clearTimeout(recommendedStateTimer);
+    if (!mode) {
+      el.className = "tm-rec-state";
+      el.textContent = "";
+      el.hidden = true;
+      return;
+    }
+    el.className = "tm-rec-state " + mode;
+    el.textContent = text;
+    el.hidden = false;
+    if (mode === "saved") {
+      recommendedStateTimer = setTimeout(() => {
+        if (el.classList.contains("saved")) {
+          el.className = "tm-rec-state";
+          el.textContent = "";
+          el.hidden = true;
+        }
+      }, 1800);
+    }
+  }
+  function scheduleRecommendedSave() {
+    clearTimeout(recommendedSaveTimer);
+    recommendedSaveTimer = setTimeout(flushRecommendedRoutines, 350);
+  }
+  async function flushRecommendedRoutines() {
+    clearTimeout(recommendedSaveTimer);
+    const payload = recommendedPayload();
+    const sig = JSON.stringify(payload);
+    if (sig === recommendedLastSig) return;
+    if (recommendedSaving) { recommendedQueued = true; return; }
+    recommendedSaving = true;
+    recommendedSetState("saving", tx("common.saving", "保存中…"));
+    try {
+      const res = await api("/api/super/settings", { body: { settings: payload } });
+      if (res?.settings) {
+        recommendedBase = { ...res.settings };
+        recommendedDraft = null;
+        if (autoCache.settings) autoCache.settings.data = res;
+        else autoCache.settings = { data: res };
+        if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
+      }
+      recommendedLastSig = sig;
+      recommendedSetState("saved", tx("common.savedCheck", "✓ 已保存"));
+    } catch (err) {
+      recommendedLastSig = "";
+      recommendedSetState("error", tx("set.saveErr", "保存失败：{msg}", { msg: err.message }));
+      toast(err.message, "attn");
+    } finally {
+      recommendedSaving = false;
+      if (recommendedQueued) {
+        recommendedQueued = false;
+        flushRecommendedRoutines();
+      }
+    }
+  }
+  function recommendedRoutinesHTML(routines) {
+    const r = recommendedRoutinesFrom(routines);
+    const mb = r.morning_brief, wr = r.weekly_review, sf = r.stale_follow;
+    const dayOpts = ROUTINE_DAYS.map(([k, dk, l]) => `<option value="${k}"${wr.day === k ? " selected" : ""}>${esc(tx(dk, l))}</option>`).join("");
+    return `<section class="card set-sec tm-rec" id="tm-recommended" aria-labelledby="tm-rec-title">
+      <header class="tm-rec-head">
+        <div class="tm-rec-head-row">
+          <h4 id="tm-rec-title">${esc(tx("auto.timersRecTitle", "推荐定时"))}</h4>
+          <span class="tm-rec-state" id="tm-rec-state" role="status" aria-live="polite" hidden></span>
+        </div>
+        <p>${esc(tx("auto.timersRecDesc", "官方预设的三条节奏：到点自动汇总，没有值得说的事就静默跳过。"))}</p>
+      </header>
+      <div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
+        <div class="set-routine-row${mb.enabled ? " is-on" : ""}">
+          <div class="set-routine-copy">
+            <label class="set-routine-title" for="routine-morning-enabled">${esc(tx("set.morningTitle", "每日晨报"))}</label>
+            <small id="routine-morning-desc">${esc(tx("set.morningDesc", "仅在近 24h 有任务、待办或环境异常时推送，无事零打扰"))}</small>
+          </div>
+          <div class="set-routine-ctls">
+            <input type="time" class="set-routine-time" name="morning_brief_at" value="${esc(mb.at)}" aria-label="${esc(tx("set.morningTimeAria", "每日晨报时间"))}" aria-describedby="routine-morning-desc">
+            <input type="checkbox" switch class="set-switch" id="routine-morning-enabled" name="morning_brief_enabled" aria-describedby="routine-morning-desc"${mb.enabled ? " checked" : ""}>
+          </div>
+        </div>
+        <div class="set-routine-row${wr.enabled ? " is-on" : ""}">
+          <div class="set-routine-copy">
+            <label class="set-routine-title" for="routine-weekly-enabled">${esc(tx("set.weeklyTitle", "每周复盘"))}</label>
+            <small id="routine-weekly-desc">${esc(tx("set.weeklyDesc", "仅在近 7 天有完工归档或任务挂起超 3 天时汇总"))}</small>
+          </div>
+          <div class="set-routine-ctls">
+            <select class="set-routine-day" name="weekly_review_day" data-pick="compact" data-title="${esc(tx("set.weeklyDayTitle", "每周复盘日期"))}" aria-label="${esc(tx("set.weeklyDayAria", "每周复盘星期"))}">${dayOpts}</select>
+            <input type="time" class="set-routine-time" name="weekly_review_at" value="${esc(wr.at)}" aria-label="${esc(tx("set.weeklyTimeAria", "每周复盘时间"))}" aria-describedby="routine-weekly-desc">
+            <input type="checkbox" switch class="set-switch" id="routine-weekly-enabled" name="weekly_review_enabled" aria-describedby="routine-weekly-desc"${wr.enabled ? " checked" : ""}>
+          </div>
+        </div>
+        <div class="set-routine-row${sf.enabled ? " is-on" : ""}">
+          <div class="set-routine-copy">
+            <label class="set-routine-title" for="routine-stale-enabled">${esc(tx("set.staleTitle", "滞留事项轻提醒"))}</label>
+            <small id="routine-stale-desc">${esc(tx("set.staleDesc", "工作日检查超 24h 待拍板或超 48h 未推进任务，无滞留静默跳过"))}</small>
+          </div>
+          <div class="set-routine-ctls">
+            <span class="set-routine-cadence" aria-hidden="true">${esc(tx("timer.modeWeekdays", "工作日"))}</span>
+            <input type="time" class="set-routine-time" name="stale_follow_at" value="${esc(sf.at)}" aria-label="${esc(tx("set.staleTimeAria", "滞留事项轻提醒时间"))}" aria-describedby="routine-stale-desc">
+            <input type="checkbox" switch class="set-switch" id="routine-stale-enabled" name="stale_follow_enabled" aria-describedby="routine-stale-desc"${sf.enabled ? " checked" : ""}>
+          </div>
+        </div>
+      </div>
+    </section>`;
   }
 
   // ───────────────────────────── settings: grouped by what they are about
@@ -18688,6 +19825,137 @@
       form._autoSave?.flush();
     };
   }
+  const ENGINE_OVERRIDE_ROWS = [
+    ["claude", "Claude Code", "claude"],
+    ["codex", "Codex", "codex"],
+    ["agy", "Antigravity", "agy"],
+  ];
+  const ENGINE_CMD_TOKEN_RE = /^[A-Za-z0-9._/~+@:-]{1,240}$/;
+  const ENGINE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+  function formatOverrideEnvLines(env) {
+    if (!env || typeof env !== "object") return "";
+    return Object.keys(env).sort().map((k) => `${k}=${env[k] ?? ""}`).join("\n");
+  }
+  function parseOverrideEnvLines(raw) {
+    const out = {};
+    const lines = String(raw || "").split(/\r?\n/);
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t || t.startsWith("#")) continue;
+      const idx = t.indexOf("=");
+      if (idx <= 0) return { env: null, error: tx("set.engineOverrideEnvErr", "环境变量请按每行 KEY=VALUE 填写") };
+      const k = t.slice(0, idx).trim();
+      const v = t.slice(idx + 1);
+      if (!ENGINE_ENV_KEY_RE.test(k)) {
+        return { env: null, error: tx("set.engineOverrideEnvKeyErr", "环境变量名不合法：{key}", { key: k }) };
+      }
+      out[k] = v;
+    }
+    return { env: Object.keys(out).length ? out : undefined, error: "" };
+  }
+  function validateOverrideCommandInput(raw) {
+    const cmd = String(raw || "").trim();
+    if (!cmd) return "";
+    if (!ENGINE_CMD_TOKEN_RE.test(cmd)) {
+      return tx("set.engineOverrideCmdErr", "命令需为单个可执行名或路径（不含空格或 shell 特殊符号），固定参数请填在下方参数栏");
+    }
+    return "";
+  }
+  function syncOverrideFieldError(el, errMsg) {
+    if (!el) return;
+    const errId = el.dataset?.error || "";
+    const errEl = errId ? document.getElementById(errId) : null;
+    const ids = (el.getAttribute("aria-describedby") || "").split(/\s+/).filter((id) => id && id !== errId);
+    if (errMsg) {
+      el.setAttribute("aria-invalid", "true");
+      if (errId) ids.push(errId);
+      if (errEl) { errEl.textContent = errMsg; errEl.hidden = false; }
+    } else {
+      el.setAttribute("aria-invalid", "false");
+      if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+    }
+    if (ids.length) el.setAttribute("aria-describedby", ids.join(" "));
+    else el.removeAttribute("aria-describedby");
+  }
+  function readEngineOverridesFromForm(form, fallback) {
+    let hasAnyControl = false;
+    for (const [k] of ENGINE_OVERRIDE_ROWS) {
+      if (form && form["engine_override_cmd_" + k]) { hasAnyControl = true; break; }
+    }
+    if (!hasAnyControl) return { value: fallback, valid: true };
+    const out = {};
+    // Preserve overrides for non-UI built-in kinds (e.g. set via API) cleanly.
+    const uiKeys = new Set(ENGINE_OVERRIDE_ROWS.map(([k]) => k));
+    if (fallback && typeof fallback === "object") {
+      for (const [k, v] of Object.entries(fallback)) {
+        if (!uiKeys.has(k) && v && v.command) out[k] = v;
+      }
+    }
+    let valid = true;
+    for (const [k] of ENGINE_OVERRIDE_ROWS) {
+      const cmdEl = form["engine_override_cmd_" + k];
+      const argsEl = form["engine_override_args_" + k];
+      const envEl = form["engine_override_env_" + k];
+      const detEl = form["engine_override_detect_" + k];
+      const cmd = String(cmdEl?.value || "").trim();
+      const args = String(argsEl?.value || "").split(/\s+/).filter(Boolean);
+      const envParsed = parseOverrideEnvLines(envEl?.value || "");
+      const detectAs = String(detEl?.value || "").trim();
+      if (!cmd && !args.length && !envParsed.env && !envParsed.error) continue;
+      if (!cmd) {
+        valid = false;
+        continue;
+      }
+      if (validateOverrideCommandInput(cmd)) {
+        valid = false;
+        continue;
+      }
+      if (envParsed.error) {
+        valid = false;
+        continue;
+      }
+      const entry = { command: cmd };
+      if (args.length) entry.args = args;
+      if (envParsed.env) entry.env = envParsed.env;
+      if (detectAs) entry.detect_as = detectAs;
+      out[k] = entry;
+    }
+    return { value: Object.keys(out).length ? out : undefined, valid };
+  }
+  function localPluginsListHTML() {
+    const rec = pluginCatalogByMachine.get("") || { dir: "~/.collie/agents", plugins: [], errors: [] };
+    const plugins = Array.isArray(rec.plugins) ? rec.plugins : [];
+    const errs = Array.isArray(rec.errors) ? rec.errors : [];
+    const rowsHtml = plugins.length
+      ? `<ul class="eng-plugin-list">${plugins.map((p) => {
+        const proto = String(p.protocol || "acp").toUpperCase();
+        const roleTag = p.builtin_override ? tx("set.enginePluginOverrideTag", "命令覆盖") : proto;
+        const metaParts = [p.command];
+        if (p.default_model) metaParts.push(p.default_model);
+        if (p.source_file) metaParts.push(p.source_file);
+        const statusTitle = p.installed
+          ? tx("set.enginePluginReady", "已就绪：{bin}", { bin: p.resolved_bin || p.command })
+          : tx("set.enginePluginMissing", "未找到命令：{cmd}", { cmd: p.command });
+        return `<li class="eng-plugin-row${p.installed ? "" : " is-missing"}">
+          <span class="dot sm ${p.installed ? "online" : "offline"}" title="${esc(statusTitle)}" aria-hidden="true"></span>
+          <div class="eng-plugin-copy">
+            <div class="eng-plugin-head">
+              <span class="eng-plugin-name">${esc(p.label || p.id)}</span>
+              <code class="eng-plugin-id">${esc(p.id)}</code>
+              <span class="eng-plugin-tag">${esc(roleTag)}</span>
+            </div>
+            <small class="eng-plugin-meta mono">${esc(metaParts.filter(Boolean).join(" · "))}</small>
+          </div>
+          <span class="eng-plugin-state">${esc(p.installed ? tx("set.enginePluginStatusOk", "可用") : tx("set.enginePluginStatusMissing", "未找到命令"))}</span>
+        </li>`;
+      }).join("")}</ul>`
+      : `<p class="eng-plugin-empty">${tx("set.enginePluginEmptyHtml", "将 <code>*.json</code> 放入 <code>{dir}</code> 即可接入本地 ACP / TUI 引擎。", { dir: esc(rec.dir || "~/.collie/agents") })}</p>`;
+    const errHtml = errs.length
+      ? `<div class="eng-plugin-errs" role="alert">${errs.map((e) => `<div><code>${esc(e.file)}</code>：${esc(e.error)}</div>`).join("")}</div>`
+      : "";
+    return rowsHtml + errHtml;
+  }
+
   let latestSettingsBase = null;
   function createSettingsAutoSaver(form, initial) {
     let base = { ...(initial || {}) };
@@ -18732,48 +20000,60 @@
       const n = Number(raw);
       return Number.isFinite(n) && n >= minVal ? n : fallback;
     };
-    const collect = () => ({
-      ...base,
-      router_kind: form.router_kind.value,
-      router_args: form.router_args.value.split(/\s+/).filter(Boolean),
-      router_model: readModel(form.router_model, base.router_model),
-      router_effort: readEffort(form.router_effort, base.router_effort),
-      worker_kind: form.worker_kind.value,
-      worker_cwd: form.worker_cwd.value.trim() || "~",
-      worker_model: readModel(form.worker_model, base.worker_model),
-      worker_effort: readEffort(form.worker_effort, base.worker_effort),
-      worker_machine: form.worker_machine ? form.worker_machine.value : (base.worker_machine || ""),
-      reply_chars: readNum(form.reply_chars, base.reply_chars || 200, 40),
-      stall_minutes: readNum(form.stall_minutes, base.stall_minutes || 0, 0),
-      rotate_pct: Number(form.rotate_pct.value),
-      dream_at: form.dream_at.value,
-      morning_brief: {
-        enabled: !!form.morning_brief_enabled?.checked,
-        at: form.morning_brief_at?.value || base.morning_brief?.at || "09:00",
-      },
-      weekly_review: {
-        enabled: !!form.weekly_review_enabled?.checked,
-        day: form.weekly_review_day?.value || base.weekly_review?.day || "mon",
-        at: form.weekly_review_at?.value || base.weekly_review?.at || "09:00",
-      },
-      stale_follow: {
-        enabled: !!form.stale_follow_enabled?.checked,
-        at: form.stale_follow_at?.value || base.stale_follow?.at || "17:30",
-      },
-      // notify_lark / notify_webhook now live only in Automation → Integrations
-      // → advanced section; the settings form no longer renders those controls.
-      // The settings POST replaces the whole Settings struct, so pass the
-      // persisted channel values through from base instead of reading form fields.
-      notify_lark: !!base.notify_lark,
-      notify_webhook: String(base.notify_webhook || ""),
-      notify_level: form.notify_level.value,
-      paused: form.paused.checked,
-      ask_permissions: !form.bypass.checked,
-    });
+    const collect = () => {
+      const ovRes = readEngineOverridesFromForm(form, base.engine_overrides);
+      const out = {
+        ...base,
+        router_kind: form.router_kind.value,
+        router_args: form.router_args.value.split(/\s+/).filter(Boolean),
+        router_model: readModel(form.router_model, base.router_model),
+        router_effort: readEffort(form.router_effort, base.router_effort),
+        worker_kind: form.worker_kind.value,
+        worker_cwd: form.worker_cwd.value.trim() || "~",
+        worker_model: readModel(form.worker_model, base.worker_model),
+        worker_effort: readEffort(form.worker_effort, base.worker_effort),
+        worker_machine: form.worker_machine ? form.worker_machine.value : (base.worker_machine || ""),
+        reply_chars: readNum(form.reply_chars, base.reply_chars || 200, 40),
+        stall_minutes: readNum(form.stall_minutes, base.stall_minutes || 0, 0),
+        rotate_pct: Number(form.rotate_pct.value),
+        dream_at: form.dream_at.value,
+        // The three official routines now live in Automation → Timers →
+        // Recommended and are owned by flushRecommendedRoutines. The settings
+        // form no longer renders those controls; fall back to the persisted base
+        // so saving any unrelated Settings field never resets their state.
+        morning_brief: {
+          enabled: form.morning_brief_enabled ? !!form.morning_brief_enabled.checked : !!base.morning_brief?.enabled,
+          at: form.morning_brief_at?.value || base.morning_brief?.at || "09:00",
+        },
+        weekly_review: {
+          enabled: form.weekly_review_enabled ? !!form.weekly_review_enabled.checked : !!base.weekly_review?.enabled,
+          day: form.weekly_review_day?.value || base.weekly_review?.day || "mon",
+          at: form.weekly_review_at?.value || base.weekly_review?.at || "09:00",
+        },
+        stale_follow: {
+          enabled: form.stale_follow_enabled ? !!form.stale_follow_enabled.checked : !!base.stale_follow?.enabled,
+          at: form.stale_follow_at?.value || base.stale_follow?.at || "17:30",
+        },
+        // notify_lark / notify_webhook / always_notify now live only in
+        // Automation → Integrations → advanced section; the settings form no
+        // longer renders those controls. The settings POST replaces the whole
+        // Settings struct, so pass the persisted values through from base.
+        notify_lark: !!base.notify_lark,
+        notify_webhook: String(base.notify_webhook || ""),
+        always_notify: !!base.always_notify,
+        notify_level: form.notify_level.value,
+        paused: form.paused.checked,
+        ask_permissions: !form.bypass.checked,
+      };
+      if (ovRes.value) out.engine_overrides = ovRes.value;
+      else delete out.engine_overrides;
+      return out;
+    };
     let lastSent = JSON.stringify(collect());
 
     async function run() {
       if (!form.isConnected) return;
+      if (!readEngineOverridesFromForm(form, base.engine_overrides).valid) return;
       const payload = collect();
       const sig = JSON.stringify(payload);
       if (sig === lastSent) return;
@@ -18782,8 +20062,12 @@
       setStatus("saving", tx("common.saving", "保存中…"));
       try {
         const res = await api("/api/super/settings", { body: { settings: payload } });
-        if (res?.settings) base = { ...base, ...res.settings };
+        if (res?.settings) {
+          base = { ...base, ...res.settings };
+          if (!res.settings.engine_overrides) delete base.engine_overrides;
+        }
         lastSent = sig;
+        chpEnginesLoaded = false;
         renderTarget(true);
         setStatus("saved", tx("common.savedCheck", "✓ 已保存"));
         // Refresh router.pending immediately so the amber restart bar reflects changes right away.
@@ -18844,34 +20128,23 @@
         form.worker_cwd.value = "~";
       }
       prevWorkerMachine = nextMachine;
+      loadAgentPlugins(nextMachine).then(() => {
+        if (!form.isConnected || !form.worker_kind) return;
+        const curKind = form.worker_kind.value;
+        form.worker_kind.innerHTML = settingsWorkerKindOptsHTML(curKind, nextMachine);
+        if (![...form.worker_kind.options].some((o) => o.value === curKind)) form.worker_kind.value = "claude";
+        syncPick(form.worker_kind);
+      }).catch(() => {});
       fillModels(form, "worker");
       dirCtrl?.refresh();
       saver.flush();
     });
 
-    // Selects and checkboxes save immediately on change.
-    for (const name of ["rotate_pct", "dream_at", "weekly_review_day", "notify_level", "bypass", "paused"]) {
+    // Selects and checkboxes save immediately on change. The official routine
+    // controls moved to Automation → Timers → Recommended and are bound by the
+    // delegated #auto-body change/focusout handlers + flushRecommendedRoutines.
+    for (const name of ["rotate_pct", "dream_at", "notify_level", "bypass", "paused"]) {
       form[name]?.addEventListener("change", () => saver.flush());
-    }
-    const nativeSwitch = typeof HTMLInputElement !== "undefined" && "switch" in HTMLInputElement.prototype;
-    for (const name of ["morning_brief_enabled", "weekly_review_enabled", "stale_follow_enabled"]) {
-      const sw = form[name];
-      if (!sw) continue;
-      if (!nativeSwitch) sw.setAttribute("role", "switch");
-      sw.addEventListener("change", () => {
-        sw.closest(".set-routine-row")?.classList.toggle("is-on", sw.checked);
-        saver.flush();
-      });
-    }
-    for (const [name, fallback] of [["morning_brief_at", "09:00"], ["weekly_review_at", "09:00"], ["stale_follow_at", "17:30"]]) {
-      const el = form[name];
-      if (!el) continue;
-      const saveClock = () => {
-        if (!el.value) el.value = fallback;
-        saver.flush();
-      };
-      el.addEventListener("change", saveClock);
-      el.addEventListener("blur", saveClock);
     }
     // Text & number inputs auto-save after 500ms debounce or immediately on blur / IME-safe Enter.
     for (const name of ["router_args", "worker_cwd", "reply_chars", "stall_minutes"]) {
@@ -18894,64 +20167,171 @@
       });
     }
     form.worker_cwd.addEventListener("change", () => saver.flush());
+
+    // Built-in engine command overrides: validate on blur, clear errors on input, auto-save when valid.
+    for (const [k] of ENGINE_OVERRIDE_ROWS) {
+      const cmdEl = form["engine_override_cmd_" + k];
+      const argsEl = form["engine_override_args_" + k];
+      const envEl = form["engine_override_env_" + k];
+      const detEl = form["engine_override_detect_" + k];
+      const validateRow = (announce) => {
+        const cmdVal = String(cmdEl?.value || "").trim();
+        const hasExtra = !!(String(argsEl?.value || "").trim() || String(envEl?.value || "").trim());
+        let cmdErr = validateOverrideCommandInput(cmdVal);
+        if (!cmdErr && !cmdVal && hasExtra) {
+          cmdErr = tx("set.engineOverrideCmdRequired", "配置参数或环境变量时请先填写启动命令");
+        }
+        const envErr = parseOverrideEnvLines(envEl?.value || "").error;
+        if (announce || !cmdErr) syncOverrideFieldError(cmdEl, cmdErr);
+        if (announce || !envErr) syncOverrideFieldError(envEl, envErr);
+        return !cmdErr && !envErr;
+      };
+      for (const el of [cmdEl, argsEl, envEl, detEl]) {
+        if (!el) continue;
+        el.addEventListener("input", () => {
+          if (validateRow(false)) saver.schedule(600);
+        });
+        el.addEventListener("blur", () => {
+          if (validateRow(true)) saver.flush();
+        });
+        if (el.tagName === "INPUT") {
+          const elIme = trackIME(el);
+          el.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              if (isIMEComposing(e, elIme)) return;
+              if (isPostCompositionSafariEnter(e, elIme)) { e.preventDefault(); return; }
+              e.preventDefault();
+              if (validateRow(true)) saver.flush();
+            }
+          });
+        }
+      }
+    }
+    form.querySelector('[data-act="plugins-reload"]')?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        await loadAgentPlugins("", true);
+        chpEnginesLoaded = false;
+        const box = form.querySelector("#eng-plugins-box");
+        if (box) box.innerHTML = localPluginsListHTML();
+        if (form.router_kind) {
+          const cur = form.router_kind.value;
+          form.router_kind.innerHTML = settingsRouterKindOptsHTML(cur);
+          syncPick(form.router_kind);
+        }
+        if (form.worker_kind) {
+          const cur = form.worker_kind.value;
+          const wm = form.worker_machine?.value || "";
+          if (wm) await loadAgentPlugins(wm, true);
+          form.worker_kind.innerHTML = settingsWorkerKindOptsHTML(cur, wm);
+          syncPick(form.worker_kind);
+        }
+        renderTarget(true);
+        toast(tx("set.enginePluginReloaded", "已刷新本地引擎列表"));
+      } finally {
+        btn.disabled = false;
+      }
+    });
   }
 
   const ROUTINE_DAYS = [
     ["mon", "timer.weekdayMon", "周一"], ["tue", "timer.weekdayTue", "周二"], ["wed", "timer.weekdayWed", "周三"],
     ["thu", "timer.weekdayThu", "周四"], ["fri", "timer.weekdayFri", "周五"], ["sat", "timer.weekdaySat", "周六"], ["sun", "timer.weekdaySun", "周日"],
   ];
-  function routinesSettingsHTML(s) {
-    const mb = s.morning_brief || {};
-    const wr = s.weekly_review || {};
-    const sf = s.stale_follow || {};
-    const mbOn = !!mb.enabled, mbAt = mb.at || "09:00";
-    const wrOn = !!wr.enabled, wrDay = wr.day || "mon", wrAt = wr.at || "09:00";
-    const sfOn = !!sf.enabled, sfAt = sf.at || "17:30";
-    const dayOpts = ROUTINE_DAYS.map(([k, dk, l]) => `<option value="${k}"${wrDay === k ? " selected" : ""}>${esc(tx(dk, l))}</option>`).join("");
-    return `<div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
-          <div class="set-routine-row${mbOn ? " is-on" : ""}">
-            <div class="set-routine-copy">
-              <label class="set-routine-title" for="routine-morning-enabled">${esc(tx("set.morningTitle", "每日晨报"))}</label>
-              <small id="routine-morning-desc">${esc(tx("set.morningDesc", "仅在近 24h 有任务、待办或环境异常时推送，无事零打扰"))}</small>
-            </div>
-            <div class="set-routine-ctls">
-              <input type="time" class="set-routine-time" name="morning_brief_at" value="${esc(mbAt)}" aria-label="${esc(tx("set.morningTimeAria", "每日晨报时间"))}" aria-describedby="routine-morning-desc">
-              <input type="checkbox" switch class="set-switch" id="routine-morning-enabled" name="morning_brief_enabled" aria-describedby="routine-morning-desc"${mbOn ? " checked" : ""}>
-            </div>
+
+  function settingsRouterKindOptsHTML(v) {
+    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"]];
+    const plugins = standalonePluginsFor("").filter((p) => p.installed || p.id === v);
+    const out = builtins.map(([k, l, g]) => `<option value="${k}" data-glyph="${g}" ${v === k ? "selected" : ""}>${l}</option>`);
+    for (const p of plugins) {
+      out.push(`<option value="${esc(p.id)}" data-glyph="${esc(pluginGlyphKey(p))}" ${v === p.id ? "selected" : ""}>${esc(p.label || p.id)}</option>`);
+    }
+    return out.join("");
+  }
+  function settingsWorkerKindOptsHTML(v, machine = "") {
+    const cur = v === "oh-my-pi" ? "omp" : v;
+    const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["doubao", "Doubao", "doubao"], ["cursor", "Cursor", "cursor"], ["pi", "Pi", "pi"], ["omp", "Oh My Pi", "omp"]];
+    const plugins = standalonePluginsFor(machine || "");
+    const out = builtins.map(([k, l, g]) => `<option value="${k}" data-glyph="${g}" ${cur === k ? "selected" : ""}>${l}</option>`);
+    for (const p of plugins) {
+      out.push(`<option value="${esc(p.id)}" data-glyph="${esc(pluginGlyphKey(p))}" ${cur === p.id ? "selected" : ""}>${esc(p.label || p.id)}</option>`);
+    }
+    if (cur && !builtins.some(([k]) => k === cur) && !plugins.some((p) => p.id === cur)) {
+      out.push(`<option value="${esc(cur)}" data-glyph="plugin" selected>${esc(pluginLabelOf(cur))}</option>`);
+    }
+    return out.join("");
+  }
+  function engineOverridesSectionHTML(s) {
+    const ovMap = (s && s.engine_overrides && typeof s.engine_overrides === "object") ? s.engine_overrides : {};
+    const rows = ENGINE_OVERRIDE_ROWS.map(([k, label, defaultCmd]) => {
+      const ov = ovMap[k] || {};
+      const fileOv = builtinFileOverrideFor(k, "");
+      const cmdVal = ov.command || "";
+      const argsVal = Array.isArray(ov.args) ? ov.args.join(" ") : "";
+      const envVal = formatOverrideEnvLines(ov.env);
+      const detVal = ov.detect_as || "";
+      const hasAdv = !!(argsVal || envVal || detVal);
+      const badge = cmdVal
+        ? `<span class="eng-ov-badge is-custom">${esc(tx("set.engineOverrideCustomTag", "已覆盖"))}</span>`
+        : (fileOv ? `<span class="eng-ov-badge">${esc(tx("set.engineOverrideFileTag", "文件：{file}", { file: fileOv.source_file || (k + ".json") }))}</span>` : "");
+      const ph = fileOv
+        ? tx("set.engineOverrideFilePh", "当前由文件覆盖：{cmd}（输入可在此接管）", { cmd: fileOv.command })
+        : tx("set.engineOverrideCmdPh", "留空使用默认命令 {cmd}，如 my-{cmd}-launcher", { cmd: defaultCmd });
+      return `<div class="eng-ov-row">
+        <div class="eng-ov-main">
+          <div class="eng-ov-label-row">
+            <label for="eng-ov-cmd-${k}">${esc(label)}</label>
+            ${badge}
           </div>
-          <div class="set-routine-row${wrOn ? " is-on" : ""}">
-            <div class="set-routine-copy">
-              <label class="set-routine-title" for="routine-weekly-enabled">${esc(tx("set.weeklyTitle", "每周复盘"))}</label>
-              <small id="routine-weekly-desc">${esc(tx("set.weeklyDesc", "仅在近 7 天有完工归档或任务挂起超 3 天时汇总"))}</small>
-            </div>
-            <div class="set-routine-ctls">
-              <select class="set-routine-day" name="weekly_review_day" data-pick="compact" data-title="${esc(tx("set.weeklyDayTitle", "每周复盘日期"))}" aria-label="${esc(tx("set.weeklyDayAria", "每周复盘星期"))}">${dayOpts}</select>
-              <input type="time" class="set-routine-time" name="weekly_review_at" value="${esc(wrAt)}" aria-label="${esc(tx("set.weeklyTimeAria", "每周复盘时间"))}" aria-describedby="routine-weekly-desc">
-              <input type="checkbox" switch class="set-switch" id="routine-weekly-enabled" name="weekly_review_enabled" aria-describedby="routine-weekly-desc"${wrOn ? " checked" : ""}>
-            </div>
+          <input id="eng-ov-cmd-${k}" name="engine_override_cmd_${k}" type="text" class="mono" value="${esc(cmdVal)}" placeholder="${esc(ph)}" aria-invalid="false" data-error="eng-ov-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          <small id="eng-ov-err-${k}" class="eng-ov-err" hidden></small>
+        </div>
+        <details class="set-adv eng-ov-adv"${hasAdv ? " open" : ""}>
+          <summary>${esc(tx("set.engineOverrideAdv", "参数与环境变量"))}</summary>
+          <div class="eng-ov-adv-grid">
+            <label for="eng-ov-args-${k}">${esc(tx("set.engineOverrideArgs", "固定参数"))}
+              <input id="eng-ov-args-${k}" name="engine_override_args_${k}" type="text" class="mono" value="${esc(argsVal)}" placeholder="${esc(tx("set.engineOverrideArgsPh", "例如 --profile team"))}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </label>
+            <label for="eng-ov-detect-${k}">${esc(tx("set.engineOverrideDetect", "识别提示 (HERDR_AGENT)"))}
+              <input id="eng-ov-detect-${k}" name="engine_override_detect_${k}" type="text" class="mono" value="${esc(detVal)}" placeholder="${esc(tx("set.engineOverrideDetectPh", "默认 {kind}，填 none 关闭", { kind: k }))}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </label>
+            <label class="eng-ov-env-field" for="eng-ov-env-${k}">${esc(tx("set.engineOverrideEnv", "环境变量（每行 KEY=VALUE）"))}
+              <textarea id="eng-ov-env-${k}" name="engine_override_env_${k}" rows="2" class="mono" placeholder="API_GATEWAY_URL=https://gateway.example.com" aria-invalid="false" data-error="eng-ov-env-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">${esc(envVal)}</textarea>
+              <small id="eng-ov-env-err-${k}" class="eng-ov-err" hidden></small>
+            </label>
           </div>
-          <div class="set-routine-row${sfOn ? " is-on" : ""}">
-            <div class="set-routine-copy">
-              <label class="set-routine-title" for="routine-stale-enabled">${esc(tx("set.staleTitle", "滞留事项轻提醒"))}</label>
-              <small id="routine-stale-desc">${esc(tx("set.staleDesc", "工作日检查超 24h 待拍板或超 48h 未推进任务，无滞留静默跳过"))}</small>
-            </div>
-            <div class="set-routine-ctls">
-              <span class="set-routine-cadence" aria-hidden="true">${esc(tx("timer.modeWeekdays", "工作日"))}</span>
-              <input type="time" class="set-routine-time" name="stale_follow_at" value="${esc(sfAt)}" aria-label="${esc(tx("set.staleTimeAria", "滞留事项轻提醒时间"))}" aria-describedby="routine-stale-desc">
-              <input type="checkbox" switch class="set-switch" id="routine-stale-enabled" name="stale_follow_enabled" aria-describedby="routine-stale-desc"${sfOn ? " checked" : ""}>
-            </div>
+        </details>
+      </div>`;
+    }).join("");
+    const rec = pluginCatalogByMachine.get("") || { dir: "~/.collie/agents" };
+    return `<section class="card set-sec" data-engine-plugins-sec>
+        <header>
+          <div class="set-head-row">
+            <h4>${esc(tx("set.enginesTitle", "本地引擎与命令覆盖"))}</h4>
+            <button type="button" class="btn small set-restart-btn" data-act="plugins-reload">${esc(tx("set.enginePluginReload", "刷新"))}</button>
           </div>
-        </div>`;
+          <p>${esc(tx("set.enginesDesc", "为内置引擎指定自定义启动命令或包装脚本，并查看本机已加载的外部插件引擎。"))}</p>
+        </header>
+        <div class="eng-subsec">
+          <div class="eng-subsec-title">${esc(tx("set.engineOverridesTitle", "内置引擎命令覆盖"))}</div>
+          <div class="eng-ov-list">${rows}</div>
+        </div>
+        <div class="eng-subsec eng-subsec-plugins">
+          <div class="eng-subsec-head">
+            <span class="eng-subsec-title">${esc(tx("set.enginePluginsTitle", "已加载的本地插件"))}</span>
+            <code class="eng-dir-pill">${esc(rec.dir || "~/.collie/agents")}</code>
+          </div>
+          <div id="eng-plugins-box">${localPluginsListHTML()}</div>
+        </div>
+      </section>`;
   }
 
   function settingsHTML(r) {
     const s = r.settings;
     latestSettingsBase = s;
-    const routerKindOpts = (v) => [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"]].map(([k, l, g]) => `<option value="${k}" data-glyph="${g}" ${v === k ? "selected" : ""}>${l}</option>`).join("");
-    const workerKindOpts = (v) => {
-      const cur = v === "oh-my-pi" ? "omp" : v;
-      return [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["doubao", "Doubao", "doubao"], ["cursor", "Cursor", "cursor"], ["pi", "Pi", "pi"], ["omp", "Oh My Pi", "omp"]].map(([k, l, g]) => `<option value="${k}" data-glyph="${g}" ${cur === k ? "selected" : ""}>${l}</option>`).join("");
-    };
+    const routerKindOpts = (v) => settingsRouterKindOptsHTML(v);
+    const workerKindOpts = (v) => settingsWorkerKindOptsHTML(v, s.worker_machine || "");
     const modelPick = (who, kind, model, effort) => {
       const hideEff = kind === "cursor" || ((kind === "antigravity" || kind === "agy") && agyRejectsEffort(model)) || ((kind === "pi" || kind === "omp" || kind === "oh-my-pi") && PI_THINKING_SUFFIX_RE.test((model || "").trim()));
       const eff = hideEff ? "" : (effort || "");
@@ -18991,18 +20371,20 @@
           ${modelPick("worker", s.worker_kind, s.worker_model, s.worker_effort)}
         </div>
         <div class="set-grid three">
-          ${many ? `<label>${esc(tx("set.machine", "电脑"))}<select name="worker_machine" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}" ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? esc(tx("common.hubSuffix", "（hub）")) : m.online ? "" : esc(tx("common.offlineSuffix", "（离线）"))}</option>`).join("")}</select></label>` : ""}
+          ${many ? `<label>${esc(tx("set.machine", "电脑"))}<select name="worker_machine" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => { const alias = String(m.alias || "").trim(); const raw = String(m.name || "").trim(); const sub = alias && raw && raw !== alias ? raw : ""; const suffix = m.local ? tx("common.hubSuffix", "（hub）") : m.online ? "" : tx("common.offlineSuffix", "（离线）"); return `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(machineDisplay(m))}${esc(suffix)}</option>`; }).join("")}</select></label>` : ""}
           <label class="${many ? "span2" : "span3"}">${esc(tx("set.cwd", "目录"))}<input name="worker_cwd" class="mono" value="${esc(cwdDisp)}" placeholder="${esc(tx("set.cwdPh", "~ 或输入任意目录路径"))}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></label>
         </div>
       </section>
 
+      ${engineOverridesSectionHTML(s)}
+
       <section class="card set-sec">
-        <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆，按需开启官方定时。"))}</p></header>
+        <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。"))}</p></header>
         <div class="set-grid">
           <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select><small>${esc(tx("set.rotateHelp", "窗口大小按 agent 自己的设置算"))}</small></label>
           <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small></label>
         </div>
-        ${routinesSettingsHTML(s)}
+        <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
         <div class="set-mem-io">
           <div class="set-mem-io-copy">
             <span class="set-mem-io-title">${esc(tx("set.memBackupTitle", "记忆备份与迁移"))}</span>
@@ -19076,6 +20458,15 @@
   });
 
   $("#auto-body").addEventListener("change", async (e) => {
+    const recRoot = e.target.closest?.("#tm-recommended");
+    if (recRoot && RECOMMENDED_ROUTINE_NAMES.has(e.target.name)) {
+      if (e.target.type === "checkbox" && e.target.classList.contains("set-switch")) {
+        e.target.closest(".set-routine-row")?.classList.toggle("is-on", e.target.checked);
+      }
+      recommendedDraft = recommendedReadDraft(recRoot);
+      scheduleRecommendedSave();
+      return;
+    }
     if (e.target.id === "inbox-thread-filter") {
       selectInboxThread(e.target.value);
       return;
@@ -19089,6 +20480,20 @@
         $("#auto-body")._inboxRendered = false;
         loadAuto();
       } catch (err) { toast(err.message, "attn"); }
+    }
+  });
+
+  // Empty time fields fall back to the routine's default clock and persist,
+  // mirroring the old Settings routine clock blur behavior.
+  $("#auto-body").addEventListener("focusout", (e) => {
+    const el = e.target;
+    if (!el || el.classList?.contains("set-routine-time") !== true) return;
+    const root = el.closest?.("#tm-recommended");
+    if (!root) return;
+    if (!el.value) {
+      el.value = RECOMMENDED_TIME_FALLBACK[el.name] || "09:00";
+      recommendedDraft = recommendedReadDraft(root);
+      scheduleRecommendedSave();
     }
   });
 
@@ -19150,9 +20555,14 @@
       const next = t.getAttribute("aria-checked") !== "true";
       t.disabled = true;
       try {
-        await api("/api/super/peers/settings", { body: { enabled: next } });
+        const resp = await api("/api/super/peers/settings", { body: { enabled: next } });
         toast(next ? tx("peer.globalEnabledToast", "已开启狗友收件箱") : tx("peer.globalPausedToast", "已暂停接收全部狗友来信"));
         await loadAuto();
+        // First enable with an unconfirmed auto seed: open the Collie card
+        // tab and focus the name editor (inline guidance, never blocking).
+        if (next && resp?.name_auto === true) {
+          openPeerModal("card", { focusName: true, refresh: true });
+        }
       } catch (err) { toast(err.message, "attn"); t.disabled = false; }
       return;
     }
@@ -19206,6 +20616,17 @@
         const cur = await api("/api/super/settings");
         await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_lark: next } } });
         toast(next ? tx("int.advLarkOn", "已开启本机 lark-cli 兜底提醒") : tx("int.advLarkOff", "已关闭本机 lark-cli 兜底提醒"));
+        await loadAuto();
+      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      return;
+    }
+    if (t.hasAttribute("data-int-adv-always")) {
+      const next = t.getAttribute("aria-checked") !== "true";
+      t.disabled = true;
+      try {
+        const cur = await api("/api/super/settings");
+        await api("/api/super/settings", { body: { settings: { ...cur.settings, always_notify: next } } });
+        toast(next ? tx("int.advAlwaysOn", "已开启始终推送") : tx("int.advAlwaysOff", "已关闭始终推送"));
         await loadAuto();
       } catch (err) { toast(err.message, "attn"); t.disabled = false; }
       return;
@@ -19766,14 +21187,15 @@
     }
   }
   const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], agy: (s) => ["--conversation", s], doubao: (s) => ["--resume", s], cursor: (s) => ["--resume", s], pi: (s) => ["--resume", s], omp: (s) => ["--resume", s] };
+  const resumeArgsFor = (kind, session) => (RESUME[kind] ? RESUME[kind](session) : ["--resume", session]);
   async function continueHist(hid) {
     const h = hist.find((x) => x.id === hid);
-    if (!h || !RESUME[h.kind]) return;
+    if (!h || !h.kind || !h.session) return;
     const b = $("#x-takeover");
     b.disabled = true; b.textContent = tx("ext.opening", "正在打开…");
     try {
       const r = await api("/api/agents", { body: {
-        kind: h.kind, cwd: h.cwd, machine: h.machine || "", name: "", label: histName(h).slice(0, 40), args: RESUME[h.kind](h.session),
+        kind: h.kind, cwd: h.cwd, machine: h.machine || "", name: "", label: histName(h).slice(0, 40), args: resumeArgsFor(h.kind, h.session),
       } });
       if (r.warning) toast(r.warning);
       await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
@@ -19800,7 +21222,8 @@
   // and Collie's, and other apps' running sessions), then what you did lately
   // (other apps' resting conversations and ended herdr sessions, merged).
   // Which computer something is on is a detail on its row.
-  const RECENT_N = 8;
+  // Plan A: Recent default page size is RECENT_PLAN_A_N (3, defined near the
+  // herd helpers); LIVE_N keeps the 8-row 工作中 paging contract.
   const LIVE_N = 8;
   let liveAll = store.get("liveAll", false), liveRevealTarget = null;
   const liveGroup = $("#live-group");
@@ -19809,7 +21232,7 @@
   let extAll = store.get("extAll", false);
   const EXT_STATE_ZH = { working: "在干活", waiting: "在等后台任务", idle: "开着，在等你", blocked: "等电脑那边确认" };
   const EXT_STATE = new Proxy(EXT_STATE_ZH, { get(t, p) { return typeof p === "string" && Object.prototype.hasOwnProperty.call(t, p) ? tx("ext.st." + p, t[p]) : t[p]; } });
-  const LIVE_BUSY_STATUS = new Set(["working", "waiting", "starting"]);
+  const LIVE_BUSY_STATUS = new Set(["working", "waiting", "starting", "retrying"]);
   const LIVE_KEY_COLLATOR = typeof Intl !== "undefined" && Intl.Collator
     ? new Intl.Collator("en", { numeric: true })
     : null;
@@ -19871,19 +21294,26 @@
     // background, nothing running) is listed under 最近 by its time, its dot
     // saying it is still open.
     const going = (e) => e.live && e.status !== "idle" && e.status !== "unknown";
-    const panes = state.agents.filter((a) => a.name !== ROUTER && a.status !== "blocked");
+    // Plan A: blocked / needs-confirmation panes are pinned to the very top of
+    // 工作中 (among themselves they keep compareLiveSession creation order);
+    // every other row keeps the hard-won stable slot order below.
+    const blockedPanes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
+    const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked");
     const live = [...panes, ...ext.filter(going)].sort(compareLiveSession);
-    const busy = live.filter((s) => LIVE_BUSY_STATUS.has(s.status)).length;
-    setText(
-      $("#live-count"),
-      !live.length
-        ? ""
-        : busy === live.length
-          ? tx("side.liveAllRunning", "{n} 个在跑", { n: live.length })
-        : busy > 0
-          ? tx("side.liveBusyRatio", "{busy}/{total} 在跑", { busy, total: live.length })
-            : `${live.length}`,
-    );
+    const blockedCount = blockedPanes.length;
+    const busy = live.filter((s) => LIVE_BUSY_STATUS.has(s.pane_id ? effectiveAgentStatus(s) : s.status)).length;
+    let liveCountText = !live.length
+      ? ""
+      : busy === live.length
+        ? tx("side.liveAllRunning", "{n} 个在跑", { n: live.length })
+      : busy > 0
+        ? tx("side.liveBusyRatio", "{busy}/{total} 在跑", { busy, total: live.length })
+          : `${live.length}`;
+    if (blockedCount > 0) {
+      const blockedTxt = tx("side.liveBlockedCount", "{n} 等你", { n: blockedCount });
+      liveCountText = liveCountText ? `${liveCountText} · ${blockedTxt}` : blockedTxt;
+    }
+    setText($("#live-count"), liveCountText);
 
     // A deep link may resolve after the first poll: if the target session sits
     // past the initial 8 items (or the section was collapsed), expand once so
@@ -19909,9 +21339,13 @@
       const activeItem = live.find((s) => liveId(s) === activeLiveID);
       if (activeItem) liveShown = [...liveShown, activeItem];
     }
-    const liveItems = liveShown.map((s) => s.pane_id
+    const streamItems = liveShown.map((s) => s.pane_id
       ? itemSpec(s, wtMap, entries)
       : (() => { const h = extRow(s); return { key: "x:" + s.id, sig: h, html: h }; })());
+    // Blocked rows always render in full at the pinned top (they are never part
+    // of the 8-row stream paging), each carrying its Plan A amber cue.
+    const blockedItems = blockedPanes.map((a) => itemSpec(a, wtMap, entries));
+    const liveItems = [...blockedItems, ...streamItems];
     const liveRest = Math.max(0, live.length - liveShown.length);
     if (live.length > LIVE_N) {
       const moreHtml = `<li><button type="button" class="more-row" data-act="live-more" aria-expanded="${liveAll}">${esc(liveAll ? tx("common.collapse", "收起") : tx("side.liveMore", "展开其余 {n} 个", { n: liveRest }))}</button></li>`;
@@ -19922,12 +21356,15 @@
       liveItems.push({ key: "__live_empty__", sig: emptyHtml, html: emptyHtml });
     }
     patchKeyedList($("#live-list"), liveItems);
+    // While the user is parked on a pane, its completion signature is viewed:
+    // a task that finishes in front of them settles straight into 已读完工.
+    markActiveHerdSeen();
 
     // Collapsed 54px Icon Rail: restrained vertical monogram + status dot strip for active agents (#t12760)
     const railLiveEl = $("#rail-live");
     const railSepEl = $("#rail-live-sep");
     if (railLiveEl) {
-      const blockedAgents = state.agents.filter((a) => a.name !== ROUTER && a.status === "blocked");
+      const blockedAgents = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked");
       const railItems = [...blockedAgents, ...live].sort(compareLiveSession).slice(0, 10);
       if (railSepEl) railSepEl.hidden = railItems.length === 0;
       const monoOf = (str) => {
@@ -19939,10 +21376,11 @@
         if (s.pane_id) {
           const lbl = title(s);
           const isW = isCollieOwned(s) && s.name !== ROUTER;
-          const st = s.status || "idle";
+          const st = effectiveAgentStatus(s) || "idle";
           const stTxt = STATUS_LABEL[st] || st;
-          const tip = `${lbl}${s.name && lbl !== s.name ? ` (${s.name})` : ""} · ${stTxt}`;
-          const cls = `sr-agent${st === "blocked" ? " is-blocked" : ""}`;
+          const lastErr = (st === "error" || st === "retrying") ? effectiveAgentLastError(s) : "";
+          const tip = `${lbl}${s.name && lbl !== s.name ? ` (${s.name})` : ""} · ${stTxt}${lastErr ? `：${lastErr}` : ""}`;
+          const cls = `sr-agent${st === "blocked" ? " is-blocked" : st === "error" ? " is-error" : st === "retrying" ? " is-retrying" : ""}`;
           const html = `<a class="${cls}" role="listitem" href="#/p/${encodeURIComponent(s.pane_id)}" data-rail-pane="${esc(s.pane_id)}"${isW ? ` data-rail-worker="${esc(s.name)}"` : ""} title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(st)}" aria-hidden="true"></span></a>`;
           return { key: "rp:" + s.pane_id, sig: html, html };
         }
@@ -19964,13 +21402,21 @@
       ...ext.filter((e) => !going(e)).map((e) => ({ id: e.id, t: +new Date(e.updated || e.started) || 0, html: extRow(e) })),
       ...hist.filter((h) => !collieRan(h.name) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ id: "h:" + h.id, t: +new Date(h.ended) || 0, html: histRow(h) })),
     ].sort((x, y) => y.t - x.t);
-    let shown = extAll ? recent : recent.slice(0, RECENT_N);
+    // Plan A: Recent defaults to 3 rows; the light 「展开更多（N）」 button
+    // expands to the full list and the choice persists via the extAll store
+    // key. Keyed in-place patching keeps .side-scroll untouched — no scroll
+    // jump or forced reflow.
+    let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
     const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
     if (cur) shown = [...shown, cur];
     $("#recent-group").hidden = !recent.length;
     const recentSpecs = shown.map((x) => ({ key: "rc:" + x.id, sig: x.html, html: x.html }));
-    if (recent.length > RECENT_N) {
-      const moreHtml = `<li><button type="button" class="more-row" data-act="ext-more">${esc(extAll ? tx("common.collapse", "收起") : tx("side.recentMore", "还有 {n} 个", { n: recent.length - RECENT_N }))}</button></li>`;
+    const recentRest = Math.max(0, recent.length - RECENT_PLAN_A_N);
+    if (recent.length > RECENT_PLAN_A_N) {
+      const moreLabel = extAll
+        ? tx("side.recentCollapseExtra", "收起多余历史")
+        : tx("side.recentExpandMore", "展开更多（{n}）", { n: recentRest });
+      const moreHtml = `<li><button type="button" class="more-row" data-act="recent-expand" aria-expanded="${extAll}" title="${esc(moreLabel)}">${esc(moreLabel)}</button></li>`;
       recentSpecs.push({ key: "__recent_more__", sig: moreHtml, html: moreHtml });
     }
     patchKeyedList($("#recent-list"), recentSpecs);
@@ -20075,6 +21521,13 @@
     const item = ev.target.closest("a.item[data-side-worker]");
     if (!item) return;
     ev.preventDefault();
+    // Opening the worker drawer counts as viewing the pane: settle its herd cue.
+    if (item.dataset.paneId) {
+      markHerdSeenForPane(item.dataset.paneId);
+      // Re-render immediately so 刚完工未读 → 已读完工 settles on click instead
+      // of waiting for the next state/SSE render (#t16992 Plan A three-state).
+      renderSessions();
+    }
     openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "" });
   };
   $("#live-list").addEventListener("click", (ev) => {
@@ -20088,7 +21541,6 @@
     }
     handleSideWorkerClick(ev);
   });
-  $("#attention")?.addEventListener("click", handleSideWorkerClick);
   $("#rail-live")?.addEventListener("click", (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
     const a = ev.target.closest("a.sr-agent[data-rail-pane]");
@@ -20097,13 +21549,16 @@
     const paneId = a.dataset.railPane || "";
     if (!worker && !paneId) return;
     ev.preventDefault();
+    // Opening from the collapsed rail also counts as viewing the pane, so the
+    // full-sidebar herd cue is settled in the persisted seen map (#t16992).
+    if (paneId) markHerdSeenForPane(paneId);
     openWorkerFromAnywhere({ worker, paneId });
   });
   $("#rail-new-btn")?.addEventListener("click", () => openLauncher());
   $("#rail-peers")?.addEventListener("click", () => openPeerModal("auto"));
   $("#nav-peers")?.addEventListener("click", () => openPeerModal("auto"));
   $("#recent-list").addEventListener("click", (ev) => {
-    if (!ev.target.closest("[data-act=ext-more]")) return;
+    if (!ev.target.closest("[data-act=recent-expand]")) return;
     ev.preventDefault();
     extAll = !extAll; store.set("extAll", extAll);
     renderExt();
@@ -20295,6 +21750,7 @@
     const sig = [
       curLang(), langPref, prefs.theme(), prefs.accent(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
+      `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
     ].join("|");
     if (body._prefsSig === sig && body._prefsRendered) {
       if (restore) restoreSimpleScroll(body, restore);
@@ -20317,7 +21773,36 @@
     const notifyCtl = env.active
       ? `<div class="pref-ctls"><button type="button" class="btn small ghost pref-test-btn" data-act="test-notify">${esc(tx("prefs.testBtn", "测试"))}</button>${sw("notify", true)}</div>`
       : sw("notify", false, !env.supported);
+    // #t17083 restrained personalization card: nickname + cropped avatar.
+    const idName = identityProfile.assistant_name || "";
+    const idMax = identityProfile.max_name_runes || 32;
+    const identityCardHtml = `<div class="card" id="prefs-identity-card">
+      <div class="card-h">${esc(tx("prefs.identity", "个性化"))}</div>
+      <p class="id-card-sub">${esc(tx("identity.cardSub", "昵称与头像会出现在主聊天、思考状态和好狗友名片里；留空即使用默认边牧"))}</p>
+      <div class="id-card">
+        <div class="id-avatar-col">
+          <div class="id-av-preview" id="id-av-preview">${identityPreviewImgHTML()}</div>
+          <input type="file" id="id-avatar-file" accept="image/png,image/jpeg,image/webp" hidden>
+          <button type="button" class="btn small" id="id-upload-btn" data-identity-act="upload">${esc(tx("identity.upload", "上传头像"))}</button>
+          <button type="button" class="btn small ghost" data-identity-act="restore">${esc(tx("identity.restoreDefault", "恢复默认边牧"))}</button>
+          <div class="id-field-err" id="id-avatar-err" role="alert"></div>
+        </div>
+        <div class="id-name-col">
+          <label class="id-name-label" for="id-name-input">${esc(tx("identity.nameLabel", "昵称"))}</label>
+          <div class="id-name-row">
+            <input type="text" id="id-name-input" class="id-name-input" maxlength="64" autocomplete="off"
+              placeholder="${esc(tx("identity.namePlaceholder", "Collie"))}" value="${esc(idName)}">
+            <span class="id-char-cnt" id="id-name-cnt">${runeCount(idName)}/${idMax}</span>
+          </div>
+          <small class="id-name-hint">${esc(tx("identity.nameHint", "留空使用默认名 Collie，最多 {max} 个字符", { max: idMax }))}</small>
+          <div class="id-field-err" id="id-name-err" role="alert"></div>
+          <button type="button" class="btn small primary" data-identity-act="save-name">${esc(tx("identity.saveName", "保存昵称"))}</button>
+          <small class="id-avatar-hint">${esc(tx("identity.avatarHint", "选择图片后自动居中裁剪为 128×128；仅接受 PNG / JPEG / WebP，服务端解码后不超过 64KB"))}</small>
+        </div>
+      </div>
+    </div>`;
     body.innerHTML = `<div class="prefs">
+      ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
         ${row(esc(tx("prefs.lang", "语言")), esc(tx("prefs.langSub", "自动时跟随系统语言，切换后立即生效")), langSeg(langPref))}
         ${row(esc(tx("prefs.theme", "主题")), esc(tx("prefs.themeSub", "跟随系统时，设备切到深色模式这里也跟着变")), seg("theme", prefs.theme(), [["system", `<span class="theme-swatch system"></span>${esc(tx("prefs.themeSystem", "跟随系统"))}`], ["light", `<span class="theme-swatch light"></span>${esc(tx("prefs.themeLight", "浅色"))}`], ["dark", `<span class="theme-swatch dark"></span>${esc(tx("prefs.themeDark", "深色"))}`]]))}
@@ -20385,6 +21870,92 @@
     }
     renderPrefs();
   });
+
+  // ── #t17083 identity card: nickname save / avatar crop-upload / reset ──
+  $("#prefs-body").addEventListener("click", async (e) => {
+    const actEl = e.target.closest?.("[data-identity-act]");
+    if (!actEl || !$("#prefs-identity-card")) return;
+    const act = actEl.dataset.identityAct;
+    const nameErr = $("#id-name-err");
+    const avErr = $("#id-avatar-err");
+    if (nameErr) nameErr.textContent = "";
+    if (avErr) avErr.textContent = "";
+    if (act === "upload") {
+      $("#id-avatar-file")?.click();
+      return;
+    }
+    if (act === "restore") {
+      actEl.disabled = true;
+      try {
+        await saveIdentityPatch({ reset: true });
+        toast(tx("identity.resetToast", "已恢复默认昵称与头像"));
+      } catch (err) {
+        if (avErr) avErr.textContent = identityErrorText(err);
+      } finally {
+        actEl.disabled = false;
+      }
+      return;
+    }
+    if (act === "save-name") {
+      const input = $("#id-name-input");
+      const name = (input?.value || "").trim();
+      const max = identityProfile.max_name_runes || 32;
+      if (runeCount(name) > max) {
+        if (nameErr) nameErr.textContent = tx("identity.errNameTooLong", "昵称最多 {max} 个字符", { max });
+        return;
+      }
+      actEl.disabled = true;
+      try {
+        await saveIdentityPatch({ assistant_name: name });
+        toast(tx("identity.nameSavedToast", "昵称已保存"));
+      } catch (err) {
+        if (nameErr) nameErr.textContent = identityErrorText(err);
+      } finally {
+        actEl.disabled = false;
+      }
+    }
+  });
+  $("#prefs-body").addEventListener("change", async (e) => {
+    const fi = e.target;
+    if (!fi || fi.id !== "id-avatar-file") return;
+    const file = fi.files && fi.files[0];
+    fi.value = ""; // allow re-selecting the same file
+    if (!file) return;
+    const avErr = $("#id-avatar-err");
+    if (avErr) avErr.textContent = "";
+    const btn = $("#id-upload-btn");
+    if (btn) { btn.disabled = true; btn.textContent = tx("identity.uploading", "处理中…"); }
+    try {
+      const dataUrl = await processAvatarFile(file);
+      const prev = $("#id-av-preview");
+      if (prev) {
+        prev.innerHTML = `<img src="${esc(dataUrl)}" alt="${esc(tx("identity.avatarPreviewAlt", "当前 Collie 头像预览"))}" class="av-bitmap">`;
+      }
+      await saveIdentityPatch({ assistant_avatar: dataUrl });
+      toast(tx("identity.avatarSavedToast", "头像已保存"));
+    } catch (err) {
+      if (avErr) avErr.textContent = identityErrorText(err);
+      const prev = $("#id-av-preview");
+      if (prev) prev.innerHTML = identityPreviewImgHTML();
+    } finally {
+      const b = $("#id-upload-btn");
+      if (b) { b.disabled = false; b.textContent = tx("identity.upload", "上传头像"); }
+    }
+  });
+  $("#prefs-body").addEventListener("input", (e) => {
+    const input = e.target;
+    if (!input || input.id !== "id-name-input") return;
+    const cnt = $("#id-name-cnt");
+    const n = runeCount(input.value);
+    const max = identityProfile.max_name_runes || 32;
+    if (cnt) {
+      cnt.textContent = `${n}/${max}`;
+      cnt.classList.toggle("is-over", n > max);
+    }
+    const nameErr = $("#id-name-err");
+    if (nameErr && n <= max) nameErr.textContent = "";
+  });
+
   $("#prefs-body").addEventListener("keydown", (e) => {
     const group = e.target.closest('.accent-pick[role="radiogroup"], .seg[data-pref="lang"][role="radiogroup"]');
     if (!group) return;
@@ -20417,6 +21988,143 @@
   let devTimer;
   let devAddr = store.get("pairAddr", "");
   let pairing = { browser: null, machine: null }; // {code, expires}
+  let devPayload = null; // last /api/devices payload, for rename cell defaults
+
+  // Inline rename state for the Devices page: exactly one editor at a time.
+  // key = "<kind>:<id>" with kind "hub" (this hub's own computer, id ""),
+  // "machine" (a paired collie node) or "device" (browser/phone).
+  const devRename = { key: "", draft: "", busy: false, timer: 0 };
+  const DEV_RENAME_PENCIL_SVG = `<svg class="dev-rename-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+  const devRenameKey = (kind, id) => kind + ":" + (id || "");
+  function devRenameParseKey(key) {
+    const i = String(key).indexOf(":");
+    return { kind: key.slice(0, i), id: key.slice(i + 1) };
+  }
+  // Current {name (raw default), alias} for a rename row from the last payload.
+  function devRowInfo(kind, id) {
+    const r = devPayload;
+    if (!r) return { name: "", alias: "" };
+    if (kind === "hub") return { name: r.hub?.name || "", alias: r.hub?.alias || "" };
+    const d = (r.devices || []).find((x) => x.id === id);
+    return d ? { name: d.name || "", alias: d.alias || "" } : { name: "", alias: "" };
+  }
+  function devRowDisplay(kind, id) {
+    const info = devRowInfo(kind, id);
+    return String(info.alias || "").trim() || info.name || "";
+  }
+  // Name cell for a computer / browser row: the name itself is a quiet
+  // inline-rename trigger (pencil appears on hover / focus / coarse pointers),
+  // swapping to a borderless input while editing. Empty input clears the alias.
+  function devNameCellHTML(kind, id, name, alias) {
+    const key = devRenameKey(kind, id);
+    const raw = String(name || "");
+    const al = String(alias || "").trim();
+    const display = al || raw;
+    if (devRename.key === key) {
+      const draft = devRename.draft != null ? devRename.draft : display;
+      return `<form class="dev-rename-form" data-dev-rename-form="${esc(key)}">
+        <input type="text" class="dev-rename-input" data-dev-rename-input="${esc(key)}" maxlength="40" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+          aria-label="${esc(tx("dev.renameInputAria", "自定义显示名，留空恢复默认名"))}"
+          placeholder="${esc(tx("dev.renamePlaceholder", "留空使用默认名：{name}", { name: raw }))}"
+          value="${esc(draft)}">
+      </form>`;
+    }
+    const title = al
+      ? tx("dev.renameRawTitle", "自定义名 · 原始名称：{name}（点击修改）", { name: raw })
+      : tx("dev.renameNameTitle", "点击修改显示名");
+    return `<button type="button" class="dev-name${al ? " is-aliased" : ""}" data-dev-rename="${esc(key)}"
+      title="${esc(title)}" aria-label="${esc(tx("dev.renameAria", "修改显示名：{name}", { name: display }))}">
+      <span class="dev-name-text">${esc(display)}</span>${DEV_RENAME_PENCIL_SVG}
+    </button>`;
+  }
+  function devFocusRenameInput() {
+    const inp = $("#devices-body")?.querySelector?.(".dev-rename-input");
+    if (inp) { inp.focus?.(); if (typeof inp.select === "function") inp.select(); }
+    return inp;
+  }
+  function devFocusRenameTrigger(key) {
+    const btn = $("#devices-body")?.querySelector?.(`[data-dev-rename="${key}"]`);
+    btn?.focus?.();
+  }
+  // Open the inline editor for key, flushing an editor open on another row
+  // first so its 80ms blur commit cannot race the new editor's render.
+  async function startDevRename(key) {
+    clearTimeout(devRename.timer);
+    devRename.timer = 0;
+    if (devRename.key && devRename.key !== key) {
+      await commitDevRename(devRename.key, true);
+      if (devRename.key) return; // previous save failed and kept its editor
+    }
+    const { kind, id } = devRenameParseKey(key);
+    devRename.key = key;
+    devRename.draft = devRowDisplay(kind, id);
+    devRename.busy = false;
+    await loadDevices();
+    if (devRename.key === key) devFocusRenameInput();
+  }
+  function cancelDevRename(key) {
+    if (devRename.key !== key) return;
+    clearTimeout(devRename.timer);
+    devRename.timer = 0;
+    devRename.key = "";
+    devRename.draft = "";
+    devRename.busy = false;
+    loadDevices().then(() => devFocusRenameTrigger(key));
+  }
+  async function commitDevRename(key, save) {
+    if (!devRename.key || devRename.key !== key || devRename.busy) return;
+    clearTimeout(devRename.timer);
+    devRename.timer = 0;
+    const body = $("#devices-body");
+    const inp = body?.querySelector?.(".dev-rename-input");
+    if (inp && inp.dataset.devRenameInput !== key) return;
+    const { kind, id } = devRenameParseKey(key);
+    const info = devRowInfo(kind, id);
+    const hadAlias = !!String(info.alias || "").trim();
+    const next = String(inp?.value != null ? inp.value : (devRename.draft || "")).trim();
+
+    // Esc / explicit cancel: revert without a request.
+    if (!save) { cancelDevRename(key); return; }
+    // Empty input with no existing alias, or unchanged display: just close.
+    if (next === "" && !hadAlias) { cancelDevRename(key); return; }
+    if (next && next === (hadAlias ? String(info.alias).trim() : info.name)) {
+      cancelDevRename(key);
+      return;
+    }
+
+    devRename.busy = true;
+    devRename.draft = next;
+    if (inp) inp.disabled = true;
+    const url = kind === "device"
+      ? `/api/devices/${encodeURIComponent(id)}/rename`
+      : "/api/machine/rename";
+    const payload = kind === "device" ? { alias: next } : { id, alias: next };
+    try {
+      await api(url, { body: payload });
+      devRename.key = "";
+      devRename.draft = "";
+      devRename.busy = false;
+      toast(next === "" ? tx("dev.renameClearedToast", "已恢复默认名称") : tx("dev.renamedToast", "显示名已更新"));
+      // Push the new alias into the shared machine state so the new-task
+      // picker and sidebar labels sync without a full page reload.
+      try { setLocalState(await api("/api/state")); renderSide(); } catch {}
+      await loadDevices();
+    } catch (err) {
+      devRename.busy = false;
+      devRename.draft = next; // remember the attempted value for a later repaint
+      // The editor is still mounted (polls cache-hit while the key is open):
+      // re-enable it in place and keep the typed value for retry / Esc.
+      if (inp && inp.isConnected) {
+        inp.disabled = false;
+        inp.focus?.();
+        if (typeof inp.select === "function") inp.select();
+      } else {
+        await loadDevices();
+        if (devRename.key === key) devFocusRenameInput();
+      }
+      toast(err.message || tx("dev.renameFailed", "改名失败，请重试"), "attn");
+    }
+  }
 
   let devOpenRAF = 0;
   function openDevices(restore = null) {
@@ -20442,6 +22150,62 @@
     const r = await api("/api/pair/new", { body: { kind } });
     pairing[kind] = { code: r.code, expires: new Date(r.expires).getTime() };
     return r;
+  }
+
+  // Pair codes are one-time server state. The code shown on this page can be
+  // consumed while the tab sits open — by the `collie node --pair-only` step
+  // of the install command, or by a second browser pasting the link. Without a
+  // status check the stale code stays on screen (command, link, QR, copy)
+  // until the 10-minute client expiry, and the next person pastes a dead code
+  // into the login gate. Reconcile every poll and rotate automatically.
+  const pairFlash = { browser: "", machine: "" }; // transient inline status line
+  const pairFlashTimer = { browser: 0, machine: 0 };
+  const pairRecon = { browser: null, machine: null }; // in-flight dedupe
+
+  function pairFlashSet(kind, msg) {
+    pairFlash[kind] = msg || "";
+    if (pairFlashTimer[kind]) { clearTimeout(pairFlashTimer[kind]); pairFlashTimer[kind] = 0; }
+    if (msg) {
+      pairFlashTimer[kind] = setTimeout(() => {
+        pairFlash[kind] = "";
+        const el = document.querySelector(`[data-pair-status="${kind}"]`);
+        if (el) el.textContent = "";
+      }, 9000);
+    }
+  }
+
+  // Ask the server for the current lifecycle of the code we hold for `kind`.
+  // Used/expired/unknown → mint a fresh code and surface a flash line. Network
+  // or old-hub failures keep the current code (the existing expiry path still
+  // rotates it). Returns the pairing entry to render.
+  async function reconcilePairKind(kind) {
+    const cur = pairing[kind];
+    if (!cur || !cur.code) return cur;
+    if (pairRecon[kind]) return pairRecon[kind];
+    pairRecon[kind] = (async () => {
+      try {
+        const st = await api(`/api/pair/status?code=${encodeURIComponent(cur.code)}`);
+        if (pairing[kind]?.code !== cur.code) return pairing[kind]; // a manual rotate won the race
+        if (st.state === "active") return cur;
+        const reason = st.state === "expired"
+          ? tx("dev.pairAutoExpired", "配对码已过期，已自动生成新码")
+          : tx("dev.pairAutoUsed", "上一个配对码已被使用，已自动生成新码");
+        await newCode(kind);
+        pairFlashSet(kind, reason);
+        return pairing[kind];
+      } catch {
+        return cur;
+      } finally {
+        pairRecon[kind] = null;
+      }
+    })();
+    return pairRecon[kind];
+  }
+
+  // Manual 「换一个」: always mint a fresh code and tell the user inline.
+  async function rotatePairKind(kind) {
+    await newCode(kind);
+    pairFlashSet(kind, tx("dev.pairRegenDone", "已生成新的配对码"));
   }
 
   const left = (p) => { const s = Math.max(0, Math.round((p.expires - Date.now()) / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
@@ -20730,7 +22494,7 @@
       const m = targets[i];
       updateFlow.index = i + 1;
       updateFlow.currentId = m.id;
-      updateFlow.currentName = m.name;
+      updateFlow.currentName = machineDisplay(m);
       updateFlow.errors.delete(m.id);
       renderUpdateEntry();
       try {
@@ -20754,10 +22518,10 @@
         updateFlow.busy = false;
         updateFlow.phase = "failed";
         updateFlow.failedId = m.id;
-        updateFlow.failedMachine = m.name;
+        updateFlow.failedMachine = machineDisplay(m);
         updateFlow.error = msg;
         updateFlow.errors.set(m.id, msg);
-        toast(tx("upd.machineFailed", "更新 {name} 失败：{msg}", { name: m.name, msg }), "attn");
+        toast(tx("upd.machineFailed", "更新 {name} 失败：{msg}", { name: machineDisplay(m), msg }), "attn");
         renderUpdateEntry();
         checkUpdates();
         return;
@@ -20818,6 +22582,7 @@
     const keepTop = !restore && body.clientHeight > 0 ? { scrollTop: body.scrollTop, atBottom: body.scrollHeight - body.scrollTop - body.clientHeight <= AT_BOTTOM_PX } : null;
     let r;
     try { r = await api("/api/devices"); } catch (err) { body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`; return; }
+    devPayload = r;
     if (view !== "devices") return;
     if (r.latest && r.latest !== versionInfo.latest) {
       versionInfo.latest = r.latest;
@@ -20826,6 +22591,11 @@
     }
     const addrs = r.addresses || [];
     if (!addrs.includes(devAddr)) devAddr = addrs[0] || location.origin;
+    // Sync one-time code lifecycle with the server before deriving any command,
+    // link or QR: a code consumed by the node installer (or a second browser)
+    // is detected on this tick and replaced, so the render below only ever
+    // shows a code the server still accepts.
+    await Promise.all([reconcilePairKind("browser"), reconcilePairKind("machine")]);
     const fresh = (k) => pairing[k] && pairing[k].expires - Date.now() > 15000;
     if (!fresh("browser")) await newCode("browser").catch(() => {});
     const pb = pairing.browser;
@@ -20835,6 +22605,8 @@
     const installCmd = pm ? `curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s -- node --hub ${devAddr} --code ${pm.code}` : "";
     const machines = r.devices.filter((d) => d.kind === "machine");
     const browsers = r.devices.filter((d) => d.kind !== "machine");
+    const dispName = (d) => String(d?.alias || "").trim() || d?.name || "";
+    const hubDisplay = String(r.hub?.alias || "").trim() || r.hub?.name || "";
     const addrSel = addrs.length > 1 ? `<label class="addr-pick">${esc(tx("dev.addrLabel", "用这个地址"))}<select id="dev-addr" data-pick="compact">${addrs.map((a) => `<option ${a === devAddr ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label>` : "";
     const keepOpen = (pickOpen && pickOpen.id === "dev-addr") || document.activeElement?.id === "dev-addr" || document.activeElement?.closest?.("#add-hub");
     if (keepOpen) return; // don't redraw under an open select or a half-typed form
@@ -20843,11 +22615,16 @@
       devAddr,
       pbCode: pb?.code || "",
       pmCode: pm?.code || "",
+      pbFlash: pairFlash.browser,
+      pmFlash: pairFlash.machine,
       hubs: hubs.map((h) => [h.key, h.name, h.url, !!remote.get(h.key)?.online]),
       upBusy: updateFlow.busy,
       upPhase: updateFlow.phase,
       upCur: updateFlow.currentId,
       upErrs: [...updateFlow.errors.entries()],
+      // Only the editor identity is part of the paint signature; the typed
+      // draft lives in the input so polling never repaints mid-composition.
+      renameKey: devRename.key,
     });
     if (body._devSig === devSig && body._devRendered) {
       const bLeft = body.querySelector('[data-pair-left="browser"]');
@@ -20870,6 +22647,8 @@
           <div class="qr-wrap">${pb ? `<img class="qr" alt="${esc(tx("dev.pairQrAlt", "配对二维码"))}" src="/api/qr?text=${encodeURIComponent(phoneURL)}">` : ""}</div>
           <p class="pair-hint">${tx("dev.pairPhoneHintHtml", '用相机扫一下，在浏览器里打开即可，之后可「添加到主屏幕」。<b data-pair-left="browser">{left}</b> 内有效，只能用一次。', { left: pb ? left(pb) : "" })}</p>
           <div class="code"><span>${esc(phoneURL)}</span><button class="icon-btn" data-copy="${esc(phoneURL)}" title="${esc(tx("common.copy", "复制"))}"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
+          <p class="pair-status${pairFlash.browser ? " is-flash" : ""}" data-pair-status="browser" role="status" aria-live="polite">${esc(pairFlash.browser)}</p>
+          <button type="button" class="btn ghost small pair-regen" data-pair-regen="browser"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(tx("dev.pairRegen", "换一个"))}</button>
           ${addrSel}
         </div>
 
@@ -20879,7 +22658,9 @@
           ${pm ? `<div class="code big"><span>${esc(installCmd)}</span><button class="icon-btn" data-copy="${esc(installCmd)}" title="${esc(tx("common.copy", "复制"))}"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
                <p class="pair-hint">${esc(tx("dev.pairMachineInstalled", "已经装了 collie 的话："))}</p>
                <div class="code"><span>${esc(nodeCmd)}</span><button class="icon-btn" data-copy="${esc(nodeCmd)}" title="${esc(tx("common.copy", "复制"))}"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
-               <p class="pair-hint">${tx("dev.pairMachineValidHtml", '<b data-pair-left="machine">{left}</b> 内有效，只能用一次。之后它会自动重连。', { left: left(pm) })}</p>`
+               <p class="pair-hint">${tx("dev.pairMachineValidHtml", '<b data-pair-left="machine">{left}</b> 内有效，只能用一次。之后它会自动重连。', { left: left(pm) })}</p>
+               <p class="pair-status${pairFlash.machine ? " is-flash" : ""}" data-pair-status="machine" role="status" aria-live="polite">${esc(pairFlash.machine)}</p>
+               <button type="button" class="btn ghost small pair-regen" data-pair-regen="machine"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>${esc(tx("dev.pairRegen", "换一个"))}</button>`
              : `<button class="btn primary small" id="new-node-code">${esc(tx("dev.pairMachineGenBtn", "生成连接命令"))}</button>`}
           <p class="pair-hint muted">${esc(tx("dev.pairMachineNetHint", "需要这台电脑能访问上面的地址（同一内网或 VPN）。"))}</p>
         </div>
@@ -20888,12 +22669,12 @@
       <div class="card"><div class="card-h">${esc(tx("dev.computersTitle", "电脑"))}</div><ul class="rows">
         <li class="row dev-row">
           <span class="dot ${r.hub.herdr ? "online" : "offline"}"></span>
-          <div><div class="meta"><b>${esc(r.hub.name)}</b><span class="tag">hub</span>${verTag(r.hub.version, r.latest, INSTALL + " hub")}${agentsTag(r.hub.agents)}${r.hub.herdr ? "" : `<span>${esc(tx("dev.hubNoHerdr", "没检测到 herdr，这台只当 hub 用"))}</span>`}</div><div class="text mono">${esc(tilde(r.hub.home))}</div>${updateRow(r.hub.version, r.latest, INSTALL + " hub", tx("dev.hubUpdateNote", "装 hub 时加过 --url 等参数的话照样带上"), "", r.hub.name)}</div>
+          <div><div class="meta">${devNameCellHTML("hub", "", r.hub.name, r.hub.alias)}<span class="tag">hub</span>${verTag(r.hub.version, r.latest, INSTALL + " hub")}${agentsTag(r.hub.agents)}${r.hub.herdr ? "" : `<span>${esc(tx("dev.hubNoHerdr", "没检测到 herdr，这台只当 hub 用"))}</span>`}</div><div class="text mono">${esc(tilde(r.hub.home))}</div>${updateRow(r.hub.version, r.latest, INSTALL + " hub", tx("dev.hubUpdateNote", "装 hub 时加过 --url 等参数的话照样带上"), "", hubDisplay)}</div>
           <span class="right">${r.hub.herdr ? esc(tx("common.online", "在线")) : ""}</span></li>
         ${machines.map((d) => `<li class="row dev-row">
           <span class="dot ${d.online ? "online" : "offline"}"></span>
-          <div><div class="meta"><b>${esc(d.name)}</b><span>${esc(d.os || "")}</span>${verTag(d.version, r.latest, INSTALL + " node")}${d.online ? agentsTag(d.agents) : ""}<span>${esc(d.online ? tx("common.online", "在线") : tx("dev.offlineLastSeen", "离线 · 上次 {time}", { time: when(d.last_seen) }))}</span></div><div class="text mono">${esc(d.home ? tilde(d.home) : "")}</div>${updateRow(d.version, r.latest, INSTALL + " node", "", d.id, d.name)}</div>
-          <button class="btn ghost small" data-del-dev="${esc(d.id)}" data-name="${esc(d.name)}">${esc(tx("common.remove", "移除"))}</button></li>`).join("")}
+          <div><div class="meta">${devNameCellHTML("machine", d.id, d.name, d.alias)}<span>${esc(d.os || "")}</span>${verTag(d.version, r.latest, INSTALL + " node")}${d.online ? agentsTag(d.agents) : ""}<span>${esc(d.online ? tx("common.online", "在线") : tx("dev.offlineLastSeen", "离线 · 上次 {time}", { time: when(d.last_seen) }))}</span></div><div class="text mono">${esc(d.home ? tilde(d.home) : "")}</div>${updateRow(d.version, r.latest, INSTALL + " node", "", d.id, dispName(d))}</div>
+          <button class="btn ghost small" data-del-dev="${esc(d.id)}" data-name="${esc(dispName(d))}">${esc(tx("common.remove", "移除"))}</button></li>`).join("")}
       </ul></div>
 
       <div class="card"><div class="card-h">${esc(tx("dev.otherHubsTitle", "其他 hub"))}</div>
@@ -20914,8 +22695,8 @@
       <div class="card"><div class="card-h">${esc(tx("dev.browsersTitle", "手机和浏览器"))}</div><ul class="rows">
         ${browsers.length ? browsers.map((d) => `<li class="row dev-row">
           <span class="dot unknown"></span>
-          <div><div class="meta"><b>${esc(d.name)}</b>${d.current ? `<span class="tag">${esc(tx("dev.currentTag", "当前"))}</span>` : ""}<span>${esc(tx("dev.recentSeen", "最近 {time}", { time: when(d.last_seen) }))}</span></div></div>
-          <button class="btn ghost small" data-del-dev="${esc(d.id)}" data-name="${esc(d.name)}">${esc(tx("common.remove", "移除"))}</button></li>`).join("")
+          <div><div class="meta">${devNameCellHTML("device", d.id, d.name, d.alias)}${d.current ? `<span class="tag">${esc(tx("dev.currentTag", "当前"))}</span>` : ""}<span>${esc(tx("dev.recentSeen", "最近 {time}", { time: when(d.last_seen) }))}</span></div></div>
+          <button class="btn ghost small" data-del-dev="${esc(d.id)}" data-name="${esc(dispName(d))}">${esc(tx("common.remove", "移除"))}</button></li>`).join("")
         : `<li class="empty-row">${esc(tx("dev.browsersEmpty", "还没有配对过的手机。用访问令牌登录的浏览器不在这里列出。"))}</li>`}
       </ul></div>`;
     document.querySelectorAll("#add-hub input").forEach((i, n) => { i.value = typed[n] || ""; });
@@ -20966,7 +22747,16 @@
     if (!b) return;
     try {
       if (b.dataset.copy) { await copy(b.dataset.copy); toast(tx("common.copied", "已复制")); }
+      else if (b.dataset.devRename) { await startDevRename(b.dataset.devRename); }
       else if (b.id === "new-node-code") { await newCode("machine"); loadDevices(); }
+      else if (b.dataset.pairRegen) {
+        const kind = b.dataset.pairRegen === "machine" ? "machine" : "browser";
+        b.disabled = true;
+        try {
+          await rotatePairKind(kind);
+          loadDevices();
+        } finally { b.disabled = false; }
+      }
       else if (b.dataset.update !== undefined) {
         if (updateFlow.busy) return;
         const id = b.dataset.update, name = b.dataset.name || (id || "hub");
@@ -21018,11 +22808,60 @@
         await loadHubs(); loadExternal(); loadHistory(); loadDevices();
       }
       else if (b.dataset.delDev) {
+        // If this row's rename editor is open (the remove click blurred it and
+        // armed the 80ms commit), drop that pending edit: the device is going
+        // away and a late rename would 404 into a noisy error toast.
+        const rk = devRename.key ? devRenameParseKey(devRename.key) : null;
+        if (rk && rk.id === b.dataset.delDev) {
+          clearTimeout(devRename.timer);
+          devRename.timer = 0;
+          devRename.key = "";
+          devRename.draft = "";
+          devRename.busy = false;
+        }
         if (!confirm(tx("dev.rmDevConfirm", "移除「{name}」？它需要重新配对才能再连进来。", { name: b.dataset.name }))) return;
         await api(`/api/devices/${encodeURIComponent(b.dataset.delDev)}/delete`, { body: {} });
         loadDevices();
       }
     } catch (err) { toast(err.message, "attn"); }
+  });
+
+  // Inline device rename events are delegated on the stable #devices-body so
+  // the 5s poll's innerHTML repaints never leave stale per-input listeners.
+  // Enter/submit saves, Escape cancels, blur arms an 80ms delayed commit so a
+  // click on another row's trigger lands first and flushes deterministically
+  // (the blur race the peer rename once hit).
+  $("#devices-body").addEventListener("submit", async (e) => {
+    const form = e.target.closest?.("[data-dev-rename-form]");
+    if (!form) return;
+    e.preventDefault();
+    const key = form.dataset.devRenameForm;
+    const inp = form.querySelector(".dev-rename-input");
+    const ime = trackIME(inp);
+    if (isIMEComposing(e, ime)) return; // let the IME confirm the composition
+    await commitDevRename(key, true);
+  });
+  $("#devices-body").addEventListener("keydown", (e) => {
+    const inp = e.target?.closest?.(".dev-rename-input");
+    if (!inp) return;
+    const key = inp.dataset.devRenameInput;
+    const ime = trackIME(inp);
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelDevRename(key);
+      return;
+    }
+    if (e.key === "Enter" && (isIMEComposing(e, ime) || isPostCompositionSafariEnter(e, ime))) {
+      e.preventDefault();
+    }
+  });
+  $("#devices-body").addEventListener("focusout", (e) => {
+    const inp = e.target?.closest?.(".dev-rename-input");
+    if (!inp) return;
+    const key = inp.dataset.devRenameInput;
+    clearTimeout(devRename.timer);
+    devRename.timer = setTimeout(() => { commitDevRename(key, true); }, 80);
   });
 
   // Clipboard API needs a secure context; plain-http LAN addresses fall back.
@@ -21055,8 +22894,11 @@
     $("#d-worker").hidden = !role;
     $("#d-worker").textContent = role;
     const st = $("#d-status");
-    st.className = "status " + v.status;
-    st.innerHTML = `<span class="dot ${esc(v.status)}"></span>${esc(STATUS_LABEL[v.status] || v.status)}`;
+    const stVal = effectiveAgentStatus(v);
+    const stErr = (stVal === "error" || stVal === "retrying") ? effectiveAgentLastError(v) : "";
+    st.className = "status " + stVal;
+    st.title = stErr;
+    st.innerHTML = `<span class="dot ${esc(stVal)}" aria-hidden="true"></span>${esc(STATUS_LABEL[stVal] || stVal)}`;
     // With more than one computer, say which one it runs on; its own home
     // folder shortens to ~ (big Linux boxes keep homes outside /home).
     const ms = state.machines || [];
@@ -21073,32 +22915,48 @@
 
   // What model an agent was started with, recorded when Collie (the launcher
   // or a spawn) started it. Agents started by hand elsewhere show nothing.
+  function clearDetailModel(resetKey = false) {
+    const el = $("#d-model");
+    if (!el) return;
+    if (resetKey) el._key = "";
+    el.hidden = true;
+    el.textContent = "";
+    el.title = "";
+  }
+  function applyDetailModelDisplay(el, disp) {
+    el.textContent = disp.modelStr;
+    el.title = tx("detail.launchModelTitle", "启动时用的模型：{model}{effort}（之后在 agent 里换过的话这里不会变）", {
+      model: disp.model || tx("collie.agentOwnSettingShort", "agent 自己的设置"),
+      effort: disp.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: disp.effort }) : "",
+    });
+    el.hidden = false;
+  }
   async function renderWorkerModel(v) {
     const el = $("#d-model");
+    if (!el) return;
     const w = !v.run && isWorker(v.name) ? sup.workers.find((x) => x.name === v.name && !x.ended) : null;
     const run = v.run || w?.run;
-    const kind = v.run ? v.kind : w?.kind === "antigravity" ? "agy" : w?.kind;
+    const kind = normModelKind(v.run ? v.kind : w?.kind);
     const machine = v.run ? v.machine : w?.machine;
     const key = run ? [v.pane_id, kind, machine, ...run].join("|") : "";
     if (el._key === key) return;
     el._key = key;
-    if (!key) { el.hidden = true; el.textContent = ""; return; }
-    let [model, effort] = run;
-    const own = !model;
-    const info = hubOf(v.pane_id) ? {} : await modelsFor(kind, machine || "").catch(() => ({}));
-    if (own) model = info.default || "";
-    if (!effort && info.default_effort && effortsFor(info, kind, model).includes(info.default_effort)) effort = info.default_effort;
+    if (!key) { clearDetailModel(); return; }
+    const isPeer = !!hubOf(v.pane_id);
+    const cachedInfo = isPeer ? {} : modelInfoResolved[kind + "@" + (machine || "")];
+    if (cachedInfo) {
+      applyDetailModelDisplay(el, formatRunModelDisplay(run, kind, cachedInfo));
+      syncQuotaContext();
+      return;
+    }
+    if (run[0]) {
+      applyDetailModelDisplay(el, formatRunModelDisplay(run, kind, {}));
+    } else {
+      clearDetailModel();
+    }
+    const info = await modelsFor(kind, machine || "").catch(() => ({}));
     if (el._key !== key) return;
-    // The model list's own name ("Gemini 4 Neon (XHigh)"), its bracket read
-    // as the thinking level when the id carries one, as Antigravity's do.
-    let name = (info.models || []).find((m) => m.id === model)?.label || model.split("/").pop();
-    const b = name.match(/^(.*\S)\s*\(([^)]+)\)$/);
-    if (b && EFFORT_LABEL[b[2].toLowerCase()]) { name = b[1]; effort ||= b[2].toLowerCase(); }
-    const parts = [model ? name + (own ? tx("common.defaultParen", "（默认）") : "") : tx("common.defaultModel", "默认模型")];
-    if (effort) parts.push(tx("effort.prefix", "思考 {v}", { v: EFFORT_LABEL[effort] || effort }));
-    el.textContent = parts.join(" · ");
-    el.title = tx("detail.launchModelTitle", "启动时用的模型：{model}{effort}（之后在 agent 里换过的话这里不会变）", { model: model || tx("collie.agentOwnSettingShort", "agent 自己的设置"), effort: effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort }) : "" });
-    el.hidden = false;
+    applyDetailModelDisplay(el, formatRunModelDisplay(run, kind, info));
     syncQuotaContext();
   }
 
@@ -21118,6 +22976,8 @@
   let screenQueuedFrame = null;
   let screenScrollRAF = 0;
   let screenBufLines = 0;
+  let screenSelecting = false;
+  let screenCursorOffBottom = false;
 
   // A plain shell has no conversation to show, so it opens on the screen.
   // With Developer Mode off (default), agent sessions stay strictly on clean conversation mode (#t12833).
@@ -21266,6 +23126,8 @@
     pendingScreen = null;
     screenFresh = true;
     screenBufLines = 0;
+    screenSelecting = false;
+    screenCursorOffBottom = false;
     size = { cols: 0, rows: 0 };
     hideJump();
     if (term) {
@@ -21275,13 +23137,237 @@
     }
   }
 
+  const TERM_LINK_RE = /https?:\/\/[^\s<>"'`\x00-\x1f\x7f\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/gi;
+  function termCursorBlink() {
+    return !(typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+  function stripTermAnsi(s) {
+    return String(s || "").replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g, "");
+  }
+  function termCharWidth(cp) {
+    if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+    if (
+      (cp >= 0x0300 && cp <= 0x036f) ||
+      (cp >= 0x200b && cp <= 0x200f) ||
+      (cp >= 0xfe00 && cp <= 0xfe0f) ||
+      (cp >= 0xe0100 && cp <= 0xe01ef)
+    ) return 0;
+    if (
+      cp >= 0x1100 && (
+        cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+        (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe19) ||
+        (cp >= 0xfe30 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f300 && cp <= 0x1faff) ||
+        (cp >= 0x20000 && cp <= 0x3fffd)
+      )
+    ) return 2;
+    return 1;
+  }
+  function termDisplayWidth(line) {
+    const plain = stripTermAnsi(line);
+    let w = 0;
+    for (const ch of plain) w += termCharWidth(ch.codePointAt(0));
+    return w;
+  }
+  function screenCursorEndCol(line, cols) {
+    const maxCol = Math.max(1, cols || 120);
+    return Math.min(maxCol, Math.max(1, termDisplayWidth(line) + 1));
+  }
+  function resolveScreenCursor(lines, visRows, cols, cursor, alreadyAtLastLineEnd) {
+    const N = lines.length;
+    const vpStart = Math.max(0, N - visRows);
+    const lastVpRow = Math.max(1, N - vpStart);
+    const maxCol = Math.max(1, cols || 120);
+    if (cursor && typeof cursor === "object") {
+      if (cursor.visible === false) return { seq: "", offBottom: false };
+      if (Number.isFinite(cursor.row) && Number.isFinite(cursor.col)) {
+        const r = Math.max(1, Math.min(visRows, Math.trunc(cursor.row)));
+        const c = Math.max(1, Math.min(maxCol, Math.trunc(cursor.col)));
+        return { seq: `\x1b[${r};${c}H\x1b[?25h`, offBottom: r !== lastVpRow };
+      }
+    }
+    if (alreadyAtLastLineEnd) return { seq: "\x1b[?25h", offBottom: false };
+    const endCol = screenCursorEndCol(lines[N - 1] || "", maxCol);
+    return { seq: `\x1b[${lastVpRow};${endCol}H\x1b[?25h`, offBottom: false };
+  }
+  function isTermCopyShortcut(e) {
+    if (!e || e.altKey) return false;
+    const k = typeof e.key === "string" ? e.key.toLowerCase() : "";
+    if (k !== "c") return false;
+    if (e.metaKey && !e.ctrlKey && !e.shiftKey) return true;
+    if (e.ctrlKey && !e.metaKey) return true;
+    return false;
+  }
+  function copyTermSelection(sel) {
+    const text = String(sel || "").replace(/\r\n/g, "\n");
+    if (!text) return false;
+    Promise.resolve(copyText(text)).then((ok) => {
+      if (ok) toast(tx("common.copied", "已复制"));
+    });
+    return true;
+  }
+  function trimTermUrlTail(raw) {
+    let url = raw;
+    while (url.length > 0) {
+      const last = url[url.length - 1];
+      if (/[.,;:!?'"`>»]/.test(last)) {
+        url = url.slice(0, -1);
+        continue;
+      }
+      if (last === ")" || last === "]" || last === "}") {
+        const open = last === ")" ? "(" : last === "]" ? "[" : "{";
+        let opens = 0, closes = 0;
+        for (let i = 0; i < url.length; i++) {
+          if (url[i] === open) opens++;
+          else if (url[i] === last) closes++;
+        }
+        if (closes > opens) {
+          url = url.slice(0, -1);
+          continue;
+        }
+      }
+      break;
+    }
+    return url;
+  }
+  function readTermBufferLine(line) {
+    if (!line) return { text: "", startCol: null, endCol: null };
+    if (typeof line.getCell === "function" && typeof line.length === "number") {
+      let text = "";
+      const startCol = [];
+      const endCol = [];
+      for (let col = 0; col < line.length; col++) {
+        const cell = line.getCell(col);
+        if (!cell) break;
+        const w = typeof cell.getWidth === "function" ? cell.getWidth() : 1;
+        if (w === 0) continue;
+        const ch = (typeof cell.getChars === "function" ? cell.getChars() : "") || " ";
+        for (let i = 0; i < ch.length; i++) {
+          startCol.push(col);
+          endCol.push(col + Math.max(1, w) - 1);
+        }
+        text += ch;
+      }
+      text = text.replace(/\s+$/, "");
+      return { text, startCol, endCol };
+    }
+    const text = typeof line.translateToString === "function" ? line.translateToString(true) : String(line || "");
+    return { text, startCol: null, endCol: null };
+  }
+  function extractTermLinks(t, bufferLineNumber) {
+    const buf = t?.buffer?.active;
+    const line = buf && typeof buf.getLine === "function" ? buf.getLine(bufferLineNumber - 1) : null;
+    if (!line) return undefined;
+    const { text, startCol, endCol } = readTermBufferLine(line);
+    if (!text || !/https?:\/\//i.test(text)) return undefined;
+    const links = [];
+    TERM_LINK_RE.lastIndex = 0;
+    let m;
+    while ((m = TERM_LINK_RE.exec(text)) !== null) {
+      const trimmed = trimTermUrlTail(m[0]);
+      if (!trimmed || !parseSafeExternalUrl(trimmed)) continue;
+      const startIdx = m.index;
+      const endIdx = startIdx + trimmed.length;
+      const sx = startCol ? (startCol[startIdx] + 1) : (termDisplayWidth(text.slice(0, startIdx)) + 1);
+      const ex = endCol ? (endCol[endIdx - 1] + 1) : termDisplayWidth(text.slice(0, endIdx));
+      if (sx < 1 || ex < sx) continue;
+      links.push({
+        range: { start: { x: sx, y: bufferLineNumber }, end: { x: ex, y: bufferLineNumber } },
+        text: trimmed,
+        decorations: { pointerCursor: true, underline: true },
+        activate(ev, url) {
+          if (ev && typeof ev.button === "number" && ev.button !== 0) return;
+          if (t.hasSelection?.()) return;
+          openSafeExternalUrl(url);
+        },
+      });
+    }
+    return links.length ? links : undefined;
+  }
+  function bindTermUX(t, el, { setSelecting, isSelecting, onClearSelection }) {
+    t.attachCustomKeyEventHandler?.((e) => {
+      const isCopy = isTermCopyShortcut(e);
+      const isCtrlShiftC = !!(e && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && typeof e.key === "string" && e.key.toLowerCase() === "c");
+      if (isCopy && t.hasSelection?.()) {
+        if (e.type === "keydown") {
+          const sel = t.getSelection?.() || "";
+          if (sel) {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            copyTermSelection(sel);
+          }
+        }
+        return false;
+      }
+      if (isCtrlShiftC) return false;
+      return true;
+    });
+    t.registerLinkProvider?.({
+      provideLinks(bufferLineNumber, cb) {
+        cb(extractTermLinks(t, bufferLineNumber));
+      },
+    });
+    const startSel = (e) => {
+      if (e && typeof e.button === "number" && e.button !== 0) return;
+      setSelecting(true);
+    };
+    const endSel = () => {
+      if (!isSelecting()) return;
+      setSelecting(false);
+      const flush = () => {
+        if (!isSelecting() && !t.hasSelection?.()) onClearSelection();
+      };
+      if (typeof queueMicrotask === "function") queueMicrotask(flush);
+      else flush();
+    };
+    el?.addEventListener?.("mousedown", startSel, { passive: true });
+    addEventListener("mouseup", endSel, { passive: true });
+    addEventListener("blur", endSel, { passive: true });
+    t.onSelectionChange?.(() => {
+      if (!isSelecting() && !t.hasSelection?.()) onClearSelection();
+    });
+    matchMedia("(prefers-reduced-motion: reduce)")?.addEventListener?.("change", () => {
+      t.options.cursorBlink = termCursorBlink();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || !isTermCopyShortcut(e)) return;
+    const ae = document.activeElement;
+    if (ae && (ae === term?.textarea || ae === wdTerm?.textarea)) return;
+    if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return;
+    const domSel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    if (domSel && domSel.toString() && !domSel.anchorNode?.parentElement?.closest?.(".xterm")) return;
+    const activeTerm = (activeWorkerKey && curWdMode() === "screen" && wdTerm?.hasSelection?.())
+      ? wdTerm
+      : (view === "pane" && curMode() === "screen" && term?.hasSelection?.())
+        ? term
+        : null;
+    if (!activeTerm) return;
+    const sel = activeTerm.getSelection?.() || "";
+    if (!sel) return;
+    e.preventDefault();
+    copyTermSelection(sel);
+  });
+
   function ensureTerm() {
     if (term || !window.Terminal) return;
     const css = getComputedStyle(document.documentElement);
     const el = $("#screen");
     term = new Terminal({
       cols: 120, rows: desiredTermRows(el, 40), fontFamily: css.getPropertyValue("--mono"), fontSize: 13, lineHeight: 1.15,
-      cursorBlink: false, scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      linkHandler: {
+        activate(ev, url) {
+          if (ev && typeof ev.button === "number" && ev.button !== 0) return;
+          if (term?.hasSelection?.()) return;
+          openSafeExternalUrl(url);
+        },
+      },
     });
     // Vertical wheel scrolls xterm's native scrollback buffer; horizontal wheel pans #screen;
     // never translate wheel into Up/Down arrow keys when buffer has no scrollback.
@@ -21314,12 +23400,16 @@
     // xterm's Viewport._handleScroll sets suppressScrollEvent=true on native wheel/scrollbar scroll,
     // so listen passively on .xterm-viewport as well (reads only pure-JS buffer.baseY/viewportY).
     el.querySelector(".xterm-viewport")?.addEventListener("scroll", handleScreenScrollChange, { passive: true });
-    term.onSelectionChange(() => {
-      if (!term.hasSelection() && pendingScreen && curMode() === "screen") {
-        const p = pendingScreen;
-        pendingScreen = null;
-        drawScreen(p);
-      }
+    bindTermUX(term, el, {
+      setSelecting: (v) => { screenSelecting = v; },
+      isSelecting: () => screenSelecting,
+      onClearSelection: () => {
+        if (pendingScreen && curMode() === "screen") {
+          const p = pendingScreen;
+          pendingScreen = null;
+          drawScreen(p);
+        }
+      },
     });
     // The terminal is the input: tap or click it and type. (A drag that
     // selected text, or scrolled the screen sideways, isn't a tap.)
@@ -21342,8 +23432,16 @@
     }
   }
   function termTheme() {
-    const fg = getComputedStyle(document.documentElement).getPropertyValue("--term-fg").trim();
-    return { background: "rgba(0,0,0,0)", foreground: fg, cursor: fg, selectionBackground: "rgba(127,127,127,.3)" };
+    const cs = getComputedStyle(document.documentElement);
+    const fg = cs.getPropertyValue("--term-fg").trim();
+    const bg = cs.getPropertyValue("--term-bg").trim();
+    return {
+      background: "rgba(0,0,0,0)",
+      foreground: fg,
+      cursor: fg,
+      ...(bg ? { cursorAccent: bg } : {}),
+      selectionBackground: "rgba(127,127,127,.3)",
+    };
   }
   // The pane keeps its own width (herdr can't resize it for us), so a phone
   // can't fit 120 columns legibly: there it shows the screen at a readable
@@ -21409,7 +23507,7 @@
     if (fsChanged) term.options.fontSize = fs;
     const wantRows = desiredTermRows(el, size.rows, fsChanged);
     const rowsChanged = term.rows !== wantRows;
-    if (rowsChanged && !screenWriting && prevScreenLines) {
+    if (rowsChanged && !screenWriting && !screenSelecting && !term.hasSelection?.() && prevScreenLines) {
       // Redraw against the new viewport height so buffer row addressing stays exact.
       const replay = { text: prevScreenLines.join("\n"), cols: size.cols, rows: size.rows };
       prevScreenLines = null;
@@ -21484,15 +23582,17 @@
 
   // Compute minimal ANSI stream delta between consecutive `pane.read(recent, ansi, 500)` frames
   // while keeping xterm sized to the visible viewport (`visRows`) with native scrollback.
-  // Invariant: after every write, xterm's cursor sits on the bottom-most logical line so
-  // subsequent scrolling output can be appended via `\r\n` without rewriting 500 DOM rows.
-  function computeScreenDelta(prevLines, lines, visRows) {
+  // Each emitted frame hides the cursor during mutation (`\x1b[?25l`) and explicitly restores
+  // cursor placement and visibility (`\x1b[?25h`) at frame end without flicker.
+  function computeScreenDelta(prevLines, lines, visRows, cols = 120, cursor = null, prevCursorOffBottom = false) {
     const N = lines.length;
     if (!prevLines || !prevLines.length) {
+      const cur = resolveScreenCursor(lines, visRows, cols, cursor, true);
       return {
         kind: "full",
-        out: "\x1b[?25l\x1b[?7l\x1b[0m" + lines.join("\r\n\x1b[0m"),
+        out: "\x1b[?25l\x1b[?7l\x1b[0m" + lines.join("\r\n\x1b[0m") + cur.seq,
         bufLines: Math.min(visRows + TERM_SCROLLBACK, N),
+        cursorOffBottom: cur.offBottom,
       };
     }
     const M = prevLines.length;
@@ -21502,22 +23602,33 @@
       for (let i = 0; i < N; i++) {
         if (prevLines[i] !== lines[i]) { firstDiff = i; break; }
       }
-      if (firstDiff === -1) return { kind: "noop", out: "", bufLines: screenBufLines };
+      if (firstDiff === -1) {
+        if (cursor && typeof cursor === "object") {
+          const cur = resolveScreenCursor(lines, visRows, cols, cursor, false);
+          if (cur.seq) {
+            return { kind: "patch", out: "\x1b[?25l\x1b[?7l" + cur.seq, bufLines: screenBufLines, cursorOffBottom: cur.offBottom };
+          }
+        }
+        return { kind: "noop", out: "", bufLines: screenBufLines, cursorOffBottom: prevCursorOffBottom };
+      }
       // 1b. In-place viewport-only update (e.g. TUI spinner / menu / status line).
       const vpStart = Math.max(0, N - visRows);
       if (firstDiff >= vpStart) {
         let patches = "";
+        let lastRowPatched = false;
         for (let i = firstDiff; i < N; i++) {
           if (prevLines[i] !== lines[i]) {
             const vpRow = (i - vpStart) + 1;
             patches += `\x1b[${vpRow};1H\x1b[0m\x1b[2K${lines[i]}`;
+            if (i === N - 1) lastRowPatched = true;
           }
         }
-        const lastVpRow = N - vpStart;
+        const cur = resolveScreenCursor(lines, visRows, cols, cursor, lastRowPatched);
         return {
           kind: "patch",
-          out: `\x1b[?25l\x1b[?7l${patches}\x1b[${lastVpRow};1H`,
+          out: `\x1b[?25l\x1b[?7l${patches}${cur.seq}`,
           bufLines: screenBufLines,
+          cursorOffBottom: cur.offBottom,
         };
       }
     }
@@ -21528,17 +23639,25 @@
         if (prevLines[i] !== lines[i]) { prefixOk = false; break; }
       }
       if (prefixOk) {
-        let out = "\x1b[?25l\x1b[?7l";
+        let body = "";
+        if (prevCursorOffBottom) {
+          body += `\x1b[${Math.min(M, visRows)};1H`;
+        }
         if (prevLines[M - 1] !== lines[M - 1]) {
-          out += `\r\x1b[0m\x1b[2K${lines[M - 1]}`;
+          body += `\r\x1b[0m\x1b[2K${lines[M - 1]}`;
         }
         if (N > M) {
-          out += "\r\n\x1b[0m" + lines.slice(M).join("\r\n\x1b[0m");
+          body += "\r\n\x1b[0m" + lines.slice(M).join("\r\n\x1b[0m");
         }
+        if (!body) {
+          return { kind: "noop", out: "", bufLines: screenBufLines, cursorOffBottom: prevCursorOffBottom };
+        }
+        const cur = resolveScreenCursor(lines, visRows, cols, cursor, true);
         return {
           kind: "append",
-          out,
+          out: "\x1b[?25l\x1b[?7l" + body + cur.seq,
           bufLines: Math.min(visRows + TERM_SCROLLBACK, screenBufLines + (N - M)),
+          cursorOffBottom: cur.offBottom,
         };
       }
     }
@@ -21557,22 +23676,27 @@
         }
         if (!match) continue;
         const lastSame = prevLines[M - 1] === lines[overlap - 1];
-        let out = "\x1b[?25l\x1b[?7l";
-        if (!lastSame) out += `\r\x1b[0m\x1b[2K${lines[overlap - 1]}`;
-        if (N > overlap) out += "\r\n\x1b[0m" + lines.slice(overlap).join("\r\n\x1b[0m");
-        if (out === "\x1b[?25l\x1b[?7l") return { kind: "noop", out: "", bufLines: screenBufLines };
+        let body = "";
+        if (prevCursorOffBottom) body += `\x1b[${Math.min(M, visRows)};1H`;
+        if (!lastSame) body += `\r\x1b[0m\x1b[2K${lines[overlap - 1]}`;
+        if (N > overlap) body += "\r\n\x1b[0m" + lines.slice(overlap).join("\r\n\x1b[0m");
+        if (!body) return { kind: "noop", out: "", bufLines: screenBufLines, cursorOffBottom: prevCursorOffBottom };
+        const cur = resolveScreenCursor(lines, visRows, cols, cursor, true);
         return {
           kind: "append",
-          out,
+          out: "\x1b[?25l\x1b[?7l" + body + cur.seq,
           bufLines: Math.min(visRows + TERM_SCROLLBACK, screenBufLines + (N - overlap)),
+          cursorOffBottom: cur.offBottom,
         };
       }
     }
     // 4. Fallback: full reset + write into scrollback buffer (still renders only `visRows` DOM rows).
+    const cur = resolveScreenCursor(lines, visRows, cols, cursor, true);
     return {
       kind: "full",
-      out: "\x1b[?25l\x1b[?7l\x1b[0m" + lines.join("\r\n\x1b[0m"),
+      out: "\x1b[?25l\x1b[?7l\x1b[0m" + lines.join("\r\n\x1b[0m") + cur.seq,
       bufLines: Math.min(visRows + TERM_SCROLLBACK, N),
+      cursorOffBottom: cur.offBottom,
     };
   }
 
@@ -21593,7 +23717,7 @@
       }
       return;
     }
-    if (!screenFresh && term.hasSelection?.()) {
+    if (!screenFresh && (screenSelecting || term.hasSelection?.())) {
       pendingScreen = f;
       return;
     }
@@ -21629,12 +23753,8 @@
     const visRows = desiredTermRows(el, paneRows, term.options.fontSize !== prevFs);
     const needResize = cols !== term.cols || visRows !== term.rows;
     const delta = (!prevScreenLines || needResize)
-      ? {
-          kind: "full",
-          out: "\x1b[?25l\x1b[?7l\x1b[0m" + lines.join("\r\n\x1b[0m"),
-          bufLines: Math.min(visRows + TERM_SCROLLBACK, lines.length),
-        }
-      : computeScreenDelta(prevScreenLines, lines, visRows);
+      ? computeScreenDelta(null, lines, visRows, cols, f.cursor, false)
+      : computeScreenDelta(prevScreenLines, lines, visRows, cols, f.cursor, screenCursorOffBottom);
 
     if (delta.kind === "full") {
       if (prevScreenLines || needResize) term.reset();
@@ -21644,6 +23764,7 @@
     prevScreenLines = lines;
     screenFresh = false;
     screenBufLines = delta.bufLines;
+    screenCursorOffBottom = !!delta.cursorOffBottom;
 
     const applyScroll = () => {
       const buf = term?.buffer?.active;
@@ -21745,6 +23866,15 @@
     th._redraw = () => alive() && drawThread(threadMsgs(th));
     if (!th._msgs) primeThread(th, "p:" + id);
     const showPane = (msgs) => { keepThread("p:" + id, msgs); drawThread(msgs); };
+    stream.addEventListener("meta", (e) => {
+      if (!alive()) return;
+      const meta = JSON.parse(e.data);
+      const v = find(id);
+      if (meta && meta.structured === false && v && v.is_agent && !th._msgs?.length) {
+        const w = getWorkerLookup().byPane.get(id);
+        renderStartupPlaceholder(th, w?.task || "");
+      }
+    });
     stream.addEventListener("patch", (e) => alive() && showPane(applyPatch(th, JSON.parse(e.data))));
     stream.addEventListener("messages", (e) => alive() && drawThread(JSON.parse(e.data))); // an older computer
     stream.addEventListener("log", (e) => alive() && drawFallback(JSON.parse(e.data).text));
@@ -22214,6 +24344,10 @@
       body = cleanSpilledMarkdownTail(body);
     }
 
+    if (opts?.forceTaskBrief && body) {
+      isTaskBrief = true;
+    }
+
     const isDispatched = isEventEnvelope || isTaskBrief || spilled || restoredFull;
     const useMarkdown = isDispatched || WORKER_MD_SIGNAL_RE.test(body);
     const lines = body ? body.split("\n").length : 0;
@@ -22224,9 +24358,9 @@
     return { body, isDispatched, isTaskBrief, triggerId, time, spilled, spilledId, restoredFull, useMarkdown, collapsible };
   }
 
-  function renderWorkerUserBubble(parts, el, idx, isFirstUser, fullTask) {
+  function renderWorkerUserBubble(parts, el, idx, isFirstUser, fullTask, opts = null) {
     const bodyRaw = parts.bodyRaw || "";
-    const env = parseWorkerPromptEnvelope(bodyRaw, { fullTask: isFirstUser ? fullTask : "" });
+    const env = parseWorkerPromptEnvelope(bodyRaw, { fullTask: isFirstUser ? fullTask : "", forceTaskBrief: !!opts?.forceTaskBrief });
     const useRich = env.useMarkdown || env.collapsible;
     if (!useRich) {
       return `<div class="msg user">${parts.textHtml}</div>`;
@@ -22333,6 +24467,7 @@
       const opts = (m.options || []).map((o) => box && isAskOpen
         ? `<button type="button" class="btn small" data-act="ask-reply" data-text="${esc(o)}">${esc(o)}</button>`
         : `<span class="opt">${esc(o)}</span>`).join("");
+      const askLoginHint = loginAuthHintHTML([m.input || "", m.text || "", ...(m.options || [])].join("\n"));
       return `<div class="ask-card ${isAskOpen ? "open" : ""}">`
         + (m.input ? `<div class="recap">${esc(m.input)}</div>` : "")
         + `<div class="q"><span class="dot ${isAskOpen ? "blocked" : "unknown"}"></span>${esc(m.text)}</div>`
@@ -22341,6 +24476,7 @@
           : isAskOpen && !box ? (el.id === "x-thread" && /^cd-/.test(extCur || "")
             ? `<div class="where"><button type="button" class="btn small" data-act="ask-reveal">${esc(tx("ext.answerInClaude", "去 Claude 桌面版回答"))}</button><span>${esc(tx("ext.onlyDesktopDialog", "这个对话框只能在电脑上答"))}</span></div>`
     : (el.id === "thread" || el.id === "wd-thread") ? "" : `<div class="where">${esc(tx("ext.answerOnComputer", "在电脑上的会话里回答"))}</div>`) : "")
+        + askLoginHint
         + `</div>`;
     }
     if (m.kind === "user") {
@@ -22401,6 +24537,20 @@
     if (msgs.length) el._fresh = false;
     const open = new Set($$("details.tool[open], details.toolrun[open]", el).map((d) => d.dataset.i));
     if (!msgs.length) {
+      if (el.id === "wd-thread") {
+        const ctx = resolveWorkerContext();
+        if (ctx.liveAgent) {
+          renderStartupPlaceholder(el, ctx.supW?.task || "");
+          return;
+        }
+      } else if (el.id === "thread" && current) {
+        const curAgent = find(current);
+        if (curAgent && curAgent.is_agent) {
+          const curW = getWorkerLookup().byPane.get(current);
+          renderStartupPlaceholder(el, curW?.task || "");
+          return;
+        }
+      }
       el.innerHTML = `<div class="thread-empty">${empty}</div>`;
       el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._lazyRuns = null;
       return;
@@ -22542,11 +24692,53 @@
     }
   }
 
+  function renderWorkerTaskBriefHtml(task, el) {
+    const raw = String(task || "").trim();
+    if (!raw) return "";
+    const parts = parseUserParts(raw);
+    const mediaHtml = renderUserAttachments(parts);
+    const bubbleHtml = renderWorkerUserBubble(parts, el, 0, true, raw, { forceTaskBrief: true });
+    if (mediaHtml && !parts.hasBubbleContent) {
+      return `<div class="msg user is-media-only">${mediaHtml}</div>`;
+    }
+    return mediaHtml ? `<div class="mine-group">${mediaHtml}${bubbleHtml}</div>` : bubbleHtml;
+  }
+
+  function renderStartupPlaceholder(el, task, noteText) {
+    if (!el) return;
+    const briefHtml = renderWorkerTaskBriefHtml(task, el);
+    const label = noteText || tx("worker.startingOutput", "正在启动，等待首条输出…");
+    const statusHtml = `<div class="wd-startup-note${briefHtml ? "" : " is-solo"}"><span class="dot starting" aria-hidden="true"></span><span>${esc(label)}</span></div>`;
+    const html = briefHtml + statusHtml;
+    const sig = "startup:" + html;
+    if (el._sig === sig) return;
+    const hadSkel = !!el.querySelector?.(".thread-skel");
+    const was = el._fresh || !el.childElementCount || nearBottom(el);
+    el._sig = sig;
+    el._rawMsgsSig = "";
+    el._tailRawSig = "";
+    el._tailCacheKey = "";
+    el._renderedCacheKey = "";
+    el._blocks = null;
+    el._last = null;
+    el._lazyRuns = null;
+    el.innerHTML = html;
+    if (hadSkel && el.id === "wd-thread") triggerWdContentReveal(el);
+    syncExpandedPrompts(el);
+    if (briefHtml) hydrateRichContent(el);
+    stick(el, was);
+  }
+
   function drawFallback(text) {
     const el = $("#thread");
-    const was = nearBottom(el) || !el.childElementCount;
     const v = find(current);
-    const note = v && v.is_agent ? esc(tx("detail.fallbackAgent", "{kind} 还没有可读取的会话记录，先显示终端输出", { kind: KIND_LABEL[v.kind] || v.kind })) : esc(tx("detail.fallbackShell", "普通终端，这里显示终端输出"));
+    if (v && v.is_agent) {
+      const w = getWorkerLookup().byPane.get(current);
+      renderStartupPlaceholder(el, w?.task || "");
+      return;
+    }
+    const was = nearBottom(el) || !el.childElementCount;
+    const note = esc(tx("detail.fallbackShell", "普通终端，这里显示终端输出"));
     el.innerHTML = `<div class="fallback-note">${note}</div><pre class="termcard">${esc(cleanLog(text))}</pre>`;
     stick(el, was);
   }
@@ -22652,12 +24844,35 @@
     return { q: blocks[last].text, blocks: blocks.filter((_, k) => k !== last) };
   }
 
+  // #t17134: login/auth-shaped cards get a restrained bottom hint (signed-out
+  // engine or service missing proxy inheritance); ordinary approval cards never
+  // match. #t17158: the hint hosts a one-click retry via the existing
+  // POST /api/super/router/restart through the global [data-act] delegation,
+  // covering both #live and #super-thread to relaunch the stuck login process.
+  const LOGIN_AUTH_CARD_RE = /(not\s+(?:signed|logged)\s+in|signed\s*out|logged\s*out|please\s+(?:sign|log)\s*in|\bsign[-\s]?in(?:\b|$)|\blog[-\s]?in(?:\b|$)|login\s+required|login\s+method|select\s+login|choose\s+(?:a\s+)?login|oauth|unauthori[sz]ed|authentication\s+required|session\s+(?:has\s+)?expired|token\s+expired|invalid\s+(?:api[ -]?key|credentials?|token)|登录|登陆|未登录|请登录|重新登录|登录(?:已)?(?:过期|失效|超时)|选择登录|登录方式|扫码登录|授权登录|鉴权|身份认证|认证(?:失败|过期|失效))/i;
+  function loginAuthCardMatches(text) {
+    return !!text && LOGIN_AUTH_CARD_RE.test(String(text));
+  }
+  function loginAuthHintHTML(cardText) {
+    if (!loginAuthCardMatches(cardText)) return "";
+    // tx() returns the template with the {cmd} placeholder intact when no vars
+    // are passed; esc() leaves braces untouched, then we inject the one trusted
+    // command chip as markup.
+    const tpl = tx("collie.askLoginProxyHint", "未登录该引擎或后台未继承代理？可点左上角切换其他引擎，或在终端运行 {cmd}");
+    const sentence = esc(tpl).replace("{cmd}", '<code class="ask-login-cmd">collie service sync-env</code>');
+    const retryBtn = `<button type="button" class="ask-login-retry" data-act="login-retry"><svg class="ask-login-retry-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="ask-login-retry-label">${esc(tx("collie.askLoginRetry", "我已登录，重试"))}</span></button>`;
+    return `<div class="ask-login-hint" role="note"><svg class="ask-login-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 11v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="7.6" r="1.15" fill="currentColor"/></svg><span class="ask-login-text">${sentence}</span>${retryBtn}</div>`;
+  }
+
   // A calm decision sheet: the question as the title, the dialog's text
   // reflowed under it, the choices as a list.
   function askHTML(a, who) {
     const { q, blocks } = readDialog(a.question);
     const choices = a.choices || [];
     const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
+    const cardText = [a.question || "", a.screen || "",
+      ...choices.map((c) => [c.text, c.label, c.desc].filter(Boolean).join(" "))].join("\n");
+    const loginHint = loginAuthHintHTML(cardText);
     return `<div class="ask">
       <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(who)}</span><span>${esc(tx("collie.askNeedsConfirm", "需要你确认"))}</span><span class="spacer"></span>
       <button data-raw>${esc(showRaw ? tx("collie.askHideTerm", "收起终端") : tx("collie.askViewTerm", "查看终端"))}</button></div>
@@ -22667,6 +24882,7 @@
           <span class="n">${esc(c.text || i + 1)}</span><span class="l">${esc(c.label)}${c.desc ? `<span class="d">${esc(c.desc)}</span>` : ""}</span></button>`).join("")}</div>
         <div class="ask-keys"><button data-k="esc">${esc(tx("collie.askEscCancel", "Esc 取消"))}</button></div>`
       : `<div class="ask-keys"><button data-k="up">↑</button><button data-k="down">↓</button><button data-k="esc">Esc</button><button class="go" data-k="enter">${esc(tx("collie.askConfirm", "确认 ↵"))}</button></div>`}
+      ${loginHint}
     </div>`;
   }
 
@@ -26193,6 +28409,39 @@
       }
     }
   });
+  function parseSafeExternalUrl(rawUrl) {
+    const raw = String(rawUrl || "").trim();
+    if (!/^https?:\/\//i.test(raw)) return null;
+    let parsed;
+    try { parsed = new URL(raw, location.href); } catch { return null; }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    return parsed;
+  }
+  function openSafeExternalUrl(rawUrl) {
+    const parsed = parseSafeExternalUrl(rawUrl);
+    if (!parsed) return false;
+    if (isStandaloneMode()) {
+      let win = null;
+      try { win = window.open(parsed.href, "_blank"); } catch {}
+      if (win) {
+        try { win.opener = null; } catch {}
+        try { win.focus?.(); } catch {}
+        return true;
+      }
+      Promise.resolve(copyText(parsed.href)).then((ok) => {
+        toast(ok ? tx("common.extLinkBlockedCopied", "浏览器拦截了外部窗口，已复制链接") : tx("common.extLinkBlocked", "未能打开外部链接，请右键选择在浏览器中打开"), "attn");
+      });
+      return true;
+    }
+    let win = null;
+    try { win = window.open(parsed.href, "_blank", "noopener,noreferrer"); } catch {}
+    if (win) {
+      try { win.opener = null; } catch {}
+      try { win.focus?.(); } catch {}
+    }
+    return true;
+  }
   // macOS Chrome PWA standalone windows can silently drop or bury plain
   // <a href="https://..." target="_blank" rel="noopener noreferrer"> clicks on
   // out-of-scope URLs (#t13280). Open explicitly via window.open within the
@@ -26204,24 +28453,12 @@
     if (a.hasAttribute?.("download") || a.getAttribute?.("aria-disabled") === "true") return false;
     if (a.id === "fv-wide" || a.id === "lb-open" || a.id === "lb-dl") return false;
     const rawHref = (a.getAttribute?.("href") || "").trim();
-    if (!/^https?:\/\//i.test(rawHref)) return false;
-    let parsed;
-    try { parsed = new URL(rawHref, location.href); } catch { return false; }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const parsed = parseSafeExternalUrl(rawHref);
+    if (!parsed) return false;
     if (parsed.origin === location.origin && a.getAttribute?.("target") !== "_blank") return false;
     if (window.getSelection?.()?.toString()) return false;
     ev.preventDefault();
-    let win = null;
-    try { win = window.open(parsed.href, "_blank"); } catch {}
-    if (win) {
-      try { win.opener = null; } catch {}
-      try { win.focus?.(); } catch {}
-      return true;
-    }
-    Promise.resolve(copyText(parsed.href)).then((ok) => {
-      toast(ok ? tx("common.extLinkBlockedCopied", "浏览器拦截了外部窗口，已复制链接") : tx("common.extLinkBlocked", "未能打开外部链接，请右键选择在浏览器中打开"), "attn");
-    });
-    return true;
+    return openSafeExternalUrl(parsed.href);
   }
   document.addEventListener("click", (e) => {
     const a = e.target?.closest?.("a[href]");
@@ -29085,8 +31322,8 @@
   const THREAD_IGNORED_WORKERS = new Set(["", ROUTER, "you", "You", "你", "Collie", "collie", "定时", "Timer", "system", "router"]);
   function threadWorkerRank(status, ended) {
     if (ended || status === "gone" || status === "failed") return 4;
-    if (status === "blocked") return 0;
-    if (status === "working" || status === "starting") return 1;
+    if (status === "blocked" || status === "error") return 0;
+    if (status === "working" || status === "starting" || status === "retrying") return 1;
     if (status === "waiting") return 2;
     return 3;
   }
@@ -29283,8 +31520,9 @@
       const live = liveAgentByName.get(name) || null;
       const ended = w ? !!w.ended : !live;
       const status = ended
-        ? (w?.status === "failed" ? "failed" : "gone")
-        : (live?.status || w?.status || "unknown");
+        ? ((w?.status === "failed" || w?.status === "error") ? w.status : "gone")
+        : resolveEffectiveWorkerStatus(w, live);
+      const lastError = (status === "error" || status === "retrying") ? effectiveAgentLastError(live, w) : "";
       const pane = !ended ? (live?.pane_id || w?.pane_id || "") : "";
       const past = !pane ? (workerHist(name, w?.created_at || 0) || histByName.get(name)?.[0]?.h || null) : null;
       const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : "";
@@ -29301,6 +31539,7 @@
         label: cleanLabel(w?.label || live?.label || ""),
         task: w?.task || "",
         status,
+        last_error: lastError,
         ended,
         kind,
         pane,
@@ -29379,7 +31618,7 @@
       tdHeadEl?.classList?.toggle("has-workers", false);
       return;
     }
-    const sig = JSON.stringify(list.map((w) => [w.name, w.label || "", w.status, w.ended ? 1 : 0, w.href, w.kind]));
+    const sig = JSON.stringify(list.map((w) => [w.name, w.label || "", w.status, w.last_error || "", w.ended ? 1 : 0, w.href, w.kind]));
     if (!force && sig === tdWorkersSig && !tdWorkersEl.hidden) {
       tdHeadEl?.classList?.toggle("has-workers", true);
       return;
@@ -29393,8 +31632,8 @@
       const kindLabel = KIND_LABEL[w.kind] || w.kind || "";
       const metaTip = [w.name, kindLabel, stLabel].filter(Boolean).join(" · ");
       const goal = w.task ? extractGoalFromTask(w.task).goal : "";
-      const tip = goal && goal !== disp && goal !== w.name ? `${metaTip} — ${goal}` : metaTip;
-      const cls = `td-worker${w.ended ? " is-ended" : ""}${w.href ? "" : " is-static"}`;
+      const tip = w.last_error ? `${metaTip} — ${w.last_error}` : (goal && goal !== disp && goal !== w.name ? `${metaTip} — ${goal}` : metaTip);
+      const cls = `td-worker${w.ended ? " is-ended" : ""}${w.href ? "" : " is-static"}${w.status === "error" ? " is-error" : w.status === "retrying" ? " is-retrying" : ""}`;
       const inner = `<span class="dot ${esc(w.status)}" aria-hidden="true"></span><span class="td-worker-name">${esc(disp)}</span>`;
       if (w.href) {
         const act = w.isHist ? tx("drawer.workerViewRecord", "查看记录") : tx("drawer.workerOpenTerm", "打开终端");
@@ -29830,6 +32069,7 @@
         const itemSig = [
           k, m.id || "", at ? sepTime(at) : "", msgSig,
           hasPendingOpts ? 1 : 0, pickedSig, srvPickSig, m.id && m.id === openInlineDecisionId ? 1 : 0,
+          `av:${identityProfile.rev}:${peerAvatarVersion}`,
         ].join("\x1f");
         const renderActs = () => m.id
           ? `<div class="td-node-acts">
@@ -29851,7 +32091,7 @@
           render: () => {
             const avHtml = m.role === "user"
               ? `<span class="td-av user" aria-hidden="true">${ICON_TD_USER}</span>`
-              : `<span class="td-av collie" aria-hidden="true"><img src="/icon.svg" alt=""></span>`;
+              : `<span class="td-av collie" aria-hidden="true">${collieRowAvatarHTML(m)}</span>`;
             const tagHtml = isRoot
               ? `<span class="td-tag">${esc(tx("drawer.threadStartTag", "起点"))}</span>`
         : isBranch
@@ -30482,6 +32722,8 @@
   let wdScreenQueuedFrame = null;
   let wdScreenScrollRAF = 0;
   let wdScreenBufLines = 0;
+  let wdScreenSelecting = false;
+  let wdScreenCursorOffBottom = false;
 
   const setWorkerW = (w) => {
     const px = Math.round(w);
@@ -30856,6 +33098,8 @@
     wdPendingScreen = null;
     wdScreenFresh = true;
     wdScreenBufLines = 0;
+    wdScreenSelecting = false;
+    wdScreenCursorOffBottom = false;
     wdSize = { cols: 0, rows: 0 };
     if (wdJumpBtn) wdJumpBtn.hidden = true;
     if (wdTerm) {
@@ -30906,7 +33150,7 @@
     const fs = computeWdTermFontSize(wdSize.cols);
     const { fsChanged, cellStale } = applyWdTermFontSize(fs);
     const wantRows = desiredWdTermRows(wdScreenEl, wdSize.rows, cellStale, fs);
-    if (wdTerm.rows !== wantRows && !wdScreenWriting && wdPrevScreenLines) {
+    if (wdTerm.rows !== wantRows && !wdScreenWriting && !wdScreenSelecting && !wdTerm.hasSelection?.() && wdPrevScreenLines) {
       const replay = { text: wdPrevScreenLines.join("\n"), cols: wdSize.cols, rows: wdSize.rows };
       wdPrevScreenLines = null;
       drawWdScreen(replay, was ? { atBottom: true } : { atBottom: false, termLine: wdTerm.buffer?.active?.viewportY || 0 });
@@ -30926,7 +33170,14 @@
     wdTerm = new Terminal({
       cols, rows: initRows,
       fontFamily: css.getPropertyValue("--mono"), fontSize: initFs, lineHeight: 1.15,
-      cursorBlink: false, scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      cursorBlink: termCursorBlink(), scrollback: TERM_SCROLLBACK, allowTransparency: true, theme: termTheme(),
+      linkHandler: {
+        activate(ev, url) {
+          if (ev && typeof ev.button === "number" && ev.button !== 0) return;
+          if (wdTerm?.hasSelection?.()) return;
+          openSafeExternalUrl(url);
+        },
+      },
     });
     wdTerm.attachCustomWheelEventHandler((e) => {
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
@@ -30947,6 +33198,17 @@
         if (wdJumpBtn) wdJumpBtn.hidden = true;
         if (wdPendingScreen) { const p = wdPendingScreen; wdPendingScreen = null; drawWdScreen(p); }
       } else if (wdJumpBtn) wdJumpBtn.hidden = false;
+    });
+    bindTermUX(wdTerm, wdScreenEl, {
+      setSelecting: (v) => { wdScreenSelecting = v; },
+      isSelecting: () => wdScreenSelecting,
+      onClearSelection: () => {
+        if (wdPendingScreen && activeWorkerKey && curWdMode() === "screen") {
+          const p = wdPendingScreen;
+          wdPendingScreen = null;
+          drawWdScreen(p);
+        }
+      },
     });
     wdScreenEl.addEventListener("click", () => { if (!wdTerm.hasSelection()) wdTerm.focus(); });
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (wdTerm) wdTerm.options.theme = termTheme(); });
@@ -30999,7 +33261,7 @@
       }
       if (!wdTerm) return;
     }
-    if (!wdScreenFresh && wdTerm.hasSelection?.()) { wdPendingScreen = f; return; }
+    if (!wdScreenFresh && (wdScreenSelecting || wdTerm.hasSelection?.())) { wdPendingScreen = f; return; }
     if (wdScreenWriting && !restore) { wdScreenQueuedFrame = f; return; }
     const stick = restore ? !!restore.atBottom : (wdScreenFresh || wdScreenNearBottom());
     const raw = (f.text || "").replace(/\r\n/g, "\n").replace(/\r/g, "");
@@ -31032,8 +33294,8 @@
     const savedBuf = screenBufLines;
     screenBufLines = wdScreenBufLines;
     const delta = (!wdPrevScreenLines || needResize)
-      ? { kind: "full", out: "\x1b[?25l\x1b[?7l\x1b[0m" + lines.join("\r\n\x1b[0m"), bufLines: Math.min(visRows + TERM_SCROLLBACK, lines.length) }
-      : computeScreenDelta(wdPrevScreenLines, lines, visRows);
+      ? computeScreenDelta(null, lines, visRows, cols, f.cursor, false)
+      : computeScreenDelta(wdPrevScreenLines, lines, visRows, cols, f.cursor, wdScreenCursorOffBottom);
     screenBufLines = savedBuf;
     if (delta.kind === "full") {
       if (wdPrevScreenLines || needResize) wdTerm.reset();
@@ -31042,6 +33304,7 @@
     wdPrevScreenLines = lines;
     wdScreenFresh = false;
     wdScreenBufLines = delta.bufLines;
+    wdScreenCursorOffBottom = !!delta.cursorOffBottom;
     const applyScroll = () => {
       const buf = wdTerm?.buffer?.active;
       if (stick) {
@@ -31112,7 +33375,7 @@
     if (!wdLiveEl) return;
     wdPendingLive = null;
     const cachedLive = id ? wdLiveCache.get(id) : null;
-    const liveStatus = liveAgent?.status || supW?.status || "";
+    const liveStatus = resolveEffectiveWorkerStatus(supW, liveAgent);
     if (liveStatus === "working") {
       // Reserve the exact 35px bottom execution strip on Frame 0 (including mobile offscreen
       // .is-sheet-prep with 0 forced reflows) so #wd-thread never jumps up when SSE live arrives.
@@ -31161,7 +33424,7 @@
     wdPendingLive = null;
     if (activeWorkerKey && wdPaneId && curWdMode() === "chat") drawWdLive(next);
   }
-  function handleWdLiveEnded(fallbackTitle = "") {
+  function handleWdLiveEnded(fallbackTitle = "", endedStatus = "") {
     if (!activeWorkerKey) return false;
     const endedPane = wdPaneId || wdLastLivePaneId;
     clearWdLive(endedPane);
@@ -31172,7 +33435,11 @@
     wdLastLiveTitle = "";
     wdLastLivePaneId = "";
     closeWorkerDrawer();
-    toast(tx("worker.doneToast", "{title} 已完成", { title: doneTitle }));
+    if (endedStatus === "error" || endedStatus === "failed") {
+      toast(tx("worker.errorToast", "{title} 已出错", { title: doneTitle }));
+    } else {
+      toast(tx("worker.doneToast", "{title} 已完成", { title: doneTitle }));
+    }
     return true;
   }
   function drawWdLive(l) {
@@ -31231,41 +33498,61 @@
     if (wdPeekNoteEl && l.status === "blocked") setText(wdPeekNoteEl, tx("worker.peekBlocked", "等待你确认 · 请在上方审批"));
     if (wasHidden !== nextHidden || wasWorking || isBlockedAsk) stick(wdThreadEl, was);
   }
+  function clearWdModelDisplay(syncMenu = false) {
+    if (wdModelEl) {
+      wdModelEl._html = "";
+      wdModelEl._modelText = "";
+      wdModelEl.hidden = true;
+      wdModelEl.textContent = "";
+      wdModelEl.title = "";
+    }
+    wdMoreState.modelText = "";
+    if (syncMenu) syncWdMoreMenuInfo();
+  }
+  function resetWdModel(syncMenu = false) {
+    if (wdModelEl) wdModelEl._key = "";
+    clearWdModelDisplay(syncMenu);
+  }
+  function applyWdModelDisplay(disp) {
+    if (!wdModelEl) return;
+    if (disp.modelEffort) {
+      setHTML(wdModelEl, `<span class="wd-model-name">${esc(disp.modelMain)}</span><span class="wd-model-effort"> · ${esc(disp.modelEffort)}</span>`);
+    } else {
+      setText(wdModelEl, disp.modelMain);
+    }
+    wdModelEl._modelText = disp.modelStr;
+    wdModelEl.title = disp.modelStr;
+    wdModelEl.hidden = false;
+    wdMoreState.modelText = disp.modelStr;
+    syncWdMoreMenuInfo();
+  }
   async function renderWdModel(v, supW) {
     if (!wdModelEl) return;
     const run = v?.run || supW?.run;
-    const kind = v?.run ? v.kind : supW?.kind === "antigravity" ? "agy" : supW?.kind;
+    const kind = normModelKind(v?.run ? v.kind : supW?.kind);
     const machine = v?.run ? v.machine : supW?.machine;
     const key = run ? [v?.pane_id || supW?.name || "", kind, machine, ...run].join("|") : "";
     if (wdModelEl._key === key) return;
     wdModelEl._key = key;
     if (!key) {
-      wdModelEl.hidden = true;
-      wdModelEl.textContent = "";
-      wdMoreState.modelText = "";
-      syncWdMoreMenuInfo();
+      clearWdModelDisplay(true);
       return;
     }
-    let [model, effort] = run;
-    const own = !model;
-    const info = (v?.pane_id && hubOf(v.pane_id)) ? {} : await modelsFor(kind, machine || "").catch(() => ({}));
-    if (wdModelEl._key !== key) return;
-    if (own) model = info.default || "";
-    if (!effort && info.default_effort && effortsFor(info, kind, model).includes(info.default_effort)) effort = info.default_effort;
-    let name = (info.models || []).find((m) => m.id === model)?.label || model.split("/").pop();
-    const b = name.match(/^(.*\S)\s*\(([^)]+)\)$/);
-    if (b && EFFORT_LABEL[b[2].toLowerCase()]) { name = b[1]; effort ||= b[2].toLowerCase(); }
-    const modelMain = model ? name + (own ? tx("common.defaultParen", "（默认）") : "") : tx("common.defaultModel", "默认模型");
-    const modelEffort = effort ? tx("effort.prefix", "思考 {v}", { v: EFFORT_LABEL[effort] || effort }) : "";
-    const modelStr = modelEffort ? `${modelMain} · ${modelEffort}` : modelMain;
-    if (modelEffort) {
-      setHTML(wdModelEl, `<span class="wd-model-name">${esc(modelMain)}</span><span class="wd-model-effort"> · ${esc(modelEffort)}</span>`);
-    } else {
-      wdModelEl.textContent = modelMain;
+    const isPeer = !!(v?.pane_id && hubOf(v.pane_id));
+    const cachedInfo = isPeer ? {} : modelInfoResolved[kind + "@" + (machine || "")];
+    if (cachedInfo) {
+      applyWdModelDisplay(formatRunModelDisplay(run, kind, cachedInfo));
+      syncQuotaContext();
+      return;
     }
-    wdModelEl.hidden = false;
-    wdMoreState.modelText = modelStr;
-    syncWdMoreMenuInfo();
+    if (run[0]) {
+      applyWdModelDisplay(formatRunModelDisplay(run, kind, {}));
+    } else {
+      clearWdModelDisplay(true);
+    }
+    const info = await modelsFor(kind, machine || "").catch(() => ({}));
+    if (!activeWorkerKey || wdModelEl._key !== key) return;
+    applyWdModelDisplay(formatRunModelDisplay(run, kind, info));
     syncQuotaContext();
   }
   function syncWorkerDrawerMeta() {
@@ -31274,7 +33561,8 @@
     if (livePaneId && livePaneId !== wdPaneId) wdPaneId = livePaneId;
     if (past?.id) wdHistId = past.id;
     const kind = liveAgent?.kind || supW?.kind || past?.kind || "";
-    const status = liveAgent?.status || (supW?.ended ? (supW.status === "failed" ? "failed" : "gone") : supW?.status) || "gone";
+    const status = resolveEffectiveWorkerStatus(supW, liveAgent) || "gone";
+    const lastErr = (status === "error" || status === "retrying") ? effectiveAgentLastError(liveAgent, supW) : "";
     const isLive = !!liveAgent;
     const workerLbl = (liveAgent ? agentLabelOf(liveAgent) : "") || workerLabelOf(supW);
     const dispTitle = workerLbl || name || wdTaskTitle || (liveAgent ? title(liveAgent) : tx("worker.defaultTitle", "进行中任务"));
@@ -31286,7 +33574,7 @@
       clearWdLive(wdPaneId || wdLastLivePaneId);
       if (wdGoneEl) wdGoneEl.hidden = true;
       if (wdWasLive) {
-        handleWdLiveEnded(dispTitle);
+        handleWdLiveEnded(dispTitle, status);
         return;
       }
     }
@@ -31311,10 +33599,11 @@
     if (wdStatusEl) {
       const wantCls = "status " + status;
       if (wdStatusEl.className !== wantCls) wdStatusEl.className = wantCls;
+      if (wdStatusEl.title !== lastErr) wdStatusEl.title = lastErr;
       const stLabel = isLive
         ? (STATUS_LABEL[status] || status)
-        : (status === "failed" ? tx("st.execFailed", "执行失败") : tx("st.ended", "已结束"));
-      setHTML(wdStatusEl, `<span class="dot ${esc(status)}"></span>${esc(stLabel)}`);
+        : (status === "failed" ? tx("st.execFailed", "执行失败") : status === "error" ? tx("st.error", "出错") : tx("st.ended", "已结束"));
+      setHTML(wdStatusEl, `<span class="dot ${esc(status)}" aria-hidden="true"></span>${esc(stLabel)}`);
     }
     const rawCwd = liveAgent?.cwd || supW?.cwd || past?.cwd || "";
     const mach = liveAgent?.machine ?? supW?.machine ?? past?.machine ?? "";
@@ -31360,10 +33649,8 @@
     const cleanSummary = noteText && noteText.trim() !== dispTitle.trim() ? noteText : "";
     if (wdSummaryEl && wdSummaryTextEl) {
       if (wdSummaryEl.hidden !== !cleanSummary) wdSummaryEl.hidden = !cleanSummary;
-      if (cleanSummary) {
-        setText(wdSummaryTextEl, cleanSummary);
-        if (wdSummaryTextEl.title !== cleanSummary) wdSummaryTextEl.title = cleanSummary;
-      }
+      setText(wdSummaryTextEl, cleanSummary);
+      if (wdSummaryTextEl.title !== cleanSummary) wdSummaryTextEl.title = cleanSummary;
     }
     wdDrawer?.querySelector?.(".wd-top")?.classList?.toggle("has-summary", !!cleanSummary);
     wdMoreState.kindLabel = kl;
@@ -31372,9 +33659,9 @@
     wdMoreState.cwdText = cwdTxt;
     wdMoreState.rawCwd = rawCwd;
     wdMoreState.summaryText = cleanSummary;
-    if (wdModelEl && !wdModelEl.hidden && wdModelEl.textContent) {
-      wdMoreState.modelText = wdModelEl.textContent;
-    } else if (!liveAgent?.run && !supW?.run) {
+    if (wdModelEl && !wdModelEl.hidden && (wdModelEl._modelText || wdModelEl.textContent)) {
+      wdMoreState.modelText = wdModelEl._modelText || wdModelEl.textContent;
+    } else {
       wdMoreState.modelText = "";
     }
     syncWdMoreMenuInfo();
@@ -31691,19 +33978,34 @@
         }
         mountWdThread(msgs, emptyMsg, { cacheKey, rawSig: curRawSig, isAlive: alive, allowReveal: true });
       };
+      const showStartup = () => {
+        if (!alive() || wdThreadEl._msgs?.length) return;
+        clearSkel();
+        const task = resolveWorkerContext().supW?.task || "";
+        const paint = () => {
+          if (!alive() || wdThreadEl._msgs?.length) return;
+          renderStartupPlaceholder(wdThreadEl, task);
+        };
+        if (!isDesktopDrawerViewport() && isWdSlidePending()) {
+          scheduleAfterWdSlide(paint);
+        } else {
+          paint();
+        }
+      };
       wdStream.addEventListener("reset", () => { if (alive()) resetWdChatStateOnly(); });
+      wdStream.addEventListener("meta", (e) => {
+        if (!alive()) return;
+        const meta = JSON.parse(e.data);
+        if (meta && meta.structured === false) showStartup();
+      });
       wdStream.addEventListener("patch", (e) => alive() && showPane(applyPatch(wdThreadEl, JSON.parse(e.data))));
       wdStream.addEventListener("messages", (e) => {
         if (!alive()) return;
         showPane(JSON.parse(e.data));
       });
-      wdStream.addEventListener("log", (e) => {
+      wdStream.addEventListener("log", () => {
         if (!alive()) return;
-        clearSkel();
-        const txt = JSON.parse(e.data).text || "";
-        const was = nearBottom(wdThreadEl) || !wdThreadEl.childElementCount;
-        wdThreadEl.innerHTML = `<div class="fallback-note">${esc(tx("worker.fallbackTerm", "暂无结构化对话记录，显示实时终端输出"))}</div><pre class="termcard">${esc(cleanLog(txt))}</pre>`;
-        stick(wdThreadEl, was);
+        showStartup();
       });
       wdStream.addEventListener("live", (e) => alive() && drawWdLive(JSON.parse(e.data)));
       wdStream.addEventListener("gone", () => {
@@ -31899,6 +34201,7 @@
       disarmInterrupt("worker-more");
       closeWdMoreMenu();
       wdPeekMode = "";
+      resetWdModel();
     }
     activeWorkerKey = nextKey;
     wdWorkerName = worker;
@@ -32013,6 +34316,7 @@
     disarmInterrupt("worker");
     disarmInterrupt("worker-more");
     closeWdMoreMenu();
+    if (wdModelEl) wdModelEl._key = "";
     wdPeekMode = "";
     const ae = document.activeElement;
     if (ae && wdDrawer.contains?.(ae) && typeof ae.blur === "function") ae.blur();
@@ -32087,7 +34391,10 @@
     clearTimeout(wdHideTimer);
     const hideNow = () => {
       resetDrawerMotion(wdDrawer);
-      if (!activeWorkerKey) clearWdLive("", { keepCache: true });
+      if (!activeWorkerKey) {
+        clearWdLive("", { keepCache: true });
+        resetWdModel(true);
+      }
       if (wdGoneEl) wdGoneEl.hidden = true;
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;
@@ -32395,8 +34702,10 @@
   let _mdCurWorkerCandidates = null;
   function workerLinkStatus(w, a) {
     if (w) {
-      if (w.ended) return "ended";
+      if (w.ended) return (w.status === "error" || w.status === "failed") ? "error" : "ended";
       const st = workerStatus(w) || w.status || "";
+      if (st === "error") return "error";
+      if (st === "retrying") return "retrying";
       if (st === "blocked") return "blocked";
       if (st === "working" || st === "starting" || st === "running") return "working";
       if (st === "waiting") return "waiting";
@@ -32404,7 +34713,9 @@
       return "idle";
     }
     if (a) {
-      const st = a.status || "";
+      const st = effectiveAgentStatus(a) || "";
+      if (st === "error") return "error";
+      if (st === "retrying") return "retrying";
       if (st === "blocked") return "blocked";
       if (st === "working" || st === "starting" || st === "running") return "working";
       if (st === "waiting") return "waiting";
@@ -36471,6 +38782,36 @@
           btn.disabled = false;
         }
       }
+      if (act === "login-retry") {
+        // #t17158 (root cause #t17154): reuse the existing router restart —
+        // RestartRouter closes the stuck login workspace and relaunches a fresh
+        // process that reads the latest on-disk token; global delegation covers
+        // both the live #live card and the historical #super-thread card.
+        if (btn.dataset.busy === "1") return;
+        btn.dataset.busy = "1";
+        btn.disabled = true;
+        const retryLabel = btn.querySelector(".ask-login-retry-label");
+        const retryIdleLabel = retryLabel ? retryLabel.textContent : "";
+        if (retryLabel) retryLabel.textContent = tx("collie.askLoginRetryBusy", "正在重启，重连中…");
+        try {
+          await api("/api/super/router/restart", { method: "POST", body: {} });
+          toast(tx("collie.askLoginRetryDone", "已触发重启：卡住的登录进程将被结束并重拉，新进程读取最新登录态"));
+          api("/api/super").then((d) => {
+            sup = normSup(d);
+            renderSide();
+            renderRouterPendingBars();
+            if (view === "collie") renderSuper();
+          }).catch(() => {});
+          const retryCard = btn.closest(".ask, .ask-card");
+          if (retryCard) retryCard.dataset.loginRetried = "1";
+        } catch (err) {
+          toast(err.message, "attn");
+          if (retryLabel) retryLabel.textContent = retryIdleLabel;
+          btn.dataset.busy = "";
+          btn.disabled = false;
+        }
+        return;
+      }
       if (act === "logout") {
         await doLogout();
       }
@@ -36546,26 +38887,94 @@
     const ms = (state.machines || []).filter((m) => m.local ? state.ok : m.online);
     $("#l-machine-field").hidden = ms.length < 2;
     if (!ms.some((m) => m.id === pickMachine)) pickMachine = ms[0]?.id || "";
-    $("#l-machines").innerHTML = ms.map((m) => `<button type="button" class="${m.id === pickMachine ? "on" : ""}" data-m="${esc(m.id)}">
-      <span class="dot online"></span>${esc(m.name)}${m.local ? "<small>hub</small>" : ""}</button>`).join("");
+    $("#l-machines").innerHTML = ms.map((m) => {
+      const alias = String(m.alias || "").trim();
+      const raw = String(m.name || "").trim();
+      const rawDiffers = alias && raw && raw !== alias;
+      // Secondary line: raw hostname when an alias is set, otherwise the
+      // "hub" marker for this hub's own machine.
+      const sub = rawDiffers ? raw : (m.local ? "hub" : "");
+      return `<button type="button" class="${m.id === pickMachine ? "on" : ""}" data-m="${esc(m.id)}" title="${esc(rawDiffers ? tx("dev.renameRawTitle", "自定义名 · 原始名称：{name}（点击修改）", { name: raw }) : machineDisplay(m))}">
+      <span class="dot online"></span>${esc(machineDisplay(m))}${sub ? `<small>${esc(sub)}</small>` : ""}</button>`;
+    }).join("");
     markKinds();
+  }
+  let launchPluginsSeq = 0;
+  let launchKindUserPicked = false;
+  function renderLaunchPluginCards() {
+    const kindsBox = $("#kinds");
+    if (!kindsBox) return;
+    const prevChecked = $("input[name=kind]:checked")?.value || "";
+    kindsBox.querySelectorAll(".plugin-kind-card").forEach((el) => el.remove());
+    const shellCard = kindsBox.querySelector('input[name="kind"][value="shell"]')?.closest(".kind-card");
+    const plugins = standalonePluginsFor(pickMachine);
+    for (const p of plugins) {
+      const lbl = document.createElement("label");
+      lbl.className = "kind-card plugin-kind-card";
+      lbl.dataset.pluginKind = p.id;
+      const proto = String(p.protocol || "acp").toUpperCase();
+      lbl.title = p.installed
+        ? `${p.label || p.id} · ${proto} (${p.command})`
+        : tx("launch.missingTitle", "这台电脑上没装 {agent}", { agent: p.label || p.id });
+      lbl.innerHTML = `<input type="radio" name="kind" value="${esc(p.id)}"${prevChecked === p.id ? " checked" : ""}>${pluginGlyph(p)}<b>${esc(p.label || p.id)}</b><small data-cmd="${esc(p.id)}">${esc(p.id)}</small>`;
+      if (shellCard) kindsBox.insertBefore(lbl, shellCard);
+      else kindsBox.appendChild(lbl);
+    }
+    markKinds();
+  }
+  async function refreshLaunchPlugins(machine) {
+    const seq = ++launchPluginsSeq;
+    await loadAgentPlugins(machine || "", true);
+    if (seq !== launchPluginsSeq || machine !== pickMachine) return;
+    renderLaunchPluginCards();
+    if (!launchKindUserPicked) {
+      const wanted = store.get("kind", "claude");
+      const radio = $$("input[name=kind]").find((r) => r.value === wanted);
+      if (radio && !radio.disabled) {
+        radio.checked = true;
+      }
+    }
+    markKinds();
+    suggestName();
   }
   // Agents the chosen computer doesn't have can't be picked.
   function markKinds() {
     const have = (state.machines || []).find((m) => m.id === pickMachine)?.agents;
+    const plugins = standalonePluginsFor(pickMachine);
+    const pluginMap = new Map(plugins.map((p) => [p.id, p]));
+    const ovMap = (latestSettingsBase && latestSettingsBase.engine_overrides) || {};
     for (const r of $$("input[name=kind]")) {
       const k = r.value === "antigravity" ? "agy" : r.value;
       const card = r.closest(".kind-card"), small = card.querySelector("small");
       small.dataset.cmd ||= small.textContent;
-      const missing = Array.isArray(have) && k in AGENT_LABEL && !have.includes(k);
+      const plug = pluginMap.get(r.value);
+      if (plug) {
+        const missing = !plug.installed;
+        r.disabled = missing;
+        card.classList.toggle("missing", missing);
+        card.title = missing
+          ? tx("launch.missingTitle", "这台电脑上没装 {agent}", { agent: plug.label || plug.id })
+          : `${plug.label || plug.id} · ${String(plug.protocol || "acp").toUpperCase()} (${plug.command})`;
+        small.textContent = missing ? tx("launch.missingTag", "没装") : small.dataset.cmd;
+        continue;
+      }
+      const fileOv = builtinFileOverrideFor(k, pickMachine);
+      const settingsOv = ovMap[k] && ovMap[k].command ? ovMap[k] : null;
+      const hasOverrideInstalled = (fileOv && fileOv.installed) || !!settingsOv;
+      const missing = Array.isArray(have) && k in AGENT_LABEL && !have.includes(k) && !hasOverrideInstalled;
       r.disabled = missing;
       card.classList.toggle("missing", missing);
-      card.title = missing ? tx("launch.missingTitle", "这台电脑上没装 {agent}", { agent: AGENT_LABEL[k] }) : "";
-      small.textContent = missing ? tx("launch.missingTag", "没装") : small.dataset.cmd;
+      const overrideCmd = settingsOv?.command || (fileOv?.command || "");
+      const overrideCmdShort = overrideCmd ? (overrideCmd.split(/[\\/]/).filter(Boolean).pop() || overrideCmd) : "";
+      card.title = missing
+        ? tx("launch.missingTitle", "这台电脑上没装 {agent}", { agent: AGENT_LABEL[k] })
+        : (overrideCmd ? `${AGENT_LABEL[k] || k} (${overrideCmd})` : "");
+      small.textContent = missing ? tx("launch.missingTag", "没装") : (overrideCmdShort || small.dataset.cmd);
     }
-    if ($("input[name=kind]:checked")?.disabled) {
+    const curChecked = $("input[name=kind]:checked");
+    if (!curChecked || curChecked.disabled) {
       const first = $$("input[name=kind]").find((r) => !r.disabled);
-      if (first) { first.checked = true; first.dispatchEvent(new Event("change")); }
+      if (first) { first.checked = true; first.dispatchEvent(new Event("change", { bubbles: true })); }
     }
   }
   function resetDir() {
@@ -36579,21 +38988,27 @@
     pickMachine = b.dataset.m;
     store.set("machine", pickMachine);
     renderMachinePick();
+    renderLaunchPluginCards();
     resetDir();
     suggestName();
+    refreshLaunchPlugins(pickMachine);
   });
   function openLauncher() {
     nameTouched = false;
+    launchKindUserPicked = false;
     $("#launch-error").textContent = "";
     $("#l-prompt").value = "";
     pickMachine = store.get("machine", "");
     renderMachinePick();
+    renderLaunchPluginCards();
     const recent = store.get(recentKey(), []);
     cwdInput.value = recent[0] || "~";
-    const radio = $(`input[name=kind][value="${store.get("kind", "claude")}"]`);
+    const savedKind = store.get("kind", "claude");
+    const radio = $$("input[name=kind]").find((r) => r.value === savedKind);
     if (radio && !radio.disabled) radio.checked = true;
     markKinds();
     suggestName();
+    refreshLaunchPlugins(pickMachine);
     launchDirCtrl?.close();
     sheet.showModal();
     if (prefs.notify() && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
@@ -36611,7 +39026,12 @@
   });
   sheet.addEventListener("close", () => { closePick(); launchDirCtrl?.close(); });
   $("#new-btn").addEventListener("click", openLauncher);
-  $$("input[name=kind]").forEach((r) => r.addEventListener("change", suggestName));
+  $("#kinds").addEventListener("change", (e) => {
+    if (e.target && e.target.matches && e.target.matches("input[name=kind]")) {
+      if (e.isTrusted) launchKindUserPicked = true;
+      suggestName();
+    }
+  });
   nameInput.addEventListener("input", () => { nameTouched = true; });
   $("#launch-form").addEventListener("submit", async (e) => {
     if (e.submitter?.value !== "go") return;
@@ -37249,6 +39669,12 @@
     let stateSettled = false;
     let liveSt = null;
     const superP = api("/api/super").catch(() => null);
+    loadAgentPlugins("").then((rec) => {
+      if ((rec?.plugins || []).length) {
+        renderSide();
+        renderTarget();
+      }
+    }).catch(() => {});
     const stateP = api("/api/state").then((v) => {
       stateSettled = true;
       liveSt = v || null;
@@ -37324,6 +39750,10 @@
     loadExternal();
     clearInterval(extTimer);
     loadHistory();
+    // Custom nickname/avatar (#t17083) and Pals-synced peer avatars (#t17085).
+    // Fire-and-forget: each loader repaints its surfaces when the view lands.
+    loadIdentity();
+    loadPeerAvatarMap();
     // The hub answers the list from its own copy, so this is cheap.
     let tick = 0;
     extTimer = setInterval(() => { loadExternal(); if (++tick % 3 === 0) loadHistory(); }, 3000);
@@ -37379,7 +39809,7 @@
       el._settingsSig = "";
       el._devSig = "";
     };
-    for (const sel of ["#super-thread", "#crew", "#attention", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#collie-threads-list"]) {
+    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#collie-threads-list"]) {
       clearCache(sel);
     }
     $$("select").forEach((s) => { s._html = ""; });

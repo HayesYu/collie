@@ -308,7 +308,11 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			return
 		}
 		os.MkdirAll(filepath.Join(sp.routerDir(), "dreams"), 0o700)
-		if _, _, err := sp.s.startAgent(bg, "", kinds[kind], dreamName, sp.routerDir(), dreamLabel, args); err != nil {
+		dreamKind := kinds[kind]
+		if dreamKind == "" {
+			dreamKind = kind
+		}
+		if _, _, err := sp.s.startAgent(bg, "", dreamKind, dreamName, sp.routerDir(), dreamLabel, args); err != nil {
 			var he *HerdrError
 			if !(errors.As(err, &he) && he.Code == "agent_not_ready") {
 				fail(err)

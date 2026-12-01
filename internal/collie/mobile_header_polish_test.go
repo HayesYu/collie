@@ -78,11 +78,27 @@ assert.ok(
   "mobile crew chips must leave airy clearance around spinning indicator ring",
 );
 
-// 1e) Reply option buttons never prematurely truncate or break words mid-character on 390px
+// 1e) #t17116/#t17114: on 390px the option row wraps WHOLE capsules via
+//     flex-wrap and every capsule stays a single line (white-space:nowrap);
+//     an over-long label ellipsizes inside .reply-opt-txt (max 100% of the
+//     row) instead of wrapping inside the button into a fat deformed pill, and
+//     the trailing 「补充一句」 capsule can never be pushed/clipped off-screen.
 assert.ok(
-  /\.reply-opt\s*\{[\s\S]*?overflow:\s*visible;\s*text-overflow:\s*clip;\s*overflow-wrap:\s*break-word;\s*word-break:\s*normal;/.test(cssSrc),
-  ".reply-opt must wrap naturally with overflow:visible, text-overflow:clip, and overflow-wrap:break-word",
+  /\.reply-opts\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/.test(cssSrc),
+  ".reply-opts must be a flex-wrap row with align-items:center",
 );
+assert.ok(
+  /\.reply-opt\s*\{[\s\S]*?white-space:\s*nowrap;[\s\S]*?overflow:\s*hidden;[\s\S]*?text-overflow:\s*ellipsis;/.test(cssSrc),
+  ".reply-opt must stay single-line (nowrap) and ellipsize overflow instead of wrapping into a fat pill",
+);
+const optTxtBlock = cssSrc.match(/\.reply-opt-txt\s*\{[^}]*\}/)[0];
+assert.ok(
+  /min-width:\s*0/.test(optTxtBlock) && /max-width:\s*100%/.test(optTxtBlock)
+    && /white-space:\s*nowrap/.test(optTxtBlock) && /overflow:\s*hidden/.test(optTxtBlock)
+    && /text-overflow:\s*ellipsis/.test(optTxtBlock),
+  ".reply-opt-txt label span must shrink (min-width:0) and ellipsize on one line",
+);
+assert.ok(appSrc.includes('<span class="reply-opt-txt">'), "option template must wrap each label in .reply-opt-txt");
 assert.ok(!/\.reply-opt\s*\{[^}]*overflow-wrap:\s*anywhere/.test(cssSrc), ".reply-opt must not use overflow-wrap: anywhere which allows mid-word flex crushing");
 assert.ok(cssSrc.includes(".decision-wrap { margin: 2px 0 6px; display: grid; gap: 7px; min-width: 0; max-width: 100%; }"), ".decision-wrap must constrain grid width to prevent overflow");
 
@@ -305,8 +321,8 @@ const entry = {
   options: ["直接派人瘦身手机顶栏", "先把更新胶囊移进更多菜单再精简"],
 };
 const optsHtml = T.replyOptsMarkup(entry, 0, [entry], new Set(["e99"]));
-assert.ok(optsHtml.includes('data-opt="直接派人瘦身手机顶栏">直接派人瘦身手机顶栏</button>'));
-assert.ok(optsHtml.includes('data-opt="先把更新胶囊移进更多菜单再精简">先把更新胶囊移进更多菜单再精简</button>'));
+assert.ok(optsHtml.includes('data-opt="直接派人瘦身手机顶栏"><span class="reply-opt-txt">直接派人瘦身手机顶栏</span></button>'), "option label must render inside .reply-opt-txt (single-line contract)");
+assert.ok(optsHtml.includes('data-opt="先把更新胶囊移进更多菜单再精简"><span class="reply-opt-txt">先把更新胶囊移进更多菜单再精简</span></button>'), "second option label must render inside .reply-opt-txt");
 
 console.log("mobile header polish contracts ok");
 `

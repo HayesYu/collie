@@ -72,7 +72,7 @@
 <div id="app" class="app" hidden>
 
   <div class="side-scrim" id="side-scrim" aria-hidden="true"></div>
-  <aside class="side">
+  <aside class="side is-plan-a">
     <div class="side-full" id="side-full">
       <header class="side-head">
         <div class="brand-wrap">
@@ -90,23 +90,22 @@
       </header>
 
       <nav class="side-nav" data-i18n-aria="side.primaryNav" aria-label="主导航">
-        <a class="nav-item" id="nav-collie" href="#/collie">
+        <a class="nav-item nav-collie" id="nav-collie" href="#/collie">
           <span class="nav-ico"><img src="/icon.svg" alt=""></span>
           <span class="body"><div class="name" data-i18n="side.chatCollie">和 Collie 对话</div><div class="sub" id="nav-collie-sub" data-i18n="collie.st.asleep">休眠中</div></span>
           <span class="nav-right"><span class="count-pill attn" id="nav-pending" hidden></span><span class="dot" id="nav-collie-dot"></span></span>
         </a>
-        <a class="nav-item" id="nav-auto" href="#/auto" data-i18n-title="side.autoTitle" title="自动化 · 接入与定时">
-          <span class="nav-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 17h6M18 7h2M14 17h6"/><circle cx="16" cy="7" r="2"/><circle cx="12" cy="17" r="2"/></svg></span>
-          <span class="body"><div class="name" data-i18n="side.auto">自动化</div><div class="sub" id="nav-auto-sub" data-i18n="side.autoSubDefault">接入与定时</div></span>
-          <span class="nav-right"><span class="count-pill attn" id="nav-int-err" hidden></span><span class="count-pill" id="nav-queue" hidden></span></span>
+        <a class="nav-item nav-auto-slim" id="nav-auto" href="#/auto" data-i18n-title="side.autoTitle" title="自动化 · 接入与定时">
+          <span class="nav-ico-lite" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h10M4 17h6M18 7h2M14 17h6"/><circle cx="16" cy="7" r="2"/><circle cx="12" cy="17" r="2"/></svg></span>
+          <span class="body"><div class="name" data-i18n="side.auto">自动化</div></span>
+          <span class="nav-auto-right">
+            <span class="auto-meta" id="nav-auto-sub">接入与定时</span>
+            <span class="nav-right nav-auto-pills"><span class="count-pill attn" id="nav-int-err" hidden></span><span class="count-pill" id="nav-queue" hidden></span></span>
+          </span>
         </a>
       </nav>
 
       <div class="side-scroll">
-        <section class="group" id="attention-group" hidden>
-          <h2 data-i18n="side.needsYou">需要你</h2>
-          <ul class="list attn" id="attention"></ul>
-        </section>
         <details class="group" id="live-group" open>
           <summary data-i18n-lead="side.working"><h2>工作中 <span class="count" id="live-count"></span></h2></summary>
           <ul class="list" id="live-list"></ul>
@@ -129,7 +128,7 @@
         <button type="button" class="update-pill" id="update-all-btn" hidden></button>
         <div class="sf-row">
           <a class="foot-status" href="#/devices" id="nav-devices" data-i18n-title="side.manageDevices" title="管理电脑与连接">
-            <span class="conn" id="conn" aria-hidden="true"></span><span id="herdr-status" class="muted" data-i18n="common.connecting">connecting…</span><svg class="foot-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.25 3.75L10.5 8l-4.25 4.25"/></svg>
+            <span class="conn" id="conn" aria-hidden="true"></span><span id="herdr-status" class="foot-status-lbl"><span class="foot-dev-noun" data-i18n="side.devNoun">设备</span><span class="foot-dev-sep" aria-hidden="true">·</span><span class="foot-dev-cnt" id="herdr-dev-cnt">本机在线</span></span><svg class="foot-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.25 3.75L10.5 8l-4.25 4.25"/></svg>
           </a>
           <div class="sf-acts" role="group" data-i18n-aria="side.footerActsAria" aria-label="额度、狗友与设置">
             <button type="button" class="icon-btn sf-btn sf-quota-btn" id="nav-quota" aria-controls="quota-popover" aria-expanded="false" data-i18n-title="side.quota" data-i18n-aria="side.quota" title="订阅额度" aria-label="订阅额度">

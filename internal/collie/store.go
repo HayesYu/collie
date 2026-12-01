@@ -54,8 +54,10 @@ type Worker struct {
 	// Run is the model and effort it was launched with, settings' defaults
 	// applied; "" is the agent's own default. Nil for workers from before.
 	Run        *[2]string `json:"run,omitempty"`
-	Status     string     `json:"status"` // starting | working | idle | done | blocked | unknown | gone | failed
+	Status     string     `json:"status"` // starting | working | idle | done | blocked | error | retrying | unknown | gone | failed
 	Note       string     `json:"note,omitempty"`
+	LastError  string     `json:"last_error,omitempty"`
+	RetryCount int        `json:"retry_count,omitempty"`
 	LastReport string     `json:"last_report,omitempty"`
 	ReportAt   time.Time  `json:"report_at,omitempty"`
 	Ended      bool       `json:"ended,omitempty"`
@@ -98,12 +100,15 @@ func cleanWorkerLabel(s string) string {
 	return s
 }
 
-// DecisionPick records how the human resolved a Collie --opt decision card.
+// DecisionPick records how the human resolved a Collie --opt (or --check) card.
 type DecisionPick struct {
-	State   string    `json:"state"`          // picked | custom | dismissed
+	State   string    `json:"state"`          // picked | custom | dismissed | superseded | receded
 	Text    string    `json:"text,omitempty"` // picked option label or custom reply text
 	At      time.Time `json:"at"`
 	InPlace bool      `json:"in_place,omitempty"` // true when custom reply settled in-place without a main-bottom bubble
+	// By is the entry ID of the newer duplicate card that auto-superseded
+	// this one (State == superseded only), letting the receipt jump to it.
+	By string `json:"by,omitempty"`
 }
 
 // Entry is one line of the human-facing super-agent conversation.
@@ -188,6 +193,16 @@ type Policy struct {
 	Allow  []string `json:"allow,omitempty"`
 }
 
+// EngineLaunchOverride customizes the launch command, static args, environment,
+// and Herdr agent-detection hint for a built-in engine (e.g. a custom wrapper
+// script or local gateway launcher).
+type EngineLaunchOverride struct {
+	Command  string            `json:"command"`
+	Args     []string          `json:"args,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+	DetectAs string            `json:"detect_as,omitempty"`
+}
+
 type Settings struct {
 	RouterKind string   `json:"router_kind"`
 	RouterArgs []string `json:"router_args,omitempty"`
@@ -199,9 +214,15 @@ type Settings struct {
 	WorkerKind    string `json:"worker_kind"`
 	WorkerCwd     string `json:"worker_cwd"`
 	WorkerMachine string `json:"worker_machine"`
-	NotifyWebhook string `json:"notify_webhook,omitempty"`
+	// Optional per-engine launch command overrides keyed by canonical kind
+	// (e.g. "claude", "codex", "agy"). Empty/omitted uses built-in defaults.
+	EngineOverrides map[string]EngineLaunchOverride `json:"engine_overrides,omitempty"`
+	NotifyWebhook   string                          `json:"notify_webhook,omitempty"`
 	// Also send them from the hub's lark-cli (its bot, to whoever is logged in).
-	NotifyLark   bool   `json:"notify_lark,omitempty"`
+	NotifyLark bool `json:"notify_lark,omitempty"`
+	// AlwaysNotify keeps pushing through every configured channel even while the
+	// Web UI is open and visible (the default silence avoids duplicate alerts).
+	AlwaysNotify bool   `json:"always_notify,omitempty"`
 	NotifyLevel  string `json:"notify_level"` // quiet | normal
 	StallMinutes int    `json:"stall_minutes"`
 	// How long a chat reply should usually be, in characters (an English word counts as one).

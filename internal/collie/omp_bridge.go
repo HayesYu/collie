@@ -66,7 +66,7 @@ func (ompProvider) BuildACPArgs(cfg acpBridgeConfig) []string {
 	return ompACPArgs(cfg)
 }
 
-func (ompProvider) BuildEnv(base []string) []string {
+func (ompProvider) BuildEnv(base []string, _ acpBridgeConfig) []string {
 	return ompEnv(base)
 }
 

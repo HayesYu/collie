@@ -109,6 +109,58 @@ install_binary() {
 xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 systemd_env_val() { printf '%s' "$1" | tr -d '\r\n' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g'; }
 
+# merge_no_proxy <comma-list...>: merge comma-separated no_proxy entries
+# (whitespace trimmed, empties dropped, case-insensitive dedupe keeping the
+# first spelling/order) and always protect loopback. Idempotent: rerunning
+# with the same input yields the same string.
+merge_no_proxy() {
+  cur=${1:-}
+  out=""
+  while [ -n "$cur" ]; do
+    case "$cur" in
+      *,*) e=${cur%%,*}; cur=${cur#*,} ;;
+      *) e=$cur; cur="" ;;
+    esac
+    e=$(printf '%s' "$e" | tr -d '\r\n\t ')
+    if [ -z "$e" ]; then continue; fi
+    low_e=$(printf '%s' "$e" | tr 'A-Z' 'a-z')
+    low_out=$(printf '%s' "$out" | tr 'A-Z' 'a-z')
+    case ",$low_out," in
+      *",$low_e,"*) ;;
+      *) out="${out:+$out,}$e" ;;
+    esac
+  done
+  for lb in 127.0.0.1 localhost ::1; do
+    low_out=$(printf '%s' "$out" | tr 'A-Z' 'a-z')
+    case ",$low_out," in
+      *",$lb,"*) ;;
+      *) out="${out:+$out,}$lb" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# proxy_env_pairs: emit normalized KEY=VALUE lines for every non-empty proxy
+# variable in the current terminal (all 8 canonical names). When any endpoint
+# proxy is set, emit both no_proxy and NO_PROXY as the merged list that always
+# includes the loopback trio. Output is safe to feed into the unit/plist
+# escaping helpers; values are never re-evaluated.
+proxy_env_pairs() {
+  has=0
+  for k in http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY; do
+    eval 'v=${'"$k"':-}'
+    if [ -n "$v" ]; then
+      printf '%s=%s\n' "$k" "$v"
+      has=1
+    fi
+  done
+  if [ "$has" -eq 1 ]; then
+    np=$(merge_no_proxy "${no_proxy:-},${NO_PROXY:-}")
+    printf 'no_proxy=%s\n' "$np"
+    printf 'NO_PROXY=%s\n' "$np"
+  fi
+}
+
 has_systemd_user() {
   command -v systemctl >/dev/null 2>&1 || return 1
   if command -v timeout >/dev/null 2>&1; then
@@ -163,6 +215,18 @@ service() {
     args="    <string>$(xml "$BIN")</string>"
     for a in "$@"; do args="$args
     <string>$(xml "$a")</string>"; done
+    # Inherit the installing terminal's proxy variables into launchd's
+    # EnvironmentVariables; PATH stays first and loopback is protected.
+    env_dict="<key>PATH</key><string>$(xml "$path")</string>"
+    proxy_pairs=$(proxy_env_pairs)
+    while IFS= read -r pair; do
+      if [ -z "$pair" ]; then continue; fi
+      k=${pair%%=*}
+      v=${pair#*=}
+      env_dict="${env_dict}<key>$(xml "$k")</key><string>$(xml "$v")</string>"
+    done <<PROXY_PAIRS
+${proxy_pairs}
+PROXY_PAIRS
     unit="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
@@ -173,7 +237,7 @@ service() {
 $args
   </array>
   <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>$(xml "$path")</string></dict>
+  <dict>${env_dict}</dict>
   <key>WorkingDirectory</key><string>$(xml "$HOME")</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -215,20 +279,19 @@ $args
     quoted=""
     for a in "$@"; do quoted="${quoted} \"${a}\""; done
     env_lines="Environment=\"PATH=$(systemd_env_val "${path}")\""
-    for pair in \
-      "HTTP_PROXY:${HTTP_PROXY:-}" \
-      "HTTPS_PROXY:${HTTPS_PROXY:-}" \
-      "NO_PROXY:${NO_PROXY:-}" \
-      "http_proxy:${http_proxy:-}" \
-      "https_proxy:${https_proxy:-}" \
-      "no_proxy:${no_proxy:-}"; do
-      k=${pair%%:*}
-      v=${pair#*:}
-      if [ -n "${v}" ]; then
-        env_lines="${env_lines}
+    # Capture all 8 canonical proxy names from the installing terminal and
+    # normalize no_proxy (both cases) with the loopback guard. Rerunning the
+    # installer regenerates this unit and refreshes the values idempotently.
+    proxy_pairs=$(proxy_env_pairs)
+    while IFS= read -r pair; do
+      if [ -z "$pair" ]; then continue; fi
+      k=${pair%%=*}
+      v=${pair#*=}
+      env_lines="${env_lines}
 Environment=\"${k}=$(systemd_env_val "${v}")\""
-      fi
-    done
+    done <<PROXY_PAIRS
+${proxy_pairs}
+PROXY_PAIRS
     unit="[Unit]
 Description=Collie ${name}
 After=network-online.target

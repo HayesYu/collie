@@ -1,0 +1,528 @@
+package collie
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// workerRetryWait defines the exponential backoff delays before each automatic
+// retry of a worker turn that stopped on a transient model API error (max 2
+// automatic retries). Tests can override Super.workerRetryWaits per instance.
+var workerRetryWait = []time.Duration{15 * time.Second, 45 * time.Second}
+
+const (
+	defaultWorkerFastSettleDelay = 4 * time.Second
+	// workerRetryMark starts every automatic worker retry prompt. It intentionally
+	// contains no API error keywords so wrapped prompt lines on the terminal never
+	// self-trigger error detection, and serves as the screen-scan anchor.
+	workerRetryMark   = "[collie] Retrying after a temporary model interruption"
+	workerRetryPrompt = workerRetryMark + " — please continue your previous task from where you left off."
+)
+
+type workerAPIError struct {
+	Message   string
+	Retryable bool
+}
+
+type workerStatusOverlay struct {
+	Status    string
+	LastError string
+}
+
+// workerQuotaRe matches explicit model API, auth, quota, network, and HTTP
+// status errors emitted by agent CLIs. Kept generic and open-source neutral.
+var workerQuotaRe = regexp.MustCompile(`(?i)(usage limit|spending limit|free trial|limit reached|hit your( \w+)? limit|reached your( \w+)? limit|quota exceeded|exceeded your( current)? quota|resource.?exhausted|daily limit|rate.?limit(?:ed|_error)?\b|too many requests|credit balance|insufficient balance|out of credits|please run /login|run ['"]?(cursor-)?agent login['"]?|cursor login|not logged in|not authenticated|authentication required|authentication failed|unauthori[sz]ed|\bunauthenticated\b|\bpermission_denied\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|failed to initialize session services|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|api error(?::\s*\d{3})?|upstream stream error|stream error:\s*(?:unexpected status|.+)|failed_precondition|service[\s_-]+unavailable|bad[\s_-]+gateway|gateway[\s_-]+timeout|temporarily unavailable|overloaded(?:_error)?\b|connection reset(?:\s+by\s+peer)?|\beconnreset\b|unexpected status \d{3}|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:401|403|429|500|502|503|504|529)\b|\b(?:401\s+unauthorized|403\s+forbidden|429\s+too many requests|500\s+internal server error|502\s+bad gateway|503\s+service unavailable|504\s+gateway timeout|529\s+overloaded)\b|try again (?:at|in) |auth_unavailable|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?用完|配额不足|登录二维码已过期|请求频率过高|触发限流)`)
+
+// workerSummaryLeadRe identifies lines in a worker's assistant transcript that
+// are structured CLI/API error outputs rather than normal prose discussing
+// status codes or rate-limit implementations.
+var workerSummaryLeadRe = regexp.MustCompile(`(?i)^(?:api error\b|error(?:\s+from\b|\s*[:：])|fatal\s*[:：]|rpc error\b|grpc error\b|request failed\b|api request failed\b|an error occurred\b|upstream stream error\b|stream error\b|failed_precondition\b|resource_exhausted\b|unauthenticated\b|permission_denied\b|unavailable\b|service[\s_-]+unavailable\b|bad[\s_-]+gateway\b|gateway[\s_-]+timeout\b|too many requests\b|rate.?limit(?:ed|_error|\s+exceeded|\s+reached)?\b|overloaded(?:_error)?\b|connection reset\b|unexpected status\s+\d{3}\b|http(?:\s+error)?\s+(?:400|401|403|404|422|429|500|502|503|504|529)\b|status(?:\s+code)?[\s:=]+(?:400|401|403|404|422|429|500|502|503|504|529)\b|(?:401|403|429|500|502|503|504|529)\s+(?:unauthorized|forbidden|too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b|invalid api key\b|no api key\b|missing api key\b|invalid model\b|unsupported model\b|unknown model\b|model not found\b|authentication (?:failed|required)\b|not authenticated\b|not logged in\b|unauthori[sz]ed\b|quota exceeded\b|exceeded your\b|usage limit\b|spending limit\b|you'?ve hit your\b|you have reached your\b|credit balance\b|insufficient balance\b|out of credits\b|please run /login\b|auth_unavailable\b|failed to (?:call|connect|initialize|stream|send|complete)\b|\{"(?:type"\s*:\s*"error"|error"\s*:)|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?用完|配额不足|登录二维码已过期|请求频率过高|触发限流)`)
+
+// workerNonRetryableRe matches permanent auth, permission, model, precondition,
+// or quota errors that should fail immediately without backoff retries.
+var workerNonRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:400|401|403|404|422)\b|unexpected status\s*(?:400|401|403|404|422)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|422)\b|\b(?:401\s+unauthorized|403\s+forbidden)\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|please run /login|run ['"]?(cursor-)?agent login['"]?|cursor login|not logged in|not authenticated|authentication required|authentication failed|\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission_denied\b|token(?: has)? expired|auth_unavailable|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|invalid_request_error|usage limit|spending limit|free trial|limit reached|hit your( \w+)? limit|reached your( \w+)? limit|quota exceeded|exceeded your( current)? quota|daily limit|credit balance|insufficient balance|out of credits|failed to initialize session services|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?用完|配额不足|登录二维码已过期)`)
+
+// workerRetryableRe matches transient upstream, overload, rate-limit, and
+// transport errors eligible for bounded exponential-backoff retry.
+var workerRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:429|500|502|503|504|529)\b|unexpected status\s*(?:429|500|502|503|504|529)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:429|500|502|503|504|529)\b|\b(?:429|500|502|503|504|529)\b(?:\s*(?:too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded))?|upstream stream error|stream error|overloaded(?:_error)?\b|rate.?limit(?:ed|_error|\s+exceeded|\s+reached)?\b|too many requests|service[\s_-]+unavailable|\btemporarily unavailable\b|bad[\s_-]+gateway|gateway[\s_-]+timeout|connection reset(?:\s+by\s+peer)?|\beconnreset\b|broken pipe|unexpected eof|tls handshake timeout|deadline_exceeded|context deadline exceeded|request timed out|请求频率过高|触发限流)`)
+
+const workerLineTrimCutset = "⎿⏺●•✗✘⚠■│>❯ "
+
+func trimWorkerErrorLine(s string) string {
+	return strings.TrimSpace(strings.Trim(strings.TrimSpace(s), workerLineTrimCutset))
+}
+
+func hasExplicitErrorPrefix(line string) bool {
+	t := strings.TrimSpace(line)
+	for _, p := range []string{"⚠", "■", "✗", "✘", "⎿"} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyWorkerAPIError classifies a raw detected API error line as retryable
+// (transient 5xx/429/overload/stream/connection reset) or non-retryable
+// (401/403/auth/invalid model/quota/FAILED_PRECONDITION).
+func classifyWorkerAPIError(msg string) workerAPIError {
+	clean := clip(trimWorkerErrorLine(msg), 200)
+	if clean == "" {
+		return workerAPIError{}
+	}
+	// Permanent auth/model/quota failures never benefit from 15s/45s retries.
+	if workerNonRetryableRe.MatchString(clean) {
+		return workerAPIError{Message: clean, Retryable: false}
+	}
+	// Explicit transient HTTP 5xx/429, overload, stream, or connection resets.
+	if workerRetryableRe.MatchString(clean) {
+		return workerAPIError{Message: clean, Retryable: true}
+	}
+	// Other matched API errors (e.g. FAILED_PRECONDITION, RESOURCE_EXHAUSTED
+	// without rate-limit/429 context, generic API Error) fail immediately so the
+	// router can intervene instead of stalling.
+	return workerAPIError{Message: clean, Retryable: false}
+}
+
+// workerSummaryError checks whether a worker's last assistant transcript output
+// itself represents a model API error (for example an ERROR_MESSAGE entry
+// prefixed with "⚠ " or a standalone "API Error: 502 ..." response). Normal
+// work prose that merely discusses error codes or rate limits returns "".
+func workerSummaryError(summary string) string {
+	raw := strings.TrimSpace(summary)
+	if raw == "" || raw == "(no output captured)" {
+		return ""
+	}
+	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	// When lastAssistant falls back to raw terminal screen lines, anchor after
+	// any automatic retry prompt so an earlier turn's error never poisons a
+	// recovered turn.
+	anchor := 0
+	for i, l := range rawLines {
+		if strings.Contains(l, workerRetryMark) {
+			anchor = i + 1
+		}
+	}
+	var nonEmpty []string
+	for _, l := range rawLines[anchor:] {
+		if t := strings.TrimSpace(l); t != "" {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return ""
+	}
+	// If the raw fallback contains a normal (non-error) assistant reply line
+	// marked with a CLI response bullet (e.g. "⏺ All tests passed"), only inspect
+	// lines after it so an error from an earlier turn cannot overshadow recovery.
+	scanStart := 0
+	for i := len(nonEmpty) - 1; i >= 0; i-- {
+		line := nonEmpty[i]
+		if (strings.HasPrefix(line, "⏺") || strings.HasPrefix(line, "●")) && !workerQuotaRe.MatchString(trimWorkerErrorLine(line)) {
+			scanStart = i + 1
+			break
+		}
+	}
+	tail := nonEmpty[scanStart:]
+	if len(tail) == 0 {
+		return ""
+	}
+	// Transcript adapters (agy ERROR_MESSAGE, ACP error) prefix error entries
+	// with "⚠ "; any API error pattern inside such an entry is authoritative.
+	if hasExplicitErrorPrefix(tail[0]) {
+		joined := strings.Join(tail, " ")
+		if workerQuotaRe.MatchString(joined) {
+			return clip(trimWorkerErrorLine(tail[0]), 200)
+		}
+	}
+	// Inspect the trailing lines of the assistant output: if the turn ended with
+	// a structured CLI/API error line, catch it without false-positiving on
+	// narrative work summaries that mention status codes mid-sentence.
+	start := 0
+	if len(tail) > 4 {
+		start = len(tail) - 4
+	}
+	for i := start; i < len(tail); i++ {
+		line := tail[i]
+		trimmed := trimWorkerErrorLine(line)
+		if trimmed == "" || !workerQuotaRe.MatchString(trimmed) {
+			continue
+		}
+		if hasExplicitErrorPrefix(line) || workerSummaryLeadRe.MatchString(trimmed) {
+			return clip(trimmed, 200)
+		}
+	}
+	return ""
+}
+
+// agentStopLine scans the bottom of a worker's terminal after a turn for an
+// agent/API stop error, anchoring after any retry prompt and ignoring lines
+// that belong to a normal (non-error) assistant response.
+func agentStopLine(screen, summary string) string {
+	rawLines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
+	// Anchor after the latest retry prompt so a previous turn's error never
+	// leaks into a successful retry turn.
+	anchor := 0
+	for i, l := range rawLines {
+		if strings.Contains(l, workerRetryMark) {
+			anchor = i + 1
+		}
+	}
+	var tail []string
+	for _, l := range rawLines[anchor:] {
+		if t := strings.TrimSpace(l); t != "" {
+			tail = append(tail, t)
+		}
+	}
+	if len(tail) > 12 {
+		tail = tail[len(tail)-12:]
+	}
+	summaryIsErr := workerSummaryError(summary) != ""
+	// When summary is a normal assistant response and appears on screen, only
+	// scan lines strictly after it so earlier tool/error lines don't overshadow
+	// a clean reply (while still catching an error printed right after partial
+	// assistant output, e.g. "⏺ 正在读文件\n⎿ You've hit your usage limit").
+	scanStart := 0
+	if !summaryIsErr {
+		if normSum := lastNonEmptyLine(summary); len([]rune(normSum)) >= 4 {
+			cleanSum := trimWorkerErrorLine(normSum)
+			for i := len(tail) - 1; i >= 0; i-- {
+				cleanLine := trimWorkerErrorLine(tail[i])
+				if cleanLine != "" && (cleanLine == cleanSum || strings.Contains(cleanLine, cleanSum) || (len([]rune(cleanLine)) >= 8 && strings.Contains(summary, cleanLine))) {
+					scanStart = i + 1
+					break
+				}
+			}
+		}
+	}
+	for _, l := range tail[scanStart:] {
+		clean := trimWorkerErrorLine(l)
+		if clean == "" || !workerQuotaRe.MatchString(clean) {
+			continue
+		}
+		if !summaryIsErr && strings.Contains(summary, clean) {
+			continue
+		}
+		return clip(clean, 200)
+	}
+	return ""
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// workerAgentError reads the bottom of a worker's terminal after a turn:
+// what its agent printed when it gave up, or "".
+func (sp *Super) workerAgentError(ctx context.Context, w *Worker, summary string) string {
+	if w.PaneID == "" || sp.s == nil || sp.s.herdr == nil {
+		return ""
+	}
+	rr, err := sp.s.herdr.Read(ctx, w.PaneID, "recent", "text", 40)
+	if err != nil {
+		return ""
+	}
+	return agentStopLine(rr.Text, summary)
+}
+
+// detectWorkerAPIError inspects both the worker's last assistant transcript
+// output and the bottom of its terminal screen to catch model API errors and
+// classify whether exponential-backoff retry is appropriate.
+func (sp *Super) detectWorkerAPIError(ctx context.Context, w *Worker, summary string) workerAPIError {
+	if msg := workerSummaryError(summary); msg != "" {
+		return classifyWorkerAPIError(msg)
+	}
+	if msg := sp.workerAgentError(ctx, w, summary); msg != "" {
+		return classifyWorkerAPIError(msg)
+	}
+	return workerAPIError{}
+}
+
+func (sp *Super) retryWaits() []time.Duration {
+	if sp != nil && len(sp.workerRetryWaits) > 0 {
+		return sp.workerRetryWaits
+	}
+	return workerRetryWait
+}
+
+func (sp *Super) fastSettleDelay() time.Duration {
+	if sp != nil && sp.workerFastSettleDelay > 0 {
+		return sp.workerFastSettleDelay
+	}
+	return defaultWorkerFastSettleDelay
+}
+
+func (sp *Super) initWorkerRetryMapsLocked() {
+	if sp.workerRetryGen == nil {
+		sp.workerRetryGen = map[string]uint64{}
+	}
+	if sp.workerRetryTimers == nil {
+		sp.workerRetryTimers = map[string]*time.Timer{}
+	}
+	if sp.workerRetryInFlight == nil {
+		sp.workerRetryInFlight = map[string]bool{}
+	}
+	if sp.workerRetrySentAt == nil {
+		sp.workerRetrySentAt = map[string]time.Time{}
+	}
+	if sp.workerTurnAt == nil {
+		sp.workerTurnAt = map[string]time.Time{}
+	}
+	if sp.workerPromptAt == nil {
+		sp.workerPromptAt = map[string]time.Time{}
+	}
+}
+
+func (sp *Super) cancelWorkerRetryLocked(name string) {
+	if name == "" {
+		return
+	}
+	sp.initWorkerRetryMapsLocked()
+	sp.workerRetryGen[name]++
+	if t := sp.workerRetryTimers[name]; t != nil {
+		t.Stop()
+		delete(sp.workerRetryTimers, name)
+	}
+	delete(sp.workerRetryInFlight, name)
+	delete(sp.workerRetrySentAt, name)
+}
+
+func (sp *Super) cancelAllWorkerRetries() {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	for name, t := range sp.workerRetryTimers {
+		sp.workerRetryGen[name]++
+		if t != nil {
+			t.Stop()
+		}
+		delete(sp.workerRetryTimers, name)
+	}
+	clear(sp.workerRetryInFlight)
+	clear(sp.workerRetrySentAt)
+}
+
+func (sp *Super) scheduleWorkerRetryLocked(name string, wait time.Duration, errMsg string) {
+	sp.initWorkerRetryMapsLocked()
+	sp.workerRetryGen[name]++
+	gen := sp.workerRetryGen[name]
+	if prev := sp.workerRetryTimers[name]; prev != nil {
+		prev.Stop()
+	}
+	delete(sp.workerRetryInFlight, name)
+	delete(sp.workerRetrySentAt, name)
+	if wait < 0 {
+		wait = 0
+	}
+	sp.workerRetryTimers[name] = time.AfterFunc(wait, func() {
+		sp.runWorkerRetry(name, gen, errMsg)
+	})
+}
+
+func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
+	sp.mu.Lock()
+	if sp.workerRetryGen[name] != gen {
+		sp.mu.Unlock()
+		return
+	}
+	delete(sp.workerRetryTimers, name)
+	w := sp.st.Workers[name]
+	if w == nil || w.Ended || w.Hibernating || w.Status != "retrying" || sp.st.Settings.Paused {
+		sp.mu.Unlock()
+		return
+	}
+	sp.workerRetryInFlight[name] = true
+	retryAttempt := w.RetryCount
+	sp.mu.Unlock()
+
+	if sp.s == nil || sp.s.herdr == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := sp.s.herdr.Prompt(ctx, name, workerRetryPrompt)
+
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.workerRetryGen[name] != gen {
+		return
+	}
+	w = sp.st.Workers[name]
+	if w == nil || w.Ended || w.Hibernating || w.Status != "retrying" {
+		delete(sp.workerRetryInFlight, name)
+		return
+	}
+	if err != nil {
+		delete(sp.workerRetryInFlight, name)
+		var he *HerdrError
+		if errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
+			// Let the next tick observe the blocked/starting state instead of
+			// falsely failing it.
+			return
+		}
+		log.Printf("worker %s: auto-retry #%d prompt failed: %v", name, retryAttempt, err)
+		sp.failWorkerAPIErrorLocked(w, errMsg, "", retryAttempt)
+		return
+	}
+	now := time.Now()
+	sp.initWorkerRetryMapsLocked()
+	sp.workerRetrySentAt[name] = now
+	sp.workerTurnAt[name] = now
+	sp.touchWorkerActivityLocked(name, now, true)
+	sp.changed()
+}
+
+// failWorkerAPIErrorLocked transitions a worker into the explicit "error"
+// status, records its clipped last_error, emits a visible error timeline event,
+// and delivers a router trigger with the error summary so the router can take
+// over or switch to a fallback engine.
+func (sp *Super) failWorkerAPIErrorLocked(w *Worker, errMsg, summary string, retriesAttempted int) {
+	if w == nil {
+		return
+	}
+	sp.cancelWorkerRetryLocked(w.Name)
+	errMsg = clip(strings.TrimSpace(errMsg), 200)
+	if errMsg == "" {
+		errMsg = "model API error"
+	}
+	w.Status = "error"
+	w.LastError = errMsg
+	w.IdleSince = nil
+
+	retryNote := ""
+	evText := w.Name + " 出错了：" + errMsg
+	if retriesAttempted > 0 {
+		retryNote = fmt.Sprintf(" (after %d automatic retries)", retriesAttempted)
+		evText = fmt.Sprintf("%s 出错了（已自动重试 %d 次）：%s", w.Name, retriesAttempted, errMsg)
+	}
+	body := fmt.Sprintf(
+		"worker %s stopped on an error from its agent, not because it was done:\n%s%s\nLast message before it:\n%s\nIf this is a usage limit, a login, an invalid model or a persistent outage, hand the job to another kind of agent (spawn a fresh one with the brief and what this one got done; --resume only works with the same agent), then tell the human in one line what happened and who carries on.",
+		w.Name, errMsg, retryNote, orStr(strings.TrimSpace(summary), "(no output captured)"),
+	)
+	t := sp.ingestLocked("worker", w.Thread, w.Name, body, "", "", w.Name)
+	e := sp.addEntryLocked("event", w.Thread, evText, w.Name, "error")
+	if t != nil {
+		t.Entry = e.ID
+	}
+	sp.changed()
+}
+
+func (sp *Super) workerReportedSinceLocked(w *Worker, turnAt time.Time, now time.Time) bool {
+	if w == nil || w.ReportAt.IsZero() {
+		return false
+	}
+	if !turnAt.IsZero() {
+		return !w.ReportAt.Before(turnAt)
+	}
+	return now.Sub(w.ReportAt) <= 90*time.Second
+}
+
+// workerStatusOverrides returns active "error" / "retrying" status overlays
+// keyed by pane_id and worker name so GET /api/state never lets a raw herdr
+// "done"/"idle" pane status disguise a worker whose last turn ended on an API
+// error.
+func (sp *Super) workerStatusOverrides() (byPane, byName map[string]workerStatusOverlay) {
+	if sp == nil {
+		return nil, nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return nil, nil
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || (w.Status != "error" && w.Status != "retrying") {
+			continue
+		}
+		ov := workerStatusOverlay{Status: w.Status, LastError: w.LastError}
+		if w.PaneID != "" {
+			if byPane == nil {
+				byPane = map[string]workerStatusOverlay{}
+			}
+			byPane[w.PaneID] = ov
+		}
+		if w.Name != "" {
+			if byName == nil {
+				byName = map[string]workerStatusOverlay{}
+			}
+			byName[w.Name] = ov
+		}
+	}
+	return byPane, byName
+}
+
+func (sp *Super) workerStatusOverrideForPane(pane string) (workerStatusOverlay, bool) {
+	if sp == nil || pane == "" {
+		return workerStatusOverlay{}, false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return workerStatusOverlay{}, false
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || (w.Status != "error" && w.Status != "retrying") {
+			continue
+		}
+		if w.PaneID == pane || w.Name == pane {
+			return workerStatusOverlay{Status: w.Status, LastError: w.LastError}, true
+		}
+	}
+	return workerStatusOverlay{}, false
+}
+
+// noteWorkerPrompted records an interactive manual prompt to a worker pane
+// (e.g. via Web UI), cancelling any pending automatic retry and clearing a
+// previous error state so the fresh turn runs cleanly.
+func (sp *Super) noteWorkerPrompted(paneOrName string) {
+	if sp == nil || paneOrName == "" {
+		return
+	}
+	now := time.Now()
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return
+	}
+	var w *Worker
+	if cand := sp.st.Workers[paneOrName]; cand != nil && !cand.Ended {
+		w = cand
+	} else {
+		for _, cand := range sp.st.Workers {
+			if cand != nil && !cand.Ended && cand.PaneID == paneOrName {
+				w = cand
+				break
+			}
+		}
+	}
+	if w == nil {
+		return
+	}
+	sp.cancelWorkerRetryLocked(w.Name)
+	sp.initWorkerRetryMapsLocked()
+	sp.workerPromptAt[w.Name] = now
+	sp.workerTurnAt[w.Name] = now
+	if w.Status == "error" || w.Status == "retrying" {
+		w.Status = "idle"
+		w.LastError = ""
+		w.RetryCount = 0
+		sp.changed()
+	} else if w.RetryCount > 0 || w.LastError != "" {
+		w.LastError = ""
+		w.RetryCount = 0
+		sp.changed()
+	}
+}

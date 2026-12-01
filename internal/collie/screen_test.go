@@ -16,7 +16,7 @@ import (
 
 // Real screens from claude 2.1 on herdr 0.8, which reports both as "idle".
 const idleClaude = `           Claude Code v2.1.325
- ▐▛███▛█   llmbox-2/seed-evolving[1m]
+ ▐▛███▛█   gateway-model/demo-model[1m]
 ▝▜██████▀  API Usage Billing
  ▝▝   ▝▝   /…/home/u/.collie/router
 

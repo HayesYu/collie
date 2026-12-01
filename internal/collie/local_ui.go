@@ -1,15 +1,21 @@
 package collie
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -20,21 +26,38 @@ const defaultLocalUI = "127.0.0.1:17788"
 // nodeUI is this node's local UI address, told to the hub when connecting.
 var nodeUI string
 
-// startLocalUI makes the hub's web UI available at http://127.0.0.1:<port> on
-// this computer, and returns that address ("" if it isn't serving). Browsers
-// treat 127.0.0.1 as a secure origin, so Chrome offers "Install Collie" (a
-// Dock app) and notifications work, which they don't on the hub's plain-HTTP
-// LAN address. Each browser still signs in on its own; this only forwards.
-func startLocalUI(ctx context.Context, addr, hub string) string {
-	if addr == "" || addr == "off" {
-		return ""
+// localUICookieMaxAge mirrors the hub's paired-browser cookie lifetime.
+const localUICookieMaxAge = 365 * 24 * time.Hour
+
+// localUIProxy forwards the hub's web UI to the node's loopback browser and
+// completes a passwordless session exchange. The node already authenticates to
+// the hub with its machine token (node.json); on the first HTML navigation
+// from a loopback browser it exchanges that identity for a browser session
+// token and plants it as an HttpOnly cookie on the response. The browser the
+// installer auto-opens at 127.0.0.1:17788 therefore boots straight into the
+// main UI with no second pairing code. The session secret never enters the URL,
+// browser history or process arguments.
+type localUIProxy struct {
+	hub        string
+	machineTok string
+	client     *http.Client
+	proxy      *httputil.ReverseProxy
+
+	exchangeMu sync.Mutex // serializes token exchange (single-flight)
+	mu         sync.Mutex
+	uiToken    string // cached browser session token, persisted in node.json
+}
+
+func newLocalUIProxy(hub, machineTok, uiToken string, target *url.URL) *localUIProxy {
+	p := &localUIProxy{
+		hub:        strings.TrimRight(hub, "/"),
+		machineTok: machineTok,
+		uiToken:    uiToken,
+		// Dial the hub directly, like pairNode: a sandbox http_proxy usually
+		// cannot reach a private-network hub and answers 502.
+		client: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}},
 	}
-	target, err := url.Parse(hub)
-	if err != nil || target.Host == "" {
-		log.Printf("本机界面：hub 地址不对（%q）", hub)
-		return ""
-	}
-	proxy := &httputil.ReverseProxy{
+	p.proxy = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Header.Del("X-Forwarded-For")
@@ -44,7 +67,7 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			msg := "连不上 hub（" + hub + "）：" + err.Error()
+			msg := "连不上 hub（" + p.hub + "）：" + err.Error()
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": msg})
 				return
@@ -54,6 +77,132 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 			w.Write([]byte(msg + "\n"))
 		},
 	}
+	return p
+}
+
+// ServeHTTP bootstraps a loopback browser session for a fresh HTML navigation
+// that carries no Collie cookie, then forwards the request to the hub.
+func (p *localUIProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.shouldBootstrap(r) {
+		if tok, err := p.exchangeUIToken(r.Context()); err != nil {
+			// Degrade to the ordinary login/pair gate rather than failing the page.
+			log.Printf("本机界面：免配对会话换取失败，回退到配对/登录页：%v", err)
+		} else if tok != "" {
+			http.SetCookie(w, &http.Cookie{
+				Name:     cookieName,
+				Value:    tok,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+				MaxAge:   int(localUICookieMaxAge / time.Second),
+				Expires:  time.Now().Add(localUICookieMaxAge),
+			})
+			log.Printf("本机界面：已为 %s 完成免配对会话", r.RemoteAddr)
+		}
+	}
+	p.proxy.ServeHTTP(w, r)
+}
+
+// shouldBootstrap limits the passwordless exchange to top-level HTML
+// navigations arriving over loopback Hosts. A LAN-exposed UI (--ui 0.0.0.0)
+// or a DNS-rebinding request carrying a foreign Host keeps the ordinary
+// unauthenticated proxy plus the explicit ?pair= flow.
+func (p *localUIProxy) shouldBootstrap(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+		return false
+	}
+	if !strings.Contains(r.Header.Get("Accept"), "text/html") {
+		return false
+	}
+	if _, err := r.Cookie(cookieName); err == nil {
+		return false // browser already holds a session cookie
+	}
+	return isLoopbackHost(r.Host)
+}
+
+// exchangeUIToken calls the hub's node-local-session endpoint with the node's
+// machine token. The persisted ui_token is offered for reuse so the hub keeps
+// one browser device per node install; a newly minted token is persisted back
+// to node.json (0600). Concurrent callers are serialized and share the result.
+func (p *localUIProxy) exchangeUIToken(ctx context.Context) (string, error) {
+	p.exchangeMu.Lock()
+	defer p.exchangeMu.Unlock()
+	p.mu.Lock()
+	existing := p.uiToken
+	p.mu.Unlock()
+
+	body, _ := json.Marshal(map[string]string{"ui_token": existing})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.hub+"/api/node/local-session", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+p.machineTok)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	var out struct {
+		Token string `json:"token"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(raw, &out) != nil {
+		return "", fmt.Errorf("hub returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if resp.StatusCode != http.StatusOK || out.Token == "" {
+		if out.Error != "" {
+			return "", errors.New(out.Error)
+		}
+		return "", fmt.Errorf("hub returned status %d", resp.StatusCode)
+	}
+	p.mu.Lock()
+	p.uiToken = out.Token
+	p.mu.Unlock()
+	if existing != out.Token {
+		persistNodeUIToken(out.Token)
+	}
+	return out.Token, nil
+}
+
+// persistNodeUIToken stores the browser session token next to the machine
+// token in node.json, under the same 0600 trust boundary.
+func persistNodeUIToken(tok string) {
+	cfg, ok := loadNodeConfig()
+	if !ok {
+		return
+	}
+	cfg.UIToken = tok
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(nodeConfigPath(), b, 0o600); err != nil {
+		log.Printf("本机界面：保存会话 token 失败：%v", err)
+	}
+}
+
+// startLocalUI makes the hub's web UI available at http://127.0.0.1:<port> on
+// this computer, and returns that address ("" if it isn't serving). Browsers
+// treat 127.0.0.1 as a secure origin, so Chrome offers "Install Collie" (a
+// Dock app) and notifications work, which they don't on the hub's plain-HTTP
+// LAN address. The proxy also performs the loopback passwordless session
+// exchange (see localUIProxy), so the page the installer opens needs no
+// second pairing code.
+func startLocalUI(ctx context.Context, addr string, cfg nodeConfig) string {
+	if addr == "" || addr == "off" {
+		return ""
+	}
+	target, err := url.Parse(cfg.Hub)
+	if err != nil || target.Host == "" {
+		log.Printf("本机界面：hub 地址不对（%q）", cfg.Hub)
+		return ""
+	}
+	handler := http.Handler(newLocalUIProxy(cfg.Hub, cfg.Token, cfg.UIToken, target))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil && addr == defaultLocalUI && (errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EAFNOSUPPORT) || !hasIPv4Loopback()) {
 		if ln6, err6 := net.Listen("tcp", "[::1]:17788"); err6 == nil {
@@ -66,8 +215,8 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 	}
 	tcp := ln.Addr().(*net.TCPAddr)
 	local := "http://" + localDialAddr(tcp, hasIPv4Loopback)
-	log.Printf("本机界面：%s （转发到 %s；在 Chrome 里可以安装成 app）", local, hub)
-	hs := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+	log.Printf("本机界面：%s （转发到 %s；在 Chrome 里可以安装成 app）", local, cfg.Hub)
+	hs := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 2*time.Second)

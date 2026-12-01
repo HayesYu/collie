@@ -112,11 +112,19 @@ func localAgents(home string, wait bool) []string {
 	return c.list
 }
 
-// agentMissing says why kind (herdr's: claude, codex, agy, doubao, cursor, pi, omp) can't
+// agentMissing says why kind (herdr's built-in kinds or a local plugin id) can't
 // start on machine, or nil. A list that isn't known yet lets it try.
 func (s *Server) agentMissing(machine, kind string) error {
 	name := agentNames[kind]
 	if name == "" {
+		if machine == "" {
+			if p := s.localStandalonePlugin(kind); p != nil {
+				if resolvePluginCommand(p.Command, s.home) != "" {
+					return nil
+				}
+				return fmt.Errorf("这台电脑上没装 %s（找不到 %s 命令）", p.Label, p.Command)
+			}
+		}
 		return nil
 	}
 	bin := binForKind(kind)
@@ -127,10 +135,21 @@ func (s *Server) agentMissing(machine, kind string) error {
 			}
 			return fmt.Errorf("找不到可执行的 Claude SG 启动器：%s", claudeSGLauncher())
 		}
+		if ov, _, ok := s.effectiveEngineOverride(kind); ok && strings.TrimSpace(ov.Command) != "" {
+			if resolvePluginCommand(ov.Command, s.home) != "" {
+				return nil
+			}
+			return fmt.Errorf("这台电脑上找不到 %s 的自定义启动命令（%s）", name, ov.Command)
+		}
 		if findBin(bin, s.home) != "" {
 			return nil
 		}
 		return fmt.Errorf("这台电脑上没装 %s（找不到 %s 命令）", name, bin)
+	}
+	// When a hub-wide Settings override is configured for this built-in kind,
+	// let the remote shell resolve the override command directly.
+	if ov, src, ok := s.effectiveEngineOverride(kind); ok && src == "settings" && strings.TrimSpace(ov.Command) != "" {
+		return nil
 	}
 	m, err := s.herdr.machine(machine)
 	if err != nil || m.Agents == nil || slices.Contains(m.Agents, kind) {

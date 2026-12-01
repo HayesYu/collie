@@ -482,3 +482,159 @@ esac
 		t.Fatalf("generated plist missing Interactive ProcessType:\n%s", string(plistBytes))
 	}
 }
+
+// TestInstallScriptProxyEnvironmentCapture locks the #t17134 installer
+// behavior: the service generator captures all eight canonical proxy variables
+// from the terminal running install.sh, escapes values safely, and always merges
+// the loopback trio into both no_proxy spellings. Reruns with the same
+// environment must produce an identical unit/plist (idempotent refresh).
+// Values here are generic fake proxies — never real infrastructure addresses.
+func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
+	t.Parallel()
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "docs", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-n", scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n docs/install.sh failed: %v\n%s", err, string(out))
+	}
+
+	writeProxyStub := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("#!/bin/sh\necho collie v0.0-proxy-test\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unitBlock := func(out string) string {
+		start := strings.Index(out, "[Unit]")
+		end := strings.Index(out, "WantedBy=default.target")
+		if start < 0 || end < 0 || end < start {
+			return ""
+		}
+		return out[start : end+len("WantedBy=default.target")]
+	}
+
+	t.Run("linux_systemd", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS != "linux" {
+			t.Skip("Linux systemd unit generation test")
+		}
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "bin")
+		stubBin := filepath.Join(tmp, "collie-stub")
+		if err := os.MkdirAll(homeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProxyStub(t, stubBin)
+
+		runDry := func() string {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", scriptPath, "hub")
+			cmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"HOME=" + homeDir,
+				"COLLIE_BIN_DIR=" + binDir,
+				"COLLIE_BINARY=" + stubBin,
+				"COLLIE_DRY_SERVICE=1",
+				"COLLIE_NO_HERDR=1",
+				"COLLIE_NO_OPEN=1",
+				"http_proxy=http://proxy.example.com:3128",
+				"ALL_PROXY=socks5://proxy.example.com:1080",
+				"NO_PROXY=example.com, 127.0.0.0/8",
+				"no_proxy=",
+				"HTTP_PROXY=",
+				`HTTPS_PROXY=http://proxy.example.com:8080?x="q"\y%z`,
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("dry install.sh failed: %v\n%s", err, string(out))
+			}
+			return string(out)
+		}
+
+		first := runDry()
+		unit := unitBlock(first)
+		if unit == "" {
+			t.Fatalf("systemd unit block not found in output:\n%s", first)
+		}
+		for _, want := range []string{
+			`Environment="http_proxy=http://proxy.example.com:3128"`,
+			`Environment="ALL_PROXY=socks5://proxy.example.com:1080"`,
+			// systemd value escaping: quote -> \", backslash -> \\, percent -> %%.
+			`Environment="HTTPS_PROXY=http://proxy.example.com:8080?x=\"q\"\\y%%z"`,
+			`Environment="no_proxy=example.com,127.0.0.0/8,127.0.0.1,localhost,::1"`,
+			`Environment="NO_PROXY=example.com,127.0.0.0/8,127.0.0.1,localhost,::1"`,
+		} {
+			if !strings.Contains(unit, want) {
+				t.Errorf("generated unit missing %q\nunit:\n%s", want, unit)
+			}
+		}
+		// The empty uppercase HTTP_PROXY must not produce an empty Environment line.
+		if strings.Contains(unit, `Environment="HTTP_PROXY="`) {
+			t.Errorf("empty HTTP_PROXY must be skipped:\n%s", unit)
+		}
+		// Idempotent refresh: a second dry run with the same env is identical.
+		second := unitBlock(runDry())
+		if second == "" {
+			t.Fatal("second run unit block missing")
+		}
+		if second != unit {
+			t.Fatalf("installer proxy unit not idempotent:\nfirst:\n%s\nsecond:\n%s", unit, second)
+		}
+	})
+
+	t.Run("darwin_plist", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		binDir := filepath.Join(tmp, "bin")
+		mockDir := filepath.Join(tmp, "mock")
+		stubBin := filepath.Join(tmp, "collie-stub")
+		for _, d := range []string{homeDir, mockDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeProxyStub(t, stubBin)
+		unameStub := "#!/bin/sh\ncase \"${1:-}\" in\n  -s) echo Darwin ;;\n  -m) echo arm64 ;;\n  *) echo Darwin ;;\nesac\n"
+		if err := os.WriteFile(filepath.Join(mockDir, "uname"), []byte(unameStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", scriptPath, "hub")
+		cmd.Env = []string{
+			"PATH=" + mockDir + ":" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"COLLIE_BIN_DIR=" + binDir,
+			"COLLIE_BINARY=" + stubBin,
+			"COLLIE_DRY_SERVICE=1",
+			"COLLIE_NO_HERDR=1",
+			"COLLIE_NO_OPEN=1",
+			"http_proxy=http://proxy.example.com:3128",
+			"HTTPS_PROXY=http://proxy.example.com:8080",
+			"NO_PROXY=example.com",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("darwin dry install.sh failed: %v\n%s", err, string(out))
+		}
+		plist := string(out)
+		for _, want := range []string{
+			`<key>EnvironmentVariables</key>`,
+			`<key>PATH</key><string>`,
+			`<key>http_proxy</key><string>http://proxy.example.com:3128</string>`,
+			`<key>HTTPS_PROXY</key><string>http://proxy.example.com:8080</string>`,
+			`<key>no_proxy</key><string>example.com,127.0.0.1,localhost,::1</string>`,
+			`<key>NO_PROXY</key><string>example.com,127.0.0.1,localhost,::1</string>`,
+		} {
+			if !strings.Contains(plist, want) {
+				t.Errorf("generated plist missing %q\nplist output:\n%s", want, plist)
+			}
+		}
+	})
+}

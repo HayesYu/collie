@@ -177,13 +177,25 @@ func enterBridgeRawMode() (func(), bool) {
 	}, true
 }
 
+func peekBridgeCollieHome(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--collie-home" && i+1 < len(args) {
+			return strings.TrimSpace(args[i+1])
+		}
+		if strings.HasPrefix(args[i], "--collie-home=") {
+			return strings.TrimSpace(strings.TrimPrefix(args[i], "--collie-home="))
+		}
+	}
+	return ""
+}
+
 func runBridge(args []string) {
 	if len(args) > 0 && args[0] == "claude-sg" {
 		runClaudeSGBridge(args[1:])
 		return
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|claude-sg> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|claude-sg|plugin-id> [flags]")
 		os.Exit(2)
 	}
 	kind := args[0]
@@ -194,9 +206,17 @@ func runBridge(args []string) {
 		runPiBridgeCLI(args[1:])
 		return
 	}
+	home, _ := os.UserHomeDir()
 	provider := acpProviderFor(kind)
 	if provider == nil {
-		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|claude-sg> [flags]")
+		chome := peekBridgeCollieHome(args[1:])
+		if chome == "" {
+			chome = collieDir()
+		}
+		provider = pluginACPProviderForKind(kind, chome, home)
+	}
+	if provider == nil {
+		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|claude-sg|plugin-id> [flags]")
 		os.Exit(2)
 	}
 	cfg, err := parseACPBridgeArgs(args[1:], provider.BinFlag())
@@ -210,9 +230,8 @@ func runBridge(args []string) {
 	if cfg.CollieHome == "" {
 		cfg.CollieHome = collieDir()
 	}
-	home, _ := os.UserHomeDir()
 	if cfg.Bin == "" {
-		cfg.Bin = findBin(provider.BinName(), home)
+		cfg.Bin = resolvePluginCommand(provider.BinName(), home)
 	}
 	if cfg.Bin == "" {
 		fmt.Fprintf(os.Stderr, "%s fatal: %s command not found in PATH\n", provider.LogPrefix(), provider.BinName())

@@ -479,7 +479,7 @@ assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), wantLiveOrder, "initial
 assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveOrder, "initial #rail-live must match created_at DESC");
 assert.equal(getEl("#live-count").textContent, "3/5 在跑", "#live-count still counts working/waiting/starting as busy");
 assert.deepEqual(dotStatusByHref(getEl("#live-list").innerHTML), {
-  "w5:p1": "done", "w3:p1": "starting", "w4:p1": "waiting", "claude-901": "blocked", "w2:p1": "working",
+  "w5:p1": "unread-done", "w3:p1": "starting", "w4:p1": "waiting", "claude-901": "blocked", "w2:p1": "working",
 });
 
 // Round 2: flip statuses completely + bump external updated + refresh topics + reverse input arrays
@@ -493,22 +493,36 @@ assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), wantLiveOrder, "status 
 assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveOrder, "status & output transitions must NEVER reorder #rail-live");
 assert.equal(getEl("#live-count").textContent, "3/5 在跑");
 assert.deepEqual(dotStatusByHref(getEl("#live-list").innerHTML), {
-  "w5:p1": "working", "w3:p1": "idle", "w4:p1": "working", "claude-901": "working", "w2:p1": "done",
-}, "status dots must reflect latest statuses in place");
+  "w5:p1": "working", "w3:p1": "idle", "w4:p1": "working", "claude-901": "working", "w2:p1": "unread-done",
+}, "status dots must reflect latest statuses in place (fresh done rows use the Plan A unread-done dot)");
 
-// Round 3: herdr pane transitions working -> blocked -> working:
-// #attention orders blocked panes by created_at DESC, #rail-live keeps exact creation-time slot with zero icon jump,
-// and unblocking restores the pane to its exact original slot in #live-list.
+// Round 3: herdr pane transitions working -> blocked -> working (Plan A):
+// blocked panes are pinned to the TOP of #live-list (among themselves kept in
+// created_at DESC order: w4 before w2) with the restrained amber is-blocked row
+// + 等你确认 cue; the stream below keeps its exact creation-time slots; the
+// 54px #rail-live keeps the full merged creation order with zero icon jump;
+// unblocking restores every pane to its exact original slot in #live-list.
 const r3 = { "w2:p1": "blocked", "w3:p1": "idle", "w4:p1": "blocked", "w5:p1": "done" };
 T.setState({ ok: true, agents: makeAgents(r3), shells: [], machines: [{ id: "", name: "devbox", local: true, online: true }] });
 T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: makeWorkers(r3) });
 T.setExt(makeExt("working", 105));
 T.renderSide();
 
-assert.deepEqual(hrefIds(getEl("#attention").innerHTML), ["w4:p1", "w2:p1"], "#attention sorts blocked agents by created_at DESC");
-assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), ["w5:p1", "w3:p1", "claude-901"], "remaining #live-list items keep exact relative order");
+const live3Html = getEl("#live-list").innerHTML;
+assert.deepEqual(hrefIds(live3Html), ["w4:p1", "w2:p1", "w5:p1", "w3:p1", "claude-901"], "Plan A pins blocked rows (created_at DESC among themselves) above the stable stream order");
+for (const pane of ["w4:p1", "w2:p1"]) {
+  const enc = pane.replace(":", "%3A");
+  const row = live3Html.match(new RegExp("<li[^>]*>(?:(?!</li>)[\\s\\S])*" + enc + "(?:(?!</li>)[\\s\\S])*</li>"))?.[0] || "";
+  assert.ok(row, "pinned blocked row rendered for " + pane);
+  assert.ok(/<a class="item[^"]*\bis-blocked\b"/.test(row), pane + " pinned row carries is-blocked class: " + row);
+  assert.ok(row.includes('class="sub-attn"') && row.includes("等你确认"), pane + " pinned row carries 等你确认 cue");
+  assert.ok(row.includes('<span class="dot blocked"'), pane + " keeps its blocked dot");
+}
+const w5Row3 = live3Html.match(/<li[^>]*>(?:(?!<\/li>)[\s\S])*w5%3Ap1(?:(?!<\/li>)[\s\S])*<\/li>/)?.[0] || "";
+assert.ok(/<a class="item[^"]*\bis-unread\b"/.test(w5Row3) && w5Row3.includes("unread-done") && w5Row3.includes("刚完工"), "fresh done w5 row is unread-done with 刚完工 cue: " + w5Row3);
 assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveOrder, "#rail-live must NOT jump icons when agents toggle blocked");
 assert.equal(dotStatusByHref(getEl("#rail-live").innerHTML)["w4:p1"], "blocked", "#rail-live shows blocked dot in place");
+assert.equal(getEl("#attention").innerHTML, "", "legacy #attention container is no longer rendered");
 
 // Unblock w4:p1 & w2:p1 -> return to exact original slots in #live-list.
 const r4 = { "w2:p1": "idle", "w3:p1": "working", "w4:p1": "done", "w5:p1": "working" };

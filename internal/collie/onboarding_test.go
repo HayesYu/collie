@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -85,6 +87,122 @@ func TestOnbFastBin(t *testing.T) {
 	}
 }
 
+func TestOnbDesktopAppCandidates(t *testing.T) {
+	t.Parallel()
+
+	home := "/Users/alex"
+	cases := map[string][]string{
+		"claude":      {"/Applications/Claude.app", filepath.Join(home, "Applications", "Claude.app")},
+		"codex":       {"/Applications/ChatGPT.app", filepath.Join(home, "Applications", "ChatGPT.app")},
+		"antigravity": {"/Applications/Antigravity.app", filepath.Join(home, "Applications", "Antigravity.app")},
+		"cursor":      {"/Applications/Cursor.app", filepath.Join(home, "Applications", "Cursor.app")},
+	}
+	for id, want := range cases {
+		got := onbDesktopAppCandidates(id, home)
+		if len(got) != len(want) {
+			t.Fatalf("%s candidates = %v, want %v", id, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s candidate[%d] = %q, want %q (all: %v)", id, i, got[i], want[i], got)
+			}
+		}
+	}
+	if got := onbDesktopAppCandidates("unknown-cli", home); got != nil {
+		t.Fatalf("unknown id candidates = %v, want nil", got)
+	}
+}
+
+func TestOnbPathExistsAny(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	// No candidates at all -> false.
+	if onbPathExistsAny(nil) || onbPathExistsAny([]string{"", filepath.Join(dir, "nope.app")}) {
+		t.Fatal("missing candidates must report false")
+	}
+	// Create the ~/Applications/Antigravity.app bundle directory shape.
+	bundle := filepath.Join(dir, "Applications", "Antigravity.app")
+	if err := os.MkdirAll(bundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	paths := onbDesktopAppCandidates("antigravity", dir)
+	if !onbPathExistsAny(paths) {
+		t.Fatalf("existing bundle %q must be detected among %v", bundle, paths)
+	}
+	// A plain file also counts (the probe only stats existence).
+	file := filepath.Join(dir, "Cursor.app")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !onbPathExistsAny([]string{filepath.Join(dir, "missing.app"), file}) {
+		t.Fatal("an existing file candidate must count")
+	}
+}
+
+func TestOnbDesktopAppInstalledGOOSGate(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "Applications", "Claude.app")
+	if err := os.MkdirAll(bundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The production probe is macOS-only; on every non-darwin test host it
+	// must stay false even when the bundle path exists.
+	if runtime.GOOS != "darwin" && onbDesktopAppInstalled("claude", dir) {
+		t.Fatalf("desktop probe must be false on %s", runtime.GOOS)
+	}
+}
+
+func TestBuildOnboardingViewDesktopInstalled(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newHandoverTestSuper(t)
+	// Force every CLI binary missing so the row state is exactly
+	// installed=false + desktop_installed=true for the injected id.
+	srv.engineLookup = func(string) string { return "" }
+	srv.onbDesktopProbe = func(id, home string) bool {
+		if home != srv.home {
+			t.Errorf("desktop probe home = %q, want server home %q", home, srv.home)
+		}
+		return id == "antigravity"
+	}
+
+	view := buildOnboardingView(srv, false)
+	byID := map[string]OnbCliView{}
+	for _, c := range view.Clis {
+		byID[c.ID] = c
+	}
+	agy := byID["antigravity"]
+	if agy.Installed {
+		t.Fatalf("antigravity must be uninstalled with empty lookup: %+v", agy)
+	}
+	if !agy.DesktopInstalled {
+		t.Fatalf("antigravity row must carry DesktopInstalled=true: %+v", agy)
+	}
+	for _, id := range []string{"claude", "codex", "cursor"} {
+		if byID[id].DesktopInstalled {
+			t.Fatalf("%s must have DesktopInstalled=false: %+v", id, byID[id])
+		}
+	}
+	// omitempty contract: true serializes the field; false rows omit it.
+	rawAgy, err := json.Marshal(agy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawAgy), `"desktop_installed":true`) {
+		t.Fatalf("antigravity JSON must carry desktop_installed:true: %s", rawAgy)
+	}
+	rawClaude, err := json.Marshal(byID["claude"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawClaude), "desktop_installed") {
+		t.Fatalf("false desktop_installed must be omitted by omitempty: %s", rawClaude)
+	}
+}
+
 func TestBuildOnboardingViewCatalog(t *testing.T) {
 	t.Parallel()
 
@@ -123,8 +241,15 @@ func TestBuildOnboardingViewCatalog(t *testing.T) {
 		t.Fatalf("codex row wrong: %+v", codex)
 	}
 	agy := byID["antigravity"]
-	if !agy.Installed || agy.Path != "/fake/bin/agy" || agy.WebKind != "antigravity" || agy.InstallCmd != "brew install antigravity-cli" {
+	if !agy.Installed || agy.Path != "/fake/bin/agy" || agy.WebKind != "antigravity" ||
+		agy.InstallCmd != "curl -fsSL https://antigravity.google/cli/install.sh | bash" {
 		t.Fatalf("antigravity row wrong: %+v", agy)
+	}
+	// The fictional brew formula must never return to the public catalog.
+	for _, c := range view.Clis {
+		if strings.Contains(c.InstallCmd, "brew install antigravity-cli") {
+			t.Fatalf("catalog row %s still carries the fictional brew command: %q", c.ID, c.InstallCmd)
+		}
 	}
 	cursor := byID["cursor"]
 	if !cursor.Installed || cursor.Bin != "cursor-agent" || cursor.Router || cursor.WebKind != "" {

@@ -71,7 +71,7 @@ func (cursorProvider) BuildACPArgs(cfg acpBridgeConfig) []string {
 	return cursorACPArgs(cfg)
 }
 
-func (cursorProvider) BuildEnv(base []string) []string {
+func (cursorProvider) BuildEnv(base []string, _ acpBridgeConfig) []string {
 	return cursorEnv(base)
 }
 

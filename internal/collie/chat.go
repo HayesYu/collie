@@ -258,7 +258,7 @@ func (t *transcript) line(line []byte) bool {
 		return t.codexLine(line)
 	case "agy":
 		return t.agyLine(line)
-	case "doubao", "cursor", "pi", "omp":
+	case "doubao", "cursor", "pi", "omp", "acp":
 		return t.acpLine(line)
 	}
 	return t.claudeLine(line)
@@ -1268,8 +1268,9 @@ func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string
 
 func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, format string) {
 	format = kind
-	if kind != "codex" && kind != "agy" && !isBridgeKind(kind) {
-		format = "claude"
+	isBuiltInNative := kind == "claude" || kind == "codex" || kind == "agy"
+	if !isBuiltInNative && !isBridgeKind(kind) {
+		format = "acp"
 	}
 	if sessKind == "path" {
 		if isFile(value) {
@@ -1326,22 +1327,25 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 			}
 		}
 		return s.guessAgy(brain, pane, cwd), "agy"
-	case "doubao", "cursor", "pi", "omp":
+	default:
+		if kind == "" {
+			return "", ""
+		}
 		dir := s.bridgeTranscriptDir(kind)
 		if value != "" {
 			if p := filepath.Join(dir, value+".jsonl"); isFile(p) {
-				return p, kind
+				return p, format
 			}
 		}
 		if pane != "" {
 			local, _ := split(pane)
 			if meta, ok := readACPPaneMeta(dir, local); ok {
 				if meta.Path != "" && isFile(meta.Path) {
-					return meta.Path, kind
+					return meta.Path, format
 				}
 				if meta.SessionID != "" {
 					if p := filepath.Join(dir, meta.SessionID+".jsonl"); isFile(p) {
-						return p, kind
+						return p, format
 					}
 				}
 			}
@@ -1720,6 +1724,11 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 			// you, and the card with its choices belongs here too.
 			if status == "idle" && s.herdr.idleButAsking(ctx, id) {
 				status = "blocked"
+			}
+			if s.sup != nil && (status == "idle" || status == "done" || status == "unknown") {
+				if ov, ok := s.sup.workerStatusOverrideForPane(id); ok {
+					status = ov.Status
+				}
 			}
 		} else if err != nil {
 			if _, e := s.herdr.Read(ctx, id, "visible", "text", 1); e != nil {

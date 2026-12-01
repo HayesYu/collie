@@ -27,6 +27,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/say", s.superSay)
 	api("POST /api/super/reply", s.superReply)
 	api("POST /api/super/dismiss", s.superDismiss)
+	api("POST /api/super/dismiss-all", s.superDismissAll)
 	api("POST /api/super/pin", s.superPin)
 	api("POST /api/chat/read", s.superMarkRead)
 	api("POST /api/chat/clap", s.superClap)
@@ -168,6 +169,7 @@ func slimEndedWorkerView(cp *Worker) {
 	if cp.Ended || cp.Status == "gone" || cp.Status == "stopped" {
 		cp.Task = clipWorkerSummaryRunes(cp.Task, endedWorkerTaskMaxRunes)
 		cp.LastReport = clipWorkerSummaryRunes(cp.LastReport, endedWorkerLastReportMaxRunes)
+		cp.LastError = clipWorkerSummaryRunes(cp.LastError, endedWorkerLastReportMaxRunes)
 	}
 }
 
@@ -341,6 +343,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		Model       string `json:"model"`
 		Effort      string `json:"effort"`
 		Re          string `json:"re"`            // a message of Collie's this answers
+		ReplyTo     string `json:"reply_to"`      // optional alias for re
 		Pick        bool   `json:"pick"`          // true when tapping a --opt button: collapse card in-place without a user bubble
 		InPlace     bool   `json:"in_place"`      // true when replying to an earlier message while scrolled up: settle under target & thread without a main-bottom bubble
 		ClientMsgID string `json:"client_msg_id"` // optional client idempotency token
@@ -350,6 +353,10 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "empty message"})
 		}
 		return
+	}
+	reRef := strings.TrimSpace(body.Re)
+	if reRef == "" {
+		reRef = strings.TrimSpace(body.ReplyTo)
 	}
 	cid := strings.TrimSpace(body.ClientMsgID)
 	if len(cid) > 128 {
@@ -371,16 +378,17 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	beforePending := sp.pendingLocked(now)
-	re := sp.sayQuoteLocked(body.Re)
-	var pickTarget *Entry
+	re := sp.sayQuoteLocked(reRef)
+	var reTarget, pickTarget *Entry
 	if re != nil && re.Entry != "" {
-		if cand := sp.findEntryLocked(re.Entry); cand != nil && cand.Role == "collie" && len(cand.Options) > 0 {
-			pickTarget = cand
+		reTarget = sp.findEntryLocked(re.Entry)
+		if reTarget != nil && reTarget.Role == "collie" && len(reTarget.Options) > 0 {
+			pickTarget = reTarget
 		}
 	}
 	isSilentPick := body.Pick && pickTarget != nil
 	isInPlace := !isSilentPick && body.InPlace && re != nil && re.Entry != ""
-	var entryID string
+	var entryID, recededID string
 	text := body.Text
 	if isSilentPick {
 		pickedLabel := strings.TrimSpace(body.Text)
@@ -389,6 +397,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		sp.changed()
 		text = "[The human picked option \"" + clip(oneLine(pickedLabel), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + pickedLabel
 	} else {
+		beforeIdx := len(sp.st.Entries)
 		e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
 		if cid != "" {
 			e.ClientMsgID = cid
@@ -397,9 +406,13 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			e.InPlace = true
 		}
 		entryID = e.ID
-		if pickTarget != nil && pickTarget.Pick == nil {
-			pickTarget.Pick = &DecisionPick{State: "custom", Text: strings.TrimSpace(body.Text), At: now, InPlace: isInPlace}
-			sp.changed()
+		if reTarget != nil {
+			// #t17337 Rule 1: quoted text reply settles the referenced --opt or --check card.
+			sp.resolveQuotedPendingLocked(reTarget, mainThread, body.Text, now, isInPlace)
+		} else if re == nil {
+			// #t17337 Rule 2: unquoted reply gently recedes ONLY an immediately
+			// preceding --opt card sent within 5 minutes (keeping buttons clickable).
+			recededID = sp.recedeAdjacentOptionLocked(mainThread, beforeIdx, now)
 		}
 		if re != nil { // which message they mean: Collie need not guess
 			if re.Who == "你" {
@@ -408,6 +421,14 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 				text = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + text
 			}
 		}
+	}
+	// #t17087: answering one card of an exact-duplicate cluster closes the
+	// other recent copies too (both the click and the card-note paths set
+	// pickTarget.Pick above). The pending-diff below then syncs their
+	// external cards as resolved.
+	var sweptPeerIDs []string
+	if pickTarget != nil && len(pickTarget.Options) > 0 {
+		sweptPeerIDs = sp.supersedeExactPeersOnPickLocked(pickTarget, now)
 	}
 	st := sp.st.Settings
 	var hint []string
@@ -427,13 +448,21 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	} else if body.Kind == "oh-my-pi" {
 		body.Kind = "omp"
 	}
-	_, known := kinds[body.Kind]
-	if known && kinds[body.Kind] != kinds[st.WorkerKind] {
+	canonBodyKind, known := kinds[body.Kind]
+	if !known && pluginIDRe.MatchString(body.Kind) && !pluginReservedID[body.Kind] {
+		canonBodyKind = body.Kind
+		known = true
+	}
+	canonDefKind := kinds[st.WorkerKind]
+	if canonDefKind == "" {
+		canonDefKind = st.WorkerKind
+	}
+	if known && canonBodyKind != canonDefKind {
 		hint = append(hint, "--kind "+body.Kind)
 	}
 	// Model choices only differ from the defaults for the default kind.
 	defModel, defEffort := "", ""
-	if !known || kinds[body.Kind] == kinds[st.WorkerKind] {
+	if !known || canonBodyKind == canonDefKind {
 		defModel, defEffort = st.WorkerModel, st.WorkerEffort
 	}
 	effKind := body.Kind
@@ -472,7 +501,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 		resolvedIDs := map[string]bool{}
 		for _, p := range beforePending {
-			if !stillPending[p.ID] {
+			if !stillPending[p.ID] && p.ID != recededID {
 				resolvedIDs[p.ID] = true
 			}
 		}
@@ -485,9 +514,18 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 				prefix = "已在网页端选择："
 			}
 			summary := prefix + clip(oneLine(body.Text), 40)
+			sweptSet := make(map[string]bool, len(sweptPeerIDs))
+			for _, id := range sweptPeerIDs {
+				sweptSet[id] = true
+			}
+			supersededSummary := "相同选项组已随该提问的回答自动顶替"
 			for rid := range resolvedIDs {
 				id := rid
-				go mgr.SyncResolved(context.Background(), id, summary, "")
+				cardSummary := summary
+				if sweptSet[id] {
+					cardSummary = supersededSummary
+				}
+				go mgr.SyncResolved(context.Background(), id, cardSummary, "")
 			}
 		}
 	}
@@ -539,6 +577,26 @@ func (s *Server) superDismiss(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sup.Dismiss(id)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) superDismissAll(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Thread string   `json:"thread"`
+		IDs    []string `json:"ids"`
+	}
+	if r.Body != nil {
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, 400, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+	}
+	dismissed := s.sup.DismissAll(body.Thread, body.IDs)
+	writeJSON(w, 200, map[string]any{
+		"ok":        true,
+		"dismissed": dismissed,
+		"count":     len(dismissed),
+	})
 }
 
 func (s *Server) superPin(w http.ResponseWriter, r *http.Request) {
@@ -908,6 +966,13 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 		body.Thread = wk.Thread
 	}
 	t := sp.ingestLocked("router", body.Thread, routerName, body.Text, "", body.To, "")
+	sp.cancelWorkerRetryLocked(body.To)
+	if wk.Status == "retrying" || wk.Status == "error" {
+		wk.Status = "idle"
+		wk.LastError = ""
+		wk.RetryCount = 0
+		sp.changed()
+	}
 	sp.touchWorkerActivityLocked(body.To, time.Now(), true)
 	sp.mu.Unlock()
 	writeJSON(w, 202, map[string]any{"trigger": t.ID, "note": "queued; delivered when the worker is free"})
@@ -1029,6 +1094,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		sp.archiveWorkerSession(&wkCopy, subs, "stopped", now)
 	}
 	sp.mu.Lock()
+	sp.cancelWorkerRetryLocked(wk.Name)
 	wk.Ended, wk.Hibernating, wk.Status = true, false, "gone"
 	for _, th := range sp.st.Threads {
 		th.Subscribers = remove(th.Subscribers, wk.Name)
@@ -1372,11 +1438,31 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if body.Settings != nil {
 		prev := sp.st.Settings
 		ns := *body.Settings
-		if _, ok := kinds[ns.RouterKind]; !ok || isBridgeKind(kinds[ns.RouterKind]) {
-			ns.RouterKind = sp.st.Settings.RouterKind
+		ov, ovErr := normalizeAndValidateEngineOverrides(ns.EngineOverrides)
+		if ovErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": ovErr.Error(),
+				"code":  "invalid_engine_override",
+			})
+			return
+		}
+		ns.EngineOverrides = ov
+		if canon, ok := kinds[ns.RouterKind]; !ok || isBridgeKind(canon) {
+			if p := s.localStandalonePlugin(ns.RouterKind); p != nil {
+				ns.RouterKind = p.ID
+			} else {
+				ns.RouterKind = sp.st.Settings.RouterKind
+			}
 		}
 		if _, ok := kinds[ns.WorkerKind]; !ok {
-			ns.WorkerKind = sp.st.Settings.WorkerKind
+			wk := strings.ToLower(strings.TrimSpace(ns.WorkerKind))
+			if p := s.localStandalonePlugin(wk); p != nil {
+				ns.WorkerKind = p.ID
+			} else if ns.WorkerMachine != "" && pluginIDRe.MatchString(wk) && !pluginReservedID[wk] {
+				ns.WorkerKind = wk
+			} else {
+				ns.WorkerKind = sp.st.Settings.WorkerKind
+			}
 		}
 		if ns.NotifyLevel != "normal" {
 			ns.NotifyLevel = "quiet"
@@ -1451,6 +1537,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	respSettings := sp.st.Settings
 	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
+	respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
 	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow = respSettings.effectiveRoutines()
 	writeJSON(w, 200, map[string]any{"settings": respSettings, "policies": sp.st.Policies})
 }
@@ -1494,6 +1581,7 @@ func (s *Server) superIntegrations(w http.ResponseWriter, r *http.Request) {
 		"notify": map[string]any{
 			"notify_webhook": st.NotifyWebhook,
 			"notify_lark":    st.NotifyLark,
+			"always_notify":  st.AlwaysNotify,
 			"notify_level":   st.NotifyLevel,
 		},
 	})

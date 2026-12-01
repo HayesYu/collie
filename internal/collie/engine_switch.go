@@ -19,10 +19,14 @@ var routerEngineWebKinds = []string{"claude", "codex", "antigravity"}
 // Plan B header switcher. Kind is the web Settings.RouterKind value
 // ("antigravity" maps to the herdr canonical kind "agy").
 type RouterEngineView struct {
-	Kind      string `json:"kind"`
-	Label     string `json:"label"`
-	Bin       string `json:"bin,omitempty"`
-	Installed bool   `json:"installed"`
+	Kind            string `json:"kind"`
+	Label           string `json:"label"`
+	Bin             string `json:"bin,omitempty"`
+	Installed       bool   `json:"installed"`
+	OverrideCommand string `json:"override_command,omitempty"`
+	Custom          bool   `json:"custom,omitempty"`
+	Plugin          bool   `json:"plugin,omitempty"`
+	Protocol        string `json:"protocol,omitempty"`
 }
 
 // routerEngineViews detects the Router-capable engines through `lookup`
@@ -54,16 +58,51 @@ func (s *Server) engineBinLookup() func(string) string {
 	return func(name string) string { return findBin(name, s.home) }
 }
 
+// engineCmdLookup resolves a configured override or plugin command using the
+// test-injected engineLookup when present, otherwise resolvePluginCommand.
+func (s *Server) engineCmdLookup(cmd string) string {
+	if s.engineLookup != nil {
+		return strings.TrimSpace(s.engineLookup(cmd))
+	}
+	return resolvePluginCommand(cmd, s.home)
+}
+
 // superRouterEngines reports the Router-capable engines actually installed on
-// this machine, in fixed UI order, plus the currently persisted RouterKind.
-// The header renders a static label when exactly one engine is available and
-// the segmented switcher only when there is a real choice.
+// this machine (built-in router engines plus installed local standalone plugins),
+// in fixed UI order, plus the currently persisted RouterKind.
 func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	sp.mu.Lock()
 	current := sp.st.Settings.RouterKind
 	sp.mu.Unlock()
 	views := routerEngineViews(s.engineBinLookup())
+	for i := range views {
+		canon := kinds[views[i].Kind]
+		if ov, _, ok := s.effectiveEngineOverride(canon); ok && strings.TrimSpace(ov.Command) != "" {
+			bin := s.engineCmdLookup(ov.Command)
+			views[i].OverrideCommand = ov.Command
+			views[i].Custom = true
+			views[i].Bin = bin
+			views[i].Installed = bin != ""
+		}
+	}
+	for _, p := range s.localAgentPlugins().Plugins {
+		if p.BuiltinOverride {
+			continue
+		}
+		bin := s.engineCmdLookup(p.Command)
+		if bin == "" {
+			continue
+		}
+		views = append(views, RouterEngineView{
+			Kind:      p.ID,
+			Label:     p.Label,
+			Bin:       bin,
+			Installed: true,
+			Plugin:    true,
+			Protocol:  p.Protocol,
+		})
+	}
 	installed := slices.DeleteFunc(views, func(v RouterEngineView) bool { return !v.Installed })
 	writeJSON(w, http.StatusOK, map[string]any{
 		"engines": installed,
@@ -91,11 +130,17 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	}
 	webKind := strings.TrimSpace(body.Kind)
 	canon, ok := kinds[webKind]
+	var plugin *AgentPluginSpec
 	if !ok || isBridgeKind(canon) || !slices.Contains(routerEngineWebKinds, webKind) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": "unsupported router engine", "code": "invalid_engine",
-		})
-		return
+		plugin = s.localStandalonePlugin(webKind)
+		if plugin == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "unsupported router engine", "code": "invalid_engine",
+			})
+			return
+		}
+		webKind = plugin.ID
+		canon = plugin.ID
 	}
 	if !body.Confirm {
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -103,8 +148,16 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
-	lookup := s.engineBinLookup()
-	if lookup(binForKind(canon)) == "" {
+	var resolvedBin string
+	if plugin != nil {
+		resolvedBin = s.engineCmdLookup(plugin.Command)
+	} else if ov, _, hasOv := s.effectiveEngineOverride(canon); hasOv && strings.TrimSpace(ov.Command) != "" {
+		resolvedBin = s.engineCmdLookup(ov.Command)
+	} else {
+		lookup := s.engineBinLookup()
+		resolvedBin = lookup(binForKind(canon))
+	}
+	if resolvedBin == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "that engine is not installed on this machine", "code": "engine_not_installed",
 		})
@@ -156,6 +209,7 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	sp.routerErr = nil
 	respSettings := sp.st.Settings
 	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
+	respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
 	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow = respSettings.effectiveRoutines()
 	sp.changed()
 	sp.mu.Unlock()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -304,8 +305,18 @@ func TestPublicRepoNoInternalTerms(t *testing.T) {
 		strings.Join([]string{"code.", "byted", ".org"}, ""),
 		strings.Join([]string{"byted", "ance.net"}, ""),
 		strings.Join([]string{"byted", "ance.com"}, ""),
+		strings.Join([]string{"byted", "ance"}, ""),
+		strings.Join([]string{"byted", "pypi"}, ""),
 		strings.Join([]string{"10.37.", "125.77"}, ""),
 		strings.Join([]string{"n37-", "125-077"}, ""),
+		strings.Join([]string{"llm", "box"}, ""),
+		strings.Join([]string{"llm", "gw"}, ""),
+		strings.Join([]string{"codex", "-w"}, ""),
+		strings.Join([]string{"claude", "-w"}, ""),
+		strings.Join([]string{"opencode", "-w"}, ""),
+	}
+	forbiddenRes := []*regexp.Regexp{
+		regexp.MustCompile(`\b` + strings.Join([]string{"ma", "so"}, "") + `\b`),
 	}
 
 	root := filepath.Clean(filepath.Join("..", ".."))
@@ -313,14 +324,39 @@ func TestPublicRepoNoInternalTerms(t *testing.T) {
 		filepath.Join(root, "internal"),
 		filepath.Join(root, "web"),
 		filepath.Join(root, "scripts"),
-		filepath.Join(root, "docs", "demo"),
+		filepath.Join(root, "docs"),
+		filepath.Join(root, "README.md"),
+	}
+
+	checkFile := func(path string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Errorf("read %s: %v", path, err)
+			return
+		}
+		lower := strings.ToLower(string(raw))
+		for _, term := range forbidden {
+			if strings.Contains(lower, term) {
+				t.Errorf("public repo file %s contains forbidden internal term %q", path, term)
+			}
+		}
+		for _, re := range forbiddenRes {
+			if re.MatchString(lower) {
+				t.Errorf("public repo file %s matches forbidden internal pattern %q", path, re.String())
+			}
+		}
 	}
 
 	for _, sr := range scanRoots {
-		if _, err := os.Stat(sr); err != nil {
+		fi, err := os.Stat(sr)
+		if err != nil {
 			continue
 		}
-		err := filepath.WalkDir(sr, func(path string, d os.DirEntry, walkErr error) error {
+		if !fi.IsDir() {
+			checkFile(sr)
+			continue
+		}
+		err = filepath.WalkDir(sr, func(path string, d os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
@@ -336,16 +372,7 @@ func TestPublicRepoNoInternalTerms(t *testing.T) {
 			default:
 				return nil
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			lower := strings.ToLower(string(raw))
-			for _, term := range forbidden {
-				if strings.Contains(lower, term) {
-					t.Errorf("public repo file %s contains forbidden internal term %q", path, term)
-				}
-			}
+			checkFile(path)
 			return nil
 		})
 		if err != nil {

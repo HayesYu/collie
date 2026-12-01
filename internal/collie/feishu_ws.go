@@ -3454,7 +3454,7 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 			entryCopy.Pick = &p
 		}
 	}
-	alreadyDismissed := f.sp.st.Dismissed[entryID] || (entry != nil && entry.Pick != nil)
+	alreadyDismissed := f.sp.st.Dismissed[entryID] || (entry != nil && entry.Pick != nil && entry.Pick.State != PickStateReceded)
 	f.sp.mu.Unlock()
 	if entry == nil {
 		return &larkcallback.CardActionTriggerResponse{

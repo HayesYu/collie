@@ -3,8 +3,10 @@ package collie
 import (
 	"context"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,13 @@ type OnbCliView struct {
 	Installed   bool   `json:"installed"`
 	Path        string `json:"path,omitempty"`
 	Version     string `json:"version,omitempty"`
+	// DesktopInstalled reports a matching desktop GUI app bundle on macOS
+	// (read-only os.Stat of /Applications and ~/Applications). It is false on
+	// Linux/Windows and for rows without a known desktop bundle. The web UI
+	// pairs it with !Installed to show a precise "desktop app found — CLI still
+	// required" hint: installing the IDE/desktop client does not install the
+	// command-line binary Collie drives.
+	DesktopInstalled bool `json:"desktop_installed,omitempty"`
 }
 
 // OnboardingView is the aggregate payload for the Style A guide. Engines is
@@ -55,8 +64,10 @@ type OnboardingView struct {
 }
 
 // onbCLICatalog is the fixed, approved catalog. Install commands are user-facing
-// and must stay identical to the design prototype; they contain no internal
-// hostnames or credentials.
+// and must be the verified official public installers for each CLI; they contain
+// no internal hostnames, mirrors or credentials. Rows without a trustworthy
+// one-line command may leave InstallCmd empty and the web UI renders a guidance
+// panel instead of a copy button.
 var onbCLICatalog = []OnbCliView{
 	{
 		ID: "claude", Name: "Claude Code", Bin: "claude",
@@ -71,7 +82,13 @@ var onbCLICatalog = []OnbCliView{
 	{
 		ID: "antigravity", Name: "Antigravity", Bin: "agy",
 		WebKind: "antigravity", Router: true,
-		InstallCmd: "brew install antigravity-cli",
+		// Official Antigravity CLI bootstrapper served from antigravity.google
+		// (curl -fsSL https://antigravity.google/cli/install.sh | bash): it
+		// downloads the checksum-verified flat `agy` binary into ~/.local/bin
+		// and runs `agy install` for PATH/shell setup. There is no Homebrew
+		// formula for this CLI; the old prototype brew one-liner was fictional
+		// and must not return to the catalog.
+		InstallCmd: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
 	},
 	{
 		ID: "cursor", Name: "Cursor", Bin: "cursor-agent",
@@ -104,6 +121,66 @@ func onbFastBin(name, home string) string {
 		}
 	}
 	return ""
+}
+
+// onbDesktopAppCandidates lists the macOS desktop GUI bundle paths whose
+// presence indicates the same vendor's desktop app is installed even when the
+// CLI binary is missing from PATH. Every candidate is a plain os.Stat target;
+// the probe never shells out. Codex rides inside the ChatGPT desktop bundle
+// (ChatGPT.app/Contents/Resources/codex-cli/...), so its desktop signal is
+// ChatGPT.app.
+func onbDesktopAppCandidates(id, home string) []string {
+	homeApps := filepath.Join(home, "Applications")
+	switch id {
+	case "claude":
+		return []string{
+			"/Applications/Claude.app",
+			filepath.Join(homeApps, "Claude.app"),
+		}
+	case "codex":
+		return []string{
+			"/Applications/ChatGPT.app",
+			filepath.Join(homeApps, "ChatGPT.app"),
+		}
+	case "antigravity":
+		return []string{
+			"/Applications/Antigravity.app",
+			filepath.Join(homeApps, "Antigravity.app"),
+		}
+	case "cursor":
+		return []string{
+			"/Applications/Cursor.app",
+			filepath.Join(homeApps, "Cursor.app"),
+		}
+	default:
+		return nil
+	}
+}
+
+// onbPathExistsAny reports whether any candidate path exists (bundle directory
+// or file). It is separate from the GOOS gate so the stat logic is testable
+// on Linux via t.TempDir.
+func onbPathExistsAny(paths []string) bool {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// onbDesktopAppInstalled is the production desktop probe: macOS only, pure
+// read-only stats (a handful of syscalls, sub-millisecond). On Linux hubs
+// (the default self-host topology) it is always false and the JSON field is
+// omitted by omitempty.
+func onbDesktopAppInstalled(id, home string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	return onbPathExistsAny(onbDesktopAppCandidates(id, home))
 }
 
 // onbVersionProbe runs `<path> --version` with a short timeout and returns the
@@ -154,11 +231,19 @@ func buildOnboardingView(s *Server, full bool) OnboardingView {
 
 	clis := make([]OnbCliView, 0, len(onbCLICatalog))
 	engines := make([]RouterEngineView, 0, len(routerEngineWebKinds))
+	desktopProbe := s.onbDesktopProbe
+	if desktopProbe == nil {
+		desktopProbe = onbDesktopAppInstalled
+	}
 	for _, row := range onbCLICatalog {
 		view := row // copy the catalog row
 		path := s.onbResolveBin(row.Bin, full)
 		view.Path = path
 		view.Installed = path != ""
+		// Cheap read-only bundle probe on macOS; runs for both the fast GET and
+		// the explicit rescan so the "desktop app but no CLI" hint is present
+		// in the initial aggregate payload too.
+		view.DesktopInstalled = desktopProbe(row.ID, s.home)
 		if view.Installed && full {
 			if s.onbVersionProbe != nil {
 				view.Version = s.onbVersionProbe(row.Bin, path)

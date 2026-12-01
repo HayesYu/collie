@@ -43,13 +43,28 @@ assert.ok(/oldOpts\?\.classList\?\.contains\?\.\("reply-receipt"\) && newOpts\?\
 // is-sending is driven by renderSuper / the receipt patch.
 const manualStripCount = appSrc.split('el.classList.remove("is-sending")').length - 1;
 assert.equal(manualStripCount, 0, "A3: no manual receipt is-sending classList.remove may remain, got " + manualStripCount);
-// B2: capsule width cap + balanced wrapping in both base and phone rules.
+// B2 (#t17116/#t17114): the option row wraps WHOLE capsules (flex-wrap) with
+// center alignment; every capsule stays on one line (white-space:nowrap) and a
+// label longer than the row ellipsizes inside .reply-opt-txt instead of wrapping
+// inside the capsule into a fat two-line pill (the old min(100%,240px) cap +
+// natural-wrap contract from #t16418 is deliberately replaced).
+assert.ok(appSrc.includes('class="reply-opt-txt"'), "B2: option template must wrap the label in .reply-opt-txt");
+const optRowBlock = cssSrc.match(/\.reply-opts\s*\{[^}]*\}/)[0];
+assert.ok(/display:\s*flex/.test(optRowBlock) && /flex-wrap:\s*wrap/.test(optRowBlock) && /align-items:\s*center/.test(optRowBlock),
+  "B2: .reply-opts must be a flex-wrap row with align-items:center");
 const optBaseBlock = cssSrc.match(/\.reply-opt\s*\{[\s\S]*?\}/)[0];
-assert.ok(/max-inline-size:\s*min\(100%,\s*240px\)/.test(optBaseBlock), "B2: base .reply-opt must cap max-inline-size at min(100%, 240px)");
-assert.ok(/text-wrap:\s*balance/.test(optBaseBlock), "B2: base .reply-opt must use text-wrap: balance");
+assert.ok(/white-space:\s*nowrap/.test(optBaseBlock), "B2: base .reply-opt must force a single line (white-space: nowrap)");
+assert.ok(/overflow:\s*hidden/.test(optBaseBlock) && /text-overflow:\s*ellipsis/.test(optBaseBlock),
+  "B2: base .reply-opt must ellipsize overflowing labels instead of wrapping");
+assert.ok(/max-inline-size:\s*100%/.test(optBaseBlock) && /min-width:\s*0/.test(optBaseBlock),
+  "B2: base .reply-opt must cap at 100% of the row and allow flex shrink (min-width:0)");
+assert.ok(!/max-inline-size:\s*min\(100%,\s*240px\)/.test(optBaseBlock), "B2: the old 240px internal-wrap cap must be gone");
+const optTxtBlock = cssSrc.match(/\.reply-opt-txt\s*\{[^}]*\}/)[0];
+assert.ok(/white-space:\s*nowrap/.test(optTxtBlock) && /overflow:\s*hidden/.test(optTxtBlock) && /text-overflow:\s*ellipsis/.test(optTxtBlock),
+  "B2: .reply-opt-txt label span must carry the nowrap + ellipsis contract");
 const optMobileBlock = cssSrc.match(/@media \(max-width:\s*760px\)\s*\{[\s\S]*?\.reply-opt\s*\{[\s\S]*?\}\s*\}/)[0];
-assert.ok(/max-inline-size:\s*min\(100%,\s*240px\)/.test(optMobileBlock), "B2: mobile .reply-opt must keep the 240px cap");
-assert.ok(/text-wrap:\s*balance/.test(optMobileBlock), "B2: mobile .reply-opt must use text-wrap: balance");
+assert.ok(/white-space:\s*nowrap/.test(optMobileBlock) && /text-overflow:\s*ellipsis/.test(optMobileBlock) && /overflow:\s*hidden/.test(optMobileBlock),
+  "B2: mobile .reply-opt must keep single-line ellipsis behavior");
 
 // ─── Minimal DOM + selector VM harness (same convention as the other UI tests) ───
 const VOID_TAGS = new Set(["IMG", "INPUT", "BR", "HR", "META", "LINK", "PATH", "CIRCLE", "RECT", "ELLIPSE"]);
@@ -730,7 +745,7 @@ const LONG_OPT = "这是一个特别长的候选选项标签，用来验证胶�
   assert.equal(r2.getAttribute("data-just-settled"), "1", "A1: after rollback the retried pick may emit the settle hook once again");
   assert.equal(J.receiptSeenHas("e202"), true, "A1: retried e202 is marked seen");
 
-  console.log("OK: opt click jitter receipt-once, in-place reuse, A3 state drive, capsule cap tests passed");
+  console.log("OK: opt click jitter receipt-once, in-place reuse, A3 state drive, #t17116 nowrap capsule contract passed");
   process.exit(0);
 })().catch((err) => {
   console.error(err);

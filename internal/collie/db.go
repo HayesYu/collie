@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS peers (
     hub_id          TEXT NOT NULL UNIQUE,
     name            TEXT NOT NULL,
     note            TEXT NOT NULL DEFAULT '',
+    avatar          TEXT NOT NULL DEFAULT '',
     addrs           TEXT NOT NULL DEFAULT '[]',
     mode            TEXT NOT NULL DEFAULT 'advise',
     status          TEXT NOT NULL DEFAULT 'active',
@@ -139,6 +140,18 @@ func migrateDB(db *sql.DB) error {
 	}
 	if !hasPeerNote {
 		if _, err := db.Exec(`ALTER TABLE peers ADD COLUMN note TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// #t17085: peer-synced custom assistant avatar (canonical bitmap data URL,
+	// whitelist-validated on every inbound path). Empty string means the built-in
+	// default border-collie mark; older rows/peers stay fully compatible.
+	hasPeerAvatar, err := tableHasColumn(db, "peers", "avatar")
+	if err != nil {
+		return err
+	}
+	if !hasPeerAvatar {
+		if _, err := db.Exec(`ALTER TABLE peers ADD COLUMN avatar TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -742,6 +755,22 @@ func loadAgentNames(db *sql.DB, h *Herdr) {
 		b, _ := json.Marshal(m)
 		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('agent_names',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
 			log.Printf("save agent names: %v", err)
+		}
+	})
+}
+
+// loadMachineAliases restores custom computer display names (see
+// Herdr.aliases) and keeps them saved in the kv table under machine_aliases.
+func loadMachineAliases(db *sql.DB, h *Herdr) {
+	m := map[string]string{}
+	var raw string
+	if db.QueryRow(`SELECT v FROM kv WHERE k='machine_aliases'`).Scan(&raw) == nil {
+		json.Unmarshal([]byte(raw), &m)
+	}
+	h.LoadMachineAliases(m, func(m map[string]string) {
+		b, _ := json.Marshal(m)
+		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('machine_aliases',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
+			log.Printf("save machine aliases: %v", err)
 		}
 	})
 }

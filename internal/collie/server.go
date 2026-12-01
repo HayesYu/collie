@@ -48,6 +48,7 @@ type Server struct {
 	quotaOnce sync.Once
 	quota     *quotaManager
 	quotaDir  string // optional override for tests; defaults to sup.dir
+	dataDir   string // optional override for tests; defaults to sup.dir / collieDir()
 	// engineLookup overrides binary resolution for the header engine switcher
 	// (tests inject a deterministic map); nil uses findBin against Server.home.
 	engineLookup func(binName string) string
@@ -55,6 +56,10 @@ type Server struct {
 	// POST /api/super/onboarding/detect (tests inject a deterministic value).
 	// Signature is (binName, resolvedPath) -> clipped version line.
 	onbVersionProbe func(bin, path string) string
+	// onbDesktopProbe overrides the read-only macOS desktop-app bundle probe
+	// used by the onboarding checklist (tests inject a deterministic result).
+	// Signature is (catalogID, serverHome) -> matching desktop bundle present.
+	onbDesktopProbe func(id, home string) bool
 }
 
 func (s *Server) markStarted(pane string) {
@@ -144,6 +149,10 @@ func resumeArgs(agent, session string) []string {
 		return []string{"--conversation", session}
 	case "doubao", "cursor", "pi", "omp":
 		return []string{"--resume", session}
+	default:
+		if pluginIDRe.MatchString(agent) && !pluginReservedID[agent] {
+			return []string{"--resume", session}
+		}
 	}
 	return nil
 }
@@ -179,6 +188,9 @@ func (s *Server) Routes() http.Handler {
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
+	// Custom assistant nickname + avatar (#t17083, restrained edition).
+	api("GET /api/identity", s.getIdentity)
+	api("POST /api/identity", s.saveIdentity)
 	api("GET /api/events", s.streamState)
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return s.auth(s.routed(h)) })
 	s.superRoutes(mux)
@@ -207,6 +219,7 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("POST /api/uploads", wrap(s.upload))
 	mux.Handle("GET /api/titles", wrap(s.getTitles))
 	mux.Handle("GET /api/models", wrap(s.listModels))
+	mux.Handle("GET /api/agent-plugins", wrap(s.listAgentPlugins))
 	mux.Handle("GET /api/quota", wrap(s.getQuota))
 	mux.Handle("POST /api/quota/refresh", wrap(s.refreshQuota))
 	mux.Handle("POST /api/trust", wrap(s.trustFolder))
@@ -250,7 +263,7 @@ func (s *Server) authed(r *http.Request) bool {
 	return d.Kind == "browser" ||
 		strings.HasPrefix(r.URL.Path, "/api/super/") ||
 		strings.HasPrefix(r.URL.Path, "/api/memory/") ||
-		(r.Method == http.MethodGet && r.URL.Path == "/api/version") ||
+		(r.Method == http.MethodGet && (r.URL.Path == "/api/version" || r.URL.Path == "/api/agent-plugins")) ||
 		(r.Method == http.MethodPost && r.URL.Path == "/api/update")
 }
 
@@ -340,6 +353,7 @@ type AgentView struct {
 	Label          string     `json:"label,omitempty"`
 	Kind           string     `json:"kind"`
 	Status         string     `json:"status"`
+	LastError      string     `json:"last_error,omitempty"`
 	Cwd            string     `json:"cwd"`
 	Title          string     `json:"title"`
 	Topic          string     `json:"topic,omitempty"`   // the session's own title
@@ -398,9 +412,11 @@ func (s *Server) state(ctx context.Context) PaneState {
 	st := PaneState{OK: true, Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, LastReadEntryID: lastRead}
 	var workerLabelByPane, workerLabelByName map[string]string
 	var workerCreatedByPane, workerCreatedByName map[string]time.Time
+	var workerErrByPane, workerErrByName map[string]workerStatusOverlay
 	if s.sup != nil {
 		workerLabelByPane, workerLabelByName = s.sup.workerLabels()
 		workerCreatedByPane, workerCreatedByName = s.sup.workerCreatedAt()
+		workerErrByPane, workerErrByName = s.sup.workerStatusOverrides()
 	}
 	pollNow := time.Now()
 	topics := map[string]map[string]paneSession{"": s.titlesFor("", ctx)}
@@ -457,6 +473,13 @@ func (s *Server) state(ctx context.Context) PaneState {
 		}
 		if v.IsAgent && s.waiting(p.ID, v.Status) {
 			v.Status = "waiting"
+		}
+		if v.IsAgent && v.Name != routerName && (v.Status == "idle" || v.Status == "done" || v.Status == "unknown") {
+			if ov, ok := workerErrByPane[p.ID]; ok {
+				v.Status, v.LastError = ov.Status, ov.LastError
+			} else if ov, ok := workerErrByName[v.Name]; ok {
+				v.Status, v.LastError = ov.Status, ov.LastError
+			}
 		}
 		if v.IsAgent {
 			st.Agents = append(st.Agents, v)
@@ -753,6 +776,7 @@ func (s *Server) promptAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.sup != nil {
 		s.sup.touchPaneActivity(target)
+		s.sup.noteWorkerPrompted(target)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -781,13 +805,13 @@ func (s *Server) launchAgent(w http.ResponseWriter, r *http.Request) {
 		s.openShell(w, r, body.Cwd, body.Label)
 		return
 	}
-	kind, ok := kinds[body.Kind]
+	kind, plugin, ok := s.canonicalAgentKind(body.Kind)
 	if !ok {
 		writeJSON(w, 400, map[string]any{"error": "unsupported agent kind"})
 		return
 	}
 	if body.Name == "" {
-		body.Name = s.freeName(r.Context(), body.Kind)
+		body.Name = s.freeName(r.Context(), kind)
 	}
 	if !nameRe.MatchString(body.Name) || (body.Name == routerName && !s.node) {
 		writeJSON(w, 400, map[string]any{"error": "name must be lowercase letters, digits, - or _ (max 32), starting with a letter; 'collie' is reserved"})
@@ -804,13 +828,34 @@ func (s *Server) launchAgent(w http.ResponseWriter, r *http.Request) {
 	if label == "" {
 		label = body.Name
 	}
-	effort := effectiveEffort(body.Kind, body.Model, body.Effort)
+	var effort string
 	var mArgs []string
-	if !(isBridgeKind(kind) && body.Model == "" && body.Effort == "" && contains(body.Args, "--resume")) {
-		mArgs = modelArgs(body.Kind, body.Model, effort)
+	var paneID, wsID string
+	var err error
+	if plugin != nil {
+		if plugin.supportsEffort() {
+			effort = strings.TrimSpace(body.Effort)
+		}
+		if !(plugin.Protocol == "acp" && body.Model == "" && effort == "" && contains(body.Args, "--resume")) {
+			mArgs = modelArgsForPlugin(plugin, body.Model, effort)
+		}
+		args := append(mArgs, body.Args...)
+		if plugin.Protocol == "tui" {
+			if err = s.agentMissing("", kind); err == nil {
+				ov := applyTUIPluginEnv(plugin.toLaunchOverride(), plugin, body.Model, effort, false)
+				paneID, wsID, err = s.startCustomCommandAgent(ctx, "", kind, ov, body.Name, cwd, label, args)
+			}
+		} else {
+			paneID, wsID, err = s.startAgent(ctx, "", kind, body.Name, cwd, label, args)
+		}
+	} else {
+		effort = effectiveEffort(body.Kind, body.Model, body.Effort)
+		if !(isBridgeKind(kind) && body.Model == "" && body.Effort == "" && contains(body.Args, "--resume")) {
+			mArgs = modelArgs(body.Kind, body.Model, effort)
+		}
+		args := append(mArgs, body.Args...)
+		paneID, wsID, err = s.startAgent(ctx, "", kind, body.Name, cwd, label, args)
 	}
-	args := append(mArgs, body.Args...)
-	paneID, wsID, err := s.startAgent(ctx, "", kind, body.Name, cwd, label, args)
 	if paneID != "" {
 		s.herdr.RememberRun(paneID, body.Model, effort)
 	}
@@ -877,6 +922,21 @@ func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, 
 	if herdrKind == "claude" && machine == "" && claudeSGLauncher() != "" {
 		return s.startClaudeSGAgent(ctx, name, cwd, label, args)
 	}
+	if machine == "" {
+		if p := s.localStandalonePlugin(herdrKind); p != nil {
+			if p.Protocol == "acp" {
+				return s.startBridgeAgent(ctx, "", p.ID, name, cwd, label, args)
+			}
+			return s.startCustomCommandAgent(ctx, "", p.ID, p.toLaunchOverride(), name, cwd, label, args)
+		}
+		if ov, _, ok := s.effectiveEngineOverride(herdrKind); ok {
+			return s.startCustomCommandAgent(ctx, "", herdrKind, ov, name, cwd, label, args)
+		}
+	} else {
+		if ov, src, ok := s.effectiveEngineOverride(herdrKind); ok && src == "settings" {
+			return s.startCustomCommandAgent(ctx, machine, herdrKind, ov, name, cwd, label, args)
+		}
+	}
 	s.trustForStart(ctx, machine, herdrKind, cwd, args)
 	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
 	if err != nil {
@@ -937,10 +997,119 @@ func (s *Server) collieBinFor(machine string) string {
 }
 
 func (s *Server) bridgeTranscriptDir(kind string) string {
-	if s != nil && s.sup != nil && s.sup.dir != "" {
-		return filepath.Join(s.sup.dir, "transcripts", kind)
+	return filepath.Join(s.collieDataDir(), "transcripts", kind)
+}
+
+// startCustomCommandAgent launches a built-in engine command override (such as
+// a wrapper script) or a standalone TUI plugin inside a fresh Herdr pane via
+// shell input, injecting `HERDR_AGENT=<detect_as>` so Herdr identifies the
+// foreground process and applies the expected screen manifest.
+func (s *Server) startCustomCommandAgent(ctx context.Context, machine, herdrKind string, ov EngineLaunchOverride, name, cwd, label string, args []string) (paneID, wsID string, err error) {
+	detectKind := strings.TrimSpace(ov.DetectAs)
+	if detectKind == "" {
+		detectKind = herdrKind
 	}
-	return filepath.Join(collieDir(), "transcripts", kind)
+	trustKind := herdrKind
+	if !strings.EqualFold(detectKind, "none") && detectKind != "" {
+		trustKind = detectKind
+	}
+	s.trustForStart(ctx, machine, trustKind, cwd, args)
+
+	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
+	if err != nil {
+		return "", "", err
+	}
+
+	targetHome := s.home
+	if machine != "" {
+		if mc, merr := s.herdr.machine(machine); merr == nil && mc.Home != "" {
+			targetHome = mc.Home
+		} else {
+			targetHome = ""
+		}
+	}
+	cmdLine := buildCustomCommandLine(ov, herdrKind, args, targetHome)
+
+	// Wait briefly for the shell PTY to initialize, then submit the launch command.
+	time.Sleep(150 * time.Millisecond)
+	sendErr := s.herdr.Call(ctx, "pane.send_input", map[string]any{
+		"pane_id": paneID,
+		"text":    cmdLine,
+		"keys":    []string{"Enter"},
+	}, nil)
+	if sendErr != nil {
+		if e1 := s.herdr.Call(ctx, "pane.send_text", map[string]any{"pane_id": paneID, "text": cmdLine}, nil); e1 != nil {
+			return paneID, wsID, e1
+		}
+		if e2 := s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": paneID, "keys": []string{"enter"}}, nil); e2 != nil {
+			return paneID, wsID, e2
+		}
+	}
+
+	expectDetect := !strings.EqualFold(detectKind, "none")
+	finish := func(blocked bool) (string, string, error) {
+		_ = s.herdr.Call(ctx, "agent.rename", map[string]any{"target": paneID, "name": name}, nil)
+		s.markStarted(paneID)
+		if machine == "" && (herdrKind == "codex" || detectKind == "codex") && len(args) >= 2 && args[0] == "resume" && args[1] != "" {
+			if p, _ := s.findTranscript("codex", "id", args[1], paneID, cwd); p != "" {
+				claimTranscript(p, paneID)
+			}
+		}
+		if machine == "" && (herdrKind == "agy" || detectKind == "agy") {
+			if sess := agyConversationArg(args); sess != "" {
+				s.rememberAgySession(paneID, sess)
+			}
+		}
+		s.herdr.Remember(paneID, name)
+		if blocked {
+			return paneID, wsID, &HerdrError{Code: "agent_not_ready", Message: herdrKind + " custom command blocked on startup"}
+		}
+		return paneID, wsID, nil
+	}
+
+	deadline := time.Now().Add(60 * time.Second)
+	for poll := 0; ; poll++ {
+		var info struct {
+			Agent struct {
+				Agent  *string `json:"agent"`
+				Status string  `json:"agent_status"`
+			} `json:"agent"`
+		}
+		if callErr := s.herdr.Call(ctx, "agent.get", map[string]any{"target": paneID}, &info); callErr == nil &&
+			info.Agent.Agent != nil && *info.Agent.Agent != "" {
+			got := *info.Agent.Agent
+			if !expectDetect || got == detectKind || got == herdrKind {
+				return finish(info.Agent.Status == "blocked")
+			}
+		}
+		if poll > 0 && poll%6 == 0 {
+			if rr, rerr := s.herdr.Read(ctx, paneID, "recent_unwrapped", "text", 20); rerr == nil {
+				if why := isCustomCommandFatalLine(rr.Text); why != "" {
+					return paneID, wsID, errors.New(why)
+				}
+			}
+			// Standalone custom TUI without a Herdr detection hint: settle after ~1.5s if no shell error appeared.
+			if !expectDetect && poll >= 6 {
+				return finish(false)
+			}
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			if rr, rerr := s.herdr.Read(ctx, paneID, "recent_unwrapped", "text", 20); rerr == nil {
+				if why := isCustomCommandFatalLine(rr.Text); why != "" {
+					return paneID, wsID, errors.New(why)
+				}
+				if why := deathReason(rr.Text); why != "" {
+					return paneID, wsID, errors.New(why)
+				}
+			}
+			return paneID, wsID, errors.New(herdrKind + " custom command did not become ready in time")
+		}
+		select {
+		case <-ctx.Done():
+			return paneID, wsID, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 // startBridgeAgent starts `collie _bridge <kind>` inside a fresh Herdr pane

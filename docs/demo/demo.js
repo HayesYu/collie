@@ -22,6 +22,10 @@
     agent({ pane_id: "w4:p1", workspace_id: "w4", name: "agy-1", kind: "agy", status: "waiting", cwd: "/home/alex/code/shop-api", topic: "整理数据库迁移脚本", created_at: ago(20), run: ["", ""] }),
     agent({ pane_id: "w5:p1", workspace_id: "w5", name: "fix-flaky-test", label: "查分页单测", kind: "codex", status: "working", cwd: "/home/alex/code/shop-api", created_at: ago(14), run: ["gpt-6.1-sol", "medium"] }),
     agent({ pane_id: "w6:p1@macbook", workspace_id: "w6@macbook", name: "release-notes", label: "写v1.4日志", kind: "claude", status: "done", cwd: "/Users/alex/code/shop-web", created_at: ago(14), run: ["sonnet", "low"] }),
+    // Plan A (#t16992) enriched herd seed: one blocked/needs-confirmation row
+    // (pinned amber) and one fresh just-finished unread row (bold + halo dot).
+    agent({ pane_id: "w8:p1", workspace_id: "w8", name: "review-auth", label: "评审确认", kind: "codex", status: "blocked", cwd: "/home/alex/code/shop-api", topic: "确认分页游标排序的评审意见", created_at: ago(9), run: ["gpt-6.1-sol", "high"] }),
+    agent({ pane_id: "w9:p1@macbook", workspace_id: "w9@macbook", name: "ux-polish", label: "胶囊样式收尾", kind: "claude", status: "done", cwd: "/Users/alex/code/shop-web", topic: "移动端引导胶囊对齐", created_at: ago(3), run: ["sonnet", "medium"] }),
   ];
   const shells = [
     { pane_id: "w7:p1", workspace_id: "w7", workspace_label: "logs", name: "logs", kind: "", status: "shell", cwd: "/home/alex/code/shop-api", title: "", is_agent: false, machine: "" },
@@ -32,6 +36,8 @@
   const workers = [
     { name: "fix-flaky-test", label: "查分页单测", kind: "codex", cwd: "/home/alex/code/shop-api", task: "找出 TestOrdersPagination 偶发失败的原因并修好", thread: "chat:main", pane_id: "w5:p1", workspace_id: "w5", machine: "", created_by: "collie", created_at: ago(14), status: "working", run: ["gpt-6.1-sol", "medium"] },
     { name: "release-notes", label: "写v1.4日志", kind: "claude", cwd: "/Users/alex/code/shop-web", task: "根据 v1.3..main 的提交写 v1.4 发布说明", thread: "chat:main", pane_id: "w6:p1@macbook", workspace_id: "w6@macbook", machine: "macbook", created_by: "collie", created_at: ago(14), status: "done", last_report: "CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项。", report_at: ago(6), run: ["sonnet", "low"] },
+    { name: "review-auth", label: "评审确认", kind: "codex", cwd: "/home/alex/code/shop-api", task: "处理 shop-api #58 评审：确认游标排序改动并回复评审意见", thread: "chat:main", pane_id: "w8:p1", workspace_id: "w8", machine: "", created_by: "collie", created_at: ago(9), status: "blocked", run: ["gpt-6.1-sol", "high"] },
+    { name: "ux-polish", label: "胶囊样式收尾", kind: "claude", cwd: "/Users/alex/code/shop-web", task: "把 onboarding 引导三短语改成极淡描边居中胶囊并跑齐明暗与多视口截图", thread: "chat:main", pane_id: "w9:p1@macbook", workspace_id: "w9@macbook", machine: "macbook", created_by: "collie", created_at: ago(3), status: "done", last_report: "胶囊三短语已改为极淡描边居中样式，明暗与 390/1440 截图全绿。", report_at: ago(1), run: ["sonnet", "medium"] },
   ];
   let seq = 100;
   const dismissed = new Set();
@@ -72,6 +78,16 @@
   entries[12].re = { entry: entries[9].id, who: "Collie", text: "fix-flaky-test 找到根因了：同一秒创建的订单只按 created_at 排序，顺序不稳定。" };
   entries[13].re = { entry: entries[4].id, who: "你", text: "另外首页首屏好像有点慢，有空看看。" };
   entries[14].re = { entry: entries[13].id, who: "Collie", text: "收到，首页首屏慢的事先记下了；等分页变更落完，我会先量手机端 LCP 和资源瀑布图，再拆具体优化项。" };
+  // Plan A (#t16992) herd beat: the newest unresolved item is the blocked
+  // review-auth confirmation (pinned amber row); ux-polish just finished and
+  // lands as the fresh 刚完工未读 row. Pushed after the index rewrites above so
+  // the curated re-link indices stay stable.
+  entries.push(
+    entry("event", "派出 review-auth（codex · devbox）", { tone: "spawn", ref: "review-auth", at: ago(0.6) }),
+    entry("collie", "shop-api #58 的游标排序评审需要你拍板：评审建议把分页游标从 created_at 换成 (created_at, id) 复合键并补边界页单测，我倾向直接按建议改。要怎么处理？", { at: ago(0.5), options: ["按建议改", "保持现状"] }),
+    entry("event", "派出 ux-polish（claude · macbook）", { tone: "spawn", ref: "ux-polish", at: ago(0.3) }),
+    entry("event", "ux-polish 回报：胶囊三短语已改为极淡描边居中样式，明暗与 390/1440 截图全绿。", { tone: "done", ref: "ux-polish", at: ago(0.15) }),
+  );
   const pinnedIds = [entries[1].id];
   const pendingSummary = (t) => String(t || "").replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")
     .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1").split("\n")
@@ -148,11 +164,34 @@
   let demoPeerHubBio = "帮你放牧一群 Agent 的边牧｜盯进度、收结论，只把关键决策端给你";
   let demoPeerCardCode = "DEMO2026CARD";
   const demoPeerHubID = "hub_4c8e91a2d301";
+  // Local Collie identity (custom nickname + avatar). The static demo seeds a
+  // nickname and a shipped raster fixture so every customized surface is
+  // visible at a glance; POST /api/identity below mutates it with the same
+  // view shape and error codes as the real hub.
+  const demoIdentity = {
+    name: "阿牧",
+    assistant_name: "阿牧",
+    assistant_avatar: "avatars/cobalt.png",
+    default_name: "Collie",
+    max_name_runes: 32,
+    max_avatar_bytes: 65536,
+  };
+  const demoIdentityView = () => ({
+    name: demoIdentity.name,
+    assistant_name: demoIdentity.assistant_name,
+    assistant_avatar: demoIdentity.assistant_avatar,
+    default_name: demoIdentity.default_name,
+    max_name_runes: demoIdentity.max_name_runes,
+    max_avatar_bytes: demoIdentity.max_avatar_bytes,
+  });
+  const demoAvatarDataRe = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+  const demoAvatarFixtureRe = /^avatars\/[A-Za-z0-9._-]+\.(?:png|jpe?g|webp)$/i;
   const demoPeers = [
     {
       id: "sam",
       hub_id: "hub_9f2a4c8e1d7b",
       name: "Sam的边牧",
+      avatar: "avatars/pine.png",
       note: "擅长把复杂系统讲清楚，偏好结论先行",
       addrs: ["http://192.168.1.42:7788"],
       primary_addr: "http://192.168.1.42:7788",
@@ -169,6 +208,7 @@
       id: "lin",
       hub_id: "hub_3b7e1d5c8a20",
       name: "Lin的边牧",
+      avatar: "avatars/plum.png",
       note: "",
       addrs: ["http://192.168.1.58:7788"],
       primary_addr: "http://192.168.1.58:7788",
@@ -185,6 +225,7 @@
       id: "zhou",
       hub_id: "hub_6e1c9a47b0d3",
       name: "周远的边牧",
+      avatar: "avatars/terracotta.png",
       note: "线上问题找我，Go / 分布式 / 可观测",
       addrs: ["http://192.168.1.77:7788"],
       primary_addr: "http://192.168.1.77:7788",
@@ -399,6 +440,13 @@
   const history = [
     { id: "h1", kind: "codex", cwd: "/home/alex/code/shop-api", name: "codex-3", session: "s3", ended: ago(60 * 20), topic: "升级 Go 到 1.25" },
     { id: "h2", kind: "claude", cwd: "/Users/alex/code/shop-web", name: "claude-4", session: "s4", ended: ago(60 * 30), topic: "图片懒加载", machine: "macbook" },
+    // Plan A (#t16992): enough 最近 rows to exercise the default-3 + expand toggle.
+    { id: "h3", kind: "codex", cwd: "/home/alex/code/shop-api", name: "codex-5", session: "s5", ended: ago(60 * 50), topic: "订单导出 CSV 流式写入" },
+    { id: "h4", kind: "claude", cwd: "/Users/alex/code/shop-web", name: "claude-6", session: "s6", ended: ago(60 * 70), topic: "结算页骨架屏对齐", machine: "macbook" },
+    { id: "h5", kind: "agy", cwd: "/home/alex/code/shop-api", name: "agy-2", session: "s7", ended: ago(60 * 90), topic: "迁移脚本回滚演练" },
+    { id: "h6", kind: "codex", cwd: "/home/alex/code/shop-api", name: "codex-7", session: "s8", ended: ago(60 * 120), topic: "优惠券兜底单测补全" },
+    { id: "h7", kind: "claude", cwd: "/Users/alex/code/shop-web", name: "claude-8", session: "s9", ended: ago(60 * 150), topic: "暗色模式对比度验收", machine: "macbook" },
+    { id: "h8", kind: "codex", cwd: "/home/alex/code/shop-api", name: "codex-9", session: "s10", ended: ago(60 * 200), topic: "压测基线脚本固化" },
   ];
   const extChats = {
     x1: [{ kind: "user", text: "根据这周的 commit 帮我写周报，分成已完成、进行中、下周计划。" }, { kind: "assistant", text: "**已完成**\n- 订单列表分页修复\n- 迁移脚本整理（41 → 33）\n\n**进行中**\n- 首页暗色模式\n\n**下周计划**\n- v1.4 发布" }],
@@ -442,6 +490,9 @@
   const timers = [
     { id: "tm1", spec: "weekdays 09:00", text: "检查各个任务的进展，有卡住的告诉我", target: "", enabled: true, next_run: later(60 * 18), owner: "you" },
     { id: "tm2", spec: "in 30m", text: "看一下 fix-flaky-test 跑完没有", target: "", enabled: true, next_run: later(16), owner: "collie" },
+    // Plan A (#t16992): four enabled timers so the slim auto meta can show 「2 接入 · 4 定时」-class counts.
+    { id: "tm3", spec: "every 2h", text: "巡检进行中分支的测试与阻塞项", target: "", enabled: true, next_run: later(95), owner: "collie" },
+    { id: "tm4", spec: "daily 18:30", text: "汇总当天完工的 Agent 任务", target: "", enabled: true, next_run: later(60 * 22), owner: "you" },
   ];
   const memFile = (name, text, min, size) => ({ name, text, size: size ?? text.length * 2, mod: ago(min) });
   const memory = {
@@ -660,8 +711,22 @@
       return q.id;
     }
     const isInPlace = !pick && !!inPlace && !!q;
-    if (q && q.role === "collie" && q.options?.length && !q.pick) {
-      q.pick = { state: "custom", text, at: new Date().toISOString(), ...(isInPlace ? { in_place: true } : {}) };
+    const nowIso = new Date().toISOString();
+    if (q && q.role === "collie" && ((q.options?.length && (!q.pick || q.pick.state === "receded")) || (q.check && !q.pick && !dismissed.has(q.id)))) {
+      q.pick = { state: "custom", text, at: nowIso, ...(isInPlace ? { in_place: true } : {}) };
+      dismissed.add(q.id);
+    } else if (!q) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const prev = entries[i];
+        if (!prev || prev.role === "event") continue;
+        if (prev.role === "collie" && prev.options?.length && !prev.pick && !dismissed.has(prev.id)) {
+          const prevAt = +new Date(prev.at) || 0;
+          if (prevAt && Math.max(0, Date.now() - prevAt) <= 5 * 60 * 1000) {
+            prev.pick = { state: "receded", at: nowIso };
+          }
+        }
+        break;
+      }
     }
     const mine = entry("user", text, {
       ...(q ? { re: { entry: q.id, who: q.role === "user" ? "你" : "Collie", text: q.text } } : {}),
@@ -844,6 +909,11 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
   const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
   const demoUploads = new Map();
   let demoUploadSeq = 0;
+  // Custom display names for the Devices page rename flow (key "" = the hub
+  // itself). Mutated by the rename mock routes and reflected in /api/devices
+  // and /api/state so the picker/sidebar sync exactly like the real hub.
+  const deviceAliases = { "": "", macbook: "", iphone: "", chrome: "" };
+  const demoNormalizeAlias = (raw) => String(raw || "").trim().slice(0, 40);
   const saveDemoUpload = (rawName, body) => {
     const clean = (rawName || "file.png").replace(/^.*[\\/]/, "") || "file.png";
     const blob = body instanceof Blob ? body : new Blob([body || ""]);
@@ -987,7 +1057,33 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       }
       return json({ ok: true, entry_id: cand, claps: next, max: 50, changed });
     }
-    if (p === "/api/super/dismiss") { if (body.id) dismissed.add(body.id); pushAll(); return json({ ok: true }); }
+    if (p === "/api/super/dismiss") {
+      if (body.id) {
+        dismissed.add(body.id);
+        const ent = entries.find((e) => e.id === body.id) || earlierEntries.find((e) => e.id === body.id);
+        if (ent && ent.role === "collie" && ent.options?.length && (!ent.pick || ent.pick.state === "receded")) {
+          ent.pick = { state: "dismissed", at: new Date().toISOString() };
+        }
+      }
+      pushAll();
+      return json({ ok: true });
+    }
+    if (p === "/api/super/dismiss-all") {
+      const targets = Array.isArray(body.ids) && body.ids.length ? body.ids : computePending().map((x) => x.id);
+      const done = [];
+      const nowIso = new Date().toISOString();
+      for (const id of targets) {
+        if (!id || dismissed.has(id)) continue;
+        dismissed.add(id);
+        const ent = entries.find((e) => e.id === id) || earlierEntries.find((e) => e.id === id);
+        if (ent && ent.role === "collie" && ent.options?.length && (!ent.pick || ent.pick.state === "receded")) {
+          ent.pick = { state: "dismissed", at: nowIso };
+        }
+        done.push(id);
+      }
+      pushAll();
+      return json({ ok: true, dismissed: done, count: done.length });
+    }
     if (p === "/api/super/pin") {
       const idx = pinnedIds.indexOf(body.id);
       if (body.pinned && body.id && idx < 0) pinnedIds.push(body.id);
@@ -1185,11 +1281,48 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/notify/test" && method === "POST") {
       return json({ ok: true, message: "测试提醒已发送（演示模式 HTTP 200）" });
     }
+    if (p === "/api/identity" && method === "GET") {
+      return json(demoIdentityView());
+    }
+    if (p === "/api/identity" && method === "POST") {
+      if (body.reset === true) {
+        demoIdentity.assistant_name = "";
+        demoIdentity.assistant_avatar = "";
+      }
+      if (typeof body.assistant_name === "string") {
+        const name = body.assistant_name.trim();
+        const runes = Array.from(name).length;
+        if (runes > demoIdentity.max_name_runes) {
+          return json({ error: "assistant_name_invalid", message: "昵称过长", max: demoIdentity.max_name_runes }, 400);
+        }
+        demoIdentity.assistant_name = name;
+      }
+      if (typeof body.assistant_avatar === "string" && body.assistant_avatar !== "") {
+        const av = body.assistant_avatar;
+        const isData = demoAvatarDataRe.test(av);
+        const isFixture = demoAvatarFixtureRe.test(av);
+        if (!isData && !isFixture) {
+          return json({ error: "assistant_avatar_invalid", message: "仅支持 PNG / JPEG / WebP 位图", max_bytes: demoIdentity.max_avatar_bytes }, 400);
+        }
+        if (isData) {
+          const b64 = av.slice(av.indexOf(",") + 1);
+          const decoded = Math.floor((b64.length * 3) / 4);
+          if (decoded > demoIdentity.max_avatar_bytes) {
+            return json({ error: "assistant_avatar_invalid", message: "头像超过 64KB", max_bytes: demoIdentity.max_avatar_bytes }, 400);
+          }
+        }
+        demoIdentity.assistant_avatar = av;
+      }
+      demoIdentity.name = demoIdentity.assistant_name || demoIdentity.default_name;
+      pushAll();
+      return json(demoIdentityView());
+    }
     if (p === "/api/super/peers" && method === "GET") {
       return json({
         hub_id: demoPeerHubID,
         hub_name: demoPeerHubName,
         hub_bio: demoPeerHubBio,
+        hub_avatar: demoIdentity.assistant_avatar,
         enabled: demoPeersEnabled,
         addrs: ["http://192.168.1.20:7788", "http://100.64.0.18:7788"],
         peers: demoPeers,
@@ -1447,6 +1580,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     });
     if (p === "/api/local-app") return json({ url: "" });
     if (p === "/api/models") { const k = q.get("kind") === "antigravity" ? "agy" : q.get("kind"); return json(models[k] || { models: [], efforts: [] }); }
+    if (p === "/api/agent-plugins") return json({ dir: "~/.collie/agents", plugins: [], errors: [] });
     if (p === "/api/quota") return json(demoQuota());
     if (p === "/api/quota/refresh" && method === "POST") {
       if (!demoQuotaLastManual || Date.now() - demoQuotaLastManual >= 30000) {
@@ -1590,12 +1724,26 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/devices") return json({
       devices: [
-        { id: "macbook", kind: "machine", name: "macbook", os: "darwin/arm64", online: true, home: "/Users/alex", version: "v0.3.11", agents: ["claude", "codex"], created_at: ago(60 * 24 * 3), last_seen: ago(0) },
-        { id: "iphone", kind: "browser", name: "iPhone · Safari", current: false, created_at: ago(60 * 24 * 3), last_seen: ago(12) },
-        { id: "chrome", kind: "browser", name: "Mac · Chrome", current: true, created_at: ago(60 * 24 * 2), last_seen: ago(0) },
+        { id: "macbook", kind: "machine", name: "macbook", alias: deviceAliases.macbook || "", os: "darwin/arm64", online: true, home: "/Users/alex", version: "v0.3.11", agents: ["claude", "codex"], created_at: ago(60 * 24 * 3), last_seen: ago(0) },
+        { id: "iphone", kind: "browser", name: "iPhone · Safari", alias: deviceAliases.iphone || "", current: false, created_at: ago(60 * 24 * 3), last_seen: ago(12) },
+        { id: "chrome", kind: "browser", name: "Mac · Chrome", alias: deviceAliases.chrome || "", current: true, created_at: ago(60 * 24 * 2), last_seen: ago(0) },
       ],
-      hub: { name: "devbox", home: "/home/alex", herdr: true, version: "v0.3.11", agents: ["claude", "codex", "agy"] }, addresses: ["http://192.168.1.20:7788"], latest: "v0.3.11",
+      hub: { name: "devbox", alias: deviceAliases[""] || "", home: "/home/alex", herdr: true, version: "v0.3.11", agents: ["claude", "codex", "agy"] }, addresses: ["http://192.168.1.20:7788"], latest: "v0.3.11",
     });
+    if (p === "/api/machine/rename" && method === "POST") {
+      const id = String(body.id || "");
+      if (!Object.prototype.hasOwnProperty.call(deviceAliases, id)) return json({ error: "machine not found" }, 404);
+      deviceAliases[id] = demoNormalizeAlias(body.alias);
+      const m = machines.find((x) => x.id === id);
+      if (m) m.alias = deviceAliases[id] || undefined;
+      return json({ ok: true, id, alias: deviceAliases[id] });
+    }
+    if ((m = /^\/api\/devices\/([^/]+)\/rename$/.exec(p)) && method === "POST") {
+      const id = decodeURIComponent(m[1]);
+      if (!Object.prototype.hasOwnProperty.call(deviceAliases, id)) return json({ error: "not found" }, 404);
+      deviceAliases[id] = demoNormalizeAlias(body.alias);
+      return json({ ok: true, id, alias: deviceAliases[id] });
+    }
     if (p === "/api/pair/new") return json({ code: "DEMO2026", expires: new Date(Date.now() + 600000).toISOString(), kind: body.kind });
     if ((m = /^\/api\/panes\/([^/]+)\/ask$/.exec(p))) { const id = decodeURIComponent(m[1]); return json(approvals[id] && agents.find((a) => a.pane_id === id)?.status === "blocked" ? { asking: true, approval: approvals[id] } : { asking: false }); }
     if ((m = /^\/api\/panes\/([^/]+)\/(keys|text)$/.exec(p))) {

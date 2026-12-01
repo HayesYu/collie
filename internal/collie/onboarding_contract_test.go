@@ -63,7 +63,7 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
   }
   for (const hook of [
     "data-onb-open-pop", "data-onb-select", "data-onb-model", "data-onb-launch",
-    "data-onb-quick-launch", "data-onb-copy-cli", "data-onb-goto-pick",
+    "data-onb-quick-launch", "data-onb-copy-cli", "data-onb-guide-cli", "data-onb-goto-pick",
     "data-onb-rescan", "data-onb-copy-diag", "data-onb-switch-recover", "data-onb-retry",
   ]) {
     assert.ok(appSrc.includes(hook), "missing DOM hook " + hook);
@@ -86,6 +86,10 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
   // Idea buttons keep the existing [data-idea] delegation (no competing handler).
   assert.ok(appSrc.includes('class="idea-btn" data-idea="${esc(tx(idea.promptKey, idea.promptZh))}"'),
     "ready ideas must render data-idea prompts through the existing delegation");
+  // #t16826: the old full-width rows carried a trailing remote arrow SVG; the
+  // new centered capsules are label-only and the arrow constant must be gone.
+  assert.ok(!appSrc.includes("ONB_ARROW_SVG") && !appSrc.includes("idea-btn-arrow"),
+    "ready ideas must not render the legacy trailing arrow");
   // Activation gate: real collie view, past pre-auth cache boot, history-free.
   assert.ok(appSrc.includes('const onbHistoryFreeNow = onbHistoryFree(allEntries);'), "must compute history-free gate");
   assert.ok(appSrc.includes('const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);'),
@@ -140,7 +144,8 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     ".onb-mark-wrap.is-lg", ".onb-mark-wrap.is-muted", ".onb-head-center",
     ".onb-head-left", ".onb-title", ".onb-sub", ".onb-ready-sub",
     ".ready-status-btn", ".ready-engine-name", ".ready-switch-hint", ".onb-chev",
-    ".ready-ideas", ".onb-shell .idea-btn", ".idea-btn-arrow", ".onb-loading-row",
+    ".ready-ideas", ".onb-shell .idea-btn", ".onb-shell .idea-btn:hover",
+    ".onb-shell .idea-btn:focus-visible", ".onb-loading-row",
     ".btn-spin", "@keyframes onb-spin", "@keyframes onb-enter",
     ".engine-list", ".engine-row", ".engine-row.is-selected", ".engine-row-btn",
     ".radio-circle", ".engine-info", ".engine-name-line", ".engine-name",
@@ -150,7 +155,8 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     ".onb-foot", ".onb-foot-note", ".onb-shell .btn.sm",
     ".cli-list", ".cli-row", ".cli-left", ".cli-text", ".cli-name-row",
     ".cli-name", ".cli-bin", ".cli-status-txt", ".cli-copy-btn", ".cli-copy-btn.is-copied",
-    ".cli-state-ok", ".cli-found-banner", ".cli-found-msg",
+    ".cli-state-ok", ".cli-desktop-hint", ".cli-guide", ".cli-guide-btn",
+    ".cli-found-banner", ".cli-found-msg",
     ".err-pill", ".tech-details", ".tech-details > summary", ".tech-pre",
     ".tech-foot", ".tech-hint", ".alt-section", ".alt-label", ".alt-grid",
     ".alt-btn", ".alt-btn.is-primary-alt", ".alt-btn-left", ".alt-btn-txt",
@@ -175,6 +181,38 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
   const onbCss = cssSrc.slice(cssSrc.indexOf("#t16604 Style A"));
   assert.ok(onbCss.includes("var(--danger-soft)") && onbCss.includes("var(--ok-soft)")
     && onbCss.includes("color-mix(in srgb, var(--danger) 30%"), "fail/none surfaces must use theme tokens");
+
+  // #t16826 ready ideas: a centered wrapping flex measure of three ultra-light
+  // outline capsules, replacing the old full-width divider rows + trailing arrow.
+  const readyIdeasRule = onbCss.match(/\.ready-ideas\s*\{([^}]*)\}/);
+  assert.ok(readyIdeasRule, "must ship the .ready-ideas container rule");
+  for (const decl of [
+    "margin: 24px auto 0", "max-width: 560px", "display: flex",
+    "flex-wrap: wrap", "justify-content: center", "align-items: center", "gap: 9px",
+  ]) {
+    assert.ok(readyIdeasRule[1].includes(decl), ".ready-ideas must declare " + decl);
+  }
+  // Anchor on the rule body that actually carries the capsule skin (the shared
+  // motion selector list also mentions .onb-shell .idea-btn).
+  const ideaBtnRule = onbCss.match(/\.onb-shell \.idea-btn\s*\{([^}]*?border-radius:\s*999px;[^}]*)\}/);
+  assert.ok(ideaBtnRule, "must ship the .onb-shell .idea-btn capsule rule");
+  for (const decl of [
+    "display: inline-flex", "justify-content: center", "min-width: 0",
+    "max-width: 100%", "padding: 8px 15px", "border: 1px solid var(--line)",
+    "border-radius: 999px", "background: transparent", "font-size: 13px",
+    "text-align: center",
+  ]) {
+    assert.ok(ideaBtnRule[1].includes(decl), ".idea-btn capsule must declare " + decl);
+  }
+  assert.ok(onbCss.includes(".onb-shell .idea-btn:hover")
+    && onbCss.includes("background: var(--bg-2)")
+    && onbCss.includes("border-color: var(--line-2)"),
+    "capsule hover must repaint the faint wash and brighten the border via tokens");
+  assert.ok(!onbCss.includes("idea-btn-arrow"), "legacy .idea-btn-arrow rule must be removed");
+  assert.ok(!/\.onb-shell \.idea-btn\s*\{[^}]*border-bottom/.test(onbCss),
+    "capsules must not carry the old full-width divider border");
+  assert.match(cssSrc, /@media \(max-width: 640px\) \{[\s\S]*?\.ready-ideas \{ gap: 8px; \}[\s\S]*?\.onb-shell \.idea-btn \{ padding: 7px 13px; \}/,
+    "mobile media block must tighten the pill gap and padding");
 
   // ─── D. i18n: every onb key referenced from app.js is bilingual + parity ─
   const storage = new Map();
@@ -217,6 +255,23 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
   assert.equal(I.D.zh["collie.onb.idea3Prompt"], "帮我把今天的待办按优先级理顺，拆出可以并行交给 agent 做的部分。");
   assert.equal(I.D.zh["collie.onb.composer.pick"], "选好引擎并启动后，即可在这里直接对话…");
   assert.ok(I.D.en["collie.onb.idea1Prompt"].includes("three projects"), "en idea1 prompt must match approved intent");
+  // #t16878: the zero-CLI subtitle must point out desktop App != CLI in both
+  // locales, and the desktop-probe / no-command guide copies must be pinned.
+  assert.ok(I.D.zh["collie.onb.noneSub"].includes("桌面端 App")
+    && I.D.zh["collie.onb.noneSub"].includes("命令行驱动 Agent")
+    && I.D.zh["collie.onb.noneSub"].includes("重新检测"),
+    "zh noneSub must explain desktop app vs CLI and point to rescan");
+  assert.ok(/command line/i.test(I.D.en["collie.onb.noneSub"])
+    && /desktop app or IDE/i.test(I.D.en["collie.onb.noneSub"])
+    && /Detect again/i.test(I.D.en["collie.onb.noneSub"]),
+    "en noneSub must explain CLI vs desktop app and point to detect");
+  assert.equal(I.D.zh["collie.onb.desktopHint"], "检测到已装桌面端，仍需安装 CLI");
+  assert.equal(I.D.en["collie.onb.desktopHint"], "Desktop app found — CLI still required");
+  assert.equal(I.D.zh["collie.onb.guideBtn"], "查看安装指引");
+  assert.equal(I.D.en["collie.onb.guideBtn"], "Install guide");
+  assert.ok(I.D.zh["collie.onb.guideHint"].includes("{name}")
+    && I.D.en["collie.onb.guideHint"].includes("{name}"),
+    "guideHint must keep the {name} placeholder in both locales");
 
   // ─── E. Go additive API + error-code wiring ────────────────────────────
   assert.ok(onbGo.includes("type RouterErrorView struct") && onbGo.includes('json:"code"'),
@@ -236,9 +291,24 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
   assert.ok(engGo.includes("sp.routerErr = nil"), "engine switch must clear the router error");
   assert.ok(onbGo.includes('InstallCmd: "npm i -g @anthropic-ai/claude-code"')
     && onbGo.includes('InstallCmd: "npm i -g @openai/codex"')
-    && onbGo.includes('InstallCmd: "brew install antigravity-cli"')
+    && onbGo.includes('InstallCmd: "curl -fsSL https://antigravity.google/cli/install.sh | bash"')
     && onbGo.includes('InstallCmd: "curl https://cursor.com/install -fsS | bash"'),
-    "catalog install commands must match the approved prototype exactly");
+    "catalog install commands must be the verified official public installers");
+  // #t16878: the fictional brew formula must be gone from the Go source and
+  // the new desktop probe contract must exist (field + macOS-only probe + seam).
+  assert.ok(!onbGo.includes("brew install antigravity-cli"),
+    "fictional 'brew install antigravity-cli' command must be removed");
+  assert.ok(onbGo.includes("DesktopInstalled bool") && onbGo.includes('json:"desktop_installed,omitempty"'),
+    "OnbCliView must carry the optional desktop_installed JSON field");
+  assert.ok(onbGo.includes("func onbDesktopAppInstalled(id, home string) bool")
+    && onbGo.includes('runtime.GOOS != "darwin"')
+    && onbGo.includes("/Applications/Antigravity.app")
+    && onbGo.includes("/Applications/Cursor.app")
+    && onbGo.includes("/Applications/ChatGPT.app")
+    && onbGo.includes("/Applications/Claude.app"),
+    "macOS read-only desktop bundle probe must cover all four vendors");
+  assert.ok(srvGo.includes("onbDesktopProbe func(id, home string) bool"),
+    "Server must carry the desktop-probe seam");
 
   // ─── F. Node VM behavioral smoke: four phases + actions + boundary ──────
   function makeClassList() {
@@ -281,14 +351,20 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  const AGY_INSTALL_CMD = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
   const CLI_ROWS = {
     claude: { id: "claude", name: "Claude Code", bin: "claude", kind: "claude", router: true, recommended: true, install_cmd: "npm i -g @anthropic-ai/claude-code", installed: true, path: "/fake/claude", version: "claude 1.0" },
     codex: { id: "codex", name: "Codex", bin: "codex", kind: "codex", router: true, install_cmd: "npm i -g @openai/codex", installed: true, path: "/fake/codex", version: "codex 0.2" },
-    agy: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: "brew install antigravity-cli", installed: true, path: "/fake/agy", version: "agy 0.9" },
+    agy: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: AGY_INSTALL_CMD, installed: true, path: "/fake/agy", version: "agy 1.5" },
     cursor: { id: "cursor", name: "Cursor", bin: "cursor-agent", router: false, install_cmd: "curl https://cursor.com/install -fsS | bash", installed: false },
     claudeMissing: { id: "claude", name: "Claude Code", bin: "claude", kind: "claude", router: true, recommended: true, install_cmd: "npm i -g @anthropic-ai/claude-code", installed: false },
     codexMissing: { id: "codex", name: "Codex", bin: "codex", kind: "codex", router: true, install_cmd: "npm i -g @openai/codex", installed: false },
-    agyMissing: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: "brew install antigravity-cli", installed: false },
+    agyMissing: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: AGY_INSTALL_CMD, installed: false },
+    // #t16878: macOS probe says the desktop bundle exists but the CLI is absent.
+    agyDesktopOnly: { id: "antigravity", name: "Antigravity", bin: "agy", kind: "antigravity", router: true, install_cmd: AGY_INSTALL_CMD, installed: false, desktop_installed: true },
+    claudeDesktopOnly: { id: "claude", name: "Claude Code", bin: "claude", kind: "claude", router: true, recommended: true, install_cmd: "npm i -g @anthropic-ai/claude-code", installed: false, desktop_installed: true },
+    // Defensive row: catalog entry with no one-line command -> guide button + panel.
+    noCmd: { id: "future-cli", name: "Future CLI", bin: "future-cli", kind: "", router: false, install_cmd: "", installed: false },
   };
   const ENG = {
     claude: { kind: "claude", label: "Claude Code", bin: "/fake/claude", installed: true },
@@ -301,7 +377,7 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     agy: { models: [{ id: "agy-model-x", label: "Antigravity 2.0" }], default: "agy-model-x" },
   };
 
-  function makeHarness(routes) {
+  function makeHarness(routes, i18nStub) {
     const bySel = new Map();
     function getEl(sel) {
       if (!bySel.has(sel)) {
@@ -381,6 +457,9 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
       },
     };
     ctx.window = ctx; ctx.globalThis = ctx;
+    // Optional localized CollieI18n stub (e.g. the English dictionary) so the
+    // real tx() path renders non-Chinese copies in the VM.
+    if (i18nStub) ctx.CollieI18n = i18nStub;
     const marker = "  boot();\n})();";
     assert.ok(appSrc.indexOf(marker) >= 0, "expected boot() tail marker");
     const instrumented = appSrc.replace(marker,
@@ -418,6 +497,32 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     error: { code: "auth", kind: "antigravity", detail: "401 Unauthorized: token expired", at: "2026-11-30T10:00:00Z", retries: 2 },
     scanned_at: "2026-11-30T10:01:00Z",
   };
+  // #t16878: zero-CLI state where the macOS read-only probe found desktop
+  // bundles (desktop_installed=true) but no CLI binaries.
+  const DESKTOP_ONB = {
+    clis: [CLI_ROWS.claudeDesktopOnly, CLI_ROWS.codexMissing, CLI_ROWS.agyDesktopOnly, CLI_ROWS.cursor],
+    engines: [], current: "antigravity", model: "", scanned_at: "2026-11-30T11:00:00Z",
+  };
+  // Defensive catalog shape: one row has no one-line install command.
+  const GUIDE_ONB = {
+    clis: [CLI_ROWS.claudeMissing, CLI_ROWS.noCmd, CLI_ROWS.agyMissing, CLI_ROWS.cursor],
+    engines: [], current: "", model: "", scanned_at: "2026-11-30T11:05:00Z",
+  };
+  // Minimal CollieI18n stub driving the real tx() branch with the pinned EN dict.
+  const EN_I18N_STUB = {
+    getLang: () => "en",
+    getPref: () => "en",
+    locale: () => "en-US",
+    onChange: () => () => {},
+    t: (key, vars, fallback) => {
+      let s = Object.prototype.hasOwnProperty.call(I.D.en, key) ? I.D.en[key]
+        : (fallback !== undefined ? fallback : key);
+      if (vars) for (const [k, v] of Object.entries(vars)) {
+        s = String(s).split("{" + k + "}").join(String(v));
+      }
+      return s;
+    },
+  };
 
   // F1. Ready phase: mark, real pop trigger, exact ideas, usable composer, boundary.
   {
@@ -431,6 +536,7 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     assert.ok(html.indexOf("data-onb-open-pop") >= 0, "ready pill must carry the pop-open hook");
     assert.ok(html.indexOf('aria-controls="collie-head-pop"') >= 0, "ready pill must aria-control the real pop");
     assert.equal((html.match(/class="idea-btn"/g) || []).length, 3, "must render exactly 3 idea buttons");
+    assert.ok(html.indexOf("idea-btn-arrow") < 0, "ready idea buttons must not render the trailing arrow");
     assert.ok(html.indexOf(READY_ONB ? "看一下工作区里最近改动最多的三个项目" : "") >= 0, "idea1 prompt");
     assert.ok(html.indexOf("每天早上 9 点帮我看一下各个任务的进展") >= 0, "idea2 prompt");
     assert.ok(html.indexOf("帮我把今天的待办按优先级理顺") >= 0, "idea3 prompt");
@@ -520,7 +626,8 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     const cliById = Object.fromEntries(h.T.onb.data.clis.map((c) => [c.id, c]));
     assert.equal(cliById.claude.install_cmd, "npm i -g @anthropic-ai/claude-code", "claude catalog command");
     assert.equal(cliById.codex.install_cmd, "npm i -g @openai/codex", "codex catalog command");
-    assert.equal(cliById.antigravity.install_cmd, "brew install antigravity-cli", "antigravity catalog command");
+    assert.equal(cliById.antigravity.install_cmd, AGY_INSTALL_CMD, "antigravity catalog command is the official curl bootstrapper");
+    assert.ok(!JSON.stringify(NONE_ONB).includes("brew install antigravity-cli"), "mock payload must not carry the fictional brew command");
     assert.equal(cliById.cursor.install_cmd, "curl https://cursor.com/install -fsS | bash", "cursor catalog command");
     const fakeCopyBtn = {
       disabled: false,
@@ -640,6 +747,102 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     assert.equal(h.T.onb.loadState, "fail", "double failure must set loadState=fail");
     const html = h.getEl("#super-thread").innerHTML;
     assert.ok(html.indexOf('data-onb-phase') < 0, "failed aggregate must unmount the onboarding shell");
+  }
+
+  // F6. #t16878 desktop-app-only rows render the inline "desktop found, CLI
+  // still required" hint alongside the strengthened subtitle; a row without a
+  // one-line command gets a guide toggle whose panel expands/collapses.
+  {
+    const h = makeHarness({ onb: DESKTOP_ONB });
+    await sleep(120);
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf('data-onb-phase="none"') >= 0, "F6 none phase must render");
+    assert.ok(html.indexOf("Collie 通过命令行驱动 Agent") >= 0
+      && html.indexOf("仅装桌面端 App") >= 0
+      && html.indexOf("请先安装任意一个 CLI") >= 0,
+      "F6 strengthened zh noneSub must explain desktop App != CLI and point to rescan");
+    assert.equal((html.match(/cli-desktop-hint/g) || []).length, 2,
+      "F6 exactly the two desktop-only rows render the hint element");
+    assert.ok(html.indexOf("检测到已装桌面端，仍需安装 CLI") >= 0, "F6 zh desktop hint copy");
+    assert.equal((html.match(/has-desktop-hint/g) || []).length, 2,
+      "F6 exactly two rows carry the has-desktop-hint class");
+    assert.ok(html.indexOf('data-onb-copy-cli="antigravity"') >= 0
+      && html.indexOf('data-onb-copy-cli="claude"') >= 0,
+      "F6 desktop-only rows keep their verified copy-command actions");
+    assert.ok(html.indexOf("data-onb-guide-cli=") < 0,
+      "F6 rows that all carry commands must not render guide buttons");
+
+    const hg = makeHarness({ onb: GUIDE_ONB });
+    await sleep(120);
+    const g0 = hg.getEl("#super-thread").innerHTML;
+    assert.ok(g0.indexOf('data-onb-guide-cli="future-cli"') >= 0,
+      "F6 no-command row must render the guide button");
+    assert.ok(g0.indexOf("查看安装指引") >= 0, "F6 zh guide button label");
+    assert.ok(g0.indexOf('aria-expanded="false"') >= 0, "F6 guide button starts collapsed");
+    assert.ok(g0.indexOf('id="cli-guide-future-cli"') < 0, "F6 guide panel hidden before toggle");
+    assert.ok(g0.indexOf('data-onb-copy-cli="antigravity"') >= 0
+      && g0.indexOf('data-onb-copy-cli="cursor"') >= 0,
+      "F6 command-bearing rows keep their copy buttons beside the guide row");
+
+    const fakeGuideBtn = {
+      disabled: false,
+      hasAttribute: (a) => a === "data-onb-guide-cli",
+      getAttribute: (a) => (a === "data-onb-guide-cli" ? "future-cli" : null),
+      closest: () => fakeGuideBtn,
+    };
+    await hg.T.onbThreadClick({ target: fakeGuideBtn, preventDefault() {}, stopPropagation() {} });
+    await sleep(30);
+    const g1 = hg.getEl("#super-thread").innerHTML;
+    assert.ok(g1.indexOf('id="cli-guide-future-cli"') >= 0, "F6 guide panel expands on click");
+    assert.ok(g1.indexOf("暂无一键安装命令") >= 0
+      && g1.indexOf("Future CLI") >= 0
+      && g1.indexOf("官方网站") >= 0,
+      "F6 expanded panel carries the zh guidance with the row name interpolated");
+    assert.ok(g1.indexOf('data-onb-guide-cli="future-cli" aria-expanded="true"') >= 0,
+      "F6 guide button must mark aria-expanded=true while open");
+    // A second click on the same toggle collapses the panel.
+    await hg.T.onbThreadClick({ target: fakeGuideBtn, preventDefault() {}, stopPropagation() {} });
+    await sleep(30);
+    const g2 = hg.getEl("#super-thread").innerHTML;
+    assert.ok(g2.indexOf('id="cli-guide-future-cli"') < 0, "F6 second click must collapse the guide panel");
+    assert.ok(g2.indexOf('data-onb-guide-cli="future-cli" aria-expanded="false"') >= 0,
+      "F6 guide button returns to aria-expanded=false");
+  }
+
+  // F7. English locale path: the same desktop hint, strengthened subtitle and
+  // guide panel render through the real tx() branch with the pinned EN dict.
+  {
+    const h = makeHarness({ onb: DESKTOP_ONB }, EN_I18N_STUB);
+    await sleep(120);
+    const html = h.getEl("#super-thread").innerHTML;
+    assert.ok(html.indexOf("Desktop app found — CLI still required") >= 0, "F7 en desktop hint copy");
+    assert.equal((html.match(/Desktop app found — CLI still required/g) || []).length, 2,
+      "F7 both desktop-only rows carry the EN hint");
+    assert.ok(/Collie drives agents from the command line/.test(html)
+      && /desktop app or IDE by itself/.test(html)
+      && /Detect again/.test(html),
+      "F7 strengthened EN noneSub must explain CLI vs desktop app");
+
+    const hg = makeHarness({ onb: GUIDE_ONB }, EN_I18N_STUB);
+    await sleep(120);
+    const g0 = hg.getEl("#super-thread").innerHTML;
+    assert.ok(g0.indexOf("Install guide") >= 0, "F7 en guide button label");
+    assert.ok(g0.indexOf('data-onb-guide-cli="future-cli"') >= 0, "F7 en guide hook present");
+    const fakeGuideBtnEn = {
+      disabled: false,
+      hasAttribute: (a) => a === "data-onb-guide-cli",
+      getAttribute: (a) => (a === "data-onb-guide-cli" ? "future-cli" : null),
+      closest: () => fakeGuideBtnEn,
+    };
+    await hg.T.onbThreadClick({ target: fakeGuideBtnEn, preventDefault() {}, stopPropagation() {} });
+    await sleep(30);
+    const g1 = hg.getEl("#super-thread").innerHTML;
+    assert.ok(g1.indexOf("has no one-line install command") >= 0
+      && g1.indexOf("Future CLI") >= 0
+      && g1.indexOf("official website") >= 0,
+      "F7 expanded EN guide hint must interpolate the row name");
+    assert.ok(g1.indexOf('data-onb-guide-cli="future-cli" aria-expanded="true"') >= 0,
+      "F7 en guide button must expand");
   }
 
   console.log("onboarding Style A contract ok: symbols/hooks/css/i18n(" + usedKeys.size + " keys)/go-api/vm-phases");

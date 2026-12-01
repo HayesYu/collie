@@ -452,7 +452,7 @@ const pickedHtml = T.replyOptsMarkup({ ...decEntry, pick: { state: "picked", tex
 assert.ok(pickedHtml.includes("已选：") && pickedHtml.includes("方案 A") && !pickedHtml.includes("is-replied"), "pure option click keeps 已选：<opt>");
 
 const customHtml = T.replyOptsMarkup({ ...decEntry, pick: { state: "custom", text: "不要展开详情模式，保持单态卡片", at: "2026-11-27T10:02:00Z" } }, 0, [decEntry], new Set());
-assert.ok(customHtml.includes("is-replied") && customHtml.includes("已回复"), "free-text reply renders light 已回复 pill");
+assert.ok(customHtml.includes("is-replied") && customHtml.includes("已文字回复"), "free-text reply renders light 已文字回复 pill");
 assert.ok(!customHtml.includes("不要展开详情模式"), "free-text reply must NOT duplicate user's typed text in decision card pill or body");
 assert.ok(!customHtml.includes("rr-custom-note"), "free-text reply must omit duplicate .rr-custom-note block");
 

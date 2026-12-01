@@ -130,7 +130,7 @@ func TestDetectAgentsPiAndOmp(t *testing.T) {
 func TestAgentErrRe(t *testing.T) {
 	for l, want := range map[string]bool{
 		// Fatal API / auth / quota / prefix errors -> true
-		"● Please run /login · API Error: 403 LLMBox: quota exceeded: Daily Limits exceeded.": true,
+		"● Please run /login · API Error: 403 Gateway: quota exceeded: Daily Limits exceeded.": true,
 		"⎿  API Error: 529 overloaded":         true,
 		"■ unexpected status 401 Unauthorized": true,
 		"■ stream disconnected unexpectedly":   true,

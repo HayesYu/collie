@@ -642,7 +642,7 @@ const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "expected boot marker in web/app.js");
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { getSup: () => sup, setSup: (s) => { sup = normSup(s); }, setLocalState, setView: (v) => { view = v; }, setBooted: (b) => { booted = !!b; }, route, renderSide, renderSuper, renderPendingBar, activePending, sendSuper, computeUnreadInfo, updateSuperJump, maybeScheduleReadAtBottom, maybeAdvanceReadByScroll, flushPendingChatRead, openThreadDrawer, closeThreadDrawer, clearProgScroll: () => { programmaticScrollUntil = 0; }, getActiveCollieRestore: () => activeCollieRestore, getReadState: () => ({ readCursorId, serverReadCursorId, sessionUnreadMarkerId, unreadAnchorApplied, pendingUnreadAnchorOnVisible }), resetReadState: (srv = '', loc = '') => { older = []; sup = { router: { status: 'idle' }, entries: [], workers: [], pending: [], pinned: [] }; pendingSays.length = 0; dismissedLocal.clear(); pickedReplyOpts.clear(); readCursorId = ''; serverReadCursorId = srv; sessionUnreadMarkerId = ''; unreadAnchorApplied = false; pendingUnreadAnchorOnVisible = false; activeCollieRestore = null; scrollByRoute.clear(); scrollByIdx.clear(); cancelInitialAnchor(); clearScrollReadTimer(); cancelPendingChatRead(); if (loc) localStorage.setItem('collie.chatReadEntryId', JSON.stringify(loc)); else localStorage.removeItem('collie.chatReadEntryId'); } };\n})();"
+  "  globalThis.__test = { getSup: () => sup, setSup: (s) => { sup = normSup(s); }, setLocalState, setView: (v) => { view = v; }, setBooted: (b) => { booted = !!b; }, route, renderSide, renderSuper, renderPendingBar, dismissPending, setPendingOpen: (v) => { pendingOpen = !!v; renderPendingBar(); }, activePending, sendSuper, computeUnreadInfo, updateSuperJump, maybeScheduleReadAtBottom, maybeAdvanceReadByScroll, flushPendingChatRead, openThreadDrawer, closeThreadDrawer, clearProgScroll: () => { programmaticScrollUntil = 0; }, getActiveCollieRestore: () => activeCollieRestore, getReadState: () => ({ readCursorId, serverReadCursorId, sessionUnreadMarkerId, unreadAnchorApplied, pendingUnreadAnchorOnVisible }), resetReadState: (srv = '', loc = '') => { older = []; sup = { router: { status: 'idle' }, entries: [], workers: [], pending: [], pinned: [] }; pendingSays.length = 0; dismissedLocal.clear(); pickedReplyOpts.clear(); readCursorId = ''; serverReadCursorId = srv; sessionUnreadMarkerId = ''; unreadAnchorApplied = false; pendingUnreadAnchorOnVisible = false; activeCollieRestore = null; scrollByRoute.clear(); scrollByIdx.clear(); cancelInitialAnchor(); clearScrollReadTimer(); cancelPendingChatRead(); if (loc) localStorage.setItem('collie.chatReadEntryId', JSON.stringify(loc)); else localStorage.removeItem('collie.chatReadEntryId'); } };\n})();"
 );
 vm.runInContext(instrumented, ctx);
 
@@ -906,12 +906,26 @@ const mkEntry = (n, role, text, extra = {}) => ({
     last_read_entry_id: "e1",
   });
   T.renderSuper({ force: true });
-  assert.ok(threadBox.innerHTML.includes("已处理</button>"), "check button must read 已处理");
-  assert.ok(!threadBox.innerHTML.includes("已看</button>"), "check button must not read 已看");
+  // #t16866: the UNCLICKED --check card is an action: hollow box glyph +
+  // explicit「标为已处理」label in .reply-ack, and it must NOT carry the
+  // completed-check glyph or the done copy inside the button.
+  const p0ThreadHtml = threadBox.innerHTML;
+  assert.ok(p0ThreadHtml.includes('data-ack="e2"'), "pending check button keeps data-ack hook");
+  assert.ok(p0ThreadHtml.includes('class="reply-ack"'), "pending check button uses .reply-ack");
+  assert.ok(p0ThreadHtml.includes('class="reply-ack-box"') && p0ThreadHtml.includes('<rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/>'), "pending check button uses hollow rounded-square icon");
+  assert.ok(p0ThreadHtml.includes("标为已处理"), "pending check button reads 标为已处理");
+  assert.ok(!p0ThreadHtml.includes("reply-ack-done"), "unclicked card must not render the settled receipt");
+  assert.ok(!p0ThreadHtml.includes("M5 12.5l4.5 4.5L19 7.5"), "unclicked card must not use the completed check glyph");
+  assert.ok(!p0ThreadHtml.includes("已处理</button>"), "pending button must not use the done label");
+  assert.ok(!p0ThreadHtml.includes("已看</button>"), "check button must not read 已看");
   const pendingBarHtml = getEl("#pending-bar").innerHTML;
   assert.ok(pendingBarHtml.includes(">待处理<"), "pending bar must read 待处理");
   assert.ok(!pendingBarHtml.includes("待你确认"), "pending bar must not read 待你确认");
-  assert.ok(pendingBarHtml.includes('title="标为已处理"') && pendingBarHtml.includes('aria-label="标为已处理"'), "pending dismiss X must use 标为已处理");
+  // Single-item collapsed bar now exposes the same hollow-check one-click done.
+  assert.ok(pendingBarHtml.includes('class="pending-done" data-dismiss="e2"'), "single bar uses .pending-done data-dismiss");
+  assert.ok(pendingBarHtml.includes('<rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/>'), "single bar done button uses hollow box icon");
+  assert.ok(pendingBarHtml.includes('title="标为已处理"') && pendingBarHtml.includes('aria-label="标为已处理"'), "pending done control must use 标为已处理 title/aria");
+  assert.ok(!pendingBarHtml.includes('class="pending-x" data-dismiss'), "dismiss control no longer uses the X button class");
 
   // Unquoted user send must NOT optimistically clear pure --check item.
   await T.sendSuper("顺便问下构建状态", null, false);
@@ -926,7 +940,77 @@ const mkEntry = (n, role, text, extra = {}) => ({
   T.resetReadState("", "");
   T.setSup({ router: { status: "idle" }, entries: legacyEntries, workers: [], pinned: [] });
   T.renderSuper({ force: true });
-  assert.ok(threadBox.innerHTML.includes('data-ack="e1"') && threadBox.innerHTML.includes("已处理</button>"), "legacy fallback keeps pure --check across unquoted user msg");
+  const legacyHtml = threadBox.innerHTML;
+  assert.ok(legacyHtml.includes('data-ack="e1"') && legacyHtml.includes("标为已处理") && legacyHtml.includes('class="reply-ack-box"') && legacyHtml.includes('<rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/>'), "legacy fallback keeps pure --check actionable with hollow icon + 标为已处理");
+  assert.ok(!legacyHtml.includes("已处理</button>"), "legacy fallback must not render the old done-label button");
+
+  // 12b) #t16866 end-to-end state sync: expanded bar rows each carry a light
+  //      one-click done control; dismissing one posts the unchanged
+  //      /api/super/dismiss contract, removes the row in place, flips the
+  //      message to the quiet settled receipt and decrements the count;
+  //      dismissing all hides the bar at zero.
+  fetchCalls.length = 0;
+  const uxEntries = [
+    mkEntry(1, "user", "今天三件事都点一下"),
+    mkEntry(2, "collie", "续签证书", { check: true }),
+    mkEntry(3, "collie", "审批后台通过", { check: true }),
+    mkEntry(4, "collie", "重启构建机", { check: true }),
+  ];
+  T.resetReadState("", "");
+  T.setSup({
+    router: { status: "idle" },
+    entries: uxEntries,
+    workers: [],
+    pending: [
+      { id: "e2", at: uxEntries[1].at, summary: "续签证书", check: true },
+      { id: "e3", at: uxEntries[2].at, summary: "审批后台通过", check: true },
+      { id: "e4", at: uxEntries[3].at, summary: "重启构建机", check: true },
+    ],
+    pinned: [],
+    last_read_entry_id: "e1",
+  });
+  T.renderSuper({ force: true });
+  let uxBar = getEl("#pending-bar").innerHTML;
+  assert.ok(uxBar.includes('data-toggle-pending'), "multi-item bar offers expand toggle");
+  assert.ok(uxBar.includes('class="pending-count">3<'), "collapsed bar count reads 3");
+  assert.equal(getEl("#pending-list").hidden, true, "pending list starts collapsed");
+  T.setPendingOpen(true);
+  let uxList = getEl("#pending-list").innerHTML;
+  for (const uxId of ["e2", "e3", "e4"]) {
+    assert.ok(uxList.indexOf('class="pending-done" data-dismiss="' + uxId + '"') !== -1, "row " + uxId + " has pending-done dismiss");
+    assert.ok(uxList.indexOf('aria-label="标为已处理"') !== -1, "row " + uxId + " done control labelled");
+  }
+  assert.equal((uxList.match(/data-dismiss="/g) || []).length, 3, "exactly 3 row dismiss buttons");
+  assert.ok(uxList.includes('<rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/>'), "row done buttons use hollow box icon");
+  await T.dismissPending("e2");
+  await wait(0);
+  const dismissCalls = fetchCalls.filter((c) => c.url === "/api/super/dismiss");
+  assert.equal(dismissCalls.length, 1, "one dismiss POST per click");
+  assert.equal(dismissCalls[0].method, "POST", "dismiss uses POST");
+  assert.equal(dismissCalls[0].body, JSON.stringify({ id: "e2" }), "dismiss body stays {id:e2} protocol");
+  assert.equal(T.activePending().length, 2, "pending count drops to 2 after one dismiss");
+  assert.ok(!T.activePending().some((p) => p.id === "e2"), "e2 leaves active pending");
+  T.renderSuper({ force: true });
+  const uxThread = threadBox.innerHTML;
+  assert.ok(uxThread.includes("reply-ack-done"), "dismissed message renders quiet settled receipt");
+  const e2At = uxThread.indexOf('data-entry="e2"');
+  const e2Slice = uxThread.slice(e2At, e2At + 700);
+  assert.ok(e2Slice.includes("reply-ack-done-ico") && e2Slice.includes("已处理"), "e2 settled marker is check + 已处理");
+  assert.ok(!e2Slice.includes('data-ack="e2"'), "e2 pending action button removed after dismiss");
+  assert.ok(uxThread.includes('data-ack="e3"') && uxThread.includes('data-ack="e4"'), "e3/e4 still show pending action buttons");
+  uxList = getEl("#pending-list").innerHTML;
+  assert.equal((uxList.match(/data-dismiss="/g) || []).length, 2, "expanded list re-renders with 2 rows");
+  assert.ok(!uxList.includes('data-dismiss="e2"'), "e2 row removed in place without navigation");
+  uxBar = getEl("#pending-bar").innerHTML;
+  assert.ok(uxBar.includes('class="pending-count">2<'), "bar count syncs to 2");
+  await T.dismissPending("e3");
+  await T.dismissPending("e4");
+  await wait(0);
+  T.renderSuper({ force: true });
+  assert.equal(T.activePending().length, 0, "all dismissed → active pending zero");
+  assert.equal(getEl("#pending-wrap").hidden, true, "pending wrap hidden at zero");
+  assert.equal(getEl("#pending-list").hidden, true, "pending list hidden at zero");
+  assert.ok((threadBox.innerHTML.match(/reply-ack-done/g) || []).length >= 3, "all three check messages show settled receipts");
 
   // 13) #t8536 Reload scroll-anchor stability against async image expansion & short-unread fitsAtBottom rule.
   // 13a) Reload with NO unread: async image loads expand scrollHeight by +1800px -> stays glued to bottom!

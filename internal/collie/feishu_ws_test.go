@@ -4308,7 +4308,7 @@ func TestFeishuPeerFYISuppressesMentionWhileKeepingButtons(t *testing.T) {
 	}, fyiThread)
 	fyiTrig := sp.IngestIntegration("peer:wang", fyiThread, p.Name, fyiGuard, "peer:wang:pm_fyi_1", routerName, fyiThread, "respond")
 	sp.mu.Lock()
-	fyiEv := sp.addEntryLocked("event", mainThread, "小王的边牧发来知会（#checkout-api）：废弃 legacy_id 改 work_id", fyiThread, "info")
+	fyiEv := sp.addEntryLocked("event", mainThread, "小王的边牧发来知会：废弃 legacy_id 改 work_id", fyiThread, "info")
 	fyiTrig.Entry = fyiEv.ID
 	sp.mu.Unlock()
 
@@ -4339,7 +4339,7 @@ func TestFeishuPeerFYISuppressesMentionWhileKeepingButtons(t *testing.T) {
 	}, askThread)
 	askTrig := sp.IngestIntegration("peer:wang", askThread, p.Name, askGuard, "peer:wang:pm_ask_1", routerName, askThread, "respond")
 	sp.mu.Lock()
-	askEv := sp.addEntryLocked("event", mainThread, "小王的边牧发来协查（#orders-gap）：查昨日分区行数", askThread, "info")
+	askEv := sp.addEntryLocked("event", mainThread, "小王的边牧发来协查：查昨日分区行数", askThread, "info")
 	askTrig.Entry = askEv.ID
 	sp.mu.Unlock()
 
@@ -4836,6 +4836,47 @@ func TestFeishuPickOptSilentReceiptRoutingSSEAndIdempotency(t *testing.T) {
 		t.Fatalf("direct EmitHuman Pick overwrote already-picked card: triggers=%d->%d pick=%+v", webTriggersBefore, len(sp.st.Triggers), webOptTarget.Pick)
 	}
 	sp.mu.Unlock()
+}
+
+func TestFeishuDispatcherIgnoresHarmlessIMEvents(t *testing.T) {
+	t.Parallel()
+	_, sp, fa, _, sink := setupFeishuTestHarness(t)
+	disp := fa.buildDispatcher(sink)
+	ctx := context.Background()
+
+	harmlessEvents := []string{
+		"im.message.message_read_v1",
+		"im.message.reaction.created_v1",
+		"im.message.reaction.deleted_v1",
+		"im.message.recalled_v1",
+		"im.chat.access_event.bot_p2p_chat_entered_v1",
+	}
+	for i, evType := range harmlessEvents {
+		payload, _ := json.Marshal(map[string]any{
+			"schema": "2.0",
+			"header": map[string]any{
+				"event_id":    "evt_noop_" + strconv.Itoa(i),
+				"event_type":  evType,
+				"create_time": "1733100000000",
+				"token":       "",
+				"app_id":      "cli_test_app",
+				"tenant_key":  "tk_test",
+			},
+			"event": map[string]any{
+				"message_id": "om_noop_" + strconv.Itoa(i),
+				"chat_id":    "oc_p2p_owner",
+			},
+		})
+		if _, err := disp.Do(ctx, payload); err != nil {
+			t.Fatalf("dispatcher returned error for harmless event %s: %v", evType, err)
+		}
+	}
+	sp.mu.Lock()
+	entries, triggers := len(sp.st.Entries), len(sp.st.Triggers)
+	sp.mu.Unlock()
+	if entries != 0 || triggers != 0 {
+		t.Fatalf("harmless IM events polluted state: entries=%d triggers=%d", entries, triggers)
+	}
 }
 
 func TestOpenSourceRepoZeroInternalTerms(t *testing.T) {

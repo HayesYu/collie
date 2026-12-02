@@ -143,10 +143,11 @@ func TestLegacyWorkerReportTriggerAndOtherWorkerQuotes(t *testing.T) {
 		t.Fatalf("t13 quote = %+v, want clean blocked text & visible anchor (not e13)", q13)
 	}
 
-	// 4. Agent error trigger uses clean error message and links directly to e14.
+	// 4. Agent error trigger uses clean error message and never targets hidden
+	// worker error chatter e14 (anchors cleanly to the worker's prior visible row).
 	q14 := sp.quoteLocked("t14")
-	if q14 == nil || q14.Entry != "e14" || q14.Text != "出错了：Rate limit exceeded" {
-		t.Fatalf("t14 quote = %+v, want Entry=e14 error summary", q14)
+	if q14 == nil || q14.Text != "出错了：Rate limit exceeded" || q14.Entry == "" || q14.Entry == "e14" || q14.Entry == "e15" {
+		t.Fatalf("t14 quote = %+v, want error summary anchored to prior visible row (not hidden e14 or later e15)", q14)
 	}
 
 	// 5. Start failure trigger uses clean start-failure message and links to e15.

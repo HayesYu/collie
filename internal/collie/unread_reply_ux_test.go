@@ -626,7 +626,7 @@ const mkEntry = (num, role, text, extra = {}) => ({
   });
   T.renderSuper({ force: true, unreadAnchor: true });
 
-  // C1) Desktop Plan A: click 补充一句 morphs pill in-place inside .reply-opts (hides trigger button, starts at 220px 1-line)
+  // C1) Desktop Plan A: click 补充一句 morphs pill in-place inside .reply-opts (hides trigger button, fixed-width 1-line input)
   const togBtn = makeEl("tog-e7");
   togBtn.dataset.toggleInline = "e7";
   togBtn.closest = (sel) => (sel === "[data-toggle-inline]" ? togBtn : null);
@@ -634,11 +634,11 @@ const mkEntry = (num, role, text, extra = {}) => ({
   assert.equal(T.getOpenInline(), "e7", "desktop click morphs Plan A pill in-place");
   assert.equal(T.getReplyTo(), null, "desktop Plan A does not hijack bottom composer");
   assert.ok(threadBox.innerHTML.includes('data-toggle-inline="e7" aria-expanded="true" hidden>'), "morphing pill hides trigger button in-place");
-  assert.ok(threadBox.innerHTML.includes('style="--ri-w:220px">') && threadBox.innerHTML.includes('placeholder="补充一句…"'), "Plan A starts at 220px with minimal placeholder");
+  assert.ok(threadBox.innerHTML.includes('data-inline-box="e7">') && !threadBox.innerHTML.includes('--ri-w:') && threadBox.innerHTML.includes('placeholder="补充一句…"'), "Plan A uses stable fixed width without dynamic --ri-w jitter and minimal placeholder");
   assert.ok(threadBox.innerHTML.includes('rows="1"'), "Plan A starts as compact 1-line input");
   assert.ok(threadBox.innerHTML.includes('class="reply-inline-send"') && !threadBox.innerHTML.includes('class="send reply-inline-send"'), "Plan A uses subordinate lightweight send button distinct from primary composer .send");
 
-  // IME safety + adaptive width + multiline class + Shift+Enter + Esc draft preservation on Plan A pill
+  // IME safety + zero-width-jitter + multiline class + Shift+Enter + Esc draft preservation on Plan A pill
   const riForm = makeEl("ri-form-e7");
   riForm.dataset.inlineBox = "e7";
   const riProps = {};
@@ -659,12 +659,12 @@ const mkEntry = (num, role, text, extra = {}) => ({
   assert.equal(T.getInlineDraft("e7"), "先合主分支，顺手把这条变更说明补进发版日志里。", "typing persists draft");
   assert.equal(riWrap.dataset.replicatedValue, "先合主分支，顺手把这条变更说明补进发版日志里。", "fallback updates data-replicated-value when field-sizing unsupported");
   assert.equal(riSend.disabled, false, "non-empty input enables mini send button");
-  assert.equal(riProps["--ri-w"], "340px", "long input caps pill width smoothly at 340px");
+  assert.equal(riProps["--ri-w"], undefined, "typing must never mutate dynamic --ri-w width");
   assert.equal(riForm.classList.contains("is-multiline"), true, "long wrapping text switches pill to multiline corner radius");
 
   riTa.value = "第一行草稿";
   doc.dispatchDoc("input", { target: riTa });
-  assert.equal(riProps["--ri-w"], "220px", "short input returns pill width to 220px");
+  assert.equal(riProps["--ri-w"], undefined, "shortening input must not mutate dynamic --ri-w width");
   assert.equal(riForm.classList.contains("is-multiline"), false, "short single-line input keeps pill corner radius");
 
   // Shift+Enter -> must NOT submit

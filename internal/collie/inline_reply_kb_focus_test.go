@@ -598,7 +598,7 @@ const ctx = vm.createContext({
     get matches() {
       if (/prefers-reduced-motion:\s*reduce/.test(q)) return mockReducedMotion;
       if (/max-width:\s*760px/.test(q)) return mockWidth <= 760;
-      if (/min-width:\s*1181px/.test(q)) return mockWidth >= 1181;
+      if (/min-width:\s*1281px/.test(q)) return mockWidth >= 1281 && !/pointer:\s*fine|hover:\s*hover/.test(q);
       if (/pointer:\s*coarse|hover:\s*none/.test(q)) return true;
       return false;
     },

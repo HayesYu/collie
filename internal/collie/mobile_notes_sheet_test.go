@@ -81,8 +81,8 @@ assert.ok(
 
 // Header padding, min-height, typography, close button aligned with .sd-head / .fv-head / .td-head / .wd-head
 assert.ok(
-  /\.notepane \.np-head\s*\{[\s\S]*?gap:\s*10px;[\s\S]*?padding:\s*2px 10px 10px 16px;\s*height:\s*auto;\s*min-height:\s*46px;\s*padding-top:\s*2px;[\s\S]*?touch-action:\s*pan-x;/.test(mobileNotesCss),
-  "mobile .np-head must match .sd-head padding, min-height and touch-action"
+  /\.notepane \.np-head\s*\{[\s\S]*?gap:\s*10px;[\s\S]*?padding:\s*2px 10px 10px 16px;\s*height:\s*auto;\s*min-height:\s*46px;\s*padding-top:\s*2px;[\s\S]*?touch-action:\s*none;/.test(mobileNotesCss),
+  "mobile .np-head must match .sd-head padding, min-height and touch-action: none"
 );
 assert.ok(mobileNotesCss.includes(".notepane .np-title { font-size: 14.5px; }"), "mobile .np-title must match .sd-title 14.5px");
 assert.ok(

@@ -17,12 +17,13 @@ import (
 	"time"
 )
 
-func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
+func TestFinishDreamSilentDiskOnlyAndBriefingReadsSkills(t *testing.T) {
 	sent := fakeLark(t)
 	sp, db, call := newPendingTestEnv(t)
 	sp.bin = "collie"
 	sp.st.Settings.NotifyLark = true
-	sp.st.Settings.NotifyLevel = "quiet"
+	sp.st.Settings.AlwaysNotify = true
+	sp.st.Settings.NotifyLevel = "normal"
 	sp.seenAt = time.Now().Add(-5 * time.Minute)
 	sp.Seen("http://hub:7788")
 	sp.seenAt = time.Now().Add(-5 * time.Minute)
@@ -34,23 +35,27 @@ func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 	}
 	journal := strings.Join([]string{
 		"精简了 instructions.md 并归档 2 个已完成任务。",
-		"可做成 skill：Collie 双端同步发版、Dorado 草稿只读巡检。",
-		"可改进 skill：feishu-todo（补齐群话题游标容错）。",
+		"可做成 skill：双端同步发版、数据库只读巡检。",
+		"可改进 skill：calendar-sync（补齐时区容错）。",
 		"",
 		"- 移除了已有活跃定时器覆盖的重复指令",
 	}, "\n")
-	if err := os.WriteFile(filepath.Join(dreamsDir, journalName(at)+".md"), []byte(journal), 0o600); err != nil {
+	journalPath := filepath.Join(dreamsDir, journalName(at)+".md")
+	if err := os.WriteFile(journalPath, []byte(journal), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	sp.mu.Lock()
-	sp.dream = &dreamRun{at: at, started: true, worked: true}
+	sp.dream = &dreamRun{at: at, started: true, worked: true, reason: "nightly"}
 	sp.mu.Unlock()
 
-	sp.finishDream(context.Background(), &dreamRun{at: at}, true)
+	// While dreaming, POST /api/super/reply must be rejected so the offline dream
+	// session can never message the human or push cards.
+	if rec := call("POST", "/api/super/reply", map[string]any{"text": "半夜提醒你看一下 skill"}); rec.Code != 409 {
+		t.Fatalf("POST /api/super/reply while dreaming = %d (%s), want 409", rec.Code, rec.Body.String())
+	}
 
-	wantSkillOpts := []string{"做成个人 skill", "放到项目仓库", "先不用"}
-	wantFixOpts := []string{"派人去修", "先不用"}
+	sp.finishDream(context.Background(), &dreamRun{at: at, reason: "nightly"}, true)
 
 	snapRec := call("GET", "/api/super", nil)
 	if snapRec.Code != 200 {
@@ -60,71 +65,50 @@ func TestFinishDreamSkillOptionsPendingDBAndLark(t *testing.T) {
 	if err := json.Unmarshal(snapRec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Entries) != 3 {
-		t.Fatalf("entries len = %d, want 3: %+v", len(snap.Entries), snap.Entries)
+	if len(snap.Entries) != 1 {
+		t.Fatalf("entries len = %d, want 1 quiet info event only (no proactive collie messages): %+v", len(snap.Entries), snap.Entries)
 	}
-	ev, eSkill, eFix := snap.Entries[0], snap.Entries[1], snap.Entries[2]
-	if ev.Role != "event" || !strings.Contains(ev.Text, "精简了 instructions.md") {
+	ev := snap.Entries[0]
+	if ev.Role != "event" || ev.Tone != "info" || !strings.Contains(ev.Text, "精简了 instructions.md") {
 		t.Fatalf("unexpected dream wake event: %+v", ev)
 	}
-	if eSkill.Role != "collie" || !strings.Contains(eSkill.Text, "Collie 双端同步发版、Dorado 草稿只读巡检") || !slices.Equal(eSkill.Options, wantSkillOpts) {
-		t.Fatalf("unexpected skills entry: %+v", eSkill)
-	}
-	if eFix.Role != "collie" || !strings.Contains(eFix.Text, "feishu-todo（补齐群话题游标容错）") || !slices.Equal(eFix.Options, wantFixOpts) {
-		t.Fatalf("unexpected fixes entry: %+v", eFix)
+	if len(snap.Pending) != 0 {
+		t.Fatalf("dream must not create pending decision cards at night: %+v", snap.Pending)
 	}
 
-	// Both appear in Pending in order, with their options intact.
-	if len(snap.Pending) != 2 || snap.Pending[0].ID != eSkill.ID || snap.Pending[1].ID != eFix.ID {
-		t.Fatalf("pending = %+v, want [%s, %s]", snap.Pending, eSkill.ID, eFix.ID)
-	}
-	if !slices.Equal(snap.Pending[0].Options, wantSkillOpts) || !slices.Equal(snap.Pending[1].Options, wantFixOpts) {
-		t.Fatalf("pending options mismatch: %+v", snap.Pending)
-	}
-
-	// Lark notification in quiet mode: both option messages notify as orange "Collie · 需要你" card.
+	// Even with NotifyLark + AlwaysNotify + normal level, finishing a dream with
+	// skill candidates/fixes must NOT queue or send any Lark/Feishu notification.
 	sp.notifyAt = time.Time{}
 	sp.sendNotifications()
-	larkRaw, err := os.ReadFile(sent)
-	if err != nil {
-		t.Fatalf("expected lark notification for dream skill options: %v", err)
-	}
-	larkStr := string(larkRaw)
-	for _, want := range []string{
-		`"template":"orange"`,
-		"Collie · 需要你",
-		"可选：「做成个人 skill」 · 「放到项目仓库」 · 「先不用」",
-		"可选：「派人去修」 · 「先不用」",
-	} {
-		if !strings.Contains(larkStr, want) {
-			t.Errorf("lark card missing %q in:\n%s", want, larkStr)
-		}
+	if raw, err := os.ReadFile(sent); err == nil {
+		t.Fatalf("dream must stay completely silent and never push Lark notification, got:\n%s", string(raw))
 	}
 
-	// Persistence across SQLite flush + loadState.
+	// Failure and blocked states during dream must also stay silent externally.
+	sp.finishDream(context.Background(), &dreamRun{at: at.Add(time.Minute), reason: "nightly"}, false)
+	dBlocked := &dreamRun{at: at.Add(2 * time.Minute), started: true, reason: "nightly", blockedAt: time.Now().Add(-2 * time.Minute)}
+	sp.mu.Lock()
+	sp.dream = dBlocked
+	sp.mu.Unlock()
+	sp.driveDream(context.Background(), dBlocked, map[string]liveAgent{
+		dreamName: {Pane: "w9:p1", Status: "blocked"},
+	})
+	sp.mu.Lock()
+	sp.dream = nil
+	sp.mu.Unlock()
+	sp.notifyAt = time.Time{}
+	sp.sendNotifications()
+	if raw, err := os.ReadFile(sent); err == nil {
+		t.Fatalf("dream failure/blocked must not push Lark notification, got:\n%s", string(raw))
+	}
+
+	// Journal remains intact on disk and daytime briefing naturally reads skill suggestions from dreams/.
 	sp.flush()
-	reloaded, err := loadState(db, sp.dir)
-	if err != nil {
+	if _, err := loadState(db, sp.dir); err != nil {
 		t.Fatal(err)
 	}
-	if len(reloaded.Entries) != 3 || !slices.Equal(reloaded.Entries[1].Options, wantSkillOpts) || !slices.Equal(reloaded.Entries[2].Options, wantFixOpts) {
-		t.Fatalf("reloaded entries lost options: %+v", reloaded.Entries)
-	}
-
-	// Clicking option on eSkill (POST /api/super/say with re: eSkill.ID) resolves eSkill while keeping eFix pending.
-	if rec := call("POST", "/api/super/say", map[string]any{"text": "做成个人 skill", "re": eSkill.ID}); rec.Code != 200 {
-		t.Fatalf("say status = %d", rec.Code)
-	}
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{eFix.ID}) {
-		t.Fatalf("pending after answering eSkill = %v, want [%s]", got, eFix.ID)
-	}
-
-	// Clicking option on eFix resolves eFix too.
-	if rec := call("POST", "/api/super/say", map[string]any{"text": "派人去修", "re": eFix.ID}); rec.Code != 200 {
-		t.Fatalf("say status = %d", rec.Code)
-	}
-	if got := pendingIDs(t, call); len(got) != 0 {
-		t.Fatalf("pending after answering eFix = %v, want empty", got)
+	if name, hits := sp.latestDreamAttention(at.Add(-time.Hour), time.Local); name != journalName(at)+".md" || len(hits) != 2 {
+		t.Fatalf("latestDreamAttention = (%q, %v), want (%q, 2 skill lines)", name, hits, journalName(at)+".md")
 	}
 }
 
@@ -151,10 +135,12 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		t.Fatalf("ROUTER.md budget text unexpected:\n%s", routerStr)
 	}
 	if !strings.Contains(routerStr, "create a timer + a notes/ workflow directly,") ||
+		!strings.Contains(routerStr, "one standing rule per short bullet") ||
+		!strings.Contains(routerStr, "never pack distinct active rules into a dense comma-separated paragraph") ||
 		!strings.Contains(routerStr, "worthwhile one-tap next step") ||
 		!strings.Contains(routerStr, "do low-risk in-scope steps yourself") ||
 		strings.Contains(routerStr, "whenever you propose an actionable suggestion") {
-		t.Fatalf("ROUTER.md missing timer-in-notes or disciplined --opt guidance:\n%s", routerStr)
+		t.Fatalf("ROUTER.md missing timer-in-notes, one-rule-per-bullet, or disciplined --opt guidance:\n%s", routerStr)
 	}
 	for _, want := range []string{
 		"Strictly respect the human's default agent/model/effort from settings",
@@ -183,6 +169,19 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 	}
 	if !strings.Contains(dreamPrompt, "exempt from rule 6") || !strings.Contains(dreamPrompt, "active timer") {
 		t.Fatalf("dreamPrompt missing active-timer deduplication rule")
+	}
+	for _, want := range []string{
+		"deduplicate instructions.md",
+		"already fully covered or internalized by ROUTER.md or an installed skill",
+		`Prune or merge "(inferred)" entries once internalized into ROUTER.md or a skill, moved into notes/, or no longer needed.`,
+		"keep one standing rule or redline per short bullet",
+		"prefer deleting outdated items",
+		"never pack distinct active rules into a dense comma-separated paragraph",
+		`"(inferred)" entries carry no permanent protection`,
+	} {
+		if !strings.Contains(dreamPrompt, want) {
+			t.Fatalf("dreamPrompt missing instructions dedup / inferred retirement clause %q:\n%s", want, dreamPrompt)
+		}
 	}
 
 	// Seed controllable up-front files (~5.5 KB) + large hub-written messages.md (~6 KB)
@@ -432,6 +431,9 @@ func TestDreamPromptEnvironmentHygieneContractAndNoInternalTerms(t *testing.T) {
 		"credentials",
 		"active worker's workspace",
 		"Do not message the human or spawn workers",
+		"strictly silent",
+		"never run `collie reply`",
+		"silently recorded in `dreams/2026-11-28-0400.md`",
 	}
 	for _, want := range required {
 		if !strings.Contains(rendered, want) {
@@ -440,9 +442,11 @@ func TestDreamPromptEnvironmentHygieneContractAndNoInternalTerms(t *testing.T) {
 	}
 
 	low := strings.ToLower(rendered)
-	// Generic open-source prompt must never assume a personal scheduled morning briefing
-	// or embed internal domains, hostnames, IPs, paths, or proprietary tool names.
+	// Generic open-source prompt must never assume a personal scheduled morning briefing,
+	// promise proactive messaging to the human, or embed internal domains, hostnames, IPs, paths, or proprietary tool names.
 	forbidden := []string{
+		"the human gets them as messages from collie",
+		"collie tells the human what you found",
 		"晨报",
 		"morning briefing",
 		"daily briefing",

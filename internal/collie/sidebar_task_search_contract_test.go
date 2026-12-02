@@ -465,9 +465,12 @@ function buildEnv() {
   await new Promise((r) => setImmediate(r));
 
   const mergedHtml = ssList.innerHTML;
-  assert.ok(mergedHtml.includes("ss-group-head has-sep"), "Conversations group separated below Tasks");
-  assert.equal(T.getSearchIdx(), 1, "async merge preserves user's ArrowDown task selection");
-  assert.equal(T.getSearchFlat().length, 4, "3 collapsed tasks + 1 conversation hit = 4 flat items");
+  const convIdx = mergedHtml.indexOf("ss-group-head");
+  const taskSepIdx = mergedHtml.indexOf("ss-group-head has-sep");
+  assert.ok(convIdx >= 0 && taskSepIdx > convIdx, "Conversations group renders above Tasks with separator before Tasks (#t20989)");
+  assert.equal(T.getSearchIdx(), 2, "async merge preserves user's ArrowDown task selection after 1 conversation prepends above Tasks");
+  assert.equal(T.getSearchFlat().length, 4, "1 conversation hit + 3 collapsed tasks = 4 flat items");
+  assert.equal(T.getSearchFlat()[2].task.matchSlug, "cache-metrics", "shifted selection still points to cache-metrics");
 
   // Click expand-all toggle -> shows all 6 matching tasks + 1 conversation hit = 7 items
   const toggleBtn = { closest: (sel) => (sel === "[data-act=ss-tasks-toggle]" ? toggleBtn : null) };

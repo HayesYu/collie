@@ -298,10 +298,46 @@ func TestWorkerAPIErrorDetectionAndClassification(t *testing.T) {
 		{"prose mentioning rate limit", "加了 rate limit 中间件，测试通过", "⏺ 加了 rate limit 中间件，测试通过\n> "},
 		{"prose mentioning 401/403", "Fixed 401/403 auth handling and added unit tests.", "⏺ Fixed 401/403 auth handling and added unit tests.\n❯ "},
 		{"tool ENOENT then clean reply", "改好了", "  ⎿  Error: ENOENT no such file\n⏺ 改好了\n> "},
+		{"old 502 before retry prompt then clean reply", "全部测试已通过。", "⎿  API Error: 502 Bad Gateway\n❯ " + workerRetryPrompt + "\n⏺ 全部测试已通过。\n❯ "},
 		{
-			"old 502 before retry prompt then clean reply",
-			"全部测试已通过。",
-			"⎿  API Error: 502 Bad Gateway\n❯ " + workerRetryPrompt + "\n⏺ 全部测试已通过。\n❯ ",
+			"codex tool JSON error with third-party API error",
+			"",
+			"• Ran cli-tool query --dry-run\n  └ {\"status\":\"error\",\"data\":null,\"error\":{\"message\":\"Remote API error: missing cluster or queue name\"}}\n› ",
+		},
+		{
+			"orphaned codex tree JSON error line",
+			"  └ {\"status\":\"error\",\"data\":null,\"error\":{\"message\":\"Remote API error: missing cluster or queue name\"}}",
+			"  └ {\"status\":\"error\",\"data\":null,\"error\":{\"message\":\"Remote API error: missing cluster or queue name\"}}\n› ",
+		},
+		{
+			"orphaned codex tree JSON with 401 unauthorized",
+			"",
+			"  └ {\"status\":\"error\",\"code\":401,\"error\":\"401 Unauthorized\"}\n› ",
+		},
+		{
+			"codex multiline pipe tool output with rate limit and 502",
+			"",
+			"• Ran curl -sS https://api.example.com/v1/jobs\n  │ HTTP/1.1 502 Bad Gateway\n  │ \"error\": \"rate limit exceeded\"\n  └ exit code 1\n› ",
+		},
+		{
+			"claude bash tool JSON error output",
+			"",
+			"⏺ Bash(cli-tool query --dry-run)\n  ⎿  {\"status\":\"error\",\"data\":null,\"error\":{\"message\":\"Service API error: 500\"}}\n❯ ",
+		},
+		{
+			"claude bash tool plain HTTP error output",
+			"",
+			"⏺ Bash(curl -i https://api.example.com/v1/jobs)\n  ⎿  API Error: 502 Bad Gateway\n❯ ",
+		},
+		{
+			"bare JSON tool stdout without tree prefix",
+			"{\"status\":\"error\",\"data\":null,\"error\":{\"message\":\"Service API error: missing parameter\"}}",
+			"{\"status\":\"error\",\"data\":null,\"error\":{\"message\":\"Service API error: missing parameter\"}}\n› ",
+		},
+		{
+			"claude sub-line curl error without agent prefix",
+			"",
+			"  ⎿  curl: (22) The requested URL returned error: 502 Bad Gateway\n❯ ",
 		},
 	}
 	for _, tc := range falsePositiveCases {
@@ -311,6 +347,41 @@ func TestWorkerAPIErrorDetectionAndClassification(t *testing.T) {
 			}
 			if got := agentStopLine(tc.screen, tc.summary); got != "" {
 				t.Fatalf("agentStopLine(%q, %q) = %q, want empty", tc.screen, tc.summary, got)
+			}
+		})
+	}
+
+	// Genuine model API errors appearing AFTER a tool call must still be caught.
+	afterToolCases := []struct {
+		name      string
+		screen    string
+		retryable bool
+	}{
+		{
+			"claude 502 after tool output",
+			"⏺ Bash(echo ok)\n  ⎿  ok\n  ⎿  API Error: 502 Bad Gateway\n❯ ",
+			true,
+		},
+		{
+			"codex 429 stream error after tool JSON error",
+			"• Ran cli-tool\n  └ {\"status\":\"error\",\"data\":null,\"error\":{\"message\":\"Remote API error: missing queue\"}}\n■ stream error: unexpected status 429 Too Many Requests\n› ",
+			true,
+		},
+		{
+			"codex 401 after tool output",
+			"• Ran cli-tool\n  └ {\"ok\":true}\nAPI Error: 401 Unauthorized\n› ",
+			false,
+		},
+	}
+	for _, tc := range afterToolCases {
+		t.Run("after-tool/"+tc.name, func(t *testing.T) {
+			msg := agentStopLine(tc.screen, "")
+			if msg == "" {
+				t.Fatalf("agentStopLine(%q) = empty, want model API error", tc.screen)
+			}
+			cls := classifyWorkerAPIError(msg)
+			if cls.Retryable != tc.retryable {
+				t.Fatalf("classifyWorkerAPIError(%q).Retryable = %v, want %v", msg, cls.Retryable, tc.retryable)
 			}
 		})
 	}
@@ -451,16 +522,15 @@ func TestWorkerAutoRetryExhaustedMarksErrorAndNotifiesRouter(t *testing.T) {
 	if !strings.Contains(trigText, "stopped on an error") || !strings.Contains(trigText, "504") || !strings.Contains(trigText, "after 2 automatic retries") {
 		t.Fatalf("unexpected router trigger text: %q", trigText)
 	}
-	hasErrEntry := false
 	for _, e := range sp.st.Entries {
-		if e.Tone == "error" && e.Ref == "wk-exhaust" && strings.Contains(e.Text, "504") {
-			hasErrEntry = true
+		if e.Tone == "error" && e.Ref == "wk-exhaust" {
+			t.Fatalf("worker API error must not inject raw error red card into chat:main entries, got: %+v", e)
 		}
 	}
-	sp.mu.Unlock()
-	if !hasErrEntry {
-		t.Fatalf("expected visible error timeline entry for wk-exhaust")
+	if len(sp.notifyBuf) != 0 {
+		t.Fatalf("worker API error must not push raw error card to outbox notifyBuf, got: %+v", sp.notifyBuf)
 	}
+	sp.mu.Unlock()
 
 	// Both /api/state and /api/super must surface status="error" and last_error.
 	st := s.state(ctx)
@@ -564,6 +634,110 @@ func TestWorkerNormalReportRemainsDone(t *testing.T) {
 	}
 }
 
+func TestWorkerToolJSONErrorDoesNotMarkWorkerFailedOrEmitMainChatCard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+		{name: "wk-codex-tool", paneID: "w5:p1", wsID: "w5", kind: "codex", status: "working", cwd: "/tmp", screen: "Working..."},
+	})
+	sp.st.Workers["wk-codex-tool"] = &Worker{
+		Name: "wk-codex-tool", Kind: "codex", Cwd: "/tmp", Task: "dry-run sql query",
+		Thread: mainThread, PaneID: "w5:p1", WorkspaceID: "w5",
+		CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+	}
+
+	// Codex prints a tool JSON error containing "API error" during autonomous debugging,
+	// then settles to done. Must NOT flip status to error or emit any chat:main error card.
+	mock.setPane("wk-codex-tool", "done", strings.Join([]string{
+		"• Ran sql-cli query --dry-run",
+		`  └ {"status":"error","data":null,"error":{"message":"Remote API error: missing cluster or queue name"}}`,
+		"› ",
+	}, "\n"))
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	w := sp.st.Workers["wk-codex-tool"]
+	if w.Status != "done" || w.LastError != "" || w.RetryCount != 0 {
+		t.Fatalf("worker after tool JSON error = (status=%q retry=%d last_error=%q), want done/0/empty", w.Status, w.RetryCount, w.LastError)
+	}
+	for _, e := range sp.st.Entries {
+		if e.Tone == "error" {
+			t.Fatalf("unexpected error entry in chat:main after tool JSON error: %+v", e)
+		}
+	}
+	if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "finished a turn") {
+		t.Fatalf("expected normal turn-finished trigger, got %+v", sp.st.Triggers)
+	}
+	sp.mu.Unlock()
+
+	if mock.promptCount() != 0 {
+		t.Fatalf("tool JSON error triggered %d retries, want 0", mock.promptCount())
+	}
+	st := s.state(ctx)
+	if len(st.Agents) != 1 || st.Agents[0].Status != "done" || st.Agents[0].LastError != "" {
+		t.Fatalf("/api/state = %+v, want done with empty last_error", st.Agents)
+	}
+}
+
+func TestWorkerErrorMainChatSuppressionAndLegacyFilter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+		{name: "wk-dead", paneID: "w6:p1", wsID: "w6", kind: "codex", status: "idle", cwd: "/tmp", screen: "Error: binary missing\n$ "},
+	})
+	w := &Worker{
+		Name: "wk-dead", Kind: "codex", Cwd: "/tmp", Task: "run task",
+		Thread: mainThread, PaneID: "w6:p1", WorkspaceID: "w6",
+		CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "failed", Ended: true,
+	}
+	sp.st.Workers["wk-dead"] = w
+	_ = mock
+
+	sp.workerDead(ctx, w)
+
+	sp.mu.Lock()
+	if !strings.Contains(w.LastError, "Error: binary missing") {
+		t.Fatalf("workerDead LastError = %q, want captured death reason", w.LastError)
+	}
+	if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "worker wk-dead failed:") {
+		t.Fatalf("workerDead triggers = %+v, want router failure trigger", sp.st.Triggers)
+	}
+	for _, e := range sp.st.Entries {
+		if e.Tone == "error" && e.Ref == "wk-dead" {
+			t.Fatalf("workerDead must not inject raw error card into chat:main: %+v", e)
+		}
+	}
+	sp.mu.Unlock()
+
+	// Legacy persisted worker error entries must be hidden from main chat & search,
+	// while router/system error entries remain visible.
+	hiddenCases := []*Entry{
+		{ID: "e1", Role: "event", Thread: mainThread, Ref: "wk-1", Tone: "error", Text: `wk-1 出错了：└ {"status":"error"}`},
+		{ID: "e2", Role: "event", Thread: mainThread, Ref: "wk-1", Tone: "error", Text: "wk-1 出错了（已自动重试 2 次）：API Error: 502 Bad Gateway"},
+		{ID: "e3", Role: "event", Thread: mainThread, Ref: "wk-1", Tone: "error", Text: "wk-1 的 codex 没有跑起来（或已退出），任务没发出去：Error: missing"},
+	}
+	for _, e := range hiddenCases {
+		if isVisibleTimelineEvent(e) {
+			t.Fatalf("isVisibleTimelineEvent(%q) = true, want false", e.Text)
+		}
+		if !isHiddenMainEntry(e) {
+			t.Fatalf("isHiddenMainEntry(%q) = false, want true", e.Text)
+		}
+	}
+	visibleCases := []*Entry{
+		{ID: "e4", Role: "event", Thread: mainThread, Ref: routerName, Tone: "error", Text: "Collie 出错了：API Error: 401 Unauthorized"},
+		{ID: "e5", Role: "event", Thread: mainThread, Ref: "", Tone: "error", Text: "这次整理记忆没有完成，Collie 先醒过来了"},
+	}
+	for _, e := range visibleCases {
+		if !isVisibleTimelineEvent(e) {
+			t.Fatalf("isVisibleTimelineEvent(%q) = false, want true", e.Text)
+		}
+		if isHiddenMainEntry(e) {
+			t.Fatalf("isHiddenMainEntry(%q) = true, want false", e.Text)
+		}
+	}
+}
+
 func TestWorkerErrorFrontendContract(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
@@ -651,6 +825,47 @@ assert.equal(resolver({ status: "retrying", ended: false }, { status: "done" }),
 assert.equal(resolver({ status: "error", ended: false }, { status: "working" }), "working");
 assert.equal(resolver({ status: "done", ended: false }, { status: "done" }), "done");
 assert.equal(resolver({ status: "error", ended: true }, null), "error");
+
+// 4. Main-chat de-noising: legacy worker error cards are hidden from chat:main and
+//    excluded from unread counts, while Collie/system errors stay visible.
+const chatterMatch = appSrc.match(/const CHATTER =[\s\S]*?const isSubstantiveUnread = \(e\) => \{[\s\S]*?\n  \};/);
+assert.ok(chatterMatch, "CHATTER / isHiddenSuperEntry / isSubstantiveUnread block found");
+const mainFilters = vm.runInNewContext("(function(){\nconst ROUTER = 'collie';\n" + chatterMatch[0] + "\nreturn { workerChatter, isHiddenSuperEntry, isSubstantiveUnread };\n})()");
+const legacyWorkerErrs = [
+  { id: "e101", role: "event", ref: "wk-1", tone: "error", text: 'wk-1 出错了： └ {"status":"error","data":null}' },
+  { id: "e102", role: "event", ref: "wk-1", tone: "error", text: "wk-1 出错了（已自动重试 2 次）：API Error: 502 Bad Gateway" },
+  { id: "e103", role: "event", ref: "wk-1", tone: "error", text: "wk-1 的 codex 没有跑起来（或已退出），任务没发出去：Error: missing" },
+];
+for (const ev of legacyWorkerErrs) {
+  assert.equal(mainFilters.isHiddenSuperEntry(ev), true, "must hide worker error card: " + ev.text);
+  assert.equal(mainFilters.isSubstantiveUnread(ev), false, "hidden worker error card must not bump unread: " + ev.text);
+}
+for (const ev of [
+  { id: "e104", role: "event", ref: "collie", tone: "error", text: "Collie 出错了：API Error: 401 Unauthorized" },
+  { id: "e105", role: "event", ref: "", tone: "error", text: "这次整理记忆没有完成，Collie 先醒过来了" },
+]) {
+  assert.equal(mainFilters.isHiddenSuperEntry(ev), false, "must keep router/system error visible: " + ev.text);
+  assert.equal(mainFilters.isSubstantiveUnread(ev), true, "router/system error remains substantive unread: " + ev.text);
+}
+
+// 5. Worker drawer & detail header status dot halo clipping protection + monochrome top banner
+for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
+  assert.ok(css.includes(".wd-meta { overflow: visible; }"), name + " must allow unclipped status dot halo in .wd-meta");
+  assert.ok(css.includes("#detail .d-meta { overflow: visible; }"), name + " must allow unclipped status dot halo in #detail .d-meta");
+  assert.ok(css.includes(".wd-meta > #wd-status > .dot.error"), name + " must reserve inline margin for .wd-meta halo dot");
+  assert.ok(css.includes("@supports (overflow-clip-margin: 6px)"), name + " must progressively enhance overflow-clip-margin");
+  const rpb = css.match(/\.router-pending-bar \{\n([\s\S]*?)\n\}/);
+  assert.ok(rpb, name + " .router-pending-bar base block present");
+  assert.ok(rpb[1].includes("background: var(--bg);"), name + " .router-pending-bar must use neutral main background");
+  assert.ok(rpb[1].includes("border-bottom: 1px solid var(--line);"), name + " .router-pending-bar must use 1px neutral bottom hairline");
+  assert.ok(!rpb[1].includes("attn-soft") && !rpb[1].includes("--attn"), name + " .router-pending-bar base block must not use amber wash or amber border");
+  const rpBtn = css.match(/\.router-pending-bar \.rp-btn \{\n([\s\S]*?)\n\}/);
+  assert.ok(rpBtn, name + " .router-pending-bar .rp-btn block present");
+  assert.ok(rpBtn[1].includes("border: 1px solid var(--line-2);") && rpBtn[1].includes("color: var(--fg);"), name + " .router-pending-bar .rp-btn must be monochrome");
+  assert.ok(!rpBtn[1].includes("--attn"), name + " .router-pending-bar .rp-btn must not use amber border or text");
+  const rpDot = css.match(/\.router-pending-bar \.dot\.blocked \{\n([\s\S]*?)\n\}/);
+  assert.ok(rpDot && rpDot[1].includes("width: 6px; height: 6px;") && rpDot[1].includes("box-shadow: none;"), name + " .router-pending-bar .dot.blocked must be 6px with no heavy halo");
+}
 `
 	cmd := exec.Command("node", "-e", script)
 	cmd.Dir = root

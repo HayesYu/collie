@@ -342,6 +342,16 @@ func (s *Server) superPeersInvite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// peerUpstreamHTTPStatus ensures remote peer errors forwarded to the local
+// owner API never emit HTTP 401 Unauthorized, which the web client reserves
+// for local hub session expiry.
+func peerUpstreamHTTPStatus(code int) int {
+	if code == http.StatusUnauthorized || code < 400 || code >= 600 {
+		return http.StatusBadGateway
+	}
+	return code
+}
+
 func (s *Server) superPeersPair(w http.ResponseWriter, r *http.Request) {
 	if s.sup == nil || s.sup.peers == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
@@ -359,7 +369,7 @@ func (s *Server) superPeersPair(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	view, code, err := s.sup.peers.PairWithInvite(ctx, body.InviteCode, body.Name, body.Mode, s.peerAddrs(r))
 	if err != nil {
-		writeJSON(w, code, map[string]any{"error": err.Error()})
+		writeJSON(w, peerUpstreamHTTPStatus(code), map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -390,7 +400,7 @@ func (s *Server) superPeersApprove(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	view, code, err := s.sup.peers.ApprovePeer(ctx, r.PathValue("id"), body.Name, body.Mode, body.Note, s.peerAddrs(r))
 	if err != nil {
-		writeJSON(w, code, map[string]any{"error": err.Error()})
+		writeJSON(w, peerUpstreamHTTPStatus(code), map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peer": view})
@@ -484,7 +494,7 @@ func (s *Server) superPeersSend(w http.ResponseWriter, r *http.Request) {
 		if s.sup.secrets != nil {
 			msg = s.sup.secrets.Redact(msg)
 		}
-		writeJSON(w, code, map[string]any{"error": msg})
+		writeJSON(w, peerUpstreamHTTPStatus(code), map[string]any{"error": msg})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

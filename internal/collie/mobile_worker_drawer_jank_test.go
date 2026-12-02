@@ -364,7 +364,7 @@ T.setHist([
 ]);
 T.quietOnboarding();
 
-// ─── 3a) openWorkerDrawer flushes pending --vh timer, primes Frame-0 GPU layer & #wd-live working strip, skips kbFlip, defers live updates ───
+// ─── 3a) openWorkerDrawer flushes pending --vh timer, primes Frame-0 GPU layer with ZERO double chin (#wd-live stays hidden while working), skips kbFlip, defers live updates ───
 T.setPendingVH("780px");
 assert.equal(T.hasRootVHTimer(), true, "setup pending rootVHSyncTimer");
 reflowReads = [];
@@ -372,9 +372,9 @@ liveInnerHTMLWrites = 0;
 trackReflow = true;
 T.openWorkerDrawer({ worker: "wk-live" });
 assert.equal(reflowReads.length, 0, "openWorkerDrawer on mobile must trigger zero forced reflows: " + reflowReads.join(","));
-assert.equal(wdLiveEl.hidden, false, "working worker reserves #wd-live on Frame 0 before slide starts");
-assert.equal(wdLiveEl.classList.contains("is-working"), true, "Frame-0 reserved #wd-live marks .is-working (35px)");
-assert.equal(liveInnerHTMLWrites, 1, "Frame-0 reservation mounts .live-working once via innerHTML");
+assert.equal(wdLiveEl.hidden, true, "working worker keeps #wd-live hidden on Frame 0 (zero double chin; status lives in unified bottom dock)");
+assert.equal(wdLiveEl.classList.contains("is-working"), false, "Frame-0 working worker never mounts legacy .is-working bar");
+assert.equal(liveInnerHTMLWrites, 0, "Frame-0 working worker triggers 0 #wd-live innerHTML writes");
 assert.equal(T.hasRootVHTimer(), false, "openWorkerDrawer must flush stale rootVHSyncTimer before unhiding");
 assert.equal(getEl("#worker-drawer").style.getPropertyValue("--vh"), "780px", "drawer consumer --vh updated synchronously before sheet opens");
 assert.equal(ctx.document.documentElement.style.getPropertyValue("--vh"), "844px", "mobile syncRootVHNow avoids mutating :root inline --vh (prevents full-tree style recalc)");
@@ -401,7 +401,7 @@ T.scheduleLiveUpdates(T.LIVE_SUPER | T.LIVE_SIDE);
 assert.equal(T.getDeferredSheetMask() & (T.LIVE_SUPER | T.LIVE_SIDE), T.LIVE_SUPER | T.LIVE_SIDE, "background super/side updates defer during mobile sheet slide");
 assert.equal(T.getLiveUpdateMask(), 0, "no immediate liveUpdateMask flushed mid-slide");
 
-// ─── 3b) drawWdLive defers during slide (0 reflows), then patches in place on settle with 0 innerHTML churn & 0 reflows ───
+// ─── 3b) drawWdLive defers during slide (0 reflows), then patches #wd-peek-note in place on settle with 0 #wd-live churn & 0 reflows ───
 reflowReads = [];
 liveInnerHTMLWrites = 0;
 T.drawWdLive({ status: "working", tail: "line1\nline2", meta: "1s" });
@@ -409,29 +409,29 @@ assert.equal(reflowReads.length, 0, "drawWdLive during opening slide must trigge
 assert.equal(liveInnerHTMLWrites, 0, "drawWdLive during opening slide must not touch DOM");
 assert.ok(T.getWdPendingLive(), "drawWdLive queues pending live payload for post-slide flush");
 
-// Settle opening transition via transitionend(transform) -> updates text in place without height jump or innerHTML rebuild
+// Settle opening transition via transitionend(transform) -> updates #wd-peek-note in place without double chin or innerHTML rebuild
 nowMs += 350;
 reflowReads = [];
 getEl("#worker-drawer").dispatch("transitionend", { propertyName: "transform" });
-assert.equal(reflowReads.length, 0, "post-slide flush on already-reserved #wd-live triggers 0 layout reads: " + reflowReads.join(","));
+assert.equal(reflowReads.length, 0, "post-slide flush triggers 0 layout reads: " + reflowReads.join(","));
 trackReflow = false;
 assert.equal(getEl("#worker-drawer").classList.contains("is-sheet-opening"), false, "transitionend clears .is-sheet-opening");
 assert.equal(T.getDeferredSheetMask(), 0, "transitionend flushes deferred background live updates");
-assert.equal(wdLiveEl.hidden, false, "post-slide flush keeps #wd-live visible");
-assert.equal(wdLiveEl.classList.contains("is-working"), true, "#wd-live stays .is-working");
-assert.equal(liveInnerHTMLWrites, 0, "post-slide flush reuses Frame-0 .live-working DOM with 0 innerHTML rebuilds");
-assert.equal(livePreEl.textContent, "line1 · line2", "multiline tail flattened to single line");
+assert.equal(wdLiveEl.hidden, true, "post-slide flush keeps #wd-live hidden while working (zero double chin)");
+assert.equal(liveInnerHTMLWrites, 0, "post-slide flush triggers 0 #wd-live innerHTML writes");
+const peekNoteTxt = () => (getEl("#wd-peek-note").querySelector(".wd-peek-note-txt")?.textContent || getEl("#wd-peek-note").textContent || "");
+assert.ok(peekNoteTxt().includes("line1 · line2"), "multiline tail flattened into unified #wd-peek-note");
 
-// Subsequent working ticks (including transient empty tail) must NOT rebuild innerHTML or collapse bar
+// Subsequent working ticks (including transient empty tail) preserve last real tail with 0 #wd-live churn
 T.drawWdLive({ status: "working", tail: "", meta: "2s" });
-assert.equal(liveInnerHTMLWrites, 0, "transient empty tail keeps .live-working mounted with 0 innerHTML rebuilds");
-assert.equal(wdLiveEl.hidden, false, "transient empty tail while working must not hide/collapse #wd-live");
-assert.equal(livePreEl.textContent, "line1 · line2", "transient empty tail preserves last tail text");
+assert.equal(liveInnerHTMLWrites, 0, "transient empty tail triggers 0 #wd-live innerHTML writes");
+assert.equal(wdLiveEl.hidden, true, "working keeps #wd-live hidden");
+assert.ok(peekNoteTxt().includes("line1 · line2"), "transient empty tail preserves last tail text");
 T.drawWdLive({ status: "working", tail: "step 2\nrunning", meta: "3s" });
-assert.equal(liveInnerHTMLWrites, 0, "new tail patches pre.textContent in place with 0 innerHTML rebuilds");
-assert.equal(livePreEl.textContent, "step 2 · running", "patched tail flattens newlines");
+assert.equal(liveInnerHTMLWrites, 0, "new tail updates #wd-peek-note in place with 0 #wd-live churn");
+assert.ok(peekNoteTxt().includes("step 2 · running"), "patched tail flattens newlines in #wd-peek-note");
 
-// Reopening the still-live working worker preserves cached tail on Frame 0 (0 forced reflows)
+// Reopening the still-live working worker restores cached tail on Frame 0 (0 forced reflows, 0 double chin)
 T.closeWorkerDrawer({ immediate: true });
 assert.equal(wdLiveEl.hidden, true, "immediate close clears #wd-live DOM");
 reflowReads = [];
@@ -439,12 +439,11 @@ trackReflow = true;
 T.openWorkerDrawer({ worker: "wk-live" });
 trackReflow = false;
 assert.equal(reflowReads.length, 0, "warm reopen of working worker triggers 0 forced reflows: " + reflowReads.join(","));
-assert.equal(wdLiveEl.hidden, false, "warm reopen keeps #wd-live reserved on Frame 0");
-assert.equal(wdLiveEl.classList.contains("is-working"), true, "warm reopen marks .is-working on Frame 0");
-assert.equal(livePreEl.textContent, "step 2 · running", "warm reopen restores last real tail without reverting to placeholder");
-assert.equal(liveMetaEl.textContent, "3s", "warm reopen restores last meta");
+assert.equal(wdLiveEl.hidden, true, "warm reopen keeps #wd-live hidden (zero double chin)");
+assert.ok(peekNoteTxt().includes("step 2 · running"), "warm reopen restores last real tail without reverting to placeholder");
+assert.ok(peekNoteTxt().includes("3s"), "warm reopen restores last meta");
 
-// Idle live worker and ended historical worker must NOT reserve #wd-live (zero empty bottom void)
+// Idle live worker and ended historical worker must keep #wd-live hidden and never leak previous worker tail
 T.closeWorkerDrawer({ immediate: true });
 T.setState({
   ok: true,
@@ -468,16 +467,15 @@ T.setSup({
   ],
 });
 T.openWorkerDrawer({ worker: "wk-idle" });
-assert.equal(wdLiveEl.hidden, true, "idle live worker must not reserve #wd-live on Frame 0");
-assert.equal(wdLiveEl.classList.contains("is-working"), false, "idle live worker must not set .is-working");
+assert.equal(wdLiveEl.hidden, true, "idle live worker keeps #wd-live hidden on Frame 0");
+assert.equal(wdLiveEl.classList.contains("is-working"), false, "idle live worker never sets .is-working");
 // Switching to a fresh working worker resets previous worker tail instead of leaking across panes
 T.openWorkerDrawer({ worker: "wk-live-2" });
-assert.equal(wdLiveEl.hidden, false, "switching to fresh working worker reserves #wd-live immediately");
-assert.equal(wdLiveEl.classList.contains("is-working"), true, "fresh working worker marks .is-working");
-assert.ok(livePreEl.textContent !== "step 2 · running", "switching to another working worker must not leak previous worker tail");
+assert.equal(wdLiveEl.hidden, true, "fresh working worker keeps #wd-live hidden (zero double chin)");
+assert.ok(!peekNoteTxt().includes("step 2 · running"), "switching to another working worker must not leak previous worker tail");
 // Switching to ended historical worker hides #wd-live cleanly
 T.openWorkerDrawer({ worker: "wk-ended" });
-assert.equal(wdLiveEl.hidden, true, "ended historical worker must not reserve #wd-live");
+assert.equal(wdLiveEl.hidden, true, "ended historical worker keeps #wd-live hidden");
 assert.equal(wdLiveEl.classList.contains("is-working"), false, "ended historical worker clears .is-working");
 
 // ─── 3c) drawWdScreen: zero infinite recursion when .is-sheet-opening lingers past _slideSettleAt - 16 ───

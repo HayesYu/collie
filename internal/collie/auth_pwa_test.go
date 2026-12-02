@@ -80,7 +80,8 @@ func findCookie(rec *httptest.ResponseRecorder, name string) *http.Cookie {
 func TestLoginBrowserTokenRestoreAndRevocation(t *testing.T) {
 	t.Parallel()
 	const master = "master-secret-token"
-	_, _, h := newTestAuthServer(t, master)
+	srv, _, h := newTestAuthServer(t, master)
+	wantCookie := srv.cookieName()
 
 	// 1. Mint a browser pairing code and redeem it.
 	rec := doJSONReq(t, h, http.MethodPost, "/api/pair/new", map[string]any{"kind": "browser"}, "Bearer "+master)
@@ -116,9 +117,9 @@ func TestLoginBrowserTokenRestoreAndRevocation(t *testing.T) {
 	if !pairRes.OK || pairRes.ID == "" || pairRes.Token == "" {
 		t.Fatalf("expected ok, id, and one-time browser token in pair response, got %s", pairRec.Body.String())
 	}
-	pairCookie := findCookie(pairRec, cookieName)
+	pairCookie := findCookie(pairRec, wantCookie)
 	if pairCookie == nil || !pairCookie.HttpOnly || pairCookie.Value != pairRes.Token {
-		t.Fatalf("expected HttpOnly %s cookie matching device token, got %+v", cookieName, pairCookie)
+		t.Fatalf("expected HttpOnly %s cookie matching device token, got %+v", wantCookie, pairCookie)
 	}
 
 	// 2. Session works with paired cookie, fails when cookie is evicted.
@@ -137,7 +138,7 @@ func TestLoginBrowserTokenRestoreAndRevocation(t *testing.T) {
 	if cc := restoreRec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
 		t.Fatalf("POST /api/login Cache-Control = %q, want no-store", cc)
 	}
-	restoredCookie := findCookie(restoreRec, cookieName)
+	restoredCookie := findCookie(restoreRec, wantCookie)
 	if restoredCookie == nil || !restoredCookie.HttpOnly || restoredCookie.Value != pairRes.Token {
 		t.Fatalf("restored cookie mismatch: %+v", restoredCookie)
 	}
@@ -150,7 +151,7 @@ func TestLoginBrowserTokenRestoreAndRevocation(t *testing.T) {
 	if masterRec.Code != 200 {
 		t.Fatalf("POST /api/login with master token = %d", masterRec.Code)
 	}
-	if mc := findCookie(masterRec, cookieName); mc == nil || !mc.HttpOnly || mc.Value != master {
+	if mc := findCookie(masterRec, wantCookie); mc == nil || !mc.HttpOnly || mc.Value != master {
 		t.Fatalf("master cookie mismatch: %+v", mc)
 	}
 
@@ -171,7 +172,7 @@ func TestLoginBrowserTokenRestoreAndRevocation(t *testing.T) {
 	if mPairRec.Code != 200 {
 		t.Fatalf("POST /api/pair machine = %d: %s", mPairRec.Code, mPairRec.Body.String())
 	}
-	if findCookie(mPairRec, cookieName) != nil {
+	if findCookie(mPairRec, wantCookie) != nil || findCookie(mPairRec, cookieName) != nil {
 		t.Fatalf("machine pairing must not set browser cookie")
 	}
 	var mPairRes struct {
@@ -185,7 +186,7 @@ func TestLoginBrowserTokenRestoreAndRevocation(t *testing.T) {
 	if mLoginRec.Code != 401 {
 		t.Fatalf("POST /api/login with machine token = %d, want 401", mLoginRec.Code)
 	}
-	if findCookie(mLoginRec, cookieName) != nil {
+	if findCookie(mLoginRec, wantCookie) != nil || findCookie(mLoginRec, cookieName) != nil {
 		t.Fatalf("machine token login must not set cookie")
 	}
 
@@ -198,7 +199,7 @@ func TestLoginBrowserTokenRestoreAndRevocation(t *testing.T) {
 	if revokedRestore.Code != 401 {
 		t.Fatalf("POST /api/login with revoked browser token = %d, want 401", revokedRestore.Code)
 	}
-	if findCookie(revokedRestore, cookieName) != nil {
+	if findCookie(revokedRestore, wantCookie) != nil || findCookie(revokedRestore, cookieName) != nil {
 		t.Fatalf("revoked device login must not set cookie")
 	}
 	if r := doJSONReq(t, h, http.MethodGet, "/api/session", nil, "", restoredCookie); r.Code != 401 {

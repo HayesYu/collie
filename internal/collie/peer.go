@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Peer Hub controlled inbox: zero-relay peer-to-peer messaging between private
@@ -125,6 +126,7 @@ type PeersSummary struct {
 	Active          int  `json:"active"`
 	Online          int  `json:"online"`
 	Paused          int  `json:"paused"`
+	Revoked         int  `json:"revoked,omitempty"`
 	PendingIncoming int  `json:"pending_incoming,omitempty"`
 	PendingOutgoing int  `json:"pending_outgoing,omitempty"`
 	Enabled         bool `json:"enabled"`
@@ -297,6 +299,8 @@ type PeerPingResult struct {
 	LinkMode      string `json:"link_mode,omitempty"`
 	PullOnline    bool   `json:"pull_online,omitempty"`
 	OutboxPending int    `json:"outbox_pending,omitempty"`
+	Status        string `json:"status,omitempty"`
+	Degraded      bool   `json:"degraded,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
 
@@ -665,6 +669,55 @@ func peerOutboundActionWord(kind string) string {
 	default:
 		return "已发给"
 	}
+}
+
+// joinPeerNameBeforeCN separates a peer display name from a following Chinese
+// verb/noun with a space when the name ends in an ASCII letter or digit (e.g.
+// "林晓的 Collie 回执", "Alice 发来协查"), keeping CJK endings compact.
+func joinPeerNameBeforeCN(name, suffix string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return suffix
+	}
+	if last, _ := utf8.DecodeLastRuneInString(name); isASCIIAlnum(last) {
+		return name + " " + suffix
+	}
+	return name + suffix
+}
+
+// joinCNBeforePeerName separates a Chinese outbound verb from a following peer
+// display name with a space when the name starts with an ASCII letter or digit
+// (e.g. "已发知会给 Alice"), keeping CJK starts compact ("已发知会给林晓的 Collie").
+func joinCNBeforePeerName(prefix, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return prefix
+	}
+	if first, _ := utf8.DecodeRuneInString(name); isASCIIAlnum(first) {
+		return prefix + " " + name
+	}
+	return prefix + name
+}
+
+func formatPeerInboundSummary(peerName, kind, subject string) string {
+	return fmt.Sprintf("%s：%s", joinPeerNameBeforeCN(peerName, "发来"+peerKindLabel(kind)), subject)
+}
+
+func formatPeerAckSummary(peerName, subject string) string {
+	return fmt.Sprintf("%s：%s", joinPeerNameBeforeCN(peerName, "回执"), orStr(subject, "已收到"))
+}
+
+func formatPeerOutboundReceipt(kind, peerName, subject string, queuedOffline bool) string {
+	actionWord := peerOutboundActionWord(kind)
+	receiptSub := subject
+	if strings.EqualFold(strings.TrimSpace(kind), "ack") {
+		receiptSub = orStr(receiptSub, "已收到")
+	}
+	head := joinCNBeforePeerName(actionWord, peerName)
+	if queuedOffline {
+		return fmt.Sprintf("%s（已暂存，待上线送达）：%s", head, receiptSub)
+	}
+	return fmt.Sprintf("%s：%s", head, receiptSub)
 }
 
 // degradePeerPayloadForV1 downgrades v2-only kinds ("assist", "fyi") to v1
@@ -1602,6 +1655,8 @@ func (pm *PeerManager) Summary() PeersSummary {
 			}
 		case "paused":
 			s.Paused++
+		case "revoked_by_peer":
+			s.Revoked++
 		case "pending_incoming":
 			s.PendingIncoming++
 		case "pending_outgoing":
@@ -2237,8 +2292,9 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 				msg = fmt.Sprintf("对端返回 HTTP %d", resp.StatusCode)
 			}
 			// Logical errors (invalid code, expired, blocked, reverse-probe failed) must not retry other addrs.
+			// Never forward a remote peer's 401 verbatim to the local owner UI, which treats 401 as local session expiry.
 			status := resp.StatusCode
-			if status < 400 || status >= 600 {
+			if status < 400 || status >= 600 || status == http.StatusUnauthorized {
 				status = http.StatusBadGateway
 			}
 			if (status == http.StatusUnprocessableEntity || (status == http.StatusBadRequest && len(advertisedSelfAddrs) == 0)) && !strings.Contains(msg, "升级") {
@@ -2947,6 +3003,20 @@ func notifyRemoteRevoke(addrs []string, outTok, reason string) {
 	}
 }
 
+// ReloadAfterImport refreshes in-memory hub peer identity/card state and
+// reconciles pull pollers after peer pairing configuration is restored via
+// memory import.
+func (pm *PeerManager) ReloadAfterImport() {
+	if pm == nil {
+		return
+	}
+	pm.mu.Lock()
+	pm.initIdentity()
+	pm.mu.Unlock()
+	pm.reconcilePollers()
+	pm.notifyChanged()
+}
+
 func (pm *PeerManager) HandleRemoteRevoke(p *Peer, reason string) error {
 	if p == nil || pm == nil || pm.db == nil {
 		return nil
@@ -2968,7 +3038,9 @@ func (pm *PeerManager) HandleRemoteRevoke(p *Peer, reason string) error {
 	pm.reconcilePollers()
 	if pm.sp != nil {
 		msg := fmt.Sprintf("%s 已解除好狗友连接", p.Name)
-		if p.Status == "pending_outgoing" && (reason == "rejected" || reason == "blocked") {
+		if reason == "unauthorized" {
+			msg = fmt.Sprintf("%s 的好狗友令牌已失效，已自动降级为需重配", p.Name)
+		} else if p.Status == "pending_outgoing" && (reason == "rejected" || reason == "blocked") {
 			msg = fmt.Sprintf("%s 拒绝了你的好狗友申请", p.Name)
 		}
 		pm.sp.mu.Lock()
@@ -3119,7 +3191,17 @@ func (pm *PeerManager) PingPeer(ctx context.Context, id string) (PeerPingResult,
 			return PeerPingResult{OK: false, PeerID: p.ID, Addr: addr, LatencyMs: lat, Paused: true, LinkMode: linkMode, Error: msg}, http.StatusOK
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
-			return PeerPingResult{OK: false, PeerID: p.ID, Addr: addr, LatencyMs: lat, LinkMode: linkMode, Error: "对方已撤销令牌或解除好友"}, http.StatusOK
+			_ = pm.HandleRemoteRevoke(p, "unauthorized")
+			return PeerPingResult{
+				OK:        false,
+				PeerID:    p.ID,
+				Addr:      addr,
+				LatencyMs: lat,
+				LinkMode:  linkMode,
+				Status:    "revoked_by_peer",
+				Degraded:  true,
+				Error:     "令牌已失效（对方已撤销或解绑），已降级为需重配",
+			}, http.StatusOK
 		}
 		lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
 	}
@@ -3326,7 +3408,7 @@ func (pm *PeerManager) handleInboundWithOpts(p *Peer, msg PeerInboxPayload, opts
 	}
 	guardedText := buildPeerGuardTextWithBin(pm.sp.cliBin(), p, msg, thread)
 	dedupKey := "peer:" + p.ID + ":" + msg.MsgID
-	summary := fmt.Sprintf("%s发来%s（#%s）：%s", p.Name, peerKindLabel(msg.Kind), msg.TopicID, subject)
+	summary := formatPeerInboundSummary(p.Name, msg.Kind, subject)
 
 	var (
 		trigID   string
@@ -3338,7 +3420,7 @@ func (pm *PeerManager) handleInboundWithOpts(p *Peer, msg PeerInboxPayload, opts
 		switch {
 		case msg.Kind == "ack":
 			delivery = "ack"
-			ackSummary := fmt.Sprintf("%s回执（#%s）：%s", p.Name, msg.TopicID, orStr(subject, "已收到"))
+			ackSummary := formatPeerAckSummary(p.Name, subject)
 			t := pm.sp.IngestSilentNotify(source, thread, p.Name, guardedText, dedupKey, thread, ackSummary, "info")
 			if t != nil {
 				trigID = t.ID
@@ -3576,15 +3658,7 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 			if th.Title == "" && subject != "" {
 				th.Title = subject
 			}
-			actionWord := peerOutboundActionWord(kind)
-			receiptSub := subject
-			if kind == "ack" {
-				receiptSub = orStr(receiptSub, "已收到")
-			}
-			receipt := fmt.Sprintf("%s%s（#%s）：%s", actionWord, p.Name, topicID, receiptSub)
-			if !online {
-				receipt = fmt.Sprintf("%s%s（#%s · 已暂存，待上线送达）：%s", actionWord, p.Name, topicID, receiptSub)
-			}
+			receipt := formatPeerOutboundReceipt(kind, p.Name, subject, !online)
 			e := pm.sp.addEntryLocked("event", mainThread, receipt, thread, "done")
 			entryID = e.ID
 			pm.sp.mu.Unlock()
@@ -3674,12 +3748,7 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 				if th.Title == "" && subject != "" {
 					th.Title = subject
 				}
-				actionWord := peerOutboundActionWord(kind)
-				receiptSub := subject
-				if kind == "ack" {
-					receiptSub = orStr(receiptSub, "已收到")
-				}
-				receipt := fmt.Sprintf("%s%s（#%s · %dms）：%s", actionWord, p.Name, topicID, lat, receiptSub)
+				receipt := formatPeerOutboundReceipt(kind, p.Name, subject, false)
 				e := pm.sp.addEntryLocked("event", mainThread, receipt, thread, "done")
 				entryID = e.ID
 				pm.sp.mu.Unlock()
@@ -3722,7 +3791,11 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 			}
 			return PeerSendResult{}, http.StatusForbidden, fmt.Errorf("%s 当前已暂停接收好友来信", p.Name)
 		case http.StatusUnauthorized:
-			return PeerSendResult{}, http.StatusUnauthorized, fmt.Errorf("%s 已撤销令牌或解除好友连接", p.Name)
+			// Degrade locally so expired links leave the active pool immediately,
+			// and map remote peer 401 to 502 so the local browser never mistakes
+			// a revoked peer link for local hub session expiration.
+			_ = pm.HandleRemoteRevoke(p, "unauthorized")
+			return PeerSendResult{}, http.StatusBadGateway, fmt.Errorf("%s 的令牌已失效（对方已撤销或解绑），已自动降级为需重配", p.Name)
 		case http.StatusTooManyRequests:
 			return PeerSendResult{}, http.StatusTooManyRequests, fmt.Errorf("%s 收件箱触发限流，请稍后再试", p.Name)
 		default:
@@ -3820,9 +3893,9 @@ func buildPeerNotifyNote(p *Peer, kind, topicID, rawSubject, rawBody string) (en
 		cleanName = p.ID
 	}
 	safeName := escapePeerNoteMarkdown(cleanName)
-	safeTopic := escapePeerNoteMarkdown(oneLine(topicID))
 	kindLbl := peerKindLabel(kind)
-	header := fmt.Sprintf("**%s** 发来%s（#%s）· *仅留便签，未自动查证*", safeName, kindLbl, safeTopic)
+	_ = topicID // kept in signature and peer thread ref; omitted from human-facing copy
+	header := fmt.Sprintf("**%s** 发来%s · *仅留便签，未自动查证*", safeName, kindLbl)
 
 	plainSub := oneLine(sanitizePeerNotePlain(rawSubject))
 	plainBody := sanitizePeerNotePlain(rawBody)
@@ -3852,7 +3925,7 @@ func buildPeerNotifyNote(p *Peer, kind, topicID, rawSubject, rawBody string) (en
 		entryMarkdown = fmt.Sprintf("%s\n\n%s", header, quotePeerNoteLines(displayPlain))
 	}
 
-	feishuSummary = fmt.Sprintf("%s发来%s（#%s · 仅留便签）：%s", cleanName, kindLbl, topicID, clip(oneLine(displayPlain), 220))
+	feishuSummary = fmt.Sprintf("%s（仅留便签）：%s", joinPeerNameBeforeCN(cleanName, "发来"+kindLbl), clip(oneLine(displayPlain), 220))
 	return entryMarkdown, feishuSummary
 }
 

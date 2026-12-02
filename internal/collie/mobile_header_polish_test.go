@@ -100,7 +100,13 @@ assert.ok(
 );
 assert.ok(appSrc.includes('<span class="reply-opt-txt">'), "option template must wrap each label in .reply-opt-txt");
 assert.ok(!/\.reply-opt\s*\{[^}]*overflow-wrap:\s*anywhere/.test(cssSrc), ".reply-opt must not use overflow-wrap: anywhere which allows mid-word flex crushing");
-assert.ok(cssSrc.includes(".decision-wrap { margin: 2px 0 6px; display: grid; gap: 7px; min-width: 0; max-width: 100%; }"), ".decision-wrap must constrain grid width to prevent overflow");
+const decWrapBlock = cssSrc.match(/\.decision-wrap\s*\{[^}]*\}/)?.[0] || "";
+assert.ok(
+  /display:\s*grid/.test(decWrapBlock) && /grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(decWrapBlock)
+    && /min-width:\s*0/.test(decWrapBlock) && /max-width:\s*100%/.test(decWrapBlock)
+    && /overflow:\s*visible/.test(decWrapBlock),
+  ".decision-wrap must constrain grid width to prevent overflow without clipping pill edges",
+);
 
 // 1f) Plan B head pop: long real catalog scrolls inside the model section so the
 //     context meter + manual handover CTA stay visible; JS clamp coordinates must

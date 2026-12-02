@@ -136,6 +136,10 @@ type superView struct {
 	PeersSummary *PeersSummary `json:"peers_summary,omitempty"`
 	// PluginsSummary: cached counts of local plugins for sidebar & UI badges.
 	PluginsSummary *LocalPluginsSummary `json:"plugins_summary,omitempty"`
+	// PairedBrowsers: count of paired phone/browser devices (used to suppress desktop-only mobile connect nudges).
+	PairedBrowsers int `json:"paired_browsers,omitempty"`
+	// NotifyConfigured: true when a legacy webhook or Lark notification channel is configured.
+	NotifyConfigured bool `json:"notify_configured,omitempty"`
 }
 
 type followView struct {
@@ -285,6 +289,16 @@ func (s *Server) superState(ctx context.Context) superView {
 	}
 	if pluginsSum != nil {
 		v.PluginsSummary = pluginsSum
+	}
+	if st.NotifyLark || strings.TrimSpace(st.NotifyWebhook) != "" {
+		v.NotifyConfigured = true
+	}
+	if s.auths != nil {
+		for _, d := range s.auths.list() {
+			if d.Kind != "machine" {
+				v.PairedBrowsers++
+			}
+		}
 	}
 	hasQueuedChat := false
 	for _, t := range sp.st.Triggers {
@@ -653,6 +667,10 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.Text) == "" {
 		writeJSON(w, 400, map[string]any{"error": "empty reply"})
+		return
+	}
+	if s.sup.dreaming() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "dream session is offline and silent; write findings to dreams/ instead of messaging the human"})
 		return
 	}
 	e, warn := s.sup.ReplyWithTopic(body.Thread, body.Text, body.Re, body.Options, body.Check, body.Files, SourceMeta{
@@ -1050,8 +1068,14 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		status = "started"
 	case <-time.After(8 * time.Second):
 	}
-	res := map[string]any{"worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
+	s.sup.mu.Lock()
+	wkCwd, cwdFallback := wk.Cwd, wk.cwdFallbackNote
+	s.sup.mu.Unlock()
+	res := map[string]any{"worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread, "cwd": wkCwd,
 		"note": "its agent is starting; you will get a [collie] event when it reports, finishes, gets blocked or fails. Tell the human it is on its way, not that it is done"}
+	if cwdFallback != "" {
+		res["cwd_fallback"] = cwdFallback
+	}
 	if wk.Label != "" {
 		res["label"] = wk.Label
 	}
@@ -1189,6 +1213,9 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp.cancelWorkerRetryLocked(wk.Name)
 	delete(sp.noAgent, wk.Name)
 	delete(sp.workerBgCheckAt, wk.Name)
+	delete(sp.workerReadyAt, wk.Name)
+	delete(sp.workerSeenLive, wk.Name)
+	delete(sp.workerMissed, wk.Name)
 	if wkCopy.PaneID != "" {
 		sp.recordRecentlyClosedPaneLocked(wkCopy.PaneID, now)
 	}
@@ -1367,7 +1394,23 @@ func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
 	if len(ths) > 40 {
 		ths = ths[:40]
 	}
-	writeJSONETag(w, r, map[string]any{"triggers": out, "threads": ths})
+	resp := map[string]any{"triggers": out, "threads": ths}
+	if sp.peers != nil {
+		if peers, err := sp.peers.ListPeers(); err == nil && len(peers) > 0 {
+			names := make(map[string]string, len(peers))
+			for _, p := range peers {
+				if id := strings.TrimSpace(p.ID); id != "" {
+					if name := strings.TrimSpace(p.Name); name != "" {
+						names[id] = name
+					}
+				}
+			}
+			if len(names) > 0 {
+				resp["peer_names"] = names
+			}
+		}
+	}
+	writeJSONETag(w, r, resp)
 }
 
 // ---------------------------------------------------------------- timers
@@ -2411,20 +2454,23 @@ func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "no running worker " + body.Worker})
 		return
 	}
-	rr, err := s.herdr.Read(r.Context(), wk.PaneID, "detection", "text", 0)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if !screenAsks(rr.Text) {
-		writeJSON(w, 409, map[string]any{"error": body.Worker + " isn't showing a dialog now"})
-		return
-	}
-	a := parseApproval(rr.Text)
 	label := "Esc"
+	var err error
 	if strings.EqualFold(strings.TrimSpace(body.Choice), "esc") {
+		// Always allow escaping non-standard submenus/banners (e.g. Codex hooks
+		// detail tables or startup overlays) even when screenAsks() is false.
 		err = s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
 	} else {
+		rr, readErr := s.herdr.Read(r.Context(), wk.PaneID, "detection", "text", 0)
+		if readErr != nil {
+			fail(w, readErr)
+			return
+		}
+		if !screenAsks(rr.Text) {
+			writeJSON(w, 409, map[string]any{"error": body.Worker + " isn't showing a dialog now"})
+			return
+		}
+		a := parseApproval(rr.Text)
 		c, ok := pickChoice(a, body.Choice)
 		if !ok {
 			var list []string

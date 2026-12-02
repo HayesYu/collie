@@ -8,15 +8,19 @@ import (
 	"testing"
 )
 
-// TestAutoNavQueueInPlaceContract locks the #t17505 sidebar 「自动化」 queued
-// state replacement contracts:
+// TestAutoNavQueueInPlaceContract locks the sidebar 「自动化」 quiet-by-default
+// and #t17505 in-place actionable state contracts:
 //   - static HTML/CSS/i18n/demo anchors (DOM id compatibility for #nav-queue,
-//     retired pill box, tabular-nums + compositor-only breathing dot with
-//     reduced-motion opt-in & background pause, desktop 34px / mobile 40px
-//     zero height drift);
-//   - Node VM runtime state transitions for queued=0 -> queued=3 -> queued=0
-//     recovery, peer request recovery, intErr=1 highest priority (with queued
-//     count surfaced in tooltip), and zh/en runtime parity.
+//     retired pill box, empty/hidden #nav-auto-sub and .nav-auto-right collapse
+//     so normal state stays cleanly blank with zero phantom spacing, tabular-nums
+//   - compositor-only breathing dot with reduced-motion opt-in & background
+//     pause, desktop 34px / mobile 40px zero height drift);
+//   - Node VM runtime state transitions across all four states: normal quiet
+//     blank + hover tooltip (configured / integrations-only / timers-only /
+//     unconfigured), queued=0 -> queued=3 -> recovery, peer request (without
+//     timer noise), intErr > 0 highest priority (including plugin errors,
+//     without timer noise, with queued count surfaced in tooltip), and zh/en
+//     runtime parity.
 func TestAutoNavQueueInPlaceContract(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed")
@@ -44,12 +48,17 @@ func TestAutoNavQueueInPlaceContract(t *testing.T) {
 
 	// 1) Static DOM id compatibility & CSS rules
 	mustContain(indexHTML, `id="nav-auto"`, "nav-auto anchor kept")
-	mustContain(indexHTML, `class="auto-meta" id="nav-auto-sub"`, "nav-auto-sub meta span kept")
+	mustContain(indexHTML, `<span class="nav-auto-right" hidden>`, "nav-auto-right starts hidden before actionable states")
+	mustContain(indexHTML, `<span class="auto-meta" id="nav-auto-sub" hidden></span>`, "nav-auto-sub starts empty and hidden for zero first-paint noise")
 	mustContain(indexHTML, `id="nav-int-err"`, "nav-int-err pill id kept")
 	mustContain(indexHTML, `id="nav-queue"`, "nav-queue DOM id preserved for compatibility")
 	mustContain(indexHTML, `id="rail-auto"`, "rail-auto id kept")
 	mustContain(indexHTML, `id="rail-auto-dot"`, "rail-auto-dot id kept")
 
+	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta:empty,`, "collapse empty auto-meta")
+	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta[hidden] { display: none; }`, "collapse hidden auto-meta")
+	mustContain(appCSS, `.side.is-plan-a .nav-auto-right[hidden],`, "collapse hidden nav-auto-right")
+	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim:has(> .nav-auto-right[hidden]),`, "drop trailing grid track/gap when right container is hidden")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta.is-queued`, "in-place queued meta style")
 	mustContain(appCSS, `font-variant-numeric: tabular-nums;`, "tabular-nums on auto-meta")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta.is-queued::before`, "lightweight breathing dot")
@@ -62,6 +71,7 @@ func TestAutoNavQueueInPlaceContract(t *testing.T) {
 
 	// Demo sync guard
 	mustContain(demoCSS, `.auto-meta.is-queued`, "docs/demo/app.css synced with web/app.css")
+	mustContain(demoCSS, `.auto-meta:empty,`, "docs/demo/app.css includes empty auto-meta collapse rule")
 	if i18nJS != demoI18n {
 		t.Errorf("docs/demo/i18n.js is out of sync with web/i18n.js (run sh scripts/demo.sh)")
 	}
@@ -72,6 +82,9 @@ func TestAutoNavQueueInPlaceContract(t *testing.T) {
 		"side.autoQueuedTip",
 		"side.autoQueuedTipSub",
 		"side.autoErrQueuedTip",
+		"side.autoTipConnected",
+		"side.autoTipTimers",
+		"side.autoTipIdle",
 	}
 	for _, k := range keys {
 		if n := strings.Count(i18nJS, `"`+k+`":`); n != 2 {
@@ -183,27 +196,69 @@ T.setExt([]);
 T.setHist([]);
 
 const sub = getEl("#nav-auto-sub");
+const autoRight = getEl(".nav-auto-right");
 const navAuto = getEl("#nav-auto");
 const railAuto = getEl("#rail-auto");
 const navQueue = getEl("#nav-queue");
 const navIntErr = getEl("#nav-int-err");
 const railDot = getEl("#rail-auto-dot");
 
-// 1) Normal idle state (queued=0, intErr=0)
+// 1) Normal idle state (queued=0, intErr=0, peerPendingIn=0): quiet blank right slot + hover tooltip
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
-  queued: 0, timers_count: 4,
+  queued: 0, timers_count: 7,
   integrations_summary: { connected: 2, error: 0 },
+  peers_summary: { enabled: true, active: 1 },
+  plugins_summary: { running: 1, error: 0 },
 });
 T.renderSide();
-assert.equal(sub.textContent, "2 接入 · 4 定时");
+assert.equal(sub.textContent, "", "normal state keeps #nav-auto-sub blank");
+assert.equal(sub.hidden, true, "normal state hides empty #nav-auto-sub");
+assert.equal(sub.title, "", "hidden #nav-auto-sub carries no redundant title");
+assert.equal(autoRight.hidden, true, "normal state hides .nav-auto-right so no phantom spacing remains");
 assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.classList.contains("is-err"), false);
 assert.equal(navQueue.hidden, true);
 assert.equal(navQueue.textContent, "");
 assert.equal(navIntErr.hidden, true);
 assert.equal(railDot.hidden, true);
-assert.equal(navAuto.title, "自动化 · 2 接入 · 4 定时");
+assert.equal(navAuto.title, "自动化 · 已连通 4 项 · 7 个定时");
+assert.equal(railAuto.title, "自动化 · 已连通 4 项 · 7 个定时");
+
+// 1b) Normal state variants: integrations-only, timers-only, and unconfigured default tooltip
+T.setSup({
+  router: { status: "idle", alive: true }, entries: [], workers: [],
+  queued: 0, timers_count: 0,
+  integrations_summary: { connected: 4, error: 0 },
+});
+T.renderSide();
+assert.equal(sub.textContent, "");
+assert.equal(sub.hidden, true);
+assert.equal(autoRight.hidden, true);
+assert.equal(navAuto.title, "自动化 · 已连通 4 项");
+
+T.setSup({
+  router: { status: "idle", alive: true }, entries: [], workers: [],
+  queued: 0, timers_count: 7,
+  integrations_summary: { connected: 0, error: 0 },
+});
+T.renderSide();
+assert.equal(sub.textContent, "");
+assert.equal(sub.hidden, true);
+assert.equal(autoRight.hidden, true);
+assert.equal(navAuto.title, "自动化 · 7 个定时");
+
+T.setSup({
+  router: { status: "idle", alive: true }, entries: [], workers: [],
+  queued: 0, timers_count: 0,
+  integrations_summary: { connected: 0, error: 0 },
+});
+T.renderSide();
+assert.equal(sub.textContent, "");
+assert.equal(sub.hidden, true);
+assert.equal(autoRight.hidden, true);
+assert.equal(navAuto.title, "自动化 · 管理记忆、定时与接入");
+assert.equal(railAuto.title, "自动化 · 管理记忆、定时与接入");
 
 // 2) Queued state (queued=3, intErr=0): replaces #nav-auto-sub in place, #nav-queue stays hidden
 T.setSup({
@@ -213,11 +268,13 @@ T.setSup({
 });
 T.renderSide();
 assert.equal(sub.textContent, "排队 3");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
 assert.equal(sub.classList.contains("is-queued"), true);
 assert.equal(sub.classList.contains("is-err"), false);
-assert.equal(sub.title, "自动化 · 3 条消息排队中 · 2 接入 · 4 定时");
-assert.equal(navAuto.title, "自动化 · 3 条消息排队中 · 2 接入 · 4 定时");
-assert.equal(railAuto.title, "自动化 · 3 条消息排队中 · 2 接入 · 4 定时");
+assert.equal(sub.title, "自动化 · 3 条消息排队中 · 已连通 2 项 · 4 个定时");
+assert.equal(navAuto.title, "自动化 · 3 条消息排队中 · 已连通 2 项 · 4 个定时");
+assert.equal(railAuto.title, "自动化 · 3 条消息排队中 · 已连通 2 项 · 4 个定时");
 assert.equal(navQueue.hidden, true, "#nav-queue pill must remain hidden when queued > 0");
 assert.equal(navQueue.textContent, "", "#nav-queue text must remain empty");
 assert.equal(navIntErr.hidden, true);
@@ -231,9 +288,11 @@ T.setSup({
 });
 T.renderSide();
 assert.equal(sub.textContent, "排队 2");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
 assert.equal(sub.title, "自动化 · 2 条消息排队中");
 
-// 2c) Queued takes precedence over peer request while intErr === 0, and recovers to peer request when queued returns to 0
+// 2c) Queued takes precedence over peer request while intErr === 0, and recovers to peer request (without timer noise) when queued returns to 0
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
   queued: 3, timers_count: 2,
@@ -242,8 +301,10 @@ T.setSup({
 });
 T.renderSide();
 assert.equal(sub.textContent, "排队 3");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
 assert.equal(sub.classList.contains("is-queued"), true);
-assert.equal(sub.title, "自动化 · 3 条消息排队中 · 1 条狗友申请 · 2 定时");
+assert.equal(sub.title, "自动化 · 3 条消息排队中 · 1 条狗友申请");
 
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
@@ -252,19 +313,26 @@ T.setSup({
   peers_summary: { enabled: true, active: 1, pending_incoming: 1 },
 });
 T.renderSide();
-assert.equal(sub.textContent, "1 条狗友申请 · 2 定时");
+assert.equal(sub.textContent, "1 条狗友申请");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
+assert.equal(sub.title, "收到 1 条狗友申请，点击去审批");
+assert.equal(navAuto.title, "收到 1 条狗友申请，点击去审批");
+assert.equal(railAuto.title, "收到 1 条狗友申请，点击去审批");
 assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.classList.contains("is-err"), false);
 assert.equal(railDot.hidden, true);
 
-// 3) Integration error (intErr=1) takes highest priority over queued=3; tooltip includes both
+// 3) Integration/plugin error (intErr > 0) takes highest priority over queued=3 (without timer noise); tooltip includes both
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
   queued: 3, timers_count: 4,
   integrations_summary: { connected: 1, error: 1 },
 });
 T.renderSide();
-assert.equal(sub.textContent, "1 接入异常 · 4 定时");
+assert.equal(sub.textContent, "1 接入异常");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
 assert.equal(sub.classList.contains("is-err"), true);
 assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.title, "1 个外部接入异常 · 3 条消息排队中，点开检查");
@@ -275,23 +343,44 @@ assert.equal(navIntErr.textContent, "1");
 assert.equal(navQueue.hidden, true, "#nav-queue pill stays hidden even during intErr + queued");
 assert.equal(navQueue.textContent, "");
 
-// 3b) Integration error without queued keeps standard error tooltip
+// 3b) Integration/plugin error without queued keeps standard error tooltip and omits normal timers
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
   queued: 0, timers_count: 4,
-  integrations_summary: { connected: 1, error: 1 },
+  integrations_summary: { connected: 1, error: 0 },
+  plugins_summary: { running: 1, error: 2 },
 });
 T.renderSide();
-assert.equal(sub.textContent, "1 接入异常 · 4 定时");
-assert.equal(sub.title, "1 个外部接入异常，点开检查接入状态");
+assert.equal(sub.textContent, "2 接入异常");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
+assert.equal(sub.classList.contains("is-err"), true);
+assert.equal(sub.title, "2 个外部接入异常，点开检查接入状态");
+assert.equal(navIntErr.hidden, false);
+assert.equal(navIntErr.textContent, "2");
 
-// 4) Negative / missing queued treated as 0
+// 3c) Recovery from error back to healthy hides #nav-auto-sub and .nav-auto-right again
+T.setSup({
+  router: { status: "idle", alive: true }, entries: [], workers: [],
+  queued: 0, timers_count: 4,
+  integrations_summary: { connected: 2, error: 0 },
+});
+T.renderSide();
+assert.equal(sub.textContent, "");
+assert.equal(sub.hidden, true);
+assert.equal(autoRight.hidden, true);
+assert.equal(sub.classList.contains("is-err"), false);
+assert.equal(sub.classList.contains("is-queued"), false);
+assert.equal(navIntErr.hidden, true);
+assert.equal(navAuto.title, "自动化 · 已连通 2 项 · 4 个定时");
+
+// 4) Negative / missing queued treated as 0 (quiet blank + hover tooltip)
 assert.deepEqual(
   Object.assign({}, T.formatAutoNavSub({ queued: -5, integrations_summary: { connected: 1, error: 0 }, timers_count: 1 })),
-  { text: "1 接入 · 1 定时", err: false, title: "" },
+  { text: "", err: false, title: "自动化 · 已连通 1 项 · 1 个定时" },
 );
 
-// 5) English runtime parity across all three states
+// 5) English runtime parity across all four states (normal quiet, queued, peer request, error)
 ctx.CollieI18n.setLang("en", { notify: false, persist: false });
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
@@ -300,9 +389,11 @@ T.setSup({
 });
 T.renderSide();
 assert.equal(sub.textContent, "Queued 3");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
 assert.equal(sub.classList.contains("is-queued"), true);
 assert.equal(sub.classList.contains("is-err"), false);
-assert.equal(sub.title, "Automation · 3 queued · 2 active · 4 timers");
+assert.equal(sub.title, "Automation · 3 queued · 2 connected · 4 timers");
 assert.equal(navQueue.hidden, true);
 
 T.setSup({
@@ -316,11 +407,27 @@ assert.equal(sub.title, "Automation · 3 queued");
 
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
+  queued: 0, timers_count: 4,
+  integrations_summary: { connected: 1, error: 0 },
+  peers_summary: { enabled: true, active: 1, pending_incoming: 2 },
+});
+T.renderSide();
+assert.equal(sub.textContent, "2 pal request(s)");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
+assert.equal(sub.classList.contains("is-err"), false);
+assert.equal(sub.classList.contains("is-queued"), false);
+assert.equal(navAuto.title, "2 pal request(s) waiting — click to review");
+
+T.setSup({
+  router: { status: "idle", alive: true }, entries: [], workers: [],
   queued: 3, timers_count: 4,
   integrations_summary: { connected: 1, error: 1 },
 });
 T.renderSide();
-assert.equal(sub.textContent, "1 err · 4 timers");
+assert.equal(sub.textContent, "1 integration err");
+assert.equal(sub.hidden, false);
+assert.equal(autoRight.hidden, false);
 assert.equal(sub.classList.contains("is-err"), true);
 assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.title, "1 integration error(s) · 3 queued — click to inspect");
@@ -332,11 +439,26 @@ T.setSup({
   integrations_summary: { connected: 2, error: 0 },
 });
 T.renderSide();
-assert.equal(sub.textContent, "2 active · 4 timers");
+assert.equal(sub.textContent, "");
+assert.equal(sub.hidden, true);
+assert.equal(autoRight.hidden, true);
 assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.classList.contains("is-err"), false);
+assert.equal(navAuto.title, "Automation · 2 connected · 4 timers");
+assert.equal(railAuto.title, "Automation · 2 connected · 4 timers");
 
-console.log("OK: auto nav queue in-place replacement contract (zh/en, 3 states, #nav-queue hidden) passed");
+T.setSup({
+  router: { status: "idle", alive: true }, entries: [], workers: [],
+  queued: 0, timers_count: 0,
+  integrations_summary: { connected: 0, error: 0 },
+});
+T.renderSide();
+assert.equal(sub.textContent, "");
+assert.equal(sub.hidden, true);
+assert.equal(autoRight.hidden, true);
+assert.equal(navAuto.title, "Automation · Manage memory, timers & integrations");
+
+console.log("OK: auto nav quiet-by-default & actionable states contract (zh/en, 4 states, empty container collapsed) passed");
 `
 	cmd := exec.Command("node", "-e", script)
 	cmd.Dir = root

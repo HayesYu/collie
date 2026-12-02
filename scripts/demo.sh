@@ -16,7 +16,8 @@ sed -e 's#src="/icon.svg"#src="icon.svg"#g' \
 sed -e 's#href="/#href="#g' -e 's#src="/#src="#g' \
     -e 's#<script src="app.js"></script>#<script src="demo.js"></script>\n<script src="app.js"></script>#' \
     -e 's#<title>Collie</title>#<title>Collie 演示</title>#' \
-    -e '/rel="manifest"/d' web/index.html > "$out/index.html"
+    -e '/rel="manifest"/d' \
+    -e '/href="custom\.css"/d' web/index.html > "$out/index.html"
 cat >> "$out/app.css" <<'CSS'
 
 /* demo only */

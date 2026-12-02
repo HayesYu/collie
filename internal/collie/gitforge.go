@@ -874,7 +874,7 @@ func (g *GitForgeAdapter) emitItem(ctx context.Context, fc ForgeConfig, it Forge
 	case forgeModeAgent:
 		subs := g.activeSubscribers(thread)
 		if len(subs) > 0 {
-			guardrail := fmt.Sprintf("[模式：已订阅 %s 的 Agent 跟进 · 线程 %s]", g.termPR(), thread)
+			guardrail := fmt.Sprintf("Thread: %s (subscribed %s update)", thread, g.termPR())
 			return sink.EmitEvent(ctx, ExternalEvent{
 				Source:   g.Kind(),
 				DedupKey: dedup,

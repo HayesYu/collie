@@ -212,7 +212,7 @@ assert.ok(menuKeyframes.includes("opacity") && menuKeyframes.includes("transform
 assert.ok(!/width|height|left|top|margin/.test(menuKeyframes.replace(/transform[^;]*/g, "")), "menu keyframes must not animate layout properties");
 assert.ok(/@media \(prefers-reduced-motion: reduce\)[^@]*\.chp-eng-menu\s*\{\s*animation:\s*none;\s*\}/.test(css), "menu animation must be disabled under reduced motion");
 assert.ok(
-  css.includes("@media (max-width: 430px) {\n  .chp-pop { width: calc(100vw - 24px); max-height: min(440px, calc(100dvh - 24px)); }"),
+  css.includes("@media (max-width: 430px) {\n  .chp-pop { width: calc(100vw - 24px); max-height: min(440px, calc(var(--vh, 100dvh) - 24px)); }"),
   "phone media query must keep the full-viewport pop width",
 );
 

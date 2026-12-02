@@ -204,8 +204,8 @@ assert.ok(cssSrc.includes(".notepane.is-hidden") && cssSrc.includes("transform-o
 assert.ok(cssSrc.includes("transform: translate3d(var(--notes-shift), 0, 0)"), "main chat yield for notebook must use pure GPU transform translate3d without column-width rewrap");
 assert.ok(cssSrc.includes(".np-fold") && cssSrc.includes("grid-template-rows: 0fr") && cssSrc.includes("grid-template-rows: 1fr"), "notebook compact<->expand must use isolated 0fr->1fr grid-row disclosure");
 assert.ok(cssSrc.includes("#v-collie.is-parked") && cssSrc.includes("contain: strict"), "#v-collie must use parked layer with strict containment instead of display:none churn");
-assert.ok(cssSrc.includes(".pm-qr-plate") && cssSrc.includes("width: 138px") && cssSrc.includes("height: 138px"), "peer QR plate must keep stable dimensions to prevent tab/mode flicker");
-assert.ok(cssSrc.includes('dialog.int-sheet[data-modal-kind="peers"]') && cssSrc.includes("max-height: min(680px, calc(100dvh - 40px))") && !cssSrc.includes("min-height: min(620px, calc(var(--vh) - 180px))"), "peer modal must enforce clean max-height and flex scroll without clipping");
+assert.ok(cssSrc.includes(".pm-qr-plate") && cssSrc.includes("width: 124px") && cssSrc.includes("height: 124px"), "peer QR plate must keep stable slim 124px dimensions to prevent tab/mode flicker");
+assert.ok(cssSrc.includes('dialog.int-sheet[data-modal-kind="peers"]') && cssSrc.includes("height: min(544px, calc(var(--vh, 100dvh) - 40px))") && cssSrc.includes("max-height: min(544px, calc(var(--vh, 100dvh) - 40px))") && !cssSrc.includes("min-height: min(620px, calc(var(--vh) - 180px))"), "peer modal must enforce steady 544px height and flex scroll without jitter or clipping");
 assert.ok(!appSrc.includes("窄权令牌存 secrets.json"), "peer modal must never expose secrets.json engineering jargon");
 assert.ok(appSrc.includes("只读协查与知会") && appSrc.includes("只留便签，不唤醒 Collie") && appSrc.includes("协查并可提议执行"), "peer reception modes must use plain human language");
 assert.ok(cssSrc.includes(".app.has-thread #v-collie .viewer") && cssSrc.includes(".is-main-focused"), "desktop side-by-side thread drawer must gently dim left main stream and restore on hover/focus/click");
@@ -405,7 +405,7 @@ T.renderCollieThreadsMenu();
 assert.equal(getEl("#open-notes-dot").hidden, false, "top-bar 小本本 button shows subtle pending dot when pending > 0");
 assert.equal(getEl("#collie-threads-dot").hidden, false, "in-card 话题 tab shows pending dot when pending > 0");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes");
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
 assert.equal(T.getNotesExpanded(), false);
 
 // Expand via blank click, collapse via Escape
@@ -416,26 +416,26 @@ doc.dispatch("keydown", { key: "Escape" });
 assert.equal(T.getNotesExpanded(), false, "Escape collapses expanded floating notebook back to compact");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false, "Escape from expanded stays open in compact state");
 
-// Switch section 1 in-place to 话题 -> persists "threads" while keeping #np-body (files & timers) visible; click 小本本 -> closes & persists "none"; reopen -> restores tab; switch back -> persists "notes"
-getEl("#np-tab-threads").dispatch("click");
+// Switch section 1 in-place to 进行中 -> persists "notes" while keeping #np-body (files & timers) visible; click 小本本 -> closes & persists "none"; reopen -> restores tab; switch back -> persists "threads"
+getEl("#np-tab-notes").dispatch("click");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
-assert.equal(getEl("#np-panel-threads").hidden, false);
-assert.equal(getEl("#np-panel-tasks").hidden, true);
-assert.equal(getEl("#np-body").hidden, false, "switching section 1 to 话题 must leave #np-body visible");
-assert.equal(JSON.parse(storage.get("collie.sidePane")), "threads", "switching to threads persists collie.sidePane = threads");
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes");
+assert.equal(getEl("#np-panel-tasks").hidden, false);
+assert.equal(getEl("#np-panel-threads").hidden, true);
+assert.equal(getEl("#np-body").hidden, false, "switching section 1 to 进行中 must leave #np-body visible");
+assert.equal(JSON.parse(storage.get("collie.sidePane")), "notes", "switching to notes persists collie.sidePane = notes");
 getEl("#open-notes-btn").dispatch("click");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), true);
 assert.equal(getEl("#notes-pane").inert, true);
 assert.equal(JSON.parse(storage.get("collie.sidePane")), "none", "closing side card persists collie.sidePane = none");
 getEl("#open-notes-btn").dispatch("click");
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false);
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads", "reopening restores last active tab");
-getEl("#np-tab-notes").dispatch("click");
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes");
-assert.equal(getEl("#np-panel-tasks").hidden, false);
-assert.equal(getEl("#np-panel-threads").hidden, true);
-assert.equal(JSON.parse(storage.get("collie.sidePane")), "notes", "switching back to 进行中 persists collie.sidePane = notes");
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes", "reopening restores last active tab");
+getEl("#np-tab-threads").dispatch("click");
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
+assert.equal(getEl("#np-panel-threads").hidden, false);
+assert.equal(getEl("#np-panel-tasks").hidden, true);
+assert.equal(JSON.parse(storage.get("collie.sidePane")), "threads", "switching back to 话题 persists collie.sidePane = threads");
 
 // Close & reopen notebook via card close × button
 getEl("#np-close").dispatch("click");
@@ -525,18 +525,18 @@ assert.ok(!getEl("#app").classList.contains("has-file"), "closeFilePane must rem
 const closeLock = T.getCollieLayoutLock();
 assert.ok(closeLock && closeLock.snap && closeLock.snap.anchorId === "e42", "closeFilePane must preserve layout scroll lock so closing CSV/file preview does not drift main chat");
 
-// 2f) Sidebar 自动化 overview subtitle & clean integrations top row
+// 2f) Sidebar 自动化 overview subtitle (quiet by default, hover tooltip preserved) & clean integrations top row
 assert.deepEqual(
   T.formatAutoNavSub({ integrations_summary: { connected: 2, error: 0 }, peers_summary: { enabled: true, active: 1 }, timers_count: 3 }),
-  { text: "3 接入 · 3 定时", err: false, title: "" },
+  { text: "", err: false, title: "自动化 · 已连通 3 项 · 3 个定时" },
 );
-assert.equal(
-  T.formatAutoNavSub({ integrations_summary: { connected: 2, error: 1 }, timers_count: 2 }).text,
-  "1 接入异常 · 2 定时",
+assert.deepEqual(
+  T.formatAutoNavSub({ integrations_summary: { connected: 2, error: 1 }, timers_count: 2 }),
+  { text: "1 接入异常", err: true, title: "1 个外部接入异常，点开检查接入状态" },
 );
-assert.equal(
-  T.formatAutoNavSub({ integrations_summary: { connected: 0, error: 0 }, timers_count: 0 }).text,
-  "接入与定时",
+assert.deepEqual(
+  T.formatAutoNavSub({ integrations_summary: { connected: 0, error: 0 }, timers_count: 0 }),
+  { text: "", err: false, title: "自动化 · 管理记忆、定时与接入" },
 );
 const intHtml = T.integrationsHTML({ integrations: [], notify: {}, hook_key: "k" }, { enabled: true, peers: [] });
 assert.ok(!intHtml.includes("+ 添加好友边牧"), "integrations top status row must omit redundant + 添加好友边牧 button");

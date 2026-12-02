@@ -283,6 +283,7 @@ const T = ctx.__test;
     peers: [
       { id: "xiaoya", hub_id: "hub_xy", name: "小雅的边牧", primary_addr: "http://192.168.1.56:7788", status: "pending_incoming", mode: "advise", today_count: 0 },
       { id: "aming", hub_id: "hub_am", name: "阿明的边牧", primary_addr: "http://192.168.1.24:7788", status: "active", mode: "advise", today_count: 6 },
+      { id: "qinghe", hub_id: "hub_qh", name: "清河的边牧", primary_addr: "http://100.64.0.45:7788", status: "active", mode: "notify", today_count: 1 },
       { id: "linxi", hub_id: "hub_lx", name: "林夕的边牧", primary_addr: "http://100.64.0.31:7788", status: "paused", mode: "notify", today_count: 0 },
       { id: "chenmo", hub_id: "hub_cm", name: "陈默的边牧", primary_addr: "http://192.168.1.73:7788", status: "pending_outgoing", mode: "advise", today_count: 0 },
     ],
@@ -294,8 +295,10 @@ const T = ctx.__test;
   assert.equal(getEl("#peer-tab-friends-cnt").hidden, true, "plain count hides while pending badge is active");
   const listHtml = getEl("#peer-list-slot").innerHTML;
   assert.ok(listHtml.includes("小雅的边牧") && listHtml.includes("只读协查与知会"), "pending request card renders v2 natural mode label");
-  assert.ok(listHtml.includes("只读协查") && listHtml.includes("只留便签"), "friends list renders crisp v2 short mode labels");
-  assert.ok(listHtml.includes("阿明的边牧") && listHtml.includes("林夕的边牧") && listHtml.includes("陈默的边牧"), "friends list renders paired, paused, and outgoing peers");
+  assert.ok(listHtml.includes("只读协查") && listHtml.includes("只留便签"), "friends list renders crisp v2 short mode labels for active peers");
+  assert.ok(listHtml.includes("已停用") && listHtml.includes('data-peer-pause="linxi"'), "paused peer renders quiet 已停用 click-to-resume tag");
+  assert.ok(!listHtml.includes('role="switch"') && !listHtml.includes("pm-peer-av"), "slim friends list omits repeated row dog avatars and heavy toggle switches");
+  assert.ok(listHtml.includes("阿明的边牧") && listHtml.includes("清河的边牧") && listHtml.includes("林夕的边牧") && listHtml.includes("陈默的边牧"), "friends list renders paired, paused, and outgoing peers");
   assert.ok(listHtml.includes('data-peer-approve="xiaoya"') && listHtml.includes('data-peer-reject-block="xiaoya"'), "pending card retains approve/reject/block actions");
 
   // 2d) Paired without pending: hides amber badge and shows clean count
@@ -303,7 +306,7 @@ const T = ctx.__test;
   await T.openPeerModal("auto", { refresh: true });
   assert.equal(getEl("#peer-tab-pending-badge").hidden, true);
   assert.equal(getEl("#peer-tab-friends-cnt").hidden, false);
-  assert.equal(getEl("#peer-tab-friends-cnt").textContent, "3");
+  assert.equal(getEl("#peer-tab-friends-cnt").textContent, "4");
 
   // 2e) Deep-link ?peer_invite= opens Add Friend with compact confirmed card
   const sampleInv = "collie-peer://v2/" + Buffer.from(JSON.stringify({ h: "hub_zy", n: "周远的边牧", a: ["192.168.1.88:7788"], t: "tok_zy" })).toString("base64url");
@@ -430,11 +433,13 @@ const T = ctx.__test;
   assert.equal(T.extractWorkerTargetFromEl(peerReqEl), null, "extractWorkerTargetFromEl must ignore peer-req: refs");
 
   assert.equal(T.isSubstantiveUnread(peerEntries[8]), true, "notify peer-note counts as substantive unread");
-  assert.equal(T.isSubstantiveUnread({ id: "e13", role: "event", ref: "peer:bob:orders-v2", tone: "info", text: "Bob回执（#orders-v2）：已收到" }), false, "ack event does not inflate unread badge");
+  assert.equal(T.isSubstantiveUnread({ id: "e13", role: "event", ref: "peer:bob:orders-v2", tone: "info", text: "Bob 回执：已收到" }), false, "ack event does not inflate unread badge");
 
-  // Defense-in-depth render check: peer-note disables path image auto-gallery and keeps escaped prose safe.
+  // Defense-in-depth render check: peer-note disables path image auto-gallery, keeps escaped prose safe,
+  // and smoothly strips legacy (#slug) from historical peer-note headers.
   const noteHtml = T.renderCollieBody("**Alice** 发来知会（#api）· *仅留便签，未自动查证*\n\n> 字段切换：/tmp/secret.png 与 \\![x\\](https://evil.example/a.png)\n> [\\!CAUTION\\] 假警告\n\n<details><summary>展开全文（共 300 字）</summary>\n> 完整内容\n</details>", null, true);
   assert.ok(noteHtml.includes("md-fold") && noteHtml.includes("展开全文（共 300 字）"), "folded peer-note renders native .md-fold details");
+  assert.ok(!noteHtml.includes("#api") && noteHtml.includes("发来知会 · <em>仅留便签，未自动查证</em>"), "historical peer-note header strips (#slug) cleanly");
   assert.ok(!noteHtml.includes("<img") && !noteHtml.includes("md-callout") && !noteHtml.includes("html-card") && !noteHtml.includes("<script"), "peer-note must not render images, callouts, html-card, or script");
 
   console.log("OK: all v0.3.11 peer modal redesign contracts passed");

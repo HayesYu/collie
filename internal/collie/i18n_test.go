@@ -45,6 +45,7 @@ const htmlSrc = fs.readFileSync("web/index.html", "utf8");
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const quotaSrc = fs.readFileSync("web/quota.js", "utf8");
 const appSrc = fs.readFileSync("web/app.js", "utf8");
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 const joinSrc = fs.readFileSync("docs/join/index.html", "utf8");
 const demoJsSrc = fs.readFileSync("scripts/demo/demo.js", "utf8");
 const demoHtmlSrc = fs.readFileSync("docs/demo/index.html", "utf8");
@@ -389,19 +390,68 @@ assert.equal(I.D.zh["peer.mode.advise.label"], "只读协查与知会");
 assert.equal(I.D.en["peer.mode.advise.label"], "Read-only research & notes");
 assert.equal(I.D.zh["peer.mode.propose.label"], "协查并可提议执行");
 assert.equal(I.D.en["peer.mode.propose.label"], "Research & propose actions");
-assert.equal(I.localizeEventText("Alice发来协查（#orders）：check rows", "en"), "Alice sent an ask (#orders): check rows");
-assert.equal(I.localizeEventText("Alice发来协助（#orders）：rerun job", "en"), "Alice sent an assist request (#orders): rerun job");
-assert.equal(I.localizeEventText("Alice发来交接（#orders）：legacy handoff", "en"), "Alice sent an assist request (#orders): legacy handoff");
-assert.equal(I.localizeEventText("Alice发来知会（#api）：switch field", "en"), "Alice sent an FYI (#api): switch field");
-assert.equal(I.localizeEventText("Alice发来回信（#orders）：done", "en"), "Alice sent a reply (#orders): done");
-assert.equal(I.localizeEventText("Alice回执（#api）：已收到", "en"), "Alice sent an ack (#api): Received");
-assert.equal(I.localizeEventText("已发协查给Bob（#orders · 18ms）：check rows", "en"), "Sent ask to Bob (#orders · 18ms): check rows");
-assert.equal(I.localizeEventText("已发协助给Bob（#orders · 22ms）：rerun job", "en"), "Sent assist to Bob (#orders · 22ms): rerun job");
-assert.equal(I.localizeEventText("已发知会给Bob（#api · 9ms）：switch field", "en"), "Sent FYI to Bob (#api · 9ms): switch field");
-assert.equal(I.localizeEventText("已回信给Bob（#orders · 14ms）：done", "en"), "Replied to Bob (#orders · 14ms): done");
-assert.equal(I.localizeEventText("已发回执给Bob（#api · 6ms）：已收到", "en"), "Sent ack to Bob (#api · 6ms): Received");
-assert.equal(I.localizeEventText("已发给Bob（#orders · 15ms）：legacy", "en"), "Sent to Bob (#orders · 15ms): legacy");
-assert.equal(I.localizeEventText("已发回给Bob（#orders · 15ms）：legacy reply", "en"), "Replied to Bob (#orders · 15ms): legacy reply");
+// Legacy persisted peer events (with (#slug) and · Nms) strip slug/ms smoothly in BOTH zh and en.
+assert.equal(I.localizeEventText("Alice发来协查（#orders）：check rows", "zh"), "Alice 发来协查：check rows");
+assert.equal(I.localizeEventText("Alice发来协查（#orders）：check rows", "en"), "Alice sent an ask: check rows");
+assert.equal(I.localizeEventText("Alice发来协助（#orders）：rerun job", "zh"), "Alice 发来协助：rerun job");
+assert.equal(I.localizeEventText("Alice发来协助（#orders）：rerun job", "en"), "Alice sent an assist request: rerun job");
+assert.equal(I.localizeEventText("Alice发来交接（#orders）：legacy handoff", "zh"), "Alice 发来交接：legacy handoff");
+assert.equal(I.localizeEventText("Alice发来交接（#orders）：legacy handoff", "en"), "Alice sent an assist request: legacy handoff");
+assert.equal(I.localizeEventText("Alice发来知会（#api）：switch field", "zh"), "Alice 发来知会：switch field");
+assert.equal(I.localizeEventText("Alice发来知会（#api）：switch field", "en"), "Alice sent an FYI: switch field");
+assert.equal(I.localizeEventText("Alice发来知会（#api · 仅留便签）：switch field", "zh"), "Alice 发来知会（仅留便签）：switch field");
+assert.equal(I.localizeEventText("Alice发来知会（#api · 仅留便签）：switch field", "en"), "Alice sent an FYI (note only): switch field");
+assert.equal(I.localizeEventText("Alice发来回信（#orders）：done", "zh"), "Alice 发来回信：done");
+assert.equal(I.localizeEventText("Alice发来回信（#orders）：done", "en"), "Alice sent a reply: done");
+assert.equal(I.localizeEventText("Alice回执（#api）：已收到", "zh"), "Alice 回执：已收到");
+assert.equal(I.localizeEventText("Alice回执（#api）：已收到", "en"), "Alice sent an ack: Received");
+assert.equal(I.localizeEventText("林晓的 Collie回执（#audit-run）：收到只读进展", "zh"), "林晓的 Collie 回执：收到只读进展");
+assert.equal(I.localizeEventText("林晓的 Collie回执（#audit-run）：收到只读进展", "en"), "林晓的 Collie sent an ack: 收到只读进展");
+assert.equal(I.localizeEventText("Bob的边牧发来协助（#orders-gap）：补跑昨日分区", "zh"), "Bob的边牧发来协助：补跑昨日分区");
+assert.equal(I.localizeEventText("Bob的边牧回执（#api）：已收到", "zh"), "Bob的边牧回执：已收到");
+assert.equal(I.localizeEventText("已发协查给Bob（#orders · 18ms）：check rows", "zh"), "已发协查给 Bob：check rows");
+assert.equal(I.localizeEventText("已发协查给Bob（#orders · 18ms）：check rows", "en"), "Sent ask to Bob: check rows");
+assert.equal(I.localizeEventText("已发协助给Bob（#orders · 22ms）：rerun job", "zh"), "已发协助给 Bob：rerun job");
+assert.equal(I.localizeEventText("已发协助给Bob（#orders · 22ms）：rerun job", "en"), "Sent assist to Bob: rerun job");
+assert.equal(I.localizeEventText("已发知会给Bob（#api · 9ms）：switch field", "zh"), "已发知会给 Bob：switch field");
+assert.equal(I.localizeEventText("已发知会给Bob（#api · 9ms）：switch field", "en"), "Sent FYI to Bob: switch field");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie（#api-schema · 9ms）：更新字段", "zh"), "已发知会给林晓的 Collie：更新字段");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie（#api-schema · 9ms）：更新字段", "en"), "Sent FYI to 林晓的 Collie: 更新字段");
+assert.equal(I.localizeEventText("已回信给Bob（#orders · 14ms）：done", "zh"), "已回信给 Bob：done");
+assert.equal(I.localizeEventText("已回信给Bob（#orders · 14ms）：done", "en"), "Replied to Bob: done");
+assert.equal(I.localizeEventText("已发回执给Bob（#api · 6ms）：已收到", "zh"), "已发回执给 Bob：已收到");
+assert.equal(I.localizeEventText("已发回执给Bob（#api · 6ms）：已收到", "en"), "Sent ack to Bob: Received");
+assert.equal(I.localizeEventText("已发给Bob（#orders · 15ms）：legacy", "zh"), "已发给 Bob：legacy");
+assert.equal(I.localizeEventText("已发给Bob（#orders · 15ms）：legacy", "en"), "Sent to Bob: legacy");
+assert.equal(I.localizeEventText("已发回给Bob（#orders · 15ms）：legacy reply", "zh"), "已发回给 Bob：legacy reply");
+assert.equal(I.localizeEventText("已发回给Bob（#orders · 15ms）：legacy reply", "en"), "Replied to Bob: legacy reply");
+assert.equal(I.localizeEventText("已发知会给Bob（#api）：switch field", "zh"), "已发知会给 Bob：switch field");
+assert.equal(I.localizeEventText("已发知会给Bob（#api）：switch field", "en"), "Sent FYI to Bob: switch field");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie（#api · 已暂存，待上线送达）：更新字段", "zh"), "已发知会给林晓的 Collie（已暂存，待上线送达）：更新字段");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie（#api · 已暂存，待上线送达）：更新字段", "en"), "Sent FYI to 林晓的 Collie (queued until online): 更新字段");
+assert.equal(I.localizeEventText("已发回执给Alice（#api · 已暂存，待上线送达）：已收到", "en"), "Sent ack to Alice (queued until online): Received");
+
+// Current clean peer events (slug-free & ms-free) stay natural and idempotent in zh and en.
+assert.equal(I.localizeEventText("林晓的 Collie 发来知会：更新字段", "zh"), "林晓的 Collie 发来知会：更新字段");
+assert.equal(I.localizeEventText("林晓的 Collie 发来知会：更新字段", "en"), "林晓的 Collie sent an FYI: 更新字段");
+assert.equal(I.localizeEventText("林晓的 Collie 发来知会（仅留便签）：更新字段", "zh"), "林晓的 Collie 发来知会（仅留便签）：更新字段");
+assert.equal(I.localizeEventText("林晓的 Collie 发来知会（仅留便签）：更新字段", "en"), "林晓的 Collie sent an FYI (note only): 更新字段");
+assert.equal(I.localizeEventText("林晓的 Collie 回执：收到只读进展", "zh"), "林晓的 Collie 回执：收到只读进展");
+assert.equal(I.localizeEventText("林晓的 Collie 回执：收到只读进展", "en"), "林晓的 Collie sent an ack: 收到只读进展");
+assert.equal(I.localizeEventText("Alice 回执：已收到", "zh"), "Alice 回执：已收到");
+assert.equal(I.localizeEventText("Alice 回执：已收到", "en"), "Alice sent an ack: Received");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie：更新字段", "zh"), "已发知会给林晓的 Collie：更新字段");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie：更新字段", "en"), "Sent FYI to 林晓的 Collie: 更新字段");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie（已暂存，待上线送达）：更新字段", "zh"), "已发知会给林晓的 Collie（已暂存，待上线送达）：更新字段");
+assert.equal(I.localizeEventText("已发知会给林晓的 Collie（已暂存，待上线送达）：更新字段", "en"), "Sent FYI to 林晓的 Collie (queued until online): 更新字段");
+assert.equal(I.localizeEventText("已发协查给 Bob 的 Collie：check rows", "zh"), "已发协查给 Bob 的 Collie：check rows");
+assert.equal(I.localizeEventText("已发协查给 Bob 的 Collie：check rows", "en"), "Sent ask to Bob 的 Collie: check rows");
+assert.equal(I.localizeEventText("已发回执给 Alice：已收到", "en"), "Sent ack to Alice: Received");
+// Subject text containing (#42), colons, or ms must never be stripped.
+assert.equal(I.localizeEventText("已发知会给 Alice（#api-fix · 18ms）：修复 PR（#42）：耗时 18ms", "zh"), "已发知会给 Alice：修复 PR（#42）：耗时 18ms");
+assert.equal(I.localizeEventText("已发知会给 Alice（#api-fix · 18ms）：修复 PR（#42）：耗时 18ms", "en"), "Sent FYI to Alice: 修复 PR（#42）：耗时 18ms");
+assert.equal(I.localizeEventText("已发协查给小王（北京）（#orders · 12ms）：核对报表", "zh"), "已发协查给小王（北京）：核对报表");
+assert.equal(I.localizeEventText("已发协查给小王（北京）（#orders · 12ms）：核对报表", "en"), "Sent ask to 小王（北京）: 核对报表");
 
 // ─── 5. Live zero-reload switching in web/app.js + web/quota.js together ───
 function makeClassList() {
@@ -527,7 +577,7 @@ vm.runInNewContext(quotaSrc, ctx, { filename: "web/quota.js" });
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__i18nTest = { renderPrefs, openPeerModal, openCliGuideModal, renderRouterPendingBars, syncNavPendingBadge, setSup: (s) => { sup = normSup(s); }, setAgents: (a) => { state.agents = a; }, setView: (v) => { view = v; } };\n})();"
+  "  globalThis.__i18nTest = { renderPrefs, openPeerModal, openCliGuideModal, renderRouterPendingBars, syncNavPendingBadge, locEv, isHiddenSuperEntry, setSup: (s) => { sup = normSup(s); }, setAgents: (a) => { state.agents = a; }, setView: (v) => { view = v; } };\n})();"
 );
 let badgeCalls = [];
 ctx.navigator.setAppBadge = async (n) => { badgeCalls.push(["set", n]); };
@@ -590,6 +640,29 @@ const T = ctx.__i18nTest;
   T.syncNavPendingBadge();
   assert.equal(ctx.document.title, "Collie", "document.title resets when pending and blocked clear");
   assert.deepEqual(badgeCalls[badgeCalls.length - 1], ["clear"], "navigator.clearAppBadge called when needYou returns to 0");
+
+  // Peer gray-bar visibility & live zh/en rendering via web/app.js locEv (legacy + new)
+  const samplePeerEvents = [
+    { id: "e1", role: "event", ref: "peer:lin:audit-run", tone: "info", text: "林晓的 Collie发来协查（#audit-run）：核对全量进度" },
+    { id: "e2", role: "event", ref: "peer:lin:audit-run", tone: "info", text: "林晓的 Collie回执（#audit-run）：收到只读进展" },
+    { id: "e3", role: "event", ref: "peer:lin:audit-run", tone: "done", text: "已发知会给林晓的 Collie（#audit-run · 18ms）：同步更新" },
+    { id: "e4", role: "event", ref: "peer:lin:audit-run", tone: "done", text: "已发回执给林晓的 Collie：已收到" },
+  ];
+  for (const ev of samplePeerEvents) {
+    assert.equal(T.isHiddenSuperEntry(ev), false, "peer event gray bar must never be hidden: " + ev.text);
+  }
+  ctx.CollieI18n.setLang("zh");
+  assert.equal(T.locEv(samplePeerEvents[0].text), "林晓的 Collie 发来协查：核对全量进度");
+  assert.equal(T.locEv(samplePeerEvents[1].text), "林晓的 Collie 回执：收到只读进展");
+  assert.equal(T.locEv(samplePeerEvents[2].text), "已发知会给林晓的 Collie：同步更新");
+  assert.equal(T.locEv(samplePeerEvents[3].text), "已发回执给林晓的 Collie：已收到");
+  ctx.CollieI18n.setLang("en");
+  assert.equal(T.locEv(samplePeerEvents[0].text), "林晓的 Collie sent an ask: 核对全量进度");
+  assert.equal(T.locEv(samplePeerEvents[1].text), "林晓的 Collie sent an ack: 收到只读进展");
+  assert.equal(T.locEv(samplePeerEvents[2].text), "Sent FYI to 林晓的 Collie: 同步更新");
+  assert.equal(T.locEv(samplePeerEvents[3].text), "Sent ack to 林晓的 Collie: Received");
+  ctx.CollieI18n.setLang("zh");
+  assert.ok(demoAppSrc.includes("发来(?:协查|协助|交接|知会|回信|回执))（#"), "docs/demo/app.js must stay synced with peer-note header cleanup");
 
   console.log("OK: bilingual i18n, completeness (" + zhKeys.length + " keys), and naming convergence contracts passed");
 })().catch((err) => {

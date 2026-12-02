@@ -4,6 +4,58 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.33 (2026-12-02)
+
+### Highlights
+
+- **Worker Drawer Immersion, Portrait Stability, Zero-Flash Boot & Borderless Task Brief (`web/{app.js,app.css,i18n.js}`, `internal/collie/{chat.go,acp_bridge.go,drawer_portrait_twitch_test.go,drawer_widen_polish_test.go,worker_load_transition_test.go,worker_timeline_backend_test.go,worker_timeline_ui_test.go}`, `docs/demo/`)**:
+  - Eliminated desktop portrait worker drawer twitch, async backfill teleport jumps, Frame-0 header kicks, and forced pre-stage reflows by scaling initial tail windows to viewport height (`fillViewportTail`), scoping narrow-container rules, hoisting drawer staging variables before layout toggles, keeping open opacity solid, and holding the 240ms glide lock cleanly.
+  - Eliminated transient xterm terminal flashes and plain-shell card leaks when opening booting or remote workers (keeping agent panes in structured chat mode, resetting `#wd-screen` before reveal, preserving last known agent kind across transient RPC errors), paired with smooth cold-load cross-dissolve reveals.
+  - Restored borderless paper-stream styling for the collapsed `Task brief` row coaxially aligned with the 1px execution rail, rendered interim assistant narration directly on the paper stream, surfaced concrete running commands / cwd-relative short filenames on the live 1-line header, merged the floating execution plan overlay into the bottom dock, deduplicated top header summaries, refined wide-drawer sizing (~54% viewport) and `:focus-visible` rings, added unique ACP thought `step_id`s with bounded `truncated` CoT bodies, and rendered Claude Code auto-compact summaries (`kind: "compaction"`) as light centered collapsed dividers.
+- **Refresh Unread Anchor Preservation, Zero-Jitter Inline Replies & Attachment Stability (`web/{app.js,app.css}`, `internal/collie/{refresh_unread_anchor_test.go,inline_jitter_and_attachment_flash_test.go,chat_render_perf_test.go}`, `docs/demo/`)**:
+  - Preserved the exact first unread message position across refreshes and live SSE cache reconciliation by extending the programmatic-scroll guard past `finishSuperTopics()`, binary-searching unread viewport scans, guarding `clientHeight <= 0` first paints with `ResizeObserver` re-anchoring, and handling truncated snapshots (`>45` entries), slow-network unread growth, and cross-device read clears.
+  - Eliminated inline reply width jitter, multiline scroll bounces, attachment gallery / HTML card flashes, and option pill clipping via fixed `min(340px, 100%)` inline composer sizing, offscreen mirror autosizing, screen-coordinate pinning across SSE updates, hydration-invariant `entryArtifactsSig()` in-place patching, `999px` rounded option pills, and image paste support in interjection and inline replies.
+- **Topic Unread Dots, Concise Topic Summaries, Inbox Labels & Quiet Sidebar Automation (`web/{app.js,app.css,i18n.js,index.html}`, `internal/collie/{super.go,superapi.go,store.go,memory.go,cli.go,topic_unread_dot_test.go,reply_thread_test.go,inbox_source_labels_test.go,auto_nav_queue_contract_test.go,topic_aggregation_test.go}`, `docs/demo/`)**:
+  - Added minimalist topic unread dots and a collapsed notebook indicator, surfaced cleaned latest summaries with slim metadata in the topic list, defaulted the notebook to Topics, added frameless cross-day dividers and clickable worker report banners in main chat, and propagated worker topics plus 24-hour active topics into `memory/messages.md` and `SearchHit.topic`.
+  - Humanized inbox event source and thread labels (resolving `peer_names`) and guarded automatic external-source quoting and unquoted topic backbinding against multi-turn / mixed-batch races.
+  - Quieted the sidebar Automation navigation row when healthy (keeping connection and timer counts in hover tooltips while reserving inline sub-text for errors, pending pal requests, and queued messages), achieved 60fps zero-rebound sidebar collapse, unified iPad / tablet overlay right drawers, split Launch into Agent / Terminal tabs hiding uninstalled agents, and hardened iOS 26 / iOS Chrome (`CriOS`) keyboard insets with named SSE `event: ping` zombie-stream recovery.
+- **Live Top-Bar Model Picker Sync, Slim Pals Modal & Copy Cleanup, Custom CSS Hook & MIT License (`web/{app.js,app.css,i18n.js,index.html}`, `internal/collie/{custom_css.go,peer.go,peer_api.go,memory_io.go,model_picker_sync_test.go,pals_modal_slim_test.go,custom_css_test.go}`, `LICENSE`, `README.md`, `README.zh-CN.md`, `scripts/demo.sh`, `docs/demo/`)**:
+  - Kept the top-bar model picker synchronized in real time with external `router_model` changes and Settings saves via sequence-deduplicated `/api/super/settings` refreshes and live SSE drift detection while preserving explicit default-model selections and pending-restart picks.
+  - Streamlined the Collie's Pals modal with a clean editorial layout, steady GPU tab motion, zero-ghost popover teardown, auto-degraded `revoked_by_peer` handling with one-click copy-invite repair, Pals pairing backup/restore inside memory archives (`peers.json`), and cleaner pal timeline copy with raw `(#topic)` slugs and `Nms` latency suffixes removed.
+  - Added the lightweight zero-restart `~/.collie/custom.css` theme hook (`GET /custom.css`, 1 MiB cap, `Cache-Control: no-store`, stripped from offline `docs/demo/`) and added the **MIT `LICENSE`** with license notes in `README.md` and `README.zh-CN.md`.
+- **Silent Dream, Worker Error Convergence, Lifecycle Hardening, Multi-Port Auth & Auto-Created `worker_cwd` (`internal/collie/{dream.go,worker_error.go,super.go,superapi.go,fleet.go,herdr.go,hub.go,local_ui.go,server.go,external.go,feishu_ws.go,node.go,cli.go}`, `docs/install.sh`)**:
+  - Kept offline Dream sessions strictly silent (blocking `POST /api/super/reply` with `409 Conflict` while dreaming, deduplicating `instructions.md` against `ROUTER.md`/skills, and keeping one standing rule per concise bullet), skipped false `.plist` linkification, and auto-created missing `worker_cwd` directories (locally and via `POST /api/node/ensure-dir`, falling back safely to `~` with a notice on creation failure).
+  - Eliminated tool-output error false positives and raw `chat:main` error card noise, silenced routine bypass-mode worker approval prompts for a 28s router-first grace window, hardened worker lifecycle tracking (`Super.tick` causality guard, 3-tick miss debounce, typed `herdr` RPC raw-field-map unmarshaling, `herdr >= 0.9` Codex `interactive_ready` gating, and `choice: "esc"` submenu escape), filtered Collie-owned sessions out of External "Recent" lists, reduced Feishu WS reconnect noise, and added Hub-scoped multi-port cookies (`collie_token_<hash>`), `X-Collie-Auth: required` 401 distinction, loopback `localUIProxy` silent cookie restore, and offline upload fallback to Hub.
+
+### Client / API Changes
+
+- **Custom User Stylesheet Hook (`GET /custom.css`, new, unauthenticated static route, additive)**:
+  - Serves optional `<dataDir>/custom.css` (default `~/.collie/custom.css`, honoring `COLLIE_HOME` / custom data directory) with `Content-Type: text/css; charset=utf-8` and `Cache-Control: no-store`. Returns `200 OK` with an empty body when absent, reloads edits on refresh without restarting the Hub, and returns `413 Request Entity Too Large` if larger than `1 MiB`.
+- **Hub-Scoped Multi-Port Session Cookies, Auth Headers & Local UI Restore (additive, backward compatible)**:
+  - Session cookies now use a hub-instance-scoped name `collie_token_<8-hex-hash>` so multiple hubs on different ports of the same host never overwrite each other; legacy unscoped `collie_token` cookies remain accepted for smooth upgrades and are only cleared on logout when belonging to the same hub.
+  - `POST /api/node/local-session` adds optional `cookie_name` (`string`) to its JSON response; `401 Unauthorized` responses from `Server.auth` include header `X-Collie-Auth: required`; `localUIProxy` adds loopback-only `POST /api/local-ui/restore` for silent cookie recovery.
+  - Upstream `401` errors from remote peers on `/api/super/peers/{pair,approve,send}` are mapped to HTTP `502 Bad Gateway` so revoked peer links never trigger local Hub session logout.
+- **Named SSE Keepalive Heartbeat (`GET /api/events`, `GET /api/super/events`, `GET /api/panes/{id}/messages`, backward compatible)**:
+  - SSE keepalive frames now emit `event: ping` with `data: {}` (replacing `: ping` comment lines) so browser/mobile `EventSource` clients can monitor liveness and recover from silent zombie connections.
+- **Worker Conversation `Message` Schema (`GET /api/panes/{id}/messages`, SSE `msgs`, additive)**:
+  - Added message kind `kind: "compaction"` for Claude Code auto-compact continuation summaries (`isCompactSummary: true`).
+  - Added optional boolean field `Message.truncated` (`omitempty`) indicating a `thought` body was clipped at the server cap.
+- **Super Snapshot, State, Triggers, Search, Devices, Spawn & Offline Errors (additive, backward compatible)**:
+  - `GET /api/super` and SSE `super` snapshots add optional `paired_browsers` (`int`, `omitempty`) and `notify_configured` (`bool`, `omitempty`).
+  - `AgentView` (`GET /api/state`, SSE `state`) adds optional `ask_silenced` (`bool`, `omitempty`) during the routine bypass-mode router-first grace window.
+  - `Trigger` (`GET /api/super/triggers`) adds optional `topic` (`string`, `omitempty`), and the triggers response adds optional `peer_names` (`map[string]string`, `omitempty`).
+  - `SearchHit` (`GET /api/super/search`) adds optional `topic` (`string`, `omitempty`).
+  - `GET /api/devices` adds optional `herdr_version` on online machine entries plus `herdr_version` and `min_herdr_version` under `hub`; `collie node` sends `X-Collie-Herdr-Version` on connect.
+  - `POST /api/super/spawn` adds `cwd` and optional `cwd_fallback` (`string`, `omitempty`) to its response; node tunnel adds internal `POST /api/node/ensure-dir`.
+  - `POST /api/super/reply` returns `409 Conflict` while an offline silent Dream session is active; `POST /api/super/answer` allows `choice: "esc"` even when `screenAsks()` is false.
+  - Hub-to-node `503` offline forwarding errors add structured `code: "machine_offline"` and `machine` fields alongside `error`.
+- **Pals Revoked State & Memory Archive Bundling (additive, backward compatible)**:
+  - `PeersSummary` adds optional `revoked` (`int`, `omitempty`); `PeerPingResult` adds optional `status` (`"revoked_by_peer"`) and `degraded` (`bool`, `omitempty`).
+  - Memory export/import archives (`GET /api/super/memory/export`, `POST /api/super/memory/import`) optionally bundle and restore Pals pairing configuration (`peers.json`), and the import response adds optional `peers_imported` (`int`, `omitempty`).
+- **Breaking changes**: None (all new routes, headers, SSE `ping` events, JSON fields, and status mappings are strictly additive and backward compatible).
+
+---
+
 ## v0.3.32 (2026-12-02)
 
 ### Highlights

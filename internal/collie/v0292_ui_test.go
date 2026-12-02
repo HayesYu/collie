@@ -606,6 +606,8 @@ ctx.innerWidth = 1440;
 T.syncNotebookVisibility();
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false, "notebook must default open at >= 1360px");
 assert.equal(getEl("#notes-pane").classList.contains("is-expanded"), false, "notebook must start in compact mode on wide desktop");
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads", "notebook defaults to 话题 tab");
+getEl("#np-tab-notes").dispatch("click");
 assert.equal(getEl("#np-tasks-more").hidden, false);
 assert.equal(getEl("#np-tasks-more").textContent, "+1");
 assert.equal(getEl("#np-files-more").textContent, "+1");

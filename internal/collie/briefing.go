@@ -830,7 +830,7 @@ func buildRoutinePrompt(bin, kind string, now time.Time, signals []string) strin
 		fmt.Fprintf(&b, "Send a 30-second mobile-scannable morning brief combining big-picture tracks and near-24h progress via `%s reply` in the human's language (use rich blocks like `metrics`/`steps` when helpful; omit any empty section):\n"+
 			"1. Active long-term tracks — cross-check memory/notes/*.md and memory/tasks/*.md; one crisp line per active track stating its current stage and what remains to reach the next milestone.\n"+
 			"2. Completed in the last 24h — scan memory/tasks/done/ and memory/messages.md; synthesize key numbers and artifact paths instead of dumping a raw log.\n"+
-			"3. In-flight & pending decisions — list running workers, blocked items, and any flagged anomalies from the latest dreams/ journal. Anti-duplicate `--opt` rule: if an item already has an open pending decision card earlier in chat, remind in plain text only and do NOT attach duplicate `--opt` buttons for the same unresolved decision.\n"+
+			"3. In-flight & pending decisions — list running workers, blocked items, and any flagged anomalies or skill suggestions from the latest dreams/ journal. Anti-duplicate `--opt` rule: if an item already has an open pending decision card earlier in chat, remind in plain text only and do NOT attach duplicate `--opt` buttons for the same unresolved decision.\n"+
 			"4. Today's scheduled checkpoints — list upcoming timers due today (omit if none).\n"+
 			"Stay silent if verification shows nothing needs attention.", bin)
 	case routineWeeklyReview:

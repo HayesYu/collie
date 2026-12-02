@@ -62,7 +62,7 @@ func (s *Server) renameDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated := s.auths.rename(id, alias)
-	go s.auths.save()
+	s.auths.save()
 	writeJSON(w, 200, map[string]any{"ok": true, "id": updated.ID, "kind": updated.Kind, "alias": updated.Alias})
 }
 

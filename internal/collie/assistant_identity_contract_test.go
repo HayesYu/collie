@@ -84,13 +84,12 @@ func TestAssistantIdentityFrontendContract(t *testing.T) {
 		// must repaint with the custom identity; the top brand marks stay fixed.
 		`$("#nav-collie .nav-ico")`,
 		`navIco.innerHTML = collieAvatarImgHTML()`,
-		// Pals card + list row avatar containers and the quick-entry button.
-		`pm-card-id`,
-		`pm-card-av`,
-		`pm-peer-av`,
+		// Pals modal keeps quiet personalization jump entry while omitting
+		// bulky per-row avatar chrome; chat rows still show synced pal avatars.
+		`pm-link-quiet`,
 		`data-peer-goto-prefs`,
-		// The Collie 名片 avatar is the live local identity (same source as
-		// chat rows / nav icon), never a stale async peers-draft value.
+		`peer.prefsLink`,
+		// The Collie 名片 avatar helper remains live-identity backed.
 		`function patchPeerCardAvatar()`,
 		`box.innerHTML = collieAvatarImgHTML()`,
 		// Boot loaders (fire-and-forget with repaint on arrival).
@@ -162,14 +161,7 @@ func TestAssistantIdentityFrontendContract(t *testing.T) {
 		`.id-name-input {`,
 		`.id-char-cnt.is-over`,
 		`@media (max-width: 560px)`,
-		`.pm-card-id { display: flex; align-items: center; gap: 12px; width: 100%; min-width: 0; }`,
-		`.pm-card-av {`,
-		`.pm-card-customize {`,
-		`.pm-card-customize-title {`,
-		`.pm-card-customize-sub {`,
-		`.pm-card-av img:not(.av-bitmap),`,
-		`.pm-peer-av img:not(.av-bitmap),`,
-		`.pm-peer-av {`,
+		`.pm-link-quiet {`,
 	}
 	for _, want := range cssMarkers {
 		if !strings.Contains(css, want) {

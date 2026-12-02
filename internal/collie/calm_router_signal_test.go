@@ -242,11 +242,21 @@ func TestWorkerBackgroundWaitSuppressesMidTurnWakeAndNeverSwallowsSignals(t *tes
 		mock.setPane("wk-exit", "done", "❯ \n? for shortcuts · 1 task(s) · /tasks")
 		sp.tick(ctx)
 
-		// Pane disappears from herdr.
+		// Pane disappears from herdr: single-frame miss is debounced; reaching
+		// workerMissThreshold consecutive misses marks gone and delivers immediately.
 		mock.mu.Lock()
 		mock.panes = nil
 		mock.mu.Unlock()
 		sp.tick(ctx)
+		sp.mu.Lock()
+		if sp.st.Workers["wk-exit"].Ended || sp.st.Workers["wk-exit"].Status == "gone" {
+			sp.mu.Unlock()
+			t.Fatalf("single missing tick should be debounced, got ended=%v status=%q", sp.st.Workers["wk-exit"].Ended, sp.st.Workers["wk-exit"].Status)
+		}
+		sp.mu.Unlock()
+		for i := 1; i < workerMissThreshold; i++ {
+			sp.tick(ctx)
+		}
 
 		sp.mu.Lock()
 		defer sp.mu.Unlock()

@@ -1,12 +1,14 @@
 package collie
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Collie's memory is a directory, split by kind so that each session loads
@@ -51,13 +53,133 @@ func (sp *Super) ensureMemory() {
 	sp.writeMessages()
 }
 
-// recentMessages is how many of Collie's replies messages.md keeps: enough
-// not to repeat itself after a restart; older ones are in the chat history.
-const recentMessages = 10
+const (
+	// recentMessages is how many of Collie's replies messages.md keeps: enough
+	// not to repeat itself after a restart; older ones are in the chat history.
+	recentMessages = 10
+	// recentTopicsWindow is the lookback window for the deduplicated active
+	// topics line appended to messages.md so rotated sessions reuse exact topic names.
+	recentTopicsWindow = 24 * time.Hour
+	// recentTopicsMax caps the deduplicated active topics summary line in messages.md.
+	recentTopicsMax = 20
+)
 
-// writeMessages records Collie's recent replies to the human.
+type activeTopicItem struct {
+	topic string
+	at    time.Time
+	seq   int
+}
+
+// recentActiveTopicsLocked collects up to recentTopicsMax deduplicated topic
+// names active within recentTopicsWindow (from recent entries and workers,
+// plus any currently live workers), ordered newest-first.
+func (sp *Super) recentActiveTopicsLocked(now time.Time) []string {
+	if sp == nil || sp.st == nil {
+		return nil
+	}
+	cutoff := now.Add(-recentTopicsWindow)
+	seen := map[string]*activeTopicItem{}
+	record := func(raw string, at time.Time, seq int) {
+		tp := cleanTopic(raw)
+		if tp == "" {
+			return
+		}
+		key := normalizeTopicKey(tp)
+		if cur, ok := seen[key]; ok {
+			if at.After(cur.at) || (at.Equal(cur.at) && seq > cur.seq) {
+				cur.at = at
+				cur.seq = seq
+				cur.topic = tp
+			}
+			return
+		}
+		seen[key] = &activeTopicItem{topic: tp, at: at, seq: seq}
+	}
+
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		e := sp.st.Entries[i]
+		if e == nil || e.Topic == "" || e.At.IsZero() || e.At.Before(cutoff) {
+			continue
+		}
+		record(e.Topic, e.At, i)
+	}
+	if sp.db != nil && len(seen) < recentTopicsMax && len(sp.st.Entries) >= 600 {
+		if oldest := sp.st.Entries[0]; oldest != nil && !oldest.At.IsZero() && !oldest.At.Before(cutoff) {
+			rows, err := sp.db.Query(`SELECT data FROM entries WHERE at >= ? ORDER BY n DESC LIMIT 2000`, cutoff.Unix())
+			if err == nil {
+				defer rows.Close()
+				dbSeq := -1
+				for rows.Next() {
+					var raw string
+					if rows.Scan(&raw) != nil {
+						continue
+					}
+					var e Entry
+					if json.Unmarshal([]byte(raw), &e) != nil || e.Topic == "" || e.At.IsZero() || e.At.Before(cutoff) {
+						continue
+					}
+					record(e.Topic, e.At, dbSeq)
+					dbSeq--
+					if len(seen) >= recentTopicsMax {
+						break
+					}
+				}
+			}
+		}
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Topic == "" {
+			continue
+		}
+		ts := w.CreatedAt
+		if w.ReportAt.After(ts) {
+			ts = w.ReportAt
+		}
+		if w.IdleSince != nil && w.IdleSince.After(ts) {
+			ts = *w.IdleSince
+		}
+		if w.Ended && (ts.IsZero() || ts.Before(cutoff)) {
+			continue
+		}
+		record(w.Topic, ts, -1000000)
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	items := make([]*activeTopicItem, 0, len(seen))
+	for _, it := range seen {
+		items = append(items, it)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].at.Equal(items[j].at) {
+			return items[i].at.After(items[j].at)
+		}
+		if items[i].seq != items[j].seq {
+			return items[i].seq > items[j].seq
+		}
+		return items[i].topic < items[j].topic
+	})
+	if len(items) > recentTopicsMax {
+		items = items[:recentTopicsMax]
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.topic
+	}
+	return out
+}
+
+// writeMessages records Collie's recent replies to the human and appends a
+// compact deduplicated list of active topics from the last 24 hours.
 func (sp *Super) writeMessages() {
+	sp.msgWriteMu.Lock()
+	defer sp.msgWriteMu.Unlock()
 	sp.mu.Lock()
+	if sp.dir == "" {
+		sp.mu.Unlock()
+		return
+	}
+	memDir := sp.memDir()
 	var lines []string
 	for i := len(sp.st.Entries) - 1; i >= 0 && len(lines) < recentMessages; i-- {
 		e := sp.st.Entries[i]
@@ -73,12 +195,51 @@ func (sp *Super) writeMessages() {
 			lines = append(lines, fmt.Sprintf("- %s [%s]%s %s", e.At.Format("01-02 15:04"), e.Thread, topicTag, clip(oneLine(txt), 240)))
 		}
 	}
+	activeTopics := sp.recentActiveTopicsLocked(time.Now())
 	sp.mu.Unlock()
 	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
 		lines[i], lines[j] = lines[j], lines[i]
 	}
-	body := "# What Collie recently told the human (written by the hub, oldest first)\n\n" + strings.Join(lines, "\n") + "\n"
-	os.WriteFile(filepath.Join(sp.memDir(), "messages.md"), []byte(body), 0o600)
+	var b strings.Builder
+	b.WriteString("# What Collie recently told the human (written by the hub, oldest first)\n")
+	if len(lines) > 0 {
+		b.WriteString("\n")
+		b.WriteString(strings.Join(lines, "\n"))
+		b.WriteString("\n")
+	}
+	if len(activeTopics) > 0 {
+		b.WriteString("\nActive topics (last 24h, newest first; reuse verbatim): ")
+		b.WriteString(strings.Join(activeTopics, " | "))
+		b.WriteString("\n")
+	}
+	if len(lines) == 0 && len(activeTopics) == 0 {
+		b.WriteString("\n")
+	}
+	body := b.String()
+	if err := os.MkdirAll(memDir, 0o700); err != nil {
+		return
+	}
+	dst := filepath.Join(memDir, "messages.md")
+	tmp, err := os.CreateTemp(memDir, "messages-*.tmp")
+	if err != nil {
+		_ = os.WriteFile(dst, []byte(body), 0o600)
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write([]byte(body)); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = tmp.Chmod(0o600)
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		_ = os.WriteFile(dst, []byte(body), 0o600)
+	}
 }
 
 // openTasks lists memory/tasks/*.md (not done/).
@@ -144,6 +305,74 @@ func (sp *Super) sessionStart() string {
 		b.WriteString("Also read memory.md. " + migrateNote + " Do that once these events are handled.\n")
 	} else if n := sp.upFrontSize(); n > upFrontBudget*2 {
 		fmt.Fprintf(&b, "The up-front files (instructions, notes/index.md, open tasks) are %d KB, a lot for every session: once these events are handled, bring them to ~%d KB (detail into notes/, finished work into tasks/done/).\n", n/1024, upFrontBudget/1024)
+	}
+	if palsBlock := sp.activePalsStartContext(); palsBlock != "" {
+		b.WriteString(palsBlock)
+	}
+	return b.String()
+}
+
+const (
+	sessionStartMaxPals      = 12
+	sessionStartPalNameRunes = 32
+	sessionStartPalNoteRunes = 80
+)
+
+func collapseAndClipRunes(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	return clipWorkerSummaryRunes(s, maxRunes)
+}
+
+// activePalsStartContext builds a compact, secret-free active pals roster for
+// the router's session-start preamble (id + name + truncated note only, zero
+// addresses/tokens). Returns "" when peer inbox is disabled or no active pals
+// exist so ROUTER.md stays churn-free and zero bytes are injected when unused.
+func (sp *Super) activePalsStartContext() string {
+	if sp == nil || sp.peers == nil {
+		return ""
+	}
+	_, _, enabled := sp.peers.Identity()
+	if !enabled {
+		return ""
+	}
+	list, err := sp.peers.ListPeers()
+	if err != nil || len(list) == 0 {
+		return ""
+	}
+	var active []*Peer
+	for _, p := range list {
+		if p != nil && p.Status == "active" {
+			active = append(active, p)
+		}
+	}
+	if len(active) == 0 {
+		return ""
+	}
+	sort.Slice(active, func(i, j int) bool { return active[i].ID < active[j].ID })
+	var b strings.Builder
+	b.WriteString("Active pals (id | name | note):\n")
+	shown := len(active)
+	if shown > sessionStartMaxPals {
+		shown = sessionStartMaxPals
+	}
+	for i := 0; i < shown; i++ {
+		p := active[i]
+		name := collapseAndClipRunes(p.Name, sessionStartPalNameRunes)
+		if name == "" {
+			name = p.ID
+		}
+		note := collapseAndClipRunes(p.Note, sessionStartPalNoteRunes)
+		if note != "" {
+			fmt.Fprintf(&b, "- %s | %s | %s\n", p.ID, name, note)
+		} else {
+			fmt.Fprintf(&b, "- %s | %s\n", p.ID, name)
+		}
+	}
+	if extra := len(active) - shown; extra > 0 {
+		fmt.Fprintf(&b, "- ... (+%d more; run `%s peer ls`)\n", extra, sp.cliBin())
 	}
 	return b.String()
 }

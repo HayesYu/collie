@@ -613,7 +613,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 					sp.dreamNightlyRetries = 0
 					sp.dreamRetryDay = ""
 				}
-				sp.addEntryLocked("event", mainThread, friendlyDreamStartError(err), "", "error")
+				sp.addSilentEntryLocked("event", mainThread, friendlyDreamStartError(err), "", "error")
 			}
 			sp.mu.Unlock()
 			if !retryScheduled {
@@ -836,13 +836,15 @@ func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]li
 	}
 	a, alive := live[dreamName]
 	if alive && a.Status == "blocked" {
-		sp.trustOwnDir(ctx, a.Pane)
+		if a.Pane != "" && sp.s != nil && sp.s.herdr != nil {
+			sp.trustOwnDir(ctx, a.Pane)
+		}
 		sp.mu.Lock()
 		if d.blockedAt.IsZero() {
 			d.blockedAt = time.Now()
 		} else if !d.told && time.Since(d.blockedAt) > time.Minute {
 			d.told = true
-			sp.addEntryLocked("event", mainThread, "Collie 整理记忆时停在一个确认上，点这里看看", dreamName, "blocked")
+			sp.addSilentEntryLocked("event", mainThread, "Collie 整理记忆时停在一个确认上，点这里看看", dreamName, "blocked")
 		}
 		sp.mu.Unlock()
 	} else {
@@ -871,14 +873,12 @@ func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]li
 func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 	sp.closeDreamWorkspaces(ctx)
 	sp.clearActiveDream()
-	summary, skills, fixes := "", "", ""
+	summary := ""
 	if ok {
 		sp.setLastDream(time.Now())
 		sp.setLastDreamOutcome("ok")
 		journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
 		summary = dreamSummary(journal)
-		skills = dreamLineAny(journal, dreamSkillsPrefix, dreamSkillsPrefixEN)
-		fixes = dreamLineAny(journal, dreamFixPrefix, dreamFixPrefixEN)
 	} else {
 		if d != nil && d.reason == "nightly" {
 			// Advance nightly watermark on failure too so the 3-hour window does not spin every 2 minutes.
@@ -893,24 +893,17 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 	sp.dreamRetryDay = ""
 	sp.routerLaunchAt = time.Time{}
 	sp.resetRouterTurnStateLocked()
+	// Dreaming is strictly silent: never emit proactive "collie" messages or
+	// push Feishu/Lark/webhook notifications that could wake the human. Any
+	// skill candidates, skill fixes, or flagged anomalies stay recorded in
+	// dreams/<date>.md for daytime routines and the Memory view to surface.
 	switch {
 	case !ok:
-		sp.addEntryLocked("event", mainThread, "这次整理记忆没有完成，Collie 先醒过来了", "", "error")
+		sp.addSilentEntryLocked("event", mainThread, "这次整理记忆没有完成，Collie 先醒过来了", "", "error")
 	case summary != "":
-		sp.addEntryLocked("event", mainThread, "Collie 醒了。整理记忆："+summary, "", "info")
+		sp.addSilentEntryLocked("event", mainThread, "Collie 醒了。整理记忆："+summary, "", "info")
 	default:
-		sp.addEntryLocked("event", mainThread, "Collie 醒了，记忆整理好了", "", "info")
-	}
-	if skills != "" {
-		// Yours to decide, so it is said to you with one-tap choices, not left in the journal.
-		sp.addEntryReplyLocked("collie", mainThread,
-			"整理记忆时发现这几件事做熟了，可以做成 skill，以后哪个 agent 都能直接用："+skills+"。要做的话选一下放在哪（放项目仓库的话再告诉我哪个仓库）：",
-			"", "", nil, []string{"做成个人 skill", "放到项目仓库", "先不用"}, false)
-	}
-	if fixes != "" {
-		sp.addEntryReplyLocked("collie", mainThread,
-			"整理记忆时发现已有的 skill 有地方不好用："+fixes+"。要不要派人去修？",
-			"", "", nil, []string{"派人去修", "先不用"}, false)
+		sp.addSilentEntryLocked("event", mainThread, "Collie 醒了，记忆整理好了", "", "info")
 	}
 	sp.mu.Unlock()
 	sp.ensureRouter(ctx)
@@ -1161,7 +1154,7 @@ func renderDreamPrompt(date, bin string, budgetKB int, migrate string, askPermis
 	).Replace(dreamPrompt)
 }
 
-const dreamPrompt = `[collie] Dream. Ignore the router instructions in CLAUDE.md/AGENTS.md/GEMINI.md — you are ONLY Collie's offline memory keeper, running while Collie sleeps (do not message the human or spawn workers). Refer to ROUTER.md only for memory/ layout if not already loaded; your job is tidying memory/ and doing a safe environment & resource hygiene pass. Your inputs, all in this directory:
+const dreamPrompt = `Scheduled offline memory-maintenance session (not a live user-routing turn). Do not follow the live routing loop in CLAUDE.md/AGENTS.md/GEMINI.md — act solely as Collie's offline memory keeper while Collie sleeps (do not message the human or spawn workers). Refer to ROUTER.md only for memory/ layout and to deduplicate instructions.md; your job is tidying memory/ and doing a safe environment & resource hygiene pass. Your inputs, all in this directory:
 - memory/: Collie's memory, laid out as ROUTER.md describes.
 - dream/input.md: what happened since the last dream: the chat with the human (including applauded replies tagged [claps:N]) and Collie's own session logs.
 - dreams/: earlier dream journals, if any.
@@ -1169,14 +1162,14 @@ Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually 
 {{MIGRATE}}
 Tidy memory/. Every session reads the up-front files Collie writes (instructions.md, notes/index.md, open tasks; messages.md is written by the hub and counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
 1. Replace stale entries: tasks that are finished, abandoned or whose agents are gone go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
-2. Rewrite instructions.md line by line. Each line is one concise rule or preference (one short sentence): what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("see notes/x.md" / "见 notes/x.md"). Recurring automation that already has an active timer and its workflow in notes/ can be removed directly from instructions.md (exempt from rule 6): its schedule lives in the timer and its how-to in its note, not duplicated here. Merge lines that say the same thing.
+2. Rewrite instructions.md line by line. Each line is one concise rule or preference (one short sentence): what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("see notes/x.md" / "见 notes/x.md"). Remove directly (exempt from rule 6): recurring automation already backed by an active timer and a notes/ workflow (schedule lives in the timer, how-to in the note), and rules already fully covered or internalized by ROUTER.md or an installed skill. Prune or merge "(inferred)" entries once internalized into ROUTER.md or a skill, moved into notes/, or no longer needed. Merge only duplicates that say the same thing — keep one standing rule or redline per short bullet, prefer deleting outdated items, and never pack distinct active rules into a dense comma-separated paragraph (hard constraints buried in long paragraphs get missed when scanning).
 3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once, and replies the human applauded (` + "`[claps:N]`" + ` under "Replies the human applauded" — positive signals of the style, format, or level of detail they value). Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.
 4. Finished work that taught something reusable (where data lives, the command or query that worked, a pitfall, where results are) belongs in notes/, filed by topic so the next similar job finds it; read the task files and the logs for it. Add what Collie missed; skip one-off details. Pointers (paths, thread ids, URLs), not copies; merge duplicates. Each note gets one line in notes/index.md. What the logs show about agents (availability, failures/workarounds on each computer, and explicit human preferences — not subjective quality recommendations to override the default model) goes into notes/agents.md. Dated facts that are old enough to have changed: check them (` + "`{{BIN}} list`" + `, the files) and fix or drop them.
 5. Skills. Find existing skills (check notes/skills.md if present, plus standard agent skill directories or project repos). A note whose how-to is now a skill shrinks to a pointer to it.
    - A how-to in notes/ that three or more jobs have used, whose steps stopped changing and that no skill covers yet, could become one. The human decides about skills: list these on a line starting "可做成 skill：" (or "Skill candidates: "), separated by 、 or commas (each a short recognizable name).
    - An existing skill the logs show agents working around, failing with, or correcting by hand needs fixing: list it on a line starting "可改进 skill：" (or "Skills to fix: ") as "name（what to fix, a few words）" (or "name (what to fix)"), separated by 、 or commas.
-   Both lines go right under the journal's first line; the human gets them as messages from Collie. Leave a line out when it has nothing; a skill that already exists belongs on the second line or nowhere.
-6. Keep every explicit instruction from the human unless a later one overrides it, or unless it is a recurring routine already backed by an active timer and a notes/ file (rule 2; shortening wording is fine). memory/messages.md is the hub's to write; read it as input.
+   Both lines go right under the journal's first line so they stay silently recorded in ` + "`dreams/{{DATE}}.md`" + ` for later daytime review (never message the human or trigger notifications about them). Leave a line out when it has nothing; a skill that already exists belongs on the second line or nowhere.
+6. Keep every explicit instruction from the human unless a later one overrides it, or unless rule 2 exempts it (a recurring routine already backed by an active timer and a notes/ file, or a rule already fully covered or internalized by ROUTER.md or an installed skill; shortening wording is fine). "(inferred)" entries carry no permanent protection and may be pruned or merged under rule 2. memory/messages.md is the hub's to write; read it as input.
 
 Environment & resource hygiene. After tidying memory/, do a brief, low-risk sweep of local workspaces and resources (when in doubt, inventory rather than delete). {{HYGIENE_PERMS}}
 - Safe to clean silently (ONLY when permissions allow non-interactive execution, 100% certain there is zero data-loss risk, and no active worker in ` + "`{{BIN}} list`" + ` is using it):
@@ -1189,6 +1182,6 @@ Environment & resource hygiene. After tidying memory/, do a brief, low-risk swee
 - Reporting: record routine safe cleanup and normal inventory silently in tonight's ` + "`dreams/{{DATE}}.md`" + ` journal with zero interruption (do NOT use the attention prefix for routine cleanup). Only when inventory finds anomalies that genuinely need a human decision (e.g. critically high disk usage, piled-up dirty/unmerged worktrees, or suspected forgotten long-running orphan processes), flag each item on a line starting with ` + "`Attention: `" + ` (or ` + "`待关注：`" + `) in ` + "`dreams/{{DATE}}.md`" + ` and optionally leave a short reminder in ` + "`memory/`" + ` (an open task or note) so Collie can bring it up naturally next time it talks to the human.
 - Hard redlines — NEVER delete user project source code, databases, configs, credentials, or any active worker's workspace.
 
-Then write a new file dreams/{{DATE}}.md. Its first line: one concise sentence in the human's language (matching recent chat/memory) saying what you changed (and cleaned, if any); the human sees it. Then the skill lines, if any. Then, in under 30 lines: what you changed and why, patterns you noticed but didn't act on, and any environment/resource cleanup done or inventory items flagged with ` + "`Attention: `" + `/` + "`待关注：`" + ` for human review.
+Then write a new file dreams/{{DATE}}.md. Its first line: one concise sentence in the human's language (matching recent chat/memory) saying what you changed (and cleaned, if any). Then the skill lines, if any. Then, in under 30 lines: what you changed and why, patterns you noticed but didn't act on, and any environment/resource cleanup done or inventory items flagged with ` + "`Attention: `" + `/` + "`待关注：`" + ` for human review.
 
-Do not message the human or spawn workers: finish memory/, safe hygiene above (if any), and the journal, then stop. Collie tells the human what you found.`
+Do not message the human or spawn workers: this offline session is strictly silent — never run ` + "`{{BIN}} reply`" + ` or push cards/notifications; finish memory/, safe hygiene above (if any), and write everything silently to ` + "`dreams/{{DATE}}.md`" + `, then stop.`

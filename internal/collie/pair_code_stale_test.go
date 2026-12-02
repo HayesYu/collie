@@ -73,7 +73,8 @@ func TestPairCodeStatusLifecycle(t *testing.T) {
 func TestPairStatusEndpoint(t *testing.T) {
 	t.Parallel()
 	const master = "master-secret-token"
-	_, _, h := newTestAuthServer(t, master)
+	srv, _, h := newTestAuthServer(t, master)
+	wantCookie := srv.cookieName()
 
 	mint := func(t *testing.T, kind, auth string) string {
 		t.Helper()
@@ -156,9 +157,9 @@ func TestPairStatusEndpoint(t *testing.T) {
 	pairRec := doJSONReq(t, h, http.MethodPost, "/api/pair", map[string]any{
 		"code": freshBrowser, "kind": "browser", "name": "Safari",
 	}, "")
-	cookie := findCookie(pairRec, cookieName)
+	cookie := findCookie(pairRec, wantCookie)
 	if cookie == nil {
-		t.Fatalf("browser pair did not set %s cookie: %s", cookieName, pairRec.Body.String())
+		t.Fatalf("browser pair did not set %s cookie: %s", wantCookie, pairRec.Body.String())
 	}
 	if code, st, _ := status(t, freshBrowser, "", cookie); code != 200 || st.State != "used" {
 		t.Fatalf("cookie-authed status = %d %+v", code, st)
@@ -296,7 +297,8 @@ func TestLocalUIProxyBootstrap(t *testing.T) {
 	t.Setenv("COLLIE_HOME", t.TempDir())
 
 	const master = "master-secret-token"
-	_, _, h := newTestAuthServer(t, master)
+	srv, _, h := newTestAuthServer(t, master)
+	wantCookie := srv.cookieName()
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 	hubURL := ts.URL
@@ -347,12 +349,12 @@ func TestLocalUIProxyBootstrap(t *testing.T) {
 	}
 	var uiCookie *http.Cookie
 	for _, c := range navRec.Result().Cookies() {
-		if c.Name == cookieName {
+		if c.Name == wantCookie {
 			uiCookie = c
 		}
 	}
 	if uiCookie == nil || uiCookie.Value == "" || !uiCookie.HttpOnly {
-		t.Fatalf("bootstrap response missing HttpOnly %s cookie: %+v", cookieName, navRec.Result().Cookies())
+		t.Fatalf("bootstrap response missing HttpOnly %s cookie: %+v", wantCookie, navRec.Result().Cookies())
 	}
 	if !strings.Contains(strings.ToLower(navRec.Body.String()), "<!doctype html") {
 		t.Fatalf("bootstrap GET / did not proxy the SPA index (body head: %.120s)", navRec.Body.String())
@@ -393,8 +395,8 @@ func TestLocalUIProxyBootstrap(t *testing.T) {
 	evilRec := httptest.NewRecorder()
 	p.ServeHTTP(evilRec, evil)
 	for _, c := range evilRec.Result().Cookies() {
-		if c.Name == cookieName {
-			t.Fatalf("foreign-Host navigation unexpectedly set %s cookie", cookieName)
+		if c.Name == wantCookie || c.Name == cookieName {
+			t.Fatalf("foreign-Host navigation unexpectedly set %s cookie", c.Name)
 		}
 	}
 

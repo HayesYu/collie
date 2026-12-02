@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net"
@@ -224,6 +225,7 @@ var nameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", s.static())
+	mux.HandleFunc("GET /custom.css", s.customCSS)
 	for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 		mux.Handle(m+" /api/", s.auth(http.NotFoundHandler()))
 	}
@@ -232,8 +234,8 @@ func (s *Server) Routes() http.Handler {
 
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
 	api("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie(cookieName); err == nil && c.Value != "" {
-			setTokenCookie(w, r, c.Value)
+		if _, _, tok, fromCookie := s.identityWithToken(r); fromCookie && tok != "" {
+			s.setTokenCookie(w, r, tok)
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
@@ -292,12 +294,36 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux.HandleFunc("POST /api/update/relay", s.relayUpdate)
 	mux.HandleFunc("GET /api/update/fetch", s.serveRelayAsset)
 	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)
+	mux.HandleFunc("POST /api/node/ensure-dir", s.handleNodeEnsureDir)
 	return mux
 }
 
 // ---------------------------------------------------------------- auth
 
 const cookieName = "collie_token"
+
+// cookieNameForToken derives a hub-instance-scoped cookie name so multiple
+// Collie hubs on different ports of the same host never overwrite each other's
+// RFC 6265 host-scoped cookie.
+func cookieNameForToken(master string) string {
+	master = strings.TrimSpace(master)
+	if master == "" {
+		return cookieName
+	}
+	sum := sha256.Sum256([]byte("collie-cookie:" + master))
+	return cookieName + "_" + hex.EncodeToString(sum[:4])
+}
+
+func (s *Server) cookieName() string {
+	if s == nil {
+		return cookieName
+	}
+	master := s.token
+	if master == "" && s.auths != nil {
+		master = s.auths.master
+	}
+	return cookieNameForToken(master)
+}
 
 // authed lets in the master token and paired phones/browsers everywhere, and
 // paired computers (their node and the CLI their agents run) only where the
@@ -320,6 +346,7 @@ func (s *Server) authed(r *http.Request) bool {
 func (s *Server) auth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authed(r) {
+			w.Header().Set("X-Collie-Auth", "required")
 			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -381,15 +408,31 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]any{"error": "invalid token"})
 		return
 	}
-	setTokenCookie(w, r, tok)
+	s.setTokenCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: "", Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(0, 0), Secure: r.TLS != nil,
-	})
+	cn := s.cookieName()
+	clearCookie := func(name string) {
+		http.SetCookie(w, &http.Cookie{
+			Name: name, Value: "", Path: "/", HttpOnly: true,
+			SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(0, 0), Secure: r.TLS != nil,
+		})
+	}
+	clearCookie(cn)
+	// Clear the legacy unscoped cookie only when it belongs to this hub, so
+	// signing out never disturbs an older hub running on another port.
+	if cn != cookieName {
+		for _, c := range r.Cookies() {
+			if c.Name == cookieName && c.Value != "" {
+				if m, d := s.whoToken(c.Value); m || d != nil {
+					clearCookie(cookieName)
+					break
+				}
+			}
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -409,6 +452,7 @@ type AgentView struct {
 	Topic          string     `json:"topic,omitempty"`   // the session's own title
 	Session        string     `json:"session,omitempty"` // id to resume it by
 	IsAgent        bool       `json:"is_agent"`
+	AskSilenced    bool       `json:"ask_silenced,omitempty"`
 	Machine        string     `json:"machine"`
 	CreatedAt      *time.Time `json:"created_at,omitempty"`
 	Run            *[2]string `json:"run,omitempty"` // model, effort Collie started it with
@@ -463,12 +507,14 @@ func (s *Server) state(ctx context.Context) PaneState {
 	var workerLabelByPane, workerLabelByName map[string]string
 	var workerCreatedByPane, workerCreatedByName map[string]time.Time
 	var workerErrByPane, workerErrByName map[string]workerStatusOverlay
+	var silencedByPane, silencedByName map[string]bool
+	pollNow := time.Now()
 	if s.sup != nil {
 		workerLabelByPane, workerLabelByName = s.sup.workerLabels()
 		workerCreatedByPane, workerCreatedByName = s.sup.workerCreatedAt()
 		workerErrByPane, workerErrByName = s.sup.workerStatusOverrides()
+		silencedByPane, silencedByName = s.sup.workerBlockedSilencedSet(pollNow)
 	}
-	pollNow := time.Now()
 	topics := map[string]map[string]paneSession{"": s.titlesFor("", ctx)}
 	for _, m := range machines {
 		if !m.Local && m.Online {
@@ -529,6 +575,11 @@ func (s *Server) state(ctx context.Context) PaneState {
 				v.Status, v.LastError = ov.Status, ov.LastError
 			} else if ov, ok := workerErrByName[v.Name]; ok {
 				v.Status, v.LastError = ov.Status, ov.LastError
+			}
+		}
+		if v.IsAgent && v.Name != routerName && v.Status == "blocked" {
+			if silencedByPane[p.ID] || silencedByName[v.Name] {
+				v.AskSilenced = true
 			}
 		}
 		if v.IsAgent {
@@ -1168,15 +1219,26 @@ func (s *Server) startCustomCommandAgentWithPrompt(ctx context.Context, machine,
 	for poll := 0; ; poll++ {
 		var info struct {
 			Agent struct {
-				Agent  *string `json:"agent"`
-				Status string  `json:"agent_status"`
+				Agent         *string `json:"agent"`
+				Status        string  `json:"agent_status"`
+				Ready         bool    `json:"interactive_ready"`
+				LaunchPending bool    `json:"launch_pending"`
 			} `json:"agent"`
 		}
 		if callErr := s.herdr.Call(ctx, "agent.get", map[string]any{"target": paneID}, &info); callErr == nil &&
 			info.Agent.Agent != nil && *info.Agent.Agent != "" {
 			got := *info.Agent.Agent
 			if !expectDetect || got == detectKind || got == herdrKind {
-				return finish(info.Agent.Status == "blocked")
+				if info.Agent.Status == "blocked" {
+					return finish(true)
+				}
+				if got == "codex" || detectKind == "codex" {
+					if info.Agent.Ready || (info.Agent.Status == "idle" && !info.Agent.LaunchPending) {
+						return finish(false)
+					}
+				} else {
+					return finish(false)
+				}
 			}
 		}
 		if poll > 0 && poll%6 == 0 {
@@ -1331,6 +1393,110 @@ func (s *Server) tilde(p string) string {
 }
 
 func isDir(p string) bool { fi, err := os.Stat(p); return err == nil && fi.IsDir() }
+
+// ensureWorkerDirLocal guarantees that a worker's target cwd exists locally by
+// running mkdir -p when missing. If creation fails (e.g. permission denied,
+// read-only root, or an existing regular file at that path), it falls back to
+// home (~) with a clear explanation instead of failing the spawn.
+func ensureWorkerDirLocal(dir, home string) (resolved string, created bool, fallbackNote string, err error) {
+	dir = strings.TrimSpace(dir)
+	home = strings.TrimSpace(home)
+	if strings.ContainsRune(dir, 0) {
+		return "", false, "", fmt.Errorf("invalid directory path")
+	}
+	if dir == "" {
+		dir = home
+	}
+	if dir == "" {
+		return "", false, "", errors.New("directory path is empty")
+	}
+	if isDir(dir) {
+		return dir, false, "", nil
+	}
+	mkErr := os.MkdirAll(dir, 0o755)
+	if mkErr == nil && isDir(dir) {
+		return dir, true, "", nil
+	}
+	if mkErr == nil {
+		mkErr = errors.New("path is not a directory")
+	}
+	if home != "" && dir != home && isDir(home) {
+		note := fmt.Sprintf("目录 %s 不存在且无法自动创建（%v），已回退到家目录 %s", dir, mkErr, home)
+		return home, false, note, nil
+	}
+	return "", false, "", fmt.Errorf("directory %s does not exist and could not be created: %w", dir, mkErr)
+}
+
+func isMissingDirErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "directory not found") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "no such file or directory") ||
+		strings.Contains(low, "not a directory") ||
+		strings.Contains(low, "invalid cwd") ||
+		strings.Contains(low, "enoent")
+}
+
+func (s *Server) handleNodeEnsureDir(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	dir := s.expand(body.Path)
+	resolved, created, fallbackNote, err := ensureWorkerDirLocal(dir, s.home)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"cwd":           resolved,
+		"created":       created,
+		"fallback":      fallbackNote != "",
+		"fallback_note": fallbackNote,
+	})
+}
+
+func (s *Server) ensureRemoteDir(ctx context.Context, machine, dir string) (resolved string, created bool, fallbackNote string, handled bool) {
+	if s == nil || s.herdr == nil || machine == "" {
+		return dir, false, "", false
+	}
+	client, err := s.herdr.Client(machine)
+	if err != nil || client == nil {
+		return dir, false, "", false
+	}
+	payload, err := json.Marshal(map[string]string{"path": dir})
+	if err != nil {
+		return dir, false, "", false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://node/api/node/ensure-dir", bytes.NewReader(payload))
+	if err != nil {
+		return dir, false, "", false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return dir, false, "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return dir, false, "", false
+	}
+	var out struct {
+		Cwd          string `json:"cwd"`
+		Created      bool   `json:"created"`
+		Fallback     bool   `json:"fallback"`
+		FallbackNote string `json:"fallback_note"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil || strings.TrimSpace(out.Cwd) == "" {
+		return dir, false, "", false
+	}
+	return out.Cwd, out.Created, out.FallbackNote, true
+}
 
 func init() {
 	_ = mime.AddExtensionType(".woff2", "font/woff2")
@@ -1567,4 +1733,4 @@ func (s *sseWriter) send(event string, data []byte) error {
 	return nil
 }
 
-func (s *sseWriter) comment() { fmt.Fprint(s.w, ": ping\n\n"); s.f.Flush() }
+func (s *sseWriter) comment() { fmt.Fprint(s.w, "event: ping\ndata: {}\n\n"); s.f.Flush() }

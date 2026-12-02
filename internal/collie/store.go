@@ -24,6 +24,7 @@ type Trigger struct {
 	From          string    `json:"from,omitempty"`
 	SourceLabel   string    `json:"source_label,omitempty"`   // optional external origin label (e.g. "Bridge · #ops")
 	SourceContext string    `json:"source_context,omitempty"` // optional hidden external context delivered to Router before the message
+	Topic         string    `json:"topic,omitempty"`          // optional topic title (e.g. propagated from worker on worker events)
 	Text          string    `json:"text"`
 	At            time.Time `json:"at"`
 	Action        string    `json:"action"` // respond | candidate | ignore (fast-path decision)
@@ -90,6 +91,9 @@ type Worker struct {
 	// Session is its agent's conversation id, kept after it stops so a later
 	// `spawn --resume` can carry on where it left off.
 	Session string `json:"session,omitempty"`
+	// cwdFallbackNote holds an in-memory notice when spawn fell back to home (~)
+	// because the requested cwd did not exist and could not be created.
+	cwdFallbackNote string
 }
 
 const (
@@ -434,6 +438,7 @@ type SearchHit struct {
 	Role          string    `json:"role"`
 	At            time.Time `json:"at"`
 	Snippet       string    `json:"snippet"`
+	Topic         string    `json:"topic,omitempty"`
 	InPlace       bool      `json:"in_place,omitempty"`
 	TargetID      string    `json:"target_id,omitempty"`
 	SourceLabel   string    `json:"source_label,omitempty"`

@@ -359,11 +359,28 @@ check_herdr() {
   # Collie talks to herdr (the CLI at herdr.dev/install.sh), not to the Herdr
   # app or herdr-core that releases.herdr.dev/app/install.sh puts in.
   if [ -z "${hb}" ]; then
-    step "安装 herdr（Collie 通过它看到和管理 agent；不想装就设 COLLIE_NO_HERDR=1）"
+    step "安装 herdr（Collie 需要 herdr 0.9+ 来看到和管理 agent；不想装就设 COLLIE_NO_HERDR=1）"
     if curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR="${HOME}/.local/bin" sh >/dev/null; then
       hb="${HOME}/.local/bin/herdr"
     else
       warn "herdr 没装上，可以稍后自己装：curl -fsSL https://herdr.dev/install.sh | sh"
+    fi
+  else
+    hv=$("$hb" --version 2>/dev/null | head -n 1 | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+    if [ -n "${hv}" ]; then
+      hmaj=${hv%%.*}
+      hrest=${hv#*.}
+      hmin=${hrest%%.*}
+      if [ "${hmaj}" -eq 0 ] 2>/dev/null && [ "${hmin}" -lt 9 ] 2>/dev/null; then
+        warn "检测到旧版 herdr ${hv}（Collie 需要 herdr 0.9+，旧版可能导致 Codex 启动丢指令），正在升级 herdr..."
+        if curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR="${HOME}/.local/bin" sh >/dev/null; then
+          [ -x "${HOME}/.local/bin/herdr" ] && hb="${HOME}/.local/bin/herdr"
+          hv_new=$("$hb" --version 2>/dev/null | head -n 1 | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+          step "herdr 已升级到 ${hv_new:-最新版}；若旧版 herdr server 仍在运行，可按需重启（herdr server restart）"
+        else
+          warn "herdr 自动升级失败，请手动升级到 0.9+：curl -fsSL https://herdr.dev/install.sh | sh"
+        fi
+      fi
     fi
   fi
   if [ -z "${hb}" ]; then

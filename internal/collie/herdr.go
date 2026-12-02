@@ -218,6 +218,112 @@ func clearHerdrBootWait(socket string) bool {
 	return false
 }
 
+const minHerdrVersion = "0.9.0"
+
+var (
+	herdrVerCacheMu sync.Mutex
+	herdrVerCache   = map[string]struct {
+		ver string
+		at  time.Time
+	}{}
+	probeHerdrVersionFn = probeHerdrVersionExec
+)
+
+// parseHerdrVersion extracts a normalized major.minor.patch string from output
+// like "herdr 0.9.5" or "0.9.5-beta". Returns "" if no semver prefix is found.
+func parseHerdrVersion(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	for _, tok := range strings.Fields(s) {
+		t := strings.TrimPrefix(strings.TrimPrefix(tok, "v"), "V")
+		if cut := strings.IndexAny(t, "-+"); cut >= 0 {
+			t = t[:cut]
+		}
+		parts := strings.Split(t, ".")
+		if len(parts) < 2 || len(parts) > 3 {
+			continue
+		}
+		ok := true
+		for _, p := range parts {
+			if p == "" {
+				ok = false
+				break
+			}
+			for i := 0; i < len(p); i++ {
+				if p[i] < '0' || p[i] > '9' {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok {
+			if len(parts) == 2 {
+				return parts[0] + "." + parts[1] + ".0"
+			}
+			return t
+		}
+	}
+	return ""
+}
+
+// herdrVersionOutdated reports whether ver is a known herdr version strictly
+// older than minHerdrVersion (0.9.0). Empty/unparseable versions return false.
+func herdrVersionOutdated(ver string) bool {
+	got := parseHerdrVersion(ver)
+	min := parseHerdrVersion(minHerdrVersion)
+	if got == "" || min == "" {
+		return false
+	}
+	gp := strings.Split(got, ".")
+	mp := strings.Split(min, ".")
+	for i := 0; i < 3; i++ {
+		gv, _ := strconv.Atoi(gp[i])
+		mv, _ := strconv.Atoi(mp[i])
+		if gv != mv {
+			return gv < mv
+		}
+	}
+	return false
+}
+
+func probeHerdrVersionExec(home string) string {
+	bin := findBin("herdr", home)
+	if bin == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	if err != nil {
+		return ""
+	}
+	return parseHerdrVersion(string(out))
+}
+
+func localHerdrVersion(home string) string {
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	now := time.Now()
+	herdrVerCacheMu.Lock()
+	if c, ok := herdrVerCache[home]; ok && now.Sub(c.at) < 60*time.Second {
+		herdrVerCacheMu.Unlock()
+		return c.ver
+	}
+	herdrVerCacheMu.Unlock()
+
+	ver := probeHerdrVersionFn(home)
+	herdrVerCacheMu.Lock()
+	herdrVerCache[home] = struct {
+		ver string
+		at  time.Time
+	}{ver: ver, at: now}
+	herdrVerCacheMu.Unlock()
+	return ver
+}
+
 // startHerdrServer runs `herdr server` detached, at most once in herdrStartCooldown seconds.
 func startHerdrServer() bool {
 	now := time.Now().Unix()

@@ -697,11 +697,11 @@ assert.equal(getEl("#open-notes-btn").tabIndex, 0);
   assert.equal(keyCalls().length, 1, "second click within 3s sends ctrl+c on active pane");
   assert.ok(keyCalls()[0].url.includes("/api/panes/p-w2/keys") && keyCalls()[0].body.includes('"ctrl+c"'));
 
-  // 2m) Tablet HTML drawer coordinate stability (#t13467):
+  // 2m) Desktop/Tablet HTML drawer coordinate stability (#t13467, #t20918):
   //     - Separate composerMetrics (no scrollbar gutter) vs threadMetrics (with gutter) eliminates 4-6px composer end-jump
-  //     - Wide tablet (>=1181px, e.g. iPad Pro 11" 1194x834) applies frame-0 has-drawer-col-cap for 0px overlap & 0px end-jump
-  //     - Tablet overlay (<=1180px, e.g. 820x1180 / 1024x768 / 1180x820) leaves zero inline width/transform on main chat & drawer
-  //     - Rotating across 1180px while open finishes glide and clears inline drawer width & chat transforms
+  //     - Tight wide desktop (>=1281px fine pointer, e.g. 1300x834) applies frame-0 has-drawer-col-cap for 0px overlap & 0px end-jump
+  //     - iPad / narrow overlay (<=1280px, e.g. 1194x834 / 1180x820 / 820x1180) leaves zero inline width/transform on main chat & drawer
+  //     - Resizing across 1280px while open finishes glide and clears inline drawer width & chat transforms
   T.setView("collie");
   const compClosed = T.composerMetrics(895, 780);
   const compOpen = T.composerMetrics(455, 780);
@@ -710,20 +710,20 @@ assert.equal(getEl("#open-notes-btn").tabIndex, 0);
   assert.equal(compOpen.effCompW, 431);
   assert.equal(compOpen.padLeft, 12);
 
-  // iPad Pro 11" landscape (1194x834, 299px sidebar, 440px HTML drawer -> 455px main)
-  ctx.innerWidth = 1194;
+  // Tight fine-pointer desktop (1300x834, 300px sidebar, 442px HTML drawer -> 558px main)
+  ctx.innerWidth = 1300;
   ctx.innerHeight = 834;
-  getEl(".side").offsetWidth = 299;
+  getEl(".side").offsetWidth = 300;
   const colEl = getEl("#v-collie");
   const thEl = getEl("#super-thread");
   const compEl = getEl("#super-composer");
-  thEl.parentElement.offsetWidth = 895;
-  thEl.parentElement.clientWidth = 875;
+  thEl.parentElement.offsetWidth = 1000;
+  thEl.parentElement.clientWidth = 980;
   T.showFilePane();
-  assert.equal(getEl("#app").classList.contains("is-drawer-opening"), true, "wide tablet >=1181px starts staged glide");
-  assert.equal(colEl.classList.contains("has-drawer-col-cap"), true, "tight wide tablet caps column width on frame 0 so content never slides under incoming HTML drawer");
-  assert.equal(colEl.style.getPropertyValue("--drawer-col-cap"), "395px");
-  assert.equal(colEl.style.getPropertyValue("--drawer-comp-w"), "431px");
+  assert.equal(getEl("#app").classList.contains("is-drawer-opening"), true, "wide desktop >=1281px starts staged glide");
+  assert.equal(colEl.classList.contains("has-drawer-col-cap"), true, "tight wide desktop caps column width on frame 0 so content never slides under incoming HTML drawer");
+  assert.equal(colEl.style.getPropertyValue("--drawer-col-cap"), "498px");
+  assert.equal(colEl.style.getPropertyValue("--drawer-comp-w"), "534px");
   assert.notEqual(thEl.style.transform, compEl.style.transform, "thread (guttered) and composer (gutter-free) must apply distinct exact translate3d offsets");
   stepRaf(16);
   stepRaf(260);
@@ -731,25 +731,25 @@ assert.equal(getEl("#open-notes-btn").tabIndex, 0);
   assert.equal(thEl.style.transform, "", "frame N clears thread inline transform");
   assert.equal(compEl.style.transform, "", "frame N clears composer inline transform");
 
-  // Rotate while open from 1194x834 -> 820x1180 (crosses 1180px into tablet overlay)
-  ctx.innerWidth = 820;
-  ctx.innerHeight = 1180;
-  getEl(".side").offsetWidth = 268;
+  // Resize while open from 1300x834 -> 1194x834 (crosses 1280px into iPad/tablet overlay)
+  ctx.innerWidth = 1194;
+  ctx.innerHeight = 834;
+  getEl(".side").offsetWidth = 299;
   ctx.dispatchEvent({ type: "resize" });
-  assert.equal(getEl("#file-view").style.width, "", "rotating across 1180px clears desktop inline width on #file-view");
+  assert.equal(getEl("#file-view").style.width, "", "resizing across 1280px clears desktop inline width on #file-view");
   assert.equal(thEl.style.transform, "");
   assert.equal(compEl.style.transform, "");
   T.closeFilePane({ immediate: true });
 
-  // Open HTML drawer directly on tablet overlay (1180x820): zero inline transforms, zero inline width, zero desktop glide
-  ctx.innerWidth = 1180;
-  ctx.innerHeight = 820;
-  getEl(".side").offsetWidth = 297;
+  // Open HTML drawer directly on iPad 11" landscape (1194x834): zero inline transforms, zero inline width, zero desktop glide
+  ctx.innerWidth = 1194;
+  ctx.innerHeight = 834;
+  getEl(".side").offsetWidth = 299;
   T.showFilePane();
   assert.equal(getEl("#app").classList.contains("has-file"), true);
-  assert.equal(getEl("#app").classList.contains("is-drawer-opening"), false, "tablet <=1180px must stay pure overlay without desktop glide");
+  assert.equal(getEl("#app").classList.contains("is-drawer-opening"), false, "iPad 1194x834 must stay pure overlay without desktop glide");
   assert.equal(colEl.classList.contains("has-drawer-col-cap"), false);
-  assert.equal(getEl("#file-view").style.width, "", "tablet <=1180px must not stamp desktop width onto #file-view");
+  assert.equal(getEl("#file-view").style.width, "", "iPad 1194x834 must not stamp desktop width onto #file-view");
   assert.equal(thEl.style.transform, "");
   assert.equal(compEl.style.transform, "");
   T.closeFilePane({ immediate: true });
@@ -779,13 +779,15 @@ assert.equal(getEl("#open-notes-btn").tabIndex, 0);
     entries: [],
   });
 
-  // Case 1: Watching live worker -> agent finishes via state update -> clears #wd-live & cache, hides #wd-gone, auto-closes drawer, shows toast
+  // Case 1: Watching live worker -> working keeps #wd-live hidden (zero double chin, live tail routes to #wd-peek-note) while blocked approval mounts #wd-live; ending clears #wd-live & cache, hides #wd-gone, auto-closes drawer, shows toast
   clearToasts();
   T.openWorkerDrawer({ worker: "fix-alpha", immediate: true });
   T.drawWdLive({ status: "working", tail: "running tests...", meta: "2s" });
-  assert.equal(getEl("#wd-live").hidden, false, "live worker shows #wd-live spinner while active");
-  assert.equal(T.wdLiveCache.has("p-w1"), true, "wdLiveCache caches active spinner while live");
+  assert.equal(getEl("#wd-live").hidden, true, "working worker keeps #wd-live hidden (zero double chin)");
+  assert.equal(T.wdLiveCache.has("p-w1"), true, "wdLiveCache caches active tail while live");
   assert.equal(getEl("#wd-gone").hidden, true, "#wd-gone stays hidden while live");
+  T.drawWdLive({ status: "blocked", approval: { question: "Allow bash?", choices: [{ label: "Yes" }] } });
+  assert.equal(getEl("#wd-live").hidden, false, "blocked worker opens #wd-live approval card");
 
   T.setState({
     agents: [
@@ -816,11 +818,13 @@ assert.equal(getEl("#open-notes-btn").tabIndex, 0);
   T.syncWorkerDrawerMeta();
   assert.equal(getEl("#toasts").children.length, toastCountAfterClose, "subsequent meta sync must not duplicate completion toast");
 
-  // Case 2: Watching live worker -> SSE "gone" fires before state removes agent -> clears spinner, closes drawer, shows toast
+  // Case 2: Watching live worker -> SSE "gone" fires before state removes agent -> clears approval & cache, closes drawer, shows toast
   clearToasts();
   esInstances.length = 0;
   T.openWorkerDrawer({ worker: "fix-beta", immediate: true });
   T.drawWdLive({ status: "working", tail: "compiling...", meta: "4s" });
+  assert.equal(getEl("#wd-live").hidden, true, "working keeps #wd-live hidden (zero double chin)");
+  T.drawWdLive({ status: "blocked", approval: { question: "Confirm?", choices: [{ label: "OK" }] } });
   assert.equal(getEl("#wd-live").hidden, false);
   const betaEs = esInstances[esInstances.length - 1];
   assert.ok(betaEs, "live worker opens EventSource stream");

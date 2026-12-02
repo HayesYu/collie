@@ -25,7 +25,11 @@ const appSrc = fs.readFileSync("web/app.js", "utf8");
 assert.ok(cssSrc.includes("@property --thread-w") && cssSrc.includes("inherits: false"), "P0-1: --thread-w must register as non-inheriting @property");
 assert.ok(!/\.app\s*\{[^}]*transition:\s*grid-template-columns/.test(cssSrc), "P0-1: .app must not animate grid-template-columns");
 assert.ok(!/\.td-inner\s*\{[^}]*transition:\s*width/.test(cssSrc), "P0-1: .td-inner must not animate width");
-assert.ok(cssSrc.includes("@media (max-width: 1180px)") && cssSrc.includes("@media (min-width: 1181px)"), "P0-1: iPad overlay breakpoint raised to 1180px");
+assert.ok(
+  cssSrc.includes("@media (max-width: 1280px), (hover: none), (pointer: coarse)")
+    && cssSrc.includes("@media (min-width: 1281px) and (hover: hover) and (pointer: fine)"),
+  "P0-1: iPad overlay breakpoint covers <=1280px and touch tablets while fine desktop >=1281px docks",
+);
 assert.ok(cssSrc.includes("padding-right: var(--thread-top-pr, 0px);"), "P0-1: .collie-top reserves right clearance locally without touching #super-thread");
 
 // 2) P0-2: content-visibility: hidden parked #v-collie (zero visibility:hidden / zero .is-parked .dot rules) + mobile 1x1 grid

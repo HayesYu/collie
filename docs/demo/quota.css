@@ -416,7 +416,8 @@ progress.q-ring.is-unknown {
   margin: 0;
   width: 100%;
   max-width: 100%;
-  max-height: 82dvh;
+  max-height: min(82dvh, calc(var(--vh, 100dvh) - 20px));
+  bottom: var(--kb-bottom, 0px);
   border-radius: 18px 18px 0 0;
   border-bottom: 0;
   border-left: 0;

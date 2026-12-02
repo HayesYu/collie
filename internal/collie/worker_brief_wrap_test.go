@@ -25,11 +25,8 @@ func TestWorkerBriefIsTaskFirstAndInjectionShapedFree(t *testing.T) {
 	}
 	for _, want := range []string{
 		workerBriefFooterHeading + ` for worker "fix-worker-brief-wrap" (thread ` + mainThread + `):`,
-		"`collie report \"…\"`",
-		"BLOCKED: <what you need>",
-		"tried: <what you tried>",
-		"I'd pick: <your choice>",
-		"starting with `[collie]`",
+		"`collie report`",
+		"BLOCKED:",
 	} {
 		if !strings.Contains(brief, want) {
 			t.Fatalf("workerBrief missing %q:\n%s", want, brief)
@@ -42,6 +39,9 @@ func TestWorkerBriefIsTaskFirstAndInjectionShapedFree(t *testing.T) {
 		"system · from collie",
 		"How this works:",
 		"Your task:",
+		"starting with `[collie]`",
+		"what you found or changed",
+		"Collie decides or asks the human",
 	} {
 		if strings.Contains(brief, banned) {
 			t.Fatalf("workerBrief must not contain injection-shaped legacy copy %q:\n%s", banned, brief)
@@ -83,9 +83,8 @@ func TestWorkerBriefOversizedSpillPreservesReportFooter(t *testing.T) {
 	}
 	for _, want := range []string{
 		workerBriefFooterHeading,
-		"`/usr/local/bin/collie report \"…\"`",
+		"`/usr/local/bin/collie report`",
 		"BLOCKED:",
-		"tried: <what you tried>",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("spilled brief lost trailing collaboration note %q:\n%s", want, got)
@@ -96,7 +95,7 @@ func TestWorkerBriefOversizedSpillPreservesReportFooter(t *testing.T) {
 	if spillAt < 0 || footAt < 0 || spillAt > footAt {
 		t.Fatalf("spill note must precede the preserved footer marker (spill=%d foot=%d)", spillAt, footAt)
 	}
-	if !strings.HasSuffix(got, "starting with `[collie]`.") {
+	if !strings.HasSuffix(got, "prefixed with BLOCKED: and your suggested option.") {
 		t.Fatalf("the collaboration footer must remain the trailing content, tail=%q", tailRunes(got, 120))
 	}
 }
@@ -148,33 +147,30 @@ func TestRouterEventEnvelopeFormatRemainsUnchanged(t *testing.T) {
 		}
 	}
 
-	// A later Worker send follow-up gets the light header: id + time only,
-	// never the source/from metadata line that mimicked a system envelope.
+	// A later Worker send follow-up gets a clean bracket-free header carrying
+	// only the trigger ref, never [collie] or source/from metadata.
 	follow := &Trigger{ID: "t16320", Source: "router", Thread: mainThread, Text: "Please also add the regression test.", At: at.Add(5 * time.Minute)}
 	followGot := formatDeliverPrompt("fix-worker-brief-wrap", false, "", 200, "collie", []*Trigger{follow})
-	if !strings.HasPrefix(followGot, "[collie] Follow-up for this task\n") {
+	if !strings.HasPrefix(followGot, "Follow-up (ref #t16320):\n") {
 		t.Fatalf("worker follow-up header changed:\n%s", followGot)
 	}
-	if !strings.Contains(followGot, "#t16320 · 14:04\n") {
-		t.Fatalf("worker follow-up must carry id and time:\n%s", followGot)
-	}
-	for _, banned := range []string{"· system", "from collie", "· router ·"} {
+	for _, banned := range []string{"[collie]", "· system", "from collie", "· router ·"} {
 		if strings.Contains(followGot, banned) {
-			t.Fatalf("worker follow-up must not carry event source/from metadata %q:\n%s", banned, followGot)
+			t.Fatalf("worker follow-up must not carry bracket/event metadata %q:\n%s", banned, followGot)
 		}
 	}
 
 	// A batched worker follow-up list uses the plural header and per-trigger
-	// id/time lines without metadata.
+	// Ref headings without bracketed control tokens.
 	batchFollow := formatWorkerDeliverPrompt("fix-worker-brief-wrap", "collie", []*Trigger{
 		{ID: "t16320", Source: "router", At: at.Add(5 * time.Minute), Text: "one"},
 		{ID: "t16321", Source: "router", At: at.Add(6 * time.Minute), Text: "two"},
 	})
-	if !strings.HasPrefix(batchFollow, "[collie] 2 follow-ups for this task (batched)\n") {
+	if !strings.HasPrefix(batchFollow, "Follow-ups (2):\n\nRef #t16320:\none\n\nRef #t16321:\ntwo\n") {
 		t.Fatalf("worker batch follow-up header changed:\n%s", batchFollow)
 	}
-	if strings.Contains(batchFollow, "system ·") || strings.Contains(batchFollow, "from collie") {
-		t.Fatalf("worker batch follow-ups must not carry envelope metadata:\n%s", batchFollow)
+	if strings.Contains(batchFollow, "[collie]") || strings.Contains(batchFollow, "system ·") || strings.Contains(batchFollow, "from collie") {
+		t.Fatalf("worker batch follow-ups must not carry bracket/envelope metadata:\n%s", batchFollow)
 	}
 }
 

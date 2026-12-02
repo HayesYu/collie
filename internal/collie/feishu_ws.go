@@ -568,6 +568,23 @@ func (f *FeishuAdapter) buildDispatcher(sink EventSink) *larkdispatcher.EventDis
 	disp.OnP2CardActionTrigger(func(ctx context.Context, event *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
 		return f.handleCardAction(ctx, event, sink)
 	})
+	// Register no-op handlers for common harmless IM events so the Feishu SDK
+	// does not flood logs with "not found handler" errors.
+	disp.OnP2MessageReadV1(func(ctx context.Context, event *larkim.P2MessageReadV1) error {
+		return nil
+	})
+	disp.OnP2MessageReactionCreatedV1(func(ctx context.Context, event *larkim.P2MessageReactionCreatedV1) error {
+		return nil
+	})
+	disp.OnP2MessageReactionDeletedV1(func(ctx context.Context, event *larkim.P2MessageReactionDeletedV1) error {
+		return nil
+	})
+	disp.OnP2MessageRecalledV1(func(ctx context.Context, event *larkim.P2MessageRecalledV1) error {
+		return nil
+	})
+	disp.OnP2ChatAccessEventBotP2pChatEnteredV1(func(ctx context.Context, event *larkim.P2ChatAccessEventBotP2pChatEnteredV1) error {
+		return nil
+	})
 	return disp
 }
 

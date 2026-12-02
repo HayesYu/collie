@@ -60,7 +60,7 @@ assert.ok(cssSrc.includes("#v-collie .mine .msg-acts { justify-content: flex-end
 
 // 1g) Desktop 54px Icon Rail, merged Collie brand toggle, flat same-plane zero-shadow transitions, unified sidebar topic-icon alignment (#t12760, #t12764, #t12772, #t12988)
 assert.ok(htmlSrc.includes('id="side-toggle-btn"') && !htmlSrc.includes('id="side-collapse-btn"') && htmlSrc.includes('id="side-expand-btn"') && htmlSrc.includes('id="side-rail"') && htmlSrc.includes('id="rail-live"') && htmlSrc.includes('id="rail-peers"'), "desktop 54px icon rail and merged top-left Collie toggle controls must exist");
-assert.ok(cssSrc.includes(".app:not(.side-collapsed) #v-collie #crew { display: none; }"), "desktop (>1000px) hides duplicate top #crew strip when left sidebar is expanded");
+assert.ok(cssSrc.includes(".app:not(.side-collapsed):not(.is-side-opening) #v-collie #crew { display: none; }"), "desktop (>1000px) hides duplicate top #crew strip when left sidebar is settled expanded while keeping it visible during expand glide (#t21041)");
 assert.ok(cssSrc.includes(".app > .main { grid-column: 2; grid-row: 1; }"), "desktop .main must stay pinned to grid column 2");
 assert.ok(cssSrc.includes(".app.side-collapsed { --side-w: 54px; }") && cssSrc.includes(".app.is-side-opening { --side-w: 54px; }"), "desktop left sidebar collapses to 54px icon rail instead of 0px");
 assert.ok(cssSrc.includes(':root[data-theme="dark"] .brand img') && cssSrc.includes('.sr-brand img'), "dark mode inverts 54px icon rail Collie brand icon consistently");
@@ -298,23 +298,26 @@ T.setNotebookData({
 T.syncNotebookVisibility({ immediate: true });
 const filesBefore = getEl("#np-files-list").innerHTML;
 const timersBefore = getEl("#np-timers-list").innerHTML;
-assert.equal(getEl("#np-tasks-more").hidden, false, "进行中 shows +1 pill when > 3 tasks");
-assert.equal(getEl("#np-threads-more").hidden, true, "话题 +N pill stays hidden in 进行中 mode");
-T.switchNotebookTab("threads");
-assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
-assert.equal(getEl("#np-panel-tasks").hidden, true);
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads", "defaults to 话题 tab");
 assert.equal(getEl("#np-panel-threads").hidden, false);
+assert.equal(getEl("#np-panel-tasks").hidden, true);
+assert.equal(getEl("#np-tasks-more").hidden, true, "进行中 +N pill stays hidden in default 话题 mode");
 assert.equal(getEl("#np-body").hidden, false, "#np-body stays visible so 今日产物 & 下一条定时 never disappear");
 assert.equal(getEl("#np-date").hidden, false, "minimalist header date stays visible in 话题 mode");
-assert.equal(getEl("#np-tasks-more").hidden, true, "进行中 +N pill hides when switched to 话题");
-assert.equal(getEl("#np-panel-threads").classList.contains("is-mode-entering"), true, "switching section-1 plays restrained compositor enter");
-assert.equal(getEl("#np-files-list").innerHTML, filesBefore, "今日产物 DOM stays completely untouched");
-assert.equal(getEl("#np-timers-list").innerHTML, timersBefore, "下一条定时 DOM stays completely untouched");
-// ArrowLeft keyboard nav on #np-tabs switches back to 进行中
-getEl("#np-tabs").dispatch("keydown", { key: "ArrowLeft" });
+T.switchNotebookTab("notes");
 assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "notes");
 assert.equal(getEl("#np-panel-tasks").hidden, false);
 assert.equal(getEl("#np-panel-threads").hidden, true);
+assert.equal(getEl("#np-tasks-more").hidden, false, "进行中 shows +1 pill when > 3 tasks");
+assert.equal(getEl("#np-threads-more").hidden, true, "话题 +N pill stays hidden in 进行中 mode");
+assert.equal(getEl("#np-panel-tasks").classList.contains("is-mode-entering"), true, "switching section-1 plays restrained compositor enter");
+assert.equal(getEl("#np-files-list").innerHTML, filesBefore, "今日产物 DOM stays completely untouched");
+assert.equal(getEl("#np-timers-list").innerHTML, timersBefore, "下一条定时 DOM stays completely untouched");
+// ArrowLeft keyboard nav on #np-tabs switches back to 话题
+getEl("#np-tabs").dispatch("keydown", { key: "ArrowLeft" });
+assert.equal(getEl("#notes-pane").getAttribute("data-side-mode"), "threads");
+assert.equal(getEl("#np-panel-threads").hidden, false);
+assert.equal(getEl("#np-panel-tasks").hidden, true);
 
 // 2d) Centered command search backdrop mousedown & Escape close
 getEl("#super-search-btn").dispatch("click");

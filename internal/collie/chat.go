@@ -57,6 +57,7 @@ type Message struct {
 	DiffStat   *DiffStat     `json:"diff_stat,omitempty"`   // {added, removed}
 	StartedAt  int64         `json:"started_at,omitempty"`  // Unix ms
 	DurationMs int64         `json:"duration_ms,omitempty"` // elapsed ms
+	Truncated  bool          `json:"truncated,omitempty"`   // thought body clipped at maxThought
 	at         int64         // where in the log its line starts
 }
 
@@ -82,7 +83,7 @@ const (
 	maxOutput   = 1600
 	maxInput    = 400
 	maxDetail   = 2400
-	maxThought  = 4000
+	maxThought  = 8000
 	maxDiff     = 4000
 )
 
@@ -110,6 +111,17 @@ func clipRaw(s string, n int) string {
 
 func clip(s string, n int) string {
 	return clipRaw(strings.TrimSpace(s), n)
+}
+
+func clipThoughtRaw(s string, n int) (string, bool) {
+	if len(s) <= n {
+		return s, false
+	}
+	return clipRaw(s, n), true
+}
+
+func clipThought(s string, n int) (string, bool) {
+	return clipThoughtRaw(strings.TrimSpace(s), n)
 }
 
 // update reads any complete lines appended since the last call. It reports
@@ -259,7 +271,7 @@ func (t *transcript) markTurnAssistantsInterim() {
 		if m.TurnID != tid {
 			break
 		}
-		if m.Kind == "user" {
+		if m.Kind == "user" || m.Kind == "compaction" {
 			break
 		}
 		if m.Kind == "assistant" && m.Phase == "" && !strings.HasPrefix(strings.TrimSpace(m.Text), "⚠") {
@@ -335,6 +347,8 @@ func toolCategory(name string, sub *SubagentCall) string {
 		return "command"
 	case "search_web", "websearch", "webfetch", "read_url_content", "fetch":
 		return "web"
+	case "update_steps", "todowrite", "todo_write", "update_plan":
+		return ""
 	}
 	if strings.Contains(low, "read") || strings.Contains(low, "view_file") {
 		return "read"
@@ -756,6 +770,183 @@ func firstMeaningfulLine(s string) string {
 	return ""
 }
 
+func hasExecDirectivePrefix(s string) bool {
+	s = strings.TrimSpace(s)
+	low := strings.ToLower(s)
+	return strings.HasPrefix(low, "// @exec") ||
+		strings.HasPrefix(low, "//@exec") ||
+		strings.HasPrefix(low, "/* @exec") ||
+		strings.HasPrefix(low, "/*@exec") ||
+		strings.HasPrefix(low, "# @exec") ||
+		strings.HasPrefix(low, "#@exec")
+}
+
+// firstCodeIntentLine skips leading execution control directives (e.g.
+// `// @exec: {"yield_time_ms": ...}`, `/* @exec ... */`, `# @exec: ...`) and
+// comment headers to extract the first concrete intent line from a code snippet.
+func firstCodeIntentLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	inBlock := false
+	for _, raw := range strings.Split(s, "\n") {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			continue
+		}
+		if inBlock {
+			if idx := strings.Index(l, "*/"); idx >= 0 {
+				inBlock = false
+				l = strings.TrimSpace(l[idx+2:])
+				if l == "" {
+					continue
+				}
+			} else {
+				continue
+			}
+		}
+		if strings.HasPrefix(l, "/*") {
+			if idx := strings.Index(l, "*/"); idx >= 0 {
+				l = strings.TrimSpace(l[idx+2:])
+				if l == "" {
+					continue
+				}
+			} else {
+				inBlock = true
+				continue
+			}
+		}
+		low := strings.ToLower(l)
+		if strings.HasPrefix(low, "//") || strings.HasPrefix(low, "# @") || strings.HasPrefix(low, "#@") {
+			continue
+		}
+		return oneLine(l)
+	}
+	return ""
+}
+
+func stripCodeKeyPrefix(s string) (body string, hadPrefix bool) {
+	trimmed := strings.TrimSpace(s)
+	low := strings.ToLower(trimmed)
+	for _, p := range []string{"code:", "script:"} {
+		if strings.HasPrefix(low, p) {
+			return strings.TrimSpace(trimmed[len(p):]), true
+		}
+	}
+	return trimmed, false
+}
+
+// isCodeModeBoilerplate detects Code Mode tool inputs wrapped in execution
+// directives (`// @exec: ...`) or JS/TS orchestration scaffolding (`code: const ...`).
+func isCodeModeBoilerplate(inp string) bool {
+	trimmed := strings.TrimSpace(inp)
+	if trimmed == "" {
+		return false
+	}
+	if hasExecDirectivePrefix(trimmed) {
+		return true
+	}
+	body, hadCodePrefix := stripCodeKeyPrefix(trimmed)
+	if body == "" {
+		return hadCodePrefix
+	}
+	if hasExecDirectivePrefix(body) {
+		return true
+	}
+	low := strings.ToLower(body)
+	for _, p := range []string{"const ", "let ", "var ", "async ", "await ", "import ", "function "} {
+		if strings.HasPrefix(low, p) {
+			return true
+		}
+	}
+	if hadCodePrefix && (strings.HasPrefix(low, "//") || strings.HasPrefix(low, "/*")) {
+		return true
+	}
+	return false
+}
+
+// semanticACPTitleTarget extracts a clean target phrase from a descriptive ACP
+// tool title (e.g. "Read: SKILL.md (+2)" -> "SKILL.md (+2)"), returning "" for
+// generic/placeholder titles that add no target detail beyond the step verb.
+func semanticACPTitleTarget(title, category string) string {
+	t := strings.TrimSpace(title)
+	if t == "" || t == doubaoPlaceholderTool {
+		return ""
+	}
+	low := strings.ToLower(t)
+	switch low {
+	case "tool", "code", "exec", "execute", "command", "bash", "shell",
+		"read", "read_file", "edit", "edit_file", "write", "write_file",
+		"search", "grep", "glob", "fetch", "web":
+		return ""
+	}
+	// Strip redundant verb prefix already conveyed by the timeline step category.
+	if idx := strings.Index(t, ":"); idx > 0 && idx < 16 {
+		prefix := strings.ToLower(strings.TrimSpace(t[:idx]))
+		rest := strings.TrimSpace(t[idx+1:])
+		if rest != "" {
+			strip := false
+			switch category {
+			case "read":
+				strip = prefix == "read" || prefix == "view" || prefix == "cat"
+			case "search":
+				strip = prefix == "search" || prefix == "grep" || prefix == "glob" || prefix == "find"
+			case "edit":
+				strip = prefix == "edit" || prefix == "write" || prefix == "patch" || prefix == "delete" || prefix == "move"
+			case "command":
+				strip = prefix == "bash" || prefix == "shell" || prefix == "run" || prefix == "exec" || prefix == "execute" || prefix == "command"
+			case "web":
+				strip = prefix == "web" || prefix == "fetch" || prefix == "websearch" || prefix == "webfetch"
+			}
+			if strip {
+				return rest
+			}
+		}
+	}
+	return t
+}
+
+func acpToolSummary(title, category, input string, locs []string) (summary, detail string) {
+	var paths []string
+	for _, p := range locs {
+		if p = strings.TrimSpace(p); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	inp := strings.TrimSpace(input)
+	if inp == "" {
+		if len(paths) > 0 {
+			return clip(strings.Join(paths, ", "), maxInput), ""
+		}
+		if sem := semanticACPTitleTarget(title, category); sem != "" {
+			return clip(sem, maxInput), ""
+		}
+		return "", ""
+	}
+	if isCodeModeBoilerplate(inp) {
+		body, _ := stripCodeKeyPrefix(inp)
+		intent := firstCodeIntentLine(body)
+		if sem := semanticACPTitleTarget(title, category); sem != "" {
+			if intent != "" && intent != sem {
+				detail = clip(body, maxDetail)
+			}
+			return clip(sem, maxInput), detail
+		}
+		if len(paths) > 0 {
+			if intent != "" {
+				detail = clip(body, maxDetail)
+			}
+			return clip(strings.Join(paths, ", "), maxInput), detail
+		}
+		if intent != "" {
+			if intent != body {
+				detail = clip(body, maxDetail)
+			}
+			return clip(intent, maxInput), detail
+		}
+		return "", ""
+	}
+	return clip(inp, maxInput), ""
+}
+
 func joinNonEmpty(sep string, parts ...string) string {
 	var out []string
 	for _, p := range parts {
@@ -890,7 +1081,7 @@ func subagentOf(name string, m map[string]any) (*SubagentCall, string) {
 }
 
 func formatStepsSummary(m map[string]any) (string, string) {
-	rawSteps, ok := lookupArg(m, "steps")
+	rawSteps, ok := lookupArg(m, "steps", "todos", "plan")
 	if !ok {
 		return "", ""
 	}
@@ -906,19 +1097,19 @@ func formatStepsSummary(m map[string]any) (string, string) {
 		if !ok {
 			continue
 		}
-		title := argString(step, "title")
+		title := argString(step, "title", "content", "step", "activeForm")
 		st := strings.ToLower(argString(step, "status"))
 		mark := "[ ]"
 		switch st {
 		case "done", "completed":
 			done++
 			mark = "[x]"
-		case "in_progress", "running":
+		case "in_progress", "running", "active":
 			mark = "[>]"
 			if active == "" {
-				active = title
+				active = argString(step, "activeForm", "title", "content", "step")
 			}
-		case "skipped":
+		case "skipped", "cancelled", "canceled":
 			mark = "[-]"
 		case "failed", "error":
 			mark = "[!]"
@@ -953,7 +1144,14 @@ func buildToolMessage(name string, raw json.RawMessage) *Message {
 		}
 	}
 	if m == nil {
-		msg.Input = clip(plain, maxInput)
+		cleanPlain := plain
+		if hasExecDirectivePrefix(plain) {
+			cleanPlain = firstCodeIntentLine(plain)
+			if cleanPlain != plain && plain != "" {
+				msg.Detail = clip(plain, maxDetail)
+			}
+		}
+		msg.Input = clip(cleanPlain, maxInput)
 		msg.Summary = msg.Input
 		msg.Category = toolCategory(name, nil)
 		return msg
@@ -1036,7 +1234,7 @@ func buildToolMessage(name string, raw json.RawMessage) *Message {
 		msg.Input = clip(joinNonEmpty(" · ", when, prompt), maxInput)
 		msg.Detail = formatToolDetail(m)
 		return msg
-	case "update_steps":
+	case "update_steps", "todowrite", "todo_write", "update_plan":
 		if sum, det := formatStepsSummary(m); sum != "" {
 			msg.Input = sum
 			msg.Detail = det
@@ -1132,11 +1330,22 @@ func buildToolMessage(name string, raw json.RawMessage) *Message {
 	})
 	var parts []string
 	for _, k := range keys {
-		val := shortRef(firstMeaningfulLine(scalarString(m[k])))
+		rawVal := scalarString(m[k])
+		isCodeKey := strings.EqualFold(k, "code") || strings.EqualFold(k, "script")
+		var val string
+		if isCodeKey || hasExecDirectivePrefix(rawVal) {
+			val = firstCodeIntentLine(rawVal)
+		} else {
+			val = shortRef(firstMeaningfulLine(rawVal))
+		}
 		if val == "" {
 			continue
 		}
-		parts = append(parts, k+": "+clip(val, 60))
+		if len(keys) == 1 && isCodeKey {
+			parts = append(parts, clip(val, 80))
+		} else {
+			parts = append(parts, k+": "+clip(val, 60))
+		}
 		if len(parts) >= 3 {
 			break
 		}
@@ -1197,13 +1406,26 @@ func textOf(raw json.RawMessage) string {
 	return b.String()
 }
 
+// isClaudeCompactContinuation reports whether text is the auto-compact
+// continuation summary Claude Code injects as a synthetic role=user message
+// when a conversation runs out of context.
+func isClaudeCompactContinuation(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	const prefix = "this session is being continued from a previous conversation that ran out of context"
+	return strings.HasPrefix(strings.ToLower(t), prefix)
+}
+
 func (t *transcript) claudeLine(line []byte) bool {
 	var e struct {
-		Type      string `json:"type"`
-		Timestamp string `json:"timestamp"`
-		IsMeta    bool   `json:"isMeta"`
-		Sidechain bool   `json:"isSidechain"`
-		Message   struct {
+		Type             string `json:"type"`
+		Timestamp        string `json:"timestamp"`
+		IsMeta           bool   `json:"isMeta"`
+		IsCompactSummary bool   `json:"isCompactSummary"`
+		Sidechain        bool   `json:"isSidechain"`
+		Message          struct {
 			ID      string          `json:"id"`
 			Content json.RawMessage `json:"content"`
 		} `json:"message"`
@@ -1250,7 +1472,7 @@ func (t *transcript) claudeLine(line []byte) bool {
 	if len(e.Message.Content) == 0 {
 		return false
 	}
-	if e.IsMeta {
+	if e.IsMeta && !e.IsCompactSummary {
 		// A message Collie delivered through the peer inbox is logged as meta; it is the human's.
 		if e.Type != "user" || e.Origin == nil || e.Origin.Kind != "peer" || e.Origin.Name != "Collie" {
 			return false
@@ -1269,14 +1491,24 @@ func (t *transcript) claudeLine(line []byte) bool {
 		var s string
 		if json.Unmarshal(e.Message.Content, &s) == nil {
 			s = unwrapPastedContent(s)
-			if body, ok := collieBody(s); ok {
-				s = body // a message Collie delivered through the peer inbox
-			}
-			if noise(s) {
+			isCompact := e.IsCompactSummary || isClaudeCompactContinuation(s)
+			if !isCompact {
+				if body, ok := collieBody(s); ok {
+					s = body // a message Collie delivered through the peer inbox
+				}
+				if noise(s) {
+					return false
+				}
+			} else if strings.TrimSpace(s) == "" {
 				return false
 			}
 			t.finishRunningThoughts(tsMs)
-			t.add(&Message{Kind: "user", Text: s, StartedAt: tsMs})
+			kind := "user"
+			if isCompact {
+				kind = "compaction"
+				s = strings.TrimSpace(s)
+			}
+			t.add(&Message{Kind: kind, Text: s, StartedAt: tsMs})
 			t.lastID = ""
 			return true
 		}
@@ -1311,8 +1543,15 @@ func (t *transcript) claudeLine(line []byte) bool {
 			}
 		}
 		if len(text) > 0 {
+			joined := strings.Join(text, "\n")
+			isCompact := e.IsCompactSummary || isClaudeCompactContinuation(joined)
 			t.finishRunningThoughts(tsMs)
-			t.add(&Message{Kind: "user", Text: strings.Join(text, "\n"), StartedAt: tsMs})
+			kind := "user"
+			if isCompact {
+				kind = "compaction"
+				joined = strings.TrimSpace(joined)
+			}
+			t.add(&Message{Kind: kind, Text: joined, StartedAt: tsMs})
 			t.lastID = ""
 			changed = true
 		}
@@ -1336,23 +1575,28 @@ func (t *transcript) claudeLine(line []byte) bool {
 					continue
 				}
 				if n := len(t.msgs); n > 0 && e.Message.ID != "" && t.lastID == e.Message.ID && t.msgs[n-1].Kind == "thought" {
-					t.msgs[n-1].Text = clip(t.msgs[n-1].Text+"\n\n"+th, maxThought)
-					t.msgs[n-1].Summary = thoughtSummary(t.msgs[n-1].Text)
-					if tsMs > 0 && t.msgs[n-1].StartedAt > 0 && tsMs >= t.msgs[n-1].StartedAt {
-						t.msgs[n-1].DurationMs = tsMs - t.msgs[n-1].StartedAt
+					prev := t.msgs[n-1]
+					if !prev.Truncated {
+						prev.Text, prev.Truncated = clipThought(prev.Text+"\n\n"+th, maxThought)
+						prev.Summary = thoughtSummary(prev.Text)
+					}
+					if tsMs > 0 && prev.StartedAt > 0 && tsMs > prev.StartedAt {
+						prev.DurationMs = tsMs - prev.StartedAt
 					}
 				} else {
 					sid := ""
 					if e.Message.ID != "" {
 						sid = fmt.Sprintf("thought:%s:%d", e.Message.ID, bi)
 					}
+					body, truncated := clipThought(th, maxThought)
 					t.add(&Message{
 						Kind:      "thought",
-						Text:      clip(th, maxThought),
-						Summary:   thoughtSummary(th),
+						Text:      body,
+						Summary:   thoughtSummary(body),
 						StepID:    sid,
 						Status:    "done",
 						StartedAt: tsMs,
+						Truncated: truncated,
 					})
 				}
 				changed = true
@@ -1438,13 +1682,14 @@ func (t *transcript) codexLine(line []byte) bool {
 		if len(parts) == 0 {
 			return false
 		}
-		body := strings.Join(parts, "\n\n")
+		body, truncated := clipThought(strings.Join(parts, "\n\n"), maxThought)
 		t.add(&Message{
 			Kind:      "thought",
-			Text:      clip(body, maxThought),
+			Text:      body,
 			Summary:   thoughtSummary(body),
 			Status:    "done",
 			StartedAt: tsMs,
+			Truncated: truncated,
 		})
 		return true
 	case "message":
@@ -1548,12 +1793,14 @@ func (t *transcript) agyLine(line []byte) bool {
 		changed := false
 		th := strings.TrimSpace(orStr(e.Thinking, e.Thought))
 		if th != "" {
+			body, truncated := clipThought(th, maxThought)
 			t.add(&Message{
 				Kind:      "thought",
-				Text:      clip(th, maxThought),
-				Summary:   thoughtSummary(th),
+				Text:      body,
+				Summary:   thoughtSummary(body),
 				Status:    "done",
 				StartedAt: tsMs,
+				Truncated: truncated,
 			})
 			changed = true
 		}
@@ -1690,8 +1937,8 @@ func (t *transcript) acpLine(line []byte) bool {
 		thKey := "th:" + e.ID
 		if len(t.msgs) > 0 && t.lastID == thKey && t.msgs[len(t.msgs)-1].Kind == "thought" {
 			prev := t.msgs[len(t.msgs)-1]
-			if len(prev.Text) < maxThought {
-				prev.Text = clipRaw(prev.Text+e.Text, maxThought)
+			if !prev.Truncated {
+				prev.Text, prev.Truncated = clipThoughtRaw(prev.Text+e.Text, maxThought)
 				prev.Summary = thoughtSummary(prev.Text)
 			}
 			if e.TS > 0 && prev.StartedAt > 0 && e.TS >= prev.StartedAt {
@@ -1709,11 +1956,11 @@ func (t *transcript) acpLine(line []byte) bool {
 		if e.Type == "thought" {
 			status = "done"
 		}
-		sid := ""
+		sid := fmt.Sprintf("thought:%d", t.lineAt)
 		if e.ID != "" {
-			sid = "thought:" + e.ID
+			sid = fmt.Sprintf("thought:%s:%d", e.ID, t.lineAt)
 		}
-		body := clipRaw(strings.TrimLeft(e.Text, "\r\n"), maxThought)
+		body, truncated := clipThoughtRaw(strings.TrimLeft(e.Text, "\r\n"), maxThought)
 		t.add(&Message{
 			Kind:      "thought",
 			Text:      body,
@@ -1721,6 +1968,7 @@ func (t *transcript) acpLine(line []byte) bool {
 			StepID:    sid,
 			Status:    status,
 			StartedAt: e.TS,
+			Truncated: truncated,
 		})
 		t.lastID = thKey
 		return true
@@ -1766,18 +2014,28 @@ func (t *transcript) acpLine(line []byte) bool {
 		if cat := orStr(acpKindCategory(e.Kind), toolCategory(m.Name, m.Subagent)); cat != "" {
 			m.Category = cat
 		}
-		if inp := strings.TrimSpace(e.Input); inp != "" {
-			m.Input = clip(inp, maxInput)
-			m.Summary = m.Input
-		} else if len(e.Locations) > 0 {
-			var paths []string
-			for _, p := range e.Locations {
-				if p = strings.TrimSpace(p); p != "" {
-					paths = append(paths, p)
+		if strings.TrimSpace(e.Input) != "" || len(e.Locations) > 0 {
+			sum, det := acpToolSummary(m.Name, m.Category, e.Input, e.Locations)
+			if sum != "" {
+				m.Input = sum
+				m.Summary = sum
+			} else if isCodeModeBoilerplate(e.Input) && m.Summary == "" {
+				m.Input = ""
+				m.Summary = ""
+			}
+			if det != "" && m.Detail == "" {
+				m.Detail = det
+			}
+		} else if m.Summary == "" {
+			if sem := semanticACPTitleTarget(m.Name, m.Category); sem != "" {
+				m.Summary = clip(sem, maxInput)
+				if m.Input == "" {
+					m.Input = m.Summary
 				}
 			}
-			if len(paths) > 0 {
-				m.Input = clip(strings.Join(paths, ", "), maxInput)
+		} else if isCodeModeBoilerplate(m.Summary) {
+			if sem := semanticACPTitleTarget(m.Name, m.Category); sem != "" {
+				m.Input = clip(sem, maxInput)
 				m.Summary = m.Input
 			}
 		}
@@ -2255,13 +2513,14 @@ func tailLines(s string, n int) string {
 // key hints and the spinner, which mean nothing outside the terminal. The
 // status line's own counters ("42s · ↓ 1.8k tokens") come back as meta.
 var (
-	liveHint    = regexp.MustCompile(`\s*[(（][^()（）]*(esc to (interrupt|cancel)|ctrl\+c)[^()（）]*[)）]`)
-	liveParen   = regexp.MustCompile(`\s*[(（]([^()（）]*)[)）]\s*$`)
-	liveKey     = regexp.MustCompile(`(?i)\besc\b|ctrl\+|to (interrupt|cancel|expand)`)
-	liveDigit   = regexp.MustCompile(`\d`)
-	liveChrome  = regexp.MustCompile(`(?i)esc to (interrupt|cancel)|shift\+tab|for shortcuts|auto mode|bypass permissions|accept edits|plan mode|ctrl\+[a-z] to |^[❯>›]( |$)|^[⏵▸►»⏎]|⏎ send`)
-	liveBullet  = regexp.MustCompile(`^[✻✽✢✶✳✺✹✸✷·*•◐◓◑◒◔◕○●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]+\s*`)
-	liveSpinner = regexp.MustCompile(`^[✻✽✢✶✳✺✹✸✷·*◐◓◑◒◔◕⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]`) // animated: a status line
+	liveHint      = regexp.MustCompile(`\s*[(（][^()（）]*(esc to (interrupt|cancel)|ctrl\+c)[^()（）]*[)）]`)
+	liveParen     = regexp.MustCompile(`\s*[(（]([^()（）]*)[)）]\s*$`)
+	liveKey       = regexp.MustCompile(`(?i)\besc\b|ctrl\+|to (interrupt|cancel|expand)`)
+	liveDigit     = regexp.MustCompile(`\d`)
+	livePhaseWord = regexp.MustCompile(`(?i)^(thinking|reasoning|thought|compacting|waiting|streaming|working|running|planning|paused|retrying|evaluating)$`)
+	liveChrome    = regexp.MustCompile(`(?i)esc to (interrupt|cancel)|shift\+tab|for shortcuts|auto mode|bypass permissions|accept edits|plan mode|ctrl\+[a-z] to |^[❯>›]( |$)|^[⏵▸►»⏎]|⏎ send`)
+	liveBullet    = regexp.MustCompile(`^[✻✽✢✶✳✺✹✸✷·*•◐◓◑◒◔◕○●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]+\s*`)
+	liveSpinner   = regexp.MustCompile(`^[✻✽✢✶✳✺✹✸✷·*◐◓◑◒◔◕⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]`) // animated: a status line
 )
 
 func activityLine(screen string) (text, meta string) {
@@ -2293,22 +2552,30 @@ func activityLine(screen string) (text, meta string) {
 
 // splitCounters takes a status line's closing parenthetical apart:
 // "Thinking… (42s · ↓ 1.8k tokens · esc to interrupt)" is "Thinking…" with
-// "42s · ↓ 1.8k tokens"; the key hints go.
+// "42s · ↓ 1.8k tokens"; key hints and trailing phase words like "thinking"
+// are stripped when paired with numeric counters so the footer format never
+// jumps between single-line parenthetical and split left/right layouts.
 func splitCounters(l string) (string, string) {
 	m := liveParen.FindStringSubmatchIndex(l)
 	if m == nil {
 		return l, ""
 	}
 	var counters []string
+	hasPhaseWord := false
 	for _, p := range strings.FieldsFunc(l[m[2]:m[3]], func(r rune) bool { return r == '·' || r == '•' }) {
 		p = strings.TrimSpace(p)
 		switch {
 		case p == "" || liveKey.MatchString(p):
 		case liveDigit.MatchString(p):
 			counters = append(counters, p)
+		case livePhaseWord.MatchString(p):
+			hasPhaseWord = true
 		default:
 			return l, "" // words, not counters: leave the line as it is
 		}
+	}
+	if len(counters) == 0 && hasPhaseWord {
+		return l, ""
 	}
 	return strings.TrimSpace(l[:m[0]]), strings.Join(counters, " · ")
 }
@@ -2329,6 +2596,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		tr                *transcript
 		lastLive, lastLog string
 		lastMeta          string
+		lastKind          string
 		beat              = time.Now()
 		ms                msgSync
 	)
@@ -2346,6 +2614,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		kind, status := "", "shell"
 		if err == nil && info.Agent.Agent != nil {
 			kind, status = *info.Agent.Agent, info.Agent.Status
+			lastKind = kind
 			// herdr says "idle" while a startup dialog is up (Codex's hooks
 			// review, a folder trust); the header already shows it as needing
 			// you, and the card with its choices belongs here too.
@@ -2362,6 +2631,12 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 				cancel()
 				send("gone", map[string]any{"error": e.Error()})
 				return
+			}
+			// Transient agent.get RPC failure while the pane is still alive:
+			// keep the previously detected agent kind instead of falsely
+			// downgrading meta to status:"shell" and flashing a terminal view.
+			if lastKind != "" {
+				kind, status = lastKind, "working"
 			}
 		}
 
@@ -2443,9 +2718,26 @@ func boolStr(b bool) string {
 }
 
 // lastMessage returns the agent's latest reply (or its screen), for the hub's
-// worker summaries.
+// worker summaries. When since_ms or after_turn is supplied, only assistant
+// messages produced after that baseline are returned (and old terminal screen
+// lines are never substituted for missing new output).
 func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	var base workerTurnBaseline
+	if rawSince := strings.TrimSpace(r.URL.Query().Get("since_ms")); rawSince != "" {
+		if ms, err := strconv.ParseInt(rawSince, 10, 64); err == nil && ms > 0 {
+			base.deliveredAt = time.UnixMilli(ms)
+		}
+	}
+	if afterTurn := strings.TrimSpace(r.URL.Query().Get("after_turn")); afterTurn != "" {
+		base.lastTurnID = afterTurn
+	}
+	if rawLastAt := strings.TrimSpace(r.URL.Query().Get("after_ms")); rawLastAt != "" {
+		if ms, err := strconv.ParseInt(rawLastAt, 10, 64); err == nil && ms > 0 {
+			base.lastAssistantAt = ms
+		}
+	}
+
 	var info struct {
 		Agent agentDetail `json:"agent"`
 	}
@@ -2461,13 +2753,23 @@ func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
 		if tr := s.transcriptFor("last:"+id, id, info.Agent, map[string]*transcript{}); tr != nil {
 			tr.update()
 			msgs := tr.view()
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if msgs[i].Kind == "assistant" {
-					writeJSON(w, 200, map[string]any{"text": msgs[i].Text})
-					return
-				}
+			if text, turnID, startedAt, ok := selectAssistantAfterBaseline(msgs, base); ok {
+				writeJSON(w, 200, map[string]any{
+					"text":       text,
+					"turn_id":    turnID,
+					"started_at": startedAt,
+				})
+				return
+			}
+			if base.active() {
+				writeJSON(w, 200, map[string]any{"text": "", "stale": true})
+				return
 			}
 		}
+	}
+	if base.active() {
+		writeJSON(w, 200, map[string]any{"text": "", "stale": true})
+		return
 	}
 	if res, err := s.herdr.Read(r.Context(), id, "detection", "text", 0); err == nil {
 		writeJSON(w, 200, map[string]any{"text": tailLines(res.Text, 14)})

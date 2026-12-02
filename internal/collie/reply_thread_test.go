@@ -1170,7 +1170,9 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   assert.ok(thListHtml.includes("历史话题"), "threads list includes foldable 历史话题 sub-section");
   assert.ok(thListHtml.includes('data-th-pick="q1"') && thListHtml.includes("1 个在跑"), "T1 shows running agent count in foldable meta");
   assert.ok(thListHtml.includes('data-th-pick="q10"') && thListHtml.includes("Agent 等确认"), "T2 (2-msg blocked agent) included with Agent 等确认 meta");
-  assert.ok(thListHtml.includes('data-th-pick="q20"') && thListHtml.includes("1 条消息"), "T3 (1-msg pending) included with 1 条消息 meta");
+  const t3Row = (thListHtml.match(/<button[^>]*data-th-pick="q20"[\s\S]*?<\/button>/) || [""])[0];
+  assert.ok(t3Row && !t3Row.includes("1 条消息") && t3Row.includes("th-pop-meta is-time-only") && t3Row.includes("th-pop-meta-time"), "T3 (1-msg pending) drops filler 1 条消息 and keeps aligned timestamp: " + t3Row);
+  assert.ok(!thListHtml.includes("含分支") && !thListHtml.includes("1 条消息"), "threads list never renders 含分支 or 1 条消息 filler");
   assert.ok(thListHtml.includes('np-th-inactive-fold') && thListHtml.includes('data-th-pick="q30"'), "settled T4 lives inside foldable 历史话题 section");
   assert.ok(!thListHtml.includes('data-th-pick="q40"'), "casual 1-liner q40 stays out of threads list");
 
@@ -1670,6 +1672,179 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
     !appCss.includes(".td-node.is-branch .td-content { padding-left: 10px; border-left: 1.5px solid var(--line-2); }"),
     "removed legacy double-line border-left on .td-node.is-branch .td-content so branch blocks align cleanly",
   );
+
+  // ─── 15. Topic list summary preview sanitization, redundancy suppression & slim meta ───
+  // 15a) threadPreviewFromEntry cleans fenced code, Markdown tables, quotes/bold/images, raw URLs, and long paths
+  assert.equal(
+    T.threadPreviewFromEntry({
+      role: "collie",
+      text: "> ### 结论\n> 已在 \x60~/code/shop-api/internal/orders/list.go:362-385\x60 补上 **第二排序键**（https://docs.example.com/shop-api/guide#sec2，第 2 节）。\n\n\x60\x60\x60go\nORDER BY created_at DESC, id DESC\n\x60\x60\x60\n\n| 指标 | 之前 | 之后 |\n| --- | ---: | ---: |\n| P99 | 142ms | 28ms |\n\n![对比图](https://img.example.com/p99.png)\n\n压测通过，可以直接发版。",
+    }),
+    "Collie：结论 已在 list.go 补上 第二排序键（第 2 节）。压测通过，可以直接发版。",
+    "preview strips fenced code, tables, quotes, bold, images, raw URLs, and condenses long paths to basename",
+  );
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "collie", text: "日志写入 C:\\Users\\alex\\workspace\\app\\logs\\worker.log 后已恢复。" }),
+    "Collie：日志写入 worker.log 后已恢复。",
+    "preview condenses Windows long paths without corrupting drive letter",
+  );
+  // Empty, pure punctuation, code-only, table-only, raw URL-only, and bare long-path-only return ""
+  for (const noisy of [
+    "",
+    "   \n  ",
+    "...",
+    "---",
+    "？！。，",
+    "> > ---",
+    "\x60\x60\x60bash\ngo test ./...\n\x60\x60\x60",
+    "| 指标 | 数值 |\n| --- | --- |\n| P99 | 28ms |",
+    "Metric | Value\n--- | ---\nP99 | 28ms",
+    "https://metrics.example.com/shop-api/run-1020",
+    "/Users/alex/workspace/shop-api/internal/orders/list.go",
+  ]) {
+    assert.equal(T.threadPreviewFromEntry({ role: "collie", text: noisy }), "", "noisy/empty preview suppressed: " + JSON.stringify(noisy));
+  }
+  // User attachment-only and image-only still yield informative labels
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "user", text: "附件：\n/tmp/uploads/001-check.png" }),
+    "你：附件消息",
+    "user attachment-only entry keeps 附件消息 preview",
+  );
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "user", text: "[image:screenshot.png]" }),
+    "你：图片消息",
+    "user image-only entry keeps 图片消息 preview",
+  );
+
+  // 15b) Redundant-with-title suppression vs genuinely informative short/expanded updates
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "collie", text: "修复登录态刷新回调。" }, { title: "修复登录态刷新回调" }),
+    "",
+    "exact/punctuation-only duplicate of title suppressed",
+  );
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "collie", text: "好的，修复登录态刷新回调" }, { title: "修复登录态刷新回调" }),
+    "",
+    "ack-prefixed repetition of title suppressed",
+  );
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "collie", text: "优化话题列表的摘要信息密度" }, { title: "优化话题列表摘要信息密度" }),
+    "",
+    "near-duplicate high-overlap preview suppressed",
+  );
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "user", text: "直接发版" }, { title: "压测报告跑完了，要直接发版吗" }),
+    "你：直接发版",
+    "informative short user decision inside title question is NOT falsely suppressed",
+  );
+  assert.equal(
+    T.threadPreviewFromEntry({ role: "collie", text: "发布说明写好了：6 条改动，要我直接开 PR 吗？" }, { title: "发布说明" }),
+    "Collie：发布说明写好了：6 条改动，要我直接开 PR 吗？",
+    "progress update expanding on short topic title is preserved",
+  );
+
+  // 15c) Rendered topic rows: zero 含分支 / 1 条消息, preview suppressed when empty or redundant, slim meta aligned
+  const sTs = (m) => new Date(now - m * 60000).toISOString();
+  const sumWorkers = [
+    { name: "wk-solo", kind: "codex", status: "working", pane_id: "w81:p1", task: "验证单条运行话题", created_at: sTs(8), topic: "缓存预热" },
+  ];
+  const sumAgents = [
+    { pane_id: "w81:p1", name: "wk-solo", kind: "codex", status: "working", is_agent: true, cwd: "/tmp/app", topic: "缓存预热" },
+  ];
+  const sumEntries = [
+    // S1: multi-branch thread (branchCount > 0) with useful latest summary -> NO 含分支, shows preview + 3 条回复
+    { id: "sm1", role: "user", text: "帮我排查首页慢查询。", at: sTs(30) },
+    { id: "sm2", role: "collie", text: "初步定位到缺索引。", at: sTs(29), re: { entry: "sm1", who: "你", text: "帮我排查首页慢查询。" } },
+    { id: "sm3", role: "user", text: "顺便看下缓存命中率。", at: sTs(28), re: { entry: "sm1", who: "你", text: "帮我排查首页慢查询。" } },
+    { id: "sm4", role: "collie", text: "命中率 94%，已在 \x60~/code/api/internal/cache/index.go:45\x60 补上复合索引。", at: sTs(2), options: ["合入", "再等等"], re: { entry: "sm3", who: "你", text: "顺便看下缓存命中率。" } },
+
+    // S2: multi-turn thread whose latest reply only repeats title -> NO .th-pop-preview element rendered
+    { id: "sd1", role: "user", text: "修复登录态刷新回调", at: sTs(25) },
+    { id: "sd2", role: "collie", text: "正在定位竞态原因。", at: sTs(24), re: { entry: "sd1", who: "你", text: "修复登录态刷新回调" } },
+    { id: "sd3", role: "collie", text: "好的，修复登录态刷新回调。", at: sTs(4), check: true, re: { entry: "sd2", who: "Collie", text: "正在定位竞态原因。" } },
+
+    // S3: multi-turn thread whose latest reply is pure punctuation/code -> NO .th-pop-preview element rendered
+    { id: "sp1", role: "user", text: "给导出接口补个基准脚本", at: sTs(22) },
+    { id: "sp2", role: "collie", text: "好的，马上写。", at: sTs(21), re: { entry: "sp1", who: "你", text: "给导出接口补个基准脚本" } },
+    { id: "sp3", role: "collie", text: "\x60\x60\x60sh\ngo test -bench=.\n\x60\x60\x60", at: sTs(6), check: true, re: { entry: "sp2", who: "Collie", text: "好的，马上写。" } },
+
+    // S4: 1-msg topic WITH explicit topic + running worker (replyCount === 0) -> shows non-redundant root preview + 1 个在跑 (NO 1 条消息)
+    { id: "ss1", role: "collie", topic: "缓存预热", text: "已派 wk-solo 跑预热脚本，预计 3 分钟出结果。", at: sTs(3) },
+
+    // S5: 1-msg topic WITH explicit topic whose body === topic -> NO .th-pop-preview + time-only meta (NO 1 条消息)
+    { id: "st1", role: "collie", topic: "清理旧快照", text: "清理旧快照？", at: sTs(1), options: ["清理", "保留"] },
+  ];
+  T.resetChat();
+  T.setState({ ok: true, agents: sumAgents, shells: [], machines: [{ id: "", name: "local", local: true, online: true }] });
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: sumEntries,
+    workers: sumWorkers,
+    pending: [
+      { id: "sm4", at: sTs(2), summary: "补上复合索引", options: ["合入", "再等等"] },
+      { id: "sd3", at: sTs(4), summary: "修复登录态刷新回调", check: true },
+      { id: "sp3", at: sTs(6), summary: "基准脚本", check: true },
+      { id: "st1", at: sTs(1), summary: "清理旧快照？", options: ["清理", "保留"] },
+    ],
+  });
+  T.setView("collie");
+  T.renderSuper({ force: true });
+
+  const sumHtml = getEl("#collie-threads-list").innerHTML;
+  assert.ok(!sumHtml.includes("含分支"), "branched thread list must never contain 含分支");
+  assert.ok(!sumHtml.includes("1 条消息"), "single-message threads must never contain 1 条消息");
+
+  const getSumRow = (id) => (sumHtml.match(new RegExp('<button[^>]*data-th-pick="' + id + '"[\\s\\S]*?<\\/button>')) || [""])[0];
+  const rowS1 = getSumRow("sm1");
+  const rowS2 = getSumRow("sd1");
+  const rowS3 = getSumRow("sp1");
+  const rowS4 = getSumRow("ss1");
+  const rowS5 = getSumRow("st1");
+
+  assert.ok(rowS1.includes('<div class="th-pop-preview"') && rowS1.includes("Collie：命中率 94%，已在 index.go 补上复合索引。"), "S1 renders cleaned latest preview with shortened path: " + rowS1);
+  assert.ok(rowS1.includes("3 条回复") && !rowS1.includes("含分支"), "S1 keeps reply count and omits 含分支: " + rowS1);
+  assert.ok(!rowS2.includes("th-pop-preview"), "S2 suppresses redundant preview matching title (no empty placeholder): " + rowS2);
+  assert.ok(!rowS3.includes("th-pop-preview"), "S3 suppresses code-only preview (no empty placeholder): " + rowS3);
+  assert.ok(rowS4.includes('<div class="th-pop-preview"') && rowS4.includes("Collie：已派 wk-solo 跑预热脚本，预计 3 分钟出结果。"), "S4 surfaces non-redundant preview for 1-msg explicit-topic thread: " + rowS4);
+  assert.ok(rowS4.includes("1 个在跑") && !rowS4.includes("1 条消息") && !rowS4.includes("is-time-only"), "S4 keeps active worker status without 1 条消息: " + rowS4);
+  assert.ok(!rowS5.includes("th-pop-preview") && rowS5.includes("th-pop-meta is-time-only") && rowS5.includes("th-pop-meta-time") && !rowS5.includes("th-pop-meta-info"), "S5 suppresses redundant root preview and renders clean time-only aligned meta: " + rowS5);
+
+  // 15d) Dynamic language switch invalidates thread preview speaker prefix (You： <-> 你：)
+  const langEntries = [
+    { id: "lg1", role: "collie", text: "准备好了，可以切版吗？", at: sTs(5) },
+    { id: "lg2", role: "user", text: "可以，先发灰度环境。", at: sTs(4), re: { entry: "lg1", who: "Collie", text: "准备好了" } },
+    { id: "lg3", role: "user", text: "顺便盯一下错误率。", at: sTs(3), re: { entry: "lg2", who: "你", text: "可以，先发灰度环境。" } },
+  ];
+  let mockLang = "en";
+  ctx.CollieI18n = {
+    getLang: () => mockLang,
+    locale: () => (mockLang === "en" ? "en-US" : "zh-CN"),
+    t: (k, vars, zh) => {
+      if (mockLang === "en") {
+        if (k === "common.you") return "You";
+        if (k === "collie.repliesCount") return (vars?.n ?? "") + " replies";
+        if (k === "side.liveAllRunning") return (vars?.n ?? "") + " running";
+      }
+      return zh || k;
+    },
+  };
+  try {
+    assert.equal(T.computeReplyThreads(langEntries).threads.get("lg1").preview, "You：顺便盯一下错误率。", "en computeReplyThreads uses You： prefix");
+    T.renderSuper({ force: true });
+    const enSumHtml = getEl("#collie-threads-list").innerHTML;
+    assert.ok(!enSumHtml.includes("branched") && !enSumHtml.includes("1 message"), "en threads list omits branched and 1 message filler: " + enSumHtml);
+    mockLang = "zh";
+    assert.equal(T.computeReplyThreads(langEntries).threads.get("lg1").preview, "你：顺便盯一下错误率。", "switching to zh invalidates thread cache and updates prefix to 你：");
+  } finally {
+    delete ctx.CollieI18n;
+  }
+
+  // 15e) CSS contracts for visible single-line .th-pop-preview & right-aligned .th-pop-meta-time
+  const previewBlock = (appCss.match(/\.th-pop-preview\s*\{[^}]*\}/) || [""])[0];
+  assert.ok(previewBlock.includes("display: block;") && !previewBlock.includes("display: none"), ".th-pop-preview is visible (display: block)");
+  assert.ok(previewBlock.includes("padding-left: 17px;") && previewBlock.includes("white-space: nowrap;") && previewBlock.includes("overflow: hidden;") && previewBlock.includes("text-overflow: ellipsis;"), ".th-pop-preview aligns with title left edge and truncates cleanly on one line");
+  const metaTimeBlock = (appCss.match(/\.th-pop-meta-time\s*\{[^}]*\}/) || [""])[0];
+  assert.ok(metaTimeBlock.includes("margin-inline-start: auto;"), ".th-pop-meta-time stays right-aligned when left meta is empty");
 
   console.log("OK: all reply-thread, focus-drawer, filter, agent-card, worker-fold, memoization, settings, and notification JS tests passed");
 })().catch((err) => {

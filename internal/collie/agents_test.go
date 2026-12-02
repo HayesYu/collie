@@ -154,6 +154,10 @@ func TestAgentErrRe(t *testing.T) {
 		`⚠ "gemini-4-neon-xhigh" is no longer available. Using "Gemini 4 Neon (High)"`:                   false,
 		`└ "gemini-4-neon-xhigh" is no longer available. Using "Gemini 4 Neon (High)"`:                   false,
 
+		// Tool JSON / third-party API error stdout -> false
+		`  └ {"status":"error","data":null,"error":{"message":"Remote API error: missing cluster or queue name"}}`: false,
+		`{"status":"error","code":401,"error":"401 Unauthorized"}`:                                                 false,
+
 		// Normal agent reasoning / task text -> false
 		"○ Thought for 8.0s (The backup has failed twice, so I'm considering a different route)":        false,
 		"purchase-ingest-run is waiting for the logs of the f2-vs-f4 comparison and the failed backup.": false,
@@ -224,6 +228,16 @@ func TestRouterScreenError(t *testing.T) {
 				"",
 			}, "\n"),
 			want: "└ unexpected status 429 Too Many Requests",
+		},
+		{
+			name: "tool JSON error line is ignored on silent turn",
+			screen: strings.Join([]string{
+				"reply with collie reply if needed.",
+				"• Ran cli-tool query --dry-run",
+				`  └ {"status":"error","data":null,"error":{"message":"Remote API error: missing cluster or queue name"}}`,
+				"❯ ",
+			}, "\n"),
+			want: "",
 		},
 	}
 	for _, tc := range cases {

@@ -250,7 +250,7 @@ sh docs/install.sh node --hub http://<hub>:7788 --code <配对码>   # 加入电
 - **原生会话解析** — 直接读取 Claude（`~/.claude/projects/*/<id>.jsonl`）、Codex（`~/.codex/sessions/**/rollout-*.jsonl`）、Antigravity（`~/.gemini/antigravity-cli/brain/<id>/…/transcript.jsonl` 及桌面版目录）。对未向 herdr 上报会话 id 的 Agent，按工作目录与启动时间精确配对并独占认领，配不上时退回终端输出，绝不串会话。
 - **终端确认框辅助** — 直接钻进某个 Agent 时，如果终端停在确认菜单，Collie 会自动识别编号菜单与光标菜单并转成点选卡片，随时可展开原始终端核对。
 - **其他终端里的会话** — hub 和每台已连接电脑都会自动发现 iTerm、VS Code、tmux、SSH 及桌面应用里直接运行的会话，支持实时只读查看，也可一键「在 herdr 里接管」（平滑中断原进程并以 `claude --resume` / `codex resume` / `agy --conversation` 原地接续）。
-- **浏览器偏好设置** — 侧栏底部齿轮（仅影响当前浏览器）：主题（跟随系统 / 浅色 / 深色）、字号、默认视图（对话 / 屏幕）、Enter 或 ⌘Enter 发送、折叠连续工具步骤、浏览器通知。
+- **浏览器偏好设置** — 侧栏底部齿轮（仅影响当前浏览器）：主题（跟随系统 / 浅色 / 深色）、字号、默认视图（对话 / 屏幕）、Enter 或 ⌘Enter 发送、折叠连续工具步骤、浏览器通知。如需自定义外观，把 CSS 放到 `~/.collie/custom.css` 刷新页面即可覆盖主题变量，无需重启 hub。
 - **herdr 0.8 / 0.9 兼容** — 同时兼容两个版本：在 `herd.db` 中持久化 Agent 名称，0.8 卡在 `launch_pending` 时自动回退直贴输入，并巡检屏幕捕获目录信任确认框。
 
 </details>
@@ -306,6 +306,7 @@ collie update [--check | --all | --force]                    # 检查或更新 c
 | `token` / `addr` | 访问令牌与当前监听地址（供本地 CLI 使用） |
 | `secrets.json` | 外部接入凭据（`0600` 权限，界面零回显） |
 | `providers/` | 可选的本地自定义 CLI 代码托管源定义（`*.json`） |
+| `custom.css` | 可选的自定义样式表（由 `/custom.css` 提供）；写入 CSS 并刷新页面即可覆盖主题变量，无需重启 hub |
 | `router/` | Router 工作目录：`ROUTER.md`（同步生成 `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`）、`memory/`（长期记忆）与 `dreams/` |
 
 </details>
@@ -340,3 +341,7 @@ scripts/demo.sh      构建在线体验（docs/demo/）：真实前端 + 模拟�
 ```
 
 </details>
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。

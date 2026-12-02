@@ -48,7 +48,7 @@ assert.ok(cssSrc.includes(".reply-receipt[open] > .rr-body { animation: rr-open 
 assert.ok(!htmlSrc.includes('id="np-expand"'), "notebook must not render #np-expand button");
 assert.ok(cssSrc.includes("(var(--np-ref-right-space) - var(--notes-w)) * 0.45") && cssSrc.includes("right: var(--notes-right"), "notebook must center optically in the right channel anchored to viewport right");
 assert.ok(!cssSrc.includes("body:has(#v-collie.has-notes)"), "top-level body:has(#v-collie.has-notes) selector must be removed");
-assert.ok(cssSrc.includes("body.collie-has-notes .toasts"), "toasts offset must use lightweight body.collie-has-notes class");
+assert.ok(!cssSrc.includes("body.collie-has-notes .toasts") && cssSrc.includes("inset: var(--toast-top, 72px) auto auto 50%;"), "toasts must use a single unified top-center anchor across the whole app");
 assert.ok(cssSrc.includes("contain: layout style paint;"), ".notepane must isolate internal repaints via contain: layout style paint");
 assert.ok(!cssSrc.includes("transition: padding .26s"), "thread/composer must not run 260ms frame-by-frame padding reflow animation");
 assert.ok(appSrc.includes('"np-tasks-list", "np-files-list", "np-timers-list"'), "notebook lists must be excluded from global MutationObservers");

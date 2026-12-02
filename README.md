@@ -250,7 +250,7 @@ Configure integrations in **Automation → Integrations** (credentials are store
 - **Native transcript parsing** — Reads Claude (`~/.claude/projects/*/<id>.jsonl`), Codex (`~/.codex/sessions/**/rollout-*.jsonl`), and Antigravity (`~/.gemini/antigravity-cli/brain/<id>/…/transcript.jsonl` and desktop stores). For agents that don't emit a session ID to herdr, Collie pairs sessions exclusively by working directory and launch timestamp—falling back to terminal output rather than crossing wires.
 - **Terminal prompt helper** — When you step directly into a terminal agent and it pauses on a confirmation prompt, Collie detects numbered and cursor menus and renders them as quick tap cards, with a toggle to inspect the raw terminal screen.
 - **Sessions in other terminals** — Discovers Claude Code, Codex, and Antigravity processes running directly in iTerm, VS Code, tmux, SSH, or desktop apps on the hub and every connected node. View them live in read-only chat, or click **Take over in herdr** to gracefully interrupt and resume the exact session (`claude --resume`, `codex resume`, `agy --conversation`) under Collie's control.
-- **Browser preferences** — Gear icon at the bottom of the sidebar (per-browser): theme (System / Light / Dark), font size, default agent view (Chat vs Screen), Enter vs ⌘Enter send, collapse consecutive tool steps, and desktop notifications.
+- **Browser preferences** — Gear icon at the bottom of the sidebar (per-browser): theme (System / Light / Dark), font size, default agent view (Chat vs Screen), Enter vs ⌘Enter send, collapse consecutive tool steps, and desktop notifications. To customize the theme, place CSS rules in `~/.collie/custom.css` and reload the page to override CSS variables—no hub restart needed.
 - **herdr 0.8 &amp; 0.9 compatibility** — Supports both versions automatically, persisting agent names in `herd.db`, falling back to direct terminal paste when 0.8 stays in `launch_pending`, and inspecting the live screen for folder-trust prompts.
 
 </details>
@@ -306,6 +306,7 @@ Running `collie` (or `collie serve`) starts the hub, listening dual-stack on IPv
 | `token` / `addr` | Master access token and active listen address for local CLI calls |
 | `secrets.json` | Integration secrets (`0600`, write-only in UI) |
 | `providers/` | Optional custom Git-forge CLI provider definitions (`*.json`) |
+| `custom.css` | Optional user stylesheet served at `/custom.css`; edit and reload to override theme CSS variables without restarting the hub |
 | `router/` | Router workspace: `ROUTER.md` (mirrored to `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`), `memory/` (long-term notes), and `dreams/` |
 
 </details>
@@ -340,3 +341,7 @@ scripts/demo.sh      Builds docs/demo/ from the real frontend + mock data
 ```
 
 </details>
+
+## License
+
+Released under the [MIT License](LICENSE).

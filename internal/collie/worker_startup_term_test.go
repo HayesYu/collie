@@ -296,8 +296,8 @@ assert.ok(es1.url.endsWith("/api/panes/w1%3Ap1/chat"), "worker drawer opens /cha
 
 es1.emit("meta", { kind: "claude", status: "starting", structured: false });
 const wdThread = getEl("#wd-thread");
-assert.ok(wdThread.innerHTML.includes("is-task-brief"), "startup state renders task brief card");
-assert.ok(wdThread.innerHTML.includes("任务指令"), "startup task brief shows 任务指令 kicker");
+assert.ok(wdThread.innerHTML.includes("is-task-fold"), "startup state renders folded task brief");
+assert.ok(wdThread.innerHTML.includes("任务背景"), "startup task brief shows 任务背景 kicker");
 assert.ok(wdThread.innerHTML.includes("Refactor the drawer startup flow"), "startup task brief renders task text");
 assert.ok(wdThread.innerHTML.includes("wd-startup-note"), "startup state shows subtle startup note");
 assert.ok(wdThread.innerHTML.includes("正在启动，等待首条输出…"), "startup note uses restrained ZH copy");
@@ -311,16 +311,16 @@ es1.emit("log", { text: rawBootBanner + "\n⠋ initializing…" });
 assert.equal(wdThread._innerHTMLWrites, writesAfterMeta, "repeated raw terminal log ticks must not churn #wd-thread DOM");
 assert.ok(!wdThread.innerHTML.includes("Claude Code v2.4.0") && !wdThread.innerHTML.includes("❯") && !wdThread.innerHTML.includes("██████"), "raw terminal banner/logo/prompt must never leak into chat stream");
 
-// Case 2: Empty structured patch keeps task brief + startup note without flicker
+// Case 2: Empty structured patch keeps folded task brief + startup note without flicker
 es1.emit("reset", {});
 es1.emit("patch", { base: 0, from: 0, msgs: [] });
-assert.ok(wdThread.innerHTML.includes("is-task-brief") && wdThread.innerHTML.includes("wd-startup-note"), "empty structured patch preserves task brief + startup note");
+assert.ok(wdThread.innerHTML.includes("is-task-fold") && wdThread.innerHTML.includes("wd-startup-note"), "empty structured patch preserves task brief + startup note");
 assert.ok(!wdThread.innerHTML.includes("termcard"), "empty structured patch never leaks termcard");
 
 // Case 2b: Language switch ZH -> EN while starting updates startup placeholder copy cleanly
 ctx.window.CollieI18n.setLang("en");
 assert.ok(wdThread.innerHTML.includes("Starting up…"), "EN locale renders Starting up…");
-assert.ok(wdThread.innerHTML.includes("Task prompt"), "EN locale renders Task prompt kicker");
+assert.ok(wdThread.innerHTML.includes("Task brief"), "EN locale renders Task brief kicker");
 ctx.window.CollieI18n.setLang("zh");
 assert.ok(wdThread.innerHTML.includes("正在启动，等待首条输出…"), "switching back to ZH restores Chinese startup copy");
 
@@ -413,7 +413,7 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "no raw termcard above confi
   // Case 8: Standalone #detail (#thread) hides startup raw terminal for live agents, preserves plain shell fallback
   T.setCurrent("w1:p1");
   T.drawFallback(rawBootBanner);
-  assert.ok(getEl("#thread").innerHTML.includes("is-task-brief") && getEl("#thread").innerHTML.includes("wd-startup-note"), "standalone agent detail renders task brief + startup note");
+  assert.ok(getEl("#thread").innerHTML.includes("is-task-fold") && getEl("#thread").innerHTML.includes("wd-startup-note"), "standalone agent detail renders task brief + startup note");
   assert.ok(!getEl("#thread").innerHTML.includes("termcard") && !getEl("#thread").innerHTML.includes("Claude Code v2.4.0"), "standalone agent detail hides raw boot terminal");
 
   T.setCurrent("w3:p1");

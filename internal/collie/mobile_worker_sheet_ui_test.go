@@ -331,9 +331,9 @@ assert.ok(!newRes.body.includes("BLOCKED"), "BLOCKED notes must not leak into th
 assert.ok(!newRes.body.includes("report"), "report notes must not leak into the task bubble");
 assert.ok(!newRes.body.includes("You are worker") && !newRes.body.includes("managed by Collie"), "legacy role wording must stay absent");
 
-// Rendered bubble for the new brief carries the task-brief class and only the task.
+// Rendered bubble for the first brief defaults folded (.is-task-fold, #t20976) and carries only the clean task.
 const newBubbleHtml = T.renderWorkerUserBubble(T.parseUserParts(newBrief), getEl("#wd-thread"), 0, true, newBriefTask);
-assert.ok(newBubbleHtml.includes("is-task-brief"), "new brief bubble gets task-brief class");
+assert.ok(newBubbleHtml.includes("is-task-fold"), "first brief bubble gets folded task-fold class");
 assert.ok(newBubbleHtml.includes("Refactor the worker brief wrapper"), "task text renders in bubble HTML");
 assert.ok(!newBubbleHtml.includes("Local collaboration notes") && !newBubbleHtml.includes("BLOCKED"), "footer must not render in bubble HTML");
 
@@ -385,9 +385,9 @@ assert.ok(batchFollowRes.body.includes("two: update the changelog"), "second fol
 assert.ok(!batchFollowRes.body.includes("#t16320") && !batchFollowRes.body.includes("#t16321"), "all section headers stripped");
 assert.ok(!batchFollowRes.body.includes("follow-ups for this task"), "batch wrap stripped");
 
-// 2d) Rendered bubble uses clean HTML (<strong>, <code>, <ul>/<ol>) with zero raw ** or backticks and zero [spilled
+// 2d) Rendered first-turn bubble defaults folded (.is-task-fold, #t20976) with clean HTML (<strong>, <code>) and zero raw ** or [spilled
 const bubbleHtml = T.renderWorkerUserBubble(T.parseUserParts(spilledEnvelope), getEl("#wd-thread"), 0, true, fullTaskMd);
-assert.ok(bubbleHtml.includes("is-md") && bubbleHtml.includes("is-collapsible") && bubbleHtml.includes("wd-prompt-toggle"));
+assert.ok(bubbleHtml.includes("is-md") && bubbleHtml.includes("is-task-fold") && bubbleHtml.includes("wd-task-fold-head"));
 assert.ok(bubbleHtml.includes("<strong>Zero regressions</strong>"), "bold Markdown must render as <strong>");
 assert.ok(bubbleHtml.includes("<code>pkg/extract/pipeline.go</code>"), "inline code must render as <code>");
 assert.ok(!bubbleHtml.includes("[spilled;") && !bubbleHtml.includes("**Zero regressions**"), "raw Markdown markers and spilled tail must not leak");

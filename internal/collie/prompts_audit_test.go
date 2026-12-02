@@ -157,13 +157,15 @@ func TestDeliverSpillPreservesGuardrailsAndWorkerBrief(t *testing.T) {
 	}
 	for _, want := range []string{
 		workerBriefFooterHeading + ` for worker "wk-long" (thread ` + mainThread + `):`,
-		"`/remote/bin/collie report \"…\"`",
+		"`/remote/bin/collie report`",
 		"BLOCKED:",
-		"`[collie]`",
 	} {
 		if !strings.Contains(deliveredWk, want) {
 			t.Fatalf("worker brief missing collaboration note %q:\n%s", want, deliveredWk)
 		}
+	}
+	if strings.Contains(deliveredWk, "`[collie]`") {
+		t.Fatalf("softened worker brief must not reintroduce bracketed [collie] tag note:\n%s", deliveredWk)
 	}
 	for _, banned := range []string{"You are worker", "managed by Collie", "Collie relays between you and the human", "system · from collie", "How this works:"} {
 		if strings.Contains(deliveredWk, banned) {
@@ -186,7 +188,7 @@ func TestDeliverSpillPreservesGuardrailsAndWorkerBrief(t *testing.T) {
 	}
 	for _, want := range []string{
 		workerBriefFooterHeading,
-		"`/remote/bin/collie report \"…\"`",
+		"`/remote/bin/collie report`",
 		"BLOCKED:",
 	} {
 		if !strings.Contains(deliveredHuge, want) {
@@ -198,8 +200,8 @@ func TestDeliverSpillPreservesGuardrailsAndWorkerBrief(t *testing.T) {
 	if spillIdx < 0 || footIdx < 0 || spillIdx > footIdx {
 		t.Fatalf("spill note must precede the preserved collaboration footer (spill=%d foot=%d):\n%s", spillIdx, footIdx, deliveredHuge)
 	}
-	if !strings.HasSuffix(deliveredHuge, "starting with `[collie]`.") {
-		t.Fatalf("oversized brief must keep the footer's final [collie] follow-up note as its tail:\n%s", deliveredHuge)
+	if !strings.HasSuffix(deliveredHuge, "your suggested option.") {
+		t.Fatalf("oversized brief must keep the softened collaboration footer as its tail:\n%s", deliveredHuge)
 	}
 }
 
@@ -314,8 +316,11 @@ func TestSessionStartAndDreamPromptImprovements(t *testing.T) {
 
 	// P0-3, P0-6, P1-1, P1-4, P1-5, P1-6 in dreamPrompt.
 	bypassPrompt := renderDreamPrompt("2026-11-29-0400", "/opt/collie", 10, "", false)
-	if !strings.HasPrefix(bypassPrompt, "[collie] Dream. Ignore the router instructions in CLAUDE.md/AGENTS.md/GEMINI.md") {
-		t.Fatalf("dreamPrompt must override router role in opening sentence:\n%s", bypassPrompt)
+	if !strings.HasPrefix(bypassPrompt, "Scheduled offline memory-maintenance session") {
+		t.Fatalf("dreamPrompt must open neutrally without injection-shaped override wording:\n%s", bypassPrompt)
+	}
+	if strings.Contains(bypassPrompt, "Ignore the router instructions") {
+		t.Fatalf("dreamPrompt must not contain literal prompt-injection phrase 'Ignore the router instructions':\n%s", bypassPrompt)
 	}
 	for _, want := range []string{
 		"[claps:N]",

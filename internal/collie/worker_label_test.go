@@ -709,12 +709,13 @@ assert.ok(crewHtml.includes('<span class="chip-name">修分页单测</span>'), "
 assert.ok(crewHtml.includes('title="fix-pagination · codex · 工作中 — 修复 TestOrdersPagination 偶发失败"'), "crew chip title must show ASCII name and task summary, got: " + crewHtml);
 assert.ok(crewHtml.includes('<span class="chip-name">plain-worker</span>'), "unlabeled worker in crew strip must fall back to ASCII name");
 
-// 2) Left sidebar worker list prioritizes label, exposes ASCII name & task summary in title, falls back cleanly
+// 2) Left sidebar worker list prioritizes label, omits redundant [Collie 派出] badge (#t20976), exposes ASCII name & task summary in title, falls back cleanly
 T.renderSide();
 const liveHtml = getEl("#live-list").innerHTML;
-assert.ok(liveHtml.includes('>修分页单测</span><span class="by-collie">Collie 派出</span>'), "sidebar row must prioritize worker label");
+assert.ok(liveHtml.includes('>修分页单测</span>'), "sidebar row must prioritize worker label");
+assert.ok(!liveHtml.includes("by-collie") && !liveHtml.includes("Collie 派出"), "sidebar row must omit redundant [Collie 派出] badge");
 assert.ok(liveHtml.includes('title="修分页单测 (fix-pagination) — 修复 TestOrdersPagination 偶发失败"'), "sidebar row title must contain ASCII name and task summary, got: " + liveHtml);
-assert.ok(liveHtml.includes('>plain-worker</span><span class="by-collie">Collie 派出</span>'), "unlabeled sidebar row must fall back to ASCII name");
+assert.ok(liveHtml.includes('>plain-worker</span>'), "unlabeled sidebar row must fall back to ASCII name");
 
 // 3) Worker detail page header shows label + subtle ASCII name subtitle, and hides subtitle when unlabeled
 T.setView("pane");

@@ -163,7 +163,7 @@ func TestWebPairCodeStaleContracts(t *testing.T) {
     'ID:        s.auths.uniqueID("browser", "local-ui-"+d.ID),',
     'Kind:      "browser",',
     'OS:        "node-local-ui",',
-    'writeJSON(w, http.StatusOK, map[string]any{"token": token, "id": dev.ID})',
+    'writeJSON(w, http.StatusOK, map[string]any{"token": token, "id": dev.ID, "cookie_name": s.cookieName()})',
   ]) {
     assert.ok(hubGo.includes(s), "hub.go missing pair/SSO contract: " + s);
   }
@@ -184,8 +184,9 @@ func TestWebPairCodeStaleContracts(t *testing.T) {
     "func (p *localUIProxy) shouldBootstrap(r *http.Request) bool",
     'if r.URL.Path != "/" && r.URL.Path != "/index.html" {',
     'if !strings.Contains(r.Header.Get("Accept"), "text/html") {',
-    'if _, err := r.Cookie(cookieName); err == nil {',
-    "return isLoopbackHost(r.Host)",
+    'if c, err := r.Cookie(cn); err == nil && c.Value != "" {',
+    "if !isLoopbackHost(r.Host) {",
+    "/api/local-ui/restore",
     'http.SetCookie(w, &http.Cookie{',
     "HttpOnly: true,",
     "SameSite: http.SameSiteLaxMode,",

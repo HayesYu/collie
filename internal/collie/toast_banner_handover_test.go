@@ -268,11 +268,13 @@ const appSrc = fs.readFileSync("web/app.js", "utf8");
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 
-// 1) CSS contracts: toast top clearance via --toast-top & calm handover bar style
+// 1) CSS contracts: unified top-center .toasts clearance via --toast-top & calm handover bar style
 for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
-  assert.ok(css.includes("inset: var(--toast-top, 78px) 20px auto auto;"), name + ": desktop .toasts must honor --toast-top");
-  assert.ok(css.includes("inset: var(--toast-top, 72px) auto auto calc("), name + ": wide notes .toasts must honor --toast-top");
-  assert.ok(css.includes("inset: max(var(--toast-top, 0px), calc(72px + env(safe-area-inset-top))) 12px auto 12px;"), name + ": mobile .toasts must honor --toast-top + safe-area");
+  assert.ok(css.includes("inset: var(--toast-top, 72px) auto auto 50%;"), name + ": desktop .toasts must anchor top-center honoring --toast-top");
+  assert.ok(/\.toasts\s*\{[^}]*transform:\s*translateX\(-50%\);[^}]*align-items:\s*center;/s.test(css), name + ": desktop .toasts must center via translateX(-50%) and align-items: center");
+  assert.ok(!css.includes("body.collie-has-notes .toasts"), name + ": .toasts must not split anchors between top-right and body.collie-has-notes");
+  assert.ok(!css.includes("body.side-collapsed .toasts"), name + ": .toasts must not jump when sidebar collapses");
+  assert.ok(css.includes("inset: max(var(--toast-top, 0px), calc(72px + env(safe-area-inset-top))) 12px auto 12px;\n    transform: none;"), name + ": mobile .toasts must honor --toast-top + safe-area and reset translateX");
   assert.match(css, /\.toasts\[popover\]\s*\{[^}]*transition:\s*opacity \.16s ease, top \.16s ease, display \.16s ease;\s*transition-behavior:\s*allow-discrete;/, name + ": .toasts[popover] must declare transition-behavior separately after transition");
   assert.ok(css.includes(".router-pending-bar.is-handover"), name + ": handover pending bar skin must exist");
   assert.ok(css.includes(".router-pending-bar.is-handover .dot.working::after"), name + ": handover pending bar must render concentric spinner");

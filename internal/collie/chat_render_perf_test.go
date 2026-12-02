@@ -164,8 +164,23 @@ func TestStaticGzipNegotiationAndBudget(t *testing.T) {
 	// ~660.7 KB total) landed, and to 700 KB after the Worker drawer 3-layer
 	// conversation flow + vertical execution timeline + CoT & Unified Diff
 	// inspection UI landed (~685.9 KB gzipped across the five first-screen
-	// assets); it still rejects any accidental vendor/eager asset regression.
-	const maxBudgetBytes = 700 * 1024
+	// assets), and to 720 KB after Worker CoT v2 cardless micro-viewport +
+	// in-place keyed stream reconciliation (#t20976/#t21066), Main Chat Natural
+	// Adoption (#t21010), and iPad drawer/scrim unification (#t21025/#t21041)
+	// landed (~706 KB gzipped across the five first-screen assets), and to
+	// 740 KB after Polish Batch 3 (Worker drawer minimalist immersion + floating
+	// execution-plan overlay + interjection/inline image paste, cross-day
+	// hairlines, dual-state launch modal, default Topics tab, P0-A/P0-B sidebar
+	// jank root fix, keyed ask-card in-place patching, and offline upload Hub
+	// fallback, ~729 KB gzipped), and to 780 KB after the v0.3.33 UI polish
+	// batch (slim Pals modal + steady GPU tab motion, custom.css hook, model
+	// picker sync, quiet sidebar automation nav, humanized inbox source labels,
+	// minimalist topic unread dot + cleaned topic list summary, worker error
+	// card noise suppression, inline reply jitter + attachment flash fix, and
+	// desktop portrait worker drawer twitch/backfill/boot polish, ~756 KB
+	// gzipped across the five first-screen assets); it still rejects any
+	// accidental vendor/eager asset regression.
+	const maxBudgetBytes = 780 * 1024
 	if totalGzBytes > maxBudgetBytes {
 		t.Fatalf("first-screen gzipped transfer = %d bytes (%.1f KB), exceeds %d KB budget", totalGzBytes, float64(totalGzBytes)/1024, maxBudgetBytes/1024)
 	}

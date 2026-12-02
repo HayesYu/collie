@@ -46,7 +46,10 @@ type localUIProxy struct {
 	exchangeMu sync.Mutex // serializes token exchange (single-flight)
 	mu         sync.Mutex
 	uiToken    string // cached browser session token, persisted in node.json
+	cookieName string // hub-scoped cookie name reported by /api/node/local-session
 }
+
+var errLocalUINodeUnauthorized = errors.New("node identity rejected by hub")
 
 func newLocalUIProxy(hub, machineTok, uiToken string, target *url.URL) *localUIProxy {
 	p := &localUIProxy{
@@ -80,27 +83,78 @@ func newLocalUIProxy(hub, machineTok, uiToken string, target *url.URL) *localUIP
 	return p
 }
 
+func (p *localUIProxy) targetCookieName() string {
+	p.mu.Lock()
+	cn := p.cookieName
+	p.mu.Unlock()
+	if cn != "" {
+		return cn
+	}
+	return cookieName
+}
+
+func (p *localUIProxy) setSessionCookie(w http.ResponseWriter, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     p.targetCookieName(),
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(localUICookieMaxAge / time.Second),
+		Expires:  time.Now().Add(localUICookieMaxAge),
+	})
+}
+
 // ServeHTTP bootstraps a loopback browser session for a fresh HTML navigation
-// that carries no Collie cookie, then forwards the request to the hub.
+// that carries no matching hub cookie, handles loopback silent restore, then
+// forwards all other requests to the hub.
 func (p *localUIProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/api/local-ui/restore" {
+		p.handleLocalRestore(w, r)
+		return
+	}
 	if p.shouldBootstrap(r) {
 		if tok, err := p.exchangeUIToken(r.Context()); err != nil {
 			// Degrade to the ordinary login/pair gate rather than failing the page.
 			log.Printf("本机界面：免配对会话换取失败，回退到配对/登录页：%v", err)
 		} else if tok != "" {
-			http.SetCookie(w, &http.Cookie{
-				Name:     cookieName,
-				Value:    tok,
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteLaxMode,
-				MaxAge:   int(localUICookieMaxAge / time.Second),
-				Expires:  time.Now().Add(localUICookieMaxAge),
-			})
+			p.setSessionCookie(w, tok)
 			log.Printf("本机界面：已为 %s 完成免配对会话", r.RemoteAddr)
 		}
 	}
 	p.proxy.ServeHTTP(w, r)
+}
+
+// handleLocalRestore lets the SPA silently recover its HttpOnly session cookie
+// on loopback local_ui without ever exposing the token to JavaScript.
+func (p *localUIProxy) handleLocalRestore(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !isLoopbackHost(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "loopback required"})
+		return
+	}
+	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+		u, err := url.Parse(orig)
+		if err != nil || !isLoopbackHost(u.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "loopback origin required"})
+			return
+		}
+	}
+	tok, err := p.exchangeUIToken(r.Context())
+	if err != nil {
+		if errors.Is(err, errLocalUINodeUnauthorized) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	if tok == "" {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "empty ui session token"})
+		return
+	}
+	p.setSessionCookie(w, tok)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // shouldBootstrap limits the passwordless exchange to top-level HTML
@@ -117,10 +171,21 @@ func (p *localUIProxy) shouldBootstrap(r *http.Request) bool {
 	if !strings.Contains(r.Header.Get("Accept"), "text/html") {
 		return false
 	}
-	if _, err := r.Cookie(cookieName); err == nil {
-		return false // browser already holds a session cookie
+	if !isLoopbackHost(r.Host) {
+		return false
 	}
-	return isLoopbackHost(r.Host)
+	p.mu.Lock()
+	cn := p.cookieName
+	p.mu.Unlock()
+	if cn == "" {
+		// Haven't learned this hub's instance-scoped cookie name yet; run the
+		// reuse-friendly exchange so a foreign hub's cookie cannot block SSO.
+		return true
+	}
+	if c, err := r.Cookie(cn); err == nil && c.Value != "" {
+		return false // browser already holds a session cookie for this hub
+	}
+	return true
 }
 
 // exchangeUIToken calls the hub's node-local-session endpoint with the node's
@@ -148,11 +213,21 @@ func (p *localUIProxy) exchangeUIToken(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	var out struct {
-		Token string `json:"token"`
-		Error string `json:"error"`
+		Token      string `json:"token"`
+		CookieName string `json:"cookie_name"`
+		Error      string `json:"error"`
 	}
 	if json.Unmarshal(raw, &out) != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			return "", fmt.Errorf("%w: hub returned 401", errLocalUINodeUnauthorized)
+		}
 		return "", fmt.Errorf("hub returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		if out.Error != "" {
+			return "", fmt.Errorf("%w: %s", errLocalUINodeUnauthorized, out.Error)
+		}
+		return "", errLocalUINodeUnauthorized
 	}
 	if resp.StatusCode != http.StatusOK || out.Token == "" {
 		if out.Error != "" {
@@ -160,8 +235,13 @@ func (p *localUIProxy) exchangeUIToken(ctx context.Context) (string, error) {
 		}
 		return "", fmt.Errorf("hub returned status %d", resp.StatusCode)
 	}
+	cn := strings.TrimSpace(out.CookieName)
+	if cn == "" {
+		cn = cookieName
+	}
 	p.mu.Lock()
 	p.uiToken = out.Token
+	p.cookieName = cn
 	p.mu.Unlock()
 	if existing != out.Token {
 		persistNodeUIToken(out.Token)

@@ -1054,10 +1054,15 @@ func TestPeerPermanentCardResetAndLegacyCompat(t *testing.T) {
 		t.Fatalf("reset=true must rotate card secret: old=%s new=%s", card1.Code, card3.Code)
 	}
 
-	// Old card1 must now be rejected with 401.
+	// Old card1 must now be rejected by the remote peer, and our local hub must
+	// translate remote 401 to 502 Bad Gateway so the owner's browser never treats
+	// a remote peer auth error as a local session revocation.
 	resp, raw := hubB.doOwner("POST", "/api/super/peers/pair", map[string]any{"invite_code": card1.JoinURL})
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("reset card old link expected 401, got %d: %s", resp.StatusCode, raw)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("reset card old link expected 502 (mapped from remote 401), got %d: %s", resp.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), "名片密钥无效或已重置") {
+		t.Fatalf("reset card old link expected remote rejection detail, got: %s", raw)
 	}
 
 	// Legacy expired invite (exp in the past) must still be rejected by decodePeerInvite.
@@ -1718,7 +1723,8 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 		t.Fatalf("expected peer protocol_ver=2 on B, got %+v", listB.Peers)
 	}
 
-	// 1) Send assist, fyi, and legacy handoff alias A -> B; verify receipts & canonical inbound kinds.
+	// 1) Send assist, fyi, and legacy handoff alias A -> B; verify clean human-readable receipts & canonical inbound kinds
+	// without exposing ASCII topic slugs or latency ms in main-timeline gray event bars.
 	sendCases := []struct {
 		kind        string
 		topic       string
@@ -1727,9 +1733,9 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 		wantReceipt string
 		wantInbound string
 	}{
-		{"assist", "orders-gap", "补跑昨日分区", "请核验并补跑 orders_v2 昨日分区", "已发协助给Bob的边牧（#orders-gap", "发来协助（#orders-gap"},
-		{"handoff", "upstream-ready", "上游产物就绪", "产物已落在 /shared/out/20261129.parquet", "已发协助给Bob的边牧（#upstream-ready", "发来协助（#upstream-ready"},
-		{"fyi", "api-schema", "字段切 work_id", "下周一 legacy_id 改 work_id", "已发知会给Bob的边牧（#api-schema", "发来知会（#api-schema"},
+		{"assist", "orders-gap", "补跑昨日分区", "请核验并补跑 orders_v2 昨日分区", "已发协助给 Bob的边牧：补跑昨日分区", "Alice的边牧发来协助：补跑昨日分区"},
+		{"handoff", "upstream-ready", "上游产物就绪", "产物已落在 /shared/out/20261129.parquet", "已发协助给 Bob的边牧：上游产物就绪", "Alice的边牧发来协助：上游产物就绪"},
+		{"fyi", "api-schema", "字段切 work_id", "下周一 legacy_id 改 work_id", "已发知会给 Bob的边牧：字段切 work_id", "Alice的边牧发来知会：字段切 work_id"},
 	}
 	for _, tc := range sendCases {
 		resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
@@ -1742,17 +1748,37 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 		if resp.StatusCode != 200 {
 			t.Fatalf("send %s failed: %d %s", tc.kind, resp.StatusCode, raw)
 		}
+		var sendRes PeerSendResult
+		if err := json.Unmarshal(raw, &sendRes); err != nil {
+			t.Fatalf("decode send %s result: %v", tc.kind, err)
+		}
+		if sendRes.TopicID != tc.topic || sendRes.LatencyMs < 0 {
+			t.Fatalf("underlying send result must preserve topic_id & latency_ms: %+v", sendRes)
+		}
 		hubA.sup.mu.Lock()
 		lastA := hubA.sup.st.Entries[len(hubA.sup.st.Entries)-1]
 		hubA.sup.mu.Unlock()
-		if !strings.Contains(lastA.Text, tc.wantReceipt) {
-			t.Fatalf("outbound receipt for %s = %q, want substring %q", tc.kind, lastA.Text, tc.wantReceipt)
+		if lastA.Text != tc.wantReceipt {
+			t.Fatalf("outbound receipt for %s = %q, want %q", tc.kind, lastA.Text, tc.wantReceipt)
+		}
+		if strings.Contains(lastA.Text, "#"+tc.topic) || strings.Contains(lastA.Text, "ms）") {
+			t.Fatalf("outbound receipt must not leak topic slug or latency ms: %q", lastA.Text)
 		}
 		hubB.sup.mu.Lock()
 		lastB := hubB.sup.st.Entries[len(hubB.sup.st.Entries)-1]
 		hubB.sup.mu.Unlock()
-		if !strings.Contains(lastB.Text, tc.wantInbound) {
-			t.Fatalf("inbound event for %s = %q, want substring %q", tc.kind, lastB.Text, tc.wantInbound)
+		if lastB.Text != tc.wantInbound {
+			t.Fatalf("inbound event for %s = %q, want %q", tc.kind, lastB.Text, tc.wantInbound)
+		}
+		if strings.Contains(lastB.Text, "#"+tc.topic) {
+			t.Fatalf("inbound event must not leak topic slug: %q", lastB.Text)
+		}
+		// Underlying peer_messages table on both hubs must still persist topic_id intact.
+		if recA, err := hubA.sup.peers.findPeerMessage(sendRes.MsgID); err != nil || recA == nil || recA.TopicID != tc.topic {
+			t.Fatalf("hubA peer_messages lost topic_id %q: err=%v rec=%+v", tc.topic, err, recA)
+		}
+		if recB, err := hubB.sup.peers.findPeerMessage(sendRes.MsgID); err != nil || recB == nil || recB.TopicID != tc.topic {
+			t.Fatalf("hubB peer_messages lost topic_id %q: err=%v rec=%+v", tc.topic, err, recB)
 		}
 	}
 
@@ -1771,7 +1797,7 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 	hubA.sup.mu.Lock()
 	ackReceiptA := hubA.sup.st.Entries[len(hubA.sup.st.Entries)-1].Text
 	hubA.sup.mu.Unlock()
-	if !strings.Contains(ackReceiptA, "已发回执给Bob的边牧（#api-schema") || !strings.Contains(ackReceiptA, "已收到") {
+	if ackReceiptA != "已发回执给 Bob的边牧：已收到" {
 		t.Fatalf("unexpected outbound ack receipt: %q", ackReceiptA)
 	}
 	hubB.sup.mu.Lock()
@@ -1782,7 +1808,7 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 	if notifyAfterAck != notifyBeforeAck {
 		t.Fatalf("ack must NOT queue Feishu/webhook notification: before=%d after=%d", notifyBeforeAck, notifyAfterAck)
 	}
-	if ackTrigB.Status != "done" || ackTrigB.Action != "notify" || ackEntryB.Role != "event" || !strings.Contains(ackEntryB.Text, "回执（#api-schema）：已收到") {
+	if ackTrigB.Status != "done" || ackTrigB.Action != "notify" || ackEntryB.Role != "event" || ackEntryB.Text != "Alice的边牧回执：已收到" {
 		t.Fatalf("unexpected inbound ack state: trig=%+v entry=%+v", ackTrigB, ackEntryB)
 	}
 
@@ -2054,13 +2080,16 @@ func TestPeerV2NotifyNoteSanitizationFoldingAndMemory(t *testing.T) {
 			t.Fatalf("notify note leaked unsafe token %q:\n%s", banned, noteEntry.Text)
 		}
 	}
-	for _, want := range []string{"发来知会（#orders\\-v2）", "仅留便签，未自动查证", "legacy\\_id", "work\\_id"} {
+	for _, want := range []string{"**Alice的边牧** 发来知会 · *仅留便签，未自动查证*", "legacy\\_id", "work\\_id"} {
 		if !strings.Contains(noteEntry.Text, want) {
 			t.Fatalf("notify note missing expected sanitized content %q:\n%s", want, noteEntry.Text)
 		}
 	}
-	// Away batch notice carries plain summary without <at> or <details>.
-	if noticeNeedsFeishuMention(noteNotice) || strings.Contains(noteNotice.text, "<details") || !strings.Contains(noteNotice.text, "仅留便签") {
+	if strings.Contains(noteEntry.Text, "#orders") {
+		t.Fatalf("notify note header must not leak topic slug:\n%s", noteEntry.Text)
+	}
+	// Away batch notice carries plain summary without <at>, <details>, or topic slug.
+	if noticeNeedsFeishuMention(noteNotice) || strings.Contains(noteNotice.text, "<details") || !strings.Contains(noteNotice.text, "Alice的边牧发来知会（仅留便签）：") || strings.Contains(noteNotice.text, "#orders") {
 		t.Fatalf("unexpected notify away notice: %+v", noteNotice)
 	}
 
@@ -2099,5 +2128,81 @@ func TestPeerV2NotifyNoteSanitizationFoldingAndMemory(t *testing.T) {
 	onlyScriptMD, _ := buildPeerNotifyNote(&Peer{ID: "a", Name: "Alice"}, "fyi", "empty-body", "", "<script>alert(1)</script><img src=x onerror=y>")
 	if !strings.Contains(onlyScriptMD, "原文仅含已过滤标签") || strings.Contains(onlyScriptMD, "alert") {
 		t.Fatalf("script-only notify payload mismatch:\n%s", onlyScriptMD)
+	}
+}
+
+func TestPeerEventCopyCleanFormatAndFYIFallback(t *testing.T) {
+	t.Parallel()
+
+	// Inbound summaries: ASCII-ending names get a natural space before CJK verbs; CJK-ending names stay compact.
+	if got := formatPeerInboundSummary("林晓的 Collie", "fyi", "更新接口文档"); got != "林晓的 Collie 发来知会：更新接口文档" {
+		t.Fatalf("inbound CJK+ASCII = %q", got)
+	}
+	if got := formatPeerInboundSummary("Bob 的 Collie", "ask", "核对昨日指标"); got != "Bob 的 Collie 发来协查：核对昨日指标" {
+		t.Fatalf("inbound ASCII+ASCII = %q", got)
+	}
+	if got := formatPeerInboundSummary("小王的边牧", "assist", "补跑分区"); got != "小王的边牧发来协助：补跑分区" {
+		t.Fatalf("inbound CJK+CJK = %q", got)
+	}
+	if got := formatPeerInboundSummary("Alice", "reply", "已查清"); got != "Alice 发来回信：已查清" {
+		t.Fatalf("inbound pure ASCII = %q", got)
+	}
+
+	// Inbound acks: preserve custom subject or default to 已收到, zero #slug.
+	if got := formatPeerAckSummary("林晓的 Collie", "收到只读干跑进展"); got != "林晓的 Collie 回执：收到只读干跑进展" {
+		t.Fatalf("ack custom subject = %q", got)
+	}
+	if got := formatPeerAckSummary("林晓的 Collie", ""); got != "林晓的 Collie 回执：已收到" {
+		t.Fatalf("ack default subject = %q", got)
+	}
+	if got := formatPeerAckSummary("小王的边牧", ""); got != "小王的边牧回执：已收到" {
+		t.Fatalf("ack CJK name = %q", got)
+	}
+
+	// Outbound receipts: CJK-starting names stay compact after 给, ASCII-starting names get a space; zero #slug / ms.
+	if got := formatPeerOutboundReceipt("fyi", "林晓的 Collie", "更新接口文档", false); got != "已发知会给林晓的 Collie：更新接口文档" {
+		t.Fatalf("outbound CJK start = %q", got)
+	}
+	if got := formatPeerOutboundReceipt("fyi", "林晓的 Collie", "更新接口文档", true); got != "已发知会给林晓的 Collie（已暂存，待上线送达）：更新接口文档" {
+		t.Fatalf("outbound CJK start queued = %q", got)
+	}
+	if got := formatPeerOutboundReceipt("ask", "Bob 的 Collie", "核对昨日指标", false); got != "已发协查给 Bob 的 Collie：核对昨日指标" {
+		t.Fatalf("outbound ASCII start = %q", got)
+	}
+	if got := formatPeerOutboundReceipt("reply", "Alice", "已查清", true); got != "已回信给 Alice（已暂存，待上线送达）：已查清" {
+		t.Fatalf("outbound ASCII start queued = %q", got)
+	}
+	if got := formatPeerOutboundReceipt("ack", "林晓的 Collie", "", false); got != "已发回执给林晓的 Collie：已收到" {
+		t.Fatalf("outbound ack default = %q", got)
+	}
+
+	// Notify-mode peer note omits #topic from both main-chat markdown header and Feishu away summary.
+	noteMD, awaySum := buildPeerNotifyNote(&Peer{ID: "lin", Name: "林晓的 Collie"}, "fyi", "schema-sync", "字段迁移", "legacy_id 改 work_id")
+	if strings.Contains(noteMD, "#schema") || !strings.HasPrefix(noteMD, "**林晓的 Collie** 发来知会 · *仅留便签，未自动查证*") {
+		t.Fatalf("unexpected notify noteMD:\n%s", noteMD)
+	}
+	if strings.Contains(awaySum, "#schema") || !strings.HasPrefix(awaySum, "林晓的 Collie 发来知会（仅留便签）：") {
+		t.Fatalf("unexpected notify awaySum: %q", awaySum)
+	}
+
+	// Super.peerReplyMetaLocked fallback (when triggers are absent) must recognize both new and legacy FYI events,
+	// without falsely matching "发来知会：" inside a non-FYI subject.
+	sp := newTestPeerHub(t, "lin").sup
+	sp.mu.Lock()
+	eNewFYI := sp.addEntryLocked("event", mainThread, "林晓的 Collie 发来知会：字段迁移", "peer:lin:schema-sync", "info")
+	eOldFYI := sp.addEntryLocked("event", mainThread, "小王的边牧发来知会（#schema-sync）：字段迁移", "peer:wang:schema-sync", "info")
+	eAskWithFYISub := sp.addEntryLocked("event", mainThread, "Alice 发来协查：对方发来知会：请核对", "peer:alice:check", "info")
+	ref1, sup1 := sp.peerReplyMetaLocked("", &Quote{Entry: eNewFYI.ID})
+	ref2, sup2 := sp.peerReplyMetaLocked("", &Quote{Entry: eOldFYI.ID})
+	ref3, sup3 := sp.peerReplyMetaLocked("", &Quote{Entry: eAskWithFYISub.ID})
+	sp.mu.Unlock()
+	if ref1 != "peer:lin:schema-sync" || !sup1 {
+		t.Fatalf("new FYI fallback: ref=%q suppress=%v", ref1, sup1)
+	}
+	if ref2 != "peer:wang:schema-sync" || !sup2 {
+		t.Fatalf("legacy FYI fallback: ref=%q suppress=%v", ref2, sup2)
+	}
+	if ref3 != "peer:alice:check" || sup3 {
+		t.Fatalf("ask with FYI in subject must not suppress mention: ref=%q suppress=%v", ref3, sup3)
 	}
 }

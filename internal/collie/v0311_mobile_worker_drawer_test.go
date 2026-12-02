@@ -190,7 +190,7 @@ const ctx = {
   localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
   matchMedia: (q) => ({
     matches: (q.includes("max-width: 760px") && ctx.innerWidth <= 760)
-      || (q.includes("max-width: 1180px") && ctx.innerWidth <= 1180),
+      || (q.includes("max-width: 1280px") && ctx.innerWidth <= 1280),
     addEventListener() {},
   }),
   getComputedStyle: (el) => ({ getPropertyValue: (k) => el?.style?.getPropertyValue?.(k) || "" }),

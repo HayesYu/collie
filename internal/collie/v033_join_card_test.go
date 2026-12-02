@@ -31,7 +31,8 @@ assert.ok(joinHtml.includes('mode: "no-cors"') && joinHtml.includes("PROBE_TIMEO
 assert.ok(!/fetch\(\s*["']https?:\/\//.test(joinHtml), "join page fetch must target computed loopback bases, never hard-coded remote URLs");
 assert.ok(joinHtml.includes("curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh"), "join probe guide includes the official installer command");
 assert.ok(idxHtml.includes('id="peer-req-bar"'), "main chat must include #peer-req-bar notification bar");
-assert.ok(cssSrc.includes(".th-pop-preview") && cssSrc.includes("display: none;"), "threads side card aligns to clean 2-line white-paper list");
+const thPreviewRule = (cssSrc.match(/\.th-pop-preview\s*\{[^}]*\}/) || [""])[0];
+assert.ok(thPreviewRule.includes("display: block;") && !thPreviewRule.includes("display: none") && thPreviewRule.includes("text-overflow: ellipsis;"), "threads side card surfaces clean single-line .th-pop-preview");
 
 // 2) Runtime Web UI tests for /join/# extraction, QR URL, ?peer_invite= auto-open & URL stripping
 function makeClassList() {

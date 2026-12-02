@@ -171,6 +171,39 @@ assert.ok(up.attHtml.includes('class="att"') && up.attHtml.includes("notes.txt")
 const ut = T.userText("同步看 https://example.com/spec 和 /tmp/demo.go");
 assert.ok(ut.includes('class="url" href="https://example.com/spec"') && ut.includes('data-path="/tmp/demo.go"'), "thread drawer userText linkifies both URL and file path");
 
+// 2c) Local daemon/system filenames & paths (.plist, .service, .sock, etc.) must NEVER
+// become clickable <a> links or compact chips in assistant/user bubbles or inline code,
+// so shell commands stay verbatim and directly selectable/copyable.
+assert.ok(demoAppSrc.includes("isNonLinkLocalPath") && demoAppSrc.includes("isNonUrlLocalHost"), "docs/demo/app.js must be synced with local non-link path & URL host guards");
+for (const sample of [
+  "com.collie.node.plist",
+  "~/Library/LaunchAgents/com.collie.node.plist",
+  "/Users/alice/Library/LaunchAgents/com.collie.hub.plist",
+  "launchctl unload ~/Library/LaunchAgents/com.collie.node.plist",
+  "launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.collie.node.plist",
+  "~/Library/LaunchAgents/com.collie.node.plist:12",
+  "systemctl --user restart ~/.config/systemd/user/collie-node.service",
+  "ls -l ~/.config/herdr/herdr.sock /tmp/app.lock /usr/local/lib/libdemo.dylib",
+  "http://com.collie.node.plist",
+  "https://config.yaml",
+]) {
+  const mdOut = T.md(sample);
+  const userOut = T.parseUserParts(sample).textHtml;
+  const drawerOut = T.userText(sample);
+  assert.ok(!mdOut.includes("<a "), "md() must not wrap local/non-URL string in <a>: " + sample + " => " + mdOut);
+  assert.ok(!userOut.includes("<a "), "parseUserParts() must not wrap local/non-URL string in <a>: " + sample + " => " + userOut);
+  assert.ok(!drawerOut.includes("<a "), "userText() must not wrap local/non-URL string in <a>: " + sample + " => " + drawerOut);
+}
+const codePlist = T.md("检查 ` + "`~/Library/LaunchAgents/com.collie.node.plist`" + ` 和 ` + "`com.collie.node.plist`" + ` 以及 ` + "`http://com.collie.node.plist`" + `。");
+assert.ok(!codePlist.includes("<a "), "inline code .plist paths/hosts must stay plain <code> without <a>: " + codePlist);
+assert.ok(codePlist.includes("<code>~/Library/LaunchAgents/com.collie.node.plist</code>"), "inline code .plist path stays verbatim for copying");
+
+// Real URLs (including .pl ccTLD, .local mDNS, and URLs whose path ends with .plist) stay clickable.
+const validUrls = T.md("链接 https://example.pl/docs 、 http://macbook.local:7788 和 https://example.com/files/com.collie.node.plist 。");
+assert.ok(validUrls.includes('href="https://example.pl/docs"'), "real .pl ccTLD URL stays clickable: " + validUrls);
+assert.ok(validUrls.includes('href="http://macbook.local:7788"'), ".local URL stays clickable: " + validUrls);
+assert.ok(validUrls.includes('href="https://example.com/files/com.collie.node.plist"'), "real URL with .plist path segment stays clickable: " + validUrls);
+
 console.log("ALL_INLINE_LINKS_POLISH_TESTS_PASSED");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

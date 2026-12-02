@@ -1260,6 +1260,9 @@ func (s *Server) launchRemoteNodeAgent(ctx context.Context, machine, kind, name,
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out)
 	paneID = join(out.PaneID, machine)
 	wsID = join(out.WorkspaceID, machine)
+	if paneID != "" && name != "" && s.herdr != nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted) {
+		s.herdr.Remember(paneID, name)
+	}
 	if resp.StatusCode == http.StatusAccepted {
 		return paneID, wsID, &HerdrError{Code: "agent_not_ready", Message: orStr(out.Warning, kind+" blocked on startup")}
 	}

@@ -191,6 +191,10 @@
       "login.pairFailed": "配对失败",
       "login.badToken": "令牌不对",
       "login.logoutConfirm": "确定退出当前浏览器的登录状态吗？",
+      "boot.offlineTitle": "正在重新连接 Collie…",
+      "boot.offlineDesc": "服务可能正在重启或网络瞬断，稍后将自动恢复，无需重新登录。",
+      "boot.retryNow": "立即重试",
+      "boot.toLogin": "切换到登录页",
 
       // ── Status & effort labels
       "st.idle": "空闲",
@@ -226,6 +230,11 @@
       "src.chat": "对话",
       "src.timer": "定时",
       "src.system": "Collie",
+      "src.peer": "好狗友",
+      "src.feishu": "飞书",
+      "src.dingtalk": "钉钉",
+      "src.wecom": "企业微信",
+      "src.webhook": "Webhook",
       "effort.off": "关闭",
       "effort.none": "关闭",
       "effort.minimal": "最低",
@@ -248,7 +257,7 @@
       "side.expand": "展开侧栏",
       "side.expandKey": "展开侧栏 (⌘\\)",
       "side.brandHome": "回到 Collie 主会话",
-      "side.newAgent": "新建 Agent",
+      "side.newAgent": "新建或派活",
       "side.primaryNav": "主导航",
       "side.railNav": "快捷窄轨",
       "side.chatCollie": "和 Collie 对话",
@@ -287,6 +296,9 @@
       "side.autoPeerReqTip": "收到 {n} 条狗友申请，点击去审批",
       "side.autoIntCount": "{n} 接入",
       "side.autoTimerCount": "{n} 定时",
+      "side.autoTipConnected": "已连通 {n} 项",
+      "side.autoTipTimers": "{n} 个定时",
+      "side.autoTipIdle": "管理记忆、定时与接入",
       "side.autoTip": "自动化 · {text}",
       "side.pendingCount": "{n} 条待处理",
       "side.unreadCount": "{n} 条未读",
@@ -409,24 +421,24 @@
       "collie.pausedToast": "已暂停投递",
       "collie.welcomeTitle": "一个入口，管一群 agent",
       "collie.welcomeDesc": "把事情告诉 Collie。它会理解上下文、拆好活，交给 Claude、Codex、Antigravity 或 Cursor 在你的机器上并行去做，只在需要你决定或验收时出声。",
-      "collie.idea1Text": "看一下 ~/agent-workspace 里最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。",
-      "collie.idea1Label": "并行检查三个项目的测试",
-      "collie.idea2Text": "每天早上 9 点帮我看一下各个任务的进展，有卡住的就告诉我。",
-      "collie.idea2Label": "每天 9 点汇报进展",
-      "collie.idea3Text": "以后 GitHub 上有人评论 @collie 的 issue，就派一个 agent 去复现，确认后再告诉我。",
-      "collie.idea3Label": "把 GitHub 评论变成任务",
+      "collie.idea1Text": "帮我同时做两件事：一边看当前项目最近的改动和未解决的报错，一边查一下待办里今天最紧要的事项，两路做完合一份简短结论给我。",
+      "collie.idea1Label": "同时查两件事，把结论合给我",
+      "collie.idea2Text": "帮我打开每天早上 9 点的 30 秒晨报：只汇总还在推进的事、刚做完的结论和需要我拍板的项，没事就别打扰我。",
+      "collie.idea2Label": "每天 9 点给我发 30 秒晨报",
+      "collie.idea3Text": "记住两条我的习惯，写进长期记忆：以后汇报先给结论再给细节；改完代码先自己跑验证，没把握的改动先问我再动手。",
+      "collie.idea3Label": "记住我的规矩，以后照着办",
       // #t16604 Style A — 居中无框轻量引导（空会话 / 引擎未就绪 / 启动失败）
       "collie.onb.readyPrefix": "Collie 已就绪",
       "collie.onb.switchHint": "换引擎",
       "collie.onb.readySub": "当前使用 {model}。直接发一句话，它会理解上下文并在本机并行推进。",
       "collie.onb.readySubNoModel": "已检测到本机可用引擎。直接发一句话，它会理解上下文并在本机并行推进。",
       "collie.onb.ideasAria": "一键开聊示例",
-      "collie.onb.idea1Label": "并行检查最近三个项目的测试状态",
-      "collie.onb.idea1Prompt": "看一下工作区里最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。",
-      "collie.onb.idea2Label": "每天早上 9 点帮我巡检任务进展",
-      "collie.onb.idea2Prompt": "每天早上 9 点帮我看一下各个任务的进展，有卡住的就告诉我。",
-      "collie.onb.idea3Label": "把今天的待办拆出可并行的事项",
-      "collie.onb.idea3Prompt": "帮我把今天的待办按优先级理顺，拆出可以并行交给 agent 做的部分。",
+      "collie.onb.idea1Label": "同时查两件事，把结论合给我",
+      "collie.onb.idea1Prompt": "帮我同时做两件事：一边看当前项目最近的改动和未解决的报错，一边查一下待办里今天最紧要的事项，两路做完合一份简短结论给我。",
+      "collie.onb.idea2Label": "每天 9 点给我发 30 秒晨报",
+      "collie.onb.idea2Prompt": "帮我打开每天早上 9 点的 30 秒晨报：只汇总还在推进的事、刚做完的结论和需要我拍板的项，没事就别打扰我。",
+      "collie.onb.idea3Label": "记住我的规矩，以后照着办",
+      "collie.onb.idea3Prompt": "记住两条我的习惯，写进长期记忆：以后汇报先给结论再给细节；改完代码先自己跑验证，没把握的改动先问我再动手。",
       "collie.onb.pickTitle": "选一个本机引擎，马上开始",
       "collie.onb.pickSub": "检测到 {n} 个本机可用引擎，直接复用现有登录凭据，不会改动原配置。",
       "collie.onb.pickAria": "选择本机 CLI 引擎",
@@ -680,6 +692,9 @@
       "notes.agentBlocked": "Agent 等确认",
       "notes.pendingPrefix": "待处理，",
       "notes.decisionPrefix": "待拍板，",
+      "notes.unreadPrefix": "未读，",
+      "notes.btnPendingAria": "{label}（有待处理话题）",
+      "notes.btnUnreadAria": "{label}（有未读话题）",
 
       "drawer.gripTitle": "拖动调整宽度",
       "drawer.widen": "拓宽抽屉",
@@ -895,6 +910,7 @@
       "mem.importModeMerge": "合并导入",
       "mem.importModeReplace": "覆盖导入",
       "mem.importBackupSuffix": "（原记忆已备份为 {backup}）",
+      "mem.importPeersSuffix": "（含 {n} 位好狗友配对配置）",
       "mem.importSuccess": "已{mode} {n} 个记忆文件{backup}",
       "mem.importNetErr": "网络异常，请稍后重试",
 
@@ -989,6 +1005,15 @@
       "inbox.emptyAll": "收件箱是空的",
       "inbox.subbedToast": "已订阅 {worker} → {thread}",
       "inbox.unsubbedToast": "已取消 {worker} 订阅",
+      "inbox.srcMain": "主会话",
+      "inbox.srcEvents": "{provider} 动态",
+      "inbox.srcFeishuChat": "飞书会话",
+      "inbox.srcFeishuFeedback": "飞书群反馈",
+      "inbox.srcLarkChat": "Lark 会话",
+      "inbox.srcLarkFeedback": "Lark 群反馈",
+      "inbox.srcGroupFeedback": "群反馈",
+      "inbox.srcGroup": "群聊",
+      "inbox.srcGroupNamed": "群聊 · {name}",
 
       // ── Integrations & Pals (Collie 的好狗友 / 狗友)
       "int.modalCloseAria": "关闭配置弹窗",
@@ -1235,7 +1260,10 @@
       "peer.sum.waitingState": "等待通过",
       "peer.sum.waitingHint": "{n} 条申请待对方通过",
       "peer.sum.pausedPeersHint": "{n} 位狗友已暂停",
+      "peer.sum.revokedState": "需重配",
+      "peer.sum.revokedHint": "{n} 位狗友令牌已失效，需重新配对",
       "peer.sum.extraPaused": "{n} 位暂停",
+      "peer.sum.extraRevoked": "{n} 位需重配",
       "peer.sum.extraOut": "{n} 条待通过",
       "peer.sum.activeHint": "{n} 位狗友直连",
       "peer.sum.activeExtraHint": "{n} 位活跃 · {extra}",
@@ -1243,7 +1271,7 @@
       "peer.row.pendingOut": "等待对方通过",
       "peer.row.globalPaused": "总开关已暂停",
       "peer.row.offline": "离线",
-      "peer.row.revoked": "对方已解绑",
+      "peer.row.revoked": "已失效 · 需重配",
       "peer.row.todayCount": "今日 {n} 条",
       "peer.outboxPending": "暂存 {n} 条",
       "peer.tabsAria": "Collie 的好狗友视图",
@@ -1265,6 +1293,7 @@
       "peer.cardLoopbackHint": "当前设备暂无法被直接连入，请切到「添加狗友」扫码或粘贴对方名片",
       "peer.cardCustomize": "个性化昵称与头像",
       "peer.cardCustomizeSub": "在偏好设置里修改，名片与聊天同步生效",
+      "peer.prefsLink": "个性设置",
       "peer.cardAvatarAria": "我的 Collie 头像",
       "peer.rowAvatarAlt": "{name} 的头像",
       "peer.copyInviteBtn": "复制邀请链接",
@@ -1343,7 +1372,10 @@
       "peer.rejectBlock": "拒绝并拉黑",
       "peer.outWaiting": "已发申请，等待对方通过",
       "peer.withdraw": "撤回",
-      "peer.revokedStatus": "对方已解除 / 拒绝",
+      "peer.revokedStatus": "已失效 · 需重配",
+      "peer.repairCopyBtn": "复制邀请链接重配",
+      "peer.repairCopyTitle": "复制我的邀请链接发给对方重新配对",
+      "peer.repairCopyOk": "已复制你的邀请链接，发给「{name}」即可重新配对",
       "peer.pausedStatus": "已暂停接收",
       "peer.todayActive": "今日 {n} 条{ago}",
       "peer.adjustModeTitle": "调整接待方式",
@@ -1373,6 +1405,9 @@
       "peer.nameHintCta": "去填写",
       "peer.nameGuideToast": "先填个好认的名字吧，狗友更容易认出你",
       "peer.renameMenu": "修改备注名",
+      "peer.noteMenu": "修改备注",
+      "peer.pausedTag": "已停用",
+      "peer.pauseMenu": "停用接收",
       "peer.renameNameTitle": "点击修改备注名",
       "peer.renameAria": "修改狗友备注名 {name}",
       "peer.renameInputAria": "狗友备注名",
@@ -1788,6 +1823,8 @@
       "dev.noAgentsTag": "没装 agent",
       "dev.updateCmdTitle": "更新：{cmd}",
       "dev.hubNoHerdr": "没检测到 herdr，这台只当 hub 用",
+      "dev.herdrOldTitle": "当前 herdr {have} 低于推荐基线 {min}+，请升级以避免 Codex 启动吞指令",
+      "dev.herdrOldRow": "herdr {have} 偏旧（需 {min}+），在这台电脑上运行以升级：",
       "dev.hubUpdateNote": "装 hub 时加过 --url 等参数的话照样带上",
       "dev.offlineLastSeen": "离线 · 上次 {time}",
       "dev.otherHubsTitle": "其他 hub",
@@ -1859,7 +1896,7 @@
       // ── External & Ended sessions & Agent detail
       "ext.readonly": "只读",
       "ext.chatable": "可对话",
-      "ext.takeover": "在 herdr 里接管",
+      "ext.takeover": "一键接管",
       "ext.continueInHerdr": "在 herdr 里继续",
       "ext.continueSession": "继续这个会话",
       "ext.inputPh": "发消息给它，它会在原来的窗口里接着做…",
@@ -2153,9 +2190,14 @@
       "up.retryAria": "重新上传 {name}",
       "up.removeAria": "移除 {name}",
       "up.pasteStaleToast": "剪贴板里的图片已失效或受限，请重新复制或直接拖入/选择文件",
+      "up.offlineFallbackHub": "{machine} 当前离线，附件已暂存到 Hub 本机",
+      "up.machineOffline": "所选执行机器 {machine} 未连上 Hub（可切换机器或检查该机 collie node）",
 
       // ── Launcher
       "launch.title": "新建",
+      "launch.modeAria": "新建类型切换",
+      "launch.tabAgent": "独立 Agent",
+      "launch.tabShell": "终端",
       "launch.note": "想让 Collie 拆解并派活？直接在「和 Collie 对话」里说就行。这里是手动启动一个独立的 agent，或开一个终端。",
       "launch.type": "类型",
       "launch.shell": "终端",
@@ -2169,6 +2211,7 @@
       "launch.firstTaskPh": "例如：跑一遍测试，修掉失败的用例",
       "launch.missingTitle": "这台电脑上没装 {agent}",
       "launch.missingTag": "没装",
+      "launch.noInstalled": "这台电脑暂未检测到已安装的独立 Agent。",
 
       // ── Quota popover
       "quota.title": "订阅额度",
@@ -2241,6 +2284,7 @@
       "tl.verbSubagent": "子代理",
       "tl.verbWeb": "检索",
       "tl.verbTool": "调用",
+      "tl.verbNote": "说明",
       "tl.thinking": "思考中…",
       "tl.working": "执行中…",
       "tl.doneThoughtAndSteps": "思考并执行 {n} 步",
@@ -2255,6 +2299,83 @@
       "tl.changedFiles": "变更 {n} 个文件",
       "tl.changedOneFile": "变更 1 个文件",
       "tl.emptyOutput": "无输出",
+      "tl.cotTruncated": "思考过程较长，此处已截断展示",
+      "thread.compactContinuation": "上下文已自动压缩续接",
+      "thread.compactViewSummary": "查看摘要",
+      "tl.phaseThinking": "正在思考",
+      "tl.phaseRead": "正在查阅代码",
+      "tl.phaseSearch": "正在检索引用",
+      "tl.phaseEdit": "正在修改文件",
+      "tl.phaseCommand": "正在运行校验",
+      "tl.phaseSubagent": "正在协同子任务",
+      "tl.phaseWeb": "正在查阅资料",
+      "tl.phaseWork": "正在推进",
+      "tl.liveRun": "运行",
+      "tl.liveRead": "读取",
+      "tl.liveEdit": "修改",
+      "tl.liveSearch": "搜索",
+      "tl.liveWeb": "检索",
+      "tl.liveSubagent": "协同",
+      "tl.liveThought": "思考",
+      "tl.livePlan": "更新计划",
+      "tl.liveTool": "调用",
+      "tl.countRead": "查阅 {n} 个文件",
+      "tl.countReadOne": "查阅 1 个文件",
+      "tl.countEdit": "修改 {n} 处",
+      "tl.countEditOne": "修改 1 处",
+      "tl.countCmd": "运行 {n} 次命令",
+      "tl.countCmdOne": "运行 1 次命令",
+      "tl.countSubagent": "协同 {n} 个子任务",
+      "tl.countThoughtFallback": "分析上下文",
+      "tl.donePrefix": "已完成",
+      "tl.doneSummaryWithDur": "已完成 · 思考 {dur} · {counts}",
+      "tl.doneSummaryDurOnly": "已完成 · 思考 {dur}",
+      "tl.doneSummaryCountsOnly": "已完成 · {counts}",
+      "tl.readGroupBoth": "查阅 {r} 个文件并检索 {s} 次",
+      "tl.readGroupReads": "查阅了 {n} 个文件",
+      "tl.readGroupSearches": "执行了 {n} 次检索",
+      "tl.readGroupEtc": " 等",
+      "tl.expandRailTitle": "点击展开完整执行轨",
+      "worker.taskBgLabel": "任务背景",
+      "worker.taskBgExpandAria": "展开或收起初始任务背景",
+      "worker.followupLabel": "追发指令",
+      "worker.followupExpandAria": "展开或收起追发指令",
+      "worker.todoAria": "执行计划",
+      "worker.todoSteps": "{done}/{total} 步",
+      "worker.todoAllDone": "全部步骤已完成",
+      "collie.daySepMonthDay": "{m}月{d}日",
+      "dispatch.running": "进行中",
+      "dispatch.done": "已完成",
+      "dispatch.blocked": "等你确认",
+      "dispatch.error": "出错",
+      "dispatch.retrying": "重试中",
+      "handoff.btn": "交给 Collie 盯着",
+      "handoff.aria": "交给 Collie 持续盯着这个会话",
+      "handoff.promptSimple": "帮我盯着「{name}」，有进展或需要我确认的时候告诉我。",
+      "handoff.promptDisambig": "帮我盯着「{name}」（{extra}），有进展或需要我确认的时候告诉我。",
+      "plus.menuAria": "新建或派活菜单",
+      "plus.collieTitle": "让 Collie 接手新事",
+      "plus.collieSub": "回到主对话，自动拆解与并行推进",
+      "plus.agentTitle": "手动开一个独立 Agent",
+      "plus.agentSub": "直连单个 Claude / Codex，不经 Collie 协调",
+      "plus.shellTitle": "开一个本机终端",
+      "plus.shellSub": "纯命令行 Shell",
+      "nudge.mobileLine": "合上电脑也能用手机接着看 →",
+      "nudge.dismissAria": "不再显示手机接入提示",
+      "nudge.sheetTitle": "在手机上接着看",
+      "nudge.sheetSub": "合上电脑后，随时用手机查看进展或拍板确认。",
+      "nudge.qrTitle": "手机扫码直接打开",
+      "nudge.qrHint": "相机扫码即可免密打开，支持添加到主屏幕。",
+      "nudge.qrLoading": "正在生成配对二维码…",
+      "nudge.qrManage": "管理设备 ›",
+      "nudge.channelTitle": "推送到常用消息软件",
+      "nudge.channelHint": "接入飞书或其他推送通道，需要拍板或任务完成时直接发到手机。",
+      "nudge.channelBtn": "配置消息接入 ›",
+      "nudge.morningAsk": "消息通知已经连好了，以后需要拍板我会直接发到你手机。要不要顺手把「每天 9 点 30 秒晨报」也打开？",
+      "nudge.morningYes": "打开 · 每天 09:00",
+      "nudge.morningNo": "先不用",
+      "nudge.morningDone": "已开启每日晨报 · 09:00",
+      "nudge.morningSkipped": "暂不开启晨报",
     },
 
     en: {
@@ -2358,6 +2479,10 @@
       "login.pairFailed": "Pairing failed",
       "login.badToken": "Invalid token",
       "login.logoutConfirm": "Sign out of this browser?",
+      "boot.offlineTitle": "Reconnecting to Collie…",
+      "boot.offlineDesc": "The hub may be restarting or the connection dropped briefly. Retrying automatically without signing you out.",
+      "boot.retryNow": "Retry now",
+      "boot.toLogin": "Sign in instead",
 
       // ── Status & effort labels
       "st.idle": "Idle",
@@ -2393,6 +2518,11 @@
       "src.chat": "Chat",
       "src.timer": "Timer",
       "src.system": "Collie",
+      "src.peer": "Pal",
+      "src.feishu": "Feishu",
+      "src.dingtalk": "DingTalk",
+      "src.wecom": "WeCom",
+      "src.webhook": "Webhook",
       "effort.off": "Off",
       "effort.none": "Off",
       "effort.minimal": "Min",
@@ -2415,7 +2545,7 @@
       "side.expand": "Expand sidebar",
       "side.expandKey": "Expand sidebar (⌘\\)",
       "side.brandHome": "Back to Collie chat",
-      "side.newAgent": "New agent",
+      "side.newAgent": "New",
       "side.primaryNav": "Primary",
       "side.railNav": "Compact rail",
       "side.chatCollie": "Chat with Collie",
@@ -2454,6 +2584,9 @@
       "side.autoPeerReqTip": "{n} pal request(s) waiting — click to review",
       "side.autoIntCount": "{n} active",
       "side.autoTimerCount": "{n} timers",
+      "side.autoTipConnected": "{n} connected",
+      "side.autoTipTimers": "{n} timers",
+      "side.autoTipIdle": "Manage memory, timers & integrations",
       "side.autoTip": "Automation · {text}",
       "side.pendingCount": "{n} pending",
       "side.unreadCount": "{n} unread",
@@ -2576,12 +2709,12 @@
       "collie.pausedToast": "Delivery paused",
       "collie.welcomeTitle": "One place to herd your agents",
       "collie.welcomeDesc": "Tell Collie what you need. It breaks down tasks, dispatches Claude, Codex, Antigravity, or Cursor in parallel across your machines, and checks in only when you need to decide.",
-      "collie.idea1Text": "Look at the three most recently updated projects in ~/agent-workspace, dispatch an agent to each to check for failing tests, and give me a one-line summary.",
-      "collie.idea1Label": "Run tests across 3 projects",
-      "collie.idea2Text": "Check progress across all active tasks every morning at 9:00 and let me know if anything is stuck.",
-      "collie.idea2Label": "Daily 9 AM status check",
-      "collie.idea3Text": "Whenever someone mentions @collie on a GitHub issue, dispatch an agent to reproduce it and report back.",
-      "collie.idea3Label": "Turn GitHub mentions into tasks",
+      "collie.idea1Text": "Run two checks in parallel: review recent changes and open errors in this workspace, and scan today's priority todos — bring both back as one short summary.",
+      "collie.idea1Label": "Check two things in parallel, send one summary",
+      "collie.idea2Text": "Turn on a 30-second morning brief every day at 9:00 AM — only what's moving, what finished, and what needs my call. Stay quiet if nothing needs attention.",
+      "collie.idea2Label": "Send a 30-second brief every morning at 9",
+      "collie.idea3Text": "Save two standing rules to long-term memory: lead every update with the takeaway before details, and always verify code changes before asking me to review.",
+      "collie.idea3Label": "Remember my ground rules for next time",
       // #t16604 Style A — centered frameless onboarding (empty chat / engine
       // not ready / launch failure). Keys must stay in sync with the zh block.
       "collie.onb.readyPrefix": "Collie is ready",
@@ -2589,12 +2722,12 @@
       "collie.onb.readySub": "Using {model} right now. Send a sentence and it understands the context and works in parallel on this machine.",
       "collie.onb.readySubNoModel": "A usable local engine is detected. Send a sentence and it understands the context and works in parallel on this machine.",
       "collie.onb.ideasAria": "One-click starter prompts",
-      "collie.onb.idea1Label": "Check test status across my three busiest projects",
-      "collie.onb.idea1Prompt": "Look at the three projects with the most changes in the workspace, dispatch one agent per project to check for failing tests, and give me a one-sentence summary.",
-      "collie.onb.idea2Label": "Inspect task progress every day at 9 AM",
-      "collie.onb.idea2Prompt": "Every day at 9 AM, check progress on all my tasks and tell me which ones are stuck.",
-      "collie.onb.idea3Label": "Split today's todos into parallelizable work",
-      "collie.onb.idea3Prompt": "Sort today's todos by priority and split out the parts that can be handed to agents in parallel.",
+      "collie.onb.idea1Label": "Check two things in parallel, send one summary",
+      "collie.onb.idea1Prompt": "Run two checks in parallel: review recent changes and open errors in this workspace, and scan today's priority todos — bring both back as one short summary.",
+      "collie.onb.idea2Label": "Send a 30-second brief every morning at 9",
+      "collie.onb.idea2Prompt": "Turn on a 30-second morning brief every day at 9:00 AM — only what's moving, what finished, and what needs my call. Stay quiet if nothing needs attention.",
+      "collie.onb.idea3Label": "Remember my ground rules for next time",
+      "collie.onb.idea3Prompt": "Save two standing rules to long-term memory: lead every update with the takeaway before details, and always verify code changes before asking me to review.",
       "collie.onb.pickTitle": "Pick a local engine to start",
       "collie.onb.pickSub": "Detected {n} usable local engines. Existing login credentials are reused and no config is changed.",
       "collie.onb.pickAria": "Choose a local CLI engine",
@@ -2848,6 +2981,9 @@
       "notes.agentBlocked": "Agent needs input",
       "notes.pendingPrefix": "Pending, ",
       "notes.decisionPrefix": "Needs decision, ",
+      "notes.unreadPrefix": "Unread, ",
+      "notes.btnPendingAria": "{label} (pending threads)",
+      "notes.btnUnreadAria": "{label} (unread threads)",
 
       "drawer.gripTitle": "Drag to resize",
       "drawer.widen": "Widen drawer",
@@ -3063,6 +3199,7 @@
       "mem.importModeMerge": "Merged",
       "mem.importModeReplace": "Replaced",
       "mem.importBackupSuffix": " (previous memory backed up as {backup})",
+      "mem.importPeersSuffix": " (+ {n} pal pairing(s))",
       "mem.importSuccess": "{mode} {n} memory files{backup}",
       "mem.importNetErr": "Network error — please try again",
 
@@ -3157,6 +3294,15 @@
       "inbox.emptyAll": "Inbox is empty",
       "inbox.subbedToast": "Subscribed {worker} → {thread}",
       "inbox.unsubbedToast": "Unsubscribed {worker}",
+      "inbox.srcMain": "Main chat",
+      "inbox.srcEvents": "{provider} events",
+      "inbox.srcFeishuChat": "Feishu chat",
+      "inbox.srcFeishuFeedback": "Feishu group feedback",
+      "inbox.srcLarkChat": "Lark chat",
+      "inbox.srcLarkFeedback": "Lark group feedback",
+      "inbox.srcGroupFeedback": "Group feedback",
+      "inbox.srcGroup": "Group chat",
+      "inbox.srcGroupNamed": "Group · {name}",
 
       // ── Integrations & Pals (Collie's Pals / Pals)
       "int.modalCloseAria": "Close configuration dialog",
@@ -3403,7 +3549,10 @@
       "peer.sum.waitingState": "Waiting",
       "peer.sum.waitingHint": "{n} request(s) awaiting approval",
       "peer.sum.pausedPeersHint": "{n} pal(s) paused",
+      "peer.sum.revokedState": "Re-pair needed",
+      "peer.sum.revokedHint": "{n} pal token(s) expired — re-pair needed",
       "peer.sum.extraPaused": "{n} paused",
+      "peer.sum.extraRevoked": "{n} expired",
       "peer.sum.extraOut": "{n} outgoing",
       "peer.sum.activeHint": "{n} pal(s) connected",
       "peer.sum.activeExtraHint": "{n} active · {extra}",
@@ -3411,7 +3560,7 @@
       "peer.row.pendingOut": "Awaiting approval",
       "peer.row.globalPaused": "Inbox paused",
       "peer.row.offline": "Offline",
-      "peer.row.revoked": "Disconnected",
+      "peer.row.revoked": "Expired · Re-pair",
       "peer.row.todayCount": "{n} today",
       "peer.outboxPending": "{n} queued",
       "peer.tabsAria": "Collie's Pals views",
@@ -3433,6 +3582,7 @@
       "peer.cardLoopbackHint": "This device can't accept direct incoming connections — switch to \"Add a pal\" to scan or paste their card.",
       "peer.cardCustomize": "Customize name & avatar",
       "peer.cardCustomizeSub": "Edit in Preferences; the card and chat update together",
+      "peer.prefsLink": "Personalize",
       "peer.cardAvatarAria": "My Collie avatar",
       "peer.rowAvatarAlt": "{name}'s avatar",
       "peer.copyInviteBtn": "Copy invite link",
@@ -3511,7 +3661,10 @@
       "peer.rejectBlock": "Decline & block",
       "peer.outWaiting": "Request sent — waiting for approval",
       "peer.withdraw": "Withdraw",
-      "peer.revokedStatus": "Disconnected / declined",
+      "peer.revokedStatus": "Expired · Re-pair required",
+      "peer.repairCopyBtn": "Copy invite link",
+      "peer.repairCopyTitle": "Copy my invite link to re-pair",
+      "peer.repairCopyOk": "Copied your invite link — send it to {name} to re-pair",
       "peer.pausedStatus": "Pal mail paused",
       "peer.todayActive": "{n} today{ago}",
       "peer.adjustModeTitle": "Change handling mode",
@@ -3541,6 +3694,9 @@
       "peer.nameHintCta": "Set name",
       "peer.nameGuideToast": "Set a recognizable name first so friends can spot you",
       "peer.renameMenu": "Rename note",
+      "peer.noteMenu": "Edit note",
+      "peer.pausedTag": "Paused",
+      "peer.pauseMenu": "Pause receiving",
       "peer.renameNameTitle": "Click to rename this pal's note",
       "peer.renameAria": "Rename pal note {name}",
       "peer.renameInputAria": "Pal note name",
@@ -3956,6 +4112,8 @@
       "dev.noAgentsTag": "No agents",
       "dev.updateCmdTitle": "Update: {cmd}",
       "dev.hubNoHerdr": "herdr not detected — acting as hub only",
+      "dev.herdrOldTitle": "herdr {have} is below the required {min}+ baseline; upgrade to prevent Codex launch prompt drops",
+      "dev.herdrOldRow": "herdr {have} is outdated ({min}+ required). Upgrade on this machine:",
       "dev.hubUpdateNote": "keep any --url flags you passed when installing hub",
       "dev.offlineLastSeen": "Offline · last seen {time}",
       "dev.otherHubsTitle": "Other hubs",
@@ -4027,7 +4185,7 @@
       // ── External & Ended sessions & Agent detail
       "ext.readonly": "Read-only",
       "ext.chatable": "Interactive",
-      "ext.takeover": "Take over in herdr",
+      "ext.takeover": "Take over",
       "ext.continueInHerdr": "Continue in herdr",
       "ext.continueSession": "Resume session",
       "ext.inputPh": "Message this agent — it will continue in its original window…",
@@ -4321,9 +4479,14 @@
       "up.retryAria": "Retry uploading {name}",
       "up.removeAria": "Remove {name}",
       "up.pasteStaleToast": "Clipboard image expired or blocked — copy again or drag/pick the file",
+      "up.offlineFallbackHub": "{machine} is offline — attachment saved on Hub instead",
+      "up.machineOffline": "Selected machine {machine} is not connected to Hub (switch machines or check collie node on that computer)",
 
       // ── Launcher
       "launch.title": "New",
+      "launch.modeAria": "New session type",
+      "launch.tabAgent": "Standalone Agent",
+      "launch.tabShell": "Terminal",
       "launch.note": "Want Collie to break down and delegate work? Just ask in Chat with Collie. Use this to launch a standalone agent or shell.",
       "launch.type": "Type",
       "launch.shell": "Shell",
@@ -4337,6 +4500,7 @@
       "launch.firstTaskPh": "e.g. Run the test suite and fix any failing cases",
       "launch.missingTitle": "{agent} is not installed on this machine",
       "launch.missingTag": "Missing",
+      "launch.noInstalled": "No installed standalone agents detected on this machine.",
 
       // ── Quota popover
       "quota.title": "Subscription Quota",
@@ -4409,6 +4573,7 @@
       "tl.verbSubagent": "Subagent",
       "tl.verbWeb": "Web",
       "tl.verbTool": "Tool",
+      "tl.verbNote": "Note",
       "tl.thinking": "Thinking…",
       "tl.working": "Working…",
       "tl.doneThoughtAndSteps": "Thought & ran {n} steps",
@@ -4423,6 +4588,83 @@
       "tl.changedFiles": "{n} files changed",
       "tl.changedOneFile": "1 file changed",
       "tl.emptyOutput": "No output",
+      "tl.cotTruncated": "Reasoning truncated for brevity",
+      "thread.compactContinuation": "Context auto-compacted",
+      "thread.compactViewSummary": "View summary",
+      "tl.phaseThinking": "Thinking",
+      "tl.phaseRead": "Reading files",
+      "tl.phaseSearch": "Searching",
+      "tl.phaseEdit": "Editing files",
+      "tl.phaseCommand": "Running command",
+      "tl.phaseSubagent": "Running subagent",
+      "tl.phaseWeb": "Checking web",
+      "tl.phaseWork": "Working",
+      "tl.liveRun": "Running",
+      "tl.liveRead": "Reading",
+      "tl.liveEdit": "Editing",
+      "tl.liveSearch": "Searching",
+      "tl.liveWeb": "Checking",
+      "tl.liveSubagent": "Running",
+      "tl.liveThought": "Thinking",
+      "tl.livePlan": "Updating plan",
+      "tl.liveTool": "Running",
+      "tl.countRead": "read {n} files",
+      "tl.countReadOne": "read 1 file",
+      "tl.countEdit": "{n} edits",
+      "tl.countEditOne": "1 edit",
+      "tl.countCmd": "{n} commands",
+      "tl.countCmdOne": "1 command",
+      "tl.countSubagent": "{n} subagents",
+      "tl.countThoughtFallback": "analyzed context",
+      "tl.donePrefix": "Done",
+      "tl.doneSummaryWithDur": "Done · Thought {dur} · {counts}",
+      "tl.doneSummaryDurOnly": "Done · Thought {dur}",
+      "tl.doneSummaryCountsOnly": "Done · {counts}",
+      "tl.readGroupBoth": "Read {r} files & {s} searches",
+      "tl.readGroupReads": "Read {n} files",
+      "tl.readGroupSearches": "Ran {n} searches",
+      "tl.readGroupEtc": " etc.",
+      "tl.expandRailTitle": "Expand full execution rail",
+      "worker.taskBgLabel": "Task brief",
+      "worker.taskBgExpandAria": "Toggle initial task brief",
+      "worker.followupLabel": "Follow-up",
+      "worker.followupExpandAria": "Toggle follow-up directive",
+      "worker.todoAria": "Execution plan",
+      "worker.todoSteps": "{done}/{total} steps",
+      "worker.todoAllDone": "All steps completed",
+      "collie.daySepMonthDay": "{m}/{d}",
+      "dispatch.running": "Running",
+      "dispatch.done": "Done",
+      "dispatch.blocked": "Needs you",
+      "dispatch.error": "Error",
+      "dispatch.retrying": "Retrying",
+      "handoff.btn": "Hand off to Collie",
+      "handoff.aria": "Ask Collie to monitor this session",
+      "handoff.promptSimple": "Keep an eye on \"{name}\" and let me know when there is progress or something needs my confirmation.",
+      "handoff.promptDisambig": "Keep an eye on \"{name}\" ({extra}) and let me know when there is progress or something needs my confirmation.",
+      "plus.menuAria": "New action menu",
+      "plus.collieTitle": "Ask Collie to handle something",
+      "plus.collieSub": "Back to Main Chat · splits & dispatches",
+      "plus.agentTitle": "Start a standalone agent",
+      "plus.agentSub": "Single direct session, outside Collie",
+      "plus.shellTitle": "Open a local shell",
+      "plus.shellSub": "Plain command-line shell",
+      "nudge.mobileLine": "Continue from your phone after closing your laptop →",
+      "nudge.dismissAria": "Dismiss phone access tip",
+      "nudge.sheetTitle": "Continue on your phone",
+      "nudge.sheetSub": "Check progress or approve next steps from your phone after closing your laptop.",
+      "nudge.qrTitle": "Scan QR to open on phone",
+      "nudge.qrHint": "Scan with your camera to pair once — supports Add to Home Screen.",
+      "nudge.qrLoading": "Generating pairing QR…",
+      "nudge.qrManage": "Manage devices ›",
+      "nudge.channelTitle": "Push updates to your chat app",
+      "nudge.channelHint": "Connect messaging or webhook channels to get decisions and results on your phone.",
+      "nudge.channelBtn": "Set up channels ›",
+      "nudge.morningAsk": "Notifications are connected — I'll reach your phone whenever something needs your call. Want me to turn on the daily 9:00 AM 30-second brief too?",
+      "nudge.morningYes": "Turn on · 9:00 AM",
+      "nudge.morningNo": "Not now",
+      "nudge.morningDone": "Daily morning brief enabled · 09:00",
+      "nudge.morningSkipped": "Skipped morning brief",
     },
   };
 
@@ -4501,10 +4743,73 @@
     return SERVER_INT_EN[raw] || raw;
   }
 
+  const PEER_ASCII_END_RE = /[A-Za-z0-9]$/;
+  const PEER_ASCII_START_RE = /^[A-Za-z0-9]/;
+  function joinPeerNameBeforeCN(name, suffix) {
+    const n = String(name ?? "").trim();
+    if (!n) return suffix;
+    return PEER_ASCII_END_RE.test(n) ? `${n} ${suffix}` : `${n}${suffix}`;
+  }
+  function joinCNBeforePeerName(prefix, name) {
+    const n = String(name ?? "").trim();
+    if (!n) return prefix;
+    return PEER_ASCII_START_RE.test(n) ? `${prefix} ${n}` : `${prefix}${n}`;
+  }
+
   function localizeEventText(s, lang) {
     const raw = String(s ?? "");
     if (!raw) return raw;
-    if ((lang || curLang) === "zh") {
+    const isZh = (lang || curLang) === "zh";
+    let m;
+    // Inbound pal ask / assist / handoff / fyi / reply / ack.
+    // Supports both current slug-free copy and legacy persisted `（#slug）` / `（#slug · 仅留便签）`.
+    if ((m = raw.match(/^([^：\n]+?)\s*发来(协查|协助|交接|知会|回信|回执)\s*(?:（#[^）·]+?(?:\s*·\s*(仅留便签))?）|（(仅留便签)）)?：([\s\S]+)$/))) {
+      const name = m[1].trim();
+      const kind = m[2];
+      const noteOnly = !!(m[3] || m[4]);
+      const body = m[5];
+      if (isZh) {
+        const cleanName = name.replace(/好友边牧/g, "狗友");
+        return `${joinPeerNameBeforeCN(cleanName, `发来${kind}`)}${noteOnly ? "（仅留便签）" : ""}：${body}`;
+      }
+      const kindEn = { "协查": "an ask", "协助": "an assist request", "交接": "an assist request", "知会": "an FYI", "回信": "a reply", "回执": "an ack" }[kind] || "a message";
+      const sub = (kind === "回执" && body === "已收到") ? "Received" : body;
+      return `${name} sent ${kindEn}${noteOnly ? " (note only)" : ""}: ${sub}`;
+    }
+    // Inbound pal ack (`<name> 回执：...` and legacy `<name>回执（#slug）：...`).
+    if ((m = raw.match(/^([^：\n]+?)\s*回执\s*(?:（#[^）]+）)?：([\s\S]+)$/))) {
+      const name = m[1].trim();
+      const body = m[2];
+      if (isZh) {
+        const cleanName = name.replace(/好友边牧/g, "狗友");
+        return `${joinPeerNameBeforeCN(cleanName, "回执")}：${body}`;
+      }
+      const sub = body === "已收到" ? "Received" : body;
+      return `${name} sent an ack: ${sub}`;
+    }
+    // Outbound pal receipts (current slug/ms-free copy, offline queued status, and legacy `（#slug · Nms）` / `（#slug）`).
+    if ((m = raw.match(/^(已发协查给|已发协助给|已发知会给|已回信给|已发回执给|已发回给|已发给)\s*([^：\n]+?)\s*(?:（#[^）·]+?(?:\s*·\s*(?:\d+\s*ms|(已暂存，待上线送达)))?）|（(已暂存，待上线送达)）)?：([\s\S]+)$/))) {
+      const action = m[1];
+      const name = m[2].trim();
+      const queuedOffline = !!(m[3] || m[4]);
+      const body = m[5];
+      if (isZh) {
+        const cleanName = name.replace(/好友边牧/g, "狗友");
+        return `${joinCNBeforePeerName(action, cleanName)}${queuedOffline ? "（已暂存，待上线送达）" : ""}：${body}`;
+      }
+      const verb = {
+        "已发协查给": "Sent ask to",
+        "已发协助给": "Sent assist to",
+        "已发知会给": "Sent FYI to",
+        "已回信给": "Replied to",
+        "已发回给": "Replied to",
+        "已发回执给": "Sent ack to",
+        "已发给": "Sent to",
+      }[action] || "Sent to";
+      const sub = (action === "已发回执给" && body === "已收到") ? "Received" : body;
+      return `${verb} ${name}${queuedOffline ? " (queued until online)" : ""}: ${sub}`;
+    }
+    if (isZh) {
       return raw
         .replace(/\[好友边牧来信\s*·/g, "[狗友来信 ·")
         .replace(/发来好友边牧申请/g, "发来狗友申请")
@@ -4513,7 +4818,6 @@
         .replace(/解除好友边牧连接/g, "解除狗友连接")
         .replace(/好友边牧/g, "狗友");
     }
-    let m;
     if ((m = raw.match(/^(.+?)（([^）]+)）发来(?:好友边牧|好?狗友)申请，点此审批$/))) {
       return `${m[1]} (${m[2]}) sent a pal request — click to review`;
     }
@@ -4536,27 +4840,6 @@
     }
     if ((m = raw.match(/^(?:好友边牧|好?狗友)\s*(.+?)\s*触发频率限制，过去 1 分钟已折叠 (\d+) 条来信$/))) {
       return `Pal ${m[1]} hit rate limit — folded ${m[2]} messages in the past minute`;
-    }
-    if ((m = raw.match(/^(.+?)发来(协查|协助|交接|知会|回信|回执)（#([^）]+)）：([\s\S]+)$/))) {
-      const kindEn = { "协查": "an ask", "协助": "an assist request", "交接": "an assist request", "知会": "an FYI", "回信": "a reply", "回执": "an ack" }[m[2]] || "a message";
-      return `${m[1]} sent ${kindEn} (#${m[3]}): ${m[4]}`;
-    }
-    if ((m = raw.match(/^(.+?)回执（#([^）]+)）：([\s\S]+)$/))) {
-      const sub = m[3] === "已收到" ? "Received" : m[3];
-      return `${m[1]} sent an ack (#${m[2]}): ${sub}`;
-    }
-    if ((m = raw.match(/^(已发协查给|已发协助给|已发知会给|已回信给|已发回执给|已发回给|已发给)\s*(.+?)（#([^）·]+?)\s*·\s*(\d+ms)）：([\s\S]+)$/))) {
-      const verb = {
-        "已发协查给": "Sent ask to",
-        "已发协助给": "Sent assist to",
-        "已发知会给": "Sent FYI to",
-        "已回信给": "Replied to",
-        "已发回给": "Replied to",
-        "已发回执给": "Sent ack to",
-        "已发给": "Sent to",
-      }[m[1]] || "Sent to";
-      const sub = (m[1] === "已发回执给" && m[5] === "已收到") ? "Received" : m[5];
-      return `${verb} ${m[2]} (#${m[3].trim()} · ${m[4]}): ${sub}`;
     }
     if ((m = raw.match(/^派出\s+([^\s（(]+)(?:[（(]([^）)]+)[）)])?$/))) {
       return m[2] ? `Dispatched ${m[1]} (${m[2]})` : `Dispatched ${m[1]}`;

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkerTimelineCrossEngineParsing(t *testing.T) {
@@ -230,4 +231,226 @@ func TestWorkerTimelineCrossEngineParsing(t *testing.T) {
 		}
 		_ = sp
 	})
+
+	t.Run("acp_same_message_id_multi_segment_thought_unique_step_ids", func(t *testing.T) {
+		tmp := t.TempDir()
+		lp := filepath.Join(tmp, "sess-same-mid.jsonl")
+		f, err := os.OpenFile(lp, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ptyOut bytes.Buffer
+		b := &acpBridge{
+			provider:   cursorProvider{},
+			stdout:     &ptyOut,
+			logPath:    lp,
+			logFile:    f,
+			toolTitles: map[string]string{},
+			turnSeq:    1,
+		}
+		sendUpd := func(upd map[string]any) {
+			raw, _ := json.Marshal(map[string]any{"sessionId": "s-same", "update": upd})
+			b.handleNotification(rpcFrame{Method: "session/update", Params: raw})
+		}
+		b.appendLog(acpLogEntry{Type: "user", Text: "audit multi-step turn"})
+		// Three separate thought blocks separated by tool calls, all reusing the exact same messageId.
+		sendUpd(map[string]any{"sessionUpdate": "agent_thought_chunk", "messageId": "acp-shared-thought", "content": map[string]any{"type": "text", "text": "**Phase 1**: "}})
+		sendUpd(map[string]any{"sessionUpdate": "agent_thought_chunk", "messageId": "acp-shared-thought", "content": map[string]any{"type": "text", "text": "inspect config."}})
+		sendUpd(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "Read config", "kind": "read", "status": "completed"})
+		sendUpd(map[string]any{"sessionUpdate": "agent_thought_chunk", "messageId": "acp-shared-thought", "content": map[string]any{"type": "text", "text": "**Phase 2**: patch parser."}})
+		sendUpd(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-2", "title": "Edit parser", "kind": "edit", "status": "completed"})
+		sendUpd(map[string]any{"sessionUpdate": "agent_thought_chunk", "messageId": "acp-shared-thought", "content": map[string]any{"type": "text", "text": "**Phase 3**: run tests."}})
+		sendUpd(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "m-done", "content": map[string]any{"type": "text", "text": "Done."}})
+		_ = f.Close()
+
+		tr := newTranscript(lp, "acp")
+		tr.update()
+		var thoughtIDs []string
+		var thoughtTexts []string
+		for _, m := range tr.view() {
+			if m.Kind == "thought" {
+				thoughtIDs = append(thoughtIDs, m.StepID)
+				thoughtTexts = append(thoughtTexts, m.Text)
+			}
+		}
+		if len(thoughtIDs) != 3 {
+			t.Fatalf("got %d thought blocks (%v), want 3", len(thoughtIDs), thoughtIDs)
+		}
+		if thoughtTexts[0] != "**Phase 1**: inspect config." {
+			t.Fatalf("consecutive chunks failed to merge: %q", thoughtTexts[0])
+		}
+		seen := map[string]bool{}
+		for _, id := range thoughtIDs {
+			if id == "" || seen[id] {
+				t.Fatalf("duplicate or empty thought step_id %q in %v", id, thoughtIDs)
+			}
+			seen[id] = true
+		}
+
+		// Legacy JSONL already on disk with identical raw IDs across non-consecutive thoughts
+		// must also get globally unique, byte-offset-disambiguated StepIDs.
+		lpLegacy := filepath.Join(tmp, "legacy-dup-id.jsonl")
+		_ = os.WriteFile(lpLegacy, []byte(strings.Join([]string{
+			`{"type":"user","text":"go"}`,
+			`{"type":"thought_chunk","id":"acp-dup","text":"block A part 1 "}`,
+			`{"type":"thought_chunk","id":"acp-dup","text":"part 2"}`,
+			`{"type":"tool","id":"t1","title":"Bash","kind":"command","status":"completed","output":"ok"}`,
+			`{"type":"thought_chunk","id":"acp-dup","text":"block B"}`,
+			`{"type":"tool","id":"t2","title":"Bash","kind":"command","status":"completed","output":"ok"}`,
+			`{"type":"thought_chunk","id":"acp-dup","text":"block C"}`,
+			`{"type":"assistant","text":"finished"}`,
+		}, "\n")+"\n"), 0o600)
+		trLeg := newTranscript(lpLegacy, "acp")
+		trLeg.update()
+		legSeen := map[string]bool{}
+		legCount := 0
+		for _, m := range trLeg.view() {
+			if m.Kind != "thought" {
+				continue
+			}
+			legCount++
+			if m.StepID == "" || legSeen[m.StepID] {
+				t.Fatalf("legacy duplicate thought step_id %q", m.StepID)
+			}
+			legSeen[m.StepID] = true
+		}
+		if legCount != 3 {
+			t.Fatalf("legacy thought count = %d, want 3", legCount)
+		}
+	})
+
+	t.Run("code_mode_tool_summary_strips_exec_directives_and_scaffolding", func(t *testing.T) {
+		// 1) Direct formatACPToolInput / buildToolMessage skips leading // @exec directive headers.
+		gotExec := formatACPToolInput(json.RawMessage(`{"code":"// @exec: {\"yield_time_ms\": 800000, \"max_output_tokens\": 50000}\npython3 check_build.py --fast"}`))
+		if gotExec != "python3 check_build.py --fast" {
+			t.Fatalf("formatACPToolInput with @exec header = %q, want intent line", gotExec)
+		}
+		gotExecOnly := formatACPToolInput(json.RawMessage(`{"code":"// @exec: {\"max_output_tokens\": 50000}"}`))
+		if gotExecOnly != "" {
+			t.Fatalf("formatACPToolInput directive-only = %q, want empty", gotExecOnly)
+		}
+		gotBlockComment := formatACPToolInput(json.RawMessage(`{"code":"/* @exec {\"timeout\": 30} */\n// helper comment\ngo test ./internal/..."}`))
+		if gotBlockComment != "go test ./internal/..." {
+			t.Fatalf("formatACPToolInput block comment = %q, want go test ./internal/...", gotBlockComment)
+		}
+		gotPlain := buildToolMessage("exec", json.RawMessage(`"// @exec: {\"yield_time_ms\": 1000}\nmake lint"`))
+		if gotPlain.Input != "make lint" || !strings.Contains(gotPlain.Detail, "@exec") {
+			t.Fatalf("plain @exec buildToolMessage = %+v", gotPlain)
+		}
+
+		// 2) ACP JSONL (including legacy logs already on disk) replaces Code Mode boilerplate with clean semantic title.
+		tmp := t.TempDir()
+		lp := filepath.Join(tmp, "code-mode.jsonl")
+		_ = os.WriteFile(lp, []byte(strings.Join([]string{
+			`{"type":"user","text":"inspect build"}`,
+			`{"type":"tool","id":"t1","title":"Read: SUMMARY.md (+4)","kind":"read","status":"completed","input":"code: // @exec: {\"max_output_tokens\": 50000}","locations":["/tmp/SUMMARY.md"]}`,
+			`{"type":"tool","id":"t2","title":"Bash: go test -race ./... (+2)","kind":"execute","status":"completed","input":"code: const [a, b] = await Promise.all([tools.bash({command:\"go test\"})]);","output":"PASS"}`,
+			`{"type":"tool","id":"t3","title":"Read: config.go","kind":"read","status":"completed","input":"const home = \"/tmp\";","locations":["/tmp/config.go"]}`,
+			`{"type":"tool","id":"t4","title":"exec","kind":"execute","status":"completed","input":"code: // @exec: {\"yield_time_ms\": 800000}\npytest -q tests/"}`,
+			`{"type":"tool","id":"t5","title":"exec","kind":"execute","status":"completed","input":"code: // @exec: {\"yield_time_ms\": 800000}"}`,
+			`{"type":"tool","id":"t6","title":"Bash","kind":"execute","status":"completed","input":"git status --short","output":"M app.js"}`,
+			`{"type":"assistant","text":"Done."}`,
+		}, "\n")+"\n"), 0o600)
+		tr := newTranscript(lp, "acp")
+		tr.update()
+		var tools []*Message
+		for _, m := range tr.view() {
+			if m.Kind == "tool" {
+				tools = append(tools, m)
+			}
+		}
+		if len(tools) != 6 {
+			t.Fatalf("got %d tools, want 6", len(tools))
+		}
+		if tools[0].Summary != "SUMMARY.md (+4)" || strings.Contains(tools[0].Summary, "@exec") {
+			t.Fatalf("tool[0] summary = %q, want SUMMARY.md (+4)", tools[0].Summary)
+		}
+		if tools[1].Summary != "go test -race ./... (+2)" || strings.Contains(tools[1].Summary, "const [a") {
+			t.Fatalf("tool[1] summary = %q, want go test -race ./... (+2)", tools[1].Summary)
+		}
+		if tools[2].Summary != "config.go" {
+			t.Fatalf("tool[2] summary = %q, want config.go", tools[2].Summary)
+		}
+		if tools[3].Summary != "pytest -q tests/" {
+			t.Fatalf("tool[3] summary = %q, want pytest -q tests/", tools[3].Summary)
+		}
+		if tools[4].Summary != "" || strings.Contains(tools[4].Input, "@exec") {
+			t.Fatalf("tool[4] directive-only = %+v, want clean empty summary", tools[4])
+		}
+		if tools[5].Summary != "git status --short" {
+			t.Fatalf("tool[5] plain bash summary = %q, want git status --short", tools[5].Summary)
+		}
+	})
+
+	t.Run("claude_thinking_truncation_and_honest_zero_duration", func(t *testing.T) {
+		// 5000-byte thought fits inside raised 8000-byte limit without truncation.
+		midThought := strings.Repeat("Check edge case carefully. ", 185) // ~4995 bytes
+		// 9500-byte thought exceeds maxThought=8000 and sets Truncated=true.
+		longThought := strings.Repeat("Inspect concurrency invariant carefully. ", 235) // ~9635 bytes
+		midJSON, _ := json.Marshal(midThought)
+		longJSON, _ := json.Marshal(longThought)
+
+		msgs := parse(t, "claude", strings.Join([]string{
+			`{"type":"user","timestamp":"2026-12-02T03:00:00Z","message":{"content":"audit locking"}}`,
+			`{"type":"assistant","timestamp":"2026-12-02T03:00:02Z","message":{"id":"m-mid","content":[{"type":"thinking","thinking":` + string(midJSON) + `}]}}`,
+			`{"type":"assistant","timestamp":"2026-12-02T03:00:05Z","message":{"id":"m-long","content":[{"type":"thinking","thinking":` + string(longJSON) + `},{"type":"text","text":"Audit done."}]}}`,
+		}, "\n")+"\n")
+
+		var thoughts []*Message
+		for _, m := range msgs {
+			if m.Kind == "thought" {
+				thoughts = append(thoughts, m)
+			}
+		}
+		if len(thoughts) != 2 {
+			t.Fatalf("got %d claude thoughts, want 2", len(thoughts))
+		}
+		if thoughts[0].Truncated || thoughts[0].DurationMs != 0 {
+			t.Fatalf("mid thought = truncated:%v dur:%d, want false/0", thoughts[0].Truncated, thoughts[0].DurationMs)
+		}
+		if !thoughts[1].Truncated || thoughts[1].DurationMs != 0 {
+			t.Fatalf("long thought = truncated:%v dur:%d, want true/0", thoughts[1].Truncated, thoughts[1].DurationMs)
+		}
+		if len(thoughts[1].Text) > maxThought+16 || !strings.HasSuffix(thoughts[1].Text, "…") {
+			t.Fatalf("long thought clipped unexpectedly: len=%d suffix=%q", len(thoughts[1].Text), thoughts[1].Text[len(thoughts[1].Text)-8:])
+		}
+		rawWire, _ := json.Marshal(thoughts[1])
+		if strings.Contains(string(rawWire), `"duration_ms"`) || !strings.Contains(string(rawWire), `"truncated":true`) {
+			t.Fatalf("long thought wire JSON = %s, want omitted duration_ms and truncated:true", string(rawWire))
+		}
+	})
+}
+
+func TestSearchHitIncludesTopic(t *testing.T) {
+	t.Parallel()
+	sp, _, call := newPendingTestEnv(t)
+	now := time.Now().UTC()
+	sp.mu.Lock()
+	sp.st.Entries = []*Entry{
+		{ID: "e1", Role: "collie", Thread: "chat:main", Topic: "worker-drawer-polish", Text: "Optimized cold load transition for worker drawer.", At: now},
+		{ID: "e2", Role: "user", Thread: "chat:main", InPlace: true, Re: &Quote{Entry: "e1", Who: "Collie"}, Text: "Followup hidden detail about cross-dissolve veil.", At: now.Add(time.Second)},
+	}
+	sp.mu.Unlock()
+	rec := call("GET", "/api/super/search?q=transition", nil)
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/super/search = %d: %s", rec.Code, rec.Body.String())
+	}
+	var out SearchResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Results) != 1 || out.Results[0].Topic != "worker-drawer-polish" {
+		t.Fatalf("search results = %+v, want 1 hit with topic worker-drawer-polish", out.Results)
+	}
+	rec2 := call("GET", "/api/super/search?q=cross-dissolve", nil)
+	if rec2.Code != 200 {
+		t.Fatalf("GET /api/super/search in_place = %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var out2 SearchResult
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatal(err)
+	}
+	if len(out2.Results) != 1 || !out2.Results[0].InPlace || out2.Results[0].TargetID != "e1" || out2.Results[0].Topic != "worker-drawer-polish" {
+		t.Fatalf("in_place search results = %+v, want topic inherited from parent e1", out2.Results)
+	}
 }

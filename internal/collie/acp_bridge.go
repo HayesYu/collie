@@ -129,24 +129,25 @@ type acpBridge struct {
 	pendMu  sync.Mutex
 	pending map[int64]chan rpcFrame
 
-	stateMu       sync.Mutex
-	sessionID     string
-	sessionTitle  string
-	logPath       string
-	logFile       *os.File
-	modelLabel    string
-	effortLabel   string
-	replaying     bool
-	skipReplayLog bool
-	working       bool
-	streamedText  bool
-	turnUsageSeen bool
-	turnSeq       int64
-	thoughtSeq    int64
-	curThoughtID  string
-	activePerm    *acpPermRequest
-	toolTitles    map[string]string
-	lastCtrlC     time.Time
+	stateMu         sync.Mutex
+	sessionID       string
+	sessionTitle    string
+	logPath         string
+	logFile         *os.File
+	modelLabel      string
+	effortLabel     string
+	replaying       bool
+	skipReplayLog   bool
+	working         bool
+	streamedText    bool
+	turnUsageSeen   bool
+	turnSeq         int64
+	thoughtSeq      int64
+	curThoughtID    string
+	curThoughtRawID string
+	activePerm      *acpPermRequest
+	toolTitles      map[string]string
+	lastCtrlC       time.Time
 
 	promptQueue chan string
 	permReply   chan string
@@ -687,6 +688,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
 			b.stateMu.Lock()
 			b.curThoughtID = ""
+			b.curThoughtRawID = ""
 			b.stateMu.Unlock()
 			if !skipLog {
 				b.appendLog(acpLogEntry{Type: "user", ID: u.MessageID, Text: u.Content.Text})
@@ -704,6 +706,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
 			b.stateMu.Lock()
 			b.curThoughtID = ""
+			b.curThoughtRawID = ""
 			b.stateMu.Unlock()
 			if !skipLog {
 				b.appendLog(acpLogEntry{Type: "assistant_chunk", ID: u.MessageID, Text: u.Content.Text})
@@ -729,16 +732,23 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 		}
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
 			if !skipLog {
-				tid := strings.TrimSpace(u.MessageID)
-				if tid == "" {
-					b.stateMu.Lock()
-					if b.curThoughtID == "" {
-						b.thoughtSeq++
+				rawID := strings.TrimSpace(u.MessageID)
+				b.stateMu.Lock()
+				// Some ACP engines reuse a fixed messageId for every thought block
+				// within a turn. Allocate a fresh per-segment ID whenever a new
+				// thought segment starts (after turn start / tool / assistant chunk)
+				// or when the upstream messageId changes.
+				if b.curThoughtID == "" || (rawID != "" && rawID != b.curThoughtRawID) {
+					b.thoughtSeq++
+					b.curThoughtRawID = rawID
+					if rawID != "" {
+						b.curThoughtID = fmt.Sprintf("%s-%d", rawID, b.thoughtSeq)
+					} else {
 						b.curThoughtID = fmt.Sprintf("th-%d-%d", b.turnSeq, b.thoughtSeq)
 					}
-					tid = b.curThoughtID
-					b.stateMu.Unlock()
 				}
+				tid := b.curThoughtID
+				b.stateMu.Unlock()
 				b.appendLog(acpLogEntry{Type: "thought_chunk", ID: tid, Text: u.Content.Text})
 			}
 		}
@@ -805,6 +815,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 
 		b.stateMu.Lock()
 		b.curThoughtID = ""
+		b.curThoughtRawID = ""
 		b.stateMu.Unlock()
 
 		if !skipLog {
@@ -1204,6 +1215,7 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 	b.turnUsageSeen = false
 	b.turnSeq++
 	b.curThoughtID = ""
+	b.curThoughtRawID = ""
 	b.stateMu.Unlock()
 
 	// Real-time session/prompt does not echo user_message_chunk, so bridge logs it.

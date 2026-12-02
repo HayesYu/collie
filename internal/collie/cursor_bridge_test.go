@@ -517,28 +517,35 @@ for raw in sys.stdin:
 	}
 
 	// Verify transcript written under transcripts/cursor/<sid>.jsonl and parsed by acpLine.
+	// agent_thought_chunk is persisted as dedicated thought_chunk (never mixed into assistant or PTY).
 	logPath := filepath.Join(transcriptDir, "cur-1111-2222-3333-444444444444.jsonl")
 	rawBefore, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("transcript missing: %v", err)
 	}
-	if strings.Contains(string(rawBefore), "internal thought") {
-		t.Fatal("agent_thought_chunk should not leak into transcript")
+	if !strings.Contains(string(rawBefore), `"type":"thought_chunk"`) || !strings.Contains(string(rawBefore), "internal thought") {
+		t.Fatalf("expected dedicated thought_chunk entry in transcript:\n%s", string(rawBefore))
+	}
+	if strings.Contains(outBuf.String(), "internal thought") {
+		t.Fatalf("agent_thought_chunk must not leak into PTY stdout:\n%s", outBuf.String())
 	}
 	tr := newTranscript(logPath, "cursor")
 	tr.update()
 	msgs := tr.view()
-	if len(msgs) != 3 {
+	if len(msgs) != 4 {
 		t.Fatalf("got %d msgs: %+v", len(msgs), msgs)
 	}
 	if msgs[0].Kind != "user" || msgs[0].Text != "check status" {
 		t.Errorf("msg[0] = %+v", msgs[0])
 	}
-	if msgs[1].Kind != "tool" || msgs[1].Name != "Run shell command" || msgs[1].Input != "/tmp/work" || msgs[1].Output != "M main.go" {
+	if msgs[1].Kind != "thought" || msgs[1].Text != "internal thought" || msgs[1].Status != "done" {
 		t.Errorf("msg[1] = %+v", msgs[1])
 	}
-	if msgs[2].Kind != "assistant" || msgs[2].Text != "perm=allow-once bypass=0" {
+	if msgs[2].Kind != "tool" || msgs[2].Name != "Run shell command" || msgs[2].Input != "/tmp/work" || msgs[2].Output != "M main.go" || msgs[2].Category != "command" || msgs[2].Status != "done" {
 		t.Errorf("msg[2] = %+v", msgs[2])
+	}
+	if msgs[3].Kind != "assistant" || msgs[3].Text != "perm=allow-once bypass=0" || strings.Contains(msgs[3].Text, "internal thought") {
+		t.Errorf("msg[3] = %+v", msgs[3])
 	}
 
 	// Part 2: Bypass=true auto-approves tool permission with allow-once,

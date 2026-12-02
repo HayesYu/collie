@@ -27,37 +27,54 @@ type SubagentCall struct {
 	ID     string `json:"id,omitempty"`
 }
 
+// DiffStat summarizes line-level additions and removals for an edit tool call.
+type DiffStat struct {
+	Added   int `json:"added,omitempty"`
+	Removed int `json:"removed,omitempty"`
+}
+
 // Message is one entry of the conversation view that wraps an agent terminal.
 type Message struct {
-	Kind string `json:"kind"` // user | assistant | tool | ask
+	Kind string `json:"kind"` // user | assistant | thought | tool | ask
 	Text string `json:"text,omitempty"`
 	Name string `json:"name,omitempty"`
 	// ask: the agent's question to the human (Claude's AskUserQuestion, or
 	// the Claude app's end-of-turn box); Options are its answers' labels,
 	// Output the answer once given, Input a recap that came with it.
-	Options  []string      `json:"options,omitempty"`
-	Input    string        `json:"input,omitempty"`
-	Detail   string        `json:"detail,omitempty"`
-	Output   string        `json:"output,omitempty"`
-	Error    bool          `json:"error,omitempty"`
-	Subagent *SubagentCall `json:"subagent,omitempty"`
-	at       int64         // where in the log its line starts
+	Options    []string      `json:"options,omitempty"`
+	Input      string        `json:"input,omitempty"`
+	Detail     string        `json:"detail,omitempty"`
+	Output     string        `json:"output,omitempty"`
+	Error      bool          `json:"error,omitempty"`
+	Subagent   *SubagentCall `json:"subagent,omitempty"`
+	Phase      string        `json:"phase,omitempty"`       // assistant: "interim" (timeline note) | ""/"final" (default)
+	TurnID     string        `json:"turn_id,omitempty"`     // turn grouping key, advances on each user message
+	StepID     string        `json:"step_id,omitempty"`     // stable disclosure key (tool_call_id / byte-offset)
+	Category   string        `json:"category,omitempty"`    // tool semantic category: read | search | edit | command | subagent | web
+	Status     string        `json:"status,omitempty"`      // running | done | error
+	Summary    string        `json:"summary,omitempty"`     // thought first-line summary / tool single-line target
+	Diff       string        `json:"diff,omitempty"`        // optional unified diff for edit tools
+	DiffStat   *DiffStat     `json:"diff_stat,omitempty"`   // {added, removed}
+	StartedAt  int64         `json:"started_at,omitempty"`  // Unix ms
+	DurationMs int64         `json:"duration_ms,omitempty"` // elapsed ms
+	at         int64         // where in the log its line starts
 }
 
 // transcript incrementally parses an agent's JSONL session log.
 type transcript struct {
 	path    string
-	format  string // claude | codex | agy
+	format  string // claude | codex | agy | acp
 	offset  int64
 	msgs    []*Message
 	tools   map[string]*Message
 	pending []*Message // agy: tool calls waiting for their output, in order
 	lastID  string
-	dropped int   // messages trimmed off the front, so positions stay stable
-	partial bool  // offset may be mid-line: skip to the next line first
-	began   int64 // where reading started (0: the top of the log)
-	lineAt  int64 // where the line being parsed starts
-	limit   int64 // stop reading here (0: at the end)
+	turnID  string // current turn_id (immutable byte-offset key of the turn's user line)
+	dropped int    // messages trimmed off the front, so positions stay stable
+	partial bool   // offset may be mid-line: skip to the next line first
+	began   int64  // where reading started (0: the top of the log)
+	lineAt  int64  // where the line being parsed starts
+	limit   int64  // stop reading here (0: at the end)
 }
 
 const (
@@ -65,6 +82,8 @@ const (
 	maxOutput   = 1600
 	maxInput    = 400
 	maxDetail   = 2400
+	maxThought  = 4000
+	maxDiff     = 4000
 )
 
 func newTranscript(path, format string) *transcript {
@@ -78,16 +97,19 @@ func newTranscript(path, format string) *transcript {
 	return &transcript{path: path, format: format, tools: map[string]*Message{}}
 }
 
-func clip(s string, n int) string {
-	s = strings.TrimSpace(s)
+func clipRaw(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
 	cut := n
-	for cut > 0 && (s[cut]&0xC0) == 0x80 { // stay on a UTF-8 boundary
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
 		cut--
 	}
 	return s[:cut] + " …"
+}
+
+func clip(s string, n int) string {
+	return clipRaw(strings.TrimSpace(s), n)
 }
 
 // update reads any complete lines appended since the last call. It reports
@@ -202,7 +224,315 @@ func (m *msgSync) patch(t *transcript) *msgPatch {
 	return &msgPatch{Base: base, From: from, Msgs: append([]*Message{}, view[from-base:]...), Earlier: t.earlierCursor()}
 }
 
-func (t *transcript) add(m *Message) { m.at = t.lineAt; t.msgs = append(t.msgs, m) }
+func (t *transcript) curTurnID() string {
+	if t.turnID == "" {
+		return "turn-0"
+	}
+	return t.turnID
+}
+
+func (t *transcript) add(m *Message) {
+	m.at = t.lineAt
+	if m.Kind == "user" {
+		t.turnID = fmt.Sprintf("turn-%d", t.lineAt)
+	}
+	if m.TurnID == "" {
+		m.TurnID = t.curTurnID()
+	}
+	if m.StepID == "" && (m.Kind == "tool" || m.Kind == "thought") {
+		m.StepID = fmt.Sprintf("%s:%d:%d", m.Kind, t.lineAt, len(t.msgs)+t.dropped)
+	}
+	if m.Kind == "tool" && m.Summary == "" && m.Input != "" {
+		m.Summary = m.Input
+	}
+	t.msgs = append(t.msgs, m)
+}
+
+// markTurnAssistantsInterim marks any earlier non-error assistant prose in the
+// current turn as Phase="interim" once a tool call follows it, so short mid-turn
+// commentary collapses onto the vertical execution rail while the final reply
+// stays at L1.
+func (t *transcript) markTurnAssistantsInterim() {
+	tid := t.curTurnID()
+	for i := len(t.msgs) - 1; i >= 0; i-- {
+		m := t.msgs[i]
+		if m.TurnID != tid {
+			break
+		}
+		if m.Kind == "user" {
+			break
+		}
+		if m.Kind == "assistant" && m.Phase == "" && !strings.HasPrefix(strings.TrimSpace(m.Text), "⚠") {
+			m.Phase = "interim"
+		}
+	}
+}
+
+// finishRunningThoughts settles any in-flight thought steps in the current turn
+// once a tool call, assistant message, or next user turn arrives.
+func (t *transcript) finishRunningThoughts(tsMs int64) {
+	tid := t.curTurnID()
+	for i := len(t.msgs) - 1; i >= 0; i-- {
+		m := t.msgs[i]
+		if m.TurnID != tid || m.Kind == "user" {
+			break
+		}
+		if m.Kind == "thought" && m.Status == "running" {
+			m.Status = "done"
+			if tsMs > 0 && m.StartedAt > 0 && tsMs >= m.StartedAt && m.DurationMs == 0 {
+				if d := tsMs - m.StartedAt; d < 10*60*1000 {
+					m.DurationMs = d
+				}
+			}
+		}
+	}
+}
+
+func parseTimestampMs(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if ts, ok := parseRFC3339Any(raw); ok {
+		return ts.UnixMilli()
+	}
+	return 0
+}
+
+func thoughtSummary(text string) string {
+	line := firstMeaningfulLine(text)
+	if line == "" {
+		return ""
+	}
+	line = strings.ReplaceAll(line, "**", "")
+	line = strings.ReplaceAll(line, "__", "")
+	line = strings.ReplaceAll(line, "`", "")
+	line = strings.TrimSpace(line)
+	runes := []rune(line)
+	if len(runes) > 84 {
+		return strings.TrimSpace(string(runes[:84])) + "…"
+	}
+	return line
+}
+
+func toolCategory(name string, sub *SubagentCall) string {
+	if sub != nil {
+		return "subagent"
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch low {
+	case "invoke_subagent", "agent", "task", "spawn_agent", "swarm", "define_subagent", "manage_subagents":
+		return "subagent"
+	case "read_file", "read", "fs.read", "view_file", "view_file_outline", "view_code_item", "list_dir", "cat":
+		return "read"
+	case "grep_search", "grep", "glob", "find_by_name", "workspace.search", "search", "ripgrep", "rg":
+		return "search"
+	case "edit_file", "edit", "multiedit", "multi_edit", "write_file", "write", "write_to_file",
+		"replace_file_content", "multi_replace_file_content", "fs.patch", "fs.write", "apply_patch", "notebookedit":
+		return "edit"
+	case "run_command", "bash", "local_shell_call", "exec_command", "shell", "terminal.exec", "execute",
+		"command_status", "send_command_input":
+		return "command"
+	case "search_web", "websearch", "webfetch", "read_url_content", "fetch":
+		return "web"
+	}
+	if strings.Contains(low, "read") || strings.Contains(low, "view_file") {
+		return "read"
+	}
+	if strings.Contains(low, "grep") || strings.Contains(low, "search") || strings.Contains(low, "find") || strings.Contains(low, "glob") {
+		return "search"
+	}
+	if strings.Contains(low, "edit") || strings.Contains(low, "patch") || strings.Contains(low, "write") || strings.Contains(low, "replace") {
+		return "edit"
+	}
+	if strings.Contains(low, "bash") || strings.Contains(low, "shell") || strings.Contains(low, "exec") || strings.Contains(low, "command") || strings.Contains(low, "terminal") {
+		return "command"
+	}
+	return ""
+}
+
+func acpKindCategory(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "read":
+		return "read"
+	case "search":
+		return "search"
+	case "edit", "delete", "move", "write":
+		return "edit"
+	case "execute", "command", "shell":
+		return "command"
+	case "fetch", "web":
+		return "web"
+	}
+	return ""
+}
+
+func diffStatFromUnified(diff string) *DiffStat {
+	if strings.TrimSpace(diff) == "" {
+		return nil
+	}
+	var add, del int
+	for _, l := range strings.Split(strings.ReplaceAll(diff, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(l, "+++") || strings.HasPrefix(l, "---") || strings.HasPrefix(l, "@@") {
+			continue
+		}
+		if strings.HasPrefix(l, "+") {
+			add++
+		} else if strings.HasPrefix(l, "-") {
+			del++
+		}
+	}
+	if add == 0 && del == 0 {
+		return nil
+	}
+	return &DiffStat{Added: add, Removed: del}
+}
+
+func buildUnifiedDiff(oldText, newText string, limit int) (string, *DiffStat) {
+	oldNorm := strings.ReplaceAll(oldText, "\r\n", "\n")
+	newNorm := strings.ReplaceAll(newText, "\r\n", "\n")
+	if oldNorm == newNorm {
+		return "", nil
+	}
+	var oldLines, newLines []string
+	if oldNorm != "" {
+		oldLines = strings.Split(oldNorm, "\n")
+	}
+	if newNorm != "" {
+		newLines = strings.Split(newNorm, "\n")
+	}
+	pref := 0
+	for pref < len(oldLines) && pref < len(newLines) && oldLines[pref] == newLines[pref] {
+		pref++
+	}
+	suff := 0
+	for suff < len(oldLines)-pref && suff < len(newLines)-pref &&
+		oldLines[len(oldLines)-1-suff] == newLines[len(newLines)-1-suff] {
+		suff++
+	}
+	delSlice := oldLines[pref : len(oldLines)-suff]
+	addSlice := newLines[pref : len(newLines)-suff]
+	if len(delSlice) == 0 && len(addSlice) == 0 {
+		return "", nil
+	}
+	ctxBefore := min(2, pref)
+	ctxAfter := min(2, suff)
+	oldStart := pref - ctxBefore + 1
+	newStart := pref - ctxBefore + 1
+	oldCount := ctxBefore + len(delSlice) + ctxAfter
+	newCount := ctxBefore + len(addSlice) + ctxAfter
+	var b strings.Builder
+	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@", oldStart, oldCount, newStart, newCount)
+	for i := pref - ctxBefore; i < pref; i++ {
+		b.WriteString("\n ")
+		b.WriteString(oldLines[i])
+	}
+	for _, l := range delSlice {
+		b.WriteString("\n-")
+		b.WriteString(l)
+	}
+	for _, l := range addSlice {
+		b.WriteString("\n+")
+		b.WriteString(l)
+	}
+	for i := len(oldLines) - suff; i < len(oldLines)-suff+ctxAfter; i++ {
+		b.WriteString("\n ")
+		b.WriteString(oldLines[i])
+	}
+	if limit <= 0 {
+		limit = maxDiff
+	}
+	return clip(b.String(), limit), &DiffStat{Added: len(addSlice), Removed: len(delSlice)}
+}
+
+func parseApplyPatchDiff(patch string, limit int) (target, diff string, stat *DiffStat) {
+	norm := strings.ReplaceAll(patch, "\r\n", "\n")
+	var files []string
+	var lines []string
+	var add, del int
+	for _, l := range strings.Split(norm, "\n") {
+		switch {
+		case strings.HasPrefix(l, "*** Update File: "):
+			f := strings.TrimSpace(strings.TrimPrefix(l, "*** Update File: "))
+			if f != "" {
+				files = append(files, f)
+				lines = append(lines, "@@ "+f+" @@")
+			}
+		case strings.HasPrefix(l, "*** Add File: "):
+			f := strings.TrimSpace(strings.TrimPrefix(l, "*** Add File: "))
+			if f != "" {
+				files = append(files, f)
+				lines = append(lines, "@@ +"+f+" @@")
+			}
+		case strings.HasPrefix(l, "*** Delete File: "):
+			f := strings.TrimSpace(strings.TrimPrefix(l, "*** Delete File: "))
+			if f != "" {
+				files = append(files, f)
+				lines = append(lines, "@@ -"+f+" @@")
+			}
+		case strings.HasPrefix(l, "@@"):
+			lines = append(lines, l)
+		case strings.HasPrefix(l, "+") && !strings.HasPrefix(l, "+++"):
+			add++
+			lines = append(lines, l)
+		case strings.HasPrefix(l, "-") && !strings.HasPrefix(l, "---"):
+			del++
+			lines = append(lines, l)
+		case strings.HasPrefix(l, " "):
+			lines = append(lines, l)
+		}
+	}
+	if len(files) > 0 {
+		target = strings.Join(files, ", ")
+	}
+	if add > 0 || del > 0 {
+		stat = &DiffStat{Added: add, Removed: del}
+	}
+	if len(lines) > 0 {
+		if limit <= 0 {
+			limit = maxDiff
+		}
+		diff = clip(strings.Join(lines, "\n"), limit)
+	}
+	return target, diff, stat
+}
+
+func extractToolDiff(name string, m map[string]any, plain string) (target, diff string, stat *DiffStat) {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "apply_patch" {
+		rawPatch := plain
+		if rawPatch == "" && m != nil {
+			rawPatch = argString(m, "patch", "input", "content", "diff")
+		}
+		if rawPatch != "" {
+			return parseApplyPatchDiff(rawPatch, maxDiff)
+		}
+		return "", "", nil
+	}
+	if m == nil {
+		return "", "", nil
+	}
+	switch low {
+	case "edit_file", "edit", "replace_file_content", "fs.patch":
+		oldStr := argString(m, "Target", "old_string", "oldString", "TargetContent", "oldText", "old_text")
+		newStr := argString(m, "Replacement", "new_string", "newString", "ReplacementContent", "newText", "new_text")
+		if oldStr != "" || newStr != "" {
+			d, st := buildUnifiedDiff(oldStr, newStr, maxDiff)
+			return "", d, st
+		}
+	case "write_file", "write", "write_to_file", "fs.write":
+		content := argString(m, "Content", "content", "CodeContent")
+		if content != "" {
+			lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+			d, st := buildUnifiedDiff("", content, maxDiff)
+			if st == nil && len(lines) > 0 {
+				st = &DiffStat{Added: len(lines)}
+			}
+			return "", d, st
+		}
+	}
+	return "", "", nil
+}
 
 // earlierCursor: where the messages before the view end, or 0 when the view
 // starts at the top of the log.
@@ -612,15 +942,30 @@ func formatStepsSummary(m map[string]any) (string, string) {
 func buildToolMessage(name string, raw json.RawMessage) *Message {
 	msg := &Message{Kind: "tool", Name: name}
 	m, plain := parseToolArgs(raw)
+	if tTarget, tDiff, tStat := extractToolDiff(name, m, plain); tDiff != "" || tStat != nil || tTarget != "" {
+		msg.Diff = tDiff
+		msg.DiffStat = tStat
+		if tTarget != "" && m == nil {
+			msg.Input = clip(tTarget, maxInput)
+			msg.Summary = msg.Input
+			msg.Category = toolCategory(name, nil)
+			return msg
+		}
+	}
 	if m == nil {
 		msg.Input = clip(plain, maxInput)
+		msg.Summary = msg.Input
+		msg.Category = toolCategory(name, nil)
 		return msg
 	}
 	if sub, summary := subagentOf(name, m); sub != nil {
 		msg.Input = summary
+		msg.Summary = summary
 		msg.Subagent = sub
+		msg.Category = "subagent"
 		return msg
 	}
+	msg.Category = toolCategory(name, nil)
 
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
@@ -811,6 +1156,11 @@ func attachToolOutput(m *Message, output string, isErr bool) {
 	}
 	m.Output = clip(output, maxOutput)
 	m.Error = isErr
+	if isErr {
+		m.Status = "error"
+	} else {
+		m.Status = "done"
+	}
 	if m.Subagent != nil && m.Subagent.ID == "" {
 		if match := subagentIDRe.FindStringSubmatch(output); match != nil {
 			m.Subagent.ID = match[1]
@@ -850,6 +1200,7 @@ func textOf(raw json.RawMessage) string {
 func (t *transcript) claudeLine(line []byte) bool {
 	var e struct {
 		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
 		IsMeta    bool   `json:"isMeta"`
 		Sidechain bool   `json:"isSidechain"`
 		Message   struct {
@@ -873,6 +1224,7 @@ func (t *transcript) claudeLine(line []byte) bool {
 	if json.Unmarshal(line, &e) != nil || e.Sidechain {
 		return false
 	}
+	tsMs := parseTimestampMs(e.Timestamp)
 	// What the human typed while the agent was busy is logged as a queued
 	// command once the agent takes it, not as a user line.
 	if a := e.Attachment; e.Type == "attachment" && a != nil && a.Type == "queued_command" {
@@ -890,7 +1242,8 @@ func (t *transcript) claudeLine(line []byte) bool {
 		if kind != "human" || strings.TrimSpace(text) == "" || noise(text) {
 			return false
 		}
-		t.add(&Message{Kind: "user", Text: strings.TrimSpace(text)})
+		t.finishRunningThoughts(tsMs)
+		t.add(&Message{Kind: "user", Text: strings.TrimSpace(text), StartedAt: tsMs})
 		t.lastID = ""
 		return true
 	}
@@ -906,7 +1259,8 @@ func (t *transcript) claudeLine(line []byte) bool {
 		if body == "" {
 			return false
 		}
-		t.add(&Message{Kind: "user", Text: body})
+		t.finishRunningThoughts(tsMs)
+		t.add(&Message{Kind: "user", Text: body, StartedAt: tsMs})
 		t.lastID = ""
 		return true
 	}
@@ -921,7 +1275,8 @@ func (t *transcript) claudeLine(line []byte) bool {
 			if noise(s) {
 				return false
 			}
-			t.add(&Message{Kind: "user", Text: s})
+			t.finishRunningThoughts(tsMs)
+			t.add(&Message{Kind: "user", Text: s, StartedAt: tsMs})
 			t.lastID = ""
 			return true
 		}
@@ -941,6 +1296,9 @@ func (t *transcript) claudeLine(line []byte) bool {
 			case "tool_result":
 				if m := t.tools[b.ToolUseID]; m != nil {
 					attachToolOutput(m, textOf(b.Content), b.IsError)
+					if tsMs > 0 && m.StartedAt > 0 && tsMs >= m.StartedAt {
+						m.DurationMs = tsMs - m.StartedAt
+					}
 					changed = true
 				}
 			case "text":
@@ -953,44 +1311,81 @@ func (t *transcript) claudeLine(line []byte) bool {
 			}
 		}
 		if len(text) > 0 {
-			t.add(&Message{Kind: "user", Text: strings.Join(text, "\n")})
+			t.finishRunningThoughts(tsMs)
+			t.add(&Message{Kind: "user", Text: strings.Join(text, "\n"), StartedAt: tsMs})
 			t.lastID = ""
 			changed = true
 		}
 		return changed
 	case "assistant":
 		var blocks []struct {
-			Type  string          `json:"type"`
-			Text  string          `json:"text"`
-			ID    string          `json:"id"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
 		}
 		json.Unmarshal(e.Message.Content, &blocks)
 		changed := false
-		for _, b := range blocks {
+		for bi, b := range blocks {
 			switch b.Type {
+			case "thinking":
+				th := strings.TrimSpace(orStr(b.Thinking, b.Text))
+				if th == "" {
+					continue
+				}
+				if n := len(t.msgs); n > 0 && e.Message.ID != "" && t.lastID == e.Message.ID && t.msgs[n-1].Kind == "thought" {
+					t.msgs[n-1].Text = clip(t.msgs[n-1].Text+"\n\n"+th, maxThought)
+					t.msgs[n-1].Summary = thoughtSummary(t.msgs[n-1].Text)
+					if tsMs > 0 && t.msgs[n-1].StartedAt > 0 && tsMs >= t.msgs[n-1].StartedAt {
+						t.msgs[n-1].DurationMs = tsMs - t.msgs[n-1].StartedAt
+					}
+				} else {
+					sid := ""
+					if e.Message.ID != "" {
+						sid = fmt.Sprintf("thought:%s:%d", e.Message.ID, bi)
+					}
+					t.add(&Message{
+						Kind:      "thought",
+						Text:      clip(th, maxThought),
+						Summary:   thoughtSummary(th),
+						StepID:    sid,
+						Status:    "done",
+						StartedAt: tsMs,
+					})
+				}
+				changed = true
 			case "text":
 				if strings.TrimSpace(b.Text) == "" {
 					continue
 				}
+				t.finishRunningThoughts(tsMs)
 				// Claude Code streams one API message as several entries; merge them.
 				if n := len(t.msgs); n > 0 && t.lastID == e.Message.ID && t.msgs[n-1].Kind == "assistant" {
 					t.msgs[n-1].Text += "\n\n" + b.Text
 				} else {
-					t.add(&Message{Kind: "assistant", Text: b.Text})
+					t.add(&Message{Kind: "assistant", Text: b.Text, StartedAt: tsMs})
 				}
 				changed = true
 			case "tool_use":
+				t.finishRunningThoughts(tsMs)
 				if m := askOf(b.Name, b.Input); m != nil {
 					if m.Name == "AskUserQuestion" {
 						t.tools[b.ID] = m // its result is the answer
 					}
+					m.StartedAt = tsMs
 					t.add(m)
 					changed = true
 					continue
 				}
+				t.markTurnAssistantsInterim()
 				m := buildToolMessage(b.Name, b.Input)
+				if b.ID != "" {
+					m.StepID = "tool:" + b.ID
+				}
+				m.Status = "running"
+				m.StartedAt = tsMs
 				t.tools[b.ID] = m
 				t.add(m)
 				changed = true
@@ -1004,14 +1399,20 @@ func (t *transcript) claudeLine(line []byte) bool {
 
 func (t *transcript) codexLine(line []byte) bool {
 	var e struct {
-		Type    string `json:"type"`
-		Payload struct {
-			Type      string          `json:"type"`
-			Role      string          `json:"role"`
-			Content   json.RawMessage `json:"content"`
+		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
+		Payload   struct {
+			Type    string          `json:"type"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+			Summary []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"summary"`
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 			Input     json.RawMessage `json:"input"`
+			Action    json.RawMessage `json:"action"`
 			CallID    string          `json:"call_id"`
 			Output    json.RawMessage `json:"output"`
 		} `json:"payload"`
@@ -1019,8 +1420,33 @@ func (t *transcript) codexLine(line []byte) bool {
 	if json.Unmarshal(line, &e) != nil || e.Type != "response_item" {
 		return false
 	}
+	tsMs := parseTimestampMs(e.Timestamp)
 	p := e.Payload
 	switch p.Type {
+	case "reasoning":
+		var parts []string
+		for _, s := range p.Summary {
+			if txt := strings.TrimSpace(s.Text); txt != "" {
+				parts = append(parts, txt)
+			}
+		}
+		if len(parts) == 0 && len(p.Content) > 0 {
+			if txt := strings.TrimSpace(textOf(p.Content)); txt != "" {
+				parts = append(parts, txt)
+			}
+		}
+		if len(parts) == 0 {
+			return false
+		}
+		body := strings.Join(parts, "\n\n")
+		t.add(&Message{
+			Kind:      "thought",
+			Text:      clip(body, maxThought),
+			Summary:   thoughtSummary(body),
+			Status:    "done",
+			StartedAt: tsMs,
+		})
+		return true
 	case "message":
 		if p.Role != "user" && p.Role != "assistant" {
 			return false
@@ -1040,24 +1466,44 @@ func (t *transcript) codexLine(line []byte) bool {
 		if len(parts) == 0 {
 			return false
 		}
-		t.add(&Message{Kind: p.Role, Text: strings.Join(parts, "\n\n")})
+		t.finishRunningThoughts(tsMs)
+		t.add(&Message{Kind: p.Role, Text: strings.Join(parts, "\n\n"), StartedAt: tsMs})
 		return true
 	case "function_call", "custom_tool_call", "local_shell_call":
 		args := p.Arguments
 		if len(args) == 0 {
 			args = p.Input
 		}
+		if len(args) == 0 {
+			args = p.Action
+		}
 		toolName := p.Name
 		if toolName == "" {
-			toolName = "shell"
+			if p.Type == "local_shell_call" {
+				toolName = "local_shell_call"
+			} else {
+				toolName = "shell"
+			}
 		}
+		t.finishRunningThoughts(tsMs)
+		t.markTurnAssistantsInterim()
 		m := buildToolMessage(toolName, args)
+		if p.CallID != "" {
+			m.StepID = "tool:" + p.CallID
+		}
+		m.Status = "running"
+		m.StartedAt = tsMs
 		t.tools[p.CallID] = m
 		t.add(m)
 		return true
 	case "function_call_output", "custom_tool_call_output":
 		if m := t.tools[p.CallID]; m != nil {
-			attachToolOutput(m, textOf(p.Output), false)
+			out := textOf(p.Output)
+			isErr := strings.Contains(out, "Process exited with code ") && !strings.Contains(out, "Process exited with code 0")
+			attachToolOutput(m, out, isErr)
+			if tsMs > 0 && m.StartedAt > 0 && tsMs >= m.StartedAt {
+				m.DurationMs = tsMs - m.StartedAt
+			}
 			return true
 		}
 	}
@@ -1071,7 +1517,10 @@ func (t *transcript) agyLine(line []byte) bool {
 	var e struct {
 		Type      string `json:"type"`
 		Source    string `json:"source"`
+		CreatedAt string `json:"created_at"`
 		Content   string `json:"content"`
+		Thinking  string `json:"thinking"`
+		Thought   string `json:"thought"`
 		ToolCalls []struct {
 			Name string          `json:"name"`
 			Args json.RawMessage `json:"args"`
@@ -1080,6 +1529,7 @@ func (t *transcript) agyLine(line []byte) bool {
 	if json.Unmarshal(line, &e) != nil {
 		return false
 	}
+	tsMs := parseTimestampMs(e.CreatedAt)
 	switch e.Type {
 	case "USER_INPUT":
 		text := e.Content
@@ -1091,16 +1541,38 @@ func (t *transcript) agyLine(line []byte) bool {
 		if strings.TrimSpace(text) == "" {
 			return false
 		}
-		t.add(&Message{Kind: "user", Text: text})
+		t.finishRunningThoughts(tsMs)
+		t.add(&Message{Kind: "user", Text: text, StartedAt: tsMs})
 		return true
 	case "PLANNER_RESPONSE":
 		changed := false
-		if strings.TrimSpace(e.Content) != "" {
-			t.add(&Message{Kind: "assistant", Text: e.Content})
+		th := strings.TrimSpace(orStr(e.Thinking, e.Thought))
+		if th != "" {
+			t.add(&Message{
+				Kind:      "thought",
+				Text:      clip(th, maxThought),
+				Summary:   thoughtSummary(th),
+				Status:    "done",
+				StartedAt: tsMs,
+			})
 			changed = true
 		}
-		for _, c := range e.ToolCalls {
+		if strings.TrimSpace(e.Content) != "" {
+			phase := ""
+			if len(e.ToolCalls) > 0 {
+				phase = "interim"
+			}
+			t.add(&Message{Kind: "assistant", Text: e.Content, Phase: phase, StartedAt: tsMs})
+			changed = true
+		}
+		if len(e.ToolCalls) > 0 {
+			t.markTurnAssistantsInterim()
+		}
+		for i, c := range e.ToolCalls {
 			m := buildToolMessage(c.Name, c.Args)
+			m.StepID = fmt.Sprintf("tool:%d:%d", t.lineAt, i)
+			m.Status = "running"
+			m.StartedAt = tsMs
 			t.add(m)
 			t.pending = append(t.pending, m)
 			changed = true
@@ -1112,6 +1584,29 @@ func (t *transcript) agyLine(line []byte) bool {
 		}
 		m := t.pending[0]
 		t.pending = t.pending[1:]
+		startMs, endMs := agyTimingFromContent(e.Content)
+		if startMs > 0 {
+			// Backfill duration on a preceding thought in the same turn when it
+			// started at PLANNER_RESPONSE.created_at and has no duration yet.
+			for i := len(t.msgs) - 1; i >= 0; i-- {
+				prev := t.msgs[i]
+				if prev.TurnID != m.TurnID || prev.Kind == "user" {
+					break
+				}
+				if prev.Kind == "thought" && prev.StartedAt > 0 && prev.DurationMs == 0 && startMs > prev.StartedAt {
+					if d := startMs - prev.StartedAt; d < 10*60*1000 {
+						prev.DurationMs = d
+					}
+					break
+				}
+			}
+			m.StartedAt = startMs
+		}
+		if endMs > 0 && m.StartedAt > 0 && endMs >= m.StartedAt {
+			m.DurationMs = endMs - m.StartedAt
+		} else if tsMs > 0 && m.StartedAt > 0 && tsMs >= m.StartedAt {
+			m.DurationMs = tsMs - m.StartedAt
+		}
 		isErr := strings.Contains(e.Content, "exited with code") && !strings.Contains(e.Content, "exited with code 0")
 		attachToolOutput(m, agyOutput(e.Content), isErr)
 		return true
@@ -1119,7 +1614,8 @@ func (t *transcript) agyLine(line []byte) bool {
 		if strings.TrimSpace(e.Content) == "" {
 			return false
 		}
-		t.add(&Message{Kind: "assistant", Text: "⚠ " + e.Content})
+		t.finishRunningThoughts(tsMs)
+		t.add(&Message{Kind: "assistant", Text: "⚠ " + e.Content, StartedAt: tsMs})
 		return true
 	}
 	return false
@@ -1127,6 +1623,25 @@ func (t *transcript) agyLine(line []byte) bool {
 
 func agyToolSummary(raw json.RawMessage) string {
 	return buildToolMessage("", raw).Input
+}
+
+// agyTimingFromContent extracts Created At / Completed At timestamps from
+// Antigravity's tool result header before agyOutput strips them for display.
+func agyTimingFromContent(s string) (startMs, endMs int64) {
+	for _, l := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(l, "Created At:") {
+			if ms := parseTimestampMs(strings.TrimPrefix(l, "Created At:")); ms > 0 {
+				startMs = ms
+			}
+		} else if strings.HasPrefix(l, "Completed At:") {
+			if ms := parseTimestampMs(strings.TrimPrefix(l, "Completed At:")); ms > 0 {
+				endMs = ms
+			}
+		} else if startMs > 0 && endMs > 0 {
+			break
+		}
+	}
+	return startMs, endMs
 }
 
 // agyOutput drops agy's timing preamble from a tool result.
@@ -1160,32 +1675,82 @@ func (t *transcript) acpLine(line []byte) bool {
 		if strings.TrimSpace(e.Text) == "" {
 			return false
 		}
-		t.add(&Message{Kind: "user", Text: e.Text})
+		t.finishRunningThoughts(e.TS)
+		t.add(&Message{Kind: "user", Text: e.Text, StartedAt: e.TS})
 		if e.ID != "" {
 			t.lastID = "u:" + e.ID
 		} else {
 			t.lastID = ""
 		}
 		return true
+	case "thought_chunk", "thought":
+		if e.Text == "" {
+			return false
+		}
+		thKey := "th:" + e.ID
+		if len(t.msgs) > 0 && t.lastID == thKey && t.msgs[len(t.msgs)-1].Kind == "thought" {
+			prev := t.msgs[len(t.msgs)-1]
+			if len(prev.Text) < maxThought {
+				prev.Text = clipRaw(prev.Text+e.Text, maxThought)
+				prev.Summary = thoughtSummary(prev.Text)
+			}
+			if e.TS > 0 && prev.StartedAt > 0 && e.TS >= prev.StartedAt {
+				prev.DurationMs = e.TS - prev.StartedAt
+			}
+			if e.Type == "thought" {
+				prev.Status = "done"
+			}
+			return true
+		}
+		if strings.TrimSpace(e.Text) == "" {
+			return false
+		}
+		status := "running"
+		if e.Type == "thought" {
+			status = "done"
+		}
+		sid := ""
+		if e.ID != "" {
+			sid = "thought:" + e.ID
+		}
+		body := clipRaw(strings.TrimLeft(e.Text, "\r\n"), maxThought)
+		t.add(&Message{
+			Kind:      "thought",
+			Text:      body,
+			Summary:   thoughtSummary(body),
+			StepID:    sid,
+			Status:    status,
+			StartedAt: e.TS,
+		})
+		t.lastID = thKey
+		return true
 	case "assistant_chunk", "assistant":
 		if e.Text == "" {
 			return false
 		}
+		t.finishRunningThoughts(e.TS)
 		if e.ID != "" && len(t.msgs) > 0 && t.lastID == e.ID && t.msgs[len(t.msgs)-1].Kind == "assistant" {
 			t.msgs[len(t.msgs)-1].Text += e.Text
 			return true
 		}
-		t.add(&Message{Kind: "assistant", Text: e.Text})
+		t.add(&Message{Kind: "assistant", Text: e.Text, StartedAt: e.TS})
 		t.lastID = e.ID
 		return true
 	case "tool":
+		t.finishRunningThoughts(e.TS)
+		t.markTurnAssistantsInterim()
 		var m *Message
 		if e.ID != "" {
 			m = t.tools[e.ID]
 		}
 		if m == nil {
-			m = &Message{Kind: "tool"}
+			m = &Message{
+				Kind:      "tool",
+				Status:    "running",
+				StartedAt: e.TS,
+			}
 			if e.ID != "" {
+				m.StepID = "tool:" + e.ID
 				t.tools[e.ID] = m
 			}
 			t.add(m)
@@ -1198,8 +1763,12 @@ func (t *transcript) acpLine(line []byte) bool {
 		if m.Name == "" {
 			m.Name = orStr(strings.TrimSpace(e.Kind), "Tool")
 		}
+		if cat := orStr(acpKindCategory(e.Kind), toolCategory(m.Name, m.Subagent)); cat != "" {
+			m.Category = cat
+		}
 		if inp := strings.TrimSpace(e.Input); inp != "" {
 			m.Input = clip(inp, maxInput)
+			m.Summary = m.Input
 		} else if len(e.Locations) > 0 {
 			var paths []string
 			for _, p := range e.Locations {
@@ -1209,20 +1778,43 @@ func (t *transcript) acpLine(line []byte) bool {
 			}
 			if len(paths) > 0 {
 				m.Input = clip(strings.Join(paths, ", "), maxInput)
+				m.Summary = m.Input
 			}
 		}
 		if out := strings.TrimSpace(e.Output); out != "" {
 			m.Output = clip(out, maxOutput)
 		}
-		if e.Error || strings.EqualFold(e.Status, "failed") || strings.EqualFold(e.Status, "error") {
+		if d := strings.TrimSpace(e.Diff); d != "" {
+			m.Diff = clip(d, maxDiff)
+			m.DiffStat = diffStatFromUnified(m.Diff)
+		}
+		stLow := strings.ToLower(strings.TrimSpace(e.Status))
+		if e.Error || stLow == "failed" || stLow == "error" {
 			m.Error = true
+			m.Status = "error"
+		} else if stLow == "completed" || stLow == "done" {
+			m.Status = "done"
+		} else if stLow == "in_progress" || stLow == "pending" || stLow == "running" {
+			if m.Status == "" {
+				m.Status = "running"
+			}
+		} else if m.Output != "" {
+			m.Status = "done"
+		}
+		if e.TS > 0 {
+			if m.StartedAt == 0 {
+				m.StartedAt = e.TS
+			} else if e.TS >= m.StartedAt {
+				m.DurationMs = e.TS - m.StartedAt
+			}
 		}
 		return true
 	case "error":
 		if strings.TrimSpace(e.Text) == "" {
 			return false
 		}
-		t.add(&Message{Kind: "assistant", Text: "⚠ " + strings.TrimSpace(e.Text)})
+		t.finishRunningThoughts(e.TS)
+		t.add(&Message{Kind: "assistant", Text: "⚠ " + strings.TrimSpace(e.Text), StartedAt: e.TS})
 		t.lastID = ""
 		return true
 	}

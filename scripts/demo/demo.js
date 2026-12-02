@@ -439,18 +439,28 @@
       tool("Edit", "src/pages/Home.tsx", "+2 −2"),
     ],
     "w3:p1": [
-      { kind: "user", text: "/orders?page=N 在最后一页会多返回一条重复记录，修一下并补测试。" },
-      tool("Read", "internal/orders/list.go", "112 lines"),
-      tool("Read", "internal/orders/list_test.go", "86 lines"),
-      { kind: "assistant", text: "找到了：`offset` 用的是 `page * size`，但 `page` 从 1 开始，最后一页会和前一页重叠一条。改成 `(page-1) * size`，再加一个跨页不重复的测试。" },
-      tool("Edit", "internal/orders/list.go", "+3 −1"),
-      tool("Edit", "internal/orders/list_test.go", "+24"),
-      tool("Bash", "go test ./internal/orders/...", "ok  shop-api/internal/orders  0.41s"),
-      { kind: "assistant", text: "改好了，跨页去重测试全部通过。" },
+      { kind: "user", turn_id: "turn-w3-1", text: "/orders?page=N 在最后一页会多返回一条重复记录，修一下并补测试。" },
+      { kind: "thought", turn_id: "turn-w3-1", step_id: "w3-th1", summary: "检查分页 offset 计算与跨页边界测试", duration_ms: 2100, text: "先阅读 `internal/orders/list.go` 里的分页 offset 推导逻辑，确认 `page` 是从 0 还是从 1 开始计数，再补一条跨页去重单测。" },
+      tool("Read", "internal/orders/list.go", "112 lines", false, { turn_id: "turn-w3-1", step_id: "w3-t1", category: "read", duration_ms: 220 }),
+      tool("Read", "internal/orders/list_test.go", "86 lines", false, { turn_id: "turn-w3-1", step_id: "w3-t2", category: "read", duration_ms: 190 }),
+      { kind: "assistant", turn_id: "turn-w3-1", phase: "interim", text: "找到了：`offset` 用的是 `page * size`，但 `page` 从 1 开始，最后一页会和前一页重叠一条。改成 `(page-1) * size`，再加一个跨页不重复的测试。" },
+      tool("Edit", "internal/orders/list.go", "+3 −1", false, {
+        turn_id: "turn-w3-1", step_id: "w3-t3", category: "edit", duration_ms: 640,
+        diff_stat: { added: 3, removed: 1 },
+        diff: "@@ -34,4 +34,6 @@ func calcOffset(page, size int) int {\n-  return page * size\n+  if page <= 1 {\n+    return 0\n+  }\n+  return (page - 1) * size\n }",
+      }),
+      tool("Edit", "internal/orders/list_test.go", "+24", false, {
+        turn_id: "turn-w3-1", step_id: "w3-t4", category: "edit", duration_ms: 520,
+        diff_stat: { added: 24, removed: 0 },
+      }),
+      tool("Bash", "go test ./internal/orders/...", "ok  shop-api/internal/orders  0.41s", false, { turn_id: "turn-w3-1", step_id: "w3-t5", category: "command", duration_ms: 1850 }),
+      { kind: "assistant", turn_id: "turn-w3-1", phase: "final", text: "改好了，跨页去重测试全部通过。" },
     ],
     "w4:p1": [
-      { kind: "user", text: "migrations/ 里有不少重复和废弃的脚本，整理一下，保证从空库能一路升到最新。" },
+      { kind: "user", turn_id: "turn-w4-1", text: "migrations/ 里有不少重复和废弃的脚本，整理一下，保证从空库能一路升到最新。" },
+      { kind: "thought", turn_id: "turn-w4-1", step_id: "w4-th1", summary: "派出研究子代理梳理重复索引与废弃回滚文件", duration_ms: 1800, text: "`migrations/` 文件较多，先派一个只读 `research` 子代理扫描重复建索引与从未执行过的回滚脚本，再合并验证空库迁移。" },
       tool("invoke_subagent", "扫描 migrations/ 目录下所有 SQL 脚本，找出重复加索引和未执行过的回滚文件。", 'Created the following subagent:\n{\n  "conversationId": "a84f2c19-9012-4e7b-b3d1-0123456789ab",\n  "subagentDescriptor": {\n    "typeName": "research",\n    "role": "Migration Auditor"\n  }\n}', false, {
+        turn_id: "turn-w4-1", step_id: "w4-t1", category: "subagent", duration_ms: 6200,
         subagent: {
           type: "research",
           role: "Migration Auditor",
@@ -459,25 +469,57 @@
         },
       }),
       tool("update_steps", "3/3 · 全部完成", "OK", false, {
+        turn_id: "turn-w4-1", step_id: "w4-t2", duration_ms: 140,
         detail: "[x] 扫描并分组重复索引脚本\n[x] 清理废弃回滚文件并验证空库迁移\n[x] 补充 migrations/README.md 规范",
       }),
-      tool("Bash", "make db-reset && make migrate", "ok: 33 migrations applied"),
-      tool("Edit", "migrations/README.md", "+18"),
-      { kind: "assistant", text: "整理完了：\n\n- 合并了 6 个只加索引的小脚本，删掉 3 个从没在生产跑过的回滚脚本\n- 从空库升级到最新验证通过（41 → 33 个文件）\n- `migrations/README.md` 写了命名规则和怎么加新脚本" },
+      tool("Bash", "make db-reset && make migrate", "ok: 33 migrations applied", false, { turn_id: "turn-w4-1", step_id: "w4-t3", category: "command", duration_ms: 4900 }),
+      tool("Edit", "migrations/README.md", "+18", false, { turn_id: "turn-w4-1", step_id: "w4-t4", category: "edit", duration_ms: 480, diff_stat: { added: 18, removed: 0 } }),
+      { kind: "assistant", turn_id: "turn-w4-1", phase: "final", text: "整理完了：\n\n- 合并了 6 个只加索引的小脚本，删掉 3 个从没在生产跑过的回滚脚本\n- 从空库升级到最新验证通过（41 → 33 个文件）\n- `migrations/README.md` 写了命名规则和怎么加新脚本" },
     ],
     "w5:p1": [
-      { kind: "user", text: "[collie] 找出 TestOrdersPagination 偶发失败的原因并修好。完成后 collie report。" },
-      tool("Bash", "go test -run TestOrdersPagination -count=50 ./internal/orders", "--- FAIL: 3 of 50"),
-      tool("Read", "internal/orders/list.go", "112 lines"),
-      { kind: "assistant", text: "50 次里挂 3 次。测试在同一秒内插入多条订单，而查询只按 `created_at` 排序，同一秒的顺序数据库不保证。加上 `id` 作为第二排序键。" },
-      tool("Edit", "internal/orders/list.go", "+1 −1"),
-      tool("Bash", "go test -run TestOrdersPagination -count=200 ./internal/orders"),
+      { kind: "user", turn_id: "turn-w5-1", text: "[collie] 找出 TestOrdersPagination 偶发失败的原因并修好。完成后 collie report。" },
+      { kind: "thought", turn_id: "turn-w5-1", step_id: "w5-t1-th1", summary: "先高频复现偶发失败，确认排序键与时间戳精度", duration_ms: 2600, text: "先用 `-count=50` 复现 `TestOrdersPagination` 的偶发失败。分页测试偶发不稳定常见于排序字段存在并列值（例如同一秒或同一毫秒内创建的订单），缺少确定性的第二排序键。" },
+      tool("Bash", "go test -run TestOrdersPagination -count=50 ./internal/orders", "--- FAIL: TestOrdersPagination (0.14s)\n    list_test.go:64: page 2 repeated order #1042\nFAIL\tshop-api/internal/orders\t1.82s (3 of 50 failed)", true, {
+        turn_id: "turn-w5-1", step_id: "w5-t1-s1", category: "command", status: "error", duration_ms: 4200,
+      }),
+      tool("Read", "internal/orders/list.go", " 58 │ const listSQL = `\n 59 │   SELECT id, user_id, status, total_cents, created_at\n 60 │   FROM orders\n 61 │   WHERE user_id = $1\n 62 │   ORDER BY created_at DESC\n 63 │   LIMIT $2 OFFSET $3`", false, {
+        turn_id: "turn-w5-1", step_id: "w5-t1-s2", category: "read", duration_ms: 240,
+      }),
+      { kind: "thought", turn_id: "turn-w5-1", step_id: "w5-t1-th2", summary: "确认根因：仅按 created_at 排序导致同秒订单乱序", duration_ms: 3100, text: "50 次里挂 3 次，根因明确：`listSQL` 仅按 `created_at DESC` 排序，同秒内插入的订单在不同查询计划下相对顺序不固定。补上 `id DESC` 作为第二排序键即可保证分页确定性，无需改动接口签名。" },
+      { kind: "assistant", turn_id: "turn-w5-1", phase: "interim", text: "50 次里挂 3 次。测试在同一秒内插入多条订单，而查询只按 `created_at` 排序，同一秒的顺序数据库不保证。加上 `id DESC` 作为第二排序键。" },
+      tool("Edit", "internal/orders/list.go", "+2 −1", false, {
+        turn_id: "turn-w5-1", step_id: "w5-t1-s3", category: "edit", duration_ms: 680,
+        diff_stat: { added: 2, removed: 1 },
+        diff: "@@ -58,6 +58,7 @@ const listSQL = `\n   SELECT id, user_id, status, total_cents, created_at\n   FROM orders\n   WHERE user_id = $1\n-  ORDER BY created_at DESC\n+  -- Tie-break same-second orders deterministically by primary key\n+  ORDER BY created_at DESC, id DESC\n   LIMIT $2 OFFSET $3`",
+      }),
+      tool("Bash", "go test -run TestOrdersPagination -count=100 ./internal/orders", "=== RUN   TestOrdersPagination\n--- PASS: TestOrdersPagination (0.01s)\nPASS\nok  \tshop-api/internal/orders\t1.24s", false, {
+        turn_id: "turn-w5-1", step_id: "w5-t1-s4", category: "command", duration_ms: 3400,
+      }),
+      { kind: "assistant", turn_id: "turn-w5-1", phase: "final", text: "已定位并修复 `TestOrdersPagination` 偶发失败：\n\n- **根因**：同秒创建的订单仅按 `created_at DESC` 排序，相邻页边界出现重复记录\n- **修复**：在 `internal/orders/list.go` 补充 `id DESC` 第二排序键\n- **验证**：`go test -run TestOrdersPagination -count=100` 100/100 通过" },
+      { kind: "user", turn_id: "turn-w5-2", text: "顺便加个 `-race` 并发翻页压测用例，把整个 `internal/orders` 跑 200 轮确认稳定。" },
+      { kind: "thought", turn_id: "turn-w5-2", step_id: "w5-t2-th1", summary: "检查订单分页缓存的并发读取与写回路径", duration_ms: 2200, text: "查看 `internal/orders/cache.go` 与 `list_test.go`，设计 16 并发协程同时翻页与写入新订单的 `-race` 用例。" },
+      tool("Read", "internal/orders/list_test.go", " 74 │ func TestOrdersPagination(t *testing.T) {\n 75 │   seedOrders(t, db, 45)\n 76 │   got := collectAllPages(t, svc, 10)\n 77 │   requireUniqueOrderIDs(t, got)\n 78 │ }", false, {
+        turn_id: "turn-w5-2", step_id: "w5-t2-s1", category: "read", duration_ms: 210,
+      }),
+      tool("Bash", "go test -race -run TestOrdersPagination -count=20 ./internal/orders", "WARNING: DATA RACE\nRead at 0x00c00018a218 by goroutine 19:\n  shop-api/internal/orders.(*PageCache).Get()\n      internal/orders/cache.go:52 +0x94\nFAIL\tshop-api/internal/orders\t0.94s", true, {
+        turn_id: "turn-w5-2", step_id: "w5-t2-s2", category: "command", status: "error", duration_ms: 3900,
+      }),
+      { kind: "thought", turn_id: "turn-w5-2", step_id: "w5-t2-th2", summary: "捕获缓存副本共享切片的数据竞争，改为返回浅拷贝", duration_ms: 2900, text: "`-race` 捕获到 `PageCache.Get()` 直接返回了底层切片引用，并发翻页调用方读取时与驱逐写入冲突。改为返回 `slices.Clone` 副本并补充并发压测用例。" },
+      tool("Edit", "internal/orders/cache.go", "+8 −3", false, {
+        turn_id: "turn-w5-2", step_id: "w5-t2-s3", category: "edit", duration_ms: 560,
+        diff_stat: { added: 8, removed: 3 },
+        diff: "@@ -48,6 +48,11 @@ func (c *PageCache) Get(key string) ([]Order, bool) {\n   c.mu.RLock()\n-  items, ok := c.entries[key]\n-  c.mu.RUnlock()\n-  return items, ok\n+  items, ok := c.entries[key]\n+  if !ok {\n+    c.mu.RUnlock()\n+    return nil, false\n+  }\n+  out := append([]Order(nil), items...)\n+  c.mu.RUnlock()\n+  return out, true\n }",
+      }),
+      tool("Bash", "go test -race -run TestOrdersPagination -count=200 ./internal/orders", "=== RUN   TestOrdersPagination\n=== RUN   TestOrdersPaginationConcurrent/workers=16\n    running 142/200 iterations under -race…", false, {
+        turn_id: "turn-w5-2", step_id: "w5-t2-s4", category: "command", status: "running", started_at: now - 8400,
+      }),
     ],
     "w6:p1@macbook": [
-      { kind: "user", text: "[collie] 根据 v1.3..main 的提交写 v1.4 发布说明。完成后 collie report。" },
-      tool("Bash", "git log --oneline v1.3..main", "27 commits"),
-      tool("Edit", "CHANGELOG.md", "+38"),
-      { kind: "assistant", text: "CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项（配置项 `api_url` 改名为 `api_base`；最低 Node 版本升到 22）。" },
+      { kind: "user", turn_id: "turn-w6-1", text: "[collie] 根据 v1.3..main 的提交写 v1.4 发布说明。完成后 collie report。" },
+      { kind: "thought", turn_id: "turn-w6-1", step_id: "w6-th1", summary: "归类 v1.3..main 的 27 个提交，提炼升级注意事项", duration_ms: 1900, text: "先拉取 `v1.3..main` 的提交列表，筛选面向用户的行为变化和破坏性配置变更，按「需要注意 / 改动」两段写入 `CHANGELOG.md`。" },
+      tool("Bash", "git log --oneline v1.3..main", "27 commits", false, { turn_id: "turn-w6-1", step_id: "w6-t1", category: "command", duration_ms: 420 }),
+      tool("Edit", "CHANGELOG.md", "+38", false, { turn_id: "turn-w6-1", step_id: "w6-t2", category: "edit", duration_ms: 710, diff_stat: { added: 38, removed: 0 } }),
+      { kind: "assistant", turn_id: "turn-w6-1", phase: "final", text: "CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项（配置项 `api_url` 改名为 `api_base`；最低 Node 版本升到 22）。" },
     ],
     "w1:p1": [
       { kind: "user", text: "[collie] 1 个事件 · 对话 · 订单接口的分页测试偶尔会挂……" },
@@ -510,7 +552,7 @@
     out.push(cur);
     return out;
   }).join("\n");
-  const screenOf = (id) => screens[id] || wrapCols((chats[id] || []).filter((m) => m.kind !== "tool").map((m) => (m.kind === "user" ? "> " : "● ") + m.text).join("\n\n"));
+  const screenOf = (id) => screens[id] || wrapCols((chats[id] || []).filter((m) => m.kind !== "tool" && m.kind !== "thought").map((m) => (m.kind === "user" ? "> " : "● ") + m.text).join("\n\n"));
 
   const external = [
     { id: "x1", kind: "claude", pid: 4242, cwd: "/Users/alex/code/notes", app: "iTerm", started: ago(90), session: "s1", title: "周报草稿", updated: ago(20), machine: "macbook", status: "idle", can_send: false, live: true },

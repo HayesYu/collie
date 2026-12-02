@@ -66,6 +66,9 @@ type Worker struct {
 	LastReport string     `json:"last_report,omitempty"`
 	ReportAt   time.Time  `json:"report_at,omitempty"`
 	Ended      bool       `json:"ended,omitempty"`
+	// Stopped records an explicit `collie stop` so herdr pane-recovery polling
+	// never resurrects the worker or fires follow-up failure alerts.
+	Stopped bool `json:"stopped,omitempty"`
 	// IdleSince tracks when the worker entered continuous idle/done state for
 	// lossless hibernation GC; persisted so Hub restarts don't reset the clock.
 	IdleSince *time.Time `json:"idle_since,omitempty"`

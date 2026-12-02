@@ -141,6 +141,9 @@ type acpBridge struct {
 	working       bool
 	streamedText  bool
 	turnUsageSeen bool
+	turnSeq       int64
+	thoughtSeq    int64
+	curThoughtID  string
 	activePerm    *acpPermRequest
 	toolTitles    map[string]string
 	lastCtrlC     time.Time
@@ -682,6 +685,9 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 			} `json:"content"`
 		}
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
+			b.stateMu.Lock()
+			b.curThoughtID = ""
+			b.stateMu.Unlock()
 			if !skipLog {
 				b.appendLog(acpLogEntry{Type: "user", ID: u.MessageID, Text: u.Content.Text})
 			}
@@ -696,6 +702,9 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 			} `json:"content"`
 		}
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
+			b.stateMu.Lock()
+			b.curThoughtID = ""
+			b.stateMu.Unlock()
 			if !skipLog {
 				b.appendLog(acpLogEntry{Type: "assistant_chunk", ID: u.MessageID, Text: u.Content.Text})
 			}
@@ -708,7 +717,31 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 		}
 
 	case "agent_thought_chunk":
-		// Thought deltas are intentionally not persisted into assistant replies.
+		// Persist thought deltas as dedicated thought_chunk entries for the
+		// execution timeline; never mix into assistant_chunk, PTY stdout, or
+		// Router context.
+		var u struct {
+			MessageID string `json:"messageId"`
+			Content   struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
+			if !skipLog {
+				tid := strings.TrimSpace(u.MessageID)
+				if tid == "" {
+					b.stateMu.Lock()
+					if b.curThoughtID == "" {
+						b.thoughtSeq++
+						b.curThoughtID = fmt.Sprintf("th-%d-%d", b.turnSeq, b.thoughtSeq)
+					}
+					tid = b.curThoughtID
+					b.stateMu.Unlock()
+				}
+				b.appendLog(acpLogEntry{Type: "thought_chunk", ID: tid, Text: u.Content.Text})
+			}
+		}
 
 	case "usage_update":
 		used, win, inTok, outTok := parseACPUsagePayload(params.Update)
@@ -767,7 +800,12 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 		}
 		input := formatACPToolInput(u.RawInput)
 		output := extractACPToolOutput(u.RawOutput, u.Content)
+		diff := extractACPToolDiff(u.Content)
 		isErr := strings.EqualFold(u.Status, "failed") || strings.EqualFold(u.Status, "error")
+
+		b.stateMu.Lock()
+		b.curThoughtID = ""
+		b.stateMu.Unlock()
 
 		if !skipLog {
 			b.appendLog(acpLogEntry{
@@ -779,6 +817,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 				Locations: locs,
 				Input:     input,
 				Output:    output,
+				Diff:      diff,
 				Error:     isErr,
 			})
 		}
@@ -870,6 +909,34 @@ func extractACPToolOutput(rawOutput, content json.RawMessage) string {
 		}
 		if len(parts) > 0 {
 			return strings.Join(parts, "\n")
+		}
+	}
+	return ""
+}
+
+func extractACPToolDiff(content json.RawMessage) string {
+	var blocks []struct {
+		Type        string `json:"type"`
+		Path        string `json:"path"`
+		OldText     string `json:"oldText"`
+		NewText     string `json:"newText"`
+		Diff        string `json:"diff"`
+		UnifiedDiff string `json:"unifiedDiff"`
+	}
+	if json.Unmarshal(content, &blocks) != nil {
+		return ""
+	}
+	for _, bl := range blocks {
+		if bl.Type != "diff" {
+			continue
+		}
+		if s := strings.TrimSpace(orStr(bl.UnifiedDiff, bl.Diff)); s != "" {
+			return clip(s, maxDiff)
+		}
+		if bl.OldText != "" || bl.NewText != "" {
+			if d, _ := buildUnifiedDiff(bl.OldText, bl.NewText, maxDiff); d != "" {
+				return d
+			}
 		}
 	}
 	return ""
@@ -1135,6 +1202,8 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 	b.working = true
 	b.streamedText = false
 	b.turnUsageSeen = false
+	b.turnSeq++
+	b.curThoughtID = ""
 	b.stateMu.Unlock()
 
 	// Real-time session/prompt does not echo user_message_chunk, so bridge logs it.

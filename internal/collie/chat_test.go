@@ -32,7 +32,7 @@ func TestClaudeTranscript(t *testing.T) {
 {"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"All green."}]}}
 {"type":"assistant","isSidechain":true,"message":{"id":"m3","content":[{"type":"text","text":"subagent"}]}}
 `)
-	want := []string{"user:fix the tests", "assistant:Running them.", "tool:Bash", "assistant:All green."}
+	want := []string{"user:fix the tests", "thought:hm", "assistant:Running them.", "tool:Bash", "assistant:All green."}
 	if len(msgs) != len(want) {
 		t.Fatalf("got %d messages: %+v", len(msgs), msgs)
 	}
@@ -40,13 +40,19 @@ func TestClaudeTranscript(t *testing.T) {
 		got := m.Kind + ":" + m.Text
 		if m.Kind == "tool" {
 			got = m.Kind + ":" + m.Name
-			if m.Input != "go test ./..." || m.Output != "ok" {
+			if m.Input != "go test ./..." || m.Output != "ok" || m.Category != "command" || m.Status != "done" || m.StepID != "tool:t1" {
 				t.Errorf("tool = %+v", m)
 			}
 		}
 		if got != want[i] {
 			t.Errorf("msg %d = %q, want %q", i, got, want[i])
 		}
+	}
+	if msgs[2].Phase != "interim" || msgs[4].Phase != "" {
+		t.Errorf("expected interim phase on pre-tool assistant only: msg[2]=%q msg[4]=%q", msgs[2].Phase, msgs[4].Phase)
+	}
+	if msgs[0].TurnID == "" || msgs[1].TurnID != msgs[0].TurnID || msgs[4].TurnID != msgs[0].TurnID {
+		t.Errorf("expected shared TurnID across turn: %+v", msgs)
 	}
 }
 

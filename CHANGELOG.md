@@ -4,6 +4,39 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.32 (2026-12-02)
+
+### Highlights
+
+- **Worker Drawer 3-Layer Conversation Flow, 1px Vertical Execution Timeline & Cross-Engine CoT (`internal/collie/{chat.go,acp_bridge.go,bridge_common.go,chat_test.go,cursor_bridge_test.go,chat_render_perf_test.go,worker_timeline_backend_test.go,worker_timeline_ui_test.go}`, `web/{app.js,app.css,i18n.js}`, `scripts/demo/demo.js`, `docs/demo/`)**:
+  - Redesigned the Worker conversation drawer into a structured 3-layer reading flow per turn: **L1** user task/prompt bubbles and final assistant replies (with file-change summary footer), **L2** a 1px vertical execution rail grouping intermediate reasoning (`thought`), tool calls, and interim assistant notes (`phase: "interim"`) — folding settled turns into a single summary pill (`Thought & ran N steps · duration`), showing live active steps with a subtle breathing dot and streaming whisper line while collapsing earlier steps on demand, and **L3** expandable step detail panels (CoT prose, syntax-colored unified diffs with `+added / -removed` counts, and bounded tool I/O) with stable `step_id` disclosure keys and `userPinned` toggle persistence across live SSE updates.
+  - Added cross-engine Chain-of-Thought (CoT), timing, tool categorization, and unified diff extraction across **Antigravity** (`PLANNER_RESPONSE.thinking` / `thought`, tool `Created At`/`Completed At` durations, and `edit_file` diffs), **Claude Code** (`thinking` content blocks, `Edit` diffs, and durations), **Codex** (`reasoning` summaries, `apply_patch` unified diffs, and durations), and **ACP bridges** (persisting streaming `agent_thought_chunk` updates as `thought_chunk` entries and extracting `type: "diff"` tool blocks while honoring `skipReplayLog` and strictly isolating CoT from PTY stdout, `GET /api/panes/{id}/last`, and Router context).
+  - Kept drawer rendering fast and accessible with `contain: layout style` turn isolation, GPU compositor-only animations (`@keyframes tl-breathe`, `@keyframes tl-reveal`) that auto-pause when backgrounded or while sheets open, zero `:has()` or height transitions on timeline disclosures, complete bilingual (`tl.*`) copy, and synchronized `docs/demo/` showcase data.
+- **Persistent `collie stop` State & False Recovery Alert Suppression (`internal/collie/{store.go,super.go,superapi.go,worker_gc.go,stop_worker_test.go}`)**:
+  - Persisted `Worker.Stopped` (`stopped: true`, no SQLite schema migration) immediately on `POST /api/super/stop` / `collie stop` before any sleep or `herdr` RPC, marking the worker `ended: true` and `status: "gone"`, clearing `pane_id` / `workspace_id` / `startup_failed` / `idle_since`, canceling retry/no-agent/background timers, unsubscribing threads, and marking single-target queued triggers as `ignored`.
+  - Prevented `Super.tick`, `workerDead`, `workerSettled`, `SpawnWithTopic`, and `isStartupEmptyShell` from resurrecting explicitly stopped workers (including previously `failed`, `done`, or `waiting` workers whose bare shell pane lingers or reappears across `herdr`/Hub restarts) or firing false `is back` / `isn't running in its pane` recovery alerts, while preserving pane-restore recovery for unstopped workers and keeping repeated `collie stop` calls idempotent with no duplicate stop events.
+
+### Client / API Changes
+
+- **Worker Conversation `Message` Schema (`GET /api/panes/{id}/messages`, SSE `msgs` patches, additive, backward compatible)**:
+  - Added message kind `kind: "thought"` alongside `user | assistant | tool | ask`. Clients that do not yet render reasoning steps may safely skip `kind === "thought"`; `GET /api/panes/{id}/last` continues returning only `kind === "assistant"` text and never leaks `thought` entries.
+  - Added optional additive fields on `Message` (all `omitempty`):
+    - `phase` (`"interim"` for mid-turn assistant commentary followed by tool calls; omitted / `"final"` for final replies)
+    - `turn_id` (turn grouping key advancing on each user message)
+    - `step_id` (stable step disclosure identifier across streaming updates)
+    - `category` (`"read" | "search" | "edit" | "command" | "subagent" | "web"`)
+    - `status` (`"running" | "done" | "error"`)
+    - `summary` (concise first-line thought summary or tool target)
+    - `diff` (optional unified diff for edit tools) and `diff_stat` (`{"added": int, "removed": int}`)
+    - `started_at` (Unix timestamp in milliseconds) and `duration_ms` (elapsed milliseconds)
+  - Internal ACP bridge JSONL transcripts (`acpLogEntry`) add `type: "thought_chunk"` and optional `diff` (`omitempty`).
+- **Worker `stopped` Field & Idempotent Stop Semantics (`GET /api/super`, SSE `super` snapshots, `POST /api/super/stop`, additive, backward compatible)**:
+  - `Worker` JSON payloads add optional boolean field `stopped` (`omitempty`, `true` after explicit `collie stop` / `POST /api/super/stop` and persisted across Hub restarts).
+  - `POST /api/super/stop` immediately sets `stopped: true, ended: true, status: "gone"` with empty `pane_id` / `workspace_id`, suppresses subsequent `herdr` recovery/failure alerts, and is idempotent on repeated calls (`200 {"ok": true}` without duplicating stop timeline events).
+- **Breaking changes**: None (all new `Message` kinds/fields, `Worker.stopped`, and ACP log fields are strictly additive and backward compatible).
+
+---
+
 ## v0.3.31 (2026-12-02)
 
 ### Highlights

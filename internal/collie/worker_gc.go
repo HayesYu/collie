@@ -94,7 +94,7 @@ func workerMachineID(w *Worker) string {
 }
 
 func isStartupEmptyShell(w *Worker) bool {
-	return w != nil && strings.TrimSpace(w.Session) == "" && w.PaneID != "" && w.WorkspaceID != "" &&
+	return w != nil && !w.Stopped && strings.TrimSpace(w.Session) == "" && w.PaneID != "" && w.WorkspaceID != "" &&
 		(w.StartupFailed || w.Status == "failed" || (!w.Ended && w.Status == "starting"))
 }
 

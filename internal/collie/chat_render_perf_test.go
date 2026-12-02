@@ -161,9 +161,11 @@ func TestStaticGzipNegotiationAndBudget(t *testing.T) {
 	// landed (~641.1 KB gzipped), and to 680 KB after the outbound-only peer
 	// pull-fallback UI, generic local plugins management plane (~659.9 KB at the
 	// 660 KB edge) and Automation -> Integrations peer-overview collapse (~0.7 KB,
-	// ~660.7 KB total) landed; it still rejects any accidental vendor/eager asset
-	// regression.
-	const maxBudgetBytes = 680 * 1024
+	// ~660.7 KB total) landed, and to 700 KB after the Worker drawer 3-layer
+	// conversation flow + vertical execution timeline + CoT & Unified Diff
+	// inspection UI landed (~685.9 KB gzipped across the five first-screen
+	// assets); it still rejects any accidental vendor/eager asset regression.
+	const maxBudgetBytes = 700 * 1024
 	if totalGzBytes > maxBudgetBytes {
 		t.Fatalf("first-screen gzipped transfer = %d bytes (%.1f KB), exceeds %d KB budget", totalGzBytes, float64(totalGzBytes)/1024, maxBudgetBytes/1024)
 	}

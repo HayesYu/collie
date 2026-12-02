@@ -1163,70 +1163,141 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp := s.sup
+	now := time.Now()
 	sp.mu.Lock()
 	wk := sp.st.Workers[body.Worker]
-	sp.mu.Unlock()
 	if wk == nil {
+		sp.mu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "unknown worker"})
 		return
 	}
-	if wk.Session == "" && wk.PaneID != "" {
+	prevStopped := wk.Stopped
+	prevEnded := wk.Ended
+	prevStatus := wk.Status
+	createdAt := wk.CreatedAt
+	wkCopy := *wk
+	subs := sp.workerSubscribersLocked(wk.Name)
+	// Mark stopped and record the closing pane immediately BEFORE any sleep or
+	// herdr RPC so a concurrent tick() / workerDead() / workerSettled() cannot
+	// resurrect the worker or emit a duplicate failure alert.
+	wk.Stopped = true
+	wk.Ended = true
+	wk.Hibernating = false
+	wk.StartupFailed = false
+	wk.IdleSince = nil
+	wk.Status = "gone"
+	sp.cancelWorkerRetryLocked(wk.Name)
+	delete(sp.noAgent, wk.Name)
+	delete(sp.workerBgCheckAt, wk.Name)
+	if wkCopy.PaneID != "" {
+		sp.recordRecentlyClosedPaneLocked(wkCopy.PaneID, now)
+	}
+	for _, th := range sp.st.Threads {
+		if th != nil {
+			th.Subscribers = remove(th.Subscribers, wk.Name)
+		}
+	}
+	for _, t := range sp.st.Triggers {
+		if t != nil && t.Status == "queued" && contains(t.Targets, wk.Name) {
+			t.Targets = remove(t.Targets, wk.Name)
+			if len(t.Targets) == 0 {
+				t.Status = "ignored"
+			}
+		}
+	}
+	sp.changed()
+	sp.mu.Unlock()
+
+	if wkCopy.Session == "" && wkCopy.PaneID != "" && !prevStopped {
 		// herdr does not always know (Antigravity, or Codex without hook): ask the pane's machine.
-		local, m := split(wk.PaneID)
+		local, m := split(wkCopy.PaneID)
 		sess := s.titlesFor(m, r.Context())[local].Session
-		if sess == "" && m == "" && kinds[wk.Kind] == "claude" {
-			if p, _ := s.findTranscript("claude", "", "", local, wk.Cwd); p != "" {
+		if sess == "" && m == "" && kinds[wkCopy.Kind] == "claude" {
+			if p, _ := s.findTranscript("claude", "", "", local, wkCopy.Cwd); p != "" {
 				sess = claudeSessionID(p)
 			}
-		} else if sess == "" && m == "" && kinds[wk.Kind] == "codex" {
-			if p, _ := s.findTranscript("codex", "", "", local, wk.Cwd); p != "" {
+		} else if sess == "" && m == "" && kinds[wkCopy.Kind] == "codex" {
+			if p, _ := s.findTranscript("codex", "", "", local, wkCopy.Cwd); p != "" {
 				sess = codexSessionID(p)
 			}
 		}
 		if sess != "" {
+			wkCopy.Session = sess
 			sp.mu.Lock()
-			wk.Session = sess
+			if cur := sp.st.Workers[body.Worker]; cur != nil && cur.CreatedAt.Equal(createdAt) {
+				cur.Session = sess
+				sp.changed()
+			}
 			sp.mu.Unlock()
 		}
 	}
-	if wk.PaneID != "" {
+	if wkCopy.PaneID != "" && !prevEnded && prevStatus != "failed" && prevStatus != "gone" {
 		// Esc stops the turn it is on, the way you would before closing it:
 		// Codex's turn lives in a shared daemon and would carry on without
 		// its window.
-		s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
+		s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wkCopy.PaneID, "keys": []string{"esc"}}, nil)
 		time.Sleep(700 * time.Millisecond)
 	}
-	if kinds[wk.Kind] == "codex" && wk.Session != "" {
+	if kinds[wkCopy.Kind] == "codex" && wkCopy.Session != "" {
 		// Its turn runs in Codex's shared daemon and outlives the terminal.
-		if err := s.stopCodexTurn(r.Context(), wk.Machine, wk.Session); err != nil {
-			log.Printf("stop %s: interrupt its codex turn: %v", wk.Name, err)
+		if err := s.stopCodexTurn(r.Context(), wkCopy.Machine, wkCopy.Session); err != nil {
+			log.Printf("stop %s: interrupt its codex turn: %v", wkCopy.Name, err)
 		}
 	}
-	if wk.WorkspaceID != "" {
-		s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": wk.WorkspaceID}, nil)
+	wsID := wkCopy.WorkspaceID
+	if wsID == "" && s.herdr != nil && (wkCopy.PaneID != "" || !prevStopped) {
+		if agents, _, err := s.herdr.AgentsWithStatus(r.Context()); err == nil {
+			for _, a := range agents {
+				if (wkCopy.PaneID != "" && a.PaneID == wkCopy.PaneID) || (a.Name != nil && *a.Name == wkCopy.Name) {
+					if a.WorkspaceID != "" {
+						wsID = a.WorkspaceID
+						break
+					}
+				}
+			}
+		}
 	}
-	now := time.Now()
-	sp.mu.Lock()
-	wkCopy := *wk
-	subs := sp.workerSubscribersLocked(wk.Name)
-	if wk.PaneID != "" {
-		sp.recordRecentlyClosedPaneLocked(wk.PaneID, now)
+	if wsID != "" && s.herdr != nil {
+		s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": wsID}, nil)
 	}
-	sp.mu.Unlock()
-	if wkCopy.Session != "" {
-		sp.archiveWorkerSession(&wkCopy, subs, "stopped", now)
+	if s.herdr != nil {
+		s.herdr.ForgetName(wkCopy.Name)
+	}
+	closeAt := time.Now()
+	if wkCopy.Session != "" && !prevStopped {
+		sp.archiveWorkerSession(&wkCopy, subs, "stopped", closeAt)
 		if wkCopy.Machine == "" {
 			s.excludeSession(wkCopy.Kind, wkCopy.Session)
 		}
 	}
 	sp.forgetWorkerTranscripts(wkCopy.Name)
 	sp.mu.Lock()
-	sp.cancelWorkerRetryLocked(wk.Name)
-	wk.Ended, wk.Hibernating, wk.Status = true, false, "gone"
-	for _, th := range sp.st.Threads {
-		th.Subscribers = remove(th.Subscribers, wk.Name)
+	if cur := sp.st.Workers[body.Worker]; cur != nil && cur.CreatedAt.Equal(createdAt) {
+		sp.cancelWorkerRetryLocked(cur.Name)
+		delete(sp.noAgent, cur.Name)
+		delete(sp.workerBgCheckAt, cur.Name)
+		if wkCopy.PaneID != "" {
+			sp.recordRecentlyClosedPaneLocked(wkCopy.PaneID, closeAt)
+		}
+		cur.Stopped = true
+		cur.Ended = true
+		cur.Hibernating = false
+		cur.StartupFailed = false
+		cur.IdleSince = nil
+		cur.Status = "gone"
+		cur.PaneID = ""
+		cur.WorkspaceID = ""
+		for _, th := range sp.st.Threads {
+			if th != nil {
+				th.Subscribers = remove(th.Subscribers, cur.Name)
+			}
+		}
+		if !(prevStopped && prevEnded && prevStatus == "gone") {
+			sp.addEntryLocked("event", cur.Thread, cur.Name+" 已停止", cur.Name, "info")
+		} else {
+			sp.changed()
+		}
 	}
-	sp.addEntryLocked("event", wk.Thread, wk.Name+" 已停止", wk.Name, "info")
 	sp.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

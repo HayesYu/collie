@@ -2323,11 +2323,17 @@
   }
   document.addEventListener("visibilitychange", () => {
     syncAnimPowerState();
+    const wdTh = $("#wd-thread");
+    const mainTh = $("#thread");
     if (document.hidden) {
+      stopTlLiveTicker(wdTh);
+      stopTlLiveTicker(mainTh);
       lastHiddenAt = Date.now();
       flushSnapCacheWrite();
       return;
     }
+    if (wdTh?._hasRunningStep && !$("#worker-drawer")?.hidden) syncTlLiveTicker(wdTh);
+    if (mainTh?._hasRunningStep && view === "pane") syncTlLiveTicker(mainTh);
     if ($("#login").hidden) {
       const hiddenMs = lastHiddenAt ? (Date.now() - lastHiddenAt) : 0;
       lastHiddenAt = 0;
@@ -26849,9 +26855,10 @@
   function resetChat() {
     const th = $("#thread");
     clearStartupFallback(th);
+    stopTlLiveTicker(th);
     th.innerHTML = "";
     clearDetailLive();
-    th._sig = ""; th._msgs = null; th._blocks = null; th._older = null; th._restore = null; th._expandedPromptKeys = null; showRaw = false;
+    th._sig = ""; th._dataSigAll = ""; th._msgs = null; th._blocks = null; th._turnIds = null; th._turnDataSigs = null; th._tlState = null; th._hasRunningStep = false; th._older = null; th._restore = null; th._expandedPromptKeys = null; showRaw = false;
   }
   function openChat(id, restore = null) {
     stream = openES(paneURL(id, "chat"));
@@ -27452,94 +27459,222 @@
     el._lazyRunBound = true;
     el.addEventListener("toggle", (ev) => {
       const det = ev.target;
-      if (!det || !det.open || !det.classList?.contains?.("toolrun")) return;
-      const body = det.querySelector?.(".toolrun-body[data-lazy-run]");
-      const k = body?.dataset?.lazyRun;
-      if (!k) return;
-      const rec = el._lazyRuns?.get?.(k);
-      if (!rec) return;
-      delete body.dataset.lazyRun;
-      const emptyOpen = new Set();
-      body.innerHTML = rec.items.map((t, idx) => renderToolItem(t, rec.start + idx, emptyOpen)).join("");
+      if (!det) return;
+      if (!det.open) det.classList?.remove?.("is-restored-open");
+      if (det.open && det.classList?.contains?.("toolrun")) {
+        const body = det.querySelector?.(".toolrun-body[data-lazy-run]");
+        const k = body?.dataset?.lazyRun;
+        if (!k) return;
+        const rec = el._lazyRuns?.get?.(k);
+        if (!rec) return;
+        delete body.dataset.lazyRun;
+        const emptyOpen = new Set();
+        body.innerHTML = rec.items.map((t, idx) => renderToolItem(t, rec.start + idx, emptyOpen)).join("");
+        return;
+      }
+      const st = el._tlState;
+      if (!st) return;
+      if (det.classList?.contains?.("tl-done-group")) {
+        const tid = det.dataset?.turnDet;
+        if (!tid) return;
+        if (det.open) {
+          st.openTurnIds.add(tid);
+          st.closedTurnIds.delete(tid);
+          const body = det.querySelector?.(".tl-done-body[data-lazy-turn]");
+          const key = body?.dataset?.lazyTurn;
+          if (key && st.lazyTurns.has(key)) {
+            const steps = st.lazyTurns.get(key);
+            st.lazyTurns.delete(key);
+            delete body.dataset.lazyTurn;
+            body.innerHTML = `<div class="tl-rail">${steps.map((s) => renderTlStep(s, st)).join("")}</div>`;
+          }
+        } else {
+          st.openTurnIds.delete(tid);
+          st.closedTurnIds.add(tid);
+          st.pinnedTurnIds.delete(tid);
+        }
+        return;
+      }
+      if (det.classList?.contains?.("tl-earlier")) {
+        const tid = det.dataset?.earlierTurn;
+        if (!tid) return;
+        if (det.open) {
+          st.openEarlierIds.add(tid);
+          st.pinnedTurnIds.add(tid);
+          const list = det.querySelector?.(".tl-earlier-list[data-lazy-earlier]");
+          const key = list?.dataset?.lazyEarlier;
+          if (key && st.lazyEarlier.has(key)) {
+            const steps = st.lazyEarlier.get(key);
+            st.lazyEarlier.delete(key);
+            delete list.dataset.lazyEarlier;
+            list.innerHTML = steps.map((s) => renderTlStep(s, st)).join("");
+          }
+        } else {
+          st.openEarlierIds.delete(tid);
+        }
+        return;
+      }
+      if (det.classList?.contains?.("tl-step-det")) {
+        const sid = det.dataset?.detStep;
+        const tid = det.dataset?.stepTurn || "";
+        if (!sid) return;
+        if (det.open) {
+          st.openStepIds.add(sid);
+          if (tid && st.activeTurnIds.has(tid)) st.pinnedTurnIds.add(tid);
+        } else {
+          st.openStepIds.delete(sid);
+        }
+      }
     }, true);
+    el.addEventListener("click", (ev) => {
+      const btn = ev.target?.closest?.("[data-copy-step]");
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const sid = btn.dataset?.copyStep;
+      const payload = sid ? el._tlState?.copyPayloads?.get?.(sid) : "";
+      if (!payload) return;
+      copyText(payload).then((ok) => {
+        if (!ok) return;
+        btn.textContent = tx("common.copied", "已复制");
+        clearTimeout(btn._copyResetTimer);
+        btn._copyResetTimer = setTimeout(() => {
+          btn.textContent = tx("common.copy", "复制");
+        }, 1200);
+      });
+    });
   }
-  function groupThreadMsgs(msgs) {
-    const groups = [];
-    let i = 0, seenUser = false;
-    while (i < msgs.length) {
+  function tlHash32(s) {
+    let h = 2166136261;
+    const str = String(s || "");
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16);
+  }
+  function groupThreadMsgs(msgs, opts = null) {
+    const turns = [];
+    const seenTurnIds = new Map();
+    const isLiveWorking = !!opts?.isLiveWorking;
+    let cur = null;
+    let seenUser = false;
+
+    const allocTurnId = (preferred, seed) => {
+      const base = preferred || ("turn-" + tlHash32(seed));
+      const count = seenTurnIds.get(base) || 0;
+      seenTurnIds.set(base, count + 1);
+      return count === 0 ? base : `${base}-${count}`;
+    };
+    const startTurn = (userMsg, userIdx, isFirstUser) => {
+      const seed = userMsg ? `u:${String(userMsg.text || "").slice(0, 96)}` : `pre:${turns.length}`;
+      const id = allocTurnId(userMsg?.turn_id || "", seed);
+      cur = {
+        kind: "turn",
+        id,
+        user: userMsg ? { msg: userMsg, index: userIdx, isFirstUser } : null,
+        rawItems: [],
+        segments: [],
+        replies: [],
+        asks: [],
+        status: "done",
+        isLastTurn: false,
+      };
+      turns.push(cur);
+    };
+
+    for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
-      if (m.kind === "tool") {
-        const start = i;
-        while (i < msgs.length && msgs[i].kind === "tool") i++;
-        groups.push({ kind: "tools", start, end: i });
+      if (!m) continue;
+      if (m.kind === "user") {
+        const isFirstUser = !seenUser;
+        seenUser = true;
+        startTurn(m, i, isFirstUser);
         continue;
       }
-      const isFirstUser = m.kind === "user" && !seenUser;
-      if (m.kind === "user") seenUser = true;
-      groups.push({ kind: m.kind, index: i, isFirstUser });
-      i++;
-    }
-    return groups;
-  }
-  function renderThreadGroup(g, msgs, el, open, fullTask, lazyRuns) {
-    if (g.kind === "tools") {
-      const start = g.start;
-      const run = msgs.slice(start, g.end);
-      const row = (t, k) => renderToolItem(t, k, open);
-      if (run.length <= 3 || !prefs.fold()) {
-        return `<div class="tools">${run.map((t, k) => row(t, start + k)).join("")}</div>`;
+      if (!cur) startTurn(null, -1, false);
+      if (!cur.user && m.turn_id && cur.rawItems.length === 0) {
+        cur.id = allocTurnId(m.turn_id, `m:${m.turn_id}`);
       }
-      const key = "run" + start;
-      const isOpen = open.has(key);
-      const prevItems = run.slice(0, -1);
-      const names = [...new Set(run.map((t) => (t.subagent?.type || t.subagent?.role || t.name)))].slice(0, 4).join("、");
-      const errs = run.filter((t) => t.error).length;
-      if (!isOpen) lazyRuns.set(key, { start, items: prevItems });
-      const bodyInner = isOpen ? prevItems.map((t, k) => row(t, start + k)).join("") : "";
-      return `<div class="tools"><details class="toolrun" data-i="${key}"${isOpen ? " open" : ""}>
-          <summary><span class="n">${esc(tx("detail.stepsCount", "{n} 个步骤", { n: run.length }))}</span><span class="targ">${esc(names)}${errs ? ` · <b class="errs">${esc(tx("detail.stepsErrors", "{n} 个出错", { n: errs }))}</b>` : ""}</span></summary>
-          <div class="toolrun-body"${!isOpen ? ` data-lazy-run="${key}"` : ""}>${bodyInner}</div>
-        </details>${row(run[run.length - 1], g.end - 1)}</div>`;
+      cur.rawItems.push({ msg: m, index: i });
     }
-    const i = g.index;
-    const m = msgs[i];
-    if (m.kind === "ask" && m.name === "recap") {
-      return `<div class="recap-note">${esc(m.input)}</div>`;
-    }
-    if (m.kind === "ask") {
-      // A question to you: AskUserQuestion is answered in the app it runs
-      // in; the Claude app's end-of-turn buttons just send their label.
-      const later = msgs.slice(i + 1).some((x) => x.kind === "user");
-      const box = m.name === "wrap_up";
-      const isAskOpen = box ? !later : !m.output;
-      const opts = (m.options || []).map((o) => box && isAskOpen
-        ? `<button type="button" class="btn small" data-act="ask-reply" data-text="${esc(o)}">${esc(o)}</button>`
-        : `<span class="opt">${esc(o)}</span>`).join("");
-      const askLoginHint = loginAuthHintHTML([m.input || "", m.text || "", ...(m.options || [])].join("\n"));
-      return `<div class="ask-card ${isAskOpen ? "open" : ""}">`
-        + (m.input ? `<div class="recap">${esc(m.input)}</div>` : "")
-        + `<div class="q"><span class="dot ${isAskOpen ? "blocked" : "unknown"}"></span>${esc(m.text)}</div>`
-        + (opts ? `<div class="opts">${opts}</div>` : "")
-        + (m.output ? `<div class="answer">${esc(m.output)}</div>`
-          : isAskOpen && !box ? (el.id === "x-thread" && /^cd-/.test(extCur || "")
-            ? `<div class="where"><button type="button" class="btn small" data-act="ask-reveal">${esc(tx("ext.answerInClaude", "去 Claude 桌面版回答"))}</button><span>${esc(tx("ext.onlyDesktopDialog", "这个对话框只能在电脑上答"))}</span></div>`
-    : (el.id === "thread" || el.id === "wd-thread") ? "" : `<div class="where">${esc(tx("ext.answerOnComputer", "在电脑上的会话里回答"))}</div>`) : "")
-        + askLoginHint
-        + `</div>`;
-    }
-    if (m.kind === "user") {
-      const parts = parseUserParts(m.text);
-      const mediaHtml = renderUserAttachments(parts);
-      const bubbleHtml = renderWorkerUserBubble(parts, el, i, g.isFirstUser, fullTask);
-      if (mediaHtml && !parts.hasBubbleContent) {
-        return `<div class="msg user is-media-only">${mediaHtml}</div>`;
+
+    for (let ti = 0; ti < turns.length; ti++) {
+      const turn = turns[ti];
+      const isLast = ti === turns.length - 1;
+      turn.isLastTurn = isLast;
+      const raw = turn.rawItems;
+
+      // Determine the last execution step (thought/tool) so any assistant prose
+      // emitted before further tool/thought work is cleanly folded as an interim
+      // rail note (client fallback when talking to older hubs without m.phase).
+      let lastExecIdx = -1;
+      for (let j = raw.length - 1; j >= 0; j--) {
+        const k = raw[j].msg.kind;
+        if (k === "tool" || k === "thought") {
+          lastExecIdx = j;
+          break;
+        }
       }
-      if (mediaHtml) {
-        return `<div class="mine-group">${mediaHtml}${bubbleHtml}</div>`;
+
+      let curSteps = [];
+      const flushSteps = () => {
+        if (!curSteps.length) return;
+        turn.segments.push({ kind: "steps", steps: curSteps });
+        curSteps = [];
+      };
+
+      for (let j = 0; j < raw.length; j++) {
+        const item = raw[j];
+        const m = item.msg;
+        if (m.kind === "thought" || m.kind === "tool") {
+          curSteps.push(item);
+        } else if (m.kind === "ask") {
+          flushSteps();
+          turn.asks.push(item);
+          turn.segments.push({ kind: "ask", item });
+        } else if (m.kind === "assistant" || m.kind === "compaction") {
+          const isInterim = m.kind === "assistant" && (
+            m.phase === "interim" ||
+            (m.phase !== "final" && j < lastExecIdx)
+          );
+          if (isInterim) {
+            curSteps.push({ msg: m, index: item.index, asNote: true });
+          } else {
+            flushSteps();
+            turn.replies.push(item);
+            turn.segments.push({ kind: "reply", item });
+          }
+        }
       }
-      return bubbleHtml;
+      flushSteps();
+
+      // Decide active vs done status for the last turn.
+      let hasRunning = false;
+      let lastStepPending = false;
+      const allRawSteps = [];
+      for (const seg of turn.segments) {
+        if (seg.kind === "steps") {
+          for (const s of seg.steps) allRawSteps.push(s);
+        }
+      }
+      for (const s of allRawSteps) {
+        if (s.msg.status === "running") hasRunning = true;
+      }
+      if (allRawSteps.length > 0 && turn.replies.length === 0) {
+        const lastS = allRawSteps[allRawSteps.length - 1].msg;
+        if (lastS.status === "running" || (lastS.kind === "tool" && !lastS.output && !lastS.error && !lastS.status)) {
+          lastStepPending = true;
+        }
+      }
+      if (isLast && (hasRunning || (isLiveWorking && turn.replies.length === 0) || (lastStepPending && turn.asks.length === 0))) {
+        turn.status = "active";
+      } else {
+        turn.status = "done";
+      }
     }
-    return `<div class="msg assistant">${md(m.text)}</div>`;
+
+    return turns;
   }
 
   function triggerWdContentReveal(el) {
@@ -27583,8 +27718,8 @@
     // Just opened: start at the latest message, unless restoring a scroll position.
     const was = skipSyncScroll ? true : (rest ? !!rest.atBottom : (el._fresh || !el.childElementCount || wasChunking || nearBottom(el)));
     if (msgs.length) el._fresh = false;
-    const open = new Set($$("details.tool[open], details.toolrun[open]", el).map((d) => d.dataset.i));
     if (!msgs.length) {
+      stopTlLiveTicker(el);
       if (el.id === "wd-thread") {
         const ctx = resolveWorkerContext();
         if (ctx.liveAgent && ctx.liveAgent.is_agent) {
@@ -27601,7 +27736,7 @@
       }
       clearStartupFallback(el);
       el.innerHTML = `<div class="thread-empty">${empty}</div>`;
-      el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._lazyRuns = null; el._startupTermMounted = false;
+      el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._lazyRuns = null; el._startupTermMounted = false; el._hasRunningStep = false;
       return;
     }
     clearStartupFallback(el);
@@ -27609,23 +27744,35 @@
     const fullTask = el.id === "wd-thread"
       ? (resolveWorkerContext().supW?.task || "")
       : (el.id === "thread" && current ? (getWorkerLookup().byPane.get(current)?.task || "") : "");
-    const groups = groupThreadMsgs(msgs);
+    const liveCtx = resolveThreadLiveContext(el);
+    const groups = groupThreadMsgs(msgs, liveCtx);
+    const tlState = ensureTlState(el);
+    const foldEnabled = prefs.fold();
+    // Apply userPinned promotion when an active turn completes (active -> done).
+    syncTlTurnTransitions(groups, tlState);
     const lazyRuns = new Map();
     el._lazyRuns = lazyRuns;
     bindLazyToolRuns(el);
 
+    const renderOpts = { fullTask, tlState, foldEnabled, liveCtx, hasRunningStep: false, hasTimedRunningStep: false };
     const wantTailGroups = typeof drawOpts?.tailGroups === "number" && drawOpts.tailGroups > 0 ? drawOpts.tailGroups : 0;
     const useTailWindow = !!(wantTailGroups && !wasBackfilling && !el._sig && groups.length > wantTailGroups && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
     const useProgressive = useTailWindow || !!(drawOpts?.progressive && !wasChunking && groups.length > 60 && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
     if (useProgressive) {
       el._chunking = true;
       const blocks = new Array(groups.length);
+      const turnIds = groups.map((g) => g.id);
+      const turnDataSigs = new Array(groups.length);
       const tailCount = Math.min(groups.length, useTailWindow ? wantTailGroups : 12);
       const tailStart = Math.max(0, groups.length - tailCount);
       for (let gi = tailStart; gi < groups.length; gi++) {
-        blocks[gi] = renderThreadGroup(groups[gi], msgs, el, open, fullTask, lazyRuns);
+        blocks[gi] = renderTurnBlock(groups[gi], msgs, el, renderOpts);
+        turnDataSigs[gi] = tlTurnDataSig(groups[gi]);
       }
       el.innerHTML = blocks.slice(tailStart).join("");
+      el._hasRunningStep = renderOpts.hasRunningStep;
+      if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
+      else stopTlLiveTicker(el);
       if (hadSkel) triggerWdContentReveal(el);
       if (drawOpts?.cacheKey) el._tailCacheKey = drawOpts.cacheKey;
       if (drawOpts?.rawSig) el._tailRawSig = drawOpts.rawSig;
@@ -27643,10 +27790,14 @@
         if (el._loadingEarlier) {
           const rowHtml = `<div class="earlier-row">${esc(tx("common.loading", "加载中…"))}</div>`;
           blocks.unshift(rowHtml);
+          turnIds.unshift("__earlier__");
+          turnDataSigs.unshift("__earlier__");
           el.insertAdjacentHTML("afterbegin", rowHtml);
         }
         el._sig = blocks.join("");
         el._blocks = blocks;
+        el._turnIds = turnIds;
+        el._turnDataSigs = turnDataSigs;
         el._last = el.lastElementChild;
         if (drawOpts?.cacheKey) el._renderedCacheKey = drawOpts.cacheKey;
         if (drawOpts?.rawSig) el._rawMsgsSig = drawOpts.rawSig;
@@ -27663,7 +27814,8 @@
         el._backfilling = true;
         const nextStart = Math.max(0, curStart - 10);
         for (let gi = nextStart; gi < curStart; gi++) {
-          blocks[gi] = renderThreadGroup(groups[gi], msgs, el, open, fullTask, lazyRuns);
+          blocks[gi] = renderTurnBlock(groups[gi], msgs, el, renderOpts);
+          turnDataSigs[gi] = tlTurnDataSig(groups[gi]);
         }
         const chunkHtml = blocks.slice(nextStart, curStart).join("");
         const scEl = scroller(el);
@@ -27706,17 +27858,54 @@
       return;
     }
 
-    const blocks = groups.map((g) => renderThreadGroup(g, msgs, el, open, fullTask, lazyRuns));
-    if (el._loadingEarlier) blocks.unshift(`<div class="earlier-row">${esc(tx("common.loading", "加载中…"))}</div>`);
+    const blocks = groups.map((g) => renderTurnBlock(g, msgs, el, renderOpts));
+    const turnIds = groups.map((g) => g.id);
+    const turnDataSigs = groups.map((g) => tlTurnDataSig(g));
+    if (el._loadingEarlier) {
+      blocks.unshift(`<div class="earlier-row">${esc(tx("common.loading", "加载中…"))}</div>`);
+      turnIds.unshift("__earlier__");
+      turnDataSigs.unshift("__earlier__");
+    }
     const sig = blocks.join("");
-    if (sig === el._sig) return;
+    const dataSigAll = turnDataSigs.join("\u001f");
+    el._hasRunningStep = renderOpts.hasRunningStep;
+    if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
+    else stopTlLiveTicker(el);
+    if (sig === el._sig || (el._dataSigAll && dataSigAll === el._dataSigAll && el._turnIds?.length === turnIds.length)) {
+      el._sig = sig;
+      el._blocks = blocks;
+      return;
+    }
+    const old = el._blocks;
+    const oldIds = el._turnIds;
+    const oldDataSigs = el._turnDataSigs;
     el._sig = sig;
+    el._dataSigAll = dataSigAll;
     if (drawOpts?.rawSig) { el._rawMsgsSig = drawOpts.rawSig; el._tailRawSig = drawOpts.rawSig; }
     if (drawOpts?.cacheKey) el._tailCacheKey = drawOpts.cacheKey;
-    const old = el._blocks;
-    if (old && el.children.length === old.length && el.lastElementChild === el._last) {
-      // Keep what did not change (and its open/closed state); redraw from
-      // the first block that did.
+    const canPatchInPlace = !!(
+      old && oldIds && oldDataSigs &&
+      el.children.length === old.length &&
+      el.lastElementChild === el._last &&
+      turnIds.length >= oldIds.length &&
+      oldIds.every((id, idx) => turnIds[idx] === id)
+    );
+    if (canPatchInPlace && typeof document.createElement === "function") {
+      // Patch only turns whose underlying message/status data actually changed,
+      // leaving user-expanded historical turns untouched with zero flicker.
+      for (let j = 0; j < old.length; j++) {
+        if (oldDataSigs[j] === turnDataSigs[j]) continue;
+        const tpl = document.createElement("template");
+        tpl.innerHTML = blocks[j];
+        const nextNode = tpl.content?.firstElementChild;
+        if (nextNode && el.children[j]) {
+          el.children[j].replaceWith(nextNode);
+        }
+      }
+      if (blocks.length > old.length) {
+        el.insertAdjacentHTML("beforeend", blocks.slice(old.length).join(""));
+      }
+    } else if (old && el.children.length === old.length && el.lastElementChild === el._last) {
       let k = 0;
       while (k < old.length && k < blocks.length && old[k] === blocks[k]) k++;
       while (el.children.length > k) el.lastElementChild.remove();
@@ -27725,7 +27914,10 @@
       el.innerHTML = sig;
     }
     if (hadSkel) triggerWdContentReveal(el);
-    el._blocks = blocks; el._last = el.lastElementChild;
+    el._blocks = blocks;
+    el._turnIds = turnIds;
+    el._turnDataSigs = turnDataSigs;
+    el._last = el.lastElementChild;
     if (skipSyncScroll) return;
     syncExpandedPrompts(el);
     hydrateRichContent(el);
@@ -27740,6 +27932,583 @@
     if (el._earlierURL && !el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) {
       const s = scroller(el);
       if (s.scrollHeight <= s.clientHeight + 100) setTimeout(() => loadEarlier(el));
+    }
+  }
+
+  // ───────────────────────────── worker timeline & CoT renderers
+  function ensureTlState(el) {
+    if (!el._tlState) {
+      el._tlState = {
+        openTurnIds: new Set(),
+        closedTurnIds: new Set(),
+        openEarlierIds: new Set(),
+        openStepIds: new Set(),
+        pinnedTurnIds: new Set(),
+        activeTurnIds: new Set(),
+        copyPayloads: new Map(),
+        lazyTurns: new Map(),
+        lazyEarlier: new Map(),
+      };
+    }
+    return el._tlState;
+  }
+  function resolveThreadLiveContext(el) {
+    if (!el) return { isWorking: false, liveTail: "" };
+    if (el.id === "wd-thread") {
+      const ctx = resolveWorkerContext();
+      const activePane = ctx.liveAgent || (!ctx.past ? ctx.livePane : null);
+      if (!activePane) return { isWorking: false, liveTail: "" };
+      const st = resolveEffectiveWorkerStatus(ctx.supW, activePane);
+      const isWorking = st === "working" || st === "starting";
+      const liveTail = isWorking && wdLastLive?.status === "working" ? String(wdLastLive.tail || "") : "";
+      return { isWorking, liveTail };
+    }
+    if (el.id === "thread" && current) {
+      const curAgent = find(current);
+      if (!curAgent) return { isWorking: false, liveTail: "" };
+      const isWorking = curAgent.status === "working" || curAgent.status === "starting";
+      return { isWorking, liveTail: "" };
+    }
+    return { isWorking: false, liveTail: "" };
+  }
+  function syncTlTurnTransitions(turns, st) {
+    const nextActive = new Set();
+    for (const t of turns) {
+      if (t.status === "active") {
+        nextActive.add(t.id);
+      } else if (st.activeTurnIds.has(t.id)) {
+        // Active -> Done transition: keep open if the user manually inspected it.
+        if (st.pinnedTurnIds.has(t.id)) {
+          st.openTurnIds.add(t.id);
+          st.closedTurnIds.delete(t.id);
+        } else {
+          st.openTurnIds.delete(t.id);
+        }
+      }
+    }
+    st.activeTurnIds = nextActive;
+  }
+  function tlTurnDataSig(turn) {
+    try {
+      const parts = [turn.id, turn.status, turn.user ? `${turn.user.index}:${turn.user.msg.text || ""}` : ""];
+      for (const it of turn.rawItems) {
+        const m = it.msg;
+        parts.push(`${it.index}:${m.kind}:${m.phase || ""}:${m.status || ""}:${m.step_id || ""}:${m.name || ""}:${m.error ? 1 : 0}:${m.duration_ms || 0}:${(m.text || "").length}:${(m.output || "").length}:${(m.diff || "").length}`);
+      }
+      return parts.join("|");
+    } catch {
+      return `${turn.id}:${turn.status}:${turn.rawItems.length}`;
+    }
+  }
+  function tlInferCategory(name, isSubagent) {
+    if (isSubagent) return "subagent";
+    const low = String(name || "").trim().toLowerCase();
+    if (!low) return "other";
+    if (/(?:^|\.)(?:read|read_file|view_file|view_file_outline|view_code_item|cat|open_file|fs\.read)$/.test(low) || low === "read") return "read";
+    if (/(?:^|\.)(?:grep|grep_search|glob|find_by_name|list_dir|search|ripgrep|workspace\.search|codebase_search)$/.test(low)) return "search";
+    if (/(?:^|\.)(?:edit|edit_file|multi_replace_file_content|replace_file_content|write|write_file|write_to_file|apply_patch|notebookedit|fs\.patch|fs\.write)$/.test(low)) return "edit";
+    if (/(?:^|\.)(?:bash|run_command|shell|local_shell_call|exec_command|command_status|send_command_input|terminal\.exec)$/.test(low) || low.includes("shell") || low.includes("exec") || low.includes("bash")) return "command";
+    if (/(?:^|\.)(?:search_web|web_search|websearch|webfetch|web_fetch|read_url_content|fetch)$/.test(low) || low.includes("web")) return "web";
+    if (SUBAGENT_TOOL_RE.test(low) || low === "swarm" || low === "send_message") return "subagent";
+    return "other";
+  }
+  function tlVerbLabel(category, rawName) {
+    if (category === "read") return tx("tl.verbRead", "读取");
+    if (category === "search") return tx("tl.verbSearch", "搜索");
+    if (category === "edit") return tx("tl.verbEdit", "修改");
+    if (category === "command") return tx("tl.verbExec", "执行");
+    if (category === "subagent") return tx("tl.verbSubagent", "子代理");
+    if (category === "web") return tx("tl.verbWeb", "检索");
+    return rawName || tx("tl.verbTool", "调用");
+  }
+  function tlFormatDurMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const sec = n / 1000;
+    if (sec < 10) return sec.toFixed(1) + "s";
+    const rounded = Math.round(sec);
+    if (rounded < 60) return rounded + "s";
+    const m = Math.floor(rounded / 60);
+    const s = rounded % 60;
+    return `${m}m ${s < 10 ? "0" : ""}${s}s`;
+  }
+  function tlFormatRunningMs(ms) {
+    const sec = Math.max(0.1, Number(ms) / 1000);
+    if (sec < 60) return sec.toFixed(1) + "s";
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}m ${s < 10 ? "0" : ""}${s}s`;
+  }
+  function tlSummaryFromText(text) {
+    const clean = String(text || "").replace(/\r\n/g, "\n").trim();
+    if (!clean) return "";
+    for (const raw of clean.split("\n")) {
+      const l = raw.trim().replace(/^[#>*•\-]+\s*/, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
+      if (!l) continue;
+      return l.length > 72 ? l.slice(0, 71) + "…" : l;
+    }
+    return "";
+  }
+  function tlParseDiffStat(m, category) {
+    if (m.diff_stat && (m.diff_stat.added > 0 || m.diff_stat.removed > 0)) {
+      return { added: m.diff_stat.added | 0, removed: m.diff_stat.removed | 0 };
+    }
+    if (m.diff) {
+      let added = 0, removed = 0;
+      for (const line of String(m.diff).replace(/\r\n/g, "\n").split("\n")) {
+        if (line.startsWith("+") && !line.startsWith("+++")) added++;
+        else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+      }
+      if (added || removed) return { added, removed };
+    }
+    if (category === "edit" && m.output) {
+      const out = String(m.output).trim();
+      const both = /^\+(\d+)\s+[−-](\d+)$/.exec(out);
+      if (both) return { added: +both[1], removed: +both[2] };
+      const addOnly = /^\+(\d+)$/.exec(out);
+      if (addOnly) return { added: +addOnly[1], removed: 0 };
+      const delOnly = /^[−-](\d+)$/.exec(out);
+      if (delOnly) return { added: 0, removed: +delOnly[1] };
+    }
+    return null;
+  }
+  function tlParseUnifiedDiff(diffStr) {
+    const lines = String(diffStr || "").replace(/\r\n/g, "\n").split("\n");
+    const rows = [];
+    let oldLn = 0, newLn = 0, hasHunk = false;
+    for (const line of lines) {
+      if (line.startsWith("--- ") || line.startsWith("+++ ")) continue;
+      if (line.startsWith("@@")) {
+        const m = /@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@/.exec(line);
+        if (m) {
+          oldLn = parseInt(m[1], 10) || 1;
+          newLn = parseInt(m[2], 10) || 1;
+          hasHunk = true;
+        }
+        rows.push({ t: "hunk", ln: "", code: line });
+        continue;
+      }
+      if (line.startsWith("+")) {
+        rows.push({ t: "add", ln: hasHunk ? String(newLn++) : "", code: line.slice(1) });
+      } else if (line.startsWith("-")) {
+        rows.push({ t: "del", ln: hasHunk ? String(oldLn++) : "", code: line.slice(1) });
+      } else if (line.length > 0 || rows.length > 0) {
+        const text = line.startsWith(" ") ? line.slice(1) : line;
+        rows.push({ t: "ctx", ln: hasHunk ? String(newLn) : "", code: text });
+        if (hasHunk) { oldLn++; newLn++; }
+      }
+    }
+    while (rows.length && rows[rows.length - 1].t === "ctx" && !rows[rows.length - 1].code) rows.pop();
+    return rows;
+  }
+  function tlRenderDiffHtml(diffStr) {
+    const rows = tlParseUnifiedDiff(diffStr);
+    return `<div class="diff-lines">${rows.map((r) => {
+      const cls = r.t === "add" ? "is-add" : r.t === "del" ? "is-del" : r.t === "hunk" ? "is-hunk" : "";
+      const sign = r.t === "add" ? "+" : r.t === "del" ? "-" : " ";
+      return `<div class="diff-row ${cls}"><span class="diff-ln">${esc(r.ln)}</span><span class="diff-sign">${sign}</span><span class="diff-code">${esc(r.code)}</span></div>`;
+    }).join("")}</div>`;
+  }
+  function tlRenderCotProse(text) {
+    const clean = String(text || "").replace(/\r\n/g, "\n").trim();
+    if (!clean) return "";
+    const fmtInline = (para) => esc(para).replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    return clean.split(/\n{2,}/).filter((p) => p.trim()).map((p) => `<p class="cot-prose">${fmtInline(p.trim())}</p>`).join("");
+  }
+  function tlChevronSvg() {
+    return `<svg class="tl-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.75L10.25 8 6 12.25"/></svg>`;
+  }
+  function tlThoughtIconSvg() {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5L9.4 6.6 13.5 8 9.4 9.4 8 13.5 6.6 9.4 2.5 8 6.6 6.6Z"/></svg>`;
+  }
+  function tlDoneCheckSvg() {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" opacity=".45"/><path d="M5.6 8.2l1.6 1.6 3.4-3.6"/></svg>`;
+  }
+  function tlStackIconSvg() {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="4.2" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="11.8" r="1.2" fill="currentColor" stroke="none"/></svg>`;
+  }
+  function buildTlStep(rawItem, turn, stepIdx, isLastInTurn, liveCtx, renderOpts) {
+    const m = rawItem.msg;
+    const stepId = m.step_id || `${turn.id}:s${stepIdx}:${m.kind}:${tlHash32((m.name || "") + "|" + (m.input || m.text || "").slice(0, 64))}`;
+    if (rawItem.asNote) {
+      return { id: stepId, turnId: turn.id, kind: "note", text: String(m.text || "") };
+    }
+    if (m.kind === "thought") {
+      const running = m.status === "running" && turn.status === "active";
+      const summary = String(m.summary || "").trim() || tlSummaryFromText(m.text);
+      const prose = String(m.text || "").trim();
+      const startedAt = Number(m.started_at) || 0;
+      const durationMs = Number(m.duration_ms) || 0;
+      if (running) {
+        renderOpts.hasRunningStep = true;
+        if (startedAt > 0) renderOpts.hasTimedRunningStep = true;
+      }
+      return {
+        id: stepId,
+        turnId: turn.id,
+        kind: "thought",
+        running,
+        error: false,
+        verb: running && !summary ? tx("tl.thinking", "思考中…") : tx("tl.verbThought", "思考"),
+        target: summary,
+        prose,
+        startedAt,
+        durationMs,
+        whisper: running && isLastInTurn ? String(liveCtx?.liveTail || "").replace(/\s*\n+\s*/g, " · ").trim() : "",
+        hasDetail: !!prose,
+      };
+    }
+    const v = normalizeToolView(m);
+    const category = m.category || tlInferCategory(v.name, v.isSubagent);
+    const error = !!(v.error || m.status === "error");
+    const running = !error && turn.status === "active" && (m.status === "running" || (!v.output && !m.status && !m.diff && isLastInTurn));
+    const startedAt = Number(m.started_at) || 0;
+    const durationMs = Number(m.duration_ms) || 0;
+    if (running) {
+      renderOpts.hasRunningStep = true;
+      if (startedAt > 0) renderOpts.hasTimedRunningStep = true;
+    }
+    const diff = String(m.diff || "").trim();
+    const diffStat = tlParseDiffStat(m, category);
+    const verb = tlVerbLabel(category, v.name);
+    const target = v.isSubagent
+      ? [v.title, v.brief].filter(Boolean).join(" · ")
+      : String(m.summary || v.summary || "").trim();
+    let badge = null;
+    if (error) {
+      const isRace = /DATA RACE/i.test(v.output || "");
+      badge = { tone: "err", text: isRace ? "DATA RACE" : tx("tl.badgeErr", "异常") };
+    } else if (!running && category === "command" && v.output && (/\bPASS\b|^ok\s+\S+/m.test(v.output) || /^ok\b/i.test(v.output.trim()))) {
+      badge = { tone: "ok", text: tx("tl.badgePass", "通过") };
+    } else if (v.isSubagent && v.typeTag) {
+      badge = { tone: "neutral", text: v.typeTag };
+    }
+    const hasDetail = !!(diff || v.output || v.detail || (v.isSubagent && v.prompt));
+    const whisper = running && isLastInTurn ? String(liveCtx?.liveTail || "").replace(/\s*\n+\s*/g, " · ").trim() : "";
+    return {
+      id: stepId,
+      turnId: turn.id,
+      kind: "tool",
+      category,
+      verb,
+      target,
+      rawName: v.name || m.name || "",
+      cmd: v.isSubagent ? v.title : (v.summary || target),
+      detail: v.detail,
+      output: v.output,
+      diff,
+      diffStat,
+      subagent: v.isSubagent ? v : null,
+      badge,
+      running,
+      error,
+      startedAt,
+      durationMs,
+      whisper,
+      hasDetail,
+    };
+  }
+  function renderTlStep(step, tlState) {
+    if (step.kind === "note") {
+      return `<div class="tl-step is-static is-note" data-step-id="${esc(step.id)}">`
+        + `<div class="tl-step-row">`
+        + `<span class="tl-node" aria-hidden="true"><span class="tl-dot"></span></span>`
+        + `<div class="tl-main"><div class="tl-note-text">${md(step.text)}</div></div>`
+        + `</div></div>`;
+    }
+    const isThought = step.kind === "thought";
+    const isRunning = !!step.running;
+    const kindCls = isThought ? " is-thought" : " is-tool";
+    const runCls = isRunning ? " is-running" : "";
+    const errCls = step.error ? " is-error" : "";
+
+    let nodeHtml = `<span class="tl-dot"></span>`;
+    if (isRunning) {
+      nodeHtml = `<span class="tl-node-live"><span class="tl-node-core"></span></span>`;
+    } else if (isThought) {
+      nodeHtml = `<span class="tl-thought-ico">${tlThoughtIconSvg()}</span>`;
+    }
+
+    const targetCls = isThought || step.category === "subagent" ? "tl-target" : "tl-target is-mono";
+    let badgeHtml = "";
+    if (step.diffStat) {
+      const parts = [];
+      if (step.diffStat.added > 0) parts.push(`<span class="diff-add">+${step.diffStat.added}</span>`);
+      if (step.diffStat.removed > 0) parts.push(`<span class="diff-del">-${step.diffStat.removed}</span>`);
+      if (parts.length) badgeHtml = `<span class="tl-badge is-diff">${parts.join("")}</span>`;
+    } else if (step.badge) {
+      const toneCls = step.badge.tone === "ok" ? " is-ok" : step.badge.tone === "err" ? " is-err" : "";
+      badgeHtml = `<span class="tl-badge${toneCls}">${esc(step.badge.text)}</span>`;
+    }
+
+    let durHtml = "";
+    if (isRunning && step.startedAt > 0) {
+      const elapsed = Math.max(100, Date.now() - step.startedAt);
+      durHtml = `<span class="tl-dur" data-dur-for="${esc(step.id)}" data-started-at="${step.startedAt}">${esc(tlFormatRunningMs(elapsed))}</span>`;
+    } else if (step.durationMs > 0) {
+      durHtml = `<span class="tl-dur">${esc(tlFormatDurMs(step.durationMs))}</span>`;
+    }
+
+    const whisperHtml = isRunning
+      ? `<div class="tl-whisper${isThought ? "" : " is-mono"}"${step.whisper ? "" : " hidden"}>${esc(step.whisper)}</div>`
+      : "";
+
+    if (!step.hasDetail) {
+      return `<div class="tl-step is-static${kindCls}${runCls}${errCls}" data-step-id="${esc(step.id)}">`
+        + `<div class="tl-step-row">`
+        + `<span class="tl-node" aria-hidden="true">${nodeHtml}</span>`
+        + `<div class="tl-main"><div class="tl-line">`
+        + `<span class="tl-verb">${esc(step.verb)}</span>`
+        + (step.target ? `<span class="${targetCls}">${esc(step.target)}</span>` : "")
+        + badgeHtml + durHtml
+        + `</div>${whisperHtml}</div>`
+        + `</div></div>`;
+    }
+
+    const isOpen = tlState.openStepIds.has(step.id);
+    let detailHtml = "";
+    if (isThought) {
+      detailHtml = `<div class="tl-detail"><div class="cot-box">${tlRenderCotProse(step.prose)}</div></div>`;
+    } else {
+      const copyPayload = step.diff || step.output || step.detail || step.subagent?.prompt || step.cmd || "";
+      if (copyPayload) tlState.copyPayloads.set(step.id, copyPayload);
+      let bodyHtml = "";
+      if (step.diff) {
+        bodyHtml = tlRenderDiffHtml(step.diff);
+      } else if (step.subagent) {
+        const sub = step.subagent;
+        bodyHtml = (sub.prompt ? `<div class="tool-panel-sec"><div class="tool-panel-sec-h"><span>${esc(tx("detail.toolPrompt", "任务指令"))}</span></div><pre class="tl-pre is-prose">${esc(sub.prompt)}</pre></div>` : "")
+          + (sub.output ? `<div class="tool-panel-sec"><div class="tool-panel-sec-h"><span>${esc(tx("detail.toolResult", "返回结果"))}</span>${sub.subId ? `<span>${esc(sub.subId.slice(0, 8))}</span>` : ""}</div><pre class="tl-pre is-wrap">${esc(sub.output)}</pre></div>` : "");
+      } else if (step.detail) {
+        bodyHtml = `<div class="tool-panel-sec"><div class="tool-panel-sec-h"><span>${esc(tx("detail.toolArgs", "参数"))}</span></div><pre class="tl-pre is-wrap">${esc(step.detail)}</pre></div>`
+          + (step.output ? `<div class="tool-panel-sec"><div class="tool-panel-sec-h"><span>${esc(tx("detail.toolOutput", "输出"))}</span></div><pre class="tl-pre is-wrap">${esc(step.output)}</pre></div>` : "");
+      } else if (step.output) {
+        const wrapCls = step.category === "search" || step.category === "web" || step.category === "other" ? " is-wrap" : "";
+        bodyHtml = `<pre class="tl-pre${wrapCls}">${esc(step.output)}</pre>`;
+      }
+      const headCmd = step.cmd || step.target || step.rawName;
+      detailHtml = `<div class="tl-detail"><div class="tool-panel${step.error ? " is-err" : ""}">`
+        + `<div class="tool-panel-head">`
+        + `<span class="tool-panel-cmd" title="${esc(headCmd)}">${esc(headCmd)}</span>`
+        + `<span class="tool-panel-meta">`
+        + (step.rawName ? `<span>${esc(step.rawName)}</span>` : "")
+        + (copyPayload ? `<button type="button" class="copy-mini" data-copy-step="${esc(step.id)}">${esc(tx("common.copy", "复制"))}</button>` : "")
+        + `</span></div>${bodyHtml}</div></div>`;
+    }
+
+    return `<div class="tl-step${kindCls}${runCls}${errCls}" data-step-id="${esc(step.id)}">`
+      + `<details class="tl-step-det${isOpen ? " is-restored-open" : ""}" data-det-step="${esc(step.id)}" data-step-turn="${esc(step.turnId)}"${isOpen ? " open" : ""}>`
+      + `<summary class="tl-step-sum">`
+      + `<span class="tl-node" aria-hidden="true">${nodeHtml}</span>`
+      + `<div class="tl-main"><div class="tl-line">`
+      + `<span class="tl-verb">${esc(step.verb)}</span>`
+      + (step.target ? `<span class="${targetCls}">${esc(step.target)}</span>` : "")
+      + badgeHtml + durHtml + tlChevronSvg()
+      + `</div>${whisperHtml}</div>`
+      + `</summary>${detailHtml}</details></div>`;
+  }
+  function renderTurnTimelineSegment(turn, steps, segKey, tlState, foldEnabled) {
+    if (!steps.length) return "";
+    const errCount = steps.filter((s) => s.error).length;
+    const thoughtCount = steps.filter((s) => s.kind === "thought").length;
+    const nonThoughtCount = steps.length - thoughtCount;
+    const sumDurMs = steps.reduce((acc, s) => acc + (s.durationMs > 0 ? s.durationMs : 0), 0);
+
+    if (turn.status === "done") {
+      let isOpen = false;
+      if (tlState.openTurnIds.has(segKey)) isOpen = true;
+      else if (tlState.closedTurnIds.has(segKey)) isOpen = false;
+      else if (!foldEnabled) isOpen = true;
+      else if (turn.replies.length === 0 && turn.asks.length === 0 && turn.isLastTurn) isOpen = true;
+
+      const label = thoughtCount > 0 && nonThoughtCount > 0
+        ? tx("tl.doneThoughtAndSteps", "思考并执行 {n} 步", { n: steps.length })
+        : thoughtCount > 0
+          ? tx("tl.doneThoughtOnly", "思考 {n} 步", { n: steps.length })
+          : tx("tl.doneStepsOnly", "执行 {n} 步", { n: steps.length });
+      const durStr = tlFormatDurMs(sumDurMs);
+      const durHtml = durStr ? `<span class="tl-done-dur">· ${esc(durStr)}</span>` : "";
+      const warnHtml = errCount
+        ? `<span class="tl-done-warn">· ${esc(errCount === 1 ? tx("tl.errOne", "1 处异常") : tx("tl.errCount", "{n} 处异常", { n: errCount }))}</span>`
+        : "";
+      let bodyHtml = "";
+      if (isOpen) {
+        tlState.lazyTurns.delete(segKey);
+        bodyHtml = `<div class="tl-done-body"><div class="tl-rail">${steps.map((s) => renderTlStep(s, tlState)).join("")}</div></div>`;
+      } else {
+        tlState.lazyTurns.set(segKey, steps);
+        bodyHtml = `<div class="tl-done-body" data-lazy-turn="${esc(segKey)}"></div>`;
+      }
+      return `<details class="tl-done-group${isOpen ? " is-restored-open" : ""}" data-turn-det="${esc(segKey)}"${isOpen ? " open" : ""}>`
+        + `<summary class="tl-done-sum">`
+        + `<span class="tl-done-mark" aria-hidden="true">${tlDoneCheckSvg()}</span>`
+        + `<span class="tl-done-label">${esc(label)}</span>`
+        + durHtml + warnHtml + tlChevronSvg()
+        + `</summary>${bodyHtml}</details>`;
+    }
+
+    const TAIL_COUNT = 3;
+    const useEarlier = foldEnabled && steps.length > TAIL_COUNT;
+    const earlier = useEarlier ? steps.slice(0, steps.length - TAIL_COUNT) : [];
+    const tail = useEarlier ? steps.slice(steps.length - TAIL_COUNT) : steps;
+    let earlierHtml = "";
+    if (earlier.length > 0) {
+      const earlierOpen = tlState.openEarlierIds.has(segKey);
+      const earlierErrs = earlier.filter((s) => s.error).length;
+      const earlierDurMs = earlier.reduce((acc, s) => acc + (s.durationMs > 0 ? s.durationMs : 0), 0);
+      const earlierDurStr = tlFormatDurMs(earlierDurMs);
+      const warnStr = earlierErrs
+        ? `<span class="tl-done-warn">· ${esc(earlierErrs === 1 ? tx("tl.errOne", "1 处异常") : tx("tl.errCount", "{n} 处异常", { n: earlierErrs }))}</span>`
+        : "";
+      let listInner = "";
+      let lazyAttr = "";
+      if (earlierOpen) {
+        tlState.lazyEarlier.delete(segKey);
+        listInner = earlier.map((s) => renderTlStep(s, tlState)).join("");
+      } else {
+        tlState.lazyEarlier.set(segKey, earlier);
+        lazyAttr = ` data-lazy-earlier="${esc(segKey)}"`;
+      }
+      earlierHtml = `<details class="tl-earlier${earlierOpen ? " is-restored-open" : ""}" data-earlier-turn="${esc(segKey)}"${earlierOpen ? " open" : ""}>`
+        + `<summary class="tl-earlier-sum">`
+        + `<span class="tl-earlier-track" aria-hidden="true"><span class="tl-earlier-stack">${tlStackIconSvg()}</span></span>`
+        + `<span class="tl-earlier-text">`
+        + `<span class="tl-e-main">${esc(tx("tl.earlierSteps", "已执行前 {n} 步", { n: earlier.length }))}</span>`
+        + (earlierDurStr ? `<span>· ${esc(earlierDurStr)}</span>` : "")
+        + warnStr + tlChevronSvg()
+        + `</span></summary>`
+        + `<div class="tl-earlier-list"${lazyAttr}>${listInner}</div>`
+        + `</details>`;
+    }
+    return `<div class="tl-active-group" data-active-turn="${esc(segKey)}">`
+      + earlierHtml
+      + `<div class="tl-rail">${tail.map((s) => renderTlStep(s, tlState)).join("")}</div>`
+      + `</div>`;
+  }
+  function renderTurnAsk(m, msgs, idx, el) {
+    if (m.name === "recap") {
+      return `<div class="recap-note">${esc(m.input)}</div>`;
+    }
+    const later = msgs.slice(idx + 1).some((x) => x.kind === "user");
+    const box = m.name === "wrap_up";
+    const isAskOpen = box ? !later : !m.output;
+    const opts = (m.options || []).map((o) => box && isAskOpen
+      ? `<button type="button" class="btn small" data-act="ask-reply" data-text="${esc(o)}">${esc(o)}</button>`
+      : `<span class="opt">${esc(o)}</span>`).join("");
+    const askLoginHint = loginAuthHintHTML([m.input || "", m.text || "", ...(m.options || [])].join("\n"));
+    return `<div class="ask-card ${isAskOpen ? "open" : ""}">`
+      + (m.input ? `<div class="recap">${esc(m.input)}</div>` : "")
+      + `<div class="q"><span class="dot ${isAskOpen ? "blocked" : "unknown"}"></span>${esc(m.text)}</div>`
+      + (opts ? `<div class="opts">${opts}</div>` : "")
+      + (m.output ? `<div class="answer">${esc(m.output)}</div>`
+        : isAskOpen && !box ? (el.id === "x-thread" && /^cd-/.test(extCur || "")
+          ? `<div class="where"><button type="button" class="btn small" data-act="ask-reveal">${esc(tx("ext.answerInClaude", "去 Claude 桌面版回答"))}</button><span>${esc(tx("ext.onlyDesktopDialog", "这个对话框只能在电脑上答"))}</span></div>`
+          : (el.id === "thread" || el.id === "wd-thread") ? "" : `<div class="where">${esc(tx("ext.answerOnComputer", "在电脑上的会话里回答"))}</div>`) : "")
+        + askLoginHint
+        + `</div>`;
+  }
+  function renderTurnBlock(turn, msgs, el, renderOpts) {
+    const { fullTask, tlState, foldEnabled, liveCtx } = renderOpts;
+    const partsHtml = [];
+
+    if (turn.user) {
+      const m = turn.user.msg;
+      const parts = parseUserParts(m.text);
+      const mediaHtml = renderUserAttachments(parts);
+      const bubbleHtml = renderWorkerUserBubble(parts, el, turn.user.index, turn.user.isFirstUser, fullTask);
+      if (mediaHtml && !parts.hasBubbleContent) {
+        partsHtml.push(`<div class="msg user is-media-only">${mediaHtml}</div>`);
+      } else if (mediaHtml) {
+        partsHtml.push(`<div class="mine-group">${mediaHtml}${bubbleHtml}</div>`);
+      } else {
+        partsHtml.push(bubbleHtml);
+      }
+    }
+
+    // Track per-turn edited file diff summary for the L1 conclusion footer.
+    const editedFiles = new Set();
+    let totalAdd = 0, totalDel = 0;
+    let stepSeq = 0;
+    let stepSegCount = 0;
+    let lastStepSegIdx = -1;
+    for (let si = 0; si < turn.segments.length; si++) {
+      if (turn.segments[si].kind === "steps") lastStepSegIdx = si;
+    }
+
+    for (let si = 0; si < turn.segments.length; si++) {
+      const seg = turn.segments[si];
+      if (seg.kind === "steps") {
+        const isLastStepSeg = si === lastStepSegIdx;
+        const built = seg.steps.map((rawItem, idx) => {
+          const s = buildTlStep(rawItem, turn, stepSeq++, isLastStepSeg && idx === seg.steps.length - 1, liveCtx, renderOpts);
+          if (s.kind === "tool" && s.diffStat && (s.diffStat.added > 0 || s.diffStat.removed > 0)) {
+            if (s.target) editedFiles.add(s.target);
+            totalAdd += s.diffStat.added;
+            totalDel += s.diffStat.removed;
+          }
+          return s;
+        });
+        const segKey = stepSegCount === 0 ? turn.id : `${turn.id}:seg${stepSegCount}`;
+        stepSegCount++;
+        partsHtml.push(renderTurnTimelineSegment(turn, built, segKey, tlState, foldEnabled));
+      } else if (seg.kind === "ask") {
+        partsHtml.push(renderTurnAsk(seg.item.msg, msgs, seg.item.index, el));
+      } else if (seg.kind === "reply") {
+        partsHtml.push(`<div class="msg assistant">${md(seg.item.msg.text)}</div>`);
+      }
+    }
+
+    if (turn.status === "done" && turn.replies.length > 0 && editedFiles.size > 0 && (totalAdd > 0 || totalDel > 0)) {
+      const filesLabel = editedFiles.size === 1
+        ? tx("tl.changedOneFile", "变更 1 个文件")
+        : tx("tl.changedFiles", "变更 {n} 个文件", { n: editedFiles.size });
+      const diffParts = [];
+      if (totalAdd > 0) diffParts.push(`<span class="diff-add">+${totalAdd}</span>`);
+      if (totalDel > 0) diffParts.push(`<span class="diff-del">-${totalDel}</span>`);
+      partsHtml.push(`<div class="turn-foot-meta"><span>${esc(filesLabel)}</span><span aria-hidden="true">·</span><span class="diff-stat">${diffParts.join("")}</span></div>`);
+    }
+
+    return `<div class="turn" data-turn-id="${esc(turn.id)}" data-turn-status="${esc(turn.status)}">${partsHtml.join("")}</div>`;
+  }
+  function stopTlLiveTicker(el) {
+    if (!el || !el._tlTicker) return;
+    clearInterval(el._tlTicker);
+    el._tlTicker = 0;
+  }
+  function syncTlLiveTicker(el) {
+    if (!el || document.hidden) {
+      stopTlLiveTicker(el);
+      return;
+    }
+    if (el._tlTicker) return;
+    el._tlTicker = setInterval(() => {
+      if (document.hidden || !el._hasRunningStep) {
+        stopTlLiveTicker(el);
+        return;
+      }
+      const nodes = el.querySelectorAll?.("[data-dur-for][data-started-at]");
+      if (!nodes || !nodes.length) {
+        stopTlLiveTicker(el);
+        return;
+      }
+      const now = Date.now();
+      for (const n of nodes) {
+        const started = Number(n.dataset?.startedAt);
+        if (!started) continue;
+        const txt = tlFormatRunningMs(Math.max(100, now - started));
+        if (n.textContent !== txt) n.textContent = txt;
+      }
+    }, 100);
+  }
+  function syncTlLiveWhisper(el, tail) {
+    if (!el || !el._hasRunningStep) return;
+    const flat = String(tail || "").replace(/\s*\n+\s*/g, " · ").trim();
+    if (!flat) return;
+    const nodes = el.querySelectorAll?.(".tl-step.is-running .tl-whisper");
+    const last = nodes && nodes.length ? nodes[nodes.length - 1] : null;
+    if (last) {
+      if (last.textContent !== flat) last.textContent = flat;
+      if (last.hidden) last.hidden = false;
     }
   }
 
@@ -36682,7 +37451,7 @@
     const todo = [];
     for (let i = msgs.length - 1; i >= 0; i--) {
       const m = msgs[i];
-      if (m && m.kind !== "user" && m.kind !== "tool" && m.kind !== "ask" && m.kind !== "compaction" && m.text) {
+      if (m && m.kind !== "user" && m.kind !== "tool" && m.kind !== "thought" && m.kind !== "ask" && m.kind !== "compaction" && m.text) {
         const rawKey = String(m.text);
         if (!mdCache.has(rawKey)) todo.push(rawKey);
       }
@@ -36719,7 +37488,8 @@
       wdThreadEl._revealOnEnd = null;
     }
     wdThreadEl.classList?.remove("is-content-reveal");
-    wdThreadEl._sig = ""; wdThreadEl._rawMsgsSig = ""; wdThreadEl._tailRawSig = ""; wdThreadEl._tailCacheKey = ""; wdThreadEl._msgs = null; wdThreadEl._blocks = null; wdThreadEl._lazyRuns = null; wdThreadEl._older = null; wdThreadEl._restore = null; wdThreadEl._expandedPromptKeys = null;
+    stopTlLiveTicker(wdThreadEl);
+    wdThreadEl._sig = ""; wdThreadEl._dataSigAll = ""; wdThreadEl._rawMsgsSig = ""; wdThreadEl._tailRawSig = ""; wdThreadEl._tailCacheKey = ""; wdThreadEl._msgs = null; wdThreadEl._blocks = null; wdThreadEl._turnIds = null; wdThreadEl._turnDataSigs = null; wdThreadEl._tlState = null; wdThreadEl._hasRunningStep = false; wdThreadEl._lazyRuns = null; wdThreadEl._older = null; wdThreadEl._restore = null; wdThreadEl._expandedPromptKeys = null;
     wdThreadEl._renderedCacheKey = "";
     wdThreadEl._fresh = true;
     wdThreadEl._trackedAtBottom = true;
@@ -37130,6 +37900,7 @@
         wdLiveEl._paneId = wdPaneId;
       }
       mountWdWorkingBar(l.tail, l.meta);
+      syncTlLiveWhisper(wdThreadEl, l.tail);
       if (wasHidden || !wasWorking) stick(wdThreadEl, was);
       return;
     }
@@ -38028,6 +38799,7 @@
     cancelWdPrewarm();
     clearTimeout(wdThreadEl?._chunkTimer);
     if (wdThreadEl) {
+      stopTlLiveTicker(wdThreadEl);
       wdThreadEl._chunkTimer = 0;
       wdThreadEl._chunking = false;
       wdThreadEl._backfilling = false;

@@ -982,6 +982,11 @@ func (sp *Super) tick(parent context.Context) {
 			}
 			continue
 		}
+		if w.Stopped {
+			delete(sp.noAgent, w.Name)
+			delete(sp.workerBgCheckAt, w.Name)
+			continue
+		}
 		if w.Ended {
 			// herdr restored its pane (a herdr restart or update): it's back.
 			if a, ok := live[w.Name]; ok && w.Status == "gone" && w.PaneID != "" && !sp.isRecentlyClosedPaneLocked(a.Pane, now) && (a.Pane == w.PaneID || machineOf(a.Pane) == wMachine) {
@@ -1772,9 +1777,12 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 	if len([]rune(why)) > 160 {
 		why = string([]rune(why)[:160]) + "…"
 	}
-	log.Printf("worker %s: no agent in its pane %s; marked failed", w.Name, w.PaneID)
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
+	if cur := sp.st.Workers[w.Name]; cur != w || w.Stopped || (w.Ended && w.Status == "gone") {
+		return
+	}
+	log.Printf("worker %s: no agent in its pane %s; marked failed", w.Name, w.PaneID)
 	t := sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf(
 		"worker %s failed: %s isn't running in its pane (it never started, or it quit), so its task was not delivered. Last lines on its screen:\n%s\nFix the cause or tell the human; spawn a new worker to retry.",
 		w.Name, w.Kind, tail), "", "", w.Name)
@@ -1851,6 +1859,9 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 		choices := sp.choicesText(ctx, w.PaneID)
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
+		if cur := sp.st.Workers[w.Name]; cur != w || w.Stopped || w.Ended {
+			return
+		}
 		delete(sp.workerBgCheckAt, w.Name)
 		sp.ingestLocked("worker", w.Thread, w.Name,
 			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `%s answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, choices, sp.cliBin(), w.Name), "", "", w.Name)
@@ -1865,7 +1876,7 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	now := time.Now()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	if w.Ended || (fromWaiting && w.Status != "waiting") {
+	if cur := sp.st.Workers[w.Name]; cur != w || w.Stopped || w.Ended || (fromWaiting && w.Status != "waiting") {
 		return
 	}
 	if sp.workerReportedSinceLocked(w, turnAt, now) {
@@ -2557,6 +2568,14 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			sp.s.herdr.RememberRun(pane, model, effort)
 		}
 		sp.mu.Lock()
+		if cur := sp.st.Workers[name]; cur != w || w.Stopped {
+			sp.mu.Unlock()
+			if ws != "" && sp.s != nil && sp.s.herdr != nil {
+				sp.s.herdr.Call(context.Background(), "workspace.close", map[string]any{"workspace_id": ws}, nil)
+			}
+			tell(errors.New("worker stopped"))
+			return
+		}
 		w.PaneID, w.WorkspaceID = pane, ws
 		var he *HerdrError
 		blocked := err != nil && errors.As(err, &he) && he.Code == "agent_not_ready"

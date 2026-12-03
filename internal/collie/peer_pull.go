@@ -389,9 +389,9 @@ func (pm *PeerManager) enqueueOutboxInbox(peerID, msgID string, payload []byte, 
 		return err
 	}
 	if _, err := tx.Exec(`
-		INSERT OR IGNORE INTO peer_messages(msg_id, peer_id, topic_id, thread, direction, kind, subject, in_reply_to, trigger_id, entry_id, status, hop, created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		msg.MsgID, msg.PeerID, msg.TopicID, msg.Thread, msg.Direction, msg.Kind, msg.Subject,
+		INSERT OR IGNORE INTO peer_messages(msg_id, peer_id, topic_id, thread, direction, kind, subject, body, in_reply_to, trigger_id, entry_id, status, hop, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		msg.MsgID, msg.PeerID, msg.TopicID, msg.Thread, msg.Direction, msg.Kind, msg.Subject, msg.Body,
 		msg.InReplyTo, msg.TriggerID, msg.EntryID, msg.Status, msg.Hop, ts,
 	); err != nil {
 		return err

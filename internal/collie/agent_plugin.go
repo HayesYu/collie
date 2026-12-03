@@ -820,7 +820,7 @@ func (s *Server) pluginModels(ctx context.Context, info *ModelInfo, spec *AgentP
 		if bin != "" {
 			pctx, cancel := context.WithTimeout(ctx, pluginModelsProbeTTL)
 			cmd := exec.CommandContext(pctx, bin, args...)
-			cmd.Env = mergePluginEnv(os.Environ(), spec.Env)
+			cmd.Env = mergePluginEnv(sanitizePluginBaseEnv(os.Environ()), spec.Env)
 			out, err := cmd.Output()
 			cancel()
 			if err == nil {
@@ -953,10 +953,11 @@ func (p *pluginProvider) BuildEnv(base []string, cfg acpBridgeConfig) []string {
 		}
 	}
 	secEnv := pluginSecretEnvLookup(p.collieHome, p.spec.ID)
+	safeBase := stripCollieSecretEnv(base)
 	if cfg.Bypass && len(p.spec.BypassEnv) > 0 {
-		return mergePluginEnv(base, p.spec.Env, p.spec.BypassEnv, secEnv, dyn)
+		return mergePluginEnv(safeBase, p.spec.Env, p.spec.BypassEnv, secEnv, dyn)
 	}
-	return mergePluginEnv(base, p.spec.Env, secEnv, dyn)
+	return mergePluginEnv(safeBase, p.spec.Env, secEnv, dyn)
 }
 
 func (p *pluginProvider) FilterStderrLine(line string) (string, bool) {

@@ -505,13 +505,19 @@ func (s *Server) superPeersMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	msgs, err := s.sup.peers.ListPeerMessages(r.PathValue("id"), limit)
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	page, err := s.sup.peers.ListPeerMessagesPage(r.PathValue("id"), PeerMessagesQuery{
+		Limit:   limit,
+		Before:  strings.TrimSpace(q.Get("before")),
+		EntryID: strings.TrimSpace(q.Get("entry_id")),
+		TopicID: strings.TrimSpace(q.Get("topic_id")),
+	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) superPeersUnblock(w http.ResponseWriter, r *http.Request) {

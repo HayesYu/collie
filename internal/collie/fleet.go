@@ -777,19 +777,67 @@ func streamDialer(open func() (net.Conn, error), kind string) func(ctx context.C
 	}
 }
 
+// isHerdrUnsupportedPromptErr reports whether Herdr's native agent.prompt RPC
+// structurally refuses a pane whose lifecycle is reported via pane.report_agent
+// (such as `collie _bridge <kind>` for built-in bridges or standalone ACP
+// plugins) rather than tracked as a built-in foreground manifest agent.
+func isHerdrUnsupportedPromptErr(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "not an active named agent") ||
+		strings.Contains(low, "no longer the pane foreground process")
+}
+
+func isBridgeTerminalTitle(title string) bool {
+	return strings.Contains(title, " _bridge ")
+}
+
+// shouldFallbackBridgePrompt decides whether a Herdr `agent_not_ready` error
+// on an idle/done pane should fall back to bracketed paste + Enter.
+// Built-in native Herdr agents (Claude, Codex, Agy, Gemini) never bypass
+// `agent_not_ready` so startup readiness gates (launch_pending /
+// interactive_ready) remain strictly enforced. Reported `collie _bridge`
+// sessions (built-in bridges and standalone ACP plugins) are structurally
+// rejected by Herdr 0.9+ `agent.prompt`, so once reported idle they submit via
+// bracketed paste.
+func shouldFallbackBridgePrompt(kind, status, title, errMsg string, launchPending bool, interactiveReady *bool) bool {
+	if kind == "" || launchPending {
+		return false
+	}
+	if status != "idle" && status != "done" {
+		return false
+	}
+	switch kind {
+	case "claude", "codex", "agy", "antigravity", "gemini":
+		return false
+	}
+	if isBridgeTerminalTitle(title) {
+		return true
+	}
+	if isHerdrUnsupportedPromptErr(errMsg) {
+		return true
+	}
+	if isBridgeKind(kind) && interactiveReady == nil {
+		return true
+	}
+	return false
+}
+
 // Prompt submits text to an agent via herdr's native agent.prompt RPC
-// (requires herdr 0.9+). It never force-pastes past agent_not_ready; it only
-// resolves name->pane on agent_not_found and surfaces working/blocked status
-// when launch is already settled so stale-working recovery can distinguish it.
+// (requires herdr 0.9+). Built-in native agents (Claude, Codex, Agy, Gemini)
+// never force-paste past agent_not_ready; reported `collie _bridge` agents
+// (built-in bridges and standalone ACP plugins) fall back to bracketed paste
+// once confirmed idle and free of interactive dialogs.
 func (h *Herdr) Prompt(ctx context.Context, target, text string) error {
 	err := h.Call(ctx, "agent.prompt", map[string]any{"target": target, "text": text}, nil)
 	var he *HerdrError
 	if err == nil || !errors.As(err, &he) {
 		return err
 	}
+	pane := ""
 	if he.Code == "agent_not_found" && !strings.Contains(target, ":") {
-		if pane := h.paneOfName(ctx, target); pane != "" {
+		if pane = h.paneOfName(ctx, target); pane != "" {
 			err = h.Call(ctx, "agent.prompt", map[string]any{"target": pane, "text": text}, nil)
+			he = nil
 			if err == nil || !errors.As(err, &he) {
 				return err
 			}
@@ -798,17 +846,21 @@ func (h *Herdr) Prompt(ctx context.Context, target, text string) error {
 	if he.Code != "agent_not_ready" {
 		return err
 	}
-	pane := target
-	if !strings.Contains(pane, ":") {
-		if pane = h.paneOfName(ctx, target); pane == "" {
-			return err
+	if pane == "" {
+		pane = target
+		if !strings.Contains(pane, ":") {
+			if pane = h.paneOfName(ctx, target); pane == "" {
+				return err
+			}
 		}
 	}
 	var info struct {
 		Agent struct {
-			Status        string `json:"agent_status"`
-			Ready         bool   `json:"interactive_ready"`
-			LaunchPending bool   `json:"launch_pending"`
+			Agent         *string `json:"agent"`
+			Status        string  `json:"agent_status"`
+			Ready         *bool   `json:"interactive_ready"`
+			LaunchPending bool    `json:"launch_pending"`
+			TerminalTitle string  `json:"terminal_title_stripped"`
 		} `json:"agent"`
 	}
 	if h.Call(ctx, "agent.get", map[string]any{"target": pane}, &info) != nil {
@@ -817,10 +869,21 @@ func (h *Herdr) Prompt(ctx context.Context, target, text string) error {
 	if !info.Agent.LaunchPending && (info.Agent.Status == "working" || info.Agent.Status == "blocked") {
 		return &HerdrError{Code: "agent_blocked", Message: "agent is " + info.Agent.Status}
 	}
+	// Fork (claude-sg): herdr reports the bridged pane as a native "claude"
+	// agent, which upstream's shouldFallbackBridgePrompt deliberately excludes;
+	// fall back to bracketed paste when the foreground-process check fails.
 	if fallbackErr, ok := h.tryBridgedPromptFallback(ctx, pane, text, he, info.Agent.LaunchPending, info.Agent.Status); ok {
 		return fallbackErr
 	}
-	return err
+	if !shouldFallbackBridgePrompt(deref(info.Agent.Agent), info.Agent.Status, info.Agent.TerminalTitle, he.Message, info.Agent.LaunchPending, info.Agent.Ready) {
+		return err
+	}
+	// Guard against pasting over an interactive approval/question dialog that
+	// rendered on screen before Herdr reflected blocked status.
+	if res, rerr := h.Read(ctx, pane, "detection", "text", 0); rerr == nil && screenAsks(res.Text) {
+		return &HerdrError{Code: "agent_blocked", Message: "agent is showing a question"}
+	}
+	return h.sendBracketedPrompt(ctx, pane, text)
 }
 
 var promptPasteEnterDelay = 300 * time.Millisecond

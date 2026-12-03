@@ -299,9 +299,9 @@ const wdThread = getEl("#wd-thread");
 assert.ok(wdThread.innerHTML.includes("is-task-fold"), "startup state renders folded task brief");
 assert.ok(wdThread.innerHTML.includes("任务背景"), "startup task brief shows 任务背景 kicker");
 assert.ok(wdThread.innerHTML.includes("Refactor the drawer startup flow"), "startup task brief renders task text");
-assert.ok(wdThread.innerHTML.includes("wd-startup-note"), "startup state shows subtle startup note");
+assert.ok(wdThread.innerHTML.includes("wd-startup-note") && wdThread.innerHTML.includes("is-startup-rail"), "startup state shows CoT-aligned startup execution rail");
 assert.ok(wdThread.innerHTML.includes("正在启动，等待首条输出…"), "startup note uses restrained ZH copy");
-assert.ok(wdThread.innerHTML.includes('class="dot starting" aria-hidden="true"'), "startup dot is marked aria-hidden");
+assert.ok(wdThread.innerHTML.includes('class="tl-node" aria-hidden="true"') && wdThread.innerHTML.includes("tl-node-live") && wdThread.innerHTML.includes("tl-node-core"), "startup rail breathing node is marked aria-hidden");
 assert.ok(!wdThread.innerHTML.includes("aria-live"), "interstitial startup note must not use live-region spam");
 assert.ok(!wdThread.innerHTML.includes("termcard") && !wdThread.innerHTML.includes("fallback-note"), "must not render termcard or fallback-note");
 

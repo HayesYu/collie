@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
 
 // routerEngineWebKinds are the web-facing RouterKind values that can run as
@@ -78,14 +79,10 @@ func (s *Server) engineCmdLookup(cmd string) string {
 	return resolvePluginCommand(cmd, s.home)
 }
 
-// superRouterEngines reports the Router-capable engines actually installed on
-// this machine (built-in router engines plus installed local standalone plugins),
-// in fixed UI order, plus the currently persisted RouterKind.
-func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
-	sp := s.sup
-	sp.mu.Lock()
-	current := sp.st.Settings.RouterKind
-	sp.mu.Unlock()
+// installedRouterEngines returns all Router-capable engines installed on this
+// machine (built-in router engines plus installed local standalone plugins),
+// in fixed UI order.
+func (s *Server) installedRouterEngines() []RouterEngineView {
 	views := routerEngineViews(s.engineBinLookup())
 	for i := range views {
 		canon := kinds[views[i].Kind]
@@ -117,7 +114,52 @@ func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
 			Protocol:  p.Protocol,
 		})
 	}
-	installed := slices.DeleteFunc(views, func(v RouterEngineView) bool { return !v.Installed })
+	return slices.DeleteFunc(views, func(v RouterEngineView) bool { return !v.Installed })
+}
+
+// isRouterEngineInstalled validates that webKind is a Router-capable engine
+// (built-in or local standalone plugin) and is currently installed on this
+// machine, returning its canonical kind and normalized web kind.
+func (s *Server) isRouterEngineInstalled(webKind string) (canon, resolvedWebKind string, installed bool) {
+	wk := normalizeRouterWebKind(webKind)
+	c, ok := kinds[wk]
+	var plugin *AgentPluginSpec
+	if !ok || !slices.Contains(routerEngineWebKinds, wk) {
+		plugin = s.localStandalonePlugin(wk)
+		if plugin == nil {
+			return "", "", false
+		}
+		wk = plugin.ID
+		c = plugin.ID
+	}
+	var resolvedBin string
+	switch {
+	case plugin != nil:
+		resolvedBin = s.engineCmdLookup(plugin.Command)
+	case !isBridgeKind(c):
+		if ov, _, hasOv := s.effectiveEngineOverride(c); hasOv && strings.TrimSpace(ov.Command) != "" {
+			resolvedBin = s.engineCmdLookup(ov.Command)
+		} else {
+			resolvedBin = s.engineBinLookup()(binForKind(c))
+		}
+	default:
+		resolvedBin = s.engineBinLookup()(binForKind(c))
+	}
+	if resolvedBin == "" {
+		return c, wk, false
+	}
+	return c, wk, true
+}
+
+// superRouterEngines reports the Router-capable engines actually installed on
+// this machine (built-in router engines plus installed local standalone plugins),
+// in fixed UI order, plus the currently persisted RouterKind.
+func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
+	sp := s.sup
+	sp.mu.Lock()
+	current := sp.effectiveRouterSettingsLocked().RouterKind
+	sp.mu.Unlock()
+	installed := s.installedRouterEngines()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"engines": installed,
 		"current": current,
@@ -198,7 +240,9 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 
 	sp.mu.Lock()
 	prev := sp.st.Settings
-	curKind := prev.RouterKind
+	effPrev := sp.effectiveRouterSettingsLocked()
+	curKind := effPrev.RouterKind
+	wasFallback := sp.clearRouterFallbackLocked()
 	ns := prev // scalar-only mutation below; slices/maps are never touched
 	ns.RouterKind = webKind
 	model := strings.TrimSpace(body.Model)
@@ -213,8 +257,8 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	ns.RouterEffort = effectiveEffort(webKind, model, effort)
 	// Keep the launch-snapshot bookkeeping in sync with superSaveSettings so
 	// router.pending is accurate for a pre-upgrade running router.
-	if sp.routerLaunchLocked() == nil && !routerLaunchEqual(routerLaunchOf(prev), routerLaunchOf(ns)) {
-		prevLaunch := routerLaunchOf(prev)
+	if sp.routerLaunchLocked() == nil && !routerLaunchEqual(routerLaunchOf(effPrev), routerLaunchOf(ns)) {
+		prevLaunch := routerLaunchOf(effPrev)
 		if run := sp.routerRunLocked(); run != nil {
 			prevLaunch.Model, prevLaunch.Effort = run[0], run[1]
 		}
@@ -223,8 +267,17 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	sp.st.Settings = ns
 	// A confirmed engine choice is a recovery action: clear the Style A fail
 	// state immediately so the next SSE snapshot carries router.error:null
-	// while the new engine launches.
+	// while the new engine launches, resolve any open quota-switch cards, and
+	// re-queue any triggers stalled on the exhausted model.
+	wasQuotaErr := sp.routerErr != nil && sp.routerErr.Code == "quota"
 	sp.routerErr = nil
+	sp.routerRetries = 0
+	resolvedSwitchIDs := sp.resolveOpenSwitchCardsLocked("已切至 "+sp.formatRouterTargetLabel(webKind, model), time.Now())
+	if blocked := slices.Clone(sp.routerBlockedTriggersLocked()); len(blocked) > 0 {
+		sp.requeueTriggersForRouterLocked(blocked)
+		sp.clearBlockedTriggersLocked()
+	}
+	mgr := sp.integrations
 	respSettings := sp.st.Settings
 	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
 	respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
@@ -232,11 +285,18 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	sp.changed()
 	sp.mu.Unlock()
 
-	go func() { // ROUTER.md quotes settings; rewrite for the new engine.
-		if err := sp.writeRouterFiles(); err != nil {
-			log.Printf("router files: %v", err)
+	if mgr != nil && len(resolvedSwitchIDs) > 0 {
+		sum := "已切至 " + sp.formatRouterTargetLabel(webKind, model)
+		for _, rid := range resolvedSwitchIDs {
+			rid := rid
+			go mgr.SyncResolved(context.Background(), rid, sum, "")
 		}
-	}()
+	}
+
+	// ROUTER.md quotes settings; rewrite for the new engine.
+	if err := sp.writeRouterFiles(); err != nil {
+		log.Printf("router files: %v", err)
+	}
 
 	resp := map[string]any{
 		"ok":       true,
@@ -245,17 +305,20 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		"current":  webKind,
 	}
 	sameKind := curKind == webKind
-	if sameKind {
+	if sameKind && !wasFallback {
 		resp["switched"] = false
 		resp["mode"] = "model"
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	resp["switched"] = true
-	if errors.Is(preflightErr, ErrHandoverRouterDown) {
-		// No live router to flush memory from: relaunch directly with the
-		// persisted new engine. RestartRouter is non-blocking (ensureRouter
-		// spawns in a goroutine).
+	if errors.Is(preflightErr, ErrHandoverRouterDown) || wasQuotaErr {
+		// No live router to flush memory from (or current router just hit
+		// quota exhaustion and cannot run an LLM handover turn): archive/flush
+		// deterministically and relaunch directly with the persisted new engine.
+		if wasQuotaErr {
+			sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+time.Now().Format("01-02 15:04")+"）")
+		}
 		if err := sp.RestartRouter(ctx); err != nil {
 			log.Printf("engine switch restart: %v", err)
 		}

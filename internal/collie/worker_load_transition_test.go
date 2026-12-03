@@ -23,10 +23,13 @@ const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 
 // ─── 1. Static CSS & Demo Sync Contracts ───
 for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
-  assert.ok(src.includes("@keyframes wd-content-reveal") && src.includes("@keyframes wd-turn-lift") && src.includes("@keyframes wd-skel-out") && src.includes("@keyframes wd-sk-breathe"), name + " must define pure-GPU reveal, tail-lift, cross-dissolve veil, and calm skeleton keyframes");
-  assert.ok(/#wd-thread\.is-content-reveal\s*\{[^}]*animation:\s*wd-content-reveal 170ms cubic-bezier\(\.2, \.8, \.2, 1\) both;/.test(src), name + " #wd-thread.is-content-reveal must use 170ms cubic-bezier(.2, .8, .2, 1)");
-  assert.ok(/#wd-thread\.is-content-reveal > :nth-last-child\(-n\+6\)\s*\{[^}]*animation:\s*wd-turn-lift 170ms cubic-bezier\(\.2, \.8, \.2, 1\) both;/.test(src), name + " tail rows must glide 6px upward without translating the scroll container");
+  assert.ok(src.includes("@keyframes wd-content-reveal") && src.includes("@keyframes wd-turn-lift") && src.includes("@keyframes wd-stream-in") && src.includes("@keyframes wd-skel-out") && src.includes("@keyframes wd-sk-breathe"), name + " must define pure-GPU staggered fluid/crisp reveal, stream-in, cross-dissolve veil, and calm skeleton keyframes");
+  assert.ok(/#wd-thread\.is-content-reveal\s+\[data-wd-reveal="fluid"\]\s*\{[^}]*animation:\s*wd-content-reveal 240ms var\(--ease-out-expo\) var\(--wd-delay, 0ms\) both;/.test(src), name + " #wd-thread.is-content-reveal fluid units must use 240ms ease-out-expo pure-GPU translate3d + opacity");
+  assert.ok(/#wd-thread\.is-content-reveal\s+\[data-wd-reveal="crisp"\]\s*\{[^}]*animation:\s*wd-turn-lift 210ms var\(--ease-out-expo\) var\(--wd-delay, 0ms\) both;/.test(src), name + " #wd-thread.is-content-reveal crisp units must use 210ms ease-out-expo pure-GPU translate3d + opacity");
+  assert.ok(!/#wd-thread\.is-content-reveal\s*\{[^}]*animation:/.test(src), name + " #wd-thread scroll container itself must not run opacity/transform animations (prevents iOS WebKit ScrollingTree thrash)");
+  assert.ok(!/#wd-thread\.is-content-reveal[^{]*\{[^}]*filter:\s*blur/i.test(src), name + " worker reveal must never use filter: blur");
   assert.ok(/\.wd-skel-veil\s*\{[^}]*pointer-events:\s*none;[^}]*contain:\s*layout style paint;/s.test(src), name + " .wd-skel-veil must be non-interactive and layout/style/paint contained");
+  assert.ok(src.includes("var(--wd-skel-start-op"), name + " .wd-skel-veil must hand off from live captured skeleton opacity");
   assert.ok(!/\.wd-skel-veil[^{]*\{[^}]*backdrop-filter/i.test(src), name + " .wd-skel-veil must never use backdrop-filter");
   assert.ok(src.includes("#wd-thread.is-switching-load"), name + " must define calm dimming style while switching cold workers");
   assert.ok(src.includes(".wd-thread > .thread-skel") && src.includes(".side-drawer.is-sheet-opening .wd-thread > .thread-skel"), name + " skeleton entry must use @starting-style and disable transition during mobile sheet open");
@@ -34,11 +37,11 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(/\.wd-skel-veil\s*\{\s*padding:\s*14px 14px 20px;\s*scrollbar-gutter:\s*auto;\s*\}/.test(src), name + " mobile must keep .wd-skel-veil padding and scrollbar-gutter aligned with .wd-thread");
   const reducedIdx = src.indexOf("@media (prefers-reduced-motion: reduce)");
   assert.ok(reducedIdx > 0, name + " must declare prefers-reduced-motion: reduce");
-  assert.ok(src.includes("#wd-thread.is-content-reveal > *") && src.includes("#wd-thread.is-switching-load") && src.includes(".wd-skel-veil,"), name + " reduced-motion must disable reveal, lift, switch-dim, and veil animations");
+  assert.ok(src.includes("#wd-thread.is-content-reveal [data-wd-reveal]") && src.includes("#wd-thread.is-switching-load") && src.includes(".wd-skel-veil,"), name + " reduced-motion must disable unit reveal, switch-dim, and veil animations");
 }
 
 for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
-  assert.ok(src.includes("function clearWdSkelVeil(") && src.includes("function spawnWdSkelVeil(") && src.includes("function prepareWdColdLoad("), name + " must include cross-dissolve veil and cold-load transition helpers");
+  assert.ok(src.includes("function clearWdSkelVeil(") && src.includes("function spawnWdSkelVeil(") && src.includes("function prepareWdColdLoad(") && src.includes("function applyWdRevealStagger("), name + " must include cross-dissolve veil, staggered pure-GPU reveal, and cold-load transition helpers");
   assert.ok(src.includes("a.item[data-side-worker]") && src.includes("a.sr-agent[data-rail-worker]"), name + " prefetch selector must cover sidebar and collapsed rail worker entries");
 }
 
@@ -345,7 +348,7 @@ const makeTurns = (prefix, count = 12) => Array.from({ length: count }, (_, i) =
   assert.ok(scrollIdx >= 0 && revealIdx > scrollIdx, "scroll-to-bottom MUST execute before .is-content-reveal starts: " + JSON.stringify(D.orderLog));
 
   // Veil and reveal clean up automatically after animation settles (zero lingering layers)
-  D.advance(250);
+  D.advance(420);
   assert.equal(wdChat.querySelector(".wd-skel-veil"), null, ".wd-skel-veil unmounts cleanly after cross-dissolve");
   assert.equal(wdThread.classList.contains("is-content-reveal"), false, ".is-content-reveal cleans up after animation");
 
@@ -412,12 +415,12 @@ const makeTurns = (prefix, count = 12) => Array.from({ length: count }, (_, i) =
   const es = D.esInstances[D.esInstances.length - 1];
   es.emit("meta", { kind: "claude", status: "starting", structured: false });
   assert.ok(wdThread.innerHTML.includes("wd-startup-note"), "startup placeholder mounted");
-  D.advance(250);
+  D.advance(420);
   assert.equal(wdThread.classList.contains("is-content-reveal"), false, "startup reveal settled");
   es.emit("patch", { base: 0, from: 0, msgs: makeTurns("Live", 4) });
   assert.ok(wdThread.innerHTML.includes("Live message #4"), "first real live messages mounted");
   assert.equal(wdThread.classList.contains("is-content-reveal"), true, "transitioning from startup placeholder to first real messages reveals smoothly");
-  D.advance(250);
+  D.advance(420);
   // Subsequent live incremental patch must NOT re-trigger full-thread reveal fade!
   es.emit("patch", { base: 0, from: 4, msgs: [{ kind: "assistant", turn_id: "Live-t2", phase: "final", text: "Incremental reply" }] });
   assert.equal(wdThread.classList.contains("is-content-reveal"), false, "incremental live SSE patch must never re-trigger .is-content-reveal");
@@ -475,15 +478,19 @@ const makeTurns = (prefix, count = 12) => Array.from({ length: count }, (_, i) =
   assert.ok(mThread.innerHTML.includes("thread-skel"), "mobile cold open mounts Frame-0 skeleton immediately");
   M.advance(400); // finish mobile slide
   M.getEl("#worker-drawer").dispatch("transitionend", { propertyName: "transform" });
+  M.orderLog.length = 0;
   const mobPayload = { messages: makeTurns("Mob", 24), earlier: 0 };
   resolveMob({ ok: true, json: async () => mobPayload, text: async () => JSON.stringify(mobPayload) });
   await new Promise((r) => setImmediate(r));
   assert.equal(mThread.classList.contains("is-content-reveal"), true, "mobile cold open triggers reveal");
   assert.ok(mChat.querySelector(".wd-skel-veil"), "mobile cold open spawns cross-dissolve skeleton veil");
-  // Backfill timer must NOT fire at 50ms mid-reveal; fires after 200ms post-reveal
+  const mobScrollIdx = M.orderLog.findIndex((e) => e.op === "scrollTop" && e.v === 2400);
+  const mobRevealIdx = M.orderLog.findIndex((e) => e.op === "reveal");
+  assert.ok(mobScrollIdx >= 0 && mobRevealIdx > mobScrollIdx, "mobile tail-window scroll-to-bottom MUST execute before .is-content-reveal starts: " + JSON.stringify(M.orderLog));
+  // Backfill timer must NOT fire at 80ms mid-reveal; fires after post-reveal delay
   M.advance(80);
   assert.ok(!mThread.innerHTML.includes("Mob message #1<"), "mobile cold backfill waits until after reveal settles");
-  M.advance(250);
+  M.advance(420);
   assert.ok(mThread.innerHTML.includes("Mob message #1"), "mobile backfill completes full transcript cleanly after reveal");
   assert.equal(mChat.querySelector(".wd-skel-veil"), null, "mobile veil cleaned up");
   assert.equal(mThread.classList.contains("is-content-reveal"), false, "mobile reveal class cleaned up");

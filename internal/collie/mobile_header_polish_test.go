@@ -78,28 +78,26 @@ assert.ok(
   "mobile crew chips must leave airy clearance around spinning indicator ring",
 );
 
-// 1e) #t17116/#t17114: on 390px the option row wraps WHOLE capsules via
-//     flex-wrap and every capsule stays a single line (white-space:nowrap);
-//     an over-long label ellipsizes inside .reply-opt-txt (max 100% of the
-//     row) instead of wrapping inside the button into a fat deformed pill, and
-//     the trailing 「补充一句」 capsule can never be pushed/clipped off-screen.
+// 1e) On 390px the option row wraps whole capsules via flex-wrap and allows
+//     long option labels to wrap naturally inside .reply-opt / .reply-opt-txt
+//     (no ellipsis truncation on narrow phones), keeping 18px soft pill radius
+//     and max 100% width so no capsule or trailing button overflows the column.
 assert.ok(
   /\.reply-opts\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*align-items:\s*center;/.test(cssSrc),
   ".reply-opts must be a flex-wrap row with align-items:center",
 );
 assert.ok(
-  /\.reply-opt\s*\{[\s\S]*?white-space:\s*nowrap;[\s\S]*?overflow:\s*hidden;[\s\S]*?text-overflow:\s*ellipsis;/.test(cssSrc),
-  ".reply-opt must stay single-line (nowrap) and ellipsize overflow instead of wrapping into a fat pill",
+  /\.reply-opt\s*\{[\s\S]*?line-height:\s*1\.35;[\s\S]*?text-align:\s*left;[\s\S]*?white-space:\s*normal;[\s\S]*?overflow-wrap:\s*anywhere;/.test(cssSrc),
+  ".reply-opt must allow natural wrapping with readable 1.35 line-height and left alignment",
 );
 const optTxtBlock = cssSrc.match(/\.reply-opt-txt\s*\{[^}]*\}/)[0];
 assert.ok(
   /min-width:\s*0/.test(optTxtBlock) && /max-width:\s*100%/.test(optTxtBlock)
-    && /white-space:\s*nowrap/.test(optTxtBlock) && /overflow:\s*hidden/.test(optTxtBlock)
-    && /text-overflow:\s*ellipsis/.test(optTxtBlock),
-  ".reply-opt-txt label span must shrink (min-width:0) and ellipsize on one line",
+    && /white-space:\s*normal/.test(optTxtBlock) && /overflow-wrap:\s*anywhere/.test(optTxtBlock)
+    && !/text-overflow:\s*ellipsis/.test(optTxtBlock),
+  ".reply-opt-txt label span must allow natural wrapping without ellipsis truncation",
 );
 assert.ok(appSrc.includes('<span class="reply-opt-txt">'), "option template must wrap each label in .reply-opt-txt");
-assert.ok(!/\.reply-opt\s*\{[^}]*overflow-wrap:\s*anywhere/.test(cssSrc), ".reply-opt must not use overflow-wrap: anywhere which allows mid-word flex crushing");
 const decWrapBlock = cssSrc.match(/\.decision-wrap\s*\{[^}]*\}/)?.[0] || "";
 assert.ok(
   /display:\s*grid/.test(decWrapBlock) && /grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(decWrapBlock)

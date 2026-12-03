@@ -173,11 +173,24 @@ func TestLarkCardsIncludeHomepageFooter(t *testing.T) {
 			t.Fatalf("%s: unexpected footer element: %#v", name, foot)
 		}
 		content, _ := foot["content"].(string)
-		for _, want := range []string{"Collie · 在手机上养边牧，放牧一群 Agent", "[官网主页](https://lihuanyu0w0.github.io/collie/)"} {
+		for _, want := range []string{"Collie · 你的个人 Super Agent", "[官网主页](https://lihuanyu0w0.github.io/collie/)"} {
 			if !strings.Contains(content, want) {
 				t.Fatalf("%s: footer missing %q: %q", name, want, content)
 			}
 		}
+		if strings.Contains(content, "放牧一群 Agent") {
+			t.Fatalf("%s: footer still contains retired slogan: %q", name, content)
+		}
+		if !isLarkFooterLine(content) {
+			t.Fatalf("%s: isLarkFooterLine must match current footer: %q", name, content)
+		}
+	}
+
+	if !isLarkFooterLine("Collie · 你的个人 Super Agent · [官网主页](" + collieHomepageURL + ")") {
+		t.Fatal("isLarkFooterLine must match plain-text new footer")
+	}
+	if !isLarkFooterLine("<font color='grey'>Collie · 在手机上养边牧，放牧一群 Agent · </font>[官网主页](" + collieHomepageURL + ")") {
+		t.Fatal("isLarkFooterLine must stay backward-compatible with legacy cards")
 	}
 
 	checkCard(t, "larkCard", larkCard([]notice{{text: "你好"}}, "http://hub:7788/#/collie"))

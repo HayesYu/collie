@@ -4,6 +4,57 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.34 (2026-12-03)
+
+### Highlights
+
+- **5-Tab Automation Redesign, `collie plugin` CLI, Manifest v2 & Authenticated `web_url` Reverse Proxy (`internal/collie/{local_plugins.go,local_plugins_api.go,local_plugin_proxy.go,cli_plugin.go,memapi.go,auto_5tabs_v3_test.go,cli_plugin_test.go,local_plugin_proxy_test.go,local_plugins_test.go,memory_card_header_test.go,modal_tab_jitter_test.go}`, `web/{index.html,app.js,app.css,i18n.js}`, `docs/demo/`)**:
+  - Unified all 5 Automation tabs (Memory, Timers, Inbox, Integrations, Settings) onto a centered 792px layout with primary canvas surfaces, 1px hairline borders, borderless 3-tier button grammar, soft-trough segmented controls, content-sized dropdowns, deduplicated sidebar automation error badges, Markdown H1/H2 title extraction for memory/note cards, mobile card header grid polish, and zero-jitter modal tab/state switching.
+  - Added full `collie plugin` CLI (`ls`, `info`, `add`/`install`, `start`, `stop`, `restart`, `enable`, `disable`, `logs`, `update`, `remove`, `doctor`, `validate`), Manifest v2 compatibility (`schema_version`, `min_collie_version`, `requires`, `permissions`, `doctor_cmd`, `platforms`, `keywords`, metadata), environment isolation, upgrade command/permission/URL diffs, and `GET /api/super/plugins/doctor`.
+  - Added optional validated `web_url` support on local plugins (hidden when stopped or disabled) with an authenticated Hub reverse proxy (`/plugins/{id}/`) for loopback plugin web UIs featuring CSRF/origin enforcement.
+- **Router Quota Auto-Fallback, One-Click Recovery & Pals Topic Timeline (`internal/collie/{router_fallback.go,engine_switch.go,super.go,superapi.go,store.go,peer.go,peer_api.go,peer_pull.go,router_quota_fallback_test.go,pals_chat_history_test.go}`, `web/{app.js,app.css,quota.js,quota.css,i18n.js}`, `docs/demo/`)**:
+  - Added instant deterministic quota-exhaustion detection for the main Router with automatic fallback switching (`router_fallback_kind` / `router_fallback_model`), ranked switch candidates (`switch_options`), and one-click recovery or primary-engine restoration (`POST /api/super/router/recover`).
+  - Upgraded Collie's Pals correspondence history to a topic-grouped 1px timeline styled natively like Collie chat, with paginated history (`before`, `entry_id`, `topic_id`), cleaned human-readable titles/bodies, and direct gray-bar jumping from main chat.
+- **Worker Drawer Polish: Frameless Startup, 100ms Bridge Streaming, Symmetric Command Collapse & Soft-Wrap, Auto-Fold CoT & Zero-Jump History (`internal/collie/{chat.go,acp_bridge.go,bridge_common.go,worker_startup_ux_test.go,worker_earlier_anim_test.go,worker_drawer_scroll_test.go,worker_drawer_polish_test.go,worker_fold_done_cot_test.go,worker_todo_click_test.go,bridge_stream_100ms_test.go,wd_brief_jump_test.go,wd_cmd_collapse_wrap_test.go,ios_wd_fluid_load_test.go,ipad_worker_drawer_anim_test.go}`, `web/{app.js,app.css,i18n.js}`, `docs/demo/`)**:
+  - Softened worker startup blank states with a frameless auto-expanded Task Brief aligned to the 1px execution rail (live `--vh` dynamic viewport height) and smooth zero-jump breathing loader & prepend animations for earlier messages (`loadEarlier`).
+  - Accelerated ACP/RPC bridge streaming to 100ms dual-cadence with scoped hydration; unified completed worker turns into a single auto-folded collapsible CoT row while keeping waiting turns live until idle (`waiting -> idle`).
+  - Added symmetric expand/collapse grid animations (`0fr <-> 1fr`) on expanded command/tool details with default soft-wrap across command headers, outputs, unified diffs, and read-group paths; preserved tail-truncated todo plans (`plan`), stabilized scroll anchoring and bottom pinning, eliminated Task Brief / summary / iOS / iPad load jumps with pure-GPU fluid reveals, and fixed desktop sidebar expand end-jolt.
+- **Main Chat Ink Feather Reveal, Mid-Stream Option FLIP, 5 Waiting Micro-Status Copies, Wrapping `--opt` Buttons, Downvote & Topic Dots (`internal/collie/{super.go,superapi.go,store.go,smart_pending.go,chat_motion_test.go,downvote_test.go,main_chat_jitter_test.go,rich_reveal_anim_test.go,router_activity_test.go,topic_unread_dot_test.go,smart_pending_test.go}`, `web/{app.js,app.css,i18n.js}`, `docs/demo/`)**:
+  - Landed Ink Feather reveal v2, inner list markers, tall-reply smart scroll, mid-stream `--opt` FLIP transitions, 5 refreshed waiting micro-status copies, natural line wrapping for long `--opt` buttons, clean plain-text formatting for Markdown tables/metrics/steps in Copy & Open, and pure-GPU skeleton/reveal animations for rich visuals and main earlier loads.
+  - Added lightweight message downvote (`POST /api/chat/downvote`) and add-note correction flow.
+  - Separated true pending decision/todo amber dots from passive unread dots in Sidebar Threads, widened the 24h active topic window, relaxed same-topic recede behavior, and eliminated working-row bounce, sidebar/chrome jumps, and async rich-card scroll drift.
+- **Mobile Pull-from-Top Dismissal Across All 12 Drawers/Sheets, iPad 60 FPS & Performance Convergence (`internal/collie/{mobile_sheet_pull_dismiss_test.go,ipad_worker_drawer_anim_test.go,sidebar_expand_glide_test.go,chat_render_perf_test.go}`, `web/{app.js,app.css}`, `docs/demo/`)**:
+  - Unified mobile pull-from-top dismissal across all 12 drawers and sheets, clearing the mobile return stack cleanly on pull-to-dismiss.
+  - Resolved WebUI performance regressions across desktop, iPad, and mobile (WebKit-friendly font weights, rAF-coalesced layout reads, reduced forced layouts, and 60 FPS iPad drawer/scroll animations).
+- **ACP/RPC Bridge Prompt Delivery, Worker Liveness, Router Guidance & Feishu Enhancements (`internal/collie/{acp_bridge.go,pi_rpc_bridge.go,bridge_common.go,worker_liveness.go,worker_error.go,fleet.go,super.go,feishu_ws.go,lark.go,cli.go,memory.go,dream.go,bridge_prompt_delivery_test.go,worker_liveness_p0_test.go,feishu_card_topic_test.go,feishu_ws_test.go,route_a_collab_test.go}`, `docs/index.html`, `README.md`, `README.zh-CN.md`)**:
+  - Restored bracketed-paste prompt delivery and hardened startup ordering for ACP/RPC bridge agents, eliminating empty-prompt startup failures.
+  - Hardened worker liveness guards, `agent_name_taken` candidate resolution, and failed-spawn workspace reclamation; refined `ROUTER.md` turn-pacing, positive `--opt`, and milestone advisor guidance, and refreshed the website/README tagline.
+  - Added automatic `@` mention of the original sender in Feishu feedback group replies (`--no-mention` / `no_mention` opt-out, safe fallback on missing/unsafe IDs, and tag-breakout sanitization), topic subtitles in Feishu interactive card headers, and recent group/thread context attachment on inbound group messages.
+
+### Client / API Changes
+
+- **Local Plugin Authenticated Reverse Proxy, Doctor Endpoint, Manifest v2 & CLI (new/additive, backward compatible)**:
+  - Added authenticated Hub reverse proxy routes `GET/POST/PUT/PATCH/DELETE/OPTIONS /plugins/{id}` (redirects to `/plugins/{id}/`) and `/plugins/{id}/` for enabled local plugins declaring a validated loopback `web_url`.
+  - Added `GET /api/super/plugins/doctor` (optional `?id=<plugin_id>`) returning `LocalPluginDoctorResponse` (`collie_version`, `os`, `reports[]`, `errors[]`, `healthy`).
+  - Extended `plugin.json` manifests and `/api/super/plugins` views with optional Manifest v2 fields: `schema_version`, `min_collie_version`, `author`, `license`, `repository`, `web_url`, `web_proxy_url` (view-only), `keywords`, `requires` (`os`, `bins`, `min_versions`), `permissions` (`access`, `hub_scopes`, `network`, `write_confirmation`), `doctor_cmd`, `platforms`, `compat`, and upgrade `diff` (`has_changes`, `requires_confirmation`, `changes[]`).
+  - Added `collie plugin` CLI (`ls|list`, `info`, `add|install`, `start`, `stop`, `restart`, `enable`, `disable`, `logs`, `update [--check] [--yes]`, `remove|rm|uninstall [--purge]`, `doctor`, `validate [--strict]`).
+- **Router Quota Auto-Fallback & One-Click Recovery (new/additive, backward compatible)**:
+  - Added `POST /api/super/router/recover` accepting `{entry_id?, option_index?, restore_primary?}` to apply a ranked switch option or restore the primary router engine (`202 Accepted` on primary restore).
+  - `Settings` (`GET/POST /api/super/settings`) adds optional `router_fallback_kind` and `router_fallback_model`; `POST /api/super/settings` accepts optional `clear_fallback` (`bool`).
+  - Router status in `GET /api/super` and SSE `super` snapshots adds optional `activity`, `fallback_active`, `primary_kind`, and `primary_model`.
+  - `Entry` adds optional `switch_options` (`[]RouterSwitchOption`: `label`, `kind`, `model`, `effort`) and event `tone: "quota-switch"`.
+- **Message Downvote API (new/additive, backward compatible)**:
+  - Added `POST /api/chat/downvote` accepting `{entry_id|id, downvoted?}` and returning `{ok, entry_id, downvoted, claps, changed}`; `Entry` adds optional `downvoted` (`bool`, `omitempty`).
+- **Pals Paginated Topic Timeline (`GET /api/super/peers/{id}/messages`, additive, backward compatible)**:
+  - Added optional query parameters `before`, `entry_id`, and `topic_id`; response adds `peer`, `total`, `has_more`, `next_before`, and `anchor_msg_id` alongside `messages[]`; `PeerMessage` adds optional cleaned `title` and `body` fields.
+- **Worker Tail-Truncated Plan, Memory Titles & Feishu Feedback Reply Auto-Mention (additive, backward compatible)**:
+  - `GET /api/panes/{id}/messages` adds optional `plan` (`*Message`, `omitempty`) carrying the latest plan/todo tool message even when older than the tail window.
+  - Memory file responses (`GET /api/super/memory`, `GET /api/super/memory/done`, `GET /api/super/memory/file`) add optional `title` (`string`, `omitempty`, extracted from leading Markdown H1/H2).
+  - `POST /api/super/feishu/reply` accepts optional `no_mention` (`bool`, default `false`, auto-mentioning the original sender in feedback group replies when known); CLI adds `collie feishu reply --no-mention`.
+- **Breaking changes**: None (all new routes, query parameters, optional JSON fields, Manifest v2 fields, and CLI flags are strictly additive and backward compatible).
+
+---
+
 ## v0.3.33 (2026-12-02)
 
 ### Highlights

@@ -345,13 +345,7 @@ func (p *CLIProvider) runCmdWithInput(ctx context.Context, argv []string, stdin 
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
 	configureCLIProcGroup(cmd)
 	cmd.WaitDelay = time.Second
-	if len(p.spec.Env) > 0 {
-		env := os.Environ()
-		for k, v := range p.spec.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
+	cmd.Env = mergePluginEnv(sanitizePluginBaseEnv(os.Environ()), p.spec.Env)
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

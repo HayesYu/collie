@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Collie's memory files, readable and editable from the web UI.
@@ -20,6 +22,7 @@ import (
 type memFile struct {
 	Name        string    `json:"name"`
 	Text        string    `json:"text"`
+	Title       string    `json:"title,omitempty"`
 	Preview     string    `json:"preview,omitempty"`
 	SummaryOnly bool      `json:"summary_only,omitempty"`
 	Size        int64     `json:"size"`
@@ -31,7 +34,51 @@ type memFile struct {
 type memMetaEntry struct {
 	size        int64
 	modUnixNano int64
+	title       string
 	preview     string
+}
+
+var (
+	memMdLinkRe     = regexp.MustCompile(`\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\)`)
+	memOrderedRe    = regexp.MustCompile(`^\d+[.)]\s+`)
+	memTaskCheckRe  = regexp.MustCompile(`^\[[ xX]\]\s*`)
+	memRuleOnlyRe   = regexp.MustCompile(`^[-*_]{3,}$`)
+	memCloseHashRe  = regexp.MustCompile(`\s+#+\s*$`)
+	memLeadingH12Re = regexp.MustCompile(`^#{1,2}[ \t]+(.+)$`)
+)
+
+func cleanMemInlineText(s string) string {
+	s = memMdLinkRe.ReplaceAllString(s, "$1")
+	s = strings.ReplaceAll(s, "`", "")
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "__", "")
+	s = strings.ReplaceAll(s, "~~", "")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// memTitleFromText extracts the leading Markdown H1/H2 heading (if the first
+// non-empty line is a heading) as a clean plain-text card title.
+func memTitleFromText(text string) string {
+	text = strings.TrimPrefix(text, "\uFEFF")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	for _, raw := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		m := memLeadingH12Re.FindStringSubmatch(t)
+		if len(m) < 2 {
+			return ""
+		}
+		h := memCloseHashRe.ReplaceAllString(m[1], "")
+		h = cleanMemInlineText(h)
+		if h == "" {
+			return ""
+		}
+		return clip(h, 180)
+	}
+	return ""
 }
 
 func readMemFile(path string) *memFile {
@@ -43,52 +90,85 @@ func readMemFile(path string) *memFile {
 	if err != nil {
 		return nil
 	}
-	return &memFile{Name: filepath.Base(path), Text: string(b), Size: fi.Size(), Mod: fi.ModTime()}
+	txt := string(b)
+	return &memFile{
+		Name:  filepath.Base(path),
+		Text:  txt,
+		Title: memTitleFromText(txt),
+		Size:  fi.Size(),
+		Mod:   fi.ModTime(),
+	}
 }
 
-// memPreviewFromText extracts the first non-heading summary line matching the
-// web UI's firstLine() helper so collapsed rows do not need full file bodies.
+// memPreviewFromText extracts the first substantive non-heading summary line
+// matching the web UI's memFirstLine() helper so collapsed rows do not need
+// full file bodies.
 func memPreviewFromText(text string) string {
+	text = strings.TrimPrefix(text, "\uFEFF")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	inFence := false
+	stubFallback := ""
 	for _, raw := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "#") {
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			inFence = !inFence
 			continue
 		}
-		t = strings.TrimLeft(t, ">*- \t")
-		t = strings.ReplaceAll(t, "`", "")
-		t = strings.ReplaceAll(t, "**", "")
-		t = strings.TrimSpace(t)
-		if t != "" {
-			return clip(t, 180)
+		if inFence || t == "" || strings.HasPrefix(t, "#") || memRuleOnlyRe.MatchString(t) {
+			continue
 		}
+		t = strings.TrimLeft(t, ">*-+ \t")
+		t = memOrderedRe.ReplaceAllString(t, "")
+		t = memTaskCheckRe.ReplaceAllString(t, "")
+		t = cleanMemInlineText(t)
+		if t == "" {
+			continue
+		}
+		if (strings.HasSuffix(t, ":") || strings.HasSuffix(t, "：")) && utf8.RuneCountInString(t) <= 24 {
+			if stubFallback == "" {
+				stubFallback = t
+			}
+			continue
+		}
+		return clip(t, 180)
+	}
+	if stubFallback != "" {
+		return clip(stubFallback, 180)
 	}
 	return ""
 }
 
-func (sp *Super) memPreview(path string, fi os.FileInfo) string {
+func (sp *Super) memMetaFor(path string, fi os.FileInfo) (title, preview string) {
 	if fi == nil {
-		return ""
+		return "", ""
 	}
 	modNano := fi.ModTime().UnixNano()
 	sp.memMetaMu.Lock()
 	if e, ok := sp.memMeta[path]; ok && e.size == fi.Size() && e.modUnixNano == modNano {
 		sp.memMetaMu.Unlock()
-		return e.preview
+		return e.title, e.preview
 	}
 	sp.memMetaMu.Unlock()
 
-	var preview string
 	if f, err := os.Open(path); err == nil {
 		b, _ := io.ReadAll(io.LimitReader(f, 4096))
 		f.Close()
-		preview = memPreviewFromText(string(b))
+		s := string(b)
+		title = memTitleFromText(s)
+		preview = memPreviewFromText(s)
 	}
 	sp.memMetaMu.Lock()
 	if sp.memMeta == nil {
 		sp.memMeta = map[string]memMetaEntry{}
 	}
-	sp.memMeta[path] = memMetaEntry{size: fi.Size(), modUnixNano: modNano, preview: preview}
+	sp.memMeta[path] = memMetaEntry{size: fi.Size(), modUnixNano: modNano, title: title, preview: preview}
 	sp.memMetaMu.Unlock()
+	return title, preview
+}
+
+func (sp *Super) memPreview(path string, fi os.FileInfo) string {
+	_, preview := sp.memMetaFor(path, fi)
 	return preview
 }
 
@@ -190,9 +270,11 @@ func (sp *Super) memSummaryFiles(includeDone bool) (files []*memFile, doneCount 
 		if err != nil {
 			return nil
 		}
+		title, preview := sp.memMetaFor(p, fi)
 		files = append(files, &memFile{
 			Name:        rel,
-			Preview:     sp.memPreview(p, fi),
+			Title:       title,
+			Preview:     preview,
 			SummaryOnly: true,
 			Size:        fi.Size(),
 			Mod:         fi.ModTime(),
@@ -265,7 +347,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 
 	// Build a fast deterministic version tag before reading deferred dream bodies.
 	h := sha256.New()
-	fmt.Fprintf(h, "v2|s=%v|d=%v|g=%d|u=%d|m=%d|dr=%v|ld=%d|nd=%d|dc=%d|ds=%s\n",
+	fmt.Fprintf(h, "v3|s=%v|d=%v|g=%d|u=%d|m=%d|dr=%v|ld=%d|nd=%d|dc=%d|ds=%s\n",
 		summaryMode, includeDone, sp.memGen.Load(), upFront, msgs, dreaming,
 		lastDream.UnixNano(), nextDream.UnixNano(), doneCount, doneSig)
 	for _, f := range files {
@@ -294,9 +376,11 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if summaryMode && i > 0 {
+			title, preview := sp.memMetaFor(p, fi)
 			dreams = append(dreams, &memFile{
 				Name:        filepath.Base(p),
-				Preview:     sp.memPreview(p, fi),
+				Title:       title,
+				Preview:     preview,
 				SummaryOnly: true,
 				Size:        fi.Size(),
 				Mod:         fi.ModTime(),
@@ -476,9 +560,11 @@ func (s *Server) superMemoryDone(w http.ResponseWriter, r *http.Request) {
 	}
 	page := make([]*memFile, 0, end-offset)
 	for _, it := range all[offset:end] {
+		title, preview := sp.memMetaFor(it.path, it.fi)
 		page = append(page, &memFile{
 			Name:        it.name,
-			Preview:     sp.memPreview(it.path, it.fi),
+			Title:       title,
+			Preview:     preview,
 			SummaryOnly: true,
 			Size:        it.fi.Size(),
 			Mod:         it.fi.ModTime(),
@@ -592,6 +678,8 @@ func (s *Server) superMemorySearch(w http.ResponseWriter, r *http.Request) {
 			label = strings.TrimPrefix(rel, "notes/")
 		} else if strings.HasPrefix(rel, "tasks/done/") {
 			label = strings.TrimPrefix(rel, "tasks/done/")
+		} else if strings.HasPrefix(rel, "tasks/") {
+			label = strings.TrimPrefix(rel, "tasks/")
 		}
 		ok, hits := matchMemoryTerms(label, rel, f.Text, terms)
 		if !ok {

@@ -349,16 +349,16 @@ func TestMessagesMDActiveTopics24hWindow(t *testing.T) {
 		}
 	})
 
-	// C) Cap at 20 deduplicated topics (newest first) and keep output compact.
-	t.Run("caps at 20 deduplicated topics newest first", func(t *testing.T) {
+	// C) Cap at 45 deduplicated topics (newest first) and keep output compact.
+	t.Run("caps at 45 deduplicated topics newest first", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		sp := &Super{s: &Server{home: dir}, dir: dir, st: defaultState(dir), subs: map[chan struct{}]bool{}}
 		now := time.Now()
 		sp.mu.Lock()
-		for i := 1; i <= 25; i++ {
+		for i := 1; i <= 55; i++ {
 			e := sp.addEntryLocked("collie", mainThread, fmt.Sprintf("reply %d", i), "", "")
-			e.At = now.Add(-time.Duration(26-i) * time.Minute)
+			e.At = now.Add(-time.Duration(56-i) * time.Minute)
 			e.Topic = fmt.Sprintf("活跃话题%02d", i)
 		}
 		sp.mu.Unlock()
@@ -386,13 +386,13 @@ func TestMessagesMDActiveTopics24hWindow(t *testing.T) {
 		if len(parts) != recentTopicsMax {
 			t.Fatalf("got %d active topics, want %d: %v", len(parts), recentTopicsMax, parts)
 		}
-		if parts[0] != "活跃话题25" || parts[len(parts)-1] != "活跃话题06" {
+		if parts[0] != "活跃话题55" || parts[len(parts)-1] != "活跃话题11" {
 			t.Fatalf("unexpected topic ordering/capping: first=%q last=%q", parts[0], parts[len(parts)-1])
 		}
-		if strings.Contains(activeLine, "活跃话题05") {
-			t.Fatalf("oldest topic beyond cap 20 should be omitted: %s", activeLine)
+		if strings.Contains(activeLine, "活跃话题10") {
+			t.Fatalf("oldest topic beyond cap 45 should be omitted: %s", activeLine)
 		}
-		if len(activeLine) > 800 {
+		if len(activeLine) > recentTopicsMaxBytes+128 {
 			t.Fatalf("Active topics line too large (%d bytes): %s", len(activeLine), activeLine)
 		}
 	})

@@ -413,11 +413,34 @@ type bridgeInputEvent struct {
 	text string
 }
 
+// startBridgeInput launches the stdin byte reader and bracketed-paste parser
+// goroutines, waiting until the reader goroutine is scheduled before returning
+// so early bytes written to the PTY can never outrace startup.
+func startBridgeInput(r io.Reader, isPermActive func() bool, out chan<- bridgeInputEvent) {
+	readerReady := make(chan struct{})
+	byteCh := make(chan byte, 4096)
+	go func() {
+		defer close(byteCh)
+		close(readerReady)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			for i := 0; i < n; i++ {
+				byteCh <- buf[i]
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	<-readerReady
+	go parseBridgeInput(byteCh, isPermActive, out)
+}
+
 // readBridgeInput parses PTY/pipe stdin into structured prompt, permission choice,
 // Esc, Ctrl-C and EOF events, keeping Bracketed Paste (\x1b[200~...\x1b[201~)
 // multi-line blocks intact as a single prompt.
 func readBridgeInput(r io.Reader, isPermActive func() bool, out chan<- bridgeInputEvent) {
-	defer close(out)
 	byteCh := make(chan byte, 4096)
 	go func() {
 		defer close(byteCh)
@@ -432,11 +455,17 @@ func readBridgeInput(r io.Reader, isPermActive func() bool, out chan<- bridgeInp
 			}
 		}
 	}()
+	parseBridgeInput(byteCh, isPermActive, out)
+}
+
+func parseBridgeInput(byteCh <-chan byte, isPermActive func() bool, out chan<- bridgeInputEvent) {
+	defer close(out)
 
 	const (
 		pasteStart = "\x1b[200~"
 		pasteEnd   = "\x1b[201~"
 	)
+	pasteEndBytes := []byte(pasteEnd)
 
 	var (
 		inPaste      bool
@@ -477,8 +506,8 @@ func readBridgeInput(r io.Reader, isPermActive func() bool, out chan<- bridgeInp
 
 		if inPaste {
 			pasteTail = append(pasteTail, c)
-			if len(pasteTail) >= len(pasteEnd) && string(pasteTail[len(pasteTail)-len(pasteEnd):]) == pasteEnd {
-				chunk := pasteTail[:len(pasteTail)-len(pasteEnd)]
+			if len(pasteTail) >= len(pasteEndBytes) && bytes.Equal(pasteTail[len(pasteTail)-len(pasteEndBytes):], pasteEndBytes) {
+				chunk := pasteTail[:len(pasteTail)-len(pasteEndBytes)]
 				chunk = bytes.ReplaceAll(chunk, []byte("\r\n"), []byte("\n"))
 				chunk = bytes.ReplaceAll(chunk, []byte("\r"), []byte("\n"))
 				lineBuf = append(lineBuf, chunk...)

@@ -1039,21 +1039,49 @@ func (sp *Super) writeDreamInput() error {
 	sp.mu.Lock()
 	var lines []string
 	var applauded []*Entry
+	var downvoted []*Entry
+	downvotedSeen := map[string]bool{}
+	entryByID := make(map[string]*Entry, len(sp.st.Entries))
 	for _, e := range sp.st.Entries {
-		if e.At.Before(since) {
+		if e != nil && e.ID != "" {
+			entryByID[e.ID] = e
+		}
+	}
+	correctionsByTarget := map[string][]*Entry{}
+	for _, e := range sp.st.Entries {
+		if e == nil || e.At.Before(since) {
 			continue
 		}
 		who := map[string]string{"user": "human", "collie": "Collie"}[e.Role]
 		if who == "" {
 			who = "event"
 		}
-		clapTag := ""
+		var feedbackTags strings.Builder
 		if e.Role == "collie" && e.Claps > 0 {
-			clapTag = fmt.Sprintf(" [claps:%d]", e.Claps)
+			fmt.Fprintf(&feedbackTags, " [claps:%d]", e.Claps)
 			cp := *e
 			applauded = append(applauded, &cp)
 		}
-		lines = append(lines, fmt.Sprintf("- %s %s%s: %s", e.At.Format("01-02 15:04"), who, clapTag, clip(oneLine(e.Text), 600)))
+		if e.Role == "collie" && e.Downvoted {
+			feedbackTags.WriteString(" [downvoted]")
+			if !downvotedSeen[e.ID] {
+				downvotedSeen[e.ID] = true
+				cp := *e
+				downvoted = append(downvoted, &cp)
+			}
+		}
+		if e.Role == "user" && e.Re != nil {
+			if targetID := strings.TrimSpace(e.Re.Entry); targetID != "" {
+				cp := *e
+				correctionsByTarget[targetID] = append(correctionsByTarget[targetID], &cp)
+				if target := entryByID[targetID]; target != nil && target.Role == "collie" && target.Downvoted && !downvotedSeen[target.ID] {
+					downvotedSeen[target.ID] = true
+					tcp := *target
+					downvoted = append(downvoted, &tcp)
+				}
+			}
+		}
+		lines = append(lines, fmt.Sprintf("- %s %s%s: %s", e.At.Format("01-02 15:04"), who, feedbackTags.String(), clip(oneLine(e.Text), 600)))
 	}
 	sp.mu.Unlock()
 	if len(lines) > 500 {
@@ -1073,6 +1101,28 @@ func (sp *Super) writeDreamInput() error {
 		b.WriteString("\n\n### Replies the human applauded (positive feedback signal)\n\n")
 		for _, e := range applauded {
 			fmt.Fprintf(&b, "- [claps:%d] %s: %s\n", e.Claps, e.At.Format("01-02 15:04"), clip(oneLine(e.Text), 240))
+		}
+	}
+	if len(downvoted) > 0 {
+		sort.SliceStable(downvoted, func(i, j int) bool {
+			if !downvoted[i].At.Equal(downvoted[j].At) {
+				return downvoted[i].At.After(downvoted[j].At)
+			}
+			return idNum(downvoted[i].ID) > idNum(downvoted[j].ID)
+		})
+		if len(downvoted) > 8 {
+			downvoted = downvoted[:8]
+		}
+		b.WriteString("\n\n### Replies the human downvoted (negative feedback / correction signal)\n\n")
+		for _, e := range downvoted {
+			fmt.Fprintf(&b, "- [downvoted] %s: %s\n", e.At.Format("01-02 15:04"), clip(oneLine(e.Text), 240))
+			notes := correctionsByTarget[e.ID]
+			if len(notes) > 3 {
+				notes = notes[len(notes)-3:]
+			}
+			for _, u := range notes {
+				fmt.Fprintf(&b, "  - human correction (%s): %s\n", u.At.Format("01-02 15:04"), clip(oneLine(u.Text), 240))
+			}
 		}
 	}
 	b.WriteString("\n\n## Collie's own sessions (its reasoning and the commands it ran)\n")
@@ -1156,14 +1206,14 @@ func renderDreamPrompt(date, bin string, budgetKB int, migrate string, askPermis
 
 const dreamPrompt = `Scheduled offline memory-maintenance session (not a live user-routing turn). Do not follow the live routing loop in CLAUDE.md/AGENTS.md/GEMINI.md — act solely as Collie's offline memory keeper while Collie sleeps (do not message the human or spawn workers). Refer to ROUTER.md only for memory/ layout and to deduplicate instructions.md; your job is tidying memory/ and doing a safe environment & resource hygiene pass. Your inputs, all in this directory:
 - memory/: Collie's memory, laid out as ROUTER.md describes.
-- dream/input.md: what happened since the last dream: the chat with the human (including applauded replies tagged [claps:N]) and Collie's own session logs.
+- dream/input.md: what happened since the last dream: the chat with the human (including applauded replies tagged [claps:N] and downvoted replies tagged [downvoted]) and Collie's own session logs.
 - dreams/: earlier dream journals, if any.
 Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually still around.
 {{MIGRATE}}
 Tidy memory/. Every session reads the up-front files Collie writes (instructions.md, notes/index.md, open tasks; messages.md is written by the hub and counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
 1. Replace stale entries: tasks that are finished, abandoned or whose agents are gone go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
 2. Rewrite instructions.md line by line. Each line is one concise rule or preference (one short sentence): what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("see notes/x.md" / "见 notes/x.md"). Remove directly (exempt from rule 6): recurring automation already backed by an active timer and a notes/ workflow (schedule lives in the timer, how-to in the note), and rules already fully covered or internalized by ROUTER.md or an installed skill. Prune or merge "(inferred)" entries once internalized into ROUTER.md or a skill, moved into notes/, or no longer needed. Merge only duplicates that say the same thing — keep one standing rule or redline per short bullet, prefer deleting outdated items, and never pack distinct active rules into a dense comma-separated paragraph (hard constraints buried in long paragraphs get missed when scanning).
-3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once, and replies the human applauded (` + "`[claps:N]`" + ` under "Replies the human applauded" — positive signals of the style, format, or level of detail they value). Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.
+3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once, replies the human applauded (` + "`[claps:N]`" + ` under "Replies the human applauded" — positive signals of the style, format, or level of detail they value), and replies the human downvoted (` + "`[downvoted]`" + ` under "Replies the human downvoted", along with any linked correction note — negative signals to distill into habit/preference lessons when a clear takeaway emerges). Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.
 4. Finished work that taught something reusable (where data lives, the command or query that worked, a pitfall, where results are) belongs in notes/, filed by topic so the next similar job finds it; read the task files and the logs for it. Add what Collie missed; skip one-off details. Pointers (paths, thread ids, URLs), not copies; merge duplicates. Each note gets one line in notes/index.md. What the logs show about agents (availability, failures/workarounds on each computer, and explicit human preferences — not subjective quality recommendations to override the default model) goes into notes/agents.md. Dated facts that are old enough to have changed: check them (` + "`{{BIN}} list`" + `, the files) and fix or drop them.
 5. Skills. Find existing skills (check notes/skills.md if present, plus standard agent skill directories or project repos). A note whose how-to is now a skill shrinks to a pointer to it.
    - A how-to in notes/ that three or more jobs have used, whose steps stopped changing and that no skill covers yet, could become one. The human decides about skills: list these on a line starting "可做成 skill：" (or "Skill candidates: "), separated by 、 or commas (each a short recognizable name).

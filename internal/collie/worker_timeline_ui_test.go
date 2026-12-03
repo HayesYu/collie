@@ -42,7 +42,8 @@ for (const [name, src] of [["web/i18n.js", i18nSrc], ["docs/demo/i18n.js", demoI
   const D = sbox.globalThis.CollieI18n.D;
   for (const key of [
     "tl.verbThought", "tl.verbRead", "tl.verbSearch", "tl.verbEdit", "tl.verbExec",
-    "tl.verbSubagent", "tl.verbWeb", "tl.thinking", "tl.doneThoughtAndSteps",
+    "tl.verbSubagent", "tl.verbWeb", "tl.thinking", "tl.donePriorSteps",
+    "tl.doneChangedFiles", "tl.doneChangedOneFile", "tl.doneThoughtAndSteps",
     "tl.doneStepsOnly", "tl.doneThoughtOnly", "tl.earlierSteps", "tl.errCount",
     "tl.badgePass", "tl.badgeErr", "tl.changedFiles", "tl.changedOneFile", "tl.cotTruncated",
   ]) {
@@ -249,36 +250,36 @@ assert.ok(html1.includes('class="diff-lines"') && html1.includes('class="diff-ro
 assert.ok(html1.includes('data-copy-step="t2-edit"'), "Tool panel includes copy button");
 assert.ok(html1.includes('class="tl-node-live"') && html1.includes("running 142/200 iterations"), "Running step shows concentric breathing node & live whisper");
 
-// Verify Claude-style interleaved narration: thoughts & tools fold into capsules while interim
-// assistant narration surfaces directly on the paper stream between folded tool groups!
-assert.ok(html1.includes('data-capsule="turn-1:seg1"'), "post-narration tools fold into a follow-up capsule turn-1:seg1");
-assert.ok(html1.includes('class="msg assistant is-interim"') && html1.includes("定位到 <code>buildPageKey</code> 缺少游标指纹，开始修改。"), "interim narration surfaces visibly on paper stream without being swallowed");
+// Verify completed Turn 1 unifies pre-reply thoughts, tools, AND interim narration into ONE
+// collapsed capsule (turn-1) with zero exposed .is-interim on the paper stream, while clicking
+// once lazy-hydrates all steps + interim note in chronological order!
+assert.ok(!html1.includes('data-capsule="turn-1:seg1"'), "completed turn-1 must unify all pre-reply steps + interim into a single capsule (no turn-1:seg1)");
+assert.ok(!html1.includes('class="msg assistant is-interim"'), "completed turn-1 must fold interim narration into the unified capsule instead of leaving it on paper stream");
 assert.ok(html1.includes('class="shimmer-phrase">运行</span>') && html1.includes("go test -race -count=200 ./internal/cache"), "active turn collapsed row surfaces concrete running command instead of generic phrase");
 
-// Verify lazy hydration of collapsed Turn 1 capsules restores thoughts & edit/test steps
+// Verify lazy hydration of collapsed Turn 1 unified capsule restores thoughts, interim note, and edit/test steps in order
 const lazyBodyEl1 = makeEl("lazy-body-1");
 lazyBodyEl1.dataset.lazyTurn = "turn-1";
 const capHeadBtn1 = makeEl("cap-head-1", "BUTTON");
 capHeadBtn1.dataset.toggleCapsule = "turn-1";
+const railShellEl1 = makeEl("rail-shell-1", "DIV");
+railShellEl1.inert = true;
 const capEl1 = makeEl("cap-el-1", "DIV");
 capEl1.classList.add("tl-capsule", "is-done");
 capEl1.dataset.capsule = "turn-1";
-capEl1.querySelector = (sel) => (sel.includes("data-lazy-turn") ? lazyBodyEl1 : sel.includes("tl-cap-head") ? capHeadBtn1 : null);
+capEl1.querySelector = (sel) => (sel.includes("data-lazy-turn") ? lazyBodyEl1 : sel.includes("tl-cap-head") ? capHeadBtn1 : sel.includes("tl-rail-shell") ? railShellEl1 : null);
 capHeadBtn1.closest = (sel) => (sel.includes("data-toggle-capsule") ? capHeadBtn1 : sel.includes("tl-capsule") ? capEl1 : null);
 wdThread.dispatch("click", { target: capHeadBtn1 });
 assert.ok(lazyBodyEl1.innerHTML.includes("检查 buildPageKey 键拼接逻辑"), "expanding Turn 1 capsule lazy-hydrates thought steps");
+assert.ok(lazyBodyEl1.innerHTML.includes("tl-note-text") && lazyBodyEl1.innerHTML.includes("定位到 <code>buildPageKey</code> 缺少游标指纹，开始修改。"), "expanding Turn 1 capsule lazy-hydrates interim narration in chronological rail");
+assert.ok(lazyBodyEl1.innerHTML.includes("internal/cache/pager.go"), "expanding Turn 1 capsule lazy-hydrates post-narration edit/test steps");
+assert.ok(
+  lazyBodyEl1.innerHTML.indexOf("检查 buildPageKey 键拼接逻辑") < lazyBodyEl1.innerHTML.indexOf("缺少游标指纹")
+    && lazyBodyEl1.innerHTML.indexOf("缺少游标指纹") < lazyBodyEl1.innerHTML.indexOf("internal/cache/pager.go"),
+  "hydrated steps preserve chronological order: thought -> interim note -> edit"
+);
+assert.equal(railShellEl1.inert, false, "expanding capsule clears inert on .tl-rail-shell");
 assert.equal(lazyBodyEl1.dataset.lazyTurn, undefined, "data-lazy-turn cleared after capsule hydration");
-const lazyBodyEl1Seg = makeEl("lazy-body-1-seg");
-lazyBodyEl1Seg.dataset.lazyTurn = "turn-1:seg1";
-const capHeadBtn1Seg = makeEl("cap-head-1-seg", "BUTTON");
-capHeadBtn1Seg.dataset.toggleCapsule = "turn-1:seg1";
-const capEl1Seg = makeEl("cap-el-1-seg", "DIV");
-capEl1Seg.classList.add("tl-capsule", "is-done");
-capEl1Seg.dataset.capsule = "turn-1:seg1";
-capEl1Seg.querySelector = (sel) => (sel.includes("data-lazy-turn") ? lazyBodyEl1Seg : sel.includes("tl-cap-head") ? capHeadBtn1Seg : null);
-capHeadBtn1Seg.closest = (sel) => (sel.includes("data-toggle-capsule") ? capHeadBtn1Seg : sel.includes("tl-capsule") ? capEl1Seg : null);
-wdThread.dispatch("click", { target: capHeadBtn1Seg });
-assert.ok(lazyBodyEl1Seg.innerHTML.includes("internal/cache/pager.go"), "expanding post-narration capsule lazy-hydrates edit/test steps");
 
 // Verify copy button copies unified diff payload
 const copyBtn = makeEl("copy-btn", "BUTTON");
@@ -329,8 +330,14 @@ const legacyMsgs = [
 const legacyGroups = T.groupThreadMsgs(legacyMsgs, { isLiveWorking: false });
 assert.equal(legacyGroups.length, 1, "legacy messages group into 1 turn");
 assert.equal(legacyGroups[0].replies.length, 1, "only final deliverable stays in turn.replies");
-assert.equal(legacyGroups[0].segments.map((s) => s.kind).join(","), "interim,steps,reply", "interim assistant narration stays visible on paper stream between folded tool steps");
-assert.equal(legacyGroups[0].segments[1].steps.length, 1, "tool call remains folded in steps segment");
+assert.equal(legacyGroups[0].segments.map((s) => s.kind).join(","), "steps,reply", "completed legacy turn unifies pre-reply interim narration + tool into one steps segment");
+assert.equal(legacyGroups[0].segments[0].steps.length, 2, "unified steps segment preserves interim note + tool call in order");
+assert.equal(legacyGroups[0].segments[0].steps[0].asNote, true, "first item in unified segment is the interim note");
+assert.equal(legacyGroups[0].segments[0].steps[1].msg.kind, "tool", "second item in unified segment is the tool call");
+
+// While still active (no final reply yet), legacy interim narration stays visible on paper stream
+const legacyActiveGroups = T.groupThreadMsgs(legacyMsgs.slice(0, 3), { isLiveWorking: true });
+assert.equal(legacyActiveGroups[0].segments.map((s) => s.kind).join(","), "interim,steps", "active legacy turn keeps interim narration visible on paper stream");
 
 // ─── 5. English Locale Rendering Verification ───
 ctx.CollieI18n.setLang("en", { persist: false, notify: false });

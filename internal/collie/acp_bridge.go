@@ -142,6 +142,8 @@ type acpBridge struct {
 	streamedText    bool
 	turnUsageSeen   bool
 	turnSeq         int64
+	msgSeq          int64
+	curMsgID        string
 	thoughtSeq      int64
 	curThoughtID    string
 	curThoughtRawID string
@@ -212,22 +214,31 @@ func (b *acpBridge) run(ctx context.Context) error {
 		return err
 	}
 
-	// 3) Report active agent first, then session metadata, to Herdr + local pane index
-	b.reportAgent("idle", "")
-	b.reportSession()
+	// 3) Persist local pane metadata, render the ready banner, and start the
+	//    stdin reader BEFORE advertising idle readiness to Herdr so an immediate
+	//    first prompt written after startBridgeAgent returns can never outrace
+	//    banner output, local transcript discovery, or the PTY input loop.
+	b.writePaneMeta()
 	b.printBanner()
 
-	// 4) Run prompt worker + stdin loop until exit
+	inputReady := make(chan struct{})
+	inputDone := make(chan struct{})
+	go func() {
+		defer close(inputDone)
+		b.inputLoop(ctx, cancel, inputReady)
+	}()
+	<-inputReady
+
+	// 4) Report active agent first, then session metadata, to Herdr.
+	//    Start promptLoop right after so the initial idle+session lifecycle
+	//    reports always precede the first working report, even on pre-buffered stdin.
+	b.reportAgent("idle", "")
+	b.reportSession()
+
 	promptDone := make(chan struct{})
 	go func() {
 		defer close(promptDone)
 		b.promptLoop(ctx)
-	}()
-
-	inputDone := make(chan struct{})
-	go func() {
-		defer close(inputDone)
-		b.inputLoop(ctx, cancel)
 	}()
 
 	select {
@@ -318,6 +329,9 @@ func (b *acpBridge) openSession(ctx context.Context) error {
 		b.stateMu.Lock()
 		b.replaying = false
 		b.skipReplayLog = false
+		b.curMsgID = ""
+		b.curThoughtID = ""
+		b.curThoughtRawID = ""
 		b.stateMu.Unlock()
 		if err != nil {
 			return b.provider.FormatSessionOpenError("session/load "+sid, err)
@@ -687,6 +701,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 		}
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
 			b.stateMu.Lock()
+			b.curMsgID = ""
 			b.curThoughtID = ""
 			b.curThoughtRawID = ""
 			b.stateMu.Unlock()
@@ -704,12 +719,26 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 			} `json:"content"`
 		}
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
+			rawID := strings.TrimSpace(u.MessageID)
 			b.stateMu.Lock()
 			b.curThoughtID = ""
 			b.curThoughtRawID = ""
+			var mid string
+			if !skipLog {
+				if rawID != "" {
+					mid = rawID
+					b.curMsgID = ""
+				} else {
+					if b.curMsgID == "" {
+						b.msgSeq++
+						b.curMsgID = fmt.Sprintf("msg-%d-%d", b.turnSeq, b.msgSeq)
+					}
+					mid = b.curMsgID
+				}
+			}
 			b.stateMu.Unlock()
 			if !skipLog {
-				b.appendLog(acpLogEntry{Type: "assistant_chunk", ID: u.MessageID, Text: u.Content.Text})
+				b.appendLog(acpLogEntry{Type: "assistant_chunk", ID: mid, Text: u.Content.Text})
 			}
 			if !replaying {
 				b.stateMu.Lock()
@@ -731,9 +760,11 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 			} `json:"content"`
 		}
 		if json.Unmarshal(params.Update, &u) == nil && u.Content.Text != "" {
+			rawID := strings.TrimSpace(u.MessageID)
+			b.stateMu.Lock()
+			b.curMsgID = ""
+			var tid string
 			if !skipLog {
-				rawID := strings.TrimSpace(u.MessageID)
-				b.stateMu.Lock()
 				// Some ACP engines reuse a fixed messageId for every thought block
 				// within a turn. Allocate a fresh per-segment ID whenever a new
 				// thought segment starts (after turn start / tool / assistant chunk)
@@ -747,8 +778,10 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 						b.curThoughtID = fmt.Sprintf("th-%d-%d", b.turnSeq, b.thoughtSeq)
 					}
 				}
-				tid := b.curThoughtID
-				b.stateMu.Unlock()
+				tid = b.curThoughtID
+			}
+			b.stateMu.Unlock()
+			if !skipLog {
 				b.appendLog(acpLogEntry{Type: "thought_chunk", ID: tid, Text: u.Content.Text})
 			}
 		}
@@ -814,6 +847,7 @@ func (b *acpBridge) handleNotification(f rpcFrame) {
 		isErr := strings.EqualFold(u.Status, "failed") || strings.EqualFold(u.Status, "error")
 
 		b.stateMu.Lock()
+		b.curMsgID = ""
 		b.curThoughtID = ""
 		b.curThoughtRawID = ""
 		b.stateMu.Unlock()
@@ -1214,6 +1248,7 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 	b.streamedText = false
 	b.turnUsageSeen = false
 	b.turnSeq++
+	b.curMsgID = ""
 	b.curThoughtID = ""
 	b.curThoughtRawID = ""
 	b.stateMu.Unlock()
@@ -1235,6 +1270,9 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 	sawUsage := b.turnUsageSeen
 	b.streamedText = false
 	b.working = false
+	b.curMsgID = ""
+	b.curThoughtID = ""
+	b.curThoughtRawID = ""
 	b.stateMu.Unlock()
 
 	if err == nil && len(resRaw) > 0 && !sawUsage {
@@ -1261,13 +1299,16 @@ func (b *acpBridge) executePrompt(ctx context.Context, text string) {
 	b.reportAgent("idle", "")
 }
 
-func (b *acpBridge) inputLoop(ctx context.Context, cancel context.CancelFunc) {
+func (b *acpBridge) inputLoop(ctx context.Context, cancel context.CancelFunc, ready chan<- struct{}) {
 	evCh := make(chan bridgeInputEvent, 32)
-	go readBridgeInput(b.stdin, func() bool {
+	startBridgeInput(b.stdin, func() bool {
 		b.stateMu.Lock()
 		defer b.stateMu.Unlock()
 		return b.activePerm != nil
 	}, evCh)
+	if ready != nil {
+		close(ready)
+	}
 
 	for {
 		select {

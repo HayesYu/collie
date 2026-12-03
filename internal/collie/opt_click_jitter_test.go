@@ -43,28 +43,29 @@ assert.ok(/oldOpts\?\.classList\?\.contains\?\.\("reply-receipt"\) && newOpts\?\
 // is-sending is driven by renderSuper / the receipt patch.
 const manualStripCount = appSrc.split('el.classList.remove("is-sending")').length - 1;
 assert.equal(manualStripCount, 0, "A3: no manual receipt is-sending classList.remove may remain, got " + manualStripCount);
-// B2 (#t17116/#t17114): the option row wraps WHOLE capsules (flex-wrap) with
-// center alignment; every capsule stays on one line (white-space:nowrap) and a
-// label longer than the row ellipsizes inside .reply-opt-txt instead of wrapping
-// inside the capsule into a fat two-line pill (the old min(100%,240px) cap +
-// natural-wrap contract from #t16418 is deliberately replaced).
+// B2: the option row wraps whole capsules (flex-wrap) with center alignment;
+// long option labels wrap naturally inside .reply-opt / .reply-opt-txt (never
+// truncated with ellipsis on narrow phones) with 18px soft pill radius and
+// readable 1.35 line-height while staying capped at 100% of the row.
 assert.ok(appSrc.includes('class="reply-opt-txt"'), "B2: option template must wrap the label in .reply-opt-txt");
 const optRowBlock = cssSrc.match(/\.reply-opts\s*\{[^}]*\}/)[0];
 assert.ok(/display:\s*flex/.test(optRowBlock) && /flex-wrap:\s*wrap/.test(optRowBlock) && /align-items:\s*center/.test(optRowBlock),
   "B2: .reply-opts must be a flex-wrap row with align-items:center");
 const optBaseBlock = cssSrc.match(/\.reply-opt\s*\{[\s\S]*?\}/)[0];
-assert.ok(/white-space:\s*nowrap/.test(optBaseBlock), "B2: base .reply-opt must force a single line (white-space: nowrap)");
-assert.ok(/overflow:\s*hidden/.test(optBaseBlock) && /text-overflow:\s*ellipsis/.test(optBaseBlock),
-  "B2: base .reply-opt must ellipsize overflowing labels instead of wrapping");
+assert.ok(/white-space:\s*normal/.test(optBaseBlock) && /overflow-wrap:\s*anywhere/.test(optBaseBlock)
+  && /text-align:\s*left/.test(optBaseBlock) && /line-height:\s*1\.35/.test(optBaseBlock) && /border-radius:\s*18px/.test(optBaseBlock),
+  "B2: base .reply-opt must wrap naturally with 1.35 line-height, left alignment, and 18px radius");
+assert.ok(!/text-overflow:\s*ellipsis/.test(optBaseBlock), "B2: base .reply-opt must not truncate option copy with ellipsis");
 assert.ok(/max-inline-size:\s*100%/.test(optBaseBlock) && /min-width:\s*0/.test(optBaseBlock),
   "B2: base .reply-opt must cap at 100% of the row and allow flex shrink (min-width:0)");
 assert.ok(!/max-inline-size:\s*min\(100%,\s*240px\)/.test(optBaseBlock), "B2: the old 240px internal-wrap cap must be gone");
 const optTxtBlock = cssSrc.match(/\.reply-opt-txt\s*\{[^}]*\}/)[0];
-assert.ok(/white-space:\s*nowrap/.test(optTxtBlock) && /overflow:\s*hidden/.test(optTxtBlock) && /text-overflow:\s*ellipsis/.test(optTxtBlock),
-  "B2: .reply-opt-txt label span must carry the nowrap + ellipsis contract");
+assert.ok(/white-space:\s*normal/.test(optTxtBlock) && /overflow-wrap:\s*anywhere/.test(optTxtBlock) && !/text-overflow:\s*ellipsis/.test(optTxtBlock),
+  "B2: .reply-opt-txt label span must wrap naturally without ellipsis truncation");
 const optMobileBlock = cssSrc.match(/@media \(max-width:\s*760px\)\s*\{[\s\S]*?\.reply-opt\s*\{[\s\S]*?\}\s*\}/)[0];
-assert.ok(/white-space:\s*nowrap/.test(optMobileBlock) && /text-overflow:\s*ellipsis/.test(optMobileBlock) && /overflow:\s*hidden/.test(optMobileBlock),
-  "B2: mobile .reply-opt must keep single-line ellipsis behavior");
+assert.ok(/white-space:\s*normal/.test(optMobileBlock) && /overflow-wrap:\s*anywhere/.test(optMobileBlock)
+  && /text-align:\s*left/.test(optMobileBlock) && /line-height:\s*1\.35/.test(optMobileBlock) && /border-radius:\s*18px/.test(optMobileBlock),
+  "B2: mobile .reply-opt must wrap naturally with 18px radius and 1.35 line-height");
 
 // ─── Minimal DOM + selector VM harness (same convention as the other UI tests) ───
 const VOID_TAGS = new Set(["IMG", "INPUT", "BR", "HR", "META", "LINK", "PATH", "CIRCLE", "RECT", "ELLIPSE"]);

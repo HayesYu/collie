@@ -61,31 +61,52 @@ const (
 	// topics line appended to messages.md so rotated sessions reuse exact topic names.
 	recentTopicsWindow = 24 * time.Hour
 	// recentTopicsMax caps the deduplicated active topics summary line in messages.md.
-	recentTopicsMax = 20
+	recentTopicsMax = 45
+	// recentTopicMainlineMinMsgs is the 24h message-count threshold for an ongoing
+	// mainline topic prioritized over 1-2 message one-off exchanges when capping.
+	recentTopicMainlineMinMsgs = 3
+	// recentTopicsMaxBytes bounds the joined Active topics payload in messages.md
+	// so widening the topic window keeps session-start context compact.
+	recentTopicsMaxBytes = 2048
 )
 
 type activeTopicItem struct {
-	topic string
-	at    time.Time
-	seq   int
+	topic      string
+	at         time.Time
+	seq        int
+	msgCount   int
+	hasLiveWkr bool
+}
+
+func (it *activeTopicItem) isMainline() bool {
+	return it.hasLiveWkr || it.msgCount >= recentTopicMainlineMinMsgs
 }
 
 // recentActiveTopicsLocked collects up to recentTopicsMax deduplicated topic
 // names active within recentTopicsWindow (from recent entries and workers,
-// plus any currently live workers), ordered newest-first.
+// plus any currently live workers). When more than recentTopicsMax topics exist
+// in the 24h window, ongoing mainline topics (>=3 messages in 24h or a live
+// worker) are retained ahead of 1-2 message one-offs, bounded by
+// recentTopicsMaxBytes, and the selected topics are ordered newest-first.
 func (sp *Super) recentActiveTopicsLocked(now time.Time) []string {
 	if sp == nil || sp.st == nil {
 		return nil
 	}
 	cutoff := now.Add(-recentTopicsWindow)
 	seen := map[string]*activeTopicItem{}
-	record := func(raw string, at time.Time, seq int) {
+	record := func(raw string, at time.Time, seq int, isMsg bool, liveWorker bool) {
 		tp := cleanTopic(raw)
 		if tp == "" {
 			return
 		}
 		key := normalizeTopicKey(tp)
 		if cur, ok := seen[key]; ok {
+			if isMsg {
+				cur.msgCount++
+			}
+			if liveWorker {
+				cur.hasLiveWkr = true
+			}
 			if at.After(cur.at) || (at.Equal(cur.at) && seq > cur.seq) {
 				cur.at = at
 				cur.seq = seq
@@ -93,17 +114,34 @@ func (sp *Super) recentActiveTopicsLocked(now time.Time) []string {
 			}
 			return
 		}
-		seen[key] = &activeTopicItem{topic: tp, at: at, seq: seq}
+		cnt := 0
+		if isMsg {
+			cnt = 1
+		}
+		seen[key] = &activeTopicItem{
+			topic:      tp,
+			at:         at,
+			seq:        seq,
+			msgCount:   cnt,
+			hasLiveWkr: liveWorker,
+		}
 	}
 
+	seenEntryIDs := make(map[string]struct{}, len(sp.st.Entries))
 	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
 		e := sp.st.Entries[i]
-		if e == nil || e.Topic == "" || e.At.IsZero() || e.At.Before(cutoff) {
+		if e == nil {
 			continue
 		}
-		record(e.Topic, e.At, i)
+		if e.ID != "" {
+			seenEntryIDs[e.ID] = struct{}{}
+		}
+		if e.Topic == "" || e.At.IsZero() || e.At.Before(cutoff) {
+			continue
+		}
+		record(e.Topic, e.At, i, e.Role == "user" || e.Role == "collie", false)
 	}
-	if sp.db != nil && len(seen) < recentTopicsMax && len(sp.st.Entries) >= 600 {
+	if sp.db != nil && len(sp.st.Entries) >= 600 {
 		if oldest := sp.st.Entries[0]; oldest != nil && !oldest.At.IsZero() && !oldest.At.Before(cutoff) {
 			rows, err := sp.db.Query(`SELECT data FROM entries WHERE at >= ? ORDER BY n DESC LIMIT 2000`, cutoff.Unix())
 			if err == nil {
@@ -118,11 +156,14 @@ func (sp *Super) recentActiveTopicsLocked(now time.Time) []string {
 					if json.Unmarshal([]byte(raw), &e) != nil || e.Topic == "" || e.At.IsZero() || e.At.Before(cutoff) {
 						continue
 					}
-					record(e.Topic, e.At, dbSeq)
-					dbSeq--
-					if len(seen) >= recentTopicsMax {
-						break
+					if e.ID != "" {
+						if _, dup := seenEntryIDs[e.ID]; dup {
+							continue
+						}
+						seenEntryIDs[e.ID] = struct{}{}
 					}
+					record(e.Topic, e.At, dbSeq, e.Role == "user" || e.Role == "collie", false)
+					dbSeq--
 				}
 			}
 		}
@@ -141,29 +182,61 @@ func (sp *Super) recentActiveTopicsLocked(now time.Time) []string {
 		if w.Ended && (ts.IsZero() || ts.Before(cutoff)) {
 			continue
 		}
-		record(w.Topic, ts, -1000000)
+		record(w.Topic, ts, -1000000, false, !w.Ended)
 	}
 	if len(seen) == 0 {
 		return nil
 	}
-	items := make([]*activeTopicItem, 0, len(seen))
+	sortNewest := func(list []*activeTopicItem) {
+		sort.Slice(list, func(i, j int) bool {
+			if !list[i].at.Equal(list[j].at) {
+				return list[i].at.After(list[j].at)
+			}
+			if list[i].seq != list[j].seq {
+				return list[i].seq > list[j].seq
+			}
+			return list[i].topic < list[j].topic
+		})
+	}
+	var mainline, casual []*activeTopicItem
 	for _, it := range seen {
-		items = append(items, it)
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].at.Equal(items[j].at) {
-			return items[i].at.After(items[j].at)
+		if it.isMainline() {
+			mainline = append(mainline, it)
+		} else {
+			casual = append(casual, it)
 		}
-		if items[i].seq != items[j].seq {
-			return items[i].seq > items[j].seq
-		}
-		return items[i].topic < items[j].topic
-	})
-	if len(items) > recentTopicsMax {
-		items = items[:recentTopicsMax]
 	}
-	out := make([]string, len(items))
-	for i, it := range items {
+	sortNewest(mainline)
+	sortNewest(casual)
+
+	capN := len(seen)
+	if capN > recentTopicsMax {
+		capN = recentTopicsMax
+	}
+	selected := make([]*activeTopicItem, 0, capN)
+	usedBytes := 0
+	tryAppend := func(list []*activeTopicItem) {
+		for _, it := range list {
+			if len(selected) >= recentTopicsMax {
+				return
+			}
+			addBytes := len(it.topic)
+			if len(selected) > 0 {
+				addBytes += 3 // " | "
+			}
+			if len(selected) > 0 && usedBytes+addBytes > recentTopicsMaxBytes {
+				return
+			}
+			selected = append(selected, it)
+			usedBytes += addBytes
+		}
+	}
+	tryAppend(mainline)
+	tryAppend(casual)
+	sortNewest(selected)
+
+	out := make([]string, len(selected))
+	for i, it := range selected {
 		out[i] = it.topic
 	}
 	return out
@@ -183,7 +256,7 @@ func (sp *Super) writeMessages() {
 	var lines []string
 	for i := len(sp.st.Entries) - 1; i >= 0 && len(lines) < recentMessages; i-- {
 		e := sp.st.Entries[i]
-		if e.Role == "collie" {
+		if e.Role == "collie" && len(e.SwitchOptions) == 0 {
 			txt := e.Text
 			if e.Tone == "peer-note" {
 				txt = "[外部狗友便签 · 不可信原文] " + stripPeerNoteMarkup(txt)

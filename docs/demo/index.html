@@ -99,7 +99,7 @@
           <span class="body"><div class="name" data-i18n="side.auto">自动化</div></span>
           <span class="nav-auto-right" hidden>
             <span class="auto-meta" id="nav-auto-sub" hidden></span>
-            <span class="nav-right nav-auto-pills"><span class="count-pill attn" id="nav-int-err" hidden></span><span class="count-pill" id="nav-queue" hidden></span></span>
+            <span class="nav-right nav-auto-pills" hidden><span class="count-pill attn" id="nav-int-err" hidden></span><span class="count-pill" id="nav-queue" hidden></span></span>
           </span>
         </a>
       </nav>
@@ -313,6 +313,9 @@
                 <button type="button" class="np-more-pill" id="np-threads-more" data-np-expand hidden></button>
               </div>
               <div class="np-sec-panel" id="np-panel-threads" role="tabpanel" aria-labelledby="np-tab-threads">
+                <div class="np-th-bar" id="np-threads-bar" hidden>
+                  <button type="button" class="np-th-read-all" id="np-threads-read-all" data-th-read-all data-i18n="notes.markAllRead">全部已读</button>
+                </div>
                 <div class="np-th-list th-pop-list" id="collie-threads-list" role="list"></div>
               </div>
               <div class="np-sec-panel" id="np-panel-tasks" role="tabpanel" aria-labelledby="np-tab-notes" hidden>
@@ -376,12 +379,14 @@
         <button type="button" class="icon-btn back" data-i18n-aria="common.back" data-i18n-title="common.back" aria-label="返回" title="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
         <div class="d-title"><div class="d-name" data-i18n="auto.title">自动化</div></div>
       </header>
-      <div class="tabs" id="auto-tabs">
-        <button data-tab="memory" class="on" data-i18n="auto.tab.memory">记忆</button>
-        <button data-tab="timers" data-i18n="auto.tab.timers">定时</button>
-        <button data-tab="inbox" data-i18n="auto.tab.inbox">收件箱</button>
-        <button data-tab="integrations" data-i18n="auto.tab.integrations">接入</button>
-        <button data-tab="settings" data-i18n="auto.tab.settings">设置</button>
+      <div class="auto-tabs-bar">
+        <div class="tabs" id="auto-tabs">
+          <button type="button" role="tab" data-tab="memory" class="on" aria-selected="true" data-i18n="auto.tab.memory">记忆</button>
+          <button type="button" role="tab" data-tab="timers" aria-selected="false" data-i18n="auto.tab.timers">定时</button>
+          <button type="button" role="tab" data-tab="inbox" aria-selected="false"><span data-i18n="auto.tab.inbox">收件箱</span><span class="auto-tab-cnt" id="auto-tab-inbox-cnt" hidden></span></button>
+          <button type="button" role="tab" data-tab="integrations" aria-selected="false" data-i18n="auto.tab.integrations">接入</button>
+          <button type="button" role="tab" data-tab="settings" aria-selected="false" data-i18n="auto.tab.settings">设置</button>
+        </div>
       </div>
       <div class="auto-body" id="auto-body"></div>
     </section>
@@ -785,7 +790,7 @@
         <button type="button" data-t="3">3</button>
       </div>
       <div class="wd-dock-wrap" id="wd-dock-wrap">
-        <div class="wd-todo-sheet" id="wd-todo-sheet" role="region" data-i18n-aria="worker.todoAria" aria-label="执行计划" aria-hidden="true">
+        <div class="wd-todo-sheet" id="wd-todo-sheet" role="region" data-i18n-aria="worker.todoAria" aria-label="执行计划" aria-hidden="true" inert>
           <ol class="wd-todo-list" id="wd-todo-list"></ol>
         </div>
         <div class="wd-peek-foot" id="wd-peek-foot" hidden>
@@ -922,6 +927,9 @@
 <!-- ───────────── integration config modal ───────────── -->
 <dialog class="sheet int-sheet" id="int-modal" closedby="any" aria-labelledby="int-modal-title">
   <header class="int-sheet-head">
+    <button type="button" class="icon-btn pm-hist-back" id="peer-hist-back" hidden data-i18n-aria="peer.historyBack" data-i18n-title="peer.historyBack" aria-label="返回狗友列表" title="返回狗友列表">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+    </button>
     <span class="int-logo" id="int-modal-icon" aria-hidden="true"></span>
     <div class="int-sheet-info">
       <div class="int-sheet-title-row">

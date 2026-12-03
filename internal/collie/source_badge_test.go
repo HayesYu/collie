@@ -1227,9 +1227,188 @@ assert.ok(cleanedChat.includes("  • 成本：仅为 pro-60b 的 1/9——跑 5
 assert.ok(cleanedChat.includes("  ✓ 已完成 dwd_catalog_df 验收，表达式 2**10 与 2 * 3 * 4 和 snake_case_key 保持原样。"), "preserves snake_case and math expressions");
 assert.ok(cleanedChat.includes("  • 待确认 发布时间 与 旧方案，见 https://status.example.com/run_42 与 https://status.example.com/run_42。"), "preserves URL underscores and deduplicates [url](url)");
 assert.ok(cleanedChat.includes("引用说明：保留转义 *星号* 与下方代码块。"), "unescapes escaped asterisks without stripping them");
-assert.ok(cleanedChat.includes("维度 | 结果\n延迟 | 24ms"), "flattens markdown tables cleanly");
+assert.ok(cleanedChat.includes("• 延迟：24ms"), "formats short 2-col KV table cleanly without pipe header:\n" + cleanedChat);
+assert.ok(!cleanedChat.includes("维度 | 结果") && !cleanedChat.includes("延迟 | 24ms"), "must not emit raw pipe-joined table rows:\n" + cleanedChat);
 assert.ok(cleanedChat.includes("# keep_code_verbatim\nval = a * b + foo_bar"), "preserves fenced code block body verbatim");
 assert.strictEqual(H.markdownToChatPlainText("这是 _italic_ 和 2*3*4 与 my_var_name"), "这是 italic 和 2*3*4 与 my_var_name");
+
+// 4b-2) Rich Markdown tables (short 2-col KV, long 2-col comparison, 3+ col short/long, edge cases)
+//       plus metrics & steps fenced blocks without raw pipe concatenation.
+const short2ColMd = [
+  "| 指标 | 数值 |",
+  "| --- | ---: |",
+  "| **QPS** | 12,400 |",
+  "| 成功率： | 99.98% |",
+  "| 耗时 | 约 1.5 天 |",
+  "| 分支 | " + BT + "fix/copy-plain-table" + BT + " |",
+  "| - | 兜底值 |",
+  "| 仅首列 | |",
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(short2ColMd),
+  [
+    "• QPS：12,400",
+    "• 成功率：99.98%",
+    "• 耗时：约 1.5 天",
+    "• 分支：fix/copy-plain-table",
+    "• 数值：兜底值",
+    "• 仅首列",
+  ].join("\n"),
+  "short 2-col KV table should render as compact bullets without header row or pipes",
+);
+
+const long2ColMd = [
+  "| 现状问题： | 优化方案： |",
+  "| --- | --- |",
+  "| 表格点复制后压成难看的 " + BT + "A \\| B" + BT + " 竖线串，手机上没法读。 | 按列数和文本宽度转为清晰的纯文本分段列表，彻底告别竖线拼接。 |",
+  "| 支持换行<br>第二行说明 | 保留缩进<br>对齐清晰 |",
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(long2ColMd),
+  [
+    "• 现状问题：表格点复制后压成难看的 A | B 竖线串，手机上没法读。",
+    "  优化方案：按列数和文本宽度转为清晰的纯文本分段列表，彻底告别竖线拼接。",
+    "• 现状问题：支持换行",
+    "  第二行说明",
+    "  优化方案：保留缩进",
+    "    对齐清晰",
+  ].join("\n"),
+  "long 2-col comparison table should render as labeled segmented bullets without raw pipe header",
+);
+
+const contrast2ColMd = [
+  "| 改动前 | 改动后 |",
+  "| --- | --- |",
+  "| 竖线拼接 | 分段列表 |",
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(contrast2ColMd),
+  "• 改动前：竖线拼接\n  改动后：分段列表",
+  "contrast header 2-col comparison table keeps header labels even for short cells",
+);
+
+const short3ColMd = [
+  "| 服务 | 状态 | 延迟 |",
+  "| --- | --- | ---: |",
+  "| API Gateway | 正常 | 18ms |",
+  "| Billing | 降级 | |",
+  "| 仅主项 | | |",
+  "| | 正常 | 12ms |",
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(short3ColMd),
+  [
+    "• API Gateway（状态：正常；延迟：18ms）",
+    "• Billing（状态：降级）",
+    "• 仅主项",
+    "• 状态：正常；延迟：12ms",
+  ].join("\n"),
+  "short 3-col table should use primary col + labeled non-empty details inline",
+);
+
+const long3ColMd = [
+  "| 模块 | 改动内容 | 风险与验证 |",
+  "| --- | --- | --- |",
+  "| " + BT + "web/app.js" + BT + " | 重写表格与围栏的纯文本格式化逻辑，按列数自适应排版。 | 需通过现有 copy-open 与非表格 Markdown 回归测试。 |",
+  "| " + BT + "docs/demo/app.js" + BT + " | 运行 " + BT + "scripts/demo.sh" + BT + " 同步静态演示脚本。 | 校验 demo 同步无误。 |",
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(long3ColMd),
+  [
+    "• web/app.js",
+    "  改动内容：重写表格与围栏的纯文本格式化逻辑，按列数自适应排版。",
+    "  风险与验证：需通过现有 copy-open 与非表格 Markdown 回归测试。",
+    "• docs/demo/app.js",
+    "  改动内容：运行 scripts/demo.sh 同步静态演示脚本。",
+    "  风险与验证：校验 demo 同步无误。",
+  ].join("\n"),
+  "long 3+ col table should expand into indented labeled lines without bare pipes",
+);
+
+const headerOnlyTableMd = "| 维度 | 状态 | 延迟 |\n| --- | --- | --- |";
+assert.strictEqual(H.markdownToChatPlainText(headerOnlyTableMd), "维度 · 状态 · 延迟", "header-only table avoids bare pipes");
+
+const metricsFenceMd = [
+  FENCE + "metrics",
+  "Total Records | 1.14M | +5,398",
+  "Error Rate | 0 ERROR | 18h clean",
+  "P99 Latency | 42 ms | -18.4%",
+  "Build Time: 4.8s",
+  "- 命中率 | 98.5%",
+  FENCE,
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(metricsFenceMd),
+  [
+    "• Total Records：1.14M（+5,398）",
+    "• Error Rate：0 ERROR（18h clean）",
+    "• P99 Latency：42 ms（-18.4%）",
+    "• Build Time：4.8s",
+    "• 命中率：98.5%",
+  ].join("\n"),
+  "metrics fence formats Label | Value | Delta cleanly without raw pipes",
+);
+assert.strictEqual(
+  H.markdownToChatPlainText("~~~metrics\nA：1\nB | 2 | ↑ 10%\n~~~"),
+  "• A：1\n• B：2（↑ 10%）",
+  "tilde metrics fence and Chinese colon syntax work cleanly",
+);
+assert.strictEqual(
+  H.markdownToChatPlainText(FENCE + "metrics\njust plain text without delimiters\n" + FENCE),
+  "just plain text without delimiters",
+  "unparseable metrics fence falls back to raw body lines",
+);
+
+const stepsFenceMd = [
+  FENCE + "steps",
+  "[x] Build artifacts | " + BT + "web/app.js:120" + BT + " synced",
+  "[~] Verify responsive views | ==mobile + desktop== via <kbd>⌘R</kbd>",
+  "[*] Smoke test | check logs | no warnings",
+  "[!] Blocked migration | waiting on schema lock",
+  "[ ] Publish release | pending approval",
+  "- [X] Done without note",
+  FENCE,
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(stepsFenceMd),
+  [
+    "✓ Build artifacts：web/app.js:120 synced",
+    "• Verify responsive views：mobile + desktop via ⌘R",
+    "• Smoke test：check logs · no warnings",
+    "! Blocked migration：waiting on schema lock",
+    "• Publish release：pending approval",
+    "✓ Done without note",
+  ].join("\n"),
+  "steps fence formats statuses and notes cleanly without raw pipes",
+);
+assert.strictEqual(
+  H.markdownToChatPlainText("~~~steps\nnot a step list\n~~~"),
+  "not a step list",
+  "unparseable steps fence falls back to raw body lines",
+);
+
+const normalCodeWithPipesMd = [
+  FENCE + "bash",
+  "echo a | grep b",
+  "[x] raw | pipe",
+  FENCE,
+].join("\n");
+assert.strictEqual(
+  H.markdownToChatPlainText(normalCodeWithPipesMd),
+  "echo a | grep b\n[x] raw | pipe",
+  "normal code blocks with pipes or brackets must stay verbatim",
+);
+
+const inlineLiteralFenceMd = "使用 " + BT.repeat(4) + " " + FENCE + "metrics " + BT.repeat(4) + " 展示指标。";
+assert.strictEqual(
+  H.markdownToChatPlainText(inlineLiteralFenceMd),
+  "使用 " + FENCE + "metrics 展示指标。",
+  "inline 4-backtick literal metrics snippet must not trigger metrics fence parsing",
+);
+assert.ok(
+  demoAppSrc.includes("formatTableBlock") && demoAppSrc.includes("formatMetricsFence") && demoAppSrc.includes("formatStepsFence"),
+  "docs/demo/app.js must be synced with table/metrics/steps plain-text formatting",
+);
 
 // Copy-and-open normalizes any trailing "— Collie" signature (inline, single-newline,
 // or double-newline) to a standalone "\n\n— Collie" (or "— Collie" when body is empty);

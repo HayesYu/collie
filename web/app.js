@@ -171,6 +171,7 @@
         if (intModal?.open && intModalKind === "peers") {
           patchPeerCardAvatar();
           patchPeerHeaderAndList();
+          if (intModalDraft?.historyPeerId) renderPeerHistory({ scrollMode: "none" });
         }
       } catch {}
     } catch {}
@@ -1017,12 +1018,98 @@
   let pickOpen = null;
   const optIcon = (o) => o.dataset.glyph ? `<span class="pi">${GLYPHS[o.dataset.glyph] || ""}</span>`
     : o.dataset.dot ? `<span class="pi"><span class="dot ${esc(o.dataset.dot)}"></span></span>` : "";
+  function pickShouldUseSeg(sel) {
+    const maxSeg = Number(sel?.dataset?.segMax) || 0;
+    if (maxSeg < 2 || sel?.dataset?.loading === "1") return false;
+    const opts = Array.from(sel.options || []);
+    if (opts.length < 2 || opts.length > maxSeg) return false;
+    if (opts.some((o) => o.value === "__custom")) return false;
+    return true;
+  }
+  function ensureAutoSeg(sel, b) {
+    if (sel._seg) return sel._seg;
+    const seg = document.createElement("div");
+    seg.className = "auto-seg";
+    seg.setAttribute("role", "radiogroup");
+    const lbl = sel.dataset?.title || sel.title || sel.getAttribute?.("aria-label") || "";
+    if (lbl) seg.setAttribute("aria-label", lbl);
+    seg.addEventListener("click", (e) => {
+      const btn = e.target?.closest?.(".auto-seg-btn");
+      if (!btn || btn.disabled || sel.disabled) return;
+      const v = btn.dataset.v ?? "";
+      if (sel.value === v) return;
+      sel.value = v;
+      syncPick(sel);
+      sel.dispatchEvent(new Event("input", { bubbles: true }));
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    seg.addEventListener("keydown", (e) => {
+      const btns = [...(seg.querySelectorAll?.(".auto-seg-btn:not([disabled])") || [])];
+      if (!btns.length) return;
+      const cur = btns.indexOf(document.activeElement);
+      let next = -1;
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (cur + 1 + btns.length) % btns.length;
+      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (cur - 1 + btns.length) % btns.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = btns.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      const target = btns[next];
+      target.focus?.({ preventScroll: true });
+      const v = target.dataset.v ?? "";
+      if (sel.value !== v) {
+        sel.value = v;
+        syncPick(sel);
+        sel.dispatchEvent(new Event("input", { bubbles: true }));
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    sel._seg = seg;
+    if (typeof b.after === "function") b.after(seg);
+    return seg;
+  }
   function syncPick(sel) {
     const b = sel._pick;
     if (!b) return;
-    const o = sel.selectedOptions[0];
-    b.querySelector(".pv").innerHTML = o ? optIcon(o) + `<span class="pt">${esc(o.dataset.short || o.textContent)}</span>` : "";
+    const o = sel.selectedOptions?.[0];
+    b.querySelector(".pv").innerHTML = o ? optIcon(o) + `<span class="pt">${esc(o.dataset?.short || o.textContent)}</span>` : "";
     b.disabled = sel.disabled;
+    const useSeg = pickShouldUseSeg(sel);
+    if (useSeg) {
+      if (pickOpen === sel) closePick();
+      b.hidden = true;
+      const seg = ensureAutoSeg(sel, b);
+      seg.hidden = !!sel.hidden;
+      const opts = Array.from(sel.options || []);
+      const curVal = sel.value;
+      const optSig = opts.map((opt) => `${opt.value}\x1f${opt.dataset?.short || opt.textContent}\x1f${opt.disabled ? 1 : 0}`).join("\x1e");
+      if (seg._optSig !== optSig) {
+        seg._optSig = optSig;
+        const hasMatch = opts.some((opt) => opt.value === curVal);
+        seg.innerHTML = opts.map((opt, idx) => {
+          const on = opt.value === curVal;
+          const dis = !!(sel.disabled || opt.disabled);
+          const text = opt.dataset?.short || opt.textContent;
+          return `<button type="button" class="auto-seg-btn${on ? " is-on" : ""}" role="radio" data-v="${esc(opt.value)}" aria-checked="${on ? "true" : "false"}" tabindex="${on || (!hasMatch && idx === 0) ? "0" : "-1"}"${dis ? " disabled" : ""}>${esc(text)}</button>`;
+        }).join("");
+      } else {
+        let anyChecked = false;
+        const btns = [...(seg.querySelectorAll?.(".auto-seg-btn") || [])];
+        for (let i = 0; i < btns.length; i++) {
+          const btn = btns[i];
+          const opt = opts[i];
+          const on = (btn.dataset.v ?? "") === curVal;
+          if (on) anyChecked = true;
+          btn.classList.toggle("is-on", on);
+          btn.setAttribute("aria-checked", on ? "true" : "false");
+          btn.tabIndex = on ? 0 : -1;
+          btn.disabled = !!(sel.disabled || opt?.disabled);
+        }
+        if (!anyChecked && btns[0]) btns[0].tabIndex = 0;
+      }
+      return;
+    }
+    if (sel._seg) sel._seg.hidden = true;
     b.hidden = sel.hidden;
   }
   function enhance(sel) {
@@ -1033,13 +1120,21 @@
     if (sel.title) b.title = sel.title;
     b.setAttribute("aria-haspopup", "listbox");
     b.setAttribute("aria-expanded", "false");
-    b.innerHTML = `<span class="pv"></span><svg class="pc" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>`;
+    b.innerHTML = sel.dataset.pick === "chip"
+      ? `<span class="pv"></span><svg class="pc" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg>`
+      : `<span class="pv"></span><svg class="pc pc-ud" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.25 6.25L8 3.5l2.75 2.75M5.25 9.75L8 12.5l2.75-2.75"/></svg>`;
     sel._pick = b;
     sel.classList.add("picked");
     sel.tabIndex = -1;
     sel.setAttribute("aria-hidden", "true");
     sel.after(b);
-    sel.addEventListener("focus", () => b.focus({ preventScroll: true }));
+    sel.addEventListener("focus", () => {
+      if (sel._seg && !sel._seg.hidden) {
+        (sel._seg.querySelector?.('.auto-seg-btn[aria-checked="true"]') || sel._seg.querySelector?.(".auto-seg-btn"))?.focus?.({ preventScroll: true });
+      } else {
+        b.focus({ preventScroll: true });
+      }
+    });
     b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); pickOpen === sel ? closePick() : openPick(sel); });
     b.addEventListener("keydown", (e) => {
       if ((e.key === "ArrowDown" || e.key === "ArrowUp") && pickOpen !== sel) { e.preventDefault(); openPick(sel); }
@@ -1123,6 +1218,7 @@
   }
   function closePick(refocus) {
     if (!pickOpen) return;
+    pickPop._cancelSheetDrag?.();
     cancelOverlayAnimTrack();
     const sel = pickOpen;
     pickOpen = null;
@@ -1160,6 +1256,24 @@
     } else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); closePick(true); }
   });
   pickBack.addEventListener("click", (e) => { e.stopPropagation(); closePick(); });
+  bindDrawerSheetDrag(
+    pickPop,
+    pickBack,
+    [],
+    () => !!pickOpen && !pickPop.hidden,
+    () => closePick(false),
+    {
+      scrollAreas: [pickPop],
+      isSheetMode: () => pickPop.classList.contains("sheet"),
+      handleClickCloses: false,
+      slideOutOnDismiss: true,
+      fadeRatio: 0.7,
+      fadeMin: 180,
+      thresholdRatio: 0.22,
+      thresholdMin: 68,
+      thresholdMax: 92,
+    },
+  );
   document.addEventListener("mousedown", (e) => {
     if (pickOpen && !pickPop.contains(e.target) && !pickOpen._pick.contains(e.target)) closePick();
   });
@@ -1515,6 +1629,7 @@
 
   function closeDirPick(refocus = false) {
     if (!dirCtx) return;
+    dirPop._cancelSheetDrag?.();
     cancelOverlayAnimTrack();
     const ctx = dirCtx;
     const focusTarget = document.activeElement === ctx.btn ? ctx.btn : ctx.input;
@@ -1563,6 +1678,24 @@
     }
   });
   dirBack.addEventListener("click", (e) => { e.stopPropagation(); closeDirPick(false); });
+  bindDrawerSheetDrag(
+    dirPop,
+    dirBack,
+    [dirPop.querySelector(".dp-head")],
+    () => !!dirCtx && !dirPop.hidden,
+    () => closeDirPick(false),
+    {
+      scrollAreas: [$("#dp-body", dirPop)],
+      isSheetMode: () => dirPop.classList.contains("sheet"),
+      handleClickCloses: false,
+      slideOutOnDismiss: true,
+      fadeRatio: 0.7,
+      fadeMin: 180,
+      thresholdRatio: 0.2,
+      thresholdMin: 72,
+      thresholdMax: 94,
+    },
+  );
   dpSheetInput.addEventListener("input", () => {
     if (!dirCtx) return;
     dirCtx.input.value = dpSheetInput.value;
@@ -1992,7 +2125,7 @@
       if (activeWorkerKey && wdPaneId && !$("#worker-drawer")?.hidden) {
         const wClosed = !wdStream || wdStream.readyState === esClosedState();
         if (wClosed || forceRecycle) {
-          openWorkerDrawerStream({ preserve: true });
+          openWorkerDrawerStream({ preserve: true, _isReconnect: true });
         }
       }
     } catch {}
@@ -2223,7 +2356,7 @@
   function isAnyMobileSheetAnimating() {
     for (const id of ["#worker-drawer", "#thread-drawer", "#file-view"]) {
       const el = $(id);
-      if (el && (el.classList?.contains("is-sheet-opening") || el.classList?.contains("is-sheet-prep") || (el._slideSettleAt && el._slideSettleAt > performance.now() + 16))) {
+      if (el && (el.classList?.contains("is-sheet-opening") || el.classList?.contains("is-sheet-prep") || el.classList?.contains("is-sheet-closing") || (el._slideSettleAt && el._slideSettleAt > performance.now() + 16))) {
         return true;
       }
     }
@@ -3220,6 +3353,7 @@
       const res = await api("/api/chat/clap", { body: payload });
       const srvClaps = clampClaps(res?.claps);
       updateOlderEntryClaps(id, srvClaps);
+      if (srvClaps > 0) updateOlderEntryDownvoted(id, false);
       if (clapPending.get(id) === st) {
         if (!st.reset && st.pendingDelta === 0) {
           st.display = srvClaps;
@@ -3270,6 +3404,20 @@
       playClapFx(btn, bSt.count || 1, true);
       return;
     }
+    if (effectiveDownvoted(id)) {
+      hideDownvoteNotePrompt(id, { immediate: true });
+      const dSt = downvotePending.get(id);
+      if (dSt) {
+        dSt.display = false;
+        dSt.desired = false;
+        dSt.dirty = false;
+        dSt.ackVal = false;
+        dSt.ackUntil = Date.now() + 2500;
+      } else {
+        downvotePending.set(id, { display: false, desired: false, dirty: false, inflight: false, ackVal: false, ackUntil: Date.now() + 2500, prevClaps: null });
+      }
+      applyDownvoteDomInPlace(id, false, { immediate: true });
+    }
     bSt.count++;
     const next = clampClaps(cur + 1);
     let st = clapPending.get(id);
@@ -3310,6 +3458,310 @@
     toast(tx("clap.cleared", "已取消点赞"), "");
     flushClap(id, false);
     return true;
+  }
+  // Lightweight monochrome SVG downvote toggle + ephemeral "Add note" link (zero-token, silent sync).
+  const DOWNVOTE_NOTE_TTL_MS = 5500;
+  const DOWNVOTE_NOTE_RESUME_MS = 1800;
+  const DOWNVOTE_NOTE_CLOSE_MS = 220;
+  const downvotePending = new Map(); // id -> { display, desired, dirty, inflight, ackVal, ackUntil, prevClaps }
+  const downvoteNotePrompt = new Map(); // id -> { timer, hovered, focused }
+  function downvoteTitle(on) {
+    return on ? tx("downvote.activeTitle", "取消点踩") : tx("downvote.title", "点踩");
+  }
+  function downvoteAriaLabel() {
+    return tx("downvote.aria", "给这条回复点踩");
+  }
+  function serverDownvotedOf(id, entry = null) {
+    if (entry && typeof entry.downvoted === "boolean") return entry.downvoted;
+    if (!id) return false;
+    const hit = chatEntries().find((x) => x?.id === id);
+    return !!hit?.downvoted;
+  }
+  function effectiveDownvoted(id, entry = null) {
+    if (!id) return false;
+    const st = downvotePending.get(id);
+    if (st) return !!st.display;
+    return serverDownvotedOf(id, entry);
+  }
+  function isDownvoteNoteActive(id) {
+    return !!(id && downvoteNotePrompt.has(id));
+  }
+  function downvoteLocalFingerprint() {
+    if (!downvotePending.size && !downvoteNotePrompt.size) return "";
+    const parts = [];
+    for (const [id, st] of downvotePending) parts.push(`${id}:${st.display ? 1 : 0}`);
+    for (const id of downvoteNotePrompt.keys()) parts.push(`n:${id}`);
+    parts.sort();
+    return parts.join(",");
+  }
+  function reconcileDownvoteLocal(entries) {
+    if (!downvotePending.size) return;
+    const byId = new Map();
+    for (const e of entries || []) {
+      if (e?.id) byId.set(e.id, !!e.downvoted);
+    }
+    const now = Date.now();
+    for (const [id, st] of downvotePending) {
+      if (st.inflight || st.dirty) continue;
+      if (byId.has(id) && byId.get(id) === !!st.display) {
+        downvotePending.delete(id);
+      } else if (st.ackUntil && now > st.ackUntil) {
+        downvotePending.delete(id);
+      }
+    }
+  }
+  function updateOlderEntryDownvoted(id, downvoted) {
+    if (!older.length) return;
+    const idx = older.findIndex((x) => x?.id === id);
+    if (idx < 0) return;
+    const next = older.slice();
+    next[idx] = { ...older[idx], downvoted: !!downvoted };
+    older = next;
+    _chatEntriesCache = null;
+  }
+  function setDownvoteNoteVisibility(noteBtn, show, opts = null) {
+    if (!noteBtn) return;
+    const lbl = tx("downvote.addNote", "补一句");
+    const tip = tx("downvote.addNoteTitle", "引用这条回复补充说明");
+    if (noteBtn.textContent !== lbl) noteBtn.textContent = lbl;
+    if (noteBtn.getAttribute?.("title") !== tip) noteBtn.setAttribute?.("title", tip);
+    if (show) {
+      if (noteBtn._dvCloseTimer) { clearTimeout(noteBtn._dvCloseTimer); noteBtn._dvCloseTimer = 0; }
+      noteBtn.removeAttribute?.("data-closing");
+      noteBtn.hidden = false;
+      return;
+    }
+    if (opts?.immediate) {
+      if (noteBtn._dvCloseTimer) { clearTimeout(noteBtn._dvCloseTimer); noteBtn._dvCloseTimer = 0; }
+      noteBtn.removeAttribute?.("data-closing");
+      noteBtn.hidden = true;
+      return;
+    }
+    if (opts?.animate) {
+      if (noteBtn.hidden) return;
+      if (canTransitionDisplay()) {
+        noteBtn.removeAttribute?.("data-closing");
+        noteBtn.hidden = true;
+      } else {
+        noteBtn.setAttribute?.("data-closing", "");
+        if (noteBtn._dvCloseTimer) clearTimeout(noteBtn._dvCloseTimer);
+        noteBtn._dvCloseTimer = setTimeout(() => {
+          noteBtn._dvCloseTimer = 0;
+          if (noteBtn.hasAttribute?.("data-closing")) {
+            noteBtn.removeAttribute?.("data-closing");
+            noteBtn.hidden = true;
+          }
+        }, prefersReducedMotion() ? 100 : DOWNVOTE_NOTE_CLOSE_MS);
+      }
+      return;
+    }
+    if (!noteBtn.hasAttribute?.("data-closing")) {
+      noteBtn.hidden = true;
+    }
+  }
+  function applyDownvoteBtnState(btn, on, noteActive = false, noteEl = null, opts = null) {
+    if (!btn) return;
+    const active = !!on;
+    btn.classList?.toggle?.("on", active);
+    if (btn.dataset) btn.dataset.downvoted = active ? "1" : "0";
+    const pressed = String(active);
+    if (btn.getAttribute?.("aria-pressed") !== pressed) btn.setAttribute?.("aria-pressed", pressed);
+    const t = downvoteTitle(active);
+    if (btn.getAttribute?.("title") !== t) btn.setAttribute?.("title", t);
+    const a = downvoteAriaLabel();
+    if (btn.getAttribute?.("aria-label") !== a) btn.setAttribute?.("aria-label", a);
+    const sayEl = btn.closest?.(".say");
+    if (sayEl) sayEl.classList?.toggle?.("has-downvote", active);
+    const noteBtn = noteEl || btn.parentNode?.querySelector?.(".dv-note-btn[data-dv-note]") || null;
+    if (noteBtn) setDownvoteNoteVisibility(noteBtn, active && !!noteActive, opts);
+  }
+  function applyDownvoteDomInPlace(id, on, opts = null) {
+    if (!id || typeof document?.querySelectorAll !== "function") return;
+    const noteActive = opts && typeof opts.noteActive === "boolean" ? opts.noteActive : isDownvoteNoteActive(id);
+    const escId = CSS.escape(id);
+    const seenNotes = new Set();
+    for (const btn of document.querySelectorAll(`.downvote-btn[data-downvote="${escId}"]`)) {
+      const nb = btn.parentNode?.querySelector?.(".dv-note-btn[data-dv-note]") || null;
+      if (nb) seenNotes.add(nb);
+      applyDownvoteBtnState(btn, on, noteActive, nb, opts);
+    }
+    for (const nb of document.querySelectorAll(`.dv-note-btn[data-dv-note="${escId}"]`)) {
+      if (!seenNotes.has(nb)) setDownvoteNoteVisibility(nb, !!on && !!noteActive, opts);
+    }
+  }
+  function playDownvoteFx(btn) {
+    if (!btn || !btn.classList || prefersReducedMotion()) return;
+    btn._dvPopAlt = !btn._dvPopAlt;
+    btn.classList.remove("dv-pop-a", "dv-pop-b");
+    btn.classList.add(btn._dvPopAlt ? "dv-pop-a" : "dv-pop-b");
+    clearTimeout(btn._dvPopTimer);
+    btn._dvPopTimer = setTimeout(() => {
+      btn.classList.remove("dv-pop-a", "dv-pop-b");
+    }, 260);
+  }
+  function scheduleDownvoteNoteHide(id, st, delayMs = DOWNVOTE_NOTE_TTL_MS) {
+    if (!st) return;
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    st.timer = setTimeout(() => {
+      st.timer = 0;
+      if (downvoteNotePrompt.get(id) !== st) return;
+      if (st.hovered || st.focused) return;
+      downvoteNotePrompt.delete(id);
+      applyDownvoteDomInPlace(id, effectiveDownvoted(id), { noteActive: false, animate: true });
+    }, delayMs);
+  }
+  function showDownvoteNotePrompt(id) {
+    if (!id) return;
+    for (const [otherId] of [...downvoteNotePrompt.entries()]) {
+      if (otherId !== id) hideDownvoteNotePrompt(otherId, { immediate: true });
+    }
+    const prev = downvoteNotePrompt.get(id);
+    if (prev?.timer) clearTimeout(prev.timer);
+    const st = { timer: 0, hovered: false, focused: false };
+    downvoteNotePrompt.set(id, st);
+    scheduleDownvoteNoteHide(id, st, DOWNVOTE_NOTE_TTL_MS);
+  }
+  function hideDownvoteNotePrompt(id, opts = null) {
+    if (!id) return;
+    const st = downvoteNotePrompt.get(id);
+    if (st) {
+      if (st.timer) clearTimeout(st.timer);
+      downvoteNotePrompt.delete(id);
+    }
+    applyDownvoteDomInPlace(id, effectiveDownvoted(id), {
+      noteActive: false,
+      immediate: opts?.immediate !== false,
+      animate: opts?.immediate === false,
+    });
+  }
+  function setDownvoteNoteHold(id, kind, on) {
+    const st = id ? downvoteNotePrompt.get(id) : null;
+    if (!st) return;
+    if (kind === "hover") st.hovered = !!on;
+    else if (kind === "focus") st.focused = !!on;
+    if (st.hovered || st.focused) {
+      if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    } else if (!st.timer) {
+      scheduleDownvoteNoteHide(id, st, DOWNVOTE_NOTE_RESUME_MS);
+    }
+  }
+  async function flushDownvote(id, keepalive = false) {
+    const st = downvotePending.get(id);
+    if (!st || !st.dirty) return;
+    if (st.inflight && !keepalive) return;
+    const desired = !!st.desired;
+    st.dirty = false;
+    const payload = { entry_id: id, downvoted: desired };
+    if (keepalive && typeof fetch === "function") {
+      try {
+        fetch("/api/chat/downvote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(payload),
+          keepalive: true,
+        }).catch(() => {});
+      } catch {}
+      return;
+    }
+    st.inflight = true;
+    try {
+      const res = await api("/api/chat/downvote", { body: payload });
+      const srvDownvoted = typeof res?.downvoted === "boolean" ? res.downvoted : desired;
+      const srvClaps = typeof res?.claps === "number" ? clampClaps(res.claps) : null;
+      updateOlderEntryDownvoted(id, srvDownvoted);
+      if (srvClaps !== null) updateOlderEntryClaps(id, srvClaps);
+      if (downvotePending.get(id) === st) {
+        if (!st.dirty) {
+          st.display = srvDownvoted;
+          st.ackVal = srvDownvoted;
+          st.ackUntil = Date.now() + 2500;
+          st.prevClaps = null;
+          applyDownvoteDomInPlace(id, srvDownvoted);
+          if (srvClaps !== null) applyClapDomInPlace(id, srvClaps);
+        }
+      }
+    } catch (err) {
+      if (downvotePending.get(id) === st) {
+        const restoreClaps = st.prevClaps;
+        downvotePending.delete(id);
+        hideDownvoteNotePrompt(id, { immediate: true });
+        applyDownvoteDomInPlace(id, serverDownvotedOf(id), { noteActive: false, immediate: true });
+        if (typeof restoreClaps === "number" && restoreClaps > 0) {
+          clapPending.delete(id);
+          applyClapDomInPlace(id, serverClapsOf(id));
+        }
+      }
+      toast(err?.message || tx("downvote.saveFailed", "点踩保存失败"), "attn");
+    } finally {
+      if (downvotePending.get(id) === st) {
+        st.inflight = false;
+        if (st.dirty) flushDownvote(id, false);
+      }
+    }
+  }
+  function flushAllPendingDownvotes(keepalive = false) {
+    for (const [id, st] of [...downvotePending.entries()]) {
+      if (st.dirty) flushDownvote(id, keepalive);
+    }
+  }
+  function handleDownvoteClick(id, btn) {
+    if (!id) return;
+    const next = !effectiveDownvoted(id);
+    let prevClaps = null;
+    if (next) {
+      const curClaps = effectiveClaps(id);
+      if (curClaps > 0) {
+        prevClaps = curClaps;
+        const bSt = clapBurst.get(id);
+        if (bSt) { clearTimeout(bSt.timer); clapBurst.delete(id); }
+        if (typeof document?.querySelectorAll === "function") {
+          for (const fl of document.querySelectorAll(`.clap-btn[data-clap="${CSS.escape(id)}"] .clap-float`)) {
+            fl.remove?.();
+          }
+        }
+        const cSt = clapPending.get(id);
+        if (cSt?.timer) { clearTimeout(cSt.timer); cSt.timer = 0; }
+        clapPending.set(id, { display: 0, pendingDelta: 0, reset: false, timer: 0, inflight: false, ackClaps: 0, ackUntil: Date.now() + 2500 });
+        applyClapDomInPlace(id, 0);
+      }
+      showDownvoteNotePrompt(id);
+    } else {
+      const existing = downvoteNotePrompt.get(id);
+      if (existing) {
+        if (existing.timer) clearTimeout(existing.timer);
+        downvoteNotePrompt.delete(id);
+      }
+    }
+    let st = downvotePending.get(id);
+    if (!st) {
+      st = { display: next, desired: next, dirty: true, inflight: false, ackVal: false, ackUntil: 0, prevClaps };
+      downvotePending.set(id, st);
+    } else {
+      st.display = next;
+      st.desired = next;
+      st.dirty = true;
+      st.ackUntil = 0;
+      if (prevClaps !== null) st.prevClaps = prevClaps;
+    }
+    applyDownvoteDomInPlace(id, next, { noteActive: next && isDownvoteNoteActive(id), immediate: !next });
+    playDownvoteFx(btn);
+    flushDownvote(id, false);
+  }
+  function handleDownvoteNoteClick(id) {
+    if (!id) return;
+    hideDownvoteNotePrompt(id, { immediate: true });
+    const e = findChatEntryById(id);
+    if (!e) return;
+    if (replyTo?.mode === "supplement" && replyTo.entry !== e.id) {
+      const inp = $("#super-input");
+      if (inp) {
+        setInlineDraft(replyTo.entry, inp.value);
+        inp.value = "";
+        grow(inp);
+      }
+    }
+    setReply(e, { mode: "quote" });
   }
   const AT_BOTTOM_PX = 36;
   const CHAT_READ_KEY = "chatReadEntryId";
@@ -3395,6 +3847,10 @@
     if (n > entryIdNum(readCursorId)) {
       readCursorId = id;
       store.set(CHAT_READ_KEY, id);
+      if (_hasAnyTopicCursorUnread) {
+        _topicReadGen++;
+        if (thPopList) renderCollieThreadsMenu();
+      }
     }
   }
   function cancelPendingChatRead() {
@@ -3451,6 +3907,7 @@
         applyPendingReadCursor(sendId);
         updateSuperJump();
         renderSide();
+        if (_hasAnyTopicCursorUnread && thPopList) renderCollieThreadsMenu();
       }
       sendChatReadNow(sendId, false);
     }, opts.delay ?? CHAT_READ_DEBOUNCE_MS);
@@ -3464,6 +3921,7 @@
   const TOPIC_READ_STORE_KEY = "topicRead";
   const TOPIC_READ_MAX_KEYS = 200;
   const TOPIC_READ_DWELL_MS = 1400;
+  const TOPIC_UNREAD_DECAY_MS = 4 * 60 * 60 * 1000;
   let _topicReadLoaded = false;
   let _topicReadState = null; // { v: 1, base: { id, n, at }, topics: { [key]: { id, n, at } } }
   let _topicReadGen = 0;
@@ -3611,13 +4069,28 @@
     }
     return null;
   }
+  function isEntryAfterMainReadCursor(cand) {
+    if (!cand?.id || !readCursorId) return false;
+    const candId = String(cand.id);
+    const curId = String(readCursorId);
+    if (candId === curId) return false;
+    const cn = entryIdNum(candId), rn = entryIdNum(curId);
+    if (cn > 0 && rn > 0 && entryIdPrefix(candId) === entryIdPrefix(curId)) {
+      return cn > rn;
+    }
+    return false;
+  }
   function isTopicCursorUnread(th) {
     if (!_topicReadState) return false;
     const cand = topicLatestUnreadCandidate(th);
     if (!cand) return false;
     const candMark = topicMarkOf(cand);
     if (!candMark) return false;
-    return isTopicMarkAfter(candMark, topicEffectiveCursor(th));
+    if (!isTopicMarkAfter(candMark, topicEffectiveCursor(th))) return false;
+    if (candMark.at > 0 && (Date.now() - candMark.at) > TOPIC_UNREAD_DECAY_MS) {
+      return isEntryAfterMainReadCursor(cand);
+    }
+    return true;
   }
   function isTopicVisuallyUnread(th) {
     if (!isTopicCursorUnread(th)) return false;
@@ -3679,8 +4152,38 @@
     const rootId = info?.allMsgToRoot?.get(entryId) || "";
     const th = rootId ? info.allThreads?.get(rootId) : null;
     if (!th) return false;
-    const ent = info.byId?.get(entryId) || null;
+    const ent = opts.wholeTopic ? null : (info.byId?.get(entryId) || null);
     return markTopicRead(th, ent, { ...opts, entries: allEntries, threadInfo: info });
+  }
+  function markAllTopicsRead(allEntries = chatEntries(), opts = {}) {
+    const entries = Array.isArray(allEntries) ? allEntries : [];
+    ensureTopicReadSeeded(entries);
+    if (!_topicReadState) return false;
+    const maxMark = maxTopicMarkOf(entries);
+    let changed = false;
+    if (maxMark && isTopicMarkAfter(maxMark, _topicReadState.base)) {
+      _topicReadState.base = maxMark;
+      for (const [k, v] of Object.entries(_topicReadState.topics || {})) {
+        if (!isTopicMarkAfter(v, maxMark)) delete _topicReadState.topics[k];
+      }
+      persistTopicReadState();
+      changed = true;
+    }
+    const info = opts.threadInfo || computeReplyThreads(entries);
+    for (const th of (info?.allThreads || info?.threads)?.values() || []) {
+      if (isTopicCursorUnread(th)) {
+        if (markTopicRead(th, null, { entries, threadInfo: info, skipRender: true })) changed = true;
+      }
+    }
+    if (clearAllTopicDwellTimers(true)) changed = true;
+    _hasAnyTopicCursorUnread = false;
+    if (changed) {
+      _topicReadGen++;
+      if (!opts.skipRender && thPopList) {
+        renderCollieThreadsMenu(info, entries);
+      }
+    }
+    return changed;
   }
   function isMainChatObscuredForRead(allowSideDrawer = false) {
     if (view !== "collie" || document.hidden || collieLayoutLock) return true;
@@ -3732,7 +4235,8 @@
     const entries = opts.entries || chatEntries();
     ensureTopicReadSeeded(entries);
     if (!_topicReadState) return false;
-    const scanKey = `${entriesFingerprint(entries)}|${_topicReadGen}`;
+    const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
+    const scanKey = `${entriesFingerprint(entries)}|${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
     if (!_hasAnyTopicCursorUnread && !_topicInViewEntryIds.size && !_topicDwellTimers.size && scanKey === _lastTopicScanKey) {
       return false;
     }
@@ -3760,7 +4264,7 @@
     if (!unreadItems.length) {
       if (changed) {
         _topicReadGen++;
-        _lastTopicScanKey = `${entriesFingerprint(entries)}|${_topicReadGen}`;
+        _lastTopicScanKey = `${entriesFingerprint(entries)}|${_topicReadGen}|rc:${readCursorId || ""}|db:0`;
         if (!opts.skipRender && thPopList) renderCollieThreadsMenu(info, entries);
       } else {
         _lastTopicScanKey = scanKey;
@@ -3884,7 +4388,8 @@
       _topicReadGen++;
       if (!opts.skipRender && thPopList) renderCollieThreadsMenu(info, entries);
     }
-    _lastTopicScanKey = `${entriesFingerprint(entries)}|${_topicReadGen}`;
+    const endDecayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
+    _lastTopicScanKey = `${entriesFingerprint(entries)}|${_topicReadGen}|rc:${readCursorId || ""}|db:${endDecayBucket}`;
     return changed;
   }
   function normSup(s, opts = null) {
@@ -3916,6 +4421,7 @@
       if (s.pinned.some((p) => p?.id === id) === loc.pinned) pinnedLocal.delete(id);
     }
     reconcileClapLocal(s.entries);
+    reconcileDownvoteLocal(s.entries);
     return s;
   }
   let _agentByNameCache = { ref: null, len: -1, map: new Map() };
@@ -4527,7 +5033,7 @@
       autoSubEl.classList.remove("follow");
     }
     const autoRightEl = autoSubEl?.closest?.(".nav-auto-right") || $(".nav-auto-right");
-    if (autoRightEl) autoRightEl.hidden = !hasAutoSub && intErr === 0;
+    if (autoRightEl) autoRightEl.hidden = !hasAutoSub;
     const autoTip = autoSub.title || tx("side.autoTitle", "自动化 · 接入与定时");
     for (const el of [$("#nav-auto"), $("#rail-auto")]) {
       if (el && el.title !== autoTip) el.title = autoTip;
@@ -4535,12 +5041,12 @@
     const dotCls = "dot " + collieDot(r.status);
     if ($("#nav-collie-dot").className !== dotCls) $("#nav-collie-dot").className = dotCls;
     syncNavPendingBadge(allEntries, blocked.length);
+    // Keep #nav-int-err hidden: error count lives once in #nav-auto-sub to avoid duplicate digits (#t23443).
     const nie = $("#nav-int-err");
     if (nie) {
-      nie.hidden = intErr === 0;
-      setText(nie, intErr || "");
-      const errTitle = intErr ? tx("side.autoErrShort", "{err} 个外部接入异常", { err: intErr }) : "";
-      if (nie.title !== errTitle) nie.title = errTitle;
+      nie.hidden = true;
+      setText(nie, "");
+      if (nie.title) nie.title = "";
     }
     const hasAutoDot = intErr > 0 || (sup.queued || 0) > 0;
     const navAutoDot = $("#nav-auto-dot");
@@ -4562,6 +5068,14 @@
     if (navQueue) {
       navQueue.hidden = true;
       setText(navQueue, "");
+    }
+    const navAutoPills = nie?.closest?.(".nav-auto-pills") || navQueue?.closest?.(".nav-auto-pills") || $(".nav-auto-pills");
+    if (navAutoPills) navAutoPills.hidden = true;
+    const tabInboxCnt = $("#auto-tab-inbox-cnt");
+    if (tabInboxCnt) {
+      const q = Number(sup.queued) || 0;
+      tabInboxCnt.hidden = q <= 0;
+      setText(tabInboxCnt, q > 0 ? String(q) : "");
     }
     syncSideActive({ skipBadge: true });
   }
@@ -4605,8 +5119,20 @@
   const consumeCollieProgrammaticScroll = (sc) => {
     if (!sc) return false;
     if (performance.now() < programmaticScrollUntil) {
-      if (collieProgScrollExpect && isMatchingCollieProgScroll(sc)) {
-        collieProgScrollExpect = null;
+      if (collieProgScrollExpect) {
+        if (isMatchingCollieProgScroll(sc)) {
+          collieProgScrollExpect = null;
+          return true;
+        }
+        const curTop = typeof sc.scrollTop === "number" ? sc.scrollTop : 0;
+        if (!activeJump && collieProgScrollExpect.atBottom && !isCollieNearBottom(sc)
+          && curTop < collieProgScrollExpect.top - AT_BOTTOM_PX) {
+          // User scrolled significantly upward right after an instant bottom write
+          // (e.g. scrollbar drag or quick swipe within the 90ms guard window).
+          collieProgScrollExpect = null;
+          programmaticScrollUntil = 0;
+          return false;
+        }
       }
       return true;
     }
@@ -4759,7 +5285,7 @@
     }
     const anchorId = pick?.dataset.id || "";
     if (!anchorId || !pr) return null;
-    return { anchorId, anchorOffset: pr.top - sr.top };
+    return { anchorId, anchorOffset: pr.top - sr.top, screenTop: pr.top };
   }
   function applyCollieAnchor(sc, snap) {
     if (!sc || !snap) return false;
@@ -4828,7 +5354,7 @@
       ...(opts?.pinScreen ? { pinScreen: true, screenTop: mr.top } : null),
     };
   }
-  function captureColliePos(sc = viewScroller("collie")) {
+  function captureColliePos(sc = viewScroller("collie"), opts = null) {
     if (!sc || sc.clientHeight <= 0) return null;
     const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     const atBottom = dist <= AT_BOTTOM_PX;
@@ -4839,6 +5365,7 @@
       fromBottom: sc.scrollHeight - sc.scrollTop,
       anchorId: anc?.anchorId || "",
       anchorOffset: anc?.anchorOffset || 0,
+      ...(opts?.pinScreen && typeof anc?.screenTop === "number" ? { pinScreen: true, screenTop: anc.screenTop } : null),
     };
   }
   function applyColliePos(sc, snap) {
@@ -4856,6 +5383,69 @@
   }
   let syncCollieResizeBaseline = () => {};
   let reanchorCollieOnViewportChange = () => {};
+  let _inRenderSuper = false;
+  function preserveCollieChromeAnchor(mutateFn) {
+    if (_inRenderSuper) return mutateFn();
+    const sc = view === "collie" ? viewScroller("collie") : null;
+    if (!sc || sc.clientHeight <= 0 || isLayoutGliding() || collieInitialAnchor || activeJump) {
+      return mutateFn();
+    }
+    const snap = collieLayoutLock?.snap
+      || (collieStickBottom && isCollieNearBottom(sc)
+        ? { atBottom: true, scrollTop: sc.scrollTop }
+        : captureColliePos(sc, { pinScreen: true }));
+    const res = mutateFn();
+    if (snap) {
+      applyColliePos(sc, snap);
+      updateSuperJump(snap.atBottom ? { dist: 0 } : undefined);
+      syncCollieResizeBaseline();
+    }
+    return res;
+  }
+  function withCollieStreamScrollAnchor(targetEl, mutateFn, opts = {}) {
+    if (_inRenderSuper || opts.skipCollie) return mutateFn();
+    const box = $("#super-thread");
+    const inSuper = view === "collie" && box
+      && (!targetEl || targetEl === box || box.contains?.(targetEl) || !!targetEl.closest?.("#super-thread"));
+    const sc = inSuper ? box.parentElement : null;
+    if (!sc || sc.clientHeight <= 0 || isLayoutGliding()) {
+      return mutateFn();
+    }
+    if (collieInitialAnchor) {
+      const r = mutateFn();
+      applyInitialAnchor();
+      return r;
+    }
+    if (activeJump) {
+      const r = mutateFn();
+      activeJump.scheduleRecheck?.();
+      return r;
+    }
+    if (activeCollieRestore && !activeCollieRestore.atBottom && performance.now() < activeCollieRestore.until) {
+      const r = mutateFn();
+      applyCollieAnchor(sc, activeCollieRestore);
+      return r;
+    }
+    const af = getActiveInlineFocus();
+    const nearBottom = isCollieNearBottom(sc);
+    const stick = !opts.skipStick && nearBottom && (collieStickBottom || performance.now() < collieForceBottomUntil)
+      && !isDesktopThreadSideBySide()
+      && !(af && !af.inDrawer)
+      && !(flashEntry.until > Date.now());
+    const anc = !stick ? captureCollieAnchor(sc) : null;
+    const r = mutateFn();
+    if (stick) {
+      markProgrammaticScroll(120);
+      sc.scrollTop = sc.scrollHeight;
+      noteCollieProgScrollPos(sc, true);
+      captureViewScroll("collie", null, navCur);
+      updateSuperJump({ dist: 0 });
+    } else if (anc) {
+      applyCollieAnchor(sc, anc);
+      updateSuperJump();
+    }
+    return r;
+  }
   function cancelCollieLayoutLock() {
     const lock = collieLayoutLock;
     if (!lock) return;
@@ -5096,6 +5686,7 @@
     if (!col) return;
     if (parked) {
       clearSuperEnterMarks($("#super-thread"));
+      clearSuperFlipMarks($("#super-thread"));
       if (collieMounted || (!col.hidden && superBodyKey)) {
         collieMounted = true;
         if (!col.hidden && col.classList.contains("is-parked")) return;
@@ -5147,6 +5738,7 @@
       pend.map((p) => p.id).join(","),
       pins.map((p) => p.id).join(","),
       clapLocalFingerprint(),
+      downvoteLocalFingerprint(),
       readCursorId || "",
       sessionUnreadMarkerId || "",
       olderShowRow ? 1 : 0,
@@ -5432,7 +6024,7 @@
     if (!r) return false;
     return ["working", "starting", "dreaming", "blocked"].includes(r.status) || !!r.handover || !!r.dreaming;
   }
-  function renderRouterPendingBars() {
+  function renderRouterPendingBars(onBeforeCollieMutate) {
     const r = sup.router || {};
     const show = !!(r.alive && r.pending);
     if (!show) chpPendingModelName = "";
@@ -5456,23 +6048,45 @@
     const btnHtml = handoverActive
       ? `<button type="button" class="rp-btn" data-act="router-restart-apply" disabled aria-busy="true">${esc(tx("collie.handover", "正在交接记忆…"))}</button>`
       : `<button type="button" class="rp-btn" data-act="router-restart-apply">${esc(tx("collie.pendingRouterApply", "交接并重启生效"))}</button>`;
-    const html = show ? `<span class="dot ${dotCls}" aria-hidden="true"></span><span class="rp-text">${esc(text)}</span>${btnHtml}` : "";
-    for (const el of [$("#collie-pending-bar"), $("#settings-pending-bar")]) {
-      if (!el) continue;
-      el.hidden = !show;
-      el.classList?.toggle("is-handover", !!(show && handoverActive));
-      if (el._html !== html) { el._html = html; el.innerHTML = html; }
-    }
+    const html = show ? `<span class="dot ${dotCls}" aria-hidden="true"></span><span class="rp-text" title="${esc(text)}">${esc(text)}</span>${btnHtml}` : "";
+    const colBar = $("#collie-pending-bar");
+    const setBar = $("#settings-pending-bar");
     const peerReqBar = $("#peer-req-bar");
-    if (peerReqBar) {
-      const pin = Number(sup.peers_summary?.pending_incoming) || 0;
-      const pHtml = pin > 0
-        ? `<span class="dot blocked" aria-hidden="true"></span><span class="rp-text">${esc(tx("collie.peerReqBar", "收到 {n} 条狗友申请，通过后即可双向协作", { n: pin }))}</span><button type="button" class="rp-btn" data-peer-open="list">${esc(tx("common.review", "去审批"))}</button>`
-        : "";
-      peerReqBar.hidden = pin <= 0;
-      if (peerReqBar._html !== pHtml) { peerReqBar._html = pHtml; peerReqBar.innerHTML = pHtml; }
+    const pin = Number(sup.peers_summary?.pending_incoming) || 0;
+    const peerText = pin > 0 ? tx("collie.peerReqBar", "收到 {n} 条狗友申请，通过后即可双向协作", { n: pin }) : "";
+    const pHtml = pin > 0
+      ? `<span class="dot blocked" aria-hidden="true"></span><span class="rp-text" title="${esc(peerText)}">${esc(peerText)}</span><button type="button" class="rp-btn" data-peer-open="list">${esc(tx("common.review", "去审批"))}</button>`
+      : "";
+    const colBarChanged = !!(colBar && (colBar.hidden !== !show || colBar._html !== html));
+    const peerBarChanged = !!(peerReqBar && (peerReqBar.hidden !== (pin <= 0) || peerReqBar._html !== pHtml));
+    const collieChromeChanged = colBarChanged || peerBarChanged;
+    const applyCollieBars = () => {
+      if (colBar) {
+        colBar.hidden = !show;
+        colBar.classList?.toggle("is-handover", !!(show && handoverActive));
+        if (colBar._html !== html) { colBar._html = html; colBar.innerHTML = html; }
+      }
+      if (peerReqBar) {
+        peerReqBar.hidden = pin <= 0;
+        if (peerReqBar._html !== pHtml) { peerReqBar._html = pHtml; peerReqBar.innerHTML = pHtml; }
+      }
+    };
+    if (collieChromeChanged) {
+      if (typeof onBeforeCollieMutate === "function") {
+        onBeforeCollieMutate();
+        applyCollieBars();
+      } else {
+        preserveCollieChromeAnchor(applyCollieBars);
+        syncCollieTopHeight();
+      }
+    }
+    if (setBar) {
+      setBar.hidden = !show;
+      setBar.classList?.toggle("is-handover", !!(show && handoverActive));
+      if (setBar._html !== html) { setBar._html = html; setBar.innerHTML = html; }
     }
     if (toastHost?.children?.length > 0) syncToastTopOffset(toastHost);
+    return collieChromeChanged;
   }
   $("#peer-req-bar")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-peer-open]");
@@ -5533,6 +6147,7 @@
   let chpPreviewModel = "";        // selected preview model id ("" = engine default)
   let chpPreviewLoading = false, chpPreviewErr = false, chpPreviewSeq = 0;
   let chpEngineSaving = false;
+  let chpRestoringPrimary = false;
   let chpEngineErr = "";
   // The minimal lightweight dropdown (replacing the old horizontal pills)
   // has its own open state; the vertical list is rendered in-place inside
@@ -5631,6 +6246,7 @@
     return false;
   }
   function chpUseSettingsBase(r = sup.router) {
+    if (r && r.fallback_active) return false;
     return chpSettingsLoaded && !!chpSettingsBase && !chpSettingsDrifted(r);
   }
   function chpResolvedCheckedModel(r = sup.router) {
@@ -6106,6 +6722,16 @@
         ? `<div class="model-list-state is-empty" role="status"><span>${esc(tx("collie.head.modelsEmpty", "未读到更多模型"))}</span><button type="button" class="model-retry-btn" data-models-retry>${esc(tx("common.retry", "重试"))}</button></div>`
         : "";
 
+    const fallbackBarHtml = (!preview && r.fallback_active) ? (() => {
+      const pKind = chpWebKindOf(r.primary_kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude");
+      const pModel = (typeof r.primary_model === "string" ? r.primary_model : "") || "";
+      const primaryName = pModel ? `${chpEngineLabel(pKind)} · ${pModel}` : chpEngineLabel(pKind);
+      return `<div class="chp-fallback-bar" role="status">
+        <span class="chp-fallback-txt">${esc(tx("collie.head.fallbackActive", "当前运行于备用模型（主模型：{primary}）", { primary: primaryName }))}</span>
+        <button type="button" class="chp-restore-btn" data-restore-primary${chpRestoringPrimary ? " disabled" : ""}>${esc(chpRestoringPrimary ? tx("collie.head.fallbackRestoring", "切回中…") : tx("collie.head.fallbackRestore", "切回主模型"))}</button>
+      </div>`;
+    })() : "";
+
     return `
       <div class="pop-head${longBadge ? " is-long-badge" : ""}">
         <div class="pop-id">
@@ -6124,6 +6750,7 @@
           <span>${preview ? esc(tx("collie.head.enginePreviewSection", "预览 {engine} 的模型", { engine: chpEngineLabel(chpEnginePreview) })) : esc(tx("collie.head.modelSection", "切换模型"))}</span>
           <span class="pop-sec-hint">${preview ? "" : esc(modelHint)}</span>
         </div>
+        ${fallbackBarHtml}
         ${confirmBarHtml}
         <div class="model-list" role="radiogroup" aria-label="${esc(preview ? tx("collie.head.enginePreviewAria", "预览目标引擎的模型") : tx("collie.head.modelAria", "选择 Collie 模型"))}">
           ${modelRowsHtml}
@@ -6165,6 +6792,7 @@
       curLang(), kindKey,
       r.model || "", r.pending ? 1 : 0, r.context || 0, r.context_used || 0, r.context_window || 0,
       r.rotate_at || 0, r.handover ? 1 : 0, r.status || "", r.alive ? 1 : 0,
+      r.fallback_active ? 1 : 0, r.primary_kind || "", r.primary_model || "", chpRestoringPrimary ? 1 : 0,
       chpBusy ? 1 : 0, chpModelSaving === null ? "" : chpModelSaving,
       chpOptimisticHandover ? 1 : 0, doneNow ? 1 : 0,
       chpSettingsLoaded ? 1 : 0, (chpSettingsBase && chpSettingsBase.router_model) || "",
@@ -6304,16 +6932,32 @@
       }
       // Round-trip the full persisted Settings struct with only router_model
       // changed — the same payload the settings form produces via its collect().
+      // When temporarily running on an automatic quota fallback, switch via
+      // /api/super/router/engine so the fallback override clears and the chosen
+      // model takes effect immediately.
       chpCancelSettingsRefresh();
+      const wasFallback = !!(sup.router && sup.router.fallback_active);
+      let res;
       const payload = { ...(chpSettingsBase || {}), router_model: id };
-      const res = await api("/api/super/settings", { body: { settings: payload } });
+      if (wasFallback) {
+        res = await api("/api/super/router/engine", {
+          method: "POST",
+          body: { kind: chpCurrentWebKind(), model: id, effort: "", confirm: true },
+        });
+      } else {
+        res = await api("/api/super/settings", { body: { settings: payload } });
+      }
       chpCancelSettingsRefresh();
       chpModelSaving = null;
       const opt = ((chpModelsInfo && chpModelsInfo.models) || []).find((m) => m.id === id);
       const name = id === "" ? tx("collie.head.modelDefault", "默认模型") : (opt && opt.label) || String(id).split("/").pop();
       const prevRunningModel = (sup.router && typeof sup.router.model === "string") ? sup.router.model : "";
       if (sup.router) {
-        if (sup.router.alive) {
+        if (wasFallback) {
+          sup.router.fallback_active = false;
+          if (res && res.mode === "handover") chpStartOptimisticHandover();
+          else { sup.router.model = id; sup.router.pending = false; }
+        } else if (sup.router.alive) {
           if (id !== prevRunningModel) {
             sup.router.pending = true;
             chpPendingModelName = name;
@@ -6624,6 +7268,46 @@
     }
   }
 
+  async function chpRestorePrimary() {
+    if (chpRestoringPrimary) return;
+    chpRestoringPrimary = true;
+    chpPopSig = "";
+    renderCollieHeadPop();
+    try {
+      const res = await api("/api/super/router/recover", {
+        method: "POST",
+        body: { restore_primary: true },
+      });
+      chpRestoringPrimary = false;
+      chpModelsInfo = null;
+      chpModelsKind = "";
+      chpModelsLoading = false;
+      chpModelsErr = false;
+      chpEnginesLoaded = false;
+      chpPopSig = "";
+      if (sup.router) {
+        sup.router.fallback_active = false;
+        if (res && res.kind) sup.router.kind = chpKindKey(res.kind);
+        if (res && typeof res.model === "string") sup.router.model = res.model;
+        if (res && res.mode === "handover") chpStartOptimisticHandover();
+      }
+      if (res && res.settings && typeof res.settings === "object") {
+        chpSyncSettingsBase(res.settings, sup.router);
+      }
+      renderCollieHead();
+      renderCollieHeadPop();
+      renderRouterPendingBars();
+      const lbl = (res && res.label) || chpEngineLabel((res && res.kind) || chpCurrentWebKind());
+      toast(tx("collie.head.fallbackRestored", "已切回主模型 {name}，正在开启新会话", { name: lbl }));
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    } catch (err) {
+      chpRestoringPrimary = false;
+      chpPopSig = "";
+      renderCollieHeadPop();
+      toast(err?.message || tx("collie.quotaSwitchFailed", "切换失败，请稍后重试"), "attn");
+    }
+  }
+
   function initCollieHeadPop() {
     if (chpInitBound) return;
     const btn = chpBtnEl(), pop = chpPopEl();
@@ -6775,6 +7459,8 @@
         }
         return;
       }
+      const restoreBtn = e.target.closest("[data-restore-primary]");
+      if (restoreBtn && pop.contains(restoreBtn) && !restoreBtn.disabled) { chpRestorePrimary(); return; }
       const pick = e.target.closest("[data-pick-model]");
       if (pick && pop.contains(pick)) { chpPickModel(pick.dataset.pickModel || ""); return; }
       const ho = e.target.closest("[data-handover-btn]");
@@ -7218,12 +7904,12 @@
       // 4) Unescape backslash-escaped Markdown punctuation as literal characters.
       s = s.replace(/\\([\\`*_{}[\]()#+\-.!~|<>])/g, (_m, ch) => hold(ch));
 
-      // 5) Strip light inline HTML (<br>, <details>, <summary>, <strong>, etc.)
+      // 5) Strip light inline HTML (<br>, <details>, <summary>, <strong>, <mark>, <kbd>, etc.)
       //    without disturbing <placeholders> or comparisons like a < b.
       s = s.replace(/<br\s*\/?>/gi, "\n");
-      s = s.replace(/<\/?(?:details|summary|strong|em|b|i|code|del|s)(?:\s[^>]*)?>/gi, "");
+      s = s.replace(/<\/?(?:details|summary|strong|em|b|i|code|del|s|mark|kbd)(?:\s[^>]*)?>/gi, "");
 
-      // 6) Strip bold / italic / strikethrough markers cleanly.
+      // 6) Strip bold / italic / strikethrough / highlight markers cleanly.
       for (let pass = 0; pass < 3; pass++) {
         const prev = s;
         s = s.replace(/\*\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*\*/g, "$1");
@@ -7231,6 +7917,7 @@
         s = s.replace(/\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*/g, "$1");
         s = s.replace(/(^|[^\w])__([^\s_](?:[^_\n]*?[^\s_])?)__(?=$|[^\w])/g, "$1$2");
         s = s.replace(/~~([^\s~](?:[^~\n]*?[^\s~])?)~~/g, "$1");
+        s = s.replace(/(?<![A-Za-z0-9_=])==(?![=\s])([^\n]*?(?<![=\s]))==(?![A-Za-z0-9_=])/g, "$1");
         if (s === prev) break;
       }
       // Remove stray unclosed ** adjacent to whitespace/punctuation/CJK while keeping 2**10 intact.
@@ -7262,22 +7949,230 @@
     const isTableSep = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
     const parseTableRow = (line) => {
       const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-      return trimmed.split(/(?<!\\)\|/).map((c) => cleanInline(c.replace(/\\\|/g, "|")).trim());
+      return trimmed
+        .split(/(?<!\\)\|/)
+        .map((c) => cleanInline(c.replace(/\\\|/g, "|")).replace(/[ \t]*\n[ \t]*/g, "\n").trim());
+    };
+    const textWidth = (str) => {
+      let w = 0;
+      for (const ch of String(str || "")) {
+        const cp = ch.codePointAt(0);
+        w += (cp >= 0x1100 && (
+          cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+          (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+          (cp >= 0xac00 && cp <= 0xd7a3) ||
+          (cp >= 0xf900 && cp <= 0xfaff) ||
+          (cp >= 0xfe10 && cp <= 0xfe6f) ||
+          (cp >= 0xff00 && cp <= 0xff60) ||
+          (cp >= 0xffe0 && cp <= 0xffe6) ||
+          (cp >= 0x20000 && cp <= 0x3fffd)
+        )) ? 2 : 1;
+      }
+      return w;
+    };
+    const indentRest = (val, pad) => String(val || "").replace(/\n/g, `\n${pad}`);
+    const hasSentencePunct = (str) => {
+      const noUrl = String(str || "").replace(/https?:\/\/\S+/g, "");
+      return /[。！？；，]/.test(noUrl) ||
+        /(?:,|;|[!?])(?:\s|$)/.test(noUrl) ||
+        /(?<![0-9.])\.(?:\s+|$)/.test(noUrl);
+    };
+    const isContrastHeaderPair = (a, b) => {
+      const x = String(a || "").trim();
+      const y = String(b || "").trim();
+      if (!x || !y) return false;
+      const leftRe = /^(?:改动?前|优化前|修改前|现状|原方案|旧方案|旧版|之前|优点|优势|正面|before|old|pros)(?:[\s（(].*)?$/i;
+      const rightRe = /^(?:改动?后|优化后|修改后|目标|新方案|新版|之后|缺点|劣势|不足|风险|反面|after|new|cons)(?:[\s（(].*)?$/i;
+      return leftRe.test(x) && rightRe.test(y);
+    };
+    const cleanLabelKey = (s) => String(s || "").replace(/[:：]+$/, "").trim();
+    const formatMetricsFence = (bodyLines) => {
+      const formatted = [];
+      for (const rawLine of bodyLines) {
+        const t = String(rawLine || "").trim().replace(/^[-*•]\s+/, "");
+        if (!t) continue;
+        if (/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(t)) continue;
+        let label = "", value = "", delta = "";
+        if (t.includes("|")) {
+          const parts = t.replace(/^\|/, "").replace(/\|$/, "")
+            .split(/(?<!\\)\|/)
+            .map((s) => cleanInline(s.replace(/\\\|/g, "|")).replace(/[ \t]*\n[ \t]*/g, " ").trim());
+          if (parts.length < 2) continue;
+          label = cleanLabelKey(parts[0]);
+          value = parts[1];
+          delta = parts.slice(2).filter(Boolean).join(" · ");
+        } else {
+          const cm = t.match(/^([^:：]+?)\s*[:：]\s*(.+)$/);
+          if (!cm) continue;
+          label = cleanLabelKey(cleanInline(cm[1]).replace(/[ \t]*\n[ \t]*/g, " "));
+          value = cleanInline(cm[2]).replace(/[ \t]*\n[ \t]*/g, " ").trim();
+        }
+        if (!label || !value) continue;
+        formatted.push(delta ? `• ${label}：${value}（${delta}）` : `• ${label}：${value}`);
+      }
+      return formatted.length ? formatted : null;
+    };
+    const formatStepsFence = (bodyLines) => {
+      const formatted = [];
+      for (const rawLine of bodyLines) {
+        const t = String(rawLine || "").trim();
+        if (!t) continue;
+        const sm = t.match(/^(?:(?:[-*•]|\d+[.)])\s+)?\[([xX~*! ])\]\s+(.+)$/);
+        if (!sm) continue;
+        const sig = sm[1];
+        const mark = (sig === "x" || sig === "X") ? "✓" : sig === "!" ? "!" : "•";
+        const parts = sm[2].trim()
+          .split(/(?<!\\)\|/)
+          .map((s) => cleanInline(s.replace(/\\\|/g, "|")).replace(/[ \t]*\n[ \t]*/g, " ").trim());
+        const title = parts[0] || "";
+        const note = parts.slice(1).filter(Boolean).join(" · ");
+        if (!title) continue;
+        formatted.push(note ? `${mark} ${cleanLabelKey(title) || title}：${note}` : `${mark} ${title}`);
+      }
+      return formatted.length ? formatted : null;
+    };
+    const formatTableBlock = (headerCells, bodyRows) => {
+      let colCount = headerCells.length;
+      for (const row of bodyRows) {
+        if (row.length > colCount) colCount = row.length;
+      }
+      while (colCount > 0 && !headerCells[colCount - 1] && bodyRows.every((r) => !r[colCount - 1])) {
+        colCount--;
+      }
+      const headers = headerCells.slice(0, colCount).map(cleanLabelKey);
+      const rows = bodyRows.filter((r) => r.slice(0, colCount).some(Boolean));
+      const res = [];
+      if (!rows.length) {
+        const nonEmptyHead = headers.filter(Boolean);
+        if (nonEmptyHead.length) res.push(nonEmptyHead.join(" · "));
+        return res;
+      }
+      if (colCount <= 1) {
+        for (const r of rows) {
+          const val = r[0] || "";
+          if (val) res.push(`• ${indentRest(val, "  ")}`);
+        }
+        return res;
+      }
+      if (colCount === 2) {
+        const h0 = headers[0] || "";
+        const h1 = headers[1] || "";
+        const hasTwoHeaders = Boolean(h0 && h1);
+        const useLabeledTwoCol = hasTwoHeaders && (
+          isContrastHeaderPair(h0, h1) ||
+          rows.some((r) => {
+            const c0 = r[0] || "";
+            const c1 = r[1] || "";
+            const w0 = textWidth(c0);
+            const w1 = textWidth(c1);
+            return c0.includes("\n") || c1.includes("\n") ||
+              hasSentencePunct(c0) || hasSentencePunct(c1) ||
+              /(?:：|:\s)/.test(cleanLabelKey(c0).replace(/https?:\/\/\S+/g, "")) ||
+              w0 > 20 || w1 > 28 || (w0 + w1) > 38;
+          })
+        );
+        for (const r of rows) {
+          const c0 = r[0] || "";
+          const c1 = r[1] || "";
+          if (useLabeledTwoCol) {
+            if (c0 && c1) {
+              res.push(`• ${h0}：${indentRest(c0, "  ")}`);
+              res.push(`  ${h1}：${indentRest(c1, "    ")}`);
+            } else if (c0) {
+              res.push(`• ${h0}：${indentRest(c0, "  ")}`);
+            } else if (c1) {
+              res.push(`• ${h1}：${indentRest(c1, "  ")}`);
+            }
+          } else {
+            const c0Meaningful = Boolean(c0) && !/^[-—–]+$/.test(c0);
+            if (c0Meaningful && c1) {
+              if (c0.includes("\n") || c1.includes("\n")) {
+                res.push(`• ${indentRest(c0, "  ")}`);
+                res.push(`  ${h1 ? `${h1}：` : ""}${indentRest(c1, h1 ? "    " : "  ")}`);
+              } else {
+                res.push(`• ${cleanLabelKey(c0) || c0}：${c1}`);
+              }
+            } else if (c0Meaningful) {
+              res.push(`• ${indentRest(c0, "  ")}`);
+            } else if (c1) {
+              res.push(h1 ? `• ${h1}：${indentRest(c1, "  ")}` : `• ${indentRest(c1, "  ")}`);
+            }
+          }
+        }
+        return res;
+      }
+      // 3+ column tables: primary first column with labeled remaining non-empty columns.
+      for (const r of rows) {
+        const primary = r[0] || "";
+        const details = [];
+        for (let k = 1; k < colCount; k++) {
+          const val = r[k] || "";
+          if (!val) continue;
+          const hdr = headers[k] || "";
+          details.push({ hdr, val });
+        }
+        if (!details.length) {
+          if (primary) res.push(`• ${indentRest(primary, "  ")}`);
+          continue;
+        }
+        const detailPairs = details.map((d) => (d.hdr ? `${d.hdr}：${d.val}` : d.val));
+        const inlineLine = primary
+          ? `• ${primary}（${detailPairs.join("；")}）`
+          : `• ${detailPairs.join("；")}`;
+        const isLongRow =
+          primary.includes("\n") ||
+          hasSentencePunct(primary) ||
+          details.some((d) => d.val.includes("\n") || hasSentencePunct(d.val) || textWidth(d.val) > 24) ||
+          textWidth(inlineLine) > 58;
+        if (!isLongRow) {
+          res.push(inlineLine);
+        } else if (primary) {
+          res.push(`• ${indentRest(primary, "  ")}`);
+          for (const d of details) {
+            res.push(d.hdr ? `  ${d.hdr}：${indentRest(d.val, "    ")}` : `  ${indentRest(d.val, "  ")}`);
+          }
+        } else {
+          for (let di = 0; di < details.length; di++) {
+            const d = details[di];
+            const prefix = di === 0 ? "• " : "  ";
+            const contPad = d.hdr ? (di === 0 ? "  " : "    ") : "  ";
+            res.push(d.hdr ? `${prefix}${d.hdr}：${indentRest(d.val, contPad)}` : `${prefix}${indentRest(d.val, contPad)}`);
+          }
+        }
+      }
+      return res;
     };
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
 
-      // Fenced code blocks (``` or ~~~): strip fence lines, preserve inner lines verbatim.
-      const fm = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (fm && !(fm[1][0] === "`" && fm[2].includes("`"))) {
-        const fenceCh = fm[1][0];
-        const fenceLen = fm[1].length;
+      // Fenced code blocks (backticks or tildes): format metrics/steps cleanly; preserve normal code verbatim.
+      const fm = line.match(/^( {0,3})(\x60{3,}|~{3,})(.*)$/);
+      if (fm && !(fm[2][0] === "\x60" && fm[3].includes("\x60"))) {
+        const fenceIndent = fm[1].length;
+        const fenceCh = fm[2][0];
+        const fenceLen = fm[2].length;
+        const fenceTag = String(fm[3] || "").trim().split(/[\s:{}]/)[0].toLowerCase().replace(/^language-/, "");
         const closeRe = new RegExp(`^ {0,3}${fenceCh}{${fenceLen},}[ \\t]*$`);
+        const bodyLines = [];
         let j = i + 1;
         while (j < lines.length && !closeRe.test(lines[j])) {
-          out.push(lines[j].replace(/[ \t]+$/, ""));
+          let cl = lines[j];
+          if (fenceIndent > 0) {
+            let strip = 0;
+            while (strip < fenceIndent && strip < cl.length && cl[strip] === " ") strip++;
+            cl = cl.slice(strip);
+          }
+          bodyLines.push(cl);
           j++;
+        }
+        let special = null;
+        if (fenceTag === "metrics") special = formatMetricsFence(bodyLines);
+        else if (fenceTag === "steps") special = formatStepsFence(bodyLines);
+        if (special) {
+          for (const fl of special) out.push(fl);
+        } else {
+          for (const bl of bodyLines) out.push(bl.replace(/[ \t]+$/, ""));
         }
         i = j;
         continue;
@@ -7292,15 +8187,16 @@
       // Markdown tables (header + separator + body rows).
       if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
         const headerCells = parseTableRow(line);
-        if (headerCells.some(Boolean)) out.push(headerCells.join(" | "));
+        const bodyRows = [];
         i += 2;
         while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
           if (!isTableSep(lines[i])) {
             const rowCells = parseTableRow(lines[i]);
-            if (rowCells.some(Boolean)) out.push(rowCells.join(" | "));
+            if (rowCells.some(Boolean)) bodyRows.push(rowCells);
           }
           i++;
         }
+        for (const tl of formatTableBlock(headerCells, bodyRows)) out.push(tl);
         i--;
         continue;
       }
@@ -8062,16 +8958,17 @@
       const isReceded = !isPending && !dismissedLocal.has(e.id) && !pickedReplyOpts.has(e.id)
         && (e.pick?.state === "receded" || optimisticallyReceded(e.id, allEntries));
       if (isPending || isReceded) {
+        const isSwitchCard = Array.isArray(e.switch_options) && e.switch_options.length > 0;
         const inDrawer = !!opts?.inDrawer;
         const isMobileTarget = !inDrawer && replyTo?.entry === e.id && replyTo?.mode === "supplement";
-        const inlineOpen = openInlineDecisionId === e.id && (inDrawer || !narrow());
+        const inlineOpen = !isSwitchCard && openInlineDecisionId === e.id && (inDrawer || !narrow());
         const savedDraft = getInlineDraft(e.id);
         const savedFiles = getInlineFiles(e.id);
-        const hasDraft = !inlineOpen && !isMobileTarget && (savedDraft.trim().length > 0 || savedFiles.length > 0);
+        const hasDraft = !isSwitchCard && !inlineOpen && !isMobileTarget && (savedDraft.trim().length > 0 || savedFiles.length > 0);
         const filesSig = savedFiles.length
           ? savedFiles.map((f) => `${f.id || ""}:${f.uploading ? 1 : 0}:${f.pct || 0}:${f.err || ""}:${f.thumb ? 1 : 0}`).join(",")
           : "";
-        return `dec|${curLang()}|${e.id}|${optList.join("\x1e")}|${isPending ? 1 : 0}|${isReceded ? 1 : 0}|${inDrawer ? 1 : 0}|${isMobileTarget ? 1 : 0}|${inlineOpen ? 1 : 0}|${hasDraft ? 1 : 0}|${filesSig}`;
+        return `dec|${curLang()}|${e.id}|sw:${isSwitchCard ? 1 : 0}|${optList.join("\x1e")}|${isPending ? 1 : 0}|${isReceded ? 1 : 0}|${inDrawer ? 1 : 0}|${isMobileTarget ? 1 : 0}|${inlineOpen ? 1 : 0}|${hasDraft ? 1 : 0}|${filesSig}`;
       }
       const res = resolveDecisionInfo(e, idx, allEntries);
       if (res) {
@@ -8090,6 +8987,14 @@
       const isReceded = !isPending && !dismissedLocal.has(e.id) && !pickedReplyOpts.has(e.id)
         && (e.pick?.state === "receded" || optimisticallyReceded(e.id, allEntries));
       if (isPending || isReceded) {
+        const switchOpts = Array.isArray(e.switch_options) && e.switch_options.length ? e.switch_options : null;
+        if (switchOpts) {
+          const recCls = isReceded ? " is-receded" : "";
+          return `<div class="decision-wrap is-switch-card${recCls}" data-decision="${esc(e.id)}"><div class="reply-opts is-switch-opts${recCls}" data-entry="${esc(e.id)}">${optList.map((o, i) => {
+            const dispOpt = curLang() === "en" ? locEv(o) : o;
+            return `<button type="button" class="reply-opt is-switch-opt${i === 0 ? " is-primary-switch" : ""}" data-opt="${esc(o)}" data-switch-opt-idx="${i}"><span class="reply-opt-txt">${esc(dispOpt)}</span></button>`;
+          }).join("")}</div></div>`;
+        }
         const inDrawer = !!opts?.inDrawer;
         const isMobileTarget = !inDrawer && replyTo?.entry === e.id && replyTo?.mode === "supplement";
         const inlineOpen = openInlineDecisionId === e.id && (inDrawer || !narrow());
@@ -8113,13 +9018,15 @@
         const lbl = isSuperseded ? tx("collie.receiptSuperseded", "已被新选项顶替")
           : isDismissed ? tx("collie.receiptDismissed", "已划掉")
           : isInPlaceCustom ? "" : isCustom ? tx("collie.receiptReplied", "已文字回复") : tx("collie.receiptPicked", "已选：");
-        const val = isSuperseded ? ""
+        const rawVal = isSuperseded ? ""
           : isDismissed ? tx("collie.receiptDismissedVal", "暂不处理")
           : isInPlaceCustom ? plainLine(res.text || "") : isCustom ? "" : (res.text || "");
+        const val = (e.tone === "quota-switch" && curLang() === "en" && rawVal && !isDismissed && !isSuperseded && !isCustom) ? locEv(rawVal) : rawVal;
         const atStr = res.at ? hhmm(res.at) : "";
         const origHtml = optList.map((o) => {
           const hit = !isDismissed && !isSuperseded && !isCustom && o === res.text;
-          return `<span class="rr-orig-opt${hit ? " is-picked" : ""}">${hit ? "✓ " : ""}${esc(o)}</span>`;
+          const oDisp = (e.tone === "quota-switch" && curLang() === "en") ? locEv(o) : o;
+          return `<span class="rr-orig-opt${hit ? " is-picked" : ""}">${hit ? "✓ " : ""}${esc(oDisp)}</span>`;
         }).join("");
         const lblHtml = lbl ? `<span class="rr-lbl">${esc(lbl)}</span>` : "";
         const valHtml = val ? `<span class="rr-val">${esc(val)}</span>` : "";
@@ -9119,6 +10026,7 @@
       if (e.in_place) h = Math.imul(h ^ 47, 16777619);
       if (e.picked || e.resolved || e.dismissed) h = Math.imul(h ^ 43, 16777619);
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
+      if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
       if (e.pick) {
         h = fnvHashStr(h, e.pick.state || "");
         h = fnvHashStr(h, e.pick.text || "");
@@ -9129,6 +10037,7 @@
         h = fnvHashStr(h, e.files.join("\x1f"));
       }
       if (Array.isArray(e.options)) h = Math.imul(h ^ (e.options.length + 53), 16777619);
+      if (Array.isArray(e.switch_options)) h = Math.imul(h ^ (e.switch_options.length + 71), 16777619);
       if (e.text) {
         const s = e.text, len = s.length;
         h = Math.imul(h ^ len, 16777619);
@@ -9277,6 +10186,32 @@
     return fp;
   }
   const isPeerRef = (raw) => typeof raw === "string" && (raw.startsWith("peer:") || raw.startsWith("peer-req:"));
+  function parsePeerRef(raw) {
+    if (typeof raw !== "string" || !raw.startsWith("peer:")) return null;
+    const rest = raw.slice(5);
+    if (!rest) return null;
+    const idx = rest.indexOf(":");
+    const peerId = (idx >= 0 ? rest.slice(0, idx) : rest).trim();
+    const topicId = idx >= 0 ? rest.slice(idx + 1).trim() : "";
+    return peerId ? { peerId, topicId } : null;
+  }
+  function extractPeerNameFromEventText(text) {
+    const s = String(text || "").trim();
+    if (!s) return "";
+    let m = /^已发(?:协查|协助|交接|知会|回信|回执)给\s*(.+?)(?:（[^）]*）)?\s*[：:]/.exec(s);
+    if (m && m[1]) return m[1].trim();
+    m = /^(?:Sent\s+(?:ask|assist|FYI|reply|ack)\s+to)\s+(.+?)(?:\s*\([^)]*\))?\s*:/i.exec(s);
+    if (m && m[1]) return m[1].trim();
+    m = /^(.+?)\s*(?:发来(?:协查|协助|交接|知会|回信|回执)|回执)(?:（[^）]*）)?\s*[：:]/.exec(s);
+    if (m && m[1]) return m[1].trim();
+    m = /^(.+?)\s+(?:sent\s+an?\s+(?:ask|assist|FYI|reply|ack)|acknowledged)/i.exec(s);
+    if (m && m[1]) return m[1].trim();
+    m = /^已通过\s*(.+?)\s*的好狗友申请/.exec(s);
+    if (m && m[1]) return m[1].trim();
+    m = /^(.+?)\s*已通过你的好狗友申请/.exec(s);
+    if (m && m[1]) return m[1].trim();
+    return "";
+  }
   const peerThreadKey = (raw) => {
     const s = typeof raw === "string" ? raw.trim() : "";
     if (!s.startsWith("peer:")) return "";
@@ -10289,7 +11224,7 @@
       if (keepSnap) keepSnap.atBottom = false;
     }
     dismissedLocal.add(id);
-    markTopicReadByEntryId(id, chatEntries(), { skipRender: true });
+    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
     if (replyTo?.entry === id) setReply(null);
     renderSide();
     if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
@@ -10324,7 +11259,7 @@
     const added = [];
     for (const id of targets) {
       dismissedLocal.add(id);
-      markTopicReadByEntryId(id, chatEntries(), { skipRender: true });
+      markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
       added.push(id);
       if (replyTo?.entry === id) setReply(null);
       if (openInlineDecisionId === id) {
@@ -10349,7 +11284,7 @@
 
   // Older chat, loaded a page at a time when you ask: the hub only sends the
   // latest 200 lines. olderMore: whether there is more before that.
-  let older = [], olderMore = null, olderBusy = false, olderShowRow = false, olderRowTimer = 0, superScrollRAF = 0;
+  let older = [], olderMore = null, olderBusy = false, olderBgFetch = false, olderShowRow = false, olderRowTimer = 0, superScrollRAF = 0;
   let _chatEntriesCache = null;
   let _lastRenderedSuperEntries = null;
   function findChatEntryById(id) {
@@ -10444,12 +11379,23 @@
   }
   // More before what is shown? Until asked, guess from a full page.
   const canLoadOlder = () => olderMore ?? !!sup.earlier;
+  function showOlderRowIfAtTop(keepPos = true) {
+    if (!olderBusy || olderShowRow || olderBgFetch) return;
+    const scroller = $("#super-thread")?.parentElement || null;
+    if (scroller && scroller.scrollTop > 80) return;
+    olderShowRow = true;
+    const snap = keepPos && scroller
+      ? (collieLayoutLock?.snap || { ...captureColliePos(scroller), useFromBottom: true })
+      : null;
+    renderSuper(snap ? { restore: snap, once: true } : undefined);
+  }
   async function loadOlder(keepPos = true, untilId = "") {
     const first = chatEntries().find((e) => e.id);
     if (olderBusy || !first) return false;
     const scroller = $("#super-thread")?.parentElement || null;
     const bgFetch = !!(keepPos && untilId);
     olderBusy = true;
+    olderBgFetch = bgFetch;
     olderShowRow = false;
     clearTimeout(olderRowTimer);
     olderRowTimer = 0;
@@ -10457,17 +11403,10 @@
       // Only show the top "加载中…" row if a slow fetch is still pending when
       // the user is actually at the top edge; silent prefetching above the
       // viewport avoids an unnecessary mid-scroll DOM shift and scrollTop write.
-      const showEarlierRowNow = () => {
+      olderRowTimer = setTimeout(() => {
         olderRowTimer = 0;
-        if (!olderBusy || olderShowRow || bgFetch) return;
-        if (scroller && scroller.scrollTop > 80) return;
-        olderShowRow = true;
-        const snap = keepPos && scroller
-          ? (collieLayoutLock?.snap || { ...captureColliePos(scroller), useFromBottom: true })
-          : null;
-        renderSuper(snap ? { restore: snap, once: true } : undefined);
-      };
-      olderRowTimer = setTimeout(showEarlierRowNow, !scroller || scroller.scrollTop <= 40 ? 120 : 180);
+        showOlderRowIfAtTop(keepPos);
+      }, !scroller || scroller.scrollTop <= 40 ? 90 : 160);
     }
     let added = false;
     try {
@@ -10490,6 +11429,7 @@
     const hadRow = olderShowRow;
     olderShowRow = false;
     olderBusy = false;
+    olderBgFetch = false;
     if (!added && !hadRow) {
       return false;
     }
@@ -10500,7 +11440,8 @@
       ? (collieLayoutLock?.snap || { ...captureColliePos(scroller), useFromBottom: true })
       : null;
     if (!bgFetch || added) {
-      renderSuper(finalSnap ? { restore: finalSnap, once: true } : { noEnterAnim: true });
+      const earlierPrepend = added && !bgFetch;
+      renderSuper(finalSnap ? { restore: finalSnap, once: true, earlierPrepend } : { noEnterAnim: true, earlierPrepend });
     }
     return added;
   }
@@ -11634,9 +12575,11 @@
     const reBtn = actsEl.querySelector?.(".re-btn[data-re]");
     const copyBtn = actsEl.querySelector?.("[data-copy]");
     const clapBtn = actsEl.querySelector?.(".clap-btn[data-clap]");
+    const downvoteBtn = actsEl.querySelector?.(".downvote-btn[data-downvote]");
+    const dvNoteBtn = actsEl.querySelector?.(".dv-note-btn[data-dv-note]");
     const pinBtn = actsEl.querySelector?.(".pin-btn[data-pin]");
     if (!reBtn || reBtn.parentNode !== actsEl || reBtn.dataset?.re !== item.entryId) return false;
-    if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !pinBtn || pinBtn.parentNode !== actsEl) return false;
+    if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl || !pinBtn || pinBtn.parentNode !== actsEl) return false;
 
     const oldCopyOpenBtn = actsEl.querySelector?.(".copy-open-btn");
     const wantCopyOpenTarget = item.hasCoCheck ? null : item.copyOpenTarget;
@@ -11663,6 +12606,7 @@
     }
 
     applyClapBtnState(clapBtn, item.claps);
+    applyDownvoteBtnState(downvoteBtn, !!item.downvoted, !!item.dvNote, dvNoteBtn);
 
     const copyLbl = tx("common.copy", "复制");
     if (copyBtn.getAttribute?.("title") !== copyLbl) {
@@ -11794,6 +12738,7 @@
     if (freshFoot && freshFoot.nextElementSibling) return null;
 
     if (typeof onBeforeMutate === "function") onBeforeMutate();
+    if (typeof el._finishEnter === "function") el._finishEnter();
 
     if (el.className !== fresh.className) el.className = fresh.className;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
@@ -11913,7 +12858,7 @@
     if (item.entryId !== undefined) el._collieEntryId = item.entryId;
     return { layoutChanged: true };
   }
-  function promoteCollieNodeInPlace(el, item, onBeforeMutate) {
+  function promoteCollieNodeInPlace(el, item, onBeforeMutate, onCaptureFlip) {
     const msgEl = el.querySelector?.(".msg.assistant");
     if (!msgEl) return null;
     const prevPinned = !!el.classList?.contains("is-pinned");
@@ -11925,7 +12870,7 @@
       || (item.inPlaceHtml !== undefined && el._collieInPlaceHtml !== item.inPlaceHtml)
       || (item.optsSig !== undefined ? el._collieOptsSig !== item.optsSig : (item.optsHtml !== undefined && el._collieOptsHtml !== item.optsHtml));
     if (mayLayoutMutate && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `say${item.cont ? " cont" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}`;
+    const nextCls = `say${item.cont ? " cont" : ""}${item.pinned ? " is-pinned" : ""}${item.claps > 0 ? " has-claps" : ""}${item.downvoted ? " has-downvote" : ""}${item.copyOpenUrl ? " has-copy-open" : ""}${item.hasCoCheck ? " has-co-check" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (prevCont !== !!item.cont) {
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
@@ -11977,9 +12922,14 @@
           if (patched) {
             if (patched.layoutChanged) layoutChanged = true;
           } else {
-            if (oldOpts && oldOpts.parentNode === msgEl) msgEl.replaceChild(newOpts, oldOpts);
-            else if (beforeEl && beforeEl.parentNode === msgEl) msgEl.insertBefore(newOpts, beforeEl);
-            else msgEl.appendChild(newOpts);
+            if (oldOpts && oldOpts.parentNode === msgEl) {
+              if (typeof onCaptureFlip === "function") onCaptureFlip(el, oldOpts, newOpts);
+              msgEl.replaceChild(newOpts, oldOpts);
+            } else if (beforeEl && beforeEl.parentNode === msgEl) {
+              msgEl.insertBefore(newOpts, beforeEl);
+            } else {
+              msgEl.appendChild(newOpts);
+            }
             layoutChanged = true;
           }
         }
@@ -12069,23 +13019,222 @@
     el._collieKey = item.key;
     return { layoutChanged: false };
   }
+  const CM_SHORT_MAX_CHARS = 120;
+  const CM_SHORT_MIN_DUR_MS = 680;
+  const CM_SHORT_MID_DUR_MS = 720;
+  const CM_SHORT_MAX_DUR_MS = 750;
+  const CM_LIST_MAX_STAGGER = 8;
+  const CM_BLOCK_DUR_MS = 600;
+  const CM_LINE_DUR_MS = 560;
+  const CM_LONG_SINGLE_DUR_MS = 750;
+  const CM_RICH_DUR_MS = 280;
+  const CM_OPT_DUR_MS = 260;
+  const CM_MAX_DELAY_MS = 960;
+  const CM_OPT_MAX_DELAY_MS = 240;
+  const CM_MAX_TOTAL_MS = 1560;
+  const CM_OPT_FLIP_DUR_MS = 240;
+  const CM_OPT_FLIP_CURVE = "cubic-bezier(0.22, 1, 0.36, 1)";
+  const CM_RICH_TAGS = new Set(["PRE", "TABLE", "FIGURE", "IMG", "SVG", "DETAILS"]);
+  const CM_RICH_CLASSES = [
+    "code-block", "md-code", "md-table", "md-table-card", "md-math-block",
+    "rv-card", "md-metrics", "md-steps", "thumbs", "md-img-btn", "snap-card", "artifact-chips",
+    "file-gallery-wrap", "file-gallery", "md-gallery", "att-video-wrap", "att-video-card", "msg-files",
+    "md-callout", "md-fold", "mem-ins-card",
+  ];
+
+  function isExpandableRevealList(el) {
+    if (!el || (el.tagName !== "UL" && el.tagName !== "OL")) return false;
+    if (el.classList?.contains("md-steps") || el.classList?.contains("md-metrics")) return false;
+    let liCount = 0;
+    for (const ch of (el.children || [])) {
+      if (ch.tagName === "LI") liCount++;
+    }
+    return liCount > 0;
+  }
+  function isRichRevealBlock(el) {
+    if (!el) return false;
+    if (CM_RICH_TAGS.has(el.tagName)) return true;
+    const cl = el.classList;
+    if (!cl || typeof cl.contains !== "function") return false;
+    for (let i = 0; i < CM_RICH_CLASSES.length; i++) {
+      if (cl.contains(CM_RICH_CLASSES[i])) return true;
+    }
+    return false;
+  }
+  function isInteractiveRevealBlock(el) {
+    return !!(el?.classList?.contains("decision-wrap") || el?.classList?.contains("reply-opts") || el?.classList?.contains("reply-receipt"));
+  }
+  function isFooterRevealBlock(el) {
+    return !!(el?.classList?.contains("msg-foot") || el?.classList?.contains("inplace-receipts"));
+  }
+  function isChromeRevealBlock(el) {
+    return !!(el?.classList?.contains("pin-ind") || el?.classList?.contains("src-badge") || el?.classList?.contains("re"));
+  }
+  function stripSuperEnterStyles(rowEl) {
+    rowEl.removeAttribute?.("data-enter");
+    const msgEl = rowEl.querySelector?.(".msg.assistant");
+    if (msgEl?.children) {
+      for (const ch of msgEl.children) {
+        ch.style?.removeProperty?.("--sibling-index");
+        ch.style?.removeProperty?.("--cm-delay");
+        ch.style?.removeProperty?.("--cm-dur");
+        if (ch.hasAttribute?.("data-cm-list")) {
+          ch.removeAttribute("data-cm-list");
+          for (const li of (ch.children || [])) {
+            li.style?.removeProperty?.("--cm-delay");
+            li.style?.removeProperty?.("--cm-dur");
+          }
+        }
+      }
+    }
+  }
   function clearSuperEnterMarks(box) {
     if (!box || typeof box.querySelectorAll !== "function") return;
     for (const el of box.querySelectorAll("[data-enter]")) {
+      if (typeof el._finishEnter === "function") {
+        el._finishEnter();
+        continue;
+      }
       if (el._enterTimer) { clearTimeout(el._enterTimer); el._enterTimer = 0; }
       if (el._enterOnEnd && typeof el.removeEventListener === "function") {
         el.removeEventListener("animationend", el._enterOnEnd);
         el._enterOnEnd = null;
       }
-      el.removeAttribute?.("data-enter");
-      const msgEl = el.querySelector?.(".msg.assistant");
-      if (msgEl?.children) {
-        for (const ch of msgEl.children) ch.style?.removeProperty?.("--sibling-index");
+      if (el._enterOnTap && typeof el.removeEventListener === "function") {
+        el.removeEventListener("click", el._enterOnTap, true);
+        el._enterOnTap = null;
       }
+      stripSuperEnterStyles(el);
     }
   }
+  function cancelSuperRowFlip(el) {
+    if (!el) return;
+    if (el._cmFlipTimer) { clearTimeout(el._cmFlipTimer); el._cmFlipTimer = 0; }
+    if (el._cmFlipOnEnd && typeof el.removeEventListener === "function") {
+      el.removeEventListener("transitionend", el._cmFlipOnEnd);
+      el._cmFlipOnEnd = null;
+    }
+    el._cmFlipCleanup = null;
+    if (el.style) {
+      el.style.transition = "";
+      el.style.transform = "";
+      el.style.removeProperty?.("transition");
+      el.style.removeProperty?.("transform");
+    }
+    if (el.dataset) delete el.dataset.cmFlip;
+  }
+  function clearSuperFlipMarks(box) {
+    if (!box || typeof box.querySelectorAll !== "function") return;
+    for (const el of box.querySelectorAll("[data-cm-flip]")) {
+      cancelSuperRowFlip(el);
+    }
+  }
+  function captureOptCollapseFlip(box, scroller, rowEl, oldOptsEl, newOptsEl) {
+    if (!box || !scroller || !rowEl || !oldOptsEl || !newOptsEl) return null;
+    if (prefersReducedMotion() || document.hidden) return null;
+    if (rowEl.parentNode !== box || !rowEl.nextElementSibling) return null;
+    const isOptToReceipt = !!(
+      (oldOptsEl.classList?.contains("decision-wrap") || oldOptsEl.classList?.contains("reply-opts"))
+      && newOptsEl.classList?.contains("reply-receipt")
+    );
+    if (!isOptToReceipt) return null;
+    if (typeof scroller.getBoundingClientRect !== "function" || typeof oldOptsEl.getBoundingClientRect !== "function") return null;
+    const sr = scroller.getBoundingClientRect();
+    if (!sr || sr.height <= 0) return null;
+    const oldRect = oldOptsEl.getBoundingClientRect();
+    const oldHeight = (oldRect && oldRect.height > 0) ? oldRect.height : (oldOptsEl.offsetHeight || 0);
+    if (oldHeight < 20) return null;
+    const lookaheadBottom = sr.bottom + Math.max(oldHeight, 180) + 40;
+    const followers = [];
+    let sib = rowEl.nextElementSibling;
+    while (sib) {
+      if (typeof sib.getBoundingClientRect === "function") {
+        const r = sib.getBoundingClientRect();
+        if (r.top >= lookaheadBottom) break;
+        if (r.bottom > sr.top - 40) {
+          followers.push({ el: sib, beforeTop: r.top });
+        }
+      }
+      sib = sib.nextElementSibling;
+    }
+    if (!followers.length) return null;
+    for (let i = 0; i < followers.length; i++) {
+      if (typeof followers[i].el._cmFlipCleanup === "function") followers[i].el._cmFlipCleanup();
+    }
+    return { rowEl, newOptsEl, oldHeight, followers };
+  }
+  function playOptCollapseFlips(box, scroller, flips) {
+    if (!box || !scroller || !flips || !flips.length) return 0;
+    if (prefersReducedMotion() || document.hidden) return 0;
+    if (typeof scroller.getBoundingClientRect !== "function") return 0;
+    const sr = scroller.getBoundingClientRect();
+    if (!sr || sr.height <= 0) return 0;
+    const byEl = new Map();
+    for (let i = 0; i < flips.length; i++) {
+      const f = flips[i];
+      if (!f || !f.rowEl || f.rowEl.parentNode !== box || !f.newOptsEl) continue;
+      const newRect = typeof f.newOptsEl.getBoundingClientRect === "function" ? f.newOptsEl.getBoundingClientRect() : null;
+      const newHeight = (newRect && newRect.height > 0) ? newRect.height : (f.newOptsEl.offsetHeight || 0);
+      const heightDrop = f.oldHeight - newHeight;
+      if (heightDrop < 8) continue;
+      for (let j = 0; j < f.followers.length; j++) {
+        const item = f.followers[j];
+        const prev = byEl.get(item.el);
+        if (prev) {
+          prev.maxDrop += heightDrop;
+        } else {
+          byEl.set(item.el, { el: item.el, beforeTop: item.beforeTop, maxDrop: heightDrop });
+        }
+      }
+    }
+    if (!byEl.size) return 0;
+    const active = [];
+    for (const info of byEl.values()) {
+      const el = info.el;
+      if (el.parentNode !== box || typeof el.getBoundingClientRect !== "function") continue;
+      const r = el.getBoundingClientRect();
+      if (r.bottom < sr.top - 40 || r.top > sr.bottom + 40) continue;
+      const rawDy = info.beforeTop - r.top;
+      const dy = Math.min(rawDy, info.maxDrop + 8);
+      if (dy < 2) continue;
+      active.push({ el, dy });
+    }
+    if (!active.length) return 0;
+    for (let i = 0; i < active.length; i++) {
+      const { el, dy } = active[i];
+      cancelSuperRowFlip(el);
+      if (el.dataset) el.dataset.cmFlip = "1";
+      el.style.transition = "none";
+      el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
+    }
+    void box.offsetHeight;
+    for (let i = 0; i < active.length; i++) {
+      const { el } = active[i];
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        cancelSuperRowFlip(el);
+      };
+      el._cmFlipCleanup = finish;
+      if (typeof el.addEventListener === "function") {
+        const onEnd = (ev) => {
+          if (ev && ev.target && ev.target !== el) return;
+          if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+          finish();
+        };
+        el._cmFlipOnEnd = onEnd;
+        el.addEventListener("transitionend", onEnd);
+      }
+      el._cmFlipTimer = setTimeout(finish, CM_OPT_FLIP_DUR_MS + 60);
+      el.style.transition = `transform ${CM_OPT_FLIP_DUR_MS}ms ${CM_OPT_FLIP_CURVE}`;
+      el.style.transform = "translate3d(0, 0, 0)";
+    }
+    return active.length;
+  }
   function armSuperRowEnter(rowEl, role) {
-    if (!rowEl || !rowEl.dataset) return false;
+    if (!rowEl || !rowEl.dataset || prefersReducedMotion()) return false;
+    if (typeof rowEl._finishEnter === "function") rowEl._finishEnter();
     let mode = "";
     let fallbackMs = 260;
     let lastTarget = null;
@@ -12096,26 +13245,116 @@
     } else if (role === "collie") {
       const msgEl = rowEl.querySelector?.(".msg.assistant");
       const contentChildren = [];
+      const seqUnits = [];
+      const expandedLists = [];
+      const optBlocks = [];
+      const footBlocks = [];
+      let bodyTextLen = 0;
+      let hasMultiLi = false;
       if (msgEl?.children) {
         for (const ch of msgEl.children) {
           if (ch.classList?.contains("msg-acts")) continue;
           contentChildren.push(ch);
+          if (isInteractiveRevealBlock(ch)) {
+            optBlocks.push(ch);
+            continue;
+          }
+          if (isFooterRevealBlock(ch)) {
+            footBlocks.push(ch);
+            continue;
+          }
+          if (!isChromeRevealBlock(ch)) {
+            bodyTextLen += String(ch.textContent || "").trim().length;
+          }
+          if (isExpandableRevealList(ch)) {
+            const lis = [...(ch.children || [])].filter((n) => n.tagName === "LI");
+            if (lis.length >= 2) hasMultiLi = true;
+            if (lis.length > 0) {
+              expandedLists.push(ch);
+              const capped = lis.slice(0, CM_LIST_MAX_STAGGER);
+              const overflow = lis.slice(CM_LIST_MAX_STAGGER);
+              for (let j = 0; j < capped.length; j++) {
+                seqUnits.push({
+                  el: capped[j],
+                  isTopLevel: false,
+                  isListItem: true,
+                  overflowLis: j === capped.length - 1 ? overflow : null,
+                });
+              }
+              continue;
+            }
+          }
+          seqUnits.push({ el: ch, isTopLevel: true, isListItem: false, overflowLis: null });
         }
       }
-      const isShort = contentChildren.length <= 1;
+      const shortProseDur = bodyTextLen <= 36 ? CM_SHORT_MIN_DUR_MS
+        : bodyTextLen <= 80 ? CM_SHORT_MID_DUR_MS
+        : CM_SHORT_MAX_DUR_MS;
+      const isShort = contentChildren.length <= 1 && !hasMultiLi && bodyTextLen <= CM_SHORT_MAX_CHARS;
       mode = isShort ? "collie-short" : "collie";
-      fallbackMs = isShort ? 280 : 450;
-      if (!isShort && !supportsSiblingIndex() && msgEl?.children) {
-        let idx = 0;
-        for (const ch of msgEl.children) {
-          if (ch.classList?.contains("msg-acts")) continue;
-          ch.style?.setProperty?.("--sibling-index", String(Math.min(idx, 4)));
-          idx++;
+      if (isShort) {
+        const singleEl = contentChildren[0] || null;
+        const shortNonProse = singleEl && (isRichRevealBlock(singleEl) || isInteractiveRevealBlock(singleEl) || isFooterRevealBlock(singleEl) || isChromeRevealBlock(singleEl));
+        const durMs = shortNonProse ? CM_RICH_DUR_MS : shortProseDur;
+        if (singleEl && !shortNonProse) singleEl.style?.setProperty?.("--cm-dur", `${durMs}ms`);
+        fallbackMs = durMs + 120;
+        lastTarget = singleEl || msgEl || rowEl;
+      } else {
+        const slotCount = Math.max(1, seqUnits.length);
+        const stepMs = slotCount <= 3 ? 150
+          : slotCount <= 6 ? 135
+          : slotCount <= 9 ? 115
+          : slotCount <= 12 ? 95
+          : 80;
+        let maxDelayMs = 0;
+        let maxEndMs = 0;
+        const needSiblingIdx = !supportsSiblingIndex();
+        let topIdx = 0;
+        for (let i = 0; i < seqUnits.length; i++) {
+          const u = seqUnits[i];
+          const nonProse = !u.isListItem && (isRichRevealBlock(u.el) || isChromeRevealBlock(u.el));
+          const durMs = nonProse ? CM_RICH_DUR_MS
+            : u.isListItem ? CM_LINE_DUR_MS
+            : slotCount === 1 ? (bodyTextLen <= CM_SHORT_MAX_CHARS ? shortProseDur : CM_LONG_SINGLE_DUR_MS)
+            : CM_BLOCK_DUR_MS;
+          const delayMs = Math.min(i * stepMs, CM_MAX_DELAY_MS, Math.max(0, CM_MAX_TOTAL_MS - durMs));
+          u.el.style?.setProperty?.("--cm-delay", `${delayMs}ms`);
+          if (!nonProse && !u.isListItem && slotCount === 1) {
+            u.el.style?.setProperty?.("--cm-dur", `${durMs}ms`);
+          }
+          if (needSiblingIdx && u.isTopLevel) {
+            u.el.style?.setProperty?.("--sibling-index", String(Math.min(topIdx, 15)));
+          }
+          if (u.isTopLevel) topIdx++;
+          if (u.overflowLis && u.overflowLis.length) {
+            for (const ov of u.overflowLis) ov.style?.setProperty?.("--cm-delay", `${delayMs}ms`);
+          }
+          if (delayMs > maxDelayMs) maxDelayMs = delayMs;
+          const endMs = delayMs + durMs;
+          if (endMs >= maxEndMs) {
+            maxEndMs = endMs;
+            lastTarget = u.el;
+          }
         }
+        for (const listEl of expandedLists) {
+          listEl.setAttribute?.("data-cm-list", "1");
+        }
+        for (const optEl of optBlocks) {
+          const optDelay = Math.min(seqUnits.length * stepMs, CM_OPT_MAX_DELAY_MS);
+          optEl.style?.setProperty?.("--cm-delay", `${optDelay}ms`);
+          const optEndMs = optDelay + CM_OPT_DUR_MS;
+          if (!lastTarget || optEndMs > maxEndMs) {
+            maxEndMs = Math.max(maxEndMs, optEndMs);
+            lastTarget = optEl;
+          }
+        }
+        for (const footEl of footBlocks) {
+          const fDelay = Math.min(maxDelayMs, CM_OPT_MAX_DELAY_MS);
+          footEl.style?.setProperty?.("--cm-delay", `${fDelay}ms`);
+        }
+        if (!lastTarget) lastTarget = contentChildren[contentChildren.length - 1] || msgEl || rowEl;
+        fallbackMs = Math.min(CM_MAX_TOTAL_MS + 140, Math.max(360, maxEndMs + 120));
       }
-      lastTarget = isShort
-        ? (contentChildren[0] || msgEl || rowEl)
-        : (contentChildren[Math.min(contentChildren.length - 1, 4)] || msgEl || rowEl);
     } else {
       return false;
     }
@@ -12129,14 +13368,14 @@
         rowEl.removeEventListener("animationend", rowEl._enterOnEnd);
         rowEl._enterOnEnd = null;
       }
-      rowEl.removeAttribute?.("data-enter");
-      if (role === "collie") {
-        const msgEl = rowEl.querySelector?.(".msg.assistant");
-        if (msgEl?.children) {
-          for (const ch of msgEl.children) ch.style?.removeProperty?.("--sibling-index");
-        }
+      if (rowEl._enterOnTap && typeof rowEl.removeEventListener === "function") {
+        rowEl.removeEventListener("click", rowEl._enterOnTap, true);
+        rowEl._enterOnTap = null;
       }
+      rowEl._finishEnter = null;
+      stripSuperEnterStyles(rowEl);
     };
+    rowEl._finishEnter = cleanup;
     if (typeof rowEl.addEventListener === "function") {
       const onEnd = (ev) => {
         if (!ev?.animationName || !String(ev.animationName).startsWith("cm-")) return;
@@ -12154,6 +13393,13 @@
       };
       rowEl._enterOnEnd = onEnd;
       rowEl.addEventListener("animationend", onEnd);
+      if (role === "collie") {
+        // Tap/click anywhere on the revealing message body to fast-forward & settle immediately
+        // without blocking interactive clicks (--opt, links, buttons).
+        const onTap = () => { cleanup(); };
+        rowEl._enterOnTap = onTap;
+        rowEl.addEventListener("click", onTap, true);
+      }
     }
     if (rowEl._enterTimer) clearTimeout(rowEl._enterTimer);
     rowEl._enterTimer = setTimeout(cleanup, fallbackMs);
@@ -12170,7 +13416,7 @@
       }
     };
     const stats = box._colliePatchStats || (box._colliePatchStats = {
-      renders: 0, fullRebuilds: 0, lastAdded: 0, lastUpdated: 0, lastRemoved: 0, lastReused: 0, lastAnimated: 0, lastMs: 0,
+      renders: 0, fullRebuilds: 0, lastAdded: 0, lastUpdated: 0, lastRemoved: 0, lastReused: 0, lastAnimated: 0, lastEarlierAnimated: 0, lastMs: 0,
     });
     stats.renders++;
     let nodeMap = box._collieNodes;
@@ -12182,9 +13428,9 @@
       if (!items.length) {
         while (box.firstChild) box.removeChild(box.firstChild);
         stats.fullRebuilds++;
-        stats.lastAdded = stats.lastUpdated = stats.lastRemoved = stats.lastReused = stats.lastAnimated = 0;
+        stats.lastAdded = stats.lastUpdated = stats.lastRemoved = stats.lastReused = stats.lastAnimated = stats.lastEarlierAnimated = 0;
         stats.lastMs = performance.now() - t0;
-        return { mutated: true, added: 0, updated: 0, removed: 0, reused: 0, animated: 0, fullRebuild: true, layoutChanged: true };
+        return { mutated: true, added: 0, updated: 0, removed: 0, reused: 0, animated: 0, earlierAnimated: 0, fullRebuild: true, layoutChanged: true };
       }
       const frag = document.createDocumentFragment();
       if (items.length > 16) {
@@ -12244,12 +13490,19 @@
       box.appendChild(frag);
       stats.fullRebuilds++;
       stats.lastAdded = items.length;
-      stats.lastUpdated = stats.lastRemoved = stats.lastReused = stats.lastAnimated = 0;
+      stats.lastUpdated = stats.lastRemoved = stats.lastReused = stats.lastAnimated = stats.lastEarlierAnimated = 0;
       stats.lastMs = performance.now() - t0;
-      return { mutated: true, added: items.length, updated: 0, removed: 0, reused: 0, animated: 0, fullRebuild: true, layoutChanged: true };
+      return { mutated: true, added: items.length, updated: 0, removed: 0, reused: 0, animated: 0, earlierAnimated: 0, fullRebuild: true, layoutChanged: true };
     }
 
-    let added = 0, updated = 0, removed = 0, reused = 0, moved = 0, animated = 0, layoutChanged = false;
+    let added = 0, updated = 0, removed = 0, reused = 0, moved = 0, animated = 0, earlierAnimated = 0, layoutChanged = false;
+    const optCollapseFlips = [];
+    const onCaptureFlip = opts.allowOptFlip && opts.scroller
+      ? (rowEl, oldOptsEl, newOptsEl) => {
+          const rec = captureOptCollapseFlip(box, opts.scroller, rowEl, oldOptsEl, newOptsEl);
+          if (rec) optCollapseFlips.push(rec);
+        }
+      : null;
     const nextKeys = new Set();
     for (let i = 0; i < items.length; i++) {
       const k = items[i].key;
@@ -12285,6 +13538,7 @@
     let cursor = box.firstElementChild;
     let pendingNew = null;
     const tailCandidates = [];
+    const prependCandidates = [];
     const flushFrag = () => {
       if (!pendingNew || !pendingNew.length) return;
       noteLayoutMutate();
@@ -12305,6 +13559,9 @@
         if (isTailAppend && (it.role === "user" || it.role === "collie")) {
           const alreadyAnimated = superAnimatedKeys.has(it.key) || !!(it.entryId && superAnimatedKeys.has(it.entryId));
           tailCandidates.push({ el, it, alreadyAnimated });
+        } else if (!isTailAppend && opts.earlierPrepend && it.key !== "__earlier__"
+          && (it.role === "user" || it.role === "collie" || it.role === "event" || el.classList?.contains?.("day-sep"))) {
+          prependCandidates.push(el);
         }
         markSuperAnimatedKey(it.key);
         if (it.entryId) markSuperAnimatedKey(it.entryId);
@@ -12351,7 +13608,7 @@
         } else if (it.canPromoteInPlace && el._collieMsgSig && el._collieMsgSig === it.msgSig) {
           promoted = promoteUserNodeInPlace(el, it, noteLayoutMutate);
         } else if (it.canPromoteCollieInPlace && el._collieMsgSig && el._collieMsgSig === it.msgSig) {
-          promoted = promoteCollieNodeInPlace(el, it, noteLayoutMutate);
+          promoted = promoteCollieNodeInPlace(el, it, noteLayoutMutate, onCaptureFlip);
         } else if (it.canPromoteEventInPlace && el._collieMsgSig && el._collieMsgSig === it.msgSig) {
           promoted = promoteEventInPlace(el, it);
         } else if (it.canPromoteCollieInPlace) {
@@ -12406,11 +13663,22 @@
       cursor = next;
       removed++;
     }
-    if (opts.allowEnterAnim && tailCandidates.length > 0 && tailCandidates.length <= 2) {
+    let tailCollieEl = null;
+    if (tailCandidates.length > 0 && tailCandidates.length <= 2) {
       for (const cand of tailCandidates) {
-        if (!cand.alreadyAnimated && armSuperRowEnter(cand.el, cand.it.role)) {
+        if (!cand.alreadyAnimated && cand.it.role === "collie" && !tailCollieEl) {
+          tailCollieEl = cand.el;
+        }
+        if (opts.allowEnterAnim && !cand.alreadyAnimated && armSuperRowEnter(cand.el, cand.it.role)) {
           animated++;
         }
+      }
+    }
+    if (opts.earlierPrepend && prependCandidates.length > 0 && !prefersReducedMotion()) {
+      const revealSlice = prependCandidates.slice(-8);
+      for (const el of revealSlice) {
+        markNodeEarlierEntering(el);
+        earlierAnimated++;
       }
     }
     stats.lastAdded = added;
@@ -12418,8 +13686,9 @@
     stats.lastRemoved = removed;
     stats.lastReused = reused;
     stats.lastAnimated = animated;
+    stats.lastEarlierAnimated = earlierAnimated;
     stats.lastMs = performance.now() - t0;
-    return { mutated: added + updated + removed + moved > 0, added, updated, removed, reused, animated, fullRebuild: false, layoutChanged };
+    return { mutated: added + updated + removed + moved > 0, added, updated, removed, reused, animated, earlierAnimated, fullRebuild: false, layoutChanged, tailCollieEl, optCollapseFlips };
   }
 
   // Anti-flicker state for the in-stream "Collie 在想…" row (#super-working):
@@ -12454,10 +13723,24 @@
     }
     return "";
   }
+  const ROUTER_ACT_COPY = {
+    memory: { key: "collie.banner.act.memory", zh: "{name} 在翻小本本…" },
+    progress: { key: "collie.banner.act.progress", zh: "{name} 在当监工…" },
+    reading: { key: "collie.banner.act.reading", zh: "{name} 在啃资料…" },
+    dispatch: { key: "collie.banner.act.dispatch", zh: "{name} 在摇人干活…" },
+    replying: { key: "collie.banner.act.replying", zh: "{name} 在输入中…" },
+  };
+  function resolveSuperWorkingText(r) {
+    const act = r && r.turn_kind === "chat" && !r.replied && !r.dreaming && !r.handover && r.activity
+      ? ROUTER_ACT_COPY[r.activity]
+      : null;
+    if (act) return tx(act.key, act.zh, { name: identityDisplayName() });
+    return tx("collie.banner.workingName", "{name} 在想…", { name: identityDisplayName() });
+  }
   function resolveSuperBusy(r, allEntries, opts = {}) {
     if (hydratedFromCache && !liveSuperSynced) return null;
     const rawBusy = r.replied ? null : {
-      working: tx("collie.banner.workingName", "{name} 在想…", { name: identityDisplayName() }),
+      working: resolveSuperWorkingText(r),
       starting: tx("collie.banner.starting", "Collie 正在醒来…"),
       blocked: tx("collie.banner.blocked", "Collie 在等你在电脑上确认"),
       dreaming: tx("collie.banner.dreaming", "Collie 在做梦，整理完记忆会自己醒来"),
@@ -12511,6 +13794,14 @@
     collieResizeWasBottom = !!on;
   };
   let collieForceBottomUntil = 0;
+  let collieRevealScrollSeq = 0;
+  let collieRevealScrollActive = false;
+  function cancelCollieRevealScroll() {
+    if (!collieRevealScrollActive) return;
+    collieRevealScrollActive = false;
+    collieRevealScrollSeq++;
+    programmaticScrollUntil = 0;
+  }
   const isDesktopThreadSideBySide = () => !!(activeThreadRoot && isDesktopDrawerViewport() && $("#app")?.classList?.contains("has-thread"));
   function snapCollieStickBottom(sc = viewScroller("collie")) {
     if (view !== "collie" || !sc || collieInitialAnchor || activeCollieRestore || olderBusy || activeJump) return;
@@ -12614,11 +13905,13 @@
       const anims = el.getAnimations();
       const finishExit = () => {
         if (!el.hasAttribute?.("data-closing")) return;
-        if (el.parentNode === crew) crew.removeChild(el);
-        if (crew._crewNodes?.get(name) === el) crew._crewNodes.delete(name);
-        syncCrewCompact(crew);
-        crew._syncScrollFade?.();
-        syncCollieTopHeight();
+        preserveCollieChromeAnchor(() => {
+          if (el.parentNode === crew) crew.removeChild(el);
+          if (crew._crewNodes?.get(name) === el) crew._crewNodes.delete(name);
+          syncCrewCompact(crew);
+          crew._syncScrollFade?.();
+          syncCollieTopHeight();
+        });
       };
       if (!anims.length) {
         finishExit();
@@ -12877,9 +14170,11 @@
         : phoneURL
           ? `<div class="mc-qr-box"><img class="mc-qr" width="144" height="144" alt="${esc(tx("dev.pairQrAlt", "配对二维码"))}" src="/api/qr?text=${encodeURIComponent(phoneURL)}"></div>`
           : "";
-      const linkRow = phoneURL
-        ? `<div class="code mc-code"><span>${esc(phoneURL)}</span><button type="button" class="icon-btn" data-mc-copy="${esc(phoneURL)}" title="${esc(tx("common.copy", "复制"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>`
-        : "";
+      const linkRow = loading
+        ? `<div class="code mc-code mc-code-placeholder" aria-hidden="true"><span>&nbsp;</span><button type="button" class="icon-btn" tabindex="-1" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/></svg></button></div>`
+        : phoneURL
+          ? `<div class="code mc-code"><span>${esc(phoneURL)}</span><button type="button" class="icon-btn" data-mc-copy="${esc(phoneURL)}" title="${esc(tx("common.copy", "复制"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>`
+          : "";
       body.innerHTML = `
         <section class="mc-sec">
           <div class="mc-sec-head">
@@ -12901,6 +14196,7 @@
         </section>`;
     };
     renderBody("", true);
+    body.scrollTop = 0;
     if (!dlg.open) dlg.showModal();
     try {
       const r = await api("/api/devices").catch(() => null);
@@ -12935,7 +14231,7 @@
     } else if (dest === "integrations") {
       autoTab = "integrations";
       store.set("autoTab", autoTab);
-      for (const t of $$("#auto-tabs button")) t.classList.toggle("on", t.dataset.tab === autoTab);
+      syncAutoTabsUI(autoTab);
       if (view === "auto") loadAuto();
       else location.hash = "#/auto";
     }
@@ -13785,7 +15081,7 @@
     }
     const jumping = !!activeJump || flashEntry.until > Date.now();
     const shouldApplyUnreadAnchor = (wantUnreadAnchor || !unreadAnchorApplied) && !forceBottom && !holdRestore && !activeThreadRoot && !activeJump && view === "collie";
-    const needLiveAnchor = !atBottom && !holdRestore && !jumping && !olderBusy && !shouldApplyUnreadAnchor && collieInitialAnchor?.mode !== "unread" && collieInitialAnchor?.mode !== "unread-auto";
+    const needLiveAnchor = !atBottom && !holdRestore && !jumping && !shouldApplyUnreadAnchor && collieInitialAnchor?.mode !== "unread" && collieInitialAnchor?.mode !== "unread-auto";
     let liveAnchor = null;
     let liveAnchorCaptured = false;
     const ensureLiveAnchor = () => {
@@ -13821,18 +15117,52 @@
     st.hidden = !!busy;
     if (busy) {
       if (wk.className !== busyInfo.cls) wk.className = busyInfo.cls;
-      if (busy !== prevBusy) wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-t">${esc(busy)}</span>`;
+      if (wk.getAttribute?.("role") !== "status") {
+        wk.setAttribute?.("role", "status");
+        wk.setAttribute?.("aria-live", "polite");
+        wk.setAttribute?.("aria-atomic", "true");
+      }
+      if (busy !== prevBusy) {
+        const curTextEl = wasWorking ? wk.querySelector?.(".wk-t") : null;
+        if (curTextEl) {
+          curTextEl.textContent = busy;
+          const swapTarget = curTextEl.parentElement?.classList?.contains?.("wk-wrap") ? curTextEl.parentElement : curTextEl;
+          if (view === "collie" && !document.hidden && !prefersReducedMotion()) {
+            swapTarget.classList?.remove("is-swap");
+            if (wk._swapRAF && typeof cancelAnimationFrame === "function") cancelAnimationFrame(wk._swapRAF);
+            if (wk._swapTimer) { clearTimeout(wk._swapTimer); wk._swapTimer = 0; }
+            const armSwap = () => {
+              wk._swapRAF = 0;
+              swapTarget.classList?.add("is-swap");
+              wk._swapTimer = setTimeout(() => {
+                wk._swapTimer = 0;
+                swapTarget.classList?.remove("is-swap");
+              }, 520);
+            };
+            if (typeof requestAnimationFrame === "function") {
+              wk._swapRAF = requestAnimationFrame(armSwap);
+            } else {
+              armSwap();
+            }
+          }
+        } else {
+          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap"><span class="wk-t">${esc(busy)}</span></span>`;
+        }
+      }
       if (!wasWorking && view === "collie" && !document.hidden && !prefersReducedMotion()) {
         if (wk.dataset) wk.dataset.entering = "1";
         if (wk._enterTimer) clearTimeout(wk._enterTimer);
         wk._enterTimer = setTimeout(() => {
           wk._enterTimer = 0;
           if (wk.dataset) delete wk.dataset.entering;
-        }, 200);
+        }, 540);
       }
     } else {
       if (wk._enterTimer) { clearTimeout(wk._enterTimer); wk._enterTimer = 0; }
+      if (wk._swapTimer) { clearTimeout(wk._swapTimer); wk._swapTimer = 0; }
+      if (wk._swapRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(wk._swapRAF); wk._swapRAF = 0; }
       if (wk.dataset) delete wk.dataset.entering;
+      wk.querySelector?.(".wk-wrap.is-swap")?.classList?.remove("is-swap");
     }
     wk.hidden = !busy;
     setText($("#router-queue"), sup.paused ? tx("collie.paused", "已暂停投递") : routerQueued() ? tx("collie.queued", "{n} 条排队中", { n: routerQueued() }) : "");
@@ -13843,7 +15173,8 @@
     if (cx.title !== cxTitle) cx.title = cxTitle;
     renderRouterModel(r);
     renderCollieHead(r);
-    renderRouterPendingBars();
+    const topBarChanged = renderRouterPendingBars(ensureLiveAnchor);
+    if (topBarChanged) syncCollieTopHeight();
     const pauseLabel = sup.paused ? tx("collie.menuResume", "恢复投递") : tx("collie.menuPause", "暂停投递");
     $$('[data-act="pause"]').forEach((b) => setText(b, pauseLabel));
 
@@ -13924,6 +15255,7 @@
       inlineDraftDotsFingerprint(),
       pinList.map((p) => p.id).join(","),
       clapLocalFingerprint(),
+      downvoteLocalFingerprint(),
       superThreadWorkerFingerprint(),
       superAsksGen,
       onbActiveNow ? onbBodyPart() : "onb-off",
@@ -13943,11 +15275,15 @@
     }
 
     const progSeqBefore = programmaticScrollSeq;
+    const prevInRenderSuper = _inRenderSuper;
+    _inRenderSuper = true;
+    let newTailCollieEl = null;
+    let pendingOptFlips = null;
     try {
     if (!force && nextBodyKey === superBodyKey && (!canPatchSuperDom(box) || box.firstElementChild)) {
       renderPendingBar({ skipJump: true });
       syncActiveFileMarks(box, openFilePathNow);
-      if (!busyChanged && !crewChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
+      if (!busyChanged && !crewChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
         if (activeThreadRoot) syncThreadDrawer();
         updateSuperJump();
@@ -13958,7 +15294,7 @@
     } else {
       const items = [];
       if (olderShowRow) {
-        items.push({ key: "__earlier__", sig: "earlier|" + curLang(), render: () => `<div class="earlier-row">${esc(tx("common.loading", "加载中…"))}</div>` });
+        items.push({ key: "__earlier__", sig: "earlier|" + curLang(), render: () => earlierRowHTML("loading") });
       }
       if (onbActiveNow) {
         items.push({
@@ -14199,11 +15535,13 @@
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const artifactsSig = entryArtifactsSig(e);
             const claps = effectiveClaps(e.id, e);
+            const downvoted = effectiveDownvoted(e.id, e);
+            const dvNote = downvoted && isDownvoteNoteActive(e.id);
             const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${qSig}|${srcSig}|${artifactsSig}|${e.text || ""}`;
-            const sig = `${msgSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+            const sig = `${msgSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
             const renderFoot = () => {
               const entryBtn = renderThreadEntryBtn(eKey, teRoot, teCount);
-              const acts = msgActs(e, at, pinned, entryBtn ? "" : eRoot, claps, actsCopyOpenTarget);
+              const acts = msgActs(e, at, pinned, entryBtn ? "" : eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
               return entryBtn ? `<div class="msg-foot">${entryBtn}${acts}</div>` : acts;
             };
             items.push({
@@ -14220,6 +15558,8 @@
               cont,
               pinned,
               claps,
+              downvoted,
+              dvNote,
               copyOpenTarget,
               copyOpenUrl,
               copyOpenHandoff,
@@ -14235,7 +15575,8 @@
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
                 const artifactsHtml = renderEntryArtifacts(e, "");
                 const optsHtml = renderOpts();
-                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(e.text, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+                const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
+                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
               },
             });
             sinceUser++; lastEvent = ""; lastEventId = ""; lastCollie = eKey; sinceCollie = 0;
@@ -14246,6 +15587,8 @@
               : (!e.ref && (e.text?.includes("换了一个新会话") || (e.text?.includes("睡一会儿") && e.text?.includes("做梦"))) ? routerHist(e.at)?.id : "");
             const isPeerReq = typeof e.ref === "string" && e.ref.startsWith("peer-req:");
             const isPeerEv = isPeerRef(e.ref);
+            const peerEvInfo = !isPeerReq ? parsePeerRef(e.ref) : null;
+            const isPeerChatEv = !!peerEvInfo;
             const isWorkerCandidate = !hid && !isPeerReq && !isPeerEv && !!e.ref && e.ref !== ROUTER && !String(e.ref).includes(":") && !String(e.ref).includes("/");
             const isWorkerReportEv = isWorkerCandidate && (String(e.text || "").includes(" 回报：") || String(e.text || "").includes(" reported:"));
             const past = isWorkerCandidate ? workerHist(e.ref, e.at) : null;
@@ -14257,14 +15600,15 @@
             const hTitle = e.text?.includes("做梦") ? tx("collie.evDreamHist", "翻看做梦前的对话") : tx("collie.evHandoverHist", "翻看交接前的对话");
             const evHref = hid ? `#/h/${encodeURIComponent(hid)}`
               : resolvedPast ? `#/h/${encodeURIComponent(resolvedPast.id)}`
-              : (!isPeerReq && pane) ? `#/p/${encodeURIComponent(pane)}`
+              : (!isPeerReq && !isPeerChatEv && pane) ? `#/p/${encodeURIComponent(pane)}`
               : canOpenWorker ? `#/w/${encodeURIComponent(e.ref)}` : "";
             const evTitle = hid ? hTitle
               : (resolvedPast || canOpenWorker) ? tx("collie.evFullRecord", "看它的完整记录")
-              : isPeerReq ? tx("collie.evPeerReq", "点击打开狗友审批") : "";
-            const evTagName = evHref ? "a" : isPeerReq ? "button" : "div";
-            const tag = evTagName === "a" ? `a href="${evHref}"${evTitle ? ` title="${evTitle}"` : ""}`
-              : evTagName === "button" ? `button type="button" title="${evTitle}"` : "div";
+              : isPeerReq ? tx("collie.evPeerReq", "点击打开狗友审批")
+              : isPeerChatEv ? tx("collie.evPeerHistory", "查看与该狗友的往来记录") : "";
+            const evTagName = evHref ? "a" : (isPeerReq || isPeerChatEv) ? "button" : "div";
+            const tag = evTagName === "a" ? `a href="${evHref}"${evTitle ? ` title="${esc(evTitle)}"` : ""}`
+              : evTagName === "button" ? `button type="button"${evTitle ? ` title="${esc(evTitle)}"` : ""}` : "div";
             const w = e.tone === "spawn" ? knownWorker : null;
             const wSt = w ? workerStatus(w) : "";
             const busyW = w && workerBusy(w);
@@ -14335,8 +15679,8 @@
             } else {
               const tone = e.tone === "blocked" ? "blocked" : e.tone === "done" ? "done" : e.tone === "error" ? "error" : "unknown";
               const wstate = "";
-              const hasEvChev = evTagName === "a" && (canOpenWorker || isWorkerReportEv);
-              const cls = `event${e.tone === "error" ? " error" : ""}${isPeerReq ? " is-peer-req" : ""}${isWorkerReportEv ? " is-report" : ""}${hasEvChev ? " has-chev" : ""}`;
+              const hasEvChev = (evTagName === "a" && (canOpenWorker || isWorkerReportEv)) || isPeerChatEv;
+              const cls = `event${e.tone === "error" ? " error" : ""}${isPeerReq ? " is-peer-req" : ""}${isPeerChatEv ? " is-peer-chat" : ""}${isWorkerReportEv ? " is-report" : ""}${hasEvChev ? " has-chev" : ""}`;
               const evDisplayText = locEv(e.text);
               const msgSig = `ev|${curLang()}|${e.id || ""}|${e.ref || ""}|${e.tone || ""}|${evTagName}|${whenStr}|${evDisplayText}`;
               const sig = `${msgSig}|${evHref}|${evTitle}|${tone}|${wstate}|${hasEvChev ? 1 : 0}`;
@@ -14404,9 +15748,13 @@
           && !shouldApplyUnreadAnchor && !drawerFreezeMain && collieVisible && atBottom
           && !(collieInitialAnchor?.mode === "unread")
           && !(collieInitialAnchor?.mode === "unread-auto" && !collieInitialAnchor.atBottom);
-        const res = patchSuperThread(box, items, { onBeforeLayoutMutate: ensureLiveAnchor, allowEnterAnim });
+        const earlierPrepend = !force && !!opts?.earlierPrepend && collieVisible && !drawerFreezeMain;
+        const allowOptFlip = collieVisible && !drawerFreezeMain && !prefersReducedMotion();
+        const res = patchSuperThread(box, items, { onBeforeLayoutMutate: ensureLiveAnchor, allowEnterAnim, earlierPrepend, allowOptFlip, scroller });
         domMutated = res.mutated;
         domLayoutChanged = res.layoutChanged;
+        if (res.tailCollieEl) newTailCollieEl = res.tailCollieEl;
+        if (res.optCollapseFlips?.length) pendingOptFlips = res.optCollapseFlips;
         if (domMutated) superDomGen++;
       } else {
         const html = items.map((it) => it.render()).join("");
@@ -14438,11 +15786,11 @@
           }
         }
         if (activeThreadRoot) syncThreadDrawer();
-        if (!domLayoutChanged && !busyChanged && !crewChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
+        if (!domLayoutChanged && !busyChanged && !crewChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
           updateSuperJump();
           return;
         }
-      } else if (!busyChanged && !crewChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
+      } else if (!busyChanged && !crewChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
         renderPendingBar({ skipJump: true });
         syncActiveFileMarks(box, openFilePathNow);
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
@@ -14589,9 +15937,70 @@
         return;
       }
       if (forceBottom) {
+        cancelCollieRevealScroll();
         pendingUnreadAnchorOnVisible = false;
         clearScrollReadTimer();
       }
+      // Smart tall-reply scroll: when a live Collie reply lands while at the bottom and
+      // overflows the viewport, smoothly bring the top of the new reply into view so the
+      // opening conclusion stays visible instead of pushing it off-screen via scrollHeight.
+      if (!forceBottom && !document.hidden && newTailCollieEl && scroller.clientHeight > 0
+        && typeof newTailCollieEl.getBoundingClientRect === "function"
+        && typeof scroller.getBoundingClientRect === "function") {
+        const ch = scroller.clientHeight;
+        const sh = scroller.scrollHeight;
+        const curTop = scroller.scrollTop;
+        const sr = scroller.getBoundingClientRect();
+        const er = newTailCollieEl.getBoundingClientRect();
+        const topPad = 20;
+        const maxTop = Math.max(0, sh - ch);
+        const msgTop = curTop + (er.top - sr.top);
+        const wantTop = Math.max(0, Math.min(maxTop, Math.round(msgTop - topPad)));
+        const spanToBottom = sh - msgTop;
+        const overflowsViewport = er.height > 0 && msgTop >= curTop - 4 && (
+          er.height > ch - topPad - 16 ||
+          (maxTop - wantTop > 24 && spanToBottom > ch - topPad + 16)
+        );
+        if (overflowsViewport && maxTop > wantTop + 16) {
+          cancelCollieRevealScroll();
+          cancelInitialAnchor();
+          setCollieBottomStick(false);
+          collieForceBottomUntil = 0;
+          activeCollieRestore = null;
+          if (typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(superScrollRAF);
+            superScrollRAF = 0;
+          }
+          const seq = ++collieRevealScrollSeq;
+          collieRevealScrollActive = true;
+          const finishSmartScroll = () => {
+            if (seq !== collieRevealScrollSeq) return;
+            collieRevealScrollActive = false;
+            if (view === "collie") {
+              captureViewScroll("collie", null, navCur);
+              updateSuperJump();
+              syncCollieResizeBaseline();
+            }
+          };
+          if (prefersReducedMotion()) {
+            markProgrammaticScroll(180);
+            if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: wantTop, behavior: "auto" });
+            else scroller.scrollTop = wantTop;
+            collieProgScrollExpect = { top: wantTop, atBottom: false };
+            finishSmartScroll();
+          } else {
+            markProgrammaticScroll(380);
+            collieProgScrollExpect = { top: wantTop, atBottom: false };
+            smartScrollCollie(scroller, wantTop, {
+              isCanceled: () => seq !== collieRevealScrollSeq || view !== "collie",
+              markMs: 360,
+            }).then(finishSmartScroll);
+          }
+          updateSuperJump();
+          return;
+        }
+      }
+      cancelCollieRevealScroll();
       setCollieBottomStick(true);
       activeCollieRestore = null;
       // Finish all composer/jump DOM updates before the single scroll-to-bottom commit.
@@ -14603,10 +16012,11 @@
       if (typeof requestAnimationFrame === "function") {
         if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
         superScrollRAF = requestAnimationFrame(() => {
+          superScrollRAF = 0;
           const sh = scroller.scrollHeight;
           const dist = sh - scroller.scrollTop - scroller.clientHeight;
           let finalDist = dist;
-          if (dist > 1 && (collieInitialAnchor?.mode === "bottom" || collieStickBottom || scroller.scrollTop === set)) {
+          if (dist > 1 && collieStickBottom && (collieInitialAnchor?.mode === "bottom" || performance.now() < collieForceBottomUntil || scroller.scrollTop === set)) {
             markProgrammaticScroll();
             scroller.scrollTop = sh;
             noteCollieProgScrollPos(scroller, true);
@@ -14627,12 +16037,20 @@
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
       if (activeJump?.phase === "settling") {
         activeJump.scheduleRecheck?.();
-      } else if (!jumping && !olderBusy && liveAnchor) {
-        applyCollieAnchor(scroller, { ...liveAnchor, scrollTop: prevScrollTop });
+      } else if (!jumping && liveAnchor) {
+        const anchorSnap = (crewChanged || topBarChanged)
+          ? { ...liveAnchor, pinScreen: true, scrollTop: prevScrollTop }
+          : { ...liveAnchor, scrollTop: prevScrollTop };
+        applyCollieAnchor(scroller, anchorSnap);
+        if (crewChanged || topBarChanged) syncCollieResizeBaseline();
       }
     }
     updateSuperJump();
     } finally {
+      if (pendingOptFlips && pendingOptFlips.length) {
+        playOptCollapseFlips(box, scroller, pendingOptFlips);
+      }
+      _inRenderSuper = prevInRenderSuper;
       finishSuperTopics();
       if (programmaticScrollSeq !== progSeqBefore) {
         // Renew the default programmatic-scroll window after synchronous topic viewport
@@ -14667,26 +16085,42 @@
         const w = e.target.naturalWidth, h = e.target.naturalHeight;
         thumbDims.set(p, { w, h });
         invalidateMdCacheForImage(p);
-        for (const el of document.querySelectorAll(".thumb[data-img] img")) {
-          if (el.parentElement?.dataset?.img === p && !el.getAttribute("width")
-            && !el.closest?.(".file-gallery:not(.is-1), .md-gallery:not(.is-1)")) {
-            el.width = w;
-            el.height = h;
+        withCollieStreamScrollAnchor(box, () => {
+          for (const el of document.querySelectorAll(".thumb[data-img] img")) {
+            if (el.parentElement?.dataset?.img === p && !el.getAttribute("width")
+              && !el.closest?.(".file-gallery:not(.is-1), .md-gallery:not(.is-1)")) {
+              el.width = w;
+              el.height = h;
+            }
           }
-        }
+        });
       }
       const inFixedGrid = !!e.target.closest?.(".file-gallery:not(.is-1), .md-gallery:not(.is-1)");
       if (collieInitialAnchor) applyInitialAnchor();
-      else if (!inFixedGrid) snapCollieStickBottom(sc);
+      else if (!inFixedGrid && sc && sc.clientHeight > 0) {
+        if (collieStickBottom || performance.now() < collieForceBottomUntil) {
+          snapCollieStickBottom(sc);
+        } else if (!collieScrolling && !activeJump && !collieLayoutLock && collieResizeAnchor) {
+          const ir = typeof e.target.getBoundingClientRect === "function" ? e.target.getBoundingClientRect() : null;
+          const sr = typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect() : null;
+          if (ir && sr && ir.bottom <= sr.top + 4) {
+            applyCollieAnchor(sc, collieResizeAnchor);
+            updateSuperJump();
+          }
+        }
+      }
     }, true);
     box?.addEventListener("error", (e) => {
       if (e.target?.tagName === "IMG") {
         if (collieInitialAnchor) applyInitialAnchor();
-        else snapCollieStickBottom(sc);
+        else if (sc && sc.clientHeight > 0 && (collieStickBottom || performance.now() < collieForceBottomUntil)) {
+          snapCollieStickBottom(sc);
+        }
       }
     }, true);
     let collieResizeW = sc?.clientWidth || 0;
     let collieResizeH = sc?.clientHeight || 0;
+    let collieResizeTop = typeof sc?.getBoundingClientRect === "function" ? sc.getBoundingClientRect().top : 0;
     let collieResizeAnchor = null;
     let collieResizeGraceUntil = 0;
     let collieWidthResizeUntil = 0;
@@ -14720,6 +16154,7 @@
       if (collieResizeW === 0 && collieResizeH === 0) {
         collieResizeW = w;
         collieResizeH = h;
+        collieResizeTop = typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect().top : 0;
         if (!unreadAnchorApplied && view === "collie" && chatEntries().length > 0 && !activeThreadRoot && !activeJump) {
           renderSuper({ unreadAnchor: true });
           return;
@@ -14733,8 +16168,11 @@
       const now = performance.now();
       const inWidthSession = widthChanged || now < collieWidthResizeUntil;
       const heightGrew = !inWidthSession && h > collieResizeH;
+      const curTop = typeof sc.getBoundingClientRect === "function" ? sc.getBoundingClientRect().top : collieResizeTop;
+      const topShifted = Math.abs(curTop - collieResizeTop) > 0.5;
       collieResizeW = w;
       collieResizeH = h;
+      collieResizeTop = curTop;
       if (collieInitialAnchor || collieLayoutLock || activeJump || (activeCollieRestore && !activeCollieRestore.atBottom && now < activeCollieRestore.until)) return;
       if (widthChanged) {
         collieWidthResizeUntil = now + 280;
@@ -14766,8 +16204,8 @@
             noteCollieProgScrollPos(sc, true);
           }
           if (!$("#super-jump")?.hidden || dist > 1) updateSuperJump({ dist: dist > 1 ? 0 : dist });
-        } else if (inWidthSession && collieResizeAnchor) {
-          applyCollieAnchor(sc, collieResizeAnchor);
+        } else if ((inWidthSession || topShifted) && collieResizeAnchor) {
+          applyCollieAnchor(sc, topShifted ? { ...collieResizeAnchor, pinScreen: true } : collieResizeAnchor);
           updateSuperJump();
         } else {
           updateSuperJump();
@@ -14820,6 +16258,7 @@
       if (w > 0 && h > 0) {
         collieResizeW = w;
         collieResizeH = h;
+        if (typeof sc.getBoundingClientRect === "function") collieResizeTop = sc.getBoundingClientRect().top;
       }
       if (view === "collie" && h > 0) {
         if (isCollieNearBottom(sc) && collieStickBottom) {
@@ -14838,6 +16277,7 @@
     }
     sc?.addEventListener("wheel", (e) => {
       if (e.deltaY < 0) {
+        if (superScrollRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(superScrollRAF); superScrollRAF = 0; }
         collieForceBottomUntil = 0;
         collieStickBottom = false;
         collieResizeWasBottom = false;
@@ -14853,6 +16293,7 @@
     sc?.addEventListener("touchmove", (e) => {
       const y = e.touches?.[0]?.clientY || 0;
       if (touchStartY && y > touchStartY + 6) {
+        if (superScrollRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(superScrollRAF); superScrollRAF = 0; }
         collieForceBottomUntil = 0;
         collieStickBottom = false;
         collieResizeWasBottom = false;
@@ -14871,8 +16312,13 @@
     let superJumpScrollRAF = 0;
     let superJumpScrollSawUser = false;
     const maybePrefetchOlder = () => {
-      if (view !== "collie" || olderBusy || activeJump || !canLoadOlder() || !sc) return;
+      if (view !== "collie" || activeJump || !sc) return;
       if (performance.now() < programmaticScrollUntil) return;
+      if (olderBusy) {
+        if (!olderShowRow && !olderBgFetch && sc.scrollTop <= 60) showOlderRowIfAtTop(true);
+        return;
+      }
+      if (!canLoadOlder()) return;
       const maxRange = sc.scrollHeight - sc.clientHeight;
       if (maxRange <= 100) return;
       const prefetchPx = Math.min(
@@ -14939,6 +16385,7 @@
       }, { passive: true });
     }
     sc?.addEventListener("wheel", (e) => {
+      cancelCollieRevealScroll();
       if (isKbFlipActive()) clearKbFlip({ flushVH: true });
       collieProgScrollExpect = null;
       if (hydratedFromCache && !liveSuperSynced) collieUserGestureSinceHydrate = true;
@@ -14951,6 +16398,7 @@
       }
     }, { passive: true });
     sc?.addEventListener("touchstart", () => {
+      cancelCollieRevealScroll();
       if (isKbFlipActive()) clearKbFlip({ flushVH: true });
       collieProgScrollExpect = null;
       cancelCollieLayoutLock();
@@ -14961,6 +16409,7 @@
       }
     }, { passive: true });
     sc?.addEventListener("touchmove", () => {
+      cancelCollieRevealScroll();
       collieProgScrollExpect = null;
       if (hydratedFromCache && !liveSuperSynced) collieUserGestureSinceHydrate = true;
       cancelCollieLayoutLock();
@@ -14972,6 +16421,7 @@
       }
     }, { passive: true });
     sc?.addEventListener("pointerdown", () => {
+      cancelCollieRevealScroll();
       collieProgScrollExpect = null;
       cancelCollieLayoutLock();
       cancelInitialAnchor();
@@ -14979,10 +16429,11 @@
       if (activeJump) abortJumpOnUserScroll();
     }, { passive: true });
     const onScrollKey = (e) => {
-      if (!collieInitialAnchor && !activeCollieRestore && !activeJump && !(hydratedFromCache && !liveSuperSynced)) return;
+      if (!collieRevealScrollActive && !collieInitialAnchor && !activeCollieRestore && !activeJump && !(hydratedFromCache && !liveSuperSynced)) return;
       if (!["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) return;
       const tag = e.target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
+      cancelCollieRevealScroll();
       collieProgScrollExpect = null;
       if (hydratedFromCache && !liveSuperSynced) collieUserGestureSinceHydrate = true;
       cancelCollieLayoutLock();
@@ -15065,6 +16516,7 @@
         if (pendingReadDeferCursor) cancelPendingChatRead();
         else flushPendingChatRead(true);
         flushAllPendingClaps(true);
+        flushAllPendingDownvotes(true);
       } else if (view === "collie" && pendingUnreadAnchorOnVisible) {
         pendingUnreadAnchorOnVisible = false;
         cancelInitialAnchor();
@@ -15078,10 +16530,11 @@
         }
       }
     });
-    addEventListener("pagehide", () => { flushSnapCacheWrite(); flushPendingChatRead(true); flushAllPendingClaps(true); });
+    addEventListener("pagehide", () => { flushSnapCacheWrite(); flushPendingChatRead(true); flushAllPendingClaps(true); flushAllPendingDownvotes(true); });
     $("#super-jump")?.addEventListener("click", async () => {
       if (!sc) return;
       const seq = ++jumpSeq;
+      cancelCollieRevealScroll();
       cancelActiveJump();
       clearScrollReadTimer();
       pendingUnreadAnchorOnVisible = false;
@@ -15268,6 +16721,18 @@
     if (peerReqEv) {
       openPeerModal("list");
       return;
+    }
+    const peerChatEv = e.target.closest('.event.is-peer-chat, .event[data-ref^="peer:"]');
+    if (peerChatEv) {
+      const parsed = parsePeerRef(peerChatEv.dataset.ref || "");
+      if (parsed?.peerId) {
+        openPeerHistoryModal(parsed.peerId, {
+          entryId: peerChatEv.dataset.id || "",
+          topicId: parsed.topicId || "",
+          fallbackText: peerChatEv.querySelector?.(".ev-text")?.textContent || "",
+        });
+        return;
+      }
     }
     const wkLink = e.target.closest('a[data-open-worker], a.event[href], a.need[href], .ask-head a[href], a[href^="#/w/"], a[href^="#/p/"], a[href^="#/h/"]');
     if (wkLink && openWorkerFromLink(wkLink, e, "")) return;
@@ -16036,6 +17501,7 @@
     }
     pickedReplyOpts.set(id, { state: "custom", text, at: new Date().toISOString(), sending: true, inPlace: isInPlace });
     markDecisionJustSettled(id);
+    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
     try {
       await sendSuper(
         text,
@@ -16249,6 +17715,51 @@
     }
     pickedReplyOpts.set(id, { state: "picked", text, at: new Date().toISOString(), sending: true });
     markDecisionJustSettled(id);
+    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
+    const switchIdxRaw = b.dataset.switchOptIdx;
+    if (switchIdxRaw !== undefined && switchIdxRaw !== "") {
+      const switchIdx = Number(switchIdxRaw);
+      renderSuper({ force: true });
+      try {
+        const res = await api("/api/super/router/recover", {
+          method: "POST",
+          body: { entry_id: id, option_index: switchIdx },
+        });
+        const picked = pickedReplyOpts.get(id);
+        if (picked) picked.sending = false;
+        chpEnginesLoaded = false;
+        chpModelsInfo = null;
+        chpModelsKind = "";
+        chpPopSig = "";
+        if (res && res.settings && typeof res.settings === "object") {
+          chpSyncSettingsBase(res.settings, sup.router);
+        }
+        if (sup.router && res && res.kind) {
+          sup.router.kind = chpKindKey(res.kind);
+          sup.router.model = res.model || "";
+          sup.router.fallback_active = false;
+          sup.router.error = null;
+        }
+        renderCollieHead();
+        renderCollieHeadPop();
+        renderRouterPendingBars();
+        const targetDisp = (res && res.target) || (curLang() === "en" ? locEv(text) : text);
+        toast(tx("collie.quotaSwitchOk", "已切至 {target}，正在继续处理刚才的消息", { target: targetDisp }));
+        api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+      } catch (err) {
+        pickedReplyOpts.delete(id);
+        justSettledDecisions.delete(id);
+        receiptAnimSeen.delete(id);
+        b.classList?.remove("is-chosen");
+        grp.classList?.remove("is-settling");
+        delete grp.dataset.busy;
+        grp.querySelectorAll("button").forEach((x) => { x.disabled = false; });
+        toast(err?.message || tx("collie.quotaSwitchFailed", "切换失败，请稍后重试"), "attn");
+      } finally {
+        busyReplyOpts.delete(id);
+      }
+      return true;
+    }
     try {
       await sendSuper(
         text,
@@ -16722,15 +18233,51 @@
     subtitle: tx("int.customCliSub", "可插拔本机 CLI 适配器 · 零公网门槛"),
     description: tx("int.customCliDesc", "在 ~/.collie/providers/ 放入声明式 JSON 插件，即可免公网追踪任意自建或企业 Git 平台的 MR 评审、评论 @我 与流水线失败。"),
   });
-  $("#auto-tabs").addEventListener("click", (e) => {
-    const t = e.target.closest("button")?.dataset.tab;
-    if (!t) return;
-    if (view === "auto") captureViewScroll("auto", null, navCur);
-    autoTab = normalizeAutoTab(t); store.set("autoTab", autoTab);
-    const saved = scrollByRoute.get("auto:" + autoTab) || null;
-    if (!saved) { markProgrammaticScroll(); $("#auto-body").scrollTop = 0; }
-    openAuto(saved);
-  });
+  function syncAutoTabsUI(activeTab) {
+    const btns = $$("#auto-tabs button");
+    for (const b of btns) {
+      const on = b.dataset.tab === activeTab;
+      b.classList.toggle("on", on);
+      b.setAttribute?.("aria-selected", on ? "true" : "false");
+      b.tabIndex = on ? 0 : -1;
+    }
+  }
+  const autoTabsEl = $("#auto-tabs");
+  if (autoTabsEl) {
+    autoTabsEl.setAttribute?.("role", "tablist");
+    autoTabsEl.setAttribute?.("aria-label", tx("auto.title", "自动化"));
+    syncAutoTabsUI(autoTab);
+    autoTabsEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      const t = btn?.dataset.tab;
+      if (!t) return;
+      if (view === "auto") captureViewScroll("auto", null, navCur);
+      autoTab = normalizeAutoTab(t); store.set("autoTab", autoTab);
+      btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      const saved = scrollByRoute.get("auto:" + autoTab) || null;
+      if ((!saved || !(saved.scrollTop > 0)) && $("#auto-body").scrollTop) {
+        markProgrammaticScroll();
+        $("#auto-body").scrollTop = 0;
+      }
+      openAuto(saved);
+    });
+    autoTabsEl.addEventListener("keydown", (e) => {
+      const btns = $$("#auto-tabs button");
+      if (!btns.length) return;
+      const cur = btns.indexOf(document.activeElement);
+      if (cur < 0) return;
+      let next = -1;
+      if (e.key === "ArrowRight") next = (cur + 1) % btns.length;
+      else if (e.key === "ArrowLeft") next = (cur - 1 + btns.length) % btns.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = btns.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      btns[next].focus?.({ preventScroll: true });
+      btns[next].scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      btns[next].click?.();
+    });
+  }
 
   // Clicking 自动化 while integrations or local plugins have errors jumps straight to 接入.
   const jumpAutoIntegrationsOnErr = () => {
@@ -16838,6 +18385,38 @@
     if (!fresh) larkCache.promise = p;
   }
 
+  let autoScrollRAF = 0;
+  function cancelAutoScrollRestore() {
+    if (autoScrollRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(autoScrollRAF);
+      autoScrollRAF = 0;
+    }
+  }
+  function prepAutoScrollBeforeRender(body, restore) {
+    cancelAutoScrollRestore();
+    if (!body) return;
+    if ((!restore || !(restore.scrollTop > 0)) && body.scrollTop) {
+      markProgrammaticScroll();
+      body.scrollTop = 0;
+    }
+  }
+  function restoreAutoScroll(body, restore) {
+    if (!body || !restore || !(restore.scrollTop > 0)) return;
+    cancelAutoScrollRestore();
+    const targetTop = restore.scrollTop;
+    const apply = () => {
+      autoScrollRAF = 0;
+      if (view !== "auto" || !body.isConnected) return;
+      markProgrammaticScroll();
+      body.scrollTop = targetTop;
+    };
+    if (typeof requestAnimationFrame === "function") {
+      autoScrollRAF = requestAnimationFrame(apply);
+    } else {
+      apply();
+    }
+  }
+
   function renderAutoTabFromCache(body, tab, restore = null) {
     if (!body) return false;
     if (tab === "memory" && autoCache.memory) {
@@ -16848,7 +18427,7 @@
       body._renderedTab = "memory";
       body._tabRendered = true;
       renderMemoryView(body, r, { preserveOpen: false });
-      if (restore) restoreSimpleScroll(body, restore);
+      restoreAutoScroll(body, restore);
       return true;
     }
     if (tab === "timers" && autoCache.timers) {
@@ -16858,7 +18437,7 @@
       body._renderedTab = "timers";
       body._tabRendered = true;
       body.innerHTML = timersHTML(c.timers, c);
-      if (restore) restoreSimpleScroll(body, restore);
+      restoreAutoScroll(body, restore);
       return true;
     }
     if (tab === "inbox" && autoCache.inbox) {
@@ -16869,8 +18448,8 @@
       body._renderedTab = "inbox";
       body._tabRendered = true;
       body.innerHTML = inboxHTML(c.triggers, c.threads);
-      syncInboxOverflow(body);
-      if (restore) restoreSimpleScroll(body, restore);
+      scheduleInboxOverflowSync(body);
+      restoreAutoScroll(body, restore);
       setupInboxInfiniteScroll(body);
       return true;
     }
@@ -16884,7 +18463,7 @@
       body._renderedTab = "integrations";
       body._tabRendered = true;
       body.innerHTML = integrationsHTML(c.intData, peersPayload, pluginsPayload);
-      if (restore) restoreSimpleScroll(body, restore);
+      restoreAutoScroll(body, restore);
       return true;
     }
     if (tab === "settings" && autoCache.settings) {
@@ -16894,7 +18473,7 @@
       body._renderedTab = "settings";
       body._tabRendered = true;
       body.innerHTML = settingsHTML(r);
-      if (restore) restoreSimpleScroll(body, restore);
+      restoreAutoScroll(body, restore);
       return true;
     }
     return false;
@@ -16917,7 +18496,8 @@
     }
     const body = $("#auto-body");
     const sameTabCached = body._renderedTab === autoTab && !!body._tabRendered;
-    $$("#auto-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === autoTab));
+    prepAutoScrollBeforeRender(body, restore);
+    syncAutoTabsUI(autoTab);
     clearInterval(autoTimer);
     if (autoOpenRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(autoOpenRAF);
@@ -16925,7 +18505,7 @@
     }
     if (sameTabCached) {
       applyAutoBodyMode(body, autoTab);
-      if (restore) restoreSimpleScroll(body, restore);
+      restoreAutoScroll(body, restore);
       if (autoTab === "inbox") setupInboxInfiniteScroll(body);
       if (typeof requestAnimationFrame === "function") {
         autoOpenRAF = requestAnimationFrame(() => {
@@ -17055,6 +18635,26 @@
     if (!root) return;
     syncInboxRows([...root.querySelectorAll(".inbox-row")]);
   }
+  let inboxOverflowRAF = 0;
+  function cancelInboxOverflowSync() {
+    if (inboxOverflowRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(inboxOverflowRAF);
+      inboxOverflowRAF = 0;
+    }
+  }
+  function scheduleInboxOverflowSync(root = $("#auto-body")) {
+    if (!root) return;
+    cancelInboxOverflowSync();
+    const run = () => {
+      inboxOverflowRAF = 0;
+      if (view === "auto" && autoTab === "inbox") syncInboxOverflow(root);
+    };
+    if (typeof requestAnimationFrame === "function") {
+      inboxOverflowRAF = requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  }
   function filteredInboxTriggers(ts) {
     const list = Array.isArray(ts) ? ts : [];
     return inboxThread ? list.filter((t) => t.thread === inboxThread) : list;
@@ -17062,6 +18662,7 @@
   function disconnectInboxObserver() {
     inboxObserverGen++;
     inboxLoadingMore = false;
+    cancelInboxOverflowSync();
     if (inboxLoadMoreRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(inboxLoadMoreRAF);
       inboxLoadMoreRAF = 0;
@@ -17195,14 +18796,16 @@
     disconnectInboxObserver();
     body._inboxRendered = false;
     if (autoCache.inbox) {
+      if (body.scrollTop) {
+        markProgrammaticScroll();
+        body.scrollTop = 0;
+      }
       body._inboxSig = computeInboxSig(autoCache.inbox.triggers, autoCache.inbox.threads);
       body._inboxRendered = true;
       body._renderedTab = "inbox";
       body._tabRendered = true;
       body.innerHTML = inboxHTML(autoCache.inbox.triggers, autoCache.inbox.threads);
-      syncInboxOverflow(body);
-      markProgrammaticScroll();
-      body.scrollTop = 0;
+      scheduleInboxOverflowSync(body);
       setupInboxInfiniteScroll(body);
     } else {
       loadAuto();
@@ -17307,7 +18910,7 @@
     body._renderedTab = "inbox";
     body._tabRendered = true;
     body.innerHTML = inboxHTML(triggers, threads);
-    syncInboxOverflow(body);
+    scheduleInboxOverflowSync(body);
     restoreInboxScrollAnchor(body, anchor);
     setupInboxInfiniteScroll(body);
   }
@@ -17359,9 +18962,14 @@
     const body = $("#auto-body");
     const targetTab = autoTab;
     const seq = ++autoLoadSeq;
-    const keepTop = !restore && body.clientHeight > 0 ? { scrollTop: body.scrollTop, atBottom: body.scrollHeight - body.scrollTop - body.clientHeight <= AT_BOTTOM_PX } : null;
-    const applyAfter = () => {
-      if (restore) restoreSimpleScroll(body, restore);
+    const captureKeepTop = (sameTab) => {
+      if (restore || !sameTab) return null;
+      const st = body.scrollTop;
+      if (st <= 0 || body.clientHeight <= 0) return null;
+      return { scrollTop: st, atBottom: body.scrollHeight - st - body.clientHeight <= AT_BOTTOM_PX };
+    };
+    const applyAfter = (keepTop) => {
+      if (restore) restoreAutoScroll(body, restore);
       else if (keepTop && !keepTop.atBottom) { markProgrammaticScroll(); body.scrollTop = keepTop.scrollTop; }
     };
     try {
@@ -17390,7 +18998,7 @@
         const sameInbox = !!body._inboxRendered && (!body._renderedTab || body._renderedTab === "inbox");
         const sig = computeInboxSig(triggers, threads);
         if (sig === body._inboxSig && sameInbox) {
-          if (restore) restoreSimpleScroll(body, restore);
+          restoreAutoScroll(body, restore);
           return;
         }
         // Preserve active user text selection during background refreshes.
@@ -17408,8 +19016,8 @@
         body._renderedTab = "inbox";
         body._tabRendered = true;
         body.innerHTML = inboxHTML(triggers, threads);
-        syncInboxOverflow(body);
-        if (restore) restoreSimpleScroll(body, restore);
+        scheduleInboxOverflowSync(body);
+        if (restore) restoreAutoScroll(body, restore);
         else restoreInboxScrollAnchor(body, anchor);
         setupInboxInfiniteScroll(body);
         if (focusToggleId) {
@@ -17440,6 +19048,7 @@
         memData = nextData;
         if (sig !== body._memSig || body._renderedTab !== "memory" || !body.querySelector("#mem-content")) {
           const first = !body._memSig || body._renderedTab !== "memory";
+          const keepTop = captureKeepTop(!first && !!body._tabRendered);
           applyAutoBodyMode(body, "memory");
           body._memSig = sig;
           body._renderedTab = "memory";
@@ -17451,9 +19060,9 @@
             const doneFold = body.querySelector?.("details.mem-done[open]");
             if (doneFold) loadMoreDoneMemory(doneFold, { reset: true });
           }
-          applyAfter();
+          applyAfter(keepTop);
         } else if (restore) {
-          restoreSimpleScroll(body, restore);
+          restoreAutoScroll(body, restore);
         }
         return;
       } else if (targetTab === "timers") {
@@ -17485,9 +19094,11 @@
         cacheObj.routines = routines || recommendedRoutinesFrom(recommendedBaseSnapshot());
         const sig = computeTimersSig(cacheObj);
         if (sig === body._timersSig && body._renderedTab === "timers" && body._tabRendered) {
-          if (restore) restoreSimpleScroll(body, restore);
+          restoreAutoScroll(body, restore);
           return;
         }
+        const sameTimers = body._renderedTab === "timers" && !!body._tabRendered;
+        const keepTop = captureKeepTop(sameTimers);
         const endedOpen = body._renderedTab === "timers" && !!body.querySelector("details[data-ended-timers][open]");
         const liveRecFold = body._renderedTab === "timers" ? body.querySelector("#tm-rec-fold") : null;
         if (liveRecFold) recommendedFoldOpen = !!liveRecFold.open;
@@ -17500,7 +19111,7 @@
           const d = body.querySelector("details[data-ended-timers]");
           if (d) d.open = true;
         }
-        applyAfter();
+        applyAfter(keepTop);
       } else if (targetTab === "integrations") {
         const [r, pr, plg] = intWarmPromise
           ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || API_NOT_MODIFIED, c?.pluginsData || API_NOT_MODIFIED])
@@ -17524,6 +19135,7 @@
         const sig = JSON.stringify({ r: nextInt, p: peersPayload, g: pluginsPayload });
         if (!focusedWebhook) {
           if (sig !== body._intSig || body._renderedTab !== "integrations" || !body._tabRendered) {
+            const keepTop = captureKeepTop(body._renderedTab === "integrations" && !!body._tabRendered);
             applyAutoBodyMode(body, "integrations");
             body._intSig = sig;
             body._renderedTab = "integrations";
@@ -17534,9 +19146,9 @@
               if (d) d.open = true;
               loadLarkStatus("#int-adv-lark-who", "integrations", false);
             }
-            applyAfter();
+            applyAfter(keepTop);
           } else if (restore) {
-            restoreSimpleScroll(body, restore);
+            restoreAutoScroll(body, restore);
           }
         } else if (draftWebhook !== null && $("#int-adv-webhook")) {
           $("#int-adv-webhook").value = draftWebhook;
@@ -17557,14 +19169,15 @@
         const wRec = wm ? (pluginCatalogByMachine.get(wm) || { plugins: [] }) : pRec;
         const sig = JSON.stringify({ s: nextSet, p: pRec.plugins, e: pRec.errors, wp: wRec.plugins });
         if (sig !== body._settingsSig || body._renderedTab !== "settings" || !body._tabRendered) {
+          const keepTop = captureKeepTop(body._renderedTab === "settings" && !!body._tabRendered);
           applyAutoBodyMode(body, "settings");
           body._settingsSig = sig;
           body._renderedTab = "settings";
           body._tabRendered = true;
           body.innerHTML = settingsHTML(nextSet);
-          applyAfter();
+          applyAfter(keepTop);
         } else if (restore) {
-          restoreSimpleScroll(body, restore);
+          restoreAutoScroll(body, restore);
         }
       }
     } catch (err) {
@@ -17658,7 +19271,22 @@
   function pluginIconSVG(p) {
     return (p?.icon && INT_ICONS[p.icon]) || (p?.kind === "provider" ? INT_ICONS.gitforge : p?.kind === "bridge" ? INT_ICONS.cpu : INT_ICONS.plug);
   }
+  function pluginCanOpenWeb(p) {
+    if (!p || !pluginOpenWebHref(p)) return false;
+    if (p.kind === "service" || p.capabilities?.start) return p.state === "connected";
+    if (!p.readonly && p.capabilities?.toggle) return p.enabled === true && p.state !== "disabled";
+    return p.state !== "disabled";
+  }
   function pluginSourceTypeLabel(t) { return tx("plg.srcType." + (t === "git_https" || t === "git_ssh" ? t : "local")); }
+  function parseSafePluginProxyUrl(rawUrl) {
+    const raw = String(rawUrl || "").trim();
+    if (!/^\/plugins\/[a-z0-9][a-z0-9_-]{0,31}\/$/.test(raw)) return "";
+    return raw;
+  }
+  function pluginOpenWebHref(p) {
+    if (!p) return "";
+    return parseSafePluginProxyUrl(p.web_proxy_url) || parseSafeExternalUrl(p.web_url)?.href || "";
+  }
   function peerOverviewState(peerList) {
     const sorted = peerList.slice().sort((a, b) => (a.status === "pending_incoming" ? -1 : 0) - (b.status === "pending_incoming" ? -1 : 0));
     let pendingCount = 0;
@@ -17694,8 +19322,10 @@
               </div>
             </div>
             ${isRevoked
-              ? `<button type="button" class="btn small pm-repair-btn" data-peer-ov-repair="${esc(p.id)}" data-peer-name="${esc(p.name)}" title="${esc(tx("peer.repairCopyTitle", "复制我的邀请链接发给对方重新配对"))}">${esc(tx("peer.repairCopyBtn", "复制邀请链接重配"))}</button>`
-              : `<button type="button" class="btn ${isIn ? "primary" : "ghost"} small" data-peer-open="list">${esc(isIn ? tx("common.review", "去审批") : tx("common.manage", "管理 ›"))}</button>`}
+              ? `<div class="peer-ov-acts"><button type="button" class="btn ghost small" data-peer-open-history="${esc(p.id)}" title="${esc(tx("peer.historyBtnTitle", "查看与 {name} 的往来记录", { name: p.name }))}">${esc(tx("peer.historyBtn", "往来"))}</button><button type="button" class="btn small pm-repair-btn" data-peer-ov-repair="${esc(p.id)}" data-peer-name="${esc(p.name)}" title="${esc(tx("peer.repairCopyTitle", "复制我的邀请链接发给对方重新配对"))}">${esc(tx("peer.repairCopyBtn", "复制邀请链接重配"))}</button></div>`
+              : (!isIn && !isOut)
+                ? `<div class="peer-ov-acts"><button type="button" class="btn ghost small" data-peer-open-history="${esc(p.id)}" title="${esc(tx("peer.historyBtnTitle", "查看与 {name} 的往来记录", { name: p.name }))}">${esc(tx("peer.historyBtn", "往来"))}</button><button type="button" class="btn ghost small" data-peer-open="list">${esc(tx("common.manage", "管理 ›"))}</button></div>`
+                : `<button type="button" class="btn ${isIn ? "primary" : "ghost"} small" data-peer-open="list">${esc(isIn ? tx("common.review", "去审批") : tx("common.manage", "管理 ›"))}</button>`}
           </li>`;
     }).join("");
   }
@@ -17824,16 +19454,22 @@
       const st = p.state || "unconfigured", ver = p.readonly ? "" : plgVer(p.version);
       const stateLbl = pluginStateLabel(p);
       const sum = pluginCleanSummary(stateLbl, p.summary || p.legacy_source || "");
+      const webHref = pluginOpenWebHref(p);
+      const canOpenWeb = !!webHref && pluginCanOpenWeb(p);
       const rightCtrl = (p.readonly || !p.capabilities?.toggle)
         ? `<span class="int-coming-pill">${esc(tx("plg.readonlyPill"))}</span>`
         : `<div class="int-switch-wrap"><button type="button" class="switch" role="switch" aria-checked="${p.enabled ? "true" : "false"}" ${st === "connecting" ? "disabled" : ""} aria-label="${esc(tx(p.kind === "service" ? "plg.cardToggleServiceAria" : "plg.cardToggleAria", "", { name: p.name }))}" data-plugin-toggle="${esc(p.id)}"></button></div>`;
-      return `<article class="int-card${st === "error" ? " is-error" : ""}" data-plugin-card="${esc(p.id)}"><div class="int-card-top"><span class="int-logo" aria-hidden="true">${pluginIconSVG(p)}</span><div class="int-head"><h3 class="int-title"><button type="button" class="int-card-hit" data-plugin-open="${esc(p.id)}" aria-label="${esc(tx("plg.cardOpenAria", "", { name: p.name }))}">${esc(p.name)}</button></h3><p class="int-sub is-plugin-sub"><span class="int-kind-tag">${esc(pluginKindLabel(p.kind))}</span>${ver ? `<span class="int-sub-txt mono">${esc(ver)}</span>` : ""}</p></div>${rightCtrl}</div><p class="int-desc is-clamp-2">${esc(p.description || "")}</p><div class="int-foot"><span class="int-status is-${esc(st)}"><span class="sdot ${esc(st)}" aria-hidden="true"></span><span class="int-status-txt"><span class="int-state-lbl">${esc(stateLbl)}</span>${sum ? ` · ${esc(sum)}` : ""}</span></span><span class="int-act" aria-hidden="true">${esc(tx(st === "error" ? "common.fixChev" : "common.manage"))}</span></div></article>`;
+      const manageAct = `<span class="int-act" aria-hidden="true">${esc(tx(st === "error" ? "common.fixChev" : "common.manage"))}</span>`;
+      const footAct = canOpenWeb
+        ? `<span class="int-foot-acts"><a class="int-web-link" href="${esc(webHref)}" target="_blank" rel="noopener noreferrer" title="${esc(webHref)}" aria-label="${esc(tx("plg.openWebAria", "打开 {name} 页面", { name: p.name }))}">${esc(tx("plg.openWeb", "打开 ↗"))}</a>${manageAct}</span>`
+        : manageAct;
+      return `<article class="int-card${st === "error" ? " is-error" : ""}" data-plugin-card="${esc(p.id)}"><div class="int-card-top"><span class="int-logo" aria-hidden="true">${pluginIconSVG(p)}</span><div class="int-head"><h3 class="int-title"><button type="button" class="int-card-hit" data-plugin-open="${esc(p.id)}" aria-label="${esc(tx("plg.cardOpenAria", "", { name: p.name }))}">${esc(p.name)}</button></h3><p class="int-sub is-plugin-sub"><span class="int-kind-tag">${esc(pluginKindLabel(p.kind))}</span>${ver ? `<span class="int-sub-txt mono">${esc(ver)}</span>` : ""}</p></div>${rightCtrl}</div><p class="int-desc is-clamp-2">${esc(p.description || "")}</p><div class="int-foot"><span class="int-status is-${esc(st)}"><span class="sdot ${esc(st)}" aria-hidden="true"></span><span class="int-status-txt"><span class="int-state-lbl">${esc(stateLbl)}</span>${sum ? ` · ${esc(sum)}` : ""}</span></span>${footAct}</div></article>`;
     }).join("") : `<article class="int-card is-empty-install"><div><h3 class="int-title" style="margin-bottom:4px">${esc(tx("plg.emptyTitle"))}</h3><p class="int-desc" style="margin:0">${esc(tx("plg.emptyDesc"))}</p></div><button type="button" class="btn small" data-plugin-install-open>${INT_ICONS.plus}${esc(tx("plg.installFirstBtn"))}</button></article>`;
 
     const loadErrHTML = pluginErrors.length ? `<div class="int-modal-alert plg-load-errs" role="alert"><span class="sdot error" aria-hidden="true"></span><div><strong>${esc(tx("plg.loadErrTitle"))}</strong><ul>${pluginErrors.map((e) => `<li><code class="mono">${esc(e.path || e.id || "")}</code> — ${esc(e.error || "")}</li>`).join("")}</ul></div></div>` : "";
 
     return `<div class="int-intro-row">
-        <span class="int-summary-stat">${esc(summaryText)}</span>
+        <span class="int-summary-stat"><span class="sdot ${errCount > 0 ? "error" : "connected"}" aria-hidden="true"></span><span>${esc(summaryText)}</span></span>
         <div class="int-intro-acts">
           <button type="button" class="btn small" id="btn-open-plugin-install" data-plugin-install-open>${INT_ICONS.plus}${esc(tx("plg.installBtn"))}</button>
         </div>
@@ -17848,7 +19484,7 @@
         <span class="int-sec-path">~/.collie/plugins/</span>
       </div>
       ${loadErrHTML}
-      <section class="int-grid" aria-label="${esc(tx("plg.secLocalAria"))}">${pluginCards}</section>
+      <section class="int-grid is-two" aria-label="${esc(tx("plg.secLocalAria"))}">${pluginCards}</section>
       <details class="adv-fold" id="int-adv-fold">
         <summary>
           <span class="adv-sum-title">${esc(tx("int.advTitle", "自定义通知与本地脚本（高级）"))}</span>
@@ -18063,22 +19699,26 @@
       const pop = $(id);
       if (!pop) continue;
       if (instant) {
-        // Tab switches and modal teardown hide/unmount the anchor trigger in the
-        // same frame; suppress any in-flight or new exit fade immediately so a
-        // closing menu can never paint a ghost frame over the sidebar or new tab.
-        pop.classList?.add("is-instant-hide");
-        if (isPeerPopOpen(pop)) {
-          pop._skipClosePin = true;
-          try { pop.hidePopover(); } catch {}
-          pop._skipClosePin = false;
-        }
-        try {
-          if (typeof pop.getAnimations === "function") {
-            pop.getAnimations().forEach((a) => { try { a.cancel(); } catch {} });
+        const wasOpen = isPeerPopOpen(pop);
+        const hadPin = !!pop._closePin || !!pop._lastOpenRect;
+        if (wasOpen || hadPin) {
+          // Tab switches and modal teardown hide/unmount the anchor trigger in the
+          // same frame; suppress any in-flight or new exit fade immediately so a
+          // closing menu can never paint a ghost frame over the sidebar or new tab.
+          pop.classList?.add("is-instant-hide");
+          if (wasOpen) {
+            pop._skipClosePin = true;
+            try { pop.hidePopover(); } catch {}
+            pop._skipClosePin = false;
           }
-        } catch {}
-        releasePopoverClosePin(pop);
-        pop._lastOpenRect = null;
+          try {
+            if (typeof pop.getAnimations === "function") {
+              pop.getAnimations().forEach((a) => { try { a.cancel(); } catch {} });
+            }
+          } catch {}
+          releasePopoverClosePin(pop);
+          pop._lastOpenRect = null;
+        }
       } else if (isPeerPopOpen(pop)) {
         // Pin while the menu is still fully anchored/painted; the modal-close
         // path tears the anchor down right after hidePopover().
@@ -18117,6 +19757,14 @@
   guardPopoverClosePin($("#wd-more-menu"));
   let peerPanelAnim = null;
   let peerTabResizeObserver = null;
+  let peerHistoryHighlightTimer = 0;
+  let peerHistoryScrollRAF = 0;
+  let peerTabInkRAF = 0;
+  function clearPeerHistoryChrome() {
+    intModal?.removeAttribute?.("data-peer-view");
+    const backBtn = $("#peer-hist-back");
+    if (backBtn) backBtn.hidden = true;
+  }
   function stopPeerModalResources() {
     stopPeerCameraScan();
     hidePeerPopovers({ instant: true });
@@ -18130,16 +19778,60 @@
     }
     clearTimeout(peerCopyBtnTimer);
     peerCopyBtnTimer = 0;
+    clearTimeout(peerHistoryHighlightTimer);
+    peerHistoryHighlightTimer = 0;
+    if (peerHistoryScrollRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerHistoryScrollRAF);
+      peerHistoryScrollRAF = 0;
+    }
+    if (peerTabInkRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerTabInkRAF);
+      peerTabInkRAF = 0;
+    }
   }
 
   const intModal = $("#int-modal");
   let intModalCloseTabsTimer = 0;
+  let plgPanelAnim = null;
+  let plgTabResizeObserver = null;
+  let plgTabInkRAF = 0;
+  function stopPluginModalResources() {
+    if (plgPanelAnim) {
+      try { plgPanelAnim.cancel(); } catch {}
+      plgPanelAnim = null;
+    }
+    if (plgTabResizeObserver) {
+      try { plgTabResizeObserver.disconnect(); } catch {}
+      plgTabResizeObserver = null;
+    }
+    if (plgTabInkRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(plgTabInkRAF);
+      plgTabInkRAF = 0;
+    }
+  }
+  function resetIntModalChrome() {
+    clearTimeout(intModalCloseTabsTimer);
+    intModalCloseTabsTimer = 0;
+    stopPluginModalResources();
+    const tabsEl = $("#int-modal-tabs");
+    if (tabsEl) {
+      tabsEl.onclick = null;
+      tabsEl.onkeydown = null;
+      tabsEl.classList?.remove("has-ink", "is-ink-anim");
+    }
+    const bodyEl = $("#int-modal-body");
+    if (bodyEl) {
+      bodyEl.onclick = null;
+      bodyEl.onchange = null;
+    }
+  }
   async function closeIntModal(reason = "cancel") {
     if (!intModal?.open || intModal.hasAttribute("data-closing")) return;
     clearInterval(intPairTimer);
     intPairTimer = null;
     stopOnboardTimers();
     stopPeerModalResources();
+    stopPluginModalResources();
     if (pickOpen && intModal.contains(pickOpen)) closePick();
     if (dirCtx && intModal.contains(dirCtx.input)) closeDirPick(false);
     if (!supportsTopLayerExit()) {
@@ -18158,6 +19850,22 @@
   }
   if (intModal) {
     $("#int-modal-close")?.addEventListener("click", () => closeIntModal("cancel"));
+    $("#peer-hist-back")?.addEventListener("click", () => exitPeerHistory());
+    bindDrawerSheetDrag(
+      intModal,
+      null,
+      [intModal.querySelector(".int-sheet-head")],
+      () => !!intModal.open && !intModal.hasAttribute("data-closing") && !anyPeerPopOpen() && !pickOpen && !dirCtx,
+      () => closeIntModal("cancel"),
+      {
+        scrollAreas: [$("#int-modal-body")],
+        isDialog: true,
+        handleClickCloses: false,
+        slideOutOnDismiss: true,
+        fadeRatio: 0.65,
+        fadeMin: 200,
+      },
+    );
     if (!("closedBy" in HTMLDialogElement.prototype)) {
       let pressedOutside = false;
       const outside = (ev) => {
@@ -18193,16 +19901,26 @@
       intPairTimer = null;
       stopOnboardTimers();
       stopPeerModalResources();
+      stopPluginModalResources();
       if (pickOpen && intModal.contains(pickOpen)) closePick();
       if (dirCtx && intModal.contains(dirCtx.input)) closeDirPick(false);
       const clearTabs = () => {
         intModalCloseTabsTimer = 0;
         if (intModal.open) return;
+        clearPeerHistoryChrome();
+        intModal.removeAttribute("data-modal-kind");
         const tabsEl = $("#int-modal-tabs");
         if (tabsEl) {
           tabsEl.hidden = true;
+          tabsEl.onclick = null;
+          tabsEl.onkeydown = null;
           tabsEl.classList?.remove("has-ink", "is-ink-anim");
           tabsEl.innerHTML = "";
+        }
+        const bodyEl = $("#int-modal-body");
+        if (bodyEl) {
+          bodyEl.onclick = null;
+          bodyEl.onchange = null;
         }
       };
       clearTimeout(intModalCloseTabsTimer);
@@ -18264,9 +19982,9 @@
   function openIntModal(kind) {
     const item = (intPayload?.integrations || []).find((x) => x.kind === kind);
     if (!item || !intModal) return;
-    clearTimeout(intModalCloseTabsTimer);
-    intModalCloseTabsTimer = 0;
-    intModal.removeAttribute("data-modal-kind");
+    resetIntModalChrome();
+    intModal.setAttribute("data-modal-kind", kind === "feishu" ? "feishu" : "gitforge");
+    clearPeerHistoryChrome();
     const tabsEl = $("#int-modal-tabs");
     if (tabsEl) { tabsEl.hidden = true; tabsEl.innerHTML = ""; }
     intModalKind = kind;
@@ -18321,6 +20039,8 @@
     const termPR = extra.term_pr || (kind === "github" ? "PR" : "MR");
     const defaultEvents = termPR === "MR" ? { mr: true, mention: true, ci: true } : { pr: true, issue: true, ci: true };
     const evs = cfg.events && Object.keys(cfg.events).length ? { ...defaultEvents, ...cfg.events } : defaultEvents;
+    const authMode = cfg.auth_mode || (extra.supports_gh ? "gh" : "cli");
+    const shouldAutoProbe = authMode !== "pat";
     intModalDraft = {
       kind,
       engine: "gitforge",
@@ -18330,13 +20050,13 @@
       secret_set: !!item.secret_set,
       health: item.health || { state: "unconfigured" },
       extra,
-      auth_mode: cfg.auth_mode || (extra.supports_gh ? "gh" : "cli"),
+      auth_mode: authMode,
       pat: "",
       watch_mentions: cfg.watch_mentions !== false,
       repos: Array.isArray(cfg.repos) ? [...cfg.repos] : [],
       events: evs,
       handle_mode: cfg.handle_mode || "advise",
-      probeState: null,
+      probeState: shouldAutoProbe ? "probing" : null,
       probe: null,
       testState: null,
       testMsg: "",
@@ -18346,7 +20066,7 @@
     renderIntModal(item);
     if (!intModal.open) intModal.showModal();
     $("#int-modal-body").scrollTop = 0;
-    if (intModalDraft.auth_mode !== "pat") runForgeProbe(item);
+    if (shouldAutoProbe) runForgeProbe(item, { skipInitialRender: true });
   }
 
   function startPairPoll() {
@@ -18380,11 +20100,11 @@
     }, 2000);
   }
 
-  async function runForgeProbe(item) {
+  async function runForgeProbe(item, { skipInitialRender = false } = {}) {
     if (!intModalDraft || intModalKind !== item.kind) return;
     const d = intModalDraft;
     d.probeState = "probing";
-    renderIntModal(item);
+    if (!skipInitialRender) renderIntModal(item);
     try {
       const body = {
         config: { auth_mode: d.auth_mode, watch_mentions: d.watch_mentions, repos: d.repos, events: d.events, handle_mode: d.handle_mode },
@@ -18459,7 +20179,9 @@
 
   function openCliGuideModal() {
     if (!intModal) return;
-    intModal.removeAttribute("data-modal-kind");
+    resetIntModalChrome();
+    intModal.setAttribute("data-modal-kind", "cli-guide");
+    clearPeerHistoryChrome();
     const tabsEl = $("#int-modal-tabs");
     if (tabsEl) { tabsEl.hidden = true; tabsEl.innerHTML = ""; }
     intModalKind = "cli-guide";
@@ -18575,13 +20297,98 @@
     }
   }
 
+  const PLG_TAB_ORDER = ["overview", "config", "logs"];
+  function syncPluginTabInk({ animate = false } = {}) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "plugin" || !intModal || !intModal.open) return;
+    const tabsEl = $("#int-modal-tabs");
+    const inkEl = $("#plg-tab-ink");
+    const activeBtn = $(`#plg-tab-${d.tab}`);
+    if (!tabsEl || tabsEl.hidden || !inkEl || !activeBtn) return;
+    const x = activeBtn.offsetLeft || 0;
+    const w = activeBtn.offsetWidth || 0;
+    if (!w) return;
+    d._tabInkSyncedSeq = d._tabInkReqSeq || 0;
+    if (!animate || prefersPeerReducedMotion()) {
+      tabsEl.classList?.remove("is-ink-anim");
+      inkEl.style.transform = `translate3d(${x}px, 0, 0) scaleX(${w})`;
+      tabsEl.classList?.add("has-ink");
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (tabsEl.classList?.contains("has-ink")) {
+          tabsEl.classList.add("is-ink-anim");
+        }
+      }));
+      return;
+    }
+    tabsEl.classList?.add("has-ink", "is-ink-anim");
+    inkEl.style.transform = `translate3d(${x}px, 0, 0) scaleX(${w})`;
+  }
+  function schedulePluginTabInk({ animate = false, preferObserver = false } = {}) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "plugin" || !intModal || !intModal.open) return;
+    const req = (d._tabInkReqSeq = (d._tabInkReqSeq || 0) + 1);
+    if (plgTabInkRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(plgTabInkRAF);
+      plgTabInkRAF = 0;
+    }
+    const commit = () => {
+      plgTabInkRAF = 0;
+      if (!intModal?.open || intModalKind !== "plugin" || intModalDraft !== d) return;
+      if (d._tabInkSyncedSeq === req) return;
+      syncPluginTabInk({ animate });
+    };
+    if (typeof requestAnimationFrame !== "function") {
+      commit();
+      return;
+    }
+    if (preferObserver) {
+      plgTabInkRAF = requestAnimationFrame(() => {
+        plgTabInkRAF = 0;
+        if (!intModal?.open || intModalKind !== "plugin" || intModalDraft !== d) return;
+        if (d._tabInkSyncedSeq === req) return;
+        syncPluginTabInk({ animate });
+      });
+      return;
+    }
+    plgTabInkRAF = requestAnimationFrame(commit);
+  }
+  function switchPluginTab(next, { focusTab = false } = {}) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "plugin" || !next || d.tab === next) return;
+    const prevIdx = PLG_TAB_ORDER.indexOf(d.tab);
+    const nextIdx = PLG_TAB_ORDER.indexOf(next);
+    const dir = nextIdx >= prevIdx ? 1 : -1;
+    if (plgPanelAnim) {
+      try { plgPanelAnim.cancel(); } catch {}
+      plgPanelAnim = null;
+    }
+    d.tab = next;
+    const bodyEl = $("#int-modal-body");
+    if (bodyEl) bodyEl.scrollTop = 0;
+    if (next === "config" && !d.cfgDone && !d.cfgLoad) {
+      loadPluginConfig(d, { tabSwitched: true, dir });
+    } else if (next === "logs" && !d.logDone && !d.logLoad) {
+      loadPluginLogs(d, false, { tabSwitched: true, dir });
+    } else {
+      renderPluginModal({ tabSwitched: true, dir });
+    }
+    syncPluginTabInk({ animate: true });
+    if (focusTab) {
+      try { $(`#plg-tab-${next}`)?.focus?.({ preventScroll: true }); } catch {}
+    }
+  }
   function openPluginModal(id, tab = "overview") {
     const p = findLocalPlugin(id);
     if (!p || !intModal) return;
-    intModal.removeAttribute("data-modal-kind");
+    resetIntModalChrome();
+    intModal.setAttribute("data-modal-kind", "plugin");
+    clearPeerHistoryChrome();
     intModalKind = "plugin";
     intModalDraft = {
       id: p.id, p, tab,
+      _tabsSig: "",
+      cfgLoad: tab === "config",
+      logLoad: tab === "logs",
       schema: Array.isArray(p.config_schema) ? p.config_schema : [],
       val: {}, secSet: {}, sec: {}, clr: new Set(), rev: new Set(), ferr: {},
       cfgPath: p.config_path || "", lines: [], src: p.log_source || "", limit: 120, wrap: true, keep: true,
@@ -18589,13 +20396,15 @@
     renderPluginModal();
     if (!intModal.open) intModal.showModal();
     $("#int-modal-body").scrollTop = 0;
-    if (tab === "config") loadPluginConfig(intModalDraft);
-    if (tab === "logs") loadPluginLogs(intModalDraft);
+    schedulePluginTabInk({ animate: false, preferObserver: true });
+    if (tab === "config") loadPluginConfig(intModalDraft, { skipInitialRender: true });
+    if (tab === "logs") loadPluginLogs(intModalDraft, false, { skipInitialRender: true });
   }
 
-  async function loadPluginConfig(d) {
-    if (!d || d.cfgLoad) return;
-    d.cfgLoad = true; d.cfgErr = ""; renderPluginModal();
+  async function loadPluginConfig(d, { skipInitialRender = false, tabSwitched = false, dir = 1 } = {}) {
+    if (!d || (d.cfgLoad && !skipInitialRender)) return;
+    d.cfgLoad = true; d.cfgErr = "";
+    if (!skipInitialRender) renderPluginModal({ tabSwitched, dir });
     try {
       const r = await api(`/api/super/plugins/${encodeURIComponent(d.id)}/config`);
       if (!isPlgModal("plugin", d)) return;
@@ -18608,10 +20417,10 @@
     finally { d.cfgLoad = false; if (isPlgModal("plugin", d)) renderPluginModal(); }
   }
 
-  async function loadPluginLogs(d, silent = false) {
-    if (!d || d.logLoad) return;
+  async function loadPluginLogs(d, silent = false, { skipInitialRender = false, tabSwitched = false, dir = 1 } = {}) {
+    if (!d || (d.logLoad && !skipInitialRender)) return;
     d.logLoad = true; d.logErr = "";
-    if (!silent) renderPluginModal();
+    if (!silent && !skipInitialRender) renderPluginModal({ tabSwitched, dir });
     try {
       const r = await api(`/api/super/plugins/${encodeURIComponent(d.id)}/logs?lines=${encodeURIComponent(d.limit)}`);
       if (!isPlgModal("plugin", d)) return;
@@ -18639,7 +20448,7 @@
     return f.required && !String(raw ?? "").trim() ? tx("plg.cfgRequiredErr", "", v) : "";
   }
 
-  function renderPluginModal() {
+  function renderPluginModal({ tabSwitched = false, dir = 1 } = {}) {
     if (!intModal || !intModalDraft || intModalKind !== "plugin") return;
     const d = intModalDraft, p = findLocalPlugin(d.id) || d.p;
     if (!p) return;
@@ -18659,18 +20468,69 @@
       tabsEl.hidden = tabs.length <= 1;
       tabsEl.setAttribute("role", "tablist");
       tabsEl.setAttribute("aria-label", tx("plg.tabsAria"));
-      tabsEl.innerHTML = tabs.map(([id, k]) => `<button type="button" role="tab" aria-selected="${d.tab === id ? "true" : "false"}" data-plg-tab="${id}">${esc(tx(k))}</button>`).join("");
-      tabsEl.onclick = (ev) => {
-        const next = ev.target.closest("[data-plg-tab]")?.dataset.plgTab;
-        if (!next || d.tab === next) return;
-        d.tab = next; renderPluginModal(); $("#int-modal-body").scrollTop = 0;
-        if (next === "config" && !d.cfgDone) loadPluginConfig(d);
-        if (next === "logs" && !d.logDone) loadPluginLogs(d);
-      };
+      const tabSig = `${curLang()}|${tabs.map(([id]) => id).join(",")}`;
+      if (d._tabsSig !== tabSig) {
+        d._tabsSig = tabSig;
+        tabsEl.classList?.remove("has-ink", "is-ink-anim");
+        tabsEl.innerHTML = tabs.map(([id, k]) => `<button type="button" role="tab" id="plg-tab-${id}" tabindex="${d.tab === id ? "0" : "-1"}" aria-selected="${d.tab === id ? "true" : "false"}" data-plg-tab="${id}">${esc(tx(k))}</button>`).join("")
+          + `<span class="pm-tab-ink" id="plg-tab-ink" aria-hidden="true"></span>`;
+        if (plgTabResizeObserver) {
+          try { plgTabResizeObserver.disconnect(); } catch {}
+          plgTabResizeObserver = null;
+        }
+        if (typeof ResizeObserver === "function" && tabs.length > 1) {
+          plgTabResizeObserver = new ResizeObserver(() => syncPluginTabInk({ animate: false }));
+          try { plgTabResizeObserver.observe(tabsEl); } catch {}
+        }
+        tabsEl.onclick = (ev) => {
+          const next = ev.target.closest("[data-plg-tab]")?.dataset.plgTab;
+          if (!next || d.tab === next) return;
+          switchPluginTab(next);
+        };
+        tabsEl.onkeydown = (ev) => {
+          const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+          if (!keys.includes(ev.key) || tabs.length <= 1) return;
+          const ids = tabs.map(([id]) => id);
+          const idx = Math.max(0, ids.indexOf(d.tab));
+          let nextIdx = idx;
+          if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + ids.length) % ids.length;
+          else if (ev.key === "ArrowRight") nextIdx = (idx + 1) % ids.length;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = ids.length - 1;
+          ev.preventDefault();
+          switchPluginTab(ids[nextIdx], { focusTab: true });
+        };
+      } else {
+        for (const [id] of tabs) {
+          const btn = $(`#plg-tab-${id}`);
+          if (!btn) continue;
+          const on = d.tab === id;
+          btn.setAttribute("aria-selected", on ? "true" : "false");
+          btn.tabIndex = on ? 0 : -1;
+        }
+      }
     }
+    const body = $("#int-modal-body");
+    const keepScroll = !tabSwitched && intModal.open ? body.scrollTop : 0;
     if (d.tab === "overview") renderPluginOverviewTab(d, p);
     else if (d.tab === "config") renderPluginConfigTab(d, p);
     else renderPluginLogsTab(d, p);
+    body.scrollTop = keepScroll;
+    const panelEl = body?.querySelector?.(".plg-panel");
+    if (tabSwitched && panelEl && !prefersPeerReducedMotion() && typeof panelEl.animate === "function") {
+      if (plgPanelAnim) {
+        try { plgPanelAnim.cancel(); } catch {}
+      }
+      plgPanelAnim = panelEl.animate(
+        [
+          { opacity: 0, transform: `translate3d(${dir * 4}px, 0, 0)` },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: 145, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+      );
+      plgPanelAnim.onfinish = () => { plgPanelAnim = null; };
+      plgPanelAnim.oncancel = () => { plgPanelAnim = null; };
+    }
   }
 
   function renderPluginOverviewTab(d, p) {
@@ -18684,6 +20544,8 @@
       if (caps.restart) btns.push(`<button type="button" class="btn small" data-plg-act="restart" ${dis}>${esc(tx("plg.actRestart"))}</button>`);
     }
     if (caps.check) btns.push(`<button type="button" class="btn small" data-plg-act="check" ${dis}>${esc(tx("plg.actCheck"))}</button>`);
+    const webHref = pluginOpenWebHref(p);
+    if (webHref && (!d.busy || d.busy === "check") && pluginCanOpenWeb(p)) btns.push(`<a class="btn small plg-web-btn" href="${esc(webHref)}" target="_blank" rel="noopener noreferrer" title="${esc(webHref)}" aria-label="${esc(tx("plg.openWebAria", "打开 {name} 页面", { name: p.name }))}">${esc(tx("plg.openWeb", "打开 ↗"))}</a>`);
     if (p.registered_forge && (intPayload?.integrations || []).some((x) => x.kind === p.id)) btns.push(`<button type="button" class="btn small" data-plg-open-forge>${esc(tx("plg.openForgeConfig"))}</button>`);
 
     const upd = d.upd ? `<div class="plg-update-box" role="status"><div>${esc(d.upd.has_update ? tx("plg.updateFound", "", { latest: d.upd.latest_version, cur: d.upd.current_version }) : tx("plg.updateUpToDate", "", { cur: d.upd.current_version }))}</div>${d.upd.has_update && d.upd.preview_token ? `<button type="button" class="btn primary plg-xs" id="plg-apply-upd" ${d.updApply ? "disabled" : ""}>${esc(tx(d.updApply ? "plg.updating" : "plg.applyUpdate"))}</button>` : ""}</div>` : "";
@@ -18701,7 +20563,7 @@
     ].map(([k, v, m]) => `<div class="plg-meta-row"><dt>${esc(tx(k))}</dt><dd${m ? ' class="mono"' : ""}>${v}</dd></div>`).join("");
 
     const body = $("#int-modal-body"), idEnc = encodeURIComponent(p.id);
-    body.innerHTML = `${plgAlert(p.state === "error" ? (p.error || p.summary) : "", tx("plg.errBanner"))}${plgAlert(p.duplicate_warning, tx("plg.dupBanner"), "status")}<section class="int-sec"><h3 class="int-sec-title">${esc(tx("plg.secControl"))}</h3><div class="plg-ctrl-row">${btns.join("")}</div>${p.summary ? `<p class="int-field-help">${esc(tx("plg.curSummary", "", { summary: p.summary }))}</p>` : ""}</section><section class="int-sec"><h3 class="int-sec-title">${esc(tx("plg.secInfo"))}</h3><dl class="plg-meta-list">${meta}</dl></section>${maint}`;
+    body.innerHTML = `<div class="plg-panel" role="tabpanel" aria-labelledby="plg-tab-overview">${plgAlert(p.state === "error" ? (p.error || p.summary) : "", tx("plg.errBanner"))}${plgAlert(p.duplicate_warning, tx("plg.dupBanner"), "status")}<section class="int-sec"><h3 class="int-sec-title">${esc(tx("plg.secControl"))}</h3><div class="plg-ctrl-row">${btns.join("")}</div>${p.summary ? `<p class="int-field-help">${esc(tx("plg.curSummary", "", { summary: p.summary }))}</p>` : ""}</section><section class="int-sec"><h3 class="int-sec-title">${esc(tx("plg.secInfo"))}</h3><dl class="plg-meta-list">${meta}</dl></section>${maint}</div>`;
     $("#int-modal-foot").innerHTML = `<span class="int-field-help mono">${esc(p.id)}</span><div class="int-sheet-foot-right"><button type="button" class="btn small" id="plg-done-btn">${esc(tx("plg.done"))}</button></div>`;
     $("#plg-done-btn").onclick = () => closeIntModal("cancel");
     body.onchange = (ev) => { if (ev.target.id === "plg-keep-cfg") d.keep = !!ev.target.checked; };
@@ -18713,14 +20575,16 @@
         d.busy = act; renderPluginModal();
         try {
           const res = await api(`/api/super/plugins/${idEnc}/action`, { body: { action: act } });
-          if (res?.plugin && pluginsPayload?.plugins) {
-            const i = pluginsPayload.plugins.findIndex((x) => x.id === p.id);
-            if (i >= 0) pluginsPayload.plugins[i] = res.plugin;
+          if (res?.plugin) {
             d.p = res.plugin;
+            if (pluginsPayload?.plugins) {
+              const i = pluginsPayload.plugins.findIndex((x) => x.id === p.id);
+              if (i >= 0) pluginsPayload.plugins[i] = res.plugin;
+            }
           }
           const tk = { start: s ? "plg.startedToast" : "plg.enabledToast", stop: s ? "plg.stoppedToast" : "plg.disabledToast", restart: "plg.restartedToast", check: "plg.checkedToast" }[act];
           toast(tk ? tx(tk, "", { name: p.name }) : tx("plg.done"));
-          await refreshPluginsData(false);
+          await refreshPluginsData(false).catch(() => { if (res?.plugin) repaintIntegrationsGrid(false); });
         } catch (err) { toast(err.message || tx("common.loadFailed"), "attn"); }
         finally { d.busy = ""; if (isPlgModal("plugin", d)) renderPluginModal(); }
       } else if (b.hasAttribute("data-plg-open-forge")) openIntModal(p.id);
@@ -18757,7 +20621,7 @@
     const body = $("#int-modal-body"), noAuto = 'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"';
     body.onclick = null; body.onchange = null;
     if (d.cfgLoad && !d.cfgDone) {
-      body.innerHTML = `<p class="int-field-help">${esc(tx("plg.cfgLoading"))}</p>`;
+      body.innerHTML = `<div class="plg-panel" role="tabpanel" aria-labelledby="plg-tab-config"><div class="int-modal-loading" role="status"><span class="int-spinner" aria-hidden="true"></span><span>${esc(tx("plg.cfgLoading"))}</span></div></div>`;
       $("#int-modal-foot").innerHTML = `<div class="int-sheet-foot-right"><button type="button" class="btn small" id="plg-cfg-cancel">${esc(tx("common.close"))}</button></div>`;
       $("#plg-cfg-cancel").onclick = () => closeIntModal("cancel");
       return;
@@ -18789,7 +20653,7 @@
       return wrap("", `<input class="mono" id="${esc(fid)}" name="${esc(f.key)}" type="text" value="${esc(d.val[f.key] ?? "")}" data-plg-val="${esc(f.key)}" ${noAuto} ${a11y}>`);
     }).join("");
 
-    body.innerHTML = `${plgAlert(d.cfgErr)}<form class="plg-form" id="plg-config-form" novalidate><section class="int-sec">${fields || `<p class="int-field-help">${esc(tx("plg.cfgEmpty"))}</p>`}</section>${schema.length ? `<section class="int-sec"><p class="int-field-help">${tx("plg.cfgFooterNoteHtml", "", { path: esc(d.cfgPath || p.config_path || "config.json") })}</p></section>` : ""}</form>`;
+    body.innerHTML = `<div class="plg-panel" role="tabpanel" aria-labelledby="plg-tab-config">${plgAlert(d.cfgErr)}<form class="plg-form" id="plg-config-form" novalidate><section class="int-sec">${fields || `<p class="int-field-help">${esc(tx("plg.cfgEmpty"))}</p>`}</section>${schema.length ? `<section class="int-sec"><p class="int-field-help">${tx("plg.cfgFooterNoteHtml", "", { path: esc(d.cfgPath || p.config_path || "config.json") })}</p></section>` : ""}</form></div>`;
     const willRestart = p.kind === "service" && p.state === "connected" && p.capabilities?.restart;
     $("#int-modal-foot").innerHTML = `<button type="button" class="btn ghost small" id="plg-cfg-cancel">${esc(tx("common.cancel"))}</button><div class="int-sheet-foot-right">${schema.length ? `<button type="submit" form="plg-config-form" class="btn primary small" id="plg-cfg-save" ${d.saving ? "disabled" : ""}>${esc(tx(d.saving ? "common.saving" : (willRestart ? "plg.cfgSaveRestart" : "plg.cfgSave")))}</button>` : ""}</div>`;
     $("#plg-cfg-cancel").onclick = () => closeIntModal("cancel");
@@ -18801,7 +20665,7 @@
       if (!Array.isArray(d.val[k])) d.val[k] = [];
       if (!d.val[k].includes(v)) d.val[k].push(v);
       delete d.ferr[k]; renderPluginModal();
-      $(`[data-plg-chip-in="${CSS.escape(k)}"]`, intModal)?.focus();
+      try { $(`[data-plg-chip-in="${CSS.escape(k)}"]`, intModal)?.focus?.({ preventScroll: true }); } catch {}
     };
     form.onclick = (ev) => {
       const b = ev.target.closest("[data-plg-bool],[data-plg-chip-add],[data-plg-chip-rm],[data-plg-secret-eye],[data-plg-secret-clear]");
@@ -18825,7 +20689,7 @@
         if (had !== Boolean(inp.value)) {
           const pos = inp.selectionStart; renderPluginModal();
           const ni = $(`[data-plg-secret="${CSS.escape(k)}"]`, intModal);
-          if (ni) { ni.focus(); try { ni.setSelectionRange(pos, pos); } catch {} }
+          if (ni) { try { ni.focus({ preventScroll: true }); ni.setSelectionRange(pos, pos); } catch {} }
         }
       }
     };
@@ -18868,7 +20732,7 @@
 
   function renderPluginLogsTab(d, p) {
     const body = $("#int-modal-body"), content = d.logLoad && !d.logDone ? tx("plg.logsLoading") : (d.lines.length ? d.lines.join("\n") : tx("plg.logsEmpty"));
-    body.innerHTML = `${plgAlert(d.logErr)}<div class="plg-log-bar"><div class="plg-log-bar-left"><span>${esc(tx("plg.logsRecent"))}</span><select class="plg-sel-in" id="plg-log-limit" aria-label="${esc(tx("plg.logsLinesAria"))}">${[50, 120, 300].map((n) => `<option value="${n}" ${d.limit === n ? "selected" : ""}>${esc(tx("plg.logsLinesOpt", "", { n }))}</option>`).join("")}</select></div><div class="plg-log-bar-right"><button type="button" class="btn plg-xs${d.wrap ? " is-on" : ""}" id="plg-log-wrap" aria-pressed="${d.wrap ? "true" : "false"}">${esc(tx("plg.logsWrap"))}</button><button type="button" class="btn plg-xs" id="plg-log-copy">${esc(tx("common.copy"))}</button><button type="button" class="btn plg-xs" id="plg-log-refresh" ${d.logLoad ? "disabled" : ""}>${esc(tx("plg.logsRefresh"))}</button></div></div><pre class="plg-log-box${d.wrap ? " is-wrap" : ""}" id="plg-log-pre">${esc(content)}</pre><div class="plg-log-foot"><span class="mono" style="overflow-wrap:anywhere">${esc(d.src || p.log_source || "stdout")}</span><span>${esc(tx(d.trunc ? "plg.logsTruncated" : "plg.logsRedacted"))}</span></div>`;
+    body.innerHTML = `<div class="plg-panel" role="tabpanel" aria-labelledby="plg-tab-logs">${plgAlert(d.logErr)}<div class="plg-log-bar"><div class="plg-log-bar-left"><span>${esc(tx("plg.logsRecent"))}</span><select class="plg-sel-in" id="plg-log-limit" aria-label="${esc(tx("plg.logsLinesAria"))}">${[50, 120, 300].map((n) => `<option value="${n}" ${d.limit === n ? "selected" : ""}>${esc(tx("plg.logsLinesOpt", "", { n }))}</option>`).join("")}</select></div><div class="plg-log-bar-right"><button type="button" class="btn plg-xs${d.wrap ? " is-on" : ""}" id="plg-log-wrap" aria-pressed="${d.wrap ? "true" : "false"}">${esc(tx("plg.logsWrap"))}</button><button type="button" class="btn plg-xs" id="plg-log-copy">${esc(tx("common.copy"))}</button><button type="button" class="btn plg-xs" id="plg-log-refresh" ${d.logLoad ? "disabled" : ""}>${esc(tx("plg.logsRefresh"))}</button></div></div><pre class="plg-log-box${d.wrap ? " is-wrap" : ""}" id="plg-log-pre">${esc(content)}</pre><div class="plg-log-foot"><span class="mono" style="overflow-wrap:anywhere">${esc(d.src || p.log_source || "stdout")}</span><span>${esc(tx(d.trunc ? "plg.logsTruncated" : "plg.logsRedacted"))}</span></div></div>`;
     $("#int-modal-foot").innerHTML = `<span class="int-field-help tnum">${esc(tx("plg.logsCount", "", { n: d.lines.length }))}</span><div class="int-sheet-foot-right"><button type="button" class="btn small" id="plg-log-close">${esc(tx("common.close"))}</button></div>`;
     $("#plg-log-close").onclick = () => closeIntModal("cancel");
     body.onchange = (ev) => { if (ev.target.id === "plg-log-limit") { d.limit = Number(ev.target.value) || 120; loadPluginLogs(d); } };
@@ -18882,7 +20746,9 @@
 
   function openPluginInstallModal() {
     if (!intModal) return;
-    intModal.removeAttribute("data-modal-kind");
+    resetIntModalChrome();
+    intModal.setAttribute("data-modal-kind", "plugin-install");
+    clearPeerHistoryChrome();
     const tabsEl = $("#int-modal-tabs");
     if (tabsEl) { tabsEl.hidden = true; tabsEl.innerHTML = ""; }
     intModalKind = "plugin-install";
@@ -18890,12 +20756,13 @@
     renderPluginInstallModal();
     if (!intModal.open) intModal.showModal();
     $("#int-modal-body").scrollTop = 0;
-    $("#plg-inst-source")?.focus();
+    try { $("#plg-inst-source")?.focus?.({ preventScroll: true }); } catch {}
   }
 
   function renderPluginInstallModal(focusHeading = false) {
     if (!intModal || !intModalDraft || intModalKind !== "plugin-install") return;
     const d = intModalDraft, body = $("#int-modal-body"), noAuto = 'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"';
+    const keepScroll = !focusHeading && intModal.open ? body.scrollTop : 0;
     body.onclick = null; body.onchange = null;
     $("#int-modal-icon").innerHTML = INT_ICONS.download;
     $("#int-modal-state").innerHTML = "";
@@ -18945,7 +20812,7 @@
       const n = d.sel.size;
       const lbl = d.ibusy ? tx("plg.instInstalling") : (multi ? tx("plg.instConfirmBtnN", "", { n }) : tx("plg.instConfirmBtn"));
       $("#int-modal-foot").innerHTML = `<button type="button" class="btn ghost small" id="plg-inst-back" ${d.ibusy ? "disabled" : ""}>${esc(tx("plg.instBackBtn"))}</button><div class="int-sheet-foot-right"><button type="button" class="btn primary small" id="plg-inst-confirm" ${!n || d.ibusy ? "disabled" : ""}>${esc(lbl)}</button></div>`;
-      $("#plg-inst-back").onclick = () => { d.step = 1; d.perr = ""; renderPluginInstallModal(true); };
+      $("#plg-inst-back").onclick = () => { d.step = 1; d.perr = ""; renderPluginInstallModal(true); body.scrollTop = 0; };
       body.onchange = (ev) => { const id = ev.target.dataset.plgInstPick; if (id) { ev.target.checked ? d.sel.add(id) : d.sel.delete(id); renderPluginInstallModal(); } };
       $("#plg-inst-confirm").onclick = async () => {
         if (d.ibusy || !d.sel.size || !pv.preview_token) return;
@@ -18962,7 +20829,8 @@
         }
       };
     }
-    if (focusHeading) $("#int-modal-title")?.focus();
+    body.scrollTop = keepScroll;
+    if (focusHeading) { try { $("#int-modal-title")?.focus?.({ preventScroll: true }); } catch {} }
   }
 
   function renderIntModal(item) {
@@ -19102,6 +20970,8 @@
 
   function renderFeishuIntModal(item) {
     const d = intModalDraft;
+    const bodyEl = $("#int-modal-body");
+    const keepScroll = intModal.open && bodyEl ? bodyEl.scrollTop : 0;
     const isConfigured = !!(d.configured || d.secret_set || item?.configured || item?.secret_set);
     const st = intEffectiveState({ configured: !!d.app_id && (d.secret_set || !!d.app_secret), enabled: d.enabled, health: d.health });
     const ob = d.onboard;
@@ -19477,6 +21347,8 @@
       `;
     }
 
+    if (bodyEl && keepScroll > 0) bodyEl.scrollTop = keepScroll;
+
     const renderFeishuFoot = () => {
       const showSave = isConfigured || d.manualOpen || !!d.app_id.trim() || !!d.app_secret.trim();
       $("#int-modal-foot").innerHTML = `
@@ -19633,7 +21505,7 @@
     $("#fs-ob-persona-toggle")?.addEventListener("click", () => {
       d.onboardPersonaOpen = !d.onboardPersonaOpen;
       renderIntModal(item);
-      if (d.onboardPersonaOpen) $("#fs-ob-name")?.focus();
+      if (d.onboardPersonaOpen) { try { $("#fs-ob-name")?.focus?.({ preventScroll: true }); } catch {} }
     });
     intModal.querySelectorAll('input[name="fs_ob_avatar"]').forEach((inp) => {
       inp.addEventListener("change", () => {
@@ -19850,6 +21722,8 @@
 
   function renderGitForgeIntModal(item) {
     const d = intModalDraft;
+    const bodyEl = $("#int-modal-body");
+    const keepScroll = intModal.open && bodyEl ? bodyEl.scrollTop : 0;
     const extra = d.extra || {};
     const isGitHub = !!(extra.supports_gh && extra.supports_pat);
     const isConfigured = !!(d.configured || d.secret_set || item?.configured || item?.secret_set);
@@ -20021,6 +21895,7 @@
         </div>
       </section>
     `;
+    if (bodyEl && keepScroll > 0) bodyEl.scrollTop = keepScroll;
 
     $("#int-modal-foot").innerHTML = `
       ${isConfigured ? `<button type="button" class="btn ghost small" id="gf-reset-btn" ${d.saving ? "disabled" : ""}>${esc(tx("fs.resetConfig", "清空配置"))}</button>` : ""}
@@ -20063,7 +21938,7 @@
       if (!v || !v.includes("/")) { toast(tx("gf.repoBadFmt", "请按 org/repo 格式输入"), "attn"); inp.focus(); return; }
       if (!d.repos.includes(v)) d.repos.push(v);
       renderIntModal(item);
-      $("#gf-repo-input")?.focus();
+      try { $("#gf-repo-input")?.focus?.({ preventScroll: true }); } catch {}
     };
     $("#gf-add-repo")?.addEventListener("click", addRepo);
     const gfRepoInput = $("#gf-repo-input");
@@ -20381,6 +22256,11 @@
         if (bioInput && bioInput.value !== d.hubBioInput) bioInput.value = d.hubBioInput;
       }
       patchPeerNameGuidance();
+      if (d.historyPeerId) {
+        const hit = (pr?.peers || []).find((x) => x.id === d.historyPeerId);
+        if (hit) d.historyPeer = hit;
+        syncPeerHistoryHeader();
+      }
       if (nextSig !== prevSig) {
         patchPeerHeaderAndList();
         patchPeerQRCard();
@@ -20494,14 +22374,971 @@
     }
   }
 
+  const PEER_CHAT_LEGACY_SLUG_RE = /\s*[（(]\s*#[a-z0-9][a-z0-9_-]{0,63}(?:\s*·\s*\d+\s*ms)?\s*[）)]/gi;
+  const PEER_CHAT_INTERNAL_REF_RE = /\bpeer:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?/g;
+  const PEER_COLLIE_MARK_SVG = `<svg viewBox="0 0 64 64" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 31.5c6.5-1.4 12-3.2 17-6.2 2.6-3 5.2-5 8.4-5.9L38.4 10l6.4 10.4c4.6 3.2 7.2 8.4 7.4 14.6.2 3.6 1.4 6 2.8 8.2-1.6 1.4-2.4 3.4-2.4 5.8 0 2.2-.6 4-1.6 5.6"/><path d="M38.4 10l-3.6 3.2"/><path d="M9.5 31.5c1.2 2.6 4.6 4 10 4 3.4 0 6.4 1 8.8 3"/><path d="M28.3 38.5c-.4 2.8.6 4.6 2.6 5.8-.8 2.2-.2 4.2 1.8 5.6-.2 1.8.4 3.2 1.6 4.4"/><path d="M37 37c2 2.4 2.6 5.2 2 8.4M44 35c2.2 2.6 3 5.6 2.4 9"/></g><circle cx="30.6" cy="26.2" r="2.0" fill="currentColor"/><circle cx="10" cy="31.6" r="2.3" fill="currentColor"/></svg>`;
+  const PEER_SHIELD_QUIET_SVG = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/></svg>`;
+
+  function cleanPeerChatTitle(raw) {
+    let s = String(raw ?? "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    s = s.replace(PEER_CHAT_LEGACY_SLUG_RE, "").replace(PEER_CHAT_INTERNAL_REF_RE, "").replace(/\s+/g, " ").trim();
+    return s.replace(/^[·\s]+|[·\s]+$/g, "").trim();
+  }
+
+  function cleanPeerChatBody(raw) {
+    let s = String(raw ?? "").replace(/\r\n?/g, "\n").trim();
+    if (!s) return "";
+    const startIdx = s.indexOf("--- 来信开始");
+    if (startIdx >= 0) {
+      const rest = s.slice(startIdx);
+      const nl = rest.indexOf("\n");
+      if (nl >= 0) {
+        s = rest.slice(nl + 1);
+        const endIdx = s.indexOf("--- 来信结束 ---");
+        if (endIdx >= 0) s = s.slice(0, endIdx);
+        s = s.trim();
+      }
+    } else if (s.startsWith("[狗友来信 · ")) {
+      const lines = s.split("\n");
+      let i = 0;
+      while (i < lines.length) {
+        const l = lines[i].trim();
+        if (!l || l.startsWith("[狗友来信 · ") || l.startsWith("硬约束") || l.startsWith("动作：")) {
+          i++;
+          continue;
+        }
+        break;
+      }
+      s = lines.slice(i).join("\n").trim();
+    }
+    s = s.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, "");
+    s = s.split("\n").map((line) => line.replace(PEER_CHAT_LEGACY_SLUG_RE, "").replace(PEER_CHAT_INTERNAL_REF_RE, "").replace(/[ \t]+$/, "")).join("\n");
+    return s.replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function peerChatShouldShowTitle(title, body) {
+    const t = String(title || "").trim();
+    const b = String(body || "").trim();
+    if (!t || !b) return false;
+    const norm = (v) => v.replace(/\s+/g, " ").trim();
+    const nt = norm(t).replace(/[…\.]{1,3}$/, "").trim();
+    const nb = norm(b);
+    if (!nt || nb === norm(t) || nb.startsWith(nt) || nb.includes(nt)) return false;
+    // Keep natural Collie conversational flow: when the body is already a full
+    // message, avoid stacking an email-like subject header above it; only show
+    // a concise context lead when the body itself is ultra-brief.
+    return nb.length < 20;
+  }
+
+  function peerChatKindLabel(kind) {
+    const k = String(kind || "").toLowerCase();
+    if (k === "assist" || k === "handoff") return tx("peer.historyKindAssist", "协助");
+    if (k === "fyi") return tx("peer.historyKindFyi", "知会");
+    if (k === "reply") return tx("peer.historyKindReply", "回信");
+    if (k === "ack") return tx("peer.historyKindAck", "回执");
+    return tx("peer.historyKindAsk", "协查");
+  }
+
+  function peerChatStatusInfo(direction, status) {
+    const isOut = String(direction || "").toLowerCase() === "out";
+    const st = String(status || "").toLowerCase();
+    if (!isOut) return { text: "", cls: "" };
+    if (st === "delivered") return { text: tx("peer.historyStDelivered", "已送达"), cls: "" };
+    if (st === "queued") return { text: tx("peer.historyStQueued", "待上线送达"), cls: "is-queued" };
+    if (st === "expired") return { text: tx("peer.historyStExpired", "已过期"), cls: "is-warn" };
+    if (st === "failed") return { text: tx("peer.historyStFailed", "未送达"), cls: "is-warn" };
+    return { text: "", cls: "" };
+  }
+
+  function peerHistoryClampTitle(raw, maxLen = 44) {
+    const s = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length <= maxLen) return s;
+    return chars.slice(0, Math.max(1, maxLen - 1)).join("").trimEnd() + "…";
+  }
+
+  function peerHistoryDeriveTitle(turns) {
+    for (const t of turns) {
+      if (t.title) return peerHistoryClampTitle(t.title, 44);
+    }
+    const firstBody = String(turns[0]?.body || "").trim();
+    if (firstBody) {
+      const firstLine = firstBody.split(/\n/)[0].trim();
+      const firstClause = firstLine.split(/[。！？!?]/)[0].trim() || firstLine;
+      return peerHistoryClampTitle(firstClause, 26);
+    }
+    return tx("peer.historyUntitled", "未命名话题");
+  }
+
+  function peerHistoryNormCompare(raw) {
+    return String(raw || "")
+      .replace(/^(?:(?:re|fwd|回复|转发)\s*[:：]\s*)+/i, "")
+      .replace(/[…\.。！？!?]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function peerHistoryTurnSubTitle(turn, topicTitle, isFirstTurn = false) {
+    if (isFirstTurn || !turn || turn.isAck) return "";
+    const rawTitle = String(turn.title || "").trim();
+    if (!rawTitle) return "";
+    const nt = peerHistoryNormCompare(rawTitle);
+    if (!nt) return "";
+    const nTopic = peerHistoryNormCompare(topicTitle);
+    if (nTopic && (nt === nTopic || nTopic.startsWith(nt) || nt.startsWith(nTopic))) {
+      return "";
+    }
+    const body = String(turn.body || "").trim();
+    if (body) {
+      const firstLine = body.split(/\n/)[0].trim();
+      const firstSentence = firstLine.split(/[。！？!?]/)[0].trim() || firstLine;
+      const nFirst = peerHistoryNormCompare(firstSentence);
+      const nLine = peerHistoryNormCompare(firstLine);
+      if (
+        (nFirst && (nFirst === nt || nFirst.startsWith(nt) || nt.startsWith(nFirst) || nFirst.includes(nt))) ||
+        (nLine && (nLine === nt || nLine.startsWith(nt)))
+      ) {
+        return "";
+      }
+    }
+    return peerHistoryClampTitle(rawTitle, 44);
+  }
+
+  function peerHistoryCompactDur(ms, allowSec = false) {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return allowSec && sec >= 10 ? `${sec}s` : "";
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `${hr}h`;
+    return `${Math.floor(hr / 24)}d`;
+  }
+
+  function peerHistoryProseDur(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return tx("peer.historyDurLessMin", "不到 1 分钟");
+    const min = Math.floor(sec / 60);
+    if (min < 60) return tx("peer.historyDurMin", "{n} 分钟", { n: min });
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return tx("peer.historyDurHour", "{n} 小时", { n: hr });
+    return tx("peer.historyDurDay", "{n} 天", { n: Math.floor(hr / 24) });
+  }
+
+  function peerHistoryTurnTimeLabel(ms, topicDayKey) {
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    if (topicDayKey && localDayKey(ms) !== topicDayKey) return sepTime(ms);
+    return hhmm(ms);
+  }
+
+  function peerHistoryNeedsReplyKind(kind) {
+    return kind === "ask" || kind === "assist" || kind === "handoff";
+  }
+
+  function groupPeerHistoryTopics(rawMsgs, opts = {}) {
+    const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+    const items = (Array.isArray(rawMsgs) ? rawMsgs : [])
+      .filter((m) => m && typeof m === "object")
+      .map((m, idx) => {
+        const dir = String(m.direction || "").toLowerCase() === "out" ? "out" : "in";
+        const kind = String(m.kind || "ask").toLowerCase();
+        const isAck = kind === "ack";
+        const tsRaw = +new Date(m.created_at);
+        const ts = Number.isFinite(tsRaw) ? tsRaw : 0;
+        const title = cleanPeerChatTitle(m.title || m.subject || "");
+        let body = cleanPeerChatBody(m.body || "");
+        if (!body) body = title || (isAck ? tx("peer.historyAckFallback", "已收到") : "");
+        const explicitTopic = String(m.topic_id || "").trim() || (parsePeerRef(m.thread || "")?.topicId || "");
+        return {
+          raw: m,
+          idx,
+          msgId: String(m.msg_id || `m_${idx}`),
+          entryId: String(m.entry_id || ""),
+          inReplyTo: String(m.in_reply_to || "").trim(),
+          explicitTopic,
+          dir,
+          kind,
+          isAck,
+          status: String(m.status || "").toLowerCase(),
+          title,
+          body,
+          ts,
+          createdAt: m.created_at,
+        };
+      })
+      .sort((a, b) => (a.ts - b.ts) || (a.idx - b.idx));
+
+    const n = items.length;
+    if (!n) return { topics: [], days: [] };
+
+    // Disjoint-set union groups messages by explicit topic_id / thread topic,
+    // in_reply_to chains, and natural conversational proximity for legacy untagged rows.
+    const parent = Array.from({ length: n }, (_, i) => i);
+    function find(x) {
+      let r = x;
+      while (parent[r] !== r) r = parent[r];
+      let c = x;
+      while (parent[c] !== r) {
+        const next = parent[c];
+        parent[c] = r;
+        c = next;
+      }
+      return r;
+    }
+    function unite(a, b) {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+    }
+
+    const byMsgId = new Map();
+    const byTopic = new Map();
+    const linkedByReply = new Set();
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      if (it.msgId && !byMsgId.has(it.msgId)) byMsgId.set(it.msgId, i);
+      if (it.explicitTopic) {
+        if (byTopic.has(it.explicitTopic)) unite(byTopic.get(it.explicitTopic), i);
+        else byTopic.set(it.explicitTopic, i);
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const ref = items[i].inReplyTo;
+      if (ref && byMsgId.has(ref)) {
+        unite(byMsgId.get(ref), i);
+        linkedByReply.add(i);
+      }
+    }
+    // Natural fallback for legacy/untagged messages lacking both topic_id and in_reply_to.
+    let lastUntaggedIdx = -1;
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      if (it.explicitTopic || linkedByReply.has(i)) continue;
+      if (lastUntaggedIdx >= 0) {
+        const prev = items[lastUntaggedIdx];
+        const gap = it.ts - prev.ts;
+        const isFollowup = (it.kind === "reply" || it.kind === "ack") && gap >= 0 && gap <= 4 * 3600e3;
+        const isShortPair = it.kind !== "fyi" && prev.kind !== "fyi" && it.dir !== prev.dir && gap >= 0 && gap <= 30 * 60e3 && localDayKey(it.ts) === localDayKey(prev.ts);
+        if (isFollowup || isShortPair) {
+          unite(lastUntaggedIdx, i);
+        }
+      }
+      if (it.kind !== "fyi") lastUntaggedIdx = i;
+    }
+
+    const groupsMap = new Map();
+    for (let i = 0; i < n; i++) {
+      const root = find(i);
+      if (!groupsMap.has(root)) groupsMap.set(root, []);
+      groupsMap.get(root).push(items[i]);
+    }
+
+    const topics = [];
+    for (const turns of groupsMap.values()) {
+      turns.sort((a, b) => (a.ts - b.ts) || (a.idx - b.idx));
+      const first = turns[0];
+      const last = turns[turns.length - 1];
+      const firstTs = first.ts;
+      const lastTs = last.ts;
+      const dayKey = lastTs > 0 ? localDayKey(lastTs) : "";
+      const dayLabel = lastTs > 0 ? daySepLabel(lastTs) : "";
+      const explicitSlug = turns.find((t) => t.explicitTopic)?.explicitTopic || "";
+      const id = explicitSlug || first.msgId;
+      const title = peerHistoryDeriveTitle(turns);
+
+      const isSingleFyi = turns.length === 1 && first.kind === "fyi";
+      let state = isSingleFyi ? "fyi" : "done";
+      let stateClass = "is-ok";
+      let stateText = "";
+      let waitSub = "";
+
+      if (!isSingleFyi) {
+        if (last.dir === "out" && peerHistoryNeedsReplyKind(last.kind) && last.status !== "failed" && last.status !== "expired") {
+          state = "waiting";
+          stateClass = "is-wait";
+          const durStr = peerHistoryCompactDur(nowMs - lastTs, false);
+          stateText = durStr
+            ? tx("peer.historyWaitingDur", "等待回复 · {dur}", { dur: durStr })
+            : tx("peer.historyWaiting", "等待回复");
+          waitSub = peerChatStatusInfo("out", last.status).text;
+        } else if (last.dir === "out" && (last.status === "failed" || last.status === "expired")) {
+          state = "warn";
+          stateClass = "is-warn";
+          stateText = peerChatStatusInfo("out", last.status).text;
+        } else if (last.dir === "in" && peerHistoryNeedsReplyKind(last.kind)) {
+          state = "in-open";
+          stateClass = "is-muted";
+          stateText = tx("peer.historyInOpen", "待我方回复");
+        } else {
+          state = "done";
+          const firstResp = turns.find((t, idx) => idx > 0 && t.dir !== first.dir);
+          const turnaroundMs = firstResp ? (firstResp.ts - firstTs) : -1;
+          if (turns.length >= 4) {
+            stateClass = "is-ok";
+            stateText = tx("peer.historyResolvedCount", "{n} 条 · 已闭环", { n: turns.length });
+          } else if (firstResp && turnaroundMs >= 0 && turnaroundMs < 24 * 3600e3) {
+            stateClass = "is-ok";
+            const durProse = peerHistoryProseDur(turnaroundMs);
+            stateText = last.isAck
+              ? tx("peer.historyRepliedArchived", "{dur}回齐 · 已归档", { dur: durProse })
+              : tx("peer.historyRepliedIn", "{dur}回齐", { dur: durProse });
+          } else if (last.isAck) {
+            stateClass = "is-ok";
+            stateText = tx("peer.historyArchived", "已归档");
+          } else if (turns.length >= 2 && firstResp) {
+            stateClass = "is-ok";
+            stateText = tx("peer.historyResolved", "已闭环");
+          } else {
+            stateClass = "is-muted";
+            stateText = tx("peer.historyTurnCount", "{n} 条", { n: turns.length });
+          }
+        }
+      }
+
+      topics.push({
+        type: isSingleFyi ? "fyi" : "thread",
+        id,
+        title,
+        state,
+        stateClass,
+        stateText,
+        waitSub,
+        defaultFoldEarlier: !isSingleFyi && turns.length >= 4,
+        turns,
+        firstTs,
+        lastTs,
+        dayKey,
+        dayLabel,
+      });
+    }
+
+    topics.sort((a, b) => (b.lastTs - a.lastTs) || (b.firstTs - a.firstTs));
+    const days = [];
+    for (const tp of topics) {
+      let bucket = days[days.length - 1];
+      if (!bucket || bucket.dayKey !== tp.dayKey) {
+        bucket = { dayKey: tp.dayKey, dayLabel: tp.dayLabel, items: [] };
+        days.push(bucket);
+      }
+      bucket.items.push(tp);
+    }
+    return { topics, days };
+  }
+
+  function renderPeerTimelineTurnHTML(turn, palName, opts = {}) {
+    const {
+      hasNext = false,
+      toWait = false,
+      anchorId = "",
+      topicDayKey = "",
+      topicTitle = "",
+      isFirstTurn = false,
+      palAvHtml = "",
+    } = opts;
+    const isAnchor = !!anchorId && turn.msgId === anchorId;
+    const timeStr = peerHistoryTurnTimeLabel(turn.ts, topicDayKey);
+    const fullStr = fullTime(turn.createdAt);
+    const stInfo = peerChatStatusInfo(turn.dir, turn.status);
+    const commonAttrs = `data-msg-id="${esc(turn.msgId)}"${turn.entryId ? ` data-entry-id="${esc(turn.entryId)}"` : ""}${isAnchor ? ' tabindex="-1"' : ""}`;
+
+    if (turn.isAck) {
+      const ackLabel = turn.dir === "out"
+        ? tx("peer.historyAckOutPrefix", "已回执")
+        : tx("peer.historyAckInPrefix", "回执");
+      const warnSt = turn.dir === "out" && stInfo.text && stInfo.cls
+        ? `<span class="pm-turn-st ${stInfo.cls}">${esc(stInfo.text)}</span><span class="pm-turn-sep" aria-hidden="true">·</span>`
+        : "";
+      return `<div class="pm-turn is-ack${turn.dir === "out" ? " is-ack-out" : " is-ack-in"}${hasNext ? " has-next" : ""}${isAnchor ? " is-anchor is-target" : ""}" ${commonAttrs}>
+        <div class="pm-turn-rail" aria-hidden="true"><span class="pm-ack-node"></span></div>
+        <div class="pm-ack-row">
+          <span class="pm-ack-copy"><strong>${esc(ackLabel)}</strong> · ${esc(turn.body)}</span>
+          <span class="pm-ack-time"${fullStr ? ` title="${esc(fullStr)}"` : ""}>${warnSt}<time>${esc(timeStr)}</time></span>
+        </div>
+      </div>`;
+    }
+
+    const isMe = turn.dir === "out";
+    const who = isMe ? tx("peer.myCollie", "我的 Collie") : palName;
+    const avClass = isMe ? "is-me" : "is-pal";
+    const avInner = isMe
+      ? (isSafeIdentityAvatar(identityProfile.assistant_avatar) ? collieAvatarImgHTML() : PEER_COLLIE_MARK_SVG)
+      : (palAvHtml || peerAvatarImgHTML(null, ""));
+    const kindLbl = peerChatKindLabel(turn.kind);
+    const stHTML = isMe && stInfo.text && stInfo.cls
+      ? `<span class="pm-turn-sep" aria-hidden="true">·</span><span class="pm-turn-st ${stInfo.cls}">${esc(stInfo.text)}</span>`
+      : "";
+    const subTitle = peerHistoryTurnSubTitle(turn, topicTitle, isFirstTurn);
+
+    return `<div class="pm-turn${hasNext ? " has-next" : ""}${toWait ? " is-to-wait" : ""}${isAnchor ? " is-anchor is-target" : ""}" ${commonAttrs}>
+      <div class="pm-turn-rail" aria-hidden="true">
+        <span class="pm-mini-av ${avClass}">${avInner}</span>
+      </div>
+      <div class="pm-turn-col">
+        <div class="pm-turn-meta"${fullStr ? ` title="${esc(fullStr)}"` : ""}>
+          <span class="pm-turn-who">${esc(who)}</span>
+          <span class="pm-turn-sep" aria-hidden="true">·</span>
+          <span>${esc(kindLbl)}</span>
+          ${timeStr ? `<span class="pm-turn-sep" aria-hidden="true">·</span><time>${esc(timeStr)}</time>` : ""}
+          ${stHTML}
+        </div>
+        ${subTitle ? `<div class="pm-turn-title">${esc(subTitle)}</div>` : ""}
+        <p class="pm-turn-body">${esc(turn.body)}</p>
+      </div>
+    </div>`;
+  }
+
+  function renderPeerTimelineThreadHTML(topic, palName, opts = {}) {
+    const { anchorId = "", openTopicIds = null, palAvHtml = "" } = opts;
+    const isWaiting = topic.state === "waiting";
+    const turns = topic.turns || [];
+
+    let railHTML = "";
+    if (topic.defaultFoldEarlier && turns.length >= 4) {
+      const earlier = turns.slice(0, turns.length - 2);
+      const recent = turns.slice(turns.length - 2);
+      const openByAnchor = !!anchorId && earlier.some((t) => t.msgId === anchorId);
+      const openByUser = !!(openTopicIds && openTopicIds.has(topic.id));
+      const isOpen = openByAnchor || openByUser;
+      const startTime = peerHistoryTurnTimeLabel(earlier[0]?.ts, topic.dayKey);
+      const expandLbl = startTime
+        ? tx("peer.historyFoldExpandAt", "展开更早 {n} 条往来 · {at} 发起", { n: earlier.length, at: startTime })
+        : tx("peer.historyFoldExpand", "展开更早 {n} 条往来", { n: earlier.length });
+      const collapseLbl = tx("peer.historyFoldCollapse", "收起更早 {n} 条往来", { n: earlier.length });
+      const earlierHTML = earlier
+        .map((t, idx) => renderPeerTimelineTurnHTML(t, palName, {
+          hasNext: true,
+          anchorId,
+          topicDayKey: topic.dayKey,
+          topicTitle: topic.title,
+          isFirstTurn: idx === 0,
+          palAvHtml,
+        }))
+        .join("");
+      const recentHTML = recent
+        .map((t, idx) => {
+          const isLast = idx === recent.length - 1;
+          return renderPeerTimelineTurnHTML(t, palName, {
+            hasNext: !isLast || isWaiting,
+            toWait: isLast && isWaiting,
+            anchorId,
+            topicDayKey: topic.dayKey,
+            topicTitle: topic.title,
+            isFirstTurn: false,
+            palAvHtml,
+          });
+        })
+        .join("");
+
+      railHTML = `<details class="pm-tl-fold" data-fold-topic="${esc(topic.id)}"${isOpen ? " open" : ""}>
+        <summary>
+          <span class="pm-fold-node" aria-hidden="true"></span>
+          <span>
+            <span class="lbl-closed">${esc(expandLbl)}</span>
+            <span class="lbl-open">${esc(collapseLbl)}</span>
+          </span>
+        </summary>
+        <div class="pm-tl-fold-body">${earlierHTML}</div>
+      </details>
+      ${recentHTML}`;
+    } else {
+      railHTML = turns
+        .map((t, idx) => {
+          const isLast = idx === turns.length - 1;
+          return renderPeerTimelineTurnHTML(t, palName, {
+            hasNext: !isLast || isWaiting,
+            toWait: isLast && isWaiting,
+            anchorId,
+            topicDayKey: topic.dayKey,
+            topicTitle: topic.title,
+            isFirstTurn: idx === 0,
+            palAvHtml,
+          });
+        })
+        .join("");
+    }
+
+    const waitTailHTML = isWaiting
+      ? `<div class="pm-turn is-wait-tail">
+          <div class="pm-turn-rail" aria-hidden="true">
+            <span class="pm-wait-node"></span>
+          </div>
+          <div class="pm-wait-line">
+            <span>${esc(tx("peer.historyWaitingTail", "等待对方回信"))}</span>
+            ${topic.waitSub ? `<span class="pm-wait-sub">· ${esc(topic.waitSub)}</span>` : ""}
+          </div>
+        </div>`
+      : "";
+
+    return `<article class="pm-topic-block" data-topic-id="${esc(topic.id)}">
+      <div class="pm-topic-head">
+        <h3 class="pm-topic-title">${esc(topic.title)}</h3>
+        <span class="pm-topic-st ${topic.stateClass}">
+          <span class="pm-st-dot" aria-hidden="true"></span>
+          <span>${esc(topic.stateText)}</span>
+        </span>
+      </div>
+      <div class="pm-rail-list">
+        ${railHTML}
+        ${waitTailHTML}
+      </div>
+    </article>`;
+  }
+
+  function renderPeerTimelineFyiHTML(topic, palName, opts = {}) {
+    const { anchorId = "", palAvHtml = "" } = opts;
+    const t = topic.turns[0];
+    if (!t) return "";
+    const isMe = t.dir === "out";
+    const avClass = isMe ? "is-me" : "is-pal";
+    const avInner = isMe
+      ? (isSafeIdentityAvatar(identityProfile.assistant_avatar) ? collieAvatarImgHTML() : PEER_COLLIE_MARK_SVG)
+      : (palAvHtml || peerAvatarImgHTML(null, ""));
+    const isAnchor = !!anchorId && t.msgId === anchorId;
+    const timeStr = peerHistoryTurnTimeLabel(t.ts, topic.dayKey);
+    const fullStr = fullTime(t.createdAt);
+    const stInfo = peerChatStatusInfo(t.dir, t.status);
+    const normT = t.title.replace(/\s+/g, " ").trim();
+    const normB = t.body.replace(/\s+/g, " ").trim();
+    const hasDistinctTitle = !!normT && normT !== normB && !normB.startsWith(normT);
+    const headline = hasDistinctTitle
+      ? peerHistoryClampTitle(t.title, 44)
+      : (isMe ? tx("peer.myCollie", "我的 Collie") : palName);
+    const stHTML = isMe && stInfo.text && stInfo.cls
+      ? `<span class="pm-turn-st ${stInfo.cls}">${esc(stInfo.text)}</span>`
+      : "";
+    const commonAttrs = `data-msg-id="${esc(t.msgId)}"${t.entryId ? ` data-entry-id="${esc(t.entryId)}"` : ""}${isAnchor ? ' tabindex="-1"' : ""}`;
+
+    return `<article class="pm-fyi-block" data-topic-id="${esc(topic.id)}">
+      <div class="pm-fyi-card${isAnchor ? " is-anchor is-target" : ""}" ${commonAttrs}>
+        <span class="pm-mini-av ${avClass}" aria-hidden="true">${avInner}</span>
+        <div class="pm-fyi-main">
+          <div class="pm-fyi-top"${fullStr ? ` title="${esc(fullStr)}"` : ""}>
+            <span class="pm-fyi-tag">${esc(tx("peer.historyKindFyi", "知会"))}</span>
+            <span class="pm-fyi-title">${esc(headline)}</span>
+            ${timeStr ? `<time class="pm-fyi-time">${esc(timeStr)}</time>` : ""}
+            ${stHTML}
+          </div>
+          <p class="pm-fyi-text">${esc(t.body)}</p>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function scrollPeerHistoryToEl(container, el) {
+    if (!container || !el) return;
+    try {
+      const cr = container.getBoundingClientRect?.();
+      const er = el.getBoundingClientRect?.();
+      if (cr && er && cr.height > 0 && er.height > 0) {
+        const nextTop = container.scrollTop + (er.top - cr.top) - Math.max(12, (container.clientHeight - er.height) / 2);
+        const maxTop = Math.max(0, (container.scrollHeight || 0) - (container.clientHeight || 0));
+        markProgrammaticScroll();
+        container.scrollTop = Math.max(0, Math.min(nextTop, maxTop));
+        return;
+      }
+    } catch {}
+    if (typeof el.scrollIntoView === "function") {
+      markProgrammaticScroll();
+      try { el.scrollIntoView({ behavior: "instant", block: "center" }); } catch { try { el.scrollIntoView(); } catch {} }
+    }
+  }
+
+  function resolveHistoryPeerObj(d) {
+    if (!d || !d.historyPeerId) return null;
+    return d.historyPeer || (d.data?.peers || []).find((x) => x.id === d.historyPeerId) || null;
+  }
+
+  function syncPeerHistoryHeader() {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !intModal) return;
+    const iconEl = $("#int-modal-icon");
+    const titleEl = $("#int-modal-title");
+    const subEl = $("#int-modal-sub");
+    const backBtn = $("#peer-hist-back");
+    if (!d.historyPeerId) {
+      clearPeerHistoryChrome();
+      if (iconEl) iconEl.innerHTML = INT_ICONS.peers;
+      if (titleEl) titleEl.textContent = tx("peer.title", "Collie 的好狗友");
+      if (subEl) subEl.textContent = "";
+      return;
+    }
+    intModal.setAttribute("data-peer-view", "history");
+    if (backBtn) {
+      backBtn.hidden = false;
+      const backLbl = tx("peer.historyBack", "返回狗友列表");
+      backBtn.setAttribute("aria-label", backLbl);
+      backBtn.setAttribute("title", backLbl);
+    }
+    const peer = resolveHistoryPeerObj(d);
+    const displayName = (peer?.name || d.historyFallbackName || tx("peer.short", "狗友")).trim();
+    if (iconEl) iconEl.innerHTML = peerAvatarImgHTML(peer || { id: d.historyPeerId }, displayName);
+    if (titleEl) titleEl.textContent = displayName;
+    if (subEl) {
+      const parts = [];
+      const note = String(peer?.note || "").trim();
+      if (note) parts.push(note);
+      if (!peer && !d.historyLoading) {
+        parts.push(tx("peer.historyRemoved", "已移除连接"));
+      } else if (peer?.status === "paused") {
+        parts.push(tx("peer.pausedStatus", "已暂停接收"));
+      } else if (peer?.status === "revoked_by_peer") {
+        parts.push(tx("peer.revokedStatus", "已失效 · 需重配"));
+      } else if (peer?.mode) {
+        parts.push(peerModeInfo(peer.mode).short);
+      }
+      if (!d.historyHasMore && d.historyTopicCount > 0) {
+        parts.push(
+          d.historyTopicCount === 1
+            ? tx("peer.historyTopicCountOne", "1 个话题")
+            : tx("peer.historyTopicCount", "{n} 个话题", { n: d.historyTopicCount })
+        );
+      } else if (d.historyTotal > 0) {
+        parts.push(tx("peer.historyCount", "{n} 条往来", { n: d.historyTotal }));
+      }
+      subEl.textContent = parts.join(" · ");
+    }
+  }
+
+  function renderPeerHistory({ scrollMode = "none" } = {}) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !d.historyPeerId) return;
+    const slot = $("#peer-history-slot");
+    if (!slot) return;
+    const peer = resolveHistoryPeerObj(d);
+    const displayName = (peer?.name || d.historyFallbackName || tx("peer.short", "狗友")).trim();
+
+    if (d.historyLoading && !d.historyMsgs.length) {
+      d.historyTopicCount = 0;
+      syncPeerHistoryHeader();
+      slot.innerHTML = `<div class="pm-hist-skeleton" role="status" aria-label="${esc(tx("peer.historyLoading", "正在加载往来记录…"))}">
+        <div class="pm-hist-skel-row is-short"></div>
+        <div class="pm-hist-skel-row is-out"></div>
+        <div class="pm-hist-skel-row"></div>
+      </div>`;
+      return;
+    }
+    if (d.historyErr && !d.historyMsgs.length) {
+      d.historyTopicCount = 0;
+      syncPeerHistoryHeader();
+      slot.innerHTML = `<div class="pm-hist-state" role="alert">
+        <h3>${esc(tx("peer.historyLoadErr", "暂时无法加载往来记录"))}</h3>
+        <p>${esc(d.historyErr)}</p>
+        <button type="button" class="pm-text-act" id="peer-hist-retry">${esc(tx("common.retry", "重试"))}</button>
+      </div>`;
+      slot.querySelector("#peer-hist-retry")?.addEventListener("click", () => {
+        loadPeerHistory(d.historyPeerId, {
+          entryId: d.historyAnchorEntryId,
+          topicId: d.historyAnchorTopicId,
+        });
+      });
+      return;
+    }
+    if (!d.historyMsgs.length) {
+      d.historyTopicCount = 0;
+      syncPeerHistoryHeader();
+      slot.innerHTML = `<div class="pm-hist-state">
+        <svg class="pm-hist-state-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <h3>${esc(tx("peer.historyEmptyTitle", "还没有往来记录"))}</h3>
+        <p>${esc(tx("peer.historyEmptyDesc", "你让 Collie 给「{name}」发消息，或对方来信时，往来记录会干净地收在这里。", { name: displayName }))}</p>
+      </div>`;
+      return;
+    }
+
+    const grouped = groupPeerHistoryTopics(d.historyMsgs);
+    d.historyTopicCount = grouped.topics.length;
+    syncPeerHistoryHeader();
+
+    const openTopicIds = new Set();
+    slot.querySelectorAll?.("details.pm-tl-fold[open]")?.forEach?.((el) => {
+      const tid = el.getAttribute?.("data-fold-topic") || el.dataset?.foldTopic || "";
+      if (tid) openTopicIds.add(tid);
+    });
+
+    const anchorId = d.historyAnchorMsgId || "";
+    const palAvHtml = peerAvatarImgHTML(peer || { id: d.historyPeerId }, "");
+    const daysHTML = grouped.days
+      .map((g) => {
+        const itemsHTML = g.items
+          .map((item) => (
+            item.type === "fyi"
+              ? renderPeerTimelineFyiHTML(item, displayName, { anchorId, palAvHtml })
+              : renderPeerTimelineThreadHTML(item, displayName, { anchorId, openTopicIds, palAvHtml })
+          ))
+          .join("");
+        return `<div class="pm-day-group">
+          ${g.dayLabel ? `<div class="pm-day-eyebrow">${esc(g.dayLabel)}</div>` : ""}
+          <div class="pm-topic-list">${itemsHTML}</div>
+        </div>`;
+      })
+      .join("");
+
+    const moreHTML = d.historyHasMore ? `<div class="pm-hist-more-wrap">
+      <button type="button" class="pm-hist-more" id="peer-hist-more" ${d.historyLoadingMore ? "disabled" : ""}>${esc(d.historyLoadingMore ? tx("peer.historyLoadingMore", "正在加载更早记录…") : tx("peer.historyLoadMore", "加载更早的往来"))}</button>
+    </div>` : "";
+
+    const footHTML = `<footer class="pm-readonly-foot">
+      ${PEER_SHIELD_QUIET_SVG}
+      <span>${esc(tx("peer.historyReadonlyFoot", "往来记录只读归档 · 如需跟进，请在主会话直接交代 Collie"))}</span>
+    </footer>`;
+
+    slot.innerHTML = `<div class="pm-hist-timeline" role="log" aria-label="${esc(tx("peer.historyListAria", "与 {name} 的往来记录", { name: displayName }))}">${daysHTML}${moreHTML}</div>${footHTML}`;
+    slot.querySelector("#peer-hist-more")?.addEventListener("click", () => loadMorePeerHistory());
+
+    if (peerHistoryScrollRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerHistoryScrollRAF);
+      peerHistoryScrollRAF = 0;
+    }
+    const bodyEl = $("#int-modal-body");
+    if (!bodyEl || scrollMode === "none") return;
+
+    const applyScroll = () => {
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || !d.historyPeerId) return;
+      if (scrollMode === "anchor" && anchorId) {
+        const target = slot.querySelector(`[data-msg-id="${CSS.escape(anchorId)}"]`);
+        if (target) {
+          scrollPeerHistoryToEl(bodyEl, target);
+          clearTimeout(peerHistoryHighlightTimer);
+          peerHistoryHighlightTimer = setTimeout(() => {
+            peerHistoryHighlightTimer = 0;
+            if (intModalDraft === d && d.historyAnchorMsgId === anchorId) {
+              d.historyAnchorMsgId = "";
+              target.classList?.remove("is-anchor");
+            }
+          }, 2200);
+          return;
+        }
+      }
+      markProgrammaticScroll();
+      bodyEl.scrollTop = 0;
+    };
+    if (typeof requestAnimationFrame === "function") {
+      peerHistoryScrollRAF = requestAnimationFrame(() => {
+        peerHistoryScrollRAF = 0;
+        applyScroll();
+      });
+    } else {
+      applyScroll();
+    }
+  }
+
+  async function loadPeerHistory(peerId, opts = {}) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !peerId) return;
+    const seq = ++d.historySeq;
+    d.historyLoading = true;
+    d.historyLoadingMore = false;
+    d.historyErr = "";
+    renderPeerHistory({ scrollMode: "none" });
+    try {
+      const qs = new URLSearchParams({ limit: "50" });
+      if (opts.entryId) qs.set("entry_id", opts.entryId);
+      if (opts.topicId) qs.set("topic_id", opts.topicId);
+      const res = await api(`/api/super/peers/${encodeURIComponent(peerId)}/messages?${qs.toString()}`);
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historySeq !== seq || d.historyPeerId !== peerId) return;
+      const descList = Array.isArray(res?.messages) ? res.messages : [];
+      const ascList = [...descList].reverse();
+      if (res?.peer) {
+        d.historyPeer = res.peer;
+        if (res.peer.avatar && isSafeIdentityAvatar(res.peer.avatar)) {
+          peerAvatarMap.set(res.peer.id, res.peer.avatar);
+        }
+      }
+      d.historyMsgs = ascList;
+      d.historyTotal = Number(res?.total) || ascList.length;
+      d.historyHasMore = !!res?.has_more;
+      d.historyNextBefore = String(res?.next_before || "");
+      let anchor = String(res?.anchor_msg_id || "");
+      if (!anchor && opts.entryId) {
+        const hit = ascList.find((m) => m.entry_id === opts.entryId);
+        if (hit) anchor = hit.msg_id;
+      }
+      if (!anchor && opts.topicId) {
+        for (let i = ascList.length - 1; i >= 0; i--) {
+          if (ascList[i].topic_id === opts.topicId) { anchor = ascList[i].msg_id; break; }
+        }
+      }
+      d.historyAnchorMsgId = anchor;
+      d.historyLoading = false;
+      renderPeerHistory({ scrollMode: anchor ? "anchor" : "top" });
+    } catch (err) {
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historySeq !== seq || d.historyPeerId !== peerId) return;
+      d.historyLoading = false;
+      d.historyErr = err?.message || tx("peer.historyLoadErr", "暂时无法加载往来记录");
+      renderPeerHistory({ scrollMode: "none" });
+    }
+  }
+
+  async function loadMorePeerHistory() {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !d.historyPeerId || !d.historyHasMore || !d.historyNextBefore || d.historyLoadingMore) return;
+    const peerId = d.historyPeerId;
+    const seq = d.historySeq;
+    const bodyEl = $("#int-modal-body");
+    const prevScrollTop = bodyEl?.scrollTop || 0;
+    d.historyLoadingMore = true;
+    const moreBtn = $("#peer-hist-more");
+    if (moreBtn) {
+      moreBtn.disabled = true;
+      moreBtn.textContent = tx("peer.historyLoadingMore", "正在加载更早记录…");
+    }
+    try {
+      const qs = new URLSearchParams({ limit: "50", before: d.historyNextBefore });
+      const res = await api(`/api/super/peers/${encodeURIComponent(peerId)}/messages?${qs.toString()}`);
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historySeq !== seq || d.historyPeerId !== peerId) return;
+      const descList = Array.isArray(res?.messages) ? res.messages : [];
+      const olderAsc = [...descList].reverse();
+      const seen = new Set(d.historyMsgs.map((m) => m.msg_id));
+      const uniqueOlder = olderAsc.filter((m) => m && m.msg_id && !seen.has(m.msg_id));
+      d.historyMsgs = [...uniqueOlder, ...d.historyMsgs];
+      d.historyTotal = Number(res?.total) || Math.max(d.historyTotal, d.historyMsgs.length);
+      d.historyHasMore = !!res?.has_more;
+      d.historyNextBefore = String(res?.next_before || "");
+      d.historyLoadingMore = false;
+      renderPeerHistory({ scrollMode: "none" });
+      if (bodyEl) {
+        markProgrammaticScroll();
+        bodyEl.scrollTop = Math.max(0, prevScrollTop);
+      }
+    } catch (err) {
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historySeq !== seq || d.historyPeerId !== peerId) return;
+      d.historyLoadingMore = false;
+      renderPeerHistory({ scrollMode: "none" });
+      toast(err?.message || tx("peer.historyLoadErr", "暂时无法加载往来记录"), "attn");
+    }
+  }
+
+  function enterPeerHistory(peerId, opts = {}) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !peerId) return;
+    if (peerHistoryScrollRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerHistoryScrollRAF);
+      peerHistoryScrollRAF = 0;
+    }
+    if (peerTabInkRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerTabInkRAF);
+      peerTabInkRAF = 0;
+    }
+    const bodyEl = $("#int-modal-body");
+    if (bodyEl && bodyEl.scrollTop) {
+      markProgrammaticScroll();
+      bodyEl.scrollTop = 0;
+    }
+    hidePeerPopovers({ instant: true });
+    stopPeerCameraScan();
+    clearTimeout(peerHistoryHighlightTimer);
+    peerHistoryHighlightTimer = 0;
+    if (peerPanelAnim) {
+      try { peerPanelAnim.cancel(); } catch {}
+      peerPanelAnim = null;
+    }
+    clearTimeout(d.renameBlurTimer); d.renameBlurTimer = 0; d.renamingPeerId = ""; d.renameDraft = "";
+    clearTimeout(d.noteBlurTimer); d.noteBlurTimer = 0; d.noteEditingId = ""; d.noteDraft = ""; d.noteBusyId = "";
+    d.historyPeerId = peerId;
+    d.historyPeer = (d.data?.peers || []).find((x) => x.id === peerId) || null;
+    d.historyFallbackName = opts.fallbackName || extractPeerNameFromEventText(opts.fallbackText || "");
+    d.historyMsgs = [];
+    d.historyTotal = 0;
+    d.historyTopicCount = 0;
+    d.historyHasMore = false;
+    d.historyNextBefore = "";
+    d.historyErr = "";
+    d.historyAnchorMsgId = "";
+    d.historyAnchorEntryId = opts.entryId || "";
+    d.historyAnchorTopicId = opts.topicId || "";
+    syncPeerModalTabs();
+    syncPeerHistoryHeader();
+    const histPanel = $("#peer-panel-history");
+    if (histPanel && !prefersPeerReducedMotion() && typeof histPanel.animate === "function") {
+      peerPanelAnim = histPanel.animate(
+        [
+          { opacity: 0, transform: "translate3d(6px, 0, 0)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: 155, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+      );
+      peerPanelAnim.onfinish = () => { peerPanelAnim = null; };
+      peerPanelAnim.oncancel = () => { peerPanelAnim = null; };
+    }
+    loadPeerHistory(peerId, { entryId: opts.entryId || "", topicId: opts.topicId || "" });
+  }
+
+  function exitPeerHistory() {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !d.historyPeerId) return;
+    if (peerHistoryScrollRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerHistoryScrollRAF);
+      peerHistoryScrollRAF = 0;
+    }
+    if (peerTabInkRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerTabInkRAF);
+      peerTabInkRAF = 0;
+    }
+    const bodyEl = $("#int-modal-body");
+    if (bodyEl && bodyEl.scrollTop) {
+      markProgrammaticScroll();
+      bodyEl.scrollTop = 0;
+    }
+    clearTimeout(peerHistoryHighlightTimer);
+    peerHistoryHighlightTimer = 0;
+    if (peerPanelAnim) {
+      try { peerPanelAnim.cancel(); } catch {}
+      peerPanelAnim = null;
+    }
+    d.historySeq++;
+    d.historyPeerId = "";
+    d.historyPeer = null;
+    d.historyFallbackName = "";
+    d.historyMsgs = [];
+    d.historyTopicCount = 0;
+    d.historyHasMore = false;
+    d.historyNextBefore = "";
+    d.historyLoading = false;
+    d.historyLoadingMore = false;
+    d.historyErr = "";
+    d.historyAnchorMsgId = "";
+    d.historyAnchorEntryId = "";
+    d.historyAnchorTopicId = "";
+    d.tab = "friends";
+    syncPeerHistoryHeader();
+    syncPeerModalTabs();
+    patchPeerHeaderAndList();
+    schedulePeerTabInk({ animate: false, preferObserver: true });
+    const friendsPanel = $("#peer-panel-friends");
+    if (friendsPanel && !prefersPeerReducedMotion() && typeof friendsPanel.animate === "function") {
+      peerPanelAnim = friendsPanel.animate(
+        [
+          { opacity: 0, transform: "translate3d(-6px, 0, 0)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: 155, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+      );
+      peerPanelAnim.onfinish = () => { peerPanelAnim = null; };
+      peerPanelAnim.oncancel = () => { peerPanelAnim = null; };
+    }
+    try { $("#int-modal-title")?.focus?.({ preventScroll: true }); } catch {}
+  }
+
+  async function openPeerHistoryModal(peerId, opts = {}) {
+    const pid = String(peerId || "").trim();
+    if (!pid) return;
+    return openPeerModal("friends", { ...opts, historyPeerId: pid });
+  }
+
   async function openPeerModal(initialTab = "auto", opts = {}) {
     if (!intModal) return;
-    clearTimeout(intModalCloseTabsTimer);
-    intModalCloseTabsTimer = 0;
+    resetIntModalChrome();
     stopPeerModalResources();
+    const directHistoryPeerId = String(opts.historyPeerId || "").trim();
     let data = peersPayload;
-    if (!data || opts.refresh) {
+    if (!directHistoryPeerId && (!data || opts.refresh)) {
       try { data = await api("/api/super/peers"); peersPayload = data; } catch (err) { toast(err.message, "attn"); return; }
+    }
+    if (!data) {
+      data = { hub_id: "", hub_name: tx("peer.myCollie", "我的 Collie"), enabled: true, addrs: [], peers: [], blocklist: [] };
     }
     const list = Array.isArray(data?.peers) ? data.peers : [];
     const hasPendingIn = list.some((x) => x.status === "pending_incoming");
@@ -20517,6 +23354,14 @@
       const parsed = parsePeerInviteClient(pasteRaw, data?.hub_id);
       if (parsed?.ok && parsed.payload?.hub_name) pairName = parsed.payload.hub_name;
     }
+    const wasOpen = !!intModal.open;
+    if (wasOpen) {
+      const bodyEl = $("#int-modal-body");
+      if (bodyEl && bodyEl.scrollTop) {
+        markProgrammaticScroll();
+        bodyEl.scrollTop = 0;
+      }
+    }
     intModal.setAttribute("data-modal-kind", "peers");
     intModalKind = "peers";
     const d = {
@@ -20525,6 +23370,22 @@
       _dataSig: peerDataSig(data),
       _mounted: false,
       tab, // friends | card | add
+      // Correspondence history drill-down state (non-empty peerId = history view)
+      historyPeerId: directHistoryPeerId,
+      historyPeer: directHistoryPeerId ? (list.find((x) => x.id === directHistoryPeerId) || null) : null,
+      historyFallbackName: directHistoryPeerId ? (opts.fallbackName || extractPeerNameFromEventText(opts.fallbackText || "")) : "",
+      historyMsgs: [],
+      historyTotal: 0,
+      historyTopicCount: 0,
+      historyHasMore: false,
+      historyNextBefore: "",
+      historyLoading: !!directHistoryPeerId,
+      historyLoadingMore: false,
+      historyErr: "",
+      historySeq: 0,
+      historyAnchorMsgId: "",
+      historyAnchorEntryId: directHistoryPeerId ? (opts.entryId || "") : "",
+      historyAnchorTopicId: directHistoryPeerId ? (opts.topicId || "") : "",
       // When opened from the first-run Pals enable toggle, auto-focus the
       // card name editor so the user can set a recognizable name immediately.
       focusNameOnce: !!opts.focusName,
@@ -20587,24 +23448,23 @@
     };
     intModalDraft = d;
     renderPeerModal();
-    const wasOpen = !!intModal.open;
     if (!wasOpen) intModal.showModal();
-    $("#int-modal-body").scrollTop = 0;
-    syncPeerTabInk({ animate: false });
-    requestAnimationFrame(() => {
-      if (intModal?.open && intModalKind === "peers" && intModalDraft === d) {
-        syncPeerTabInk({ animate: false });
-      }
-    });
+    if (!directHistoryPeerId) {
+      schedulePeerTabInk({ animate: false, preferObserver: true });
+    }
     // Move initial focus silently onto the dialog heading (tabindex="-1", outline:none)
     // so neither the close icon nor top tabs receive a stray focus box on open.
     if (!wasOpen && !d.focusNameOnce) {
       try { $("#int-modal-title")?.focus?.({ preventScroll: true }); } catch {}
     }
-    if (tab === "card") ensurePeerInvite(false);
+    if (directHistoryPeerId) {
+      loadPeerHistory(directHistoryPeerId, { entryId: opts.entryId || "", topicId: opts.topicId || "" });
+    } else if (tab === "card") {
+      ensurePeerInvite(false);
+    }
     // Refresh live peers data in the background in case another device changed it.
     refreshPeerModalData();
-    if (d.focusNameOnce) {
+    if (d.focusNameOnce && !directHistoryPeerId) {
       // Wait for showModal's default focus settlement and the mounted card
       // controls, then open the inline name editor via its canonical trigger.
       requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -21109,6 +23969,10 @@
     const roleMenu = supportsFocusGroup() ? "" : ' role="menu"';
     const roleItem = supportsFocusGroup() ? "" : ' role="menuitem"';
     pop.innerHTML = `<div class="pm-pop-list" focusgroup="menu nomemory"${roleMenu}>
+      <button type="button" class="pm-pop-act"${roleItem} data-pm-act="history">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>${esc(tx("peer.historyMenu", "查看往来"))}</span>
+      </button>
       <button type="button" class="pm-pop-act"${roleItem} data-pm-act="note">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7"/></svg>
         <span>${esc(tx("peer.noteMenu", "修改备注"))}</span>
@@ -21145,6 +24009,10 @@
         peerPopOpenMeta.fromPointer = !!btn._ptr;
         try { pop.hidePopover(); } catch {}
         if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
+        if (act === "history") {
+          enterPeerHistory(p.id);
+          return;
+        }
         if (act === "ping") {
           d.pingState[p.id] = { busy: true, ok: false, msg: tx("peer.pingBusy", "探测中…") };
           patchPeerHeaderAndList();
@@ -21225,14 +24093,15 @@
   }
   function syncPeerTabInk({ animate = false } = {}) {
     const d = intModalDraft;
-    if (!d || intModalKind !== "peers" || !intModal) return;
+    if (!d || intModalKind !== "peers" || !intModal || !intModal.open || d.historyPeerId) return;
     const tabsEl = $("#int-modal-tabs");
     const inkEl = $("#peer-tab-ink");
     const activeBtn = $(`#peer-tab-${d.tab}`);
-    if (!tabsEl || !inkEl || !activeBtn) return;
+    if (!tabsEl || tabsEl.hidden || !inkEl || !activeBtn) return;
     const x = activeBtn.offsetLeft || 0;
     const w = activeBtn.offsetWidth || 0;
     if (!w) return;
+    d._tabInkSyncedSeq = d._tabInkReqSeq || 0;
     if (!animate || prefersPeerReducedMotion()) {
       tabsEl.classList?.remove("is-ink-anim");
       inkEl.style.transform = `translate3d(${x}px, 0, 0) scaleX(${w})`;
@@ -21247,10 +24116,44 @@
     tabsEl.classList?.add("has-ink", "is-ink-anim");
     inkEl.style.transform = `translate3d(${x}px, 0, 0) scaleX(${w})`;
   }
+  function schedulePeerTabInk({ animate = false, preferObserver = false } = {}) {
+    const d = intModalDraft;
+    if (!d || intModalKind !== "peers" || !intModal || !intModal.open || d.historyPeerId) return;
+    const req = (d._tabInkReqSeq = (d._tabInkReqSeq || 0) + 1);
+    if (peerTabInkRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(peerTabInkRAF);
+      peerTabInkRAF = 0;
+    }
+    const commit = () => {
+      peerTabInkRAF = 0;
+      if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historyPeerId) return;
+      if (d._tabInkSyncedSeq === req) return;
+      syncPeerTabInk({ animate });
+    };
+    if (typeof requestAnimationFrame !== "function") {
+      commit();
+      return;
+    }
+    if (preferObserver) {
+      // ResizeObserver fires after layout and before paint on the current frame with
+      // zero forced layout; fall back on the next frame only if box size did not change.
+      peerTabInkRAF = requestAnimationFrame(() => {
+        peerTabInkRAF = 0;
+        if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historyPeerId) return;
+        if (d._tabInkSyncedSeq === req) return;
+        peerTabInkRAF = requestAnimationFrame(commit);
+      });
+    } else {
+      peerTabInkRAF = requestAnimationFrame(commit);
+    }
+  }
 
   function syncPeerModalTabs() {
     const d = intModalDraft;
     if (!d || intModalKind !== "peers" || !intModal) return;
+    const inHist = !!d.historyPeerId;
+    const tabsEl = $("#int-modal-tabs");
+    if (tabsEl) tabsEl.hidden = inHist;
     for (const [id, key] of [
       ["#peer-tab-friends", "friends"],
       ["#peer-tab-card", "card"],
@@ -21258,7 +24161,7 @@
     ]) {
       const el = $(id);
       if (!el) continue;
-      const on = d.tab === key;
+      const on = !inHist && d.tab === key;
       el.setAttribute("aria-selected", String(on));
       el.tabIndex = on ? 0 : -1;
       el.toggleAttribute?.("focusgroupstart", on);
@@ -21266,9 +24169,11 @@
     const pFriends = $("#peer-panel-friends");
     const pCard = $("#peer-panel-card");
     const pAdd = $("#peer-panel-add");
-    if (pFriends) pFriends.hidden = d.tab !== "friends";
-    if (pCard) pCard.hidden = d.tab !== "card";
-    if (pAdd) pAdd.hidden = d.tab !== "add";
+    const pHist = $("#peer-panel-history");
+    if (pFriends) pFriends.hidden = inHist || d.tab !== "friends";
+    if (pCard) pCard.hidden = inHist || d.tab !== "card";
+    if (pAdd) pAdd.hidden = inHist || d.tab !== "add";
+    if (pHist) pHist.hidden = !inHist;
   }
 
   function isPeerLoopbackAddr(raw) {
@@ -21600,7 +24505,9 @@
       setText(badgeEl, nextTxt);
       badgeEl.hidden = nextHidden;
     }
-    if (badgeWidthChanged && d.tab === "friends") syncPeerTabInk({ animate: false });
+    if (badgeWidthChanged && d.tab === "friends" && !d.historyPeerId) {
+      schedulePeerTabInk({ animate: false, preferObserver: true });
+    }
 
     const slot = $("#peer-list-slot");
     if (!slot) return;
@@ -21715,6 +24622,7 @@
             </div>
           </div>
           <div class="pm-friend-controls">
+            <button type="button" class="pm-hist-trigger" data-peer-history="${esc(p.id)}" title="${esc(tx("peer.historyBtnTitle", "查看与 {name} 的往来记录", { name: p.name }))}" ${busy ? "disabled" : ""}>${esc(tx("peer.historyBtn", "往来"))}</button>
             ${isRevoked ? `<button type="button" class="pm-repair-btn" data-peer-copy-repair="${esc(p.id)}" data-peer-name="${esc(p.name)}" ${busy ? "disabled" : ""} title="${esc(tx("peer.repairCopyTitle", "复制我的邀请链接发给对方重新配对"))}">
               <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               <span>${esc(tx("peer.repairCopyBtn", "复制邀请链接重配"))}</span>
@@ -22201,6 +25109,12 @@
       try { peerPanelAnim.cancel(); } catch {}
       peerPanelAnim = null;
     }
+    if (d.historyPeerId) {
+      d.historyPeerId = "";
+      d.historyPeer = null;
+      d.historyFallbackName = "";
+      syncPeerHistoryHeader();
+    }
     d.tab = next;
     // Leaving the friends list abandons any in-flight inline rename editor.
     clearTimeout(d.renameBlurTimer);
@@ -22294,14 +25208,30 @@
           peerTabResizeObserver = new ResizeObserver(() => syncPeerTabInk({ animate: false }));
           try { peerTabResizeObserver.observe(tabsEl); } catch {}
         }
-        try { document.fonts?.ready?.then(() => syncPeerTabInk({ animate: false })).catch(() => {}); } catch {}
+        if (!d.historyPeerId && document.fonts?.ready) {
+          const bindFontsReady = () => {
+            if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historyPeerId) return;
+            try {
+              document.fonts.ready.then(() => {
+                if (intModal?.open && intModalKind === "peers" && intModalDraft === d && !d.historyPeerId) {
+                  syncPeerTabInk({ animate: false });
+                }
+              }).catch(() => {});
+            } catch {}
+          };
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(bindFontsReady);
+          else bindFontsReady();
+        }
       }
 
       $("#int-modal-body").innerHTML = `
-        <div class="pm-panel" id="peer-panel-friends" role="tabpanel" aria-labelledby="peer-tab-friends" ${d.tab === "friends" ? "" : "hidden"}>
+        <div class="pm-panel" id="peer-panel-friends" role="tabpanel" aria-labelledby="peer-tab-friends" ${!d.historyPeerId && d.tab === "friends" ? "" : "hidden"}>
           <div class="pm-panel-pad" id="peer-list-slot"></div>
         </div>
-        <div class="pm-panel" id="peer-panel-card" role="tabpanel" aria-labelledby="peer-tab-card" ${d.tab === "card" ? "" : "hidden"}>
+        <div class="pm-panel is-history" id="peer-panel-history" role="region" aria-labelledby="int-modal-title" ${d.historyPeerId ? "" : "hidden"}>
+          <div class="pm-hist-shell" id="peer-history-slot"></div>
+        </div>
+        <div class="pm-panel" id="peer-panel-card" role="tabpanel" aria-labelledby="peer-tab-card" ${!d.historyPeerId && d.tab === "card" ? "" : "hidden"}>
           <div class="pm-panel-pad is-card">
             <section class="pm-card-hero" aria-label="${esc(tx("peer.cardHeroAria", "Collie 名片"))}">
               <div class="pm-qr-plate" id="peer-qr-plate" aria-label="${esc(tx("peer.qrPlateAria", "Collie 名片二维码"))}"></div>
@@ -22465,12 +25395,17 @@
     }
 
     syncPeerModalTabs();
+    syncPeerHistoryHeader();
     patchPeerHeaderAndList();
     patchPeerQRCard();
     patchPeerCardAvatar();
     patchPeerScanPanel();
     patchPeerNameGuidance();
-    syncPeerTabInk({ animate: false });
+    if (d.historyPeerId) {
+      renderPeerHistory({ scrollMode: "none" });
+    } else {
+      schedulePeerTabInk({ animate: false, preferObserver: true });
+    }
   }
 
   // patchPeerNameGuidance shows the lightweight first-run name hint whenever
@@ -22854,6 +25789,10 @@
 
     slot.querySelectorAll("[data-peer-jump-tab]").forEach((btn) => {
       btn.addEventListener("click", () => switchPeerTab(btn.dataset.peerJumpTab));
+    });
+
+    slot.querySelectorAll("[data-peer-history]").forEach((btn) => {
+      btn.addEventListener("click", () => enterPeerHistory(btn.dataset.peerHistory));
     });
 
     slot.querySelectorAll("[data-peer-mode-target]").forEach((btn) => {
@@ -23694,12 +26633,19 @@
     const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
     const f = res?.file;
     if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
-    const entry = { text: f.text || "", size: f.size ?? existing?.size ?? 0, mod: f.mod || existing?.mod, preview: f.preview || existing?.preview || "" };
+    const entry = {
+      text: f.text || "",
+      size: f.size ?? existing?.size ?? 0,
+      mod: f.mod || existing?.mod,
+      title: f.title || existing?.title || memTitleFromText(f.text || ""),
+      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
+    };
     memFileCache.set(reqPath, entry);
     if (existing) {
       existing.text = entry.text;
       existing.size = entry.size;
       existing.mod = entry.mod;
+      existing.title = entry.title;
       existing.preview = entry.preview;
       existing.summary_only = false;
     }
@@ -23733,6 +26679,7 @@
     if (!path) return;
     const wantCrew = viewEl.dataset?.memCrew === "1";
     const wantEdit = viewEl.dataset?.memEdit === "1";
+    const stripH1 = viewEl.dataset?.memStripH1 === "1";
     if (viewEl.dataset.memLoading === "1") return;
     const cached = resolveCachedMemFile(path, kind);
     const hasBody = cached && !cached.summary_only && (typeof cached.text === "string") && (cached.text.length > 0 || cached.size === 0);
@@ -23751,7 +26698,7 @@
     delete viewEl.dataset.memLoading;
     if (!detailsEl.isConnected || !file) return;
     viewEl.removeAttribute("data-mem-lazy");
-    viewEl.innerHTML = md(file.text || "");
+    viewEl.innerHTML = md(stripH1 ? stripLeadingMemHeading(file.text || "") : (file.text || ""));
     hydrateRichContent(viewEl);
     if (wantEdit && !detailsEl.querySelector?.(".mem-tools")) {
       viewEl.insertAdjacentHTML?.("afterend", memToolsHTML(file, wantCrew));
@@ -23843,7 +26790,89 @@
     };
   }
 
-  const memFirstLine = (t, dflt) => String(t || "").split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.replace(/^[>*\-\s]+/, "").replace(/`|\*\*/g, "").trim()).find(Boolean) || dflt;
+  function cleanMemInline(s) {
+    return String(s || "")
+      .replace(/\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\)/g, "$1")
+      .replace(/`|\*\*|__|~~/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function memTitleFromText(t) {
+    const lines = String(t || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+    for (const raw of lines) {
+      const s = raw.trim();
+      if (!s) continue;
+      const m = /^#{1,2}[ \t]+(.+)$/.exec(s);
+      if (!m) return "";
+      return cleanMemInline(m[1].replace(/\s+#+\s*$/, ""));
+    }
+    return "";
+  }
+
+  function memFirstLine(t, dflt = "") {
+    const lines = String(t || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+    let inFence = false;
+    let stubFallback = "";
+    for (const raw of lines) {
+      const s = raw.trim();
+      if (/^(?:```|~~~)/.test(s)) { inFence = !inFence; continue; }
+      if (inFence || !s || /^#/.test(s) || /^[-*_]{3,}$/.test(s)) continue;
+      let line = s.replace(/^[>*\-+\s]+/, "").replace(/^\d+[.)]\s+/, "").replace(/^\[[ xX]\]\s*/, "");
+      line = cleanMemInline(line);
+      if (!line) continue;
+      if (/[:：]$/.test(line) && Array.from(line).length <= 24) {
+        if (!stubFallback) stubFallback = line;
+        continue;
+      }
+      return line;
+    }
+    return stubFallback || dflt;
+  }
+
+  const memNormKey = (s) => String(s || "").toLowerCase().replace(/\.md$/i, "").replace(/[\s\-_./:：()（）\[\]【】]+/g, "");
+
+  function isRedundantMemTitle(title, label, fileName) {
+    const t = String(title || "").trim();
+    if (!t) return true;
+    const low = t.toLowerCase();
+    if (/^(?:instructions from the human|what collie recently told the human\b)/.test(low)) return true;
+    const tKey = memNormKey(t);
+    if (!tKey) return true;
+    const stem = String(label || fileName || "").replace(/^.*\//, "").replace(/\.md$/i, "");
+    if (stem && tKey === memNormKey(stem)) return true;
+    return false;
+  }
+
+  function stripLeadingMemHeading(text) {
+    const norm = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+    const lines = norm.split("\n");
+    let i = 0;
+    while (i < lines.length && !lines[i].trim()) i++;
+    if (i >= lines.length) return norm;
+    const first = lines[i].trim();
+    if (!/^#{1,2}[ \t]+.+$/.test(first)) return norm;
+    if (/\]\([^)]+\)/.test(first)) return norm;
+    let j = i + 1;
+    while (j < lines.length && !lines[j].trim()) j++;
+    const rest = lines.slice(j).join("\n");
+    return rest.trim() ? rest : norm;
+  }
+
+  function resolveMemoryCardTitle(fUse, label, o = {}) {
+    if (o.sub !== undefined) {
+      return { subText: String(o.sub), usedHeadingTitle: false };
+    }
+    const bodyPreview = (fUse.preview != null && fUse.preview !== "") ? fUse.preview : memFirstLine(fUse.text || "", "");
+    if (o.preferPreview) {
+      return { subText: bodyPreview, usedHeadingTitle: false };
+    }
+    const rawTitle = (fUse.title != null && fUse.title !== "") ? fUse.title : memTitleFromText(fUse.text || "");
+    if (rawTitle && !isRedundantMemTitle(rawTitle, label, fUse.name)) {
+      return { subText: rawTitle, usedHeadingTitle: true };
+    }
+    return { subText: bodyPreview, usedHeadingTitle: false };
+  }
 
   function renderMemoryCardHTML(f, o = {}, hit = null, terms = [], ctx = {}) {
     const searching = !!ctx.searching;
@@ -23851,23 +26880,26 @@
     const label = o.label || f.name;
     const resolved = memFileCache.get(f.name);
     const fUse = resolved ? { ...f, ...resolved, name: f.name, summary_only: false } : f;
-    const subText = o.sub ?? (fUse.preview != null && fUse.preview !== "" ? fUse.preview : memFirstLine(fUse.text || "", ""));
-    const snipHtml = searching && hit?.bodyHit ? buildMemorySnippet(fUse.text || "", terms) : "";
-    const subHtml = snipHtml ? snipHtml : esc(subText);
+    const { subText, usedHeadingTitle } = resolveMemoryCardTitle(fUse, label, o);
+    const titleMatches = !!(searching && subText && findTermRanges(subText, terms).length);
+    const snipHtml = searching && !titleMatches && hit?.bodyHit ? buildMemorySnippet(fUse.text || "", terms) : "";
+    const subHtml = snipHtml ? snipHtml : (searching ? highlightEscapedText(subText, terms) : esc(subText));
     const labelHtml = searching ? highlightEscapedText(label, terms) : esc(label);
     const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
+    const stripH1 = !o.customBody && usedHeadingTitle && !snipHtml;
+    const isLabelOnly = !subHtml;
     const isOpen = ctx.forceOpen !== undefined ? !!ctx.forceOpen : (searching ? true : !!o.open);
+    const foldCls = `mem-fold${isLabelOnly ? " is-label-only" : ""}`;
+    const summaryHtml = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-name" title="${esc(fUse.name)}">${labelHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span></span></summary>`;
     if (isOpen) {
-      const bodyHtml = o.customBody ? o.customBody(fUse) : md(fUse.text || "");
-      return `<details class="mem-fold" open data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}"><summary>
-          <span class="mem-name">${labelHtml}</span><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span></span></summary>
+      const bodyHtml = o.customBody ? o.customBody(fUse) : md(stripH1 ? stripLeadingMemHeading(fUse.text || "") : (fUse.text || ""));
+      return `<details class="${foldCls}" open data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
         <div class="mem-body msg assistant" data-view>${bodyHtml}</div>
         ${edit ? memToolsHTML(fUse, !!o.crew) : ""}
       </details>`;
     }
-    return `<details class="mem-fold" data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}"><summary>
-        <span class="mem-name">${labelHtml}</span><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span></span></summary>
-      <div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-crew="${o.crew ? "1" : ""}" data-mem-edit="${edit ? "1" : ""}" data-mem-kind="file"></div>
+    return `<details class="${foldCls}" data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
+      <div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-crew="${o.crew ? "1" : ""}" data-mem-edit="${edit ? "1" : ""}" data-mem-strip-h1="${stripH1 ? "1" : ""}" data-mem-kind="file"></div>
     </details>`;
   }
 
@@ -23903,7 +26935,7 @@
       for (const f of list) {
         const lbl = labelOf ? labelOf(f) : f.name;
         const cached = memFileCache.get(f.name);
-        const text = cached ? cached.text : (f.text || f.preview || "");
+        const text = cached ? cached.text : (f.text || [f.title, f.preview].filter(Boolean).join("\n") || "");
         const hit = matchMemoryItem(lbl, f.name, text, terms);
         if (hit.matched) {
           matchedFiles++;
@@ -23983,15 +27015,17 @@
     const dreamSection = dreamItems.length ? `<h4 class="mem-h">${esc(tx("mem.dreamLogs", "做梦日志"))}<span class="muted">${esc(searching ? tx("mem.hitDreams", "命中 {n} 篇", { n: dreamItems.length }) : tx("mem.dreamLogsNote", "{n} 篇 · 夜间回顾与跨会话整理", { n: dreams.length }))}</span></h4>
       <div class="card">${dreamItems.map(({ d, title, hit }) => {
         const snipHtml = searching && hit?.bodyHit ? buildMemorySnippet(d.text || "", terms) : "";
-        const subHtml = snipHtml || esc(d.preview != null && d.preview !== "" ? d.preview : memFirstLine(d.text || "", d.name));
+        const subText = d.preview != null && d.preview !== "" ? d.preview : memFirstLine(d.text || "", d.name);
+        const subHtml = snipHtml || (searching ? highlightEscapedText(subText, terms) : esc(subText));
         const nameHtml = searching ? highlightEscapedText(title, terms) : esc(title);
         const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
         const openDream = searching && searchOpenRemaining > 0;
+        const dreamSummary = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="muted mem-name">${nameHtml}</span>${hitBadge ? `<span class="mem-meta-r">${hitBadge}</span>` : ""}</summary>`;
         if (openDream) {
           searchOpenRemaining--;
-          return `<details class="mem-fold" open data-mem-key="dream:${esc(d.name)}"><summary><span class="muted mem-name">${nameHtml}</span><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span>${hitBadge ? `<span class="mem-meta-r">${hitBadge}</span>` : ""}</summary><div class="mem-body msg assistant" data-view>${md(d.text || "")}</div></details>`;
+          return `<details class="mem-fold" open data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view>${md(d.text || "")}</div></details>`;
         }
-        return `<details class="mem-fold" data-mem-key="dream:${esc(d.name)}"><summary><span class="muted mem-name">${nameHtml}</span><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span>${hitBadge ? `<span class="mem-meta-r">${hitBadge}</span>` : ""}</summary><div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-kind="dream"></div></details>`;
+        return `<details class="mem-fold" data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-kind="dream"></div></details>`;
       }).join("")}</div>` : "";
 
     // Completed tasks (已结束) — progressive time buckets: near 7d by day, earlier this month by week, older by month
@@ -24008,7 +27042,7 @@
 
     const bodySections = [
       legacy.length ? group(tx("mem.legacyTitle", "旧版记忆"), tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"), legacy, { card: { open: true } }) : "",
-      group(tx("mem.tasksTitle", "进行中的事"), tx("mem.tasksNote", "一件事一个文件，每次都读"), tasks, { card: { label: undefined, crew: true }, always: !searching, empty: tx("mem.tasksEmpty", "没有进行中的事") }),
+      group(tx("mem.tasksTitle", "进行中的事"), tx("mem.tasksNote", "一件事一个文件，每次都读"), tasks, { card: (f) => ({ label: f.name.replace(/^tasks\//, ""), crew: true }), always: !searching, empty: tx("mem.tasksEmpty", "没有进行中的事") }),
       group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
         card: {
           open: true,
@@ -24020,7 +27054,7 @@
         empty: tx("mem.insEmpty", "还没有"),
       }),
       group(tx("mem.notesTitle", "笔记"), tx("mem.notesNote", "只先读索引，其余需要时读"), notes, { card: (f) => ({ open: f.name === "notes/index.md", label: f.name.replace(/^notes\//, "") }) }),
-      group(tx("mem.msgsTitle", "最近说过的话"), tx("mem.msgsNote", "hub 自动记录最近 10 条，每次都读，避免重复"), msgs, { card: { edit: false, label: "messages.md" } }),
+      group(tx("mem.msgsTitle", "最近说过的话"), tx("mem.msgsNote", "hub 自动记录最近 10 条，每次都读，避免重复"), msgs, { card: { edit: false, label: "messages.md", preferPreview: true } }),
       dreamSection,
       doneSection,
     ].filter(Boolean).join("");
@@ -24182,12 +27216,12 @@
           };
           for (const f of memSearchRemote.files) {
             if (typeof f.text === "string" && !f.summary_only) {
-              memFileCache.set(f.name, { text: f.text, size: f.size, mod: f.mod, preview: f.preview || "" });
+              memFileCache.set(f.name, { text: f.text, size: f.size, mod: f.mod, title: f.title || memTitleFromText(f.text), preview: f.preview || memFirstLine(f.text, "") });
             }
           }
           for (const d of memSearchRemote.dreams) {
             if (typeof d.text === "string" && !d.summary_only) {
-              memFileCache.set("dreams/" + d.name, { text: d.text, size: d.size, mod: d.mod, preview: d.preview || "" });
+              memFileCache.set("dreams/" + d.name, { text: d.text, size: d.size, mod: d.mod, title: d.title || memTitleFromText(d.text), preview: d.preview || memFirstLine(d.text, "") });
             }
           }
           renderMemoryView(body, buildRemoteSearchMemoryView(memData, memSearchRemote));
@@ -24707,7 +27741,7 @@
         : `<div class="inbox-feed-foot is-done" id="inbox-feed-foot"><span class="inbox-feed-status">${esc(tx("inbox.allShown", "已显示全部 {n} 条", { n: shown.length }))}</span></div>`)
       : "";
     return `${threadBar}
-      <div class="card"><ul class="rows" id="inbox-list">${visible.length ? visible.map((t) => inboxRowHTML(t, fmtCtx)).join("") : `<li class="empty-row">${esc(inboxThread ? tx("inbox.emptyThread", "该来源里还没有事件") : tx("inbox.emptyAll", "收件箱是空的"))}</li>`}</ul></div>${feedFoot}`;
+      <div class="card inbox-list-card"><ul class="rows" id="inbox-list">${visible.length ? visible.map((t) => inboxRowHTML(t, fmtCtx)).join("") : `<li class="empty-row">${esc(inboxThread ? tx("inbox.emptyThread", "该来源里还没有事件") : tx("inbox.emptyAll", "收件箱是空的"))}</li>`}</ul></div>${feedFoot}`;
   }
 
   // ───────────────────────────── timers: picked, not typed
@@ -24815,10 +27849,27 @@
     syncTimerForm(timerForm);
     timerModal.removeAttribute("data-closing");
     if (!timerModal.open) timerModal.showModal();
+    const tmBody = timerModal.querySelector(".tm-sheet-body");
+    if (tmBody) tmBody.scrollTop = 0;
   }
   if (timerModal && timerForm) {
     $("#tm-modal-close")?.addEventListener("click", () => closeTimerModal("cancel"));
     $("#tm-modal-cancel")?.addEventListener("click", () => closeTimerModal("cancel"));
+    bindDrawerSheetDrag(
+      timerModal,
+      null,
+      [timerModal.querySelector(".tm-sheet-head")],
+      () => !!timerModal.open && !timerModal.hasAttribute("data-closing") && !pickOpen && !dirCtx,
+      () => closeTimerModal("cancel"),
+      {
+        scrollAreas: [timerModal.querySelector(".tm-sheet-body")],
+        isDialog: true,
+        handleClickCloses: false,
+        slideOutOnDismiss: true,
+        fadeRatio: 0.65,
+        fadeMin: 200,
+      },
+    );
     if (!("closedBy" in HTMLDialogElement.prototype)) {
       let pressedOutside = false;
       const outside = (ev) => {
@@ -25226,7 +28277,7 @@
   // Fills a model picker and its effort picker from what that agent offers.
   async function fillModels(form, who) {
     const kindSel = form[who + "_kind"], modelSel = form[who + "_model"], effSel = form[who + "_effort"];
-    const effField = effSel.closest("label");
+    const effField = effSel.closest(".set-row") || effSel.closest("label");
     const machine = who === "worker" && form.worker_machine ? form.worker_machine.value : "";
     const seq = (modelSel._seq = (modelSel._seq || 0) + 1);
     const want = modelSel.dataset.value ?? modelSel.value;
@@ -25282,7 +28333,152 @@
       }
       fillEffort();
       form._autoSave?.flush();
+      if (who === "router") fillRouterFallback(form);
     };
+  }
+  const ROUTER_FALLBACK_SEP = "|";
+  function normRouterFallbackKind(k) {
+    const s = String(k || "").trim();
+    if (s === "agy") return "antigravity";
+    if (s === "cursor-agent") return "cursor";
+    return s;
+  }
+  function encodeRouterFallback(kind, model) {
+    const k = normRouterFallbackKind(kind);
+    if (!k) return "";
+    return k + ROUTER_FALLBACK_SEP + String(model || "").trim();
+  }
+  function parseRouterFallback(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return { kind: "", model: "" };
+    const idx = s.indexOf(ROUTER_FALLBACK_SEP);
+    if (idx < 0) return { kind: normRouterFallbackKind(s), model: "" };
+    const k = normRouterFallbackKind(s.slice(0, idx));
+    const m = k ? s.slice(idx + 1).trim() : "";
+    return { kind: k, model: m };
+  }
+  function routerFallbackEngineLabel(kind) {
+    const k = normRouterFallbackKind(kind);
+    const map = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
+    if (map[k]) return map[k];
+    const eng = (chpEngines || []).find((e) => e && normRouterFallbackKind(e.kind) === k);
+    if (eng && eng.label) return eng.label;
+    return pluginLabelOf(k) || k;
+  }
+  function routerFallbackGlyph(kind) {
+    const k = normRouterFallbackKind(kind);
+    if (k === "antigravity") return "agy";
+    if (k === "claude" || k === "codex" || k === "cursor") return k;
+    const p = standalonePluginsFor("").find((x) => x.id === k);
+    return p ? pluginGlyphKey(p) : "plugin";
+  }
+  function formatRouterFallbackLabel(kind, model) {
+    const k = normRouterFallbackKind(kind);
+    if (!k) return tx("set.routerFallbackOff", "不自动切换（问我再切）");
+    const eng = routerFallbackEngineLabel(k);
+    const m = String(model || "").trim();
+    return m ? `${eng} · ${m}` : `${eng} · ${tx("set.routerFallbackDefaultModel", "默认模型")}`;
+  }
+  async function fillRouterFallback(form) {
+    const fbSel = form && form.router_fallback;
+    if (!fbSel) return;
+    const seq = (fbSel._seq = (fbSel._seq || 0) + 1);
+    const wantRaw = fbSel.dataset.value !== undefined ? fbSel.dataset.value : fbSel.value;
+    const want = String(wantRaw || "");
+    const curKind = normRouterFallbackKind(form.router_kind ? form.router_kind.value : (latestSettingsBase?.router_kind || "claude"));
+    const curModel = form.router_model && form.router_model.dataset.loading !== "1"
+      ? (form.router_model.value === "__custom" ? "" : String(form.router_model.value || "").trim())
+      : String(form.router_model?.dataset.pendingValue ?? latestSettingsBase?.router_model ?? "").trim();
+
+    fbSel.dataset.loading = "1";
+    fbSel.dataset.pendingValue = want;
+    const [enginesRes, curModelsInfo] = await Promise.all([
+      (chpEnginesLoaded && Array.isArray(chpEngines) ? Promise.resolve(chpEngines) : api("/api/super/engines").then((d) => {
+        if (d && Array.isArray(d.engines)) { chpEngines = d.engines; chpEnginesLoaded = true; }
+        return chpEngines || [];
+      }).catch(() => chpEngines || [])),
+      modelsFor(curKind, "").catch(() => ({ models: [] })),
+    ]);
+    if (seq !== fbSel._seq || !fbSel.isConnected) return;
+    delete fbSel.dataset.loading;
+    delete fbSel.dataset.pendingValue;
+
+    const seenVals = new Set([""]);
+    const offLabel = tx("set.routerFallbackOff", "不自动切换（问我再切）");
+    const offSub = tx("set.routerFallbackOffSub", "额度用完时在对话里给出 2–3 个一键切换选项");
+    const defModelText = tx("set.routerFallbackDefaultModel", "默认模型");
+    let html = `<option value="" data-sub="${esc(offSub)}" ${want === "" ? "selected" : ""}>${esc(offLabel)}</option>`;
+
+    // Group 1: same-engine alternative models (capped to common/top items so the picker stays minimal).
+    const sameOpts = [];
+    const curGlyph = routerFallbackGlyph(curKind);
+    const curEngLabel = routerFallbackEngineLabel(curKind);
+    if (curModel) {
+      const defVal = encodeRouterFallback(curKind, "");
+      if (!seenVals.has(defVal)) {
+        seenVals.add(defVal);
+        sameOpts.push(`<option value="${esc(defVal)}" data-glyph="${esc(curGlyph)}" data-sub="${esc(tx("set.routerFallbackEngineSub", "切至 {engine} 的默认模型", { engine: curEngLabel }))}" ${want === defVal ? "selected" : ""}>${esc(curEngLabel)} · ${esc(defModelText)}</option>`);
+      }
+    }
+    const curList = Array.isArray(curModelsInfo?.models) ? curModelsInfo.models : [];
+    for (const m of curList) {
+      const mid = String(m && m.id || "").trim();
+      if (!mid || mid === curModel) continue;
+      const val = encodeRouterFallback(curKind, mid);
+      if (seenVals.has(val)) continue;
+      seenVals.add(val);
+      const disp = (m.label && m.label !== mid) ? m.label : mid;
+      const sub = m.label && m.label !== mid ? mid : "";
+      sameOpts.push(`<option value="${esc(val)}" data-glyph="${esc(curGlyph)}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${want === val ? "selected" : ""}>${esc(curEngLabel)} · ${esc(disp)}</option>`);
+      if (sameOpts.length >= 6) break;
+    }
+    if (sameOpts.length) {
+      html += `<optgroup label="${esc(tx("set.routerFallbackSameGroup", "同引擎其他模型（{engine}）", { engine: curEngLabel }))}">${sameOpts.join("")}</optgroup>`;
+    }
+
+    // Group 2: other installed router engines.
+    const otherOpts = [];
+    const engines = Array.isArray(enginesRes) ? enginesRes : [];
+    for (const eng of engines) {
+      const ek = normRouterFallbackKind(eng && eng.kind);
+      if (!ek || ek === curKind) continue;
+      const val = encodeRouterFallback(ek, "");
+      if (seenVals.has(val)) continue;
+      seenVals.add(val);
+      const elbl = (eng.label || routerFallbackEngineLabel(ek));
+      otherOpts.push(`<option value="${esc(val)}" data-glyph="${esc(routerFallbackGlyph(ek))}" data-sub="${esc(tx("set.routerFallbackEngineSub", "切至 {engine} 的默认模型", { engine: elbl }))}" ${want === val ? "selected" : ""}>${esc(elbl)} · ${esc(defModelText)}</option>`);
+    }
+    if (otherOpts.length) {
+      html += `<optgroup label="${esc(tx("set.routerFallbackOtherGroup", "其他已装引擎"))}">${otherOpts.join("")}</optgroup>`;
+    }
+
+    // Preserve any previously saved custom or cross-engine model selection.
+    if (want && !seenVals.has(want)) {
+      const parsed = parseRouterFallback(want);
+      if (parsed.kind) {
+        html += `<option value="${esc(want)}" data-glyph="${esc(routerFallbackGlyph(parsed.kind))}" selected>${esc(formatRouterFallbackLabel(parsed.kind, parsed.model))}</option>`;
+      }
+    }
+
+    fbSel.innerHTML = html;
+    fbSel.value = want;
+    delete fbSel.dataset.value;
+    syncPick(fbSel);
+  }
+  function routerFallbackFieldHTML(s) {
+    const curKind = normRouterFallbackKind(s.router_fallback_kind || "");
+    const curModel = curKind ? String(s.router_fallback_model || "").trim() : "";
+    const curVal = encodeRouterFallback(curKind, curModel);
+    const curLabel = formatRouterFallbackLabel(curKind, curModel);
+    return `<div class="set-row is-stack-mobile set-fallback-row">
+      <div class="set-row-copy set-fallback-copy">
+        <label class="set-row-label set-fallback-label" for="set-router-fallback">${esc(tx("set.routerFallbackLabel", "备用模型"))}</label>
+        <small id="set-router-fallback-help">${esc(tx("set.routerFallbackHelp", "额度用完时自动无损切换并续跑，不改主模型"))}</small>
+      </div>
+      <div class="set-row-ctl set-fallback-ctl">
+        <select id="set-router-fallback" name="router_fallback" data-pick="compact" data-title="${esc(tx("set.routerFallbackTitle", "额度耗尽时的备用模型"))}" data-value="${esc(curVal)}" aria-describedby="set-router-fallback-help"><option value="${esc(curVal)}" selected>${esc(curLabel)}</option></select>
+      </div>
+    </div>`;
   }
   const ENGINE_OVERRIDE_ROWS = [
     ["claude", "Claude Code", "claude"],
@@ -25459,14 +28655,22 @@
       const n = Number(raw);
       return Number.isFinite(n) && n >= minVal ? n : fallback;
     };
+    const readFallback = (sel, baseKind, baseModel) => {
+      if (!sel) return { kind: normRouterFallbackKind(baseKind || ""), model: String(baseModel || "").trim() };
+      const raw = sel.dataset.loading === "1" ? (sel.dataset.pendingValue ?? "") : sel.value;
+      return parseRouterFallback(raw);
+    };
     const collect = () => {
       const ovRes = readEngineOverridesFromForm(form, base.engine_overrides);
+      const fb = readFallback(form.router_fallback, base.router_fallback_kind, base.router_fallback_model);
       const out = {
         ...base,
         router_kind: form.router_kind.value,
         router_args: form.router_args.value.split(/\s+/).filter(Boolean),
         router_model: readModel(form.router_model, base.router_model),
         router_effort: readEffort(form.router_effort, base.router_effort),
+        router_fallback_kind: fb.kind,
+        router_fallback_model: fb.model,
         worker_kind: form.worker_kind.value,
         worker_cwd: form.worker_cwd.value.trim() || "~",
         worker_model: readModel(form.worker_model, base.worker_model),
@@ -25573,10 +28777,13 @@
         form[who + "_model"].value = "";
         form[who + "_effort"].value = "";
         fillModels(form, who);
+        if (who === "router") fillRouterFallback(form);
         saver.flush();
       });
       form[who + "_effort"].addEventListener("change", () => saver.flush());
     }
+    fillRouterFallback(form);
+    form.router_fallback?.addEventListener("change", () => saver.flush());
     let prevWorkerMachine = form.worker_machine?.value || "";
     const dirCtrl = enhanceDirInput(form.worker_cwd, {
       getMachine: () => form.worker_machine?.value || "",
@@ -25684,6 +28891,7 @@
           form.router_kind.innerHTML = settingsRouterKindOptsHTML(cur);
           syncPick(form.router_kind);
         }
+        fillRouterFallback(form);
         if (form.worker_kind) {
           const cur = form.worker_kind.value;
           const wm = form.worker_machine?.value || "";
@@ -25739,18 +28947,20 @@
       const hasAdv = !!(argsVal || envVal || detVal);
       const badge = cmdVal
         ? `<span class="eng-ov-badge is-custom">${esc(tx("set.engineOverrideCustomTag", "已覆盖"))}</span>`
-        : (fileOv ? `<span class="eng-ov-badge">${esc(tx("set.engineOverrideFileTag", "文件：{file}", { file: fileOv.source_file || (k + ".json") }))}</span>` : "");
+        : (fileOv ? `<span class="eng-ov-badge">${esc(tx("set.engineOverrideFileTag", "文件：{file}", { file: fileOv.source_file || (k + ".json") }))}</span>` : `<span class="eng-ov-badge">${esc(tx("common.default", "默认"))}</span>`);
       const ph = fileOv
         ? tx("set.engineOverrideFilePh", "当前由文件覆盖：{cmd}（输入可在此接管）", { cmd: fileOv.command })
-        : tx("set.engineOverrideCmdPh", "留空使用默认命令 {cmd}，如 my-{cmd}-launcher", { cmd: defaultCmd });
+        : defaultCmd;
       return `<div class="eng-ov-row">
         <div class="eng-ov-main">
           <div class="eng-ov-label-row">
             <label for="eng-ov-cmd-${k}">${esc(label)}</label>
             ${badge}
           </div>
-          <input id="eng-ov-cmd-${k}" name="engine_override_cmd_${k}" type="text" class="mono" value="${esc(cmdVal)}" placeholder="${esc(ph)}" aria-invalid="false" data-error="eng-ov-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-          <small id="eng-ov-err-${k}" class="eng-ov-err" hidden></small>
+          <div class="eng-ov-input-wrap">
+            <input id="eng-ov-cmd-${k}" name="engine_override_cmd_${k}" type="text" class="mono" value="${esc(cmdVal)}" placeholder="${esc(ph)}" aria-invalid="false" data-error="eng-ov-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+            <small id="eng-ov-err-${k}" class="eng-ov-err" hidden></small>
+          </div>
         </div>
         <details class="set-adv eng-ov-adv"${hasAdv ? " open" : ""}>
           <summary>${esc(tx("set.engineOverrideAdv", "参数与环境变量"))}</summary>
@@ -25778,18 +28988,25 @@
           </div>
           <p>${esc(tx("set.enginesDesc", "为内置引擎指定自定义启动命令或包装脚本，并查看本机已加载的外部插件引擎。"))}</p>
         </header>
-        <div class="eng-subsec">
-          <div class="eng-subsec-title">${esc(tx("set.engineOverridesTitle", "内置引擎命令覆盖"))}</div>
-          <div class="eng-ov-list">${rows}</div>
-        </div>
-        <div class="eng-subsec eng-subsec-plugins">
-          <div class="eng-subsec-head">
-            <span class="eng-subsec-title">${esc(tx("set.enginePluginsTitle", "已加载的本地插件"))}</span>
-            <code class="eng-dir-pill">${esc(rec.dir || "~/.collie/agents")}</code>
+        <div class="set-box">
+          <div class="eng-subsec">
+            <div class="eng-ov-list">${rows}</div>
           </div>
-          <div id="eng-plugins-box">${localPluginsListHTML()}</div>
+          <div class="eng-subsec eng-subsec-plugins">
+            <div class="eng-subsec-head">
+              <span class="eng-subsec-title">${esc(tx("set.enginePluginsTitle", "已加载的本地插件"))}</span>
+              <code class="eng-dir-pill">${esc(rec.dir || "~/.collie/agents")}</code>
+            </div>
+            <div id="eng-plugins-box">${localPluginsListHTML()}</div>
+          </div>
         </div>
       </section>`;
+  }
+
+  function splitColonLabel(raw) {
+    const s = String(raw || "");
+    const m = s.match(/^([^：:]+)[：:]\s*([\s\S]+)$/);
+    return m ? { title: m[1].trim(), hint: m[2].trim() } : { title: s.trim(), hint: "" };
   }
 
   function settingsHTML(r) {
@@ -25801,12 +29018,20 @@
       const hideEff = kind === "cursor" || kind === "cursor-agent" || ((kind === "antigravity" || kind === "agy") && agyRejectsEffort(model)) || ((kind === "pi" || kind === "omp" || kind === "oh-my-pi") && PI_THINKING_SUFFIX_RE.test((model || "").trim()));
       const eff = hideEff ? "" : (effort || "");
       return `
-          <label>${esc(tx("set.model", "模型"))}<select name="${who}_model" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || tx("common.default", "默认"))}</option></select></label>
-          <label${hideEff ? " hidden" : ""}>${esc(tx("effort.title", "思考强度"))}<select name="${who}_effort" data-pick="compact" data-title="${esc(tx("effort.title", "思考强度"))}" data-value="${esc(eff)}"${hideEff ? " hidden disabled" : ""}><option value="${esc(eff)}" selected>${esc(EFFORT_LABEL[eff] || eff || tx("common.default", "默认"))}</option></select></label>`;
+          <div class="set-row">
+            <div class="set-row-copy"><label class="set-row-label" for="set-${who}-model">${esc(tx("set.model", "模型"))}</label></div>
+            <div class="set-row-ctl"><select id="set-${who}-model" name="${who}_model" data-pick="compact" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || tx("common.default", "默认"))}</option></select></div>
+          </div>
+          <div class="set-row is-stack-mobile" data-eff-row${hideEff ? " hidden" : ""}>
+            <div class="set-row-copy"><label class="set-row-label" for="set-${who}-effort">${esc(tx("effort.title", "思考强度"))}</label></div>
+            <div class="set-row-ctl"><select id="set-${who}-effort" name="${who}_effort" data-pick="compact" data-seg-max="5" data-title="${esc(tx("effort.title", "思考强度"))}" data-value="${esc(eff)}"${hideEff ? " hidden disabled" : ""}><option value="${esc(eff)}" selected>${esc(EFFORT_LABEL[eff] || eff || tx("common.default", "默认"))}</option></select></div>
+          </div>`;
     };
     const localMs = (state.machines || []).filter((m) => !m.hub);
     const many = localMs.length > 1;
     const cwdDisp = tildeForMachine(s.worker_cwd, s.worker_machine || "");
+    const bypassCopy = splitColonLabel(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"));
+    const pausedCopy = splitColonLabel(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"));
     setTimeout(() => bindSettings($("#settings-form")));
     return `<form class="settings" id="settings-form">
       <div class="router-pending-bar" id="settings-pending-bar" hidden></div>
@@ -25820,24 +29045,37 @@
           </div>
           <p>${esc(tx("set.routerDesc", "负责理解、分派与回复，选轻量快速的模型即可。"))}</p>
         </header>
-        <div class="set-grid three">
-          <label>Agent<select name="router_kind" data-title="${esc(tx("set.routerKindTitle", "Collie 自己用的 agent"))}">${routerKindOpts(s.router_kind)}</select></label>
+        <div class="set-box">
+          <div class="set-row is-stack-mobile">
+            <div class="set-row-copy"><label class="set-row-label" for="set-router-kind">Agent</label></div>
+            <div class="set-row-ctl"><select id="set-router-kind" name="router_kind" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.routerKindTitle", "Collie 自己用的 agent"))}">${routerKindOpts(s.router_kind)}</select></div>
+          </div>
           ${modelPick("router", s.router_kind, s.router_model, s.router_effort)}
+          ${routerFallbackFieldHTML(s)}
+          <details class="set-adv set-subfold" ${(s.router_args || []).length ? "open" : ""}><summary>${esc(tx("set.moreArgs", "更多启动参数"))}</summary>
+            <div class="set-subfold-body">
+              <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="${esc(tx("set.argsPh", "例如 --permission-mode plan"))}" autocorrect="off" autocapitalize="off" spellcheck="false"><small>${tx("set.argsHelpHtml", "原样加在启动命令后面；工作目录 <code>{dir}</code>", { dir: esc(tilde(r.router_dir)) })}</small></label>
+            </div>
+          </details>
         </div>
-        <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>${esc(tx("set.moreArgs", "更多启动参数"))}</summary>
-          <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="${esc(tx("set.argsPh", "例如 --permission-mode plan"))}" autocorrect="off" autocapitalize="off" spellcheck="false"><small>${tx("set.argsHelpHtml", "原样加在启动命令后面；工作目录 <code>{dir}</code>", { dir: esc(tilde(r.router_dir)) })}</small></label>
-        </details>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.workerTitle", "派活默认"))}</h4><p>${esc(tx("set.workerDesc", "默认兜底配置；想按任务分模型（如写文档用某模型），对话里告诉 Collie 一次即会长期记住。"))}</p></header>
-        <div class="set-grid three">
-          <label>Agent<select name="worker_kind" data-title="${esc(tx("set.workerKindTitle", "派活默认用"))}">${workerKindOpts(s.worker_kind)}</select></label>
+        <div class="set-box">
+          <div class="set-row">
+            <div class="set-row-copy"><label class="set-row-label" for="set-worker-kind">Agent</label></div>
+            <div class="set-row-ctl"><select id="set-worker-kind" name="worker_kind" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.workerKindTitle", "派活默认用"))}">${workerKindOpts(s.worker_kind)}</select></div>
+          </div>
           ${modelPick("worker", s.worker_kind, s.worker_model, s.worker_effort)}
-        </div>
-        <div class="set-grid three">
-          ${many ? `<label>${esc(tx("set.machine", "电脑"))}<select name="worker_machine" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => { const alias = String(m.alias || "").trim(); const raw = String(m.name || "").trim(); const sub = alias && raw && raw !== alias ? raw : ""; const suffix = m.local ? tx("common.hubSuffix", "（hub）") : m.online ? "" : tx("common.offlineSuffix", "（离线）"); return `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(machineDisplay(m))}${esc(suffix)}</option>`; }).join("")}</select></label>` : ""}
-          <label class="${many ? "span2" : "span3"}">${esc(tx("set.cwd", "目录"))}<input name="worker_cwd" class="mono" value="${esc(cwdDisp)}" placeholder="${esc(tx("set.cwdPh", "~ 或输入任意目录路径"))}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></label>
+          ${many ? `<div class="set-row">
+            <div class="set-row-copy"><label class="set-row-label" for="set-worker-machine">${esc(tx("set.machine", "电脑"))}</label></div>
+            <div class="set-row-ctl"><select id="set-worker-machine" name="worker_machine" data-pick="compact" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => { const alias = String(m.alias || "").trim(); const raw = String(m.name || "").trim(); const sub = alias && raw && raw !== alias ? raw : ""; const suffix = m.local ? tx("common.hubSuffix", "（hub）") : m.online ? "" : tx("common.offlineSuffix", "（离线）"); return `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(machineDisplay(m))}${esc(suffix)}</option>`; }).join("")}</select></div>
+          </div>` : ""}
+          <div class="set-row is-stack-mobile">
+            <div class="set-row-copy"><label class="set-row-label" for="set-worker-cwd">${esc(tx("set.cwd", "目录"))}</label></div>
+            <div class="set-row-ctl"><input id="set-worker-cwd" name="worker_cwd" class="mono" value="${esc(cwdDisp)}" placeholder="${esc(tx("set.cwdPh", "~ 或输入任意目录路径"))}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
+          </div>
         </div>
       </section>
 
@@ -25845,41 +29083,83 @@
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。"))}</p></header>
-        <div class="set-grid">
-          <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select><small>${esc(tx("set.rotateHelp", "窗口大小按 agent 自己的设置算"))}</small></label>
-          <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small></label>
+        <div class="set-box">
+          <div class="set-row is-stack-mobile">
+            <div class="set-row-copy">
+              <label class="set-row-label" for="set-rotate-pct">${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}</label>
+              <small>${esc(tx("set.rotateHelp", "窗口大小按 agent 自己的设置算"))}</small>
+            </div>
+            <div class="set-row-ctl"><select id="set-rotate-pct" name="rotate_pct" data-pick="compact" data-seg-max="5" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select></div>
+          </div>
+          <div class="set-row is-stack-mobile">
+            <div class="set-row-copy">
+              <label class="set-row-label" for="set-dream-at">${esc(tx("set.dreamLabel", "每晚做梦"))}</label>
+              <small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small>
+            </div>
+            <div class="set-row-ctl"><select id="set-dream-at" name="dream_at" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select></div>
+          </div>
+          <div class="set-row set-mem-io">
+            <div class="set-row-copy set-mem-io-copy">
+              <span class="set-row-label set-mem-io-title">${esc(tx("set.memBackupTitle", "记忆备份与迁移"))}</span>
+              <small>${tx("set.memBackupDescHtml", "打包下载全部 <code>.md</code> 记忆，或从 <code>.zip</code> 备份恢复；导入前会自动备份当前记忆。")}</small>
+            </div>
+            <div class="set-row-ctl set-mem-io-acts">
+              <button type="button" class="btn small" data-act="mem-export">${esc(tx("set.memExport", "导出记忆"))}</button>
+              <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
+            </div>
+          </div>
         </div>
         <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
-        <div class="set-mem-io">
-          <div class="set-mem-io-copy">
-            <span class="set-mem-io-title">${esc(tx("set.memBackupTitle", "记忆备份与迁移"))}</span>
-            <small>${tx("set.memBackupDescHtml", "打包下载全部 <code>.md</code> 记忆，或从 <code>.zip</code> 备份恢复；导入前会自动备份当前记忆。")}</small>
-          </div>
-          <div class="set-mem-io-acts">
-            <button type="button" class="btn small" data-act="mem-export">${esc(tx("set.memExport", "导出记忆"))}</button>
-            <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
-          </div>
-        </div>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.notifyTitle", "通知"))}</h4></header>
-        <div class="set-grid">
-          <label>${esc(tx("set.notifyWhenLabel", "什么时候推送"))}<select name="notify_level" data-pick="compact" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select><small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small></label>
+        <div class="set-box">
+          <div class="set-row is-stack-mobile">
+            <div class="set-row-copy">
+              <label class="set-row-label" for="set-notify-level">${esc(tx("set.notifyWhenLabel", "什么时候推送"))}</label>
+              <small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small>
+            </div>
+            <div class="set-row-ctl"><select id="set-notify-level" name="notify_level" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select></div>
+          </div>
         </div>
         <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 外部接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.otherTitle", "其他"))}</h4></header>
-        <div class="set-grid">
-          <label>${esc(tx("set.replyChars", "聊天回复长度"))}<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small></label>
-          <label>${esc(tx("set.stallMins", "多久没进展算卡住"))}<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small></label>
+        <div class="set-box">
+          <div class="set-row">
+            <div class="set-row-copy">
+              <label class="set-row-label" for="set-reply-chars">${esc(tx("set.replyChars", "聊天回复长度"))}</label>
+              <small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small>
+            </div>
+            <div class="set-row-ctl"><input id="set-reply-chars" name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"></div>
+          </div>
+          <div class="set-row">
+            <div class="set-row-copy">
+              <label class="set-row-label" for="set-stall-minutes">${esc(tx("set.stallMins", "多久没进展算卡住"))}</label>
+              <small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small>
+            </div>
+            <div class="set-row-ctl"><input id="set-stall-minutes" name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"></div>
+          </div>
+          <div class="set-row">
+            <div class="set-row-copy">
+              <label class="set-row-label" for="set-bypass">${esc(bypassCopy.title)}</label>
+              ${bypassCopy.hint ? `<small>${esc(bypassCopy.hint)}</small>` : ""}
+            </div>
+            <div class="set-row-ctl"><input id="set-bypass" type="checkbox" switch class="set-switch" name="bypass" ${s.ask_permissions ? "" : "checked"}></div>
+          </div>
+          <div class="set-row">
+            <div class="set-row-copy">
+              <label class="set-row-label" for="set-paused">${esc(pausedCopy.title)}</label>
+              ${pausedCopy.hint ? `<small>${esc(pausedCopy.hint)}</small>` : ""}
+            </div>
+            <div class="set-row-ctl"><input id="set-paused" type="checkbox" switch class="set-switch" name="paused" ${s.paused ? "checked" : ""}></div>
+          </div>
         </div>
-        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"))}</label>
-        <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> ${esc(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"))}</label>
       </section>
-      <p class="panel-intro">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
+      <p class="panel-intro set-prefs-note">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
     </form>`;
   }
 
@@ -25916,7 +29196,7 @@
         const path = f.closest("[data-path]").dataset.path;
         const text = f.text.value;
         await api("/api/super/memory", { body: { path, text } });
-        memFileCache.set(path, { text, size: new Blob([text]).size, mod: new Date().toISOString(), preview: memFirstLine(text, "") });
+        memFileCache.set(path, { text, size: new Blob([text]).size, mod: new Date().toISOString(), title: memTitleFromText(text), preview: memFirstLine(text, "") });
         memEditing = false;
         $("#auto-body")._memSig = "";
         toast(tx("common.saved", "已保存"));
@@ -26051,6 +29331,10 @@
     }
     if (t.dataset.peerOvRepair) {
       copyMyPeerInviteForRepair(t.dataset.peerName || "", t, null);
+      return;
+    }
+    if (t.dataset.peerOpenHistory) {
+      openPeerHistoryModal(t.dataset.peerOpenHistory);
       return;
     }
     if (t.dataset.peerOpen) {
@@ -26409,6 +29693,8 @@
     syncMemImportModeUI();
     memImportModal.removeAttribute("data-closing");
     if (!memImportModal.open) memImportModal.showModal();
+    const memBody = memImportModal.querySelector(".mem-io-body");
+    if (memBody) memBody.scrollTop = 0;
   }
   if (memImportFile) {
     memImportFile.addEventListener("change", () => {
@@ -26429,6 +29715,21 @@
   if (memImportModal && memImportForm) {
     $("#mem-io-close")?.addEventListener("click", () => { if (!memImportBusy) closeMemImportModal("cancel"); });
     $("#mem-io-cancel")?.addEventListener("click", () => { if (!memImportBusy) closeMemImportModal("cancel"); });
+    bindDrawerSheetDrag(
+      memImportModal,
+      null,
+      [memImportModal.querySelector(".mem-io-head")],
+      () => !!memImportModal.open && !memImportModal.hasAttribute("data-closing") && !memImportBusy,
+      () => { if (!memImportBusy) closeMemImportModal("cancel"); },
+      {
+        scrollAreas: [memImportModal.querySelector(".mem-io-body")],
+        isDialog: true,
+        handleClickCloses: false,
+        slideOutOnDismiss: true,
+        fadeRatio: 0.65,
+        fadeMin: 200,
+      },
+    );
     $("#mem-io-repick")?.addEventListener("click", () => {
       if (memImportBusy || !memImportFile) return;
       memImportFile.value = "";
@@ -29956,13 +33257,27 @@
     if (box) { box.hidden = true; box.innerHTML = ""; box._html = ""; }
     $("#thread")?.classList?.remove("asking");
   }
-  function resetChat() {
+  function resetChat(opts = null) {
     const th = $("#thread");
     clearStartupFallback(th);
     stopTlLiveTicker(th);
+    if (!opts?.preserveBriefPref) {
+      cancelBriefAutoCollapse(th);
+      th._taskBriefManualState = null;
+      th._startupBriefAutoExpanded = false;
+      th._hadRealProgress = false;
+    } else if (th._hadRealProgress) {
+      cancelBriefAutoCollapse(th);
+      th._startupBriefAutoExpanded = false;
+    }
     th.innerHTML = "";
     clearDetailLive();
-    th._sig = ""; th._dataSigAll = ""; th._msgs = null; th._blocks = null; th._turnIds = null; th._turnDataSigs = null; th._tlState = null; th._hasRunningStep = false; th._older = null; th._restore = null; th._expandedPromptKeys = null; th._openCompactKeys = null; showRaw = false;
+    cancelThreadScrollPin(th);
+    clearTimeout(th._autoLoadEarlierTimer);
+    th._autoLoadEarlierTimer = 0;
+    th._earlierIdentity = "";
+    th._pendingReconnectAnchor = null;
+    th._sig = ""; th._dataSigAll = ""; th._msgs = null; th._blocks = null; th._turnIds = null; th._turnDataSigs = null; th._turnContentKeys = null; th._tlState = null; th._hasRunningStep = false; th._older = null; th._restore = null; th._expandedPromptKeys = null; th._openCompactKeys = null; showRaw = false;
   }
   function openChat(id, restore = null) {
     if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = 0; }
@@ -29971,10 +33286,10 @@
     stream = es;
     attachPaneStreamRecovery(es, id, "chat");
     const alive = () => id === current && curMode() === "chat" && stream === es;
-    es.addEventListener("reset", () => alive() && resetChat());
+    es.addEventListener("reset", () => alive() && resetChat({ preserveBriefPref: true }));
     const th = $("#thread");
     clearStartupFallback(th);
-    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c);
+    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c, "p:" + id);
     th._restore = restore && !restore.atBottom ? restore : null;
     th._redraw = () => alive() && drawThread(threadMsgs(th));
     if (!th._msgs) primeThread(th, "p:" + id);
@@ -30020,6 +33335,471 @@
   // Threads on a .viewer.chatbg scroll the viewer around them.
   const scroller = (el) => el.closest(".viewer.chatbg") || el;
   const nearBottom = (el) => { const s = scroller(el); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
+
+  // Bounded scroll reconciler shared by both history-prepend anchoring ("anchor")
+  // and worker open/switch/follow bottom pinning ("bottom"). Re-aligns across
+  // rAF×2 + bounded delays (120/240/360/600/1000ms) and after drawThread /
+  // hydrateRichContent / media loads, and yields control immediately on any
+  // real user scroll or input gesture (Safari/WebKit + 390px compatible).
+  const THREAD_PIN_DELAYS = [120, 240, 360, 600, 1000];
+  const THREAD_PIN_SMOOTH_DELAYS = [260, 420, 700, 1000];
+  const activeThreadScrollPins = new Set();
+
+  function bindThreadScrollPinAbort(sc) {
+    if (!sc || sc._pinAbortBound || typeof sc.addEventListener !== "function") return;
+    sc._pinAbortBound = true;
+    const abortByGesture = (ev) => {
+      const el = sc._activePinEl;
+      if (el && el._scrollPin) {
+        cancelThreadScrollPin(el, { userAction: true });
+      }
+      if (el && typeof el._onUserScrollAbort === "function") {
+        el._onUserScrollAbort(ev);
+      } else if (typeof sc._onUserScrollAbort === "function") {
+        sc._onUserScrollAbort(ev);
+      }
+    };
+    sc.addEventListener("wheel", abortByGesture, { passive: true });
+    sc.addEventListener("touchstart", abortByGesture, { passive: true });
+    sc.addEventListener("touchmove", abortByGesture, { passive: true });
+    sc.addEventListener("pointerdown", abortByGesture, { passive: true });
+    sc.addEventListener("keydown", (ev) => {
+      const k = ev?.key;
+      if (k === "ArrowUp" || k === "ArrowDown" || k === "PageUp" || k === "PageDown" || k === "Home" || k === "End" || k === " ") {
+        abortByGesture(ev);
+      }
+    }, { passive: true });
+    sc.addEventListener("scroll", () => {
+      const el = sc._activePinEl;
+      const pin = el?._scrollPin;
+      if (!pin || pin.sc !== sc || pin.applying) return;
+      const st = sc.scrollTop;
+      const sh = sc.scrollHeight;
+      const ch = sc.clientHeight;
+      if (pin.mode === "bottom") {
+        if (pin.smoothUntil && performance.now() < pin.smoothUntil) return;
+        const distBottom = sh - st - ch;
+        if (pin.hasWritten && st < pin.lastWrittenST - 4 && distBottom > 8) {
+          cancelThreadScrollPin(el, { userAction: true });
+          if (el.id === "wd-thread") el._trackedAtBottom = false;
+          return;
+        }
+        if (pin.hasWritten && st > pin.lastWrittenST + 4) {
+          pin.lastWrittenST = Math.min(st, Math.max(0, sh - ch));
+        }
+        return;
+      }
+      if (pin.mode === "anchor") {
+        if (Math.abs(st - pin.lastWrittenST) <= 4) return;
+        // Distinguish real user scrolling from native browser overflow-anchor shift:
+        // if the resolved anchor still sits at its target viewport relTop, browser anchored it.
+        const resolved = resolvePrependAnchor(el, sc, pin.anchors);
+        if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof sc.getBoundingClientRect === "function") {
+          const curRelTop = resolved.node.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+          if (Math.abs(curRelTop - resolved.anchor.relTop) <= 4) {
+            pin.lastWrittenST = st;
+            pin.baseSH = sh;
+            pin.baseST = st;
+            return;
+          }
+        }
+        cancelThreadScrollPin(el, { userAction: true });
+      }
+    }, { passive: true });
+    sc.addEventListener("load", () => {
+      const el = sc._activePinEl;
+      if (el && el._scrollPin) reconcileThreadScrollPin(el);
+    }, { capture: true, passive: true });
+  }
+
+  function cancelFoldRevealScroll(sc) {
+    if (!sc || typeof sc._foldRevealCancel !== "function") return;
+    const fn = sc._foldRevealCancel;
+    sc._foldRevealCancel = null;
+    try { fn(); } catch {}
+  }
+
+  function estimateFoldExpandedBottom(foldEl, foldRect) {
+    if (!foldEl || !foldRect) return 0;
+    let extra = 0;
+    let shell = null;
+    try {
+      shell = foldEl.querySelector?.(":scope > .tl-rail-shell, :scope > .wd-task-fold-shell, :scope > .tl-det-shell") || null;
+    } catch {}
+    if (!shell && foldEl.children) {
+      for (const ch of foldEl.children) {
+        const cl = ch?.classList;
+        if (cl && (cl.contains("tl-rail-shell") || cl.contains("wd-task-fold-shell") || cl.contains("tl-det-shell"))) {
+          shell = ch;
+          break;
+        }
+      }
+    }
+    if (shell && typeof shell.getBoundingClientRect === "function") {
+      const shellH = shell.getBoundingClientRect().height || 0;
+      const inner = shell.querySelector?.(".tl-rail-inner, .wd-task-fold-body, .tl-detail") || shell.firstElementChild;
+      let targetH = 0;
+      if (inner) {
+        let mt = 0, mb = 0;
+        if (typeof getComputedStyle === "function") {
+          try {
+            const cs = getComputedStyle(inner);
+            mt = parseFloat(cs.marginTop) || 0;
+            mb = parseFloat(cs.marginBottom) || 0;
+          } catch {}
+        }
+        targetH = Math.max(inner.scrollHeight || 0, inner.offsetHeight || 0) + mt + mb;
+      }
+      const clip = shell.firstElementChild;
+      if (clip) targetH = Math.max(targetH, clip.scrollHeight || 0);
+      extra = Math.max(0, targetH - shellH);
+    }
+    return foldRect.bottom + extra;
+  }
+
+  function scrollExpandedFoldIntoView(threadEl, foldEl, headEl = null) {
+    if (!threadEl || !foldEl) return false;
+    const sc = scroller(threadEl);
+    if (!sc || typeof foldEl.getBoundingClientRect !== "function" || typeof sc.getBoundingClientRect !== "function") return false;
+    cancelFoldRevealScroll(sc);
+    const schedFrame = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (cb) => setTimeout(() => cb(typeof performance !== "undefined" ? performance.now() : Date.now()), 0);
+    const cancelFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
+
+    let cancelled = false;
+    let rafId = 0;
+    const onUserInterrupt = () => cancel();
+    const onKeyInterrupt = (ev) => {
+      const k = ev?.key || "";
+      if (k === "ArrowUp" || k === "ArrowDown" || k === "PageUp" || k === "PageDown" || k === "Home" || k === "End" || k === " ") {
+        cancel();
+      }
+    };
+    const cleanup = () => {
+      if (rafId) { cancelFrame(rafId); rafId = 0; }
+      sc.removeEventListener?.("wheel", onUserInterrupt);
+      sc.removeEventListener?.("touchstart", onUserInterrupt);
+      sc.removeEventListener?.("touchmove", onUserInterrupt);
+      sc.removeEventListener?.("pointerdown", onUserInterrupt);
+      if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeyInterrupt);
+      if (sc._foldRevealCancel === cancel) sc._foldRevealCancel = null;
+    };
+    const cancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      cleanup();
+    };
+    sc._foldRevealCancel = cancel;
+    sc.addEventListener?.("wheel", onUserInterrupt, { passive: true });
+    sc.addEventListener?.("touchstart", onUserInterrupt, { passive: true });
+    sc.addEventListener?.("touchmove", onUserInterrupt, { passive: true });
+    sc.addEventListener?.("pointerdown", onUserInterrupt, { passive: true });
+    if (typeof window !== "undefined") window.addEventListener?.("keydown", onKeyInterrupt, { passive: true });
+
+    const measureAndDrive = () => {
+      rafId = 0;
+      if (cancelled || foldEl.isConnected === false || sc.isConnected === false) { cleanup(); return; }
+      const scRect = sc.getBoundingClientRect();
+      if (!scRect || scRect.height <= 0) { cleanup(); return; }
+      const foldRect = foldEl.getBoundingClientRect();
+      const headRect = (headEl && typeof headEl.getBoundingClientRect === "function")
+        ? headEl.getBoundingClientRect()
+        : foldRect;
+      const targetBottom = estimateFoldExpandedBottom(foldEl, foldRect);
+      const padBottom = 16;
+      const padTop = 16;
+      if (targetBottom <= scRect.bottom - 6) { cleanup(); return; }
+      const needDelta = (targetBottom - scRect.bottom) + padBottom;
+      const headRelTop = headRect.top - scRect.top;
+      // Keep the clicked fold header >= 16px below the viewport top; never scroll it off-top.
+      const maxDelta = Math.max(0, headRelTop - padTop);
+      const delta = Math.min(needDelta, maxDelta);
+      if (delta <= 2) { cleanup(); return; }
+
+      if (sc._foldRevealCancel === cancel) sc._foldRevealCancel = null;
+      cancelThreadScrollPin(threadEl);
+      sc._foldRevealCancel = cancel;
+      const startST = sc.scrollTop;
+      const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reduced) {
+        const maxNow = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+        const nextST = Math.min(startST + delta, maxNow > 0 ? maxNow : startST + delta);
+        markProgrammaticScroll(80);
+        sc.scrollTop = nextST;
+        if (threadEl.id === "wd-thread") threadEl._trackedAtBottom = nearBottom(threadEl);
+        cleanup();
+        return;
+      }
+
+      const durMs = 260;
+      const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      let lastWrittenST = startST;
+      const step = (now) => {
+        rafId = 0;
+        if (cancelled || foldEl.isConnected === false || sc.isConnected === false) { cleanup(); return; }
+        // Yield immediately if user dragged scrollbar or scrolled externally.
+        if (Math.abs(sc.scrollTop - lastWrittenST) > 4) { cancel(); return; }
+        const curNow = typeof now === "number" ? now : (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const p = Math.min(1, Math.max(0, (curNow - t0) / durMs));
+        const eased = 1 - Math.pow(1 - p, 3);
+        const maxNow = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+        const desired = startST + delta * eased;
+        const clamped = maxNow > 0 ? Math.min(desired, maxNow) : desired;
+        markProgrammaticScroll(60);
+        sc.scrollTop = clamped;
+        lastWrittenST = sc.scrollTop;
+        if (p < 1) {
+          rafId = schedFrame(step);
+        } else {
+          if (threadEl.id === "wd-thread") threadEl._trackedAtBottom = nearBottom(threadEl);
+          cleanup();
+        }
+      };
+      rafId = schedFrame(step);
+    };
+
+    rafId = schedFrame(measureAndDrive);
+    return true;
+  }
+
+  function cancelThreadScrollPin(el) {
+    if (!el) return;
+    cancelFoldRevealScroll(scroller(el));
+    el._scrollPinGen = (el._scrollPinGen || 0) + 1;
+    const pin = el._scrollPin;
+    el._scrollPin = null;
+    activeThreadScrollPins.delete(el);
+    if (!pin) return;
+    if (pin.raf1 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pin.raf1);
+    if (pin.raf2 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pin.raf2);
+    if (pin.timer) clearTimeout(pin.timer);
+    pin.raf1 = 0;
+    pin.raf2 = 0;
+    pin.timer = 0;
+    if (pin.sc && pin.sc._activePinEl === el) pin.sc._activePinEl = null;
+  }
+
+  function reconcileThreadScrollPin(el) {
+    const pin = el?._scrollPin;
+    if (!pin) return false;
+    const sc = pin.sc;
+    if (!sc || el.isConnected === false || sc.isConnected === false) {
+      cancelThreadScrollPin(el);
+      return false;
+    }
+    if (pin.mode === "bottom") {
+      if (el.id === "wd-thread" && (el._trackedAtBottom === false || el._restore)) {
+        cancelThreadScrollPin(el);
+        return false;
+      }
+      if (pin.smoothUntil && performance.now() < pin.smoothUntil) return false;
+      const sh = sc.scrollHeight;
+      const ch = sc.clientHeight;
+      const st = sc.scrollTop;
+      if (ch <= 0 || sh <= ch) return false;
+      const distBottom = sh - st - ch;
+      if (pin.hasWritten && st < pin.lastWrittenST - 4 && distBottom > 8) {
+        cancelThreadScrollPin(el);
+        if (el.id === "wd-thread") el._trackedAtBottom = false;
+        return false;
+      }
+      if (distBottom > 1) {
+        pin.applying = true;
+        markProgrammaticScroll(120);
+        try {
+          sc.scrollTop = sh;
+        } finally {
+          pin.applying = false;
+        }
+      }
+      pin.lastWrittenST = Math.min(sc.scrollTop, Math.max(0, sc.scrollHeight - sc.clientHeight));
+      pin.hasWritten = true;
+      if (el.id === "wd-thread") el._trackedAtBottom = true;
+      return true;
+    }
+    if (pin.mode === "anchor") {
+      const sh = sc.scrollHeight;
+      const ch = sc.clientHeight;
+      const st = sc.scrollTop;
+      if (ch <= 0) return false;
+      const resolved = resolvePrependAnchor(el, sc, pin.anchors, pin);
+      if (Math.abs(st - pin.lastWrittenST) > 4) {
+        if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof sc.getBoundingClientRect === "function") {
+          const curRelTop = resolved.node.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+          if (Math.abs(curRelTop - resolved.anchor.relTop) <= 4) {
+            pin.lastWrittenST = st;
+            pin.baseSH = sh;
+            pin.baseST = st;
+            return true;
+          }
+        }
+        cancelThreadScrollPin(el);
+        return false;
+      }
+      if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof sc.getBoundingClientRect === "function") {
+        const curRelTop = resolved.node.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+        const delta = curRelTop - resolved.anchor.relTop;
+        if (Math.abs(delta) > 0.5) {
+          const prevOA = sc.style ? sc.style.overflowAnchor : "";
+          if (sc.style) sc.style.overflowAnchor = "none";
+          pin.applying = true;
+          markProgrammaticScroll(120);
+          try {
+            sc.scrollTop = Math.max(0, st + delta);
+          } finally {
+            pin.applying = false;
+            if (sc.style) sc.style.overflowAnchor = prevOA;
+          }
+        }
+        pin.lastWrittenST = sc.scrollTop;
+        pin.baseSH = sc.scrollHeight;
+        pin.baseST = sc.scrollTop;
+        return true;
+      }
+      if (pin.allowSHFallback && getThreadTurnNodes(el).length === pin.commitTurnCount) {
+        const shDelta = sh - pin.baseSH;
+        if (Math.abs(shDelta) > 0.5) {
+          const prevOA = sc.style ? sc.style.overflowAnchor : "";
+          if (sc.style) sc.style.overflowAnchor = "none";
+          pin.applying = true;
+          markProgrammaticScroll(120);
+          try {
+            sc.scrollTop = Math.max(0, pin.baseST + shDelta);
+          } finally {
+            pin.applying = false;
+            if (sc.style) sc.style.overflowAnchor = prevOA;
+          }
+          pin.lastWrittenST = sc.scrollTop;
+          pin.baseSH = sc.scrollHeight;
+          pin.baseST = sc.scrollTop;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function armThreadScrollPin(el, mode, opts = null) {
+    if (!el) return;
+    const sc = scroller(el);
+    if (!sc) return;
+    if (sc._stickRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(sc._stickRAF);
+      sc._stickRAF = 0;
+    }
+    cancelThreadScrollPin(el);
+    bindThreadScrollPinAbort(sc);
+    const gen = (el._scrollPinGen || 0) + 1;
+    el._scrollPinGen = gen;
+    const delays = opts?.delays || THREAD_PIN_DELAYS;
+    const pin = {
+      mode,
+      gen,
+      el,
+      sc,
+      raf1: 0,
+      raf2: 0,
+      timer: 0,
+      applying: false,
+      smoothUntil: opts?.smoothUntil || 0,
+      hasWritten: mode === "anchor" ? true : !!opts?.hasWritten,
+      lastWrittenST: typeof opts?.lastWrittenST === "number" ? opts.lastWrittenST : (sc.scrollTop || 0),
+      anchors: opts?.anchors || null,
+      baseSH: typeof opts?.baseSH === "number" ? opts.baseSH : 0,
+      baseST: typeof opts?.baseST === "number" ? opts.baseST : 0,
+      allowSHFallback: !!opts?.allowSHFallback,
+      commitTurnCount: typeof opts?.commitTurnCount === "number" ? opts.commitTurnCount : 0,
+      mutatedNodes: opts?.mutatedNodes || null,
+      mutatedTurnIds: opts?.mutatedTurnIds || null,
+    };
+    el._scrollPin = pin;
+    sc._activePinEl = el;
+    activeThreadScrollPins.add(el);
+
+    if (mode === "bottom" && !opts?.deferImmediate && !opts?.skipInitialWrite) {
+      reconcileThreadScrollPin(el);
+    }
+
+    const stillActive = () => el._scrollPin === pin && el._scrollPinGen === gen;
+    if (typeof requestAnimationFrame === "function" && !pin.smoothUntil) {
+      pin.raf1 = requestAnimationFrame(() => {
+        pin.raf1 = 0;
+        if (!stillActive()) return;
+        reconcileThreadScrollPin(el);
+        if (!stillActive()) return;
+        pin.raf2 = requestAnimationFrame(() => {
+          pin.raf2 = 0;
+          if (!stillActive()) return;
+          reconcileThreadScrollPin(el);
+        });
+      });
+    }
+    let idx = 0;
+    let prevAt = 0;
+    const scheduleNext = () => {
+      if (!stillActive()) return;
+      if (idx >= delays.length) {
+        cancelThreadScrollPin(el);
+        return;
+      }
+      const nextAt = delays[idx++];
+      const wait = Math.max(0, nextAt - prevAt);
+      prevAt = nextAt;
+      pin.timer = setTimeout(() => {
+        pin.timer = 0;
+        if (!stillActive()) return;
+        reconcileThreadScrollPin(el);
+        if (!stillActive()) return;
+        if (idx >= delays.length) {
+          cancelThreadScrollPin(el);
+        } else {
+          scheduleNext();
+        }
+      }, wait);
+    };
+    scheduleNext();
+  }
+
+  function armThreadBottomPin(el, opts = null) {
+    armThreadScrollPin(el, "bottom", opts);
+  }
+  function armThreadAnchorPin(el, opts = null) {
+    armThreadScrollPin(el, "anchor", opts);
+  }
+  function reconcileActiveThreadScrollPins() {
+    if (!activeThreadScrollPins.size) return;
+    for (const el of [...activeThreadScrollPins]) reconcileThreadScrollPin(el);
+  }
+  function reconcileThreadScrollPinFor(root) {
+    if (!activeThreadScrollPins.size || !root) return;
+    if (root._scrollPin) {
+      reconcileThreadScrollPin(root);
+      return;
+    }
+    const th = typeof root.closest === "function" ? root.closest(".thread") : null;
+    if (th && th._scrollPin) {
+      reconcileThreadScrollPin(th);
+      return;
+    }
+    for (const el of [...activeThreadScrollPins]) {
+      if (el === root || (typeof root.contains === "function" && root.contains(el)) || (typeof el.contains === "function" && el.contains(root))) {
+        reconcileThreadScrollPin(el);
+      }
+    }
+  }
+  function scheduleAutoLoadEarlier(el) {
+    if (!el || el._autoLoadEarlierTimer || !el._earlierURL || el._loadingEarlier || el._earlierFailed || earlierCursor(el) <= 0) return;
+    const s = scroller(el);
+    if (!s || s.scrollHeight > s.clientHeight + 100) return;
+    const gen = el._earlierGen || 0;
+    el._autoLoadEarlierTimer = setTimeout(() => {
+      el._autoLoadEarlierTimer = 0;
+      if ((el._earlierGen || 0) !== gen) return;
+      if (!el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) loadEarlier(el);
+    });
+  }
+
   const stick = (el, was, opts = null) => {
     if (!was) return;
     const s = scroller(el);
@@ -30034,26 +33814,34 @@
       markProgrammaticScroll(240);
       try {
         s.scrollTo({ top: s.scrollHeight, behavior: "smooth" });
+        armThreadBottomPin(el, {
+          smoothUntil: performance.now() + 240,
+          skipInitialWrite: true,
+          delays: THREAD_PIN_SMOOTH_DELAYS,
+        });
         return;
       } catch {}
     }
-    markProgrammaticScroll(120);
-    s.scrollTop = s.scrollHeight;
-    const pinnedST = s.scrollTop;
-    if (typeof requestAnimationFrame === "function") {
-      s._stickRAF = requestAnimationFrame(() => {
-        s._stickRAF = 0;
-        if (!s.isConnected) return;
-        // Never yank the user back down if they already started scrolling up during the frame.
-        if (Math.abs(s.scrollTop - pinnedST) > 4) return;
-        const sh = s.scrollHeight;
-        if (sh - s.scrollTop - s.clientHeight > 1) {
-          markProgrammaticScroll(80);
-          s.scrollTop = sh;
-        }
-      });
-    }
+    armThreadBottomPin(el);
   };
+
+  function samePatchMsg(a, b) {
+    if (!a || !b) return false;
+    if (a.kind !== b.kind) return false;
+    if (a.turn_id && b.turn_id && a.turn_id !== b.turn_id) return false;
+    if (a.step_id && b.step_id && a.step_id !== b.step_id) return false;
+    if (a.started_at && b.started_at && a.started_at !== b.started_at) return false;
+    if ((a.name || "") !== (b.name || "")) return false;
+    const at = String(a.text || "");
+    const bt = String(b.text || "");
+    const nt = Math.min(at.length, bt.length, 64);
+    if (nt > 0 && at.slice(0, nt) !== bt.slice(0, nt)) return false;
+    const ai = String(a.input || "");
+    const bi = String(b.input || "");
+    const ni = Math.min(ai.length, bi.length, 64);
+    if (ni > 0 && ai.slice(0, ni) !== bi.slice(0, ni)) return false;
+    return true;
+  }
 
   // A stream sends {base, from, msgs}: the first (and every reconnect) has
   // from === base and carries the whole view; later ones replace the
@@ -30061,13 +33849,46 @@
   function applyPatch(el, p) {
     let list = el._msgs, base = el._base;
     if (!list || p.from === p.base || p.from < base || p.from > base + list.length) {
+      let preservedOlder = false;
+      if (list && list.length > 0 && el._older && p.from === p.base && typeof base === "number" && p.base >= base) {
+        const shift = p.base - base;
+        if (shift < list.length && Array.isArray(p.msgs) && p.msgs.length > 0 && samePatchMsg(list[shift], p.msgs[0])) {
+          if (shift > 0) el._older = el._older.concat(list.slice(0, shift));
+          preservedOlder = true;
+          const sc = scroller(el);
+          if (sc && !nearBottom(el) && sc.clientHeight > 0) {
+            el._pendingReconnectAnchor = {
+              anchors: capturePrependAnchors(el, sc),
+              prevST: sc.scrollTop,
+              prevSH: sc.scrollHeight,
+            };
+          }
+        }
+      }
       list = []; base = p.from;
-      el._older = null; // a fresh view: what was loaded before may not join it
+      if (!preservedOlder) {
+        el._older = null; // a fresh view: what was loaded before may not join it
+        el._olderEarlier = 0;
+        el._serverPlan = null;
+      }
     }
     list = list.slice(0, p.from - base).concat(p.msgs);
     if (p.base > base) {
-      if (el._older) el._older = el._older.concat(list.slice(0, p.base - base));
+      const dropped = list.slice(0, p.base - base);
+      if (el._older) el._older = el._older.concat(dropped);
+      else if (p.plan === undefined) {
+        for (let i = dropped.length - 1; i >= 0; i--) {
+          const dm = dropped[i];
+          if (dm && dm.kind === "tool" && tlIsPlanToolName(dm.name) && (dm.detail || dm.input)) {
+            el._serverPlan = dm;
+            break;
+          }
+        }
+      }
       list = list.slice(p.base - base); base = p.base;
+    }
+    if (p.plan !== undefined) {
+      el._serverPlan = p.plan || null;
     }
     el._msgs = list; el._base = base; el._liveEarlier = p.earlier || 0;
     return threadMsgs(el);
@@ -30075,33 +33896,466 @@
   // A thread's messages: the older ones loaded on request, then the live view.
   const threadMsgs = (el) => (el._older || []).concat(el._msgs || []);
   const earlierCursor = (el) => (el._older ? el._olderEarlier : el._liveEarlier) || 0;
-  function resetEarlier(el, url) {
+  function earlierRowHTML(state = "loading") {
+    const cls = state === "idle" ? " is-idle" : state === "leaving" ? " is-leaving" : " is-loading";
+    const aria = state === "loading" ? ' aria-busy="true"' : ' aria-hidden="true"';
+    return `<div class="earlier-row${cls}" role="status" aria-live="polite"${aria}><span class="earlier-dot" aria-hidden="true"><span class="earlier-dot-core"></span></span><span class="earlier-label">${esc(tx("common.loading", "加载中…"))}</span></div>`;
+  }
+  function findEarlierRow(el) {
+    const first = el?.firstElementChild;
+    if (first && first.classList?.contains?.("earlier-row")) return first;
+    return el?.querySelector?.(":scope > .earlier-row") || null;
+  }
+  function getThreadTurnNodes(el) {
+    const kids = el?.children;
+    if (!kids || !kids.length) return [];
+    const out = [];
+    for (let i = 0; i < kids.length; i++) {
+      if (!kids[i].classList?.contains?.("earlier-row")) out.push(kids[i]);
+    }
+    return out;
+  }
+  function parseHtmlNodes(html) {
+    if (!html || typeof document?.createElement !== "function") return null;
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    if (!tpl.content || !tpl.content.children) return null;
+    const list = Array.from(tpl.content.children);
+    return list.length ? list : null;
+  }
+  function desiredEarlierRowState(el) {
+    if (!el) return "none";
+    if (el._loadingEarlier) return "loading";
+    if (el._earlierLeaving) return "leaving";
+    if (el._earlierURL && earlierCursor(el) > 0) return "idle";
+    if (el._keepEmptyEarlierSlot) {
+      const s = scroller(el);
+      if (!s || s.scrollTop <= 80) return "leaving";
+      el._keepEmptyEarlierSlot = false;
+    }
+    return "none";
+  }
+  function applyEarlierRowState(row, state) {
+    if (!row) return;
+    row.classList?.toggle?.("is-loading", state === "loading");
+    row.classList?.toggle?.("is-idle", state === "idle");
+    row.classList?.toggle?.("is-leaving", state === "leaving");
+    if (state === "loading") {
+      row.setAttribute?.("aria-busy", "true");
+      row.removeAttribute?.("aria-hidden");
+    } else {
+      row.removeAttribute?.("aria-busy");
+      row.setAttribute?.("aria-hidden", "true");
+    }
+    const lbl = row.querySelector?.(".earlier-label");
+    const text = tx("common.loading", "加载中…");
+    if (lbl && lbl.textContent !== text) lbl.textContent = text;
+  }
+  function syncEarlierRow(el, state = desiredEarlierRowState(el)) {
+    if (!el) return null;
+    const existing = findEarlierRow(el);
+    if (state === "none") {
+      if (existing) existing.remove?.();
+      return null;
+    }
+    if (existing) {
+      if (existing !== el.firstElementChild && typeof el.insertBefore === "function") {
+        el.insertBefore(existing, el.firstElementChild);
+      }
+      applyEarlierRowState(existing, state);
+      return existing;
+    }
+    const nodes = parseHtmlNodes(earlierRowHTML(state));
+    if (nodes && nodes[0] && typeof el.insertBefore === "function") {
+      el.insertBefore(nodes[0], el.firstElementChild || null);
+      return nodes[0];
+    }
+    if (typeof el.insertAdjacentHTML === "function") {
+      el.insertAdjacentHTML("afterbegin", earlierRowHTML(state));
+      return findEarlierRow(el);
+    }
+    return null;
+  }
+  function findNodeByAnchorKey(el, key) {
+    if (!el || !key) return null;
+    const turns = getThreadTurnNodes(el);
+    for (let i = 0; i < turns.length; i++) {
+      const kids = turns[i]?.children;
+      if (!kids || !kids.length) continue;
+      for (let j = 0; j < kids.length; j++) {
+        if (kids[j]?.dataset?.anchorKey === key) return kids[j];
+      }
+    }
+    return null;
+  }
+  function findNodeByTurnId(el, turnId) {
+    if (!el || !turnId) return null;
+    const turns = getThreadTurnNodes(el);
+    for (let i = 0; i < turns.length; i++) {
+      if (turns[i]?.dataset?.turnId === turnId) return turns[i];
+    }
+    return null;
+  }
+  function findNodeByStepAnchor(el, stepId, groupId) {
+    if (!el || (!stepId && !groupId) || typeof el.querySelector !== "function") return null;
+    const escAttr = (v) => String(v).replace(/["\\]/g, "\\$&");
+    const sel = stepId
+      ? `.tl-capsule.is-expanded .tl-step[data-step-id="${escAttr(stepId)}"]`
+      : `.tl-capsule.is-expanded .tl-step[data-group-id="${escAttr(groupId)}"]`;
+    try {
+      return el.querySelector(sel) || null;
+    } catch {
+      return null;
+    }
+  }
+  function capturePrependAnchors(el, scEl) {
+    const out = [];
+    if (!el || !scEl) return out;
+    const turnNodes = getThreadTurnNodes(el);
+    if (!turnNodes.length) return out;
+    const hasRect = typeof scEl.getBoundingClientRect === "function";
+    const scTop = hasRect ? scEl.getBoundingClientRect().top : 0;
+    const primaryOut = [];
+    const expCapOut = [];
+    const turnOut = [];
+    for (let i = 0; i < turnNodes.length; i++) {
+      const node = turnNodes[i];
+      if (typeof node.getBoundingClientRect !== "function") continue;
+      const r = node.getBoundingClientRect();
+      if (turnOut.length === 0 && r.bottom <= scTop + 0.5 && i < turnNodes.length - 1) continue;
+      const turnId = node.dataset?.turnId || "";
+      turnOut.push({ node, turnId, anchorKey: "", isTurn: true, top: r.top, relTop: r.top - scTop });
+      if (primaryOut.length < 6 && node.children && node.children.length) {
+        const kids = node.children;
+        for (let j = 0; j < kids.length; j++) {
+          const ch = kids[j];
+          const ak = ch?.dataset?.anchorKey || "";
+          if (!ak || typeof ch.getBoundingClientRect !== "function") continue;
+          const cr = ch.getBoundingClientRect();
+          if (primaryOut.length === 0 && expCapOut.length === 0 && cr.bottom <= scTop + 0.5 && j < kids.length - 1) continue;
+          const isExpCap = !!(ch.classList?.contains?.("tl-capsule") && ch.classList?.contains?.("is-expanded"));
+          if (isExpCap) {
+            // Capture the first visible steps inside an expanded capsule so prepending
+            // older steps into the same capsule anchors to the reader's step with 0px drift.
+            const railKids = ch.querySelector?.(".tl-rail-inner")?.children;
+            if (railKids && railKids.length) {
+              let capturedSteps = 0;
+              for (let si = 0; si < railKids.length && capturedSteps < 4 && primaryOut.length < 6; si++) {
+                const stEl = railKids[si];
+                const stepId = stEl?.dataset?.stepId || "";
+                const groupId = stEl?.dataset?.groupId || "";
+                if ((!stepId && !groupId) || typeof stEl.getBoundingClientRect !== "function") continue;
+                const sr = stEl.getBoundingClientRect();
+                if (capturedSteps === 0 && sr.bottom <= scTop + 0.5 && si < railKids.length - 1) continue;
+                primaryOut.push({ node: stEl, turnId, anchorKey: "", stepId, groupId, isStep: true, isTurn: false, isExpCap: false, top: sr.top, relTop: sr.top - scTop });
+                capturedSteps++;
+              }
+            }
+            if (expCapOut.length < 3) {
+              expCapOut.push({ node: ch, turnId, anchorKey: ak, isStep: false, isTurn: false, isExpCap: true, top: cr.top, relTop: cr.top - scTop });
+            }
+          } else {
+            primaryOut.push({ node: ch, turnId, anchorKey: ak, isStep: false, isTurn: false, isExpCap: false, top: cr.top, relTop: cr.top - scTop });
+          }
+          if (primaryOut.length >= 6) break;
+        }
+      }
+      if (turnOut.length >= 4) break;
+    }
+    for (const a of primaryOut) out.push(a);
+    for (const a of expCapOut) out.push(a);
+    for (const a of turnOut) out.push(a);
+    if (!out.length && typeof turnNodes[0].getBoundingClientRect === "function") {
+      const r0 = turnNodes[0].getBoundingClientRect();
+      out.push({ node: turnNodes[0], turnId: turnNodes[0].dataset?.turnId || "", anchorKey: "", isTurn: true, top: r0.top, relTop: r0.top - scTop });
+    }
+    return out;
+  }
+  function resolvePrependAnchor(el, scEl, anchors, opts = null) {
+    if (!el || !scEl || !anchors || !anchors.length) return null;
+    const mutNodes = opts?.mutatedNodes || el._mutatedPrependNodes || null;
+    const mutTurnIds = opts?.mutatedTurnIds || el._mutatedPrependTurnIds || null;
+    const isStepVisible = (n) => {
+      if (!n || !n.isConnected) return false;
+      const cap = n.closest?.(".tl-capsule");
+      return !cap || !!cap.classList?.contains?.("is-expanded");
+    };
+    for (const a of anchors) {
+      if (a.isTurn) continue;
+      if (a.isStep) {
+        if (a.node && isStepVisible(a.node)) {
+          const sidOk = !a.stepId || a.node.dataset?.stepId === a.stepId;
+          const gidOk = !a.groupId || a.node.dataset?.groupId === a.groupId;
+          if (sidOk && gidOk) return { node: a.node, anchor: a };
+        }
+        continue;
+      }
+      if (a.node && a.node.isConnected && (!mutNodes || !mutNodes.has(a.node))) {
+        if (!a.anchorKey || a.node.dataset?.anchorKey === a.anchorKey) {
+          return { node: a.node, anchor: a };
+        }
+      }
+    }
+    for (const a of anchors) {
+      if (a.isTurn) continue;
+      if (a.isStep && (a.stepId || a.groupId)) {
+        const found = findNodeByStepAnchor(el, a.stepId, a.groupId);
+        if (found && isStepVisible(found)) { a.node = found; return { node: found, anchor: a }; }
+        continue;
+      }
+      if (a.anchorKey) {
+        const found = findNodeByAnchorKey(el, a.anchorKey);
+        if (found && found.isConnected && (!mutNodes || !mutNodes.has(found))) {
+          a.node = found;
+          return { node: found, anchor: a };
+        }
+      }
+    }
+    for (const a of anchors) {
+      if (!a.isTurn) continue;
+      if (mutNodes && a.node && mutNodes.has(a.node)) continue;
+      if (mutTurnIds && a.turnId && mutTurnIds.has(a.turnId)) continue;
+      if (a.node && a.node.isConnected) return { node: a.node, anchor: a };
+    }
+    for (const a of anchors) {
+      if (!a.isTurn || !a.turnId) continue;
+      if (mutTurnIds && mutTurnIds.has(a.turnId)) continue;
+      const found = findNodeByTurnId(el, a.turnId);
+      if (found && found.isConnected && (!mutNodes || !mutNodes.has(found))) {
+        a.node = found;
+        return { node: found, anchor: a };
+      }
+    }
+    return null;
+  }
+  function resetEarlier(el, url, identityKey = null) {
+    if (!el) return;
+    const sameIdentity = !!(identityKey && el._earlierIdentity && el._earlierIdentity === identityKey && url);
+    if (sameIdentity) {
+      el._earlierURL = url;
+      el._earlierFailed = false;
+      el._loadMore = () => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); };
+      return;
+    }
+    el._earlierGen = (el._earlierGen || 0) + 1;
+    el._earlierIdentity = identityKey || "";
     el._older = null; el._olderEarlier = 0; el._liveEarlier = 0; el._earlierURL = url;
+    el._loadingEarlier = false; el._earlierFailed = false; el._earlierLeaving = false;
+    el._keepEmptyEarlierSlot = false; el._animateEarlierPrepend = false; el._deferEarlierRowSync = false;
+    el._pendingReconnectAnchor = null;
+    el._mutatedPrependNodes = null;
+    el._mutatedPrependTurnIds = null;
+    clearTimeout(el._earlierLeaveTimer); el._earlierLeaveTimer = 0;
+    clearTimeout(el._autoLoadEarlierTimer); el._autoLoadEarlierTimer = 0;
+    cancelThreadScrollPin(el);
     el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
   }
 
   // Scrolled to the top of a conversation: fetch the page before the oldest
-  // message shown, keeping the reader's place.
+  // message shown, keeping the reader's place with 0px anchor drift.
   async function loadEarlier(el) {
-    if (el._loadingEarlier || !el._earlierURL) return;
+    if (!el || el._loadingEarlier || !el._earlierURL) return;
     const cursor = earlierCursor(el);
     if (!cursor) return;
+    const gen = el._earlierGen || 0;
     el._loadingEarlier = true;
-    el._redraw?.();
+    el._earlierLeaving = false;
+    el._keepEmptyEarlierSlot = false;
+    clearTimeout(el._earlierLeaveTimer);
+    el._earlierLeaveTimer = 0;
+    clearTimeout(el._autoLoadEarlierTimer);
+    el._autoLoadEarlierTimer = 0;
+
+    // Activate the top breathing indicator in place without rebuilding existing turns.
+    const scStart = scroller(el);
+    const hadRowBefore = !!findEarlierRow(el);
+    const startSH = scStart ? scStart.scrollHeight : 0;
+    const startST = scStart ? scStart.scrollTop : 0;
+    const startOA = scStart?.style ? scStart.style.overflowAnchor : "";
+    if (!hadRowBefore && scStart?.style) scStart.style.overflowAnchor = "none";
+    const rowNode = syncEarlierRow(el, "loading");
+    if (!hadRowBefore && scStart) {
+      const dh = scStart.scrollHeight - startSH;
+      if (dh > 0.5) {
+        markProgrammaticScroll(80);
+        scStart.scrollTop = startST + dh;
+      }
+      if (scStart.style) scStart.style.overflowAnchor = startOA;
+    }
+    if (!rowNode && !el.childElementCount) {
+      el._redraw?.();
+    }
+
+    let addedCount = 0;
     try {
       const r = await api(el._earlierURL(cursor));
+      if ((el._earlierGen || 0) !== gen) return;
       if (el._earlierURL && earlierCursor(el) === cursor) {
-        el._older = (r.messages || []).concat(el._older || []);
-        el._olderEarlier = r.earlier || 0;
+        const incoming = Array.isArray(r?.messages) ? r.messages : [];
+        addedCount = incoming.length;
+        if (addedCount) {
+          el._older = incoming.concat(el._older || []);
+        } else if (!el._older) {
+          el._older = [];
+        }
+        el._olderEarlier = r?.earlier || 0;
       }
     } catch (err) {
+      if ((el._earlierGen || 0) !== gen) return;
       el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
       toast(err.message, "attn");
     }
+    if ((el._earlierGen || 0) !== gen) return;
     el._loadingEarlier = false;
-    const s = scroller(el), fromBottom = s.scrollHeight - s.scrollTop;
-    el._redraw?.();
-    s.scrollTop = s.scrollHeight - fromBottom;
+
+    const s = scroller(el);
+    if (addedCount === 0) {
+      // Smoothly fade the top indicator out in place without collapsing top height
+      // so the reader's view never snaps upward at the start of history or on error.
+      el._earlierLeaving = true;
+      const hasMoreAfter = !!(el._earlierURL && earlierCursor(el) > 0);
+      if (!hasMoreAfter) el._keepEmptyEarlierSlot = true;
+      syncEarlierRow(el, "leaving");
+      el._earlierLeaveTimer = setTimeout(() => {
+        el._earlierLeaveTimer = 0;
+        if ((el._earlierGen || 0) !== gen || el._loadingEarlier) return;
+        el._earlierLeaving = false;
+        if (hasMoreAfter) {
+          syncEarlierRow(el, "idle");
+        } else if (s && s.scrollTop > 80) {
+          el._keepEmptyEarlierSlot = false;
+          syncEarlierRow(el, "none");
+        }
+      }, 220);
+      return;
+    }
+
+    if (s?._stickRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(s._stickRAF);
+      s._stickRAF = 0;
+    }
+    cancelThreadScrollPin(el);
+    el._restore = null;
+    const prevST = s ? s.scrollTop : 0;
+    const prevSH = s ? s.scrollHeight : 0;
+    const prevTurnCount = getThreadTurnNodes(el).length;
+    const prevRow = findEarlierRow(el);
+    let prevRowFootprint = 0;
+    if (prevRow) {
+      prevRowFootprint = (prevRow.offsetHeight || 28) + 6;
+      const nextSib = prevRow.nextElementSibling;
+      if (nextSib && typeof prevRow.getBoundingClientRect === "function" && typeof nextSib.getBoundingClientRect === "function") {
+        const span = nextSib.getBoundingClientRect().top - prevRow.getBoundingClientRect().top;
+        if (span > 0) prevRowFootprint = span;
+      }
+    }
+    const anchors = capturePrependAnchors(el, s);
+    const prevOA = s?.style ? s.style.overflowAnchor : "";
+    if (s?.style) s.style.overflowAnchor = "none";
+
+    const mutatedNodes = new Set();
+    const mutatedTurnIds = new Set();
+    el._mutatedPrependNodes = mutatedNodes;
+    el._mutatedPrependTurnIds = mutatedTurnIds;
+    el._animateEarlierPrepend = true;
+    el._skipAutoStick = true;
+    el._deferEarlierRowSync = true;
+    try {
+      el._redraw?.();
+    } finally {
+      el._animateEarlierPrepend = false;
+      el._skipAutoStick = false;
+      el._deferEarlierRowSync = false;
+      el._mutatedPrependNodes = null;
+      el._mutatedPrependTurnIds = null;
+    }
+
+    const nextRowState = desiredEarlierRowState(el);
+    let deferRowCheckToRead = false;
+    if (nextRowState === "none") {
+      const existingRow = findEarlierRow(el);
+      if (existingRow) {
+        const addedTurns = getThreadTurnNodes(el).length - prevTurnCount;
+        if (addedTurns >= 1) {
+          // Removing the top slot during the DOM write phase before the single
+          // anchor measurement combines prepended height and row removal into one layout.
+          syncEarlierRow(el, "none");
+        } else {
+          deferRowCheckToRead = true;
+        }
+      }
+    } else {
+      syncEarlierRow(el, nextRowState);
+    }
+
+    if (s) {
+      markProgrammaticScroll(120);
+      const pinMutOpts = (mutatedNodes.size || mutatedTurnIds.size) ? { mutatedNodes, mutatedTurnIds } : null;
+      const resolved = resolvePrependAnchor(el, s, anchors, pinMutOpts);
+      let compensatedByAnchor = false;
+      let compensated = false;
+      let measuredDelta = 0;
+      if (resolved && typeof resolved.node.getBoundingClientRect === "function") {
+        const scTopNow = typeof s.getBoundingClientRect === "function" ? s.getBoundingClientRect().top : 0;
+        const nextRelTop = resolved.node.getBoundingClientRect().top - scTopNow;
+        measuredDelta = nextRelTop - resolved.anchor.relTop;
+        if (deferRowCheckToRead) {
+          if (prevST + measuredDelta < prevRowFootprint) {
+            el._earlierLeaving = true;
+            el._keepEmptyEarlierSlot = true;
+            syncEarlierRow(el, "leaving");
+            el._earlierLeaveTimer = setTimeout(() => {
+              el._earlierLeaveTimer = 0;
+              if ((el._earlierGen || 0) !== gen || el._loadingEarlier) return;
+              el._earlierLeaving = false;
+            }, 220);
+          } else {
+            measuredDelta -= prevRowFootprint;
+            syncEarlierRow(el, "none");
+          }
+        }
+        compensatedByAnchor = true;
+        if (Math.abs(measuredDelta) > 0.5) {
+          s.scrollTop = Math.max(0, prevST + measuredDelta);
+          compensated = true;
+        }
+      }
+      if (!compensated && !compensatedByAnchor) {
+        const nextSH = s.scrollHeight;
+        let shDelta = nextSH - prevSH;
+        if (deferRowCheckToRead) {
+          if (prevST + shDelta < prevRowFootprint) {
+            el._earlierLeaving = true;
+            el._keepEmptyEarlierSlot = true;
+            syncEarlierRow(el, "leaving");
+            el._earlierLeaveTimer = setTimeout(() => {
+              el._earlierLeaveTimer = 0;
+              if ((el._earlierGen || 0) !== gen || el._loadingEarlier) return;
+              el._earlierLeaving = false;
+            }, 220);
+          } else {
+            shDelta -= prevRowFootprint;
+            syncEarlierRow(el, "none");
+          }
+        }
+        if (Math.abs(shDelta) > 0.5) {
+          s.scrollTop = Math.max(0, prevST + shDelta);
+        }
+      }
+      if (s.style) s.style.overflowAnchor = prevOA;
+      // Arm bounded anchor re-alignment for late layout shifts (rich content,
+      // code blocks, images, fold transitions, SSE redraws); cancels immediately on user scroll.
+      armThreadAnchorPin(el, {
+        anchors,
+        lastWrittenST: s.scrollTop,
+        baseSH: s.scrollHeight,
+        baseST: s.scrollTop,
+        allowSHFallback: !compensatedByAnchor,
+        commitTurnCount: getThreadTurnNodes(el).length,
+        mutatedNodes: pinMutOpts?.mutatedNodes || null,
+        mutatedTurnIds: pinMutOpts?.mutatedTurnIds || null,
+      });
+    }
   }
   // Any conversation scrolled to its top brings in the page before: each
   // thread says how (_loadMore), this one listener notices.
@@ -30112,18 +34366,30 @@
     if (!(s instanceof Element)) return;
     const superBox = $("#super-thread");
     if (superBox && superBox.parentElement === s) return;
+    const el = s._loadMore
+      ? s
+      : (s.querySelector?.(".thread") ? [...s.querySelectorAll(".thread")].find((t) => t._loadMore && (t.parentElement === s || scroller(t) === s)) : null);
+    if (!el) return;
     if (s.scrollTop >= 40 || s.scrollHeight <= s.clientHeight + 100) return;
-    const el = s._loadMore ? s : [...s.querySelectorAll(".thread")].find((t) => t._loadMore && (t.parentElement === s || scroller(t) === s));
-    el?._loadMore();
+    el._loadMore();
   }, { capture: true, passive: true });
 
   // Opening a thread: what was on screen last time shows at once and the live
   // stream updates it; a thread never opened shows a skeleton of a
   // conversation, so nothing jumps when the messages land.
   const threadCache = new Map();
+  const threadPlanCache = new Map();
+  function keepThreadPlan(key, plan) {
+    if (!key) return;
+    threadPlanCache.delete(key);
+    if (plan) {
+      threadPlanCache.set(key, plan);
+      while (threadPlanCache.size > 24) threadPlanCache.delete(threadPlanCache.keys().next().value);
+    }
+  }
   const SKELETON = `<div class="thread-skel" aria-label="Loading">${["user", "a", "a short", "tools", "user short", "a", "a short"].map((c) => `<div class="sk ${c}"></div>`).join("")}</div>`;
   function primeThread(el, key) {
-    el._sig = ""; el._blocks = null; el._fresh = true;
+    el._sig = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._fresh = true;
     const got = key && threadCache.get(key);
     if (got) { drawThread(got, el); el._fresh = true; } else el.innerHTML = SKELETON;
   }
@@ -30176,13 +34442,26 @@
       const msg = foldHead.closest?.(".msg.user.is-task-fold");
       const threadEl = foldHead.closest?.(".thread");
       if (!msg) return;
+      if (threadEl) cancelBriefAutoCollapse(threadEl);
       const expanded = msg.classList.toggle("is-expanded");
+      if (expanded) {
+        msg.classList.remove("is-startup-open");
+      } else {
+        clearStartupCapAfterCollapse(threadEl, msg);
+      }
       foldHead.setAttribute("aria-expanded", expanded ? "true" : "false");
       const key = msg.dataset?.promptKey;
-      if (threadEl && key) {
-        if (!threadEl._expandedPromptKeys) threadEl._expandedPromptKeys = new Set();
-        if (expanded) threadEl._expandedPromptKeys.add(key);
-        else threadEl._expandedPromptKeys.delete(key);
+      if (threadEl) {
+        if (msg.dataset?.initialTask === "1") {
+          threadEl._taskBriefManualState = expanded ? "expanded" : "collapsed";
+          threadEl._startupBriefAutoExpanded = false;
+        }
+        if (key) {
+          if (!threadEl._expandedPromptKeys) threadEl._expandedPromptKeys = new Set();
+          if (expanded) threadEl._expandedPromptKeys.add(key);
+          else threadEl._expandedPromptKeys.delete(key);
+        }
+        if (expanded) scrollExpandedFoldIntoView(threadEl, msg, foldHead);
       }
       return;
     }
@@ -30213,6 +34492,7 @@
         if (expanded) threadEl._expandedPromptKeys.add(key);
         else threadEl._expandedPromptKeys.delete(key);
       }
+      if (expanded && threadEl) scrollExpandedFoldIntoView(threadEl, msg, msg);
       return;
     }
     const b = ev.target.closest("[data-act=ask-reply]");
@@ -30436,6 +34716,21 @@
   const WORKER_SPILLED_TAIL_RE = /(?:\s*(?:…|\.\.\.)\s*)?\[spilled;\s*run\s+`?(?:[^\s`]*\/)?collie\s+show\s+([a-z0-9_-]+)`?\]\s*$/i;
   const WORKER_MD_SIGNAL_RE = /(?:^|\n)\s*(?:#{1,4}\s|[-*+]\s|\d+\.\s|>\s|```)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]]+\]\(https?:\/\//m;
 
+  function isExplicitTaskBriefText(raw) {
+    let body = String(raw || "").replace(/\r\n/g, "\n").trim();
+    if (!body) return false;
+    if (WORKER_FOLLOW_WRAP_RE.test(body) || WORKER_FOLLOW_WRAP_NEW_RE.test(body) || WORKER_FOLLOW_BATCH_NEW_RE.test(body)) {
+      return false;
+    }
+    if (WORKER_EVENT_WRAP_RE.test(body)) {
+      body = body.replace(WORKER_EVENT_WRAP_RE, "").trimStart();
+      const headM = WORKER_TRIGGER_HEAD_RE.exec(body);
+      if (headM) body = body.slice(headM[0].length);
+      body = body.replace(/^  /gm, "").trim();
+    }
+    return WORKER_BRIEF_HEAD_RE.test(body) || WORKER_BRIEF_FOOT_NEW_RE.test(body);
+  }
+
   function cleanSpilledMarkdownTail(src) {
     let s = String(src || "").replace(/(?:\s*(?:…|\.\.\.))+$/, "").trimEnd();
     if (!s) return "";
@@ -30583,11 +34878,18 @@
         ? tx("worker.taskBgExpandAria", "展开或收起初始任务背景")
         : tx("worker.followupExpandAria", "展开或收起追发指令");
       const preview = extractCleanIntent(env.body || bodyRaw) || firstCleanThreadLine(env.body || bodyRaw) || kickerLabel;
-      const expanded = !!el?._expandedPromptKeys?.has?.(promptKey);
+      const manualBrief = isInitialTask ? (el?._taskBriefManualState || null) : null;
+      const hasManualKey = !!el?._expandedPromptKeys?.has?.(promptKey);
+      const autoStartupOpen = !!(isInitialTask && opts?.startupAutoExpand && manualBrief == null && !hasManualKey);
+      const expanded = manualBrief === "expanded"
+        ? true
+        : manualBrief === "collapsed"
+          ? false
+          : (hasManualKey || autoStartupOpen);
       const timeHtml = (!isInitialTask && env.time)
         ? `<span class="wd-tf-sep" aria-hidden="true">·</span><span class="wd-tf-time">${esc(env.time)}</span>`
         : "";
-      return `<div class="msg user is-md is-task-fold${isDispatchedFollowup ? " is-followup" : ""}${expanded ? " is-expanded" : ""}" data-prompt-key="${esc(promptKey)}">`
+      return `<div class="msg user is-md is-task-fold${isDispatchedFollowup ? " is-followup" : ""}${expanded ? " is-expanded" : ""}${autoStartupOpen ? " is-startup-open" : ""}" data-prompt-key="${esc(promptKey)}"${isInitialTask ? ' data-initial-task="1"' : ""}>`
         + `<button type="button" class="wd-task-fold-head" aria-expanded="${expanded ? "true" : "false"}" aria-controls="${esc(bodyId)}" aria-label="${esc(expandAria)}">`
         + `<span class="wd-dp-bar" aria-hidden="true"></span>`
         + `<span class="wd-tf-kicker">${esc(kickerLabel)}</span>`
@@ -30614,20 +34916,193 @@
     return `<div class="${cls.join(" ")}" data-prompt-key="${esc(promptKey)}"><div class="wd-prompt-body" id="${esc(bodyId)}">${renderedHtml}</div><button type="button" class="wd-prompt-toggle" aria-expanded="false" aria-controls="${esc(bodyId)}"><span class="wd-pt-more">${esc(tx("worker.promptExpand", "展开完整指令"))}</span><span class="wd-pt-less">${esc(tx("worker.promptCollapse", "收起指令"))}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg></button></div>`;
   }
 
+  function cancelBriefAutoCollapse(el) {
+    if (!el) return;
+    if (el._briefCollapseRaf1 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(el._briefCollapseRaf1);
+    }
+    if (el._briefCollapseRaf2 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(el._briefCollapseRaf2);
+    }
+    clearTimeout(el._briefCapTimer);
+    el._briefCollapseRaf1 = 0;
+    el._briefCollapseRaf2 = 0;
+    el._briefCapTimer = 0;
+  }
+
+  function clearStartupCapAfterCollapse(el, foldEl) {
+    if (!foldEl?.classList?.contains?.("is-startup-open")) return;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      foldEl.classList.remove("is-startup-open");
+      return;
+    }
+    if (el) clearTimeout(el._briefCapTimer);
+    const timer = setTimeout(() => {
+      if (el) el._briefCapTimer = 0;
+      if (!foldEl.classList.contains("is-expanded")) {
+        foldEl.classList.remove("is-startup-open");
+      }
+    }, 240);
+    if (el) el._briefCapTimer = timer;
+  }
+
+  function scheduleStartupBriefAutoCollapse(el) {
+    if (!el || el._taskBriefManualState != null) return;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced || typeof requestAnimationFrame !== "function") return;
+    const foldEl = el.querySelector?.('.msg.user.is-task-fold[data-initial-task="1"]');
+    if (!foldEl || !foldEl.classList?.contains?.("is-task-fold") || foldEl.classList.contains("is-expanded")) return;
+    const headBtn = foldEl.querySelector?.(".wd-task-fold-head");
+    cancelBriefAutoCollapse(el);
+    foldEl.classList.add("is-expanded", "is-startup-open");
+    syncStartupBriefVH(foldEl);
+    if (headBtn) headBtn.setAttribute("aria-expanded", "true");
+    el._briefCollapseRaf1 = requestAnimationFrame(() => {
+      el._briefCollapseRaf1 = 0;
+      if (el._taskBriefManualState != null || !foldEl.isConnected) return;
+      el._briefCollapseRaf2 = requestAnimationFrame(() => {
+        el._briefCollapseRaf2 = 0;
+        if (el._taskBriefManualState != null || !foldEl.isConnected) return;
+        foldEl.classList.remove("is-expanded");
+        if (headBtn) headBtn.setAttribute("aria-expanded", "false");
+        clearStartupCapAfterCollapse(el, foldEl);
+      });
+    });
+  }
+
+  function hasTurnRealProgress(groups) {
+    if (!Array.isArray(groups) || !groups.length) return false;
+    if (groups.length > 1) return true;
+    const g0 = groups[0];
+    if (!g0) return false;
+    return (Array.isArray(g0.segments) && g0.segments.length > 0) || !g0.user?.isFirstUser;
+  }
+
+  function shouldAutoExpandStartupBrief(el, ctx = null) {
+    if (!el || el._taskBriefManualState != null) return false;
+    if (el._hadRealProgress) return false;
+    const c = ctx || (el.id === "wd-thread" ? resolveWorkerContext() : null);
+    if (c) {
+      const w = c.supW;
+      const pane = c.liveAgent || (!c.past ? c.livePane : null);
+      if (w?.ended || w?.last_report || c.past) return false;
+      const st = resolveEffectiveWorkerStatus(w, pane);
+      if (st === "done" || st === "idle" || st === "gone" || st === "error" || st === "failed") return false;
+      // Mature live workers (non-starting, past the 45s initial boot window) hitting transient
+      // structured:false or empty patches during cold open / reconnect must keep their task brief
+      // calmly collapsed instead of popping it open over the drawer.
+      if (st !== "starting") {
+        const createdMs = parseCreatedMs(w?.created_at || pane?.created_at || pane?.started);
+        if (createdMs > 0 && (Date.now() - createdMs) >= 45000) return false;
+      }
+    } else if (el.id === "thread" && current) {
+      const curAgent = find(current);
+      const curW = getWorkerLookup().byPane.get(current);
+      if (curW?.ended || curW?.last_report) return false;
+      const st = resolveEffectiveWorkerStatus(curW, curAgent);
+      if (st === "done" || st === "idle" || st === "gone" || st === "error" || st === "failed") return false;
+      if (st !== "starting") {
+        const createdMs = parseCreatedMs(curW?.created_at || curAgent?.created_at || curAgent?.started);
+        if (createdMs > 0 && (Date.now() - createdMs) >= 45000) return false;
+      }
+    }
+    return true;
+  }
+
+  function renderStartupRailHtml(label, opts = null) {
+    const soloCls = opts?.solo ? " is-solo" : "";
+    const segAttr = opts?.segKey ? ` data-seg-key="${esc(opts.segKey)}"` : "";
+    return `<div class="wd-startup-note${soloCls} tl-rail is-startup-rail"${segAttr}>`
+      + `<div class="tl-step is-static is-running is-startup-node">`
+      + `<div class="tl-step-row">`
+      + `<span class="tl-node" aria-hidden="true"><span class="tl-node-live"><span class="tl-node-core"></span></span></span>`
+      + `<div class="tl-main"><div class="tl-line"><span class="tl-verb wd-startup-label">${esc(label)}</span></div></div>`
+      + `</div></div></div>`;
+  }
+
+  function syncStartupBriefVH(root, v = lastVH) {
+    if (!root || !v) return;
+    const briefBody = root.classList?.contains?.("is-startup-open")
+      ? root.querySelector?.(":scope > .wd-task-fold-shell .wd-task-fold-body")
+      : root.querySelector?.(".msg.user.is-task-fold.is-startup-open > .wd-task-fold-shell .wd-task-fold-body");
+    if (briefBody) setVHProp(briefBody, v);
+  }
+
   function syncExpandedPrompts(el) {
-    const keys = el?._expandedPromptKeys;
-    if (!keys || !keys.size || typeof el.querySelectorAll !== "function") return;
+    if (!el || typeof el.querySelectorAll !== "function") return;
+    syncStartupBriefVH(el);
+    const keys = el._expandedPromptKeys;
+    const manualBrief = el._taskBriefManualState || null;
+    if (!keys?.size && !manualBrief) return;
     for (const node of el.querySelectorAll(".msg.user.is-collapsible[data-prompt-key], .msg.user.is-task-fold[data-prompt-key]")) {
-      const k = node.dataset?.promptKey;
-      if (!k || !keys.has(k)) continue;
-      node.classList.add("is-expanded");
+      const isInit = node.dataset?.initialTask === "1";
       const btn = node.querySelector?.(".wd-prompt-toggle, .wd-task-fold-head");
+      if (isInit && manualBrief === "collapsed") {
+        node.classList.remove("is-expanded", "is-startup-open");
+        if (btn) btn.setAttribute("aria-expanded", "false");
+        continue;
+      }
+      if (isInit && manualBrief === "expanded") {
+        node.classList.add("is-expanded");
+        node.classList.remove("is-startup-open");
+        if (btn) btn.setAttribute("aria-expanded", "true");
+        continue;
+      }
+      const k = node.dataset?.promptKey;
+      if (!k || !keys?.has?.(k)) continue;
+      node.classList.add("is-expanded");
       if (btn) btn.setAttribute("aria-expanded", "true");
     }
   }
 
-  function workerMsgsRawSig(msgs, earlier = 0) {
-    try { return `${earlier}|${JSON.stringify(msgs || [])}`; } catch { return ""; }
+  function workerMsgsRawSig(msgs, earlier = 0, plan = null) {
+    try { return `${earlier}|${plan ? JSON.stringify(plan) : ""}|${JSON.stringify(msgs || [])}`; } catch { return ""; }
+  }
+  function cancelStepDetAnim(det) {
+    if (!det) return;
+    if (det._stepOpenRaf1) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(det._stepOpenRaf1);
+      det._stepOpenRaf1 = 0;
+    }
+    if (det._stepOpenRaf2) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(det._stepOpenRaf2);
+      det._stepOpenRaf2 = 0;
+    }
+    if (det._stepCloseTimer) {
+      clearTimeout(det._stepCloseTimer);
+      det._stepCloseTimer = 0;
+    }
+    if (det._stepCloseOnEnd && det._stepCloseShell) {
+      det._stepCloseShell.removeEventListener?.("transitionend", det._stepCloseOnEnd);
+    }
+    det._stepCloseOnEnd = null;
+    det._stepCloseShell = null;
+  }
+  function getStepDetShell(det) {
+    if (!det) return null;
+    try {
+      const s = det.querySelector?.(":scope > .tl-det-shell");
+      if (s) return s;
+    } catch {}
+    return det.querySelector?.(".tl-det-shell") || null;
+  }
+  function syncStepDetOpenState(el, det, isOpen) {
+    const st = el?._tlState;
+    if (!st || !det) return;
+    const sid = det.dataset?.detStep;
+    const tid = det.dataset?.stepTurn || "";
+    const capKey = det.closest?.(".tl-capsule[data-capsule]")?.dataset?.capsule || tid;
+    if (!sid) return;
+    if (isOpen) {
+      st.openStepIds.add(sid);
+      if (capKey && (st.activeTurnIds.has(capKey) || (tid && st.activeTurnIds.has(tid)))) {
+        st.pinnedTurnIds.add(capKey);
+        if (tid) st.pinnedTurnIds.add(tid);
+      }
+    } else {
+      st.openStepIds.delete(sid);
+    }
   }
   function bindLazyToolRuns(el) {
     if (!el || el._lazyRunBound || typeof el.addEventListener !== "function") return;
@@ -30635,13 +35110,19 @@
     el.addEventListener("toggle", (ev) => {
       const det = ev.target;
       if (!det) return;
-      if (!det.open) det.classList?.remove?.("is-restored-open");
+      if (!det.open) {
+        cancelStepDetAnim(det);
+        det.classList?.remove?.("is-restored-open", "is-opening-prep", "is-closing");
+      }
       if (det.classList?.contains?.("compact-sep")) {
         const ck = det.dataset?.compactKey;
         if (ck) {
           if (!el._openCompactKeys) el._openCompactKeys = new Set();
           if (det.open) el._openCompactKeys.add(ck);
           else el._openCompactKeys.delete(ck);
+        }
+        if (det.open && !det._programmaticToggle) {
+          scrollExpandedFoldIntoView(el, det, det.querySelector?.("summary") || det);
         }
         return;
       }
@@ -30660,21 +35141,109 @@
       if (!st) return;
       if (det.classList?.contains?.("tl-step-det")) {
         const sid = det.dataset?.detStep;
-        const tid = det.dataset?.stepTurn || "";
-        const capKey = det.closest?.(".tl-capsule[data-capsule]")?.dataset?.capsule || tid;
         if (!sid) return;
         if (det.open) {
-          st.openStepIds.add(sid);
-          if (capKey && (st.activeTurnIds.has(capKey) || (tid && st.activeTurnIds.has(tid)))) {
-            st.pinnedTurnIds.add(capKey);
-            if (tid) st.pinnedTurnIds.add(tid);
+          if (det.classList?.contains?.("is-closing")) return;
+          syncStepDetOpenState(el, det, true);
+          if (!det._programmaticToggle && !det.classList?.contains?.("is-restored-open")) {
+            scrollExpandedFoldIntoView(el, det, det.querySelector?.("summary.tl-step-sum") || det);
           }
         } else {
-          st.openStepIds.delete(sid);
+          syncStepDetOpenState(el, det, false);
         }
       }
     }, true);
     el.addEventListener("click", (ev) => {
+      const stepSum = ev.target?.closest?.("summary.tl-step-sum");
+      if (stepSum) {
+        if (ev.target?.closest?.("a, button, input, select, textarea")) return;
+        const det = stepSum.closest?.("details.tl-step-det");
+        if (!det) return;
+        const shell = getStepDetShell(det);
+        const noMotion = prefersReducedMotion() || (typeof document !== "undefined" && document.hidden) || !shell;
+        const isClosing = !!det.classList?.contains?.("is-closing");
+        const isOpeningPrep = !!det.classList?.contains?.("is-opening-prep");
+
+        if (det.open && isClosing) {
+          // Rapid click mid-close: cancel closing and smoothly reverse back to open.
+          ev.preventDefault();
+          cancelStepDetAnim(det);
+          det.classList.remove("is-closing", "is-opening-prep", "is-restored-open");
+          syncStepDetOpenState(el, det, true);
+          scrollExpandedFoldIntoView(el, det, stepSum);
+          return;
+        }
+        if (det.open && isOpeningPrep) {
+          // Rapid click before Frame 1 even expanded: abort cleanly back to closed.
+          ev.preventDefault();
+          cancelStepDetAnim(det);
+          det.classList.remove("is-opening-prep", "is-closing", "is-restored-open");
+          syncStepDetOpenState(el, det, false);
+          det.open = false;
+          return;
+        }
+        if (det.open) {
+          if (noMotion) {
+            cancelStepDetAnim(det);
+            det.classList?.remove?.("is-opening-prep", "is-closing", "is-restored-open");
+            return;
+          }
+          ev.preventDefault();
+          cancelStepDetAnim(det);
+          det.classList.remove("is-restored-open", "is-opening-prep");
+          syncStepDetOpenState(el, det, false);
+          const sc = scroller(el);
+          if (sc) cancelFoldRevealScroll(sc);
+          det.classList.add("is-closing");
+          const finishClose = (tev) => {
+            if (tev) {
+              if (tev.target !== shell) return;
+              if (tev.propertyName && tev.propertyName !== "grid-template-rows") return;
+            }
+            if (!det.classList?.contains?.("is-closing")) {
+              cancelStepDetAnim(det);
+              return;
+            }
+            cancelStepDetAnim(det);
+            det.classList.remove("is-closing");
+            det.open = false;
+          };
+          det._stepCloseShell = shell;
+          det._stepCloseOnEnd = finishClose;
+          shell.addEventListener?.("transitionend", finishClose);
+          det._stepCloseTimer = setTimeout(() => finishClose(null), 260);
+          return;
+        }
+        if (noMotion) {
+          cancelStepDetAnim(det);
+          det.classList?.remove?.("is-opening-prep", "is-closing", "is-restored-open");
+          return;
+        }
+        ev.preventDefault();
+        cancelStepDetAnim(det);
+        det.classList.remove("is-closing", "is-restored-open");
+        det.classList.add("is-opening-prep");
+        det.open = true;
+        syncStepDetOpenState(el, det, true);
+        const releaseOpenPrep = () => {
+          det._stepOpenRaf1 = 0;
+          det._stepOpenRaf2 = 0;
+          det.classList?.remove?.("is-opening-prep");
+        };
+        if (typeof requestAnimationFrame === "function") {
+          det._stepOpenRaf1 = requestAnimationFrame(() => {
+            det._stepOpenRaf1 = 0;
+            if (!det.open || det.classList?.contains?.("is-closing")) {
+              det.classList?.remove?.("is-opening-prep");
+              return;
+            }
+            det._stepOpenRaf2 = requestAnimationFrame(releaseOpenPrep);
+          });
+        } else {
+          releaseOpenPrep();
+        }
+        return;
+      }
       const capToggle = ev.target?.closest?.("[data-toggle-capsule]");
       if (capToggle) {
         const cap = capToggle.closest?.(".tl-capsule[data-capsule]");
@@ -30682,14 +35251,25 @@
         if (!cap || !st) return;
         const segKey = cap.dataset.capsule;
         if (!segKey) return;
+        const turnId = cap.closest?.(".turn[data-turn-id]")?.dataset?.turnId || "";
         const expanded = cap.classList.toggle("is-expanded");
         const headBtn = cap.querySelector?.(".tl-cap-head");
         if (headBtn) headBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        const railShell = cap.querySelector?.(":scope > .tl-rail-shell") || cap.querySelector?.(".tl-rail-shell");
+        if (railShell) {
+          railShell.inert = !expanded;
+          if (expanded) railShell.removeAttribute?.("inert");
+          else railShell.setAttribute?.("inert", "");
+        }
         const isLive = cap.classList.contains("is-live");
+        const inActiveTurn = isLive || (!!turnId && st.activeTurnIds.has(turnId));
         if (expanded) {
           st.openTurnIds.add(segKey);
           st.closedTurnIds.delete(segKey);
-          if (isLive) st.pinnedTurnIds.add(segKey);
+          if (inActiveTurn) {
+            st.pinnedTurnIds.add(segKey);
+            if (turnId) st.pinnedTurnIds.add(turnId);
+          }
           const inner = cap.querySelector?.(".tl-rail-inner[data-lazy-turn]");
           const key = inner?.dataset?.lazyTurn;
           if (key && st.lazyTurns.has(key)) {
@@ -30698,11 +35278,21 @@
             delete inner.dataset.lazyTurn;
             const grouped = tlGroupConsecutiveSteps(lazySteps);
             inner.innerHTML = grouped.map((s) => renderTlStep(s, st)).join("");
+            if (inner.nodeType === 1) hydrateRichContent(inner);
           }
+          scrollExpandedFoldIntoView(el, cap, headBtn || cap);
         } else {
           st.openTurnIds.delete(segKey);
           st.closedTurnIds.add(segKey);
           st.pinnedTurnIds.delete(segKey);
+          if (turnId) {
+            const prefix = turnId + ":";
+            let otherPinned = false;
+            for (const pk of st.pinnedTurnIds) {
+              if (pk !== turnId && pk.startsWith(prefix)) { otherPinned = true; break; }
+            }
+            if (!otherPinned) st.pinnedTurnIds.delete(turnId);
+          }
         }
         return;
       }
@@ -30715,8 +35305,12 @@
         if (!gid) return;
         const open = stepEl.classList.toggle("is-group-open");
         grpToggle.setAttribute("aria-expanded", open ? "true" : "false");
-        if (open) st.openGroupIds.add(gid);
-        else st.openGroupIds.delete(gid);
+        if (open) {
+          st.openGroupIds.add(gid);
+          scrollExpandedFoldIntoView(el, stepEl, grpToggle);
+        } else {
+          st.openGroupIds.delete(gid);
+        }
         return;
       }
       const btn = ev.target?.closest?.("[data-copy-step]");
@@ -30758,6 +35352,8 @@
     const turns = [];
     const seenTurnIds = new Map();
     const isLiveWorking = !!(opts?.isLiveWorking ?? opts?.isWorking);
+    const isWaiting = !!opts?.isWaiting;
+    const hasEarlier = !!opts?.hasEarlier;
     let cur = null;
     let seenUser = false;
 
@@ -30793,7 +35389,7 @@
         continue;
       }
       if (m.kind === "user") {
-        const isFirstUser = !seenUser;
+        const isFirstUser = !seenUser && (!hasEarlier || isExplicitTaskBriefText(m.text));
         seenUser = true;
         startTurn(m, i, isFirstUser);
         continue;
@@ -30861,9 +35457,14 @@
       flushSteps();
 
       // Decide per-segment active vs done status. A steps segment followed by a
-      // prose reply or ask is already done; only a trailing steps segment in the
-      // last turn stays active while running, pending, or while the worker is live-working.
+      // prose reply or ask is already done when the worker is settled; when the
+      // worker is waiting on background tasks (e.g. long command), keep the latest
+      // active turn's CoT capsule live/uncollapsed until the worker truly settles.
       let anySegActive = false;
+      let lastStepSegIdx = -1;
+      for (let si = 0; si < turn.segments.length; si++) {
+        if (turn.segments[si].kind === "steps") lastStepSegIdx = si;
+      }
       for (let si = 0; si < turn.segments.length; si++) {
         const seg = turn.segments[si];
         if (seg.kind !== "steps") continue;
@@ -30881,19 +35482,83 @@
         }
         if (isTrailingSeg && (segRunning || isLiveWorking || segPending)) {
           seg.status = "active";
+          seg.waiting = false;
+          anySegActive = true;
+        } else if (isLast && isWaiting && si === lastStepSegIdx) {
+          seg.status = "active";
+          seg.waiting = true;
           anySegActive = true;
         } else {
           seg.status = "done";
+          seg.waiting = false;
         }
       }
-      if (isLast && (anySegActive || (isLiveWorking && turn.replies.length === 0))) {
+      if (isLast && (anySegActive || ((isLiveWorking || isWaiting) && turn.replies.length === 0))) {
         turn.status = "active";
+        turn.isWaiting = isWaiting;
       } else {
         turn.status = "done";
+        turn.isWaiting = false;
+      }
+
+      // Once a turn is completed with a final reply (and no longer live-working or waiting),
+      // collapse all pre-reply thoughts, tool calls, and interim narrations into one
+      // unified chronological execution rail while leaving ask/compaction nodes untouched.
+      const hasFinalReply = turn.replies.length > 0;
+      const hasExplicitFinal = turn.replies.some((r) => r.msg?.phase === "final");
+      if (turn.status === "done" && hasFinalReply && (!isLast || (!isLiveWorking && !isWaiting) || hasExplicitFinal)) {
+        let lastReplyIdx = -1;
+        for (let si = turn.segments.length - 1; si >= 0; si--) {
+          if (turn.segments[si].kind === "reply") { lastReplyIdx = si; break; }
+        }
+        if (lastReplyIdx > 0) {
+          const merged = [];
+          let buf = [];
+          let mergedStepSeq = 0;
+          const flushBuf = () => {
+            if (!buf.length) return;
+            const segKey = mergedStepSeq === 0 ? turn.id : `${turn.id}:seg${mergedStepSeq}`;
+            mergedStepSeq++;
+            merged.push({ kind: "steps", segKey, steps: buf, status: "done" });
+            buf = [];
+          };
+          for (let si = 0; si < turn.segments.length; si++) {
+            const seg = turn.segments[si];
+            if (si < lastReplyIdx && seg.kind === "steps") {
+              for (const stItem of seg.steps) buf.push(stItem);
+            } else if (si < lastReplyIdx && seg.kind === "interim") {
+              buf.push({ ...seg.item, asNote: true });
+            } else {
+              flushBuf();
+              if (seg.kind === "steps") {
+                const segKey = mergedStepSeq === 0 ? turn.id : `${turn.id}:seg${mergedStepSeq}`;
+                mergedStepSeq++;
+                merged.push({ ...seg, segKey });
+              } else {
+                merged.push(seg);
+              }
+            }
+          }
+          flushBuf();
+          turn.segments = merged;
+        }
       }
     }
 
     return turns;
+  }
+
+  function captureWdSkelOpacity(el) {
+    if (!el || typeof el.querySelector !== "function") return "";
+    const sk = el.querySelector(".thread-skel .sk");
+    if (!sk || typeof getComputedStyle !== "function") return "";
+    try {
+      const raw = parseFloat(getComputedStyle(sk).opacity);
+      if (Number.isFinite(raw) && raw > 0.05) {
+        return Math.max(0.35, Math.min(0.85, raw)).toFixed(3);
+      }
+    } catch {}
+    return "";
   }
 
   function clearWdSkelVeil(el) {
@@ -30912,7 +35577,7 @@
     el._veilOnEnd = null;
   }
 
-  function spawnWdSkelVeil(el) {
+  function spawnWdSkelVeil(el, skelOpacity = "") {
     if (!el || el.id !== "wd-thread" || typeof document.createElement !== "function") return;
     const host = el.parentElement || $("#wd-chat");
     if (!host || typeof host.appendChild !== "function") return;
@@ -30920,6 +35585,7 @@
     const veil = document.createElement("div");
     veil.className = "wd-skel-veil";
     veil.setAttribute("aria-hidden", "true");
+    if (skelOpacity) veil.style?.setProperty?.("--wd-skel-start-op", String(skelOpacity));
     veil.innerHTML = SKELETON;
     el._skelVeil = veil;
     host.appendChild(veil);
@@ -30929,37 +35595,285 @@
     };
     el._veilOnEnd = finish;
     veil.addEventListener?.("animationend", finish);
-    el._veilTimer = setTimeout(finish, 180);
+    el._veilTimer = setTimeout(finish, 190);
   }
 
-  function triggerWdContentReveal(el, opts = null) {
-    if (!el?.classList) return;
-    clearTimeout(el._revealTimer);
-    el._revealTimer = 0;
+  function isWdCrispRevealBlock(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "PRE" || tag === "TABLE" || tag === "FIGURE" || tag === "IMG" || tag === "SVG" || tag === "DETAILS" || tag === "HR") return true;
+    const cl = node.classList;
+    if (!cl || typeof cl.contains !== "function") return false;
+    return !!(
+      cl.contains("code-block") || cl.contains("md-code") || cl.contains("md-table") || cl.contains("md-table-card") ||
+      cl.contains("md-math-block") || cl.contains("rv-card") || cl.contains("md-metrics") || cl.contains("md-steps") ||
+      cl.contains("thumbs") || cl.contains("md-img-btn") || cl.contains("snap-card") || cl.contains("artifact-chips") ||
+      cl.contains("file-gallery-wrap") || cl.contains("file-gallery") || cl.contains("md-gallery") ||
+      cl.contains("att-video-wrap") || cl.contains("att-video-card") || cl.contains("msg-files") ||
+      cl.contains("md-callout") || cl.contains("md-fold") || cl.contains("tl-capsule") ||
+      cl.contains("ask-card") || cl.contains("compact-sep") || cl.contains("mine-group") ||
+      cl.contains("termcard") || (cl.contains("msg") && cl.contains("user"))
+    );
+  }
+
+  function stripWdRevealUnits(el) {
+    if (!el) return;
+    const nodes = el._revealNodes;
+    el._revealNodes = null;
+    if (!Array.isArray(nodes) || !nodes.length) return;
+    for (const n of nodes) {
+      n?.removeAttribute?.("data-wd-reveal");
+      n?.style?.removeProperty?.("--wd-delay");
+    }
+  }
+
+  function detachWdRevealListeners(el) {
+    if (!el) return;
     if (el._revealOnEnd) {
       el.removeEventListener?.("animationend", el._revealOnEnd);
       el._revealOnEnd = null;
     }
-    clearWdSkelVeil(el);
-    el.classList.remove("is-switching-load");
-    el.classList.remove("is-content-reveal");
+    if (el._revealFastForward) {
+      const sc = el._revealFastSc || scroller(el);
+      sc?.removeEventListener?.("touchstart", el._revealFastForward);
+      sc?.removeEventListener?.("wheel", el._revealFastForward);
+      sc?.removeEventListener?.("pointerdown", el._revealFastForward);
+      el._revealFastForward = null;
+      el._revealFastSc = null;
+    }
+  }
+
+  function clearWdContentReveal(el) {
+    if (!el) return;
+    clearTimeout(el._revealTimer);
+    el._revealTimer = 0;
+    el._revealBackfillDelay = 0;
+    detachWdRevealListeners(el);
+    stripWdRevealUnits(el);
+    el.classList?.remove?.("is-content-reveal");
+  }
+
+  function clearWdSwitchFade(el) {
+    if (!el) return;
+    clearTimeout(el._swapTimer);
+    el._swapTimer = 0;
+    if (el._swapOnEnd) {
+      el.removeEventListener?.("animationend", el._swapOnEnd);
+      el._swapOnEnd = null;
+    }
+    if (!el.classList?.contains?.("is-content-reveal")) {
+      stripWdRevealUnits(el);
+    }
+    el.classList?.remove?.("is-worker-swap");
+  }
+
+  function applyWdRevealStagger(el, mode = "reveal") {
+    const kids = getThreadTurnNodes(el);
+    if (!kids.length) return { units: [], lastTarget: null, maxDelay: 0, settleMs: mode === "swap" ? 180 : 240 };
+    const tailKids = kids.length > 6 ? kids.slice(kids.length - 6) : kids;
+    const sc = scroller(el);
+    const scRect = typeof sc?.getBoundingClientRect === "function" ? sc.getBoundingClientRect() : null;
+    const hasGeom = !!(scRect && scRect.height > 0 && (sc?.clientHeight || 0) > 0);
+    const vpTop = hasGeom ? scRect.top - 16 : -Infinity;
+    const vpBot = hasGeom ? scRect.bottom + 24 : Infinity;
+
+    // Batch-read bounding rects first (zero interleaved read/write layout thrash).
+    const isVisibleNode = (n) => {
+      if (!hasGeom || typeof n?.getBoundingClientRect !== "function") return true;
+      const r = n.getBoundingClientRect();
+      if (!r || (r.height <= 0 && r.width <= 0)) return false;
+      return r.bottom > vpTop && r.top < vpBot;
+    };
+
+    const collected = [];
+    const pushAssistantUnits = (msgEl) => {
+      const blocks = msgEl.children ? Array.from(msgEl.children) : [];
+      if (blocks.length < 2) {
+        collected.push(msgEl);
+        return;
+      }
+      const visBlocks = hasGeom ? blocks.filter(isVisibleNode) : blocks.slice(-6);
+      const source = visBlocks.length ? visBlocks : blocks.slice(-4);
+      for (const b of source) {
+        const tag = String(b.tagName || "").toUpperCase();
+        if ((tag === "UL" || tag === "OL") && b.children && b.children.length >= 2 && b.children.length <= 6 && collected.length < 6) {
+          const lis = Array.from(b.children).filter((li) => String(li.tagName || "").toUpperCase() === "LI");
+          const visLis = hasGeom ? lis.filter(isVisibleNode) : lis;
+          if (visLis.length >= 2) {
+            for (const li of visLis.slice(0, 4)) collected.push(li);
+            continue;
+          }
+        }
+        collected.push(b);
+      }
+    };
+
+    const visRows = hasGeom ? tailKids.filter(isVisibleNode) : tailKids;
+    const activeRows = visRows.length ? visRows : tailKids.slice(-4);
+    for (const row of activeRows) {
+      if (row.classList?.contains?.("turn") && row.children?.length) {
+        const segs = Array.from(row.children);
+        const visSegs = hasGeom ? segs.filter(isVisibleNode) : segs;
+        const chosenSegs = visSegs.length ? visSegs : segs;
+        for (const seg of chosenSegs) {
+          if (seg.classList?.contains?.("assistant")) pushAssistantUnits(seg);
+          else collected.push(seg);
+        }
+      } else if (row.classList?.contains?.("assistant")) {
+        pushAssistantUnits(row);
+      } else {
+        collected.push(row);
+      }
+    }
+
+    // Keep stagger budget tight and viewport-focused (max 8 slots; overflow shares the cap delay).
+    const units = collected.length > 10 ? collected.slice(collected.length - 10) : collected;
+    const isSwap = mode === "swap";
+    const maxDelayCap = isSwap ? 72 : 132;
+    const n = units.length;
+    const step = isSwap
+      ? (n <= 4 ? 20 : 14)
+      : (n <= 3 ? 34 : n <= 5 ? 28 : n <= 7 ? 22 : 18);
+    const durFluid = isSwap ? 180 : 240;
+    const durCrisp = isSwap ? 180 : 210;
+    let maxDelay = 0;
+    let lastTarget = null;
+    let maxEnd = durFluid;
+
+    // Batch-write GPU animation attributes and delays (zero layout reads after this point).
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      const crisp = isWdCrispRevealBlock(u);
+      const delay = Math.min(i * step, maxDelayCap);
+      u.setAttribute?.("data-wd-reveal", crisp ? "crisp" : "fluid");
+      if (delay > 0) u.style?.setProperty?.("--wd-delay", `${delay}ms`);
+      else u.style?.removeProperty?.("--wd-delay");
+      const endAt = delay + (crisp ? durCrisp : durFluid);
+      if (endAt >= maxEnd || !lastTarget) {
+        maxEnd = endAt;
+        maxDelay = Math.max(maxDelay, delay);
+        lastTarget = u;
+      }
+    }
+    el._revealNodes = units;
+    return { units, lastTarget, maxDelay, settleMs: maxEnd };
+  }
+
+  function triggerWdSwitchFade(el) {
+    if (!el?.classList) return;
+    clearWdSwitchFade(el);
+    clearWdContentReveal(el);
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced) return;
-    if (opts?.fromSkel) spawnWdSkelVeil(el);
+    const { lastTarget, settleMs } = applyWdRevealStagger(el, "swap");
+    el.classList.add("is-worker-swap");
+    const done = (ev) => {
+      if (ev) {
+        if (ev.animationName && ev.animationName !== "wd-switch-lift" && ev.animationName !== "wd-switch-fade") return;
+        if (lastTarget && ev.target !== lastTarget && ev.target !== el) {
+          if (typeof el.getAnimations === "function") {
+            const running = el.getAnimations({ subtree: true }).some(
+              (a) => a.playState === "running" && (a.animationName === "wd-switch-lift" || a.animationName === "wd-switch-fade")
+            );
+            if (running) return;
+          } else {
+            return;
+          }
+        }
+      }
+      clearWdSwitchFade(el);
+    };
+    el._swapOnEnd = done;
+    el.addEventListener?.("animationend", done);
+    el._swapTimer = setTimeout(done, settleMs + 60);
+  }
+
+  function triggerWdContentReveal(el, opts = null) {
+    if (!el?.classList) return;
+    clearWdSwitchFade(el);
+    clearWdContentReveal(el);
+    clearWdSkelVeil(el);
+    el.classList.remove("is-switching-load");
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) return;
+    if (opts?.fromSkel) spawnWdSkelVeil(el, opts.skelOpacity || "");
+    const { lastTarget, settleMs } = applyWdRevealStagger(el, "reveal");
+    el._revealBackfillDelay = Math.max(220, Math.min(320, settleMs));
     el.classList.add("is-content-reveal");
     const done = (ev) => {
-      if (ev && ev.target !== el) return;
-      clearTimeout(el._revealTimer);
-      el._revealTimer = 0;
-      if (el._revealOnEnd) {
-        el.removeEventListener?.("animationend", el._revealOnEnd);
-        el._revealOnEnd = null;
+      if (ev) {
+        if (ev.animationName && ev.animationName !== "wd-content-reveal" && ev.animationName !== "wd-turn-lift") return;
+        if (lastTarget && ev.target !== lastTarget && ev.target !== el) {
+          if (typeof el.getAnimations === "function") {
+            const running = el.getAnimations({ subtree: true }).some(
+              (a) => a.playState === "running" && (a.animationName === "wd-content-reveal" || a.animationName === "wd-turn-lift")
+            );
+            if (running) return;
+          } else {
+            return;
+          }
+        }
       }
-      el.classList.remove("is-content-reveal");
+      clearWdContentReveal(el);
     };
     el._revealOnEnd = done;
     el.addEventListener?.("animationend", done);
-    el._revealTimer = setTimeout(done, 230);
+    const sc = scroller(el);
+    if (sc && typeof sc.addEventListener === "function") {
+      const fastForward = () => { clearWdContentReveal(el); };
+      el._revealFastForward = fastForward;
+      el._revealFastSc = sc;
+      sc.addEventListener("touchstart", fastForward, { passive: true, once: true });
+      sc.addEventListener("wheel", fastForward, { passive: true, once: true });
+      sc.addEventListener("pointerdown", fastForward, { passive: true, once: true });
+    }
+    el._revealTimer = setTimeout(done, settleMs + 70);
+  }
+
+  function markStreamBlockEntering(node, staggerIdx = 0) {
+    if (!node || node.nodeType !== 1 || typeof node.setAttribute !== "function") return;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) return;
+    const crisp = isWdCrispRevealBlock(node);
+    const delay = staggerIdx > 0 ? Math.min(staggerIdx * 28, 112) : 0;
+    node.setAttribute("data-wd-stream-in", crisp ? "crisp" : "1");
+    if (delay > 0) node.style?.setProperty?.("--wd-delay", `${delay}ms`);
+    else node.style?.removeProperty?.("--wd-delay");
+    clearTimeout(node._streamInTimer);
+    if (node._streamInOnEnd) {
+      node.removeEventListener?.("animationend", node._streamInOnEnd);
+      node._streamInOnEnd = null;
+    }
+    const done = (ev) => {
+      if (ev && ev.target !== node) return;
+      clearTimeout(node._streamInTimer);
+      node._streamInTimer = 0;
+      if (node._streamInOnEnd) {
+        node.removeEventListener?.("animationend", node._streamInOnEnd);
+        node._streamInOnEnd = null;
+      }
+      node.removeAttribute?.("data-wd-stream-in");
+      node.style?.removeProperty?.("--wd-delay");
+    };
+    node._streamInOnEnd = done;
+    node.addEventListener?.("animationend", done);
+    node._streamInTimer = setTimeout(done, delay + 270);
+  }
+
+  function markAssistantBubbleReveal(assistantEl) {
+    if (!assistantEl || !assistantEl.classList?.contains?.("assistant")) return false;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) return false;
+    const blocks = assistantEl.children ? Array.from(assistantEl.children) : [];
+    if (blocks.length < 2) {
+      markStreamBlockEntering(assistantEl, 0);
+      return true;
+    }
+    const cap = Math.min(blocks.length, 6);
+    for (let i = 0; i < cap; i++) {
+      markStreamBlockEntering(blocks[i], i);
+    }
+    return true;
   }
 
   function markNodeEntering(node) {
@@ -30976,7 +35890,31 @@
     node.addEventListener?.("animationend", done, { once: true });
     node._enterTimer = setTimeout(done, 260);
   }
-  function patchTlRailInPlace(curInner, nextInner) {
+  function markNodeEarlierEntering(node) {
+    if (!node?.classList) return;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) return;
+    node.classList.add("is-earlier-entering");
+    clearTimeout(node._earlierEnterTimer);
+    if (node._earlierEnterOnEnd) {
+      node.removeEventListener?.("animationend", node._earlierEnterOnEnd);
+      node._earlierEnterOnEnd = null;
+    }
+    const done = (ev) => {
+      if (ev && ev.target !== node) return;
+      clearTimeout(node._earlierEnterTimer);
+      node._earlierEnterTimer = 0;
+      if (node._earlierEnterOnEnd) {
+        node.removeEventListener?.("animationend", node._earlierEnterOnEnd);
+        node._earlierEnterOnEnd = null;
+      }
+      node.classList?.remove?.("is-earlier-entering");
+    };
+    node._earlierEnterOnEnd = done;
+    node.addEventListener?.("animationend", done);
+    node._earlierEnterTimer = setTimeout(done, 240);
+  }
+  function patchTlRailInPlace(curInner, nextInner, dirtyNodes = null) {
     if (!curInner || !nextInner) return false;
     if (nextInner.dataset?.lazyTurn) {
       curInner.dataset.lazyTurn = nextInner.dataset.lazyTurn;
@@ -30985,7 +35923,10 @@
     }
     if (curInner.dataset?.lazyTurn) delete curInner.dataset.lazyTurn;
     if (!curInner.children || !nextInner.children || typeof curInner.insertBefore !== "function") {
-      if (curInner.innerHTML !== nextInner.innerHTML) curInner.innerHTML = nextInner.innerHTML;
+      if (curInner.innerHTML !== nextInner.innerHTML) {
+        curInner.innerHTML = nextInner.innerHTML;
+        dirtyNodes?.push(curInner);
+      }
       return true;
     }
     const keyOf = (n) => n?.dataset?.stepId || n?.dataset?.groupId || "";
@@ -31004,13 +35945,15 @@
         keepSet.add(curEl);
         if (curEl !== cursor) curInner.insertBefore(curEl, cursor || null);
         else cursor = cursor.nextElementSibling;
-        // Preserve open <details> and already-identical steps without touching DOM.
-        const curOpen = curEl.querySelector?.("details.tl-step-det")?.open;
+        // Preserve open <details> (and in-flight collapse animations) without touching DOM.
+        const curDet0 = curEl.querySelector?.("details.tl-step-det");
+        const curOpen = !!curDet0?.open;
+        const curClosing = !!curDet0?.classList?.contains?.("is-closing");
         if (curEl.outerHTML !== nextEl.outerHTML) {
           const wasGrpOpen = curEl.classList?.contains?.("is-group-open");
           curEl.className = nextEl.className;
           if (wasGrpOpen) curEl.classList.add("is-group-open");
-          const curDet = curEl.querySelector?.("details.tl-step-det");
+          const curDet = curDet0;
           const nextDet = nextEl.querySelector?.("details.tl-step-det");
           if (curDet && nextDet) {
             const curSum = curDet.querySelector?.("summary.tl-step-sum");
@@ -31018,33 +35961,56 @@
             if (curSum && nextSum && curSum.innerHTML !== nextSum.innerHTML) curSum.innerHTML = nextSum.innerHTML;
             const curBody = curDet.querySelector?.(".tl-detail");
             const nextBody = nextDet.querySelector?.(".tl-detail");
-            if (curBody && nextBody && curBody.innerHTML !== nextBody.innerHTML) curBody.innerHTML = nextBody.innerHTML;
-            if (curOpen) curDet.open = true;
+            if (curBody && nextBody && curBody.innerHTML !== nextBody.innerHTML) {
+              curBody.innerHTML = nextBody.innerHTML;
+              dirtyNodes?.push(curBody);
+            }
+            if (curOpen && !curClosing && !curDet.open) {
+              curDet._programmaticToggle = true;
+              curDet.open = true;
+              queueMicrotask(() => { curDet._programmaticToggle = false; });
+            }
           } else if (curEl.innerHTML !== nextEl.innerHTML) {
+            cancelStepDetAnim(curDet);
             curEl.innerHTML = nextEl.innerHTML;
+            dirtyNodes?.push(curEl);
           }
         }
       } else {
         curInner.insertBefore(nextEl, cursor || null);
         keepSet.add(nextEl);
+        dirtyNodes?.push(nextEl);
       }
     }
     for (const ch of Array.from(curInner.children)) {
-      if (!keepSet.has(ch)) ch.remove();
+      if (!keepSet.has(ch)) {
+        cancelStepDetAnim(ch.querySelector?.("details.tl-step-det"));
+        ch.remove();
+      }
     }
     return true;
   }
-  function patchCapsuleInPlace(curCap, nextCap, animateNew) {
+  function patchCapsuleInPlace(curCap, nextCap, animateNew, dirtyNodes = null) {
     if (!curCap || !nextCap || typeof curCap.querySelector !== "function") return false;
+    if (curCap.dataset && nextCap.dataset) {
+      if (nextCap.dataset.capsule !== undefined) curCap.dataset.capsule = nextCap.dataset.capsule;
+      if (nextCap.dataset.segKey !== undefined) curCap.dataset.segKey = nextCap.dataset.segKey;
+      if (nextCap.dataset.anchorKey !== undefined) curCap.dataset.anchorKey = nextCap.dataset.anchorKey;
+    }
     const wasLive = curCap.classList.contains("is-live");
     const nextLive = nextCap.classList.contains("is-live");
+    const nextWaiting = nextCap.classList.contains("is-waiting");
     const nextExpanded = nextCap.classList.contains("is-expanded");
     curCap.classList.toggle("is-live", nextLive);
+    curCap.classList.toggle("is-waiting", nextWaiting);
     curCap.classList.toggle("is-done", !nextLive);
     curCap.classList.toggle("is-expanded", nextExpanded);
     const curHead = curCap.querySelector(":scope > .tl-cap-head");
     const nextHead = nextCap.querySelector(":scope > .tl-cap-head");
     if (curHead && nextHead) {
+      if (curHead.dataset && nextHead.dataset && nextHead.dataset.toggleCapsule !== undefined) {
+        curHead.dataset.toggleCapsule = nextHead.dataset.toggleCapsule;
+      }
       curHead.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
       const curIco = curHead.querySelector(".tl-cap-ico");
       const nextIco = nextHead.querySelector(".tl-cap-ico");
@@ -31102,6 +36068,9 @@
     // and keep the last live rows inside .tl-ticker-clip while is-live -> is-done collapses smoothly.
     const curVp = curCap.querySelector(":scope > .tl-ticker-shell .tl-ticker-viewport");
     const nextVp = nextCap.querySelector(":scope > .tl-ticker-shell .tl-ticker-viewport");
+    if (curVp && nextVp && curVp.dataset && nextVp.dataset && nextVp.dataset.toggleCapsule !== undefined) {
+      curVp.dataset.toggleCapsule = nextVp.dataset.toggleCapsule;
+    }
     if (curVp && nextVp && nextLive) {
       const existingRows = new Map();
       for (const row of Array.from(curVp.children)) {
@@ -31133,41 +36102,233 @@
         if (!keepRows.has(row)) row.remove();
       }
     }
+    const curRailShell = curCap.querySelector(":scope > .tl-rail-shell");
+    if (curRailShell) {
+      curRailShell.inert = !nextExpanded;
+      if (nextExpanded) curRailShell.removeAttribute?.("inert");
+      else curRailShell.setAttribute?.("inert", "");
+    }
     const curRail = curCap.querySelector(":scope > .tl-rail-shell .tl-rail-inner");
     const nextRail = nextCap.querySelector(":scope > .tl-rail-shell .tl-rail-inner");
-    if (curRail && nextRail) patchTlRailInPlace(curRail, nextRail);
+    if (curRail && nextRail) {
+      const nextLazy = nextRail.getAttribute?.("data-lazy-turn");
+      if (nextLazy) curRail.setAttribute?.("data-lazy-turn", nextLazy);
+      else curRail.removeAttribute?.("data-lazy-turn");
+      patchTlRailInPlace(curRail, nextRail, dirtyNodes);
+    }
     return true;
   }
-  function patchTurnInPlace(curTurn, nextTurn, animateNew) {
+  function stampAssistantRawBlocks(node) {
+    if (!node || !node.classList?.contains?.("assistant")) return;
+    if (typeof node.innerHTML === "string") node._rawInnerHtml = node.innerHTML;
+    if (!node.children) return;
+    for (const ch of Array.from(node.children)) {
+      if (typeof ch.outerHTML === "string" && ch.outerHTML !== "") {
+        ch._rawOuterHtml = ch.outerHTML;
+      }
+    }
+  }
+  function patchAssistantContentInPlace(curEl, nextEl, dirtyNodes = null, animateNew = false) {
+    if (!curEl || !nextEl) return false;
+    const nextRaw = nextEl.innerHTML;
+    if (curEl._rawInnerHtml !== undefined && curEl._rawInnerHtml === nextRaw) {
+      return true;
+    }
+    const curKids = curEl.children ? Array.from(curEl.children) : null;
+    const nextKids = nextEl.children ? Array.from(nextEl.children) : null;
+    const hasOnlyElemChildren = (node, kids) => {
+      if (!kids) return false;
+      if (!node.childNodes) return true;
+      for (const n of node.childNodes) {
+        if (n.nodeType !== 1) return false;
+      }
+      return true;
+    };
+    const canBlockPatch = !!(
+      curKids && nextKids &&
+      curKids.length > 0 && nextKids.length > 0 &&
+      typeof curEl.appendChild === "function" &&
+      hasOnlyElemChildren(curEl, curKids) &&
+      hasOnlyElemChildren(nextEl, nextKids) &&
+      curKids.every((c) => typeof c.outerHTML === "string" && (c._rawOuterHtml !== undefined || c.outerHTML !== "")) &&
+      nextKids.every((c) => typeof c.outerHTML === "string" && c.outerHTML !== "")
+    );
+    if (!canBlockPatch) {
+      if (curEl.innerHTML !== nextRaw) {
+        curEl.innerHTML = nextRaw;
+        curEl._rawInnerHtml = nextRaw;
+        if (curEl.children) {
+          for (const ch of Array.from(curEl.children)) {
+            if (typeof ch.outerHTML === "string" && ch.outerHTML !== "") ch._rawOuterHtml = ch.outerHTML;
+          }
+        }
+        dirtyNodes?.push(curEl);
+      }
+      return true;
+    }
+    // Preserve completed leading blocks (paragraphs, code blocks, tables, KaTeX,
+    // Mermaid cards, images) untouched so high-frequency streaming only mutates
+    // and hydrates the trailing growing block(s).
+    let prefix = 0;
+    const prevLen = curKids.length;
+    const minLen = Math.min(prevLen, nextKids.length);
+    while (prefix < minLen) {
+      const curRaw = curKids[prefix]._rawOuterHtml !== undefined
+        ? curKids[prefix]._rawOuterHtml
+        : curKids[prefix].outerHTML;
+      const nextBlockRaw = nextKids[prefix].outerHTML;
+      if (curRaw !== nextBlockRaw) break;
+      if (curKids[prefix]._rawOuterHtml === undefined) {
+        curKids[prefix]._rawOuterHtml = nextBlockRaw;
+      }
+      prefix++;
+    }
+    if (prefix === prevLen && prefix === nextKids.length) {
+      curEl._rawInnerHtml = nextRaw;
+      return true;
+    }
+    let startIdx = prefix;
+    let streamIdx = 0;
+    // Smart in-place list growth: keep completed leading <li> items alive (zero replay)
+    // and softly float-in only newly appended <li> items.
+    if (prefix < prevLen && prefix < nextKids.length) {
+      const curList = curKids[prefix];
+      const nextList = nextKids[prefix];
+      const curTag = String(curList.tagName || "").toUpperCase();
+      const nextTag = String(nextList.tagName || "").toUpperCase();
+      if ((curTag === "UL" || curTag === "OL") && curTag === nextTag && curList.children && nextList.children && typeof curList.appendChild === "function") {
+        const curLis = Array.from(curList.children);
+        const nextLis = Array.from(nextList.children);
+        if (
+          curLis.length > 0 &&
+          nextLis.length >= curLis.length &&
+          curLis.every((li) => String(li.tagName || "").toUpperCase() === "LI") &&
+          nextLis.every((li) => String(li.tagName || "").toUpperCase() === "LI")
+        ) {
+          let liPrefix = 0;
+          while (liPrefix < curLis.length) {
+            const cRaw = curLis[liPrefix]._rawOuterHtml !== undefined ? curLis[liPrefix]._rawOuterHtml : curLis[liPrefix].outerHTML;
+            const nRaw = nextLis[liPrefix].outerHTML;
+            if (cRaw !== nRaw) break;
+            if (curLis[liPrefix]._rawOuterHtml === undefined) curLis[liPrefix]._rawOuterHtml = nRaw;
+            liPrefix++;
+          }
+          if (liPrefix > 0 || nextLis.length > curLis.length) {
+            const prevLiLen = curLis.length;
+            for (let j = prevLiLen - 1; j >= liPrefix; j--) curLis[j].remove?.();
+            for (let j = liPrefix; j < nextLis.length; j++) {
+              const nLi = nextLis[j];
+              nLi._rawOuterHtml = nLi.outerHTML;
+              curList.appendChild(nLi);
+              dirtyNodes?.push(nLi);
+              if (animateNew && j >= prevLiLen) markStreamBlockEntering(nLi, streamIdx++);
+            }
+            curList._rawOuterHtml = nextList.outerHTML;
+            startIdx = prefix + 1;
+          }
+        }
+      }
+    }
+    for (let i = prevLen - 1; i >= startIdx; i--) {
+      curKids[i].remove?.();
+    }
+    for (let i = startIdx; i < nextKids.length; i++) {
+      const nb = nextKids[i];
+      nb._rawOuterHtml = nb.outerHTML;
+      curEl.appendChild(nb);
+      dirtyNodes?.push(nb);
+      // Only float-in genuinely newly appended blocks (never replay opacity 0 on an existing growing <p>).
+      if (animateNew && i >= prevLen) {
+        markStreamBlockEntering(nb, streamIdx++);
+      }
+    }
+    curEl._rawInnerHtml = nextRaw;
+    return true;
+  }
+  function patchTurnInPlace(curTurn, nextTurn, animateNew, el = null, patchDirty = null) {
     if (!curTurn || !nextTurn || !curTurn.children || !nextTurn.children || typeof curTurn.insertBefore !== "function") return false;
+    const dirtyNodes = patchDirty?.nodes || null;
     curTurn.dataset.turnStatus = nextTurn.dataset.turnStatus || "";
     const curByKey = new Map();
+    const curByAnchor = new Map();
     for (const ch of Array.from(curTurn.children)) {
       const k = ch.dataset?.segKey || "";
-      if (k) curByKey.set(k, ch);
+      if (k && !curByKey.has(k)) curByKey.set(k, ch);
+      const ak = ch.dataset?.anchorKey || "";
+      if (ak && !curByAnchor.has(ak)) curByAnchor.set(ak, ch);
     }
     const nextChildren = Array.from(nextTurn.children);
+    const nextAnchors = new Set();
+    for (const nc of nextChildren) {
+      const nak = nc.dataset?.anchorKey || "";
+      if (nak) nextAnchors.add(nak);
+    }
     const kept = new Set();
     let cursor = curTurn.firstElementChild;
     for (const nextChild of nextChildren) {
       const k = nextChild.dataset?.segKey || "";
-      const curChild = k ? curByKey.get(k) : null;
+      const ak = nextChild.dataset?.anchorKey || "";
+      let curChild = ak ? curByAnchor.get(ak) : null;
+      if (curChild && kept.has(curChild)) curChild = null;
+      if (!curChild && k) {
+        const byK = curByKey.get(k);
+        const byKAnchor = byK?.dataset?.anchorKey || "";
+        const allowReuseByKey = !el?._animateEarlierPrepend
+          || !ak || !byKAnchor || byKAnchor === ak
+          || (k.startsWith("cap:") && byK?.classList?.contains?.("tl-capsule"));
+        if (byK && !kept.has(byK) && allowReuseByKey && (!byKAnchor || !nextAnchors.has(byKAnchor) || (ak && byKAnchor === ak))) {
+          curChild = byK;
+          if (el?._animateEarlierPrepend && ak && byKAnchor && byKAnchor !== ak) {
+            el._mutatedPrependNodes?.add?.(byK);
+          }
+        }
+      }
       if (curChild) {
         kept.add(curChild);
         if (curChild !== cursor) curTurn.insertBefore(curChild, cursor || null);
         else cursor = cursor.nextElementSibling;
+        if (curChild.dataset && nextChild.dataset) {
+          if (k) curChild.dataset.segKey = k;
+          if (ak) curChild.dataset.anchorKey = ak;
+          if (nextChild.dataset.compactKey !== undefined) curChild.dataset.compactKey = nextChild.dataset.compactKey;
+        }
         if (k === "u") {
-          // Keep user bubble / folded task brief untouched unless prompt key actually changed.
+          // Keep user bubble / folded task brief untouched unless prompt key actually changed,
+          // except smoothly auto-collapsing the startup-open task brief when first progress arrives.
           const curPk = curChild.dataset?.promptKey || curChild.querySelector?.("[data-prompt-key]")?.dataset?.promptKey || "";
           const nextPk = nextChild.dataset?.promptKey || nextChild.querySelector?.("[data-prompt-key]")?.dataset?.promptKey || "";
-          if (curPk && curPk === nextPk) continue;
+          if (curPk && curPk === nextPk) {
+            const curFold = curChild.classList?.contains?.("is-task-fold") ? curChild : curChild.querySelector?.(".msg.user.is-task-fold");
+            const nextFold = nextChild.classList?.contains?.("is-task-fold") ? nextChild : nextChild.querySelector?.(".msg.user.is-task-fold");
+            if (curFold && nextFold) {
+              const curExp = curFold.classList.contains("is-expanded");
+              const nextExp = nextFold.classList.contains("is-expanded");
+              if (curExp && !nextExp && el?._taskBriefManualState !== "expanded") {
+                curFold.classList.remove("is-expanded");
+                curFold.querySelector?.(".wd-task-fold-head")?.setAttribute?.("aria-expanded", "false");
+                clearStartupCapAfterCollapse(el, curFold);
+              }
+            }
+            continue;
+          }
           if (curChild.outerHTML !== nextChild.outerHTML) {
             curChild.replaceWith(nextChild);
             kept.delete(curChild);
             kept.add(nextChild);
+            dirtyNodes?.push(nextChild);
+            if (patchDirty) patchDirty.promptChanged = true;
           }
         } else if (k.startsWith("cap:") && curChild.classList?.contains?.("tl-capsule") && nextChild.classList?.contains?.("tl-capsule")) {
-          patchCapsuleInPlace(curChild, nextChild, animateNew);
+          if (el?._animateEarlierPrepend && curChild.classList.contains("is-expanded")) {
+            const curFirstStep = curChild.querySelector?.(".tl-rail-inner")?.firstElementChild;
+            const nextFirstStep = nextChild.querySelector?.(".tl-rail-inner")?.firstElementChild;
+            const curFK = curFirstStep?.dataset?.stepId || curFirstStep?.dataset?.groupId || "";
+            const nextFK = nextFirstStep?.dataset?.stepId || nextFirstStep?.dataset?.groupId || "";
+            if (curFK !== nextFK) {
+              el._mutatedPrependNodes?.add?.(curChild);
+            }
+          }
+          patchCapsuleInPlace(curChild, nextChild, animateNew, dirtyNodes);
         } else if (k.startsWith("cmp:") && curChild.classList?.contains?.("compact-sep") && nextChild.classList?.contains?.("compact-sep")) {
           const curOpen = !!curChild.open;
           const curSum = curChild.querySelector?.("summary.compact-sep-sum");
@@ -31175,22 +36336,43 @@
           if (curSum && nextSum && curSum.innerHTML !== nextSum.innerHTML) curSum.innerHTML = nextSum.innerHTML;
           const curBody = curChild.querySelector?.(".compact-sep-body");
           const nextBody = nextChild.querySelector?.(".compact-sep-body");
-          if (curBody && nextBody && curBody.innerHTML !== nextBody.innerHTML) curBody.innerHTML = nextBody.innerHTML;
-          if (curOpen) curChild.open = true;
-        } else if (k.startsWith("rep:") && curChild.classList?.contains?.("assistant") && nextChild.classList?.contains?.("assistant")) {
+          if (curBody && nextBody && curBody.innerHTML !== nextBody.innerHTML) {
+            curBody.innerHTML = nextBody.innerHTML;
+            dirtyNodes?.push(curBody);
+          }
+          if (curOpen) {
+            curChild._programmaticToggle = true;
+            curChild.open = true;
+            queueMicrotask(() => { curChild._programmaticToggle = false; });
+          }
+        } else if ((k.startsWith("rep:") || k.startsWith("int:")) && curChild.classList?.contains?.("assistant") && nextChild.classList?.contains?.("assistant")) {
           curChild.classList.toggle("is-interim", nextChild.classList.contains("is-interim"));
-          if (curChild.innerHTML !== nextChild.innerHTML) curChild.innerHTML = nextChild.innerHTML;
+          patchAssistantContentInPlace(curChild, nextChild, dirtyNodes, !!animateNew);
         } else if (curChild.className === nextChild.className) {
-          if (curChild.innerHTML !== nextChild.innerHTML) curChild.innerHTML = nextChild.innerHTML;
+          if (curChild.innerHTML !== nextChild.innerHTML) {
+            curChild.innerHTML = nextChild.innerHTML;
+            dirtyNodes?.push(curChild);
+          }
         } else {
           curChild.replaceWith(nextChild);
           kept.delete(curChild);
           kept.add(nextChild);
+          if (nextChild.classList?.contains?.("assistant")) stampAssistantRawBlocks(nextChild);
+          dirtyNodes?.push(nextChild);
         }
       } else {
         curTurn.insertBefore(nextChild, cursor || null);
         kept.add(nextChild);
-        if (animateNew) markNodeEntering(nextChild);
+        if (nextChild.classList?.contains?.("assistant")) stampAssistantRawBlocks(nextChild);
+        dirtyNodes?.push(nextChild);
+        if (k === "u" && patchDirty) patchDirty.promptChanged = true;
+        if (animateNew) {
+          if (nextChild.classList?.contains?.("assistant") && nextChild.children?.length >= 2) {
+            markAssistantBubbleReveal(nextChild);
+          } else {
+            markNodeEntering(nextChild);
+          }
+        }
       }
     }
     for (const ch of Array.from(curTurn.children)) {
@@ -31208,9 +36390,11 @@
     el._backfilling = false;
     el._startBackfill = null;
     const hadSkel = !!(drawOpts?.revealFromSkel && el.querySelector?.(".thread-skel"));
-    const hadStartup = !!(drawOpts?.revealFromSkel && el.id === "wd-thread" && !hadSkel && (el.querySelector?.(".wd-startup-note") || el.querySelector?.(".wd-startup-fallback")));
+    const skelOpacity = hadSkel ? captureWdSkelOpacity(el) : "";
+    const hadStartup = !!(drawOpts?.revealFromSkel && el.id === "wd-thread" && !hadSkel && !el._blocks && (el.querySelector?.(".wd-startup-note") || el.querySelector?.(".wd-startup-fallback")));
     const hadColdWait = !!(drawOpts?.revealFromSkel && el.id === "wd-thread" && (el._awaitingLoad || el.classList?.contains?.("is-switching-load")));
     const shouldReveal = hadSkel || hadStartup || hadColdWait;
+    const wasStartupBriefOpen = !!el._startupBriefAutoExpanded;
     const skipSyncScroll = !!drawOpts?.skipSyncScroll;
     const rest = el._restore;
     // Just opened: start at the latest message, unless restoring a scroll position.
@@ -31219,6 +36403,7 @@
     if (!msgs.length) {
       stopTlLiveTicker(el);
       if (el.id === "wd-thread") {
+        syncWorkerTodoUI(null);
         const ctx = resolveWorkerContext();
         if ((ctx.liveAgent && ctx.liveAgent.is_agent) || isBootingAgentWorker(ctx)) {
           renderStartupPlaceholder(el, ctx.supW?.task || "");
@@ -31233,12 +36418,14 @@
         }
       }
       clearStartupFallback(el);
+      cancelBriefAutoCollapse(el);
+      el._startupBriefAutoExpanded = false;
       el.innerHTML = `<div class="thread-empty">${empty}</div>`;
-      el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._lazyRuns = null; el._startupTermMounted = false; el._hasRunningStep = false;
+      el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._lazyRuns = null; el._startupTermMounted = false; el._hasRunningStep = false;
       if (el.id === "wd-thread") {
         el._awaitingLoad = false;
         el.classList?.remove?.("is-switching-load");
-        if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel });
+        if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
       }
       return;
     }
@@ -31260,14 +36447,18 @@
       ? (wdCtx.liveAgent?.machine || wdCtx.livePane?.machine || wdCtx.supW?.machine || wdCtx.past?.machine || "")
       : (curPaneObj?.machine || "");
     const workerHome = (state.machines || []).find((m) => m.id === workerMach)?.home || "";
+    const hasEarlier = earlierCursor(el) > 0;
     if (el.id === "wd-thread") {
-      syncWorkerTodoUI(extractWorkerTodos(msgs));
+      syncWorkerTodoUI(extractWorkerTodos(msgs, el._serverPlan || null));
       const firstUserMsg = msgs.find((x) => x && x.kind === "user" && !isCompactContinuationMsg(x));
       if (firstUserMsg) {
         const fp = parseUserParts(firstUserMsg.text);
         const fEnv = parseWorkerPromptEnvelope(fp.bodyRaw || "", { fullTask });
-        el._hasTaskBriefFold = !!(fEnv.body || fp.textHtml);
-        el._taskBriefPreview = extractCleanIntent(fEnv.body || fp.bodyRaw || "") || firstCleanThreadLine(fEnv.body || fp.bodyRaw || "") || "";
+        const isTrueInitialBrief = !hasEarlier || fEnv.isTaskBrief;
+        el._hasTaskBriefFold = !!(isTrueInitialBrief && (fEnv.body || fp.textHtml));
+        el._taskBriefPreview = isTrueInitialBrief
+          ? (extractCleanIntent(fEnv.body || fp.bodyRaw || "") || firstCleanThreadLine(fEnv.body || fp.bodyRaw || "") || "")
+          : "";
       } else {
         el._hasTaskBriefFold = false;
         el._taskBriefPreview = "";
@@ -31275,24 +36466,37 @@
       if (activeWorkerKey) syncWdSummaryBar();
     }
     const liveCtx = resolveThreadLiveContext(el);
-    const groups = groupThreadMsgs(msgs, liveCtx);
+    el._lastLiveWorking = !!liveCtx.isLiveWorking;
+    el._lastLiveWaiting = !!liveCtx.isWaiting;
+    const groups = groupThreadMsgs(msgs, { ...liveCtx, hasEarlier });
+    const hasProgress = hasTurnRealProgress(groups);
+    if (hasProgress || hasEarlier) el._hadRealProgress = true;
+    const awaitingFirstProgress = !hasEarlier && !hasProgress && !el._hadRealProgress && !!(
+      groups[0] && (groups[0].status === "active" || (el.id === "wd-thread" && isBootingAgentWorker(wdCtx)))
+    );
+    const canAutoExpandBrief = !!(awaitingFirstProgress && shouldAutoExpandStartupBrief(el, wdCtx));
+    el._startupBriefAutoExpanded = !!(canAutoExpandBrief && groups[0]?.user?.isFirstUser);
     const tlState = ensureTlState(el);
     const foldEnabled = prefs.fold();
+    // Preserve capsule open/closed/pinned state when loadEarlier shifts a prefix turn's ID
+    // (e.g. openTail() "turn-0" -> real byte-offset "turn-128") or renumbers segments.
+    migrateTlStateOnPrepend(groups, tlState);
     // Apply userPinned promotion when an active turn completes (active -> done).
     syncTlTurnTransitions(groups, tlState);
     const lazyRuns = new Map();
     el._lazyRuns = lazyRuns;
     bindLazyToolRuns(el);
 
-    const renderOpts = { fullTask, cwd: workerCwd, home: workerHome, tlState, foldEnabled, liveCtx, hasRunningStep: false, hasTimedRunningStep: false };
+    const renderOpts = { fullTask, cwd: workerCwd, home: workerHome, tlState, foldEnabled, liveCtx, awaitingFirstProgress, canAutoExpandBrief, hasRunningStep: false, hasTimedRunningStep: false };
     const wantTailGroups = typeof drawOpts?.tailGroups === "number" && drawOpts.tailGroups > 0 ? drawOpts.tailGroups : 0;
-    const useTailWindow = !!(wantTailGroups && !wasBackfilling && !el._sig && groups.length > wantTailGroups && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
-    const useProgressive = useTailWindow || !!(drawOpts?.progressive && !wasChunking && groups.length > 60 && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
+    const useTailWindow = !!(wantTailGroups && !wasBackfilling && !el._sig && !el._animateEarlierPrepend && groups.length > wantTailGroups && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
+    const useProgressive = useTailWindow || !!(drawOpts?.progressive && !wasChunking && !el._animateEarlierPrepend && groups.length > 60 && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
     if (useProgressive) {
       el._chunking = true;
       const blocks = new Array(groups.length);
       const turnIds = groups.map((g) => g.id);
       const turnDataSigs = new Array(groups.length);
+      const turnContentKeys = groups.map((g) => tlTurnContentKey(g));
       const tailCount = Math.min(groups.length, useTailWindow ? wantTailGroups : 12);
       const tailStart = Math.max(0, groups.length - tailCount);
       for (let gi = tailStart; gi < groups.length; gi++) {
@@ -31300,6 +36504,10 @@
         turnDataSigs[gi] = tlTurnDataSig(groups[gi]);
       }
       el.innerHTML = blocks.slice(tailStart).join("");
+      const lastTailTurn = el.lastElementChild;
+      if (lastTailTurn?.classList?.contains?.("turn")) {
+        for (const a of lastTailTurn.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
+      }
       el._hasRunningStep = renderOpts.hasRunningStep;
       if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
       else stopTlLiveTicker(el);
@@ -31307,31 +36515,43 @@
       if (drawOpts?.rawSig) el._tailRawSig = drawOpts.rawSig;
       let curStart = tailStart;
       let backfillStarted = false;
-      const finishAll = () => {
+      const finishAll = (opts = null) => {
         el._chunking = false;
         el._backfilling = false;
         el._startBackfill = null;
         el._fillViewportTail = null;
-        if (el._loadingEarlier) {
-          const rowHtml = `<div class="earlier-row">${esc(tx("common.loading", "加载中…"))}</div>`;
-          blocks.unshift(rowHtml);
-          turnIds.unshift("__earlier__");
-          turnDataSigs.unshift("__earlier__");
-          el.insertAdjacentHTML("afterbegin", rowHtml);
-        }
         el._sig = blocks.join("");
+        el._dataSigAll = turnDataSigs.join("\u001f");
         el._blocks = blocks;
         el._turnIds = turnIds;
         el._turnDataSigs = turnDataSigs;
+        el._turnContentKeys = turnContentKeys;
         el._last = el.lastElementChild;
+        if (!opts?.skipEarlierRowSync) {
+          const nextEarlierState = desiredEarlierRowState(el);
+          if (nextEarlierState !== "none") {
+            const scEl = scroller(el);
+            const hadRow = !!findEarlierRow(el);
+            const prevSH = scEl ? scEl.scrollHeight : 0;
+            const prevST = scEl ? scEl.scrollTop : 0;
+            const prevOA = scEl?.style ? scEl.style.overflowAnchor : "";
+            if (!hadRow && scEl?.style) scEl.style.overflowAnchor = "none";
+            syncEarlierRow(el, nextEarlierState);
+            if (!hadRow && scEl) {
+              const dh = scEl.scrollHeight - prevSH;
+              if (dh > 0.5 && (prevST > 0 || nextEarlierState === "idle")) {
+                markProgrammaticScroll(80);
+                scEl.scrollTop = prevST + dh;
+              }
+              if (scEl.style) scEl.style.overflowAnchor = prevOA;
+            }
+          }
+        }
         if (drawOpts?.cacheKey) el._renderedCacheKey = drawOpts.cacheKey;
         if (drawOpts?.rawSig) el._rawMsgsSig = drawOpts.rawSig;
         syncExpandedPrompts(el);
         hydrateRichContent(el);
-        if (el._earlierURL && !el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) {
-          const s = scroller(el);
-          if (s.scrollHeight <= s.clientHeight + 100) setTimeout(() => loadEarlier(el));
-        }
+        scheduleAutoLoadEarlier(el);
       };
       const fillViewportTail = () => {
         if (curStart <= 0 || !el._chunking) return false;
@@ -31369,13 +36589,21 @@
           syncExpandedPrompts(el);
           hydrateRichContent(el);
         }
+        // ALWAYS commit bottom scroll position BEFORE starting the reveal animation
+        // so the viewport is 100% positioned (0px jump) on the very first visible frame.
         stick(el, true);
       }
-      if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel });
+      if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
       if (!el._chunking) return;
       const prependNext = () => {
         el._chunkTimer = 0;
         if (drawOpts?.isAlive && !drawOpts.isAlive()) { el._chunking = false; el._backfilling = false; el._startBackfill = null; el._fillViewportTail = null; return; }
+        // Never mutate scrollTop or prepend above the viewport while the user's finger is touching
+        // the scroller (prevents iOS WebKit ScrollingTree scroll-offset fights & jumps).
+        if (el._wdTouchActive) {
+          el._chunkTimer = setTimeout(prependNext, 120);
+          return;
+        }
         el._backfilling = true;
         const nextStart = Math.max(0, curStart - 10);
         for (let gi = nextStart; gi < curStart; gi++) {
@@ -31384,27 +36612,68 @@
         }
         const chunkHtml = blocks.slice(nextStart, curStart).join("");
         const scEl = scroller(el);
-        const atBottom = !scEl || (scEl.scrollHeight - scEl.scrollTop - scEl.clientHeight <= 80);
+        const distBot = scEl ? (scEl.scrollHeight - scEl.scrollTop - scEl.clientHeight) : 0;
+        // Strict bottom check (<=2px): if the user already nudged upward (even 10-50px),
+        // preserve their exact visual anchor instead of yanking them back to bottom.
+        const atBottom = !scEl || (el._trackedAtBottom !== false && distBot <= 2);
         const prevSH = scEl ? scEl.scrollHeight : 0;
         const prevST = scEl ? scEl.scrollTop : 0;
+        const prependAnchors = !atBottom && scEl ? capturePrependAnchors(el, scEl) : null;
+        const nearTop = !atBottom && scEl && prevST <= Math.max(160, (scEl.clientHeight || 0) * 0.5);
         const prevOA = scEl?.style ? scEl.style.overflowAnchor : "";
         if (scEl?.style) scEl.style.overflowAnchor = "none";
-        el.insertAdjacentHTML("afterbegin", chunkHtml);
+        let prependedNodes = null;
+        if (nearTop) {
+          prependedNodes = parseHtmlNodes(chunkHtml);
+          if (prependedNodes && typeof el.insertBefore === "function") {
+            const firstRow = findEarlierRow(el);
+            const ref = firstRow ? firstRow.nextElementSibling : el.firstElementChild;
+            for (const n of prependedNodes) el.insertBefore(n, ref || null);
+          } else {
+            prependedNodes = null;
+            el.insertAdjacentHTML("afterbegin", chunkHtml);
+          }
+        } else {
+          el.insertAdjacentHTML("afterbegin", chunkHtml);
+        }
+        let syncedEarlierAtomically = false;
+        if (nextStart <= 0) {
+          const nextEarlierState = desiredEarlierRowState(el);
+          if (nextEarlierState !== "none") {
+            syncEarlierRow(el, nextEarlierState);
+            syncedEarlierAtomically = true;
+          }
+        }
         if (scEl) {
           markProgrammaticScroll(80);
           if (atBottom) {
             scEl.scrollTop = scEl.scrollHeight;
           } else {
-            const dh = scEl.scrollHeight - prevSH;
-            if (Math.abs(dh) > 0.5) scEl.scrollTop = prevST + dh;
+            let compensated = false;
+            if (prependAnchors && prependAnchors.length) {
+              const resolved = resolvePrependAnchor(el, scEl, prependAnchors);
+              if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof scEl.getBoundingClientRect === "function") {
+                const nextRelTop = resolved.node.getBoundingClientRect().top - scEl.getBoundingClientRect().top;
+                const delta = nextRelTop - resolved.anchor.relTop;
+                if (Math.abs(delta) > 0.5) scEl.scrollTop = Math.max(0, prevST + delta);
+                compensated = true;
+              }
+            }
+            if (!compensated) {
+              const dh = scEl.scrollHeight - prevSH;
+              if (Math.abs(dh) > 0.5) scEl.scrollTop = prevST + dh;
+            }
           }
           if (scEl.style) scEl.style.overflowAnchor = prevOA;
+        }
+        if (prependedNodes) {
+          for (const n of prependedNodes) markNodeEarlierEntering(n);
         }
         curStart = nextStart;
         if (curStart > 0) {
           el._chunkTimer = setTimeout(prependNext, 32);
         } else {
-          finishAll();
+          finishAll({ skipEarlierRowSync: syncedEarlierAtomically });
         }
       };
       const startBackfill = () => {
@@ -31418,102 +36687,302 @@
       if (!drawOpts?.deferBackfill) {
         backfillStarted = true;
         el._backfilling = true;
-        el._chunkTimer = setTimeout(prependNext, shouldReveal ? 200 : 32);
+        el._chunkTimer = setTimeout(prependNext, shouldReveal ? (el._revealBackfillDelay || 280) : 32);
       }
       return;
     }
 
     const blocks = groups.map((g) => renderTurnBlock(g, msgs, el, renderOpts));
     const turnIds = groups.map((g) => g.id);
-    const turnDataSigs = groups.map((g) => tlTurnDataSig(g));
-    if (el._loadingEarlier) {
-      blocks.unshift(`<div class="earlier-row">${esc(tx("common.loading", "加载中…"))}</div>`);
-      turnIds.unshift("__earlier__");
-      turnDataSigs.unshift("__earlier__");
-    }
+    const turnDataSigs = groups.map((g) => tlTurnDataSig(g) + (awaitingFirstProgress && g.isLastTurn ? "|boot" : ""));
+    const turnContentKeys = groups.map((g) => tlTurnContentKey(g));
     const sig = blocks.join("");
     const dataSigAll = turnDataSigs.join("\u001f");
     el._hasRunningStep = renderOpts.hasRunningStep;
     if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
     else stopTlLiveTicker(el);
-    if (sig === el._sig || (el._dataSigAll && dataSigAll === el._dataSigAll && el._turnIds?.length === turnIds.length)) {
+    if ((sig === el._sig || (el._dataSigAll && dataSigAll === el._dataSigAll && el._turnIds?.length === turnIds.length))
+        && !el._animateEarlierPrepend) {
       el._sig = sig;
       el._blocks = blocks;
+      el._turnContentKeys = turnContentKeys;
+      if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
       return;
     }
     const old = el._blocks;
     const oldIds = el._turnIds;
     const oldDataSigs = el._turnDataSigs;
+    const oldKeys = el._turnContentKeys;
     el._sig = sig;
     el._dataSigAll = dataSigAll;
     if (drawOpts?.rawSig) { el._rawMsgsSig = drawOpts.rawSig; el._tailRawSig = drawOpts.rawSig; }
     if (drawOpts?.cacheKey) el._tailCacheKey = drawOpts.cacheKey;
-    const canPatchInPlace = !!(
+    const turnNodes = getThreadTurnNodes(el);
+    const domMatchesOld = !!(
       old && oldIds && oldDataSigs &&
-      el.children.length === old.length &&
-      el.lastElementChild === el._last &&
+      turnNodes.length === old.length &&
+      (old.length === 0 || turnNodes[old.length - 1] === el._last)
+    );
+    const canPatchInPlace = !!(
+      !el._animateEarlierPrepend &&
+      domMatchesOld &&
       turnIds.length >= oldIds.length &&
       oldIds.every((id, idx) => turnIds[idx] === id)
     );
     let didIncrementalAppend = false;
+    let didPrependPatch = false;
+    let hydrateTargets = null; // null => full container hydrateRichContent(el)
+    let promptsDirty = true;
     if (canPatchInPlace && typeof document.createElement === "function") {
       // Patch only turns whose underlying message/status data actually changed,
       // reconciling inside each turn by segment/capsule/step key so existing nodes
       // never flash or replay motion, and live->done CoT collapse glides smoothly (#t21066).
+      hydrateTargets = [];
+      promptsDirty = false;
+      const patchDirty = { nodes: hydrateTargets, promptChanged: false };
       for (let j = 0; j < old.length; j++) {
         if (oldDataSigs[j] === turnDataSigs[j]) continue;
-        const tpl = document.createElement("template");
-        tpl.innerHTML = blocks[j];
-        const nextNode = tpl.content?.firstElementChild;
-        if (nextNode && el.children[j]) {
+        const nextNodes = parseHtmlNodes(blocks[j]);
+        const nextNode = nextNodes?.[0];
+        if (nextNode && turnNodes[j]) {
           didIncrementalAppend = true;
-          if (!patchTurnInPlace(el.children[j], nextNode, true)) {
-            el.children[j].replaceWith(nextNode);
+          if (!patchTurnInPlace(turnNodes[j], nextNode, true, el, patchDirty)) {
+            turnNodes[j].replaceWith(nextNode);
+            for (const a of nextNode.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
+            hydrateTargets.push(nextNode);
+            promptsDirty = true;
           }
         }
       }
+      if (patchDirty.promptChanged) promptsDirty = true;
       if (blocks.length > old.length) {
         didIncrementalAppend = true;
-        const tpl = document.createElement("template");
-        tpl.innerHTML = blocks.slice(old.length).join("");
-        const appended = tpl.content ? Array.from(tpl.content.children || []) : [];
-        if (appended.length && typeof el.appendChild === "function") {
+        const appended = parseHtmlNodes(blocks.slice(old.length).join(""));
+        if (appended && appended.length && typeof el.appendChild === "function") {
           for (const node of appended) {
+            for (const a of node.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
             el.appendChild(node);
-            markNodeEntering(node);
+            hydrateTargets.push(node);
+            const multiAsst = node.classList?.contains?.("turn") && node.children?.length
+              ? Array.from(node.children).filter((c) => c.classList?.contains?.("assistant") && c.children?.length >= 2)
+              : [];
+            if (multiAsst.length && node.children.length <= 3) {
+              for (const seg of Array.from(node.children)) {
+                if (seg.classList?.contains?.("assistant") && seg.children?.length >= 2) {
+                  markAssistantBubbleReveal(seg);
+                } else {
+                  markNodeEntering(seg);
+                }
+              }
+            } else {
+              markNodeEntering(node);
+            }
           }
+          promptsDirty = true;
         } else {
           el.insertAdjacentHTML("beforeend", blocks.slice(old.length).join(""));
+          hydrateTargets = null;
+          promptsDirty = true;
         }
       }
-    } else if (old && el.children.length === old.length && el.lastElementChild === el._last) {
-      let k = 0;
-      while (k < old.length && k < blocks.length && old[k] === blocks[k]) k++;
-      while (el.children.length > k) el.lastElementChild.remove();
-      el.insertAdjacentHTML("beforeend", blocks.slice(k).join(""));
-    } else {
-      el.innerHTML = sig;
+      if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+    } else if (domMatchesOld && oldKeys && old.length > 0 && blocks.length >= old.length && typeof el.insertBefore === "function") {
+      // Suffix-preserving prepend reconciliation: keep existing turn DOM nodes alive
+      // (zero replay on existing turns, exact anchor stability) and softly animate only
+      // the newly prepended historical turns.
+      let suffixMatched = 0;
+      let oi = oldKeys.length - 1;
+      let ni = turnContentKeys.length - 1;
+      while (oi >= 0 && ni >= 0 && oldKeys[oi] === turnContentKeys[ni]) {
+        suffixMatched++;
+        oi--;
+        ni--;
+      }
+      let tailPatched = false;
+      if (suffixMatched === 0 && el._animateEarlierPrepend && oldKeys.length >= 2 && turnContentKeys.length > oldKeys.length) {
+        oi = oldKeys.length - 2;
+        ni = turnContentKeys.length - 2;
+        while (oi >= 0 && ni >= 0 && oldKeys[oi] === turnContentKeys[ni]) {
+          suffixMatched++;
+          oi--;
+          ni--;
+        }
+        if (suffixMatched > 0) tailPatched = true;
+      }
+      const oldPrefixLen = oldKeys.length - suffixMatched - (tailPatched ? 1 : 0);
+      const newPrefixLen = turnContentKeys.length - suffixMatched - (tailPatched ? 1 : 0);
+      if (suffixMatched > 0 && newPrefixLen > oldPrefixLen && oldPrefixLen <= 1) {
+        const newPrefixNodes = parseHtmlNodes(blocks.slice(0, newPrefixLen).join(""));
+        if (newPrefixNodes && newPrefixNodes.length) {
+          didPrependPatch = true;
+          const refNode = turnNodes[oldPrefixLen] || null;
+          if (oldPrefixLen === 1 && turnNodes[0]) {
+            if (el._animateEarlierPrepend) {
+              el._mutatedPrependNodes?.add?.(turnNodes[0]);
+              if (oldIds?.[0]) el._mutatedPrependTurnIds?.add?.(oldIds[0]);
+              if (turnNodes[0].dataset?.turnId) el._mutatedPrependTurnIds?.add?.(turnNodes[0].dataset.turnId);
+              const mergedTurnId = turnIds[newPrefixLen - 1];
+              if (mergedTurnId) el._mutatedPrependTurnIds?.add?.(mergedTurnId);
+            }
+            turnNodes[0].remove?.();
+          }
+          for (const node of newPrefixNodes) {
+            el.insertBefore(node, refNode);
+          }
+          for (let s = 0; s < suffixMatched; s++) {
+            const oldIdx = oldPrefixLen + s;
+            const newIdx = newPrefixLen + s;
+            const curNode = turnNodes[oldIdx];
+            if (!curNode || old[oldIdx] === blocks[newIdx]) continue;
+            const nextNode = parseHtmlNodes(blocks[newIdx])?.[0];
+            if (nextNode) {
+              if (curNode.dataset && nextNode.dataset) curNode.dataset.turnId = nextNode.dataset.turnId || "";
+              if (!patchTurnInPlace(curNode, nextNode, false, el)) {
+                curNode.replaceWith(nextNode);
+              }
+            }
+          }
+          if (tailPatched) {
+            const lastCur = turnNodes[oldKeys.length - 1];
+            const lastNext = parseHtmlNodes(blocks[blocks.length - 1])?.[0];
+            if (lastCur && lastNext) {
+              if (lastCur.dataset && lastNext.dataset) lastCur.dataset.turnId = lastNext.dataset.turnId || "";
+              if (!patchTurnInPlace(lastCur, lastNext, false, el)) lastCur.replaceWith(lastNext);
+            }
+          }
+          if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+          if (el._animateEarlierPrepend) {
+            for (const node of newPrefixNodes) markNodeEarlierEntering(node);
+          }
+        }
+      } else if (el._animateEarlierPrepend && oldKeys.length === 1 && turnNodes[0]) {
+        // Single coarse turn prepend: keep turnNodes[0] and its surviving inner
+        // [data-anchor-key] blocks alive in place instead of tearing down innerHTML.
+        const lastNext = parseHtmlNodes(blocks[blocks.length - 1])?.[0];
+        const curTurn = turnNodes[0];
+        const curKids = curTurn.children ? Array.from(curTurn.children) : [];
+        const nextKids = lastNext?.children ? Array.from(lastNext.children) : [];
+        let canReuseSingle = !!(lastNext && curKids.length && nextKids.length);
+        if (canReuseSingle && blocks.length > 1) {
+          const curAnchors = new Set();
+          for (const ch of curKids) if (ch.dataset?.anchorKey) curAnchors.add(ch.dataset.anchorKey);
+          canReuseSingle = curAnchors.size > 0 && nextKids.some((ch) => ch.dataset?.anchorKey && curAnchors.has(ch.dataset.anchorKey));
+        }
+        if (canReuseSingle) {
+          el._mutatedPrependNodes?.add?.(curTurn);
+          if (oldIds?.[0]) el._mutatedPrependTurnIds?.add?.(oldIds[0]);
+          if (curTurn.dataset?.turnId) el._mutatedPrependTurnIds?.add?.(curTurn.dataset.turnId);
+          if (lastNext?.dataset?.turnId) el._mutatedPrependTurnIds?.add?.(lastNext.dataset.turnId);
+          const prefixNodes = blocks.length > 1 ? parseHtmlNodes(blocks.slice(0, blocks.length - 1).join("")) : null;
+          if (curTurn.dataset && lastNext.dataset) curTurn.dataset.turnId = lastNext.dataset.turnId || "";
+          if (patchTurnInPlace(curTurn, lastNext, false, el)) {
+            didPrependPatch = true;
+            if (prefixNodes && prefixNodes.length) {
+              for (const node of prefixNodes) {
+                el.insertBefore(node, curTurn);
+                markNodeEarlierEntering(node);
+              }
+            }
+            if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+          }
+        }
+      }
+    }
+    if (!canPatchInPlace && !didPrependPatch) {
+      if (el._animateEarlierPrepend && oldKeys?.length && turnNodes[0]) {
+        const oldFirstIdxInNew = turnContentKeys.length - oldKeys.length;
+        if (oldFirstIdxInNew < 0 || oldKeys[0] !== turnContentKeys[oldFirstIdxInNew]) {
+          el._mutatedPrependNodes?.add?.(turnNodes[0]);
+          if (oldIds?.[0]) el._mutatedPrependTurnIds?.add?.(oldIds[0]);
+          if (turnNodes[0].dataset?.turnId) el._mutatedPrependTurnIds?.add?.(turnNodes[0].dataset.turnId);
+          if (oldFirstIdxInNew >= 0 && turnIds[oldFirstIdxInNew]) el._mutatedPrependTurnIds?.add?.(turnIds[oldFirstIdxInNew]);
+        }
+      }
+      if (old && turnNodes.length === old.length && (old.length === 0 || turnNodes[old.length - 1] === el._last)) {
+        let k = 0;
+        while (k < old.length && k < blocks.length && old[k] === blocks[k]) k++;
+        for (let i = turnNodes.length - 1; i >= k; i--) turnNodes[i].remove?.();
+        el.insertAdjacentHTML("beforeend", blocks.slice(k).join(""));
+        if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+      } else {
+        const curRow = findEarlierRow(el);
+        const earlierState = el._deferEarlierRowSync
+          ? (curRow ? (curRow.classList?.contains?.("is-loading") ? "loading" : curRow.classList?.contains?.("is-leaving") ? "leaving" : "idle") : desiredEarlierRowState(el))
+          : desiredEarlierRowState(el);
+        const earlierHtml = earlierState !== "none" ? earlierRowHTML(earlierState) : "";
+        el.innerHTML = earlierHtml + sig;
+      }
+      const isEarlyFirstStep = !hasEarlier
+        && groups.length === 1
+        && !!groups[0]?.user?.isFirstUser
+        && groups[0].replies.length === 0
+        && groups[0].segments.length === 1
+        && groups[0].segments[0].kind === "steps"
+        && groups[0].segments[0].steps.length <= 3;
+      if (wasStartupBriefOpen && !awaitingFirstProgress && !skipSyncScroll && isEarlyFirstStep && el._taskBriefManualState == null) {
+        scheduleStartupBriefAutoCollapse(el);
+      }
+      const lastTurn = el.lastElementChild;
+      if (lastTurn?.classList?.contains?.("turn")) {
+        for (const a of lastTurn.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
+      }
     }
     el._blocks = blocks;
     el._turnIds = turnIds;
     el._turnDataSigs = turnDataSigs;
+    el._turnContentKeys = turnContentKeys;
     el._last = el.lastElementChild;
+    const reconnectAnchor = el._pendingReconnectAnchor;
+    el._pendingReconnectAnchor = null;
     if (skipSyncScroll) return;
-    syncExpandedPrompts(el);
-    hydrateRichContent(el);
-    if (rest && !rest.atBottom) {
-      restoreSimpleScroll(scroller(el), rest);
-      if (msgs.length && !el.querySelector(".thread-skel")) el._restore = null;
+    if (promptsDirty) syncExpandedPrompts(el);
+    if (hydrateTargets === null) {
+      hydrateRichContent(el);
+    } else if (hydrateTargets.length) {
+      hydrateRichNodes(el, hydrateTargets);
     } else {
-      stick(el, was, { smooth: didIncrementalAppend && !shouldReveal });
+      reconcileThreadScrollPinFor(el);
     }
-    if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel });
+    if (!el._skipAutoStick) {
+      if (rest && !rest.atBottom) {
+        restoreSimpleScroll(scroller(el), rest);
+        if (msgs.length && !el.querySelector(".thread-skel")) el._restore = null;
+      } else if (was) {
+        stick(el, was, { smooth: didIncrementalAppend && !shouldReveal });
+      } else if (reconnectAnchor && reconnectAnchor.anchors?.length) {
+        const s = scroller(el);
+        if (s) {
+          const resolved = resolvePrependAnchor(el, s, reconnectAnchor.anchors);
+          let compensatedByAnchor = false;
+          if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof s.getBoundingClientRect === "function") {
+            const nextRelTop = resolved.node.getBoundingClientRect().top - s.getBoundingClientRect().top;
+            const delta = nextRelTop - resolved.anchor.relTop;
+            compensatedByAnchor = true;
+            if (Math.abs(delta) > 0.5) {
+              const prevOA = s.style ? s.style.overflowAnchor : "";
+              if (s.style) s.style.overflowAnchor = "none";
+              markProgrammaticScroll(120);
+              s.scrollTop = Math.max(0, reconnectAnchor.prevST + delta);
+              if (s.style) s.style.overflowAnchor = prevOA;
+            }
+          }
+          armThreadAnchorPin(el, {
+            anchors: reconnectAnchor.anchors,
+            lastWrittenST: s.scrollTop,
+            baseSH: s.scrollHeight,
+            baseST: s.scrollTop,
+            allowSHFallback: !compensatedByAnchor,
+            commitTurnCount: getThreadTurnNodes(el).length,
+          });
+        }
+      } else if (el._scrollPin?.mode === "anchor") {
+        reconcileThreadScrollPin(el);
+      }
+    }
+    if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
     // Too short to scroll, with more before it: there is no top to scroll
-    // to, so bring the earlier page in now.
-    if (el._earlierURL && !el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) {
-      const s = scroller(el);
-      if (s.scrollHeight <= s.clientHeight + 100) setTimeout(() => loadEarlier(el));
-    }
+    // to, so bring the earlier page in now (coalesced per generation).
+    scheduleAutoLoadEarlier(el);
   }
 
   // ───────────────────────────── worker timeline & CoT renderers
@@ -31531,31 +37000,111 @@
         lazyTurns: new Map(),
         lazyEarlier: new Map(),
         prevStepCounts: new Map(),
+        capStepFingerprints: new Map(),
       };
     }
+    if (!el._tlState.capStepFingerprints) el._tlState.capStepFingerprints = new Map();
     return el._tlState;
   }
+  function tlRawStepSig(item) {
+    const m = item?.msg;
+    if (!m) return "";
+    if (m.step_id) return "sid:" + m.step_id;
+    return `${m.kind || ""}|${m.started_at || 0}|${m.name || ""}|${String(m.text || m.input || "").slice(0, 48)}`;
+  }
+  function migrateTlStateOnPrepend(turns, st) {
+    if (!st || !Array.isArray(turns)) return;
+    const prevFp = st.capStepFingerprints;
+    if (prevFp && prevFp.size > 0) {
+      const curKeys = new Set();
+      for (const t of turns) {
+        if (t?.id) curKeys.add(t.id);
+        for (const seg of t?.segments || []) {
+          if (seg?.kind === "steps") curKeys.add(seg.segKey || t.id);
+        }
+      }
+      const missingKeys = [];
+      for (const k of prevFp.keys()) {
+        if (curKeys.has(k)) continue;
+        if (st.openTurnIds.has(k) || st.closedTurnIds.has(k) || st.pinnedTurnIds.has(k) || st.activeTurnIds.has(k)) {
+          missingKeys.push(k);
+        }
+      }
+      if (missingKeys.length) {
+        const stepOwner = new Map();
+        for (const t of turns) {
+          for (const seg of t?.segments || []) {
+            if (seg?.kind !== "steps" || !Array.isArray(seg.steps)) continue;
+            const segKey = seg.segKey || t.id;
+            const target = { segKey, turnId: t.id };
+            for (const item of seg.steps) {
+              const sSig = tlRawStepSig(item);
+              if (sSig && !stepOwner.has(sSig)) stepOwner.set(sSig, target);
+            }
+          }
+        }
+        const moveSetKey = (set, from, to) => {
+          if (set && from && to && from !== to && set.has(from)) {
+            set.delete(from);
+            set.add(to);
+          }
+        };
+        for (const oldKey of missingKeys) {
+          const fp = prevFp.get(oldKey);
+          const match = (fp?.last && stepOwner.get(fp.last)) || (fp?.first && stepOwner.get(fp.first)) || null;
+          if (!match) continue;
+          moveSetKey(st.openTurnIds, oldKey, match.segKey);
+          moveSetKey(st.closedTurnIds, oldKey, match.segKey);
+          moveSetKey(st.pinnedTurnIds, oldKey, match.segKey);
+          moveSetKey(st.activeTurnIds, oldKey, match.segKey);
+          if (fp?.turnId && match.turnId && fp.turnId !== match.turnId) {
+            moveSetKey(st.pinnedTurnIds, fp.turnId, match.turnId);
+            moveSetKey(st.activeTurnIds, fp.turnId, match.turnId);
+          }
+          if (st.prevStepCounts?.has?.(oldKey) && !st.prevStepCounts.has(match.segKey)) {
+            st.prevStepCounts.set(match.segKey, st.prevStepCounts.get(oldKey));
+            st.prevStepCounts.delete(oldKey);
+          }
+        }
+      }
+    }
+    const nextFp = new Map();
+    for (const t of turns) {
+      for (const seg of t?.segments || []) {
+        if (seg?.kind !== "steps" || !Array.isArray(seg.steps) || !seg.steps.length) continue;
+        const segKey = seg.segKey || t.id;
+        nextFp.set(segKey, {
+          turnId: t.id,
+          first: tlRawStepSig(seg.steps[0]),
+          last: tlRawStepSig(seg.steps[seg.steps.length - 1]),
+        });
+      }
+    }
+    st.capStepFingerprints = nextFp;
+  }
   function resolveThreadLiveContext(el) {
-    if (!el) return { isWorking: false, isLiveWorking: false, liveTail: "" };
+    if (!el) return { isWorking: false, isLiveWorking: false, isWaiting: false, liveTail: "" };
     if (el.id === "wd-thread") {
       const ctx = resolveWorkerContext();
       const activePane = ctx.liveAgent || (!ctx.past ? ctx.livePane : null);
-      if (!activePane) return { isWorking: false, isLiveWorking: false, liveTail: "" };
+      if (!activePane) return { isWorking: false, isLiveWorking: false, isWaiting: false, liveTail: "" };
       const st = resolveEffectiveWorkerStatus(ctx.supW, activePane);
       const liveStreamWorking = wdLastLive?.status === "working";
       const isWorking = st === "working" || st === "starting" || liveStreamWorking;
+      const isWaiting = !isWorking && (st === "waiting" || wdLastLive?.status === "waiting");
       const liveTail = isWorking && liveStreamWorking ? String(wdLastLive.tail || "") : "";
-      return { isWorking, isLiveWorking: isWorking, liveTail };
+      return { isWorking, isLiveWorking: isWorking, isWaiting, liveTail };
     }
     if (el.id === "thread" && current) {
       const curAgent = find(current);
-      if (!curAgent) return { isWorking: false, isLiveWorking: false, liveTail: "" };
+      if (!curAgent) return { isWorking: false, isLiveWorking: false, isWaiting: false, liveTail: "" };
       const liveStreamWorking = lastLive?.status === "working";
       const isWorking = curAgent.status === "working" || curAgent.status === "starting" || liveStreamWorking;
+      const isWaiting = !isWorking && (curAgent.status === "waiting" || lastLive?.status === "waiting");
       const liveTail = isWorking && liveStreamWorking ? String(lastLive.tail || "") : "";
-      return { isWorking, isLiveWorking: isWorking, liveTail };
+      return { isWorking, isLiveWorking: isWorking, isWaiting, liveTail };
     }
-    return { isWorking: false, isLiveWorking: false, liveTail: "" };
+    return { isWorking: false, isLiveWorking: false, isWaiting: false, liveTail: "" };
   }
   function syncTlTurnTransitions(turns, st) {
     const nextActive = new Set();
@@ -31579,9 +37128,22 @@
     }
     st.activeTurnIds = nextActive;
   }
+  function tlTurnContentKey(turn) {
+    if (!turn) return "";
+    const u = turn.user?.msg;
+    const uKey = u ? `u:${u.turn_id || ""}:${(u.text || "").length}:${String(u.text || "").slice(0, 64)}` : "";
+    const raw = turn.rawItems || [];
+    let rKey = "";
+    for (let i = 0; i < raw.length; i++) {
+      const m = raw[i]?.msg;
+      if (!m) continue;
+      rKey += `|${m.kind}:${m.turn_id || ""}:${m.step_id || ""}:${m.name || ""}:${(m.text || "").length}:${String(m.text || "").slice(0, 32)}:${(m.output || "").length}`;
+    }
+    return `${uKey}#${raw.length}#${tlHash32(rKey)}`;
+  }
   function tlTurnDataSig(turn) {
     try {
-      const segSig = (turn.segments || []).map((s) => `${s.kind}:${s.segKey || ""}:${s.status || ""}:${s.steps ? s.steps.length : 1}`).join(",");
+      const segSig = (turn.segments || []).map((s) => `${s.kind}:${s.segKey || ""}:${s.status || ""}:${s.waiting ? "w" : ""}:${s.steps ? s.steps.length : 1}`).join(",");
       const parts = [turn.id, turn.status, segSig, turn.user ? `${turn.user.index}:${turn.user.msg.text || ""}` : ""];
       for (const it of turn.rawItems) {
         const m = it.msg;
@@ -31614,6 +37176,17 @@
     return rawName || tx("tl.verbTool", "调用");
   }
   function tlFormatDurMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n < 50) return "";
+    const sec = n / 1000;
+    if (sec < 10) return sec.toFixed(1) + "s";
+    const rounded = Math.round(sec);
+    if (rounded < 60) return rounded + "s";
+    const m = Math.floor(rounded / 60);
+    const s = rounded % 60;
+    return `${m}m ${s < 10 ? "0" : ""}${s}s`;
+  }
+  function tlFormatCompactDurMs(ms) {
     const n = Number(ms);
     if (!Number.isFinite(n) || n < 50) return "";
     const sec = n / 1000;
@@ -31891,7 +37464,7 @@
     }
     return null;
   }
-  function buildTlStep(rawItem, turn, stepIdx, isLastInTurn, liveCtx, renderOpts, segActive = turn.status === "active") {
+  function buildTlStep(rawItem, turn, stepIdx, isLastInTurn, liveCtx, renderOpts, segActive = turn.status === "active", segWaiting = false) {
     const m = rawItem.msg;
     const stepId = m.step_id || `${turn.id}:s${stepIdx}:${m.kind}:${tlHash32((m.name || "") + "|" + (m.input || m.text || "").slice(0, 64))}`;
     if (rawItem.asNote) {
@@ -31934,7 +37507,7 @@
     const v = normalizeToolView(m);
     const category = m.category || tlInferCategory(v.name, v.isSubagent);
     const error = !!(v.error || m.status === "error");
-    const running = !error && segActive && (m.status === "running" || (!v.output && !m.status && !m.diff && isLastInTurn));
+    const running = !error && segActive && (m.status === "running" || (!segWaiting && !v.output && !m.status && !m.diff && isLastInTurn));
     const startedAt = Number(m.started_at) || 0;
     const durationMs = Number(m.duration_ms) || 0;
     if (running) {
@@ -32006,21 +37579,29 @@
     return tx("tl.phaseWork", "正在推进");
   }
   function tlSemanticCounts(steps) {
-    let inspect = 0, edits = 0, cmds = 0, subagents = 0, thoughts = 0;
+    let inspect = 0, edits = 0, cmds = 0, subagents = 0, otherTools = 0, thoughts = 0, notes = 0;
     for (const s of steps) {
       if (s.kind === "thought") { thoughts++; continue; }
+      if (s.kind === "note") { notes++; continue; }
       if (s.kind !== "tool") continue;
       if (s.category === "read" || s.category === "search" || s.category === "web") inspect++;
       else if (s.category === "edit") edits++;
       else if (s.category === "command") cmds++;
       else if (s.category === "subagent") subagents++;
+      else otherTools++;
     }
     const parts = [];
-    if (inspect > 0) parts.push(inspect === 1 ? tx("tl.countReadOne", "查阅 1 个文件") : tx("tl.countRead", "查阅 {n} 个文件", { n: inspect }));
-    if (edits > 0) parts.push(edits === 1 ? tx("tl.countEditOne", "修改 1 处") : tx("tl.countEdit", "修改 {n} 处", { n: edits }));
-    if (cmds > 0) parts.push(cmds === 1 ? tx("tl.countCmdOne", "运行 1 次命令") : tx("tl.countCmd", "运行 {n} 次命令", { n: cmds }));
-    if (subagents > 0) parts.push(tx("tl.countSubagent", "协同 {n} 个子任务", { n: subagents }));
-    if (!parts.length && thoughts > 0) return tx("tl.countThoughtFallback", "分析上下文");
+    if (inspect > 0) parts.push(inspect === 1 ? tx("tl.countReadOne", "读 1 文件") : tx("tl.countRead", "读 {n} 文件", { n: inspect }));
+    if (edits > 0) parts.push(edits === 1 ? tx("tl.countEditOne", "改 1 处") : tx("tl.countEdit", "改 {n} 处", { n: edits }));
+    if (cmds > 0) parts.push(cmds === 1 ? tx("tl.countCmdOne", "运行 1 命令") : tx("tl.countCmd", "运行 {n} 命令", { n: cmds }));
+    if (subagents > 0) parts.push(subagents === 1 ? tx("tl.countSubagentOne", "1 子任务") : tx("tl.countSubagent", "{n} 子任务", { n: subagents }));
+    if (!parts.length && otherTools > 0) {
+      parts.push(otherTools === 1 ? tx("tl.countToolOne", "调用 1 次工具") : tx("tl.countTool", "调用 {n} 次工具", { n: otherTools }));
+    }
+    if (!parts.length) {
+      if (thoughts > 0) parts.push(tx("tl.countThoughtFallback", "分析上下文"));
+      if (notes > 0) parts.push(notes === 1 ? tx("tl.countNoteOne", "1 条过程说明") : tx("tl.countNote", "{n} 条过程说明", { n: notes }));
+    }
     const sep = curLang() === "en" ? ", " : "、";
     return parts.join(sep);
   }
@@ -32167,8 +37748,7 @@
         bodyHtml = `<div class="tool-panel-sec"><div class="tool-panel-sec-h"><span>${esc(tx("detail.toolArgs", "参数"))}</span></div><pre class="tl-pre is-wrap">${esc(step.detail)}</pre></div>`
           + (step.output ? `<div class="tool-panel-sec"><div class="tool-panel-sec-h"><span>${esc(tx("detail.toolOutput", "输出"))}</span></div><pre class="tl-pre is-wrap">${esc(step.output)}</pre></div>` : "");
       } else if (step.output) {
-        const wrapCls = step.category === "search" || step.category === "web" || step.category === "other" ? " is-wrap" : "";
-        bodyHtml = `<pre class="tl-pre${wrapCls}">${esc(step.output)}</pre>`;
+        bodyHtml = `<pre class="tl-pre is-wrap">${esc(step.output)}</pre>`;
       }
       const headCmd = step.cmd || step.target || step.rawName;
       detailHtml = `<div class="tl-detail"><div class="tool-panel${step.error ? " is-err" : ""}">`
@@ -32189,9 +37769,9 @@
       + (step.target ? `<span class="${targetCls}"${step.fullTarget && step.fullTarget !== step.target ? ` title="${esc(step.fullTarget)}"` : ""}>${esc(step.target)}</span>` : "")
       + badgeHtml + durHtml + tlChevronSvg()
       + `</div>${whisperHtml}</div>`
-      + `</summary>${detailHtml}</details></div>`;
+      + `</summary><div class="tl-det-shell"><div class="tl-det-clip">${detailHtml}</div></div></details></div>`;
   }
-  function renderTurnTimelineSegment(turn, steps, segKey, tlState, foldEnabled, segStatus = turn.status) {
+  function renderTurnTimelineSegment(turn, steps, segKey, tlState, foldEnabled, segStatus = turn.status, anchorKey = "", segWaiting = false) {
     if (!steps.length) return "";
     const errCount = steps.filter((s) => s.error).length;
     const sumDurMs = steps.reduce((acc, s) => acc + (s.durationMs > 0 ? s.durationMs : 0), 0);
@@ -32210,10 +37790,10 @@
 
       const durStr = tlFormatDurMs(sumDurMs);
       let summaryText = "";
-      if (durStr && countsText) summaryText = tx("tl.doneSummaryWithDur", "已完成 · 思考 {dur} · {counts}", { dur: durStr, counts: countsText });
-      else if (durStr) summaryText = tx("tl.doneSummaryDurOnly", "已完成 · 思考 {dur}", { dur: durStr });
-      else if (countsText) summaryText = tx("tl.doneSummaryCountsOnly", "已完成 · {counts}", { counts: countsText });
-      else summaryText = `${tx("tl.donePrefix", "已完成")} · ${tx("tl.doneStepsOnly", "执行 {n} 步", { n: steps.length })}`;
+      if (durStr && countsText) summaryText = tx("tl.doneSummaryWithDur", "思考 {dur} · {counts}", { dur: durStr, counts: countsText });
+      else if (durStr) summaryText = tx("tl.doneSummaryDurOnly", "思考 {dur}", { dur: durStr });
+      else if (countsText) summaryText = tx("tl.doneSummaryCountsOnly", "{counts}", { counts: countsText });
+      else summaryText = steps.length === 1 ? tx("tl.doneStepOne", "执行 1 步") : tx("tl.doneStepsOnly", "执行 {n} 步", { n: steps.length });
 
       let railInnerHtml = "";
       let lazyAttr = "";
@@ -32227,25 +37807,40 @@
       }
       tlState.prevStepCounts?.delete?.(segKey);
 
-      return `<div class="tl-capsule is-done${isOpen ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}">`
+      const anchorAttr = anchorKey ? ` data-anchor-key="${esc(anchorKey)}"` : "";
+      return `<div class="tl-capsule is-done${isOpen ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
         + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isOpen ? "true" : "false"}">`
         + `<span class="tl-cap-ico" aria-hidden="true">${tlDoneCheckSvg()}</span>`
-        + `<span class="tl-cap-main"><span class="tl-cap-summary">${esc(summaryText)}</span>${warnHtml}</span>`
+        + `<span class="tl-cap-main"><span class="tl-cap-summary" title="${esc(summaryText)}">${esc(summaryText)}</span>${warnHtml}</span>`
         + `<span class="tl-cap-right">${tlChevronSvg()}</span>`
         + `</button>`
         + `<div class="tl-ticker-shell" aria-hidden="true"><div class="tl-ticker-clip"><div class="tl-ticker-viewport"></div></div></div>`
-        + `<div class="tl-rail-shell"><div class="tl-rail-clip"><div class="tl-rail-inner tl-rail"${lazyAttr}>${railInnerHtml}</div></div></div>`
+        + `<div class="tl-rail-shell"${isOpen ? "" : " inert"}><div class="tl-rail-clip"><div class="tl-rail-inner tl-rail"${lazyAttr}>${railInnerHtml}</div></div></div>`
         + `</div>`;
     }
 
-    // Active segment: cardless live capsule showing the concrete latest command/file on a single row
-    const isExpanded = tlState.openTurnIds.has(segKey) || (!foldEnabled && !tlState.closedTurnIds.has(segKey));
+    // Active segment: cardless live capsule showing the concrete latest command/file on a single row.
+    // While waiting on background tasks (segWaiting), keep the rail expanded by default (unless
+    // manually collapsed) and never stamp it done until the worker truly settles into idle/done.
+    const isExpanded = segWaiting
+      ? !tlState.closedTurnIds.has(segKey)
+      : (tlState.openTurnIds.has(segKey) || (!foldEnabled && !tlState.closedTurnIds.has(segKey)));
     const latest = steps[steps.length - 1];
-    const liveHead = tlActiveLiveHeadline(steps);
-    const phasePhrase = liveHead ? liveHead.verb : tlPhasePhrase(latest);
-    const liveSummaryHtml = liveHead
-      ? `<span class="tl-cap-summary is-live-target${liveHead.mono ? " is-mono" : ""}"${liveHead.fullTitle ? ` title="${esc(liveHead.fullTitle)}"` : ""}>${esc(liveHead.target)}</span>`
-      : (countsText ? `<span class="tl-cap-summary">· ${esc(countsText)}</span>` : "");
+    const hasRunning = steps.some((s) => s.running);
+    const liveHead = (!segWaiting || hasRunning) ? tlActiveLiveHeadline(steps) : null;
+    const phasePhrase = liveHead
+      ? liveHead.verb
+      : (segWaiting ? tx("tl.phaseWaiting", "等待后台任务") : tlPhasePhrase(latest));
+    let liveSummaryHtml = "";
+    if (liveHead) {
+      liveSummaryHtml = `<span class="tl-cap-summary is-live-target${liveHead.mono ? " is-mono" : ""}"${liveHead.fullTitle ? ` title="${esc(liveHead.fullTitle)}"` : ""}>${esc(liveHead.target)}</span>`;
+    } else if (segWaiting) {
+      const waitDur = tlFormatDurMs(sumDurMs);
+      const waitMeta = [waitDur ? tx("tl.doneSummaryDurOnly", "思考 {dur}", { dur: waitDur }) : "", countsText].filter(Boolean).join(" · ");
+      liveSummaryHtml = waitMeta ? `<span class="tl-cap-summary" title="${esc(waitMeta)}">· ${esc(waitMeta)}</span>` : "";
+    } else if (countsText) {
+      liveSummaryHtml = `<span class="tl-cap-summary">· ${esc(countsText)}</span>`;
+    }
     const prevCount = tlState.prevStepCounts?.get?.(segKey) || 0;
     const enteringNew = prevCount > 0 && steps.length > prevCount;
     tlState.prevStepCounts?.set?.(segKey, steps.length);
@@ -32257,10 +37852,10 @@
       }
     }
     let durHtml = "";
-    if (turnStartedAt > 0) {
+    if (turnStartedAt > 0 && (!segWaiting || hasRunning)) {
       const elapsed = Math.max(100, Date.now() - turnStartedAt);
       durHtml = `<span class="tl-cap-dur" data-dur-for="${esc(segKey)}" data-started-at="${turnStartedAt}">${esc(tlFormatRunningMs(elapsed))}</span>`;
-    } else if (sumDurMs > 0) {
+    } else if (sumDurMs > 0 && !(segWaiting && !hasRunning)) {
       const ds = tlFormatDurMs(sumDurMs);
       if (ds) durHtml = `<span class="tl-cap-dur">${esc(ds)}</span>`;
     }
@@ -32295,14 +37890,15 @@
     const grouped = tlGroupConsecutiveSteps(steps);
     const railInnerHtml = grouped.map((s) => renderTlStep(s, tlState)).join("");
 
-    return `<div class="tl-capsule is-live${isExpanded ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}">`
+    const anchorAttr = anchorKey ? ` data-anchor-key="${esc(anchorKey)}"` : "";
+    return `<div class="tl-capsule is-live${segWaiting ? " is-waiting" : ""}${isExpanded ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
       + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isExpanded ? "true" : "false"}">`
       + `<span class="tl-cap-ico" aria-hidden="true"><span class="tl-spin"></span></span>`
       + `<span class="tl-cap-main"><span class="shimmer-phrase">${esc(phasePhrase)}</span>${liveSummaryHtml}${warnHtml}</span>`
       + `<span class="tl-cap-right">${durHtml}${tlChevronSvg()}</span>`
       + `</button>`
       + `<div class="tl-ticker-shell"><div class="tl-ticker-clip"><div class="tl-ticker-viewport" data-toggle-capsule="${esc(segKey)}" title="${esc(tx("tl.expandRailTitle", "点击展开完整执行轨"))}">${tickerRows}</div></div></div>`
-      + `<div class="tl-rail-shell"><div class="tl-rail-clip"><div class="tl-rail-inner tl-rail">${railInnerHtml}</div></div></div>`
+      + `<div class="tl-rail-shell"${isExpanded ? "" : " inert"}><div class="tl-rail-clip"><div class="tl-rail-inner tl-rail">${railInnerHtml}</div></div></div>`
       + `</div>`;
   }
   function renderTurnAsk(m, msgs, idx, el) {
@@ -32330,18 +37926,28 @@
   function renderTurnBlock(turn, msgs, el, renderOpts) {
     const { fullTask, tlState, foldEnabled, liveCtx } = renderOpts;
     const partsHtml = [];
+    const seenAnchors = new Map();
+    const allocAnchorKey = (prefix, seed) => {
+      const base = `${prefix}:${tlHash32(seed)}`;
+      const cnt = seenAnchors.get(base) || 0;
+      seenAnchors.set(base, cnt + 1);
+      return cnt === 0 ? base : `${base}-${cnt}`;
+    };
 
     if (turn.user) {
       const m = turn.user.msg;
       const parts = parseUserParts(m.text);
       const mediaHtml = renderUserAttachments(parts);
-      const bubbleHtml = renderWorkerUserBubble(parts, el, turn.user.index, turn.user.isFirstUser, fullTask);
+      const bubbleHtml = renderWorkerUserBubble(parts, el, turn.user.index, turn.user.isFirstUser, fullTask, {
+        startupAutoExpand: !!(renderOpts.canAutoExpandBrief && turn.user.isFirstUser),
+      });
+      const uAnchor = allocAnchorKey("u", `${m.turn_id || ""}|${m.started_at || 0}|${(m.text || "").length}|${String(m.text || "").slice(0, 96)}`);
       if (mediaHtml && !parts.hasBubbleContent) {
-        partsHtml.push(`<div class="msg user is-media-only" data-seg-key="u">${mediaHtml}</div>`);
+        partsHtml.push(`<div class="msg user is-media-only" data-seg-key="u" data-anchor-key="${esc(uAnchor)}">${mediaHtml}</div>`);
       } else if (mediaHtml) {
-        partsHtml.push(`<div class="mine-group" data-seg-key="u">${mediaHtml}${bubbleHtml}</div>`);
+        partsHtml.push(`<div class="mine-group" data-seg-key="u" data-anchor-key="${esc(uAnchor)}">${mediaHtml}${bubbleHtml}</div>`);
       } else {
-        partsHtml.push(bubbleHtml.replace(/^<div /, '<div data-seg-key="u" '));
+        partsHtml.push(bubbleHtml.replace(/^<div /, `<div data-seg-key="u" data-anchor-key="${esc(uAnchor)}" `));
       }
     }
 
@@ -32351,6 +37957,7 @@
     let stepSeq = 0;
     let stepSegCount = 0;
     let askSeq = 0;
+    let interimSeq = 0;
     let replySeq = 0;
     let compactSeq = 0;
     let lastStepSegIdx = -1;
@@ -32365,7 +37972,7 @@
         const segStatus = seg.status || turn.status;
         const segActive = segStatus === "active";
         const built = seg.steps.map((rawItem, idx) => {
-          const s = buildTlStep(rawItem, turn, stepSeq++, isLastStepSeg && idx === seg.steps.length - 1, liveCtx, renderOpts, segActive);
+          const s = buildTlStep(rawItem, turn, stepSeq++, isLastStepSeg && idx === seg.steps.length - 1, liveCtx, renderOpts, segActive, !!seg.waiting);
           if (s.kind === "tool" && s.diffStat && (s.diffStat.added > 0 || s.diffStat.removed > 0)) {
             if (s.target) editedFiles.add(s.target);
             totalAdd += s.diffStat.added;
@@ -32375,17 +37982,27 @@
         });
         const segKey = seg.segKey || (stepSegCount === 0 ? turn.id : `${turn.id}:seg${stepSegCount}`);
         stepSegCount++;
-        partsHtml.push(renderTurnTimelineSegment(turn, built, segKey, tlState, foldEnabled, segStatus));
+        const rawRef = segActive ? seg.steps[0]?.msg : seg.steps[seg.steps.length - 1]?.msg;
+        const refStep = segActive ? built[0] : built[built.length - 1];
+        const capSeed = refStep
+          ? `${rawRef?.step_id || ""}|${refStep.kind || ""}|${refStep.startedAt || Number(rawRef?.started_at) || 0}|${refStep.rawName || rawRef?.name || ""}|${String(refStep.target || refStep.text || rawRef?.text || "").slice(0, 64)}`
+          : segKey;
+        const capAnchor = allocAnchorKey("cap", capSeed);
+        partsHtml.push(renderTurnTimelineSegment(turn, built, segKey, tlState, foldEnabled, segStatus, capAnchor, !!seg.waiting));
       } else if (seg.kind === "ask") {
-        const askHtml = renderTurnAsk(seg.item.msg, msgs, seg.item.index, el);
-        partsHtml.push(askHtml.replace(/^<div /, `<div data-seg-key="ask:${askSeq++}" `));
+        const am = seg.item.msg;
+        const askAnchor = allocAnchorKey("ask", `${am.started_at || 0}|${am.name || ""}|${(am.text || "").length}|${String(am.text || "").slice(0, 96)}`);
+        const askHtml = renderTurnAsk(am, msgs, seg.item.index, el);
+        partsHtml.push(askHtml.replace(/^<div /, `<div data-seg-key="ask:${askSeq++}" data-anchor-key="${esc(askAnchor)}" `));
       } else if (seg.kind === "compaction") {
+        const cm = seg.item.msg;
         const compactKey = `${turn.id}:cmp:${compactSeq++}`;
+        const cmpAnchor = allocAnchorKey("cmp", `${cm.started_at || 0}|${(cm.text || "").length}|${String(cm.text || "").slice(0, 96)}`);
         const isOpen = !!el?._openCompactKeys?.has?.(compactKey);
         const label = tx("thread.compactContinuation", "上下文已自动压缩续接");
         const action = tx("thread.compactViewSummary", "查看摘要");
         partsHtml.push(
-          `<details class="compact-sep" data-seg-key="cmp:${esc(compactKey)}" data-compact-key="${esc(compactKey)}"${isOpen ? " open" : ""}>`
+          `<details class="compact-sep" data-seg-key="cmp:${esc(compactKey)}" data-anchor-key="${esc(cmpAnchor)}" data-compact-key="${esc(compactKey)}"${isOpen ? " open" : ""}>`
           + `<summary class="compact-sep-sum">`
           + `<span class="compact-sep-pill">`
           + `<span class="compact-sep-label">${esc(label)}</span>`
@@ -32394,13 +38011,20 @@
           + `<span class="compact-sep-chev" aria-hidden="true">›</span>`
           + `</span>`
           + `</summary>`
-          + `<div class="compact-sep-body">${md(seg.item.msg.text || "")}</div>`
+          + `<div class="compact-sep-body">${md(cm.text || "")}</div>`
           + `</details>`
         );
       } else if (seg.kind === "interim" || seg.kind === "reply") {
         const isInterim = seg.kind === "interim";
-        partsHtml.push(`<div class="msg assistant${isInterim ? " is-interim" : ""}" data-seg-key="rep:${replySeq++}">${md(seg.item.msg.text)}</div>`);
+        const rm = seg.item.msg;
+        const segKey = isInterim ? `int:${interimSeq++}` : `rep:${replySeq++}`;
+        const repAnchor = allocAnchorKey("rep", `${rm.started_at || 0}|${(rm.text || "").length}|${String(rm.text || "").slice(0, 128)}`);
+        partsHtml.push(`<div class="msg assistant${isInterim ? " is-interim" : ""}" data-seg-key="${segKey}" data-anchor-key="${esc(repAnchor)}">${md(rm.text)}</div>`);
       }
+    }
+
+    if (renderOpts.awaitingFirstProgress && turn.isLastTurn && turn.segments.length === 0) {
+      partsHtml.push(renderStartupRailHtml(tx("worker.startingOutput", "正在启动，等待首条输出…"), { solo: false, segKey: "startup-rail" }));
     }
 
     if (turn.status === "done" && turn.replies.length > 0 && editedFiles.size > 0 && (totalAdd > 0 || totalDel > 0)) {
@@ -32457,12 +38081,15 @@
     }
   }
 
-  function renderWorkerTaskBriefHtml(task, el) {
+  function renderWorkerTaskBriefHtml(task, el, opts = null) {
     const raw = String(task || "").trim();
     if (!raw) return "";
     const parts = parseUserParts(raw);
     const mediaHtml = renderUserAttachments(parts);
-    const bubbleHtml = renderWorkerUserBubble(parts, el, 0, true, raw, { forceTaskBrief: true });
+    const bubbleHtml = renderWorkerUserBubble(parts, el, 0, true, raw, {
+      forceTaskBrief: true,
+      startupAutoExpand: !!opts?.startupAutoExpand,
+    });
     if (mediaHtml && !parts.hasBubbleContent) {
       return `<div class="msg user is-media-only">${mediaHtml}</div>`;
     }
@@ -32472,9 +38099,24 @@
   const STARTUP_FALLBACK_MS = 18000;
   const STARTUP_FALLBACK_WARM_MS = 3000;
 
+  function isMatureLiveWorker(ctx = null) {
+    const c = ctx || resolveWorkerContext();
+    const w = c?.supW;
+    const pane = c?.liveAgent || (!c?.past ? c?.livePane : null);
+    if (!pane || w?.ended) return false;
+    const st = resolveEffectiveWorkerStatus(w, pane);
+    if (st === "starting") return false;
+    const createdMs = parseCreatedMs(w?.created_at || pane?.created_at || pane?.started);
+    return !!(createdMs > 0 && (Date.now() - createdMs) >= 45000);
+  }
+
   function clearStartupFallback(el) {
     if (!el) return;
     if (el._startup?.timer) clearTimeout(el._startup.timer);
+    if (el._matureStartupGraceTimer) {
+      clearTimeout(el._matureStartupGraceTimer);
+      el._matureStartupGraceTimer = 0;
+    }
     el._startup = null;
     el._startupTermMounted = false;
   }
@@ -32567,6 +38209,7 @@
     if (!el) return;
     clearStartupFallback(el);
     const hadSkel = !!el.querySelector?.(".thread-skel");
+    const skelOpacity = hadSkel ? captureWdSkelOpacity(el) : "";
     const hadColdWait = el.id === "wd-thread" && (!!el._awaitingLoad || !!el.classList?.contains?.("is-switching-load"));
     const was = el._fresh || nearBottom(el) || !el.childElementCount;
     if (el.id === "wd-thread") {
@@ -32584,14 +38227,16 @@
     el._lazyRuns = null;
     el.innerHTML = `<div class="fallback-note">${note}</div><pre class="termcard">${esc(cleanLog(text || ""))}</pre>`;
     stick(el, was);
-    if ((hadSkel || hadColdWait) && el.id === "wd-thread") triggerWdContentReveal(el, { fromSkel: hadSkel });
+    if ((hadSkel || hadColdWait) && el.id === "wd-thread") triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
   }
 
-  function renderStartupPlaceholder(el, task, noteText) {
+  function renderStartupPlaceholder(el, task, noteText, opts = null) {
     if (!el) return;
-    const briefHtml = renderWorkerTaskBriefHtml(task, el);
+    const rawTask = String(task || "").trim();
+    const autoExpand = opts?.startupAutoExpand !== undefined ? !!opts.startupAutoExpand : shouldAutoExpandStartupBrief(el);
+    const briefHtml = renderWorkerTaskBriefHtml(task, el, { startupAutoExpand: autoExpand });
+    const kickerSig = tx("worker.taskBgLabel", "任务背景");
     if (el.id === "wd-thread") {
-      const rawTask = String(task || "").trim();
       el._hasTaskBriefFold = !!(briefHtml && rawTask);
       el._taskBriefPreview = rawTask ? (extractCleanIntent(rawTask) || firstCleanThreadLine(rawTask) || "") : "";
       if (activeWorkerKey) syncWdSummaryBar();
@@ -32604,9 +38249,9 @@
     let cleanedLog = "";
     if (!isDelayed) {
       const label = noteText || tx("worker.startingOutput", "正在启动，等待首条输出…");
-      const statusHtml = `<div class="wd-startup-note${briefHtml ? "" : " is-solo"}"><span class="dot starting" aria-hidden="true"></span><span>${esc(label)}</span></div>`;
+      const statusHtml = renderStartupRailHtml(label, { solo: !briefHtml });
       html = briefHtml + statusHtml;
-      sig = "startup:" + html;
+      sig = `startup:${rawTask}|${kickerSig}|${label}`;
     } else {
       cleanedLog = st.lastLog ? cleanLog(st.lastLog) : "";
       hasTerm = cleanedLog.trim().length > 0;
@@ -32627,8 +38272,9 @@
         + termHtml
         + `</div>`;
       html = briefHtml + boxHtml;
-      sig = `startup-delayed:${briefHtml}|${delayedLabel}|${btnLabel}|${hasTerm ? "1" : "0"}`;
+      sig = `startup-delayed:${rawTask}|${kickerSig}|${delayedLabel}|${btnLabel}|${hasTerm ? "1" : "0"}`;
     }
+    el._startupBriefAutoExpanded = !!(briefHtml && el._taskBriefManualState == null && briefHtml.includes("is-startup-open"));
     if (el._sig === sig) {
       if (isDelayed && hasTerm && el._startupTermMounted) {
         const pre = el.querySelector?.(".wd-startup-term");
@@ -32641,6 +38287,7 @@
       return;
     }
     const hadSkel = !!el.querySelector?.(".thread-skel");
+    const skelOpacity = hadSkel ? captureWdSkelOpacity(el) : "";
     const hadColdWait = el.id === "wd-thread" && (!!el._awaitingLoad || !!el.classList?.contains?.("is-switching-load"));
     const was = el._fresh || !el.childElementCount || nearBottom(el);
     if (el.id === "wd-thread") {
@@ -32664,7 +38311,7 @@
       if (pre) pre.scrollTop = pre.scrollHeight;
     }
     stick(el, was);
-    if ((hadSkel || hadColdWait) && el.id === "wd-thread") triggerWdContentReveal(el, { fromSkel: hadSkel });
+    if ((hadSkel || hadColdWait) && el.id === "wd-thread") triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
   }
 
   function drawFallback(text, opts = null) {
@@ -34778,16 +40425,26 @@
   const ICON_CLAP = `<svg class="clap-ico" viewBox="0 0 24 24" aria-hidden="true"><path class="clap-body" d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/><path class="clap-seam" d="M7 10v12"/></svg>`;
   const ICON_COPY = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
   const ICON_QUOTE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg>`;
+  const ICON_DOWNVOTE = `<svg class="dv-ico" viewBox="0 0 24 24" aria-hidden="true"><path class="dv-body" d="M15 18.12 14 14h5.83a2 2 0 0 0 1.92-2.56l-2.33-8A2 2 0 0 0 17.5 2H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2.76a2 2 0 0 1 1.79 1.11L12 22a3.13 3.13 0 0 0 3-3.88Z"/><path class="dv-seam" d="M7 14V2"/></svg>`;
   const clapActBtn = (id, claps = 0, extraCls = "") => {
     const n = clampClaps(claps);
     const cls = `${extraCls ? extraCls + " " : ""}clap-btn${n > 0 ? " on" : ""}`;
     return `<button type="button" class="${cls}" data-clap="${esc(id)}" data-claps="${n}" title="${esc(clapTitle(n))}" aria-label="${esc(clapAriaLabel(n))}"><span class="clap-ico-wrap" aria-hidden="true">${ICON_CLAP}</span><span class="clap-n">${n > 0 ? n : ""}</span></button>`;
   };
+  function downvoteActBtn(id, downvoted = false) {
+    const on = !!downvoted;
+    return `<button type="button" class="downvote-btn${on ? " on" : ""}" data-downvote="${esc(id)}" data-downvoted="${on ? "1" : "0"}" aria-pressed="${on}" title="${esc(downvoteTitle(on))}" aria-label="${esc(downvoteAriaLabel())}">${ICON_DOWNVOTE}</button>`;
+  }
+  function downvoteNoteBtn(id, show = false) {
+    return `<button type="button" class="dv-note-btn" data-dv-note="${esc(id)}" title="${esc(tx("downvote.addNoteTitle", "引用这条回复补充说明"))}"${show ? "" : " hidden"}>${esc(tx("downvote.addNote", "补一句"))}</button>`;
+  }
   const pinActBtn = (id, pinned) => `<button type="button" class="pin-btn${pinned ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${pinned}" title="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
-  const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null) => e.id ? `<div class="msg-acts">
+  const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
+      ${downvoteActBtn(e.id, downvoted)}
+      ${downvoteNoteBtn(e.id, downvoted && dvNote)}
       <button type="button" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}</button>
       <button type="button" class="re-btn" data-re="${esc(e.id)}" title="${esc(tx("collie.quoteReply", "引用回复"))}" aria-label="${esc(tx("collie.quoteReply", "引用回复"))}">${ICON_QUOTE}</button>
       ${focusActBtn(e.id, focusRoot)}
@@ -34983,6 +40640,28 @@
     ev.preventDefault();
     handleClapReset(id);
   });
+  document.addEventListener("pointerover", (ev) => {
+    const nb = ev.target?.closest?.(".dv-note-btn[data-dv-note]");
+    if (!nb || nb.hidden) return;
+    if (ev.relatedTarget && nb.contains?.(ev.relatedTarget)) return;
+    setDownvoteNoteHold(nb.dataset?.dvNote || "", "hover", true);
+  });
+  document.addEventListener("pointerout", (ev) => {
+    const nb = ev.target?.closest?.(".dv-note-btn[data-dv-note]");
+    if (!nb) return;
+    if (ev.relatedTarget && nb.contains?.(ev.relatedTarget)) return;
+    setDownvoteNoteHold(nb.dataset?.dvNote || "", "hover", false);
+  });
+  document.addEventListener("focusin", (ev) => {
+    const nb = ev.target?.closest?.(".dv-note-btn[data-dv-note]");
+    if (!nb || nb.hidden) return;
+    setDownvoteNoteHold(nb.dataset?.dvNote || "", "focus", true);
+  });
+  document.addEventListener("focusout", (ev) => {
+    const nb = ev.target?.closest?.(".dv-note-btn[data-dv-note]");
+    if (!nb) return;
+    setDownvoteNoteHold(nb.dataset?.dvNote || "", "focus", false);
+  });
   document.addEventListener("click", async (ev) => {
     const cb = ev.target.closest(".clap-btn[data-clap]");
     if (cb) {
@@ -34994,6 +40673,19 @@
         return;
       }
       handleClapClick(id, cb);
+      return;
+    }
+    const dvb = ev.target.closest(".downvote-btn[data-downvote]");
+    if (dvb) {
+      ev.preventDefault();
+      handleDownvoteClick(dvb.dataset.downvote || "", dvb);
+      return;
+    }
+    const dvn = ev.target.closest(".dv-note-btn[data-dv-note]");
+    if (dvn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleDownvoteNoteClick(dvn.dataset.dvNote || "");
       return;
     }
     const pb = ev.target.closest(".pin-btn[data-pin]");
@@ -35160,6 +40852,9 @@
       return;
     }
     if (root.childElementCount === 0) return;
+    if (root.classList?.contains?.("thumb")) {
+      for (const img of root.querySelectorAll?.("img") || []) observeThumbImg(img);
+    }
     for (const img of root.querySelectorAll?.(".thumb img") || []) {
       observeThumbImg(img);
     }
@@ -35507,6 +41202,7 @@
       m.vp.classList?.toggle("can-scroll-l", m.canL);
       m.vp.classList?.toggle("can-scroll-r", m.canR);
     }
+    reconcileActiveThreadScrollPins();
   }
   function syncTableCard(card) {
     if (card) syncTablesBatch([card]);
@@ -35554,7 +41250,9 @@
   }
   function hydrateTables(root) {
     if (!root || typeof root.querySelectorAll !== "function") return;
-    const cards = [...root.querySelectorAll("[data-table-card]")];
+    const cards = [];
+    if (root.hasAttribute?.("data-table-card") || root.dataset?.tableCard !== undefined) cards.push(root);
+    for (const c of root.querySelectorAll("[data-table-card]")) cards.push(c);
     if (!cards.length) return;
     const toSync = [];
     for (const card of cards) {
@@ -35604,6 +41302,7 @@
       m.block.classList?.toggle("can-scroll-l", m.canL);
       m.block.classList?.toggle("can-scroll-r", m.canR);
     }
+    reconcileActiveThreadScrollPins();
   }
   function syncCodeBlockScroll(block) {
     if (block) syncCodeBlocksBatch([block]);
@@ -35651,8 +41350,12 @@
   }
   function hydrateCodeBlocks(root) {
     if (!root || typeof root.querySelectorAll !== "function") return;
+    const blocks = [];
+    if (root.hasAttribute?.("data-code-block") || root.dataset?.codeBlock !== undefined) blocks.push(root);
+    for (const b of root.querySelectorAll("[data-code-block]")) blocks.push(b);
+    if (!blocks.length) return;
     const toSync = [];
-    for (const block of root.querySelectorAll("[data-code-block]")) {
+    for (const block of blocks) {
       const wrapped = isWrappedCodeBlock(block);
       const pre = block.querySelector?.(".md-code-body pre");
       if (wrapped) {
@@ -35682,16 +41385,21 @@
   }
   function hydrateDetails(root) {
     if (!root || typeof root.querySelectorAll !== "function") return;
-    for (const det of root.querySelectorAll("details.md-fold")) {
+    const dets = [];
+    if (root.tagName === "DETAILS" && root.classList?.contains?.("md-fold")) dets.push(root);
+    for (const d of root.querySelectorAll("details.md-fold")) dets.push(d);
+    for (const det of dets) {
       if (det._richHydrated) continue;
       det._richHydrated = true;
       const k = getRichBlockKey(det, "details", "details.md-fold");
       if (k && richUiState.has(k)) {
+        det._programmaticToggle = true;
         det.open = !!richUiState.get(k);
+        queueMicrotask(() => { det._programmaticToggle = false; });
       }
     }
   }
-  function hydrateRichContent(root) {
+  function hydrateRichContent(root, opts = null) {
     if (!root || root.nodeType !== 1) return;
     observeThumbs(root);
     observeVideos(root);
@@ -35700,6 +41408,16 @@
     hydrateTables(root);
     hydratePendingMath(root);
     observeRichVisuals(root);
+    if (!opts?.skipScrollPin) reconcileThreadScrollPinFor(root);
+  }
+  function hydrateRichNodes(container, nodes) {
+    const seen = new Set();
+    for (const node of nodes) {
+      if (!node || node.nodeType !== 1 || node.isConnected === false || seen.has(node)) continue;
+      seen.add(node);
+      hydrateRichContent(node, { skipScrollPin: true });
+    }
+    reconcileThreadScrollPinFor(container);
   }
   function closeRichFloatActs(except = null) {
     if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
@@ -35791,7 +41509,13 @@
     if (!det || det.tagName !== "DETAILS" || !det.classList?.contains("md-fold")) return;
     const k = getRichBlockKey(det, "details", "details.md-fold");
     if (k) setRichUiState(k, !!det.open);
-    if (det.open) hydrateRichContent(det);
+    if (det.open) {
+      hydrateRichContent(det);
+      if (!det._programmaticToggle) {
+        const threadEl = det.closest?.(".thread");
+        if (threadEl) scrollExpandedFoldIntoView(threadEl, det, det.querySelector?.("summary") || det);
+      }
+    }
   }, { capture: true });
 
   // ───────────────────────────── fullscreen image lightbox
@@ -36864,6 +42588,7 @@
   // Bumped on every open/close so retry callbacks from a previous round-trip
   // cannot overwrite the scroll position of a newer drawer state.
   let wdScrollRestoreGen = 0;
+  let wdScrollRestoreActive = false;
   let wdMode = store.get("wdMode", "chat");
   let wdComposerOpen = false;
   let wdWasLive = false;
@@ -36912,39 +42637,39 @@
       appEl?.classList?.contains("has-worker")
     );
   };
-  const drawerAvail = () => {
-    const sideW = currentSideW();
+  const drawerAvail = (overrideSideW) => {
+    const sideW = (typeof overrideSideW === "number" && overrideSideW >= 0) ? overrideSideW : currentSideW();
     return Math.max(480, innerWidth - sideW);
   };
   // Single unified desktop width policy shared by #file-view, #thread-drawer, and #worker-drawer (#t12811, #t12820):
   // default matches CSS --drawer-default-w: clamp(440px, 34vw, 540px); widened state targets ~54% viewport width
   // (comfortable 52-56% desktop reading split) while keeping a usable left main-chat column centered in column 2.
-  const drawerDefaultW = () => {
-    const avail = drawerAvail();
+  const drawerDefaultW = (overrideSideW) => {
+    const avail = drawerAvail(overrideSideW);
     const std = Math.round(Math.min(540, Math.max(440, innerWidth * 0.34)));
     return Math.max(360, Math.min(std, avail - 340));
   };
-  const drawerWideW = () => {
-    const avail = drawerAvail();
+  const drawerWideW = (overrideSideW) => {
+    const avail = drawerAvail(overrideSideW);
     const minMain = innerWidth >= 1400 ? 340 : 320;
     const target = Math.round(innerWidth * 0.54);
     const maxSafe = Math.max(480, avail - minMain);
     return Math.min(Math.max(540, target), maxSafe);
   };
-  const drawerMaxW = () => Math.max(420, drawerAvail() - 340);
-  const drawerNormalMaxW = () => Math.max(
-    drawerDefaultW(),
-    Math.min(drawerMaxW(), drawerWideW() - 160),
+  const drawerMaxW = (overrideSideW) => Math.max(420, drawerAvail(overrideSideW) - 340);
+  const drawerNormalMaxW = (overrideSideW) => Math.max(
+    drawerDefaultW(overrideSideW),
+    Math.min(drawerMaxW(overrideSideW), drawerWideW(overrideSideW) - 160),
   );
   const drawerDragMaxW = () => {
     const avail = drawerAvail();
     return Math.max(drawerMaxW(), drawerWideW(), Math.min(Math.round(avail * 0.78), avail - 200));
   };
   const drawerGripWideCut = () => Math.max(drawerDefaultW() + 60, drawerWideW() - 48);
-  const unifiedDrawerW = () => (
+  const unifiedDrawerW = (overrideSideW) => (
     drawerWide
-      ? drawerWideW()
-      : Math.max(360, Math.min(store.get("drawerW", 0) || drawerDefaultW(), drawerNormalMaxW()))
+      ? drawerWideW(overrideSideW)
+      : Math.max(360, Math.min(store.get("drawerW", 0) || drawerDefaultW(overrideSideW), drawerNormalMaxW(overrideSideW)))
   );
   const setUnifiedDrawerWide = (next, opts = null) => {
     drawerWide = !!next;
@@ -37407,7 +43132,7 @@
     return true;
   }
 
-  const clearSheetWillChange = (el) => {
+  function clearSheetWillChange(el) {
     if (!el) return;
     clearTimeout(el._wcTimer);
     el._wcTimer = 0;
@@ -37417,8 +43142,8 @@
       el._wcOnEnd = null;
     }
     if (el.style) el.style.willChange = "";
-  };
-  const promoteSheetWillChange = (el, prop = "transform", settleMs = 0) => {
+  }
+  function promoteSheetWillChange(el, prop = "transform", settleMs = 0) {
     if (!el?.style) return;
     clearTimeout(el._wcTimer);
     el._wcTimer = 0;
@@ -37444,7 +43169,7 @@
       el.addEventListener("transitioncancel", done);
       el._wcTimer = setTimeout(done, settleMs);
     }
-  };
+  }
 
   // ───────────────────────────── Drawer Return Stack (returnTo), all viewports
   // Zero stacked multi-drawer DOM: only one drawer is rendered at a time;
@@ -37833,6 +43558,58 @@
     });
   }
 
+  function clearOverlaySheetClose(drawerEl, scrimEl = null) {
+    if (drawerEl) {
+      if (drawerEl._sdHideTimer) {
+        clearTimeout(drawerEl._sdHideTimer);
+        drawerEl._sdHideTimer = 0;
+      }
+      if (drawerEl._sdCloseOnEnd) {
+        drawerEl.removeEventListener?.("transitionend", drawerEl._sdCloseOnEnd);
+        drawerEl.removeEventListener?.("transitioncancel", drawerEl._sdCloseOnEnd);
+        drawerEl._sdCloseOnEnd = null;
+      }
+      const wasClosing = !!drawerEl.classList?.contains("is-sheet-closing");
+      drawerEl.classList?.remove("is-sheet-closing");
+      if (wasClosing && !isAnyMobileSheetAnimating()) {
+        flushDeferredSheetUpdates();
+        if (!isLayoutGliding()) flushPostGlideRichSync();
+      }
+    }
+    if (scrimEl) scrimEl.classList?.remove("is-scrim-closing");
+  }
+  function playOverlaySheetClose(drawerEl, scrimEl, onHide) {
+    if (!drawerEl) {
+      if (onHide) onHide();
+      return 0;
+    }
+    if (drawerEl._sdHideTimer) {
+      clearTimeout(drawerEl._sdHideTimer);
+      drawerEl._sdHideTimer = 0;
+    }
+    if (drawerEl._sdCloseOnEnd) {
+      drawerEl.removeEventListener?.("transitionend", drawerEl._sdCloseOnEnd);
+      drawerEl.removeEventListener?.("transitioncancel", drawerEl._sdCloseOnEnd);
+      drawerEl._sdCloseOnEnd = null;
+    }
+    drawerEl.classList?.add("is-sheet-closing");
+    if (scrimEl) scrimEl.classList?.add("is-scrim-closing");
+    let settled = false;
+    const done = (ev) => {
+      if (settled) return;
+      if (ev && ev.target !== drawerEl) return;
+      if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+      settled = true;
+      clearOverlaySheetClose(drawerEl, scrimEl);
+      if (onHide) onHide();
+    };
+    drawerEl._sdCloseOnEnd = done;
+    drawerEl.addEventListener?.("transitionend", done);
+    drawerEl.addEventListener?.("transitioncancel", done);
+    const fallbackMs = 300;
+    drawerEl._sdHideTimer = setTimeout(done, fallbackMs);
+    return drawerEl._sdHideTimer;
+  }
   function clearMobileSheetOpen(el) {
     if (!el) return;
     if (el._sdPrepRAF1 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(el._sdPrepRAF1);
@@ -37857,10 +43634,12 @@
       if (!isLayoutGliding()) flushPostGlideRichSync();
     }
   }
-  function playMobileSheetOpen(drawerEl, scrimEl) {
+  function playMobileSheetOpen(drawerEl, scrimEl, opts = null) {
     if (!drawerEl) return;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const resume = !!opts?.resume;
     clearMobileSheetOpen(drawerEl);
+    clearOverlaySheetClose(drawerEl, scrimEl);
     if (scrimEl) clearMobileSheetOpen(scrimEl);
     if (reduced) {
       clearSheetWillChange(drawerEl);
@@ -37872,17 +43651,24 @@
       return;
     }
     const mobile = innerWidth <= 760;
-    const durMs = mobile ? 340 : 280;
-    const scrimDurMs = mobile ? 320 : 240;
-    // Two-phase GPU layer prime: Frame 0 paints offscreen at translate3d(0, 100%, 0)
-    // (waking content-visibility: hidden, mounting header + tail content, uploading the GPU layer),
-    // then rAF #2 removes .is-sheet-prep so CoreAnimation starts CSS transition at true t=0ms (0% jump).
-    drawerEl._slideSettleAt = performance.now() + durMs + 60;
+    const durMs = mobile ? 340 : 270;
+    const scrimDurMs = mobile ? 320 : 250;
+    // Two-phase GPU layer prime: Frame 0 paints offscreen at translate3d(100%, 0, 0) / translate3d(0, 100%, 0)
+    // (mounting header + tail content, pinning scroll, uploading the GPU layer), then rAF #2 removes
+    // .is-sheet-prep so CoreAnimation starts CSS transition at true t=0ms (0% jump).
+    // When reopening mid-close (resume: true), skip .is-sheet-prep so the drawer smoothly reverses
+    // from its current compositor offset instead of snapping back offscreen.
+    drawerEl._slideSettleAt = performance.now() + durMs + (resume ? 30 : 60);
     promoteSheetWillChange(drawerEl, "transform", 0);
-    drawerEl.classList?.add("is-sheet-opening", "is-sheet-prep");
+    if (resume) {
+      drawerEl.classList?.add("is-sheet-opening");
+    } else {
+      drawerEl.classList?.add("is-sheet-opening", "is-sheet-prep");
+    }
     if (scrimEl) {
       promoteSheetWillChange(scrimEl, "opacity", 0);
-      scrimEl.classList?.add("is-scrim-opening", "is-scrim-prep");
+      if (resume) scrimEl.classList?.add("is-scrim-opening");
+      else scrimEl.classList?.add("is-scrim-opening", "is-scrim-prep");
     }
     const doneDrawer = (ev) => {
       if (ev && ev.target !== drawerEl) return;
@@ -37916,13 +43702,41 @@
       scrimEl.addEventListener?.("animationcancel", doneScrim);
       scrimEl._sdOpenTimer = setTimeout(doneScrim, scrimDurMs + 130);
     }
+    if (resume) {
+      if (typeof requestAnimationFrame === "function") {
+        drawerEl._sdPrepRAF1 = requestAnimationFrame(() => {
+          drawerEl._sdPrepRAF1 = 0;
+          const prepFn = drawerEl._onPrepFrame;
+          drawerEl._onPrepFrame = null;
+          if (prepFn) prepFn();
+        });
+      } else {
+        const prepFn = drawerEl._onPrepFrame;
+        drawerEl._onPrepFrame = null;
+        if (prepFn) prepFn();
+      }
+      return;
+    }
+    let lateYielded = false;
     const releasePrep = () => {
       drawerEl._sdPrepRAF1 = 0;
       drawerEl._sdPrepRAF2 = 0;
       if (!drawerEl.classList?.contains("is-sheet-prep")) return;
       const latePrep = drawerEl._onPrepFrame;
       drawerEl._onPrepFrame = null;
-      if (latePrep) latePrep();
+      if (latePrep) {
+        latePrep();
+        // A fast local transcript landed between rAF #1 and rAF #2: give WebKit/Blink
+        // one clean offscreen paint with the newly mounted content before starting slide.
+        if (!lateYielded && typeof requestAnimationFrame === "function") {
+          lateYielded = true;
+          drawerEl._sdPrepRAF2 = requestAnimationFrame(releasePrep);
+          return;
+        }
+      }
+      if (drawerEl === wdDrawer && wdThreadEl && wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore && wdThreadEl.querySelector?.(":scope > .turn")) {
+        pinWdThreadBottomOnce(wdThreadEl);
+      }
       drawerEl._slideSettleAt = performance.now() + durMs + 30;
       drawerEl.classList.remove("is-sheet-prep");
       if (scrimEl) scrimEl.classList?.remove("is-scrim-prep");
@@ -37949,8 +43763,9 @@
     clearTimeout(el._sdAnimTimer);
     el._sdAnimTimer = 0;
     clearMobileSheetOpen(el);
+    clearOverlaySheetClose(el);
     clearMobileSheetSwap(el);
-    el.classList.remove("is-closing", "is-entering", "is-switching", "is-dragging");
+    el.classList.remove("is-closing", "is-sheet-closing", "is-entering", "is-switching", "is-dragging", "is-sheet-spring", "is-drag-dismissing", "is-drag-closed");
     el.style?.removeProperty?.("--drawer-close-w");
     el.style.transform = "";
     el.style.opacity = "";
@@ -38009,10 +43824,13 @@
       sidePaneOverlay = "";
       syncNotebookVisibility({ immediate: true });
     }
+    const closingSideOverlay = !desktopMode && sideOverlayOpen && isOverlaySidebarViewport();
+    if (closingSideOverlay) setSideOverlayOpen(false);
     clearTimeout(paneTimer);
     paneTimer = 0;
     if (pane) pane._sdHideTimer = 0;
-    resetDrawerMotion(pane);
+    const wasClosingOverlay = !desktopMode && !hadFile && !!pane && !pane.hidden;
+    resetDrawerMotion(pane, { keepWillChange: wasClosingOverlay });
     const baseW = unifiedDrawerW();
     if (desktopMode) {
       setFileW(baseW);
@@ -38029,18 +43847,20 @@
     pane.setAttribute("aria-hidden", "false");
     if (fileScrim) {
       clearMobileSheetOpen(fileScrim);
-      fileScrim.classList.remove("is-dragging");
+      fileScrim.classList.remove("is-dragging", "is-scrim-closing");
       fileScrim.style.opacity = "";
       if (desktopMode) {
         fileScrim.hidden = true;
       } else {
-        if (mobileSwap) holdScrimImmediate(fileScrim);
+        if (mobileSwap || closingSideOverlay) holdScrimImmediate(fileScrim);
         fileScrim.hidden = false;
       }
     }
     if (!desktopMode && !hadFile) {
       if (wasHidden && !mobileSwap && !opts.immediate) {
-        playMobileSheetOpen(pane, fileScrim);
+        playMobileSheetOpen(pane, closingSideOverlay ? null : fileScrim);
+      } else if (!wasHidden && !mobileSwap && !opts.immediate) {
+        playMobileSheetOpen(pane, closingSideOverlay ? null : fileScrim, { resume: true });
       } else {
         promoteSheetWillChange(pane, "transform", 340);
         if (fileScrim) promoteSheetWillChange(fileScrim, "opacity", 340);
@@ -38117,16 +43937,19 @@
       pane.classList.add("is-closing");
     } else if (overlayCloseAnim) {
       resetDrawerMotion(pane, { keepWillChange: true });
-      promoteSheetWillChange(pane, "transform", 320);
+      pane.classList.add("is-sheet-closing");
+      promoteSheetWillChange(pane, "transform", 0);
     } else {
       resetDrawerMotion(pane);
     }
     if (fileScrim) {
       clearMobileSheetOpen(fileScrim);
-      fileScrim.classList.remove("is-dragging");
+      fileScrim.classList.remove("is-dragging", "is-scrim-closing");
       fileScrim.style.opacity = "";
-      if (overlayCloseAnim) promoteSheetWillChange(fileScrim, "opacity", 320);
-      else clearSheetWillChange(fileScrim);
+      if (overlayCloseAnim) {
+        fileScrim.classList.add("is-scrim-closing");
+        promoteSheetWillChange(fileScrim, "opacity", 0);
+      } else clearSheetWillChange(fileScrim);
       if (desktopMode) fileScrim.hidden = true;
     }
     appEl?.classList?.remove("has-file");
@@ -38151,7 +43974,7 @@
         if (pane.style) pane.style.width = "";
       }
       if (fileScrim) {
-        fileScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
+        fileScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
         clearSheetWillChange(fileScrim);
         fileScrim.style.opacity = "";
         fileScrim.hidden = true;
@@ -38172,9 +43995,10 @@
         ? computeCollieShiftPx(280) : 0;
       glided = runDesktopDrawerGlide({ kind: "close", drawerEl: pane, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
       if (!glided) { paneTimer = setTimeout(hideNow, 170); if (pane) pane._sdHideTimer = paneTimer; }
+    } else if (overlayCloseAnim) {
+      paneTimer = playOverlaySheetClose(pane, fileScrim, hideNow);
     } else {
-      paneTimer = setTimeout(hideNow, innerWidth <= 760 ? 280 : 270);
-      if (pane) pane._sdHideTimer = paneTimer;
+      hideNow();
     }
     if (!desktopMode && !switching) {
       if (isKbFlipActive()) clearKbFlip({ flushVH: true });
@@ -38260,25 +44084,269 @@
     grip.addEventListener("pointercancel", up, { once: true });
   });
 
-  // Shared mobile bottom-sheet drag-to-dismiss helper for the unified right drawers and mobile notebook sheet.
-  function bindDrawerSheetDrag(drawerEl, scrimEl, zones, isOpenFn, closeFn) {
+  // Shared mobile bottom-sheet pull-to-dismiss helper for unified right drawers,
+  // mobile notebook sheet, modal bottom sheets, pickers, and nested sub-sheets.
+  // Supports both direct header/handle pointer drag and touch pull-from-top on scrollable content
+  // (scrollTop <= 0, vertical-dominant |dy| > |dx| * 1.3, long-press text-selection safe,
+  // rAF-batched pure GPU translate3d + scrim/backdrop opacity, zero forced reflows during drag).
+  function bindDrawerSheetDrag(drawerEl, scrimEl, zones, isOpenFn, closeFn, opts = null) {
     if (!drawerEl) return;
+    const zoneList = Array.isArray(zones) ? zones.filter(Boolean) : [];
+    const opt = opts && typeof opts === "object" ? opts : {};
+    const isSheetMode = typeof opt.isSheetMode === "function" ? opt.isSheetMode : () => innerWidth <= 760;
+    const isDialog = !!opt.isDialog;
+    const slideOutOnDismiss = !!opt.slideOutOnDismiss;
+    const stopTouchProp = !!opt.stopTouchPropagation;
+    const fadeRatio = typeof opt.fadeRatio === "number" ? opt.fadeRatio : 0.5;
+    const fadeMin = typeof opt.fadeMin === "number" ? opt.fadeMin : 240;
+    const thresholdRatio = typeof opt.thresholdRatio === "number" ? opt.thresholdRatio : 0.16;
+    const thresholdMin = typeof opt.thresholdMin === "number" ? opt.thresholdMin : 78;
+    const thresholdMax = typeof opt.thresholdMax === "number" ? opt.thresholdMax : 96;
+    const ignoreContentSel = opt.ignoreContentSelector
+      || 'input, textarea, select, [contenteditable="true"], [contenteditable=""], [data-no-sheet-pull], .xterm, iframe';
+    const scrollAreas = (Array.isArray(opt.scrollAreas) ? opt.scrollAreas : (opt.scrollArea ? [opt.scrollArea] : [])).filter(Boolean);
+    const AXIS_RATIO = 1.3;
+    const LONG_PRESS_MS = 320;
     let skipClickUntil = 0;
     const cancelers = drawerEl._sheetDragCancelers || (drawerEl._sheetDragCancelers = []);
     drawerEl._cancelSheetDrag = () => {
       for (const fn of cancelers) fn();
     };
-    const handleBtn = zones[0];
+    const isReducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const computeMetrics = () => {
+      const h = drawerEl.offsetHeight || 600;
+      return {
+        h,
+        fadeDist: Math.max(fadeMin, h * fadeRatio),
+        threshold: Math.min(thresholdMax, Math.max(thresholdMin, h * thresholdRatio)),
+      };
+    };
+    const hasActiveTextSelection = () => {
+      try {
+        const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+        return !!(sel && !sel.isCollapsed && String(sel).trim().length > 0);
+      } catch {
+        return false;
+      }
+    };
+    const isInsideDirectZone = (target) => {
+      if (!target) return false;
+      for (let i = 0; i < zoneList.length; i++) {
+        const z = zoneList[i];
+        if (z && (target === z || (typeof z.contains === "function" && z.contains(target)))) return true;
+      }
+      return false;
+    };
+    let springTimer = 0, springOnEnd = null;
+    const clearSpringBack = () => {
+      if (springTimer) { clearTimeout(springTimer); springTimer = 0; }
+      if (springOnEnd) {
+        drawerEl.removeEventListener?.("transitionend", springOnEnd);
+        drawerEl.removeEventListener?.("transitioncancel", springOnEnd);
+        springOnEnd = null;
+      }
+      drawerEl.classList.remove("is-sheet-spring");
+      if (scrimEl) scrimEl.classList.remove("is-sheet-spring");
+    };
+    const armSpringBack = () => {
+      clearSpringBack();
+      if (isReducedMotion()) return;
+      drawerEl.classList.add("is-sheet-spring");
+      if (scrimEl) scrimEl.classList.add("is-sheet-spring");
+      const done = (ev) => {
+        if (ev && ev.target !== drawerEl) return;
+        if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+        clearSpringBack();
+      };
+      springOnEnd = done;
+      drawerEl.addEventListener?.("transitionend", done);
+      drawerEl.addEventListener?.("transitioncancel", done);
+      springTimer = setTimeout(done, 340);
+    };
+    let dismissing = false, dismissTimer = 0, dismissOnEnd = null, dragClosedTimer = 0;
+    const clearDismissState = () => {
+      if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
+      if (dragClosedTimer) { clearTimeout(dragClosedTimer); dragClosedTimer = 0; }
+      if (dismissOnEnd) {
+        drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
+        drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
+        dismissOnEnd = null;
+      }
+      dismissing = false;
+      drawerEl.classList.remove("is-drag-dismissing", "is-drag-closed");
+      drawerEl.style.transform = "";
+      if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
+      if (scrimEl) {
+        scrimEl.classList.remove("is-drag-dismissing");
+        scrimEl.style.opacity = "";
+      }
+    };
+    const dismissWithSlideOut = () => {
+      clearSpringBack();
+      if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
+      if (dismissOnEnd) {
+        drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
+        drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
+        dismissOnEnd = null;
+      }
+      if (isReducedMotion()) {
+        drawerEl.classList.remove("is-dragging", "is-sheet-spring");
+        drawerEl.style.transform = "";
+        if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
+        clearSheetWillChange(drawerEl);
+        if (scrimEl) {
+          scrimEl.classList.remove("is-dragging", "is-sheet-spring");
+          scrimEl.style.opacity = "";
+          clearSheetWillChange(scrimEl);
+        }
+        closeFn();
+        return;
+      }
+      dismissing = true;
+      drawerEl.classList.remove("is-dragging", "is-sheet-spring");
+      drawerEl.classList.add("is-drag-dismissing");
+      promoteSheetWillChange(drawerEl, "transform", 0);
+      drawerEl.style.transform = "";
+      if (scrimEl) {
+        scrimEl.classList.remove("is-dragging", "is-sheet-spring");
+        scrimEl.classList.add("is-drag-dismissing");
+        promoteSheetWillChange(scrimEl, "opacity", 0);
+        scrimEl.style.opacity = "";
+      } else if (isDialog) {
+        drawerEl.style?.setProperty?.("--sheet-backdrop-opacity", "0");
+      }
+      let settled = false;
+      const finish = (ev) => {
+        if (settled) return;
+        if (ev && ev.target !== drawerEl) return;
+        if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+        settled = true;
+        if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
+        if (dismissOnEnd) {
+          drawerEl.removeEventListener?.("transitionend", dismissOnEnd);
+          drawerEl.removeEventListener?.("transitioncancel", dismissOnEnd);
+          dismissOnEnd = null;
+        }
+        dismissing = false;
+        if (isDialog) drawerEl.classList.add("is-drag-closed");
+        drawerEl.classList.remove("is-drag-dismissing");
+        drawerEl.style.transform = "";
+        if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
+        clearSheetWillChange(drawerEl);
+        if (scrimEl) {
+          scrimEl.classList.remove("is-drag-dismissing");
+          scrimEl.style.opacity = "";
+          clearSheetWillChange(scrimEl);
+        }
+        closeFn();
+        if (isDialog) {
+          const releaseClosed = () => {
+            if (dragClosedTimer) { clearTimeout(dragClosedTimer); dragClosedTimer = 0; }
+            drawerEl.classList.remove("is-drag-closed");
+          };
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(releaseClosed);
+          dragClosedTimer = setTimeout(releaseClosed, 48);
+        }
+      };
+      dismissOnEnd = finish;
+      drawerEl.addEventListener?.("transitionend", finish);
+      drawerEl.addEventListener?.("transitioncancel", finish);
+      dismissTimer = setTimeout(finish, 240);
+    };
+    const applyDragStyles = (firstFrame, offset, fadeDist) => {
+      if (firstFrame) {
+        clearSpringBack();
+        clearMobileSheetOpen(drawerEl);
+        clearMobileSheetSwap(drawerEl);
+        promoteSheetWillChange(drawerEl, "transform", 0);
+        drawerEl.classList.add("is-dragging");
+        if (scrimEl) {
+          clearMobileSheetOpen(scrimEl);
+          promoteSheetWillChange(scrimEl, "opacity", 0);
+          scrimEl.classList.add("is-dragging");
+        }
+      }
+      drawerEl.style.transform = `translate3d(0, ${offset}px, 0)`;
+      const ratio = Math.min(1, offset / fadeDist);
+      const alpha = Math.max(0, 1 - ratio);
+      if (scrimEl) {
+        scrimEl.style.opacity = String(alpha);
+      } else if (isDialog) {
+        drawerEl.style?.setProperty?.("--sheet-backdrop-opacity", String(alpha));
+      }
+    };
+    const clearDragStyles = (hadApplied, keepWillChangeForSettle, springBack) => {
+      drawerEl.classList.remove("is-dragging");
+      if (scrimEl) scrimEl.classList.remove("is-dragging");
+      if (springBack && hadApplied) armSpringBack();
+      else clearSpringBack();
+      drawerEl.style.transform = "";
+      if (isDialog) drawerEl.style?.removeProperty?.("--sheet-backdrop-opacity");
+      if (scrimEl) scrimEl.style.opacity = "";
+      if (hadApplied) {
+        if (keepWillChangeForSettle) {
+          promoteSheetWillChange(drawerEl, "transform", 320);
+          if (scrimEl) promoteSheetWillChange(scrimEl, "opacity", 320);
+        } else {
+          clearSheetWillChange(drawerEl);
+          if (scrimEl) clearSheetWillChange(scrimEl);
+        }
+      }
+    };
+    const createVel = () => {
+      let prevY = 0, prevT = 0, smooth = 0, lastMoveT = 0;
+      return {
+        reset(y, t) { prevY = y; prevT = t; smooth = 0; lastMoveT = t; },
+        sample(y, t) {
+          const dt = t - prevT;
+          if (dt >= 4) {
+            const inst = (y - prevY) / dt;
+            smooth = prevT === lastMoveT && smooth === 0 ? inst : (smooth * 0.35 + inst * 0.65);
+            prevY = y;
+            prevT = t;
+          }
+          lastMoveT = t;
+        },
+        release(totalDy, startT, nowT) {
+          if (nowT - lastMoveT > 110) return 0;
+          const avg = totalDy / Math.max(1, nowT - startT);
+          return Math.max(smooth, avg);
+        },
+      };
+    };
+    cancelers.push(() => {
+      clearSpringBack();
+      if (dismissing || drawerEl.classList?.contains("is-drag-dismissing") || drawerEl.classList?.contains("is-drag-closed")) {
+        clearDismissState();
+      }
+    });
+    if (isDialog) {
+      drawerEl.addEventListener("close", () => {
+        clearSpringBack();
+        if (!dismissing) clearDismissState();
+        else drawerEl.classList.remove("is-drag-closed");
+      });
+    }
+    drawerEl.addEventListener("click", (e) => {
+      if (performance.now() < skipClickUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+    const handleBtn = opt.handleClickCloses !== false ? zoneList[0] : null;
     handleBtn?.addEventListener("click", () => {
       if (performance.now() < skipClickUntil) return;
       closeFn();
     });
-    for (const zone of zones) {
+
+    // 1) Direct drag zones (top grabber pill & header bar): PointerEvents + touch PTR guard.
+    for (const zone of zoneList) {
       if (!zone) continue;
       let startY = 0, startX = 0, startT = 0, lastY = 0, pid = null;
       let dragging = false, appliedDrag = false, pendingDy = 0, rafId = 0;
-      let cachedH = 600, cachedFadeDist = 300, cachedThreshold = 120;
+      let cachedH = 600, cachedFadeDist = 300, cachedThreshold = 96;
       let winBound = false, lastMoveEv = null;
+      const vel = createVel();
       const cancelFrame = () => {
         if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
         rafId = 0;
@@ -38286,24 +44354,9 @@
       const flushFrame = () => {
         rafId = 0;
         if (!dragging) return;
-        if (!appliedDrag) {
-          appliedDrag = true;
-          clearMobileSheetOpen(drawerEl);
-          clearMobileSheetSwap(drawerEl);
-          promoteSheetWillChange(drawerEl, "transform", 0);
-          drawerEl.classList.add("is-dragging");
-          if (scrimEl) {
-            clearMobileSheetOpen(scrimEl);
-            promoteSheetWillChange(scrimEl, "opacity", 0);
-            scrimEl.classList.add("is-dragging");
-          }
-        }
-        const offset = pendingDy;
-        drawerEl.style.transform = `translate3d(0, ${offset}px, 0)`;
-        if (scrimEl) {
-          const ratio = Math.min(1, offset / cachedFadeDist);
-          scrimEl.style.opacity = String(Math.max(0, 1 - ratio));
-        }
+        const first = !appliedDrag;
+        if (first) appliedDrag = true;
+        applyDragStyles(first, pendingDy, cachedFadeDist);
       };
       const scheduleFrame = () => {
         if (rafId) return;
@@ -38317,20 +44370,23 @@
         if (e === lastMoveEv || pid !== e.pointerId) return;
         lastMoveEv = e;
         const dy = e.clientY - startY, dx = e.clientX - startX;
+        const now = performance.now();
         lastY = e.clientY;
         if (!dragging) {
-          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) { resetDrag(false); return; }
+          if (Math.abs(dx) > 10 && Math.abs(dy) <= Math.abs(dx) * AXIS_RATIO) { resetDrag(false, false); return; }
           if (dy <= 8) return;
           dragging = true;
+          vel.reset(startY, startT);
           try { zone.setPointerCapture(e.pointerId); } catch {}
         }
+        vel.sample(e.clientY, now);
         pendingDy = Math.max(0, dy);
         scheduleFrame();
       };
       const onWinUp = (e) => finish(e, false);
       const onWinCancel = (e) => finish(e, true);
       const onAbort = () => {
-        if (pid !== null || dragging || appliedDrag) resetDrag(false);
+        if (pid !== null || dragging || appliedDrag) resetDrag(false, false);
       };
       const onVisChange = () => {
         if (document.hidden) onAbort();
@@ -38353,7 +44409,7 @@
         window.addEventListener?.("blur", onAbort);
         document.addEventListener?.("visibilitychange", onVisChange);
       };
-      const resetDrag = (keepWillChangeForSettle = false) => {
+      const resetDrag = (keepWillChangeForSettle = false, springBack = false) => {
         unbindWin();
         cancelFrame();
         pid = null;
@@ -38361,54 +44417,48 @@
         dragging = false;
         const hadApplied = appliedDrag;
         appliedDrag = false;
-        drawerEl.classList.remove("is-dragging");
-        drawerEl.style.transform = "";
-        if (scrimEl) {
-          scrimEl.classList.remove("is-dragging");
-          scrimEl.style.opacity = "";
-        }
-        if (hadApplied) {
-          if (keepWillChangeForSettle) {
-            promoteSheetWillChange(drawerEl, "transform", 320);
-            if (scrimEl) promoteSheetWillChange(scrimEl, "opacity", 320);
-          } else {
-            clearSheetWillChange(drawerEl);
-            if (scrimEl) clearSheetWillChange(scrimEl);
-          }
-        }
+        clearDragStyles(hadApplied, keepWillChangeForSettle, springBack);
       };
       const finish = (e, cancelled) => {
         if (pid === null || (e && typeof e.pointerId === "number" && pid !== e.pointerId)) return;
         const wasDragging = dragging;
         const dy = Math.max(0, lastY - startY);
-        const dt = Math.max(1, performance.now() - startT);
-        const vy = dy / dt;
-        const shouldClose = wasDragging && !cancelled && (dy > cachedThreshold || (dy > 40 && vy > 0.45));
-        resetDrag(wasDragging);
-        if (wasDragging) {
-          skipClickUntil = performance.now() + 80;
-          if (shouldClose) closeFn();
+        const now = performance.now();
+        const vy = wasDragging ? vel.release(dy, startT, now) : 0;
+        const shouldClose = wasDragging && !cancelled && (dy >= cachedThreshold || (dy > 40 && vy > 0.45));
+        if (wasDragging) skipClickUntil = now + 80;
+        if (shouldClose && slideOutOnDismiss) {
+          unbindWin();
+          cancelFrame();
+          pid = null;
+          lastMoveEv = null;
+          dragging = false;
+          appliedDrag = false;
+          dismissWithSlideOut();
+          return;
         }
+        resetDrag(wasDragging, wasDragging && !shouldClose);
+        if (wasDragging && shouldClose) closeFn();
       };
       cancelers.push(() => {
         if (pid !== null || dragging || appliedDrag || drawerEl.classList?.contains("is-dragging")) {
-          resetDrag(false);
+          resetDrag(false, false);
         }
       });
       let tStartX = 0, tStartY = 0, tTracking = false;
       zone.addEventListener("touchstart", (e) => {
         tTracking = false;
-        if (innerWidth > 760 || !isOpenFn() || !e.touches || e.touches.length !== 1) return;
-        if (e.target?.closest?.("button:not(.sd-handle):not(.np-handle), a, [popover]")) return;
+        if (dismissing || !isSheetMode() || !isOpenFn() || !e.touches || e.touches.length !== 1) return;
+        if (e.target?.closest?.("button:not(.sd-handle):not(.np-handle), a, input, textarea, select, [popover]")) return;
         tStartX = e.touches[0].clientX;
         tStartY = e.touches[0].clientY;
         tTracking = true;
       }, { passive: true });
       zone.addEventListener("touchmove", (e) => {
-        if (!tTracking || innerWidth > 760 || !isOpenFn() || !e.touches || e.touches.length !== 1) return;
+        if (!tTracking || dismissing || !isSheetMode() || !isOpenFn() || !e.touches || e.touches.length !== 1) return;
         const dy = e.touches[0].clientY - tStartY;
         const dx = e.touches[0].clientX - tStartX;
-        // Block CriOS native pull-to-refresh on the very first downward drag frame.
+        // Block CriOS / Safari native pull-to-refresh on the very first downward drag frame.
         if (dy > 0 && Math.abs(dy) >= Math.abs(dx) && e.cancelable) {
           e.preventDefault();
         }
@@ -38416,22 +44466,25 @@
       zone.addEventListener("touchend", () => { tTracking = false; }, { passive: true });
       zone.addEventListener("touchcancel", () => { tTracking = false; }, { passive: true });
       zone.addEventListener("pointerdown", (e) => {
-        if (innerWidth > 760 || !isOpenFn()) return;
+        if (dismissing || !isSheetMode() || !isOpenFn()) return;
         if (e.pointerType === "mouse" && e.button !== 0) return;
-        if (e.target.closest("button:not(.sd-handle):not(.np-handle), a, [popover]")) return;
+        if (e.target.closest("button:not(.sd-handle):not(.np-handle), a, input, textarea, select, [popover]")) return;
         cancelFrame();
+        clearSpringBack();
         pid = e.pointerId;
         lastMoveEv = null;
         startY = lastY = e.clientY;
         startX = e.clientX;
         startT = performance.now();
+        vel.reset(startY, startT);
         dragging = false;
         appliedDrag = false;
         pendingDy = 0;
         // Cache layout height once on pointerdown: zero layout reads during pointermove or release.
-        cachedH = drawerEl.offsetHeight || 600;
-        cachedFadeDist = Math.max(240, cachedH * 0.5);
-        cachedThreshold = Math.min(120, cachedH * 0.22);
+        const m = computeMetrics();
+        cachedH = m.h;
+        cachedFadeDist = m.fadeDist;
+        cachedThreshold = m.threshold;
         bindWin();
       });
       zone.addEventListener("pointermove", onMove);
@@ -38444,8 +44497,215 @@
         finish(e, false);
       });
     }
+
+    // 2) Scrollable content areas: touch pull-from-top (scrollTop <= 0) to smoothly dismiss.
+    // Never intercepts desktop mouse selection, horizontal code/table swipes, scrolling when scrollTop > 0,
+    // or long-press text selection; blocks iOS Safari rubber-band & CriOS pull-to-refresh on takeover.
+    for (const area of scrollAreas) {
+      if (!area) continue;
+      let state = "idle"; // "idle" | "armed" | "dragging" | "rejected"
+      let startX = 0, startY = 0, startT = 0, dragOriginY = 0, lastY = 0;
+      let appliedDrag = false, pendingDy = 0, rafId = 0;
+      let cachedFadeDist = 300, cachedThreshold = 96;
+      let trackedScrollers = [];
+      let winBound = false;
+      const vel = createVel();
+      const cancelFrame = () => {
+        if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+        rafId = 0;
+      };
+      const flushTouchFrame = () => {
+        rafId = 0;
+        if (state !== "dragging") return;
+        const first = !appliedDrag;
+        if (first) appliedDrag = true;
+        applyDragStyles(first, pendingDy, cachedFadeDist);
+      };
+      const scheduleTouchFrame = () => {
+        if (rafId) return;
+        if (typeof requestAnimationFrame === "function") {
+          rafId = requestAnimationFrame(flushTouchFrame);
+        } else {
+          flushTouchFrame();
+        }
+      };
+      const onTouchAbort = () => {
+        if (state === "dragging" || appliedDrag) resetTouchDrag(false, false);
+        else { unbindTouchWin(); state = "idle"; trackedScrollers = []; }
+      };
+      const onTouchVisChange = () => {
+        if (document.hidden) onTouchAbort();
+      };
+      const unbindTouchWin = () => {
+        if (!winBound) return;
+        winBound = false;
+        window.removeEventListener?.("blur", onTouchAbort);
+        document.removeEventListener?.("visibilitychange", onTouchVisChange);
+      };
+      const bindTouchWin = () => {
+        if (winBound) return;
+        winBound = true;
+        window.addEventListener?.("blur", onTouchAbort);
+        document.addEventListener?.("visibilitychange", onTouchVisChange);
+      };
+      const resetTouchDrag = (keepWillChangeForSettle = false, springBack = false) => {
+        unbindTouchWin();
+        cancelFrame();
+        state = "idle";
+        trackedScrollers = [];
+        const hadApplied = appliedDrag;
+        appliedDrag = false;
+        pendingDy = 0;
+        clearDragStyles(hadApplied, keepWillChangeForSettle, springBack);
+      };
+      const rejectTouch = () => {
+        unbindTouchWin();
+        cancelFrame();
+        state = "rejected";
+        trackedScrollers = [];
+      };
+      const collectScrollAncestors = (target) => {
+        const list = [];
+        let cur = target;
+        let sawArea = false;
+        for (let depth = 0; cur && depth < 24; depth++) {
+          if (typeof cur.scrollTop === "number") {
+            if (cur.scrollTop > 0.5) return null;
+            list.push(cur);
+          }
+          if (cur === area) { sawArea = true; break; }
+          cur = cur.parentElement;
+        }
+        if (!sawArea && typeof area.scrollTop === "number") {
+          if (area.scrollTop > 0.5) return null;
+          list.push(area);
+        }
+        return list;
+      };
+      cancelers.push(() => {
+        if (state === "armed" || state === "dragging" || appliedDrag) {
+          resetTouchDrag(false, false);
+        } else {
+          state = "idle";
+          trackedScrollers = [];
+        }
+      });
+      area.addEventListener("touchstart", (e) => {
+        if (state === "dragging" || appliedDrag) resetTouchDrag(false, false);
+        state = "idle";
+        trackedScrollers = [];
+        if (dismissing || !isSheetMode() || !isOpenFn()) return;
+        if (!e.touches || e.touches.length !== 1 || e._collieSheetPullClaimed) return;
+        const tgt = e.target;
+        if (isInsideDirectZone(tgt)) return;
+        if (typeof opt.canPullContent === "function" && !opt.canPullContent(tgt)) return;
+        if (tgt?.closest?.(ignoreContentSel)) return;
+        if (hasActiveTextSelection()) return;
+        const scrollers = collectScrollAncestors(tgt);
+        if (!scrollers) return;
+        const m = computeMetrics();
+        cachedFadeDist = m.fadeDist;
+        cachedThreshold = m.threshold;
+        const t = e.touches[0];
+        startX = t.clientX;
+        startY = lastY = dragOriginY = t.clientY;
+        startT = performance.now();
+        vel.reset(startY, startT);
+        pendingDy = 0;
+        appliedDrag = false;
+        trackedScrollers = scrollers;
+        state = "armed";
+        bindTouchWin();
+      }, { passive: true });
+      area.addEventListener("touchmove", (e) => {
+        if (state !== "armed" && state !== "dragging") return;
+        if (!e.touches || e.touches.length !== 1) {
+          if (state === "dragging") resetTouchDrag(true, true);
+          else rejectTouch();
+          return;
+        }
+        const t = e.touches[0];
+        const cx = t.clientX, cy = t.clientY;
+        const dx = cx - startX, dy = cy - startY;
+        const absDx = Math.abs(dx), absDy = Math.abs(dy);
+        const now = performance.now();
+        if (state === "armed") {
+          if (dy < -3) { rejectTouch(); return; }
+          if (absDx > 5 && absDy <= absDx * AXIS_RATIO) { rejectTouch(); return; }
+          for (let i = 0; i < trackedScrollers.length; i++) {
+            if (trackedScrollers[i].scrollTop > 0.5) { rejectTouch(); return; }
+          }
+          if (dy <= 3) return;
+          if (absDy <= absDx * AXIS_RATIO) {
+            if (absDx > 4) rejectTouch();
+            return;
+          }
+          if ((now - startT) > LONG_PRESS_MS || hasActiveTextSelection()) {
+            rejectTouch();
+            return;
+          }
+          if (e.cancelable) e.preventDefault();
+          if (stopTouchProp) e.stopPropagation();
+          if (dy < 8) return;
+          state = "dragging";
+          trackedScrollers = [];
+          dragOriginY = startY + 8;
+          lastY = cy;
+          vel.reset(dragOriginY, startT);
+          vel.sample(cy, now);
+          e._collieSheetPullClaimed = true;
+          pendingDy = Math.max(0, cy - dragOriginY);
+          scheduleTouchFrame();
+          return;
+        }
+        if (e.cancelable) e.preventDefault();
+        if (stopTouchProp) e.stopPropagation();
+        e._collieSheetPullClaimed = true;
+        lastY = cy;
+        vel.sample(cy, now);
+        pendingDy = Math.max(0, cy - dragOriginY);
+        scheduleTouchFrame();
+      }, { passive: false });
+      const finishTouch = (cancelled) => {
+        if (state !== "armed" && state !== "dragging") {
+          state = "idle";
+          trackedScrollers = [];
+          return;
+        }
+        const wasDragging = state === "dragging";
+        const moved = Math.max(0, lastY - dragOriginY);
+        const now = performance.now();
+        const vy = wasDragging ? vel.release(moved, startT, now) : 0;
+        const shouldClose = wasDragging && !cancelled && (moved >= cachedThreshold || (moved > 36 && vy > 0.45));
+        if (wasDragging) skipClickUntil = now + 140;
+        if (shouldClose && slideOutOnDismiss) {
+          unbindTouchWin();
+          cancelFrame();
+          state = "idle";
+          trackedScrollers = [];
+          appliedDrag = false;
+          pendingDy = 0;
+          dismissWithSlideOut();
+          return;
+        }
+        resetTouchDrag(wasDragging, wasDragging && !shouldClose);
+        if (wasDragging && shouldClose) closeFn();
+      };
+      area.addEventListener("touchend", () => finishTouch(false), { passive: true });
+      area.addEventListener("touchcancel", () => finishTouch(true), { passive: true });
+    }
   }
-  bindDrawerSheetDrag(pane, fileScrim, [$("#fv-handle"), pane?.querySelector(".fv-head")], () => !!pane && !pane.hidden, () => closeFilePane());
+  bindDrawerSheetDrag(
+    pane,
+    fileScrim,
+    [$("#fv-handle"), pane?.querySelector(".fv-head")],
+    () => !!pane && !pane.hidden,
+    () => {
+      if (!isWideNotesViewport()) sidePaneOverlay = "";
+      closeFilePane({ dismissAll: true });
+    },
+    { scrollAreas: [$("#fv-body")] },
+  );
 
   // ───────────────────────────── Desktop & iPad landscape docked sidebar + tablet portrait (761-1000px) GPU overlay
   let sideCollapsed = !!store.get("sideCollapsed", false);
@@ -38509,7 +44769,7 @@
           clearTimeout(dr._sdHideTimer);
           dr._sdHideTimer = 0;
         }
-        if (!dr.hidden || dr.classList?.contains("is-dragging") || dr.classList?.contains("is-sheet-opening") || dr.classList?.contains("is-sheet-prep") || dr.style?.transform) {
+        if (!dr.hidden || dr.classList?.contains("is-dragging") || dr.classList?.contains("is-sheet-opening") || dr.classList?.contains("is-sheet-prep") || dr.classList?.contains("is-sheet-closing") || dr.style?.transform) {
           resetDrawerMotion(dr);
           dr.hidden = true;
           if ("inert" in dr) dr.inert = true;
@@ -38519,14 +44779,14 @@
       if (!sc) continue;
       if (desktopMode) {
         if (!sc.hidden) sc.hidden = true;
-        sc.classList?.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
+        sc.classList?.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
         if (sc.style?.opacity) sc.style.opacity = "";
       } else if (open) {
         if (sc.hidden) sc.hidden = false;
       } else if (!dr || dr.hidden || forceHeal) {
         clearMobileSheetOpen(sc);
         clearSheetWillChange(sc);
-        sc.classList?.remove("is-dragging", "is-scrim-hold");
+        sc.classList?.remove("is-dragging", "is-scrim-closing", "is-scrim-hold");
         if (sc.style?.opacity) sc.style.opacity = "";
         if (!sc.hidden) sc.hidden = true;
       }
@@ -38641,17 +44901,25 @@
     const layoutW = (typeof measuredAppW === "number" && measuredAppW >= 320 && Math.abs(measuredAppW - innerWidth) <= 64)
       ? measuredAppW
       : innerWidth;
-    const drawerW = (isAnyRightDrawerOpen() && isDesktopDrawerViewport()) ? (_lastDrawerW || drawerDefaultW()) : 0;
+    const rightDrawerOpen = isAnyRightDrawerOpen() && isDesktopDrawerViewport();
+    const fromDrawerW = rightDrawerOpen ? (_lastDrawerW || drawerDefaultW(want ? sideW : SIDE_RAIL_W)) : 0;
+    const toDrawerW = rightDrawerOpen ? (want ? fromDrawerW : unifiedDrawerW(sideW)) : 0;
+    const drawerW = fromDrawerW;
     const hasNotes = view === "collie" && !drawerW && isWideNotesViewport() && !!col?.classList?.contains("has-notes");
     const sc = view === "collie" ? viewScroller("collie") : null;
     const gutter = scrollerGutterW(sc);
     const colW = currentColW();
-    const lockSnap = canGlide && sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const lockSnap = canGlide && sc
+      ? (collieLayoutLock?.snap || captureColliePos(sc, { pinScreen: true }))
+      : null;
     // Compute pre/post notes shift mathematically from known sideW / SIDE_RAIL_W (zero offsetWidth reflow).
     const prevNotesShift = hasNotes ? computeCollieShiftPx(280, want ? sideW : SIDE_RAIL_W) : 0;
     const nextNotesShift = hasNotes ? computeCollieShiftPx(280, want ? SIDE_RAIL_W : sideW) : 0;
 
     if (!canGlide) {
+      const noGlideSnap = !opts.immediate && view === "collie" && sc && sc.clientHeight > 0
+        ? (collieLayoutLock?.snap || captureColliePos(sc, { pinScreen: true }))
+        : null;
       appEl.classList.toggle("side-collapsed", want);
       document.body?.classList?.toggle("side-collapsed", want);
       if (view === "collie") {
@@ -38659,6 +44927,10 @@
         if (want) {
           const crewEl = $("#crew");
           if (crewEl) { syncCrewCompact(crewEl); crewEl._syncScrollFade?.(); }
+        }
+        if (noGlideSnap) {
+          applyColliePos(sc, noGlideSnap);
+          syncCollieResizeBaseline();
         }
       }
       if (pane && !pane.hidden && isDesktopDrawerViewport()) { setFileW(unifiedDrawerW()); syncFileWidenUI(); }
@@ -38669,21 +44941,22 @@
     }
 
     const stageCollieClose = want && view === "collie" && !!sc?.style;
+    const planAExpand = !want && view === "collie" && !!sc?.style;
     const threadEls = view === "collie"
-      ? (stageCollieClose ? [sc] : [$("#super-thread"), $("#super-working")].filter((e) => e?.style))
+      ? ((stageCollieClose || planAExpand) ? [sc] : [$("#super-thread"), $("#super-working")].filter((e) => e?.style))
       : [];
     const compEl = view === "collie" && $("#super-composer")?.style ? $("#super-composer") : null;
     const activeViewEl = $(".view:not([hidden]):not(.is-parked)") || col;
     const headPushEls = [
       activeViewEl?.querySelector?.(".d-head .d-title"),
-      view === "collie" ? $("#crew") : null,
+      want && view === "collie" ? $("#crew") : null,
     ].filter((e) => e?.style);
     const sideFullEl = sideEl.querySelector?.(".side-full");
     const sideRailEl = sideEl.querySelector?.(".side-rail");
     if (_collieShiftRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(_collieShiftRAF);
       _collieShiftRAF = 0;
-      if (stageCollieClose) {
+      if (stageCollieClose || planAExpand) {
         for (const el of [$("#super-thread"), $("#super-working")]) {
           if (el?.style) el.style.transform = "";
         }
@@ -38691,8 +44964,10 @@
     }
 
     // P0-A invariant: write ALL staging state (--side-anim-w + is-side-closing/is-side-opening)
-    // BEFORE toggling steady-state `side-collapsed` with ZERO layout reads in between so Frame 0
-    // keeps --side-w pinned at its starting track width with zero forced synchronous layout.
+    // BEFORE toggling steady-state `side-collapsed` with ZERO layout reads in between.
+    // On expand (Plan A, #t22686), --side-w and #crew settle to final expanded layout on Frame 0
+    // (along with any right-drawer width clamp) so the entire 240ms glide is pure GPU translate3d
+    // to 0 with zero T=240ms text rewrap, height shift, or end jolt.
     let isOpening = false;
     sideEl.style.setProperty("--side-anim-w", sideW + "px");
     if (want) {
@@ -38707,6 +44982,11 @@
     }
     appEl.classList.toggle("side-collapsed", want);
     document.body?.classList?.toggle("side-collapsed", want);
+    if (!want && rightDrawerOpen && Math.abs(toDrawerW - fromDrawerW) >= 1) {
+      if (pane && !pane.hidden) setFileW(toDrawerW);
+      if (activeThreadRoot) setThreadW(toDrawerW);
+      if (activeWorkerKey) setWorkerW(toDrawerW);
+    }
 
     const deltaW = Math.max(0, sideW - SIDE_RAIL_W);
     let sideFrom = 0, sideTo = 0, chatFrom = 0, chatTo = 0, compFrom = 0, compTo = 0;
@@ -38734,23 +45014,29 @@
         compTo = nextNotesShift;
       }
     } else {
-      // Expanding left sidebar (54px rail -> sideW): stage Column 1 at 54px, zero Frame-0 reflow (#t12980, #t12984)
+      // Expanding left sidebar (54px rail -> sideW, Plan A, #t22686): Column 1 already holds final
+      // --side-w and #crew is hidden on Frame 0, so .viewer.chatbg + #super-composer + .d-title
+      // glide purely on GPU from collapsed visual coordinates straight into 0 (exact S1 steady state).
       sideFrom = -deltaW;
       sideTo = 0;
-      const fromMainW = Math.max(320, layoutW - SIDE_RAIL_W - drawerW);
-      const toMainW = Math.max(320, layoutW - sideW - drawerW);
-      const fromM = threadMetrics(fromMainW, colW, gutter);
-      const toM = threadMetrics(toMainW, colW, gutter);
-      const fromC = composerMetrics(fromMainW, colW);
-      const toC = composerMetrics(toMainW, colW);
-      chatFrom = prevNotesShift;
-      chatTo = (sideW + toM.padLeft + nextNotesShift) - (SIDE_RAIL_W + fromM.padLeft);
-      compFrom = prevNotesShift;
-      compTo = (sideW + toC.padLeft + nextNotesShift) - (SIDE_RAIL_W + fromC.padLeft);
+      const fromMainW = Math.max(320, layoutW - SIDE_RAIL_W - fromDrawerW);
+      const toMainW = Math.max(320, layoutW - sideW - toDrawerW);
+      const fromCenter = SIDE_RAIL_W + fromMainW / 2 + prevNotesShift;
+      const toCenter = sideW + toMainW / 2 + nextNotesShift;
+      const expandDelta = fromCenter - toCenter;
+      chatFrom = planAExpand ? expandDelta : (nextNotesShift + expandDelta);
+      chatTo = planAExpand ? 0 : nextNotesShift;
+      compFrom = planAExpand ? expandDelta : (nextNotesShift + expandDelta);
+      compTo = planAExpand ? 0 : nextNotesShift;
     }
 
     const dur = 240;
     let t0 = 0;
+    const formatNotesCompTr = (dx) => {
+      if (Math.abs(dx) < 0.005) return "translate3d(var(--notes-shift, 0px), 0, 0)";
+      const sign = dx >= 0 ? "+" : "-";
+      return `translate3d(calc(var(--notes-shift, 0px) ${sign} ${Math.abs(dx).toFixed(2)}px), 0, 0)`;
+    };
     const applyFrame = (sx, cx, cpx, prog) => {
       const counterX = (-sx).toFixed(2);
       sideEl.style.transform = `translate3d(${sx.toFixed(2)}px, 0, 0)`;
@@ -38764,7 +45050,7 @@
         const railOp = want ? Math.min(1, 0.38 + prog * 1.35) : Math.max(0, 1 - prog * 2.2);
         sideRailEl.style.opacity = railOp.toFixed(3);
       }
-      const headOffset = stageCollieClose ? sx : Math.max(0, deltaW + sx);
+      const headOffset = (stageCollieClose || !want) ? sx : Math.max(0, deltaW + sx);
       if (headPushEls.length) {
         const htr = `translate3d(${headOffset.toFixed(2)}px, 0, 0)`;
         for (const el of headPushEls) el.style.transform = htr;
@@ -38773,7 +45059,11 @@
         const ctr = `translate3d(${cx.toFixed(2)}px, 0, 0)`;
         for (const el of threadEls) el.style.transform = ctr;
       }
-      if (compEl) compEl.style.transform = `translate3d(${cpx.toFixed(2)}px, 0, 0)`;
+      if (compEl) {
+        compEl.style.transform = (planAExpand && hasNotes)
+          ? formatNotesCompTr(cpx)
+          : `translate3d(${cpx.toFixed(2)}px, 0, 0)`;
+      }
     };
     const deferIdle = (fn) => {
       if (typeof requestIdleCallback === "function") {
@@ -38798,8 +45088,9 @@
       for (const el of threadEls) el.style.transform = "";
       if (compEl) compEl.style.transform = "";
       _collieShiftCur = hasNotes ? nextNotesShift : 0;
-      if (view === "collie" && sc && lockSnap) {
+      if (!planAExpand && view === "collie" && sc && lockSnap) {
         applyColliePos(sc, lockSnap);
+        syncCollieResizeBaseline();
       }
       // P0-B Stage 2 (deferred post-frame + idle, guarded by _sideGlideGen against rapid re-toggles).
       const runDeferredTail = () => {
@@ -38833,6 +45124,9 @@
       }
     };
     applyFrame(sideFrom, chatFrom, compFrom, 0);
+    if ((planAExpand || stageCollieClose) && sc && lockSnap) {
+      applyColliePos(sc, lockSnap);
+    }
     let sync = true;
     const step = (now) => {
       if (sync) { finishSideGlide(true); return; }
@@ -38925,6 +45219,8 @@
   const npHeadEl = $("#np-head");
   const npBodyEl = $("#np-body");
   const thHeadDot = $("#collie-threads-dot");
+  const npThreadsBarEl = $("#np-threads-bar");
+  const npThreadsReadAllEl = $("#np-threads-read-all");
   const thPopList = $("#collie-threads-list");
   const normalizeSidePanePref = (v) => (v === "notes" || v === "threads" || v === "none") ? v : "";
   let sidePanePref = (() => {
@@ -39557,7 +45853,12 @@
     notesScrim,
     [$("#np-handle"), npHeadEl],
     () => notesOpen && !isWideNotesViewport(),
-    () => hideNotebookFromCard(),
+    () => {
+      fileNavStack = [];
+      clearDrawerReturnStack({ syncHistory: true });
+      hideNotebookFromCard();
+    },
+    { scrollAreas: [$("#np-body")] },
   );
   npTabNotesBtn?.addEventListener("click", (ev) => {
     ev.preventDefault();
@@ -39588,7 +45889,7 @@
       return;
     }
     if (ev.target.closest("#np-tabs")) return;
-    if (ev.target.closest("[data-th-pick]")) return;
+    if (ev.target.closest("[data-th-pick], [data-th-read-all]")) return;
     const fBtn = ev.target.closest("[data-np-file]");
     if (fBtn) {
       ev.preventDefault();
@@ -39792,7 +46093,8 @@
     const info = threadInfo || computeReplyThreads(entries);
     const pendList = activePending();
     const pendKey = `${sup.hasPending ? 1 : 0}:${pendList.map((p) => p.id).join(",")}:${dismissedLocal.size ? [...dismissedLocal].join(",") : ""}`;
-    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|tr:${_topicReadGen}`;
+    const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
+    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
     const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${sidePanePref}|${sidePaneOverlay}|${dayBounds()}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
@@ -39823,12 +46125,19 @@
         const cursorUnread = isTopicCursorUnread(th);
         if (cursorUnread) anyCursorUnread = true;
         const unread = cursorUnread && isTopicVisuallyUnread(th);
+        const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic) continue;
-        // 4-tier priority: 0 = unclosed pending (--opt / --check), 1 = unread Collie reply/report, 2 = running workers, 3 = settled/history.
-        const tier = pending ? 0 : (unread ? 1 : (hasActiveWorker ? 2 : 3));
+        // 5-tier priority:
+        // 0 = unclosed pending (--opt / --check)
+        // 1 = unread Collie reply/report on substantial (>=3 msg) topic
+        // 2 = running workers
+        // 3 = settled substantial (>=3 msg) history
+        // 4 = finished 1-2 msg one-offs & truncated 1-msg remnants (parked in history)
+        const tier = pending ? 0 : (unread && !isStub ? 1 : (hasActiveWorker ? 2 : (!isStub ? 3 : 4)));
         allRows.push({
           th,
           tier,
+          isStub,
           pending,
           pendingKind,
           unread,
@@ -39841,15 +46150,16 @@
       _hasAnyTopicCursorUnread = anyCursorUnread;
       allRows.sort((a, b) => {
         if (a.tier !== b.tier) return a.tier - b.tier;
+        if (a.tier === 4 && a.unread !== b.unread) return a.unread ? -1 : 1;
         const ta = +new Date(a.th.latest?.at || 0) || 0;
         const tb = +new Date(b.th.latest?.at || 0) || 0;
         if (tb !== ta) return tb - ta;
         return String(b.th.latest?.id || "").localeCompare(String(a.th.latest?.id || ""));
       });
-      activeRows = allRows.filter((r) => r.inProgress || r.unread);
+      activeRows = allRows.filter((r) => r.inProgress || (r.unread && !r.isStub));
       _thMenuRowsCache = { key: rowsKey, allRows, activeRows };
     }
-    const inactiveRows = allRows.filter((r) => !r.inProgress && !r.unread);
+    const inactiveRows = allRows.filter((r) => !r.inProgress && (!r.unread || r.isStub));
     const pendingRowsCount = allRows.filter((r) => r.pending).length;
     const unreadRowsCount = allRows.filter((r) => r.unread).length;
     const hasAttention = pendingRowsCount > 0 || unreadRowsCount > 0;
@@ -39861,6 +46171,13 @@
     if (notesBtnDot) {
       notesBtnDot.hidden = !hasAttention;
       notesBtnDot.classList?.toggle("is-unread-only", unreadOnly);
+    }
+    if (npThreadsBarEl) {
+      npThreadsBarEl.hidden = unreadRowsCount === 0;
+    }
+    if (npThreadsReadAllEl) {
+      const readAllLabel = tx("notes.markAllRead", "全部已读");
+      if (npThreadsReadAllEl.textContent !== readAllLabel) npThreadsReadAllEl.textContent = readAllLabel;
     }
     if (notesBtn) {
       notesBtn.classList.toggle("has-pending", pendingRowsCount > 0);
@@ -39877,9 +46194,10 @@
     }
     const shownActive = activeRows.slice(0, 20);
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - shownActive.length));
-    const rowSigOf = ({ th, tier, pending, pendingKind, unread, activeWorkers, hasBlockedWorker, inProgress }) => [
+    const rowSigOf = ({ th, tier, isStub, pending, pendingKind, unread, activeWorkers, hasBlockedWorker, inProgress }) => [
       th.rootId,
       tier,
+      isStub ? 1 : 0,
       th.replyCount,
       th.branchCount,
       th.latest?.id || "",
@@ -39913,7 +46231,7 @@
       syncNotebookExpanded();
       return;
     }
-    const renderRow = ({ th, pending, pendingKind, unread, activeWorkers, hasBlockedWorker, inProgress }, foldMeta) => {
+    const renderRow = ({ th, isStub, pending, pendingKind, unread, activeWorkers, hasBlockedWorker, inProgress }, foldMeta) => {
       const isAct = activeThreadRoot === th.rootId;
       const lastAt = th.latest?.at ? sepTime(+new Date(th.latest.at)) : "";
       const metaParts = [];
@@ -39948,8 +46266,8 @@
         : "";
       const pendCls = pending ? ` is-pending is-pending-${pendingKind}` : "";
       const unreadCls = unread && !pending ? " is-unread" : "";
-      const surfaced = inProgress || unread;
-      return `<button type="button" class="th-pop-item${isAct ? " active" : ""}${pendCls}${unreadCls}${surfaced ? " is-active" : " is-inactive"}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}"${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}>
+      const surfaced = inProgress || (unread && !isStub);
+      return `<button type="button" class="th-pop-item${isAct ? " active" : ""}${pendCls}${unreadCls}${surfaced ? " is-active" : " is-inactive"}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}"${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
         <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${dotHtml}<div class="th-pop-title" title="${esc(th.fullTitle || th.title)}">${esc(th.title)}</div>${cueHtml}</div>
         ${previewHtml}
         ${metaHtml}
@@ -39985,6 +46303,11 @@
     thPopList.innerHTML = activeRowsHtml + inactiveSecHtml;
     syncNotebookExpanded();
   }
+  npThreadsReadAllEl?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    markAllTopicsRead();
+  });
   thPopList?.addEventListener("click", (e) => {
     const item = e.target.closest("[data-th-pick]");
     if (!item) return;
@@ -41072,10 +47395,13 @@
       sidePaneOverlay = "";
       syncNotebookVisibility({ immediate: true });
     }
+    const closingSideOverlay = !desktopMode && sideOverlayOpen && isOverlaySidebarViewport();
+    if (closingSideOverlay) setSideOverlayOpen(false);
     clearTimeout(tdHideTimer);
     tdHideTimer = 0;
     if (tdDrawer) tdDrawer._sdHideTimer = 0;
-    resetDrawerMotion(tdDrawer);
+    const wasClosingOverlay = !desktopMode && !hadThread && !!tdDrawer && !tdDrawer.hidden;
+    resetDrawerMotion(tdDrawer, { keepWillChange: wasClosingOverlay });
     const switched = activeThreadRoot !== realRoot;
     if (tdDraftRoot && tdDraftRoot !== realRoot) tdComposer?._clearFiles?.();
     tdDraftRoot = realRoot;
@@ -41103,18 +47429,20 @@
     if ("inert" in tdDrawer) tdDrawer.inert = false;
     if (tdScrim) {
       clearMobileSheetOpen(tdScrim);
-      tdScrim.classList.remove("is-dragging");
+      tdScrim.classList.remove("is-dragging", "is-scrim-closing");
       tdScrim.style.opacity = "";
       if (desktopMode) {
         tdScrim.hidden = true;
       } else {
-        if (mobileSwap) holdScrimImmediate(tdScrim);
+        if (mobileSwap || closingSideOverlay) holdScrimImmediate(tdScrim);
         tdScrim.hidden = false;
       }
     }
     if (!desktopMode && !hadThread && !opts.immediate) {
       if (wasHidden && !mobileSwap) {
-        playMobileSheetOpen(tdDrawer, tdScrim);
+        playMobileSheetOpen(tdDrawer, closingSideOverlay ? null : tdScrim);
+      } else if (!wasHidden && !mobileSwap) {
+        playMobileSheetOpen(tdDrawer, closingSideOverlay ? null : tdScrim, { resume: true });
       } else {
         promoteSheetWillChange(tdDrawer, "transform", 340);
         if (tdScrim) promoteSheetWillChange(tdScrim, "opacity", 340);
@@ -41253,16 +47581,19 @@
       tdDrawer.classList.add("is-closing");
     } else if (overlayCloseAnim) {
       resetDrawerMotion(tdDrawer, { keepWillChange: true });
-      promoteSheetWillChange(tdDrawer, "transform", 320);
+      tdDrawer.classList.add("is-sheet-closing");
+      promoteSheetWillChange(tdDrawer, "transform", 0);
     } else {
       resetDrawerMotion(tdDrawer);
     }
     if (tdScrim) {
       clearMobileSheetOpen(tdScrim);
-      tdScrim.classList.remove("is-dragging");
+      tdScrim.classList.remove("is-dragging", "is-scrim-closing");
       tdScrim.style.opacity = "";
-      if (overlayCloseAnim) promoteSheetWillChange(tdScrim, "opacity", 320);
-      else clearSheetWillChange(tdScrim);
+      if (overlayCloseAnim) {
+        tdScrim.classList.add("is-scrim-closing");
+        promoteSheetWillChange(tdScrim, "opacity", 0);
+      } else clearSheetWillChange(tdScrim);
       if (desktopMode) tdScrim.hidden = true;
     }
     appEl.classList.remove("has-thread");
@@ -41286,7 +47617,7 @@
       tdDrawer.hidden = true;
       if ("inert" in tdDrawer) tdDrawer.inert = true;
       if (tdScrim) {
-        tdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
+        tdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
         clearSheetWillChange(tdScrim);
         tdScrim.style.opacity = "";
         tdScrim.hidden = true;
@@ -41301,9 +47632,10 @@
         ? computeCollieShiftPx(280) : 0;
       glided = runDesktopDrawerGlide({ kind: "close", drawerEl: tdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
       if (!glided) { tdHideTimer = setTimeout(hideNow, 170); if (tdDrawer) tdDrawer._sdHideTimer = tdHideTimer; }
+    } else if (overlayCloseAnim) {
+      tdHideTimer = playOverlaySheetClose(tdDrawer, tdScrim, hideNow);
     } else {
-      tdHideTimer = setTimeout(hideNow, innerWidth <= 760 ? 280 : 270);
-      if (tdDrawer) tdDrawer._sdHideTimer = tdHideTimer;
+      hideNow();
     }
     if (!desktopMode && !switching) {
       if (isKbFlipActive()) clearKbFlip({ flushVH: true });
@@ -41358,7 +47690,17 @@
     }, { passive: true });
     tdCloseBtn?.addEventListener("click", () => closeThreadDrawer());
     tdScrim?.addEventListener("click", () => closeThreadDrawer({ dismissAll: true }));
-    bindDrawerSheetDrag(tdDrawer, tdScrim, [tdHandleBtn, tdHeadEl], () => !!activeThreadRoot, () => closeThreadDrawer());
+    bindDrawerSheetDrag(
+      tdDrawer,
+      tdScrim,
+      [tdHandleBtn, tdHeadEl],
+      () => !!activeThreadRoot,
+      () => {
+        if (!isWideNotesViewport()) sidePaneOverlay = "";
+        closeThreadDrawer({ dismissAll: true });
+      },
+      { scrollAreas: [tdBodyEl] },
+    );
     tdWorkersEl?.addEventListener("click", (e) => {
       const a = e.target.closest("a.td-worker[data-td-worker]");
       if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
@@ -41693,74 +48035,105 @@
       tx("worker.todoSteps", "{done}/{total} 步", { done: d, total: tot }),
     );
   }
-  function extractWorkerTodos(msgs) {
-    if (!Array.isArray(msgs) || !msgs.length) return null;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      if (!m || m.kind !== "tool") continue;
-      const nm = String(m.name || "").trim().toLowerCase();
-      if (nm !== "update_steps" && nm !== "todowrite" && nm !== "todo_write" && nm !== "update_plan") continue;
-      const items = [];
-      const detail = String(m.detail || "").trim();
-      if (detail) {
-        for (const rawLine of detail.split("\n")) {
-          const ln = rawLine.trim();
-          const mm = ln.match(/^\[(x|>| |-|!)\]\s+(.+)$/i);
-          if (!mm) continue;
-          const mark = mm[1].toLowerCase();
-          const status = mark === "x" ? "done"
-            : mark === ">" ? "active"
-            : mark === "-" ? "skipped"
-            : mark === "!" ? "failed"
-            : "pending";
-          items.push({ title: mm[2].trim(), status });
-        }
-      }
-      if (!items.length) {
-        const rawJson = String(m.detail || m.input || "").trim();
-        if (rawJson.startsWith("{") || rawJson.startsWith("[")) {
-          try {
-            const parsed = JSON.parse(rawJson);
-            const arr = Array.isArray(parsed) ? parsed : (parsed?.steps || parsed?.todos || parsed?.plan);
-            if (Array.isArray(arr)) {
-              for (const s of arr) {
-                if (!s || typeof s !== "object") continue;
-                const st = String(s.status || "").toLowerCase();
-                const title = String(s.title || s.content || s.step || s.activeForm || "").trim();
-                if (!title) continue;
-                const status = (st === "done" || st === "completed") ? "done"
-                  : (st === "in_progress" || st === "running" || st === "active") ? "active"
-                  : (st === "skipped" || st === "cancelled" || st === "canceled") ? "skipped"
-                  : (st === "failed" || st === "error") ? "failed"
-                  : "pending";
-                items.push({ title, status });
-              }
-            }
-          } catch {}
-        }
-      }
-      if (items.length) {
-        const done = items.filter((it) => it.status === "done").length;
-        const activeIdx = items.findIndex((it) => it.status === "active");
-        const total = items.length;
-        const displayStep = activeIdx >= 0 ? activeIdx + 1 : done;
-        const activeTitle = activeIdx >= 0
-          ? items[activeIdx].title
-          : (done >= total ? tx("worker.todoAllDone", "全部步骤已完成") : (items[0]?.title || ""));
-        return { items, done, total, displayStep, activeTitle };
+  function parseWorkerTodoMsg(m) {
+    if (!m || m.kind !== "tool") return null;
+    const nm = String(m.name || "").trim().toLowerCase();
+    if (nm !== "update_steps" && nm !== "todowrite" && nm !== "todo_write" && nm !== "update_plan") return null;
+    const items = [];
+    const detail = String(m.detail || "").trim();
+    if (detail) {
+      for (const rawLine of detail.split("\n")) {
+        const ln = rawLine.trim();
+        const mm = ln.match(/^\[(x|>| |-|!)\]\s+(.+)$/i);
+        if (!mm) continue;
+        const mark = mm[1].toLowerCase();
+        const status = mark === "x" ? "done"
+          : mark === ">" ? "active"
+          : mark === "-" ? "skipped"
+          : mark === "!" ? "failed"
+          : "pending";
+        items.push({ title: mm[2].trim(), status });
       }
     }
-    return null;
+    if (!items.length) {
+      const rawJson = String(m.detail || m.input || "").trim();
+      if (rawJson.startsWith("{") || rawJson.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(rawJson);
+          const arr = Array.isArray(parsed) ? parsed : (parsed?.steps || parsed?.todos || parsed?.plan);
+          if (Array.isArray(arr)) {
+            for (const s of arr) {
+              if (!s || typeof s !== "object") continue;
+              const st = String(s.status || "").toLowerCase();
+              const title = String(s.title || s.content || s.step || s.activeForm || "").trim();
+              if (!title) continue;
+              const status = (st === "done" || st === "completed") ? "done"
+                : (st === "in_progress" || st === "running" || st === "active") ? "active"
+                : (st === "skipped" || st === "cancelled" || st === "canceled") ? "skipped"
+                : (st === "failed" || st === "error") ? "failed"
+                : "pending";
+              items.push({ title, status });
+            }
+          }
+        } catch {}
+      }
+    }
+    if (!items.length) return null;
+    const done = items.filter((it) => it.status === "done").length;
+    const activeIdx = items.findIndex((it) => it.status === "active");
+    const total = items.length;
+    const displayStep = activeIdx >= 0 ? activeIdx + 1 : done;
+    const activeTitle = activeIdx >= 0
+      ? items[activeIdx].title
+      : (done >= total ? tx("worker.todoAllDone", "全部步骤已完成") : (items[0]?.title || ""));
+    return { items, done, total, displayStep, activeTitle };
+  }
+  function extractWorkerTodos(msgs, fallbackPlan = null) {
+    if (Array.isArray(msgs) && msgs.length) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const parsed = parseWorkerTodoMsg(msgs[i]);
+        if (parsed) return parsed;
+      }
+    }
+    return fallbackPlan ? parseWorkerTodoMsg(fallbackPlan) : null;
+  }
+  function wdCompactCwdLabel(rawCwd, shortCwd, mach, machines) {
+    const raw = String(rawCwd || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const shortS = String(shortCwd || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const machPrefix = (Array.isArray(machines) && machines.length > 1 && mach) ? machineName(mach) : "";
+    const src = shortS || raw;
+    let disp = "";
+    if (!src) {
+      disp = "";
+    } else if (src === "~" || src === "/") {
+      disp = src;
+    } else if (src.startsWith("~/")) {
+      const parts = src.slice(2).split("/").filter(Boolean);
+      disp = parts.length > 2 ? `~/…/${parts.slice(-2).join("/")}` : `~/${parts.join("/")}`;
+    } else if (src.startsWith("/")) {
+      const parts = src.slice(1).split("/").filter(Boolean);
+      disp = parts.length > 2 ? `/…/${parts.slice(-2).join("/")}` : `/${parts.join("/")}`;
+    } else {
+      const parts = src.split("/").filter(Boolean);
+      disp = parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : parts.join("/");
+    }
+    const label = machPrefix ? (disp ? `${machPrefix} · ${disp}` : machPrefix) : disp;
+    const fullPath = raw || shortS;
+    const fullTitle = machPrefix ? (fullPath ? `${machPrefix} · ${fullPath}` : machPrefix) : fullPath;
+    return { label, fullTitle };
   }
   function setWdTodoOpen(open) {
     const want = !!(open && wdTodosState?.items?.length && !wdComposerOpen);
+    if (!want) wdTodoSheetEl?._cancelSheetDrag?.();
     wdDockWrapEl?.classList?.toggle?.("is-todo-open", want);
     wdTodoTriggerEl?.setAttribute?.("aria-expanded", want ? "true" : "false");
     wdTodoSheetEl?.setAttribute?.("aria-hidden", want ? "false" : "true");
+    if (wdTodoSheetEl) wdTodoSheetEl.inert = !want;
   }
   function renderWdPeekNote() {
     if (!wdPeekNoteEl) return;
     const hasTodos = !!(wdTodosState?.items?.length);
+    if (!hasTodos) setWdTodoOpen(false);
     wdPeekNoteEl.hidden = hasTodos;
     if (wdTodoTriggerEl) wdTodoTriggerEl.hidden = !hasTodos;
     if (hasTodos) return;
@@ -41900,12 +48273,14 @@
     const promise = api("/api/transcript?" + q).then((r) => {
       const nextMsgs = r?.messages || [];
       const nextEarlier = r?.earlier || 0;
+      const nextPlan = r?.plan || null;
       keepThread(cacheKey, nextMsgs);
+      keepThreadPlan(cacheKey, nextPlan);
       wdHistoryEarlier.set(cacheKey, nextEarlier);
       wdHistoryFetchedAt.set(cacheKey, performance.now());
       while (wdHistoryEarlier.size > 24) wdHistoryEarlier.delete(wdHistoryEarlier.keys().next().value);
       while (wdHistoryFetchedAt.size > 24) wdHistoryFetchedAt.delete(wdHistoryFetchedAt.keys().next().value);
-      return { messages: nextMsgs, earlier: nextEarlier, q };
+      return { messages: nextMsgs, earlier: nextEarlier, plan: nextPlan, q };
     }).finally(() => {
       if (wdHistoryInflight.get(cacheKey)?.promise === promise) wdHistoryInflight.delete(cacheKey);
     });
@@ -42192,26 +48567,43 @@
     };
     wdPrewarmTimer = setTimeout(step, 24);
   }
-  function resetWdChatStateOnly() {
+  function resetWdChatStateOnly(opts = null) {
     if (!wdThreadEl) return;
     clearStartupFallback(wdThreadEl);
     cancelWdPrewarm();
+    if (!opts?.preserveBriefPref) {
+      cancelBriefAutoCollapse(wdThreadEl);
+      wdThreadEl._taskBriefManualState = null;
+      wdThreadEl._startupBriefAutoExpanded = false;
+      wdThreadEl._hadRealProgress = false;
+    } else if (wdThreadEl._hadRealProgress) {
+      cancelBriefAutoCollapse(wdThreadEl);
+      wdThreadEl._startupBriefAutoExpanded = false;
+    }
     clearTimeout(wdThreadEl._chunkTimer);
     wdThreadEl._chunkTimer = 0;
     wdThreadEl._chunking = false;
     wdThreadEl._startBackfill = null;
     wdThreadEl._fillViewportTail = null;
-    clearTimeout(wdThreadEl._revealTimer);
-    wdThreadEl._revealTimer = 0;
-    if (wdThreadEl._revealOnEnd) {
-      wdThreadEl.removeEventListener?.("animationend", wdThreadEl._revealOnEnd);
-      wdThreadEl._revealOnEnd = null;
-    }
+    clearWdContentReveal(wdThreadEl);
     clearWdSkelVeil(wdThreadEl);
+    clearWdSwitchFade(wdThreadEl);
     wdThreadEl._awaitingLoad = false;
-    wdThreadEl.classList?.remove("is-content-reveal", "is-switching-load");
+    wdThreadEl.classList?.remove("is-content-reveal", "is-switching-load", "is-worker-swap");
     stopTlLiveTicker(wdThreadEl);
-    wdThreadEl._sig = ""; wdThreadEl._dataSigAll = ""; wdThreadEl._rawMsgsSig = ""; wdThreadEl._tailRawSig = ""; wdThreadEl._tailCacheKey = ""; wdThreadEl._msgs = null; wdThreadEl._blocks = null; wdThreadEl._turnIds = null; wdThreadEl._turnDataSigs = null; wdThreadEl._tlState = null; wdThreadEl._hasRunningStep = false; wdThreadEl._hasTaskBriefFold = false; wdThreadEl._taskBriefPreview = ""; wdThreadEl._lazyRuns = null; wdThreadEl._older = null; wdThreadEl._restore = null; wdThreadEl._expandedPromptKeys = null; wdThreadEl._openCompactKeys = null;
+    clearTimeout(wdThreadEl._earlierLeaveTimer);
+    wdThreadEl._earlierLeaveTimer = 0;
+    clearTimeout(wdThreadEl._autoLoadEarlierTimer);
+    wdThreadEl._autoLoadEarlierTimer = 0;
+    cancelThreadScrollPin(wdThreadEl);
+    wdThreadEl._earlierIdentity = "";
+    wdThreadEl._pendingReconnectAnchor = null;
+    wdThreadEl._loadingEarlier = false;
+    wdThreadEl._earlierLeaving = false;
+    wdThreadEl._keepEmptyEarlierSlot = false;
+    wdThreadEl._animateEarlierPrepend = false;
+    wdThreadEl._deferEarlierRowSync = false;
+    wdThreadEl._sig = ""; wdThreadEl._dataSigAll = ""; wdThreadEl._rawMsgsSig = ""; wdThreadEl._tailRawSig = ""; wdThreadEl._tailCacheKey = ""; wdThreadEl._msgs = null; wdThreadEl._serverPlan = null; wdThreadEl._blocks = null; wdThreadEl._turnIds = null; wdThreadEl._turnDataSigs = null; wdThreadEl._turnContentKeys = null; wdThreadEl._tlState = null; wdThreadEl._hasRunningStep = false; wdThreadEl._lastLiveWorking = undefined; wdThreadEl._lastLiveWaiting = undefined; wdThreadEl._hasTaskBriefFold = false; wdThreadEl._taskBriefPreview = ""; wdThreadEl._lazyRuns = null; wdThreadEl._older = null; wdThreadEl._restore = null; wdThreadEl._expandedPromptKeys = null; wdThreadEl._openCompactKeys = null;
     wdThreadEl._renderedCacheKey = "";
     wdThreadEl._fresh = true;
     wdThreadEl._trackedAtBottom = true;
@@ -42615,7 +49007,9 @@
     const wasHidden = !!wdLiveEl.hidden;
     const wasWorking = !!wdLiveEl.classList?.contains("is-working");
     const prevLiveWorking = wdLiveEl._prevLiveStatus === "working";
+    const prevLiveWaiting = wdLiveEl._prevLiveStatus === "waiting";
     const nextLiveWorking = l.status === "working";
+    const nextLiveWaiting = l.status === "waiting";
     wdLiveEl._prevLiveStatus = l.status || "";
     const isBlockedAsk = l.status === "blocked" && !!l.approval;
     wdThreadEl.classList.toggle("asking", isBlockedAsk);
@@ -42627,7 +49021,7 @@
       }
       mountWdWorkingBar(l.tail, l.meta);
       syncTlLiveWhisper(wdThreadEl, l.tail);
-      if (!prevLiveWorking && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
+      if ((!prevLiveWorking || prevLiveWaiting) && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
         queueMicrotask(() => { if (activeWorkerKey && wdPaneId && !isWdSlidePending()) wdThreadEl._redraw?.(); });
       }
       return;
@@ -42651,7 +49045,7 @@
     wdLiveEl.hidden = nextHidden;
     renderWdPeekNote();
     if (wasHidden !== nextHidden || wasWorking) stick(wdThreadEl, was);
-    if (prevLiveWorking && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
+    if ((prevLiveWorking || prevLiveWaiting !== nextLiveWaiting) && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
       queueMicrotask(() => { if (activeWorkerKey && wdPaneId && !isWdSlidePending()) wdThreadEl._redraw?.(); });
     }
   }
@@ -42728,11 +49122,16 @@
   }
   function syncWdSummaryBar() {
     if (!wdSummaryEl || !wdSummaryTextEl || !activeWorkerKey) return;
-    const { supW, name } = resolveWorkerContext();
+    const { supW, name, liveAgent, past } = resolveWorkerContext();
     const cleanSummary = wdMoreState.summaryText || "";
     const inChat = curWdMode() === "chat";
-    const briefSource = wdThreadEl?._taskBriefPreview || supW?.task || "";
-    const hasTaskBriefFold = !!(inChat && (wdThreadEl?._hasTaskBriefFold || String(supW?.task || "").trim()));
+    const rawSupTask = String(supW?.task || "").trim();
+    const cleanSupIntent = rawSupTask ? (extractCleanIntent(rawSupTask) || firstCleanThreadLine(rawSupTask) || rawSupTask) : "";
+    const briefSource = wdThreadEl?._taskBriefPreview || cleanSupIntent || rawSupTask || "";
+    const hasEarlierInChat = !!(inChat && earlierCursor(wdThreadEl) > 0);
+    const hasRenderedChat = !!(wdThreadEl?._sig || (wdThreadEl?._msgs?.length && !wdThreadEl?._awaitingLoad));
+    const transcriptLoadingInChat = !!(inChat && !hasRenderedChat && (wdThreadEl?._awaitingLoad || liveAgent || past || isBootingAgentWorker({ supW })));
+    const hasTaskBriefFold = !!(inChat && (wdThreadEl?._hasTaskBriefFold || rawSupTask || transcriptLoadingInChat || hasEarlierInChat));
     const hasDistinctNotebookTitle = !!(wdTaskTitle && wdTaskTitle !== name && !isSameBriefText(cleanSummary, briefSource));
     const showTopSummary = !!cleanSummary && (!hasTaskBriefFold || hasDistinctNotebookTitle);
     if (wdSummaryEl.hidden !== !showTopSummary) wdSummaryEl.hidden = !showTopSummary;
@@ -42740,7 +49139,7 @@
     if (wdSummaryTextEl.title !== (showTopSummary ? cleanSummary : "")) wdSummaryTextEl.title = showTopSummary ? cleanSummary : "";
     wdDrawer?.querySelector?.(".wd-top")?.classList?.toggle("has-summary", showTopSummary);
   }
-  function syncWorkerDrawerMeta() {
+  function syncWorkerDrawerMeta(opts = null) {
     if (!activeWorkerKey || !wdDrawer) return;
     const { supW, livePaneId, livePane, liveAgent, name, past } = resolveWorkerContext();
     if (livePaneId && livePaneId !== wdPaneId) wdPaneId = livePaneId;
@@ -42812,9 +49211,11 @@
     const home = ms.find((m) => m.id === mach)?.home;
     const shortCwd = rawCwd ? (home && rawCwd.startsWith(home) ? "~" + rawCwd.slice(home.length) : tilde(rawCwd)) : "";
     const cwdTxt = (ms.length > 1 && mach ? machineName(mach) + (shortCwd ? " · " : "") : "") + shortCwd;
+    const cwdDisp = wdCompactCwdLabel(rawCwd, shortCwd, mach, ms);
     if (wdCwdEl) {
-      setText(wdCwdEl, cwdTxt);
-      if (wdCwdEl.title !== cwdTxt) wdCwdEl.title = cwdTxt;
+      setText(wdCwdEl, cwdDisp.label);
+      if (wdCwdEl.title !== cwdDisp.fullTitle) wdCwdEl.title = cwdDisp.fullTitle;
+      if (wdCwdEl.hidden !== !cwdDisp.label) wdCwdEl.hidden = !cwdDisp.label;
     }
     renderWdModel(liveAgent, supW);
     const popHref = isLive
@@ -42865,6 +49266,18 @@
     applyWdModeUI();
     syncWorkerComposerUI();
     syncQuotaContext();
+    if (!opts?.skipThreadRedraw && wdThreadEl && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function" && !isWdSlidePending()) {
+      const nextLiveCtx = resolveThreadLiveContext(wdThreadEl);
+      const nextLiveWorking = !!nextLiveCtx.isLiveWorking;
+      const nextLiveWaiting = !!nextLiveCtx.isWaiting;
+      const workingChanged = wdThreadEl._lastLiveWorking !== undefined && wdThreadEl._lastLiveWorking !== nextLiveWorking;
+      const waitingChanged = wdThreadEl._lastLiveWaiting !== undefined && wdThreadEl._lastLiveWaiting !== nextLiveWaiting;
+      if (workingChanged || waitingChanged) {
+        const seq = wdSeq;
+        const sched = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => Promise.resolve().then(fn);
+        sched(() => { if (activeWorkerKey && wdSeq === seq && !isWdSlidePending()) wdThreadEl._redraw?.(); });
+      }
+    }
   }
   function scheduleAfterWdSlide(fn) {
     clearTimeout(wdDrawer?._deferredDrawTimer);
@@ -42902,6 +49315,7 @@
   // so a later drawThread falls back to its normal stick-to-bottom behavior.
   function clearWdScrollRestore() {
     wdScrollRestoreGen++;
+    wdScrollRestoreActive = false;
     if (wdThreadEl) wdThreadEl._restore = null;
   }
   // Restore the Worker transcript scroll position after a file round-trip
@@ -42913,8 +49327,14 @@
   // Every callback is guarded by a generation token and the active Worker key.
   function scheduleWdScrollRestore(top) {
     if (!wdThreadEl) return;
+    cancelThreadScrollPin(wdThreadEl);
+    bindThreadScrollPinAbort(wdThreadEl);
+    wdThreadEl._onUserScrollAbort = () => {
+      if (wdScrollRestoreActive) clearWdScrollRestore();
+    };
     const target = Math.max(0, Math.round(Number(top) || 0));
     const gen = ++wdScrollRestoreGen;
+    wdScrollRestoreActive = true;
     const apply = () => {
       if (gen !== wdScrollRestoreGen || !activeWorkerKey) return;
       markProgrammaticScroll(160);
@@ -42930,12 +49350,40 @@
       setTimeout(() => {
         if (gen !== wdScrollRestoreGen || !activeWorkerKey) return;
         apply();
+        if (delay === 520 && gen === wdScrollRestoreGen) wdScrollRestoreActive = false;
       }, delay);
+    }
+  }
+  function pinWdThreadBottomOnce(el) {
+    if (!el || el._trackedAtBottom === false || el._restore) return;
+    const sc = scroller(el);
+    if (!sc) return;
+    const sh = sc.scrollHeight;
+    const ch = sc.clientHeight;
+    if (ch > 0 && sh > ch && (sh - sc.scrollTop - ch) > 1) {
+      markProgrammaticScroll(120);
+      sc.scrollTop = sh;
+    }
+    el._trackedAtBottom = true;
+  }
+  function armWdBottomPinWhenReady(alive) {
+    if (!wdThreadEl || wdThreadEl._trackedAtBottom === false || wdThreadEl._restore) return;
+    if ((isWdSheetPrepping() || (!isDesktopDrawerViewport() && isWdSlidePending())) && wdDrawer) {
+      wdDrawer._onPrepFrame = () => {
+        if (!alive() || !wdThreadEl || wdThreadEl._trackedAtBottom === false || wdThreadEl._restore) return;
+        pinWdThreadBottomOnce(wdThreadEl);
+      };
+      scheduleAfterWdSlide(() => {
+        if (!alive() || !wdThreadEl || wdThreadEl._trackedAtBottom === false || wdThreadEl._restore) return;
+        armThreadBottomPin(wdThreadEl);
+      });
+    } else {
+      armThreadBottomPin(wdThreadEl);
     }
   }
   function mountWdThread(msgs, emptyMsg, opts = {}) {
     if (!wdThreadEl) return;
-    const { cacheKey = "", rawSig = "", isAlive = null, allowReveal = false } = opts;
+    const { cacheKey = "", rawSig = "", isAlive = null, allowReveal = false, switchFade = false } = opts;
     const mobile = !isDesktopDrawerViewport();
     const alive = () => !isAlive || isAlive();
     const paintNow = (tailOnlyPrepping) => {
@@ -42953,21 +49401,35 @@
         wdThreadEl._renderedCacheKey = cacheKey;
         wdThreadEl._rawMsgsSig = rawSig;
       }
+      if (!tailOnlyPrepping && switchFade && !allowReveal && !wdThreadEl.classList?.contains?.("is-content-reveal")) {
+        triggerWdSwitchFade(wdThreadEl);
+      }
       if (tailOnlyPrepping && wdDrawer) {
         wdDrawer._onPrepFrame = () => {
           if (!alive()) return;
           wdThreadEl._fillViewportTail?.();
           syncExpandedPrompts(wdThreadEl);
-          stick(wdThreadEl, true);
+          if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) {
+            pinWdThreadBottomOnce(wdThreadEl);
+          }
         };
         scheduleAfterWdSlide(() => {
           if (!alive()) return;
           hydrateRichContent(wdThreadEl);
           wdThreadEl._startBackfill?.();
+          if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) {
+            armThreadBottomPin(wdThreadEl);
+          }
         });
       }
     };
     if (mobile && isWdSheetPrepping()) {
+      // Never replace Frame-0 skeleton with a transient empty startup placeholder during offscreen prep;
+      // defer empty-array mounts until the sheet settles so mature workers wait cleanly for real messages.
+      if ((!msgs || !msgs.length) && wdThreadEl.querySelector?.(".thread-skel")) {
+        scheduleAfterWdSlide(() => paintNow(false));
+        return;
+      }
       paintNow(true);
       return;
     }
@@ -42978,9 +49440,15 @@
     }
     paintNow(false);
   }
-  function prepareWdColdLoad(preserve, alive) {
+  function prepareWdColdLoad(preserve, alive, opts = null) {
     if (!wdThreadEl) return;
     clearWdSkelVeil(wdThreadEl);
+    if (opts?.quietUpgrade) {
+      // Mid-slide background upgrade (e.g. last_report -> full transcript): keep current
+      // frame calm without dimming or snapping a skeleton mid-slide, then reveal on settle.
+      wdThreadEl._awaitingLoad = true;
+      return;
+    }
     if (preserve && wdThreadEl.childElementCount > 0) {
       wdThreadEl._awaitingLoad = true;
       wdThreadEl.classList?.add?.("is-switching-load");
@@ -43006,7 +49474,10 @@
       }, 90);
     } else {
       // Mobile/tablet overlay keeps Frame-0 skeleton so the sheet slides in structurally framed.
-      wdThreadEl.innerHTML = SKELETON;
+      // Avoid rewriting identical SKELETON markup (prevents pulse phase reset on follow-up loadHistory).
+      if (!wdThreadEl.querySelector?.(".thread-skel")) {
+        wdThreadEl.innerHTML = SKELETON;
+      }
     }
   }
   async function loadWdHistory(past, supW, opts = {}) {
@@ -43028,18 +49499,59 @@
         renderStartupPlaceholder(wdThreadEl, supW?.task || "");
         return;
       }
-      const rep = supW?.last_report || supW?.task || "";
-      wdThreadEl.innerHTML = rep
-        ? `<div class="msg assistant">${md(rep)}</div>`
-        : `<div class="thread-empty">${esc(tx("worker.endedNoHist", "该任务已结束，暂无可读取的历史会话记录。"))}</div>`;
-      if (rep) hydrateRichContent(wdThreadEl);
+      const rep = String(supW?.last_report || "").trim();
+      const rawTask = String(supW?.task || "").trim();
+      if (!rep && !opts._afterHistRefresh && wdWorkerName && typeof loadHistory === "function") {
+        // Avoid splashing raw supW.task ("### 任务目标 ...") as an assistant message while
+        // /api/history is still catching up after a refresh; hold calm cold-load framing first.
+        prepareWdColdLoad(preserve, alive);
+        loadHistory().then(() => {
+          if (!alive()) return;
+          const nextCtx = resolveWorkerContext();
+          if (nextCtx.past) {
+            wdHistId = nextCtx.past.id || wdHistId;
+            loadWdHistory(nextCtx.past, nextCtx.supW || supW, { preserve: false, _afterHistRefresh: true });
+          } else {
+            loadWdHistory(null, nextCtx.supW || supW, { preserve: false, _afterHistRefresh: true });
+          }
+        }).catch(() => {
+          if (!alive()) return;
+          loadWdHistory(null, supW, { preserve: false, _afterHistRefresh: true });
+        });
+        return;
+      }
+      const hadSkel = !!wdThreadEl.querySelector?.(".thread-skel");
+      const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
+      const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
+      wdThreadEl._awaitingLoad = false;
+      wdThreadEl.classList?.remove?.("is-switching-load");
+      if (rep) {
+        wdThreadEl.innerHTML = `<div class="msg assistant">${md(rep)}</div>`;
+        hydrateRichContent(wdThreadEl);
+      } else if (rawTask) {
+        const briefHtml = renderWorkerTaskBriefHtml(rawTask, wdThreadEl, { startupAutoExpand: false });
+        wdThreadEl._hasTaskBriefFold = !!briefHtml;
+        wdThreadEl._taskBriefPreview = extractCleanIntent(rawTask) || firstCleanThreadLine(rawTask) || "";
+        wdThreadEl.innerHTML = briefHtml + `<div class="thread-empty">${esc(tx("worker.endedNoHist", "该任务已结束，暂无可读取的历史会话记录。"))}</div>`;
+        if (briefHtml) hydrateRichContent(wdThreadEl);
+      } else {
+        wdThreadEl.innerHTML = `<div class="thread-empty">${esc(tx("worker.endedNoHist", "该任务已结束，暂无可读取的历史会话记录。"))}</div>`;
+      }
+      if (activeWorkerKey) syncWdSummaryBar();
+      if (hadCold && !isWdSheetPrepping() && !isWdSlidePending()) triggerWdContentReveal(wdThreadEl, { fromSkel: hadSkel, skelOpacity });
+      else if (preserve && !isWdSheetPrepping() && !isWdSlidePending()) triggerWdSwitchFade(wdThreadEl);
       if (!opts._afterHistRefresh && wdWorkerName && typeof loadHistory === "function") {
         loadHistory().then(() => {
           if (!alive()) return;
           const nextCtx = resolveWorkerContext();
           if (nextCtx.past) {
             wdHistId = nextCtx.past.id || wdHistId;
-            loadWdHistory(nextCtx.past, nextCtx.supW || supW, { preserve: true, _afterHistRefresh: true });
+            const prepNow = isWdSheetPrepping();
+            loadWdHistory(nextCtx.past, nextCtx.supW || supW, {
+              preserve: !prepNow,
+              _afterHistRefresh: true,
+              _quietUpgrade: !prepNow && isWdSlidePending(),
+            });
           }
         }).catch(() => {});
       }
@@ -43050,14 +49562,15 @@
     const sameRendered = wdThreadEl._renderedCacheKey === cacheKey && !!wdThreadEl._sig;
     const q = new URLSearchParams({ kind: past.kind, session: past.session, cwd: past.cwd });
     if (past.machine) q.set("machine", past.machine);
-    const bindHistoryMeta = (msgs, earlier) => {
-      resetEarlier(wdThreadEl, (c) => `/api/transcript?${q}&before=${c}`);
+    const bindHistoryMeta = (msgs, earlier, plan = null) => {
+      resetEarlier(wdThreadEl, (c) => `/api/transcript?${q}&before=${c}`, cacheKey);
       wdThreadEl._msgs = msgs;
       wdThreadEl._liveEarlier = earlier || 0;
+      wdThreadEl._serverPlan = plan || null;
       wdThreadEl._redraw = () => {
         if (alive()) {
           const allMsgs = threadMsgs(wdThreadEl);
-          const curRawSig = workerMsgsRawSig(allMsgs, wdThreadEl._liveEarlier || 0);
+          const curRawSig = workerMsgsRawSig(allMsgs, earlierCursor(wdThreadEl), wdThreadEl._serverPlan || null);
           drawThread(allMsgs, wdThreadEl, tx("worker.noMsgs", "这个任务会话没有消息记录。"), { rawSig: curRawSig });
           wdThreadEl._renderedCacheKey = cacheKey;
           wdThreadEl._rawMsgsSig = curRawSig;
@@ -43070,10 +49583,11 @@
       clearWdLive(wdPaneId);
       if (cached) {
         const cachedEarlier = wdHistoryEarlier.get(cacheKey) || 0;
-        const cachedRawSig = workerMsgsRawSig(cached, cachedEarlier);
-        bindHistoryMeta(cached, cachedEarlier);
+        const cachedPlan = threadPlanCache.get(cacheKey) || null;
+        const cachedRawSig = workerMsgsRawSig(cached, cachedEarlier, cachedPlan);
+        bindHistoryMeta(cached, cachedEarlier, cachedPlan);
         if (isWdSheetPrepping() || !isWdSlidePending()) {
-          mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false });
+          mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false, switchFade: preserve && !isWdSheetPrepping() });
           wdThreadEl._fresh = true;
           const fetchedAt = wdHistoryFetchedAt.get(cacheKey) || 0;
           if (fetchedAt && (performance.now() - fetchedAt) < 3000) return;
@@ -43083,22 +49597,17 @@
           wdThreadEl._fresh = true;
         }
       } else {
-        prepareWdColdLoad(preserve, alive);
+        prepareWdColdLoad(preserve, alive, opts._quietUpgrade ? { quietUpgrade: true } : null);
       }
     } else {
       clearWdSkelVeil(wdThreadEl);
       wdThreadEl._awaitingLoad = false;
       wdThreadEl.classList?.remove?.("is-switching-load");
+      wdThreadEl._serverPlan = wdThreadEl._serverPlan || threadPlanCache.get(cacheKey) || null;
+      syncWorkerTodoUI(extractWorkerTodos(threadMsgs(wdThreadEl), wdThreadEl._serverPlan || null));
       clearWdLive(wdPaneId);
-      if (isWdSheetPrepping() && wdDrawer) {
-        wdDrawer._onPrepFrame = () => {
-          if (!alive() || !wdThreadEl) return;
-          if (wdThreadEl._trackedAtBottom !== false && wdThreadEl.scrollTop === 0 && wdThreadEl.scrollHeight > wdThreadEl.clientHeight) {
-            markProgrammaticScroll(80);
-            wdThreadEl.scrollTop = wdThreadEl.scrollHeight;
-          }
-        };
-      }
+      if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) wdThreadEl._fresh = true;
+      armWdBottomPinWhenReady(alive);
     }
     try {
       const r = await fetchWdTranscript(past);
@@ -43107,26 +49616,38 @@
       wdSkelTimer = 0;
       const nextMsgs = r.messages || [];
       const nextEarlier = r.earlier || 0;
-      const nextRawSig = workerMsgsRawSig(nextMsgs, nextEarlier);
-      bindHistoryMeta(nextMsgs, nextEarlier);
+      const nextPlan = r.plan || null;
+      bindHistoryMeta(nextMsgs, nextEarlier, nextPlan);
+      const allMsgs = threadMsgs(wdThreadEl);
+      const nextRawSig = workerMsgsRawSig(allMsgs, nextEarlier, nextPlan);
       // Warm reopen fast-path: identical transcript skips re-parsing markdown and forced scrollHeight reads completely.
       if (wdThreadEl._renderedCacheKey === cacheKey && wdThreadEl._rawMsgsSig && wdThreadEl._rawMsgsSig === nextRawSig && wdThreadEl._sig) {
+        wdThreadEl._pendingReconnectAnchor = null;
+        syncWorkerTodoUI(extractWorkerTodos(allMsgs, wdThreadEl._serverPlan || null));
+        if (!wdThreadEl._scrollPin && wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore && !isWdSlidePending()) {
+          armThreadBottomPin(wdThreadEl);
+        }
         return;
       }
       // Frame-0 tail already mounted with the exact same transcript: keep tail untouched and finish backfill after slide.
       if (wdThreadEl._tailCacheKey === cacheKey && wdThreadEl._tailRawSig && wdThreadEl._tailRawSig === nextRawSig && wdThreadEl._startBackfill) {
+        syncWorkerTodoUI(extractWorkerTodos(allMsgs, wdThreadEl._serverPlan || null));
         scheduleAfterWdSlide(() => {
-          if (alive()) wdThreadEl._startBackfill?.();
+          if (!alive()) return;
+          hydrateRichContent(wdThreadEl);
+          wdThreadEl._startBackfill?.();
+          if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) armThreadBottomPin(wdThreadEl);
         });
         return;
       }
-      mountWdThread(threadMsgs(wdThreadEl), emptyMsg, { cacheKey, rawSig: nextRawSig, isAlive: alive, allowReveal: true });
+      mountWdThread(allMsgs, emptyMsg, { cacheKey, rawSig: nextRawSig, isAlive: alive, allowReveal: true });
     } catch (err) {
       if (!alive()) return;
       clearTimeout(wdSkelTimer);
       wdSkelTimer = 0;
       if (sameRendered) return;
       const hadSkel = !!wdThreadEl.querySelector?.(".thread-skel");
+      const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
       const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
       wdThreadEl._awaitingLoad = false;
       wdThreadEl.classList?.remove?.("is-switching-load");
@@ -43135,7 +49656,7 @@
         ? `<div class="msg assistant">${md(rep)}</div>`
         : `<div class="thread-empty">${esc(err.message || tx("worker.histUnavailable", "暂时读不到历史记录"))}</div>`;
       if (rep) hydrateRichContent(wdThreadEl);
-      if (hadCold) triggerWdContentReveal(wdThreadEl, { fromSkel: hadSkel });
+      if (hadCold) triggerWdContentReveal(wdThreadEl, { fromSkel: hadSkel, skelOpacity });
     }
   }
   function openWorkerDrawerStream(opts = {}) {
@@ -43157,25 +49678,33 @@
       const cacheKey = "p:" + id;
       const cached = threadCache.get(cacheKey);
       const sameRendered = wdThreadEl._renderedCacheKey === cacheKey && !!wdThreadEl._sig;
+      const isBgReconnect = !!(opts._isRetry || opts._isReconnect);
       const alive = () => seq === wdSeq && !!activeWorkerKey && wdPaneId === id && curWdMode() === "chat";
       const emptyMsg = tx("worker.waitingOutput", "等待任务输出…");
       if (!sameRendered) {
-        resetWdChatStateOnly();
+        resetWdChatStateOnly(opts._isRetry ? { preserveBriefPref: true } : null);
       } else {
         clearWdSkelVeil(wdThreadEl);
         wdThreadEl._awaitingLoad = false;
         wdThreadEl.classList?.remove?.("is-switching-load");
+        wdThreadEl._serverPlan = wdThreadEl._serverPlan || threadPlanCache.get(cacheKey) || null;
+        syncWorkerTodoUI(extractWorkerTodos(threadMsgs(wdThreadEl), wdThreadEl._serverPlan || null));
       }
-      resetEarlier(wdThreadEl, (c) => paneURL(id, "earlier") + "?before=" + c);
+      resetEarlier(wdThreadEl, (c) => paneURL(id, "earlier") + "?before=" + c, cacheKey);
       wdThreadEl.classList.remove("asking");
       // Reserve #wd-live height BEFORE mounting/sticking #wd-thread so initial layout matches final height.
       const wasLiveHidden = !!wdLiveEl?.hidden;
       primeWdLiveForOpen(id, activePane, supW);
       if (!sameRendered) {
         if (cached) {
-          const cachedRawSig = workerMsgsRawSig(cached, 0);
+          if (Array.isArray(cached) && (cached.length > 1 || (cached.length === 1 && cached[0]?.kind !== "user"))) {
+            wdThreadEl._hadRealProgress = true;
+          }
+          const cachedPlan = threadPlanCache.get(cacheKey) || null;
+          wdThreadEl._serverPlan = cachedPlan;
+          const cachedRawSig = workerMsgsRawSig(cached, 0, cachedPlan);
           if (isWdSheetPrepping() || !isWdSlidePending()) {
-            mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false });
+            mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false, switchFade: preserve && !isWdSheetPrepping() });
             wdThreadEl._fresh = true;
           } else {
             wdThreadEl.innerHTML = SKELETON;
@@ -43185,21 +49714,16 @@
         } else {
           prepareWdColdLoad(preserve, alive);
         }
-      } else if (isWdSheetPrepping() && wdDrawer) {
-        wdDrawer._onPrepFrame = () => {
-          if (!alive() || !wdThreadEl) return;
-          if (wdThreadEl._trackedAtBottom !== false && (wdThreadEl.scrollHeight - wdThreadEl.scrollTop - wdThreadEl.clientHeight) > 1) {
-            markProgrammaticScroll(80);
-            wdThreadEl.scrollTop = wdThreadEl.scrollHeight;
-          }
-        };
+      } else if (!isBgReconnect) {
+        if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) wdThreadEl._fresh = true;
+        armWdBottomPinWhenReady(alive);
       } else if (!isWdSlidePending() && wasLiveHidden && wdLiveEl && !wdLiveEl.hidden && wdThreadEl._trackedAtBottom !== false) {
         stick(wdThreadEl, true);
       }
       wdThreadEl._redraw = () => {
         if (!alive()) return;
         const allMsgs = threadMsgs(wdThreadEl);
-        const curRawSig = workerMsgsRawSig(allMsgs, wdThreadEl._liveEarlier || 0);
+        const curRawSig = workerMsgsRawSig(allMsgs, earlierCursor(wdThreadEl), wdThreadEl._serverPlan || null);
         drawThread(allMsgs, wdThreadEl, emptyMsg, { rawSig: curRawSig });
         wdThreadEl._renderedCacheKey = cacheKey;
         wdThreadEl._rawMsgsSig = curRawSig;
@@ -43208,15 +49732,38 @@
       attachWdStreamRecovery(wdStream, id, "chat");
       const clearSkel = () => { if (wdSkelTimer) { clearTimeout(wdSkelTimer); wdSkelTimer = 0; } };
       const showPane = (msgs) => {
+        if (!msgs || !msgs.length) {
+          const ctx = resolveWorkerContext();
+          if (isMatureLiveWorker(ctx) && !wdThreadEl._msgs?.length && (wdThreadEl._awaitingLoad || wdThreadEl._hadRealProgress || wdThreadEl.querySelector?.(".thread-skel"))) {
+            showStartup();
+            return;
+          }
+        }
         clearSkel();
+        if (wdThreadEl._matureStartupGraceTimer) {
+          clearTimeout(wdThreadEl._matureStartupGraceTimer);
+          wdThreadEl._matureStartupGraceTimer = 0;
+        }
         keepThread(cacheKey, msgs);
-        const curRawSig = workerMsgsRawSig(msgs, wdThreadEl._liveEarlier || 0);
+        keepThreadPlan(cacheKey, wdThreadEl._serverPlan || null);
+        const curRawSig = workerMsgsRawSig(msgs, earlierCursor(wdThreadEl), wdThreadEl._serverPlan || null);
         if (wdThreadEl._renderedCacheKey === cacheKey && wdThreadEl._rawMsgsSig && wdThreadEl._rawMsgsSig === curRawSig && wdThreadEl._sig) {
+          wdThreadEl._pendingReconnectAnchor = null;
+          syncWorkerTodoUI(extractWorkerTodos(msgs, wdThreadEl._serverPlan || null));
+          if (!isBgReconnect && !wdThreadEl._scrollPin && wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore && !isWdSlidePending()) {
+            armThreadBottomPin(wdThreadEl);
+          }
           return;
         }
         if (wdThreadEl._tailCacheKey === cacheKey && wdThreadEl._tailRawSig && wdThreadEl._tailRawSig === curRawSig && wdThreadEl._startBackfill) {
+          syncWorkerTodoUI(extractWorkerTodos(msgs, wdThreadEl._serverPlan || null));
           scheduleAfterWdSlide(() => {
-            if (alive()) wdThreadEl._startBackfill?.();
+            if (!alive()) return;
+            hydrateRichContent(wdThreadEl);
+            wdThreadEl._startBackfill?.();
+            if (!isBgReconnect && wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) {
+              armThreadBottomPin(wdThreadEl);
+            }
           });
           return;
         }
@@ -43225,7 +49772,6 @@
       let wdMetaShell = false;
       const showStartup = (logText = null) => {
         if (!alive() || wdThreadEl._msgs?.length) return;
-        clearSkel();
         const ctx = resolveWorkerContext();
         const booting = isBootingAgentWorker(ctx);
         const liveIsAgent = !!(ctx.liveAgent && ctx.liveAgent.is_agent);
@@ -43235,6 +49781,7 @@
         // before the remote node identifies the agent CLI process.
         const isStillAgent = liveIsAgent || booting || (supIsAgent && !wdMetaShell);
         if (!isStillAgent) {
+          clearSkel();
           const fallbackTxt = logText !== null ? logText : (wdThreadEl._startup?.lastLog || "");
           if (fallbackTxt || logText !== null) {
             renderPlainShellFallback(wdThreadEl, fallbackTxt);
@@ -43254,6 +49801,7 @@
         };
         const paint = () => {
           if (!alive() || wdThreadEl._msgs?.length) return;
+          clearSkel();
           if (logText !== null) {
             recordStartupLog(wdThreadEl, logText, stOpts);
           } else {
@@ -43261,13 +49809,45 @@
             renderStartupPlaceholder(wdThreadEl, task);
           }
         };
+        if (isMatureLiveWorker(ctx)) {
+          if (wdThreadEl._matureStartupGraceTimer) {
+            if (logText !== null && wdThreadEl._startup) {
+              wdThreadEl._startup.lastLog = String(logText || "");
+              wdThreadEl._startup.hasLog = cleanLog(wdThreadEl._startup.lastLog).trim().length > 0;
+            }
+            return;
+          }
+          if (!wdThreadEl._startup && (wdThreadEl._awaitingLoad || wdThreadEl._hadRealProgress || wdThreadEl.querySelector?.(".thread-skel"))) {
+            const st = scheduleStartupFallback(wdThreadEl, stOpts);
+            if (logText !== null && st) {
+              st.lastLog = String(logText || "");
+              st.hasLog = cleanLog(st.lastLog).trim().length > 0;
+            }
+            wdThreadEl._matureStartupGraceTimer = setTimeout(() => {
+              wdThreadEl._matureStartupGraceTimer = 0;
+              if (!alive() || wdThreadEl._msgs?.length) return;
+              const paintGrace = () => {
+                if (!alive() || wdThreadEl._msgs?.length) return;
+                clearSkel();
+                renderStartupPlaceholder(wdThreadEl, task);
+              };
+              if (!isDesktopDrawerViewport() && isWdSlidePending()) {
+                scheduleAfterWdSlide(paintGrace);
+              } else {
+                paintGrace();
+              }
+            }, 950);
+            return;
+          }
+        }
+        clearSkel();
         if (!isDesktopDrawerViewport() && isWdSlidePending()) {
           scheduleAfterWdSlide(paint);
         } else {
           paint();
         }
       };
-      wdStream.addEventListener("reset", () => { if (alive()) resetWdChatStateOnly(); });
+      wdStream.addEventListener("reset", () => { if (alive()) resetWdChatStateOnly({ preserveBriefPref: true }); });
       wdStream.addEventListener("meta", (e) => {
         if (!alive()) return;
         const meta = JSON.parse(e.data);
@@ -43462,6 +50042,8 @@
       syncSideActive({ skipBadge: true });
       if (typeof opts.restoreScrollTop === "number") {
         scheduleWdScrollRestore(opts.restoreScrollTop);
+      } else if (curWdMode() === "chat" && wdThreadEl && wdThreadEl._trackedAtBottom !== false) {
+        armThreadBottomPin(wdThreadEl);
       }
       return;
     }
@@ -43486,11 +50068,19 @@
         ae.blur();
       }
     }
+    const closingSideOverlay = !desktopMode && sideOverlayOpen && isOverlaySidebarViewport();
+    if (closingSideOverlay) setSideOverlayOpen(false);
     clearTimeout(wdHideTimer);
     wdHideTimer = 0;
     if (wdDrawer) wdDrawer._sdHideTimer = 0;
-    if (!hadWorker) resetDrawerMotion(wdDrawer);
+    const wasClosingOverlay = !desktopMode && !hadWorker && !!wdDrawer && !wdDrawer.hidden;
+    if (!hadWorker) resetDrawerMotion(wdDrawer, { keepWillChange: wasClosingOverlay });
     if (switchedTarget) {
+      clearTimeout(wdDrawer._deferredDrawTimer);
+      wdDrawer._deferredDrawTimer = 0;
+      wdDrawer._onSlideSettled = null;
+      wdDrawer._onPrepFrame = null;
+      clearWdSwitchFade(wdThreadEl);
       disarmInterrupt("worker");
       disarmInterrupt("worker-more");
       closeWdMoreMenu();
@@ -43505,6 +50095,12 @@
     wdTaskTitle = opts.title || "";
     wdTaskNote = opts.note || "";
     const initCtx = resolveWorkerContext();
+    const nextTargetCacheKey = initCtx.livePaneId ? ("p:" + initCtx.livePaneId) : (initCtx.past?.id ? ("h:" + initCtx.past.id) : "");
+    const willReuseRendered = !!(wdThreadEl && nextTargetCacheKey && wdThreadEl._renderedCacheKey === nextTargetCacheKey && wdThreadEl._sig);
+    if (wdThreadEl && !willReuseRendered) {
+      wdThreadEl._hasTaskBriefFold = false;
+      wdThreadEl._taskBriefPreview = "";
+    }
     wdWasLive = !!(initCtx.liveAgent || (!initCtx.past ? initCtx.livePane : null));
     wdLastLivePaneId = initCtx.livePaneId || wdPaneId || "";
     wdLastLiveTitle = "";
@@ -43527,12 +50123,12 @@
     const handoffScrim = (wasAnyDrawer || closingNotesOverlay) && !desktopMode;
     if (wdScrim && !handoffScrim) {
       clearMobileSheetOpen(wdScrim);
-      wdScrim.classList.remove("is-dragging");
+      wdScrim.classList.remove("is-dragging", "is-scrim-closing");
       wdScrim.style.opacity = "";
       if (desktopMode) {
         wdScrim.hidden = true;
       } else {
-        if (mobileSwap) holdScrimImmediate(wdScrim);
+        if (mobileSwap || closingSideOverlay) holdScrimImmediate(wdScrim);
         wdScrim.hidden = false;
       }
     }
@@ -43546,8 +50142,11 @@
     if (wasHidden) wdDrawer.hidden = false;
     if ("inert" in wdDrawer) wdDrawer.inert = false;
     if (!desktopMode && !hadWorker) {
+      const openScrim = (handoffScrim || closingSideOverlay) ? null : wdScrim;
       if (wasHidden && !mobileSwap && !opts.immediate) {
-        playMobileSheetOpen(wdDrawer, handoffScrim ? null : wdScrim);
+        playMobileSheetOpen(wdDrawer, openScrim);
+      } else if (!wasHidden && !mobileSwap && !opts.immediate) {
+        playMobileSheetOpen(wdDrawer, openScrim, { resume: true });
       } else {
         promoteSheetWillChange(wdDrawer, "transform", 340);
         if (wdScrim) promoteSheetWillChange(wdScrim, "opacity", 340);
@@ -43593,9 +50192,12 @@
     } else if (preStaged) {
       clearPreStagedDesktopDrawer(appEl, preStaged);
     }
-    syncWorkerDrawerMeta();
+    syncWorkerDrawerMeta({ skipThreadRedraw: true });
     syncWorkerSendBtn();
     if (innerWidth > 760) syncSideActive({ skipBadge: true });
+    if (typeof opts.restoreScrollTop !== "number" && wdThreadEl) {
+      wdThreadEl._trackedAtBottom = true;
+    }
     openWorkerDrawerStream({ preserve: hadWorker && switchedTarget });
     if (typeof opts.restoreScrollTop === "number") {
       scheduleWdScrollRestore(opts.restoreScrollTop);
@@ -43640,6 +50242,10 @@
     clearTimeout(wdThreadEl?._chunkTimer);
     if (wdThreadEl) {
       stopTlLiveTicker(wdThreadEl);
+      cancelThreadScrollPin(wdThreadEl);
+      clearTimeout(wdThreadEl._autoLoadEarlierTimer);
+      wdThreadEl._autoLoadEarlierTimer = 0;
+      wdThreadEl._pendingReconnectAnchor = null;
       wdThreadEl._chunkTimer = 0;
       wdThreadEl._chunking = false;
       wdThreadEl._backfilling = false;
@@ -43647,9 +50253,14 @@
       wdThreadEl._fillViewportTail = null;
       wdThreadEl._tailCacheKey = "";
       wdThreadEl._tailRawSig = "";
+      clearWdContentReveal(wdThreadEl);
       clearWdSkelVeil(wdThreadEl);
+      clearWdSwitchFade(wdThreadEl);
+      wdThreadEl._wdTouchActive = false;
+      clearTimeout(wdThreadEl._wdTouchTimer);
+      wdThreadEl._wdTouchTimer = 0;
       wdThreadEl._awaitingLoad = false;
-      wdThreadEl.classList?.remove("is-content-reveal", "is-switching-load");
+      wdThreadEl.classList?.remove("is-content-reveal", "is-switching-load", "is-worker-swap");
     }
     if (wdLogEl) wdLogEl._lastText = "";
     wdSeq++;
@@ -43682,16 +50293,19 @@
       wdDrawer.classList.add("is-closing");
     } else if (overlayCloseAnim) {
       resetDrawerMotion(wdDrawer, { keepWillChange: true });
-      promoteSheetWillChange(wdDrawer, "transform", 320);
+      wdDrawer.classList.add("is-sheet-closing");
+      promoteSheetWillChange(wdDrawer, "transform", 0);
     } else {
       resetDrawerMotion(wdDrawer);
     }
     if (wdScrim) {
       clearMobileSheetOpen(wdScrim);
-      wdScrim.classList.remove("is-dragging");
+      wdScrim.classList.remove("is-dragging", "is-scrim-closing");
       wdScrim.style.opacity = "";
-      if (overlayCloseAnim) promoteSheetWillChange(wdScrim, "opacity", 320);
-      else clearSheetWillChange(wdScrim);
+      if (overlayCloseAnim) {
+        wdScrim.classList.add("is-scrim-closing");
+        promoteSheetWillChange(wdScrim, "opacity", 0);
+      } else clearSheetWillChange(wdScrim);
       if (desktopMode) wdScrim.hidden = true;
     }
     appEl.classList.remove("has-worker");
@@ -43721,7 +50335,7 @@
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;
       if (wdScrim) {
-        wdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-hold");
+        wdScrim.classList.remove("is-dragging", "is-scrim-prep", "is-scrim-opening", "is-scrim-closing", "is-scrim-hold");
         clearSheetWillChange(wdScrim);
         wdScrim.style.opacity = "";
         wdScrim.hidden = true;
@@ -43736,9 +50350,10 @@
         ? computeCollieShiftPx(280) : 0;
       glided = runDesktopDrawerGlide({ kind: "close", drawerEl: wdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
       if (!glided) { wdHideTimer = setTimeout(hideNow, 170); if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer; }
+    } else if (overlayCloseAnim) {
+      wdHideTimer = playOverlaySheetClose(wdDrawer, wdScrim, hideNow);
     } else {
-      wdHideTimer = setTimeout(hideNow, innerWidth <= 760 ? 280 : 270);
-      if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer;
+      hideNow();
     }
     if (!desktopMode && !switching) {
       if (isKbFlipActive()) clearKbFlip({ flushVH: true });
@@ -43750,9 +50365,63 @@
   }
 
   if (wdDrawer) {
+    if (wdThreadEl && typeof wdThreadEl.addEventListener === "function") {
+      const clearWdTouch = () => {
+        clearTimeout(wdThreadEl._wdTouchTimer);
+        wdThreadEl._wdTouchTimer = 0;
+        wdThreadEl._wdTouchActive = false;
+      };
+      wdThreadEl.addEventListener("touchstart", () => {
+        wdThreadEl._wdTouchActive = true;
+        clearTimeout(wdThreadEl._wdTouchTimer);
+        wdThreadEl._wdTouchTimer = setTimeout(clearWdTouch, 4000);
+      }, { passive: true });
+      wdThreadEl.addEventListener("touchend", clearWdTouch, { passive: true });
+      wdThreadEl.addEventListener("touchcancel", clearWdTouch, { passive: true });
+    }
     wdCloseBtn?.addEventListener("click", () => closeWorkerDrawer());
     wdScrim?.addEventListener("click", () => closeWorkerDrawer({ dismissAll: true }));
-    bindDrawerSheetDrag(wdDrawer, wdScrim, [$("#wd-handle"), wdDrawer.querySelector(".wd-head")], () => !!activeWorkerKey, () => closeWorkerDrawer());
+    bindDrawerSheetDrag(
+      wdDrawer,
+      wdScrim,
+      [$("#wd-handle"), wdDrawer.querySelector(".wd-head")],
+      () => !!activeWorkerKey,
+      () => {
+        if (!isWideNotesViewport()) sidePaneOverlay = "";
+        closeWorkerDrawer({ dismissAll: true });
+      },
+      {
+        scrollAreas: [wdThreadEl, wdLogEl],
+        canPullContent: () => {
+          const domMode = wdViewerEl?.dataset?.mode || "";
+          const mode = domMode || curWdMode();
+          if (mode === "screen" || curWdMode() === "screen") return false;
+          if (mode === "log") return true;
+          if (mode !== "chat" || !wdThreadEl) return false;
+          // In chat mode, never steal scroll-to-top from earlier-history loading (only pull-dismiss once all earlier history is loaded).
+          return !wdThreadEl._awaitingLoad && !wdThreadEl._loadingEarlier && earlierCursor(wdThreadEl) <= 0;
+        },
+      },
+    );
+    if (wdTodoSheetEl) {
+      bindDrawerSheetDrag(
+        wdTodoSheetEl,
+        null,
+        [],
+        () => !!wdDockWrapEl?.classList?.contains?.("is-todo-open"),
+        () => setWdTodoOpen(false),
+        {
+          scrollAreas: [$("#wd-todo-list")],
+          isSheetMode: () => true,
+          handleClickCloses: false,
+          slideOutOnDismiss: true,
+          stopTouchPropagation: true,
+          thresholdRatio: 0.24,
+          thresholdMin: 56,
+          thresholdMax: 84,
+        },
+      );
+    }
     wdWidenBtn?.addEventListener("click", (e) => {
       if (!isDesktopDrawerViewport() || !activeWorkerKey) return;
       if (e?.detail > 0 && typeof wdWidenBtn.blur === "function") wdWidenBtn.blur();
@@ -43906,7 +50575,8 @@
     });
     document.addEventListener("pointerdown", (e) => {
       if (!wdDockWrapEl?.classList?.contains?.("is-todo-open")) return;
-      if (e.target?.closest?.("#wd-todo-sheet, #wd-todo-trigger")) return;
+      const tgt = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+      if (tgt?.closest?.("#wd-todo-sheet, #wd-todo-trigger")) return;
       setWdTodoOpen(false);
     }, true);
     wdDrawer?.addEventListener("paste", (e) => {
@@ -43982,7 +50652,7 @@
       wdJumpBtn.hidden = wdLogEl.scrollHeight - wdLogEl.scrollTop - wdLogEl.clientHeight < 40;
     }, { passive: true });
     wdThreadEl?.addEventListener("scroll", () => {
-      if (!wdThreadEl || wdDrawer.hidden) return;
+      if (!wdThreadEl || wdDrawer.hidden || isWdSheetPrepping()) return;
       wdThreadEl._trackedAtBottom = (wdThreadEl.scrollHeight - wdThreadEl.scrollTop - wdThreadEl.clientHeight) < 80;
     }, { passive: true });
     let wdHoverPrefetchTimer = 0;
@@ -44262,8 +50932,12 @@
   function hydratePendingMath(root) {
     const scope = root || (typeof document !== "undefined" ? document : null);
     if (!scope || typeof scope.querySelectorAll !== "function") return;
-    const pending = scope.querySelectorAll(".md-math-pending[data-tex]");
-    if (!pending || !pending.length) return;
+    const pending = [];
+    if (scope.classList?.contains?.("md-math-pending") && (scope.dataset?.tex || scope.getAttribute?.("data-tex"))) {
+      pending.push(scope);
+    }
+    for (const p of scope.querySelectorAll(".md-math-pending[data-tex]") || []) pending.push(p);
+    if (!pending.length) return;
     const getK = () => (typeof katex !== "undefined" ? katex : (typeof globalThis !== "undefined" ? globalThis.katex : null));
     const applyAll = () => {
       const k = getK();
@@ -44285,23 +50959,23 @@
         if (freshHtml.includes("md-thumb")) mdCacheImgKeys.add(cacheKey);
         if (cands.size) mdCacheWorkerKeys.set(cacheKey, cands);
       }
-      const sc = view === "collie" ? $("#v-collie .scroller") : null;
-      const stickBottom = !!(sc && (sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 40));
       const docNodes = (typeof document !== "undefined" && typeof document.querySelectorAll === "function")
         ? document.querySelectorAll(".md-math-pending[data-tex]")
         : pending;
-      for (const el of [...docNodes]) {
-        if (el.isConnected === false) continue;
-        const tex = el.dataset?.tex || "";
-        if (!tex) continue;
-        const rendered = renderMath(tex, el.dataset?.display === "1", el.dataset?.inlineWrap === "1");
-        const parsed = parseSuperNode(rendered);
-        if (parsed && el.parentNode) {
-          if (typeof el.replaceWith === "function") el.replaceWith(parsed);
-          else el.parentNode.replaceChild(parsed, el);
+      withCollieStreamScrollAnchor($("#super-thread"), () => {
+        for (const el of [...docNodes]) {
+          if (el.isConnected === false) continue;
+          const tex = el.dataset?.tex || "";
+          if (!tex) continue;
+          const rendered = renderMath(tex, el.dataset?.display === "1", el.dataset?.inlineWrap === "1");
+          const parsed = parseSuperNode(rendered);
+          if (parsed && el.parentNode) {
+            if (typeof el.replaceWith === "function") el.replaceWith(parsed);
+            else el.parentNode.replaceChild(parsed, el);
+          }
         }
-      }
-      if (stickBottom && sc) sc.scrollTop = sc.scrollHeight;
+      });
+      reconcileActiveThreadScrollPins();
     };
     const kNow = getK();
     if (kNow && typeof kNow.renderToString === "function") {
@@ -45743,49 +52417,182 @@
       try { obs.observe(card); } catch {}
     }
   }
-  function applySanitizedSvg(card, entry, hash) {
+  let rvIOSeen = false;
+  const rvRevealObservers = typeof WeakMap === "function" ? new WeakMap() : null;
+  let rvDefaultRevealObserver = null;
+  const rvRevealCallbacks = typeof WeakMap === "function" ? new WeakMap() : null;
+  function getRichRevealObserver(card) {
+    if (typeof IntersectionObserver !== "function" || !rvRevealCallbacks) return null;
+    const scroller = card?.closest?.(".viewer, #td-body, #fv-body, #rv-scroller, .mem-scroll, #v-memory") || null;
+    const onEntries = (entries, io) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        io.unobserve(entry.target);
+        const fn = rvRevealCallbacks.get(entry.target);
+        if (fn) {
+          rvRevealCallbacks.delete(entry.target);
+          fn();
+        }
+      }
+    };
+    if (scroller && rvRevealObservers) {
+      let obs = rvRevealObservers.get(scroller);
+      if (!obs) {
+        obs = new IntersectionObserver(onEntries, { root: scroller, rootMargin: "0px", threshold: 0 });
+        rvRevealObservers.set(scroller, obs);
+      }
+      return obs;
+    }
+    if (!rvDefaultRevealObserver) {
+      rvDefaultRevealObserver = new IntersectionObserver(onEntries, { rootMargin: "0px", threshold: 0 });
+    }
+    return rvDefaultRevealObserver;
+  }
+  function scheduleRichReveal(card, onReveal) {
+    if (!card || !card.isConnected || typeof onReveal !== "function") return;
+    if (card.dataset?.rvRevealed === "1" || prefersReducedMotion() || !rvIOSeen || !rvRevealCallbacks || typeof IntersectionObserver !== "function") {
+      onReveal();
+      return;
+    }
+    rvRevealCallbacks.set(card, onReveal);
+    const obs = getRichRevealObserver(card);
+    if (obs) {
+      try { obs.observe(card); return; } catch {}
+    }
+    rvRevealCallbacks.delete(card);
+    onReveal();
+  }
+  function fadeOutAndRemoveEl(el, fallbackMs = 240) {
+    if (!el || !el.isConnected) return;
+    if (el.dataset?.rvFading === "1") return;
+    if (el.dataset) el.dataset.rvFading = "1";
+    if (prefersReducedMotion()) {
+      el.remove?.();
+      return;
+    }
+    el.classList?.add?.("is-fading");
+    let removed = false;
+    let onEnd = null;
+    const finish = () => {
+      if (removed) return;
+      removed = true;
+      clearTimeout(el._fadeTimer);
+      el._fadeTimer = 0;
+      if (onEnd) {
+        el.removeEventListener?.("transitionend", onEnd);
+        onEnd = null;
+      }
+      el.remove?.();
+    };
+    if (typeof el.addEventListener === "function") {
+      onEnd = (ev) => {
+        if (ev && ev.target !== el) return;
+        finish();
+      };
+      el.addEventListener("transitionend", onEnd);
+    }
+    el._fadeTimer = setTimeout(finish, fallbackMs);
+    if (typeof requestAnimationFrame === "function" && typeof el.getAnimations === "function") {
+      requestAnimationFrame(() => {
+        if (removed || !el.isConnected) return;
+        try {
+          const anims = el.getAnimations();
+          if (!anims || anims.length === 0) finish();
+        } catch {}
+      });
+    }
+  }
+  function armRichDiagramReveal(card, stage, opts = {}) {
+    if (!card || !stage) return;
+    const skip = !!(opts.noReveal || card.dataset?.rvRevealed === "1" || prefersReducedMotion());
+    if (skip) {
+      card.dataset.rvRevealed = "1";
+      card.classList.remove("is-rv-pre-reveal", "is-rv-revealing");
+      return;
+    }
+    const runReveal = () => {
+      if (!card.isConnected) return;
+      card.dataset.rvRevealed = "1";
+      card.classList.remove("is-rv-pre-reveal");
+      if (prefersReducedMotion()) return;
+      card.classList.add("is-rv-revealing");
+      const svgEl = stage.querySelector?.("svg");
+      let done = false;
+      const clean = (ev) => {
+        if (ev && svgEl && ev.target !== svgEl) return;
+        if (done) return;
+        done = true;
+        clearTimeout(card._rvRevealTimer);
+        card._rvRevealTimer = 0;
+        if (svgEl && card._rvRevealOnEnd) {
+          svgEl.removeEventListener?.("animationend", card._rvRevealOnEnd);
+          card._rvRevealOnEnd = null;
+        }
+        card.classList.remove("is-rv-revealing");
+      };
+      if (svgEl && card._rvRevealOnEnd) {
+        svgEl.removeEventListener?.("animationend", card._rvRevealOnEnd);
+      }
+      card._rvRevealOnEnd = clean;
+      svgEl?.addEventListener?.("animationend", clean);
+      clearTimeout(card._rvRevealTimer);
+      card._rvRevealTimer = setTimeout(clean, 280);
+    };
+    if (rvIOSeen && rvRevealCallbacks && typeof IntersectionObserver === "function") {
+      card.classList.add("is-rv-pre-reveal");
+      scheduleRichReveal(card, runReveal);
+    } else {
+      runReveal();
+    }
+  }
+  function applySanitizedSvg(card, entry, hash, opts = {}) {
     const stage = card.querySelector?.(".rv-svg-stage");
     if (!stage || !entry?.node) return;
-    const imported = typeof document?.importNode === "function"
-      ? document.importNode(entry.node, true)
-      : entry.node.cloneNode(true);
-    applyResponsiveSvgSizing(imported, "svg");
-    if (typeof stage.replaceChildren === "function") stage.replaceChildren(imported);
-    else { stage.innerHTML = ""; stage.appendChild(imported); }
-    stage.classList.toggle("is-light-canvas", !!entry.lightCanvas);
-    card.dataset.rvRendered = `svg:${hash}`;
-    card.dataset.rvLightCanvas = entry.lightCanvas ? "1" : "0";
-    const animated = !!entry.animated;
-    if (animated) card.dataset.rvAnimated = "1";
-    else delete card.dataset.rvAnimated;
-    card.classList.remove("is-pending", "is-fallback");
-    card.classList.add("is-ready");
-    const animBtn = card.querySelector?.("[data-rv-anim-toggle]");
-    if (animBtn) animBtn.hidden = !animated;
-    const expandBtn = card.querySelector?.('[data-rv-expand="svg"]');
-    if (expandBtn) expandBtn.hidden = false;
-    const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
-    if (acts) acts.hidden = false;
-    const showSource = card.dataset.rvMode === "source";
-    stage.hidden = showSource;
-    const srcEl = card.querySelector?.(".rv-source");
-    if (srcEl) srcEl.hidden = !showSource;
-    if (animated) {
-      syncSvgAnimState(card);
-      observeAnimatedSvg(card);
-    }
-    bindRichStageScroll(card, stage);
+    withCollieStreamScrollAnchor(card, () => {
+      const imported = typeof document?.importNode === "function"
+        ? document.importNode(entry.node, true)
+        : entry.node.cloneNode(true);
+      applyResponsiveSvgSizing(imported, "svg");
+      if (typeof stage.replaceChildren === "function") stage.replaceChildren(imported);
+      else { stage.innerHTML = ""; stage.appendChild(imported); }
+      stage.classList.toggle("is-light-canvas", !!entry.lightCanvas);
+      card.dataset.rvRendered = `svg:${hash}`;
+      card.dataset.rvLightCanvas = entry.lightCanvas ? "1" : "0";
+      const animated = !!entry.animated;
+      if (animated) card.dataset.rvAnimated = "1";
+      else delete card.dataset.rvAnimated;
+      card.classList.remove("is-pending", "is-fallback");
+      card.classList.add("is-ready");
+      armRichDiagramReveal(card, stage, opts);
+      const animBtn = card.querySelector?.("[data-rv-anim-toggle]");
+      if (animBtn) animBtn.hidden = !animated;
+      const expandBtn = card.querySelector?.('[data-rv-expand="svg"]');
+      if (expandBtn) expandBtn.hidden = false;
+      const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
+      if (acts) acts.hidden = false;
+      const showSource = card.dataset.rvMode === "source";
+      stage.hidden = showSource;
+      const srcEl = card.querySelector?.(".rv-source");
+      if (srcEl) srcEl.hidden = !showSource;
+      if (animated) {
+        syncSvgAnimState(card);
+        observeAnimatedSvg(card);
+      }
+      bindRichStageScroll(card, stage);
+    });
   }
   function fallbackSvgCard(card) {
-    card.classList.remove("is-pending", "is-ready", "is-acts-open");
-    card.classList.add("is-fallback");
-    card.dataset.rvRendered = "fallback";
-    const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
-    if (acts) acts.hidden = true;
-    const stage = card.querySelector?.(".rv-svg-stage");
-    if (stage) stage.hidden = true;
-    const srcEl = card.querySelector?.(".rv-source");
-    if (srcEl) srcEl.hidden = false;
+    withCollieStreamScrollAnchor(card, () => {
+      card.classList.remove("is-pending", "is-ready", "is-acts-open");
+      card.classList.add("is-fallback");
+      card.dataset.rvRendered = "fallback";
+      const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
+      if (acts) acts.hidden = true;
+      const stage = card.querySelector?.(".rv-svg-stage");
+      if (stage) stage.hidden = true;
+      const srcEl = card.querySelector?.(".rv-source");
+      if (srcEl) srcEl.hidden = false;
+    });
   }
   function renderSvgCard(card) {
     if (!card || card.dataset?.rvKind !== "svg") return;
@@ -46031,49 +52838,65 @@
     }
     return 0;
   }
-  function applyMermaidSvg(card, svg, themeKey, hash, layoutKey = mermaidLayoutKey()) {
+  function applyMermaidSvg(card, svg, themeKey, hash, layoutKey = mermaidLayoutKey(), opts = {}) {
     const stage = card.querySelector?.(".rv-mermaid-stage");
     if (!stage) return;
-    stage.innerHTML = svg;
-    const svgEl = stage.querySelector?.("svg");
-    if (svgEl) {
-      applyResponsiveSvgSizing(svgEl, "mermaid");
-      for (const rect of svgEl.querySelectorAll?.(".node rect, rect.actor, .cluster rect") || []) {
-        const w = parseFloat(rect.getAttribute?.("width") || "0");
-        const h = parseFloat(rect.getAttribute?.("height") || "0");
-        if ((!w || w >= 18) && (!h || h >= 18)) {
-          const r = rect.closest?.(".cluster") ? "10" : "8";
-          rect.setAttribute?.("rx", r);
-          rect.setAttribute?.("ry", r);
+    withCollieStreamScrollAnchor(card, () => {
+      stage.innerHTML = svg;
+      const svgEl = stage.querySelector?.("svg");
+      if (svgEl) {
+        applyResponsiveSvgSizing(svgEl, "mermaid");
+        for (const rect of svgEl.querySelectorAll?.(".node rect, rect.actor, .cluster rect") || []) {
+          const w = parseFloat(rect.getAttribute?.("width") || "0");
+          const h = parseFloat(rect.getAttribute?.("height") || "0");
+          if ((!w || w >= 18) && (!h || h >= 18)) {
+            const r = rect.closest?.(".cluster") ? "10" : "8";
+            rect.setAttribute?.("rx", r);
+            rect.setAttribute?.("ry", r);
+          }
         }
       }
-    }
-    stage.style.minHeight = "";
-    card.dataset.rvRendered = `${themeKey}:${layoutKey}:${hash}`;
-    card.dataset.rvTheme = themeKey;
-    card.dataset.rvLayout = layoutKey;
-    card.classList.remove("is-pending", "is-fallback");
-    card.classList.add("is-ready");
-    const expandBtn = card.querySelector?.('[data-rv-expand="mermaid"]');
-    if (expandBtn) expandBtn.hidden = false;
-    const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
-    if (acts) acts.hidden = false;
-    const showSource = card.dataset.rvMode === "source";
-    stage.hidden = showSource;
-    const srcEl = card.querySelector?.(".rv-source");
-    if (srcEl) srcEl.hidden = !showSource;
-    bindRichStageScroll(card, stage);
+      stage.style.minHeight = "";
+      card.dataset.rvRendered = `${themeKey}:${layoutKey}:${hash}`;
+      card.dataset.rvTheme = themeKey;
+      card.dataset.rvLayout = layoutKey;
+      card.classList.remove("is-pending", "is-fallback");
+      card.classList.add("is-ready");
+      armRichDiagramReveal(card, stage, opts);
+      const expandBtn = card.querySelector?.('[data-rv-expand="mermaid"]');
+      if (expandBtn) expandBtn.hidden = false;
+      const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
+      if (acts) acts.hidden = false;
+      const showSource = card.dataset.rvMode === "source";
+      stage.hidden = showSource;
+      const srcEl = card.querySelector?.(".rv-source");
+      if (srcEl) srcEl.hidden = !showSource;
+      if (!showSource) {
+        const hk = rvHeightKey(card);
+        const mh = Math.round(stage.offsetHeight || 0);
+        if (hk && mh > 40) {
+          if (rvHeightCache.size >= RV_HEIGHT_CACHE_MAX) {
+            const oldest = rvHeightCache.keys().next().value;
+            if (oldest !== undefined) rvHeightCache.delete(oldest);
+          }
+          rvHeightCache.set(hk, mh);
+        }
+      }
+      bindRichStageScroll(card, stage);
+    });
   }
   function fallbackMermaidCard(card) {
-    card.classList.remove("is-pending", "is-ready", "is-acts-open");
-    card.classList.add("is-fallback");
-    card.dataset.rvRendered = "fallback";
-    const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
-    if (acts) acts.hidden = true;
-    const stage = card.querySelector?.(".rv-mermaid-stage");
-    if (stage) { stage.hidden = true; stage.style.minHeight = ""; }
-    const srcEl = card.querySelector?.(".rv-source");
-    if (srcEl) srcEl.hidden = false;
+    withCollieStreamScrollAnchor(card, () => {
+      card.classList.remove("is-pending", "is-ready", "is-acts-open");
+      card.classList.add("is-fallback");
+      card.dataset.rvRendered = "fallback";
+      const acts = card.querySelector?.(".rv-float-acts, .rv-bar");
+      if (acts) acts.hidden = true;
+      const stage = card.querySelector?.(".rv-mermaid-stage");
+      if (stage) { stage.hidden = true; stage.style.minHeight = ""; }
+      const srcEl = card.querySelector?.(".rv-source");
+      if (srcEl) srcEl.hidden = false;
+    });
   }
   function renderMermaidCard(card, opts = {}) {
     if (!card || card.dataset?.rvKind !== "mermaid") return;
@@ -46085,7 +52908,7 @@
     if (!opts.force && card.dataset.rvRendered === "fallback") return;
     const cachedSvg = mermaidSvgCache.get(cacheKey);
     if (cachedSvg) {
-      applyMermaidSvg(card, cachedSvg, themeKey, hash, layoutKey);
+      applyMermaidSvg(card, cachedSvg, themeKey, hash, layoutKey, opts);
       return;
     }
     if (card.dataset.rvRendering === cacheKey) return;
@@ -46104,7 +52927,7 @@
       const curKey = `${curTheme}:${curLayout}:${hash}`;
       const hitNow = mermaidSvgCache.get(curKey);
       if (hitNow) {
-        applyMermaidSvg(card, hitNow, curTheme, hash, curLayout);
+        applyMermaidSvg(card, hitNow, curTheme, hash, curLayout, opts);
         return;
       }
       let m;
@@ -46174,7 +52997,7 @@
           if (oldest !== undefined) mermaidSvgCache.delete(oldest);
         }
         mermaidSvgCache.set(curKey, svg);
-        if (card.isConnected) applyMermaidSvg(card, svg, curTheme, hash, curLayout);
+        if (card.isConnected) applyMermaidSvg(card, svg, curTheme, hash, curLayout, opts);
       } catch {
         if (card.isConnected) fallbackMermaidCard(card);
       } finally {
@@ -46256,7 +53079,11 @@
   }
   function pruneDisconnectedHtmlFrames() {
     for (const [id, rec] of htmlCardFrames) {
-      if (!rec?.iframe?.isConnected) htmlCardFrames.delete(id);
+      if (!rec?.iframe?.isConnected) {
+        clearTimeout(rec?.revealFallbackTimer);
+        clearTimeout(rec?.heightRevealTimer);
+        htmlCardFrames.delete(id);
+      }
     }
   }
   async function mountHtmlCard(card) {
@@ -46308,26 +53135,85 @@
     const token = rvRandToken();
     const curTheme = currentVisualTheme();
     const iframe = document.createElement("iframe");
-    iframe.className = "rv-html-frame";
+    iframe.className = "rv-html-frame is-loading";
     iframe.setAttribute("sandbox", HTML_SANDBOX_ATTR);
     iframe.setAttribute("referrerpolicy", "no-referrer");
     iframe.setAttribute("allow", "focus-without-user-activation 'none'");
-    iframe.setAttribute("loading", "lazy");
     iframe.setAttribute("title", title);
     if (iframe.style) iframe.style.colorScheme = curTheme;
     const pinnedOrigin = typeof Origin === "function" ? new Origin() : null;
-    htmlCardFrames.set(frameId, {
+    const existingSk = stage.querySelector?.(".rv-html-skeleton") || null;
+    for (const ch of [...(stage.children || [])]) {
+      if (ch !== existingSk) ch.remove?.();
+    }
+    stage.appendChild(iframe);
+
+    let frameArmed = prefersReducedMotion() || typeof requestAnimationFrame !== "function";
+    let pendingReveal = false;
+    let revealScheduled = false;
+    let revealed = false;
+
+    const finishReveal = () => {
+      if (revealed) return;
+      if (!card.isConnected || !iframe.isConnected) return;
+      revealed = true;
+      clearTimeout(rec.revealFallbackTimer);
+      rec.revealFallbackTimer = 0;
+      clearTimeout(rec.heightRevealTimer);
+      rec.heightRevealTimer = 0;
+      rec.revealed = true;
+      card.dataset.rvRevealed = "1";
+      card.classList.remove("is-pending", "is-error");
+      card.classList.add("is-ready");
+      iframe.classList.remove("is-loading");
+      iframe.classList.add("is-loaded");
+      const sk = stage.querySelector?.(".rv-html-skeleton");
+      if (sk) fadeOutAndRemoveEl(sk, 220);
+    };
+    const triggerReveal = () => {
+      if (revealed || revealScheduled) return;
+      revealScheduled = true;
+      clearTimeout(rec.revealFallbackTimer);
+      rec.revealFallbackTimer = 0;
+      clearTimeout(rec.heightRevealTimer);
+      rec.heightRevealTimer = 0;
+      if (!frameArmed) {
+        pendingReveal = true;
+        return;
+      }
+      scheduleRichReveal(card, finishReveal);
+    };
+    const rec = {
       iframe, card, stage, hash, token,
       pinnedOrigin, originPinned: false,
       updates: 0, lastH: prevH || 0,
-    });
-    stage.innerHTML = "";
-    stage.appendChild(iframe);
+      revealed: false,
+      triggerReveal,
+      heightRevealTimer: 0,
+      revealFallbackTimer: 0,
+    };
+    htmlCardFrames.set(frameId, rec);
+    if (!frameArmed) {
+      requestAnimationFrame(() => {
+        frameArmed = true;
+        if (pendingReveal && !revealed && card.isConnected) {
+          pendingReveal = false;
+          requestAnimationFrame(() => {
+            if (!revealed && card.isConnected) scheduleRichReveal(card, finishReveal);
+          });
+        }
+      });
+    }
     iframe.addEventListener?.("load", () => {
       const liveTheme = currentVisualTheme();
       if (iframe.style) iframe.style.colorScheme = liveTheme;
       try { iframe.contentWindow?.postMessage({ type: "collie-theme", theme: liveTheme }, "*"); } catch {}
+      triggerReveal();
     });
+    rec.revealFallbackTimer = setTimeout(() => {
+      rec.revealFallbackTimer = 0;
+      triggerReveal();
+    }, 2400);
     iframe.srcdoc = buildSandboxedCardSrcdoc(rawHtml, {
       frameId, token,
       isFragment: kind === "html-code",
@@ -46335,8 +53221,6 @@
     });
     card.dataset.rvMountedHash = hash;
     delete card.dataset.rvMounting;
-    card.classList.remove("is-pending", "is-error");
-    card.classList.add("is-ready");
   }
   function isCoarseRvPointer() {
     try {
@@ -46352,19 +53236,18 @@
   const _pendingHtmlCardHeights = new Map();
   function applyHtmlCardHeight(rec, clamped, opts = {}) {
     if (!rec?.iframe?.isConnected || !rec.stage) return;
-    const sc = !opts.skipStick && view === "collie" && rec.card?.closest?.("#super-thread") ? viewScroller("collie") : null;
-    const keepBottom = !!(sc && collieStickBottom && isCollieNearBottom(sc));
-    rec.lastH = clamped;
-    rec.stage.style.height = clamped + "px";
-    const hk = rvHeightKey(rec.card);
-    if (hk) {
-      if (rvHeightCache.size >= RV_HEIGHT_CACHE_MAX) {
-        const oldest = rvHeightCache.keys().next().value;
-        if (oldest !== undefined) rvHeightCache.delete(oldest);
+    withCollieStreamScrollAnchor(rec.card, () => {
+      rec.lastH = clamped;
+      rec.stage.style.height = clamped + "px";
+      const hk = rvHeightKey(rec.card);
+      if (hk) {
+        if (rvHeightCache.size >= RV_HEIGHT_CACHE_MAX) {
+          const oldest = rvHeightCache.keys().next().value;
+          if (oldest !== undefined) rvHeightCache.delete(oldest);
+        }
+        rvHeightCache.set(hk, clamped);
       }
-      rvHeightCache.set(hk, clamped);
-    }
-    if (keepBottom) snapCollieStickBottom(sc);
+    }, { skipStick: !!opts.skipStick });
   }
   function handleRichCardMessage(ev) {
     const data = ev?.data;
@@ -46407,6 +53290,12 @@
     }
     const rawH = Number(data.height);
     if (!Number.isFinite(rawH) || rawH <= 0) return;
+    if (!rec.revealed && !rec.heightRevealTimer && typeof rec.triggerReveal === "function") {
+      rec.heightRevealTimer = setTimeout(() => {
+        rec.heightRevealTimer = 0;
+        rec.triggerReveal();
+      }, 220);
+    }
     if (rec.updates >= 24) return;
     const maxH = rvHeightMax(rec.card);
     const clamped = Math.round(Math.max(64, Math.min(maxH, rawH + 2)));
@@ -46443,14 +53332,17 @@
       if (oc.dataset?.rvMode === "source") {
         setRichCardMode(nc, "source");
       }
+      if (oc.dataset?.rvRevealed === "1") {
+        nc.dataset.rvRevealed = "1";
+      }
       if (kind === "mermaid") {
         const svg = mermaidSvgCache.get(`${curTheme}:${curLayout}:${hash}`);
-        if (svg) applyMermaidSvg(nc, svg, curTheme, hash, curLayout);
+        if (svg) applyMermaidSvg(nc, svg, curTheme, hash, curLayout, { noReveal: true });
       } else if (kind === "svg") {
         const entry = svgSanitizedCache.get(hash);
         if (entry) {
           if (oc.classList?.contains("is-anim-paused")) nc.classList.add("is-anim-paused");
-          applySanitizedSvg(nc, entry, hash);
+          applySanitizedSvg(nc, entry, hash, { noReveal: true });
         }
       } else if (kind === "html-file" || kind === "html-code") {
         const oh = oc.querySelector?.("[data-rv-stage]")?.style?.height;
@@ -46500,6 +53392,7 @@
       let obs = rvRootObservers.get(scroller);
       if (!obs) {
         obs = new IntersectionObserver((entries, io) => {
+          rvIOSeen = true;
           for (const entry of entries) {
             if (!entry.isIntersecting) continue;
             io.unobserve(entry.target);
@@ -46512,6 +53405,7 @@
     }
     if (!rvDefaultObserver) {
       rvDefaultObserver = new IntersectionObserver((entries, io) => {
+        rvIOSeen = true;
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           io.unobserve(entry.target);
@@ -46541,6 +53435,10 @@
           card.dataset.rvWatched = "1";
           continue;
         }
+        const hk = rvHeightKey(card);
+        const prevH = hk ? rvHeightCache.get(hk) : 0;
+        const st = card.querySelector?.(".rv-mermaid-stage");
+        if (prevH && st && !st.style.minHeight) st.style.minHeight = prevH + "px";
       } else if (kind === "svg") {
         const cachedEntry = svgSanitizedCache.get(hash);
         if (cachedEntry && card.dataset.rvRendered !== `svg:${hash}`) {
@@ -46566,7 +53464,7 @@
     if (nextTheme === rvLastTheme) return;
     rvLastTheme = nextTheme;
     for (const card of document.querySelectorAll?.(".rv-mermaid.is-ready") || []) {
-      if (card.dataset?.rvTheme !== nextTheme) renderMermaidCard(card, { force: true });
+      if (card.dataset?.rvTheme !== nextTheme) renderMermaidCard(card, { force: true, noReveal: true });
     }
     pruneDisconnectedHtmlFrames();
     for (const rec of htmlCardFrames.values()) {
@@ -46585,7 +53483,7 @@
   function onRichVisualViewportChange() {
     const nextLayout = mermaidLayoutKey();
     for (const card of document.querySelectorAll?.(".rv-mermaid.is-ready") || []) {
-      if (card.dataset?.rvLayout !== nextLayout) renderMermaidCard(card, { force: true });
+      if (card.dataset?.rvLayout !== nextLayout) renderMermaidCard(card, { force: true, noReveal: true });
     }
   }
   if (typeof addEventListener === "function") {
@@ -47130,7 +54028,7 @@
         if (list.kind === "task") {
           out.push(`<ul class="md-task-list">${list.items.map((it) => `<li class="md-task-item${it.done ? " is-done" : ""}"${it.depth ? ` data-depth="${it.depth}"` : ""}><span class="md-task-box" role="img" aria-label="${esc(it.done ? tx("md.taskDone", "已完成") : tx("md.taskTodo", "未完成"))}">${it.done ? ICON_TASK_BOX_DONE : ICON_TASK_BOX_TODO}</span><span class="md-task-text">${inline(it.text)}</span></li>`).join("")}</ul>`);
         } else {
-          out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ""}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`);
+          out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}" style="--ol-start:${list.start - 1}"` : ""}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`);
         }
         list = null;
       };
@@ -48947,10 +55845,16 @@
     if (noteEl) noteEl.hidden = isShell;
   }
   function setLaunchMode(nextMode) {
-    launchMode = nextMode === "shell" ? "shell" : "agent";
+    const target = nextMode === "shell" ? "shell" : "agent";
+    const changed = launchMode !== target;
+    launchMode = target;
     syncLaunchModeTabs();
     markKinds();
     suggestName();
+    if (changed) {
+      const lb = sheet?.querySelector?.(".sheet-body");
+      if (lb) lb.scrollTop = 0;
+    }
   }
   launchModeSeg?.addEventListener("click", (e) => {
     const b = e.target?.closest?.("[data-launch-mode]");
@@ -49175,6 +56079,8 @@
     refreshLaunchPlugins(pickMachine);
     launchDirCtrl?.close();
     sheet.showModal();
+    const lb = sheet?.querySelector?.(".sheet-body");
+    if (lb) lb.scrollTop = 0;
     if (prefs.notify() && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
   }
   sheet.addEventListener("cancel", (e) => {
@@ -49189,6 +56095,21 @@
     }
   });
   sheet.addEventListener("close", () => { closePick(); launchDirCtrl?.close(); });
+  bindDrawerSheetDrag(
+    sheet,
+    null,
+    [sheet.querySelector(".sheet-head")],
+    () => !!sheet?.open && !pickOpen && !dirCtx,
+    () => { if (sheet?.open) sheet.close("cancel"); },
+    {
+      scrollAreas: [sheet.querySelector(".sheet-body")],
+      isDialog: true,
+      handleClickCloses: false,
+      slideOutOnDismiss: true,
+      fadeRatio: 0.65,
+      fadeMin: 200,
+    },
+  );
 
   // ───────────────────────────── semantic "+" quick menu (#t21010)
   const plusMenuEl = $("#plus-menu");
@@ -49732,6 +56653,12 @@
     if ($("#file-view") && !$("#file-view").hidden) {
       setVHProp($("#file-view")?.querySelector?.(".att-video-el"), v);
     }
+    if ($("#worker-drawer") && !$("#worker-drawer").hidden) {
+      syncStartupBriefVH($("#wd-thread"), lastVH || v);
+    }
+    if (view === "pane") {
+      syncStartupBriefVH($("#thread"), lastVH || v);
+    }
     if (document.body?.classList?.contains("reading-file")) {
       setVHProp($(".rv-video .att-video-el"), v);
       setVHProp($(".rv-container.is-csv .csv-stage"), v);
@@ -49996,6 +56923,10 @@
         if (rootVHSyncTimer) { clearTimeout(rootVHSyncTimer); rootVHSyncTimer = 0; }
         rootVHSyncPending = false;
         setRootVH(ov ? nextVH : (nextBaseH + "px"));
+      }
+      if (vhChanged) {
+        if (activeWorkerKey) syncStartupBriefVH($("#wd-thread"), nextVH);
+        if (view === "pane") syncStartupBriefVH($("#thread"), nextVH);
       }
       if (!isInitial && vhChanged) noteViewportHeightTick();
       if (curAppScrollTop > 0 && appEl) appEl.scrollTop = 0;
@@ -50458,6 +57389,8 @@
       if (!el) return;
       el._html = "";
       el._sig = "";
+      el._dataSigAll = "";
+      el._turnDataSigs = null;
       el._prefsSig = "";
       el._memSig = "";
       el._timersSig = "";
@@ -50513,7 +57446,7 @@
     if (activeWorkerKey) {
       try {
         if (wdModelEl) wdModelEl._key = "";
-        syncWorkerDrawerMeta();
+        syncWorkerDrawerMeta({ skipThreadRedraw: true });
         if (wdThreadEl?._redraw) wdThreadEl._redraw();
       } catch {}
     }

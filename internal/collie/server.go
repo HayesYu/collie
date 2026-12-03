@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -69,6 +70,9 @@ type Server struct {
 	// used by the onboarding checklist (tests inject a deterministic result).
 	// Signature is (catalogID, serverHome) -> matching desktop bundle present.
 	onbDesktopProbe func(id, home string) bool
+
+	startRetryInterval time.Duration // optional test override (default 600ms)
+	nameTakenDelay     time.Duration // optional test override (default 150ms)
 }
 
 func (s *Server) markStarted(pane string) {
@@ -1061,28 +1065,39 @@ func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, 
 }
 
 func (s *Server) startAgentWithPrompt(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string, initialPrompt string) (paneID, wsID string, err error) {
+	paneID, wsID, _, err = s.startAgentWithAnchor(ctx, machine, herdrKind, name, cwd, label, args, initialPrompt, startAgentAnchor{})
+	return paneID, wsID, err
+}
+
+func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string, initialPrompt string, anchor startAgentAnchor) (paneID, wsID string, rebound bool, err error) {
 	if err := s.agentMissing(machine, herdrKind); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if isBridgeKind(herdrKind) {
-		return s.startBridgeAgent(ctx, machine, herdrKind, name, cwd, label, args)
+		paneID, wsID, err = s.startBridgeAgent(ctx, machine, herdrKind, name, cwd, label, args)
+		return paneID, wsID, false, err
 	}
 	if herdrKind == "claude" && machine == "" && claudeSGLauncher() != "" {
-		return s.startClaudeSGAgent(ctx, name, cwd, label, args)
+		paneID, wsID, err = s.startClaudeSGAgent(ctx, name, cwd, label, args)
+		return paneID, wsID, false, err
 	}
 	if machine == "" {
 		if p := s.localStandalonePlugin(herdrKind); p != nil {
 			if p.Protocol == "acp" {
-				return s.startBridgeAgent(ctx, "", p.ID, name, cwd, label, args)
+				paneID, wsID, err = s.startBridgeAgent(ctx, "", p.ID, name, cwd, label, args)
+				return paneID, wsID, false, err
 			}
-			return s.startCustomCommandAgentWithPrompt(ctx, "", p.ID, p.toLaunchOverride(), name, cwd, label, args, initialPrompt)
+			paneID, wsID, err = s.startCustomCommandAgentWithPrompt(ctx, "", p.ID, p.toLaunchOverride(), name, cwd, label, args, initialPrompt)
+			return paneID, wsID, false, err
 		}
 		if ov, _, ok := s.effectiveEngineOverride(herdrKind); ok {
-			return s.startCustomCommandAgentWithPrompt(ctx, "", herdrKind, ov, name, cwd, label, args, initialPrompt)
+			paneID, wsID, err = s.startCustomCommandAgentWithPrompt(ctx, "", herdrKind, ov, name, cwd, label, args, initialPrompt)
+			return paneID, wsID, false, err
 		}
 	} else {
 		if ov, src, ok := s.effectiveEngineOverride(herdrKind); ok && src == "settings" {
-			return s.startCustomCommandAgentWithPrompt(ctx, machine, herdrKind, ov, name, cwd, label, args, initialPrompt)
+			paneID, wsID, err = s.startCustomCommandAgentWithPrompt(ctx, machine, herdrKind, ov, name, cwd, label, args, initialPrompt)
+			return paneID, wsID, false, err
 		}
 	}
 	launchArgs := append([]string(nil), args...)
@@ -1094,7 +1109,7 @@ func (s *Server) startAgentWithPrompt(ctx context.Context, machine, herdrKind, n
 	s.trustForStart(ctx, machine, herdrKind, cwd, launchArgs)
 	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	explicitSess := s.preparePaneLaunch(ctx, machine, herdrKind, paneID, name, cwd, initialPrompt, launchArgs)
 	// A brand-new shell needs a moment to reach its prompt; retry until herdr
@@ -1103,17 +1118,54 @@ func (s *Server) startAgentWithPrompt(ctx context.Context, machine, herdrKind, n
 	if len(launchArgs) > 0 {
 		params["args"] = launchArgs
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		err = s.herdr.Call(ctx, "agent.start", params, nil)
-		var he *HerdrError
-		if err == nil || !errors.As(err, &he) || he.Code == "agent_not_ready" || time.Now().After(deadline) ||
-			strings.Contains(he.Code, "name") {
-			break
-		}
-		time.Sleep(600 * time.Millisecond)
+	retryInterval := s.startRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = 600 * time.Millisecond
 	}
+	startLoop := func(limit time.Duration) error {
+		deadline := time.Now().Add(limit)
+		var callErr error
+		for {
+			callErr = s.herdr.Call(ctx, "agent.start", params, nil)
+			var he *HerdrError
+			if callErr == nil || !errors.As(callErr, &he) || he.Code == "agent_not_ready" ||
+				he.Code == "agent_name_taken" || time.Now().After(deadline) || ctx.Err() != nil {
+				return callErr
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retryInterval):
+			}
+		}
+	}
+	err = startLoop(10 * time.Second)
 	var he *HerdrError
+	if err != nil && errors.As(err, &he) && he.Code == "agent_name_taken" {
+		if rPane, rWS, ok, retryStart := s.resolveAgentNameTaken(ctx, machine, herdrKind, name, cwd, paneID, wsID, anchor, he); ok {
+			if wsID != "" && wsID != rWS {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if cerr := s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": wsID}, nil); cerr != nil && !isHerdrNotFoundErr(cerr) {
+					log.Printf("startAgent %s: close unused workspace %s after re-bind: %v", name, wsID, cerr)
+				}
+				closeCancel()
+			}
+			s.herdr.Remember(rPane, name)
+			return rPane, rWS, true, nil
+		} else if retryStart {
+			delay := s.nameTakenDelay
+			if delay <= 0 {
+				delay = 150 * time.Millisecond
+			}
+			select {
+			case <-ctx.Done():
+				return paneID, wsID, false, ctx.Err()
+			case <-time.After(delay):
+			}
+			err = startLoop(3 * time.Second)
+		}
+	}
+	he = nil
 	if err == nil || (errors.As(err, &he) && he.Code == "agent_not_ready") {
 		if machine == "" && explicitSess != "" {
 			if p, _ := s.findTranscriptByExplicitID(herdrKind, explicitSess); p != "" {
@@ -1122,7 +1174,7 @@ func (s *Server) startAgentWithPrompt(ctx context.Context, machine, herdrKind, n
 		}
 		s.herdr.Remember(paneID, name)
 	}
-	return paneID, wsID, err
+	return paneID, wsID, false, err
 }
 
 func (s *Server) collieBinFor(machine string) string {

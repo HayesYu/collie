@@ -455,6 +455,23 @@ progress.q-ring.is-unknown {
   transition: none !important;
   will-change: transform;
 }
+#quota-popover.is-sheet.is-drag-dismissed:not(:popover-open):not(.\:popover-open) {
+  transform: translate3d(0, 100%, 0);
+  opacity: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #quota-popover.is-sheet.is-sheet-spring {
+    transition-property: transform;
+    transition-duration: 300ms;
+    transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+    transition-timing-function: linear(0, 0.014 1%, 0.053 2%, 0.194 4.5%, 0.483 10%, 0.715 17%, 0.858 25%, 0.935 34%, 0.973 45%, 0.991 59%, 0.998 77%, 1);
+  }
+  .quota-scrim.is-sheet-spring {
+    transition-property: opacity;
+    transition-duration: 240ms;
+    transition-timing-function: cubic-bezier(.32, .72, 0, 1);
+  }
+}
 
 /* Fallback stacking when browser lacks native top-layer popover */
 .quota-scrim.\:popover-open {
@@ -477,7 +494,7 @@ progress.q-ring.is-unknown {
   display: flex;
 }
 #quota-popover.is-sheet .qp-head {
-  touch-action: pan-x;
+  touch-action: none;
 }
 .qp-handle span {
   width: 34px;

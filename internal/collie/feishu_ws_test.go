@@ -233,6 +233,10 @@ func newFakeFeishuServer(t *testing.T) *fakeFeishuServer {
 			}
 			if hist.Status >= 400 {
 				w.WriteHeader(hist.Status)
+				if hist.Status == http.StatusForbidden {
+					_, _ = w.Write([]byte(`{"code":0,"msg":"forbidden"}`))
+					return
+				}
 				_, _ = w.Write([]byte(`{"code":500,"msg":"internal error"}`))
 				return
 			}
@@ -3528,6 +3532,10 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 		Name:          strPtr("Collie Test Bot"),
 	}}
 
+	if feishuGroupCtxFetchTimeout <= 0 || feishuGroupCtxFetchTimeout > 3*time.Second {
+		t.Fatalf("feishuGroupCtxFetchTimeout = %v, want (0, 3s]", feishuGroupCtxFetchTimeout)
+	}
+
 	t.Run("AllowlistedGroupNoParentFetchesChronologicalAndKeepsBubbleClean", func(t *testing.T) {
 		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
 		ctx := context.Background()
@@ -3535,17 +3543,28 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 		// Record one of Collie's own sent cards so interactive card resolves cleanly.
 		fa.recordSentCard("om_hist_card_own", "上轮巡检结论：延迟 42ms 正常")
 
-		// Fake server returns newest-first (ByCreateTimeDesc), including current trigger message,
-		// a deleted message, an empty text message, and multiple message types.
+		tsBase := int64(1732700001000)
+		hhmm := time.UnixMilli(tsBase).Format("15:04")
+
+		// Fake server returns newest-first (ByCreateTimeDesc), including a future message
+		// strictly after trigger CreateTime, current trigger message, a deleted message,
+		// an empty text message, and multiple message types.
 		ff.mu.Lock()
 		ff.chatHistory["oc_group_ctx"] = fakeFeishuChatHistory{
 			Items: []map[string]any{
+				{
+					"message_id":  "om_future_after_trigger",
+					"msg_type":    "text",
+					"create_time": "1732700010500",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"触发之后的未来消息不应进入上下文"}`},
+				},
 				{
 					"message_id":  "om_trigger_now",
 					"msg_type":    "text",
 					"create_time": "1732700010000",
 					"sender":      map[string]any{"id": "ou_allowed_owner", "id_type": "open_id", "sender_type": "user"},
-					"body":        map[string]any{"content": `{"text":"@_user_1 分析一下"}`},
+					"body":        map[string]any{"content": `{"text":"@_user_1 解释下"}`},
 				},
 				{
 					"message_id":  "om_hist_deleted",
@@ -3560,7 +3579,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					"msg_type":    "text",
 					"create_time": "1732700008000",
 					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
-					"body":        map[string]any{"content": `{"text":"   "}`},
+					"body":        map[string]any{"content": `{"text":"   \n\t  "}`},
 				},
 				{
 					"message_id":  "om_hist_mf",
@@ -3609,7 +3628,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					"msg_type":    "text",
 					"create_time": "1732700001000",
 					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
-					"body":        map[string]any{"content": `{"text":"刚刚 15:58 线上报了几个超时"}`},
+					"body":        map[string]any{"content": `{"text":"刚刚   15:58  线上报了几个超时\n\n\n请排查"}`},
 				},
 			},
 		}
@@ -3626,8 +3645,9 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					MessageId:   strPtr("om_trigger_now"),
 					ChatId:      strPtr("oc_group_ctx"),
 					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700010000"),
 					MessageType: strPtr("text"),
-					Content:     strPtr(`{"text":"@_user_1 分析一下"}`),
+					Content:     strPtr(`{"text":"@_user_1 解释下"}`),
 					Mentions:    botMention,
 				},
 			},
@@ -3636,7 +3656,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			t.Fatalf("handleMessageReceive: %v", err)
 		}
 
-		// Verify query parameters on GET /open-apis/im/v1/messages.
+		// Verify query parameters on GET /open-apis/im/v1/messages including end_time.
 		var listCall *fakeFeishuCall
 		ff.mu.Lock()
 		for i := range ff.calls {
@@ -3650,7 +3670,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 		if listCall == nil {
 			t.Fatalf("expected GET /open-apis/im/v1/messages call")
 		}
-		for _, wantParam := range []string{"container_id_type=chat", "container_id=oc_group_ctx", "sort_type=ByCreateTimeDesc", "page_size=10"} {
+		for _, wantParam := range []string{"container_id_type=chat", "container_id=oc_group_ctx", "end_time=1732700011", "sort_type=ByCreateTimeDesc", "page_size=10"} {
 			if !strings.Contains(listCall.Query, wantParam) {
 				t.Errorf("list query %q missing %q", listCall.Query, wantParam)
 			}
@@ -3667,63 +3687,77 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			sp.mu.Unlock()
 			t.Fatalf("expected 1 trigger, got %d", len(sp.st.Triggers))
 		}
-		promptText := sp.st.Triggers[0].Text
+		trig := sp.st.Triggers[0]
 		sp.mu.Unlock()
 
-		if bubbleText != "分析一下" {
-			t.Fatalf("Web UI bubble text = %q, want concise '分析一下'", bubbleText)
+		if bubbleText != "解释下" {
+			t.Fatalf("Web UI bubble text = %q, want concise '解释下'", bubbleText)
 		}
 		if strings.Contains(bubbleText, "[群聊最近上下文]") {
 			t.Fatalf("Web UI bubble must not include group context block: %q", bubbleText)
 		}
+		if trig.Text != "解释下" {
+			t.Fatalf("trigger body = %q, want concise '解释下' (context must live in SourceContext)", trig.Text)
+		}
 
-		// Router prompt must contain chronological [群聊最近上下文], all message types, and original message.
+		ctxSection := trig.SourceContext
+		delivered := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{trig})
+
+		// Delivered Router prompt must contain chronological [群聊最近上下文] with HH:MM timestamps,
+		// all message types, and original message after the context block.
 		for _, want := range []string{
 			"[群聊最近上下文]",
-			"林同学：刚刚 15:58 线上报了几个超时",
-			"林同学：排查笔记",
+			"[" + hhmm + "] 林同学：刚刚 15:58 线上报了几个超时",
+			"[" + hhmm + "] 林同学：排查笔记",
 			"Redis 连接池打满（含 1 张图片）",
 			"告警通知",
 			"订单接口 502 比例升高",
-			"Collie Test Bot：上轮巡检结论：延迟 42ms 正常",
-			"林同学：[图片]",
-			maskIdentifier("ou_colleague_noperm") + "：[飞书文件：trace.log]",
-			"林同学：[合并转发消息]",
-			"\n\n分析一下",
+			"[" + hhmm + "] Collie Test Bot：上轮巡检结论：延迟 42ms 正常",
+			"[" + hhmm + "] 林同学：[图片]",
+			"[" + hhmm + "] " + maskIdentifier("ou_colleague_noperm") + "：[飞书文件：trace.log]",
+			"[" + hhmm + "] 林同学：[合并转发消息]",
 		} {
-			if !strings.Contains(promptText, want) {
-				t.Errorf("router prompt missing %q:\n%s", want, promptText)
+			if !strings.Contains(ctxSection, want) {
+				t.Errorf("SourceContext missing %q:\n%s", want, ctxSection)
+			}
+			if !strings.Contains(delivered, want) {
+				t.Errorf("delivered router prompt missing %q:\n%s", want, delivered)
 			}
 		}
-		for _, forbid := range []string{"这条已撤回不应出现", "@_user_1", "ou_colleague_noperm"} {
-			if strings.Contains(promptText, forbid) {
-				t.Errorf("router prompt must not contain %q:\n%s", forbid, promptText)
+		for _, forbid := range []string{"这条已撤回不应出现", "触发之后的未来消息不应进入上下文", "@_user_1", "ou_colleague_noperm", "\n\n\n"} {
+			if strings.Contains(ctxSection, forbid) {
+				t.Errorf("SourceContext must not contain %q:\n%s", forbid, ctxSection)
 			}
 		}
-		// Verify chronological order (oldest first, newest last).
-		idx1 := strings.Index(promptText, "刚刚 15:58 线上报了几个超时")
-		idx2 := strings.Index(promptText, "排查笔记")
-		idx3 := strings.Index(promptText, "订单接口 502 比例升高")
-		idx4 := strings.Index(promptText, "上轮巡检结论")
-		idx5 := strings.Index(promptText, "[图片]")
-		idx6 := strings.Index(promptText, "trace.log")
-		idx7 := strings.Index(promptText, "[合并转发消息]")
-		if !(idx1 < idx2 && idx2 < idx3 && idx3 < idx4 && idx4 < idx5 && idx5 < idx6 && idx6 < idx7) {
-			t.Errorf("group context is not in chronological order: indices=%v\n%s", []int{idx1, idx2, idx3, idx4, idx5, idx6, idx7}, promptText)
-		}
-		// Trigger message itself must not be duplicated inside [群聊最近上下文].
-		ctxSection := strings.Split(promptText, "\n\n分析一下")[0]
-		if strings.Contains(ctxSection, "分析一下") {
+		// Trigger message itself must not be duplicated inside [群聊最近上下文], and must appear after context in delivered prompt.
+		if strings.Contains(ctxSection, "解释下") {
 			t.Errorf("current trigger message leaked into [群聊最近上下文]:\n%s", ctxSection)
+		}
+		ctxIdx := strings.Index(delivered, "[群聊最近上下文]")
+		msgIdx := strings.Index(delivered, "\n  解释下")
+		if ctxIdx < 0 || msgIdx < 0 || ctxIdx >= msgIdx {
+			t.Errorf("delivered prompt must place group context before inbound message:\n%s", delivered)
+		}
+
+		// Verify chronological order (oldest first, newest last).
+		idx1 := strings.Index(ctxSection, "刚刚 15:58 线上报了几个超时")
+		idx2 := strings.Index(ctxSection, "排查笔记")
+		idx3 := strings.Index(ctxSection, "订单接口 502 比例升高")
+		idx4 := strings.Index(ctxSection, "上轮巡检结论")
+		idx5 := strings.Index(ctxSection, "[图片]")
+		idx6 := strings.Index(ctxSection, "trace.log")
+		idx7 := strings.Index(ctxSection, "[合并转发消息]")
+		if !(idx1 < idx2 && idx2 < idx3 && idx3 < idx4 && idx4 < idx5 && idx5 < idx6 && idx6 < idx7) {
+			t.Errorf("group context is not in chronological order: indices=%v\n%s", []int{idx1, idx2, idx3, idx4, idx5, idx6, idx7}, ctxSection)
 		}
 	})
 
-	t.Run("SingleMessageAndTotalLengthTruncationKeepsNewest", func(t *testing.T) {
+	t.Run("SingleMessageAndTotalLengthTruncationKeepsNewestWithoutSpillingUserMsg", func(t *testing.T) {
 		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
 		ctx := context.Background()
 
-		// Create 10 long messages (each 420 runes -> clipped to <= 300 runes each).
-		// 10 * 300 = 3000+ runes > 2500 total cap -> oldest messages dropped, newest preserved.
+		// Create 10 long messages (each 420 runes -> clipped to <= 240 runes each).
+		// Max count is 8 and total cap is 1800 runes -> oldest dropped, newest preserved.
 		items := make([]map[string]any, 0, 10)
 		for i := 10; i >= 1; i-- {
 			marker := "MSG_" + strconv.Itoa(i) + "_"
@@ -3751,6 +3785,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					MessageId:   strPtr("om_long_trigger"),
 					ChatId:      strPtr("oc_group_long"),
 					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700020000"),
 					MessageType: strPtr("text"),
 					Content:     strPtr(`{"text":"@_user_1 总结下"}`),
 					Mentions:    botMention,
@@ -3762,49 +3797,98 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 		}
 
 		sp.mu.Lock()
-		promptText := sp.st.Triggers[0].Text
+		trig := sp.st.Triggers[0]
 		sp.mu.Unlock()
 
-		parts := strings.Split(promptText, "\n\n总结下")
-		if len(parts) != 2 {
-			t.Fatalf("unexpected prompt layout:\n%s", promptText)
+		ctxBlock := trig.SourceContext
+		if gotRunes := len([]rune(ctxBlock)); gotRunes == 0 || gotRunes > feishuGroupCtxTotalMaxRunes {
+			t.Fatalf("context block runes = %d, want (0, %d]", gotRunes, feishuGroupCtxTotalMaxRunes)
 		}
-		ctxBlock := parts[0]
-		if gotRunes := len([]rune(ctxBlock)); gotRunes > feishuGroupCtxTotalMaxRunes {
-			t.Fatalf("context block runes = %d, want <= %d", gotRunes, feishuGroupCtxTotalMaxRunes)
-		}
-		// Newest message (MSG_10_) must be retained, oldest (MSG_1_) dropped due to total cap.
+		// Newest message (MSG_10_) must be retained, oldest (MSG_1_, MSG_2_) dropped by count/total cap.
 		if !strings.Contains(ctxBlock, "MSG_10_") {
 			t.Errorf("newest message MSG_10_ missing from truncated context:\n%s", ctxBlock)
 		}
-		if strings.Contains(ctxBlock, "MSG_1_") {
-			t.Errorf("oldest message MSG_1_ should have been trimmed by total cap:\n%s", ctxBlock)
+		if strings.Contains(ctxBlock, "MSG_1_") || strings.Contains(ctxBlock, "MSG_2_") {
+			t.Errorf("oldest messages MSG_1_/MSG_2_ should have been trimmed:\n%s", ctxBlock)
 		}
-		// Every individual message line must respect per-message cap (~300 runes + sender prefix).
-		for _, line := range strings.Split(ctxBlock, "\n")[1:] {
+		// Every individual message line must respect per-message cap (<= 240 runes + time/sender prefix)
+		// and total message count must be <= feishuGroupCtxMaxMessages (8).
+		msgLines := strings.Split(ctxBlock, "\n")[1:]
+		if len(msgLines) == 0 || len(msgLines) > feishuGroupCtxMaxMessages {
+			t.Fatalf("context message count = %d, want 1..%d", len(msgLines), feishuGroupCtxMaxMessages)
+		}
+		for _, line := range msgLines {
 			if r := len([]rune(line)); r > feishuGroupCtxMsgMaxRunes+30 {
 				t.Errorf("single context line exceeded per-message cap (%d runes): %s", r, clip(line, 60))
 			}
 		}
+		// Delivering to Router must preserve BOTH the >700-rune context AND the user's message without spilling.
+		delivered := formatDeliverPrompt(routerName, false, "", 200, "collie", []*Trigger{trig})
+		if strings.Contains(delivered, "[spilled;") {
+			t.Fatalf("large group context in SourceContext must not spill the user prompt:\n%s", delivered)
+		}
+		if !strings.Contains(delivered, "MSG_10_") || !strings.Contains(delivered, "\n  总结下") {
+			t.Fatalf("delivered prompt missing newest context or user message:\n%s", delivered)
+		}
 	})
 
-	t.Run("WithParentIDOrP2PDoesNotFetchGroupHistory", func(t *testing.T) {
+	t.Run("GroupQuotedReplyAttachesSurroundingContextWithoutDuplicatingQuote", func(t *testing.T) {
 		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
 		ctx := context.Background()
 
+		quotedLong := "同意先把连接池调大到 128，观察十分钟再决定是否回滚版本"
 		ff.mu.Lock()
-		ff.messages["om_parent_q"] = fakeFeishuMessage{
+		ff.messages["om_q_reply"] = fakeFeishuMessage{
 			MsgType: "text",
-			Content: `{"text":"被直接引用的父消息"}`,
+			Content: `{"text":"` + quotedLong + `"}`,
 		}
 		ff.chatHistory["oc_group_quoted"] = fakeFeishuChatHistory{
-			Items: []map[string]any{{
-				"message_id":  "om_unused_hist",
-				"msg_type":    "text",
-				"create_time": "1732700001000",
-				"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
-				"body":        map[string]any{"content": `{"text":"不应该拉取的群历史"}`},
-			}},
+			Items: []map[string]any{
+				{
+					"message_id":  "om_q_trigger",
+					"msg_type":    "text",
+					"create_time": "1732700030000",
+					"sender":      map[string]any{"id": "ou_allowed_owner", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"@_user_1 解释下"}`},
+				},
+				{
+					"message_id":  "om_q_reply",
+					"msg_type":    "text",
+					"create_time": "1732700025000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"` + quotedLong + `"}`},
+				},
+				{
+					"message_id":  "om_q_prev_question",
+					"msg_type":    "text",
+					"create_time": "1732700020000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"昨天上线后订单接口 p99 突然涨到 800ms 是什么原因？"}`},
+				},
+			},
+		}
+		// Group where the quoted parent is the ONLY message besides trigger -> context block stays empty.
+		ff.messages["om_only_parent"] = fakeFeishuMessage{
+			MsgType: "text",
+			Content: `{"text":"唯一被引用消息"}`,
+		}
+		ff.chatHistory["oc_group_only_parent"] = fakeFeishuChatHistory{
+			Items: []map[string]any{
+				{
+					"message_id":  "om_only_trigger",
+					"msg_type":    "text",
+					"create_time": "1732700040000",
+					"sender":      map[string]any{"id": "ou_allowed_owner", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"@_user_1 看这条"}`},
+				},
+				{
+					"message_id":  "om_only_parent",
+					"msg_type":    "text",
+					"create_time": "1732700035000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"唯一被引用消息"}`},
+				},
+			},
 		}
 		ff.mu.Unlock()
 
@@ -3816,12 +3900,14 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
 				},
 				Message: &larkim.EventMessage{
-					MessageId:   strPtr("om_grp_quoted"),
-					ParentId:    strPtr("om_parent_q"),
+					MessageId:   strPtr("om_q_trigger"),
+					ParentId:    strPtr("om_q_reply"),
+					RootId:      strPtr("om_q_reply"),
 					ChatId:      strPtr("oc_group_quoted"),
 					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700030000"),
 					MessageType: strPtr("text"),
-					Content:     strPtr(`{"text":"@_user_1 看这条"}`),
+					Content:     strPtr(`{"text":"@_user_1 解释下"}`),
 					Mentions:    botMention,
 				},
 			},
@@ -3829,6 +3915,334 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 		if err := fa.handleMessageReceive(ctx, evQuoted, sink); err != nil {
 			t.Fatal(err)
 		}
+
+		evOnlyParent := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_grp_only_parent"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_only_trigger"),
+					ParentId:    strPtr("om_only_parent"),
+					ChatId:      strPtr("oc_group_only_parent"),
+					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700040000"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"@_user_1 看这条"}`),
+					Mentions:    botMention,
+				},
+			},
+		}
+		if err := fa.handleMessageReceive(ctx, evOnlyParent, sink); err != nil {
+			t.Fatal(err)
+		}
+
+		sp.mu.Lock()
+		trigQuoted := sp.st.Triggers[0]
+		trigOnlyParent := sp.st.Triggers[1]
+		sp.mu.Unlock()
+
+		// Quoted reply must carry the prior question in SourceContext AND NOT duplicate the quoted reply text.
+		if !strings.Contains(trigQuoted.Text, "[引用消息]") || !strings.Contains(trigQuoted.Text, quotedLong) {
+			t.Fatalf("quoted trigger body missing [引用消息]:\n%s", trigQuoted.Text)
+		}
+		if !strings.Contains(trigQuoted.SourceContext, "[群聊最近上下文]") || !strings.Contains(trigQuoted.SourceContext, "昨天上线后订单接口 p99 突然涨到 800ms") {
+			t.Fatalf("quoted trigger SourceContext missing preceding question:\n%s", trigQuoted.SourceContext)
+		}
+		if strings.Contains(trigQuoted.SourceContext, quotedLong) {
+			t.Fatalf("already-expanded quoted message must not be duplicated in SourceContext:\n%s", trigQuoted.SourceContext)
+		}
+		// When the quoted parent was the only other message, SourceContext stays empty.
+		if trigOnlyParent.SourceContext != "" {
+			t.Fatalf("expected empty SourceContext when only quoted parent exists, got:\n%s", trigOnlyParent.SourceContext)
+		}
+	})
+
+	t.Run("GroupThreadPrioritizesThreadContainerAndFallsBackWhenThreadEmpty", func(t *testing.T) {
+		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
+		ctx := context.Background()
+
+		ff.mu.Lock()
+		// Main chat has unrelated chatter.
+		ff.chatHistory["oc_group_thread"] = fakeFeishuChatHistory{
+			Items: []map[string]any{
+				{
+					"message_id":  "om_main_chatter",
+					"msg_type":    "text",
+					"create_time": "1732700050000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"主群无关闲聊：中午去哪吃"}`},
+				},
+			},
+		}
+		// Active thread omt_topic_1 has focused topic messages.
+		ff.messages["om_t_reply2"] = fakeFeishuMessage{
+			MsgType: "text",
+			Content: `{"text":"先只给核心网关切蓝绿"}`,
+		}
+		ff.chatHistory["omt_topic_1"] = fakeFeishuChatHistory{
+			Items: []map[string]any{
+				{
+					"message_id":  "om_t_trigger",
+					"msg_type":    "text",
+					"create_time": "1732700060000",
+					"sender":      map[string]any{"id": "ou_allowed_owner", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"@_user_1 总结下利弊"}`},
+				},
+				{
+					"message_id":  "om_t_reply2",
+					"msg_type":    "text",
+					"create_time": "1732700058000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"先只给核心网关切蓝绿"}`},
+				},
+				{
+					"message_id":  "om_t_reply1",
+					"msg_type":    "text",
+					"create_time": "1732700056000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"蓝绿回滚快，但机器成本翻倍"}`},
+				},
+				{
+					"message_id":  "om_t_root",
+					"msg_type":    "text",
+					"create_time": "1732700054000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"发布流程要不要从滚动升级切到蓝绿？"}`},
+				},
+			},
+		}
+		// Fresh thread omt_topic_fresh has only the already-quoted root -> falls back to main chat.
+		ff.messages["om_fresh_root"] = fakeFeishuMessage{
+			MsgType: "text",
+			Content: `{"text":"同意按这个修"}`,
+		}
+		ff.chatHistory["omt_topic_fresh"] = fakeFeishuChatHistory{
+			Items: []map[string]any{
+				{
+					"message_id":  "om_fresh_trigger",
+					"msg_type":    "text",
+					"create_time": "1732700070000",
+					"sender":      map[string]any{"id": "ou_allowed_owner", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"@_user_1 解释下"}`},
+				},
+				{
+					"message_id":  "om_fresh_root",
+					"msg_type":    "text",
+					"create_time": "1732700065000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"同意按这个修"}`},
+				},
+			},
+		}
+		ff.chatHistory["oc_group_fresh_fallback"] = fakeFeishuChatHistory{
+			Items: []map[string]any{
+				{
+					"message_id":  "om_fresh_root",
+					"msg_type":    "text",
+					"create_time": "1732700065000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"同意按这个修"}`},
+				},
+				{
+					"message_id":  "om_fresh_prior_q",
+					"msg_type":    "text",
+					"create_time": "1732700062000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"鉴权中间件超时要不要加指数退避？"}`},
+				},
+			},
+		}
+		// Multi-hop reply chain without thread_id where root_id scrolled past the recent chat page.
+		ff.messages["om_hop_parent"] = fakeFeishuMessage{
+			MsgType: "text",
+			Content: `{"text":"我也复现了"}`,
+		}
+		ff.messages["om_hop_root"] = fakeFeishuMessage{
+			Items: []map[string]any{{
+				"message_id":  "om_hop_root",
+				"chat_id":     "oc_group_multihop",
+				"msg_type":    "text",
+				"create_time": "1732700010000",
+				"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+				"body":        map[string]any{"content": `{"text":"原始根问题：导入大文件时内存飙升"}`},
+			}},
+		}
+		ff.chatHistory["oc_group_multihop"] = fakeFeishuChatHistory{
+			Items: []map[string]any{
+				{
+					"message_id":  "om_hop_recent",
+					"msg_type":    "text",
+					"create_time": "1732700080000",
+					"sender":      map[string]any{"id": "ou_colleague_named", "id_type": "open_id", "sender_type": "user"},
+					"body":        map[string]any{"content": `{"text":"刚看监控 RSS 到 2.4GB 了"}`},
+				},
+			},
+		}
+		ff.mu.Unlock()
+
+		// 1) Active topic uses container_id_type=thread (without end_time) and ignores main-chat chatter.
+		evTopic := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_grp_topic_1"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_t_trigger"),
+					ParentId:    strPtr("om_t_reply2"),
+					RootId:      strPtr("om_t_root"),
+					ThreadId:    strPtr("omt_topic_1"),
+					ChatId:      strPtr("oc_group_thread"),
+					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700060000"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"@_user_1 总结下利弊"}`),
+					Mentions:    botMention,
+				},
+			},
+		}
+		if err := fa.handleMessageReceive(ctx, evTopic, sink); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify thread call query parameters (NO end_time for thread container).
+		var threadCall *fakeFeishuCall
+		var mainChatCalled bool
+		ff.mu.Lock()
+		for i := range ff.calls {
+			c := ff.calls[i]
+			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages" {
+				if strings.Contains(c.Query, "container_id=omt_topic_1") {
+					cp := c
+					threadCall = &cp
+				}
+				if strings.Contains(c.Query, "container_id=oc_group_thread") {
+					mainChatCalled = true
+				}
+			}
+		}
+		ff.mu.Unlock()
+		if threadCall == nil {
+			t.Fatalf("expected thread list call for omt_topic_1")
+		}
+		if !strings.Contains(threadCall.Query, "container_id_type=thread") || strings.Contains(threadCall.Query, "end_time=") {
+			t.Fatalf("thread list query invalid (must use container_id_type=thread without end_time): %q", threadCall.Query)
+		}
+		if mainChatCalled {
+			t.Fatalf("active thread must not pull unrelated main-group messages from oc_group_thread")
+		}
+
+		// 2) Fresh thread where only root existed (already quoted) falls back to chat container.
+		evFresh := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_grp_topic_fresh"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_fresh_trigger"),
+					ParentId:    strPtr("om_fresh_root"),
+					RootId:      strPtr("om_fresh_root"),
+					ThreadId:    strPtr("omt_topic_fresh"),
+					ChatId:      strPtr("oc_group_fresh_fallback"),
+					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700070000"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"@_user_1 解释下"}`),
+					Mentions:    botMention,
+				},
+			},
+		}
+		if err := fa.handleMessageReceive(ctx, evFresh, sink); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3) Multi-hop reply chain recovers scrolled-out root_id chronologically before recent chat items.
+		evMultiHop := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_grp_multihop"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_hop_trigger"),
+					ParentId:    strPtr("om_hop_parent"),
+					RootId:      strPtr("om_hop_root"),
+					ChatId:      strPtr("oc_group_multihop"),
+					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700090000"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"@_user_1 看看怎么优化"}`),
+					Mentions:    botMention,
+				},
+			},
+		}
+		if err := fa.handleMessageReceive(ctx, evMultiHop, sink); err != nil {
+			t.Fatal(err)
+		}
+
+		sp.mu.Lock()
+		trigTopic := sp.st.Triggers[0]
+		trigFresh := sp.st.Triggers[1]
+		trigHop := sp.st.Triggers[2]
+		sp.mu.Unlock()
+
+		// Check active topic context: chronological root -> reply1, no reply2 dup, no main-chat chatter.
+		for _, want := range []string{"发布流程要不要从滚动升级切到蓝绿？", "蓝绿回滚快，但机器成本翻倍"} {
+			if !strings.Contains(trigTopic.SourceContext, want) {
+				t.Errorf("topic SourceContext missing %q:\n%s", want, trigTopic.SourceContext)
+			}
+		}
+		if strings.Index(trigTopic.SourceContext, "发布流程要不要从滚动升级切到蓝绿？") >= strings.Index(trigTopic.SourceContext, "蓝绿回滚快，但机器成本翻倍") {
+			t.Errorf("topic SourceContext not chronological:\n%s", trigTopic.SourceContext)
+		}
+		for _, forbid := range []string{"先只给核心网关切蓝绿", "主群无关闲聊"} {
+			if strings.Contains(trigTopic.SourceContext, forbid) {
+				t.Errorf("topic SourceContext must not contain %q:\n%s", forbid, trigTopic.SourceContext)
+			}
+		}
+
+		// Check fresh thread fallback: recovered prior main-group question without duplicating quoted root.
+		if !strings.Contains(trigFresh.SourceContext, "鉴权中间件超时要不要加指数退避？") {
+			t.Errorf("fresh thread fallback missing prior main-group question:\n%s", trigFresh.SourceContext)
+		}
+		if strings.Contains(trigFresh.SourceContext, "同意按这个修") {
+			t.Errorf("fresh thread fallback must not duplicate already-quoted root:\n%s", trigFresh.SourceContext)
+		}
+
+		// Check multi-hop root recovery: root_id appears before recent chat message.
+		idxRoot := strings.Index(trigHop.SourceContext, "原始根问题：导入大文件时内存飙升")
+		idxRec := strings.Index(trigHop.SourceContext, "刚看监控 RSS 到 2.4GB 了")
+		if idxRoot < 0 || idxRec < 0 || idxRoot >= idxRec {
+			t.Errorf("multi-hop SourceContext missing chronological root + recent:\n%s", trigHop.SourceContext)
+		}
+	})
+
+	t.Run("P2PDoesNotFetchGroupHistory", func(t *testing.T) {
+		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
+		ctx := context.Background()
+
+		ff.mu.Lock()
+		ff.messages["om_p2p_parent"] = fakeFeishuMessage{
+			MsgType: "text",
+			Content: `{"text":"私聊被引用消息"}`,
+		}
+		ff.chatHistory["oc_p2p_direct"] = fakeFeishuChatHistory{
+			Items: []map[string]any{{
+				"message_id":  "om_p2p_hist",
+				"msg_type":    "text",
+				"create_time": "1732700001000",
+				"sender":      map[string]any{"id": "ou_allowed_owner", "id_type": "open_id", "sender_type": "user"},
+				"body":        map[string]any{"content": `{"text":"私聊不应拉历史"}`},
+			}},
+		}
+		ff.mu.Unlock()
 
 		evP2P := &larkim.P2MessageReceiveV1{
 			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_p2p_no_ctx"}},
@@ -3841,6 +4255,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					MessageId:   strPtr("om_p2p_1"),
 					ChatId:      strPtr("oc_p2p_direct"),
 					ChatType:    strPtr("p2p"),
+					CreateTime:  strPtr("1732700010000"),
 					MessageType: strPtr("text"),
 					Content:     strPtr(`{"text":"私聊消息"}`),
 				},
@@ -3850,24 +4265,50 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		evP2PQuoted := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_p2p_quoted_no_ctx"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_allowed_owner")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_p2p_2"),
+					ParentId:    strPtr("om_p2p_parent"),
+					ChatId:      strPtr("oc_p2p_direct"),
+					ChatType:    strPtr("p2p"),
+					CreateTime:  strPtr("1732700020000"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"私聊引用回复"}`),
+				},
+			},
+		}
+		if err := fa.handleMessageReceive(ctx, evP2PQuoted, sink); err != nil {
+			t.Fatal(err)
+		}
+
 		ff.mu.Lock()
 		for _, c := range ff.calls {
 			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages" {
 				ff.mu.Unlock()
-				t.Fatalf("unexpected group history list call when parentID is set or chat is p2p: %+v", c)
+				t.Fatalf("unexpected group history list call for p2p chat: %+v", c)
 			}
 		}
 		ff.mu.Unlock()
 
 		sp.mu.Lock()
-		gotQuotedPrompt := sp.st.Triggers[0].Text
-		sp.mu.Unlock()
-		if !strings.Contains(gotQuotedPrompt, "被直接引用的父消息") || strings.Contains(gotQuotedPrompt, "[群聊最近上下文]") {
-			t.Fatalf("quoted group message unexpected prompt:\n%s", gotQuotedPrompt)
+		defer sp.mu.Unlock()
+		if len(sp.st.Triggers) != 2 {
+			t.Fatalf("expected 2 p2p triggers, got %d", len(sp.st.Triggers))
+		}
+		for i, tr := range sp.st.Triggers {
+			if tr.SourceContext != "" {
+				t.Errorf("p2p trigger[%d] must have empty SourceContext, got %q", i, tr.SourceContext)
+			}
 		}
 	})
 
-	t.Run("PermissionErrorAndTimeoutDegradeGracefully", func(t *testing.T) {
+	t.Run("PermissionErrorHTTP403AndTimeoutDegradeGracefully", func(t *testing.T) {
 		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
 		ctx := context.Background()
 
@@ -3877,7 +4318,11 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			Code: 99991672,
 			Msg:  "Access denied. Need im:message.group_msg scope",
 		}
-		// 2) Slow/hanging API exceeding feishuGroupCtxFetchTimeout.
+		// 2) Bare HTTP 403 Forbidden response.
+		ff.chatHistory["oc_group_http403"] = fakeFeishuChatHistory{
+			Status: http.StatusForbidden,
+		}
+		// 3) Slow/hanging API exceeding feishuGroupCtxFetchTimeout.
 		ff.chatHistory["oc_group_timeout"] = fakeFeishuChatHistory{
 			Delay: 250 * time.Millisecond,
 			Items: []map[string]any{{
@@ -3887,6 +4332,10 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 				"body":        map[string]any{"content": `{"text":"太慢了"}`},
 			}},
 		}
+		// 4) Thread HTTP 403 must degrade immediately without making a second chat call.
+		ff.chatHistory["omt_403"] = fakeFeishuChatHistory{
+			Status: http.StatusForbidden,
+		}
 		ff.mu.Unlock()
 
 		origTimeout := feishuGroupCtxFetchTimeout
@@ -3894,13 +4343,16 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 		t.Cleanup(func() { feishuGroupCtxFetchTimeout = origTimeout })
 
 		for _, tc := range []struct {
-			evtID  string
-			msgID  string
-			chatID string
-			text   string
+			evtID    string
+			msgID    string
+			chatID   string
+			threadID string
+			text     string
 		}{
-			{"evt_deg_perm", "om_deg_1", "oc_group_noperm", "权限缺失时照常投递"},
-			{"evt_deg_to", "om_deg_2", "oc_group_timeout", "超时时照常投递"},
+			{"evt_deg_perm", "om_deg_1", "oc_group_noperm", "", "权限缺失时照常投递"},
+			{"evt_deg_403", "om_deg_2", "oc_group_http403", "", "403时照常投递"},
+			{"evt_deg_to", "om_deg_3", "oc_group_timeout", "", "超时时照常投递"},
+			{"evt_deg_thread403", "om_deg_4", "oc_group_thread_403_unused", "omt_403", "话题403直接降级"},
 		} {
 			ev := &larkim.P2MessageReceiveV1{
 				EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: tc.evtID}},
@@ -3912,7 +4364,9 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					Message: &larkim.EventMessage{
 						MessageId:   strPtr(tc.msgID),
 						ChatId:      strPtr(tc.chatID),
+						ThreadId:    strPtr(tc.threadID),
 						ChatType:    strPtr("group"),
+						CreateTime:  strPtr("1732700010000"),
 						MessageType: strPtr("text"),
 						Content:     strPtr(`{"text":"@_user_1 ` + tc.text + `"}`),
 						Mentions:    botMention,
@@ -3924,20 +4378,30 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			}
 		}
 
+		// Verify thread 403 did NOT make a fallback chat list call.
+		ff.mu.Lock()
+		for _, c := range ff.calls {
+			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages" && strings.Contains(c.Query, "oc_group_thread_403_unused") {
+				ff.mu.Unlock()
+				t.Fatalf("thread 403 must degrade immediately without redundant chat call: %+v", c)
+			}
+		}
+		ff.mu.Unlock()
+
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
-		if len(sp.st.Entries) != 2 || len(sp.st.Triggers) != 2 {
-			t.Fatalf("expected 2 degraded entries & triggers, got entries=%d triggers=%d", len(sp.st.Entries), len(sp.st.Triggers))
+		if len(sp.st.Entries) != 4 || len(sp.st.Triggers) != 4 {
+			t.Fatalf("expected 4 degraded entries & triggers, got entries=%d triggers=%d", len(sp.st.Entries), len(sp.st.Triggers))
 		}
-		if sp.st.Entries[0].Text != "权限缺失时照常投递" || sp.st.Triggers[0].Text != "权限缺失时照常投递" {
-			t.Fatalf("perm-degraded mismatch: entry=%q trig=%q", sp.st.Entries[0].Text, sp.st.Triggers[0].Text)
-		}
-		if sp.st.Entries[1].Text != "超时时照常投递" || sp.st.Triggers[1].Text != "超时时照常投递" {
-			t.Fatalf("timeout-degraded mismatch: entry=%q trig=%q", sp.st.Entries[1].Text, sp.st.Triggers[1].Text)
+		wants := []string{"权限缺失时照常投递", "403时照常投递", "超时时照常投递", "话题403直接降级"}
+		for i, want := range wants {
+			if sp.st.Entries[i].Text != want || sp.st.Triggers[i].Text != want || sp.st.Triggers[i].SourceContext != "" {
+				t.Fatalf("degraded[%d] mismatch: entry=%q trig=%q ctx=%q", i, sp.st.Entries[i].Text, sp.st.Triggers[i].Text, sp.st.Triggers[i].SourceContext)
+			}
 		}
 	})
 
-	t.Run("FeedbackGroupAttachesRecentContextWithoutParentAndSkipsWithParent", func(t *testing.T) {
+	t.Run("FeedbackGroupAttachesRecentContextWithAndWithoutParentPreservingReadOnlyWrapper", func(t *testing.T) {
 		_, sp, fa, ff, sink := setupFeishuTestHarness(t)
 		ctx := context.Background()
 
@@ -3945,13 +4409,15 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			Region:           "cn",
 			AppID:            "cli_test_app",
 			AllowOpenIDs:     []string{"ou_allowed_owner"},
-			FeedbackChatIDs:  []string{"oc_fb_ctx"},
+			FeedbackChatIDs:  []string{"oc_fb_ctx", "oc_fb_403"},
 			GroupMentionOnly: true,
 			InstantChatSync:  true,
 		})
 		fa.mu.Lock()
 		fa.activeCfg = parseFeishuConfig(cfgJSON)
 		fa.mu.Unlock()
+
+		hhmm := time.UnixMilli(1732700010000).Format("15:04")
 
 		ff.mu.Lock()
 		ff.chatHistory["oc_fb_ctx"] = fakeFeishuChatHistory{
@@ -3964,7 +4430,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					"body":        map[string]any{"content": `{"text":"@_user_1 帮看下这个问题"}`},
 				},
 				{
-					"message_id":  "om_fb_prev_2",
+					"message_id":  "om_fb_parent",
 					"msg_type":    "text",
 					"create_time": "1732700015000",
 					"sender":      map[string]any{"id": "ou_colleague_noperm", "id_type": "open_id", "sender_type": "user"},
@@ -3979,13 +4445,16 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 				},
 			},
 		}
+		ff.chatHistory["oc_fb_403"] = fakeFeishuChatHistory{
+			Status: http.StatusForbidden,
+		}
 		ff.messages["om_fb_parent"] = fakeFeishuMessage{
 			MsgType: "text",
-			Content: `{"text":"被引用的反馈父消息"}`,
+			Content: `{"text":"我在 Safari 上也能复现"}`,
 		}
 		ff.mu.Unlock()
 
-		// 1) Feedback @Collie without parentID -> attaches [群聊最近上下文] inside feedback event.
+		// 1) Feedback @Collie without parentID -> attaches [群聊最近上下文] inside read-only feedback wrapper.
 		fbNoParent := &larkim.P2MessageReceiveV1{
 			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_fb_ctx_1"}},
 			Event: &larkim.P2MessageReceiveV1Data{
@@ -3997,6 +4466,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					MessageId:   strPtr("om_fb_trigger"),
 					ChatId:      strPtr("oc_fb_ctx"),
 					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700020000"),
 					MessageType: strPtr("text"),
 					Content:     strPtr(`{"text":"@_user_1 帮看下这个问题"}`),
 					Mentions:    botMention,
@@ -4015,9 +4485,10 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 		sp.mu.Unlock()
 		for _, want := range []string{
 			feishuGroupFeedbackTag,
+			"[受控回群指引：",
 			"[群聊最近上下文]",
-			"林同学：小本本展开时和话题线有遮挡",
-			maskIdentifier("ou_colleague_noperm") + "：我在 Safari 上也能复现",
+			"[" + hhmm + "] 林同学：小本本展开时和话题线有遮挡",
+			"[" + hhmm + "] " + maskIdentifier("ou_colleague_noperm") + "：我在 Safari 上也能复现",
 			"反馈内容：\n帮看下这个问题",
 		} {
 			if !strings.Contains(fbText, want) {
@@ -4028,16 +4499,8 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			t.Errorf("feedback group context not chronological:\n%s", fbText)
 		}
 
-		// 2) Feedback @Collie WITH parentID -> must NOT fetch group history list.
-		ff.mu.Lock()
-		beforeListCalls := 0
-		for _, c := range ff.calls {
-			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages" {
-				beforeListCalls++
-			}
-		}
-		ff.mu.Unlock()
-
+		// 2) Feedback @Collie WITH parentID -> expands [引用消息] AND attaches surrounding context
+		//    without duplicating the already-quoted parent message.
 		fbWithParent := &larkim.P2MessageReceiveV1{
 			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_fb_ctx_2"}},
 			Event: &larkim.P2MessageReceiveV1Data{
@@ -4050,6 +4513,7 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 					ParentId:    strPtr("om_fb_parent"),
 					ChatId:      strPtr("oc_fb_ctx"),
 					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700025000"),
 					MessageType: strPtr("text"),
 					Content:     strPtr(`{"text":"@_user_1 就这条"}`),
 					Mentions:    botMention,
@@ -4060,22 +4524,53 @@ func TestFeishuGroupRecentContext(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ff.mu.Lock()
-		afterListCalls := 0
-		for _, c := range ff.calls {
-			if c.Method == http.MethodGet && c.Path == "/open-apis/im/v1/messages" {
-				afterListCalls++
-			}
+		// 3) Feedback @Collie when history returns HTTP 403 -> degrades cleanly preserving wrapper.
+		fb403 := &larkim.P2MessageReceiveV1{
+			EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: "evt_fb_ctx_403"}},
+			Event: &larkim.P2MessageReceiveV1Data{
+				Sender: &larkim.EventSender{
+					SenderType: strPtr("user"),
+					SenderId:   &larkim.UserId{OpenId: strPtr("ou_colleague_named")},
+				},
+				Message: &larkim.EventMessage{
+					MessageId:   strPtr("om_fb_trigger_403"),
+					ChatId:      strPtr("oc_fb_403"),
+					ChatType:    strPtr("group"),
+					CreateTime:  strPtr("1732700030000"),
+					MessageType: strPtr("text"),
+					Content:     strPtr(`{"text":"@_user_1 403反馈也要送达"}`),
+					Mentions:    botMention,
+				},
+			},
 		}
-		ff.mu.Unlock()
-		if afterListCalls != beforeListCalls {
-			t.Fatalf("feedback message with parentID made extra group list calls: before=%d after=%d", beforeListCalls, afterListCalls)
+		if err := fa.handleMessageReceive(ctx, fb403, sink); err != nil {
+			t.Fatal(err)
 		}
+
 		sp.mu.Lock()
 		fbText2 := sp.st.Triggers[1].Text
+		fbText403 := sp.st.Triggers[2].Text
 		sp.mu.Unlock()
-		if !strings.Contains(fbText2, "被引用的反馈父消息") || strings.Contains(fbText2, "[群聊最近上下文]") {
-			t.Fatalf("feedback message with parentID unexpected text:\n%s", fbText2)
+
+		for _, want := range []string{
+			feishuGroupFeedbackTag,
+			"[受控回群指引：",
+			"[引用消息]\n> 我在 Safari 上也能复现",
+			"就这条",
+			"[群聊最近上下文]",
+			"小本本展开时和话题线有遮挡",
+		} {
+			if !strings.Contains(fbText2, want) {
+				t.Errorf("quoted feedback trigger missing %q:\n%s", want, fbText2)
+			}
+		}
+		// Quoted parent must NOT be duplicated in the trailing [群聊最近上下文] block.
+		ctxSplit := strings.Split(fbText2, "[群聊最近上下文]")
+		if len(ctxSplit) != 2 || strings.Contains(ctxSplit[1], "我在 Safari 上也能复现") {
+			t.Fatalf("quoted feedback parent leaked into [群聊最近上下文]:\n%s", fbText2)
+		}
+		if !strings.Contains(fbText403, feishuGroupFeedbackTag) || !strings.Contains(fbText403, "403反馈也要送达") || strings.Contains(fbText403, "[群聊最近上下文]") {
+			t.Fatalf("403 feedback degradation mismatch:\n%s", fbText403)
 		}
 	})
 }

@@ -321,6 +321,8 @@ func classifyRouterErrorCode(detail string) string {
 		"enoent", "not installed", "isn't installed", "is not installed",
 		"没装", "未安装", "没有安装", "找不到命令", "无法找到该命令"):
 		return "not_installed"
+	case isQuotaExhaustedError(detail):
+		return "quota"
 	case has("429", "rate limit", "rate-limit", "too many requests", "retry-after",
 		"频率限制", "限流", "请求过于频繁", "触发频率", "请求次数过多"):
 		return "rate"

@@ -124,12 +124,13 @@ func isACPBridgeRouterKind(s *Server, kind string) bool {
 // ~/.claude/settings.json; Cursor and ACP bridge routers derive 1M vs 200k
 // solely from their own model selection so Claude settings never bleed across.
 func (sp *Super) routerWindowLocked() int {
-	kind := normalizeRouterLiveKind(sp.st.Settings.RouterKind)
+	eff := sp.effectiveRouterSettingsLocked()
+	kind := normalizeRouterLiveKind(eff.RouterKind)
 	args := sp.routerArgsLocked()
 	if kind == "" || kind == "claude" {
 		return sp.s.claudeWindow(args)
 	}
-	model := strings.TrimSpace(sp.st.Settings.RouterModel)
+	model := strings.TrimSpace(eff.RouterModel)
 	for i, a := range args {
 		if a == "--model" && i+1 < len(args) {
 			model = args[i+1]

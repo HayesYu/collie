@@ -278,7 +278,11 @@ func (s *Server) getTranscript(w http.ResponseWriter, r *http.Request) {
 	}
 	tr := newTranscript(path, format)
 	tr.openTail()
-	writeJSON(w, 200, map[string]any{"messages": tr.view(), "earlier": tr.earlierCursor()})
+	resp := map[string]any{"messages": tr.view(), "earlier": tr.earlierCursor()}
+	if tr.lastPlan != nil {
+		resp["plan"] = tr.lastPlan
+	}
+	writeJSON(w, 200, resp)
 }
 
 // earlierPage is how many older messages one "load earlier" brings.

@@ -1708,16 +1708,18 @@
       if (restackingSheet) return;
       const open = e.newState === "open";
       setExpandedAria(open);
-      if (open) startOpenTicker();
-      else {
+      if (open) {
+        pop.classList.remove("is-drag-dismissed", "is-sheet-spring");
+        startOpenTicker();
+      } else {
         stopOpenTicker();
         if (pop.style) {
           pop.style.transform = "";
           pop.style.willChange = "";
         }
-        pop.classList.remove("is-dragging");
+        pop.classList.remove("is-dragging", "is-sheet-spring");
         if (scrim) {
-          scrim.classList.remove("is-dragging");
+          scrim.classList.remove("is-dragging", "is-sheet-spring");
           if (scrim.style) scrim.style.opacity = "";
         }
         if (!scrimHold && !isPopoverOpen(pop)) {
@@ -1726,18 +1728,82 @@
       }
     });
 
-    // Mobile bottom-sheet rAF-batched drag-to-dismiss (zero layout reads during drag).
+    // Mobile bottom-sheet rAF-batched drag-to-dismiss (zero layout reads during drag):
+    // supports both direct handle/header drag and touch pull-from-top on .qp-body (scrollTop <= 0).
     if (pop) {
       const zones = [pop.querySelector?.(".qp-handle"), pop.querySelector?.(".qp-head")].filter(Boolean);
-      let wcTimer = 0;
+      const bodyZone = body || pop.querySelector?.(".qp-body");
+      const AXIS_RATIO = 1.3;
+      const LONG_PRESS_MS = 320;
+      let wcTimer = 0, springTimer = 0, dismissClsTimer = 0, skipClickUntil = 0;
+      const nowMs = () => ((typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now());
+      const isReduced = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
       const clearWC = () => {
         if (wcTimer) { clearTimeout(wcTimer); wcTimer = 0; }
         if (pop.style) pop.style.willChange = "";
       };
+      const clearSpring = () => {
+        if (springTimer) { clearTimeout(springTimer); springTimer = 0; }
+        pop.classList.remove("is-sheet-spring");
+        if (scrim) scrim.classList.remove("is-sheet-spring");
+      };
+      const armSpring = () => {
+        clearSpring();
+        if (isReduced()) return;
+        pop.classList.add("is-sheet-spring");
+        if (scrim) scrim.classList.add("is-sheet-spring");
+        springTimer = setTimeout(clearSpring, 340);
+      };
+      const hasSelection = () => {
+        try {
+          const sel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
+          return !!(sel && !sel.isCollapsed && String(sel).trim().length > 0);
+        } catch {
+          return false;
+        }
+      };
+      const createVel = () => {
+        let prevY = 0, prevT = 0, smooth = 0, lastMoveT = 0;
+        return {
+          reset(y, t) { prevY = y; prevT = t; smooth = 0; lastMoveT = t; },
+          sample(y, t) {
+            const dt = t - prevT;
+            if (dt >= 4) {
+              const inst = (y - prevY) / dt;
+              smooth = prevT === lastMoveT && smooth === 0 ? inst : (smooth * 0.35 + inst * 0.65);
+              prevY = y;
+              prevT = t;
+            }
+            lastMoveT = t;
+          },
+          release(totalDy, startT, nowT) {
+            if (nowT - lastMoveT > 110) return 0;
+            const avg = totalDy / Math.max(1, nowT - startT);
+            return Math.max(smooth, avg);
+          },
+        };
+      };
+      const dismissFromDrag = () => {
+        clearSpring();
+        pop.classList.add("is-drag-dismissed");
+        if (dismissClsTimer) clearTimeout(dismissClsTimer);
+        hidePopoverEl(pop);
+        dismissClsTimer = setTimeout(() => {
+          dismissClsTimer = 0;
+          if (!isPopoverOpen(pop)) pop.classList.remove("is-drag-dismissed");
+        }, 320);
+      };
+      pop.addEventListener("click", (e) => {
+        if (nowMs() < skipClickUntil) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
       for (const zone of zones) {
         let startY = 0, startX = 0, startT = 0, lastY = 0, pid = null;
-        let dragging = false, applied = false, pendingDy = 0, rafId = 0, threshold = 96, fadeDist = 306;
+        let dragging = false, applied = false, pendingDy = 0, rafId = 0, threshold = 92, fadeDist = 306;
         let winBound = false, lastMoveEv = null;
+        const vel = createVel();
         const cancelRaf = () => {
           if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
           rafId = 0;
@@ -1747,6 +1813,7 @@
           if (!dragging) return;
           if (!applied) {
             applied = true;
+            clearSpring();
             if (wcTimer) { clearTimeout(wcTimer); wcTimer = 0; }
             pop.style.willChange = "transform";
             pop.classList.add("is-dragging");
@@ -1761,13 +1828,16 @@
           if (e === lastMoveEv || pid !== e.pointerId) return;
           lastMoveEv = e;
           const dy = e.clientY - startY, dx = e.clientX - startX;
+          const nowT = nowMs();
           lastY = e.clientY;
           if (!dragging) {
-            if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) { endDrag(e, true); return; }
+            if (Math.abs(dx) > 10 && Math.abs(dy) <= Math.abs(dx) * AXIS_RATIO) { endDrag(e, true); return; }
             if (dy <= 8) return;
             dragging = true;
+            vel.reset(startY, startT);
             try { zone.setPointerCapture?.(e.pointerId); } catch {}
           }
+          vel.sample(e.clientY, nowT);
           pendingDy = Math.max(0, dy);
           if (!rafId) {
             if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(flush);
@@ -1810,38 +1880,57 @@
           lastMoveEv = null;
           dragging = false;
           applied = false;
-          const nowT = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+          const nowT = nowMs();
           const dy = Math.max(0, lastY - startY);
-          const vy = dy / Math.max(1, nowT - startT);
-          const shouldClose = wasDragging && !cancelled && (dy > threshold || (dy > 40 && vy > 0.45));
+          const vy = wasDragging ? vel.release(dy, startT, nowT) : 0;
+          const shouldClose = wasDragging && !cancelled && (dy >= threshold || (dy > 40 && vy > 0.45));
+          if (wasDragging) skipClickUntil = nowT + 120;
           pop.classList.remove("is-dragging");
+          if (scrim) scrim.classList.remove("is-dragging");
+          if (wasDragging && !shouldClose && hadApplied) armSpring();
+          else clearSpring();
           pop.style.transform = "";
-          if (scrim) {
-            scrim.classList.remove("is-dragging");
-            if (scrim.style) scrim.style.opacity = "";
-          }
+          if (scrim && scrim.style) scrim.style.opacity = "";
           if (hadApplied) {
-            const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-            if (reduced) clearWC();
+            if (isReduced()) clearWC();
             else wcTimer = setTimeout(clearWC, 320);
           }
-          if (shouldClose) hidePopoverEl(pop);
+          if (shouldClose) dismissFromDrag();
         };
+        let tStartX = 0, tStartY = 0, tTracking = false;
+        zone.addEventListener("touchstart", (e) => {
+          tTracking = false;
+          if (!pop.classList.contains("is-sheet") || !isPopoverOpen(pop) || !e.touches || e.touches.length !== 1) return;
+          if (e.target?.closest?.("button, a")) return;
+          tStartX = e.touches[0].clientX;
+          tStartY = e.touches[0].clientY;
+          tTracking = true;
+        }, { passive: true });
+        zone.addEventListener("touchmove", (e) => {
+          if (!tTracking || !pop.classList.contains("is-sheet") || !isPopoverOpen(pop) || !e.touches || e.touches.length !== 1) return;
+          const dy = e.touches[0].clientY - tStartY;
+          const dx = e.touches[0].clientX - tStartX;
+          if (dy > 0 && Math.abs(dy) >= Math.abs(dx) && e.cancelable) e.preventDefault();
+        }, { passive: false });
+        zone.addEventListener("touchend", () => { tTracking = false; }, { passive: true });
+        zone.addEventListener("touchcancel", () => { tTracking = false; }, { passive: true });
         zone.addEventListener("pointerdown", (e) => {
           if (!pop.classList.contains("is-sheet") || !isPopoverOpen(pop)) return;
           if (e.pointerType === "mouse" && e.button !== 0) return;
           if (e.target?.closest?.("button, a")) return;
           cancelRaf();
+          clearSpring();
           pid = e.pointerId;
           lastMoveEv = null;
           startY = lastY = e.clientY;
           startX = e.clientX;
-          startT = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+          startT = nowMs();
+          vel.reset(startY, startT);
           dragging = false;
           applied = false;
           pendingDy = 0;
           const sheetH = pop.offsetHeight || 360;
-          threshold = Math.min(110, sheetH * 0.24);
+          threshold = Math.min(96, Math.max(76, sheetH * 0.22));
           fadeDist = Math.max(180, sheetH * 0.85);
           bindWin();
         });
@@ -1852,6 +1941,154 @@
           if (pid === null || (e && typeof e.pointerId === "number" && pid !== e.pointerId)) return;
           endDrag(e, false);
         });
+      }
+
+      // Scrollable body (.qp-body): touch pull-from-top (scrollTop <= 0) to smoothly dismiss.
+      if (bodyZone) {
+        let state = "idle";
+        let startX = 0, startY = 0, startT = 0, dragOriginY = 0, lastY = 0;
+        let applied = false, pendingDy = 0, rafId = 0, threshold = 92, fadeDist = 306;
+        let winBound = false;
+        const vel = createVel();
+        const cancelRaf = () => {
+          if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+          rafId = 0;
+        };
+        const flushBody = () => {
+          rafId = 0;
+          if (state !== "dragging") return;
+          if (!applied) {
+            applied = true;
+            clearSpring();
+            if (wcTimer) { clearTimeout(wcTimer); wcTimer = 0; }
+            pop.style.willChange = "transform";
+            pop.classList.add("is-dragging");
+            if (scrim) scrim.classList.add("is-dragging");
+          }
+          pop.style.transform = `translate3d(0, ${pendingDy}px, 0)`;
+          if (scrim && scrim.style) {
+            scrim.style.opacity = String(Math.max(0, 1 - pendingDy / fadeDist));
+          }
+        };
+        const onBodyAbort = () => {
+          if (state === "dragging" || applied) endBodyTouch(true);
+          else { unbindBodyWin(); state = "idle"; }
+        };
+        const onBodyVis = () => { if (document.hidden) onBodyAbort(); };
+        const unbindBodyWin = () => {
+          if (!winBound) return;
+          winBound = false;
+          window.removeEventListener?.("blur", onBodyAbort);
+          document.removeEventListener?.("visibilitychange", onBodyVis);
+        };
+        const bindBodyWin = () => {
+          if (winBound) return;
+          winBound = true;
+          window.addEventListener?.("blur", onBodyAbort);
+          document.addEventListener?.("visibilitychange", onBodyVis);
+        };
+        const endBodyTouch = (cancelled) => {
+          unbindBodyWin();
+          cancelRaf();
+          if (state !== "armed" && state !== "dragging") {
+            state = "idle";
+            return;
+          }
+          const wasDragging = state === "dragging";
+          const hadApplied = applied;
+          state = "idle";
+          applied = false;
+          const nowT = nowMs();
+          const moved = Math.max(0, lastY - dragOriginY);
+          const vy = wasDragging ? vel.release(moved, startT, nowT) : 0;
+          const shouldClose = wasDragging && !cancelled && (moved >= threshold || (moved > 36 && vy > 0.45));
+          if (wasDragging) skipClickUntil = nowT + 140;
+          pop.classList.remove("is-dragging");
+          if (scrim) scrim.classList.remove("is-dragging");
+          if (wasDragging && !shouldClose && hadApplied) armSpring();
+          else clearSpring();
+          pop.style.transform = "";
+          if (scrim && scrim.style) scrim.style.opacity = "";
+          if (hadApplied) {
+            if (isReduced()) clearWC();
+            else wcTimer = setTimeout(clearWC, 320);
+          }
+          if (shouldClose) dismissFromDrag();
+        };
+        bodyZone.addEventListener("touchstart", (e) => {
+          if (state === "dragging" || applied) endBodyTouch(true);
+          state = "idle";
+          if (!pop.classList.contains("is-sheet") || !isPopoverOpen(pop)) return;
+          if (!e.touches || e.touches.length !== 1) return;
+          if (e.target?.closest?.("input, textarea, select, [data-no-sheet-pull]")) return;
+          if (hasSelection()) return;
+          if ((bodyZone.scrollTop || 0) > 0.5) return;
+          const sheetH = pop.offsetHeight || 360;
+          threshold = Math.min(96, Math.max(76, sheetH * 0.22));
+          fadeDist = Math.max(180, sheetH * 0.85);
+          const t = e.touches[0];
+          startX = t.clientX;
+          startY = lastY = dragOriginY = t.clientY;
+          startT = nowMs();
+          vel.reset(startY, startT);
+          pendingDy = 0;
+          applied = false;
+          state = "armed";
+          bindBodyWin();
+        }, { passive: true });
+        bodyZone.addEventListener("touchmove", (e) => {
+          if (state !== "armed" && state !== "dragging") return;
+          if (!e.touches || e.touches.length !== 1) {
+            if (state === "dragging") endBodyTouch(true);
+            else { unbindBodyWin(); state = "rejected"; }
+            return;
+          }
+          const t = e.touches[0];
+          const cx = t.clientX, cy = t.clientY;
+          const dx = cx - startX, dy = cy - startY;
+          const absDx = Math.abs(dx), absDy = Math.abs(dy);
+          const nowT = nowMs();
+          if (state === "armed") {
+            if (dy < -3 || (absDx > 5 && absDy <= absDx * AXIS_RATIO) || (bodyZone.scrollTop || 0) > 0.5) {
+              unbindBodyWin();
+              state = "rejected";
+              return;
+            }
+            if (dy <= 3) return;
+            if (absDy <= absDx * AXIS_RATIO) {
+              if (absDx > 4) { unbindBodyWin(); state = "rejected"; }
+              return;
+            }
+            if ((nowT - startT) > LONG_PRESS_MS || hasSelection()) {
+              unbindBodyWin();
+              state = "rejected";
+              return;
+            }
+            if (e.cancelable) e.preventDefault();
+            if (dy < 8) return;
+            state = "dragging";
+            dragOriginY = startY + 8;
+            lastY = cy;
+            vel.reset(dragOriginY, startT);
+            vel.sample(cy, nowT);
+            pendingDy = Math.max(0, cy - dragOriginY);
+            if (!rafId) {
+              if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(flushBody);
+              else flushBody();
+            }
+            return;
+          }
+          if (e.cancelable) e.preventDefault();
+          lastY = cy;
+          vel.sample(cy, nowT);
+          pendingDy = Math.max(0, cy - dragOriginY);
+          if (!rafId) {
+            if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(flushBody);
+            else flushBody();
+          }
+        }, { passive: false });
+        bodyZone.addEventListener("touchend", () => endBodyTouch(false), { passive: true });
+        bodyZone.addEventListener("touchcancel", () => endBodyTouch(true), { passive: true });
       }
     }
 

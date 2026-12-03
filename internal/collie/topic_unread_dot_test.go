@@ -66,20 +66,30 @@ for (const sel of [
   ".th-head-dot.is-unread-only",
   ".np-tab-dot.is-unread-only",
   ".th-pop-item.is-unread .th-pop-title",
+  ".np-th-bar",
+  ".np-th-read-all",
 ]) {
   assert.ok(cssSrc.includes(sel), "CSS must define " + sel);
 }
+const unreadDotRule = (cssSrc.match(/\.th-pop-dot\.is-unread\s*\{[^}]*\}/) || [""])[0];
+assert.ok(unreadDotRule && !unreadDotRule.includes("var(--attn)"), ".th-pop-dot.is-unread must use calm neutral gray, NOT var(--attn): " + unreadDotRule);
+const headUnreadRule = (cssSrc.match(/\.th-head-dot\.is-unread-only\s*\{[^}]*\}/) || [""])[0];
+assert.ok(headUnreadRule && !headUnreadRule.includes("var(--attn)") && headUnreadRule.includes("background:"), ".th-head-dot.is-unread-only must override yellow with calm neutral gray: " + headUnreadRule);
+const tabUnreadRule = (cssSrc.match(/\.np-tab-dot\.is-unread-only\s*\{[^}]*\}/) || [""])[0];
+assert.ok(tabUnreadRule && !tabUnreadRule.includes("var(--attn)") && tabUnreadRule.includes("background:"), ".np-tab-dot.is-unread-only must override yellow with calm neutral gray: " + tabUnreadRule);
+const readAllRule = (cssSrc.match(/\.np-th-read-all\s*\{[^}]*\}/) || [""])[0];
+assert.ok(readAllRule && readAllRule.includes("border: 0") && readAllRule.includes("background: transparent"), ".np-th-read-all must be borderless plain text without pill noise: " + readAllRule);
 assert.ok(
-  /\.th-pop-dot\.is-unread\s*\{[^}]*var\(--attn\)/.test(cssSrc),
-  ".th-pop-dot.is-unread must follow Collie single accent token var(--attn)"
-);
-assert.ok(
-  /@media\s*\(forced-colors:\s*active\)\s*\{[^}]*\.th-pop-dot\.is-unread/.test(cssSrc),
+  /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.th-pop-dot\.is-unread/.test(cssSrc),
   "forced-colors must include .th-pop-dot.is-unread"
 );
 assert.ok(
-  htmlSrc.includes('id="open-notes-btn"') && htmlSrc.includes('id="open-notes-dot"') && htmlSrc.includes('id="collie-threads-dot"'),
-  "index.html reuses existing #open-notes-dot and #collie-threads-dot without adding extra panels or counters"
+  htmlSrc.includes('id="open-notes-btn"') &&
+  htmlSrc.includes('id="open-notes-dot"') &&
+  htmlSrc.includes('id="collie-threads-dot"') &&
+  htmlSrc.includes('id="np-threads-bar"') &&
+  htmlSrc.includes('id="np-threads-read-all"'),
+  "index.html reuses existing dots and exposes lightweight #np-threads-read-all inside #np-panel-threads"
 );
 
 function createHarness(label, appSrc, sharedStorage = new Map()) {
@@ -226,12 +236,26 @@ function createHarness(label, appSrc, sharedStorage = new Map()) {
     return { top: 0, left: 0, right: scroller.clientWidth, bottom: scroller.clientHeight, width: scroller.clientWidth, height: scroller.clientHeight };
   };
 
+  let unreadSepNode = null;
   function rebuildLayout(html) {
     layoutNodes = [];
+    unreadSepNode = null;
     let y = 20;
-    const re = /data-id="(e\d+|_p\d+|[a-z]+\d+)"/g;
+    const re = /id="unread-sep"|data-id="(e\d+|_p\d+|[a-z]+\d+)"/g;
     let m;
     while ((m = re.exec(html)) !== null) {
+      if (m[0] === 'id="unread-sep"') {
+        const sepY = y;
+        const sep = makeEl("DIV", "unread-sep");
+        sep.getBoundingClientRect = () => ({
+          top: sepY - scroller.scrollTop,
+          bottom: sepY + 24 - scroller.scrollTop,
+          left: 0, right: 760, width: 760, height: 24,
+        });
+        unreadSepNode = sep;
+        y += 32;
+        continue;
+      }
       const id = m[1];
       const h = rowHeights.get(id) ?? defaultRowHeight;
       const node = makeEl("DIV", "msg:" + id);
@@ -260,6 +284,7 @@ function createHarness(label, appSrc, sharedStorage = new Map()) {
     set(v) { threadBox._innerHTML = String(v ?? ""); rebuildLayout(threadBox._innerHTML); },
   });
   threadBox.querySelector = (sel) => {
+    if (sel === "#unread-sep") return unreadSepNode;
     const dm = sel.match(/data-id="([^"]+)"/);
     if (dm) return layoutNodes.find((n) => n.dataset.id === dm[1]) || null;
     return null;
@@ -354,6 +379,11 @@ function createHarness(label, appSrc, sharedStorage = new Map()) {
     "  maybeAdvanceReadByScroll: () => maybeAdvanceReadByScroll(viewScroller('collie')),",
     "  getNotesOpen: () => notesOpen,",
     "  getTopicReadState: () => _topicReadState,",
+    "  setReadCursorId: (id) => { readCursorId = id || ''; },",
+    "  commitChatRead: (id, o) => commitChatRead(id, o),",
+    "  markAllTopicsRead: () => markAllTopicsRead(),",
+    "  dismissPending: (id) => dismissPending(id),",
+    "  handleQuickOptionClick: (ev, o) => handleQuickOptionClick(ev, o),",
     "};",
   ].join("\n");
   const idx = appSrc.lastIndexOf("})();");
@@ -393,7 +423,7 @@ function createHarness(label, appSrc, sharedStorage = new Map()) {
   };
 }
 
-function runSuite(label, appSrc) {
+async function runSuite(label, appSrc) {
   const storage = new Map();
   const H = createHarness(label, appSrc, storage);
   const { T, ctx, getEl, scroller, advanceTime, rowOf, rowOrder, nodeOf } = H;
@@ -585,7 +615,7 @@ function runSuite(label, appSrc) {
   assert.ok(!H2.rowOf("e14").includes('data-th-unread="1"'), label + ": user follow-up in Topic D clears Topic D unread state");
   assert.ok(H2.rowOf("e15").includes('data-th-unread="1"'), label + ": untouched Topic E remains unread");
 
-  // English aria-label check
+  // English aria-label & Mark all read label check
   H2.ctx.window.CollieI18n.setLang("en");
   H2.T.renderCollieThreadsMenu();
   assert.ok(
@@ -593,12 +623,159 @@ function runSuite(label, appSrc) {
     H2.getEl("#open-notes-btn").getAttribute("aria-label").includes("unread"),
     label + ": English aria-label preserves visible name Notes + unread cue"
   );
+  assert.equal(H2.getEl("#np-threads-bar").hidden, false, label + ": unread bar visible while unreadRowsCount > 0");
+  assert.equal(H2.getEl("#np-threads-read-all").textContent, "Mark all read", label + ": English Mark all read button text");
+
+  // ── 10) One-click「全部已读」clears all unread without touching pending ──
+  H2.ctx.window.CollieI18n.setLang("zh");
+  H2.T.renderCollieThreadsMenu();
+  assert.equal(H2.getEl("#np-threads-read-all").textContent, "全部已读", label + ": Chinese 全部已读 button text");
+  H2.getEl("#np-threads-read-all").dispatch("click");
+  assert.equal(H2.getEl("#np-threads-bar").hidden, true, label + ": clicking 全部已读 hides unread bar immediately");
+  assert.equal(H2.getEl("#open-notes-dot").hidden, true, label + ": clicking 全部已读 clears collapsed notebook dot when pending=0");
+  assert.equal(H2.getEl("#collie-threads-dot").hidden, true, label + ": clicking 全部已读 clears 话题 tab dot when pending=0");
+  assert.ok(!H2.rowOf("e15").includes('data-th-unread="1"'), label + ": Topic E unread dot cleared by 全部已读");
+
+  // ── 11) Natural unread decay (>4h) + main chat read cursor awareness ──
+  const decayStorage = new Map();
+  decayStorage.set("collie.topicRead", JSON.stringify({ v: 1, base: { id: "e10", n: 10, at: Date.now() - 12 * 3600000 }, topics: {} }));
+  const H3 = createHarness(label + " (decay)", appSrc, decayStorage);
+  const hAgo = (h) => new Date(Date.now() - h * 3600000).toISOString();
+  const decayEntries = [
+    // Old (>4h) 3-msg topic whose latest e22 is BEFORE readCursorId e25 -> must decay (NOT unread)
+    { id: "e20", role: "user", text: "凌晨任务一", at: hAgo(7), topic: "凌晨已过期话题" },
+    { id: "e21", role: "collie", text: "正在跑", at: hAgo(6.5), re: { entry: "e20" }, topic: "凌晨已过期话题" },
+    { id: "e22", role: "collie", text: "凌晨跑完了", at: hAgo(6.2), re: { entry: "e21" }, topic: "凌晨已过期话题" },
+    { id: "e25", role: "user", text: "昨晚看到这里", at: hAgo(6) },
+    // Old (>4h) 3-msg topic whose latest e32 is AFTER readCursorId e25 -> stays unread until main cursor catches up!
+    { id: "e30", role: "user", text: "夜间未读主线", at: hAgo(5.5), topic: "游标后旧话题" },
+    { id: "e31", role: "collie", text: "开始处理", at: hAgo(5.3), re: { entry: "e30" }, topic: "游标后旧话题" },
+    { id: "e32", role: "collie", text: "处理完成了", at: hAgo(5), re: { entry: "e31" }, topic: "游标后旧话题" },
+    // Recent (<4h) 3-msg topic pushed off-screen -> stays unread within 4h window even after readCursorId advances!
+    { id: "e40", role: "user", text: "近期主线", at: hAgo(1.5), topic: "近期未读话题" },
+    { id: "e41", role: "collie", text: "处理中", at: hAgo(1.2), re: { entry: "e40" }, topic: "近期未读话题" },
+    { id: "e42", role: "collie", text: "刚出结果", at: hAgo(1), re: { entry: "e41" }, topic: "近期未读话题" },
+    // Bottom filler so e22/e32/e42 are off-screen when at bottom
+    { id: "e50", role: "user", text: "最新消息", at: hAgo(0.1), topic: "当前会话" },
+    { id: "e51", role: "collie", text: "当前底屏回复", at: hAgo(0.05), re: { entry: "e50" }, topic: "当前会话" },
+    { id: "e52", role: "user", text: "收到", at: hAgo(0.01), re: { entry: "e51" }, topic: "当前会话" },
+  ];
+  H3.T.setView("collie");
+  H3.T.setState({ agents: [] });
+  H3.T.setSup({ router: { status: "idle", alive: true }, last_read_entry_id: "e25", entries: decayEntries, workers: [], pending: [] });
+  H3.ctx.window.CollieI18n.setLang("zh");
+  // Initial render anchors at #unread-sep (above e31) with readCursorId staying at e25
+  H3.T.renderSuper({ force: true });
+
+  assert.ok(!H3.rowOf("e20").includes('data-th-unread="1"'), label + ": >4h topic before readCursorId must decay out of unread");
+  assert.ok(H3.rowOf("e30").includes('data-th-unread="1"'), label + ": >4h topic AFTER readCursorId stays unread");
+  assert.ok(H3.rowOf("e40").includes('data-th-unread="1"'), label + ": <4h recent topic stays unread");
+
+  // Catching up to bottom commits readCursorId -> e52, decaying >4h e30 immediately while keeping <4h e40 unread!
+  H3.T.commitChatRead("e52", { immediate: true });
+  assert.ok(!H3.rowOf("e30").includes('data-th-unread="1"'), label + ": advancing readCursorId past >4h topic decays it immediately");
+  assert.ok(H3.rowOf("e40").includes('data-th-unread="1"'), label + ": <4h topic remains unread after main cursor advances");
+
+  // ── 12) Clicking --opt or --check marks the whole topic read effortlessly ──
+  const optStorage = new Map();
+  optStorage.set("collie.topicRead", JSON.stringify({ v: 1, base: { id: "e1", n: 1, at: Date.now() - 3600000 }, topics: {} }));
+  const H4 = createHarness(label + " (opt-check-read)", appSrc, optStorage);
+  H4.ctx.fetch = async () => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ entry: "e99", picked: true }), text: async () => '{"entry":"e99","picked":true}' });
+  const optCheckEntries = [
+    { id: "e10", role: "user", text: "拍板话题", at: hAgo(0.5), topic: "选项话题" },
+    { id: "e11", role: "collie", text: "选哪个方案？", at: hAgo(0.4), re: { entry: "e10" }, topic: "选项话题", options: ["方案 A", "方案 B"] },
+    { id: "e12", role: "collie", text: "补充一句说明", at: hAgo(0.35), re: { entry: "e11" }, topic: "选项话题" },
+    { id: "e20", role: "user", text: "勾选话题", at: hAgo(0.3), topic: "待办话题" },
+    { id: "e21", role: "collie", text: "空了核对一下", at: hAgo(0.25), re: { entry: "e20" }, topic: "待办话题", check: true },
+    { id: "e22", role: "collie", text: "附带一条补充", at: hAgo(0.2), re: { entry: "e21" }, topic: "待办话题" },
+    { id: "e30", role: "user", text: "底屏消息", at: hAgo(0.05), topic: "底屏" },
+    { id: "e31", role: "collie", text: "底屏回复", at: hAgo(0.02), re: { entry: "e30" }, topic: "底屏" },
+    { id: "e32", role: "user", text: "好", at: hAgo(0.01), re: { entry: "e31" }, topic: "底屏" },
+  ];
+  H4.T.setView("collie");
+  H4.T.setState({ agents: [] });
+  H4.T.setSup({
+    router: { status: "idle", alive: true },
+    entries: optCheckEntries,
+    workers: [],
+    pending: [
+      { id: "e11", at: hAgo(0.4), summary: "选哪个方案？", options: ["方案 A", "方案 B"] },
+      { id: "e21", at: hAgo(0.25), summary: "空了核对一下", check: true },
+    ],
+  });
+  H4.ctx.window.CollieI18n.setLang("zh");
+  H4.T.renderSuper({ force: true });
+  assert.ok(H4.rowOf("e10").includes('data-th-unread="1"'), label + ": 选项话题 initially unread");
+  assert.ok(H4.rowOf("e20").includes('data-th-unread="1"'), label + ": 待办话题 initially unread");
+
+  // Simulate clicking --opt button on e11 -> whole 选项话题 (up to e12!) marked read immediately!
+  const fakeGrp = { dataset: { entry: "e11" }, querySelectorAll: () => [] };
+  const fakeOptBtn = { dataset: { opt: "方案 A" }, closest: (s) => (s.includes(".reply-opts") ? fakeGrp : fakeOptBtn) };
+  await H4.T.handleQuickOptionClick({ target: { closest: (s) => (s.includes(".reply-opt") ? fakeOptBtn : null) }, preventDefault() {} });
+  const afterOptRead = JSON.parse(optStorage.get("collie.topicRead") || "null");
+  assert.equal(afterOptRead?.topics?.["t:选项话题"]?.id, "e12", label + ": clicking --opt marks whole topic read up to latest entry e12");
+  assert.ok(!H4.rowOf("e10").includes('data-th-unread="1"'), label + ": 选项话题 unread cleared on --opt click");
+
+  // Clicking --check dismiss on e21 -> whole 待办话题 (up to e22!) marked read immediately!
+  await H4.T.dismissPending("e21");
+  const afterChkRead = JSON.parse(optStorage.get("collie.topicRead") || "null");
+  assert.equal(afterChkRead?.topics?.["t:待办话题"]?.id, "e22", label + ": clicking --check marks whole topic read up to latest entry e22");
+  assert.ok(!H4.rowOf("e20").includes('data-th-unread="1"'), label + ": 待办话题 unread cleared on --check click");
+
+  // ── 13) Finished 1-2 msg Q&A & 1-msg truncated remnant demote to history/secondary section ──
+  const stubStorage = new Map();
+  stubStorage.set("collie.topicRead", JSON.stringify({ v: 1, base: { id: "e1", n: 1, at: Date.now() - 3600000 }, topics: {} }));
+  const H5 = createHarness(label + " (stubs)", appSrc, stubStorage);
+  const stubEntries = [
+    // 1-msg remnant truncated by 200-entry window (re.entry "e0" missing -> missingRoot, totalCount=2)
+    { id: "e10", role: "collie", text: "首屏截断残片收尾。", at: hAgo(0.4), re: { entry: "e0", who: "你", text: "截断起点" }, topic: "首屏残片话题" },
+    // 2-msg finished one-off Q&A (even pushed off-screen & recent -> must NOT hijack active zone)
+    { id: "e12", role: "user", text: "一次性快问", at: hAgo(0.35), topic: "两轮碎壳问答" },
+    { id: "e13", role: "collie", text: "一次性快答。", at: hAgo(0.3), re: { entry: "e12" }, topic: "两轮碎壳问答" },
+    // Substantial 3-msg settled history topic (must sort AHEAD of 1-2 msg stubs in history!)
+    { id: "e15", role: "user", text: "完整历史主线", at: hAgo(0.8), topic: "完整历史主线" },
+    { id: "e16", role: "collie", text: "排查完成", at: hAgo(0.75), re: { entry: "e15" }, topic: "完整历史主线" },
+    { id: "e17", role: "user", text: "收到辛苦", at: hAgo(0.7), re: { entry: "e16" }, topic: "完整历史主线" },
+    // Active 1-msg topic WITH a running worker -> MUST stay in active zone!
+    { id: "e19", role: "user", text: "新派出的在跑任务", at: hAgo(0.1), topic: "在跑单条任务" },
+    // Bottom visible filler
+    { id: "e25", role: "user", text: "底屏填充", at: hAgo(0.05) },
+    { id: "e26", role: "collie", text: "底屏回复", at: hAgo(0.02), re: { entry: "e25" } },
+    { id: "e27", role: "user", text: "好", at: hAgo(0.01), re: { entry: "e26" } },
+  ];
+  H5.T.setView("collie");
+  H5.T.setState({ agents: [{ pane_id: "w1:p1", name: "wk-solo", kind: "codex", status: "working", is_agent: true }] });
+  H5.T.setSup({
+    router: { status: "idle", alive: true },
+    entries: stubEntries,
+    workers: [{ name: "wk-solo", kind: "codex", status: "working", pane_id: "w1:p1", topic: "在跑单条任务", created_at: hAgo(0.1) }],
+    pending: [],
+  });
+  H5.ctx.window.CollieI18n.setLang("zh");
+  H5.T.renderSuper({ force: true });
+
+  const stubListHtml = H5.getEl("#collie-threads-list").innerHTML;
+  const histSplitIdx = stubListHtml.indexOf("np-th-sec-inactive");
+  assert.ok(histSplitIdx > 0, label + ": history section exists");
+  const activePart = stubListHtml.slice(0, histSplitIdx);
+  const histPart = stubListHtml.slice(histSplitIdx);
+
+  assert.ok(activePart.includes('data-th-pick="e19"') && !activePart.includes('data-th-stub="1"'), label + ": running 1-msg worker topic stays in active zone");
+  assert.ok(!activePart.includes('data-th-pick="e12"') && !activePart.includes('data-th-pick="e0"'), label + ": finished 2-msg Q&A & 1-msg truncated remnant must NOT appear in active zone");
+  assert.ok(histPart.includes('data-th-pick="e12"') && H5.rowOf("e12").includes('data-th-stub="1"') && H5.rowOf("e12").includes("is-inactive"), label + ": finished 2-msg Q&A parked quietly in history section (not lost)");
+  assert.ok(histPart.includes('data-th-pick="e0"') && H5.rowOf("e0").includes('data-th-stub="1"') && H5.rowOf("e0").includes("is-inactive"), label + ": 1-msg truncated remnant parked quietly in history section (not lost)");
+  assert.ok(histPart.indexOf('data-th-pick="e15"') < histPart.indexOf('data-th-pick="e12"'), label + ": substantial >=3-msg history topic sorts ahead of newer 1-2 msg stub in history");
 }
 
-for (const tgt of appTargets) {
-  runSuite(tgt.label, fs.readFileSync(tgt.file, "utf8"));
-}
-console.log("OK");
+(async () => {
+  for (const tgt of appTargets) {
+    await runSuite(tgt.label, fs.readFileSync(tgt.file, "utf8"));
+  }
+  console.log("OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 `
 
 	cmd := exec.Command(nodeBin, "-e", script, rootDir)

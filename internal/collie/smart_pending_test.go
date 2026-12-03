@@ -254,6 +254,129 @@ func TestSmartPendingRule2AdjacentDirectReplyRecedesOnlyImmediateRecentOpt(t *te
 	}
 }
 
+func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
+	t.Parallel()
+	sp, db, call := newPendingTestEnv(t)
+
+	// 1) Topic A has an --opt older than 5m (30m ago); Topic B has an open --opt too.
+	optA, _ := sp.ReplyWithTopic(mainThread, "灰度比例选 10% 还是 20%？", "", []string{"10%", "20%"}, false, nil, SourceMeta{}, false, "灰度发布")
+	optB, _ := sp.ReplyWithTopic(mainThread, "发版窗口定今晚 22:00 吗？", "", []string{"22:00", "改明早"}, false, nil, SourceMeta{}, false, "发版审批")
+	sp.mu.Lock()
+	optA.At = time.Now().Add(-30 * time.Minute)
+	optB.At = time.Now().Add(-25 * time.Minute)
+	sp.mu.Unlock()
+
+	// Interleave other topics + untagged casual exchange in between.
+	recOther := call("POST", "/api/super/say", map[string]any{"text": "帮我查下日志告警"})
+	var otherOut struct {
+		Entry string `json:"entry"`
+	}
+	_ = json.Unmarshal(recOther.Body.Bytes(), &otherOut)
+	sp.ReplyWithTopic(mainThread, "日志告警已查完，一切正常。", otherOut.Entry, nil, false, nil, SourceMeta{}, false, "日志排查")
+	call("POST", "/api/super/say", map[string]any{"text": "辛苦啦"})
+	sp.Reply(mainThread, "不客气！", "", nil)
+
+	// Both Topic A and Topic B remain open before Topic A progresses.
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optA.ID, optB.ID}) {
+		t.Fatalf("pending before Topic A oral reply = %v, want [%s %s]", got, optA.ID, optB.ID)
+	}
+
+	// User sends unquoted oral follow-up for Topic A (>5m after optA, across interleaved topics).
+	recOral := call("POST", "/api/super/say", map[string]any{"text": "灰度那个就按 10% 推进吧"})
+	if recOral.Code != http.StatusOK {
+		t.Fatalf("oral say status = %d", recOral.Code)
+	}
+	var oralOut struct {
+		Entry string `json:"entry"`
+	}
+	_ = json.Unmarshal(recOral.Body.Bytes(), &oralOut)
+
+	// Before Collie classifies and progresses Topic A, neither optA nor optB is touched prematurely.
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optA.ID, optB.ID}) {
+		t.Fatalf("untagged oral say before classification must keep [%s %s], got %v", optA.ID, optB.ID, got)
+	}
+
+	// Collie replies substantively in Topic A -> optA (>5m, interleaved) automatically recedes,
+	// while Topic B's optB remains untouched!
+	sp.ReplyWithTopic(mainThread, "收到，已按 10% 切灰度并开启观察。", oralOut.Entry, nil, false, nil, SourceMeta{}, false, "灰度发布")
+
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID}) {
+		t.Fatalf("pending after Topic A substantive progression = %v, want ONLY optB [%s]", got, optB.ID)
+	}
+	sp.mu.Lock()
+	pickA := sp.findEntryLocked(optA.ID).Pick
+	pickB := sp.findEntryLocked(optB.ID).Pick
+	sp.mu.Unlock()
+	if pickA == nil || pickA.State != PickStateReceded {
+		t.Fatalf("optA.Pick = %+v, want state=%q", pickA, PickStateReceded)
+	}
+	if pickB != nil {
+		t.Fatalf("different-topic optB must NOT be touched, got Pick=%+v", pickB)
+	}
+
+	// Verify immediate SQLite persistence across reload without an extra manual flush.
+	reloaded, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
+	sp2 := &Super{s: srv2, db: db, dir: sp.dir, st: reloaded, subs: map[chan struct{}]bool{}}
+	srv2.sup = sp2
+	snap := srv2.superState(t.Context())
+	if len(snap.Pending) != 1 || snap.Pending[0].ID != optB.ID {
+		t.Fatalf("reloaded pending = %+v, want only optB %s", snap.Pending, optB.ID)
+	}
+
+	// 2) Collie follow-up in same topic WITHOUT any user message in between must NOT recede.
+	optNoUser, _ := sp.ReplyWithTopic(mainThread, "容量扩容选 2 节点还是 4 节点？", "", []string{"2 节点", "4 节点"}, false, nil, SourceMeta{}, false, "容量评估")
+	sp.ReplyWithTopic(mainThread, "补充：2 节点成本省一半。", "", nil, false, nil, SourceMeta{}, false, "容量评估")
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID}) {
+		t.Fatalf("Collie-only follow-up without user message must keep optNoUser pending, got %v", got)
+	}
+
+	// 3) Pure --check item in same topic NEVER auto-recedes even after user oral reply + Collie progression.
+	chkSame, _ := sp.ReplyWithTopic(mainThread, "测试证书明天到期，空了在控制台点一下续签。", "", nil, true, nil, SourceMeta{}, false, "证书续签")
+	sp.mu.Lock()
+	chkSame.At = time.Now().Add(-40 * time.Minute)
+	sp.mu.Unlock()
+	recChkOral := call("POST", "/api/super/say", map[string]any{"text": "知道了，下午抽空处理证书"})
+	var chkOralOut struct {
+		Entry string `json:"entry"`
+	}
+	_ = json.Unmarshal(recChkOral.Body.Bytes(), &chkOralOut)
+	sp.ReplyWithTopic(mainThread, "好，待办留着提醒你。", chkOralOut.Entry, nil, false, nil, SourceMeta{}, false, "证书续签")
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID, chkSame.ID}) {
+		t.Fatalf("pure --check must NEVER auto-recede on same-topic progression, got %v", got)
+	}
+
+	// 4) Sibling --opt cards in the same topic: user clicking/quoting sibA + Collie replying must NOT recede sibB.
+	sibA, _ := sp.ReplyWithTopic(mainThread, "第一件事：先合 PR 吗？", "", []string{"合 PR", "暂缓"}, false, nil, SourceMeta{}, false, "双项核对")
+	sibB, _ := sp.ReplyWithTopic(mainThread, "第二件事：顺手清理旧分支吗？", "", []string{"清理", "保留"}, false, nil, SourceMeta{}, false, "双项核对")
+	recSib := call("POST", "/api/super/say", map[string]any{"text": "合 PR", "re": sibA.ID, "pick": true})
+	if recSib.Code != http.StatusOK {
+		t.Fatalf("sibA pick status = %d", recSib.Code)
+	}
+	var sibOut struct {
+		Entry string `json:"entry"`
+	}
+	_ = json.Unmarshal(recSib.Body.Bytes(), &sibOut)
+	sp.ReplyWithTopic(mainThread, "好，正在合入 PR。", sibOut.Entry, nil, false, nil, SourceMeta{}, false, "双项核对")
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID, chkSame.ID, sibB.ID}) {
+		t.Fatalf("targeted pick on sibA must NOT recede sibling sibB, got %v", got)
+	}
+
+	// 5) Untagged >5m --opt + untagged user say + untagged Collie reply must NOT recede.
+	untaggedOld, _ := sp.Reply(mainThread, "无话题旧选项：选 X 还是 Y？", "", []string{"X", "Y"})
+	sp.mu.Lock()
+	untaggedOld.At = time.Now().Add(-15 * time.Minute)
+	sp.mu.Unlock()
+	call("POST", "/api/super/say", map[string]any{"text": "随便聊一句别的"})
+	sp.Reply(mainThread, "好的，了解。", "", nil)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID, chkSame.ID, sibB.ID, untaggedOld.ID}) {
+		t.Fatalf("untagged exchange must NEVER auto-recede untagged >5m --opt, got %v", got)
+	}
+}
+
 func TestSmartPendingRule3DismissAllBatchIdempotentAndPersisted(t *testing.T) {
 	t.Parallel()
 	sp, db, call := newPendingTestEnv(t)

@@ -14,6 +14,7 @@ import (
 func (s *Server) localPluginRoutes(mux *http.ServeMux) {
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
 	api("GET /api/super/plugins", s.superPluginsList)
+	api("GET /api/super/plugins/doctor", s.superPluginsDoctor)
 	api("POST /api/super/plugins/install/preview", s.superPluginsInstallPreview)
 	api("POST /api/super/plugins/install", s.superPluginsInstallConfirm)
 	api("POST /api/super/plugins/{id}/action", s.superPluginAction)
@@ -22,6 +23,12 @@ func (s *Server) localPluginRoutes(mux *http.ServeMux) {
 	api("GET /api/super/plugins/{id}/logs", s.superPluginLogs)
 	api("POST /api/super/plugins/{id}/update", s.superPluginUpdate)
 	api("DELETE /api/super/plugins/{id}", s.superPluginDelete)
+
+	// Authenticated Hub reverse proxy for local loopback plugin web UIs.
+	for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} {
+		mux.Handle(m+" /plugins/{id}", s.pluginAuth(http.HandlerFunc(s.pluginProxyRedirect)))
+		mux.Handle(m+" /plugins/{id}/", s.pluginAuth(http.HandlerFunc(s.pluginProxy)))
+	}
 }
 
 func (s *Server) writeLocalPluginError(w http.ResponseWriter, err error) {
@@ -246,4 +253,20 @@ func (s *Server) superPluginDelete(w http.ResponseWriter, r *http.Request) {
 		"id":          id,
 		"keep_config": keepConfig,
 	})
+}
+
+func (s *Server) superPluginsDoctor(w http.ResponseWriter, r *http.Request) {
+	if s.sup == nil || s.sup.plugins == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	resp, err := s.sup.plugins.Doctor(ctx, id)
+	if err != nil {
+		s.writeLocalPluginError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

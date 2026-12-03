@@ -22,19 +22,48 @@ const assert = require("assert/strict");
 
 const root = process.argv[1];
 const cssSrc = fs.readFileSync(path.join(root, "web", "app.css"), "utf8");
+const demoCssSrc = fs.readFileSync(path.join(root, "docs", "demo", "app.css"), "utf8");
 const appSrc = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const demoAppSrc = fs.readFileSync(path.join(root, "docs", "demo", "app.js"), "utf8");
 
 // ─── 1. Static CSS & JS Motion Contracts ───
-// 1a) Scheme B staggered mist parameters, 5-block cap, heavy-block blur exemption, and literal-time @supports guard
-assert.ok(cssSrc.includes("--cm-step: 34ms;"), "Scheme B stagger step must be 34ms");
-assert.ok(cssSrc.includes("animation: cm-mist-in 240ms var(--ease-out-expo) both;"), "Scheme B text block duration must be 240ms");
-assert.ok(cssSrc.includes("filter: blur(2.5px);"), "Scheme B soft mist blur must be capped at 2.5px");
-assert.ok(cssSrc.includes("transform: translate3d(0, 5px, 0);"), "Scheme B lift must be 5px");
-assert.ok(cssSrc.includes(":nth-child(n + 6)"), "Scheme B must hard-cap stagger at block 5");
-assert.ok(cssSrc.includes("@supports (animation-delay: calc(sibling-index() * 0.1s))"), "sibling-index() must be gated with a literal time unit in @supports");
-assert.ok(!/@supports\s*\([^)]*sibling-index\(\)[^)]*var\(/.test(cssSrc), "@supports must never use var() with sibling-index()");
-assert.ok(cssSrc.includes(".md-table") && cssSrc.includes(".decision-wrap") && cssSrc.includes("animation-name: cm-crisp-in;"), "heavy/interactive blocks must skip blur");
-assert.ok(cssSrc.includes('#v-collie .say[data-enter="collie-short"]'), "single-sentence short replies must degrade to single-beat mist");
+// 1a) Feel A Ink Feather: pure GPU compositor (opacity + mask-position, 0 displacement, 0 filter:blur),
+//     calm 680-750ms short beat, 560-600ms multi-block/list ink sweep capped <=1560ms,
+//     inner-box list markers (list-style: none + ::before inside <li>), --opt/--check <=240ms delay cap,
+//     literal @supports sibling-index(), and docs/demo parity.
+for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
+  assert.ok(!src.includes("cm-mist-in"), name + ": legacy blur-based cm-mist-in must be absent");
+  assert.ok(!src.includes("@keyframes cm-fluid-in") && !src.includes("@keyframes cm-crisp-in"), name + ": legacy 180-220ms translate snap keyframes must be replaced by Ink Feather");
+  assert.ok(!/@keyframes\s+cm-[a-z-]+\s*\{[^}]*filter\s*:\s*blur/i.test(src), name + ": cm-* keyframes must never use filter: blur() off-screen overhead");
+  assert.ok(src.includes("--ease-ink: cubic-bezier(.24, .86, .34, 1);"), name + ": --ease-ink token must be defined");
+  const inkBlockKf = src.match(/@keyframes cm-ink-block\s*\{[\s\S]*?\n\}/)?.[0] || "";
+  const inkLineKf = src.match(/@keyframes cm-ink-line\s*\{[\s\S]*?\n\}/)?.[0] || "";
+  assert.ok(inkBlockKf.includes("mask-position: 100% 100%") && inkBlockKf.includes("mask-position: 0% 0%") && !inkBlockKf.includes("transform"), name + ": cm-ink-block must use 0-displacement feathered mask sweep");
+  assert.ok(inkLineKf.includes("mask-position: 100% 100%") && inkLineKf.includes("mask-position: 0% 0%") && !inkLineKf.includes("transform"), name + ": cm-ink-line must use 0-displacement feathered mask sweep");
+  assert.ok(src.includes("animation: cm-ink-block var(--cm-dur, 720ms) var(--ease-ink) both;"), name + ": short replies must use calm 680-750ms Ink Feather sweep");
+  assert.ok(src.includes("animation: cm-ink-block var(--cm-dur, 600ms) var(--ease-ink) both;"), name + ": multi-block paragraphs must use calm 600ms Ink Feather sweep");
+  assert.ok(src.includes("animation: cm-ink-line var(--cm-dur, 560ms) var(--ease-ink) both;"), name + ": list items must use 560ms horizontal-slant Ink Feather sweep");
+  assert.ok(src.includes('#v-collie .say[data-enter="collie"] .msg.assistant > [data-cm-list="1"] > li'), name + ": Ink Feather must stagger ul/ol > li items");
+  assert.ok(src.includes('> [data-cm-list="1"] > li:nth-child(n + 9)'), name + ": Ink Feather must cap list stagger after first 8 li items");
+  assert.ok(src.includes("@supports (animation-delay: calc(sibling-index() * 0.1s))"), name + ": sibling-index() must be gated with a literal time unit in @supports");
+  assert.ok(!/@supports\s*\([^)]*sibling-index\(\)[^)]*var\(/.test(src), name + ": @supports must never use var() with sibling-index()");
+  assert.ok(src.includes(".md-table") && src.includes(".md-metrics") && src.includes(".md-steps") && src.includes(".md-callout") && src.includes(".decision-wrap") && src.includes("animation-name: cm-fade-in;"), name + ": rich media and interactive blocks must use 0-displacement pure fade-in without mask-image");
+  assert.ok(src.includes("animation-delay: min(var(--cm-delay, 180ms), 240ms);"), name + ": --opt / --check interactive area delay must be hard-capped <=240ms");
+  assert.ok(src.includes('#v-collie .say[data-enter="collie-short"]'), name + ": short replies must use collie-short single-beat Ink Feather");
+  // Inner-box list markers (bullet + ordered counter inside <li> content box so mask-image sweeps marker alongside first char)
+  assert.ok(src.includes(".msg.assistant ul:not([class]),\n.msg.assistant ol:not([class]) {\n  list-style: none;\n  padding-left: 0;\n}"), name + ": plain assistant lists must move markers inside <li> via list-style: none");
+  assert.ok(src.includes(".msg.assistant ul:not([class]) > li::before") && src.includes(".msg.assistant ul:not([class]) ul:not([class]) > li::before"), name + ": unordered and nested lists must render inner ::before bullets inside <li>");
+  assert.ok(src.includes("counter-reset: cm-ol var(--ol-start, 0);") && src.includes(".msg.assistant ol:not([class]) > li::before") && src.includes('content: counter(cm-ol) ".";'), name + ": ordered lists must render inner ::before counters compatible with start attribute and nesting");
+  // Waiting row (.working-row.say): 0-displacement Ink Feather on .wk-wrap decoupled from .wk-t background-clip:text shimmer
+  const wkInKf = src.match(/@keyframes cm-wk-in\s*\{[\s\S]*?\n\}/)?.[0] || "";
+  const wkSwapKf = src.match(/@keyframes cm-wk-swap\s*\{[\s\S]*?\n\}/)?.[0] || "";
+  assert.ok(wkInKf.includes("mask-position") && !wkInKf.includes("transform"), name + ": cm-wk-in must use 0-displacement feathered reveal");
+  assert.ok(wkSwapKf.includes("mask-position") && !wkSwapKf.includes("transform"), name + ": cm-wk-swap must use 0-displacement feathered swap");
+  assert.ok(src.includes(".working-row.say[data-entering=\"1\"] > .wk-wrap {\n    animation: cm-wk-in 500ms var(--ease-ink) both;\n  }"), name + ": waiting row entrance must use 500ms Ink Feather on .wk-wrap");
+  assert.ok(src.includes(".working-row.say.working .wk-wrap.is-swap {\n    animation: cm-wk-swap 480ms var(--ease-ink) both;\n  }"), name + ": waiting row phrase swap must use 480ms Ink Feather on .wk-wrap");
+}
+assert.ok(appSrc.includes("function captureOptCollapseFlip(") && appSrc.includes("function playOptCollapseFlips("), "web/app.js must implement mid-stream option-collapse GPU FLIP helpers");
+assert.ok(demoAppSrc.includes("function captureOptCollapseFlip(") && demoAppSrc.includes("function playOptCollapseFlips("), "docs/demo/app.js must stay in sync with option-collapse GPU FLIP helpers");
 
 // 1b) Strict GPU compositor guardrails (no box-shadow flash animation, no height/max-height motion, no content-visibility: auto on #super-thread rows)
 assert.ok(!cssSrc.includes("@keyframes flash-collie"), "legacy box-shadow flash-collie keyframe must be replaced");
@@ -87,6 +116,9 @@ let mockReducedMotion = false;
 let mockDocHidden = false;
 let mockSupportsDisplay = false;
 let mockSupportsSibling = false;
+let mockScrollToCalls = [];
+let mockRectOverride = null;
+let mockLang = "zh";
 
 class DomNode {
   constructor(tag = "DIV", id = "") {
@@ -116,10 +148,15 @@ class DomNode {
       cssText: "",
       display: "",
       transform: "",
+      transition: "",
       opacity: "",
       setProperty(k, v) { self._styleProps.set(k, String(v)); },
       getPropertyValue(k) { return self._styleProps.get(k) || ""; },
-      removeProperty(k) { self._styleProps.delete(k); },
+      removeProperty(k) {
+        self._styleProps.delete(k);
+        if (k === "transform") this.transform = "";
+        if (k === "transition") this.transition = "";
+      },
     };
     this.classList = {
       add: (...cs) => { for (const c of cs) if (c) self._classes.add(c); self._syncClassAttr(); },
@@ -253,12 +290,14 @@ class DomNode {
     if (VOID_TAGS.has(this.tagName)) return "<" + tag + attrs + ">";
     return "<" + tag + attrs + ">" + this.innerHTML + "</" + tag + ">";
   }
-  addEventListener(type, fn) {
-    if (!this._listeners.has(type)) this._listeners.set(type, []);
-    this._listeners.get(type).push(fn);
+  addEventListener(type, fn, capture) {
+    const key = capture ? type + ":cap" : type;
+    if (!this._listeners.has(key)) this._listeners.set(key, []);
+    this._listeners.get(key).push(fn);
   }
-  removeEventListener(type, fn) {
-    const ls = this._listeners.get(type);
+  removeEventListener(type, fn, capture) {
+    const key = capture ? type + ":cap" : type;
+    const ls = this._listeners.get(key);
     if (!ls) return;
     const i = ls.indexOf(fn);
     if (i >= 0) ls.splice(i, 1);
@@ -269,14 +308,23 @@ class DomNode {
     ev.currentTarget = this;
     ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
     ev.stopPropagation = ev.stopPropagation || (() => {});
+    for (const fn of [...(this._listeners.get(type + ":cap") || [])]) fn(ev);
     for (const fn of [...(this._listeners.get(type) || [])]) fn(ev);
     return ev;
   }
   getAnimations(opts) { return mockAnimFactory(this, opts); }
   focus() { doc.activeElement = this; }
   blur() { if (doc.activeElement === this) doc.activeElement = null; }
-  scrollTo(opts) { if (opts && typeof opts.top === "number") this.scrollTop = opts.top; }
+  scrollTo(opts) {
+    mockScrollToCalls.push(opts);
+    if (opts && typeof opts.top === "number") this.scrollTop = opts.top;
+    return Promise.resolve();
+  }
   getBoundingClientRect() {
+    if (typeof mockRectOverride === "function") {
+      const custom = mockRectOverride(this);
+      if (custom) return custom;
+    }
     if (this.dataset?.id === "e306" || this.id === "unread-sep") {
       return { top: 2000 - scroller.scrollTop, bottom: 2040 - scroller.scrollTop, left: 0, right: 800, width: 800, height: 40 };
     }
@@ -480,8 +528,30 @@ const doc = {
 
 let saySeq = 200;
 let sayCalls = [];
+const i18nSrc = fs.readFileSync(path.join(root, "web", "i18n.js"), "utf8");
+const i18nWin = {
+  navigator: { language: "zh-CN", languages: ["zh-CN"] },
+  localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+  document: { documentElement: { lang: "zh-CN", dataset: {}, setAttribute() {}, getAttribute() { return null; } }, title: "Collie", querySelectorAll: () => [], querySelector: () => null, getElementById: () => null },
+  addEventListener() {}, dispatchEvent() {}, console, Math, Date, JSON, Set, Map, RegExp, Object, Array, String, Number, Boolean, Error,
+};
+i18nWin.window = i18nWin;
+i18nWin.globalThis = i18nWin;
+vm.runInNewContext(i18nSrc, i18nWin);
+
 const ctx = vm.createContext({
   console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+  CollieI18n: {
+    getLang: () => mockLang,
+    locale: () => (mockLang === "en" ? "en-US" : "zh-CN"),
+    onChange: () => {},
+    t: (k, vars) => {
+      const tbl = i18nWin.CollieI18n.D[mockLang] || i18nWin.CollieI18n.D.zh;
+      let s = Object.prototype.hasOwnProperty.call(tbl, k) ? tbl[k] : "";
+      if (s && vars) s = s.replace(/\{(\w+)\}/g, (_, p) => (vars[p] ?? ""));
+      return s;
+    },
+  },
   performance: { now: () => Date.now() },
   Date, Math, JSON, Map, Set, WeakMap, Promise, RegExp, Array, Object, Number, String, Boolean, Error,
   URLSearchParams, Uint8Array, TextEncoder, atob, AbortController, Event,
@@ -551,6 +621,8 @@ const hook = [
   "    setDrawerOpen: (rootId) => { activeThreadRoot = rootId || ''; $('#app').classList.toggle('has-thread', !!rootId); },",
   "    setReadCursor: (id) => { readCursorId = id; serverReadCursorId = id; },",
   "    getAnimatedKeysSize: () => superAnimatedKeys.size,",
+  "    getStickBottom: () => collieStickBottom,",
+  "    isRevealScrollActive: () => collieRevealScrollActive,",
   "  };",
 ].join("\n");
 const marker = "  boot();\n})();";
@@ -583,36 +655,77 @@ const mkEntry = (n, role, text, extra = {}) => ({
   // Set scroller cleanly at bottom
   scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
 
-  // 2) Live bottom single short Collie reply -> data-enter="collie-short", cleaned immediately on animationend
+  // 2) Live bottom single short Collie reply (<=1 block & <=120 chars) -> data-enter="collie-short" with 680-750ms --cm-dur, cleaned immediately on animationend
   const e3 = mkEntry(3, "collie", "收到，已派人去查。");
   M.setSup({ router: { status: "idle", alive: true }, entries: [...baseEntries, e3], workers: [{ name: "w-lint", kind: "claude", status: "working" }], pending: [], pinned: [], earlier: true });
   M.renderSuper();
   assert.equal(superThread._colliePatchStats.lastAnimated, 1, "live single short Collie reply must animate once");
   const e3Row = superThread.querySelector('.msg[data-id="e3"]').closest(".say");
-  assert.equal(e3Row.dataset.enter, "collie-short", "single-block reply must degrade to collie-short");
+  assert.equal(e3Row.dataset.enter, "collie-short", "short single-block reply (<=120 chars) must use collie-short");
   const e3Block = e3Row.querySelector(".msg.assistant").firstElementChild;
-  e3Row.dispatch("animationend", { target: e3Block, animationName: "cm-mist-in" });
+  const e3Dur = parseInt(e3Block.style.getPropertyValue("--cm-dur") || "0", 10);
+  assert.ok(e3Dur >= 680 && e3Dur <= 750, "short reply Ink Feather duration must be within 680-750ms, got " + e3Dur);
+  e3Row.dispatch("animationend", { target: e3Block, animationName: "cm-ink-block" });
   assert.equal(e3Row.hasAttribute("data-enter"), false, "animationend must immediately strip data-enter to free compositor layer");
+  assert.equal(e3Block.style.getPropertyValue("--cm-dur"), "", "animationend cleanup must remove inline --cm-dur");
 
-  // 3) Live bottom multi-block Collie reply (6+ blocks) -> data-enter="collie", --sibling-index capped at 4, cleaned on animationend
+  // 2b) Single-paragraph >120 chars reply must NOT downgrade to collie-short, uses calm 750ms Ink Feather, and tapping body fast-forwards immediately
+  const e3Long = mkEntry(31, "collie", "这是一段明确超过一百二十个字符的较长单段总结文本，用来验证单段落但字数超过短回复阈值时走墨迹羽化流畅揭幕，同时验证用户在揭幕进行中轻触消息体即可一键快进收敛、立即剥离合成层遮罩标记而不会阻断任何交互点击行为，并且全程保持终态布局零回流零跳动与沉静耐看体验。");
+  M.setSup({ router: { status: "idle", alive: true }, entries: [...baseEntries, e3, e3Long], workers: [{ name: "w-lint", kind: "claude", status: "working" }], pending: [], pinned: [], earlier: true });
+  M.renderSuper();
+  const e3LongRow = superThread.querySelector('.msg[data-id="e31"]').closest(".say");
+  assert.equal(e3LongRow.dataset.enter, "collie", "single paragraph >120 chars must use Ink Feather data-enter=collie");
+  const e3LongDur = parseInt(e3LongRow.querySelector(".msg.assistant").firstElementChild.style.getPropertyValue("--cm-dur") || "0", 10);
+  assert.equal(e3LongDur, 750, "long single paragraph must use calm 750ms Ink Feather duration");
+  e3LongRow.dispatch("click", { target: e3LongRow.querySelector(".msg.assistant") });
+  assert.equal(e3LongRow.hasAttribute("data-enter"), false, "tapping revealing message body must immediately fast-forward and strip data-enter");
+  assert.equal(e3LongRow.querySelector(".msg.assistant").firstElementChild.style.getPropertyValue("--cm-dur"), "", "tap fast-forward must strip inline --cm-dur");
+
+  // 3) Live bottom multi-block + 10-item list + <ol start="3"> + rich media + --opt -> Ink Feather stagger, li cap at 8, --opt <=240ms, total <=1560ms
   const fence = String.fromCharCode(96).repeat(3);
-  const longMd = "第一段结论。\n\n第二段说明。\n\n- 要点一\n- 要点二\n\n" + fence + "js\nconst ok = true;\n" + fence + "\n\n第五段补充。\n\n第六段验证封顶。";
+  const tenItems = Array.from({ length: 10 }, (_, i) => "- 清单项 " + (i + 1)).join("\n");
+  const olStartMd = "3. 第三步核验\n4. 第四步收口";
+  const longMd = "第一段结论。\n\n第二段说明。\n\n" + tenItems + "\n\n" + olStartMd + "\n\n" + fence + "js\nconst ok = true;\n" + fence + "\n\n第五段补充。\n\n第六段验证封顶。";
   const e4 = mkEntry(4, "collie", longMd, { options: ["按方案 B 开干", "先观望"] });
-  M.setSup({ router: { status: "idle", alive: true }, entries: [...baseEntries, e3, e4], workers: [{ name: "w-lint", kind: "claude", status: "working" }], pending: [{ id: "e4", options: e4.options }], pinned: [], earlier: true });
+  M.setSup({ router: { status: "idle", alive: true }, entries: [...baseEntries, e3, e3Long, e4], workers: [{ name: "w-lint", kind: "claude", status: "working" }], pending: [{ id: "e4", options: e4.options }], pinned: [], earlier: true });
   M.renderSuper();
   const e4Row = superThread.querySelector('.msg[data-id="e4"]').closest(".say");
-  assert.equal(e4Row.dataset.enter, "collie", "multi-block reply must use Scheme B data-enter=collie");
-  const e4Kids = e4Row.querySelector(".msg.assistant").children.filter((c) => !c.classList.contains("msg-acts"));
-  assert.ok(e4Kids.length >= 6, "long reply should have >=6 content blocks");
-  assert.equal(e4Kids[0].style.getPropertyValue("--sibling-index"), "0", "block 0 delay index = 0");
-  assert.equal(e4Kids[4].style.getPropertyValue("--sibling-index"), "4", "block 4 delay index = 4");
-  assert.equal(e4Kids[5].style.getPropertyValue("--sibling-index"), "4", "block 5+ delay index hard-capped at 4");
-  e4Row.dispatch("animationend", { target: e4Kids[4], animationName: "cm-mist-in" });
+  assert.equal(e4Row.dataset.enter, "collie", "multi-block/list reply must use Ink Feather data-enter=collie");
+  const e4Msg = e4Row.querySelector(".msg.assistant");
+  const e4Ul = e4Msg.querySelector("ul");
+  const e4Ol = e4Msg.querySelector("ol");
+  assert.ok(e4Ul && e4Ul.getAttribute("data-cm-list") === "1", "ul must be expanded for sequential li reveal via data-cm-list=1");
+  assert.ok(e4Ol && e4Ol.getAttribute("start") === "3" && String(e4Ol.getAttribute("style") || "").includes("--ol-start:2"), "ordered list with start>1 must emit --ol-start CSS counter offset");
+  const e4Lis = e4Ul.children.filter((c) => c.tagName === "LI");
+  assert.equal(e4Lis.length, 10, "list should contain 10 li items");
+  const parseMs = (el) => parseInt(el.style.getPropertyValue("--cm-delay") || "0", 10);
+  const d0 = parseMs(e4Msg.children[0]);
+  const d1 = parseMs(e4Msg.children[1]);
+  assert.equal(d0, 0, "first block delay must start at 0ms");
+  assert.ok(d1 >= 80 && d1 <= 150, "elastic step must be within 80-150ms, got " + d1);
+  assert.ok(parseMs(e4Lis[1]) > parseMs(e4Lis[0]), "list items 1..8 must stagger sequentially");
+  assert.ok(parseMs(e4Lis[7]) > parseMs(e4Lis[6]), "8th list item still staggers sequentially");
+  assert.equal(parseMs(e4Lis[8]), parseMs(e4Lis[7]), "9th list item must share 8th item delay (capped at 8)");
+  assert.equal(parseMs(e4Lis[9]), parseMs(e4Lis[7]), "10th list item must share 8th item delay (capped at 8)");
+  const allTimed = [
+    ...e4Msg.children.filter((c) => !c.classList.contains("msg-acts") && c !== e4Ul && c !== e4Ol),
+    ...e4Lis,
+    ...e4Ol.children.filter((c) => c.tagName === "LI"),
+  ];
+  const maxUnitDelay = Math.max(...allTimed.map(parseMs));
+  assert.ok(maxUnitDelay <= 960, "max stagger delay must be hard-capped <=960ms (total <=1560ms), got " + maxUnitDelay);
+  const e4Opt = e4Msg.querySelector(".decision-wrap");
+  assert.ok(e4Opt, "decision-wrap present");
+  assert.ok(parseMs(e4Opt) <= 240, "--opt interactive delay must be hard-capped <=240ms, got " + parseMs(e4Opt));
+  const lastContentChild = e4Msg.children.filter((c) => !c.classList.contains("msg-acts") && !c.classList.contains("decision-wrap")).slice(-1)[0];
+  e4Row.dispatch("animationend", { target: lastContentChild, animationName: "cm-ink-block" });
   assert.equal(e4Row.hasAttribute("data-enter"), false, "multi-block animationend must immediately strip data-enter");
-  assert.equal(e4Kids[0].style.getPropertyValue("--sibling-index"), "", "cleanup must remove inline --sibling-index");
+  assert.equal(e4Ul.hasAttribute("data-cm-list"), false, "cleanup must remove data-cm-list");
+  assert.equal(e4Lis[0].style.getPropertyValue("--cm-delay"), "", "cleanup must remove inline --cm-delay on li");
+  assert.equal(e4Msg.children[0].style.getPropertyValue("--sibling-index"), "", "cleanup must remove inline --sibling-index");
 
   // 4) In-place promote (pin/clap update on e4) -> ZERO replay
-  M.setSup({ router: { status: "idle", alive: true }, entries: [...baseEntries, e3, { ...e4, claps: 2 }], workers: [{ name: "w-lint", kind: "claude", status: "working" }], pending: [{ id: "e4", options: e4.options }], pinned: [{ id: "e4", role: "collie", summary: "s" }], earlier: true });
+  M.setSup({ router: { status: "idle", alive: true }, entries: [...baseEntries, e3, e3Long, { ...e4, claps: 2 }], workers: [{ name: "w-lint", kind: "claude", status: "working" }], pending: [{ id: "e4", options: e4.options }], pinned: [{ id: "e4", role: "collie", summary: "s" }], earlier: true });
   M.renderSuper();
   assert.equal(superThread._colliePatchStats.lastAnimated, 0, "promoteCollieNodeInPlace must never replay entry animation");
   assert.equal(e4Row.hasAttribute("data-enter"), false, "e4 must stay clean after in-place promote");
@@ -630,7 +743,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.equal(superThread._colliePatchStats.lastAnimated, 0, "pre-SSE render after POST /api/super/say must NOT replay user bubble");
   assert.strictEqual(superThread.lastElementChild, optUserRow, "pre-SSE promotion must reuse exact optimistic DOM node");
   const realUserId = "e" + saySeq;
-  const afterSendEntries = [...baseEntries, e3, e4, { id: realUserId, role: "user", text: "继续推进下一步", at: new Date().toISOString(), client_msg_id: sayCalls[0].client_msg_id }];
+  const afterSendEntries = [...baseEntries, e3, e3Long, e4, { id: realUserId, role: "user", text: "继续推进下一步", at: new Date().toISOString(), client_msg_id: sayCalls[0].client_msg_id }];
   M.setSup({ router: { status: "idle", alive: true }, entries: afterSendEntries, workers: [{ name: "w-lint", kind: "claude", status: "working" }], pending: [{ id: "e4", options: e4.options }], pinned: [], earlier: true });
   M.renderSuper();
   assert.equal(superThread._colliePatchStats.lastAnimated, 0, "promoting optimistic user bubble must NOT replay");
@@ -765,6 +878,191 @@ const mkEntry = (n, role, text, extra = {}) => ({
   M.handleClapClick("e2", clapBtn);
   assert.equal(clapNum.textContent, "3", "reduced-motion clap updates count cleanly");
   assert.equal(clapNum.hasAttribute("data-prev"), false, "reduced-motion clap skips odometer roll");
+
+  // 16) Reduced-motion live Collie reply -> 0 enter animation armed
+  scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  const e309 = mkEntry(309, "collie", "减动效模式下的单条回复。");
+  const entries16 = [...batchEntries, e304, e305, e306, e307, e308, e309];
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries16, workers: [{ name: "w-lint", kind: "claude", status: "blocked" }], pending: [], pinned: [], earlier: true });
+  M.renderSuper();
+  assert.equal(superThread._colliePatchStats.lastAnimated, 0, "prefers-reduced-motion must skip enter animations");
+  assert.equal(superThread.querySelectorAll("[data-enter]").length, 0, "zero data-enter attributes under reduced motion");
+  mockReducedMotion = false;
+
+  // 17) Super-tall Collie reply while at bottom -> smoothly brings reply TOP into view (preserves opening conclusion),
+  //     releases bottom-stick so later ticks do not yank to scrollHeight, and hands over immediately on user wheel/touch
+  scroller.scrollHeight = 4000;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 3300; // at bottom (4000 - 3300 - 700 = 0)
+  mockScrollToCalls = [];
+  const tallMd = Array.from({ length: 12 }, (_, i) => "第 " + (i + 1) + " 段详细分析内容，用于验证超屏长回复智能滚到新消息顶部保住首段结论。").join("\n\n");
+  const e310 = mkEntry(310, "collie", tallMd);
+  const origAppend = superThread.appendChild.bind(superThread);
+  superThread.appendChild = (node) => {
+    const out = origAppend(node);
+    if (superThread.querySelector('.msg[data-id="e310"]')) scroller.scrollHeight = 5200;
+    return out;
+  };
+  mockRectOverride = (node) => {
+    if (node === scroller) return { top: 56, bottom: 756, left: 0, right: 900, width: 900, height: 700 };
+    if (node.classList?.contains("say") && node.querySelector?.('.msg[data-id="e310"]')) {
+      return { top: 56 + (3980 - scroller.scrollTop), bottom: 56 + (5180 - scroller.scrollTop), left: 0, right: 900, width: 900, height: 1200 };
+    }
+    return null;
+  };
+  const entries17 = [...entries16, e310];
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries17, workers: [{ name: "w-lint", kind: "claude", status: "blocked" }], pending: [], pinned: [], earlier: true });
+  M.renderSuper();
+  superThread.appendChild = origAppend;
+  assert.ok(mockScrollToCalls.length >= 1, "super-tall reply must invoke smooth scrollTo");
+  const tallCall = mockScrollToCalls[mockScrollToCalls.length - 1];
+  assert.equal(tallCall.behavior, "smooth", "super-tall reply scroll must use smooth behavior");
+  assert.equal(tallCall.top, 3960, "super-tall reply must align msgTop - 20px (3960) instead of blasting to maxTop (4500)");
+  assert.equal(M.getStickBottom(), false, "super-tall reply must release bottom-stick so opening conclusion stays anchored");
+  // User wheel immediately cancels any active reveal scroll without fighting
+  scroller.dispatch("wheel", { deltaY: -40 });
+  assert.equal(M.isRevealScrollActive(), false, "wheel gesture must immediately take over control");
+  // Follow-up SSE tick while parked at tall reply top must NOT yank scrollTop to bottom (5200)
+  const parkedTop = scroller.scrollTop;
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries17, workers: [{ name: "w-lint", kind: "claude", status: "blocked" }], pending: [], pinned: [], earlier: true });
+  M.renderSuper();
+  assert.equal(scroller.scrollTop, parkedTop, "subsequent SSE tick must not yank tall reply away from top");
+  mockRectOverride = null;
+
+  // 18) P1 Semantic micro-status row (#super-working): bilingual, Collie-subject copy, in-place .wk-t swap,
+  //     active only on chat turns, immediately cleared on reply/idle
+  const wkEl = getEl("#super-working");
+  mockLang = "zh";
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "memory" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.hidden, false, "active chat turn shows #super-working");
+  assert.equal(wkEl.textContent, "Collie 在翻小本本…", "Chinese memory micro-status must keep concise Collie subject copy");
+  assert.equal(wkEl.getAttribute("role"), "status", "#super-working must expose ARIA status role");
+  const avatarNodeBefore = wkEl.querySelector(".avatar");
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "progress" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.textContent, "Collie 在当监工…", "Chinese progress micro-status updates cleanly");
+  assert.strictEqual(wkEl.querySelector(".avatar"), avatarNodeBefore, "micro-status text swap must update .wk-t in place without recreating avatar DOM");
+  const wkWrapEl = wkEl.querySelector(".wk-wrap");
+  assert.ok(wkWrapEl && wkWrapEl.classList.contains("is-swap"), "phrase swap must animate outer .wk-wrap (decoupled from .wk-t shimmer)");
+  assert.equal(wkEl.querySelector(".wk-t").classList.contains("is-swap"), false, ".wk-t must stay free of mask-based is-swap to avoid iOS Safari background-clip:text collision");
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "reading" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.textContent, "Collie 在啃资料…", "Chinese reading micro-status renders cleanly");
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "dispatch" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.textContent, "Collie 在摇人干活…", "Chinese dispatch micro-status renders cleanly");
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "replying" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.textContent, "Collie 在输入中…", "Chinese replying micro-status renders cleanly");
+  mockLang = "en";
+  for (const [act, want] of [
+    ["memory", "Collie is flipping through notes…"],
+    ["progress", "Collie is checking on the crew…"],
+    ["reading", "Collie is digging into details…"],
+    ["dispatch", "Collie is rounding up help…"],
+    ["replying", "Collie is typing…"],
+  ]) {
+    M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: act }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+    M.renderSuper({ immediate: true });
+    assert.equal(wkEl.textContent, want, "English " + act + " micro-status must match approved copy");
+  }
+  mockLang = "zh";
+  // Background turn must stay completely silent even if activity field were set
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "background", activity: "memory" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.hidden, true, "background turn must never show #super-working micro-status");
+  // Idle hides immediately
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "dispatch" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.textContent, "Collie 在摇人干活…", "dispatch micro-status renders cleanly");
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.hidden, true, "idle router immediately hides #super-working");
+
+  // 19) Mid-stream option collapse -> Pure GPU FLIP follow-up for visible siblings below
+  const e400 = mkEntry(400, "collie", "这版对外说明你更倾向哪种语气？", { options: ["克制简洁版", "补背景铺垫版", "更口语化一版"] });
+  const e401 = mkEntry(401, "user", "顺便帮我看下明天九点日程。");
+  const e402 = mkEntry(402, "collie", "已确认，明天九点提醒已经挂好。");
+  const e410 = mkEntry(410, "collie", "减动效对照用的中间选项。", { options: ["保留默认", "稍后再看"] });
+  const e411 = mkEntry(411, "user", "好的收到。");
+  const entries19 = [...entries17, e400, e401, e402, e410, e411];
+  M.setSup({
+    router: { status: "idle", alive: true },
+    entries: entries19,
+    workers: [],
+    pending: [{ id: "e400", options: e400.options }, { id: "e410", options: e410.options }],
+    pinned: [],
+    earlier: true,
+  });
+  M.renderSuper({ noEnterAnim: true });
+  scroller.scrollHeight = 5600;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 1200; // scrolled up (mid-stream, !nearBot)
+  const row400 = superThread.querySelector('.msg[data-id="e400"]').closest(".say");
+  const row401 = superThread.querySelector('.msg[data-id="e401"]').closest(".mine");
+  const row402 = superThread.querySelector('.msg[data-id="e402"]').closest(".say");
+  const row410 = superThread.querySelector('.msg[data-id="e410"]').closest(".say");
+  const row411 = superThread.querySelector('.msg[data-id="e411"]').closest(".mine");
+  const flipLog401 = [];
+  const orig401Style = row401.style;
+  let _t401 = "", _tr401 = "";
+  Object.defineProperty(orig401Style, "transform", {
+    configurable: true,
+    get() { return _t401; },
+    set(v) { _t401 = String(v); flipLog401.push({ prop: "transform", val: _t401, tr: _tr401 }); },
+  });
+  Object.defineProperty(orig401Style, "transition", {
+    configurable: true,
+    get() { return _tr401; },
+    set(v) { _tr401 = String(v); },
+  });
+  const is400Collapsed = () => !!row400.querySelector(".reply-receipt");
+  mockRectOverride = (node) => {
+    if (node === scroller) return { top: 56, bottom: 756, left: 0, right: 900, width: 900, height: 700 };
+    const shift = is400Collapsed() ? 80 : 0;
+    if (node.classList?.contains("decision-wrap") && row400.contains(node)) {
+      return { top: 200, bottom: 312, left: 40, right: 700, width: 660, height: 112 };
+    }
+    if (node.classList?.contains("reply-receipt") && row400.contains(node)) {
+      return { top: 200, bottom: 232, left: 40, right: 700, width: 660, height: 32 };
+    }
+    if (node === row400 || node.dataset?.id === "e400") return { top: 140, bottom: 312 - shift, left: 0, right: 900, width: 900, height: 172 - shift };
+    if (node === row401) return { top: 340 - shift, bottom: 392 - shift, left: 0, right: 900, width: 900, height: 52 };
+    if (node === row402) return { top: 420 - shift, bottom: 484 - shift, left: 0, right: 900, width: 900, height: 64 };
+    if (node === row410 || node.dataset?.id === "e410") return { top: 520 - shift, bottom: 640 - shift, left: 0, right: 900, width: 900, height: 120 };
+    if (node === row411) return { top: 660 - shift, bottom: 710 - shift, left: 0, right: 900, width: 900, height: 50 };
+    return null;
+  };
+  const opt400Btn = row400.querySelector('.reply-opt[data-opt="克制简洁版"]');
+  assert.ok(opt400Btn, "mid-stream option button present");
+  await M.handleQuickOptionClick({ target: opt400Btn, preventDefault() {} });
+  assert.ok(is400Collapsed(), "mid-stream option card collapsed into .reply-receipt");
+  assert.equal(row401.dataset.cmFlip, "1", "following sibling e401 marked active for FLIP");
+  assert.equal(row402.dataset.cmFlip, "1", "following sibling e402 marked active for FLIP");
+  const invertHit = flipLog401.find((x) => x.val === "translate3d(0, 80.00px, 0)" && x.tr === "none");
+  const playHit = flipLog401.find((x) => x.val === "translate3d(0, 0, 0)" && x.tr === "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)");
+  assert.ok(invertHit, "FLIP must invert following sibling with translate3d(0, 80.00px, 0) and transition: none");
+  assert.ok(playHit, "FLIP must play following sibling to translate3d(0, 0, 0) over 240ms cubic-bezier(0.22, 1, 0.36, 1)");
+  row401.dispatch("transitionend", { target: row401, propertyName: "transform" });
+  assert.equal(row401.style.transform, "", "transitionend must strip inline transform");
+  assert.equal(row401.style.transition, "", "transitionend must strip inline transition");
+  assert.equal(row401.dataset.cmFlip, undefined, "transitionend must clear data-cm-flip");
+  // Route park cleans any still-running FLIP marks
+  M.setCollieParked(true);
+  assert.equal(row402.dataset.cmFlip, undefined, "parking #v-collie must clear in-flight FLIP marks");
+  assert.equal(row402.style.transform, "", "parking #v-collie must strip in-flight inline transform");
+  M.setCollieParked(false);
+
+  // 19b) Reduced motion skips mid-stream option FLIP completely
+  mockReducedMotion = true;
+  const opt410Btn = row410.querySelector('.reply-opt[data-opt="保留默认"]');
+  assert.ok(opt410Btn, "e410 option button present");
+  await M.handleQuickOptionClick({ target: opt410Btn, preventDefault() {} });
+  assert.equal(row411.dataset.cmFlip, undefined, "prefers-reduced-motion must skip option-collapse FLIP");
+  assert.equal(row411.style.transform, "", "prefers-reduced-motion must leave transform empty");
+  mockReducedMotion = false;
+  mockRectOverride = null;
 
   console.log("OK: all chat motion contracts & runtime tests passed");
   process.exit(0);

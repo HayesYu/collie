@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -876,5 +877,859 @@ func TestLocalPluginManagedLegacyFilesDuplicateWarning(t *testing.T) {
 		if p.Name() == "managed-git" {
 			t.Fatalf("disabled provider plugin managed-git must not resurrect from legacy providers/")
 		}
+	}
+}
+
+func TestLocalPluginWebURLValidation(t *testing.T) {
+	t.Parallel()
+
+	goodCases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"http://127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"http://localhost:3000/dashboard?tab=1#live", "http://localhost:3000/dashboard?tab=1#live"},
+		{"https://dashboard.example.com/app", "https://dashboard.example.com/app"},
+		{"HTTP://localhost:9000/ui", "http://localhost:9000/ui"},
+		{"HTTPS://Example.com/A%20B", "https://Example.com/A%20B"},
+		{"http://[::1]:8080/", "http://[::1]:8080/"},
+	}
+	for _, tc := range goodCases {
+		got, err := validatePluginWebURL(tc.in)
+		if err != nil {
+			t.Fatalf("validatePluginWebURL(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("validatePluginWebURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	badCases := []string{
+		"javascript:alert(1)",
+		"  JavaScript:alert(document.cookie)",
+		"java\tscript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"file:///etc/passwd",
+		"vbscript:msgbox(1)",
+		"//evil.example.com/path",
+		"/relative/path",
+		"http:evil.example.com",
+		"http://",
+		"http://:8080",
+		"https://user:pass@example.com/",
+		"https://example.com/a\nb",
+		"https://example.com/a b",
+	}
+	for _, raw := range badCases {
+		if got, err := validatePluginWebURL(raw); err == nil {
+			t.Fatalf("validatePluginWebURL(%q) expected error, got %q", raw, got)
+		}
+	}
+
+	// Verify validateLocalPluginManifest accepts valid web_url and rejects malicious schemes.
+	base := LocalPluginManifest{
+		ID:          "web-url-demo",
+		Name:        "Web URL Demo",
+		Description: "Plugin with optional web_url.",
+		Kind:        "service",
+		Version:     "1.0.0",
+		WebURL:      "HTTPS://localhost:8443/panel",
+	}
+	if err := validateLocalPluginManifest(&base, "web-url-demo"); err != nil {
+		t.Fatalf("valid web_url manifest rejected: %v", err)
+	}
+	if base.WebURL != "https://localhost:8443/panel" {
+		t.Fatalf("normalized web_url = %q, want %q", base.WebURL, "https://localhost:8443/panel")
+	}
+
+	for _, bad := range []string{"javascript:alert(1)", "data:text/html,hi", "file:///tmp/x"} {
+		badMF := base
+		badMF.WebURL = bad
+		if err := validateLocalPluginManifest(&badMF, "web-url-demo"); err == nil {
+			t.Fatalf("manifest with web_url=%q must be rejected", bad)
+		}
+	}
+}
+
+func TestLocalPluginWebURLAPIAndDynamicOverride(t *testing.T) {
+	t.Parallel()
+	s, _, collieDir := newTestPluginServer(t)
+	h := s.Routes()
+
+	writeManifest := func(id, body string, mode os.FileMode) string {
+		t.Helper()
+		dir := filepath.Join(collieDir, "plugins", id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "plugin.json")
+		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// 1) Static valid https web_url from plugin.json
+	writeManifest("static-https", `{
+		"id": "static-https",
+		"name": "Static HTTPS",
+		"description": "Plugin with static https web_url",
+		"kind": "service",
+		"version": "1.0.0",
+		"web_url": "https://dashboard.example.com/app"
+	}`, 0o644)
+
+	// 2) Dynamic override from status_cmd overrides manifest web_url
+	dynDir := writeManifest("dynamic-http", `{
+		"id": "dynamic-http",
+		"name": "Dynamic HTTP",
+		"description": "Plugin with dynamic web_url override",
+		"kind": "service",
+		"version": "1.0.0",
+		"web_url": "http://127.0.0.1:8000",
+		"status_cmd": ["${PLUGIN_DIR}/ctl.sh"]
+	}`, 0o644)
+	writeTestExecutable(t, filepath.Join(dynDir, "ctl.sh"),
+		"#!/bin/sh\nprintf '{\"state\":\"running\",\"summary\":\"listening :9123\",\"web_url\":\"http://127.0.0.1:9123/panel\"}\\n'\nexit 0\n")
+
+	// 3) Dynamic-only web_url (manifest has none)
+	dynOnlyDir := writeManifest("dynamic-only", `{
+		"id": "dynamic-only",
+		"name": "Dynamic Only",
+		"description": "Plugin with status_cmd web_url only",
+		"kind": "service",
+		"version": "1.0.0",
+		"status_cmd": ["${PLUGIN_DIR}/ctl.sh"]
+	}`, 0o644)
+	writeTestExecutable(t, filepath.Join(dynOnlyDir, "ctl.sh"),
+		"#!/bin/sh\nprintf '{\"state\":\"running\",\"web_url\":\"http://localhost:4567\"}\\n'\nexit 0\n")
+
+	// 4) Malicious status_cmd web_url without fallback must be dropped completely
+	evilDynDir := writeManifest("dynamic-evil", `{
+		"id": "dynamic-evil",
+		"name": "Dynamic Evil",
+		"description": "Plugin emitting javascript: web_url from status_cmd",
+		"kind": "service",
+		"version": "1.0.0",
+		"status_cmd": ["${PLUGIN_DIR}/ctl.sh"]
+	}`, 0o644)
+	writeTestExecutable(t, filepath.Join(evilDynDir, "ctl.sh"),
+		"#!/bin/sh\nprintf '{\"state\":\"running\",\"web_url\":\"javascript:alert(1)\"}\\n'\nexit 0\n")
+
+	// 5) Malicious status_cmd web_url with valid manifest fallback keeps validated manifest URL
+	evilFallbackDir := writeManifest("dynamic-evil-fb", `{
+		"id": "dynamic-evil-fb",
+		"name": "Dynamic Evil Fallback",
+		"description": "Plugin emitting data: web_url with valid static fallback",
+		"kind": "service",
+		"version": "1.0.0",
+		"web_url": "https://safe.example.com/ui",
+		"status_cmd": ["${PLUGIN_DIR}/ctl.sh"]
+	}`, 0o644)
+	writeTestExecutable(t, filepath.Join(evilFallbackDir, "ctl.sh"),
+		"#!/bin/sh\nprintf '{\"state\":\"running\",\"web_url\":\"data:text/html,<script>alert(1)</script>\"}\\n'\nexit 0\n")
+
+	// 6) Malicious manifest web_url fails validation and is rejected into load errors
+	writeManifest("manifest-evil", `{
+		"id": "manifest-evil",
+		"name": "Manifest Evil",
+		"description": "Plugin declaring javascript: in plugin.json",
+		"kind": "service",
+		"version": "1.0.0",
+		"web_url": "javascript:alert(1)"
+	}`, 0o644)
+
+	// 7) No web_url at all
+	writeManifest("plain-plugin", `{
+		"id": "plain-plugin",
+		"name": "Plain Plugin",
+		"description": "Plugin without web_url",
+		"kind": "service",
+		"version": "1.0.0"
+	}`, 0o644)
+
+	// 8) World-writable manifest suppresses web_url exposure
+	writeManifest("unsafe-perm-web", `{
+		"id": "unsafe-perm-web",
+		"name": "Unsafe Perm Web",
+		"description": "World-writable manifest should suppress web_url",
+		"kind": "service",
+		"version": "1.0.0",
+		"web_url": "https://untrusted.example.com"
+	}`, 0o666)
+
+	rec := doPluginReq(t, h, "GET", "/api/super/plugins?refresh=1", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/super/plugins status %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var listResp LocalPluginsListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+
+	byID := map[string]LocalPluginView{}
+	for _, p := range listResp.Plugins {
+		byID[p.ID] = p
+	}
+
+	wantURLs := map[string]string{
+		"static-https":    "https://dashboard.example.com/app",
+		"dynamic-http":    "http://127.0.0.1:9123/panel",
+		"dynamic-only":    "http://localhost:4567",
+		"dynamic-evil":    "",
+		"dynamic-evil-fb": "https://safe.example.com/ui",
+		"plain-plugin":    "",
+		"unsafe-perm-web": "",
+	}
+	for id, want := range wantURLs {
+		p, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing plugin %q in response (plugins=%+v, errors=%+v)", id, listResp.Plugins, listResp.Errors)
+		}
+		if p.WebURL != want {
+			t.Fatalf("plugin %q WebURL = %q, want %q", id, p.WebURL, want)
+		}
+	}
+	if _, leaked := byID["manifest-evil"]; leaked {
+		t.Fatalf("manifest-evil with javascript: web_url must not load into plugins list")
+	}
+	foundEvilErr := false
+	for _, e := range listResp.Errors {
+		if e.ID == "manifest-evil" && strings.Contains(e.Error, "web_url") {
+			foundEvilErr = true
+			break
+		}
+	}
+	if !foundEvilErr {
+		t.Fatalf("expected load error for manifest-evil mentioning web_url, got %+v", listResp.Errors)
+	}
+
+	// Ensure omitempty keeps plain-plugin JSON free of "web_url"
+	rawPluginBytes, err := json.Marshal(byID["plain-plugin"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawPluginBytes), `"web_url"`) {
+		t.Fatalf("plain-plugin JSON must omit empty web_url, got %s", string(rawPluginBytes))
+	}
+
+	// Security Diff tracks web_url added / changed / removed
+	oldMF := LocalPluginManifest{ID: "diff-web", Name: "Diff Web", Description: "d", Kind: "service", Version: "1.0.0"}
+	addedMF := oldMF
+	addedMF.WebURL = "http://127.0.0.1:8080"
+	dAdd := s.sup.plugins.computePluginManifestDiff(&oldMF, &addedMF)
+	if !dAdd.HasChanges || len(dAdd.Changes) != 1 || dAdd.Changes[0].Field != "web_url" || dAdd.Changes[0].Category != "web_url_added" {
+		t.Fatalf("expected web_url_added diff, got %+v", dAdd)
+	}
+
+	changedMF := addedMF
+	changedMF.WebURL = "https://dashboard.example.com"
+	dChg := s.sup.plugins.computePluginManifestDiff(&addedMF, &changedMF)
+	if !dChg.HasChanges || len(dChg.Changes) != 1 || dChg.Changes[0].Field != "web_url" || dChg.Changes[0].Category != "web_url_changed" || dChg.Changes[0].Severity != "medium" {
+		t.Fatalf("expected medium web_url_changed diff, got %+v", dChg)
+	}
+
+	dRem := s.sup.plugins.computePluginManifestDiff(&changedMF, &oldMF)
+	if !dRem.HasChanges || len(dRem.Changes) != 1 || dRem.Changes[0].Field != "web_url" || dRem.Changes[0].Category != "web_url_removed" {
+		t.Fatalf("expected web_url_removed diff, got %+v", dRem)
+	}
+}
+
+func TestLocalPluginWebURLWebSyncContract(t *testing.T) {
+	t.Parallel()
+	root := filepath.Join("..", "..")
+	read := func(rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(b)
+	}
+
+	for _, p := range []string{"web/app.js", "docs/demo/app.js"} {
+		src := read(p)
+		for _, want := range []string{
+			`function pluginCanOpenWeb(p)`,
+			`pluginCanOpenWeb(p)`,
+			`parseSafeExternalUrl(p.web_url)`,
+			`class="int-web-link"`,
+			`class="btn small plg-web-btn"`,
+			`target="_blank" rel="noopener noreferrer"`,
+			`tx("plg.openWeb"`,
+			`tx("plg.openWebAria"`,
+		} {
+			if !strings.Contains(src, want) {
+				t.Errorf("%s missing %q", p, want)
+			}
+		}
+		if strings.Contains(src, "const pluginCanOpenWeb") || strings.Contains(src, "let pluginCanOpenWeb") {
+			t.Errorf("%s must declare pluginCanOpenWeb as a hoisted function to avoid TDZ", p)
+		}
+	}
+
+	for _, p := range []string{"web/app.css", "docs/demo/app.css"} {
+		src := read(p)
+		for _, want := range []string{
+			`.int-foot-acts`,
+			`.int-web-link`,
+			`#v-auto .int-web-link`,
+		} {
+			if !strings.Contains(src, want) {
+				t.Errorf("%s missing %q", p, want)
+			}
+		}
+	}
+
+	webI18n := read("web/i18n.js")
+	demoI18n := read("docs/demo/i18n.js")
+	if webI18n != demoI18n {
+		t.Errorf("docs/demo/i18n.js is out of sync with web/i18n.js")
+	}
+	for _, want := range []string{
+		`"plg.openWeb": "打开 ↗"`,
+		`"plg.openWeb": "Open ↗"`,
+		`"plg.openWebAria":`,
+	} {
+		if !strings.Contains(webI18n, want) {
+			t.Errorf("web/i18n.js missing %q", want)
+		}
+	}
+}
+
+func TestLocalPluginStoppedStateKeepsWebURLAndDisabledFallback(t *testing.T) {
+	t.Parallel()
+	s, _, collieDir := newTestPluginServer(t)
+	h := s.Routes()
+
+	// 1) Service plugin with static + dynamic web_url: API keeps web_url across
+	//    stopped <-> running transitions (so CLI `collie plugin info` & dynamic
+	//    override remain intact) while state/enabled accurately reflect runtime.
+	svcDir := filepath.Join(collieDir, "plugins", "svc-web")
+	stateFile := filepath.Join(svcDir, "running.flag")
+	ctlPath := filepath.Join(svcDir, "ctl.sh")
+	writeTestExecutable(t, ctlPath, `#!/bin/sh
+STATE_FILE="`+stateFile+`"
+case "$1" in
+  status)
+    if [ -f "$STATE_FILE" ]; then
+      printf '{"state":"running","summary":"listening :9234","web_url":"http://127.0.0.1:9234/live"}\n'
+      exit 0
+    fi
+    printf '{"state":"stopped","summary":"stopped"}\n'
+    exit 3
+    ;;
+  start)
+    touch "$STATE_FILE"
+    exit 0
+    ;;
+  stop)
+    rm -f "$STATE_FILE"
+    exit 0
+    ;;
+esac
+exit 1
+`)
+	svcMF := `{
+		"id": "svc-web",
+		"name": "Service Web",
+		"description": "Service plugin with static and dynamic web_url",
+		"kind": "service",
+		"version": "1.0.0",
+		"web_url": "http://127.0.0.1:9000/default",
+		"status_cmd": ["${PLUGIN_DIR}/ctl.sh", "status"],
+		"start_cmd": ["${PLUGIN_DIR}/ctl.sh", "start"],
+		"stop_cmd": ["${PLUGIN_DIR}/ctl.sh", "stop"]
+	}`
+	if err := os.WriteFile(filepath.Join(svcDir, "plugin.json"), []byte(svcMF), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Non-service bridge plugin with start/stop commands and NO status_cmd:
+	//    stopping it must report state="disabled" and enabled=false (not "connected").
+	brDir := filepath.Join(collieDir, "plugins", "bridge-ctl")
+	brCtl := filepath.Join(brDir, "ctl.sh")
+	writeTestExecutable(t, brCtl, "#!/bin/sh\nexit 0\n")
+	brMF := `{
+		"id": "bridge-ctl",
+		"name": "Bridge Ctl",
+		"description": "Bridge plugin with start/stop and no status_cmd",
+		"kind": "bridge",
+		"version": "1.0.0",
+		"web_url": "https://bridge.example.com/panel",
+		"start_cmd": ["${PLUGIN_DIR}/ctl.sh", "start"],
+		"stop_cmd": ["${PLUGIN_DIR}/ctl.sh", "stop"]
+	}`
+	if err := os.WriteFile(filepath.Join(brDir, "plugin.json"), []byte(brMF), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	getMap := func() map[string]LocalPluginView {
+		t.Helper()
+		rec := doPluginReq(t, h, "GET", "/api/super/plugins?refresh=1", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/super/plugins -> %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp LocalPluginsListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]LocalPluginView, len(resp.Plugins))
+		for _, p := range resp.Plugins {
+			out[p.ID] = p
+		}
+		return out
+	}
+
+	// Initially stopped service keeps static web_url in API payload.
+	byID := getMap()
+	svc := byID["svc-web"]
+	if svc.State != "disabled" || svc.Enabled || svc.WebURL != "http://127.0.0.1:9000/default" {
+		t.Fatalf("initial stopped svc-web = %+v, want state=disabled enabled=false web_url=http://127.0.0.1:9000/default", svc)
+	}
+
+	// Starting service flips to connected and surfaces dynamic web_url override.
+	rec := doPluginReq(t, h, "POST", "/api/super/plugins/svc-web/action", map[string]any{"action": "start"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start svc-web -> %d: %s", rec.Code, rec.Body.String())
+	}
+	var actResp struct {
+		Plugin LocalPluginView `json:"plugin"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actResp); err != nil {
+		t.Fatal(err)
+	}
+	if actResp.Plugin.State != "connected" || !actResp.Plugin.Enabled || actResp.Plugin.WebURL != "http://127.0.0.1:9234/live" {
+		t.Fatalf("started svc-web = %+v, want connected + dynamic web_url", actResp.Plugin)
+	}
+
+	// Stopping service flips back to disabled while still returning manifest web_url.
+	rec = doPluginReq(t, h, "POST", "/api/super/plugins/svc-web/action", map[string]any{"action": "stop"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stop svc-web -> %d: %s", rec.Code, rec.Body.String())
+	}
+	actResp.Plugin = LocalPluginView{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actResp); err != nil {
+		t.Fatal(err)
+	}
+	if actResp.Plugin.State != "disabled" || actResp.Plugin.Enabled || actResp.Plugin.WebURL != "http://127.0.0.1:9000/default" {
+		t.Fatalf("stopped svc-web = %+v, want disabled + static web_url", actResp.Plugin)
+	}
+
+	// Bridge without status_cmd: stop -> state="disabled", enabled=false; start -> connected, enabled=true.
+	rec = doPluginReq(t, h, "POST", "/api/super/plugins/bridge-ctl/action", map[string]any{"action": "stop"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stop bridge-ctl -> %d: %s", rec.Code, rec.Body.String())
+	}
+	actResp.Plugin = LocalPluginView{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actResp); err != nil {
+		t.Fatal(err)
+	}
+	if actResp.Plugin.State != "disabled" || actResp.Plugin.Enabled || actResp.Plugin.WebURL != "https://bridge.example.com/panel" {
+		t.Fatalf("stopped bridge-ctl = %+v, want state=disabled enabled=false with web_url preserved", actResp.Plugin)
+	}
+
+	rec = doPluginReq(t, h, "POST", "/api/super/plugins/bridge-ctl/action", map[string]any{"action": "start"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start bridge-ctl -> %d: %s", rec.Code, rec.Body.String())
+	}
+	actResp.Plugin = LocalPluginView{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actResp); err != nil {
+		t.Fatal(err)
+	}
+	if actResp.Plugin.State != "connected" || !actResp.Plugin.Enabled || actResp.Plugin.WebURL != "https://bridge.example.com/panel" {
+		t.Fatalf("started bridge-ctl = %+v, want state=connected enabled=true with web_url", actResp.Plugin)
+	}
+}
+
+func TestLocalPluginWebOpenVisibilityVM(t *testing.T) {
+	t.Parallel()
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	root := filepath.Join("..", "..")
+	jsTest := `
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert/strict");
+
+const rootDir = process.argv[1];
+const i18nSrc = fs.readFileSync(path.join(rootDir, "web", "i18n.js"), "utf8");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => c && set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+    contains: (c) => set.has(c),
+    toString: () => [...set].join(" "),
+  };
+}
+
+function makeEl(id = "", tagName = "DIV") {
+  const listeners = new Map();
+  const attrs = new Map();
+  const styles = new Map();
+  const el = {
+    id, tagName, localName: tagName.toLowerCase(), nodeType: 1,
+    hidden: false, inert: false, disabled: false, value: "", open: false, tabIndex: 0,
+    textContent: "", innerHTML: "", className: "", title: "", href: "",
+    scrollTop: 0, scrollHeight: 800, clientHeight: 600, scrollWidth: 800, clientWidth: 1140,
+    offsetWidth: 300, offsetHeight: 60, offsetParent: {}, isConnected: true, children: [], dataset: {},
+    classList: makeClassList(),
+    style: {
+      transform: "", opacity: "", transition: "", width: "",
+      setProperty(k, v) { styles.set(k, String(v)); },
+      getPropertyValue(k) { return styles.get(k) || ""; },
+      removeProperty(k) { styles.delete(k); },
+    },
+    _qs: {}, _qsa: {},
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+    removeEventListener(t, fn) { const l = listeners.get(t); if (l) listeners.set(t, l.filter((f) => f !== fn)); },
+    querySelector(sel) {
+      if (sel.includes("[open]")) return null;
+      if (!el._qs[sel]) el._qs[sel] = makeEl(sel);
+      return el._qs[sel];
+    },
+    querySelectorAll(sel) { return el._qsa[sel] || []; },
+    closest() { return null; },
+    contains(n) { return n === el; },
+    matches() { return false; },
+    focus() {}, blur() {},
+    append() {}, appendChild(c) { return c; }, removeChild(c) { return c; }, remove() {},
+    getBoundingClientRect() { return { top: 0, left: 0, right: 300, bottom: 600, width: 300, height: 600 }; },
+  };
+  return el;
+}
+
+async function runSuite(label, appRelPath) {
+  const source = fs.readFileSync(path.join(rootDir, appRelPath), "utf8");
+  const marker = "  boot();\n})();";
+  assert.ok(source.includes(marker), label + ": boot marker not found");
+
+  const storage = new Map();
+  const bySel = new Map();
+  function getEl(sel) {
+    if (!bySel.has(sel)) {
+      const id = sel.startsWith("#") ? sel.slice(1) : sel;
+      const el = makeEl(id);
+      el.parentElement = makeEl(id + ":parent");
+      bySel.set(sel, el);
+    }
+    return bySel.get(sel);
+  }
+  const doc = {
+    documentElement: makeEl("html", "HTML"),
+    body: makeEl("body", "BODY"),
+    hidden: false, activeElement: null, hasFocus: () => true,
+    createElement: (tag) => makeEl(tag, tag.toUpperCase()),
+    createDocumentFragment: () => makeEl("frag", "FRAGMENT"),
+    getElementById: (id) => getEl("#" + id),
+    querySelector: (sel) => (sel === "dialog[open]" ? null : getEl(sel)),
+    querySelectorAll: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+
+  let fetchHandler = async () => ({ ok: true, status: 200, headers: { get() { return ""; } }, json: async () => ({ ok: true }), text: async () => "{}" });
+  const ctx = {
+    console, Math, Date, JSON, Set, Map, RegExp, Error, TypeError, ReferenceError, Promise, URL, URLSearchParams,
+    Object, Array, Number, String, Boolean, Symbol, BigInt,
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, queueMicrotask,
+    requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+    structuredClone: (v) => JSON.parse(JSON.stringify(v)),
+    document: doc,
+    location: { hash: "#/auto", origin: "http://127.0.0.1:18788", href: "http://127.0.0.1:18788/#/auto", pathname: "/", search: "" },
+    history: { state: null, pushState() {}, replaceState() {}, back() {} },
+    navigator: { platform: "Linux", userAgent: "NodeTest", language: "zh-CN", languages: ["zh-CN"], maxTouchPoints: 0, clipboard: { writeText: async () => {} } },
+    isSecureContext: true, innerWidth: 1440, innerHeight: 900,
+    scrollY: 0, scrollX: 0, scrollTo() {},
+    visualViewport: { width: 1440, height: 900, offsetTop: 0, scale: 1, addEventListener() {}, removeEventListener() {} },
+    CSS: { escape: (s) => String(s), supports: () => true },
+    HTMLDialogElement: { prototype: {} },
+    Blob, Uint8Array, Uint16Array, Uint32Array, TextEncoder, TextDecoder, atob, btoa, AbortController,
+    crypto: { randomUUID: () => "plg-open-test-uuid" },
+    performance: { now: () => 0 },
+    Event: class Event { constructor(t) { this.type = t; } },
+    CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d && d.detail; } },
+    MouseEvent: class MouseEvent extends Event { constructor(t, d) { super(t); Object.assign(this, d || {}); } },
+    ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    IntersectionObserver: class { observe() {} disconnect() {} unobserve() {} },
+    EventSource: class { addEventListener() {} close() {} },
+    Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+    localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    matchMedia: () => ({ matches: false, media: "", onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    getSelection: () => ({ isCollapsed: true, toString: () => "" }),
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+    fetch: (url, opts) => fetchHandler(url, opts),
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  vm.runInNewContext(i18nSrc, ctx, { filename: "i18n.js" });
+  const hook = [
+    "  globalThis.__plg = {",
+    "    pluginCanOpenWeb,",
+    "    integrationsHTML,",
+    "    togglePluginCard,",
+    "    openPluginModal,",
+    "    renderPluginModal,",
+    "    setViewState: (v, tab, ip, pp, gp) => { view = v; autoTab = tab; intPayload = ip; peersPayload = pp; pluginsPayload = gp; },",
+    "    getPluginsPayload: () => pluginsPayload,",
+    "    getDraft: () => intModalDraft,",
+    "  };",
+    "})();",
+  ].join("\n");
+  vm.runInNewContext(source.replace(marker, hook), ctx, { filename: label });
+
+  const H = ctx.__plg;
+  assert.equal(typeof H.pluginCanOpenWeb, "function", label + ": pluginCanOpenWeb must exist");
+
+  // 1. Unit matrix for pluginCanOpenWeb(p)
+  const url = "http://127.0.0.1:9123/ui";
+  assert.equal(H.pluginCanOpenWeb(null), false, label + ": null plugin");
+  assert.equal(H.pluginCanOpenWeb({ kind: "service", state: "connected", enabled: true, web_url: "" }), false, label + ": empty url");
+  assert.equal(H.pluginCanOpenWeb({ kind: "service", state: "connected", enabled: true, web_url: "javascript:alert(1)" }), false, label + ": javascript url");
+
+  // service plugins (or capabilities.start): connected ONLY
+  for (const st of ["disabled", "error", "connecting", "unconfigured", ""]) {
+    assert.equal(
+      H.pluginCanOpenWeb({ kind: "service", state: st, enabled: st === "error", capabilities: { start: true, stop: true, toggle: true }, web_url: url }),
+      false,
+      label + ": service in state=" + st + " must hide open button"
+    );
+  }
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "service", state: "connected", enabled: true, capabilities: { start: true, stop: true, toggle: true }, web_url: url }),
+    true,
+    label + ": connected service must show open button"
+  );
+  // non-service with capabilities.start behaves like service
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: false, state: "disabled", enabled: true, capabilities: { start: true, toggle: true }, web_url: url }),
+    false,
+    label + ": startable provider when stopped must hide open button"
+  );
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: false, state: "error", enabled: true, capabilities: { start: true, toggle: true }, web_url: url }),
+    false,
+    label + ": startable provider in error must hide open button"
+  );
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: false, state: "connected", enabled: true, capabilities: { start: true, toggle: true }, web_url: url }),
+    true,
+    label + ": startable provider when connected must show open button"
+  );
+
+  // toggleable non-service (!readonly && capabilities.toggle): enabled === true && state !== "disabled"
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: false, state: "connected", enabled: true, capabilities: { toggle: true }, web_url: url }),
+    true,
+    label + ": enabled toggleable provider must show open button"
+  );
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: false, state: "disabled", enabled: false, capabilities: { toggle: true }, web_url: url }),
+    false,
+    label + ": disabled toggleable provider must hide open button"
+  );
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: false, state: "connected", enabled: false, capabilities: { toggle: true }, web_url: url }),
+    false,
+    label + ": toggleable provider with enabled=false must hide open button"
+  );
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "bridge", readonly: false, state: "disabled", enabled: true, capabilities: { toggle: true }, web_url: url }),
+    false,
+    label + ": toggleable bridge with state=disabled must hide open button"
+  );
+
+  // readonly non-service: state !== "disabled" && valid webHref
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: true, state: "connected", enabled: true, capabilities: {}, web_url: url }),
+    true,
+    label + ": readonly connected provider must show open button"
+  );
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: true, state: "unconfigured", enabled: false, capabilities: {}, web_url: url }),
+    true,
+    label + ": readonly non-disabled provider must show open button"
+  );
+  assert.equal(
+    H.pluginCanOpenWeb({ kind: "provider", readonly: true, state: "disabled", enabled: false, capabilities: {}, web_url: url }),
+    false,
+    label + ": readonly disabled provider must hide open button"
+  );
+
+  // 2. Card rendering in integrationsHTML
+  const cardById = (html, id) => {
+    const start = html.indexOf("data-plugin-card=\"" + id + "\"");
+    assert.ok(start >= 0, label + ": missing card for " + id);
+    const end = html.indexOf("</article>", start);
+    return html.slice(start, end);
+  };
+  const plugins = [
+    { id: "svc-stop", name: "Svc Stop", kind: "service", state: "disabled", enabled: false, web_url: "http://127.0.0.1:9001", capabilities: { start: true, stop: true, toggle: true } },
+    { id: "svc-err", name: "Svc Err", kind: "service", state: "error", enabled: true, web_url: "http://127.0.0.1:9002", capabilities: { start: true, stop: true, toggle: true } },
+    { id: "svc-conn", name: "Svc Conn", kind: "service", state: "connecting", enabled: true, web_url: "http://127.0.0.1:9003", capabilities: { start: true, stop: true, toggle: true } },
+    { id: "svc-run", name: "Svc Run", kind: "service", state: "connected", enabled: true, web_url: "http://127.0.0.1:9004/app", capabilities: { start: true, stop: true, toggle: true } },
+    { id: "prov-off", name: "Prov Off", kind: "provider", readonly: false, state: "disabled", enabled: false, web_url: "https://git.example.com/off", capabilities: { toggle: true } },
+    { id: "prov-on", name: "Prov On", kind: "provider", readonly: false, state: "connected", enabled: true, web_url: "https://git.example.com/on", capabilities: { toggle: true } },
+    { id: "ro-on", name: "RO On", kind: "provider", readonly: true, state: "connected", enabled: true, web_url: "https://ro.example.com/on", capabilities: {} },
+    { id: "ro-off", name: "RO Off", kind: "provider", readonly: true, state: "disabled", enabled: false, web_url: "https://ro.example.com/off", capabilities: {} },
+  ];
+  const gridHtml = H.integrationsHTML({ integrations: [], notify: {} }, { peers: [] }, { plugins, errors: [] });
+  for (const hiddenId of ["svc-stop", "svc-err", "svc-conn", "prov-off", "ro-off"]) {
+    assert.ok(!cardById(gridHtml, hiddenId).includes("int-web-link"), label + ": card " + hiddenId + " must NOT render int-web-link");
+  }
+  for (const [shownId, wantHref] of [
+    ["svc-run", "http://127.0.0.1:9004/app"],
+    ["prov-on", "https://git.example.com/on"],
+    ["ro-on", "https://ro.example.com/on"],
+  ]) {
+    const chunk = cardById(gridHtml, shownId);
+    assert.ok(chunk.includes("int-web-link"), label + ": card " + shownId + " must render int-web-link");
+    assert.ok(chunk.includes("href=\"" + wantHref + "\""), label + ": card " + shownId + " href mismatch");
+  }
+
+  // 3. Modal overview + live Start / Stop refresh (card & modal both update immediately)
+  let serverSvc = {
+    id: "live-svc", name: "Live Svc", kind: "service", version: "1.0.0",
+    state: "disabled", enabled: false, web_url: "http://127.0.0.1:9123/ui",
+    capabilities: { start: true, stop: true, restart: true, check: true, toggle: true },
+  };
+  let serverProv = {
+    id: "live-prov", name: "Live Prov", kind: "provider", version: "1.0.0", readonly: false,
+    state: "disabled", enabled: false, web_url: "https://prov.example.com/panel",
+    capabilities: { check: true, toggle: true },
+  };
+  const intState = { integrations: [], notify: {} };
+  const peersState = { peers: [] };
+  H.setViewState("auto", "integrations", intState, peersState, { plugins: [structuredClone(serverSvc), structuredClone(serverProv)], errors: [] });
+
+  let resolveAction = null;
+  fetchHandler = async (reqUrl, opts = {}) => {
+    const u = String(reqUrl);
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    if (u.includes("/api/super/plugins/live-svc/action")) {
+      return await new Promise((resolve) => {
+        resolveAction = () => {
+          if (body.action === "start") serverSvc = { ...serverSvc, state: "connected", enabled: true };
+          else if (body.action === "stop") serverSvc = { ...serverSvc, state: "disabled", enabled: false };
+          resolve({ ok: true, status: 200, headers: { get() { return ""; } }, json: async () => ({ ok: true, plugin: structuredClone(serverSvc) }) });
+        };
+      });
+    }
+    if (u.includes("/api/super/plugins/live-prov/action")) {
+      if (body.action === "start") serverProv = { ...serverProv, state: "connected", enabled: true };
+      else if (body.action === "stop") serverProv = { ...serverProv, state: "disabled", enabled: false };
+      return { ok: true, status: 200, headers: { get() { return ""; } }, json: async () => ({ ok: true, plugin: structuredClone(serverProv) }) };
+    }
+    if (u.includes("/api/super/plugins")) {
+      return { ok: true, status: 200, headers: { get() { return ""; } }, json: async () => ({ plugins: [structuredClone(serverSvc), structuredClone(serverProv)], errors: [] }) };
+    }
+    return { ok: true, status: 200, headers: { get() { return ""; } }, json: async () => ({ ok: true }) };
+  };
+
+  // Stopped service modal initially hides plg-web-btn
+  H.openPluginModal("live-svc", "overview");
+  const modalBody = getEl("#int-modal-body");
+  const autoBody = getEl("#auto-body");
+  assert.ok(!modalBody.innerHTML.includes("plg-web-btn"), label + ": stopped service modal must hide plg-web-btn");
+  assert.ok(modalBody.innerHTML.includes("data-plg-act=\"start\""), label + ": stopped service modal must show start action");
+
+  // Click Start -> stays hidden while busy -> appears in modal & card after action completes
+  const startClick = modalBody.onclick({ target: { closest: () => ({ disabled: false, dataset: { plgAct: "start" }, hasAttribute: () => false }) } });
+  assert.ok(!modalBody.innerHTML.includes("plg-web-btn"), label + ": plg-web-btn must remain hidden while starting");
+  assert.ok(typeof resolveAction === "function", label + ": start request not dispatched");
+  resolveAction();
+  resolveAction = null;
+  await startClick;
+  assert.ok(modalBody.innerHTML.includes("plg-web-btn"), label + ": started service modal must immediately show plg-web-btn");
+  assert.ok(modalBody.innerHTML.includes("href=\"http://127.0.0.1:9123/ui\""), label + ": started service modal href mismatch");
+  assert.ok(cardById(autoBody.innerHTML, "live-svc").includes("int-web-link"), label + ": started service card must immediately show int-web-link");
+
+  // Click Stop -> immediately hides while busy -> stays hidden in modal & card after action completes
+  const stopClick = modalBody.onclick({ target: { closest: () => ({ disabled: false, dataset: { plgAct: "stop" }, hasAttribute: () => false }) } });
+  assert.ok(!modalBody.innerHTML.includes("plg-web-btn"), label + ": plg-web-btn must hide while stopping");
+  assert.ok(typeof resolveAction === "function", label + ": stop request not dispatched");
+  resolveAction();
+  resolveAction = null;
+  await stopClick;
+  assert.ok(!modalBody.innerHTML.includes("plg-web-btn"), label + ": stopped service modal must immediately hide plg-web-btn");
+  assert.ok(!cardById(autoBody.innerHTML, "live-svc").includes("int-web-link"), label + ": stopped service card must immediately hide int-web-link");
+
+  // Card toggle switch (togglePluginCard): starting hides while connecting then shows; stopping immediately hides
+  const cardBtn = { disabled: false };
+  const toggleOn = H.togglePluginCard("live-svc", cardBtn);
+  assert.ok(!cardById(autoBody.innerHTML, "live-svc").includes("int-web-link"), label + ": card must keep int-web-link hidden while toggle-starting");
+  assert.ok(typeof resolveAction === "function", label + ": card toggle start not dispatched");
+  resolveAction();
+  resolveAction = null;
+  await toggleOn;
+  assert.ok(cardById(autoBody.innerHTML, "live-svc").includes("int-web-link"), label + ": card must show int-web-link after toggle-start succeeds");
+  const toggleOff = H.togglePluginCard("live-svc", cardBtn);
+  assert.ok(!cardById(autoBody.innerHTML, "live-svc").includes("int-web-link"), label + ": card must immediately hide int-web-link while toggle-stopping");
+  assert.ok(typeof resolveAction === "function", label + ": card toggle stop not dispatched");
+  resolveAction();
+  resolveAction = null;
+  await toggleOff;
+  assert.ok(!cardById(autoBody.innerHTML, "live-svc").includes("int-web-link"), label + ": card must keep int-web-link hidden after toggle-stop succeeds");
+
+  // Non-service toggleable provider modal: disabled -> enable -> disable
+  H.openPluginModal("live-prov", "overview");
+  assert.ok(!modalBody.innerHTML.includes("plg-web-btn"), label + ": disabled provider modal must hide plg-web-btn");
+  await modalBody.onclick({ target: { closest: () => ({ disabled: false, dataset: { plgAct: "start" }, hasAttribute: () => false }) } });
+  assert.ok(modalBody.innerHTML.includes("plg-web-btn"), label + ": enabled provider modal must show plg-web-btn");
+  assert.ok(cardById(autoBody.innerHTML, "live-prov").includes("int-web-link"), label + ": enabled provider card must show int-web-link");
+  await modalBody.onclick({ target: { closest: () => ({ disabled: false, dataset: { plgAct: "stop" }, hasAttribute: () => false }) } });
+  assert.ok(!modalBody.innerHTML.includes("plg-web-btn"), label + ": re-disabled provider modal must hide plg-web-btn");
+  assert.ok(!cardById(autoBody.innerHTML, "live-prov").includes("int-web-link"), label + ": re-disabled provider card must hide int-web-link");
+
+  // Readonly non-service plugin modal: connected shows plg-web-btn, disabled hides it
+  const roOn = { id: "ro-modal-on", name: "RO Modal On", kind: "provider", readonly: true, state: "connected", enabled: true, web_url: "https://ro.example.com/ok", capabilities: {} };
+  const roOff = { id: "ro-modal-off", name: "RO Modal Off", kind: "provider", readonly: true, state: "disabled", enabled: false, web_url: "https://ro.example.com/off", capabilities: {} };
+  H.setViewState("auto", "integrations", intState, peersState, { plugins: [roOn, roOff], errors: [] });
+  H.openPluginModal("ro-modal-on", "overview");
+  assert.ok(modalBody.innerHTML.includes("plg-web-btn"), label + ": readonly connected provider modal must show plg-web-btn");
+  H.openPluginModal("ro-modal-off", "overview");
+  assert.ok(!modalBody.innerHTML.includes("plg-web-btn"), label + ": readonly disabled provider modal must hide plg-web-btn");
+
+  console.log("PASS " + label);
+}
+
+(async () => {
+  await runSuite("web/app.js", path.join("web", "app.js"));
+  await runSuite("docs/demo/app.js", path.join("docs", "demo", "app.js"));
+  console.log("OK: plugin web open visibility VM tests passed");
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", jsTest, root)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("plugin web open visibility VM test failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "OK: plugin web open visibility VM tests passed") {
+		t.Fatalf("unexpected node output:\n%s", string(out))
 	}
 }

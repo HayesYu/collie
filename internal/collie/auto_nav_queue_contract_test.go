@@ -50,6 +50,7 @@ func TestAutoNavQueueInPlaceContract(t *testing.T) {
 	mustContain(indexHTML, `id="nav-auto"`, "nav-auto anchor kept")
 	mustContain(indexHTML, `<span class="nav-auto-right" hidden>`, "nav-auto-right starts hidden before actionable states")
 	mustContain(indexHTML, `<span class="auto-meta" id="nav-auto-sub" hidden></span>`, "nav-auto-sub starts empty and hidden for zero first-paint noise")
+	mustContain(indexHTML, `<span class="nav-right nav-auto-pills" hidden>`, "nav-auto-pills starts hidden with both legacy pill boxes retired")
 	mustContain(indexHTML, `id="nav-int-err"`, "nav-int-err pill id kept")
 	mustContain(indexHTML, `id="nav-queue"`, "nav-queue DOM id preserved for compatibility")
 	mustContain(indexHTML, `id="rail-auto"`, "rail-auto id kept")
@@ -59,12 +60,15 @@ func TestAutoNavQueueInPlaceContract(t *testing.T) {
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta[hidden] { display: none; }`, "collapse hidden auto-meta")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-right[hidden],`, "collapse hidden nav-auto-right")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim:has(> .nav-auto-right[hidden]),`, "drop trailing grid track/gap when right container is hidden")
+	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta.is-err::before`, "static amber dot cue on in-place error meta")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta.is-queued`, "in-place queued meta style")
 	mustContain(appCSS, `font-variant-numeric: tabular-nums;`, "tabular-nums on auto-meta")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .auto-meta.is-queued::before`, "lightweight breathing dot")
 	mustContain(appCSS, `@keyframes auto-queue-breathe`, "compositor breathing keyframes")
 	mustContain(appCSS, `html.is-bg .side.is-plan-a .nav-auto-slim .auto-meta.is-queued::before`, "pause breathing dot in background tab")
+	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .nav-auto-pills[hidden],`, "hide retired pills wrapper explicitly for Safari/WebKit fallback")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim .nav-auto-pills:not(:has(> :not([hidden]))) { display: none; }`, "collapse empty pills wrapper so no phantom flex gap remains")
+	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim #nav-int-err { display: none !important; }`, "retire #nav-int-err pill box visually to eliminate duplicate error digits")
 	mustContain(appCSS, `.side.is-plan-a .nav-auto-slim #nav-queue { display: none !important; }`, "retire #nav-queue pill box visually")
 	mustContain(appCSS, `min-height: 34px;`, "desktop #nav-auto 34px height preserved")
 	mustContain(appCSS, `min-height: 40px; padding: 8px 10px;`, "mobile #nav-auto 40px height preserved")
@@ -72,12 +76,15 @@ func TestAutoNavQueueInPlaceContract(t *testing.T) {
 	// Demo sync guard
 	mustContain(demoCSS, `.auto-meta.is-queued`, "docs/demo/app.css synced with web/app.css")
 	mustContain(demoCSS, `.auto-meta:empty,`, "docs/demo/app.css includes empty auto-meta collapse rule")
+	mustContain(demoCSS, `#nav-int-err { display: none !important; }`, "docs/demo/app.css includes retired #nav-int-err rule")
 	if i18nJS != demoI18n {
 		t.Errorf("docs/demo/i18n.js is out of sync with web/i18n.js (run sh scripts/demo.sh)")
 	}
 
-	// 2) Bilingual i18n keys present in BOTH D.zh and D.en
+	// 2) Bilingual i18n keys present in BOTH D.zh and D.en, and unused legacy keys removed
 	keys := []string{
+		"side.autoErrOnly",
+		"side.autoErrTip",
 		"side.autoQueued",
 		"side.autoQueuedTip",
 		"side.autoQueuedTipSub",
@@ -89,6 +96,18 @@ func TestAutoNavQueueInPlaceContract(t *testing.T) {
 	for _, k := range keys {
 		if n := strings.Count(i18nJS, `"`+k+`":`); n != 2 {
 			t.Errorf("i18n key %s must be defined once in D.zh and once in D.en (found %d)", k, n)
+		}
+	}
+	for _, dead := range []string{
+		"side.autoErrTimers",
+		"side.autoErrShort",
+		"side.autoSubDefault",
+		"side.autoPeerReqTimers",
+		"side.autoIntCount",
+		"side.autoTimerCount",
+	} {
+		if strings.Contains(i18nJS, `"`+dead+`":`) {
+			t.Errorf("unused legacy i18n key %s should be removed from web/i18n.js", dead)
 		}
 	}
 
@@ -116,7 +135,8 @@ function makeClassList() {
 
 function makeEl(id) {
   const attrs = new Map();
-  return {
+  const listeners = new Map();
+  const el = {
     id, tagName: "DIV", value: "", textContent: "", innerHTML: "",
     hidden: false, disabled: false, checked: false, className: "", title: "",
     style: { setProperty() {}, removeProperty() {} },
@@ -124,7 +144,9 @@ function makeEl(id) {
     scrollTop: 0, scrollHeight: 200, clientHeight: 200, clientWidth: 400,
     offsetWidth: 400, offsetHeight: 40, offsetParent: {}, isConnected: true,
     _qs: {}, _qsa: {},
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    removeEventListener(type, fn) { const l = listeners.get(type); if (!l) return; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); },
+    dispatch(type, ev = {}) { for (const fn of [...(listeners.get(type) || [])]) fn({ type, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {}, ...ev }); },
     querySelector(sel) { if (!this._qs[sel]) this._qs[sel] = makeEl(id + ":" + sel); return this._qs[sel]; },
     querySelectorAll(sel) { return this._qsa[sel] || []; },
     setAttribute(k, v) { attrs.set(k, String(v)); },
@@ -132,9 +154,10 @@ function makeEl(id) {
     removeAttribute(k) { attrs.delete(k); },
     hasAttribute(k) { return attrs.has(k); },
     closest() { return null; }, contains() { return false; },
-    append() {}, remove() {}, after() {}, focus() {}, click() {}, scrollIntoView() {},
+    append() {}, remove() {}, after() {}, focus() {}, click() { this.dispatch("click"); }, scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 34, left: 0, right: 260, width: 260, height: 34 }; },
   };
+  return el;
 }
 
 const storage = new Map();
@@ -197,11 +220,13 @@ T.setHist([]);
 
 const sub = getEl("#nav-auto-sub");
 const autoRight = getEl(".nav-auto-right");
+const navAutoPills = getEl(".nav-auto-pills");
 const navAuto = getEl("#nav-auto");
 const railAuto = getEl("#rail-auto");
 const navQueue = getEl("#nav-queue");
 const navIntErr = getEl("#nav-int-err");
 const railDot = getEl("#rail-auto-dot");
+const visibleAutoSlots = () => [sub, navIntErr, navQueue].filter((el) => !el.hidden && el.textContent);
 
 // 1) Normal idle state (queued=0, intErr=0, peerPendingIn=0): quiet blank right slot + hover tooltip
 T.setSup({
@@ -323,7 +348,8 @@ assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.classList.contains("is-err"), false);
 assert.equal(railDot.hidden, true);
 
-// 3) Integration/plugin error (intErr > 0) takes highest priority over queued=3 (without timer noise); tooltip includes both
+// 3) Integration/plugin error (intErr > 0) takes highest priority over queued=3 (without timer noise);
+//    tooltip includes both, #nav-int-err pill stays hidden so error count appears strictly ONCE (#t23443)
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],
   queued: 3, timers_count: 4,
@@ -338,10 +364,21 @@ assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.title, "1 个外部接入异常 · 3 条消息排队中，点开检查");
 assert.equal(navAuto.title, "1 个外部接入异常 · 3 条消息排队中，点开检查");
 assert.equal(railAuto.title, "1 个外部接入异常 · 3 条消息排队中，点开检查");
-assert.equal(navIntErr.hidden, false);
-assert.equal(navIntErr.textContent, "1");
+assert.equal(navIntErr.hidden, true, "#nav-int-err pill must stay hidden to avoid duplicate error count");
+assert.equal(navIntErr.textContent, "", "#nav-int-err text must stay empty");
+assert.equal(navIntErr.title, "", "#nav-int-err title must stay empty");
+assert.equal(navAutoPills.hidden, true, ".nav-auto-pills stays hidden when both legacy pills are retired");
 assert.equal(navQueue.hidden, true, "#nav-queue pill stays hidden even during intErr + queued");
 assert.equal(navQueue.textContent, "");
+assert.equal(railDot.hidden, false, "collapsed rail dot stays visible during intErr > 0");
+assert.equal(visibleAutoSlots().length, 1, "error state renders exactly one visible status slot");
+
+// Clicking #nav-auto / #nav-auto-sub / #rail-auto while intErr > 0 jumps to integrations tab
+for (const trigger of [navAuto, sub, railAuto]) {
+  storage.set("collie.autoTab", JSON.stringify("timers"));
+  trigger.click();
+  assert.equal(JSON.parse(storage.get("collie.autoTab")), "integrations", trigger.id + " click during intErr must jump to integrations tab");
+}
 
 // 3b) Integration/plugin error without queued keeps standard error tooltip and omits normal timers
 T.setSup({
@@ -356,8 +393,11 @@ assert.equal(sub.hidden, false);
 assert.equal(autoRight.hidden, false);
 assert.equal(sub.classList.contains("is-err"), true);
 assert.equal(sub.title, "2 个外部接入异常，点开检查接入状态");
-assert.equal(navIntErr.hidden, false);
-assert.equal(navIntErr.textContent, "2");
+assert.equal(navIntErr.hidden, true, "#nav-int-err pill stays hidden for plugin errors too");
+assert.equal(navIntErr.textContent, "");
+assert.equal(navAutoPills.hidden, true);
+assert.equal(railDot.hidden, false);
+assert.equal(visibleAutoSlots().length, 1);
 
 // 3c) Recovery from error back to healthy hides #nav-auto-sub and .nav-auto-right again
 T.setSup({
@@ -372,7 +412,13 @@ assert.equal(autoRight.hidden, true);
 assert.equal(sub.classList.contains("is-err"), false);
 assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(navIntErr.hidden, true);
+assert.equal(navIntErr.textContent, "");
+assert.equal(navAutoPills.hidden, true);
+assert.equal(railDot.hidden, true);
 assert.equal(navAuto.title, "自动化 · 已连通 2 项 · 4 个定时");
+storage.set("collie.autoTab", JSON.stringify("timers"));
+navAuto.click();
+assert.equal(JSON.parse(storage.get("collie.autoTab")), "timers", "healthy click must not hijack autoTab to integrations");
 
 // 4) Negative / missing queued treated as 0 (quiet blank + hover tooltip)
 assert.deepEqual(
@@ -431,7 +477,11 @@ assert.equal(autoRight.hidden, false);
 assert.equal(sub.classList.contains("is-err"), true);
 assert.equal(sub.classList.contains("is-queued"), false);
 assert.equal(sub.title, "1 integration error(s) · 3 queued — click to inspect");
+assert.equal(navIntErr.hidden, true);
+assert.equal(navIntErr.textContent, "");
+assert.equal(navAutoPills.hidden, true);
 assert.equal(navQueue.hidden, true);
+assert.equal(visibleAutoSlots().length, 1);
 
 T.setSup({
   router: { status: "idle", alive: true }, entries: [], workers: [],

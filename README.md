@@ -2,7 +2,7 @@
 
 <h1 align="center">Collie</h1>
 
-<p align="center"><sub>One border collie to herd your coding agents</sub><br>
+<p align="center"><sub>Your personal Super Agent</sub><br>
 <b>Stop running a 20x AI plan at 1x. Turn 20x quota into 20x output.</b><br>
 Open-source, self-hosted Super Agent for Antigravity (Gemini), Claude Code, Codex, and Cursor — push a dozen parallel tracks, get 3-line briefs and one-tap decisions.</p>
 

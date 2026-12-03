@@ -240,7 +240,7 @@ func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, userEn
 			continue
 		}
 		eTopic := effectiveEntryTopicInMap(e, byID, sp.st.Workers)
-		if uTopic != "" && topicsConflict(eTopic, uTopic) {
+		if uTopic != "" && eTopic != uTopic {
 			continue
 		}
 		prev = e
@@ -295,6 +295,122 @@ func (sp *Super) recedeAdjacentOptionForEntryLocked(eid string) string {
 		return ""
 	}
 	return sp.recedeAdjacentOptionLocked(u.Thread, idx, u, u.At)
+}
+
+// recedeTopicProgressedOptionsLocked relaxes Rule 2 for named-topic threads:
+// when Collie posts a substantive progression reply in a named topic, any
+// earlier still-open --opt card in the exact same thread and canonical topic
+// that has at least one subsequent qualifying user message in the same topic
+// before this Collie reply is marked PickStateReceded — even if more than
+// adjacentRecedeMaxAge (5 minutes) has elapsed or other topics were
+// interleaved in between.
+//
+// Safety invariants:
+//   - Requires a non-empty canonical topic on collieReply (untagged chat never
+//     triggers this rule).
+//   - Never touches --opt cards from a different topic or untagged cards.
+//   - Never touches pure --check items (only cards with options).
+//   - Requires a subsequent user message in the same topic between the old
+//     --opt card and collieReply (a follow-up Collie note alone never recedes).
+//   - A user message explicitly targeting a DIFFERENT --opt/--check card does
+//     not count as answering a sibling --opt card.
+//
+// Caller holds sp.mu.
+func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time.Time) []string {
+	if sp == nil || sp.st == nil || collieReply == nil || collieReply.Role != "collie" || collieReply.ID == "" {
+		return nil
+	}
+	if len(collieReply.SwitchOptions) > 0 || collieReply.Tone == "peer-note" || strings.TrimSpace(collieReply.Text) == "" {
+		return nil
+	}
+	rIdx := sp.entryIndexLocked(collieReply.ID)
+	if rIdx <= 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	th := normalizeThreadID(collieReply.Thread)
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	for _, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+		}
+	}
+	rTopic := effectiveEntryTopicInMap(collieReply, byID, sp.st.Workers)
+	if rTopic == "" {
+		return nil
+	}
+
+	type userFollow struct {
+		idx     int
+		reID    string
+		reIsDec bool
+		reKnown bool
+	}
+	var userFollows []userFollow
+	for j := 0; j < rIdx; j++ {
+		u := sp.st.Entries[j]
+		if u == nil || u.Role != "user" || normalizeThreadID(u.Thread) != th {
+			continue
+		}
+		if effectiveEntryTopicInMap(u, byID, sp.st.Workers) != rTopic {
+			continue
+		}
+		uf := userFollow{idx: j}
+		if u.Re != nil && u.Re.Entry != "" {
+			uf.reID = u.Re.Entry
+			if reEntry := byID[uf.reID]; reEntry != nil {
+				uf.reKnown = true
+				uf.reIsDec = reEntry.Role == "collie" && (len(cleanOptions(reEntry.Options)) > 0 || reEntry.Check)
+			}
+		}
+		userFollows = append(userFollows, uf)
+	}
+	if len(userFollows) == 0 {
+		return nil
+	}
+
+	var receded []string
+	recededSet := map[string]bool{}
+	for i := 0; i < rIdx; i++ {
+		cand := sp.st.Entries[i]
+		if cand == nil || cand.Role != "collie" || cand.ID == "" || normalizeThreadID(cand.Thread) != th {
+			continue
+		}
+		// Strictly --opt cards only: pure --check todos never auto-recede.
+		if len(cleanOptions(cand.Options)) == 0 {
+			continue
+		}
+		if cand.Pick != nil || sp.st.Dismissed[cand.ID] {
+			continue
+		}
+		if effectiveEntryTopicInMap(cand, byID, sp.st.Workers) != rTopic {
+			continue
+		}
+		hasQualifyingUser := false
+		for k := len(userFollows) - 1; k >= 0; k-- {
+			uf := userFollows[k]
+			if uf.idx <= i {
+				break
+			}
+			if uf.reID == "" || uf.reID == cand.ID || (uf.reKnown && !uf.reIsDec) {
+				hasQualifyingUser = true
+				break
+			}
+		}
+		if !hasQualifyingUser {
+			continue
+		}
+		cand.Pick = &DecisionPick{State: PickStateReceded, At: now}
+		receded = append(receded, cand.ID)
+		recededSet[cand.ID] = true
+	}
+	if len(receded) > 0 {
+		sp.dropNotifyBufLocked(recededSet)
+		sp.changed()
+	}
+	return receded
 }
 
 // DismissAll implements Rule 3: idempotently marks all currently pending items

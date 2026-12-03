@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Notifications can also go out as a Feishu/Lark message from the hub's own
@@ -148,9 +149,38 @@ func larkSend(ns []notice, link string) error {
 }
 
 const (
-	collieHomepageURL  = "https://lihuanyu0w0.github.io/collie/"
-	larkFooterMarkdown = "<font color='grey'>Collie · 在手机上养边牧，放牧一群 Agent · </font>[官网主页](" + collieHomepageURL + ")"
+	collieHomepageURL       = "https://lihuanyu0w0.github.io/collie/"
+	larkFooterMarkdown      = "<font color='grey'>Collie · 你的个人 Super Agent · </font>[官网主页](" + collieHomepageURL + ")"
+	feishuCardTopicMaxRunes = 36
 )
+
+// feishuCardTopic cleans and bounds a topic title for Feishu card headers
+// (single line, IPv6-sanitized, rune-capped with an ellipsis). Returns "" when
+// blank so untagged cards omit the subtitle cleanly.
+func feishuCardTopic(raw string) string {
+	s := cleanTopic(sanitizeFeishuCardText(raw))
+	if s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= feishuCardTopicMaxRunes {
+		return s
+	}
+	r := []rune(s)
+	return strings.TrimSpace(string(r[:feishuCardTopicMaxRunes-1])) + "…"
+}
+
+// buildFeishuCardHeader builds a Feishu Card JSON 2.0 header, adding a single-
+// line plain_text subtitle only when topic is non-empty after sanitization.
+func buildFeishuCardHeader(title, template, topic string) map[string]any {
+	h := map[string]any{
+		"title":    map[string]string{"tag": "plain_text", "content": title},
+		"template": template,
+	}
+	if tp := feishuCardTopic(topic); tp != "" {
+		h["subtitle"] = map[string]string{"tag": "plain_text", "content": tp}
+	}
+	return h
+}
 
 // appendLarkFooter appends a restrained Card JSON 2.0 divider and notation
 // caption linking to Collie's public homepage.
@@ -179,6 +209,32 @@ func larkCard(ns []notice, link string) string {
 			title, color = n.label(), "red"
 		}
 	}
+	var uniqueTopics []string
+	seenTopics := map[string]bool{}
+	hasUntagged := false
+	for _, n := range ns {
+		tp := feishuCardTopic(n.topic)
+		if tp == "" {
+			hasUntagged = true
+			continue
+		}
+		k := strings.ToLower(tp)
+		if !seenTopics[k] {
+			seenTopics[k] = true
+			uniqueTopics = append(uniqueTopics, tp)
+		}
+	}
+	headerTopic := ""
+	switch len(uniqueTopics) {
+	case 1:
+		headerTopic = uniqueTopics[0]
+	default:
+		if len(uniqueTopics) > 1 {
+			headerTopic = strings.Join(uniqueTopics, " · ")
+		}
+	}
+	mixedBatchTopics := len(ns) > 1 && (len(uniqueTopics) > 1 || (len(uniqueTopics) == 1 && hasUntagged))
+
 	var els []any
 	for i, n := range ns {
 		if i > 0 {
@@ -188,8 +244,23 @@ func larkCard(ns []notice, link string) string {
 		if n.re != nil {
 			t = "<font color='grey'>↩ " + larkEscape(n.re.line()) + "</font>\n" + t
 		}
+		itemLabel := ""
 		if len(ns) > 1 && ((n.tone != "" && n.tone != "collie") || n.needsYou()) {
-			t = "**" + n.label() + "**\n" + t
+			itemLabel = "**" + n.label() + "**"
+		}
+		itemTopic := ""
+		if mixedBatchTopics {
+			if tp := feishuCardTopic(n.topic); tp != "" {
+				itemTopic = "<font color='grey'>" + larkEscape(tp) + "</font>"
+			}
+		}
+		switch {
+		case itemLabel != "" && itemTopic != "":
+			t = itemLabel + " · " + itemTopic + "\n" + t
+		case itemLabel != "":
+			t = itemLabel + "\n" + t
+		case itemTopic != "":
+			t = itemTopic + "\n" + t
 		}
 		if len(n.options) > 0 {
 			var qs []string
@@ -214,7 +285,7 @@ func larkCard(ns []notice, link string) string {
 	enc.Encode(map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"summary": map[string]string{"content": clip(cardSummary(ns), 60)}},
-		"header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color},
+		"header": buildFeishuCardHeader(title, color, headerTopic),
 		"body":   map[string]any{"elements": els},
 	})
 	return strings.TrimSuffix(buf.String(), "\n")

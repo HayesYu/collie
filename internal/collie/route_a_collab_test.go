@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -19,7 +20,8 @@ import (
 func TestFeishuFeedbackControlledReplyGuardrailsAndSuccess(t *testing.T) {
 	t.Parallel()
 	var replyHits atomic.Int32
-	var gotPath, gotMsgType, gotContentText string
+	var capMu sync.Mutex
+	var gotPath, gotMsgType, gotRawContent, gotContentText string
 
 	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -28,19 +30,22 @@ func TestFeishuFeedbackControlledReplyGuardrailsAndSuccess(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"t-test-token","expire":7200}`))
 		case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"):
 			replyHits.Add(1)
-			gotPath = r.URL.Path
 			raw, _ := io.ReadAll(r.Body)
 			var reqBody struct {
 				MsgType string `json:"msg_type"`
 				Content string `json:"content"`
 			}
 			_ = json.Unmarshal(raw, &reqBody)
-			gotMsgType = reqBody.MsgType
 			var inner struct {
 				Text string `json:"text"`
 			}
 			_ = json.Unmarshal([]byte(reqBody.Content), &inner)
+			capMu.Lock()
+			gotPath = r.URL.Path
+			gotMsgType = reqBody.MsgType
+			gotRawContent = reqBody.Content
 			gotContentText = inner.Text
+			capMu.Unlock()
 			_, _ = w.Write([]byte(`{"code":0,"msg":"success","data":{"message_id":"om_reply_sent_99"}}`))
 		default:
 			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
@@ -137,6 +142,15 @@ func TestFeishuFeedbackControlledReplyGuardrailsAndSuccess(t *testing.T) {
 			t.Fatalf("feedback trigger missing %q:\n%s", want, fbTrigger.Text)
 		}
 	}
+	if strings.Contains(fbTrigger.Text, senderOID) || strings.Contains(fbTrigger.From, senderOID) {
+		t.Fatalf("feedback trigger leaked raw open_id %q: from=%q text=%s", senderOID, fbTrigger.From, fbTrigger.Text)
+	}
+	sp.mu.Lock()
+	entryCount := len(sp.st.Entries)
+	sp.mu.Unlock()
+	if entryCount != 0 {
+		t.Fatalf("read-only feedback must not create chat entries, got %d", entryCount)
+	}
 	if replyHits.Load() != 0 {
 		t.Fatalf("read-only feedback event must NEVER auto-reply, hits=%d", replyHits.Load())
 	}
@@ -181,11 +195,21 @@ func TestFeishuFeedbackControlledReplyGuardrailsAndSuccess(t *testing.T) {
 	if replyHits.Load() != 1 {
 		t.Fatalf("replyHits=%d, want 1", replyHits.Load())
 	}
-	if gotPath != "/open-apis/im/v1/messages/om_colleague_msg_42/reply" {
-		t.Fatalf("gotPath=%q", gotPath)
+	capMu.Lock()
+	pathSnap, msgTypeSnap, rawContentSnap, contentTextSnap := gotPath, gotMsgType, gotRawContent, gotContentText
+	capMu.Unlock()
+	if pathSnap != "/open-apis/im/v1/messages/om_colleague_msg_42/reply" {
+		t.Fatalf("gotPath=%q", pathSnap)
 	}
-	if gotMsgType != "text" || gotContentText != "已排查：索引缺少联合排序键，修复 PR 已提。" {
-		t.Fatalf("unexpected sent payload: type=%q text=%q", gotMsgType, gotContentText)
+	wantText := `<at user_id="ou_colleague_99"></at> 已排查：索引缺少联合排序键，修复 PR 已提。`
+	if msgTypeSnap != "text" || contentTextSnap != wantText {
+		t.Fatalf("unexpected sent payload: type=%q text=%q want=%q", msgTypeSnap, contentTextSnap, wantText)
+	}
+	if strings.Contains(rawContentSnap, `\u003c`) || strings.Contains(rawContentSnap, `\u003e`) {
+		t.Fatalf("reply content JSON must not escape HTML angle brackets: %s", rawContentSnap)
+	}
+	if !strings.Contains(rawContentSnap, `<at user_id=\"ou_colleague_99\"></at> `) {
+		t.Fatalf("reply content JSON missing literal <at> tag: %s", rawContentSnap)
 	}
 	var resp struct {
 		OK               bool   `json:"ok"`
@@ -199,9 +223,228 @@ func TestFeishuFeedbackControlledReplyGuardrailsAndSuccess(t *testing.T) {
 	sp.feishu.mu.RLock()
 	lastChat := sp.feishu.lastInbound.chatID
 	lastP2P := sp.feishu.lastP2P.chatID
+	cachedSent := sp.feishu.sentCards["om_reply_sent_99"]
 	sp.feishu.mu.RUnlock()
 	if lastChat != "" || lastP2P != "" {
 		t.Fatalf("confirmed feedback reply must not pollute routing: lastInbound=%q lastP2P=%q", lastChat, lastP2P)
+	}
+	if cachedSent != "已排查：索引缺少联合排序键，修复 PR 已提。" || strings.Contains(cachedSent, senderOID) {
+		t.Fatalf("sentCards must store clean reply text without raw open_id, got %q", cachedSent)
+	}
+}
+
+func TestFeishuFeedbackReplyAutoMention(t *testing.T) {
+	t.Parallel()
+	var capMu sync.Mutex
+	var lastMsgType, lastRawContent, lastText string
+	var seq atomic.Int32
+
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"t-test-token","expire":7200}`))
+		case r.URL.Path == "/open-apis/contact/v3/users/ou_colleague_named":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"user":{"name":"林同学"}}}`))
+		case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/") && strings.HasSuffix(r.URL.Path, "/reply"):
+			raw, _ := io.ReadAll(r.Body)
+			var reqBody struct {
+				MsgType string `json:"msg_type"`
+				Content string `json:"content"`
+			}
+			_ = json.Unmarshal(raw, &reqBody)
+			var inner struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal([]byte(reqBody.Content), &inner)
+			capMu.Lock()
+			lastMsgType = reqBody.MsgType
+			lastRawContent = reqBody.Content
+			lastText = inner.Text
+			capMu.Unlock()
+			id := "om_reply_auto_" + string(rune('a'+seq.Add(1)))
+			_, _ = w.Write([]byte(`{"code":0,"msg":"success","data":{"message_id":"` + id + `"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+		}
+	}))
+	defer feishuSrv.Close()
+
+	dir := t.TempDir()
+	s := &Server{token: "tok-mention", home: dir}
+	sp, err := newSuper(s, dir)
+	if err != nil {
+		t.Fatalf("newSuper: %v", err)
+	}
+	defer func() {
+		sp.feishuOnboard.Close()
+		sp.db.Close()
+	}()
+	s.sup = sp
+	sp.feishu.baseURLOverride = feishuSrv.URL
+	sp.feishu.httpClient = feishuSrv.Client()
+
+	cfgJSON, _ := json.Marshal(FeishuConfig{
+		Region:           "cn",
+		AppID:            "cli_mention_01",
+		AllowOpenIDs:     []string{"ou_owner_01"},
+		FeedbackChatIDs:  []string{"oc_feedback_at"},
+		GroupMentionOnly: true,
+		InstantChatSync:  true,
+	})
+	en := true
+	if _, err := sp.integrations.Save(feishuKind, SaveRequest{
+		Enabled: &en,
+		Config:  cfgJSON,
+		Secrets: map[string]string{"app_id": "cli_mention_01", "app_secret": "sec_mention_secret"},
+	}); err != nil {
+		t.Fatalf("save feishu config: %v", err)
+	}
+	sp.feishu.mu.Lock()
+	sp.feishu.activeCfg = parseFeishuConfig(cfgJSON)
+	sp.feishu.activeClient = sp.feishu.newSDKClient("cli_mention_01", "sec_mention_secret", "cn")
+	sp.feishu.botOpenID = "ou_bot_01"
+	sp.feishu.botName = "Collie"
+	sp.feishu.mu.Unlock()
+
+	chatID := "oc_feedback_at"
+	chatType := "group"
+	msgID := "om_named_1"
+	msgType := "text"
+	content := `{"text":"@_user_1 如何开启暗色主题？"}`
+	senderType := "user"
+	senderOID := "ou_colleague_named"
+	mentionKey := "@_user_1"
+	mentionOID := "ou_bot_01"
+	mentionType := "bot"
+	ev := &larkim.P2MessageReceiveV1{
+		Event: &larkim.P2MessageReceiveV1Data{
+			Sender: &larkim.EventSender{
+				SenderType: &senderType,
+				SenderId:   &larkim.UserId{OpenId: &senderOID},
+			},
+			Message: &larkim.EventMessage{
+				ChatId:      &chatID,
+				ChatType:    &chatType,
+				MessageId:   &msgID,
+				MessageType: &msgType,
+				Content:     &content,
+				Mentions: []*larkim.MentionEvent{{
+					Key:           &mentionKey,
+					MentionedType: &mentionType,
+					Id:            &larkim.UserId{OpenId: &mentionOID},
+				}},
+			},
+		},
+	}
+	if err := sp.feishu.handleMessageReceive(context.Background(), ev, &managerSink{mgr: sp.integrations, kind: feishuKind}); err != nil {
+		t.Fatalf("handleMessageReceive: %v", err)
+	}
+
+	// Verify redaction boundary: triggers and entries never contain raw open_id.
+	sp.mu.Lock()
+	if len(sp.st.Entries) != 0 {
+		sp.mu.Unlock()
+		t.Fatalf("expected 0 entries for feedback group, got %d", len(sp.st.Entries))
+	}
+	var trig *Trigger
+	for _, tr := range sp.st.Triggers {
+		if strings.Contains(tr.Text, feishuGroupFeedbackTag) {
+			trig = tr
+		}
+	}
+	sp.mu.Unlock()
+	if trig == nil {
+		t.Fatalf("expected feedback trigger")
+	}
+	if !strings.Contains(trig.Text, "林同学 ("+maskIdentifier(senderOID)+")") {
+		t.Fatalf("expected masked sender label in trigger:\n%s", trig.Text)
+	}
+	if strings.Contains(trig.Text, senderOID) || strings.Contains(trig.From, senderOID) {
+		t.Fatalf("trigger leaked raw open_id %q: from=%q text=%s", senderOID, trig.From, trig.Text)
+	}
+
+	mux := http.NewServeMux()
+	s.superRoutes(mux)
+
+	postReply := func(t *testing.T, payload string) (string, string, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, authedReq(http.MethodPost, "/api/super/integrations/feishu/reply", payload, s.token))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("reply status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		capMu.Lock()
+		defer capMu.Unlock()
+		return lastMsgType, lastRawContent, lastText
+	}
+
+	// 1. Named sender auto-prefixes <at user_id="ou_colleague_named">林同学</at> without HTML escaping.
+	mt, rawJSON, txt := postReply(t, `{"chat_id":"oc_feedback_at","reply_to_message_id":"om_named_1","text":"在右上角外观设置里即可切换暗色主题。","confirm":true}`)
+	wantNamed := `<at user_id="ou_colleague_named">林同学</at> 在右上角外观设置里即可切换暗色主题。`
+	if mt != "text" || txt != wantNamed {
+		t.Fatalf("named mention mismatch: type=%q text=%q want=%q", mt, txt, wantNamed)
+	}
+	if strings.Contains(rawJSON, `\u003c`) || strings.Contains(rawJSON, `\u003e`) {
+		t.Fatalf("JSON escaped angle brackets: %s", rawJSON)
+	}
+	if !strings.Contains(rawJSON, `<at user_id=\"ou_colleague_named\">林同学</at> `) {
+		t.Fatalf("raw content JSON missing literal mention tag: %s", rawJSON)
+	}
+
+	// 2. Existing <at user_id=...> is NOT duplicated (both leading and mid-text).
+	_, rawDup1, txtDup1 := postReply(t, `{"chat_id":"oc_feedback_at","reply_to_message_id":"om_named_1","text":"<at user_id=\"ou_colleague_named\">林同学</at> 已收到。","confirm":true}`)
+	if txtDup1 != `<at user_id="ou_colleague_named">林同学</at> 已收到。` || strings.Count(txtDup1, "<at user_id=") != 1 {
+		t.Fatalf("duplicate leading mention: %q", txtDup1)
+	}
+	if strings.Contains(rawDup1, `\u003c`) || strings.Contains(rawDup1, `\u003e`) {
+		t.Fatalf("existing <at> JSON escaped angle brackets: %s", rawDup1)
+	}
+	_, _, txtDup2 := postReply(t, `{"chat_id":"oc_feedback_at","reply_to_message_id":"om_named_1","text":"请同步 <at user_id=\"ou_other_88\">王同学</at> 确认。","confirm":true}`)
+	if txtDup2 != `请同步 <at user_id="ou_other_88">王同学</at> 确认。` || strings.Count(txtDup2, "<at user_id=") != 1 {
+		t.Fatalf("duplicate mid-text mention: %q", txtDup2)
+	}
+
+	// 3. Explicit no_mention=true suppresses auto-mention.
+	_, rawNoMention, txtNoMention := postReply(t, `{"chat_id":"oc_feedback_at","reply_to_message_id":"om_named_1","text":"收到，已记录。","confirm":true,"no_mention":true}`)
+	if txtNoMention != "收到，已记录。" || strings.Contains(rawNoMention, "<at") {
+		t.Fatalf("no_mention should suppress <at>: text=%q raw=%s", txtNoMention, rawNoMention)
+	}
+
+	// 4. Missing feedbackMsgChats record (e.g., after Hub restart) degrades safely without blocking.
+	_, rawMissing, txtMissing := postReply(t, `{"chat_id":"oc_feedback_at","reply_to_message_id":"om_unknown_after_restart","text":"重启后仍可回群。","confirm":true}`)
+	if txtMissing != "重启后仍可回群。" || strings.Contains(rawMissing, "<at") {
+		t.Fatalf("missing meta should degrade cleanly: text=%q raw=%s", txtMissing, rawMissing)
+	}
+
+	// 5. Empty or unsafe open_id degrades safely without emitting <at> or blocking reply.
+	badOpenIDs := []string{
+		"",
+		"   ",
+		"all",
+		"oc_chat_not_open_id",
+		"ou_",
+		`ou_bad><script>alert(1)</script>`,
+		`ou_bad" attr="x`,
+		"ou_bad\nnewline",
+	}
+	for i, badID := range badOpenIDs {
+		mid := "om_bad_oid_" + string(rune('0'+i))
+		sp.feishu.recordFeedbackMessage(mid, "oc_feedback_at", badID, "某同学")
+		_, rawBad, txtBad := postReply(t, `{"chat_id":"oc_feedback_at","reply_to_message_id":"`+mid+`","text":"安全降级正文。","confirm":true}`)
+		if txtBad != "安全降级正文。" || strings.Contains(rawBad, "<at") {
+			t.Fatalf("bad open_id %q must degrade cleanly: text=%q raw=%s", badID, txtBad, rawBad)
+		}
+	}
+
+	// 6. Adversarial senderName with tag characters is sanitized to prevent tag breakout.
+	sp.feishu.recordFeedbackMessage("om_evil_name", "oc_feedback_at", "ou_colleague_named", "林</at><at user_id=\"all\">\n同学")
+	_, rawEvil, txtEvil := postReply(t, `{"chat_id":"oc_feedback_at","reply_to_message_id":"om_evil_name","text":"已处理。","confirm":true}`)
+	if strings.Count(txtEvil, "<at") != 1 || strings.Count(txtEvil, "</at>") != 1 || strings.Contains(txtEvil, "\n") {
+		t.Fatalf("adversarial senderName not sanitized safely: text=%q raw=%s", txtEvil, rawEvil)
+	}
+	if !strings.HasPrefix(txtEvil, `<at user_id="ou_colleague_named">`) || !strings.HasSuffix(txtEvil, `</at> 已处理。`) {
+		t.Fatalf("unexpected sanitized mention output: %q", txtEvil)
 	}
 }
 
@@ -413,6 +656,17 @@ func TestCLIFeishuReplyAndForgeCommentParsers(t *testing.T) {
 	}
 	if body["chat_id"] != "oc_1" || body["reply_to_message_id"] != "om_1" || body["confirm"] != true || body["text"] != "多行\n回群草稿" {
 		t.Fatalf("unexpected parseFeishuReply body: %+v", body)
+	}
+	if _, hasNoMention := body["no_mention"]; hasNoMention {
+		t.Fatalf("no_mention should be omitted by default: %+v", body)
+	}
+	// feishu reply supports --no-mention before or after positional text.
+	bodyNoMention, err := parseFeishuReply([]string{"--chat", "oc_1", "--reply-to", "om_1", "--confirm", "收到", "--no-mention"}, nil, true)
+	if err != nil {
+		t.Fatalf("parseFeishuReply --no-mention: %v", err)
+	}
+	if bodyNoMention["no_mention"] != true || bodyNoMention["text"] != "收到" {
+		t.Fatalf("unexpected parseFeishuReply --no-mention body: %+v", bodyNoMention)
 	}
 
 	// forge comment refuses without --confirm.

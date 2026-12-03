@@ -87,17 +87,17 @@ assert.ok(/target\.closest\?\.\("\.viewer, \.scroller, #td-body/.test(appSrc),
 assert.ok(/const inFixedGrid = !!e\.target\.closest\?\.\("\.file-gallery:not\(\.is-1\), \.md-gallery:not\(\.is-1\)"\)/.test(appSrc),
   "2B: fixed-grid gallery image load must skip width/height mutation and stick-bottom snap");
 
-// ─── 3. Static CSS contracts: --opt capsule pill right-edge completeness ───
+// ─── 3. Static CSS contracts: --opt capsule completeness & natural wrapping ───
 const optBase = cssSrc.match(/\.reply-opt\s*\{[\s\S]*?\}/)[0];
-assert.ok(/border-radius:\s*999px/.test(optBase), "3A: base .reply-opt must use border-radius:999px");
+assert.ok(/border-radius:\s*18px/.test(optBase), "3A: base .reply-opt must use border-radius:18px for 1-line capsule & 2-line soft corners");
 assert.ok(/-webkit-appearance:\s*none;\s*appearance:\s*none/.test(optBase), "3A: .reply-opt must reset native button appearance");
 assert.ok(/margin:\s*0;/.test(optBase), "3A: .reply-opt must zero default margin");
 const optMobile = cssSrc.match(/@media \(max-width:\s*760px\)\s*\{\s*\.reply-opt\s*\{[^}]*\}\s*\}/)[0];
-assert.ok(/border-radius:\s*999px/.test(optMobile) && !/border-radius:\s*1[68]px/.test(optMobile),
-  "3A: mobile .reply-opt must use border-radius:999px");
+assert.ok(/border-radius:\s*18px/.test(optMobile) && /white-space:\s*normal/.test(optMobile),
+  "3A: mobile .reply-opt must use border-radius:18px and natural wrapping");
 const optCoarse = cssSrc.match(/@media \(pointer:\s*coarse\)\s*\{\s*\.reply-opt\s*\{[^}]*\}/)[0];
-assert.ok(/border-radius:\s*999px/.test(optCoarse) && !/border-radius:\s*1[68]px/.test(optCoarse),
-  "3A: coarse-pointer .reply-opt must use border-radius:999px");
+assert.ok(/border-radius:\s*18px/.test(optCoarse) && /min-block-size:\s*44px/.test(optCoarse),
+  "3A: coarse-pointer .reply-opt must keep border-radius:18px and 44px touch target");
 const optTxt = cssSrc.match(/\.reply-opt-txt\s*\{[\s\S]*?\}/)[0];
 assert.ok(/display:\s*block/.test(optTxt), "3A: .reply-opt-txt must be display:block");
 const decWrap = cssSrc.match(/\.decision-wrap\s*\{[^}]*\}/)[0];

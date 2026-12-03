@@ -2,7 +2,7 @@
 
 <h1 align="center">Collie</h1>
 
-<p align="center"><sub>养一只边牧，放牧一群 Agent</sub><br>
+<p align="center"><sub>你的个人 Super Agent</sub><br>
 <b>买了 20x AI 订阅，别只跑出 1x 效率——让 Collie 把额度跑成 20x 产出</b><br>
 开源自托管 Super Agent · Antigravity (Gemini) · Claude Code · Codex · Cursor — 一个人并行推进十几条线，做完只端 3 行结论和一键决策选项。</p>
 

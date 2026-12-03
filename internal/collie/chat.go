@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -63,19 +64,20 @@ type Message struct {
 
 // transcript incrementally parses an agent's JSONL session log.
 type transcript struct {
-	path    string
-	format  string // claude | codex | agy | acp
-	offset  int64
-	msgs    []*Message
-	tools   map[string]*Message
-	pending []*Message // agy: tool calls waiting for their output, in order
-	lastID  string
-	turnID  string // current turn_id (immutable byte-offset key of the turn's user line)
-	dropped int    // messages trimmed off the front, so positions stay stable
-	partial bool   // offset may be mid-line: skip to the next line first
-	began   int64  // where reading started (0: the top of the log)
-	lineAt  int64  // where the line being parsed starts
-	limit   int64  // stop reading here (0: at the end)
+	path     string
+	format   string // claude | codex | agy | acp
+	offset   int64
+	msgs     []*Message
+	tools    map[string]*Message
+	pending  []*Message // agy: tool calls waiting for their output, in order
+	lastID   string
+	turnID   string   // current turn_id (immutable byte-offset key of the turn's user line)
+	lastPlan *Message // latest update_steps / TodoWrite / update_plan tool call across the full log
+	dropped  int      // messages trimmed off the front, so positions stay stable
+	partial  bool     // offset may be mid-line: skip to the next line first
+	began    int64    // where reading started (0: the top of the log)
+	lineAt   int64    // where the line being parsed starts
+	limit    int64    // stop reading here (0: at the end)
 }
 
 const (
@@ -127,6 +129,9 @@ func clipThought(s string, n int) (string, bool) {
 // update reads any complete lines appended since the last call. It reports
 // whether the conversation changed.
 func (t *transcript) update() bool {
+	if fi, err := os.Stat(t.path); err != nil || fi.Size() == t.offset {
+		return false
+	}
 	f, err := os.Open(t.path)
 	if err != nil {
 		return false
@@ -184,9 +189,122 @@ func (t *transcript) openTail() {
 		t.offset, t.partial = fi.Size()-win, true
 		t.update()
 		if len(t.msgs) >= maxMessages/2 {
+			if t.lastPlan == nil && t.began > 0 {
+				t.lastPlan = findLatestPlanBefore(t.path, t.format, t.began)
+			}
 			return
 		}
 	}
+}
+
+func isPlanToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "update_steps", "todowrite", "todo_write", "update_plan":
+		return true
+	}
+	return false
+}
+
+func isPlanMessage(m *Message) bool {
+	if m == nil || m.Kind != "tool" || !isPlanToolName(m.Name) {
+		return false
+	}
+	return strings.TrimSpace(m.Detail) != "" || strings.TrimSpace(m.Input) != ""
+}
+
+func chunkHasPlanMarker(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	low := bytes.ToLower(b)
+	return bytes.Contains(low, []byte("update_steps")) ||
+		bytes.Contains(low, []byte("todowrite")) ||
+		bytes.Contains(low, []byte("todo_write")) ||
+		bytes.Contains(low, []byte("update_plan"))
+}
+
+// findLatestPlanBefore scans backwards from `before` for the most recent
+// structured plan/todo tool call when openTail's initial byte window started
+// past the last update_steps / TodoWrite / update_plan entry.
+func findLatestPlanBefore(path, format string, before int64) *Message {
+	if before <= 0 || path == "" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	const (
+		defaultChunk = 512 << 10
+		maxLineChunk = 16 << 20
+		maxBackScan  = 64 << 20
+	)
+	minStart := int64(0)
+	if before > maxBackScan {
+		minStart = before - maxBackScan
+	}
+	isACP := format == "doubao" || format == "cursor" || format == "pi" || format == "omp" || format == "acp"
+	end := before
+	chunkSize := int64(defaultChunk)
+	for end > minStart {
+		start := end - chunkSize
+		if start < minStart {
+			start = minStart
+		}
+		buf := make([]byte, end-start)
+		n, rerr := f.ReadAt(buf, start)
+		if n <= 0 && rerr != nil {
+			break
+		}
+		buf = buf[:n]
+		var aligned []byte
+		var nextEnd int64
+		if start > 0 {
+			nl := bytes.IndexByte(buf, '\n')
+			if nl < 0 {
+				if start == minStart || chunkSize >= maxLineChunk {
+					break
+				}
+				chunkSize *= 2
+				continue
+			}
+			aligned = buf[nl+1:]
+			nextEnd = start + int64(nl) + 1
+		} else {
+			aligned = buf
+			nextEnd = 0
+		}
+		chunkSize = defaultChunk
+		if chunkHasPlanMarker(aligned) {
+			lines := bytes.Split(aligned, []byte{'\n'})
+			if isACP {
+				tmp := &transcript{format: format, tools: map[string]*Message{}}
+				for _, ln := range lines {
+					if len(ln) > 0 {
+						tmp.line(ln)
+					}
+				}
+				if tmp.lastPlan != nil {
+					return tmp.lastPlan
+				}
+			} else {
+				for i := len(lines) - 1; i >= 0; i-- {
+					ln := lines[i]
+					if len(ln) == 0 || !chunkHasPlanMarker(ln) {
+						continue
+					}
+					tmp := &transcript{format: format, tools: map[string]*Message{}}
+					tmp.line(ln)
+					if tmp.lastPlan != nil {
+						return tmp.lastPlan
+					}
+				}
+			}
+		}
+		end = nextEnd
+	}
+	return nil
 }
 
 // msgSync sends a transcript to one viewer as patches: the first carries the
@@ -194,7 +312,8 @@ func (t *transcript) openTail() {
 // (a tool call gets its output, a new message lands), so a long conversation
 // is not sent again on every line.
 type msgSync struct {
-	sent map[int]string // position → the message as last sent
+	sent     map[int]string // position → the message as last sent
+	sentPlan string         // JSON of lastPlan as last sent
 }
 
 type msgPatch struct {
@@ -202,6 +321,7 @@ type msgPatch struct {
 	From    int        `json:"from"` // position of msgs[0]
 	Msgs    []*Message `json:"msgs"`
 	Earlier int64      `json:"earlier,omitempty"` // cursor for older messages (see earlier)
+	Plan    *Message   `json:"plan,omitempty"`    // latest plan tool message even when older than the tail view
 }
 
 // patch: what changed since the last call, or nil.
@@ -213,8 +333,15 @@ func (m *msgSync) patch(t *transcript) *msgPatch {
 		b, _ := json.Marshal(msg)
 		enc[i] = string(b)
 	}
+	var planEnc string
+	if t.lastPlan != nil {
+		b, _ := json.Marshal(t.lastPlan)
+		planEnc = string(b)
+	}
+	initial := m.sent == nil
+	planChanged := planEnc != m.sentPlan
 	from := base + len(view)
-	if m.sent == nil {
+	if initial {
 		from = base
 	} else {
 		for i, s := range enc {
@@ -223,7 +350,7 @@ func (m *msgSync) patch(t *transcript) *msgPatch {
 				break
 			}
 		}
-		if from == base+len(view) && len(m.sent) == len(view) {
+		if from == base+len(view) && len(m.sent) == len(view) && !planChanged {
 			if _, ok := m.sent[base]; ok {
 				return nil
 			}
@@ -233,7 +360,12 @@ func (m *msgSync) patch(t *transcript) *msgPatch {
 	for i, s := range enc {
 		m.sent[base+i] = s
 	}
-	return &msgPatch{Base: base, From: from, Msgs: append([]*Message{}, view[from-base:]...), Earlier: t.earlierCursor()}
+	m.sentPlan = planEnc
+	p := &msgPatch{Base: base, From: from, Msgs: append([]*Message{}, view[from-base:]...), Earlier: t.earlierCursor()}
+	if t.lastPlan != nil && (initial || planChanged || from == base) {
+		p.Plan = t.lastPlan
+	}
+	return p
 }
 
 func (t *transcript) curTurnID() string {
@@ -256,6 +388,9 @@ func (t *transcript) add(m *Message) {
 	}
 	if m.Kind == "tool" && m.Summary == "" && m.Input != "" {
 		m.Summary = m.Input
+	}
+	if isPlanMessage(m) {
+		t.lastPlan = m
 	}
 	t.msgs = append(t.msgs, m)
 }
@@ -2066,6 +2201,9 @@ func (t *transcript) acpLine(line []byte) bool {
 				m.DurationMs = e.TS - m.StartedAt
 			}
 		}
+		if isPlanMessage(m) {
+			t.lastPlan = m
+		}
 		return true
 	case "error":
 		if strings.TrimSpace(e.Text) == "" {
@@ -2582,6 +2720,11 @@ func splitCounters(l string) (string, string) {
 
 // ---------------------------------------------------------------- streaming
 
+const (
+	streamChatSlowInterval = 700 * time.Millisecond
+	streamChatFastInterval = 100 * time.Millisecond
+)
+
 // streamChat wraps an agent terminal as a conversation: structured messages
 // from the agent's own transcript, plus a live card with what the terminal is
 // showing right now (progress, or the question it is blocked on).
@@ -2597,115 +2740,163 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		lastLive, lastLog string
 		lastMeta          string
 		lastKind          string
+		kind, status      = "", "shell"
 		beat              = time.Now()
+		nextPoll          time.Time
 		ms                msgSync
+		timer             *time.Timer
 	)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	send := func(ev string, v any) bool {
 		b, _ := json.Marshal(v)
 		beat = time.Now()
 		return sse.send(ev, b) == nil
 	}
+	flushTranscript := func() bool {
+		if tr == nil {
+			return true
+		}
+		if lastLog == "" {
+			tr.openTail()
+			ms = msgSync{}
+		}
+		if tr.update() || lastLog == "" {
+			lastLog = "-"
+			if p := ms.patch(tr); p != nil && !send("patch", p) {
+				return false
+			}
+		}
+		return true
+	}
 	for {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		var info struct {
-			Agent agentDetail `json:"agent"`
-		}
-		err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info)
-		kind, status := "", "shell"
-		if err == nil && info.Agent.Agent != nil {
-			kind, status = *info.Agent.Agent, info.Agent.Status
-			lastKind = kind
-			// herdr says "idle" while a startup dialog is up (Codex's hooks
-			// review, a folder trust); the header already shows it as needing
-			// you, and the card with its choices belongs here too.
-			if status == "idle" && s.herdr.idleButAsking(ctx, id) {
-				status = "blocked"
-			}
-			if s.sup != nil && (status == "idle" || status == "done" || status == "unknown") {
-				if ov, ok := s.sup.workerStatusOverrideForPane(id); ok {
-					status = ov.Status
-				}
-			}
-		} else if err != nil {
-			if _, e := s.herdr.Read(ctx, id, "visible", "text", 1); e != nil {
-				cancel()
-				send("gone", map[string]any{"error": e.Error()})
+		fullPoll := nextPoll.IsZero() || !time.Now().Before(nextPoll)
+		if !fullPoll && status == "working" && tr != nil {
+			if !flushTranscript() {
 				return
 			}
-			// Transient agent.get RPC failure while the pane is still alive:
-			// keep the previously detected agent kind instead of falsely
-			// downgrading meta to status:"shell" and flashing a terminal view.
-			if lastKind != "" {
-				kind, status = lastKind, "working"
+		} else {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			var info struct {
+				Agent agentDetail `json:"agent"`
 			}
-		}
+			err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info)
+			kind, status = "", "shell"
+			if err == nil && info.Agent.Agent != nil {
+				kind, status = *info.Agent.Agent, info.Agent.Status
+				lastKind = kind
+				// herdr says "idle" while a startup dialog is up (Codex's hooks
+				// review, a folder trust); the header already shows it as needing
+				// you, and the card with its choices belongs here too.
+				if status == "idle" && s.herdr.idleButAsking(ctx, id) {
+					status = "blocked"
+				}
+				if s.sup != nil && (status == "idle" || status == "done" || status == "unknown") {
+					if ov, ok := s.sup.workerStatusOverrideForPane(id); ok {
+						status = ov.Status
+					}
+				}
+			} else if err != nil {
+				if _, e := s.herdr.Read(ctx, id, "visible", "text", 1); e != nil {
+					cancel()
+					send("gone", map[string]any{"error": e.Error()})
+					return
+				}
+				// Transient agent.get RPC failure while the pane is still alive:
+				// keep the previously detected agent kind instead of falsely
+				// downgrading meta to status:"shell" and flashing a terminal view.
+				if lastKind != "" {
+					kind, status = lastKind, "working"
+				}
+			}
 
-		if err == nil && kind != "" {
-			if next := s.transcriptFor(id, id, info.Agent, cache); next != tr && next != nil {
-				tr, lastLog = next, ""
-				if !send("reset", map[string]any{}) {
+			if err == nil && kind != "" {
+				if next := s.transcriptFor(id, id, info.Agent, cache); next != tr && next != nil {
+					tr, lastLog = next, ""
+					if !send("reset", map[string]any{}) {
+						cancel()
+						return
+					}
+				}
+			}
+			meta := kind + "|" + status + "|" + boolStr(tr != nil)
+			if meta != lastMeta {
+				lastMeta = meta
+				if !send("meta", map[string]any{"kind": kind, "status": status, "structured": tr != nil}) {
 					cancel()
 					return
 				}
 			}
-		}
-		meta := kind + "|" + status + "|" + boolStr(tr != nil)
-		if meta != lastMeta {
-			lastMeta = meta
-			if !send("meta", map[string]any{"kind": kind, "status": status, "structured": tr != nil}) {
-				cancel()
-				return
-			}
-		}
-		if tr != nil {
-			if lastLog == "" {
-				tr.openTail()
-				ms = msgSync{}
-			}
-			if tr.update() || lastLog == "" {
-				lastLog = "-"
-				if p := ms.patch(tr); p != nil && !send("patch", p) {
+			if tr != nil {
+				if !flushTranscript() {
+					cancel()
+					return
+				}
+			} else if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
+				// No transcript (plain shell, unknown agent): fall back to the terminal log.
+				lastLog = res.Text
+				if !send("log", map[string]any{"text": res.Text}) {
 					cancel()
 					return
 				}
 			}
-		} else if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
-			// No transcript (plain shell, unknown agent): fall back to the terminal log.
-			lastLog = res.Text
-			if !send("log", map[string]any{"text": res.Text}) {
-				cancel()
-				return
-			}
-		}
 
-		// Live card: progress while working, the question while blocked.
-		live := map[string]any{"status": status}
-		if status == "working" || status == "blocked" {
-			if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-				if status == "blocked" {
-					live["approval"] = parseApproval(res.Text)
-				} else {
-					live["tail"], live["meta"] = activityLine(res.Text)
+			// Live card: progress while working, the question while blocked.
+			live := map[string]any{"status": status}
+			if status == "working" || status == "blocked" {
+				if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
+					if status == "blocked" {
+						live["approval"] = parseApproval(res.Text)
+					} else {
+						live["tail"], live["meta"] = activityLine(res.Text)
+					}
 				}
 			}
-		}
-		cancel()
-		if b, _ := json.Marshal(live); string(b) != lastLive {
-			lastLive = string(b)
-			if sse.send("live", b) != nil {
-				return
+			cancel()
+			if b, _ := json.Marshal(live); string(b) != lastLive {
+				lastLive = string(b)
+				if sse.send("live", b) != nil {
+					return
+				}
+				beat = time.Now()
 			}
-			beat = time.Now()
+			nextPoll = time.Now().Add(streamChatSlowInterval)
 		}
 
 		if time.Since(beat) > 15*time.Second {
 			sse.comment()
 			beat = time.Now()
 		}
+		wait := time.Until(nextPoll)
+		if status == "working" && tr != nil && wait > streamChatFastInterval+10*time.Millisecond {
+			wait = streamChatFastInterval
+		}
+		if wait <= 0 {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+				continue
+			}
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+		}
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(700 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }

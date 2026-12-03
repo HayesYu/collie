@@ -47,14 +47,14 @@ const (
 	feishuMergeForwardMaxDepth     = 3
 	feishuMergeForwardMaxMessages  = 50
 	feishuGroupCtxPageSize         = 10
-	feishuGroupCtxMaxMessages      = 10
-	feishuGroupCtxMsgMaxRunes      = 300
-	feishuGroupCtxTotalMaxRunes    = 2500
+	feishuGroupCtxMaxMessages      = 8
+	feishuGroupCtxMsgMaxRunes      = 240
+	feishuGroupCtxTotalMaxRunes    = 1800
 )
 
 var (
 	feishuQuoteFetchTimeout     = 8 * time.Second
-	feishuGroupCtxFetchTimeout  = 5 * time.Second
+	feishuGroupCtxFetchTimeout  = 3 * time.Second
 	feishuQuoteImageTimeout     = 15 * time.Second
 	feishuQuoteTotalTimeout     = 25 * time.Second
 	feishuQuoteMaxImageBytes    = int64(20 << 20)
@@ -202,6 +202,17 @@ type feishuInboundEntry struct {
 	summary     string
 }
 
+type feishuFeedbackMsgMeta struct {
+	chatID       string
+	senderOpenID string
+	senderName   string
+}
+
+// FeishuFeedbackReplyOptions controls optional behavior of ReplyFeedbackGroup.
+type FeishuFeedbackReplyOptions struct {
+	NoMention bool
+}
+
 // FeishuAdapter implements Integration, OutboundIntegration, and
 // IntegrationDescriptor using the official Feishu/Lark WebSocket SDK.
 type FeishuAdapter struct {
@@ -233,7 +244,7 @@ type FeishuAdapter struct {
 	parentWaiters      map[string][]chan struct{} // parent message_id awaited by out-of-order child
 	sentCards          map[string]string          // outbound Feishu message_id -> clean text (fallback for quoted Card 2.0)
 	sentCardOrder      []string
-	feedbackMsgChats   map[string]string // inbound feedback message_id -> feedback chat_id (cross-chat guard)
+	feedbackMsgChats   map[string]feishuFeedbackMsgMeta // inbound feedback message_id -> chat_id & sender metadata (in-memory only; cross-chat guard + auto-mention)
 	feedbackMsgOrder   []string
 	senderNames        map[string]feishuSenderCache
 
@@ -250,7 +261,7 @@ func newFeishuAdapter(sp *Super, mgr *IntegrationManager) *FeishuAdapter {
 		inFlightMsgs:     map[string]chan struct{}{},
 		parentWaiters:    map[string][]chan struct{}{},
 		sentCards:        map[string]string{},
-		feedbackMsgChats: map[string]string{},
+		feedbackMsgChats: map[string]feishuFeedbackMsgMeta{},
 		senderNames:      map[string]feishuSenderCache{},
 	}
 	fa.rehydrateOrigins("")
@@ -707,6 +718,9 @@ func (f *FeishuAdapter) resolveSenderName(ctx context.Context, client *larksdk.C
 		return ""
 	}
 	name := f.fetchSenderName(ctx, client, openID)
+	if name == "" && ctx != nil && ctx.Err() != nil {
+		return ""
+	}
 	f.mu.Lock()
 	if f.senderNames == nil {
 		f.senderNames = map[string]feishuSenderCache{}
@@ -727,16 +741,21 @@ func (f *FeishuAdapter) resolveSenderName(ctx context.Context, client *larksdk.C
 }
 
 func (f *FeishuAdapter) resolveSenderLabel(ctx context.Context, client *larksdk.Client, openID string) (label, from string) {
+	label, from, _ = f.resolveSenderIdentity(ctx, client, openID)
+	return label, from
+}
+
+func (f *FeishuAdapter) resolveSenderIdentity(ctx context.Context, client *larksdk.Client, openID string) (label, from, name string) {
 	openID = strings.TrimSpace(openID)
 	if openID == "" {
-		return "匿名用户", "feishu-group"
+		return "匿名用户", "feishu-group", ""
 	}
 	masked := maskIdentifier(openID)
-	name := f.resolveSenderName(ctx, client, openID)
+	name = f.resolveSenderName(ctx, client, openID)
 	if name != "" {
-		return fmt.Sprintf("%s (%s)", name, masked), name
+		return fmt.Sprintf("%s (%s)", name, masked), name, name
 	}
-	return masked, masked
+	return masked, masked, ""
 }
 
 func formatFeishuGroupFeedback(senderLabel, chatID, messageID, text string) string {
@@ -862,21 +881,33 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 		if !botMentioned {
 			return nil
 		}
-		text, err := f.extractInboundText(ctx, client, messageID, parentID, msgType, deref(msg.Content), msg.Mentions)
+		mainText, mainPaths, err := f.extractMessageContentPartsWithSender(ctx, client, messageID, msgType, deref(msg.Content), msg.Mentions, senderOpenID)
 		if err != nil {
 			log.Printf("feishu-ws: extract feedback content (%s): %v", msgType, err)
 		}
-		text = strings.TrimSpace(text)
+		var quote *feishuQuotedParent
+		if parentID != "" && parentID != messageID {
+			quote = f.fetchQuotedParentWithSender(ctx, client, parentID, senderOpenID)
+		}
+		text := strings.TrimSpace(composeFeishuInboundText(mainText, mainPaths, quote))
 		if text == "" {
 			return nil
 		}
-		var groupCtx string
-		if parentID == "" {
-			groupCtx = f.fetchGroupRecentContext(ctx, client, chatID, messageID)
+		var skipIDs []string
+		if parentID != "" && quote != nil {
+			skipIDs = append(skipIDs, parentID)
 		}
-		senderLabel, senderFrom := f.resolveSenderLabel(ctx, client, senderOpenID)
+		groupCtx := f.fetchGroupRecentContext(ctx, client, feishuGroupCtxOptions{
+			chatID:          chatID,
+			threadID:        threadID,
+			rootID:          rootID,
+			currentMsgID:    messageID,
+			skipMsgIDs:      skipIDs,
+			triggerCreateTS: normalizeFeishuEpochMillis(parseFeishuCreateTime(msg.CreateTime)),
+		})
+		senderLabel, senderFrom, senderName := f.resolveSenderIdentity(ctx, client, senderOpenID)
 		f.recordFeedbackEvent(time.Now())
-		f.recordFeedbackMessage(messageID, chatID)
+		f.recordFeedbackMessage(messageID, chatID, senderOpenID, senderName)
 		if sink != nil {
 			if _, err := sink.EmitEvent(ctx, ExternalEvent{
 				Source:   feishuKind,
@@ -916,6 +947,7 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 	var mainText string
 	var mainPaths []string
 	var mainExtracted bool
+	var parentExpanded bool
 	extractMain := func() {
 		if mainExtracted {
 			return
@@ -937,6 +969,7 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 			return
 		}
 		reEntryID = localParent.entryID
+		parentExpanded = true
 		text = display
 		promptText = composeFeishuLocalQuotedPrompt(display, localParent.attachments)
 	}
@@ -950,6 +983,7 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 		} else {
 			extractMain()
 			if ownText, ok := f.lookupOwnQuotedCard(parentID); ok {
+				parentExpanded = true
 				text = composeFeishuInboundText(mainText, mainPaths, &feishuQuotedParent{text: ownText})
 			} else {
 				var quote *feishuQuotedParent
@@ -972,6 +1006,7 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 							quote = f.buildQuotedParentFromItems(totalCtx, client, parentID, items, senderOpenID)
 						}
 						totalCancel()
+						parentExpanded = quote != nil
 						text = composeFeishuInboundText(mainText, mainPaths, quote)
 					}
 				} else {
@@ -987,16 +1022,24 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 	if text == "" {
 		return nil
 	}
-	// When directly @-mentioned in a group chat without quoting a parent message,
-	// attach recent group context to the Router prompt only (keeping the Web UI bubble concise).
-	if chatType == "group" && parentID == "" && botMentioned {
-		if groupCtx := f.fetchGroupRecentContext(ctx, client, chatID, messageID); groupCtx != "" {
-			basePrompt := strings.TrimSpace(promptText)
-			if basePrompt == "" {
-				basePrompt = text
-			}
-			promptText = groupCtx + "\n\n" + basePrompt
+	// For group chat inbound, attach recent group/thread context via
+	// SourceContext so the Router receives full context right before the message
+	// (immune to the 700-rune trigger spill) while keeping the Web UI bubble
+	// concise and leaving p2p chats untouched.
+	var groupCtx string
+	if chatType == "group" {
+		var skipIDs []string
+		if parentID != "" && parentExpanded {
+			skipIDs = append(skipIDs, parentID)
 		}
+		groupCtx = f.fetchGroupRecentContext(ctx, client, feishuGroupCtxOptions{
+			chatID:          chatID,
+			threadID:        threadID,
+			rootID:          rootID,
+			currentMsgID:    messageID,
+			skipMsgIDs:      skipIDs,
+			triggerCreateTS: normalizeFeishuEpochMillis(parseFeishuCreateTime(msg.CreateTime)),
+		})
 	}
 
 	route := feishuRoute{
@@ -1012,16 +1055,17 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 
 	if sink != nil {
 		if err := sink.EmitHuman(ctx, HumanEvent{
-			Source:    feishuKind,
-			DedupKey:  eventID,
-			Thread:    mainThread,
-			From:      "feishu",
-			Text:      text,
-			Prompt:    promptText,
-			ReEntryID: reEntryID,
-			ChatID:    chatID,
-			MessageID: messageID,
-			ChatType:  chatType,
+			Source:        feishuKind,
+			DedupKey:      eventID,
+			Thread:        mainThread,
+			From:          "feishu",
+			Text:          text,
+			Prompt:        promptText,
+			ReEntryID:     reEntryID,
+			ChatID:        chatID,
+			MessageID:     messageID,
+			ChatType:      chatType,
+			SourceContext: groupCtx,
 			OnEntry: func(eid string) {
 				f.bindEntryOrigin(eid, route)
 				f.recordInboundEntry(messageID, chatID, eid, extractAttachmentPaths(text), humanText(text))
@@ -1648,12 +1692,54 @@ func clipRunes(s string, maxRunes int) string {
 	return strings.TrimRight(string(rs[:maxRunes-1]), " \t\r\n") + "…"
 }
 
-func isFeishuGroupHistoryPermissionErr(code int, msg string) bool {
-	if code == 99991672 || code == 99991663 || code == 230027 {
+func isFeishuGroupHistoryPermissionErr(statusCode, code int, msg string) bool {
+	if statusCode == http.StatusForbidden {
+		return true
+	}
+	if code == 99991672 || code == 99991663 || code == 99991668 || code == 230027 || code == 230002 {
 		return true
 	}
 	low := strings.ToLower(msg)
-	return strings.Contains(low, "im:message.group_msg") || strings.Contains(low, "permission") || strings.Contains(low, "scope")
+	return strings.Contains(low, "im:message.group_msg") ||
+		strings.Contains(low, "permission") ||
+		strings.Contains(low, "scope") ||
+		strings.Contains(low, "forbidden")
+}
+
+func compactFeishuContextBody(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	rawLines := strings.Split(s, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if cleaned := strings.Join(strings.Fields(line), " "); cleaned != "" {
+			lines = append(lines, cleaned)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatGroupContextTime(tsMillis int64) string {
+	if tsMillis <= 0 {
+		return ""
+	}
+	return time.UnixMilli(tsMillis).Format("15:04")
+}
+
+type feishuGroupCtxOptions struct {
+	chatID          string
+	threadID        string
+	rootID          string
+	currentMsgID    string
+	skipMsgIDs      []string
+	triggerCreateTS int64 // normalized Unix millis of the triggering message, if known
+}
+
+type feishuGroupCtxItem struct {
+	id   string
+	msg  *larkim.Message
+	body string
+	ts   int64 // normalized Unix millis (0 if unavailable)
 }
 
 func (f *FeishuAdapter) resolveGroupContextSender(ctx context.Context, client *larksdk.Client, sender *larkim.Sender) string {
@@ -1721,10 +1807,10 @@ func (f *FeishuAdapter) extractGroupContextBody(item *larkim.Message) string {
 		if err := json.Unmarshal([]byte(rawContent), &body); err != nil {
 			return ""
 		}
-		return strings.TrimSpace(cleanFeishuInboundHTML(replaceFeishuMessageMentions(body.Text, item.Mentions)))
+		return compactFeishuContextBody(cleanFeishuInboundHTML(replaceFeishuMessageMentions(body.Text, item.Mentions)))
 	case "post":
 		txt, imgs := parseFeishuPostContent(rawContent)
-		txt = strings.TrimSpace(cleanFeishuInboundHTML(replaceFeishuMessageMentions(txt, item.Mentions)))
+		txt = compactFeishuContextBody(cleanFeishuInboundHTML(replaceFeishuMessageMentions(txt, item.Mentions)))
 		nImg := len(dedupNonEmpty(imgs))
 		if txt == "" {
 			if nImg > 1 {
@@ -1741,10 +1827,10 @@ func (f *FeishuAdapter) extractGroupContextBody(item *larkim.Message) string {
 		return txt
 	case "interactive":
 		if ownText, ok := f.lookupOwnQuotedCard(itemID); ok {
-			return strings.TrimSpace(ownText)
+			return compactFeishuContextBody(ownText)
 		}
 		txt, imgs := parseFeishuInteractiveContent(rawContent)
-		txt = strings.TrimSpace(cleanFeishuInboundHTML(replaceFeishuMessageMentions(txt, item.Mentions)))
+		txt = compactFeishuContextBody(cleanFeishuInboundHTML(replaceFeishuMessageMentions(txt, item.Mentions)))
 		if txt == "" {
 			if len(dedupNonEmpty(imgs)) > 0 {
 				return "[飞书卡片（含图片）]"
@@ -1763,6 +1849,12 @@ func (f *FeishuAdapter) extractGroupContextBody(item *larkim.Message) string {
 			return fmt.Sprintf("[飞书文件：%s]", name)
 		}
 		return "[飞书文件]"
+	case "audio":
+		return "[语音]"
+	case "media":
+		return "[视频]"
+	case "sticker":
+		return "[表情]"
 	case "merge_forward":
 		return "[合并转发消息]"
 	default:
@@ -1773,82 +1865,74 @@ func (f *FeishuAdapter) extractGroupContextBody(item *larkim.Message) string {
 	}
 }
 
-// fetchGroupRecentContext fetches up to the last 10 messages of a group chat
-// when @Collie is invoked without quoting a parent message. Any permission error
-// (e.g. missing im:message.group_msg) or network/API timeout degrades silently
-// to "" so inbound message delivery is never blocked.
-func (f *FeishuAdapter) fetchGroupRecentContext(ctx context.Context, client *larksdk.Client, chatID, currentMsgID string) string {
-	chatID = strings.TrimSpace(chatID)
-	currentMsgID = strings.TrimSpace(currentMsgID)
-	if client == nil || chatID == "" {
-		return ""
-	}
-	timeout := feishuGroupCtxFetchTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	req := larkim.NewListMessageReqBuilder().
-		ContainerIdType("chat").
-		ContainerId(chatID).
+func (f *FeishuAdapter) listFeishuContainerMessages(ctx context.Context, client *larksdk.Client, containerType, containerID string, endTimeSec int64) (items []*larkim.Message, permErr bool, err error) {
+	builder := larkim.NewListMessageReqBuilder().
+		ContainerIdType(containerType).
+		ContainerId(containerID).
 		SortType("ByCreateTimeDesc").
-		PageSize(feishuGroupCtxPageSize).
-		Build()
-	resp, err := client.Im.V1.Message.List(reqCtx, req)
+		PageSize(feishuGroupCtxPageSize)
+	// Feishu OpenAPI supports end_time (Unix seconds) on "chat" containers;
+	// "thread" containers do not support start_time/end_time filtering.
+	if containerType == "chat" && endTimeSec > 0 {
+		builder.EndTime(strconv.FormatInt(endTimeSec, 10))
+	}
+	resp, err := client.Im.V1.Message.List(ctx, builder.Build())
 	if err != nil {
-		log.Printf("feishu-ws: fetch group recent context chat=%s failed (degrading): %v", maskIdentifier(chatID), err)
-		return ""
+		return nil, false, err
 	}
-	if resp == nil || !resp.Success() {
-		if resp != nil {
-			if isFeishuGroupHistoryPermissionErr(resp.Code, resp.Msg) {
-				log.Printf("feishu-ws: group recent context unavailable for chat=%s (code=%d; enable optional scope im:message.group_msg to attach recent group history)", maskIdentifier(chatID), resp.Code)
-			} else {
-				log.Printf("feishu-ws: fetch group recent context chat=%s api error code=%d msg=%s (degrading)", maskIdentifier(chatID), resp.Code, resp.Msg)
-			}
-		}
-		return ""
+	if resp == nil {
+		return nil, false, errors.New("empty list response")
 	}
-	if resp.Data == nil || len(resp.Data.Items) == 0 {
-		return ""
+	statusCode := 0
+	if resp.ApiResp != nil {
+		statusCode = resp.ApiResp.StatusCode
 	}
+	if !resp.Success() || statusCode >= 400 {
+		isPerm := isFeishuGroupHistoryPermissionErr(statusCode, resp.Code, resp.Msg)
+		return nil, isPerm, fmt.Errorf("status=%d code=%d msg=%s", statusCode, resp.Code, resp.Msg)
+	}
+	if resp.Data == nil {
+		return nil, false, nil
+	}
+	return resp.Data.Items, false, nil
+}
 
-	type ctxItem struct {
-		msg  *larkim.Message
-		body string
-		ts   int64
-	}
-	var filtered []ctxItem
-	for _, it := range resp.Data.Items {
+func (f *FeishuAdapter) filterGroupContextItems(items []*larkim.Message, skipSet map[string]bool, triggerCreateTS int64) []feishuGroupCtxItem {
+	seen := make(map[string]bool, len(items))
+	var filtered []feishuGroupCtxItem
+	for _, it := range items {
 		if it == nil {
 			continue
 		}
-		if id := strings.TrimSpace(deref(it.MessageId)); id != "" && id == currentMsgID {
-			continue
+		id := strings.TrimSpace(deref(it.MessageId))
+		if id != "" {
+			if skipSet[id] || seen[id] {
+				continue
+			}
+			seen[id] = true
 		}
 		if it.Deleted != nil && *it.Deleted {
+			continue
+		}
+		ts := normalizeFeishuEpochMillis(parseFeishuCreateTime(it.CreateTime))
+		if triggerCreateTS > 0 && ts > triggerCreateTS {
 			continue
 		}
 		body := f.extractGroupContextBody(it)
 		if body == "" {
 			continue
 		}
-		filtered = append(filtered, ctxItem{
+		filtered = append(filtered, feishuGroupCtxItem{
+			id:   id,
 			msg:  it,
 			body: clipRunes(body, feishuGroupCtxMsgMaxRunes),
-			ts:   parseFeishuCreateTime(it.CreateTime),
+			ts:   ts,
 		})
 	}
-	if len(filtered) == 0 {
-		return ""
-	}
-
 	// API returns newest-first (ByCreateTimeDesc); reverse to chronological order
 	// and stably sort by CreateTime when timestamps are available.
 	slices.Reverse(filtered)
-	slices.SortStableFunc(filtered, func(a, b ctxItem) int {
+	slices.SortStableFunc(filtered, func(a, b feishuGroupCtxItem) int {
 		if a.ts <= 0 || b.ts <= 0 || a.ts == b.ts {
 			return 0
 		}
@@ -1857,14 +1941,145 @@ func (f *FeishuAdapter) fetchGroupRecentContext(ctx context.Context, client *lar
 		}
 		return 1
 	})
-	if len(filtered) > feishuGroupCtxMaxMessages {
+	return filtered
+}
+
+func hasGroupCtxItem(items []feishuGroupCtxItem, msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	for _, it := range items {
+		if it.id == msgID {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchGroupRecentContext fetches recent messages (up to feishuGroupCtxMaxMessages)
+// before an inbound group chat message. For topic/thread messages (thread_id != ""),
+// it prioritizes the thread container to avoid pulling unrelated group chatter and
+// falls back to the chat container only when the thread yields no additional context.
+// Any permission error (e.g. HTTP 403 / missing im:message.group_msg) or timeout
+// degrades silently to "" so inbound message delivery is never blocked.
+func (f *FeishuAdapter) fetchGroupRecentContext(ctx context.Context, client *larksdk.Client, opts feishuGroupCtxOptions) string {
+	chatID := strings.TrimSpace(opts.chatID)
+	threadID := strings.TrimSpace(opts.threadID)
+	rootID := strings.TrimSpace(opts.rootID)
+	currentMsgID := strings.TrimSpace(opts.currentMsgID)
+	if client == nil || (chatID == "" && threadID == "") {
+		return ""
+	}
+	timeout := feishuGroupCtxFetchTimeout
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	skipSet := make(map[string]bool, 1+len(opts.skipMsgIDs))
+	if currentMsgID != "" {
+		skipSet[currentMsgID] = true
+	}
+	for _, id := range opts.skipMsgIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			skipSet[id] = true
+		}
+	}
+
+	var filtered []feishuGroupCtxItem
+	fromThread := false
+	if threadID != "" {
+		items, permErr, err := f.listFeishuContainerMessages(reqCtx, client, "thread", threadID, 0)
+		if err != nil {
+			if permErr {
+				log.Printf("feishu-ws: group thread context unavailable for thread=%s (%v; enable optional scope im:message.group_msg to attach recent group history)", maskIdentifier(threadID), err)
+				return ""
+			}
+			log.Printf("feishu-ws: fetch group thread context thread=%s failed (falling back to chat): %v", maskIdentifier(threadID), err)
+		} else {
+			filtered = f.filterGroupContextItems(items, skipSet, opts.triggerCreateTS)
+			if len(filtered) > 0 {
+				fromThread = true
+			}
+		}
+	}
+	if !fromThread && reqCtx.Err() == nil && chatID != "" {
+		var endTimeSec int64
+		if opts.triggerCreateTS > 0 {
+			endTimeSec = opts.triggerCreateTS/1000 + 1
+		}
+		items, permErr, err := f.listFeishuContainerMessages(reqCtx, client, "chat", chatID, endTimeSec)
+		if err != nil {
+			if permErr {
+				log.Printf("feishu-ws: group recent context unavailable for chat=%s (%v; enable optional scope im:message.group_msg to attach recent group history)", maskIdentifier(chatID), err)
+			} else {
+				log.Printf("feishu-ws: fetch group recent context chat=%s failed (degrading): %v", maskIdentifier(chatID), err)
+			}
+			return ""
+		}
+		filtered = f.filterGroupContextItems(items, skipSet, opts.triggerCreateTS)
+	}
+
+	// If this is a multi-hop reply chain whose root message scrolled past the
+	// recent window (and wasn't already expanded as the quoted parent), recover
+	// the root message within the same short timeout budget.
+	var rootItem *feishuGroupCtxItem
+	if rootID != "" && !skipSet[rootID] && !hasGroupCtxItem(filtered, rootID) && reqCtx.Err() == nil {
+		if rootItems, err := f.fetchMessageItems(reqCtx, client, rootID); err == nil && len(rootItems) > 0 {
+			if rmsg := findFeishuMessageItem(rootItems, rootID); rmsg != nil && (rmsg.Deleted == nil || !*rmsg.Deleted) {
+				rChatID := strings.TrimSpace(deref(rmsg.ChatId))
+				if rChatID == "" || chatID == "" || rChatID == chatID {
+					ts := normalizeFeishuEpochMillis(parseFeishuCreateTime(rmsg.CreateTime))
+					if opts.triggerCreateTS <= 0 || ts <= opts.triggerCreateTS {
+						if body := f.extractGroupContextBody(rmsg); body != "" {
+							rootItem = &feishuGroupCtxItem{
+								id:   rootID,
+								msg:  rmsg,
+								body: clipRunes(body, feishuGroupCtxMsgMaxRunes),
+								ts:   ts,
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if rootItem != nil {
+		keepRecent := feishuGroupCtxMaxMessages - 1
+		if keepRecent < 0 {
+			keepRecent = 0
+		}
+		if len(filtered) > keepRecent {
+			filtered = filtered[len(filtered)-keepRecent:]
+		}
+		filtered = append([]feishuGroupCtxItem{*rootItem}, filtered...)
+		slices.SortStableFunc(filtered, func(a, b feishuGroupCtxItem) int {
+			if a.ts <= 0 || b.ts <= 0 || a.ts == b.ts {
+				return 0
+			}
+			if a.ts < b.ts {
+				return -1
+			}
+			return 1
+		})
+	} else if len(filtered) > feishuGroupCtxMaxMessages {
 		filtered = filtered[len(filtered)-feishuGroupCtxMaxMessages:]
+	}
+
+	if len(filtered) == 0 {
+		return ""
 	}
 
 	formatted := make([]string, 0, len(filtered))
 	for _, it := range filtered {
 		sender := f.resolveGroupContextSender(reqCtx, client, it.msg.Sender)
-		lines := appendFormattedSenderLines(nil, "", sender, it.body)
+		prefix := sender
+		if hhmm := formatGroupContextTime(it.ts); hhmm != "" {
+			prefix = "[" + hhmm + "] " + sender
+		}
+		lines := appendFormattedSenderLines(nil, "", prefix, it.body)
 		if len(lines) > 0 {
 			formatted = append(formatted, strings.Join(lines, "\n"))
 		}
@@ -1877,7 +2092,7 @@ func (f *FeishuAdapter) fetchGroupRecentContext(ctx context.Context, client *lar
 	headerRunes := len([]rune(header))
 	maxTotal := feishuGroupCtxTotalMaxRunes
 	if maxTotal <= headerRunes+10 {
-		maxTotal = 2500
+		maxTotal = 1800
 	}
 
 	// Keep the most recent entries that fit within feishuGroupCtxTotalMaxRunes.
@@ -2988,7 +3203,9 @@ func isFeishuCardDowngradePlaceholder(s string) bool {
 
 func isLarkFooterLine(s string) bool {
 	s = strings.TrimSpace(s)
-	return s == larkFooterMarkdown || (strings.Contains(s, collieHomepageURL) && strings.Contains(s, "放牧一群 Agent"))
+	return s == larkFooterMarkdown ||
+		(strings.Contains(s, collieHomepageURL) &&
+			(strings.Contains(s, "你的个人 Super Agent") || strings.Contains(s, "放牧一群 Agent")))
 }
 
 // parseFeishuInteractiveContent extracts readable text and image keys from
@@ -3496,6 +3713,9 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 			p := *entry.Pick
 			entryCopy.Pick = &p
 		}
+		if cleanTopic(entryCopy.Topic) == "" {
+			entryCopy.Topic = f.sp.effectiveEntryTopicDisplayLocked(entry)
+		}
 	}
 	alreadyDismissed := f.sp.st.Dismissed[entryID] || (entry != nil && entry.Pick != nil && entry.Pick.State != PickStateReceded)
 	f.sp.mu.Unlock()
@@ -3571,6 +3791,31 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 	switch action {
 	case "pick_opt":
 		optIdx, ok := valueInt(val, "opt_idx")
+		if len(entryCopy.SwitchOptions) > 0 {
+			if !ok || optIdx < 0 || optIdx >= len(entryCopy.SwitchOptions) {
+				return &larkcallback.CardActionTriggerResponse{
+					Toast: &larkcallback.Toast{Type: "warning", Content: "切换选项索引无效"},
+				}, nil
+			}
+			opt, _, err := f.sp.ApplyQuotaSwitchRecovery(ctx, entryID, optIdx)
+			if err != nil {
+				return &larkcallback.CardActionTriggerResponse{
+					Toast: &larkcallback.Toast{Type: "warning", Content: clip(err.Error(), 60)},
+				}, nil
+			}
+			if route.chatID != "" {
+				f.bindEntryOrigin(entryID, route)
+			}
+			if entryCopy.Thread == "" || entryCopy.Thread == mainThread {
+				_, _, _ = f.sp.MarkChatRead(entryID)
+			}
+			summary := "已切换：" + opt.Label + "（正在继续处理刚才的消息）"
+			card := buildFeishuEntryCard(&entryCopy, f.jumpLink(), summary)
+			return &larkcallback.CardActionTriggerResponse{
+				Toast: &larkcallback.Toast{Type: "success", Content: clip("已切换："+opt.Label, 50)},
+				Card:  &larkcallback.Card{Type: "raw", Data: card},
+			}, nil
+		}
 		opts := cleanOptions(entryCopy.Options)
 		if !ok || optIdx < 0 || optIdx >= len(opts) {
 			return &larkcallback.CardActionTriggerResponse{
@@ -3821,16 +4066,21 @@ func (f *FeishuAdapter) recordFeedbackEvent(at time.Time) {
 	}
 }
 
-func (f *FeishuAdapter) recordFeedbackMessage(messageID, chatID string) {
+func (f *FeishuAdapter) recordFeedbackMessage(messageID, chatID, senderOpenID, senderName string) {
 	messageID = strings.TrimSpace(messageID)
 	chatID = strings.TrimSpace(chatID)
 	if messageID == "" || chatID == "" {
 		return
 	}
+	meta := feishuFeedbackMsgMeta{
+		chatID:       chatID,
+		senderOpenID: strings.TrimSpace(senderOpenID),
+		senderName:   strings.TrimSpace(senderName),
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.feedbackMsgChats == nil {
-		f.feedbackMsgChats = map[string]string{}
+		f.feedbackMsgChats = map[string]feishuFeedbackMsgMeta{}
 	}
 	if _, exists := f.feedbackMsgChats[messageID]; !exists {
 		f.feedbackMsgOrder = append(f.feedbackMsgOrder, messageID)
@@ -3840,7 +4090,7 @@ func (f *FeishuAdapter) recordFeedbackMessage(messageID, chatID string) {
 			delete(f.feedbackMsgChats, drop)
 		}
 	}
-	f.feedbackMsgChats[messageID] = chatID
+	f.feedbackMsgChats[messageID] = meta
 }
 
 var feishuSafeIDRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{3,128}$`)
@@ -3851,8 +4101,11 @@ var feishuSafeIDRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{3,128}$`)
 //  2. reply_to_message_id is mandatory (prevents unsolicited group broadcasts);
 //  3. if reply_to_message_id was observed in another chat, reject cross-chat mixup;
 //  4. sends a clean plain-text quote-reply (never exposes private Hub jump links
-//     or interactive buttons, and never mutates lastInbound / lastP2P routing).
-func (f *FeishuAdapter) ReplyFeedbackGroup(ctx context.Context, chatID, replyToMessageID, text string) (OutboundReceipt, error) {
+//     or interactive buttons, and never mutates lastInbound / lastP2P routing);
+//  5. unless disabled via NoMention, auto-prefixes an <at user_id="..."> mention
+//     for the original feedback sender recorded in memory (degrading safely when
+//     missing or invalid, and never leaking raw open_id to LLM/UI/sentCards).
+func (f *FeishuAdapter) ReplyFeedbackGroup(ctx context.Context, chatID, replyToMessageID, text string, opts ...FeishuFeedbackReplyOptions) (OutboundReceipt, error) {
 	chatID = strings.TrimSpace(chatID)
 	replyToMessageID = strings.TrimSpace(replyToMessageID)
 	text = strings.TrimSpace(text)
@@ -3891,13 +4144,22 @@ func (f *FeishuAdapter) ReplyFeedbackGroup(ctx context.Context, chatID, replyToM
 	}
 
 	f.mu.RLock()
-	recordedChat := f.feedbackMsgChats[replyToMessageID]
+	meta, hasMeta := f.feedbackMsgChats[replyToMessageID]
 	f.mu.RUnlock()
-	if recordedChat != "" && recordedChat != chatID {
+	if hasMeta && meta.chatID != "" && meta.chatID != chatID {
 		return OutboundReceipt{}, errors.New("目标消息 ID 与指定群 ID 不匹配，已拒绝外发")
 	}
 
-	contentBytes, err := json.Marshal(map[string]string{"text": text})
+	var opt FeishuFeedbackReplyOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	outboundText := text
+	if hasMeta && !opt.NoMention {
+		outboundText = prependFeishuTextMention(outboundText, meta.senderOpenID, meta.senderName)
+	}
+
+	contentStr, err := marshalJSONNoEscapeHTML(map[string]string{"text": outboundText})
 	if err != nil {
 		return OutboundReceipt{}, err
 	}
@@ -3907,7 +4169,7 @@ func (f *FeishuAdapter) ReplyFeedbackGroup(ctx context.Context, chatID, replyToM
 		MessageId(replyToMessageID).
 		Body(larkim.NewReplyMessageReqBodyBuilder().
 			MsgType("text").
-			Content(string(contentBytes)).
+			Content(contentStr).
 			Build()).
 		Build()
 	resp, err := client.Im.V1.Message.Reply(sctx, req)
@@ -4399,6 +4661,13 @@ func (f *FeishuAdapter) SendReply(ctx context.Context, e *Entry, link string) (O
 		cp.suppressFeishuMention = true
 		e = &cp
 	}
+	if cleanTopic(e.Topic) == "" && f.sp != nil {
+		if tp := f.sp.effectiveEntryTopicDisplay(e); tp != "" {
+			cp := *e
+			cp.Topic = tp
+			e = &cp
+		}
+	}
 	card := buildFeishuEntryCardWithMention(e, link, "", target.mentionOpenID)
 	msgID, err := f.sendCardWithThread(ctx, client, target.recvType, target.recvID, target.replyMsgID, target.replyInThread, card)
 	if err != nil {
@@ -4434,6 +4703,12 @@ func (f *FeishuAdapter) SendNotices(ctx context.Context, ns []notice, link strin
 		var cp Entry
 		if e != nil {
 			cp = *e
+			if cleanTopic(cp.Topic) == "" {
+				cp.Topic = f.sp.effectiveEntryTopicDisplayLocked(e)
+			}
+			if cleanTopic(cp.Topic) == "" {
+				cp.Topic = cleanTopic(ns[0].topic)
+			}
 		}
 		f.sp.mu.Unlock()
 		if e != nil {
@@ -4452,6 +4727,28 @@ func (f *FeishuAdapter) SendNotices(ctx context.Context, ns []notice, link strin
 				f.mgr.recordActivity(feishuKind)
 			}
 			return nil
+		}
+	}
+	if f.sp != nil {
+		needsLookup := false
+		for _, n := range ns {
+			if cleanTopic(n.topic) == "" && n.entryID != "" {
+				needsLookup = true
+				break
+			}
+		}
+		if needsLookup {
+			enriched := append([]notice(nil), ns...)
+			f.sp.mu.Lock()
+			for i := range enriched {
+				if cleanTopic(enriched[i].topic) == "" && enriched[i].entryID != "" {
+					if e := f.sp.findEntryLocked(enriched[i].entryID); e != nil {
+						enriched[i].topic = f.sp.effectiveEntryTopicDisplayLocked(e)
+					}
+				}
+			}
+			f.sp.mu.Unlock()
+			ns = enriched
 		}
 	}
 	raw := buildFeishuNoticesCard(ns, link, mentionOpenID)
@@ -4493,6 +4790,9 @@ func (f *FeishuAdapter) SyncResolved(ctx context.Context, receipt OutboundReceip
 			f.sp.mu.Lock()
 			if e := f.sp.findEntryLocked(rec.EntryID); e != nil {
 				cp := *e
+				if cleanTopic(cp.Topic) == "" {
+					cp.Topic = f.sp.effectiveEntryTopicDisplayLocked(e)
+				}
 				entry = &cp
 			}
 			f.sp.mu.Unlock()
@@ -4691,14 +4991,18 @@ func nonEmpty(a, b string) string {
 
 // ---------------------------------------------------------------- card builders (JSON 2.0)
 
-func marshalCardJSON(card map[string]any) (string, error) {
+func marshalJSONNoEscapeHTML(v any) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(card); err != nil {
+	if err := enc.Encode(v); err != nil {
 		return "", err
 	}
 	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func marshalCardJSON(card map[string]any) (string, error) {
+	return marshalJSONNoEscapeHTML(card)
 }
 
 var feishuMentionOpenIDRe = regexp.MustCompile(`^ou_[A-Za-z0-9_-]{1,125}$`)
@@ -4709,6 +5013,56 @@ func sanitizeFeishuMentionOpenID(openID string) string {
 		return ""
 	}
 	return openID
+}
+
+func sanitizeFeishuTextMentionName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	lastSpace := false
+	for _, r := range name {
+		switch r {
+		case '<', '>':
+			continue
+		case '\r', '\n', '\t':
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		default:
+			if r < 0x20 || r == 0x7f {
+				continue
+			}
+			b.WriteRune(r)
+			lastSpace = r == ' '
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func feishuTextMentionTag(openID, name string) string {
+	id := sanitizeFeishuMentionOpenID(openID)
+	if id == "" {
+		return ""
+	}
+	return fmt.Sprintf(`<at user_id="%s">%s</at>`, id, sanitizeFeishuTextMentionName(name))
+}
+
+func prependFeishuTextMention(text, openID, name string) string {
+	if strings.Contains(strings.ToLower(text), "<at user_id=") {
+		return text
+	}
+	tag := feishuTextMentionTag(openID, name)
+	if tag == "" {
+		return text
+	}
+	if text == "" {
+		return tag
+	}
+	return tag + " " + text
 }
 
 func firstValidFeishuOpenID(ids []string) string {
@@ -4895,11 +5249,8 @@ func buildFeishuEntryCardWithMention(e *Entry, link, resolvedSummary, mentionOpe
 			"update_multi": true,
 			"summary":      map[string]string{"content": clip(summary, 60)},
 		},
-		"header": map[string]any{
-			"title":    map[string]string{"tag": "plain_text", "content": title},
-			"template": color,
-		},
-		"body": map[string]any{"elements": els},
+		"header": buildFeishuCardHeader(title, color, e.Topic),
+		"body":   map[string]any{"elements": els},
 	}
 }
 

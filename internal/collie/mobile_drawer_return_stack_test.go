@@ -497,21 +497,26 @@ assert.equal(visibleDrawerCount(), 1, "only notes visible after return");
 assert.equal(T.getReturnStack().length, 0);
 assert.equal(histIdx, histBefore1, "in-app back unwinds history entry");
 
-// Re-enter Worker from notes, then swipe down handle -> returns to notes
+// Re-enter Worker from notes, then swipe down handle -> dismisses straight to main chat and clears return stack (#t23932)
 npBody.scrollTop = 166;
 notesPane.dispatch("click", { target: npTask, button: 0 });
 assert.equal(T.getActiveWorkerKey(), "fix-alpha");
+assert.equal(T.getReturnStack().length, 1);
 dragDownDrawer(wdHandle, wdDrawer);
 assert.equal(T.getActiveWorkerKey(), null);
-assert.equal(T.getNotesOpen(), true, "swiping down child worker drawer returns to notes");
-assert.equal(npBody.scrollTop, 166);
+assert.equal(T.getNotesOpen(), false, "swiping down child worker drawer dismisses straight to main chat without reopening notes");
+assert.equal(T.getReturnStack().length, 0, "swiping down clears drawerReturnStack");
+assert.equal(wdBack.hidden, true, "swiping down hides #wd-return");
+assert.equal(histIdx, histBefore1, "swiping down unwinds pushed drawer history");
 
 // Re-enter Worker from notes, then Browser Back (history.back -> popstate) -> returns to notes
+openMobileNotes("notes", 166);
 notesPane.dispatch("click", { target: npTask, button: 0 });
 assert.equal(T.getActiveWorkerKey(), "fix-alpha");
 ctx.history.back();
 assert.equal(T.getActiveWorkerKey(), null);
 assert.equal(T.getNotesOpen(), true, "browser back restores notes drawer");
+assert.equal(npBody.scrollTop, 166);
 assert.equal(T.getReturnStack().length, 0);
 
 // ── Case 2: 小本本 (话题 Tab + scrollTop=210) -> 话题抽屉 -> close × returns to 小本本 话题 Tab + scrollTop=210 ──
@@ -635,7 +640,8 @@ assert.equal(T.getActiveThreadRoot(), "e1");
 assert.equal(tdBody.scrollTop, 180, "restores thread scrollTop");
 assert.equal(tdBack.hidden, true, "top-level thread still has no back button");
 
-// Also verify a.fpath link inside #thread-drawer records thread origin
+// Also verify a.fpath link inside #thread-drawer records thread origin,
+// and swiping down #file-view dismisses straight to main chat without reopening thread (#t23932)
 tdBody.scrollTop = 205;
 const fpathLink = makeEl("td-fpath", "A");
 fpathLink.dataset.path = "/tmp/demo/plan.md";
@@ -648,8 +654,11 @@ doc.dispatch("click", { target: fpathLink, button: 0 });
 assert.equal(getEl("#app").classList.contains("has-file"), true);
 assert.equal(getEl("#fv-return-label").textContent, "话题");
 dragDownDrawer(fvHandle, fvDrawer);
-assert.equal(T.getActiveThreadRoot(), "e1", "swiping down file drawer returns to thread");
-assert.equal(tdBody.scrollTop, 205);
+assert.equal(getEl("#app").classList.contains("has-file"), false, "swiping down file drawer closes it");
+assert.equal(T.getActiveThreadRoot(), null, "swiping down file drawer returns straight to main chat without reopening thread");
+assert.equal(T.getReturnStack().length, 0, "swiping down file drawer clears return stack");
+assert.equal(fvBack.hidden, true, "swiping down file drawer hides #fv-return");
+T.openThreadDrawer("e1", "e3", "e3");
 
 // ── Case 5: 话题 -> Worker -> 点 #wd-thread-btn 退栈回原话题无死循环 ──
 const tdWorkerLink = makeEl("td-wk-a", "A");

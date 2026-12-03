@@ -745,3 +745,25 @@ func pipeHerdrStream(ctx context.Context, st net.Conn, sock string, firstLine []
 	h.Close()
 	st.Close()
 }
+
+// tryBridgedPromptFallback handles herdr 0.9+ rejecting agent.prompt with
+// agent_not_ready ("... is no longer the pane foreground process") when the
+// pane runs a bridged wrapper (such as `collie _bridge claude-sg` / `docker`)
+// rather than the agent binary directly. It only falls back to bracketed paste
+// when launch has settled, herdr reports the agent idle/done, and no dialog is
+// asking a question on screen.
+func (h *Herdr) tryBridgedPromptFallback(ctx context.Context, pane, text string, he *HerdrError, launchPending bool, status string) (error, bool) {
+	if he == nil || he.Code != "agent_not_ready" || launchPending {
+		return nil, false
+	}
+	if !strings.Contains(strings.ToLower(he.Message), "is no longer the pane foreground process") {
+		return nil, false
+	}
+	if status != "idle" && status != "done" {
+		return nil, false
+	}
+	if h.ScreenAsks(ctx, pane) {
+		return &HerdrError{Code: "agent_blocked", Message: "agent is showing a question"}, true
+	}
+	return h.sendBracketedPrompt(ctx, pane, text), true
+}

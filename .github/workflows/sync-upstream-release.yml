@@ -9,6 +9,11 @@ on:
         description: 'Specific upstream tag (e.g. v0.2.82); leave empty for latest'
         required: false
         type: string
+      force:
+        description: 'Republish existing release assets for the tag (for fork hotfixes)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -27,6 +32,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          FORCE_REPUBLISH: ${{ github.event.inputs.force }}
         run: |
           set -euo pipefail
           if [ -n "${INPUT_TAG}" ]; then
@@ -41,11 +47,11 @@ jobs:
           echo "tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
 
           DRAFT=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${UPSTREAM_TAG}" --jq '.draft' 2>/dev/null || echo "missing")
-          if [ "${DRAFT}" = "false" ]; then
+          if [ "${DRAFT}" = "false" ] && [ "${FORCE_REPUBLISH}" != "true" ]; then
             echo "Release ${UPSTREAM_TAG} is already published on ${GITHUB_REPOSITORY}; skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Need to sync and publish ${UPSTREAM_TAG}."
+            echo "Need to sync and publish ${UPSTREAM_TAG} (draft=${DRAFT}, force=${FORCE_REPUBLISH:-false})."
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -115,7 +121,7 @@ jobs:
           TAG: ${{ steps.check.outputs.tag }}
         run: |
           set -euo pipefail
-          if ! go test -v ./internal/collie -run 'Test(ParseClaudeSGBridgeArgs|ResolveClaudeSGTarget|SafePaneFileNameAndSessionID|FindTranscriptClaudeSG|ClaudeModelsWithClaudeSGLauncher|ParseClaudeStartRPC|AgentMissingWithClaudeSGLauncher|HandleHerdrStream|ForkReleaseRepoURL|NodeAssistedHubSelfUpdate)'; then
+          if ! go test -v ./internal/collie -run 'Test(ParseClaudeSGBridgeArgs|ResolveClaudeSGTarget|SafePaneFileNameAndSessionID|FindTranscriptClaudeSG|ClaudeModelsWithClaudeSGLauncher|ParseClaudeStartRPC|AgentMissingWithClaudeSGLauncher|HandleHerdrStream|ForkReleaseRepoURL|NodeAssistedHubSelfUpdate|ClaudeSGStopFlagAndSignalForwarding|HerdrPromptBridgedFallback)'; then
             TITLE="[Auto-Sync] Tests failed syncing upstream ${TAG}"
             OPEN=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${TITLE}\" in:title" --json number --jq 'length')
             if [ "${OPEN}" = "0" ]; then

@@ -817,6 +817,9 @@ func (h *Herdr) Prompt(ctx context.Context, target, text string) error {
 	if !info.Agent.LaunchPending && (info.Agent.Status == "working" || info.Agent.Status == "blocked") {
 		return &HerdrError{Code: "agent_blocked", Message: "agent is " + info.Agent.Status}
 	}
+	if fallbackErr, ok := h.tryBridgedPromptFallback(ctx, pane, text, he, info.Agent.LaunchPending, info.Agent.Status); ok {
+		return fallbackErr
+	}
 	return err
 }
 

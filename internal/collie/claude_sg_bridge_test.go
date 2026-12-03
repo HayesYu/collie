@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -555,5 +556,226 @@ func TestClaudeSGStopFlagAndSignalForwarding(t *testing.T) {
 	}
 	if strings.TrimSpace(string(b)) == "" {
 		t.Fatalf("expected non-empty timestamp payload in stop flag")
+	}
+}
+
+func TestHerdrPromptBridgedFallback(t *testing.T) {
+	oldDelay := promptPasteEnterDelay
+	promptPasteEnterDelay = 0
+	t.Cleanup(func() { promptPasteEnterDelay = oldDelay })
+
+	type testCase struct {
+		name           string
+		target         string
+		promptErrMsg   string
+		agentStatus    string
+		launchPending  bool
+		screenText     string
+		wantErrCode    string
+		wantErrContain string
+		wantSendText   int
+		wantSendKeys   int
+	}
+
+	cases := []testCase{
+		{
+			name:         "bridged idle pane falls back to bracketed paste",
+			target:       "w1:p1",
+			promptErrMsg: "agent cc-worker (pane w1:p1) is no longer the pane foreground process",
+			agentStatus:  "idle",
+			screenText:   "❯ ",
+			wantSendText: 1,
+			wantSendKeys: 1,
+		},
+		{
+			name:         "bridged done pane resolved by name falls back to bracketed paste",
+			target:       "cc-worker",
+			promptErrMsg: "agent cc-worker (pane w1:p1) is no longer the pane foreground process",
+			agentStatus:  "done",
+			screenText:   "? for shortcuts",
+			wantSendText: 1,
+			wantSendKeys: 1,
+		},
+		{
+			name:           "launch_pending blocks fallback",
+			target:         "w1:p1",
+			promptErrMsg:   "agent cc-worker (pane w1:p1) is no longer the pane foreground process",
+			agentStatus:    "idle",
+			launchPending:  true,
+			screenText:     "❯ ",
+			wantErrCode:    "agent_not_ready",
+			wantErrContain: "no longer the pane foreground process",
+		},
+		{
+			name:           "approval dialog on idle screen blocks fallback",
+			target:         "w1:p1",
+			promptErrMsg:   "agent cc-worker (pane w1:p1) is no longer the pane foreground process",
+			agentStatus:    "idle",
+			screenText:     "Do you trust this folder?\n❯ 1. Yes, proceed\n  2. No\nEnter to confirm · Esc to cancel",
+			wantErrCode:    "agent_blocked",
+			wantErrContain: "blocked",
+		},
+		{
+			name:           "approval dialog on done screen blocks fallback via ScreenAsks",
+			target:         "w1:p1",
+			promptErrMsg:   "agent cc-worker (pane w1:p1) is no longer the pane foreground process",
+			agentStatus:    "done",
+			screenText:     "Do you trust this folder?\n❯ 1. Yes, proceed\n  2. No\nEnter to confirm · Esc to cancel",
+			wantErrCode:    "agent_blocked",
+			wantErrContain: "showing a question",
+		},
+		{
+			name:           "starting status blocks fallback",
+			target:         "w1:p1",
+			promptErrMsg:   "agent cc-worker (pane w1:p1) is no longer the pane foreground process",
+			agentStatus:    "starting",
+			screenText:     "❯ ",
+			wantErrCode:    "agent_not_ready",
+			wantErrContain: "no longer the pane foreground process",
+		},
+		{
+			name:           "other agent_not_ready reason never falls back",
+			target:         "w1:p1",
+			promptErrMsg:   "codex TUI still starting",
+			agentStatus:    "idle",
+			screenText:     "❯ ",
+			wantErrCode:    "agent_not_ready",
+			wantErrContain: "codex TUI still starting",
+		},
+		{
+			name:           "working status returns agent_blocked without paste",
+			target:         "w1:p1",
+			promptErrMsg:   "agent cc-worker (pane w1:p1) is no longer the pane foreground process",
+			agentStatus:    "working",
+			screenText:     "❯ ",
+			wantErrCode:    "agent_blocked",
+			wantErrContain: "agent is working",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var sendTextPayloads []string
+			var sendTextPanes []string
+			var sendKeysCalls int
+
+			mockConn := &herdrConn{
+				dial: func(ctx context.Context) (net.Conn, error) {
+					c1, c2 := net.Pipe()
+					go func() {
+						defer c2.Close()
+						line, err := bufio.NewReader(c2).ReadBytes('\n')
+						if err != nil {
+							return
+						}
+						var req struct {
+							ID     string         `json:"id"`
+							Method string         `json:"method"`
+							Params map[string]any `json:"params"`
+						}
+						_ = json.Unmarshal(line, &req)
+						var resp map[string]any
+						switch req.Method {
+						case "agent.prompt":
+							resp = map[string]any{
+								"id":    req.ID,
+								"ok":    false,
+								"error": map[string]any{"code": "agent_not_ready", "message": tc.promptErrMsg},
+							}
+						case "agent.list":
+							resp = map[string]any{
+								"id": req.ID,
+								"ok": true,
+								"result": map[string]any{
+									"agents": []map[string]any{
+										{
+											"pane_id":        "w1:p1",
+											"name":           "cc-worker",
+											"agent":          "claude",
+											"agent_status":   tc.agentStatus,
+											"launch_pending": tc.launchPending,
+										},
+									},
+								},
+							}
+						case "agent.get":
+							resp = map[string]any{
+								"id": req.ID,
+								"ok": true,
+								"result": map[string]any{
+									"agent": map[string]any{
+										"pane_id":        "w1:p1",
+										"name":           "cc-worker",
+										"agent":          "claude",
+										"agent_status":   tc.agentStatus,
+										"launch_pending": tc.launchPending,
+									},
+								},
+							}
+						case "pane.read":
+							resp = map[string]any{
+								"id":     req.ID,
+								"ok":     true,
+								"result": map[string]any{"read": map[string]any{"text": tc.screenText}},
+							}
+						case "pane.send_text":
+							mu.Lock()
+							sendTextPayloads = append(sendTextPayloads, fmt.Sprint(req.Params["text"]))
+							sendTextPanes = append(sendTextPanes, fmt.Sprint(req.Params["pane_id"]))
+							mu.Unlock()
+							resp = map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}}
+						case "pane.send_keys":
+							mu.Lock()
+							sendKeysCalls++
+							mu.Unlock()
+							resp = map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}}
+						default:
+							resp = map[string]any{"id": req.ID, "ok": true, "result": map[string]any{}}
+						}
+						b, _ := json.Marshal(resp)
+						_, _ = c2.Write(append(b, '\n'))
+					}()
+					return c1, nil
+				},
+			}
+
+			h := newHerdr(filepath.Join(t.TempDir(), "unused.sock"), "local", t.TempDir())
+			h.local.conn = mockConn
+			err := h.Prompt(context.Background(), tc.target, "hello bridged")
+
+			mu.Lock()
+			gotText := len(sendTextPayloads)
+			gotKeys := sendKeysCalls
+			var firstPayload, firstPane string
+			if gotText > 0 {
+				firstPayload = sendTextPayloads[0]
+				firstPane = sendTextPanes[0]
+			}
+			mu.Unlock()
+
+			if tc.wantErrCode == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got: %v", err)
+				}
+				if firstPane != "w1:p1" {
+					t.Fatalf("pane.send_text pane_id = %q, want w1:p1", firstPane)
+				}
+				if firstPayload != "\x1b[200~hello bridged\x1b[201~" {
+					t.Fatalf("pane.send_text payload = %q, want bracketed paste", firstPayload)
+				}
+			} else {
+				var he *HerdrError
+				if err == nil || !errors.As(err, &he) || he.Code != tc.wantErrCode {
+					t.Fatalf("expected HerdrError code=%q, got: %v", tc.wantErrCode, err)
+				}
+				if tc.wantErrContain != "" && !strings.Contains(he.Message, tc.wantErrContain) {
+					t.Fatalf("error message %q does not contain %q", he.Message, tc.wantErrContain)
+				}
+			}
+			if gotText != tc.wantSendText || gotKeys != tc.wantSendKeys {
+				t.Fatalf("send_text=%d (want %d), send_keys=%d (want %d)", gotText, tc.wantSendText, gotKeys, tc.wantSendKeys)
+			}
+		})
 	}
 }

@@ -356,6 +356,7 @@ func (sp *Super) handleRouterQuotaExhausted(ctx context.Context, pane, rawErr st
 		blocked = append(slices.Clone(sp.routerBlockedTriggersLocked()), blocked...)
 	}
 	sp.routerRetries = 0
+	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
 
 	exhaustedSet := map[string]bool{curKey: true}
@@ -684,6 +685,7 @@ func (sp *Super) ApplyQuotaSwitchRecovery(ctx context.Context, entryID string, o
 	sp.clearRouterFallbackLocked()
 	sp.routerErr = nil
 	sp.routerRetries = 0
+	sp.cancelRouterRetryLocked()
 
 	entry.Pick = &DecisionPick{State: "picked", Text: opt.Label, At: now}
 	otherResolved := sp.resolveOpenSwitchCardsLocked(opt.Label, now)
@@ -756,6 +758,7 @@ func (sp *Super) RestorePrimaryRouter(ctx context.Context) (kind, model string, 
 	sp.clearRouterFallbackLocked()
 	sp.routerErr = nil
 	sp.routerRetries = 0
+	sp.cancelRouterRetryLocked()
 	resolved := sp.resolveOpenSwitchCardsLocked("已切回主模型 "+sp.formatRouterTargetLabel(primaryKind, primaryModel), now)
 	blocked := slices.Clone(sp.routerBlockedTriggersLocked())
 	sp.requeueTriggersForRouterLocked(blocked)

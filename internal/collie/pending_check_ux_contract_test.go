@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,7 +21,7 @@ func TestPendingCheckUXContracts(t *testing.T) {
 	root := filepath.Join("..", "..")
 	read := func(rel string) string {
 		t.Helper()
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}

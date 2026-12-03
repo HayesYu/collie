@@ -342,8 +342,8 @@ const assert = require("assert");
 process.on("unhandledRejection", () => {});
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const demoHtmlSrc = fs.readFileSync("docs/demo/index.html", "utf8");
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");

@@ -364,9 +364,9 @@ const vm = require("vm");
 const assert = require("assert/strict");
 
 const rootDir = process.argv[1];
-const cssSrc = fs.readFileSync(path.join(rootDir, "web", "app.css"), "utf8");
+const cssSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppCSS(rootDir);
 const quotaCssSrc = fs.readFileSync(path.join(rootDir, "web", "quota.css"), "utf8");
-const appSrc = fs.readFileSync(path.join(rootDir, "web", "app.js"), "utf8");
+const appSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppJS(rootDir);
 const demoCssSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "app.css"), "utf8");
 const demoAppSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "app.js"), "utf8");
 
@@ -789,7 +789,7 @@ func TestPolishBatch2Peer401DegradeAndMemoryBackup(t *testing.T) {
 	}
 
 	// 3d) Web UI static check: revoked peer displays "已失效 · 需重配" + inline one-click repair CTA.
-	appBytes, err := os.ReadFile(filepath.Join("..", "..", "web", "app.js"))
+	appBytes, err := readWebBundleFile(filepath.Join("..", "..", "web", "app.js"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -823,8 +823,8 @@ const vm = require("vm");
 const assert = require("assert/strict");
 
 const rootDir = process.argv[1];
-const appSrc = fs.readFileSync(path.join(rootDir, "web", "app.js"), "utf8");
-const cssSrc = fs.readFileSync(path.join(rootDir, "web", "app.css"), "utf8");
+const appSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppJS(rootDir);
+const cssSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppCSS(rootDir);
 
 assert.ok(cssSrc.includes("a.event, button.event { cursor: pointer;"), "a.event must declare cursor: pointer");
 assert.ok(cssSrc.includes(".event.has-chev { grid-template-columns:"), ".event.has-chev must use 4-col grid for subtle chevron");
@@ -1114,8 +1114,8 @@ const vm = require("vm");
 const assert = require("assert/strict");
 
 const rootDir = process.argv[1];
-const appSrc = fs.readFileSync(path.join(rootDir, "web", "app.js"), "utf8");
-const cssSrc = fs.readFileSync(path.join(rootDir, "web", "app.css"), "utf8");
+const appSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppJS(rootDir);
+const cssSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppCSS(rootDir);
 const i18nSrc = fs.readFileSync(path.join(rootDir, "web", "i18n.js"), "utf8");
 
 assert.ok(cssSrc.includes(".compact-sep > summary.compact-sep-sum") && cssSrc.includes("list-style: none"), "CSS styles .compact-sep disclosure");

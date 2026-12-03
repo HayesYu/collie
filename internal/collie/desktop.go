@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -114,8 +113,8 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 			continue
 		}
 		e := &External{ID: d.id, Kind: d.kind, Cwd: d.cwd, App: d.app, Started: d.created, Session: d.session, Title: d.title, Updated: d.updated, path: d.path, format: d.format, desktop: true}
-		if e.path != "" {
-			if fi, err := os.Stat(e.path); err == nil && fi.ModTime().After(e.Updated) {
+		if e.path != "" && !shouldSkipMacOSBackgroundPath(s.home, e.path) {
+			if fi, err := tccPermGuard.stat(e.path); err == nil && fi.ModTime().After(e.Updated) {
 				e.Updated = fi.ModTime()
 			}
 		}
@@ -158,7 +157,7 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 		case "agy":
 			if d.app == appAgyCLI {
 				switch {
-				case !filepath.IsAbs(d.cwd) || !isDir(d.cwd):
+				case !filepath.IsAbs(d.cwd) || shouldSkipMacOSBackgroundPath(s.home, d.cwd) || !tccPermGuard.isDir(d.cwd):
 					e.ReadOnly = "原工作目录不可用，可以在这里查看历史记录"
 				case !s.agyCLIResumeData(d.session):
 					e.ReadOnly = "只找到了聊天记录，缺少恢复会话所需的数据"
@@ -193,8 +192,10 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 		e := &External{ID: fmt.Sprintf("claude-%d", pid), Kind: "claude", PID: pid, Cwd: r.Cwd, App: appClaude, Session: r.SessionID, reg: r, Live: true, desktop: true, Started: now}
 		if path, format := s.findTranscript("claude", "id", r.SessionID, "", ""); path != "" {
 			e.path, e.format = path, format
-			if fi, err := os.Stat(path); err == nil {
-				e.Updated = fi.ModTime()
+			if !shouldSkipMacOSBackgroundPath(s.home, path) {
+				if fi, err := tccPermGuard.stat(path); err == nil {
+					e.Updated = fi.ModTime()
+				}
 			}
 			e.Title = firstUserLine(path, format)
 		}
@@ -228,7 +229,7 @@ func firstUserLine(path, format string) string {
 	if ok {
 		return t
 	}
-	f, err := os.Open(path)
+	f, err := tccPermGuard.open(path)
 	if err != nil {
 		return ""
 	}
@@ -265,9 +266,15 @@ func firstUserLine(path, format string) string {
 // ---------------------------------------------------------------- Claude
 
 // claudeDesktopDirs are the desktop apps' data directories (the build on a
-// third-party provider keeps its own). Only macOS's layout is known.
+// third-party provider keeps its own). Only macOS's layout is known, and on
+// macOS Sonoma/Sequoia scanning ~/Library/Application Support/Claude* is gated
+// by Full Disk Access (or COLLIE_CLAUDE_DESKTOP=1) to prevent bare CLI TCC
+// prompt loops; active Claude Desktop sessions still appear via ~/.claude/sessions.
 func (s *Server) claudeDesktopDirs() []string {
-	if runtime.GOOS != "darwin" {
+	if desktopGOOS != "darwin" {
+		return nil
+	}
+	if !claudeDesktopScanAllowed(s.home) {
 		return nil
 	}
 	base := filepath.Join(s.home, "Library", "Application Support")
@@ -297,24 +304,40 @@ var claudeDesktopFiles = struct {
 }{}}
 
 func (s *Server) claudeDesktopRows() []desktopRow {
+	return s.claudeDesktopRowsInDirs(s.claudeDesktopDirs())
+}
+
+func (s *Server) claudeDesktopRowsInDirs(dirs []string) []desktopRow {
+	if len(dirs) == 0 {
+		return nil
+	}
 	var rows []desktopRow
 	cutoff := time.Now().Add(-desktopWindow)
 	claudeDesktopFiles.Lock()
 	defer claudeDesktopFiles.Unlock()
-	for _, dir := range s.claudeDesktopDirs() {
-		files, _ := filepath.Glob(filepath.Join(dir, "claude-code-sessions", "*", "*", "local_*.json"))
+	for _, dir := range dirs {
+		sessionsDir := filepath.Join(dir, "claude-code-sessions")
+		if tccPermGuard.isDenied(dir) || tccPermGuard.isDenied(sessionsDir) {
+			continue
+		}
+		if !tccPermGuard.probeDir(dir) {
+			continue
+		}
+		files, _ := tccPermGuard.glob(filepath.Join(sessionsDir, "*", "*", "local_*.json"))
 		for _, f := range files {
-			fi, err := os.Stat(f)
+			fi, err := tccPermGuard.stat(f)
 			if err != nil {
 				continue
 			}
 			c, ok := claudeDesktopFiles.m[f]
 			if !ok || !c.mod.Equal(fi.ModTime()) {
+				b, rerr := tccPermGuard.readFile(f)
+				if rerr != nil {
+					continue
+				}
 				c.mod = fi.ModTime()
 				c.v = claudeDesktopJSON{}
-				if b, err := os.ReadFile(f); err == nil {
-					json.Unmarshal(b, &c.v)
-				}
+				json.Unmarshal(b, &c.v)
 				claudeDesktopFiles.m[f] = c
 			}
 			v := c.v
@@ -349,7 +372,7 @@ func newestRows(rows []desktopRow) []desktopRow {
 
 // codexStateDB is the newest of the App's state databases (its number goes up with its schema).
 func (s *Server) codexStateDB() string {
-	paths, _ := filepath.Glob(filepath.Join(s.codexHome(), "state_*.sqlite"))
+	paths, _ := tccPermGuard.glob(filepath.Join(s.codexHome(), "state_*.sqlite"))
 	best, bestN := "", -1
 	for _, p := range paths {
 		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), "state_"), ".sqlite"))
@@ -362,7 +385,7 @@ func (s *Server) codexStateDB() string {
 
 func (s *Server) codexAppRows() []desktopRow {
 	path := s.codexStateDB()
-	if path == "" {
+	if path == "" || !tccPermGuard.probeFile(path) {
 		return nil
 	}
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(2000)")
@@ -387,7 +410,7 @@ func (s *Server) codexAppRows() []desktopRow {
 		}
 		app := codexClient(originator, cwd)
 		d := desktopRow{id: "cx-" + id, kind: "codex", app: app, session: id, title: messageTitle(title), cwd: cwd, created: time.UnixMilli(created), updated: time.UnixMilli(updated)}
-		if isFile(rollout) {
+		if rollout != "" && !shouldSkipMacOSBackgroundPath(s.home, rollout) && tccPermGuard.isFile(rollout) {
 			d.path, d.format = rollout, "codex"
 			d.running = codexTurnRunning(rollout)
 		}
@@ -401,7 +424,7 @@ func (s *Server) codexAppRows() []desktopRow {
 // A long turn's start can sit megabytes back, so read backwards a chunk at a
 // time until a start or an end turns up.
 func codexTurnRunning(path string) bool {
-	f, err := os.Open(path)
+	f, err := tccPermGuard.open(path)
 	if err != nil {
 		return false
 	}
@@ -440,8 +463,15 @@ func lastTurnOpen(r io.ReaderAt, size int64) bool {
 func (s *Server) codexAppSock() string { return filepath.Join(s.codexHome(), "ipc", "ipc.sock") }
 
 func (s *Server) codexAppUp() bool {
-	c, err := net.DialTimeout("unix", s.codexAppSock(), 300*time.Millisecond)
+	sock := s.codexAppSock()
+	if tccPermGuard.isDenied(sock) {
+		return false
+	}
+	c, err := net.DialTimeout("unix", sock, 300*time.Millisecond)
 	if err != nil {
+		if isPermError(err) {
+			tccPermGuard.markDenied(sock, err)
+		}
 		return false
 	}
 	c.Close()
@@ -577,7 +607,7 @@ func (s *Server) codexAppSend(ctx context.Context, thread, text string) error {
 func (s *Server) agyDesktopRows() []desktopRow {
 	root := filepath.Join(s.home, ".gemini", "antigravity")
 	path := filepath.Join(root, "conversation_summaries.db")
-	if !isFile(path) {
+	if !tccPermGuard.probeFile(path) {
 		return nil
 	}
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(2000)")
@@ -616,7 +646,7 @@ func (s *Server) agyDesktopRows() []desktopRow {
 		d := desktopRow{id: "ag-" + id, kind: "agy", app: appAgy, session: id, title: messageTitle(title), cwd: cwd,
 			created: sqlTime(input), updated: sqlTime(mod), running: status == "CASCADE_RUN_STATUS_RUNNING"}
 		d.waiting = !d.running && notIdle
-		if f := filepath.Join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"); isFile(f) {
+		if f := filepath.Join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"); tccPermGuard.isFile(f) {
 			d.path, d.format = f, "agy"
 		}
 		rows = append(rows, d)

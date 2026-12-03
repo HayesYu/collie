@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -21,7 +20,7 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 	root := filepath.Join("..", "..")
 	read := func(rel string) string {
 		t.Helper()
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
@@ -68,14 +67,16 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 			"#v-auto .btn.primary {",
 			"#v-auto .set-sec .pick.compact {",
 			"width: auto;",
-			"#v-auto .mem-ins-btn.is-del:hover {",
+			"#v-auto .mem-shell {",
+			"#v-auto .mem-reader-pane {",
+			"dialog.mem-reader-dialog {",
 			"#v-auto .tm-new-btn {",
 			"#v-auto .set-box {",
 			"#v-auto .set-row {",
 			"#v-auto .int-grid.is-two {",
 			"#v-auto #peer-int-card .int-status.is-paused ~ .int-act",
 			"#v-auto .peer-ov-row .btn.primary.small {",
-			"#v-auto .mem-done > summary .muted::after",
+			"#v-auto .mem-quiet-fold > summary::before {",
 			"#v-auto .set-row.is-stack-mobile .set-row-copy {",
 			"@media (forced-colors: active)",
 		} {
@@ -116,7 +117,7 @@ const vm = require("node:vm");
 const assert = require("node:assert/strict");
 
 const root = process.argv[1];
-const appSrc = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 
 function extractFn(src, name) {
   const start = src.indexOf("function " + name + "(");

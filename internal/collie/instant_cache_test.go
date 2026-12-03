@@ -322,10 +322,11 @@ for (const sample of ["", "abc", "http://127.0.0.1:7788", "tok-secret-99887766",
 	appIntegScript := `
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 
 const cacheSrc = fs.readFileSync(process.argv[1], "utf8");
-const appSrc = fs.readFileSync(process.argv[2], "utf8");
+const appSrc = require(path.resolve(path.dirname(process.argv[2]), "..", "scripts/web-bundle.cjs")).readWebAsset(process.argv[2]);
 const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
 

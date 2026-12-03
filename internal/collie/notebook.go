@@ -53,6 +53,8 @@ type notebookTimer struct {
 type notebookView struct {
 	Date      string             `json:"date"`
 	Tasks     []notebookTask     `json:"tasks"`
+	Plans     []notebookPlan     `json:"plans"`
+	OKR       *notebookOKR       `json:"okr,omitempty"`
 	Artifacts []notebookArtifact `json:"artifacts"`
 	Timers    []notebookTimer    `json:"timers"`
 }
@@ -287,7 +289,8 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 		workers = append(workers, &cp)
 	}
 	timers := sortedTimers(sp.st.Timers)
-	tasksDir := filepath.Join(sp.memDir(), "tasks")
+	memDir := sp.memDir()
+	tasksDir := filepath.Join(memDir, "tasks")
 	sp.mu.Unlock()
 
 	sort.Slice(workers, func(i, j int) bool { return workers[i].CreatedAt.After(workers[j].CreatedAt) })
@@ -492,9 +495,13 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 		timerItems = []notebookTimer{}
 	}
 
+	plans, okr := s.readNotebookOKR(memDir)
+
 	writeJSON(w, 200, notebookView{
 		Date:      now.Format("2006-01-02"),
 		Tasks:     taskItems,
+		Plans:     plans,
+		OKR:       okr,
 		Artifacts: artifacts,
 		Timers:    timerItems,
 	})

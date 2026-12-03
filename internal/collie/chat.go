@@ -89,14 +89,20 @@ const (
 	maxDiff     = 4000
 )
 
-func newTranscript(path, format string) *transcript {
-	if format == "agy" {
-		// transcript.jsonl cuts long messages ("<truncated 3142 bytes>");
-		// Antigravity keeps the whole of them, line for line, next to it.
+// resolveTranscriptPath maps Antigravity's compact transcript.jsonl to its
+// sibling transcript_full.jsonl when present, since transcript.jsonl clips
+// long fields while transcript_full.jsonl keeps the full text line for line.
+func resolveTranscriptPath(path, format string) string {
+	if format == "agy" && strings.HasSuffix(path, "transcript.jsonl") {
 		if full := strings.TrimSuffix(path, "transcript.jsonl") + "transcript_full.jsonl"; full != path && isFile(full) {
-			path = full
+			return full
 		}
 	}
+	return path
+}
+
+func newTranscript(path, format string) *transcript {
+	path = resolveTranscriptPath(path, format)
 	return &transcript{path: path, format: format, tools: map[string]*Message{}}
 }
 
@@ -129,6 +135,26 @@ func clipThought(s string, n int) (string, bool) {
 // update reads any complete lines appended since the last call. It reports
 // whether the conversation changed.
 func (t *transcript) update() bool {
+	// If an Antigravity session was opened while only compact transcript.jsonl
+	// existed and sibling transcript_full.jsonl appeared afterwards, upgrade to
+	// the full log once it has caught up so truncated_fields never persist in
+	// live views.
+	if t.limit == 0 && t.format == "agy" && strings.HasSuffix(t.path, "transcript.jsonl") {
+		if full := resolveTranscriptPath(t.path, t.format); full != t.path {
+			if ffi, err := os.Stat(full); err == nil && ffi.Mode().IsRegular() && ffi.Size() > 0 {
+				next := newTranscript(full, t.format)
+				if ffi.Size() > 1<<20 {
+					next.openTail()
+				} else {
+					next.update()
+				}
+				if len(next.msgs) > 0 && (ffi.Size() > 1<<20 || len(next.msgs) >= len(t.msgs)) {
+					*t = *next
+					return true
+				}
+			}
+		}
+	}
 	if fi, err := os.Stat(t.path); err != nil || fi.Size() == t.offset {
 		return false
 	}
@@ -697,6 +723,7 @@ func (t *transcript) earlierCursor() int64 {
 // last `want` of them, and the cursor for the ones before those (0: none).
 // It reads a little past `before` too, so a tool call there gets its output.
 func earlierMessages(path, format string, before int64, want int) ([]*Message, int64) {
+	path = resolveTranscriptPath(path, format)
 	fi, err := os.Stat(path)
 	if err != nil || before <= 0 {
 		return nil, 0
@@ -1897,6 +1924,7 @@ func (t *transcript) agyLine(line []byte) bool {
 	var e struct {
 		Type      string `json:"type"`
 		Source    string `json:"source"`
+		Status    string `json:"status"`
 		CreatedAt string `json:"created_at"`
 		Content   string `json:"content"`
 		Thinking  string `json:"thinking"`
@@ -1944,7 +1972,11 @@ func (t *transcript) agyLine(line []byte) bool {
 			if len(e.ToolCalls) > 0 {
 				phase = "interim"
 			}
-			t.add(&Message{Kind: "assistant", Text: e.Content, Phase: phase, StartedAt: tsMs})
+			msg := &Message{Kind: "assistant", Text: e.Content, Phase: phase, StartedAt: tsMs}
+			if strings.EqualFold(strings.TrimSpace(e.Status), "CANCELED") {
+				msg.Status = "canceled"
+			}
+			t.add(msg)
 			changed = true
 		}
 		if len(e.ToolCalls) > 0 {
@@ -2308,7 +2340,7 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 		}
 		root := s.claudeConfigDir()
 		if value != "" {
-			if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", value+".jsonl")); len(m) > 0 {
+			if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", value+".jsonl")); len(m) > 0 {
 				if pane != "" {
 					claimTranscript(m[0], pane)
 				}
@@ -2322,7 +2354,7 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	case "codex":
 		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
 		if value != "" {
-			if m, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+".jsonl")); len(m) > 0 {
+			if m, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+".jsonl")); len(m) > 0 {
 				p := m[len(m)-1]
 				if pane != "" {
 					claimTranscript(p, pane)
@@ -2337,13 +2369,11 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	case "agy":
 		brain := filepath.Join(s.agyCLIHome(), "brain")
 		if value != "" {
-			for _, b := range []string{brain, filepath.Join(s.home, ".gemini", "antigravity", "brain")} {
-				if p := filepath.Join(b, value, ".system_generated", "logs", "transcript.jsonl"); isFile(p) {
-					if pane != "" {
-						claimTranscript(p, pane)
-					}
-					return p, "agy"
+			if p := s.agyTranscriptByID(brain, value); p != "" {
+				if pane != "" {
+					claimTranscript(p, pane)
 				}
+				return p, "agy"
 			}
 			// Explicit conversation ID was requested but not found on disk:
 			// never fall through to guessing an unrelated conversation.

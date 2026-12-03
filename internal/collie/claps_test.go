@@ -393,8 +393,8 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const demoSrc = fs.readFileSync("scripts/demo/demo.js", "utf8");
 
 // 1) Strict monochrome SVG aesthetic audit: fine-line thumbs-up SVG (zero heart, zero colored system emoji).

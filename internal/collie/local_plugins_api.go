@@ -17,6 +17,7 @@ func (s *Server) localPluginRoutes(mux *http.ServeMux) {
 	api("GET /api/super/plugins/doctor", s.superPluginsDoctor)
 	api("POST /api/super/plugins/install/preview", s.superPluginsInstallPreview)
 	api("POST /api/super/plugins/install", s.superPluginsInstallConfirm)
+	api("POST /api/super/plugins/update", s.superPluginsUpdateAll)
 	api("POST /api/super/plugins/{id}/action", s.superPluginAction)
 	api("GET /api/super/plugins/{id}/config", s.superPluginGetConfig)
 	api("POST /api/super/plugins/{id}/config", s.superPluginSaveConfig)
@@ -225,6 +226,29 @@ func (s *Server) superPluginUpdate(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginInstallTimeout+10*time.Second)
 	defer cancel()
 	resp, err := s.sup.plugins.Update(ctx, id, req)
+	if err != nil {
+		s.writeLocalPluginError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) superPluginsUpdateAll(w http.ResponseWriter, r *http.Request) {
+	if s.sup == nil || s.sup.plugins == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
+		return
+	}
+	var req LocalPluginBatchUpdateRequest
+	raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 32768))
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), localPluginBatchUpdateTimeout+10*time.Second)
+	defer cancel()
+	resp, err := s.sup.plugins.UpdateAll(ctx, req)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return

@@ -25,9 +25,9 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 
 // ─── 1. Static CSS & demo sync contracts ───
@@ -291,13 +291,13 @@ appEl.classList.add("has-drawer", "has-worker");
 wdDrawer.hidden = false;
 T.setActiveWorker("worker-1");
 T.setDrawerWide(true);
-// Collapsed (sideW=54): avail=1266, target=round(1320*0.54)=713, maxSafe=1266-320=946 -> 713
-// Expanded (sideW=300): avail=1020, maxSafe=1020-320=700 -> clamps 713 -> 700 on Frame 0!
-T.setLastDrawerW(713);
+// Collapsed (sideW=54): avail=1266, target=round(1266*0.50)=633
+// Expanded (sideW=300): avail=1020, target=max(540, round(1020*0.50))=540 -> clamps 633 -> 540 on Frame 0!
+T.setLastDrawerW(633);
 T.setSideCollapsed(true, { immediate: true, force: true });
 T.setSideCollapsed(false);
-assert.equal(appEl.style.getPropertyValue("--drawer-w"), "700px", "Case D: right drawer width clamps to final expanded width on Frame 0 (zero T=240ms clamp jump)");
-assert.equal(wdDrawer.style.getPropertyValue("--drawer-w"), "700px", "Case D: worker drawer var synced on Frame 0");
+assert.equal(appEl.style.getPropertyValue("--drawer-w"), "540px", "Case D: right drawer width clamps to final expanded width on Frame 0 (zero T=240ms clamp jump)");
+assert.equal(wdDrawer.style.getPropertyValue("--drawer-w"), "540px", "Case D: worker drawer var synced on Frame 0");
 stepRaf(16);
 stepRaf(260);
 assert.equal(appEl.classList.contains("is-side-opening"), false);

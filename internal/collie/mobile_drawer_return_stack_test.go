@@ -18,8 +18,8 @@ const vm = require("vm");
 const assert = require("assert");
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const demoHtmlSrc = fs.readFileSync("docs/demo/index.html", "utf8");
 const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");

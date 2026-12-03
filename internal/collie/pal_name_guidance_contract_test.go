@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,7 +17,7 @@ func TestPalNameGuidanceFrontendContract(t *testing.T) {
 	root := filepath.Join("..", "..")
 	read := func(rel string) string {
 		t.Helper()
-		raw, err := os.ReadFile(filepath.Join(root, rel))
+		raw, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}

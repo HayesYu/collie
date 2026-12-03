@@ -22,7 +22,7 @@ func TestWebTopicUnreadDotAndCollapsedIndicatorContracts(t *testing.T) {
 	}
 
 	// Verify docs/demo stays in sync with web/ sources.
-	webCss, err := os.ReadFile(filepath.Join(rootDir, "web", "app.css"))
+	webCss, err := readWebBundleFile(filepath.Join(rootDir, "web", "app.css"))
 	if err != nil {
 		t.Fatalf("read web/app.css: %v", err)
 	}
@@ -53,7 +53,7 @@ const vm = require("node:vm");
 
 const rootDir = process.argv[1];
 const i18nSrc = fs.readFileSync(path.join(rootDir, "web", "i18n.js"), "utf8");
-const cssSrc = fs.readFileSync(path.join(rootDir, "web", "app.css"), "utf8");
+const cssSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppCSS(rootDir);
 const htmlSrc = fs.readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
 const appTargets = [
   { label: "web/app.js", file: path.join(rootDir, "web", "app.js") },
@@ -769,7 +769,7 @@ async function runSuite(label, appSrc) {
 
 (async () => {
   for (const tgt of appTargets) {
-    await runSuite(tgt.label, fs.readFileSync(tgt.file, "utf8"));
+    await runSuite(tgt.label, require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAsset(tgt.file));
   }
   console.log("OK");
 })().catch((err) => {

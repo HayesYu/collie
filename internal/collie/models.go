@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1417,12 +1416,37 @@ func findBin(name, home string) string {
 
 // The ChatGPT desktop app bundles Codex without installing it on PATH.
 func desktopCodex(home string) string {
-	if runtime.GOOS != "darwin" {
+	if desktopGOOS != "darwin" {
 		return ""
 	}
-	for _, dir := range []string{filepath.Join(home, "Applications"), "/Applications"} {
-		path := filepath.Join(dir, "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
-		if bin, err := exec.LookPath(path); err == nil && filepath.IsAbs(bin) {
+	return desktopCodexInDirs([]string{filepath.Join(home, "Applications"), "/Applications"})
+}
+
+func desktopCodexInDirs(appDirs []string) string {
+	for _, dir := range appDirs {
+		if dir == "" {
+			continue
+		}
+		bundle := filepath.Join(dir, "ChatGPT.app")
+		path := filepath.Join(bundle, "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
+		if tccPermGuard.isDenied(bundle) || tccPermGuard.isDenied(path) {
+			continue
+		}
+		if _, err := tccPermGuard.stat(bundle); err != nil {
+			continue
+		}
+		fi, err := tccPermGuard.stat(path)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		bin, err := exec.LookPath(path)
+		if err != nil {
+			if isPermError(err) {
+				tccPermGuard.markDenied(path, err)
+			}
+			continue
+		}
+		if filepath.IsAbs(bin) {
 			return bin
 		}
 	}

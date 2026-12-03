@@ -222,7 +222,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = process.argv[1];
-const appSrc = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 
 function makeEl(id = "") {
   const listeners = new Map();

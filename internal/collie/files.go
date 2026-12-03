@@ -87,19 +87,15 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "仅支持直接打开 .html 或 .htm 文件"})
 		return
 	}
-	var videoCT string
-	if !download && as == "video" {
-		ctRaw, okRaw := videoMIME(rawPath)
-		ctExp, okExp := videoMIME(p)
-		if !okRaw || !okExp || ctRaw != ctExp {
-			writeJSON(w, 400, map[string]any{"error": "仅支持在线播放 .mp4 / .mov / .webm / .m4v 视频文件"})
-			return
-		}
-		videoCT = ctExp
+	const unsupportedVideo = "仅支持在线播放 .mp4 / .mov / .webm / .m4v 视频文件"
+	videoPreview := !download && as == "video"
+	requestedVideoCT, _ := videoMIME(rawPath)
+	if videoPreview && requestedVideoCT == "" {
+		writeJSON(w, 400, map[string]any{"error": unsupportedVideo})
+		return
 	}
-	fi, err := os.Stat(p)
-	switch {
-	case os.IsNotExist(err):
+	f, err := os.Open(p)
+	if os.IsNotExist(err) {
 		// Multi-repo workspace fallback: a repo-relative path such as
 		// web/app.js clicked under a workspace root ~/agent-workspace may
 		// really live one subdirectory deeper (~/agent-workspace/collie/web/
@@ -118,14 +114,16 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if len(candidates) == 1 {
-				if fi2, err2 := os.Stat(resolved); err2 == nil && !fi2.IsDir() {
-					p = resolved
-					fi = fi2
-					w.Header().Set("X-Collie-Resolved-Path", url.PathEscape(resolved))
-					break
+				p = resolved
+				f, err = os.Open(p)
+				if err == nil {
+					w.Header().Set("X-Collie-Resolved-Path", url.PathEscape(p))
 				}
 			}
 		}
+	}
+	switch {
+	case os.IsNotExist(err):
 		if !s.node && s.herdr != nil {
 			if download && s.tryRemoteDownloadFile(w, r, rawPath) {
 				return
@@ -133,7 +131,7 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 			if !download && as == "html" && s.tryRemoteHTMLFile(w, r, rawPath) {
 				return
 			}
-			if !download && as == "video" && s.tryRemoteVideoFile(w, r, rawPath, videoCT) {
+			if videoPreview && s.tryRemoteVideoFile(w, r, rawPath, requestedVideoCT) {
 				return
 			}
 		}
@@ -142,24 +140,33 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
-	case fi.IsDir():
-		writeJSON(w, 400, map[string]any{"error": "这是一个文件夹"})
-		return
 	}
-	if download && fi.Size() > fileDownloadMax {
-		writeJSON(w, 413, map[string]any{"error": "文件超过 100 MB，无法通过网页直接下载"})
-		return
-	}
-	if !download && as == "video" && fi.Size() > fileVideoMax {
-		writeJSON(w, 413, map[string]any{"error": "视频超过 100 MB，无法在线预览"})
-		return
-	}
-	f, err := os.Open(p)
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	defer f.Close()
+	if fi.IsDir() {
+		writeJSON(w, 400, map[string]any{"error": "这是一个文件夹"})
+		return
+	}
+	videoCT, _ := videoMIME(p)
+	isVideo := requestedVideoCT != "" && requestedVideoCT == videoCT
+	if videoPreview && !isVideo {
+		writeJSON(w, 400, map[string]any{"error": unsupportedVideo})
+		return
+	}
+	if download && fi.Size() > fileDownloadMax && !(isVideo && fi.Mode().IsRegular()) {
+		writeJSON(w, 413, map[string]any{"error": "文件超过 100 MB，无法通过网页直接下载"})
+		return
+	}
+	if videoPreview && fi.Size() > fileVideoMax {
+		w.Header().Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
+		w.Header().Set("X-File-Path", url.PathEscape(s.tilde(p)))
+		writeJSON(w, 413, map[string]any{"error": "视频超过 100 MB，无法在线预览"})
+		return
+	}
 
 	if download {
 		h := w.Header()
@@ -171,7 +178,7 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		h.Set("X-File-Kind", "download")
 		h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
 		h.Set("X-File-Path", url.PathEscape(s.tilde(p)))
-		io.Copy(w, io.LimitReader(f, fileDownloadMax))
+		io.CopyN(w, f, fi.Size())
 		return
 	}
 
@@ -264,7 +271,11 @@ func (s *Server) tryRemoteDownloadFile(w http.ResponseWriter, r *http.Request, r
 			h.Set("Content-Security-Policy", "sandbox")
 		}
 		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, io.LimitReader(resp.Body, fileDownloadMax+4096))
+		if _, video := videoMIME(rawPath); video && resp.StatusCode == http.StatusOK {
+			io.Copy(w, resp.Body)
+		} else {
+			io.Copy(w, io.LimitReader(resp.Body, fileDownloadMax+4096))
+		}
 		return true
 	}
 	return false

@@ -22,10 +22,11 @@ func TestWebPasteUploadRetryAndToast(t *testing.T) {
 
 	script := `
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const appSrc = fs.readFileSync(process.argv[1], "utf8");
+const appSrc = require(path.resolve(path.dirname(process.argv[1]), "..", "scripts/web-bundle.cjs")).readWebAsset(process.argv[1]);
 
 function makeClassList() {
   const s = new Set();

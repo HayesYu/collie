@@ -27,8 +27,11 @@ func sameDir(a, b string) bool {
 	if a == b {
 		return true
 	}
-	ra, err1 := filepath.EvalSymlinks(a)
-	rb, err2 := filepath.EvalSymlinks(b)
+	if shouldSkipMacOSBackgroundPath("", a) || shouldSkipMacOSBackgroundPath("", b) {
+		return false
+	}
+	ra, err1 := tccPermGuard.evalSymlinks(a)
+	rb, err2 := tccPermGuard.evalSymlinks(b)
 	if err1 == nil && err2 == nil {
 		return strings.TrimSuffix(filepath.Clean(ra), "/") == strings.TrimSuffix(filepath.Clean(rb), "/")
 	}
@@ -100,7 +103,7 @@ func extractCodexUserText(raw json.RawMessage) string {
 // first non-noise user prompt, and optional Collie worker/router identity.
 func codexRolloutMetaFull(path string, fi os.FileInfo) codexMetaInfo {
 	var info codexMetaInfo
-	if f, err := os.Open(path); err == nil {
+	if f, err := tccPermGuard.open(path); err == nil {
 		defer f.Close()
 		r := bufio.NewReaderSize(f, 64<<10)
 		const (
@@ -265,7 +268,7 @@ func (s *Server) canBindCodexTitleSession(pane, cwd, id string) (string, bool) {
 	if taken {
 		return "", false
 	}
-	fi, err := os.Stat(p)
+	fi, err := tccPermGuard.stat(p)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 		return "", false
 	}
@@ -303,7 +306,7 @@ func (s *Server) canBindCodexTitleSession(pane, cwd, id string) (string, bool) {
 
 func (s *Server) guessCodex(root, pane, cwd string) string {
 	if sess := s.boundSessionFor("codex", pane); sess != "" {
-		if m, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+sess+".jsonl")); len(m) > 0 {
+		if m, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+sess+".jsonl")); len(m) > 0 {
 			p := m[len(m)-1]
 			claimTranscript(p, pane)
 			return p
@@ -323,7 +326,7 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 	claimed.Lock()
 	defer claimed.Unlock()
 	for p, owner := range claimed.m {
-		if owner == pane && strings.HasPrefix(filepath.Base(p), "rollout-") && isFile(p) {
+		if owner == pane && strings.HasPrefix(filepath.Base(p), "rollout-") && tccPermGuard.isFile(p) {
 			return p
 		}
 	}
@@ -336,7 +339,7 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 		modFloor = since.Truncate(time.Second)
 	}
 
-	files, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*.jsonl"))
+	files, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*.jsonl"))
 	type cand struct {
 		path        string
 		born        time.Time
@@ -349,7 +352,7 @@ func (s *Server) guessCodex(root, pane, cwd string) string {
 		if isPathClaimedByOtherLocked(f, pane) {
 			continue
 		}
-		fi, err := os.Stat(f)
+		fi, err := tccPermGuard.stat(f)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.ModTime().Before(modFloor) {
 			continue
 		}

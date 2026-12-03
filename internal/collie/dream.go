@@ -532,7 +532,7 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 		return
 	}
 	routerBusy := alive && a.Status != "idle" && a.Status != "done" && !(a.Status == "working" && routerStale)
-	askedBusy := !sp.routerAskedAt.IsZero() && !routerStale
+	askedBusy := (!sp.routerAskedAt.IsZero() && !routerStale) || sp.routerRetrying
 	busy := sp.handover != nil || sp.hubUpdating || sp.st.Settings.Paused || queued || askedBusy || routerBusy
 	happened := sp.somethingHappenedLocked(sp.lastDream())
 	sp.mu.Unlock()
@@ -1220,6 +1220,7 @@ Tidy memory/. Every session reads the up-front files Collie writes (instructions
    - An existing skill the logs show agents working around, failing with, or correcting by hand needs fixing: list it on a line starting "可改进 skill：" (or "Skills to fix: ") as "name（what to fix, a few words）" (or "name (what to fix)"), separated by 、 or commas.
    Both lines go right under the journal's first line so they stay silently recorded in ` + "`dreams/{{DATE}}.md`" + ` for later daytime review (never message the human or trigger notifications about them). Leave a line out when it has nothing; a skill that already exists belongs on the second line or nowhere.
 6. Keep every explicit instruction from the human unless a later one overrides it, or unless rule 2 exempts it (a recurring routine already backed by an active timer and a notes/ file, or a rule already fully covered or internalized by ROUTER.md or an installed skill; shortening wording is fine). "(inferred)" entries carry no permanent protection and may be pruned or merged under rule 2. memory/messages.md is the hub's to write; read it as input.
+7. If ` + "`memory/okr.md`" + ` exists: reconcile it against ` + "`tasks/done/`" + ` and the logs — move milestones marked ` + "`[x]`" + ` for >3 days and completed objectives into ` + "`memory/okr-done.md`" + `, note items stalled >7 days or with trigger conditions now met in tonight's dream journal, and never silently delete or rewrite unconfirmed objectives.
 
 Environment & resource hygiene. After tidying memory/, do a brief, low-risk sweep of local workspaces and resources (when in doubt, inventory rather than delete). {{HYGIENE_PERMS}}
 - Safe to clean silently (ONLY when permissions allow non-interactive execution, 100% certain there is zero data-loss risk, and no active worker in ` + "`{{BIN}} list`" + ` is using it):

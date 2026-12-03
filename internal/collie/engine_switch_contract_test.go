@@ -24,8 +24,8 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const app = fs.readFileSync("web/app.js", "utf8");
-const css = fs.readFileSync("web/app.css", "utf8");
+const app = require("./scripts/web-bundle.cjs").readWebAppJS();
+const css = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const engGo = fs.readFileSync("internal/collie/engine_switch.go", "utf8");
 const apiGo = fs.readFileSync("internal/collie/superapi.go", "utf8");

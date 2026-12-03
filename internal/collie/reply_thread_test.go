@@ -196,7 +196,7 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync(path.join(process.argv[1], "web", "app.js"), "utf8");
+const appSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppJS(process.argv[1]);
 
 function makeClassList() {
   const set = new Set();
@@ -636,7 +636,7 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
 
   // ─── 2b. CSS & HTML contracts: restrained header threads button + unified sans typography on UI chrome ───
   const indexHtml = fs.readFileSync(path.join(process.argv[1], "web", "index.html"), "utf8");
-  const appCss = fs.readFileSync(path.join(process.argv[1], "web", "app.css"), "utf8");
+  const appCss = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppCSS(process.argv[1]);
   assert.ok(indexHtml.includes('<div class="d-head-acts">'), "header actions grouped cleanly");
   assert.ok(!indexHtml.includes('id="collie-threads-btn" aria-haspopup='), "non-menu region trigger omits aria-haspopup");
   assert.ok(!appCss.includes(".item .sub { font-family: var(--mono); }"), "sidebar subtitles use unified sans font");

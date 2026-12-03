@@ -825,8 +825,8 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const cacheSrc = fs.readFileSync("web/cache.js", "utf8");
 
 // 1) Zero TDZ: core source-badge, markdown cleaner & handoff helpers must be hoisted function declarations.
@@ -1614,7 +1614,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 assert.ok(!appSrc.includes("bodyHtmlHasWorkerChip"), "web/app.js must not contain bodyHtmlHasWorkerChip heuristic");
 assert.ok(!demoAppSrc.includes("bodyHtmlHasWorkerChip"), "docs/demo/app.js must be synced without bodyHtmlHasWorkerChip");
@@ -2456,14 +2456,14 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 for (const file of ["web/app.js", "docs/demo/app.js"]) {
-  const src = fs.readFileSync(file, "utf8");
+  const src = require("./scripts/web-bundle.cjs").readWebAsset(file);
   assert.ok(
     src.includes('e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry'),
     file + " must suppress redundant quote bars on consecutive Collie replies to the latest human message"
   );
 }
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
 
@@ -2647,8 +2647,8 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
 

@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -23,7 +22,7 @@ func TestSidebarTaskSearchContract(t *testing.T) {
 	}
 	root := filepath.Join("..", "..")
 	readRepo := func(rel string) string {
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
@@ -104,7 +103,7 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "app.js keeps the boot tail marker");
@@ -344,7 +343,7 @@ function buildEnv() {
 
   // ── 2. Plan B in-place filtering: 0px row height / first-item shift + ended Collie discovery + zero slug leak ──
   // Verify CSS geometry locks .recent-head and .recent-inline to identical 24px height with 0px border/padding delta
-  const cssSrc = fs.readFileSync("web/app.css", "utf8");
+  const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
   const headRule = cssSrc.match(/\.side\.is-plan-a \.recent-head\s*\{([^}]+)\}/)?.[1] || "";
   const inlineRule = cssSrc.match(/\.side\.is-plan-a \.recent-inline\s*\{([^}]+)\}/)?.[1] || "";
   const headH = Number(headRule.match(/(?:^|;)\s*height:\s*(\d+)px/)?.[1] || 0);

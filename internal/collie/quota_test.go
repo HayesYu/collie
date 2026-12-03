@@ -978,9 +978,9 @@ const assert = require("assert");
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
 const cssSrc = fs.readFileSync("web/quota.css", "utf8");
-const appCssSrc = fs.readFileSync("web/app.css", "utf8");
+const appCssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const jsSrc = fs.readFileSync("web/quota.js", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const demoSrc = fs.readFileSync("scripts/demo/demo.js", "utf8");
 
 // ─── 1. Static Contracts (Zero height increase, zero mobile header bloat, Modern Web Guidance) ───

@@ -25,12 +25,14 @@ func TestWebUploadProgressXHRAndUI(t *testing.T) {
 
 	script := `
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const appSrc = fs.readFileSync(process.argv[1], "utf8");
+const webBundle = require(path.resolve(path.dirname(process.argv[1]), "..", "scripts/web-bundle.cjs"));
+const appSrc = webBundle.readWebAsset(process.argv[1]);
 const i18nSrc = fs.readFileSync(process.argv[2], "utf8");
-const cssSrc = fs.readFileSync(process.argv[3], "utf8");
+const cssSrc = webBundle.readWebAsset(process.argv[3]);
 const demoJsSrc = fs.readFileSync(process.argv[4], "utf8");
 
 // ─── 1. CSS GPU transform & accessibility contracts ───

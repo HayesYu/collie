@@ -17,8 +17,8 @@ const vm = require("vm");
 const assert = require("assert");
 
 const joinHtml = fs.readFileSync("docs/join/index.html", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const idxHtml = fs.readFileSync("web/index.html", "utf8");
 
 // 1) Static /join/ landing page static invariants: zero third-party network calls, no-referrer, hash-only parsing

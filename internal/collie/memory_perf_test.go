@@ -347,11 +347,11 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 // 1) CSS containment contracts: off-screen archive lists use content-visibility: auto with fallback
-assert.match(cssSrc, /\.mem-done-blist > \.mem-fold\s*\{[\s\S]*?content-visibility:\s*auto;[\s\S]*?contain-intrinsic-block-size:\s*auto\s+\d+px;/,
+assert.match(cssSrc, /\.mem-done-list > \.mem-paper-row\s*\{[\s\S]*?content-visibility:\s*auto;[\s\S]*?contain-intrinsic-block-size:\s*auto\s+\d+px;/,
   "archive done list items must use content-visibility: auto with contain-intrinsic-block-size");
 assert.match(cssSrc, /@supports not \(content-visibility:\s*auto\)\s*\{[\s\S]*?contain:\s*layout style paint;/,
   "archive containment must include @supports fallback");
@@ -553,7 +553,7 @@ const t0 = Date.now();
 const memRes = T.renderMemoryHTML({ dir: "~/.collie", up_front: 200, messages: 0, loaded: 200, budget: 10240, files: bigFiles, dreams: [] }, "");
 const elapsed = Date.now() - t0;
 assert.equal((memRes.html.match(/<textarea/g) || []).length, 0, "idle memory view must create 0 eager textareas");
-assert.ok(memRes.html.includes('data-mem-lazy="1"'), "collapsed memory cards must defer markdown body via data-mem-lazy");
+assert.ok(!memRes.html.includes('class="mem-reader-prose"'), "idle memory stream must defer full markdown rendering until opened in reader");
 assert.ok(elapsed < 150, "rendering 350 files with 400 workers must stay fast, took " + elapsed + "ms");
 
 // Fast O(|text|) crew matcher matches exact word/hyphen boundary and rejects substring collisions
@@ -564,7 +564,7 @@ assert.ok(!crewHtml.includes("worker-010"), "crew matcher must respect word/hyph
 // Summary mode with done_count > 0 and no inline done files renders lightweight lazy done fold
 const sumRes = T.renderMemoryHTML({ dir: "~/.collie", summary_mode: true, done_count: 350, up_front: 200, messages: 0, loaded: 200, budget: 10240, files: bigFiles.slice(0, 2), dreams: [] }, "");
 assert.ok(sumRes.html.includes('data-done-lazy="1"'), "summary mode must render lazy done section");
-assert.ok(sumRes.html.includes("350 件"), "lazy done section must show accurate archive count");
+assert.ok(sumRes.html.includes("(350)"), "lazy done section must show accurate archive count");
 
 // 3) Timers lazy ended section, #t17774 hierarchy order + collapsible recommended fold & Inbox 40-row pagination
 const tmHtml = T.timersHTML([{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }], { endedCount: 120, endedHasMore: true, endedList: [], endedLoaded: false });

@@ -107,8 +107,11 @@ func findAgyDaemonServers(home string) []*agyServer {
 		return nil
 	}
 	daemonDir := filepath.Join(home, ".gemini", "antigravity", "daemon")
-	hubFiles, _ := filepath.Glob(filepath.Join(daemonDir, "hub_*.json"))
-	lsFiles, _ := filepath.Glob(filepath.Join(daemonDir, "ls_*.json"))
+	if tccPermGuard.isDenied(daemonDir) {
+		return nil
+	}
+	hubFiles, _ := tccPermGuard.glob(filepath.Join(daemonDir, "hub_*.json"))
+	lsFiles, _ := tccPermGuard.glob(filepath.Join(daemonDir, "ls_*.json"))
 	sort.Strings(hubFiles)
 	sort.Strings(lsFiles)
 
@@ -127,7 +130,7 @@ func findAgyDaemonServers(home string) []*agyServer {
 	var out []*agyServer
 	seen := map[string]bool{}
 	for _, e := range entries {
-		b, err := os.ReadFile(e.path)
+		b, err := tccPermGuard.readFile(e.path)
 		if err != nil {
 			continue
 		}

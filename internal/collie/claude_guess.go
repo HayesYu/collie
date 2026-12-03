@@ -61,15 +61,17 @@ func claudeProjectDirs(root, cwd string) []string {
 			return
 		}
 		d := filepath.Join(projectsRoot, claudeProjectSlug(p))
-		if seen[d] || !isDir(d) {
+		if seen[d] || !tccPermGuard.isDir(d) {
 			return
 		}
 		seen[d] = true
 		dirs = append(dirs, d)
 	}
 	add(cwd)
-	if real, err := filepath.EvalSymlinks(cwd); err == nil && real != "" {
-		add(real)
+	if !shouldSkipMacOSBackgroundPath("", cwd) {
+		if real, err := tccPermGuard.evalSymlinks(cwd); err == nil && real != "" {
+			add(real)
+		}
 	}
 	return dirs
 }
@@ -153,7 +155,7 @@ func extractClaudePromptIdentity(raw json.RawMessage, m *claudeMeta) {
 // Collie worker/router identity.
 func claudeTranscriptMeta(path string, fi os.FileInfo) claudeMeta {
 	var m claudeMeta
-	if f, err := os.Open(path); err == nil {
+	if f, err := tccPermGuard.open(path); err == nil {
 		defer f.Close()
 		r := bufio.NewReaderSize(f, 64<<10)
 		const (
@@ -247,7 +249,7 @@ func claudeTranscriptMeta(path string, fi os.FileInfo) claudeMeta {
 func (s *Server) guessClaude(root, pane, cwd string) string {
 	if sess := s.boundSessionFor("claude", pane); sess != "" {
 		if root != "" {
-			if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", sess+".jsonl")); len(m) > 0 {
+			if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", sess+".jsonl")); len(m) > 0 {
 				claimTranscript(m[0], pane)
 				return m[0]
 			}
@@ -268,7 +270,7 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 	claimed.Lock()
 	defer claimed.Unlock()
 	for p, owner := range claimed.m {
-		if owner == pane && isClaudeTranscriptPath(p) && isFile(p) {
+		if owner == pane && isClaudeTranscriptPath(p) && tccPermGuard.isFile(p) {
 			return p
 		}
 	}
@@ -305,7 +307,7 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 		if sid := claudeSessionID(path); sid != "" && excluded[sid] {
 			return
 		}
-		fi, err := os.Stat(path)
+		fi, err := tccPermGuard.stat(path)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.ModTime().Before(modFloor) {
 			return
 		}
@@ -355,7 +357,7 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 	// Fast path: check project directories derived directly from cwd (and its
 	// resolved symlink target).
 	for _, dir := range claudeProjectDirs(root, cwd) {
-		entries, err := os.ReadDir(dir)
+		entries, err := tccPermGuard.readDir(dir)
 		if err != nil {
 			continue
 		}
@@ -371,7 +373,7 @@ func (s *Server) guessClaude(root, pane, cwd string) string {
 	// scan recent top-level project JSONL files and require an exact cwd match
 	// from inside the transcript.
 	if len(cs) == 0 {
-		matches, _ := filepath.Glob(filepath.Join(root, "projects", "*", "*.jsonl"))
+		matches, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", "*.jsonl"))
 		for _, p := range matches {
 			consider(p, true)
 		}

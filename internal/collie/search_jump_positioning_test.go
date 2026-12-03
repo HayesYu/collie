@@ -20,8 +20,8 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync(path.join(process.argv[1], "web", "app.js"), "utf8");
-const cssSrc = fs.readFileSync(path.join(process.argv[1], "web", "app.css"), "utf8");
+const appSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppJS(process.argv[1]);
+const cssSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppCSS(process.argv[1]);
 
 // 1) CSS & source contracts for search jump convergence & highlight.
 assert.ok(cssSrc.includes("#v-collie .inplace-receipt.flash::after"), "in_place receipt highlight style must exist");

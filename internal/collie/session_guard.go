@@ -625,12 +625,12 @@ func (s *Server) findTranscriptByExplicitID(kind, id string) (path, format strin
 	switch kind {
 	case "claude":
 		root := s.claudeConfigDir()
-		if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", id+".jsonl")); len(m) > 0 {
+		if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", id+".jsonl")); len(m) > 0 {
 			return m[0], "claude"
 		}
 	case "codex":
 		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
-		if m, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+id+".jsonl")); len(m) > 0 {
+		if m, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+id+".jsonl")); len(m) > 0 {
 			return m[len(m)-1], "codex"
 		}
 	case "agy":

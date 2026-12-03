@@ -17,8 +17,8 @@ const vm = require("vm");
 const assert = require("assert");
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 // ─── 1. Static HTML & CSS visual hierarchy contracts ───
 assert.ok(htmlSrc.includes('<meta name="color-scheme" content="light dark">'), "index.html must declare color-scheme meta");

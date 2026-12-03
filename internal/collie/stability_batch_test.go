@@ -858,7 +858,7 @@ const vm = require("vm");
 const assert = require("assert");
 process.on("unhandledRejection", () => {});
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 
 function makeClassList() {

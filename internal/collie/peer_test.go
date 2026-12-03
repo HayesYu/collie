@@ -1440,7 +1440,7 @@ func TestPeerIncomingRequestNotificationAndCopy(t *testing.T) {
 		if !strings.Contains(cardRaw, "<at id=ou_peer_owner></at>") {
 			t.Fatalf("Feishu peer-req card must mention owner for push alert:\n%s", cardRaw)
 		}
-		if !strings.Contains(cardRaw, `"Collie · 需要你"`) || !strings.Contains(cardRaw, `"template":"orange"`) {
+		if !strings.Contains(cardRaw, `"content":"需要你"`) || !strings.Contains(cardRaw, `"template":"orange"`) {
 			t.Fatalf("Feishu peer-req card must use orange needs-action header:\n%s", cardRaw)
 		}
 		if !strings.Contains(cardRaw, "lk_mobile_jump_to_browser=true") || !strings.Contains(cardRaw, "#/collie") {
@@ -1541,7 +1541,7 @@ func TestPeerIncomingRequestNotificationAndCopy(t *testing.T) {
 			return c.Method == http.MethodPatch && c.Path == "/open-apis/im/v1/messages/"+sentMsgID
 		})
 		patchCard := extractCardContent(patchCall.Body)
-		if !strings.Contains(patchCard, `"Collie · 已处理"`) || strings.Contains(patchCard, "<at") {
+		if !strings.Contains(patchCard, `"content":"已处理"`) || strings.Contains(patchCard, "<at") {
 			t.Fatalf("approved peer-req card should resolve to grey without <at>:\n%s", patchCard)
 		}
 		hubA.sup.mu.Lock()

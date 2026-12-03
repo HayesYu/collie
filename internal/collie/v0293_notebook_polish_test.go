@@ -89,8 +89,8 @@ const vm = require("vm");
 const assert = require("assert");
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 // 1) Minimalist sticky-note header (小本本 + M月D日 + ×) + first-section inline slash toggle (进行中 / 话题)
 const notesBtnMatch = htmlSrc.match(/id="open-notes-btn"[\s\S]*?<\/button>/);

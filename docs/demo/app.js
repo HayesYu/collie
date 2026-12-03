@@ -1286,7 +1286,7 @@
     positionPick();
   }, { capture: true, passive: true });
   document.addEventListener("change", (e) => { if (e.target.tagName === "SELECT") syncPick(e.target); });
-  const NO_SELECT_IDS = new Set(["super-thread", "td-list", "live-list", "recent-list", "attention", "shells", "crew", "rail-live", "collie-threads-list", "np-tasks-list", "np-files-list", "np-timers-list", "screen", "log"]);
+  const NO_SELECT_IDS = new Set(["super-thread", "td-list", "live-list", "recent-list", "attention", "shells", "crew", "rail-live", "collie-threads-list", "np-tasks-list", "np-files-list", "np-timers-list", "np-plans-list", "np-plans-groups", "screen", "log"]);
   let _screenSkipHost = null;
   const isScreenDomTarget = (t) => {
     if (!t) return false;
@@ -5813,7 +5813,7 @@
     }
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); extCur = null; }
     if (view === "pane" && (next !== "pane" || id !== current)) { detailPeekMode = ""; closeStream(); }
-    if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); disconnectInboxObserver(); }
+    if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); closeMemoryReader({ silent: true }); disconnectInboxObserver(); }
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
     if (prevView === "collie" && next !== "collie") {
       if (replyTo && isSuperComposerEmpty()) setReply(null);
@@ -13729,6 +13729,7 @@
     reading: { key: "collie.banner.act.reading", zh: "{name} 在啃资料…" },
     dispatch: { key: "collie.banner.act.dispatch", zh: "{name} 在摇人干活…" },
     replying: { key: "collie.banner.act.replying", zh: "{name} 在输入中…" },
+    retrying: { key: "collie.banner.act.retrying", zh: "{name} 正在重试…" },
   };
   function resolveSuperWorkingText(r) {
     const act = r && r.turn_kind === "chat" && !r.replied && !r.dreaming && !r.handover && r.activity
@@ -18313,6 +18314,7 @@
   function applyAutoBodyMode(body, tab) {
     if (!body) return;
     body.classList.toggle("is-integrations", tab === "integrations");
+    body.classList.toggle("is-memory", tab === "memory");
   }
 
   function warmAutoIntegrations() {
@@ -18426,7 +18428,7 @@
       body._memSig = computeMemorySig(r);
       body._renderedTab = "memory";
       body._tabRendered = true;
-      renderMemoryView(body, r, { preserveOpen: false });
+      renderMemoryView(body, r, { preserveScroll: false });
       restoreAutoScroll(body, restore);
       return true;
     }
@@ -18486,10 +18488,9 @@
     if (autoTab !== "memory") {
       clearMemoryHighlights();
       cancelMemorySearch();
+      closeMemoryReader({ silent: true });
       memQuery = "";
-      memPreSearchOpen = null;
       memSearchRemote = null;
-      clearMemInsUndo();
     }
     if (autoTab !== "inbox") {
       disconnectInboxObserver();
@@ -18947,7 +18948,7 @@
   }
   function computeMemorySig(r) {
     const base = r?.version ? `${r.version}|dc=${r.done_count || 0}` : JSON.stringify(r);
-    return base + "|" + computeMemoryWorkerSig();
+    return base + "|" + curLang() + "|" + computeMemoryWorkerSig();
   }
   function computeTimersSig(c) {
     return JSON.stringify({
@@ -19046,7 +19047,7 @@
         }
         const sig = computeMemorySig(nextData);
         memData = nextData;
-        if (sig !== body._memSig || body._renderedTab !== "memory" || !body.querySelector("#mem-content")) {
+        if (sig !== body._memSig || body._renderedTab !== "memory" || !body.querySelector("#mem-shell")) {
           const first = !body._memSig || body._renderedTab !== "memory";
           const keepTop = captureKeepTop(!first && !!body._tabRendered);
           applyAutoBodyMode(body, "memory");
@@ -19054,7 +19055,7 @@
           body._renderedTab = "memory";
           body._tabRendered = true;
           renderMemoryView(body, memQuery.trim() && memSearchRemote ? buildRemoteSearchMemoryView(nextData, memSearchRemote) : nextData, {
-            preserveOpen: !first && !memQuery.trim(),
+            preserveScroll: !first && !memQuery.trim(),
           });
           if (!memQuery.trim() && memDoneState.loaded && nextData.version && memDoneState.version !== nextData.version) {
             const doneFold = body.querySelector?.("details.mem-done[open]");
@@ -26053,21 +26054,25 @@
     });
   }
 
-  // ───────────────────────────── memory: what Collie keeps between sessions
+  // ───────────────────────────── memory: minimal paper-flow v2 & split/sheet reader
   let memEditing = false;
   let memData = null;
   let memQuery = "";
-  let memPreSearchOpen = null;
-  let memDreamExpanded = false;
-  let memInsUndo = null;
-  const memFileCache = new Map(); // path -> { text, size, mod, preview }
+  let memSelectedPath = null;
+  let memDoneFoldOpen = false;
+  let memMsgFoldOpen = false;
+  let memReaderLoadSeq = 0;
+  let memDialogSyncing = false;
+  let memReaderDialogBound = false;
+  let memSaving = false;
+  const memFileCache = new Map(); // path -> { text, size, mod, title, preview }
   const memDoneState = { files: [], total: 0, loaded: false, loading: false, hasMore: false, version: "" };
   let memSearchTimer = 0;
   let memSearchAbort = null;
-  let memSearchRemote = null; // { query, files, dreams, totalFiles, totalHits, truncated, loading }
-  const MEM_SEARCH_OPEN_CAP = 12;
+  let memSearchRemote = null; // { query, files, dreams, totalFiles, totalHits, truncated }
   const MEM_DONE_PAGE = 60;
   const MEM_SEARCH_HL = "mem-search";
+
   function cancelMemorySearch() {
     clearTimeout(memSearchTimer);
     memSearchTimer = 0;
@@ -26076,23 +26081,58 @@
       memSearchAbort = null;
     }
   }
-  const kb = (n) => (n / 1024).toFixed(1) + " KB";
-  const kbNum = (n) => (n / 1024).toFixed(1);
+  const kb = (n) => `${Math.max(0.1, (Number(n) || 0) / 1024).toFixed(1)} KB`;
+  const kbNum = (n) => ((Number(n) || 0) / 1024).toFixed(1);
   const kbCap = (n) => (n % 1024 === 0 ? String(n / 1024) : (n / 1024).toFixed(1)) + " KB";
+  const memByteLen = (s) => {
+    const str = String(s || "");
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(str).length;
+    return new Blob([str]).size;
+  };
   const dayTime = (t) => {
-    const d = new Date(t), today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
+    const d = new Date(t);
+    if (Number.isNaN(d.getTime())) return "";
+    const today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
     const hm = d.toTimeString().slice(0, 5);
     return d.toDateString() === today ? tx("common.todayTime", "今天 {hm}", { hm }) : d.toDateString() === tmr ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
   };
+  function memCompactTime(mod, nowMs = Date.now()) {
+    if (!mod) return "";
+    const d = new Date(mod);
+    if (Number.isNaN(d.getTime())) return String(mod);
+    const diffMs = nowMs - d.getTime();
+    if (diffMs >= 0 && diffMs < 60000) return tx("mem.timeJustNow", "刚刚");
+    if (diffMs >= 0 && diffMs < 3600000) return tx("mem.timeMinsAgo", "{n} 分钟前", { n: Math.max(1, Math.floor(diffMs / 60000)) });
+    const now = new Date(nowMs);
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const itemDay = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const diffDays = Math.round((todayStart - itemDay) / 86400000);
+    if (diffDays <= 0) {
+      if (diffMs >= 0 && diffMs < 6 * 3600000) return tx("mem.timeHoursAgo", "{n} 小时前", { n: Math.floor(diffMs / 3600000) });
+      return tx("common.todayTime", "今天 {hm}", { hm: d.toTimeString().slice(0, 5) });
+    }
+    if (diffDays === 1) return tx("mem.timeYesterday", "昨天");
+    if (diffDays > 1 && diffDays < 7) return tx("mem.timeDaysAgo", "{n} 天前", { n: diffDays });
+    const mm = pad2(d.getMonth() + 1), dd = pad2(d.getDate());
+    return d.getFullYear() === now.getFullYear() ? `${mm}-${dd}` : `${d.getFullYear()}-${mm}-${dd}`;
+  }
 
-  function clearMemoryHighlights() {
+  function clearMemoryHighlights(root) {
     try {
       if (typeof CSS !== "undefined" && CSS.highlights) CSS.highlights.delete(MEM_SEARCH_HL);
     } catch {}
-  }
-  function clearMemInsUndo() {
-    if (memInsUndo?.timer) clearTimeout(memInsUndo.timer);
-    memInsUndo = null;
+    const scope = root || $("#auto-body");
+    if (scope?.querySelectorAll) {
+      for (const m of scope.querySelectorAll("mark.mem-hl")) {
+        m.replaceWith?.(document.createTextNode(m.textContent || ""));
+      }
+    }
+    const dlg = $("#mem-reader-dialog-inner");
+    if (dlg?.querySelectorAll) {
+      for (const m of dlg.querySelectorAll("mark.mem-hl")) {
+        m.replaceWith?.(document.createTextNode(m.textContent || ""));
+      }
+    }
   }
   function memQueryTerms(q) {
     return String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -26162,12 +26202,16 @@
     }
     return out + esc(raw.slice(last));
   }
-  function buildMemorySnippet(text, terms) {
+  function buildMemorySnippetPlain(text, terms) {
     if (!terms.length) return "";
     const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
     let bestLine = "", bestScore = 0;
     for (const rawLine of lines) {
-      const clean = rawLine.replace(/^\s*(?:[#>*\-+]|\d+[.)])\s+/, "").replace(/`|\*\*|__/g, "").trim();
+      const clean = cleanMemInline(
+        rawLine
+          .replace(/^\s*(?:[#>*\-+]|\d+[.)])\s+/, "")
+          .replace(/^\[[ xX]\]\s*/, "")
+      );
       if (!clean) continue;
       const low = clean.toLowerCase();
       let distinct = 0, total = 0;
@@ -26186,31 +26230,32 @@
     if (!bestLine) return "";
     const ranges = findTermRanges(bestLine, terms);
     const maxLen = 110;
-    let slice = bestLine;
     if (bestLine.length > maxLen && ranges.length) {
       const first = ranges[0][0];
       const start = Math.max(0, first - 28);
       const end = Math.min(bestLine.length, start + maxLen);
-      slice = (start > 0 ? "…" : "") + bestLine.slice(start, end) + (end < bestLine.length ? "…" : "");
-    } else if (bestLine.length > maxLen) {
-      slice = bestLine.slice(0, maxLen) + "…";
+      return (start > 0 ? "…" : "") + bestLine.slice(start, end) + (end < bestLine.length ? "…" : "");
     }
-    return highlightEscapedText(slice, terms);
+    return bestLine.length > maxLen ? bestLine.slice(0, maxLen) + "…" : bestLine;
   }
-  function applyMemoryHighlights(root, terms) {
+  function buildMemorySnippet(text, terms) {
+    return highlightEscapedText(buildMemorySnippetPlain(text, terms), terms);
+  }
+  function applyMemoryHighlights(roots, terms) {
     clearMemoryHighlights();
-    if (!root || !terms.length) return;
+    if (!terms || !terms.length) return;
     if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") return;
-    const targets = root.querySelectorAll?.(".mem-body, .mem-ins-list, .mem-dream-sum") || [];
+    const list = (Array.isArray(roots) ? roots : [roots]).filter(Boolean);
+    if (!list.length) return;
     const useCustom = typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function" && typeof Range === "function";
     const cssRanges = [];
     const MAX_RANGES = 500;
-    for (const el of targets) {
-      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (const root of list) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const nodes = [];
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
         const p = n.parentElement;
-        if (!p || p.closest?.("form.mem-edit, textarea, button, mark.mem-hl, .mem-ins-acts, .mem-ins-tag, .katex-mathml, .rv-card")) continue;
+        if (!p || p.closest?.("textarea, input, kbd, mark.mem-hl, .katex-mathml, .rv-card, .mem-sec-act, .mem-search-kind, .mem-paper-row-time, .mem-dream-time")) continue;
         if (n.nodeValue && n.nodeValue.trim()) nodes.push(n);
       }
       for (const textNode of nodes) {
@@ -26391,13 +26436,96 @@
     return { start, end };
   }
 
+  function parseOkrSummary(text) {
+    const items = [];
+    let cur = null;
+    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
+      const t = raw.trim();
+      const h2 = /^##\s+(.+)$/.exec(t);
+      if (h2) {
+        const title = cleanMemInline(h2[1].replace(/^O\d+\s*[·:\-—]?\s*/i, ""));
+        cur = { title, focus: "", fallback: "" };
+        items.push(cur);
+        continue;
+      }
+      if (!cur || !t) continue;
+      const unchecked = /^[-*+]\s+\[\s\]\s+(.+)$/.exec(t);
+      if (unchecked && !cur.focus) {
+        cur.focus = cleanMemInline(unchecked[1]);
+        continue;
+      }
+      const checked = /^[-*+]\s+\[[xX]\]\s+(.+)$/.exec(t);
+      if (checked) {
+        cur.fallback = cleanMemInline(checked[1]);
+        continue;
+      }
+      const plain = /^[-*+]\s+(.+)$/.exec(t);
+      if (plain && !cur.focus) {
+        cur.focus = cleanMemInline(plain[1]);
+        continue;
+      }
+      if (!/^#/.test(t) && !cur.focus) {
+        cur.focus = cleanMemInline(t);
+      }
+    }
+    return items;
+  }
+
+  function parseNotesIndexMap(text) {
+    const map = new Map();
+    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
+      const m = /^\s*[-*+]\s+`?([^\s`：:]+?\.md)`?\s*[：:\-—–]\s*(.+)$/.exec(raw);
+      if (!m) continue;
+      const rel = m[1].startsWith("notes/") ? m[1] : `notes/${m[1]}`;
+      const desc = cleanMemInline(m[2]);
+      if (desc) map.set(rel, desc);
+    }
+    return map;
+  }
+
+  function parseMessagesLines(text) {
+    const lines = [];
+    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
+      const m = /^\s*[-*+]\s+(.+)$/.exec(raw);
+      if (m) {
+        const line = cleanMemInline(m[1]);
+        if (line) lines.push(line);
+      }
+    }
+    return lines;
+  }
+
+  function formatInlineMemMd(s) {
+    return esc(s)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+
   function formatDreamStamp(name) {
     const base = String(name || "").replace(/\.md$/i, "");
     const m = /^(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})$/.exec(base);
     return m ? `${m[1]} ${m[2]}:${m[3]}` : base;
   }
+  function formatDreamShortStamp(name, nowYear = new Date().getFullYear()) {
+    const base = String(name || "").replace(/\.md$/i, "");
+    const m = /^(\d{4})-(\d{2}-\d{2})-(\d{2})(\d{2})$/.exec(base);
+    if (!m) return formatDreamStamp(name);
+    return Number(m[1]) === nowYear ? `${m[2]} ${m[3]}:${m[4]}` : `${m[1]}-${m[2]}`;
+  }
   function extractDreamSummary(dream) {
-    if (!dream || !dream.text) return null;
+    if (!dream) return null;
+    if (!dream.text) {
+      const prev = cleanMemInline(dream.preview || "");
+      if (!prev) return null;
+      return {
+        name: dream.name,
+        stamp: formatDreamStamp(dream.name),
+        headline: prev,
+        oneLine: prev,
+        points: [],
+        hasMore: true,
+      };
+    }
     const lines = String(dream.text).replace(/\r\n?/g, "\n").split("\n");
     let headline = "";
     const points = [];
@@ -26425,7 +26553,9 @@
     const items = points.length ? points : extraProse;
     if (!headline && !items.length) return null;
     const shownCount = (headline ? 1 : 0) + items.length;
-    const plainOne = stripThreadMarkdownLine(headline || items[0] || "");
+    const plainOne = typeof stripThreadMarkdownLine === "function"
+      ? stripThreadMarkdownLine(headline || items[0] || "")
+      : cleanMemInline(headline || items[0] || "");
     return {
       name: dream.name,
       stamp: formatDreamStamp(dream.name),
@@ -26434,50 +26564,6 @@
       points: items.slice(0, 3),
       hasMore: meaningfulLines > shownCount || /```|^#{1,6}\s/m.test(dream.text) || dream.text.length > 260,
     };
-  }
-
-  function instructionsPreviewHTML(f, terms) {
-    const parsed = parseInstructions(f.text);
-    const undoBar = memInsUndo ? `<div class="mem-ins-undo" role="status">
-        <span class="mem-ins-undo-msg">${esc(tx("mem.insUndoMsg", "已移除「{label}」", { label: memInsUndo.label }))}</span>
-        <button type="button" class="mem-ins-btn" data-act="mem-ins-undo">${esc(tx("common.undo", "撤销"))}</button>
-      </div>` : "";
-    if (!parsed.total) {
-      if (parsed.extraBlocks.length) return undoBar + md(f.text);
-      return `${undoBar}<div class="mem-ins-empty muted">${esc(tx("mem.insEmptyDetail", "还没有长期约定。聊天里直接告诉 Collie「以后都……」，它会记在这里；也可以点下方「编辑」直接写。"))}</div>`;
-    }
-    const renderItem = (item) => {
-      const itemHit = terms.length > 0 && matchMemoryItem("", "", item.raw, terms).matched;
-      const secTag = item.section && !/\binferred\b|推断/i.test(item.section)
-        ? `<span class="mem-ins-sec">${esc(item.section)}</span>`
-        : "";
-      return `<li class="mem-ins-item${item.inferred ? " is-inferred" : ""}${itemHit ? " is-match" : ""}" data-line="${item.startLine}" data-end-line="${item.endLine}">
-        ${item.inferred ? `<span class="mem-ins-tag">${esc(tx("mem.insInferredTag", "推断"))}</span>` : `<span class="mem-ins-bullet" aria-hidden="true"></span>`}
-        <div class="mem-ins-main">
-          <div class="mem-ins-text">${md(item.md)}</div>
-          ${secTag}
-        </div>
-        <div class="mem-ins-acts">
-          <button type="button" class="mem-ins-btn" data-act="mem-ins-edit" data-line="${item.startLine}" data-end-line="${item.endLine}" title="${esc(tx("mem.insEditTitle", "在原文中定位编辑"))}">${esc(tx("common.edit", "编辑"))}</button>
-          ${item.inferred ? `<button type="button" class="mem-ins-btn is-del" data-act="mem-ins-del" data-line="${item.startLine}" data-end-line="${item.endLine}" title="${esc(tx("mem.insDelTitle", "删除这条推断习惯并保存"))}">${esc(tx("mem.insDelBtn", "删掉"))}</button>` : ""}
-        </div>
-      </li>`;
-    };
-    const explicitBlock = parsed.explicit.length ? `<section class="mem-ins-group" data-ins-group="explicit">
-        <div class="mem-ins-gh"><span>${esc(tx("mem.insExplicitHeading", "你亲口说的"))}<span class="mem-ins-gh-cnt">${parsed.explicit.length}</span></span></div>
-        <ul class="mem-ins-list">${parsed.explicit.map(renderItem).join("")}</ul>
-      </section>` : "";
-    const inferredBlock = parsed.inferred.length ? `<section class="mem-ins-group" data-ins-group="inferred">
-        <div class="mem-ins-gh">
-          <span>${esc(tx("mem.insInferredHeading", "Collie 从对话中推断的"))}<span class="mem-ins-gh-cnt">${parsed.inferred.length}</span></span>
-        <span class="mem-ins-gh-note">${tx("mem.insInferredNoteHtml", "原文标有 <code>(inferred)</code> · 猜错可一键删掉或编辑")}</span>
-        </div>
-        <ul class="mem-ins-list">${parsed.inferred.map(renderItem).join("")}</ul>
-      </section>` : "";
-    const extraBlock = parsed.extraBlocks.length
-      ? `<div class="mem-ins-extra">${md(parsed.extraBlocks.join("\n\n"))}</div>`
-      : "";
-    return `<div class="mem-ins-wrap">${undoBar}${explicitBlock}${inferredBlock}${extraBlock}</div>`;
   }
 
   const DONE_WEEKDAY_KEYS = ["timer.weekdaySun", "timer.weekdayMon", "timer.weekdayTue", "timer.weekdayWed", "timer.weekdayThu", "timer.weekdayFri", "timer.weekdaySat"];
@@ -26604,192 +26690,6 @@
     }).join("")}</span>`;
   }
 
-  function memToolsHTML(f, wantCrew) {
-    return `<div class="mem-tools">${wantCrew ? renderMemCrewHTML(f.text) : ""}<span class="muted grow">${esc(tx("mem.updatedAt", "{time} 更新", { time: dayTime(f.mod) }))}</span><button type="button" class="btn small" data-act="mem-edit">${esc(tx("common.edit", "编辑"))}</button></div>`;
-  }
-
-  function resolveCachedMemFile(path, kind = "file") {
-    const key = kind === "dream" ? `dreams/${path}` : path;
-    const cached = memFileCache.get(key);
-    if (kind === "dream") {
-      const d = (memData?.dreams || []).find((x) => x.name === path)
-        || (memSearchRemote?.dreams || []).find((x) => x.name === path);
-      if (cached) return { ...(d || { name: path }), ...cached, name: path, summary_only: false };
-      return d || null;
-    }
-    const f = (memData?.files || []).find((x) => x.name === path)
-      || (memDoneState.files || []).find((x) => x.name === path)
-      || (memSearchRemote?.files || []).find((x) => x.name === path);
-    if (cached) return { ...(f || { name: path }), ...cached, name: path, summary_only: false };
-    return f || null;
-  }
-
-  async function ensureMemFileText(path, kind = "file") {
-    const existing = resolveCachedMemFile(path, kind);
-    if (existing && !existing.summary_only && typeof existing.text === "string" && (existing.text.length > 0 || existing.size === 0)) {
-      return existing;
-    }
-    const reqPath = kind === "dream" ? `dreams/${path}` : path;
-    const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
-    const f = res?.file;
-    if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
-    const entry = {
-      text: f.text || "",
-      size: f.size ?? existing?.size ?? 0,
-      mod: f.mod || existing?.mod,
-      title: f.title || existing?.title || memTitleFromText(f.text || ""),
-      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
-    };
-    memFileCache.set(reqPath, entry);
-    if (existing) {
-      existing.text = entry.text;
-      existing.size = entry.size;
-      existing.mod = entry.mod;
-      existing.title = entry.title;
-      existing.preview = entry.preview;
-      existing.summary_only = false;
-    }
-    return { ...(existing || f), ...entry, name: kind === "dream" ? path : (f.name || path), summary_only: false };
-  }
-
-  function ensureMemoryEditForm(box, text) {
-    if (!box) return null;
-    let form = box.querySelector?.("form.mem-edit");
-    if (!form) {
-      form = document.createElement("form");
-      form.className = "mem-edit";
-      form.hidden = true;
-      form.innerHTML = `<textarea name="text" spellcheck="false"></textarea>
-        <div class="form-actions"><span class="muted grow">${esc(tx("mem.editEffectNote", "Collie 下次读这个文件时生效。"))}</span><button type="button" class="btn small" data-act="mem-cancel">${esc(tx("common.cancel", "取消"))}</button><button class="btn primary small">${esc(tx("common.save", "保存"))}</button></div>`;
-      box.append(form);
-    }
-    const ta = form.querySelector?.("textarea");
-    if (ta && typeof text === "string") ta.value = text;
-    return form;
-  }
-
-  async function hydrateMemoryFold(detailsEl) {
-    if (!detailsEl || !detailsEl.open) return;
-    const viewEl = detailsEl.querySelector?.('[data-view][data-mem-lazy="1"]');
-    if (!viewEl) return;
-    const kind = viewEl.dataset?.memKind === "dream" ? "dream" : "file";
-    const path = kind === "dream"
-      ? String(detailsEl.dataset?.memKey || "").replace(/^dream:/, "")
-      : String(detailsEl.dataset?.path || "");
-    if (!path) return;
-    const wantCrew = viewEl.dataset?.memCrew === "1";
-    const wantEdit = viewEl.dataset?.memEdit === "1";
-    const stripH1 = viewEl.dataset?.memStripH1 === "1";
-    if (viewEl.dataset.memLoading === "1") return;
-    const cached = resolveCachedMemFile(path, kind);
-    const hasBody = cached && !cached.summary_only && (typeof cached.text === "string") && (cached.text.length > 0 || cached.size === 0);
-    if (!hasBody) {
-      viewEl.dataset.memLoading = "1";
-      viewEl.innerHTML = `<div class="mem-lazy-hint muted">${esc(tx("mem.loadingBody", "加载正文…"))}</div>`;
-    }
-    let file = cached;
-    try {
-      if (!hasBody) file = await ensureMemFileText(path, kind);
-    } catch (err) {
-      delete viewEl.dataset.memLoading;
-      if (detailsEl.isConnected) viewEl.innerHTML = `<div class="mem-lazy-hint muted">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
-      return;
-    }
-    delete viewEl.dataset.memLoading;
-    if (!detailsEl.isConnected || !file) return;
-    viewEl.removeAttribute("data-mem-lazy");
-    viewEl.innerHTML = md(stripH1 ? stripLeadingMemHeading(file.text || "") : (file.text || ""));
-    hydrateRichContent(viewEl);
-    if (wantEdit && !detailsEl.querySelector?.(".mem-tools")) {
-      viewEl.insertAdjacentHTML?.("afterend", memToolsHTML(file, wantCrew));
-    }
-    const terms = memQueryTerms(memQuery);
-    if (terms.length) applyMemoryHighlights($("#mem-content"), terms);
-  }
-
-  function renderDoneBucketsInnerHTML(doneItems, doneTotal, hasMore, searching, terms, cardFn) {
-    const doneBuckets = bucketDoneMemoryItems(doneItems);
-    const bucketsHtml = doneBuckets.map((b, bi) => {
-      const openBucket = searching || (bi === 0 && b.kind === "day");
-      return `<details class="mem-done-bucket" ${openBucket ? "open" : ""} data-mem-key="${esc(b.key)}" data-done-bucket="${esc(b.kind)}"><summary><span class="mem-done-bname">${esc(b.label)}</span><span class="mem-done-bcnt">${esc(tx("mem.doneCount", "{n} 件", { n: b.items.length }))}</span></summary><div class="mem-done-blist">${b.items.map(({ f, hit }) => cardFn(f, { label: f.name.replace(/^tasks\/done\//, ""), crew: true }, hit)).join("")}</div></details>`;
-    }).join("");
-    const moreHtml = !searching && hasMore && doneTotal > doneItems.length
-      ? `<div class="mem-more-row"><button type="button" class="btn small mem-more-btn" data-act="mem-done-more">${esc(tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: doneItems.length, total: doneTotal }))}</button></div>`
-      : "";
-    return bucketsHtml + moreHtml;
-  }
-
-  async function loadMoreDoneMemory(detailsEl, { reset = false } = {}) {
-    if (memDoneState.loading) return;
-    memDoneState.loading = true;
-    const container = detailsEl?.querySelector?.(".mem-done-buckets");
-    const moreBtn = container?.querySelector?.('[data-act="mem-done-more"]');
-    if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = tx("common.loading", "加载中…"); }
-    else if (reset && container && !memDoneState.files.length) {
-      container.innerHTML = `<div class="mem-lazy-hint muted">${esc(tx("mem.doneLoadingList", "加载归档列表…"))}</div>`;
-    }
-    const offset = reset ? 0 : memDoneState.files.length;
-    try {
-      const res = await api(`/api/super/memory/done?offset=${offset}&limit=${MEM_DONE_PAGE}`);
-      const batch = Array.isArray(res?.files) ? res.files : [];
-      if (reset) {
-        memDoneState.files = batch;
-      } else {
-        const seen = new Set(memDoneState.files.map((x) => x.name));
-        for (const f of batch) {
-          if (!seen.has(f.name)) {
-            seen.add(f.name);
-            memDoneState.files.push(f);
-          }
-        }
-      }
-      memDoneState.total = Math.max(Number(res?.total) || 0, memDoneState.files.length);
-      memDoneState.hasMore = !!res?.has_more;
-      memDoneState.loaded = true;
-      memDoneState.version = memData?.version || "";
-      if (detailsEl?.isConnected && container && view === "auto" && autoTab === "memory" && !memQuery.trim()) {
-        detailsEl.removeAttribute("data-done-lazy");
-        const prevOpen = snapshotOpenMemoryKeys(container);
-        const firstLoad = reset && offset === 0 && !prevOpen.size;
-        const doneItems = memDoneState.files.map((f) => ({ f, hit: null }));
-        const renderDoneCard = (f, o) => renderMemoryCardHTML(f, o, null, [], { searching: false, forceOpen: false });
-        container.innerHTML = renderDoneBucketsInnerHTML(doneItems, memDoneState.total, memDoneState.hasMore, false, [], renderDoneCard);
-        if (!firstLoad && prevOpen.size) {
-          restoreOpenMemoryKeys(container, prevOpen);
-          // Re-hydrate any already-open card inside the preserved buckets.
-          for (const openFold of container.querySelectorAll?.("details.mem-fold[open]") || []) {
-            hydrateMemoryFold(openFold);
-          }
-        }
-      }
-    } catch (err) {
-      if (container && reset && !memDoneState.files.length) {
-        container.innerHTML = `<div class="mem-lazy-hint muted">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
-      } else {
-        toast(err.message || tx("mem.doneLoadFailed", "加载归档失败"), "attn");
-      }
-    } finally {
-      memDoneState.loading = false;
-      const btn = detailsEl?.querySelector?.('[data-act="mem-done-more"]');
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: memDoneState.files.length, total: memDoneState.total });
-      }
-    }
-  }
-
-  function buildRemoteSearchMemoryView(base, remote) {
-    return {
-      ...base,
-      files: remote.files || [],
-      dreams: remote.dreams || [],
-      done_count: (remote.files || []).filter((f) => f.name.startsWith("tasks/done/")).length,
-      _searchTotalFiles: remote.totalFiles,
-      _searchTotalHits: remote.totalHits,
-      _searchTruncated: remote.truncated,
-    };
-  }
-
   function cleanMemInline(s) {
     return String(s || "")
       .replace(/\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\)/g, "$1")
@@ -26859,256 +26759,969 @@
     return rest.trim() ? rest : norm;
   }
 
-  function resolveMemoryCardTitle(fUse, label, o = {}) {
-    if (o.sub !== undefined) {
-      return { subText: String(o.sub), usedHeadingTitle: false };
-    }
-    const bodyPreview = (fUse.preview != null && fUse.preview !== "") ? fUse.preview : memFirstLine(fUse.text || "", "");
-    if (o.preferPreview) {
-      return { subText: bodyPreview, usedHeadingTitle: false };
-    }
-    const rawTitle = (fUse.title != null && fUse.title !== "") ? fUse.title : memTitleFromText(fUse.text || "");
-    if (rawTitle && !isRedundantMemTitle(rawTitle, label, fUse.name)) {
-      return { subText: rawTitle, usedHeadingTitle: true };
-    }
-    return { subText: bodyPreview, usedHeadingTitle: false };
+  function memClassifyPath(path, legacy = false) {
+    if (legacy) return "legacy";
+    const p = String(path || "");
+    if (p === "okr.md") return "okr";
+    if (p === "instructions.md") return "instructions";
+    if (p === "messages.md") return "messages";
+    if (p.startsWith("dreams/")) return "dream";
+    if (p.startsWith("tasks/done/")) return "done";
+    if (p.startsWith("tasks/")) return "task";
+    if (p.startsWith("notes/")) return "note";
+    return "note";
   }
 
-  function renderMemoryCardHTML(f, o = {}, hit = null, terms = [], ctx = {}) {
-    const searching = !!ctx.searching;
-    const edit = !f.legacy && o.edit !== false;
-    const label = o.label || f.name;
+  function memIsPathEditable(path, legacy = false) {
+    const kind = memClassifyPath(path, legacy);
+    return kind !== "dream" && kind !== "messages" && kind !== "legacy";
+  }
+
+  function memKindLabel(kind, forReader = false) {
+    switch (kind) {
+      case "okr": return tx("mem.kindOkr", "目标");
+      case "instructions": return tx("mem.kindRules", "长期约定");
+      case "task": return tx("mem.kindTask", "进行中");
+      case "done": return forReader ? tx("mem.kindDone", "已完成归档") : tx("mem.kindDoneShort", "已归档");
+      case "note": return tx("mem.kindNote", "笔记");
+      case "dream": return forReader ? tx("mem.kindDreamRO", "整理日志 · 只读") : tx("mem.kindDream", "整理日志");
+      case "messages": return forReader ? tx("mem.kindMessagesRO", "对话缓存 · 只读") : tx("mem.kindMessages", "对话缓存");
+      case "legacy": return forReader ? tx("mem.kindLegacyRO", "旧版记忆 · 只读") : tx("mem.legacyTitle", "旧版记忆");
+      default: return tx("mem.kindMemory", "记忆");
+    }
+  }
+
+  function resolveMemRowTitle(f, kind) {
+    if (!f) return "";
+    const k = kind || memClassifyPath(f.name, f.legacy);
+    if (k === "dream") {
+      const base = String(f.name || "").replace(/^dreams\//, "");
+      return tx("mem.dreamLogTitle", "整理日志 · {stamp}", { stamp: formatDreamStamp(base) });
+    }
+    if (k === "messages") return tx("mem.msgFootTitle", "最近对话缓存");
+    const rawTitle = (f.title != null && f.title !== "") ? f.title : memTitleFromText(f.text || "");
+    if (k === "instructions") {
+      return rawTitle && !isRedundantMemTitle(rawTitle, "instructions.md", f.name) ? rawTitle : tx("mem.rulesTitle", "长期约定");
+    }
+    if (k === "okr") {
+      return rawTitle || tx("mem.okrTitle", "目标");
+    }
+    const baseName = String(f.name || "").split("/").pop() || f.name || "";
+    if (rawTitle && !isRedundantMemTitle(rawTitle, baseName, f.name)) {
+      return rawTitle;
+    }
+    return baseName;
+  }
+
+  function resolveMemRowSummary(f, kind, noteIdxMap = null) {
+    if (!f) return "";
+    const k = kind || memClassifyPath(f.name, f.legacy);
+    if (k === "dream") {
+      const sum = extractDreamSummary(f);
+      return sum?.oneLine || cleanMemInline(f.preview || "") || f.name;
+    }
+    if (k === "note" && noteIdxMap?.has(f.name)) {
+      return noteIdxMap.get(f.name);
+    }
+    const bodyPreview = (f.preview != null && f.preview !== "") ? cleanMemInline(f.preview) : memFirstLine(f.text || "", "");
+    return bodyPreview;
+  }
+
+  function resolveCachedMemFile(path, kind = "file") {
+    const reqPath = kind === "dream" ? (String(path).startsWith("dreams/") ? path : `dreams/${path}`) : String(path || "");
+    const isDream = kind === "dream" || reqPath.startsWith("dreams/");
+    const dreamName = isDream ? reqPath.replace(/^dreams\//, "") : "";
+    const cached = memFileCache.get(reqPath);
+    if (isDream) {
+      const d = (memData?.dreams || []).find((x) => x.name === dreamName)
+        || (memSearchRemote?.dreams || []).find((x) => x.name === dreamName);
+      if (cached) return { ...(d || { name: dreamName }), ...cached, name: dreamName, path: reqPath, kind: "dream", summary_only: false };
+      return d ? { ...d, path: reqPath, kind: "dream" } : null;
+    }
+    const f = (memData?.files || []).find((x) => x.name === reqPath)
+      || (memDoneState.files || []).find((x) => x.name === reqPath)
+      || (memSearchRemote?.files || []).find((x) => x.name === reqPath);
+    if (cached) return { ...(f || { name: reqPath }), ...cached, name: reqPath, path: reqPath, kind: memClassifyPath(reqPath, f?.legacy), summary_only: false };
+    return f ? { ...f, path: reqPath, kind: memClassifyPath(reqPath, f.legacy) } : null;
+  }
+
+  async function ensureMemFileText(path, kind = "file") {
+    const reqPath = kind === "dream" ? (String(path).startsWith("dreams/") ? path : `dreams/${path}`) : String(path || "");
+    const isDream = kind === "dream" || reqPath.startsWith("dreams/");
+    const existing = resolveCachedMemFile(reqPath, isDream ? "dream" : "file");
+    if (existing && !existing.summary_only && typeof existing.text === "string" && (existing.text.length > 0 || existing.size === 0)) {
+      return existing;
+    }
+    const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
+    const f = res?.file;
+    if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
+    const entry = {
+      text: f.text || "",
+      size: f.size ?? existing?.size ?? memByteLen(f.text || ""),
+      mod: f.mod || existing?.mod,
+      title: f.title || existing?.title || memTitleFromText(f.text || ""),
+      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
+    };
+    memFileCache.set(reqPath, entry);
+    // Sync back into live data arrays if present
+    const targetList = isDream ? (memData?.dreams || []) : [...(memData?.files || []), ...(memDoneState.files || [])];
+    const matchName = isDream ? reqPath.replace(/^dreams\//, "") : reqPath;
+    for (const item of targetList) {
+      if (item && item.name === matchName) {
+        item.text = entry.text;
+        item.size = entry.size;
+        item.mod = entry.mod;
+        item.title = entry.title;
+        item.preview = entry.preview;
+        item.summary_only = false;
+      }
+    }
+    return {
+      ...(existing || f),
+      ...entry,
+      name: isDream ? matchName : (f.name || reqPath),
+      path: reqPath,
+      kind: isDream ? "dream" : memClassifyPath(reqPath, f.legacy || existing?.legacy),
+      legacy: !!(f.legacy || existing?.legacy),
+      summary_only: false,
+    };
+  }
+
+  function renderMemPaperRowHTML(f, kind, noteIdxMap = null) {
     const resolved = memFileCache.get(f.name);
     const fUse = resolved ? { ...f, ...resolved, name: f.name, summary_only: false } : f;
-    const { subText, usedHeadingTitle } = resolveMemoryCardTitle(fUse, label, o);
-    const titleMatches = !!(searching && subText && findTermRanges(subText, terms).length);
-    const snipHtml = searching && !titleMatches && hit?.bodyHit ? buildMemorySnippet(fUse.text || "", terms) : "";
-    const subHtml = snipHtml ? snipHtml : (searching ? highlightEscapedText(subText, terms) : esc(subText));
-    const labelHtml = searching ? highlightEscapedText(label, terms) : esc(label);
-    const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
-    const stripH1 = !o.customBody && usedHeadingTitle && !snipHtml;
-    const isLabelOnly = !subHtml;
-    const isOpen = ctx.forceOpen !== undefined ? !!ctx.forceOpen : (searching ? true : !!o.open);
-    const foldCls = `mem-fold${isLabelOnly ? " is-label-only" : ""}`;
-    const summaryHtml = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-name" title="${esc(fUse.name)}">${labelHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span></span></summary>`;
-    if (isOpen) {
-      const bodyHtml = o.customBody ? o.customBody(fUse) : md(stripH1 ? stripLeadingMemHeading(fUse.text || "") : (fUse.text || ""));
-      return `<details class="${foldCls}" open data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
-        <div class="mem-body msg assistant" data-view>${bodyHtml}</div>
-        ${edit ? memToolsHTML(fUse, !!o.crew) : ""}
-      </details>`;
+    const title = resolveMemRowTitle(fUse, kind);
+    const summary = resolveMemRowSummary(fUse, kind, noteIdxMap);
+    const timeStr = memCompactTime(fUse.mod);
+    const sel = memSelectedPath === fUse.name ? " is-selected" : "";
+    return `<button type="button" class="mem-paper-row${sel}" data-open-path="${esc(fUse.name)}">
+      <span class="mem-paper-row-top">
+        <span class="mem-paper-row-title">${esc(title)}</span>
+        ${timeStr ? `<span class="mem-paper-row-time tnum">${esc(timeStr)}</span>` : ""}
+      </span>
+      ${summary && summary !== title ? `<span class="mem-paper-row-summary">${esc(summary)}</span>` : ""}
+    </button>`;
+  }
+
+  function renderDoneListInnerHTML(doneFiles, doneTotal, hasMore) {
+    const rowsHtml = doneFiles.map((f) => renderMemPaperRowHTML(f, "done")).join("");
+    const moreHtml = hasMore && doneTotal > doneFiles.length
+      ? `<div class="mem-more-row"><button type="button" class="mem-btn-ghost mem-more-btn tnum" data-act="mem-done-more">${esc(tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: doneFiles.length, total: doneTotal }))}</button></div>`
+      : "";
+    return rowsHtml + moreHtml;
+  }
+
+  async function loadMoreDoneMemory(detailsEl, { reset = false } = {}) {
+    if (memDoneState.loading) return;
+    memDoneState.loading = true;
+    const container = detailsEl?.querySelector?.(".mem-done-list");
+    const moreBtn = container?.querySelector?.('[data-act="mem-done-more"]');
+    if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = tx("common.loading", "加载中…"); }
+    else if (reset && container && !memDoneState.files.length) {
+      container.innerHTML = `<div class="mem-lazy-hint">${esc(tx("mem.doneLoadingList", "加载归档列表…"))}</div>`;
     }
-    return `<details class="${foldCls}" data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
-      <div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-crew="${o.crew ? "1" : ""}" data-mem-edit="${edit ? "1" : ""}" data-mem-strip-h1="${stripH1 ? "1" : ""}" data-mem-kind="file"></div>
-    </details>`;
+    const offset = reset ? 0 : memDoneState.files.length;
+    try {
+      const res = await api(`/api/super/memory/done?offset=${offset}&limit=${MEM_DONE_PAGE}`);
+      const batch = Array.isArray(res?.files) ? res.files : [];
+      if (reset) {
+        memDoneState.files = batch;
+      } else {
+        const seen = new Set(memDoneState.files.map((x) => x.name));
+        for (const f of batch) {
+          if (!seen.has(f.name)) {
+            seen.add(f.name);
+            memDoneState.files.push(f);
+          }
+        }
+      }
+      memDoneState.total = Math.max(Number(res?.total) || 0, memDoneState.files.length);
+      memDoneState.hasMore = !!res?.has_more;
+      memDoneState.loaded = true;
+      memDoneState.version = memData?.version || "";
+      if (detailsEl?.isConnected && container && view === "auto" && autoTab === "memory" && !memQuery.trim()) {
+        detailsEl.removeAttribute("data-done-lazy");
+        container.innerHTML = renderDoneListInnerHTML(memDoneState.files, memDoneState.total, memDoneState.hasMore);
+      }
+    } catch (err) {
+      if (container && reset && !memDoneState.files.length) {
+        container.innerHTML = `<div class="mem-lazy-hint">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
+      } else {
+        toast(err.message || tx("mem.doneLoadFailed", "加载归档失败"), "attn");
+      }
+    } finally {
+      memDoneState.loading = false;
+      const btn = detailsEl?.querySelector?.('[data-act="mem-done-more"]');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: memDoneState.files.length, total: memDoneState.total });
+      }
+    }
+  }
+
+  function buildRemoteSearchMemoryView(base, remote) {
+    return {
+      ...base,
+      files: remote.files || [],
+      dreams: remote.dreams || [],
+      done_count: (remote.files || []).filter((f) => f.name.startsWith("tasks/done/")).length,
+      _searchTotalFiles: remote.totalFiles,
+      _searchTotalHits: remote.totalHits,
+      _searchTruncated: remote.truncated,
+    };
   }
 
   function renderMemoryHTML(r, query = "") {
-    const files = r.files || [];
-    const dreams = r.dreams || [];
+    const files = r?.files || [];
+    const dreams = r?.dreams || [];
     const terms = memQueryTerms(query);
     const searching = terms.length > 0;
-    const by = (f) => files.filter(f);
-    const dream = r.dreaming ? tx("mem.dreamingBanner", "<b>Collie 正在做梦</b>：回顾最近的对话，整理记忆。整理完会自己醒来，期间的消息会先攒着。")
-      : esc(tx("mem.dreamLast", "上次做梦：{last}　·　下次：{next}", {
-          last: r.last_dream ? dayTime(r.last_dream) : tx("mem.dreamNever", "还没有"),
-          next: r.next_dream ? tx("mem.dreamNextNote", "{time}（当天有新对话才会做）", { time: dayTime(r.next_dream) }) : tx("mem.dreamOff", "已关闭"),
-        }));
-    let matchedFiles = 0;
-    let totalHits = 0;
-    let searchOpenRemaining = MEM_SEARCH_OPEN_CAP;
-    const card = (f, o = {}, hit = null) => {
-      let forceOpen;
-      if (searching) {
-        if (searchOpenRemaining > 0) {
-          searchOpenRemaining--;
-          forceOpen = true;
-        } else {
-          forceOpen = false;
-        }
-      }
-      return renderMemoryCardHTML(f, o, hit, terms, { searching, forceOpen });
-    };
-    const filterFiles = (list, labelOf) => {
-      if (!searching) return list.map((f) => ({ f, hit: null }));
-      const out = [];
-      for (const f of list) {
-        const lbl = labelOf ? labelOf(f) : f.name;
+    const by = (fn) => files.filter(fn);
+
+    const okrFile = files.find((f) => f.name === "okr.md" && !f.legacy) || null;
+    const insFile = files.find((f) => f.name === "instructions.md" && !f.legacy) || null;
+    const msgFile = files.find((f) => f.name === "messages.md" && !f.legacy) || null;
+    const noteIndexFile = files.find((f) => f.name === "notes/index.md" && !f.legacy) || null;
+    const noteIdxMap = parseNotesIndexMap(
+      (memFileCache.get("notes/index.md")?.text ?? noteIndexFile?.text) || ""
+    );
+
+    const activeTasks = by((f) => !f.legacy && /^tasks\/[^/]+\.md$/.test(f.name))
+      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0));
+    let doneTasks = by((f) => !f.legacy && f.name.startsWith("tasks/done/"))
+      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0));
+    const usingLazyDone = !searching && !doneTasks.length && r === memData && memDoneState.loaded && memDoneState.files.length > 0;
+    if (usingLazyDone) doneTasks = memDoneState.files;
+    const doneTotal = Math.max(doneTasks.length, Number(r?.done_count) || 0, usingLazyDone ? memDoneState.total : 0);
+
+    const allNotes = by((f) => !f.legacy && f.name.startsWith("notes/"))
+      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0) || a.name.localeCompare(b.name));
+    const topicNotes = allNotes.filter((f) => f.name !== "notes/index.md");
+    const extraFiles = by((f) => !f.legacy && f.name !== "okr.md" && f.name !== "instructions.md" && f.name !== "messages.md" && !f.name.startsWith("tasks/") && !f.name.startsWith("notes/"));
+    const displayNotes = topicNotes.length ? [...topicNotes, ...extraFiles] : [...allNotes, ...extraFiles];
+    const legacyFiles = by((f) => f.legacy);
+
+    const msgBytes = r?.messages ?? (msgFile ? msgFile.size || 0 : 0);
+    const upFront = r?.up_front ?? Math.max(0, (r?.loaded || 0) - msgBytes);
+    const budget = r?.budget || (10 << 10);
+    const overBudget = upFront > budget;
+
+    if (searching) {
+      let matchedFiles = 0;
+      let totalHits = 0;
+      const matches = [];
+      const pushFile = (f) => {
         const cached = memFileCache.get(f.name);
-        const text = cached ? cached.text : (f.text || [f.title, f.preview].filter(Boolean).join("\n") || "");
-        const hit = matchMemoryItem(lbl, f.name, text, terms);
-        if (hit.matched) {
-          matchedFiles++;
-          totalHits += hit.hits;
-          out.push({ f: cached ? { ...f, ...cached, name: f.name } : f, hit });
-        }
-      }
-      return out;
-    };
-    const group = (title, note, list, o = {}) => {
-      const labelOf = (f, i) => {
-        const cfg = typeof o.card === "function" ? o.card(f, i) : o.card || {};
-        return cfg.label || f.name;
+        const fUse = cached ? { ...f, ...cached, name: f.name, summary_only: false } : f;
+        const kind = memClassifyPath(fUse.name, fUse.legacy);
+        const title = resolveMemRowTitle(fUse, kind);
+        const summary = resolveMemRowSummary(fUse, kind, noteIdxMap);
+        const hayBody = [fUse.text || "", fUse.title || "", fUse.preview || "", summary || ""].filter(Boolean).join("\n");
+        const hit = matchMemoryItem(title, fUse.name, hayBody, terms);
+        if (!hit.matched) return;
+        matchedFiles++;
+        totalHits += hit.hits;
+        const snippet = buildMemorySnippetPlain(fUse.text || summary || "", terms) || summary;
+        matches.push({
+          path: fUse.name,
+          kind,
+          title,
+          time: memCompactTime(fUse.mod),
+          snippet,
+        });
       };
-      const items = filterFiles(list, labelOf);
-      if (searching && !items.length) return "";
-      if (!items.length && !o.always) return "";
-      const noteText = searching ? tx("mem.hitFiles", "命中 {n} 项", { n: items.length }) : note;
-      return `<h4 class="mem-h">${title}<span class="muted">${noteText}</span></h4>
-      <div class="card">${items.length ? items.map(({ f, hit }, i) => card(f, typeof o.card === "function" ? o.card(f, i) : o.card || {}, hit)).join("") : `<div class="empty-row">${esc(o.empty || tx("common.empty", "空"))}</div>`}</div>`;
-    };
-    const ins = by((f) => f.name === "instructions.md");
-    const tasks = by((f) => /^tasks\/[^/]+\.md$/.test(f.name));
-    const notes = by((f) => f.name.startsWith("notes/")).sort((a, b) => (a.name === "notes/index.md" ? -1 : b.name === "notes/index.md" ? 1 : a.name.localeCompare(b.name)));
-    let done = by((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
-    const usingLazyDone = !searching && !done.length && r === memData && memDoneState.loaded && memDoneState.files.length > 0;
-    if (usingLazyDone) {
-      done = memDoneState.files;
-    }
-    const doneTotal = Math.max(done.length, Number(r.done_count) || 0, usingLazyDone ? memDoneState.total : 0);
-    const msgs = by((f) => f.name === "messages.md");
-    const legacy = by((f) => f.legacy);
-    const msgBytes = r.messages ?? msgs.reduce((s, f) => s + (f.size || 0), 0);
-    const upFront = r.up_front ?? Math.max(0, (r.loaded || 0) - msgBytes);
-    const budget = r.budget || (10 << 10);
-    const over = upFront > budget;
 
-    // Top Dream Status Card + Slim 1-Line Latest Dream Summary (click to expand full journal)
-    let statusCard = "";
-    if (!searching) {
-      const latestDream = dreams[0] || null;
-      const latestSum = latestDream ? extractDreamSummary(latestDream) : null;
-      const dreamSumHtml = latestSum ? `<div class="mem-dream-sum" data-dream-name="${esc(latestDream.name)}">
-          <button type="button" class="mem-dream-row" data-act="dream-sum-toggle" aria-expanded="${memDreamExpanded ? "true" : "false"}" aria-controls="mem-dream-full">
-            <span class="mem-dream-sum-title">${esc(tx("mem.dreamSummaryTitle", "最近做梦摘要"))}<span class="mem-dream-sum-stamp">${esc(latestSum.stamp)}</span></span>
-            <span class="mem-dream-one" title="${esc(latestSum.oneLine)}">${esc(latestSum.oneLine)}</span>
-            <span class="mem-dream-chev"><span>${esc(memDreamExpanded ? tx("common.collapse", "收起") : tx("common.expandDetails", "展开详情"))}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg></span>
-          </button>
-          ${memDreamExpanded ? `<div id="mem-dream-full" class="mem-dream-full msg assistant">${md(latestDream.text)}</div>` : ""}
-        </div>` : "";
-      statusCard = `<div class="card mem-status-card"><div class="mem-dream"><span class="dot ${r.dreaming ? "starting" : "asleep"}"></span><span class="grow">${dream}</span>
-          <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${esc(r.dreaming ? tx("mem.dreamingBtn", "做梦中…") : tx("mem.dreamNowBtn", "现在整理"))}</button></div>
-          ${dreamSumHtml}
-          <div class="mem-load">
-            <div class="mem-load-row">
-              <span class="mem-load-main" id="mem-front-label">${esc(tx("mem.frontLabel", "前置记忆"))} <b class="${over ? "warn" : ""}">${kbNum(upFront)}</b> / ${kbCap(budget)}${over ? `<span class="mem-warn-note">${esc(tx("mem.overBudget", "超出预算，做梦时会精简"))}</span>` : ""}</span>
-        <span class="mem-load-msg">${esc(tx("mem.recentMsg", "近期消息"))} <b>${kb(msgBytes)}</b><span class="muted">${esc(tx("mem.autoRecorded", " · 自动记录"))}</span></span>
+      if (okrFile) pushFile(okrFile);
+      for (const f of activeTasks) pushFile(f);
+      if (insFile) pushFile(insFile);
+      for (const f of allNotes) pushFile(f);
+      for (const f of extraFiles) pushFile(f);
+      for (const d of dreams) {
+        const path = `dreams/${d.name}`;
+        const cached = memFileCache.get(path);
+        const dUse = cached ? { ...d, ...cached, name: d.name, summary_only: false } : d;
+        const title = resolveMemRowTitle(dUse, "dream");
+        const summary = resolveMemRowSummary(dUse, "dream");
+        const hayBody = [dUse.text || "", dUse.preview || "", summary || ""].filter(Boolean).join("\n");
+        const hit = matchMemoryItem(title, path, hayBody, terms);
+        if (!hit.matched) continue;
+        matchedFiles++;
+        totalHits += hit.hits;
+        const snippet = buildMemorySnippetPlain(dUse.text || summary || "", terms) || summary;
+        matches.push({
+          path,
+          kind: "dream",
+          title,
+          time: formatDreamShortStamp(dUse.name),
+          snippet,
+        });
+      }
+      for (const f of doneTasks) pushFile(f);
+      if (msgFile) pushFile(msgFile);
+      for (const f of legacyFiles) pushFile(f);
+
+      const finalCount = typeof r?._searchTotalFiles === "number" ? r._searchTotalFiles : matchedFiles;
+      const finalHits = typeof r?._searchTotalHits === "number" ? r._searchTotalHits : totalHits;
+      if (!matches.length) {
+        return {
+          html: `<div class="mem-empty-state">
+            <strong>${esc(tx("mem.searchEmptyTitle", "未找到包含「{q}」的记忆", { q: query.trim() }))}</strong>
+            <span>${esc(tx("mem.searchEmptyMinimalSub", "换个关键词试试，支持检索目标、进行中、约定、笔记与整理日志。"))}</span>
+            <button type="button" class="mem-btn-quiet sm" data-act="mem-search-clear">${esc(tx("mem.searchClear", "清空搜索"))}</button>
+          </div>`,
+          matchedFiles: finalCount,
+          totalHits: finalHits,
+          truncated: !!r?._searchTruncated,
+          searching: true,
+          overBudget,
+          upFront,
+          budget,
+        };
+      }
+
+      const html = `<section class="mem-sec" aria-label="${esc(tx("mem.searchResultsTitle", "搜索结果"))}">
+        <div class="mem-sec-head">
+          <div class="mem-sec-head-l">
+            <h2 class="mem-sec-title">${esc(tx("mem.searchResultsTitle", "搜索结果"))}</h2>
+            <span class="mem-sec-cnt tnum">${finalCount}</span>
+          </div>
+          <button type="button" class="mem-sec-act" data-act="mem-search-clear">${esc(tx("mem.searchClearShort", "清空"))}</button>
+        </div>
+        <div class="mem-paper-list">
+          ${matches.map((m) => `
+            <button type="button" class="mem-paper-row${memSelectedPath === m.path ? " is-selected" : ""}" data-open-path="${esc(m.path)}">
+              <span class="mem-paper-row-top">
+                <span class="mem-paper-row-title"><span class="mem-search-kind">${esc(memKindLabel(m.kind, false))}</span>${esc(m.title)}</span>
+                ${m.time ? `<span class="mem-paper-row-time tnum">${esc(m.time)}</span>` : ""}
+              </span>
+              ${m.snippet ? `<span class="mem-paper-row-summary">${esc(m.snippet)}</span>` : ""}
+            </button>`).join("")}
+        </div>
+      </section>`;
+
+      return {
+        html,
+        matchedFiles: finalCount,
+        totalHits: finalHits,
+        truncated: !!r?._searchTruncated,
+        searching: true,
+        overBudget,
+        upFront,
+        budget,
+      };
+    }
+
+    // ── Idle Single-Page Four-Section Paper Stream ──
+    const sections = [];
+
+    // Section 1: 目标 (okr.md) — shown cleanly when okr.md exists
+    if (okrFile) {
+      const okrText = (memFileCache.get("okr.md")?.text ?? okrFile.text) || "";
+      const okrItems = parseOkrSummary(okrText);
+      const okrSelected = memSelectedPath === "okr.md" ? " is-selected" : "";
+      sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.okrTitle", "目标"))}">
+        <div class="mem-sec-head">
+          <div class="mem-sec-head-l">
+            <h2 class="mem-sec-title">${esc(tx("mem.okrTitle", "目标"))}</h2>
+            <span class="mem-sec-file">okr.md</span>
+          </div>
+          <button type="button" class="mem-sec-act" data-open-path="okr.md" data-open-edit="1">${esc(tx("common.edit", "编辑"))}</button>
+        </div>
+        <div class="mem-okr-stream${okrSelected}">
+          ${okrItems.length ? okrItems.map((o) => `
+            <button type="button" class="mem-okr-entry" data-open-path="okr.md">
+              <span class="mem-okr-goal">${esc(o.title)}</span>
+              ${(o.focus || o.fallback) ? `<span class="mem-okr-focus"><span class="mem-okr-focus-k">${esc(o.focus ? tx("mem.okrFocusPrefix", "焦点：") : tx("mem.okrRecentPrefix", "近况："))}</span>${esc(o.focus || o.fallback)}</span>` : ""}
+            </button>`).join("") : `
+            <button type="button" class="mem-okr-entry" data-open-path="okr.md">
+              <span class="mem-okr-goal">${esc(resolveMemRowSummary(okrFile, "okr") || tx("mem.okrEmptyHint", "点击查看或编辑目标文档"))}</span>
+            </button>`}
+        </div>
+      </section>`);
+    }
+
+    // Section 2: 进行中 (tasks/) + light collapsible archive (tasks/done/)
+    const hasMoreDone = usingLazyDone ? memDoneState.hasMore : (doneTotal > doneTasks.length);
+    const lazyDone = doneTotal > 0 && doneTasks.length === 0;
+    const doneFoldHtml = doneTotal > 0 ? `<details class="mem-quiet-fold mem-done" id="mem-done-fold" data-path="tasks/done/" data-mem-key="group:done"${lazyDone ? ' data-done-lazy="1"' : ""}${memDoneFoldOpen ? " open" : ""}>
+      <summary class="tnum">${esc(tx("mem.archivedSummary", "已完成归档 ({n})", { n: doneTotal }))}</summary>
+      <div class="mem-quiet-fold-body mem-done-list mem-paper-list">
+        ${lazyDone ? `<div class="mem-lazy-hint">${esc(tx("mem.doneLazyHint", "展开后按时间分组加载归档…"))}</div>` : renderDoneListInnerHTML(doneTasks, doneTotal, hasMoreDone)}
       </div>
-      <progress class="mem-meter${over ? " warn" : ""}" max="${budget}" value="${Math.min(upFront, budget)}" aria-labelledby="mem-front-label"></progress>
-      <div class="mem-load-sub muted">${tx("mem.budgetNoteHtml", "仅你的约定、笔记索引与进行中的事计入 {cap} 预算；<code>messages.md</code> 由 hub 自动维护，不占预算", { cap: esc(kbCap(budget)) })}</div>
-          </div></div>`;
+    </details>` : "";
+
+    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.activeTitle", "进行中"))}">
+      <div class="mem-sec-head">
+        <div class="mem-sec-head-l">
+          <h2 class="mem-sec-title">${esc(tx("mem.activeTitle", "进行中"))}</h2>
+          <span class="mem-sec-cnt tnum">${activeTasks.length}</span>
+          <span class="mem-sec-file">tasks/</span>
+        </div>
+      </div>
+      <div class="mem-paper-list">
+        ${activeTasks.length ? activeTasks.map((f) => renderMemPaperRowHTML(f, "task")).join("") : `<div class="mem-row-empty">${esc(tx("mem.tasksEmpty", "没有进行中的事"))}</div>`}
+      </div>
+      ${doneFoldHtml}
+    </section>`);
+
+    // Section 3: 长期约定 (instructions.md) — unwrapped plain scannable list
+    const insText = (memFileCache.get("instructions.md")?.text ?? insFile?.text) || "";
+    const parsedIns = parseInstructions(insText);
+    const allRules = [...parsedIns.explicit, ...parsedIns.inferred].sort((a, b) => a.startLine - b.startLine);
+    const insSelected = memSelectedPath === "instructions.md" ? " is-selected" : "";
+    const rulesEmptyText = parsedIns.extraBlocks.length
+      ? memFirstLine(parsedIns.extraBlocks[0], tx("mem.rulesEmptyHint", "暂无约定，点击编辑 Markdown 添加"))
+      : tx("mem.rulesEmptyHint", "暂无约定，点击编辑 Markdown 添加");
+    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.rulesTitle", "长期约定"))}">
+      <div class="mem-sec-head">
+        <div class="mem-sec-head-l">
+          <h2 class="mem-sec-title">${esc(tx("mem.rulesTitle", "长期约定"))}</h2>
+          <span class="mem-sec-file">instructions.md</span>
+        </div>
+        <button type="button" class="mem-sec-act" data-open-path="instructions.md" data-open-edit="1">${esc(tx("common.edit", "编辑"))}</button>
+      </div>
+      <button type="button" class="mem-rules-paper${insSelected}" data-open-path="instructions.md" aria-label="${esc(tx("mem.rulesOpenAria", "打开长期约定文档"))}">
+        ${allRules.length ? allRules.map((rule) => `
+          <span class="mem-rule-line">
+            <span class="mem-rule-dash" aria-hidden="true">·</span>
+            <span class="mem-rule-text">${formatInlineMemMd(rule.text)}${rule.inferred ? `<span class="mem-rule-inferred">${esc(tx("mem.rulesInferredNote", "（自动提炼）"))}</span>` : ""}</span>
+          </span>`).join("") : `
+          <span class="mem-rule-line"><span class="mem-rule-text is-muted">${esc(rulesEmptyText)}</span></span>`}
+      </button>
+    </section>`);
+
+    // Section 4: 笔记与归档 (notes/ + dreams/)
+    const indexActHtml = noteIndexFile && topicNotes.length
+      ? `<button type="button" class="mem-sec-act" data-open-path="notes/index.md">${esc(tx("mem.notesIndexAct", "索引"))}</button>`
+      : "";
+    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.notesArchiveTitle", "笔记与归档"))}">
+      <div class="mem-sec-head">
+        <div class="mem-sec-head-l">
+          <h2 class="mem-sec-title">${esc(tx("mem.notesArchiveTitle", "笔记与归档"))}</h2>
+          <span class="mem-sec-file">notes/ · dreams/</span>
+        </div>
+        ${indexActHtml}
+      </div>
+      <div class="mem-paper-list">
+        ${displayNotes.length ? displayNotes.map((f) => renderMemPaperRowHTML(f, "note", noteIdxMap)).join("") : `<div class="mem-row-empty">${esc(tx("mem.notesEmpty", "暂无笔记"))}</div>`}
+      </div>
+      <div class="mem-sub-head">
+        <span class="mem-sub-head-title">${esc(tx("mem.logsTitle", "整理日志"))}</span>
+        <span class="mem-sec-file">dreams/</span>
+      </div>
+      <div class="mem-dream-list">
+        ${dreams.length ? dreams.map((d) => {
+          const dPath = `dreams/${d.name}`;
+          const dSum = resolveMemRowSummary(d, "dream");
+          return `<button type="button" class="mem-dream-row${memSelectedPath === dPath ? " is-selected" : ""}" data-open-path="${esc(dPath)}">
+            <span class="mem-dream-time tnum">${esc(formatDreamShortStamp(d.name))}</span>
+            <span class="mem-dream-summary">${esc(dSum)}</span>
+          </button>`;
+        }).join("") : `<div class="mem-row-empty">${esc(tx("mem.logsEmpty", "暂无整理日志"))}</div>`}
+      </div>
+    </section>`);
+
+    // Rare legacy memory files (read-only until migrated)
+    if (legacyFiles.length) {
+      sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.legacyTitle", "旧版记忆"))}">
+        <div class="mem-sec-head">
+          <div class="mem-sec-head-l">
+            <h2 class="mem-sec-title">${esc(tx("mem.legacyTitle", "旧版记忆"))}</h2>
+            <span class="mem-sec-cnt">${esc(tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"))}</span>
+          </div>
+        </div>
+        <div class="mem-paper-list">
+          ${legacyFiles.map((f) => renderMemPaperRowHTML(f, "legacy")).join("")}
+        </div>
+      </section>`);
     }
 
-    // Dream journal archive
-    const dreamItems = searching
-      ? dreams.map((d) => {
-          const title = formatDreamStamp(d.name);
-          const cached = memFileCache.get("dreams/" + d.name);
-          const dUse = cached ? { ...d, ...cached, name: d.name } : d;
-          const hit = matchMemoryItem(title, "dreams/" + d.name, dUse.text || dUse.preview || "", terms);
-          if (!hit.matched) return null;
-          matchedFiles++;
-          totalHits += hit.hits;
-          return { d: dUse, title, hit };
-        }).filter(Boolean)
-      : dreams.map((d) => ({ d, title: formatDreamStamp(d.name), hit: null }));
-    const dreamSection = dreamItems.length ? `<h4 class="mem-h">${esc(tx("mem.dreamLogs", "做梦日志"))}<span class="muted">${esc(searching ? tx("mem.hitDreams", "命中 {n} 篇", { n: dreamItems.length }) : tx("mem.dreamLogsNote", "{n} 篇 · 夜间回顾与跨会话整理", { n: dreams.length }))}</span></h4>
-      <div class="card">${dreamItems.map(({ d, title, hit }) => {
-        const snipHtml = searching && hit?.bodyHit ? buildMemorySnippet(d.text || "", terms) : "";
-        const subText = d.preview != null && d.preview !== "" ? d.preview : memFirstLine(d.text || "", d.name);
-        const subHtml = snipHtml || (searching ? highlightEscapedText(subText, terms) : esc(subText));
-        const nameHtml = searching ? highlightEscapedText(title, terms) : esc(title);
-        const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
-        const openDream = searching && searchOpenRemaining > 0;
-        const dreamSummary = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="muted mem-name">${nameHtml}</span>${hitBadge ? `<span class="mem-meta-r">${hitBadge}</span>` : ""}</summary>`;
-        if (openDream) {
-          searchOpenRemaining--;
-          return `<details class="mem-fold" open data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view>${md(d.text || "")}</div></details>`;
-        }
-        return `<details class="mem-fold" data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-kind="dream"></div></details>`;
-      }).join("")}</div>` : "";
-
-    // Completed tasks (已结束) — progressive time buckets: near 7d by day, earlier this month by week, older by month
-    const doneItems = filterFiles(done, (f) => f.name.replace(/^tasks\/done\//, ""));
-    let doneSection = "";
-    if (!searching && doneTotal > 0 && doneItems.length === 0) {
-      doneSection = `<details class="mem-done" data-path="tasks/done/" data-mem-key="group:done" data-done-lazy="1"><summary class="mem-h">${esc(tx("mem.doneTitle", "已结束"))}<span class="muted">${esc(tx("mem.doneNote", "{n} 件 · 做完或放弃的事，不再先读", { n: doneTotal }))}</span></summary>
-        <div class="mem-done-buckets"><div class="mem-lazy-hint muted">${esc(tx("mem.doneLazyHint", "展开后按时间分组加载归档…"))}</div></div></details>`;
-    } else if (doneItems.length) {
-      const hasMoreDone = usingLazyDone ? memDoneState.hasMore : (doneTotal > doneItems.length);
-      doneSection = `<details class="mem-done" ${searching ? "open" : ""} data-path="tasks/done/" data-mem-key="group:done"><summary class="mem-h">${esc(tx("mem.doneTitle", "已结束"))}<span class="muted">${esc(searching ? tx("mem.hitDone", "命中 {shown} / {total} 件", { shown: doneItems.length, total: doneTotal }) : tx("mem.doneNote", "{n} 件 · 做完或放弃的事，不再先读", { n: doneTotal }))}</span></summary>
-        <div class="mem-done-buckets">${renderDoneBucketsInnerHTML(doneItems, doneTotal, hasMoreDone, searching, terms, card)}</div></details>`;
+    // Bottom Read-Only Collapsible Footnote (messages.md)
+    if (msgFile) {
+      const msgText = (memFileCache.get("messages.md")?.text ?? msgFile.text) || "";
+      const msgLines = parseMessagesLines(msgText);
+      sections.push(`<footer class="mem-msg-footnote" aria-label="${esc(tx("mem.msgFootTitle", "最近对话缓存"))}">
+        <details class="mem-quiet-fold" id="mem-msg-fold" data-mem-key="group:messages"${memMsgFoldOpen ? " open" : ""}>
+          <summary>${tx("mem.msgFootSummaryHtml", "最近对话缓存 · <code>messages.md</code>（只读）")}</summary>
+          ${msgLines.length
+            ? `<ul class="mem-msg-foot-list">${msgLines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`
+            : `<div class="mem-row-empty">${esc(tx("mem.msgFootEmpty", "暂无近期对话缓存"))}</div>`}
+          <button type="button" class="mem-msg-foot-open" data-open-path="messages.md">${esc(tx("mem.msgFootOpen", "在阅读栏查看原文"))}</button>
+        </details>
+      </footer>`);
     }
-
-    const bodySections = [
-      legacy.length ? group(tx("mem.legacyTitle", "旧版记忆"), tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"), legacy, { card: { open: true } }) : "",
-      group(tx("mem.tasksTitle", "进行中的事"), tx("mem.tasksNote", "一件事一个文件，每次都读"), tasks, { card: (f) => ({ label: f.name.replace(/^tasks\//, ""), crew: true }), always: !searching, empty: tx("mem.tasksEmpty", "没有进行中的事") }),
-      group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
-        card: {
-          open: true,
-          label: "instructions.md",
-          sub: "",
-          customBody: (f) => instructionsPreviewHTML(f, terms),
-        },
-        always: !searching,
-        empty: tx("mem.insEmpty", "还没有"),
-      }),
-      group(tx("mem.notesTitle", "笔记"), tx("mem.notesNote", "只先读索引，其余需要时读"), notes, { card: (f) => ({ open: f.name === "notes/index.md", label: f.name.replace(/^notes\//, "") }) }),
-      group(tx("mem.msgsTitle", "最近说过的话"), tx("mem.msgsNote", "hub 自动记录最近 10 条，每次都读，避免重复"), msgs, { card: { edit: false, label: "messages.md", preferPreview: true } }),
-      dreamSection,
-      doneSection,
-    ].filter(Boolean).join("");
-
-    const emptySearch = searching && matchedFiles === 0 ? `<div class="card mem-empty">
-        <svg class="mem-empty-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-        <div class="mem-empty-title">${esc(tx("mem.searchEmptyTitle", "未找到包含「{q}」的记忆", { q: query.trim() }))}</div>
-      <div class="mem-empty-sub">${esc(tx("mem.searchEmptySub", "试试换个关键词，可按标题、文件路径或正文检索约定、任务、笔记、已结束事项和做梦日志。"))}</div>
-      <button type="button" class="btn small" data-act="mem-search-clear">${esc(tx("mem.searchClear", "清空搜索"))}</button>
-      </div>` : "";
 
     return {
-      html: statusCard + (emptySearch || bodySections),
-      matchedFiles: typeof r._searchTotalFiles === "number" ? r._searchTotalFiles : matchedFiles,
-      totalHits: typeof r._searchTotalHits === "number" ? r._searchTotalHits : totalHits,
-      truncated: !!r._searchTruncated,
-      searching,
+      html: sections.join(""),
+      matchedFiles: 0,
+      totalHits: 0,
+      truncated: false,
+      searching: false,
+      overBudget,
+      upFront,
+      budget,
     };
   }
   function memoryHTML(r, query = "") {
     return renderMemoryHTML(r, query).html;
   }
 
-  function snapshotOpenMemoryKeys(root) {
-    const out = new Set();
-    if (!root) return out;
-    for (const d of root.querySelectorAll?.("details[open]") || []) {
-      const k = d.dataset?.memKey || d.dataset?.path || d.querySelector?.("summary")?.textContent;
-      if (k) out.add(k);
-    }
-    return out;
+  // ── Paper Reader & Markdown Light Editor (Desktop 1px Split & Mobile <dialog>) ──
+  function isNarrowMemoryReader() {
+    const shell = $("#mem-shell");
+    const w = shell?.clientWidth || shell?.getBoundingClientRect?.().width || window.innerWidth || 1280;
+    return w <= 900;
   }
-  function restoreOpenMemoryKeys(root, openSet) {
-    if (!root || !openSet) return;
-    for (const d of root.querySelectorAll?.("details") || []) {
-      const k = d.dataset?.memKey || d.dataset?.path || d.querySelector?.("summary")?.textContent;
-      if (k) d.open = openSet.has(k);
+
+  function syncMemStreamSelection() {
+    const stream = $("#mem-stream");
+    if (!stream?.querySelectorAll) return;
+    for (const el of stream.querySelectorAll("[data-open-path], .mem-okr-stream")) {
+      if (el.classList.contains("mem-okr-stream")) {
+        el.classList.toggle("is-selected", memSelectedPath === "okr.md");
+      } else if (!el.classList.contains("mem-sec-act") && !el.classList.contains("mem-okr-entry") && !el.classList.contains("mem-msg-foot-open")) {
+        el.classList.toggle("is-selected", el.dataset?.openPath === memSelectedPath);
+      }
     }
   }
-  function ensureMemoryShell(body) {
-    let wrap = body.querySelector?.(".mem-search-wrap");
-    let content = body.querySelector?.("#mem-content");
-    if (!wrap || !content) {
-      body.innerHTML = `<div class="mem-search-wrap" role="search">
-          <label for="mem-search-input" class="visually-hidden" data-i18n="mem.searchAria">${esc(tx("mem.searchAria", "搜索记忆"))}</label>
-        <svg class="mem-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-        <input id="mem-search-input" class="mem-search-input" type="search" data-i18n-placeholder="mem.searchPlaceholder" placeholder="${esc(tx("mem.searchPlaceholder", "搜索约定、任务、笔记、做梦日志…"))}" autocomplete="off" spellcheck="false" value="${esc(memQuery)}">
-        <span id="mem-search-meta" class="mem-search-meta" aria-live="polite" hidden></span>
-        <button type="button" id="mem-search-clear" class="mem-search-clear" data-act="mem-search-clear" data-i18n-aria="mem.searchClear" data-i18n-title="mem.searchClear" aria-label="${esc(tx("mem.searchClear", "清空搜索"))}" title="${esc(tx("mem.searchClear", "清空搜索"))}"${memQuery ? "" : " hidden"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+
+  async function closeMemReaderDialogAnimated(dlg) {
+    if (!dlg || !dlg.open || dlg.hasAttribute("data-closing")) return;
+    const canNativeExit = typeof supportsTopLayerExit === "function" && supportsTopLayerExit();
+    if (!canNativeExit) {
+      dlg.setAttribute("data-closing", "");
+      const anims = typeof dlg.getAnimations === "function" ? dlg.getAnimations({ subtree: true }) : [];
+      if (anims.length) {
+        await Promise.race([
+          Promise.allSettled(anims.map((a) => a.finished)),
+          new Promise((r) => setTimeout(r, 260)),
+        ]);
+      }
+      if (!dlg.hasAttribute("data-closing")) return;
+      dlg.removeAttribute("data-closing");
+    }
+    if (dlg.open) dlg.close();
+  }
+
+  function bindMemReaderDialogEvents() {
+    if (memReaderDialogBound) return;
+    const dlg = $("#mem-reader-dialog");
+    const card = $("#mem-reader-dialog-inner");
+    if (!dlg || !card) return;
+    memReaderDialogBound = true;
+
+    dlg.addEventListener("cancel", (e) => {
+      if (memEditing) {
+        e.preventDefault();
+        memEditing = false;
+        renderMemoryReader();
+        return;
+      }
+      const canNativeExit = typeof supportsTopLayerExit === "function" && supportsTopLayerExit();
+      if (!canNativeExit) {
+        e.preventDefault();
+        closeMemReaderDialogAnimated(dlg);
+      }
+    });
+    dlg.addEventListener("close", () => {
+      dlg.returnValue = "";
+      dlg.removeAttribute("data-closing");
+      if (memDialogSyncing) return;
+      if (memSelectedPath) {
+        memSelectedPath = null;
+        memEditing = false;
+        syncMemStreamSelection();
+      }
+    });
+
+    // Mandatory fallback for browsers without <dialog closedby="any"> (Safari/WebKit)
+    if (typeof HTMLDialogElement === "undefined" || !("closedBy" in HTMLDialogElement.prototype)) {
+      let pressedOutside = false;
+      const isOutsideCard = (ev) => {
+        const rect = card.getBoundingClientRect();
+        return ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom;
+      };
+      dlg.addEventListener("pointerdown", (ev) => {
+        pressedOutside = ev.target === dlg && isOutsideCard(ev);
+      });
+      dlg.addEventListener("pointerup", (ev) => {
+        if (pressedOutside && isOutsideCard(ev)) {
+          if (memEditing) {
+            memEditing = false;
+            renderMemoryReader();
+          } else {
+            closeMemReaderDialogAnimated(dlg);
+          }
+        }
+        pressedOutside = false;
+      });
+    }
+
+    // Smooth 60 FPS pull-to-dismiss on mobile touch devices
+    const dragZone = $("#mem-reader-drag-zone");
+    const dlgBody = $("#mem-reader-dlg-body");
+    if (typeof bindDrawerSheetDrag === "function" && dragZone) {
+      bindDrawerSheetDrag(
+        dlg,
+        null,
+        [dragZone],
+        () => !!dlg.open && !dlg.hasAttribute("data-closing") && !memEditing,
+        () => { closeMemReaderDialogAnimated(dlg); },
+        {
+          scrollAreas: dlgBody ? [dlgBody] : [],
+          isSheetMode: () => isNarrowMemoryReader(),
+          isDialog: true,
+          handleClickCloses: false,
+          slideOutOnDismiss: true,
+          fadeRatio: 0.65,
+          fadeMin: 200,
+        },
+      );
+    }
+
+    // Delegated actions & editor submission inside top-level mobile dialog
+    dlg.addEventListener("click", (e) => {
+      const wkLink = e.target.closest?.('.mem-crew a, a[data-open-worker], a[href^="#/w/"], a[href^="#/p/"], a[href^="#/h/"]');
+      if (wkLink) {
+        closeMemoryReader({ silent: true });
+        if (typeof openWorkerFromLink === "function") openWorkerFromLink(wkLink, e, "", { allowAnyView: true });
+        return;
+      }
+      const btn = e.target.closest?.("button[data-act]");
+      if (!btn) return;
+      handleMemoryReaderAction(btn.dataset.act);
+    });
+    dlg.addEventListener("submit", (e) => {
+      const form = e.target;
+      if (form?.id === "mem-reader-edit-form" || form?.classList?.contains("mem-edit")) {
+        e.preventDefault();
+        const path = form.dataset?.path || memSelectedPath;
+        const ta = form.querySelector?.("textarea");
+        if (path && ta) saveMemoryReader(path, ta.value, form);
+      }
+    });
+  }
+
+  function buildMemReaderParts(file, isMobileSheet, opts = {}) {
+    const path = file?.path || memSelectedPath || "";
+    const kind = file?.kind || memClassifyPath(path, file?.legacy);
+    const editable = memIsPathEditable(path, file?.legacy);
+    const title = file ? resolveMemRowTitle(file, kind) : (path.split("/").pop() || path);
+    const kindLabel = memKindLabel(kind, true);
+    const loading = !!opts.loading;
+    const errorMsg = opts.error || "";
+    const textVal = opts.draftText !== undefined ? opts.draftText : (file?.text || "");
+    const bytes = memByteLen(textVal);
+
+    const sheetTop = isMobileSheet ? `
+      <div class="mem-sheet-back-row">
+        <button type="button" class="mem-btn-ghost" data-act="mem-close-reader" style="margin-left:-8px;">${esc(tx("mem.readerBack", "← 返回"))}</button>
+        <div class="mem-reader-acts">
+          ${editable && !memEditing && !loading ? `<button type="button" class="mem-btn-quiet sm" data-act="mem-start-edit">${esc(tx("common.edit", "编辑"))}</button>` : ""}
         </div>
-        <div id="mem-content"></div>`;
-      wrap = body.querySelector?.(".mem-search-wrap");
-      content = body.querySelector?.("#mem-content");
-      const inp = wrap?.querySelector?.("#mem-search-input");
+      </div>` : "";
+
+    const desktopActs = !isMobileSheet ? `
+      <div class="mem-reader-acts">
+        ${editable && !memEditing && !loading ? `<button type="button" class="mem-btn-quiet sm" data-act="mem-start-edit">${esc(tx("common.edit", "编辑"))}</button>` : ""}
+        <button type="button" class="mem-btn-ghost" data-act="mem-close-reader" title="${esc(tx("common.closeEsc", "关闭 (Esc)"))}" aria-label="${esc(tx("mem.readerCloseAria", "关闭阅读栏"))}">✕</button>
+      </div>` : "";
+
+    const headHtml = `${sheetTop}
+      <div class="mem-reader-head">
+        <div class="mem-reader-head-meta">
+          <div class="mem-reader-kicker"><span>${esc(kindLabel)}</span><span>·</span><code>${esc(path)}</code></div>
+          <h2 class="mem-reader-title"${isMobileSheet ? ' id="mem-dlg-title" tabindex="-1"' : ""}>${esc(title)}</h2>
+        </div>
+        ${desktopActs}
+      </div>`;
+
+    let bodyHtml = "";
+    if (loading) {
+      bodyHtml = `<div class="mem-lazy-hint">${esc(tx("mem.loadingBody", "加载正文…"))}</div>`;
+    } else if (errorMsg) {
+      bodyHtml = `<div class="mem-lazy-hint">${esc(errorMsg)}</div>`;
+    } else if (memEditing && editable) {
+      const sizeHint = isMobileSheet ? kb(bytes) : tx("mem.editorSaveShortcut", "{size} · ⌘S 保存", { size: kb(bytes) });
+      bodyHtml = `<form class="mem-editor-wrap mem-edit" id="mem-reader-edit-form" data-path="${esc(path)}">
+        <textarea class="mem-editor-ta mem-scroll-y" name="text" spellcheck="false" aria-label="${esc(tx("mem.editorBodyAria", "Markdown 正文"))}">${esc(textVal)}</textarea>
+        <div class="mem-editor-bar">
+          <span class="tnum" id="mem-editor-live-size">${esc(sizeHint)}</span>
+          <div class="mem-editor-bar-acts">
+            <button type="button" class="mem-btn-ghost" data-act="mem-cancel-edit">${esc(tx("common.cancel", "取消"))}</button>
+            <button type="submit" class="mem-btn-primary">${esc(tx("common.save", "保存"))}</button>
+          </div>
+        </div>
+      </form>`;
+    } else {
+      const rawTitle = (file?.title != null && file.title !== "") ? file.title : memTitleFromText(textVal);
+      const shouldStripH1 = kind !== "dream" && kind !== "messages" && rawTitle && rawTitle === title;
+      const mdSrc = shouldStripH1 ? stripLeadingMemHeading(textVal) : textVal;
+      bodyHtml = `<div class="mem-reader-prose mem-body msg assistant" data-view>${md(mdSrc)}</div>`;
+    }
+
+    const crewHtml = !loading && !memEditing && (kind === "task" || kind === "done") ? renderMemCrewHTML(textVal) : "";
+    const modTime = file?.mod ? dayTime(file.mod) : "";
+    const footHtml = !memEditing && !loading ? `
+      <div class="mem-reader-foot">
+        <div class="mem-reader-foot-l">
+          ${crewHtml}
+          ${modTime ? `<span class="tnum">${esc(tx("mem.updatedAt", "{time} 更新", { time: modTime }))}</span>` : ""}
+        </div>
+        ${editable
+          ? `<button type="button" class="mem-btn-ghost" data-act="mem-start-edit">${esc(tx("mem.readerEditMd", "编辑 Markdown"))}</button>`
+          : `<span>${esc(tx("mem.readerReadOnly", "只读"))}</span>`}
+      </div>` : "";
+
+    return { headHtml, bodyHtml, footHtml };
+  }
+
+  function renderMemReaderInnerHTML(file, isMobileSheet, opts = {}) {
+    const parts = buildMemReaderParts(file, isMobileSheet, opts);
+    return `${parts.headHtml}<div class="mem-reader-body mem-scroll-y">${parts.bodyHtml}</div>${parts.footHtml}`;
+  }
+
+  function wireMemReaderSurface(container, isMobileSheet) {
+    if (!container) return;
+    const prose = container.querySelector?.(".mem-reader-prose");
+    if (prose) {
+      hydrateRichContent(prose);
+      observeRichVisuals(prose);
+    }
+    const ta = container.querySelector?.("textarea.mem-editor-ta");
+    if (ta) {
+      ta.focus?.();
+      ta.addEventListener("input", () => {
+        const live = container.querySelector?.("#mem-editor-live-size");
+        if (live) {
+          const s = kb(memByteLen(ta.value));
+          live.textContent = isMobileSheet ? s : tx("mem.editorSaveShortcut", "{size} · ⌘S 保存", { size: s });
+        }
+      });
+      ta.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          const form = ta.closest?.("form");
+          const path = form?.dataset?.path || memSelectedPath;
+          if (path) saveMemoryReader(path, ta.value, form);
+        }
+      });
+    }
+  }
+
+  function renderMemoryReader(opts = {}) {
+    const shell = $("#mem-shell");
+    const pane = $("#mem-reader-pane");
+    const dlg = $("#mem-reader-dialog");
+    const dlgInner = $("#mem-reader-dialog-inner");
+    if (!shell || !pane) return;
+
+    if (!memSelectedPath) {
+      shell.classList.remove("has-reader");
+      pane.innerHTML = "";
+      if (dlg?.open) closeMemReaderDialogAnimated(dlg);
+      return;
+    }
+
+    // Preserve active draft when resizing across the 900px split/sheet boundary
+    let draftText = opts.draftText;
+    if (draftText === undefined && memEditing) {
+      const existingTa = pane.querySelector?.("textarea.mem-editor-ta") || dlgInner?.querySelector?.("textarea.mem-editor-ta");
+      if (existingTa) draftText = existingTa.value;
+    }
+
+    const isDream = memSelectedPath.startsWith("dreams/");
+    const file = opts.file || resolveCachedMemFile(memSelectedPath, isDream ? "dream" : "file");
+    const narrow = isNarrowMemoryReader();
+
+    if (narrow && dlg && dlgInner) {
+      bindMemReaderDialogEvents();
+      shell.classList.remove("has-reader");
+      pane.innerHTML = "";
+      const dlgHead = $("#mem-reader-dlg-head");
+      const dlgBody = $("#mem-reader-dlg-body");
+      const dlgFoot = $("#mem-reader-dlg-foot");
+      if (dlgHead && dlgBody && dlgFoot) {
+        const parts = buildMemReaderParts(file, true, { ...opts, draftText });
+        dlgHead.innerHTML = parts.headHtml;
+        dlgBody.innerHTML = parts.bodyHtml;
+        dlgBody.scrollTop = 0;
+        dlgFoot.innerHTML = parts.footHtml;
+      } else {
+        dlgInner.innerHTML = renderMemReaderInnerHTML(file, true, { ...opts, draftText });
+      }
+      if (!dlg.open) {
+        dlg.removeAttribute("data-closing");
+        dlg.showModal?.();
+      }
+      if (!memEditing) {
+        const heading = dlgInner.querySelector?.("#mem-dlg-title");
+        if (heading) heading.focus?.({ preventScroll: true });
+      }
+      wireMemReaderSurface(dlgInner, true);
+    } else {
+      if (dlg?.open) {
+        memDialogSyncing = true;
+        try { dlg.close(); } finally { memDialogSyncing = false; }
+      }
+      shell.classList.add("has-reader");
+      pane.innerHTML = renderMemReaderInnerHTML(file, false, { ...opts, draftText });
+      wireMemReaderSurface(pane, false);
+    }
+
+    const terms = memQueryTerms(memQuery);
+    if (terms.length && !memEditing) {
+      const activeProse = narrow ? dlgInner?.querySelector?.(".mem-reader-prose") : pane.querySelector?.(".mem-reader-prose");
+      applyMemoryHighlights([$("#mem-stream"), activeProse], terms);
+    }
+  }
+
+  async function openMemoryReader(path, { edit = false } = {}) {
+    if (!path) return;
+    const isDream = String(path).startsWith("dreams/");
+    const editable = memIsPathEditable(path);
+    const wantEdit = !!(edit && editable);
+    memSelectedPath = path;
+    syncMemStreamSelection();
+
+    const cached = resolveCachedMemFile(path, isDream ? "dream" : "file");
+    const hasBody = cached && !cached.summary_only && typeof cached.text === "string" && (cached.text.length > 0 || cached.size === 0);
+    if (hasBody) {
+      memEditing = wantEdit;
+      renderMemoryReader({ file: cached });
+      return;
+    }
+
+    // Create new file (e.g. clicking Edit on missing okr.md / instructions.md)
+    if (!cached && wantEdit) {
+      memEditing = true;
+      renderMemoryReader({ file: { name: path, path, kind: memClassifyPath(path), text: "", size: 0 } });
+      return;
+    }
+
+    const seq = ++memReaderLoadSeq;
+    memEditing = false;
+    renderMemoryReader({ file: cached, loading: true });
+    try {
+      const loaded = await ensureMemFileText(path, isDream ? "dream" : "file");
+      if (seq !== memReaderLoadSeq || memSelectedPath !== path) return;
+      memEditing = wantEdit && memIsPathEditable(path, loaded.legacy);
+      renderMemoryReader({ file: loaded });
+    } catch (err) {
+      if (seq !== memReaderLoadSeq || memSelectedPath !== path) return;
+      renderMemoryReader({ file: cached, error: err.message || tx("common.loadFailed", "加载失败") });
+    }
+  }
+
+  function closeMemoryReader({ silent = false } = {}) {
+    memReaderLoadSeq++;
+    memSelectedPath = null;
+    memEditing = false;
+    const shell = $("#mem-shell");
+    const pane = $("#mem-reader-pane");
+    const dlg = $("#mem-reader-dialog");
+    if (shell) shell.classList.remove("has-reader");
+    if (pane) pane.innerHTML = "";
+    if (dlg?.open) {
+      if (silent) {
+        memDialogSyncing = true;
+        try { dlg.close(); } finally { memDialogSyncing = false; }
+      } else {
+        closeMemReaderDialogAnimated(dlg);
+      }
+    }
+    syncMemStreamSelection();
+  }
+
+  function handleMemoryReaderAction(act) {
+    if (act === "mem-start-edit") {
+      if (!memSelectedPath || !memIsPathEditable(memSelectedPath)) return;
+      openMemoryReader(memSelectedPath, { edit: true });
+    } else if (act === "mem-cancel-edit") {
+      memEditing = false;
+      renderMemoryReader();
+    } else if (act === "mem-close-reader") {
+      closeMemoryReader();
+    }
+  }
+
+  async function saveMemoryReader(path, nextText, formEl = null) {
+    if (!path || memSaving) return;
+    memSaving = true;
+    const subBtn = formEl?.querySelector?.('button[type="submit"]');
+    if (subBtn) subBtn.disabled = true;
+    try {
+      await api("/api/super/memory", { body: { path, text: nextText } });
+      const nowIso = new Date().toISOString();
+      const entry = {
+        text: nextText,
+        size: memByteLen(nextText),
+        mod: nowIso,
+        title: memTitleFromText(nextText),
+        preview: memFirstLine(nextText, ""),
+      };
+      memFileCache.set(path, entry);
+      if (memData?.files) {
+        const hit = memData.files.find((x) => x.name === path);
+        if (hit) {
+          Object.assign(hit, entry, { summary_only: false });
+        } else {
+          memData.files.push({ name: path, ...entry, summary_only: false });
+        }
+      }
+      memEditing = false;
+      const body = $("#auto-body");
+      if (body) body._memSig = "";
+      toast(tx("mem.savedFile", "已保存 {path}", { path }));
+      if (body && memData && view === "auto" && autoTab === "memory") {
+        renderMemoryView(body, memQuery.trim() && memSearchRemote ? buildRemoteSearchMemoryView(memData, memSearchRemote) : memData, { preserveScroll: true });
+      }
+      loadAuto();
+    } catch (err) {
+      toast(err.message || tx("mem.saveFailed", "保存失败"), "attn");
+    } finally {
+      memSaving = false;
+      if (subBtn) subBtn.disabled = false;
+    }
+  }
+
+  function ensureMemoryShell(body) {
+    let shell = body.querySelector?.("#mem-shell");
+    let stream = body.querySelector?.("#mem-stream");
+    if (!shell || !stream) {
+      body.innerHTML = `<section class="mem-shell" id="mem-shell" aria-label="${esc(tx("auto.tab.memory", "记忆"))}">
+        <div class="mem-toolbar-wrap">
+          <div class="mem-toolbar-inner">
+            <div class="mem-bar">
+              <div class="mem-search" role="search">
+                <label for="mem-search-input" class="visually-hidden" data-i18n="mem.searchAria">${esc(tx("mem.searchAria", "搜索记忆"))}</label>
+                <svg class="mem-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <input id="mem-search-input" class="mem-search-input" type="search" data-i18n-placeholder="mem.searchShortPlaceholder" placeholder="${esc(tx("mem.searchShortPlaceholder", "搜索记忆…"))}" autocomplete="off" spellcheck="false" value="${esc(memQuery)}">
+                <span id="mem-search-meta" class="mem-search-meta tnum" aria-live="polite" hidden></span>
+                <kbd class="mem-search-kbd" id="mem-search-kbd">/</kbd>
+                <button type="button" id="mem-search-clear" class="mem-search-clear" data-act="mem-search-clear" data-i18n-aria="mem.searchClear" data-i18n-title="mem.searchClear" aria-label="${esc(tx("mem.searchClear", "清空搜索"))}" title="${esc(tx("mem.searchClear", "清空搜索"))}"${memQuery ? "" : " hidden"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+              </div>
+              <div class="mem-bar-right">
+                <button type="button" class="mem-dream-whisper tnum" id="mem-dream-jump-desktop" data-act="mem-dream-jump" title="${esc(tx("mem.openLatestDreamTitle", "打开最新整理日志"))}"></button>
+                <button type="button" class="mem-btn-quiet" id="mem-dream-now-btn" data-act="dream-now">${esc(tx("mem.organizeBtn", "整理"))}</button>
+              </div>
+            </div>
+            <div class="mem-mob-whisper-row">
+              <button type="button" class="mem-dream-whisper tnum" id="mem-dream-jump-mobile" data-act="mem-dream-jump" title="${esc(tx("mem.openLatestDreamTitle", "打开最新整理日志"))}"></button>
+            </div>
+            <div class="mem-budget-notice tnum" id="mem-budget-notice" role="status" hidden></div>
+          </div>
+        </div>
+        <div class="mem-workspace">
+          <div class="mem-grid">
+            <div class="mem-stream mem-scroll-y" id="mem-stream"></div>
+            <aside class="mem-reader-pane" id="mem-reader-pane" aria-label="${esc(tx("mem.readerAria", "纸面阅读与轻编辑"))}"></aside>
+          </div>
+        </div>
+      </section>`;
+      shell = body.querySelector?.("#mem-shell");
+      stream = body.querySelector?.("#mem-stream");
+      const inp = shell?.querySelector?.("#mem-search-input");
       if (inp) {
         const ime = trackIME(inp);
         inp.addEventListener("input", () => setMemoryQuery(inp.value));
@@ -27128,24 +27741,63 @@
         });
       }
     }
-    return { wrap, content };
+    return { shell, stream };
   }
-  function renderMemoryView(body, r, opts = {}) {
-    if (!body || !r) return;
-    const { wrap, content } = ensureMemoryShell(body);
-    if (!content) return;
-    const prevOpen = opts.preserveOpen ? snapshotOpenMemoryKeys(content) : null;
-    const res = renderMemoryHTML(r, memQuery);
-    content.innerHTML = res.html;
-    hydrateRichContent(content);
-    const meta = wrap?.querySelector?.("#mem-search-meta");
+
+  function renderMemoryToolbarState(shell, r, res, opts = {}) {
+    if (!shell || !r) return;
+    const latestDream = (r.dreams || [])[0];
+    const lastDreamLabel = r.last_dream
+      ? dayTime(r.last_dream)
+      : latestDream
+        ? (formatDreamShortStamp(latestDream.name) || (latestDream.mod ? dayTime(latestDream.mod) : ""))
+        : "";
+    const whisperText = r.dreaming
+      ? tx("mem.organizingWhisper", "正在整理记忆…")
+      : tx("mem.lastOrganize", "上次整理：{time}", { time: lastDreamLabel || tx("mem.dreamNever", "还没有") });
+    const hasDreams = (r.dreams || []).length > 0;
+    for (const id of ["#mem-dream-jump-desktop", "#mem-dream-jump-mobile"]) {
+      const el = shell.querySelector?.(id);
+      if (el) {
+        el.textContent = whisperText;
+        el.disabled = !hasDreams && !r.dreaming;
+      }
+    }
+    const orgBtn = shell.querySelector?.("#mem-dream-now-btn");
+    if (orgBtn) {
+      orgBtn.disabled = !!r.dreaming;
+      orgBtn.textContent = r.dreaming ? tx("mem.organizingBtn", "整理中…") : tx("mem.organizeBtn", "整理");
+    }
+    const notice = shell.querySelector?.("#mem-budget-notice");
+    if (notice) {
+      if (res.overBudget) {
+        notice.textContent = tx("mem.budgetOverNotice", "前置记忆已超过 {cap}（当前 {cur}），可点击右侧「整理」让 Collie 精简。", {
+          cap: kbCap(res.budget),
+          cur: kb(res.upFront),
+        });
+        notice.hidden = false;
+      } else {
+        notice.hidden = true;
+        notice.textContent = "";
+      }
+    }
+    const q = memQuery.trim();
+    const kbd = shell.querySelector?.("#mem-search-kbd");
+    const clearBtn = shell.querySelector?.("#mem-search-clear");
+    const meta = shell.querySelector?.("#mem-search-meta");
+    if (kbd) kbd.hidden = !!q;
+    if (clearBtn) clearBtn.hidden = !q;
     if (meta) {
       if (res.searching) {
         if (opts.remotePending) {
-          meta.textContent = res.matchedFiles ? tx("mem.searchingCount", "{n} 项 · 全量检索中…", { n: res.matchedFiles }) : tx("mem.searchingFull", "全量检索中…");
+          meta.textContent = res.matchedFiles
+            ? tx("mem.searchingCount", "{n} 项 · 全量检索中…", { n: res.matchedFiles })
+            : tx("mem.searchingFull", "全量检索中…");
         } else {
           const capNote = res.truncated ? tx("mem.searchCap", "（显示前 60 项）") : "";
-      meta.textContent = res.matchedFiles ? tx("mem.searchMeta", "{files} 项 · {hits} 处{cap}", { files: res.matchedFiles, hits: res.totalHits, cap: capNote }) : tx("mem.searchZero", "0 项");
+          meta.textContent = res.matchedFiles
+            ? `${tx("mem.searchCountShort", "{n} 项", { n: res.matchedFiles })}${capNote}`
+            : tx("mem.searchZero", "0 项");
         }
         meta.hidden = false;
       } else {
@@ -27153,22 +27805,32 @@
         meta.hidden = true;
       }
     }
-    const clearBtn = wrap?.querySelector?.("#mem-search-clear");
-    if (clearBtn) clearBtn.hidden = !memQuery;
-    if (opts.restorePreSearch && memPreSearchOpen && !res.searching) {
-      restoreOpenMemoryKeys(content, memPreSearchOpen);
-      memPreSearchOpen = null;
-    } else if (prevOpen && !res.searching) {
-      restoreOpenMemoryKeys(content, prevOpen);
-    }
-    if (!res.searching) {
-      for (const openFold of content.querySelectorAll?.("details.mem-fold[open]") || []) {
-        hydrateMemoryFold(openFold);
-      }
-    }
-    observeRichVisuals(content);
-    applyMemoryHighlights(content, memQueryTerms(memQuery));
   }
+
+  function renderMemoryView(body, r, opts = {}) {
+    if (!body || !r) return;
+    const { shell, stream } = ensureMemoryShell(body);
+    if (!shell || !stream) return;
+    const prevScroll = opts.preserveScroll !== false ? (stream.scrollTop || 0) : 0;
+    const res = renderMemoryHTML(r, memQuery);
+    renderMemoryToolbarState(shell, r, res, opts);
+    stream.innerHTML = res.html;
+    if (opts.preserveScroll !== false) stream.scrollTop = prevScroll;
+    if (memSelectedPath) {
+      renderMemoryReader();
+    } else {
+      shell.classList.remove("has-reader");
+    }
+    const terms = memQueryTerms(memQuery);
+    if (terms.length) {
+      const readerProse = $("#mem-reader-pane")?.querySelector?.(".mem-reader-prose")
+        || $("#mem-reader-dialog-inner")?.querySelector?.(".mem-reader-prose");
+      applyMemoryHighlights([stream, readerProse], terms);
+    } else {
+      clearMemoryHighlights();
+    }
+  }
+
   function needsRemoteMemorySearch(data) {
     if (!data) return false;
     if (data.summary_mode) return true;
@@ -27178,16 +27840,12 @@
     const loadedDone = files.filter((f) => f.name.startsWith("tasks/done/")).length;
     return (Number(data.done_count) || 0) > loadedDone;
   }
+
   function setMemoryQuery(q, { syncInput = false, focus = false } = {}) {
     const body = $("#auto-body");
-    const content = body?.querySelector?.("#mem-content");
-    const wasSearching = !!memQuery.trim();
     const next = String(q ?? "");
     const nowSearching = !!next.trim();
     cancelMemorySearch();
-    if (!wasSearching && nowSearching && content) {
-      memPreSearchOpen = snapshotOpenMemoryKeys(content);
-    }
     memQuery = next;
     if (!nowSearching) memSearchRemote = null;
     const inp = body?.querySelector?.("#mem-search-input");
@@ -27197,7 +27855,7 @@
 
     if (nowSearching && needsRemoteMemorySearch(memData)) {
       const trimmed = next.trim();
-      renderMemoryView(body, memData, { remotePending: true });
+      renderMemoryView(body, memData, { remotePending: true, preserveScroll: false });
       memSearchTimer = setTimeout(async () => {
         memSearchTimer = 0;
         if (memQuery.trim() !== trimmed || view !== "auto" || autoTab !== "memory") return;
@@ -27224,10 +27882,10 @@
               memFileCache.set("dreams/" + d.name, { text: d.text, size: d.size, mod: d.mod, title: d.title || memTitleFromText(d.text), preview: d.preview || memFirstLine(d.text, "") });
             }
           }
-          renderMemoryView(body, buildRemoteSearchMemoryView(memData, memSearchRemote));
+          renderMemoryView(body, buildRemoteSearchMemoryView(memData, memSearchRemote), { preserveScroll: false });
         } catch (err) {
           if (err?.aborted) return;
-          if (memQuery.trim() === trimmed) renderMemoryView(body, memData);
+          if (memQuery.trim() === trimmed) renderMemoryView(body, memData, { preserveScroll: false });
         } finally {
           if (memSearchAbort === ac) memSearchAbort = null;
         }
@@ -27235,12 +27893,44 @@
       return;
     }
 
-    renderMemoryView(body, memData, {
-      preserveOpen: !wasSearching && !nowSearching,
-      restorePreSearch: wasSearching && !nowSearching,
-    });
+    renderMemoryView(body, memData, { preserveScroll: false });
   }
 
+  // Keyboard shortcuts & responsive reader sync for Memory tab
+  document.addEventListener("keydown", (e) => {
+    if (view !== "auto" || autoTab !== "memory") return;
+    if (e.isComposing || e.keyCode === 229) return;
+    const openDlg = document.querySelector?.("dialog[open]");
+    if (openDlg && openDlg.id !== "mem-reader-dialog") return;
+    const tag = document.activeElement?.tagName || "";
+    const inEditable = /INPUT|TEXTAREA|SELECT/.test(tag) || !!document.activeElement?.isContentEditable;
+    if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !inEditable && !openDlg) {
+      const inp = $("#mem-search-input");
+      if (inp) {
+        e.preventDefault();
+        inp.focus?.();
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      const dlg = $("#mem-reader-dialog");
+      if (dlg?.open) return; // handled by dialog cancel event
+      if (memEditing) {
+        e.preventDefault();
+        memEditing = false;
+        renderMemoryReader();
+      } else if (memSelectedPath) {
+        e.preventDefault();
+        closeMemoryReader();
+      }
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (view === "auto" && autoTab === "memory" && memSelectedPath) {
+      renderMemoryReader();
+    }
+  });
   const PROVIDER_DISPLAY_NAMES = {
     github: "GitHub",
     gitlab: "GitLab",
@@ -29170,15 +29860,18 @@
       recommendedFoldOpen = !!d.open;
       return;
     }
+    if (d.id === "mem-done-fold" || d.classList.contains("mem-done")) {
+      memDoneFoldOpen = !!d.open;
+      if (d.open && d.hasAttribute("data-done-lazy")) {
+        loadMoreDoneMemory(d, { reset: true });
+      }
+      return;
+    }
+    if (d.id === "mem-msg-fold") {
+      memMsgFoldOpen = !!d.open;
+      return;
+    }
     if (!d.open) return;
-    if (d.classList.contains("mem-done") && d.hasAttribute("data-done-lazy")) {
-      loadMoreDoneMemory(d, { reset: true });
-      return;
-    }
-    if (d.classList.contains("mem-fold")) {
-      hydrateMemoryFold(d);
-      return;
-    }
     if (d.hasAttribute("data-ended-timers") && d.hasAttribute("data-ended-lazy")) {
       loadMoreEndedTimers(d, { reset: true });
       return;
@@ -29192,15 +29885,10 @@
     e.preventDefault();
     const f = e.target;
     try {
-      if (f.classList.contains("mem-edit")) {
-        const path = f.closest("[data-path]").dataset.path;
-        const text = f.text.value;
-        await api("/api/super/memory", { body: { path, text } });
-        memFileCache.set(path, { text, size: new Blob([text]).size, mod: new Date().toISOString(), title: memTitleFromText(text), preview: memFirstLine(text, "") });
-        memEditing = false;
-        $("#auto-body")._memSig = "";
-        toast(tx("common.saved", "已保存"));
-        loadAuto();
+      if (f.id === "mem-reader-edit-form" || f.classList.contains("mem-edit")) {
+        const path = f.dataset?.path || f.closest?.("[data-path]")?.dataset?.path || memSelectedPath;
+        const text = f.text?.value ?? f.querySelector?.("textarea")?.value ?? "";
+        if (path) await saveMemoryReader(path, text, f);
       } else if (f.id === "settings-form") {
         f._autoSave?.flush();
       }
@@ -29452,123 +30140,21 @@
       selectInboxThread(t.dataset.inboxPickThread);
       return;
     }
+    if (t.dataset.openPath) {
+      openMemoryReader(t.dataset.openPath, { edit: t.dataset.openEdit === "1" });
+      return;
+    }
+    if (t.dataset.act === "mem-dream-jump") {
+      const latest = (memData?.dreams || [])[0];
+      if (latest) openMemoryReader("dreams/" + latest.name);
+      return;
+    }
+    if (t.dataset.act === "mem-start-edit" || t.dataset.act === "mem-cancel-edit" || t.dataset.act === "mem-close-reader") {
+      handleMemoryReaderAction(t.dataset.act);
+      return;
+    }
     if (t.dataset.act === "mem-search-clear") {
       setMemoryQuery("", { syncInput: true, focus: true });
-      return;
-    }
-    if (t.dataset.act === "dream-sum-toggle") {
-      memDreamExpanded = !memDreamExpanded;
-      if (memData) renderMemoryView($("#auto-body"), memData, { preserveOpen: true });
-      return;
-    }
-    if (t.dataset.act === "mem-ins-edit") {
-      const box = t.closest("[data-path]");
-      if (!box) return;
-      const path = box.dataset.path || "instructions.md";
-      const file = resolveCachedMemFile(path, "file");
-      clearMemInsUndo();
-      box.open = true;
-      memEditing = true;
-      const form = ensureMemoryEditForm(box, file?.text || "");
-      if (form) form.hidden = false;
-      const viewEl = box.querySelector("[data-view]");
-      if (viewEl) viewEl.hidden = true;
-      const toolsEl = box.querySelector(".mem-tools");
-      if (toolsEl) toolsEl.hidden = true;
-      const ta = form?.querySelector("textarea") || box.querySelector("textarea");
-      if (ta) {
-        const sLine = Number(t.dataset.line);
-        const eLine = Number(t.dataset.endLine ?? t.dataset.line);
-        ta.focus();
-        if (Number.isInteger(sLine) && sLine >= 0) {
-          const { start, end } = lineRangeOffsets(ta.value, sLine, Number.isInteger(eLine) ? eLine : sLine);
-          ta.setSelectionRange?.(start, end);
-          const lineH = parseFloat(getComputedStyle(ta).lineHeight) || 21;
-          ta.scrollTop = Math.max(0, (sLine - 3) * lineH);
-        }
-      }
-      return;
-    }
-    if (t.dataset.act === "mem-ins-del") {
-      const box = t.closest("[data-path]");
-      const path = box?.dataset.path || "instructions.md";
-      const file = (memData?.files || []).find((x) => x.name === path);
-      if (!file) return;
-      const sLine = Number(t.dataset.line);
-      const eLine = Number(t.dataset.endLine ?? t.dataset.line);
-      const prevText = file.text || "";
-      const nextText = removeInstructionLines(prevText, sLine, eLine);
-      if (nextText === prevText) return;
-      const rowText = (t.closest(".mem-ins-item")?.querySelector(".mem-ins-text")?.textContent || "").trim();
-      const label = rowText.length > 26 ? rowText.slice(0, 26) + "…" : (rowText || tx("mem.insInferredFallback", "该条推断"));
-      t.disabled = true;
-      try {
-        await api("/api/super/memory", { body: { path, text: nextText } });
-        clearMemInsUndo();
-        memInsUndo = {
-          prevText,
-          label,
-          timer: setTimeout(() => {
-            memInsUndo = null;
-            if (view === "auto" && autoTab === "memory" && !memEditing && memData) {
-              renderMemoryView($("#auto-body"), memData, { preserveOpen: true });
-            }
-          }, 12000),
-        };
-        file.text = nextText;
-        $("#auto-body")._memSig = "";
-        toast(tx("common.deletedAndSaved", "已删掉并保存"));
-        await loadAuto();
-      } catch (err) {
-        t.disabled = false;
-        toast(err.message, "attn");
-      }
-      return;
-    }
-    if (t.dataset.act === "mem-ins-undo") {
-      if (!memInsUndo) return;
-      const prevText = memInsUndo.prevText;
-      t.disabled = true;
-      try {
-        await api("/api/super/memory", { body: { path: "instructions.md", text: prevText } });
-        clearMemInsUndo();
-        $("#auto-body")._memSig = "";
-        toast(tx("common.restored", "已恢复"));
-        await loadAuto();
-      } catch (err) {
-        t.disabled = false;
-        toast(err.message, "attn");
-      }
-      return;
-    }
-    if (t.dataset.act === "mem-edit" || t.dataset.act === "mem-cancel") {
-      const box = t.closest("[data-path]");
-      if (!box) return;
-      memEditing = t.dataset.act === "mem-edit";
-      if (memEditing) {
-        clearMemInsUndo();
-        const path = box.dataset.path;
-        let file = resolveCachedMemFile(path, "file");
-        if (!file || file.summary_only) {
-          try { file = await ensureMemFileText(path, "file"); } catch (err) { memEditing = false; toast(err.message, "attn"); return; }
-        }
-        const form = ensureMemoryEditForm(box, file?.text || "");
-        if (form) form.hidden = false;
-        const viewEl = box.querySelector("[data-view]");
-        if (viewEl) viewEl.hidden = true;
-        const toolsEl = box.querySelector(".mem-tools");
-        if (toolsEl) toolsEl.hidden = true;
-        form?.querySelector("textarea")?.focus();
-      } else {
-        const form = box.querySelector(".mem-edit");
-        if (form) form.hidden = true;
-        const viewEl = box.querySelector("[data-view]");
-        if (viewEl) viewEl.hidden = false;
-        const toolsEl = box.querySelector(".mem-tools");
-        if (toolsEl) toolsEl.hidden = false;
-        $("#auto-body")._memSig = "";
-        loadAuto();
-      }
       return;
     }
     if (t.dataset.act === "timer-open") {
@@ -29576,7 +30162,7 @@
       return;
     }
     if (t.dataset.act === "dream-now") {
-      t.disabled = true; t.textContent = tx("mem.dreamStarting", "开始中…");
+      t.disabled = true; t.textContent = tx("mem.organizingBtn", "整理中…");
       try { await api("/api/super/dream", { body: {} }); toast(tx("mem.dreamStartedToast", "Collie 去做梦了")); }
       catch (err) { toast(err.message, "attn"); }
       loadAuto();
@@ -35010,6 +35596,10 @@
     return true;
   }
 
+  function syncWdStartupStage(el, active) {
+    if (el?.id === "wd-thread") el.classList?.toggle?.("is-startup-stage", !!active);
+  }
+
   function renderStartupRailHtml(label, opts = null) {
     const soloCls = opts?.solo ? " is-solo" : "";
     const segAttr = opts?.segKey ? ` data-seg-key="${esc(opts.segKey)}"` : "";
@@ -36425,6 +37015,7 @@
       if (el.id === "wd-thread") {
         el._awaitingLoad = false;
         el.classList?.remove?.("is-switching-load");
+        syncWdStartupStage(el, false);
         if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
       }
       return;
@@ -36476,6 +37067,7 @@
     );
     const canAutoExpandBrief = !!(awaitingFirstProgress && shouldAutoExpandStartupBrief(el, wdCtx));
     el._startupBriefAutoExpanded = !!(canAutoExpandBrief && groups[0]?.user?.isFirstUser);
+    syncWdStartupStage(el, !!(awaitingFirstProgress && groups.length === 1));
     const tlState = ensureTlState(el);
     const foldEnabled = prefs.fold();
     // Preserve capsule open/closed/pinned state when loadEarlier shifts a prefix turn's ID
@@ -38215,6 +38807,7 @@
     if (el.id === "wd-thread") {
       el._awaitingLoad = false;
       el.classList?.remove?.("is-switching-load");
+      syncWdStartupStage(el, false);
     }
     const note = esc(tx("detail.fallbackShell", "普通终端，这里显示终端输出"));
     el._sig = "";
@@ -38275,6 +38868,7 @@
       sig = `startup-delayed:${rawTask}|${kickerSig}|${delayedLabel}|${btnLabel}|${hasTerm ? "1" : "0"}`;
     }
     el._startupBriefAutoExpanded = !!(briefHtml && el._taskBriefManualState == null && briefHtml.includes("is-startup-open"));
+    syncWdStartupStage(el, !(isDelayed && hasTerm));
     if (el._sig === sig) {
       if (isDelayed && hasTerm && el._startupTermMounted) {
         const pre = el.querySelector?.(".wd-startup-term");
@@ -39131,8 +39725,8 @@
     }
     return null;
   }
-  function resolvedPathFromHeaders(res) {
-    const v = res.headers.get("X-Collie-Resolved-Path");
+  function filePathHeader(res, header = "X-Collie-Resolved-Path") {
+    const v = res.headers.get(header);
     if (!v) return "";
     try { return decodeURIComponent(v); } catch { return v; }
   }
@@ -39155,16 +39749,16 @@
       }, !!r.hub);
       if (res.status === 401 && !r.hub) { showLogin(); throw new Error("unauthorized"); }
       if (res.status === 404) continue;
-      if (res.status === 413) {
-        return { kind: "video", tooBig: true, size: +res.headers.get("X-File-Size") || (FILE_DL_MAX + 1), path, machine: m };
-      }
-      if (!res.ok) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || tx("file.cantOpen", "打不开这个文件")); }
+      const tooBig = res.status === 413;
+      if (!res.ok && !tooBig) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || tx("file.cantOpen", "打不开这个文件")); }
+      const size = +res.headers.get("X-File-Size") || (tooBig ? 0 : +res.headers.get("Content-Length")) || 0;
       return {
         kind: "video",
-        tooBig: false,
-        size: +res.headers.get("X-File-Size") || +res.headers.get("Content-Length") || 0,
-        path: decodeURIComponent(res.headers.get("X-File-Path") || path),
-        resolvedPath: resolvedPathFromHeaders(res),
+        tooBig,
+        size,
+        downloadable: !(r.hub || window.__collieDemo) || (!tooBig && size <= FILE_DL_MAX),
+        path: filePathHeader(res, "X-File-Path") || path,
+        resolvedPath: filePathHeader(res),
         machine: m,
       };
     }
@@ -39354,8 +39948,8 @@
       return {
         kind: "html",
         size: +res.headers.get("X-File-Size") || new Blob([htmlText]).size,
-        path: decodeURIComponent(res.headers.get("X-File-Path") || path),
-        resolvedPath: resolvedPathFromHeaders(res),
+        path: filePathHeader(res, "X-File-Path") || path,
+        resolvedPath: filePathHeader(res),
         htmlText,
         machine: m,
       };
@@ -39577,8 +40171,8 @@
     }
     if (!res.ok) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || tx("file.cantOpen", "打不开这个文件")); }
     return { kind: res.headers.get("X-File-Kind"), size: +res.headers.get("X-File-Size") || 0,
-      path: decodeURIComponent(res.headers.get("X-File-Path") || path),
-      resolvedPath: resolvedPathFromHeaders(res),
+      path: filePathHeader(res, "X-File-Path") || path,
+      resolvedPath: filePathHeader(res),
       blob: await res.blob(), machine };
   }
   // Where the message came from first, then the hub, then every other computer.
@@ -39689,32 +40283,65 @@
     a.remove();
     setTimeout(() => URL.revokeObjectURL(u), 60000);
   }
+  function videoLimitNote(downloadable) {
+    return downloadable
+      ? tx("file.videoTooBig", "视频超过 100 MB，无法在线预览（可点右上角下载原件）。")
+      : tx("file.videoDownloadAtHub", "视频超过 100 MB，请直接打开文件所在的 Hub 下载原件。");
+  }
+  async function readDownloadBlob(res, limitMessage) {
+    if (+res.headers.get("Content-Length") > FILE_DL_MAX || +res.headers.get("X-File-Size") > FILE_DL_MAX) {
+      await res.body?.cancel();
+      throw new Error(limitMessage);
+    }
+    if (res.body === null) return new Blob([]);
+    const reader = res.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > FILE_DL_MAX) {
+          await reader.cancel();
+          throw new Error(limitMessage);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return new Blob(chunks, { type: res.headers.get("Content-Type") || "" });
+  }
   async function downloadCurFile(cur) {
     if (!cur?.reqPath) return;
-    if (cur.size > FILE_DL_MAX) {
-      toast(tx("file.dlTooBig", "文件超过 100 MB，无法通过网页直接下载"), "attn");
-      return;
-    }
     const fileName = baseFileName(cur.path || cur.reqPath);
     const machine = cur.machine || "";
     const q = `/api/file?path=${encodeURIComponent(cur.reqPath)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}&download=1`;
+    const r = routeReq(q);
+    const buffered = r.hub || window.__collieDemo;
+    const limitMessage = cur.kind === "video" ? videoLimitNote(false) : tx("file.dlTooBig", "文件超过 100 MB，无法通过网页直接下载");
+    if ((buffered || cur.kind !== "video") && (cur.size > FILE_DL_MAX || cur.blob?.size > FILE_DL_MAX)) {
+      toast(limitMessage, "attn");
+      return;
+    }
     if (window.__collieDemo && !cur.truncated && cur.blob) {
       triggerBlobDownload(cur.blob, fileName);
       return;
     }
-    const r = routeReq(q);
-    if (window.__collieDemo || r.hub) {
+    if (buffered) {
       try {
         const res = await fetch(r.url, {
           headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {},
           credentials: r.hub ? "omit" : "same-origin",
         });
+        const blob = await readDownloadBlob(res, limitMessage);
         if (!res.ok) {
           let e = {};
-          try { e = await res.json(); } catch {}
+          try { e = JSON.parse(await blob.text()); } catch {}
           throw new Error(e.error || tx("file.dlFailed", "下载失败"));
         }
-        triggerBlobDownload(await res.blob(), fileName);
+        triggerBlobDownload(blob, fileName);
       } catch (err) {
         toast(err.message || tx("file.dlFailed", "下载失败"), "attn");
       }
@@ -39909,17 +40536,16 @@
       } catch (e) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { allowNavBack: true }); return; }
       if (seq !== fileSeq) return;
       if (!hit) { syncFileBar("fv", {}); body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { allowNavBack: true }); return; }
-      const vf = hit.file, usedPath = vf.resolvedPath || vf.path || hit.reqPath;
+      const vf = hit.file, usedPath = vf.resolvedPath || hit.reqPath;
       const where = (state.machines || []).length > 1 || vf.machine ? machineName(vf.machine) + " · " : "";
       $("#fv-path").textContent = where + vf.path + (vf.size ? " · " + fmtSize(vf.size) : "");
       $("#fv-path").title = vf.path;
-      const canDl = !vf.size || vf.size <= FILE_DL_MAX;
       fvCur = { reqPath: usedPath, path: vf.path, machine: vf.machine || "", kind: "video", size: vf.size, rawText: "", truncated: false };
       fvLastReqPath = vf.path || usedPath;
       fvLastMachine = vf.machine || "";
-      syncFileBar("fv", { langLabel: vExt, downloadable: canDl, wideHref: wideFileHash(usedPath, vf.machine || "") });
+      syncFileBar("fv", { langLabel: vExt, downloadable: vf.downloadable, wideHref: wideFileHash(usedPath, vf.machine || "") });
       if (vf.tooBig) {
-        body.innerHTML = `<p class="fv-note">${esc(tx("file.videoTooBig", "视频超过 100 MB，无法在线预览（可点右上角下载原件）。"))}</p>`;
+        body.innerHTML = `<p class="fv-note">${esc(videoLimitNote(vf.downloadable))}</p>`;
         if (view === "collie") syncActiveFileMarks($("#super-thread"), vf.path || usedPath);
         return;
       }
@@ -40059,15 +40685,14 @@
       } catch (e) { body.innerHTML = renderFileErrorHtml(e.message, primaryPath, { isWide: true }); return; }
       if (seq !== wideSeq || view !== "file") return;
       if (!hit) { body.innerHTML = renderFileErrorHtml(tries.length > 1 ? tx("file.notFoundMany", "在各台电脑上都没找到这个文件。") : tx("file.notFoundOne", "在这台电脑上都没找到这个文件。"), primaryPath, { isWide: true }); return; }
-      const vf = hit.file, usedPath = hit.reqPath;
+      const vf = hit.file, usedPath = vf.resolvedPath || hit.reqPath;
       const where = (state.machines || []).length > 1 || vf.machine ? machineName(vf.machine) + " · " : "";
       $("#rv-path").textContent = where + vf.path + (vf.size ? " · " + fmtSize(vf.size) : "");
-      const canDl = !vf.size || vf.size <= FILE_DL_MAX;
       const vExt = (cleanAttachName(usedPath).split(".").pop() || "mp4").toUpperCase();
       rvCur = { reqPath: usedPath, path: vf.path, machine: vf.machine || "", kind: "video", size: vf.size, rawText: "", truncated: false };
-      syncFileBar("rv", { langLabel: vExt, downloadable: canDl });
+      syncFileBar("rv", { langLabel: vExt, downloadable: vf.downloadable });
       if (vf.tooBig) {
-        body.innerHTML = `<p class="fv-note">${esc(tx("file.videoTooBig", "视频超过 100 MB，无法在线预览（可点右上角下载原件）。"))}</p>`;
+        body.innerHTML = `<p class="fv-note">${esc(videoLimitNote(vf.downloadable))}</p>`;
         return;
       }
       body.innerHTML = `<div class="rv-video"><video class="att-video-el" controls playsinline webkit-playsinline preload="metadata" width="640" height="360" aria-label="${esc(tx("file.videoAria", "视频 {name}", { name: cleanAttachName(usedPath) }))}"></video></div>`;
@@ -42641,9 +43266,9 @@
     const sideW = (typeof overrideSideW === "number" && overrideSideW >= 0) ? overrideSideW : currentSideW();
     return Math.max(480, innerWidth - sideW);
   };
-  // Single unified desktop width policy shared by #file-view, #thread-drawer, and #worker-drawer (#t12811, #t12820):
-  // default matches CSS --drawer-default-w: clamp(440px, 34vw, 540px); widened state targets ~54% viewport width
-  // (comfortable 52-56% desktop reading split) while keeping a usable left main-chat column centered in column 2.
+  // Single unified desktop width policy shared by #file-view, #thread-drawer, and #worker-drawer (#t12811, #t12820, #t24295):
+  // default matches CSS --drawer-default-w: clamp(440px, 34vw, 540px); widened state splits remaining desktop space
+  // after the sidebar 50:50 (avail * 0.50) with a comfortable minimum floor and main-chat safety margin.
   const drawerDefaultW = (overrideSideW) => {
     const avail = drawerAvail(overrideSideW);
     const std = Math.round(Math.min(540, Math.max(440, innerWidth * 0.34)));
@@ -42652,7 +43277,7 @@
   const drawerWideW = (overrideSideW) => {
     const avail = drawerAvail(overrideSideW);
     const minMain = innerWidth >= 1400 ? 340 : 320;
-    const target = Math.round(innerWidth * 0.54);
+    const target = Math.round(avail * 0.50);
     const maxSafe = Math.max(480, avail - minMain);
     return Math.min(Math.max(540, target), maxSafe);
   };
@@ -42733,6 +43358,22 @@
     const inv = 1 - u;
     return 1 - inv * inv * inv;
   }
+  // Exact cubic-bezier(0.32, 0.72, 0, 1) solver matching iPad/mobile .side-drawer.is-sheet-closing
+  // so desktop drawer close glides out visibly from Frame 1 instead of teleporting off-screen.
+  function easeOutSheetClose(t) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    const cx = 3 * 0.32, bx = 3 * (0 - 0.32) - cx, ax = 1 - cx - bx;
+    const cy = 3 * 0.72, by = 3 * (1 - 0.72) - cy, ay = 1 - cy - by;
+    let u = t;
+    for (let i = 0; i < 6; i++) {
+      const x = ((ax * u + bx) * u + cx) * u - t;
+      const dx = (3 * ax * u + 2 * bx) * u + cx;
+      if (Math.abs(x) < 1e-6 || Math.abs(dx) < 1e-6) break;
+      u = Math.min(1, Math.max(0, u - x / dx));
+    }
+    return Math.min(1, Math.max(0, ((ay * u + by) * u + cy) * u));
+  }
   function flushPostGlideRichSync() {
     if (_tablePending.size) {
       if (_tableBatchRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(_tableBatchRAF); _tableBatchRAF = 0; }
@@ -42803,6 +43444,59 @@
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     return !reduced && isDesktopDrawerViewport() && typeof requestAnimationFrame === "function" && !!appEl;
   }
+  function captureDrawerResizeSnapshot(drawerEl) {
+    const sideW = currentSideW();
+    const sc = view === "collie" ? viewScroller("collie") : null;
+    const gutter = scrollerGutterW(sc);
+    const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    // Capture visible right-aligned .mine bubbles BEFORE any DOM mutation (0 forced reflows).
+    const mineEls = [];
+    const superThread = sc ? $("#super-thread") : null;
+    const kids = superThread?.children;
+    if (kids && kids.length && typeof superThread.getBoundingClientRect === "function") {
+      const scRect = sc.getBoundingClientRect?.();
+      const topLim = scRect ? scRect.top - 80 : -80;
+      const botLim = scRect ? scRect.bottom + 80 : innerHeight + 80;
+      const maxScan = Math.min(kids.length, 60);
+      for (let i = kids.length - 1; i >= kids.length - maxScan; i--) {
+        const ch = kids[i];
+        if (!ch?.classList?.contains?.("mine") || !ch.style) continue;
+        const r = ch.getBoundingClientRect?.();
+        if (!r || r.height <= 0) continue;
+        if (r.bottom >= topLim && r.top <= botLim) mineEls.push(ch);
+      }
+      if (!mineEls.length && kids.length > maxScan) {
+        let lo = 0, hi = kids.length - maxScan - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          const r = kids[mid]?.getBoundingClientRect?.();
+          if (r && r.bottom < topLim) lo = mid + 1;
+          else hi = mid;
+        }
+        for (let i = Math.max(0, lo - 4); i < Math.min(kids.length - maxScan, lo + 40); i++) {
+          const ch = kids[i];
+          if (!ch?.classList?.contains?.("mine") || !ch.style) continue;
+          const r = ch.getBoundingClientRect?.();
+          if (!r || r.height <= 0) continue;
+          if (r.bottom >= topLim && r.top <= botLim) mineEls.push(ch);
+          else if (r.top > botLim) break;
+        }
+      }
+    }
+    let drawerScroller = null;
+    let drawerAtBottom = false;
+    if (drawerEl === wdDrawer && wdThreadEl && curWdMode() === "chat") {
+      drawerScroller = wdThreadEl;
+      drawerAtBottom = (wdThreadEl.scrollHeight - wdThreadEl.scrollTop - wdThreadEl.clientHeight) <= 24;
+    } else if (drawerEl === tdDrawer) {
+      const tb = $("#td-body");
+      if (tb) {
+        drawerScroller = tb;
+        drawerAtBottom = (tb.scrollHeight - tb.scrollTop - tb.clientHeight) <= 24;
+      }
+    }
+    return { sideW, gutter, lockSnap, mineEls, drawerScroller, drawerAtBottom };
+  }
   function preStageDesktopDrawer(appEl, kind, fromW = 0, toW = 0) {
     if (!canRunDesktopDrawerGlide(appEl)) return "";
     if (kind === "open") {
@@ -42811,11 +43505,13 @@
       return "is-drawer-opening";
     }
     if (kind === "widen" && Math.max(0, toW - fromW) >= 1) {
-      appEl.style.setProperty("--drawer-stage-w", Math.round(fromW) + "px");
-      appEl.classList.add("is-drawer-opening");
-      return "is-drawer-opening";
+      appEl.style.setProperty("--drawer-widen-delta", Math.round(toW - fromW) + "px");
+      appEl.classList.add("is-drawer-widening");
+      return "is-drawer-widening";
     }
     if (kind === "narrow" && Math.max(0, fromW - toW) >= 1) {
+      appEl.style.setProperty("--drawer-narrow-from", Math.round(fromW) + "px");
+      appEl.style.setProperty("--drawer-narrow-delta", Math.round(fromW - toW) + "px");
       appEl.classList.add("is-drawer-narrowing");
       return "is-drawer-narrowing";
     }
@@ -42825,12 +43521,18 @@
     if (!appEl || !stageCls) return;
     appEl.classList.remove(stageCls);
     if (stageCls === "is-drawer-opening") appEl.style.removeProperty("--drawer-stage-w");
+    else if (stageCls === "is-drawer-widening") appEl.style.removeProperty("--drawer-widen-delta");
+    else if (stageCls === "is-drawer-narrowing") {
+      appEl.style.removeProperty("--drawer-narrow-from");
+      appEl.style.removeProperty("--drawer-narrow-delta");
+    }
   }
-  // Unified 60 FPS lockstep GPU glide for desktop right-drawer open / close / widen / narrow (#t12980, #t13467).
-  // Separate gutter-aware threadMetrics vs gutter-free composerMetrics + frame-0 column cap on tight viewports
-  // guarantee 0.00px Frame-0 / Frame-N jump and 0 overlap frames across tablets and desktops alike.
+  // Unified 60 FPS lockstep GPU glide for desktop right-drawer open / close / widen / narrow (#t12980, #t13467, #t24315, #t24338).
+  // Widen/narrow uses zero-reflow True FLIP: Grid & drawer content settle ONCE to final --drawer-w on Frame 0 while
+  // right-drawer border, right-pinned header/footer chrome, main conversation (.viewer.chatbg + visible .mine bubbles),
+  // top header actions, and bottom composer glide purely on GPU transform/opacity with zero T=240ms reflow or jump.
   function runDesktopDrawerGlide(cfg = {}) {
-    const { kind, drawerEl, fromW = 0, toW = 0, startOffset = 0, targetShift = 0, lockSnap: passedSnap = null, onDone = null } = cfg;
+    const { kind, drawerEl, fromW = 0, toW = 0, startOffset = 0, targetShift = 0, lockSnap: passedSnap = null, resizeSnap = null, onDone = null } = cfg;
     const appEl = $("#app");
     const colEl = $("#v-collie");
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -42846,19 +43548,192 @@
       cancelAnimationFrame(_collieShiftRAF);
       _collieShiftRAF = 0;
     }
+    const isResizeGlide = kind === "widen" || kind === "narrow";
+    if (isResizeGlide) {
+      const deltaW = kind === "widen" ? Math.max(0, toW - fromW) : Math.max(0, fromW - toW);
+      if (deltaW < 1) { if (onDone) onDone(); return false; }
+      const sc = view === "collie" ? viewScroller("collie") : null;
+      const sideW = typeof resizeSnap?.sideW === "number" ? resizeSnap.sideW : currentSideW();
+      const gutter = typeof resizeSnap?.gutter === "number" ? resizeSnap.gutter : scrollerGutterW(sc);
+      const lockSnap = resizeSnap ? (resizeSnap.lockSnap || null) : (sc ? (passedSnap || collieLayoutLock?.snap || captureColliePos(sc)) : null);
+      const mineEls = Array.isArray(resizeSnap?.mineEls) ? resizeSnap.mineEls : [];
+      const drawerScroller = resizeSnap?.drawerScroller || null;
+      const drawerAtBottom = !!resizeSnap?.drawerAtBottom;
+      const stageCls = kind === "widen" ? "is-drawer-widening" : "is-drawer-narrowing";
+      if (kind === "widen") {
+        appEl.style.setProperty("--drawer-widen-delta", Math.round(deltaW) + "px");
+      } else {
+        appEl.style.setProperty("--drawer-narrow-from", Math.round(fromW) + "px");
+        appEl.style.setProperty("--drawer-narrow-delta", Math.round(deltaW) + "px");
+      }
+      appEl.classList.add(stageCls);
+      const canvas = Math.max(480, innerWidth - sideW);
+      const colW = currentColW();
+      const fromMainW = Math.max(320, canvas - fromW);
+      const toMainW = Math.max(320, canvas - toW);
+      const fullT = threadMetrics(canvas, colW, gutter);
+      const fromT = threadMetrics(fromMainW, colW, gutter);
+      const toT = threadMetrics(toMainW, colW, gutter);
+      const fullC = composerMetrics(canvas, colW);
+      const fromC = composerMetrics(fromMainW, colW);
+      const toC = composerMetrics(toMainW, colW);
+      const basePadLeft = toT.padLeft - fullT.padLeft;
+      const baseCompPadLeft = toC.padLeft - fullC.padLeft;
+      const chatFrom = fromT.padLeft - toT.padLeft;
+      const mineDeltaFrom = fromT.effColW - toT.effColW;
+      const threadWidthChanged = Math.abs(mineDeltaFrom) >= 1;
+      const compFrom = (fromMainW - toMainW) / 2;
+      const headFrom = fromMainW - toMainW;
+      const drawerFrom = kind === "widen" ? deltaW : 0;
+      const drawerTo = kind === "widen" ? 0 : deltaW;
+      const resizeThreadEl = view === "collie" && sc?.style ? sc : null;
+      const resizeProseEl = threadWidthChanged && view === "collie" && $("#super-thread")?.style ? $("#super-thread") : null;
+      const compEl = view === "collie" && $("#super-composer")?.style ? $("#super-composer") : null;
+      const headActsEl = view === "collie" ? $("#v-collie .d-head-acts") : null;
+      const compFromW = fromC.effCompW;
+      const compToW = toC.effCompW;
+      const compNeedsScale = !!compEl && Math.abs(compFromW - compToW) >= 0.5 && compToW > 0;
+      if (compNeedsScale) compEl.style.transformOrigin = "50% 50%";
+      const drawerPinEls = [];
+      const dActs = drawerEl?.querySelector?.(".sd-head-acts");
+      if (dActs?.style) drawerPinEls.push(dActs);
+      if (drawerEl === wdDrawer) {
+        const ib = $("#wd-interject-btn");
+        if (ib?.style && !$("#wd-peek-foot")?.hidden) drawerPinEls.push(ib);
+      }
+      let drawerCbox = null;
+      const footCandidate = drawerEl === wdDrawer ? $("#wd-composer") : (drawerEl === tdDrawer ? $("#td-composer") : null);
+      if (footCandidate && !footCandidate.hidden) {
+        const cb = footCandidate.querySelector?.(".td-cbox");
+        if (cb?.style) drawerCbox = cb;
+      }
+      const fromPadX = kind === "widen" ? 28 : 44;
+      const toPadX = kind === "widen" ? 44 : 28;
+      const dBoxFromW = Math.max(120, fromW - fromPadX);
+      const dBoxToW = Math.max(120, toW - toPadX);
+      const dBoxNeedsScale = !!drawerCbox && Math.abs(dBoxFromW - dBoxToW) >= 0.5 && dBoxToW > 0;
+      if (dBoxNeedsScale) drawerCbox.style.transformOrigin = "0 50%";
+
+      const dur = 240;
+      let t0 = 0;
+      const state = {
+        kind, drawerEl, fromW, toW,
+        curChatX: chatFrom, curCompX: compFrom, curDrawerX: drawerFrom,
+        targetW: toW, basePadLeft, baseCompPadLeft,
+      };
+      _drawerGlideState = state;
+      const applyResizeFrame = (e) => {
+        const inv = 1 - e;
+        const cx = chatFrom * inv;
+        const cpx = compFrom * inv;
+        const dx = drawerFrom + (drawerTo - drawerFrom) * e;
+        const hx = headFrom * inv;
+        state.curChatX = cx;
+        state.curCompX = cpx;
+        state.curDrawerX = dx;
+        if (drawerEl?.style) {
+          drawerEl.style.transform = `translate3d(${dx.toFixed(2)}px, 0, 0)`;
+        }
+        if (drawerPinEls.length) {
+          const pinTr = `translate3d(${(-dx).toFixed(2)}px, 0, 0)`;
+          for (const el of drawerPinEls) el.style.transform = pinTr;
+        }
+        if (dBoxNeedsScale) {
+          const dsx = (dBoxFromW + (dBoxToW - dBoxFromW) * e) / dBoxToW;
+          drawerCbox.style.transform = `scaleX(${dsx.toFixed(4)})`;
+        }
+        if (headActsEl?.style) {
+          headActsEl.style.transform = `translate3d(${hx.toFixed(2)}px, 0, 0)`;
+        }
+        if (resizeThreadEl && Math.abs(chatFrom) >= 0.25) {
+          resizeThreadEl.style.transform = `translate3d(${cx.toFixed(2)}px, 0, 0)`;
+        }
+        if (threadWidthChanged && mineEls.length) {
+          const mx = mineDeltaFrom * inv;
+          const mtr = `translate3d(${mx.toFixed(2)}px, 0, 0)`;
+          for (const m of mineEls) m.style.transform = mtr;
+        }
+        if (resizeProseEl) {
+          const op = Math.min(1, 0.9 + 0.1 * Math.min(1, e * 1.45));
+          resizeProseEl.style.opacity = op.toFixed(3);
+        }
+        if (compEl) {
+          if (compNeedsScale) {
+            const csx = (compFromW + (compToW - compFromW) * e) / compToW;
+            compEl.style.transform = `translate3d(${cpx.toFixed(2)}px, 0, 0) scaleX(${csx.toFixed(4)})`;
+          } else {
+            compEl.style.transform = `translate3d(${cpx.toFixed(2)}px, 0, 0)`;
+          }
+        }
+      };
+      _drawerGlideCleanup = (snap) => {
+        appEl.classList.remove(stageCls);
+        appEl.style.removeProperty("--drawer-widen-delta");
+        appEl.style.removeProperty("--drawer-narrow-from");
+        appEl.style.removeProperty("--drawer-narrow-delta");
+        if (drawerEl?.style) {
+          drawerEl.style.transform = "";
+          drawerEl.style.width = "";
+        }
+        for (const el of drawerPinEls) el.style.transform = "";
+        if (drawerCbox) {
+          drawerCbox.style.transform = "";
+          drawerCbox.style.transformOrigin = "";
+        }
+        if (headActsEl?.style) headActsEl.style.transform = "";
+        if (resizeThreadEl) resizeThreadEl.style.transform = "";
+        for (const m of mineEls) m.style.transform = "";
+        if (resizeProseEl) resizeProseEl.style.opacity = "";
+        if (compEl) {
+          compEl.style.transform = "";
+          compEl.style.transformOrigin = "";
+        }
+        _collieShiftCur = 0;
+        if (snap && onDone) onDone();
+        flushPostGlideRichSync();
+        if (view === "collie" && sc) {
+          captureViewScroll("collie", null, navCur);
+          updateSuperJump();
+        }
+        if (collieLayoutLock && (!lockSnap || collieLayoutLock.snap === lockSnap)) {
+          cancelCollieLayoutLock();
+        }
+        syncCollieResizeBaseline();
+        if (activeWorkerKey && curWdMode() === "screen") fitWdTerm();
+      };
+
+      applyResizeFrame(0);
+      if (threadWidthChanged && view === "collie" && sc && lockSnap) {
+        applyColliePos(sc, lockSnap);
+      }
+      if (drawerAtBottom && drawerScroller) {
+        markProgrammaticScroll(80);
+        drawerScroller.scrollTop = drawerScroller.scrollHeight;
+      }
+      let sync = true;
+      const step = (now) => {
+        if (sync) { finishDrawerGlide(true); return; }
+        if (!t0) t0 = now - 16.67;
+        const p = Math.min(1, Math.max(0, (now - t0) / dur));
+        if (p >= 1) { finishDrawerGlide(true); return; }
+        applyResizeFrame(easeOutSilk(p));
+        _drawerGlideRAF = requestAnimationFrame(step);
+      };
+      _drawerGlideRAF = requestAnimationFrame(step);
+      sync = false;
+      if (!_drawerGlideState) return false;
+      _drawerGlideFallbackTimer = setTimeout(() => {
+        if (_drawerGlideState === state) finishDrawerGlide(true);
+      }, dur + 90);
+      return true;
+    }
+
     // Stage grid-template-columns BEFORE any layout read (scrollerGutterW / captureColliePos) so
     // adding .has-worker/.has-thread/.has-file never triggers a premature reflow at the narrowed grid track.
     let preStageCls = "";
     if (kind === "open") {
       preStageCls = "is-drawer-opening";
       appEl.style.setProperty("--drawer-stage-w", "0px");
-      appEl.classList.add(preStageCls);
-    } else if (kind === "widen" && Math.max(0, toW - fromW) >= 1) {
-      preStageCls = "is-drawer-opening";
-      appEl.style.setProperty("--drawer-stage-w", Math.round(fromW) + "px");
-      appEl.classList.add(preStageCls);
-    } else if (kind === "narrow" && Math.max(0, fromW - toW) >= 1) {
-      preStageCls = "is-drawer-narrowing";
       appEl.classList.add(preStageCls);
     }
     const sideW = currentSideW();
@@ -42930,82 +43805,6 @@
       }
       drawerFrom = toW;
       drawerTo = 0;
-    } else if (kind === "widen") {
-      const deltaW = Math.max(0, toW - fromW);
-      if (deltaW < 1) { if (onDone) onDone(); return false; }
-      stageCls = "is-drawer-opening";
-      moveDrawer = true;
-      appEl.style.setProperty("--drawer-stage-w", Math.round(fromW) + "px");
-      appEl.classList.add(stageCls);
-      if (drawerEl?.style) drawerEl.style.width = Math.round(toW) + "px";
-      if (view === "collie") syncCollieTopThreadClearance(deltaW);
-      const stageMainW = Math.max(320, canvas - fromW);
-      const targetMainW = Math.max(320, canvas - toW);
-      const fullT = threadMetrics(canvas, colW, gutter);
-      const startT = threadMetrics(stageMainW, colW, gutter);
-      const targetT = threadMetrics(targetMainW, colW, gutter);
-      const fullC = composerMetrics(canvas, colW);
-      const startC = composerMetrics(stageMainW, colW);
-      const targetC = composerMetrics(targetMainW, colW);
-      const needCap = targetT.effColW < startT.effColW - 0.5 || targetC.effCompW < startC.effCompW - 0.5;
-      if (needCap) {
-        applyColCap(targetT.effColW, targetC.effCompW);
-        const capT = threadMetrics(stageMainW, targetT.effColW, gutter);
-        const capCPadLeft = (stageMainW - targetC.effCompW) / 2;
-        basePadLeft = capT.padLeft - fullT.padLeft;
-        baseCompPadLeft = capCPadLeft - fullC.padLeft;
-        chatFrom = startT.padLeft - capT.padLeft;
-        chatTo = targetT.padLeft - capT.padLeft;
-        compFrom = startC.padLeft - capCPadLeft;
-        compTo = targetC.padLeft - capCPadLeft;
-        if (view === "collie" && sc && lockSnap) applyColliePos(sc, lockSnap);
-      } else {
-        basePadLeft = startT.padLeft - fullT.padLeft;
-        baseCompPadLeft = startC.padLeft - fullC.padLeft;
-        chatFrom = 0;
-        chatTo = targetT.padLeft - startT.padLeft;
-        compFrom = 0;
-        compTo = targetC.padLeft - startC.padLeft;
-      }
-      drawerFrom = deltaW;
-      drawerTo = 0;
-    } else if (kind === "narrow") {
-      const deltaW = Math.max(0, fromW - toW);
-      if (deltaW < 1) { if (onDone) onDone(); return false; }
-      stageCls = "is-drawer-narrowing";
-      moveDrawer = true;
-      appEl.classList.add(stageCls);
-      if (drawerEl?.style) drawerEl.style.width = Math.round(fromW) + "px";
-      const startMainW = Math.max(320, canvas - fromW);
-      const targetMainW = Math.max(320, canvas - toW);
-      const fullT = threadMetrics(canvas, colW, gutter);
-      const startT = threadMetrics(startMainW, colW, gutter);
-      const targetT = threadMetrics(targetMainW, colW, gutter);
-      const fullC = composerMetrics(canvas, colW);
-      const startC = composerMetrics(startMainW, colW);
-      const targetC = composerMetrics(targetMainW, colW);
-      const needCap = startT.effColW < targetT.effColW - 0.5 || startC.effCompW < targetC.effCompW - 0.5;
-      if (needCap) {
-        applyColCap(startT.effColW, startC.effCompW);
-        const capT = threadMetrics(targetMainW, startT.effColW, gutter);
-        const capCPadLeft = (targetMainW - startC.effCompW) / 2;
-        basePadLeft = capT.padLeft - fullT.padLeft;
-        baseCompPadLeft = capCPadLeft - fullC.padLeft;
-        chatFrom = startT.padLeft - capT.padLeft;
-        chatTo = targetT.padLeft - capT.padLeft;
-        compFrom = startC.padLeft - capCPadLeft;
-        compTo = targetC.padLeft - capCPadLeft;
-        if (view === "collie" && sc && lockSnap) applyColliePos(sc, lockSnap);
-      } else {
-        basePadLeft = targetT.padLeft - fullT.padLeft;
-        baseCompPadLeft = targetC.padLeft - fullC.padLeft;
-        chatFrom = startT.padLeft - targetT.padLeft;
-        chatTo = 0;
-        compFrom = startC.padLeft - targetC.padLeft;
-        compTo = 0;
-      }
-      drawerFrom = 0;
-      drawerTo = deltaW;
     } else if (kind === "close") {
       fadeDrawer = true;
       moveDrawer = true;
@@ -43103,19 +43902,20 @@
     };
 
     applyFrame(chatFrom, compFrom, drawerFrom, 1);
+    const isCloseGlide = kind === "close";
     let sync = true;
     const step = (now) => {
       if (sync) {
         finishDrawerGlide(true);
         return;
       }
-      if (!t0) t0 = now - 16.67;
+      if (!t0) t0 = now - (isCloseGlide ? 8 : 16.67);
       const p = Math.min(1, Math.max(0, (now - t0) / dur));
-      const e = easeOutSilk(p);
+      const e = isCloseGlide ? easeOutSheetClose(p) : easeOutSilk(p);
       const cx = chatFrom + (chatTo - chatFrom) * e;
       const cpx = compFrom + (compTo - compFrom) * e;
       const dx = drawerFrom + (drawerTo - drawerFrom) * e;
-      const op = fadeDrawer ? Math.max(0.08, 1 - 0.85 * e) : 1;
+      const op = fadeDrawer ? Math.max(0, 1 - Math.pow(p, 1.15)) : 1;
       if (p >= 1) {
         finishDrawerGlide(true);
         return;
@@ -43501,6 +44301,36 @@
       entry = drawerReturnStack.pop();
     }
     const appEl = $("#app");
+    // Wide desktop (>= 1360px): #notes-pane is the persistent floating side card
+    // that already choreographs a 240ms baton handoff (is-handoff-in) when a right
+    // drawer closes. Never tear down the drawer with { immediate: true, switching: true }
+    // when returning to wide notes, or closing a Worker/Thread/File opened from 小本本
+    // snaps to display:none in 0ms with zero glide animation (#t24088).
+    if (entry?.kind === "notes" && isWideNotesViewport() && !opts.immediate) {
+      const targetTab = entry.tab === "threads" ? "threads" : "notes";
+      sidePaneActiveMode = targetTab;
+      if (sidePanePref !== targetTab) sidePanePref = targetTab;
+      if (targetTab === "threads") {
+        const entries = chatEntries();
+        renderCollieThreadsMenu(computeReplyThreads(entries), entries);
+      }
+      const hadFile = !!appEl?.classList?.contains("has-file");
+      const hadThread = !!activeThreadRoot;
+      const hadWorker = !!activeWorkerKey;
+      if (!fromHistory && isDrawerHistorySyncEnabled()) unwindDrawerHistoryTo(drawerReturnStack.length);
+      if (hadWorker) closeWorkerDrawer({ skipReturnPop: true });
+      else if (hadThread) closeThreadDrawer({ skipReturnPop: true });
+      else if (hadFile) closeFilePane({ skipReturnPop: true });
+      else syncNotebookVisibility({ immediate: false });
+      const targetScrollTop = Math.max(0, Number(entry.scrollTop) || 0);
+      const restoreScroll = () => {
+        if (npBodyEl && notesOpen) npBodyEl.scrollTop = targetScrollTop;
+      };
+      restoreScroll();
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restoreScroll);
+      syncDrawerBackButtons();
+      return true;
+    }
     if (appEl?.classList?.contains("has-file")) closeFilePane({ immediate: true, switching: true });
     if (activeThreadRoot) closeThreadDrawer({ immediate: true, rerender: false, switching: true });
     if (activeWorkerKey) closeWorkerDrawer({ immediate: true, switching: true });
@@ -43604,9 +44434,11 @@
       if (onHide) onHide();
     };
     drawerEl._sdCloseOnEnd = done;
+    // Settle only on transitionend + failsafe timer (never transitioncancel): when closing
+    // mid-open or right after a spring-back, Chromium/WebKit fires transitioncancel for the
+    // superseded opening transform on Frame 0 before the new close transition starts (#t24088).
     drawerEl.addEventListener?.("transitionend", done);
-    drawerEl.addEventListener?.("transitioncancel", done);
-    const fallbackMs = 300;
+    const fallbackMs = innerWidth <= 760 ? 310 : 300;
     drawerEl._sdHideTimer = setTimeout(done, fallbackMs);
     return drawerEl._sdHideTimer;
   }
@@ -43620,6 +44452,10 @@
     clearTimeout(el._sdOpenTimer);
     el._sdOpenTimer = 0;
     el._slideSettleAt = 0;
+    if (el._sdOpenOnRun) {
+      el.removeEventListener?.("transitionrun", el._sdOpenOnRun);
+      el._sdOpenOnRun = null;
+    }
     if (el._sdOpenOnEnd) {
       el.removeEventListener?.("transitionend", el._sdOpenOnEnd);
       el.removeEventListener?.("transitioncancel", el._sdOpenOnEnd);
@@ -43670,9 +44506,16 @@
       if (resume) scrimEl.classList?.add("is-scrim-opening");
       else scrimEl.classList?.add("is-scrim-opening", "is-scrim-prep");
     }
+    let drawerOpenStarted = !resume;
+    const onDrawerRun = (ev) => {
+      if (ev && ev.target !== drawerEl) return;
+      if (ev && ev.propertyName && ev.propertyName !== "transform") return;
+      drawerOpenStarted = true;
+    };
     const doneDrawer = (ev) => {
       if (ev && ev.target !== drawerEl) return;
       if (ev && drawerEl.classList?.contains("is-sheet-prep")) return;
+      if (ev && ev.type === "transitioncancel" && !drawerOpenStarted) return;
       if (ev && ev.propertyName && ev.propertyName !== "transform") return;
       clearMobileSheetOpen(drawerEl);
       clearSheetWillChange(drawerEl);
@@ -43681,21 +44524,32 @@
       if (cb) cb();
       if (drawerEl === wdDrawer) flushWdPendingLive();
     };
+    drawerEl._sdOpenOnRun = onDrawerRun;
     drawerEl._sdOpenOnEnd = doneDrawer;
+    drawerEl.addEventListener?.("transitionrun", onDrawerRun);
     drawerEl.addEventListener?.("transitionend", doneDrawer);
     drawerEl.addEventListener?.("transitioncancel", doneDrawer);
     drawerEl.addEventListener?.("animationend", doneDrawer);
     drawerEl.addEventListener?.("animationcancel", doneDrawer);
     drawerEl._sdOpenTimer = setTimeout(doneDrawer, durMs + 120);
     if (scrimEl) {
+      let scrimOpenStarted = !resume;
+      const onScrimRun = (ev) => {
+        if (ev && ev.target !== scrimEl) return;
+        if (ev && ev.propertyName && ev.propertyName !== "opacity") return;
+        scrimOpenStarted = true;
+      };
       const doneScrim = (ev) => {
         if (ev && ev.target !== scrimEl) return;
         if (ev && scrimEl.classList?.contains("is-scrim-prep")) return;
+        if (ev && ev.type === "transitioncancel" && !scrimOpenStarted) return;
         if (ev && ev.propertyName && ev.propertyName !== "opacity") return;
         clearMobileSheetOpen(scrimEl);
         clearSheetWillChange(scrimEl);
       };
+      scrimEl._sdOpenOnRun = onScrimRun;
       scrimEl._sdOpenOnEnd = doneScrim;
+      scrimEl.addEventListener?.("transitionrun", onScrimRun);
       scrimEl.addEventListener?.("transitionend", doneScrim);
       scrimEl.addEventListener?.("transitioncancel", doneScrim);
       scrimEl.addEventListener?.("animationend", doneScrim);
@@ -43904,12 +44758,15 @@
     const switching = !!opts.switching;
     const desktopMode = isDesktopDrawerViewport();
     const dismissAll = !!opts.dismissAll;
+    if (!opts.immediate && !switching && !hadFile && pane && !pane.hidden && (pane.classList?.contains("is-closing") || pane.classList?.contains("is-sheet-closing"))) {
+      return;
+    }
     const hadFileNav = fileNavStack.length > 0;
     fileNavStack = [];
     fvCur = null;
     fvLastReqPath = "";
     fvLastMachine = "";
-    if (!switching && !opts.immediate && !dismissAll && hadFile && drawerReturnStack.length > 0) {
+    if (!switching && !opts.immediate && !dismissAll && !opts.skipReturnPop && hadFile && drawerReturnStack.length > 0) {
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
@@ -44022,17 +44879,17 @@
     if (e?.detail > 0 && typeof fvWidenBtn.blur === "function") fvWidenBtn.blur();
     finishDrawerGlide(true);
     const prevW = _lastFileW || _lastDrawerW || drawerDefaultW();
-    const sc = view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const resizeSnap = captureDrawerResizeSnapshot(pane);
+    const lockSnap = resizeSnap.lockSnap;
     const appEl = $("#app");
     setUnifiedDrawerWide(!drawerWide, { fromToggle: true });
-    const nextW = unifiedDrawerW();
+    const nextW = unifiedDrawerW(resizeSnap.sideW);
     const stageKind = nextW > prevW + 1 ? "widen" : (nextW < prevW - 1 ? "narrow" : "");
     const preStaged = stageKind ? preStageDesktopDrawer(appEl, stageKind, prevW, nextW) : "";
     setFileW(nextW);
     syncFileWidenUI();
     let glided = false;
-    if (stageKind) glided = runDesktopDrawerGlide({ kind: stageKind, drawerEl: pane, fromW: prevW, toW: nextW, lockSnap });
+    if (stageKind) glided = runDesktopDrawerGlide({ kind: stageKind, drawerEl: pane, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
     if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
     if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
   });
@@ -44762,9 +45619,18 @@
     ];
     for (const [sc, dr, cls, isActive] of pairs) {
       const open = appEl.classList.contains(cls);
+      const isClosing = !!(
+        dr && (
+          dr._sdHideTimer
+          || dr.classList?.contains("is-closing")
+          || dr.classList?.contains("is-sheet-closing")
+          || (_drawerGlideState?.kind === "close" && _drawerGlideState?.drawerEl === dr)
+        )
+      );
       // Self-heal any orphaned closed drawer/scrim (e.g. if iOS WebKit suspended a close timer
-      // across app switch / bfcache resume or a drag gesture lost capture).
-      if (!open && !isActive && dr && (forceHeal || !dr._sdHideTimer)) {
+      // across app switch / bfcache resume or a drag gesture lost capture), without killing
+      // an active desktop glide or overlay sheet close animation (#t24088).
+      if (!open && !isActive && dr && (forceHeal || !isClosing)) {
         if (dr._sdHideTimer) {
           clearTimeout(dr._sdHideTimer);
           dr._sdHideTimer = 0;
@@ -45200,6 +46066,7 @@
   // NOTES_WIDE_MIN is declared up with the early layout constants so the
   // hoisted isWideNotesViewport()/currentColW() boot path is TDZ-safe (#t16694).
   const NOTES_COMPACT_TASKS = 3;
+  const NOTES_COMPACT_PLANS = 3;
   const NOTES_COMPACT_FILES = 2;
   const NOTES_COMPACT_TIMERS = 1;
   const THREADS_COMPACT_ACTIVE = 3;
@@ -45215,6 +46082,13 @@
   const npPanelThreadsEl = $("#np-panel-threads");
   const npTasksMoreEl = $("#np-tasks-more");
   const npThreadsMoreEl = $("#np-threads-more");
+  const npPlansCountEl = $("#np-plans-count");
+  const npPlansOpenEl = $("#np-plans-open");
+  const npPlansMoreEl = $("#np-plans-more");
+  const npPlansListEl = $("#np-plans-list");
+  const npPlansTreeEl = $("#np-plans-tree");
+  const npPlansGroupsEl = $("#np-plans-groups");
+  const npPlansFootEl = $("#np-plans-foot");
   const npDateEl = $("#np-date");
   const npHeadEl = $("#np-head");
   const npBodyEl = $("#np-body");
@@ -45237,6 +46111,9 @@
   let notesOpen = false;
   let notesExpanded = false;
   let threadsExpanded = false;
+  let plansExpanded = false;
+  let _npPlansCanExpand = false;
+  let _npPlansAnimTimer = 0;
   let _npHasExtraTasks = false;
   let _npHasExtraThreads = false;
   let _lastCollieTopH = 0;
@@ -45455,6 +46332,49 @@
     notesExpanded = want;
     syncNotebookExpanded();
   }
+  function planMarkSVG(state) {
+    if (state === "ready" || state === "doing") {
+      return '<svg viewBox="0 0 8 8" aria-hidden="true"><circle class="mark-ring" cx="4" cy="4" r="3.1"/><circle class="mark-core" cx="4" cy="4" r="1.35"/></svg>';
+    }
+    if (state === "done") {
+      return '<svg viewBox="0 0 8 8" aria-hidden="true"><path class="mark-check" d="M1.6 4.2L3.3 5.9L6.5 2.4"/></svg>';
+    }
+    return '<svg viewBox="0 0 8 8" aria-hidden="true"><circle class="mark-ring" cx="4" cy="4" r="3.1"/></svg>';
+  }
+  function planCueText(p) {
+    if (!p) return "";
+    if (p.trigger) return String(p.trigger);
+    if (p.status === "doing") return tx("notes.planDoing", "推进中");
+    if (p.status === "done") return tx("notes.planDone", "已完成");
+    if (p.state === "ready") return tx("notes.planReady", "条件已就绪");
+    if (p.state === "confirm") return tx("notes.planConfirm", "待确认");
+    return "";
+  }
+  function syncPlansExpanded(opts = {}) {
+    const open = !!plansExpanded && _npPlansCanExpand;
+    if (npPlansListEl) npPlansListEl.hidden = open;
+    if (npPlansTreeEl) {
+      const wasHidden = npPlansTreeEl.hidden;
+      npPlansTreeEl.hidden = !open;
+      if (opts.animate && open && wasHidden) {
+        clearTimeout(_npPlansAnimTimer);
+        npPlansTreeEl.classList.add("is-entering");
+        _npPlansAnimTimer = setTimeout(() => {
+          _npPlansAnimTimer = 0;
+          npPlansTreeEl.classList.remove("is-entering");
+        }, 170);
+      } else if (!open) {
+        clearTimeout(_npPlansAnimTimer);
+        _npPlansAnimTimer = 0;
+        npPlansTreeEl.classList.remove("is-entering");
+      }
+    }
+    if (npPlansMoreEl) {
+      npPlansMoreEl.hidden = !_npPlansCanExpand;
+      npPlansMoreEl.textContent = open ? tx("notes.plansCollapse", "收起") : tx("notes.plansExpand", "展开全部");
+      npPlansMoreEl.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+  }
   function setThreadsExpanded(next) {
     setNotesExpanded(next);
   }
@@ -45462,13 +46382,16 @@
     clearTimeout(_notesIdlePreRenderTimer);
     _notesIdlePreRenderTimer = 0;
     if (!notesPane) return;
-    const data = notebookData || { date: "", tasks: [], artifacts: [], timers: [] };
+    const data = notebookData || { date: "", tasks: [], plans: [], okr: null, artifacts: [], timers: [] };
     const allTasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const allPlans = Array.isArray(data.plans) ? data.plans : [];
+    const okr = data.okr && typeof data.okr === "object" ? data.okr : null;
     const allFiles = Array.isArray(data.artifacts) ? data.artifacts : [];
     const allTimers = Array.isArray(data.timers) ? data.timers : [];
-    // Stable DOM key: intentionally excludes notesExpanded so CSS 0fr -> 1fr transitions run without rebuilding nodes.
-    const renderKey = `${curLang()}|${data.date || ""}|${JSON.stringify(allTasks)}|${JSON.stringify(allFiles)}|${JSON.stringify(allTimers)}`;
+    // Stable DOM key: intentionally excludes notesExpanded and plansExpanded so fold/toggle transitions never rebuild nodes.
+    const renderKey = `${curLang()}|${data.date || ""}|${JSON.stringify(allTasks)}|${JSON.stringify(allPlans)}|${JSON.stringify(okr)}|${JSON.stringify(allFiles)}|${JSON.stringify(allTimers)}`;
     if (renderKey === _lastNotebookRenderKey) {
+      syncPlansExpanded();
       syncNotebookExpanded();
       return;
     }
@@ -45503,6 +46426,77 @@
             : "")
         : `<li class="np-empty">${esc(tx("notes.emptyTasks", "暂无进行中事项"))}</li>`;
     }
+
+    // 1b. 规划中 (Scheme A inline light sub-section: top 3 compact by default, two-tier OKR O1/O2 grouping when expanded)
+    const rawObjs = Array.isArray(okr?.objectives)
+      ? okr.objectives.filter((o) => o && Array.isArray(o.items) && o.items.length > 0)
+      : [];
+    const planGroups = rawObjs.length ? rawObjs : (allPlans.length ? [{ id: "obj-all", title: "", items: allPlans }] : []);
+    const hasObjectiveTitles = rawObjs.some((o) => String(o.title || "").trim() !== "");
+    _npPlansCanExpand = allPlans.length > NOTES_COMPACT_PLANS || (allPlans.length > 0 && hasObjectiveTitles) || !!(allPlans.length > 0 && okr?.done_exists);
+    if (!_npPlansCanExpand) plansExpanded = false;
+
+    const okrFilePath = okr?.file_path || "";
+    const okrDoneFilePath = okr?.done_file_path || "";
+    if (npPlansCountEl) {
+      const cnt = okr?.counts
+        ? (okr.counts.todo > 0 ? okr.counts.todo : okr.counts.doing > 0 ? okr.counts.doing : okr.counts.total)
+        : allPlans.length;
+      npPlansCountEl.textContent = cnt > 0 ? String(cnt) : "";
+    }
+    if (npPlansOpenEl) {
+      const showHeaderFile = !!(okr?.exists && okrFilePath && !_npPlansCanExpand);
+      npPlansOpenEl.hidden = !showHeaderFile;
+      if (showHeaderFile) {
+        npPlansOpenEl.dataset.npFilePath = okrFilePath;
+        npPlansOpenEl.title = okrFilePath;
+        npPlansOpenEl.setAttribute("aria-label", tx("notes.plansOpenFile", "查看 {name}", { name: tx("notes.plansFile", "okr.md") }));
+      }
+    }
+    const planRowHTML = (p, inGroup) => {
+      const st = p.state || (p.status === "done" ? "done" : p.status === "doing" ? "doing" : "waiting");
+      const rowCls = st === "ready" ? " is-ready" : st === "done" ? " is-done" : st === "doing" ? " is-doing" : "";
+      const markCls = st === "ready" ? "is-ready" : st === "confirm" ? "is-confirm" : st === "doing" ? "is-doing" : st === "done" ? "is-done" : "is-waiting";
+      const cue = planCueText(p);
+      const cueHtml = cue ? `<span class="np-plan-sep" aria-hidden="true">·</span><span class="np-plan-trigger">${esc(cue)}</span>` : "";
+      const rawNote = inGroup ? (p.trigger_detail || p.detail || "") : (p.trigger_detail || p.detail || p.objective || "");
+      const noteText = rawNote && rawNote !== cue ? rawNote : "";
+      const noteHtml = noteText
+        ? `<div class="np-fold" style="--stagger: 40ms"><div class="np-fold-inner"><div class="np-plan-note">${esc(noteText)}</div></div></div>`
+        : "";
+      const fp = p.file_path || okrFilePath;
+      const aria = [p.title, cue].filter(Boolean).join(" · ");
+      const tip = [p.objective, p.title, p.trigger_detail || p.detail || cue].filter(Boolean).join(" · ");
+      return `<li><button type="button" class="np-plan-row${rowCls}" data-np-plan="${esc(p.id || "")}" data-np-file-path="${esc(fp)}" aria-label="${esc(aria)}" title="${esc(tip)}"><div class="np-plan-main"><span class="np-plan-mark ${markCls}" aria-hidden="true">${planMarkSVG(st)}</span><span class="np-plan-line"><span class="np-plan-title">${esc(p.title)}</span>${cueHtml}</span></div>${noteHtml}</button></li>`;
+    };
+    const topPlans = allPlans.slice(0, NOTES_COMPACT_PLANS);
+    if (npPlansListEl) {
+      npPlansListEl.innerHTML = topPlans.length
+        ? topPlans.map((p) => planRowHTML(p, false)).join("")
+        : `<li class="np-empty">${esc(tx("notes.emptyPlans", "暂无规划中事项"))}</li>`;
+    }
+    if (npPlansGroupsEl) {
+      npPlansGroupsEl.innerHTML = planGroups.length
+        ? planGroups.map((g) => {
+            const headHtml = g.title ? `<h4 class="np-okr-obj" title="${esc(g.title)}">${esc(g.title)}</h4>` : "";
+            return `<div class="np-okr-group">${headHtml}<ul class="np-list" role="list">${g.items.map((p) => planRowHTML(p, true)).join("")}</ul></div>`;
+          }).join("")
+        : "";
+    }
+    if (npPlansFootEl) {
+      if (okr?.exists && okrFilePath) {
+        const parts = [`<button type="button" class="np-plan-src-link" data-np-okr-open data-np-file-path="${esc(okrFilePath)}" title="${esc(okrFilePath)}">${esc(tx("notes.plansFile", "okr.md"))}</button>`];
+        if (okr.done_exists && okrDoneFilePath) {
+          parts.push(`<span class="np-plan-foot-sep" aria-hidden="true">·</span><button type="button" class="np-plan-src-link" data-np-okr-open data-np-file-path="${esc(okrDoneFilePath)}" title="${esc(okrDoneFilePath)}">${esc(tx("notes.plansArchive", "已归档"))} okr-done.md</button>`);
+        }
+        npPlansFootEl.innerHTML = parts.join("");
+        npPlansFootEl.hidden = false;
+      } else {
+        npPlansFootEl.innerHTML = "";
+        npPlansFootEl.hidden = true;
+      }
+    }
+    syncPlansExpanded();
 
     // 2. 今日产物
     const primaryFiles = allFiles.slice(0, NOTES_COMPACT_FILES);
@@ -45890,6 +46884,26 @@
     }
     if (ev.target.closest("#np-tabs")) return;
     if (ev.target.closest("[data-th-pick], [data-th-read-all]")) return;
+    const planExpandBtn = ev.target.closest("[data-np-plans-expand]");
+    if (planExpandBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      plansExpanded = !plansExpanded;
+      syncPlansExpanded({ animate: true });
+      return;
+    }
+    const planBtn = ev.target.closest("[data-np-plan], [data-np-okr-open]");
+    if (planBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const fp = planBtn.dataset.npFilePath || notebookData?.okr?.file_path || "";
+      if (fp) {
+        const ret = captureNotesReturnTo();
+        if (!isWideNotesViewport()) sidePaneOverlay = "";
+        openFile(fp, ret ? { returnTo: ret } : undefined);
+      }
+      return;
+    }
     const fBtn = ev.target.closest("[data-np-file]");
     if (fBtn) {
       ev.preventDefault();
@@ -46362,13 +47376,13 @@
       tdWidenBtn.setAttribute("aria-label", lbl);
     }
   }
-  function applyThreadWidth() {
+  function applyThreadWidth(overrideSideW) {
     if (!isDesktopDrawerViewport()) {
       if (tdDrawer?.style) tdDrawer.style.width = "";
       syncThreadWideUI();
       return;
     }
-    setThreadW(unifiedDrawerW());
+    setThreadW(unifiedDrawerW(overrideSideW));
     syncThreadWideUI();
   }
   function setThreadWide(next, opts = {}) {
@@ -46379,21 +47393,22 @@
     }
     finishDrawerGlide(true);
     const prevW = _lastThreadW || _lastDrawerW || drawerDefaultW();
-    const sc = view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const canResize = !opts.immediate && activeThreadRoot && isDesktopDrawerViewport();
+    const resizeSnap = canResize ? captureDrawerResizeSnapshot(tdDrawer) : null;
+    const lockSnap = resizeSnap ? resizeSnap.lockSnap : null;
     const appEl = $("#app");
     setUnifiedDrawerWide(wide, { fromToggle: opts.fromToggle !== false });
-    const targetW = isDesktopDrawerViewport() ? unifiedDrawerW() : prevW;
-    const stageKind = (!opts.immediate && activeThreadRoot && isDesktopDrawerViewport())
+    const targetW = isDesktopDrawerViewport() ? unifiedDrawerW(resizeSnap?.sideW) : prevW;
+    const stageKind = canResize
       ? (targetW > prevW + 1 ? "widen" : (targetW < prevW - 1 ? "narrow" : ""))
       : "";
     const preStaged = stageKind ? preStageDesktopDrawer(appEl, stageKind, prevW, targetW) : "";
-    applyThreadWidth();
-    const nextW = _lastThreadW || _lastDrawerW || drawerDefaultW();
+    applyThreadWidth(resizeSnap?.sideW);
+    const nextW = _lastThreadW || _lastDrawerW || drawerDefaultW(resizeSnap?.sideW);
     let glided = false;
-    if (!opts.immediate && activeThreadRoot && isDesktopDrawerViewport()) {
-      if (nextW > prevW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: tdDrawer, fromW: prevW, toW: nextW, lockSnap });
-      else if (nextW < prevW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: tdDrawer, fromW: prevW, toW: nextW, lockSnap });
+    if (canResize) {
+      if (nextW > prevW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: tdDrawer, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
+      else if (nextW < prevW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: tdDrawer, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
     }
     if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
     if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
@@ -47544,7 +48559,10 @@
     const switching = !!opts.switching;
     const desktopMode = isDesktopDrawerViewport();
     const dismissAll = !!opts.dismissAll;
-    if (!switching && !opts.immediate && !dismissAll && activeThreadRoot && drawerReturnStack.length > 0) {
+    if (!opts.immediate && !switching && !activeThreadRoot && !hadThread && !tdDrawer.hidden && (tdDrawer.classList?.contains("is-closing") || tdDrawer.classList?.contains("is-sheet-closing"))) {
+      return;
+    }
+    if (!switching && !opts.immediate && !dismissAll && !opts.skipReturnPop && activeThreadRoot && drawerReturnStack.length > 0) {
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
@@ -48019,13 +49037,13 @@
     wdWidenBtn.setAttribute("aria-label", lbl);
     syncAppDrawerClasses();
   }
-  function applyWorkerWidth() {
+  function applyWorkerWidth(overrideSideW) {
     if (!isDesktopDrawerViewport()) {
       if (wdDrawer?.style) wdDrawer.style.width = "";
       syncWorkerWidenUI();
       return;
     }
-    setWorkerW(unifiedDrawerW());
+    setWorkerW(unifiedDrawerW(overrideSideW));
     syncWorkerWidenUI();
   }
   function formatLocalizedStepText(raw) {
@@ -48614,7 +49632,7 @@
     clearTimeout(wdSkelTimer);
     wdSkelTimer = 0;
     wdThreadEl.innerHTML = "";
-    wdThreadEl.classList.remove("asking");
+    wdThreadEl.classList.remove("asking", "is-startup-stage");
     if (wdLiveEl) {
       wdLiveEl.hidden = true;
       wdLiveEl.classList?.remove("is-working");
@@ -48889,7 +49907,7 @@
     }
     wdWorkingNoteActive = false;
     wdWorkingNoteTail = "";
-    renderWdPeekNote();
+    if (!opts.keepPeekNote) renderWdPeekNote();
     wdThreadEl?.classList?.remove("asking");
   }
   function mountWdWorkingBar(tail = "", meta = "") {
@@ -48969,14 +49987,20 @@
   function handleWdLiveEnded(fallbackTitle = "", endedStatus = "") {
     if (!activeWorkerKey) return false;
     const endedPane = wdPaneId || wdLastLivePaneId;
-    clearWdLive(endedPane);
-    if (wdGoneEl) wdGoneEl.hidden = true;
-    if (!wdWasLive) return false;
+    if (!wdWasLive) {
+      clearWdLive(endedPane);
+      if (wdGoneEl) wdGoneEl.hidden = true;
+      return false;
+    }
     const doneTitle = String(fallbackTitle || wdLastLiveTitle || wdTitleEl?.textContent || wdWorkerName || tx("worker.taskFallback", "任务")).trim();
     wdWasLive = false;
     wdLastLiveTitle = "";
     wdLastLivePaneId = "";
-    closeWorkerDrawer();
+    clearWdLive(endedPane, { keepPeekNote: true });
+    if (wdGoneEl) wdGoneEl.hidden = true;
+    // Always dismiss cleanly with the full GPU close animation when a live worker finishes
+    // (instead of snapping via popDrawerReturnStack if opened from 小本本/话题, #t24088).
+    closeWorkerDrawer({ dismissAll: true });
     if (endedStatus === "error" || endedStatus === "failed") {
       toast(tx("worker.errorToast", "{title} 已出错", { title: doneTitle }));
     } else {
@@ -49171,12 +50195,12 @@
         openWorkerDrawerStream({ preserve: true });
       }
     } else {
-      clearWdLive(wdPaneId || wdLastLivePaneId);
-      if (wdGoneEl) wdGoneEl.hidden = true;
       if (wdWasLive) {
         handleWdLiveEnded(dispTitle, status);
         return;
       }
+      clearWdLive(wdPaneId || wdLastLivePaneId);
+      if (wdGoneEl) wdGoneEl.hidden = true;
     }
     if (wdTitleEl) {
       const fullTip = workerLbl && name && workerLbl !== name ? `${workerLbl} (${name})` : dispTitle;
@@ -49455,20 +50479,21 @@
       wdSkelTimer = setTimeout(() => {
         wdSkelTimer = 0;
         if (alive() && !wdThreadEl._msgs) {
-          wdThreadEl.classList?.remove?.("is-switching-load");
+          wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
           wdThreadEl.innerHTML = SKELETON;
         }
       }, 140);
       return;
     }
     wdThreadEl._awaitingLoad = true;
-    wdThreadEl.classList?.remove?.("is-switching-load");
+    wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
     if (isDesktopDrawerViewport()) {
       // Clear stale previous worker DOM immediately without flashing a skeleton on fast (<90ms) loads.
       if (wdThreadEl.innerHTML) wdThreadEl.innerHTML = "";
       wdSkelTimer = setTimeout(() => {
         wdSkelTimer = 0;
         if (alive() && !wdThreadEl._msgs) {
+          wdThreadEl.classList?.remove?.("is-startup-stage");
           wdThreadEl.innerHTML = SKELETON;
         }
       }, 90);
@@ -49476,6 +50501,7 @@
       // Mobile/tablet overlay keeps Frame-0 skeleton so the sheet slides in structurally framed.
       // Avoid rewriting identical SKELETON markup (prevents pulse phase reset on follow-up loadHistory).
       if (!wdThreadEl.querySelector?.(".thread-skel")) {
+        wdThreadEl.classList?.remove?.("is-startup-stage");
         wdThreadEl.innerHTML = SKELETON;
       }
     }
@@ -49524,7 +50550,7 @@
       const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
       const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
       wdThreadEl._awaitingLoad = false;
-      wdThreadEl.classList?.remove?.("is-switching-load");
+      wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
       if (rep) {
         wdThreadEl.innerHTML = `<div class="msg assistant">${md(rep)}</div>`;
         hydrateRichContent(wdThreadEl);
@@ -49650,7 +50676,7 @@
       const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
       const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
       wdThreadEl._awaitingLoad = false;
-      wdThreadEl.classList?.remove?.("is-switching-load");
+      wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
       const rep = supW?.last_report || "";
       wdThreadEl.innerHTML = rep
         ? `<div class="msg assistant">${md(rep)}</div>`
@@ -49707,6 +50733,7 @@
             mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false, switchFade: preserve && !isWdSheetPrepping() });
             wdThreadEl._fresh = true;
           } else {
+            wdThreadEl.classList?.remove?.("is-startup-stage");
             wdThreadEl.innerHTML = SKELETON;
             mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: true });
             wdThreadEl._fresh = true;
@@ -49881,9 +50908,9 @@
       });
       wdStream.addEventListener("gone", () => {
         clearSkel();
-        clearWdLive(id);
         closeWorkerDrawerStream();
         if (!handleWdLiveEnded(wdTitleEl?.textContent || wdWorkerName)) {
+          clearWdLive(id);
           syncWorkerDrawerMeta();
         }
       });
@@ -49935,9 +50962,9 @@
       }
     });
     wdStream.addEventListener("gone", () => {
-      clearWdLive(id);
       closeWorkerDrawerStream();
       if (!handleWdLiveEnded(wdTitleEl?.textContent || wdWorkerName)) {
+        clearWdLive(id);
         syncWorkerDrawerMeta();
       }
     });
@@ -50211,7 +51238,13 @@
     const switching = !!opts.switching;
     const desktopMode = isDesktopDrawerViewport();
     const dismissAll = !!opts.dismissAll;
-    if (!switching && !opts.immediate && !dismissAll && activeWorkerKey && drawerReturnStack.length > 0) {
+    // Ignore re-entrant non-immediate closes while a close animation is already in flight
+    // (e.g. rapid double-click on × or duplicate SSE end events) so the active glide/slide
+    // completes smoothly instead of snapping straight to hidden (#t24088).
+    if (!opts.immediate && !switching && !activeWorkerKey && !hadWorker && !wdDrawer.hidden && (wdDrawer.classList?.contains("is-closing") || wdDrawer.classList?.contains("is-sheet-closing"))) {
+      return;
+    }
+    if (!switching && !opts.immediate && !dismissAll && !opts.skipReturnPop && activeWorkerKey && drawerReturnStack.length > 0) {
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
@@ -50223,8 +51256,9 @@
     const startOffset = desktopMode && !switching && hadWorker ? captureCollieVisualShift(true, closingW) : 0;
     if (switching) finishDrawerGlide(true);
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const wasPreppingOffscreen = !desktopMode && !!wdDrawer.classList?.contains("is-sheet-prep");
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadWorker && desktopMode && !wdDrawer.hidden;
-    const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && !wdDrawer.hidden;
+    const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && !wdDrawer.hidden && !wasPreppingOffscreen;
 
     disarmInterrupt("worker");
     disarmInterrupt("worker-more");
@@ -50271,12 +51305,13 @@
     wdLastLivePaneId = "";
     if (!desktopCloseAnim && !overlayCloseAnim) {
       clearWdLive(prevWdPane, { keepCache: prevStillLive });
+    } else if (!prevStillLive) {
+      clearWdLive(prevWdPane, { keepPeekNote: true });
     } else {
       wdLastLive = null;
       wdPendingLive = null;
-      if (!prevStillLive) clearWdLive(prevWdPane);
     }
-    if (!overlayCloseAnim && wdGoneEl) wdGoneEl.hidden = true;
+    if (!desktopCloseAnim && !overlayCloseAnim && wdGoneEl) wdGoneEl.hidden = true;
     closeWorkerDrawerStream();
     clearWdScrollRestore();
     activeWorkerKey = null;
@@ -50287,8 +51322,13 @@
     wdTaskTitle = "";
     wdTaskNote = "";
     wdComposerOpen = false;
-    syncWorkerTodoUI(null);
+    if (!desktopCloseAnim && !overlayCloseAnim) {
+      syncWorkerTodoUI(null);
+    } else {
+      setWdTodoOpen(false);
+    }
     if (desktopCloseAnim) {
+      resetDrawerMotion(wdDrawer);
       wdDrawer.style.setProperty("--drawer-close-w", closingW + "px");
       wdDrawer.classList.add("is-closing");
     } else if (overlayCloseAnim) {
@@ -50327,11 +51367,13 @@
       resetDrawerMotion(wdDrawer);
       if (!activeWorkerKey) {
         clearWdLive("", { keepCache: true });
+        syncWorkerTodoUI(null);
         resetWdModel(true);
         if (wdViewerEl) wdViewerEl.dataset.mode = "chat";
         resetWdScreen();
       }
       if (wdGoneEl) wdGoneEl.hidden = true;
+      wdThreadEl?.classList?.remove?.("is-startup-stage");
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;
       if (wdScrim) {
@@ -50349,7 +51391,7 @@
       const targetShift = view === "collie" && $("#v-collie")?.classList?.contains("has-notes") && isWideNotesViewport()
         ? computeCollieShiftPx(280) : 0;
       glided = runDesktopDrawerGlide({ kind: "close", drawerEl: wdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
-      if (!glided) { wdHideTimer = setTimeout(hideNow, 170); if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer; }
+      if (!glided && !wdDrawer.hidden) { wdHideTimer = setTimeout(hideNow, 170); if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer; }
     } else if (overlayCloseAnim) {
       wdHideTimer = playOverlaySheetClose(wdDrawer, wdScrim, hideNow);
     } else {
@@ -50427,18 +51469,18 @@
       if (e?.detail > 0 && typeof wdWidenBtn.blur === "function") wdWidenBtn.blur();
       finishDrawerGlide(true);
       const prevW = _lastWorkerW || _lastDrawerW || drawerDefaultW();
-      const sc = view === "collie" ? viewScroller("collie") : null;
-      const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+      const resizeSnap = captureDrawerResizeSnapshot(wdDrawer);
+      const lockSnap = resizeSnap.lockSnap;
       const appEl = $("#app");
       setUnifiedDrawerWide(!drawerWide, { fromToggle: true });
-      const targetW = unifiedDrawerW();
+      const targetW = unifiedDrawerW(resizeSnap.sideW);
       const stageKind = targetW > prevW + 1 ? "widen" : (targetW < prevW - 1 ? "narrow" : "");
       const preStaged = stageKind ? preStageDesktopDrawer(appEl, stageKind, prevW, targetW) : "";
-      applyWorkerWidth();
-      const nextW = _lastWorkerW || _lastDrawerW || drawerDefaultW();
+      applyWorkerWidth(resizeSnap.sideW);
+      const nextW = _lastWorkerW || _lastDrawerW || drawerDefaultW(resizeSnap.sideW);
       let glided = false;
-      if (nextW > prevW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: wdDrawer, fromW: prevW, toW: nextW, lockSnap });
-      else if (nextW < prevW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: wdDrawer, fromW: prevW, toW: nextW, lockSnap });
+      if (nextW > prevW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: wdDrawer, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
+      else if (nextW < prevW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: wdDrawer, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
       if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
       if (curWdMode() === "screen" && !isLayoutGliding()) requestAnimationFrame(() => fitWdTerm());
       if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
@@ -57399,7 +58441,7 @@
       el._settingsSig = "";
       el._devSig = "";
     };
-    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#collie-threads-list"]) {
+    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#np-plans-list", "#np-plans-groups", "#collie-threads-list"]) {
       clearCache(sel);
     }
     $$("select").forEach((s) => { s._html = ""; });

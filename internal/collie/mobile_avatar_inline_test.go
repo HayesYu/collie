@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -13,7 +12,7 @@ func TestMobileCollieAvatarInlineLayoutContract(t *testing.T) {
 
 	root := filepath.Join("..", "..")
 	for _, rel := range []string{"web/app.css", "docs/demo/app.css"} {
-		raw, err := os.ReadFile(filepath.Join(root, rel))
+		raw, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}

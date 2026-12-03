@@ -886,7 +886,7 @@ func TestLocalPluginViewWebProxyURLAndFrontendContract(t *testing.T) {
 	// Frontend sync contract for web/app.js and docs/demo/app.js.
 	root := filepath.Join("..", "..")
 	for _, rel := range []string{"web/app.js", "docs/demo/app.js"} {
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}

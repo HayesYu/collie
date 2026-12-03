@@ -16,8 +16,8 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
@@ -218,21 +218,25 @@ const expose = [
 vm.runInNewContext(appSrc.replace(marker, expose), ctx, { filename: "web/app.js" });
 const T = ctx.__dw;
 
-// ─── 2a. Clear width separation across 1281 / 1440 / 1600 / 1920 desktop viewports ───
-for (const [vw, sideW, wantDefault, wantWideMin, wantWideMax] of [
-  [1281, 300, 440, 650, 670],
-  [1440, 300, 490, 750, 790],
-  [1600, 300, 540, 840, 890],
-  [1920, 300, 540, 1000, 1070],
+// ─── 2a. Clear 50:50 remaining-space width separation across 1281 / 1440 / 1600 / 1920 desktop viewports (#t24295) ───
+for (const [vw, sideW, wantDefault, wantWide] of [
+  [1281, 300, 440, 540],
+  [1440, 300, 490, 570],
+  [1600, 300, 540, 650],
+  [1920, 300, 540, 810],
 ]) {
   ctx.innerWidth = vw;
   getEl(".side").offsetWidth = sideW;
   const defW = T.drawerDefaultW();
   const wideW = T.drawerWideW();
+  const avail = vw - sideW;
   assert.equal(defW, wantDefault, vw + "px default width");
-  assert.ok(wideW >= wantWideMin && wideW <= wantWideMax, vw + "px wide width=" + wideW + " must sit comfortably around 52-56% vw");
-  assert.ok(wideW - defW >= 220, vw + "px wide-vs-default delta must be >=220px (got " + (wideW - defW) + ")");
-  assert.ok(vw - sideW - wideW >= 320, vw + "px leaves >=320px for left main chat");
+  assert.equal(wideW, wantWide, vw + "px wide width=" + wideW + " must split remaining space 50:50 (floor 540px)");
+  assert.ok(wideW - defW >= 80, vw + "px wide-vs-default delta must be >=80px (got " + (wideW - defW) + ")");
+  assert.ok(avail - wideW >= 320, vw + "px leaves >=320px for left main chat");
+  if (avail * 0.5 >= 540) {
+    assert.ok(Math.abs((avail - wideW) - wideW) <= 1, vw + "px expanded sidebar splits main:drawer symmetrically 50:50");
+  }
 }
 
 // ─── 2b. Stale/oversized localStorage.drawerW (e.g. 795px from prior grip drag) cannot collapse widen delta ───
@@ -260,11 +264,11 @@ T.store.set("drawerW", 795);
 T.openWorkerDrawer({ worker: "fix-nits" });
 const wdWiden = getEl("#wd-widen");
 const wBefore = parseInt(getEl("#app").style.getPropertyValue("--drawer-w"), 10);
-// Pointer click widen -> blurs button, widens to 778px
+// Pointer click widen -> blurs button, widens to 570px (exact 50:50 of 1140px avail)
 wdWiden.dispatch("click", { detail: 1 });
 const wWide = parseInt(getEl("#app").style.getPropertyValue("--drawer-w"), 10);
-assert.equal(wWide, 778, "clicking widen expands worker drawer to 778px at 1440px");
-assert.ok(wWide - wBefore >= 160, "widening moves cleanly by >=160px even with stale drawerW");
+assert.equal(wWide, 570, "clicking widen expands worker drawer to 570px (50:50 split) at 1440px");
+assert.ok(wWide - wBefore >= 80, "widening moves cleanly by >=80px even with stale drawerW");
 assert.equal(wdWiden.blurCount, 1, "pointer click releases focus so no sticky focus box remains");
 assert.equal(wdWiden.getAttribute("aria-pressed"), "true");
 
@@ -276,9 +280,9 @@ assert.equal(wdWiden.blurCount, 1, "keyboard activation does not blur button");
 assert.equal(wdWiden.getAttribute("aria-pressed"), "false");
 
 // Zero-movement pointer click on #wd-grip must NOT poison drawerW
-wdWiden.dispatch("click", { detail: 1 }); // widen back to 778
+wdWiden.dispatch("click", { detail: 1 }); // widen back to 570
 const wdGrip = getEl("#wd-grip");
-wdGrip.dispatch("pointerdown", { pointerId: 9, clientX: 1440 - 778 });
+wdGrip.dispatch("pointerdown", { pointerId: 9, clientX: 1440 - 570 });
 wdGrip.dispatch("pointerup", { pointerId: 9 });
 assert.equal(T.store.get("drawerW", 0), 0, "zero-movement click on #wd-grip does not write wide width into drawerW");
 assert.equal(wdWiden.getAttribute("aria-pressed"), "true");

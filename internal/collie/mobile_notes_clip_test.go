@@ -15,7 +15,7 @@ func TestWebMobileNotesClipAndTextSizeAdjustContracts(t *testing.T) {
 const fs = require("fs");
 const assert = require("assert");
 
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
 
 for (const [name, src] of [

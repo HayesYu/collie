@@ -10,6 +10,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,7 +38,6 @@ const (
 	feishuMaxMemoryOrigins         = 1000
 	feishuMaxPersistedOrigins      = 4000
 	feishuOriginPruneInterval      = 100
-	feishuReactionEmoji            = "OK"
 	feishuGroupFeedbackTag         = "[群只读反馈 · 仅调研出建议，严禁未经确认直接执行或向群内回复]"
 	feishuSenderCacheTTL           = time.Hour
 	feishuMaxSenderCache           = 256
@@ -66,6 +66,17 @@ var (
 	feishuInFlightParentWait    = 20 * time.Second
 	feishuParentReorderWindow   = 10 * time.Second
 	feishuParentReorderWait     = 600 * time.Millisecond
+
+	// Official Feishu reaction emoji_type codes (case-sensitive, per
+	// open.feishu.cn im-v1/message-reaction/emojis-introduce), shared by DM
+	// and feedback-group @mentions.
+	feishuReactionEmojis = []string{
+		"OK",
+		"Get",
+		"OnIt",
+		"SALUTE",
+		"Typing",
+	}
 )
 
 // FeishuConfig holds the non-sensitive settings for Feishu/Lark WebSocket mode.
@@ -908,8 +919,10 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 		senderLabel, senderFrom, senderName := f.resolveSenderIdentity(ctx, client, senderOpenID)
 		f.recordFeedbackEvent(time.Now())
 		f.recordFeedbackMessage(messageID, chatID, senderOpenID, senderName)
+		accepted := true
 		if sink != nil {
-			if _, err := sink.EmitEvent(ctx, ExternalEvent{
+			var err error
+			accepted, err = sink.EmitEvent(ctx, ExternalEvent{
 				Source:   feishuKind,
 				DedupKey: eventID,
 				Thread:   mainThread,
@@ -918,11 +931,17 @@ func (f *FeishuAdapter) handleMessageReceive(ctx context.Context, event *larkim.
 				Ref:      chatID,
 				Action:   "respond",
 				Target:   routerName,
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
 		}
-		// Never record group route, bind origin, react, or auto-reply into the feedback group.
+		// Async lightweight emoji reaction so group members know Collie received
+		// their @mention, while never recording group route, binding origin, or
+		// auto-replying into the feedback group.
+		if accepted && client != nil && messageID != "" {
+			go f.addReceivedReaction(client, messageID)
+		}
 		return nil
 	}
 
@@ -3646,13 +3665,20 @@ func (f *FeishuAdapter) saveFeishuResourceStream(reader io.Reader, resourceType,
 	return dst, nil
 }
 
+func pickFeishuReactionEmoji() string {
+	if len(feishuReactionEmojis) == 0 {
+		return "OK"
+	}
+	return feishuReactionEmojis[rand.IntN(len(feishuReactionEmojis))]
+}
+
 func (f *FeishuAdapter) addReceivedReaction(client *larksdk.Client, messageID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	req := larkim.NewCreateMessageReactionReqBuilder().
 		MessageId(messageID).
 		Body(larkim.NewCreateMessageReactionReqBodyBuilder().
-			ReactionType(larkim.NewEmojiBuilder().EmojiType(feishuReactionEmoji).Build()).
+			ReactionType(larkim.NewEmojiBuilder().EmojiType(pickFeishuReactionEmoji()).Build()).
 			Build()).
 		Build()
 	_, _ = client.Im.V1.MessageReaction.Create(ctx, req)
@@ -3715,6 +3741,9 @@ func (f *FeishuAdapter) handleCardAction(ctx context.Context, event *larkcallbac
 		}
 		if cleanTopic(entryCopy.Topic) == "" {
 			entryCopy.Topic = f.sp.effectiveEntryTopicDisplayLocked(entry)
+		}
+		if strings.TrimSpace(entryCopy.feishuWorkerLabel) == "" {
+			entryCopy.feishuWorkerLabel = f.sp.effectiveEntryWorkerLabelLocked(entry)
 		}
 	}
 	alreadyDismissed := f.sp.st.Dismissed[entryID] || (entry != nil && entry.Pick != nil && entry.Pick.State != PickStateReceded)
@@ -4661,11 +4690,27 @@ func (f *FeishuAdapter) SendReply(ctx context.Context, e *Entry, link string) (O
 		cp.suppressFeishuMention = true
 		e = &cp
 	}
-	if cleanTopic(e.Topic) == "" && f.sp != nil {
-		if tp := f.sp.effectiveEntryTopicDisplay(e); tp != "" {
-			cp := *e
-			cp.Topic = tp
-			e = &cp
+	if f.sp != nil {
+		needTopic := cleanTopic(e.Topic) == ""
+		needWorkerLabel := strings.TrimSpace(e.feishuWorkerLabel) == ""
+		if needTopic || needWorkerLabel {
+			var tp, wl string
+			if needTopic {
+				tp = f.sp.effectiveEntryTopicDisplay(e)
+			}
+			if needWorkerLabel {
+				wl = f.sp.effectiveEntryWorkerLabel(e)
+			}
+			if tp != "" || wl != "" {
+				cp := *e
+				if tp != "" {
+					cp.Topic = tp
+				}
+				if wl != "" {
+					cp.feishuWorkerLabel = wl
+				}
+				e = &cp
+			}
 		}
 	}
 	card := buildFeishuEntryCardWithMention(e, link, "", target.mentionOpenID)
@@ -4709,6 +4754,12 @@ func (f *FeishuAdapter) SendNotices(ctx context.Context, ns []notice, link strin
 			if cleanTopic(cp.Topic) == "" {
 				cp.Topic = cleanTopic(ns[0].topic)
 			}
+			if strings.TrimSpace(cp.feishuWorkerLabel) == "" {
+				cp.feishuWorkerLabel = f.sp.effectiveEntryWorkerLabelLocked(e)
+			}
+			if strings.TrimSpace(cp.feishuWorkerLabel) == "" {
+				cp.feishuWorkerLabel = cleanWorkerLabel(ns[0].workerLabel)
+			}
 		}
 		f.sp.mu.Unlock()
 		if e != nil {
@@ -4732,7 +4783,7 @@ func (f *FeishuAdapter) SendNotices(ctx context.Context, ns []notice, link strin
 	if f.sp != nil {
 		needsLookup := false
 		for _, n := range ns {
-			if cleanTopic(n.topic) == "" && n.entryID != "" {
+			if n.entryID != "" && (cleanTopic(n.topic) == "" || strings.TrimSpace(n.workerLabel) == "") {
 				needsLookup = true
 				break
 			}
@@ -4741,9 +4792,15 @@ func (f *FeishuAdapter) SendNotices(ctx context.Context, ns []notice, link strin
 			enriched := append([]notice(nil), ns...)
 			f.sp.mu.Lock()
 			for i := range enriched {
-				if cleanTopic(enriched[i].topic) == "" && enriched[i].entryID != "" {
-					if e := f.sp.findEntryLocked(enriched[i].entryID); e != nil {
+				if enriched[i].entryID == "" {
+					continue
+				}
+				if e := f.sp.findEntryLocked(enriched[i].entryID); e != nil {
+					if cleanTopic(enriched[i].topic) == "" {
 						enriched[i].topic = f.sp.effectiveEntryTopicDisplayLocked(e)
+					}
+					if strings.TrimSpace(enriched[i].workerLabel) == "" {
+						enriched[i].workerLabel = f.sp.effectiveEntryWorkerLabelLocked(e)
 					}
 				}
 			}
@@ -4793,6 +4850,9 @@ func (f *FeishuAdapter) SyncResolved(ctx context.Context, receipt OutboundReceip
 				if cleanTopic(cp.Topic) == "" {
 					cp.Topic = f.sp.effectiveEntryTopicDisplayLocked(e)
 				}
+				if strings.TrimSpace(cp.feishuWorkerLabel) == "" {
+					cp.feishuWorkerLabel = f.sp.effectiveEntryWorkerLabelLocked(e)
+				}
 				entry = &cp
 			}
 			f.sp.mu.Unlock()
@@ -4805,7 +4865,7 @@ func (f *FeishuAdapter) SyncResolved(ctx context.Context, receipt OutboundReceip
 	if entry != nil {
 		card = buildFeishuEntryCard(entry, f.jumpLink(), summary)
 	} else {
-		card = buildFeishuNoticeCard("Collie · 已处理", "grey", "✓ "+summary, f.jumpLink())
+		card = buildFeishuNoticeCard("已处理", "grey", "✓ "+summary, f.jumpLink())
 	}
 	cardJSON, err := marshalCardJSON(card)
 	if err != nil {
@@ -5161,11 +5221,11 @@ func buildFeishuEntryCardWithMention(e *Entry, link, resolvedSummary, mentionOpe
 	title, color := "Collie", "default"
 	switch {
 	case resolvedSummary != "":
-		title, color = "Collie · 已处理", "grey"
+		title, color = "已处理", "grey"
 	case needsAction:
-		title, color = "Collie · 需要你", "orange"
+		title, color = "需要你", "orange"
 	case e.Tone == "error":
-		title, color = "Collie · 出错了", "red"
+		title, color = "出错了", "red"
 	}
 
 	mentionTag := ""
@@ -5242,14 +5302,24 @@ func buildFeishuEntryCardWithMention(e *Entry, link, resolvedSummary, mentionOpe
 	}
 	els = appendLarkFooter(els)
 
-	summary := cardSummary([]notice{{tone: e.Tone, text: e.Text, options: opts, check: e.Check}})
+	entryNotice := notice{
+		tone:        e.Tone,
+		text:        e.Text,
+		topic:       e.Topic,
+		workerLabel: e.feishuWorkerLabel,
+		re:          e.Re,
+		options:     opts,
+		check:       e.Check,
+	}
+	summary := cardSummary([]notice{entryNotice})
+	headerTitle, headerSubtitle := feishuCardHeaderFields([]notice{entryNotice}, title, color)
 	return map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{
 			"update_multi": true,
 			"summary":      map[string]string{"content": clip(summary, 60)},
 		},
-		"header": buildFeishuCardHeader(title, color, e.Topic),
+		"header": buildFeishuCardHeader(headerTitle, color, headerSubtitle),
 		"body":   map[string]any{"elements": els},
 	}
 }

@@ -118,7 +118,7 @@ async function flushMicrotasks(n = 8) {
 }
 
 async function runSuite(bundlePath) {
-  const appSrc = fs.readFileSync(bundlePath, "utf8");
+  const appSrc = require("./scripts/web-bundle.cjs").readWebAsset(bundlePath);
   const bySel = new Map();
   function getEl(sel) {
     if (!bySel.has(sel)) {

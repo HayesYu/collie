@@ -302,7 +302,7 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 function makeClassList(onChange) {
   const set = new Set();

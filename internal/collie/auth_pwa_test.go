@@ -6,7 +6,6 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -347,7 +346,7 @@ func TestPWAAssetsUnauthenticated(t *testing.T) {
 
 func TestPWAFrontendRecoveryAndAvatarContract(t *testing.T) {
 	t.Parallel()
-	cssBytes, err := os.ReadFile(filepath.Join("..", "..", "web", "app.css"))
+	cssBytes, err := readWebBundleFile(filepath.Join("..", "..", "web", "app.css"))
 	if err != nil {
 		t.Fatalf("read web/app.css: %v", err)
 	}
@@ -372,7 +371,7 @@ func TestPWAFrontendRecoveryAndAvatarContract(t *testing.T) {
 		t.Fatalf("web/app.css still contains legacy dashed .dot.waiting ring")
 	}
 
-	jsBytes, err := os.ReadFile(filepath.Join("..", "..", "web", "app.js"))
+	jsBytes, err := readWebBundleFile(filepath.Join("..", "..", "web", "app.js"))
 	if err != nil {
 		t.Fatalf("read web/app.js: %v", err)
 	}
@@ -397,10 +396,11 @@ func TestPWAFrontendRecoveryAndAvatarContract(t *testing.T) {
 	// Execute real app.js auth/recovery helpers in a lightweight Node harness.
 	script := `
 const fs = require("fs");
+const path = require("path");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync(process.argv[1], "utf8");
+const appSrc = require(path.resolve(path.dirname(process.argv[1]), "..", "scripts/web-bundle.cjs")).readWebAsset(process.argv[1]);
 const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "boot marker present");
 const instrumented = appSrc.replace(

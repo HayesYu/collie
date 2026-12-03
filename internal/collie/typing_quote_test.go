@@ -142,8 +142,8 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync(path.join(process.argv[1], "web", "app.js"), "utf8");
-const cssSrc = fs.readFileSync(path.join(process.argv[1], "web", "app.css"), "utf8");
+const appSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppJS(process.argv[1]);
+const cssSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppCSS(process.argv[1]);
 const htmlSrc = fs.readFileSync(path.join(process.argv[1], "web", "index.html"), "utf8");
 
 // Contract checks for HTML/CSS layout & responsive constraints.
@@ -972,11 +972,11 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.equal(tdWiden.title, "拓宽抽屉");
   assert.equal(appEl.classList.contains("thread-wide"), false);
 
-  // Click widen -> targets ~54% viewport width (778px at 1440px), keeping comfortable main chat column, persists to localStorage.
+  // Click widen -> splits remaining desktop space 50:50 ((1440 - 260) * 0.50 = 590px), keeping symmetric 50:50 main chat column, persists to localStorage.
   tdWiden.dispatch("click");
   const wideW = parseInt(tdDrawerEl.style.getPropertyValue("--thread-w"), 10);
-  assert.equal(wideW, 778, "widened drawer targets ~54% viewport width (1440 * 0.54 = 778, got " + wideW + ")");
-  assert.equal(1440 - 260 - wideW, 402, "main chat keeps comfortable left column width");
+  assert.equal(wideW, 590, "widened drawer splits remaining space 50:50 ((1440 - 260) * 0.50 = 590, got " + wideW + ")");
+  assert.equal(1440 - 260 - wideW, 590, "main chat keeps symmetric 50:50 left column width");
   assert.equal(doc.documentElement.style.getPropertyValue("--thread-w"), "", "widening must NOT touch <html> style");
   assert.equal(tdWiden.getAttribute("aria-pressed"), "true");
   assert.equal(tdWiden.title, "还原宽度");
@@ -999,19 +999,19 @@ const mkEntry = (n, role, text, extra = {}) => ({
   ctx.innerWidth = 1440;
   getEl(".side").offsetWidth = 260;
   for (const fn of (winListeners.get("resize") || [])) fn();
-  assert.equal(parseInt(tdDrawerEl.style.getPropertyValue("--thread-w"), 10), 778, "resizing back restores ~54% viewport wide width");
+  assert.equal(parseInt(tdDrawerEl.style.getPropertyValue("--thread-w"), 10), 590, "resizing back restores 50:50 remaining-space wide width");
 
   // Dragging .td-grip in wide mode stays wide smoothly without jumping, and dragging narrower cleanly restores normal mode.
   const tdGrip = getEl("#td-grip");
   tdGrip.setPointerCapture = () => {};
-  tdGrip.dispatch("pointerdown", { pointerId: 1, clientX: 1440 - 778 });
-  tdGrip.dispatch("pointermove", { pointerId: 1, clientX: 1440 - 828 });
+  tdGrip.dispatch("pointerdown", { pointerId: 1, clientX: 1440 - 590 });
+  tdGrip.dispatch("pointermove", { pointerId: 1, clientX: 1440 - 640 });
   tdGrip.dispatch("pointerup", { pointerId: 1 });
-  assert.equal(parseInt(tdDrawerEl.style.getPropertyValue("--thread-w"), 10), 828, "dragging wider keeps exact width without jumping");
+  assert.equal(parseInt(tdDrawerEl.style.getPropertyValue("--thread-w"), 10), 640, "dragging wider keeps exact width without jumping");
   assert.equal(appEl.classList.contains("thread-wide"), true, "dragging wider keeps wide state active");
   assert.equal(storage.get("collie.threadWide"), "true");
 
-  tdGrip.dispatch("pointerdown", { pointerId: 2, clientX: 1440 - 828 });
+  tdGrip.dispatch("pointerdown", { pointerId: 2, clientX: 1440 - 640 });
   tdGrip.dispatch("pointermove", { pointerId: 2, clientX: 1440 - 440 });
   tdGrip.dispatch("pointerup", { pointerId: 2 });
   assert.equal(parseInt(tdDrawerEl.style.getPropertyValue("--thread-w"), 10), 440, "dragging narrower keeps exact width without jumping");

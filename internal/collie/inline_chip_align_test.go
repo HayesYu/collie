@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -15,7 +14,7 @@ func TestInlineChipBaselineAlignmentContracts(t *testing.T) {
 		rel := rel
 		t.Run(rel, func(t *testing.T) {
 			t.Parallel()
-			raw, err := os.ReadFile(filepath.Join(root, rel))
+			raw, err := readWebBundleFile(filepath.Join(root, rel))
 			if err != nil {
 				t.Fatalf("read %s: %v", rel, err)
 			}

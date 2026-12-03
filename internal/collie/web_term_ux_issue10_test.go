@@ -20,7 +20,7 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync(path.join(process.argv[1], "web", "app.js"), "utf8");
+const appSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppJS(process.argv[1]);
 
 class DomNode {
   constructor(tag = "DIV", id = "") {

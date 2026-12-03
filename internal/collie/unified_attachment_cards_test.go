@@ -21,8 +21,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = process.argv[1];
-const appSrc = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
-const cssSrc = fs.readFileSync(path.join(root, "web/app.css"), "utf8");
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
+const cssSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppCSS(root);
 const i18nSrc = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
 
 // 1. Static CSS & i18n contracts
@@ -381,7 +381,7 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__att = { setView: (v) => { view = v; }, setSup: (s) => { sup = normSup(s); }, renderSuper, parseUserParts, renderUserAttachments, userText, renderEntryArtifacts, extractEntryArtifacts, hydrateVideoEl, observeVideos, degradeVideoCard, failedMediaVideos, clearMediaVideoFailed, videoDims, openFile, threadEntryPlainText };\n})();"
+  "  globalThis.__att = { setView: (v) => { view = v; }, setSup: (s) => { sup = normSup(s); }, renderSuper, parseUserParts, renderUserAttachments, userText, renderEntryArtifacts, extractEntryArtifacts, hydrateVideoEl, observeVideos, degradeVideoCard, failedMediaVideos, clearMediaVideoFailed, videoDims, openFile, openWideFile, probeVideoFile, downloadCurFile, setHubs: (value) => { hubs = value; }, threadEntryPlainText };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 bootFinished = true;
@@ -549,6 +549,75 @@ async function main() {
   assert.ok(calls[0].url.includes("as=video"), "HEAD probe targets as=video");
   assert.equal(fvNameEl.textContent, "ui-flow.mp4", "file drawer title strips 6-hex upload prefix");
   assert.ok(fvBodyEl.innerHTML.includes('<div class="fv-video"><video class="att-video-el" controls playsinline'), "file drawer renders inline video player");
+
+  const requestedPath = "~/clips/large.mp4";
+  const resolvedPath = "/workspace/project/clips/large.mp4";
+  fetchHandler = async () => ({
+    ok: false, status: 413,
+    headers: new Headers({ "X-File-Size": String(101 << 20), "X-Collie-Resolved-Path": encodeURIComponent(resolvedPath) }),
+  });
+  const downloads = [];
+  doc.createElement = (tag) => {
+    const el = makeEl(tag);
+    if (tag === "a") el.click = () => downloads.push(el.href);
+    return el;
+  };
+  await A.openFile(requestedPath);
+  A.setView("file");
+  await A.openWideFile(new URLSearchParams({ path: requestedPath }).toString());
+  for (const prefix of ["fv", "rv"]) {
+    assert.ok(getById(prefix + "-body").innerHTML.includes("100 MB"), "show the preview limit");
+    const button = getById(prefix + "-dl");
+    assert.equal(button.hidden, false, "offer Download for the oversized video");
+    button.dispatchEvent({ type: "click" });
+  }
+  const downloadURL = "/api/file?path=" + encodeURIComponent(resolvedPath) + "&download=1";
+  assert.deepEqual(downloads, [downloadURL, downloadURL], "both viewers download the resolved original");
+
+  A.setHubs([{ key: "other", url: "https://test.invalid", token: "test-token" }]);
+  const machine = "!other";
+  // Older hubs can omit the size on a 413. Both views must still point to the hosting hub.
+  fetchHandler = async () => new Response(null, { status: 413 });
+  A.setView("collie");
+  await A.openFile(requestedPath, { machine });
+  A.setView("file");
+  await A.openWideFile(new URLSearchParams({ path: requestedPath, machine }).toString());
+  for (const prefix of ["fv", "rv"]) {
+    assert.equal(getById(prefix + "-dl").hidden, true);
+    assert.ok(getById(prefix + "-body").innerHTML.includes("Hub"));
+  }
+  const malformedPath = "~/clips/100%.mp4";
+  fetchHandler = async () => new Response(null, { headers: { "X-File-Path": malformedPath, "Content-Length": "unknown" } });
+  const probe = await A.probeVideoFile(requestedPath, [machine]);
+  assert.equal(probe.path, malformedPath);
+  assert.equal(probe.size, 0);
+
+  const remoteVideo = { reqPath: requestedPath, kind: "video", machine, size: 101 << 20 };
+  let requests = 0;
+  fetchHandler = async () => { requests++; return new Response("small"); };
+  await A.downloadCurFile(remoteVideo);
+  assert.equal(requests, 0, "known oversized cross-hub video is rejected before fetch");
+  const small = { ...remoteVideo, size: 5 };
+  await A.downloadCurFile(small);
+  assert.equal(requests, 1);
+  assert.equal(downloads[2], "blob:test/1", "a small cross-hub download still works");
+
+  // A stale HEAD or missing length must not let a large body turn into a Blob.
+  const chunk = new Uint8Array(1 << 20);
+  for (const advertised of [true, false]) {
+    let cancelled = false, sent = 0;
+    fetchHandler = async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (sent++ === 103) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel() { cancelled = true; },
+    }), { headers: advertised ? { "Content-Length": String(101 << 20) } : {} });
+    await A.downloadCurFile(small);
+    assert.ok(cancelled, "cancel the oversized body even if the original probe was small");
+    if (advertised) assert.ok(sent <= 1, "reject oversized headers before consuming the body");
+    assert.equal(downloads.length, 3, "do not save a truncated or oversized Blob");
+  }
 
   console.log("ALL_UNIFIED_ATTACHMENT_CARD_TESTS_PASSED");
 }

@@ -456,7 +456,7 @@ const vm = require("node:vm");
 
 const root = process.argv[1];
 const i18nSrc = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
-const appSrc = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 const demoAppSrc = fs.readFileSync(path.join(root, "docs/demo/app.js"), "utf8");
 
 for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {

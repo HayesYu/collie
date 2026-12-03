@@ -2,11 +2,13 @@ package collie
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -340,6 +342,79 @@ func TestReadFileDownloadFullUntruncatedAndCrossMachine(t *testing.T) {
 	if exp := corsDL.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(exp, "Content-Disposition") {
 		t.Fatalf("Access-Control-Expose-Headers = %q, want Content-Disposition", exp)
 	}
+	t.Run("oversized video originals", func(t *testing.T) {
+		const size = fileVideoMax + 16384
+		const tail = "end of original"
+		for _, name := range []string{filepath.Join(hubHome, "local.mp4"), filepath.Join(nodeHome, "remote.MOV"), filepath.Join(hubHome, "large.bin")} {
+			f, err := os.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.WriteAt([]byte(tail), size-int64(len(tail)))
+			f.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rec := get("/api/file?path=~/large.bin&download=1", nil); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("large binary download status = %d", rec.Code)
+		}
+		hub := httptest.NewServer(handler)
+		defer hub.Close()
+		t.Run("resolved path must match the requested video type", func(t *testing.T) {
+			project := filepath.Join(hubHome, "project")
+			if err := os.Mkdir(project, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(filepath.Join(hubHome, "local.mp4"), filepath.Join(project, "clip.mp4")); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"missing.bin", "missing.mov"} {
+				q := url.Values{"path": {"~/" + name}, "cwd": {"~"}, "rel": {"clip.mp4"}, "download": {"1"}}
+				req, err := http.NewRequest(http.MethodGet, hub.URL+"/api/file?"+q.Encode(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.AddCookie(&http.Cookie{Name: cookieName, Value: "secret-tok"})
+				resp, err := hub.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusRequestEntityTooLarge || resp.Header.Get("X-Collie-Resolved-Path") == "" {
+					t.Errorf("%s resolving to clip.mp4: status %d, resolved %q", name, resp.StatusCode, resp.Header.Get("X-Collie-Resolved-Path"))
+				}
+			}
+		})
+		for _, q := range []string{"path=~/local.mp4", "path=~/remote.MOV&machine=mac", "path=~/remote.MOV"} {
+			t.Run(q, func(t *testing.T) {
+				rec := get("/api/file?as=video&"+q, nil)
+				if rec.Code != http.StatusRequestEntityTooLarge || rec.Header().Get("X-File-Size") != strconv.Itoa(size) {
+					t.Errorf("oversized preview status = %d, size = %q", rec.Code, rec.Header().Get("X-File-Size"))
+				}
+				req, err := http.NewRequest(http.MethodGet, hub.URL+"/api/file?download=1&"+q, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.AddCookie(&http.Cookie{Name: cookieName, Value: "secret-tok"})
+				resp, err := hub.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || resp.ContentLength != size || !strings.HasPrefix(resp.Header.Get("Content-Disposition"), "attachment;") {
+					t.Fatalf("download status = %d, length = %d, disposition = %q", resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Disposition"))
+				}
+				if _, err := io.CopyN(io.Discard, resp.Body, size-int64(len(tail))); err != nil {
+					t.Fatal(err)
+				}
+				end, err := io.ReadAll(resp.Body)
+				if err != nil || string(end) != tail {
+					t.Fatalf("download tail = %q, err = %v", end, err)
+				}
+			})
+		}
+	})
 }
 
 func TestAttachmentDispositionSanitizesQuotesAndCRLF(t *testing.T) {

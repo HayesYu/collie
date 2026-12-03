@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,7 +23,7 @@ func TestSidebarPlanAContract(t *testing.T) {
 	}
 	root := filepath.Join("..", "..")
 	readRepo := func(rel string) string {
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
@@ -131,7 +130,7 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "app.js keeps the boot tail marker");
@@ -446,7 +445,7 @@ console.log("OK: sidebar Plan A contract (three-state herd, recent paging/persis
 // Plan A contract (kept as a tiny helper so the test body stays declarative).
 func scriptAppSource(t *testing.T, root string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(root, "web", "app.js"))
+	b, err := readWebBundleFile(filepath.Join(root, "web", "app.js"))
 	if err != nil {
 		t.Fatalf("read web/app.js: %v", err)
 	}

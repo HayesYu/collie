@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -204,6 +203,7 @@ func TestRouterQuotaExhaustedSkipsRetriesWhileTransient503Retries(t *testing.T) 
 	t.Run("transient 503 enters normal retry loop", func(t *testing.T) {
 		screen503 := "reply with collie reply if needed.\nAPI Error: 503 Service Unavailable\n❯ \n"
 		_, sp, _, _ := newQuotaFallbackTestEnv(t, screen503)
+		t.Cleanup(sp.cancelRouterRetry)
 		sp.mu.Lock()
 		sp.st.Settings.RouterKind = "antigravity"
 		sp.st.Settings.RouterModel = "claude-opus-4-6-thinking"
@@ -214,6 +214,7 @@ func TestRouterQuotaExhaustedSkipsRetriesWhileTransient503Retries(t *testing.T) 
 
 		sp.mu.Lock()
 		retries := sp.routerRetries
+		retrying := sp.routerRetrying
 		entries := append([]*Entry(nil), sp.st.Entries...)
 		rErr := sp.routerErr
 		sp.mu.Unlock()
@@ -221,11 +222,14 @@ func TestRouterQuotaExhaustedSkipsRetriesWhileTransient503Retries(t *testing.T) 
 		if retries != 1 {
 			t.Fatalf("transient 503 routerRetries = %d, want 1", retries)
 		}
+		if !retrying {
+			t.Fatal("transient 503 should schedule a silent automatic retry")
+		}
 		if rErr != nil {
 			t.Fatalf("transient 503 should not fail hard on first attempt, got %+v", rErr)
 		}
-		if len(entries) == 0 || !strings.Contains(entries[len(entries)-1].Text, "自动重试") {
-			t.Fatalf("transient 503 should emit retry notice, got %+v", entries)
+		if len(entries) != 0 {
+			t.Fatalf("transient 503 first retry must stay silent without persisting raw error events, got %+v", entries)
 		}
 	})
 
@@ -770,7 +774,7 @@ func TestRouterQuotaFallbackFrontendI18nDemoAndCleanRoom(t *testing.T) {
 
 	root := filepath.Join("..", "..")
 	read := func(rel string) string {
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
@@ -871,7 +875,7 @@ assert.strictEqual(I.localizeEventText("切到 Codex", "en"), "Switch to Codex")
 assert.strictEqual(I.localizeEventText("切到 Claude 默认模型", "en"), "Switch to Claude default model");
 
 // Extract and verify fallback encoder/decoder + settings HTML contract from web/app.js.
-const appSrc = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 const mStart = appSrc.indexOf('const ROUTER_FALLBACK_SEP = "|";');
 const mEnd = appSrc.indexOf("  function engineOverridesSectionHTML(", mStart);
 assert.ok(mStart > 0 && mEnd > mStart, "could not locate fallback helpers block in web/app.js");

@@ -1803,7 +1803,7 @@ func readCodexRolloutRateLimits(codexHome string) (*codexRateLimitsRaw, time.Tim
 		return nil, time.Time{}, false
 	}
 	sessionsRoot := filepath.Join(codexHome, "sessions")
-	if !isDir(sessionsRoot) {
+	if tccPermGuard.isDenied(sessionsRoot) {
 		return nil, time.Time{}, false
 	}
 	type cand struct {
@@ -1812,7 +1812,7 @@ func readCodexRolloutRateLimits(codexHome string) (*codexRateLimitsRaw, time.Tim
 		size int64
 	}
 	var files []cand
-	_ = filepath.WalkDir(sessionsRoot, func(p string, d os.DirEntry, err error) error {
+	_ = tccPermGuard.walkDir(sessionsRoot, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -1839,7 +1839,7 @@ func readCodexRolloutRateLimits(codexHome string) (*codexRateLimitsRaw, time.Tim
 }
 
 func parseCodexRolloutFileRateLimits(path string, size int64, mod time.Time) (*codexRateLimitsRaw, time.Time, bool) {
-	f, err := os.Open(path)
+	f, err := tccPermGuard.open(path)
 	if err != nil {
 		return nil, time.Time{}, false
 	}
@@ -2121,7 +2121,7 @@ func scanClaudeRecentRateLimitNote(configDir string, now time.Time) string {
 		return ""
 	}
 	projectsDir := filepath.Join(configDir, "projects")
-	if !isDir(projectsDir) {
+	if tccPermGuard.isDenied(projectsDir) {
 		return ""
 	}
 	cutoff := now.Add(-5 * time.Hour)
@@ -2131,7 +2131,7 @@ func scanClaudeRecentRateLimitNote(configDir string, now time.Time) string {
 		size int64
 	}
 	var files []cand
-	_ = filepath.WalkDir(projectsDir, func(p string, d os.DirEntry, err error) error {
+	_ = tccPermGuard.walkDir(projectsDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
 			return nil
 		}
@@ -2154,7 +2154,7 @@ func scanClaudeRecentRateLimitNote(configDir string, now time.Time) string {
 }
 
 func extractClaudeLimitFromTranscript(path string, size int64) string {
-	f, err := os.Open(path)
+	f, err := tccPermGuard.open(path)
 	if err != nil {
 		return ""
 	}

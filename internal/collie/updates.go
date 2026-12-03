@@ -690,7 +690,7 @@ func (sp *Super) tryReserveHubRestart(ctx context.Context) (func(), bool, string
 	case sp.handover != nil:
 		sp.mu.Unlock()
 		return nil, false, "Collie 正在交接会话记忆，为避免中断，请稍等完成后再更新 Hub"
-	case sp.routerLaunching || !sp.routerAskedAt.IsZero():
+	case sp.routerLaunching || !sp.routerAskedAt.IsZero() || sp.routerRetrying:
 		sp.mu.Unlock()
 		return nil, false, "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub"
 	}

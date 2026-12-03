@@ -3,7 +3,6 @@ package collie
 import (
 	"context"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -164,7 +163,7 @@ func onbPathExistsAny(paths []string) bool {
 		if p == "" {
 			continue
 		}
-		if _, err := os.Stat(p); err == nil {
+		if _, err := tccPermGuard.stat(p); err == nil {
 			return true
 		}
 	}

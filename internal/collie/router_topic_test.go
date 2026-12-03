@@ -1068,7 +1068,7 @@ function runSuite(label, appSrc) {
 }
 
 for (const tgt of appTargets) {
-  runSuite(tgt.label, fs.readFileSync(tgt.file, "utf8"));
+  runSuite(tgt.label, require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAsset(tgt.file));
 }
 
 // ── 5) web/cache.js preserves optional topic & origin_entry in offline snapshot ──

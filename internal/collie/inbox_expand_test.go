@@ -21,8 +21,8 @@ const assert = require("node:assert/strict");
 
 const root = process.argv[1];
 const html = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
-const css = fs.readFileSync(path.join(root, "web", "app.css"), "utf8");
-const appSrc = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const css = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppCSS(root);
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 const demoSrc = fs.readFileSync(path.join(root, "scripts", "demo", "demo.js"), "utf8");
 
 // ─── 1. Static CSS & HTML contracts ───

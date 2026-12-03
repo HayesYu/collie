@@ -272,6 +272,7 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	wasQuotaErr := sp.routerErr != nil && sp.routerErr.Code == "quota"
 	sp.routerErr = nil
 	sp.routerRetries = 0
+	sp.cancelRouterRetryLocked()
 	resolvedSwitchIDs := sp.resolveOpenSwitchCardsLocked("已切至 "+sp.formatRouterTargetLabel(webKind, model), time.Now())
 	if blocked := slices.Clone(sp.routerBlockedTriggersLocked()); len(blocked) > 0 {
 		sp.requeueTriggersForRouterLocked(blocked)

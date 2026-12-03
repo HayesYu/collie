@@ -4,6 +4,51 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.35 (2026-12-03)
+
+### Highlights
+
+- **Modular Architecture Split: `super.go` → 8 Domain Files & Native `web/js/` (21) + `web/css/` (10) Modules (`internal/collie/{super.go,super_loop.go,super_router.go,super_workers.go,super_worker_runtime.go,super_quotes.go,super_topics.go,super_outbox.go}`, `web/{bundle.go,bundle_test.go,embed.go,js/*,css/*}`, `scripts/{demo.sh,web-bundle.cjs}`)**:
+  - Split monolithic `super.go` into 8 cohesive domain files and split `web/app.js` / `web/app.css` into 21 standalone-valid JS modules and 10 ordered CSS modules with zero build tools and zero behavioral changes.
+  - Assembled virtual `/app.js` and `/app.css` lazily in memory inside `web.FS`, preserving single-binary `go:embed`, TDZ-safe hoisted IIFE scope, HTTP caching/Range support, synced `docs/demo/` output, and the 860 KiB first-screen gzip budget.
+- **Feishu Card Header Hierarchy, External-Origin Push Exemption & 5-Emoji Ack Reactions (`internal/collie/{lark.go,feishu_ws.go,super.go,super_outbox.go,super_topics.go,store.go,lark_test.go,feishu_card_subtitle_test.go,feishu_card_topic_test.go,external_origin_notify_test.go,feishu_ws_test.go}`)**:
+  - Upgraded Feishu Card 2.0 headers: normal cards promote the short topic (or concise multi-topic join) to `header.title` and show single-line context (readable Worker label > quote summary > Markdown/path/ID-stripped first sentence) or batch progress count in `header.subtitle`.
+  - Removed the redundant `Collie · ` prefix from orange/red/grey status card headers across pushes, button callbacks, and web-resolved `PATCH` syncs: tagged cards now merge directly into `<topic> · 需要你` / `<topic> · 出错了` / `<topic> · 已处理` (with compact multi-topic batch rules), untagged cards fall back cleanly to `需要你` / `出错了` / `已处理`, and `header.subtitle` gets full-line width for context or pending counts (`待你拍板（N 项）` / `出错（N 项）`).
+  - Exempted external-origin replies (Feishu DM/group messages and `/api/super/say` with external `source_channel`) from 75s Web-active suppression and quiet-mode filtering while keeping Web-origin notices quiet and deduplicated.
+  - Added randomized async acknowledgement reactions across 5 official Feishu emojis (`OK`, `Get`, `OnIt`, `SALUTE`, `Typing`) shared by DMs and feedback-group `@` mentions.
+- **Minimalist Paper Memory Page, Light OKR Plans in Notebook & 50:50 Wide Drawer with 60 FPS GPU FLIP (`web/{index.html,i18n.js,js/{09-memory.js,15-drawer-shell-sidebar-dock.js,16-notebook.js,17-thread-drawer.js,18-worker-drawer.js},css/{02-drawers-files-lightbox.css,05-notebook-sidecard.css,09-automation-v3.css}}`, `internal/collie/{okr.go,notebook.go,memapi.go,memory.go,cli.go,dream.go,notes_okr_plan_test.go,drawer_widen_layout_polish_test.go,worker_drawer_close_anim_test.go}`, `docs/demo/`)**:
+  - Redesigned the Automation Memory tab into a frameless pure-paper 4-section stream (`okr.md` goals, active tasks + lazy archive fold, unwrapped standing rules, notes & tidy logs, read-only `messages.md` footnote) with a desktop 1px split reader/editor and mobile native `<dialog>` bottom sheet.
+  - Added optional `memory/okr.md` (and `okr-done.md`) support with a 1px hairline "Plans" (`规划中`) sub-section under the Notebook Active tab and frameless objective grouping on "Show all".
+  - Upgraded wide-desktop right drawers (`Thread` / `Worker` / `File`) to a strict 50:50 widened split with smooth GPU FLIP expand/shrink glides, centered worker startup brief with clean breathing room, and restored smooth GPU close transitions across desktop, iPad, and mobile (including auto-close when live workers finish).
+- **Multi-Source Local Plugin Batch Updates (`collie plugin update --all`) (`internal/collie/{local_plugins.go,local_plugins_api.go,cli_plugin.go,cli_plugin_test.go,local_plugins_test.go}`)**:
+  - Tracked multi-source installation provenance (`source`, `source_type`, `repo_url`, `ref`, `commit`, `subpath`, `manifest_sha256`), added `POST /api/super/plugins/update` for two-step batch preview/apply with per-plugin failure isolation, and added `collie plugin update --all [--check] [--yes] [--no-restart] [--json]` plus single-plugin `--source` / `--ref` overrides.
+- **Original Oversized Video Downloads (#13 by @yingxu95827) (`internal/collie/{files.go,files_test.go,unified_attachment_cards_test.go}`, `web/{js/14-files-lightbox.js,i18n.js}`, `docs/demo/`)**:
+  - Allowed direct original downloads of regular video files exceeding the 100 MB inline preview limit on local hubs (`GET /api/file?download=1`), returned `X-File-Size`, `X-File-Path`, and `X-Collie-Resolved-Path` on `413` video preview limits, and guided cross-hub viewers to download from the hosting Hub while safeguarding cross-hub downloads from oversized Blob buffering.
+- **macOS TCC Prompt Elimination, Router Transient Cancel Fast Retry & Worker Full Transcript Drainage (`internal/collie/{tcc_guard.go,tcc_guard_test.go,desktop.go,external.go,agy.go,chat.go,super_router.go,super.go,super_loop.go,superapi.go,router_retry_test.go,agy_transcript_truncation_test.go}`)**:
+  - Eliminated repeated macOS TCC app-data permission dialogs via a silent non-prompting Full Disk Access gate for `~/Library` background scans (with `COLLIE_CLAUDE_DESKTOP=1/0` override) and a process-level `permDeniedGuard` permission circuit breaker.
+  - Added silent fast retries (`[2s, 5s]`) for transient Router cancellation/timeout errors with live `retrying` micro-status and concise human-facing failure notices when retries exhaust.
+  - Hardened Antigravity full-transcript reads and drained post-report worker replies cleanly before `collie stop`.
+
+### Client / API Changes
+
+- **Batch Local Plugin Updates & Multi-Source Provenance (`POST /api/super/plugins/update`, new/additive, backward compatible)**:
+  - Added `POST /api/super/plugins/update` accepting `{dry_run?, preview_token?, selected_ids?, no_restart?}` and returning `LocalPluginBatchUpdateResponse` (`dry_run`, `preview_token`, `requires_confirmation`, `items[]`, `errors[]`, `summary`).
+  - `POST /api/super/plugins/{id}/update` accepts optional `source`, `ref`, and `no_restart` fields; response adds optional `previous_commit`, `current_commit`, `latest_commit`, `source`, `source_type`, `ref`, and `restarted`.
+  - `LocalPluginView` (`GET /api/super/plugins`) adds optional `source_type`, `source_ref`, `source_commit`, `source_subpath`, and `source_repo_url`.
+  - CLI adds `collie plugin update --all [--check] [--yes] [--no-restart] [--json]` and `collie plugin update <id> [--source SRC] [--ref REF] [--no-restart]`.
+- **Notebook & Memory OKR Plans (`GET /api/super/notebook`, `GET /api/super/memory`, additive, backward compatible)**:
+  - `GET /api/super/notebook` adds optional `plans` (`[]notebookPlan`) and `okr` (`exists`, `path`, `file_path`, `done_exists`, `done_path`, `done_file_path`, `updated_at`, `title`, `summary`, `objectives`, `counts`).
+  - `GET /api/super/memory` adds optional `okr` summary metadata and includes `okr.md` full text inline in `?summary=1` mode (`okr-done.md` remains `summary_only: true`).
+- **Oversized Video Downloads & File Headers (`GET/HEAD /api/file`, additive, backward compatible)**:
+  - Regular video files larger than 100 MB now download cleanly via `GET /api/file?download=1`; `413` responses for oversized inline video previews include `X-File-Size`, `X-File-Path`, and `X-Collie-Resolved-Path`.
+- **Router Retry Activity, Worker Stop `force`, & External Source Preservation (additive, backward compatible)**:
+  - Router status in `GET /api/super` and SSE `super` snapshots adds `activity: "retrying"` while silently retrying transient Router cancellations.
+  - `POST /api/super/stop` accepts optional `force` (`bool`, `omitempty`) to bypass post-report reply draining.
+  - `POST /api/super/say` preserves sanitized external `source_channel` values (rejecting local/web markers) to exempt external-origin replies from Web-active notification suppression.
+- **Breaking changes**: None (all new routes, headers, CLI flags, and optional JSON fields are strictly additive and backward compatible; `/app.js` and `/app.css` continue to be served identically from `web.FS`).
+
+---
+
 ## v0.3.34 (2026-12-03)
 
 ### Highlights

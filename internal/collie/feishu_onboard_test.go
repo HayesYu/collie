@@ -1008,8 +1008,8 @@ func TestFeishuOnboardPersonaJSContract(t *testing.T) {
 const fs = require("fs");
 const path = require("path");
 const root = process.argv[1];
-const appJs = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
-const appCss = fs.readFileSync(path.join(root, "web/app.css"), "utf8");
+const appJs = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
+const appCss = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppCSS(root);
 const demoJs = fs.readFileSync(path.join(root, "scripts/demo/demo.js"), "utf8");
 
 function assert(cond, msg) {

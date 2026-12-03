@@ -1,0 +1,621 @@
+package collie
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+func waitForRouterPrompts(t *testing.T, mock *workerErrMockHerdr, want int, timeout time.Duration) []struct{ target, text string } {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		mock.mu.Lock()
+		got := append([]struct{ target, text string }(nil), mock.prompts...)
+		mock.mu.Unlock()
+		if len(got) >= want {
+			return got
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mock.mu.Lock()
+	got := append([]struct{ target, text string }(nil), mock.prompts...)
+	mock.mu.Unlock()
+	t.Fatalf("timed out waiting for %d router prompts, got %d: %+v", want, len(got), got)
+	return nil
+}
+
+func TestRouterErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		msg  string
+		want routerErrorClass
+	}{
+		{
+			name: "cortex step status canceled executor error",
+			msg:  "⚠ agent executor error: expected pending tool step at index 14, got status CORTEX_STEP_STATUS_CANCELED",
+			want: routerErrQuickTransient,
+		},
+		{
+			name: "executor step index 503 must not be mistaken for HTTP 503",
+			msg:  "⚠ agent executor error: expected pending tool step at index 503, got status CORTEX_STEP_STATUS_CANCELED",
+			want: routerErrQuickTransient,
+		},
+		{
+			name: "executor step index 429 must not be mistaken for HTTP 429",
+			msg:  "agent executor error: expected pending tool step at index 429, got status CORTEX_STEP_STATUS_CANCELED",
+			want: routerErrQuickTransient,
+		},
+		{
+			name: "grpc canceled error",
+			msg:  "⚠ rpc error: code = Canceled desc = context canceled",
+			want: routerErrQuickTransient,
+		},
+		{
+			name: "stream aborted error",
+			msg:  "⚠ Error: stream aborted (ERR_ABORTED)",
+			want: routerErrQuickTransient,
+		},
+		{
+			name: "chinese canceled error",
+			msg:  "⚠ 请求已取消",
+			want: routerErrQuickTransient,
+		},
+		{
+			name: "upstream 503 stays slow backoff",
+			msg:  "API Error: 503 Service Unavailable",
+			want: routerErrServerTransient,
+		},
+		{
+			name: "upstream 529 overloaded stays slow backoff",
+			msg:  "⎿  API Error: 529 overloaded",
+			want: routerErrServerTransient,
+		},
+		{
+			name: "upstream 429 rate limit stays slow backoff",
+			msg:  "HTTP 429 Too Many Requests, retry-after: 30",
+			want: routerErrServerTransient,
+		},
+		{
+			name: "context deadline exceeded stays slow backoff",
+			msg:  "⚠ Error: context deadline exceeded",
+			want: routerErrServerTransient,
+		},
+		{
+			name: "upstream 503 mentioning canceled stays slow backoff",
+			msg:  "API Error: 503 Service Unavailable: request canceled by upstream",
+			want: routerErrServerTransient,
+		},
+		{
+			name: "401 unauthorized is permanent",
+			msg:  "API Error: 401 Unauthorized: token expired",
+			want: routerErrPermanent,
+		},
+		{
+			name: "401 mentioning canceled stays permanent",
+			msg:  "401 Unauthorized: request canceled",
+			want: routerErrPermanent,
+		},
+		{
+			name: "invalid api key is permanent",
+			msg:  "⚠ Error: invalid api key",
+			want: routerErrPermanent,
+		},
+		{
+			name: "invalid model is permanent",
+			msg:  `⚠ Error: invalid model "missing-model"`,
+			want: routerErrPermanent,
+		},
+		{
+			name: "context length exceeded is permanent",
+			msg:  "API Error: 400 invalid_request_error: maximum context length exceeded",
+			want: routerErrPermanent,
+		},
+		{
+			name: "region unsupported is permanent",
+			msg:  "⚠ Error: region is not supported for this account",
+			want: routerErrPermanent,
+		},
+		{
+			name: "chinese login expired is permanent",
+			msg:  "⚠ 登录已失效，请重新登录",
+			want: routerErrPermanent,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := classifyRouterTurnError(tc.msg); got != tc.want {
+				t.Fatalf("classifyRouterTurnError(%q) = %v, want %v", tc.msg, got, tc.want)
+			}
+		})
+	}
+
+	// Bare agent executor error line (even without leading ⚠) is captured by routerScreenError.
+	screen := strings.Join([]string{
+		"Reply with `collie reply`.",
+		"agent executor error: expected pending tool step at index 19,",
+		"got status CORTEX_STEP_STATUS_CANCELED",
+		"",
+		"❯ ",
+	}, "\n")
+	got := routerScreenError(screen)
+	if !strings.Contains(got, "expected pending tool step") || !strings.Contains(got, "CORTEX_STEP_STATUS_CANCELED") {
+		t.Fatalf("routerScreenError missed bare executor error: %q", got)
+	}
+	if classifyRouterTurnError(got) != routerErrQuickTransient {
+		t.Fatalf("classified %q as %v, want quick transient", got, classifyRouterTurnError(got))
+	}
+}
+
+func TestRouterRetryQuickTransientShortBackoffAndSilentSelfHeal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("default schedule uses 2s quick retry vs 20s server backoff with zero chat noise", func(t *testing.T) {
+		t.Parallel()
+
+		cancelScreen := strings.Join([]string{
+			"Reply with `collie reply`.",
+			"⚠ agent executor error: expected pending tool step at index 14, got status CORTEX_STEP_STATUS_CANCELED",
+			"",
+			"❯ ",
+		}, "\n")
+		srvQuick, spQuick, _, _ := newQuotaFallbackTestEnv(t, cancelScreen)
+		t.Cleanup(spQuick.cancelRouterRetry)
+		spQuick.mu.Lock()
+		spQuick.routerAskedAt = time.Now().Add(-10 * time.Second)
+		spQuick.routerAskedChat = true
+		spQuick.dirty = false
+		spQuick.notifyBuf = nil
+		spQuick.mu.Unlock()
+
+		beforeQuick := time.Now()
+		spQuick.routerSettled(ctx, "w1:p1")
+
+		spQuick.mu.Lock()
+		qRetries := spQuick.routerRetries
+		qRetrying := spQuick.routerRetrying
+		qNext := spQuick.routerRetryNextAt
+		qEntries := len(spQuick.st.Entries)
+		qDirty := spQuick.dirty
+		qNotify := len(spQuick.notifyBuf)
+		qErr := spQuick.routerErr
+		spQuick.mu.Unlock()
+
+		if qRetries != 1 || !qRetrying || qErr != nil {
+			t.Fatalf("quick transient state: retries=%d retrying=%v err=%+v, want 1/true/nil", qRetries, qRetrying, qErr)
+		}
+		qDelay := qNext.Sub(beforeQuick)
+		if qDelay < 1500*time.Millisecond || qDelay > 5500*time.Millisecond {
+			t.Fatalf("quick transient retry delay = %v, want ~2s (within 2s-5s short window)", qDelay)
+		}
+		if qEntries != 0 || qDirty || qNotify != 0 {
+			t.Fatalf("first transient retry must be silent: entries=%d dirty=%v notify=%d", qEntries, qDirty, qNotify)
+		}
+
+		// Ephemeral status bar reflects retrying on human chat turns without persisting entries.
+		viewChat := srvQuick.superState(ctx)
+		if viewChat.Router.Status != "working" || viewChat.Router.TurnKind != "chat" || viewChat.Router.Activity != routerActivityRetrying {
+			t.Fatalf("chat retrying view = status:%q turn_kind:%q activity:%q, want working/chat/retrying",
+				viewChat.Router.Status, viewChat.Router.TurnKind, viewChat.Router.Activity)
+		}
+
+		// Background turn retrying must stay calm (no chat micro-status banner).
+		spQuick.mu.Lock()
+		spQuick.routerRetryWasChat = false
+		spQuick.mu.Unlock()
+		viewBg := srvQuick.superState(ctx)
+		if viewBg.Router.Status != "working" || viewBg.Router.TurnKind != "background" || viewBg.Router.Activity != "" {
+			t.Fatalf("background retrying view = status:%q turn_kind:%q activity:%q, want working/background/empty",
+				viewBg.Router.Status, viewBg.Router.TurnKind, viewBg.Router.Activity)
+		}
+
+		// Contrast with upstream 503 outage: keeps 20s slow backoff, still silent in chat:main.
+		screen503 := "Reply with `collie reply`.\nAPI Error: 503 Service Unavailable\n❯ \n"
+		_, spSlow, _, _ := newQuotaFallbackTestEnv(t, screen503)
+		t.Cleanup(spSlow.cancelRouterRetry)
+		spSlow.mu.Lock()
+		spSlow.routerAskedAt = time.Now().Add(-10 * time.Second)
+		spSlow.mu.Unlock()
+
+		beforeSlow := time.Now()
+		spSlow.routerSettled(ctx, "w1:p1")
+
+		spSlow.mu.Lock()
+		sDelay := spSlow.routerRetryNextAt.Sub(beforeSlow)
+		sEntries := len(spSlow.st.Entries)
+		spSlow.mu.Unlock()
+
+		if sDelay < 18*time.Second || sDelay > 23*time.Second {
+			t.Fatalf("503 server backoff delay = %v, want ~20s", sDelay)
+		}
+		if sEntries != 0 {
+			t.Fatalf("503 first retry must not persist raw error noise, got %d entries", sEntries)
+		}
+	})
+
+	t.Run("end-to-end silent self-heal fires clean prompt and leaves zero noise entries", func(t *testing.T) {
+		t.Parallel()
+		cancelScreen := strings.Join([]string{
+			"Reply with `collie reply`.",
+			"⚠ agent executor error: expected pending tool step at index 8, got status CORTEX_STEP_STATUS_CANCELED",
+			"❯ ",
+		}, "\n")
+		_, sp, mock, _ := newQuotaFallbackTestEnv(t, cancelScreen)
+		t.Cleanup(sp.cancelRouterRetry)
+		sp.routerQuickRetryWaits = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+
+		sp.mu.Lock()
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.routerAskedChat = true
+		sp.mu.Unlock()
+
+		sp.routerSettled(ctx, "w1:p1")
+
+		prompts := waitForRouterPrompts(t, mock, 1, 2*time.Second)
+		if !strings.HasPrefix(prompts[0].text, routerRetryMark) {
+			t.Fatalf("retry prompt missing anchor: %q", prompts[0].text)
+		}
+		if strings.Contains(prompts[0].text, "CORTEX_STEP_STATUS_CANCELED") || strings.Contains(prompts[0].text, "agent executor error") {
+			t.Fatalf("retry prompt must not echo raw CLI error text: %q", prompts[0].text)
+		}
+
+		// Retry preserves chat turn ownership and clears retrying flag once delivered.
+		sp.mu.Lock()
+		askedAfter := sp.routerAskedAt
+		askedChat := sp.routerAskedChat
+		retryingAfter := sp.routerRetrying
+		sp.mu.Unlock()
+		if askedAfter.IsZero() || !askedChat || retryingAfter {
+			t.Fatalf("post-retry state: askedZero=%v askedChat=%v retrying=%v, want false/true/false", askedAfter.IsZero(), askedChat, retryingAfter)
+		}
+
+		// Router recovers and replies normally: zero error/retry noise lines ever persisted.
+		mock.setPane(routerName, "idle", "Reply with `collie reply`.\n● Done.\n❯ \n")
+		sp.Reply(mainThread, "已经查完，结果正常。", "", nil)
+
+		sp.mu.Lock()
+		retries := sp.routerRetries
+		rErr := sp.routerErr
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		sp.mu.Unlock()
+
+		if retries != 0 || rErr != nil {
+			t.Fatalf("after recovery: retries=%d err=%+v, want 0/nil", retries, rErr)
+		}
+		if len(entries) != 1 || entries[0].Role != "collie" || entries[0].Text != "已经查完，结果正常。" {
+			t.Fatalf("expected only Collie's real reply with zero retry noise, got %+v", entries)
+		}
+	})
+}
+
+func TestRouterRetryConsecutiveFailuresEmitSingleHumanReadableNotice(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("quick transient exhausted after 2 silent retries emits 1 clean human notice", func(t *testing.T) {
+		t.Parallel()
+		cancelScreen := strings.Join([]string{
+			"Reply with `collie reply`.",
+			"⚠ agent executor error: expected pending tool step at index 42, got status CORTEX_STEP_STATUS_CANCELED",
+			"❯ ",
+		}, "\n")
+		_, sp, mock, _ := newQuotaFallbackTestEnv(t, cancelScreen)
+		t.Cleanup(sp.cancelRouterRetry)
+		sp.routerQuickRetryWaits = []time.Duration{15 * time.Millisecond, 25 * time.Millisecond}
+
+		// Attempt 1 fails -> silent retry #1.
+		sp.mu.Lock()
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+		sp.routerSettled(ctx, "w1:p1")
+		waitForRouterPrompts(t, mock, 1, 2*time.Second)
+
+		sp.mu.Lock()
+		if len(sp.st.Entries) != 0 || sp.routerRetries != 1 {
+			sp.mu.Unlock()
+			t.Fatalf("after failure #1: entries=%d retries=%d, want 0/1", len(sp.st.Entries), sp.routerRetries)
+		}
+		// Simulate retry #1 finishing 10s later with the same executor error -> silent retry #2.
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+		sp.routerSettled(ctx, "w1:p1")
+		waitForRouterPrompts(t, mock, 2, 2*time.Second)
+
+		sp.mu.Lock()
+		if len(sp.st.Entries) != 0 || sp.routerRetries != 2 {
+			sp.mu.Unlock()
+			t.Fatalf("after failure #2: entries=%d retries=%d, want 0/2", len(sp.st.Entries), sp.routerRetries)
+		}
+		// Simulate retry #2 ALSO failing -> retries exhausted -> 1 clean human-readable notice.
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+		sp.routerSettled(ctx, "w1:p1")
+
+		sp.mu.Lock()
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		retries := sp.routerRetries
+		retrying := sp.routerRetrying
+		rErr := sp.routerErr
+		sp.mu.Unlock()
+
+		if retries != 0 || retrying {
+			t.Fatalf("after exhaustion: retries=%d retrying=%v, want 0/false", retries, retrying)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected exactly 1 notice entry after consecutive failures, got %d: %+v", len(entries), entries)
+		}
+		e := entries[0]
+		if e.Role != "event" || e.Ref != routerName || e.Tone != "error" {
+			t.Fatalf("notice metadata = role:%q ref:%q tone:%q, want event/%s/error", e.Role, e.Ref, e.Tone, routerName)
+		}
+		if !strings.Contains(e.Text, "执行中断") || !strings.Contains(e.Text, "自动重试 2 次") {
+			t.Fatalf("expected concise human-readable notice, got %q", e.Text)
+		}
+		for _, leaked := range []string{"CORTEX_STEP_STATUS_CANCELED", "expected pending tool step", "agent executor error", "⚠", "index 42"} {
+			if strings.Contains(e.Text, leaked) {
+				t.Fatalf("main chat notice leaked raw internal error %q: %q", leaked, e.Text)
+			}
+		}
+		if rErr == nil || rErr.Retries != 2 || !strings.Contains(rErr.Detail, "CORTEX_STEP_STATUS_CANCELED") {
+			t.Fatalf("routerErr diagnostic view = %+v, want retries=2 and raw detail preserved", rErr)
+		}
+
+		// Duplicate consecutive exhaustion within 10 minutes must not spam a second row.
+		sp.mu.Lock()
+		sp.routerRetries = 2
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+		sp.routerSettled(ctx, "w1:p1")
+
+		sp.mu.Lock()
+		afterDup := len(sp.st.Entries)
+		sp.mu.Unlock()
+		if afterDup != 1 {
+			t.Fatalf("duplicate notice within 10m should be deduplicated, got %d entries", afterDup)
+		}
+	})
+
+	t.Run("server 503 exhausted after 3 silent retries emits 1 clean notice without raw HTTP dump", func(t *testing.T) {
+		t.Parallel()
+		screen503 := "Reply with `collie reply`.\nAPI Error: 503 Service Unavailable\n❯ \n"
+		_, sp, mock, _ := newQuotaFallbackTestEnv(t, screen503)
+		t.Cleanup(sp.cancelRouterRetry)
+		sp.routerRetryWaits = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
+
+		for attempt := 1; attempt <= 3; attempt++ {
+			sp.mu.Lock()
+			sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+			sp.mu.Unlock()
+			sp.routerSettled(ctx, "w1:p1")
+			waitForRouterPrompts(t, mock, attempt, 2*time.Second)
+
+			sp.mu.Lock()
+			nEntries := len(sp.st.Entries)
+			sp.mu.Unlock()
+			if nEntries != 0 {
+				t.Fatalf("retry #%d must stay silent, got %d entries", attempt, nEntries)
+			}
+		}
+
+		// Final failure after 3 retries.
+		sp.mu.Lock()
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.mu.Unlock()
+		sp.routerSettled(ctx, "w1:p1")
+
+		sp.mu.Lock()
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		rErr := sp.routerErr
+		sp.mu.Unlock()
+
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 notice after 3 failed retries, got %d: %+v", len(entries), entries)
+		}
+		if !strings.Contains(entries[0].Text, "模型服务异常") || !strings.Contains(entries[0].Text, "自动重试 3 次") {
+			t.Fatalf("unexpected 503 exhausted copy: %q", entries[0].Text)
+		}
+		for _, leaked := range []string{"API Error", "503", "Service Unavailable"} {
+			if strings.Contains(entries[0].Text, leaked) {
+				t.Fatalf("503 notice leaked raw string %q: %q", leaked, entries[0].Text)
+			}
+		}
+		if rErr == nil || rErr.Retries != 3 {
+			t.Fatalf("routerErr = %+v, want retries=3", rErr)
+		}
+	})
+}
+
+func TestRouterErrorPermanentSkipsRetriesWithPlainNotice(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name        string
+		screenLine  string
+		wantContain string
+		wantCode    string
+		forbid      []string
+	}{
+		{
+			name:        "auth 401 skips retries",
+			screenLine:  "API Error: 401 Unauthorized: token expired",
+			wantContain: "登录态或鉴权失效",
+			wantCode:    "auth",
+			forbid:      []string{"401", "Unauthorized", "token expired", "API Error"},
+		},
+		{
+			name:        "invalid model skips retries",
+			screenLine:  `⚠ Error: invalid model "nonexistent-v9"`,
+			wantContain: "模型不可用",
+			wantCode:    "unknown",
+			forbid:      []string{"invalid model", "nonexistent-v9", "⚠"},
+		},
+		{
+			name:        "context length exceeded skips retries",
+			screenLine:  "API Error: 400 invalid_request_error: context length exceeded",
+			wantContain: "上下文超出模型限制",
+			wantCode:    "unknown",
+			forbid:      []string{"400", "invalid_request_error", "context length exceeded"},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			screen := "Reply with `collie reply`.\n" + tc.screenLine + "\n❯ \n"
+			_, sp, mock, _ := newQuotaFallbackTestEnv(t, screen)
+			t.Cleanup(sp.cancelRouterRetry)
+
+			sp.mu.Lock()
+			sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+			sp.mu.Unlock()
+
+			sp.routerSettled(ctx, "w1:p1")
+
+			sp.mu.Lock()
+			retries := sp.routerRetries
+			retrying := sp.routerRetrying
+			entries := append([]*Entry(nil), sp.st.Entries...)
+			rErr := sp.routerErr
+			sp.mu.Unlock()
+
+			mock.mu.Lock()
+			promptCount := len(mock.prompts)
+			mock.mu.Unlock()
+
+			if retries != 0 || retrying || promptCount != 0 {
+				t.Fatalf("permanent error must skip retries: retries=%d retrying=%v prompts=%d", retries, retrying, promptCount)
+			}
+			if len(entries) != 1 || entries[0].Tone != "error" || entries[0].Ref != routerName {
+				t.Fatalf("expected 1 router error entry, got %+v", entries)
+			}
+			if !strings.Contains(entries[0].Text, tc.wantContain) {
+				t.Fatalf("entry text = %q, want substring %q", entries[0].Text, tc.wantContain)
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(entries[0].Text, bad) {
+					t.Fatalf("permanent notice leaked raw string %q: %q", bad, entries[0].Text)
+				}
+			}
+			if rErr == nil || rErr.Code != tc.wantCode || rErr.Retries != 0 {
+				t.Fatalf("routerErr = %+v, want code=%q retries=0", rErr, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestRouterRetryCancelledOnNewHumanMessageAndHoldsBackgroundTriggers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cancelScreen := "Reply with `collie reply`.\n⚠ agent executor error: expected pending tool step at index 3, got status CORTEX_STEP_STATUS_CANCELED\n❯ \n"
+	_, sp, mock, _ := newQuotaFallbackTestEnv(t, cancelScreen)
+	t.Cleanup(sp.cancelRouterRetry)
+	sp.routerQuickRetryWaits = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond}
+
+	// Trigger silent retry wait.
+	sp.mu.Lock()
+	sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+	sp.mu.Unlock()
+	sp.routerSettled(ctx, "w1:p1")
+
+	// Queue a background trigger while retrying -> tick must hold it during backoff.
+	bgTrig := sp.Ingest("timer", mainThread, "tm1", "routine check", "", routerName, "")
+	sp.tick(ctx)
+	sp.mu.Lock()
+	bgStatus := bgTrig.Status
+	sp.mu.Unlock()
+	if bgStatus != "queued" {
+		t.Fatalf("background trigger must wait during router retry backoff, got status=%q", bgStatus)
+	}
+
+	// Human sends a fresh message -> delivered immediately and cancels pending retry timer.
+	humanTrig := sp.Ingest("chat", mainThread, "you", "直接看这个报错", "", routerName, "")
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	hStatus := humanTrig.Status
+	retryingAfterHuman := sp.routerRetrying
+	sp.mu.Unlock()
+	if hStatus != "delivered" || retryingAfterHuman {
+		t.Fatalf("human message must deliver immediately and cancel retry: status=%q retrying=%v", hStatus, retryingAfterHuman)
+	}
+
+	// Wait past the original 250ms retry window: stale retry prompt must NOT fire.
+	time.Sleep(320 * time.Millisecond)
+	mock.mu.Lock()
+	prompts := append([]struct{ target, text string }(nil), mock.prompts...)
+	mock.mu.Unlock()
+	for _, p := range prompts {
+		if strings.Contains(p.text, routerRetryMark) {
+			t.Fatalf("cancelled retry timer still fired stale retry prompt: %+v", prompts)
+		}
+	}
+}
+
+func TestRouterRetryAndErrorNoticeI18nContracts(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+const demoI18nSrc = fs.readFileSync("docs/demo/i18n.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+
+assert.strictEqual(i18nSrc, demoI18nSrc, "docs/demo/i18n.js must stay synced");
+assert.ok(appSrc.includes('retrying: { key: "collie.banner.act.retrying"'), "app.js must map retrying activity");
+assert.ok(demoAppSrc.includes('retrying: { key: "collie.banner.act.retrying"'), "docs/demo/app.js must stay synced with retrying activity");
+
+const win = {
+  navigator: { language: "en-US", languages: ["en-US"] },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  document: { documentElement: { lang: "", dataset: {}, setAttribute() {}, getAttribute: () => null }, querySelectorAll: () => [], querySelector: () => null, getElementById: () => null },
+  addEventListener() {},
+  dispatchEvent() {},
+  console, Math, Date, JSON, Set, Map, RegExp, Object, Array, String, Number, Boolean, Error,
+};
+win.window = win;
+win.globalThis = win;
+vm.runInNewContext(i18nSrc, win, { filename: "web/i18n.js" });
+
+const I = win.CollieI18n;
+assert.strictEqual(I.D.zh["collie.banner.act.retrying"], "{name} 正在重试…");
+assert.strictEqual(I.D.en["collie.banner.act.retrying"], "{name} is retrying…");
+
+const samples = [
+  ["Collie 刚才连续遇到执行中断，自动重试 2 次后仍未恢复；可以再发一次消息，或在 自动化 → 设置 里换一个引擎", "2 automatic retries"],
+  ["Collie 触发了模型频率限制，自动重试 3 次后仍未恢复；可以稍后再试，或在 自动化 → 设置 里换一个引擎", "rate limit"],
+  ["Collie 连接模型服务超时或网络异常，自动重试 3 次后仍未恢复；请检查网络或代理后再试", "network or proxy"],
+  ["Collie 刚才遇到模型服务异常，自动重试 3 次后仍未恢复；可以稍后再试，或在 自动化 → 设置 里换一个引擎", "model service error"],
+  ["Collie 当前引擎登录态或鉴权失效，请重新登录后再试，或在 自动化 → 设置 里更换引擎", "credentials expired"],
+  ["Collie 当前配置的模型不可用，请在 自动化 → 设置 里更换模型或引擎", "model is unavailable"],
+  ["Collie 当前会话上下文超出模型限制，可以发起交接或重启会话后再试", "context exceeded"],
+];
+for (const [zh, wantEn] of samples) {
+  const en = I.localizeEventText(zh, "en");
+  assert.ok(en.includes(wantEn), "expected English translation to include " + wantEn + ", got: " + en);
+  assert.strictEqual(I.localizeEventText(zh, "zh"), zh, "zh text must stay unchanged");
+}
+`
+	cmd := exec.Command("node", "-e", script)
+	cmd.Dir = "../.."
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node i18n contract failed: %v\n%s", err, out)
+	}
+}

@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bufio"
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"net/url"
@@ -290,7 +291,7 @@ func agyWorkspaces(root string) map[string][]string {
 	agyIndex.root, agyIndex.at = root, time.Now()
 	m := map[string][]string{}
 	path := filepath.Join(root, "conversation_summaries.db")
-	if !isFile(path) {
+	if !tccPermGuard.probeFile(path) {
 		agyIndex.ws = m
 		return m
 	}
@@ -328,11 +329,129 @@ func (s *Server) agyTranscriptByID(brain, id string) string {
 		return ""
 	}
 	for _, b := range []string{brain, filepath.Join(s.home, ".gemini", "antigravity", "brain")} {
-		if p := filepath.Join(b, id, ".system_generated", "logs", "transcript.jsonl"); isFile(p) {
+		logsDir := filepath.Join(b, id, ".system_generated", "logs")
+		if p := filepath.Join(logsDir, "transcript.jsonl"); tccPermGuard.isFile(p) {
+			return p
+		}
+		if p := filepath.Join(logsDir, "transcript_full.jsonl"); tccPermGuard.isFile(p) {
 			return p
 		}
 	}
 	return ""
+}
+
+// agySessionIDFromPath extracts the conversation ID from an Antigravity
+// transcript path (.../brain/<id>/.system_generated/logs/transcript[_full].jsonl).
+func agySessionIDFromPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	base := filepath.Base(path)
+	if base != "transcript.jsonl" && base != "transcript_full.jsonl" {
+		return ""
+	}
+	id := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
+	if conversationRe.MatchString(id) {
+		return id
+	}
+	return ""
+}
+
+// readLastNonEmptyLine reads only the tail of path to extract its last
+// non-empty line without loading multi-megabyte transcripts into memory.
+func readLastNonEmptyLine(path string) ([]byte, time.Time, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return nil, time.Time{}, false
+	}
+	size := fi.Size()
+	const (
+		initChunk = 64 << 10
+		maxChunk  = 4 << 20
+	)
+	for chunk := int64(initChunk); ; chunk *= 4 {
+		start := size - chunk
+		if start < 0 {
+			start = 0
+		}
+		buf := make([]byte, size-start)
+		n, rerr := f.ReadAt(buf, start)
+		if n <= 0 && rerr != nil {
+			return nil, time.Time{}, false
+		}
+		buf = bytes.TrimRight(buf[:n], " \t\r\n")
+		if len(buf) == 0 {
+			if start == 0 || chunk >= maxChunk {
+				return nil, time.Time{}, false
+			}
+			continue
+		}
+		if nl := bytes.LastIndexByte(buf, '\n'); nl >= 0 {
+			return bytes.TrimSpace(buf[nl+1:]), fi.ModTime(), true
+		}
+		if start == 0 {
+			return bytes.TrimSpace(buf), fi.ModTime(), true
+		}
+		if chunk >= maxChunk {
+			return nil, time.Time{}, false
+		}
+	}
+}
+
+// agyPostReportReplyState inspects the last line of an Antigravity transcript
+// to report whether the worker has already flushed its closing post-report
+// PLANNER_RESPONSE (settled) or is still sitting right after a tool call or
+// tool result while its closing reply streams (pending).
+func agyPostReportReplyState(path string, reportAt time.Time) (settled, pending bool) {
+	if path == "" {
+		return false, false
+	}
+	path = resolveTranscriptPath(path, "agy")
+	line, modTime, ok := readLastNonEmptyLine(path)
+	if !ok || len(line) == 0 {
+		return false, false
+	}
+	var e struct {
+		Type      string            `json:"type"`
+		Status    string            `json:"status"`
+		CreatedAt string            `json:"created_at"`
+		ToolCalls []json.RawMessage `json:"tool_calls"`
+	}
+	if json.Unmarshal(line, &e) != nil {
+		return false, false
+	}
+	switch e.Type {
+	case "PLANNER_RESPONSE":
+		if len(e.ToolCalls) > 0 {
+			return false, true
+		}
+		switch strings.ToUpper(strings.TrimSpace(e.Status)) {
+		case "RUNNING", "IN_PROGRESS", "PENDING":
+			return false, true
+		}
+		// Antigravity formats created_at at whole-second precision while reportAt
+		// has sub-second precision, so allow a small rounding window.
+		fresh := reportAt.IsZero() || !modTime.Before(reportAt.Add(-1*time.Second))
+		if !fresh {
+			if ts, ok := parseRFC3339Any(e.CreatedAt); ok && !ts.Before(reportAt.Add(-2*time.Second)) {
+				fresh = true
+			}
+		}
+		if fresh {
+			return true, false
+		}
+		return false, false
+	case "GENERIC", "USER_INPUT":
+		return false, true
+	case "ERROR_MESSAGE":
+		return true, false
+	}
+	return false, false
 }
 
 func (s *Server) guessAgy(brain, pane, cwd string) string {
@@ -357,7 +476,7 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 	claimed.Lock()
 	defer claimed.Unlock()
 	for p, owner := range claimed.m {
-		if owner == pane && (filepath.Base(p) == "transcript.jsonl" || filepath.Base(p) == "transcript_full.jsonl") && isFile(p) {
+		if owner == pane && (filepath.Base(p) == "transcript.jsonl" || filepath.Base(p) == "transcript_full.jsonl") && tccPermGuard.isFile(p) {
 			return p
 		}
 	}
@@ -368,7 +487,7 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 	cutoff6h := time.Now().Add(-6 * time.Hour)
 	index := agyWorkspaces(filepath.Dir(brain))
 
-	files, _ := filepath.Glob(filepath.Join(brain, "*", ".system_generated", "logs", "transcript.jsonl"))
+	files, _ := tccPermGuard.glob(filepath.Join(brain, "*", ".system_generated", "logs", "transcript.jsonl"))
 	type cand struct {
 		path        string
 		born        time.Time
@@ -396,7 +515,7 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 		if !match {
 			continue
 		}
-		fi, err := os.Stat(f)
+		fi, err := tccPermGuard.stat(f)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 			continue
 		}
@@ -507,7 +626,7 @@ func (s *Server) agyCLIResumeData(id string) bool {
 func (s *Server) recentAgyCLI() []desktopRow {
 	root := filepath.Join(s.home, ".gemini", "antigravity-cli")
 	brain := filepath.Join(root, "brain")
-	entries, err := os.ReadDir(brain)
+	entries, err := tccPermGuard.readDir(brain)
 	if err != nil {
 		return nil
 	}
@@ -518,8 +637,15 @@ func (s *Server) recentAgyCLI() []desktopRow {
 		if !entry.IsDir() || !conversationRe.MatchString(id) {
 			continue
 		}
-		path := filepath.Join(brain, id, ".system_generated", "logs", "transcript.jsonl")
-		info, err := os.Stat(path)
+		logsDir := filepath.Join(brain, id, ".system_generated", "logs")
+		path := filepath.Join(logsDir, "transcript.jsonl")
+		info, err := tccPermGuard.stat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			full := filepath.Join(logsDir, "transcript_full.jsonl")
+			if fi, ferr := tccPermGuard.stat(full); ferr == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+				path, info, err = full, fi, nil
+			}
+		}
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.ModTime().Before(cutoff) {
 			continue
 		}
@@ -531,7 +657,7 @@ func (s *Server) recentAgyCLI() []desktopRow {
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].updated.After(candidates[j].updated) })
 	var meta *sql.Stmt
-	if index := filepath.Join(root, "conversation_summaries.db"); isFile(index) {
+	if index := filepath.Join(root, "conversation_summaries.db"); tccPermGuard.probeFile(index) {
 		db, err := sql.Open("sqlite", "file:"+index+"?mode=ro&_pragma=busy_timeout(2000)")
 		if err != nil {
 			return nil

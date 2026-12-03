@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -1146,7 +1148,7 @@ func TestLocalPluginWebURLWebSyncContract(t *testing.T) {
 	root := filepath.Join("..", "..")
 	read := func(rel string) string {
 		t.Helper()
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
@@ -1418,7 +1420,7 @@ function makeEl(id = "", tagName = "DIV") {
 }
 
 async function runSuite(label, appRelPath) {
-  const source = fs.readFileSync(path.join(rootDir, appRelPath), "utf8");
+  const source = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAsset(path.join(rootDir, appRelPath));
   const marker = "  boot();\n})();";
   assert.ok(source.includes(marker), label + ": boot marker not found");
 
@@ -1731,5 +1733,188 @@ async function runSuite(label, appRelPath) {
 	}
 	if !strings.Contains(string(out), "OK: plugin web open visibility VM tests passed") {
 		t.Fatalf("unexpected node output:\n%s", string(out))
+	}
+}
+
+func TestLocalPluginUpdateAllMultiGitRepoDeduplicationAndSecurity(t *testing.T) {
+	t.Parallel()
+	s, _, collieDir := newTestPluginServer(t)
+	h := s.Routes()
+
+	type fakeRepo struct {
+		commit string
+		branch string
+		dir    string
+		fail   string
+	}
+	packDir := t.TempDir()
+	betaDir := t.TempDir()
+	downDir := t.TempDir()
+
+	writeManifest := func(dir, id, ver string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mf := fmt.Sprintf(`{"schema_version":2,"id":%q,"name":%q,"description":"git fixture","kind":"service","version":%q}`, id, id, ver)
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(mf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(packDir, "collie-plugins.json"), []byte(`{"plugins":["p1/plugin.json","p2/plugin.json"]}`), 0o600)
+	writeManifest(filepath.Join(packDir, "p1"), "git-a1", "1.0.0")
+	writeManifest(filepath.Join(packDir, "p2"), "git-a2", "2.0.0")
+	writeManifest(betaDir, "git-b1", "1.0.0")
+	writeManifest(downDir, "git-down", "1.0.0")
+
+	packURL := "https://token_secret_abc@github.com/example/pack-alpha.git"
+	betaURL := "git@github.com:example/plugin-beta.git"
+	downURL := "https://github.com/example/down-repo.git"
+
+	var mu sync.Mutex
+	repos := map[string]*fakeRepo{
+		packURL: {commit: "aaa1111", branch: "main", dir: packDir},
+		betaURL: {commit: "bbb1111", branch: "main", dir: betaDir},
+		downURL: {commit: "ddd1111", branch: "main", dir: downDir},
+	}
+	cloneCounts := map[string]int{}
+	cloneMetaByDir := map[string]string{}
+
+	s.sup.plugins.runGitFn = func(_ context.Context, cwd string, args ...string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(args) > 0 && args[0] == "clone" {
+			if len(args) < 3 {
+				return "", fmt.Errorf("bad clone args: %v", args)
+			}
+			srcURL := args[len(args)-2]
+			dstDir := args[len(args)-1]
+			cloneCounts[srcURL]++
+			fr := repos[srcURL]
+			if fr == nil {
+				return "", fmt.Errorf("unknown fake repo %q", srcURL)
+			}
+			if fr.fail != "" {
+				return "", fmt.Errorf("%s", fr.fail)
+			}
+			if err := copyPluginDirSafely(fr.dir, dstDir); err != nil {
+				return "", err
+			}
+			cloneMetaByDir[dstDir] = srcURL
+			return "", nil
+		}
+		if len(args) >= 2 && args[0] == "rev-parse" {
+			srcURL := cloneMetaByDir[cwd]
+			fr := repos[srcURL]
+			if fr == nil {
+				return "", fmt.Errorf("not a git repo")
+			}
+			if args[1] == "--short" {
+				return fr.commit + "\n", nil
+			}
+			if args[1] == "--abbrev-ref" {
+				return fr.branch + "\n", nil
+			}
+		}
+		return "", fmt.Errorf("unsupported fake git command: %v", args)
+	}
+
+	// Install all 4 plugins from 3 distinct Git URLs.
+	for _, src := range []string{packURL, betaURL, downURL} {
+		pv, err := s.sup.plugins.PreviewInstall(context.Background(), src, "")
+		if err != nil {
+			t.Fatalf("PreviewInstall %s: %v", src, err)
+		}
+		if _, _, err := s.sup.plugins.ConfirmInstall(context.Background(), LocalPluginInstallRequest{
+			PreviewToken: pv.PreviewToken,
+		}); err != nil {
+			t.Fatalf("ConfirmInstall %s: %v", src, err)
+		}
+	}
+
+	// Verify .meta.json records generic multi-repo metadata & sanitized RepoURL.
+	mA1 := readLocalPluginMeta(filepath.Join(collieDir, "plugins", "git-a1"))
+	if mA1.SourceType != "git_https" || mA1.RepoURL != "https://github.com/example/pack-alpha.git" || mA1.Subpath != "p1" || mA1.Ref != "main" || mA1.Commit != "aaa1111" {
+		t.Fatalf("unexpected git-a1 meta: %+v", mA1)
+	}
+	mB1 := readLocalPluginMeta(filepath.Join(collieDir, "plugins", "git-b1"))
+	if mB1.SourceType != "git_ssh" || mB1.RepoURL != betaURL || mB1.Commit != "bbb1111" {
+		t.Fatalf("unexpected git-b1 meta: %+v", mB1)
+	}
+
+	// Advance upstream repos:
+	// - pack-alpha: bump both git-a1 (1.0.0 -> 1.3.0) and git-a2 (2.0.0 -> 2.1.0), new commit aaa2222
+	// - plugin-beta: commit-only update (bbb1111 -> bbb2222, same version 1.0.0!)
+	// - down-repo: simulate remote network outage
+	mu.Lock()
+	writeManifest(filepath.Join(packDir, "p1"), "git-a1", "1.3.0")
+	writeManifest(filepath.Join(packDir, "p2"), "git-a2", "2.1.0")
+	repos[packURL].commit = "aaa2222"
+	repos[betaURL].commit = "bbb2222"
+	repos[downURL].fail = "fatal: repository unreachable"
+	cloneCounts = map[string]int{}
+	mu.Unlock()
+
+	// Step 1: dry-run batch update via HTTP API.
+	dryRec := doPluginReq(t, h, "POST", "/api/super/plugins/update", map[string]any{"dry_run": true})
+	if dryRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/super/plugins/update dry_run -> %d: %s", dryRec.Code, dryRec.Body.String())
+	}
+	if strings.Contains(dryRec.Body.String(), "token_secret_abc") {
+		t.Fatalf("batch update preview leaked URL credentials:\n%s", dryRec.Body.String())
+	}
+	var dryResp LocalPluginBatchUpdateResponse
+	if err := json.Unmarshal(dryRec.Body.Bytes(), &dryResp); err != nil {
+		t.Fatalf("decode dryResp: %v", err)
+	}
+	if dryResp.PreviewToken == "" || dryResp.Summary.UpdateAvailable != 3 || dryResp.Summary.Failed != 1 {
+		t.Fatalf("unexpected batch preview response: %+v", dryResp)
+	}
+
+	// Verify pack-alpha (2 plugins sharing same repo+ref) was cloned ONLY ONCE!
+	mu.Lock()
+	packClones := cloneCounts[packURL]
+	betaClones := cloneCounts[betaURL]
+	mu.Unlock()
+	if packClones != 1 || betaClones != 1 {
+		t.Fatalf("expected 1 clone per unique (source, ref), got pack=%d beta=%d", packClones, betaClones)
+	}
+
+	// Step 2: apply confirmed batch update via HTTP API (must NOT re-clone!).
+	applyRec := doPluginReq(t, h, "POST", "/api/super/plugins/update", map[string]any{
+		"preview_token": dryResp.PreviewToken,
+	})
+	if applyRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/super/plugins/update apply -> %d: %s", applyRec.Code, applyRec.Body.String())
+	}
+	if strings.Contains(applyRec.Body.String(), "token_secret_abc") {
+		t.Fatalf("batch update apply leaked URL credentials:\n%s", applyRec.Body.String())
+	}
+	var applyResp LocalPluginBatchUpdateResponse
+	if err := json.Unmarshal(applyRec.Body.Bytes(), &applyResp); err != nil {
+		t.Fatalf("decode applyResp: %v", err)
+	}
+	if applyResp.Summary.Updated != 3 || applyResp.Summary.Failed != 1 {
+		t.Fatalf("unexpected batch apply summary: %+v", applyResp.Summary)
+	}
+	mu.Lock()
+	packClonesAfter := cloneCounts[packURL]
+	mu.Unlock()
+	if packClonesAfter != 1 {
+		t.Fatalf("apply phase must reuse staged clone without re-cloning, got %d clones", packClonesAfter)
+	}
+
+	// Verify commit-only update landed on git-b1.
+	mB1After := readLocalPluginMeta(filepath.Join(collieDir, "plugins", "git-b1"))
+	if mB1After.Commit != "bbb2222" {
+		t.Fatalf("expected git-b1 commit bbb2222 after commit-only update, got %+v", mB1After)
+	}
+
+	// Replay of one-time batch preview_token must return 400 Bad Request.
+	replayRec := doPluginReq(t, h, "POST", "/api/super/plugins/update", map[string]any{
+		"preview_token": dryResp.PreviewToken,
+	})
+	if replayRec.Code != http.StatusBadRequest {
+		t.Fatalf("replayed batch preview_token must return 400, got %d: %s", replayRec.Code, replayRec.Body.String())
 	}
 }

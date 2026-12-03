@@ -121,7 +121,7 @@ const assert = require("node:assert/strict");
 
 const root = process.argv[1];
 const i18nSrc = fs.readFileSync(path.join(root, "web", "i18n.js"), "utf8");
-const appSrc = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 const demoI18nSrc = fs.readFileSync(path.join(root, "docs", "demo", "i18n.js"), "utf8");
 const demoAppSrc = fs.readFileSync(path.join(root, "docs", "demo", "app.js"), "utf8");
 

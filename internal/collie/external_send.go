@@ -55,9 +55,9 @@ type claudeReg struct {
 func (s *Server) claudeRegs() map[int]*claudeReg {
 	out := map[int]*claudeReg{}
 	dir := filepath.Join(envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude")), "sessions")
-	files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+	files, _ := tccPermGuard.glob(filepath.Join(dir, "*.json"))
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		b, err := tccPermGuard.readFile(f)
 		if err != nil || len(b) > 1<<20 {
 			continue
 		}
@@ -262,7 +262,7 @@ func (s *Server) codexHome() string { return envOr("CODEX_HOME", filepath.Join(s
 
 func (s *Server) codexDaemonSock() string {
 	p := filepath.Join(s.codexHome(), "app-server-control", "app-server-control.sock")
-	if _, err := os.Stat(p); err != nil { // follows the link to the daemon's socket
+	if _, err := tccPermGuard.stat(p); err != nil { // follows the link to the daemon's socket
 		return ""
 	}
 	return p

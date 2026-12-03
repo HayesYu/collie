@@ -246,6 +246,9 @@ type Entry struct {
 	// feishuOriginChain carries pre-resolved candidate origin entry IDs for
 	// ShouldInstantSync (which runs while sp.mu is held and must not re-lock sp.mu).
 	feishuOriginChain []string
+	// feishuWorkerLabel carries an optional pre-resolved readable worker label
+	// for Feishu card header subtitle synthesis (never persisted).
+	feishuWorkerLabel string
 }
 
 // SourceMeta carries optional external message origin metadata.
@@ -278,6 +281,9 @@ var (
 	// followed immediately by "://".
 	sourceURLSchemeRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
 
+	// Safe lowercase external channel identifier (e.g. "feishu", "slack").
+	sourceChannelRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
 	// Explicitly forbidden schemes even when written with "://" (e.g. javascript://%0aalert(1)).
 	blockedSourceURLSchemes = map[string]bool{
 		"javascript":           true,
@@ -309,6 +315,20 @@ var (
 		"livescript":           true,
 	}
 )
+
+// cleanSourceChannel validates an optional external chat channel identifier
+// submitted via /api/super/say (e.g. "feishu", "slack"). Local/web markers and
+// malformed values are rejected so ordinary Web UI messages keep Channel empty.
+func cleanSourceChannel(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "web" || s == "ui" || s == "local" {
+		return ""
+	}
+	if !sourceChannelRe.MatchString(s) {
+		return ""
+	}
+	return s
+}
 
 // cleanSourceLabel normalizes an optional external origin badge label:
 // strips control characters, collapses whitespace/newlines, and caps rune length

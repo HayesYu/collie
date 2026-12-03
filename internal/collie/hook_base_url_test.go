@@ -189,7 +189,7 @@ func TestHookBaseURLFrontendContract(t *testing.T) {
 	}
 
 	root := filepath.Join("..", "..")
-	webApp, err := os.ReadFile(filepath.Join(root, "web", "app.js"))
+	webApp, err := readWebBundleFile(filepath.Join(root, "web", "app.js"))
 	if err != nil {
 		t.Fatalf("read web/app.js: %v", err)
 	}
@@ -211,7 +211,7 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
 const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "app.js keeps boot tail marker");

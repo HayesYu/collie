@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -46,7 +45,7 @@ func TestLoginProxyHintContracts(t *testing.T) {
 	root := filepath.Join("..", "..")
 	read := func(rel string) string {
 		t.Helper()
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
@@ -267,7 +266,7 @@ func TestLoginProxyHintContracts(t *testing.T) {
 		filepath.Join("internal", "collie", "service_env_test.go"),
 		filepath.Join("internal", "collie", "install_script_test.go"),
 	} {
-		b, err := os.ReadFile(filepath.Join(root, rel))
+		b, err := readWebBundleFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
@@ -297,7 +296,7 @@ const vm = require("vm");
 const assert = require("assert");
 
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 const unhandled = [];
 process.on("unhandledRejection", (err) => {

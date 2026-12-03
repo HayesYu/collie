@@ -21,7 +21,7 @@ func TestRefreshUnreadAnchorRegression(t *testing.T) {
 	}
 
 	// Ensure docs/demo/app.js is synced with web/app.js (accounting for scripts/demo.sh path rewrites).
-	webApp, err := os.ReadFile(filepath.Join(root, "web", "app.js"))
+	webApp, err := readWebBundleFile(filepath.Join(root, "web", "app.js"))
 	if err != nil {
 		t.Fatalf("read web/app.js: %v", err)
 	}
@@ -510,7 +510,7 @@ function createHarness(appSrc, { clientH = 600, rowH = 80 } = {}) {
 }
 
 async function runForTarget({ label, file }) {
-  const appSrc = fs.readFileSync(file, "utf8");
+  const appSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAsset(file);
 
   // ── Case 1: Delayed programmatic scroll after finishSuperTopics() stall must NOT poison cache hydrate ──
   {

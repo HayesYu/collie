@@ -471,11 +471,32 @@ func cliSubscribe(args []string) error {
 	return err
 }
 
-func cliStop(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: collie stop <worker>")
+func parseStop(args []string) (map[string]any, error) {
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	force := fs.Bool("force", false, "interrupt immediately without waiting for a post-report reply to finish")
+	reordered := reorderKnownFlagsFirst(args, nil, map[string]bool{"force": true, "h": true, "help": true})
+	if err := fs.Parse(reordered); err != nil {
+		return nil, err
 	}
-	b, err := cliCall("POST", "/api/super/stop", map[string]any{"worker": args[0]})
+	if fs.NArg() != 1 {
+		return nil, fmt.Errorf("usage: collie stop [--force] <worker>")
+	}
+	body := map[string]any{"worker": fs.Arg(0)}
+	if *force {
+		body["force"] = true
+	}
+	return body, nil
+}
+
+func cliStop(args []string) error {
+	body, err := parseStop(args)
+	if err == flag.ErrHelp {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	b, err := cliCallWithTimeout("POST", "/api/super/stop", body, 45*time.Second)
 	if err == nil {
 		printResult(b)
 	}
@@ -1450,8 +1471,9 @@ execution (coding, investigations, builds) to workers; inspect files yourself on
 Update as you go: update ` + "`instructions.md`" + ` right away — one standing rule per short bullet
 (prune stale items; never pack distinct active rules into a dense comma-separated paragraph;
 for recurring schedules, create a timer + a notes/ workflow directly, not here);
-track delegated/waiting work in ` + "`tasks/<slug>.md`" + ` (with a follow-up ` + "`timer`" + `) → ` + "`tasks/done/`" + `.
-Keep ` + "`instructions.md`" + `, ` + "`notes/index.md`" + `, open tasks under ~{{BUDGET}} KB.
+track delegated/waiting work in ` + "`tasks/<slug>.md`" + ` (with a follow-up ` + "`timer`" + `) → ` + "`tasks/done/`" + `;
+keep optional ` + "`okr.md`" + ` (` + "`[x]`/`[~]`/`[ ]`" + ` & triggers → ` + "`okr-done.md`" + `).
+Keep up-front files (` + "`instructions.md`" + `, ` + "`notes/index.md`" + `, ` + "`okr.md`" + `, open tasks) under ~{{BUDGET}} KB.
 
 ## Tools (run in your shell)
 - ` + "`{{BIN}} reply [--re ID] [--topic \"title\"] [--opt \"choice\"]... [--file PATH]... [--check] [--no-copy-open] \"text\"`" + ` — message the human (` + "`--thread X`" + ` for another thread).

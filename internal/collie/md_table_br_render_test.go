@@ -21,8 +21,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = process.argv[1];
-const appSrc = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
-const cssSrc = fs.readFileSync(path.join(root, "web/app.css"), "utf8");
+const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
+const cssSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppCSS(root);
 const demoAppSrc = fs.readFileSync(path.join(root, "docs/demo/app.js"), "utf8");
 const demoCssSrc = fs.readFileSync(path.join(root, "docs/demo/app.css"), "utf8");
 

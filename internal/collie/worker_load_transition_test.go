@@ -16,8 +16,8 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert/strict");
 
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
 const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 
@@ -34,7 +34,7 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.includes("#wd-thread.is-switching-load"), name + " must define calm dimming style while switching cold workers");
   assert.ok(src.includes(".wd-thread > .thread-skel") && src.includes(".side-drawer.is-sheet-opening .wd-thread > .thread-skel"), name + " skeleton entry must use @starting-style and disable transition during mobile sheet open");
   assert.ok(src.includes(".app.has-worker.drawer-wide .wd-skel-veil"), name + " wide desktop must keep .wd-skel-veil padding aligned with .wd-thread");
-  assert.ok(/\.wd-skel-veil\s*\{\s*padding:\s*14px 14px 20px;\s*scrollbar-gutter:\s*auto;\s*\}/.test(src), name + " mobile must keep .wd-skel-veil padding and scrollbar-gutter aligned with .wd-thread");
+  assert.ok(/\.wd-skel-veil\s*\{\s*padding:\s*20px 16px 24px;\s*scrollbar-gutter:\s*auto;\s*\}/.test(src), name + " mobile must keep .wd-skel-veil padding and scrollbar-gutter aligned with .wd-thread");
   const reducedIdx = src.indexOf("@media (prefers-reduced-motion: reduce)");
   assert.ok(reducedIdx > 0, name + " must declare prefers-reduced-motion: reduce");
   assert.ok(src.includes("#wd-thread.is-content-reveal [data-wd-reveal]") && src.includes("#wd-thread.is-switching-load") && src.includes(".wd-skel-veil,"), name + " reduced-motion must disable unit reveal, switch-dim, and veil animations");

@@ -400,8 +400,8 @@ const vm = require("vm");
 const assert = require("assert");
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 // ─── 1. Static HTML & CSS contracts for v0.2.92 ───
 assert.ok(htmlSrc.includes('id="open-notes-btn"') && htmlSrc.includes('id="notes-pane"'), "index.html must include floating notebook trigger and panel");

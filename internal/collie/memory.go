@@ -19,15 +19,16 @@ const memoryLayout = `memory/
   instructions.md   the human's standing instructions and preferences. Read every session.
   notes/index.md    one line per note file saying what it holds. Read every session.
   notes/<topic>.md  reusable knowledge about people, projects, machines, how-tos, and
-                    finished work (where data lives, working commands/queries, pitfalls,
-                    output paths). Default one file per project or domain (billing-api.md,
-                    mobile-app.md); machines.md for computers; agents.md for agent/model
-                    availability, machine workarounds, and explicit human preferences.
-                    Date changing facts (quotas, outages, job progress): "(as of 11-19)".
-                    Read on demand; add one line to index.md per new file.
+                    finished work (data locations, working commands/queries, pitfalls,
+                    output paths). One file per project/domain (billing-api.md,
+                    mobile-app.md); machines.md for computers; agents.md for availability,
+                    workarounds & explicit human preferences. Date changing facts
+                    (quotas, outages, job progress): "(as of 11-19)". Read on demand;
+                    add one line to index.md per new file.
   tasks/<slug>.md   one file per open job: goal, thread id, agents, done/left, next step.
                     Read every session.
   tasks/done/       finished or abandoned tasks, moved here with a closing outcome line.
+  okr.md            optional objectives & [x]/[~]/[ ] milestones/triggers (→ okr-done.md).
   messages.md       recent Collie replies (maintained by hub). Read every session.
 Store pointers (paths, thread ids, URLs), not copies.`
 
@@ -338,6 +339,7 @@ func (sp *Super) upFrontSize() int64 {
 	dir := sp.memDir()
 	add(filepath.Join(dir, "instructions.md"))
 	add(filepath.Join(dir, "notes", "index.md"))
+	add(filepath.Join(dir, "okr.md"))
 	for _, t := range sp.openTasks() {
 		add(filepath.Join(dir, "tasks", t))
 	}
@@ -368,6 +370,9 @@ const migrateNote = "memory.md (and memory-archive.md, if present) are the old s
 func (sp *Super) sessionStart() string {
 	var b strings.Builder
 	b.WriteString("[collie] Session start. If ROUTER.md is not already loaded in your project instructions, read it; then read memory/instructions.md, memory/notes/index.md, memory/messages.md")
+	if isFile(filepath.Join(sp.memDir(), "okr.md")) {
+		b.WriteString(", memory/okr.md")
+	}
 	if t := sp.openTasks(); len(t) > 0 {
 		fmt.Fprintf(&b, " and the open tasks in memory/tasks/ (%s)", strings.Join(t, ", "))
 	} else {

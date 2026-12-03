@@ -319,7 +319,21 @@
                 <div class="np-th-list th-pop-list" id="collie-threads-list" role="list"></div>
               </div>
               <div class="np-sec-panel" id="np-panel-tasks" role="tabpanel" aria-labelledby="np-tab-notes" hidden>
-                <ul class="np-list" id="np-tasks-list"></ul>
+                <ul class="np-list" id="np-tasks-list" role="list"></ul>
+                <div class="np-plan-subsec" id="np-sec-plans" aria-labelledby="np-h-plans">
+                  <div class="np-sec-head">
+                    <h3 class="np-sec-title" id="np-h-plans"><span data-i18n="notes.plans">规划中</span><span class="np-sec-count" id="np-plans-count" aria-hidden="true"></span></h3>
+                    <div class="np-plan-head-acts">
+                      <button type="button" class="np-text-toggle" id="np-plans-open" data-np-okr-open data-i18n="notes.plansFile" hidden>okr.md</button>
+                      <button type="button" class="np-text-toggle" id="np-plans-more" data-np-plans-expand aria-expanded="false" aria-controls="np-plans-tree" hidden></button>
+                    </div>
+                  </div>
+                  <ul class="np-list" id="np-plans-list" role="list"></ul>
+                  <div class="np-plan-tree" id="np-plans-tree" hidden>
+                    <div class="np-okr-groups" id="np-plans-groups"></div>
+                    <div class="np-plan-foot" id="np-plans-foot" hidden></div>
+                  </div>
+                </div>
               </div>
             </section>
             <section class="np-sec" id="np-sec-files" aria-labelledby="np-h-files">
@@ -1106,6 +1120,18 @@
   </form>
 </dialog>
 <input type="file" id="mem-import-file" accept=".zip,application/zip" class="visually-hidden" tabindex="-1" data-i18n-aria="mem.importPickAria" aria-label="选择记忆压缩包">
+
+<!-- ───────────── memory minimal v2 mobile paper reader sheet ───────────── -->
+<dialog class="mem-reader-dialog" id="mem-reader-dialog" closedby="any" aria-labelledby="mem-dlg-title">
+  <div class="mem-sheet-card" id="mem-reader-dialog-inner">
+    <div class="mem-sheet-drag-zone" id="mem-reader-drag-zone">
+      <div class="mem-sheet-grip" aria-hidden="true"></div>
+      <div id="mem-reader-dlg-head"></div>
+    </div>
+    <div class="mem-reader-body mem-scroll-y" id="mem-reader-dlg-body"></div>
+    <div id="mem-reader-dlg-foot"></div>
+  </div>
+</dialog>
 
 <!-- ───────────── account subscription quota popover / mobile sheet ───────────── -->
 <div id="quota-scrim" class="quota-scrim" popover="manual" aria-hidden="true"></div>

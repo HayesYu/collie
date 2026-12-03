@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -56,7 +55,7 @@ func (s *Server) codexIDByName(name string) string {
 
 func (s *Server) loadCodexNames() {
 	path := filepath.Join(envOr("CODEX_HOME", filepath.Join(s.home, ".codex")), "session_index.jsonl")
-	fi, err := os.Stat(path)
+	fi, err := tccPermGuard.stat(path)
 	if err != nil {
 		return
 	}
@@ -64,7 +63,7 @@ func (s *Server) loadCodexNames() {
 	defer codexNames.Unlock()
 	if !fi.ModTime().Equal(codexNames.mod) {
 		m, byName := map[string]string{}, map[string]string{}
-		if f, err := os.Open(path); err == nil {
+		if f, err := tccPermGuard.open(path); err == nil {
 			sc := bufio.NewScanner(f)
 			sc.Buffer(make([]byte, 64<<10), 1<<20)
 			for sc.Scan() {
@@ -104,7 +103,7 @@ func (s *Server) agyTitle(id string) string {
 		cutoff := time.Now().Add(-7 * 24 * time.Hour).UTC().Format("2006-01-02 15:04:05")
 		for _, root := range roots {
 			path := filepath.Join(root, "conversation_summaries.db")
-			if !isFile(path) {
+			if !tccPermGuard.probeFile(path) {
 				continue
 			}
 			db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(2000)")

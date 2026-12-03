@@ -29,7 +29,10 @@ Commands:
   enable <id>                                  enable a plugin
   disable <id>                                 disable a plugin
   logs <id> [--lines N]                        show redacted plugin logs
-  update <id> [--check] [--yes]                preview command/permission diff and update a plugin
+  update <id> [--source SRC] [--ref REF] [--check] [--yes] [--no-restart] [--json]
+                                               preview command/permission diff and update a plugin
+  update --all [--check] [--yes] [--no-restart] [--json]
+                                               check or update all installed plugins with recorded sources
   remove <id> [--purge]                        remove a plugin (alias: rm, uninstall; keeps config backup unless --purge)
   doctor [id] [--json]                         diagnose plugin manifest, prerequisites, permissions, and health
   validate [--strict] [--json] [dir]           validate a local plugin directory (default: current directory)
@@ -304,6 +307,15 @@ func (r *pluginCLIRunner) cmdInfo(args []string) error {
 	fmt.Fprintf(r.out, "Install dir:  %s\n", found.InstallDir)
 	if found.Source != "" {
 		fmt.Fprintf(r.out, "Source:       %s\n", found.Source)
+	}
+	if found.SourceType != "" {
+		fmt.Fprintf(r.out, "Source type:  %s\n", found.SourceType)
+	}
+	if found.SourceSubpath != "" {
+		fmt.Fprintf(r.out, "Source path:  %s\n", found.SourceSubpath)
+	}
+	if found.SourceRepoURL != "" && found.SourceRepoURL != found.Repository && !strings.HasPrefix(found.Source, found.SourceRepoURL) {
+		fmt.Fprintf(r.out, "Source repo:  %s\n", found.SourceRepoURL)
 	}
 	if found.Manager != "" {
 		fmt.Fprintf(r.out, "Manager:      %s\n", found.Manager)
@@ -651,27 +663,67 @@ func (r *pluginCLIRunner) cmdLogs(args []string) error {
 	return nil
 }
 
+func formatPluginVersionTransition(curVer, latestVer, curCommit, latestCommit string) string {
+	verLine := fmt.Sprintf("%s -> %s", orStr(curVer, "unknown"), orStr(latestVer, "unknown"))
+	showCommits := (curCommit != "" || latestCommit != "") &&
+		!(curCommit == "local directory" && (latestCommit == "" || latestCommit == "local directory")) &&
+		!(curCommit == "" && latestCommit == "local directory")
+	if showCommits && (curCommit != latestCommit || curVer == latestVer) {
+		verLine += fmt.Sprintf(" (commit %s -> %s)", orStr(curCommit, "-"), orStr(latestCommit, "-"))
+	}
+	return verLine
+}
+
 func (r *pluginCLIRunner) cmdUpdate(args []string) error {
 	fs := flag.NewFlagSet("plugin update", flag.ContinueOnError)
 	fs.SetOutput(r.errOut)
+	all := fs.Bool("all", false, "check or update all installed plugins with recorded sources")
 	yes := fs.Bool("yes", false, "skip interactive y/N confirmation (for scripts)")
-	checkOnly := fs.Bool("check", false, "preview available update and security diff without applying")
-	reordered := reorderKnownFlagsFirst(args, map[string]bool{}, map[string]bool{"yes": true, "check": true, "h": true, "help": true})
+	checkOnly := fs.Bool("check", false, "preview available update(s) and security diff without applying")
+	noRestart := fs.Bool("no-restart", false, "do not automatically restart running plugins after update")
+	asJSON := fs.Bool("json", false, "output raw JSON")
+	sourceFlag := fs.String("source", "", "override installation source path or Git URL (single plugin only)")
+	refFlag := fs.String("ref", "", "override Git branch, tag, or ref (single plugin only)")
+	reordered := reorderKnownFlagsFirst(
+		args,
+		map[string]bool{"source": true, "ref": true},
+		map[string]bool{"all": true, "yes": true, "check": true, "no-restart": true, "json": true, "h": true, "help": true},
+	)
 	if err := fs.Parse(reordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
+	if *all {
+		if fs.NArg() > 0 {
+			return fmt.Errorf("cannot combine --all with a plugin id; usage: collie plugin update --all [--check] [--yes] [--no-restart] [--json]")
+		}
+		if strings.TrimSpace(*sourceFlag) != "" || strings.TrimSpace(*refFlag) != "" {
+			return fmt.Errorf("cannot combine --all with --source or --ref")
+		}
+		return r.cmdUpdateAll(*checkOnly, *yes, *noRestart, *asJSON)
+	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: collie plugin update <id> [--check] [--yes]")
+		return fmt.Errorf("usage: collie plugin update <id> [--source SRC] [--ref REF] [--check] [--yes] [--no-restart] [--json]\n       collie plugin update --all [--check] [--yes] [--no-restart] [--json]")
 	}
 	id := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	src := ""
+	if strings.TrimSpace(*sourceFlag) != "" {
+		src = r.normalizeLocalSourceArg(*sourceFlag)
+	}
+	return r.cmdUpdateOne(id, src, strings.TrimSpace(*refFlag), *checkOnly, *yes, *noRestart, *asJSON)
+}
+
+func (r *pluginCLIRunner) cmdUpdateOne(id, source, ref string, checkOnly, yes, noRestart, asJSON bool) error {
 	timeout := localPluginInstallTimeout + 15*time.Second
 
 	// Step 1: Dry-run update preview & manifest diff
 	dryBytes, err := r.callAPI("POST", "/api/super/plugins/"+url.PathEscape(id)+"/update", LocalPluginUpdateRequest{
-		DryRun: true,
+		DryRun:    true,
+		Source:    source,
+		Ref:       ref,
+		NoRestart: noRestart,
 	}, timeout)
 	if err != nil {
 		return err
@@ -687,55 +739,74 @@ func (r *pluginCLIRunner) cmdUpdate(args []string) error {
 	}
 	hasDiff := diff != nil && diff.HasChanges
 
-	fmt.Fprintf(r.out, "Plugin:  %s\n", id)
-	verLine := fmt.Sprintf("%s -> %s", orStr(dryResp.CurrentVersion, "unknown"), orStr(dryResp.LatestVersion, "unknown"))
-	if dryResp.CurrentCommit != "" || dryResp.LatestCommit != "" {
-		verLine += fmt.Sprintf(" (commit %s -> %s)", orStr(dryResp.CurrentCommit, "-"), orStr(dryResp.LatestCommit, "-"))
-	}
-	fmt.Fprintf(r.out, "Version: %s\n", verLine)
-
-	if dryResp.Manifest != nil {
-		if dryResp.Manifest.ManifestSHA256 != "" {
-			sha := dryResp.Manifest.ManifestSHA256
-			if len(sha) > 16 {
-				sha = sha[:16] + "…"
-			}
-			fmt.Fprintf(r.out, "SHA-256: %s\n", sha)
-		}
-		r.writeCompatSection(dryResp.Manifest.Compat)
-		r.writePermissionsSection(dryResp.Manifest.Permissions)
-		r.writeCommandsSection(dryResp.Manifest.Commands)
-	}
-	if hasDiff {
-		r.writeDiffSection(diff)
-	}
-
-	if !dryResp.HasUpdate && !hasDiff {
-		fmt.Fprintf(r.out, "Plugin %s is already up to date (%s).\n", id, dryResp.CurrentVersion)
-		return nil
-	}
-	if *checkOnly {
-		return nil
-	}
-
-	if !*yes {
-		prompt := "\nProceed with update? [y/N]: "
-		if diff != nil && diff.RequiresConfirmation {
-			prompt = "\nAccept the command/permission changes above and apply update? [y/N]: "
-		}
-		ok, perr := r.promptYesNo(prompt)
-		if perr != nil {
-			return perr
-		}
-		if !ok {
-			fmt.Fprintln(r.out, "Update canceled.")
+	if asJSON {
+		if checkOnly || (!dryResp.HasUpdate && !hasDiff) {
+			out, _ := json.MarshalIndent(dryResp, "", "  ")
+			fmt.Fprintln(r.out, string(out))
 			return nil
+		}
+		if !yes {
+			return fmt.Errorf("--json requires --check or --yes when an update is available")
+		}
+	} else {
+		fmt.Fprintf(r.out, "Plugin:  %s\n", id)
+		if dryResp.Source != "" {
+			srcLine := dryResp.Source
+			if dryResp.Ref != "" {
+				srcLine += " (" + dryResp.Ref + ")"
+			}
+			fmt.Fprintf(r.out, "Source:  %s\n", srcLine)
+		}
+		verLine := fmt.Sprintf("%s -> %s", orStr(dryResp.CurrentVersion, "unknown"), orStr(dryResp.LatestVersion, "unknown"))
+		if dryResp.CurrentCommit != "" || dryResp.LatestCommit != "" {
+			verLine += fmt.Sprintf(" (commit %s -> %s)", orStr(dryResp.CurrentCommit, "-"), orStr(dryResp.LatestCommit, "-"))
+		}
+		fmt.Fprintf(r.out, "Version: %s\n", verLine)
+
+		if dryResp.Manifest != nil {
+			if dryResp.Manifest.ManifestSHA256 != "" {
+				sha := dryResp.Manifest.ManifestSHA256
+				if len(sha) > 16 {
+					sha = sha[:16] + "…"
+				}
+				fmt.Fprintf(r.out, "SHA-256: %s\n", sha)
+			}
+			r.writeCompatSection(dryResp.Manifest.Compat)
+			r.writePermissionsSection(dryResp.Manifest.Permissions)
+			r.writeCommandsSection(dryResp.Manifest.Commands)
+		}
+		if hasDiff {
+			r.writeDiffSection(diff)
+		}
+
+		if !dryResp.HasUpdate && !hasDiff {
+			fmt.Fprintf(r.out, "Plugin %s is already up to date (%s).\n", id, dryResp.CurrentVersion)
+			return nil
+		}
+		if checkOnly {
+			return nil
+		}
+
+		if !yes {
+			prompt := "\nProceed with update? [y/N]: "
+			if diff != nil && diff.RequiresConfirmation {
+				prompt = "\nAccept the command/permission changes above and apply update? [y/N]: "
+			}
+			ok, perr := r.promptYesNo(prompt)
+			if perr != nil {
+				return perr
+			}
+			if !ok {
+				fmt.Fprintln(r.out, "Update canceled.")
+				return nil
+			}
 		}
 	}
 
 	// Step 2: Apply confirmed update
 	applyBytes, err := r.callAPI("POST", "/api/super/plugins/"+url.PathEscape(id)+"/update", LocalPluginUpdateRequest{
 		PreviewToken: dryResp.PreviewToken,
+		NoRestart:    noRestart,
 	}, timeout)
 	if err != nil {
 		return err
@@ -745,15 +816,222 @@ func (r *pluginCLIRunner) cmdUpdate(args []string) error {
 		r.out.Write(applyBytes)
 		return nil
 	}
+	if asJSON {
+		out, _ := json.MarshalIndent(applyResp, "", "  ")
+		fmt.Fprintln(r.out, string(out))
+		return nil
+	}
 	state := "ok"
 	newVer := applyResp.LatestVersion
 	if applyResp.Plugin != nil {
 		state = applyResp.Plugin.State
 		newVer = applyResp.Plugin.Version
 	}
+	if applyResp.Restarted {
+		state += ", restarted"
+	}
 	fmt.Fprintf(r.out, "✓ Updated %s -> v%s (%s)\n", id, newVer, state)
 	if strings.TrimSpace(applyResp.Output) != "" {
 		fmt.Fprintln(r.out, applyResp.Output)
+	}
+	return nil
+}
+
+func (r *pluginCLIRunner) cmdUpdateAll(checkOnly, yes, noRestart, asJSON bool) error {
+	timeout := localPluginBatchUpdateTimeout + 15*time.Second
+
+	// Step 1: Dry-run check across all installed plugins
+	dryBytes, err := r.callAPI("POST", "/api/super/plugins/update", LocalPluginBatchUpdateRequest{
+		DryRun:    true,
+		NoRestart: noRestart,
+	}, timeout)
+	if err != nil {
+		return err
+	}
+	var dryResp LocalPluginBatchUpdateResponse
+	if err := json.Unmarshal(dryBytes, &dryResp); err != nil {
+		return fmt.Errorf("parse batch update preview: %w", err)
+	}
+
+	if len(dryResp.Items) == 0 && len(dryResp.Errors) == 0 {
+		if asJSON {
+			out, _ := json.MarshalIndent(dryResp, "", "  ")
+			fmt.Fprintln(r.out, string(out))
+			return nil
+		}
+		fmt.Fprintln(r.out, "No plugins installed.")
+		return nil
+	}
+
+	failCount := dryResp.Summary.Failed + len(dryResp.Errors)
+
+	if asJSON {
+		if checkOnly || dryResp.Summary.UpdateAvailable == 0 {
+			out, _ := json.MarshalIndent(dryResp, "", "  ")
+			fmt.Fprintln(r.out, string(out))
+			if failCount > 0 {
+				return fmt.Errorf("plugin update --all failed for %d plugin(s)", failCount)
+			}
+			return nil
+		}
+		if !yes {
+			return fmt.Errorf("--json requires --check or --yes when updates are available")
+		}
+	} else {
+		showFullPreview := checkOnly || dryResp.Summary.UpdateAvailable == 0 || !yes
+		for _, it := range dryResp.Items {
+			switch it.Status {
+			case "update_available":
+				diff := it.Diff
+				if diff == nil && it.Manifest != nil {
+					diff = it.Manifest.Diff
+				}
+				if showFullPreview {
+					srcTag := ""
+					if it.Source != "" {
+						srcTag = " [" + it.Source
+						if it.Ref != "" {
+							srcTag += " · " + it.Ref
+						}
+						srcTag += "]"
+					}
+					fmt.Fprintf(r.out, "↑ %s: %s%s\n", it.ID, formatPluginVersionTransition(it.CurrentVersion, it.LatestVersion, it.CurrentCommit, it.LatestCommit), srcTag)
+					if it.Manifest != nil && it.Manifest.Compat != nil && !it.Manifest.Compat.Compatible {
+						r.writeCompatSection(it.Manifest.Compat)
+					}
+				}
+				if diff != nil && diff.HasChanges {
+					if !showFullPreview {
+						fmt.Fprintf(r.out, "Plugin %s:\n", it.ID)
+					}
+					r.writeDiffSection(diff)
+				}
+			case "up_to_date":
+				if showFullPreview {
+					fmt.Fprintf(r.out, "· %s: up to date (%s)\n", it.ID, orStr(it.CurrentVersion, "unknown"))
+				}
+			case "skipped":
+				if showFullPreview {
+					fmt.Fprintf(r.out, "- %s: skipped — %s\n", it.ID, orStr(it.SkipReason, "no installation source recorded"))
+				}
+			case "failed":
+				if showFullPreview {
+					fmt.Fprintf(r.out, "✗ %s: failed — %s\n", it.ID, orStr(it.Error, "update check failed"))
+				}
+			}
+		}
+		if showFullPreview && len(dryResp.Errors) > 0 {
+			fmt.Fprintln(r.out, "\nLoad errors:")
+			for _, e := range dryResp.Errors {
+				fmt.Fprintf(r.out, "  ✗ %s (%s): %s\n", orStr(e.ID, "-"), e.Path, e.Error)
+			}
+		}
+
+		if checkOnly {
+			fmt.Fprintf(r.out, "\nSummary: %d update(s) available, %d up to date, %d skipped, %d failed\n",
+				dryResp.Summary.UpdateAvailable, dryResp.Summary.UpToDate, dryResp.Summary.Skipped, failCount)
+			if failCount > 0 {
+				return fmt.Errorf("plugin update --all failed for %d plugin(s)", failCount)
+			}
+			return nil
+		}
+		if dryResp.Summary.UpdateAvailable == 0 {
+			fmt.Fprintf(r.out, "\nSummary: 0 updated, %d up to date, %d skipped, %d failed\n",
+				dryResp.Summary.UpToDate, dryResp.Summary.Skipped, failCount)
+			if failCount > 0 {
+				return fmt.Errorf("plugin update --all failed for %d plugin(s)", failCount)
+			}
+			return nil
+		}
+		if !yes {
+			prompt := fmt.Sprintf("\nProceed with updating %d plugin(s)? [y/N]: ", dryResp.Summary.UpdateAvailable)
+			if dryResp.RequiresConfirmation {
+				prompt = fmt.Sprintf("\nAccept the command/permission changes above and update %d plugin(s)? [y/N]: ", dryResp.Summary.UpdateAvailable)
+			}
+			ok, perr := r.promptYesNo(prompt)
+			if perr != nil {
+				return perr
+			}
+			if !ok {
+				fmt.Fprintln(r.out, "Update canceled.")
+				return nil
+			}
+		}
+	}
+
+	// Step 2: Apply confirmed batch update
+	applyBytes, err := r.callAPI("POST", "/api/super/plugins/update", LocalPluginBatchUpdateRequest{
+		PreviewToken: dryResp.PreviewToken,
+		NoRestart:    noRestart,
+	}, timeout)
+	if err != nil {
+		return err
+	}
+	var applyResp LocalPluginBatchUpdateResponse
+	if err := json.Unmarshal(applyBytes, &applyResp); err != nil {
+		r.out.Write(applyBytes)
+		return nil
+	}
+	applyFailCount := applyResp.Summary.Failed + len(applyResp.Errors)
+	if asJSON {
+		out, _ := json.MarshalIndent(applyResp, "", "  ")
+		fmt.Fprintln(r.out, string(out))
+		if applyFailCount > 0 {
+			return fmt.Errorf("plugin update --all failed for %d plugin(s)", applyFailCount)
+		}
+		return nil
+	}
+
+	if !yes {
+		fmt.Fprintln(r.out)
+	}
+	restartedCount := 0
+	for _, it := range applyResp.Items {
+		switch it.Status {
+		case "updated":
+			state := "ok"
+			if it.Plugin != nil && it.Plugin.State != "" {
+				state = it.Plugin.State
+			}
+			if it.Restarted {
+				restartedCount++
+				state += ", restarted"
+			}
+			srcTag := ""
+			if it.Source != "" {
+				srcTag = " [" + it.Source
+				if it.Ref != "" {
+					srcTag += " · " + it.Ref
+				}
+				srcTag += "]"
+			}
+			fmt.Fprintf(r.out, "✓ %s: %s (%s)%s\n", it.ID, formatPluginVersionTransition(it.CurrentVersion, it.LatestVersion, it.CurrentCommit, it.LatestCommit), state, srcTag)
+			if strings.TrimSpace(it.Output) != "" {
+				fmt.Fprintf(r.out, "  %s\n", strings.ReplaceAll(strings.TrimSpace(it.Output), "\n", "\n  "))
+			}
+		case "up_to_date":
+			fmt.Fprintf(r.out, "· %s: up to date (%s)\n", it.ID, orStr(it.CurrentVersion, "unknown"))
+		case "skipped":
+			fmt.Fprintf(r.out, "- %s: skipped — %s\n", it.ID, orStr(it.SkipReason, "no installation source recorded"))
+		case "failed":
+			fmt.Fprintf(r.out, "✗ %s: failed — %s\n", it.ID, orStr(it.Error, "update failed"))
+		}
+	}
+	if len(applyResp.Errors) > 0 {
+		fmt.Fprintln(r.out, "\nLoad errors:")
+		for _, e := range applyResp.Errors {
+			fmt.Fprintf(r.out, "  ✗ %s (%s): %s\n", orStr(e.ID, "-"), e.Path, e.Error)
+		}
+	}
+	if restartedCount > 0 {
+		fmt.Fprintf(r.out, "\nSummary: %d updated (%d restarted), %d up to date, %d skipped, %d failed\n",
+			applyResp.Summary.Updated, restartedCount, applyResp.Summary.UpToDate, applyResp.Summary.Skipped, applyFailCount)
+	} else {
+		fmt.Fprintf(r.out, "\nSummary: %d updated, %d up to date, %d skipped, %d failed\n",
+			applyResp.Summary.Updated, applyResp.Summary.UpToDate, applyResp.Summary.Skipped, applyFailCount)
+	}
+	if applyFailCount > 0 {
+		return fmt.Errorf("plugin update --all failed for %d plugin(s)", applyFailCount)
 	}
 	return nil
 }

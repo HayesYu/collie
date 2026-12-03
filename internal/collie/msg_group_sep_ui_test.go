@@ -27,8 +27,8 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const appSrc = fs.readFileSync("web/app.js", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 
 // 1) Static contracts: the marked pure helper exists and is wired into the
 //    timeline render loop; the old root-based predicate is gone.

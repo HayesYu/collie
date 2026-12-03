@@ -22,8 +22,8 @@ const assert = require("assert/strict");
 
 const rootDir = process.argv[1];
 const htmlSrc = fs.readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
-const cssSrc = fs.readFileSync(path.join(rootDir, "web", "app.css"), "utf8");
-const appSrc = fs.readFileSync(path.join(rootDir, "web", "app.js"), "utf8");
+const cssSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppCSS(rootDir);
+const appSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppJS(rootDir);
 const demoHtmlSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "index.html"), "utf8");
 const demoCssSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "app.css"), "utf8");
 const demoAppSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "app.js"), "utf8");

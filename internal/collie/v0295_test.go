@@ -169,8 +169,8 @@ const vm = require("vm");
 const assert = require("assert");
 
 const htmlSrc = fs.readFileSync("web/index.html", "utf8");
-const cssSrc = fs.readFileSync("web/app.css", "utf8");
-const appSrc = fs.readFileSync("web/app.js", "utf8");
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 const homeHtml = fs.readFileSync("docs/index.html", "utf8");
 const readmeEn = fs.readFileSync("README.md", "utf8");
 const readmeZh = fs.readFileSync("README.zh-CN.md", "utf8");
@@ -483,17 +483,15 @@ assert.equal(buckets[3].kind, "week");
 assert.equal(buckets[4].label, "2026 年 10 月");
 assert.equal(buckets[4].kind, "month");
 
-// Default idle render: ONLY the most recent day bucket ("今天") is open; older buckets start collapsed
+// Default idle render: minimal v2 archive fold stays collapsed with exact count; search surfaces matching archived item directly
 const memFixture = { dir: "~/.collie", up_front: 100, messages: 0, loaded: 100, budget: 10000, dreams: [], files: doneItems };
 const memIdle = T.renderMemoryHTML(memFixture, "");
-assert.ok(memIdle.html.includes('class="mem-done-buckets"'), "done list renders progressive buckets");
-const openBucketCount = (memIdle.html.match(/<details class="mem-done-bucket" open/g) || []).length;
-assert.equal(openBucketCount, 1, "only the single most recent day bucket must default open");
-assert.ok(memIdle.html.includes('<details class="mem-done-bucket" open data-mem-key="done:day:'), "opened bucket must be a day bucket");
+assert.ok(memIdle.html.includes('id="mem-done-fold"') && memIdle.html.includes("已完成归档 (6)"), "done list renders quiet collapsible archive fold with count");
+assert.ok(!memIdle.html.includes('id="mem-done-fold" data-path="tasks/done/" data-mem-key="group:done" open'), "done archive fold must default collapsed");
 const memSearch = T.renderMemoryHTML(memFixture, "火星计划");
 assert.equal(memSearch.matchedFiles, 1);
-assert.ok(memSearch.html.includes('<details class="mem-done" open'), "search hit auto-expands outer mem-done");
-assert.ok(memSearch.html.includes('<details class="mem-done-bucket" open'), "search hit auto-expands matched month bucket");
+assert.ok(memSearch.html.includes("搜索结果") && memSearch.html.includes('data-open-path="tasks/done/prev-month.md"'), "search hit surfaces matched archived task row directly");
+assert.ok(memSearch.html.includes("上月归档任务"), "search hit renders matched archived task title");
 
 // 2e) .filepane open/close scroll anchoring (#t11394)
 const sc = getEl("#super-thread").parentElement;

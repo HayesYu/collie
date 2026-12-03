@@ -228,6 +228,7 @@
       "collie.banner.act.reading": "{name} 在啃资料…",
       "collie.banner.act.dispatch": "{name} 在摇人干活…",
       "collie.banner.act.replying": "{name} 在输入中…",
+      "collie.banner.act.retrying": "{name} 正在重试…",
       "collie.banner.starting": "Collie 正在醒来…",
       "collie.banner.blocked": "Collie 在等你在电脑上确认",
       "collie.banner.dreaming": "Collie 在做梦，整理完记忆会自己醒来",
@@ -692,6 +693,17 @@
       "notes.nextTimer": "下一条定时",
       "notes.moreTasksTitle": "展开查看全部 {n} 项",
       "notes.emptyTasks": "暂无进行中事项",
+      "notes.plans": "规划中",
+      "notes.emptyPlans": "暂无规划中事项",
+      "notes.plansExpand": "展开全部",
+      "notes.plansCollapse": "收起",
+      "notes.plansFile": "okr.md",
+      "notes.plansArchive": "已归档",
+      "notes.plansOpenFile": "查看 {name}",
+      "notes.planDoing": "推进中",
+      "notes.planDone": "已完成",
+      "notes.planReady": "条件已就绪",
+      "notes.planConfirm": "待确认",
       "notes.moreFilesTitle": "展开查看全部 {n} 个产物",
       "notes.emptyFiles": "今日暂无新产物",
       "notes.moreTimersTitle": "展开查看全部 {n} 条定时",
@@ -928,6 +940,63 @@
       "mem.importPeersSuffix": "（含 {n} 位好狗友配对配置）",
       "mem.importSuccess": "已{mode} {n} 个记忆文件{backup}",
       "mem.importNetErr": "网络异常，请稍后重试",
+      "mem.searchShortPlaceholder": "搜索记忆…",
+      "mem.searchCountShort": "{n} 项",
+      "mem.searchResultsTitle": "搜索结果",
+      "mem.searchClearShort": "清空",
+      "mem.searchEmptyMinimalSub": "换个关键词试试，支持检索目标、进行中、约定、笔记与整理日志。",
+      "mem.organizeBtn": "整理",
+      "mem.organizingBtn": "整理中…",
+      "mem.lastOrganize": "上次整理：{time}",
+      "mem.organizingWhisper": "正在整理记忆…",
+      "mem.openLatestDreamTitle": "打开最新整理日志",
+      "mem.budgetOverNotice": "前置记忆已超过 {cap}（当前 {cur}），可点击右侧「整理」让 Collie 精简。",
+      "mem.okrTitle": "目标",
+      "mem.okrFocusPrefix": "焦点：",
+      "mem.okrRecentPrefix": "近况：",
+      "mem.okrEmptyHint": "点击查看或编辑目标文档",
+      "mem.activeTitle": "进行中",
+      "mem.archivedSummary": "已完成归档 ({n})",
+      "mem.rulesTitle": "长期约定",
+      "mem.rulesOpenAria": "打开长期约定文档",
+      "mem.rulesInferredNote": "（自动提炼）",
+      "mem.rulesEmptyHint": "暂无约定，点击编辑 Markdown 添加",
+      "mem.notesArchiveTitle": "笔记与归档",
+      "mem.notesIndexAct": "索引",
+      "mem.notesEmpty": "暂无笔记",
+      "mem.logsTitle": "整理日志",
+      "mem.logsEmpty": "暂无整理日志",
+      "mem.dreamLogTitle": "整理日志 · {stamp}",
+      "mem.msgFootSummaryHtml": "最近对话缓存 · <code>messages.md</code>（只读）",
+      "mem.msgFootTitle": "最近对话缓存",
+      "mem.msgFootOpen": "在阅读栏查看原文",
+      "mem.msgFootEmpty": "暂无近期对话缓存",
+      "mem.readerAria": "纸面阅读与轻编辑",
+      "mem.readerCloseAria": "关闭阅读栏",
+      "mem.readerEditMd": "编辑 Markdown",
+      "mem.readerReadOnly": "只读",
+      "mem.readerBack": "← 返回",
+      "mem.editorBodyAria": "Markdown 正文",
+      "mem.editorSaveShortcut": "{size} · ⌘S 保存",
+      "mem.savedFile": "已保存 {path}",
+      "mem.saveFailed": "保存失败",
+      "mem.kindOkr": "目标",
+      "mem.kindTask": "进行中",
+      "mem.kindDone": "已完成归档",
+      "mem.kindDoneShort": "已归档",
+      "mem.kindRules": "长期约定",
+      "mem.kindNote": "笔记",
+      "mem.kindDream": "整理日志",
+      "mem.kindDreamRO": "整理日志 · 只读",
+      "mem.kindMessages": "对话缓存",
+      "mem.kindMessagesRO": "对话缓存 · 只读",
+      "mem.kindLegacyRO": "旧版记忆 · 只读",
+      "mem.kindMemory": "记忆",
+      "mem.timeJustNow": "刚刚",
+      "mem.timeMinsAgo": "{n} 分钟前",
+      "mem.timeHoursAgo": "{n} 小时前",
+      "mem.timeYesterday": "昨天",
+      "mem.timeDaysAgo": "{n} 天前",
 
       // ── Timers
       "timer.modalTitle": "新建定时",
@@ -2139,6 +2208,7 @@
       "file.snapCsvData": "{ext} 表格数据",
       "file.videoAria": "视频 {name}",
       "file.videoTooBig": "视频超过 100 MB，无法在线预览（可点右上角下载原件）。",
+      "file.videoDownloadAtHub": "视频超过 100 MB，请直接打开文件所在的 Hub 下载原件。",
       "file.videoCantPlay": "这段视频暂时无法在浏览器直接播放（可点右上角下载原件）。",
       "file.videoOpenTip": "在文件抽屉打开视频 {name}",
       "file.videoDownloadTip": "下载视频 {name}",
@@ -2602,6 +2672,7 @@
       "collie.banner.act.reading": "{name} is digging into details…",
       "collie.banner.act.dispatch": "{name} is rounding up help…",
       "collie.banner.act.replying": "{name} is typing…",
+      "collie.banner.act.retrying": "{name} is retrying…",
       "collie.banner.starting": "Collie is waking up…",
       "collie.banner.blocked": "Collie is waiting for confirmation on your machine",
       "collie.banner.dreaming": "Collie is dreaming and organizing memory — it will wake automatically",
@@ -3067,6 +3138,17 @@
       "notes.nextTimer": "Next timer",
       "notes.moreTasksTitle": "Show all {n} items",
       "notes.emptyTasks": "No active tasks",
+      "notes.plans": "Plans",
+      "notes.emptyPlans": "No planned items",
+      "notes.plansExpand": "Show all",
+      "notes.plansCollapse": "Collapse",
+      "notes.plansFile": "okr.md",
+      "notes.plansArchive": "Archive",
+      "notes.plansOpenFile": "Open {name}",
+      "notes.planDoing": "In progress",
+      "notes.planDone": "Done",
+      "notes.planReady": "Ready",
+      "notes.planConfirm": "Needs confirm",
       "notes.moreFilesTitle": "Show all {n} files",
       "notes.emptyFiles": "No files created today",
       "notes.moreTimersTitle": "Show all {n} timers",
@@ -3303,6 +3385,63 @@
       "mem.importPeersSuffix": " (+ {n} pal pairing(s))",
       "mem.importSuccess": "{mode} {n} memory files{backup}",
       "mem.importNetErr": "Network error — please try again",
+      "mem.searchShortPlaceholder": "Search memory…",
+      "mem.searchCountShort": "{n}",
+      "mem.searchResultsTitle": "Search results",
+      "mem.searchClearShort": "Clear",
+      "mem.searchEmptyMinimalSub": "Try another keyword across goals, active tasks, rules, notes, and tidy logs.",
+      "mem.organizeBtn": "Organize",
+      "mem.organizingBtn": "Organizing…",
+      "mem.lastOrganize": "Last tidy: {time}",
+      "mem.organizingWhisper": "Tidying memory…",
+      "mem.openLatestDreamTitle": "Open latest tidy log",
+      "mem.budgetOverNotice": "Preloaded memory exceeds {cap} ({cur}). Click Organize to trim it.",
+      "mem.okrTitle": "Goals",
+      "mem.okrFocusPrefix": "Focus: ",
+      "mem.okrRecentPrefix": "Recent: ",
+      "mem.okrEmptyHint": "Click to view or edit goals",
+      "mem.activeTitle": "Active",
+      "mem.archivedSummary": "Archived ({n})",
+      "mem.rulesTitle": "Standing rules",
+      "mem.rulesOpenAria": "Open standing rules",
+      "mem.rulesInferredNote": " (inferred)",
+      "mem.rulesEmptyHint": "No rules yet — click Edit to add in Markdown",
+      "mem.notesArchiveTitle": "Notes & logs",
+      "mem.notesIndexAct": "Index",
+      "mem.notesEmpty": "No notes yet",
+      "mem.logsTitle": "Tidy logs",
+      "mem.logsEmpty": "No tidy logs yet",
+      "mem.dreamLogTitle": "Tidy log · {stamp}",
+      "mem.msgFootSummaryHtml": "Recent reply cache · <code>messages.md</code> (read-only)",
+      "mem.msgFootTitle": "Recent reply cache",
+      "mem.msgFootOpen": "Open source in reader",
+      "mem.msgFootEmpty": "No recent replies cached",
+      "mem.readerAria": "Paper reader & Markdown editor",
+      "mem.readerCloseAria": "Close reader",
+      "mem.readerEditMd": "Edit Markdown",
+      "mem.readerReadOnly": "Read-only",
+      "mem.readerBack": "← Back",
+      "mem.editorBodyAria": "Markdown content",
+      "mem.editorSaveShortcut": "{size} · ⌘S to save",
+      "mem.savedFile": "Saved {path}",
+      "mem.saveFailed": "Save failed",
+      "mem.kindOkr": "Goals",
+      "mem.kindTask": "Active",
+      "mem.kindDone": "Archived",
+      "mem.kindDoneShort": "Archived",
+      "mem.kindRules": "Standing rules",
+      "mem.kindNote": "Note",
+      "mem.kindDream": "Tidy log",
+      "mem.kindDreamRO": "Tidy log · Read-only",
+      "mem.kindMessages": "Reply cache",
+      "mem.kindMessagesRO": "Reply cache · Read-only",
+      "mem.kindLegacyRO": "Legacy · Read-only",
+      "mem.kindMemory": "Memory",
+      "mem.timeJustNow": "Just now",
+      "mem.timeMinsAgo": "{n}m ago",
+      "mem.timeHoursAgo": "{n}h ago",
+      "mem.timeYesterday": "Yesterday",
+      "mem.timeDaysAgo": "{n}d ago",
 
       // ── Timers
       "timer.modalTitle": "New timer",
@@ -4514,6 +4653,7 @@
       "file.snapCsvData": "{ext} table",
       "file.videoAria": "Video {name}",
       "file.videoTooBig": "Video exceeds 100 MB and can't be previewed inline (use Download above).",
+      "file.videoDownloadAtHub": "This video exceeds 100 MB. Open the hub that hosts the file to download the original.",
       "file.videoCantPlay": "This video can't be played directly in the browser (use Download above).",
       "file.videoOpenTip": "Open video {name} in file drawer",
       "file.videoDownloadTip": "Download video {name}",
@@ -5038,6 +5178,36 @@
     }
     if ((m = raw.match(/^切到\s+(.+)$/))) {
       return `Switch to ${m[1].replace(/默认模型$/, "default model")}`;
+    }
+    if ((m = raw.match(/^Collie 刚才连续遇到执行中断，自动重试 (\d+) 次后仍未恢复；可以再发一次消息，或在 自动化 → 设置 里换一个引擎$/))) {
+      return `Collie hit repeated execution interruptions and did not recover after ${m[1]} automatic retries — send your message again or switch engines in Automation → Settings.`;
+    }
+    if ((m = raw.match(/^Collie 触发了模型频率限制，自动重试 (\d+) 次后仍未恢复；可以稍后再试，或在 自动化 → 设置 里换一个引擎$/))) {
+      return `Collie hit the model rate limit and did not recover after ${m[1]} automatic retries — try again shortly or switch engines in Automation → Settings.`;
+    }
+    if ((m = raw.match(/^Collie 连接模型服务超时或网络异常，自动重试 (\d+) 次后仍未恢复；请检查网络或代理后再试$/))) {
+      return `Collie timed out or lost connection to the model service after ${m[1]} automatic retries — check your network or proxy and try again.`;
+    }
+    if ((m = raw.match(/^Collie 刚才遇到模型服务异常，自动重试 (\d+) 次后仍未恢复；可以稍后再试，或在 自动化 → 设置 里换一个引擎$/))) {
+      return `Collie hit a model service error and did not recover after ${m[1]} automatic retries — try again shortly or switch engines in Automation → Settings.`;
+    }
+    if (raw === "Collie 当前引擎登录态或鉴权失效，请重新登录后再试，或在 自动化 → 设置 里更换引擎") {
+      return "Collie's engine login or credentials expired — sign in again or switch engines in Automation → Settings.";
+    }
+    if (raw === "Collie 当前配置的引擎未安装或不可用，请在 自动化 → 设置 里更换引擎") {
+      return "Collie's configured engine is not installed or unavailable — switch engines in Automation → Settings.";
+    }
+    if (raw === "Collie 当前配置的模型不可用，请在 自动化 → 设置 里更换模型或引擎") {
+      return "Collie's configured model is unavailable — pick another model or engine in Automation → Settings.";
+    }
+    if (raw === "Collie 当前会话上下文超出模型限制，可以发起交接或重启会话后再试") {
+      return "Collie's session context exceeded the model limit — hand over memory or restart the session and try again.";
+    }
+    if (raw === "Collie 当前模型服务在当前网络地区不可用，请检查代理，或在 自动化 → 设置 里更换引擎") {
+      return "Collie's model service is unavailable in this region/network — check your proxy or switch engines in Automation → Settings.";
+    }
+    if (raw === "Collie 当前请求被模型服务拒绝，请稍后再试，或在 自动化 → 设置 里切换模型或引擎") {
+      return "Collie's request was rejected by the model service — try again shortly or switch models/engines in Automation → Settings.";
     }
     if ((m = raw.match(/^([^\s]+)\s+出错了（已自动重试\s*(\d+)\s*次）[：:]\s*([\s\S]+)$/))) {
       return `${m[1]} errored (after ${m[2]} auto-retries): ${m[3]}`;

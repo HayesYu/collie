@@ -428,8 +428,8 @@ const vm = require("node:vm");
 
 const root = process.argv[1];
 const html = fs.readFileSync(path.join(root, "web/index.html"), "utf8");
-const css = fs.readFileSync(path.join(root, "web/app.css"), "utf8");
-const appJs = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
+const css = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppCSS(root);
+const appJs = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 
 // 1. HTML structure contracts:
 assert.match(html, /id="collie-pending-bar"/, "main chat must have #collie-pending-bar");

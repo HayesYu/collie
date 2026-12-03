@@ -166,7 +166,7 @@ func cwdOf(pids []int) map[int]string {
 	for i, p := range pids {
 		ids[i] = strconv.Itoa(p)
 	}
-	out, _ := exec.Command("lsof", "-a", "-d", "cwd", "-p", strings.Join(ids, ","), "-Fpn").Output()
+	out, _ := exec.Command("lsof", "-nP", "-a", "-d", "cwd", "-p", strings.Join(ids, ","), "-Fpn").Output()
 	pid := 0
 	for _, l := range strings.Split(string(out), "\n") {
 		switch {
@@ -220,11 +220,6 @@ func (s *Server) externalSessions() []*External {
 		}
 		cands = append(cands, p)
 	}
-	pids := make([]int, 0, len(cands))
-	for _, p := range cands {
-		pids = append(pids, p.pid)
-	}
-	cwds := cwdOf(pids)
 	now := time.Now()
 	list := []*External{}
 	// Claude registers each interactive process (maybe a wrapper's child).
@@ -237,10 +232,43 @@ func (s *Server) externalSessions() []*External {
 			}
 		}
 	}
+	type candMeta struct {
+		app     string
+		inHerdr bool
+	}
+	metaOf := make([]candMeta, len(cands))
+	hasExternalTmuxCodex := false
+	for i, p := range cands {
+		app, inHerdr := terminalApp(ps, p)
+		metaOf[i] = candMeta{app: app, inHerdr: inHerdr}
+		if !inHerdr && externalKinds[p.name] == "codex" && app == "tmux" {
+			hasExternalTmuxCodex = true
+		}
+	}
+	cwds := map[int]string{}
+	pids := make([]int, 0, len(cands))
+	for i, p := range cands {
+		if metaOf[i].inHerdr {
+			if hasExternalTmuxCodex && externalKinds[p.name] == "codex" {
+				pids = append(pids, p.pid)
+			}
+			continue
+		}
+		if r := regOf[p.pid]; r != nil && r.Cwd != "" {
+			cwds[p.pid] = r.Cwd
+			continue
+		}
+		pids = append(pids, p.pid)
+	}
+	for pid, c := range cwdOf(pids) {
+		cwds[pid] = c
+	}
 	codexDirs := make(map[string]int)
 	for _, p := range cands {
 		if externalKinds[p.name] == "codex" {
-			codexDirs[cwds[p.pid]]++
+			if c := cwds[p.pid]; c != "" {
+				codexDirs[c]++
+			}
 		}
 	}
 	tmuxTitles := sync.OnceValue(tmuxPaneTitles)
@@ -248,8 +276,8 @@ func (s *Server) externalSessions() []*External {
 	used := map[int]bool{}
 	var codex []*External
 	listed := map[string]bool{}
-	for _, p := range cands {
-		app, inHerdr := terminalApp(ps, p)
+	for i, p := range cands {
+		app, inHerdr := metaOf[i].app, metaOf[i].inHerdr
 		if r := regOf[p.pid]; r != nil {
 			used[r.PID] = true
 		}
@@ -281,8 +309,8 @@ func (s *Server) externalSessions() []*External {
 	s.locateExternalCodex(codex)
 	for _, e := range list {
 		s.reachable(e)
-		if e.path != "" {
-			if fi, err := os.Stat(e.path); err == nil {
+		if e.path != "" && !shouldSkipMacOSBackgroundPath(s.home, e.path) {
+			if fi, err := tccPermGuard.stat(e.path); err == nil {
 				e.Updated = fi.ModTime()
 			}
 			if e.Title == "" {
@@ -375,9 +403,9 @@ func (s *Server) locateExternal(e *External, p *proc) {
 		var reg struct {
 			SessionID string `json:"sessionId"`
 		}
-		if b, err := os.ReadFile(filepath.Join(root, "sessions", strconv.Itoa(p.pid)+".json")); err == nil && json.Unmarshal(b, &reg) == nil && reg.SessionID != "" {
+		if b, err := tccPermGuard.readFile(filepath.Join(root, "sessions", strconv.Itoa(p.pid)+".json")); err == nil && json.Unmarshal(b, &reg) == nil && reg.SessionID != "" {
 			e.Session = reg.SessionID
-			if m, _ := filepath.Glob(filepath.Join(root, "projects", "*", reg.SessionID+".jsonl")); len(m) > 0 {
+			if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", reg.SessionID+".jsonl")); len(m) > 0 {
 				e.path, e.format = m[0], "claude"
 				return
 			}
@@ -418,7 +446,7 @@ func (s *Server) locateExternal(e *External, p *proc) {
 				continue
 			}
 			f := filepath.Join(brain, id, ".system_generated", "logs", "transcript.jsonl")
-			fi, err := os.Stat(f)
+			fi, err := tccPermGuard.stat(f)
 			if err != nil || fi.ModTime().Before(since) || fi.ModTime().Before(bestAt) || agyTranscriptMeta(f).subagent {
 				continue
 			}
@@ -446,9 +474,9 @@ func (s *Server) locateExternalCodex(sessions []*External) {
 		updated  time.Time
 	}
 	latest := map[string]rollout{}
-	files, _ := filepath.Glob(filepath.Join(s.codexHome(), "sessions", "*", "*", "*", "rollout-*.jsonl"))
+	files, _ := tccPermGuard.glob(filepath.Join(s.codexHome(), "sessions", "*", "*", "*", "rollout-*.jsonl"))
 	for _, f := range files {
-		fi, err := os.Stat(f)
+		fi, err := tccPermGuard.stat(f)
 		if err != nil || fi.ModTime().Before(cutoff) {
 			continue
 		}
@@ -465,11 +493,11 @@ func (s *Server) locateExternalCodex(sessions []*External) {
 }
 
 func newestSince(glob string, since time.Time) string {
-	files, _ := filepath.Glob(glob)
+	files, _ := tccPermGuard.glob(glob)
 	var best string
 	var at time.Time
 	for _, f := range files {
-		if fi, err := os.Stat(f); err == nil && !fi.ModTime().Before(since) && fi.ModTime().After(at) {
+		if fi, err := tccPermGuard.stat(f); err == nil && !fi.ModTime().Before(since) && fi.ModTime().After(at) {
 			best, at = f, fi.ModTime()
 		}
 	}
@@ -478,7 +506,7 @@ func newestSince(glob string, since time.Time) string {
 
 // codexMeta reads a rollout's session id and cwd from its first line.
 func codexMeta(path string) (id, cwd string) {
-	f, err := os.Open(path)
+	f, err := tccPermGuard.open(path)
 	if err != nil {
 		return "", ""
 	}
@@ -894,7 +922,7 @@ func collieTranscriptMarked(path string) bool {
 	if ok {
 		return marked
 	}
-	f, err := os.Open(path)
+	f, err := tccPermGuard.open(path)
 	if err != nil {
 		return false
 	}

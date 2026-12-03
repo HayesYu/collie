@@ -1,0 +1,2661 @@
+  // ───────────────────────────── auth
+  let liveEv = null;
+  let liveEvRetryTimer = 0;
+  let liveEvRetryAttempt = 0;
+  let sessionRecoverTimer = 0;
+  let sessionRecoverAttempt = 0;
+  let bootRetryTimer = 0;
+  let bootRetryAttempt = 0;
+  let bootOfflineEl = null;
+  let streamRetryTimer = 0;
+  let streamRetryAttempt = 0;
+  let wdStreamRetryTimer = 0;
+  let wdStreamRetryAttempt = 0;
+  let loginPairFailed = false;
+  const esClosedState = () => (typeof EventSource !== "undefined" && typeof EventSource.CLOSED === "number" ? EventSource.CLOSED : 2);
+  const esOpenState = () => (typeof EventSource !== "undefined" && typeof EventSource.OPEN === "number" ? EventSource.OPEN : 1);
+  // True only when showLogin() has actually mounted the login screen (#login visible & #app hidden).
+  // Guards real browser auth transitions without misfiring in headless/VM harnesses that skip boot().
+  const isLoginVisible = () => Boolean($("#login") && !$("#login").hidden && (!$("#app") || $("#app").hidden));
+  function cancelSessionAutoRecover() {
+    if (sessionRecoverTimer) { clearTimeout(sessionRecoverTimer); sessionRecoverTimer = 0; }
+    sessionRecoverAttempt = 0;
+  }
+  function scheduleSessionAutoRecover() {
+    if (window.__collieDemo || isLoginVisible() || sessionRecoverTimer) return;
+    const delay = Math.min(15000, 2000 * Math.pow(2, Math.min(sessionRecoverAttempt, 3)));
+    sessionRecoverAttempt++;
+    sessionRecoverTimer = setTimeout(async () => {
+      sessionRecoverTimer = 0;
+      if (isLoginVisible()) { sessionRecoverAttempt = 0; return; }
+      if (document.hidden) return; // visibilitychange will retry immediately on return
+      const st = await restoreSessionState();
+      if (isLoginVisible()) return;
+      if (st === "ok") {
+        cancelSessionAutoRecover();
+        setConnDotState(true);
+        if (offlineBootPending) {
+          offlineBootPending = false;
+          boot();
+          return;
+        }
+        if (booted && !cachePreAuth) {
+          connect();
+          silentRevalidateOnResume("auth-recover");
+          reconnectActiveAuxStreams(true);
+        }
+      } else if (st === "revoked") {
+        cancelSessionAutoRecover();
+        clearSnapCache();
+        showLogin();
+      } else {
+        scheduleSessionAutoRecover();
+      }
+    }, delay);
+  }
+  function cancelBootRetry() {
+    if (bootRetryTimer) { clearTimeout(bootRetryTimer); bootRetryTimer = 0; }
+    bootRetryAttempt = 0;
+  }
+  function hideBootOfflineOverlay() {
+    if (bootOfflineEl) {
+      bootOfflineEl.hidden = true;
+      try { bootOfflineEl.remove?.(); } catch {}
+      bootOfflineEl = null;
+    }
+  }
+  function showBootOfflineOverlay(detail = "") {
+    if (window.__collieDemo || isLoginVisible() || !$("#app")?.hidden) return;
+    if (typeof document.createElement !== "function" || !document.body) return;
+    let box = bootOfflineEl || document.getElementById?.("boot-offline");
+    if (!box) {
+      box = document.createElement("section");
+      box.id = "boot-offline";
+      box.className = "boot-offline";
+      box.setAttribute("role", "status");
+      box.setAttribute("aria-live", "polite");
+      box.innerHTML =
+        `<div class="boot-offline-card">`
+        + `<div class="boot-offline-mark" aria-hidden="true"><span class="tl-spin"></span></div>`
+        + `<h1 id="boot-offline-title"></h1>`
+        + `<p id="boot-offline-desc"></p>`
+        + `<div class="boot-offline-acts">`
+        + `<button type="button" class="btn primary" id="boot-offline-retry"></button>`
+        + `<button type="button" class="btn ghost" id="boot-offline-login"></button>`
+        + `</div></div>`;
+      if (typeof document.body.append === "function") document.body.append(box);
+      else if (typeof document.body.appendChild === "function") document.body.appendChild(box);
+      const retryBtn = box.querySelector?.("#boot-offline-retry");
+      retryBtn?.addEventListener?.("click", () => {
+        cancelBootRetry();
+        boot();
+      });
+      const loginBtn = box.querySelector?.("#boot-offline-login");
+      loginBtn?.addEventListener?.("click", () => {
+        cancelBootRetry();
+        hideBootOfflineOverlay();
+        showLogin();
+      });
+      bootOfflineEl = box;
+    }
+    const titleEl = box.querySelector?.("#boot-offline-title");
+    const descEl = box.querySelector?.("#boot-offline-desc");
+    const retryBtn = box.querySelector?.("#boot-offline-retry");
+    const loginBtn = box.querySelector?.("#boot-offline-login");
+    if (titleEl) titleEl.textContent = tx("boot.offlineTitle", "正在重新连接 Collie…");
+    if (descEl) descEl.textContent = detail || tx("boot.offlineDesc", "服务可能正在重启或网络瞬断，稍后将自动恢复，无需重新登录。");
+    if (retryBtn) retryBtn.textContent = tx("boot.retryNow", "立即重试");
+    if (loginBtn) loginBtn.textContent = tx("boot.toLogin", "切换到登录页");
+    box.hidden = false;
+  }
+  function scheduleBootRetry() {
+    if (window.__collieDemo || isLoginVisible() || bootRetryTimer) return;
+    const delay = Math.min(15000, 2000 * Math.pow(2, Math.min(bootRetryAttempt, 3)));
+    bootRetryAttempt++;
+    bootRetryTimer = setTimeout(() => {
+      bootRetryTimer = 0;
+      if (isLoginVisible() || !offlineBootPending) return;
+      if (document.hidden) return;
+      boot();
+    }, delay);
+  }
+  function reconnectActiveAuxStreams(forceRecycle = false) {
+    if (isLoginVisible() || !booted || cachePreAuth) return;
+    try {
+      if (view === "pane" && current && $("#gone")?.hidden) {
+        const sClosed = !stream || stream.readyState === esClosedState();
+        if (sClosed || forceRecycle) {
+          closeStream();
+          openStream();
+        }
+      }
+    } catch {}
+    try {
+      if (activeWorkerKey && wdPaneId && !$("#worker-drawer")?.hidden) {
+        const wClosed = !wdStream || wdStream.readyState === esClosedState();
+        if (wClosed || forceRecycle) {
+          openWorkerDrawerStream({ preserve: true, _isReconnect: true });
+        }
+      }
+    } catch {}
+  }
+  async function trySelfHealFromLogin() {
+    if (window.__collieDemo || !isLoginVisible()) return;
+    if ($("#login-token")?.value?.trim()) return;
+    if (!authBackup.get() && !isPageLoopback()) return;
+    const st = await restoreSessionState();
+    if (st === "ok" && isLoginVisible() && !$("#login-token")?.value?.trim()) {
+      boot();
+    }
+  }
+  function isStandaloneMode() {
+    try {
+      if (window.navigator.standalone === true) return true;
+      if (typeof matchMedia !== "function") return false;
+      return !!(
+        matchMedia("(display-mode: standalone)")?.matches ||
+        matchMedia("(display-mode: window-controls-overlay)")?.matches ||
+        matchMedia("(display-mode: minimal-ui)")?.matches
+      );
+    } catch { return false; }
+  }
+  function syncLoginTip() {
+    const tip = $("#login-tip");
+    if (tip) tip.hidden = !(isStandaloneMode() || loginPairFailed);
+  }
+  function showLogin(opts = {}) {
+    if (opts.pairFailed) loginPairFailed = true;
+    loginSeq++;
+    offlineBootPending = false;
+    cancelSessionAutoRecover();
+    cancelBootRetry();
+    hideBootOfflineOverlay();
+    clearSnapCache();
+    resetCachedHydration();
+    liveSuperSynced = false;
+    if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
+    liveEvRetryAttempt = 0;
+    if (liveEv) { try { liveEv.close(); } catch {} liveEv = null; }
+    try { closeStream(); } catch {}
+    try { closeWorkerDrawerStream(); } catch {}
+    try { clearInterval(extTimer); extTimer = 0; } catch {}
+    try { clearInterval(devTimer); devTimer = 0; } catch {}
+    try { clearInterval(autoTimer); autoTimer = 0; } catch {}
+    $("#app").hidden = true;
+    $("#login").hidden = false;
+    syncLoginTip();
+    setTimeout(() => $("#login-token")?.focus(), 50);
+  }
+  async function login(token) {
+    const tok = String(token || "").trim();
+    const prevTok = authBackup.get();
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ token: tok }),
+    });
+    if (!res.ok) throw new Error("bad token");
+    if (prevTok !== tok) clearSnapCache();
+    authBackup.set(tok);
+  }
+  // A name the hub shows in its device list, e.g. "iPhone · Safari".
+  function deviceName() {
+    const ua = navigator.userAgent;
+    const dev = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+      : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : tx("common.device", "设备");
+    const br = /EdgA?\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : tx("common.browser", "浏览器");
+    return `${dev} · ${br}`;
+  }
+  async function pair(code) {
+    const prevTok = authBackup.get();
+    const res = await fetch("/api/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ code, kind: "browser", name: deviceName() }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || tx("login.pairFailed", "配对失败"));
+    if (data.token) {
+      if (prevTok !== String(data.token).trim()) clearSnapCache();
+      authBackup.set(data.token);
+      store.set("nudge.phonePaired", true);
+    }
+  }
+  $("#login-token")?.addEventListener("input", () => {
+    $("#login-token").removeAttribute("aria-invalid");
+    if ($("#login-error").textContent) $("#login-error").textContent = "";
+  });
+  $("#login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("#login-token");
+    const btn = $("#login-form button[type='submit']");
+    $("#login-error").textContent = "";
+    input.removeAttribute("aria-invalid");
+    const v = input.value.trim();
+    const isPair = /^[A-Z2-7]{8}$/i.test(v);
+    if (btn) btn.disabled = true;
+    try {
+      if (isPair) await pair(v); else await login(v);
+      loginPairFailed = false;
+      input.value = "";
+      await boot();
+    } catch (err) {
+      if (isPair) {
+        loginPairFailed = true;
+        syncLoginTip();
+      }
+      input.setAttribute("aria-invalid", "true");
+      $("#login-error").textContent = isPair ? err.message : tx("login.badToken", "令牌不对");
+      input.focus();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  async function doLogout() {
+    if (!confirm(tx("login.logoutConfirm", "确定退出当前浏览器的登录状态吗？"))) return;
+    clearSnapCache();
+    authBackup.clear();
+    try { await fetch("/api/logout", { method: "POST", credentials: "same-origin" }); } catch {}
+    location.reload();
+  }
+
+  // ───────────────────────────── live state
+  let state = { ok: false, agents: [], shells: [] };
+  let localState = state;     // this hub's own; state adds the other hubs'
+  function tagState(s, h, online) {
+    const k = h.key;
+    const fix = (a) => ({ ...a, hub: k, pane_id: tagged(a.pane_id, k), machine: tagged(a.machine, k),
+      workspace_id: a.workspace_id ? tagged(a.workspace_id, k) : a.workspace_id,
+      // Each hub has its own Collie; only this hub's is "Collie" here.
+      ...(a.name === ROUTER ? { name: "Collie · " + h.name, topic: "Collie · " + h.name } : {}) });
+    const ms = s.machines && s.machines.length ? s.machines : [{ id: "", name: h.name, local: true, online: s.ok !== false }];
+    // A machine's custom alias (set on that hub) wins over its reported
+    // hostname when composing the federated "hub · machine" label.
+    const dispOf = (m) => String(m?.alias || "").trim() || m?.name || "";
+    return {
+      agents: (s.agents || []).map(fix), shells: (s.shells || []).map(fix),
+      machines: ms.map((m) => ({ ...m, hub: k, id: tagged(m.id, k), local: false,
+        name: m.local ? h.name : h.name + " · " + dispOf(m),
+        online: online && (m.local ? s.ok !== false : m.online) })),
+    };
+  }
+  function mergedState() {
+    const parts = [...remote.values()].map((r) => r.state).filter(Boolean);
+    if (!parts.length) return localState;
+    return { ...localState,
+      agents: [...(localState.agents || []), ...parts.flatMap((p) => p.agents)],
+      shells: [...(localState.shells || []), ...parts.flatMap((p) => p.shells)],
+      machines: [...(localState.machines && localState.machines.length ? localState.machines : [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: localState.ok }]),
+        ...parts.flatMap((p) => p.machines)] };
+  }
+  function setLocalState(next) {
+    localState = next;
+    syncReadCursorFromServer(next?.last_read_entry_id, sup.entries);
+    state = mergedState();
+  }
+  function remoteChanged() {
+    const m = mergedState();
+    notifyTransitions(m);
+    state = m;
+    renderSide();
+    if (view === "pane") renderHead();
+    if (activeWorkerKey) syncWorkerDrawerMeta();
+  }
+  function connectHub(h) {
+    let r = remote.get(h.key);
+    if (!r) { r = { state: tagState({}, h, false) }; remote.set(h.key, r); }
+    r.es?.close();
+    const es = r.es = openES("/api/events", h);
+    let gone;
+    es.addEventListener("state", (e) => {
+      clearTimeout(gone);
+      r.online = true; r.raw = JSON.parse(e.data);
+      r.state = tagState(r.raw, h, true);
+      remoteChanged();
+    });
+    es.onerror = () => {
+      // A blip reconnects by itself; only a hub that stays away goes grey.
+      clearTimeout(gone);
+      gone = setTimeout(() => { r.online = false; r.state = tagState({ ...(r.raw || {}), agents: [], shells: [] }, h, false); remoteChanged(); }, 8000);
+      if (es.readyState === EventSource.CLOSED && r.es === es) setTimeout(() => { if (r.es === es) connectHub(h); }, 5000);
+    };
+  }
+  async function loadHubs() {
+    try { hubs = (await api("/api/hubs")).hubs || []; } catch { return; }
+    for (const [k, r] of remote) if (!hubs.some((h) => h.key === k)) { r.es?.close(); remote.delete(k); }
+    for (const h of hubs) if (!remote.get(h.key)?.es || remote.get(h.key).url !== h.url) { connectHub(h); remote.get(h.key).url = h.url; }
+    state = mergedState();
+    renderSide();
+  }
+  let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0 };
+  let prevStatus = new Map();
+  let prevAskVisible = new Map();
+  function isAgentAskVisible(a) {
+    return !!(a && a.status === "blocked" && !a.ask_silenced);
+  }
+  let view = null;     // "collie" | "auto" | "pane" | null
+  let current = null;  // pane id when view === "pane"
+
+  // Coalesce burst SSE "super"/"state" updates into one animation frame and defer
+  // DOM work while the user is mid-IME composition or actively scrolling upward
+  // through Collie chat history so typing and momentum scrolling never drop frames.
+  let superComposing = false;
+  let collieScrolling = false;
+  let collieScrollEndTimer = 0;
+  let collieScrollCapTimer = 0;
+  let deferredScrollMask = 0;
+  let vvTransitioning = false;
+  let deferredViewportMask = 0;
+  let kbFlipRAF = 0, kbFlipTimer = 0, kbFlipEls = [], kbFlipPrimary = null, kbFlipOnEnd = null;
+  let kbFlipDir = 0, kbFlipFocusedEl = null;
+  let kbFlipScroller = null, kbFlipScrollerStartY = 0, kbFlipScrollerTargetY = 0, kbFlipScrollerCurY = 0, kbFlipScrollerPinTop = -1, kbFlipScrollerMargin = false;
+  let kbFlipBars = [], kbFlipBarStartY = 0, kbFlipBarCurY = 0;
+  let rootVHSyncPending = false;
+  function isKbFlipActive() {
+    return !!(kbFlipEls.length || kbFlipScroller);
+  }
+  let deferredSheetMask = 0;
+  let sheetAnimCapTimer = 0;
+  let liveUpdateMask = 0;
+  let liveUpdateRAF = 0;
+  let liveComposeTimer = 0;
+  const LIVE_SIDE = 1, LIVE_PENDING_BARS = 2, LIVE_SUPER = 4, LIVE_UPDATE_ENTRY = 8, LIVE_HEAD = 16;
+  function isAnyMobileSheetAnimating() {
+    for (const id of ["#worker-drawer", "#thread-drawer", "#file-view"]) {
+      const el = $(id);
+      if (el && (el.classList?.contains("is-sheet-opening") || el.classList?.contains("is-sheet-prep") || el.classList?.contains("is-sheet-closing") || (el._slideSettleAt && el._slideSettleAt > performance.now() + 16))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function flushDeferredSheetUpdates() {
+    if (sheetAnimCapTimer) { clearTimeout(sheetAnimCapTimer); sheetAnimCapTimer = 0; }
+    if (deferredSheetMask) {
+      const pending = deferredSheetMask;
+      deferredSheetMask = 0;
+      scheduleLiveUpdates(pending);
+    }
+  }
+  let _lastAnimBg = null, _lastAnimIdle = null;
+  function hasActiveWork() {
+    const rs = sup.router?.status;
+    if (rs === "working" || rs === "starting" || rs === "waiting" || rs === "dreaming") return true;
+    for (const w of sup.workers || []) {
+      if (w && !w.ended && workerBusy(w)) return true;
+    }
+    for (const a of state.agents || []) {
+      if (a && (a.status === "working" || a.status === "starting" || a.status === "waiting")) return true;
+    }
+    return false;
+  }
+  function syncAnimPowerState() {
+    const root = document.documentElement;
+    if (!root?.classList) return;
+    const bg = !!document.hidden;
+    const idle = !hasActiveWork();
+    if (bg !== _lastAnimBg) {
+      _lastAnimBg = bg;
+      root.classList.toggle("is-bg", bg);
+    }
+    if (idle !== _lastAnimIdle) {
+      _lastAnimIdle = idle;
+      root.classList.toggle("is-idle", idle);
+    }
+  }
+  function endCollieUserScroll(dropDeferred = false) {
+    if (collieScrollEndTimer) { clearTimeout(collieScrollEndTimer); collieScrollEndTimer = 0; }
+    if (collieScrollCapTimer) { clearTimeout(collieScrollCapTimer); collieScrollCapTimer = 0; }
+    collieScrolling = false;
+    if (dropDeferred) {
+      deferredScrollMask = 0;
+      return;
+    }
+    if (deferredScrollMask) {
+      const pending = deferredScrollMask;
+      deferredScrollMask = 0;
+      scheduleLiveUpdates(pending);
+    }
+  }
+  function noteCollieUserScroll(sc, opts = null) {
+    if (view !== "collie" || !sc) return false;
+    if (!opts?.checkedProg && consumeCollieProgrammaticScroll(sc)) return false;
+    const nearB = isCollieNearBottom(sc);
+    if (hydratedFromCache && !liveSuperSynced) {
+      if (!nearB || collieUserGestureSinceHydrate) {
+        userScrolledSinceCacheHydrate = true;
+      } else {
+        return false;
+      }
+    }
+    activeCollieRestore = null;
+    cancelInitialAnchor();
+    if (nearB) {
+      if (collieScrolling) endCollieUserScroll(false);
+      return true;
+    }
+    collieScrolling = true;
+    if (collieScrollEndTimer) clearTimeout(collieScrollEndTimer);
+    collieScrollEndTimer = setTimeout(() => {
+      collieScrollEndTimer = 0;
+      endCollieUserScroll(false);
+    }, 150);
+    return true;
+  }
+  function flushLiveUpdates() {
+    liveUpdateRAF = 0;
+    if (liveComposeTimer) { clearTimeout(liveComposeTimer); liveComposeTimer = 0; }
+    const mask = liveUpdateMask;
+    liveUpdateMask = 0;
+    if (!mask) return;
+    if (mask & LIVE_SIDE) renderSide();
+    if (mask & LIVE_PENDING_BARS) renderRouterPendingBars();
+    if (mask & LIVE_UPDATE_ENTRY) renderUpdateEntry();
+    if ((mask & LIVE_HEAD) && view === "pane") renderHead();
+    if ((mask & LIVE_HEAD || mask & LIVE_SIDE || mask & LIVE_SUPER) && activeWorkerKey) syncWorkerDrawerMeta();
+    if ((mask & LIVE_SUPER) && view === "collie") renderSuper();
+  }
+  function scheduleLiveUpdates(mask) {
+    if (collieScrolling && view === "collie" && !superComposing && !document.hidden && typeof requestAnimationFrame === "function") {
+      const deferBits = LIVE_SUPER | (narrow() ? LIVE_SIDE : 0);
+      const toDefer = mask & deferBits;
+      if (toDefer) {
+        deferredScrollMask |= toDefer;
+        mask &= ~deferBits;
+        if (!collieScrollCapTimer) {
+          collieScrollCapTimer = setTimeout(() => {
+            collieScrollCapTimer = 0;
+            if (deferredScrollMask && view === "collie") {
+              const pending = deferredScrollMask;
+              deferredScrollMask = 0;
+              const wasScrolling = collieScrolling;
+              collieScrolling = false;
+              scheduleLiveUpdates(pending);
+              collieScrolling = wasScrolling;
+            }
+          }, 600);
+        }
+      }
+      if (!mask) return;
+    }
+    if ((vvTransitioning || isKbFlipActive()) && view === "collie" && !superComposing && !document.hidden && typeof requestAnimationFrame === "function") {
+      const deferBits = LIVE_SUPER | (narrow() ? LIVE_SIDE : 0);
+      const toDefer = mask & deferBits;
+      if (toDefer) {
+        deferredViewportMask |= toDefer;
+        mask &= ~deferBits;
+      }
+      if (!mask) return;
+    }
+    if (!superComposing && !document.hidden && typeof requestAnimationFrame === "function" && isAnyMobileSheetAnimating()) {
+      const deferBits = LIVE_SUPER | LIVE_SIDE | LIVE_PENDING_BARS | LIVE_HEAD;
+      const toDefer = mask & deferBits;
+      if (toDefer) {
+        deferredSheetMask |= toDefer;
+        mask &= ~deferBits;
+        if (!sheetAnimCapTimer) {
+          sheetAnimCapTimer = setTimeout(() => {
+            sheetAnimCapTimer = 0;
+            if (!isAnyMobileSheetAnimating()) flushDeferredSheetUpdates();
+            else if (deferredSheetMask) {
+              const pending = deferredSheetMask;
+              deferredSheetMask = 0;
+              liveUpdateMask |= pending;
+              flushLiveUpdates();
+            }
+          }, 380);
+        }
+      }
+      if (!mask) return;
+    }
+    liveUpdateMask |= mask;
+    if (superComposing) {
+      if (!liveComposeTimer) {
+        liveComposeTimer = setTimeout(() => {
+          liveComposeTimer = 0;
+          if (liveUpdateMask) flushLiveUpdates();
+        }, 450);
+      }
+      return;
+    }
+    if (document.hidden || typeof requestAnimationFrame !== "function") {
+      flushLiveUpdates();
+      return;
+    }
+    if (!liveUpdateRAF) {
+      let ranSync = false;
+      const id = requestAnimationFrame(() => {
+        ranSync = true;
+        flushLiveUpdates();
+      });
+      if (!ranSync) liveUpdateRAF = id;
+    }
+  }
+  function bindCompositionGuard(el) {
+    if (!el || el._compGuardBound) return;
+    el._compGuardBound = true;
+    const onStart = () => { superComposing = true; };
+    const onUpdate = () => {
+      if (!superComposing || !liveComposeTimer) return;
+      clearTimeout(liveComposeTimer);
+      liveComposeTimer = setTimeout(() => {
+        liveComposeTimer = 0;
+        if (liveUpdateMask) flushLiveUpdates();
+      }, 450);
+    };
+    const onEnd = () => {
+      if (!superComposing) return;
+      superComposing = false;
+      if (liveComposeTimer) { clearTimeout(liveComposeTimer); liveComposeTimer = 0; }
+      if (liveUpdateMask) flushLiveUpdates();
+    };
+    el.addEventListener("compositionstart", onStart);
+    el.addEventListener("compositionupdate", onUpdate);
+    el.addEventListener("compositionend", onEnd);
+    el.addEventListener("blur", onEnd);
+  }
+  function resetCompositionGuard() {
+    if (!superComposing) return;
+    superComposing = false;
+    if (liveComposeTimer) { clearTimeout(liveComposeTimer); liveComposeTimer = 0; }
+    if (liveUpdateMask) scheduleLiveUpdates(0);
+  }
+  bindCompositionGuard($("#super-input"));
+  bindCompositionGuard($("#td-input"));
+
+  function setConnDotState(online) {
+    const isOn = !!online;
+    for (const el of [$("#conn"), $("#rail-conn")]) {
+      if (!el?.classList) continue;
+      el.classList.toggle("on", isOn);
+      el.classList.toggle("off", !isOn);
+    }
+  }
+  function applyLiveSuper(rawSup, opts = {}) {
+    const fromCacheReconcile = !!opts.fromCacheReconcile;
+    const prevHydrated = hydratedFromCache && !liveSuperSynced;
+    const hadSyncedBefore = liveSuperSynced;
+    const prevNotifyConn = hasAnyNotifyChannelConnected();
+    const beforeScroll = fromCacheReconcile && view === "collie" ? viewScroller("collie") : null;
+    const wasAtBottom = beforeScroll ? isCollieNearBottom(beforeScroll) : true;
+    sup = normSup(rawSup, { skipSpill: prevHydrated });
+    chpHandleLiveRouter(sup.router);
+    liveSuperGen++;
+    liveSuperSynced = true;
+    hydratedFromCache = false;
+    const nextNotifyConn = hasAnyNotifyChannelConnected();
+    if (hadSyncedBefore && !prevNotifyConn && nextNotifyConn) {
+      maybePromptMorningBriefAfterNotify();
+    }
+    syncCollieNotifyWatermark(sup.entries, !!opts.allowNotify);
+    if (opts.liveState) setLocalState(opts.liveState);
+    syncQuotaContext();
+    scheduleSnapCacheWrite();
+    if (opts.skipRender) return;
+    if (fromCacheReconcile) {
+      renderSide();
+      renderRouterPendingBars();
+      if (view === "collie") {
+        const unreadNow = computeUnreadInfo(chatEntries(), readCursorId);
+        const shouldReanchorUnread = !userScrolledSinceCacheHydrate && (
+          (unreadNow.count > 0 && (wasAtBottom || unreadNow.firstUnreadId !== cachedUnreadFirstId))
+          || (unreadNow.count === 0 && !!cachedUnreadFirstId && !wasAtBottom)
+        );
+        if (shouldReanchorUnread) {
+          cancelInitialAnchor();
+          activeCollieRestore = null;
+          unreadAnchorApplied = false;
+          sessionUnreadMarkerId = "";
+          renderSuper({ unreadAnchor: true, noEnterAnim: true });
+        } else {
+          renderSuper({ noEnterAnim: true });
+        }
+        const sc = viewScroller("collie");
+        if (!shouldReanchorUnread && sc && isCollieNearBottom(sc)) {
+          maybeScheduleReadAtBottom();
+        }
+      }
+      cachedUnreadFirstId = "";
+      userScrolledSinceCacheHydrate = false;
+      collieUserGestureSinceHydrate = false;
+    } else {
+      scheduleLiveUpdates(LIVE_SIDE | LIVE_PENDING_BARS | (view === "collie" ? LIVE_SUPER : 0));
+    }
+  }
+  async function silentRevalidateOnResume(reason = "visible") {
+    if (document.hidden || isLoginVisible()) return;
+    if (offlineBootPending) {
+      offlineBootPending = false;
+      boot();
+      return;
+    }
+    if (!booted || cachePreAuth) return;
+    const now = Date.now();
+    if (resumeRevalidateInFlight) return resumeRevalidateInFlight;
+    if (reason === "visible" && now - lastResumeRevalidateAt < 1000) return;
+    lastResumeRevalidateAt = now;
+    resumeRevalidateInFlight = (async () => {
+      try {
+        const reqGen = liveSuperGen;
+        const [supRes, stRes] = await Promise.allSettled([api("/api/super"), api("/api/state")]);
+        if (isLoginVisible()) return;
+        const nextState = stRes.status === "fulfilled" && stRes.value ? stRes.value : null;
+        if (supRes.status === "fulfilled" && supRes.value) {
+          const incoming = supRes.value;
+          const skipStale = liveSuperGen > reqGen && latestEntryNum(sup.entries) >= latestEntryNum(incoming.entries);
+          if (!skipStale) {
+            const wasCached = hydratedFromCache && !liveSuperSynced;
+            applyLiveSuper(incoming, { fromCacheReconcile: wasCached, allowNotify: false, liveState: nextState });
+            return;
+          }
+        }
+        if (nextState) {
+          setLocalState(nextState);
+          scheduleLiveUpdates(LIVE_SIDE | LIVE_UPDATE_ENTRY | (view === "pane" ? LIVE_HEAD : 0) | (view === "collie" ? LIVE_SUPER : 0));
+          scheduleSnapCacheWrite();
+        }
+      } catch {
+        // Silent background catch-up: keep existing DOM visible without flashing errors.
+      } finally {
+        resumeRevalidateInFlight = null;
+      }
+    })();
+    return resumeRevalidateInFlight;
+  }
+  var lastSSEActivityAt = 0, lastFocusProbeAt = 0, sseWatchdogTimer = 0;
+  const SSE_ZOMBIE_MS = 35000;
+  const SSE_FOCUS_STALE_MS = 20000;
+  const SSE_FOCUS_THROTTLE_MS = 3000;
+  function ensureSSEWatchdog() {
+    if (sseWatchdogTimer) return;
+    sseWatchdogTimer = setInterval(() => {
+      if (document.hidden || !booted || cachePreAuth || isLoginVisible()) return;
+      if (!liveEv || liveEv.readyState === esClosedState() || (lastSSEActivityAt > 0 && Date.now() - lastSSEActivityAt > SSE_ZOMBIE_MS)) {
+        connect();
+        reconnectActiveAuxStreams(true);
+        silentRevalidateOnResume("watchdog");
+      }
+    }, 15000);
+  }
+  function connect() {
+    if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
+    if (liveEv) {
+      try { liveEv.close(); } catch {}
+      liveEv = null;
+    }
+    const ev = new EventSource("/api/events");
+    let lastSuperRaw = "", lastStateRaw = "";
+    const touchSSE = () => {
+      if (liveEv === ev) lastSSEActivityAt = Date.now();
+    };
+    ev.addEventListener("ping", touchSSE);
+    ev.addEventListener("super", (e) => {
+      touchSSE();
+      if (e.data === lastSuperRaw) return;
+      lastSuperRaw = e.data;
+      const prevSum = JSON.stringify(sup.integrations_summary || null);
+      const prevPeerSum = JSON.stringify(sup.peers_summary || null);
+      const prevPlugSum = JSON.stringify(sup.plugins_summary || null);
+      const prevInboxKey = `${sup.queued}:${(sup.entries || []).length}:${sup.entries?.[sup.entries.length - 1]?.id || ""}`;
+      const prevTimersKey = `${sup.timers_count ?? ""}:${sup.follow?.next || ""}`;
+      const wasCached = hydratedFromCache && !liveSuperSynced;
+      applyLiveSuper(JSON.parse(e.data), { fromCacheReconcile: wasCached, allowNotify: !wasCached });
+      const nextPeerSum = JSON.stringify(sup.peers_summary || null);
+      const nextPlugSum = JSON.stringify(sup.plugins_summary || null);
+      if (intModal?.open && intModalKind === "peers" && intModalDraft && nextPeerSum !== prevPeerSum) {
+        refreshPeerModalData();
+      }
+      if (view === "auto" && autoTab === "integrations") {
+        const nextSum = JSON.stringify(sup.integrations_summary || null);
+        if (nextSum !== prevSum || nextPeerSum !== prevPeerSum || nextPlugSum !== prevPlugSum) {
+          if (!$("#int-modal")?.open) loadAuto();
+          else if (intModalKind === "feishu" && intModalDraft && nextSum !== prevSum) refreshFeishuModalHealth();
+        }
+      }
+      if (view === "auto" && autoTab === "inbox") {
+        const nextInboxKey = `${sup.queued}:${(sup.entries || []).length}:${sup.entries?.[sup.entries.length - 1]?.id || ""}`;
+        if (nextInboxKey !== prevInboxKey) loadAuto();
+      }
+      if (view === "auto" && autoTab === "timers") {
+        const nextTimersKey = `${sup.timers_count ?? ""}:${sup.follow?.next || ""}`;
+        const autoBody = $("#auto-body");
+        if (nextTimersKey !== prevTimersKey && !$("#tm-modal")?.open && !(pickOpen && autoBody?.contains?.(pickOpen))) {
+          loadAuto();
+        }
+      }
+    });
+    ev.addEventListener("state", (e) => {
+      touchSSE();
+      if (e.data === lastStateRaw) return;
+      lastStateRaw = e.data;
+      localState = JSON.parse(e.data);
+      syncReadCursorFromServer(localState?.last_read_entry_id, sup.entries);
+      const next = mergedState();
+      notifyTransitions(next);
+      state = next;
+      scheduleSnapCacheWrite();
+      scheduleLiveUpdates(LIVE_SIDE | LIVE_UPDATE_ENTRY | (view === "pane" ? LIVE_HEAD : 0) | (view === "collie" ? LIVE_SUPER : 0));
+    });
+    ev.addEventListener("quota", (e) => {
+      touchSSE();
+      try { window.__collieQuota?.onEvent?.(JSON.parse(e.data)); } catch {}
+    });
+    ev.onopen = () => {
+      liveEvRetryAttempt = 0;
+      lastSSEActivityAt = Date.now();
+      setConnDotState(true);
+    };
+    ev.onerror = async () => {
+      if (liveEv !== ev) return;
+      setConnDotState(false);
+      try { await api("/api/session"); } catch {}
+      if (isLoginVisible() || liveEv !== ev) return;
+      // A restart or proxy 502 closes EventSource permanently; reconnect with
+      // capped exponential backoff and release the closed handle first.
+      if (ev.readyState === esClosedState() && liveEv === ev && !liveEvRetryTimer) {
+        const delay = Math.min(15000, 2000 * Math.pow(2, Math.min(liveEvRetryAttempt, 3)));
+        liveEvRetryAttempt++;
+        liveEvRetryTimer = setTimeout(() => {
+          liveEvRetryTimer = 0;
+          if (liveEv === ev && !isLoginVisible() && !document.hidden) connect();
+        }, delay);
+      }
+    };
+    liveEv = ev;
+    lastSSEActivityAt = Date.now();
+    ensureSSEWatchdog();
+  }
+  document.addEventListener("visibilitychange", () => {
+    syncAnimPowerState();
+    const wdTh = $("#wd-thread");
+    const mainTh = $("#thread");
+    if (document.hidden) {
+      stopTlLiveTicker(wdTh);
+      stopTlLiveTicker(mainTh);
+      lastHiddenAt = Date.now();
+      flushSnapCacheWrite();
+      return;
+    }
+    if (wdTh?._hasRunningStep && !$("#worker-drawer")?.hidden) syncTlLiveTicker(wdTh);
+    if (mainTh?._hasRunningStep && view === "pane") syncTlLiveTicker(mainTh);
+    if (isLoginVisible()) {
+      trySelfHealFromLogin();
+      return;
+    }
+    if (!$("#login")?.hidden) return;
+    const hiddenMs = lastHiddenAt ? (Date.now() - lastHiddenAt) : 0;
+    lastHiddenAt = 0;
+    if (offlineBootPending) {
+      cancelBootRetry();
+      silentRevalidateOnResume("offline-retry");
+      return;
+    }
+    if (!booted || cachePreAuth) return;
+    if (sessionRecoverTimer) {
+      cancelSessionAutoRecover();
+      scheduleSessionAutoRecover();
+    }
+    const evClosed = !liveEv || liveEv.readyState === esClosedState();
+    const quietMs = lastSSEActivityAt > 0 ? (Date.now() - lastSSEActivityAt) : 0;
+    const evStale = hiddenMs >= RESUME_SSE_RECYCLE_MS || quietMs >= SSE_FOCUS_STALE_MS || liveEv?.readyState !== esOpenState();
+    if (evClosed || evStale) {
+      connect();
+    }
+    reconnectActiveAuxStreams(evClosed || evStale || hiddenMs >= RESUME_SSE_RECYCLE_MS);
+    if (evClosed || evStale || hiddenMs >= RESUME_REVALIDATE_MS || (hydratedFromCache && !liveSuperSynced)) {
+      silentRevalidateOnResume("visible");
+    }
+  });
+  addEventListener("pageshow", (ev) => {
+    if (!ev?.persisted) return;
+    if (isLoginVisible()) {
+      trySelfHealFromLogin();
+      return;
+    }
+    if (!$("#login")?.hidden) return;
+    if (offlineBootPending) {
+      cancelBootRetry();
+      boot();
+      return;
+    }
+    if (booted && !cachePreAuth) {
+      // Unconditionally recycle liveEv on bfcache restore: CriOS/WKWebView can
+      // report readyState === OPEN on a half-open dead TCP socket.
+      connect();
+      reconnectActiveAuxStreams(true);
+      silentRevalidateOnResume("pageshow");
+    }
+  });
+  addEventListener("online", () => {
+    if (isLoginVisible()) {
+      trySelfHealFromLogin();
+      return;
+    }
+    if (!$("#login")?.hidden) return;
+    if (offlineBootPending) {
+      cancelBootRetry();
+      boot();
+      return;
+    }
+    if (booted && !cachePreAuth) {
+      // Unconditionally recycle liveEv on network transitions (Wi-Fi <-> cellular).
+      connect();
+      reconnectActiveAuxStreams(true);
+      silentRevalidateOnResume("online");
+    }
+  });
+  addEventListener("focus", () => {
+    if (document.hidden || !booted || cachePreAuth || isLoginVisible()) return;
+    const now = Date.now();
+    if (now - lastFocusProbeAt < SSE_FOCUS_THROTTLE_MS) return;
+    lastFocusProbeAt = now;
+    const evDead = !liveEv || liveEv.readyState !== esOpenState();
+    const evQuiet = lastSSEActivityAt > 0 && (now - lastSSEActivityAt) > SSE_FOCUS_STALE_MS;
+    if (evDead || evQuiet) {
+      connect();
+      reconnectActiveAuxStreams(true);
+      silentRevalidateOnResume("focus");
+    }
+  });
+  syncAnimPowerState();
+
+  // A finished agent you have open here has been seen: the hub then shows
+  // it as idle everywhere (herdr itself only counts its own terminal).
+  const seenAt = new Map();
+  function markSeen(v) {
+    if (v.status !== "done" || document.hidden || Date.now() - (seenAt.get(v.pane_id) || 0) < 3000) return;
+    seenAt.set(v.pane_id, Date.now());
+    api("/api/seen", { body: { pane: v.pane_id } }).catch(() => {});
+  }
+  document.addEventListener("visibilitychange", () => { if (view === "pane" && find(current)) markSeen(find(current)); });
+
+  // ───────────────────────────── browser notifications (Collie replies + agents)
+  const entryIdNum = (id) => {
+    if (!id) return 0;
+    const s = String(id);
+    if (s.charCodeAt(0) === 101 && s.length > 1) { // fast path for "e1234"
+      const n = Number(s.slice(1));
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+    return parseInt(s.replace(/^[a-z]+/i, ""), 10) || 0;
+  };
+  function notifyEnvState() {
+    if (window.isSecureContext === false) {
+      return {
+        supported: false, insecure: true, permission: "unsupported", active: false, warn: true,
+        text: tx("notify.insecure", "当前为非 HTTPS 内网地址，浏览器禁止桌面通知；通过本机 127.0.0.1 或 HTTPS 打开即可生效"),
+      };
+    }
+    if (!("Notification" in window)) {
+      return {
+        supported: false, insecure: false, permission: "unsupported", active: false, warn: true,
+        text: tx("notify.unsupported", "当前浏览器不支持桌面通知（手机上通常需要先添加到主屏幕）"),
+      };
+    }
+    const perm = Notification.permission || "default";
+    if (perm === "denied") {
+      return {
+        supported: true, insecure: false, permission: "denied", active: false, warn: true,
+        text: tx("notify.denied", "已被浏览器拦截，请在地址栏左侧站点设置中重新开启"),
+      };
+    }
+    if (perm === "granted") {
+      const active = !!prefs.notify();
+      return {
+        supported: true, insecure: false, permission: "granted", active, warn: false,
+        text: active
+          ? tx("notify.enabled", "已开启：页面在后台时，Collie 回复、agent 完成或需要你确认都会弹桌面通知")
+          : tx("notify.disabled", "已关闭：开启后，页面在后台时 Collie 回复和 agent 状态变化会弹桌面通知"),
+      };
+    }
+    return {
+      supported: true, insecure: false, permission: "default", active: false, warn: false,
+      text: tx("notify.default", "开启后会请求浏览器授权；页面在后台时，Collie 回复、agent 完成或需要你确认都会弹桌面通知"),
+    };
+  }
+  const canBrowserNotify = () => notifyEnvState().active;
+  const pageInBackground = () => !!document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus());
+  function collieNotifySummary(text) {
+    const cleaned = stripFencedBlocks(String(text || ""), " ")
+      .replace(/\[image:[^\]]+\]/g, " ")
+      .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1");
+    for (const raw of cleaned.split("\n")) {
+      const line = raw.replace(/^\s*(?:[#>*•\-]+|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
+      if (line) return line.length > 120 ? line.slice(0, 120) + "…" : line;
+    }
+    const fallback = plainLine(text);
+    return fallback ? (fallback.length > 120 ? fallback.slice(0, 120) + "…" : fallback) : tx("notify.newReply", "Collie 有新回复");
+  }
+  let collieNotifyPrimed = false;
+  let lastCollieNotifyNum = 0;
+  const seenCollieNotifyIds = new Set();
+  function syncCollieNotifyWatermark(entries, allowNotify) {
+    const list = Array.isArray(entries) ? entries : [];
+    const collies = list.filter((e) => e && e.role === "collie" && e.id);
+    if (!collieNotifyPrimed || !allowNotify) {
+      for (const e of collies) {
+        seenCollieNotifyIds.add(e.id);
+        const n = entryIdNum(e.id);
+        if (n > lastCollieNotifyNum) lastCollieNotifyNum = n;
+      }
+      collieNotifyPrimed = true;
+      return;
+    }
+    const fresh = [];
+    for (const e of collies) {
+      if (seenCollieNotifyIds.has(e.id)) continue;
+      const n = entryIdNum(e.id);
+      seenCollieNotifyIds.add(e.id);
+      if (n === 0 || n > lastCollieNotifyNum) {
+        if (n > lastCollieNotifyNum) lastCollieNotifyNum = n;
+        fresh.push(e);
+      }
+    }
+    if (seenCollieNotifyIds.size > 600) {
+      const keep = [...seenCollieNotifyIds].slice(-300);
+      seenCollieNotifyIds.clear();
+      for (const id of keep) seenCollieNotifyIds.add(id);
+    }
+    if (fresh.length) playChime();
+    if (!fresh.length || !pageInBackground() || !canBrowserNotify()) return;
+    const latest = fresh[fresh.length - 1];
+    try {
+      const n = new Notification("Collie", { body: collieNotifySummary(latest.text), icon: "/icon.svg", tag: "collie-reply" });
+      n.onclick = () => { try { focus(); } catch {} location.hash = "#/collie"; };
+    } catch {}
+  }
+  function sendTestNotification() {
+    const env = notifyEnvState();
+    if (!env.active) {
+      toast(env.text, "attn");
+      return false;
+    }
+    try {
+      const n = new Notification("Collie", {
+        body: tx("notify.testBody", "浏览器通知工作正常，Collie 回复和 agent 状态变化会这样提醒你。"),
+        icon: "/icon.svg",
+        tag: "collie-test",
+      });
+      n.onclick = () => { try { focus(); } catch {} location.hash = "#/collie"; };
+      toast(tx("notify.testSent", "已发送测试通知"));
+      return true;
+    } catch (err) {
+      toast(tx("notify.testFail", "发送通知失败：{msg}", { msg: err?.message || tx("notify.testRejected", "浏览器拒绝了通知") }), "attn");
+      return false;
+    }
+  }
+
+  function notifyTransitions(next) {
+    for (const a of next.agents) {
+      const before = prevStatus.get(a.pane_id);
+      const askNow = isAgentAskVisible(a);
+      const askBefore = !!prevAskVisible.get(a.pane_id);
+      if (askNow && ((before && before !== a.status) || (!askBefore && before === "blocked"))) {
+        ping(tx("notify.agentBlocked", "{name} 需要你确认", { name: title(a) }), a, "attn");
+      } else if (before && before !== a.status && before === "working" && (a.status === "done" || a.status === "idle") && !isWorker(a.name) && a.name !== ROUTER) {
+        ping(tx("notify.agentDone", "{name} 完成了", { name: title(a) }), a);
+      }
+    }
+    prevStatus = new Map(next.agents.map((a) => [a.pane_id, a.status]));
+    prevAskVisible = new Map(next.agents.map((a) => [a.pane_id, isAgentAskVisible(a)]));
+  }
+
+  // Built-in notification chime: synthesized with Web Audio, no asset files.
+  // Per-device toggle in localStorage ("collie.sound", default on). Browsers
+  // keep audio locked until the first user gesture; until then we stay silent.
+  let chimeCtx = null;
+  let chimeLastAt = 0;
+  function chimeUnlock() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!chimeCtx) chimeCtx = new AC();
+      if (chimeCtx.state === "suspended") chimeCtx.resume().catch(() => {});
+      return chimeCtx;
+    } catch { return null; }
+  }
+  function chimeTones(ctx) {
+    const t0 = ctx.currentTime + 0.01;
+    [[987.77, 0], [1318.51, 0.13]].forEach(([freq, at]) => {
+      const osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, t0 + at);
+      gain.gain.exponentialRampToValueAtTime(0.16, t0 + at + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + at + 0.55);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t0 + at);
+      osc.stop(t0 + at + 0.6);
+    });
+  }
+  function playChime(force = false) {
+    if (!force && !store.get("sound", true)) return;
+    const now = Date.now();
+    if (!force && now - chimeLastAt < 1500) return;
+    try {
+      // Before any gesture we never create/resume the context, so nothing is
+      // queued to blast out later; a test click (force) is itself a gesture.
+      const ctx = force ? chimeUnlock() : chimeCtx;
+      if (!ctx) return;
+      if (ctx.state === "running") { chimeLastAt = now; chimeTones(ctx); }
+      else if (force) ctx.resume().then(() => { chimeLastAt = Date.now(); chimeTones(ctx); }).catch(() => {});
+    } catch {}
+  }
+  {
+    const unlock = () => {
+      const ctx = chimeUnlock();
+      if (ctx && ctx.state === "running") for (const ev of ["pointerdown", "keydown", "touchend"]) removeEventListener(ev, unlock, true);
+    };
+    for (const ev of ["pointerdown", "keydown", "touchend"]) addEventListener(ev, unlock, true);
+  }
+
+  function ping(msg, a, kind) {
+    if (a.pane_id !== current || document.hidden) {
+      toast(msg, kind);
+      playChime();
+      if (pageInBackground() && canBrowserNotify()) {
+        try {
+          const n = new Notification("Collie", { body: msg, icon: "/icon.svg", tag: a.pane_id });
+          n.onclick = () => {
+            try { focus(); } catch {}
+            location.hash = (isCollieOwned(a) && a.name !== ROUTER)
+              ? "#/w/" + encodeURIComponent(a.name)
+              : "#/p/" + encodeURIComponent(a.pane_id);
+          };
+        } catch {}
+      }
+    }
+  }
+
+  // Tell the hub a page of Collie is in front of you: it holds back
+  // notifications while you can see them here.
+  const seen = () => { if (!document.hidden && document.hasFocus() && !isLoginVisible() && booted && !cachePreAuth) api("/api/super/seen", { body: { url: location.origin } }).catch(() => {}); };
+  setInterval(seen, 30e3);
+  document.addEventListener("visibilitychange", seen);
+  addEventListener("focus", seen);
+
+  // Optimistic pin toggles before the hub's next stream frame lands: id -> { pinned, item }.
+  const pinnedLocal = new Map();
+  // Lightweight monochrome SVG claps (Medium-style rapid applause, zero-token, debounced sync).
+  const MAX_CLAPS = 50;
+  const CLAP_DEBOUNCE_MS = 350;
+  const CLAP_LONG_PRESS_MS = 520;
+  const CLAP_BURST_RESET_MS = 1200;
+  const clapPending = new Map(); // id -> { display, pendingDelta, reset, timer, inflight, ackClaps, ackUntil }
+  const clapBurst = new Map();   // id -> { count, timer, popAlt, rayAlt, floatAlt }
+  const clampClaps = (n) => Math.max(0, Math.min(MAX_CLAPS, Math.floor(Number(n) || 0)));
+  const clapTitle = (n) => {
+    const c = clampClaps(n);
+    if (c <= 0) return tx("clap.emptyTitle", "点赞（可连点）");
+    if (c >= MAX_CLAPS) return tx("clap.fullTitle", "已赞满 {n} 次（右键或长按清零）", { n: c });
+    return tx("clap.countTitle", "已赞 {n} 次（可继续连点，右键或长按清零）", { n: c });
+  };
+  const clapAriaLabel = (n) => {
+    const c = clampClaps(n);
+    if (c <= 0) return tx("clap.emptyAria", "给这条回复点赞");
+    if (c >= MAX_CLAPS) return tx("clap.fullAria", "已赞满 {n} 次，右键或长按清零", { n: c });
+    return tx("clap.countAria", "已点赞 {n} 次，再次点击可累加，右键或长按清零", { n: c });
+  };
+  function serverClapsOf(id, entry = null) {
+    if (entry && typeof entry.claps === "number") return clampClaps(entry.claps);
+    if (!id) return 0;
+    const hit = chatEntries().find((x) => x?.id === id);
+    return clampClaps(hit?.claps);
+  }
+  function effectiveClaps(id, entry = null) {
+    if (!id) return 0;
+    const st = clapPending.get(id);
+    if (st) return clampClaps(st.display);
+    return serverClapsOf(id, entry);
+  }
+  function clapLocalFingerprint() {
+    if (!clapPending.size) return "";
+    const parts = [];
+    for (const [id, st] of clapPending) parts.push(`${id}:${st.display}`);
+    parts.sort();
+    return parts.join(",");
+  }
+  function reconcileClapLocal(entries) {
+    if (!clapPending.size) return;
+    const byId = new Map();
+    for (const e of entries || []) {
+      if (e?.id) byId.set(e.id, clampClaps(e.claps));
+    }
+    const now = Date.now();
+    for (const [id, st] of clapPending) {
+      if (st.inflight || st.pendingDelta !== 0 || st.reset || st.timer) continue;
+      if (byId.has(id) && byId.get(id) === st.display) {
+        clapPending.delete(id);
+      } else if (st.ackUntil && now > st.ackUntil) {
+        clapPending.delete(id);
+      }
+    }
+  }
+  function updateOlderEntryClaps(id, count) {
+    if (!older.length) return;
+    const idx = older.findIndex((x) => x?.id === id);
+    if (idx < 0) return;
+    const next = older.slice();
+    next[idx] = { ...older[idx], claps: clampClaps(count) };
+    older = next;
+    _chatEntriesCache = null;
+  }
+  // ─── Main chat micro-motion helpers (compositor-only, reduced-motion aware) ───
+  const SUPER_ANIM_MAX_KEYS = 800;
+  const superAnimatedKeys = new Set();
+  // Decision receipts play their entrance/check animation at most once per pick
+  // lifecycle. The 440ms just-settled window keeps requesting
+  // data-just-settled="1" on every re-markup; this seen-set lets only the first
+  // generated receipt carry the attribute so SSE reconciliation cannot restart
+  // cm-receipt-in / cm-chk-draw (the double-play "jitter" on option click).
+  const receiptAnimSeen = new Set();
+  const justSettledDecisions = new Set();
+  const justSettledTimers = new Map();
+  let _supportsDisplayTransition;
+  let _supportsSiblingIndex;
+  function prefersReducedMotion() {
+    return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  function supportsSiblingIndex() {
+    if (_supportsSiblingIndex === undefined) {
+      _supportsSiblingIndex = typeof CSS !== "undefined"
+        && typeof CSS.supports === "function"
+        && CSS.supports("animation-delay: calc(sibling-index() * 0.1s)");
+    }
+    return _supportsSiblingIndex;
+  }
+  function canTransitionDisplay() {
+    if (_supportsDisplayTransition !== undefined) return _supportsDisplayTransition;
+    if (typeof CSS === "undefined" || !CSS.supports?.("transition-behavior", "allow-discrete") || !document?.body) {
+      return false;
+    }
+    if (typeof getComputedStyle !== "function") return false;
+    const probe = document.createElement("div");
+    if (!probe?.style || typeof document.body.appendChild !== "function") return false;
+    probe.style.cssText = "transition: display 1s allow-discrete !important; display: block;";
+    document.body.appendChild(probe);
+    getComputedStyle(probe).display;
+    probe.style.display = "none";
+    _supportsDisplayTransition = getComputedStyle(probe).display === "block";
+    probe.remove?.();
+    return _supportsDisplayTransition;
+  }
+  function markSuperAnimatedKey(k) {
+    if (!k) return;
+    if (superAnimatedKeys.size >= SUPER_ANIM_MAX_KEYS) {
+      let drop = 200;
+      for (const old of superAnimatedKeys) {
+        superAnimatedKeys.delete(old);
+        if (--drop <= 0) break;
+      }
+    }
+    superAnimatedKeys.add(k);
+  }
+  function markDecisionJustSettled(id) {
+    if (!id) return;
+    justSettledDecisions.add(id);
+    const prevTimer = justSettledTimers.get(id);
+    if (prevTimer) clearTimeout(prevTimer);
+    const tid = setTimeout(() => {
+      justSettledTimers.delete(id);
+      justSettledDecisions.delete(id);
+      if (typeof document?.querySelectorAll === "function") {
+        const sel = `.reply-receipt[data-entry="${CSS.escape(id)}"]`;
+        for (const el of document.querySelectorAll(sel)) {
+          el.removeAttribute?.("data-just-settled");
+        }
+      }
+    }, 440);
+    justSettledTimers.set(id, tid);
+  }
+  // Mirrors markSuperAnimatedKey's bounded insertion-order eviction so a long
+  // session with hundreds of decisions cannot grow the seen-set without bound.
+  function markReceiptAnimSeen(k) {
+    if (!k) return;
+    if (receiptAnimSeen.size >= SUPER_ANIM_MAX_KEYS) {
+      let drop = 200;
+      for (const old of receiptAnimSeen) {
+        receiptAnimSeen.delete(old);
+        if (--drop <= 0) break;
+      }
+    }
+    receiptAnimSeen.add(k);
+  }
+  function rollCounterSlot(el, nextText, animate = false) {
+    if (!el) return;
+    const prevText = el.textContent || "";
+    if (!nextText) {
+      if (el._rollTimer) { clearTimeout(el._rollTimer); el._rollTimer = 0; }
+      el.removeAttribute?.("data-prev");
+      el.classList?.remove("roll-a", "roll-b");
+      if (el.textContent !== "") el.textContent = "";
+      return;
+    }
+    const changed = !!(prevText && prevText !== nextText);
+    if (!animate || !changed || prefersReducedMotion() || document.hidden
+      || typeof el.replaceChildren !== "function" || typeof document?.createElement !== "function") {
+      if (el._rollTimer) { clearTimeout(el._rollTimer); el._rollTimer = 0; }
+      el.removeAttribute?.("data-prev");
+      el.classList?.remove("roll-a", "roll-b");
+      if (el.textContent !== nextText) el.textContent = nextText;
+      return;
+    }
+    el.setAttribute?.("data-prev", prevText);
+    const cur = document.createElement("span");
+    cur.className = "num-cur";
+    cur.textContent = nextText;
+    el.replaceChildren(cur);
+    el._rollAlt = !el._rollAlt;
+    el.classList?.remove("roll-a", "roll-b");
+    el.classList?.add(el._rollAlt ? "roll-a" : "roll-b");
+    if (el._rollTimer) clearTimeout(el._rollTimer);
+    el._rollTimer = setTimeout(() => {
+      el._rollTimer = 0;
+      el.removeAttribute?.("data-prev");
+      el.classList?.remove("roll-a", "roll-b");
+      if (el.textContent === nextText) el.textContent = nextText;
+    }, 185);
+  }
+  function applyClapBtnState(btn, count, opts = null) {
+    if (!btn) return;
+    const c = clampClaps(count);
+    btn.classList?.toggle?.("on", c > 0);
+    if (btn.dataset) btn.dataset.claps = String(c);
+    btn.setAttribute?.("title", clapTitle(c));
+    btn.setAttribute?.("aria-label", clapAriaLabel(c));
+    const numEl = btn.querySelector?.(".clap-n");
+    if (numEl) rollCounterSlot(numEl, c > 0 ? String(c) : "", !!opts?.animate);
+    const sayEl = btn.closest?.(".say");
+    if (sayEl) sayEl.classList?.toggle?.("has-claps", c > 0);
+    const tdEl = btn.closest?.(".td-node");
+    if (tdEl) tdEl.classList?.toggle?.("has-claps", c > 0);
+  }
+  function applyClapDomInPlace(id, count, opts = null) {
+    if (!id || typeof document?.querySelectorAll !== "function") return;
+    const sel = `.clap-btn[data-clap="${CSS.escape(id)}"]`;
+    for (const btn of document.querySelectorAll(sel)) {
+      applyClapBtnState(btn, count, opts);
+    }
+  }
+  function playClapFx(btn, burstCount, capped = false) {
+    if (!btn || !btn.classList) return;
+    const id = btn.dataset?.clap || "";
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let bSt = id ? clapBurst.get(id) : null;
+    if (!bSt) {
+      bSt = { count: burstCount, timer: 0, popAlt: false, rayAlt: false, floatAlt: false };
+      if (id) clapBurst.set(id, bSt);
+    }
+    if (!reduced) {
+      bSt.popAlt = !bSt.popAlt;
+      btn.classList.remove("clap-pop-a", "clap-pop-b");
+      btn.classList.add(bSt.popAlt ? "clap-pop-a" : "clap-pop-b");
+      clearTimeout(btn._clapPopTimer);
+      btn._clapPopTimer = setTimeout(() => {
+        btn.classList.remove("clap-pop-a", "clap-pop-b");
+      }, 300);
+      const wrap = btn.querySelector?.(".clap-ico-wrap");
+      if (wrap && typeof document?.createElement === "function") {
+        const existing = wrap.querySelectorAll?.(".clap-burst");
+        if (existing && existing.length >= 2) existing[0].remove?.();
+        const burst = document.createElement("span");
+        burst.className = "clap-burst";
+        burst.setAttribute("aria-hidden", "true");
+        bSt.rayAlt = !bSt.rayAlt;
+        const baseDeg = bSt.rayAlt ? 15 : 0;
+        let raysHtml = "";
+        for (let i = 0; i < 6; i++) raysHtml += `<i style="--a:${baseDeg + i * 60}deg"></i>`;
+        burst.innerHTML = raysHtml;
+        wrap.appendChild(burst);
+        setTimeout(() => { burst.remove?.(); }, 340);
+      }
+    }
+    if (typeof document?.createElement === "function") {
+      let fl = btn.querySelector?.(":scope > .clap-float") || btn.querySelector?.(".clap-float");
+      if (!fl) {
+        fl = document.createElement("span");
+        fl.className = "clap-float";
+        fl.setAttribute("aria-hidden", "true");
+        btn.appendChild(fl);
+      }
+      fl.textContent = capped ? tx("clap.cap", "上限 {n}", { n: MAX_CLAPS }) : `+${burstCount}`;
+      bSt.floatAlt = !bSt.floatAlt;
+      fl.classList.remove("pop-a", "pop-b");
+      fl.classList.add(bSt.floatAlt ? "pop-a" : "pop-b");
+      clearTimeout(btn._clapFloatTimer);
+      btn._clapFloatTimer = setTimeout(() => {
+        fl.remove?.();
+      }, reduced ? 700 : 800);
+    }
+  }
+  async function flushClap(id, keepalive = false) {
+    const st = clapPending.get(id);
+    if (!st) return;
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    if (st.inflight && !keepalive) return;
+    let payload = null;
+    if (st.reset) {
+      payload = { entry_id: id, reset: true };
+      st.reset = false;
+      st.pendingDelta = 0;
+    } else if (st.pendingDelta !== 0) {
+      payload = { entry_id: id, delta: st.pendingDelta };
+      st.pendingDelta = 0;
+    }
+    if (!payload) return;
+    if (keepalive && typeof fetch === "function") {
+      try {
+        fetch("/api/chat/clap", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(payload),
+          keepalive: true,
+        }).catch(() => {});
+      } catch {}
+      return;
+    }
+    st.inflight = true;
+    try {
+      const res = await api("/api/chat/clap", { body: payload });
+      const srvClaps = clampClaps(res?.claps);
+      updateOlderEntryClaps(id, srvClaps);
+      if (srvClaps > 0) updateOlderEntryDownvoted(id, false);
+      if (clapPending.get(id) === st) {
+        if (!st.reset && st.pendingDelta === 0) {
+          st.display = srvClaps;
+          st.ackClaps = srvClaps;
+          st.ackUntil = Date.now() + 2500;
+          applyClapDomInPlace(id, srvClaps);
+        } else if (!st.reset) {
+          st.display = clampClaps(srvClaps + st.pendingDelta);
+          applyClapDomInPlace(id, st.display);
+        }
+      }
+    } catch (err) {
+      if (clapPending.get(id) === st) {
+        clapPending.delete(id);
+        applyClapDomInPlace(id, serverClapsOf(id));
+      }
+      toast(err?.message || tx("clap.saveFailed", "点赞保存失败"), "attn");
+    } finally {
+      if (clapPending.get(id) === st) {
+        st.inflight = false;
+        if (st.reset || st.pendingDelta !== 0) {
+          flushClap(id, false);
+        }
+      }
+    }
+  }
+  function flushAllPendingClaps(keepalive = false) {
+    for (const [id, st] of [...clapPending.entries()]) {
+      if (st.reset || st.pendingDelta !== 0 || st.timer) {
+        flushClap(id, keepalive);
+      }
+    }
+  }
+  function handleClapClick(id, btn) {
+    if (!id) return;
+    const cur = effectiveClaps(id);
+    let bSt = clapBurst.get(id);
+    if (!bSt) {
+      bSt = { count: 0, timer: 0, popAlt: false, rayAlt: false, floatAlt: false };
+      clapBurst.set(id, bSt);
+    }
+    clearTimeout(bSt.timer);
+    bSt.timer = setTimeout(() => {
+      const latest = clapBurst.get(id);
+      if (latest === bSt) clapBurst.delete(id);
+    }, CLAP_BURST_RESET_MS);
+    if (cur >= MAX_CLAPS) {
+      playClapFx(btn, bSt.count || 1, true);
+      return;
+    }
+    if (effectiveDownvoted(id)) {
+      hideDownvoteNotePrompt(id, { immediate: true });
+      const dSt = downvotePending.get(id);
+      if (dSt) {
+        dSt.display = false;
+        dSt.desired = false;
+        dSt.dirty = false;
+        dSt.ackVal = false;
+        dSt.ackUntil = Date.now() + 2500;
+      } else {
+        downvotePending.set(id, { display: false, desired: false, dirty: false, inflight: false, ackVal: false, ackUntil: Date.now() + 2500, prevClaps: null });
+      }
+      applyDownvoteDomInPlace(id, false, { immediate: true });
+    }
+    bSt.count++;
+    const next = clampClaps(cur + 1);
+    let st = clapPending.get(id);
+    if (!st) {
+      st = { display: next, pendingDelta: 0, reset: false, timer: 0, inflight: false, ackClaps: -1, ackUntil: 0 };
+      clapPending.set(id, st);
+    }
+    st.display = next;
+    st.pendingDelta += 1;
+    st.reset = false;
+    st.ackUntil = 0;
+    applyClapDomInPlace(id, next, { animate: true });
+    playClapFx(btn, bSt.count, false);
+    clearTimeout(st.timer);
+    st.timer = setTimeout(() => flushClap(id, false), CLAP_DEBOUNCE_MS);
+  }
+  function handleClapReset(id) {
+    if (!id) return false;
+    if (effectiveClaps(id) <= 0) return false;
+    const bSt = clapBurst.get(id);
+    if (bSt) { clearTimeout(bSt.timer); clapBurst.delete(id); }
+    if (typeof document?.querySelectorAll === "function") {
+      for (const fl of document.querySelectorAll(`.clap-btn[data-clap="${CSS.escape(id)}"] .clap-float`)) {
+        fl.remove?.();
+      }
+    }
+    let st = clapPending.get(id);
+    if (!st) {
+      st = { display: 0, pendingDelta: 0, reset: true, timer: 0, inflight: false, ackClaps: -1, ackUntil: 0 };
+      clapPending.set(id, st);
+    }
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    st.display = 0;
+    st.pendingDelta = 0;
+    st.reset = true;
+    st.ackUntil = 0;
+    applyClapDomInPlace(id, 0);
+    toast(tx("clap.cleared", "已取消点赞"), "");
+    flushClap(id, false);
+    return true;
+  }
+  // Lightweight monochrome SVG downvote toggle + ephemeral "Add note" link (zero-token, silent sync).
+  const DOWNVOTE_NOTE_TTL_MS = 5500;
+  const DOWNVOTE_NOTE_RESUME_MS = 1800;
+  const DOWNVOTE_NOTE_CLOSE_MS = 220;
+  const downvotePending = new Map(); // id -> { display, desired, dirty, inflight, ackVal, ackUntil, prevClaps }
+  const downvoteNotePrompt = new Map(); // id -> { timer, hovered, focused }
+  function downvoteTitle(on) {
+    return on ? tx("downvote.activeTitle", "取消点踩") : tx("downvote.title", "点踩");
+  }
+  function downvoteAriaLabel() {
+    return tx("downvote.aria", "给这条回复点踩");
+  }
+  function serverDownvotedOf(id, entry = null) {
+    if (entry && typeof entry.downvoted === "boolean") return entry.downvoted;
+    if (!id) return false;
+    const hit = chatEntries().find((x) => x?.id === id);
+    return !!hit?.downvoted;
+  }
+  function effectiveDownvoted(id, entry = null) {
+    if (!id) return false;
+    const st = downvotePending.get(id);
+    if (st) return !!st.display;
+    return serverDownvotedOf(id, entry);
+  }
+  function isDownvoteNoteActive(id) {
+    return !!(id && downvoteNotePrompt.has(id));
+  }
+  function downvoteLocalFingerprint() {
+    if (!downvotePending.size && !downvoteNotePrompt.size) return "";
+    const parts = [];
+    for (const [id, st] of downvotePending) parts.push(`${id}:${st.display ? 1 : 0}`);
+    for (const id of downvoteNotePrompt.keys()) parts.push(`n:${id}`);
+    parts.sort();
+    return parts.join(",");
+  }
+  function reconcileDownvoteLocal(entries) {
+    if (!downvotePending.size) return;
+    const byId = new Map();
+    for (const e of entries || []) {
+      if (e?.id) byId.set(e.id, !!e.downvoted);
+    }
+    const now = Date.now();
+    for (const [id, st] of downvotePending) {
+      if (st.inflight || st.dirty) continue;
+      if (byId.has(id) && byId.get(id) === !!st.display) {
+        downvotePending.delete(id);
+      } else if (st.ackUntil && now > st.ackUntil) {
+        downvotePending.delete(id);
+      }
+    }
+  }
+  function updateOlderEntryDownvoted(id, downvoted) {
+    if (!older.length) return;
+    const idx = older.findIndex((x) => x?.id === id);
+    if (idx < 0) return;
+    const next = older.slice();
+    next[idx] = { ...older[idx], downvoted: !!downvoted };
+    older = next;
+    _chatEntriesCache = null;
+  }
+  function setDownvoteNoteVisibility(noteBtn, show, opts = null) {
+    if (!noteBtn) return;
+    const lbl = tx("downvote.addNote", "补一句");
+    const tip = tx("downvote.addNoteTitle", "引用这条回复补充说明");
+    if (noteBtn.textContent !== lbl) noteBtn.textContent = lbl;
+    if (noteBtn.getAttribute?.("title") !== tip) noteBtn.setAttribute?.("title", tip);
+    if (show) {
+      if (noteBtn._dvCloseTimer) { clearTimeout(noteBtn._dvCloseTimer); noteBtn._dvCloseTimer = 0; }
+      noteBtn.removeAttribute?.("data-closing");
+      noteBtn.hidden = false;
+      return;
+    }
+    if (opts?.immediate) {
+      if (noteBtn._dvCloseTimer) { clearTimeout(noteBtn._dvCloseTimer); noteBtn._dvCloseTimer = 0; }
+      noteBtn.removeAttribute?.("data-closing");
+      noteBtn.hidden = true;
+      return;
+    }
+    if (opts?.animate) {
+      if (noteBtn.hidden) return;
+      if (canTransitionDisplay()) {
+        noteBtn.removeAttribute?.("data-closing");
+        noteBtn.hidden = true;
+      } else {
+        noteBtn.setAttribute?.("data-closing", "");
+        if (noteBtn._dvCloseTimer) clearTimeout(noteBtn._dvCloseTimer);
+        noteBtn._dvCloseTimer = setTimeout(() => {
+          noteBtn._dvCloseTimer = 0;
+          if (noteBtn.hasAttribute?.("data-closing")) {
+            noteBtn.removeAttribute?.("data-closing");
+            noteBtn.hidden = true;
+          }
+        }, prefersReducedMotion() ? 100 : DOWNVOTE_NOTE_CLOSE_MS);
+      }
+      return;
+    }
+    if (!noteBtn.hasAttribute?.("data-closing")) {
+      noteBtn.hidden = true;
+    }
+  }
+  function applyDownvoteBtnState(btn, on, noteActive = false, noteEl = null, opts = null) {
+    if (!btn) return;
+    const active = !!on;
+    btn.classList?.toggle?.("on", active);
+    if (btn.dataset) btn.dataset.downvoted = active ? "1" : "0";
+    const pressed = String(active);
+    if (btn.getAttribute?.("aria-pressed") !== pressed) btn.setAttribute?.("aria-pressed", pressed);
+    const t = downvoteTitle(active);
+    if (btn.getAttribute?.("title") !== t) btn.setAttribute?.("title", t);
+    const a = downvoteAriaLabel();
+    if (btn.getAttribute?.("aria-label") !== a) btn.setAttribute?.("aria-label", a);
+    const sayEl = btn.closest?.(".say");
+    if (sayEl) sayEl.classList?.toggle?.("has-downvote", active);
+    const noteBtn = noteEl || btn.parentNode?.querySelector?.(".dv-note-btn[data-dv-note]") || null;
+    if (noteBtn) setDownvoteNoteVisibility(noteBtn, active && !!noteActive, opts);
+  }
+  function applyDownvoteDomInPlace(id, on, opts = null) {
+    if (!id || typeof document?.querySelectorAll !== "function") return;
+    const noteActive = opts && typeof opts.noteActive === "boolean" ? opts.noteActive : isDownvoteNoteActive(id);
+    const escId = CSS.escape(id);
+    const seenNotes = new Set();
+    for (const btn of document.querySelectorAll(`.downvote-btn[data-downvote="${escId}"]`)) {
+      const nb = btn.parentNode?.querySelector?.(".dv-note-btn[data-dv-note]") || null;
+      if (nb) seenNotes.add(nb);
+      applyDownvoteBtnState(btn, on, noteActive, nb, opts);
+    }
+    for (const nb of document.querySelectorAll(`.dv-note-btn[data-dv-note="${escId}"]`)) {
+      if (!seenNotes.has(nb)) setDownvoteNoteVisibility(nb, !!on && !!noteActive, opts);
+    }
+  }
+  function playDownvoteFx(btn) {
+    if (!btn || !btn.classList || prefersReducedMotion()) return;
+    btn._dvPopAlt = !btn._dvPopAlt;
+    btn.classList.remove("dv-pop-a", "dv-pop-b");
+    btn.classList.add(btn._dvPopAlt ? "dv-pop-a" : "dv-pop-b");
+    clearTimeout(btn._dvPopTimer);
+    btn._dvPopTimer = setTimeout(() => {
+      btn.classList.remove("dv-pop-a", "dv-pop-b");
+    }, 260);
+  }
+  function scheduleDownvoteNoteHide(id, st, delayMs = DOWNVOTE_NOTE_TTL_MS) {
+    if (!st) return;
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    st.timer = setTimeout(() => {
+      st.timer = 0;
+      if (downvoteNotePrompt.get(id) !== st) return;
+      if (st.hovered || st.focused) return;
+      downvoteNotePrompt.delete(id);
+      applyDownvoteDomInPlace(id, effectiveDownvoted(id), { noteActive: false, animate: true });
+    }, delayMs);
+  }
+  function showDownvoteNotePrompt(id) {
+    if (!id) return;
+    for (const [otherId] of [...downvoteNotePrompt.entries()]) {
+      if (otherId !== id) hideDownvoteNotePrompt(otherId, { immediate: true });
+    }
+    const prev = downvoteNotePrompt.get(id);
+    if (prev?.timer) clearTimeout(prev.timer);
+    const st = { timer: 0, hovered: false, focused: false };
+    downvoteNotePrompt.set(id, st);
+    scheduleDownvoteNoteHide(id, st, DOWNVOTE_NOTE_TTL_MS);
+  }
+  function hideDownvoteNotePrompt(id, opts = null) {
+    if (!id) return;
+    const st = downvoteNotePrompt.get(id);
+    if (st) {
+      if (st.timer) clearTimeout(st.timer);
+      downvoteNotePrompt.delete(id);
+    }
+    applyDownvoteDomInPlace(id, effectiveDownvoted(id), {
+      noteActive: false,
+      immediate: opts?.immediate !== false,
+      animate: opts?.immediate === false,
+    });
+  }
+  function setDownvoteNoteHold(id, kind, on) {
+    const st = id ? downvoteNotePrompt.get(id) : null;
+    if (!st) return;
+    if (kind === "hover") st.hovered = !!on;
+    else if (kind === "focus") st.focused = !!on;
+    if (st.hovered || st.focused) {
+      if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    } else if (!st.timer) {
+      scheduleDownvoteNoteHide(id, st, DOWNVOTE_NOTE_RESUME_MS);
+    }
+  }
+  async function flushDownvote(id, keepalive = false) {
+    const st = downvotePending.get(id);
+    if (!st || !st.dirty) return;
+    if (st.inflight && !keepalive) return;
+    const desired = !!st.desired;
+    st.dirty = false;
+    const payload = { entry_id: id, downvoted: desired };
+    if (keepalive && typeof fetch === "function") {
+      try {
+        fetch("/api/chat/downvote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(payload),
+          keepalive: true,
+        }).catch(() => {});
+      } catch {}
+      return;
+    }
+    st.inflight = true;
+    try {
+      const res = await api("/api/chat/downvote", { body: payload });
+      const srvDownvoted = typeof res?.downvoted === "boolean" ? res.downvoted : desired;
+      const srvClaps = typeof res?.claps === "number" ? clampClaps(res.claps) : null;
+      updateOlderEntryDownvoted(id, srvDownvoted);
+      if (srvClaps !== null) updateOlderEntryClaps(id, srvClaps);
+      if (downvotePending.get(id) === st) {
+        if (!st.dirty) {
+          st.display = srvDownvoted;
+          st.ackVal = srvDownvoted;
+          st.ackUntil = Date.now() + 2500;
+          st.prevClaps = null;
+          applyDownvoteDomInPlace(id, srvDownvoted);
+          if (srvClaps !== null) applyClapDomInPlace(id, srvClaps);
+        }
+      }
+    } catch (err) {
+      if (downvotePending.get(id) === st) {
+        const restoreClaps = st.prevClaps;
+        downvotePending.delete(id);
+        hideDownvoteNotePrompt(id, { immediate: true });
+        applyDownvoteDomInPlace(id, serverDownvotedOf(id), { noteActive: false, immediate: true });
+        if (typeof restoreClaps === "number" && restoreClaps > 0) {
+          clapPending.delete(id);
+          applyClapDomInPlace(id, serverClapsOf(id));
+        }
+      }
+      toast(err?.message || tx("downvote.saveFailed", "点踩保存失败"), "attn");
+    } finally {
+      if (downvotePending.get(id) === st) {
+        st.inflight = false;
+        if (st.dirty) flushDownvote(id, false);
+      }
+    }
+  }
+  function flushAllPendingDownvotes(keepalive = false) {
+    for (const [id, st] of [...downvotePending.entries()]) {
+      if (st.dirty) flushDownvote(id, keepalive);
+    }
+  }
+  function handleDownvoteClick(id, btn) {
+    if (!id) return;
+    const next = !effectiveDownvoted(id);
+    let prevClaps = null;
+    if (next) {
+      const curClaps = effectiveClaps(id);
+      if (curClaps > 0) {
+        prevClaps = curClaps;
+        const bSt = clapBurst.get(id);
+        if (bSt) { clearTimeout(bSt.timer); clapBurst.delete(id); }
+        if (typeof document?.querySelectorAll === "function") {
+          for (const fl of document.querySelectorAll(`.clap-btn[data-clap="${CSS.escape(id)}"] .clap-float`)) {
+            fl.remove?.();
+          }
+        }
+        const cSt = clapPending.get(id);
+        if (cSt?.timer) { clearTimeout(cSt.timer); cSt.timer = 0; }
+        clapPending.set(id, { display: 0, pendingDelta: 0, reset: false, timer: 0, inflight: false, ackClaps: 0, ackUntil: Date.now() + 2500 });
+        applyClapDomInPlace(id, 0);
+      }
+      showDownvoteNotePrompt(id);
+    } else {
+      const existing = downvoteNotePrompt.get(id);
+      if (existing) {
+        if (existing.timer) clearTimeout(existing.timer);
+        downvoteNotePrompt.delete(id);
+      }
+    }
+    let st = downvotePending.get(id);
+    if (!st) {
+      st = { display: next, desired: next, dirty: true, inflight: false, ackVal: false, ackUntil: 0, prevClaps };
+      downvotePending.set(id, st);
+    } else {
+      st.display = next;
+      st.desired = next;
+      st.dirty = true;
+      st.ackUntil = 0;
+      if (prevClaps !== null) st.prevClaps = prevClaps;
+    }
+    applyDownvoteDomInPlace(id, next, { noteActive: next && isDownvoteNoteActive(id), immediate: !next });
+    playDownvoteFx(btn);
+    flushDownvote(id, false);
+  }
+  function handleDownvoteNoteClick(id) {
+    if (!id) return;
+    hideDownvoteNotePrompt(id, { immediate: true });
+    const e = findChatEntryById(id);
+    if (!e) return;
+    if (replyTo?.mode === "supplement" && replyTo.entry !== e.id) {
+      const inp = $("#super-input");
+      if (inp) {
+        setInlineDraft(replyTo.entry, inp.value);
+        inp.value = "";
+        grow(inp);
+      }
+    }
+    setReply(e, { mode: "quote" });
+  }
+  const AT_BOTTOM_PX = 36;
+  const CHAT_READ_KEY = "chatReadEntryId";
+  const UNREAD_TOP_PAD = 14;
+  const CHAT_READ_DEBOUNCE_MS = 450;
+  let readCursorId = "";
+  let serverReadCursorId = "";
+  let sessionUnreadMarkerId = "";
+  let unreadAnchorApplied = false;
+  let pendingUnreadAnchorOnVisible = false;
+  let readSyncTimer = 0;
+  let pendingReadSyncId = "";
+  let pendingReadDeferCursor = false;
+  let scrollReadTimer = 0;
+  const latestEntryNum = (list) => {
+    let max = 0;
+    for (const e of list || []) {
+      const n = entryIdNum(e?.id);
+      if (n > max) max = n;
+    }
+    return max;
+  };
+  const latestPersistedEntryId = (list = chatEntries()) => {
+    let bestId = "", bestN = 0;
+    for (const e of list || []) {
+      const n = entryIdNum(e?.id);
+      if (n > bestN) { bestN = n; bestId = e.id; }
+    }
+    return bestId;
+  };
+  function syncReadCursorFromServer(rawId, entries = sup.entries) {
+    const srvId = typeof rawId === "string" ? rawId.trim() : "";
+    const srvN = entryIdNum(srvId);
+    const maxN = latestEntryNum(entries);
+    if (srvN > entryIdNum(serverReadCursorId)) {
+      serverReadCursorId = srvId;
+    }
+    let locId = store.get(CHAT_READ_KEY, "");
+    let locN = entryIdNum(locId);
+    if (locN > 0 && maxN > 0 && locN > maxN) {
+      locId = "";
+      locN = 0;
+      store.set(CHAT_READ_KEY, "");
+    }
+    const curN = entryIdNum(readCursorId);
+    if (curN > 0 && maxN > 0 && curN > maxN && srvN < curN) {
+      readCursorId = "";
+    }
+    const bestN = Math.max(entryIdNum(readCursorId), entryIdNum(serverReadCursorId), locN);
+    if (bestN > 0) {
+      const bestId = bestN === entryIdNum(serverReadCursorId) ? serverReadCursorId
+        : bestN === entryIdNum(readCursorId) ? readCursorId
+        : locId;
+      if (bestId !== readCursorId) readCursorId = bestId;
+      if (entryIdNum(bestId) > locN) store.set(CHAT_READ_KEY, bestId);
+    }
+  }
+  function sendChatReadNow(entryId, keepalive = false) {
+    const id = String(entryId || "").trim();
+    if (!id || entryIdNum(id) <= entryIdNum(serverReadCursorId)) return;
+    if (keepalive && typeof fetch === "function") {
+      try {
+        fetch("/api/chat/read", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ entry_id: id }),
+          keepalive: true,
+        }).catch(() => {});
+      } catch {}
+      return;
+    }
+    api("/api/chat/read", { body: { entry_id: id } })
+      .then((r) => {
+        const ack = r?.last_read_entry_id || id;
+        if (entryIdNum(ack) > entryIdNum(serverReadCursorId)) serverReadCursorId = ack;
+      })
+      .catch(() => {});
+  }
+  function applyPendingReadCursor(entryId) {
+    const id = String(entryId || "").trim();
+    const n = entryIdNum(id);
+    if (n > entryIdNum(readCursorId)) {
+      readCursorId = id;
+      store.set(CHAT_READ_KEY, id);
+      if (_hasAnyTopicCursorUnread) {
+        _topicReadGen++;
+        if (thPopList) renderCollieThreadsMenu();
+      }
+    }
+  }
+  function cancelPendingChatRead() {
+    if (readSyncTimer) { clearTimeout(readSyncTimer); readSyncTimer = 0; }
+    pendingReadSyncId = "";
+    pendingReadDeferCursor = false;
+  }
+  function clearScrollReadTimer() {
+    if (scrollReadTimer) { clearTimeout(scrollReadTimer); scrollReadTimer = 0; }
+  }
+  function flushPendingChatRead(keepalive = false) {
+    if (!pendingReadSyncId) return;
+    clearTimeout(readSyncTimer);
+    readSyncTimer = 0;
+    const sendId = pendingReadSyncId;
+    const deferCursor = pendingReadDeferCursor;
+    pendingReadSyncId = "";
+    pendingReadDeferCursor = false;
+    if (deferCursor) applyPendingReadCursor(sendId);
+    sendChatReadNow(sendId, keepalive);
+  }
+  function commitChatRead(entryId, opts = {}) {
+    if (hydratedFromCache && !liveSuperSynced) return;
+    const id = String(entryId || "").trim();
+    const n = entryIdNum(id);
+    if (n <= 0) return;
+    const deferCursor = !!opts.deferCursor && !opts.immediate;
+    if (!deferCursor) applyPendingReadCursor(id);
+    const targetId = deferCursor
+      ? (n > entryIdNum(readCursorId) ? id : readCursorId)
+      : readCursorId;
+    if (!targetId) return;
+    if (!deferCursor && entryIdNum(targetId) <= entryIdNum(serverReadCursorId)) return;
+    if (deferCursor && entryIdNum(targetId) <= entryIdNum(readCursorId) && entryIdNum(targetId) <= entryIdNum(serverReadCursorId)) return;
+    if (entryIdNum(targetId) > entryIdNum(pendingReadSyncId)) {
+      pendingReadSyncId = targetId;
+      pendingReadDeferCursor = deferCursor;
+    } else if (!deferCursor) {
+      pendingReadDeferCursor = false;
+    }
+    if (opts.immediate) {
+      flushPendingChatRead(!!opts.keepalive);
+      return;
+    }
+    clearTimeout(readSyncTimer);
+    readSyncTimer = setTimeout(() => {
+      readSyncTimer = 0;
+      const sendId = pendingReadSyncId;
+      const shouldApply = pendingReadDeferCursor;
+      pendingReadSyncId = "";
+      pendingReadDeferCursor = false;
+      if (!sendId) return;
+      if (shouldApply) {
+        applyPendingReadCursor(sendId);
+        updateSuperJump();
+        renderSide();
+        if (_hasAnyTopicCursorUnread && thPopList) renderCollieThreadsMenu();
+      }
+      sendChatReadNow(sendId, false);
+    }, opts.delay ?? CHAT_READ_DEBOUNCE_MS);
+  }
+
+  // Per-topic unread read cursor (lightweight localStorage persistence).
+  // Tracks which Collie reply/report has been read per topic independently of the
+  // linear main-chat bottom cursor so concurrent multi-topic reports pushed off
+  // the top of the viewport surface a subtle unread dot in the 话题 tab and
+  // collapsed 小本本 button without adding new bars, counters, or switches.
+  const TOPIC_READ_STORE_KEY = "topicRead";
+  const TOPIC_READ_MAX_KEYS = 200;
+  const TOPIC_READ_DWELL_MS = 1400;
+  const TOPIC_UNREAD_DECAY_MS = 4 * 60 * 60 * 1000;
+  let _topicReadLoaded = false;
+  let _topicReadState = null; // { v: 1, base: { id, n, at }, topics: { [key]: { id, n, at } } }
+  let _topicReadGen = 0;
+  let _hasAnyTopicCursorUnread = false;
+  let _lastTopicScanKey = "";
+  const _topicInViewEntryIds = new Set();
+  const _topicDwellTimers = new Map(); // entryId -> timerId
+
+  function entryIdPrefix(id) {
+    if (!id) return "";
+    const s = String(id);
+    let i = 0;
+    while (i < s.length) {
+      const c = s.charCodeAt(i);
+      if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) i++;
+      else break;
+    }
+    return i > 0 ? s.slice(0, i) : "";
+  }
+  function topicMarkOf(e) {
+    if (!e || !e.id) return null;
+    const id = String(e.id);
+    return { id, n: entryIdNum(id), at: +new Date(e.at) || 0 };
+  }
+  function isTopicMarkAfter(a, b) {
+    if (!a || !a.id) return false;
+    if (!b || !b.id) return true;
+    if (a.id === b.id) return false;
+    const pa = entryIdPrefix(a.id), pb = entryIdPrefix(b.id);
+    if (a.n > 0 && b.n > 0 && pa === pb) return a.n > b.n;
+    if (a.at !== b.at) return a.at > b.at;
+    if (a.n !== b.n) return a.n > b.n;
+    return a.id > b.id;
+  }
+  function maxTopicMarkOf(entries) {
+    let best = null;
+    for (let i = 0; i < (entries || []).length; i++) {
+      const m = topicMarkOf(entries[i]);
+      if (m && (!best || isTopicMarkAfter(m, best))) best = m;
+    }
+    return best;
+  }
+  function normTopicMark(raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.id !== "string" || !raw.id) return null;
+    const id = raw.id.trim();
+    if (!id) return null;
+    return { id, n: Number(raw.n) || entryIdNum(id), at: Number(raw.at) || 0 };
+  }
+  function loadTopicReadState() {
+    if (_topicReadLoaded) return _topicReadState;
+    _topicReadLoaded = true;
+    const raw = store.get(TOPIC_READ_STORE_KEY, null);
+    if (!raw || typeof raw !== "object" || raw.v !== 1) return null;
+    const base = raw.base === null ? { id: "", n: 0, at: 0 } : (normTopicMark(raw.base) || { id: "", n: 0, at: 0 });
+    const topics = {};
+    if (raw.topics && typeof raw.topics === "object") {
+      for (const [k, v] of Object.entries(raw.topics)) {
+        if (!k || typeof k !== "string") continue;
+        const m = normTopicMark(v);
+        if (m) topics[k] = m;
+      }
+    }
+    _topicReadState = { v: 1, base, topics };
+    return _topicReadState;
+  }
+  function persistTopicReadState() {
+    if (!_topicReadState) return;
+    const keys = Object.keys(_topicReadState.topics);
+    if (keys.length > TOPIC_READ_MAX_KEYS) {
+      keys.sort((a, b) => (isTopicMarkAfter(_topicReadState.topics[a], _topicReadState.topics[b]) ? 1 : -1));
+      const drop = keys.length - TOPIC_READ_MAX_KEYS;
+      for (let i = 0; i < drop; i++) delete _topicReadState.topics[keys[i]];
+    }
+    store.set(TOPIC_READ_STORE_KEY, _topicReadState);
+  }
+  function clearTopicDwellTimer(entryId) {
+    if (!entryId) return;
+    const tid = _topicDwellTimers.get(entryId);
+    if (tid) {
+      clearTimeout(tid);
+      _topicDwellTimers.delete(entryId);
+    }
+  }
+  function clearAllTopicDwellTimers(dropInView = false) {
+    for (const tid of _topicDwellTimers.values()) clearTimeout(tid);
+    _topicDwellTimers.clear();
+    if (dropInView && _topicInViewEntryIds.size > 0) {
+      _topicInViewEntryIds.clear();
+      _topicReadGen++;
+      return true;
+    }
+    return false;
+  }
+  function ensureTopicReadSeeded(entries) {
+    loadTopicReadState();
+    const list = Array.isArray(entries) ? entries : [];
+    const maxMark = maxTopicMarkOf(list);
+    if (!_topicReadState) {
+      if (maxMark) {
+        _topicReadState = { v: 1, base: maxMark, topics: {} };
+        persistTopicReadState();
+        _topicReadGen++;
+      } else if (liveSuperSynced) {
+        _topicReadState = { v: 1, base: { id: "", n: 0, at: 0 }, topics: {} };
+        persistTopicReadState();
+        _topicReadGen++;
+      }
+      return _topicReadState;
+    }
+    // Reset cleanly if connected to a fresh/reset hub whose numeric IDs restarted below base.
+    const b = _topicReadState.base;
+    if (maxMark && b?.id && entryIdPrefix(b.id) === "e" && entryIdPrefix(maxMark.id) === "e" && b.n > 0 && maxMark.n > 0 && b.n > maxMark.n) {
+      _topicReadState = { v: 1, base: maxMark, topics: {} };
+      clearAllTopicDwellTimers(true);
+      persistTopicReadState();
+      _topicReadGen++;
+    }
+    return _topicReadState;
+  }
+  function topicPrimaryKey(th) {
+    if (!th) return "";
+    if (th.topicKey) return "t:" + th.topicKey;
+    if (th.rootId) return "r:" + th.rootId;
+    return "";
+  }
+  function topicEffectiveCursor(th) {
+    if (!_topicReadState) return null;
+    let best = _topicReadState.base?.id ? _topicReadState.base : null;
+    const topics = _topicReadState.topics;
+    if (!topics) return best;
+    const k1 = th?.topicKey ? ("t:" + th.topicKey) : "";
+    const k2 = th?.rootId ? ("r:" + th.rootId) : "";
+    if (k1 && topics[k1] && (!best || isTopicMarkAfter(topics[k1], best))) best = topics[k1];
+    if (k2 && topics[k2] && (!best || isTopicMarkAfter(topics[k2], best))) best = topics[k2];
+    return best;
+  }
+  function topicLatestUnreadCandidate(th) {
+    const list = th?.list;
+    if (!Array.isArray(list) || !list.length) return null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (!m) continue;
+      if (m.role === "user") return null;
+      if (m.role === "collie" && m.id && !isHiddenSuperEntry(m)) return m;
+    }
+    return null;
+  }
+  function isEntryAfterMainReadCursor(cand) {
+    if (!cand?.id || !readCursorId) return false;
+    const candId = String(cand.id);
+    const curId = String(readCursorId);
+    if (candId === curId) return false;
+    const cn = entryIdNum(candId), rn = entryIdNum(curId);
+    if (cn > 0 && rn > 0 && entryIdPrefix(candId) === entryIdPrefix(curId)) {
+      return cn > rn;
+    }
+    return false;
+  }
+  function isTopicCursorUnread(th) {
+    if (!_topicReadState) return false;
+    const cand = topicLatestUnreadCandidate(th);
+    if (!cand) return false;
+    const candMark = topicMarkOf(cand);
+    if (!candMark) return false;
+    if (!isTopicMarkAfter(candMark, topicEffectiveCursor(th))) return false;
+    if (candMark.at > 0 && (Date.now() - candMark.at) > TOPIC_UNREAD_DECAY_MS) {
+      return isEntryAfterMainReadCursor(cand);
+    }
+    return true;
+  }
+  function isTopicVisuallyUnread(th) {
+    if (!isTopicCursorUnread(th)) return false;
+    if (activeThreadRoot && th.rootId === activeThreadRoot && !tdDrawer?.hidden && !document.hidden) return false;
+    const cand = topicLatestUnreadCandidate(th);
+    if (cand && _topicInViewEntryIds.has(cand.id)) return false;
+    return true;
+  }
+  function markTopicRead(th, entry = null, opts = {}) {
+    if (!th) return false;
+    const allEntries = opts.entries || chatEntries();
+    ensureTopicReadSeeded(allEntries);
+    if (!_topicReadState) return false;
+    let mark = entry ? topicMarkOf(entry) : null;
+    if (!mark) {
+      const list = Array.isArray(th.list) ? th.list : [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const m = topicMarkOf(list[i]);
+        if (m && (!mark || isTopicMarkAfter(m, mark))) mark = m;
+      }
+    }
+    if (!mark) return false;
+    const key = topicPrimaryKey(th);
+    if (!key) return false;
+    let changed = false;
+    const cur = topicEffectiveCursor(th);
+    if (isTopicMarkAfter(mark, cur)) {
+      _topicReadState.topics[key] = mark;
+      if (th.topicKey && th.rootId) {
+        const rootKey = "r:" + th.rootId;
+        if (rootKey !== key && _topicReadState.topics[rootKey]) delete _topicReadState.topics[rootKey];
+      }
+      persistTopicReadState();
+      changed = true;
+    }
+    const list = Array.isArray(th.list) ? th.list : [];
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i]?.id;
+      if (!id) continue;
+      clearTopicDwellTimer(id);
+      if (_topicInViewEntryIds.delete(id)) changed = true;
+    }
+    if (entry?.id) {
+      clearTopicDwellTimer(entry.id);
+      if (_topicInViewEntryIds.delete(entry.id)) changed = true;
+    }
+    if (changed) {
+      _topicReadGen++;
+      if (!opts.skipRender && thPopList) {
+        const info = opts.threadInfo || computeReplyThreads(allEntries);
+        renderCollieThreadsMenu(info, allEntries);
+      }
+    }
+    return changed;
+  }
+  function markTopicReadByEntryId(entryId, allEntries = chatEntries(), opts = {}) {
+    if (!entryId) return false;
+    const info = opts.threadInfo || computeReplyThreads(allEntries);
+    const rootId = info?.allMsgToRoot?.get(entryId) || "";
+    const th = rootId ? info.allThreads?.get(rootId) : null;
+    if (!th) return false;
+    const ent = opts.wholeTopic ? null : (info.byId?.get(entryId) || null);
+    return markTopicRead(th, ent, { ...opts, entries: allEntries, threadInfo: info });
+  }
+  function markAllTopicsRead(allEntries = chatEntries(), opts = {}) {
+    const entries = Array.isArray(allEntries) ? allEntries : [];
+    ensureTopicReadSeeded(entries);
+    if (!_topicReadState) return false;
+    const maxMark = maxTopicMarkOf(entries);
+    let changed = false;
+    if (maxMark && isTopicMarkAfter(maxMark, _topicReadState.base)) {
+      _topicReadState.base = maxMark;
+      for (const [k, v] of Object.entries(_topicReadState.topics || {})) {
+        if (!isTopicMarkAfter(v, maxMark)) delete _topicReadState.topics[k];
+      }
+      persistTopicReadState();
+      changed = true;
+    }
+    const info = opts.threadInfo || computeReplyThreads(entries);
+    for (const th of (info?.allThreads || info?.threads)?.values() || []) {
+      if (isTopicCursorUnread(th)) {
+        if (markTopicRead(th, null, { entries, threadInfo: info, skipRender: true })) changed = true;
+      }
+    }
+    if (clearAllTopicDwellTimers(true)) changed = true;
+    _hasAnyTopicCursorUnread = false;
+    if (changed) {
+      _topicReadGen++;
+      if (!opts.skipRender && thPopList) {
+        renderCollieThreadsMenu(info, entries);
+      }
+    }
+    return changed;
+  }
+  function isMainChatObscuredForRead(allowSideDrawer = false) {
+    if (view !== "collie" || document.hidden || collieLayoutLock) return true;
+    const desktopDrawer = typeof isDesktopDrawerViewport === "function" ? isDesktopDrawerViewport() : true;
+    const wideNotes = typeof isWideNotesViewport === "function" ? isWideNotesViewport() : true;
+    if (!wideNotes && notesOpen) return true;
+    const hasRightDrawer = !!(activeThreadRoot || activeWorkerKey || !$("#file-view")?.hidden);
+    if (hasRightDrawer && (!desktopDrawer || !allowSideDrawer)) return true;
+    return false;
+  }
+  function resolveSuperEntryNode(box, entryId) {
+    if (!box || !entryId) return null;
+    const row = box._collieNodes?.get?.(entryId);
+    if (row && row.parentNode === box) {
+      if (row.dataset?.id === entryId) return row;
+      const ch = row.children;
+      if (ch) {
+        for (let i = 0; i < ch.length; i++) {
+          if (ch[i]?.dataset?.id === entryId) return ch[i];
+        }
+      }
+      const inner = row.querySelector?.(".msg[data-id], .event[data-id]");
+      if (inner && inner.dataset?.id === entryId) return inner;
+    }
+    const eid = CSS.escape(entryId);
+    return box.querySelector(`.msg[data-id="${eid}"], .event[data-id="${eid}"]`);
+  }
+  function rectVisibleInViewport(mr, sr) {
+    if (!mr || !sr) return false;
+    const sh = typeof sr.height === "number" ? sr.height : (sr.bottom - sr.top);
+    if (sh <= 0) return false;
+    const mh = typeof mr.height === "number" ? mr.height : (mr.bottom - mr.top);
+    if (mh <= 0) return false;
+    const visTop = Math.max(mr.top, sr.top);
+    const visBot = Math.min(mr.bottom, sr.bottom);
+    const visH = visBot - visTop;
+    const minVis = Math.max(8, Math.min(mh * 0.55, sh * 0.45));
+    return visH >= minVis;
+  }
+  function isEntryVisibleInMainViewport(entryId, box, sr) {
+    if (!entryId || !box || !sr) return false;
+    const sh = typeof sr.height === "number" ? sr.height : (sr.bottom - sr.top);
+    if (sh <= 0) return false;
+    const el = resolveSuperEntryNode(box, entryId);
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    return rectVisibleInViewport(el.getBoundingClientRect(), sr);
+  }
+  function syncTopicReadFromMainViewport(opts = {}) {
+    const entries = opts.entries || chatEntries();
+    ensureTopicReadSeeded(entries);
+    if (!_topicReadState) return false;
+    const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
+    const scanKey = `${entriesFingerprint(entries)}|${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
+    if (!_hasAnyTopicCursorUnread && !_topicInViewEntryIds.size && !_topicDwellTimers.size && scanKey === _lastTopicScanKey) {
+      return false;
+    }
+    const info = opts.threadInfo || computeReplyThreads(entries);
+    const unreadItems = [];
+    const unreadEntryIds = new Set();
+    for (const th of (info?.allThreads || info?.threads)?.values() || []) {
+      if (!isTopicCursorUnread(th)) continue;
+      const cand = topicLatestUnreadCandidate(th);
+      if (!cand?.id) continue;
+      unreadItems.push({ th, cand });
+      unreadEntryIds.add(cand.id);
+    }
+    _hasAnyTopicCursorUnread = unreadItems.length > 0;
+    let changed = false;
+    for (const id of [..._topicDwellTimers.keys()]) {
+      if (!unreadEntryIds.has(id)) clearTopicDwellTimer(id);
+    }
+    for (const id of [..._topicInViewEntryIds]) {
+      if (!unreadEntryIds.has(id)) {
+        _topicInViewEntryIds.delete(id);
+        changed = true;
+      }
+    }
+    if (!unreadItems.length) {
+      if (changed) {
+        _topicReadGen++;
+        _lastTopicScanKey = `${entriesFingerprint(entries)}|${_topicReadGen}|rc:${readCursorId || ""}|db:0`;
+        if (!opts.skipRender && thPopList) renderCollieThreadsMenu(info, entries);
+      } else {
+        _lastTopicScanKey = scanKey;
+      }
+      return changed;
+    }
+    const fromUserScroll = !!opts.fromUserScroll;
+    if (isMainChatObscuredForRead(true)) {
+      if (clearAllTopicDwellTimers(true)) changed = true;
+      if (changed && !opts.skipRender && thPopList) renderCollieThreadsMenu(info, entries);
+      return changed;
+    }
+    const allowPassiveArm = !!opts.allowDwellArm && !isMainChatObscuredForRead(false);
+    const box = $("#super-thread");
+    const sc = box?.parentElement;
+    if (!box || !sc || sc.clientHeight <= 0 || typeof sc.getBoundingClientRect !== "function") {
+      return changed;
+    }
+    const sr = sc.getBoundingClientRect();
+    const sh = typeof sr.height === "number" ? sr.height : (sr.bottom - sr.top);
+    const entryPos = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const id = entries[i]?.id;
+      if (id) entryPos.set(id, i);
+    }
+    const checkItems = [];
+    for (let i = 0; i < unreadItems.length; i++) {
+      const item = unreadItems[i];
+      if (activeThreadRoot && item.th.rootId === activeThreadRoot && !tdDrawer?.hidden && !document.hidden) {
+        if (markTopicRead(item.th, item.cand, { entries, threadInfo: info, skipRender: true })) changed = true;
+        continue;
+      }
+      checkItems.push({ ...item, pos: entryPos.has(item.cand.id) ? entryPos.get(item.cand.id) : -1 });
+    }
+    const visibleIds = new Set();
+    if (sh > 0 && checkItems.length) {
+      const ordered = [];
+      const unordered = [];
+      for (let i = 0; i < checkItems.length; i++) {
+        const it = checkItems[i];
+        const el = resolveSuperEntryNode(box, it.cand.id);
+        if (!el || typeof el.getBoundingClientRect !== "function") continue;
+        if (it.pos >= 0) ordered.push({ id: it.cand.id, pos: it.pos, el });
+        else unordered.push({ id: it.cand.id, el });
+      }
+      if (ordered.length > 1) ordered.sort((a, b) => a.pos - b.pos);
+      if (ordered.length) {
+        // Unread candidates sit in chronological DOM order in #super-thread; binary-search
+        // the viewport window so off-screen content-visibility:auto entries avoid layout reads.
+        const rects = new Array(ordered.length);
+        const rectAt = (idx) => rects[idx] || (rects[idx] = ordered[idx].el.getBoundingClientRect());
+        let lo = 0, hi = ordered.length - 1, firstIdx = ordered.length;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const mr = rectAt(mid);
+          if (mr && mr.bottom > sr.top) {
+            firstIdx = mid;
+            hi = mid - 1;
+          } else {
+            lo = mid + 1;
+          }
+        }
+        for (let i = firstIdx; i < ordered.length; i++) {
+          const mr = rectAt(i);
+          if (!mr) continue;
+          if (mr.top >= sr.bottom) break;
+          if (rectVisibleInViewport(mr, sr)) visibleIds.add(ordered[i].id);
+        }
+      }
+      for (let i = 0; i < unordered.length; i++) {
+        if (rectVisibleInViewport(unordered[i].el.getBoundingClientRect(), sr)) {
+          visibleIds.add(unordered[i].id);
+        }
+      }
+    }
+    let remainingUnread = 0;
+    for (let i = 0; i < checkItems.length; i++) {
+      const { th, cand } = checkItems[i];
+      const vis = visibleIds.has(cand.id);
+      if (vis) {
+        if (fromUserScroll) {
+          if (markTopicRead(th, cand, { entries, threadInfo: info, skipRender: true })) changed = true;
+          continue;
+        }
+        remainingUnread++;
+        if (allowPassiveArm) {
+          if (!_topicInViewEntryIds.has(cand.id)) {
+            _topicInViewEntryIds.add(cand.id);
+            changed = true;
+          }
+          if (!_topicDwellTimers.has(cand.id)) {
+            const targetId = cand.id;
+            const tid = setTimeout(() => {
+              _topicDwellTimers.delete(targetId);
+              const curEntries = chatEntries();
+              const curInfo = computeReplyThreads(curEntries);
+              const curBox = $("#super-thread");
+              const curSc = curBox?.parentElement;
+              const stillVis = !isMainChatObscuredForRead(true)
+                && !!curBox && !!curSc && curSc.clientHeight > 0
+                && typeof curSc.getBoundingClientRect === "function"
+                && isEntryVisibleInMainViewport(targetId, curBox, curSc.getBoundingClientRect());
+              if (stillVis) {
+                markTopicReadByEntryId(targetId, curEntries, { threadInfo: curInfo });
+              } else if (_topicInViewEntryIds.delete(targetId)) {
+                _topicReadGen++;
+                if (thPopList) renderCollieThreadsMenu(curInfo, curEntries);
+              }
+            }, TOPIC_READ_DWELL_MS);
+            _topicDwellTimers.set(targetId, tid);
+          }
+        }
+      } else {
+        remainingUnread++;
+        clearTopicDwellTimer(cand.id);
+        if (_topicInViewEntryIds.delete(cand.id)) changed = true;
+      }
+    }
+    _hasAnyTopicCursorUnread = remainingUnread > 0;
+    if (changed) {
+      _topicReadGen++;
+      if (!opts.skipRender && thPopList) renderCollieThreadsMenu(info, entries);
+    }
+    const endDecayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
+    _lastTopicScanKey = `${entriesFingerprint(entries)}|${_topicReadGen}|rc:${readCursorId || ""}|db:${endDecayBucket}`;
+    return changed;
+  }
+  function normSup(s, opts = null) {
+    s.hasPending = Array.isArray(s.pending);
+    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned ||= []; s.router ||= { status: "asleep" };
+    syncReadCursorFromServer(s.last_read_entry_id, s.entries);
+    // Preserve entries sliding off the front of the hub's 200-entry window when
+    // earlier pages are loaded or the viewer is reading above the bottom, so an
+    // anchored historical message never vanishes from the DOM on SSE updates.
+    if (!opts?.skipSpill && sup.entries?.length && s.entries.length) {
+      const firstPrevId = sup.entries[0]?.id || "";
+      const maybeSpilled = !firstPrevId || s.entries[0]?.id !== firstPrevId;
+      if (maybeSpilled) {
+        const sc = $("#super-thread")?.parentElement;
+        const keepSpilled = older.length > 0 || olderBusy || !!activeJump || !!activeThreadRoot || (view === "collie"
+          ? (vvTransitioning
+              ? !collieStickBottom
+              : !!(sc && sc.clientHeight > 0 && sc.scrollHeight - sc.scrollTop - sc.clientHeight > AT_BOTTOM_PX))
+          : scrollByRoute.get("collie")?.atBottom === false);
+        if (keepSpilled) {
+          const nextIds = new Set(s.entries.map((e) => e?.id));
+          const oldIds = new Set(older.map((e) => e?.id));
+          const spilled = sup.entries.filter((e) => e?.id && !nextIds.has(e.id) && !oldIds.has(e.id));
+          if (spilled.length) older = [...older, ...spilled];
+        }
+      }
+    }
+    for (const [id, loc] of pinnedLocal) {
+      if (s.pinned.some((p) => p?.id === id) === loc.pinned) pinnedLocal.delete(id);
+    }
+    reconcileClapLocal(s.entries);
+    reconcileDownvoteLocal(s.entries);
+    return s;
+  }
+  let _agentByNameCache = { ref: null, len: -1, map: new Map() };
+  function getAgentByName() {
+    const arr = state.agents || [];
+    if (_agentByNameCache.ref === arr && _agentByNameCache.len === arr.length) return _agentByNameCache.map;
+    const map = new Map();
+    for (let i = 0; i < arr.length; i++) {
+      const a = arr[i];
+      if (a?.name && !map.has(a.name)) map.set(a.name, a);
+    }
+    _agentByNameCache = { ref: arr, len: arr.length, map };
+    return map;
+  }
+  const isWorker = (name) => {
+    const w = name ? getWorkerLookup().byName.get(name) : null;
+    return !!(w && !w.ended);
+  };
+  const paneOf = (name) => (name ? getAgentByName().get(name)?.pane_id : undefined);
+  // A worker's status as the sidebar shows it (which knows when it waits on
+  // background work), while never letting a raw "done"/"idle" herdr pane status
+  // mask an explicit "error" or "retrying" worker state.
+  const isErrorLikeStatus = (st) => st === "error" || st === "retrying";
+  const isSoftSettledStatus = (st) => !st || st === "idle" || st === "done" || st === "unknown";
+  function resolveEffectiveWorkerStatus(w, liveAgent) {
+    if (w?.ended) return (w.status === "failed" || w.status === "error") ? w.status : "gone";
+    const wSt = w?.status || "";
+    const aSt = liveAgent?.status || "";
+    if (isErrorLikeStatus(wSt) && isSoftSettledStatus(aSt)) return wSt;
+    if (aSt === "shell" && !liveAgent?.is_agent && isBootingAgentWorker({ supW: w })) {
+      return wSt || "starting";
+    }
+    return aSt || wSt || "unknown";
+  }
+  function effectiveAgentStatus(v) {
+    if (!v) return "";
+    if (!v.is_agent || v.name === ROUTER) return v.status || "";
+    const w = findWorkerForAgent(v);
+    if (w && !w.ended) return resolveEffectiveWorkerStatus(w, v);
+    return v.status || "";
+  }
+  function effectiveAgentLastError(v, supW = null) {
+    const w = supW || (v && v.is_agent && v.name !== ROUTER ? findWorkerForAgent(v) : null);
+    return String(v?.last_error || w?.last_error || "").trim();
+  }
+  const workerStatus = (w) => resolveEffectiveWorkerStatus(w, (!w?.ended && w?.name) ? getAgentByName().get(w.name) : null);
+  const workerBusy = (w) => !w.ended && ["working", "starting", "waiting", "retrying"].includes(workerStatus(w));
+  const find = (id) => state.agents.find((a) => a.pane_id === id) || state.shells.find((a) => a.pane_id === id);
+  // What to call an agent: the session's own title; a handle like "agy-1" says
+  // nothing, so until there's a title use the folder it works in.
+  const autoName = (n) => {
+    const s = n || "";
+    if (/^(claude|codex|agy|antigravity|doubao|cursor|pi|omp|oh-my-pi)-\d+$/.test(s)) return true;
+    const m = /^([a-z0-9][a-z0-9_-]*)-\d+$/.exec(s);
+    return !!(m && pluginById.has(m[1]));
+  };
+  const base = (p) => (p || "").replace(/\/+$/, "").split("/").pop() || "~";
+  const cleanLabel = (s) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
+  const workerLabelOf = (w) => cleanLabel(w?.label);
+  const workerDisplayName = (w) => workerLabelOf(w) || (w?.name || "");
+  function agentLabelOf(v) {
+    if (!v || !v.is_agent || v.name === ROUTER) return "";
+    const direct = cleanLabel(v.label);
+    if (direct) return direct;
+    const w = findWorkerForAgent(v);
+    if (w && !w.ended) return workerLabelOf(w);
+    return "";
+  }
+  function title(v) {
+    if (!v) return "";
+    if (v.name === ROUTER) return "Collie";
+    if (isWorker(v.name)) return agentLabelOf(v) || v.name;
+    const lbl = cleanLabel(v.label);
+    if (lbl) return lbl;
+    return v.topic || (v.name && !autoName(v.name) ? v.name : base(tilde(v.cwd))) || v.pane_id;
+  }
+
+  // Keyed in-place list patcher for sidebar lists (#live-list, #shells, #recent-list, #rail-live):
+  // reuses untouched rows and patches changed worker cards in-place so .active state and .dot.working spin phase never flicker.
+  function patchSidebarItemInPlace(li, item) {
+    if (!item?.patch || !li || typeof li.querySelector !== "function") return false;
+    const p = item.patch;
+    const hasTh = !!p.linked;
+    if (li.classList.contains("item-wrap") !== hasTh) return false;
+    const a = li.querySelector("a.item");
+    if (!a) return false;
+    const keepActive = a.classList.contains("active");
+    const nextCls = p.itemCls + (keepActive ? " active" : "");
+    if (a.className !== nextCls) a.className = nextCls;
+    if (a.getAttribute("href") !== p.href) a.setAttribute("href", p.href);
+    if (a.title !== p.cardTitle) a.title = p.cardTitle;
+    if (p.sideWorker) {
+      if (a.dataset.sideWorker !== p.sideWorker) a.dataset.sideWorker = p.sideWorker;
+    } else if (a.dataset.sideWorker !== undefined) {
+      delete a.dataset.sideWorker;
+    }
+    if (p.paneId) {
+      if (a.dataset.paneId !== p.paneId) a.dataset.paneId = p.paneId;
+    } else if (a.dataset.paneId !== undefined) {
+      delete a.dataset.paneId;
+    }
+    const nameEl = a.querySelector(".name");
+    if (nameEl) {
+      const stBadge = nameEl.querySelector(".item-st-badge");
+      if (!!stBadge !== !!p.hasStBadge) return false;
+      const nm = nameEl.querySelector(".nm");
+      if (!nm) return false;
+      if (nm.textContent !== p.label) nm.textContent = p.label;
+      if (nm.title !== p.nmTitle) nm.title = p.nmTitle;
+      if (p.hasStBadge) {
+        const wantBadgeCls = "item-st-badge is-" + p.status;
+        if (stBadge.className !== wantBadgeCls) stBadge.className = wantBadgeCls;
+        if (stBadge.textContent !== p.stBadgeText) stBadge.textContent = p.stBadgeText;
+      }
+    }
+    const subEl = a.querySelector(".sub");
+    if (subEl) {
+      const wantSubCls = p.subCls || (p.subHtml != null || p.sumText ? "sub item-sum" : "sub");
+      if (subEl.className !== wantSubCls) subEl.className = wantSubCls;
+      if (p.subHtml != null) {
+        if (subEl.innerHTML !== p.subHtml) subEl.innerHTML = p.subHtml;
+      } else {
+        const wantSubText = p.subText || p.sumText || p.sub;
+        if (subEl.textContent !== wantSubText) subEl.textContent = wantSubText;
+      }
+      const wantSubTitle = p.subTitle || p.sumFull || "";
+      if (wantSubTitle) {
+        if (subEl.title !== wantSubTitle) subEl.title = wantSubTitle;
+      } else if (subEl.hasAttribute?.("title")) {
+        subEl.removeAttribute("title");
+      }
+    }
+    const dotEl = a.querySelector(".dot");
+    if (dotEl) {
+      const wantDotCls = p.dotCls || ("dot " + p.status);
+      if (dotEl.className !== wantDotCls) dotEl.className = wantDotCls;
+      if (dotEl.title !== p.statusTitle) dotEl.title = p.statusTitle;
+    }
+    if (hasTh) {
+      const thBtn = li.querySelector(".item-th-btn");
+      if (!thBtn) return false;
+      if (thBtn.dataset.agentThread !== p.linked.rootId) thBtn.dataset.agentThread = p.linked.rootId;
+      if (thBtn.dataset.agentFocus !== p.linked.focusId) thBtn.dataset.agentFocus = p.linked.focusId;
+      if (thBtn.title !== p.thTip) thBtn.title = p.thTip;
+      if (thBtn.getAttribute("aria-label") !== p.thAria) thBtn.setAttribute("aria-label", p.thAria);
+    }
+    return true;
+  }
+  function patchKeyedList(box, items) {
+    if (!box) return false;
+    const fullHtml = items.map((it) => it.html).join("");
+    if (box._html === fullHtml) return false;
+    if (!canPatchSuperDom(box)) {
+      box._html = fullHtml;
+      box.innerHTML = fullHtml;
+      return true;
+    }
+    let nodeMap = box._keyedMap;
+    if (!(nodeMap instanceof Map)) {
+      nodeMap = new Map();
+      box._keyedMap = nodeMap;
+      if (box.children.length) box.innerHTML = "";
+    }
+    const nextKeys = new Set();
+    for (let i = 0; i < items.length; i++) nextKeys.add(items[i].key);
+    for (const [k, node] of nodeMap) {
+      if (!nextKeys.has(k)) {
+        if (node.parentNode === box) box.removeChild(node);
+        nodeMap.delete(k);
+      }
+    }
+    let cursor = box.firstElementChild;
+    let mutated = false;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      let el = nodeMap.get(it.key);
+      if (!el || el.parentNode !== box) {
+        el = parseSuperNode(it.html);
+        if (!el) continue;
+        el._sideKey = it.key;
+        el._sideSig = it.sig;
+        nodeMap.set(it.key, el);
+        if (cursor) box.insertBefore(el, cursor);
+        else box.appendChild(el);
+        mutated = true;
+        continue;
+      }
+      if (el._sideSig !== it.sig) {
+        if (patchSidebarItemInPlace(el, it)) {
+          el._sideSig = it.sig;
+          mutated = true;
+        } else {
+          const prevActive = el.classList?.contains("active") || !!el.querySelector?.("a.item.active");
+          const fresh = parseSuperNode(it.html);
+          if (fresh) {
+            if (prevActive) {
+              if (fresh.matches?.("a.sr-agent, a.item")) fresh.classList.add("active");
+              else fresh.querySelector?.("a.item")?.classList?.add("active");
+            }
+            fresh._sideKey = it.key;
+            fresh._sideSig = it.sig;
+            const wasCursor = el === cursor;
+            box.replaceChild(fresh, el);
+            el = fresh;
+            nodeMap.set(it.key, el);
+            if (wasCursor) cursor = el;
+            mutated = true;
+          }
+        }
+      }
+      if (el === cursor) {
+        cursor = el.nextElementSibling;
+      } else {
+        if (cursor) box.insertBefore(el, cursor);
+        else box.appendChild(el);
+        mutated = true;
+      }
+    }
+    while (cursor) {
+      const next = cursor.nextElementSibling;
+      box.removeChild(cursor);
+      cursor = next;
+      mutated = true;
+    }
+    box._html = fullHtml;
+    return mutated;
+  }
+

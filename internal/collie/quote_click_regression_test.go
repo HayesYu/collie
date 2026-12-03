@@ -31,7 +31,7 @@ const vm = require("vm");
 const assert = require("assert/strict");
 
 const rootDir = process.argv[1];
-const appSrc = fs.readFileSync(path.join(rootDir, "web", "app.js"), "utf8");
+const appSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppJS(rootDir);
 const demoAppSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "app.js"), "utf8");
 
 // ─── 1. Static contracts (web/app.js & docs/demo/app.js) ───

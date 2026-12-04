@@ -294,11 +294,19 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	sp.mu.Unlock()
 	summary, foundNew, newTurnID, newAssistantAt := sp.lastAssistantWithBaseline(ctx, w, base, !blocked && !errorOnly)
 	if blocked {
-		if !foundNew && base.active() {
-			// On a blocked dialog, the terminal screen itself holds the dialog text.
+		var screenText string
+		if w.PaneID != "" && sp.s != nil && sp.s.herdr != nil {
 			if res, err := sp.s.herdr.Read(ctx, w.PaneID, "detection", "text", 0); err == nil {
-				summary = tailLines(res.Text, 14)
+				screenText = res.Text
+				if wall, ok := detectCLIAuthWall(screenText); ok {
+					sp.failWorkerCLIAuthWall(ctx, w, wall)
+					return
+				}
 			}
+		}
+		if !foundNew && base.active() && screenText != "" {
+			// On a blocked dialog, the terminal screen itself holds the dialog text.
+			summary = tailLines(screenText, 14)
 		}
 		choices := sp.choicesText(ctx, w.PaneID)
 		sp.mu.Lock()
@@ -387,6 +395,7 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	sp.cancelWorkerRetryLocked(w.Name)
 	delete(sp.workerBgCheckAt, w.Name)
 	delete(sp.workerPendingAck, w.Name)
+	delete(sp.workerWatchdog, w.Name)
 	if foundNew {
 		sp.initWorkerRetryMapsLocked()
 		curBase := sp.workerBaseline[w.Name]
@@ -407,9 +416,13 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	t := now
 	w.IdleSince = &t
 	sp.changed()
-	sp.ingestLocked("worker", w.Thread, w.Name,
-		fmt.Sprintf("worker %s finished a turn. Last message:\n%s", w.Name, summary), "", "", w.Name)
-	sp.addEntryLocked("event", w.Thread, w.Name+" 完成了一轮", w.Name, "done")
+	if foundNew {
+		sp.ingestLocked("worker", w.Thread, w.Name,
+			fmt.Sprintf("worker %s finished a turn. Last message:\n%s", w.Name, summary), "", "", w.Name)
+		sp.addEntryLocked("event", w.Thread, w.Name+" 完成了一轮", w.Name, "done")
+	} else {
+		log.Printf("worker %s: turn settled with no new output; suppressing router wake", w.Name)
+	}
 	if sp.s != nil {
 		sp.s.onWorkerSettledQuota(w.Kind)
 	}
@@ -662,7 +675,19 @@ func screenHasUnsentPrompt(screen, prompt string) bool {
 	if len(tailLinesList) == 0 {
 		return false
 	}
-	lowTail := strings.ToLower(strings.Join(tailLinesList, "\n"))
+	// bottomNonEmptyLines returns lines bottom-to-top (index 0 is bottom-most).
+	// Limit the scan to the active composer box (from the bottom-most prompt line
+	// downward) so an earlier sent turn in scrollback above an empty composer is
+	// never mistaken for an unsent draft.
+	activeLines := tailLinesList
+	for i, l := range tailLinesList {
+		t := strings.TrimSpace(l)
+		if strings.HasPrefix(t, "›") || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, ">") {
+			activeLines = tailLinesList[:i+1]
+			break
+		}
+	}
+	lowTail := strings.ToLower(strings.Join(activeLines, "\n"))
 	if strings.Contains(lowTail, "[pasted content") || strings.Contains(lowTail, "[pasted text") {
 		return true
 	}
@@ -673,7 +698,7 @@ func screenHasUnsentPrompt(screen, prompt string) bool {
 	}
 	snippet := strings.TrimSpace(string(runes))
 	if len([]rune(snippet)) >= 6 {
-		for _, l := range tailLinesList {
+		for _, l := range activeLines {
 			t := strings.TrimSpace(l)
 			if strings.HasPrefix(t, "›") || strings.HasPrefix(t, "❯") || strings.HasPrefix(t, ">") {
 				if strings.Contains(t, snippet) {

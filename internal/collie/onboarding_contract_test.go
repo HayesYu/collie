@@ -673,10 +673,10 @@ func TestWebOnboardingStyleAContracts(t *testing.T) {
     assert.ok(html.indexOf("tech-details") >= 0 && html.indexOf("查看技术细节") >= 0, "collapsed diagnostics");
     assert.ok(html.indexOf("code: auth") >= 0 && html.indexOf("401 Unauthorized: token expired") >= 0,
       "diagnostic pre must include code and raw detail");
-    // Prototype-faithful recovery foot: the auth chip is the real re-login
-    // command, not a prose sentence.
-    assert.ok(html.indexOf('<code class="tech-cmd">agy auth login</code>') >= 0,
-      "auth tech-foot chip must pin the prototype re-login command");
+    // Verified recovery foot: the auth chip is the real Antigravity terminal
+    // sign-in command ('agy', since v1.5+ rejects 'agy auth login' with exit 2).
+    assert.ok(html.indexOf('<code class="tech-cmd">agy</code>') >= 0,
+      "auth tech-foot chip must pin the real Antigravity re-login command");
     assert.ok(html.indexOf('data-onb-switch-recover="claude"') >= 0
       && html.indexOf('data-onb-switch-recover="codex"') >= 0, "alt engines exclude the failed one");
     assert.ok(html.indexOf('data-onb-switch-recover="antigravity"') < 0, "failed engine must not be its own alt");

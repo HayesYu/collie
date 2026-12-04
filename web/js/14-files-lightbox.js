@@ -1,7 +1,3 @@
-  // ───────────────────────────── offline syntax highlighter
-  // Pure local single-pass lexical scanner: zero external dependencies, O(N)
-  // non-backtracking rules, and every slice passes through esc() so output is
-  // XSS-safe and preserves exact textContent when copying selected lines.
   const HL_MAX_BYTES = 200 * 1024, HL_MAX_LINES = 5000;
   const LANG_LABELS = {
     go: "Go", py: "Python", js: "JavaScript", ts: "TypeScript", jsx: "JSX", tsx: "TSX",
@@ -345,13 +341,6 @@
   const CSV_MAX_PARSE_ROWS = 5000;
   const CSV_PAGE_SIZE = 100;
   const CSV_NUM_RE = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
-  // Relative-path fallback context for clicks originating in a Worker/Thread
-  // drawer: the clicked spelling is repo-relative (e.g. web/app.js) and the
-  // drawer knows the workspace cwd (e.g. ~/agent-workspace). When the direct
-  // cwd/rel join misses, the backend scans exactly one level of non-hidden
-  // subdirectories for a unique hit and announces the real path via
-  // X-Collie-Resolved-Path; multiple hits come back as a 404 JSON body with
-  // a candidates list and must be surfaced instead of guessed.
   function fileRelContextFromOpts(opts = {}) {
     const cwd = String(opts.cwd || "").trim();
     const rel = String(opts.rawRelPath || "").trim();
@@ -894,12 +883,187 @@
     }
     return `<div class="fv-err"><p class="fv-note">${esc(msg)}</p>${pathHtml}${btnHtml}</div>`;
   }
+  let fvAnchorSeq = 0, fvAnchorPulseTimer = 0;
+  function normalizeMdAnchorText(raw) {
+    return String(raw || "")
+      .replace(/^\[[ xX~/]\]\s*/, "")
+      .replace(/[\u200b-\u200d\ufeff]/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/[…]+$/, "")
+      .trim()
+      .toLowerCase();
+  }
+  function stripMdLineForAnchor(rawLine) {
+    let s = String(rawLine || "").trim();
+    s = s.replace(/^#{1,6}\s+/, "");
+    s = s.replace(/^[-*+•]\s+/, "");
+    s = s.replace(/^\d+[.)]\s+/, "");
+    s = s.replace(/^`?\[[ xX~/]\]`?\s+/, "");
+    s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+    s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    s = s.replace(/`([^`]+)`/g, "$1");
+    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "$1");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
+    s = s.replace(/~~([^~]+)~~/g, "$1");
+    s = s.replace(/(^|[\s(（])\*([^*\n]+)\*/g, "$1$2");
+    return normalizeMdAnchorText(s);
+  }
+  function findMarkdownAnchorTarget(rootEl, rawText, anchor) {
+    if (!rootEl || !anchor || typeof rootEl.querySelectorAll !== "function") return null;
+    const normTitle = normalizeMdAnchorText(anchor.title || "");
+    const normObj = normalizeMdAnchorText(anchor.objective || "");
+    const lineNum = Number(anchor.line) || 0;
+    const wantKind = anchor.kind === "heading" ? "heading" : "item";
+
+    let rawNorm = "";
+    let rawKind = wantKind;
+    let rawOrd = -1;
+    if (lineNum > 0 && rawText) {
+      const rawLines = String(rawText).replace(/\r\n?/g, "\n").split("\n");
+      let inFence = false;
+      let hIdx = -1;
+      let liIdx = -1;
+      for (let i = 0; i < rawLines.length; i++) {
+        const l = rawLines[i];
+        const t = l.trim();
+        if (/^(?:`{3,}|~{3,})/.test(t)) { inFence = !inFence; continue; }
+        if (inFence) continue;
+        const isH = /^#{1,4}\s+/.test(l);
+        const isLi = /^\s*(?:[-*+•]|\d+[.)])\s+/.test(l);
+        if (isH) hIdx++;
+        if (isLi) liIdx++;
+        if (i + 1 === lineNum) {
+          rawNorm = stripMdLineForAnchor(l);
+          if (isH) { rawKind = "heading"; rawOrd = hIdx; }
+          else if (isLi) { rawKind = "item"; rawOrd = liIdx; }
+          break;
+        }
+      }
+    }
+
+    const headings = [...(rootEl.querySelectorAll("h1, h2, h3, h4, h5, h6") || [])];
+    const items = [...(rootEl.querySelectorAll("li") || [])];
+    const allNodes = [...(rootEl.querySelectorAll("h1, h2, h3, h4, h5, h6, li") || [])];
+    const objByNode = new Map();
+    let curHeadingNorm = "";
+    for (const n of allNodes) {
+      if (/^H[1-6]$/i.test(n.tagName || "")) curHeadingNorm = normalizeMdAnchorText(n.textContent || "");
+      else objByNode.set(n, curHeadingNorm);
+    }
+
+    const primaryList = rawKind === "heading" ? headings : items;
+    const fallbackList = rawKind === "heading" ? items : headings;
+
+    const matchesText = (elNorm) => {
+      if (!elNorm) return false;
+      if (rawNorm && (elNorm === rawNorm || elNorm.startsWith(rawNorm) || rawNorm.startsWith(elNorm))) return true;
+      if (normTitle && (elNorm === normTitle || elNorm.startsWith(normTitle) || elNorm.includes(normTitle))) return true;
+      return false;
+    };
+
+    if (rawOrd >= 0 && rawOrd < primaryList.length) {
+      const direct = primaryList[rawOrd];
+      if (matchesText(normalizeMdAnchorText(direct.textContent || ""))) return direct;
+    }
+
+    const pickBest = (list, useOrd) => {
+      let best = null, bestScore = 0;
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        const elNorm = normalizeMdAnchorText(el.textContent || "");
+        if (!elNorm) continue;
+        let score = 0;
+        if (rawNorm && elNorm === rawNorm) score = 120;
+        else if (normTitle && elNorm === normTitle) score = 110;
+        else if (normTitle && elNorm.startsWith(normTitle)) score = 95;
+        else if (rawNorm && rawNorm.length >= 4 && (elNorm.startsWith(rawNorm) || rawNorm.startsWith(elNorm))) score = 85;
+        else if (normTitle && normTitle.length >= 2 && elNorm.includes(normTitle)) score = 75;
+        else if (rawNorm && rawNorm.length >= 8 && elNorm.includes(rawNorm.slice(0, 24))) score = 65;
+        if (score <= 0) continue;
+        if (normObj) {
+          const hNorm = objByNode.get(el) || "";
+          if (hNorm && (hNorm === normObj || hNorm.includes(normObj) || normObj.includes(hNorm))) score += 12;
+        }
+        if (useOrd && rawOrd >= 0) {
+          score += Math.max(0, 8 - Math.abs(i - rawOrd));
+        }
+        if (score > bestScore) { bestScore = score; best = el; }
+      }
+      return best;
+    };
+
+    return pickBest(primaryList, true) || pickBest(fallbackList, false) || null;
+  }
+  function scrollIntoViewSettled(target, scroller, behavior) {
+    if (!target || typeof target.scrollIntoView !== "function") return Promise.resolve();
+    let res;
+    try {
+      res = target.scrollIntoView({ behavior, block: "center", inline: "nearest" });
+    } catch {
+      try { res = target.scrollIntoView(); } catch { return Promise.resolve(); }
+    }
+    if (res && typeof res.then === "function") return res;
+    if (behavior !== "smooth" || !scroller || typeof scroller.addEventListener !== "function") {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let tid = 0;
+      const done = () => {
+        clearTimeout(tid);
+        scroller.removeEventListener("scrollend", done);
+        scroller.removeEventListener("scroll", onScroll);
+        resolve();
+      };
+      const onScroll = () => {
+        clearTimeout(tid);
+        tid = setTimeout(done, 100);
+      };
+      scroller.addEventListener("scrollend", done, { once: true });
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+      tid = setTimeout(done, 110);
+    });
+  }
+  function pulseMarkdownAnchor(rootEl, target) {
+    if (!target?.classList) return;
+    if (fvAnchorPulseTimer) { clearTimeout(fvAnchorPulseTimer); fvAnchorPulseTimer = 0; }
+    for (const prev of rootEl?.querySelectorAll?.(".is-anchor-pulse") || []) {
+      prev.classList.remove("is-anchor-pulse");
+    }
+    void target.offsetWidth;
+    target.classList.add("is-anchor-pulse");
+    fvAnchorPulseTimer = setTimeout(() => {
+      fvAnchorPulseTimer = 0;
+      target.classList?.remove("is-anchor-pulse");
+    }, 2500);
+  }
+  function applyFileAnchor(bodyEl, seqId, rawText, anchor) {
+    const rootEl = bodyEl?.querySelector?.("#fv-code-src") || bodyEl;
+    const target = findMarkdownAnchorTarget(rootEl, rawText, anchor);
+    if (!target) return false;
+    const anchorId = ++fvAnchorSeq;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior = reduced ? "auto" : "smooth";
+    const run = async () => {
+      if (anchorId !== fvAnchorSeq || seqId !== fileSeq || !target.isConnected) return;
+      await scrollIntoViewSettled(target, bodyEl, behavior);
+      if (anchorId !== fvAnchorSeq || seqId !== fileSeq || !target.isConnected) return;
+      pulseMarkdownAnchor(rootEl, target);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => { run(); });
+    else run();
+    return true;
+  }
   function applyFileScroll(bodyEl, seqId, opts = {}) {
     if (!bodyEl) return;
+    if (opts.anchor && !opts.restoringFileNav) {
+      if (applyFileAnchor(bodyEl, seqId, fvCur?.rawText || "", opts.anchor)) return;
+    }
     const top = opts.restoringFileNav ? Math.max(0, Number(opts.restoreScrollTop) || 0) : 0;
     const left = opts.restoringFileNav ? Math.max(0, Number(opts.restoreScrollLeft) || 0) : 0;
-    bodyEl.scrollTop = top;
-    bodyEl.scrollLeft = left;
+    if (opts.restoringFileNav || !opts.preResetScroll) {
+      bodyEl.scrollTop = top;
+      bodyEl.scrollLeft = left;
+    }
     if (opts.restoringFileNav && (top > 0 || left > 0) && typeof requestAnimationFrame === "function") {
       requestAnimationFrame(() => {
         if (seqId === fileSeq && bodyEl) {
@@ -1135,11 +1299,18 @@
     const relQS = fileRelQuerySuffix(fileRelContextFromOpts(opts));
     if (!opts.invalid && IMG_EXT.test(primaryPath)) { openLightbox([{ path: primaryPath }], 0); return; }
     const body = $("#fv-body");
-    if (opts.fromFileNav && !opts.invalid && fvCur) {
+    if (!opts.invalid && fvCur) {
       const sameCur = (fvCur.path && fvCur.path === primaryPath) || (fvCur.reqPath && fvCur.reqPath === primaryPath);
       if (sameCur) {
-        if (body) body.scrollTop = 0;
-        return;
+        if (opts.anchor && !opts.forceReload && fvCur.kind === "text" && MD_EXT.test(fvCur.path || fvCur.reqPath || primaryPath) && body?.querySelector?.("#fv-code-src")) {
+          showFilePane(opts);
+          applyFileScroll(body, fileSeq, opts);
+          return;
+        }
+        if (opts.fromFileNav) {
+          if (body) body.scrollTop = 0;
+          return;
+        }
       }
     }
     const prevEntry = opts.fromFileNav ? captureFileNavEntry() : null;
@@ -1288,15 +1459,17 @@
     }
     if (MD_EXT.test(usedPath)) {
       syncFileBar("fv", { langLabel: "Markdown", copyable: true, copyTitle: tx("file.copyMd", "复制 Markdown 源码"), downloadable: canDl, wideHref: wHref });
+      if (!opts.restoringFileNav && !opts.anchor) { body.scrollTop = 0; body.scrollLeft = 0; }
       body.innerHTML = `<div class="msg assistant fv-md" id="fv-code-src">${md(text, { basePath: f.path || usedPath })}</div>${cut}`;
       hydrateRichContent(body);
-      applyFileScroll(body, seq, opts);
+      applyFileScroll(body, seq, { ...opts, preResetScroll: !opts.restoringFileNav && !opts.anchor });
       if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || usedPath);
       return;
     }
+    if (!opts.restoringFileNav && !opts.anchor) { body.scrollTop = 0; body.scrollLeft = 0; }
     const lang = renderCodeBody(body, usedPath, text, cut, "fv-code-src", false);
     syncFileBar("fv", { langLabel: lang ? lang.label : "", copyable: true, copyTitle: tx("file.copyAll", "复制全文"), downloadable: canDl, wideHref: wHref });
-    applyFileScroll(body, seq, opts);
+    applyFileScroll(body, seq, { ...opts, preResetScroll: !opts.restoringFileNav && !opts.anchor });
     if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || usedPath);
   }
   async function openWideFile(rawQuery, restore = null) {
@@ -1711,13 +1884,14 @@
   function downvoteNoteBtn(id, show = false) {
     return `<button type="button" class="dv-note-btn" data-dv-note="${esc(id)}" title="${esc(tx("downvote.addNoteTitle", "引用这条回复补充说明"))}"${show ? "" : " hidden"}>${esc(tx("downvote.addNote", "补一句"))}</button>`;
   }
-  const pinActBtn = (id, pinned) => `<button type="button" class="pin-btn${pinned ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${pinned}" title="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
+  const pinActBtn = (id, on) => `<button type="button" class="pin-btn${on ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${!!on}" title="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
       ${downvoteActBtn(e.id, downvoted)}
       ${downvoteNoteBtn(e.id, downvoted && dvNote)}
+      <span class="act-sep" aria-hidden="true"></span>
       <button type="button" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}</button>
       <button type="button" class="re-btn" data-re="${esc(e.id)}" title="${esc(tx("collie.quoteReply", "引用回复"))}" aria-label="${esc(tx("collie.quoteReply", "引用回复"))}">${ICON_QUOTE}</button>
       ${focusActBtn(e.id, focusRoot)}
@@ -3748,9 +3922,6 @@
   function openNativeAppUrl(rawUrl) {
     const safeHref = parseSafeSourceUrl(rawUrl);
     if (!safeHref || /^https?:\/\//i.test(safeHref)) return false;
-    // Native custom app schemes (e.g. myapp://...) invoke the OS handler
-    // directly in-place via same-window trigger on every platform
-    // (iOS/iPadOS/macOS/desktop), never opening a _blank tab or popup stub.
     if (openViaGestureAnchor(safeHref, { sameWindow: true })) return true;
     try { window.location.href = safeHref; return true; } catch { return false; }
   }
@@ -3758,13 +3929,6 @@
     if (isNativeAppSourceUrl(rawUrl)) return openNativeAppUrl(rawUrl);
     const parsed = parseSafeExternalUrl(rawUrl);
     if (!parsed) return false;
-    // On iOS/iPadOS Safari & Standalone PWA, target="_blank" allocates a new
-    // blank tab or SFSafariViewController sheet before Universal Link handoff
-    // and leaves it stuck open on return. Same-window anchor dispatch triggers
-    // Universal Link interception in-flight while keeping Collie intact.
-    // On iOS Chrome (CriOS) / third-party iOS browsers, same-window HTTP(S)
-    // handoff can navigate away and destroy the active Collie tab when
-    // Universal Link interception falls back, so keep _blank there.
     const safariHandoff = typeof isIOSSafari === "function"
       ? isIOSSafari()
       : (isIOSWebKit() && !(typeof navigator !== "undefined" && /CriOS\/|FxiOS\/|EdgiOS\//i.test(String(navigator.userAgent || ""))));
@@ -3795,10 +3959,6 @@
     }
     return standalone ? notifyExtLinkBlocked(parsed.href, opts) : true;
   }
-  // macOS Chrome PWA standalone windows can silently drop or bury plain
-  // <a href="https://..." target="_blank" rel="noopener noreferrer"> clicks on
-  // out-of-scope URLs (#t13280). Open explicitly via window.open within the
-  // click user gesture and sever opener immediately; if blocked, copy the URL.
   function openExternalLinkInStandalone(a, ev) {
     if (!a || !ev || ev.defaultPrevented) return false;
     if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return false;

@@ -892,6 +892,9 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 	sp.dreamNightlyRetries = 0
 	sp.dreamRetryDay = ""
 	sp.routerLaunchAt = time.Time{}
+	if ok {
+		sp.routerPrevUnflushed = nil
+	}
 	sp.resetRouterTurnStateLocked()
 	// Dreaming is strictly silent: never emit proactive "collie" messages or
 	// push Feishu/Lark/webhook notifications that could wake the human. Any
@@ -1138,7 +1141,7 @@ func (sp *Super) writeDreamInput() error {
 	history.Unlock()
 	sort.Slice(sess, func(i, j int) bool { return sess[i].Ended.Before(sess[j].Ended) })
 	const budget = 240 << 10
-	var parts []string
+	var parts []dreamSessionPart
 	for _, h := range sess {
 		path, format := sp.s.findTranscript(h.Kind, "id", h.Session, "", "")
 		if path == "" {
@@ -1147,7 +1150,11 @@ func (sp *Super) writeDreamInput() error {
 		tr := newTranscript(path, format)
 		tr.update()
 		var p strings.Builder
-		fmt.Fprintf(&p, "\n### %s (ended %s)\n\n", h.Title, h.Ended.Format("01-02 15:04"))
+		tag := ""
+		if h.Unflushed {
+			tag = " [unflushed — rotated without memory handover]"
+		}
+		fmt.Fprintf(&p, "\n### %s (ended %s)%s\n\n", h.Title, h.Ended.Format("01-02 15:04"), tag)
 		for _, m := range tr.msgs {
 			switch m.Kind {
 			case "user":
@@ -1158,25 +1165,13 @@ func (sp *Super) writeDreamInput() error {
 				fmt.Fprintf(&p, "TOOL %s: %s → %s\n\n", m.Name, clip(oneLine(m.Input), 300), clip(oneLine(m.Output), 300))
 			}
 		}
-		parts = append(parts, p.String())
+		parts = append(parts, dreamSessionPart{text: p.String(), unflushed: h.Unflushed})
 	}
-	// Newest sessions matter most: drop the oldest when over budget.
-	total := 0
-	keep := 0
-	for i := len(parts) - 1; i >= 0; i-- {
-		if total+len(parts[i]) > budget && keep > 0 {
-			break
-		}
-		total += len(parts[i])
-		keep++
+	kept, omitted := selectDreamSessionParts(parts, budget)
+	if omitted > 0 {
+		fmt.Fprintf(&b, "\n(%d older sessions left out for length.)\n", omitted)
 	}
-	if keep < len(parts) {
-		fmt.Fprintf(&b, "\n(%d older sessions left out for length.)\n", len(parts)-keep)
-	}
-	for _, p := range parts[len(parts)-keep:] {
-		if len(p) > budget {
-			p = "…(start cut)…\n" + p[len(p)-budget:]
-		}
+	for _, p := range kept {
 		b.WriteString(p)
 	}
 	if len(parts) == 0 {
@@ -1185,6 +1180,67 @@ func (sp *Super) writeDreamInput() error {
 	dir := filepath.Join(sp.routerDir(), "dream")
 	os.MkdirAll(dir, 0o700)
 	return os.WriteFile(filepath.Join(dir, "input.md"), []byte(b.String()), 0o600)
+}
+
+type dreamSessionPart struct {
+	text      string
+	unflushed bool
+}
+
+// selectDreamSessionParts chooses chronological session logs within budget,
+// prioritizing unflushed sessions (lightweight idle rotations that skipped
+// memory handover) before filling remaining capacity with newest flushed logs.
+func selectDreamSessionParts(parts []dreamSessionPart, budget int) (kept []string, omitted int) {
+	if len(parts) == 0 {
+		return nil, 0
+	}
+	selected := make([]bool, len(parts))
+	total := 0
+	keptCount := 0
+	for i := len(parts) - 1; i >= 0; i-- {
+		if !parts[i].unflushed {
+			continue
+		}
+		n := len(parts[i].text)
+		if total+n > budget && keptCount > 0 {
+			continue
+		}
+		selected[i] = true
+		if n > budget {
+			total += budget
+		} else {
+			total += n
+		}
+		keptCount++
+	}
+	for i := len(parts) - 1; i >= 0; i-- {
+		if selected[i] || parts[i].unflushed {
+			continue
+		}
+		n := len(parts[i].text)
+		if total+n > budget && keptCount > 0 {
+			break
+		}
+		selected[i] = true
+		if n > budget {
+			total += budget
+		} else {
+			total += n
+		}
+		keptCount++
+	}
+	kept = make([]string, 0, keptCount)
+	for i, p := range parts {
+		if !selected[i] {
+			continue
+		}
+		txt := p.text
+		if len(txt) > budget {
+			txt = "…(start cut)…\n" + txt[len(txt)-budget:]
+		}
+		kept = append(kept, txt)
+	}
+	return kept, len(parts) - len(kept)
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -1214,13 +1270,14 @@ Tidy memory/. Every session reads the up-front files Collie writes (instructions
 1. Replace stale entries: tasks that are finished, abandoned or whose agents are gone go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
 2. Rewrite instructions.md line by line. Each line is one concise rule or preference (one short sentence): what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("see notes/x.md" / "见 notes/x.md"). Remove directly (exempt from rule 6): recurring automation already backed by an active timer and a notes/ workflow (schedule lives in the timer, how-to in the note), and rules already fully covered or internalized by ROUTER.md or an installed skill. Prune or merge "(inferred)" entries once internalized into ROUTER.md or a skill, moved into notes/, or no longer needed. Merge only duplicates that say the same thing — keep one standing rule or redline per short bullet, prefer deleting outdated items, and never pack distinct active rules into a dense comma-separated paragraph (hard constraints buried in long paragraphs get missed when scanning).
 3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once, replies the human applauded (` + "`[claps:N]`" + ` under "Replies the human applauded" — positive signals of the style, format, or level of detail they value), and replies the human downvoted (` + "`[downvoted]`" + ` under "Replies the human downvoted", along with any linked correction note — negative signals to distill into habit/preference lessons when a clear takeaway emerges). Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.
-4. Finished work that taught something reusable (where data lives, the command or query that worked, a pitfall, where results are) belongs in notes/, filed by topic so the next similar job finds it; read the task files and the logs for it. Add what Collie missed; skip one-off details. Pointers (paths, thread ids, URLs), not copies; merge duplicates. Each note gets one line in notes/index.md. What the logs show about agents (availability, failures/workarounds on each computer, and explicit human preferences — not subjective quality recommendations to override the default model) goes into notes/agents.md. Dated facts that are old enough to have changed: check them (` + "`{{BIN}} list`" + `, the files) and fix or drop them.
+4. Finished work that taught something reusable (where data lives, the command or query that worked, a pitfall, where results are) belongs in notes/, filed by topic so the next similar job finds it; read the task files and the logs for it. Add what Collie missed; skip one-off details. Pointers (paths, thread ids, URLs), not copies; merge duplicates. List only top-level active topic notes in notes/index.md (one line each). What the logs show about agents (availability, failures/workarounds on each computer, and explicit human preferences — not subjective quality recommendations to override the default model) goes into notes/agents.md. Dated facts that are old enough to have changed: check them (` + "`{{BIN}} list`" + `, the files) and fix or drop them.
 5. Skills. Find existing skills (check notes/skills.md if present, plus standard agent skill directories or project repos). A note whose how-to is now a skill shrinks to a pointer to it.
    - A how-to in notes/ that three or more jobs have used, whose steps stopped changing and that no skill covers yet, could become one. The human decides about skills: list these on a line starting "可做成 skill：" (or "Skill candidates: "), separated by 、 or commas (each a short recognizable name).
    - An existing skill the logs show agents working around, failing with, or correcting by hand needs fixing: list it on a line starting "可改进 skill：" (or "Skills to fix: ") as "name（what to fix, a few words）" (or "name (what to fix)"), separated by 、 or commas.
    Both lines go right under the journal's first line so they stay silently recorded in ` + "`dreams/{{DATE}}.md`" + ` for later daytime review (never message the human or trigger notifications about them). Leave a line out when it has nothing; a skill that already exists belongs on the second line or nowhere.
 6. Keep every explicit instruction from the human unless a later one overrides it, or unless rule 2 exempts it (a recurring routine already backed by an active timer and a notes/ file, or a rule already fully covered or internalized by ROUTER.md or an installed skill; shortening wording is fine). "(inferred)" entries carry no permanent protection and may be pruned or merged under rule 2. memory/messages.md is the hub's to write; read it as input.
 7. If ` + "`memory/okr.md`" + ` exists: reconcile it against ` + "`tasks/done/`" + ` and the logs — move milestones marked ` + "`[x]`" + ` for >3 days and completed objectives into ` + "`memory/okr-done.md`" + `, note items stalled >7 days or with trigger conditions now met in tonight's dream journal, and never silently delete or rewrite unconfirmed objectives.
+8. Keep topic notes lean (L2/L3 split with hysteresis): inspect top-level ` + "`memory/notes/*.md`" + ` topic notes. When a main note exceeds ~10 KB, split it by active state vs. history to bring the main file to ≤ ~8 KB: replace history reproducible from git, CHANGELOG, ` + "`tasks/done/`" + `, or saved reports with a one-line pointer, and move remaining unique historical processes, past runs, and superseded details verbatim as-is into ` + "`memory/notes/archive/<topic>-history.md`" + ` (creating ` + "`memory/notes/archive/`" + ` when needed). Retain current active state, working pointers/commands, and hard-won pitfalls in ` + "`memory/notes/<topic>.md`" + ` with a one-line archive link at the end, keep ` + "`notes/index.md`" + ` limited to top-level active topic notes, and prune orphan files in ` + "`memory/notes/archive/`" + ` whose main topic note has been removed (when permissions allow silent removal).
 
 Environment & resource hygiene. After tidying memory/, do a brief, low-risk sweep of local workspaces and resources (when in doubt, inventory rather than delete). {{HYGIENE_PERMS}}
 - Safe to clean silently (ONLY when permissions allow non-interactive execution, 100% certain there is zero data-loss risk, and no active worker in ` + "`{{BIN}} list`" + ` is using it):

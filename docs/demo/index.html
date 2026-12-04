@@ -111,14 +111,14 @@
         </details>
         <section class="group" id="recent-group" hidden>
           <div class="recent-head" id="recent-head">
-            <h2 id="recent-title" data-i18n="side.recent">最近</h2>
-            <button type="button" class="recent-find-btn" id="recent-find-btn" data-i18n-aria="side.recentFindAria" data-i18n-title="side.recentFindAria" aria-label="筛选最近任务" title="筛选最近任务" aria-expanded="false" aria-controls="recent-inline">
+            <h2 id="recent-title"><button type="button" class="recent-toggle" id="recent-toggle" aria-expanded="true" aria-controls="recent-list"><span data-i18n="side.recent">散养的</span></button></h2>
+            <button type="button" class="recent-find-btn" id="recent-find-btn" data-i18n-aria="side.recentFindAria" data-i18n-title="side.recentFindAria" aria-label="筛选散养的会话" title="筛选散养的会话" aria-expanded="false" aria-controls="recent-inline">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.2 4.2"/></svg>
             </button>
             <div class="recent-inline" id="recent-inline" hidden>
               <label class="recent-inline-ico" for="recent-find-input">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.2 4.2"/></svg>
-                <span class="visually-hidden" data-i18n="side.recentFindAria">筛选最近任务</span>
+                <span class="visually-hidden" data-i18n="side.recentFindAria">筛选散养的会话</span>
               </label>
               <span class="recent-inline-field">
                 <input id="recent-find-input" class="recent-inline-input" type="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" data-i18n-placeholder="side.recentFindPh" placeholder="筛选任务" aria-controls="recent-list">
@@ -246,6 +246,10 @@
             <span>小本本</span>
             <span class="th-head-dot" id="open-notes-dot" aria-hidden="true" hidden></span>
           </button>
+          <button type="button" class="icon-btn head-pin-btn" id="super-pins-btn" popovertarget="super-pins-pop" aria-haspopup="dialog" aria-expanded="false" aria-controls="super-pins-pop" data-i18n-aria="collie.pinned" data-i18n-title="collie.pinned" aria-label="已钉住" title="已钉住" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path class="pin-body" d="M15 4.5l-4 4-4 1.5-1.5 1.5 7 7 1.5-1.5 1.5-4 4-4z"/><path d="M14.5 4l5.5 5.5M9 15l-4.5 4.5"/></svg>
+            <span class="head-pin-cnt" id="super-pins-cnt"></span>
+          </button>
           <button type="button" class="icon-btn" id="super-search-btn" data-i18n-aria="collie.search" data-i18n-title="collie.search" aria-label="搜索对话" aria-expanded="false" aria-controls="super-search" title="搜索对话">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.2 4.2"/></svg>
           </button>
@@ -309,31 +313,30 @@
                   <span class="np-slash-sep" aria-hidden="true">/</span>
                   <button type="button" class="np-slash-tab" id="np-tab-notes" role="tab" aria-selected="false" tabindex="-1" data-np-tab="notes" data-i18n="notes.tabActive">进行中</button>
                 </div>
-                <button type="button" class="np-more-pill" id="np-tasks-more" data-np-expand hidden></button>
-                <button type="button" class="np-more-pill" id="np-threads-more" data-np-expand hidden></button>
+                <div class="np-sec-acts">
+                  <div class="np-th-bar" id="np-threads-bar" hidden>
+                    <button type="button" class="np-th-read-all" id="np-threads-read-all" data-th-read-all data-i18n="notes.markAllRead">全部已读</button>
+                  </div>
+                  <button type="button" class="np-more-pill" id="np-tasks-more" data-np-expand hidden></button>
+                  <button type="button" class="np-more-pill" id="np-threads-more" data-np-expand hidden></button>
+                </div>
               </div>
               <div class="np-sec-panel" id="np-panel-threads" role="tabpanel" aria-labelledby="np-tab-threads">
-                <div class="np-th-bar" id="np-threads-bar" hidden>
-                  <button type="button" class="np-th-read-all" id="np-threads-read-all" data-th-read-all data-i18n="notes.markAllRead">全部已读</button>
-                </div>
                 <div class="np-th-list th-pop-list" id="collie-threads-list" role="list"></div>
               </div>
               <div class="np-sec-panel" id="np-panel-tasks" role="tabpanel" aria-labelledby="np-tab-notes" hidden>
                 <ul class="np-list" id="np-tasks-list" role="list"></ul>
-                <div class="np-plan-subsec" id="np-sec-plans" aria-labelledby="np-h-plans">
-                  <div class="np-sec-head">
-                    <h3 class="np-sec-title" id="np-h-plans"><span data-i18n="notes.plans">规划中</span><span class="np-sec-count" id="np-plans-count" aria-hidden="true"></span></h3>
-                    <div class="np-plan-head-acts">
-                      <button type="button" class="np-text-toggle" id="np-plans-open" data-np-okr-open data-i18n="notes.plansFile" hidden>okr.md</button>
-                      <button type="button" class="np-text-toggle" id="np-plans-more" data-np-plans-expand aria-expanded="false" aria-controls="np-plans-tree" hidden></button>
-                    </div>
-                  </div>
-                  <ul class="np-list" id="np-plans-list" role="list"></ul>
-                  <div class="np-plan-tree" id="np-plans-tree" hidden>
-                    <div class="np-okr-groups" id="np-plans-groups"></div>
-                    <div class="np-plan-foot" id="np-plans-foot" hidden></div>
-                  </div>
-                </div>
+              </div>
+            </section>
+            <section class="np-sec" id="np-sec-plans" aria-labelledby="np-h-plans" hidden>
+              <div class="np-sec-head">
+                <h3 class="np-sec-title" id="np-h-plans"><span data-i18n="notes.plans">目标</span><span class="np-sec-count" id="np-plans-count" aria-hidden="true"></span></h3>
+                <button type="button" class="np-more-pill" id="np-plans-more" data-np-expand hidden></button>
+              </div>
+              <ul class="np-list" id="np-plans-list" role="list"></ul>
+              <div class="np-plan-tree" id="np-plans-tree" hidden>
+                <div class="np-okr-groups" id="np-plans-groups"></div>
+                <div class="np-plan-foot" id="np-plans-foot" hidden></div>
               </div>
             </section>
             <section class="np-sec" id="np-sec-files" aria-labelledby="np-h-files">
@@ -393,14 +396,12 @@
         <button type="button" class="icon-btn back" data-i18n-aria="common.back" data-i18n-title="common.back" aria-label="返回" title="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
         <div class="d-title"><div class="d-name" data-i18n="auto.title">自动化</div></div>
       </header>
-      <div class="auto-tabs-bar">
-        <div class="tabs" id="auto-tabs">
-          <button type="button" role="tab" data-tab="memory" class="on" aria-selected="true" data-i18n="auto.tab.memory">记忆</button>
-          <button type="button" role="tab" data-tab="timers" aria-selected="false" data-i18n="auto.tab.timers">定时</button>
-          <button type="button" role="tab" data-tab="inbox" aria-selected="false"><span data-i18n="auto.tab.inbox">收件箱</span><span class="auto-tab-cnt" id="auto-tab-inbox-cnt" hidden></span></button>
-          <button type="button" role="tab" data-tab="integrations" aria-selected="false" data-i18n="auto.tab.integrations">接入</button>
-          <button type="button" role="tab" data-tab="settings" aria-selected="false" data-i18n="auto.tab.settings">设置</button>
-        </div>
+      <div class="tabs" id="auto-tabs">
+        <button type="button" role="tab" data-tab="memory" class="on" aria-selected="true" data-i18n="auto.tab.memory">记忆</button>
+        <button type="button" role="tab" data-tab="timers" aria-selected="false" data-i18n="auto.tab.timers">定时</button>
+        <button type="button" role="tab" data-tab="inbox" aria-selected="false" data-i18n="auto.tab.inbox">收件箱</button>
+        <button type="button" role="tab" data-tab="integrations" aria-selected="false" data-i18n="auto.tab.integrations">接入</button>
+        <button type="button" role="tab" data-tab="settings" aria-selected="false" data-i18n="auto.tab.settings">设置</button>
       </div>
       <div class="auto-body" id="auto-body"></div>
     </section>
@@ -482,7 +483,7 @@
             <button data-act="shell-here" data-i18n="detail.shellHere">在这个目录开个终端</button>
             <button data-act="copy" data-i18n="detail.copyPaneId">复制 pane ID</button>
             <hr>
-            <button data-act="close" class="danger" data-i18n="detail.closeWs">关闭工作区</button>
+            <button data-act="close" class="danger" data-i18n="detail.closeWs">关闭会话（结束后台进程）</button>
           </div>
         </div>
       </header>
@@ -722,6 +723,9 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
               <span class="sd-arm-lbl" aria-hidden="true" data-i18n="worker.interruptArm">确认中断</span>
             </button>
+            <button type="button" class="icon-btn sd-act-btn is-end" id="wd-stop-session" data-i18n-aria="worker.stopSessionAria" data-i18n-title="worker.stopSessionTitle" aria-label="停止任务并关闭会话" title="停止任务并关闭会话" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v7"/><path d="M17.2 6.8a7.5 7.5 0 1 1-10.4 0"/></svg>
+            </button>
             <a class="icon-btn sd-act-btn" id="wd-popout" href="#/collie" data-i18n-aria="worker.popout" data-i18n-title="worker.popout" aria-label="独立全屏打开" title="独立全屏打开" hidden>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5M10 14L19 5M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg>
             </a>
@@ -761,6 +765,10 @@
                 <button type="button" class="wd-mp-item is-danger" id="wd-mp-interrupt">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
                   <span id="wd-mp-interrupt-label" data-i18n="worker.moreInterrupt">中断当前执行 (Ctrl-C)</span>
+                </button>
+                <button type="button" class="wd-mp-item is-danger" id="wd-mp-stop" hidden>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v7"/><path d="M17.2 6.8a7.5 7.5 0 1 1-10.4 0"/></svg>
+                  <span id="wd-mp-stop-label" data-i18n="worker.moreStop">停止任务并关闭会话</span>
                 </button>
               </div>
             </div>
@@ -1121,18 +1129,6 @@
 </dialog>
 <input type="file" id="mem-import-file" accept=".zip,application/zip" class="visually-hidden" tabindex="-1" data-i18n-aria="mem.importPickAria" aria-label="选择记忆压缩包">
 
-<!-- ───────────── memory minimal v2 mobile paper reader sheet ───────────── -->
-<dialog class="mem-reader-dialog" id="mem-reader-dialog" closedby="any" aria-labelledby="mem-dlg-title">
-  <div class="mem-sheet-card" id="mem-reader-dialog-inner">
-    <div class="mem-sheet-drag-zone" id="mem-reader-drag-zone">
-      <div class="mem-sheet-grip" aria-hidden="true"></div>
-      <div id="mem-reader-dlg-head"></div>
-    </div>
-    <div class="mem-reader-body mem-scroll-y" id="mem-reader-dlg-body"></div>
-    <div id="mem-reader-dlg-foot"></div>
-  </div>
-</dialog>
-
 <!-- ───────────── account subscription quota popover / mobile sheet ───────────── -->
 <div id="quota-scrim" class="quota-scrim" popover="manual" aria-hidden="true"></div>
 <div id="quota-popover" class="quota-pop" popover="auto" aria-labelledby="qp-title">
@@ -1162,6 +1158,8 @@
 
 <div id="collie-head-pop" class="collie-pop chp-pop" popover="auto" role="dialog"
      data-i18n-aria="collie.head.popAria" aria-label="Collie 模型与上下文"></div>
+<div id="super-pins-pop" class="pins-pop" popover="auto" role="dialog"
+     data-i18n-aria="collie.pinned" aria-label="已钉住"></div>
 
 <!-- ───────────── semantic "+" quick menu ───────────── -->
 <div class="menu plus-menu" id="plus-menu" role="group" data-i18n-aria="plus.menuAria" aria-label="新建或派活菜单" hidden>

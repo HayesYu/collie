@@ -24,11 +24,13 @@ const (
 var AppJSFiles = []string{
 	"js/00-core-api-pickers.js",
 	"js/01-auth-state-notify.js",
+	"js/01b-notify-triage.js",
 	"js/02-sidebar-routing.js",
 	"js/03-collie-header.js",
 	"js/04-collie-chat.js",
 	"js/05-collie-search.js",
 	"js/06-collie-onboarding-asks.js",
+	"js/06a-pending-queue.js",
 	"js/07-automation-integrations.js",
 	"js/08-peers.js",
 	"js/09-memory.js",
@@ -57,7 +59,6 @@ var AppCSSFiles = []string{
 	"css/06-rich-rendering-motion.css",
 	"css/07-header-onboarding-sidebar.css",
 	"css/08-worker-timeline-cot.css",
-	"css/09-automation-v3.css",
 }
 
 // AssembleAppJS concatenates AppJSFiles from fsys inside AppJSHeader/AppJSFooter.

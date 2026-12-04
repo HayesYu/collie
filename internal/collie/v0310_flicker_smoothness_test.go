@@ -362,7 +362,7 @@ T.runDesktopDrawerGlide({ kind: "narrow", drawerEl: getEl("#worker-drawer"), fro
 assert.equal(getEl("#app").classList.contains("is-drawer-narrowing"), true, "narrowing drawer stages .is-drawer-narrowing");
 assert.equal(T.isLayoutGliding(), true, "isLayoutGliding() pauses ResizeObservers during drawer narrow glide");
 stepRaf(16);
-stepRaf(260);
+stepRaf(310);
 assert.equal(getEl("#app").classList.contains("is-drawer-narrowing"), false);
 assert.equal(T.isLayoutGliding(), false);
 getEl("#app").classList.remove("has-drawer", "has-worker");

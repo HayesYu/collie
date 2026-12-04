@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"sort"
 	"strings"
 	"time"
 )
@@ -332,9 +333,9 @@ func (sp *Super) bindEntryTopicLocked(eid, topic string) bool {
 		cp := *e
 		cp.Topic = topic
 		sp.st.Entries[i] = &cp
-		if sp.pinnedCache != nil {
-			if _, ok := sp.pinnedCache[eid]; ok {
-				sp.pinnedCache[eid] = &cp
+		if sp.entryCache != nil {
+			if _, ok := sp.entryCache[eid]; ok {
+				sp.entryCache[eid] = &cp
 			}
 		}
 		sp.dirty = true
@@ -350,10 +351,10 @@ func (sp *Super) bindEntryTopicLocked(eid, topic string) bool {
 			}
 			e.Topic = topic
 			_ = upsertEntryClaps(sp.db, e)
-			if sp.pinnedCache != nil {
-				if _, ok := sp.pinnedCache[eid]; ok {
+			if sp.entryCache != nil {
+				if _, ok := sp.entryCache[eid]; ok {
 					cp := *e
-					sp.pinnedCache[eid] = &cp
+					sp.entryCache[eid] = &cp
 				}
 			}
 			return true
@@ -850,4 +851,678 @@ func (sp *Super) captureDeliveredReplyOriginLocked(thread, replyTopic string) st
 		}
 	}
 	return ref.ID
+}
+
+// SuperTopicView carries lightweight metadata for chat:main topics that extend
+// before the truncated first-screen window (superView.Entries), so the web UI's
+// Notebook "Topics" tab and pending/unread dots stay complete even when the
+// first-screen entry window is tightened to 60 entries or older DOM is trimmed.
+type SuperTopicView struct {
+	RootID      string    `json:"root_id"`
+	LatestID    string    `json:"latest_id"`
+	LatestAt    time.Time `json:"latest_at,omitempty"`
+	LatestRole  string    `json:"latest_role,omitempty"`
+	Topic       string    `json:"topic,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	Preview     string    `json:"preview,omitempty"`
+	TotalCount  int       `json:"total_count"`
+	ReplyCount  int       `json:"reply_count,omitempty"`
+	PendingIDs  []string  `json:"pending_ids,omitempty"`
+	PendingKind string    `json:"pending_kind,omitempty"` // "opt" | "check" | "later"
+	Workers     []string  `json:"workers,omitempty"`
+	HasInPlace  bool      `json:"has_in_place,omitempty"`
+}
+
+func peerThreadKeyGo(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "peer:") {
+		return ""
+	}
+	rest := s[5:]
+	sep := strings.IndexByte(rest, ':')
+	if sep > 0 && sep < len(rest)-1 {
+		return s
+	}
+	return ""
+}
+
+func isIgnoredThreadWorkerName(name string) bool {
+	if name == "" || name == routerName || strings.HasPrefix(name, "h:") || strings.HasPrefix(name, "peer:") || strings.HasPrefix(name, "peer-req:") {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "you", "user", "system", "watchdog", "collie", "assistant", "router", "feishu", "lark", "github", "gitlab", "webhook", "timer", "cron":
+		return true
+	}
+	return false
+}
+
+func topicEntrySummaryText(e *Entry, maxRunes int) string {
+	if e == nil {
+		return ""
+	}
+	txt := e.Text
+	if e.Role == "user" {
+		txt = humanText(txt)
+	}
+	return clip(pendingSummary(txt, nil), maxRunes)
+}
+
+// superTopicsLocked summarizes recent chat:main topics from sp.st.Entries that
+// have at least one message before cutStart (wholly off-window or split across
+// the window boundary). Caller holds sp.mu. Output is deterministically sorted
+// so SSE JSON diffing never produces spurious updates.
+func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []PendingItem) []SuperTopicView {
+	if sp == nil || sp.st == nil || cutStart <= 0 || cutStart >= len(sp.st.Entries) {
+		return nil
+	}
+	es := sp.st.Entries
+	byID := make(map[string]*Entry, len(es))
+	idxByID := make(map[string]int, len(es))
+	knownWorkers := map[string]bool{}
+	addKnownWorker := func(raw string) {
+		name := strings.TrimSpace(raw)
+		if !isIgnoredThreadWorkerName(name) {
+			knownWorkers[name] = true
+		}
+	}
+
+	// Deterministic worker ordering for tie-breaking when two workers share OriginEntry.
+	workerNames := make([]string, 0, len(sp.st.Workers))
+	for name := range sp.st.Workers {
+		workerNames = append(workerNames, name)
+	}
+	sort.Strings(workerNames)
+
+	activeWorkers := map[string]bool{}
+	workerTopicByName := map[string]string{}
+	workerOriginByName := map[string]string{}
+	type originTopicMeta struct {
+		topic     string
+		ended     bool
+		createdAt time.Time
+		name      string
+	}
+	workerTopicByOrigin := map[string]originTopicMeta{}
+	workersByTopic := map[string][]string{}
+	workersByOrigin := map[string][]string{}
+	for _, name := range workerNames {
+		w := sp.st.Workers[name]
+		if w == nil {
+			continue
+		}
+		addKnownWorker(name)
+		if !w.Ended {
+			activeWorkers[name] = true
+		}
+		wt := cleanTopic(w.Topic)
+		if wt != "" {
+			workerTopicByName[name] = wt
+			tk := normalizeTopicKey(wt)
+			workersByTopic[tk] = append(workersByTopic[tk], name)
+		}
+		wo := strings.TrimSpace(w.OriginEntry)
+		if wo != "" {
+			workerOriginByName[name] = wo
+			workersByOrigin[wo] = append(workersByOrigin[wo], name)
+			if wt != "" {
+				prev, ok := workerTopicByOrigin[wo]
+				better := !ok || (prev.ended && !w.Ended) ||
+					(prev.ended == w.Ended && (w.CreatedAt.After(prev.createdAt) || (w.CreatedAt.Equal(prev.createdAt) && name < prev.name)))
+				if better {
+					workerTopicByOrigin[wo] = originTopicMeta{topic: wt, ended: w.Ended, createdAt: w.CreatedAt, name: name}
+				}
+			}
+		}
+	}
+
+	eventsByReEntry := map[string][]*Entry{}
+	for i, e := range es {
+		if e == nil || e.ID == "" {
+			continue
+		}
+		byID[e.ID] = e
+		idxByID[e.ID] = i
+		if e.Role == "event" {
+			addKnownWorker(e.Ref)
+			if e.Re != nil && e.Re.Entry != "" {
+				eventsByReEntry[e.Re.Entry] = append(eventsByReEntry[e.Re.Entry], e)
+			}
+		} else if e.Role == "collie" && e.Re != nil {
+			addKnownWorker(e.Re.Worker)
+		}
+	}
+
+	pendingByID := make(map[string]PendingItem, len(pending))
+	for _, p := range pending {
+		if p.ID != "" {
+			pendingByID[p.ID] = p
+		}
+	}
+
+	replyQuoteWorker := func(m *Entry) string {
+		if m == nil || m.Role != "collie" || m.Re == nil {
+			return ""
+		}
+		q := m.Re
+		pick := func(raw string, requireKnown bool) string {
+			name := strings.TrimSpace(raw)
+			if isIgnoredThreadWorkerName(name) {
+				return ""
+			}
+			if requireKnown && !knownWorkers[name] {
+				return ""
+			}
+			return name
+		}
+		if w := pick(q.Worker, false); w != "" {
+			return w
+		}
+		if q.Entry != "" {
+			if target := byID[q.Entry]; target != nil && target.Role == "event" {
+				if w := pick(target.Ref, false); w != "" {
+					return w
+				}
+			}
+		}
+		if q.Entry == "" || byID[q.Entry] == nil {
+			if w := pick(q.Who, true); w != "" {
+				return w
+			}
+		}
+		return ""
+	}
+
+	parentOf := func(m *Entry) string {
+		if m == nil || m.Re == nil || m.Re.Entry == "" {
+			return ""
+		}
+		pid := m.Re.Entry
+		if target := byID[pid]; target != nil {
+			if target.Role == "user" || target.Role == "collie" {
+				return pid
+			}
+			return ""
+		}
+		if m.Re.Worker != "" {
+			return ""
+		}
+		if knownWorkers[strings.TrimSpace(m.Re.Who)] {
+			return ""
+		}
+		return pid
+	}
+
+	peerThreadOf := func(m *Entry) string {
+		if m == nil {
+			return ""
+		}
+		if direct := peerThreadKeyGo(m.Ref); direct != "" {
+			return direct
+		}
+		if m.Re != nil && m.Re.Entry != "" {
+			if target := byID[m.Re.Entry]; target != nil {
+				return peerThreadKeyGo(target.Ref)
+			}
+		}
+		return ""
+	}
+
+	missingRootText := map[string]string{}
+	mergedRoot := map[string]string{}
+	workerReportOf := map[string]string{}
+	originRootByWorker := map[string]string{}
+	originRootByPeer := map[string]string{}
+	resolvedCache := map[string]string{}
+
+	resolveRoot := func(id string) string {
+		if r, ok := resolvedCache[id]; ok {
+			return r
+		}
+		curID := id
+		seen := map[string]bool{}
+		for curID != "" && !seen[curID] {
+			seen[curID] = true
+			if mr, ok := mergedRoot[curID]; ok {
+				curID = mr
+				continue
+			}
+			cur := byID[curID]
+			if cur == nil {
+				break
+			}
+			pid := parentOf(cur)
+			if pid == "" {
+				break
+			}
+			if byID[pid] == nil {
+				if _, ok := missingRootText[pid]; !ok && cur.Re != nil {
+					missingRootText[pid] = cur.Re.Text
+				}
+			}
+			curID = pid
+		}
+		resolvedCache[id] = curID
+		return curID
+	}
+
+	recordOrigin := func(rawName, rootID string) {
+		name := strings.TrimSpace(rawName)
+		if name == "" || rootID == "" || !knownWorkers[name] {
+			return
+		}
+		if _, exists := originRootByWorker[name]; !exists {
+			originRootByWorker[name] = rootID
+		}
+	}
+
+	type baseGroup struct {
+		rootID string
+		list   []*Entry
+	}
+	baseOrder := []string{}
+	baseGroups := map[string]*baseGroup{}
+
+	for _, m := range es {
+		if m == nil || m.ID == "" || (m.Role != "user" && m.Role != "collie") {
+			continue
+		}
+		if m.Thread != "" && m.Thread != mainThread {
+			continue
+		}
+		directPid := parentOf(m)
+		repW := ""
+		if directPid == "" {
+			repW = replyQuoteWorker(m)
+		}
+		if repW != "" {
+			workerReportOf[m.ID] = repW
+		}
+		peerTh := peerThreadOf(m)
+		var r string
+		if repW != "" {
+			existingOrigin := originRootByWorker[repW]
+			if existingOrigin == "" {
+				if origID := workerOriginByName[repW]; origID != "" {
+					if origEntry := byID[origID]; origEntry != nil && (origEntry.Role == "user" || origEntry.Role == "collie") {
+						existingOrigin = resolveRoot(origEntry.ID)
+						originRootByWorker[repW] = existingOrigin
+					}
+				}
+			}
+			if existingOrigin != "" {
+				r = existingOrigin
+				mergedRoot[m.ID] = r
+				resolvedCache[m.ID] = r
+			} else {
+				r = resolveRoot(m.ID)
+				originRootByWorker[repW] = r
+			}
+		} else if directPid == "" && peerTh != "" {
+			if existingPeer, ok := originRootByPeer[peerTh]; ok {
+				r = existingPeer
+				mergedRoot[m.ID] = r
+				resolvedCache[m.ID] = r
+			} else {
+				r = resolveRoot(m.ID)
+				originRootByPeer[peerTh] = r
+			}
+		} else {
+			r = resolveRoot(m.ID)
+			if peerTh != "" {
+				if _, ok := originRootByPeer[peerTh]; !ok {
+					originRootByPeer[peerTh] = r
+				}
+			}
+		}
+		recordOrigin(m.Ref, r)
+		if m.Re != nil {
+			recordOrigin(m.Re.Worker, r)
+		}
+		grp, ok := baseGroups[r]
+		if !ok {
+			grp = &baseGroup{rootID: r}
+			baseGroups[r] = grp
+			baseOrder = append(baseOrder, r)
+		}
+		grp.list = append(grp.list, m)
+	}
+
+	type finalGroup struct {
+		rootID          string
+		list            []*Entry
+		topic           string
+		topicKey        string
+		missingRoot     bool
+		missingRootText string
+		hasDirectTopic  bool
+	}
+	var finalGroups []*finalGroup
+	topicGroupByKey := map[string]*finalGroup{}
+
+	explicitTopicOf := func(m *Entry) string {
+		if direct := cleanTopic(m.Topic); direct != "" {
+			return direct
+		}
+		if repW := workerReportOf[m.ID]; repW != "" {
+			if wt := workerTopicByName[repW]; wt != "" {
+				return wt
+			}
+		}
+		return ""
+	}
+
+	for _, baseRootID := range baseOrder {
+		grp := baseGroups[baseRootID]
+		list := grp.list
+		chainFirstTopic := ""
+		type directHit struct {
+			tp       string
+			isDirect bool
+		}
+		directByID := map[string]directHit{}
+		listIDSet := make(map[string]bool, len(list))
+		for _, m := range list {
+			listIDSet[m.ID] = true
+			rawDirect := cleanTopic(m.Topic)
+			tp := rawDirect
+			if tp == "" {
+				tp = explicitTopicOf(m)
+			}
+			if tp != "" {
+				directByID[m.ID] = directHit{tp: tp, isDirect: rawDirect != ""}
+				if chainFirstTopic == "" {
+					chainFirstTopic = tp
+				}
+			}
+		}
+		if chainFirstTopic == "" {
+			if wt, ok := workerTopicByOrigin[baseRootID]; ok && wt.topic != "" {
+				chainFirstTopic = wt.topic
+			} else {
+				for _, m := range list {
+					if wt, ok := workerTopicByOrigin[m.ID]; ok && wt.topic != "" {
+						chainFirstTopic = wt.topic
+						break
+					}
+				}
+			}
+		}
+		mrText, hasMR := missingRootText[baseRootID]
+		if chainFirstTopic == "" {
+			finalGroups = append(finalGroups, &finalGroup{
+				rootID:          baseRootID,
+				list:            list,
+				missingRoot:     hasMR,
+				missingRootText: mrText,
+			})
+			continue
+		}
+		type partGroup struct {
+			tk       string
+			display  string
+			isDirect bool
+			list     []*Entry
+		}
+		partOrder := []string{}
+		partsByTk := map[string]*partGroup{}
+		for _, m := range list {
+			chosen, ok := directByID[m.ID]
+			if !ok {
+				cur := m
+				seen := map[string]bool{m.ID: true}
+				for cur != nil {
+					pid := parentOf(cur)
+					if pid == "" || !listIDSet[pid] || seen[pid] {
+						break
+					}
+					seen[pid] = true
+					if hit, hok := directByID[pid]; hok {
+						chosen = hit
+						ok = true
+						break
+					}
+					cur = byID[pid]
+				}
+			}
+			tp := chainFirstTopic
+			isDirect := false
+			if ok {
+				tp = chosen.tp
+				isDirect = chosen.isDirect
+			}
+			tk := normalizeTopicKey(tp)
+			part, pok := partsByTk[tk]
+			if !pok {
+				part = &partGroup{tk: tk, display: tp, isDirect: isDirect}
+				partsByTk[tk] = part
+				partOrder = append(partOrder, tk)
+			} else if isDirect {
+				part.display = tp
+				part.isDirect = true
+			}
+			part.list = append(part.list, m)
+		}
+		for _, tk := range partOrder {
+			part := partsByTk[tk]
+			coversBase := len(part.list) == len(list) || part.list[0].ID == baseRootID || (hasMR && part.list[0] == list[0])
+			candRootID := part.list[0].ID
+			candMR := false
+			candMRText := ""
+			if coversBase {
+				candRootID = baseRootID
+				candMR = hasMR
+				candMRText = mrText
+			}
+			if tg, exists := topicGroupByKey[tk]; !exists {
+				tg = &finalGroup{
+					rootID:          candRootID,
+					list:            append([]*Entry(nil), part.list...),
+					topic:           part.display,
+					topicKey:        tk,
+					missingRoot:     candMR,
+					missingRootText: candMRText,
+					hasDirectTopic:  part.isDirect,
+				}
+				topicGroupByKey[tk] = tg
+				finalGroups = append(finalGroups, tg)
+			} else {
+				tg.list = append(tg.list, part.list...)
+				if part.isDirect || !tg.hasDirectTopic {
+					tg.topic = part.display
+					if part.isDirect {
+						tg.hasDirectTopic = true
+					}
+				}
+				if len(tg.list) > 1 {
+					sort.Slice(tg.list, func(i, j int) bool {
+						return idxByID[tg.list[i].ID] < idxByID[tg.list[j].ID]
+					})
+				}
+			}
+		}
+	}
+
+	const (
+		superTopicsMax      = 30
+		superTopicsMinTail  = 200
+		superTopicsWindow24 = 24 * time.Hour
+	)
+	old200Floor := len(es) - superTopicsMinTail
+	if old200Floor < 0 {
+		old200Floor = 0
+	}
+
+	type scoredTopic struct {
+		view      SuperTopicView
+		tier      int
+		latestAt  time.Time
+		latestNum int64
+	}
+	var out []scoredTopic
+
+	for _, g := range finalGroups {
+		if len(g.list) == 0 {
+			continue
+		}
+		firstIdx := idxByID[g.list[0].ID]
+		// Topics completely inside v.Entries are natively constructed by the frontend.
+		if firstIdx >= cutStart {
+			continue
+		}
+		latest := g.list[len(g.list)-1]
+		latestIdx := idxByID[latest.ID]
+
+		var pendingIDs []string
+		pendingKind := ""
+		hasInPlace := false
+		wSet := map[string]bool{}
+		addW := func(name string) {
+			name = strings.TrimSpace(name)
+			if !isIgnoredThreadWorkerName(name) && sp.st.Workers[name] != nil {
+				wSet[name] = true
+			}
+		}
+		nodeIDs := make(map[string]bool, len(g.list)+1)
+		if g.rootID != "" {
+			nodeIDs[g.rootID] = true
+		}
+		for _, m := range g.list {
+			nodeIDs[m.ID] = true
+			if m.InPlace {
+				hasInPlace = true
+			}
+			if p, ok := pendingByID[m.ID]; ok {
+				pendingIDs = append(pendingIDs, m.ID)
+				if p.Kind == "opt" || len(p.Options) > 0 {
+					pendingKind = "opt"
+				} else if p.Kind == "check" || p.Check {
+					if pendingKind != "opt" {
+						pendingKind = "check"
+					}
+				} else if p.Kind == "later" && pendingKind == "" {
+					pendingKind = "later"
+				}
+			}
+			addW(m.Ref)
+			if m.Re != nil {
+				addW(m.Re.Worker)
+				if target := byID[m.Re.Entry]; target != nil && target.Role == "event" {
+					addW(target.Ref)
+				}
+			}
+		}
+		if g.topicKey != "" {
+			for _, wn := range workersByTopic[g.topicKey] {
+				addW(wn)
+			}
+		}
+		for nid := range nodeIDs {
+			for _, wn := range workersByOrigin[nid] {
+				wTk := normalizeTopicKey(workerTopicByName[wn])
+				if wTk != "" && g.topicKey != "" && wTk != g.topicKey {
+					continue
+				}
+				addW(wn)
+			}
+			for _, ev := range eventsByReEntry[nid] {
+				addW(ev.Ref)
+			}
+		}
+
+		hasActiveWorker := false
+		var workers []string
+		for wn := range wSet {
+			workers = append(workers, wn)
+			if activeWorkers[wn] {
+				hasActiveWorker = true
+			}
+		}
+		sort.Strings(workers)
+
+		totalCount := len(g.list)
+		if g.missingRoot {
+			totalCount++
+		}
+		isRecent24h := !latest.At.IsZero() && now.Sub(latest.At) <= superTopicsWindow24
+		isInOld200 := latestIdx >= old200Floor
+		if len(pendingIDs) == 0 && !hasActiveWorker && !isRecent24h && !isInOld200 {
+			continue
+		}
+		// Match frontend filter: keep >=3 msg, pending, active worker, explicit topic,
+		// or recent Collie replies that may still carry an unread dot.
+		if totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && g.topic == "" && latest.Role != "collie" {
+			continue
+		}
+
+		root := byID[g.rootID]
+		title := g.topic
+		if title == "" {
+			if root != nil {
+				title = topicEntrySummaryText(root, 48)
+			} else if g.missingRootText != "" {
+				title = clip(pendingSummary(g.missingRootText, nil), 48)
+			} else {
+				title = topicEntrySummaryText(g.list[0], 48)
+			}
+		}
+		preview := ""
+		if latest != root || g.topic != "" {
+			preview = topicEntrySummaryText(latest, 100)
+		}
+
+		tier := 3
+		if pendingKind == "opt" || pendingKind == "check" {
+			tier = 0
+		} else if hasActiveWorker {
+			tier = 1
+		} else if totalCount >= 3 || pendingKind == "later" {
+			tier = 2
+		}
+
+		out = append(out, scoredTopic{
+			view: SuperTopicView{
+				RootID:      g.rootID,
+				LatestID:    latest.ID,
+				LatestAt:    latest.At,
+				LatestRole:  latest.Role,
+				Topic:       g.topic,
+				Title:       title,
+				Preview:     preview,
+				TotalCount:  totalCount,
+				ReplyCount:  max(0, totalCount-1),
+				PendingIDs:  pendingIDs,
+				PendingKind: pendingKind,
+				Workers:     workers,
+				HasInPlace:  hasInPlace,
+			},
+			tier:      tier,
+			latestAt:  latest.At,
+			latestNum: idNum(latest.ID),
+		})
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].tier != out[j].tier {
+			return out[i].tier < out[j].tier
+		}
+		if !out[i].latestAt.Equal(out[j].latestAt) {
+			return out[i].latestAt.After(out[j].latestAt)
+		}
+		if out[i].latestNum != out[j].latestNum {
+			return out[i].latestNum > out[j].latestNum
+		}
+		return out[i].view.RootID > out[j].view.RootID
+	})
+	if len(out) > superTopicsMax {
+		out = out[:superTopicsMax]
+	}
+	res := make([]SuperTopicView, len(out))
+	for i := range out {
+		res[i] = out[i].view
+	}
+	return res
 }

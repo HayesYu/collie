@@ -39,9 +39,9 @@ const (
 	localPluginLogsTimeout        = 10 * time.Second
 	localPluginInstallTimeout     = 120 * time.Second
 	localPluginBatchUpdateTimeout = 5 * time.Minute
-	localPluginProbeCacheTTL      = 10 * time.Second
+	localPluginProbeCacheTTL      = 45 * time.Second
 	localPluginPreviewTTL         = 5 * time.Minute
-	localPluginProbeConcurrency   = 4
+	localPluginProbeConcurrency   = 8
 	localPluginMaxCmdArgs         = 64
 	localPluginMaxCmdArgLen       = 1024
 	localPluginMaxWebURLLen       = 2048
@@ -527,6 +527,12 @@ type cachedPluginProbe struct {
 	quota     *PluginQuotaPayload
 }
 
+type pluginProbeFlight struct {
+	done   chan struct{}
+	forced bool
+	res    cachedPluginProbe
+}
+
 type stagedPreviewItem struct {
 	id             string
 	srcDir         string
@@ -590,16 +596,25 @@ type LocalPluginManager struct {
 	integrations *IntegrationManager
 	onChange     func()
 
-	mu            sync.Mutex
-	pluginLocks   map[string]*sync.Mutex
-	probeCache    map[string]cachedPluginProbe
-	previews      map[string]*pendingPluginPreview
-	batchPreviews map[string]*pendingBatchUpdatePreview
-	lastSummary   LocalPluginsSummary
-	hasSummary    bool
+	mu             sync.Mutex
+	pluginLocks    map[string]*sync.Mutex
+	probeCache     map[string]cachedPluginProbe
+	probeFlights   map[string]*pluginProbeFlight
+	probeGen       map[string]uint64
+	globalProbeGen uint64
+	probeTTL       time.Duration
+	probeSem       chan struct{}
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	bgWG           sync.WaitGroup
+	previews       map[string]*pendingPluginPreview
+	batchPreviews  map[string]*pendingBatchUpdatePreview
+	lastSummary    LocalPluginsSummary
+	hasSummary     bool
 
-	// Optional per-manager override for deterministic Git unit tests.
-	runGitFn func(ctx context.Context, cwd string, args ...string) (string, error)
+	// Optional per-manager overrides for deterministic unit tests.
+	runGitFn   func(ctx context.Context, cwd string, args ...string) (string, error)
+	runProbeFn func(ctx context.Context, it *discoveredLocalPlugin) cachedPluginProbe
 }
 
 func inferHomeForCollieDir(collieDir string) string {
@@ -624,8 +639,102 @@ func newLocalPluginManager(collieDir, home string, secrets *SecretStore, integra
 		onChange:      onChange,
 		pluginLocks:   map[string]*sync.Mutex{},
 		probeCache:    map[string]cachedPluginProbe{},
+		probeFlights:  map[string]*pluginProbeFlight{},
+		probeGen:      map[string]uint64{},
+		probeSem:      make(chan struct{}, localPluginProbeConcurrency),
 		previews:      map[string]*pendingPluginPreview{},
 		batchPreviews: map[string]*pendingBatchUpdatePreview{},
+	}
+}
+
+func (m *LocalPluginManager) ensureProbeStateLocked() {
+	if m.probeCache == nil {
+		m.probeCache = map[string]cachedPluginProbe{}
+	}
+	if m.probeFlights == nil {
+		m.probeFlights = map[string]*pluginProbeFlight{}
+	}
+	if m.probeGen == nil {
+		m.probeGen = map[string]uint64{}
+	}
+	if m.probeSem == nil {
+		m.probeSem = make(chan struct{}, localPluginProbeConcurrency)
+	}
+}
+
+func (m *LocalPluginManager) effectiveProbeTTL() time.Duration {
+	m.mu.Lock()
+	ttl := m.probeTTL
+	m.mu.Unlock()
+	if ttl > 0 {
+		return ttl
+	}
+	return localPluginProbeCacheTTL
+}
+
+func (m *LocalPluginManager) backgroundCtxLocked() context.Context {
+	if m.bgCtx != nil {
+		return m.bgCtx
+	}
+	return context.Background()
+}
+
+func (m *LocalPluginManager) currentProbeGenLocked(id string) uint64 {
+	return m.globalProbeGen + m.probeGen[id]
+}
+
+// StartWarmup binds the Hub lifecycle context for async SWR refreshes and triggers
+// a single non-blocking List(bgCtx, false) warmup so the first Automation open hits hot cache.
+func (m *LocalPluginManager) StartWarmup(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bgCtx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	if m.bgCancel != nil {
+		m.bgCancel()
+	}
+	m.bgCtx = bgCtx
+	m.bgCancel = cancel
+	m.mu.Unlock()
+	if bgCtx.Err() != nil {
+		return
+	}
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		warmCtx, warmCancel := context.WithTimeout(bgCtx, 20*time.Second)
+		defer warmCancel()
+		m.List(warmCtx, false)
+	}()
+}
+
+// Stop cancels in-flight background warmup/SWR probes and waits up to timeout.
+func (m *LocalPluginManager) Stop(timeout time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	cancel := m.bgCancel
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if timeout <= 0 {
+		m.bgWG.Wait()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		m.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
 	}
 }
 
@@ -692,10 +801,15 @@ func (m *LocalPluginManager) notifyChanged() {
 
 func (m *LocalPluginManager) invalidateCache(id string) {
 	m.mu.Lock()
+	m.ensureProbeStateLocked()
 	if id == "" {
 		m.probeCache = map[string]cachedPluginProbe{}
+		m.probeFlights = map[string]*pluginProbeFlight{}
+		m.globalProbeGen++
 	} else {
 		delete(m.probeCache, id)
+		delete(m.probeFlights, id)
+		m.probeGen[id]++
 	}
 	m.mu.Unlock()
 }
@@ -1928,23 +2042,148 @@ func formatDurationBrief(sec int64) string {
 	return fmt.Sprintf("%dd", sec/86400)
 }
 
-func (m *LocalPluginManager) probeOne(ctx context.Context, it *discoveredLocalPlugin, refresh bool) cachedPluginProbe {
-	now := time.Now()
-	if !refresh {
-		m.mu.Lock()
-		c, ok := m.probeCache[it.id]
-		m.mu.Unlock()
-		if ok && now.Sub(c.at) < localPluginProbeCacheTTL {
-			return c
+func (m *LocalPluginManager) canceledProbe(ctx context.Context, it *discoveredLocalPlugin) cachedPluginProbe {
+	err := ctx.Err()
+	msg := ""
+	if err != nil {
+		msg = redactPluginText(m.secrets, err.Error())
+	}
+	return cachedPluginProbe{
+		state:    "error",
+		rawState: "error",
+		enabled:  !it.meta.Disabled,
+		summary:  "状态检测已取消",
+		errMsg:   msg,
+		timedOut: errors.Is(err, context.DeadlineExceeded),
+	}
+}
+
+func (m *LocalPluginManager) waitProbeFlight(ctx context.Context, it *discoveredLocalPlugin, fl *pluginProbeFlight) cachedPluginProbe {
+	select {
+	case <-fl.done:
+		return fl.res
+	case <-ctx.Done():
+		return m.canceledProbe(ctx, it)
+	}
+}
+
+func (m *LocalPluginManager) finishProbeFlight(id string, fl *pluginProbeFlight, startGen uint64, res cachedPluginProbe, storeInCache bool) bool {
+	stateChanged := false
+	m.mu.Lock()
+	m.ensureProbeStateLocked()
+	if m.probeFlights[id] == fl {
+		delete(m.probeFlights, id)
+	}
+	if storeInCache && m.currentProbeGenLocked(id) == startGen {
+		prev, hadPrev := m.probeCache[id]
+		if !hadPrev || prev.state != res.state {
+			stateChanged = true
 		}
+		m.probeCache[id] = res
+	}
+	fl.res = res
+	close(fl.done)
+	m.mu.Unlock()
+	return stateChanged
+}
+
+func (m *LocalPluginManager) executeProbeFlight(it *discoveredLocalPlugin, fl *pluginProbeFlight, startGen uint64, notifyOnChange bool) {
+	defer m.bgWG.Done()
+	m.mu.Lock()
+	m.ensureProbeStateLocked()
+	baseCtx := m.backgroundCtxLocked()
+	sem := m.probeSem
+	runFn := m.runProbeFn
+	m.mu.Unlock()
+	if runFn == nil {
+		runFn = m.runProbe
 	}
 
-	res := m.runProbe(ctx, it)
-	res.at = now
+	probeCtx, cancel := context.WithTimeout(baseCtx, localPluginStatusTimeout+2*time.Second)
+	defer cancel()
+
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-probeCtx.Done():
+		res := m.canceledProbe(probeCtx, it)
+		res.at = time.Now()
+		m.finishProbeFlight(it.id, fl, startGen, res, false)
+		return
+	}
+
+	res := runFn(probeCtx, it)
+	// Record cache timestamp AFTER runProbe finishes so probe latency never consumes TTL.
+	res.at = time.Now()
+
+	storeInCache := baseCtx.Err() == nil
+	stateChanged := m.finishProbeFlight(it.id, fl, startGen, res, storeInCache)
+	if notifyOnChange && stateChanged && baseCtx.Err() == nil {
+		m.refreshSummaryIfChanged()
+	}
+}
+
+func (m *LocalPluginManager) probeOne(ctx context.Context, it *discoveredLocalPlugin, refresh bool) cachedPluginProbe {
+	ttl := m.effectiveProbeTTL()
+	now := time.Now()
+
 	m.mu.Lock()
-	m.probeCache[it.id] = res
+	m.ensureProbeStateLocked()
+	if !refresh {
+		if c, ok := m.probeCache[it.id]; ok {
+			if now.Sub(c.at) < ttl {
+				m.mu.Unlock()
+				return c
+			}
+			// Stale-While-Revalidate: return cached value immediately and deduplicate
+			// background refresh per plugin ID so concurrent callers never stampede probes.
+			if m.probeFlights[it.id] == nil && m.backgroundCtxLocked().Err() == nil {
+				fl := &pluginProbeFlight{done: make(chan struct{}), forced: false}
+				m.probeFlights[it.id] = fl
+				startGen := m.currentProbeGenLocked(it.id)
+				m.bgWG.Add(1)
+				go m.executeProbeFlight(it, fl, startGen, true)
+			}
+			m.mu.Unlock()
+			return c
+		}
+		if fl := m.probeFlights[it.id]; fl != nil {
+			m.mu.Unlock()
+			return m.waitProbeFlight(ctx, it, fl)
+		}
+		if ctx.Err() != nil {
+			m.mu.Unlock()
+			return m.canceledProbe(ctx, it)
+		}
+		fl := &pluginProbeFlight{done: make(chan struct{}), forced: false}
+		m.probeFlights[it.id] = fl
+		startGen := m.currentProbeGenLocked(it.id)
+		m.bgWG.Add(1)
+		go m.executeProbeFlight(it, fl, startGen, false)
+		m.mu.Unlock()
+		return m.waitProbeFlight(ctx, it, fl)
+	}
+
+	// Explicit refresh=1: never return stale cache; coalesce concurrent forced refreshes
+	// and supersede any older non-forced background SWR flight.
+	if fl := m.probeFlights[it.id]; fl != nil && fl.forced {
+		m.mu.Unlock()
+		return m.waitProbeFlight(ctx, it, fl)
+	}
+	if ctx.Err() != nil {
+		m.mu.Unlock()
+		return m.canceledProbe(ctx, it)
+	}
+	if m.probeFlights[it.id] != nil {
+		m.probeGen[it.id]++
+	}
+	fl := &pluginProbeFlight{done: make(chan struct{}), forced: true}
+	m.probeFlights[it.id] = fl
+	startGen := m.currentProbeGenLocked(it.id)
+	m.bgWG.Add(1)
+	go m.executeProbeFlight(it, fl, startGen, false)
 	m.mu.Unlock()
-	return res
+	return m.waitProbeFlight(ctx, it, fl)
 }
 
 func (m *LocalPluginManager) runProbe(ctx context.Context, it *discoveredLocalPlugin) cachedPluginProbe {
@@ -2342,14 +2581,16 @@ func (m *LocalPluginManager) List(ctx context.Context, refresh bool) LocalPlugin
 	}
 	sum.Error += len(errs)
 
-	m.mu.Lock()
-	prev := m.lastSummary
-	had := m.hasSummary
-	m.lastSummary = sum
-	m.hasSummary = true
-	m.mu.Unlock()
-	if !had || prev != sum {
-		m.notifyChanged()
+	if ctx.Err() == nil {
+		m.mu.Lock()
+		prev := m.lastSummary
+		had := m.hasSummary
+		m.lastSummary = sum
+		m.hasSummary = true
+		m.mu.Unlock()
+		if !had || prev != sum {
+			m.notifyChanged()
+		}
 	}
 
 	return LocalPluginsListResponse{
@@ -2484,6 +2725,14 @@ func (m *LocalPluginManager) Action(ctx context.Context, id, action string) (Loc
 }
 
 func (m *LocalPluginManager) refreshSummaryAsync(_ context.Context) {
+	m.recomputeSummary(true)
+}
+
+func (m *LocalPluginManager) refreshSummaryIfChanged() {
+	m.recomputeSummary(false)
+}
+
+func (m *LocalPluginManager) recomputeSummary(alwaysNotify bool) {
 	// Update cached summary based on current probe cache + discovery without blocking.
 	items, errs := m.discover()
 	var sum LocalPluginsSummary
@@ -2508,10 +2757,14 @@ func (m *LocalPluginManager) refreshSummaryAsync(_ context.Context) {
 		}
 	}
 	sum.Error += len(errs)
+	prev := m.lastSummary
+	had := m.hasSummary
 	m.lastSummary = sum
 	m.hasSummary = true
 	m.mu.Unlock()
-	m.notifyChanged()
+	if alwaysNotify || !had || prev != sum {
+		m.notifyChanged()
+	}
 }
 
 // ---------------------------------------------------------------- Config read / write

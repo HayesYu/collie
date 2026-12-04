@@ -112,8 +112,8 @@ func TestSmartPendingRule2AdjacentDirectReplyRecedesOnlyImmediateRecentOpt(t *te
 	sp.addEntryLocked("event", mainThread, "worker-a 完成了一轮", "worker-a", "done")
 	sp.mu.Unlock()
 
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{earlierAsync.ID, recentAdj.ID}) {
-		t.Fatalf("initial pending = %v, want [%s %s]", got, earlierAsync.ID, recentAdj.ID)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{recentAdj.ID, earlierAsync.ID}) {
+		t.Fatalf("initial pending = %v, want [%s %s]", got, recentAdj.ID, earlierAsync.ID)
 	}
 
 	if rec := call("POST", "/api/super/say", map[string]any{"text": "先跑核心就行，顺便加上 -race"}); rec.Code != 200 {
@@ -212,7 +212,7 @@ func TestSmartPendingRule2AdjacentDirectReplyRecedesOnlyImmediateRecentOpt(t *te
 	optBeforePlain, _ := sp.Reply(mainThread, "要重跑索引吗？", "", []string{"重跑", "跳过"})
 	sp.Reply(mainThread, "另外顺便汇报：备份完成了。", "", nil)
 	call("POST", "/api/super/say", map[string]any{"text": "备份收到"})
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{earlierAsync.ID, oldOpt.ID, chkRecent.ID, optBeforePlain.ID}) {
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optBeforePlain.ID, earlierAsync.ID, oldOpt.ID, chkRecent.ID}) {
 		t.Fatalf("intervening plain Collie reply must protect optBeforePlain, got %v", got)
 	}
 
@@ -276,9 +276,9 @@ func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
 	call("POST", "/api/super/say", map[string]any{"text": "辛苦啦"})
 	sp.Reply(mainThread, "不客气！", "", nil)
 
-	// Both Topic A and Topic B remain open before Topic A progresses.
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{optA.ID, optB.ID}) {
-		t.Fatalf("pending before Topic A oral reply = %v, want [%s %s]", got, optA.ID, optB.ID)
+	// Both Topic A and Topic B remain open before Topic A progresses (newest opt first: optB > optA).
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optA.ID}) {
+		t.Fatalf("pending before Topic A oral reply = %v, want [%s %s]", got, optB.ID, optA.ID)
 	}
 
 	// User sends unquoted oral follow-up for Topic A (>5m after optA, across interleaved topics).
@@ -292,8 +292,8 @@ func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
 	_ = json.Unmarshal(recOral.Body.Bytes(), &oralOut)
 
 	// Before Collie classifies and progresses Topic A, neither optA nor optB is touched prematurely.
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{optA.ID, optB.ID}) {
-		t.Fatalf("untagged oral say before classification must keep [%s %s], got %v", optA.ID, optB.ID, got)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optA.ID}) {
+		t.Fatalf("untagged oral say before classification must keep [%s %s], got %v", optB.ID, optA.ID, got)
 	}
 
 	// Collie replies substantively in Topic A -> optA (>5m, interleaved) automatically recedes,
@@ -330,7 +330,7 @@ func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
 	// 2) Collie follow-up in same topic WITHOUT any user message in between must NOT recede.
 	optNoUser, _ := sp.ReplyWithTopic(mainThread, "容量扩容选 2 节点还是 4 节点？", "", []string{"2 节点", "4 节点"}, false, nil, SourceMeta{}, false, "容量评估")
 	sp.ReplyWithTopic(mainThread, "补充：2 节点成本省一半。", "", nil, false, nil, SourceMeta{}, false, "容量评估")
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID}) {
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optNoUser.ID, optB.ID}) {
 		t.Fatalf("Collie-only follow-up without user message must keep optNoUser pending, got %v", got)
 	}
 
@@ -345,7 +345,7 @@ func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
 	}
 	_ = json.Unmarshal(recChkOral.Body.Bytes(), &chkOralOut)
 	sp.ReplyWithTopic(mainThread, "好，待办留着提醒你。", chkOralOut.Entry, nil, false, nil, SourceMeta{}, false, "证书续签")
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID, chkSame.ID}) {
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{optNoUser.ID, optB.ID, chkSame.ID}) {
 		t.Fatalf("pure --check must NEVER auto-recede on same-topic progression, got %v", got)
 	}
 
@@ -361,7 +361,7 @@ func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
 	}
 	_ = json.Unmarshal(recSib.Body.Bytes(), &sibOut)
 	sp.ReplyWithTopic(mainThread, "好，正在合入 PR。", sibOut.Entry, nil, false, nil, SourceMeta{}, false, "双项核对")
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID, chkSame.ID, sibB.ID}) {
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{sibB.ID, optNoUser.ID, optB.ID, chkSame.ID}) {
 		t.Fatalf("targeted pick on sibA must NOT recede sibling sibB, got %v", got)
 	}
 
@@ -372,7 +372,7 @@ func TestSmartPendingSameTopicProgressedOralReplyRecedesOldOpt(t *testing.T) {
 	sp.mu.Unlock()
 	call("POST", "/api/super/say", map[string]any{"text": "随便聊一句别的"})
 	sp.Reply(mainThread, "好的，了解。", "", nil)
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{optB.ID, optNoUser.ID, chkSame.ID, sibB.ID, untaggedOld.ID}) {
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{sibB.ID, optNoUser.ID, untaggedOld.ID, optB.ID, chkSame.ID}) {
 		t.Fatalf("untagged exchange must NEVER auto-recede untagged >5m --opt, got %v", got)
 	}
 }
@@ -381,29 +381,30 @@ func TestSmartPendingRule3DismissAllBatchIdempotentAndPersisted(t *testing.T) {
 	t.Parallel()
 	sp, db, call := newPendingTestEnv(t)
 
-	// Seed mixed pending items in chat:main (--opt + --check), a pinned item,
+	// Seed mixed pending items in chat:main (--opt + --check), a pinned bookmark,
 	// a receded --opt item, and an item in another thread.
 	eOpt1, _ := sp.Reply(mainThread, "问题 1：发布灰度吗？", "", []string{"发灰度", "暂缓"})
 	eChk1, _ := sp.Reply(mainThread, "线下待办：续签测试证书。", "", nil, true)
 	eOpt2, _ := sp.Reply(mainThread, "问题 2：清理临时表吗？", "", []string{"清理", "保留"})
+	ePinned, _ := sp.Reply(mainThread, "架构长文：钉住留档。", "", nil)
 	eOther, _ := sp.Reply("github:org/repo#77", "外部线程选项", "", []string{"同意", "拒绝"})
 
 	// Also seed a receded --opt card (by sending unquoted message right after eRec).
 	eRec, _ := sp.Reply(mainThread, "已退居二线的卡片", "", []string{"继续", "算了"})
 	call("POST", "/api/super/say", map[string]any{"text": "先看别的"})
-	// Pin eOpt1 so we confirm DismissAll never unpins it.
-	if err := sp.Pin(eOpt1.ID, true); err != nil {
+	// Pin ePinned so we confirm pinned stays separate from pending and untouched by DismissAll.
+	if err := sp.Pin(ePinned.ID, true); err != nil {
 		t.Fatalf("pin: %v", err)
 	}
 
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{eOpt1.ID, eChk1.ID, eOpt2.ID}) {
-		t.Fatalf("pending before dismiss-all = %v, want [%s %s %s]", got, eOpt1.ID, eChk1.ID, eOpt2.ID)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{eOpt2.ID, eOpt1.ID, eChk1.ID}) {
+		t.Fatalf("pending before dismiss-all = %v, want [%s %s %s]", got, eOpt2.ID, eOpt1.ID, eChk1.ID)
 	}
 
 	ch, unsub := sp.subscribe()
 	defer unsub()
 
-	// Empty body works and dismisses all currently pending items in chat:main.
+	// Empty body works and dismisses all currently pending items in chat:main (opt + check).
 	req := httptest.NewRequest(http.MethodPost, "/api/super/dismiss-all", nil)
 	req.Header.Set("Authorization", "Bearer test-tok")
 	rec := call("POST", "/api/super/dismiss-all", nil)
@@ -418,8 +419,8 @@ func TestSmartPendingRule3DismissAllBatchIdempotentAndPersisted(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !out.OK || out.Count != 3 || !slices.Equal(out.Dismissed, []string{eOpt1.ID, eChk1.ID, eOpt2.ID}) {
-		t.Fatalf("dismiss-all response = %+v, want count=3 ids=[%s %s %s]", out, eOpt1.ID, eChk1.ID, eOpt2.ID)
+	if !out.OK || out.Count != 3 || !slices.Equal(out.Dismissed, []string{eOpt2.ID, eOpt1.ID, eChk1.ID}) {
+		t.Fatalf("dismiss-all response = %+v, want count=3 ids=[%s %s %s]", out, eOpt2.ID, eOpt1.ID, eChk1.ID)
 	}
 	select {
 	case <-ch:
@@ -496,8 +497,8 @@ func TestSmartPendingRule3DismissAllBatchIdempotentAndPersisted(t *testing.T) {
 	if len(snap.Pending) != 0 {
 		t.Fatalf("reloaded pending after dismiss-all = %+v, want empty", snap.Pending)
 	}
-	if len(snap.Pinned) != 1 || snap.Pinned[0].ID != eOpt1.ID {
-		t.Fatalf("reloaded pinned = %+v, want [%s]", snap.Pinned, eOpt1.ID)
+	if len(reloaded.Pinned) != 1 || reloaded.Pinned[0] != ePinned.ID {
+		t.Fatalf("reloaded pinned after dismiss-all = %v, want [%s]", reloaded.Pinned, ePinned.ID)
 	}
 }
 
@@ -517,11 +518,11 @@ const demoI18nSrc = fs.readFileSync("docs/demo/i18n.js", "utf8");
 
 // 1) CSS + demo parity contracts
 assert.ok(cssSrc.includes(".decision-wrap.is-receded > .reply-opts"), "receded options CSS present");
-assert.ok(cssSrc.includes(".pending-dismiss-all {"), "dismiss-all bar button CSS present");
+assert.ok(cssSrc.includes(".pending-more-menu {"), "overflow menu CSS present");
 assert.ok(demoCssSrc.includes(".decision-wrap.is-receded > .reply-opts"), "docs/demo app.css synced (receded)");
-assert.ok(demoCssSrc.includes(".pending-dismiss-all {"), "docs/demo app.css synced (dismiss-all)");
+assert.ok(demoCssSrc.includes(".pending-more-menu {"), "docs/demo app.css synced (overflow menu)");
 assert.ok(demoAppSrc.includes("data-dismiss-all"), "docs/demo app.js synced (dismiss-all)");
-assert.ok(demoI18nSrc.includes('"collie.dismissAll": "全部略过"'), "docs/demo i18n synced (zh)");
+assert.ok(demoI18nSrc.includes('"collie.dismissAll": "全部不处理"'), "docs/demo i18n synced (zh)");
 assert.ok(demoI18nSrc.includes('"collie.dismissAll": "Dismiss all"'), "docs/demo i18n synced (en)");
 
 // 2) Load real i18n.js + app.js in lightweight VM
@@ -649,7 +650,7 @@ sandbox.globalThis = sandbox;
 
 const exposed = appSrc.replace(
   "  boot();\n})();",
-  "  globalThis.__test = { setSup: (s) => { sup = normSup(s); }, setState: (st) => { localState = st; state = mergedState(); }, setView: (v) => { view = v; }, replyOptsMarkup, renderPendingBar, dismissAllPending, activePending, sendSuper, syncNavPendingBadge, clearLocal: () => { dismissedLocal.clear(); pickedReplyOpts.clear(); pendingSays.length = 0; } };\n})();"
+  "  globalThis.__test = { setSup: (s) => { sup = normSup(s); }, setState: (st) => { localState = st; state = mergedState(); }, setView: (v) => { view = v; }, setPendingOpen: (v) => { pendingOpen = !!v; renderPendingBar(); }, replyOptsMarkup, renderPendingBar, dismissAllPending, activePending, sendSuper, syncNavPendingBadge, clearLocal: () => { dismissedLocal.clear(); pickedReplyOpts.clear(); pendingSays.length = 0; } };\n})();"
 );
 vm.runInNewContext(i18nSrc, sandbox);
 vm.runInNewContext(exposed, sandbox);
@@ -716,24 +717,39 @@ const T = sandbox.__test;
   await T.sendSuper("顺便查个事", null, false);
   assert.deepEqual(T.activePending().map((p) => p.id), ["e32"], ">5m --opt must stay pending on optimistic unquoted send");
 
-  // C) Rule 3: Pending bar「全部略过 / Dismiss all」only appears when P >= 2, and clears all in one click
+  // C) Rule 3: Pending bar「全部略过 / Dismiss all」appears when total >= 2 (unified queue incl. later) and clears all in one click
   T.clearLocal();
   fetchCalls.length = 0;
-  // P === 1 + 1 pinned (total === 2, but pending === 1) -> NO dismiss-all button!
+  // Single item -> shows one-click done, NO dismiss-all button!
   T.setSup({
     router: { alive: true, status: "idle" },
     entries: [
-      { id: "e1", role: "collie", text: "普通钉住消息", at: iso(-90000) },
       { id: "e2", role: "collie", text: "唯一待处理", at: iso(-60000), options: ["是", "否"] },
     ],
-    pending: [{ id: "e2", at: iso(-60000), summary: "唯一待处理", options: ["是", "否"] }],
-    pinned: [{ id: "e1", at: iso(-90000), summary: "普通钉住消息", role: "collie" }],
+    pending: [{ id: "e2", at: iso(-60000), summary: "唯一待处理", options: ["是", "否"], kind: "opt" }],
     workers: [],
   });
   T.renderPendingBar();
-  assert.ok(!getEl("#pending-bar").innerHTML.includes("data-dismiss-all"), "must NOT show dismiss-all when P === 1 even if total === 2 with pin");
+  assert.ok(!getEl("#pending-bar").innerHTML.includes("data-dismiss-all"), "must NOT show dismiss-all when total === 1");
 
-  // P === 2 -> shows trailing「全部略过」in zh and「Dismiss all」in en!
+  // 1 opt + 1 later (total === 2 in unified queue) -> collapsed bar stays quiet, expanded overflow menu exposes 全部不处理!
+  T.setSup({
+    router: { alive: true, status: "idle" },
+    entries: [
+      { id: "e1", role: "collie", text: "普通稍后看消息", at: iso(-30000) },
+      { id: "e2", role: "collie", text: "待拍板问题", at: iso(-60000), options: ["是", "否"] },
+    ],
+    pending: [
+      { id: "e2", at: iso(-60000), summary: "待拍板问题", options: ["是", "否"], kind: "opt" },
+      { id: "e1", at: iso(-30000), summary: "普通稍后看消息", kind: "later" },
+    ],
+    workers: [],
+  });
+  T.renderPendingBar();
+  assert.ok(getEl("#pending-bar").innerHTML.includes('data-goto-pending="e2"'), "opt outranks newer later in unified bar");
+  assert.ok(!getEl("#pending-bar").innerHTML.includes("data-dismiss-all"), "A3: collapsed bar must keep dismiss-all tucked into overflow menu");
+
+  // P === 2 -> expanded list renders ⋯ popover menu with「全部不处理」in zh and「Dismiss all」in en!
   T.setSup({
     router: { alive: true, status: "idle" },
     entries: [
@@ -747,16 +763,17 @@ const T = sandbox.__test;
     pinned: [],
     workers: [],
   });
-  T.renderPendingBar();
-  const barZh = getEl("#pending-bar").innerHTML;
-  assert.ok(barZh.includes('class="pending-dismiss-all" data-dismiss-all') && barZh.includes(">全部略过<"), "zh bar shows 全部略过 when P >= 2: " + barZh);
-  assert.ok(barZh.includes('aria-label="全部略过（2 条待处理）"'), "zh aria-label preserves visible label");
+  T.setPendingOpen(true);
+  const listZh = getEl("#pending-list").innerHTML;
+  assert.ok(listZh.includes('id="pending-more-btn"') && listZh.includes('id="pending-more-menu" popover="auto"'), "zh expanded list renders native popover overflow menu");
+  assert.ok(listZh.includes('class="pending-menu-item" data-dismiss-all') && listZh.includes(">全部不处理<"), "zh overflow menu shows 全部不处理: " + listZh);
+  assert.ok(listZh.includes('aria-label="全部不处理（2 条）"'), "zh aria-label preserves visible label");
 
   sandbox.CollieI18n.setLang("en");
   T.renderPendingBar();
-  const barEn = getEl("#pending-bar").innerHTML;
-  assert.ok(barEn.includes('class="pending-dismiss-all" data-dismiss-all') && barEn.includes(">Dismiss all<"), "en bar shows Dismiss all when P >= 2: " + barEn);
-  assert.ok(barEn.includes('aria-label="Dismiss all (2 pending)"'), "en aria-label preserves visible label");
+  const listEn = getEl("#pending-list").innerHTML;
+  assert.ok(listEn.includes('class="pending-menu-item" data-dismiss-all') && listEn.includes(">Dismiss all<"), "en overflow menu shows Dismiss all: " + listEn);
+  assert.ok(listEn.includes('aria-label="Dismiss all (2 items)"'), "en aria-label preserves visible label");
   sandbox.CollieI18n.setLang("zh");
 
   await T.dismissAllPending();

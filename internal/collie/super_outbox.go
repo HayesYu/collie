@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -222,27 +223,52 @@ func noticesText(ns []notice) string {
 }
 
 // Seen notes that a page of Collie is open in front of you (the page says so
-// every 30 seconds while it is visible).
+// every 30 seconds while it is visible). Loopback or unspecified origins (such
+// as a local PWA at http://127.0.0.1:17788) still refresh seenAt for active
+// notification suppression, but never overwrite seenURL used for cross-device
+// links.
 func (sp *Super) Seen(url string) {
 	sp.mu.Lock()
 	sp.seenAt = time.Now()
-	if url != "" {
-		sp.seenURL = url
+	if norm, ok := externalWebBaseURL(url, false); ok {
+		sp.seenURL = norm
 	}
 	sp.mu.Unlock()
 }
 
-func (sp *Super) jumpLinkLocked() string {
-	if sp.seenURL == "" {
+func (sp *Super) resolveJumpLink(seenURL, fallbackBaseURL string) string {
+	var base string
+	if sp != nil && sp.s != nil {
+		base = sp.s.externalWebBaseURL(seenURL, fallbackBaseURL)
+	} else {
+		base = resolveExternalWebBaseURL(nil, seenURL, fallbackBaseURL, nil, 0, nil)
+	}
+	if base == "" && (sp == nil || sp.s == nil || sp.s.port <= 0) {
+		if u, ok := parseHTTPBaseURL(fallbackBaseURL, false); ok {
+			base = normalizeParsedBaseURL(u)
+		}
+	}
+	if base == "" {
 		return ""
 	}
-	return larkJumpURL(strings.TrimRight(sp.seenURL, "/") + "/#/collie")
+	return buildCollieJumpURL(base)
+}
+
+func (sp *Super) jumpLinkLocked() string {
+	if sp == nil {
+		return ""
+	}
+	return sp.resolveJumpLink(sp.seenURL, "")
 }
 
 func (sp *Super) jumpLink() string {
+	if sp == nil {
+		return ""
+	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	return sp.jumpLinkLocked()
+	seenURL := sp.seenURL
+	sp.mu.Unlock()
+	return sp.resolveJumpLink(seenURL, "")
 }
 
 // sendNotifications paces outgoing notifications: messages are coalesced and
@@ -277,7 +303,7 @@ func (sp *Super) sendNotifications() {
 	url, toLark := sp.st.Settings.NotifyWebhook, sp.st.Settings.NotifyLark
 	alwaysNotify := sp.st.Settings.AlwaysNotify
 	looking := time.Since(sp.seenAt) < 75*time.Second
-	link := sp.seenURL
+	seenURL := sp.seenURL
 	feishuWS := sp.feishu
 	useFeishuWS := feishuWS != nil && feishuWS.CanSendFallback()
 	sp.notifyBuf, sp.notifyAt = nil, time.Now()
@@ -295,9 +321,7 @@ func (sp *Super) sendNotifications() {
 		notices = exempt
 	}
 	text := noticesText(notices)
-	if link != "" {
-		link = larkJumpURL(strings.TrimRight(link, "/") + "/#/collie")
-	}
+	link := sp.resolveJumpLink(seenURL, "")
 	if useFeishuWS {
 		var pending []notice
 		for _, n := range notices {
@@ -333,58 +357,128 @@ func (sp *Super) sendNotifications() {
 	}
 }
 
-// pendingMaxAge bounds unanswered quick-option prompts so forgotten topics from
-// past weeks never pile up as stale badges.
-const pendingMaxAge = 7 * 24 * time.Hour
+// pendingMaxAge bounds unanswered quick-option prompts and standalone --check
+// cards in the active pending queue to 24 hours so stale cards fade out of
+// active badges while remaining intact in the chat stream and briefings.
+const (
+	pendingMaxAge      = 24 * time.Hour
+	pendingCheckMaxAge = 24 * time.Hour
+)
 
-// PendingItem is one Collie message in chat:main (--opt or --check) that still
-// awaits the human's answer, acknowledgement or dismissal.
+// PendingItem is one active Collie message in chat:main (--opt or --check)
+// within pendingMaxAge that still awaits the human's answer or acknowledgement.
 type PendingItem struct {
-	ID      string    `json:"id"`
-	At      time.Time `json:"at"`
-	Summary string    `json:"summary"`
-	Options []string  `json:"options,omitempty"`
-	Check   bool      `json:"check,omitempty"`
+	ID         string    `json:"id"`
+	At         time.Time `json:"at"`
+	Summary    string    `json:"summary"`
+	Topic      string    `json:"topic,omitempty"`
+	Options    []string  `json:"options,omitempty"`
+	Check      bool      `json:"check,omitempty"`
+	Reversible bool      `json:"reversible,omitempty"`
+	Kind       string    `json:"kind,omitempty"` // "opt" | "check"
 }
 
-// PinnedItem is one message in chat:main manually pinned by the human. Unlike
-// PendingItem, pins never expire on a 7-day timer and stay until unpinned.
+// PinnedItem is one message in chat:main manually pinned by the human for
+// reference/archiving. Unlike PendingItem, pins never expire on a 24h timer,
+// do not mix into the pending bar/badge, and stay until explicitly unpinned.
 type PinnedItem struct {
 	ID      string    `json:"id"`
 	At      time.Time `json:"at"`
 	Summary string    `json:"summary"`
 	Role    string    `json:"role"`
+	Topic   string    `json:"topic,omitempty"`
 }
 
 func pinnableEntry(e *Entry) bool {
 	return e != nil && e.ID != "" && (e.Thread == "" || e.Thread == mainThread) && (e.Role == "collie" || e.Role == "user")
 }
 
-func (sp *Super) entryForPinLocked(id string) *Entry {
+func (sp *Super) entryByIDCachedLocked(id string) *Entry {
+	if id == "" {
+		return nil
+	}
 	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
-		if e := sp.st.Entries[i]; e.ID == id {
-			if pinnableEntry(e) {
-				return e
-			}
-			return nil
+		if e := sp.st.Entries[i]; e != nil && e.ID == id {
+			return e
 		}
 	}
-	if e, ok := sp.pinnedCache[id]; ok {
+	if e, ok := sp.entryCache[id]; ok {
 		return e
 	}
 	if sp.db != nil {
-		var raw string
-		var e Entry
-		if sp.db.QueryRow(`SELECT data FROM entries WHERE id = ?`, id).Scan(&raw) == nil &&
-			json.Unmarshal([]byte(raw), &e) == nil && pinnableEntry(&e) {
-			if sp.pinnedCache == nil {
-				sp.pinnedCache = map[string]*Entry{}
+		if e := loadEntryByID(sp.db, id); e != nil {
+			if sp.entryCache == nil {
+				sp.entryCache = map[string]*Entry{}
 			}
-			sp.pinnedCache[id] = &e
-			return &e
+			sp.entryCache[id] = e
+			return e
 		}
 	}
 	return nil
+}
+
+func (sp *Super) pruneEntryCacheIfUnusedLocked(id string) {
+	if sp.entryCache == nil || id == "" {
+		return
+	}
+	if slices.Contains(sp.st.Pinned, id) || slices.Contains(sp.st.PendingIDs, id) {
+		return
+	}
+	delete(sp.entryCache, id)
+}
+
+func (sp *Super) persistEntryMutationLocked(e *Entry) {
+	if sp == nil || e == nil || e.ID == "" {
+		return
+	}
+	cp := *e
+	if sp.entryCache != nil {
+		if _, ok := sp.entryCache[e.ID]; ok {
+			sp.entryCache[e.ID] = &cp
+		}
+	}
+	inMem := false
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		if sp.st.Entries[i] != nil && sp.st.Entries[i].ID == e.ID {
+			inMem = true
+			break
+		}
+	}
+	if !inMem && sp.db != nil {
+		if err := upsertEntryData(sp.db, &cp); err != nil {
+			log.Printf("persist off-window entry %s: %v", e.ID, err)
+		}
+	}
+}
+
+func (sp *Super) trackPendingLocked(id string) {
+	if sp == nil || sp.st == nil || id == "" {
+		return
+	}
+	if slices.Contains(sp.st.PendingIDs, id) {
+		return
+	}
+	sp.st.PendingIDs = append(sp.st.PendingIDs, id)
+	if n := len(sp.st.PendingIDs); n > maxTrackedPending {
+		dropped := append([]string(nil), sp.st.PendingIDs[:n-maxTrackedPending]...)
+		sp.st.PendingIDs = append([]string(nil), sp.st.PendingIDs[n-maxTrackedPending:]...)
+		for _, drop := range dropped {
+			sp.pruneEntryCacheIfUnusedLocked(drop)
+		}
+	}
+}
+
+func (sp *Super) untrackPendingLocked(id string) bool {
+	if sp == nil || sp.st == nil || id == "" {
+		return false
+	}
+	idx := slices.Index(sp.st.PendingIDs, id)
+	if idx < 0 {
+		return false
+	}
+	sp.st.PendingIDs = slices.Delete(sp.st.PendingIDs, idx, idx+1)
+	sp.pruneEntryCacheIfUnusedLocked(id)
+	return true
 }
 
 // Pin idempotently pins or unpins one chat:main message and persists it.
@@ -398,22 +492,24 @@ func (sp *Super) Pin(id string, pinned bool) error {
 	changed := false
 	if pinned {
 		if idx < 0 {
-			if sp.entryForPinLocked(id) == nil {
+			e := sp.entryByIDCachedLocked(id)
+			if !pinnableEntry(e) {
 				sp.mu.Unlock()
 				return errors.New("找不到这条可钉住的消息")
 			}
 			sp.st.Pinned = append(sp.st.Pinned, id)
 			if n := len(sp.st.Pinned); n > maxPinned {
-				for _, drop := range sp.st.Pinned[:n-maxPinned] {
-					delete(sp.pinnedCache, drop)
-				}
+				dropped := append([]string(nil), sp.st.Pinned[:n-maxPinned]...)
 				sp.st.Pinned = append([]string(nil), sp.st.Pinned[n-maxPinned:]...)
+				for _, drop := range dropped {
+					sp.pruneEntryCacheIfUnusedLocked(drop)
+				}
 			}
 			changed = true
 		}
 	} else if idx >= 0 {
 		sp.st.Pinned = slices.Delete(sp.st.Pinned, idx, idx+1)
-		delete(sp.pinnedCache, id)
+		sp.pruneEntryCacheIfUnusedLocked(id)
 		changed = true
 	}
 	if changed {
@@ -427,25 +523,44 @@ func (sp *Super) Pin(id string, pinned bool) error {
 	return nil
 }
 
+// Later is kept as a one-release compatibility alias for Pin.
+func (sp *Super) Later(id string, on bool) error {
+	return sp.Pin(id, on)
+}
+
 func (sp *Super) pinnedLocked() []PinnedItem {
 	if len(sp.st.Pinned) == 0 {
 		return []PinnedItem{}
 	}
+	byID := make(map[string]*Entry, len(sp.st.Entries))
+	for _, x := range sp.st.Entries {
+		if x != nil && x.ID != "" {
+			byID[x.ID] = x
+		}
+	}
 	out := make([]PinnedItem, 0, len(sp.st.Pinned))
-	for _, id := range sp.st.Pinned {
-		e := sp.entryForPinLocked(id)
+	for i := len(sp.st.Pinned) - 1; i >= 0; i-- {
+		id := sp.st.Pinned[i]
+		e := byID[id]
 		if e == nil {
+			e = sp.entryByIDCachedLocked(id)
+		}
+		if !pinnableEntry(e) {
 			continue
 		}
-		sum := pendingSummary(e.Text, e.Options)
+		sum := pendingEntrySummary(e, e.Options)
 		if e.Role == "user" {
 			sum = pendingSummary(humanText(e.Text), nil)
+			if sum == "" && len(e.Files) > 0 {
+				sum = path.Base(strings.ReplaceAll(e.Files[0], "\\", "/"))
+			}
 		}
 		out = append(out, PinnedItem{
 			ID:      e.ID,
 			At:      e.At,
 			Summary: sum,
 			Role:    e.Role,
+			Topic:   sp.effectiveEntryTopicDisplayWithCacheLocked(e, byID),
 		})
 	}
 	return out
@@ -570,9 +685,9 @@ func (sp *Super) ClapEntry(entryID string, delta int, setVal *int) (int, bool, e
 	if memIdx >= 0 {
 		sp.st.Entries[memIdx] = &cp
 	}
-	if sp.pinnedCache != nil {
-		if _, ok := sp.pinnedCache[id]; ok {
-			sp.pinnedCache[id] = &cp
+	if sp.entryCache != nil {
+		if _, ok := sp.entryCache[id]; ok {
+			sp.entryCache[id] = &cp
 		}
 	}
 	for ch := range sp.subs {
@@ -640,9 +755,9 @@ func (sp *Super) DownvoteEntry(entryID string, setVal *bool) (bool, int, bool, e
 	if memIdx >= 0 {
 		sp.st.Entries[memIdx] = &cp
 	}
-	if sp.pinnedCache != nil {
-		if _, ok := sp.pinnedCache[id]; ok {
-			sp.pinnedCache[id] = &cp
+	if sp.entryCache != nil {
+		if _, ok := sp.entryCache[id]; ok {
+			sp.entryCache[id] = &cp
 		}
 	}
 	for ch := range sp.subs {
@@ -668,17 +783,26 @@ func (sp *Super) dismiss(id string, syncExternal bool) {
 	if id == "" {
 		return
 	}
+	now := time.Now()
 	sp.mu.Lock()
 	if sp.st.Dismissed == nil {
 		sp.st.Dismissed = map[string]bool{}
 	}
-	changed := !sp.st.Dismissed[id]
-	if e := sp.findEntryLocked(id); e != nil && e.Role == "collie" && len(e.Options) > 0 && (e.Pick == nil || e.Pick.State == PickStateReceded) {
-		e.Pick = &DecisionPick{State: "dismissed", At: time.Now()}
+	e := sp.entryByIDCachedLocked(id)
+	isAction := e == nil || (e.Role == "collie" && (len(cleanOptions(e.Options)) > 0 || e.Check))
+	untracked := sp.untrackPendingLocked(id)
+	changed := untracked
+	if isAction && !sp.st.Dismissed[id] {
+		sp.st.Dismissed[id] = true
+		changed = true
+	}
+	if e != nil && e.Role == "collie" && len(cleanOptions(e.Options)) > 0 && (e.Pick == nil || e.Pick.State == PickStateReceded) {
+		e.Pick = &DecisionPick{State: "dismissed", At: now}
+		sp.persistEntryMutationLocked(e)
 		changed = true
 	}
 	if changed {
-		sp.st.Dismissed[id] = true
+		sp.dropNotifyBufLocked(map[string]bool{id: true})
 		sp.changed()
 	}
 	hasDB := sp.db != nil
@@ -687,7 +811,7 @@ func (sp *Super) dismiss(id string, syncExternal bool) {
 	if changed && hasDB {
 		sp.flush()
 	}
-	if changed && syncExternal && mgr != nil {
+	if changed && syncExternal && isAction && mgr != nil {
 		go mgr.SyncResolved(context.Background(), id, "已在网页端标记已处理", "")
 	}
 }
@@ -719,6 +843,22 @@ var (
 	pendingLinkRe  = regexp.MustCompile(`\[([^\]\n]+)\]\([^)\n]+\)`)
 	pendingListRe  = regexp.MustCompile(`^\s*(?:[#>*•\-]+|\d+[.)])\s+`)
 )
+
+func pendingEntrySummary(e *Entry, opts []string) string {
+	if e == nil {
+		return ""
+	}
+	if s := pendingSummary(e.Text, opts); s != "" {
+		return s
+	}
+	for _, fp := range e.Files {
+		fp = strings.TrimSpace(fp)
+		if fp != "" {
+			return clip(path.Base(strings.ReplaceAll(fp, "\\", "/")), 120)
+		}
+	}
+	return ""
+}
 
 func pendingSummary(text string, opts []string) string {
 	s := pendingFenceRe.ReplaceAllString(text, " ")

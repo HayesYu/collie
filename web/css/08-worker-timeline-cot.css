@@ -125,6 +125,7 @@
   transition: background-color 120ms ease;
 }
 .tl-step-sum::-webkit-details-marker { display: none; }
+.tl-step-sum > * { pointer-events: none; }
 @media (hover: hover) {
   .tl-step-sum:hover { background: var(--bg-2); }
 }
@@ -379,7 +380,6 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: var(--line-2) transparent;
   -webkit-overflow-scrolling: touch;
 }
 .cot-prose {
@@ -637,6 +637,7 @@ button.event.is-dispatch:hover {
   display: inline-grid;
   place-items: center;
   flex: none;
+  contain: layout style paint;
 }
 .dl-spin {
   position: relative;
@@ -782,6 +783,7 @@ button.event.is-dispatch:hover .dl-chev {
   -webkit-user-select: none;
   transition: color 120ms ease;
 }
+.tl-cap-head > * { pointer-events: none; }
 .wd-task-fold-head:hover,
 .wd-task-fold-head:active {
   background: transparent;
@@ -1006,6 +1008,7 @@ button.event.is-dispatch:hover .dl-chev {
   -webkit-user-select: none;
   transition: color 120ms ease;
 }
+.tl-cap-head > * { pointer-events: none; }
 .tl-capsule.is-live.is-expanded > .tl-cap-head::before {
   content: "";
   position: absolute;
@@ -1379,7 +1382,7 @@ button.event.is-dispatch:hover .dl-chev {
   to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 @keyframes wd-enter-down {
-  from { opacity: 0; transform: translate3d(0, -4px, 0); }
+  from { opacity: 0; transform: translate3d(0, -6px, 0); }
   to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -1409,8 +1412,9 @@ button.event.is-dispatch:hover .dl-chev {
     animation: wd-enter-up 200ms var(--ease-out-expo) both;
   }
   .turn.is-earlier-entering,
+  .turn > .is-earlier-entering,
   #super-thread > .is-earlier-entering {
-    animation: wd-enter-down 200ms var(--ease-out-expo) both;
+    animation: wd-enter-down 440ms cubic-bezier(.22, .61, .36, 1) var(--wd-earlier-delay, 0ms) both;
   }
 }
 
@@ -1548,7 +1552,6 @@ button.event.is-dispatch:hover .dl-chev {
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
-  scrollbar-color: var(--line-2) transparent;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1726,7 +1729,7 @@ button.event.is-dispatch:hover .dl-chev {
   .tl-step.is-running .tl-line::after { animation: none !important; opacity: 0; }
   .tl-spin::after, .dl-spin::after { animation: none !important; }
   .tl-ticker-shell, .tl-ticker-clip, .tl-rail-shell, .tl-det-shell, .wd-task-fold-shell,
-  .turn.is-entering, .turn.is-earlier-entering, #super-thread > .is-earlier-entering, .turn > .is-entering, .tl-ticker-row.is-entering {
+  .turn.is-entering, .turn.is-earlier-entering, .turn > .is-earlier-entering, #super-thread > .is-earlier-entering, .turn > .is-entering, .tl-ticker-row.is-entering {
     transition: none !important;
     animation: none !important;
   }
@@ -1810,8 +1813,6 @@ dialog::backdrop {
   }
 }
 
-/* Wide-short touchscreens (e.g. iPhone Duo 874x674, phone landscape, iPad mini landscape):
-   compact top/bottom chrome so soft-keyboard mode leaves multi-line chat room. */
 @media (min-width: 761px) and (max-height: 700px) and (pointer: coarse) {
   :root { --head-h: 48px; }
   .collie-top { padding: 4px 14px 4px; }

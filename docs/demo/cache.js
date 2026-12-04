@@ -216,6 +216,7 @@
     if (e.from) out.from = String(e.from);
     if (e.in_place) out.in_place = true;
     if (e.check) out.check = true;
+    if (e.reversible) out.reversible = true;
     if (e.no_copy_open) out.no_copy_open = true;
     if (typeof e.topic === "string" && e.topic.trim()) {
       out.topic = clipChars(e.topic.trim(), 64);
@@ -311,6 +312,7 @@
     if (a.cwd) out.cwd = String(a.cwd);
     if (a.title) out.title = clipChars(a.title, 120);
     if (a.topic) out.topic = clipChars(a.topic, 120);
+    if (a.ask_silenced) out.ask_silenced = true;
     if (a.created_at) out.created_at = a.created_at;
     if (Array.isArray(a.run) && a.run.length) out.run = a.run.slice(0, 2).map((x) => String(x ?? ""));
     return out;
@@ -346,23 +348,47 @@
     if (r.effort) router.effort = String(r.effort);
     if (r.pending) router.pending = true;
 
+    const legacyLaterPins = [];
     const pending = Array.isArray(rawSup.pending)
-      ? rawSup.pending.slice(-MAX_PENDING).filter((p) => p && p.id).map((p) => {
+      ? rawSup.pending.slice(-MAX_PENDING).filter((p) => {
+          if (!p || !p.id) return false;
+          if (p.kind === "later") {
+            legacyLaterPins.push(p);
+            return false;
+          }
+          return true;
+        }).map((p) => {
           const item = { id: String(p.id), at: p.at || "", summary: clipChars(p.summary || "", 160) };
+          if (typeof p.topic === "string" && p.topic.trim()) item.topic = clipChars(p.topic.trim(), 64);
           if (Array.isArray(p.options) && p.options.length) item.options = p.options.slice(0, 8).map((o) => String(o ?? ""));
           if (p.check) item.check = true;
+          if (p.reversible) item.reversible = true;
+          if (typeof p.kind === "string" && p.kind) item.kind = String(p.kind);
           return item;
         })
       : [];
 
-    const pinned = Array.isArray(rawSup.pinned)
-      ? rawSup.pinned.slice(-MAX_PINNED).filter((p) => p && p.id).map((p) => ({
-          id: String(p.id),
-          at: p.at || "",
-          role: String(p.role || ""),
-          summary: clipChars(p.summary || "", 160),
-        }))
-      : [];
+    const seenPinIds = new Set();
+    const pinned = [];
+    const pushPin = (p, fallbackRole) => {
+      if (!p || !p.id) return;
+      const pid = String(p.id);
+      if (seenPinIds.has(pid)) return;
+      seenPinIds.add(pid);
+      const item = {
+        id: pid,
+        at: p.at || "",
+        role: String(p.role || fallbackRole || ""),
+        summary: clipChars(p.summary || "", 160),
+      };
+      if (typeof p.topic === "string" && p.topic.trim()) item.topic = clipChars(p.topic.trim(), 64);
+      pinned.push(item);
+    };
+    if (Array.isArray(rawSup.pinned)) {
+      for (const p of rawSup.pinned.slice(-MAX_PINNED)) pushPin(p, "");
+    }
+    for (const p of legacyLaterPins) pushPin(p, "collie");
+    if (pinned.length > MAX_PINNED) pinned.splice(0, pinned.length - MAX_PINNED);
 
     const rawWorkers = Array.isArray(rawSup.workers) ? rawSup.workers : [];
     const activeWorkers = [];
@@ -390,6 +416,21 @@
       paused: !!rawSup.paused,
     };
     if (rawSup.last_read_entry_id) compactSup.last_read_entry_id = String(rawSup.last_read_entry_id);
+    if (Array.isArray(rawSup.topics) && rawSup.topics.length) {
+      compactSup.topics = rawSup.topics.slice(0, 30).filter((t) => t && t.root_id).map((t) => {
+        const item = { root_id: String(t.root_id), latest_id: String(t.latest_id || t.root_id), total_count: Number(t.total_count) || 1 };
+        if (t.latest_at) item.latest_at = t.latest_at;
+        if (t.latest_role) item.latest_role = String(t.latest_role);
+        if (t.topic) item.topic = clipChars(t.topic, 64);
+        if (t.title) item.title = clipChars(t.title, 64);
+        if (t.preview) item.preview = clipChars(t.preview, 100);
+        if (t.reply_count) item.reply_count = Number(t.reply_count) || 0;
+        if (Array.isArray(t.pending_ids) && t.pending_ids.length) item.pending_ids = t.pending_ids.slice(0, 8).map(String);
+        if (t.pending_kind) item.pending_kind = String(t.pending_kind);
+        if (Array.isArray(t.workers) && t.workers.length) item.workers = t.workers.slice(0, 8).map(String);
+        return item;
+      });
+    }
     if (typeof rawSup.timers_count === "number" && rawSup.timers_count > 0) compactSup.timers_count = rawSup.timers_count;
     if (rawSup.follow && rawSup.follow.next) {
       compactSup.follow = { next: rawSup.follow.next, next_text: clipChars(rawSup.follow.next_text || "", 120) };

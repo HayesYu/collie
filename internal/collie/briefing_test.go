@@ -41,7 +41,7 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	t.Parallel()
 	sp, db, call := newPendingTestEnv(t)
 
-	// 1) GET /api/super/settings on fresh DB exposes all 3 official routines disabled with defaults.
+	// 1) GET /api/super/settings on fresh DB exposes all 4 official routines disabled with defaults.
 	rec := call("GET", "/api/super/settings", nil)
 	if rec.Code != 200 {
 		t.Fatalf("GET /api/super/settings = %d: %s", rec.Code, rec.Body.String())
@@ -61,6 +61,11 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	if got.Settings.StaleFollow == nil || got.Settings.StaleFollow.Enabled || got.Settings.StaleFollow.At != "17:30" || got.Settings.StaleFollow.Day != "" {
 		t.Fatalf("default stale_follow = %+v, want disabled 17:30", got.Settings.StaleFollow)
 	}
+	if got.Settings.ProactiveCheckin == nil || got.Settings.ProactiveCheckin.Enabled ||
+		got.Settings.ProactiveCheckin.StartAt != "09:00" || got.Settings.ProactiveCheckin.EndAt != "22:00" ||
+		got.Settings.ProactiveCheckin.IntervalHours != 3 || got.Settings.ProactiveCheckin.Prompt != "" {
+		t.Fatalf("default proactive_checkin = %+v, want disabled 09:00-22:00 every 3h", got.Settings.ProactiveCheckin)
+	}
 
 	// 2) POST /api/super/settings saves and normalizes custom schedules (including malformed fallbacks).
 	savePayload := map[string]any{
@@ -73,6 +78,13 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 			"morning_brief": map[string]any{"enabled": true, "at": "8:05", "day": "sun"},
 			"weekly_review": map[string]any{"enabled": true, "day": "FRI", "at": "10:15"},
 			"stale_follow":  map[string]any{"enabled": true, "at": "99:99"},
+			"proactive_checkin": map[string]any{
+				"enabled":        true,
+				"start_at":       "8:30",
+				"end_at":         "21:45",
+				"interval_hours": 2,
+				"prompt":         "  Focus on ready OKR items and release blockers.  ",
+			},
 		},
 	}
 	rec = call("POST", "/api/super/settings", savePayload)
@@ -93,6 +105,50 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	}
 	if !saved.Settings.StaleFollow.Enabled || saved.Settings.StaleFollow.At != "17:30" {
 		t.Fatalf("saved stale_follow = %+v, want enabled fallback 17:30", saved.Settings.StaleFollow)
+	}
+	if !saved.Settings.ProactiveCheckin.Enabled || saved.Settings.ProactiveCheckin.StartAt != "08:30" ||
+		saved.Settings.ProactiveCheckin.EndAt != "21:45" || saved.Settings.ProactiveCheckin.IntervalHours != 2 ||
+		saved.Settings.ProactiveCheckin.Prompt != "Focus on ready OKR items and release blockers." {
+		t.Fatalf("saved proactive_checkin = %+v", saved.Settings.ProactiveCheckin)
+	}
+
+	// 2b) Inverted daytime window or out-of-range interval falls back safely to defaults.
+	invalidWindowPayload := map[string]any{
+		"settings": map[string]any{
+			"router_kind":  "claude",
+			"worker_kind":  "claude",
+			"worker_cwd":   "~",
+			"notify_level": "quiet",
+			"reply_chars":  200,
+			"proactive_checkin": map[string]any{
+				"enabled":        true,
+				"start_at":       "22:00",
+				"end_at":         "09:00",
+				"interval_hours": 99,
+				"prompt":         "Focus on ready OKR items and release blockers.",
+			},
+		},
+	}
+	rec = call("POST", "/api/super/settings", invalidWindowPayload)
+	if rec.Code != 200 {
+		t.Fatalf("invalid window POST = %d: %s", rec.Code, rec.Body.String())
+	}
+	var afterInvalid struct {
+		Settings Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterInvalid); err != nil {
+		t.Fatal(err)
+	}
+	if !afterInvalid.Settings.ProactiveCheckin.Enabled ||
+		afterInvalid.Settings.ProactiveCheckin.StartAt != "09:00" ||
+		afterInvalid.Settings.ProactiveCheckin.EndAt != "22:00" ||
+		afterInvalid.Settings.ProactiveCheckin.IntervalHours != 3 {
+		t.Fatalf("inverted proactive_checkin = %+v, want fallback 09:00-22:00 every 3h", afterInvalid.Settings.ProactiveCheckin)
+	}
+
+	// Restore custom proactive_checkin before legacy client test.
+	if rec = call("POST", "/api/super/settings", savePayload); rec.Code != 200 {
+		t.Fatalf("restore savePayload = %d", rec.Code)
 	}
 
 	// 3) Backwards compatibility: older client omitting routine fields must preserve saved configs.
@@ -125,16 +181,22 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	if !afterLegacy.Settings.StaleFollow.Enabled || afterLegacy.Settings.StaleFollow.At != "17:30" {
 		t.Fatalf("legacy POST clobbered stale_follow: %+v", afterLegacy.Settings.StaleFollow)
 	}
+	if !afterLegacy.Settings.ProactiveCheckin.Enabled || afterLegacy.Settings.ProactiveCheckin.StartAt != "08:30" ||
+		afterLegacy.Settings.ProactiveCheckin.EndAt != "21:45" || afterLegacy.Settings.ProactiveCheckin.IntervalHours != 2 ||
+		afterLegacy.Settings.ProactiveCheckin.Prompt != "Focus on ready OKR items and release blockers." {
+		t.Fatalf("legacy POST clobbered proactive_checkin: %+v", afterLegacy.Settings.ProactiveCheckin)
+	}
 
 	// 4) Explicit disable persists across SQLite flush + reload.
 	disablePayload := map[string]any{
 		"settings": map[string]any{
-			"router_kind":   "claude",
-			"worker_kind":   "claude",
-			"worker_cwd":    "~",
-			"notify_level":  "normal",
-			"reply_chars":   240,
-			"morning_brief": map[string]any{"enabled": false, "at": "08:05"},
+			"router_kind":       "claude",
+			"worker_kind":       "claude",
+			"worker_cwd":        "~",
+			"notify_level":      "normal",
+			"reply_chars":       240,
+			"morning_brief":     map[string]any{"enabled": false, "at": "08:05"},
+			"proactive_checkin": map[string]any{"enabled": false, "start_at": "08:30", "end_at": "21:45", "interval_hours": 2, "prompt": "Focus on ready OKR items and release blockers."},
 		},
 	}
 	if rec = call("POST", "/api/super/settings", disablePayload); rec.Code != 200 {
@@ -145,7 +207,7 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mb, wr, sf := reloaded.Settings.effectiveRoutines()
+	mb, wr, sf, pc := reloaded.Settings.effectiveRoutines()
 	if mb.Enabled || mb.At != "08:05" {
 		t.Fatalf("reloaded morning_brief = %+v, want disabled 08:05", mb)
 	}
@@ -154,6 +216,9 @@ func TestRoutinesSettingsAPIAndBackwardsCompat(t *testing.T) {
 	}
 	if !sf.Enabled || sf.At != "17:30" {
 		t.Fatalf("reloaded stale_follow = %+v, want enabled 17:30", sf)
+	}
+	if pc.Enabled || pc.StartAt != "08:30" || pc.EndAt != "21:45" || pc.IntervalHours != 2 || pc.Prompt != "Focus on ready OKR items and release blockers." {
+		t.Fatalf("reloaded proactive_checkin = %+v, want disabled 08:30-21:45 every 2h", pc)
 	}
 }
 
@@ -620,4 +685,184 @@ func TestMorningWeeklySameSlotMergeAndDedup(t *testing.T) {
 				len(routineTriggers(sp, "routine:morning_brief")), len(routineTriggers(sp, "routine:weekly_review")))
 		}
 	})
+}
+
+func TestProactiveCheckinWindowGateSilenceAndCustomPrompt(t *testing.T) {
+	t.Parallel()
+	loc := time.FixedZone("CST", 8*3600)
+	sp, db, _ := newPendingTestEnv(t)
+
+	okrPath := filepath.Join(sp.memDir(), "okr.md")
+	day1 := time.Date(2026, 12, 3, 10, 0, 0, 0, loc)
+	mustWriteFileWithMod(t, okrPath, "# Goals\n\n## O1 · Quality\n- `[ ]` **Ship mobile perf fix**：触发＝条件已就绪（索引合入后即可开工）。\n", day1.Add(-1*time.Hour))
+
+	// 1) Disabled by default: even inside 09:00-22:00 with a ready OKR item, must do nothing.
+	sp.checkRoutinesAt(context.Background(), day1, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("disabled proactive_checkin unexpectedly triggered: %+v", got)
+	}
+
+	// 2) Enable proactive_checkin (default 09:00-22:00, every 3h); outside daytime window must not evaluate.
+	sp.mu.Lock()
+	sp.st.Settings.ProactiveCheckin = &RoutineConfig{Enabled: true, StartAt: "09:00", EndAt: "22:00", IntervalHours: 3}
+	sp.mu.Unlock()
+
+	sp.checkRoutinesAt(context.Background(), time.Date(2026, 12, 3, 8, 59, 0, 0, loc), nil, false)
+	sp.checkRoutinesAt(context.Background(), time.Date(2026, 12, 3, 22, 1, 0, 0, loc), nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("proactive_checkin fired outside daytime window: %+v", got)
+	}
+	if rs := sp.loadRoutineState(routineProactiveCheckin); !rs.At.IsZero() {
+		t.Fatalf("proactive_checkin should not evaluate outside window, got state %+v", rs)
+	}
+
+	// 3) Empty workspace inside daytime window -> silent skip (0 tokens) and cooldown recorded.
+	_ = os.Remove(okrPath)
+	t0900 := time.Date(2026, 12, 3, 9, 0, 0, 0, loc)
+	sp.checkRoutinesAt(context.Background(), t0900, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("empty workspace triggered proactive_checkin: %+v", got)
+	}
+	if rs := sp.loadRoutineState(routineProactiveCheckin); rs.Outcome != "skipped" || !rs.At.Equal(t0900) {
+		t.Fatalf("expected skipped state at 09:00, got %+v", rs)
+	}
+
+	// 4) Within 3h cooldown (11:30): even if ready OKR appears, does not re-evaluate until >=3h elapsed.
+	mustWriteFileWithMod(t, okrPath, "# Goals\n\n## O1 · Quality\n- `[ ]` **Ship mobile perf fix**：触发＝条件已就绪。\n", time.Date(2026, 12, 3, 10, 30, 0, 0, loc))
+	sp.checkRoutinesAt(context.Background(), time.Date(2026, 12, 3, 11, 30, 0, 0, loc), nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("proactive_checkin bypassed 3h cooldown: %+v", got)
+	}
+
+	// 5) Defer while dreaming without losing the 12:00 sweep.
+	t1200 := time.Date(2026, 12, 3, 12, 0, 0, 0, loc)
+	sp.mu.Lock()
+	sp.dream = &dreamRun{at: t1200.Add(-5 * time.Minute)}
+	sp.mu.Unlock()
+	sp.checkRoutinesAt(context.Background(), t1200, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 0 {
+		t.Fatalf("proactive_checkin fired while dreaming: %+v", got)
+	}
+	sp.mu.Lock()
+	sp.dream = nil
+	sp.mu.Unlock()
+
+	// 6) At 12:00 (3h after 09:00 skip): ready OKR item triggers with generic open-source prompt.
+	sp.checkRoutinesAt(context.Background(), t1200, nil, false)
+	ts := routineTriggers(sp, "routine:proactive_checkin")
+	if len(ts) != 1 {
+		t.Fatalf("expected 1 proactive_checkin trigger at 12:00, got %d", len(ts))
+	}
+	for _, want := range []string{
+		"[Official Routine · Proactive Check-in]",
+		"Ship mobile perf fix",
+		"memory/okr.md",
+		"memory/tasks/*.md",
+		"memory/messages.md",
+		"1–2",
+		"Strict silence rule",
+		"stay strictly silent",
+		"one fixed topic title with no date/time prefix",
+		"anti-duplicate `--opt` rule",
+	} {
+		if !strings.Contains(ts[0].Text, want) {
+			t.Fatalf("proactive_checkin prompt missing %q:\n%s", want, ts[0].Text)
+		}
+	}
+	if ts[0].Source != "system" || ts[0].Thread != mainThread || ts[0].From != "routine:proactive_checkin" {
+		t.Fatalf("unexpected proactive_checkin trigger metadata: %+v", ts[0])
+	}
+
+	// 7) Simulated Hub restart 1h later (13:00) must respect persisted cooldown and NOT double-fire.
+	sp.flush()
+	st2, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := &Super{s: sp.s, db: db, dir: sp.dir, st: st2, subs: map[chan struct{}]bool{}}
+	restarted.checkRoutinesAt(context.Background(), time.Date(2026, 12, 3, 13, 0, 0, 0, loc), nil, false)
+	if got := routineTriggers(restarted, "routine:proactive_checkin"); len(got) != 1 {
+		t.Fatalf("cooldown failed after restart: len=%d, want 1", len(got))
+	}
+
+	// 8) Strict silence / anti-repeat + anti-self-echo at 15:00:
+	//    Collie replied at 12:01, nothing else changed, same OKR item is still ready -> MUST stay silent!
+	sp.mu.Lock()
+	sp.st.Entries = append(sp.st.Entries, &Entry{
+		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
+		Text: "主动参谋建议：可以启动移动端性能修复。", At: t1200.Add(time.Minute),
+	})
+	sp.mu.Unlock()
+	t1500 := time.Date(2026, 12, 3, 15, 0, 0, 0, loc)
+	sp.checkRoutinesAt(context.Background(), t1500, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 1 {
+		t.Fatalf("anti-repeat / anti-self-echo failed at 15:00: len=%d, want 1", len(got))
+	}
+	if rs := sp.loadRoutineState(routineProactiveCheckin); rs.Outcome != "skipped" || !rs.At.Equal(t1500) || !rs.LastTriggeredAt.Equal(t1200) {
+		t.Fatalf("expected silent skip preserving LastTriggeredAt=12:00, got %+v", rs)
+	}
+
+	// 9) At 18:00: a new open task has sat idle >24h -> unseen standing key fires a fresh check-in!
+	t1800 := time.Date(2026, 12, 3, 18, 0, 0, 0, loc)
+	idleTaskPath := filepath.Join(sp.memDir(), "tasks", "api-cleanup.md")
+	mustWriteFileWithMod(t, idleTaskPath, "# API cleanup\n- Remove legacy flags\n", t1800.Add(-30*time.Hour))
+	sp.checkRoutinesAt(context.Background(), t1800, nil, false)
+	ts = routineTriggers(sp, "routine:proactive_checkin")
+	if len(ts) != 2 {
+		t.Fatalf("expected 2nd trigger for newly idle task at 18:00, got %d", len(ts))
+	}
+	if !strings.Contains(ts[1].Text, "api-cleanup.md") {
+		t.Fatalf("18:00 trigger missing idle task name:\n%s", ts[1].Text)
+	}
+
+	// 10) At 21:00: worker completed at 19:30 + custom prompt + custom interval/window!
+	t2100 := time.Date(2026, 12, 3, 21, 0, 0, 0, loc)
+	sp.mu.Lock()
+	sp.st.Settings.ProactiveCheckin = &RoutineConfig{
+		Enabled:       true,
+		StartAt:       "10:00",
+		EndAt:         "21:30",
+		IntervalHours: 2,
+		Prompt:        "Prioritize open PR reviews and release readiness checks.",
+	}
+	sp.st.Workers["release-check"] = &Worker{
+		Name: "release-check", Label: "发布回归", Status: "done", Ended: true,
+		CreatedAt: t1800.Add(30 * time.Minute), ReportAt: t1800.Add(90 * time.Minute),
+	}
+	sp.mu.Unlock()
+	sp.checkRoutinesAt(context.Background(), t2100, nil, false)
+	ts = routineTriggers(sp, "routine:proactive_checkin")
+	if len(ts) != 3 {
+		t.Fatalf("expected 3rd trigger for recent worker completion at 21:00, got %d", len(ts))
+	}
+	for _, want := range []string{
+		"Custom check-in instructions from the human:",
+		"Prioritize open PR reviews and release readiness checks.",
+		"release-check",
+		"Strict silence rule",
+	} {
+		if !strings.Contains(ts[2].Text, want) {
+			t.Fatalf("custom prompt trigger missing %q:\n%s", want, ts[2].Text)
+		}
+	}
+
+	// 11) Next day 09:30 is outside custom start_at 10:00 -> must NOT fire; 10:00 with external collab trigger fires!
+	day2Early := time.Date(2026, 12, 4, 9, 30, 0, 0, loc)
+	sp.mu.Lock()
+	sp.st.Triggers = append(sp.st.Triggers, &Trigger{
+		ID: sp.st.nextID("t"), Source: "github", Thread: "github:org/repo#42",
+		From: "reviewer", Text: "PR review requested changes", At: day2Early.Add(-15 * time.Minute),
+	})
+	sp.mu.Unlock()
+	sp.checkRoutinesAt(context.Background(), day2Early, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 3 {
+		t.Fatalf("custom start_at 10:00 violated at 09:30: len=%d, want 3", len(got))
+	}
+	day2Open := time.Date(2026, 12, 4, 10, 0, 0, 0, loc)
+	sp.checkRoutinesAt(context.Background(), day2Open, nil, false)
+	if got := routineTriggers(sp, "routine:proactive_checkin"); len(got) != 4 {
+		t.Fatalf("expected 4th trigger at custom start_at 10:00 for github collab event, got %d", len(got))
+	} else if !strings.Contains(got[3].Text, "外部协作") {
+		t.Fatalf("collab trigger missing collaboration signal:\n%s", got[3].Text)
+	}
 }

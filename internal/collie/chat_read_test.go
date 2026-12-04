@@ -230,27 +230,27 @@ func TestSuperStateExpandsWindowForOlderLastReadEntryID(t *testing.T) {
 	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
 	srv.sup = sp
 
-	// 1) LastReadEntryID inside tail 200 -> default 200 entries.
+	// 1) LastReadEntryID inside tail 60 -> default 60 entries.
 	st.LastReadEntryID = "e550"
 	v1 := srv.superState(context.Background())
-	if len(v1.Entries) != 200 || v1.Entries[0].ID != "e401" || !v1.Earlier {
-		t.Fatalf("within-200 window = len:%d first:%s earlier:%v, want len:200 first:e401 earlier:true",
+	if len(v1.Entries) != 60 || v1.Entries[0].ID != "e541" || !v1.Earlier {
+		t.Fatalf("within-60 window = len:%d first:%s earlier:%v, want len:60 first:e541 earlier:true",
 			len(v1.Entries), v1.Entries[0].ID, v1.Earlier)
 	}
 
-	// 2) LastReadEntryID earlier than tail 200 (e250) -> expands back to e240..e600 (361 entries, <= 500).
-	st.LastReadEntryID = "e250"
+	// 2) LastReadEntryID earlier than tail 60 (e480) -> expands back to e470..e600 (131 entries, <= 180).
+	st.LastReadEntryID = "e480"
 	v2 := srv.superState(context.Background())
-	if len(v2.Entries) != 361 || v2.Entries[0].ID != "e240" || v2.Entries[len(v2.Entries)-1].ID != "e600" || !v2.Earlier {
-		t.Fatalf("expanded window = len:%d first:%s last:%s earlier:%v, want len:361 first:e240 last:e600 earlier:true",
+	if len(v2.Entries) != 131 || v2.Entries[0].ID != "e470" || v2.Entries[len(v2.Entries)-1].ID != "e600" || !v2.Earlier {
+		t.Fatalf("expanded window = len:%d first:%s last:%s earlier:%v, want len:131 first:e470 last:e600 earlier:true",
 			len(v2.Entries), v2.Entries[0].ID, v2.Entries[len(v2.Entries)-1].ID, v2.Earlier)
 	}
 
-	// 3) LastReadEntryID older than 500 cap (e20) -> capped at 500 entries (e101..e600).
+	// 3) LastReadEntryID older than 180 cap (e20) -> capped at 180 entries (e421..e600).
 	st.LastReadEntryID = "e20"
 	v3 := srv.superState(context.Background())
-	if len(v3.Entries) != 500 || v3.Entries[0].ID != "e101" || v3.Entries[len(v3.Entries)-1].ID != "e600" || !v3.Earlier {
-		t.Fatalf("capped window = len:%d first:%s last:%s earlier:%v, want len:500 first:e101 last:e600 earlier:true",
+	if len(v3.Entries) != 180 || v3.Entries[0].ID != "e421" || v3.Entries[len(v3.Entries)-1].ID != "e600" || !v3.Earlier {
+		t.Fatalf("capped window = len:%d first:%s last:%s earlier:%v, want len:180 first:e421 last:e600 earlier:true",
 			len(v3.Entries), v3.Entries[0].ID, v3.Entries[len(v3.Entries)-1].ID, v3.Earlier)
 	}
 }
@@ -882,7 +882,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.equal(np.classList.contains("attn"), true, "pending pill uses amber .attn");
   assert.equal(np.classList.contains("unread"), false, "pending pill removes .unread");
   assert.equal(np.textContent, "1", "pending pill shows pending count");
-  assert.equal(np.title, "1 条待处理", "pending pill uses unified 待处理 wording");
+  assert.equal(np.title, "1 条待拍板", "pending pill uses unified 待拍板 wording");
 
   // Cross-device read cursor update from server (e.g. Feishu reply) clears non-main sidebar unread pill.
   T.setSup({ router: { status: "idle" }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e12" });

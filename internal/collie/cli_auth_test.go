@@ -1,0 +1,927 @@
+package collie
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	realAgyLoginSelectorScreen = `Welcome to the Antigravity CLI. You are currently not signed in.
+
+Select login method:
+> 1. Google OAuth
+  2. Use a Google Cloud project
+
+  ↑/↓ Navigate · enter Select`
+
+	realAgyOAuthWaitScreen = `⣷  Signing in...Your browser should open automatically. If not:
+https://accounts.google.com/o/oauth2/auth?client_id=example&response_type=code
+(1–20 of 29 lines)
+shift+up/down Navigate`
+
+	realClaudeLoginSelectorScreen = `Let's get started
+
+Select login method:
+❯ 1. Claude account with subscription
+  2. Anthropic Console account`
+
+	realCodexLoginSelectorScreen = `Welcome to Codex
+
+1. Sign in with ChatGPT
+2. Sign in with API key`
+)
+
+func TestDetectCLIAuthWall(t *testing.T) {
+	t.Parallel()
+
+	positives := []struct {
+		name        string
+		screen      string
+		wantWaiting bool
+	}{
+		{
+			name:        "agy login selector",
+			screen:      realAgyLoginSelectorScreen,
+			wantWaiting: false,
+		},
+		{
+			name:        "agy OAuth browser wait",
+			screen:      realAgyOAuthWaitScreen,
+			wantWaiting: true,
+		},
+		{
+			name:        "agy non-interactive stderr auth required",
+			screen:      "Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth?client_id=example",
+			wantWaiting: true,
+		},
+		{
+			name:        "agy models stderr please sign in",
+			screen:      "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.",
+			wantWaiting: false,
+		},
+		{
+			name:        "claude TUI login selector",
+			screen:      realClaudeLoginSelectorScreen,
+			wantWaiting: false,
+		},
+		{
+			name:        "claude slash login hint",
+			screen:      "Not logged in · Please run /login",
+			wantWaiting: false,
+		},
+		{
+			name:        "codex TUI login selector",
+			screen:      realCodexLoginSelectorScreen,
+			wantWaiting: false,
+		},
+		{
+			name:        "cursor-agent login hint",
+			screen:      "Not logged in. Run 'cursor-agent login' to continue.",
+			wantWaiting: false,
+		},
+	}
+	for _, tc := range positives {
+		tc := tc
+		t.Run("positive/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			wall, ok := detectCLIAuthWall(tc.screen)
+			if !ok {
+				t.Fatalf("detectCLIAuthWall(%q) = false, want true", tc.name)
+			}
+			if wall.Waiting != tc.wantWaiting {
+				t.Fatalf("detectCLIAuthWall(%q) waiting=%v, want %v (reason=%q)", tc.name, wall.Waiting, tc.wantWaiting, wall.Reason)
+			}
+			if strings.TrimSpace(wall.Reason) == "" {
+				t.Fatalf("detectCLIAuthWall(%q) returned empty reason", tc.name)
+			}
+		})
+	}
+
+	negatives := []struct {
+		name   string
+		screen string
+	}{
+		{
+			name: "ordinary tool approval",
+			screen: `This command requires approval:
+  rm -rf build/
+Do you want to proceed?
+> 1. Yes
+  2. No`,
+		},
+		{
+			name: "folder trust prompt",
+			screen: `Do you trust the contents of this project?
+/home/user/repo
+> 1. Yes, trust this folder
+  2. No, exit`,
+		},
+		{
+			name: "assistant reply discussing OAuth and agy login",
+			screen: `⏺ To sign in to Antigravity, run agy in your terminal and pick Google OAuth.
+❯ `,
+		},
+		{
+			name: "tool output reading auth test fixtures",
+			screen: `• Ran git diff internal/collie/cli_auth_test.go
+  │ +Welcome to the Antigravity CLI. You are currently not signed in.
+  │ +Select login method:
+  │ +> 1. Google OAuth
+  └ exit 0
+❯ `,
+		},
+		{
+			name:   "code listing with line numbers",
+			screen: "12: Welcome to the Antigravity CLI. You are currently not signed in.\n13: Select login method:\n14: > 1. Google OAuth",
+		},
+		{
+			name:   "json tool stdout",
+			screen: `{"error": "not signed in", "hint": "Select login method: Google OAuth"}`,
+		},
+	}
+	for _, tc := range negatives {
+		tc := tc
+		t.Run("negative/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if wall, ok := detectCLIAuthWall(tc.screen); ok {
+				t.Fatalf("detectCLIAuthWall(%q) false-positived: %+v", tc.name, wall)
+			}
+		})
+	}
+}
+
+type cliAuthMockHerdr struct {
+	mu          sync.Mutex
+	nextWS      int
+	panes       map[string]*workerErrMockPane
+	closedWS    []string
+	sentKeys    []string
+	prompts     []string
+	startCalls  int
+	startMode   string // "ok" | "block" | "not_ready"
+	startScreen string
+	startDone   chan struct{}
+}
+
+func newCLIAuthMockHerdr() *cliAuthMockHerdr {
+	return &cliAuthMockHerdr{
+		panes:     map[string]*workerErrMockPane{},
+		startMode: "ok",
+	}
+}
+
+func (m *cliAuthMockHerdr) conn() *herdrConn {
+	return &herdrConn{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				line, err := bufio.NewReader(c2).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID     string         `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				_ = json.Unmarshal(line, &req)
+				res, herr := m.handle(ctx, req.Method, req.Params)
+				env := map[string]any{"id": req.ID}
+				if herr != nil {
+					if he, ok := herr.(*HerdrError); ok {
+						env["error"] = he
+					} else {
+						return
+					}
+				} else {
+					env["result"] = res
+				}
+				b, _ := json.Marshal(env)
+				_, _ = c2.Write(append(b, '\n'))
+			}()
+			return c1, nil
+		},
+	}
+}
+
+func (m *cliAuthMockHerdr) handle(ctx context.Context, method string, params map[string]any) (any, error) {
+	switch method {
+	case "workspace.create":
+		m.mu.Lock()
+		m.nextWS++
+		wsID := fmt.Sprintf("ws%d", m.nextWS)
+		paneID := wsID + ":p1"
+		cwd, _ := params["cwd"].(string)
+		m.panes[paneID] = &workerErrMockPane{
+			paneID: paneID,
+			wsID:   wsID,
+			cwd:    cwd,
+			status: "starting",
+			screen: m.startScreen,
+		}
+		m.mu.Unlock()
+		return map[string]any{
+			"workspace": map[string]any{"workspace_id": wsID},
+			"root_pane": map[string]any{"pane_id": paneID, "workspace_id": wsID},
+		}, nil
+
+	case "agent.start":
+		m.mu.Lock()
+		m.startCalls++
+		paneID, _ := params["pane_id"].(string)
+		name, _ := params["name"].(string)
+		kind, _ := params["kind"].(string)
+		mode := m.startMode
+		screen := m.startScreen
+		if p := m.panes[paneID]; p != nil {
+			p.name = name
+			p.kind = kind
+			p.screen = screen
+			if mode == "ok" {
+				p.status = "idle"
+			} else {
+				p.status = "blocked"
+			}
+		}
+		doneCh := m.startDone
+		m.mu.Unlock()
+		switch mode {
+		case "block":
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(10 * time.Second):
+				return nil, &HerdrError{Code: "agent_not_ready", Message: "timed out waiting for agent"}
+			}
+		case "not_ready":
+			if doneCh != nil {
+				select {
+				case <-doneCh:
+				default:
+				}
+			}
+			return nil, &HerdrError{Code: "agent_not_ready", Message: "agent not ready"}
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+
+	case "workspace.close":
+		wsID, _ := params["workspace_id"].(string)
+		m.mu.Lock()
+		m.closedWS = append(m.closedWS, wsID)
+		for pid, p := range m.panes {
+			if p.wsID == wsID {
+				delete(m.panes, pid)
+			}
+		}
+		m.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+
+	case "workspace.list":
+		m.mu.Lock()
+		wss := make([]map[string]any, 0, len(m.panes))
+		for _, p := range m.panes {
+			label := p.name
+			if p.name == routerName {
+				label = routerLabel
+			}
+			wss = append(wss, map[string]any{"workspace_id": p.wsID, "label": label})
+		}
+		m.mu.Unlock()
+		return map[string]any{"workspaces": wss}, nil
+
+	case "agent.list":
+		m.mu.Lock()
+		as := make([]map[string]any, 0, len(m.panes))
+		for _, p := range m.panes {
+			if p.name == "" {
+				continue
+			}
+			as = append(as, map[string]any{
+				"name":              p.name,
+				"pane_id":           p.paneID,
+				"workspace_id":      p.wsID,
+				"agent":             p.kind,
+				"agent_status":      p.status,
+				"cwd":               p.cwd,
+				"interactive_ready": p.status == "idle" || p.status == "done",
+			})
+		}
+		m.mu.Unlock()
+		return map[string]any{"agents": as}, nil
+
+	case "pane.get":
+		pid, _ := params["pane_id"].(string)
+		m.mu.Lock()
+		p := m.panes[pid]
+		m.mu.Unlock()
+		if p == nil {
+			return nil, &HerdrError{Code: "pane_not_found", Message: "not found"}
+		}
+		return map[string]any{"pane": map[string]any{"pane_id": p.paneID, "workspace_id": p.wsID}}, nil
+
+	case "pane.read":
+		pid, _ := params["pane_id"].(string)
+		m.mu.Lock()
+		p := m.panes[pid]
+		var txt string
+		if p != nil {
+			txt = p.screen
+		}
+		m.mu.Unlock()
+		if p == nil {
+			return nil, &HerdrError{Code: "pane_not_found", Message: "not found"}
+		}
+		return map[string]any{"read": map[string]any{"text": txt, "revision": 1}}, nil
+
+	case "pane.send_keys":
+		m.mu.Lock()
+		if ks, ok := params["keys"].([]any); ok {
+			for _, k := range ks {
+				m.sentKeys = append(m.sentKeys, fmt.Sprint(k))
+			}
+		}
+		m.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+
+	case "agent.prompt":
+		text, _ := params["text"].(string)
+		m.mu.Lock()
+		m.prompts = append(m.prompts, text)
+		m.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+
+	default:
+		return map[string]any{"ok": true}, nil
+	}
+}
+
+func newCLIAuthTestSuper(t *testing.T, mock *cliAuthMockHerdr, kind string) (*Server, *Super) {
+	t.Helper()
+	dir := t.TempDir()
+	// Provide fake executables in <home>/.local/bin so tests pass even on hosts
+	// where agy/claude/codex are not installed globally.
+	binDir := filepath.Join(dir, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin: %v", err)
+	}
+	for _, b := range []string{"agy", "claude", "codex"} {
+		if err := os.WriteFile(filepath.Join(binDir, b), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", b, err)
+		}
+	}
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	h := newHerdr(filepath.Join(dir, "unused.sock"), "test-hub", dir)
+	h.local.conn = mock.conn()
+	srv := &Server{
+		token:                 "cli-auth-test-tok",
+		home:                  dir,
+		herdr:                 h,
+		engineLookup:          engineTestLookup("agy", "claude", "codex"),
+		authWatchInitialDelay: 25 * time.Millisecond,
+		authWatchPollInterval: 25 * time.Millisecond,
+	}
+	st := defaultState(dir)
+	st.Settings.RouterKind = kind
+	st.Settings.WorkerKind = kind
+	sp := &Super{
+		s:                      srv,
+		db:                     db,
+		bin:                    "collie",
+		dir:                    dir,
+		st:                     st,
+		subs:                   map[chan struct{}]bool{},
+		lastScreen:             map[string]screenMark{},
+		routerDebounceDisabled: true, // auth-wall recovery tests drive immediate synchronous tick() steps
+	}
+	srv.sup = sp
+	t.Cleanup(sp.cancelRouterRetry)
+	t.Cleanup(sp.cancelAllWorkerRetries)
+	return srv, sp
+}
+
+func TestStartAgentAbortsEarlyOnCLIAuthWall(t *testing.T) {
+	t.Parallel()
+	mock := newCLIAuthMockHerdr()
+	mock.startMode = "block"
+	mock.startScreen = realAgyLoginSelectorScreen
+	srv, _ := newCLIAuthTestSuper(t, mock, "antigravity")
+
+	start := time.Now()
+	paneID, wsID, err := srv.startAgent(context.Background(), "", "agy", routerName, srv.home, routerLabel, nil)
+	elapsed := time.Since(start)
+
+	var authErr *CLIAuthRequiredError
+	if !errors.As(err, &authErr) {
+		t.Fatalf("startAgent err = %v, want *CLIAuthRequiredError", err)
+	}
+	if paneID == "" || wsID == "" {
+		t.Fatalf("expected paneID and wsID for cleanup, got pane=%q ws=%q", paneID, wsID)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("startAgent took %v on CLI auth wall, want fast abort < 2s", elapsed)
+	}
+	if !strings.Contains(authErr.Error(), "not signed in") {
+		t.Fatalf("authErr.Error() = %q, want 'not signed in'", authErr.Error())
+	}
+}
+
+func TestRouterAuthWallStopsRespawnLoopAndRecoversOnRestart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	mock := newCLIAuthMockHerdr()
+	mock.startMode = "block"
+	mock.startScreen = realAgyLoginSelectorScreen
+	_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+
+	// Queue a human chat message.
+	trig := sp.Ingest("chat", mainThread, "you", "hello collie", "", "", "e1")
+
+	// First tick tries to wake the router -> hits unauth agy -> aborts fast,
+	// closes stuck workspace, sets routerErr(code=auth, reason=not_signed_in),
+	// posts one clear notice, and leaves the human trigger queued.
+	sp.tick(ctx)
+	waitRouterLaunchSettled(t, sp)
+
+	sp.mu.Lock()
+	rErr := sp.routerErr
+	entries := append([]*Entry(nil), sp.st.Entries...)
+	trigStatus := trig.Status
+	sp.mu.Unlock()
+
+	if rErr == nil || rErr.Code != "auth" || rErr.Reason != "not_signed_in" || rErr.Kind != "antigravity" || rErr.LoginCmd != "agy" {
+		t.Fatalf("routerErr = %+v, want code=auth reason=not_signed_in kind=antigravity login_cmd=agy", rErr)
+	}
+	if trigStatus != "queued" {
+		t.Fatalf("human trigger status = %q, want queued until user signs in", trigStatus)
+	}
+	if len(entries) != 1 || entries[0].Tone != "error" || !strings.Contains(entries[0].Text, "你已登录 Collie，但底层 Antigravity CLI（agy）尚未登录") || !strings.Contains(entries[0].Text, "运行 agy") {
+		t.Fatalf("unexpected main-chat entries: %+v", entries)
+	}
+	mock.mu.Lock()
+	closedCount := len(mock.closedWS)
+	firstStarts := mock.startCalls
+	livePanes := len(mock.panes)
+	mock.mu.Unlock()
+	if closedCount == 0 || livePanes != 0 {
+		t.Fatalf("stuck unauth router workspace must be closed: closed=%d live=%d", closedCount, livePanes)
+	}
+
+	// Simulate >45s passing and multiple ticks: MUST NOT respawn unauth router in a loop.
+	sp.mu.Lock()
+	sp.routerLaunchAt = time.Now().Add(-2 * time.Minute)
+	sp.mu.Unlock()
+	sp.tick(ctx)
+	sp.tick(ctx)
+	waitRouterLaunchSettled(t, sp)
+
+	mock.mu.Lock()
+	afterLoopStarts := mock.startCalls
+	mock.mu.Unlock()
+	if afterLoopStarts != firstStarts {
+		t.Fatalf("tick respawned unauth router automatically (%d -> %d); expected pause until explicit retry", firstStarts, afterLoopStarts)
+	}
+
+	// User finishes `agy` sign-in in terminal and clicks "我已登录，重试" (RestartRouter).
+	mock.mu.Lock()
+	mock.startMode = "ok"
+	mock.startScreen = "❯ "
+	mock.mu.Unlock()
+
+	if err := sp.RestartRouter(ctx); err != nil {
+		t.Fatalf("RestartRouter: %v", err)
+	}
+	waitRouterLaunchSettled(t, sp)
+
+	// Next tick delivers the queued message to the freshly signed-in router.
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	recoveredErr := sp.routerErr
+	trigStatusAfter := trig.Status
+	sp.mu.Unlock()
+	if recoveredErr != nil {
+		t.Fatalf("routerErr after signed-in RestartRouter = %+v, want nil", recoveredErr)
+	}
+	if trigStatusAfter != "delivered" {
+		t.Fatalf("queued human message status after recovery = %q, want delivered", trigStatusAfter)
+	}
+}
+
+func TestRouterBlockedAndWorkingOAuthCaughtWithoutEscLoop(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("blocked router on Select login method closes cleanly", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws1:p1"] = &workerErrMockPane{
+			name:   routerName,
+			paneID: "ws1:p1",
+			wsID:   "ws1",
+			kind:   "agy",
+			status: "blocked",
+			screen: realAgyLoginSelectorScreen,
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		rErr := sp.routerErr
+		sp.mu.Unlock()
+		if rErr == nil || rErr.Code != "auth" || rErr.Reason != "not_signed_in" {
+			t.Fatalf("routerErr = %+v, want auth/not_signed_in", rErr)
+		}
+		mock.mu.Lock()
+		live := len(mock.panes)
+		mock.mu.Unlock()
+		if live != 0 {
+			t.Fatalf("expected login-walled router pane to be closed, live=%d", live)
+		}
+	})
+
+	t.Run("working router stuck on OAuth Signing in stops immediately without Esc loop", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws1:p1"] = &workerErrMockPane{
+			name:   routerName,
+			paneID: "ws1:p1",
+			wsID:   "ws1",
+			kind:   "agy",
+			status: "working",
+			screen: realAgyOAuthWaitScreen,
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		rErr := sp.routerErr
+		sp.mu.Unlock()
+		if rErr == nil || rErr.Code != "auth" || rErr.Reason != "not_signed_in" {
+			t.Fatalf("routerErr = %+v, want auth/not_signed_in on OAuth wait", rErr)
+		}
+		mock.mu.Lock()
+		keys := append([]string(nil), mock.sentKeys...)
+		prompts := append([]string(nil), mock.prompts...)
+		live := len(mock.panes)
+		mock.mu.Unlock()
+		if len(keys) != 0 || len(prompts) != 0 {
+			t.Fatalf("OAuth wait must not trigger Esc/retry loop: keys=%v prompts=%v", keys, prompts)
+		}
+		if live != 0 {
+			t.Fatalf("expected stuck OAuth router pane to be closed, live=%d", live)
+		}
+	})
+}
+
+func TestWorkerCLIAuthWallFailsCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("Spawn aborts early on agy login wall and closes workspace cleanly", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.startMode = "block"
+		mock.startScreen = realAgyLoginSelectorScreen
+		srv, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+
+		w, started, err := sp.Spawn("antigravity", srv.home, "inspect auth", mainThread, "agy-unauth", "Inspect auth", routerName, "", "", "", false, "")
+		if err != nil {
+			t.Fatalf("Spawn setup err: %v", err)
+		}
+		select {
+		case serr := <-started:
+			var authErr *CLIAuthRequiredError
+			if !errors.As(serr, &authErr) {
+				t.Fatalf("Spawn started err = %v, want *CLIAuthRequiredError", serr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Spawn did not abort early on CLI auth wall within 3s")
+		}
+		sp.mu.Lock()
+		status, ended, startupFailed, lastErr := w.Status, w.Ended, w.StartupFailed, w.LastError
+		sp.mu.Unlock()
+		if status != "failed" || !ended || !startupFailed {
+			t.Fatalf("Spawn worker state = status=%q ended=%v startupFailed=%v, want failed/true/true", status, ended, startupFailed)
+		}
+		if !strings.Contains(lastErr, "底层 Antigravity CLI（agy）尚未登录") || !strings.Contains(lastErr, "运行 agy") {
+			t.Fatalf("Spawn worker LastError = %q, want clear agy login hint", lastErr)
+		}
+		mock.mu.Lock()
+		live := len(mock.panes)
+		closed := len(mock.closedWS)
+		mock.mu.Unlock()
+		if live != 0 || closed == 0 {
+			t.Fatalf("Spawn must close login-walled worker workspace: live=%d closed=%d", live, closed)
+		}
+	})
+
+	t.Run("workerSettled blocked on claude login selector fails without collie answer", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws2:p1"] = &workerErrMockPane{
+			name:   "claude-1",
+			paneID: "ws2:p1",
+			wsID:   "ws2",
+			kind:   "claude",
+			status: "blocked",
+			screen: realClaudeLoginSelectorScreen,
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "claude")
+		w := &Worker{
+			Name:        "claude-1",
+			Kind:        "claude",
+			Thread:      mainThread,
+			PaneID:      "ws2:p1",
+			WorkspaceID: "ws2",
+			Status:      "blocked",
+		}
+		sp.mu.Lock()
+		sp.st.Workers[w.Name] = w
+		sp.mu.Unlock()
+
+		sp.workerSettled(ctx, w, true, "blocked", time.Now(), false, false)
+
+		sp.mu.Lock()
+		status := w.Status
+		ended := w.Ended
+		lastErr := w.LastError
+		triggers := append([]*Trigger(nil), sp.st.Triggers...)
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		sp.mu.Unlock()
+
+		if status != "error" || !ended {
+			t.Fatalf("worker status=%q ended=%v, want error/true", status, ended)
+		}
+		if !strings.Contains(lastErr, "底层 Claude Code CLI（claude）尚未登录") || !strings.Contains(lastErr, "claude auth login") {
+			t.Fatalf("worker LastError = %q, want clear CLI login hint", lastErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("must not emit raw '等你确认' entry on CLI login wall, got %+v", entries)
+		}
+		if len(triggers) != 1 || strings.Contains(triggers[0].Text, "collie answer") || !strings.Contains(triggers[0].Text, "claude auth login") {
+			t.Fatalf("unexpected router trigger for auth-failed worker: %+v", triggers)
+		}
+		mock.mu.Lock()
+		live := len(mock.panes)
+		mock.mu.Unlock()
+		if live != 0 {
+			t.Fatalf("stuck login-walled worker workspace must be closed, live=%d", live)
+		}
+	})
+
+	t.Run("watchdog catches working worker stuck on agy OAuth wait immediately", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws3:p1"] = &workerErrMockPane{
+			name:   "agy-1",
+			paneID: "ws3:p1",
+			wsID:   "ws3",
+			kind:   "agy",
+			status: "working",
+			screen: realAgyOAuthWaitScreen,
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		w := &Worker{
+			Name:        "agy-1",
+			Kind:        "antigravity",
+			Thread:      mainThread,
+			PaneID:      "ws3:p1",
+			WorkspaceID: "ws3",
+			Status:      "working",
+		}
+		sp.mu.Lock()
+		sp.st.Workers[w.Name] = w
+		sp.mu.Unlock()
+
+		live := map[string]liveAgent{
+			"agy-1": {Name: "agy-1", Pane: "ws3:p1", Kind: "agy", Status: "working"},
+		}
+		sp.watchdog(ctx, live, false, false)
+
+		sp.mu.Lock()
+		status, ended, lastErr := w.Status, w.Ended, w.LastError
+		sp.mu.Unlock()
+		if status != "error" || !ended || !strings.Contains(lastErr, "运行 agy") {
+			t.Fatalf("worker after OAuth watchdog = status=%q ended=%v err=%q", status, ended, lastErr)
+		}
+	})
+}
+
+func TestParseAgyUsageOutputUnauthenticated(t *testing.T) {
+	t.Parallel()
+	q := parseAgyUsageOutput(nil, "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n", 1, "2026-12-03T00:00:00Z")
+	if q.Status != "degraded" || q.Plan != "未登录" || !strings.Contains(q.Note, "agy") {
+		t.Fatalf("parseAgyUsageOutput unauth = %+v, want degraded/未登录 with agy hint", q)
+	}
+}
+
+func TestWebCLIAuthNoticeAndSuperAskNodeMatrix(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
+const demoApp = fs.readFileSync("docs/demo/app.js", "utf8");
+const demoCSS = fs.readFileSync("docs/demo/app.css", "utf8");
+const demoI18n = fs.readFileSync("docs/demo/i18n.js", "utf8");
+
+assert.ok(demoApp.includes("function renderRouterAuthNotice("), "demo app.js must sync renderRouterAuthNotice");
+assert.ok(demoCSS.includes(".router-auth-note {"), "demo app.css must sync .router-auth-note");
+assert.ok(demoI18n.includes('"collie.authNotice.titleNotSignedIn"'), "demo i18n.js must sync authNotice keys");
+assert.ok(cssSrc.includes(".router-auth-note .ra-copy:is([data-copied], [data-failed]) + .ra-copy-tip { opacity: 1; }"), "copy tip must toggle via opacity");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => c && set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+    contains: (c) => set.has(c),
+    toString: () => [...set].join(" "),
+  };
+}
+function makeEl(id = "") {
+  const attrs = new Map();
+  const el = {
+    id, tagName: "DIV", value: "", textContent: "", innerHTML: "",
+    hidden: false, disabled: false, checked: false, open: false, inert: false, tabIndex: 0,
+    className: "", title: "", dataset: {}, classList: makeClassList(), children: [],
+    selectedOptions: [], options: [], scrollTop: 0, scrollHeight: 1200, clientHeight: 600,
+    scrollWidth: 400, clientWidth: 400, offsetWidth: 400, offsetHeight: 98, _qs: {},
+    style: { setProperty() {}, getPropertyValue() { return ""; }, removeProperty() {} },
+    addEventListener() {}, removeEventListener() {},
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    toggleAttribute(k, f) { const on = f === undefined ? !attrs.has(k) : !!f; if (on) attrs.set(k, ""); else attrs.delete(k); return on; },
+    closest() { return null; }, contains() { return false; },
+    querySelector(sel) { if (el._qs[sel]) return el._qs[sel]; const c = makeEl(id + ":" + sel); el._qs[sel] = c; return c; },
+    querySelectorAll() { return []; },
+    focus() {}, blur() {}, click() {}, scrollIntoView() {}, after() {},
+    appendChild(c) { el.children.push(c); return c; }, append(...cs) { el.children.push(...cs); }, remove() {},
+    showModal() { el.open = true; }, close() { el.open = false; },
+    getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
+  };
+  return el;
+}
+const els = new Map();
+const getEl = (s) => {
+  const k = String(s || "");
+  if (!els.has(k)) {
+    const el = makeEl(k);
+    el.parentElement = makeEl(k + ":parent");
+    els.set(k, el);
+  }
+  return els.get(k);
+};
+const ls = new Map();
+const doc = {
+  documentElement: makeEl("html"), body: makeEl("body"), hidden: false, title: "",
+  activeElement: null,
+  querySelector: (s) => getEl(s), querySelectorAll: () => [], getElementById: (id) => getEl("#" + id),
+  addEventListener() {}, removeEventListener() {},
+  createElement: (tag) => { const e = makeEl(); e.tagName = String(tag).toUpperCase(); return e; },
+};
+const sandbox = {
+  console, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
+  Promise, URL, URLSearchParams, Map, Set, WeakMap, Date, Math, JSON, RegExp, Error, Object, Array, Number, String, Boolean, Proxy,
+  Intl, Blob, Uint8Array, TextEncoder, TextDecoder, atob, AbortController,
+  isSecureContext: true, innerWidth: 1440, innerHeight: 900,
+  visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
+  navigator: { language: "zh-CN", languages: ["zh-CN"], platform: "Linux", userAgent: "Mozilla/5.0", maxTouchPoints: 0, clipboard: { writeText: async () => {}, readText: async () => "" } },
+  localStorage: { getItem: (k) => (ls.has(k) ? ls.get(k) : null), setItem: (k, v) => ls.set(k, String(v)), removeItem: (k) => ls.delete(k) },
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  location: { hash: "#/collie", href: "http://127.0.0.1:7788/#/collie", origin: "http://127.0.0.1:7788", pathname: "/", search: "" },
+  history: { state: null, replaceState() {}, pushState() {}, back() {} },
+  fetch: async () => {
+    const obj = { ok: true, agents: [], shells: [], machines: [], router: { status: "idle", alive: true }, workers: [], entries: [], pending: [], models: [], efforts: [] };
+    return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(obj), json: async () => obj };
+  },
+  document: doc,
+  crypto: { randomUUID: () => "cli-auth-test-uuid" },
+  CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+  Event: class Event { constructor(type) { this.type = type; } },
+  addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+  requestAnimationFrame: (fn) => { fn(Date.now()); return 1; }, cancelAnimationFrame() {},
+  performance: { now: () => Date.now() },
+  CSS: { escape: (s) => String(s), supports: () => true },
+  ResizeObserver: class { observe() {} disconnect() {} },
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  MutationObserver: class { observe() {} disconnect() {} },
+  HTMLElement: { prototype: {} },
+  HTMLDialogElement: { prototype: {} },
+  EventSource: class { addEventListener() {} close() {} },
+  Notification: { permission: "denied" },
+};
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+sandbox.globalThis = sandbox;
+
+const ctx = vm.createContext(sandbox);
+vm.runInContext(i18nSrc, ctx);
+const instrumented = appSrc.replace(
+  /\n\}\)\(\);\s*$/,
+  "\n  globalThis.__cliAuthTest = { renderRouterAuthNotice, chpHeadState, resolveSuperBusy, superAskHTML, onbRenderFail, onb, setSup: (s) => { sup = normSup(s); }, locEv };\n})();\n"
+);
+vm.runInContext(instrumented, ctx);
+const T = sandbox.__cliAuthTest;
+const I18N = sandbox.CollieI18n;
+
+const agyAuthRouter = {
+  alive: false,
+  status: "asleep",
+  kind: "agy",
+  error: {
+    code: "auth",
+    reason: "not_signed_in",
+    kind: "antigravity",
+    login_cmd: "agy",
+    detail: "Welcome to the Antigravity CLI. You are currently not signed in.",
+    at: "2026-12-03T12:00:00Z",
+  },
+};
+
+// 1. ZH main-chat auth notice, header state, busy suppression, and superAskHTML.
+I18N.setLang("zh");
+T.setSup({ router: agyAuthRouter, entries: [{ id: "e1", role: "user", text: "你好", at: "2026-12-03T12:00:00Z" }], workers: [] });
+
+const zhNotice = T.renderRouterAuthNotice(agyAuthRouter);
+assert.ok(zhNotice.includes("你已登录 Collie，但底层 Antigravity CLI（agy）尚未登录"), "zh notice must distinguish Collie vs agy CLI");
+assert.ok(zhNotice.includes('<code class="ask-login-cmd">agy</code>'), "zh notice must show verified bare agy cmd");
+assert.ok(!zhNotice.includes("agy auth login"), "zh notice must not show broken agy auth login");
+assert.ok(zhNotice.includes('data-act="copy-cli-cmd"') && zhNotice.includes('role="status"'), "zh notice must provide accessible copy button + external status region");
+assert.ok(zhNotice.includes('data-act="login-retry"') && zhNotice.includes("我已登录，重试"), "zh notice must include retry button");
+assert.ok(zhNotice.includes('data-act="open-engine-pop"') && zhNotice.includes("切换引擎"), "zh notice must include switch engine button");
+
+const zhHead = T.chpHeadState(agyAuthRouter);
+assert.equal(zhHead.dot, "blocked");
+assert.equal(zhHead.human, "底层引擎待登录");
+
+assert.equal(T.resolveSuperBusy(agyAuthRouter, [{ id: "e1", role: "user", text: "你好" }], { immediate: true }), null,
+  "resolveSuperBusy must return null when stopped on auth error");
+
+const zhAsk = T.superAskHTML(
+  { question: "Welcome to the Antigravity CLI. You are currently not signed in.\nSelect login method:", choices: [{ text: "1", label: "Google OAuth", current: true }] },
+  { name: "collie", kind: "agy", pane_id: "w1:p1" }
+);
+assert.ok(zhAsk.includes("Antigravity CLI") && zhAsk.includes("底层引擎待登录（非 Collie 本身）"), "superAskHTML must clarify router login card");
+assert.ok(zhAsk.includes("ask-login-hint") && zhAsk.includes('data-act="login-retry"'), "superAskHTML must include loginAuthHintHTML + retry button");
+
+// Verify claude & codex command mapping too.
+const claudeNotice = T.renderRouterAuthNotice({ alive: false, status: "asleep", kind: "claude", error: { code: "auth", reason: "not_signed_in", kind: "claude" } });
+assert.ok(claudeNotice.includes('<code class="ask-login-cmd">claude auth login</code>'), "claude notice uses claude auth login");
+const codexNotice = T.renderRouterAuthNotice({ alive: false, status: "asleep", kind: "codex", error: { code: "auth", reason: "not_signed_in", kind: "codex" } });
+assert.ok(codexNotice.includes('<code class="ask-login-cmd">codex login</code>'), "codex notice uses codex login");
+
+// 2. EN parity + localizeEventText.
+I18N.setLang("en");
+const enNotice = T.renderRouterAuthNotice(agyAuthRouter);
+assert.ok(enNotice.includes("You&#39;re signed in to Collie, but the underlying Antigravity CLI (agy) isn&#39;t signed in"), "en notice distinguishes Collie vs agy CLI");
+assert.ok(enNotice.includes("Signed in — Retry") && enNotice.includes("Switch engine"), "en actions localized");
+const enHead = T.chpHeadState(agyAuthRouter);
+assert.equal(enHead.human, "CLI sign-in needed");
+const enEvent = T.locEv("你已登录 Collie，但底层 Antigravity CLI（agy）尚未登录：请在终端运行 agy 完成登录，再点「我已登录，重试」，或在左上角切换其他引擎");
+assert.ok(enEvent.includes("You're signed in to Collie") && enEvent.includes("underlying Antigravity CLI (agy)") && enEvent.includes("agy"), "en localizeEventText translates CLI auth notice");
+
+// 3. Style A onboarding not_signed_in variant.
+I18N.setLang("zh");
+T.onb.data = { current: "antigravity", clis: [], engines: [{ kind: "antigravity", label: "Antigravity" }, { kind: "claude", label: "Claude Code" }], error: agyAuthRouter.error };
+const zhOnb = T.onbRenderFail("");
+assert.ok(zhOnb.includes("底层引擎未登录") && zhOnb.includes("底层 Antigravity CLI 尚未登录") && zhOnb.includes('<code class="tech-cmd">agy</code>'), "zh onboarding not_signed_in copy");
+I18N.setLang("en");
+const enOnb = T.onbRenderFail("");
+assert.ok(enOnb.includes("CLI not signed in") && enOnb.includes("Underlying Antigravity CLI isn&#39;t signed in") && enOnb.includes('<code class="tech-cmd">agy</code>'), "en onboarding not_signed_in copy");
+`
+	cmd := exec.Command("node", "-e", script)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node CLI auth matrix failed: %v\n%s", err, string(out))
+	}
+}

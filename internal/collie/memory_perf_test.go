@@ -351,7 +351,7 @@ const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 // 1) CSS containment contracts: off-screen archive lists use content-visibility: auto with fallback
-assert.match(cssSrc, /\.mem-done-list > \.mem-paper-row\s*\{[\s\S]*?content-visibility:\s*auto;[\s\S]*?contain-intrinsic-block-size:\s*auto\s+\d+px;/,
+assert.match(cssSrc, /\.mem-done-blist > \.mem-fold\s*\{[\s\S]*?content-visibility:\s*auto;[\s\S]*?contain-intrinsic-block-size:\s*auto\s+\d+px;/,
   "archive done list items must use content-visibility: auto with contain-intrinsic-block-size");
 assert.match(cssSrc, /@supports not \(content-visibility:\s*auto\)\s*\{[\s\S]*?contain:\s*layout style paint;/,
   "archive containment must include @supports fallback");
@@ -553,7 +553,7 @@ const t0 = Date.now();
 const memRes = T.renderMemoryHTML({ dir: "~/.collie", up_front: 200, messages: 0, loaded: 200, budget: 10240, files: bigFiles, dreams: [] }, "");
 const elapsed = Date.now() - t0;
 assert.equal((memRes.html.match(/<textarea/g) || []).length, 0, "idle memory view must create 0 eager textareas");
-assert.ok(!memRes.html.includes('class="mem-reader-prose"'), "idle memory stream must defer full markdown rendering until opened in reader");
+assert.ok(memRes.html.includes('data-mem-lazy="1"'), "collapsed memory cards must defer markdown body via data-mem-lazy");
 assert.ok(elapsed < 150, "rendering 350 files with 400 workers must stay fast, took " + elapsed + "ms");
 
 // Fast O(|text|) crew matcher matches exact word/hyphen boundary and rejects substring collisions
@@ -564,7 +564,7 @@ assert.ok(!crewHtml.includes("worker-010"), "crew matcher must respect word/hyph
 // Summary mode with done_count > 0 and no inline done files renders lightweight lazy done fold
 const sumRes = T.renderMemoryHTML({ dir: "~/.collie", summary_mode: true, done_count: 350, up_front: 200, messages: 0, loaded: 200, budget: 10240, files: bigFiles.slice(0, 2), dreams: [] }, "");
 assert.ok(sumRes.html.includes('data-done-lazy="1"'), "summary mode must render lazy done section");
-assert.ok(sumRes.html.includes("(350)"), "lazy done section must show accurate archive count");
+assert.ok(sumRes.html.includes("350 件"), "lazy done section must show accurate archive count");
 
 // 3) Timers lazy ended section, #t17774 hierarchy order + collapsible recommended fold & Inbox 40-row pagination
 const tmHtml = T.timersHTML([{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }], { endedCount: 120, endedHasMore: true, endedList: [], endedLoaded: false });
@@ -577,10 +577,10 @@ assert.ok(tmHtml.indexOf('class="tm-custom-title"') < tmHtml.indexOf('id="tm-rec
 assert.ok(tmHtml.indexOf('id="tm-recommended"') < tmHtml.indexOf('data-ended-timers'), "collapsible Recommended sits below active custom list and above archived ended fold");
 assert.ok(tmHtml.includes('class="card set-sec tm-rec is-collapsible"'), "with custom timers, Recommended must use collapsible strip class");
 assert.ok(tmHtml.includes('<details class="tm-rec-fold" id="tm-rec-fold">'), "collapsible Recommended must start closed by default");
-assert.ok(tmHtml.includes('id="tm-rec-meta">3 个预设</span>') && tmHtml.includes("展开") && tmHtml.includes("收起"), "0-enabled collapsible summary must show 3 个预设 and expand/collapse hints");
+assert.ok(tmHtml.includes('id="tm-rec-meta">4 个预设</span>') && tmHtml.includes("展开") && tmHtml.includes("收起"), "0-enabled collapsible summary must show 4 个预设 and expand/collapse hints");
 assert.ok(!/<summary[^>]*>[\s\S]*?<h[1-6]\b/i.test(tmHtml), "summary must not nest heading tags (a11y accordion rule)");
 
-//     - customTimers > 0 with enabled presets shows 已开 N/3 with .is-active
+//     - customTimers > 0 with enabled presets shows 已开 N/4 with .is-active
 const tmHtmlWithOn = T.timersHTML(
   [{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }],
   {
@@ -588,10 +588,11 @@ const tmHtmlWithOn = T.timersHTML(
       morning_brief: { enabled: true, at: "08:30" },
       weekly_review: { enabled: false, day: "mon", at: "09:00" },
       stale_follow: { enabled: true, at: "17:30" },
+      proactive_checkin: { enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 3 },
     },
   }
 );
-assert.ok(tmHtmlWithOn.includes('class="tm-rec-sum-meta is-active" id="tm-rec-meta">已开 2/3</span>'), "collapsible summary must show active count 已开 2/3");
+assert.ok(tmHtmlWithOn.includes('class="tm-rec-sum-meta is-active" id="tm-rec-meta">已开 2/4</span>'), "collapsible summary must show active count 已开 2/4");
 
 //     - customTimers === 0: Recommended stays at TOP and expanded (non-collapsible card).
 const tmZeroHtml = T.timersHTML([], { endedCount: 0, endedList: [], endedLoaded: true });
@@ -617,47 +618,54 @@ assert.ok(tmZeroHtml.includes('<header class="tm-rec-head">') && !tmZeroHtml.inc
   // Live switch change updates #tm-rec-meta in place without rebuilding DOM
   const recRoot = makeEl("tm-recommended", "SECTION");
   const metaEl = makeEl("tm-rec-meta", "SPAN");
-  metaEl.textContent = "3 个预设";
+  metaEl.textContent = "4 个预设";
   const mbChk = makeEl("routine-morning-enabled", "INPUT");
   mbChk.type = "checkbox"; mbChk.name = "morning_brief_enabled"; mbChk.checked = true; mbChk.classList.add("set-switch");
   const wrChk = makeEl("routine-weekly-enabled", "INPUT");
   wrChk.type = "checkbox"; wrChk.name = "weekly_review_enabled"; wrChk.checked = false;
   const sfChk = makeEl("routine-stale-enabled", "INPUT");
   sfChk.type = "checkbox"; sfChk.name = "stale_follow_enabled"; sfChk.checked = false;
+  const pcChk = makeEl("routine-proactive-enabled", "INPUT");
+  pcChk.type = "checkbox"; pcChk.name = "proactive_checkin_enabled"; pcChk.checked = false;
   recRoot._qs["#tm-rec-meta"] = metaEl;
   recRoot._qs['[name="morning_brief_enabled"]'] = mbChk;
   recRoot._qs['[name="weekly_review_enabled"]'] = wrChk;
   recRoot._qs['[name="stale_follow_enabled"]'] = sfChk;
+  recRoot._qs['[name="proactive_checkin_enabled"]'] = pcChk;
   mbChk.closest = (s) => (s === "#tm-recommended" ? recRoot : null);
   body.dispatch("change", { target: mbChk });
-  assert.equal(metaEl.textContent, "已开 1/3", "toggling a switch must update summary meta in place to 已开 1/3");
+  assert.equal(metaEl.textContent, "已开 1/4", "toggling a switch must update summary meta in place to 已开 1/4");
   assert.equal(metaEl.classList.contains("is-active"), true, "meta gets .is-active when >=1 preset enabled");
   mbChk.checked = false;
   body.dispatch("change", { target: mbChk });
-  assert.equal(metaEl.textContent, "3 个预设", "turning off last switch must restore 3 个预设");
+  assert.equal(metaEl.textContent, "4 个预设", "turning off last switch must restore 4 个预设");
   assert.equal(metaEl.classList.contains("is-active"), false, "meta drops .is-active when 0 presets enabled");
 }
 
 // 3a-cont) Recommended official-routine partition renders inside the Timers tab with
-//     all seven field names, bilingual fallbacks and safe defaults (no routines opt).
+//     all twelve field names, bilingual fallbacks and safe defaults (no routines opt).
 assert.ok(tmHtml.includes('id="tm-recommended"') && tmHtml.includes('id="tm-rec-title"'), "timers HTML must mount the Recommended section");
-assert.ok(tmHtml.includes("推荐定时") && tmHtml.includes("每日晨报") && tmHtml.includes("每周复盘") && tmHtml.includes("滞留事项轻提醒"), "recommended section must carry the full zh routine copy");
+assert.ok(tmHtml.includes("推荐定时") && tmHtml.includes("每日晨报") && tmHtml.includes("每周复盘") && tmHtml.includes("滞留事项轻提醒") && tmHtml.includes("主动参谋"), "recommended section must carry the full zh routine copy");
 assert.ok(tmHtml.includes('class="tm-custom-title"') && tmHtml.includes("自定义定时"), "custom timers must keep a partition heading");
-for (const name of ["morning_brief_enabled", "morning_brief_at", "weekly_review_enabled", "weekly_review_day", "weekly_review_at", "stale_follow_enabled", "stale_follow_at"]) {
+for (const name of ["morning_brief_enabled", "morning_brief_at", "weekly_review_enabled", "weekly_review_day", "weekly_review_at", "stale_follow_enabled", "stale_follow_at", "proactive_checkin_enabled", "proactive_checkin_interval", "proactive_checkin_start", "proactive_checkin_end", "proactive_checkin_prompt"]) {
   assert.equal((tmHtml.match(new RegExp('name="' + name + '"', "g")) || []).length, 1, "recommended field " + name + " must render exactly once");
 }
 assert.ok(!/id="routine-morning-enabled"[^>]*\bchecked/.test(tmHtml), "cold default morning switch must be off");
 assert.ok(!/id="routine-weekly-enabled"[^>]*\bchecked/.test(tmHtml), "cold default weekly switch must be off");
 assert.ok(!/id="routine-stale-enabled"[^>]*\bchecked/.test(tmHtml), "cold default stale switch must be off");
+assert.ok(!/id="routine-proactive-enabled"[^>]*\bchecked/.test(tmHtml), "cold default proactive switch must be off");
 assert.ok(tmHtml.includes('name="morning_brief_at" value="09:00"'), "morning default time 09:00");
 assert.ok(tmHtml.includes('name="weekly_review_day"') && tmHtml.includes('<option value="mon" selected>'), "weekly default weekday mon");
 assert.ok(tmHtml.includes('name="stale_follow_at" value="17:30"'), "stale default time 17:30");
+assert.ok(tmHtml.includes('name="proactive_checkin_interval"') && tmHtml.includes('<option value="3" selected>'), "proactive default interval 3h");
+assert.ok(tmHtml.includes('name="proactive_checkin_start" value="09:00"') && tmHtml.includes('name="proactive_checkin_end" value="22:00"'), "proactive default window 09:00-22:00");
 
-// Populated routines must reflect persisted enabled/time/day state.
+// Populated routines must reflect persisted enabled/time/day/window/interval/prompt state.
 const recHtml = T.recommendedRoutinesHTML({
   morning_brief: { enabled: true, at: "07:15" },
   weekly_review: { enabled: true, day: "wed", at: "09:30" },
   stale_follow: { enabled: false, at: "17:30" },
+  proactive_checkin: { enabled: true, start_at: "10:00", end_at: "20:00", interval_hours: 2, prompt: "Focus on release blockers" },
 });
 assert.ok(recHtml.includes('id="routine-morning-enabled" name="morning_brief_enabled" aria-describedby="routine-morning-desc" checked'), "enabled morning switch must render checked");
 assert.ok(recHtml.includes('name="morning_brief_at" value="07:15"'), "morning time must reflect persisted value");
@@ -665,8 +673,12 @@ assert.ok(recHtml.includes('<option value="wed" selected>'), "weekly weekday mus
 assert.ok(recHtml.includes('name="weekly_review_at" value="09:30"'), "weekly time must reflect persisted value");
 assert.ok(recHtml.includes('name="stale_follow_at" value="17:30"'), "stale time must render");
 assert.ok(!/id="routine-stale-enabled"[^>]*\bchecked/.test(recHtml), "disabled stale switch must stay unchecked");
-assert.equal((recHtml.match(/class="set-routine-row is-on"/g) || []).length, 2, "exactly the two enabled rows get is-on");
-assert.ok(recHtml.includes('data-pick="compact"') && recHtml.includes('name="weekly_review_day"'), "weekday pick keeps the compact enhancement hook");
+assert.ok(recHtml.includes('id="routine-proactive-enabled" name="proactive_checkin_enabled" aria-describedby="routine-proactive-desc" checked'), "enabled proactive switch must render checked");
+assert.ok(recHtml.includes('<option value="2" selected>'), "proactive interval must reflect persisted hours");
+assert.ok(recHtml.includes('name="proactive_checkin_start" value="10:00"') && recHtml.includes('name="proactive_checkin_end" value="20:00"'), "proactive window must reflect persisted start/end");
+assert.ok(recHtml.includes("Focus on release blockers"), "proactive prompt must reflect persisted text");
+assert.equal((recHtml.match(/class="set-routine-row is-on/g) || []).length, 3, "exactly the three enabled rows get is-on");
+assert.ok(recHtml.includes('data-pick="compact"') && recHtml.includes('name="weekly_review_day"') && recHtml.includes('name="proactive_checkin_interval"'), "weekday and proactive interval picks keep the compact enhancement hook");
 
 const manyTriggers = Array.from({ length: 120 }, (_, i) => ({
   id: "t" + (i + 1),

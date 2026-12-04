@@ -30,9 +30,11 @@ type Trigger struct {
 	Action        string    `json:"action"` // respond | candidate | ignore (fast-path decision)
 	Status        string    `json:"status"` // queued | delivered | ignored
 	Targets       []string  `json:"targets,omitempty"`
-	Key           string    `json:"key,omitempty"`   // idempotency key
-	Ref           string    `json:"ref,omitempty"`   // related object id (worker, timer…)
-	Entry         string    `json:"entry,omitempty"` // main-chat timeline entry created for this trigger, if any
+	Key           string    `json:"key,omitempty"`       // idempotency key
+	Ref           string    `json:"ref,omitempty"`       // related object id (worker, timer…)
+	Entry         string    `json:"entry,omitempty"`     // main-chat timeline entry created for this trigger, if any
+	Immediate     bool      `json:"immediate,omitempty"` // true for one-click option picks (0ms router dispatch)
+	Channel       string    `json:"channel,omitempty"`   // originating human channel (e.g. "feishu"); empty for Web UI
 }
 
 type Thread struct {
@@ -66,8 +68,14 @@ type Worker struct {
 	LastError  string     `json:"last_error,omitempty"`
 	RetryCount int        `json:"retry_count,omitempty"`
 	LastReport string     `json:"last_report,omitempty"`
-	ReportAt   time.Time  `json:"report_at,omitempty"`
-	Ended      bool       `json:"ended,omitempty"`
+	// LastReportClipped and LastErrorClipped are ephemeral view markers set only
+	// on slimmed /api/super snapshots when LastReport or LastError exceeded the
+	// list summary cap, signaling clients to fetch /api/super/worker/{name} when
+	// rendering full report/error text in the drawer.
+	LastReportClipped bool      `json:"last_report_clipped,omitempty"`
+	LastErrorClipped  bool      `json:"last_error_clipped,omitempty"`
+	ReportAt          time.Time `json:"report_at,omitempty"`
+	Ended             bool      `json:"ended,omitempty"`
 	// Stopped records an explicit `collie stop` so herdr pane-recovery polling
 	// never resurrects the worker or fires follow-up failure alerts.
 	Stopped bool `json:"stopped,omitempty"`
@@ -215,6 +223,9 @@ type Entry struct {
 	Files []string `json:"files,omitempty"`
 	// Marked by Collie (--check) when a reply without options still awaits the human's review or action.
 	Check bool `json:"check,omitempty"`
+	// Marked by Collie (--reversible) when an --opt decision is safely reversible
+	// and eligible for one-click batch "apply recommended" of its first option.
+	Reversible bool `json:"reversible,omitempty"`
 	// External chat channel that originated this entry (e.g. "feishu"), empty for Web UI.
 	Channel string `json:"channel,omitempty"`
 	// ClientMsgID echoes the sender's idempotency token so optimistic UI entries
@@ -568,9 +579,10 @@ type Settings struct {
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`
 	// Official optional routines (all off by default; zero-token gated before waking Router).
-	MorningBrief *RoutineConfig `json:"morning_brief,omitempty"`
-	WeeklyReview *RoutineConfig `json:"weekly_review,omitempty"`
-	StaleFollow  *RoutineConfig `json:"stale_follow,omitempty"`
+	MorningBrief     *RoutineConfig `json:"morning_brief,omitempty"`
+	WeeklyReview     *RoutineConfig `json:"weekly_review,omitempty"`
+	StaleFollow      *RoutineConfig `json:"stale_follow,omitempty"`
+	ProactiveCheckin *RoutineConfig `json:"proactive_checkin,omitempty"`
 	// Collie and its workers run with the agent's permission checks off
 	// (--dangerously-skip-permissions and the like) unless this is set.
 	AskPermissions bool `json:"ask_permissions,omitempty"`
@@ -590,6 +602,7 @@ type State struct {
 	Entries         []*Entry           `json:"entries"`
 	Dismissed       map[string]bool    `json:"dismissed,omitempty"`
 	Pinned          []string           `json:"pinned,omitempty"`
+	PendingIDs      []string           `json:"pending_ids,omitempty"`
 	LastReadEntryID string             `json:"last_read_entry_id,omitempty"`
 	Timers          []*Timer           `json:"timers"`
 	Policies        []Policy           `json:"policies"`
@@ -690,7 +703,10 @@ func (st *State) nextID(prefix string) string {
 	return prefix + strconv.Itoa(st.Seq)
 }
 
-const maxPinned = 200
+const (
+	maxPinned         = 200
+	maxTrackedPending = 200
+)
 
 func (st *State) trim() {
 	const keepTriggers, keepEntries = 600, 600
@@ -702,6 +718,9 @@ func (st *State) trim() {
 	}
 	if n := len(st.Pinned); n > maxPinned {
 		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
+	}
+	if n := len(st.PendingIDs); n > maxTrackedPending {
+		st.PendingIDs = append([]string(nil), st.PendingIDs[n-maxTrackedPending:]...)
 	}
 	for _, th := range st.Threads {
 		if n := len(th.Triggers); n > 60 {

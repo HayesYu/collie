@@ -778,6 +778,7 @@
       if (detailsEl?.isConnected && ul && view === "auto" && autoTab === "timers") {
         detailsEl.removeAttribute("data-ended-lazy");
         ul.innerHTML = c.endedList.map(renderTimerRowHTML).join("") || `<li class="empty-row">${esc(tx("common.empty", "空"))}</li>`;
+        gmIn(ul, "is-gm-swap");
         const oldMore = detailsEl.querySelector(".mem-more-row");
         if (oldMore) oldMore.remove();
         if (c.endedHasMore && c.endedCount > c.endedList.length) {
@@ -801,25 +802,30 @@
     }
   }
 
-  // ───────────────────────────── recommended official routines
-  // The three built-in rhythm presets (daily morning brief, weekly review,
-  // stale-item nudge) live in the Timers tab's "Recommended" partition. They
-  // keep persisting through the same /api/super/settings full-struct contract;
-  // this controller always builds the complete Settings payload from a fetched
-  // base so unrelated Settings fields are never wiped by a partial POST.
   const RECOMMENDED_ROUTINE_NAMES = new Set([
     "morning_brief_enabled", "morning_brief_at",
     "weekly_review_enabled", "weekly_review_day", "weekly_review_at",
     "stale_follow_enabled", "stale_follow_at",
+    "proactive_checkin_enabled", "proactive_checkin_interval",
+    "proactive_checkin_start", "proactive_checkin_end", "proactive_checkin_prompt",
   ]);
+  const PROACTIVE_INTERVAL_HOURS = [1, 2, 3, 4, 6];
   const RECOMMENDED_ROUTINE_DEFAULTS = {
     morning_brief: { enabled: false, at: "09:00" },
     weekly_review: { enabled: false, day: "mon", at: "09:00" },
     stale_follow: { enabled: false, at: "17:30" },
+    proactive_checkin: { enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 3, prompt: "" },
   };
-  const RECOMMENDED_TIME_FALLBACK = { morning_brief_at: "09:00", weekly_review_at: "09:00", stale_follow_at: "17:30" };
-  const RECOMMENDED_ROUTINE_TOTAL = 3;
+  const RECOMMENDED_TIME_FALLBACK = {
+    morning_brief_at: "09:00",
+    weekly_review_at: "09:00",
+    stale_follow_at: "17:30",
+    proactive_checkin_start: "09:00",
+    proactive_checkin_end: "22:00",
+  };
+  const RECOMMENDED_ROUTINE_TOTAL = 4;
   let recommendedFoldOpen = false;   // remembers user's session expand choice when custom timers exist
+  let proactiveExtraOpen = false;    // remembers user's session expand choice for proactive window/prompt
   let recommendedBase = null;        // last complete Settings struct from the server
   let recommendedDraft = null;       // latest routine values read from the live controls
   let recommendedSaveTimer = null;
@@ -828,17 +834,59 @@
   let recommendedQueued = false;
   let recommendedLastSig = "";
 
+  function normalizeProactiveIntervalJS(raw) {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 1 && n <= 12) return n;
+    return RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.interval_hours;
+  }
   function recommendedRoutinesFrom(routines) {
     const r = routines && typeof routines === "object" ? routines : {};
+    const pc = r.proactive_checkin && typeof r.proactive_checkin === "object" ? r.proactive_checkin : {};
     return {
       morning_brief: { ...RECOMMENDED_ROUTINE_DEFAULTS.morning_brief, ...(r.morning_brief || {}) },
       weekly_review: { ...RECOMMENDED_ROUTINE_DEFAULTS.weekly_review, ...(r.weekly_review || {}) },
       stale_follow: { ...RECOMMENDED_ROUTINE_DEFAULTS.stale_follow, ...(r.stale_follow || {}) },
+      proactive_checkin: {
+        enabled: !!pc.enabled,
+        start_at: pc.start_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at,
+        end_at: pc.end_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at,
+        interval_hours: normalizeProactiveIntervalJS(pc.interval_hours),
+        prompt: String(pc.prompt || ""),
+      },
     };
   }
   function recommendedEnabledCount(routines) {
     const r = recommendedRoutinesFrom(routines);
-    return (r.morning_brief.enabled ? 1 : 0) + (r.weekly_review.enabled ? 1 : 0) + (r.stale_follow.enabled ? 1 : 0);
+    return (r.morning_brief.enabled ? 1 : 0)
+      + (r.weekly_review.enabled ? 1 : 0)
+      + (r.stale_follow.enabled ? 1 : 0)
+      + (r.proactive_checkin.enabled ? 1 : 0);
+  }
+  function proactiveCustomizeSummaryText(pc) {
+    const start = pc?.start_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at;
+    const end = pc?.end_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at;
+    const hasPrompt = String(pc?.prompt || "").trim().length > 0;
+    return hasPrompt
+      ? tx("set.proactiveCustomizeActive", "时段 {start}–{end} · 已自定义文案", { start, end })
+      : tx("set.proactiveCustomize", "时段 {start}–{end} · 自定义时段与文案", { start, end });
+  }
+  function syncProactiveMeta(root, serverCfg = null) {
+    if (!root) return;
+    const startEl = root.querySelector?.('[name="proactive_checkin_start"]');
+    const endEl = root.querySelector?.('[name="proactive_checkin_end"]');
+    const promptEl = root.querySelector?.('[name="proactive_checkin_prompt"]');
+    if (serverCfg) {
+      if (startEl && document.activeElement !== startEl && serverCfg.start_at) startEl.value = serverCfg.start_at;
+      if (endEl && document.activeElement !== endEl && serverCfg.end_at) endEl.value = serverCfg.end_at;
+    }
+    const metaEl = root.querySelector?.("#routine-proactive-meta");
+    if (!metaEl) return;
+    const pc = {
+      start_at: startEl?.value || serverCfg?.start_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at,
+      end_at: endEl?.value || serverCfg?.end_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at,
+      prompt: promptEl ? promptEl.value : (serverCfg?.prompt || ""),
+    };
+    metaEl.textContent = proactiveCustomizeSummaryText(pc);
   }
   function recommendedMetaText(onCount) {
     return onCount > 0
@@ -863,14 +911,9 @@
   // missing envelopes and fetch failures so the Timers tab always renders.
   async function loadRecommendedRoutines() {
     try {
-      const r = await api("/api/super/settings", { etagKey: "settings" });
-      const resp = r?._notModified ? autoCache.settings?.data : r;
-      const settings = resp?.settings;
-      if (settings && typeof settings === "object") {
-        recommendedBase = { ...(recommendedBase || {}), ...settings };
-        if (autoCache.settings) autoCache.settings.data = resp;
-        else autoCache.settings = { data: resp };
-        return recommendedRoutinesFrom(settings);
+      const resp = await fetchSettingsCached();
+      if (resp?.settings && typeof resp.settings === "object") {
+        return recommendedRoutinesFrom(resp.settings);
       }
     } catch (err) {
       if (err?.aborted) throw err;
@@ -880,6 +923,14 @@
   function recommendedReadDraft(root) {
     const val = (name) => root?.querySelector?.(`[name="${name}"]`)?.value ?? "";
     const checked = (name) => !!root?.querySelector?.(`[name="${name}"]`)?.checked;
+    const promptVal = String(val("proactive_checkin_prompt") || "").trim();
+    const pc = {
+      enabled: checked("proactive_checkin_enabled"),
+      start_at: val("proactive_checkin_start") || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at,
+      end_at: val("proactive_checkin_end") || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at,
+      interval_hours: normalizeProactiveIntervalJS(val("proactive_checkin_interval")),
+    };
+    if (promptVal) pc.prompt = promptVal;
     return {
       morning_brief: { enabled: checked("morning_brief_enabled"), at: val("morning_brief_at") || RECOMMENDED_ROUTINE_DEFAULTS.morning_brief.at },
       weekly_review: {
@@ -888,6 +939,7 @@
         at: val("weekly_review_at") || RECOMMENDED_ROUTINE_DEFAULTS.weekly_review.at,
       },
       stale_follow: { enabled: checked("stale_follow_enabled"), at: val("stale_follow_at") || RECOMMENDED_ROUTINE_DEFAULTS.stale_follow.at },
+      proactive_checkin: pc,
     };
   }
   function recommendedPayload() {
@@ -919,9 +971,9 @@
       }, 1800);
     }
   }
-  function scheduleRecommendedSave() {
+  function scheduleRecommendedSave(delayMs = 350) {
     clearTimeout(recommendedSaveTimer);
-    recommendedSaveTimer = setTimeout(flushRecommendedRoutines, 350);
+    recommendedSaveTimer = setTimeout(flushRecommendedRoutines, delayMs);
   }
   async function flushRecommendedRoutines() {
     clearTimeout(recommendedSaveTimer);
@@ -936,10 +988,11 @@
       if (res?.settings) {
         recommendedBase = { ...res.settings };
         recommendedDraft = null;
-        if (autoCache.settings) autoCache.settings.data = res;
-        else autoCache.settings = { data: res };
+        cacheSettingsData(res, true);
         if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
-        syncRecommendedSummaryMeta(document.getElementById("tm-recommended"));
+        const recRoot = document.getElementById("tm-recommended");
+        syncRecommendedSummaryMeta(recRoot);
+        syncProactiveMeta(recRoot, res.settings.proactive_checkin);
       }
       recommendedLastSig = sig;
       recommendedSetState("saved", tx("common.savedCheck", "✓ 已保存"));
@@ -957,8 +1010,12 @@
   }
   function recommendedRoutinesHTML(routines, opts = {}) {
     const r = recommendedRoutinesFrom(routines);
-    const mb = r.morning_brief, wr = r.weekly_review, sf = r.stale_follow;
+    const mb = r.morning_brief, wr = r.weekly_review, sf = r.stale_follow, pc = r.proactive_checkin;
     const dayOpts = ROUTINE_DAYS.map(([k, dk, l]) => `<option value="${k}"${wr.day === k ? " selected" : ""}>${esc(tx(dk, l))}</option>`).join("");
+    const intervalChoices = PROACTIVE_INTERVAL_HOURS.includes(pc.interval_hours)
+      ? PROACTIVE_INTERVAL_HOURS
+      : [...PROACTIVE_INTERVAL_HOURS, pc.interval_hours].sort((a, b) => a - b);
+    const intervalOpts = intervalChoices.map((h) => `<option value="${h}"${pc.interval_hours === h ? " selected" : ""}>${esc(tx("set.proactiveEveryHours", "每 {n} 小时", { n: h }))}</option>`).join("");
     const rowsHTML = `<div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
         <div class="set-routine-row${mb.enabled ? " is-on" : ""}">
           <div class="set-routine-copy">
@@ -992,6 +1049,37 @@
             <input type="checkbox" switch class="set-switch" id="routine-stale-enabled" name="stale_follow_enabled" aria-describedby="routine-stale-desc"${sf.enabled ? " checked" : ""}>
           </div>
         </div>
+        <div class="set-routine-row${pc.enabled ? " is-on" : ""} set-routine-proactive">
+          <div class="set-routine-main">
+            <div class="set-routine-copy">
+              <label class="set-routine-title" for="routine-proactive-enabled">${esc(tx("set.proactiveTitle", "主动参谋"))}</label>
+              <small id="routine-proactive-desc">${esc(tx("set.proactiveDesc", "白天定时对照目标与任务轻量巡盘，提炼 1–2 条高价值建议；零新增或刚提过严格静默"))}</small>
+            </div>
+            <div class="set-routine-ctls">
+              <select class="set-routine-day" name="proactive_checkin_interval" data-pick="compact" data-title="${esc(tx("set.proactiveIntervalTitle", "主动参谋巡盘频率"))}" aria-label="${esc(tx("set.proactiveIntervalAria", "主动参谋巡盘频率"))}" aria-describedby="routine-proactive-desc">${intervalOpts}</select>
+              <input type="checkbox" switch class="set-switch" id="routine-proactive-enabled" name="proactive_checkin_enabled" aria-describedby="routine-proactive-desc"${pc.enabled ? " checked" : ""}>
+            </div>
+          </div>
+          <details class="set-routine-extra" id="routine-proactive-extra"${proactiveExtraOpen ? " open" : ""}>
+            <summary class="set-routine-extra-sum">
+              <span id="routine-proactive-meta">${esc(proactiveCustomizeSummaryText(pc))}</span>
+            </summary>
+            <div class="set-routine-extra-body">
+              <div class="set-routine-window">
+                <span class="set-routine-sub-lbl">${esc(tx("set.proactiveWindowLabel", "白天时段"))}</span>
+                <div class="set-routine-window-ctls">
+                  <input type="time" class="set-routine-time" name="proactive_checkin_start" value="${esc(pc.start_at)}" aria-label="${esc(tx("set.proactiveStartAria", "主动参谋开始时间"))}">
+                  <span class="set-routine-dash" aria-hidden="true">–</span>
+                  <input type="time" class="set-routine-time" name="proactive_checkin_end" value="${esc(pc.end_at)}" aria-label="${esc(tx("set.proactiveEndAria", "主动参谋结束时间"))}">
+                </div>
+              </div>
+              <label class="set-routine-prompt-field">
+                <span class="set-routine-sub-lbl">${esc(tx("set.proactivePromptLabel", "自定义巡盘文案（留空用官方模板）"))}</span>
+                <textarea class="set-routine-prompt" name="proactive_checkin_prompt" rows="3" placeholder="${esc(tx("set.proactivePromptPh", "留空使用官方默认：对照 memory/okr.md 与 memory/tasks/ 检查就绪或闲置项，并结合近期进展提炼 1–2 条高价值建议；零新增严格静默。"))}" aria-label="${esc(tx("set.proactivePromptAria", "主动参谋自定义巡盘文案"))}">${esc(pc.prompt || "")}</textarea>
+              </label>
+            </div>
+          </details>
+        </div>
       </div>`;
     if (opts.collapsible) {
       const onCount = recommendedEnabledCount(r);
@@ -1012,7 +1100,7 @@
           </span>
         </summary>
         <div class="tm-rec-body">
-          <p class="tm-rec-desc">${esc(tx("auto.timersRecDesc", "官方预设的三条节奏：到点自动汇总，没有值得说的事就静默跳过。"))}</p>
+          <p class="tm-rec-desc">${esc(tx("auto.timersRecDesc", "官方预设的四条节奏：到点自动巡盘或汇总，没有值得说的事就静默跳过。"))}</p>
           ${rowsHTML}
         </div>
       </details>
@@ -1024,7 +1112,7 @@
           <h4 id="tm-rec-title">${esc(tx("auto.timersRecTitle", "推荐定时"))}</h4>
           <span class="tm-rec-state" id="tm-rec-state" role="status" aria-live="polite" hidden></span>
         </div>
-        <p>${esc(tx("auto.timersRecDesc", "官方预设的三条节奏：到点自动汇总，没有值得说的事就静默跳过。"))}</p>
+        <p>${esc(tx("auto.timersRecDesc", "官方预设的四条节奏：到点自动巡盘或汇总，没有值得说的事就静默跳过。"))}</p>
       </header>
       ${rowsHTML}
     </section>`;
@@ -1034,7 +1122,7 @@
   // Fills a model picker and its effort picker from what that agent offers.
   async function fillModels(form, who) {
     const kindSel = form[who + "_kind"], modelSel = form[who + "_model"], effSel = form[who + "_effort"];
-    const effField = effSel.closest(".set-row") || effSel.closest("label");
+    const effField = effSel.closest("label");
     const machine = who === "worker" && form.worker_machine ? form.worker_machine.value : "";
     const seq = (modelSel._seq = (modelSel._seq || 0) + 1);
     const want = modelSel.dataset.value ?? modelSel.value;
@@ -1147,18 +1235,25 @@
       ? (form.router_model.value === "__custom" ? "" : String(form.router_model.value || "").trim())
       : String(form.router_model?.dataset.pendingValue ?? latestSettingsBase?.router_model ?? "").trim();
 
-    fbSel.dataset.loading = "1";
-    fbSel.dataset.pendingValue = want;
-    const [enginesRes, curModelsInfo] = await Promise.all([
-      (chpEnginesLoaded && Array.isArray(chpEngines) ? Promise.resolve(chpEngines) : api("/api/super/engines").then((d) => {
-        if (d && Array.isArray(d.engines)) { chpEngines = d.engines; chpEnginesLoaded = true; }
-        return chpEngines || [];
-      }).catch(() => chpEngines || [])),
-      modelsFor(curKind, "").catch(() => ({ models: [] })),
-    ]);
-    if (seq !== fbSel._seq || !fbSel.isConnected) return;
-    delete fbSel.dataset.loading;
-    delete fbSel.dataset.pendingValue;
+    const curInfoCached = modelInfoResolved[normModelKind(curKind) + "@"];
+    let enginesRes, curModelsInfo;
+    if (chpEnginesLoaded && Array.isArray(chpEngines) && curInfoCached) {
+      enginesRes = chpEngines;
+      curModelsInfo = curInfoCached;
+    } else {
+      fbSel.dataset.loading = "1";
+      fbSel.dataset.pendingValue = want;
+      [enginesRes, curModelsInfo] = await Promise.all([
+        (chpEnginesLoaded && Array.isArray(chpEngines) ? Promise.resolve(chpEngines) : api("/api/super/engines").then((d) => {
+          if (d && Array.isArray(d.engines)) { chpEngines = d.engines; chpEnginesLoaded = true; }
+          return chpEngines || [];
+        }).catch(() => chpEngines || [])),
+        modelsFor(curKind, "").catch(() => ({ models: [] })),
+      ]);
+      if (seq !== fbSel._seq || !fbSel.isConnected) return;
+      delete fbSel.dataset.loading;
+      delete fbSel.dataset.pendingValue;
+    }
 
     const seenVals = new Set([""]);
     const offLabel = tx("set.routerFallbackOff", "不自动切换（问我再切）");
@@ -1227,12 +1322,12 @@
     const curModel = curKind ? String(s.router_fallback_model || "").trim() : "";
     const curVal = encodeRouterFallback(curKind, curModel);
     const curLabel = formatRouterFallbackLabel(curKind, curModel);
-    return `<div class="set-row is-stack-mobile set-fallback-row">
-      <div class="set-row-copy set-fallback-copy">
-        <label class="set-row-label set-fallback-label" for="set-router-fallback">${esc(tx("set.routerFallbackLabel", "备用模型"))}</label>
+    return `<div class="set-fallback-row">
+      <div class="set-fallback-copy">
+        <label class="set-fallback-label" for="set-router-fallback">${esc(tx("set.routerFallbackLabel", "备用模型"))}</label>
         <small id="set-router-fallback-help">${esc(tx("set.routerFallbackHelp", "额度用完时自动无损切换并续跑，不改主模型"))}</small>
       </div>
-      <div class="set-row-ctl set-fallback-ctl">
+      <div class="set-fallback-ctl">
         <select id="set-router-fallback" name="router_fallback" data-pick="compact" data-title="${esc(tx("set.routerFallbackTitle", "额度耗尽时的备用模型"))}" data-value="${esc(curVal)}" aria-describedby="set-router-fallback-help"><option value="${esc(curVal)}" selected>${esc(curLabel)}</option></select>
       </div>
     </div>`;
@@ -1437,10 +1532,6 @@
         stall_minutes: readNum(form.stall_minutes, base.stall_minutes || 0, 0),
         rotate_pct: Number(form.rotate_pct.value),
         dream_at: form.dream_at.value,
-        // The three official routines now live in Automation → Timers →
-        // Recommended and are owned by flushRecommendedRoutines. The settings
-        // form no longer renders those controls; fall back to the persisted base
-        // so saving any unrelated Settings field never resets their state.
         morning_brief: {
           enabled: form.morning_brief_enabled ? !!form.morning_brief_enabled.checked : !!base.morning_brief?.enabled,
           at: form.morning_brief_at?.value || base.morning_brief?.at || "09:00",
@@ -1454,10 +1545,17 @@
           enabled: form.stale_follow_enabled ? !!form.stale_follow_enabled.checked : !!base.stale_follow?.enabled,
           at: form.stale_follow_at?.value || base.stale_follow?.at || "17:30",
         },
-        // notify_lark / notify_webhook / always_notify now live only in
-        // Automation → Integrations → advanced section; the settings form no
-        // longer renders those controls. The settings POST replaces the whole
-        // Settings struct, so pass the persisted values through from base.
+        proactive_checkin: (() => {
+          const pcPrompt = String(form.proactive_checkin_prompt ? form.proactive_checkin_prompt.value : (base.proactive_checkin?.prompt || "")).trim();
+          const pc = {
+            enabled: form.proactive_checkin_enabled ? !!form.proactive_checkin_enabled.checked : !!base.proactive_checkin?.enabled,
+            start_at: form.proactive_checkin_start?.value || base.proactive_checkin?.start_at || "09:00",
+            end_at: form.proactive_checkin_end?.value || base.proactive_checkin?.end_at || "22:00",
+            interval_hours: normalizeProactiveIntervalJS(form.proactive_checkin_interval?.value ?? base.proactive_checkin?.interval_hours),
+          };
+          if (pcPrompt) pc.prompt = pcPrompt;
+          return pc;
+        })(),
         notify_lark: !!base.notify_lark,
         notify_webhook: String(base.notify_webhook || ""),
         always_notify: !!base.always_notify,
@@ -1485,6 +1583,13 @@
         if (res?.settings) {
           base = { ...base, ...res.settings };
           if (!res.settings.engine_overrides) delete base.engine_overrides;
+          recommendedBase = { ...(recommendedBase || {}), ...res.settings };
+          const merged = cacheSettingsData(res, true);
+          if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
+          const ab = $("#auto-body");
+          if (ab && view === "auto" && autoTab === "settings" && ab._renderedTab === "settings") {
+            ab._settingsSig = computeSettingsSig(merged);
+          }
           chpCancelSettingsRefresh();
           chpSyncSettingsBase(res.settings, sup.router);
           chpPopSig = "";
@@ -1522,7 +1627,7 @@
     };
   }
   function bindSettings(form) {
-    if (!form || form._bound) return;
+    if (!form || form._bound || !form.router_kind || !form.worker_kind) return;
     form._bound = true;
     const saver = (form._autoSave = createSettingsAutoSaver(form, latestSettingsBase));
     renderRouterPendingBars();
@@ -1568,9 +1673,6 @@
       saver.flush();
     });
 
-    // Selects and checkboxes save immediately on change. The official routine
-    // controls moved to Automation → Timers → Recommended and are bound by the
-    // delegated #auto-body change/focusout handlers + flushRecommendedRoutines.
     for (const name of ["rotate_pct", "dream_at", "notify_level", "bypass", "paused"]) {
       form[name]?.addEventListener("change", () => saver.flush());
     }
@@ -1656,6 +1758,10 @@
           form.worker_kind.innerHTML = settingsWorkerKindOptsHTML(cur, wm);
           syncPick(form.worker_kind);
         }
+        const ab = $("#auto-body");
+        if (ab && autoCache.settings?.data && ab._renderedTab === "settings") {
+          ab._settingsPlgSig = computeSettingsPlgSig(autoCache.settings.data);
+        }
         renderTarget(true);
         toast(tx("set.enginePluginReloaded", "已刷新本地引擎列表"));
       } finally {
@@ -1714,10 +1820,8 @@
             <label for="eng-ov-cmd-${k}">${esc(label)}</label>
             ${badge}
           </div>
-          <div class="eng-ov-input-wrap">
-            <input id="eng-ov-cmd-${k}" name="engine_override_cmd_${k}" type="text" class="mono" value="${esc(cmdVal)}" placeholder="${esc(ph)}" aria-invalid="false" data-error="eng-ov-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-            <small id="eng-ov-err-${k}" class="eng-ov-err" hidden></small>
-          </div>
+          <input id="eng-ov-cmd-${k}" name="engine_override_cmd_${k}" type="text" class="mono" value="${esc(cmdVal)}" placeholder="${esc(ph)}" aria-invalid="false" data-error="eng-ov-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          <small id="eng-ov-err-${k}" class="eng-ov-err" hidden></small>
         </div>
         <details class="set-adv eng-ov-adv"${hasAdv ? " open" : ""}>
           <summary>${esc(tx("set.engineOverrideAdv", "参数与环境变量"))}</summary>
@@ -1745,25 +1849,18 @@
           </div>
           <p>${esc(tx("set.enginesDesc", "为内置引擎指定自定义启动命令或包装脚本，并查看本机已加载的外部插件引擎。"))}</p>
         </header>
-        <div class="set-box">
-          <div class="eng-subsec">
-            <div class="eng-ov-list">${rows}</div>
+        <div class="eng-subsec">
+          <div class="eng-subsec-title">${esc(tx("set.engineOverridesTitle", "内置引擎命令覆盖"))}</div>
+          <div class="eng-ov-list">${rows}</div>
+        </div>
+        <div class="eng-subsec eng-subsec-plugins">
+          <div class="eng-subsec-head">
+            <span class="eng-subsec-title">${esc(tx("set.enginePluginsTitle", "已加载的本地插件"))}</span>
+            <code class="eng-dir-pill">${esc(rec.dir || "~/.collie/agents")}</code>
           </div>
-          <div class="eng-subsec eng-subsec-plugins">
-            <div class="eng-subsec-head">
-              <span class="eng-subsec-title">${esc(tx("set.enginePluginsTitle", "已加载的本地插件"))}</span>
-              <code class="eng-dir-pill">${esc(rec.dir || "~/.collie/agents")}</code>
-            </div>
-            <div id="eng-plugins-box">${localPluginsListHTML()}</div>
-          </div>
+          <div id="eng-plugins-box">${localPluginsListHTML()}</div>
         </div>
       </section>`;
-  }
-
-  function splitColonLabel(raw) {
-    const s = String(raw || "");
-    const m = s.match(/^([^：:]+)[：:]\s*([\s\S]+)$/);
-    return m ? { title: m[1].trim(), hint: m[2].trim() } : { title: s.trim(), hint: "" };
   }
 
   function settingsHTML(r) {
@@ -1775,21 +1872,12 @@
       const hideEff = kind === "cursor" || kind === "cursor-agent" || ((kind === "antigravity" || kind === "agy") && agyRejectsEffort(model)) || ((kind === "pi" || kind === "omp" || kind === "oh-my-pi") && PI_THINKING_SUFFIX_RE.test((model || "").trim()));
       const eff = hideEff ? "" : (effort || "");
       return `
-          <div class="set-row">
-            <div class="set-row-copy"><label class="set-row-label" for="set-${who}-model">${esc(tx("set.model", "模型"))}</label></div>
-            <div class="set-row-ctl"><select id="set-${who}-model" name="${who}_model" data-pick="compact" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || tx("common.default", "默认"))}</option></select></div>
-          </div>
-          <div class="set-row is-stack-mobile" data-eff-row${hideEff ? " hidden" : ""}>
-            <div class="set-row-copy"><label class="set-row-label" for="set-${who}-effort">${esc(tx("effort.title", "思考强度"))}</label></div>
-            <div class="set-row-ctl"><select id="set-${who}-effort" name="${who}_effort" data-pick="compact" data-seg-max="5" data-title="${esc(tx("effort.title", "思考强度"))}" data-value="${esc(eff)}"${hideEff ? " hidden disabled" : ""}><option value="${esc(eff)}" selected>${esc(EFFORT_LABEL[eff] || eff || tx("common.default", "默认"))}</option></select></div>
-          </div>`;
+          <label>${esc(tx("set.model", "模型"))}<select name="${who}_model" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || tx("common.default", "默认"))}</option></select></label>
+          <label${hideEff ? " hidden" : ""}>${esc(tx("effort.title", "思考强度"))}<select name="${who}_effort" data-pick="compact" data-title="${esc(tx("effort.title", "思考强度"))}" data-value="${esc(eff)}"${hideEff ? " hidden disabled" : ""}><option value="${esc(eff)}" selected>${esc(EFFORT_LABEL[eff] || eff || tx("common.default", "默认"))}</option></select></label>`;
     };
     const localMs = (state.machines || []).filter((m) => !m.hub);
     const many = localMs.length > 1;
     const cwdDisp = tildeForMachine(s.worker_cwd, s.worker_machine || "");
-    const bypassCopy = splitColonLabel(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"));
-    const pausedCopy = splitColonLabel(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"));
-    setTimeout(() => bindSettings($("#settings-form")));
     return `<form class="settings" id="settings-form">
       <div class="router-pending-bar" id="settings-pending-bar" hidden></div>
       <span class="set-save-state" id="settings-save-state" role="status" aria-live="polite" hidden></span>
@@ -1802,37 +1890,25 @@
           </div>
           <p>${esc(tx("set.routerDesc", "负责理解、分派与回复，选轻量快速的模型即可。"))}</p>
         </header>
-        <div class="set-box">
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy"><label class="set-row-label" for="set-router-kind">Agent</label></div>
-            <div class="set-row-ctl"><select id="set-router-kind" name="router_kind" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.routerKindTitle", "Collie 自己用的 agent"))}">${routerKindOpts(s.router_kind)}</select></div>
-          </div>
+        <div class="set-grid three">
+          <label>Agent<select name="router_kind" data-title="${esc(tx("set.routerKindTitle", "Collie 自己用的 agent"))}">${routerKindOpts(s.router_kind)}</select></label>
           ${modelPick("router", s.router_kind, s.router_model, s.router_effort)}
-          ${routerFallbackFieldHTML(s)}
-          <details class="set-adv set-subfold" ${(s.router_args || []).length ? "open" : ""}><summary>${esc(tx("set.moreArgs", "更多启动参数"))}</summary>
-            <div class="set-subfold-body">
-              <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="${esc(tx("set.argsPh", "例如 --permission-mode plan"))}" autocorrect="off" autocapitalize="off" spellcheck="false"><small>${tx("set.argsHelpHtml", "原样加在启动命令后面；工作目录 <code>{dir}</code>", { dir: esc(tilde(r.router_dir)) })}</small></label>
-            </div>
-          </details>
         </div>
+        ${routerFallbackFieldHTML(s)}
+        <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>${esc(tx("set.moreArgs", "更多启动参数"))}</summary>
+          <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="${esc(tx("set.argsPh", "例如 --permission-mode plan"))}" autocorrect="off" autocapitalize="off" spellcheck="false"><small>${tx("set.argsHelpHtml", "原样加在启动命令后面；工作目录 <code>{dir}</code>", { dir: esc(tilde(r.router_dir)) })}</small></label>
+        </details>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.workerTitle", "派活默认"))}</h4><p>${esc(tx("set.workerDesc", "默认兜底配置；想按任务分模型（如写文档用某模型），对话里告诉 Collie 一次即会长期记住。"))}</p></header>
-        <div class="set-box">
-          <div class="set-row">
-            <div class="set-row-copy"><label class="set-row-label" for="set-worker-kind">Agent</label></div>
-            <div class="set-row-ctl"><select id="set-worker-kind" name="worker_kind" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.workerKindTitle", "派活默认用"))}">${workerKindOpts(s.worker_kind)}</select></div>
-          </div>
+        <div class="set-grid three">
+          <label>Agent<select name="worker_kind" data-title="${esc(tx("set.workerKindTitle", "派活默认用"))}">${workerKindOpts(s.worker_kind)}</select></label>
           ${modelPick("worker", s.worker_kind, s.worker_model, s.worker_effort)}
-          ${many ? `<div class="set-row">
-            <div class="set-row-copy"><label class="set-row-label" for="set-worker-machine">${esc(tx("set.machine", "电脑"))}</label></div>
-            <div class="set-row-ctl"><select id="set-worker-machine" name="worker_machine" data-pick="compact" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => { const alias = String(m.alias || "").trim(); const raw = String(m.name || "").trim(); const sub = alias && raw && raw !== alias ? raw : ""; const suffix = m.local ? tx("common.hubSuffix", "（hub）") : m.online ? "" : tx("common.offlineSuffix", "（离线）"); return `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(machineDisplay(m))}${esc(suffix)}</option>`; }).join("")}</select></div>
-          </div>` : ""}
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy"><label class="set-row-label" for="set-worker-cwd">${esc(tx("set.cwd", "目录"))}</label></div>
-            <div class="set-row-ctl"><input id="set-worker-cwd" name="worker_cwd" class="mono" value="${esc(cwdDisp)}" placeholder="${esc(tx("set.cwdPh", "~ 或输入任意目录路径"))}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
-          </div>
+        </div>
+        <div class="set-grid three">
+          ${many ? `<label>${esc(tx("set.machine", "电脑"))}<select name="worker_machine" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => { const alias = String(m.alias || "").trim(); const raw = String(m.name || "").trim(); const sub = alias && raw && raw !== alias ? raw : ""; const suffix = m.local ? tx("common.hubSuffix", "（hub）") : m.online ? "" : tx("common.offlineSuffix", "（离线）"); return `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(machineDisplay(m))}${esc(suffix)}</option>`; }).join("")}</select></label>` : ""}
+          <label class="${many ? "span2" : "span3"}">${esc(tx("set.cwd", "目录"))}<input name="worker_cwd" class="mono" value="${esc(cwdDisp)}" placeholder="${esc(tx("set.cwdPh", "~ 或输入任意目录路径"))}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></label>
         </div>
       </section>
 
@@ -1840,83 +1916,41 @@
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。"))}</p></header>
-        <div class="set-box">
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-rotate-pct">${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}</label>
-              <small>${esc(tx("set.rotateHelp", "窗口大小按 agent 自己的设置算"))}</small>
-            </div>
-            <div class="set-row-ctl"><select id="set-rotate-pct" name="rotate_pct" data-pick="compact" data-seg-max="5" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select></div>
+        <div class="set-grid">
+          <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select><small>${esc(tx("set.rotateHelp", "窗口大小按 agent 算，单次最多 150k"))}</small></label>
+          <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small></label>
+        </div>
+        <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒、主动参谋已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
+        <div class="set-mem-io">
+          <div class="set-mem-io-copy">
+            <span class="set-mem-io-title">${esc(tx("set.memBackupTitle", "记忆备份与迁移"))}</span>
+            <small>${tx("set.memBackupDescHtml", "打包下载全部 <code>.md</code> 记忆，或从 <code>.zip</code> 备份恢复；导入前会自动备份当前记忆。")}</small>
           </div>
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-dream-at">${esc(tx("set.dreamLabel", "每晚做梦"))}</label>
-              <small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small>
-            </div>
-            <div class="set-row-ctl"><select id="set-dream-at" name="dream_at" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select></div>
-          </div>
-          <div class="set-row set-mem-io">
-            <div class="set-row-copy set-mem-io-copy">
-              <span class="set-row-label set-mem-io-title">${esc(tx("set.memBackupTitle", "记忆备份与迁移"))}</span>
-              <small>${tx("set.memBackupDescHtml", "打包下载全部 <code>.md</code> 记忆，或从 <code>.zip</code> 备份恢复；导入前会自动备份当前记忆。")}</small>
-            </div>
-            <div class="set-row-ctl set-mem-io-acts">
-              <button type="button" class="btn small" data-act="mem-export">${esc(tx("set.memExport", "导出记忆"))}</button>
-              <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
-            </div>
+          <div class="set-mem-io-acts">
+            <button type="button" class="btn small" data-act="mem-export">${esc(tx("set.memExport", "导出记忆"))}</button>
+            <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
           </div>
         </div>
-        <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.notifyTitle", "通知"))}</h4></header>
-        <div class="set-box">
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-notify-level">${esc(tx("set.notifyWhenLabel", "什么时候推送"))}</label>
-              <small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small>
-            </div>
-            <div class="set-row-ctl"><select id="set-notify-level" name="notify_level" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select></div>
-          </div>
+        <div class="set-grid">
+          <label>${esc(tx("set.notifyWhenLabel", "什么时候推送"))}<select name="notify_level" data-pick="compact" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select><small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small></label>
         </div>
         <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 外部接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.otherTitle", "其他"))}</h4></header>
-        <div class="set-box">
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-reply-chars">${esc(tx("set.replyChars", "聊天回复长度"))}</label>
-              <small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small>
-            </div>
-            <div class="set-row-ctl"><input id="set-reply-chars" name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"></div>
-          </div>
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-stall-minutes">${esc(tx("set.stallMins", "多久没进展算卡住"))}</label>
-              <small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small>
-            </div>
-            <div class="set-row-ctl"><input id="set-stall-minutes" name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"></div>
-          </div>
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-bypass">${esc(bypassCopy.title)}</label>
-              ${bypassCopy.hint ? `<small>${esc(bypassCopy.hint)}</small>` : ""}
-            </div>
-            <div class="set-row-ctl"><input id="set-bypass" type="checkbox" switch class="set-switch" name="bypass" ${s.ask_permissions ? "" : "checked"}></div>
-          </div>
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-paused">${esc(pausedCopy.title)}</label>
-              ${pausedCopy.hint ? `<small>${esc(pausedCopy.hint)}</small>` : ""}
-            </div>
-            <div class="set-row-ctl"><input id="set-paused" type="checkbox" switch class="set-switch" name="paused" ${s.paused ? "checked" : ""}></div>
-          </div>
+        <div class="set-grid">
+          <label>${esc(tx("set.replyChars", "聊天回复长度"))}<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small></label>
+          <label>${esc(tx("set.stallMins", "多久没进展算卡住"))}<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small></label>
         </div>
+        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"))}</label>
+        <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> ${esc(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"))}</label>
       </section>
-      <p class="panel-intro set-prefs-note">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
+      <p class="panel-intro">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
     </form>`;
   }
 
@@ -1927,18 +1961,19 @@
       recommendedFoldOpen = !!d.open;
       return;
     }
-    if (d.id === "mem-done-fold" || d.classList.contains("mem-done")) {
-      memDoneFoldOpen = !!d.open;
-      if (d.open && d.hasAttribute("data-done-lazy")) {
-        loadMoreDoneMemory(d, { reset: true });
-      }
-      return;
-    }
-    if (d.id === "mem-msg-fold") {
-      memMsgFoldOpen = !!d.open;
+    if (d.id === "routine-proactive-extra") {
+      proactiveExtraOpen = !!d.open;
       return;
     }
     if (!d.open) return;
+    if (d.classList.contains("mem-done") && d.hasAttribute("data-done-lazy")) {
+      loadMoreDoneMemory(d, { reset: true });
+      return;
+    }
+    if (d.classList.contains("mem-fold")) {
+      hydrateMemoryFold(d);
+      return;
+    }
     if (d.hasAttribute("data-ended-timers") && d.hasAttribute("data-ended-lazy")) {
       loadMoreEndedTimers(d, { reset: true });
       return;
@@ -1952,10 +1987,15 @@
     e.preventDefault();
     const f = e.target;
     try {
-      if (f.id === "mem-reader-edit-form" || f.classList.contains("mem-edit")) {
-        const path = f.dataset?.path || f.closest?.("[data-path]")?.dataset?.path || memSelectedPath;
-        const text = f.text?.value ?? f.querySelector?.("textarea")?.value ?? "";
-        if (path) await saveMemoryReader(path, text, f);
+      if (f.classList.contains("mem-edit")) {
+        const path = f.closest("[data-path]").dataset.path;
+        const text = f.text.value;
+        await api("/api/super/memory", { body: { path, text } });
+        memFileCache.set(path, { text, size: new Blob([text]).size, mod: new Date().toISOString(), preview: memFirstLine(text, "") });
+        memEditing = false;
+        $("#auto-body")._memSig = "";
+        toast(tx("common.saved", "已保存"));
+        loadAuto();
       } else if (f.id === "settings-form") {
         f._autoSave?.flush();
       }
@@ -1970,6 +2010,7 @@
       }
       recommendedDraft = recommendedReadDraft(recRoot);
       syncRecommendedSummaryMeta(recRoot);
+      syncProactiveMeta(recRoot);
       scheduleRecommendedSave();
       return;
     }
@@ -1990,6 +2031,16 @@
     }
   });
 
+  // Debounced auto-save when typing custom proactive check-in prompt copy.
+  $("#auto-body").addEventListener("input", (e) => {
+    if (e.target?.name !== "proactive_checkin_prompt") return;
+    const recRoot = e.target.closest?.("#tm-recommended");
+    if (!recRoot) return;
+    recommendedDraft = recommendedReadDraft(recRoot);
+    syncProactiveMeta(recRoot);
+    scheduleRecommendedSave(600);
+  });
+
   // Empty time fields fall back to the routine's default clock and persist,
   // mirroring the old Settings routine clock blur behavior.
   $("#auto-body").addEventListener("focusout", (e) => {
@@ -2000,6 +2051,7 @@
     if (!el.value) {
       el.value = RECOMMENDED_TIME_FALLBACK[el.name] || "09:00";
       recommendedDraft = recommendedReadDraft(root);
+      syncProactiveMeta(root);
       scheduleRecommendedSave();
     }
   });
@@ -2074,7 +2126,7 @@
       const ov = peerOverviewState(list);
       const card = t.closest(".peer-ov-card");
       const ul = card?.querySelector(".peer-ov-list");
-      if (ul) ul.innerHTML = peerOverviewRowsHTML(ov.shown, peerCardSummary(pr));
+      if (ul) { ul.innerHTML = peerOverviewRowsHTML(ov.shown, peerCardSummary(pr)); gmIn(ul, "is-gm-swap"); }
       if (!ov.canCollapse) {
         t.remove();
       } else {
@@ -2082,6 +2134,10 @@
         const lbl = t.querySelector(".peer-ov-toggle-txt");
         if (lbl) lbl.textContent = peerOverviewToggleLabel(ov.expanded, ov.hiddenCount);
       }
+      return;
+    }
+    if (t.dataset.peerOvRepairCmd) {
+      copyMyPeerInviteForRepair(t.dataset.peerName || "", t, null, { mode: "command" });
       return;
     }
     if (t.dataset.peerOvRepair) {
@@ -2099,7 +2155,7 @@
     if (t.hasAttribute("data-peer-global-toggle")) {
       e.stopPropagation();
       const next = t.getAttribute("aria-checked") !== "true";
-      t.disabled = true;
+      gmSw(t, next, 1);
       try {
         const resp = await api("/api/super/peers/settings", { body: { enabled: next } });
         toast(next ? tx("peer.globalEnabledToast", "已开启狗友收件箱") : tx("peer.globalPausedToast", "已暂停接收全部狗友来信"));
@@ -2109,7 +2165,7 @@
         if (next && resp?.name_auto === true) {
           openPeerModal("card", { focusName: true, refresh: true });
         }
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.dataset.intOpen) {
@@ -2126,19 +2182,21 @@
         toast(tx("int.needConfigFirst", "请先完成必要配置再开启"));
         return;
       }
-      t.disabled = true;
+      const next = !item.enabled;
+      gmSw(t, next, 1);
       try {
-        await api(`/api/super/integrations/${encodeURIComponent(kind)}`, { body: { enabled: !item.enabled } });
-        toast(!item.enabled ? tx("int.enabledToast", "已开启 {name}", { name: locInt(item.name) }) : tx("int.pausedToast", "已暂停 {name}", { name: locInt(item.name) }));
+        await api(`/api/super/integrations/${encodeURIComponent(kind)}`, { body: { enabled: next } });
+        toast(next ? tx("int.enabledToast", "已开启 {name}", { name: locInt(item.name) }) : tx("int.pausedToast", "已暂停 {name}", { name: locInt(item.name) }));
         await loadAuto();
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.hasAttribute("data-int-adv-save")) {
       const url = ($("#int-adv-webhook")?.value || "").trim();
       try {
-        const cur = await api("/api/super/settings");
-        await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_webhook: url } } });
+        const cur = await fetchSettingsCached();
+        const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_webhook: url } } });
+        cacheSettingsData(res, true);
         toast(url ? tx("int.advWebhookSaved", "已保存通用单向推送地址") : tx("int.advWebhookCleared", "已清空通用单向推送地址"));
         loadAuto();
       } catch (err) { toast(err.message, "attn"); }
@@ -2157,24 +2215,26 @@
     }
     if (t.hasAttribute("data-int-adv-lark")) {
       const next = t.getAttribute("aria-checked") !== "true";
-      t.disabled = true;
+      gmSw(t, next, 1);
       try {
-        const cur = await api("/api/super/settings");
-        await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_lark: next } } });
+        const cur = await fetchSettingsCached();
+        const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_lark: next } } });
+        cacheSettingsData(res, true);
         toast(next ? tx("int.advLarkOn", "已开启本机 lark-cli 兜底提醒") : tx("int.advLarkOff", "已关闭本机 lark-cli 兜底提醒"));
         await loadAuto();
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.hasAttribute("data-int-adv-always")) {
       const next = t.getAttribute("aria-checked") !== "true";
-      t.disabled = true;
+      gmSw(t, next, 1);
       try {
-        const cur = await api("/api/super/settings");
-        await api("/api/super/settings", { body: { settings: { ...cur.settings, always_notify: next } } });
+        const cur = await fetchSettingsCached();
+        const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, always_notify: next } } });
+        cacheSettingsData(res, true);
         toast(next ? tx("int.advAlwaysOn", "已开启始终推送") : tx("int.advAlwaysOff", "已关闭始终推送"));
         await loadAuto();
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.dataset.unsubWorker && t.dataset.unsubThread) {
@@ -2200,28 +2260,134 @@
       t.classList.toggle("is-open", inboxRoutesOpen);
       t.setAttribute("aria-expanded", inboxRoutesOpen ? "true" : "false");
       const panel = $("#auto-body")?.querySelector?.("#inbox-routes-panel");
-      if (panel) panel.hidden = !inboxRoutesOpen;
+      if (panel) { panel.hidden = !inboxRoutesOpen; if (inboxRoutesOpen) gmIn(panel); }
       return;
     }
     if (t.dataset.inboxPickThread) {
       selectInboxThread(t.dataset.inboxPickThread);
       return;
     }
-    if (t.dataset.openPath) {
-      openMemoryReader(t.dataset.openPath, { edit: t.dataset.openEdit === "1" });
-      return;
-    }
-    if (t.dataset.act === "mem-dream-jump") {
-      const latest = (memData?.dreams || [])[0];
-      if (latest) openMemoryReader("dreams/" + latest.name);
-      return;
-    }
-    if (t.dataset.act === "mem-start-edit" || t.dataset.act === "mem-cancel-edit" || t.dataset.act === "mem-close-reader") {
-      handleMemoryReaderAction(t.dataset.act);
+    if (t.dataset.openFile) {
+      openFile(t.dataset.openFile);
       return;
     }
     if (t.dataset.act === "mem-search-clear") {
       setMemoryQuery("", { syncInput: true, focus: true });
+      return;
+    }
+    if (t.dataset.act === "dream-sum-toggle") {
+      memDreamExpanded = !memDreamExpanded;
+      if (memData) renderMemoryView($("#auto-body"), memData, { preserveOpen: true });
+      return;
+    }
+    if (t.dataset.act === "mem-ins-edit") {
+      const box = t.closest("[data-path]");
+      if (!box) return;
+      const path = box.dataset.path || "instructions.md";
+      const file = resolveCachedMemFile(path, "file");
+      clearMemInsUndo();
+      box.open = true;
+      memEditing = true;
+      const form = ensureMemoryEditForm(box, file?.text || "");
+      if (form) { form.hidden = false; gmIn(form); }
+      const viewEl = box.querySelector("[data-view]");
+      if (viewEl) viewEl.hidden = true;
+      const toolsEl = box.querySelector(".mem-tools");
+      if (toolsEl) toolsEl.hidden = true;
+      const ta = form?.querySelector("textarea") || box.querySelector("textarea");
+      if (ta) {
+        const sLine = Number(t.dataset.line);
+        const eLine = Number(t.dataset.endLine ?? t.dataset.line);
+        ta.focus();
+        if (Number.isInteger(sLine) && sLine >= 0) {
+          const { start, end } = lineRangeOffsets(ta.value, sLine, Number.isInteger(eLine) ? eLine : sLine);
+          ta.setSelectionRange?.(start, end);
+          const lineH = parseFloat(getComputedStyle(ta).lineHeight) || 21;
+          ta.scrollTop = Math.max(0, (sLine - 3) * lineH);
+        }
+      }
+      return;
+    }
+    if (t.dataset.act === "mem-ins-del") {
+      const box = t.closest("[data-path]");
+      const path = box?.dataset.path || "instructions.md";
+      const file = (memData?.files || []).find((x) => x.name === path);
+      if (!file) return;
+      const sLine = Number(t.dataset.line);
+      const eLine = Number(t.dataset.endLine ?? t.dataset.line);
+      const prevText = file.text || "";
+      const nextText = removeInstructionLines(prevText, sLine, eLine);
+      if (nextText === prevText) return;
+      const rowText = (t.closest(".mem-ins-item")?.querySelector(".mem-ins-text")?.textContent || "").trim();
+      const label = rowText.length > 26 ? rowText.slice(0, 26) + "…" : (rowText || tx("mem.insInferredFallback", "该条推断"));
+      t.disabled = true;
+      try {
+        await api("/api/super/memory", { body: { path, text: nextText } });
+        clearMemInsUndo();
+        memInsUndo = {
+          prevText,
+          label,
+          timer: setTimeout(() => {
+            memInsUndo = null;
+            if (view === "auto" && autoTab === "memory" && !memEditing && memData) {
+              renderMemoryView($("#auto-body"), memData, { preserveOpen: true });
+            }
+          }, 12000),
+        };
+        file.text = nextText;
+        $("#auto-body")._memSig = "";
+        toast(tx("common.deletedAndSaved", "已删掉并保存"));
+        await loadAuto();
+      } catch (err) {
+        t.disabled = false;
+        toast(err.message, "attn");
+      }
+      return;
+    }
+    if (t.dataset.act === "mem-ins-undo") {
+      if (!memInsUndo) return;
+      const prevText = memInsUndo.prevText;
+      t.disabled = true;
+      try {
+        await api("/api/super/memory", { body: { path: "instructions.md", text: prevText } });
+        clearMemInsUndo();
+        $("#auto-body")._memSig = "";
+        toast(tx("common.restored", "已恢复"));
+        await loadAuto();
+      } catch (err) {
+        t.disabled = false;
+        toast(err.message, "attn");
+      }
+      return;
+    }
+    if (t.dataset.act === "mem-edit" || t.dataset.act === "mem-cancel") {
+      const box = t.closest("[data-path]");
+      if (!box) return;
+      memEditing = t.dataset.act === "mem-edit";
+      if (memEditing) {
+        clearMemInsUndo();
+        const path = box.dataset.path;
+        let file = resolveCachedMemFile(path, "file");
+        if (!file || file.summary_only) {
+          try { file = await ensureMemFileText(path, "file"); } catch (err) { memEditing = false; toast(err.message, "attn"); return; }
+        }
+        const form = ensureMemoryEditForm(box, file?.text || "");
+        if (form) { form.hidden = false; gmIn(form); }
+        const viewEl = box.querySelector("[data-view]");
+        if (viewEl) viewEl.hidden = true;
+        const toolsEl = box.querySelector(".mem-tools");
+        if (toolsEl) toolsEl.hidden = true;
+        form?.querySelector("textarea")?.focus();
+      } else {
+        const form = box.querySelector(".mem-edit");
+        if (form) form.hidden = true;
+        const viewEl = box.querySelector("[data-view]");
+        if (viewEl) { viewEl.hidden = false; gmIn(viewEl); }
+        const toolsEl = box.querySelector(".mem-tools");
+        if (toolsEl) toolsEl.hidden = false;
+        $("#auto-body")._memSig = "";
+        loadAuto();
+      }
       return;
     }
     if (t.dataset.act === "timer-open") {
@@ -2229,7 +2395,7 @@
       return;
     }
     if (t.dataset.act === "dream-now") {
-      t.disabled = true; t.textContent = tx("mem.organizingBtn", "整理中…");
+      t.disabled = true; t.textContent = tx("mem.dreamStarting", "开始中…");
       try { await api("/api/super/dream", { body: {} }); toast(tx("mem.dreamStartedToast", "Collie 去做梦了")); }
       catch (err) { toast(err.message, "attn"); }
       loadAuto();

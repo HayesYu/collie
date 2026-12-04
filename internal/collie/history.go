@@ -30,6 +30,7 @@ type Ended struct {
 	CreatedBy   string    `json:"created_by,omitempty"`
 	Subscribers []string  `json:"subscribers,omitempty"`
 	Reason      string    `json:"reason,omitempty"`
+	Unflushed   bool      `json:"unflushed,omitempty"`
 	Session     string    `json:"session"`
 	Ended       time.Time `json:"ended"`
 }
@@ -97,6 +98,9 @@ func mergeEndedMeta(dst, prev *Ended) {
 	if dst.Reason == "" {
 		dst.Reason = prev.Reason
 	}
+	if !dst.Unflushed && prev.Unflushed {
+		dst.Unflushed = true
+	}
 }
 
 func (s *Server) remember(e *Ended) {
@@ -104,14 +108,22 @@ func (s *Server) remember(e *Ended) {
 	defer history.Unlock()
 	s.loadHistory()
 	kept := history.list[:0]
+	var prevID string
 	for _, x := range history.list {
 		if x.Kind == e.Kind && x.Session == e.Session && x.Machine == e.Machine {
+			if prevID == "" && x.ID != "" {
+				prevID = x.ID
+			}
 			mergeEndedMeta(e, x)
 			continue
 		}
 		kept = append(kept, x)
 	}
-	e.ID = randomToken()[:10]
+	if prevID != "" {
+		e.ID = prevID
+	} else {
+		e.ID = randomToken()[:10]
+	}
 	history.list = append([]*Ended{e}, kept...)
 	if len(history.list) > maxEnded {
 		history.list = history.list[:maxEnded]
@@ -136,6 +148,59 @@ func (s *Server) findEndedByName(name string) *Ended {
 		if best == nil || x.Ended.After(best.Ended) {
 			best = x
 		}
+	}
+	if best == nil {
+		return nil
+	}
+	cp := *best
+	if len(best.Subscribers) > 0 {
+		cp.Subscribers = append([]string(nil), best.Subscribers...)
+	}
+	return &cp
+}
+
+// findEndedForWorker returns the archived session matching a worker record,
+// preferring an exact (kind, machine, session) match before falling back to
+// worker name + creation time so reused worker names never bind to stale runs.
+func (s *Server) findEndedForWorker(wk *Worker) *Ended {
+	if s == nil || wk == nil {
+		return nil
+	}
+	history.Lock()
+	defer history.Unlock()
+	s.loadHistory()
+	wantKind := canonicalSessionKind(wk.Kind)
+	wantMachine := workerMachineID(wk)
+	wantSess := strings.TrimSpace(wk.Session)
+	var bySess, byNameAfter, byNameAny *Ended
+	for _, x := range history.list {
+		if x == nil || x.Session == "" {
+			continue
+		}
+		if wantSess != "" && x.Session == wantSess && x.Machine == wantMachine &&
+			(wantKind == "" || canonicalSessionKind(x.Kind) == wantKind) {
+			if bySess == nil || x.Ended.After(bySess.Ended) {
+				bySess = x
+			}
+			continue
+		}
+		if wk.Name != "" && x.Name == wk.Name && wantSess == "" {
+			if !wk.CreatedAt.IsZero() && !x.Ended.Before(wk.CreatedAt) {
+				if byNameAfter == nil || x.Ended.Before(byNameAfter.Ended) {
+					byNameAfter = x
+				}
+			}
+			if byNameAny == nil || x.Ended.After(byNameAny.Ended) {
+				byNameAny = x
+			}
+		}
+	}
+	best := bySess
+	if best == nil {
+		best = byNameAfter
+	}
+	if best == nil {
+		best = byNameAny
 	}
 	if best == nil {
 		return nil
@@ -262,7 +327,7 @@ func (s *Server) deleteHistory(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getTranscript(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	kind, session := q.Get("kind"), q.Get("session")
-	kind = normalizeRouterLiveKind(kind)
+	kind = canonicalSessionKind(normalizeRouterLiveKind(kind))
 	if session == "" || strings.ContainsAny(session, "/\\*?[") {
 		writeJSON(w, 400, map[string]any{"error": "bad session"})
 		return

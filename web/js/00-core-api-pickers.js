@@ -1,8 +1,4 @@
 
-  // #t16637: the inline boot watchdog in index.html arms a 3.5s timer that
-  // surfaces a reload prompt when /app.js never executes (hub restart / network
-  // switch mid-load). The bundle running at all means the white-screen failure
-  // mode is over, so disarm it immediately — before any async boot work.
   try { window.__collieBootWatchdog?.cancel?.(); } catch {}
 
   const $ = (s, el = document) => el.querySelector(s);
@@ -37,12 +33,6 @@
   }
   rebuildTimeFormatters();
 
-  // ───────────────────────────── custom assistant identity (#t17083 / #t17085)
-  // Restrained nickname + avatar for the local Collie. The server is the
-  // security boundary: only data: URLs with png/jpeg/webp MIME, strict
-  // base64 and a 64 KiB decoded cap (plus magic-byte sniffing) are accepted.
-  // The client pre-crops a center square to 128×128 and compresses to
-  // <=48 KiB so the stored payload and every Pals wire copy stay tiny.
   const COLLIE_DEFAULT_ICON_HTML = '<img src="/icon.svg" alt="">';
   const IDENTITY_AVATAR_PX = 128;
   const IDENTITY_AVATAR_MAX_BYTES = 48 * 1024;
@@ -90,9 +80,6 @@
   function avatarIsBitmapSrc(src) {
     return /^data:image\/(?:png|jpeg|webp);base64,/i.test(String(src || ""));
   }
-  // Raster photo source: canonical data URL in the real hub, or a relative
-  // avatar fixture shipped by the static Pages demo. Both must opt out of the
-  // legacy monochrome icon invert in dark mode.
   function avatarIsRasterSrc(src) {
     return avatarIsBitmapSrc(src) || IDENTITY_DEMO_AVATAR_RE.test(String(src || ""));
   }
@@ -129,10 +116,6 @@
   function peerAvatarSpanHTML(p) {
     return `<span class="pm-peer-av">${peerAvatarImgHTML(p, p && p.name)}</span>`;
   }
-  // Chat-row avatar for a Collie-role entry. Inbound pal letters are stored as
-  // peer-note entries with ref "peer:<peerID>:<topic>"; those rows carry the
-  // *sender pal's* synced avatar (default mark when absent). Everything else
-  // (normal Collie replies, thinking-adjacent rows) uses the local identity.
   function collieRowAvatarHTML(e) {
     const ref = String(e && e.ref || "");
     if (e && e.tone === "peer-note") {
@@ -328,13 +311,6 @@
   function patchPeerCardAvatar() {
     const box = $("#peer-card-av");
     if (!box) return;
-    // The Collie 名片 is this Hub's own card, so its mark is the live local
-    // assistant identity: identityProfile is applied synchronously from every
-    // identity GET/POST (boot load, save, reset). Do NOT resolve it from the
-    // async peers caches (peerHubAvatarSrc / intModalDraft.data.hub_avatar):
-    // after a reset those can be cleared while a previously opened modal's
-    // draft still carries the old data URL, and the `||` chain would
-    // resurrect the stale custom avatar on reopen.
     box.innerHTML = collieAvatarImgHTML();
   }
   // Repaint every surface that shows the Collie name/mark after an identity
@@ -349,9 +325,6 @@
       if (prev) prev.innerHTML = identityPreviewImgHTML();
     } catch {}
     try {
-      // The sidebar "和 Collie 对话" entry icon is the assistant's own mark
-      // (a chat-entry surface, unlike the excluded top product brand logo),
-      // so it follows the custom nickname/avatar like the chat rows do.
       const navIco = $("#nav-collie .nav-ico");
       if (navIco) navIco.innerHTML = collieAvatarImgHTML();
     } catch {}
@@ -588,11 +561,6 @@
     bar.onclick = () => location.reload();
     document.body.append(bar);
   }
-  // ───────────────────────────── other hubs
-  // Hubs on networks that can't reach each other (a devbox, a cloud
-  // computer, a Mac mini at home) can all be reached from this browser.
-  // Their sessions join this sidebar with every id tagged "!<key>"; any
-  // request that names a tagged id goes straight to that hub, with its token.
   let hubs = [];              // [{ key, name, url, token }], kept on this hub
   const remote = new Map();   // key -> { state, ext, hist, online, es }
   const tagged = (v, k) => (v || "") + "!" + k;
@@ -673,11 +641,12 @@
     userScrolledSinceCacheHydrate = false;
     collieUserGestureSinceHydrate = false;
     cachedUnreadFirstId = "";
-    sup = { router: { status: "asleep" }, entries: [], workers: [], pending: [], pinned: [], queued: 0 };
+    sup = { router: { status: "asleep" }, entries: [], workers: [], pending: [], topics: [], queued: 0 };
     localState = { ok: false, agents: [], shells: [] };
     state = localState;
     older = [];
     olderMore = null;
+    cancelOlderTrimTimer();
     _lastRenderedSuperEntries = null;
     superBodyKey = "";
     superSig = "";
@@ -810,6 +779,7 @@
         headers, body: r.body,
         credentials: r.hub ? "omit" : "same-origin",
         ...(opts.keepalive ? { keepalive: true } : {}),
+        ...(opts.priority ? { priority: opts.priority } : {}),
         signal,
       });
     } catch (err) {
@@ -893,10 +863,6 @@
     return new EventSource(r.url + (r.url.includes("?") ? "&" : "?") + "access_token=" + encodeURIComponent(r.hub.token));
   }
   const paneURL = (id, rest) => `/api/panes/${encodeURIComponent(id)}/${rest}`;
-  // ───────────────────────────── pickers
-  // Every <select> keeps its value (forms read it as before) but shows a quiet
-  // button and a menu that matches the app; on a phone the menu is a sheet.
-  // Options may carry data-glyph (agent icon), data-dot (status) and data-sub.
   const hasNativePopover = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
   function initManualPopover(el) {
     if (hasNativePopover && el && typeof el.setAttribute === "function") {
@@ -925,9 +891,6 @@
     }
     el.hidden = true;
   }
-  // Mount overlays inside any open modal <dialog> (so they stay non-inert) while
-  // promoting them into the browser Top Layer via popover="manual" so ancestor
-  // transforms, containment, or overflow:hidden never offset or clip them.
   function syncOverlayLayer(pop, back, { showPop, showBack, host }) {
     const targetHost = host || document.body;
     if (showPop) {
@@ -1015,98 +978,12 @@
   let pickOpen = null;
   const optIcon = (o) => o.dataset.glyph ? `<span class="pi">${GLYPHS[o.dataset.glyph] || ""}</span>`
     : o.dataset.dot ? `<span class="pi"><span class="dot ${esc(o.dataset.dot)}"></span></span>` : "";
-  function pickShouldUseSeg(sel) {
-    const maxSeg = Number(sel?.dataset?.segMax) || 0;
-    if (maxSeg < 2 || sel?.dataset?.loading === "1") return false;
-    const opts = Array.from(sel.options || []);
-    if (opts.length < 2 || opts.length > maxSeg) return false;
-    if (opts.some((o) => o.value === "__custom")) return false;
-    return true;
-  }
-  function ensureAutoSeg(sel, b) {
-    if (sel._seg) return sel._seg;
-    const seg = document.createElement("div");
-    seg.className = "auto-seg";
-    seg.setAttribute("role", "radiogroup");
-    const lbl = sel.dataset?.title || sel.title || sel.getAttribute?.("aria-label") || "";
-    if (lbl) seg.setAttribute("aria-label", lbl);
-    seg.addEventListener("click", (e) => {
-      const btn = e.target?.closest?.(".auto-seg-btn");
-      if (!btn || btn.disabled || sel.disabled) return;
-      const v = btn.dataset.v ?? "";
-      if (sel.value === v) return;
-      sel.value = v;
-      syncPick(sel);
-      sel.dispatchEvent(new Event("input", { bubbles: true }));
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    seg.addEventListener("keydown", (e) => {
-      const btns = [...(seg.querySelectorAll?.(".auto-seg-btn:not([disabled])") || [])];
-      if (!btns.length) return;
-      const cur = btns.indexOf(document.activeElement);
-      let next = -1;
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (cur + 1 + btns.length) % btns.length;
-      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (cur - 1 + btns.length) % btns.length;
-      else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = btns.length - 1;
-      if (next < 0) return;
-      e.preventDefault();
-      const target = btns[next];
-      target.focus?.({ preventScroll: true });
-      const v = target.dataset.v ?? "";
-      if (sel.value !== v) {
-        sel.value = v;
-        syncPick(sel);
-        sel.dispatchEvent(new Event("input", { bubbles: true }));
-        sel.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-    });
-    sel._seg = seg;
-    if (typeof b.after === "function") b.after(seg);
-    return seg;
-  }
   function syncPick(sel) {
     const b = sel._pick;
     if (!b) return;
     const o = sel.selectedOptions?.[0];
     b.querySelector(".pv").innerHTML = o ? optIcon(o) + `<span class="pt">${esc(o.dataset?.short || o.textContent)}</span>` : "";
     b.disabled = sel.disabled;
-    const useSeg = pickShouldUseSeg(sel);
-    if (useSeg) {
-      if (pickOpen === sel) closePick();
-      b.hidden = true;
-      const seg = ensureAutoSeg(sel, b);
-      seg.hidden = !!sel.hidden;
-      const opts = Array.from(sel.options || []);
-      const curVal = sel.value;
-      const optSig = opts.map((opt) => `${opt.value}\x1f${opt.dataset?.short || opt.textContent}\x1f${opt.disabled ? 1 : 0}`).join("\x1e");
-      if (seg._optSig !== optSig) {
-        seg._optSig = optSig;
-        const hasMatch = opts.some((opt) => opt.value === curVal);
-        seg.innerHTML = opts.map((opt, idx) => {
-          const on = opt.value === curVal;
-          const dis = !!(sel.disabled || opt.disabled);
-          const text = opt.dataset?.short || opt.textContent;
-          return `<button type="button" class="auto-seg-btn${on ? " is-on" : ""}" role="radio" data-v="${esc(opt.value)}" aria-checked="${on ? "true" : "false"}" tabindex="${on || (!hasMatch && idx === 0) ? "0" : "-1"}"${dis ? " disabled" : ""}>${esc(text)}</button>`;
-        }).join("");
-      } else {
-        let anyChecked = false;
-        const btns = [...(seg.querySelectorAll?.(".auto-seg-btn") || [])];
-        for (let i = 0; i < btns.length; i++) {
-          const btn = btns[i];
-          const opt = opts[i];
-          const on = (btn.dataset.v ?? "") === curVal;
-          if (on) anyChecked = true;
-          btn.classList.toggle("is-on", on);
-          btn.setAttribute("aria-checked", on ? "true" : "false");
-          btn.tabIndex = on ? 0 : -1;
-          btn.disabled = !!(sel.disabled || opt?.disabled);
-        }
-        if (!anyChecked && btns[0]) btns[0].tabIndex = 0;
-      }
-      return;
-    }
-    if (sel._seg) sel._seg.hidden = true;
     b.hidden = sel.hidden;
   }
   function enhance(sel) {
@@ -1117,21 +994,13 @@
     if (sel.title) b.title = sel.title;
     b.setAttribute("aria-haspopup", "listbox");
     b.setAttribute("aria-expanded", "false");
-    b.innerHTML = sel.dataset.pick === "chip"
-      ? `<span class="pv"></span><svg class="pc" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg>`
-      : `<span class="pv"></span><svg class="pc pc-ud" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.25 6.25L8 3.5l2.75 2.75M5.25 9.75L8 12.5l2.75-2.75"/></svg>`;
+    b.innerHTML = `<span class="pv"></span><svg class="pc" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>`;
     sel._pick = b;
     sel.classList.add("picked");
     sel.tabIndex = -1;
     sel.setAttribute("aria-hidden", "true");
     sel.after(b);
-    sel.addEventListener("focus", () => {
-      if (sel._seg && !sel._seg.hidden) {
-        (sel._seg.querySelector?.('.auto-seg-btn[aria-checked="true"]') || sel._seg.querySelector?.(".auto-seg-btn"))?.focus?.({ preventScroll: true });
-      } else {
-        b.focus({ preventScroll: true });
-      }
-    });
+    sel.addEventListener("focus", () => b.focus({ preventScroll: true }));
     b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); pickOpen === sel ? closePick() : openPick(sel); });
     b.addEventListener("keydown", (e) => {
       if ((e.key === "ArrowDown" || e.key === "ArrowUp") && pickOpen !== sel) { e.preventDefault(); openPick(sel); }

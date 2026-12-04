@@ -7,14 +7,14 @@ import (
 	"testing"
 )
 
-// TestAuto5TabsV3StaticContracts pins the v0.3.34 Automation 5-tab UI upgrade
-// across web/ and the regenerated docs/demo/ bundle:
-//  1. Unified 792px centered container with same-axis left-aligned tabs.
-//  2. Pure-white (0 grey wash) canvas with 1px hairline skeleton (light + dark).
-//  3. Per-page layered layout (Integrations 3/2-col cards + pals box, Settings 6
-//     light group boxes, Memory/Timers/Inbox paper flow with crisp 1px controls).
-//  4. Compact segmented controls for small option sets (2-5) and content-sized
-//     1.25px double-chevron dropdowns for multi-option lists.
+// TestAuto5TabsV3StaticContracts pins the restored lightweight 770dbf2 Automation
+// 5-tab chassis + softened typography (#t24675 / #t24677) across web/ and docs/demo/:
+//  1. Left-aligned 52px #v-auto .d-head + minimal 4-line capsule .tabs (no .auto-tabs-bar).
+//  2. Centered 820px .auto-body (960px .is-integrations) + unified 14px white .card.
+//  3. Restrained 500/400 font weights and 13px-13.5px sizing across all 5 tabs.
+//  4. Zero leftover 09-automation-v3.css heavy override shells (.auto-seg, .set-box, #mem-shell).
+//  5. Lossless preservation of OKR card, Proactive Check-in, Router quota fallback,
+//     local plugins web_url, and Pals timeline.
 func TestAuto5TabsV3StaticContracts(t *testing.T) {
 	t.Parallel()
 	root := filepath.Join("..", "..")
@@ -32,77 +32,87 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 			t.Errorf("missing contract %q: %s", needle, msg)
 		}
 	}
+	notContains := func(haystack, needle, msg string) {
+		t.Helper()
+		if strings.Contains(haystack, needle) {
+			t.Errorf("unexpected leftover v3 bloat %q: %s", needle, msg)
+		}
+	}
 
 	for _, prefix := range []string{"web", filepath.Join("docs", "demo")} {
 		html := read(filepath.Join(prefix, "index.html"))
 		css := read(filepath.Join(prefix, "app.css"))
 		app := read(filepath.Join(prefix, "app.js"))
 
-		// 1. HTML shell: unified tab bar wrapper + accessible tabs + inbox counter badge.
-		contains(html, `<div class="auto-tabs-bar">`, prefix+" wraps #auto-tabs in .auto-tabs-bar")
-		contains(html, `<div class="tabs" id="auto-tabs">`, prefix+" keeps #auto-tabs selector contract intact")
+		// 1. HTML shell: lightweight #auto-tabs directly under #v-auto (no .auto-tabs-bar / #mem-reader-dialog).
+		contains(html, `<div class="tabs" id="auto-tabs">`, prefix+" keeps lightweight #auto-tabs directly under #v-auto")
 		for _, tab := range []string{"memory", "timers", "inbox", "integrations", "settings"} {
 			contains(html, `role="tab" data-tab="`+tab+`"`, prefix+" tab "+tab+" carries role=tab")
 		}
-		contains(html, `id="auto-tab-inbox-cnt"`, prefix+" inbox tab keeps unread counter span")
+		notContains(html, `<div class="auto-tabs-bar">`, prefix+" must not wrap #auto-tabs in removed .auto-tabs-bar")
+		notContains(html, `id="auto-tab-inbox-cnt"`, prefix+" must not carry removed #auto-tab-inbox-cnt badge")
+		notContains(html, `id="mem-reader-dialog"`, prefix+" must not carry removed #mem-reader-dialog")
 
-		// 2. CSS: 792px centered axis, underline border indicator, pure-white 1px skeleton,
-		//    unified 3-tier borderless button grammar, soft-trough segmented controls & mobile.
+		// 2. CSS: 770dbf2 lightweight chassis + softened 500/400 typography + preserved feature styles.
 		for _, needle := range []string{
-			"--auto-col: 792px;",
-			"--auto-tonal:",
-			"--auto-seg-bg:",
-			"--auto-attn-soft:",
-			"--auto-ghost-hover:",
-			"#v-auto .auto-tabs-bar",
-			"#v-auto #auto-tabs {",
-			"max-width: var(--auto-col);",
-			"margin-inline: auto;",
-			"scroll-snap-type: inline proximity;",
-			"border-block-end: 2px solid var(--fg);",
-			"#v-auto #auto-body > *",
-			".pick .pc.pc-ud {",
-			".auto-seg {",
-			".auto-seg-btn {",
-			"#v-auto .btn.primary {",
-			"#v-auto .set-sec .pick.compact {",
-			"width: auto;",
-			"#v-auto .mem-shell {",
-			"#v-auto .mem-reader-pane {",
-			"dialog.mem-reader-dialog {",
-			"#v-auto .tm-new-btn {",
-			"#v-auto .set-box {",
-			"#v-auto .set-row {",
-			"#v-auto .int-grid.is-two {",
-			"#v-auto #peer-int-card .int-status.is-paused ~ .int-act",
-			"#v-auto .peer-ov-row .btn.primary.small {",
-			"#v-auto .mem-quiet-fold > summary::before {",
-			"#v-auto .set-row.is-stack-mobile .set-row-copy {",
+			"#v-auto .d-head { min-height: 52px; flex: none; }",
+			"#v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }",
+			".tabs button.on { background: var(--bg-3); color: var(--fg); font-weight: 500; }",
+			"calc((100% - 820px) / 2)",
+			".card { border: 1px solid var(--line); border-radius: 14px; background: var(--bg);",
+			".card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 500; font-size: 13px; }",
+			".set-sec header h4 { margin: 0; font-size: 13.5px; font-weight: 500; }",
+			".set-sec label { display: grid; gap: 6px; align-content: start; font-size: 12.5px; font-weight: 400;",
+			".set-grid.three {",
+			".set-fallback-row {",
+			".chp-fallback-bar {",
+			".mem-chev {",
+			".mem-mod {",
+			".int-web-link",
 			"@media (forced-colors: active)",
 		} {
-			contains(css, needle, prefix+" app.css v3 contract")
+			contains(css, needle, prefix+" app.css restored 770dbf2 contract")
+		}
+		for _, removed := range []string{
+			"--auto-col: 792px;",
+			"#v-auto .auto-tabs-bar",
+			".auto-seg {",
+			"#v-auto .set-box {",
+			"#v-auto .mem-shell {",
+			"dialog.mem-reader-dialog {",
+			".mem-okr-row {",
+			"#v-auto .int-grid.is-two {",
+		} {
+			notContains(css, removed, prefix+" app.css must strip removed 09-automation-v3.css bloat")
 		}
 
-		// 3. JS: segmented control helper, double-chevron trigger, 6 settings boxes, 2-col local plugins.
+		// 3. JS: keeps all post-770dbf2 features cleanly wired while removing v3 segmented/reader bloat.
 		for _, needle := range []string{
-			"function pickShouldUseSeg(sel)",
-			"function ensureAutoSeg(sel, b)",
-			`<svg class="pc pc-ud" viewBox="0 0 16 16"`,
 			"function syncAutoTabsUI(activeTab)",
-			"function splitColonLabel(raw)",
-			`class="int-grid is-two"`,
-			`class="set-box"`,
-			`data-seg-max="4"`,
-			`data-seg-max="5"`,
+			"function routerFallbackFieldHTML(s)",
+			"function pluginCanOpenWeb(p)",
+			"proactive_checkin",
+			`class="set-grid three"`,
 			`input type="checkbox" switch class="set-switch"`,
 		} {
-			contains(app, needle, prefix+" app.js v3 contract")
+			contains(app, needle, prefix+" app.js preserved feature contract")
+		}
+		for _, removed := range []string{
+			"function pickShouldUseSeg(sel)",
+			"function ensureAutoSeg(sel, b)",
+			"function openMemoryReader(",
+			"function parseOkrSummary(",
+			"function okrPreviewHTML(",
+			`class="set-box"`,
+			`class="int-grid is-two"`,
+		} {
+			notContains(app, removed, prefix+" app.js must strip removed v3 shell code")
 		}
 	}
 }
 
-// TestAuto5TabsV3SelectorBehaviorJS exercises the actual segmented-control and
-// enhanced-select helpers from web/app.js inside a Node VM sandbox.
+// TestAuto5TabsV3SelectorBehaviorJS exercises the restored lightweight enhance/syncPick
+// select helpers and syncAutoTabsUI from web/app.js inside a Node VM sandbox.
 func TestAuto5TabsV3SelectorBehaviorJS(t *testing.T) {
 	t.Parallel()
 	nodeBin, err := exec.LookPath("node")
@@ -111,7 +121,6 @@ func TestAuto5TabsV3SelectorBehaviorJS(t *testing.T) {
 	}
 	root := filepath.Join("..", "..")
 	jsTest := `
-const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
@@ -145,11 +154,9 @@ function extractFn(src, name) {
 }
 
 const fns = [
-  extractFn(appSrc, "pickShouldUseSeg"),
-  extractFn(appSrc, "ensureAutoSeg"),
   extractFn(appSrc, "syncPick"),
   extractFn(appSrc, "enhance"),
-  extractFn(appSrc, "splitColonLabel"),
+  extractFn(appSrc, "syncAutoTabsUI"),
 ].join("\n\n");
 
 function makeEl(tag) {
@@ -166,7 +173,6 @@ function makeEl(tag) {
     tabIndex: 0,
     dataset: {},
     _innerHTML: "",
-    _children: [],
     _siblings: [],
     classList: {
       add: (...c) => c.forEach((x) => x && cls.add(x)),
@@ -180,55 +186,18 @@ function makeEl(tag) {
       if (!listeners.has(ev)) listeners.set(ev, []);
       listeners.get(ev).push(fn);
     },
-    dispatchEvent(e) {
-      e.target = e.target || el;
-      for (const fn of (listeners.get(e.type) || [])) fn(e);
-      return true;
-    },
     after(node) { el._siblings.push(node); },
-    focus() { sandbox.document.activeElement = el; },
     querySelector(sel) {
       if (sel === ".pv") {
         if (!el._pv) el._pv = makeEl("span");
         return el._pv;
       }
-      if (sel === '.auto-seg-btn[aria-checked="true"]') {
-        return el._children.find((c) => c.getAttribute("aria-checked") === "true") || null;
-      }
-      if (sel === ".auto-seg-btn") return el._children[0] || null;
       return null;
-    },
-    querySelectorAll(sel) {
-      if (sel === ".auto-seg-btn:not([disabled])") return el._children.filter((c) => !c.disabled);
-      if (sel === ".auto-seg-btn") return [...el._children];
-      return [];
     },
   };
   Object.defineProperty(el, "innerHTML", {
     get() { return el._innerHTML; },
-    set(html) {
-      el._innerHTML = String(html);
-      el._children = [];
-      const re = /<button\b([^>]*)>([\s\S]*?)<\/button>/g;
-      let m;
-      while ((m = re.exec(el._innerHTML))) {
-        const b = makeEl("button");
-        const attrStr = m[1];
-        b.textContent = m[2];
-        const dv = attrStr.match(/data-v="([^"]*)"/);
-        if (dv) b.dataset.v = dv[1];
-        const ac = attrStr.match(/aria-checked="([^"]*)"/);
-        if (ac) b.setAttribute("aria-checked", ac[1]);
-        const ti = attrStr.match(/tabindex="([^"]*)"/);
-        if (ti) b.tabIndex = Number(ti[1]);
-        const rl = attrStr.match(/role="([^"]*)"/);
-        if (rl) b.setAttribute("role", rl[1]);
-        if (/\bdisabled\b/.test(attrStr)) b.disabled = true;
-        if (/class="[^"]*\bis-on\b/.test(attrStr)) b.classList.add("is-on");
-        b.closest = (s) => (s === ".auto-seg-btn" ? b : null);
-        el._children.push(b);
-      }
-    },
+    set(html) { el._innerHTML = String(html); },
   });
   return el;
 }
@@ -252,15 +221,18 @@ function makeSelect(opts, dataset = {}, value) {
   return sel;
 }
 
+const tabBtns = ["memory", "timers", "inbox", "integrations", "settings"].map((tab) => {
+  const b = makeEl("button");
+  b.dataset.tab = tab;
+  return b;
+});
+
 const sandbox = {
   document: {
     activeElement: null,
     createElement: (t) => makeEl(t),
   },
-  Event: class FakeEvent {
-    constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; }
-    preventDefault() { this.defaultPrevented = true; }
-  },
+  $$: (sel) => (sel === "#auto-tabs button" ? tabBtns : []),
   esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
   optIcon: () => "",
   pickOpen: null,
@@ -268,95 +240,40 @@ const sandbox = {
   openPick: () => {},
 };
 
-vm.runInNewContext(fns + "\n;globalThis.__exp = { pickShouldUseSeg, ensureAutoSeg, syncPick, enhance, splitColonLabel };", sandbox);
-const { pickShouldUseSeg, syncPick, enhance, splitColonLabel } = sandbox.__exp;
+vm.runInNewContext(fns + "\n;globalThis.__exp = { syncPick, enhance, syncAutoTabsUI };", sandbox);
+const { syncPick, enhance, syncAutoTabsUI } = sandbox.__exp;
 
-// 1. splitColonLabel handles both full-width and ASCII colons cleanly.
-assert.deepEqual({ ...splitColonLabel("跳过权限确认：自动执行命令") }, { title: "跳过权限确认", hint: "自动执行命令" });
-assert.deepEqual({ ...splitColonLabel("Pause intake: keep storing events") }, { title: "Pause intake", hint: "keep storing events" });
-assert.deepEqual({ ...splitColonLabel("Plain label") }, { title: "Plain label", hint: "" });
-
-// 2. Multi-option select without segMax renders refined double-chevron dropdown (.pc-ud).
+// 1. Compact select uses clean 770dbf2 single-chevron dropdown without segmented-control bloat.
 const modelSel = makeSelect([
   { value: "sonnet", label: "Sonnet" },
   { value: "opus", label: "Opus" },
   { value: "haiku", label: "Haiku" },
 ], { pick: "compact" }, "sonnet");
 enhance(modelSel);
-assert.equal(pickShouldUseSeg(modelSel), false);
 assert.equal(modelSel._pick.hidden, false);
-assert.match(modelSel._pick.innerHTML, /class="pc pc-ud"/, "regular enhanced select must use double-chevron .pc-ud");
 assert.equal(modelSel._seg, undefined);
+assert.doesNotMatch(modelSel._pick.innerHTML, /pc-ud/, "restored select uses clean single chevron");
+assert.equal(modelSel._pick._pv.innerHTML, '<span class="pt">Sonnet</span>');
 
-// Composer chip keeps single chevron.
+modelSel.value = "opus";
+modelSel.disabled = true;
+syncPick(modelSel);
+assert.equal(modelSel._pick._pv.innerHTML, '<span class="pt">Opus</span>');
+assert.equal(modelSel._pick.disabled, true);
+
+// 2. Composer chip keeps compact chip styling.
 const chipSel = makeSelect([{ value: "a", label: "A" }, { value: "b", label: "B" }], { pick: "chip" }, "a");
 enhance(chipSel);
-assert.doesNotMatch(chipSel._pick.innerHTML, /pc-ud/, "composer chip keeps compact single chevron");
+assert.match(chipSel._pick.className, /\bpick\b.*\bchip\b/);
 
-// 3. Few-option select with data-seg-max="4" upgrades into accessible segmented control.
-const kindSel = makeSelect([
-  { value: "claude", label: "Claude" },
-  { value: "codex", label: "Codex" },
-  { value: "antigravity", label: "Antigravity" },
-  { value: "cursor", label: "Cursor" },
-], { pick: "compact", segMax: "4", title: "Router Agent" }, "claude");
-enhance(kindSel);
-assert.equal(pickShouldUseSeg(kindSel), true);
-assert.equal(kindSel._pick.hidden, true, "dropdown trigger hidden when segmented control is active");
-assert.ok(kindSel._seg, "segmented control element created");
-assert.equal(kindSel._seg.getAttribute("role"), "radiogroup");
-assert.equal(kindSel._seg.getAttribute("aria-label"), "Router Agent");
-assert.equal(kindSel._seg.hidden, false);
-assert.equal(kindSel._seg._children.length, 4);
-assert.equal(kindSel._seg._children[0].getAttribute("aria-checked"), "true");
-assert.equal(kindSel._seg._children[0].tabIndex, 0);
-assert.equal(kindSel._seg._children[1].tabIndex, -1);
-
-// Clicking a segment updates select value and fires input + change events.
-const fired = [];
-kindSel.addEventListener("input", () => fired.push("input"));
-kindSel.addEventListener("change", () => fired.push("change"));
-kindSel._seg.dispatchEvent({ type: "click", target: kindSel._seg._children[1] });
-assert.equal(kindSel.value, "codex");
-assert.deepEqual(fired, ["input", "change"]);
-assert.equal(kindSel._seg._children[1].getAttribute("aria-checked"), "true");
-assert.equal(kindSel._seg._children[0].getAttribute("aria-checked"), "false");
-
-// ArrowRight keyboard navigation moves focus & updates value.
-fired.length = 0;
-sandbox.document.activeElement = kindSel._seg._children[1];
-let prevented = false;
-kindSel._seg.dispatchEvent({ type: "keydown", key: "ArrowRight", preventDefault() { prevented = true; } });
-assert.equal(prevented, true);
-assert.equal(kindSel.value, "antigravity");
-assert.deepEqual(fired, ["input", "change"]);
-assert.equal(sandbox.document.activeElement, kindSel._seg._children[2]);
-
-// 4. Dynamic fallback: adding extra plugin options past segMax switches cleanly back to dropdown.
-kindSel.options.push({ value: "local-plugin", label: "Local Plugin", disabled: false, dataset: {} });
-syncPick(kindSel);
-assert.equal(pickShouldUseSeg(kindSel), false);
-assert.equal(kindSel._seg.hidden, true);
-assert.equal(kindSel._pick.hidden, false);
-
-// 5. Loading or __custom sentinel options stay in dropdown mode.
-kindSel.options.pop();
-kindSel.dataset.loading = "1";
-syncPick(kindSel);
-assert.equal(pickShouldUseSeg(kindSel), false);
-delete kindSel.dataset.loading;
-kindSel.options[3] = { value: "__custom", label: "Custom...", disabled: false, dataset: {} };
-syncPick(kindSel);
-assert.equal(pickShouldUseSeg(kindSel), false);
-
-// 6. Unrecognized initial value still gives first button roving tabindex="0".
-const fallbackSel = makeSelect([
-  { value: "low", label: "Low" },
-  { value: "high", label: "High" },
-], { segMax: "4" }, "unknown");
-enhance(fallbackSel);
-assert.equal(fallbackSel._seg._children[0].tabIndex, 0);
-assert.equal(fallbackSel._seg._children[1].tabIndex, -1);
+// 3. syncAutoTabsUI toggles .on, aria-selected, and roving tabIndex across all 5 tabs.
+syncAutoTabsUI("integrations");
+for (const b of tabBtns) {
+  const isInt = b.dataset.tab === "integrations";
+  assert.equal(b.classList.contains("on"), isInt);
+  assert.equal(b.getAttribute("aria-selected"), isInt ? "true" : "false");
+  assert.equal(b.tabIndex, isInt ? 0 : -1);
+}
 `
 	cmd := exec.Command(nodeBin, "-e", jsTest, root)
 	if out, err := cmd.CombinedOutput(); err != nil {

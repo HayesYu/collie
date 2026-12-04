@@ -42,6 +42,9 @@ func TestParseOKRMarkdownObjectivesTriggersAndFallback(t *testing.T) {
 	if objs[0].Title != "O1 · Core Experience & Performance" || objs[1].Title != "O2 · Reliability & Ops" {
 		t.Fatalf("unexpected objective titles: %+v", objs)
 	}
+	if objs[0].Line != 5 || objs[1].Line != 11 {
+		t.Fatalf("unexpected objective line numbers: O1=%d O2=%d, want 5 and 11", objs[0].Line, objs[1].Line)
+	}
 
 	// Within O1: [~] doing -> [ ] ready -> [ ] waiting -> [x] done.
 	wantO1 := []struct {
@@ -81,18 +84,21 @@ func TestParseOKRMarkdownObjectivesTriggersAndFallback(t *testing.T) {
 		t.Fatalf("O2[2] = %+v, want done", objs[1].Items[2])
 	}
 
-	// Counts & flattened compact plan priority: ready first, then todo, then doing, then done.
+	// Counts & flattened compact goal priority: [~] doing first, then [ ] ready, then [ ] todo, then [x] done.
 	if counts.Total != 7 || counts.Todo != 4 || counts.Doing != 1 || counts.Done != 2 || counts.Ready != 1 {
 		t.Fatalf("counts = %+v", counts)
 	}
 	if len(plans) != 7 {
 		t.Fatalf("plans len = %d, want 7", len(plans))
 	}
-	if plans[0].Title != "Safari keyboard regression suite" || plans[0].State != "ready" {
-		t.Fatalf("plans[0] = %+v, want ready item first", plans[0])
+	if plans[0].Title != "WebSocket reconnect backoff" || plans[0].Status != "doing" {
+		t.Fatalf("plans[0] = %+v, want [~] doing item first", plans[0])
 	}
-	if plans[4].Status != "doing" || plans[5].Status != "done" || plans[6].Status != "done" {
-		t.Fatalf("unexpected tail ordering: %+v", plans[4:])
+	if plans[1].Title != "Safari keyboard regression suite" || plans[1].State != "ready" {
+		t.Fatalf("plans[1] = %+v, want [ ] ready item second", plans[1])
+	}
+	if plans[5].Status != "done" || plans[6].Status != "done" {
+		t.Fatalf("unexpected tail ordering: %+v", plans[5:])
 	}
 
 	// Fallback plain section format (## Plan Title + - 触发：...)
@@ -139,9 +145,16 @@ func TestNotebookAndMemoryAPIOKRIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// sessionStart mentions memory/okr.md when present.
-	if !strings.Contains(sp.sessionStart(), "memory/okr.md") {
-		t.Fatalf("sessionStart should include memory/okr.md when file exists: %s", sp.sessionStart())
+	// sessionStart does NOT require reading memory/okr.md even when present (read on demand).
+	if strings.Contains(sp.sessionStart(), "memory/okr.md") {
+		t.Fatalf("sessionStart must not include memory/okr.md (on-demand only): %s", sp.sessionStart())
+	}
+	// upFrontSize excludes okr.md (only instructions.md, notes/index.md, and tasks/*.md count).
+	if err := os.WriteFile(filepath.Join(sp.memDir(), "instructions.md"), []byte("# Rules\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := sp.upFrontSize(), int64(len("# Rules\n")); got != want {
+		t.Fatalf("upFrontSize() = %d, want %d (must exclude okr.md)", got, want)
 	}
 
 	// GET /api/super/notebook returns structured objectives, counts, plans, and archive paths.
@@ -162,24 +175,29 @@ func TestNotebookAndMemoryAPIOKRIntegration(t *testing.T) {
 	if len(nb.OKR.Objectives) != 1 || len(nb.OKR.Objectives[0].Items) != 3 || nb.OKR.Counts.Ready != 1 {
 		t.Fatalf("unexpected okr structure: %+v", nb.OKR)
 	}
-	if len(nb.Plans) != 3 || nb.Plans[0].Title != "Publish docs" || nb.Plans[0].State != "ready" {
+	if len(nb.Plans) != 3 || nb.Plans[0].Title != "Cut release" || nb.Plans[0].Status != "doing" || nb.Plans[1].Title != "Publish docs" || nb.Plans[1].State != "ready" {
 		t.Fatalf("unexpected plans list: %+v", nb.Plans)
 	}
 
-	// GET /api/super/memory?summary=1 serves okr.md eagerly, okr-done.md as summary_only, plus structured okr field.
+	// GET /api/super/memory?summary=1 serves okr.md and okr-done.md as summary_only (on-demand),
+	// while keeping the structured okr field intact for notebook/UI consumers.
 	memRec := call("GET", "/api/super/memory?summary=1", nil)
 	if memRec.Code != 200 {
 		t.Fatalf("GET /api/super/memory?summary=1 = %d", memRec.Code)
 	}
 	var memOut struct {
-		Files []*memFile   `json:"files"`
-		OKR   *notebookOKR `json:"okr"`
+		Files   []*memFile   `json:"files"`
+		OKR     *notebookOKR `json:"okr"`
+		UpFront int64        `json:"up_front"`
 	}
 	if err := json.Unmarshal(memRec.Body.Bytes(), &memOut); err != nil {
 		t.Fatal(err)
 	}
 	if memOut.OKR == nil || !memOut.OKR.Exists || !memOut.OKR.DoneExists || memOut.OKR.Counts.Total != 3 {
 		t.Fatalf("memory API okr field unexpected: %+v", memOut.OKR)
+	}
+	if memOut.UpFront != int64(len("# Rules\n")) {
+		t.Fatalf("memory API up_front = %d, want %d (excluding okr.md)", memOut.UpFront, len("# Rules\n"))
 	}
 	var foundOKR, foundDone *memFile
 	for _, f := range memOut.Files {
@@ -189,8 +207,8 @@ func TestNotebookAndMemoryAPIOKRIntegration(t *testing.T) {
 			foundDone = f
 		}
 	}
-	if foundOKR == nil || foundOKR.SummaryOnly || !strings.Contains(foundOKR.Text, "Publish docs") {
-		t.Fatalf("okr.md should be loaded up-front in memory summary mode: %+v", foundOKR)
+	if foundOKR == nil || !foundOKR.SummaryOnly || foundOKR.Size != int64(len(okrBody)) {
+		t.Fatalf("okr.md should be summary_only (on-demand) in memory summary mode: %+v", foundOKR)
 	}
 	if foundDone == nil || !foundDone.SummaryOnly {
 		t.Fatalf("okr-done.md should be summary_only in memory summary mode: %+v", foundDone)
@@ -213,10 +231,20 @@ func TestNotebookAndMemoryAPIOKRIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	rDoc := string(rBytes)
-	for _, want := range []string{"okr.md", "okr-done.md", "[x]`/`[~]`/`[ ]"} {
+	for _, want := range []string{
+		"okr.md",
+		"okr-done.md",
+		"[x]`/`[~]`/`[ ]",
+		"read/edit",
+		"on demand (morning/weekly reports, proactive check-ins, milestones, goals).",
+		"Keep up-front files (`instructions.md`, `notes/index.md`, open tasks)",
+	} {
 		if !strings.Contains(rDoc, want) {
 			t.Fatalf("ROUTER.md missing %q", want)
 		}
+	}
+	if strings.Contains(rDoc, "Keep up-front files (`instructions.md`, `notes/index.md`, `okr.md`") {
+		t.Fatalf("ROUTER.md must not include okr.md in up-front budget list")
 	}
 	dPrompt := renderDreamPrompt("2026-12-03-0400", "collie", 10, "", false)
 	for _, want := range []string{"memory/okr.md", "memory/okr-done.md", "never silently delete or rewrite unconfirmed objectives"} {
@@ -250,7 +278,8 @@ const demoHtmlSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "index.ht
 const cssSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppCSS(rootDir);
 const i18nSrc = fs.readFileSync(path.join(rootDir, "web", "i18n.js"), "utf8");
 
-// 1) Scheme A static contract: ZERO 3rd tab; default remains 话题; 规划中 sits inline inside #np-panel-tasks below #np-tasks-list
+// 1) Standalone permanent Goals section contract: ZERO 3rd tab; default remains 话题;
+//    #np-sec-plans is an independent <section class="np-sec"> inside #np-body (NOT nested inside #np-panel-tasks)
 for (const [label, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html", demoHtmlSrc]]) {
   const tabsBlock = src.match(/<div class="np-slash-tabs" id="np-tabs"[\s\S]*?<\/div>/);
   assert.ok(tabsBlock, label + ": #np-tabs exists");
@@ -259,21 +288,45 @@ for (const [label, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
   assert.ok(!tabsBlock[0].includes("np-tab-plans"), label + ": rejected Scheme B tab must not exist");
   assert.ok(src.includes('id="np-tab-threads" role="tab" aria-selected="true"'), label + ": 话题 remains default selected tab");
 
-  const panelBlock = src.match(/<div class="np-sec-panel" id="np-panel-tasks"[\s\S]*?<\/section>/);
-  assert.ok(panelBlock, label + ": #np-panel-tasks exists");
+  const tasksSection = src.match(/<section class="np-sec np-sec-primary" id="np-sec-tasks"[\s\S]*?<\/section>/);
+  assert.ok(tasksSection, label + ": #np-sec-tasks exists");
+  assert.ok(!tasksSection[0].includes('id="np-sec-plans"'), label + ": #np-sec-plans MUST NOT be nested inside #np-sec-tasks / #np-panel-tasks");
+
+  const bodyBlock = src.match(/<div class="np-body" id="np-body">[\s\S]*?<\/aside>/);
+  assert.ok(bodyBlock, label + ": #np-body exists");
   assert.ok(
-    panelBlock[0].indexOf('id="np-tasks-list"') < panelBlock[0].indexOf('id="np-sec-plans"'),
-    label + ": #np-sec-plans sits below #np-tasks-list inside #np-panel-tasks"
+    bodyBlock[0].indexOf('id="np-sec-tasks"') < bodyBlock[0].indexOf('<section class="np-sec" id="np-sec-plans"') &&
+    bodyBlock[0].indexOf('<section class="np-sec" id="np-sec-plans"') < bodyBlock[0].indexOf('id="np-sec-files"'),
+    label + ": standalone #np-sec-plans sits between #np-sec-tasks and #np-sec-files"
   );
-  assert.ok(panelBlock[0].includes('id="np-plans-list"') && panelBlock[0].includes('id="np-plans-tree"') && panelBlock[0].includes('id="np-plans-groups"'), label + ": compact list & grouped tree exist");
+  assert.ok(bodyBlock[0].includes('<span data-i18n="notes.plans">目标</span>'), label + ": Goals heading copy is 目标");
+  assert.ok(bodyBlock[0].includes('id="np-plans-list"') && bodyBlock[0].includes('id="np-plans-tree"') && bodyBlock[0].includes('id="np-plans-groups"'), label + ": compact list & grouped tree exist");
+  assert.ok(bodyBlock[0].includes('class="np-more-pill" id="np-plans-more" data-np-expand'), label + ": #np-plans-more uses unified +N .np-more-pill[data-np-expand]");
+  assert.ok(!bodyBlock[0].includes("data-np-plans-expand") && !bodyBlock[0].includes('id="np-plans-open"'), label + ": no independent Goals expand/collapse toggle remains");
 }
 
-// 2) CSS contract: 1px hairline separator, frameless OKR headings, integer font-weights, forced-colors & reduced-motion
-assert.ok(cssSrc.includes(".np-plan-subsec { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line);"), "1px hairline separator for 规划中");
-assert.ok(cssSrc.includes(".np-okr-obj") && cssSrc.includes(".np-okr-group + .np-okr-group"), "frameless OKR group subheadings defined");
-assert.ok(cssSrc.includes(".np-plan-mark.is-ready .mark-ring"), "high-contrast & ready micro-mark styles defined");
+// 2) CSS contract: standalone .np-sec[hidden] hiding, unified expanded max-height, frameless OKR headings, anchor pulse
+assert.ok(cssSrc.includes(".np-sec[hidden] { display: none !important; }"), "standalone hidden section must collapse cleanly");
+assert.ok(cssSrc.includes(".np-okr-obj") && cssSrc.includes(".np-okr-obj-btn") && cssSrc.includes(".np-okr-group + .np-okr-group"), "frameless clickable OKR group subheadings defined");
+assert.ok(cssSrc.includes(".np-plan-mark.is-ready .mark-ring") && cssSrc.includes(".np-plan-mark.is-doing .mark-ring"), "ready & doing micro-mark styles defined");
+assert.ok(cssSrc.includes("max-height: min(62vh, 520px)") && cssSrc.includes("max-height: min(78vh, 720px)"), "compact keeps 62vh/520px while expanded relaxes max-height to 78vh/720px");
+const expNotepaneRule = (cssSrc.match(/\.notepane\.is-expanded\s*\{[^}]*\}/) || [""])[0];
+assert.ok(expNotepaneRule.includes("width: var(--notes-w);") && expNotepaneRule.includes("max-height: min(78vh, 720px);"), ".notepane.is-expanded keeps original 248px width and relaxes max-height");
+assert.ok(
+  cssSrc.includes(".fv-md .is-anchor-pulse")
+    && cssSrc.includes("isolation: isolate;")
+    && cssSrc.includes(".fv-md .is-anchor-pulse::after")
+    && cssSrc.includes("@keyframes fv-anchor-pulse")
+    && cssSrc.includes("2200ms cubic-bezier(.22, 1, .36, 1) 180ms both"),
+  "file preview defines unmistakable delayed light/dark adaptive anchor pulse on ::after (collision-free with li::before)"
+);
+assert.ok(
+  cssSrc.includes("max-height 220ms cubic-bezier(.32, .72, 0, 1)")
+    && cssSrc.includes("max-height 280ms cubic-bezier(.22, 1, .36, 1)"),
+  "floating notebook card smoothly transitions max-height in sync with .np-fold"
+);
 
-function runSuite(label, appSrc) {
+async function runSuite(label, appSrc) {
   function makeClassList() {
     const set = new Set();
     return {
@@ -384,14 +437,19 @@ function runSuite(label, appSrc) {
 
   const marker = "  boot();\n})();";
   const hook = [
+    "  const __origOpenFile = openFile;",
     "  openFile = (p, o) => { globalThis.__openedFile = { path: p, opts: o }; };",
     "  globalThis.__test = {",
     "    setView: (v) => { view = v; },",
     "    setNotebookData: (d) => { notebookData = d; },",
-    "    renderNotebook, syncNotebookVisibility,",
+    "    renderNotebook, syncNotebookVisibility, setNotesExpanded,",
     "    getMode: () => sidePaneActiveMode,",
     "    getNotesExpanded: () => notesExpanded,",
-    "    getPlansExpanded: () => plansExpanded,",
+    "    origOpenFile: __origOpenFile,",
+    "    findMarkdownAnchorTarget, applyFileAnchor, pulseMarkdownAnchor, md,",
+    "    setFvCur: (c) => { fvCur = c; },",
+    "    getFvCur: () => fvCur,",
+    "    getFileSeq: () => fileSeq,",
     "  };",
     "})();",
   ].join("\n");
@@ -401,41 +459,36 @@ function runSuite(label, appSrc) {
   ctx.window.CollieI18n.setLang("zh");
   T.setView("collie");
 
-  // Default tab MUST be threads (话题)
+  // Default tab MUST be threads (话题), and empty Goals section MUST stay hidden
   T.setNotebookData({ date: "2026-12-03", tasks: [], plans: [], okr: { exists: false }, artifacts: [], timers: [] });
   T.syncNotebookVisibility({ immediate: true });
   assert.equal(T.getMode(), "threads", label + ": default tab must remain threads (话题)");
   assert.equal(getEl("#np-panel-threads").hidden, false, label + ": threads panel visible by default");
   assert.equal(getEl("#np-panel-tasks").hidden, true, label + ": tasks panel hidden by default");
+  assert.equal(getEl("#np-sec-plans").hidden, true, label + ": empty Goals section MUST be hidden");
+  assert.equal(getEl("#np-plans-more").hidden, true, label + ": +N pill hidden when empty");
 
-  // Switch to 进行中 tab: restrained empty state when no okr.md
-  getEl("#np-tab-notes").dispatch("click");
-  assert.equal(T.getMode(), "notes", label + ": switched to 进行中 tab");
-  assert.equal(getEl("#np-panel-tasks").hidden, false);
-  assert.ok(getEl("#np-plans-list").innerHTML.includes("暂无规划中事项"), label + ": restrained empty state in zh");
-  assert.equal(getEl("#np-plans-more").hidden, true, label + ": expand toggle hidden when empty");
-  assert.equal(getEl("#np-plans-open").hidden, true, label + ": okr.md button hidden when file does not exist");
-
-  // Populate structured OKR data (4 todo + 1 doing + 1 done across O1 & O2)
+  // Populate structured OKR data (4 todo + 1 doing + 1 done across O1 & O2) WHILE staying on default 话题 tab
   const okrFile = "~/.collie/router/memory/okr.md";
   const okrDoneFile = "~/.collie/router/memory/okr-done.md";
-  const pReady = { id: "okr-1", objective: "O1 · 极简体验", title: "Safari 键盘回归", trigger: "条件已就绪", trigger_detail: "视口补丁已合并", status: "todo", state: "ready", file_path: okrFile };
-  const pWait1 = { id: "okr-2", objective: "O1 · 极简体验", title: "前端模块拆分", trigger: "发版稳定 24h 后", status: "todo", state: "waiting", file_path: okrFile };
-  const pConf = { id: "okr-3", objective: "O2 · 运维自动化", title: "孤立进程巡检", trigger: "待确认", status: "todo", state: "confirm", file_path: okrFile };
-  const pWait2 = { id: "okr-4", objective: "O2 · 运维自动化", title: "离线缓存基准", trigger: "存储重构后", status: "todo", state: "waiting", file_path: okrFile };
-  const pDoing = { id: "okr-5", objective: "O1 · 极简体验", title: "重连退避 PR", detail: "压测中", status: "doing", state: "doing", file_path: okrFile };
-  const pDone = { id: "okr-6", objective: "O1 · 极简体验", title: "v1.2 发布", detail: "全绿", status: "done", state: "done", file_path: okrFile };
+  const pReady = { id: "okr-1", objective: "O1 · 极简体验", title: "Safari 键盘回归", trigger: "条件已就绪", trigger_detail: "视口补丁已合并", status: "todo", state: "ready", line: 7, file_path: okrFile };
+  const pWait1 = { id: "okr-2", objective: "O1 · 极简体验", title: "前端模块拆分", trigger: "发版稳定 24h 后", status: "todo", state: "waiting", line: 8, file_path: okrFile };
+  const pConf = { id: "okr-3", objective: "O2 · 运维自动化", title: "孤立进程巡检", trigger: "待确认", status: "todo", state: "confirm", line: 12, file_path: okrFile };
+  const pWait2 = { id: "okr-4", objective: "O2 · 运维自动化", title: "离线缓存基准", trigger: "存储重构后", status: "todo", state: "waiting", line: 13, file_path: okrFile };
+  const pDoing = { id: "okr-5", objective: "O1 · 极简体验", title: "重连退避 PR", detail: "压测中", status: "doing", state: "doing", line: 6, file_path: okrFile };
+  const pDone = { id: "okr-6", objective: "O1 · 极简体验", title: "v1.2 发布", detail: "全绿", status: "done", state: "done", line: 9, file_path: okrFile };
 
   T.setNotebookData({
     date: "2026-12-03",
     tasks: [{ id: "t1", title: "合并 PR", tone: "active" }],
+    // Intentionally pass out-of-order array to verify frontend pickCompactGoals prioritizes [~] doing first
     plans: [pReady, pWait1, pConf, pWait2, pDoing, pDone],
     okr: {
       exists: true, path: "okr.md", file_path: okrFile,
       done_exists: true, done_path: "okr-done.md", done_file_path: okrDoneFile,
       objectives: [
-        { id: "obj-1", title: "O1 · 极简体验", items: [pDoing, pReady, pWait1, pDone] },
-        { id: "obj-2", title: "O2 · 运维自动化", items: [pConf, pWait2] },
+        { id: "obj-1", title: "O1 · 极简体验", line: 5, items: [pDoing, pReady, pWait1, pDone] },
+        { id: "obj-2", title: "O2 · 运维自动化", line: 11, items: [pConf, pWait2] },
       ],
       counts: { todo: 4, doing: 1, done: 1, ready: 1, total: 6 },
     },
@@ -443,66 +496,202 @@ function runSuite(label, appSrc) {
   });
   T.renderNotebook();
 
-  // Collapsed state: top 3 only in #np-plans-list, #np-plans-tree hidden, count = 4, toggle = 展开全部
-  assert.equal(getEl("#np-plans-count").textContent, "4", label + ": header count shows open todo count");
-  assert.equal(getEl("#np-plans-more").hidden, false, label + ": 展开全部 visible");
-  assert.equal(getEl("#np-plans-more").textContent, "展开全部");
+  // Standalone visibility on default 话题 tab + collapsed state: strictly top 2 core items ([~] doing -> [ ] ready) + unified +4 pill
+  assert.equal(T.getMode(), "threads", label + ": stays on default 话题 tab");
+  assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals section visible permanently even on 话题 tab");
+  assert.equal(getEl("#np-plans-count").textContent, "5", label + ": header count shows active unfinished count (doing + todo)");
+  assert.equal(getEl("#np-plans-more").hidden, false, label + ": +N pill visible when compact hides overflow goals");
+  assert.equal(getEl("#np-plans-more").textContent, "+4", label + ": +N pill shows +4 matching other sections");
   assert.equal(getEl("#np-plans-list").hidden, false);
   assert.equal(getEl("#np-plans-tree").hidden, true);
-  const compactRows = getEl("#np-plans-list").innerHTML.match(/class="np-plan-row/g) || [];
-  assert.equal(compactRows.length, 3, label + ": collapsed view must render strictly 3 rows");
-  assert.ok(getEl("#np-plans-list").innerHTML.includes("Safari 键盘回归") && !getEl("#np-plans-list").innerHTML.includes("离线缓存基准"), label + ": 4th item hidden in collapsed view");
+  const compactHtml = getEl("#np-plans-list").innerHTML;
+  const compactRows = compactHtml.match(/class="np-plan-row/g) || [];
+  assert.equal(compactRows.length, 2, label + ": collapsed view on 248px card must render strictly top 2 core rows");
+  assert.ok(
+    compactHtml.indexOf("重连退避 PR") >= 0 &&
+    compactHtml.indexOf("Safari 键盘回归") > compactHtml.indexOf("重连退避 PR") &&
+    !compactHtml.includes("前端模块拆分") &&
+    !compactHtml.includes("离线缓存基准"),
+    label + ": collapsed view prioritizes [~] doing first, then [ ] ready unfinished item"
+  );
+  assert.ok(compactHtml.includes('data-np-anchor-title="重连退避 PR"') && compactHtml.includes('data-np-anchor-line="6"'), label + ": compact rows carry anchor title & line metadata");
 
-  // Click 展开全部 -> switches to grouped O1/O2 tree with [~]/[ ]/[x] items + okr.md & okr-done.md footer, without toggling notesExpanded
+  // Click +4 pill (data-np-expand) -> expands global notesExpanded uniformly, revealing O1/O2 tree without rebuilding DOM
   const groupsHtmlBefore = getEl("#np-plans-groups").innerHTML;
   const expandTarget = makeEl("expand");
-  expandTarget.closest = (sel) => (sel === "[data-np-plans-expand]" ? expandTarget : null);
+  expandTarget.closest = (sel) => (sel === "[data-np-expand]" ? expandTarget : null);
   getEl("#notes-pane").dispatch("click", { target: expandTarget });
-  assert.equal(T.getPlansExpanded(), true, label + ": plansExpanded toggled true");
-  assert.equal(T.getNotesExpanded(), false, label + ": clicking 展开全部 must NOT toggle card notesExpanded");
-  assert.equal(getEl("#np-plans-list").hidden, true, label + ": compact list hidden when expanded");
-  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": grouped OKR tree visible when expanded");
-  assert.equal(getEl("#np-plans-more").textContent, "收起");
-  assert.equal(getEl("#np-plans-groups").innerHTML, groupsHtmlBefore, label + ": toggling expand must not rebuild DOM");
+  assert.equal(T.getNotesExpanded(), true, label + ": clicking Goals +N pill toggles unified global notesExpanded");
+  assert.equal(getEl("#np-plans-list").hidden, true, label + ": compact list hidden when notebook expanded");
+  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": grouped OKR tree visible when notebook expanded");
+  assert.equal(getEl("#np-plans-more").getAttribute("aria-hidden"), "true", label + ": +N pill hidden from focus/AT when notebook expanded");
+  assert.equal(getEl("#np-plans-groups").innerHTML, groupsHtmlBefore, label + ": toggling global expand must not rebuild DOM");
   assert.ok(
-    groupsHtmlBefore.includes('<h4 class="np-okr-obj" title="O1 · 极简体验">O1 · 极简体验</h4>') &&
-    groupsHtmlBefore.includes('<h4 class="np-okr-obj" title="O2 · 运维自动化">O2 · 运维自动化</h4>') &&
+    groupsHtmlBefore.includes('data-np-okr-obj="obj-1"') &&
+    groupsHtmlBefore.includes('data-np-anchor-title="O1 · 极简体验"') &&
+    groupsHtmlBefore.includes('data-np-anchor-line="5"') &&
+    groupsHtmlBefore.includes('data-np-okr-obj="obj-2"') &&
+    groupsHtmlBefore.includes('data-np-anchor-line="11"') &&
     groupsHtmlBefore.includes("is-doing") &&
     groupsHtmlBefore.includes("is-ready") &&
     groupsHtmlBefore.includes("is-done"),
-    label + ": expanded tree renders frameless O1/O2 headings with [~]/[ ]/[x] items"
+    label + ": expanded tree renders clickable frameless O1/O2 headings with line/title anchors and [~]/[ ]/[x] items"
   );
   assert.ok(getEl("#np-plans-foot").innerHTML.includes("okr.md") && getEl("#np-plans-foot").innerHTML.includes("okr-done.md"), label + ": expanded footer exposes okr.md and okr-done.md");
 
-  // Click a plan row -> opens memory/okr.md in file preview with returnTo notes tab
+  // Click a goal KR row while on 话题 tab -> opens memory/okr.md in file preview with returnTo + precise anchor metadata
   const rowTarget = makeEl("plan-row");
   rowTarget.dataset.npFilePath = okrFile;
+  rowTarget.dataset.npAnchorKind = "item";
+  rowTarget.dataset.npAnchorTitle = "重连退避 PR";
+  rowTarget.dataset.npAnchorObj = "O1 · 极简体验";
+  rowTarget.dataset.npAnchorLine = "6";
   rowTarget.closest = (sel) => (sel.includes("[data-np-plan]") ? rowTarget : null);
   getEl("#notes-pane").dispatch("click", { target: rowTarget });
-  assert.equal(ctx.__openedFile?.path, okrFile, label + ": clicking plan opens memory/okr.md preview");
-  assert.equal(ctx.__openedFile?.opts?.returnTo?.tab, "notes", label + ": return stack points back to notes tab");
+  assert.equal(ctx.__openedFile?.path, okrFile, label + ": clicking KR opens memory/okr.md preview");
+  assert.equal(ctx.__openedFile?.opts?.returnTo?.tab, "threads", label + ": return stack preserves active threads tab");
+  assert.deepEqual({ ...(ctx.__openedFile?.opts?.anchor || {}) }, { kind: "item", title: "重连退避 PR", objective: "O1 · 极简体验", line: 6 }, label + ": clicking KR passes item anchor metadata");
 
-  // Click 收起 -> returns cleanly to 3-row collapsed state
-  getEl("#notes-pane").dispatch("click", { target: expandTarget });
-  assert.equal(T.getPlansExpanded(), false);
+  // Click an Objective heading button -> opens memory/okr.md with heading anchor metadata
+  const objTarget = makeEl("okr-obj");
+  objTarget.dataset.npFilePath = okrFile;
+  objTarget.dataset.npAnchorKind = "heading";
+  objTarget.dataset.npAnchorTitle = "O2 · 运维自动化";
+  objTarget.dataset.npAnchorLine = "11";
+  objTarget.closest = (sel) => (sel.includes("[data-np-okr-obj]") ? objTarget : null);
+  getEl("#notes-pane").dispatch("click", { target: objTarget });
+  assert.equal(ctx.__openedFile?.path, okrFile, label + ": clicking Objective opens memory/okr.md preview");
+  assert.deepEqual({ ...(ctx.__openedFile?.opts?.anchor || {}) }, { kind: "heading", title: "O2 · 运维自动化", objective: "", line: 11 }, label + ": clicking Objective passes heading anchor metadata");
+
+  // Switching to 进行中 tab keeps global notesExpanded & Goals expanded tree completely intact
+  getEl("#np-tab-notes").dispatch("click");
+  assert.equal(T.getMode(), "notes", label + ": switched to 进行中 tab");
+  assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals remains visible on 进行中 tab");
+  assert.equal(T.getNotesExpanded(), true, label + ": tab switch keeps unified notesExpanded");
+  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": Goals tree stays expanded on 进行中 tab");
+
+  // Collapse notebook globally -> returns cleanly to 2-row compact state + visible +4 pill
+  T.setNotesExpanded(false);
+  assert.equal(T.getNotesExpanded(), false);
   assert.equal(getEl("#np-plans-list").hidden, false);
   assert.equal(getEl("#np-plans-tree").hidden, true);
-  assert.equal(getEl("#np-plans-more").textContent, "展开全部");
+  assert.equal(getEl("#np-plans-more").textContent, "+4");
+  assert.equal(getEl("#np-plans-more").getAttribute("aria-hidden"), "false");
 
-  // English i18n check
+  // 1 active + 1 done case: compact view shows strictly 1 active row (does not pad with [x] done), with +1 pill
+  T.setNotebookData({
+    date: "2026-12-03",
+    tasks: [],
+    plans: [pDoing, pDone],
+    okr: {
+      exists: true, path: "okr.md", file_path: okrFile,
+      objectives: [{ id: "obj-1", title: "O1 · 极简体验", line: 5, items: [pDoing, pDone] }],
+      counts: { todo: 0, doing: 1, done: 1, ready: 0, total: 2 },
+    },
+    artifacts: [], timers: [],
+  });
+  T.renderNotebook();
+  const oneActiveRows = getEl("#np-plans-list").innerHTML.match(/class="np-plan-row/g) || [];
+  assert.equal(oneActiveRows.length, 1, label + ": 1 active + 1 done renders strictly 1 compact row without done padding");
+  assert.equal(getEl("#np-plans-more").hidden, false, label + ": +1 pill shown for remaining archived/done goal");
+  assert.equal(getEl("#np-plans-more").textContent, "+1", label + ": pill text is +1");
+
+  // Bilingual i18n check (zh 目标 / en Goals)
+  assert.equal(ctx.window.CollieI18n.t("notes.plans"), "目标", label + ": zh Goals label");
   ctx.window.CollieI18n.setLang("en");
   T.renderNotebook();
-  assert.equal(getEl("#np-plans-more").textContent, "Show all", label + ": English Show all");
+  assert.equal(ctx.window.CollieI18n.t("notes.plans"), "Goals", label + ": en Goals label");
+  assert.equal(getEl("#np-plans-more").title, "Show all 2 goals", label + ": English +N pill title");
   assert.ok(getEl("#np-plans-groups").innerHTML.includes("In progress"), label + ": English In progress cue");
+
+  // 3) OKR file preview anchor matching, smooth scroll, repeat-click same-file re-scroll & 1.4s pulse highlight
+  const sampleOKR = [
+    "# OKR — Active Goals",
+    "",
+    "> Rolling maintenance",
+    "",
+    "## O1 · 极简体验",
+    "- \x60[~]\x60 **重连退避 PR**：压测中。",
+    "- \x60[ ]\x60 **补单测**：触发＝条件已就绪。",
+    "- \x60[x]\x60 **v1.2 发布**：全绿。",
+    "",
+    "## O2 · 运维自动化",
+    "- [ ] **补单测**：覆盖孤立进程回收。",
+    "- [ ] **离线缓存基准**：存储重构后。",
+  ].join("\n");
+  const renderedHtml = T.md(sampleOKR, { basePath: okrFile });
+  assert.ok(renderedHtml.includes("O1 · 极简体验") && renderedHtml.includes("O2 · 运维自动化"), label + ": md() renders OKR headings");
+
+  // Build lightweight DOM tree from rendered headings & list items to exercise findMarkdownAnchorTarget + applyFileAnchor + same-file openFile
+  const makeNode = (tag, text) => {
+    const n = makeEl(tag + ":" + text);
+    n.tagName = tag.toUpperCase();
+    n.textContent = text;
+    n.scrolledOpts = [];
+    n.scrollIntoView = (opts) => { n.scrolledOpts.push(opts); return Promise.resolve(); };
+    return n;
+  };
+  const hTitle = makeNode("H2", "OKR — Active Goals");
+  const hO1 = makeNode("H3", "O1 · 极简体验");
+  const liDoing = makeNode("LI", "[~] 重连退避 PR：压测中。");
+  const liDup1 = makeNode("LI", "[ ] 补单测：触发＝条件已就绪。");
+  const liDone = makeNode("LI", "[x] v1.2 发布：全绿。");
+  const hO2 = makeNode("H3", "O2 · 运维自动化");
+  const liDup2 = makeNode("LI", "补单测：覆盖孤立进程回收。");
+  const liCache = makeNode("LI", "离线缓存基准：存储重构后。");
+  const allNodes = [hTitle, hO1, liDoing, liDup1, liDone, hO2, liDup2, liCache];
+  const fvSrc = makeEl("#fv-code-src");
+  fvSrc.querySelectorAll = (sel) => {
+    if (sel === ".is-anchor-pulse") return allNodes.filter((n) => n.classList.contains("is-anchor-pulse"));
+    if (sel.includes("li") && sel.includes("h1")) return allNodes;
+    if (sel === "li") return allNodes.filter((n) => n.tagName === "LI");
+    return allNodes.filter((n) => /^H[1-6]$/.test(n.tagName));
+  };
+  const fvBody = getEl("#fv-body");
+  fvBody._qs["#fv-code-src"] = fvSrc;
+
+  // Exact match by line + disambiguation between two identically-titled KRs ("补单测") under O1 vs O2
+  assert.equal(T.findMarkdownAnchorTarget(fvSrc, sampleOKR, { kind: "item", title: "补单测", objective: "O1 · 极简体验", line: 7 }), liDup1, label + ": matches O1 补单测");
+  assert.equal(T.findMarkdownAnchorTarget(fvSrc, sampleOKR, { kind: "item", title: "补单测", objective: "O2 · 运维自动化", line: 11 }), liDup2, label + ": matches O2 补单测");
+  // Fallback when line drifted after file edit -> still disambiguates via objective heading
+  assert.equal(T.findMarkdownAnchorTarget(fvSrc, sampleOKR, { kind: "item", title: "补单测", objective: "O2 · 运维自动化", line: 99 }), liDup2, label + ": falls back to title+objective match when line drifts");
+  // Objective heading match
+  assert.equal(T.findMarkdownAnchorTarget(fvSrc, sampleOKR, { kind: "heading", title: "O2 · 运维自动化", line: 10 }), hO2, label + ": matches Objective heading");
+
+  // Same-file cached openFile fast path: re-clicking another goal while okr.md is already open re-scrolls & pulses without flashing 读取中
+  let fileFetchCalls = 0;
+  ctx.fetch = async (u) => { if (String(u || "").includes("/api/file")) fileFetchCalls++; return { ok: true, status: 200, json: async () => ({ ok: true }) }; };
+  getEl("#file-view").hidden = false;
+  T.setFvCur({ reqPath: okrFile, path: okrFile, machine: "", kind: "text", size: sampleOKR.length, rawText: sampleOKR, truncated: false });
+  await T.origOpenFile(okrFile, { anchor: { kind: "item", title: "重连退避 PR", objective: "O1 · 极简体验", line: 6 } });
+  await Promise.resolve();
+  assert.equal(fileFetchCalls, 0, label + ": same-file cached jump must NOT re-fetch or flash loading");
+  assert.equal(liDoing.scrolledOpts.length, 1, label + ": first goal click smooth-scrolls target into view");
+  assert.equal(liDoing.scrolledOpts[0]?.behavior, "smooth", label + ": uses smooth scroll behavior");
+  assert.equal(liDoing.scrolledOpts[0]?.block, "center", label + ": centers target comfortably in viewport");
+  assert.equal(liDoing.classList.contains("is-anchor-pulse"), true, label + ": first target receives anchor pulse");
+
+  // Second click on O2 heading while same file stays open -> clears previous pulse, scrolls & pulses new heading
+  await T.origOpenFile(okrFile, { anchor: { kind: "heading", title: "O2 · 运维自动化", line: 10 } });
+  await Promise.resolve();
+  assert.equal(fileFetchCalls, 0, label + ": repeated goal click reuses mounted preview without re-fetch");
+  assert.equal(hO2.scrolledOpts.length, 1, label + ": second click scrolls to O2 heading");
+  assert.equal(liDoing.classList.contains("is-anchor-pulse"), false, label + ": prior pulse cleared before new pulse");
+  assert.equal(hO2.classList.contains("is-anchor-pulse"), true, label + ": new Objective heading receives anchor pulse");
 }
 
-for (const tgt of [
-  { label: "web/app.js", file: path.join(rootDir, "web", "app.js") },
-  { label: "docs/demo/app.js", file: path.join(rootDir, "docs", "demo", "app.js") },
-]) {
-  runSuite(tgt.label, require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAsset(tgt.file));
-}
-console.log("OK_NOTES_OKR_SCHEME_A");
+(async () => {
+  for (const tgt of [
+    { label: "web/app.js", file: path.join(rootDir, "web", "app.js") },
+    { label: "docs/demo/app.js", file: path.join(rootDir, "docs", "demo", "app.js") },
+  ]) {
+    await runSuite(tgt.label, require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAsset(tgt.file));
+  }
+  console.log("OK_NOTES_OKR_SCHEME_A");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 `
 	cmd := exec.Command(nodeBin, "-e", script, rootDir)
 	out, err := cmd.CombinedOutput()

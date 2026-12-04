@@ -973,6 +973,7 @@ case "${mode}" in
     fi
     say "    手机配对：collie pair（或在「设备」页扫码）。"
     say "    首次登录的令牌在 ~/.collie/token。"
+    say "    提示：若使用 agy / claude / codex 等底层 CLI，请先在终端完成对应工具登录（例如运行 agy）。"
     check_herdr "hub 本身照常能用"
     if can_open_browser; then
       hub_tok=$(wait_hub_token || true)

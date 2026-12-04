@@ -514,7 +514,8 @@ const reBtn0 = acts0.querySelector('.re-btn[data-re="e1"]');
 const copyBtn0 = acts0.querySelector('[data-copy="e1"]');
 const clapBtn0 = acts0.querySelector('.clap-btn[data-clap="e1"]');
 const pinBtn0 = acts0.querySelector('.pin-btn[data-pin="e1"]');
-assert.ok(row0 && msg0 && acts0 && reBtn0 && copyBtn0 && clapBtn0 && pinBtn0, "initial Collie row & action buttons must render");
+const pinBtnE2 = superThread.querySelector('.msg.assistant[data-id="e2"] .pin-btn[data-pin="e2"]');
+assert.ok(row0 && msg0 && acts0 && reBtn0 && copyBtn0 && clapBtn0 && pinBtn0 && pinBtnE2, "initial Collie row & action buttons must render");
 
 // ─── P0: Active text selection must NOT swallow .re-btn click ───
 selectionText = "测试文本选区";
@@ -576,13 +577,14 @@ T.setSup({
   entries: [e1Meta, e2],
   workers: [],
   pending: [],
-  pinned: [{ id: "e1", role: "collie", summary: "s" }],
+  pinned: [{ id: "e1", at: baseAt, summary: "s", role: "collie" }],
 });
 T.renderSuper();
 assert.equal(threadReplaceChildCalls, 0, "P2b-1: meta transitions perform 0 row replaceChild");
 assert.strictEqual(msg0.querySelector(".msg-acts"), acts0, "P2b-1: .msg-acts reused across pin/clap/copy-open/receipt update");
 assert.strictEqual(msg0.querySelector('.re-btn[data-re="e1"]'), reBtn0, "P2b-1: .re-btn reused across pin/clap/copy-open/receipt update");
-assert.equal(pinBtn0.classList.contains("on"), true, "P2b-1: pin button toggled on in place");
+assert.strictEqual(acts0.querySelector('.pin-btn[data-pin="e1"]'), pinBtn0, "P2b-1: pin button reused and toggled on in place");
+assert.ok(pinBtn0.classList.contains("on"), "P2b-1: pin button toggled on in place");
 assert.equal(pinBtn0.getAttribute("aria-pressed"), "true");
 assert.equal(clapBtn0.dataset.claps, "4", "P2b-1: clap count updated in place");
 assert.ok(acts0.querySelector(".copy-open-btn"), "P2b-1: copy-open button inserted in place");

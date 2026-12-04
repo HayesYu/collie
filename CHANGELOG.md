@@ -4,6 +4,53 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.3.36 (2026-12-04)
+
+### Highlights
+
+- **Router Token-Burn Controls, Per-Engine Idle Cold-Cache Rotation & L2/L3 Progressive Memory (`internal/collie/{handover.go,context.go,super_router.go,super_loop.go,memory.go,dream.go,cli.go,okr.go,history.go,router_token_burn_test.go,router_delivery_ack_test.go,progressive_memory_layers_test.go}`)**:
+  - Curbed Router token consumption by writing a single active-engine instruction mirror, raising the auto-handover cap from 100K to 150K tokens, and scoping idle cold-cache rotation per engine/session cache retention (`60m / 100K` for Antigravity and Claude sessions with observed 1h ephemeral cache; `5m / 48K` default for Codex and standard sessions) with one-shot startup continuity pointers and prioritized Dream ingestion of unflushed archived sessions.
+  - Added dual-track adaptive debounce (instant `0ms` dispatch for one-click `--opt` picks; brief hold while typing or uploading via `POST /api/super/typing`), quieter wakeups, and post-delivery consumption acknowledgement with supplemental Enter / auto-retry and `routerSettled()` guards so unconsumed prompts are never silently dropped.
+  - Introduced L2/L3 progressive memory layers (concise `notes/<topic>.md` quick-reference cards, `notes/archive/<topic>-history.md` for long histories, top-level-only `notes/index.md` with Dream auto-archiving), moved `memory/okr.md` to on-demand reads outside the startup 10 KB budget (single-row Markdown fold in Memory), and refined `ROUTER.md` attention-first guidance, per-task `--topic` naming, and tighter decision-card prompts.
+- **4th Official Proactive Check-in Routine, Unified Pending Queue & Independent Pin (`internal/collie/{briefing.go,smart_pending.go,super_outbox.go,superapi.go,store.go,db.go,briefing_test.go,unified_pending_bar_test.go,pending_test.go,later_pending_ui_test.go}`, `web/js/{06a-pending-queue.js,06-collie-onboarding-asks.js,10-inbox-timers-settings.js,17-thread-drawer.js}`, `docs/demo/`)**:
+  - Added **Proactive Check-in** (`主动参谋`) as the 4th opt-in built-in recommended routine (default disabled, daytime window `09:00–22:00`, configurable `1–12h` cadence and optional custom prompt) driven by a zero-token Go signal gate (`okr.md`, `tasks/`, worker progress, triggers, human messages with anti-self-echo) and SQLite-persisted anti-repeat silence across Hub restarts.
+  - Unified the main-chat pending queue (`--opt` and `--check` within a 24h active window, extracted into `06a-pending-queue.js`), persisted `pending_ids` beyond the 600-entry in-memory window with SQLite lookup fallback, pruned stale and replied pending chains cleanly, added `--reversible` / `POST /api/super/apply-recommended` reversible batch apply, and kept **Pin** (`PinnedItem`) as an independent non-expiring reference/archive list outside active pending badges.
+- **60 FPS Desktop/iPad Motion, Compact `60/180/80` Chat Window & Mobile/iPad Polish (`web/{index.html,i18n.js,cache.js,css/*,js/*}`, `internal/collie/{super_topics.go,superapi.go,sidebars_60fps_perf_test.go,chat_window_trim_test.go,ios_kb_gap_and_jump_btn_test.go,sidebar_strays_collapse_test.go}`, `docs/demo/`)**:
+  - Achieved 60 FPS desktop sidebar, notebook, and drawer toggle transitions with unified pure-GPU gentle micro-motion (`transform`/`opacity`, zero reflow), right-pinned zero-clip drawer resizing across Worker/Markdown/Thread drawers, lightweight softened Automation typography without tab-switch white flashes, and quiet scrollbars.
+  - Tightened the initial main-chat snapshot window to `60/180/80` (default / unread cap / earlier page) with server-computed `topics` summaries preserving Notebook threads beyond the initial slice, auto-trimmed older off-screen DOM at the bottom, isolated main-chat overlap layers to eliminate upward-scroll text glitches and GPU layer explosions, and sliced cold Memory and Worker drawer first-paints within the 860 KiB gzipped first-screen budget.
+  - Healed stuck iOS keyboard bottom gaps, mobile jump-button overlap, and iPad lag/cutoff/ghost bars; promoted Notebook Plans into a standalone persistent **Goals** section with anchor-scrolling OKR preview; renamed the sidebar external sessions group to **Strays** (`散养会话`) with persisted collapse; quieted browser notifications (`01b-notify-triage.js`) and aligned notebook thread headers and pending badges cleanly.
+- **Worker Streaming Continuity, On-Demand Full Ended Reports, Safe Close & Early CLI Sign-in Detection (`internal/collie/{chat.go,superapi.go,cli_auth.go,server.go,onboarding.go,worker_error.go,worker_switch_stream_test.go,wd_loading_jitter_test.go,session_close_ux_test.go,cli_auth_test.go,worker_capsule_click_test.go}`, `web/js/{12-agent-view.js,18-worker-drawer.js,20-input-menus-boot.js}`, `docs/demo/`)**:
+  - Preserved immediate streaming renders on worker switch, eliminated Worker drawer loading jitter, calmed top-load (`loadEarlier`) pacing with minimum loader dwell and single-turn prepend reveals, and made worker tool capsules clickable.
+  - Added `GET /api/super/worker/{name}` for on-demand unslimmed worker detail and archived history when `/api/super` clips ended `last_report` / `last_error`, paired with direct `worker.session` transcript lookup (surviving history eviction and ACP/plugin fallback).
+  - Added session close controls, aligned idle herd states, rolled back worker state on `workspace.close` failures to prevent orphan panes, and added early unsigned-in underlying CLI detection (`cli_auth.go`) clearly distinguishing terminal CLI login (`agy`, `claude auth login`, `codex login`, `cursor-agent login`) from Collie sign-in.
+- **Feishu Mention-Free Thread Follow-Ups, Reachable External Card Links, SWR Plugin Probes & Pals Invite Polish (`internal/collie/{feishu_ws.go,hub_url.go,local_plugins.go,db.go,feishu_card_url_test.go,v0336_peer_invite_ux_test.go}`, `web/js/{07-automation-integrations.js,08-peers.js}`, `docs/join/index.html`)**:
+  - Enabled mention-free follow-ups by allowlisted users in `group_mention_only=true` Feishu groups inside threads (`thread_id`/`root_id`) Collie already joined or when directly quoting (`parent_id`) Collie's messages (persisted in SQLite `feishu_group_threads`), while keeping read-only feedback groups strictly guarded and closing a card-action resolution race.
+  - Resolved reachable non-loopback Hub URLs (`hub_url.go`) for Feishu/Lark "Open Collie" card buttons so loopback browsers/PWAs never emit unreachable `127.0.0.1` links (and loopback-only Hubs cleanly omit unreachable external buttons).
+  - Added SWR + singleflight plugin status probing with Hub startup warmup (`LocalPluginManager.StartWarmup`) and decoupled Integrations rendering; added port-forwarding fallback, Collie command copy, and revoked re-pair polish to Collie's Pals invite/join flow.
+
+### Client / API Changes
+
+- **On-Demand Worker Detail, Reversible Batch Apply, Typing Heartbeat & Pin/Later Compatibility (new/additive, backward compatible)**:
+  - Added `GET /api/super/worker/{name}` returning full unslimmed `worker` detail (`task`, `last_report`, `last_error`, `session`) plus optional archived `history` (`Ended`); slimmed ended `Worker` objects in `GET /api/super` and SSE `super` snapshots add optional `last_report_clipped` and `last_error_clipped` (`bool`, `omitempty`).
+  - Added `POST /api/super/apply-recommended` accepting optional `{thread?, ids?}` and returning `{ok, applied, count}` (or `400` if rejected) to batch-apply the recommended first option of eligible reversible `--opt` pending items.
+  - Added `POST /api/super/typing` accepting `{active?, uploading?}` as a lightweight Web UI composing/upload heartbeat for adaptive router debounce.
+  - Added `POST /api/super/later` (`{id, on}`) as a one-release compatibility alias for `POST /api/super/pin`; `POST /api/super/pin` now accepts either `pinned` or `on` (`*bool`) and returns `{ok, pinned, on}`.
+- **Compact `GET /api/super` Window, Topic Summaries & Pending/Pin Fields (additive, backward compatible)**:
+  - Tightened `GET /api/super` / SSE `super` initial `entries` window from `200 / 500` to `60` default / `180` unread cap (and `GET /api/super/earlier` page size from `120` to `80`).
+  - Added optional `topics` (`[]SuperTopicView`: `root_id`, `latest_id`, `latest_at`, `latest_role`, `topic`, `title`, `preview`, `total_count`, `reply_count`, `pending_ids`, `pending_kind`, `workers`, `has_in_place`) to `superView` when older entries exist before `entries[0]`.
+  - `PendingItem` adds optional `topic`, `reversible`, and `kind` (`"opt" | "check"`); `PinnedItem` adds optional `topic`; `Entry` adds optional `reversible` (`bool`, `omitempty`).
+- **Proactive Check-in Routine Settings (`GET`/`POST /api/super/settings`, additive, backward compatible)**:
+  - `settings` adds optional `proactive_checkin` (`{enabled, start_at, end_at, interval_hours, prompt?}`, default `{enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 3}`); older clients omitting `proactive_checkin` preserve saved configuration unchanged.
+  - `RoutineConfig` adds optional `start_at`, `end_at`, `interval_hours`, and `prompt`; `RoutineRun` adds optional `last_triggered_at` and `standing_keys`.
+- **CLI Auth Error Fields, Safe Stop Rollback & Minor Additive Fields (backward compatible)**:
+  - `RouterErrorView` adds optional `reason` (e.g. `"not_signed_in"`) and `login_cmd` (`string`, `omitempty`) when an underlying CLI requires terminal sign-in.
+  - `POST /api/super/reply` accepts optional `reversible` (`bool`); CLI adds `collie reply --reversible`.
+  - `POST /api/super/stop` now returns HTTP `409 Conflict` / `502 Bad Gateway` with `{error, failed_workspaces}` and rolls back worker state if `workspace.close` fails.
+  - `Trigger` (`GET /api/super/triggers`) adds optional `immediate` (`bool`) and `channel` (`string`); `Ended` (`GET /api/history`) adds optional `unflushed` (`bool`); `OKRObjective` (`GET /api/super/notebook`) adds optional `line` (`int`); `memory/okr.md` is now read on demand and omitted from startup/summary up-front file lists.
+- **Breaking changes**: None (all new routes, optional JSON fields, and CLI flags are strictly additive and backward compatible; initial `/api/super` entry slice is compacted to 60 with `earlier: true` and `topics` preserved).
+
+---
+
 ## v0.3.35 (2026-12-03)
 
 ### Highlights

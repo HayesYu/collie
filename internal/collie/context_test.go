@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestContextUsage(t *testing.T) {
@@ -58,6 +59,46 @@ func TestContextUsage(t *testing.T) {
 `), 0o600)
 	if u := contextUsage(plain, "cursor", 200000); u.Used != 0 || u.Window != 0 || u.Pct() != 0 {
 		t.Fatalf("plain acp transcript must stay zero: %+v", u)
+	}
+}
+
+func TestClaudeContextUsageCacheTTL(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// 1) Subscription Claude Code logs ephemeral_1h_input_tokens; subsequent
+	// pure cache-read turns and 5m sidechain turns must preserve the 1h TTL.
+	sub1h := filepath.Join(dir, "sub-1h.jsonl")
+	os.WriteFile(sub1h, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":12000,"cache_read_input_tokens":40000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":12000},"output_tokens":100}}}
+{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_5m_input_tokens":500,"ephemeral_1h_input_tokens":0},"output_tokens":20}}}
+{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":52120,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":80}}}
+`), 0o600)
+	if u := contextUsage(sub1h, "claude", 200000); u.Used != 52210 || u.CacheTTL != time.Hour {
+		t.Fatalf("claude 1h transcript = %+v, want Used=52210 CacheTTL=1h", u)
+	}
+
+	// 2) API/Bedrock/Vertex 5m cache logs ephemeral_5m_input_tokens only.
+	api5m := filepath.Join(dir, "api-5m.jsonl")
+	os.WriteFile(api5m, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":8000,"cache_read_input_tokens":45000,"cache_creation":{"ephemeral_5m_input_tokens":8000,"ephemeral_1h_input_tokens":0},"output_tokens":200}}}
+`), 0o600)
+	if u := contextUsage(api5m, "claude", 200000); u.Used != 53300 || u.CacheTTL != 5*time.Minute {
+		t.Fatalf("claude 5m transcript = %+v, want Used=53300 CacheTTL=5m", u)
+	}
+
+	// 3) Mixed breakpoints with non-zero 1h tokens classify as 1h.
+	mixed := filepath.Join(dir, "mixed.jsonl")
+	os.WriteFile(mixed, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":8500,"cache_read_input_tokens":45000,"cache_creation":{"ephemeral_5m_input_tokens":500,"ephemeral_1h_input_tokens":8000},"output_tokens":200}}}
+`), 0o600)
+	if u := contextUsage(mixed, "claude", 200000); u.CacheTTL != time.Hour {
+		t.Fatalf("claude mixed transcript CacheTTL = %v, want 1h", u.CacheTTL)
+	}
+
+	// 4) Legacy transcript without cache_creation leaves CacheTTL zero (fallback path).
+	legacy := filepath.Join(dir, "legacy.jsonl")
+	os.WriteFile(legacy, []byte(`{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0,"output_tokens":500}}}
+`), 0o600)
+	if u := contextUsage(legacy, "claude", 200000); u.Used != 51500 || u.CacheTTL != 0 {
+		t.Fatalf("claude legacy transcript = %+v, want Used=51500 CacheTTL=0", u)
 	}
 }
 

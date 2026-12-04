@@ -18,9 +18,9 @@
 .int-sec-bar.is-first { margin-top: 0; }
 .int-sec-heading {
   display: inline-flex; align-items: center; gap: 7px;
-  margin: 0; font-size: 12.5px; font-weight: 600; color: var(--fg-2); letter-spacing: .01em;
+  margin: 0; font-size: 13px; font-weight: 500; color: var(--fg-2); letter-spacing: .01em;
 }
-.int-sec-count { font-size: 11.5px; font-weight: 500; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.int-sec-count { font-size: 11.5px; font-weight: 400; color: var(--fg-3); font-variant-numeric: tabular-nums; }
 .int-sec-path { font-size: 11.5px; color: var(--fg-3); font-family: var(--mono); }
 
 .sdot { width: 7.5px; height: 7.5px; border-radius: 50%; flex: none; display: inline-block; }
@@ -63,7 +63,7 @@
 }
 .int-logo svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .int-head { flex: 1; min-width: 0; }
-.int-title { margin: 0; font-size: 14.5px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.int-title { margin: 0; font-size: 13.5px; font-weight: 500; letter-spacing: -.01em; line-height: 1.3; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .int-sub { margin: 3px 0 0; font-size: 12px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .int-sub.is-plugin-sub { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: normal; overflow: visible; }
 .int-sub-txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -133,7 +133,7 @@
 @media (prefers-reduced-motion: no-preference) {
   .adv-fold > summary::before { transition: rotate .2s ease; }
 }
-.adv-sum-title { font-size: 13.5px; font-weight: 500; color: var(--fg); }
+.adv-sum-title { font-size: 13px; font-weight: 500; color: var(--fg); }
 .adv-sum-desc { font-size: 12px; color: var(--fg-3); margin-left: 2px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .adv-sum-right { margin-left: auto; display: inline-flex; align-items: center; gap: 7px; flex: none; font-size: 12px; color: var(--fg-3); }
 .adv-fold::details-content { interpolate-size: allow-keywords; overflow: clip; contain: layout; }
@@ -150,7 +150,7 @@
 .adv-block { display: grid; gap: 10px; min-width: 0; }
 .adv-block + .adv-block { padding-top: 18px; border-top: 1px solid var(--line); }
 .adv-block-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.adv-block-title { font-size: 13px; font-weight: 600; color: var(--fg); }
+.adv-block-title { font-size: 13px; font-weight: 500; color: var(--fg); }
 .adv-block-hint { margin: 0; font-size: 12.5px; color: var(--fg-3); line-height: 1.6; }
 .adv-url-row { display: flex; gap: 8px; align-items: center; }
 .adv-url-row input { flex: 1; min-width: 0; }
@@ -175,7 +175,7 @@
   border: 1px solid var(--line); background: var(--bg-2); color: var(--fg);
   font: 11.5px/1.55 var(--mono); overflow-x: auto; max-height: 240px;
   white-space: pre; tab-size: 2;
-  scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
+  scrollbar-width: thin;
 }
 
 /* Centered light modal (<dialog class="sheet int-sheet">) */
@@ -274,7 +274,7 @@ dialog.int-sheet .seg button {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: 13px 18px 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px; align-content: start;
-  scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
+  scrollbar-width: thin;
 }
 .int-sheet-foot {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -293,7 +293,7 @@ dialog.int-sheet .seg button {
   background: var(--attn-soft); color: var(--fg); font-size: 12.5px; line-height: 1.5;
 }
 .int-modal-alert .sdot { margin-top: 5px; }
-.int-modal-alert strong { color: var(--attn); font-weight: 600; }
+.int-modal-alert strong { color: var(--attn); font-weight: 500; }
 
 .int-sec { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; min-width: 0; }
 .int-sec + .int-sec { padding-top: 12px; border-top: 1px solid var(--line); }
@@ -793,7 +793,7 @@ dialog.int-sheet [aria-invalid="true"] { border-color: var(--danger); }
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   padding: 13px 16px; border-bottom: 1px solid var(--line);
 }
-.peer-ov-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; color: var(--fg); }
+.peer-ov-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--fg); }
 .peer-ov-sub { font-size: 12px; font-weight: 400; color: var(--fg-3); }
 .peer-ov-list { list-style: none; margin: 0; padding: 0; }
 .peer-ov-row {
@@ -802,7 +802,7 @@ dialog.int-sheet [aria-invalid="true"] { border-color: var(--danger); }
 }
 .peer-ov-row:last-child { border-bottom: 0; }
 .peer-ov-main { min-width: 0; }
-.peer-ov-name { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 500; color: var(--fg); min-width: 0; }
+.peer-ov-name { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--fg); min-width: 0; }
 .peer-ov-name span.mono { font-size: 11.5px; font-weight: 400; color: var(--fg-3); }
 .peer-ov-meta {
   margin-top: 2px; font-size: 12px; color: var(--fg-3);
@@ -1074,7 +1074,6 @@ dialog.int-sheet[data-modal-kind="peers"] .int-sheet-body {
   scrollbar-gutter: stable;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
-  scrollbar-color: var(--pm-line-2) transparent;
 }
 
 /* Scoped controls inside slim editorial peer modal */
@@ -1231,9 +1230,6 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-inline-name-input {
   color: var(--pm-fg-2);
 }
 
-/* First-run card name guidance: a quiet, non-blocking hint directly under the
-   nickname row. It is a single click target that opens the inline name editor;
-   the copy-invite interception replays the .is-nudge ring. */
 .pm-name-hint {
   display: flex; align-items: center; gap: 7px;
   width: 100%; min-width: 0;
@@ -2435,6 +2431,14 @@ dialog.int-sheet[data-modal-kind="peers"][data-peer-view="history"] .int-sheet-s
 }
 
 /* Quiet Read-Only Archive Footer (Zero Input Chrome) */
+.pm-hist-repair {
+  margin-top: auto; padding: 10px 0; border-top: 1px solid var(--pm-line);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
+  font-size: 12px; color: var(--pm-fg-2);
+}
+.pm-hist-repair-txt { display: inline-flex; align-items: center; gap: 7px; color: var(--pm-attn); font-weight: 500; }
+.pm-hist-repair-acts { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pm-hist-repair + .pm-readonly-foot { margin-top: 0; }
 .pm-readonly-foot {
   margin-top: auto;
   padding-top: 12px;
@@ -2566,9 +2570,6 @@ dialog.int-sheet[data-modal-kind="peers"][data-peer-view="history"] .int-sheet-s
   .peer-req-bar .rp-btn { min-block-size: 28px; padding: 0 10px; }
 }
 
-/* Inline note rename inside the added-pal rows: the name itself is the
-   trigger (same typography as .pm-peer-name); in the slim 2-line paper flow
-   the row stays noise-free without trailing pencil icons. */
 .pm-rename-trigger {
   flex: 0 1 auto;
   display: inline-flex;

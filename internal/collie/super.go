@@ -41,19 +41,22 @@ type Super struct {
 	rereadTrig            *Trigger // the pending "re-read ROUTER.md", if any
 	routerLaunchAt        time.Time
 	routerFresh           bool
-	routerWasAlive        bool            // router was observed alive; guides immediate recovery after herdr restart
-	herdrWasDown          bool            // local herdr was unreachable on a prior tick
-	routerAskedAt         time.Time       // last delivery to the router not yet followed by a reply or check
-	routerAskedChat       bool            // whether the active router turn includes a human chat trigger
-	routerTurnTriggers    []string        // trigger IDs delivered to the router in the active/latest turn
-	routerRetries         int             // turns in a row that ended on a retryable error
-	routerRetryGen        uint64          // monotonic token guarding scheduled router retry timers
-	routerRetryTimer      *time.Timer     // pending automatic retry timer for the router
-	routerRetrying        bool            // true while waiting on a silent automatic router retry
-	routerRetryWasChat    bool            // whether the turn being retried was a human chat turn
-	routerRetryNextAt     time.Time       // scheduled fire time of the active router retry timer
-	routerRetryWaits      []time.Duration // optional test override for router server-backoff waits
-	routerQuickRetryWaits []time.Duration // optional test override for router quick-retry waits
+	routerWasAlive        bool                    // router was observed alive; guides immediate recovery after herdr restart
+	herdrWasDown          bool                    // local herdr was unreachable on a prior tick
+	routerAskedAt         time.Time               // last delivery to the router not yet followed by a reply or check
+	routerAskedChat       bool                    // whether the active router turn includes a human chat trigger
+	routerTurnTriggers    []string                // trigger IDs delivered to the router in the active/latest turn
+	routerPendingAck      []pendingRouterDelivery // post-delivery consumption verification queue for the router
+	routerAckSeq          uint64                  // monotonic id generator for pendingRouterDelivery entries
+	routerAckDelay        time.Duration           // optional test override for router post-delivery ack delay
+	routerRetries         int                     // turns in a row that ended on a retryable error
+	routerRetryGen        uint64                  // monotonic token guarding scheduled router retry timers
+	routerRetryTimer      *time.Timer             // pending automatic retry timer for the router
+	routerRetrying        bool                    // true while waiting on a silent automatic router retry
+	routerRetryWasChat    bool                    // whether the turn being retried was a human chat turn
+	routerRetryNextAt     time.Time               // scheduled fire time of the active router retry timer
+	routerRetryWaits      []time.Duration         // optional test override for router server-backoff waits
+	routerQuickRetryWaits []time.Duration         // optional test override for router quick-retry waits
 	// routerErr is the classified last hard router failure (launch failure or
 	// exhausted API-error retries), surfaced as router.error for the Style A
 	// onboarding fail state. Cleared on successful launch, recovery, restart
@@ -84,11 +87,21 @@ type Super struct {
 	routerActivity             string               // ephemeral semantic micro-status code while working on a chat turn
 	routerActivityChangedAt    time.Time            // when routerActivity last changed (2s hold/debounce)
 	routerActivityHold         time.Duration        // optional test override for routerActivityDebounce
+	nowFn                      func() time.Time     // optional deterministic test clock (defaults to time.Now)
+	routerIdleSince            time.Time            // when alive router entered continuous idle/done state (Prompt Cache TTL)
+	routerPrevUnflushed        *routerUnflushedPrev // one-shot pointer to the session rotated lightly without a memory flush
+	routerDebounceDisabled     bool                 // optional test override to bypass router delivery debounce
+	webTypingUntil             time.Time            // deadline until which Web UI reports active typing/upload
+	routerWakeCh               chan struct{}        // non-blocking wake signal for Run() on immediate/debounce-due delivery
+	routerDebounceTimer        *time.Timer          // one-shot wake timer aligned to the next router debounce deadline
+	routerDebounceDueAt        time.Time            // scheduled fire time of routerDebounceTimer
 	routineDates               map[string]string    // official routine kind → last evaluated local YYYY-MM-DD
+	proactiveState             *routineState        // cached multi-run daytime state for proactive_checkin
 	hubUpdating                bool                 // set while Hub self-update has reserved an idle restart window
 	lastTrust                  map[string]time.Time // pane → when its trust dialog was last answered
 	lastAnswer                 map[string]time.Time // pane → when a dialog there was just answered
 	lastScreen                 map[string]screenMark
+	workerWatchdog             map[string]workerWatchdogState // worker → exponential stall-reminder backoff per working turn
 	transcriptsMu              sync.Mutex
 	transcripts                map[string]*transcript
 	msgWriteMu                 sync.Mutex
@@ -113,7 +126,7 @@ type Super struct {
 	workerBgCheckAt            map[string]time.Time             // worker → when its background-task footer was last checked while waiting
 	workerBaseline             map[string]workerTurnBaseline    // worker → watermark before current turn (blocks stale resume replay)
 	workerPendingAck           map[string]pendingWorkerDelivery // worker → post-delivery consumption verification state
-	pinnedCache                map[string]*Entry                // older pinned entries resolved from SQLite
+	entryCache                 map[string]*Entry                // older later/pending entries resolved from SQLite
 	sayDedup                   map[string]sayReceipt            // client_msg_id → recent /api/super/say receipt
 	notifyBuf                  []notice
 	notifyAt                   time.Time
@@ -143,6 +156,19 @@ type screenMark struct {
 	flag  bool
 }
 
+type workerWatchdogState struct {
+	turnAt      time.Time
+	alerts      int
+	lastAlertAt time.Time
+}
+
+func (sp *Super) now() time.Time {
+	if sp != nil && sp.nowFn != nil {
+		return sp.nowFn()
+	}
+	return time.Now()
+}
+
 const (
 	routerName  = "collie"
 	routerLabel = "collie · router"
@@ -164,6 +190,8 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		s: s, dir: dir, bin: bin,
 		subs:                map[chan struct{}]bool{},
 		lastScreen:          map[string]screenMark{},
+		workerWatchdog:      map[string]workerWatchdogState{},
+		routerWakeCh:        make(chan struct{}, 1),
 		transcripts:         map[string]*transcript{},
 		noAgent:             map[string]time.Time{},
 		workerReadyAt:       map[string]time.Time{},
@@ -297,6 +325,9 @@ func (sp *Super) addEntryReplyLocked(role, thread, text, ref, tone string, re *Q
 func (sp *Super) addEntryReplyWithOriginLocked(role, thread, text, ref, tone string, re *Quote, opts []string, check, externalOrigin bool, files ...string) *Entry {
 	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Files: files, Check: check}
 	sp.st.Entries = append(sp.st.Entries, e)
+	if role == "collie" && e.ID != "" && (len(cleanOptions(opts)) > 0 || check) {
+		sp.trackPendingLocked(e.ID)
+	}
 	if role == "collie" || tone == "blocked" || tone == "error" {
 		ext := externalOrigin || isExternalQuote(re)
 		if sp.queueNotifyWithOriginLocked(role, text, tone, re, check, ext, opts...) {
@@ -422,7 +453,8 @@ func (sp *Super) ReplyWithSource(thread, text, reID string, options []string, ch
 // noCopyOpen flag, and optional short topic title. When topic is non-empty,
 // it is persisted on the reply and auto-backbound to the originating untagged
 // message (from --re or the unique active trigger on thread).
-func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string) (*Entry, string) {
+func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, check bool, files []string, src SourceMeta, noCopyOpen bool, topic string, reversible ...bool) (*Entry, string) {
+	isReversible := len(reversible) > 0 && reversible[0]
 	text = strings.TrimSpace(text)
 	if thread == "" {
 		thread = mainThread
@@ -469,6 +501,9 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	e.SourceHandoff = sm.Handoff
 	if noCopyOpen {
 		e.NoCopyOpen = true
+	}
+	if isReversible && len(opts) > 0 {
+		e.Reversible = true
 	}
 	if tp != "" {
 		e.Topic = tp
@@ -546,7 +581,7 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	// same topic recede automatically even past 5 minutes or across interleaved
 	// topics (cross-topic cards and pure --check items are never touched).
 	progressedRecededIDs := sp.recedeTopicProgressedOptionsLocked(e, now)
-	link := sp.jumpLinkLocked()
+	seenURL := sp.seenURL
 	eCopy := *e
 	if cleanTopic(eCopy.Topic) == "" && effectiveTopic != "" {
 		eCopy.Topic = effectiveTopic
@@ -560,6 +595,7 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		sp.writeMessages()
 	}
 	if instant && sp.integrations != nil {
+		link := sp.resolveJumpLink(seenURL, "")
 		go sp.integrations.SendReply(context.Background(), &eCopy, link)
 	}
 	if (len(supersededIDs) > 0 || len(progressedRecededIDs) > 0) && sp.db != nil {
@@ -604,10 +640,7 @@ func (sp *Super) notifyEventImmediate(thread, text, ref, tone, fallbackBaseURL s
 	if instant && len(sp.notifyBuf) > 0 && sp.notifyBuf[len(sp.notifyBuf)-1].entryID == e.ID {
 		sp.notifyBuf[len(sp.notifyBuf)-1].instantSent = true
 	}
-	link := sp.jumpLinkLocked()
-	if link == "" && strings.TrimSpace(fallbackBaseURL) != "" {
-		link = larkJumpURL(strings.TrimRight(strings.TrimSpace(fallbackBaseURL), "/") + "/#/collie")
-	}
+	seenURL := sp.seenURL
 	eCopy := *e
 	if cleanTopic(eCopy.Topic) == "" {
 		eCopy.Topic = sp.effectiveEntryTopicDisplayLocked(e)
@@ -618,6 +651,7 @@ func (sp *Super) notifyEventImmediate(thread, text, ref, tone, fallbackBaseURL s
 	mgr := sp.integrations
 	sp.mu.Unlock()
 	if instant && mgr != nil {
+		link := sp.resolveJumpLink(seenURL, fallbackBaseURL)
 		go mgr.SendReply(context.Background(), &eCopy, link)
 	}
 	return e
@@ -845,7 +879,7 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	}
 	t := &Trigger{
 		ID: sp.st.nextID("t"), Source: source, Thread: thread, From: from, Topic: topic, Text: text,
-		At: time.Now(), Action: action, Status: "queued", Key: key, Ref: ref,
+		At: sp.now(), Action: action, Status: "queued", Key: key, Ref: ref,
 	}
 	if action == "ignore" {
 		t.Status = "ignored"
@@ -856,6 +890,9 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	th := sp.threadLocked(thread)
 	th.LastAt = t.At
 	th.Triggers = append(th.Triggers, t.ID)
+	if t.Status == "queued" && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) && t.Source != "chat" {
+		sp.scheduleRouterDebounceWakeLocked(routerDebounceBackground, t.At)
+	}
 	sp.changed()
 	return t
 }

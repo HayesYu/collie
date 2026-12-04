@@ -17,8 +17,9 @@ import (
 // that also carry the model's window.
 
 type ctxUsage struct {
-	Used   int `json:"used"`
-	Window int `json:"window"`
+	Used     int           `json:"used"`
+	Window   int           `json:"window"`
+	CacheTTL time.Duration `json:"-"`
 }
 
 func (u ctxUsage) Pct() int {
@@ -171,10 +172,16 @@ func readUsage(path, format string, size int64) ctxUsage {
 				Sidechain bool   `json:"isSidechain"`
 				Message   struct {
 					Usage *struct {
-						In     int `json:"input_tokens"`
-						Read   int `json:"cache_read_input_tokens"`
-						Create int `json:"cache_creation_input_tokens"`
-						Out    int `json:"output_tokens"`
+						In            int `json:"input_tokens"`
+						Read          int `json:"cache_read_input_tokens"`
+						Create        int `json:"cache_creation_input_tokens"`
+						Out           int `json:"output_tokens"`
+						Ephemeral1h   int `json:"ephemeral_1h_input_tokens"`
+						Ephemeral5m   int `json:"ephemeral_5m_input_tokens"`
+						CacheCreation *struct {
+							Ephemeral1h int `json:"ephemeral_1h_input_tokens"`
+							Ephemeral5m int `json:"ephemeral_5m_input_tokens"`
+						} `json:"cache_creation"`
 					} `json:"usage"`
 				} `json:"message"`
 			}
@@ -184,6 +191,21 @@ func readUsage(path, format string, size int64) ctxUsage {
 			u := e.Message.Usage
 			if n := u.In + u.Read + u.Create + u.Out; n > 0 {
 				last.Used = n
+			}
+			ephem1h := u.Ephemeral1h
+			ephem5m := u.Ephemeral5m
+			if u.CacheCreation != nil {
+				if u.CacheCreation.Ephemeral1h > ephem1h {
+					ephem1h = u.CacheCreation.Ephemeral1h
+				}
+				if u.CacheCreation.Ephemeral5m > ephem5m {
+					ephem5m = u.CacheCreation.Ephemeral5m
+				}
+			}
+			if ephem1h > 0 {
+				last.CacheTTL = time.Hour
+			} else if ephem5m > 0 {
+				last.CacheTTL = 5 * time.Minute
 			}
 		case "codex":
 			if !bytes.Contains(line, []byte(`"token_count"`)) {

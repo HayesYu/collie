@@ -297,7 +297,7 @@ func TestRouterQueueHumanPriorityAndAntiStarvation(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
 
-	t.Run("mixed batch defers fresh low-prio pings and orders human chat:main first", func(t *testing.T) {
+	t.Run("mixed batch orders human chat:main first and piggybacks ready low-prio pings in one turn", func(t *testing.T) {
 		t.Parallel()
 		tLowTurn := &Trigger{ID: "t1", Source: "worker", Thread: mainThread, From: "wk-1", Text: "worker wk-1 finished a turn. Last message:\nchecking...", At: now.Add(-40 * time.Second)}
 		tTimer := &Trigger{ID: "t2", Source: "timer", Thread: mainThread, From: "tm1", Text: "hourly check", At: now.Add(-30 * time.Second)}
@@ -307,11 +307,14 @@ func TestRouterQueueHumanPriorityAndAntiStarvation(t *testing.T) {
 		tHumanMain := &Trigger{ID: "t6", Source: "chat", Thread: mainThread, From: "human", Text: "quick question", At: now.Add(-2 * time.Second)}
 
 		got := routerBatchForDelivery([]*Trigger{tLowTurn, tTimer, tCand, tReport, tHumanOther, tHumanMain}, now, maxDeliverBatchSize)
-		if len(got) != 3 {
-			t.Fatalf("batch len = %d, want 3 (human main, human side, urgent report), got %+v", len(got), got)
+		if len(got) != 6 {
+			t.Fatalf("batch len = %d, want 6 (human + urgent + piggybacked low-prio in one batch), got %+v", len(got), got)
 		}
-		if got[0].ID != "t6" || got[1].ID != "t5" || got[2].ID != "t4" {
-			t.Fatalf("batch order = [%s, %s, %s], want [t6, t5, t4]", got[0].ID, got[1].ID, got[2].ID)
+		wantOrder := []string{"t6", "t5", "t4", "t1", "t2", "t3"}
+		for i, wantID := range wantOrder {
+			if got[i].ID != wantID {
+				t.Fatalf("batch[%d] = %s, want %s (full order: %+v)", i, got[i].ID, wantID, got)
+			}
 		}
 	})
 
@@ -363,19 +366,19 @@ func TestRouterQueueHumanPriorityAndAntiStarvation(t *testing.T) {
 		}
 	})
 
-	t.Run("aged low-priority ping is promoted after human message to prevent starvation", func(t *testing.T) {
+	t.Run("aged low-priority ping sorts ahead of fresh low-priority ping while piggybacking in one batch", func(t *testing.T) {
 		t.Parallel()
 		agedTimer := &Trigger{ID: "t-old", Source: "timer", Thread: mainThread, From: "tm1", Text: "follow up", At: now.Add(-routerLowPrioDeferMaxAge - 10*time.Second)}
 		freshTurn := &Trigger{ID: "t-fresh", Source: "worker", Thread: mainThread, From: "wk", Text: "worker wk finished a turn. Last message:\nmid", At: now.Add(-10 * time.Second)}
 		human := &Trigger{ID: "t-human", Source: "chat", Thread: mainThread, From: "human", Text: "hi", At: now}
 
-		got := routerBatchForDelivery([]*Trigger{agedTimer, freshTurn, human}, now, 20)
-		if len(got) != 2 || got[0].ID != "t-human" || got[1].ID != "t-old" {
-			t.Fatalf("expected [t-human, t-old], got %+v", got)
+		got := routerBatchForDelivery([]*Trigger{freshTurn, agedTimer, human}, now, 20)
+		if len(got) != 3 || got[0].ID != "t-human" || got[1].ID != "t-old" || got[2].ID != "t-fresh" {
+			t.Fatalf("expected [t-human, t-old, t-fresh], got %+v", got)
 		}
 	})
 
-	t.Run("end-to-end tick delivers human chat:main first and keeps low-prio ping queued for next tick", func(t *testing.T) {
+	t.Run("end-to-end tick delivers human chat:main first and piggybacks ready low-prio ping in same turn", func(t *testing.T) {
 		t.Parallel()
 		ctx := context.Background()
 		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
@@ -404,22 +407,22 @@ func TestRouterQueueHumanPriorityAndAntiStarvation(t *testing.T) {
 		if prompts[0].target != routerName && prompts[0].target != "w0:p0" {
 			t.Fatalf("first delivered target = %q, want %q (or w0:p0) before worker RPCs", prompts[0].target, routerName)
 		}
-		if !strings.Contains(prompts[0].text, "帮我看一下结论") || strings.Contains(prompts[0].text, "finished a turn") {
-			t.Fatalf("router prompt should carry human message without deferred low-prio ping:\n%s", prompts[0].text)
+		humanIdx := strings.Index(prompts[0].text, "帮我看一下结论")
+		lowIdx := strings.Index(prompts[0].text, "finished a turn")
+		if humanIdx < 0 || lowIdx < 0 || humanIdx >= lowIdx {
+			t.Fatalf("router prompt should lead with human message and piggyback low-prio ping in one turn:\n%s", prompts[0].text)
 		}
 		sp.mu.Lock()
-		if humanTrig.Status != "delivered" || lowTrig.Status != "queued" {
-			t.Fatalf("statuses after tick 1: human=%q low=%q, want delivered/queued", humanTrig.Status, lowTrig.Status)
+		if humanTrig.Status != "delivered" || lowTrig.Status != "delivered" {
+			t.Fatalf("statuses after tick 1: human=%q low=%q, want both delivered in one batch", humanTrig.Status, lowTrig.Status)
 		}
 		sp.mu.Unlock()
 
-		// Next idle tick delivers the deferred low-prio ping cleanly.
+		// Next idle tick sends zero extra router prompts.
 		sp.tick(ctx)
-		sp.mu.Lock()
-		if lowTrig.Status != "delivered" {
-			t.Fatalf("low-prio trigger status after tick 2 = %q, want delivered", lowTrig.Status)
+		if mock.promptCount() != 2 {
+			t.Fatalf("expected no extra router wakeup on tick 2, got %d prompts", mock.promptCount())
 		}
-		sp.mu.Unlock()
 	})
 }
 
@@ -464,6 +467,17 @@ func TestRouterDocCalmContractAndByteBudget(t *testing.T) {
 	for _, neg := range []string{"never", "don't", "do not", "avoid"} {
 		if strings.Contains(eachTurnLower, neg) {
 			t.Fatalf("ROUTER.md ## Each turn should stay strictly positive (found %q):\n%s", neg, doc[eachStart:eachEnd])
+		}
+	}
+	talkStart := eachEnd + 1
+	talkEnd := strings.Index(doc, "\n## Memory\n")
+	if talkEnd <= talkStart {
+		t.Fatalf("ROUTER.md missing ## Talking to the human section boundaries:\n%s", doc)
+	}
+	talkLower := strings.ToLower(doc[talkStart:talkEnd])
+	for _, neg := range []string{"never", "don't", "do not", "avoid", "instead of"} {
+		if strings.Contains(talkLower, neg) {
+			t.Fatalf("ROUTER.md ## Talking to the human should stay strictly positive (found %q):\n%s", neg, doc[talkStart:talkEnd])
 		}
 	}
 	driveStart := strings.Index(doc, "## Drive it forward\n")

@@ -643,13 +643,13 @@ async function runSuite(label, appSrc) {
   assert.ok(enRowOf("opt1").includes(">Needs decision<"), label + ": en --opt badge must be Needs decision");
   assert.ok(enRowOf("chk1").includes(">To do<"), label + ": en --check badge must be To do");
 
-  // ── 3) Top pending bar prioritizes topic title + compact action cue (zh & en) ──
-  // Currently last pending item is chk2 (topic "发布清单核对", --check)
+  // ── 3) Top pending bar prioritizes opt > check > later + topic title & compact action cue (zh & en) ──
+  // Highest-priority newest opt item is opt2 (topic "灰度切版拍板", --opt), outranking newer --check chk2!
   assert.ok(
-    getEl("#pending-bar").innerHTML.includes('data-goto-pending="chk2"') &&
-    getEl("#pending-bar").innerHTML.includes('<span class="pending-topic">发布清单核对</span>') &&
-    getEl("#pending-bar").innerHTML.includes('<span class="pending-kind is-check">To do</span>'),
-    label + ": en pending bar must display topic + To do: " + getEl("#pending-bar").innerHTML
+    getEl("#pending-bar").innerHTML.includes('data-goto-pending="opt2"') &&
+    getEl("#pending-bar").innerHTML.includes('<span class="pending-topic">灰度切版拍板</span>') &&
+    getEl("#pending-bar").innerHTML.includes('<span class="pending-kind is-opt">Needs decision</span>'),
+    label + ": en pending bar must prioritize opt (Needs decision): " + getEl("#pending-bar").innerHTML
   );
 
   ctx.window.CollieI18n.setLang("zh");
@@ -657,17 +657,21 @@ async function runSuite(label, appSrc) {
   T.renderSuper({ force: true });
   const zhBar = getEl("#pending-bar").innerHTML;
   assert.ok(
-    zhBar.includes('data-goto-pending="chk2"') &&
-    zhBar.includes('<span class="pending-topic">发布清单核对</span>') &&
-    zhBar.includes('<span class="pending-kind is-check">待处理</span>'),
-    label + ": zh pending bar must display topic + 待处理: " + zhBar
+    zhBar.includes('data-goto-pending="opt2"') &&
+    zhBar.includes('<span class="pending-topic">灰度切版拍板</span>') &&
+    zhBar.includes('<span class="pending-kind is-opt">待拍板</span>'),
+    label + ": zh pending bar must prioritize opt (待拍板): " + zhBar
   );
   const zhList = getEl("#pending-list").innerHTML;
   assert.ok(
-    zhList.includes('data-goto-pending="opt2"') &&
-    zhList.includes('<span class="pending-topic">灰度切版拍板</span>') &&
-    zhList.includes('<span class="pending-kind is-opt">待拍板</span>'),
-    label + ": expanded pending list shows topic + 待拍板 for --opt: " + zhList
+    zhList.includes('data-goto-pending="chk2"') &&
+    zhList.includes('<span class="pending-topic">发布清单核对</span>') &&
+    zhList.includes('<span class="pending-kind is-check">待处理</span>'),
+    label + ": expanded pending list shows topic + 待处理 for --check: " + zhList
+  );
+  assert.ok(
+    zhList.indexOf('data-goto-pending="opt2"') < zhList.indexOf('data-goto-pending="chk2"'),
+    label + ": expanded pending list orders opt ahead of check: " + zhList
   );
   assert.ok(
     zhList.includes('data-goto-pending="ut1"') &&

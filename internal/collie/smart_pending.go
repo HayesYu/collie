@@ -2,6 +2,9 @@ package collie
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -59,6 +62,29 @@ func effectiveEntryTopicInMap(e *Entry, byID map[string]*Entry, workers map[stri
 	return ""
 }
 
+// effectiveEntryTopicDisplayInMap mirrors effectiveEntryTopicInMap while
+// preserving display casing (after cleanTopic) for UI badges and summaries.
+func effectiveEntryTopicDisplayInMap(e *Entry, byID map[string]*Entry, workers map[string]*Worker) string {
+	cur := e
+	for step := 0; step < 64 && cur != nil; step++ {
+		if tp := cleanTopic(cur.Topic); tp != "" {
+			return tp
+		}
+		if cur.Re != nil && cur.Re.Worker != "" && workers != nil {
+			if w := workers[cur.Re.Worker]; w != nil {
+				if tp := cleanTopic(w.Topic); tp != "" {
+					return tp
+				}
+			}
+		}
+		if cur.Re == nil || cur.Re.Entry == "" || byID == nil {
+			break
+		}
+		cur = byID[cur.Re.Entry]
+	}
+	return ""
+}
+
 // effectiveEntryTopicLocked resolves e's canonical topic key under sp.mu.
 func (sp *Super) effectiveEntryTopicLocked(e *Entry) string {
 	if e == nil {
@@ -86,20 +112,216 @@ func (sp *Super) effectiveEntryTopicLocked(e *Entry) string {
 	return effectiveEntryTopicInMap(e, byID, sp.st.Workers)
 }
 
-// pendingForThreadLocked computes unanswered --opt and --check Collie messages
-// in thread (empty defaults to chat:main).
+func pendingKindRank(p PendingItem) int {
+	switch p.Kind {
+	case "opt":
+		if p.Reversible {
+			return 1
+		}
+		return 0
+	case "check":
+		return 2
+	}
+	if len(p.Options) > 0 {
+		if p.Reversible {
+			return 1
+		}
+		return 0
+	}
+	if p.Check {
+		return 2
+	}
+	return 3
+}
+
+func (sp *Super) effectiveEntryTopicDisplayWithCacheLocked(e *Entry, byID map[string]*Entry) string {
+	cur := e
+	for step := 0; step < 64 && cur != nil; step++ {
+		if tp := cleanTopic(cur.Topic); tp != "" {
+			return tp
+		}
+		if cur.Re != nil && cur.Re.Worker != "" && sp.st.Workers != nil {
+			if w := sp.st.Workers[cur.Re.Worker]; w != nil {
+				if tp := cleanTopic(w.Topic); tp != "" {
+					return tp
+				}
+			}
+		}
+		if cur.Re == nil || cur.Re.Entry == "" {
+			break
+		}
+		if next := byID[cur.Re.Entry]; next != nil {
+			cur = next
+		} else if step < 8 {
+			cur = sp.entryByIDCachedLocked(cur.Re.Entry)
+		} else {
+			break
+		}
+	}
+	return ""
+}
+
+// pendingForThreadLocked computes active unanswered --opt and --check Collie
+// messages in thread (empty defaults to chat:main) within pendingMaxAge (24h).
 //
-// An item leaves pending when:
-//  1. the human dismissed it (/api/super/dismiss or /api/super/dismiss-all),
-//  2. it has any DecisionPick (picked, custom, dismissed, superseded, receded),
-//  3. the human replied directly to e (re.entry == e.id) or replied on its
-//     same-topic reply chain (never resolved by an indirect reply belonging to
-//     a different topic).
+// Tracked --opt/--check IDs (st.PendingIDs) fall back to SQLite when an entry
+// has rolled off the 600-entry in-memory window within 24h. Pinned messages are
+// completely separate and never included here.
+// Output is sorted by priority: opt > check, newest first within each kind.
 func (sp *Super) pendingForThreadLocked(thread string, now time.Time) []PendingItem {
+	return sp.pendingForThreadWithMaxAgeLocked(thread, now, pendingMaxAge)
+}
+
+func (sp *Super) pendingForThreadWithMaxAgeLocked(thread string, now time.Time, optMaxAge time.Duration) []PendingItem {
 	th := normalizeThreadID(thread)
 	es := sp.st.Entries
 	parentOf := make(map[string]string, len(es))
 	byID := make(map[string]*Entry, len(es))
+	idxByID := make(map[string]int, len(es))
+	type userReplyRef struct {
+		idx int
+		ent *Entry
+	}
+	var userReplies []userReplyRef
+	for i, x := range es {
+		if x == nil || x.ID == "" {
+			continue
+		}
+		byID[x.ID] = x
+		idxByID[x.ID] = i
+		if x.Re != nil && x.Re.Entry != "" {
+			parentOf[x.ID] = x.Re.Entry
+			if x.Role == "user" && normalizeThreadID(x.Thread) == th {
+				userReplies = append(userReplies, userReplyRef{idx: i, ent: x})
+			}
+		}
+	}
+
+	resolvedByReply := func(e *Entry, startIdx int, eTopic string) bool {
+		if len(userReplies) == 0 {
+			return false
+		}
+		eNum := idNum(e.ID)
+		for _, ur := range userReplies {
+			if startIdx >= 0 && ur.idx <= startIdx {
+				continue
+			}
+			next := ur.ent
+			if startIdx < 0 && eNum > 0 && idNum(next.ID) > 0 && idNum(next.ID) <= eNum {
+				continue
+			}
+			reID := next.Re.Entry
+			if reID == e.ID {
+				return true
+			}
+			if inReplyChain(reID, e.ID, parentOf) || inReplyChain(e.ID, reID, parentOf) {
+				nextTopic := effectiveEntryTopicInMap(next, byID, sp.st.Workers)
+				if topicsConflict(eTopic, nextTopic) {
+					continue
+				}
+				return true
+			}
+		}
+		return false
+	}
+
+	var out []PendingItem
+	seen := map[string]bool{}
+	considerAction := func(e *Entry, idx int) {
+		if e == nil || e.Role != "collie" || normalizeThreadID(e.Thread) != th || e.ID == "" || seen[e.ID] {
+			return
+		}
+		if len(e.Options) == 0 && !e.Check {
+			return
+		}
+		if sp.st.Dismissed[e.ID] || e.Pick != nil {
+			return
+		}
+		opts := cleanOptions(e.Options)
+		if len(opts) == 0 && !e.Check {
+			return
+		}
+		maxAge := optMaxAge
+		if len(opts) == 0 && e.Check {
+			maxAge = pendingCheckMaxAge
+		}
+		if !now.IsZero() && !e.At.IsZero() && maxAge > 0 && now.Sub(e.At) > maxAge {
+			return
+		}
+		if idx < 0 && e.Re != nil && e.Re.Entry != "" {
+			if _, ok := parentOf[e.ID]; !ok {
+				parentOf[e.ID] = e.Re.Entry
+			}
+		}
+		topicDisplay := sp.effectiveEntryTopicDisplayWithCacheLocked(e, byID)
+		if resolvedByReply(e, idx, normalizeTopicKey(topicDisplay)) {
+			return
+		}
+		kind := "check"
+		if len(opts) > 0 {
+			kind = "opt"
+		}
+		seen[e.ID] = true
+		out = append(out, PendingItem{
+			ID:         e.ID,
+			At:         e.At,
+			Summary:    pendingEntrySummary(e, opts),
+			Topic:      topicDisplay,
+			Options:    opts,
+			Check:      e.Check,
+			Reversible: e.Reversible && len(opts) > 0 && len(e.SwitchOptions) == 0,
+			Kind:       kind,
+		})
+	}
+
+	for _, id := range sp.st.PendingIDs {
+		if id == "" || seen[id] {
+			continue
+		}
+		e := byID[id]
+		idx := -1
+		if e != nil {
+			idx = idxByID[id]
+		} else {
+			e = sp.entryByIDCachedLocked(id)
+		}
+		considerAction(e, idx)
+	}
+	for i, e := range es {
+		considerAction(e, i)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, rj := pendingKindRank(out[i]), pendingKindRank(out[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if !out[i].At.Equal(out[j].At) {
+			return out[i].At.After(out[j].At)
+		}
+		ni, nj := idNum(out[i].ID), idNum(out[j].ID)
+		if ni != nj {
+			return ni > nj
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out
+}
+
+// resolvePendingChainForUserReplyLocked durably closes tracked --opt/--check
+// items resolved via reply chain by userEntry so they never resurrect after
+// userEntry rolls off the 600-entry memory window. Caller holds sp.mu.
+func (sp *Super) resolvePendingChainForUserReplyLocked(userEntry *Entry, thread string) []string {
+	if sp == nil || sp.st == nil || len(sp.st.PendingIDs) == 0 || userEntry == nil || userEntry.Role != "user" {
+		return nil
+	}
+	if userEntry.Re == nil || userEntry.Re.Entry == "" {
+		return nil
+	}
+	th := normalizeThreadID(thread)
+	es := sp.st.Entries
+	byID := make(map[string]*Entry, len(es))
+	parentOf := make(map[string]string, len(es))
 	for _, x := range es {
 		if x == nil || x.ID == "" {
 			continue
@@ -109,56 +331,46 @@ func (sp *Super) pendingForThreadLocked(thread string, now time.Time) []PendingI
 			parentOf[x.ID] = x.Re.Entry
 		}
 	}
-	var out []PendingItem
-	for i, e := range es {
-		if e == nil || e.Role != "collie" || normalizeThreadID(e.Thread) != th || (len(e.Options) == 0 && !e.Check) || e.ID == "" {
+	reID := userEntry.Re.Entry
+	userTopic := normalizeTopicKey(sp.effectiveEntryTopicDisplayWithCacheLocked(userEntry, byID))
+	var closed []string
+	kept := make([]string, 0, len(sp.st.PendingIDs))
+	for _, id := range sp.st.PendingIDs {
+		e := sp.entryByIDCachedLocked(id)
+		if e == nil || normalizeThreadID(e.Thread) != th {
+			kept = append(kept, id)
 			continue
 		}
-		if sp.st.Dismissed[e.ID] || e.Pick != nil {
+		if e.Re != nil && e.Re.Entry != "" {
+			if _, ok := parentOf[id]; !ok {
+				parentOf[id] = e.Re.Entry
+			}
+		}
+		match := reID == id
+		if !match && (inReplyChain(reID, id, parentOf) || inReplyChain(id, reID, parentOf)) {
+			eTopic := normalizeTopicKey(sp.effectiveEntryTopicDisplayWithCacheLocked(e, byID))
+			if !topicsConflict(eTopic, userTopic) {
+				match = true
+			}
+		}
+		if match {
+			if sp.st.Dismissed == nil {
+				sp.st.Dismissed = map[string]bool{}
+			}
+			sp.st.Dismissed[id] = true
+			closed = append(closed, id)
 			continue
 		}
-		if !now.IsZero() && !e.At.IsZero() && now.Sub(e.At) > pendingMaxAge {
-			continue
-		}
-		opts := cleanOptions(e.Options)
-		if len(opts) == 0 && !e.Check {
-			continue
-		}
-		eTopic := effectiveEntryTopicInMap(e, byID, sp.st.Workers)
-		resolved := false
-		for j := i + 1; j < len(es); j++ {
-			next := es[j]
-			if next == nil || normalizeThreadID(next.Thread) != th {
-				continue
-			}
-			if next.Role != "user" || next.Re == nil || next.Re.Entry == "" {
-				continue
-			}
-			reID := next.Re.Entry
-			if reID == e.ID {
-				resolved = true
-				break
-			}
-			if inReplyChain(reID, e.ID, parentOf) || inReplyChain(e.ID, reID, parentOf) {
-				nextTopic := effectiveEntryTopicInMap(next, byID, sp.st.Workers)
-				if topicsConflict(eTopic, nextTopic) {
-					continue
-				}
-				resolved = true
-				break
-			}
-		}
-		if !resolved {
-			out = append(out, PendingItem{
-				ID:      e.ID,
-				At:      e.At,
-				Summary: pendingSummary(e.Text, opts),
-				Options: opts,
-				Check:   e.Check,
-			})
-		}
+		kept = append(kept, id)
 	}
-	return out
+	if len(closed) > 0 {
+		sp.st.PendingIDs = kept
+		for _, id := range closed {
+			sp.pruneEntryCacheIfUnusedLocked(id)
+		}
+		sp.changed()
+	}
+	return closed
 }
 
 // resolveQuotedPendingLocked implements Rule 1: when the human sends a quoted
@@ -195,6 +407,8 @@ func (sp *Super) resolveQuotedPendingLocked(target *Entry, thread, text string, 
 		InPlace: inPlace,
 	}
 	sp.st.Dismissed[target.ID] = true
+	sp.untrackPendingLocked(target.ID)
+	sp.persistEntryMutationLocked(target)
 	sp.dropNotifyBufLocked(map[string]bool{target.ID: true})
 	sp.changed()
 	return true
@@ -277,6 +491,8 @@ func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, userEn
 		return ""
 	}
 	prev.Pick = &DecisionPick{State: PickStateReceded, At: now}
+	sp.untrackPendingLocked(prev.ID)
+	sp.persistEntryMutationLocked(prev)
 	sp.dropNotifyBufLocked(map[string]bool{prev.ID: true})
 	sp.changed()
 	return prev.ID
@@ -403,6 +619,8 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 			continue
 		}
 		cand.Pick = &DecisionPick{State: PickStateReceded, At: now}
+		sp.untrackPendingLocked(cand.ID)
+		sp.persistEntryMutationLocked(cand)
 		receded = append(receded, cand.ID)
 		recededSet[cand.ID] = true
 	}
@@ -430,7 +648,7 @@ func (sp *Super) DismissAll(thread string, ids []string) []string {
 			if id == "" || seen[id] {
 				continue
 			}
-			if e := sp.findEntryLocked(id); e != nil && normalizeThreadID(e.Thread) != th {
+			if e := sp.entryByIDCachedLocked(id); e != nil && normalizeThreadID(e.Thread) != th {
 				continue
 			}
 			seen[id] = true
@@ -448,19 +666,30 @@ func (sp *Super) DismissAll(thread string, ids []string) []string {
 
 	dismissed := make([]string, 0, len(targets))
 	dismissedSet := map[string]bool{}
+	syncIDs := make([]string, 0, len(targets))
 	for _, id := range targets {
 		if sp.st.Dismissed == nil {
 			sp.st.Dismissed = map[string]bool{}
 		}
-		changed := !sp.st.Dismissed[id]
-		if e := sp.findEntryLocked(id); e != nil && e.Role == "collie" && len(cleanOptions(e.Options)) > 0 && (e.Pick == nil || e.Pick.State == PickStateReceded) {
+		e := sp.entryByIDCachedLocked(id)
+		isAction := e == nil || (e.Role == "collie" && (len(cleanOptions(e.Options)) > 0 || e.Check))
+		untracked := sp.untrackPendingLocked(id)
+		changed := untracked
+		if isAction && !sp.st.Dismissed[id] {
+			sp.st.Dismissed[id] = true
+			changed = true
+		}
+		if e != nil && e.Role == "collie" && len(cleanOptions(e.Options)) > 0 && (e.Pick == nil || e.Pick.State == PickStateReceded) {
 			e.Pick = &DecisionPick{State: "dismissed", At: now}
+			sp.persistEntryMutationLocked(e)
 			changed = true
 		}
 		if changed {
-			sp.st.Dismissed[id] = true
 			dismissed = append(dismissed, id)
 			dismissedSet[id] = true
+			if isAction {
+				syncIDs = append(syncIDs, id)
+			}
 		}
 	}
 	if len(dismissed) > 0 {
@@ -474,8 +703,8 @@ func (sp *Super) DismissAll(thread string, ids []string) []string {
 	if len(dismissed) > 0 && hasDB {
 		sp.flush()
 	}
-	if len(dismissed) > 0 && mgr != nil {
-		idsCopy := append([]string(nil), dismissed...)
+	if len(syncIDs) > 0 && mgr != nil {
+		idsCopy := append([]string(nil), syncIDs...)
 		go func() {
 			for _, id := range idsCopy {
 				mgr.SyncResolved(context.Background(), id, "已在网页端标记已处理", "")
@@ -483,4 +712,145 @@ func (sp *Super) DismissAll(thread string, ids []string) []string {
 		}()
 	}
 	return dismissed
+}
+
+// errBatchApplyRejected signals that an explicit batch apply-recommended request
+// included a non-reversible item, terminal approval, or entry without options.
+var errBatchApplyRejected = errors.New("batch apply-recommended rejected")
+
+// AppliedRecommendedDecision describes one reversible pending card resolved by
+// ApplyRecommended via its recommended first option.
+type AppliedRecommendedDecision struct {
+	ID      string `json:"id"`
+	Option  string `json:"option"`
+	Trigger string `json:"trigger,omitempty"`
+}
+
+// ApplyRecommended atomically applies the recommended (first) option for
+// explicitly reversible --opt pending cards in thread.
+//
+// Safety invariants:
+//   - Only Collie --opt entries with Reversible == true, non-empty options, and
+//     no SwitchOptions are eligible.
+//   - When ids is non-empty, EVERY requested ID is validated up front; if ANY
+//     ID is a terminal approval (e.g. "ask:..."), unknown, wrong-thread,
+//     non-reversible, lacks options, or is a quota-switch card, the entire batch
+//     is rejected with errBatchApplyRejected and zero mutations occur.
+//   - When ids is empty, only currently pending reversible --opt items in thread
+//     are applied; irreversible cards, --check, later, and terminal approvals are
+//     never touched.
+func (sp *Super) ApplyRecommended(thread string, ids []string) ([]AppliedRecommendedDecision, error) {
+	th := normalizeThreadID(thread)
+	now := time.Now()
+
+	sp.mu.Lock()
+	var targets []*Entry
+	var targetOpts []string
+	seen := map[string]bool{}
+
+	if len(ids) > 0 {
+		for _, raw := range ids {
+			id := strings.TrimSpace(raw)
+			if id == "" || !isValidEntryID(id) {
+				sp.mu.Unlock()
+				return nil, fmt.Errorf("%w: %q is not a reversible pending entry", errBatchApplyRejected, raw)
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			e := sp.entryByIDCachedLocked(id)
+			if e == nil || e.Role != "collie" || normalizeThreadID(e.Thread) != th {
+				sp.mu.Unlock()
+				return nil, fmt.Errorf("%w: entry %s not found in %s", errBatchApplyRejected, id, th)
+			}
+			opts := cleanOptions(e.Options)
+			if !e.Reversible || len(opts) == 0 || len(e.SwitchOptions) > 0 {
+				sp.mu.Unlock()
+				return nil, fmt.Errorf("%w: entry %s is not marked reversible with options", errBatchApplyRejected, id)
+			}
+			// Already resolved (idempotent skip after confirming the item itself was reversible).
+			if sp.st.Dismissed[e.ID] || (e.Pick != nil && e.Pick.State != PickStateReceded) {
+				continue
+			}
+			if !e.At.IsZero() && now.Sub(e.At) > pendingMaxAge {
+				continue
+			}
+			targets = append(targets, e)
+			targetOpts = append(targetOpts, opts[0])
+		}
+	} else {
+		for _, p := range sp.pendingForThreadLocked(th, now) {
+			if p.Kind != "opt" || !p.Reversible || len(p.Options) == 0 || p.ID == "" || seen[p.ID] {
+				continue
+			}
+			e := sp.entryByIDCachedLocked(p.ID)
+			if e == nil || !e.Reversible || len(e.SwitchOptions) > 0 {
+				continue
+			}
+			opts := cleanOptions(e.Options)
+			if len(opts) == 0 {
+				continue
+			}
+			seen[p.ID] = true
+			targets = append(targets, e)
+			targetOpts = append(targetOpts, opts[0])
+		}
+	}
+
+	applied := make([]AppliedRecommendedDecision, 0, len(targets))
+	type resolvedSync struct {
+		id      string
+		summary string
+	}
+	var syncs []resolvedSync
+	dropSet := make(map[string]bool, len(targets))
+	for i, e := range targets {
+		pickedLabel := targetOpts[i]
+		e.Pick = &DecisionPick{State: "picked", Text: pickedLabel, At: now}
+		sp.untrackPendingLocked(e.ID)
+		sp.persistEntryMutationLocked(e)
+		dropSet[e.ID] = true
+		swept := sp.supersedeExactPeersOnPickLocked(e, now)
+		for _, sid := range swept {
+			dropSet[sid] = true
+			syncs = append(syncs, resolvedSync{id: sid, summary: "相同选项组已随该提问的回答自动顶替"})
+		}
+		text := "[The human picked option \"" + clip(oneLine(pickedLabel), 300) + "\" in reply to your message \"" + clip(e.Text, 240) + "\"]\n" + pickedLabel
+		t := sp.ingestLocked("chat", th, "you", text, "", "", e.ID)
+		trigID := ""
+		if t != nil {
+			t.Immediate = true
+			trigID = t.ID
+		}
+		applied = append(applied, AppliedRecommendedDecision{
+			ID:      e.ID,
+			Option:  pickedLabel,
+			Trigger: trigID,
+		})
+		syncs = append(syncs, resolvedSync{id: e.ID, summary: "已在网页端按推荐选择：" + clip(oneLine(pickedLabel), 40)})
+	}
+	if len(applied) > 0 {
+		sp.dropNotifyBufLocked(dropSet)
+		sp.changed()
+	}
+	hasDB := sp.db != nil
+	mgr := sp.integrations
+	sp.mu.Unlock()
+
+	if len(applied) > 0 {
+		if hasDB {
+			sp.flush()
+		}
+		sp.wakeRouterLoop()
+		if mgr != nil && len(syncs) > 0 {
+			syncsCopy := append([]resolvedSync(nil), syncs...)
+			go func() {
+				for _, sc := range syncsCopy {
+					mgr.SyncResolved(context.Background(), sc.id, sc.summary, "")
+				}
+			}()
+		}
+	}
+	return applied, nil
 }

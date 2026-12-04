@@ -332,15 +332,14 @@
   let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0 };
   let prevStatus = new Map();
   let prevAskVisible = new Map();
+  let prevNotifyKind = new Map();
+  let prevWorkerPanes = new Set();
   function isAgentAskVisible(a) {
     return !!(a && a.status === "blocked" && !a.ask_silenced);
   }
   let view = null;     // "collie" | "auto" | "pane" | null
   let current = null;  // pane id when view === "pane"
 
-  // Coalesce burst SSE "super"/"state" updates into one animation frame and defer
-  // DOM work while the user is mid-IME composition or actively scrolling upward
-  // through Collie chat history so typing and momentum scrolling never drop frames.
   let superComposing = false;
   let collieScrolling = false;
   let collieScrollEndTimer = 0;
@@ -709,9 +708,12 @@
       }
       if (view === "auto" && autoTab === "integrations") {
         const nextSum = JSON.stringify(sup.integrations_summary || null);
-        if (nextSum !== prevSum || nextPeerSum !== prevPeerSum || nextPlugSum !== prevPlugSum) {
+        if (nextSum !== prevSum || nextPeerSum !== prevPeerSum) {
           if (!$("#int-modal")?.open) loadAuto();
           else if (intModalKind === "feishu" && intModalDraft && nextSum !== prevSum) refreshFeishuModalHealth();
+        } else if (nextPlugSum !== prevPlugSum && !$("#int-modal")?.open) {
+          if (intPayload) fetchAutoPlugins();
+          else loadAuto();
         }
       }
       if (view === "auto" && autoTab === "inbox") {
@@ -906,13 +908,13 @@
       return {
         supported: true, insecure: false, permission: "granted", active, warn: false,
         text: active
-          ? tx("notify.enabled", "已开启：页面在后台时，Collie 回复、agent 完成或需要你确认都会弹桌面通知")
-          : tx("notify.disabled", "已关闭：开启后，页面在后台时 Collie 回复和 agent 状态变化会弹桌面通知"),
+          ? tx("notify.enabled", "已开启：页面在后台时，仅在需要你拍板、确认或出错时弹桌面通知")
+          : tx("notify.disabled", "已关闭：开启后，页面在后台时仅在需要你拍板、确认或出错时弹桌面通知"),
       };
     }
     return {
       supported: true, insecure: false, permission: "default", active: false, warn: false,
-      text: tx("notify.default", "开启后会请求浏览器授权；页面在后台时，Collie 回复、agent 完成或需要你确认都会弹桌面通知"),
+      text: tx("notify.default", "开启后会请求浏览器授权；页面在后台时，仅在需要你拍板、确认或出错时弹桌面通知"),
     };
   }
   const canBrowserNotify = () => notifyEnvState().active;
@@ -928,41 +930,53 @@
     const fallback = plainLine(text);
     return fallback ? (fallback.length > 120 ? fallback.slice(0, 120) + "…" : fallback) : tx("notify.newReply", "Collie 有新回复");
   }
-  let collieNotifyPrimed = false;
-  let lastCollieNotifyNum = 0;
-  const seenCollieNotifyIds = new Set();
-  function syncCollieNotifyWatermark(entries, allowNotify) {
+  const collieEntryNotifyTracker = createEntryNotifyTracker();
+  let collieChimePrimed = false;
+  let lastCollieChimeNum = 0;
+  const seenCollieChimeIds = new Set();
+  function syncCollieChime(entries, allowNotify) {
     const list = Array.isArray(entries) ? entries : [];
     const collies = list.filter((e) => e && e.role === "collie" && e.id);
-    if (!collieNotifyPrimed || !allowNotify) {
+    if (!collieChimePrimed || !allowNotify) {
       for (const e of collies) {
-        seenCollieNotifyIds.add(e.id);
+        seenCollieChimeIds.add(e.id);
         const n = entryIdNum(e.id);
-        if (n > lastCollieNotifyNum) lastCollieNotifyNum = n;
+        if (n > lastCollieChimeNum) lastCollieChimeNum = n;
       }
-      collieNotifyPrimed = true;
+      trimBoundedSet(seenCollieChimeIds, 600, 300);
+      collieChimePrimed = true;
       return;
     }
-    const fresh = [];
+    let hasFresh = false;
     for (const e of collies) {
-      if (seenCollieNotifyIds.has(e.id)) continue;
+      if (seenCollieChimeIds.has(e.id)) continue;
+      seenCollieChimeIds.add(e.id);
       const n = entryIdNum(e.id);
-      seenCollieNotifyIds.add(e.id);
-      if (n === 0 || n > lastCollieNotifyNum) {
-        if (n > lastCollieNotifyNum) lastCollieNotifyNum = n;
-        fresh.push(e);
+      if (n === 0 || n > lastCollieChimeNum) {
+        if (n > lastCollieChimeNum) lastCollieChimeNum = n;
+        hasFresh = true;
       }
     }
-    if (seenCollieNotifyIds.size > 600) {
-      const keep = [...seenCollieNotifyIds].slice(-300);
-      seenCollieNotifyIds.clear();
-      for (const id of keep) seenCollieNotifyIds.add(id);
-    }
-    if (fresh.length) playChime();
-    if (!fresh.length || !pageInBackground() || !canBrowserNotify()) return;
-    const latest = fresh[fresh.length - 1];
+    trimBoundedSet(seenCollieChimeIds, 600, 300);
+    if (hasFresh) playChime();
+  }
+  function syncCollieNotifyWatermark(entries, allowNotify) {
+    syncCollieChime(entries, allowNotify);
+    const canDeliver = pageInBackground() && canBrowserNotify();
+    const hit = collieEntryNotifyTracker.collect(entries, {
+      allowNotify: !!allowNotify,
+      isHidden: isHiddenSuperEntry,
+      idNum: entryIdNum,
+      canDeliver,
+    });
+    if (!hit) return;
+    const rawBody = hit.entry.role === "event" ? locEv(hit.entry.text) : hit.entry.text;
     try {
-      const n = new Notification("Collie", { body: collieNotifySummary(latest.text), icon: "/icon.svg", tag: "collie-reply" });
+      const n = new Notification("Collie", {
+        body: collieNotifySummary(rawBody),
+        icon: "/icon.svg",
+        tag: hit.meta.tag,
+      });
       n.onclick = () => { try { focus(); } catch {} location.hash = "#/collie"; };
     } catch {}
   }
@@ -974,7 +988,7 @@
     }
     try {
       const n = new Notification("Collie", {
-        body: tx("notify.testBody", "浏览器通知工作正常，Collie 回复和 agent 状态变化会这样提醒你。"),
+        body: tx("notify.testBody", "浏览器通知工作正常，需要你拍板、确认或出错时会这样提醒你。"),
         icon: "/icon.svg",
         tag: "collie-test",
       });
@@ -988,18 +1002,37 @@
   }
 
   function notifyTransitions(next) {
+    const wl = getWorkerLookup();
+    const isManagedWorker = (a) => {
+      if (!a) return false;
+      if (a.name === ROUTER || isWorker(a.name)) return true;
+      if (a.pane_id && (prevWorkerPanes.has(a.pane_id) || wl.byPane.has(a.pane_id))) return true;
+      const byN = a.name ? wl.byName.get(a.name) : null;
+      return !!(byN && (!byN.ended || !byN.pane_id || byN.pane_id === a.pane_id));
+    };
+    const nextWorkerPanes = new Set();
+    const nextNotifyKind = new Map();
     for (const a of next.agents) {
-      const before = prevStatus.get(a.pane_id);
-      const askNow = isAgentAskVisible(a);
-      const askBefore = !!prevAskVisible.get(a.pane_id);
-      if (askNow && ((before && before !== a.status) || (!askBefore && before === "blocked"))) {
-        ping(tx("notify.agentBlocked", "{name} 需要你确认", { name: title(a) }), a, "attn");
-      } else if (before && before !== a.status && before === "working" && (a.status === "done" || a.status === "idle") && !isWorker(a.name) && a.name !== ROUTER) {
-        ping(tx("notify.agentDone", "{name} 完成了", { name: title(a) }), a);
+      const managed = isManagedWorker(a);
+      if (managed && a.pane_id) nextWorkerPanes.add(a.pane_id);
+      const res = classifyAgentTransition(a, {
+        status: prevStatus.get(a.pane_id),
+        askVisible: !!prevAskVisible.get(a.pane_id),
+        notifiedKind: prevNotifyKind.get(a.pane_id) || "",
+      }, { managed, isAskVisible: isAgentAskVisible });
+      if (res.nextNotifiedKind) nextNotifyKind.set(a.pane_id, res.nextNotifiedKind);
+      if (res.toastKind === "blocked") {
+        ping(tx("notify.agentBlocked", "{name} 需要你确认", { name: title(a) }), a, res.toastSeverity, res.browserNotify);
+      } else if (res.toastKind === "error") {
+        ping(tx("notify.agentError", "{name} 出错了", { name: title(a) }), a, res.toastSeverity, res.browserNotify);
+      } else if (res.toastKind === "done") {
+        ping(tx("notify.agentDone", "{name} 完成了", { name: title(a) }), a, res.toastSeverity, res.browserNotify);
       }
     }
     prevStatus = new Map(next.agents.map((a) => [a.pane_id, a.status]));
     prevAskVisible = new Map(next.agents.map((a) => [a.pane_id, isAgentAskVisible(a)]));
+    prevNotifyKind = nextNotifyKind;
+    prevWorkerPanes = nextWorkerPanes;
   }
 
   // Built-in notification chime: synthesized with Web Audio, no asset files.
@@ -1051,13 +1084,13 @@
     for (const ev of ["pointerdown", "keydown", "touchend"]) addEventListener(ev, unlock, true);
   }
 
-  function ping(msg, a, kind) {
+  function ping(msg, a, kind, browserNotify = null) {
     if (a.pane_id !== current || document.hidden) {
       toast(msg, kind);
       playChime();
-      if (pageInBackground() && canBrowserNotify()) {
+      if (browserNotify && pageInBackground() && canBrowserNotify()) {
         try {
-          const n = new Notification("Collie", { body: msg, icon: "/icon.svg", tag: a.pane_id });
+          const n = new Notification("Collie", { body: msg, icon: "/icon.svg", tag: browserNotify.tag || a.pane_id });
           n.onclick = () => {
             try { focus(); } catch {}
             location.hash = (isCollieOwned(a) && a.name !== ROUTER)
@@ -1145,11 +1178,6 @@
   // ─── Main chat micro-motion helpers (compositor-only, reduced-motion aware) ───
   const SUPER_ANIM_MAX_KEYS = 800;
   const superAnimatedKeys = new Set();
-  // Decision receipts play their entrance/check animation at most once per pick
-  // lifecycle. The 440ms just-settled window keeps requesting
-  // data-just-settled="1" on every re-markup; this seen-set lets only the first
-  // generated receipt carry the attribute so SSE reconciliation cannot restart
-  // cm-receipt-in / cm-chk-draw (the double-play "jitter" on option click).
   const receiptAnimSeen = new Set();
   const justSettledDecisions = new Set();
   const justSettledTimers = new Map();
@@ -1922,11 +1950,6 @@
     }, opts.delay ?? CHAT_READ_DEBOUNCE_MS);
   }
 
-  // Per-topic unread read cursor (lightweight localStorage persistence).
-  // Tracks which Collie reply/report has been read per topic independently of the
-  // linear main-chat bottom cursor so concurrent multi-topic reports pushed off
-  // the top of the viewport surface a subtle unread dot in the 话题 tab and
-  // collapsed 小本本 button without adding new bars, counters, or switches.
   const TOPIC_READ_STORE_KEY = "topicRead";
   const TOPIC_READ_MAX_KEYS = 200;
   const TOPIC_READ_DWELL_MS = 1400;
@@ -2403,11 +2426,26 @@
   }
   function normSup(s, opts = null) {
     s.hasPending = Array.isArray(s.pending);
-    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned ||= []; s.router ||= { status: "asleep" };
+    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
+    // Smoothly migrate any legacy cached kind="later" pending items into pinned without flashing stale badges.
+    if (s.pending.some((p) => p?.kind === "later")) {
+      const pinIds = new Set(s.pinned.map((p) => p?.id).filter(Boolean));
+      const cleanPending = [];
+      for (let i = 0; i < s.pending.length; i++) {
+        const p = s.pending[i];
+        if (!p || !p.id) continue;
+        if (p.kind === "later") {
+          if (!pinIds.has(p.id)) {
+            pinIds.add(p.id);
+            s.pinned.push({ id: p.id, at: p.at || "", summary: p.summary || "", role: "collie", topic: p.topic || "" });
+          }
+          continue;
+        }
+        cleanPending.push(p);
+      }
+      s.pending = cleanPending;
+    }
     syncReadCursorFromServer(s.last_read_entry_id, s.entries);
-    // Preserve entries sliding off the front of the hub's 200-entry window when
-    // earlier pages are loaded or the viewer is reading above the bottom, so an
-    // anchored historical message never vanishes from the DOM on SSE updates.
     if (!opts?.skipSpill && sup.entries?.length && s.entries.length) {
       const firstPrevId = sup.entries[0]?.id || "";
       const maybeSpilled = !firstPrevId || s.entries[0]?.id !== firstPrevId;
@@ -2427,7 +2465,8 @@
       }
     }
     for (const [id, loc] of pinnedLocal) {
-      if (s.pinned.some((p) => p?.id === id) === loc.pinned) pinnedLocal.delete(id);
+      const inSrv = s.pinned.some((p) => p?.id === id);
+      if (inSrv === loc.pinned) pinnedLocal.delete(id);
     }
     reconcileClapLocal(s.entries);
     reconcileDownvoteLocal(s.entries);
@@ -2450,9 +2489,6 @@
     return !!(w && !w.ended);
   };
   const paneOf = (name) => (name ? getAgentByName().get(name)?.pane_id : undefined);
-  // A worker's status as the sidebar shows it (which knows when it waits on
-  // background work), while never letting a raw "done"/"idle" herdr pane status
-  // mask an explicit "error" or "retrying" worker state.
   const isErrorLikeStatus = (st) => st === "error" || st === "retrying";
   const isSoftSettledStatus = (st) => !st || st === "idle" || st === "done" || st === "unknown";
   function resolveEffectiveWorkerStatus(w, liveAgent) {
@@ -2508,13 +2544,97 @@
     return v.topic || (v.name && !autoName(v.name) ? v.name : base(tilde(v.cwd))) || v.pane_id;
   }
 
+  const gmLive = () => booted && !cachePreAuth && !prefersReducedMotion() && !document.hidden;
+  const gmSw = (e, v, d) => { if (e) { e.setAttribute?.("aria-checked", v ? "true" : "false"); if (d != null) e.disabled = !!d; } };
+  function gmIn(e, c = "is-gm-in", rt) {
+    if (!e?.classList) return;
+    if (e._gmI) { clearTimeout(e._gmI[1]); e.classList.remove(e._gmI[0]); e._gmI = 0; }
+    if (!c || !gmLive()) return;
+    if (rt) void e.offsetWidth;
+    e.classList.add(c);
+    e._gmI = [c, setTimeout(() => gmIn(e, ""), 240)];
+  }
+  function gmStop(e) {
+    if (!e?._gmF) return;
+    clearTimeout(e._gmF); e._gmF = 0;
+    if (e.style) e.style.transition = e.style.transform = "";
+  }
+  function gmSnap(els) {
+    const m = new Map();
+    if (gmLive()) for (const e of els || []) { const r = e && !e.hidden && e.getBoundingClientRect?.(); if (r?.top != null) m.set(e, r.top); }
+    return m;
+  }
+  function gmFlip(list, sc, dur = 200) {
+    if (!list || !gmLive()) return 0;
+    const now = performance.now(), sr = sc?.getBoundingClientRect?.(), act = [], pd = new Map();
+    for (const [e] of list) gmStop(e);
+    for (const [e, top, par] of list) {
+      const r = e?.isConnected && !e.hidden && e.getBoundingClientRect?.();
+      if (!r || r.top == null || (sr?.height > 0 && (r.bottom < sr.top - 56 || r.top > sr.bottom + 56))) continue;
+      const raw = top - r.top - (par ? pd.get(par) || 0 : 0);
+      const b = now - (e._gmAt ?? -999) < 200 ? (e._gmB || 0) + 1 : 0;
+      if (Math.abs(raw) < 1.5) { e._gmB = 0; continue; }
+      if (b >= 3) { e._gmAt = now; e._gmB = b; continue; }
+      const dy = Math.max(-260, Math.min(260, raw));
+      pd.set(e, dy);
+      act.push([e, dy, b ? 165 : dur, b]);
+    }
+    if (!act.length) return 0;
+    for (const [e, dy] of act) { e.style.transition = "none"; e.style.transform = `translate3d(0,${dy | 0}px,0)`; }
+    void (sc || act[0][0]).offsetHeight;
+    for (const [e, , d, b] of act) {
+      e._gmAt = now; e._gmB = b; e._gmF = setTimeout(() => gmStop(e), d + 50);
+      e.style.transition = `transform ${d}ms var(--ease-out-expo)`; e.style.transform = "translate3d(0,0,0)";
+    }
+    return act.length;
+  }
+  for (const root of [$(".side-scroll"), $("#auto-body")]) {
+    root?.addEventListener("click", (ev) => {
+      const d = ev.target?.closest?.("summary")?.parentElement;
+      if (!d || d.tagName !== "DETAILS" || ev.target.closest("button,a,input,select") || !gmLive()) return;
+      const ts = [];
+      for (const base of [d, d.parentElement?.matches?.(".card") ? d.parentElement : 0]) {
+        for (let c = base?.nextElementSibling; c && ts.length < 8; c = c.nextElementSibling) if (!c.hidden) ts.push(c);
+      }
+      const snap = gmSnap(ts), was = d.open;
+      const run = () => { if (!d._gmD || d.open === was) return; d._gmD = null; if (d.open) gmIn(d.firstElementChild?.nextElementSibling, "is-gm-item-in", 1); gmFlip(snap, root); };
+      d._gmD = run; queueMicrotask(run);
+    });
+    root?.addEventListener("toggle", (ev) => ev.target?._gmD?.(), true);
+  }
+  function gmKeyed(root, sel, fn, same, sig) {
+    if (!root || !same || !gmLive()) return fn();
+    const key = (e) => e.id || e.dataset?.inboxId || e.querySelector?.("[data-del-timer]")?.dataset?.delTimer || e.querySelector?.(".int-title")?.textContent || e.textContent;
+    const gs = (e) => sig && ((e.querySelector?.(".sdot")?.className || "") + (e.querySelector?.(sig)?.textContent || ""));
+    const prev = new Map(), fl = [];
+    for (const e of root.querySelectorAll?.(sel) || []) { const k = key(e); if (k) prev.set(k, [e.getBoundingClientRect?.().top, gs(e)]); }
+    fn();
+    let n = 0;
+    for (const e of root.querySelectorAll?.(sel) || []) {
+      const k = key(e), p = k && prev.get(k);
+      if (!k) continue;
+      if (!p) { if (n++ < 8) gmIn(e, "is-gm-item-in"); }
+      else {
+        if (p[0] != null) fl.push([e, p[0]]);
+        if (sig && p[1] !== gs(e)) gmIn(e.querySelector?.(sig) || e, "is-gm-swap");
+      }
+    }
+    gmFlip(fl, root, 195);
+  }
+
   // Keyed in-place list patcher for sidebar lists (#live-list, #shells, #recent-list, #rail-live):
   // reuses untouched rows and patches changed worker cards in-place so .active state and .dot.working spin phase never flicker.
   function patchSidebarItemInPlace(li, item) {
     if (!item?.patch || !li || typeof li.querySelector !== "function") return false;
     const p = item.patch;
     const hasTh = !!p.linked;
-    if (li.classList.contains("item-wrap") !== hasTh) return false;
+    const hasClose = !!p.canClose;
+    const hasWrap = hasTh || hasClose;
+    if (li.classList.contains("item-wrap") !== hasWrap) return false;
+    const thBtn = li.querySelector(".item-th-btn");
+    if (!!thBtn !== hasTh) return false;
+    const closeBtn = li.querySelector(".item-close-btn");
+    if (!!closeBtn !== hasClose) return false;
     const a = li.querySelector("a.item");
     if (!a) return false;
     const keepActive = a.classList.contains("active");
@@ -2548,6 +2668,7 @@
     }
     const subEl = a.querySelector(".sub");
     if (subEl) {
+      const prevSub = gmLive() ? subEl.className + subEl.innerHTML : "";
       const wantSubCls = p.subCls || (p.subHtml != null || p.sumText ? "sub item-sum" : "sub");
       if (subEl.className !== wantSubCls) subEl.className = wantSubCls;
       if (p.subHtml != null) {
@@ -2562,6 +2683,9 @@
       } else if (subEl.hasAttribute?.("title")) {
         subEl.removeAttribute("title");
       }
+      if (prevSub && prevSub !== subEl.className + subEl.innerHTML && performance.now() - (subEl._gmS || 0) > 220) {
+        subEl._gmS = performance.now(); gmIn(subEl, "is-gm-swap");
+      }
     }
     const dotEl = a.querySelector(".dot");
     if (dotEl) {
@@ -2570,17 +2694,33 @@
       if (dotEl.title !== p.statusTitle) dotEl.title = p.statusTitle;
     }
     if (hasTh) {
-      const thBtn = li.querySelector(".item-th-btn");
-      if (!thBtn) return false;
       if (thBtn.dataset.agentThread !== p.linked.rootId) thBtn.dataset.agentThread = p.linked.rootId;
       if (thBtn.dataset.agentFocus !== p.linked.focusId) thBtn.dataset.agentFocus = p.linked.focusId;
       if (thBtn.title !== p.thTip) thBtn.title = p.thTip;
       if (thBtn.getAttribute("aria-label") !== p.thAria) thBtn.setAttribute("aria-label", p.thAria);
     }
+    if (hasClose) {
+      if (closeBtn.dataset.sideClosePane !== p.paneId) closeBtn.dataset.sideClosePane = p.paneId;
+      if (p.closeWorkerName) {
+        if (closeBtn.dataset.sideCloseWorker !== p.closeWorkerName) closeBtn.dataset.sideCloseWorker = p.closeWorkerName;
+      } else if (closeBtn.dataset.sideCloseWorker !== undefined) {
+        delete closeBtn.dataset.sideCloseWorker;
+      }
+      if (p.closeWsId) {
+        if (closeBtn.dataset.sideCloseWs !== p.closeWsId) closeBtn.dataset.sideCloseWs = p.closeWsId;
+      } else if (closeBtn.dataset.sideCloseWs !== undefined) {
+        delete closeBtn.dataset.sideCloseWs;
+      }
+      if (closeBtn.title !== p.closeTip) closeBtn.title = p.closeTip;
+      if (closeBtn.getAttribute("aria-label") !== p.closeAria) closeBtn.setAttribute("aria-label", p.closeAria);
+    }
     return true;
   }
-  function patchKeyedList(box, items) {
+  function patchKeyedList(box, items, mode, sc) {
     if (!box) return false;
+    box._kF = 0;
+    const ready = !!box._kR;
+    if (mode === 3 ? items.some((it) => it.key?.[0] !== "_") : state.ok) box._kR = 1;
     const fullHtml = items.map((it) => it.html).join("");
     if (box._html === fullHtml) return false;
     if (!canPatchSuperDom(box)) {
@@ -2594,16 +2734,21 @@
       box._keyedMap = nodeMap;
       if (box.children.length) box.innerHTML = "";
     }
+    const anim = !!(mode && ready && !box.hidden && gmLive());
+    const prevTops = anim ? gmSnap(nodeMap.values()) : 0;
     const nextKeys = new Set();
     for (let i = 0; i < items.length; i++) nextKeys.add(items[i].key);
+    let struct = false;
     for (const [k, node] of nodeMap) {
       if (!nextKeys.has(k)) {
+        gmStop(node);
         if (node.parentNode === box) box.removeChild(node);
         nodeMap.delete(k);
+        struct = true;
       }
     }
-    let cursor = box.firstElementChild;
-    let mutated = false;
+    let cursor = box.firstElementChild, mutated = false;
+    const added = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       let el = nodeMap.get(it.key);
@@ -2615,7 +2760,8 @@
         nodeMap.set(it.key, el);
         if (cursor) box.insertBefore(el, cursor);
         else box.appendChild(el);
-        mutated = true;
+        if (!it.key.endsWith("more__")) added.push(el);
+        struct = mutated = true;
         continue;
       }
       if (el._sideSig !== it.sig) {
@@ -2630,6 +2776,7 @@
               if (fresh.matches?.("a.sr-agent, a.item")) fresh.classList.add("active");
               else fresh.querySelector?.("a.item")?.classList?.add("active");
             }
+            gmStop(el);
             fresh._sideKey = it.key;
             fresh._sideSig = it.sig;
             const wasCursor = el === cursor;
@@ -2637,7 +2784,7 @@
             el = fresh;
             nodeMap.set(it.key, el);
             if (wasCursor) cursor = el;
-            mutated = true;
+            struct = mutated = true;
           }
         }
       }
@@ -2646,16 +2793,24 @@
       } else {
         if (cursor) box.insertBefore(el, cursor);
         else box.appendChild(el);
-        mutated = true;
+        struct = mutated = true;
       }
     }
     while (cursor) {
       const next = cursor.nextElementSibling;
+      gmStop(cursor);
       box.removeChild(cursor);
       cursor = next;
-      mutated = true;
+      struct = mutated = true;
     }
     box._html = fullHtml;
+    if (anim) {
+      for (let i = 0; i < added.length && i < 8; i++) gmIn(added[i], "is-gm-item-in");
+      if (struct && prevTops.size) {
+        if (mode === 1) gmFlip(prevTops, sc || box.closest?.(".side-scroll"));
+        else box._kF = prevTops;
+      }
+    }
     return mutated;
   }
 

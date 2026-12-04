@@ -21,11 +21,13 @@ import (
 // Code is a stable contract the web UI localizes; Detail is the raw clipped
 // diagnostic shown in the native <details> block and copied to the clipboard.
 type RouterErrorView struct {
-	Code    string    `json:"code"` // not_installed|auth|rate|quota|network|launch_failed|unknown
-	Kind    string    `json:"kind,omitempty"`
-	Detail  string    `json:"detail,omitempty"`
-	At      time.Time `json:"at,omitempty"`
-	Retries int       `json:"retries,omitempty"`
+	Code     string    `json:"code"` // not_installed|auth|rate|quota|network|launch_failed|unknown
+	Reason   string    `json:"reason,omitempty"`
+	Kind     string    `json:"kind,omitempty"`
+	LoginCmd string    `json:"login_cmd,omitempty"`
+	Detail   string    `json:"detail,omitempty"`
+	At       time.Time `json:"at,omitempty"`
+	Retries  int       `json:"retries,omitempty"`
 }
 
 // OnbCliView is one row of the supported-CLI checklist (the four CLIs the
@@ -350,11 +352,20 @@ func classifyRouterErrorCode(detail string) string {
 
 // classifyRouterError builds the classified view for a launch/settle failure.
 func classifyRouterError(kind, detail string, retries int) *RouterErrorView {
-	return &RouterErrorView{
-		Code:    classifyRouterErrorCode(detail),
+	code := classifyRouterErrorCode(detail)
+	v := &RouterErrorView{
+		Code:    code,
 		Kind:    kind,
 		Detail:  clipRunes(strings.TrimSpace(detail), 2000),
 		At:      time.Now(),
 		Retries: retries,
 	}
+	if code == "auth" {
+		spec := cliAuthSpecFor(kind)
+		v.LoginCmd = spec.LoginCmd
+		if isCLIAuthNotSignedIn(detail) {
+			v.Reason = "not_signed_in"
+		}
+	}
+	return v
 }

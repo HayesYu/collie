@@ -56,9 +56,9 @@ for (const [name, src] of [
     name + " .np-th-sublist must constrain grid track to minmax(0, 1fr)",
   );
   assert.ok(
-    src.includes(".np-th-list > :not(.np-fold-more), .np-th-sublist > * { min-width: 0; max-width: 100%; }") &&
-      src.includes(".np-th-list > .np-fold-more { min-width: 0; max-width: calc(100% + 12px); }"),
-    name + " thread list items must shrink within container width without narrowing .np-fold-more",
+    src.includes(".np-th-list > :not(.np-fold-more):not(.th-pop-item), .np-th-sublist > :not(.th-pop-item) { min-width: 0; max-width: 100%; }") &&
+      src.includes(".np-th-list > .np-fold-more, .np-th-list > .th-pop-item, .np-th-sublist > .th-pop-item { min-width: 0; max-width: calc(100% + 12px); }"),
+    name + " thread list items must shrink via min-width: 0 while preserving full bleed width for .np-fold-more and .th-pop-item",
   );
   assert.match(
     src,

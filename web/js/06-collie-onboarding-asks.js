@@ -1,12 +1,3 @@
-  // ─────────────────────────────────────────────────────────────────────────
-  // #t16604 Style A · centered frameless onboarding for the empty Collie chat.
-  // State machine: loading → ready | pick | none | fail. Aggregate data comes
-  // from the additive GET /api/super/onboarding; the fail phase also reads the
-  // live sup.router.error pushed through the super snapshot/SSE. Every mutation
-  // reuses the existing engine-switch / router-restart / onboarding-detect APIs.
-  // Code-suffixed i18n keys are reached through the literal maps below so the
-  // tx() key scanner in i18n_test.go only ever captures real dictionary keys.
-  // ─────────────────────────────────────────────────────────────────────────
   const ONB_CODES = ["not_installed", "auth", "rate", "quota", "network", "launch_failed", "unknown"];
   const ONB_BADGE = {
     not_installed: { key: "collie.onb.failBadge.not_installed", zh: "引擎未安装" },
@@ -28,7 +19,7 @@
   };
   const ONB_HUMAN = {
     not_installed: { key: "collie.onb.failHuman.not_installed", zh: "没有在本机找到 {engine} 的可执行文件。请先安装该引擎并完成登录，或一键切换到其他已安装引擎。" },
-    auth: { key: "collie.onb.failHuman.auth", zh: "当前本机登录凭据已失效，暂时无法建立对话。你可以先一键切到其他已就绪引擎，或在终端重新登录后重试。" },
+    auth: { key: "collie.onb.failHuman.auth", zh: "你已登录 Collie，但底层 {engine} CLI 的本机登录凭据已失效，暂时无法建立对话。你可以先一键切到其他已就绪引擎，或在终端重新登录后重试。" },
     rate: { key: "collie.onb.failHuman.rate", zh: "上游接口返回了临时限流，预计几分钟后自动恢复。你可以先切到本机已就绪的其他引擎继续对话。" },
     quota: { key: "collie.onb.failHuman.quota", zh: "{engine} 账户额度或余额已用完，暂时无法发起请求。请在对应账户补充额度后重试，或切换到其他已装引擎。" },
     network: { key: "collie.onb.failHuman.network", zh: "{engine} 无法连接到网络服务，可能是网络、代理或 DNS 问题。检查网络后重试，或切换到其他已装引擎。" },
@@ -41,13 +32,30 @@
     network: { key: "collie.onb.hint.network", zh: "检查网络或代理设置后重试。" },
     generic: { key: "collie.onb.hint.generic", zh: "查看上方诊断，或切换其他引擎。" },
   };
-  // Recovery foot for the fail shell. The approved Style A prototype pins a
-  // real re-login command in the <code> chip for the credential case
-  // (`agy auth login` for Antigravity); other codes keep the short localized
-  // action sentence. Returns { cmd } for a neutral command chip or { text }.
+  function cliAuthMeta(kind, loginCmd) {
+    const wk = onbWebKind(kind || sup.router?.kind || "");
+    const engine = wk === "antigravity" ? "Antigravity"
+      : wk === "claude" ? "Claude Code"
+      : wk === "codex" ? "Codex"
+      : wk === "cursor" ? "Cursor"
+      : (onbEngineName(wk) || wk || "CLI");
+    const bin = wk === "antigravity" ? "agy"
+      : wk === "claude" ? "claude"
+      : wk === "codex" ? "codex"
+      : wk === "cursor" ? "cursor-agent"
+      : (wk || "cli");
+    const cmd = String(loginCmd || "").trim() || (
+      wk === "antigravity" ? "agy"
+        : wk === "claude" ? "claude auth login"
+        : wk === "codex" ? "codex login"
+        : wk === "cursor" ? "cursor-agent login"
+        : bin
+    );
+    return { wk, engine, bin, cmd };
+  }
   function onbRetryHint(code, kind) {
     if (code === "auth") {
-      const cmd = kind === "antigravity" ? "agy auth login"
+      const cmd = kind === "antigravity" ? "agy"
         : kind === "claude" ? "claude auth login"
         : kind === "codex" ? "codex login"
         : kind === "cursor" ? "cursor-agent login"
@@ -60,6 +68,25 @@
     }
     const hint = ONB_HINT[code] || ONB_HINT.generic;
     return { text: tx(hint.key, hint.zh) };
+  }
+  function routerAuthNoticeError(r) {
+    if (!r || r.alive || r.status === "starting") return null;
+    if (!r.error || r.error.code !== "auth") return null;
+    return r.error;
+  }
+  function renderRouterAuthNotice(r) {
+    const err = routerAuthNoticeError(r);
+    if (!err) return "";
+    const meta = cliAuthMeta(err.kind || r.kind, err.login_cmd);
+    const titleText = err.reason === "not_signed_in"
+      ? tx("collie.authNotice.titleNotSignedIn", "你已登录 Collie，但底层 {engine} CLI（{bin}）尚未登录", { engine: meta.engine, bin: meta.bin })
+      : tx("collie.authNotice.titleExpired", "你已登录 Collie，但底层 {engine} CLI（{bin}）登录态已失效", { engine: meta.engine, bin: meta.bin });
+    const cmdChip = `<span class="ra-cmd-wrap"><code class="ask-login-cmd">${esc(meta.cmd)}</code><button type="button" class="ra-copy" data-act="copy-cli-cmd" data-cmd="${esc(meta.cmd)}" aria-label="${esc(tx("collie.authNotice.copyAria", "复制终端登录命令 {cmd}", { cmd: meta.cmd }))}"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 10.5V3.5A1.5 1.5 0 0 1 4.5 2h7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button><span class="ra-copy-tip" role="status"></span></span>`;
+    const stepTpl = tx("collie.authNotice.step", "请先在电脑终端运行 {cmd} 完成登录，再点「我已登录，重试」（排队中的消息不会丢）。");
+    const stepHTML = esc(stepTpl).replace("{cmd}", cmdChip);
+    const retryBtn = `<button type="button" class="ask-login-retry" data-act="login-retry"><svg class="ask-login-retry-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="ask-login-retry-label">${esc(tx("collie.askLoginRetry", "我已登录，重试"))}</span></button>`;
+    const switchBtn = `<button type="button" class="ra-switch" data-act="open-engine-pop">${esc(tx("collie.authNotice.switchEngine", "切换引擎"))}</button>`;
+    return `<div class="router-auth-note" role="note" data-router-auth-code="auth" data-router-auth-kind="${esc(meta.wk)}"><div class="ra-main"><div class="ra-title"><span class="dot blocked" aria-hidden="true"></span><span>${esc(titleText)}</span></div><div class="ra-step">${stepHTML}</div></div><div class="ra-actions">${retryBtn}${switchBtn}</div></div>`;
   }
   const ONB_COMPOSER_PH = {
     pick: { key: "collie.onb.composer.pick", zh: "选好引擎并启动后，即可在这里直接对话…" },
@@ -150,8 +177,7 @@
       const res = await api("/api/super/settings", { body: { settings: nextSettings } });
       if (res?.settings) {
         recommendedBase = { ...res.settings };
-        if (autoCache.settings) autoCache.settings.data = res;
-        else autoCache.settings = { data: res };
+        cacheSettingsData(res, true);
         if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
       }
       morningNudge = { status: "enabled" };
@@ -320,10 +346,6 @@
     return CHP_ENGINE_SHORT[wk] || kind || "";
   }
   function onbModelInfo(kind) { return onb.models[kind] || { models: [], default: "" }; }
-  // Human-readable fallback for raw model ids when the catalog has not
-  // resolved (slow/failed /api/models probe, aborted fetch, or an older
-  // backend). Catalog labels such as "Gemini 4 Neon (Medium)" always win;
-  // this keeps the ready sentence readable instead of leaking a kebab id.
   function onbHumanModelId(raw) {
     const id = String(raw || "").split("/").pop().replace(/_/g, "-").trim();
     if (!id) return "";
@@ -467,12 +489,6 @@
     const seq = ++onb.fetchSeq;
     if (!silent) onb.loadState = "loading";
     try {
-      // Bounded single-retry aggregate fetch: a request wedged by a hub
-      // restart or a network switch must never leave the empty chat on the
-      // infinite "detecting engines" skeleton. Each attempt is capped at 8s;
-      // a hung first attempt pays the timeout before the immediate retry, and
-      // a fast failure retries once right away. Two failures fall through to
-      // the legacy hello via the catch below; the composer stays live.
       let d = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (seq !== onb.fetchSeq) return;
@@ -494,11 +510,6 @@
         onb.selectedKind = cur && kinds.includes(cur) ? cur : (kinds[0] || "");
       }
       if (!onb.selectedModel) onb.selectedModel = "";
-      // Paint the data-driven phase NOW (ready/pick/none/fail shell with the
-      // real CLI checklist / engine rows / error reason) instead of blocking the
-      // first data render on every model-catalog fetch. Model chips and the
-      // ready model label refine in the follow-up force render below; a slow
-      // /api/models probe can never leave the guide on the loading skeleton.
       try { renderSuper({ force: true }); } catch {}
       await Promise.all(kinds.map((kind) => ensureOnbModels(kind)));
       if (seq !== onb.fetchSeq) return;
@@ -700,10 +711,20 @@
     const errKind = onbWebKind(err.kind || onb.data?.current || onb.launchKind);
     const engineName = errKind ? onbEngineName(errKind) : "";
     const engineVar = { engine: engineName || "Collie" };
-    const badgeText = tx(ONB_BADGE[code].key, ONB_BADGE[code].zh);
-    const titleText = tx(ONB_TITLE[code].key, ONB_TITLE[code].zh, engineVar);
-    const humanText = tx(ONB_HUMAN[code].key, ONB_HUMAN[code].zh, engineVar);
-    const hint = onbRetryHint(code, errKind);
+    const isNotSignedIn = code === "auth" && err.reason === "not_signed_in";
+    const authMeta = cliAuthMeta(errKind, err.login_cmd);
+    const badgeText = isNotSignedIn
+      ? tx("collie.onb.failBadge.authNotSignedIn", "底层引擎未登录")
+      : tx(ONB_BADGE[code].key, ONB_BADGE[code].zh);
+    const titleText = isNotSignedIn
+      ? tx("collie.onb.failTitle.authNotSignedIn", "底层 {engine} CLI 尚未登录", { engine: authMeta.engine })
+      : tx(ONB_TITLE[code].key, ONB_TITLE[code].zh, engineVar);
+    const humanText = isNotSignedIn
+      ? tx("collie.onb.failHuman.authNotSignedIn", "你已登录 Collie，但底层 {engine} CLI（{bin}）还未在终端登录。请先在本机终端运行 {cmd} 完成登录，再点击下方重试，或直接一键切到其他已就绪引擎。", { engine: authMeta.engine, bin: authMeta.bin, cmd: authMeta.cmd })
+      : tx(ONB_HUMAN[code].key, ONB_HUMAN[code].zh, engineVar);
+    const hint = (code === "auth" && err.login_cmd)
+      ? { cmd: String(err.login_cmd) }
+      : onbRetryHint(code, errKind);
     const hintChip = hint.cmd
       ? `<code class="tech-cmd">${esc(hint.cmd)}</code>`
       : `<code>${esc(hint.text || "")}</code>`;
@@ -785,9 +806,6 @@
   }
 
   function onbOpenHeadPop() {
-    // Route through the canonical header trigger so the whole real popover
-    // subsystem (native popovertarget toggle, openPop content/focus/positioning)
-    // runs exactly as when the user clicks the top-bar button.
     const btn = chpBtnEl();
     try {
       if (btn && typeof btn.click === "function") { btn.click(); return; }
@@ -804,11 +822,6 @@
     if (!box || typeof box.addEventListener !== "function") return;
     onb.bound = true;
     box.addEventListener("click", (e) => { void onbThreadClick(e); });
-    // The <details> `toggle` event is non-bubbling in Chromium/Firefox, so a
-    // bubble-phase delegate on #super-thread never sees it. Capture phase on
-    // the persistent thread box still receives it and keeps onb.diagOpen in
-    // sync across the re-renders that rebuild the <details> (copy-diag,
-    // launch/alt switching), otherwise the panel collapses on every action.
     box.addEventListener("toggle", (e) => {
       const d = e.target && e.target.closest ? e.target.closest("details.tech-details") : null;
       if (d) onb.diagOpen = !!d.open;
@@ -1031,9 +1044,6 @@
     }
   }
 
-  // Marker-owned composer gating: only this module ever sets/clears the
-  // data-onbgated markers, so bindComposer's private sending state and the
-  // normal placeholder are never fought over.
   function applyOnbComposer(phase) {
     const form = $("#super-composer");
     const input = $("#super-input");
@@ -1122,9 +1132,6 @@
     const stCls = "status " + collieDot(r.status);
     if (st.className !== stCls) st.className = stCls;
     setHTML(st, `<span class="dot ${esc(collieDot(r.status))}"></span>${esc(r.replied ? tx("collie.st.wrapping", "在收尾") : collieStatus(r.status))}`);
-    // While Collie is busy on a human turn (or blocked/dreaming), show the indicator
-    // where its next message will appear; quiet background inspections stay in header,
-    // and desktop side-by-side focus drawer keeps the left stream calm without a mirrored thinking row.
     const rawBusyInfo = resolveSuperBusy(r, allEntries, opts || {});
     const busyInfo = drawerSideBySide ? null : rawBusyInfo;
     const busy = busyInfo?.text || null;
@@ -1206,11 +1213,6 @@
     }
 
     const isEmptyChat = !sup.entries.length && !pendingSays.length;
-    // #t16604 Style A onboarding gate: only the real Collie view after the
-    // pre-auth cache boot, and only when the conversation has no real
-    // user/Collie turns (system/wake/error events do not count). Every other
-    // render path (VM harnesses with view=null, pre-auth paint, active chats)
-    // keeps the exact legacy __hello__/thread rendering.
     const onbHistoryFreeNow = onbHistoryFree(allEntries);
     const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);
     if (onbActiveNow && onb.loadState === "") loadOnboarding();
@@ -1218,13 +1220,7 @@
     let curThreadInfo = { threads: new Map(), allThreads: new Map(), msgToRoot: new Map(), allMsgToRoot: new Map() };
     const pendList = activePending();
     const pinList = activePinned();
-    const needs = state.agents.filter(isAgentAskVisible);
-    if (!cachePreAuth) {
-      for (const a of needs) {
-        const got = superAsks.get(a.pane_id);
-        if (!got || Date.now() - got.at > 4000) loadSuperAsk(a.pane_id);
-      }
-    }
+    ensureSuperAsksFresh();
 
     if (!isEmptyChat) {
       const unreadNow = computeUnreadInfo(allEntries, readCursorId);
@@ -1254,6 +1250,7 @@
 
     const curDayStamp = dayBounds();
     const openFilePathNow = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
+    const routerAuthErr = !onbActiveNow ? routerAuthNoticeError(r) : null;
     // Fast structural key for #super-thread body: skip item diffing when completely unchanged.
     const nextBodyKey = [
       curLang(),
@@ -1263,18 +1260,19 @@
       olderShowRow ? 1 : 0,
       curDayStamp,
       sup.hasPending ? 1 : 0,
-      pendList.map((p) => p.id).join(","),
+      pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(","),
+      pinList.map((p) => p.id).join(","),
       dismissedLocal.size ? [...dismissedLocal].join(",") : "",
       pickedReplyOpts.size ? [...pickedReplyOpts.entries()].map(([k, v]) => `${k}:${v.sending ? 1 : 0}:${v.state || "picked"}:${v.inPlace ? 1 : 0}:${v.text}`).join(",") : "",
       openInlineDecisionId || "",
       replyTo?.mode === "supplement" ? (replyTo.entry || "") : "",
       inlineDraftDotsFingerprint(),
-      pinList.map((p) => p.id).join(","),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
       superThreadWorkerFingerprint(),
       superAsksGen,
       onbActiveNow ? onbBodyPart() : "onb-off",
+      routerAuthErr ? `${routerAuthErr.code}:${routerAuthErr.reason || ""}:${routerAuthErr.kind || ""}:${routerAuthErr.login_cmd || ""}:${routerAuthErr.at || ""}` : "",
       shouldShowMobileNudge() ? 1 : 0,
       morningNudge.status || "",
     ].join("|");
@@ -1297,7 +1295,7 @@
     let pendingOptFlips = null;
     try {
     if (!force && nextBodyKey === superBodyKey && (!canPatchSuperDom(box) || box.firstElementChild)) {
-      renderPendingBar({ skipJump: true });
+      renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
       syncActiveFileMarks(box, openFilePathNow);
       if (!busyChanged && !crewChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
@@ -1336,7 +1334,7 @@
         let prevCollieInfo = null;
         let lastUser = "", sinceUser = 0, lastEvent = "", lastEventId = "", lastCollie = "", sinceCollie = 0;
         const threadInfo = curThreadInfo;
-        const pendIds = new Set(pendList.map((p) => p.id));
+        const actionPendIds = new Set(pendList.map((p) => p.id));
         const pinIds = new Set(pinList.map((p) => p.id));
         const openFilePath = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
         const workerByNameMap = getWorkerLookup().byName;
@@ -1359,8 +1357,8 @@
           if (q.entry && q.entry === lastCollie && !sinceCollie) return null;
           if (q.entry && q.entry === lastEventId) return null;
           if (!q.entry && q.worker && q.worker === lastEvent) return null;
-          const targetId = q.entry || (q.worker ? findWorkerEventBefore(q.worker, idx) : "");
           const k = entryKey(e);
+          const targetId = q.entry || (q.worker ? findWorkerEventBefore(q.worker, idx) : "");
           const tr = threadInfo.allMsgToRoot.get(k) || "";
           const trTh = tr ? threadInfo.allThreads.get(tr) : null;
           const isWorkerQuote = !!(q.worker || threadInfo.workerReportOf?.has(k) || (targetId && threadInfo.byId.get(targetId)?.role === "event"));
@@ -1460,7 +1458,6 @@
             prevCollieInfo = null;
           }
           if (at) lastAt = at;
-          const pinned = !!(e.id && pinIds.has(e.id));
           const eRoot = eKey ? (threadInfo.allMsgToRoot.get(eKey) || "") : "";
           const showEntry = !!(eKey && threadInfo.showEntryOn.has(eKey));
           const teRoot = showEntry ? (threadInfo.msgToRoot.get(eKey) || "") : "";
@@ -1501,11 +1498,12 @@
             const srcSig = `${e.source_label || ""}\x1f${e.source_url || ""}\x1f${e.source_handoff ? 1 : 0}`;
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const vidVerSig = VIDEO_EXT.test(e.text || "") ? `|vf:${failedMediaVideosVer}` : "";
+            const isPinned = !!(e.id && pinIds.has(e.id));
             const msgSig = `u:${curLang()}:${qSig}|${srcSig}|${inPlaceHtml}${vidVerSig}|${e.text || ""}`;
-            const sig = `u|${e.id || ""}|${at}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|${curDayStamp}|${msgSig}`;
+            const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|${curDayStamp}|${msgSig}`;
             const renderFoot = () => {
               const entryBtn = renderThreadEntryBtn(eKey, teRoot, teCount);
-              const acts = mineActs(e, at, pinned, entryBtn ? "" : eRoot);
+              const acts = mineActs(e, at, isPinned, entryBtn ? "" : eRoot);
               return entryBtn ? `<div class="msg-foot">${entryBtn}${acts}</div>` : acts;
             };
             items.push({
@@ -1515,14 +1513,14 @@
               msgSig,
               canPromoteInPlace: true,
               entryId: e.id || "",
-              pinned,
+              pinned: isPinned,
               rootId: eRoot,
               teRoot,
               teCount,
               at,
               renderFoot,
               render: () => {
-                const pinBadge = pinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+                const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
                 const srcBadgeHtml = renderSourceBadgeHtml(e);
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
                 const parts = parseUserParts(e.text);
@@ -1530,10 +1528,11 @@
                 const mediaHtml = renderUserAttachments(parts);
                 const idTitleAttrs = `data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}`;
                 const quoteCls = quoteHtml ? " has-quote" : "";
+                const pinCls = isPinned ? " is-pinned" : "";
                 if (mediaHtml && !parts.hasBubbleContent) {
-                  return `<div class="mine is-media-only${quoteCls}${pinned ? " is-pinned" : ""}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
+                  return `<div class="mine is-media-only${quoteCls}${pinCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
                 }
-                return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinned ? " is-pinned" : ""}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="msg user" ${idTitleAttrs}>${parts.textHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
+                return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="msg user" ${idTitleAttrs}>${parts.textHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
               },
             });
             lastUser = eKey; sinceUser = 0; lastEvent = ""; lastEventId = ""; sinceCollie++;
@@ -1546,18 +1545,19 @@
             const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(e.id));
             const hasCoCheck = !!(copyOpenTarget && isPureCheckEntry(e));
             const actsCopyOpenTarget = hasCoCheck ? null : copyOpenTarget;
-            const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, pendIds, hasCoCheck ? { copyOpenTarget } : null) : "";
-            const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, pendIds, hasCoCheck ? { copyOpenTarget } : null) : "");
+            const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, actionPendIds, hasCoCheck ? { copyOpenTarget } : null) : "";
+            const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, actionPendIds, hasCoCheck ? { copyOpenTarget } : null) : "");
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const artifactsSig = entryArtifactsSig(e);
             const claps = effectiveClaps(e.id, e);
             const downvoted = effectiveDownvoted(e.id, e);
             const dvNote = downvoted && isDownvoteNoteActive(e.id);
+            const isPinned = !!(e.id && pinIds.has(e.id));
             const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${qSig}|${srcSig}|${artifactsSig}|${e.text || ""}`;
-            const sig = `${msgSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+            const sig = `${msgSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
             const renderFoot = () => {
               const entryBtn = renderThreadEntryBtn(eKey, teRoot, teCount);
-              const acts = msgActs(e, at, pinned, entryBtn ? "" : eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
+              const acts = msgActs(e, at, isPinned, entryBtn ? "" : eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
               return entryBtn ? `<div class="msg-foot">${entryBtn}${acts}</div>` : acts;
             };
             items.push({
@@ -1572,7 +1572,7 @@
               entryId: e.id || "",
               at,
               cont,
-              pinned,
+              pinned: isPinned,
               claps,
               downvoted,
               dvNote,
@@ -1586,13 +1586,13 @@
               teCount,
               renderFoot,
               render: () => {
-                const pinBadge = pinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+                const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
                 const srcBadgeHtml = renderSourceBadgeHtml(e);
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
                 const artifactsHtml = renderEntryArtifacts(e, "");
                 const optsHtml = renderOpts();
                 const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
-                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+                return `<div class="say${cont ? " cont" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
               },
             });
             sinceUser++; lastEvent = ""; lastEventId = ""; lastCollie = eKey; sinceCollie = 0;
@@ -1634,7 +1634,13 @@
             const whenStr = hhmm(at || e.at);
             if (e.tone === "spawn") {
               const endedErr = !!(w && w.ended && (w.status === "error" || w.status === "failed"));
-              const dState = retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : (erroredW || endedErr) ? "error" : "done";
+              const spawnAgeMs = e.at ? (Date.now() - (+new Date(e.at) || 0)) : Infinity;
+              const justSpawned = Number.isFinite(spawnAgeMs) && spawnAgeMs >= -5000 && spawnAgeMs < 15000;
+              const liveStarting = !!(
+                (!w && justSpawned && !past) ||
+                (w && !w.ended && (wSt === "unknown" || wSt === "shell" || wSt === "" || (justSpawned && wSt !== "done" && wSt !== "gone")))
+              );
+              const dState = retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : (erroredW || endedErr) ? "error" : liveStarting ? "running" : "done";
               const dlIndHtml = (dState === "running" || dState === "retrying")
                 ? `<span class="dl-spin${dState === "retrying" ? " is-attn" : ""}" aria-hidden="true"></span>`
                 : `<span class="dl-dot${dState === "blocked" ? " is-attn" : dState === "error" ? " is-danger" : " is-done"}" aria-hidden="true"></span>`;
@@ -1741,16 +1747,9 @@
       }
       const morningItem = renderMorningNudgeItem();
       if (morningItem) items.push(morningItem);
-      if (needs.length) {
-        const needsHtml = `<div class="needs">` + needs.map((a) => {
-          const got = superAsks.get(a.pane_id);
-          if (got?.a) return superAskHTML(got.a, a);
-          return `<a class="need" href="#/p/${encodeURIComponent(a.pane_id)}">
-        <span class="dot blocked"></span>
-        <span class="body"><div class="name">${esc(tx("collie.blockedNeedsYou", "{name} 等你确认", { name: title(a) }))}</div><div class="sub">${esc(a.name === ROUTER ? tx("collie.blockedRouterSub", "它停在一个对话框上，处理后才能继续") : (KIND_LABEL[a.kind] || a.kind) + " · " + tilde(a.cwd))}</div></span>
-        <span class="go">${esc(tx("collie.blockedHandle", "处理 →"))}</span></a>`;
-        }).join("") + `</div>`;
-        items.push({ key: "__needs__", sig: "needs:" + needsHtml, render: () => needsHtml });
+      if (routerAuthErr) {
+        const authSig = `ra|${curLang()}|${routerAuthErr.code}|${routerAuthErr.reason || ""}|${routerAuthErr.kind || ""}|${routerAuthErr.login_cmd || ""}`;
+        items.push({ key: "__router_auth__", sig: authSig, render: () => renderRouterAuthNotice(r) });
       }
       superBodyKey = nextBodyKey;
       _lastRenderedSuperEntries = allEntries.slice();
@@ -1788,7 +1787,7 @@
       }
       if (domMutated) {
         hydrateRichContent(box);
-        renderPendingBar({ skipJump: true });
+        renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
         syncActiveFileMarks(box, openFilePathNow);
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
         if (flashEntry.until > Date.now() && flashEntry.id) {
@@ -1807,14 +1806,14 @@
           return;
         }
       } else if (!busyChanged && !crewChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
-        renderPendingBar({ skipJump: true });
+        renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
         syncActiveFileMarks(box, openFilePathNow);
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
         if (activeThreadRoot) syncThreadDrawer();
         updateSuperJump();
         return;
       } else {
-        renderPendingBar({ skipJump: true });
+        renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
         syncActiveFileMarks(box, openFilePathNow);
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
         if (activeThreadRoot) syncThreadDrawer();
@@ -1957,9 +1956,6 @@
         pendingUnreadAnchorOnVisible = false;
         clearScrollReadTimer();
       }
-      // Smart tall-reply scroll: when a live Collie reply lands while at the bottom and
-      // overflows the viewport, smoothly bring the top of the new reply into view so the
-      // opening conclusion stays visible instead of pushing it off-screen via scrollHeight.
       if (!forceBottom && !document.hidden && newTailCollieEl && scroller.clientHeight > 0
         && typeof newTailCollieEl.getBoundingClientRect === "function"
         && typeof scroller.getBoundingClientRect === "function") {
@@ -2042,9 +2038,15 @@
           updateSuperJump({ dist: finalDist });
           maybeScheduleReadAtBottom();
           if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
+          if (older.length && isCollieNearBottom(scroller) && (older.length + (sup.entries?.length || 0) > OLDER_TRIM_THRESHOLD)) {
+            scheduleOlderTrimAtBottom(scroller, 600);
+          }
         });
       } else {
         maybeScheduleReadAtBottom();
+        if (older.length && isCollieNearBottom(scroller) && (older.length + (sup.entries?.length || 0) > OLDER_TRIM_THRESHOLD)) {
+          scheduleOlderTrimAtBottom(scroller, 600);
+        }
       }
       return;
     } else {
@@ -2293,6 +2295,7 @@
     }
     sc?.addEventListener("wheel", (e) => {
       if (e.deltaY < 0) {
+        cancelOlderTrimTimer();
         if (superScrollRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(superScrollRAF); superScrollRAF = 0; }
         collieForceBottomUntil = 0;
         collieStickBottom = false;
@@ -2309,6 +2312,7 @@
     sc?.addEventListener("touchmove", (e) => {
       const y = e.touches?.[0]?.clientY || 0;
       if (touchStartY && y > touchStartY + 6) {
+        cancelOlderTrimTimer();
         if (superScrollRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(superScrollRAF); superScrollRAF = 0; }
         collieForceBottomUntil = 0;
         collieStickBottom = false;
@@ -2379,6 +2383,11 @@
           maybeScheduleReadAtBottom();
           scheduleScrollReadCheck(260);
           maybePrefetchOlder();
+          if (older.length) {
+            if (!isCollieNearBottom(sc)) cancelOlderTrimTimer();
+            else if ("onscrollend" in window) cancelOlderTrimTimer();
+            else scheduleOlderTrimAtBottom(sc, 450);
+          }
         }
       };
       if (typeof requestAnimationFrame === "function") superJumpScrollRAF = requestAnimationFrame(run);
@@ -2396,6 +2405,7 @@
         if (performance.now() >= programmaticScrollUntil && performance.now() >= collieResizeGraceUntil) {
           scheduleScrollReadCheck(120);
           captureCollieResizeMidAnchor();
+          if (older.length && isCollieNearBottom(sc)) scheduleOlderTrimAtBottom(sc, 320);
         }
         maybePrefetchOlder();
       }, { passive: true });
@@ -2414,6 +2424,7 @@
       }
     }, { passive: true });
     sc?.addEventListener("touchstart", () => {
+      cancelOlderTrimTimer();
       cancelCollieRevealScroll();
       if (isKbFlipActive()) clearKbFlip({ flushVH: true });
       collieProgScrollExpect = null;
@@ -2437,6 +2448,7 @@
       }
     }, { passive: true });
     sc?.addEventListener("pointerdown", () => {
+      cancelOlderTrimTimer();
       cancelCollieRevealScroll();
       collieProgScrollExpect = null;
       cancelCollieLayoutLock();
@@ -2559,9 +2571,6 @@
       activeCollieRestore = null;
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
 
-      // Stage 1: unread start is below viewport top and doesn't fit in one screen ->
-      // glide to the unread divider / first unread row (leaving ~14px breathing pad)
-      // WITHOUT prematurely clearing unread; subsequent click jumps to bottom.
       const box = $("#super-thread");
       const target = computeUnreadJumpTarget(sc, box);
       if (target?.isStage1) {
@@ -2608,40 +2617,30 @@
       const afterId = latestPersistedEntryId();
       if (afterId) commitChatRead(afterId, { immediate: true });
       updateSuperJump();
+      maybeTrimOlderAtBottom(sc);
     });
   }
 
-  // The dialogs agents are stuck on, read from their screens (pane → {at, a}).
-  const superAsks = new Map();
-  function superAskVisibleSig(a) {
-    if (!a) return "";
-    return JSON.stringify({ q: a.question || "", c: a.choices || [] });
-  }
-  async function loadSuperAsk(pane, force) {
-    const prev = superAsks.get(pane);
-    if ((prev?.loading || prev?.sending) && !force) return;
-    superAsks.set(pane, { ...prev, at: Date.now(), loading: true, sending: false });
-    let a = null;
-    try { const r = await api(paneURL(pane, "ask")); a = r.asking ? r.approval : null; } catch { a = prev?.a || null; }
-    if (superAsks.get(pane)?.sending && !force) return;
-    const changedAsk = superAskVisibleSig(a) !== superAskVisibleSig(prev?.a ?? null);
-    superAsks.set(pane, { at: Date.now(), a });
-    if (changedAsk) superAsksGen++;
-    if ((force || changedAsk) && view === "collie") renderSuper(force ? { force: true } : undefined);
-  }
-  setInterval(() => { if (view === "collie" && state.agents.some(isAgentAskVisible)) renderSuper(); }, 4000);
   function superAskHTML(a, agent) {
     const { q, blocks } = readDialog(a.question);
     const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
     const choices = a.choices || [];
+    const cardText = [a.question || "", a.screen || "", ...choices.map((c) => [c.text, c.label, c.desc].filter(Boolean).join(" "))].join("\n");
+    const loginHint = loginAuthHintHTML(cardText);
+    const isRouterLogin = agent.name === ROUTER && !!loginHint;
+    const headWho = isRouterLogin ? `${cliAuthMeta(agent.kind).engine} CLI` : title(agent);
+    const headVerb = isRouterLogin
+      ? tx("collie.askRouterCliSignIn", "底层引擎待登录（非 Collie 本身）")
+      : tx("collie.askNeedsConfirm", "需要你确认");
     return `<div class="ask" data-pane="${esc(agent.pane_id)}">
-      <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(title(agent))}</span><span>${esc(tx("collie.askNeedsConfirm", "需要你确认"))}</span><span class="spacer"></span>
+      <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(headWho)}</span><span>${esc(headVerb)}</span><span class="spacer"></span>
         <a href="#/p/${encodeURIComponent(agent.pane_id)}">${esc(tx("collie.askOpen", "打开 →"))}</a></div>
       <div class="ask-q"><div class="q">${esc(q)}</div>${body ? `<div class="ctx">${body}</div>` : ""}</div>
       ${choices.length ? `<div class="choices">${choices.map((c, i) => `<button type="button" class="choice ${c.current ? "current" : ""}" data-choice="${i}">
           <span class="n">${esc(c.text || i + 1)}</span><span class="l">${esc(c.label)}${c.desc ? `<span class="d">${esc(c.desc)}</span>` : ""}</span></button>`).join("")}</div>
         <div class="ask-keys"><button type="button" data-k="esc">${esc(tx("collie.askEscCancel", "Esc 取消"))}</button></div>`
         : `<div class="ask-keys"><button type="button" data-k="up">↑</button><button type="button" data-k="down">↓</button><button type="button" data-k="esc">Esc</button><button type="button" class="go" data-k="enter">${esc(tx("collie.askConfirm", "确认 ↵"))}</button></div>`}
+      ${loginHint}
     </div>`;
   }
 
@@ -2702,7 +2701,6 @@
     return true;
   }
 
-  $("#super-thread").addEventListener("mousedown", (e) => { if (e.target.closest(".ask button")) e.preventDefault(); });
   $("#super-thread").addEventListener("click", async (e) => {
     const dismissNudge = e.target.closest?.('[data-act="dismiss-mobile-nudge"]');
     if (dismissNudge) {
@@ -2754,34 +2752,6 @@
     if (wkLink && openWorkerFromLink(wkLink, e, "")) return;
     const idea = e.target.closest("[data-idea]")?.dataset.idea;
     if (idea) { $("#super-input").value = idea; grow($("#super-input")); $("#super-input").focus(); }
-    // Answering a stuck agent from here.
-    const b = e.target.closest("button"), card = b?.closest(".ask[data-pane]");
-    if (!card || card.dataset.busy) return;
-    const pane = card.dataset.pane;
-    let kind, body;
-    if (b.dataset.choice != null) {
-      const c = superAsks.get(pane)?.a?.choices?.[+b.dataset.choice];
-      if (!c) return;
-      if (c.keys?.length) { kind = "keys"; body = { keys: c.keys }; }
-      else if (c.text) { kind = "text"; body = { text: c.text }; }
-      else { kind = "keys"; body = { keys: ["enter"] }; }
-    } else if (b.dataset.k) {
-      kind = "keys"; body = { keys: [b.dataset.k] };
-    } else return;
-    card.dataset.busy = "1";
-    card.style.opacity = ".5";
-    const cur = superAsks.get(pane);
-    if (cur) cur.sending = true;
-    try {
-      await api(paneURL(pane, kind), { body });
-      await new Promise((r) => setTimeout(r, 350));
-      await loadSuperAsk(pane, true);
-    } catch (err) {
-      if (cur) cur.sending = false;
-      delete card.dataset.busy;
-      card.style.opacity = "";
-      toast(err.message, "attn");
-    }
   });
 
   // Models and thinking efforts each agent offers, per computer (asked once per page).
@@ -2871,9 +2841,6 @@
           modelInfoResolved[key] = normalized;
           modelInfoAt[key] = Date.now();
         } else {
-          // Never permanently cache a transient fetch failure or empty catalog:
-          // clear the in-flight entry so subsequent opens can retry, while
-          // preserving any previously resolved non-empty catalog on network error.
           if (modelInfo[key] === req) delete modelInfo[key];
           if (!hasModelCatalog(modelInfoResolved[key])) {
             delete modelInfoResolved[key];
@@ -2887,9 +2854,6 @@
     }
     return modelInfo[key];
   }
-  // "派活": one-shot dispatch target override. Collapsed to a calm "派活 · 默认"
-  // capsule unless expanded or manually overridden, so Collie's memory-based
-  // routing stays clear while single-message overrides remain one click away.
   let target = null, targetDefault = null, targetExpanded = false, _renderTargetSig = "";
   let lastTargetEffState = { hideEff: false, eff: "", defOwn: "", modelLabel: "", machineName: "", manyMachines: false };
   function targetOverrideFlags() {
@@ -3075,7 +3039,7 @@
     if (!targetDefault || fresh) {
       _renderTargetSig = "";
       try {
-        const s = (await api("/api/super/settings")).settings;
+        const s = ((await fetchSettingsCached()) || {}).settings || {};
         targetDefault = { machine: s.worker_machine || "", kind: s.worker_kind === "antigravity" ? "agy" : s.worker_kind === "oh-my-pi" ? "omp" : s.worker_kind || "claude", model: s.worker_model || "", effort: s.worker_effort || "" };
       } catch { targetDefault ||= { machine: "", kind: "claude", model: "", effort: "" }; }
     }
@@ -3311,8 +3275,76 @@
     ? crypto.randomUUID()
     : `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
+  let lastWebSayAt = 0;
+  let superTypingSentActive = false;
+  let superTypingLastPingAt = 0;
+  let superTypingIdleTimer = 0;
+  let superTypingUploadTimer = 0;
+  function hasActiveSuperUpload() {
+    for (const f of [$("#super-composer"), $("#td-composer")]) {
+      if ((f?._files || []).some((x) => x && !x.removed && (x.uploading || (!x.path && !x.err)))) return true;
+    }
+    for (const list of inlineDecisionFiles.values()) {
+      if ((list || []).some((x) => x && !x.removed && (x.uploading || (!x.path && !x.err)))) return true;
+    }
+    return false;
+  }
+  function withinWebCoalesceWindow(now = Date.now()) {
+    if (lastWebSayAt > 0 && now - lastWebSayAt <= 8500) return true;
+    const list = sup.entries;
+    if (!list?.length) return false;
+    const last = list[list.length - 1];
+    if (!last || last.role !== "user" || last.channel || !last.at) return false;
+    const ts = Date.parse(last.at);
+    return Number.isFinite(ts) && now - ts >= 0 && now - ts <= 8500;
+  }
+  function postSuperTyping(active, uploading = false) {
+    if (isLoginVisible() || !booted || cachePreAuth) return;
+    superTypingSentActive = active;
+    if (active) superTypingLastPingAt = Date.now();
+    api("/api/super/typing", {
+      body: uploading ? { active: true, uploading: true } : { active },
+      priority: "low",
+      keepalive: !active,
+      timeout: 3000,
+    }).catch(() => {});
+  }
+  function clearSuperTyping(sendStop = false) {
+    if (superTypingIdleTimer) { clearTimeout(superTypingIdleTimer); superTypingIdleTimer = 0; }
+    if (superTypingUploadTimer) { clearTimeout(superTypingUploadTimer); superTypingUploadTimer = 0; }
+    if (sendStop && superTypingSentActive) postSuperTyping(false);
+    else superTypingSentActive = false;
+  }
+  function pulseSuperTyping(opts = {}) {
+    const uploading = !!opts.uploading || hasActiveSuperUpload();
+    const hasDraft = !!opts.hasDraft;
+    const now = Date.now();
+    if (!withinWebCoalesceWindow(now) || (!hasDraft && !uploading)) {
+      if (superTypingSentActive) clearSuperTyping(true);
+      return;
+    }
+    if (!superTypingSentActive || now - superTypingLastPingAt >= 1100) {
+      postSuperTyping(true, uploading);
+    }
+    if (superTypingIdleTimer) { clearTimeout(superTypingIdleTimer); superTypingIdleTimer = 0; }
+    if (superTypingUploadTimer) { clearTimeout(superTypingUploadTimer); superTypingUploadTimer = 0; }
+    if (uploading) {
+      superTypingUploadTimer = setTimeout(() => {
+        superTypingUploadTimer = 0;
+        pulseSuperTyping({ hasDraft: !!($("#super-input")?.value?.trim() || $("#td-input")?.value?.trim()), uploading: hasActiveSuperUpload() });
+      }, 1150);
+    } else {
+      superTypingIdleTimer = setTimeout(() => {
+        superTypingIdleTimer = 0;
+        if (!hasActiveSuperUpload()) clearSuperTyping(true);
+      }, 1050);
+    }
+  }
+
   async function sendSuper(text, re, restoreRe, clientMsgID = newClientMsgID(), opts = {}) {
     const isPick = !!opts.pick;
+    if (!isPick) lastWebSayAt = Date.now();
+    clearSuperTyping(false);
     const normRe = re?.entry ? { entry: String(re.entry), who: re.who || "Collie", text: re.text || "" } : null;
     const isInPlace = !isPick && !!opts.inPlace && !!normRe?.entry;
     const scrollBottom = (isPick || isInPlace) ? !!opts.scrollBottom : opts.scrollBottom !== false;
@@ -3322,10 +3354,6 @@
     // follows memory preferences and configured defaults.
     const t = targetNow(), ov = targetOverrideFlags(), p = ov.any ? (target || {}) : {};
     const { model, effort } = modelNow(t);
-    // Normal messages show optimistically as user bubbles; pure --opt picks
-    // collapse the decision card in-place without emitting a user bubble;
-    // in-place replies attach optimistically to the target & thread drawer
-    // without appending a stray user bubble to the bottom of the main timeline.
     let mine = null;
     if (!isPick) {
       mine = {
@@ -3380,6 +3408,7 @@
       if (isPick) payload.pick = true;
       if (isInPlace) payload.in_place = true;
       r = await api("/api/super/say", { body: payload });
+      if (!isPick && hasActiveSuperUpload()) pulseSuperTyping({ uploading: true });
     } catch (err) {
       if (mine) {
         const idx = pendingSays.indexOf(mine);
@@ -3560,9 +3589,6 @@
     }
   }
   async function handleQuickOptionClick(ev, opts = {}) {
-    // #t17087: jump from a greyed "superseded" receipt to the newer live
-    // duplicate card. The chip lives inside <summary>, so preventDefault also
-    // stops the details toggle.
     const gotoNew = ev.target.closest("[data-superseded-goto]");
     if (gotoNew) {
       ev.preventDefault();
@@ -3794,10 +3820,6 @@
           },
         },
       );
-      // State-only flip: the SSE reconciliation render (or the next renderSuper)
-      // syncs is-sending on the reused receipt via patchReplyReceiptInPlace.
-      // Manually stripping the class here mutated the DOM outside the keyed
-      // patch cache and could fight the in-place reconciliation.
       const picked = pickedReplyOpts.get(id);
       if (picked) {
         picked.sending = false;
@@ -3832,7 +3854,13 @@
         const tid = inlineFilePickerTargetId;
         const picked = [...(inlineFilePickerEl.files || [])];
         inlineFilePickerEl.value = "";
+        if (document.activeElement === inlineFilePickerEl) inlineFilePickerEl.blur?.();
         if (tid && picked.length) addInlineFileEntries(tid, picked.map((file) => ({ candidates: [{ file }] })), "pick");
+        reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
+      });
+      inlineFilePickerEl.addEventListener("cancel", () => {
+        if (document.activeElement === inlineFilePickerEl) inlineFilePickerEl.blur?.();
+        reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
       });
       document.body?.appendChild?.(inlineFilePickerEl);
     }
@@ -3950,11 +3978,13 @@
         } finally {
           f.abort = null; f.uploading = false;
           if (!f.removed) syncInlineFilesDom(entryId);
+          pulseSuperTyping({ uploading: hasActiveSuperUpload() });
         }
       })();
       list.push(f);
     }
     syncInlineFilesDom(entryId);
+    pulseSuperTyping({ uploading: true });
   }
   document.addEventListener("paste", (ev) => {
     const inp = ev.target?.closest?.("[data-inline-input]");
@@ -4020,6 +4050,7 @@
     }
     const btn = box?.querySelector?.("[data-inline-send]");
     if (btn) btn.disabled = !String(inp.value || "").trim() && !getInlineFiles(id).length;
+    pulseSuperTyping({ hasDraft: !!String(inp.value || "").trim() });
   });
   document.addEventListener("focusin", (ev) => {
     const t = ev.target;
@@ -4075,33 +4106,6 @@
     }
   });
 
-  $("#pending-wrap").addEventListener("click", (ev) => {
-    const disAll = ev.target.closest("[data-dismiss-all]");
-    if (disAll) { ev.preventDefault(); ev.stopPropagation(); dismissAllPending(); return; }
-    const dis = ev.target.closest("[data-dismiss]");
-    if (dis) { ev.preventDefault(); ev.stopPropagation(); dismissPending(dis.dataset.dismiss); return; }
-    const unpin = ev.target.closest("[data-unpin]");
-    if (unpin) { ev.preventDefault(); ev.stopPropagation(); togglePin(unpin.dataset.unpin, false); return; }
-    if (ev.target.closest("[data-toggle-pending]")) { ev.preventDefault(); pendingOpen = !pendingOpen; renderPendingBar(); return; }
-    const go = ev.target.closest("[data-goto-pending]");
-    if (go) {
-      ev.preventDefault();
-      if (go.dataset.pickPin) activePinId = go.dataset.pickPin;
-      jumpToEntry(go.dataset.gotoPending);
-    }
-  });
-  document.addEventListener("click", (ev) => {
-    if (pendingOpen && !ev.composedPath().includes($("#pending-wrap"))) { pendingOpen = false; renderPendingBar(); }
-  });
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && pendingOpen && !document.querySelector("dialog[open]")) {
-      const returnFocus = $("#pending-list")?.contains?.(document.activeElement);
-      pendingOpen = false;
-      renderPendingBar();
-      if (returnFocus) $("#pending-bar")?.querySelector?.("[data-toggle-pending]")?.focus?.();
-    }
-  });
-
   bindComposer($("#super-composer"), $("#super-input"), async (text, ctx) => {
     const re = ctx?.re || null;
     const isInPlace = !!(re?.entry && !ctx?.nearBot);
@@ -4135,6 +4139,7 @@
     }
   }, () => targetNow().machine, {
     fallbackToHubOnOffline: true,
+    routerTyping: true,
     beforeSend: () => {
       const re = replyTo;
       const sc = view === "collie" ? viewScroller("collie") : null;

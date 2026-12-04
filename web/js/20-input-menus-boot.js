@@ -1013,7 +1013,16 @@
       }
       picker.click();
     });
-    picker.addEventListener("change", () => { add([...picker.files], "pick"); picker.value = ""; });
+    picker.addEventListener("change", () => {
+      add([...picker.files], "pick");
+      picker.value = "";
+      if (document.activeElement === picker) picker.blur?.();
+      reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
+    });
+    picker.addEventListener("cancel", () => {
+      if (document.activeElement === picker) picker.blur?.();
+      reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
+    });
     box.addEventListener("error", (e) => {
       const img = e.target;
       if (!img || img.tagName !== "IMG") return;
@@ -1117,14 +1126,6 @@
   // Images a Collie message points at (a screenshot a worker took) show
   // under it, so you need not open each one.
   const IMG_PATH = /(?:^|[\s(（`"'：:，、,;；>])((?:~|\/)[^\s`"'()（）<>，、,;；]*\.(?:png|jpe?g|gif|webp|svg))(?=$|[\s)）`"'，。、,;；!?！？])/gim;
-  // Segment-depth guard for automatic path extraction (#t16517/#t16518): a
-  // single-segment leading-slash token such as /icon.svg, /logo.png or
-  // /app.js is a root-relative WEB route (the embedded web app serves
-  // /icon.svg etc.), not a local disk file. A real absolute filesystem path
-  // has at least one directory segment (/tmp/a.png, /home/u/x.png,
-  // /data00/...); "~/name.ext" is home-relative and stays a local reference.
-  // Without this guard the auto gallery requested /api/file?path=/icon.svg,
-  // got 404 and left a broken "图片读不到" card under the message.
   function isLocalDiskPathToken(p) {
     const s = String(p || "").trim();
     if (!s) return false;
@@ -1288,10 +1289,6 @@
     return (parts.textHtml || "") + imgsHtml + (parts.videoHtml || "") + (parts.attHtml || "");
   }
 
-  // Safari on macOS fires compositionend before the confirming Enter keydown
-  // (WebKit bug 165004), so event.isComposing is already false. Track
-  // compositionend event.timeStamp and swallow plain Enter within 30ms
-  // (Math.abs also handles Safari's inverted timestamp ordering).
   function trackIME(el) {
     if (!el) return null;
     if (el._imeTracker) return el._imeTracker;
@@ -1335,6 +1332,7 @@
         onChange: (files) => {
           syncBtn();
           opts.onFilesChange?.(files);
+          if (opts.routerTyping) pulseSuperTyping({ hasDraft: !!String(input.value || "").trim(), uploading: hasUploading() });
         },
       });
     }
@@ -1382,7 +1380,15 @@
         else form.dispatchEvent(new Event("submit", { cancelable: true }));
       }, { passive: false });
     }
-    input.addEventListener("input", () => { growFn(input); syncBtn(); });
+    input.addEventListener("input", () => {
+      growFn(input); syncBtn();
+      if (opts.routerTyping) pulseSuperTyping({ hasDraft: !!String(input.value || "").trim(), uploading: hasUploading() });
+    });
+    if (opts.routerTyping) {
+      input.addEventListener("blur", () => {
+        if (!String(input.value || "").trim() && !hasUploading()) pulseSuperTyping({ hasDraft: false, uploading: false });
+      });
+    }
     input.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" || e.shiftKey) return;
       if (isIMEComposing(e, ime)) return;
@@ -1508,6 +1514,114 @@
     }
   });
 
+  const closingSessionKeys = new Set();
+  function removeClosedFromStateSlice(s, matchFn) {
+    if (!s) return s;
+    const agents = Array.isArray(s.agents) ? s.agents.filter((a) => !matchFn(a)) : [];
+    const shells = Array.isArray(s.shells) ? s.shells.filter((a) => !matchFn(a)) : [];
+    if (agents.length === (s.agents || []).length && shells.length === (s.shells || []).length) return s;
+    return { ...s, agents, shells };
+  }
+  async function closeLiveSession(opts = {}) {
+    const paneHint = String(opts.paneId || opts.pane?.pane_id || "").trim();
+    const v = opts.pane || (paneHint ? find(paneHint) : null) || null;
+    const workerHint = String(opts.worker || "").trim();
+    const byName = getWorkerLookup().byName;
+    const supW = opts.supW
+      || (v && !v.hub ? findWorkerForAgent(v) : null)
+      || (workerHint ? byName.get(workerHint) : null)
+      || null;
+    const managedWorker = !!(supW && !supW.ended && (!v || !v.hub));
+    const workerName = managedWorker ? (supW.name || workerHint) : "";
+    const wsId = String(v?.workspace_id || opts.workspaceId || (managedWorker ? (supW?.workspace_id || "") : "")).trim();
+    if (!managedWorker && !wsId) return false;
+    const key = managedWorker ? ("w:" + workerName) : ("ws:" + wsId);
+    if (closingSessionKeys.has(key)) return false;
+
+    const displayName = v
+      ? (v.is_agent ? title(v) : (v.workspace_label || wsId || base(tilde(v.cwd))))
+      : (workerDisplayName(supW) || workerName || wsId);
+    const confirmMsg = managedWorker
+      ? tx("worker.stopSessionConfirm", "停止任务「{name}」并关闭会话？里面的后台进程会被结束。", { name: displayName })
+      : tx("detail.closeWsConfirm", "关闭会话「{name}」？里面的后台进程会被结束。", { name: displayName });
+    if (!confirm(confirmMsg)) return false;
+
+    closingSessionKeys.add(key);
+    try {
+      if (managedWorker) {
+        await api("/api/super/stop", { method: "POST", body: { worker: workerName } });
+      } else {
+        await api(`/api/workspaces/${encodeURIComponent(wsId)}/close`, { method: "POST", body: {} });
+      }
+      const targetPaneId = v?.pane_id || paneHint || supW?.pane_id || "";
+      const matchClosed = (a) => {
+        if (!a) return false;
+        if (wsId && a.workspace_id && a.workspace_id === wsId) return true;
+        if (targetPaneId && a.pane_id && a.pane_id === targetPaneId) return true;
+        if (managedWorker && workerName && !a.hub && a.name === workerName) return true;
+        return false;
+      };
+      if (v?.hub && remote.has(v.hub)) {
+        const r = remote.get(v.hub);
+        if (r?.state) r.state = removeClosedFromStateSlice(r.state, matchClosed);
+        state = mergedState();
+      } else {
+        const nextLocal = removeClosedFromStateSlice(localState, matchClosed);
+        if (nextLocal !== localState) setLocalState(nextLocal);
+        state = removeClosedFromStateSlice(state, matchClosed);
+      }
+      if (managedWorker && workerName && Array.isArray(sup?.workers)) {
+        let changedSup = false;
+        const nextWorkers = sup.workers.map((x) => {
+          if (x && x.name === workerName && !x.ended) {
+            changedSup = true;
+            return { ...x, ended: true, stopped: true, status: "gone", pane_id: "", workspace_id: "" };
+          }
+          return x;
+        });
+        if (changedSup) {
+          sup = { ...sup, workers: nextWorkers };
+        }
+      }
+      if (targetPaneId) {
+        const seenMap = herdSeenMap();
+        const pk = "p:" + targetPaneId;
+        if (Object.prototype.hasOwnProperty.call(seenMap, pk)) {
+          delete seenMap[pk];
+          store.set(HERD_SEEN_STORE_KEY, seenMap);
+        }
+      }
+      renderSide();
+      if (managedWorker && view === "collie") renderSuper();
+      const drawerMatches = !!activeWorkerKey && (
+        (workerName && (activeWorkerKey === workerName || wdWorkerName === workerName)) ||
+        (targetPaneId && (activeWorkerKey === targetPaneId || wdPaneId === targetPaneId)) ||
+        (wsId && wdPaneId && !find(wdPaneId))
+      );
+      if (drawerMatches) {
+        closeWdMoreMenu({ immediate: true });
+        closeWorkerDrawer();
+      }
+      const detailMatches = view === "pane" && current && (
+        (targetPaneId && current === targetPaneId) ||
+        (wsId && !find(current))
+      );
+      if (detailMatches) {
+        if (store.get("last") === location.hash) store.set("last", "#/collie");
+        goBack(true);
+      }
+      toast(managedWorker
+        ? tx("worker.stoppedToast", "已停止任务「{name}」", { name: displayName })
+        : tx("detail.closedToast", "已关闭会话「{name}」", { name: displayName }));
+      return true;
+    } catch (err) {
+      toast(err.message, "attn");
+      return false;
+    } finally {
+      closingSessionKeys.delete(key);
+    }
+  }
+
   document.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-act]");
     const act = btn?.dataset.act;
@@ -1527,11 +1641,7 @@
         location.hash = "#/p/" + encodeURIComponent(r.pane_id);
       }
       if (act === "close" && v) {
-        if (!confirm(tx("detail.closeWsConfirm", "关闭工作区「{name}」？里面的进程会被结束。", { name: v.workspace_label || v.workspace_id }))) return;
-        await api(`/api/workspaces/${encodeURIComponent(v.workspace_id)}/close`, { method: "POST", body: {} });
-        state = { ...state, agents: state.agents.filter((a) => a.workspace_id !== v.workspace_id), shells: state.shells.filter((a) => a.workspace_id !== v.workspace_id) };
-        if (store.get("last") === location.hash) store.set("last", "#/collie");
-        goBack(true);
+        await closeLiveSession({ pane: v });
       }
       if (act === "router-open") {
         const p = paneOf(ROUTER);
@@ -1572,10 +1682,6 @@
         }
       }
       if (act === "login-retry") {
-        // #t17158 (root cause #t17154): reuse the existing router restart —
-        // RestartRouter closes the stuck login workspace and relaunches a fresh
-        // process that reads the latest on-disk token; global delegation covers
-        // both the live #live card and the historical #super-thread card.
         if (btn.dataset.busy === "1") return;
         btn.dataset.busy = "1";
         btn.disabled = true;
@@ -1591,7 +1697,7 @@
             renderRouterPendingBars();
             if (view === "collie") renderSuper();
           }).catch(() => {});
-          const retryCard = btn.closest(".ask, .ask-card");
+          const retryCard = btn.closest(".ask, .ask-card, .router-auth-note");
           if (retryCard) retryCard.dataset.loginRetried = "1";
         } catch (err) {
           toast(err.message, "attn");
@@ -1599,6 +1705,17 @@
           btn.dataset.busy = "";
           btn.disabled = false;
         }
+        return;
+      }
+      if (act === "open-engine-pop") {
+        onbOpenHeadPop();
+        return;
+      }
+      if (act === "copy-cli-cmd") {
+        const cmd = btn.dataset.cmd || "";
+        if (!cmd) return;
+        const ok = await copyText(cmd);
+        reportCopy(btn, ok);
         return;
       }
       if (act === "logout") {
@@ -1609,8 +1726,9 @@
       }
       if (act === "test-sound") playChime(true);
       if (act === "pause") {
-        const cur = (await api("/api/super/settings")).settings;
-        await api("/api/super/settings", { body: { settings: { ...cur, paused: !cur.paused } } });
+        const cur = ((await fetchSettingsCached()) || {}).settings || {};
+        const res = await api("/api/super/settings", { body: { settings: { ...cur, paused: !cur.paused } } });
+        cacheSettingsData(res, true);
         toast(cur.paused ? tx("collie.resumedToast", "已恢复投递") : tx("collie.pausedToast", "已暂停投递"));
       }
       if (act === "auto") location.hash = "#/auto";
@@ -2067,16 +2185,6 @@
     finally { go.disabled = false; go.textContent = shell ? tx("common.open", "打开") : tx("common.start", "启动"); }
   });
 
-  // ───────────────────────────── viewport (mobile keyboard)
-  // The app fills the visible area: its height shrinks above the keyboard, and
-  // it follows the visible area when the browser scrolls the page for it.
-  // Coalesce resize/scroll into one rAF, write non-inheriting height/--vtop on #app
-  // (deferring :root --vh until keyboard/FLIP settle), and keep strict read-before-write
-  // so keyboard animations never trigger full-tree recalcs or forced reflows.
-  // When mobile Safari reports a single discrete jump (>=100px, open or dismiss),
-  // run a compositor-only GPU FLIP (translate3d) on ONLY viewport-sized layers
-  // (composer bars + scroll container — never the multi-thousand-pixel #super-thread)
-  // without ever transitioning height or mutating scrollable overflow per frame.
   const KB_FLIP_MIN_DELTA = 100;
   const KB_FLIP_MAX_DELTA = 360;
   const KB_FLIP_MS = 240;
@@ -2100,7 +2208,9 @@
   let lastVH = "", lastVHNum = 0, lastVWNum = 0, lastVTop = "", setVHRAF = 0, setVHPinRAF = 0;
   let lastNarrow = null, lastFH = 0, lastBaseH = 0, lastSideLockH = "";
   var lastKI = -1, lastKT = -1, lastKbBottom = "", lastIsKbOpen = false;
-  var lastBlurAt = 0, kbBlurCheckTimer = 0, kbBlurResetTimer = 0, staleVVUntilNextFocus = false;
+  var lastBlurAt = 0, kbBlurCheckTimer = 0, kbBlurResetTimer = 0, kbBlurFollowupTimer = 0;
+  var kbUnfocusedHealTimer = 0, mobileReturnHealTimer1 = 0, mobileReturnHealTimer2 = 0;
+  var staleVVUntilNextFocus = false;
   let rootVHSyncTimer = 0, vvLastHeightTickAt = 0, vvLastShrankAt = 0, vvSettleTimer = 0, vvCapTimer = 0;
   function clearKbFlip(opts = {}) {
     if (kbFlipRAF && typeof cancelAnimationFrame === "function") {
@@ -2163,9 +2273,6 @@
       clearKbFlip({ flushVH: true });
       return;
     }
-    // When a scrolling chat viewport participates, drive composer + scroller in a single
-    // synchronized rAF translate3d glide (NO CSS transform transition on the scroller) so
-    // Blink/WebKit never expands the scroll container's cull rect to InfiniteIntRect (O(1) paint).
     if (kbFlipScroller) {
       let t0 = 0;
       const step = (now) => {
@@ -2354,10 +2461,28 @@
     return /Mac/i.test(plat) && mtp > 1;
   };
   const isTabletTouchLockEligible = () => isCoarsePrimary() || isIPadTouchDevice();
-  const isEditableFocused = () => {
-    const ae = document.activeElement;
-    return !!(ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT" || ae.isContentEditable || ae.matches?.("input, textarea, [contenteditable]")));
-  };
+  function isKeyboardEditableEl(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    const nonKbType = /^(file|checkbox|radio|button|submit|reset|image|range|color|hidden)$/i;
+    if (tag === "TEXTAREA") return !el.disabled && !el.readOnly;
+    if (tag === "INPUT") {
+      const type = String(el.type || el.getAttribute?.("type") || "text").trim();
+      return !nonKbType.test(type) && !el.disabled && !el.readOnly;
+    }
+    if (el.isContentEditable) return true;
+    if (typeof el.matches === "function") {
+      if (el.matches("textarea, [contenteditable]")) return !el.disabled && !el.readOnly;
+      if (el.matches("input")) {
+        const type = String(el.type || el.getAttribute?.("type") || "text").trim();
+        return !nonKbType.test(type) && !el.disabled && !el.readOnly;
+      }
+    }
+    return false;
+  }
+  function isEditableFocused() {
+    return isKeyboardEditableEl(document.activeElement);
+  }
   function applyWideKeyboardInsets(kbTop, kbInset) {
     for (const sel of [".main", "#v-collie", "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane"]) {
       const st = $(sel)?.style;
@@ -2366,8 +2491,103 @@
       if (st.getPropertyValue?.("--kb-inset") !== kbInset) st.setProperty("--kb-inset", kbInset);
     }
   }
+  function cancelUnfocusedViewportHeal() {
+    if (kbUnfocusedHealTimer) { clearTimeout(kbUnfocusedHealTimer); kbUnfocusedHealTimer = 0; }
+  }
+  function cancelMobileReturnHealTimers() {
+    if (mobileReturnHealTimer1) { clearTimeout(mobileReturnHealTimer1); mobileReturnHealTimer1 = 0; }
+    if (mobileReturnHealTimer2) { clearTimeout(mobileReturnHealTimer2); mobileReturnHealTimer2 = 0; }
+  }
+  function forceResetStuckViewport(opts = {}) {
+    if (isEditableFocused()) return false;
+    const appEl = $("#app");
+    const isN = narrow();
+    const v = window.visualViewport;
+    const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
+    const vvTop = v ? Math.max(0, Math.round(v.offsetTop || 0)) : 0;
+    const curScrollY = window.scrollY || 0;
+    const curScrollX = window.scrollX || 0;
+    const scheduleJumpSync = () => {
+      if (view !== "collie" || opts.skipJump) return;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => { if (view === "collie") updateSuperJump(); });
+      } else {
+        updateSuperJump();
+      }
+    };
+    if (isN) {
+      const winH = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+      const fhNow = winH || lastVHNum;
+      const appHeightNum = appEl?.style?.height ? parseFloat(appEl.style.height) : 0;
+      const vvStuck = vvH > 0 && fhNow > 0 && vvH < fhNow - 40;
+      const appStuck = fhNow > 0 && ((lastVHNum > 0 && lastVHNum < fhNow - 40) || (appHeightNum > 0 && appHeightNum < fhNow - 40));
+      const vtopStuck = !!(lastVTop && lastVTop !== "0px");
+      const wideInsetStuck = (lastKI > 0) || (lastKT > 0);
+      const kbBottomStuck = !!(lastKbBottom && lastKbBottom !== "0px");
+      const needsReset = !!(vvStuck || appStuck || vtopStuck || wideInsetStuck || kbBottomStuck || lastIsKbOpen || vvTop > 2);
+      if (!needsReset) return false;
+      if (isKbFlipActive()) clearKbFlip();
+      if (vvStuck || vvTop > 2) staleVVUntilNextFocus = true;
+      if (wideInsetStuck) {
+        lastKI = 0;
+        lastKT = 0;
+        applyWideKeyboardInsets("0px", "0px");
+      }
+      if (fhNow > 0) {
+        if (appEl?.style) {
+          appEl.style.height = fhNow + "px";
+          appEl.style.setProperty("--vtop", "0px");
+        }
+        lastVH = fhNow + "px";
+        lastVHNum = fhNow;
+        lastFH = fhNow;
+        lastVTop = "0px";
+        lastKbBottom = "0px";
+        syncMobileOverlayInsets("0px", "0px");
+        syncVHConsumers(lastVH);
+      }
+      if (lastIsKbOpen) {
+        lastIsKbOpen = false;
+        appEl?.classList?.remove?.("is-kb-open");
+      }
+      if (curScrollY > 0 || curScrollX > 0) {
+        try { window.scrollTo?.(0, 0); } catch {}
+      }
+      scheduleJumpSync();
+      return true;
+    }
+    const winH = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+    const mightBeStuck = (lastKI > 0) || (lastKT > 0) || lastIsKbOpen || (vvH > 0 && winH > 0 && vvH < winH - 40);
+    if (!mightBeStuck) return false;
+    const rawAppH = (appEl && !appEl.hidden && !appEl.style?.height && typeof appEl.clientHeight === "number" && appEl.clientHeight > 0)
+      ? Math.round(appEl.clientHeight) : 0;
+    const appHNow = rawAppH > 0 ? rawAppH : winH;
+    const vvStuck = vvH > 0 && appHNow > 0 && vvH < appHNow - 40;
+    if ((lastKI > 0) || (lastKT > 0) || vvStuck || lastIsKbOpen) {
+      if (vvStuck || vvTop > 2) staleVVUntilNextFocus = true;
+      lastKI = 0;
+      lastKT = 0;
+      applyWideKeyboardInsets("0px", "0px");
+      if (lastIsKbOpen) {
+        lastIsKbOpen = false;
+        appEl?.classList?.remove?.("is-kb-open");
+      }
+      if (curScrollY > 0) {
+        try { window.scrollTo?.(0, 0); } catch {}
+      }
+      scheduleJumpSync();
+      return true;
+    }
+    return false;
+  }
+  function scheduleUnfocusedViewportHeal(delayMs = 450) {
+    cancelUnfocusedViewportHeal();
+    kbUnfocusedHealTimer = setTimeout(() => {
+      kbUnfocusedHealTimer = 0;
+      if (!isEditableFocused()) forceResetStuckViewport();
+    }, delayMs);
+  }
   function resetWideKeyboardInsetsOnRoute() {
-    if (narrow()) return;
     if (isEditableFocused()) {
       const ae = document.activeElement;
       const aeView = ae?.closest?.(".view");
@@ -2376,6 +2596,10 @@
       } else {
         return;
       }
+    }
+    if (narrow()) {
+      forceResetStuckViewport({ skipJump: true });
+      return;
     }
     if ((lastKI > 0) || (lastKT > 0)) {
       staleVVUntilNextFocus = true;
@@ -2425,16 +2649,13 @@
     const st = el?.style;
     if (typeof st?.setProperty === "function" && st.getPropertyValue?.("--vh") !== v) st.setProperty("--vh", v);
   };
-  // --vh is registered as non-inheriting (@property inherits: false) so writing it on :root
-  // never cascades style recalculation across thousands of chat message nodes; mirror directly
-  // onto the handful of fixed overlays/sheets/composer textareas that read var(--vh).
   function syncVHConsumers(v) {
     if (!v) return;
     for (const sel of [
       "#super-input", "#input", "#x-input", "#wd-input",
       "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane",
       "#super-search", "#super-search-card", "#super-search-list",
-      "#login", "#quota-popover", "#collie-head-pop",
+      "#login", "#quota-popover", "#collie-head-pop", "#pending-list", "#super-pins-pop",
     ]) setVHProp($(sel), v);
     setVHProp(pickPop, v);
     setVHProp(dirPop, v);
@@ -2474,9 +2695,6 @@
       return;
     }
     rootVHSyncPending = false;
-    // On mobile (<=760px), mutating document.documentElement.style triggers a full-document
-    // style recalculation across thousands of chat nodes even for non-inheriting @property rules;
-    // mirror --vh directly onto the fixed overlay/composer consumers instead (0 :root writes).
     if (isN) {
       setRootVH(lastVH, { consumersOnly: true });
       return;
@@ -2537,14 +2755,6 @@
     const widthChanged = !!lastVH && lastVWNum > 0 && Math.abs(nextVWNum - lastVWNum) > 2;
     const modeChg = lastNarrow !== null && lastNarrow !== isN;
 
-    // On real iPadOS Safari/PWA (>760px), opening the soft keyboard may either:
-    //  (a) shrink layout viewport / window.innerHeight / #app.clientHeight alongside visualViewport.height, or
-    //  (b) keep #app at full screen height while visualViewport shrinks and/or pans (offsetTop > 0).
-    // Never size #app taller than the layout viewport (which causes iPadOS document focus-scroll & blank screen).
-    // Keep #app strictly at height: 100% (overflow: clip), pin ONLY .side / #side-full to --side-full-h so
-    // .side-foot/.sr-foot stay anchored behind the keyboard, and compute --kb-top / --kb-inset strictly from
-    // #app's rendered height (appH) so #v-collie & drawers always fit [offsetTop, offsetTop + visH] with 0
-    // double-shrink and 0 :root --vh writes across keyboard open/dismiss/settle.
     const rawAppH = (!isN && !modeChg && appEl && !appEl.hidden && !appEl.style?.height
       && typeof appEl.clientHeight === "number" && appEl.clientHeight > 0)
       ? Math.round(appEl.clientHeight)
@@ -2557,7 +2767,7 @@
     let effVHNum = nextVHNum;
     let effVTopNum = nextVTopNum;
     if (staleVVUntilNextFocus) {
-      const recovered = anyEditable || (isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20));
+      const recovered = anyEditable || ((isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
       if (recovered) {
         staleVVUntilNextFocus = false;
       } else {
@@ -2595,12 +2805,12 @@
     const maxPan = !isN ? Math.max(0, appH - visH) : 0;
     const kt = (!isN && !zoomed) ? Math.min(effVTopNum, maxPan) : 0;
     let ki = (!isN && !zoomed) ? Math.max(0, appH - visH - kt) : 0;
-    // Post-blur shrink guard (iOS 26 Safari/PWA P0-0): once focus has left all
-    // editable fields, refuse any further increase in --kb-inset caused by
-    // transient Liquid Glass accessory-bar teardown glitches.
     if (!isN && !zoomed && !editable && lastBlurAt > 0 && lastKI > 0 && ki > lastKI) {
       ki = lastKI;
       visH = Math.max(visH, appH - kt - ki);
+    }
+    if (isN && !zoomed && !anyEditable && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
+      visH = Math.min(fh, lastVHNum);
     }
     const kbBottomNum = (isN && !zoomed) ? Math.max(0, fh - visH - effVTopNum) : 0;
     const nextKbBottom = kbBottomNum + "px";
@@ -2667,6 +2877,7 @@
     }
 
     // 2) Write phase (style mutations only; zero post-write layout reads).
+    const hadWideInsets = (lastKI > 0) || (lastKT > 0);
     if (vhChanged || widthChanged || modeChg) clearKbFlip({ deferPin: true });
     lastNarrow = isN; lastVWNum = nextVWNum; lastFH = fh; lastBaseH = nextBaseH; lastSideLockH = nextSideLockH; lastKI = ki; lastKT = kt;
     lastKbBottom = nextKbBottom;
@@ -2681,9 +2892,9 @@
     if (vtopChanged || curNarrowScrollY > 0) lastVTop = nextVTop;
 
     if (isN) {
-      if (modeChg) {
+      if (modeChg || hadWideInsets) {
         applyWideKeyboardInsets("0px", "0px");
-        applyWideBaseHeight("");
+        if (modeChg) applyWideBaseHeight("");
       }
       if (vhChanged || modeChg) {
         if (appEl?.style) appEl.style.height = nextVH;
@@ -2714,7 +2925,16 @@
       }
       if (modeChg || kbBottomChg) syncMobileOverlayInsets("0px", "0px");
       if (lockChg || modeChg || isInitial) applyWideBaseHeight(nextSideLockH);
-      if (kbChg || modeChg || isInitial) applyWideKeyboardInsets(kt + "px", ki + "px");
+      if (kbChg || modeChg || isInitial) {
+        applyWideKeyboardInsets(kt + "px", ki + "px");
+        if (hadWideInsets && ki === 0 && kt === 0 && view === "collie") {
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => { if (view === "collie") updateSuperJump(); });
+          } else {
+            updateSuperJump();
+          }
+        }
+      }
       const ov = hasWideRootVHOverlayOpen();
       if (isInitial || baseChg || modeChg || ov) {
         if (rootVHSyncTimer) { clearTimeout(rootVHSyncTimer); rootVHSyncTimer = 0; }
@@ -2732,6 +2952,14 @@
       }
     }
     if (kbFlipPlan) beginKbFlip(kbFlipPlan);
+
+    // Self-heal watchdog for unfocused stuck keyboard splits (e.g. focused input
+    // hidden/removed without focusout, interactive swipe dismiss, or delayed iOS vv bug).
+    if (!zoomed && !anyEditable && ((isN && fh - visH > 100) || (!isN && (ki > 40 || kt > 40)))) {
+      if (!kbBlurResetTimer) scheduleUnfocusedViewportHeal(600);
+    } else {
+      cancelUnfocusedViewportHeal();
+    }
 
     // 3) Post-layout pin phase (deferred to next clean frame; zero forced reflow).
     if (pinTargets.length || screenPinned || wdScreenPinned || (vhShrank && activeInline)) {
@@ -2773,22 +3001,38 @@
     }
   }
   function reconcileMobileViewportAfterReturn() {
-    if (!narrow() || isEditableFocused()) return;
-    if ((window.scrollY || 0) > 0 || (window.scrollX || 0) > 0) {
+    const opts = arguments[0] && typeof arguments[0] === "object" ? arguments[0] : null;
+    if (isEditableFocused()) return;
+    const healed = forceResetStuckViewport();
+    if (narrow() && ((window.scrollY || 0) > 0 || (window.scrollX || 0) > 0)) {
       try { window.scrollTo?.(0, 0); } catch {}
     }
     scheduleSetVH();
+    if (healed || opts?.afterExternalReturn) {
+      cancelMobileReturnHealTimers();
+      mobileReturnHealTimer1 = setTimeout(() => {
+        mobileReturnHealTimer1 = 0;
+        if (!isEditableFocused()) { forceResetStuckViewport(); scheduleSetVH(); }
+      }, 180);
+      mobileReturnHealTimer2 = setTimeout(() => {
+        mobileReturnHealTimer2 = 0;
+        if (!isEditableFocused()) { forceResetStuckViewport(); scheduleSetVH(); }
+      }, 450);
+    }
   }
   function cancelKbBlurWatchdogs() {
     if (kbBlurCheckTimer) { clearTimeout(kbBlurCheckTimer); kbBlurCheckTimer = 0; }
     if (kbBlurResetTimer) { clearTimeout(kbBlurResetTimer); kbBlurResetTimer = 0; }
+    if (kbBlurFollowupTimer) { clearTimeout(kbBlurFollowupTimer); kbBlurFollowupTimer = 0; }
   }
   document.addEventListener("focusin", (e) => {
     const t = e.target;
-    if (!t?.matches?.("input, textarea, [contenteditable]")) return;
+    if (!isKeyboardEditableEl(t)) return;
     lastBlurAt = 0;
     staleVVUntilNextFocus = false;
     cancelKbBlurWatchdogs();
+    cancelUnfocusedViewportHeal();
+    cancelMobileReturnHealTimers();
     if (activeJump && t.id !== "super-search-input") {
       cancelActiveJump();
     }
@@ -2797,61 +3041,58 @@
   }, true);
   document.addEventListener("focusout", (e) => {
     const t = e.target;
-    if (!t?.matches?.("input, textarea, [contenteditable]")) return;
+    if (!isKeyboardEditableEl(t)) return;
     lastBlurAt = performance.now();
     cancelKbBlurWatchdogs();
+    cancelUnfocusedViewportHeal();
     const runCheck = () => {
       kbBlurCheckTimer = 0;
       if (isEditableFocused()) return;
-      if (narrow()) reconcileMobileViewportAfterReturn();
-      else scheduleSetVH();
+      if (narrow()) {
+        if ((window.scrollY || 0) > 0 || (window.scrollX || 0) > 0) {
+          try { window.scrollTo?.(0, 0); } catch {}
+        }
+        scheduleSetVH();
+      } else {
+        scheduleSetVH();
+      }
     };
     const runForceReset = () => {
       kbBlurResetTimer = 0;
       if (isEditableFocused()) return;
-      if (narrow()) {
-        const fhNow = Math.round((typeof innerHeight === "number" && innerHeight > 0) ? innerHeight : lastVHNum);
-        if (fhNow > 0 && lastVHNum > 0 && lastVHNum < fhNow - 40) {
-          staleVVUntilNextFocus = true;
-          const appEl = $("#app");
-          if (appEl?.style) {
-            appEl.style.height = fhNow + "px";
-            appEl.style.setProperty("--vtop", "0px");
-          }
-          lastVH = fhNow + "px";
-          lastVHNum = fhNow;
-          lastVTop = "0px";
-          lastKbBottom = "0px";
-          syncMobileOverlayInsets("0px", "0px");
-          syncVHConsumers(lastVH);
-          if (lastIsKbOpen) {
-            lastIsKbOpen = false;
-            appEl?.classList?.remove?.("is-kb-open");
-          }
-        }
-        reconcileMobileViewportAfterReturn();
-        return;
-      }
-      if (lastKI > 0 || lastKT > 0) {
-        staleVVUntilNextFocus = true;
-        lastKI = 0;
-        lastKT = 0;
-        applyWideKeyboardInsets("0px", "0px");
-        if (lastIsKbOpen) {
-          lastIsKbOpen = false;
-          $("#app")?.classList?.remove?.("is-kb-open");
-        }
-        if ((window.scrollY || 0) > 0) {
-          try { window.scrollTo?.(0, 0); } catch {}
-        }
-      }
+      forceResetStuckViewport();
+      scheduleSetVH();
+    };
+    const runFollowupReset = () => {
+      kbBlurFollowupTimer = 0;
+      if (isEditableFocused()) return;
+      forceResetStuckViewport();
     };
     kbBlurCheckTimer = setTimeout(runCheck, narrow() ? 120 : 160);
     kbBlurResetTimer = setTimeout(runForceReset, 380);
+    kbBlurFollowupTimer = setTimeout(runFollowupReset, 750);
   }, true);
-  // CriOS-only document-level pull-to-refresh guard (P0-3): Chrome on iOS
-  // ignores CSS overscroll-behavior: none on WKWebView.scrollView, so downward
-  // drags on non-scrolling chrome or at scrollTop === 0 trigger page reload.
+  // Lightweight zero-reflow safety net: if iOS restored visualViewport.height
+  // silently without firing resize while no input is focused, heal on next tap.
+  document.addEventListener("touchend", () => {
+    if (isEditableFocused() || isKbFlipActive()) return;
+    const v = window.visualViewport;
+    if (narrow()) {
+      const fhNow = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+      const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
+      if (fhNow > 0 && lastVHNum > 0 && fhNow - lastVHNum > 100 && (!vvH || vvH >= fhNow - 20)) {
+        forceResetStuckViewport();
+        scheduleSetVH();
+      }
+    } else if (lastKI > 40 || lastKT > 40) {
+      const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
+      const fhNow = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+      if (!vvH || (fhNow > 0 && vvH >= fhNow - 20)) {
+        forceResetStuckViewport();
+        scheduleSetVH();
+      }
+    }
+  }, { passive: true });
   if (isIOSCriOS()) {
     let criTouchX = 0, criTouchY = 0, criGuard = false, criScroller = null;
     const findVerticalScroller = (node) => {
@@ -2915,7 +3156,7 @@
     } else {
       syncSideOverlayMode();
       syncDrawerScrimsForViewport({ force: true });
-      reconcileMobileViewportAfterReturn();
+      reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
       scheduleSetVH();
     }
   });
@@ -2926,8 +3167,11 @@
   addEventListener("pageshow", () => {
     syncSideOverlayMode();
     syncDrawerScrimsForViewport({ force: true });
-    reconcileMobileViewportAfterReturn();
+    reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
     scheduleSetVH();
+  });
+  addEventListener("focus", () => {
+    if (!isEditableFocused()) reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
   });
   setVH();
 
@@ -3053,6 +3297,10 @@
     const seqBeforeFetch = loginSeq;
     let stateSettled = false;
     let liveSt = null;
+    if (location.hash === "#/auto" || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/auto")) {
+      if (autoTab === "integrations") warmAutoIntegrations();
+      else if (autoTab === "settings") fetchSettingsCached().catch(() => null);
+    }
     const superP = api("/api/super").catch(() => null);
     loadAgentPlugins("").then((rec) => {
       if ((rec?.plugins || []).length) {
@@ -3150,9 +3398,6 @@
     }
   }
 
-  // On a computer that serves Collie at 127.0.0.1 (a node, or the hub's own
-  // machine), offer to switch there: Chrome installs and opens it as an app
-  // only on a secure origin, which the LAN address is not.
   async function offerLocalApp() {
     const local = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
     if (local || !matchMedia("(pointer: fine)").matches || store.get("local-app-off", false)) return;
@@ -3193,10 +3438,12 @@
       el._timersSig = "";
       el._inboxSig = "";
       el._intSig = "";
+      el._pluginsSig = "";
       el._settingsSig = "";
+      el._settingsPlgSig = "";
       el._devSig = "";
     };
-    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#np-plans-list", "#np-plans-groups", "#collie-threads-list"]) {
+    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#super-pins-pop", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#np-plans-list", "#np-plans-groups", "#collie-threads-list"]) {
       clearCache(sel);
     }
     $$("select").forEach((s) => { s._html = ""; });
@@ -3254,6 +3501,41 @@
       try { const tf = $("#tm-form"); if (tf) syncTimerForm(tf); } catch {}
     }
     try { window.__collieRefreshSearchLang?.(); } catch {}
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    const _scrollRevealTimers = new WeakMap();
+    let _userScrollIntentAt = 0;
+    let _scrollPointerDown = false;
+    const _markScrollIntent = () => {
+      _userScrollIntentAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    };
+    const _scrollKeys = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
+    document.addEventListener("wheel", _markScrollIntent, { capture: true, passive: true });
+    document.addEventListener("touchstart", _markScrollIntent, { capture: true, passive: true });
+    document.addEventListener("touchmove", _markScrollIntent, { capture: true, passive: true });
+    document.addEventListener("pointerdown", () => { _scrollPointerDown = true; _markScrollIntent(); }, { capture: true, passive: true });
+    document.addEventListener("pointerup", () => { _scrollPointerDown = false; }, { capture: true, passive: true });
+    document.addEventListener("pointercancel", () => { _scrollPointerDown = false; }, { capture: true, passive: true });
+    document.addEventListener("keydown", (ev) => {
+      if (ev && _scrollKeys.has(ev.key)) _markScrollIntent();
+    }, { capture: true, passive: true });
+    document.addEventListener("scroll", (ev) => {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now < programmaticScrollUntil) return;
+      if (typeof isLayoutGliding === "function" && isLayoutGliding()) return;
+      const el = ev && ev.target;
+      if (!el || el.nodeType !== 1 || !el.classList) return;
+      if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) return;
+      const active = el.classList.contains("is-scrolling");
+      if (!active && !_scrollPointerDown && (now - _userScrollIntentAt) > 1400) return;
+      if (!active) el.classList.add("is-scrolling");
+      const prev = _scrollRevealTimers.get(el);
+      if (prev) clearTimeout(prev);
+      _scrollRevealTimers.set(el, setTimeout(() => {
+        _scrollRevealTimers.delete(el);
+        el.classList.remove("is-scrolling");
+      }, 780));
+    }, { capture: true, passive: true });
   }
   window.CollieI18n?.onChange?.(() => refreshAllForLang());
   boot();

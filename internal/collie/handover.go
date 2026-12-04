@@ -31,6 +31,142 @@ var (
 // 3-byte UTF-8 Chinese); messages.md is written by the hub and shown separately.
 const upFrontBudget = 10 << 10
 
+const (
+	// routerRotateMaxTokens caps automatic handover regardless of model window
+	// size (e.g. 512K/1M models) so rotation triggers at min(RotatePct%, 150K).
+	routerRotateMaxTokens = 150000
+
+	// Default / short-TTL prompt-cache profile for engines whose prompt cache
+	// expires within minutes (such as 5-minute Anthropic API/Bedrock/Vertex
+	// caches, OpenAI Codex default 5–10m caches, or unrecognized engines
+	// without verified long-cache retention).
+	routerIdleDefaultCacheTTL          = 5 * time.Minute
+	routerIdleDefaultCacheRotateTokens = 48000
+
+	// Long-TTL prompt-cache profile for engines with verified ~1h+ prompt
+	// cache retention (Antigravity/Gemini, and Claude Code sessions observed
+	// or explicitly configured with 1-hour ephemeral prompt caching).
+	routerIdleLongCacheTTL          = 60 * time.Minute
+	routerIdleLongCacheRotateTokens = 100000
+)
+
+// idleColdCachePolicy defines the idle duration and context-size thresholds
+// for lightweight pre-wake rotation of an idle router session.
+type idleColdCachePolicy struct {
+	ttl       time.Duration
+	minTokens int
+}
+
+var (
+	// defaultIdleColdCachePolicy applies to short-TTL and default engines
+	// (including Codex and non-1h Claude setups).
+	defaultIdleColdCachePolicy = idleColdCachePolicy{
+		ttl:       routerIdleDefaultCacheTTL,
+		minTokens: routerIdleDefaultCacheRotateTokens,
+	}
+
+	// longIdleColdCachePolicy applies only to engines with verified long-lived
+	// prompt caching (Antigravity/Gemini, and Claude Code with 1h cache).
+	longIdleColdCachePolicy = idleColdCachePolicy{
+		ttl:       routerIdleLongCacheTTL,
+		minTokens: routerIdleLongCacheRotateTokens,
+	}
+)
+
+func parseTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// claudeEnvCacheTTL resolves an explicit prompt-cache TTL override from
+// Claude Code settings.json env or process environment. Returns 0 when no
+// explicit TTL setting is present so callers can fall back to the 5m default.
+func claudeEnvCacheTTL(cfg claudeSettings) time.Duration {
+	for _, k := range []string{"DISABLE_PROMPT_CACHING", "DISABLE_PROMPT_CACHING_1H", "ENABLE_PROMPT_CACHING_5M"} {
+		if parseTruthyEnv(cfg.env(k)) {
+			return routerIdleDefaultCacheTTL
+		}
+	}
+	if parseTruthyEnv(cfg.env("ENABLE_PROMPT_CACHING_1H")) {
+		return routerIdleLongCacheTTL
+	}
+	for _, k := range []string{"CLAUDE_CODE_PROMPT_CACHE_TTL", "ANTHROPIC_PROMPT_CACHE_TTL"} {
+		raw := strings.ToLower(strings.TrimSpace(cfg.env(k)))
+		if raw == "" {
+			continue
+		}
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// idleColdCacheMinTTLForKind returns the shortest possible idle TTL for kind
+// before reading transcript metadata, avoiding disk I/O on clearly warm turns.
+func idleColdCacheMinTTLForKind(kind string) time.Duration {
+	if normalizeRouterLiveKind(strings.ToLower(strings.TrimSpace(kind))) == "agy" {
+		return routerIdleLongCacheTTL
+	}
+	return routerIdleDefaultCacheTTL
+}
+
+// idleColdCachePolicyForSession resolves the idle cold-cache rotation policy
+// for a router session.
+//   - antigravity (agy): always uses the 60m / 100K long-cache profile.
+//   - claude: checks observed transcript cache TTL first (subscription Claude
+//     Code logs ephemeral_1h_input_tokens), then explicit settings/env, falling
+//     back to the 5m / 48K default (API key / Bedrock / Vertex).
+//   - codex and all other engines: use the conservative 5m / 48K default.
+func idleColdCachePolicyForSession(kind string, u ctxUsage, claudeCfg claudeSettings) idleColdCachePolicy {
+	switch normalizeRouterLiveKind(strings.ToLower(strings.TrimSpace(kind))) {
+	case "agy":
+		return longIdleColdCachePolicy
+	case "claude":
+		ttl := u.CacheTTL
+		if ttl <= 0 {
+			ttl = claudeEnvCacheTTL(claudeCfg)
+		}
+		if ttl >= routerIdleLongCacheTTL {
+			return longIdleColdCachePolicy
+		}
+		return defaultIdleColdCachePolicy
+	default:
+		return defaultIdleColdCachePolicy
+	}
+}
+
+// shouldRotateForSize reports whether a router context usage warrants automatic
+// handover under min(rotatePct%, routerRotateMaxTokens). rotatePct <= 0
+// disables automatic rotation completely.
+func shouldRotateForSize(u ctxUsage, rotatePct int) (bool, string) {
+	if rotatePct <= 0 || u.Used <= 0 {
+		return false, ""
+	}
+	if u.Pct() >= rotatePct {
+		return true, "pct"
+	}
+	if u.Used >= routerRotateMaxTokens {
+		return true, "tokens"
+	}
+	return false, ""
+}
+
+// shouldRotateIdleColdCache reports whether an idle router session has crossed
+// its engine-specific prompt-cache TTL while holding a heavy context, so a
+// lightweight pre-wake rotation avoids paying full cold-cache recomputation.
+func shouldRotateIdleColdCache(kind string, u ctxUsage, rotatePct int, idleDur time.Duration, claudeCfg claudeSettings) bool {
+	if rotatePct <= 0 {
+		return false
+	}
+	p := idleColdCachePolicyForSession(kind, u, claudeCfg)
+	return idleDur >= p.ttl && u.Used >= p.minTokens
+}
+
 type handover struct {
 	at      time.Time
 	kind    string
@@ -146,6 +282,10 @@ func (sp *Super) routerWindowLocked() int {
 }
 
 func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, queued bool) {
+	sp.checkHandoverAt(ctx, live, queued, sp.now())
+}
+
+func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent, queued bool, now time.Time) {
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	h := sp.handover
@@ -175,7 +315,7 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		}
 		worked := h.worked
 		sp.mu.Unlock()
-		wait := time.Since(h.at)
+		wait := now.Sub(h.at)
 		if (worked && idle && wait > 5*time.Second) || (!worked && idle && wait > 90*time.Second) || wait > 5*time.Minute {
 			sp.finishHandover(ctx, h)
 		}
@@ -183,7 +323,8 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 	}
 	// Only between conversations: nothing queued, the last batch answered, and
 	// not right after a (re)start.
-	if at <= 0 || paused || hubUpdating || !idle || queued || !asked.IsZero() || u.Pct() < at || time.Since(launched) < 5*time.Minute || sess == "" {
+	rotate, reason := shouldRotateForSize(u, at)
+	if !rotate || paused || hubUpdating || !idle || queued || !asked.IsZero() || (!launched.IsZero() && now.Sub(launched) < 5*time.Minute) || sess == "" {
 		return
 	}
 	prompt := sp.handoverPrompt(u)
@@ -195,19 +336,141 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		return
 	}
 	sp.mu.Lock()
-	sp.handover = &handover{at: time.Now(), kind: kind, session: sess, pct: u.Pct()}
-	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
+	sp.handover = &handover{at: now, kind: kind, session: sess, pct: u.Pct()}
+	sp.routerIdleSince = time.Time{}
+	notice := fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct())
+	if reason == "tokens" && u.Pct() < at {
+		notice = fmt.Sprintf("Collie 的上下文已达 %dK tokens（%d%%），正在把要记住的事写进记忆，马上换一个新会话", (u.Used+500)/1000, u.Pct())
+	}
+	sp.addEntryLocked("event", mainThread, notice, "", "info")
 	sp.mu.Unlock()
+}
+
+// maybeRotateIdleColdRouter checks whether an idle router about to be woken
+// has exceeded its engine-specific prompt-cache TTL and context-size threshold
+// (see idleColdCachePolicyForSession). When true, it performs a lightweight
+// session rotation (refreshing memory/messages.md, archiving the previous
+// session as unflushed, recording a one-shot startup pointer to that session's
+// transcript, and restarting fresh without sending an expensive cold-cache
+// flush prompt to the old session) and returns true so queued triggers wait
+// for the fresh router session.
+func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]liveAgent, routerStale bool, now time.Time) bool {
+	a, alive := live[routerName]
+	if !alive || a.Kind == "" || a.LaunchPending {
+		return false
+	}
+	idle := a.Status == "idle" || a.Status == "done" || routerStale
+	if !idle {
+		return false
+	}
+	kind := normalizeRouterLiveKind(a.Kind)
+	minTTL := idleColdCacheMinTTLForKind(kind)
+	sp.mu.Lock()
+	at := sp.rotateAtLocked()
+	if at <= 0 || sp.st.Settings.Paused || sp.hubUpdating || sp.handover != nil || sp.dream != nil ||
+		sp.routerLaunching || sp.routerRetrying || !sp.routerAskedAt.IsZero() || len(sp.routerPendingAck) > 0 {
+		sp.mu.Unlock()
+		return false
+	}
+	idleSince := sp.routerIdleSince
+	launched := sp.routerLaunchAt
+	if idleSince.IsZero() {
+		sp.mu.Unlock()
+		return false
+	}
+	idleDur := now.Sub(idleSince)
+	if idleDur < minTTL || (!launched.IsZero() && now.Sub(launched) < minTTL) {
+		sp.mu.Unlock()
+		return false
+	}
+	window := sp.routerWindowLocked()
+	sp.mu.Unlock()
+
+	u, sess, trPath := sp.routerContextUsageWithPath(a, window)
+	var claudeCfg claudeSettings
+	if kind == "claude" && u.CacheTTL <= 0 && sp.s != nil {
+		claudeCfg = sp.s.readClaudeSettings()
+	}
+	policy := idleColdCachePolicyForSession(kind, u, claudeCfg)
+	sp.mu.Lock()
+	sp.routerUsage = u
+	if (!launched.IsZero() && now.Sub(launched) < policy.ttl) ||
+		!shouldRotateIdleColdCache(kind, u, at, idleDur, claudeCfg) ||
+		sp.st.Settings.Paused || sp.hubUpdating || sp.handover != nil || sp.dream != nil || sp.routerLaunching {
+		sp.mu.Unlock()
+		return false
+	}
+	sp.mu.Unlock()
+
+	sp.writeMessages()
+	ref := ""
+	if sess != "" && sp.s != nil {
+		e := &Ended{
+			Kind:      kind,
+			Cwd:       sp.routerDir(),
+			Name:      routerName,
+			Session:   sess,
+			Reason:    "idle_cold_cache",
+			Unflushed: true,
+			Ended:     now,
+			Title:     "Collie · 缓存过期轻量轮换（" + now.Format("01-02 15:04") + "）",
+		}
+		sp.s.remember(e)
+		ref = "h:" + e.ID
+	}
+	var prevPtr *routerUnflushedPrev
+	if trPath != "" || sess != "" || ref != "" {
+		prevPtr = &routerUnflushedPrev{
+			Kind:       kind,
+			Session:    sess,
+			HistoryRef: ref,
+			Transcript: trPath,
+		}
+		sp.mu.Lock()
+		sp.routerPrevUnflushed = prevPtr
+		sp.mu.Unlock()
+	}
+	if err := sp.RestartRouter(ctx); err != nil {
+		if prevPtr != nil {
+			sp.mu.Lock()
+			if sp.routerPrevUnflushed == prevPtr {
+				sp.routerPrevUnflushed = nil
+			}
+			sp.mu.Unlock()
+		}
+		log.Printf("idle cache rotate restart: %v", err)
+		return false
+	}
+	sp.mu.Lock()
+	sp.routerUsage = ctxUsage{}
+	sp.routerIdleSince = time.Time{}
+	tokK := (u.Used + 500) / 1000
+	msg := fmt.Sprintf("Collie 空闲超过 %d 分钟且上下文较重（约 %dK tokens），已轻量切换新会话以避免缓存失效重算", int(idleDur.Minutes()), tokK)
+	if ref != "" {
+		msg += "，点此翻看之前的对话"
+	}
+	sp.addEntryLocked("event", mainThread, msg, ref, "info")
+	sp.mu.Unlock()
+	log.Printf("router idle cold-cache rotate: kind=%s idle=%s ttl=%s cache_ttl=%s used=%d min=%d (%d%%) session=%s", kind, idleDur.Round(time.Second), policy.ttl, u.CacheTTL, u.Used, policy.minTokens, u.Pct(), sess)
+	return true
 }
 
 // routerContextUsage reads the router transcript usage and backfills the
 // session id for kinds whose live agent does not report one.
 func (sp *Super) routerContextUsage(a liveAgent, window int) (u ctxUsage, sess string) {
+	u, sess, _ = sp.routerContextUsageWithPath(a, window)
+	return u, sess
+}
+
+// routerContextUsageWithPath reads the router transcript usage, backfills the
+// session id when omitted, and returns the resolved transcript file path.
+func (sp *Super) routerContextUsageWithPath(a liveAgent, window int) (u ctxUsage, sess, trPath string) {
 	kind := normalizeRouterLiveKind(a.Kind)
 	sess = a.Session
 	bridgeOrACP := isACPBridgeRouterKind(sp.s, kind)
 	if sess != "" || kind == "agy" || kind == "codex" || bridgeOrACP {
 		if path, format := sp.s.findTranscript(kind, "id", sess, a.Pane, sp.routerDir()); path != "" {
+			trPath = path
 			u = contextUsage(path, format, window)
 			if sess == "" {
 				switch kind {
@@ -223,17 +486,21 @@ func (sp *Super) routerContextUsage(a liveAgent, window int) (u ctxUsage, sess s
 			}
 		}
 	}
-	return u, sess
+	return u, sess, trPath
 }
 
 // handoverPrompt is the memory-flush instruction delivered to the router.
 func (sp *Super) handoverPrompt(u ctxUsage) string {
-	return fmt.Sprintf(`[collie] Handover. Your context window is %d%% full, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
+	sizeDesc := fmt.Sprintf("%d%% full", u.Pct())
+	if u.Used >= routerRotateMaxTokens {
+		sizeDesc = fmt.Sprintf("%d%% full (about %dK tokens)", u.Pct(), (u.Used+500)/1000)
+	}
+	return fmt.Sprintf(`[collie] Handover. Your context window is %s, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
 - instructions.md: every standing instruction or preference the human gave; merge duplicates.
 - tasks/: one file per piece of open work, saying where it stands and the next step. Move finished ones to tasks/done/.
 - notes/: what you learned that will matter later; keep notes/index.md in step.
 Keep the up-front files (instructions, notes/index.md, open tasks) under ~%d KB together.%s
-This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, u.Pct(), upFrontBudget/1024, func() string {
+This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, sizeDesc, upFrontBudget/1024, func() string {
 		if sp.legacyMemory() {
 			return "\n" + migrateNote
 		}
@@ -307,6 +574,7 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 	sp.mu.Lock()
 	sp.handover = nil
 	sp.routerUsage = ctxUsage{}
+	sp.routerPrevUnflushed = nil
 	sp.addEntryLocked("event", mainThread, "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话", "h:"+e.ID, "info")
 	sp.mu.Unlock()
 }

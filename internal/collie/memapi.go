@@ -184,7 +184,7 @@ func (sp *Super) bumpMemoryVersion(clearCache bool) {
 // isUpFrontMemPath reports whether rel (slash-separated under memory/) is
 // shown eagerly on the memory page and should carry full text in summary mode.
 func isUpFrontMemPath(rel string) bool {
-	if rel == "okr.md" || rel == "instructions.md" || rel == "notes/index.md" || rel == "messages.md" {
+	if rel == "instructions.md" || rel == "notes/index.md" || rel == "messages.md" {
 		return true
 	}
 	if strings.HasPrefix(rel, "tasks/") && !strings.HasPrefix(rel, "tasks/done/") {

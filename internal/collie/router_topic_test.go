@@ -1049,7 +1049,7 @@ function runSuite(label, appSrc) {
   const sideItems = sideHtml.match(/<button[^>]*class="th-pop-item[\s\S]*?<\/button>/g) || [];
   const topicRow = sideItems.find((h) => h.includes('data-th-pick="w1"')) || "";
   assert.ok(topicRow.includes("插件误报排查"), label + ": sidebar row shows explicit topic title: " + topicRow);
-  assert.ok(topicRow.includes('data-th-active="1"') && topicRow.includes("2 个在跑"), label + ": sidebar row counts both Worker.Topic workers as 2 个在跑: " + topicRow);
+  assert.ok(topicRow.includes('data-th-active="1"') && !topicRow.includes("2 个在跑") && !topicRow.includes("th-pop-meta"), label + ": sidebar row marks active topic without redundant 3rd-line worker count: " + topicRow);
 
   const wtMap = T.computeWorkerThreadMap(wkInfo, wkEntries);
   assert.equal(wtMap.get("wk-alpha")?.rootId, "w1", label + ": explicit Worker.Topic beats accidental text mention in unrelated thread");

@@ -128,9 +128,9 @@
         const key = seg.segKey || t.id;
         if (seg.status === "active") {
           nextActive.add(key);
-        } else if (st.activeTurnIds.has(key) || st.activeTurnIds.has(t.id)) {
+        } else if (st.activeTurnIds.has(key) || (t.status === "done" && key === t.id && st.activeTurnIds.has(t.id))) {
           // Active -> Done transition: keep open silently if the user manually inspected it.
-          if (st.pinnedTurnIds.has(key) || st.pinnedTurnIds.has(t.id)) {
+          if (st.pinnedTurnIds.has(key) || (t.status === "done" && key === t.id && st.pinnedTurnIds.has(t.id))) {
             st.openTurnIds.add(key);
             st.closedTurnIds.delete(key);
           } else {
@@ -160,7 +160,7 @@
       const parts = [turn.id, turn.status, segSig, turn.user ? `${turn.user.index}:${turn.user.msg.text || ""}` : ""];
       for (const it of turn.rawItems) {
         const m = it.msg;
-        parts.push(`${it.index}:${m.kind}:${m.phase || ""}:${m.status || ""}:${m.step_id || ""}:${m.name || ""}:${m.error ? 1 : 0}:${m.truncated ? 1 : 0}:${m.duration_ms || 0}:${(m.text || "").length}:${(m.output || "").length}:${(m.diff || "").length}`);
+        parts.push(`${it.index}:${m.kind}:${m.phase || ""}:${m.status || ""}:${m.step_id || ""}:${m.name || ""}:${m.error ? 1 : 0}:${m.truncated ? 1 : 0}:${m.duration_ms || 0}:${(m.text || "").length}:${(m.input || "").length}:${(m.detail || "").length}:${(m.summary || "").length}:${(m.output || "").length}:${(m.diff || "").length}`);
       }
       return parts.join("|");
     } catch {
@@ -199,17 +199,7 @@
     const s = rounded % 60;
     return `${m}m ${s < 10 ? "0" : ""}${s}s`;
   }
-  function tlFormatCompactDurMs(ms) {
-    const n = Number(ms);
-    if (!Number.isFinite(n) || n < 50) return "";
-    const sec = n / 1000;
-    if (sec < 10) return sec.toFixed(1) + "s";
-    const rounded = Math.round(sec);
-    if (rounded < 60) return rounded + "s";
-    const m = Math.floor(rounded / 60);
-    const s = rounded % 60;
-    return `${m}m ${s < 10 ? "0" : ""}${s}s`;
-  }
+  function tlFormatCompactDurMs(ms) { return tlFormatDurMs(ms); }
   function tlFormatRunningMs(ms) {
     const sec = Math.max(0.1, Number(ms) / 1000);
     if (sec < 60) return sec.toFixed(1) + "s";
@@ -822,7 +812,7 @@
 
       const anchorAttr = anchorKey ? ` data-anchor-key="${esc(anchorKey)}"` : "";
       return `<div class="tl-capsule is-done${isOpen ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
-        + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isOpen ? "true" : "false"}">`
+        + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(summaryText)}">`
         + `<span class="tl-cap-ico" aria-hidden="true">${tlDoneCheckSvg()}</span>`
         + `<span class="tl-cap-main"><span class="tl-cap-summary" title="${esc(summaryText)}">${esc(summaryText)}</span>${warnHtml}</span>`
         + `<span class="tl-cap-right">${tlChevronSvg()}</span>`
@@ -832,9 +822,6 @@
         + `</div>`;
     }
 
-    // Active segment: cardless live capsule showing the concrete latest command/file on a single row.
-    // While waiting on background tasks (segWaiting), keep the rail expanded by default (unless
-    // manually collapsed) and never stamp it done until the worker truly settles into idle/done.
     const isExpanded = segWaiting
       ? !tlState.closedTurnIds.has(segKey)
       : (tlState.openTurnIds.has(segKey) || (!foldEnabled && !tlState.closedTurnIds.has(segKey)));
@@ -903,9 +890,10 @@
     const grouped = tlGroupConsecutiveSteps(steps);
     const railInnerHtml = grouped.map((s) => renderTlStep(s, tlState)).join("");
 
+    const headTitle = liveHead?.fullTitle || liveHead?.target || phasePhrase;
     const anchorAttr = anchorKey ? ` data-anchor-key="${esc(anchorKey)}"` : "";
     return `<div class="tl-capsule is-live${segWaiting ? " is-waiting" : ""}${isExpanded ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
-      + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isExpanded ? "true" : "false"}">`
+      + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isExpanded ? "true" : "false"}"${headTitle ? ` title="${esc(headTitle)}"` : ""}>`
       + `<span class="tl-cap-ico" aria-hidden="true"><span class="tl-spin"></span></span>`
       + `<span class="tl-cap-main"><span class="shimmer-phrase">${esc(phasePhrase)}</span>${liveSummaryHtml}${warnHtml}</span>`
       + `<span class="tl-cap-right">${durHtml}${tlChevronSvg()}</span>`
@@ -1228,7 +1216,6 @@
     if (el.id === "wd-thread") {
       el._awaitingLoad = false;
       el.classList?.remove?.("is-switching-load");
-      syncWdStartupStage(el, false);
     }
     const note = esc(tx("detail.fallbackShell", "普通终端，这里显示终端输出"));
     el._sig = "";
@@ -1236,6 +1223,7 @@
     el._tailRawSig = "";
     el._tailCacheKey = "";
     el._renderedCacheKey = "";
+    if (el.id === "wd-thread") el._renderedWorkerKey = activeWorkerKey || "";
     el._blocks = null;
     el._last = null;
     el._lazyRuns = null;
@@ -1289,7 +1277,6 @@
       sig = `startup-delayed:${rawTask}|${kickerSig}|${delayedLabel}|${btnLabel}|${hasTerm ? "1" : "0"}`;
     }
     el._startupBriefAutoExpanded = !!(briefHtml && el._taskBriefManualState == null && briefHtml.includes("is-startup-open"));
-    syncWdStartupStage(el, !(isDelayed && hasTerm));
     if (el._sig === sig) {
       if (isDelayed && hasTerm && el._startupTermMounted) {
         const pre = el.querySelector?.(".wd-startup-term");
@@ -1314,6 +1301,7 @@
     el._tailRawSig = "";
     el._tailCacheKey = "";
     el._renderedCacheKey = "";
+    if (el.id === "wd-thread") el._renderedWorkerKey = activeWorkerKey || "";
     el._blocks = null;
     el._last = null;
     el._lazyRuns = null;
@@ -1393,9 +1381,14 @@
       if (pre && pre.textContent !== norm.tail) pre.textContent = norm.tail;
       if (meta && meta.textContent !== norm.meta) meta.textContent = norm.meta;
       box.hidden = false;
+      syncTlLiveWhisper(th, l.tail);
       if (wasHidden) stick(th, was);
+      if (th._msgs?.length && typeof th._redraw === "function" && (th._lastLiveWorking === false || !!th._lastLiveWaiting)) {
+        queueMicrotask(() => { if (current && curMode() === "chat") th._redraw?.(); });
+      }
       return;
     }
+    const nextWaiting = l.status === "waiting";
     let html = "";
     if (l.status === "blocked" && l.approval) {
       const v = find(current);
@@ -1409,6 +1402,9 @@
     const changed = nextHidden !== wasHidden || (htmlChanged && !!html && wasHidden);
     box.hidden = nextHidden;
     if (changed) stick(th, was);
+    if (th._msgs?.length && typeof th._redraw === "function" && (!!th._lastLiveWorking || !!th._lastLiveWaiting !== nextWaiting)) {
+      queueMicrotask(() => { if (current && curMode() === "chat") th._redraw?.(); });
+    }
   }
 
   let _askPatchTpl = null;
@@ -1680,20 +1676,12 @@
     return { q: blocks[last].text, blocks: blocks.filter((_, k) => k !== last) };
   }
 
-  // #t17134: login/auth-shaped cards get a restrained bottom hint (signed-out
-  // engine or service missing proxy inheritance); ordinary approval cards never
-  // match. #t17158: the hint hosts a one-click retry via the existing
-  // POST /api/super/router/restart through the global [data-act] delegation,
-  // covering both #live and #super-thread to relaunch the stuck login process.
   const LOGIN_AUTH_CARD_RE = /(not\s+(?:signed|logged)\s+in|signed\s*out|logged\s*out|please\s+(?:sign|log)\s*in|\bsign[-\s]?in(?:\b|$)|\blog[-\s]?in(?:\b|$)|login\s+required|login\s+method|select\s+login|choose\s+(?:a\s+)?login|oauth|unauthori[sz]ed|authentication\s+required|session\s+(?:has\s+)?expired|token\s+expired|invalid\s+(?:api[ -]?key|credentials?|token)|登录|登陆|未登录|请登录|重新登录|登录(?:已)?(?:过期|失效|超时)|选择登录|登录方式|扫码登录|授权登录|鉴权|身份认证|认证(?:失败|过期|失效))/i;
   function loginAuthCardMatches(text) {
     return !!text && LOGIN_AUTH_CARD_RE.test(String(text));
   }
   function loginAuthHintHTML(cardText) {
     if (!loginAuthCardMatches(cardText)) return "";
-    // tx() returns the template with the {cmd} placeholder intact when no vars
-    // are passed; esc() leaves braces untouched, then we inject the one trusted
-    // command chip as markup.
     const tpl = tx("collie.askLoginProxyHint", "未登录该引擎或后台未继承代理？可点左上角切换其他引擎，或在终端运行 {cmd}");
     const sentence = esc(tpl).replace("{cmd}", '<code class="ask-login-cmd">collie service sync-env</code>');
     const retryBtn = `<button type="button" class="ask-login-retry" data-act="login-retry"><svg class="ask-login-retry-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="ask-login-retry-label">${esc(tx("collie.askLoginRetry", "我已登录，重试"))}</span></button>`;
@@ -1754,13 +1742,7 @@
   // A file path in a message: ~/… or /…, ending in a name with an extension.
   // It runs on escaped text, so it never meets a raw quote or tag.
   const FILE_RE = /(^|[\s`(（：，、；>;])((?:~|\/)[\w.\-+@%~\/]*\/[\w.\-+@%~]+\.[A-Za-z0-9]{1,8})(?![\w\/])/g;
-  // Local system, daemon, socket, binary, key, and temp file extensions that
-  // frequently appear in shell commands (e.g. launchctl .../com.collie.node.plist)
-  // and must stay plain copyable text rather than clickable <a> links/chips.
   const NON_LINK_LOCAL_EXT_RE = /\.(?:plist|service|socket|timer|target|mount|path|slice|scope|sock|pid|lock|lck|dylib|so|dll|exe|dmg|pkg|deb|rpm|app|bin|o|a|class|pyc|pyo|wasm|mobileconfig|provisionprofile|xcodeproj|xcworkspace|pbxproj|icns|ttf|otf|woff2?|eot|pem|key|crt|cer|der|p12|pfx|keystore|jks|sqlite|sqlite3|db|db-shm|db-wal|swp|swo|bak|tmp)$/i;
-  // Local file extensions that are NOT valid ICANN DNS TLDs; guards URL
-  // linkifiers from turning file-like hostnames (e.g. http://com.collie.node.plist)
-  // into external links while keeping valid TLDs (.pl, .dev, .io, .sh, .local, etc.).
   const NON_URL_HOST_EXT_RE = /\.(?:plist|service|socket|timer|target|mount|slice|scope|sock|pid|lock|lck|dylib|dll|exe|dmg|pkg|deb|rpm|bin|pyc|pyo|wasm|mobileconfig|xcodeproj|xcworkspace|pbxproj|icns|ttf|otf|woff2?|eot|pem|crt|cer|der|p12|pfx|keystore|jks|sqlite|sqlite3|swp|swo|bak|tmp|jsonl|yaml|yml|toml|conf|cfg|ini|env|txt|pdf|docx?|xlsx?|pptx?|csv|tsv|xml|html?|css|scss|less|tsx|jsx|mjs|cjs|cpp|hpp|java|swift|kt|vue|svelte|diff|patch|log|png|jpe?g|gif|webp|svg|bmp|ico|mp4|webm|m4v|tar|gz|tgz|bz2|xz|7z|rar)$/i;
   function isNonLinkLocalPath(rawPath) {
     const p = String(rawPath || "").trim();

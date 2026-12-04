@@ -1,4 +1,3 @@
-/* ─── Floating White-Paper「小本本」&「话题线」(minimalist white-paper card, unified left-biased --notes-reserve, compositor open/close & isolated 0fr->1fr expand motion) ─── */
 .notes-scrim {
   display: none; position: fixed; inset: 0; z-index: 44;
   background: rgba(10, 10, 12, .32);
@@ -43,6 +42,7 @@
 }
 .notepane.is-expanded {
   width: var(--notes-w);
+  max-height: min(78vh, 720px);
   box-shadow: var(--np-shadow-exp);
   border-color: var(--line-2);
 }
@@ -50,29 +50,28 @@
   flex: 1; min-height: 0;
   overflow-y: auto; overflow-x: hidden;
   overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 5px 13px 11px;
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
   opacity: 1; transform: translateY(0);
 }
-.np-body:hover { scrollbar-color: var(--line-2) transparent; }
+.np-body:hover { scrollbar-color: var(--scroll-thumb) transparent; }
 .notepane.is-hidden .np-body { opacity: 0; transform: translateY(-2px); }
 @media (prefers-reduced-motion: no-preference) {
   /* Restrained 130ms compositor enter ONLY for the first-group panel when switching 进行中 <-> 话题 */
   .np-sec-panel.is-mode-entering {
     animation: np-mode-enter 130ms ease-out;
   }
-  /* Pure GPU compositor handoff synced with right-drawer glide (240ms cubic-bezier(.22, 1, .36, 1), #t13038):
-     brisk soft-yield exit so incoming drawer never clips over an opaque card, and choreographed 75ms baton-return on drawer close. */
   .notepane {
     will-change: transform, opacity;
     transition:
-      opacity 115ms ease-out,
-      transform 170ms cubic-bezier(.22, 1, .36, 1),
-      visibility 0ms linear 170ms;
+      opacity 95ms ease-out,
+      transform 150ms cubic-bezier(.22, 1, .36, 1),
+      visibility 0ms linear 150ms;
   }
   .notepane .np-body {
-    transition: opacity 105ms ease-out, transform 140ms ease-out;
+    transition: opacity 85ms ease-out, transform 120ms ease-out;
   }
   .notepane:not(.is-hidden) {
     transition:
@@ -95,6 +94,32 @@
     transition:
       opacity 200ms cubic-bezier(.22, 1, .36, 1) 85ms,
       transform 220ms cubic-bezier(.22, 1, .36, 1) 85ms;
+  }
+}
+@media (min-width: 1360px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .notepane:not(.is-hidden) {
+    transition:
+      opacity 220ms cubic-bezier(.22, 1, .36, 1) 40ms,
+      transform 240ms cubic-bezier(.22, 1, .36, 1) 30ms,
+      max-height 220ms cubic-bezier(.32, .72, 0, 1),
+      border-color 180ms ease,
+      visibility 0ms;
+  }
+  .notepane.is-expanded:not(.is-hidden) {
+    transition:
+      opacity 220ms cubic-bezier(.22, 1, .36, 1) 40ms,
+      transform 240ms cubic-bezier(.22, 1, .36, 1) 30ms,
+      max-height 280ms cubic-bezier(.22, 1, .36, 1),
+      border-color 180ms ease,
+      visibility 0ms;
+  }
+  .notepane.is-handoff-in:not(.is-hidden) {
+    transition:
+      opacity 220ms cubic-bezier(.22, 1, .36, 1) 75ms,
+      transform 240ms cubic-bezier(.22, 1, .36, 1) 75ms,
+      max-height 220ms cubic-bezier(.32, .72, 0, 1),
+      border-color 180ms ease,
+      visibility 0ms;
   }
 }
 @keyframes np-mode-enter {
@@ -170,16 +195,16 @@
 
 /* Restrained inline slash switcher inside the first section heading: 进行中 / 话题 */
 .np-slash-tabs {
-  display: inline-flex; align-items: center; gap: 5px;
-  min-width: 0; flex: 0 1 auto;
+  display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 3px;
+  min-width: 0; flex: 0 0 auto; white-space: nowrap;
   user-select: none;
 }
 .np-slash-tab {
-  position: relative; display: inline-flex; align-items: center; gap: 4px;
+  position: relative; display: inline-flex; align-items: center; gap: 3.5px;
   padding: 2px 0; margin: -2px 0; border: 0; border-radius: 4px;
   background: transparent;
   font-family: inherit; font-size: 10.5px; font-weight: 450; line-height: 1.3;
-  letter-spacing: .04em; color: var(--fg-3);
+  letter-spacing: .01em; color: var(--fg-3);
   cursor: pointer; white-space: nowrap;
   transition: color 130ms ease-out;
 }
@@ -252,30 +277,28 @@
 
 /* Notebook sections (static spacing eliminates P1-2 padding/margin transition CLS & repaints) */
 .np-sec, .np-sec-panel { min-width: 0; }
+.np-sec[hidden] { display: none !important; }
 .np-sec + .np-sec { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
-.np-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; min-width: 0; }
-.np-sec-title { margin: 0; font-size: 10px; font-weight: 600; letter-spacing: .05em; color: var(--fg-3); display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; }
+.np-sec-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 4px; margin-bottom: 3px; min-width: 0; }
+.np-sec-title { margin: 0; font-size: 10px; font-weight: 600; letter-spacing: .05em; color: var(--fg-3); display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; white-space: nowrap; }
 .np-sec-count { font-size: 10px; font-weight: 400; line-height: 1.3; font-variant-numeric: tabular-nums; color: var(--fg-3); opacity: .75; white-space: nowrap; }
-.np-plan-head-acts { display: inline-flex; align-items: center; gap: 6px; flex: none; }
-.np-text-toggle {
-  flex: none; border: 0; border-radius: 4px; padding: 1px 2px; margin: -1px -2px;
-  background: transparent; font-family: inherit; font-size: 10.5px; font-weight: 500;
-  line-height: 1.4; color: var(--fg-3); white-space: nowrap; cursor: pointer;
-  transition: color 120ms ease;
+.np-sec-acts {
+  display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: nowrap; gap: 5px;
+  flex: 0 1 auto; min-width: 0;
 }
-.np-text-toggle:hover { color: var(--fg); }
-.np-text-toggle:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 42%, transparent); outline-offset: 2px; color: var(--fg); }
-.np-text-toggle[hidden] { display: none !important; }
 .np-more-pill {
-  flex: none; border: 0; border-radius: 999px; padding: 1px 6px;
+  flex: none; border: 0; border-radius: 999px; padding: 1px 5px;
   background: var(--bg-2); color: var(--fg-3); font-size: 10.5px; font-weight: 500;
-  font-variant-numeric: tabular-nums; line-height: 1.45; cursor: pointer;
+  font-variant-numeric: tabular-nums; line-height: 1.45; white-space: nowrap; cursor: pointer;
   opacity: 1; transform: scale(1);
   transition: opacity 150ms ease, transform 180ms cubic-bezier(.22, 1, .36, 1), background .12s, color .12s;
 }
 .np-more-pill:hover { background: var(--bg-3); color: var(--fg); }
 .np-more-pill[hidden] { display: none !important; }
 .notepane.is-expanded .np-more-pill { opacity: 0; transform: scale(.86); pointer-events: none; }
+.np-sec-acts > .np-more-pill { max-inline-size: 96px; overflow: hidden; }
+.notepane.is-expanded .np-sec-acts > .np-more-pill { max-inline-size: 0; padding-inline: 0; }
+.notepane.is-expanded .np-sec-acts > .np-th-bar:not([hidden]) ~ .np-more-pill:not([hidden]) { margin-inline-start: -5px; }
 
 .np-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; }
 .np-list > li:not(.np-fold-more) { min-width: 0; max-width: 100%; }
@@ -309,8 +332,7 @@
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
-/* Scheme A inline light 「规划中」 sub-section inside 「进行中」 panel (1px hairline + 8px micro-marks + 0fr->1fr fold) */
-.np-plan-subsec { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); min-width: 0; }
+/* Standalone persistent 「目标 / Goals」 section (frameless 8px micro-marks + 1–2 compact core rows + O -> KR expand tree) */
 .np-plan-row {
   display: block;
   width: calc(100% + 12px); max-width: calc(100% + 12px); min-width: 0; margin: 0 -6px; padding: 4px 6px;
@@ -362,13 +384,19 @@
 .np-okr-group { min-width: 0; }
 .np-okr-group + .np-okr-group { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line); }
 .np-okr-obj {
-  margin: 0 0 2px; padding: 0;
+  margin: 0 0 2px; padding: 0; min-width: 0;
   font-size: 11px; font-weight: 600; line-height: 1.4; letter-spacing: -.01em; color: var(--fg-2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .np-plan-tree.is-entering { animation: np-mode-enter 140ms ease-out; }
+.np-okr-obj-btn {
+  display: block; width: calc(100% + 12px); max-width: calc(100% + 12px); min-width: 0;
+  margin: 0 -6px; padding: 2px 6px; border: 0; border-radius: 6px; background: transparent;
+  font: inherit; letter-spacing: inherit; color: inherit; text-align: left; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background .12s, color .12s;
 }
+.np-okr-obj-btn:hover { background: var(--bg-2); color: var(--fg); }
+.np-okr-obj-btn:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 42%, transparent); outline-offset: -1px; color: var(--fg); }
 .np-plan-foot {
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px;
   padding: 7px 0 1px; margin-top: 6px; border-top: 1px solid var(--line);
@@ -417,37 +445,26 @@
 }
 .notepane.is-expanded .np-timer-freq { opacity: 1; }
 
-/* Docked-sidebar viewports (> 1000px, desktop + iPad landscape): promote chat containers so
-   GPU rAF glides work smoothly for sidebar collapse/expand, docked drawers, and wide notes
-   without WebKit/Blink PrePaint or scroll-layer desync. */
 @media (min-width: 1001px) {
   #v-collie .viewer.chatbg {
-    will-change: scroll-position, transform;
-    transform: translate3d(0, 0, 0);
+    will-change: scroll-position;
   }
-  #v-collie .thread,
-  #v-collie .working-row,
-  #v-collie .composer {
+  .app:is(.is-side-opening, .is-side-closing, .is-drawer-opening, .is-drawer-widening, .is-drawer-narrowing) #v-collie .viewer.chatbg,
+  .app:is(.is-side-opening, .is-side-closing, .is-drawer-opening, .is-drawer-widening, .is-drawer-narrowing) #v-collie .composer,
+  #v-collie.is-collie-gliding .thread,
+  #v-collie.is-collie-gliding .working-row,
+  #v-collie.is-collie-gliding .composer {
     will-change: transform;
-    transform: translate3d(0, 0, 0);
   }
 }
-/* Wide desktop (>= 1360px): unified left-biased optical center when floating side card is open
-   (across ALL desktop widths including >= 1664px / 1920px). Uses persistent will-change: transform
-   without CSS transition: transform so Blink never triggers 40k-node PrePaint invalidation;
-   smooth 60 FPS open/close glide is driven by lightweight rAF matrix updates in app.js. */
+@supports (-webkit-touch-callout: none) {
+  /* Prevent iPadOS/iOS WebKit stale composited scroll clip & flex height drift after composer/keyboard shrink. */
+  #v-collie .viewer.chatbg { contain: style; will-change: auto; }
+  #v-collie .composer { contain: style; }
+}
 @media (min-width: 1360px) and (hover: hover) and (pointer: fine) {
   #v-collie {
     --notes-reserve: calc(var(--notes-w) + var(--notes-gap));
-    --notes-canvas: calc(100vw - var(--side-w));
-    --notes-free: calc((var(--notes-canvas) - var(--col)) / 2);
-    --notes-shift-abs: min(
-      calc(var(--notes-reserve) / 2),
-      max(0px, calc(var(--notes-free) - 20px))
-    );
-    --notes-shift: calc(-1 * var(--notes-shift-abs));
-    --col-left: max(20px, calc(var(--notes-free) - var(--notes-shift-abs)));
-    --col-right: calc(var(--col-left) + var(--col));
     /* Viewport-right anchor independent of --side-w so left-sidebar expand/collapse keeps #notes-pane rock-solid (dx=0, dy=0). */
     --np-ref-side: clamp(268px, calc(108px + 16vw), 300px);
     --np-ref-canvas: calc(100vw - var(--np-ref-side));
@@ -465,6 +482,25 @@
       )
     );
   }
+  #v-collie :is(#super-thread, #super-working, #super-composer) {
+    --side-w: clamp(268px, calc(108px + 16vw), 300px);
+    --notes-canvas: calc(100vw - var(--side-w));
+    --notes-free: calc((var(--notes-canvas) - var(--col)) / 2);
+    --notes-shift-abs: min(
+      calc(var(--notes-reserve) / 2),
+      max(0px, calc(var(--notes-free) - 20px))
+    );
+    --notes-shift: calc(-1 * var(--notes-shift-abs));
+  }
+  @supports (width: round(nearest, 1px, 1px)) {
+    #v-collie :is(#super-thread, #super-working, #super-composer) {
+      --notes-shift: round(nearest, calc(-1 * var(--notes-shift-abs)), 1px);
+    }
+  }
+  .app.side-collapsed:not(.is-side-closing) :is(#super-thread, #super-working, #super-composer),
+  .app.side-collapsed:not(.is-side-closing) #v-collie :is(#super-thread, #super-working, #super-composer) {
+    --side-w: 54px;
+  }
   #v-collie.has-notes #crew {
     margin-right: calc(var(--notes-right) + var(--notes-w) + 16px);
   }
@@ -472,6 +508,9 @@
   #v-collie.has-notes .working-row,
   #v-collie.has-notes .composer {
     transform: translate3d(var(--notes-shift), 0, 0);
+  }
+  #v-collie.has-notes:not(.is-collie-gliding) .thread {
+    transform: translateX(var(--notes-shift));
   }
 }
 /* Instant steady-state snap when returning to #/collie from another route (zero replay flicker) */
@@ -489,8 +528,6 @@
 /* Narrow desktop & tablet (< 1360px): plus touch tablets including 13" iPad 1366x1024;
    auto-yields floating card; opens on demand as unified slide-in sheet (#t21025) */
 @media (max-width: 1359px), (hover: none), (pointer: coarse) {
-  /* Lift #v-collie out of layout containment while the overlay sheet or its closing scrim is active
-     so position:fixed .notes-scrim and .notepane cover the entire viewport including the left sidebar. */
   #v-collie.has-notes:not(.is-parked),
   #v-collie.is-notes-closing:not(.is-parked) {
     contain: style;
@@ -534,8 +571,9 @@
   .notepane.is-expanded .np-body { padding: 12px 16px 20px; }
   .notepane .np-sec-title { font-size: 11px; }
   .notepane .np-list { gap: 2px; }
-  .notepane .np-th-bar { margin: -2px 0 2px; }
-  .notepane .np-th-read-all { font-size: 11.5px; min-block-size: 24px; padding: 0 2px; margin: 0; }
+  .notepane .np-sec-head { gap: 8px; }
+  .notepane .np-th-bar { margin: 0; }
+  .notepane .np-th-read-all { font-size: 11.5px; padding: 4px 0; margin: -4px 0; }
   .notepane .th-pop-item { padding: 6px 8px; }
   .notepane .th-pop-main { align-items: start; }
   .notepane .th-pop-dot { margin-top: 7px; }
@@ -551,9 +589,8 @@
   .notepane .np-item,
   .notepane .np-file,
   .notepane .np-plan-row { padding: 6px 8px; }
-  .notepane .np-plan-subsec { margin-top: 10px; padding-top: 10px; }
+  .notepane .np-sec + .np-sec { margin-top: 10px; padding-top: 10px; }
   .notepane .np-sec-count { font-size: 11px; }
-  .notepane .np-text-toggle { min-block-size: 26px; font-size: 11.5px; padding: 0 3px; margin: 0 -3px; }
   .notepane .np-plan-main { align-items: start; }
   .notepane .np-plan-mark { margin-top: 5px; }
   .notepane .np-plan-title { font-size: 13px; line-height: 1.45; letter-spacing: 0; }
@@ -567,6 +604,7 @@
   }
   .notepane .np-okr-group + .np-okr-group { margin-top: 10px; padding-top: 9px; }
   .notepane .np-okr-obj { font-size: 12px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; margin-bottom: 3px; }
+  .notepane .np-okr-obj-btn { white-space: normal; overflow-wrap: anywhere; padding: 3px 6px; }
   .notepane .np-plan-src-link { font-size: 11.5px; min-block-size: 26px; }
   .notepane .np-item-main { align-items: start; }
   .notepane .np-dot { margin-top: 7px; }
@@ -666,8 +704,10 @@
   .notepane .np-act-btn { min-inline-size: 30px; min-block-size: 30px; width: 30px; height: 30px; border-radius: 8px; }
   .notepane .np-act-btn svg { width: 16px; height: 16px; stroke-width: 1.7; }
   .notepane .np-slash-tab { min-block-size: 28px; padding: 4px 2px; margin: -4px -2px; }
+  .notepane .np-th-read-all { padding: 6px 0; margin: -6px 0; }
   .notepane .np-body,
   .notepane.is-expanded .np-body {
+    scrollbar-gutter: auto;
     padding: 10px max(16px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left, 0px));
   }
   .notepane .np-item-title, .notepane .np-file-title { font-size: 13px; line-height: 1.45; }
@@ -693,7 +733,6 @@
 }
 @media (max-width: 760px) and (pointer: coarse) {
   .notepane .np-act-btn { min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; }
-  .notepane .np-text-toggle,
   .notepane .np-plan-src-link { min-block-size: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -701,7 +740,7 @@
   .np-handle-pill, .np-sec-panel.is-mode-entering, .np-slash-tab,
   #v-collie .thread, #v-collie .working-row, #v-collie .composer,
   .np-fold, .np-fold > .np-fold-inner, .np-more-pill, .np-timer-freq, .notes-scrim,
-  .np-plan-tree.is-entering, .np-text-toggle, .np-plan-row, .np-plan-src-link {
+  .np-plan-row, .np-okr-obj-btn, .np-plan-src-link {
     transition: none !important;
     animation: none !important;
   }

@@ -752,6 +752,91 @@ details[open] > summary .chev { rotate: 180deg; }
   text-align: center;
 }
 
+/* Quiet borderless fallback disclosure for port-forwarding / copy-command paths */
+.fallback-details {
+  margin-top: 4px;
+  min-width: 0;
+}
+.fallback-summary {
+  color: var(--fg-3);
+}
+.fallback-summary:hover {
+  color: var(--fg);
+}
+.fallback-panel {
+  margin-top: 8px;
+  padding: 12px 2px 2px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  text-align: left;
+  min-width: 0;
+}
+.fallback-desc {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.55;
+  color: var(--fg-2);
+}
+.fallback-preview {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font: 0.72rem/1.45 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: all;
+}
+.fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+.fallback-actions .btn {
+  width: auto;
+  flex: 1 1 132px;
+  min-width: 0;
+  min-block-size: max(36px, var(--target-size));
+  padding: 7px 11px;
+  font-size: 0.78125rem;
+}
+.fallback-actions .btn svg { width: 13.5px; height: 13.5px; }
+.fallback-actions .btn.is-cmd {
+  border-color: var(--line-2);
+  background: var(--surface-2);
+  color: var(--fg);
+  font-weight: 540;
+}
+.fallback-actions .btn.is-cmd:hover:not(:disabled) {
+  background: var(--surface-3);
+}
+.fallback-actions .btn.is-cmd.done {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  background: color-mix(in srgb, var(--ok) 7%, transparent);
+}
+.fallback-custom-link {
+  align-self: flex-start;
+  border: 0;
+  padding: 2px 0;
+  min-block-size: 28px;
+  background: transparent;
+  color: var(--fg-2);
+  font: 500 0.76rem/1.45 var(--sans);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--line-2);
+  cursor: pointer;
+  transition: color .14s ease, text-decoration-color .14s ease;
+}
+.fallback-custom-link:hover { color: var(--fg); text-decoration-color: var(--fg); }
+
 .addr-panel {
   margin-top: 10px;
   padding: 6px;
@@ -1460,7 +1545,7 @@ footer {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .btn, .btn .arrow-ic, .ctrl, .nav-link, .addr-summary, .tech-summary, .chev, .addr-opt, .radio-dot, .radio-dot::after, .text-input, .save-btn, .clear-custom-btn, .pwa-quick-btn, .join-toast, .join-toast-x {
+  .btn, .btn .arrow-ic, .ctrl, .nav-link, .addr-summary, .tech-summary, .chev, .addr-opt, .radio-dot, .radio-dot::after, .text-input, .save-btn, .clear-custom-btn, .pwa-quick-btn, .fallback-custom-link, .join-toast, .join-toast-x {
     transition: none;
   }
 }
@@ -1512,6 +1597,7 @@ footer {
   .install-cmd { flex: none; width: 100%; }
   .copy-cmd-btn { width: 100%; min-block-size: 38px; }
   .probe-actions .btn { flex-basis: 100%; }
+  .fallback-actions .btn { flex-basis: 100%; }
 }
 </style>
 </head>
@@ -1699,11 +1785,41 @@ footer {
             </button>
             <p class="pwa-hint" id="pwa-hint" hidden></p>
           </div>
+
+          <!-- Quiet borderless fallback for port-forwarding / failed jump / copy-command -->
+          <details class="fallback-details" id="fallback-details">
+            <summary class="addr-summary fallback-summary" id="fallback-summary">
+              <span id="fallback-summary-text" data-i18n="fallback_toggle">Didn't open / using port forwarding?</span>
+              <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </summary>
+            <div class="fallback-panel">
+              <p class="fallback-desc" id="fallback-desc" data-i18n="fallback_desc">Using SSH/IDE port forwarding (e.g. 127.0.0.1:17790) or a remote address? Send the command below directly to your Collie, or copy the invite link / code.</p>
+              <p class="fallback-preview" id="fallback-prompt-preview"></p>
+              <div class="fallback-actions">
+                <button type="button" class="btn secondary is-cmd" id="copy-prompt-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="copy-prompt-text" data-i18n="copy_prompt">Copy command for Collie</span>
+                </button>
+                <button type="button" class="btn secondary" id="copy-link-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="copy-link-text" data-i18n="copy_link">Copy invite link</span>
+                </button>
+                <button type="button" class="btn secondary" id="fallback-copy-code-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="fallback-copy-code-text" data-i18n="copy_code">Copy invite code</span>
+                </button>
+              </div>
+              <button type="button" class="fallback-custom-link" id="fallback-custom-btn" data-i18n="fallback_set_addr">Set forwarded / custom Collie URL →</button>
+            </div>
+          </details>
         </form>
 
         <!-- Inline recovery guide: revealed in place only when no local Collie
              probe succeeds. The page never navigates to a dead loopback URL;
-             users get install / remote-address / explicit-fallback exits. -->
+             users get port-forward/remote, install, and explicit-fallback exits. -->
         <div class="probe-guide" id="probe-guide" role="region" aria-labelledby="probe-guide-title" hidden>
           <div class="probe-guide-head">
             <span class="probe-guide-icon" aria-hidden="true">
@@ -1718,7 +1834,33 @@ footer {
 
           <ol class="probe-options">
             <li class="probe-opt">
-              <h3 data-i18n="probe_install_title">1 · Install Collie on this computer</h3>
+              <h3 data-i18n="probe_remote_title">1 · Using SSH / IDE port forwarding or a remote Collie</h3>
+              <p data-i18n="probe_remote_desc">Copy a command to send directly to your Collie, copy the invite code/link, or enter your forwarded/remote URL (e.g. http://127.0.0.1:17790).</p>
+              <div class="probe-actions">
+                <button type="button" class="btn secondary probe-inline-btn" id="probe-copy-prompt-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="probe-copy-prompt-text" data-i18n="copy_prompt">Copy command for Collie</span>
+                </button>
+                <button type="button" class="btn secondary probe-inline-btn" id="probe-copy-code-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="probe-copy-code-text" data-i18n="copy_code">Copy invite code</span>
+                </button>
+                <button type="button" class="btn secondary probe-inline-btn" id="probe-copy-link-btn">
+                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                  <span id="probe-copy-link-text" data-i18n="copy_link">Copy invite link</span>
+                </button>
+                <button type="button" class="btn secondary probe-inline-btn" id="probe-custom-btn">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                  <span data-i18n="probe_use_custom">Enter forwarded / custom URL</span>
+                </button>
+              </div>
+            </li>
+
+            <li class="probe-opt">
+              <h3 data-i18n="probe_install_title">2 · Install Collie on this computer</h3>
               <p data-i18n="probe_install_desc">Copy the official one-line installer, run it in a terminal, then press the main button again.</p>
               <div class="install-cmd-row">
                 <code class="install-cmd" id="install-cmd">curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh</code>
@@ -1729,22 +1871,6 @@ footer {
                 </button>
               </div>
               <a class="probe-home-link" href="../" data-i18n="probe_home_link">Learn about Collie on the official site →</a>
-            </li>
-
-            <li class="probe-opt">
-              <h3 data-i18n="probe_remote_title">2 · Collie runs on another computer or a remote Hub</h3>
-              <p data-i18n="probe_remote_desc">Enter its LAN / Tailscale / HTTPS address, or copy the invite code and paste it into your own Collie.</p>
-              <div class="probe-actions">
-                <button type="button" class="btn secondary probe-inline-btn" id="probe-custom-btn">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-                  <span data-i18n="probe_use_custom">Enter custom Collie address</span>
-                </button>
-                <button type="button" class="btn secondary probe-inline-btn" id="probe-copy-code-btn">
-                  <svg class="ic-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                  <svg class="ic-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-                  <span id="probe-copy-code-text" data-i18n="copy_code">Copy invite code</span>
-                </button>
-              </div>
             </li>
 
             <li class="probe-opt probe-opt-fallback">
@@ -1859,9 +1985,23 @@ const COPY = {
     open_btn_mobile_open: "Open in my Collie",
     copy_code: "Copy invite code",
     copied: "Invite code copied",
-    copy_failed: "Clipboard blocked — select and copy the invite code below.",
+    copy_link: "Copy invite link",
+    link_copied: "Invite link copied",
+    copy_prompt: "Copy command for Collie",
+    prompt_copied: "Command copied",
+    prompt_tpl: (code) => `Add this Collie pal for me: ${code}`,
+    copy_failed: "Clipboard blocked — select and copy the text below.",
     mobile_copy_toast: "Code copied · Open Collie on Home Screen → Pals → Paste",
     mobile_copy_guide: "Invite code copied! Open Collie from your Home Screen → Pals → Add a pal, then tap Paste.",
+    prompt_copy_toast: "Command copied · Paste and send it directly to your Collie",
+    prompt_copy_guide: "Command copied! Switch to your Collie chat (port-forwarded, web, or chat app) and send it.",
+    link_copy_toast: "Invite link copied · Paste it in your Collie or save for later",
+    link_copy_guide: "Invite link copied! Paste it into Collie → Pals → Add a pal.",
+    fallback_toggle: "Didn't open / using port forwarding?",
+    fallback_toggle_mobile: "Copy Collie command or invite link",
+    fallback_desc: "Using SSH/IDE port forwarding (e.g. 127.0.0.1:17790) or a remote address? Send the command below directly to your Collie, or copy the invite link / code.",
+    fallback_desc_mobile: "Prefer chatting with your Collie? Copy the command below and send it directly, or copy the invite link.",
+    fallback_set_addr: "Set forwarded / custom Collie URL →",
     opens_prefix: "Opens:",
     switch_addr: "Switch",
     mobile_addr_toggle: "Enter my LAN / Tailscale URL to open directly",
@@ -1869,7 +2009,7 @@ const COPY = {
     opt_node: "Local Node Proxy",
     opt_hub: "Local Hub",
     opt_pwa: "Installed Collie App",
-    opt_custom: "Custom LAN / Tailscale URL",
+    opt_custom: "Custom / Port-forwarded URL",
     pwa_direct: "Launch Collie App directly",
     pwa_no_handler: "App not detected — use the button above or switch address.",
     hub_label: "Custom Collie URL",
@@ -1877,7 +2017,7 @@ const COPY = {
     saved_flash: "Saved",
     cleared_flash: "Cleared",
     clear_saved_addr: "Clear saved URL",
-    custom_hint: "Saved only in this browser. Press Enter or Save to apply.",
+    custom_hint: "Supports SSH/IDE port forwarding (e.g. http://127.0.0.1:17790), LAN, or Tailscale URLs. Saved only in this browser.",
     mobile_custom_hint: "Remembered in this browser so you can open your Collie directly next time.",
     target_node_name: "Local Collie",
     target_hub_name: "Local Hub",
@@ -1907,11 +2047,11 @@ const COPY = {
     probe_copy_cmd: "Copy command",
     probe_cmd_copied: "Command copied",
     probe_home_link: "Learn about Collie on the official site",
-    probe_install_title: "1 · Install Collie on this computer",
+    probe_install_title: "2 · Install Collie on this computer",
     probe_install_desc: "Copy the official one-line installer, run it in a terminal, then press the main button again.",
-    probe_remote_title: "2 · Collie runs on another computer or a remote Hub",
-    probe_remote_desc: "Enter its LAN / Tailscale / HTTPS address, or copy the invite code and paste it into your own Collie.",
-    probe_use_custom: "Enter custom Collie address",
+    probe_remote_title: "1 · Using SSH / IDE port forwarding or a remote Collie",
+    probe_remote_desc: "Copy a command to send directly to your Collie, copy the invite code/link, or enter your forwarded/remote URL (e.g. http://127.0.0.1:17790).",
+    probe_use_custom: "Enter forwarded / custom URL",
     probe_custom_focus: "Custom Collie address input opened",
     probe_fallback_title: "3 · Collie is running here but the probe may be blocked",
     probe_fallback_desc: "Some browsers block local probes from HTTPS pages. If Collie really is open on this machine, force the direct launch:",
@@ -1946,9 +2086,23 @@ const COPY = {
     open_btn_mobile_open: "在我的 Collie 中打开",
     copy_code: "复制邀请码",
     copied: "已复制邀请码",
-    copy_failed: "自动复制受限，请长按全选下方邀请码复制。",
+    copy_link: "复制邀请链接",
+    link_copied: "已复制链接",
+    copy_prompt: "复制给 Collie 的口令",
+    prompt_copied: "已复制口令",
+    prompt_tpl: (code) => `帮我加这个好狗友：${code}`,
+    copy_failed: "自动复制受限，请全选下方内容手动复制。",
     mobile_copy_toast: "已复制邀请码 · 回主屏幕打开 Collie → 狗友粘贴",
     mobile_copy_guide: "已复制邀请码！回到主屏幕打开 Collie → 狗友 → 添加狗友，点「粘贴」即可。",
+    prompt_copy_toast: "已复制口令 · 直接发给你的 Collie 即可添加",
+    prompt_copy_guide: "已复制口令！切回你的 Collie 对话框（端口转发页、网页或聊天软件）粘贴发送即可。",
+    link_copy_toast: "已复制邀请链接 · 可粘贴到 Collie 或转发给自己",
+    link_copy_guide: "已复制邀请链接！在 Collie → 狗友 → 添加狗友 中粘贴即可。",
+    fallback_toggle: "没跳过去 / 用端口转发打开 Collie？",
+    fallback_toggle_mobile: "复制给 Collie 的口令或邀请链接",
+    fallback_desc: "若通过 SSH / IDE 端口转发（如 127.0.0.1:17790）或远程地址使用 Collie，可直接把口令发给你的 Collie，或复制邀请链接 / 邀请码。",
+    fallback_desc_mobile: "也可直接复制下方口令发给你的 Collie 对话添加，或复制邀请链接备用。",
+    fallback_set_addr: "填写端口转发 / 自定义地址 →",
     opens_prefix: "将打开：",
     switch_addr: "切换地址",
     mobile_addr_toggle: "填写我的局域网 / Tailscale 地址直达",
@@ -1956,7 +2110,7 @@ const COPY = {
     opt_node: "本机代理（Node）",
     opt_hub: "本机 Hub",
     opt_pwa: "已安装的 Collie 应用",
-    opt_custom: "自定义局域网 / Tailscale 地址",
+    opt_custom: "自定义 / 端口转发地址",
     pwa_direct: "直接唤起 Collie App",
     pwa_no_handler: "未检测到已安装的 Collie 应用，可直接点击上方主按钮或切换地址。",
     hub_label: "自定义 Collie 地址",
@@ -1964,7 +2118,7 @@ const COPY = {
     saved_flash: "已保存",
     cleared_flash: "已清除",
     clear_saved_addr: "清除已记住地址",
-    custom_hint: "仅保存在当前浏览器本地，回车或点击保存生效。",
+    custom_hint: "支持 SSH/IDE 端口转发（如 http://127.0.0.1:17790）、局域网或 Tailscale 地址，仅保存在当前浏览器。",
     mobile_custom_hint: "填写后自动记住，下次点主按钮即可直接打开你的 Collie。",
     target_node_name: "本机 Collie",
     target_hub_name: "本机 Hub",
@@ -1994,11 +2148,11 @@ const COPY = {
     probe_copy_cmd: "复制命令",
     probe_cmd_copied: "命令已复制",
     probe_home_link: "前往 Collie 官网了解",
-    probe_install_title: "1 · 在这台电脑安装 Collie",
+    probe_install_title: "2 · 在这台电脑安装 Collie",
     probe_install_desc: "复制官方一键安装命令，在终端中执行，完成后再点上方主按钮。",
-    probe_remote_title: "2 · Collie 跑在远程或另一台电脑",
-    probe_remote_desc: "填写它的局域网 / Tailscale / HTTPS 地址；或复制邀请码，手动粘贴到你自己的 Collie。",
-    probe_use_custom: "填写自定义 Collie 地址",
+    probe_remote_title: "1 · 用 SSH / IDE 端口转发或远程地址打开 Collie",
+    probe_remote_desc: "可直接复制口令发给你的 Collie，或复制邀请码/邀请链接，也可填写你的端口转发/远程地址（如 http://127.0.0.1:17790）。",
+    probe_use_custom: "填写端口转发 / 自定义地址",
     probe_custom_focus: "已展开自定义 Collie 地址输入框",
     probe_fallback_title: "3 · 本机确实开着 Collie（探活可能被浏览器拦截）",
     probe_fallback_desc: "部分浏览器会拦截 HTTPS 页面发起的本机探活；若 Collie 已在本机运行，可显式强制直跳：",
@@ -2022,6 +2176,8 @@ let toastTimer = 0;
 let toastHover = false;
 let toastTriggerEl = null;
 let copyGuideState = ""; // "" | "copied" | "failed"
+let copyGuideKind = "code"; // "code" | "link" | "prompt" | "cmd"
+let copyGuideFallbackText = "";
 
 function detectMobileClient() {
   try {
@@ -2243,6 +2399,25 @@ function buildHttpLaunchUrl(baseUrl, state) {
   return `${baseUrl}/?peer_invite=${encodeURIComponent(state.inviteCode)}`;
 }
 
+function buildInviteLink(state) {
+  if (!state || !state.hashPayload) return "";
+  const fallbackBase = "https://lihuanyu0w0.github.io/collie/join/";
+  try {
+    const base = location.origin && location.origin !== "null"
+      ? location.origin + (location.pathname || "/collie/join/")
+      : fallbackBase;
+    return `${base}#${state.hashPayload}`;
+  } catch {
+    return `${fallbackBase}#${state.hashPayload}`;
+  }
+}
+
+function buildCollieAddPrompt(state, lang = currentLang) {
+  if (!state || !state.inviteCode) return "";
+  const dict = COPY[lang] || COPY.en;
+  return dict.prompt_tpl(state.inviteCode);
+}
+
 /* ── Local-first probe ─────────────────────────────────────────────────────
  * The invite page is served over HTTPS (GitHub Pages) while the local Collie
  * listens on plain http://127.0.0.1. Browsers may delay or block loopback
@@ -2378,6 +2553,14 @@ function showProbeGuide(attemptedBase) {
   if (copyBtn) copyBtn.classList.remove("done");
   const copyText = $("probe-copy-code-text");
   if (copyText) copyText.textContent = COPY[currentLang].copy_code;
+  const pBtn = $("probe-copy-prompt-btn");
+  if (pBtn) pBtn.classList.remove("done");
+  const pText = $("probe-copy-prompt-text");
+  if (pText) pText.textContent = COPY[currentLang].copy_prompt;
+  const lBtn = $("probe-copy-link-btn");
+  if (lBtn) lBtn.classList.remove("done");
+  const lText = $("probe-copy-link-text");
+  if (lText) lText.textContent = COPY[currentLang].copy_link;
   announce(COPY[currentLang].probe_title);
   const title = $("probe-guide-title");
   if (title && typeof title.focus === "function") {
@@ -2570,6 +2753,43 @@ function syncActionButtons() {
   if (hintEl) {
     hintEl.textContent = isMobileClient ? dict.mobile_custom_hint : dict.custom_hint;
   }
+  const fbSumText = $("fallback-summary-text");
+  if (fbSumText) fbSumText.textContent = isMobileCopy ? dict.fallback_toggle_mobile : dict.fallback_toggle;
+  const fbDesc = $("fallback-desc");
+  if (fbDesc) fbDesc.textContent = isMobileCopy ? dict.fallback_desc_mobile : dict.fallback_desc;
+  const fbCustomBtn = $("fallback-custom-btn");
+  if (fbCustomBtn) fbCustomBtn.hidden = isMobileClient;
+  const fbPreview = $("fallback-prompt-preview");
+  if (fbPreview) {
+    const promptTxt = buildCollieAddPrompt(cardState);
+    fbPreview.textContent = promptTxt;
+    fbPreview.hidden = !promptTxt;
+  }
+  const promptBtn = $("copy-prompt-btn");
+  if (promptBtn && !promptBtn.classList.contains("done")) {
+    const pt = $("copy-prompt-text");
+    if (pt) pt.textContent = dict.copy_prompt;
+  }
+  const linkBtn = $("copy-link-btn");
+  if (linkBtn && !linkBtn.classList.contains("done")) {
+    const lt = $("copy-link-text");
+    if (lt) lt.textContent = dict.copy_link;
+  }
+  const fbCodeBtn = $("fallback-copy-code-btn");
+  if (fbCodeBtn && !fbCodeBtn.classList.contains("done")) {
+    const ct = $("fallback-copy-code-text");
+    if (ct) ct.textContent = dict.copy_code;
+  }
+  const pPromptBtn = $("probe-copy-prompt-btn");
+  if (pPromptBtn && !pPromptBtn.classList.contains("done")) {
+    const ppt = $("probe-copy-prompt-text");
+    if (ppt) ppt.textContent = dict.copy_prompt;
+  }
+  const pLinkBtn = $("probe-copy-link-btn");
+  if (pLinkBtn && !pLinkBtn.classList.contains("done")) {
+    const plt = $("probe-copy-link-text");
+    if (plt) plt.textContent = dict.copy_link;
+  }
   syncCopyGuide();
 }
 
@@ -2586,16 +2806,19 @@ function syncCopyGuide() {
     return;
   }
   if (copyGuideState === "failed") {
+    const val = copyGuideFallbackText || cardState.inviteCode || "";
     guide.classList.add("is-err");
     guideText.textContent = dict.copy_failed;
     if (fallbackInput) {
-      fallbackInput.value = cardState.inviteCode || "";
-      fallbackInput.hidden = !cardState.inviteCode;
+      fallbackInput.value = val;
+      fallbackInput.hidden = !val;
     }
     guide.hidden = false;
   } else {
     guide.classList.remove("is-err");
-    guideText.textContent = dict.mobile_copy_guide;
+    guideText.textContent = copyGuideKind === "prompt"
+      ? dict.prompt_copy_guide
+      : (copyGuideKind === "link" ? dict.link_copy_guide : dict.mobile_copy_guide);
     if (fallbackInput) fallbackInput.hidden = true;
     guide.hidden = false;
   }
@@ -2956,27 +3179,41 @@ function showJoinToast(msg, { isErr = false, triggerEl = null } = {}) {
 }
 
 function legacyCopyText(text) {
+  const prevFocus = document.activeElement;
   const ta = document.createElement("textarea");
   ta.value = text;
   ta.setAttribute("readonly", "");
   ta.style.position = "fixed";
   ta.style.top = "0";
   ta.style.left = "0";
+  ta.style.width = "1px";
+  ta.style.height = "1px";
   ta.style.opacity = "0";
   ta.style.fontSize = "16px";
+  ta.style.pointerEvents = "none";
   document.body.append(ta);
-  ta.focus();
-  ta.select();
-  try { ta.setSelectionRange?.(0, text.length); } catch {}
   let ok = false;
-  try { ok = !!document.execCommand("copy"); } catch { ok = false; }
-  ta.remove();
+  try {
+    try { ta.focus({ preventScroll: true }); } catch { ta.focus(); }
+    ta.select();
+    try { ta.setSelectionRange?.(0, text.length); } catch {}
+    ok = !!document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    ta.remove();
+    if (prevFocus && prevFocus !== ta && typeof prevFocus.focus === "function") {
+      try { prevFocus.focus({ preventScroll: true }); } catch {}
+    }
+  }
   return ok;
 }
 
 async function copyTextToClipboard(text) {
   if (!text) return false;
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+  const canAsync = (typeof isSecureContext === "undefined" || isSecureContext !== false) &&
+    navigator.clipboard && typeof navigator.clipboard.writeText === "function";
+  if (canAsync) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -3001,31 +3238,61 @@ function flashCopyDone(btn, label, doneText, restoreText, onRestore) {
   }, 2200);
 }
 
-async function copyInviteCode({ fromPrimary = false } = {}) {
-  if (!cardState.inviteCode) return;
+function showCopyManualFallback(text, triggerEl) {
   const dict = COPY[currentLang];
-  const btn = fromPrimary ? $("open-btn") : $("copy-code-btn");
-  const label = fromPrimary ? $("open-btn-text") : $("copy-code-text");
-  const copied = await copyTextToClipboard(cardState.inviteCode);
-
-  if (!copied) {
-    copyGuideState = "failed";
-    syncCopyGuide();
-    showJoinToast(dict.copy_failed, { isErr: true, triggerEl: btn });
-    return;
+  copyGuideState = "failed";
+  copyGuideFallbackText = text || "";
+  syncCopyGuide();
+  const fallbackInput = $("mobile-copy-fallback-code");
+  if (fallbackInput && !fallbackInput.hidden) {
+    try { fallbackInput.focus({ preventScroll: true }); } catch {}
+    try { fallbackInput.select(); } catch {}
   }
+  showJoinToast(dict.copy_failed, { isErr: true, triggerEl });
+}
 
-  flashCopyDone(btn, label, dict.copied, null, () => syncActionButtons());
+async function copySharePayload(kind, { btn, label, doneText, restoreText, toastMsg, showGuideOnDesktop = false } = {}) {
+  const text = kind === "prompt"
+    ? buildCollieAddPrompt(cardState)
+    : (kind === "link" ? buildInviteLink(cardState) : (kind === "cmd" ? INSTALL_CMD : cardState.inviteCode));
+  if (!text) return false;
+  const dict = COPY[currentLang];
+  const copied = await copyTextToClipboard(text);
+  if (!copied) {
+    showCopyManualFallback(text, btn);
+    return false;
+  }
+  copyGuideKind = kind;
+  copyGuideFallbackText = "";
+  flashCopyDone(btn, label, doneText, restoreText, restoreText == null ? () => syncActionButtons() : null);
 
-  if (isMobileClient) {
+  if (isMobileClient || showGuideOnDesktop) {
     copyGuideState = "copied";
     syncCopyGuide();
-    showJoinToast(dict.mobile_copy_toast, { isErr: false, triggerEl: btn });
   } else {
     copyGuideState = "";
     syncCopyGuide();
-    announce(dict.copied);
   }
+  if (toastMsg) {
+    showJoinToast(toastMsg, { isErr: false, triggerEl: btn });
+  } else {
+    announce(doneText || dict.copied);
+  }
+  return true;
+}
+
+async function copyInviteCode({ fromPrimary = false, btn = null, label = null } = {}) {
+  if (!cardState.inviteCode) return;
+  const dict = COPY[currentLang];
+  const targetBtn = btn || (fromPrimary ? $("open-btn") : $("copy-code-btn"));
+  const targetLabel = label || (fromPrimary ? $("open-btn-text") : $("copy-code-text"));
+  await copySharePayload("code", {
+    btn: targetBtn,
+    label: targetLabel,
+    doneText: dict.copied,
+    restoreText: null,
+    toastMsg: isMobileClient ? dict.mobile_copy_toast : "",
+  });
 }
 
 function launchPwaDirect({ rememberOnHandoff = true } = {}) {
@@ -3249,11 +3516,14 @@ $("probe-retry-btn").addEventListener("click", () => {
   launchLocalWithProbe(probeGuideAttemptBase || currentLocalPreferredBase());
 });
 
-$("probe-custom-btn").addEventListener("click", () => {
+function openCustomAddressPicker() {
   $("addr-details").open = true;
   applyHubMode("custom", { persist: false, focusCustom: true });
   announce(COPY[currentLang].probe_custom_focus);
-});
+}
+
+$("probe-custom-btn").addEventListener("click", openCustomAddressPicker);
+$("fallback-custom-btn")?.addEventListener("click", openCustomAddressPicker);
 
 $("probe-fallback-btn").addEventListener("click", () => {
   // Explicit user override: skip probing and navigate straight to the local
@@ -3267,7 +3537,7 @@ $("copy-install-btn").addEventListener("click", async () => {
   const label = $("copy-install-text");
   const ok = await copyTextToClipboard(INSTALL_CMD);
   if (!ok) {
-    showJoinToast(COPY[currentLang].copy_failed, { isErr: true, triggerEl: btn });
+    showCopyManualFallback(INSTALL_CMD, btn);
     return;
   }
   announce(COPY[currentLang].probe_cmd_copied);
@@ -3280,11 +3550,59 @@ $("probe-copy-code-btn").addEventListener("click", async () => {
   const label = $("probe-copy-code-text");
   const ok = await copyTextToClipboard(cardState.inviteCode);
   if (!ok) {
-    showJoinToast(COPY[currentLang].copy_failed, { isErr: true, triggerEl: btn });
+    showCopyManualFallback(cardState.inviteCode, btn);
     return;
   }
   announce(COPY[currentLang].copied);
   flashCopyDone(btn, label, COPY[currentLang].probe_code_copied, COPY[currentLang].copy_code);
+});
+
+$("probe-copy-prompt-btn")?.addEventListener("click", () => {
+  const dict = COPY[currentLang];
+  copySharePayload("prompt", {
+    btn: $("probe-copy-prompt-btn"),
+    label: $("probe-copy-prompt-text"),
+    doneText: dict.prompt_copied,
+    restoreText: null,
+    toastMsg: dict.prompt_copy_toast,
+  });
+});
+
+$("probe-copy-link-btn")?.addEventListener("click", () => {
+  const dict = COPY[currentLang];
+  copySharePayload("link", {
+    btn: $("probe-copy-link-btn"),
+    label: $("probe-copy-link-text"),
+    doneText: dict.link_copied,
+    restoreText: null,
+    toastMsg: dict.link_copy_toast,
+  });
+});
+
+$("copy-prompt-btn")?.addEventListener("click", () => {
+  const dict = COPY[currentLang];
+  copySharePayload("prompt", {
+    btn: $("copy-prompt-btn"),
+    label: $("copy-prompt-text"),
+    doneText: dict.prompt_copied,
+    restoreText: null,
+    toastMsg: dict.prompt_copy_toast,
+  });
+});
+
+$("copy-link-btn")?.addEventListener("click", () => {
+  const dict = COPY[currentLang];
+  copySharePayload("link", {
+    btn: $("copy-link-btn"),
+    label: $("copy-link-text"),
+    doneText: dict.link_copied,
+    restoreText: null,
+    toastMsg: dict.link_copy_toast,
+  });
+});
+
+$("fallback-copy-code-btn")?.addEventListener("click", () => {
+  copyInviteCode({ btn: $("fallback-copy-code-btn"), label: $("fallback-copy-code-text") });
 });
 
 $("pwa-direct-btn").addEventListener("click", () => {
@@ -3307,6 +3625,8 @@ $("manual-parse-btn").addEventListener("click", () => {
 
 function syncFromHash() {
   copyGuideState = "";
+  copyGuideKind = "code";
+  copyGuideFallbackText = "";
   hideJoinToast();
   hideProbeGuide();
   cardState = parseCardFromHash(location.hash);

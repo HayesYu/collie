@@ -37,8 +37,8 @@ func TestStopWorkerFailedSuppressesRecoveryAndFalseAlert(t *testing.T) {
 			},
 		},
 		onClose: func(wsID string) (bool, error) {
-			// Simulate workspace.close leaving the pane visible in herdr (e.g. error/lag/restore).
-			return false, &HerdrError{Code: "busy", Message: "temporary error"}
+			// Simulate workspace.close succeeding while herdr lags/restores the pane.
+			return false, nil
 		},
 	}
 	srv, sp := newWorkerGCTestEnv(t, node, nil)
@@ -259,5 +259,199 @@ func TestStopWorkerDoneWaitingAndRaces(t *testing.T) {
 		if (e.Ref == "wk-done" || e.Ref == "wk-wait") && (e.Tone == "error" || e.Tone == "blocked" || strings.Contains(e.Text, "回来了")) {
 			t.Fatalf("stopped worker emitted unexpected entry: %+v", e)
 		}
+	}
+}
+
+func TestSuperStopCloseErrorPreservesTrackingAndAllowsRetry(t *testing.T) {
+	t.Parallel()
+	t.Run("herdr_error_preserves_tracking_then_retry_succeeds", func(t *testing.T) {
+		t.Parallel()
+		failClose := true
+		node := &gcMockNode{
+			panes: []gcMockPane{
+				{name: "wk-codex", paneID: "w20:p1", wsID: "w20", kind: "codex", status: "done", cwd: "/tmp/codex"},
+			},
+			onClose: func(wsID string) (bool, error) {
+				if failClose {
+					return false, &HerdrError{Code: "busy", Message: "workspace busy"}
+				}
+				return true, nil
+			},
+		}
+		srv, sp := newWorkerGCTestEnv(t, node, nil)
+		old := time.Now().Add(-5 * time.Minute)
+		sp.mu.Lock()
+		sp.st.Settings.Paused = true
+		sp.st.Workers["wk-codex"] = &Worker{
+			Name: "wk-codex", Kind: "codex", Cwd: "/tmp/codex", Thread: mainThread,
+			PaneID: "w20:p1", WorkspaceID: "w20", WorkspaceHistory: []string{"w19", "w20"},
+			Session: "sess-codex-1", CreatedBy: routerName, CreatedAt: old,
+			Status: "done", Ended: false,
+		}
+		sp.threadLocked(mainThread).Subscribers = append(sp.threadLocked(mainThread).Subscribers, "wk-codex")
+		sp.mu.Unlock()
+
+		rec := callSuperStop(t, srv, "wk-codex")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("superStop on busy workspace.close status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+		}
+		var errResp struct {
+			Error            string   `json:"error"`
+			FailedWorkspaces []string `json:"failed_workspaces"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("unmarshal error response: %v", err)
+		}
+		if !strings.Contains(errResp.Error, "workspace busy") {
+			t.Fatalf("unexpected error message: %q", errResp.Error)
+		}
+		if len(errResp.FailedWorkspaces) == 0 {
+			t.Fatalf("expected non-empty failed_workspaces, got %+v", errResp)
+		}
+
+		sp.mu.Lock()
+		wk := sp.st.Workers["wk-codex"]
+		if wk.Stopped || wk.Ended || wk.Status != "done" || wk.WorkspaceID != "w20" || wk.PaneID != "w20:p1" || wk.IdleSince == nil {
+			sp.mu.Unlock()
+			t.Fatalf("failed close must preserve tracking info & non-stopped state, got %+v", wk)
+		}
+		if len(wk.WorkspaceHistory) == 0 {
+			sp.mu.Unlock()
+			t.Fatalf("failed close must retain WorkspaceHistory for retry, got %+v", wk)
+		}
+		for _, e := range sp.st.Entries {
+			if e.Ref == "wk-codex" && strings.Contains(e.Text, "已停止") {
+				sp.mu.Unlock()
+				t.Fatalf("failed close must not emit stopped event: %+v", e)
+			}
+		}
+		sp.mu.Unlock()
+
+		// Retry once workspace.close recovers: must cleanly close, clear tracking, and emit 1 stop event.
+		failClose = false
+		rec2 := callSuperStop(t, srv, "wk-codex")
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("retry superStop status = %d, want 200; body = %s", rec2.Code, rec2.Body.String())
+		}
+		sp.mu.Lock()
+		wk2 := sp.st.Workers["wk-codex"]
+		if !wk2.Stopped || !wk2.Ended || wk2.Status != "gone" || wk2.PaneID != "" || wk2.WorkspaceID != "" || len(wk2.WorkspaceHistory) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("after successful retry: worker = %+v", wk2)
+		}
+		stopEvents := 0
+		for _, e := range sp.st.Entries {
+			if e.Ref == "wk-codex" && strings.Contains(e.Text, "已停止") {
+				stopEvents++
+			}
+		}
+		sp.mu.Unlock()
+		if stopEvents != 1 {
+			t.Fatalf("expected 1 stop event after retry, got %d", stopEvents)
+		}
+	})
+
+	t.Run("transport_error_returns_502_and_not_found_succeeds_on_retry", func(t *testing.T) {
+		t.Parallel()
+		phase := 0
+		node := &gcMockNode{
+			panes: []gcMockPane{
+				{name: "wk-net", paneID: "w21:p1", wsID: "w21", kind: "claude", status: "idle", cwd: "/tmp/net"},
+			},
+			onClose: func(wsID string) (bool, error) {
+				if phase == 0 {
+					return false, context.DeadlineExceeded
+				}
+				return true, &HerdrError{Code: "not_found", Message: "workspace not found"}
+			},
+		}
+		srv, sp := newWorkerGCTestEnv(t, node, nil)
+		old := time.Now().Add(-5 * time.Minute)
+		sp.mu.Lock()
+		sp.st.Settings.Paused = true
+		sp.st.Workers["wk-net"] = &Worker{
+			Name: "wk-net", Kind: "claude", Cwd: "/tmp/net", Thread: mainThread,
+			PaneID: "w21:p1", WorkspaceID: "w21", CreatedBy: routerName, CreatedAt: old,
+			Status: "idle", Ended: false,
+		}
+		sp.mu.Unlock()
+
+		rec := callSuperStop(t, srv, "wk-net")
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("superStop on transport error status = %d, want 502; body = %s", rec.Code, rec.Body.String())
+		}
+		sp.mu.Lock()
+		wk := sp.st.Workers["wk-net"]
+		if wk.Stopped || wk.Ended || wk.WorkspaceID != "w21" || wk.PaneID != "w21:p1" {
+			sp.mu.Unlock()
+			t.Fatalf("transport error must keep WorkspaceID/PaneID intact: %+v", wk)
+		}
+		sp.mu.Unlock()
+
+		// not_found on retry means workspace is already gone -> must succeed with 200 and clear tracking.
+		phase = 1
+		rec2 := callSuperStop(t, srv, "wk-net")
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("superStop on not_found status = %d, want 200; body = %s", rec2.Code, rec2.Body.String())
+		}
+		sp.mu.Lock()
+		wk2 := sp.st.Workers["wk-net"]
+		if !wk2.Stopped || !wk2.Ended || wk2.Status != "gone" || wk2.WorkspaceID != "" || wk2.PaneID != "" {
+			sp.mu.Unlock()
+			t.Fatalf("after not_found stop: worker = %+v", wk2)
+		}
+		sp.mu.Unlock()
+	})
+}
+
+func TestSuperStopCloseErrorAllowsGCFallback(t *testing.T) {
+	t.Parallel()
+	failClose := true
+	node := &gcMockNode{
+		panes: []gcMockPane{
+			{name: "wk-gc-fb", paneID: "w22:p1", wsID: "w22", kind: "codex", status: "done", cwd: "/tmp/gcf"},
+		},
+		onClose: func(wsID string) (bool, error) {
+			if failClose {
+				return false, &HerdrError{Code: "busy", Message: "temporary lock"}
+			}
+			return true, nil
+		},
+	}
+	srv, sp := newWorkerGCTestEnv(t, node, nil)
+	old := time.Now().Add(-3 * time.Hour)
+	idleAt := time.Now().Add(-150 * time.Minute)
+	sp.mu.Lock()
+	sp.st.Settings.Paused = false
+	sp.st.Workers["wk-gc-fb"] = &Worker{
+		Name: "wk-gc-fb", Kind: "codex", Cwd: "/tmp/gcf", Thread: mainThread,
+		PaneID: "w22:p1", WorkspaceID: "w22", Session: "sess-gcf-1",
+		CreatedBy: routerName, CreatedAt: old, IdleSince: &idleAt,
+		Status: "done", Ended: false,
+	}
+	sp.gc.startedAt = old
+	sp.gc.gracePeriod = -1
+	sp.gc.activityCooldown = -1
+	sp.mu.Unlock()
+
+	rec := callSuperStop(t, srv, "wk-gc-fb")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("first superStop status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Once herdr recovers, idle worker GC must still be able to reclaim the preserved workspace.
+	failClose = false
+	live := map[string]liveAgent{
+		"wk-gc-fb": {Name: "wk-gc-fb", Pane: "w22:p1", Status: "done", Kind: "codex", Session: "sess-gcf-1"},
+	}
+	closed := sp.runWorkerGCSweep(context.Background(), live, map[string]bool{"": true}, time.Now())
+	if closed != 1 {
+		t.Fatalf("runWorkerGCSweep closed = %d, want 1 (GC fallback must reclaim failed-stop worker)", closed)
+	}
+	sp.mu.Lock()
+	wk := sp.st.Workers["wk-gc-fb"]
+	sp.mu.Unlock()
+	if !wk.Ended || wk.Hibernating {
+		t.Fatalf("after GC fallback hibernation: worker = %+v", wk)
 	}
 }

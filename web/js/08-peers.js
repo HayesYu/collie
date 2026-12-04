@@ -64,6 +64,32 @@
     return "";
   }
 
+  let cachedPeerInvite = null;
+  function peerCommandText(inv) {
+    const code = String(inv?.invite_code || "").trim();
+    if (!code) return "";
+    return tx("peer.cmdText", "帮我加这个好狗友：{code}", { code });
+  }
+  function getUsableCachedPeerInvite(draft, data) {
+    const cand = draft?.invite || cachedPeerInvite;
+    if (!cand?.invite_code) return null;
+    if (data?.hub_id && cand.hub_id && cand.hub_id !== data.hub_id) return null;
+    if (data?.hub_name && cand.hub_name && cand.hub_name !== data.hub_name) return null;
+    return cand;
+  }
+  function openPeerCardForRepair(draft) {
+    const revealAdv = () => {
+      const det = $("#peer-adv-details");
+      if (det) det.open = true;
+    };
+    if (draft && intModal?.open && intModalKind === "peers" && intModalDraft === draft) {
+      switchPeerTab("card");
+      revealAdv();
+      return;
+    }
+    openPeerModal("card", { refresh: true }).then(() => revealAdv());
+  }
+
   function peerShareText(inv, fallbackName = tx("peer.myCollie", "我的 Collie")) {
     const joinUrl = peerInviteJoinURL(inv);
     const name = inv?.hub_name || fallbackName || tx("peer.myCollie", "我的 Collie");
@@ -126,16 +152,6 @@
 
   function peerDataSig(pr) {
     if (!pr) return "";
-    // default_mode is part of the card's persisted settings: CLI / another
-    // device may change it while this modal is open, so the signature must
-    // cover it or refreshPeerModalData() would never re-sync genMode.
-    // hub_bio and per-peer note are the v0.3.25 one-line bio/note fields;
-    // they must likewise trigger a list/card re-patch when changed elsewhere.
-    // name_auto drives the first-run name guidance; the marker flips once the
-    // user saves a name and must re-patch the hint without a full re-render.
-    // hub_avatar is this hub's custom assistant avatar snapshot; an identity
-    // save changes it and must re-patch the Collie card mark via the same
-    // signature-driven refresh.
     return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.hub_bio || "", pr.hub_avatar || "", pr.enabled !== false, pr.default_mode || "", pr.name_auto === true ? "1" : "0", pr.addrs || [], pr.peers || [], pr.blocklist || []]);
   }
 
@@ -171,9 +187,6 @@
       // Keep the global peer-avatar map (used by main-chat peer-note rows) in
       // sync with every modal refresh; a changed fingerprint repaints surfaces.
       if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
-      // Mirror the persisted default_mode (e.g. changed via `collie peer
-      // config --mode` or another device). Never clobber an in-flight pick
-      // whose settings POST has not settled yet.
       if (!d.defaultModeSaving) {
         const serverMode = peerModeInfo(pr?.default_mode).id;
         if (serverMode && serverMode !== d.genMode) {
@@ -185,9 +198,6 @@
         const nameInput = $("#peer-hub-name");
         if (nameInput && nameInput.value !== d.hubNameInput) nameInput.value = d.hubNameInput;
       }
-      // Mirror the persisted card bio (CLI `peer config --bio` / another
-      // device) without clobbering an open bio editor. The display text is
-      // also re-synced inside patchPeerQRCard() below on signature changes.
       if (!d.editingHubBio) {
         d.hubBioInput = pr.hub_bio || "";
         const bioInput = $("#peer-bio-input");
@@ -229,13 +239,6 @@
     d.inviteErr = "";
     patchPeerQRCard();
     try {
-      // Do NOT send `mode` here on plain card open/refresh: the invite
-      // endpoint inherits the persisted peer_card_mode (written by
-      // POST /api/super/peers/settings or `collie peer config --mode`).
-      // Sending the draft's optimistic genMode (hardcoded "advise" before
-      // this fix) overwrote a CLI-selected propose/notify the moment the
-      // card page was opened. Explicit mode changes go through the settings
-      // endpoint first (see the default-mode popover handler).
       const inv = await api("/api/super/peers/invite", { body: { reset: !!reset } });
       if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return false;
       const qrTarget = peerInviteJoinURL(inv) || inv?.invite_code || "";
@@ -245,9 +248,11 @@
       if (reset) {
         d.invitesByMode = {};
         d.resetConfirm = false;
+        cachedPeerInvite = null;
       }
       d.invitesByMode[cacheKey] = inv;
       d.invite = inv;
+      cachedPeerInvite = inv;
       d.inviteLoading = false;
       d.inviteErr = "";
       patchPeerQRCard();
@@ -262,7 +267,8 @@
     }
   }
 
-  async function copyMyPeerInviteForRepair(peerName, btnEl, draft) {
+  async function copyMyPeerInviteForRepair(peerName, btnEl, draft, opts = {}) {
+    const mode = opts?.mode === "command" ? "command" : "link";
     const prevLabel = btnEl?.querySelector?.("span")?.textContent || btnEl?.textContent || "";
     const setBtnLabel = (txt) => {
       if (!btnEl?.isConnected) return;
@@ -281,34 +287,49 @@
       toast(tx("peer.nameGuideToast", "先填个好认的名字吧，狗友更容易认出你"));
       return;
     }
-    if (btnEl) btnEl.disabled = true;
+    let inv = getUsableCachedPeerInvite(draft, data);
+    let fetched = false;
     try {
-      let inv = draft?.invite;
       if (!inv?.invite_code) {
+        if (btnEl) btnEl.disabled = true;
+        fetched = true;
         inv = await api("/api/super/peers/invite", { method: "POST", body: {} });
-        if (draft) draft.invite = inv;
+        if (inv?.invite_code) {
+          cachedPeerInvite = inv;
+          if (draft) draft.invite = inv;
+        }
       }
       if (!inv?.invite_code) {
         toast(tx("peer.copyInviteFail", "复制失败，请打开名片页手动复制邀请码"), "attn");
         return;
       }
-      const share = peerShareText(inv, data?.hub_name || tx("peer.myCollie", "我的 Collie"));
-      const ok = await copyText(share);
+      const payload = mode === "command"
+        ? peerCommandText(inv)
+        : peerShareText(inv, data?.hub_name || tx("peer.myCollie", "我的 Collie"));
+      const ok = await copyText(payload);
       if (!ok) {
-        toast(tx("peer.copyInviteFail", "复制失败，请展开下方高级详情手动复制邀请码"), "attn");
+        openPeerCardForRepair(draft);
+        toast(tx("peer.copyInviteFailOpenCard", "自动复制受限，已打开名片页以便手动复制"), "attn");
         return;
       }
-      toast(peerName
-        ? tx("peer.repairCopyOk", "已复制你的邀请链接，发给「{name}」即可重新配对", { name: peerName })
-        : tx("peer.copyInviteOk", "已复制邀请链接，发给狗友即可申请"));
-      setBtnLabel(tx("peer.copiedInviteBtn", "已复制链接"));
+      if (mode === "command") {
+        toast(peerName
+          ? tx("peer.repairCopyCmdOk", "已复制重配口令，发给「{name}」转发给 TA 的 Collie 即可重配", { name: peerName })
+          : tx("peer.copiedCmd", "已复制给 Collie 的口令"));
+        setBtnLabel(tx("peer.copiedCmdBtn", "已复制口令"));
+      } else {
+        toast(peerName
+          ? tx("peer.repairCopyOk", "已复制你的邀请链接，发给「{name}」即可重新配对", { name: peerName })
+          : tx("peer.copyInviteOk", "已复制邀请链接，发给狗友即可申请"));
+        setBtnLabel(tx("peer.copiedInviteBtn", "已复制链接"));
+      }
       setTimeout(() => {
         if (prevLabel) setBtnLabel(prevLabel);
       }, 1800);
     } catch (err) {
       toast(err?.message || tx("common.copyFailed", "复制失败"), "attn");
     } finally {
-      if (btnEl?.isConnected) btnEl.disabled = false;
+      if (fetched && btnEl?.isConnected) btnEl.disabled = false;
     }
   }
 
@@ -363,9 +384,6 @@
     const nt = norm(t).replace(/[…\.]{1,3}$/, "").trim();
     const nb = norm(b);
     if (!nt || nb === norm(t) || nb.startsWith(nt) || nb.includes(nt)) return false;
-    // Keep natural Collie conversational flow: when the body is already a full
-    // message, avoid stacking an email-like subject header above it; only show
-    // a concise context lead when the body itself is ultra-brief.
     return nb.length < 20;
   }
 
@@ -975,6 +993,16 @@
       });
       return;
     }
+    const revokedStripHTML = peer?.status === "revoked_by_peer"
+      ? `<div class="pm-hist-repair" role="status"><span class="pm-hist-repair-txt"><span class="pm-sdot attn" aria-hidden="true"></span>${esc(tx("peer.histRevokedHint", "令牌已失效，需重新配对"))}</span><span class="pm-hist-repair-acts"><button type="button" class="pm-text-act" data-peer-hist-repair="link">${esc(tx("peer.copyInviteBtn", "复制邀请链接"))}</button><button type="button" class="pm-text-act" data-peer-hist-repair="command">${esc(tx("peer.copyCmdBtn", "复制口令"))}</button><button type="button" class="pm-text-act" data-peer-hist-card>${esc(tx("peer.openCardResetShort", "名片 / 重置"))}</button></span></div>`
+      : "";
+    const bindHistRepair = () => {
+      slot.querySelectorAll?.("[data-peer-hist-repair]")?.forEach?.((btn) => {
+        btn.addEventListener("click", () => copyMyPeerInviteForRepair(displayName, btn, d, { mode: btn.dataset.peerHistRepair }));
+      });
+      slot.querySelector?.("[data-peer-hist-card]")?.addEventListener?.("click", () => openPeerCardForRepair(d));
+    };
+
     if (!d.historyMsgs.length) {
       d.historyTopicCount = 0;
       syncPeerHistoryHeader();
@@ -982,7 +1010,8 @@
         <svg class="pm-hist-state-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <h3>${esc(tx("peer.historyEmptyTitle", "还没有往来记录"))}</h3>
         <p>${esc(tx("peer.historyEmptyDesc", "你让 Collie 给「{name}」发消息，或对方来信时，往来记录会干净地收在这里。", { name: displayName }))}</p>
-      </div>`;
+      </div>${revokedStripHTML}`;
+      bindHistRepair();
       return;
     }
 
@@ -1023,8 +1052,9 @@
       <span>${esc(tx("peer.historyReadonlyFoot", "往来记录只读归档 · 如需跟进，请在主会话直接交代 Collie"))}</span>
     </footer>`;
 
-    slot.innerHTML = `<div class="pm-hist-timeline" role="log" aria-label="${esc(tx("peer.historyListAria", "与 {name} 的往来记录", { name: displayName }))}">${daysHTML}${moreHTML}</div>${footHTML}`;
+    slot.innerHTML = `<div class="pm-hist-timeline" role="log" aria-label="${esc(tx("peer.historyListAria", "与 {name} 的往来记录", { name: displayName }))}">${daysHTML}${moreHTML}</div>${revokedStripHTML}${footHTML}`;
     slot.querySelector("#peer-hist-more")?.addEventListener("click", () => loadMorePeerHistory());
+    bindHistRepair();
 
     if (peerHistoryScrollRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(peerHistoryScrollRAF);
@@ -1327,9 +1357,6 @@
       // When opened from the first-run Pals enable toggle, auto-focus the
       // card name editor so the user can set a recognizable name immediately.
       focusNameOnce: !!opts.focusName,
-      // Echo the hub's persisted default reception mode (CLI `peer config
-      // --mode` / settings API). peerModeInfo normalizes unknown values to
-      // the "advise" fallback, matching the backend default.
       genMode: peerModeInfo(data?.default_mode).id,
       defaultModeSaving: false,
       hubNameInput: data?.hub_name || "",
@@ -1373,9 +1400,6 @@
       noteDraft: "",
       noteBusyId: "",
       noteBlurTimer: 0,
-      // v0.3.25 pending-approval card: the requester name and the handshake-
-      // seeded note are edited inline and STAGED here; runPeerApprove submits
-      // both with the approve call (note always sent, "" = explicit clear).
       pendingDraft: {}, // peerId -> { name, note }
       pendingNameEditingId: "",
       pendingNameDraft: "",
@@ -1698,9 +1722,6 @@
     for (const id of ["#peer-mode-popover", "#peer-action-popover"]) {
       const pop = $(id);
       if (!pop) continue;
-      // beforetoggle fires synchronously while :popover-open and the CSS anchor
-      // are still live (even on native light-dismiss clicks), so pinning here
-      // captures the true open spot before the exit fade begins.
       pop.addEventListener("beforetoggle", (ev) => {
         if (ev.newState === "closed" && !pop._skipClosePin) {
           pinPopoverForClose(pop);
@@ -1799,10 +1820,8 @@
           d.genMode = next;
           patchPeerQRCard();
           try {
-            // Persist the default mode through the settings contract (same
-            // endpoint `collie peer config --mode` uses), then refresh the
-            // card. The invite call itself no longer carries a mode.
             const res = await api("/api/super/peers/settings", { method: "POST", body: { default_mode: next } });
+            cachedPeerInvite = null;
             const savedMode = peerModeInfo(res?.default_mode || next).id;
             d.genMode = savedMode;
             if (d.data) d.data.default_mode = savedMode;
@@ -1919,6 +1938,14 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
         <span>${esc(tx("peer.renameMenu", "修改备注名"))}</span>
       </button>
+      ${isRevoked ? `<button type="button" class="pm-pop-act"${roleItem} data-pm-act="copy-repair-cmd">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span>${esc(tx("peer.repairCopyCmdBtn", "复制重配口令"))}</span>
+      </button>
+      <button type="button" class="pm-pop-act"${roleItem} data-pm-act="open-card-reset">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span>${esc(tx("peer.openCardResetMenu", "查看名片 / 重置邀请"))}</span>
+      </button>` : ""}
       ${!isRevoked ? `<button type="button" class="pm-pop-act"${roleItem} data-pm-act="ping" ${pingBusy ? "disabled" : ""}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14 0M8.5 16.05a6 6 0 0 1 7 0"/><circle cx="12" cy="19.5" r=".8" fill="currentColor" stroke="none"/></svg>
         <span>${esc(pingBusy ? tx("peer.pingBusy", "探测中…") : tx("peer.pingBtn", "测试连通"))}</span>
@@ -1949,6 +1976,14 @@
         if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
         if (act === "history") {
           enterPeerHistory(p.id);
+          return;
+        }
+        if (act === "copy-repair-cmd") {
+          copyMyPeerInviteForRepair(p.name || "", null, d, { mode: "command" });
+          return;
+        }
+        if (act === "open-card-reset") {
+          openPeerCardForRepair(d);
           return;
         }
         if (act === "ping") {
@@ -2162,13 +2197,6 @@
       if (inp && inp.value !== displayName) inp.value = displayName;
     }
 
-    // The card bio's source of truth is the peers payload (GET
-    // /api/super/peers, the same persisted kv the settings POST writes).
-    // The invite echo carries the same bio for the handshake but can be one
-    // refetch stale right after a save (ensurePeerInvite patches the card
-    // before the new invite lands). Prefer data and use nullish checks so an
-    // explicit "" (bio cleared) is respected instead of falling through to the
-    // stale invite's non-empty bio and reverting the just-saved display.
     const displayBio = String(
       data.hub_bio != null ? data.hub_bio
         : (inv?.hub_bio != null ? inv.hub_bio : (d.hubBioInput || ""))
@@ -2209,6 +2237,12 @@
     if (codeEl) {
       setText(codeEl, inv?.invite_code || (d.inviteLoading ? tx("common.loading", "加载中…") : "-"));
       codeEl.title = inv?.invite_code || "";
+    }
+    const cmdEl = $("#peer-adv-cmd");
+    if (cmdEl) {
+      const cmdTxt = peerCommandText(inv);
+      setText(cmdEl, cmdTxt || (d.inviteLoading ? tx("common.loading", "加载中…") : "-"));
+      cmdEl.title = cmdTxt;
     }
     setText($("#peer-adv-hub-id"), inv?.hub_id || data.hub_id || "-");
 
@@ -2333,10 +2367,6 @@
   const PEER_NOTE_PENCIL_SVG = `<svg class="pm-note-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const PEER_BIO_PENCIL_SVG = `<svg class="pm-bio-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 
-  // Name cell for a known pal: the name itself is a quiet inline-rename
-  // trigger by default (pencil appears on hover / focus / coarse pointers),
-  // and swaps to an inline input while renaming. Pending incoming cards keep
-  // the static requester name — naming happens through the Approve flow.
   function peerNameCellHTML(p, d) {
     const pid = esc(p.id);
     if (d.renamingPeerId === p.id) {
@@ -2350,11 +2380,6 @@
     </button>`;
   }
 
-  // Faint one-line note subtext for an already-added pal row. When a note
-  // exists it is shown as a single ellipsized line; when empty the quiet
-  //「添加一句备注…」affordance is the trigger. Both swap to the same
-  // borderless inline editor as the name cell; saves PATCH {note} and an
-  // empty value clears the note.
   function peerNoteCellHTML(p, d) {
     const pid = esc(p.id);
     if (d.noteEditingId === p.id) {
@@ -2369,9 +2394,6 @@
     </button>`;
   }
 
-  // Staged edits for a pending incoming card. The stage is seeded lazily from
-  // the server row (name = requester card name, note = handshake-seeded bio)
-  // and survives list refreshes; runPeerApprove() submits both fields.
   function pendingStage(p) {
     const d = intModalDraft;
     if (!d.pendingDraft[p.id]) d.pendingDraft[p.id] = { name: p.name || "", note: p.note || "" };
@@ -2606,10 +2628,6 @@
     if (!d || intModalKind !== "peers" || !intModal?.open) return;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
     if (!p) return;
-    // Switching from the note cell: finalize its pending PATCH first so its
-    // 80ms blur commit cannot fire across the re-render and cascade-close the
-    // rename editor being opened. If the save failed and kept the note editor
-    // mounted, stay put for retry / Esc.
     if (d.noteEditingId === pid) {
       await commitPeerNote(pid, true);
       if (d.noteEditingId === pid) return;
@@ -2703,10 +2721,6 @@
     if (!d || intModalKind !== "peers" || !intModal?.open) return;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
     if (!p) return;
-    // Switching from the name cell: finalize the pending rename PATCH first
-    // (the click just blurred the rename input and armed its 80ms commit) so
-    // the delayed commit cannot re-render over the note editor being opened.
-    // If the rename save failed and kept the name editor mounted, stay put.
     if (d.renamingPeerId === pid) {
       await commitPeerRename(pid, true);
       if (d.renamingPeerId === pid) return;
@@ -2787,14 +2801,6 @@
     }
   }
 
-  // ── Pending approval card: staged name + note, submitted on Approve ──
-  // Fold any still-mounted pending name/note inputs into the staged draft and
-  // disarm their 80ms blur commits. Switching between the two cells must call
-  // this BEFORE the full-slot re-render: the click on the other cell blurs the
-  // open input and arms its delayed commit, while the re-render remounts the
-  // cell from its edit-start seed; the stale delayed commit would otherwise
-  // revert the typed value and its re-render would cascade-close the newly
-  // opened editor (real-browser acceptance regression on the fast click path).
   function flushPendingStageInputs(pid) {
     const d = intModalDraft;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
@@ -2821,9 +2827,6 @@
     if (!d || intModalKind !== "peers" || !intModal?.open) return;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
     if (!p || p.status !== "pending_incoming") return;
-    // Switching from the note cell: flush its mounted value and close that
-    // cell so the re-render shows the staged note trigger instead of a
-    // remounted note editor seeded from its old draft with a pending timer.
     if (d.pendingNoteEditingId === pid) {
       flushPendingStageInputs(pid);
       d.pendingNoteEditingId = "";
@@ -2904,9 +2907,6 @@
     trig?.focus?.();
   }
 
-  // Read any still-mounted pending editors synchronously (the 80ms blur
-  // commit may not have fired when the Approve click lands), fold their
-  // values into the stage, and disarm the blur timers.
   function collectPendingStage(pid) {
     const d = intModalDraft;
     const stage = flushPendingStageInputs(pid);
@@ -2917,9 +2917,6 @@
     return stage;
   }
 
-  // Approve a pending card, submitting the staged inline name/note together
-  // with the chosen reception mode. The note key is always present: the
-  // backend treats a JSON "" as an explicit clear of the handshake-seeded bio.
   async function runPeerApprove(pid) {
     const d = intModalDraft;
     if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
@@ -3017,6 +3014,7 @@
       // The invite payload encodes the bio as the other side's initial note;
       // drop the cached invite so the QR/link regenerate with the new bio.
       d.invitesByMode = {};
+      cachedPeerInvite = null;
       d.savingHubBio = false;
       syncPeerBioDisplay(d.hubBioInput);
       await ensurePeerInvite(false);
@@ -3059,9 +3057,6 @@
     d.renameBlurTimer = 0;
     d.renamingPeerId = "";
     d.renameDraft = "";
-    // Same for the one-line note editor and the pending-card staged editors.
-    // d.pendingDraft (the staged values themselves) is kept so a tab round-trip
-    // does not lose edits; only the mounted-editor flags are cleared.
     clearTimeout(d.noteBlurTimer);
     d.noteBlurTimer = 0;
     d.noteEditingId = "";
@@ -3246,6 +3241,13 @@
                   </div>
                 </div>
                 <div class="pm-adv-row">
+                  <span class="pm-adv-k">${esc(tx("peer.advCmd", "对话口令"))}</span>
+                  <div class="pm-adv-v">
+                    <span class="pm-adv-code" id="peer-adv-cmd">-</span>
+                    <button type="button" class="pm-text-act" id="peer-adv-copy-cmd">${esc(tx("common.copy", "复制"))}</button>
+                  </div>
+                </div>
+                <div class="pm-adv-row">
                   <span class="pm-adv-k">${esc(tx("peer.advHubId", "本机标识"))}</span>
                   <div class="pm-adv-v">
                     <span class="pm-adv-code" id="peer-adv-hub-id">${esc(data.hub_id || "-")}</span>
@@ -3346,9 +3348,6 @@
     }
   }
 
-  // patchPeerNameGuidance shows the lightweight first-run name hint whenever
-  // the card nickname is still the unconfirmed auto seed (name_auto). It only
-  // toggles classes/attributes — it never rewrites the input or the name.
   function patchPeerNameGuidance() {
     const d = intModalDraft;
     if (!d || intModalKind !== "peers") return;
@@ -3425,9 +3424,6 @@
       form.hidden = true;
       if (dispBtn) dispBtn.hidden = false;
       d.editingHubName = false;
-      // While the seed is unconfirmed, accepting the prefilled auto name
-      // unchanged (Enter / blur after opening the guidance editor) is an
-      // explicit confirmation and must persist the marker.
       const nameUnconfirmed = d.data?.name_auto === true;
       if (!save || !next) {
         if (inp) inp.value = curName;
@@ -3449,6 +3445,7 @@
         d._dataSig = peerDataSig(pr);
         d.hubNameInput = pr.hub_name || next;
         d.invitesByMode = {};
+        cachedPeerInvite = null;
         d.savingHubName = false;
         patchPeerNameGuidance();
         await ensurePeerInvite(false);
@@ -3491,9 +3488,6 @@
       nameBlurTimer = setTimeout(() => { commitNameEditor(true); }, 80);
     });
 
-    // One-line card bio: the same borderless inline-edit interaction as the
-    // card nickname, but an empty save is allowed (clears the bio) and the
-    // settings POST carries only {bio}.
     const bioInput = $("#peer-bio-input");
     const bioIme = trackIME(bioInput);
     $("#peer-bio-display-btn")?.addEventListener("click", startPeerBioEdit);
@@ -3526,10 +3520,6 @@
     // Primary CTA: copy invite link
     $("#peer-copy-invite")?.addEventListener("click", async () => {
       if (!d.invite?.invite_code) return;
-      // First-run guidance: with the auto seed still unconfirmed, focus the
-      // name editor and nudge the hint instead of copying a card whose name
-      // the user has not recognized/confirmed. Non-blocking: the next click
-      // after saving proceeds to copy.
       if (d.data?.name_auto === true) {
         openNameEditor();
         nudgePeerNameHint();
@@ -3576,6 +3566,18 @@
       }
       const ok = await copyText(d.invite.invite_code);
       toast(ok ? tx("peer.copiedCode", "已复制邀请码") : tx("common.copyFailed", "复制失败"), ok ? undefined : "attn");
+    });
+    $("#peer-adv-copy-cmd")?.addEventListener("click", async () => {
+      const cmdTxt = peerCommandText(d.invite);
+      if (!cmdTxt) return;
+      if (d.data?.name_auto === true) {
+        openNameEditor();
+        nudgePeerNameHint();
+        toast(tx("peer.nameGuideToast", "先填个好认的名字吧，狗友更容易认出你"));
+        return;
+      }
+      const ok = await copyText(cmdTxt);
+      toast(ok ? tx("peer.copiedCmd", "已复制给 Collie 的口令") : tx("common.copyFailed", "复制失败"), ok ? undefined : "attn");
     });
     $("#peer-reset-ask")?.addEventListener("click", () => {
       d.resetConfirm = true;
@@ -3751,9 +3753,6 @@
       });
     });
 
-    // Inline note rename: click the name (or the popover item) to edit;
-    // Enter / blur saves, Esc cancels, with the same IME guards as the card
-    // name editor so CJK composition is never committed mid-composition.
     slot.querySelectorAll("[data-peer-rename]").forEach((btn) => {
       btn.addEventListener("click", () => startPeerRename(btn.dataset.peerRename));
     });

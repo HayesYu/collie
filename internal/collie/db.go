@@ -65,6 +65,16 @@ CREATE TABLE IF NOT EXISTS feishu_origins (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS feishu_origins_created ON feishu_origins(created_at DESC);
+CREATE INDEX IF NOT EXISTS feishu_origins_group_chat ON feishu_origins(chat_id) WHERE chat_type='group';
+CREATE TABLE IF NOT EXISTS feishu_group_threads (
+    app_id     TEXT NOT NULL DEFAULT '',
+    chat_id    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    ref_id     TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (app_id, chat_id, kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS feishu_group_threads_updated ON feishu_group_threads(updated_at DESC);
 CREATE TABLE IF NOT EXISTS peers (
     id              TEXT PRIMARY KEY,
     hub_id          TEXT NOT NULL UNIQUE,
@@ -412,6 +422,12 @@ func upsertEntryClaps(db *sql.DB, e *Entry) error {
 	)
 	return err
 }
+
+// upsertEntryData persists a single Entry update (such as Pick on an off-window
+// pending card) directly to SQLite without rewriting the whole working set.
+func upsertEntryData(db *sql.DB, e *Entry) error {
+	return upsertEntryClaps(db, e)
+}
 func idNum(id string) int64 {
 	n, _ := strconv.ParseInt(strings.TrimLeft(id, "abcdefghijklmnopqrstuvwxyz"), 10, 64)
 	return n
@@ -499,22 +515,6 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 			}
 		}
 	}
-	if v, ok := kv["pinned"]; ok {
-		var ids []string
-		if json.Unmarshal([]byte(v), &ids) == nil {
-			seenPin := map[string]bool{}
-			for _, id := range ids {
-				id = strings.TrimSpace(id)
-				if id != "" && !seenPin[id] {
-					seenPin[id] = true
-					st.Pinned = append(st.Pinned, id)
-				}
-			}
-			if n := len(st.Pinned); n > maxPinned {
-				st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
-			}
-		}
-	}
 	if v, ok := kv["last_read_entry_id"]; ok {
 		v = strings.TrimSpace(v)
 		if isValidEntryID(v) {
@@ -544,6 +544,182 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 		return nil, false, err
 	}
 	loadRows(db, `SELECT data FROM timers`, func(t *Timer) { st.Timers = append(st.Timers, t) })
+
+	inMemEntries := make(map[string]*Entry, len(st.Entries))
+	for _, e := range st.Entries {
+		if e != nil && e.ID != "" {
+			inMemEntries[e.ID] = e
+		}
+	}
+	lookupEntry := func(id string) *Entry {
+		if e := inMemEntries[id]; e != nil {
+			return e
+		}
+		return loadEntryByID(db, id)
+	}
+
+	// Restore kv.pinned and losslessly merge any kv.later IDs from interim builds
+	// once, then clear kv.later so unpinned items never resurrect on restart.
+	seenPinned := map[string]bool{}
+	appendPinIDs := func(raw string) {
+		var ids []string
+		if json.Unmarshal([]byte(raw), &ids) != nil {
+			return
+		}
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" || seenPinned[id] {
+				continue
+			}
+			if e := lookupEntry(id); !pinnableEntry(e) {
+				continue
+			}
+			seenPinned[id] = true
+			st.Pinned = append(st.Pinned, id)
+		}
+	}
+	if pv, hasPinned := kv["pinned"]; hasPinned {
+		appendPinIDs(pv)
+	}
+	if lv, hasLater := kv["later"]; hasLater {
+		appendPinIDs(lv)
+		if n := len(st.Pinned); n > maxPinned {
+			st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
+		}
+		merged := st.Pinned
+		if merged == nil {
+			merged = []string{}
+		}
+		if b, err := json.Marshal(merged); err == nil {
+			_, _ = db.Exec(`INSERT INTO kv(k,v) VALUES('pinned',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
+		}
+		_, _ = db.Exec(`DELETE FROM kv WHERE k = 'later'`)
+	} else if n := len(st.Pinned); n > maxPinned {
+		st.Pinned = append([]string(nil), st.Pinned[n-maxPinned:]...)
+	}
+
+	// Load or bootstrap kv.pending_ids, strictly pruning entries older than
+	// pendingMaxAge (24h) or already answered by a subsequent user reply in SQLite.
+	nowLoad := time.Now()
+	cutoff := nowLoad.Add(-pendingMaxAge).Unix()
+	recentByID := make(map[string]*Entry, len(st.Entries))
+	recentParentOf := make(map[string]string, len(st.Entries))
+	var recentOrder []*Entry
+	addRecent := func(e *Entry) {
+		if e == nil || e.ID == "" {
+			return
+		}
+		if _, dup := recentByID[e.ID]; dup {
+			return
+		}
+		recentByID[e.ID] = e
+		if e.Re != nil && e.Re.Entry != "" {
+			recentParentOf[e.ID] = e.Re.Entry
+		}
+		recentOrder = append(recentOrder, e)
+	}
+	loadEntryRows(db, `SELECT data, claps, downvoted, source_label, source_url, source_handoff FROM entries WHERE at >= ? ORDER BY n`, addRecent, cutoff)
+	for _, e := range st.Entries {
+		addRecent(e)
+	}
+	userRepliesByThread := map[string][]*Entry{}
+	for _, e := range recentOrder {
+		if e.Role == "user" && e.Re != nil && e.Re.Entry != "" {
+			th := normalizeThreadID(e.Thread)
+			userRepliesByThread[th] = append(userRepliesByThread[th], e)
+		}
+	}
+	isActiveUnansweredPending := func(e *Entry) bool {
+		if e == nil || e.ID == "" || e.Role != "collie" {
+			return false
+		}
+		if st.Dismissed[e.ID] || e.Pick != nil {
+			return false
+		}
+		opts := cleanOptions(e.Options)
+		if len(opts) == 0 && !e.Check {
+			return false
+		}
+		if !e.At.IsZero() && nowLoad.Sub(e.At) > pendingMaxAge {
+			return false
+		}
+		th := normalizeThreadID(e.Thread)
+		eNum := idNum(e.ID)
+		eTopic := effectiveEntryTopicInMap(e, recentByID, st.Workers)
+		for _, u := range userRepliesByThread[th] {
+			if eNum > 0 && idNum(u.ID) > 0 && idNum(u.ID) <= eNum {
+				continue
+			}
+			reID := u.Re.Entry
+			if reID == e.ID {
+				return false
+			}
+			if inReplyChain(reID, e.ID, recentParentOf) || inReplyChain(e.ID, reID, recentParentOf) {
+				uTopic := effectiveEntryTopicInMap(u, recentByID, st.Workers)
+				if !topicsConflict(eTopic, uTopic) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	if v, hasPending := kv["pending_ids"]; hasPending {
+		var ids []string
+		if json.Unmarshal([]byte(v), &ids) == nil {
+			seenPend := map[string]bool{}
+			for _, id := range ids {
+				id = strings.TrimSpace(id)
+				if id == "" || seenPend[id] {
+					continue
+				}
+				e := recentByID[id]
+				if e == nil {
+					e = lookupEntry(id)
+				}
+				if !isActiveUnansweredPending(e) {
+					continue
+				}
+				seenPend[id] = true
+				st.PendingIDs = append(st.PendingIDs, id)
+			}
+			if n := len(st.PendingIDs); n > maxTrackedPending {
+				st.PendingIDs = append([]string(nil), st.PendingIDs[n-maxTrackedPending:]...)
+			}
+			if len(st.PendingIDs) != len(ids) {
+				pruned := st.PendingIDs
+				if pruned == nil {
+					pruned = []string{}
+				}
+				if b, err := json.Marshal(pruned); err == nil {
+					_, _ = db.Exec(`INSERT INTO kv(k,v) VALUES('pending_ids',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
+				}
+			}
+		}
+	} else {
+		// One-time bootstrap for existing databases: recover active (<24h),
+		// unanswered --opt/--check entries from SQLite past the 600-entry window.
+		seenPend := map[string]bool{}
+		for _, e := range recentOrder {
+			if seenPend[e.ID] || !isActiveUnansweredPending(e) {
+				continue
+			}
+			seenPend[e.ID] = true
+			st.PendingIDs = append(st.PendingIDs, e.ID)
+		}
+		if n := len(st.PendingIDs); n > maxTrackedPending {
+			st.PendingIDs = append([]string(nil), st.PendingIDs[n-maxTrackedPending:]...)
+		}
+		if len(st.PendingIDs) > 0 || len(st.Entries) > 0 {
+			boot := st.PendingIDs
+			if boot == nil {
+				boot = []string{}
+			}
+			if b, err := json.Marshal(boot); err == nil {
+				_, _ = db.Exec(`INSERT INTO kv(k,v) VALUES('pending_ids',?) ON CONFLICT(k) DO NOTHING`, string(b))
+			}
+		}
+	}
 	return st, hasSettings, nil
 }
 
@@ -696,6 +872,14 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 		pinned = pinned[len(pinned)-maxPinned:]
 	}
 	putKV("pinned", js(pinned))
+	pendingIDs := st.PendingIDs
+	if pendingIDs == nil {
+		pendingIDs = []string{}
+	}
+	if len(pendingIDs) > maxTrackedPending {
+		pendingIDs = pendingIDs[len(pendingIDs)-maxTrackedPending:]
+	}
+	putKV("pending_ids", js(pendingIDs))
 	putKV("last_read_entry_id", st.LastReadEntryID)
 
 	for _, t := range st.Triggers {
@@ -1272,6 +1456,165 @@ func pruneFeishuOrigins(db *sql.DB, maxRows int) (int64, error) {
 		WHERE entry_id NOT IN (
 			SELECT entry_id FROM feishu_origins
 			ORDER BY created_at DESC, rowid DESC
+			LIMIT ?
+		)`, maxRows)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+const (
+	feishuGroupRefThread = "thread"
+	feishuGroupRefRoot   = "root"
+	feishuGroupRefBotMsg = "bot_msg"
+)
+
+// FeishuGroupThreadRecord persists group thread/root participation and
+// outbound bot message anchors so group_mention_only=true follow-ups survive
+// Hub restarts without amnesia.
+type FeishuGroupThreadRecord struct {
+	AppID     string
+	ChatID    string
+	Kind      string // "thread" | "root" | "bot_msg"
+	RefID     string
+	UpdatedAt int64
+}
+
+func saveFeishuGroupThread(db *sql.DB, rec FeishuGroupThreadRecord) error {
+	if db == nil {
+		return nil
+	}
+	rec.ChatID = strings.TrimSpace(rec.ChatID)
+	rec.Kind = strings.TrimSpace(rec.Kind)
+	rec.RefID = strings.TrimSpace(rec.RefID)
+	if rec.ChatID == "" || rec.Kind == "" || rec.RefID == "" {
+		return nil
+	}
+	if rec.UpdatedAt == 0 {
+		rec.UpdatedAt = time.Now().Unix()
+	}
+	_, err := db.Exec(`
+		INSERT INTO feishu_group_threads(app_id, chat_id, kind, ref_id, updated_at)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(app_id, chat_id, kind, ref_id) DO UPDATE SET
+			updated_at=CASE WHEN excluded.updated_at > feishu_group_threads.updated_at THEN excluded.updated_at ELSE feishu_group_threads.updated_at END`,
+		strings.TrimSpace(rec.AppID), rec.ChatID, rec.Kind, rec.RefID, rec.UpdatedAt)
+	return err
+}
+
+func hasFeishuGroupThread(db *sql.DB, appID, chatID, kind, refID string) (bool, error) {
+	if db == nil {
+		return false, nil
+	}
+	appID = strings.TrimSpace(appID)
+	chatID = strings.TrimSpace(chatID)
+	kind = strings.TrimSpace(kind)
+	refID = strings.TrimSpace(refID)
+	if chatID == "" || kind == "" || refID == "" {
+		return false, nil
+	}
+	var one int
+	err := db.QueryRow(`
+		SELECT 1
+		FROM feishu_group_threads
+		WHERE (?='' OR app_id='' OR app_id=?) AND chat_id=? AND kind=? AND ref_id=?
+		LIMIT 1`,
+		appID, appID, chatID, kind, refID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// hasFeishuGroupOrigin checks persisted feishu_origins rows for a matching
+// group thread_id or canonical root_id (root_id, or message_id when root_id is
+// empty), providing seamless backward compatibility for pre-existing databases
+// and SQLite fallback beyond the in-memory cache cap.
+func hasFeishuGroupOrigin(db *sql.DB, appID, chatID, threadID, rootID string) (bool, error) {
+	if db == nil {
+		return false, nil
+	}
+	appID = strings.TrimSpace(appID)
+	chatID = strings.TrimSpace(chatID)
+	threadID = strings.TrimSpace(threadID)
+	rootID = strings.TrimSpace(rootID)
+	if chatID == "" || (threadID == "" && rootID == "") {
+		return false, nil
+	}
+	var one int
+	err := db.QueryRow(`
+		SELECT 1
+		FROM feishu_origins
+		WHERE (?='' OR app_id='' OR app_id=?)
+		  AND chat_id=?
+		  AND chat_type='group'
+		  AND (
+		    (? != '' AND thread_id = ?)
+		    OR (? != '' AND (CASE WHEN root_id != '' THEN root_id ELSE message_id END) = ?)
+		  )
+		LIMIT 1`,
+		appID, appID, chatID, threadID, threadID, rootID, rootID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// loadFeishuGroupThreads returns up to limit most recent persisted group thread
+// participation records ordered chronologically (oldest first) for deterministic
+// cache rehydration.
+func loadFeishuGroupThreads(db *sql.DB, appID string, limit int) ([]FeishuGroupThreadRecord, error) {
+	if db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	appID = strings.TrimSpace(appID)
+	rows, err := db.Query(`
+		SELECT app_id, chat_id, kind, ref_id, updated_at
+		FROM (
+			SELECT rowid, app_id, chat_id, kind, ref_id, updated_at
+			FROM feishu_group_threads
+			WHERE (?='' OR app_id='' OR app_id=?)
+			ORDER BY updated_at DESC, rowid DESC
+			LIMIT ?
+		)
+		ORDER BY updated_at ASC, rowid ASC`,
+		appID, appID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FeishuGroupThreadRecord
+	for rows.Next() {
+		var rec FeishuGroupThreadRecord
+		if err := rows.Scan(&rec.AppID, &rec.ChatID, &rec.Kind, &rec.RefID, &rec.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// pruneFeishuGroupThreads keeps at most maxRows newest rows in
+// feishu_group_threads so the table stays bounded across long-lived hubs.
+func pruneFeishuGroupThreads(db *sql.DB, maxRows int) (int64, error) {
+	if db == nil || maxRows <= 0 {
+		return 0, nil
+	}
+	res, err := db.Exec(`
+		DELETE FROM feishu_group_threads
+		WHERE rowid NOT IN (
+			SELECT rowid FROM feishu_group_threads
+			ORDER BY updated_at DESC, rowid DESC
 			LIMIT ?
 		)`, maxRows)
 	if err != nil {

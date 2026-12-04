@@ -1,22 +1,27 @@
-  // ───────────────────────────── memory: minimal paper-flow v2 & split/sheet reader
+  // ───────────────────────────── memory: what Collie keeps between sessions
   let memEditing = false;
   let memData = null;
   let memQuery = "";
-  let memSelectedPath = null;
-  let memDoneFoldOpen = false;
-  let memMsgFoldOpen = false;
-  let memReaderLoadSeq = 0;
-  let memDialogSyncing = false;
-  let memReaderDialogBound = false;
-  let memSaving = false;
-  const memFileCache = new Map(); // path -> { text, size, mod, title, preview }
+  let memPreSearchOpen = null;
+  let memDreamExpanded = false;
+  let memInsUndo = null;
+  const memFileCache = new Map(); // path -> { text, size, mod, preview }
   const memDoneState = { files: [], total: 0, loaded: false, loading: false, hasMore: false, version: "" };
   let memSearchTimer = 0;
   let memSearchAbort = null;
-  let memSearchRemote = null; // { query, files, dreams, totalFiles, totalHits, truncated }
+  let memSearchRemote = null; // { query, files, dreams, totalFiles, totalHits, truncated, loading }
+  let memRenderGen = 0;
+  let memRenderRAF = 0;
+  const MEM_SEARCH_OPEN_CAP = 12;
   const MEM_DONE_PAGE = 60;
   const MEM_SEARCH_HL = "mem-search";
-
+  function cancelMemoryDeferredRender() {
+    memRenderGen++;
+    if (memRenderRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(memRenderRAF);
+      memRenderRAF = 0;
+    }
+  }
   function cancelMemorySearch() {
     clearTimeout(memSearchTimer);
     memSearchTimer = 0;
@@ -25,58 +30,23 @@
       memSearchAbort = null;
     }
   }
-  const kb = (n) => `${Math.max(0.1, (Number(n) || 0) / 1024).toFixed(1)} KB`;
-  const kbNum = (n) => ((Number(n) || 0) / 1024).toFixed(1);
+  const kb = (n) => (n / 1024).toFixed(1) + " KB";
+  const kbNum = (n) => (n / 1024).toFixed(1);
   const kbCap = (n) => (n % 1024 === 0 ? String(n / 1024) : (n / 1024).toFixed(1)) + " KB";
-  const memByteLen = (s) => {
-    const str = String(s || "");
-    if (typeof TextEncoder === "function") return new TextEncoder().encode(str).length;
-    return new Blob([str]).size;
-  };
   const dayTime = (t) => {
-    const d = new Date(t);
-    if (Number.isNaN(d.getTime())) return "";
-    const today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
+    const d = new Date(t), today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
     const hm = d.toTimeString().slice(0, 5);
     return d.toDateString() === today ? tx("common.todayTime", "今天 {hm}", { hm }) : d.toDateString() === tmr ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
   };
-  function memCompactTime(mod, nowMs = Date.now()) {
-    if (!mod) return "";
-    const d = new Date(mod);
-    if (Number.isNaN(d.getTime())) return String(mod);
-    const diffMs = nowMs - d.getTime();
-    if (diffMs >= 0 && diffMs < 60000) return tx("mem.timeJustNow", "刚刚");
-    if (diffMs >= 0 && diffMs < 3600000) return tx("mem.timeMinsAgo", "{n} 分钟前", { n: Math.max(1, Math.floor(diffMs / 60000)) });
-    const now = new Date(nowMs);
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const itemDay = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    const diffDays = Math.round((todayStart - itemDay) / 86400000);
-    if (diffDays <= 0) {
-      if (diffMs >= 0 && diffMs < 6 * 3600000) return tx("mem.timeHoursAgo", "{n} 小时前", { n: Math.floor(diffMs / 3600000) });
-      return tx("common.todayTime", "今天 {hm}", { hm: d.toTimeString().slice(0, 5) });
-    }
-    if (diffDays === 1) return tx("mem.timeYesterday", "昨天");
-    if (diffDays > 1 && diffDays < 7) return tx("mem.timeDaysAgo", "{n} 天前", { n: diffDays });
-    const mm = pad2(d.getMonth() + 1), dd = pad2(d.getDate());
-    return d.getFullYear() === now.getFullYear() ? `${mm}-${dd}` : `${d.getFullYear()}-${mm}-${dd}`;
-  }
 
-  function clearMemoryHighlights(root) {
+  function clearMemoryHighlights() {
     try {
       if (typeof CSS !== "undefined" && CSS.highlights) CSS.highlights.delete(MEM_SEARCH_HL);
     } catch {}
-    const scope = root || $("#auto-body");
-    if (scope?.querySelectorAll) {
-      for (const m of scope.querySelectorAll("mark.mem-hl")) {
-        m.replaceWith?.(document.createTextNode(m.textContent || ""));
-      }
-    }
-    const dlg = $("#mem-reader-dialog-inner");
-    if (dlg?.querySelectorAll) {
-      for (const m of dlg.querySelectorAll("mark.mem-hl")) {
-        m.replaceWith?.(document.createTextNode(m.textContent || ""));
-      }
-    }
+  }
+  function clearMemInsUndo() {
+    if (memInsUndo?.timer) clearTimeout(memInsUndo.timer);
+    memInsUndo = null;
   }
   function memQueryTerms(q) {
     return String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -146,16 +116,12 @@
     }
     return out + esc(raw.slice(last));
   }
-  function buildMemorySnippetPlain(text, terms) {
+  function buildMemorySnippet(text, terms) {
     if (!terms.length) return "";
     const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
     let bestLine = "", bestScore = 0;
     for (const rawLine of lines) {
-      const clean = cleanMemInline(
-        rawLine
-          .replace(/^\s*(?:[#>*\-+]|\d+[.)])\s+/, "")
-          .replace(/^\[[ xX]\]\s*/, "")
-      );
+      const clean = rawLine.replace(/^\s*(?:[#>*\-+]|\d+[.)])\s+/, "").replace(/`|\*\*|__/g, "").trim();
       if (!clean) continue;
       const low = clean.toLowerCase();
       let distinct = 0, total = 0;
@@ -174,32 +140,31 @@
     if (!bestLine) return "";
     const ranges = findTermRanges(bestLine, terms);
     const maxLen = 110;
+    let slice = bestLine;
     if (bestLine.length > maxLen && ranges.length) {
       const first = ranges[0][0];
       const start = Math.max(0, first - 28);
       const end = Math.min(bestLine.length, start + maxLen);
-      return (start > 0 ? "…" : "") + bestLine.slice(start, end) + (end < bestLine.length ? "…" : "");
+      slice = (start > 0 ? "…" : "") + bestLine.slice(start, end) + (end < bestLine.length ? "…" : "");
+    } else if (bestLine.length > maxLen) {
+      slice = bestLine.slice(0, maxLen) + "…";
     }
-    return bestLine.length > maxLen ? bestLine.slice(0, maxLen) + "…" : bestLine;
+    return highlightEscapedText(slice, terms);
   }
-  function buildMemorySnippet(text, terms) {
-    return highlightEscapedText(buildMemorySnippetPlain(text, terms), terms);
-  }
-  function applyMemoryHighlights(roots, terms) {
+  function applyMemoryHighlights(root, terms) {
     clearMemoryHighlights();
-    if (!terms || !terms.length) return;
+    if (!root || !terms.length) return;
     if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") return;
-    const list = (Array.isArray(roots) ? roots : [roots]).filter(Boolean);
-    if (!list.length) return;
+    const targets = root.querySelectorAll?.(".mem-body, .mem-ins-list, .mem-dream-sum") || [];
     const useCustom = typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function" && typeof Range === "function";
     const cssRanges = [];
     const MAX_RANGES = 500;
-    for (const root of list) {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (const el of targets) {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const nodes = [];
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
         const p = n.parentElement;
-        if (!p || p.closest?.("textarea, input, kbd, mark.mem-hl, .katex-mathml, .rv-card, .mem-sec-act, .mem-search-kind, .mem-paper-row-time, .mem-dream-time")) continue;
+        if (!p || p.closest?.("form.mem-edit, textarea, button, mark.mem-hl, .mem-ins-acts, .mem-ins-tag, .katex-mathml, .rv-card")) continue;
         if (n.nodeValue && n.nodeValue.trim()) nodes.push(n);
       }
       for (const textNode of nodes) {
@@ -380,96 +345,13 @@
     return { start, end };
   }
 
-  function parseOkrSummary(text) {
-    const items = [];
-    let cur = null;
-    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-      const t = raw.trim();
-      const h2 = /^##\s+(.+)$/.exec(t);
-      if (h2) {
-        const title = cleanMemInline(h2[1].replace(/^O\d+\s*[·:\-—]?\s*/i, ""));
-        cur = { title, focus: "", fallback: "" };
-        items.push(cur);
-        continue;
-      }
-      if (!cur || !t) continue;
-      const unchecked = /^[-*+]\s+\[\s\]\s+(.+)$/.exec(t);
-      if (unchecked && !cur.focus) {
-        cur.focus = cleanMemInline(unchecked[1]);
-        continue;
-      }
-      const checked = /^[-*+]\s+\[[xX]\]\s+(.+)$/.exec(t);
-      if (checked) {
-        cur.fallback = cleanMemInline(checked[1]);
-        continue;
-      }
-      const plain = /^[-*+]\s+(.+)$/.exec(t);
-      if (plain && !cur.focus) {
-        cur.focus = cleanMemInline(plain[1]);
-        continue;
-      }
-      if (!/^#/.test(t) && !cur.focus) {
-        cur.focus = cleanMemInline(t);
-      }
-    }
-    return items;
-  }
-
-  function parseNotesIndexMap(text) {
-    const map = new Map();
-    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-      const m = /^\s*[-*+]\s+`?([^\s`：:]+?\.md)`?\s*[：:\-—–]\s*(.+)$/.exec(raw);
-      if (!m) continue;
-      const rel = m[1].startsWith("notes/") ? m[1] : `notes/${m[1]}`;
-      const desc = cleanMemInline(m[2]);
-      if (desc) map.set(rel, desc);
-    }
-    return map;
-  }
-
-  function parseMessagesLines(text) {
-    const lines = [];
-    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-      const m = /^\s*[-*+]\s+(.+)$/.exec(raw);
-      if (m) {
-        const line = cleanMemInline(m[1]);
-        if (line) lines.push(line);
-      }
-    }
-    return lines;
-  }
-
-  function formatInlineMemMd(s) {
-    return esc(s)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  }
-
   function formatDreamStamp(name) {
     const base = String(name || "").replace(/\.md$/i, "");
     const m = /^(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})$/.exec(base);
     return m ? `${m[1]} ${m[2]}:${m[3]}` : base;
   }
-  function formatDreamShortStamp(name, nowYear = new Date().getFullYear()) {
-    const base = String(name || "").replace(/\.md$/i, "");
-    const m = /^(\d{4})-(\d{2}-\d{2})-(\d{2})(\d{2})$/.exec(base);
-    if (!m) return formatDreamStamp(name);
-    return Number(m[1]) === nowYear ? `${m[2]} ${m[3]}:${m[4]}` : `${m[1]}-${m[2]}`;
-  }
   function extractDreamSummary(dream) {
-    if (!dream) return null;
-    if (!dream.text) {
-      const prev = cleanMemInline(dream.preview || "");
-      if (!prev) return null;
-      return {
-        name: dream.name,
-        stamp: formatDreamStamp(dream.name),
-        headline: prev,
-        oneLine: prev,
-        points: [],
-        hasMore: true,
-      };
-    }
+    if (!dream || !dream.text) return null;
     const lines = String(dream.text).replace(/\r\n?/g, "\n").split("\n");
     let headline = "";
     const points = [];
@@ -497,9 +379,7 @@
     const items = points.length ? points : extraProse;
     if (!headline && !items.length) return null;
     const shownCount = (headline ? 1 : 0) + items.length;
-    const plainOne = typeof stripThreadMarkdownLine === "function"
-      ? stripThreadMarkdownLine(headline || items[0] || "")
-      : cleanMemInline(headline || items[0] || "");
+    const plainOne = stripThreadMarkdownLine(headline || items[0] || "");
     return {
       name: dream.name,
       stamp: formatDreamStamp(dream.name),
@@ -508,6 +388,90 @@
       points: items.slice(0, 3),
       hasMore: meaningfulLines > shownCount || /```|^#{1,6}\s/m.test(dream.text) || dream.text.length > 260,
     };
+  }
+
+  function renderInstructionItemHTML(item, terms) {
+    const itemHit = terms.length > 0 && matchMemoryItem("", "", item.raw, terms).matched;
+    const secTag = item.section && !/\binferred\b|推断/i.test(item.section)
+      ? `<span class="mem-ins-sec">${esc(item.section)}</span>`
+      : "";
+    return `<li class="mem-ins-item${item.inferred ? " is-inferred" : ""}${itemHit ? " is-match" : ""}" data-line="${item.startLine}" data-end-line="${item.endLine}">
+      ${item.inferred ? `<span class="mem-ins-tag">${esc(tx("mem.insInferredTag", "推断"))}</span>` : `<span class="mem-ins-bullet" aria-hidden="true"></span>`}
+      <div class="mem-ins-main">
+        <div class="mem-ins-text">${md(item.md)}</div>
+        ${secTag}
+      </div>
+      <div class="mem-ins-acts">
+        <button type="button" class="mem-ins-btn" data-act="mem-ins-edit" data-line="${item.startLine}" data-end-line="${item.endLine}" title="${esc(tx("mem.insEditTitle", "在原文中定位编辑"))}">${esc(tx("common.edit", "编辑"))}</button>
+        ${item.inferred ? `<button type="button" class="mem-ins-btn is-del" data-act="mem-ins-del" data-line="${item.startLine}" data-end-line="${item.endLine}" title="${esc(tx("mem.insDelTitle", "删除这条推断习惯并保存"))}">${esc(tx("mem.insDelBtn", "删掉"))}</button>` : ""}
+      </div>
+    </li>`;
+  }
+  function instructionsPreviewParts(f, terms, firstLimit = 0) {
+    const parsed = parseInstructions(f.text);
+    const undoBar = memInsUndo ? `<div class="mem-ins-undo" role="status">
+        <span class="mem-ins-undo-msg">${esc(tx("mem.insUndoMsg", "已移除「{label}」", { label: memInsUndo.label }))}</span>
+        <button type="button" class="mem-ins-btn" data-act="mem-ins-undo">${esc(tx("common.undo", "撤销"))}</button>
+      </div>` : "";
+    if (!parsed.total) {
+      if (parsed.extraBlocks.length) return { html: undoBar + md(f.text), deferred: [] };
+      return { html: `${undoBar}<div class="mem-ins-empty muted">${esc(tx("mem.insEmptyDetail", "还没有长期约定。聊天里直接告诉 Collie「以后都……」，它会记在这里；也可以点下方「编辑」直接写。"))}</div>`, deferred: [] };
+    }
+    const expHeadHtml = parsed.explicit.length
+      ? `<div class="mem-ins-gh"><span>${esc(tx("mem.insExplicitHeading", "你亲口说的"))}<span class="mem-ins-gh-cnt">${parsed.explicit.length}</span></span></div>`
+      : "";
+    const infHeadHtml = parsed.inferred.length
+      ? `<div class="mem-ins-gh">
+          <span>${esc(tx("mem.insInferredHeading", "Collie 从对话中推断的"))}<span class="mem-ins-gh-cnt">${parsed.inferred.length}</span></span>
+        <span class="mem-ins-gh-note">${tx("mem.insInferredNoteHtml", "原文标有 <code>(inferred)</code> · 猜错可一键删掉或编辑")}</span>
+        </div>`
+      : "";
+    if (!firstLimit || parsed.total <= firstLimit) {
+      const explicitBlock = parsed.explicit.length ? `<section class="mem-ins-group" data-ins-group="explicit">${expHeadHtml}<ul class="mem-ins-list">${parsed.explicit.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>` : "";
+      const inferredBlock = parsed.inferred.length ? `<section class="mem-ins-group" data-ins-group="inferred">${infHeadHtml}<ul class="mem-ins-list">${parsed.inferred.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>` : "";
+      const extraBlock = parsed.extraBlocks.length ? `<div class="mem-ins-extra">${md(parsed.extraBlocks.join("\n\n"))}</div>` : "";
+      return { html: `<div class="mem-ins-wrap">${undoBar}${explicitBlock}${inferredBlock}${extraBlock}</div>`, deferred: [] };
+    }
+    const CHUNK = 14;
+    const expInit = parsed.explicit.slice(0, firstLimit);
+    const expRest = parsed.explicit.slice(expInit.length);
+    const infRoom = Math.max(0, firstLimit - expInit.length);
+    const infInit = parsed.inferred.slice(0, infRoom);
+    const infRest = parsed.inferred.slice(infInit.length);
+    const explicitBlock = parsed.explicit.length
+      ? `<section class="mem-ins-group" data-ins-group="explicit">${expHeadHtml}<ul class="mem-ins-list">${expInit.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>`
+      : "";
+    const inferredMounted = infInit.length > 0;
+    const inferredBlock = inferredMounted
+      ? `<section class="mem-ins-group" data-ins-group="inferred">${infHeadHtml}<ul class="mem-ins-list">${infInit.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>`
+      : "";
+    const deferred = [];
+    for (let i = 0; i < expRest.length; i += CHUNK) {
+      const slice = expRest.slice(i, i + CHUNK);
+      deferred.push({ targetSel: '[data-ins-group="explicit"] > .mem-ins-list', build: () => slice.map((it) => renderInstructionItemHTML(it, terms)).join("") });
+    }
+    if (infRest.length) {
+      if (!inferredMounted) {
+        const firstInf = infRest.slice(0, CHUNK);
+        deferred.push({ targetSel: ".mem-ins-wrap", build: () => `<section class="mem-ins-group" data-ins-group="inferred">${infHeadHtml}<ul class="mem-ins-list">${firstInf.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>` });
+        for (let i = CHUNK; i < infRest.length; i += CHUNK) {
+          const slice = infRest.slice(i, i + CHUNK);
+          deferred.push({ targetSel: '[data-ins-group="inferred"] > .mem-ins-list', build: () => slice.map((it) => renderInstructionItemHTML(it, terms)).join("") });
+        }
+      } else {
+        for (let i = 0; i < infRest.length; i += CHUNK) {
+          const slice = infRest.slice(i, i + CHUNK);
+          deferred.push({ targetSel: '[data-ins-group="inferred"] > .mem-ins-list', build: () => slice.map((it) => renderInstructionItemHTML(it, terms)).join("") });
+        }
+      }
+    }
+    if (parsed.extraBlocks.length) {
+      deferred.push({ targetSel: ".mem-ins-wrap", build: () => `<div class="mem-ins-extra">${md(parsed.extraBlocks.join("\n\n"))}</div>` });
+    }
+    return { html: `<div class="mem-ins-wrap">${undoBar}${explicitBlock}${inferredBlock}</div>`, deferred };
+  }
+  function instructionsPreviewHTML(f, terms) {
+    return instructionsPreviewParts(f, terms, 0).html;
   }
 
   const DONE_WEEKDAY_KEYS = ["timer.weekdaySun", "timer.weekdayMon", "timer.weekdayTue", "timer.weekdayWed", "timer.weekdayThu", "timer.weekdayFri", "timer.weekdaySat"];
@@ -634,6 +598,194 @@
     }).join("")}</span>`;
   }
 
+  function memToolsHTML(f, wantCrew) {
+    return `<div class="mem-tools">${wantCrew ? renderMemCrewHTML(f.text) : ""}<span class="muted grow">${esc(tx("mem.updatedAt", "{time} 更新", { time: dayTime(f.mod) }))}</span><button type="button" class="btn small" data-act="mem-edit">${esc(tx("common.edit", "编辑"))}</button></div>`;
+  }
+
+  function resolveCachedMemFile(path, kind = "file") {
+    const key = kind === "dream" ? `dreams/${path}` : path;
+    const cached = memFileCache.get(key);
+    if (kind === "dream") {
+      const d = (memData?.dreams || []).find((x) => x.name === path)
+        || (memSearchRemote?.dreams || []).find((x) => x.name === path);
+      if (cached) return { ...(d || { name: path }), ...cached, name: path, summary_only: false };
+      return d || null;
+    }
+    const f = (memData?.files || []).find((x) => x.name === path)
+      || (memDoneState.files || []).find((x) => x.name === path)
+      || (memSearchRemote?.files || []).find((x) => x.name === path);
+    if (cached) return { ...(f || { name: path }), ...cached, name: path, summary_only: false };
+    return f || null;
+  }
+
+  async function ensureMemFileText(path, kind = "file") {
+    const existing = resolveCachedMemFile(path, kind);
+    if (existing && !existing.summary_only && typeof existing.text === "string" && (existing.text.length > 0 || existing.size === 0)) {
+      return existing;
+    }
+    const reqPath = kind === "dream" ? `dreams/${path}` : path;
+    const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
+    const f = res?.file;
+    if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
+    const entry = {
+      text: f.text || "",
+      size: f.size ?? existing?.size ?? 0,
+      mod: f.mod || existing?.mod,
+      title: f.title || existing?.title || memTitleFromText(f.text || ""),
+      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
+    };
+    memFileCache.set(reqPath, entry);
+    if (existing) {
+      existing.text = entry.text;
+      existing.size = entry.size;
+      existing.mod = entry.mod;
+      existing.title = entry.title;
+      existing.preview = entry.preview;
+      existing.summary_only = false;
+    }
+    return { ...(existing || f), ...entry, name: kind === "dream" ? path : (f.name || path), summary_only: false };
+  }
+
+  function ensureMemoryEditForm(box, text) {
+    if (!box) return null;
+    let form = box.querySelector?.("form.mem-edit");
+    if (!form) {
+      form = document.createElement("form");
+      form.className = "mem-edit";
+      form.hidden = true;
+      form.innerHTML = `<textarea name="text" spellcheck="false"></textarea>
+        <div class="form-actions"><span class="muted grow">${esc(tx("mem.editEffectNote", "Collie 下次读这个文件时生效。"))}</span><button type="button" class="btn small" data-act="mem-cancel">${esc(tx("common.cancel", "取消"))}</button><button class="btn primary small">${esc(tx("common.save", "保存"))}</button></div>`;
+      box.append(form);
+    }
+    const ta = form.querySelector?.("textarea");
+    if (ta && typeof text === "string") ta.value = text;
+    return form;
+  }
+
+  async function hydrateMemoryFold(detailsEl) {
+    if (!detailsEl || !detailsEl.open) return;
+    const viewEl = detailsEl.querySelector?.('[data-view][data-mem-lazy="1"]');
+    if (!viewEl) return;
+    const kind = viewEl.dataset?.memKind === "dream" ? "dream" : "file";
+    const path = kind === "dream"
+      ? String(detailsEl.dataset?.memKey || "").replace(/^dream:/, "")
+      : String(detailsEl.dataset?.path || "");
+    if (!path) return;
+    const wantCrew = viewEl.dataset?.memCrew === "1";
+    const wantEdit = viewEl.dataset?.memEdit === "1";
+    const stripH1 = viewEl.dataset?.memStripH1 === "1";
+    if (viewEl.dataset.memLoading === "1") return;
+    const cached = resolveCachedMemFile(path, kind);
+    const hasBody = cached && !cached.summary_only && (typeof cached.text === "string") && (cached.text.length > 0 || cached.size === 0);
+    if (!hasBody) {
+      viewEl.dataset.memLoading = "1";
+      viewEl.innerHTML = `<div class="mem-lazy-hint muted">${esc(tx("mem.loadingBody", "加载正文…"))}</div>`;
+    }
+    let file = cached;
+    try {
+      if (!hasBody) file = await ensureMemFileText(path, kind);
+    } catch (err) {
+      delete viewEl.dataset.memLoading;
+      if (detailsEl.isConnected) viewEl.innerHTML = `<div class="mem-lazy-hint muted">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
+      return;
+    }
+    delete viewEl.dataset.memLoading;
+    if (!detailsEl.isConnected || !file) return;
+    viewEl.removeAttribute("data-mem-lazy");
+    viewEl.innerHTML = md(stripH1 ? stripLeadingMemHeading(file.text || "") : (file.text || ""));
+    hydrateRichContent(viewEl);
+    gmIn(viewEl, "is-gm-swap");
+    if (wantEdit && !detailsEl.querySelector?.(".mem-tools")) {
+      viewEl.insertAdjacentHTML?.("afterend", memToolsHTML(file, wantCrew));
+    }
+    const terms = memQueryTerms(memQuery);
+    if (terms.length) applyMemoryHighlights($("#mem-content"), terms);
+  }
+
+  function renderDoneBucketsInnerHTML(doneItems, doneTotal, hasMore, searching, terms, cardFn) {
+    const doneBuckets = bucketDoneMemoryItems(doneItems);
+    const bucketsHtml = doneBuckets.map((b, bi) => {
+      const openBucket = searching || (bi === 0 && b.kind === "day");
+      return `<details class="mem-done-bucket" ${openBucket ? "open" : ""} data-mem-key="${esc(b.key)}" data-done-bucket="${esc(b.kind)}"><summary><span class="mem-done-bname">${esc(b.label)}</span><span class="mem-done-bcnt">${esc(tx("mem.doneCount", "{n} 件", { n: b.items.length }))}</span></summary><div class="mem-done-blist">${b.items.map(({ f, hit }) => cardFn(f, { label: f.name.replace(/^tasks\/done\//, ""), crew: true }, hit)).join("")}</div></details>`;
+    }).join("");
+    const moreHtml = !searching && hasMore && doneTotal > doneItems.length
+      ? `<div class="mem-more-row"><button type="button" class="btn small mem-more-btn" data-act="mem-done-more">${esc(tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: doneItems.length, total: doneTotal }))}</button></div>`
+      : "";
+    return bucketsHtml + moreHtml;
+  }
+
+  async function loadMoreDoneMemory(detailsEl, { reset = false } = {}) {
+    if (memDoneState.loading) return;
+    memDoneState.loading = true;
+    const container = detailsEl?.querySelector?.(".mem-done-buckets");
+    const moreBtn = container?.querySelector?.('[data-act="mem-done-more"]');
+    if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = tx("common.loading", "加载中…"); }
+    else if (reset && container && !memDoneState.files.length) {
+      container.innerHTML = `<div class="mem-lazy-hint muted">${esc(tx("mem.doneLoadingList", "加载归档列表…"))}</div>`;
+    }
+    const offset = reset ? 0 : memDoneState.files.length;
+    try {
+      const res = await api(`/api/super/memory/done?offset=${offset}&limit=${MEM_DONE_PAGE}`);
+      const batch = Array.isArray(res?.files) ? res.files : [];
+      if (reset) {
+        memDoneState.files = batch;
+      } else {
+        const seen = new Set(memDoneState.files.map((x) => x.name));
+        for (const f of batch) {
+          if (!seen.has(f.name)) {
+            seen.add(f.name);
+            memDoneState.files.push(f);
+          }
+        }
+      }
+      memDoneState.total = Math.max(Number(res?.total) || 0, memDoneState.files.length);
+      memDoneState.hasMore = !!res?.has_more;
+      memDoneState.loaded = true;
+      memDoneState.version = memData?.version || "";
+      if (detailsEl?.isConnected && container && view === "auto" && autoTab === "memory" && !memQuery.trim()) {
+        detailsEl.removeAttribute("data-done-lazy");
+        const prevOpen = snapshotOpenMemoryKeys(container);
+        const firstLoad = reset && offset === 0 && !prevOpen.size;
+        const doneItems = memDoneState.files.map((f) => ({ f, hit: null }));
+        const renderDoneCard = (f, o) => renderMemoryCardHTML(f, o, null, [], { searching: false, forceOpen: false });
+        container.innerHTML = renderDoneBucketsInnerHTML(doneItems, memDoneState.total, memDoneState.hasMore, false, [], renderDoneCard);
+        gmIn(container, "is-gm-swap");
+        if (!firstLoad && prevOpen.size) {
+          restoreOpenMemoryKeys(container, prevOpen);
+          // Re-hydrate any already-open card inside the preserved buckets.
+          for (const openFold of container.querySelectorAll?.("details.mem-fold[open]") || []) {
+            hydrateMemoryFold(openFold);
+          }
+        }
+      }
+    } catch (err) {
+      if (container && reset && !memDoneState.files.length) {
+        container.innerHTML = `<div class="mem-lazy-hint muted">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
+      } else {
+        toast(err.message || tx("mem.doneLoadFailed", "加载归档失败"), "attn");
+      }
+    } finally {
+      memDoneState.loading = false;
+      const btn = detailsEl?.querySelector?.('[data-act="mem-done-more"]');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: memDoneState.files.length, total: memDoneState.total });
+      }
+    }
+  }
+
+  function buildRemoteSearchMemoryView(base, remote) {
+    return {
+      ...base,
+      files: remote.files || [],
+      dreams: remote.dreams || [],
+      done_count: (remote.files || []).filter((f) => f.name.startsWith("tasks/done/")).length,
+      _searchTotalFiles: remote.totalFiles,
+      _searchTotalHits: remote.totalHits,
+      _searchTruncated: remote.truncated,
+    };
+  }
+
   function cleanMemInline(s) {
     return String(s || "")
       .replace(/\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\)/g, "$1")
@@ -703,969 +855,366 @@
     return rest.trim() ? rest : norm;
   }
 
-  function memClassifyPath(path, legacy = false) {
-    if (legacy) return "legacy";
-    const p = String(path || "");
-    if (p === "okr.md") return "okr";
-    if (p === "instructions.md") return "instructions";
-    if (p === "messages.md") return "messages";
-    if (p.startsWith("dreams/")) return "dream";
-    if (p.startsWith("tasks/done/")) return "done";
-    if (p.startsWith("tasks/")) return "task";
-    if (p.startsWith("notes/")) return "note";
-    return "note";
+  function resolveMemoryCardTitle(fUse, label, o = {}) {
+    if (o.sub !== undefined) {
+      return { subText: String(o.sub), usedHeadingTitle: false };
+    }
+    const bodyPreview = (fUse.preview != null && fUse.preview !== "") ? fUse.preview : memFirstLine(fUse.text || "", "");
+    if (o.preferPreview) {
+      return { subText: bodyPreview, usedHeadingTitle: false };
+    }
+    const rawTitle = (fUse.title != null && fUse.title !== "") ? fUse.title : memTitleFromText(fUse.text || "");
+    if (rawTitle && !isRedundantMemTitle(rawTitle, label, fUse.name)) {
+      return { subText: rawTitle, usedHeadingTitle: true };
+    }
+    return { subText: bodyPreview, usedHeadingTitle: false };
   }
 
-  function memIsPathEditable(path, legacy = false) {
-    const kind = memClassifyPath(path, legacy);
-    return kind !== "dream" && kind !== "messages" && kind !== "legacy";
-  }
-
-  function memKindLabel(kind, forReader = false) {
-    switch (kind) {
-      case "okr": return tx("mem.kindOkr", "目标");
-      case "instructions": return tx("mem.kindRules", "长期约定");
-      case "task": return tx("mem.kindTask", "进行中");
-      case "done": return forReader ? tx("mem.kindDone", "已完成归档") : tx("mem.kindDoneShort", "已归档");
-      case "note": return tx("mem.kindNote", "笔记");
-      case "dream": return forReader ? tx("mem.kindDreamRO", "整理日志 · 只读") : tx("mem.kindDream", "整理日志");
-      case "messages": return forReader ? tx("mem.kindMessagesRO", "对话缓存 · 只读") : tx("mem.kindMessages", "对话缓存");
-      case "legacy": return forReader ? tx("mem.kindLegacyRO", "旧版记忆 · 只读") : tx("mem.legacyTitle", "旧版记忆");
-      default: return tx("mem.kindMemory", "记忆");
-    }
-  }
-
-  function resolveMemRowTitle(f, kind) {
-    if (!f) return "";
-    const k = kind || memClassifyPath(f.name, f.legacy);
-    if (k === "dream") {
-      const base = String(f.name || "").replace(/^dreams\//, "");
-      return tx("mem.dreamLogTitle", "整理日志 · {stamp}", { stamp: formatDreamStamp(base) });
-    }
-    if (k === "messages") return tx("mem.msgFootTitle", "最近对话缓存");
-    const rawTitle = (f.title != null && f.title !== "") ? f.title : memTitleFromText(f.text || "");
-    if (k === "instructions") {
-      return rawTitle && !isRedundantMemTitle(rawTitle, "instructions.md", f.name) ? rawTitle : tx("mem.rulesTitle", "长期约定");
-    }
-    if (k === "okr") {
-      return rawTitle || tx("mem.okrTitle", "目标");
-    }
-    const baseName = String(f.name || "").split("/").pop() || f.name || "";
-    if (rawTitle && !isRedundantMemTitle(rawTitle, baseName, f.name)) {
-      return rawTitle;
-    }
-    return baseName;
-  }
-
-  function resolveMemRowSummary(f, kind, noteIdxMap = null) {
-    if (!f) return "";
-    const k = kind || memClassifyPath(f.name, f.legacy);
-    if (k === "dream") {
-      const sum = extractDreamSummary(f);
-      return sum?.oneLine || cleanMemInline(f.preview || "") || f.name;
-    }
-    if (k === "note" && noteIdxMap?.has(f.name)) {
-      return noteIdxMap.get(f.name);
-    }
-    const bodyPreview = (f.preview != null && f.preview !== "") ? cleanMemInline(f.preview) : memFirstLine(f.text || "", "");
-    return bodyPreview;
-  }
-
-  function resolveCachedMemFile(path, kind = "file") {
-    const reqPath = kind === "dream" ? (String(path).startsWith("dreams/") ? path : `dreams/${path}`) : String(path || "");
-    const isDream = kind === "dream" || reqPath.startsWith("dreams/");
-    const dreamName = isDream ? reqPath.replace(/^dreams\//, "") : "";
-    const cached = memFileCache.get(reqPath);
-    if (isDream) {
-      const d = (memData?.dreams || []).find((x) => x.name === dreamName)
-        || (memSearchRemote?.dreams || []).find((x) => x.name === dreamName);
-      if (cached) return { ...(d || { name: dreamName }), ...cached, name: dreamName, path: reqPath, kind: "dream", summary_only: false };
-      return d ? { ...d, path: reqPath, kind: "dream" } : null;
-    }
-    const f = (memData?.files || []).find((x) => x.name === reqPath)
-      || (memDoneState.files || []).find((x) => x.name === reqPath)
-      || (memSearchRemote?.files || []).find((x) => x.name === reqPath);
-    if (cached) return { ...(f || { name: reqPath }), ...cached, name: reqPath, path: reqPath, kind: memClassifyPath(reqPath, f?.legacy), summary_only: false };
-    return f ? { ...f, path: reqPath, kind: memClassifyPath(reqPath, f.legacy) } : null;
-  }
-
-  async function ensureMemFileText(path, kind = "file") {
-    const reqPath = kind === "dream" ? (String(path).startsWith("dreams/") ? path : `dreams/${path}`) : String(path || "");
-    const isDream = kind === "dream" || reqPath.startsWith("dreams/");
-    const existing = resolveCachedMemFile(reqPath, isDream ? "dream" : "file");
-    if (existing && !existing.summary_only && typeof existing.text === "string" && (existing.text.length > 0 || existing.size === 0)) {
-      return existing;
-    }
-    const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
-    const f = res?.file;
-    if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
-    const entry = {
-      text: f.text || "",
-      size: f.size ?? existing?.size ?? memByteLen(f.text || ""),
-      mod: f.mod || existing?.mod,
-      title: f.title || existing?.title || memTitleFromText(f.text || ""),
-      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
-    };
-    memFileCache.set(reqPath, entry);
-    // Sync back into live data arrays if present
-    const targetList = isDream ? (memData?.dreams || []) : [...(memData?.files || []), ...(memDoneState.files || [])];
-    const matchName = isDream ? reqPath.replace(/^dreams\//, "") : reqPath;
-    for (const item of targetList) {
-      if (item && item.name === matchName) {
-        item.text = entry.text;
-        item.size = entry.size;
-        item.mod = entry.mod;
-        item.title = entry.title;
-        item.preview = entry.preview;
-        item.summary_only = false;
-      }
-    }
-    return {
-      ...(existing || f),
-      ...entry,
-      name: isDream ? matchName : (f.name || reqPath),
-      path: reqPath,
-      kind: isDream ? "dream" : memClassifyPath(reqPath, f.legacy || existing?.legacy),
-      legacy: !!(f.legacy || existing?.legacy),
-      summary_only: false,
-    };
-  }
-
-  function renderMemPaperRowHTML(f, kind, noteIdxMap = null) {
+  function renderMemoryCardHTML(f, o = {}, hit = null, terms = [], ctx = {}) {
+    const searching = !!ctx.searching;
+    const edit = !f.legacy && o.edit !== false;
+    const label = o.label || f.name;
     const resolved = memFileCache.get(f.name);
     const fUse = resolved ? { ...f, ...resolved, name: f.name, summary_only: false } : f;
-    const title = resolveMemRowTitle(fUse, kind);
-    const summary = resolveMemRowSummary(fUse, kind, noteIdxMap);
-    const timeStr = memCompactTime(fUse.mod);
-    const sel = memSelectedPath === fUse.name ? " is-selected" : "";
-    return `<button type="button" class="mem-paper-row${sel}" data-open-path="${esc(fUse.name)}">
-      <span class="mem-paper-row-top">
-        <span class="mem-paper-row-title">${esc(title)}</span>
-        ${timeStr ? `<span class="mem-paper-row-time tnum">${esc(timeStr)}</span>` : ""}
-      </span>
-      ${summary && summary !== title ? `<span class="mem-paper-row-summary">${esc(summary)}</span>` : ""}
-    </button>`;
-  }
-
-  function renderDoneListInnerHTML(doneFiles, doneTotal, hasMore) {
-    const rowsHtml = doneFiles.map((f) => renderMemPaperRowHTML(f, "done")).join("");
-    const moreHtml = hasMore && doneTotal > doneFiles.length
-      ? `<div class="mem-more-row"><button type="button" class="mem-btn-ghost mem-more-btn tnum" data-act="mem-done-more">${esc(tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: doneFiles.length, total: doneTotal }))}</button></div>`
-      : "";
-    return rowsHtml + moreHtml;
-  }
-
-  async function loadMoreDoneMemory(detailsEl, { reset = false } = {}) {
-    if (memDoneState.loading) return;
-    memDoneState.loading = true;
-    const container = detailsEl?.querySelector?.(".mem-done-list");
-    const moreBtn = container?.querySelector?.('[data-act="mem-done-more"]');
-    if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = tx("common.loading", "加载中…"); }
-    else if (reset && container && !memDoneState.files.length) {
-      container.innerHTML = `<div class="mem-lazy-hint">${esc(tx("mem.doneLoadingList", "加载归档列表…"))}</div>`;
+    const { subText, usedHeadingTitle } = resolveMemoryCardTitle(fUse, label, o);
+    const titleMatches = !!(searching && subText && findTermRanges(subText, terms).length);
+    const snipHtml = searching && !titleMatches && hit?.bodyHit ? buildMemorySnippet(fUse.text || "", terms) : "";
+    const subHtml = snipHtml ? snipHtml : (searching ? highlightEscapedText(subText, terms) : esc(subText));
+    const labelHtml = searching ? highlightEscapedText(label, terms) : esc(label);
+    const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
+    const modText = o.showMod && fUse.mod && !Number.isNaN(new Date(fUse.mod).getTime()) ? dayTime(fUse.mod) : "";
+    const modHtml = modText ? `<span class="muted mem-mod">${esc(modText)}</span>` : "";
+    const chevHtml = o.showChevron ? `<svg class="mem-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg>` : "";
+    const stripH1 = !o.customBody && usedHeadingTitle && !snipHtml;
+    const isLabelOnly = !subHtml;
+    const isOpen = ctx.forceOpen !== undefined ? !!ctx.forceOpen : (searching ? true : !!o.open);
+    const foldCls = `mem-fold${isLabelOnly ? " is-label-only" : ""}${o.plain ? " is-plain" : ""}`;
+    const summaryHtml = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-name" title="${esc(fUse.name)}">${labelHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span>${modHtml}${chevHtml}</span></summary>`;
+    if (isOpen) {
+      const bodyHtml = o.customBody ? o.customBody(fUse) : md(stripH1 ? stripLeadingMemHeading(fUse.text || "") : (fUse.text || ""));
+      return `<details class="${foldCls}" open data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
+        <div class="mem-body msg assistant" data-view>${bodyHtml}</div>
+        ${edit ? memToolsHTML(fUse, !!o.crew) : ""}
+      </details>`;
     }
-    const offset = reset ? 0 : memDoneState.files.length;
-    try {
-      const res = await api(`/api/super/memory/done?offset=${offset}&limit=${MEM_DONE_PAGE}`);
-      const batch = Array.isArray(res?.files) ? res.files : [];
-      if (reset) {
-        memDoneState.files = batch;
-      } else {
-        const seen = new Set(memDoneState.files.map((x) => x.name));
-        for (const f of batch) {
-          if (!seen.has(f.name)) {
-            seen.add(f.name);
-            memDoneState.files.push(f);
-          }
-        }
-      }
-      memDoneState.total = Math.max(Number(res?.total) || 0, memDoneState.files.length);
-      memDoneState.hasMore = !!res?.has_more;
-      memDoneState.loaded = true;
-      memDoneState.version = memData?.version || "";
-      if (detailsEl?.isConnected && container && view === "auto" && autoTab === "memory" && !memQuery.trim()) {
-        detailsEl.removeAttribute("data-done-lazy");
-        container.innerHTML = renderDoneListInnerHTML(memDoneState.files, memDoneState.total, memDoneState.hasMore);
-      }
-    } catch (err) {
-      if (container && reset && !memDoneState.files.length) {
-        container.innerHTML = `<div class="mem-lazy-hint">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
-      } else {
-        toast(err.message || tx("mem.doneLoadFailed", "加载归档失败"), "attn");
-      }
-    } finally {
-      memDoneState.loading = false;
-      const btn = detailsEl?.querySelector?.('[data-act="mem-done-more"]');
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: memDoneState.files.length, total: memDoneState.total });
-      }
-    }
+    return `<details class="${foldCls}" data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
+      <div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-crew="${o.crew ? "1" : ""}" data-mem-edit="${edit ? "1" : ""}" data-mem-strip-h1="${stripH1 ? "1" : ""}" data-mem-kind="file"></div>
+    </details>`;
   }
 
-  function buildRemoteSearchMemoryView(base, remote) {
-    return {
-      ...base,
-      files: remote.files || [],
-      dreams: remote.dreams || [],
-      done_count: (remote.files || []).filter((f) => f.name.startsWith("tasks/done/")).length,
-      _searchTotalFiles: remote.totalFiles,
-      _searchTotalHits: remote.totalHits,
-      _searchTruncated: remote.truncated,
-    };
-  }
-
-  function renderMemoryHTML(r, query = "") {
-    const files = r?.files || [];
-    const dreams = r?.dreams || [];
+  function renderMemoryHTML(r, query = "", opts = null) {
+    const staged = !!opts?.staged;
+    const files = r.files || [];
+    const dreams = r.dreams || [];
     const terms = memQueryTerms(query);
     const searching = terms.length > 0;
-    const by = (fn) => files.filter(fn);
-
-    const okrFile = files.find((f) => f.name === "okr.md" && !f.legacy) || null;
-    const insFile = files.find((f) => f.name === "instructions.md" && !f.legacy) || null;
-    const msgFile = files.find((f) => f.name === "messages.md" && !f.legacy) || null;
-    const noteIndexFile = files.find((f) => f.name === "notes/index.md" && !f.legacy) || null;
-    const noteIdxMap = parseNotesIndexMap(
-      (memFileCache.get("notes/index.md")?.text ?? noteIndexFile?.text) || ""
-    );
-
-    const activeTasks = by((f) => !f.legacy && /^tasks\/[^/]+\.md$/.test(f.name))
-      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0));
-    let doneTasks = by((f) => !f.legacy && f.name.startsWith("tasks/done/"))
-      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0));
-    const usingLazyDone = !searching && !doneTasks.length && r === memData && memDoneState.loaded && memDoneState.files.length > 0;
-    if (usingLazyDone) doneTasks = memDoneState.files;
-    const doneTotal = Math.max(doneTasks.length, Number(r?.done_count) || 0, usingLazyDone ? memDoneState.total : 0);
-
-    const allNotes = by((f) => !f.legacy && f.name.startsWith("notes/"))
-      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0) || a.name.localeCompare(b.name));
-    const topicNotes = allNotes.filter((f) => f.name !== "notes/index.md");
-    const extraFiles = by((f) => !f.legacy && f.name !== "okr.md" && f.name !== "instructions.md" && f.name !== "messages.md" && !f.name.startsWith("tasks/") && !f.name.startsWith("notes/"));
-    const displayNotes = topicNotes.length ? [...topicNotes, ...extraFiles] : [...allNotes, ...extraFiles];
-    const legacyFiles = by((f) => f.legacy);
-
-    const msgBytes = r?.messages ?? (msgFile ? msgFile.size || 0 : 0);
-    const upFront = r?.up_front ?? Math.max(0, (r?.loaded || 0) - msgBytes);
-    const budget = r?.budget || (10 << 10);
-    const overBudget = upFront > budget;
-
-    if (searching) {
-      let matchedFiles = 0;
-      let totalHits = 0;
-      const matches = [];
-      const pushFile = (f) => {
+    const by = (f) => files.filter(f);
+    const dream = r.dreaming ? tx("mem.dreamingBanner", "<b>Collie 正在做梦</b>：回顾最近的对话，整理记忆。整理完会自己醒来，期间的消息会先攒着。")
+      : esc(tx("mem.dreamLast", "上次做梦：{last}　·　下次：{next}", {
+          last: r.last_dream ? dayTime(r.last_dream) : tx("mem.dreamNever", "还没有"),
+          next: r.next_dream ? tx("mem.dreamNextNote", "{time}（当天有新对话才会做）", { time: dayTime(r.next_dream) }) : tx("mem.dreamOff", "已关闭"),
+        }));
+    let matchedFiles = 0;
+    let totalHits = 0;
+    let searchOpenRemaining = MEM_SEARCH_OPEN_CAP;
+    const card = (f, o = {}, hit = null) => {
+      let forceOpen;
+      if (searching) {
+        if (searchOpenRemaining > 0) {
+          searchOpenRemaining--;
+          forceOpen = true;
+        } else {
+          forceOpen = false;
+        }
+      }
+      return renderMemoryCardHTML(f, o, hit, terms, { searching, forceOpen });
+    };
+    const filterFiles = (list, labelOf) => {
+      if (!searching) return list.map((f) => ({ f, hit: null }));
+      const out = [];
+      for (const f of list) {
+        const lbl = labelOf ? labelOf(f) : f.name;
         const cached = memFileCache.get(f.name);
-        const fUse = cached ? { ...f, ...cached, name: f.name, summary_only: false } : f;
-        const kind = memClassifyPath(fUse.name, fUse.legacy);
-        const title = resolveMemRowTitle(fUse, kind);
-        const summary = resolveMemRowSummary(fUse, kind, noteIdxMap);
-        const hayBody = [fUse.text || "", fUse.title || "", fUse.preview || "", summary || ""].filter(Boolean).join("\n");
-        const hit = matchMemoryItem(title, fUse.name, hayBody, terms);
-        if (!hit.matched) return;
-        matchedFiles++;
-        totalHits += hit.hits;
-        const snippet = buildMemorySnippetPlain(fUse.text || summary || "", terms) || summary;
-        matches.push({
-          path: fUse.name,
-          kind,
-          title,
-          time: memCompactTime(fUse.mod),
-          snippet,
-        });
+        const text = cached ? cached.text : (f.text || [f.title, f.preview].filter(Boolean).join("\n") || "");
+        const hit = matchMemoryItem(lbl, f.name, text, terms);
+        if (hit.matched) {
+          matchedFiles++;
+          totalHits += hit.hits;
+          out.push({ f: cached ? { ...f, ...cached, name: f.name } : f, hit });
+        }
+      }
+      return out;
+    };
+    const group = (title, note, list, o = {}) => {
+      const labelOf = (f, i) => {
+        const cfg = typeof o.card === "function" ? o.card(f, i) : o.card || {};
+        return cfg.label || f.name;
       };
+      const items = filterFiles(list, labelOf);
+      if (searching && !items.length) return "";
+      if (!items.length && !o.always) return "";
+      const noteText = searching ? tx("mem.hitFiles", "命中 {n} 项", { n: items.length }) : note;
+      const cardCls = o.deferFolds && !searching ? "card mem-defer-card" : "card";
+      const secAttr = o.secKey ? ` data-mem-sec="${esc(o.secKey)}"` : "";
+      return `<h4 class="mem-h">${title}<span class="muted">${noteText}</span></h4>
+      <div class="${cardCls}"${secAttr}>${items.length ? items.map(({ f, hit }, i) => card(f, typeof o.card === "function" ? o.card(f, i) : o.card || {}, hit)).join("") : `<div class="empty-row">${esc(o.empty || tx("common.empty", "空"))}</div>`}</div>`;
+    };
+    const okrs = by((f) => f.name === "okr.md" && !f.legacy);
+    const ins = by((f) => f.name === "instructions.md");
+    const tasks = by((f) => /^tasks\/[^/]+\.md$/.test(f.name));
+    const notes = by((f) => f.name.startsWith("notes/")).sort((a, b) => (a.name === "notes/index.md" ? -1 : b.name === "notes/index.md" ? 1 : a.name.localeCompare(b.name)));
+    let done = by((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
+    const usingLazyDone = !searching && !done.length && r === memData && memDoneState.loaded && memDoneState.files.length > 0;
+    if (usingLazyDone) {
+      done = memDoneState.files;
+    }
+    const doneTotal = Math.max(done.length, Number(r.done_count) || 0, usingLazyDone ? memDoneState.total : 0);
+    const msgs = by((f) => f.name === "messages.md");
+    const legacy = by((f) => f.legacy);
+    const msgBytes = r.messages ?? msgs.reduce((s, f) => s + (f.size || 0), 0);
+    const upFront = r.up_front ?? Math.max(0, (r.loaded || 0) - msgBytes);
+    const budget = r.budget || (10 << 10);
+    const over = upFront > budget;
 
-      if (okrFile) pushFile(okrFile);
-      for (const f of activeTasks) pushFile(f);
-      if (insFile) pushFile(insFile);
-      for (const f of allNotes) pushFile(f);
-      for (const f of extraFiles) pushFile(f);
-      for (const d of dreams) {
-        const path = `dreams/${d.name}`;
-        const cached = memFileCache.get(path);
-        const dUse = cached ? { ...d, ...cached, name: d.name, summary_only: false } : d;
-        const title = resolveMemRowTitle(dUse, "dream");
-        const summary = resolveMemRowSummary(dUse, "dream");
-        const hayBody = [dUse.text || "", dUse.preview || "", summary || ""].filter(Boolean).join("\n");
-        const hit = matchMemoryItem(title, path, hayBody, terms);
-        if (!hit.matched) continue;
-        matchedFiles++;
-        totalHits += hit.hits;
-        const snippet = buildMemorySnippetPlain(dUse.text || summary || "", terms) || summary;
-        matches.push({
-          path,
-          kind: "dream",
-          title,
-          time: formatDreamShortStamp(dUse.name),
-          snippet,
+    // Top Dream Status Card + Slim 1-Line Latest Dream Summary (click to expand full journal)
+    let statusCard = "";
+    if (!searching) {
+      const latestDream = dreams[0] || null;
+      const latestSum = latestDream ? extractDreamSummary(latestDream) : null;
+      const dreamSumHtml = latestSum ? `<div class="mem-dream-sum" data-dream-name="${esc(latestDream.name)}">
+          <button type="button" class="mem-dream-row" data-act="dream-sum-toggle" aria-expanded="${memDreamExpanded ? "true" : "false"}" aria-controls="mem-dream-full">
+            <span class="mem-dream-sum-title">${esc(tx("mem.dreamSummaryTitle", "最近做梦摘要"))}<span class="mem-dream-sum-stamp">${esc(latestSum.stamp)}</span></span>
+            <span class="mem-dream-one" title="${esc(latestSum.oneLine)}">${esc(latestSum.oneLine)}</span>
+            <span class="mem-dream-chev"><span>${esc(memDreamExpanded ? tx("common.collapse", "收起") : tx("common.expandDetails", "展开详情"))}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg></span>
+          </button>
+          ${memDreamExpanded ? `<div id="mem-dream-full" class="mem-dream-full msg assistant">${md(latestDream.text)}</div>` : ""}
+        </div>` : "";
+      statusCard = `<div class="card mem-status-card"><div class="mem-dream"><span class="dot ${r.dreaming ? "starting" : "asleep"}"></span><span class="grow">${dream}</span>
+          <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${esc(r.dreaming ? tx("mem.dreamingBtn", "做梦中…") : tx("mem.dreamNowBtn", "现在整理"))}</button></div>
+          ${dreamSumHtml}
+          <div class="mem-load">
+            <div class="mem-load-row">
+              <span class="mem-load-main" id="mem-front-label">${esc(tx("mem.frontLabel", "前置记忆"))} <b class="${over ? "warn" : ""}">${kbNum(upFront)}</b> / ${kbCap(budget)}${over ? `<span class="mem-warn-note">${esc(tx("mem.overBudget", "超出预算，做梦时会精简"))}</span>` : ""}</span>
+        <span class="mem-load-msg">${esc(tx("mem.recentMsg", "近期消息"))} <b>${kb(msgBytes)}</b><span class="muted">${esc(tx("mem.autoRecorded", " · 自动记录"))}</span></span>
+      </div>
+      <progress class="mem-meter${over ? " warn" : ""}" max="${budget}" value="${Math.min(upFront, budget)}" aria-labelledby="mem-front-label"></progress>
+      <div class="mem-load-sub muted">${tx("mem.budgetNoteHtml", "仅你的约定、笔记索引与进行中的事计入 {cap} 预算；<code>messages.md</code> 由 hub 自动维护，不占预算", { cap: esc(kbCap(budget)) })}</div>
+          </div></div>`;
+    }
+
+    const buildDreamSection = () => {
+      const dreamItems = searching
+        ? dreams.map((d) => {
+            const title = formatDreamStamp(d.name);
+            const cached = memFileCache.get("dreams/" + d.name);
+            const dUse = cached ? { ...d, ...cached, name: d.name } : d;
+            const hit = matchMemoryItem(title, "dreams/" + d.name, dUse.text || dUse.preview || "", terms);
+            if (!hit.matched) return null;
+            matchedFiles++;
+            totalHits += hit.hits;
+            return { d: dUse, title, hit };
+          }).filter(Boolean)
+        : dreams.map((d) => ({ d, title: formatDreamStamp(d.name), hit: null }));
+      return dreamItems.length ? `<h4 class="mem-h">${esc(tx("mem.dreamLogs", "做梦日志"))}<span class="muted">${esc(searching ? tx("mem.hitDreams", "命中 {n} 篇", { n: dreamItems.length }) : tx("mem.dreamLogsNote", "{n} 篇 · 夜间回顾与跨会话整理", { n: dreams.length }))}</span></h4>
+        <div class="${searching ? "card" : "card mem-defer-card"}">${dreamItems.map(({ d, title, hit }) => {
+          const snipHtml = searching && hit?.bodyHit ? buildMemorySnippet(d.text || "", terms) : "";
+          const subText = d.preview != null && d.preview !== "" ? d.preview : memFirstLine(d.text || "", d.name);
+          const subHtml = snipHtml || (searching ? highlightEscapedText(subText, terms) : esc(subText));
+          const nameHtml = searching ? highlightEscapedText(title, terms) : esc(title);
+          const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
+          const openDream = searching && searchOpenRemaining > 0;
+          const dreamSummary = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="muted mem-name">${nameHtml}</span>${hitBadge ? `<span class="mem-meta-r">${hitBadge}</span>` : ""}</summary>`;
+          if (openDream) {
+            searchOpenRemaining--;
+            return `<details class="mem-fold" open data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view>${md(d.text || "")}</div></details>`;
+          }
+          return `<details class="mem-fold" data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-kind="dream"></div></details>`;
+        }).join("")}</div>` : "";
+    };
+
+    const buildDoneSection = () => {
+      const doneItems = filterFiles(done, (f) => f.name.replace(/^tasks\/done\//, ""));
+      if (!searching && doneTotal > 0 && doneItems.length === 0) {
+        return `<details class="mem-done" data-path="tasks/done/" data-mem-key="group:done" data-done-lazy="1"><summary class="mem-h">${esc(tx("mem.doneTitle", "已结束"))}<span class="muted">${esc(tx("mem.doneNote", "{n} 件 · 做完或放弃的事，不再先读", { n: doneTotal }))}</span></summary>
+          <div class="mem-done-buckets"><div class="mem-lazy-hint muted">${esc(tx("mem.doneLazyHint", "展开后按时间分组加载归档…"))}</div></div></details>`;
+      }
+      if (doneItems.length) {
+        const hasMoreDone = usingLazyDone ? memDoneState.hasMore : (doneTotal > doneItems.length);
+        return `<details class="mem-done" ${searching ? "open" : ""} data-path="tasks/done/" data-mem-key="group:done"><summary class="mem-h">${esc(tx("mem.doneTitle", "已结束"))}<span class="muted">${esc(searching ? tx("mem.hitDone", "命中 {shown} / {total} 件", { shown: doneItems.length, total: doneTotal }) : tx("mem.doneNote", "{n} 件 · 做完或放弃的事，不再先读", { n: doneTotal }))}</span></summary>
+          <div class="mem-done-buckets">${renderDoneBucketsInnerHTML(doneItems, doneTotal, hasMoreDone, searching, terms, card)}</div></details>`;
+      }
+      return "";
+    };
+
+    const buildNotesSection = () => group(tx("mem.notesTitle", "笔记"), tx("mem.notesNote", "只先读索引，其余需要时读"), notes, {
+      card: (f) => ({ open: f.name === "notes/index.md", label: f.name.replace(/^notes\//, "") }),
+      deferFolds: true,
+    });
+    const buildMsgsSection = () => group(tx("mem.msgsTitle", "最近说过的话"), tx("mem.msgsNote", "hub 自动记录最近 10 条，每次都读，避免重复"), msgs, {
+      card: { edit: false, label: "messages.md", preferPreview: true },
+    });
+
+    // Progressive cold first-paint plan: mount above-the-fold sections synchronously so Frame-0
+    // Layout stays well under 16ms, then stream below-the-fold sections in tiny rAF slices.
+    if (staged && !searching) {
+      const legacyHtml = legacy.length ? group(tx("mem.legacyTitle", "旧版记忆"), tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"), legacy, { card: { open: true } }) : "";
+      const okrHtml = group(tx("mem.okrTitle", "目标"), tx("mem.okrNote", "按需读"), okrs, {
+        card: { label: "okr.md", sub: "", showMod: true, showChevron: true, plain: true },
+      });
+      const TASK_INIT = 10;
+      const tasksInit = tasks.slice(0, TASK_INIT);
+      const tasksRest = tasks.slice(TASK_INIT);
+      const tasksHtml = group(tx("mem.tasksTitle", "进行中的事"), tx("mem.tasksNote", "一件事一个文件，每次都读"), tasksInit, {
+        card: (f) => ({ label: f.name.replace(/^tasks\//, ""), crew: true }),
+        always: true,
+        empty: tx("mem.tasksEmpty", "没有进行中的事"),
+        secKey: "tasks",
+      });
+      const deferred = [];
+      for (let i = 0; i < tasksRest.length; i += 16) {
+        const slice = tasksRest.slice(i, i + 16);
+        deferred.push({
+          targetSel: '[data-mem-sec="tasks"]',
+          build: () => slice.map((f) => card(f, { label: f.name.replace(/^tasks\//, ""), crew: true })).join(""),
         });
       }
-      for (const f of doneTasks) pushFile(f);
-      if (msgFile) pushFile(msgFile);
-      for (const f of legacyFiles) pushFile(f);
-
-      const finalCount = typeof r?._searchTotalFiles === "number" ? r._searchTotalFiles : matchedFiles;
-      const finalHits = typeof r?._searchTotalHits === "number" ? r._searchTotalHits : totalHits;
-      if (!matches.length) {
-        return {
-          html: `<div class="mem-empty-state">
-            <strong>${esc(tx("mem.searchEmptyTitle", "未找到包含「{q}」的记忆", { q: query.trim() }))}</strong>
-            <span>${esc(tx("mem.searchEmptyMinimalSub", "换个关键词试试，支持检索目标、进行中、约定、笔记与整理日志。"))}</span>
-            <button type="button" class="mem-btn-quiet sm" data-act="mem-search-clear">${esc(tx("mem.searchClear", "清空搜索"))}</button>
-          </div>`,
-          matchedFiles: finalCount,
-          totalHits: finalHits,
-          truncated: !!r?._searchTruncated,
-          searching: true,
-          overBudget,
-          upFront,
-          budget,
+      let insHeadHtml = "";
+      if (ins.length === 1) {
+        const insInitCap = tasksInit.length <= 6 ? 10 : 14;
+        const buildInsSection = () => {
+          const parts = instructionsPreviewParts(ins[0], terms, insInitCap);
+          return {
+            html: group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
+              card: { open: true, label: "instructions.md", sub: "", customBody: () => parts.html },
+              always: true,
+              empty: tx("mem.insEmpty", "还没有"),
+            }),
+            tail: parts.deferred,
+          };
         };
+        if (tasksInit.length <= 6) {
+          const built = buildInsSection();
+          insHeadHtml = built.html;
+          for (const d of built.tail) deferred.push(d);
+        } else {
+          deferred.push({
+            targetSel: null,
+            expand: () => {
+              const built = buildInsSection();
+              return { html: built.html, followups: built.tail };
+            },
+          });
+        }
+      } else {
+        const insEmptyHtml = group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
+          card: { open: true, label: "instructions.md", sub: "", customBody: (f) => instructionsPreviewHTML(f, terms) },
+          always: true,
+          empty: tx("mem.insEmpty", "还没有"),
+        });
+        if (tasksInit.length <= 6) insHeadHtml = insEmptyHtml;
+        else if (insEmptyHtml) deferred.push({ targetSel: null, build: () => insEmptyHtml });
       }
-
-      const html = `<section class="mem-sec" aria-label="${esc(tx("mem.searchResultsTitle", "搜索结果"))}">
-        <div class="mem-sec-head">
-          <div class="mem-sec-head-l">
-            <h2 class="mem-sec-title">${esc(tx("mem.searchResultsTitle", "搜索结果"))}</h2>
-            <span class="mem-sec-cnt tnum">${finalCount}</span>
-          </div>
-          <button type="button" class="mem-sec-act" data-act="mem-search-clear">${esc(tx("mem.searchClearShort", "清空"))}</button>
-        </div>
-        <div class="mem-paper-list">
-          ${matches.map((m) => `
-            <button type="button" class="mem-paper-row${memSelectedPath === m.path ? " is-selected" : ""}" data-open-path="${esc(m.path)}">
-              <span class="mem-paper-row-top">
-                <span class="mem-paper-row-title"><span class="mem-search-kind">${esc(memKindLabel(m.kind, false))}</span>${esc(m.title)}</span>
-                ${m.time ? `<span class="mem-paper-row-time tnum">${esc(m.time)}</span>` : ""}
-              </span>
-              ${m.snippet ? `<span class="mem-paper-row-summary">${esc(m.snippet)}</span>` : ""}
-            </button>`).join("")}
-        </div>
-      </section>`;
-
+      if (notes.length) {
+        deferred.push({ targetSel: null, build: buildNotesSection, hydrate: true });
+      }
+      if (msgs.length || dreams.length || doneTotal > 0 || done.length) {
+        deferred.push({
+          targetSel: null,
+          build: () => [buildMsgsSection(), buildDreamSection(), buildDoneSection()].filter(Boolean).join(""),
+          hydrate: true,
+        });
+      }
       return {
-        html,
-        matchedFiles: finalCount,
-        totalHits: finalHits,
-        truncated: !!r?._searchTruncated,
-        searching: true,
-        overBudget,
-        upFront,
-        budget,
+        html: [statusCard, legacyHtml, okrHtml, tasksHtml, insHeadHtml].filter(Boolean).join(""),
+        deferred,
+        matchedFiles: 0,
+        totalHits: 0,
+        truncated: false,
+        searching: false,
       };
     }
 
-    // ── Idle Single-Page Four-Section Paper Stream ──
-    const sections = [];
+    const dreamSection = buildDreamSection();
+    const doneSection = buildDoneSection();
+    const bodySections = [
+      legacy.length ? group(tx("mem.legacyTitle", "旧版记忆"), tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"), legacy, { card: { open: true } }) : "",
+      group(tx("mem.okrTitle", "目标"), tx("mem.okrNote", "按需读"), okrs, {
+        card: {
+          label: "okr.md",
+          sub: "",
+          showMod: true,
+          showChevron: true,
+          plain: true,
+        },
+      }),
+      group(tx("mem.tasksTitle", "进行中的事"), tx("mem.tasksNote", "一件事一个文件，每次都读"), tasks, { card: (f) => ({ label: f.name.replace(/^tasks\//, ""), crew: true }), always: !searching, empty: tx("mem.tasksEmpty", "没有进行中的事") }),
+      group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
+        card: {
+          open: true,
+          label: "instructions.md",
+          sub: "",
+          customBody: (f) => instructionsPreviewHTML(f, terms),
+        },
+        always: !searching,
+        empty: tx("mem.insEmpty", "还没有"),
+      }),
+      buildNotesSection(),
+      buildMsgsSection(),
+      dreamSection,
+      doneSection,
+    ].filter(Boolean).join("");
 
-    // Section 1: 目标 (okr.md) — shown cleanly when okr.md exists
-    if (okrFile) {
-      const okrText = (memFileCache.get("okr.md")?.text ?? okrFile.text) || "";
-      const okrItems = parseOkrSummary(okrText);
-      const okrSelected = memSelectedPath === "okr.md" ? " is-selected" : "";
-      sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.okrTitle", "目标"))}">
-        <div class="mem-sec-head">
-          <div class="mem-sec-head-l">
-            <h2 class="mem-sec-title">${esc(tx("mem.okrTitle", "目标"))}</h2>
-            <span class="mem-sec-file">okr.md</span>
-          </div>
-          <button type="button" class="mem-sec-act" data-open-path="okr.md" data-open-edit="1">${esc(tx("common.edit", "编辑"))}</button>
-        </div>
-        <div class="mem-okr-stream${okrSelected}">
-          ${okrItems.length ? okrItems.map((o) => `
-            <button type="button" class="mem-okr-entry" data-open-path="okr.md">
-              <span class="mem-okr-goal">${esc(o.title)}</span>
-              ${(o.focus || o.fallback) ? `<span class="mem-okr-focus"><span class="mem-okr-focus-k">${esc(o.focus ? tx("mem.okrFocusPrefix", "焦点：") : tx("mem.okrRecentPrefix", "近况："))}</span>${esc(o.focus || o.fallback)}</span>` : ""}
-            </button>`).join("") : `
-            <button type="button" class="mem-okr-entry" data-open-path="okr.md">
-              <span class="mem-okr-goal">${esc(resolveMemRowSummary(okrFile, "okr") || tx("mem.okrEmptyHint", "点击查看或编辑目标文档"))}</span>
-            </button>`}
-        </div>
-      </section>`);
-    }
-
-    // Section 2: 进行中 (tasks/) + light collapsible archive (tasks/done/)
-    const hasMoreDone = usingLazyDone ? memDoneState.hasMore : (doneTotal > doneTasks.length);
-    const lazyDone = doneTotal > 0 && doneTasks.length === 0;
-    const doneFoldHtml = doneTotal > 0 ? `<details class="mem-quiet-fold mem-done" id="mem-done-fold" data-path="tasks/done/" data-mem-key="group:done"${lazyDone ? ' data-done-lazy="1"' : ""}${memDoneFoldOpen ? " open" : ""}>
-      <summary class="tnum">${esc(tx("mem.archivedSummary", "已完成归档 ({n})", { n: doneTotal }))}</summary>
-      <div class="mem-quiet-fold-body mem-done-list mem-paper-list">
-        ${lazyDone ? `<div class="mem-lazy-hint">${esc(tx("mem.doneLazyHint", "展开后按时间分组加载归档…"))}</div>` : renderDoneListInnerHTML(doneTasks, doneTotal, hasMoreDone)}
-      </div>
-    </details>` : "";
-
-    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.activeTitle", "进行中"))}">
-      <div class="mem-sec-head">
-        <div class="mem-sec-head-l">
-          <h2 class="mem-sec-title">${esc(tx("mem.activeTitle", "进行中"))}</h2>
-          <span class="mem-sec-cnt tnum">${activeTasks.length}</span>
-          <span class="mem-sec-file">tasks/</span>
-        </div>
-      </div>
-      <div class="mem-paper-list">
-        ${activeTasks.length ? activeTasks.map((f) => renderMemPaperRowHTML(f, "task")).join("") : `<div class="mem-row-empty">${esc(tx("mem.tasksEmpty", "没有进行中的事"))}</div>`}
-      </div>
-      ${doneFoldHtml}
-    </section>`);
-
-    // Section 3: 长期约定 (instructions.md) — unwrapped plain scannable list
-    const insText = (memFileCache.get("instructions.md")?.text ?? insFile?.text) || "";
-    const parsedIns = parseInstructions(insText);
-    const allRules = [...parsedIns.explicit, ...parsedIns.inferred].sort((a, b) => a.startLine - b.startLine);
-    const insSelected = memSelectedPath === "instructions.md" ? " is-selected" : "";
-    const rulesEmptyText = parsedIns.extraBlocks.length
-      ? memFirstLine(parsedIns.extraBlocks[0], tx("mem.rulesEmptyHint", "暂无约定，点击编辑 Markdown 添加"))
-      : tx("mem.rulesEmptyHint", "暂无约定，点击编辑 Markdown 添加");
-    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.rulesTitle", "长期约定"))}">
-      <div class="mem-sec-head">
-        <div class="mem-sec-head-l">
-          <h2 class="mem-sec-title">${esc(tx("mem.rulesTitle", "长期约定"))}</h2>
-          <span class="mem-sec-file">instructions.md</span>
-        </div>
-        <button type="button" class="mem-sec-act" data-open-path="instructions.md" data-open-edit="1">${esc(tx("common.edit", "编辑"))}</button>
-      </div>
-      <button type="button" class="mem-rules-paper${insSelected}" data-open-path="instructions.md" aria-label="${esc(tx("mem.rulesOpenAria", "打开长期约定文档"))}">
-        ${allRules.length ? allRules.map((rule) => `
-          <span class="mem-rule-line">
-            <span class="mem-rule-dash" aria-hidden="true">·</span>
-            <span class="mem-rule-text">${formatInlineMemMd(rule.text)}${rule.inferred ? `<span class="mem-rule-inferred">${esc(tx("mem.rulesInferredNote", "（自动提炼）"))}</span>` : ""}</span>
-          </span>`).join("") : `
-          <span class="mem-rule-line"><span class="mem-rule-text is-muted">${esc(rulesEmptyText)}</span></span>`}
-      </button>
-    </section>`);
-
-    // Section 4: 笔记与归档 (notes/ + dreams/)
-    const indexActHtml = noteIndexFile && topicNotes.length
-      ? `<button type="button" class="mem-sec-act" data-open-path="notes/index.md">${esc(tx("mem.notesIndexAct", "索引"))}</button>`
-      : "";
-    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.notesArchiveTitle", "笔记与归档"))}">
-      <div class="mem-sec-head">
-        <div class="mem-sec-head-l">
-          <h2 class="mem-sec-title">${esc(tx("mem.notesArchiveTitle", "笔记与归档"))}</h2>
-          <span class="mem-sec-file">notes/ · dreams/</span>
-        </div>
-        ${indexActHtml}
-      </div>
-      <div class="mem-paper-list">
-        ${displayNotes.length ? displayNotes.map((f) => renderMemPaperRowHTML(f, "note", noteIdxMap)).join("") : `<div class="mem-row-empty">${esc(tx("mem.notesEmpty", "暂无笔记"))}</div>`}
-      </div>
-      <div class="mem-sub-head">
-        <span class="mem-sub-head-title">${esc(tx("mem.logsTitle", "整理日志"))}</span>
-        <span class="mem-sec-file">dreams/</span>
-      </div>
-      <div class="mem-dream-list">
-        ${dreams.length ? dreams.map((d) => {
-          const dPath = `dreams/${d.name}`;
-          const dSum = resolveMemRowSummary(d, "dream");
-          return `<button type="button" class="mem-dream-row${memSelectedPath === dPath ? " is-selected" : ""}" data-open-path="${esc(dPath)}">
-            <span class="mem-dream-time tnum">${esc(formatDreamShortStamp(d.name))}</span>
-            <span class="mem-dream-summary">${esc(dSum)}</span>
-          </button>`;
-        }).join("") : `<div class="mem-row-empty">${esc(tx("mem.logsEmpty", "暂无整理日志"))}</div>`}
-      </div>
-    </section>`);
-
-    // Rare legacy memory files (read-only until migrated)
-    if (legacyFiles.length) {
-      sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.legacyTitle", "旧版记忆"))}">
-        <div class="mem-sec-head">
-          <div class="mem-sec-head-l">
-            <h2 class="mem-sec-title">${esc(tx("mem.legacyTitle", "旧版记忆"))}</h2>
-            <span class="mem-sec-cnt">${esc(tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"))}</span>
-          </div>
-        </div>
-        <div class="mem-paper-list">
-          ${legacyFiles.map((f) => renderMemPaperRowHTML(f, "legacy")).join("")}
-        </div>
-      </section>`);
-    }
-
-    // Bottom Read-Only Collapsible Footnote (messages.md)
-    if (msgFile) {
-      const msgText = (memFileCache.get("messages.md")?.text ?? msgFile.text) || "";
-      const msgLines = parseMessagesLines(msgText);
-      sections.push(`<footer class="mem-msg-footnote" aria-label="${esc(tx("mem.msgFootTitle", "最近对话缓存"))}">
-        <details class="mem-quiet-fold" id="mem-msg-fold" data-mem-key="group:messages"${memMsgFoldOpen ? " open" : ""}>
-          <summary>${tx("mem.msgFootSummaryHtml", "最近对话缓存 · <code>messages.md</code>（只读）")}</summary>
-          ${msgLines.length
-            ? `<ul class="mem-msg-foot-list">${msgLines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`
-            : `<div class="mem-row-empty">${esc(tx("mem.msgFootEmpty", "暂无近期对话缓存"))}</div>`}
-          <button type="button" class="mem-msg-foot-open" data-open-path="messages.md">${esc(tx("mem.msgFootOpen", "在阅读栏查看原文"))}</button>
-        </details>
-      </footer>`);
-    }
+    const emptySearch = searching && matchedFiles === 0 ? `<div class="card mem-empty">
+        <svg class="mem-empty-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <div class="mem-empty-title">${esc(tx("mem.searchEmptyTitle", "未找到包含「{q}」的记忆", { q: query.trim() }))}</div>
+      <div class="mem-empty-sub">${esc(tx("mem.searchEmptySub", "试试换个关键词，可按标题、文件路径或正文检索约定、任务、笔记、已结束事项和做梦日志。"))}</div>
+      <button type="button" class="btn small" data-act="mem-search-clear">${esc(tx("mem.searchClear", "清空搜索"))}</button>
+      </div>` : "";
 
     return {
-      html: sections.join(""),
-      matchedFiles: 0,
-      totalHits: 0,
-      truncated: false,
-      searching: false,
-      overBudget,
-      upFront,
-      budget,
+      html: statusCard + (emptySearch || bodySections),
+      deferred: null,
+      matchedFiles: typeof r._searchTotalFiles === "number" ? r._searchTotalFiles : matchedFiles,
+      totalHits: typeof r._searchTotalHits === "number" ? r._searchTotalHits : totalHits,
+      truncated: !!r._searchTruncated,
+      searching,
     };
   }
   function memoryHTML(r, query = "") {
     return renderMemoryHTML(r, query).html;
   }
 
-  // ── Paper Reader & Markdown Light Editor (Desktop 1px Split & Mobile <dialog>) ──
-  function isNarrowMemoryReader() {
-    const shell = $("#mem-shell");
-    const w = shell?.clientWidth || shell?.getBoundingClientRect?.().width || window.innerWidth || 1280;
-    return w <= 900;
+  function snapshotOpenMemoryKeys(root) {
+    const out = new Set();
+    if (!root) return out;
+    for (const d of root.querySelectorAll?.("details[open]") || []) {
+      const k = d.dataset?.memKey || d.dataset?.path || d.querySelector?.("summary")?.textContent;
+      if (k) out.add(k);
+    }
+    return out;
   }
-
-  function syncMemStreamSelection() {
-    const stream = $("#mem-stream");
-    if (!stream?.querySelectorAll) return;
-    for (const el of stream.querySelectorAll("[data-open-path], .mem-okr-stream")) {
-      if (el.classList.contains("mem-okr-stream")) {
-        el.classList.toggle("is-selected", memSelectedPath === "okr.md");
-      } else if (!el.classList.contains("mem-sec-act") && !el.classList.contains("mem-okr-entry") && !el.classList.contains("mem-msg-foot-open")) {
-        el.classList.toggle("is-selected", el.dataset?.openPath === memSelectedPath);
-      }
+  function restoreOpenMemoryKeys(root, openSet) {
+    if (!root || !openSet) return;
+    for (const d of root.querySelectorAll?.("details") || []) {
+      const k = d.dataset?.memKey || d.dataset?.path || d.querySelector?.("summary")?.textContent;
+      if (k) d.open = openSet.has(k);
     }
   }
-
-  async function closeMemReaderDialogAnimated(dlg) {
-    if (!dlg || !dlg.open || dlg.hasAttribute("data-closing")) return;
-    const canNativeExit = typeof supportsTopLayerExit === "function" && supportsTopLayerExit();
-    if (!canNativeExit) {
-      dlg.setAttribute("data-closing", "");
-      const anims = typeof dlg.getAnimations === "function" ? dlg.getAnimations({ subtree: true }) : [];
-      if (anims.length) {
-        await Promise.race([
-          Promise.allSettled(anims.map((a) => a.finished)),
-          new Promise((r) => setTimeout(r, 260)),
-        ]);
-      }
-      if (!dlg.hasAttribute("data-closing")) return;
-      dlg.removeAttribute("data-closing");
-    }
-    if (dlg.open) dlg.close();
-  }
-
-  function bindMemReaderDialogEvents() {
-    if (memReaderDialogBound) return;
-    const dlg = $("#mem-reader-dialog");
-    const card = $("#mem-reader-dialog-inner");
-    if (!dlg || !card) return;
-    memReaderDialogBound = true;
-
-    dlg.addEventListener("cancel", (e) => {
-      if (memEditing) {
-        e.preventDefault();
-        memEditing = false;
-        renderMemoryReader();
-        return;
-      }
-      const canNativeExit = typeof supportsTopLayerExit === "function" && supportsTopLayerExit();
-      if (!canNativeExit) {
-        e.preventDefault();
-        closeMemReaderDialogAnimated(dlg);
-      }
-    });
-    dlg.addEventListener("close", () => {
-      dlg.returnValue = "";
-      dlg.removeAttribute("data-closing");
-      if (memDialogSyncing) return;
-      if (memSelectedPath) {
-        memSelectedPath = null;
-        memEditing = false;
-        syncMemStreamSelection();
-      }
-    });
-
-    // Mandatory fallback for browsers without <dialog closedby="any"> (Safari/WebKit)
-    if (typeof HTMLDialogElement === "undefined" || !("closedBy" in HTMLDialogElement.prototype)) {
-      let pressedOutside = false;
-      const isOutsideCard = (ev) => {
-        const rect = card.getBoundingClientRect();
-        return ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom;
-      };
-      dlg.addEventListener("pointerdown", (ev) => {
-        pressedOutside = ev.target === dlg && isOutsideCard(ev);
-      });
-      dlg.addEventListener("pointerup", (ev) => {
-        if (pressedOutside && isOutsideCard(ev)) {
-          if (memEditing) {
-            memEditing = false;
-            renderMemoryReader();
-          } else {
-            closeMemReaderDialogAnimated(dlg);
-          }
-        }
-        pressedOutside = false;
-      });
-    }
-
-    // Smooth 60 FPS pull-to-dismiss on mobile touch devices
-    const dragZone = $("#mem-reader-drag-zone");
-    const dlgBody = $("#mem-reader-dlg-body");
-    if (typeof bindDrawerSheetDrag === "function" && dragZone) {
-      bindDrawerSheetDrag(
-        dlg,
-        null,
-        [dragZone],
-        () => !!dlg.open && !dlg.hasAttribute("data-closing") && !memEditing,
-        () => { closeMemReaderDialogAnimated(dlg); },
-        {
-          scrollAreas: dlgBody ? [dlgBody] : [],
-          isSheetMode: () => isNarrowMemoryReader(),
-          isDialog: true,
-          handleClickCloses: false,
-          slideOutOnDismiss: true,
-          fadeRatio: 0.65,
-          fadeMin: 200,
-        },
-      );
-    }
-
-    // Delegated actions & editor submission inside top-level mobile dialog
-    dlg.addEventListener("click", (e) => {
-      const wkLink = e.target.closest?.('.mem-crew a, a[data-open-worker], a[href^="#/w/"], a[href^="#/p/"], a[href^="#/h/"]');
-      if (wkLink) {
-        closeMemoryReader({ silent: true });
-        if (typeof openWorkerFromLink === "function") openWorkerFromLink(wkLink, e, "", { allowAnyView: true });
-        return;
-      }
-      const btn = e.target.closest?.("button[data-act]");
-      if (!btn) return;
-      handleMemoryReaderAction(btn.dataset.act);
-    });
-    dlg.addEventListener("submit", (e) => {
-      const form = e.target;
-      if (form?.id === "mem-reader-edit-form" || form?.classList?.contains("mem-edit")) {
-        e.preventDefault();
-        const path = form.dataset?.path || memSelectedPath;
-        const ta = form.querySelector?.("textarea");
-        if (path && ta) saveMemoryReader(path, ta.value, form);
-      }
-    });
-  }
-
-  function buildMemReaderParts(file, isMobileSheet, opts = {}) {
-    const path = file?.path || memSelectedPath || "";
-    const kind = file?.kind || memClassifyPath(path, file?.legacy);
-    const editable = memIsPathEditable(path, file?.legacy);
-    const title = file ? resolveMemRowTitle(file, kind) : (path.split("/").pop() || path);
-    const kindLabel = memKindLabel(kind, true);
-    const loading = !!opts.loading;
-    const errorMsg = opts.error || "";
-    const textVal = opts.draftText !== undefined ? opts.draftText : (file?.text || "");
-    const bytes = memByteLen(textVal);
-
-    const sheetTop = isMobileSheet ? `
-      <div class="mem-sheet-back-row">
-        <button type="button" class="mem-btn-ghost" data-act="mem-close-reader" style="margin-left:-8px;">${esc(tx("mem.readerBack", "← 返回"))}</button>
-        <div class="mem-reader-acts">
-          ${editable && !memEditing && !loading ? `<button type="button" class="mem-btn-quiet sm" data-act="mem-start-edit">${esc(tx("common.edit", "编辑"))}</button>` : ""}
-        </div>
-      </div>` : "";
-
-    const desktopActs = !isMobileSheet ? `
-      <div class="mem-reader-acts">
-        ${editable && !memEditing && !loading ? `<button type="button" class="mem-btn-quiet sm" data-act="mem-start-edit">${esc(tx("common.edit", "编辑"))}</button>` : ""}
-        <button type="button" class="mem-btn-ghost" data-act="mem-close-reader" title="${esc(tx("common.closeEsc", "关闭 (Esc)"))}" aria-label="${esc(tx("mem.readerCloseAria", "关闭阅读栏"))}">✕</button>
-      </div>` : "";
-
-    const headHtml = `${sheetTop}
-      <div class="mem-reader-head">
-        <div class="mem-reader-head-meta">
-          <div class="mem-reader-kicker"><span>${esc(kindLabel)}</span><span>·</span><code>${esc(path)}</code></div>
-          <h2 class="mem-reader-title"${isMobileSheet ? ' id="mem-dlg-title" tabindex="-1"' : ""}>${esc(title)}</h2>
-        </div>
-        ${desktopActs}
-      </div>`;
-
-    let bodyHtml = "";
-    if (loading) {
-      bodyHtml = `<div class="mem-lazy-hint">${esc(tx("mem.loadingBody", "加载正文…"))}</div>`;
-    } else if (errorMsg) {
-      bodyHtml = `<div class="mem-lazy-hint">${esc(errorMsg)}</div>`;
-    } else if (memEditing && editable) {
-      const sizeHint = isMobileSheet ? kb(bytes) : tx("mem.editorSaveShortcut", "{size} · ⌘S 保存", { size: kb(bytes) });
-      bodyHtml = `<form class="mem-editor-wrap mem-edit" id="mem-reader-edit-form" data-path="${esc(path)}">
-        <textarea class="mem-editor-ta mem-scroll-y" name="text" spellcheck="false" aria-label="${esc(tx("mem.editorBodyAria", "Markdown 正文"))}">${esc(textVal)}</textarea>
-        <div class="mem-editor-bar">
-          <span class="tnum" id="mem-editor-live-size">${esc(sizeHint)}</span>
-          <div class="mem-editor-bar-acts">
-            <button type="button" class="mem-btn-ghost" data-act="mem-cancel-edit">${esc(tx("common.cancel", "取消"))}</button>
-            <button type="submit" class="mem-btn-primary">${esc(tx("common.save", "保存"))}</button>
-          </div>
-        </div>
-      </form>`;
-    } else {
-      const rawTitle = (file?.title != null && file.title !== "") ? file.title : memTitleFromText(textVal);
-      const shouldStripH1 = kind !== "dream" && kind !== "messages" && rawTitle && rawTitle === title;
-      const mdSrc = shouldStripH1 ? stripLeadingMemHeading(textVal) : textVal;
-      bodyHtml = `<div class="mem-reader-prose mem-body msg assistant" data-view>${md(mdSrc)}</div>`;
-    }
-
-    const crewHtml = !loading && !memEditing && (kind === "task" || kind === "done") ? renderMemCrewHTML(textVal) : "";
-    const modTime = file?.mod ? dayTime(file.mod) : "";
-    const footHtml = !memEditing && !loading ? `
-      <div class="mem-reader-foot">
-        <div class="mem-reader-foot-l">
-          ${crewHtml}
-          ${modTime ? `<span class="tnum">${esc(tx("mem.updatedAt", "{time} 更新", { time: modTime }))}</span>` : ""}
-        </div>
-        ${editable
-          ? `<button type="button" class="mem-btn-ghost" data-act="mem-start-edit">${esc(tx("mem.readerEditMd", "编辑 Markdown"))}</button>`
-          : `<span>${esc(tx("mem.readerReadOnly", "只读"))}</span>`}
-      </div>` : "";
-
-    return { headHtml, bodyHtml, footHtml };
-  }
-
-  function renderMemReaderInnerHTML(file, isMobileSheet, opts = {}) {
-    const parts = buildMemReaderParts(file, isMobileSheet, opts);
-    return `${parts.headHtml}<div class="mem-reader-body mem-scroll-y">${parts.bodyHtml}</div>${parts.footHtml}`;
-  }
-
-  function wireMemReaderSurface(container, isMobileSheet) {
-    if (!container) return;
-    const prose = container.querySelector?.(".mem-reader-prose");
-    if (prose) {
-      hydrateRichContent(prose);
-      observeRichVisuals(prose);
-    }
-    const ta = container.querySelector?.("textarea.mem-editor-ta");
-    if (ta) {
-      ta.focus?.();
-      ta.addEventListener("input", () => {
-        const live = container.querySelector?.("#mem-editor-live-size");
-        if (live) {
-          const s = kb(memByteLen(ta.value));
-          live.textContent = isMobileSheet ? s : tx("mem.editorSaveShortcut", "{size} · ⌘S 保存", { size: s });
-        }
-      });
-      ta.addEventListener("keydown", (e) => {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-          e.preventDefault();
-          const form = ta.closest?.("form");
-          const path = form?.dataset?.path || memSelectedPath;
-          if (path) saveMemoryReader(path, ta.value, form);
-        }
-      });
-    }
-  }
-
-  function renderMemoryReader(opts = {}) {
-    const shell = $("#mem-shell");
-    const pane = $("#mem-reader-pane");
-    const dlg = $("#mem-reader-dialog");
-    const dlgInner = $("#mem-reader-dialog-inner");
-    if (!shell || !pane) return;
-
-    if (!memSelectedPath) {
-      shell.classList.remove("has-reader");
-      pane.innerHTML = "";
-      if (dlg?.open) closeMemReaderDialogAnimated(dlg);
-      return;
-    }
-
-    // Preserve active draft when resizing across the 900px split/sheet boundary
-    let draftText = opts.draftText;
-    if (draftText === undefined && memEditing) {
-      const existingTa = pane.querySelector?.("textarea.mem-editor-ta") || dlgInner?.querySelector?.("textarea.mem-editor-ta");
-      if (existingTa) draftText = existingTa.value;
-    }
-
-    const isDream = memSelectedPath.startsWith("dreams/");
-    const file = opts.file || resolveCachedMemFile(memSelectedPath, isDream ? "dream" : "file");
-    const narrow = isNarrowMemoryReader();
-
-    if (narrow && dlg && dlgInner) {
-      bindMemReaderDialogEvents();
-      shell.classList.remove("has-reader");
-      pane.innerHTML = "";
-      const dlgHead = $("#mem-reader-dlg-head");
-      const dlgBody = $("#mem-reader-dlg-body");
-      const dlgFoot = $("#mem-reader-dlg-foot");
-      if (dlgHead && dlgBody && dlgFoot) {
-        const parts = buildMemReaderParts(file, true, { ...opts, draftText });
-        dlgHead.innerHTML = parts.headHtml;
-        dlgBody.innerHTML = parts.bodyHtml;
-        dlgBody.scrollTop = 0;
-        dlgFoot.innerHTML = parts.footHtml;
-      } else {
-        dlgInner.innerHTML = renderMemReaderInnerHTML(file, true, { ...opts, draftText });
-      }
-      if (!dlg.open) {
-        dlg.removeAttribute("data-closing");
-        dlg.showModal?.();
-      }
-      if (!memEditing) {
-        const heading = dlgInner.querySelector?.("#mem-dlg-title");
-        if (heading) heading.focus?.({ preventScroll: true });
-      }
-      wireMemReaderSurface(dlgInner, true);
-    } else {
-      if (dlg?.open) {
-        memDialogSyncing = true;
-        try { dlg.close(); } finally { memDialogSyncing = false; }
-      }
-      shell.classList.add("has-reader");
-      pane.innerHTML = renderMemReaderInnerHTML(file, false, { ...opts, draftText });
-      wireMemReaderSurface(pane, false);
-    }
-
-    const terms = memQueryTerms(memQuery);
-    if (terms.length && !memEditing) {
-      const activeProse = narrow ? dlgInner?.querySelector?.(".mem-reader-prose") : pane.querySelector?.(".mem-reader-prose");
-      applyMemoryHighlights([$("#mem-stream"), activeProse], terms);
-    }
-  }
-
-  async function openMemoryReader(path, { edit = false } = {}) {
-    if (!path) return;
-    const isDream = String(path).startsWith("dreams/");
-    const editable = memIsPathEditable(path);
-    const wantEdit = !!(edit && editable);
-    memSelectedPath = path;
-    syncMemStreamSelection();
-
-    const cached = resolveCachedMemFile(path, isDream ? "dream" : "file");
-    const hasBody = cached && !cached.summary_only && typeof cached.text === "string" && (cached.text.length > 0 || cached.size === 0);
-    if (hasBody) {
-      memEditing = wantEdit;
-      renderMemoryReader({ file: cached });
-      return;
-    }
-
-    // Create new file (e.g. clicking Edit on missing okr.md / instructions.md)
-    if (!cached && wantEdit) {
-      memEditing = true;
-      renderMemoryReader({ file: { name: path, path, kind: memClassifyPath(path), text: "", size: 0 } });
-      return;
-    }
-
-    const seq = ++memReaderLoadSeq;
-    memEditing = false;
-    renderMemoryReader({ file: cached, loading: true });
-    try {
-      const loaded = await ensureMemFileText(path, isDream ? "dream" : "file");
-      if (seq !== memReaderLoadSeq || memSelectedPath !== path) return;
-      memEditing = wantEdit && memIsPathEditable(path, loaded.legacy);
-      renderMemoryReader({ file: loaded });
-    } catch (err) {
-      if (seq !== memReaderLoadSeq || memSelectedPath !== path) return;
-      renderMemoryReader({ file: cached, error: err.message || tx("common.loadFailed", "加载失败") });
-    }
-  }
-
-  function closeMemoryReader({ silent = false } = {}) {
-    memReaderLoadSeq++;
-    memSelectedPath = null;
-    memEditing = false;
-    const shell = $("#mem-shell");
-    const pane = $("#mem-reader-pane");
-    const dlg = $("#mem-reader-dialog");
-    if (shell) shell.classList.remove("has-reader");
-    if (pane) pane.innerHTML = "";
-    if (dlg?.open) {
-      if (silent) {
-        memDialogSyncing = true;
-        try { dlg.close(); } finally { memDialogSyncing = false; }
-      } else {
-        closeMemReaderDialogAnimated(dlg);
-      }
-    }
-    syncMemStreamSelection();
-  }
-
-  function handleMemoryReaderAction(act) {
-    if (act === "mem-start-edit") {
-      if (!memSelectedPath || !memIsPathEditable(memSelectedPath)) return;
-      openMemoryReader(memSelectedPath, { edit: true });
-    } else if (act === "mem-cancel-edit") {
-      memEditing = false;
-      renderMemoryReader();
-    } else if (act === "mem-close-reader") {
-      closeMemoryReader();
-    }
-  }
-
-  async function saveMemoryReader(path, nextText, formEl = null) {
-    if (!path || memSaving) return;
-    memSaving = true;
-    const subBtn = formEl?.querySelector?.('button[type="submit"]');
-    if (subBtn) subBtn.disabled = true;
-    try {
-      await api("/api/super/memory", { body: { path, text: nextText } });
-      const nowIso = new Date().toISOString();
-      const entry = {
-        text: nextText,
-        size: memByteLen(nextText),
-        mod: nowIso,
-        title: memTitleFromText(nextText),
-        preview: memFirstLine(nextText, ""),
-      };
-      memFileCache.set(path, entry);
-      if (memData?.files) {
-        const hit = memData.files.find((x) => x.name === path);
-        if (hit) {
-          Object.assign(hit, entry, { summary_only: false });
-        } else {
-          memData.files.push({ name: path, ...entry, summary_only: false });
-        }
-      }
-      memEditing = false;
-      const body = $("#auto-body");
-      if (body) body._memSig = "";
-      toast(tx("mem.savedFile", "已保存 {path}", { path }));
-      if (body && memData && view === "auto" && autoTab === "memory") {
-        renderMemoryView(body, memQuery.trim() && memSearchRemote ? buildRemoteSearchMemoryView(memData, memSearchRemote) : memData, { preserveScroll: true });
-      }
-      loadAuto();
-    } catch (err) {
-      toast(err.message || tx("mem.saveFailed", "保存失败"), "attn");
-    } finally {
-      memSaving = false;
-      if (subBtn) subBtn.disabled = false;
-    }
-  }
-
   function ensureMemoryShell(body) {
-    let shell = body.querySelector?.("#mem-shell");
-    let stream = body.querySelector?.("#mem-stream");
-    if (!shell || !stream) {
-      body.innerHTML = `<section class="mem-shell" id="mem-shell" aria-label="${esc(tx("auto.tab.memory", "记忆"))}">
-        <div class="mem-toolbar-wrap">
-          <div class="mem-toolbar-inner">
-            <div class="mem-bar">
-              <div class="mem-search" role="search">
-                <label for="mem-search-input" class="visually-hidden" data-i18n="mem.searchAria">${esc(tx("mem.searchAria", "搜索记忆"))}</label>
-                <svg class="mem-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-                <input id="mem-search-input" class="mem-search-input" type="search" data-i18n-placeholder="mem.searchShortPlaceholder" placeholder="${esc(tx("mem.searchShortPlaceholder", "搜索记忆…"))}" autocomplete="off" spellcheck="false" value="${esc(memQuery)}">
-                <span id="mem-search-meta" class="mem-search-meta tnum" aria-live="polite" hidden></span>
-                <kbd class="mem-search-kbd" id="mem-search-kbd">/</kbd>
-                <button type="button" id="mem-search-clear" class="mem-search-clear" data-act="mem-search-clear" data-i18n-aria="mem.searchClear" data-i18n-title="mem.searchClear" aria-label="${esc(tx("mem.searchClear", "清空搜索"))}" title="${esc(tx("mem.searchClear", "清空搜索"))}"${memQuery ? "" : " hidden"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
-              </div>
-              <div class="mem-bar-right">
-                <button type="button" class="mem-dream-whisper tnum" id="mem-dream-jump-desktop" data-act="mem-dream-jump" title="${esc(tx("mem.openLatestDreamTitle", "打开最新整理日志"))}"></button>
-                <button type="button" class="mem-btn-quiet" id="mem-dream-now-btn" data-act="dream-now">${esc(tx("mem.organizeBtn", "整理"))}</button>
-              </div>
-            </div>
-            <div class="mem-mob-whisper-row">
-              <button type="button" class="mem-dream-whisper tnum" id="mem-dream-jump-mobile" data-act="mem-dream-jump" title="${esc(tx("mem.openLatestDreamTitle", "打开最新整理日志"))}"></button>
-            </div>
-            <div class="mem-budget-notice tnum" id="mem-budget-notice" role="status" hidden></div>
-          </div>
+    let wrap = body.querySelector?.(".mem-search-wrap");
+    let content = body.querySelector?.("#mem-content");
+    if (!wrap || !content) {
+      body.innerHTML = `<div class="mem-search-wrap" role="search">
+          <label for="mem-search-input" class="visually-hidden" data-i18n="mem.searchAria">${esc(tx("mem.searchAria", "搜索记忆"))}</label>
+        <svg class="mem-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="mem-search-input" class="mem-search-input" type="search" data-i18n-placeholder="mem.searchPlaceholder" placeholder="${esc(tx("mem.searchPlaceholder", "搜索约定、任务、笔记、做梦日志…"))}" autocomplete="off" spellcheck="false" value="${esc(memQuery)}">
+        <span id="mem-search-meta" class="mem-search-meta" aria-live="polite" hidden></span>
+        <button type="button" id="mem-search-clear" class="mem-search-clear" data-act="mem-search-clear" data-i18n-aria="mem.searchClear" data-i18n-title="mem.searchClear" aria-label="${esc(tx("mem.searchClear", "清空搜索"))}" title="${esc(tx("mem.searchClear", "清空搜索"))}"${memQuery ? "" : " hidden"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
         </div>
-        <div class="mem-workspace">
-          <div class="mem-grid">
-            <div class="mem-stream mem-scroll-y" id="mem-stream"></div>
-            <aside class="mem-reader-pane" id="mem-reader-pane" aria-label="${esc(tx("mem.readerAria", "纸面阅读与轻编辑"))}"></aside>
-          </div>
-        </div>
-      </section>`;
-      shell = body.querySelector?.("#mem-shell");
-      stream = body.querySelector?.("#mem-stream");
-      const inp = shell?.querySelector?.("#mem-search-input");
+        <div id="mem-content"></div>`;
+      wrap = body.querySelector?.(".mem-search-wrap");
+      content = body.querySelector?.("#mem-content");
+      const inp = wrap?.querySelector?.("#mem-search-input");
       if (inp) {
         const ime = trackIME(inp);
         inp.addEventListener("input", () => setMemoryQuery(inp.value));
@@ -1685,63 +1234,30 @@
         });
       }
     }
-    return { shell, stream };
+    return { wrap, content };
   }
-
-  function renderMemoryToolbarState(shell, r, res, opts = {}) {
-    if (!shell || !r) return;
-    const latestDream = (r.dreams || [])[0];
-    const lastDreamLabel = r.last_dream
-      ? dayTime(r.last_dream)
-      : latestDream
-        ? (formatDreamShortStamp(latestDream.name) || (latestDream.mod ? dayTime(latestDream.mod) : ""))
-        : "";
-    const whisperText = r.dreaming
-      ? tx("mem.organizingWhisper", "正在整理记忆…")
-      : tx("mem.lastOrganize", "上次整理：{time}", { time: lastDreamLabel || tx("mem.dreamNever", "还没有") });
-    const hasDreams = (r.dreams || []).length > 0;
-    for (const id of ["#mem-dream-jump-desktop", "#mem-dream-jump-mobile"]) {
-      const el = shell.querySelector?.(id);
-      if (el) {
-        el.textContent = whisperText;
-        el.disabled = !hasDreams && !r.dreaming;
-      }
-    }
-    const orgBtn = shell.querySelector?.("#mem-dream-now-btn");
-    if (orgBtn) {
-      orgBtn.disabled = !!r.dreaming;
-      orgBtn.textContent = r.dreaming ? tx("mem.organizingBtn", "整理中…") : tx("mem.organizeBtn", "整理");
-    }
-    const notice = shell.querySelector?.("#mem-budget-notice");
-    if (notice) {
-      if (res.overBudget) {
-        notice.textContent = tx("mem.budgetOverNotice", "前置记忆已超过 {cap}（当前 {cur}），可点击右侧「整理」让 Collie 精简。", {
-          cap: kbCap(res.budget),
-          cur: kb(res.upFront),
-        });
-        notice.hidden = false;
-      } else {
-        notice.hidden = true;
-        notice.textContent = "";
-      }
-    }
-    const q = memQuery.trim();
-    const kbd = shell.querySelector?.("#mem-search-kbd");
-    const clearBtn = shell.querySelector?.("#mem-search-clear");
-    const meta = shell.querySelector?.("#mem-search-meta");
-    if (kbd) kbd.hidden = !!q;
-    if (clearBtn) clearBtn.hidden = !q;
+  function renderMemoryView(body, r, opts = {}) {
+    if (!body || !r) return;
+    cancelMemoryDeferredRender();
+    const { wrap, content } = ensureMemoryShell(body);
+    if (!content) return;
+    const soft = !!content.innerHTML && gmLive();
+    const prevOpen = opts.preserveOpen ? snapshotOpenMemoryKeys(content) : null;
+    const useStaged = !memQuery.trim() && !soft && !opts.sync && !opts.preserveOpen && !opts.restorePreSearch
+      && !(opts.restore?.scrollTop > 0) && typeof requestAnimationFrame === "function"
+      && typeof content.insertAdjacentHTML === "function";
+    const res = renderMemoryHTML(r, memQuery, { staged: useStaged });
+    gmKeyed(content, ".mem-ins-item", () => { content.innerHTML = res.html; }, soft && !memQuery && content.querySelector?.(".mem-ins-item"));
+    if (soft) gmIn(content.querySelector?.(".mem-ins-undo") || content, "is-gm-swap", 1);
+    hydrateRichContent(content);
+    const meta = wrap?.querySelector?.("#mem-search-meta");
     if (meta) {
       if (res.searching) {
         if (opts.remotePending) {
-          meta.textContent = res.matchedFiles
-            ? tx("mem.searchingCount", "{n} 项 · 全量检索中…", { n: res.matchedFiles })
-            : tx("mem.searchingFull", "全量检索中…");
+          meta.textContent = res.matchedFiles ? tx("mem.searchingCount", "{n} 项 · 全量检索中…", { n: res.matchedFiles }) : tx("mem.searchingFull", "全量检索中…");
         } else {
           const capNote = res.truncated ? tx("mem.searchCap", "（显示前 60 项）") : "";
-          meta.textContent = res.matchedFiles
-            ? `${tx("mem.searchCountShort", "{n} 项", { n: res.matchedFiles })}${capNote}`
-            : tx("mem.searchZero", "0 项");
+      meta.textContent = res.matchedFiles ? tx("mem.searchMeta", "{files} 项 · {hits} 处{cap}", { files: res.matchedFiles, hits: res.totalHits, cap: capNote }) : tx("mem.searchZero", "0 项");
         }
         meta.hidden = false;
       } else {
@@ -1749,32 +1265,57 @@
         meta.hidden = true;
       }
     }
-  }
-
-  function renderMemoryView(body, r, opts = {}) {
-    if (!body || !r) return;
-    const { shell, stream } = ensureMemoryShell(body);
-    if (!shell || !stream) return;
-    const prevScroll = opts.preserveScroll !== false ? (stream.scrollTop || 0) : 0;
-    const res = renderMemoryHTML(r, memQuery);
-    renderMemoryToolbarState(shell, r, res, opts);
-    stream.innerHTML = res.html;
-    if (opts.preserveScroll !== false) stream.scrollTop = prevScroll;
-    if (memSelectedPath) {
-      renderMemoryReader();
-    } else {
-      shell.classList.remove("has-reader");
+    const clearBtn = wrap?.querySelector?.("#mem-search-clear");
+    if (clearBtn) clearBtn.hidden = !memQuery;
+    if (opts.restorePreSearch && memPreSearchOpen && !res.searching) {
+      restoreOpenMemoryKeys(content, memPreSearchOpen);
+      memPreSearchOpen = null;
+    } else if (prevOpen && !res.searching) {
+      restoreOpenMemoryKeys(content, prevOpen);
     }
-    const terms = memQueryTerms(memQuery);
-    if (terms.length) {
-      const readerProse = $("#mem-reader-pane")?.querySelector?.(".mem-reader-prose")
-        || $("#mem-reader-dialog-inner")?.querySelector?.(".mem-reader-prose");
-      applyMemoryHighlights([stream, readerProse], terms);
-    } else {
-      clearMemoryHighlights();
+    if (!res.searching) {
+      for (const openFold of content.querySelectorAll?.("details.mem-fold[open]") || []) {
+        hydrateMemoryFold(openFold);
+      }
+    }
+    applyMemoryHighlights(content, memQueryTerms(memQuery));
+    if (useStaged && Array.isArray(res.deferred) && res.deferred.length) {
+      const queue = [...res.deferred];
+      const gen = memRenderGen;
+      const step = () => {
+        memRenderRAF = 0;
+        if (gen !== memRenderGen || !content.isConnected || view !== "auto" || autoTab !== "memory" || memEditing || memQuery.trim()) return;
+        const job = queue.shift();
+        if (!job) return;
+        let html = "";
+        if (typeof job.expand === "function") {
+          const out = job.expand();
+          html = out?.html || "";
+          if (Array.isArray(out?.followups) && out.followups.length) {
+            queue.unshift(...out.followups);
+          }
+        } else if (typeof job.build === "function") {
+          html = job.build() || "";
+        }
+        if (html) {
+          const host = job.targetSel ? content.querySelector?.(job.targetSel) : content;
+          if (host && typeof host.insertAdjacentHTML === "function") {
+            const beforeLen = host.children ? host.children.length : 0;
+            host.insertAdjacentHTML("beforeend", html);
+            if (job.hydrate && host.children) {
+              for (let i = beforeLen; i < host.children.length; i++) {
+                hydrateRichContent(host.children[i]);
+              }
+            }
+          }
+        }
+        if (queue.length) {
+          memRenderRAF = requestAnimationFrame(step);
+        }
+      };
+      memRenderRAF = requestAnimationFrame(step);
     }
   }
-
   function needsRemoteMemorySearch(data) {
     if (!data) return false;
     if (data.summary_mode) return true;
@@ -1784,12 +1325,16 @@
     const loadedDone = files.filter((f) => f.name.startsWith("tasks/done/")).length;
     return (Number(data.done_count) || 0) > loadedDone;
   }
-
   function setMemoryQuery(q, { syncInput = false, focus = false } = {}) {
     const body = $("#auto-body");
+    const content = body?.querySelector?.("#mem-content");
+    const wasSearching = !!memQuery.trim();
     const next = String(q ?? "");
     const nowSearching = !!next.trim();
     cancelMemorySearch();
+    if (!wasSearching && nowSearching && content) {
+      memPreSearchOpen = snapshotOpenMemoryKeys(content);
+    }
     memQuery = next;
     if (!nowSearching) memSearchRemote = null;
     const inp = body?.querySelector?.("#mem-search-input");
@@ -1799,7 +1344,7 @@
 
     if (nowSearching && needsRemoteMemorySearch(memData)) {
       const trimmed = next.trim();
-      renderMemoryView(body, memData, { remotePending: true, preserveScroll: false });
+      renderMemoryView(body, memData, { remotePending: true });
       memSearchTimer = setTimeout(async () => {
         memSearchTimer = 0;
         if (memQuery.trim() !== trimmed || view !== "auto" || autoTab !== "memory") return;
@@ -1826,10 +1371,10 @@
               memFileCache.set("dreams/" + d.name, { text: d.text, size: d.size, mod: d.mod, title: d.title || memTitleFromText(d.text), preview: d.preview || memFirstLine(d.text, "") });
             }
           }
-          renderMemoryView(body, buildRemoteSearchMemoryView(memData, memSearchRemote), { preserveScroll: false });
+          renderMemoryView(body, buildRemoteSearchMemoryView(memData, memSearchRemote));
         } catch (err) {
           if (err?.aborted) return;
-          if (memQuery.trim() === trimmed) renderMemoryView(body, memData, { preserveScroll: false });
+          if (memQuery.trim() === trimmed) renderMemoryView(body, memData);
         } finally {
           if (memSearchAbort === ac) memSearchAbort = null;
         }
@@ -1837,41 +1382,9 @@
       return;
     }
 
-    renderMemoryView(body, memData, { preserveScroll: false });
+    renderMemoryView(body, memData, {
+      preserveOpen: !wasSearching && !nowSearching,
+      restorePreSearch: wasSearching && !nowSearching,
+    });
   }
 
-  // Keyboard shortcuts & responsive reader sync for Memory tab
-  document.addEventListener("keydown", (e) => {
-    if (view !== "auto" || autoTab !== "memory") return;
-    if (e.isComposing || e.keyCode === 229) return;
-    const openDlg = document.querySelector?.("dialog[open]");
-    if (openDlg && openDlg.id !== "mem-reader-dialog") return;
-    const tag = document.activeElement?.tagName || "";
-    const inEditable = /INPUT|TEXTAREA|SELECT/.test(tag) || !!document.activeElement?.isContentEditable;
-    if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !inEditable && !openDlg) {
-      const inp = $("#mem-search-input");
-      if (inp) {
-        e.preventDefault();
-        inp.focus?.();
-      }
-      return;
-    }
-    if (e.key === "Escape") {
-      const dlg = $("#mem-reader-dialog");
-      if (dlg?.open) return; // handled by dialog cancel event
-      if (memEditing) {
-        e.preventDefault();
-        memEditing = false;
-        renderMemoryReader();
-      } else if (memSelectedPath) {
-        e.preventDefault();
-        closeMemoryReader();
-      }
-    }
-  });
-
-  window.addEventListener("resize", () => {
-    if (view === "auto" && autoTab === "memory" && memSelectedPath) {
-      renderMemoryReader();
-    }
-  });

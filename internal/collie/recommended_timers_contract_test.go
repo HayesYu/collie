@@ -48,14 +48,14 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 
 	// ── i18n: partition, collapsible summary, and upgraded copy in both dicts ─
 	contains(i18n, `"auto.timersRecTitle": "推荐定时"`, "zh recommended partition title")
-	contains(i18n, `"auto.timersRecDesc": "官方预设的三条节奏`, "zh recommended partition description")
+	contains(i18n, `"auto.timersRecDesc": "官方预设的四条节奏`, "zh recommended partition description")
 	contains(i18n, `"auto.timersRecPresets": "{n} 个预设"`, "zh collapsible presets count copy")
 	contains(i18n, `"auto.timersRecOnCount": "已开 {on}/{total}"`, "zh collapsible enabled count copy")
 	contains(i18n, `"auto.timersRecExpand": "展开"`, "zh collapsible expand hint")
 	contains(i18n, `"auto.timersRecCollapse": "收起"`, "zh collapsible collapse hint")
 	contains(i18n, `"auto.timersCustomTitle": "自定义定时"`, "zh custom partition title")
 	contains(i18n, `"auto.timersRecTitle": "Recommended"`, "en recommended partition title")
-	contains(i18n, `"auto.timersRecDesc": "Three built-in rhythms that summarize`, "en recommended partition description")
+	contains(i18n, `"auto.timersRecDesc": "Four built-in rhythms that check in or summarize`, "en recommended partition description")
 	contains(i18n, `"auto.timersRecPresets": "{n} presets"`, "en collapsible presets count copy")
 	contains(i18n, `"auto.timersRecOnCount": "{on}/{total} on"`, "en collapsible enabled count copy")
 	contains(i18n, `"auto.timersRecExpand": "Expand"`, "en collapsible expand hint")
@@ -63,10 +63,12 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	contains(i18n, `"auto.timersCustomTitle": "Custom schedules"`, "en custom partition title")
 	contains(i18n, `"set.morningDesc": "大主线进度 + 近 24h 完工、在跑、待拍板与今日节点，无事零打扰"`, "zh upgraded morning brief desc")
 	contains(i18n, `"set.weeklyDesc": "汇总本周主线跃迁、超一周搁置债与下周主攻；与晨报同点自动合并为一条"`, "zh upgraded weekly review desc")
+	contains(i18n, `"set.proactiveTitle": "主动参谋"`, "zh proactive check-in title")
+	contains(i18n, `"set.proactiveTitle": "Proactive Check-in"`, "en proactive check-in title")
 	contains(i18n, `"set.morningDesc": "Big-picture tracks plus 24h completions`, "en upgraded morning brief desc")
 	contains(i18n, `"set.weeklyDesc": "Weekly track milestones, >7d stalled debt`, "en upgraded weekly review desc")
-	contains(i18n, `"set.routinesMovedNoteHtml": "每日晨报、每周复盘、滞留事项轻提醒已统一到 <button type=\"button\" data-go-tab=\"timers\">自动化 → 定时</button> 的「推荐定时」分区。"`, "zh moved-location note with timers jump button")
-	contains(i18n, `"set.routinesMovedNoteHtml": "Morning brief, weekly review, and the stale-item nudge now live in <button type=\"button\" data-go-tab=\"timers\">Automation → Timers</button> under “Recommended”."`, "en moved-location note with timers jump button")
+	contains(i18n, `"set.routinesMovedNoteHtml": "每日晨报、每周复盘、滞留事项轻提醒、主动参谋已统一到 <button type=\"button\" data-go-tab=\"timers\">自动化 → 定时</button> 的「推荐定时」分区。"`, "zh moved-location note with timers jump button")
+	contains(i18n, `"set.routinesMovedNoteHtml": "Morning brief, weekly review, stale-item nudge, and proactive check-in now live in <button type=\"button\" data-go-tab=\"timers\">Automation → Timers</button> under “Recommended”."`, "en moved-location note with timers jump button")
 	// The memory section description no longer advertises the routines that moved.
 	contains(i18n, `"set.memSecDesc": "对话超限时自动交接新会话，夜间自动整理记忆。"`, "zh memory section desc drops routine clause")
 	contains(i18n, `"set.memSecDesc": "Auto-rotates sessions near context limits and organizes memory nightly."`, "en memory section desc drops routine clause")
@@ -78,6 +80,8 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	contains(demoI18n, `"auto.timersRecOnCount": "已开 {on}/{total}"`, "docs/demo i18n zh collapsible count synced")
 	contains(demoI18n, `"auto.timersRecOnCount": "{on}/{total} on"`, "docs/demo i18n en collapsible count synced")
 	contains(demoI18n, `"set.routinesMovedNoteHtml"`, "docs/demo i18n moved note synced")
+	contains(demoI18n, `"set.proactiveTitle": "主动参谋"`, "docs/demo i18n zh proactive title synced")
+	contains(demoI18n, `"set.proactiveTitle": "Proactive Check-in"`, "docs/demo i18n en proactive title synced")
 
 	// ── app.js: the Timers tab owns the Recommended renderer & hierarchy (#t17774) ─
 	contains(app, "function recommendedRoutinesHTML(routines, opts = {})", "recommended renderer accepts collapsible/open options")
@@ -89,20 +93,22 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	contains(app, `id="tm-recommended" aria-labelledby="tm-rec-title"`, "Recommended section has stable id + heading association")
 	contains(app, `class="tm-rec-fold" id="tm-rec-fold"`, "collapsible mode mounts native details fold")
 	contains(app, `id="tm-rec-title">${esc(tx("auto.timersRecTitle", "推荐定时"))}`, "section title uses the new i18n key")
-	contains(app, `tx("auto.timersRecDesc", "官方预设的三条节奏`, "section description uses the new i18n key")
+	contains(app, `tx("auto.timersRecDesc", "官方预设的四条节奏`, "section description uses the new i18n key")
 	contains(app, `class="tm-custom-title">${esc(tx("auto.timersCustomTitle", "自定义定时"))}`, "custom timers get a partition heading")
 	contains(app, `id="tm-rec-state" role="status" aria-live="polite"`, "inline save-status region for the recommended partition")
-	// All seven original control names/ids survive unchanged (API + tests + muscle memory).
+	// All original control names/ids plus the 4th Proactive Check-in routine survive cleanly.
 	for _, needle := range []string{
 		`id="routine-morning-enabled"`, `name="morning_brief_enabled"`, `name="morning_brief_at"`,
 		`id="routine-weekly-enabled"`, `name="weekly_review_enabled"`, `name="weekly_review_day"`, `name="weekly_review_at"`,
 		`id="routine-stale-enabled"`, `name="stale_follow_enabled"`, `name="stale_follow_at"`,
+		`id="routine-proactive-enabled"`, `name="proactive_checkin_enabled"`, `name="proactive_checkin_interval"`,
+		`name="proactive_checkin_start"`, `name="proactive_checkin_end"`, `name="proactive_checkin_prompt"`,
 		`data-pick="compact"`, `class="set-switch"`, `class="set-routine-row`,
 	} {
 		contains(app, needle, "recommended markup keeps control hook "+needle)
 	}
-	// The three routine copy keys are still rendered from the shared dictionaries.
-	for _, key := range []string{"set.morningTitle", "set.weeklyTitle", "set.staleTitle", "set.morningDesc", "set.weeklyDesc", "set.staleDesc", "set.routinesAria"} {
+	// The four routine copy keys are still rendered from the shared dictionaries.
+	for _, key := range []string{"set.morningTitle", "set.weeklyTitle", "set.staleTitle", "set.proactiveTitle", "set.morningDesc", "set.weeklyDesc", "set.staleDesc", "set.proactiveDesc", "set.routinesAria"} {
 		contains(app, `tx("`+key+`"`, "routine copy key still used: "+key)
 	}
 
@@ -121,6 +127,7 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	contains(app, `enabled: form.morning_brief_enabled ? !!form.morning_brief_enabled.checked : !!base.morning_brief?.enabled`, "settings collect preserves morning enabled from base")
 	contains(app, `day: form.weekly_review_day?.value || base.weekly_review?.day || "mon"`, "settings collect preserves weekly day from base")
 	contains(app, `enabled: form.stale_follow_enabled ? !!form.stale_follow_enabled.checked : !!base.stale_follow?.enabled`, "settings collect preserves stale enabled from base")
+	contains(app, `enabled: form.proactive_checkin_enabled ? !!form.proactive_checkin_enabled.checked : !!base.proactive_checkin?.enabled`, "settings collect preserves proactive enabled from base")
 
 	// ── app.js: old location cleaned, no dead code / old anchors ────────────
 	notContains(app, "routinesSettingsHTML", "old routinesSettingsHTML renderer must be removed")
@@ -154,6 +161,7 @@ func TestRecommendedTimersMoveContracts(t *testing.T) {
 	contains(demoApp, `id="tm-recommended"`, "docs/demo/app.js carries the Recommended section")
 	contains(demoApp, `id="tm-rec-fold"`, "docs/demo/app.js carries the collapsible fold")
 	contains(demoApp, "recommendedRoutinesHTML", "docs/demo/app.js carries the moved renderer")
+	contains(demoApp, `id="routine-proactive-enabled"`, "docs/demo/app.js carries the Proactive Check-in switch")
 	contains(demoApp, "set.routinesMovedNoteHtml", "docs/demo/app.js carries the moved note")
 	notContains(demoApp, "routinesSettingsHTML", "docs/demo/app.js no longer carries the old renderer")
 }

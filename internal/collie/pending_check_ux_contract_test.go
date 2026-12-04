@@ -99,9 +99,11 @@ func TestPendingCheckUXContracts(t *testing.T) {
 	contains(app, `class="pending-done" data-dismiss="${esc(activeItem.id)}"`, "single-item bar one-click done")
 	contains(app, `class="pending-done" data-dismiss="${esc(p.id)}"`, "expanded row one-click done")
 	notContains(app, `class="pending-x" data-dismiss`, "dismiss controls no longer wear the X class")
-	// Pin controls must remain X/unpin.
-	contains(app, `class="pending-x" data-unpin="${esc(activeItem.id)}"`, "single-item pin keeps .pending-x data-unpin")
-	contains(app, `class="pending-x" data-unpin="${esc(p.id)}"`, "pin rows keep .pending-x data-unpin")
+	// Clean pending bar: legacy pin-only mode & separator retired; Pin lives in independent #super-pins-pop.
+	notContains(app, `pin-only`, "legacy pin-only mode removed")
+	notContains(app, `pinsOnly`, "legacy pinsOnly split removed")
+	notContains(app, `pending-list-sep`, "legacy pending/pin separator removed")
+	contains(app, `id="super-pins-pop"`[:0]+`super-pins-pop`, "independent pins popover exists")
 	// The unchanged dismiss wiring: wrap-level delegation stops propagation so
 	// the row jump handler never fires, then calls the same API contract.
 	contains(app, `const dis = ev.target.closest("[data-dismiss]");`, "dismiss delegation hook")
@@ -130,7 +132,7 @@ func TestPendingCheckUXContracts(t *testing.T) {
 	contains(css, ".pending-bar:hover .pending-done", "bar hover reveals done control")
 	contains(css, ".pending-item:hover .pending-done", "row hover reveals done control")
 	contains(css, ".pending-done:focus-visible", "done control has focus-visible styling")
-	contains(css, ".pending-x:active, .pending-more:active, .pending-done:active", "done control has press feedback")
+	contains(css, ".pending-more:active, .pending-done:active", "done control has press feedback")
 	// Touch / narrow viewports: 40px row target, 36px bar target, stronger ink.
 	contains(css, ".pending-item .pending-done { min-width: 40px; min-height: 40px; width: 40px; height: 40px; border-radius: 8px; }",
 		"390px mobile row done target >= 40px")
@@ -138,12 +140,13 @@ func TestPendingCheckUXContracts(t *testing.T) {
 		"mobile bar done target >= 36px")
 	contains(css, ".pending-done,\n  .pending-item .pending-done { opacity: .92; color: var(--fg-2); }",
 		"coarse/narrow devices keep done control clearly visible")
-	contains(css, ".pending-x:focus-visible,\n.pending-done:focus-visible {", "done joins shared focus outline list")
-	contains(css, ".pending-x:focus-visible,\n  .pending-done:focus-visible { outline-color: Highlight; }", "forced-colors focus coverage")
-	contains(css, ".pending-x, .pending-done, .pending-item", "reduced-motion transition coverage includes pending-done")
-	// Existing unpin X styling contract stays intact.
-	contains(css, ".pending-x {", ".pending-x rule retained for unpin")
-	contains(css, ".pending-bar:hover .pending-x", ".pending-x hover reveal retained")
+	contains(css, ".pending-jump:focus-visible,\n.pending-done:focus-visible {", "done joins shared focus outline list")
+	contains(css, ".pending-jump:focus-visible,\n  .pending-done:focus-visible { outline-color: Highlight; }", "forced-colors focus coverage")
+	contains(css, ".pending-chev, .pending-done, .pending-item", "reduced-motion transition coverage includes pending-done")
+	// Pending bar focuses strictly on active ask/opt/check items (never mixes pinned/later).
+	notContains(css, ".pending-dot.is-later {", "retired .pending-dot.is-later removed")
+	notContains(css, ".pending-kind.is-later {", "retired .pending-kind.is-later removed")
+	contains(css, ".pins-pop {", "independent pins popover styling present")
 }
 
 // cssBlock extracts the first top-level rule body for the exact selector,

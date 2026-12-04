@@ -121,11 +121,6 @@
     syncQuotaContext();
   }
 
-  // ───────────────────────────── 方案 B：极致拟人沉浸顶栏 (Plan B header)
-  // The visible top bar keeps only "Collie" + a living dot + one human status
-  // line. Model catalog, context meter and manual memory handover live in a
-  // native Popover anchored to the title button. At >=75% context a restrained
-  // amber nudge appears on the trigger; everything else stays silent.
   const CHP_NUDGE_PCT = 75;
   const CHP_RING_C = 2 * Math.PI * 6;
   const CHP_DONE_WINDOW_MS = 90000;
@@ -150,9 +145,6 @@
   let chpEngineSaving = false;
   let chpRestoringPrimary = false;
   let chpEngineErr = "";
-  // The minimal lightweight dropdown (replacing the old horizontal pills)
-  // has its own open state; the vertical list is rendered in-place inside
-  // the pop head and overlays the model section (no nested popover).
   let chpEngineMenuOpen = false;
 
   const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
@@ -176,9 +168,6 @@
     return isPopoverShown(pop);
   }
   function supportsChpNativeAnchor() {
-    // Mirrors the approved prototype gate: anchor positioning (position-area)
-    // alone is sufficient; the CSS block gates the anchor geometry and the
-    // JS fixed-clamp path remains the fallback for everything else.
     try {
       return typeof CSS !== "undefined" && !!CSS.supports
         && CSS.supports("position-area: block-end");
@@ -321,6 +310,9 @@
     if (sup.paused) {
       return { dot: "idle", human: tx("collie.head.paused", "已暂停"), active: false, warn, pct, handover: false };
     }
+    if (!alive && r && r.error && r.error.code === "auth") {
+      return { dot: "blocked", human: tx("collie.head.cliAuthNeeded", "底层引擎待登录"), active: false, warn: false, pct, handover: false };
+    }
     if (!alive) {
       return { dot: "asleep", human: tx("collie.head.asleep", "休眠中"), active: false, warn: false, pct, handover: false };
     }
@@ -373,6 +365,7 @@
         const data = await api("/api/super/settings");
         if (seq !== chpSettingsSeq) return chpSettingsBase;
         if (data && data.settings && typeof data.settings === "object") {
+          cacheSettingsData(data);
           chpSyncSettingsBase(data.settings, routerSnap);
         }
       } catch {
@@ -477,9 +470,6 @@
       chpModelsErr = false;
       chpPopSig = "";
     }
-    // Load or silently refresh persisted router settings in parallel with the
-    // model catalog so slow CLI probes (such as `agy models`) never stall
-    // reading router_kind/model and external changes are reconciled on reopen.
     const needSettings = refreshSettings || !chpSettingsLoaded || chpSettingsDirty || chpSettingsDrifted();
     const settingsTask = needSettings ? refreshChpSettings({ force }) : Promise.resolve();
 
@@ -514,15 +504,6 @@
   }
 
   // @@ENGINE_DROPDOWN_START@@
-  // Pure renderer for the minimal engine dropdown in the pop head (#t16729,
-  // replacing the heavy horizontal black pills). With 0/1 installed engines
-  // it returns the static secondary label (no caret, no control); with 2+
-  // it returns a low-weight trigger whose label left edge is aligned with
-  // the "Collie" wordmark, plus an optional in-place vertical list with a
-  // single ✓ on the live engine. The list supports any engine count (rows
-  // stack and the panel scrolls); no nested popover is used. The Go contract
-  // test extracts this marked block and table-tests it in Node. In production
-  // `esc` is the shared HTML escaper; the Node harness stubs it.
   function chpEngineDropdownHtml(st) {
     const engines = Array.isArray(st.engines) ? st.engines : [];
     const cur = st.cur || "";
@@ -580,13 +561,6 @@
     const engine = AGENT_LABEL[kindKey] || AGENT_LABEL[r.kind] || pluginById.get(r.kind)?.label || KIND_LABEL[r.kind] || r.kind || "claude";
     const rotate = Number(r.rotate_at) || 0;
 
-    // Estimate the badge's intrinsic outer width (locale-aware: CJK and
-    // full-width glyphs are ~1em, latin ~0.53em). The head row keeps the
-    // brand+engine cluster at its natural width (`.pop-id { flex:none }`);
-    // only the badge shrinks/ellipsizes. Flip to compact pill+badge metrics
-    // early enough that the common tight states (zh 正在整理记忆… / N 个任务
-    // 在跑, en tasks/thinking) fit the 336px desktop pop with no clipping;
-    // only the longest transient handover/done copy still ellipsizes.
     const chpBadgeEstW = (s) => {
       let w = 0;
       for (const ch of String(s)) {
@@ -660,11 +634,6 @@
       </button>`;
     }).join("");
 
-    // Engine slot (#t16729): 2+ installed Router-capable engines render the
-    // minimal lightweight dropdown — a low-weight trigger aligned with the
-    // Collie wordmark plus an in-place vertical list (✓ on the live engine);
-    // 0/1 engines (or while loading / API failure) keep the static secondary
-    //「引擎 · …」label with no caret and no interaction.
     const engineList = Array.isArray(chpEngines) ? chpEngines : [];
     const engineSlotHtml = chpEngineDropdownHtml({
       engines: engineList,
@@ -692,7 +661,7 @@
       ? tx("collie.head.modelPending", "重启后生效")
       : tx("collie.head.modelInstant", "即时生效");
     const rotateHint = rotate > 0
-      ? tx("collie.head.autoRotate", "自动交接 {pct}%", { pct: rotate })
+      ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 150k）", { pct: rotate })
       : tx("collie.head.autoRotateOff", "自动交接已关");
     let desc;
     if (doneNow) {
@@ -898,12 +867,6 @@
     }
   }
 
-  // Move keyboard focus into the popover's selected radio (or the handover
-  // action) once it is painted. Re-renders preserve an existing in-pop focus.
-  // `force` is used by the open-time data-settled refresh: the first paint may
-  // have focused the snapshot-model row before the async settings arrived and
-  // changed which row is aria-checked, and renderCollieHeadPop's focus restore
-  // would otherwise pin focus to that stale row via the guard below.
   function chpFocusInsidePop(force) {
     const pop = chpPopEl();
     if (!chpOpen || !pop || !pop.querySelector) return;
@@ -931,11 +894,6 @@
           chpSyncSettingsBase(data.settings, sup.router);
         }
       }
-      // Round-trip the full persisted Settings struct with only router_model
-      // changed — the same payload the settings form produces via its collect().
-      // When temporarily running on an automatic quota fallback, switch via
-      // /api/super/router/engine so the fallback override clears and the chosen
-      // model takes effect immediately.
       chpCancelSettingsRefresh();
       const wasFallback = !!(sup.router && sup.router.fallback_active);
       let res;
@@ -948,6 +906,7 @@
       } else {
         res = await api("/api/super/settings", { body: { settings: payload } });
       }
+      if (res?.settings) cacheSettingsData(res, true);
       chpCancelSettingsRefresh();
       chpModelSaving = null;
       const opt = ((chpModelsInfo && chpModelsInfo.models) || []).find((m) => m.id === id);
@@ -1051,10 +1010,6 @@
     }
   }
 
-  // ── Lightweight engine switcher (#t16563) ──────────────────────────────
-  // Clicking a non-current engine only enters preview: the target catalog is
-  // loaded and an inline confirm bar carries the exact handover/restart
-  // warning. Nothing is persisted until the explicit confirm action.
   function chpEngineErrText(code, err) {
     switch (code) {
       case "invalid_engine": return tx("collie.head.engineErrInvalid", "不支持的引擎");
@@ -1068,12 +1023,6 @@
     }
   }
 
-  // ── Lightweight engine dropdown (#t16729) ─────────────────────────────
-  // The dropdown is a plain in-pop vertical list (no nested popover): the
-  // trigger toggles chpEngineMenuOpen; choosing a row closes the list and
-  // enters the same preview state as the old pills — target catalog loads and
-  // the inline confirm bar carries the exact handover/restart warning.
-  // Nothing is persisted until the explicit confirm action.
   function chpSetEngineMenuOpen(open) {
     const next = !!open;
     if (chpEngineMenuOpen === next) return;
@@ -1329,10 +1278,6 @@
       ensureChpEngines().then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
-      // Phones use the full-width pop (calc(100vw - 24px)); the anchor area's
-      // inline alignment cannot guarantee symmetric 12px gutters there, so the
-      // JS clamp owns placement from the first frame. Older engines without
-      // anchor positioning take the same path.
       if (!supportsChpNativeAnchor() || window.innerWidth <= 430) {
         requestAnimationFrame(() => { if (chpOpen) positionChpPopJS(); });
       } else {
@@ -1346,9 +1291,6 @@
           }
         };
         requestAnimationFrame(clipClampIfNeeded);
-        // The 180ms entrance animation starts at scale(.96) with a top-left
-        // origin, so the first painted rect is temporarily ~4% narrower and
-        // can hide a real right-edge clip. Re-check once it has settled.
         setTimeout(clipClampIfNeeded, 260);
       }
     };
@@ -1426,10 +1368,6 @@
     // change, so model/engine/handover clicks are handled at document level.
     document.addEventListener("click", (e) => {
       if (!e.target || !e.target.closest) return;
-      // Click outside the engine dropdown closes its list. Defer the
-      // re-render to a microtask so the same click can still activate a pop
-      // action underneath the overlay (that action's own render picks up
-      // the cleared open flag via the signature).
       if (chpEngineMenuOpen && !e.target.closest("[data-engine-dd]")) {
         chpEngineMenuOpen = false;
         chpPopSig = "";

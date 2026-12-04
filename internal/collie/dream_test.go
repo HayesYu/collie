@@ -154,13 +154,20 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 			t.Fatalf("ROUTER.md missing strict default model policy %q:\n%s", want, routerStr)
 		}
 	}
-	for _, mirror := range []string{"AGENTS.md", "GEMINI.md", "CLAUDE.md"} {
-		b, err := os.ReadFile(filepath.Join(sp.routerDir(), mirror))
-		if err != nil {
-			t.Fatalf("read %s: %v", mirror, err)
+	activeMirror := routerInstructionFile(sp.st.Settings.RouterKind)
+	b, err := os.ReadFile(filepath.Join(sp.routerDir(), activeMirror))
+	if err != nil {
+		t.Fatalf("read %s: %v", activeMirror, err)
+	}
+	if string(b) != routerStr {
+		t.Fatalf("%s diverged from ROUTER.md", activeMirror)
+	}
+	for _, mirror := range routerInstructionMirrors {
+		if mirror == activeMirror {
+			continue
 		}
-		if string(b) != routerStr {
-			t.Fatalf("%s diverged from ROUTER.md", mirror)
+		if _, err := os.Stat(filepath.Join(sp.routerDir(), mirror)); !os.IsNotExist(err) {
+			t.Fatalf("stale mirror %s must not exist for router kind %q", mirror, sp.st.Settings.RouterKind)
 		}
 	}
 	renderedDream := strings.ReplaceAll(dreamPrompt, "{{BUDGET}}", "10")
@@ -187,11 +194,12 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 	// Seed controllable up-front files (~5.5 KB) + large hub-written messages.md (~6 KB)
 	// + non-upfront notes/topic.md & tasks/done/old.md (~8 KB).
 	memDir := sp.memDir()
-	insBody := "# 指令\n" + strings.Repeat("中文规则测试行\n", 120)        // ~2.6 KB
-	idxBody := "# 笔记索引\n" + strings.Repeat("- topic.md：说明\n", 60) // ~1.5 KB
-	taskBody := "# 进行中任务\n" + strings.Repeat("步骤详情\n", 90)        // ~1.2 KB
-	doneBody := "# 已归档任务\n" + strings.Repeat("历史记录\n", 300)       // not counted in upFront
-	noteBody := "# 专题笔记\n" + strings.Repeat("长篇复盘经验\n", 300)      // not counted in upFront
+	insBody := "# 指令\n" + strings.Repeat("中文规则测试行\n", 120)         // ~2.6 KB
+	idxBody := "# 笔记索引\n" + strings.Repeat("- topic.md：说明\n", 60)  // ~1.5 KB
+	taskBody := "# 进行中任务\n" + strings.Repeat("步骤详情\n", 90)         // ~1.2 KB
+	doneBody := "# 已归档任务\n" + strings.Repeat("历史记录\n", 300)        // not counted in upFront
+	noteBody := "# 专题笔记\n" + strings.Repeat("长篇复盘经验\n", 300)       // not counted in upFront
+	okrBody := "# OKR\n" + strings.Repeat("- [ ] 阶段目标与里程碑\n", 200) // on-demand: not counted in upFront
 	msgBody := "# 近期消息\n" + strings.Repeat("- 11-24 08:00 [chat:main] 最近回复内容\n", 120)
 
 	mustWrite := func(rel, content string) int64 {
@@ -209,6 +217,7 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		mustWrite("tasks/active.md", taskBody)
 	mustWrite("tasks/done/old.md", doneBody)
 	mustWrite("notes/topic.md", noteBody)
+	mustWrite("okr.md", okrBody)
 	wantMsgs := mustWrite("messages.md", msgBody)
 
 	if got := sp.upFrontSize(); got != wantUpFront {

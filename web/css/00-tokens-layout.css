@@ -1,33 +1,24 @@
-@property --fade-start {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-@property --fade-end {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-@property --thread-w {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 432px;
-}
-@property --file-w {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 520px;
-}
-@property --drawer-w {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 432px;
-}
+@property --fade-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --fade-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --thread-w { syntax: "<length>"; inherits: false; initial-value: 432px; }
+@property --file-w { syntax: "<length>"; inherits: false; initial-value: 520px; }
+@property --drawer-w { syntax: "<length>"; inherits: false; initial-value: 432px; }
+@property --drawer-stage-w { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --drawer-close-w { syntax: "<length>"; inherits: false; initial-value: 432px; }
+@property --drawer-col-cap { syntax: "<length>"; inherits: false; initial-value: 780px; }
+@property --drawer-comp-w { syntax: "<length>"; inherits: false; initial-value: 804px; }
+@property --thread-top-pr { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --vtop { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --kb-inset { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --kb-top { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --side-full-h { syntax: "<length-percentage>"; inherits: false; initial-value: 100%; }
 @property --vh { syntax: "<length-percentage>"; inherits: false; initial-value: 100%; }
+@property --side-w { syntax: "<length>"; inherits: false; initial-value: 300px; }
+@property --side-anim-w { syntax: "<length>"; inherits: false; initial-value: 300px; }
+@property --notes-canvas { syntax: "<length>"; inherits: false; initial-value: 1140px; }
+@property --notes-free { syntax: "<length>"; inherits: false; initial-value: 180px; }
+@property --notes-shift-abs { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --notes-shift { syntax: "<length>"; inherits: false; initial-value: 0px; }
 :root {
   --bg: #ffffff;
   --bg-2: #f7f7f6;
@@ -36,6 +27,7 @@
   --img-skel: rgba(17, 17, 17, .07);
   --line: #e9e9e6;
   --line-2: #dcdcd8;
+  --scroll-thumb: rgba(17, 17, 17, .16);
   --fg: #111111;
   --fg-2: #55554f;
   --fg-3: #8e8e88;
@@ -118,7 +110,6 @@
   --ease-out-expo: cubic-bezier(.22, 1, .36, 1);
   --ease-ink: cubic-bezier(.24, .86, .34, 1);
   --ease-send: cubic-bezier(.2, .9, .3, 1.02);
-  --side-w: clamp(268px, calc(108px + 16vw), 300px);
   --drawer-default-w: clamp(440px, 34vw, 540px);
   --col: clamp(780px, calc(480px + 20.8333vw), 880px); /* continuous conversation column width */
   --head-h: 60px;
@@ -157,6 +148,7 @@
     --img-skel: rgba(255, 255, 255, .06);
     --line: #26262b;
     --line-2: #34343b;
+    --scroll-thumb: rgba(255, 255, 255, .18);
     --fg: #ededeb;
     --fg-2: #a8a8a3;
     --fg-3: #858580;
@@ -248,6 +240,7 @@
   --img-skel: rgba(255, 255, 255, .06);
   --line: #26262b;
   --line-2: #34343b;
+  --scroll-thumb: rgba(255, 255, 255, .18);
   --fg: #ededeb;
   --fg-2: #a8a8a3;
   --fg-3: #858580;
@@ -457,8 +450,6 @@ a { color: inherit; }
   width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important;
   border: 0 !important; white-space: nowrap !important;
 }
-/* Keep composer <input type="file"> mounted in the render tree (not display:none) so
-   macOS Chrome PWA / WebKit native file pickers open reliably via showPicker() or click(). */
 .file-picker-input {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: 0; border: 0;
   overflow: hidden; clip-path: inset(50%); opacity: 0; pointer-events: none;
@@ -533,7 +524,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 .login-error { color: var(--attn); min-height: 1.5em; margin: 0 !important; font-size: 13px; }
 
 /* ─── layout ─── */
-.app { display: grid; grid-template-columns: var(--side-w) minmax(0, 1fr); height: var(--vh); background: var(--bg); }
+.app { --side-w: clamp(268px, calc(108px + 16vw), 300px); display: grid; grid-template-columns: var(--side-w) minmax(0, 1fr); height: var(--vh); background: var(--bg); }
 @media (max-width: 760px) and (pointer: coarse) {
   .app { position: fixed; top: 0; left: 0; right: 0; transform: translate3d(0, var(--vtop, 0px), 0); }
 }
@@ -547,9 +538,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .notepane { padding-top: var(--kb-top, 0px); padding-bottom: var(--kb-inset, 0px); }
 }
 @media (max-width: 760px) {
-  /* Keep composer & top bars opaque & stacked above chat scroller during GPU FLIP
-     keyboard glide, and clip only top/sides (leaving bottom open) while keyboard-open
-     FLIP lifts the viewport-sized scroller and composer from below. */
   #v-collie .composer, #v-ext .composer, #v-ext .ext-bar { background: var(--bg); z-index: 4; }
   #v-ext .d-head { position: relative; z-index: 6; }
   #thread-drawer .td-handle, #thread-drawer .td-head, #thread-drawer .td-workers { position: relative; z-index: 4; background: var(--bg); }
@@ -712,15 +700,13 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .app.side-collapsed { --side-w: 54px; }
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-full { display: none; }
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-rail { display: flex; }
-  /* Flat same-plane 240ms GPU glide with counter-translated anchored rail so icons NEVER disappear mid-glide (#t12980, #t12984, #t12988).
-     Expand (.app.is-side-opening) settles target --side-w on Frame 0 (Plan A, #t22686) while
-     overflow: visible on .main lets GPU-translated .viewer.chatbg, #super-composer, and .d-title
-     glide cleanly to 0 with zero T=240ms rewrap or jump. Collapse (.app.is-side-closing) keeps
-     staging --side-w across the glide for zero Frame-0 reflow and zero end bounce (#t20924). */
   .app.side-collapsed.is-side-closing,
   .app.is-side-closing { --side-w: var(--side-anim-w, 300px); }
   .app.is-side-closing > .main { overflow: visible; }
   .app.is-side-opening > .main { overflow: visible; }
+  .app.is-side-opening .d-head .d-title,
+  .app.is-side-closing .d-head .d-title,
+  .app.is-side-closing #crew { will-change: transform; }
   /* Keep #crew chips visible at full opacity across collapse glide (#t21041). */
   .app.is-side-closing #v-collie #crew .chip {
     opacity: 1;
@@ -750,7 +736,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
     top: 0;
     left: 0;
     bottom: 0;
-    width: var(--side-anim-w, 300px);
+    width: 100%;
     will-change: transform, opacity;
   }
   .app.is-side-opening > .side .side-rail,
@@ -778,8 +764,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .side-full { display: flex !important; }
   .brand-toggle .bt-ico { display: none; }
 }
-/* Desktop (> 1000px) expanded sidebar hides duplicate top #crew strip from Frame 0 (#t12693, #t22686)
-   so expanding the sidebar never jumps vertically when the 240ms glide finishes. */
 @media (min-width: 1001px) {
   .app:not(.side-collapsed) #v-collie #crew { display: none; }
 }
@@ -958,8 +942,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   0%, 100% { transform: scale(.8); opacity: .75; }
   50% { transform: scale(1.16); opacity: .16; }
 }
-/* running (quiet): active state where the sidebar carries the spinner and
-   timeline rows already show "还在跑"; restrained static accent dot + halo. */
 .dot.running { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
 .dot.blocked { background: var(--attn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--attn) 22%, transparent); }
 .dot.error { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in oklab, var(--danger) 22%, transparent); }
@@ -994,7 +976,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
     animation: spin 1.1s linear infinite;
   }
 }
-/* Worker drawer header, live status bar & detail header: strictly concentric micro-ring spinner (fixes "o)" double-ring ghosting & overflow clipping) */
 #worker-drawer .dot.working, #worker-drawer .dot.starting,
 .live-working .dot.working, .live-working .dot.starting,
 .wd-startup-note .dot.working, .wd-startup-note .dot.starting,
@@ -1044,12 +1025,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .dot.error, .dot.retrying, .dot.blocked, .dot.done { border: 1.5px solid CanvasText; box-shadow: none; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-/* How much a dot moves says how alive it is: spinning = busy, soft halo =
-   waiting on background work, calm static dot = resting/idle (0Hz at rest),
-   still ring = not running. Amber is the only colour: you. */
 .dot.idle { background: var(--fg-3); opacity: .6; }
-/* Pause continuous ambient animations when the tab is hidden, when nothing is
-   actively working, or while actively scrolling the main chat column. */
 html.is-bg .dot,
 html.is-bg .dot::after,
 html.is-bg .tl-node-live::after,
@@ -1057,7 +1033,6 @@ html.is-bg .working-row,
 html.is-bg .working-row .wk-t,
 html.is-bg .sdot.connecting,
 html.is-bg .thread-skel .sk,
-html.is-bg .thumb,
 html.is-bg .rv-mermaid-skeleton::after,
 html.is-bg .rv-html-skeleton::after,
 html.is-bg .rv-mermaid-skeleton > span,
@@ -1065,6 +1040,8 @@ html.is-bg .rv-html-skeleton > span,
 html.is-bg .md-gallery .gal-tile::after,
 html.is-bg .file-gallery .gal-tile::after,
 html.is-bg #super-thread > .earlier-row .earlier-dot::after,
+html.is-bg .thread > .earlier-row .earlier-dot-core,
+html.is-bg .thread > .earlier-row .earlier-dot::after,
 html.is-idle .dot,
 html.is-idle .dot::after,
 html.is-idle .tl-node-live::after,
@@ -1096,8 +1073,9 @@ html.is-idle .working-row .wk-t {
   padding-top: 0;
   contain: layout style;
 }
-/* Keep #v-collie's layout tree, containment box, and scroll position warm across sidebar
-   route switches without inherited visibility/pointer-events style invalidation. */
+@media (max-width: 760px) {
+  #v-collie { top: 0; bottom: 0; }
+}
 #v-collie.is-parked {
   z-index: 0;
   contain: strict;
@@ -1110,9 +1088,6 @@ html.is-idle .working-row .wk-t {
   }
 }
 @supports (-webkit-touch-callout: none) {
-  /* iOS Safari / WebKit PWA: avoid content-visibility: hidden skipped-subtree
-     hit-test desync when returning from full-screen worker (#/p, #/h) or
-     other views back to #/collie. */
   #v-collie.is-parked {
     content-visibility: visible;
     visibility: hidden;
@@ -1145,8 +1120,6 @@ html.is-idle .working-row .wk-t {
 .d-meta > * { white-space: nowrap; flex: none; }
 .d-meta > .mono { flex: 0 1 auto; min-width: 0; }
 .d-meta > .d-worker-id { flex: 0 1 auto; min-width: 0; max-inline-size: 220px; }
-/* Preserve status-dot outer halo/pulse rings (3px box-shadow / ::after) in
-   worker headers instead of slicing their left edge at the container boundary. */
 #detail .d-meta { overflow: visible; }
 @supports (overflow-clip-margin: 6px) {
   #detail .d-meta { overflow: clip; overflow-clip-margin: 6px; }

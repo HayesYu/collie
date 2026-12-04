@@ -2,7 +2,7 @@
   // NOTES_WIDE_MIN is declared up with the early layout constants so the
   // hoisted isWideNotesViewport()/currentColW() boot path is TDZ-safe (#t16694).
   const NOTES_COMPACT_TASKS = 3;
-  const NOTES_COMPACT_PLANS = 3;
+  const NOTES_COMPACT_PLANS = 2;
   const NOTES_COMPACT_FILES = 2;
   const NOTES_COMPACT_TIMERS = 1;
   const THREADS_COMPACT_ACTIVE = 3;
@@ -18,8 +18,8 @@
   const npPanelThreadsEl = $("#np-panel-threads");
   const npTasksMoreEl = $("#np-tasks-more");
   const npThreadsMoreEl = $("#np-threads-more");
+  const npSecPlansEl = $("#np-sec-plans");
   const npPlansCountEl = $("#np-plans-count");
-  const npPlansOpenEl = $("#np-plans-open");
   const npPlansMoreEl = $("#np-plans-more");
   const npPlansListEl = $("#np-plans-list");
   const npPlansTreeEl = $("#np-plans-tree");
@@ -47,11 +47,10 @@
   let notesOpen = false;
   let notesExpanded = false;
   let threadsExpanded = false;
-  let plansExpanded = false;
-  let _npPlansCanExpand = false;
-  let _npPlansAnimTimer = 0;
   let _npHasExtraTasks = false;
   let _npHasExtraThreads = false;
+  let _npHasUnreadThreads = false;
+  let _npHasExtraPlans = false;
   let _lastCollieTopH = 0;
   let _lastNotebookRenderKey = "";
   let _collieShiftMode = null; // null | "none" | "notes"
@@ -60,14 +59,6 @@
   let _collieShiftRAF = 0;
   let _npModeAnimTimer = 0;
 
-  // Hoisted function declarations rather than late const arrows: the
-  // synchronous side-collapsed restore (if (sideCollapsed) setSideCollapsed(...)
-  // in the sidebar setup block) runs during the IIFE's initial evaluation,
-  // before this source position is reached. A const arrow would still be in
-  // the TDZ there and throw "Cannot access 'currentColW' before
-  // initialization", aborting app.js before boot() and leaving #app/#login
-  // hidden — the Mac PWA permanent white screen (#t16694). Their free
-  // variable NOTES_WIDE_MIN is initialized with the early layout constants.
   function isWideNotesViewport() {
     if (innerWidth < NOTES_WIDE_MIN) return false;
     if (typeof matchMedia === "function" && matchMedia("(min-width: 1px)").matches) {
@@ -94,25 +85,25 @@
       cancelAnimationFrame(_collieShiftRAF);
       _collieShiftRAF = 0;
     }
+    $("#v-collie")?.classList?.remove("is-collie-gliding");
     for (const el of [$("#super-thread"), $("#super-working"), $("#super-composer")]) {
       if (el?.style) el.style.transform = "";
     }
   }
-  // Smooth 60 FPS rAF matrix glide for the floating white-paper side card on wide desktop.
-  // When any right three-in-one drawer is docked in Grid Column 3, .main itself narrows to
-  // (canvas - drawerW) so no translate3d offset is needed (zero double-shift, zero clipping).
   function syncCollieLeftShift(mode, opts = {}) {
     const nextMode = mode === "notes" && isWideNotesViewport() ? "notes" : "none";
     const reserve = nextMode === "notes" ? 280 : 0;
-    const targetX = reserve > 0 ? computeCollieShiftPx(reserve) : 0;
+    const targetX = reserve > 0 ? computeCollieShiftPx(reserve, opts.sideW) : 0;
     syncCollieTopThreadClearance(0);
     const prevMode = _collieShiftMode;
     const prevTarget = _collieShiftTarget;
     _collieShiftMode = nextMode;
     _collieShiftTarget = targetX;
+    const colEl = $("#v-collie");
     const els = [$("#super-thread"), $("#super-working"), $("#super-composer")].filter((e) => e?.style);
     const settle = () => {
       _collieShiftCur = targetX;
+      colEl?.classList?.remove("is-collie-gliding");
       for (const el of els) el.style.transform = "";
     };
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -143,6 +134,7 @@
     }
     const dur = 240;
     const t0 = performance.now();
+    colEl?.classList?.add("is-collie-gliding");
     const startTr = `translate3d(${fromX.toFixed(2)}px, 0, 0)`;
     for (const el of els) el.style.transform = startTr;
     let sync = true;
@@ -181,9 +173,6 @@
       if (!topEl) return;
       h = Math.round(topEl.offsetHeight || 60);
     }
-    // Wide desktop (>= 1360px): #crew is bounded to the left of #notes-pane, so excluding
-    // #crew's height from --collie-top-h ensures toggling the left sidebar never shifts
-    // #notes-pane vertically when #crew appears or disappears (dy = 0).
     if (isWideNotesViewport()) {
       const crewEl = $("#crew");
       const crewH = crewEl && typeof crewEl.offsetHeight === "number" ? Math.round(crewEl.offsetHeight) : 0;
@@ -201,6 +190,7 @@
     const isThreads = sidePaneActiveMode === "threads";
     if (npTasksMoreEl) npTasksMoreEl.hidden = isThreads || !_npHasExtraTasks;
     if (npThreadsMoreEl) npThreadsMoreEl.hidden = !isThreads || !_npHasExtraThreads;
+    if (npThreadsBarEl) npThreadsBarEl.hidden = !isThreads || !_npHasUnreadThreads;
   }
   function formatNotebookDate(isoDate) {
     const d = isoDate ? new Date(isoDate + "T00:00:00") : new Date();
@@ -233,21 +223,33 @@
       default: return "";
     }
   }
+  const gmNotes = (sel) => {
+    const b = notesOpen && gmSnap([npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")]);
+    const w = b && sel && [...(npBodyEl?.querySelectorAll?.(sel) || [])].map((e) => [e, e.innerHTML]);
+    return () => { if (!b) return; for (const [e, h] of w || []) if (!e.hidden && e.innerHTML !== h) gmIn(e, "is-gm-swap"); gmFlip(b, npBodyEl, 190); };
+  };
   function syncNotebookExpanded() {
     if (!notesPane) return;
     const isThreads = sidePaneActiveMode === "threads";
     const showFull = !isWideNotesViewport() || notesExpanded;
     notesPane.classList.toggle("is-expanded", showFull);
     notesPane.setAttribute("data-expanded", showFull ? "true" : "false");
+    const hasPlans = !!(npSecPlansEl && !npSecPlansEl.hidden);
+    const showPlansTree = hasPlans && showFull;
+    if (npPlansListEl) npPlansListEl.hidden = showPlansTree;
+    if (npPlansTreeEl) npPlansTreeEl.hidden = !showPlansTree;
     const moreFolds = notesPane.querySelectorAll?.(".np-fold-more") || [];
+    const wantInert = !showFull;
+    const wantAria = showFull ? "false" : "true";
     for (const el of moreFolds) {
-      if ("inert" in el) el.inert = !showFull;
-      el.setAttribute?.("aria-hidden", showFull ? "false" : "true");
+      if ("inert" in el && el.inert !== wantInert) el.inert = wantInert;
+      if (el.getAttribute?.("aria-hidden") !== wantAria) el.setAttribute?.("aria-hidden", wantAria);
     }
     syncSection1MorePills();
     for (const [id, active] of [
       ["#np-tasks-more", !isThreads],
       ["#np-threads-more", isThreads],
+      ["#np-plans-more", hasPlans && _npHasExtraPlans],
       ["#np-files-more", true],
       ["#np-timers-more", true],
     ]) {
@@ -268,6 +270,21 @@
     notesExpanded = want;
     syncNotebookExpanded();
   }
+  function pickCompactGoals(allPlans, limit = NOTES_COMPACT_PLANS) {
+    const doing = [], ready = [], confirm = [], waiting = [];
+    for (const p of allPlans) {
+      if (!p) continue;
+      if (p.status === "doing" || p.state === "doing") doing.push(p);
+      else if (p.status !== "done") {
+        if (p.state === "ready") ready.push(p);
+        else if (p.state === "confirm") confirm.push(p);
+        else waiting.push(p);
+      }
+    }
+    const active = [...doing, ...ready, ...confirm, ...waiting];
+    if (active.length > 0) return active.slice(0, limit);
+    return allPlans.slice(0, limit);
+  }
   function planMarkSVG(state) {
     if (state === "ready" || state === "doing") {
       return '<svg viewBox="0 0 8 8" aria-hidden="true"><circle class="mark-ring" cx="4" cy="4" r="3.1"/><circle class="mark-core" cx="4" cy="4" r="1.35"/></svg>';
@@ -286,31 +303,6 @@
     if (p.state === "confirm") return tx("notes.planConfirm", "待确认");
     return "";
   }
-  function syncPlansExpanded(opts = {}) {
-    const open = !!plansExpanded && _npPlansCanExpand;
-    if (npPlansListEl) npPlansListEl.hidden = open;
-    if (npPlansTreeEl) {
-      const wasHidden = npPlansTreeEl.hidden;
-      npPlansTreeEl.hidden = !open;
-      if (opts.animate && open && wasHidden) {
-        clearTimeout(_npPlansAnimTimer);
-        npPlansTreeEl.classList.add("is-entering");
-        _npPlansAnimTimer = setTimeout(() => {
-          _npPlansAnimTimer = 0;
-          npPlansTreeEl.classList.remove("is-entering");
-        }, 170);
-      } else if (!open) {
-        clearTimeout(_npPlansAnimTimer);
-        _npPlansAnimTimer = 0;
-        npPlansTreeEl.classList.remove("is-entering");
-      }
-    }
-    if (npPlansMoreEl) {
-      npPlansMoreEl.hidden = !_npPlansCanExpand;
-      npPlansMoreEl.textContent = open ? tx("notes.plansCollapse", "收起") : tx("notes.plansExpand", "展开全部");
-      npPlansMoreEl.setAttribute("aria-expanded", open ? "true" : "false");
-    }
-  }
   function setThreadsExpanded(next) {
     setNotesExpanded(next);
   }
@@ -324,13 +316,13 @@
     const okr = data.okr && typeof data.okr === "object" ? data.okr : null;
     const allFiles = Array.isArray(data.artifacts) ? data.artifacts : [];
     const allTimers = Array.isArray(data.timers) ? data.timers : [];
-    // Stable DOM key: intentionally excludes notesExpanded and plansExpanded so fold/toggle transitions never rebuild nodes.
+    // Stable DOM key: intentionally excludes notesExpanded so fold/toggle transitions never rebuild nodes.
     const renderKey = `${curLang()}|${data.date || ""}|${JSON.stringify(allTasks)}|${JSON.stringify(allPlans)}|${JSON.stringify(okr)}|${JSON.stringify(allFiles)}|${JSON.stringify(allTimers)}`;
     if (renderKey === _lastNotebookRenderKey) {
-      syncPlansExpanded();
       syncNotebookExpanded();
       return;
     }
+    const done = _lastNotebookRenderKey && gmNotes(".np-list,.np-plans-groups,#np-plans-count");
     _lastNotebookRenderKey = renderKey;
     const dateEl = $("#np-date");
     if (dateEl) dateEl.textContent = formatNotebookDate(data.date);
@@ -363,30 +355,30 @@
         : `<li class="np-empty">${esc(tx("notes.emptyTasks", "暂无进行中事项"))}</li>`;
     }
 
-    // 1b. 规划中 (Scheme A inline light sub-section: top 3 compact by default, two-tier OKR O1/O2 grouping when expanded)
     const rawObjs = Array.isArray(okr?.objectives)
       ? okr.objectives.filter((o) => o && Array.isArray(o.items) && o.items.length > 0)
       : [];
-    const planGroups = rawObjs.length ? rawObjs : (allPlans.length ? [{ id: "obj-all", title: "", items: allPlans }] : []);
-    const hasObjectiveTitles = rawObjs.some((o) => String(o.title || "").trim() !== "");
-    _npPlansCanExpand = allPlans.length > NOTES_COMPACT_PLANS || (allPlans.length > 0 && hasObjectiveTitles) || !!(allPlans.length > 0 && okr?.done_exists);
-    if (!_npPlansCanExpand) plansExpanded = false;
+    const planGroups = rawObjs.length ? rawObjs : (allPlans.length ? [{ id: "obj-all", title: "", line: 0, items: allPlans }] : []);
+    const hasGoals = allPlans.length > 0;
+    if (npSecPlansEl) npSecPlansEl.hidden = !hasGoals;
+    const topPlans = hasGoals ? pickCompactGoals(allPlans, NOTES_COMPACT_PLANS) : [];
+    const extraPlansCount = hasGoals ? Math.max(0, allPlans.length - topPlans.length) : 0;
+    _npHasExtraPlans = extraPlansCount > 0;
 
     const okrFilePath = okr?.file_path || "";
     const okrDoneFilePath = okr?.done_file_path || "";
     if (npPlansCountEl) {
-      const cnt = okr?.counts
-        ? (okr.counts.todo > 0 ? okr.counts.todo : okr.counts.doing > 0 ? okr.counts.doing : okr.counts.total)
-        : allPlans.length;
-      npPlansCountEl.textContent = cnt > 0 ? String(cnt) : "";
+      const activeCnt = okr?.counts
+        ? ((okr.counts.doing || 0) + (okr.counts.todo || 0))
+        : allPlans.filter((p) => p && p.status !== "done").length;
+      const cnt = activeCnt > 0 ? activeCnt : (okr?.counts?.total || allPlans.length);
+      npPlansCountEl.textContent = hasGoals && cnt > 0 ? String(cnt) : "";
     }
-    if (npPlansOpenEl) {
-      const showHeaderFile = !!(okr?.exists && okrFilePath && !_npPlansCanExpand);
-      npPlansOpenEl.hidden = !showHeaderFile;
-      if (showHeaderFile) {
-        npPlansOpenEl.dataset.npFilePath = okrFilePath;
-        npPlansOpenEl.title = okrFilePath;
-        npPlansOpenEl.setAttribute("aria-label", tx("notes.plansOpenFile", "查看 {name}", { name: tx("notes.plansFile", "okr.md") }));
+    if (npPlansMoreEl) {
+      npPlansMoreEl.hidden = extraPlansCount <= 0;
+      if (extraPlansCount > 0) {
+        npPlansMoreEl.textContent = `+${extraPlansCount}`;
+        npPlansMoreEl.title = tx("notes.morePlansTitle", "展开查看全部 {n} 项目标", { n: allPlans.length });
       }
     }
     const planRowHTML = (p, inGroup) => {
@@ -401,20 +393,26 @@
         ? `<div class="np-fold" style="--stagger: 40ms"><div class="np-fold-inner"><div class="np-plan-note">${esc(noteText)}</div></div></div>`
         : "";
       const fp = p.file_path || okrFilePath;
+      const lineNum = Number(p.line) > 0 ? String(Number(p.line)) : "";
       const aria = [p.title, cue].filter(Boolean).join(" · ");
       const tip = [p.objective, p.title, p.trigger_detail || p.detail || cue].filter(Boolean).join(" · ");
-      return `<li><button type="button" class="np-plan-row${rowCls}" data-np-plan="${esc(p.id || "")}" data-np-file-path="${esc(fp)}" aria-label="${esc(aria)}" title="${esc(tip)}"><div class="np-plan-main"><span class="np-plan-mark ${markCls}" aria-hidden="true">${planMarkSVG(st)}</span><span class="np-plan-line"><span class="np-plan-title">${esc(p.title)}</span>${cueHtml}</span></div>${noteHtml}</button></li>`;
+      return `<li><button type="button" class="np-plan-row${rowCls}" data-np-plan="${esc(p.id || "")}" data-np-file-path="${esc(fp)}" data-np-anchor-kind="item" data-np-anchor-title="${esc(p.title || "")}" data-np-anchor-obj="${esc(p.objective || "")}" data-np-anchor-line="${esc(lineNum)}" aria-label="${esc(aria)}" title="${esc(tip)}"><div class="np-plan-main"><span class="np-plan-mark ${markCls}" aria-hidden="true">${planMarkSVG(st)}</span><span class="np-plan-line"><span class="np-plan-title">${esc(p.title)}</span>${cueHtml}</span></div>${noteHtml}</button></li>`;
     };
-    const topPlans = allPlans.slice(0, NOTES_COMPACT_PLANS);
     if (npPlansListEl) {
       npPlansListEl.innerHTML = topPlans.length
         ? topPlans.map((p) => planRowHTML(p, false)).join("")
-        : `<li class="np-empty">${esc(tx("notes.emptyPlans", "暂无规划中事项"))}</li>`;
+        : `<li class="np-empty">${esc(tx("notes.emptyPlans", "暂无目标"))}</li>`;
     }
     if (npPlansGroupsEl) {
       npPlansGroupsEl.innerHTML = planGroups.length
         ? planGroups.map((g) => {
-            const headHtml = g.title ? `<h4 class="np-okr-obj" title="${esc(g.title)}">${esc(g.title)}</h4>` : "";
+            const objLine = Number(g.line) > 0 ? String(Number(g.line)) : "";
+            const objFp = okrFilePath || g.items?.[0]?.file_path || "";
+            const headHtml = g.title
+              ? (objFp
+                ? `<h4 class="np-okr-obj"><button type="button" class="np-okr-obj-btn" data-np-okr-obj="${esc(g.id || "")}" data-np-file-path="${esc(objFp)}" data-np-anchor-kind="heading" data-np-anchor-title="${esc(g.title)}" data-np-anchor-line="${esc(objLine)}" title="${esc(g.title)}">${esc(g.title)}</button></h4>`
+                : `<h4 class="np-okr-obj" title="${esc(g.title)}">${esc(g.title)}</h4>`)
+              : "";
             return `<div class="np-okr-group">${headHtml}<ul class="np-list" role="list">${g.items.map((p) => planRowHTML(p, true)).join("")}</ul></div>`;
           }).join("")
         : "";
@@ -432,7 +430,6 @@
         npPlansFootEl.hidden = true;
       }
     }
-    syncPlansExpanded();
 
     // 2. 今日产物
     const primaryFiles = allFiles.slice(0, NOTES_COMPACT_FILES);
@@ -494,6 +491,7 @@
     }
 
     syncNotebookExpanded();
+    if (done) done();
   }
   let _noNotesAnimRAF = 0;
   let _notesClosingTimer = 0;
@@ -510,9 +508,6 @@
       appEl?.classList?.contains("has-worker")
     );
     const blockedByPopover = hasTopRightOverlay();
-    // On wide desktop, #notes-pane lives inside parked #v-collie (content-visibility: hidden).
-    // Leaving #/collie freezes its open/slot state untouched so returning reveals it in-place
-    // on frame 0 with zero transition replay, zero opacity blink, and zero layout jitter.
     if (view !== "collie" && isWideNotesViewport()) {
       sidePaneOverlay = "";
       notesOpen = false;
@@ -554,6 +549,9 @@
     }
     const isThreads = sidePaneActiveMode === "threads";
     const wideNotes = isWideNotesViewport();
+    const preSideW = (typeof opts.sideW === "number" && opts.sideW >= 0)
+      ? opts.sideW
+      : (view === "collie" && !blockedByDrawer && keepSlot && wideNotes ? currentSideW() : -1);
     notesOpen = wantOpen;
     if (hadNotes !== keepSlot) col.classList.toggle("has-notes", keepSlot);
     if (keepSlot || wideNotes || immediate) {
@@ -575,23 +573,20 @@
     const shiftMode = view === "collie" && !blockedByDrawer && keepSlot ? "notes" : "none";
     if (opts.deferShift) {
       _collieShiftMode = shiftMode;
-      _collieShiftTarget = shiftMode === "notes" && isWideNotesViewport() ? computeCollieShiftPx(280) : 0;
+      _collieShiftTarget = shiftMode === "notes" && wideNotes ? computeCollieShiftPx(280, preSideW) : 0;
     } else {
-      syncCollieLeftShift(shiftMode, { immediate: immediate || view !== "collie" || blockedByDrawer });
+      syncCollieLeftShift(shiftMode, { immediate: immediate || view !== "collie" || blockedByDrawer, sideW: preSideW });
     }
     if (wasHidden !== !wantOpen) {
+      notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + 280 : 0;
       if (innerWidth <= 760) {
         if (immediate) {
-          notesPane._slideSettleAt = 0;
           clearSheetWillChange(notesPane);
           if (notesScrim) clearSheetWillChange(notesScrim);
         } else {
-          notesPane._slideSettleAt = wantOpen ? performance.now() + 280 : 0;
           promoteSheetWillChange(notesPane, "transform", 320);
           if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 320);
         }
-      } else {
-        notesPane._slideSettleAt = 0;
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);
@@ -629,6 +624,7 @@
       npTabThreadsBtn.setAttribute("aria-selected", isThreads ? "true" : "false");
       npTabThreadsBtn.tabIndex = isThreads ? 0 : -1;
     }
+    const swapDone = opts.animateModeSwap && modeChanged && !wasHidden && !immediate && wantOpen && gmNotes();
     if (npPanelTasksEl) npPanelTasksEl.hidden = isThreads;
     if (npPanelThreadsEl) npPanelThreadsEl.hidden = !isThreads;
     if (npHeadEl) npHeadEl.title = tx("notes.headTitle", "点击空白处切换紧凑或展开");
@@ -662,6 +658,7 @@
             incoming.classList.remove("is-mode-entering");
           }, 170);
         }
+        if (swapDone) swapDone();
       }
     }
     syncNotebookExpanded();
@@ -702,7 +699,7 @@
         notebookData = r;
         if (notesOpen) {
           const remain = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
-          if (!isWideNotesViewport() && remain > 16 && _lastNotebookRenderKey) {
+          if (remain > 16 && _lastNotebookRenderKey) {
             clearTimeout(_notesDeferredRenderTimer);
             _notesDeferredRenderTimer = setTimeout(() => {
               _notesDeferredRenderTimer = 0;
@@ -751,17 +748,14 @@
       if (isWideNotesViewport()) persistSidePanePref(targetMode);
       else sidePaneOverlay = targetMode;
       loadNotebook(true);
-      if (targetMode === "threads") {
-        const entries = chatEntries();
-        renderCollieThreadsMenu(computeReplyThreads(entries), entries);
-      }
-      // Smooth 240ms lockstep handoff when switching from an open right 3-in-1 drawer to 小本本 (#t12807):
-      // never pass immediate:true (which caused a 1-frame hard snap); let close*Drawer glide out and
-      // invoke syncNotebookVisibility({ deferShift: desktopCloseAnim }) on the exact same curve.
       const hadThread = !!activeThreadRoot;
       const hadWorker = !!activeWorkerKey;
       const hadFile = !!$("#app")?.classList?.contains("has-file");
       if (hadThread || hadWorker || hadFile) {
+        if (targetMode === "threads") {
+          const entries = chatEntries();
+          renderCollieThreadsMenu(computeReplyThreads(entries), entries);
+        }
         if (hadThread) closeThreadDrawer({ rerender: true, dismissAll: true });
         if (hadWorker) closeWorkerDrawer({ dismissAll: true });
         if (hadFile) closeFilePane({ dismissAll: true });
@@ -819,16 +813,8 @@
       return;
     }
     if (ev.target.closest("#np-tabs")) return;
-    if (ev.target.closest("[data-th-pick], [data-th-read-all]")) return;
-    const planExpandBtn = ev.target.closest("[data-np-plans-expand]");
-    if (planExpandBtn) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      plansExpanded = !plansExpanded;
-      syncPlansExpanded({ animate: true });
-      return;
-    }
-    const planBtn = ev.target.closest("[data-np-plan], [data-np-okr-open]");
+    if (ev.target.closest("[data-th-pick], [data-th-read-all], [data-th-inactive-toggle]")) return;
+    const planBtn = ev.target.closest("[data-np-plan], [data-np-okr-obj], [data-np-okr-open]");
     if (planBtn) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -836,7 +822,17 @@
       if (fp) {
         const ret = captureNotesReturnTo();
         if (!isWideNotesViewport()) sidePaneOverlay = "";
-        openFile(fp, ret ? { returnTo: ret } : undefined);
+        const anchorTitle = String(planBtn.dataset.npAnchorTitle || "").trim();
+        const anchorLine = Number(planBtn.dataset.npAnchorLine) || 0;
+        const anchorKind = String(planBtn.dataset.npAnchorKind || "").trim();
+        const anchorObj = String(planBtn.dataset.npAnchorObj || "").trim();
+        const anchor = (anchorTitle || anchorLine > 0)
+          ? { kind: anchorKind || "item", title: anchorTitle, objective: anchorObj, line: anchorLine }
+          : null;
+        const openOpts = {};
+        if (ret) openOpts.returnTo = ret;
+        if (anchor) openOpts.anchor = anchor;
+        openFile(fp, Object.keys(openOpts).length ? openOpts : undefined);
       }
       return;
     }
@@ -932,10 +928,6 @@
       syncNotebookVisibility({ immediate: true });
     }
     if (wChanged) {
-      // The memory return stack and ← survive every width change (rotation /
-      // window resize) — the drawer slot is mutually exclusive at all widths.
-      // Only the synthetic history lineage is detached when crossing the
-      // narrow/desktop sync boundary, so wide browser Back stays on routing.
       const histSyncNow = isDrawerHistorySyncEnabled();
       if (histSyncNow !== drawerHistorySyncActive) {
         drawerHistorySyncActive = histSyncNow;

@@ -7,20 +7,17 @@
   --thread-gap: 28px;
   gap: var(--thread-gap);
 }
-/* Rhythm: a turn gets real space; quiet rows (tools, events) sit close.
-   Flex gap avoids `.thread > * + *`, which otherwise causes Blink to schedule
-   a full-subtree style recalculation on #super-thread when a row is removed. */
 .thread > .tools + .tools, .thread > .event + .event, .thread > .event + .needs { margin-top: calc(8px - var(--thread-gap)); }
 .thread > .tools { margin-top: calc(14px - var(--thread-gap)); }
 .thread > .tools:first-child { margin-top: 14px; }
 .thread > .tools + .msg, .thread > .tools + .say { margin-top: calc(22px - var(--thread-gap)); }
 #super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }
-/* Do not apply content-visibility: auto to #super-thread rows: the main chat
-   opens at the bottom and scrolls upward into never-laid-out messages above the
-   viewport, where placeholder-vs-actual height mismatches cause violent scroll
-   jumps (especially on Safari/iOS without overflow-anchor) and blank-box
-   flicker during fast touch momentum flings. Per-row layout/style containment
-   already isolates incremental message appends and updates. */
+#super-thread > .event { contain: layout style paint; }
+@supports (content-visibility: hidden) {
+  #super-thread > .is-layout-parked {
+    content-visibility: hidden;
+  }
+}
 .chatbg .thread { overflow: visible; min-height: 100%; }
 /* "还在跑" follows the last message instead of sitting at the bottom. */
 .chatbg .thread:has(+ .working-row:not([hidden])) { min-height: 0; }
@@ -131,9 +128,6 @@
 .msg.assistant ul, .msg.assistant ol { margin: 0 0 1em; padding-left: 1.3em; }
 .msg.assistant li { margin: .4em 0; padding-left: .15em; }
 .msg.assistant li::marker { color: var(--fg-3); }
-/* Bring plain unordered bullets and ordered numerals inside each <li> content box (x >= 0)
-   so ink-feather mask-image sweeps the marker alongside the opening character from Frame 0
-   instead of clipping outside ::marker boxes until mask cleanup. */
 .msg.assistant ul:not([class]),
 .msg.assistant ol:not([class]) {
   list-style: none;
@@ -363,28 +357,25 @@
 @media (max-width: 760px) {
   #v-collie .mine > .re { max-width: min(86%, 320px); }
 }
-/* Under a Collie message: copy, quote, its time. The row keeps its place
-   and shows on hover; on a phone it opens when you tap the message. */
-/* It takes no room of its own: it sits in the gap before the next item
-   (and keeps its room only when a close follow-up message leaves no gap). */
-.msg-acts { display: flex; align-items: center; gap: 2px; height: 24px; margin: 0 0 -24px -6px; color: var(--fg-3); position: relative; z-index: 1;
+.msg-acts { display: flex; align-items: center; gap: 6px; height: 28px; margin: 0 0 -28px -6px; color: var(--fg-3); position: relative; z-index: 1;
   opacity: 0; pointer-events: none; }
 #v-collie .say:hover .msg-acts, #v-collie .msg.show-time .msg-acts, #v-collie .say .msg-acts:focus-within { opacity: 1; pointer-events: auto; }
 /* your own message: the row sits under the bubble's right edge */
 #v-collie .mine { display: flex; flex-direction: column; align-items: flex-end; align-self: stretch; }
 #v-collie .mine .msg-acts { justify-content: flex-end; height: 26px; padding-top: 2px; margin: 0 -6px -26px 0; }
 #v-collie .say:has(+ .say.cont) .msg-acts { margin-bottom: 0; }
-#v-collie .mine .msg-acts .t { margin: 0 6px 0 0; }
+#v-collie .mine .msg-acts .t { margin: 0 10px 0 0; }
 #v-collie .mine:hover .msg-acts, #v-collie .mine .msg.show-time + .msg-acts, #v-collie .mine .msg-acts:focus-within { opacity: 1; pointer-events: auto; }
-.msg-acts button { display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+.msg-acts button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: none; color: inherit; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
 .msg-acts button:hover { background: var(--bg-2, rgba(127,127,127,.12)); color: var(--fg); }
 .msg-acts button:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 35%, transparent); outline-offset: 1px; }
+.msg-acts .act-sep { width: 1px; height: 12px; margin: 0 2px; background: var(--line-2); opacity: .72; flex: none; pointer-events: none; }
 .msg-acts button.pin-btn svg { stroke-width: 1.6; }
 .msg-acts button.pin-btn.on { color: var(--pin); }
 .msg-acts button.pin-btn.on .pin-body { fill: color-mix(in srgb, currentColor 18%, transparent); }
 .msg-acts button.focus-btn.active { color: var(--fg); background: var(--bg-3); }
-.msg-acts svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.msg-acts .t { margin-left: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.msg-acts svg { width: 15.5px; height: 15.5px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.msg-acts .t { margin-left: 10px; font-size: 12px; font-variant-numeric: tabular-nums; opacity: .82; }
 /* Minimalist monochrome SVG clap control (zero emoji, pure GPU compositor micro-motion) */
 .msg-acts button.clap-btn {
   position: relative;
@@ -430,7 +421,6 @@
   stroke-linecap: round;
   stroke-linejoin: round;
   transform-origin: center;
-  will-change: transform;
 }
 .clap-ico .clap-body {
   fill: transparent;
@@ -501,7 +491,6 @@
   stroke-linecap: round;
   stroke-linejoin: round;
   transform-origin: center;
-  will-change: transform;
 }
 .dv-ico .dv-body {
   fill: transparent;
@@ -591,7 +580,6 @@
 #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg-acts > :not(.dv-note-btn) {
   opacity: 0;
   pointer-events: none;
-  transition: opacity .14s ease;
 }
 #v-collie .say.has-claps .msg-acts > .clap-btn,
 #v-collie .say.has-downvote .msg-acts > .downvote-btn,
@@ -602,8 +590,6 @@
   opacity: 1;
   pointer-events: auto;
 }
-/* On hover-capable desktop, fold the un-clapped clap slot at rest so a downvoted
-   message's thumb aligns flush with body text and clapped state (no 26px ghost gap). */
 @media (hover: hover) {
   #v-collie .say.has-downvote:not(.has-claps) .msg-acts > .clap-btn {
     width: 0;
@@ -632,8 +618,6 @@
       margin-inline-end .16s var(--ease-out-expo, ease);
   }
 }
-/* When pure --check + copy-open merges into the inline .reply-check-co row,
-   .msg-acts has no copy-open button so it returns to quiet hover-reveal behavior. */
 #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg-acts {
   opacity: 0;
   pointer-events: none;
@@ -666,7 +650,6 @@
   background: currentColor;
   opacity: 0;
   transform-origin: center;
-  will-change: transform, opacity;
 }
 /* Minimalist floating +1 / +2 / +3 counter above clap icon */
 .clap-float {
@@ -685,7 +668,6 @@
   box-shadow: 0 2px 6px rgba(0, 0, 0, .14);
   transform: translate3d(-50%, 0, 0);
   opacity: 0;
-  will-change: transform, opacity;
 }
 :root[data-theme="dark"] .clap-float {
   box-shadow: 0 2px 8px rgba(0, 0, 0, .45);
@@ -826,20 +808,23 @@
   100% { transform: translate3d(0, 0, 0) scale(1); }
 }
 @media (pointer: coarse) {
-  .msg-acts button { width: 32px; height: 32px; }
-  .msg-acts button.clap-btn { width: auto; min-width: 32px; height: 32px; padding: 0 7px; }
-  .msg-acts button.clap-btn.on { padding: 0 9px 0 7.5px; }
-  .msg-acts button.downvote-btn { width: 32px; min-width: 32px; height: 32px; padding: 0; }
-  .msg-acts button.dv-note-btn { height: 32px; min-block-size: 32px; padding: 0 7px; font-size: 12.5px; }
+  .msg-acts { gap: 8px; }
+  .msg-acts button { width: 34px; height: 34px; border-radius: 8px; }
+  .msg-acts svg { width: 16px; height: 16px; }
+  .msg-acts .act-sep { height: 14px; margin: 0 2px; }
+  .msg-acts button.clap-btn { width: auto; min-width: 34px; height: 34px; padding: 0 8px; }
+  .msg-acts button.clap-btn.on { padding: 0 10px 0 8px; }
+  .msg-acts button.downvote-btn { width: 34px; min-width: 34px; height: 34px; padding: 0; }
+  .msg-acts button.dv-note-btn { height: 34px; min-block-size: 34px; padding: 0 8px; font-size: 12.5px; }
   .msg-acts button.dv-note-btn::after { content: ""; position: absolute; inset: -6px 0; }
 }
 .pin-ind {
   display: inline-flex; align-items: center; gap: 4px; margin: 0 0 4px;
   font-size: 11.5px; font-weight: 500; line-height: 16px; color: var(--pin); user-select: none;
 }
-#v-collie .mine > .pin-ind { margin: 0 4px 3px 0; }
 .pin-ind svg { width: 13px; height: 13px; stroke-width: 1.6; }
 .pin-ind .pin-body { fill: none; }
+#v-collie .mine > .pin-ind { align-self: flex-end; margin: 0 2px 4px; }
 .src-badge {
   display: inline-flex; align-items: center; gap: 4.5px; max-width: min(100%, 300px); min-block-size: 22px;
   padding: 2px 8px 2px 6.5px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-2);
@@ -896,8 +881,6 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .td-copy-open:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
 .td-copy-open.is-copied:is(:hover, :focus-visible) :is(.co-ico, .co-ext),
 .td-copy-open.is-just-copied :is(.co-ico, .co-ext) { opacity: 1; color: var(--fg); }
-/* Unified inline copy-open + pure --check row (main chat & thread drawer):
-   primary copy-open capsule on the left + borderless quiet "Mark as done" text button on the right. */
 .reply-opts.reply-check-co {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   min-block-size: 30px; margin: -2px 0 4px;
@@ -1037,23 +1020,60 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   :is(.copy-open-btn.is-copied, .td-copy-open.is-copied) :is(.co-ico, .co-ext) { opacity: 1; }
 }
 @media (hover: none) {
-  .msg-acts, #v-collie .mine .msg-acts { display: none; margin-bottom: 0; }
+  .msg-acts, #v-collie .mine .msg-acts {
+    display: flex; height: auto; max-height: 0; margin-top: 0; margin-bottom: 0; padding-top: 0;
+    overflow: hidden; opacity: 0; transform: translate3d(0, -4px, 0);
+    pointer-events: none; visibility: hidden;
+    transition:
+      max-height 200ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)),
+      margin-top 200ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)),
+      opacity 150ms ease,
+      transform 200ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)),
+      visibility 0ms linear 200ms;
+  }
+  #v-collie .msg-foot .msg-acts, #v-collie .mine .msg-foot .msg-acts { height: auto; max-width: 0; }
   #v-collie .msg.show-time .msg-acts, #v-collie .mine .msg.show-time + .msg-acts,
-  #v-collie .msg.show-time .msg-foot .msg-acts, #v-collie .mine .msg.show-time + .msg-foot .msg-acts { display: flex; opacity: 1; pointer-events: auto; }
+  #v-collie .msg.show-time .msg-foot .msg-acts, #v-collie .mine .msg.show-time + .msg-foot .msg-acts {
+    max-height: 44px; max-width: 100%; margin-top: 6px; overflow: visible;
+    opacity: 1; transform: translate3d(0, 0, 0); pointer-events: auto; visibility: visible;
+    transition:
+      max-height 220ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)),
+      margin-top 220ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)),
+      opacity 180ms ease 25ms,
+      transform 220ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)),
+      visibility 0ms linear 0ms;
+  }
+  #v-collie .msg.show-time .msg-foot .msg-acts, #v-collie .mine .msg.show-time + .msg-foot .msg-acts { margin-top: 0; }
   #v-collie .say.has-claps .msg-acts,
   #v-collie .say.has-downvote .msg-acts,
-  #v-collie .say.has-copy-open .msg-acts { display: flex; opacity: 1; pointer-events: auto; margin-top: 4px; margin-bottom: 0; }
+  #v-collie .say.has-copy-open .msg-acts {
+    max-height: 44px; max-width: 100%; overflow: visible;
+    opacity: 1; transform: translate3d(0, 0, 0); pointer-events: auto; visibility: visible;
+    margin-top: 4px; margin-bottom: 0;
+  }
   #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg-foot .msg-acts { margin-top: 0; }
   #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg:not(.show-time) .msg-acts > :not(.dv-note-btn) { display: none; }
   #v-collie .say.has-claps .msg:not(.show-time) .msg-acts > .clap-btn,
   #v-collie .say.has-downvote .msg:not(.show-time) .msg-acts > .downvote-btn,
   #v-collie .say.has-copy-open .msg:not(.show-time) .msg-acts > .copy-open-btn { display: inline-flex; opacity: 1; pointer-events: auto; }
   #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg.show-time .msg-acts > :not(.dv-note-btn) { display: grid; opacity: 1; pointer-events: auto; }
+  #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg.show-time .msg-acts > .act-sep { display: block; opacity: .72; pointer-events: none; }
   #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg.show-time .msg-acts > :is(.clap-btn, .downvote-btn, .copy-open-btn) { display: inline-flex; opacity: 1; pointer-events: auto; }
-  #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg.show-time .msg-acts > .t { display: inline; opacity: 1; pointer-events: auto; }
-  #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg:not(.show-time) .msg-acts { display: none; margin-top: 0; }
-  #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg.show-time .msg-acts { display: flex; opacity: 1; pointer-events: auto; margin-top: 4px; margin-bottom: 0; }
+  #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg.show-time .msg-acts > .t { display: inline; opacity: .82; pointer-events: auto; }
+  #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg:not(.show-time) .msg-acts {
+    max-height: 0; margin-top: 0; overflow: hidden; opacity: 0; visibility: hidden; pointer-events: none;
+  }
+  #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg.show-time .msg-acts {
+    max-height: 44px; max-width: 100%; overflow: visible; opacity: 1; transform: translate3d(0, 0, 0); visibility: visible; pointer-events: auto; margin-top: 6px; margin-bottom: 0;
+  }
   #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg.show-time .msg-foot .msg-acts { margin-top: 0; }
+}
+@media (hover: none) and (prefers-reduced-motion: reduce) {
+  .msg-acts, #v-collie .mine .msg-acts,
+  #v-collie .msg.show-time .msg-acts, #v-collie .mine .msg.show-time + .msg-acts,
+  #v-collie .msg.show-time .msg-foot .msg-acts, #v-collie .mine .msg.show-time + .msg-foot .msg-acts {
+    transition: none; transform: none;
+  }
 }
 /* Quiet inline reply-chain footer: only shown on messages in a >=2 reply chain */
 #v-collie .say, #v-collie .mine { position: relative; }
@@ -1196,11 +1216,6 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   0%, 30% { opacity: .8; }
   100% { opacity: 0; }
 }
-/* Quick-reply choices under a Collie question: first is the recommended pick.
-/* Option row wraps whole capsules via flex-wrap and allows long option labels to
-   wrap naturally across lines inside the button (no ellipsis truncation on narrow
-   phones); 18px radius preserves a capsule look on 1-line pills while staying
-   softly rounded on 2+ lines, and min-block-size keeps 32px/44px touch heights. */
 .reply-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -2px 0 6px; min-width: 0; max-width: 100%; overflow: visible; }
 .thumbs + .reply-opts { margin-top: 8px; }
 .reply-opt {
@@ -1241,16 +1256,9 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 }
 @media (pointer: coarse) {
   .reply-opt { min-block-size: 44px; min-inline-size: 44px; padding: 9px 15px; border-radius: 18px; font-size: 14px; line-height: 1.35; }
-  /* Match the option capsules' 44px touch height so every capsule in a row has
-     the same height and stays vertically centered (#t17116). */
   .reply-more-btn { min-block-size: 44px; }
 }
 @media (prefers-reduced-motion: reduce) { .reply-opt { transition: none; } }
-/* Pending --check ACTION (#t16866): hollow box + explicit「标为已处理」label.
-   The old faint pill carried a completed-check glyph and the done copy, so
-   users read an unclicked card as already handled. Geometry (min-size/padding/
-   radius) is identical at rest and hover: only color/wash/transform move, so
-   hover/state changes never force reflow. */
 .reply-ack {
   display: inline-flex; align-items: center; gap: 5px;
   min-block-size: 30px; min-inline-size: 30px; padding: 5px 13px 5px 10px;
@@ -1268,9 +1276,6 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   .reply-ack svg { width: 16px; height: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { .reply-ack { transition: none; } }
-/* Settled --check receipt after the human marked it done: borderless plain
-   weakened text with a small check, visually receded so it can never be
-   mistaken for the pending action above. */
 .reply-ack-done {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 2px 1px; border: 0; border-radius: 0; background: transparent;
@@ -1442,7 +1447,8 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   color: var(--fg-2);
   font-size: 12.5px;
   line-height: 1.6;
-  max-height: min(calc(var(--vh, 1vh) * 46), 380px);
+  max-height: min(46vh, 380px);
+  max-height: min(46dvh, 380px);
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -1452,14 +1458,6 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .avatar { width: var(--say-av, 26px); height: var(--say-av, 26px); border-radius: 8px; border: 1px solid var(--line); display: grid; place-items: center; background: var(--bg); margin-top: 2px; }
 .avatar img { display: block; width: 20px; height: 20px; }
 
-/* Same-run Collie supplements stay grouped (empty quiet avatar rail), but the
-   boundary is deliberately airier than an in-message paragraph (~1em) and gets
-   an extremely restrained hairline aligned to the message column. The margin
-   formula cancels the flex --thread-gap so the effective rhythm is 22px on
-   desktop (gap 28 + margin -6) and on phones (gap 22 + margin 0); the line
-   sits at the midpoint of that rhythm. Split boundaries drop .cont entirely
-   and keep the full 28/22px turn gap plus the restored avatar. The hairline
-   uses ::after because ::before is reserved for the in-active-thread cue. */
 .thread > .say.cont { margin-top: calc(22px - var(--thread-gap)); }
 .say.cont .avatar { border-color: transparent; background: none; }
 #v-collie .thread > .say.cont::after {
@@ -1485,7 +1483,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 a.event, button.event { cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
 a.event:hover, button.event:hover { background: var(--bg-2); color: var(--fg); }
 button.event:focus { outline: none; }
-button.event:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 42%, transparent); outline-offset: 1px; }
+button.event:focus-visible { outline: 1.5px solid color-mix(in srgb, var(--fg) 42%, transparent); outline-offset: -1.5px; }
 .event .ev-text, .event span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .event .ev-chev {
   flex: none; color: var(--fg-3); opacity: .52; font-size: 14px; line-height: 1; padding-inline: 2px 0;
@@ -1755,9 +1753,19 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .wd-startup-fallback {
     animation: fold-reveal 160ms cubic-bezier(.22, 1, .36, 1);
   }
+  .wd-startup-note.is-startup-rail {
+    opacity: 1;
+    transition: opacity 200ms var(--ease-out-expo);
+  }
+  @starting-style {
+    .wd-startup-note.is-startup-rail {
+      opacity: 0;
+    }
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  .wd-startup-btn { transition: none; }
+  .wd-startup-btn,
+  .wd-startup-note.is-startup-rail { transition: none; }
 }
 @media (max-width: 760px) {
   .msg.user.is-task-fold + .wd-startup-note.is-startup-rail,
@@ -1863,9 +1871,53 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .ask > .ask-login-hint { padding: 9px 14px 11px; font-size: 12px; }
   .ask-card > .ask-login-hint { padding: 8px 10px; font-size: 12px; }
   .ask-login-hint .ask-login-cmd { white-space: normal; overflow-wrap: anywhere; }
-  /* Narrow screens: the retry pill drops to its own full-width row so the
-     bilingual label never clips and the tap target stays generous. */
   .ask-login-retry { margin-left: 0; flex: 1 1 100%; padding: 8px 12px; }
+}
+
+.router-auth-note {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px;
+  padding: 12px 15px; border-radius: 12px;
+  background: var(--attn-soft); border-inline-start: 2.5px solid var(--attn);
+  color: var(--fg-2); font-size: 13px; line-height: 1.6; text-wrap: pretty;
+}
+.router-auth-note .ra-main { flex: 1 1 280px; min-width: 0; display: grid; gap: 4px; }
+.router-auth-note .ra-title { display: flex; align-items: center; gap: 8px; color: var(--fg); font-weight: 560; font-size: 13.5px; }
+.router-auth-note .ra-title .dot { width: 7px; height: 7px; flex: none; }
+.router-auth-note .ra-step { font-size: 12.5px; color: var(--fg-2); }
+.router-auth-note .ra-cmd-wrap { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; margin: 0 2px; }
+.router-auth-note .ask-login-cmd {
+  font-family: var(--mono); font-size: 12px; line-height: 1.45; padding: 1px 7px;
+  border-radius: 6px; border: 1px solid var(--attn-line); background: var(--bg); color: var(--fg); white-space: nowrap;
+}
+.router-auth-note .ra-copy {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-inline-size: 26px; min-block-size: 26px; padding: 0 4px; border-radius: 6px;
+  border: 1px solid transparent; background: transparent; color: var(--fg-2); cursor: pointer;
+}
+.router-auth-note .ra-copy:hover { color: var(--fg); background: var(--bg); border-color: var(--attn-line); }
+.router-auth-note .ra-copy:focus-visible { outline: 2px solid var(--attn); outline-offset: 2px; }
+.router-auth-note .ra-copy svg { width: 14px; height: 14px; }
+.router-auth-note .ra-copy-tip {
+  font-size: 11.5px; color: var(--attn); opacity: 0; pointer-events: none; transition: opacity .15s ease; white-space: nowrap;
+}
+.router-auth-note .ra-copy:is([data-copied], [data-failed]) + .ra-copy-tip { opacity: 1; }
+.router-auth-note .ra-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
+.router-auth-note .ask-login-retry { margin-left: 0; }
+.router-auth-note .ra-switch {
+  min-block-size: 30px; padding: 5px 11px; border-radius: 999px;
+  border: 1px solid var(--line-2); background: transparent; color: var(--fg-2);
+  font: 500 12px/1.2 var(--sans); cursor: pointer; white-space: nowrap;
+}
+.router-auth-note .ra-switch:hover { color: var(--fg); border-color: var(--fg-3); }
+.router-auth-note .ra-switch:focus-visible { outline: 2px solid var(--attn); outline-offset: 2px; }
+@media (max-width: 760px) {
+  .router-auth-note { padding: 11px 13px; }
+  .router-auth-note .ra-actions { width: 100%; }
+  .router-auth-note .ra-actions .ask-login-retry { flex: 1 1 auto; }
+  .router-auth-note .ra-switch { flex: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .router-auth-note .ra-copy-tip { transition: none; }
 }
 
 /* attention cards in the Collie conversation */
@@ -2032,7 +2084,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .ss-head { display: none; }
 .ss-list {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
-  padding: 6px; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
+  padding: 6px; scrollbar-width: thin;
 }
 .ss-item {
   display: block; width: 100%; padding: 9px 12px; border: 0; border-radius: 10px;
@@ -2134,9 +2186,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 }
 .crew::-webkit-scrollbar { display: none; }
 .crew:empty { display: none; }
-/* Desktop (> 760px): left sidebar stays visible and carries the spinner, so #crew
-   keeps full names and pinned quick-jump with calm static dots (blocked stays amber).
-   Narrow screens (<= 760px) hide the sidebar, so #crew keeps spinning. */
 @media (width > 760px) {
   .crew .dot.working, .crew .dot.starting, .crew .dot.waiting {
     width: 8px; height: 8px;
@@ -2279,6 +2328,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 
 /* composer: one box as wide as the conversation column */
 .composer { position: relative; padding: 6px max(12px, calc((100% - var(--col) - 24px) / 2)) 12px; padding-bottom: max(12px, env(safe-area-inset-bottom)); contain: layout style; }
+#v-collie .composer { background: var(--bg); z-index: 4; }
 .super-jump {
   position: absolute;
   left: 50%;
@@ -2437,7 +2487,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   outline: 2px solid color-mix(in oklab, var(--fg) 62%, transparent);
   outline-offset: 2px;
 }
-#super-composer:has(.pending-wrap.open) .super-jump { display: none; }
+#super-composer:has(.pending-wrap.open) .super-jump { display: none; transition: none; }
 @media (prefers-reduced-motion: no-preference) {
   .super-jump:active { scale: .93; }
   .super-jump.nudge-a .sj-badge { animation: cm-badge-pop-a 190ms var(--ease-out-expo); }
@@ -2449,6 +2499,29 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .super-jump { translate: -50% 0; scale: 1; transition-duration: 90ms; }
   @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
   .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
+}
+@media (max-width: 760px) {
+  .super-jump {
+    left: 50%;
+    right: auto;
+    bottom: calc(100% + 8px);
+    translate: -50% 0;
+  }
+  @starting-style {
+    .super-jump {
+      opacity: 0;
+      translate: -50% 7px;
+      scale: .92;
+    }
+  }
+  .super-jump:where([hidden], [data-closing]) {
+    translate: -50% 7px;
+  }
+}
+@media (max-width: 760px) and (prefers-reduced-motion: reduce) {
+  .super-jump,
+  .super-jump:where([hidden], [data-closing]) { translate: -50% 0; scale: 1; }
+  @starting-style { .super-jump { translate: -50% 0; scale: 1; } }
 }
 @keyframes cm-badge-pop-a {
   0% { transform: scale(.84); }
@@ -2478,6 +2551,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .super-jump.stage-unread .sj-badge { background: transparent; color: CanvasText; border: 0; }
 }
 .pending-wrap { position: relative; margin-bottom: 8px; min-width: 0; }
+.pending-wrap[hidden] { display: none; }
 .pending-bar {
   display: flex; align-items: center; gap: 2px; min-width: 0; min-height: 34px;
   padding: 0 4px 0 0;
@@ -2489,12 +2563,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   border-color: var(--pin-bar-line-hover);
   background: var(--pin-bar-bg-hover);
 }
-.pending-pin-ico, .pending-both-pin {
-  display: inline-grid; place-items: center; flex: none; color: var(--pin);
-}
-.pending-pin-ico svg { width: 14px; height: 14px; stroke-width: 1.6; }
-.pending-both-pin svg { width: 13px; height: 13px; stroke-width: 1.6; margin-left: -1px; }
-.pending-pin-ico .pin-body, .pending-both-pin .pin-body { fill: none; }
 .pending-main {
   flex: 1; min-width: 0; min-height: 32px; display: flex; align-items: center; gap: 8px;
   padding: 0 6px 0 11px; border: 0; border-radius: 9px; background: none;
@@ -2519,7 +2587,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   font-size: 11.5px; font-weight: 500; color: var(--fg-2);
   transition: color .14s ease;
 }
-.pending-kind.is-opt { color: var(--attn); }
+.pending-kind.is-opt, .pending-kind.is-ask { color: var(--attn); }
 .pending-main:hover .pending-kind.is-check,
 .pending-item:hover .pending-kind.is-check { color: var(--fg); }
 .pending-sum {
@@ -2528,7 +2596,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   transition: color .14s ease;
 }
 .pending-main:hover .pending-sum { color: var(--fg); }
-.pending-main:hover .pending-pin-ico { color: color-mix(in oklab, var(--pin) 78%, var(--fg)); }
 .pending-more {
   flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 3px;
   min-width: 26px; min-height: 26px; padding: 0 7px 0 8px;
@@ -2547,29 +2614,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   opacity: .78; transition: transform .16s ease, opacity .14s ease;
 }
 .pending-wrap.open .pending-chev { transform: rotate(180deg); opacity: 1; }
-.pending-x {
-  flex: none; min-width: 26px; min-height: 26px; width: 26px; height: 26px;
-  display: grid; place-items: center; padding: 0;
-  border: 0; border-radius: 6px; background: transparent; color: var(--fg-3);
-  opacity: .38;
-  transition: opacity .15s ease, background-color .14s ease, color .14s ease, transform .12s ease;
-}
-.pending-x svg { width: 13px; height: 13px; stroke-width: 1.7; }
-.pending-bar:hover .pending-x,
-.pending-bar:focus-within .pending-x {
-  opacity: .8;
-  color: var(--fg-2);
-}
-.pending-bar .pending-x:hover,
-.pending-bar .pending-x:focus-visible {
-  opacity: 1;
-  background: color-mix(in oklab, var(--fg) 8%, transparent);
-  color: var(--fg);
-}
-/* #t16866: one-click「标为已处理」control on pending bar/rows. Same quiet
-   geometry language as .pending-x (which stays for unpin), but the hollow
-   box glyph and a slightly stronger resting opacity make the dismiss action
-   discoverable without turning the bar into a row of loud buttons. */
 .pending-done {
   flex: none; min-width: 28px; min-height: 28px; width: 28px; height: 28px;
   display: grid; place-items: center; padding: 0;
@@ -2593,8 +2637,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   background: color-mix(in oklab, var(--fg) 8%, transparent);
   color: var(--fg);
 }
-/* #t17337 Rule 3: ultra-light trailing「全部略过 / Dismiss all」action when
-   pending count >= 2; quiet by default, crisp on hover/focus/touch. */
 .pending-dismiss-all {
   flex: none;
   display: inline-flex; align-items: center; justify-content: center;
@@ -2636,87 +2678,152 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 }
 .pending-list {
   position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 25;
-  max-height: min(184px, 36vh); overflow-y: auto; overscroll-behavior: contain;
-  background: var(--pin-list-bg); border: 1px solid var(--pin-list-line); border-radius: 10px;
-  box-shadow: var(--pin-list-shadow); padding: 4px;
+  display: flex; flex-direction: column;
+  max-height: min(340px, 46vh); max-height: min(340px, 46dvh); overflow: hidden;
+  contain: layout style;
+  background: var(--pin-list-bg); border: 1px solid var(--pin-list-line); border-radius: 12px;
+  box-shadow: var(--pin-list-shadow); padding: 0;
   transform-origin: bottom center;
 }
-.pending-list-sep {
-  height: 1px; margin: 4px 8px;
-  background: var(--pin-bar-line);
+.pending-list[hidden] { display: none; }
+.pending-list-head {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 8px 6px 12px; border-bottom: 1px solid var(--line);
+}
+.pending-list-title {
+  display: inline-flex; align-items: center; gap: 5px;
+  font: 550 12px/1.2 var(--sans); color: var(--fg-2); font-variant-numeric: tabular-nums;
+}
+.pending-list-n { color: var(--fg-3); font-weight: 500; }
+.pending-list-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; position: relative; }
+.pending-overflow-btn {
+  display: grid; place-items: center; width: 26px; height: 26px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent; color: var(--fg-3); cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+.pending-overflow-btn svg { width: 15px; height: 15px; fill: currentColor; stroke: none; }
+.pending-overflow-btn:hover, .pending-overflow-btn[aria-expanded="true"] {
+  background: color-mix(in oklab, var(--fg) 7%, transparent); color: var(--fg);
+}
+.pending-more-menu {
+  padding: 4px; border: 1px solid var(--pin-list-line); border-radius: 9px;
+  background: var(--pin-list-bg); box-shadow: var(--pin-list-shadow); color: var(--fg);
+  min-inline-size: 118px;
+}
+@supports (position-area: block-end) {
+  .pending-more-menu[popover] {
+    inset: auto; margin: 0 0 4px 0;
+    position-area: block-start span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+@supports not (position-area: block-end) {
+  .pending-more-menu[popover] { position: fixed; inset: auto; margin: 0; }
+}
+@supports not selector(:popover-open) {
+  .pending-more-menu:not(.is-fallback-open) { display: none; }
+}
+.pending-menu-item {
+  display: flex; align-items: center; width: 100%; min-block-size: 30px; padding: 0 10px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--fg-2);
+  font: 450 12.5px/1.2 var(--sans); text-align: left; white-space: nowrap; cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+.pending-menu-item:hover, .pending-menu-item:focus-visible {
+  background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg);
+}
+.pending-list-rows {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px;
 }
 @keyframes pending-up {
   from { opacity: 0; transform: translateY(4px) scale(.985); }
 }
 @media (prefers-reduced-motion: no-preference) {
   .pending-list { animation: pending-up .14s ease-out; }
-  .pending-x:active, .pending-more:active, .pending-done:active { transform: scale(.93); }
+  .pending-more:active, .pending-done:active, .pq-opt:active { transform: scale(.96); }
 }
 .pending-item {
-  display: flex; align-items: center; gap: 2px; min-width: 0; padding-right: 3px;
-  border-radius: 7px; transition: background-color .12s ease;
+  display: flex; flex-direction: column; min-width: 0; contain: layout style;
+  border-radius: 8px; transition: background-color .12s ease;
 }
-.pending-item:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); }
-.pending-item.is-active { background: color-mix(in oklab, var(--fg) 4.5%, transparent); }
-.pending-item.is-active:hover { background: color-mix(in oklab, var(--fg) 6.5%, transparent); }
+.pending-item + .pending-item { margin-top: 2px; border-top: 1px solid color-mix(in oklab, var(--line) 70%, transparent); border-top-left-radius: 0; border-top-right-radius: 0; }
+.pending-item:hover { background: color-mix(in oklab, var(--fg) 4%, transparent); }
+.pq-row-head { display: flex; align-items: center; gap: 2px; min-width: 0; padding-right: 3px; }
 .pending-jump {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
   padding: 7px 6px 7px 9px; border: 0; border-radius: 7px; background: none;
-  text-align: left; font-size: 12.5px; line-height: 1.35; color: var(--fg);
+  text-align: left; font-size: 12.5px; line-height: 1.35; color: var(--fg); cursor: pointer;
 }
-.pending-jump .pending-dot { width: 6px; height: 6px; box-shadow: none; opacity: .88; }
+.pending-jump .pending-dot { width: 6px; height: 6px; box-shadow: none; opacity: .9; }
 .pending-jump .pending-sum { color: color-mix(in oklab, var(--fg) 62%, var(--fg-2)); }
-.pending-item:hover .pending-jump .pending-sum,
-.pending-item.is-active .pending-jump .pending-sum { color: var(--fg); }
+.pending-item:hover .pending-jump .pending-sum { color: var(--fg); }
 .pending-time { flex: none; font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.pending-item .pending-x { width: 26px; height: 26px; opacity: .34; }
-.pending-item:hover .pending-x,
-.pending-item:focus-within .pending-x { opacity: .8; color: var(--fg-2); }
-.pending-item .pending-x:hover,
-.pending-item .pending-x:focus-visible {
-  opacity: 1;
-  background: color-mix(in oklab, var(--fg) 8%, transparent);
-  color: var(--fg);
+.pq-chev-go { flex: none; font-size: 13px; line-height: 1; color: var(--fg-3); opacity: .45; margin-left: -2px; transition: opacity .12s ease; }
+.pending-jump:hover .pq-chev-go { opacity: .9; }
+.pq-row-body { padding: 0 9px 8px 23px; display: flex; flex-direction: column; gap: 6px; }
+.pq-ask-q {
+  font-size: 12px; line-height: 1.42; color: var(--fg-2); overflow-wrap: break-word;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
+.pq-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.pq-opt {
+  display: inline-flex; align-items: center; gap: 4px;
+  min-block-size: 26px; max-inline-size: 100%; padding: 3px 10px;
+  border: 1px solid var(--line-2); border-radius: 999px; background: var(--bg);
+  color: var(--fg-2); font: 450 12px/1.3 var(--sans); text-align: left; cursor: pointer;
+  overflow-wrap: break-word; transition: background-color .12s ease, border-color .12s ease, color .12s ease, transform .12s ease;
+}
+.pq-opt.is-primary { color: var(--fg); font-weight: 550; border-color: color-mix(in oklab, var(--fg) 24%, var(--line-2)); }
+.pq-opt:hover:not(:disabled) { background: var(--bg-2); color: var(--fg); border-color: color-mix(in oklab, var(--fg) 30%, var(--line-2)); }
+.pq-opt:disabled { opacity: .5; cursor: progress; }
+.pq-opt.is-ghost {
+  border-color: transparent; background: transparent; color: var(--fg-3); padding: 3px 8px;
+}
+.pq-opt.is-ghost:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--fg) 6%, transparent); border-color: transparent; color: var(--fg);
+}
+.pq-loading { font-size: 11.5px; color: var(--fg-3); }
+.pending-overflow-btn:focus-visible,
+.pending-menu-item:focus-visible,
+.pq-opt:focus-visible,
 .pending-main:focus-visible,
 .pending-more:focus-visible,
 .pending-jump:focus-visible,
-.pending-x:focus-visible,
 .pending-done:focus-visible {
   outline: 2px solid color-mix(in oklab, var(--fg) 42%, transparent);
   outline-offset: -2px;
 }
 @media (hover: none) and (pointer: coarse), (max-width: 760px) {
-  .pending-x,
-  .pending-item .pending-x { opacity: .84; color: var(--fg-2); }
   .pending-done,
   .pending-item .pending-done { opacity: .92; color: var(--fg-2); }
 }
 @media (forced-colors: active) {
-  .pending-bar, .pending-list { border-color: ButtonBorder; }
+  .pending-bar, .pending-list, .pending-more-menu { border-color: ButtonBorder; }
   .pending-dot { background: Highlight; box-shadow: none; forced-color-adjust: none; }
-  .pending-kind.is-opt { color: Highlight; }
-  .pending-pin-ico, .pending-both-pin { color: CanvasText; }
+  .pending-kind.is-opt, .pending-kind.is-ask { color: Highlight; }
+  .pending-overflow-btn:focus-visible,
+  .pending-menu-item:focus-visible,
+  .pq-opt:focus-visible,
   .pending-main:focus-visible,
   .pending-more:focus-visible,
   .pending-jump:focus-visible,
-  .pending-x:focus-visible,
   .pending-done:focus-visible { outline-color: Highlight; }
 }
 @media (pointer: coarse), (max-width: 760px) {
   .pending-bar { min-height: 38px; border-radius: 10px; padding: 0 4px 0 0; }
   .pending-main { min-height: 36px; font-size: 13px; padding: 0 6px 0 12px; gap: 8px; }
   .pending-more { min-height: 32px; padding: 0 8px 0 9px; border-radius: 7px; font-size: 12.5px; }
-  .pending-x { min-width: 32px; min-height: 32px; width: 32px; height: 32px; border-radius: 7px; }
   .pending-done { min-width: 36px; min-height: 36px; width: 36px; height: 36px; border-radius: 8px; }
   .pending-done svg { width: 17px; height: 17px; }
-  .pending-list { max-height: min(204px, 38vh); }
+  .pending-list { max-height: min(380px, 48vh); max-height: min(380px, 48dvh); }
+  .pending-overflow-btn { width: 34px; height: 34px; }
   .pending-jump { padding: 9px 6px 9px 10px; font-size: 13px; }
-  .pending-item .pending-x { min-width: 32px; min-height: 32px; width: 32px; height: 32px; border-radius: 7px; }
   .pending-item .pending-done { min-width: 40px; min-height: 40px; width: 40px; height: 40px; border-radius: 8px; }
+  .pq-row-body { padding: 0 10px 10px 24px; }
+  .pq-opt { min-block-size: 34px; padding: 5px 12px; font-size: 13px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .pending-bar, .pending-main, .pending-sum, .pending-kind, .pending-more, .pending-chev, .pending-x, .pending-done, .pending-item { transition: none; }
+  .pending-bar, .pending-main, .pending-sum, .pending-kind, .pending-more, .pending-chev, .pending-done, .pending-item, .pending-overflow-btn, .pending-menu-item, .pq-opt { transition: none; }
   .pending-list { animation: none; }
 }
 .cbox {

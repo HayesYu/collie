@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -380,7 +381,17 @@ func setupFeishuTestHarness(t *testing.T) (*Server, *Super, *FeishuAdapter, *fak
 	t.Helper()
 	dir := t.TempDir()
 	ff := newFakeFeishuServer(t)
-	s := &Server{token: "tok-feishu-test", home: dir}
+	s := &Server{
+		token: "tok-feishu-test",
+		home:  dir,
+		port:  7788,
+		lanIfaces: func() []lanIface {
+			return []lanIface{
+				{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, IPs: []net.IP{net.ParseIP("127.0.0.1")}},
+				{Name: "eth0", Flags: net.FlagUp, IPs: []net.IP{net.ParseIP("10.1.2.3")}},
+			}
+		},
+	}
 	sp, err := newSuper(s, dir)
 	if err != nil {
 		t.Fatalf("newSuper: %v", err)

@@ -98,7 +98,9 @@
     }
     return best;
   };
+  let _histFetchSeq = 0;
   async function loadHistory() {
+    const mySeq = ++_histFetchSeq;
     let nextHist;
     try {
       const r = await api("/api/history");
@@ -106,6 +108,7 @@
       nextHist = r.sessions;
     } catch { return; }
     nextHist = nextHist.concat(...await fromHubs("/api/history", "hist"));
+    if (mySeq !== _histFetchSeq) return;
     const sig = sessionListSig(nextHist);
     const now = Date.now();
     const changed = sig !== _lastHistSig;
@@ -118,7 +121,10 @@
     if (changed && view === "collie") renderSuper();
     if (changed && activeWorkerKey && !wdPaneId) {
       syncWorkerDrawerMeta();
-      if (!wdThreadEl?._msgs && resolveWorkerContext().past) openWorkerDrawerStream({ preserve: true });
+      const curCtx = resolveWorkerContext();
+      const target = curCtx.transcriptTarget || curCtx.past;
+      const sameInflight = !!(wdThreadEl?._awaitingLoad && wdThreadEl?._loadingTranscriptSession && target?.session && wdThreadEl._loadingTranscriptSession === target.session);
+      if (!wdThreadEl?._msgs && target && !sameInflight) openWorkerDrawerStream({ preserve: true });
     }
     if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
   }
@@ -207,12 +213,6 @@
     goBack(true);
   });
   const extName = (e) => e.title || (e.cwd ? e.cwd.split("/").filter(Boolean).pop() : "") || KIND_LABEL[e.kind] || e.kind;
-  // The sidebar, by what you need: what is going on now (herdr agents, yours
-  // and Collie's, and other apps' running sessions), then what you did lately
-  // (other apps' resting conversations and ended herdr sessions, merged).
-  // Which computer something is on is a detail on its row.
-  // Plan A: Recent default page size is RECENT_PLAN_A_N (3, defined near the
-  // herd helpers); LIVE_N keeps the 8-row 工作中 paging contract.
   function splitSearchTerms(q) {
     return [...new Set(String(q || "").trim().split(/\s+/).filter(Boolean))];
   }
@@ -512,7 +512,27 @@
   }
   let recentFindOpen = false;
   let recentFindQuery = "";
+  let recentGroupOpen = store.get("recentGroupOpen", true) !== false;
+  function syncRecentGroupOpen() {
+    const toggleBtn = $("#recent-toggle");
+    const listEl = $("#recent-list");
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(recentGroupOpen));
+    if (listEl) listEl.hidden = !(recentGroupOpen || recentFindOpen);
+  }
+  function setRecentGroupOpen(next, opts = {}) {
+    const open = !!next;
+    const changed = open !== recentGroupOpen;
+    const snap = opts.animate && changed ? gmSnap([$("#shell-group")]) : null;
+    recentGroupOpen = open;
+    if (opts.persist) store.set("recentGroupOpen", recentGroupOpen);
+    syncRecentGroupOpen();
+    if (opts.animate && changed) {
+      if (recentGroupOpen || recentFindOpen) gmIn($("#recent-list"), "is-gm-item-in", 1);
+      gmFlip(snap, $(".side-scroll"));
+    }
+  }
   function syncRecentFindUI() {
+    syncRecentGroupOpen();
     const titleEl = $("#recent-title");
     const findBtn = $("#recent-find-btn");
     const inlineEl = $("#recent-inline");
@@ -555,9 +575,15 @@
     if (opts.refocusBtn) $("#recent-find-btn")?.focus({ preventScroll: true });
   }
   {
+    const toggleBtn = $("#recent-toggle");
     const findBtn = $("#recent-find-btn");
     const findInput = $("#recent-find-input");
     const findClear = $("#recent-find-clear");
+    toggleBtn?.addEventListener("click", (e) => {
+      e.preventDefault();
+      setRecentGroupOpen(!recentGroupOpen, { persist: true, animate: true });
+    });
+    syncRecentGroupOpen();
     findBtn?.addEventListener("click", (e) => {
       e.preventDefault();
       openRecentFind();
@@ -661,35 +687,21 @@
 
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
     const visibleExt = ext.filter((e) => !isCollieExternal(e));
-    // 进行中: what is running or has just finished (needs-you rows are already
-    // above). Another app's session that is only open (kept alive in the
-    // background, nothing running) is listed under 最近 by its time, its dot
-    // saying it is still open.
     const going = (e) => e.live && e.status !== "idle" && e.status !== "unknown";
-    // Plan A: blocked / needs-confirmation panes are pinned to the very top of
-    // 工作中 (among themselves they keep compareLiveSession creation order);
-    // every other row keeps the hard-won stable slot order below.
     const blockedPanes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
     const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked");
     const live = [...panes, ...visibleExt.filter(going)].sort(compareLiveSession);
-    const blockedCount = blockedPanes.length;
+    const totalLive = live.length + blockedPanes.length;
     const busy = live.filter((s) => LIVE_BUSY_STATUS.has(s.pane_id ? effectiveAgentStatus(s) : s.status)).length;
-    let liveCountText = !live.length
+    const liveCountText = !totalLive
       ? ""
-      : busy === live.length
-        ? tx("side.liveAllRunning", "{n} 个在跑", { n: live.length })
+      : busy === totalLive
+        ? tx("side.liveAllRunning", "{n} 个在跑", { n: totalLive })
       : busy > 0
-        ? tx("side.liveBusyRatio", "{busy}/{total} 在跑", { busy, total: live.length })
-          : `${live.length}`;
-    if (blockedCount > 0) {
-      const blockedTxt = tx("side.liveBlockedCount", "{n} 等你", { n: blockedCount });
-      liveCountText = liveCountText ? `${liveCountText} · ${blockedTxt}` : blockedTxt;
-    }
+        ? tx("side.liveBusyRatio", "{busy}/{total} 在跑", { busy, total: totalLive })
+          : `${totalLive}`;
     setText($("#live-count"), liveCountText);
 
-    // A deep link may resolve after the first poll: if the target session sits
-    // past the initial 8 items (or the section was collapsed), expand once so
-    // the active item is immediately visible, then let the viewer toggle freely.
     const liveId = (s) => (s.pane_id ? s.pane_id : s.id);
     if (liveRevealTarget) {
       const idx = live.findIndex((s) => liveId(s) === liveRevealTarget);
@@ -727,7 +739,8 @@
       const emptyHtml = `<li class="empty-hint">${esc(tx("side.liveEmpty", "没有在跑的会话。点右上角 + 新建，或让 Collie 派一个。"))}</li>`;
       liveItems.push({ key: "__live_empty__", sig: emptyHtml, html: emptyHtml });
     }
-    patchKeyedList($("#live-list"), liveItems);
+    const recGrp = $("#recent-group"), grpB = gmSnap([recGrp, $("#shell-group")]), wasHid = !!recGrp?.hidden;
+    patchKeyedList($("#live-list"), liveItems, 2);
     // While the user is parked on a pane, its completion signature is viewed:
     // a task that finishes in front of them settles straight into 已读完工.
     markActiveHerdSeen();
@@ -762,7 +775,7 @@
         const html = `<a class="sr-agent" role="listitem" href="#/x/${encodeURIComponent(s.id)}" title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(st)}" aria-hidden="true"></span></a>`;
         return { key: "rx:" + s.id, sig: html, html };
       });
-      patchKeyedList(railLiveEl, railSpecs);
+      patchKeyedList(railLiveEl, railSpecs, 1, $(".sr-mid"));
     }
 
     // 最近: newest first; Collie's own sessions (including stopped worker disk
@@ -822,10 +835,6 @@
         recentCntEl.hidden = true;
         recentCntEl.textContent = "";
       }
-      // Plan A: Recent defaults to 3 rows; the light 「展开更多（N）」 button
-      // expands to the full list and the choice persists via the extAll store
-      // key. Keyed in-place patching keeps .side-scroll untouched — no scroll
-      // jump or forced reflow.
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
       const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
       if (cur) shown = [...shown, cur];
@@ -840,7 +849,13 @@
         recentSpecs.push({ key: "__recent_more__", sig: moreHtml, html: moreHtml });
       }
     }
-    patchKeyedList($("#recent-list"), recentSpecs);
+    patchKeyedList($("#recent-list"), recentSpecs, 3);
+    const lf = $("#live-list")._kF, rf = $("#recent-list")._kF;
+    if (lf || rf || (grpB.size && wasHid !== !!recGrp?.hidden)) {
+      const fl = [...grpB, ...(lf || [])];
+      if (rf) for (const [e, t] of rf) fl.push([e, t, recGrp]);
+      gmFlip(fl, $(".side-scroll"));
+    }
     syncSideActive({ skipBadge: true });
   }
   // Look up the open session again in a moment (a few times at most).
@@ -1013,7 +1028,7 @@
   function closeExt() { extStream?.close(); extStream = null; }
   const handleSideWorkerClick = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
-    if (ev.target.closest(".item-th-btn")) return;
+    if (ev.target.closest(".item-th-btn, .item-close-btn")) return;
     const item = ev.target.closest("a.item[data-side-worker]");
     if (!item) return;
     ev.preventDefault();
@@ -1027,6 +1042,17 @@
     openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
   };
   $("#live-list").addEventListener("click", (ev) => {
+    const closeBtn = ev.target.closest(".item-close-btn");
+    if (closeBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void closeLiveSession({
+        paneId: closeBtn.dataset.sideClosePane || "",
+        worker: closeBtn.dataset.sideCloseWorker || "",
+        workspaceId: closeBtn.dataset.sideCloseWs || "",
+      });
+      return;
+    }
     if (ev.target.closest("[data-act=live-more]")) {
       ev.preventDefault();
       liveRevealTarget = null;
@@ -1497,9 +1523,6 @@
   let pairing = { browser: null, machine: null }; // {code, expires}
   let devPayload = null; // last /api/devices payload, for rename cell defaults
 
-  // Inline rename state for the Devices page: exactly one editor at a time.
-  // key = "<kind>:<id>" with kind "hub" (this hub's own computer, id ""),
-  // "machine" (a paired collie node) or "device" (browser/phone).
   const devRename = { key: "", draft: "", busy: false, timer: 0 };
   const DEV_RENAME_PENCIL_SVG = `<svg class="dev-rename-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const devRenameKey = (kind, id) => kind + ":" + (id || "");
@@ -1519,9 +1542,6 @@
     const info = devRowInfo(kind, id);
     return String(info.alias || "").trim() || info.name || "";
   }
-  // Name cell for a computer / browser row: the name itself is a quiet
-  // inline-rename trigger (pencil appears on hover / focus / coarse pointers),
-  // swapping to a borderless input while editing. Empty input clears the alias.
   function devNameCellHTML(kind, id, name, alias) {
     const key = devRenameKey(kind, id);
     const raw = String(name || "");
@@ -1659,12 +1679,6 @@
     return r;
   }
 
-  // Pair codes are one-time server state. The code shown on this page can be
-  // consumed while the tab sits open — by the `collie node --pair-only` step
-  // of the install command, or by a second browser pasting the link. Without a
-  // status check the stale code stays on screen (command, link, QR, copy)
-  // until the 10-minute client expiry, and the next person pastes a dead code
-  // into the login gate. Reconcile every poll and rotate automatically.
   const pairFlash = { browser: "", machine: "" }; // transient inline status line
   const pairFlashTimer = { browser: 0, machine: 0 };
   const pairRecon = { browser: null, machine: null }; // in-flight dedupe
@@ -1681,10 +1695,6 @@
     }
   }
 
-  // Ask the server for the current lifecycle of the code we hold for `kind`.
-  // Used/expired/unknown → mint a fresh code and surface a flash line. Network
-  // or old-hub failures keep the current code (the existing expiry path still
-  // rotates it). Returns the pairing entry to render.
   async function reconcilePairKind(kind) {
     const cur = pairing[kind];
     if (!cur || !cur.code) return cur;
@@ -2121,10 +2131,6 @@
     }
     const addrs = r.addresses || [];
     if (!addrs.includes(devAddr)) devAddr = addrs[0] || location.origin;
-    // Sync one-time code lifecycle with the server before deriving any command,
-    // link or QR: a code consumed by the node installer (or a second browser)
-    // is detected on this tick and replaced, so the render below only ever
-    // shows a code the server still accepts.
     await Promise.all([reconcilePairKind("browser"), reconcilePairKind("machine")]);
     const fresh = (k) => pairing[k] && pairing[k].expires - Date.now() > 15000;
     if (!fresh("browser")) await newCode("browser").catch(() => {});
@@ -2237,9 +2243,6 @@
   $("#devices-body").addEventListener("change", (e) => {
     if (e.target.id === "dev-addr") { devAddr = e.target.value; store.set("pairAddr", devAddr); e.target.blur(); loadDevices(); }
   });
-  // Adding another hub: its phone link carries a one-time pairing code; trade
-  // it for a token of its own (the cookie that link would set can't be used
-  // from this page) and keep the token here, for every browser of this hub.
   $("#devices-body").addEventListener("submit", async (e) => {
     if (e.target.id !== "add-hub") return;
     e.preventDefault();
@@ -2338,9 +2341,6 @@
         await loadHubs(); loadExternal(); loadHistory(); loadDevices();
       }
       else if (b.dataset.delDev) {
-        // If this row's rename editor is open (the remove click blurred it and
-        // armed the 80ms commit), drop that pending edit: the device is going
-        // away and a late rename would 404 into a noisy error toast.
         const rk = devRename.key ? devRenameParseKey(devRename.key) : null;
         if (rk && rk.id === b.dataset.delDev) {
           clearTimeout(devRename.timer);
@@ -2356,11 +2356,6 @@
     } catch (err) { toast(err.message, "attn"); }
   });
 
-  // Inline device rename events are delegated on the stable #devices-body so
-  // the 5s poll's innerHTML repaints never leave stale per-input listeners.
-  // Enter/submit saves, Escape cancels, blur arms an 80ms delayed commit so a
-  // click on another row's trigger lands first and flushes deterministically
-  // (the blur race the peer rename once hit).
   $("#devices-body").addEventListener("submit", async (e) => {
     const form = e.target.closest?.("[data-dev-rename-form]");
     if (!form) return;

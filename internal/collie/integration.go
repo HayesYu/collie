@@ -1283,6 +1283,8 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 	srcContext := cleanSourceContext(ev.SourceContext)
 	if isSilentPick {
 		pickTarget.Pick = &DecisionPick{State: "picked", Text: text, At: now}
+		sp.untrackPendingLocked(pickTarget.ID)
+		sp.persistEntryMutationLocked(pickTarget)
 		entryID = pickTarget.ID
 		sp.changed()
 		promptText = "[The human picked option \"" + clip(oneLine(text), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + promptText
@@ -1299,6 +1301,9 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 			// #t17337 Rule 2: unquoted reply gently recedes ONLY an immediately
 			// preceding same-topic --opt card sent within 5 minutes (keeping buttons clickable).
 			recededID = sp.recedeAdjacentOptionLocked(thread, beforeIdx, e, now)
+		}
+		if re != nil && re.Entry != "" {
+			sp.resolvePendingChainForUserReplyLocked(e, thread)
 		}
 		if re != nil {
 			if re.Who == "你" {
@@ -1317,12 +1322,23 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		sweptPeerIDs = sp.supersedeExactPeersOnPickLocked(pickTarget, now)
 	}
 	// Source "chat" guarantees human-interrupt priority in Super.tick() (fromHuman).
+	wakeImmediate := false
 	if t := sp.ingestLocked("chat", thread, from, promptText, "", "", entryID); t != nil {
+		if isSilentPick {
+			t.Immediate = true
+			wakeImmediate = true
+		}
+		if src != "" {
+			t.Channel = src
+		}
 		if sm.Label != "" {
 			t.SourceLabel = sm.Label
 		}
 		if srcContext != "" {
 			t.SourceContext = srcContext
+		}
+		if !wakeImmediate {
+			sp.scheduleRouterDebounceWakeLocked(routerDebounceExternalHuman, t.At)
 		}
 	}
 	var afterPending []PendingItem
@@ -1331,6 +1347,9 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 	}
 	hasDB := sp.db != nil
 	sp.mu.Unlock()
+	if wakeImmediate {
+		sp.wakeRouterLoop()
+	}
 
 	if !isSilentPick && entryID != "" && ev.OnEntry != nil {
 		ev.OnEntry(entryID)

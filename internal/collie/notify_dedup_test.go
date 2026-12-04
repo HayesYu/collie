@@ -152,6 +152,7 @@ let baseSettings = {
   morning_brief: { enabled: false, at: "09:00" },
   weekly_review: { enabled: false, day: "mon", at: "09:00" },
   stale_follow: { enabled: false, at: "17:30" },
+  proactive_checkin: { enabled: true, start_at: "10:00", end_at: "21:00", interval_hours: 2, prompt: "Check ready goals" },
 };
 
 const ctx = {
@@ -324,6 +325,7 @@ async function waitFor(pred, timeoutMs) {
   assert.equal(sent1.settings.notify_webhook, WEBHOOK, "Settings save must passthrough notify_webhook unchanged");
   assert.equal(sent1.settings.always_notify, true, "Settings save must passthrough always_notify=true");
   assert.equal(sent1.settings.notify_level, "normal", "the changed notify_level must still be sent");
+  assert.deepEqual(sent1.settings.proactive_checkin, { enabled: true, start_at: "10:00", end_at: "21:00", interval_hours: 2, prompt: "Check ready goals" }, "Settings save must passthrough proactive_checkin unchanged");
 
   // Falsy channel values must round-trip as false / "" rather than being dropped.
   const form2 = fakeForm({ reply_chars: ctrl("200") });

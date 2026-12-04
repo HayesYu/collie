@@ -66,6 +66,7 @@ for (const sel of [
   ".th-head-dot.is-unread-only",
   ".np-tab-dot.is-unread-only",
   ".th-pop-item.is-unread .th-pop-title",
+  ".np-sec-acts",
   ".np-th-bar",
   ".np-th-read-all",
 ]) {
@@ -77,19 +78,38 @@ const headUnreadRule = (cssSrc.match(/\.th-head-dot\.is-unread-only\s*\{[^}]*\}/
 assert.ok(headUnreadRule && !headUnreadRule.includes("var(--attn)") && headUnreadRule.includes("background:"), ".th-head-dot.is-unread-only must override yellow with calm neutral gray: " + headUnreadRule);
 const tabUnreadRule = (cssSrc.match(/\.np-tab-dot\.is-unread-only\s*\{[^}]*\}/) || [""])[0];
 assert.ok(tabUnreadRule && !tabUnreadRule.includes("var(--attn)") && tabUnreadRule.includes("background:"), ".np-tab-dot.is-unread-only must override yellow with calm neutral gray: " + tabUnreadRule);
+const secHeadRule = (cssSrc.match(/\.np-sec-head\s*\{[^}]*\}/) || [""])[0];
+assert.ok(secHeadRule && secHeadRule.includes("flex-wrap: nowrap"), ".np-sec-head must enforce single-line flex-wrap: nowrap: " + secHeadRule);
+const secActsRule = (cssSrc.match(/\.np-sec-acts\s*\{[^}]*\}/) || [""])[0];
+assert.ok(secActsRule && secActsRule.includes("flex-wrap: nowrap"), ".np-sec-acts must enforce single-line flex-wrap: nowrap: " + secActsRule);
 const readAllRule = (cssSrc.match(/\.np-th-read-all\s*\{[^}]*\}/) || [""])[0];
-assert.ok(readAllRule && readAllRule.includes("border: 0") && readAllRule.includes("background: transparent"), ".np-th-read-all must be borderless plain text without pill noise: " + readAllRule);
+assert.ok(
+  readAllRule &&
+  readAllRule.includes("border: 0") &&
+  readAllRule.includes("background: transparent") &&
+  readAllRule.includes("white-space: nowrap") &&
+  readAllRule.includes("text-overflow: ellipsis"),
+  ".np-th-read-all must be borderless single-line plain text with ellipsis safety: " + readAllRule
+);
 assert.ok(
   /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.th-pop-dot\.is-unread/.test(cssSrc),
   "forced-colors must include .th-pop-dot.is-unread"
 );
+const secTasksHeadMatch = htmlSrc.match(/<section class="np-sec np-sec-primary" id="np-sec-tasks"[\s\S]*?<div class="np-sec-head">([\s\S]*?)<div class="np-sec-panel" id="np-panel-threads"/);
+const threadsPanelMatch = htmlSrc.match(/<div class="np-sec-panel" id="np-panel-threads"[\s\S]*?<div class="np-sec-panel" id="np-panel-tasks"/);
 assert.ok(
   htmlSrc.includes('id="open-notes-btn"') &&
   htmlSrc.includes('id="open-notes-dot"') &&
   htmlSrc.includes('id="collie-threads-dot"') &&
   htmlSrc.includes('id="np-threads-bar"') &&
-  htmlSrc.includes('id="np-threads-read-all"'),
-  "index.html reuses existing dots and exposes lightweight #np-threads-read-all inside #np-panel-threads"
+  htmlSrc.includes('id="np-threads-read-all"') &&
+  secTasksHeadMatch &&
+  secTasksHeadMatch[1].includes('class="np-sec-acts"') &&
+  secTasksHeadMatch[1].includes('id="np-threads-bar"') &&
+  secTasksHeadMatch[1].includes('id="np-threads-read-all"') &&
+  threadsPanelMatch &&
+  !threadsPanelMatch[0].includes('id="np-threads-bar"'),
+  "index.html keeps #np-threads-bar and #np-threads-read-all inline inside section-1 .np-sec-head (not a separate row in #np-panel-threads)"
 );
 
 function createHarness(label, appSrc, sharedStorage = new Map()) {
@@ -375,6 +395,7 @@ function createHarness(label, appSrc, sharedStorage = new Map()) {
     "  openThreadDrawer: (r, f, a, o) => openThreadDrawer(r, f, a, o),",
     "  closeThreadDrawer: (o) => closeThreadDrawer(o),",
     "  syncNotebookVisibility: (o) => syncNotebookVisibility(o),",
+    "  switchNotebookTab: (tab) => switchNotebookTab(tab),",
     "  persistSidePanePref: (p) => persistSidePanePref(p),",
     "  maybeAdvanceReadByScroll: () => maybeAdvanceReadByScroll(viewScroller('collie')),",
     "  getNotesOpen: () => notesOpen,",
@@ -626,10 +647,14 @@ async function runSuite(label, appSrc) {
   assert.equal(H2.getEl("#np-threads-bar").hidden, false, label + ": unread bar visible while unreadRowsCount > 0");
   assert.equal(H2.getEl("#np-threads-read-all").textContent, "Mark all read", label + ": English Mark all read button text");
 
-  // ── 10) One-click「全部已读」clears all unread without touching pending ──
+  // ── 10) Inline #np-threads-bar follows active tab & one-click「全部已读」clears all unread without touching pending ──
   H2.ctx.window.CollieI18n.setLang("zh");
   H2.T.renderCollieThreadsMenu();
   assert.equal(H2.getEl("#np-threads-read-all").textContent, "全部已读", label + ": Chinese 全部已读 button text");
+  H2.T.switchNotebookTab("notes");
+  assert.equal(H2.getEl("#np-threads-bar").hidden, true, label + ": switching to 进行中 tab hides inline #np-threads-bar");
+  H2.T.switchNotebookTab("threads");
+  assert.equal(H2.getEl("#np-threads-bar").hidden, false, label + ": switching back to 话题 tab restores inline #np-threads-bar");
   H2.getEl("#np-threads-read-all").dispatch("click");
   assert.equal(H2.getEl("#np-threads-bar").hidden, true, label + ": clicking 全部已读 hides unread bar immediately");
   assert.equal(H2.getEl("#open-notes-dot").hidden, true, label + ": clicking 全部已读 clears collapsed notebook dot when pending=0");

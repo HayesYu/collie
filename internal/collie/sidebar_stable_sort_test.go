@@ -493,8 +493,8 @@ assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), wantLiveOrder, "status 
 assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveOrder, "status & output transitions must NEVER reorder #rail-live");
 assert.equal(getEl("#live-count").textContent, "3/5 在跑");
 assert.deepEqual(dotStatusByHref(getEl("#live-list").innerHTML), {
-  "w5:p1": "working", "w3:p1": "idle", "w4:p1": "working", "claude-901": "working", "w2:p1": "unread-done",
-}, "status dots must reflect latest statuses in place (fresh done rows use the Plan A unread-done dot)");
+  "w5:p1": "working", "w3:p1": "read-done", "w4:p1": "working", "claude-901": "working", "w2:p1": "unread-done",
+}, "status dots must reflect latest statuses in place (fresh done uses unread-done; idle aligns with read-done)");
 
 // Round 3: herdr pane transitions working -> blocked -> working (Plan A):
 // blocked panes are pinned to the TOP of #live-list (among themselves kept in

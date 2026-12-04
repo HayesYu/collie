@@ -1215,6 +1215,15 @@ func (qm *quotaManager) collectAgy(ctx context.Context) AgentQuota {
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if errors.Is(cctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		lowErr := strings.ToLower(stderr.String() + "\n" + stdout.String())
+		if strings.Contains(lowErr, "authentication required") || strings.Contains(lowErr, "not signed in") ||
+			strings.Contains(lowErr, "not logged in") || strings.Contains(lowErr, "please sign in") ||
+			strings.Contains(lowErr, "visit the url to log in") {
+			return AgentQuota{
+				Kind: "agy", Name: "Antigravity", Status: "degraded", Source: "cli",
+				Plan: "未登录", UpdatedAt: nowStr, Note: "本机 Antigravity 尚未登录（请在终端运行 agy）",
+			}
+		}
 		return AgentQuota{
 			Kind: "agy", Name: "Antigravity", Status: "error", Source: "cli",
 			UpdatedAt: nowStr, Note: "读取额度超时", timedOut: true,
@@ -1247,6 +1256,14 @@ func parseAgyUsageOutput(stdout []byte, stderr string, exitCode int, updatedAt s
 		base.Status = "degraded"
 		base.Plan = "API Key 模式"
 		base.Note = "当前走 API Key 计费，无订阅周期窗口"
+		return base
+	}
+	if strings.Contains(combinedLow, "not logged in") || strings.Contains(combinedLow, "not signed in") ||
+		strings.Contains(combinedLow, "please sign in") || strings.Contains(combinedLow, "authentication required") ||
+		strings.Contains(combinedLow, "unauthenticated") {
+		base.Status = "degraded"
+		base.Plan = "未登录"
+		base.Note = "本机 Antigravity 尚未登录（请在终端运行 agy）"
 		return base
 	}
 	if exitCode != 0 && len(bytes.TrimSpace(stdout)) == 0 {

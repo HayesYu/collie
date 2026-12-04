@@ -270,6 +270,7 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	// while the new engine launches, resolve any open quota-switch cards, and
 	// re-queue any triggers stalled on the exhausted model.
 	wasQuotaErr := sp.routerErr != nil && sp.routerErr.Code == "quota"
+	wasAuthErr := sp.routerErr != nil && sp.routerErr.Code == "auth"
 	sp.routerErr = nil
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
@@ -282,7 +283,7 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	respSettings := sp.st.Settings
 	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
 	respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
-	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow = respSettings.effectiveRoutines()
+	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow, respSettings.ProactiveCheckin = respSettings.effectiveRoutines()
 	sp.changed()
 	sp.mu.Unlock()
 
@@ -313,10 +314,11 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	resp["switched"] = true
-	if errors.Is(preflightErr, ErrHandoverRouterDown) || wasQuotaErr {
+	if errors.Is(preflightErr, ErrHandoverRouterDown) || wasQuotaErr || wasAuthErr {
 		// No live router to flush memory from (or current router just hit
-		// quota exhaustion and cannot run an LLM handover turn): archive/flush
-		// deterministically and relaunch directly with the persisted new engine.
+		// quota exhaustion or CLI auth failure and cannot run an LLM handover
+		// turn): archive/flush deterministically and relaunch directly with
+		// the persisted new engine.
 		if wasQuotaErr {
 			sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+time.Now().Format("01-02 15:04")+"）")
 		}

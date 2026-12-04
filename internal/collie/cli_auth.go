@@ -1,0 +1,278 @@
+package collie
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// cliAuthSpec describes how a human signs in to an underlying agent CLI in
+// their terminal — distinct from signing in to Collie itself.
+type cliAuthSpec struct {
+	WebKind     string
+	DisplayName string
+	Bin         string
+	LoginCmd    string
+}
+
+func cliAuthSpecFor(kind string) cliAuthSpec {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch k {
+	case "antigravity", "agy":
+		// Antigravity CLI (v1.5+) rejects `agy auth login` (exit 2) and opens
+		// its interactive sign-in flow when launched directly as `agy`.
+		return cliAuthSpec{
+			WebKind:     "antigravity",
+			DisplayName: "Antigravity",
+			Bin:         "agy",
+			LoginCmd:    "agy",
+		}
+	case "claude":
+		return cliAuthSpec{
+			WebKind:     "claude",
+			DisplayName: "Claude Code",
+			Bin:         "claude",
+			LoginCmd:    "claude auth login",
+		}
+	case "codex":
+		return cliAuthSpec{
+			WebKind:     "codex",
+			DisplayName: "Codex",
+			Bin:         "codex",
+			LoginCmd:    "codex login",
+		}
+	case "cursor", "cursor-agent":
+		return cliAuthSpec{
+			WebKind:     "cursor",
+			DisplayName: "Cursor",
+			Bin:         "cursor-agent",
+			LoginCmd:    "cursor-agent login",
+		}
+	default:
+		canon := kinds[k]
+		if canon == "" {
+			canon = k
+		}
+		name := agentNames[canon]
+		if name == "" {
+			name = kind
+		}
+		bin := binForKind(canon)
+		if bin == "" {
+			bin = canon
+		}
+		return cliAuthSpec{
+			WebKind:     normalizeRouterWebKind(kind),
+			DisplayName: name,
+			Bin:         bin,
+			LoginCmd:    bin,
+		}
+	}
+}
+
+// CLIAuthRequiredError reports that an underlying agent CLI stopped on an
+// interactive sign-in screen or OAuth browser-wait prompt instead of becoming
+// ready. Distinct from Collie's own web/device authentication.
+type CLIAuthRequiredError struct {
+	Kind    string
+	Reason  string
+	Waiting bool
+}
+
+func (e *CLIAuthRequiredError) Error() string {
+	if e == nil {
+		return ""
+	}
+	spec := cliAuthSpecFor(e.Kind)
+	reason := strings.TrimSpace(e.Reason)
+	if reason == "" {
+		reason = "not signed in"
+	}
+	return fmt.Sprintf("underlying %s CLI (%s) is not signed in: %s", spec.DisplayName, spec.Bin, reason)
+}
+
+// cliAuthWall holds a matched interactive CLI sign-in screen or OAuth wait.
+type cliAuthWall struct {
+	Reason  string
+	Waiting bool // true when stuck waiting on an OAuth browser redirect ("Signing in...")
+}
+
+var (
+	// Unambiguous CLI-level sign-in banners that never appear in ordinary tool
+	// approval prompts or normal assistant replies.
+	cliAuthBannerRe = regexp.MustCompile(`(?i)(` +
+		`welcome\s+to\s+the\s+antigravity\s+cli\.?\s+you\s+are\s+currently\s+not\s+signed\s+in|` +
+		`you\s+are\s+currently\s+not\s+signed\s+in|` +
+		`please\s+sign\s+in\s+to\s+(?:view|continue|use)|` +
+		`launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|` +
+		`authentication\s+required\.?\s+please\s+visit\s+the\s+url\s+to\s+log\s*in|` +
+		`please\s+run\s+/login\b|` +
+		`run\s+['"]?(?:claude\s+auth\s+login|codex\s+login|cursor-agent\s+login)['"]?` +
+		`)`)
+
+	// Paired cues for TUI login-method selectors (Antigravity, Claude Code, Codex).
+	cliAuthSelectHeaderRe = regexp.MustCompile(`(?i)(?:select\s+login\s+method|choose\s+(?:a\s+)?login\s+method|choose\s+how\s+to\s+sign\s+in|how\s+would\s+you\s+like\s+to\s+sign\s+in|sign\s+in\s+to\s+(?:antigravity|claude|codex|cursor))`)
+	cliAuthSelectOptionRe = regexp.MustCompile(`(?i)(?:google\s+oauth|use\s+a\s+google\s+cloud\s+project|claude\s+account(?:\s+with\s+subscription)?|anthropic\s+console\s+account|sign\s+in\s+with\s+chatgpt|sign\s+in\s+with\s+api\s+key|device\s+code|login\s+with\s+google)`)
+
+	// Paired cues for Codex / Claude welcome sign-in screens without a "Select login method" title.
+	cliAuthWelcomeSignInRe = regexp.MustCompile(`(?i)(?:sign\s+in\s+with\s+chatgpt)`)
+	cliAuthAPIKeyOptionRe  = regexp.MustCompile(`(?i)(?:sign\s+in\s+with\s+api\s+key|use\s+api\s+key|provide\s+your\s+own\s+api\s+key)`)
+
+	// Paired cues for an interactive OAuth browser-wait screen ("Signing in...
+	// Your browser should open automatically. If not: https://.../oauth2/auth?...").
+	cliAuthWaitingHeaderRe = regexp.MustCompile(`(?i)(?:signing\s+in\.{0,3}|opening\s+(?:your\s+)?browser\s+to\s+(?:sign|log)\s*in|waiting\s+for\s+(?:browser\s+)?(?:authentication|sign[- ]?in|login)|browser\s+didn'?t\s+open|your\s+browser\s+should\s+open\s+automatically)`)
+	cliAuthOAuthURLRe      = regexp.MustCompile(`(?i)(?:https?://[^\s]*(?:/o/oauth2/auth|/oauth/authorize|/oauth2/auth|/device|accounts\.google\.com/o/oauth|claude\.ai/oauth|auth\.openai\.com)|your\s+browser\s+should\s+open\s+automatically)`)
+
+	// Standalone "Not logged in" / "Not signed in" paired with a CLI login hint.
+	cliAuthNotLoggedRe = regexp.MustCompile(`(?i)\b(?:not\s+logged\s+in|not\s+signed\s+in)\b`)
+	cliAuthLoginCueRe  = regexp.MustCompile(`(?i)(?:/login\b|auth\s+login|codex\s+login|cursor-agent\s+login|sign\s+in|log\s*in|oauth)`)
+
+	// Used to classify whether an auth RouterErrorView specifically represents
+	// "underlying CLI not signed in yet" versus an expired token / 401.
+	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|尚未登录|未登录)`)
+)
+
+var cliAuthCodeLineRe = regexp.MustCompile(`^(?://|/\*|\*\s|\+|- |\d+\s*[:│|]\s|["'\x60])`)
+
+func isCodeOrDiffLine(s string) bool {
+	return cliAuthCodeLineRe.MatchString(strings.TrimSpace(s))
+}
+
+// detectCLIAuthWall inspects a terminal pane screen and reports whether the
+// underlying CLI is sitting on an interactive sign-in wall or OAuth browser
+// wait. Indented tool output, JSON lines, code/diff lines, and normal
+// assistant prose are ignored so ordinary coding sessions discussing OAuth or
+// login never trigger.
+func detectCLIAuthWall(screen string) (cliAuthWall, bool) {
+	raw := strings.TrimSpace(screen)
+	if raw == "" {
+		return cliAuthWall{}, false
+	}
+	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	// Scan only the active tail so stale scrolled-off output never triggers.
+	scanned := scanWorkerScreenLines(rawLines)
+	if len(scanned) == 0 {
+		return cliAuthWall{}, false
+	}
+	if len(scanned) > 32 {
+		scanned = scanned[len(scanned)-32:]
+	}
+
+	var visible []string
+	for _, info := range scanned {
+		if info.isTool || isToolOutputLine(info.trimmed) {
+			continue
+		}
+		if looksLikeToolJSONLine(info.trimmed) || isCodeOrDiffLine(info.trimmed) {
+			continue
+		}
+		// Assistant response bullets indicate a running, authenticated conversation
+		// rather than a startup/TUI login screen.
+		if strings.HasPrefix(info.trimmed, "⏺ ") || strings.HasPrefix(info.trimmed, "● ") {
+			// Reset prior lines so an earlier startup banner cannot bleed past
+			// an active assistant reply.
+			visible = visible[:0]
+			continue
+		}
+		visible = append(visible, info.trimmed)
+	}
+	if len(visible) == 0 {
+		return cliAuthWall{}, false
+	}
+
+	joined := strings.Join(visible, "\n")
+
+	// 1. Stuck in OAuth browser redirect ("Signing in... Your browser should open automatically...").
+	if cliAuthWaitingHeaderRe.MatchString(joined) && cliAuthOAuthURLRe.MatchString(joined) {
+		reason := firstMatchingLine(visible, cliAuthWaitingHeaderRe)
+		if reason == "" {
+			reason = "Signing in... waiting for browser OAuth"
+		}
+		return cliAuthWall{Reason: clip(reason, 180), Waiting: true}, true
+	}
+
+	// 2. Unambiguous CLI login banner (e.g. Antigravity "Welcome to the Antigravity CLI. You are currently not signed in.").
+	if m := firstMatchingLine(visible, cliAuthBannerRe); m != "" {
+		waiting := strings.Contains(strings.ToLower(joined), "visit the url to log in") ||
+			(cliAuthWaitingHeaderRe.MatchString(joined) && cliAuthOAuthURLRe.MatchString(joined))
+		return cliAuthWall{Reason: clip(m, 180), Waiting: waiting}, true
+	}
+
+	// 3. TUI login-method selector ("Select login method:" + provider choices).
+	if cliAuthSelectHeaderRe.MatchString(joined) && cliAuthSelectOptionRe.MatchString(joined) {
+		reason := firstMatchingLine(visible, cliAuthSelectHeaderRe)
+		if reason == "" {
+			reason = "Select login method"
+		}
+		return cliAuthWall{Reason: clip(reason, 180), Waiting: false}, true
+	}
+
+	// 4. Codex / ChatGPT TUI sign-in chooser.
+	if cliAuthWelcomeSignInRe.MatchString(joined) && cliAuthAPIKeyOptionRe.MatchString(joined) {
+		reason := firstMatchingLine(visible, cliAuthWelcomeSignInRe)
+		return cliAuthWall{Reason: clip(reason, 180), Waiting: false}, true
+	}
+
+	// 5. Short bare "Not logged in" / "Not signed in" output paired with a login instruction.
+	if len(visible) <= 12 && cliAuthNotLoggedRe.MatchString(joined) && cliAuthLoginCueRe.MatchString(joined) {
+		reason := firstMatchingLine(visible, cliAuthNotLoggedRe)
+		return cliAuthWall{Reason: clip(reason, 180), Waiting: false}, true
+	}
+
+	return cliAuthWall{}, false
+}
+
+func firstMatchingLine(lines []string, re *regexp.Regexp) string {
+	for _, l := range lines {
+		if re.MatchString(l) {
+			return strings.TrimSpace(l)
+		}
+	}
+	return ""
+}
+
+func isCLIAuthNotSignedIn(detail string) bool {
+	return cliAuthNotSignedInRe.MatchString(strings.TrimSpace(detail))
+}
+
+func newCLIAuthRouterError(kind, detail string) *RouterErrorView {
+	spec := cliAuthSpecFor(kind)
+	clean := strings.TrimSpace(detail)
+	if clean == "" {
+		clean = fmt.Sprintf("underlying %s CLI (%s) is not signed in", spec.DisplayName, spec.Bin)
+	}
+	return &RouterErrorView{
+		Code:     "auth",
+		Reason:   "not_signed_in",
+		Kind:     spec.WebKind,
+		LoginCmd: spec.LoginCmd,
+		Detail:   clipRunes(clean, 2000),
+		At:       time.Now(),
+		Retries:  0,
+	}
+}
+
+// formatRouterCLIAuthNotice builds a single plain-language main-chat event
+// distinguishing Collie itself from the underlying CLI that still needs login.
+func formatRouterCLIAuthNotice(kind string) string {
+	spec := cliAuthSpecFor(kind)
+	return fmt.Sprintf(
+		"你已登录 Collie，但底层 %s CLI（%s）尚未登录：请在终端运行 %s 完成登录，再点「我已登录，重试」，或在左上角切换其他引擎",
+		spec.DisplayName, spec.Bin, spec.LoginCmd,
+	)
+}
+
+func formatWorkerCLIAuthError(kind string) string {
+	spec := cliAuthSpecFor(kind)
+	return fmt.Sprintf("底层 %s CLI（%s）尚未登录：请在终端运行 %s 完成登录", spec.DisplayName, spec.Bin, spec.LoginCmd)
+}
+
+func formatWorkerCLIAuthTrigger(workerName, kind string) string {
+	spec := cliAuthSpecFor(kind)
+	return fmt.Sprintf(
+		"worker %s stopped because the underlying %s CLI (%s) is not signed in on its machine (this is the CLI login, NOT Collie itself). "+
+			"Do not retry %s or answer an OAuth prompt in its pane; hand the job to another signed-in engine if available, or tell the human in one line to run `%s` in their terminal to sign in.",
+		workerName, spec.DisplayName, spec.Bin, spec.Bin, spec.LoginCmd,
+	)
+}

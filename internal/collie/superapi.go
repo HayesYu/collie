@@ -30,6 +30,8 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/reply", s.superReply)
 	api("POST /api/super/dismiss", s.superDismiss)
 	api("POST /api/super/dismiss-all", s.superDismissAll)
+	api("POST /api/super/apply-recommended", s.superApplyRecommended)
+	api("POST /api/super/later", s.superLater)
 	api("POST /api/super/pin", s.superPin)
 	api("POST /api/chat/read", s.superMarkRead)
 	api("POST /api/chat/clap", s.superClap)
@@ -41,6 +43,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/stop", s.superStop)
 	api("POST /api/super/answer", s.superAnswer)
 	api("GET /api/super/show/{id}", s.superShow)
+	api("GET /api/super/worker/{name}", s.superWorker)
 	api("GET /api/super/list", s.superList)
 	api("GET /api/super/triggers", s.superTriggers)
 	api("GET /api/super/timers", s.superTimers)
@@ -49,6 +52,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/settings", s.superSettings)
 	api("POST /api/super/settings", s.superSaveSettings)
 	api("POST /api/super/seen", s.superSeen)
+	api("POST /api/super/typing", s.superTyping)
 	api("GET /api/super/lark", s.superLark)
 	api("GET /api/super/earlier", s.superEarlier)
 	api("GET /api/super/search", s.superSearch)
@@ -131,10 +135,12 @@ type superView struct {
 	Router  routerView `json:"router"`
 	Entries []*Entry   `json:"entries"`
 	Earlier bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
-	// Pending: Collie's --opt and --check messages in chat:main still waiting on the human.
+	// Pending: active Collie --opt and --check messages in chat:main (within 24h).
 	Pending []PendingItem `json:"pending"`
-	// Pinned: messages in chat:main manually pinned by the human until unpinned.
+	// Pinned: messages in chat:main manually pinned by the human (separate from Pending).
 	Pinned []PinnedItem `json:"pinned"`
+	// Topics: compact summaries for recent chat:main topics extending before Entries[0].
+	Topics []SuperTopicView `json:"topics,omitempty"`
 	// LastReadEntryID: persisted main-chat read watermark shared across devices.
 	LastReadEntryID string    `json:"last_read_entry_id,omitempty"`
 	Workers         []*Worker `json:"workers"`
@@ -191,8 +197,14 @@ func slimEndedWorkerView(cp *Worker) {
 	}
 	if cp.Ended || cp.Status == "gone" || cp.Status == "stopped" {
 		cp.Task = clipWorkerSummaryRunes(cp.Task, endedWorkerTaskMaxRunes)
-		cp.LastReport = clipWorkerSummaryRunes(cp.LastReport, endedWorkerLastReportMaxRunes)
-		cp.LastError = clipWorkerSummaryRunes(cp.LastError, endedWorkerLastReportMaxRunes)
+		if rep := clipWorkerSummaryRunes(cp.LastReport, endedWorkerLastReportMaxRunes); rep != cp.LastReport {
+			cp.LastReport = rep
+			cp.LastReportClipped = true
+		}
+		if errTxt := clipWorkerSummaryRunes(cp.LastError, endedWorkerLastReportMaxRunes); errTxt != cp.LastError {
+			cp.LastError = errTxt
+			cp.LastErrorClipped = true
+		}
 	}
 }
 
@@ -249,13 +261,14 @@ func (s *Server) superState(ctx context.Context) superView {
 		v.Router.Status = "dreaming"
 	}
 	const (
-		superDefaultEntries      = 200
-		superUnreadMaxEntries    = 500
+		superDefaultEntries      = 60
+		superUnreadMaxEntries    = 180
 		superUnreadContextBefore = 10
 	)
 	es := sp.st.Entries
+	start := 0
 	if len(es) > superDefaultEntries {
-		start := len(es) - superDefaultEntries
+		start = len(es) - superDefaultEntries
 		if curN := idNum(sp.st.LastReadEntryID); curN > 0 && idNum(es[start].ID) > curN {
 			minStart := max(0, len(es)-superUnreadMaxEntries)
 			target := start
@@ -272,14 +285,18 @@ func (s *Server) superState(ctx context.Context) superView {
 			v.Earlier = true
 		}
 	}
+	now := time.Now()
 	v.Entries = append([]*Entry{}, es...)
-	v.Pending = sp.pendingLocked(time.Now())
+	v.Pending = sp.pendingLocked(now)
 	if v.Pending == nil {
 		v.Pending = []PendingItem{}
 	}
 	v.Pinned = sp.pinnedLocked()
 	if v.Pinned == nil {
 		v.Pinned = []PinnedItem{}
+	}
+	if start > 0 {
+		v.Topics = sp.superTopicsLocked(now, start, v.Pending)
 	}
 	v.LastReadEntryID = sp.st.LastReadEntryID
 	v.Workers = []*Worker{}
@@ -535,6 +552,8 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if isSilentPick {
 		pickedLabel := strings.TrimSpace(body.Text)
 		pickTarget.Pick = &DecisionPick{State: "picked", Text: pickedLabel, At: now}
+		sp.untrackPendingLocked(pickTarget.ID)
+		sp.persistEntryMutationLocked(pickTarget)
 		entryID = pickTarget.ID
 		sp.changed()
 		text = "[The human picked option \"" + clip(oneLine(pickedLabel), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + pickedLabel
@@ -569,6 +588,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			// #t17337 Rule 2: unquoted reply gently recedes ONLY an immediately
 			// preceding same-topic --opt card sent within 5 minutes (keeping buttons clickable).
 			recededID = sp.recedeAdjacentOptionLocked(mainThread, beforeIdx, e, now)
+		}
+		if re != nil && re.Entry != "" {
+			sp.resolvePendingChainForUserReplyLocked(e, mainThread)
 		}
 		if re != nil { // which message they mean: Collie need not guess
 			if re.Who == "你" {
@@ -639,20 +661,50 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		text += "\n\n[The human picked where this runs: spawn with " + strings.Join(hint, " ") + "]"
 	}
 	sayFrom := "you"
-	if isSilentPick {
-		if hasFeishuOrigin {
-			sayFrom = feishuKind
-		} else if ch := cleanSourceChannel(originIn.Channel); ch != "" {
-			sayFrom = ch
-		}
+	trigChannel := ""
+	if hasFeishuOrigin {
+		trigChannel = feishuKind
+	} else if ch := cleanSourceChannel(originIn.Channel); ch != "" {
+		trigChannel = ch
+	}
+	if isSilentPick && trigChannel != "" {
+		sayFrom = trigChannel
 	}
 	t := sp.ingestLocked("chat", mainThread, sayFrom, text, "", "", entryID)
+	if sp.routerErr != nil && sp.routerErr.Code == "auth" && !sp.routerLaunching && time.Since(sp.routerErr.At) >= 10*time.Second {
+		// If the user finished signing in to the underlying CLI in their
+		// terminal and sent a new message directly, let the next tick try
+		// waking the router instead of staying paused forever.
+		sp.routerErr = nil
+		sp.routerLaunchAt = time.Time{}
+	}
+	wakeImmediate := false
 	if t != nil {
+		if isSilentPick {
+			t.Immediate = true
+			wakeImmediate = true
+		}
+		if trigChannel != "" {
+			t.Channel = trigChannel
+		}
 		if srcMeta.Label != "" {
 			t.SourceLabel = srcMeta.Label
 		}
 		if srcContext != "" {
 			t.SourceContext = srcContext
+		}
+		if trigChannel == "" {
+			// Clear any pre-send typing state so a single completed Web
+			// message dispatches cleanly after the ~1s quiet window unless
+			// the user starts typing a follow-up afterwards.
+			sp.webTypingUntil = time.Time{}
+		}
+		if !wakeImmediate {
+			wait := routerDebounceWebHuman
+			if routerTriggerTrack(t) == routerTrackExternalHuman {
+				wait = routerDebounceExternalHuman
+			}
+			sp.scheduleRouterDebounceWakeLocked(wait, t.At)
 		}
 	}
 	sp.recordSayDedupLocked(cid, entryID, t.ID, now)
@@ -668,6 +720,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	feishu := sp.feishu
 	db := sp.db
 	sp.mu.Unlock()
+	if wakeImmediate {
+		sp.wakeRouterLoop()
+	}
 	if hasFeishuOrigin && entryID != "" {
 		if feishu != nil {
 			feishu.bindEntryOrigin(entryID, feishuOrigin)
@@ -740,6 +795,7 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		Options       []string `json:"options"`
 		Files         []string `json:"files"`
 		Check         bool     `json:"check"`
+		Reversible    bool     `json:"reversible"`
 		SourceLabel   string   `json:"source_label"`
 		SourceURL     string   `json:"source_url"`
 		SourceHandoff bool     `json:"source_handoff"`
@@ -760,7 +816,7 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		Label:   body.SourceLabel,
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,
-	}, body.NoCopyOpen, body.Topic)
+	}, body.NoCopyOpen, body.Topic, body.Reversible)
 	res := map[string]any{"ok": true, "entry": e.ID}
 	if e.Topic != "" {
 		res["topic"] = e.Topic
@@ -807,10 +863,39 @@ func (s *Server) superDismissAll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) superPin(w http.ResponseWriter, r *http.Request) {
+func (s *Server) superApplyRecommended(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID     string `json:"id"`
-		Pinned bool   `json:"pinned"`
+		Thread string   `json:"thread"`
+		IDs    []string `json:"ids"`
+	}
+	if r.Body != nil {
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, 400, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+	}
+	applied, err := s.sup.ApplyRecommended(body.Thread, body.IDs)
+	if err != nil {
+		code := 500
+		if errors.Is(err, errBatchApplyRejected) {
+			code = 400
+		}
+		writeJSON(w, code, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":      true,
+		"applied": applied,
+		"count":   len(applied),
+	})
+}
+
+// superLater is kept as a one-release compatibility alias for POST /api/super/pin.
+func (s *Server) superLater(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+		On bool   `json:"on"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -820,11 +905,38 @@ func (s *Server) superPin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "id is required"})
 		return
 	}
-	if err := s.sup.Pin(id, body.Pinned); err != nil {
+	if err := s.sup.Pin(id, body.On); err != nil {
 		writeJSON(w, 404, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "pinned": body.Pinned})
+	writeJSON(w, 200, map[string]any{"ok": true, "pinned": body.On, "on": body.On})
+}
+
+func (s *Server) superPin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID     string `json:"id"`
+		Pinned *bool  `json:"pinned"`
+		On     *bool  `json:"on"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	id := strings.TrimSpace(body.ID)
+	if id == "" {
+		writeJSON(w, 400, map[string]any{"error": "id is required"})
+		return
+	}
+	on := false
+	if body.Pinned != nil {
+		on = *body.Pinned
+	} else if body.On != nil {
+		on = *body.On
+	}
+	if err := s.sup.Pin(id, on); err != nil {
+		writeJSON(w, 404, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "pinned": on, "on": on})
 }
 
 func (s *Server) superMarkRead(w http.ResponseWriter, r *http.Request) {
@@ -1561,6 +1673,13 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	prevStopped := wk.Stopped
 	prevEnded := wk.Ended
 	prevStatus := wk.Status
+	prevHibernating := wk.Hibernating
+	prevStartupFailed := wk.StartupFailed
+	var prevIdleSince *time.Time
+	if wk.IdleSince != nil {
+		t := *wk.IdleSince
+		prevIdleSince = &t
+	}
 	createdAt := wk.CreatedAt
 	wkCopy := *wk
 	wkCopy.WorkspaceHistory = append([]string(nil), wk.WorkspaceHistory...)
@@ -1659,6 +1778,10 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 			if p, _ := s.findTranscript("agy", "", "", local, wkCopy.Cwd); p != "" {
 				sess = agySessionIDFromPath(p)
 			}
+		} else if sess == "" && m == "" && wkCopy.Kind != "" {
+			if meta, ok := readACPPaneMeta(s.bridgeTranscriptDir(canonicalSessionKind(wkCopy.Kind)), local); ok && meta.SessionID != "" {
+				sess = meta.SessionID
+			}
 		}
 		if sess != "" {
 			wkCopy.Session = sess
@@ -1708,6 +1831,10 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	}
 	closeWS := appendUniqueWorkspace(wkCopy.WorkspaceHistory, wkCopy.WorkspaceID)
 	closedPanes := appendUniqueWorkspace(nil, wkCopy.PaneID)
+	wsToPane := map[string]string{}
+	if wkCopy.WorkspaceID != "" && wkCopy.PaneID != "" {
+		wsToPane[wkCopy.WorkspaceID] = wkCopy.PaneID
+	}
 	if s.herdr != nil {
 		wsOwner := map[string]string{}
 		if agents, _, err := s.herdr.AgentsWithStatus(stopCtx); err == nil {
@@ -1718,6 +1845,9 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 				if (wkCopy.PaneID != "" && a.PaneID == wkCopy.PaneID) || (a.Name != nil && *a.Name == wkCopy.Name) {
 					closeWS = appendUniqueWorkspace(closeWS, a.WorkspaceID)
 					closedPanes = appendUniqueWorkspace(closedPanes, a.PaneID)
+					if a.WorkspaceID != "" && a.PaneID != "" && wsToPane[a.WorkspaceID] == "" {
+						wsToPane[a.WorkspaceID] = a.PaneID
+					}
 				}
 			}
 		}
@@ -1730,17 +1860,86 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 			}
 			closeWS = appendUniqueWorkspace(closeWS, cand.WorkspaceID)
 			closedPanes = appendUniqueWorkspace(closedPanes, cand.PaneID)
+			if cand.PaneID != "" && wsToPane[cand.WorkspaceID] == "" {
+				wsToPane[cand.WorkspaceID] = cand.PaneID
+			}
 		}
 	}
 	var failedCloseWS []string
+	var failedCloseErrs []string
+	var firstCloseErr error
 	if s.herdr != nil {
 		for _, wsID := range closeWS {
 			if err := s.herdr.Call(stopCtx, "workspace.close", map[string]any{"workspace_id": wsID}, nil); err != nil && !isHerdrNotFoundErr(err) {
 				log.Printf("stop %s: workspace.close %s: %v", wkCopy.Name, wsID, err)
 				failedCloseWS = append(failedCloseWS, wsID)
+				failedCloseErrs = append(failedCloseErrs, fmt.Sprintf("%s: %v", wsID, err))
+				if firstCloseErr == nil {
+					firstCloseErr = err
+				}
 			}
 		}
-		s.herdr.ForgetName(wkCopy.Name)
+		if len(failedCloseWS) == 0 {
+			s.herdr.ForgetName(wkCopy.Name)
+		}
+	}
+	if len(failedCloseWS) > 0 {
+		sp.mu.Lock()
+		if cur := sp.st.Workers[body.Worker]; cur != nil && cur.CreatedAt.Equal(createdAt) {
+			if sp.gc.recentlyClosed != nil {
+				delete(sp.gc.recentlyClosed, wkCopy.PaneID)
+				for _, wsID := range failedCloseWS {
+					if pid := wsToPane[wsID]; pid != "" {
+						delete(sp.gc.recentlyClosed, pid)
+					}
+				}
+			}
+			cur.Stopped = prevStopped
+			cur.Ended = prevEnded
+			cur.Hibernating = prevHibernating
+			cur.StartupFailed = prevStartupFailed
+			cur.Status = prevStatus
+			cur.IdleSince = prevIdleSince
+			if !cur.Ended && (cur.Status == "idle" || cur.Status == "done") && cur.IdleSince == nil {
+				t := time.Now()
+				cur.IdleSince = &t
+			}
+			if wkCopy.WorkspaceID != "" && slices.Contains(failedCloseWS, wkCopy.WorkspaceID) {
+				cur.WorkspaceID = wkCopy.WorkspaceID
+				if wkCopy.PaneID != "" {
+					cur.PaneID = wkCopy.PaneID
+				} else if pid := wsToPane[cur.WorkspaceID]; pid != "" {
+					cur.PaneID = pid
+				}
+			} else {
+				cur.WorkspaceID = failedCloseWS[0]
+				if pid := wsToPane[cur.WorkspaceID]; pid != "" {
+					cur.PaneID = pid
+				} else if wkCopy.PaneID != "" {
+					cur.PaneID = wkCopy.PaneID
+				}
+			}
+			cur.WorkspaceHistory = failedCloseWS
+			if !cur.Ended {
+				for _, tid := range subs {
+					if th := sp.st.Threads[tid]; th != nil && !slices.Contains(th.Subscribers, cur.Name) {
+						th.Subscribers = append(th.Subscribers, cur.Name)
+					}
+				}
+			}
+			sp.changed()
+		}
+		sp.mu.Unlock()
+		code := http.StatusBadGateway
+		var he *HerdrError
+		if errors.As(firstCloseErr, &he) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]any{
+			"error":             fmt.Sprintf("close workspace failed (%s)", strings.Join(failedCloseErrs, "; ")),
+			"failed_workspaces": failedCloseWS,
+		})
+		return
 	}
 	closeAt := time.Now()
 	if wkCopy.Session != "" && !prevStopped {
@@ -1766,7 +1965,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		cur.Status = "gone"
 		cur.PaneID = ""
 		cur.WorkspaceID = ""
-		cur.WorkspaceHistory = failedCloseWS
+		cur.WorkspaceHistory = nil
 		for _, th := range sp.st.Threads {
 			if th != nil {
 				th.Subscribers = remove(th.Subscribers, cur.Name)
@@ -1795,6 +1994,48 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Error(w, "nothing found for "+id+" (ids look like t12, a thread like chat:main, or a worker name)", 404)
+}
+
+// superWorker returns the full, unslimmed detail for one worker (including full
+// last_report, last_error, task, and session) plus its archived history entry
+// when present. /api/super stays slimmed to 240-rune summaries for list views.
+func (s *Server) superWorker(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing worker name"})
+		return
+	}
+	sp := s.sup
+	sp.mu.Lock()
+	wk := sp.st.Workers[name]
+	if wk == nil {
+		sp.mu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "unknown worker"})
+		return
+	}
+	cp := *wk
+	cp.WorkspaceHistory = slices.Clone(wk.WorkspaceHistory)
+	if wk.Run != nil {
+		run := *wk.Run
+		cp.Run = &run
+	}
+	if wk.IdleSince != nil {
+		t := *wk.IdleSince
+		cp.IdleSince = &t
+	}
+	cp.LastReportClipped = false
+	cp.LastErrorClipped = false
+	sp.mu.Unlock()
+
+	ended := s.findEndedForWorker(&cp)
+	if cp.Session == "" && ended != nil && ended.Session != "" {
+		cp.Session = ended.Session
+	}
+	resp := map[string]any{"worker": &cp}
+	if ended != nil {
+		resp["history"] = ended
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
@@ -2041,7 +2282,7 @@ func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Lock()
 	st := sp.st.Settings
 	st.RouterArgs = slices.Clone(st.RouterArgs)
-	st.MorningBrief, st.WeeklyReview, st.StaleFollow = st.effectiveRoutines()
+	st.MorningBrief, st.WeeklyReview, st.StaleFollow, st.ProactiveCheckin = st.effectiveRoutines()
 	pol := slices.Clone(sp.st.Policies)
 	sp.mu.Unlock()
 	writeJSONETag(w, r, map[string]any{
@@ -2066,6 +2307,22 @@ func (s *Server) superSeen(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// superTyping receives a lightweight Web UI typing/upload heartbeat so the
+// server can hold a just-sent Web message briefly while the human is still
+// composing a follow-up or uploading an attachment, and dispatch immediately
+// once they stop.
+func (s *Server) superTyping(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Active    bool `json:"active"`
+		Uploading bool `json:"uploading"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	s.sup.SetWebTyping(body.Active || body.Uploading)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 // superEarlier is Collie's chat before a given entry, a page at a time,
 // oldest first: what the page shows when you scroll back past what it has.
 // Optional `until=<entryID>` jumps straight down to a target message (plus a
@@ -2078,7 +2335,7 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	}
 	sp := s.sup
 	sp.flush() // what memory has but the DB not yet
-	const page = 120
+	const page = 80
 	var es []*Entry
 	var more bool
 	if until := idNum(r.URL.Query().Get("until")); until > 0 && until < before {
@@ -2219,6 +2476,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if routerPrimaryChanged || body.ClearFallback {
 			sp.clearRouterFallbackLocked()
 			sp.routerErr = nil
+			sp.routerLaunchAt = time.Time{}
 			sp.routerRetries = 0
 			sp.cancelRouterRetryLocked()
 			resolvedSwitchSummary = "已切至 " + sp.formatRouterTargetLabel(ns.RouterKind, ns.RouterModel)
@@ -2256,7 +2514,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	respSettings := sp.st.Settings
 	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
 	respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
-	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow = respSettings.effectiveRoutines()
+	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow, respSettings.ProactiveCheckin = respSettings.effectiveRoutines()
 	policies := sp.st.Policies
 	sp.mu.Unlock()
 	if body.Settings != nil {
@@ -2305,7 +2563,7 @@ func (s *Server) superRecoverRouter(w http.ResponseWriter, r *http.Request) {
 		respSettings := sp.st.Settings
 		respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
 		respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
-		respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow = respSettings.effectiveRoutines()
+		respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow, respSettings.ProactiveCheckin = respSettings.effectiveRoutines()
 		sp.mu.Unlock()
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"ok":       true,
@@ -2330,7 +2588,7 @@ func (s *Server) superRecoverRouter(w http.ResponseWriter, r *http.Request) {
 	respSettings := sp.st.Settings
 	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
 	respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
-	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow = respSettings.effectiveRoutines()
+	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow, respSettings.ProactiveCheckin = respSettings.effectiveRoutines()
 	sp.mu.Unlock()
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok":       true,

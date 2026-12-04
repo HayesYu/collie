@@ -1,7 +1,3 @@
-  // A worker's comings and goings: its spawn line shows where it stands, and
-  // a dialog waiting on the human shows as a card below. Worker process errors
-  // route to Collie (Router) and live in the worker drawer / inbox instead of
-  // injecting raw error cards into chat:main; only Collie/system errors stay.
   const CHATTER = /\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$/;
   const WORKER_ERR_CHATTER = /\s(?:出错了(?:（已自动重试\s*\d+\s*次）)?[：:]|的\s+\S+\s+没有跑起来（或已退出），任务没发出去)/;
   const workerChatter = (e) => e.ref && e.ref !== ROUTER && (
@@ -81,12 +77,6 @@
   const ICON_TD_USER = `<svg viewBox="0 0 64 64" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.2 24.4c.4-6.8 5.2-11.2 14.4-11.4 7.2-.2 12.2 2.5 13.8 8.3"/><path d="M18.2 24.4c9.2-3.2 22.2-4.2 35-2.4"/><path d="M43.2 21.5c.2 2.4.8 4.2 3.6 7.4.6.7.1 1.7-.9 2l-2 .5c.2 2.8-.8 5.2-3.6 6.4-2.8 1.2-6.4 1-9.2-.3"/><path d="M20.2 24c-1.6 3.8-1.2 7.8 1.8 10.4"/><path d="M24.2 35.2c.2 2.4-.2 4.6-.8 6.4-5.4 2-9.2 5.8-10.9 11.9"/><path d="M23.4 41.6c4.2 3.6 10.2 3.8 15.2.6 4.6 2.1 8.5 5.6 10.9 11.3"/></g><circle cx="39.4" cy="27.2" r="1.45" fill="currentColor" stroke="none"/></svg>`;
   const entryKey = (e) => (e && (e.id || e._localId)) || "";
   // @@MSG_GROUP_BOUNDARY_START@@
-  // Consecutive Collie rows stay merged (avatar rail quiet, cont rhythm) only
-  // while they are the same reply run: same reply anchor, no decision/check
-  // card on either side, no rendered quote bar on the later row, and inside
-  // the shared 10-minute window. Any other boundary is a new independent row
-  // (avatar restored, full thread rhythm). Pure descriptor logic; the Go UI
-  // contract test extracts this marked block and table-tests it in Node.
   const COLLIE_CONT_MAX_GAP_MS = 10 * 60 * 1000;
   function collieQuoteTargetKey(re) {
     if (!re || typeof re !== "object") return "";
@@ -343,9 +333,6 @@
     const usedAttr = used ? ` data-copy-open-used="1"` : "";
     return `<button type="button" class="${cls}" data-copy-open="${esc(entryId)}" data-source-url="${esc(safeHref)}"${target.handoff ? ` data-source-handoff="1"` : ""}${labelAttr}${usedAttr} title="${esc(meta.title)}" aria-label="${esc(meta.aria)}">${copyIco}<span class="co-lbl">${esc(meta.lbl)}</span>${srcExtIconHtml("co-ext")}</button>`;
   }
-  // Convert Markdown reply text into clean plain text suitable for pasting
-  // directly into external chat apps (copy-and-open channel only; regular copy
-  // keeps raw Markdown intact). Hoisted function declaration for zero TDZ.
   function markdownToChatPlainText(raw) {
     const src = String(raw ?? "").replace(/\r\n?/g, "\n");
     if (!src.trim()) return "";
@@ -1155,14 +1142,6 @@
     }
     return !!focusInlineDecisionInput(snap.id, snap);
   }
-  // Receipt -> receipt reconciliation: reuse the same <details> node when the
-  // reconciled receipt is the same decision and the same picked option. A
-  // replaceChild here while cm-receipt-in / cm-chk-draw are still running would
-  // destroy the node and restart both animations (the double-play jitter).
-  // Only state classes and text spans are synced in place; the SVG check path,
-  // the data-just-settled hook and the <details open> state are preserved.
-  // Custom/dismissed/changed-choice receipts return null so the caller falls
-  // back to a full replace (A1 already prevents any animation replay there).
   function patchReplyReceiptInPlace(oldR, newR) {
     if (!oldR || !newR || oldR.nodeType !== 1 || newR.nodeType !== 1) return null;
     if (!oldR.classList?.contains?.("reply-receipt") || !newR.classList?.contains?.("reply-receipt")) return null;
@@ -1381,9 +1360,6 @@
   };
   const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
-  // #t16866: hollow rounded-square = actionable "mark as done" (never a filled
-  // check, which reads as already-handled); the solid check is reserved for the
-  // quiet settled receipt.
   const ICON_CHECK_BOX = `<svg class="reply-ack-box" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/></svg>`;
   const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
@@ -1553,16 +1529,9 @@
         }).join("");
         const lblHtml = lbl ? `<span class="rr-lbl">${esc(lbl)}</span>` : "";
         const valHtml = val ? `<span class="rr-val">${esc(val)}</span>` : "";
-        // #t17087: an auto-superseded card carries the ID of the newer live
-        // duplicate (backend chain-compresses By to the terminal card); the
-        // chip stays visible in the collapsed summary and jumps to it.
         const gotoHtml = isSuperseded && e.pick && e.pick.by
           ? `<button type="button" class="rr-goto-new" data-superseded-goto="${esc(e.pick.by)}">${esc(tx("collie.receiptGotoNew", "查看新提问"))}<span class="rr-goto-arrow" aria-hidden="true">→</span></button>`
           : "";
-        // Emit the settle hook exactly once per decision pick: the first markup
-        // (optimistic local receipt) starts the entrance/check animations; later
-        // reconciliations within the 440ms window must omit the attribute even
-        // though justSettledDecisions still holds the id.
         const settleRequested = !isDismissed && !isSuperseded && justSettledDecisions.has(e.id);
         const justSettled = settleRequested && !receiptAnimSeen.has(e.id);
         if (justSettled) markReceiptAnimSeen(e.id);
@@ -1584,11 +1553,6 @@
           return `<div class="reply-opts reply-check-co${isPending ? " is-pending" : " is-done"}" data-entry="${esc(e.id)}">${coBtnHtml}${ackHtml}</div>`;
         }
       }
-      // #t16866: the unclicked --check card is an ACTION, so it gets a hollow
-      // box glyph plus an explicit「标为已处理 / Mark as done」label in a real
-      // button. Once settled it collapses to a borderless, weakened plain
-      //「✓ 已处理 / Done」receipt (or「✓ 已文字回复 / Replied」when settled by
-      // a quoted text reply, #t17337) — the two states must never look alike.
       if (isPending) {
         return `<div class="reply-opts reply-check" data-entry="${esc(e.id)}"><button type="button" class="reply-ack" data-ack="${esc(e.id)}">${ICON_CHECK_BOX}<span class="reply-ack-label">${esc(tx("collie.markHandled", "标为已处理"))}</span></button></div>`;
       }
@@ -1937,9 +1901,6 @@
       }
     }
   }
-  // Structural, hydration-invariant signature for entry artifacts: excludes mutable
-  // blob URLs, decoded natural dimensions, and loading classes so SSE refreshes
-  // never trigger full Collie message DOM teardown after images/HTML cards hydrate.
   function entryArtifactsSig(e) {
     const items = extractEntryArtifacts(e);
     if (!items.length) return "";
@@ -2440,12 +2401,12 @@
   }
   function entryPendingKind(e, allEntries = chatEntries(), pendIds = null, idxByEntry = null, byId = null, pendById = null) {
     if (!e || e.role !== "collie") return "";
-    if (e.pick || e.picked || e.resolved || e.dismissed) return "";
     const id = e.id || "";
     if (id && dismissedLocal.has(id)) return "";
+    const pendItem = id ? (pendById ? pendById.get(id) : activePending().find((p) => p?.id === id)) : null;
+    if (e.pick || e.picked || e.resolved || e.dismissed) return "";
     if (id && optimisticallyResolved(e, allEntries)) return "";
     const pset = pendIds || new Set(activePending().map((p) => p.id));
-    const pendItem = pendById ? pendById.get(id) : null;
     const hasOpts = entryConfirmOptions(e).length > 0
       || (Array.isArray(pendItem?.options) && pendItem.options.some((o) => typeof o === "string" && o.trim()));
     if (sup.hasPending) {
@@ -2481,7 +2442,8 @@
     return kind;
   }
   function isThreadPending(th, allEntries = chatEntries(), pendIds = null, idxByEntry = null) {
-    return !!threadPendingKind(th, allEntries, pendIds, idxByEntry);
+    const k = threadPendingKind(th, allEntries, pendIds, idxByEntry);
+    return k === "opt" || k === "check";
   }
   function threadSnippet(text, max = 24) {
     const clean = String(text || "").replace(/\s+/g, " ").trim();
@@ -2742,9 +2704,6 @@
     const sep = rest.indexOf(":");
     return sep > 0 && sep < rest.length - 1 ? s : "";
   };
-  // Group user/collie messages connected by `re.entry` into natural reply threads,
-  // fold background worker report replies back into their worker's origin topic thread,
-  // and fold multi-turn pal exchanges sharing the same `peer:<id>:<topic>` together.
   function computeReplyThreads(allEntries) {
     const entries = allEntries || [];
     const cacheKey = `${curLang()}|${entriesFingerprint(entries)}|${knownWorkersFingerprint()}`;
@@ -3171,8 +3130,9 @@
   const pickedReplyOpts = new Map();
   const ICON_X = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   const ICON_PIN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="pin-body" d="M15 4.5l-4 4-4 1.5-1.5 1.5 7 7 1.5-1.5 1.5-4 4-4z"/><path d="M14.5 4l5.5 5.5M9 15l-4.5 4.5"/></svg>`;
-  let pendingOpen = false, pendingBarSig = "", pendingListSig = "", activePinId = "", lastPinTopId = "", flashEntry = { id: "", until: 0 }, jumpSeq = 0, superJumpHiding = false;
+  let flashEntry = { id: "", until: 0 }, jumpSeq = 0, superJumpHiding = false;
   const SUPER_JUMP_DIST = 120;
+  const SUPER_JUMP_DIST_MOBILE = 180;
 
   const SMART_SCROLL_GLIDE_PX = 180;
   const SMART_SCROLL_MAX_SMOOTH_PX = 1400;
@@ -3219,10 +3179,6 @@
       tid = setTimeout(done, 120);
     });
   }
-  // Distance-aware jump scroll: smooth when target is nearby (<= 1.5x viewport & <= 1400px);
-  // for long jumps across rich message histories, teleport instantaneously to ~180px before the
-  // target so the browser never rasterizes hundreds of intermediate bubbles, then perform a
-  // short smooth glide into place on the next animation frame.
   async function smartScrollCollie(sc, targetTop, opts = {}) {
     if (!sc) return "noop";
     const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight);
@@ -3267,7 +3223,7 @@
     return opts.isCanceled?.() ? "canceled" : "teleport-glide";
   }
   let _lastJumpUiKey = "", _prevJumpUnread = 0, _prevJumpShow = false, _jumpNudgeAlt = false;
-  function setSuperJumpVisible(btn, show, sc) {
+  function setSuperJumpVisible(btn, show, sc, opts = {}) {
     if (btn._jumpHideTimer) { clearTimeout(btn._jumpHideTimer); btn._jumpHideTimer = 0; }
     if (show) {
       btn.removeAttribute?.("data-closing");
@@ -3276,7 +3232,7 @@
     }
     const hadFocus = document.activeElement === btn;
     if (btn.hidden && !btn.hasAttribute?.("data-closing")) return;
-    if (prefersReducedMotion() || document.hidden || canTransitionDisplay() || typeof btn.getAnimations !== "function") {
+    if (opts.immediate || prefersReducedMotion() || document.hidden || canTransitionDisplay() || typeof btn.getAnimations !== "function") {
       btn.removeAttribute?.("data-closing");
       btn.hidden = true;
       if (hadFocus) sc?.focus?.({ preventScroll: true });
@@ -3338,9 +3294,14 @@
     const dist = typeof opts.dist === "number" ? opts.dist : (sc.scrollHeight - sc.scrollTop - sc.clientHeight);
     if (dist <= 24) superJumpHiding = false;
     const unreadCount = view === "collie" ? computeUnreadInfo().count : 0;
-    const threshold = unreadCount > 0 ? AT_BOTTOM_PX : SUPER_JUMP_DIST;
+    const baseThreshold = narrow() ? SUPER_JUMP_DIST_MOBILE : SUPER_JUMP_DIST;
+    let target = null;
+    let threshold = baseThreshold;
+    if (view === "collie" && !pendingOpen && !superJumpHiding && unreadCount > 0 && dist > AT_BOTTOM_PX) {
+      target = computeUnreadJumpTarget(sc, $("#super-thread"));
+      if (target && !target.fitsAtBottom) threshold = AT_BOTTOM_PX;
+    }
     const show = view === "collie" && !pendingOpen && !superJumpHiding && dist > threshold;
-    const target = show && unreadCount > 0 ? computeUnreadJumpTarget(sc, $("#super-thread")) : null;
     const stage = show && target?.isStage1 ? "unread-start" : "latest";
     const visibleNow = !btn.hidden && !btn.hasAttribute?.("data-closing");
     const uiKey = `${show ? 1 : 0}|${stage}|${unreadCount}`;
@@ -3394,7 +3355,7 @@
       btn.setAttribute("aria-label", ariaText);
     }
     if (visibleNow !== show) {
-      setSuperJumpVisible(btn, show, sc);
+      setSuperJumpVisible(btn, show, sc, { immediate: !show && pendingOpen });
     }
     if (!show) {
       if (btn._jumpNudgeTimer) { clearTimeout(btn._jumpNudgeTimer); btn._jumpNudgeTimer = 0; }
@@ -3524,290 +3485,66 @@
     }
     return false;
   }
-  function optimisticallyResolved(p, list = chatEntries()) {
-    const id = typeof p === "string" ? p : p?.id;
-    if (!id) return false;
-    if (dismissedLocal.has(id)) return true;
-    if (!pendingSays.length) return false;
-    if (optimisticallyReceded(id, list)) return true;
-    return pendingSays.some((m) => userReplyResolvesEntry(m, typeof p === "object" && p ? p : id, list));
-  }
-  function activePending() {
-    const list = sup.pending || [];
-    if (!list.length) return [];
-    const entries = pendingSays.length ? chatEntries() : sup.entries;
-    return list.filter((p) => p?.id && !optimisticallyResolved(p, entries));
-  }
-  function clientPinSummary(e) {
-    if (!e) return "";
-    let t = String(e.text || "");
-    if (e.role === "user") {
-      const split = splitUserAttachmentBlock(t);
-      t = split.paths.length ? (split.body.trim() + " 📎").trim() : split.body;
-    }
-    return plainLine(t.replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")).slice(0, 120) || plainLine(t).slice(0, 120);
-  }
-  function activePinned() {
-    const base = (sup.pinned || []).filter((p) => p?.id && pinnedLocal.get(p.id)?.pinned !== false);
-    const have = new Set(base.map((p) => p.id));
-    const added = [];
-    for (const [id, loc] of pinnedLocal) {
-      if (loc.pinned && !have.has(id) && loc.item) added.push(loc.item);
-    }
-    return added.length ? [...base, ...added] : base;
-  }
-  const pinDisplaySummary = (p) => { const yc = tx("common.youColon", "你："); return (p.role === "user" && p.summary && !p.summary.startsWith(yc) && !p.summary.startsWith("你：") ? yc + p.summary : p.summary || ""); };
-  async function togglePin(id, forceVal) {
-    if (!id) return;
-    const cur = activePinned().some((p) => p.id === id);
-    const next = typeof forceVal === "boolean" ? forceVal : !cur;
-    if (next === cur) return;
-    const e = chatEntries().find((x) => x.id === id);
-    pinnedLocal.set(id, {
-      pinned: next,
-      item: next ? { id, at: e?.at || new Date().toISOString(), role: e?.role || "collie", summary: clientPinSummary(e) } : null,
-    });
-    if (view === "collie") renderSuper();
-    try {
-      await api("/api/super/pin", { body: { id, pinned: next } });
-    } catch (err) {
-      pinnedLocal.delete(id);
-      if (view === "collie") renderSuper();
-      toast(err.message, "attn");
-    }
-  }
-  function pendingItemMeta(p, entries = chatEntries(), threadInfo = null, byId = null) {
-    if (!p) return { topic: "", kind: "check", actionLabel: tx("collie.todoCue", "待处理") };
-    const e = (p.id && byId?.get(p.id)) || (p.id && (entries || []).find((x) => x?.id === p.id)) || null;
-    let topic = cleanTopicText(e?.topic);
-    if (!topic && p.id && threadInfo) {
-      const rootId = threadInfo.allMsgToRoot?.get(p.id) || threadInfo.msgToRoot?.get(p.id) || "";
-      const th = rootId ? (threadInfo.allThreads?.get(rootId) || threadInfo.threads?.get(rootId) || null) : null;
-      topic = cleanTopicText(th?.topic);
-    }
-    if (!topic && e) {
-      const wName = typeof e.re?.worker === "string" ? e.re.worker.trim() : "";
-      if (wName) {
-        const w = (sup.workers || []).find((x) => x?.name === wName && cleanTopicText(x.topic));
-        if (w) topic = cleanTopicText(w.topic);
-      }
-      if (!topic && e.re?.entry && byId) {
-        let cur = byId.get(e.re.entry);
-        for (let step = 0; step < 64 && cur && !topic; step++) {
-          topic = cleanTopicText(cur.topic);
-          cur = cur.re?.entry ? byId.get(cur.re.entry) : null;
-        }
-      }
-    }
-    const hasOpts = (Array.isArray(p.options) && p.options.some((o) => typeof o === "string" && o.trim()))
-      || (e ? entryConfirmOptions(e).length > 0 : false);
-    const kind = hasOpts ? "opt" : "check";
-    const actionLabel = kind === "opt"
-      ? tx("collie.needsDecision", "待拍板")
-      : tx("collie.todoCue", "待处理");
-    return { topic, kind, actionLabel };
-  }
-  function renderPendingBar(opts = {}) {
-    const wrap = $("#pending-wrap"), bar = $("#pending-bar"), listEl = $("#pending-list");
-    if (!wrap) return;
-    const pend = activePending(), pinsAll = activePinned();
-    const pendIds = new Set(pend.map((p) => p.id));
-    const pinIds = new Set(pinsAll.map((p) => p.id));
-    const pinsOnly = pinsAll.filter((p) => !pendIds.has(p.id));
-    const total = pend.length + pinsOnly.length;
-    if (total < 2) pendingOpen = false;
-    if (!total) {
-      wrap.hidden = true;
-      wrap.classList.remove("open", "pin-only");
-      listEl.hidden = true;
-      pendingBarSig = pendingListSig = "";
-      activePinId = lastPinTopId = "";
-      if (!opts.skipJump) updateSuperJump();
-      return;
-    }
-    wrap.hidden = false;
-    wrap.classList.toggle("open", pendingOpen);
-    wrap.classList.toggle("pin-only", pend.length === 0);
-    const P = pend.length, M = pinsAll.length;
-    const lastPend = P ? pend[P - 1] : null;
-    const latestPin = M ? pinsAll[M - 1] : null;
-    const latestPinId = latestPin?.id || "";
-    if (latestPinId && latestPinId !== lastPinTopId) {
-      activePinId = latestPinId;
-      lastPinTopId = latestPinId;
-    } else if (!latestPinId) {
-      activePinId = lastPinTopId = "";
-    }
-    const shownPin = (activePinId && pinsAll.find((p) => p.id === activePinId)) || latestPin;
-    if (shownPin && shownPin.id !== activePinId) activePinId = shownPin.id;
-    const activeItem = lastPend || shownPin;
-    const sum = lastPend ? lastPend.summary : pinDisplaySummary(shownPin);
-    const activeBothPin = !!(lastPend && pinIds.has(lastPend.id));
-    const entries = P ? chatEntries() : [];
-    const byId = P ? new Map(entries.filter((x) => x?.id).map((x) => [x.id, x])) : null;
-    const threadInfo = P ? computeReplyThreads(entries) : null;
-    const activeMeta = lastPend ? pendingItemMeta(lastPend, entries, threadInfo, byId) : null;
-    const barSig = `${curLang()}:${total}:${P}:${M}:${activeItem?.id || ""}:${activeBothPin ? 1 : 0}:${activeMeta?.topic || ""}:${activeMeta?.kind || ""}:${sum}`;
-    if (barSig !== pendingBarSig) {
-      pendingBarSig = barSig;
-      let mainInner = "";
-      let mainTitle = sum;
-      if (P) {
-        const pinHtml = activeBothPin ? `<span class="pending-both-pin" title="${esc(tx("collie.pinned", "已钉住"))}" aria-hidden="true">${ICON_PIN}</span>` : "";
-        if (activeMeta?.topic) {
-          mainTitle = sum ? `${activeMeta.topic} · ${activeMeta.actionLabel} — ${sum}` : `${activeMeta.topic} · ${activeMeta.actionLabel}`;
-          mainInner = `<span class="pending-dot" aria-hidden="true"></span>${pinHtml}<span class="pending-topic">${esc(activeMeta.topic)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-${activeMeta.kind}">${esc(activeMeta.actionLabel)}</span>`;
-        } else {
-          mainInner = `<span class="pending-dot" aria-hidden="true"></span>${pinHtml}<span class="pending-label">${esc(tx("collie.pending", "待处理"))}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(sum)}</span>`;
-        }
-      } else {
-        mainInner = `<span class="pending-pin-ico" aria-hidden="true">${ICON_PIN}</span><span class="visually-hidden">${esc(tx("collie.pinnedColon", "已钉住："))}</span><span class="pending-sum">${esc(sum)}</span>`;
-      }
-      const mainBtn = `<button type="button" class="pending-main" data-goto-pending="${esc(activeItem.id)}" title="${esc(mainTitle)}">${mainInner}</button>`;
-      if (total === 1) {
-        const xBtn = lastPend
-          ? `<button type="button" class="pending-done" data-dismiss="${esc(activeItem.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>`
-          : `<button type="button" class="pending-x" data-unpin="${esc(activeItem.id)}" title="${esc(tx("collie.unpin", "取消钉住"))}" aria-label="${esc(tx("collie.unpin", "取消钉住"))}">${ICON_X}</button>`;
-        bar.innerHTML = `${mainBtn}${xBtn}`;
-      } else {
-        const moreTitle = P && M
-          ? tx("collie.viewAllPendingPin", "查看全部 {p} 条待处理与 {m} 条已钉住消息", { p: P, m: M })
-          : P
-            ? tx("collie.viewAllPending", "查看全部 {p} 条待处理消息", { p: P })
-            : tx("collie.viewAllPin", "查看全部 {m} 条已钉住消息", { m: M });
-        const moreAria = P && M
-          ? tx("collie.expandAllPendingPin", "展开全部 {p} 条待处理与 {m} 条已钉住消息", { p: P, m: M })
-          : P
-            ? tx("collie.expandAllPending", "展开全部 {p} 条待处理消息", { p: P })
-            : tx("collie.expandAllPin", "展开全部 {m} 条已钉住消息", { m: M });
-        const dismissAllBtn = P >= 2
-          ? `<button type="button" class="pending-dismiss-all" data-dismiss-all title="${esc(tx("collie.dismissAllTitle", "略过全部 {n} 条待处理", { n: P }))}" aria-label="${esc(tx("collie.dismissAllAria", "全部略过（{n} 条待处理）", { n: P }))}">${esc(tx("collie.dismissAll", "全部略过"))}</button>`
-          : "";
-        bar.innerHTML = `${mainBtn}<button type="button" class="pending-more" data-toggle-pending aria-expanded="${pendingOpen}" aria-controls="pending-list" title="${esc(moreTitle)}" aria-label="${esc(moreAria)}"><span class="pending-count">${total}</span><svg class="pending-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14l5-5 5 5"/></svg></button>${dismissAllBtn}`;
-      }
-    } else {
-      bar.querySelector("[data-toggle-pending]")?.setAttribute("aria-expanded", String(pendingOpen));
-    }
-    if (total >= 2 && pendingOpen) {
-      const pendMetaList = pend.map((p) => pendingItemMeta(p, entries, threadInfo, byId));
-      const listSig = JSON.stringify([
-        curLang(),
-        P ? "" : (shownPin?.id || ""),
-        pend.map((p, i) => [p.id, p.summary, p.at, pinIds.has(p.id) ? 1 : 0, pendMetaList[i].topic, pendMetaList[i].kind]),
-        pinsOnly.map((p) => [p.id, p.summary, p.at, p.role]),
-      ]);
-      if (listSig !== pendingListSig) {
-        pendingListSig = listSig;
-        const pendRows = [...pend].map((p, i) => ({ p, meta: pendMetaList[i] })).reverse().map(({ p, meta }) => {
-          const pinHtml = pinIds.has(p.id) ? `<span class="pending-both-pin" title="${esc(tx("collie.pinned", "已钉住"))}" aria-hidden="true">${ICON_PIN}</span>` : "";
-          const rowTitle = meta.topic
-            ? (p.summary ? `${meta.topic} · ${meta.actionLabel} — ${p.summary}` : `${meta.topic} · ${meta.actionLabel}`)
-            : p.summary;
-          const bodyHtml = meta.topic
-            ? `<span class="pending-topic-group"><span class="pending-topic">${esc(meta.topic)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-${meta.kind}">${esc(meta.actionLabel)}</span></span>`
-            : `<span class="pending-sum">${esc(p.summary)}</span>`;
-          return `<div class="pending-item">
-          <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" title="${esc(rowTitle)}">
-            <span class="pending-dot" aria-hidden="true"></span>${pinHtml}${bodyHtml}<span class="pending-time">${esc(sepTime(p.at))}</span>
-          </button><button type="button" class="pending-done" data-dismiss="${esc(p.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>
-        </div>`;
-        });
-        const pinRows = [...pinsOnly].reverse().map((p) => {
-          const ps = pinDisplaySummary(p);
-          const isCur = !P && shownPin && p.id === shownPin.id;
-          return `<div class="pending-item is-pin${isCur ? " is-active" : ""}">
-          <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" data-pick-pin="${esc(p.id)}" title="${esc(ps)}">
-            <span class="pending-pin-ico" aria-hidden="true">${ICON_PIN}</span><span class="pending-sum">${esc(ps)}</span><span class="pending-time">${esc(sepTime(p.at))}</span>
-          </button><button type="button" class="pending-x" data-unpin="${esc(p.id)}" title="${esc(tx("collie.unpin", "取消钉住"))}" aria-label="${esc(tx("collie.unpin", "取消钉住"))}">${ICON_X}</button>
-        </div>`;
-        });
-        const sep = pendRows.length && pinRows.length ? `<div class="pending-list-sep" role="separator"></div>` : "";
-        listEl.innerHTML = `${pendRows.join("")}${sep}${pinRows.join("")}`;
-      }
-      listEl.hidden = false;
-    } else {
-      listEl.hidden = true;
-      if (pendingListSig !== "") {
-        listEl.innerHTML = "";
-        pendingListSig = "";
-      }
-    }
-    if (!opts.skipJump) updateSuperJump();
-  }
-  async function dismissPending(id, opts = null) {
-    if (!id || dismissedLocal.has(id)) return;
-    const sc = view === "collie" ? viewScroller("collie") : null;
-    let keepSnap = null;
-    if (sc && !activeThreadRoot && !isCollieNearBottom(sc)) {
-      cancelCollieLayoutLock();
-      cancelInitialAnchor();
-      activeCollieRestore = null;
-      unreadAnchorApplied = true;
-      keepSnap = captureEntryAnchor(sc, id) || captureColliePos(sc);
-      if (keepSnap) keepSnap.atBottom = false;
-    }
-    dismissedLocal.add(id);
-    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
-    if (replyTo?.entry === id) setReply(null);
-    renderSide();
-    if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
-    else if (activeThreadRoot) syncThreadDrawer();
-    try {
-      if (opts?.keepalive) await api("/api/super/dismiss", { body: { id }, keepalive: true });
-      else await api("/api/super/dismiss", { body: { id } });
-    } catch (err) {
-      dismissedLocal.delete(id);
-      renderSide();
-      if (view === "collie") renderSuper();
-      else if (activeThreadRoot) syncThreadDrawer();
-      if (!opts?.silent) toast(err.message, "attn");
-    }
-  }
-  let dismissAllBusy = false;
-  async function dismissAllPending() {
-    if (dismissAllBusy) return;
-    const targets = activePending().map((p) => p.id).filter((id) => id && !dismissedLocal.has(id));
-    if (!targets.length) return;
-    dismissAllBusy = true;
-    const sc = view === "collie" ? viewScroller("collie") : null;
-    let keepSnap = null;
-    if (sc && !activeThreadRoot && !isCollieNearBottom(sc)) {
-      cancelCollieLayoutLock();
-      cancelInitialAnchor();
-      activeCollieRestore = null;
-      unreadAnchorApplied = true;
-      keepSnap = captureColliePos(sc);
-      if (keepSnap) keepSnap.atBottom = false;
-    }
-    const added = [];
-    for (const id of targets) {
-      dismissedLocal.add(id);
-      markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
-      added.push(id);
-      if (replyTo?.entry === id) setReply(null);
-      if (openInlineDecisionId === id) {
-        openInlineDecisionId = null;
-        lastInlineFocusMeta = null;
-      }
-    }
-    pendingOpen = false;
-    renderSide();
-    if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
-    try {
-      await api("/api/super/dismiss-all", { body: { thread: "chat:main" } });
-    } catch (err) {
-      for (const id of added) dismissedLocal.delete(id);
-      renderSide();
-      if (view === "collie") renderSuper();
-      toast(err.message, "attn");
-    } finally {
-      dismissAllBusy = false;
-    }
-  }
 
   // Older chat, loaded a page at a time when you ask: the hub only sends the
-  // latest 200 lines. olderMore: whether there is more before that.
+  // latest 60 lines. olderMore: whether there is more before that.
   let older = [], olderMore = null, olderBusy = false, olderBgFetch = false, olderShowRow = false, olderRowTimer = 0, superScrollRAF = 0;
+  const OLDER_TRIM_THRESHOLD = 250;
+  const OLDER_TRIM_KEEP = 60;
+  let olderTrimTimer = 0;
+  function cancelOlderTrimTimer() {
+    if (olderTrimTimer) { clearTimeout(olderTrimTimer); olderTrimTimer = 0; }
+  }
+  function canTrimOlderAtBottom(sc = $("#super-thread")?.parentElement) {
+    if (!older.length || view !== "collie" || !sc || !sc.isConnected || sc.clientHeight <= 0) return false;
+    if (olderBusy || activeJump || flashEntry.until > Date.now() || collieLayoutLock || collieInitialAnchor) return false;
+    if (activeCollieRestore && performance.now() < activeCollieRestore.until) return false;
+    if (collieScrolling || collieRevealScrollActive || activeThreadRoot || openInlineDecisionId || superSearchOpen) return false;
+    if (vvTransitioning || isKbFlipActive() || superComposing) return false;
+    if (!isCollieNearBottom(sc)) return false;
+    if (sessionUnreadMarkerId && older.some((e) => e?.id === sessionUnreadMarkerId) && computeUnreadInfo().count > 0) return false;
+    return true;
+  }
+  function maybeTrimOlderAtBottom(sc = $("#super-thread")?.parentElement) {
+    cancelOlderTrimTimer();
+    if (!canTrimOlderAtBottom(sc)) return false;
+    const supArr = sup.entries || [];
+    const have = new Set();
+    for (let i = 0; i < supArr.length; i++) if (supArr[i]?.id) have.add(supArr[i].id);
+    const oldUnique = older.filter((e) => e?.id && !have.has(e.id));
+    if (oldUnique.length + supArr.length <= OLDER_TRIM_THRESHOLD) return false;
+    const keepOlder = Math.max(0, OLDER_TRIM_KEEP - supArr.length);
+    if (oldUnique.length - keepOlder <= 0) return false;
+    const distBefore = Math.max(0, sc.scrollHeight - sc.scrollTop - sc.clientHeight);
+    const fromBottomBefore = sc.scrollHeight - sc.scrollTop;
+    const wasStick = collieStickBottom;
+    older = keepOlder > 0 ? oldUnique.slice(oldUnique.length - keepOlder) : [];
+    olderMore = true;
+    _chatEntriesCache = null;
+    _lastRenderedSuperEntries = null;
+    tdRootFetchTried.clear();
+    if (distBefore <= 1) {
+      renderSuper({ noEnterAnim: true });
+    } else {
+      renderSuper({
+        noEnterAnim: true,
+        once: true,
+        restore: { atBottom: false, useFromBottom: true, fromBottom: fromBottomBefore, scrollTop: sc.scrollTop },
+      });
+      if (wasStick) setCollieBottomStick(true);
+    }
+    captureViewScroll("collie", null, navCur);
+    syncCollieResizeBaseline();
+    return true;
+  }
+  function scheduleOlderTrimAtBottom(sc = $("#super-thread")?.parentElement, delayMs = 320) {
+    cancelOlderTrimTimer();
+    if (!older.length) return;
+    olderTrimTimer = setTimeout(() => {
+      olderTrimTimer = 0;
+      maybeTrimOlderAtBottom(sc);
+    }, delayMs);
+  }
   let _chatEntriesCache = null;
   let _lastRenderedSuperEntries = null;
   function findChatEntryById(id) {
@@ -3853,10 +3590,6 @@
           continue;
         }
       }
-      // Fallback for older hubs or mocks that do not echo client_msg_id on Entry:
-      // reconcile strictly newer server user entries with matching text and re.entry
-      // so SSE arriving ahead of the POST /api/super/say response never renders a
-      // duplicate optimistic bubble (which would momentarily flash a redundant quote bar).
       if (pendingSays.length) {
         for (let i = 0; i < pendingSays.length; i++) {
           const m = pendingSays[i];
@@ -3913,6 +3646,7 @@
     renderSuper(snap ? { restore: snap, once: true } : undefined);
   }
   async function loadOlder(keepPos = true, untilId = "") {
+    cancelOlderTrimTimer();
     const first = chatEntries().find((e) => e.id);
     if (olderBusy || !first) return false;
     const scroller = $("#super-thread")?.parentElement || null;
@@ -3923,9 +3657,6 @@
     clearTimeout(olderRowTimer);
     olderRowTimer = 0;
     if (!bgFetch) {
-      // Only show the top "加载中…" row if a slow fetch is still pending when
-      // the user is actually at the top edge; silent prefetching above the
-      // viewport avoids an unnecessary mid-scroll DOM shift and scrollTop write.
       olderRowTimer = setTimeout(() => {
         olderRowTimer = 0;
         showOlderRowIfAtTop(keepPos);
@@ -3956,9 +3687,6 @@
     if (!added && !hadRow) {
       return false;
     }
-    // Capture a FRESH scroll anchor right before prepending so any upward scroll
-    // that happened during the async fetch is preserved with 0px rebound, and
-    // apply it once synchronously without arming the 340ms activeCollieRestore lock.
     const finalSnap = keepPos && scroller
       ? (collieLayoutLock?.snap || { ...captureColliePos(scroller), useFromBottom: true })
       : null;
@@ -3976,7 +3704,7 @@
   function clearJumpFlashes() {
     if (flashClearTimer) { clearTimeout(flashClearTimer); flashClearTimer = 0; }
     if (typeof document?.querySelectorAll !== "function") return;
-    for (const el of document.querySelectorAll("#v-collie .msg.flash, #v-collie .event.flash, #v-collie .inplace-receipt.flash, #v-collie .reply-receipt.flash")) {
+    for (const el of document.querySelectorAll("#v-collie .msg.flash, #v-collie .event.flash, #v-collie .inplace-receipt.flash, #v-collie .reply-receipt.flash, #v-collie .rf-row.flash")) {
       el.classList.remove("flash");
     }
   }
@@ -4220,8 +3948,12 @@
     while (cur && !seen.has(cur)) {
       seen.add(cur);
       const ent = byId.get(cur);
-      if (!ent || !ent.in_place || !ent.re?.entry) return cur;
-      cur = ent.re.entry;
+      if (!ent) return cur;
+      if (ent.in_place && ent.re?.entry) {
+        cur = ent.re.entry;
+        continue;
+      }
+      return cur;
     }
     return id;
   }
@@ -4231,6 +3963,7 @@
     let targetId = resolveVisibleEntryId(opts?.targetId || rawId);
     if (!targetId) return;
     const seq = ++jumpSeq;
+    cancelOlderTrimTimer();
     cancelActiveJump();
     cancelCollieLayoutLock();
     cancelInitialAnchor();
@@ -4362,6 +4095,7 @@
   async function jumpToWorkerEvent(worker, beforeId, opts) {
     if (!worker) return;
     const seq = ++jumpSeq;
+    cancelOlderTrimTimer();
     cancelActiveJump();
     cancelCollieLayoutLock();
     cancelInitialAnchor();

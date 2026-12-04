@@ -303,7 +303,8 @@ const runRow1 = rowOf(liveHtml1, "w13:p1");
 assert.ok(runRow1.includes('class="dot working"'), "running row keeps existing working dot");
 assert.ok(!rowHasClass(runRow1, "is-blocked") && !rowHasClass(runRow1, "is-unread") && !rowHasClass(runRow1, "is-read-done"),
   "running row carries no herd state class");
-assert.equal(getEl("#live-count").textContent, "1/2 在跑 · 2 等你", "live-count joins busy ratio and blocked suffix");
+assert.equal(getEl("#live-count").textContent, "1/4 在跑", "A1: live-count drops duplicate 等你 suffix and keeps working ratio");
+assert.equal(getEl("#nav-pending").textContent, "2", "A1: sidebar Collie capsule shows unified blocked count");
 
 // Viewing the fresh done pane persists its signature -> row settles to read-done.
 const doneAgent = herdAgents.find((a) => a.pane_id === "w12:p1");
@@ -409,7 +410,8 @@ T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: [{ nam
 T.renderSide();
 const enBlockedRow = rowOf(getEl("#live-list").innerHTML, "w99:p1");
 assert.ok(rowHasClass(enBlockedRow, "is-blocked") && enBlockedRow.includes("Needs you"), "en blocked cue renders: " + enBlockedRow);
-assert.ok(getEl("#live-count").textContent.includes("1 need you"), "en live-count blocked suffix");
+assert.ok(!getEl("#live-count").textContent.includes("need you"), "A1: en live-count drops duplicate need you suffix");
+assert.equal(getEl("#nav-pending").textContent, "1", "A1: en sidebar Collie capsule reflects unified blocked count");
 
 // Re-expand in env A so the shared localStorage carries extAll=true again
 // (the EN compact-label click above persisted false), then simulate a reload

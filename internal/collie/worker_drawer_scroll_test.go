@@ -629,6 +629,9 @@ function makeTurnMsgs(start, count) {
   const replyTopAfter = replyNodeB.getBoundingClientRect().top - wd.getBoundingClientRect().top;
   assert.ok(Math.abs(capTopAfter - capTopBefore) <= 1, "0px drift on capsule inside single coarse turn, got " + (capTopAfter - capTopBefore));
   assert.ok(Math.abs(replyTopAfter - replyTopBefore) <= 1, "0px drift on reply inside single coarse turn, got " + (replyTopAfter - replyTopBefore));
+  assert.equal(coarseNode.children[0].classList.contains("is-earlier-entering"), true, "newly prepended segment inside single coarse turn receives .is-earlier-entering");
+  assert.equal(capNodeA.classList.contains("is-earlier-entering"), false, "surviving capsule A does NOT replay .is-earlier-entering");
+  assert.equal(replyNodeB.classList.contains("is-earlier-entering"), false, "surviving reply B does NOT replay .is-earlier-entering");
   advanceTimers(1200);
 
   // ─── Test 3b: Single coarse turn prepend with older preceding turns (old.length === 1 && blocks.length > 1) + startST === 0 without earlier-row ───

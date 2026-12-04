@@ -2,10 +2,6 @@
 (() => {
   "use strict";
 
-  // #t16637: the inline boot watchdog in index.html arms a 3.5s timer that
-  // surfaces a reload prompt when /app.js never executes (hub restart / network
-  // switch mid-load). The bundle running at all means the white-screen failure
-  // mode is over, so disarm it immediately — before any async boot work.
   try { window.__collieBootWatchdog?.cancel?.(); } catch {}
 
   const $ = (s, el = document) => el.querySelector(s);
@@ -40,12 +36,6 @@
   }
   rebuildTimeFormatters();
 
-  // ───────────────────────────── custom assistant identity (#t17083 / #t17085)
-  // Restrained nickname + avatar for the local Collie. The server is the
-  // security boundary: only data: URLs with png/jpeg/webp MIME, strict
-  // base64 and a 64 KiB decoded cap (plus magic-byte sniffing) are accepted.
-  // The client pre-crops a center square to 128×128 and compresses to
-  // <=48 KiB so the stored payload and every Pals wire copy stay tiny.
   const COLLIE_DEFAULT_ICON_HTML = '<img src="icon.svg" alt="">';
   const IDENTITY_AVATAR_PX = 128;
   const IDENTITY_AVATAR_MAX_BYTES = 48 * 1024;
@@ -93,9 +83,6 @@
   function avatarIsBitmapSrc(src) {
     return /^data:image\/(?:png|jpeg|webp);base64,/i.test(String(src || ""));
   }
-  // Raster photo source: canonical data URL in the real hub, or a relative
-  // avatar fixture shipped by the static Pages demo. Both must opt out of the
-  // legacy monochrome icon invert in dark mode.
   function avatarIsRasterSrc(src) {
     return avatarIsBitmapSrc(src) || IDENTITY_DEMO_AVATAR_RE.test(String(src || ""));
   }
@@ -132,10 +119,6 @@
   function peerAvatarSpanHTML(p) {
     return `<span class="pm-peer-av">${peerAvatarImgHTML(p, p && p.name)}</span>`;
   }
-  // Chat-row avatar for a Collie-role entry. Inbound pal letters are stored as
-  // peer-note entries with ref "peer:<peerID>:<topic>"; those rows carry the
-  // *sender pal's* synced avatar (default mark when absent). Everything else
-  // (normal Collie replies, thinking-adjacent rows) uses the local identity.
   function collieRowAvatarHTML(e) {
     const ref = String(e && e.ref || "");
     if (e && e.tone === "peer-note") {
@@ -331,13 +314,6 @@
   function patchPeerCardAvatar() {
     const box = $("#peer-card-av");
     if (!box) return;
-    // The Collie 名片 is this Hub's own card, so its mark is the live local
-    // assistant identity: identityProfile is applied synchronously from every
-    // identity GET/POST (boot load, save, reset). Do NOT resolve it from the
-    // async peers caches (peerHubAvatarSrc / intModalDraft.data.hub_avatar):
-    // after a reset those can be cleared while a previously opened modal's
-    // draft still carries the old data URL, and the `||` chain would
-    // resurrect the stale custom avatar on reopen.
     box.innerHTML = collieAvatarImgHTML();
   }
   // Repaint every surface that shows the Collie name/mark after an identity
@@ -352,9 +328,6 @@
       if (prev) prev.innerHTML = identityPreviewImgHTML();
     } catch {}
     try {
-      // The sidebar "和 Collie 对话" entry icon is the assistant's own mark
-      // (a chat-entry surface, unlike the excluded top product brand logo),
-      // so it follows the custom nickname/avatar like the chat rows do.
       const navIco = $("#nav-collie .nav-ico");
       if (navIco) navIco.innerHTML = collieAvatarImgHTML();
     } catch {}
@@ -591,11 +564,6 @@
     bar.onclick = () => location.reload();
     document.body.append(bar);
   }
-  // ───────────────────────────── other hubs
-  // Hubs on networks that can't reach each other (a devbox, a cloud
-  // computer, a Mac mini at home) can all be reached from this browser.
-  // Their sessions join this sidebar with every id tagged "!<key>"; any
-  // request that names a tagged id goes straight to that hub, with its token.
   let hubs = [];              // [{ key, name, url, token }], kept on this hub
   const remote = new Map();   // key -> { state, ext, hist, online, es }
   const tagged = (v, k) => (v || "") + "!" + k;
@@ -676,11 +644,12 @@
     userScrolledSinceCacheHydrate = false;
     collieUserGestureSinceHydrate = false;
     cachedUnreadFirstId = "";
-    sup = { router: { status: "asleep" }, entries: [], workers: [], pending: [], pinned: [], queued: 0 };
+    sup = { router: { status: "asleep" }, entries: [], workers: [], pending: [], topics: [], queued: 0 };
     localState = { ok: false, agents: [], shells: [] };
     state = localState;
     older = [];
     olderMore = null;
+    cancelOlderTrimTimer();
     _lastRenderedSuperEntries = null;
     superBodyKey = "";
     superSig = "";
@@ -813,6 +782,7 @@
         headers, body: r.body,
         credentials: r.hub ? "omit" : "same-origin",
         ...(opts.keepalive ? { keepalive: true } : {}),
+        ...(opts.priority ? { priority: opts.priority } : {}),
         signal,
       });
     } catch (err) {
@@ -896,10 +866,6 @@
     return new EventSource(r.url + (r.url.includes("?") ? "&" : "?") + "access_token=" + encodeURIComponent(r.hub.token));
   }
   const paneURL = (id, rest) => `/api/panes/${encodeURIComponent(id)}/${rest}`;
-  // ───────────────────────────── pickers
-  // Every <select> keeps its value (forms read it as before) but shows a quiet
-  // button and a menu that matches the app; on a phone the menu is a sheet.
-  // Options may carry data-glyph (agent icon), data-dot (status) and data-sub.
   const hasNativePopover = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
   function initManualPopover(el) {
     if (hasNativePopover && el && typeof el.setAttribute === "function") {
@@ -928,9 +894,6 @@
     }
     el.hidden = true;
   }
-  // Mount overlays inside any open modal <dialog> (so they stay non-inert) while
-  // promoting them into the browser Top Layer via popover="manual" so ancestor
-  // transforms, containment, or overflow:hidden never offset or clip them.
   function syncOverlayLayer(pop, back, { showPop, showBack, host }) {
     const targetHost = host || document.body;
     if (showPop) {
@@ -1018,98 +981,12 @@
   let pickOpen = null;
   const optIcon = (o) => o.dataset.glyph ? `<span class="pi">${GLYPHS[o.dataset.glyph] || ""}</span>`
     : o.dataset.dot ? `<span class="pi"><span class="dot ${esc(o.dataset.dot)}"></span></span>` : "";
-  function pickShouldUseSeg(sel) {
-    const maxSeg = Number(sel?.dataset?.segMax) || 0;
-    if (maxSeg < 2 || sel?.dataset?.loading === "1") return false;
-    const opts = Array.from(sel.options || []);
-    if (opts.length < 2 || opts.length > maxSeg) return false;
-    if (opts.some((o) => o.value === "__custom")) return false;
-    return true;
-  }
-  function ensureAutoSeg(sel, b) {
-    if (sel._seg) return sel._seg;
-    const seg = document.createElement("div");
-    seg.className = "auto-seg";
-    seg.setAttribute("role", "radiogroup");
-    const lbl = sel.dataset?.title || sel.title || sel.getAttribute?.("aria-label") || "";
-    if (lbl) seg.setAttribute("aria-label", lbl);
-    seg.addEventListener("click", (e) => {
-      const btn = e.target?.closest?.(".auto-seg-btn");
-      if (!btn || btn.disabled || sel.disabled) return;
-      const v = btn.dataset.v ?? "";
-      if (sel.value === v) return;
-      sel.value = v;
-      syncPick(sel);
-      sel.dispatchEvent(new Event("input", { bubbles: true }));
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    seg.addEventListener("keydown", (e) => {
-      const btns = [...(seg.querySelectorAll?.(".auto-seg-btn:not([disabled])") || [])];
-      if (!btns.length) return;
-      const cur = btns.indexOf(document.activeElement);
-      let next = -1;
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (cur + 1 + btns.length) % btns.length;
-      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (cur - 1 + btns.length) % btns.length;
-      else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = btns.length - 1;
-      if (next < 0) return;
-      e.preventDefault();
-      const target = btns[next];
-      target.focus?.({ preventScroll: true });
-      const v = target.dataset.v ?? "";
-      if (sel.value !== v) {
-        sel.value = v;
-        syncPick(sel);
-        sel.dispatchEvent(new Event("input", { bubbles: true }));
-        sel.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-    });
-    sel._seg = seg;
-    if (typeof b.after === "function") b.after(seg);
-    return seg;
-  }
   function syncPick(sel) {
     const b = sel._pick;
     if (!b) return;
     const o = sel.selectedOptions?.[0];
     b.querySelector(".pv").innerHTML = o ? optIcon(o) + `<span class="pt">${esc(o.dataset?.short || o.textContent)}</span>` : "";
     b.disabled = sel.disabled;
-    const useSeg = pickShouldUseSeg(sel);
-    if (useSeg) {
-      if (pickOpen === sel) closePick();
-      b.hidden = true;
-      const seg = ensureAutoSeg(sel, b);
-      seg.hidden = !!sel.hidden;
-      const opts = Array.from(sel.options || []);
-      const curVal = sel.value;
-      const optSig = opts.map((opt) => `${opt.value}\x1f${opt.dataset?.short || opt.textContent}\x1f${opt.disabled ? 1 : 0}`).join("\x1e");
-      if (seg._optSig !== optSig) {
-        seg._optSig = optSig;
-        const hasMatch = opts.some((opt) => opt.value === curVal);
-        seg.innerHTML = opts.map((opt, idx) => {
-          const on = opt.value === curVal;
-          const dis = !!(sel.disabled || opt.disabled);
-          const text = opt.dataset?.short || opt.textContent;
-          return `<button type="button" class="auto-seg-btn${on ? " is-on" : ""}" role="radio" data-v="${esc(opt.value)}" aria-checked="${on ? "true" : "false"}" tabindex="${on || (!hasMatch && idx === 0) ? "0" : "-1"}"${dis ? " disabled" : ""}>${esc(text)}</button>`;
-        }).join("");
-      } else {
-        let anyChecked = false;
-        const btns = [...(seg.querySelectorAll?.(".auto-seg-btn") || [])];
-        for (let i = 0; i < btns.length; i++) {
-          const btn = btns[i];
-          const opt = opts[i];
-          const on = (btn.dataset.v ?? "") === curVal;
-          if (on) anyChecked = true;
-          btn.classList.toggle("is-on", on);
-          btn.setAttribute("aria-checked", on ? "true" : "false");
-          btn.tabIndex = on ? 0 : -1;
-          btn.disabled = !!(sel.disabled || opt?.disabled);
-        }
-        if (!anyChecked && btns[0]) btns[0].tabIndex = 0;
-      }
-      return;
-    }
-    if (sel._seg) sel._seg.hidden = true;
     b.hidden = sel.hidden;
   }
   function enhance(sel) {
@@ -1120,21 +997,13 @@
     if (sel.title) b.title = sel.title;
     b.setAttribute("aria-haspopup", "listbox");
     b.setAttribute("aria-expanded", "false");
-    b.innerHTML = sel.dataset.pick === "chip"
-      ? `<span class="pv"></span><svg class="pc" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg>`
-      : `<span class="pv"></span><svg class="pc pc-ud" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.25 6.25L8 3.5l2.75 2.75M5.25 9.75L8 12.5l2.75-2.75"/></svg>`;
+    b.innerHTML = `<span class="pv"></span><svg class="pc" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>`;
     sel._pick = b;
     sel.classList.add("picked");
     sel.tabIndex = -1;
     sel.setAttribute("aria-hidden", "true");
     sel.after(b);
-    sel.addEventListener("focus", () => {
-      if (sel._seg && !sel._seg.hidden) {
-        (sel._seg.querySelector?.('.auto-seg-btn[aria-checked="true"]') || sel._seg.querySelector?.(".auto-seg-btn"))?.focus?.({ preventScroll: true });
-      } else {
-        b.focus({ preventScroll: true });
-      }
-    });
+    sel.addEventListener("focus", () => b.focus({ preventScroll: true }));
     b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); pickOpen === sel ? closePick() : openPick(sel); });
     b.addEventListener("keydown", (e) => {
       if ((e.key === "ArrowDown" || e.key === "ArrowUp") && pickOpen !== sel) { e.preventDefault(); openPick(sel); }
@@ -2323,15 +2192,14 @@
   let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0 };
   let prevStatus = new Map();
   let prevAskVisible = new Map();
+  let prevNotifyKind = new Map();
+  let prevWorkerPanes = new Set();
   function isAgentAskVisible(a) {
     return !!(a && a.status === "blocked" && !a.ask_silenced);
   }
   let view = null;     // "collie" | "auto" | "pane" | null
   let current = null;  // pane id when view === "pane"
 
-  // Coalesce burst SSE "super"/"state" updates into one animation frame and defer
-  // DOM work while the user is mid-IME composition or actively scrolling upward
-  // through Collie chat history so typing and momentum scrolling never drop frames.
   let superComposing = false;
   let collieScrolling = false;
   let collieScrollEndTimer = 0;
@@ -2700,9 +2568,12 @@
       }
       if (view === "auto" && autoTab === "integrations") {
         const nextSum = JSON.stringify(sup.integrations_summary || null);
-        if (nextSum !== prevSum || nextPeerSum !== prevPeerSum || nextPlugSum !== prevPlugSum) {
+        if (nextSum !== prevSum || nextPeerSum !== prevPeerSum) {
           if (!$("#int-modal")?.open) loadAuto();
           else if (intModalKind === "feishu" && intModalDraft && nextSum !== prevSum) refreshFeishuModalHealth();
+        } else if (nextPlugSum !== prevPlugSum && !$("#int-modal")?.open) {
+          if (intPayload) fetchAutoPlugins();
+          else loadAuto();
         }
       }
       if (view === "auto" && autoTab === "inbox") {
@@ -2897,13 +2768,13 @@
       return {
         supported: true, insecure: false, permission: "granted", active, warn: false,
         text: active
-          ? tx("notify.enabled", "已开启：页面在后台时，Collie 回复、agent 完成或需要你确认都会弹桌面通知")
-          : tx("notify.disabled", "已关闭：开启后，页面在后台时 Collie 回复和 agent 状态变化会弹桌面通知"),
+          ? tx("notify.enabled", "已开启：页面在后台时，仅在需要你拍板、确认或出错时弹桌面通知")
+          : tx("notify.disabled", "已关闭：开启后，页面在后台时仅在需要你拍板、确认或出错时弹桌面通知"),
       };
     }
     return {
       supported: true, insecure: false, permission: "default", active: false, warn: false,
-      text: tx("notify.default", "开启后会请求浏览器授权；页面在后台时，Collie 回复、agent 完成或需要你确认都会弹桌面通知"),
+      text: tx("notify.default", "开启后会请求浏览器授权；页面在后台时，仅在需要你拍板、确认或出错时弹桌面通知"),
     };
   }
   const canBrowserNotify = () => notifyEnvState().active;
@@ -2919,41 +2790,53 @@
     const fallback = plainLine(text);
     return fallback ? (fallback.length > 120 ? fallback.slice(0, 120) + "…" : fallback) : tx("notify.newReply", "Collie 有新回复");
   }
-  let collieNotifyPrimed = false;
-  let lastCollieNotifyNum = 0;
-  const seenCollieNotifyIds = new Set();
-  function syncCollieNotifyWatermark(entries, allowNotify) {
+  const collieEntryNotifyTracker = createEntryNotifyTracker();
+  let collieChimePrimed = false;
+  let lastCollieChimeNum = 0;
+  const seenCollieChimeIds = new Set();
+  function syncCollieChime(entries, allowNotify) {
     const list = Array.isArray(entries) ? entries : [];
     const collies = list.filter((e) => e && e.role === "collie" && e.id);
-    if (!collieNotifyPrimed || !allowNotify) {
+    if (!collieChimePrimed || !allowNotify) {
       for (const e of collies) {
-        seenCollieNotifyIds.add(e.id);
+        seenCollieChimeIds.add(e.id);
         const n = entryIdNum(e.id);
-        if (n > lastCollieNotifyNum) lastCollieNotifyNum = n;
+        if (n > lastCollieChimeNum) lastCollieChimeNum = n;
       }
-      collieNotifyPrimed = true;
+      trimBoundedSet(seenCollieChimeIds, 600, 300);
+      collieChimePrimed = true;
       return;
     }
-    const fresh = [];
+    let hasFresh = false;
     for (const e of collies) {
-      if (seenCollieNotifyIds.has(e.id)) continue;
+      if (seenCollieChimeIds.has(e.id)) continue;
+      seenCollieChimeIds.add(e.id);
       const n = entryIdNum(e.id);
-      seenCollieNotifyIds.add(e.id);
-      if (n === 0 || n > lastCollieNotifyNum) {
-        if (n > lastCollieNotifyNum) lastCollieNotifyNum = n;
-        fresh.push(e);
+      if (n === 0 || n > lastCollieChimeNum) {
+        if (n > lastCollieChimeNum) lastCollieChimeNum = n;
+        hasFresh = true;
       }
     }
-    if (seenCollieNotifyIds.size > 600) {
-      const keep = [...seenCollieNotifyIds].slice(-300);
-      seenCollieNotifyIds.clear();
-      for (const id of keep) seenCollieNotifyIds.add(id);
-    }
-    if (fresh.length) playChime();
-    if (!fresh.length || !pageInBackground() || !canBrowserNotify()) return;
-    const latest = fresh[fresh.length - 1];
+    trimBoundedSet(seenCollieChimeIds, 600, 300);
+    if (hasFresh) playChime();
+  }
+  function syncCollieNotifyWatermark(entries, allowNotify) {
+    syncCollieChime(entries, allowNotify);
+    const canDeliver = pageInBackground() && canBrowserNotify();
+    const hit = collieEntryNotifyTracker.collect(entries, {
+      allowNotify: !!allowNotify,
+      isHidden: isHiddenSuperEntry,
+      idNum: entryIdNum,
+      canDeliver,
+    });
+    if (!hit) return;
+    const rawBody = hit.entry.role === "event" ? locEv(hit.entry.text) : hit.entry.text;
     try {
-      const n = new Notification("Collie", { body: collieNotifySummary(latest.text), icon: "icon.svg", tag: "collie-reply" });
+      const n = new Notification("Collie", {
+        body: collieNotifySummary(rawBody),
+        icon: "icon.svg",
+        tag: hit.meta.tag,
+      });
       n.onclick = () => { try { focus(); } catch {} location.hash = "#/collie"; };
     } catch {}
   }
@@ -2965,7 +2848,7 @@
     }
     try {
       const n = new Notification("Collie", {
-        body: tx("notify.testBody", "浏览器通知工作正常，Collie 回复和 agent 状态变化会这样提醒你。"),
+        body: tx("notify.testBody", "浏览器通知工作正常，需要你拍板、确认或出错时会这样提醒你。"),
         icon: "icon.svg",
         tag: "collie-test",
       });
@@ -2979,18 +2862,37 @@
   }
 
   function notifyTransitions(next) {
+    const wl = getWorkerLookup();
+    const isManagedWorker = (a) => {
+      if (!a) return false;
+      if (a.name === ROUTER || isWorker(a.name)) return true;
+      if (a.pane_id && (prevWorkerPanes.has(a.pane_id) || wl.byPane.has(a.pane_id))) return true;
+      const byN = a.name ? wl.byName.get(a.name) : null;
+      return !!(byN && (!byN.ended || !byN.pane_id || byN.pane_id === a.pane_id));
+    };
+    const nextWorkerPanes = new Set();
+    const nextNotifyKind = new Map();
     for (const a of next.agents) {
-      const before = prevStatus.get(a.pane_id);
-      const askNow = isAgentAskVisible(a);
-      const askBefore = !!prevAskVisible.get(a.pane_id);
-      if (askNow && ((before && before !== a.status) || (!askBefore && before === "blocked"))) {
-        ping(tx("notify.agentBlocked", "{name} 需要你确认", { name: title(a) }), a, "attn");
-      } else if (before && before !== a.status && before === "working" && (a.status === "done" || a.status === "idle") && !isWorker(a.name) && a.name !== ROUTER) {
-        ping(tx("notify.agentDone", "{name} 完成了", { name: title(a) }), a);
+      const managed = isManagedWorker(a);
+      if (managed && a.pane_id) nextWorkerPanes.add(a.pane_id);
+      const res = classifyAgentTransition(a, {
+        status: prevStatus.get(a.pane_id),
+        askVisible: !!prevAskVisible.get(a.pane_id),
+        notifiedKind: prevNotifyKind.get(a.pane_id) || "",
+      }, { managed, isAskVisible: isAgentAskVisible });
+      if (res.nextNotifiedKind) nextNotifyKind.set(a.pane_id, res.nextNotifiedKind);
+      if (res.toastKind === "blocked") {
+        ping(tx("notify.agentBlocked", "{name} 需要你确认", { name: title(a) }), a, res.toastSeverity, res.browserNotify);
+      } else if (res.toastKind === "error") {
+        ping(tx("notify.agentError", "{name} 出错了", { name: title(a) }), a, res.toastSeverity, res.browserNotify);
+      } else if (res.toastKind === "done") {
+        ping(tx("notify.agentDone", "{name} 完成了", { name: title(a) }), a, res.toastSeverity, res.browserNotify);
       }
     }
     prevStatus = new Map(next.agents.map((a) => [a.pane_id, a.status]));
     prevAskVisible = new Map(next.agents.map((a) => [a.pane_id, isAgentAskVisible(a)]));
+    prevNotifyKind = nextNotifyKind;
+    prevWorkerPanes = nextWorkerPanes;
   }
 
   // Built-in notification chime: synthesized with Web Audio, no asset files.
@@ -3042,13 +2944,13 @@
     for (const ev of ["pointerdown", "keydown", "touchend"]) addEventListener(ev, unlock, true);
   }
 
-  function ping(msg, a, kind) {
+  function ping(msg, a, kind, browserNotify = null) {
     if (a.pane_id !== current || document.hidden) {
       toast(msg, kind);
       playChime();
-      if (pageInBackground() && canBrowserNotify()) {
+      if (browserNotify && pageInBackground() && canBrowserNotify()) {
         try {
-          const n = new Notification("Collie", { body: msg, icon: "icon.svg", tag: a.pane_id });
+          const n = new Notification("Collie", { body: msg, icon: "icon.svg", tag: browserNotify.tag || a.pane_id });
           n.onclick = () => {
             try { focus(); } catch {}
             location.hash = (isCollieOwned(a) && a.name !== ROUTER)
@@ -3136,11 +3038,6 @@
   // ─── Main chat micro-motion helpers (compositor-only, reduced-motion aware) ───
   const SUPER_ANIM_MAX_KEYS = 800;
   const superAnimatedKeys = new Set();
-  // Decision receipts play their entrance/check animation at most once per pick
-  // lifecycle. The 440ms just-settled window keeps requesting
-  // data-just-settled="1" on every re-markup; this seen-set lets only the first
-  // generated receipt carry the attribute so SSE reconciliation cannot restart
-  // cm-receipt-in / cm-chk-draw (the double-play "jitter" on option click).
   const receiptAnimSeen = new Set();
   const justSettledDecisions = new Set();
   const justSettledTimers = new Map();
@@ -3913,11 +3810,6 @@
     }, opts.delay ?? CHAT_READ_DEBOUNCE_MS);
   }
 
-  // Per-topic unread read cursor (lightweight localStorage persistence).
-  // Tracks which Collie reply/report has been read per topic independently of the
-  // linear main-chat bottom cursor so concurrent multi-topic reports pushed off
-  // the top of the viewport surface a subtle unread dot in the 话题 tab and
-  // collapsed 小本本 button without adding new bars, counters, or switches.
   const TOPIC_READ_STORE_KEY = "topicRead";
   const TOPIC_READ_MAX_KEYS = 200;
   const TOPIC_READ_DWELL_MS = 1400;
@@ -4394,11 +4286,26 @@
   }
   function normSup(s, opts = null) {
     s.hasPending = Array.isArray(s.pending);
-    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned ||= []; s.router ||= { status: "asleep" };
+    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
+    // Smoothly migrate any legacy cached kind="later" pending items into pinned without flashing stale badges.
+    if (s.pending.some((p) => p?.kind === "later")) {
+      const pinIds = new Set(s.pinned.map((p) => p?.id).filter(Boolean));
+      const cleanPending = [];
+      for (let i = 0; i < s.pending.length; i++) {
+        const p = s.pending[i];
+        if (!p || !p.id) continue;
+        if (p.kind === "later") {
+          if (!pinIds.has(p.id)) {
+            pinIds.add(p.id);
+            s.pinned.push({ id: p.id, at: p.at || "", summary: p.summary || "", role: "collie", topic: p.topic || "" });
+          }
+          continue;
+        }
+        cleanPending.push(p);
+      }
+      s.pending = cleanPending;
+    }
     syncReadCursorFromServer(s.last_read_entry_id, s.entries);
-    // Preserve entries sliding off the front of the hub's 200-entry window when
-    // earlier pages are loaded or the viewer is reading above the bottom, so an
-    // anchored historical message never vanishes from the DOM on SSE updates.
     if (!opts?.skipSpill && sup.entries?.length && s.entries.length) {
       const firstPrevId = sup.entries[0]?.id || "";
       const maybeSpilled = !firstPrevId || s.entries[0]?.id !== firstPrevId;
@@ -4418,7 +4325,8 @@
       }
     }
     for (const [id, loc] of pinnedLocal) {
-      if (s.pinned.some((p) => p?.id === id) === loc.pinned) pinnedLocal.delete(id);
+      const inSrv = s.pinned.some((p) => p?.id === id);
+      if (inSrv === loc.pinned) pinnedLocal.delete(id);
     }
     reconcileClapLocal(s.entries);
     reconcileDownvoteLocal(s.entries);
@@ -4441,9 +4349,6 @@
     return !!(w && !w.ended);
   };
   const paneOf = (name) => (name ? getAgentByName().get(name)?.pane_id : undefined);
-  // A worker's status as the sidebar shows it (which knows when it waits on
-  // background work), while never letting a raw "done"/"idle" herdr pane status
-  // mask an explicit "error" or "retrying" worker state.
   const isErrorLikeStatus = (st) => st === "error" || st === "retrying";
   const isSoftSettledStatus = (st) => !st || st === "idle" || st === "done" || st === "unknown";
   function resolveEffectiveWorkerStatus(w, liveAgent) {
@@ -4499,13 +4404,97 @@
     return v.topic || (v.name && !autoName(v.name) ? v.name : base(tilde(v.cwd))) || v.pane_id;
   }
 
+  const gmLive = () => booted && !cachePreAuth && !prefersReducedMotion() && !document.hidden;
+  const gmSw = (e, v, d) => { if (e) { e.setAttribute?.("aria-checked", v ? "true" : "false"); if (d != null) e.disabled = !!d; } };
+  function gmIn(e, c = "is-gm-in", rt) {
+    if (!e?.classList) return;
+    if (e._gmI) { clearTimeout(e._gmI[1]); e.classList.remove(e._gmI[0]); e._gmI = 0; }
+    if (!c || !gmLive()) return;
+    if (rt) void e.offsetWidth;
+    e.classList.add(c);
+    e._gmI = [c, setTimeout(() => gmIn(e, ""), 240)];
+  }
+  function gmStop(e) {
+    if (!e?._gmF) return;
+    clearTimeout(e._gmF); e._gmF = 0;
+    if (e.style) e.style.transition = e.style.transform = "";
+  }
+  function gmSnap(els) {
+    const m = new Map();
+    if (gmLive()) for (const e of els || []) { const r = e && !e.hidden && e.getBoundingClientRect?.(); if (r?.top != null) m.set(e, r.top); }
+    return m;
+  }
+  function gmFlip(list, sc, dur = 200) {
+    if (!list || !gmLive()) return 0;
+    const now = performance.now(), sr = sc?.getBoundingClientRect?.(), act = [], pd = new Map();
+    for (const [e] of list) gmStop(e);
+    for (const [e, top, par] of list) {
+      const r = e?.isConnected && !e.hidden && e.getBoundingClientRect?.();
+      if (!r || r.top == null || (sr?.height > 0 && (r.bottom < sr.top - 56 || r.top > sr.bottom + 56))) continue;
+      const raw = top - r.top - (par ? pd.get(par) || 0 : 0);
+      const b = now - (e._gmAt ?? -999) < 200 ? (e._gmB || 0) + 1 : 0;
+      if (Math.abs(raw) < 1.5) { e._gmB = 0; continue; }
+      if (b >= 3) { e._gmAt = now; e._gmB = b; continue; }
+      const dy = Math.max(-260, Math.min(260, raw));
+      pd.set(e, dy);
+      act.push([e, dy, b ? 165 : dur, b]);
+    }
+    if (!act.length) return 0;
+    for (const [e, dy] of act) { e.style.transition = "none"; e.style.transform = `translate3d(0,${dy | 0}px,0)`; }
+    void (sc || act[0][0]).offsetHeight;
+    for (const [e, , d, b] of act) {
+      e._gmAt = now; e._gmB = b; e._gmF = setTimeout(() => gmStop(e), d + 50);
+      e.style.transition = `transform ${d}ms var(--ease-out-expo)`; e.style.transform = "translate3d(0,0,0)";
+    }
+    return act.length;
+  }
+  for (const root of [$(".side-scroll"), $("#auto-body")]) {
+    root?.addEventListener("click", (ev) => {
+      const d = ev.target?.closest?.("summary")?.parentElement;
+      if (!d || d.tagName !== "DETAILS" || ev.target.closest("button,a,input,select") || !gmLive()) return;
+      const ts = [];
+      for (const base of [d, d.parentElement?.matches?.(".card") ? d.parentElement : 0]) {
+        for (let c = base?.nextElementSibling; c && ts.length < 8; c = c.nextElementSibling) if (!c.hidden) ts.push(c);
+      }
+      const snap = gmSnap(ts), was = d.open;
+      const run = () => { if (!d._gmD || d.open === was) return; d._gmD = null; if (d.open) gmIn(d.firstElementChild?.nextElementSibling, "is-gm-item-in", 1); gmFlip(snap, root); };
+      d._gmD = run; queueMicrotask(run);
+    });
+    root?.addEventListener("toggle", (ev) => ev.target?._gmD?.(), true);
+  }
+  function gmKeyed(root, sel, fn, same, sig) {
+    if (!root || !same || !gmLive()) return fn();
+    const key = (e) => e.id || e.dataset?.inboxId || e.querySelector?.("[data-del-timer]")?.dataset?.delTimer || e.querySelector?.(".int-title")?.textContent || e.textContent;
+    const gs = (e) => sig && ((e.querySelector?.(".sdot")?.className || "") + (e.querySelector?.(sig)?.textContent || ""));
+    const prev = new Map(), fl = [];
+    for (const e of root.querySelectorAll?.(sel) || []) { const k = key(e); if (k) prev.set(k, [e.getBoundingClientRect?.().top, gs(e)]); }
+    fn();
+    let n = 0;
+    for (const e of root.querySelectorAll?.(sel) || []) {
+      const k = key(e), p = k && prev.get(k);
+      if (!k) continue;
+      if (!p) { if (n++ < 8) gmIn(e, "is-gm-item-in"); }
+      else {
+        if (p[0] != null) fl.push([e, p[0]]);
+        if (sig && p[1] !== gs(e)) gmIn(e.querySelector?.(sig) || e, "is-gm-swap");
+      }
+    }
+    gmFlip(fl, root, 195);
+  }
+
   // Keyed in-place list patcher for sidebar lists (#live-list, #shells, #recent-list, #rail-live):
   // reuses untouched rows and patches changed worker cards in-place so .active state and .dot.working spin phase never flicker.
   function patchSidebarItemInPlace(li, item) {
     if (!item?.patch || !li || typeof li.querySelector !== "function") return false;
     const p = item.patch;
     const hasTh = !!p.linked;
-    if (li.classList.contains("item-wrap") !== hasTh) return false;
+    const hasClose = !!p.canClose;
+    const hasWrap = hasTh || hasClose;
+    if (li.classList.contains("item-wrap") !== hasWrap) return false;
+    const thBtn = li.querySelector(".item-th-btn");
+    if (!!thBtn !== hasTh) return false;
+    const closeBtn = li.querySelector(".item-close-btn");
+    if (!!closeBtn !== hasClose) return false;
     const a = li.querySelector("a.item");
     if (!a) return false;
     const keepActive = a.classList.contains("active");
@@ -4539,6 +4528,7 @@
     }
     const subEl = a.querySelector(".sub");
     if (subEl) {
+      const prevSub = gmLive() ? subEl.className + subEl.innerHTML : "";
       const wantSubCls = p.subCls || (p.subHtml != null || p.sumText ? "sub item-sum" : "sub");
       if (subEl.className !== wantSubCls) subEl.className = wantSubCls;
       if (p.subHtml != null) {
@@ -4553,6 +4543,9 @@
       } else if (subEl.hasAttribute?.("title")) {
         subEl.removeAttribute("title");
       }
+      if (prevSub && prevSub !== subEl.className + subEl.innerHTML && performance.now() - (subEl._gmS || 0) > 220) {
+        subEl._gmS = performance.now(); gmIn(subEl, "is-gm-swap");
+      }
     }
     const dotEl = a.querySelector(".dot");
     if (dotEl) {
@@ -4561,17 +4554,33 @@
       if (dotEl.title !== p.statusTitle) dotEl.title = p.statusTitle;
     }
     if (hasTh) {
-      const thBtn = li.querySelector(".item-th-btn");
-      if (!thBtn) return false;
       if (thBtn.dataset.agentThread !== p.linked.rootId) thBtn.dataset.agentThread = p.linked.rootId;
       if (thBtn.dataset.agentFocus !== p.linked.focusId) thBtn.dataset.agentFocus = p.linked.focusId;
       if (thBtn.title !== p.thTip) thBtn.title = p.thTip;
       if (thBtn.getAttribute("aria-label") !== p.thAria) thBtn.setAttribute("aria-label", p.thAria);
     }
+    if (hasClose) {
+      if (closeBtn.dataset.sideClosePane !== p.paneId) closeBtn.dataset.sideClosePane = p.paneId;
+      if (p.closeWorkerName) {
+        if (closeBtn.dataset.sideCloseWorker !== p.closeWorkerName) closeBtn.dataset.sideCloseWorker = p.closeWorkerName;
+      } else if (closeBtn.dataset.sideCloseWorker !== undefined) {
+        delete closeBtn.dataset.sideCloseWorker;
+      }
+      if (p.closeWsId) {
+        if (closeBtn.dataset.sideCloseWs !== p.closeWsId) closeBtn.dataset.sideCloseWs = p.closeWsId;
+      } else if (closeBtn.dataset.sideCloseWs !== undefined) {
+        delete closeBtn.dataset.sideCloseWs;
+      }
+      if (closeBtn.title !== p.closeTip) closeBtn.title = p.closeTip;
+      if (closeBtn.getAttribute("aria-label") !== p.closeAria) closeBtn.setAttribute("aria-label", p.closeAria);
+    }
     return true;
   }
-  function patchKeyedList(box, items) {
+  function patchKeyedList(box, items, mode, sc) {
     if (!box) return false;
+    box._kF = 0;
+    const ready = !!box._kR;
+    if (mode === 3 ? items.some((it) => it.key?.[0] !== "_") : state.ok) box._kR = 1;
     const fullHtml = items.map((it) => it.html).join("");
     if (box._html === fullHtml) return false;
     if (!canPatchSuperDom(box)) {
@@ -4585,16 +4594,21 @@
       box._keyedMap = nodeMap;
       if (box.children.length) box.innerHTML = "";
     }
+    const anim = !!(mode && ready && !box.hidden && gmLive());
+    const prevTops = anim ? gmSnap(nodeMap.values()) : 0;
     const nextKeys = new Set();
     for (let i = 0; i < items.length; i++) nextKeys.add(items[i].key);
+    let struct = false;
     for (const [k, node] of nodeMap) {
       if (!nextKeys.has(k)) {
+        gmStop(node);
         if (node.parentNode === box) box.removeChild(node);
         nodeMap.delete(k);
+        struct = true;
       }
     }
-    let cursor = box.firstElementChild;
-    let mutated = false;
+    let cursor = box.firstElementChild, mutated = false;
+    const added = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       let el = nodeMap.get(it.key);
@@ -4606,7 +4620,8 @@
         nodeMap.set(it.key, el);
         if (cursor) box.insertBefore(el, cursor);
         else box.appendChild(el);
-        mutated = true;
+        if (!it.key.endsWith("more__")) added.push(el);
+        struct = mutated = true;
         continue;
       }
       if (el._sideSig !== it.sig) {
@@ -4621,6 +4636,7 @@
               if (fresh.matches?.("a.sr-agent, a.item")) fresh.classList.add("active");
               else fresh.querySelector?.("a.item")?.classList?.add("active");
             }
+            gmStop(el);
             fresh._sideKey = it.key;
             fresh._sideSig = it.sig;
             const wasCursor = el === cursor;
@@ -4628,7 +4644,7 @@
             el = fresh;
             nodeMap.set(it.key, el);
             if (wasCursor) cursor = el;
-            mutated = true;
+            struct = mutated = true;
           }
         }
       }
@@ -4637,20 +4653,123 @@
       } else {
         if (cursor) box.insertBefore(el, cursor);
         else box.appendChild(el);
-        mutated = true;
+        struct = mutated = true;
       }
     }
     while (cursor) {
       const next = cursor.nextElementSibling;
+      gmStop(cursor);
       box.removeChild(cursor);
       cursor = next;
-      mutated = true;
+      struct = mutated = true;
     }
     box._html = fullHtml;
+    if (anim) {
+      for (let i = 0; i < added.length && i < 8; i++) gmIn(added[i], "is-gm-item-in");
+      if (struct && prevTops.size) {
+        if (mode === 1) gmFlip(prevTops, sc || box.closest?.(".side-scroll"));
+        else box._kF = prevTops;
+      }
+    }
     return mutated;
   }
 
+  // ───────────────────────────── browser notification triage (pure module)
+  function hasNotifyOptions(e) {
+    return Array.isArray(e?.options) && e.options.some((o) =>
+      typeof o === "string" ? !!o.trim() : !!(o && typeof o === "object" && String(o.label || o.text || "").trim())
+    );
+  }
+
+  function isSettledNotifyEntry(e) {
+    return !!(e && (e.pick || e.picked || e.resolved || e.dismissed));
+  }
+
+  function classifyBrowserNotifyEntry(e, isHidden) {
+    if (!e || !e.id || isHidden?.(e)) return null;
+    const mk = (level, priority) => ({ level, priority, eventKey: "entry:" + e.id, tag: "collie-entry-" + e.id });
+    if (e.role === "collie") {
+      if (e.tone === "error") return mk("error", 3);
+      if (isSettledNotifyEntry(e)) return null;
+      if (hasNotifyOptions(e)) return mk("decision", 2);
+      return e.check ? mk("check", 1) : null;
+    }
+    return e.role === "event" && e.tone === "error" ? mk("error", 3) : null;
+  }
+
+  function trimBoundedSet(set, max, keepN) {
+    if (set.size <= max) return;
+    const keep = [...set].slice(-keepN);
+    set.clear();
+    for (const v of keep) set.add(v);
+  }
+
+  function createEntryNotifyTracker() {
+    let primed = false, lastNum = 0;
+    const seenIds = new Set(), notifiedKeys = new Set();
+    return {
+      collect(entries, opts = {}) {
+        const list = Array.isArray(entries) ? entries : [];
+        const idNum = opts.idNum || (() => 0);
+        const rel = list.filter((e) => e && e.id && (e.role === "collie" || e.role === "event"));
+        if (!primed || !opts.allowNotify) {
+          for (const e of rel) {
+            seenIds.add(e.id);
+            const n = idNum(e.id);
+            if (n > lastNum) lastNum = n;
+          }
+          trimBoundedSet(seenIds, 600, 300);
+          primed = true;
+          return null;
+        }
+        let winner = null;
+        for (const e of rel) {
+          if (seenIds.has(e.id)) continue;
+          seenIds.add(e.id);
+          const n = idNum(e.id);
+          if (n !== 0 && n <= lastNum) continue;
+          if (n > lastNum) lastNum = n;
+          const meta = classifyBrowserNotifyEntry(e, opts.isHidden);
+          if (!meta || notifiedKeys.has(meta.eventKey)) continue;
+          if (!winner || meta.priority >= winner.meta.priority) winner = { entry: e, meta };
+        }
+        trimBoundedSet(seenIds, 600, 300);
+        if (!winner || opts.canDeliver === false) return null;
+        notifiedKeys.add(winner.meta.eventKey);
+        trimBoundedSet(notifiedKeys, 600, 300);
+        return winner;
+      },
+      reset() { primed = false; lastNum = 0; seenIds.clear(); notifiedKeys.clear(); },
+    };
+  }
+
+  function classifyAgentTransition(agent, prev, opts = {}) {
+    const before = prev?.status, askBefore = !!prev?.askVisible, prevKind = prev?.notifiedKind || "";
+    const askNow = opts.isAskVisible ? !!opts.isAskVisible(agent) : !!(agent?.status === "blocked" && !agent.ask_silenced);
+    const pk = String(agent?.pane_id || "");
+    const alert = (kind, level) => ({
+      toastKind: kind,
+      toastSeverity: "attn",
+      browserNotify: prevKind === kind ? null : { level, eventKey: `agent-${kind}:${pk}`, tag: `collie-${kind}-${pk}` },
+      nextNotifiedKind: kind,
+    });
+    if (askNow) {
+      if ((before && before !== agent.status) || (!askBefore && before === "blocked")) return alert("blocked", "blocked");
+      return { toastKind: "", toastSeverity: "", browserNotify: null, nextNotifiedKind: prevKind };
+    }
+    if (before && before !== agent.status && agent.status === "error" && !opts.managed) return alert("error", "error");
+    if (before && before !== agent.status && before === "working" && (agent.status === "done" || agent.status === "idle") && !opts.managed) {
+      return { toastKind: "done", toastSeverity: "", browserNotify: null, nextNotifiedKind: "" };
+    }
+    return {
+      toastKind: "",
+      toastSeverity: "",
+      browserNotify: null,
+      nextNotifiedKind: (agent?.status === "blocked" || agent?.status === "error") ? prevKind : "",
+    };
+  }
   // ───────────────────────────── sidebar
+  const ICON_SIDE_CLOSE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   function itemSpec(v, workerThreadMap = null, allEntries = null) {
     const where = (state.machines || []).length > 1 ? machineName(v.machine) + " · " : "";
     const named = v.is_agent && v.name !== ROUTER && !isWorker(v.name) && v.name && !autoName(v.name) && v.topic && v.topic !== v.name ? v.name + " · " : "";
@@ -4673,11 +4792,6 @@
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
     const baseCardTitle = sub && sub !== sumFull ? `${nmTitle} · ${sub}` : nmTitle;
     const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : baseCardTitle;
-    // Plan A (#t16992): unified 工作中 herd carries a restrained three-state
-    // cue. Blocked rows get the amber micro-bar + 等你确认 cue and are pinned
-    // by the list builder; finished rows split into 刚完工未读 (solid dot +
-    // halo + cue) and 已读完工 (muted glyph + hollow ring). Explicit error /
-    // retrying states always override done/idle cues.
     const herd = herdStateOf(v);
     const herdCls = herd ? ` is-${herd}` : "";
     let dotCls = `dot ${effStatus || ""}`;
@@ -4713,8 +4827,23 @@
       : subTitle
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
-    const itemCls = `item${sumText || lastErr ? " has-sum" : ""}${linked ? " has-th" : ""}${herdCls}`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
+    const closeWorker = isRealAgent && !v.hub ? findWorkerForAgent(v) : null;
+    const isManagedClose = !!(closeWorker && !closeWorker.ended && !v.hub);
+    const canClose = !!(isRealAgent && v.pane_id && (isManagedClose || v.workspace_id));
+    const closeWorkerName = isManagedClose ? closeWorker.name : "";
+    const closeWsId = v.workspace_id || "";
+    const closeTip = canClose
+      ? (isManagedClose
+        ? tx("side.stopWorkerTip", "停止任务并关闭会话")
+        : tx("side.closeSessionTip", "关闭会话（结束后台进程）"))
+      : "";
+    const closeAria = canClose
+      ? (isManagedClose
+        ? tx("side.stopWorkerAria", "停止任务并关闭 {label}", { label })
+        : tx("side.closeSessionAria", "关闭会话 {label}", { label }))
+      : "";
+    const itemCls = `item${sumText || lastErr ? " has-sum" : ""}${linked ? " has-th" : ""}${canClose ? " has-close" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
@@ -4727,9 +4856,15 @@
       <span class="${dotCls}" title="${esc(statusTitle)}" aria-hidden="true"></span></a>`;
     const thTip = linked ? (linked.title ? tx("side.openLinkedThread", "打开关联话题：{title}", { title: linked.title }) : tx("side.openLinkedThreadDefault", "打开关联话题抽屉")) : "";
     const thAria = linked ? (linked.title ? tx("side.openLinkedThreadAria", "打开 {label} 关联的话题抽屉：{title}", { label, title: linked.title }) : tx("side.openLinkedThreadAriaDefault", "打开 {label} 关联的话题抽屉", { label })) : "";
-    const html = !linked
+    const thBtnHtml = linked
+      ? `<button type="button" class="item-th-btn" data-agent-thread="${esc(linked.rootId)}" data-agent-focus="${esc(linked.focusId)}" aria-expanded="false" title="${esc(thTip)}" aria-label="${esc(thAria)}">${ICON_TOPIC}</button>`
+      : "";
+    const closeBtnHtml = canClose
+      ? `<button type="button" class="item-close-btn" data-side-close-pane="${esc(v.pane_id)}"${closeWorkerName ? ` data-side-close-worker="${esc(closeWorkerName)}"` : ""}${closeWsId ? ` data-side-close-ws="${esc(closeWsId)}"` : ""} title="${esc(closeTip)}" aria-label="${esc(closeAria)}">${ICON_SIDE_CLOSE}</button>`
+      : "";
+    const html = !(linked || canClose)
       ? `<li>${card}</li>`
-      : `<li class="item-wrap">${card}<button type="button" class="item-th-btn" data-agent-thread="${esc(linked.rootId)}" data-agent-focus="${esc(linked.focusId)}" aria-expanded="false" title="${esc(thTip)}" aria-label="${esc(thAria)}">${ICON_TOPIC}</button></li>`;
+      : `<li class="item-wrap">${card}${thBtnHtml}${closeBtnHtml}</li>`;
     return {
       key: "p:" + (v.pane_id || v.name || ""),
       sig: html,
@@ -4743,6 +4878,7 @@
         status: effStatus || "", statusTitle,
         dotCls, subHtml,
         linked, thTip, thAria,
+        canClose, closeWorkerName, closeWsId, closeTip, closeAria,
       },
     };
   }
@@ -4808,13 +4944,7 @@
     return { text: "", err: false, title: tx("side.autoTip", "自动化 · {text}", { text: idleDetail }) };
   }
 
-  // ── Plan A (#t16992): unified 工作中 three-state herd + tightened Recent ──
-  // Recent collapses to the first N rows; the expand/collapse choice reuses the
-  // persisted `extAll` store key (localStorage collie.extAll).
   const RECENT_PLAN_A_N = 3;
-  // Per-pane completion signatures for the 刚完工未读 → 已读完工 transition.
-  // Keyed `p:<pane_id>`; value `<status>@<createdMs>`. A status/creation change
-  // (a fresh episode on the same pane) re-arms the unread cue.
   const HERD_SEEN_STORE_KEY = "planAHerdSeen";
   function herdSeenMap() {
     const m = store.get(HERD_SEEN_STORE_KEY, {});
@@ -4837,6 +4967,7 @@
     if (st === "done") {
       return herdSeenMap()[herdPaneKey(v)] === herdSigOf(v) ? "read-done" : "unread";
     }
+    if (st === "idle" || st === "gone") return "read-done";
     return "running";
   }
   function markHerdSeen(paneId, sig) {
@@ -4876,17 +5007,19 @@
   }
   function syncNavPendingBadge(allEntries = null, blockedCount = null) {
     const pend = activePending();
-    const bCount = blockedCount === null ? (state.agents || []).filter(isAgentAskVisible).length : blockedCount;
-    syncDocTitleAndBadge(pend.length, bCount);
-    const unreadCount = pend.length === 0 && view !== "collie" ? computeUnreadInfo(allEntries || chatEntries()).count : 0;
+    const bCount = blockedCount === null ? (state.agents || []).filter(isAgentAskVisible).length : Math.max(0, Number(blockedCount) || 0);
+    const totalPending = pend.length + bCount;
+    syncDocTitleAndBadge(totalPending, 0);
+    if (typeof syncNotebookPendingIndicators === "function") syncNotebookPendingIndicators(totalPending, bCount);
+    const unreadCount = totalPending === 0 && view !== "collie" ? computeUnreadInfo(allEntries || chatEntries()).count : 0;
     const np = $("#nav-pending");
     if (!np) return;
-    if (pend.length > 0) {
+    if (totalPending > 0) {
       np.hidden = false;
       np.classList.add("attn");
       np.classList.remove("unread");
-      setText(np, pend.length > 99 ? "99+" : String(pend.length));
-      const lbl = tx("side.pendingCount", "{n} 条待处理", { n: pend.length });
+      setText(np, totalPending > 99 ? "99+" : String(totalPending));
+      const lbl = tx("side.pendingCount", "{n} 条待拍板", { n: totalPending });
       if (np.title !== lbl) { np.title = lbl; np.setAttribute("aria-label", lbl); }
     } else if (unreadCount > 0) {
       np.hidden = false;
@@ -4903,7 +5036,7 @@
       if (np.title !== "") { np.title = ""; np.removeAttribute("aria-label"); }
     }
     const railCollieDot = $("#rail-collie-dot");
-    if (railCollieDot) railCollieDot.hidden = !(pend.length > 0 || unreadCount > 0);
+    if (railCollieDot) railCollieDot.hidden = !(totalPending > 0 || unreadCount > 0);
   }
   // O(1)-ish click-frame sidebar active sync: toggles only active classes + unread badge
   // without rebuilding #live-list/#recent-list/#shells innerHTML on route changes.
@@ -4979,7 +5112,6 @@
     sideRenderedOnce = true;
     const allEntries = chatEntries();
     const wtMap = computeWorkerThreadMap(null, allEntries);
-    const blocked = state.agents.filter((a) => effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
     // Plan A: the separate #attention section is gone; blocked rows are pinned
     // to the top of #live-list inside renderSessions() (same stable order).
 
@@ -4987,15 +5119,12 @@
     const multi = machines.length > 1;
 
     renderSessions(wtMap, allEntries);
-    patchKeyedList($("#shells"), state.shells.map((s) => itemSpec(s, wtMap, allEntries)));
+    patchKeyedList($("#shells"), state.shells.map((s) => itemSpec(s, wtMap, allEntries)), 1);
     setText($("#shell-count"), state.shells.length || "");
     $("#shell-group").hidden = state.shells.length === 0;
 
     const online = machines.filter((m) => m.local ? state.ok : m.online).length;
     setConnDotState(online > 0);
-    // Rich long text stays in the tooltip; the visible footer label is the Plan A
-    // noun-led compact form 「设备 · 本机在线」 / 「设备 · N 在线」 (single inline
-    // line, zero height gain vs the old status-text span).
     const devStatusLong = !online
       ? tx("side.herdrUnavailable", "herdr 不可用")
       : multi
@@ -5040,7 +5169,7 @@
     }
     const dotCls = "dot " + collieDot(r.status);
     if ($("#nav-collie-dot").className !== dotCls) $("#nav-collie-dot").className = dotCls;
-    syncNavPendingBadge(allEntries, blocked.length);
+    syncNavPendingBadge(allEntries);
     // Keep #nav-int-err hidden: error count lives once in #nav-auto-sub to avoid duplicate digits (#t23443).
     const nie = $("#nav-int-err");
     if (nie) {
@@ -5071,19 +5200,9 @@
     }
     const navAutoPills = nie?.closest?.(".nav-auto-pills") || navQueue?.closest?.(".nav-auto-pills") || $(".nav-auto-pills");
     if (navAutoPills) navAutoPills.hidden = true;
-    const tabInboxCnt = $("#auto-tab-inbox-cnt");
-    if (tabInboxCnt) {
-      const q = Number(sup.queued) || 0;
-      tabInboxCnt.hidden = q <= 0;
-      setText(tabInboxCnt, q > 0 ? String(q) : "");
-    }
     syncSideActive({ skipBadge: true });
   }
 
-  // ───────────────────────────── routing & scroll restoration
-  // Track in-app history depth on history.state so the header back button pops
-  // back to the exact caller view when available, and falls back inside Collie
-  // on deep links or fresh standalone PWA launches without exiting the app.
   let navCur = typeof history.state?.collieIdx === "number" ? history.state.collieIdx : 0;
   let booted = false;
   // Saved reading position per history entry (collieIdx) and per logical route.
@@ -5485,12 +5604,7 @@
           if (collieLayoutLock !== lock) return;
           if (sync) { finish(); return; }
           if (_isGlideActive()) {
-            // Keep collieLayoutLock armed for the full glide duration; _drawerGlideCleanup
-            // releases it atomically once the final grid track settles.
-            if (view === "collie") {
-              applyColliePos(sc, snap);
-              updateSuperJump();
-            }
+            if (view === "collie") applyColliePos(sc, snap);
             return;
           }
           finish();
@@ -5602,9 +5716,6 @@
     apply();
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
   }
-  // Defer scroll-anchor capture until scrolling truly settles (`scrollend` + trailing coalesce
-  // so stepped wheel ticks or programmatic frame-by-frame scroll never trigger per-frame anchors).
-  // route() still captures synchronously before departing a view.
   let scrollEndTimer = 0;
   function scheduleScrollSettleCapture(delayMs) {
     clearTimeout(scrollEndTimer);
@@ -5687,6 +5798,7 @@
     if (parked) {
       clearSuperEnterMarks($("#super-thread"));
       clearSuperFlipMarks($("#super-thread"));
+      gmIn(col, "");
       if (collieMounted || (!col.hidden && superBodyKey)) {
         collieMounted = true;
         if (!col.hidden && col.classList.contains("is-parked")) return;
@@ -5718,7 +5830,6 @@
     const entries = allEntries || chatEntries();
     const r = sup.router || {};
     const pend = activePending();
-    const pins = activePinned();
     return [
       entriesFingerprint(entries),
       r.status || "",
@@ -5735,8 +5846,8 @@
       routerQueued() || 0,
       workerStateFingerprint(),
       superThreadWorkerFingerprint(),
-      pend.map((p) => p.id).join(","),
-      pins.map((p) => p.id).join(","),
+      pend.map((p) => `${p.id}:${pendingKindOf(p)}:${p.reversible ? 1 : 0}`).join(","),
+      (state.agents || []).filter(isAgentAskVisible).map((a) => a.pane_id || a.id || "").join(","),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
       readCursorId || "",
@@ -5813,7 +5924,7 @@
     }
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); extCur = null; }
     if (view === "pane" && (next !== "pane" || id !== current)) { detailPeekMode = ""; closeStream(); }
-    if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); closeMemoryReader({ silent: true }); disconnectInboxObserver(); }
+    if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); disconnectInboxObserver(); }
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
     if (prevView === "collie" && next !== "collie") {
       if (replyTo && isSuperComposerEmpty()) setReply(null);
@@ -5989,6 +6100,11 @@
     }
     syncQuotaContext();
     if (toastHost?.children?.length > 0) syncToastTopOffset(toastHost);
+    if (prevView !== undefined && (prevView !== next || ((next === "pane" || next === "ext") && id !== prevId))) {
+      const vEl = (v) => v ? $(v === "pane" ? "#detail" : "#v-" + v) : (narrow() ? $(".side") : 0);
+      if (prevView !== next) gmIn(vEl(prevView), "");
+      gmIn(vEl(next), "is-gm-in", 1);
+    }
   }
   addEventListener("popstate", () => {
     if (handleDrawerPopState()) return;
@@ -6120,11 +6236,6 @@
     syncQuotaContext();
   }
 
-  // ───────────────────────────── 方案 B：极致拟人沉浸顶栏 (Plan B header)
-  // The visible top bar keeps only "Collie" + a living dot + one human status
-  // line. Model catalog, context meter and manual memory handover live in a
-  // native Popover anchored to the title button. At >=75% context a restrained
-  // amber nudge appears on the trigger; everything else stays silent.
   const CHP_NUDGE_PCT = 75;
   const CHP_RING_C = 2 * Math.PI * 6;
   const CHP_DONE_WINDOW_MS = 90000;
@@ -6149,9 +6260,6 @@
   let chpEngineSaving = false;
   let chpRestoringPrimary = false;
   let chpEngineErr = "";
-  // The minimal lightweight dropdown (replacing the old horizontal pills)
-  // has its own open state; the vertical list is rendered in-place inside
-  // the pop head and overlays the model section (no nested popover).
   let chpEngineMenuOpen = false;
 
   const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
@@ -6175,9 +6283,6 @@
     return isPopoverShown(pop);
   }
   function supportsChpNativeAnchor() {
-    // Mirrors the approved prototype gate: anchor positioning (position-area)
-    // alone is sufficient; the CSS block gates the anchor geometry and the
-    // JS fixed-clamp path remains the fallback for everything else.
     try {
       return typeof CSS !== "undefined" && !!CSS.supports
         && CSS.supports("position-area: block-end");
@@ -6320,6 +6425,9 @@
     if (sup.paused) {
       return { dot: "idle", human: tx("collie.head.paused", "已暂停"), active: false, warn, pct, handover: false };
     }
+    if (!alive && r && r.error && r.error.code === "auth") {
+      return { dot: "blocked", human: tx("collie.head.cliAuthNeeded", "底层引擎待登录"), active: false, warn: false, pct, handover: false };
+    }
     if (!alive) {
       return { dot: "asleep", human: tx("collie.head.asleep", "休眠中"), active: false, warn: false, pct, handover: false };
     }
@@ -6372,6 +6480,7 @@
         const data = await api("/api/super/settings");
         if (seq !== chpSettingsSeq) return chpSettingsBase;
         if (data && data.settings && typeof data.settings === "object") {
+          cacheSettingsData(data);
           chpSyncSettingsBase(data.settings, routerSnap);
         }
       } catch {
@@ -6476,9 +6585,6 @@
       chpModelsErr = false;
       chpPopSig = "";
     }
-    // Load or silently refresh persisted router settings in parallel with the
-    // model catalog so slow CLI probes (such as `agy models`) never stall
-    // reading router_kind/model and external changes are reconciled on reopen.
     const needSettings = refreshSettings || !chpSettingsLoaded || chpSettingsDirty || chpSettingsDrifted();
     const settingsTask = needSettings ? refreshChpSettings({ force }) : Promise.resolve();
 
@@ -6513,15 +6619,6 @@
   }
 
   // @@ENGINE_DROPDOWN_START@@
-  // Pure renderer for the minimal engine dropdown in the pop head (#t16729,
-  // replacing the heavy horizontal black pills). With 0/1 installed engines
-  // it returns the static secondary label (no caret, no control); with 2+
-  // it returns a low-weight trigger whose label left edge is aligned with
-  // the "Collie" wordmark, plus an optional in-place vertical list with a
-  // single ✓ on the live engine. The list supports any engine count (rows
-  // stack and the panel scrolls); no nested popover is used. The Go contract
-  // test extracts this marked block and table-tests it in Node. In production
-  // `esc` is the shared HTML escaper; the Node harness stubs it.
   function chpEngineDropdownHtml(st) {
     const engines = Array.isArray(st.engines) ? st.engines : [];
     const cur = st.cur || "";
@@ -6579,13 +6676,6 @@
     const engine = AGENT_LABEL[kindKey] || AGENT_LABEL[r.kind] || pluginById.get(r.kind)?.label || KIND_LABEL[r.kind] || r.kind || "claude";
     const rotate = Number(r.rotate_at) || 0;
 
-    // Estimate the badge's intrinsic outer width (locale-aware: CJK and
-    // full-width glyphs are ~1em, latin ~0.53em). The head row keeps the
-    // brand+engine cluster at its natural width (`.pop-id { flex:none }`);
-    // only the badge shrinks/ellipsizes. Flip to compact pill+badge metrics
-    // early enough that the common tight states (zh 正在整理记忆… / N 个任务
-    // 在跑, en tasks/thinking) fit the 336px desktop pop with no clipping;
-    // only the longest transient handover/done copy still ellipsizes.
     const chpBadgeEstW = (s) => {
       let w = 0;
       for (const ch of String(s)) {
@@ -6659,11 +6749,6 @@
       </button>`;
     }).join("");
 
-    // Engine slot (#t16729): 2+ installed Router-capable engines render the
-    // minimal lightweight dropdown — a low-weight trigger aligned with the
-    // Collie wordmark plus an in-place vertical list (✓ on the live engine);
-    // 0/1 engines (or while loading / API failure) keep the static secondary
-    //「引擎 · …」label with no caret and no interaction.
     const engineList = Array.isArray(chpEngines) ? chpEngines : [];
     const engineSlotHtml = chpEngineDropdownHtml({
       engines: engineList,
@@ -6691,7 +6776,7 @@
       ? tx("collie.head.modelPending", "重启后生效")
       : tx("collie.head.modelInstant", "即时生效");
     const rotateHint = rotate > 0
-      ? tx("collie.head.autoRotate", "自动交接 {pct}%", { pct: rotate })
+      ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 150k）", { pct: rotate })
       : tx("collie.head.autoRotateOff", "自动交接已关");
     let desc;
     if (doneNow) {
@@ -6897,12 +6982,6 @@
     }
   }
 
-  // Move keyboard focus into the popover's selected radio (or the handover
-  // action) once it is painted. Re-renders preserve an existing in-pop focus.
-  // `force` is used by the open-time data-settled refresh: the first paint may
-  // have focused the snapshot-model row before the async settings arrived and
-  // changed which row is aria-checked, and renderCollieHeadPop's focus restore
-  // would otherwise pin focus to that stale row via the guard below.
   function chpFocusInsidePop(force) {
     const pop = chpPopEl();
     if (!chpOpen || !pop || !pop.querySelector) return;
@@ -6930,11 +7009,6 @@
           chpSyncSettingsBase(data.settings, sup.router);
         }
       }
-      // Round-trip the full persisted Settings struct with only router_model
-      // changed — the same payload the settings form produces via its collect().
-      // When temporarily running on an automatic quota fallback, switch via
-      // /api/super/router/engine so the fallback override clears and the chosen
-      // model takes effect immediately.
       chpCancelSettingsRefresh();
       const wasFallback = !!(sup.router && sup.router.fallback_active);
       let res;
@@ -6947,6 +7021,7 @@
       } else {
         res = await api("/api/super/settings", { body: { settings: payload } });
       }
+      if (res?.settings) cacheSettingsData(res, true);
       chpCancelSettingsRefresh();
       chpModelSaving = null;
       const opt = ((chpModelsInfo && chpModelsInfo.models) || []).find((m) => m.id === id);
@@ -7050,10 +7125,6 @@
     }
   }
 
-  // ── Lightweight engine switcher (#t16563) ──────────────────────────────
-  // Clicking a non-current engine only enters preview: the target catalog is
-  // loaded and an inline confirm bar carries the exact handover/restart
-  // warning. Nothing is persisted until the explicit confirm action.
   function chpEngineErrText(code, err) {
     switch (code) {
       case "invalid_engine": return tx("collie.head.engineErrInvalid", "不支持的引擎");
@@ -7067,12 +7138,6 @@
     }
   }
 
-  // ── Lightweight engine dropdown (#t16729) ─────────────────────────────
-  // The dropdown is a plain in-pop vertical list (no nested popover): the
-  // trigger toggles chpEngineMenuOpen; choosing a row closes the list and
-  // enters the same preview state as the old pills — target catalog loads and
-  // the inline confirm bar carries the exact handover/restart warning.
-  // Nothing is persisted until the explicit confirm action.
   function chpSetEngineMenuOpen(open) {
     const next = !!open;
     if (chpEngineMenuOpen === next) return;
@@ -7328,10 +7393,6 @@
       ensureChpEngines().then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
-      // Phones use the full-width pop (calc(100vw - 24px)); the anchor area's
-      // inline alignment cannot guarantee symmetric 12px gutters there, so the
-      // JS clamp owns placement from the first frame. Older engines without
-      // anchor positioning take the same path.
       if (!supportsChpNativeAnchor() || window.innerWidth <= 430) {
         requestAnimationFrame(() => { if (chpOpen) positionChpPopJS(); });
       } else {
@@ -7345,9 +7406,6 @@
           }
         };
         requestAnimationFrame(clipClampIfNeeded);
-        // The 180ms entrance animation starts at scale(.96) with a top-left
-        // origin, so the first painted rect is temporarily ~4% narrower and
-        // can hide a real right-edge clip. Re-check once it has settled.
         setTimeout(clipClampIfNeeded, 260);
       }
     };
@@ -7425,10 +7483,6 @@
     // change, so model/engine/handover clicks are handled at document level.
     document.addEventListener("click", (e) => {
       if (!e.target || !e.target.closest) return;
-      // Click outside the engine dropdown closes its list. Defer the
-      // re-render to a microtask so the same click can still activate a pop
-      // action underneath the overlay (that action's own render picks up
-      // the cleared open flag via the signature).
       if (chpEngineMenuOpen && !e.target.closest("[data-engine-dd]")) {
         chpEngineMenuOpen = false;
         chpPopSig = "";
@@ -7475,10 +7529,6 @@
   }
   initCollieHeadPop();
 
-  // A worker's comings and goings: its spawn line shows where it stands, and
-  // a dialog waiting on the human shows as a card below. Worker process errors
-  // route to Collie (Router) and live in the worker drawer / inbox instead of
-  // injecting raw error cards into chat:main; only Collie/system errors stay.
   const CHATTER = /\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$/;
   const WORKER_ERR_CHATTER = /\s(?:出错了(?:（已自动重试\s*\d+\s*次）)?[：:]|的\s+\S+\s+没有跑起来（或已退出），任务没发出去)/;
   const workerChatter = (e) => e.ref && e.ref !== ROUTER && (
@@ -7558,12 +7608,6 @@
   const ICON_TD_USER = `<svg viewBox="0 0 64 64" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.2 24.4c.4-6.8 5.2-11.2 14.4-11.4 7.2-.2 12.2 2.5 13.8 8.3"/><path d="M18.2 24.4c9.2-3.2 22.2-4.2 35-2.4"/><path d="M43.2 21.5c.2 2.4.8 4.2 3.6 7.4.6.7.1 1.7-.9 2l-2 .5c.2 2.8-.8 5.2-3.6 6.4-2.8 1.2-6.4 1-9.2-.3"/><path d="M20.2 24c-1.6 3.8-1.2 7.8 1.8 10.4"/><path d="M24.2 35.2c.2 2.4-.2 4.6-.8 6.4-5.4 2-9.2 5.8-10.9 11.9"/><path d="M23.4 41.6c4.2 3.6 10.2 3.8 15.2.6 4.6 2.1 8.5 5.6 10.9 11.3"/></g><circle cx="39.4" cy="27.2" r="1.45" fill="currentColor" stroke="none"/></svg>`;
   const entryKey = (e) => (e && (e.id || e._localId)) || "";
   // @@MSG_GROUP_BOUNDARY_START@@
-  // Consecutive Collie rows stay merged (avatar rail quiet, cont rhythm) only
-  // while they are the same reply run: same reply anchor, no decision/check
-  // card on either side, no rendered quote bar on the later row, and inside
-  // the shared 10-minute window. Any other boundary is a new independent row
-  // (avatar restored, full thread rhythm). Pure descriptor logic; the Go UI
-  // contract test extracts this marked block and table-tests it in Node.
   const COLLIE_CONT_MAX_GAP_MS = 10 * 60 * 1000;
   function collieQuoteTargetKey(re) {
     if (!re || typeof re !== "object") return "";
@@ -7820,9 +7864,6 @@
     const usedAttr = used ? ` data-copy-open-used="1"` : "";
     return `<button type="button" class="${cls}" data-copy-open="${esc(entryId)}" data-source-url="${esc(safeHref)}"${target.handoff ? ` data-source-handoff="1"` : ""}${labelAttr}${usedAttr} title="${esc(meta.title)}" aria-label="${esc(meta.aria)}">${copyIco}<span class="co-lbl">${esc(meta.lbl)}</span>${srcExtIconHtml("co-ext")}</button>`;
   }
-  // Convert Markdown reply text into clean plain text suitable for pasting
-  // directly into external chat apps (copy-and-open channel only; regular copy
-  // keeps raw Markdown intact). Hoisted function declaration for zero TDZ.
   function markdownToChatPlainText(raw) {
     const src = String(raw ?? "").replace(/\r\n?/g, "\n");
     if (!src.trim()) return "";
@@ -8632,14 +8673,6 @@
     }
     return !!focusInlineDecisionInput(snap.id, snap);
   }
-  // Receipt -> receipt reconciliation: reuse the same <details> node when the
-  // reconciled receipt is the same decision and the same picked option. A
-  // replaceChild here while cm-receipt-in / cm-chk-draw are still running would
-  // destroy the node and restart both animations (the double-play jitter).
-  // Only state classes and text spans are synced in place; the SVG check path,
-  // the data-just-settled hook and the <details open> state are preserved.
-  // Custom/dismissed/changed-choice receipts return null so the caller falls
-  // back to a full replace (A1 already prevents any animation replay there).
   function patchReplyReceiptInPlace(oldR, newR) {
     if (!oldR || !newR || oldR.nodeType !== 1 || newR.nodeType !== 1) return null;
     if (!oldR.classList?.contains?.("reply-receipt") || !newR.classList?.contains?.("reply-receipt")) return null;
@@ -8858,9 +8891,6 @@
   };
   const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
-  // #t16866: hollow rounded-square = actionable "mark as done" (never a filled
-  // check, which reads as already-handled); the solid check is reserved for the
-  // quiet settled receipt.
   const ICON_CHECK_BOX = `<svg class="reply-ack-box" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/></svg>`;
   const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
@@ -9030,16 +9060,9 @@
         }).join("");
         const lblHtml = lbl ? `<span class="rr-lbl">${esc(lbl)}</span>` : "";
         const valHtml = val ? `<span class="rr-val">${esc(val)}</span>` : "";
-        // #t17087: an auto-superseded card carries the ID of the newer live
-        // duplicate (backend chain-compresses By to the terminal card); the
-        // chip stays visible in the collapsed summary and jumps to it.
         const gotoHtml = isSuperseded && e.pick && e.pick.by
           ? `<button type="button" class="rr-goto-new" data-superseded-goto="${esc(e.pick.by)}">${esc(tx("collie.receiptGotoNew", "查看新提问"))}<span class="rr-goto-arrow" aria-hidden="true">→</span></button>`
           : "";
-        // Emit the settle hook exactly once per decision pick: the first markup
-        // (optimistic local receipt) starts the entrance/check animations; later
-        // reconciliations within the 440ms window must omit the attribute even
-        // though justSettledDecisions still holds the id.
         const settleRequested = !isDismissed && !isSuperseded && justSettledDecisions.has(e.id);
         const justSettled = settleRequested && !receiptAnimSeen.has(e.id);
         if (justSettled) markReceiptAnimSeen(e.id);
@@ -9061,11 +9084,6 @@
           return `<div class="reply-opts reply-check-co${isPending ? " is-pending" : " is-done"}" data-entry="${esc(e.id)}">${coBtnHtml}${ackHtml}</div>`;
         }
       }
-      // #t16866: the unclicked --check card is an ACTION, so it gets a hollow
-      // box glyph plus an explicit「标为已处理 / Mark as done」label in a real
-      // button. Once settled it collapses to a borderless, weakened plain
-      //「✓ 已处理 / Done」receipt (or「✓ 已文字回复 / Replied」when settled by
-      // a quoted text reply, #t17337) — the two states must never look alike.
       if (isPending) {
         return `<div class="reply-opts reply-check" data-entry="${esc(e.id)}"><button type="button" class="reply-ack" data-ack="${esc(e.id)}">${ICON_CHECK_BOX}<span class="reply-ack-label">${esc(tx("collie.markHandled", "标为已处理"))}</span></button></div>`;
       }
@@ -9414,9 +9432,6 @@
       }
     }
   }
-  // Structural, hydration-invariant signature for entry artifacts: excludes mutable
-  // blob URLs, decoded natural dimensions, and loading classes so SSE refreshes
-  // never trigger full Collie message DOM teardown after images/HTML cards hydrate.
   function entryArtifactsSig(e) {
     const items = extractEntryArtifacts(e);
     if (!items.length) return "";
@@ -9917,12 +9932,12 @@
   }
   function entryPendingKind(e, allEntries = chatEntries(), pendIds = null, idxByEntry = null, byId = null, pendById = null) {
     if (!e || e.role !== "collie") return "";
-    if (e.pick || e.picked || e.resolved || e.dismissed) return "";
     const id = e.id || "";
     if (id && dismissedLocal.has(id)) return "";
+    const pendItem = id ? (pendById ? pendById.get(id) : activePending().find((p) => p?.id === id)) : null;
+    if (e.pick || e.picked || e.resolved || e.dismissed) return "";
     if (id && optimisticallyResolved(e, allEntries)) return "";
     const pset = pendIds || new Set(activePending().map((p) => p.id));
-    const pendItem = pendById ? pendById.get(id) : null;
     const hasOpts = entryConfirmOptions(e).length > 0
       || (Array.isArray(pendItem?.options) && pendItem.options.some((o) => typeof o === "string" && o.trim()));
     if (sup.hasPending) {
@@ -9958,7 +9973,8 @@
     return kind;
   }
   function isThreadPending(th, allEntries = chatEntries(), pendIds = null, idxByEntry = null) {
-    return !!threadPendingKind(th, allEntries, pendIds, idxByEntry);
+    const k = threadPendingKind(th, allEntries, pendIds, idxByEntry);
+    return k === "opt" || k === "check";
   }
   function threadSnippet(text, max = 24) {
     const clean = String(text || "").replace(/\s+/g, " ").trim();
@@ -10219,9 +10235,6 @@
     const sep = rest.indexOf(":");
     return sep > 0 && sep < rest.length - 1 ? s : "";
   };
-  // Group user/collie messages connected by `re.entry` into natural reply threads,
-  // fold background worker report replies back into their worker's origin topic thread,
-  // and fold multi-turn pal exchanges sharing the same `peer:<id>:<topic>` together.
   function computeReplyThreads(allEntries) {
     const entries = allEntries || [];
     const cacheKey = `${curLang()}|${entriesFingerprint(entries)}|${knownWorkersFingerprint()}`;
@@ -10648,8 +10661,9 @@
   const pickedReplyOpts = new Map();
   const ICON_X = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   const ICON_PIN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="pin-body" d="M15 4.5l-4 4-4 1.5-1.5 1.5 7 7 1.5-1.5 1.5-4 4-4z"/><path d="M14.5 4l5.5 5.5M9 15l-4.5 4.5"/></svg>`;
-  let pendingOpen = false, pendingBarSig = "", pendingListSig = "", activePinId = "", lastPinTopId = "", flashEntry = { id: "", until: 0 }, jumpSeq = 0, superJumpHiding = false;
+  let flashEntry = { id: "", until: 0 }, jumpSeq = 0, superJumpHiding = false;
   const SUPER_JUMP_DIST = 120;
+  const SUPER_JUMP_DIST_MOBILE = 180;
 
   const SMART_SCROLL_GLIDE_PX = 180;
   const SMART_SCROLL_MAX_SMOOTH_PX = 1400;
@@ -10696,10 +10710,6 @@
       tid = setTimeout(done, 120);
     });
   }
-  // Distance-aware jump scroll: smooth when target is nearby (<= 1.5x viewport & <= 1400px);
-  // for long jumps across rich message histories, teleport instantaneously to ~180px before the
-  // target so the browser never rasterizes hundreds of intermediate bubbles, then perform a
-  // short smooth glide into place on the next animation frame.
   async function smartScrollCollie(sc, targetTop, opts = {}) {
     if (!sc) return "noop";
     const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight);
@@ -10744,7 +10754,7 @@
     return opts.isCanceled?.() ? "canceled" : "teleport-glide";
   }
   let _lastJumpUiKey = "", _prevJumpUnread = 0, _prevJumpShow = false, _jumpNudgeAlt = false;
-  function setSuperJumpVisible(btn, show, sc) {
+  function setSuperJumpVisible(btn, show, sc, opts = {}) {
     if (btn._jumpHideTimer) { clearTimeout(btn._jumpHideTimer); btn._jumpHideTimer = 0; }
     if (show) {
       btn.removeAttribute?.("data-closing");
@@ -10753,7 +10763,7 @@
     }
     const hadFocus = document.activeElement === btn;
     if (btn.hidden && !btn.hasAttribute?.("data-closing")) return;
-    if (prefersReducedMotion() || document.hidden || canTransitionDisplay() || typeof btn.getAnimations !== "function") {
+    if (opts.immediate || prefersReducedMotion() || document.hidden || canTransitionDisplay() || typeof btn.getAnimations !== "function") {
       btn.removeAttribute?.("data-closing");
       btn.hidden = true;
       if (hadFocus) sc?.focus?.({ preventScroll: true });
@@ -10815,9 +10825,14 @@
     const dist = typeof opts.dist === "number" ? opts.dist : (sc.scrollHeight - sc.scrollTop - sc.clientHeight);
     if (dist <= 24) superJumpHiding = false;
     const unreadCount = view === "collie" ? computeUnreadInfo().count : 0;
-    const threshold = unreadCount > 0 ? AT_BOTTOM_PX : SUPER_JUMP_DIST;
+    const baseThreshold = narrow() ? SUPER_JUMP_DIST_MOBILE : SUPER_JUMP_DIST;
+    let target = null;
+    let threshold = baseThreshold;
+    if (view === "collie" && !pendingOpen && !superJumpHiding && unreadCount > 0 && dist > AT_BOTTOM_PX) {
+      target = computeUnreadJumpTarget(sc, $("#super-thread"));
+      if (target && !target.fitsAtBottom) threshold = AT_BOTTOM_PX;
+    }
     const show = view === "collie" && !pendingOpen && !superJumpHiding && dist > threshold;
-    const target = show && unreadCount > 0 ? computeUnreadJumpTarget(sc, $("#super-thread")) : null;
     const stage = show && target?.isStage1 ? "unread-start" : "latest";
     const visibleNow = !btn.hidden && !btn.hasAttribute?.("data-closing");
     const uiKey = `${show ? 1 : 0}|${stage}|${unreadCount}`;
@@ -10871,7 +10886,7 @@
       btn.setAttribute("aria-label", ariaText);
     }
     if (visibleNow !== show) {
-      setSuperJumpVisible(btn, show, sc);
+      setSuperJumpVisible(btn, show, sc, { immediate: !show && pendingOpen });
     }
     if (!show) {
       if (btn._jumpNudgeTimer) { clearTimeout(btn._jumpNudgeTimer); btn._jumpNudgeTimer = 0; }
@@ -11001,290 +11016,66 @@
     }
     return false;
   }
-  function optimisticallyResolved(p, list = chatEntries()) {
-    const id = typeof p === "string" ? p : p?.id;
-    if (!id) return false;
-    if (dismissedLocal.has(id)) return true;
-    if (!pendingSays.length) return false;
-    if (optimisticallyReceded(id, list)) return true;
-    return pendingSays.some((m) => userReplyResolvesEntry(m, typeof p === "object" && p ? p : id, list));
-  }
-  function activePending() {
-    const list = sup.pending || [];
-    if (!list.length) return [];
-    const entries = pendingSays.length ? chatEntries() : sup.entries;
-    return list.filter((p) => p?.id && !optimisticallyResolved(p, entries));
-  }
-  function clientPinSummary(e) {
-    if (!e) return "";
-    let t = String(e.text || "");
-    if (e.role === "user") {
-      const split = splitUserAttachmentBlock(t);
-      t = split.paths.length ? (split.body.trim() + " 📎").trim() : split.body;
-    }
-    return plainLine(t.replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")).slice(0, 120) || plainLine(t).slice(0, 120);
-  }
-  function activePinned() {
-    const base = (sup.pinned || []).filter((p) => p?.id && pinnedLocal.get(p.id)?.pinned !== false);
-    const have = new Set(base.map((p) => p.id));
-    const added = [];
-    for (const [id, loc] of pinnedLocal) {
-      if (loc.pinned && !have.has(id) && loc.item) added.push(loc.item);
-    }
-    return added.length ? [...base, ...added] : base;
-  }
-  const pinDisplaySummary = (p) => { const yc = tx("common.youColon", "你："); return (p.role === "user" && p.summary && !p.summary.startsWith(yc) && !p.summary.startsWith("你：") ? yc + p.summary : p.summary || ""); };
-  async function togglePin(id, forceVal) {
-    if (!id) return;
-    const cur = activePinned().some((p) => p.id === id);
-    const next = typeof forceVal === "boolean" ? forceVal : !cur;
-    if (next === cur) return;
-    const e = chatEntries().find((x) => x.id === id);
-    pinnedLocal.set(id, {
-      pinned: next,
-      item: next ? { id, at: e?.at || new Date().toISOString(), role: e?.role || "collie", summary: clientPinSummary(e) } : null,
-    });
-    if (view === "collie") renderSuper();
-    try {
-      await api("/api/super/pin", { body: { id, pinned: next } });
-    } catch (err) {
-      pinnedLocal.delete(id);
-      if (view === "collie") renderSuper();
-      toast(err.message, "attn");
-    }
-  }
-  function pendingItemMeta(p, entries = chatEntries(), threadInfo = null, byId = null) {
-    if (!p) return { topic: "", kind: "check", actionLabel: tx("collie.todoCue", "待处理") };
-    const e = (p.id && byId?.get(p.id)) || (p.id && (entries || []).find((x) => x?.id === p.id)) || null;
-    let topic = cleanTopicText(e?.topic);
-    if (!topic && p.id && threadInfo) {
-      const rootId = threadInfo.allMsgToRoot?.get(p.id) || threadInfo.msgToRoot?.get(p.id) || "";
-      const th = rootId ? (threadInfo.allThreads?.get(rootId) || threadInfo.threads?.get(rootId) || null) : null;
-      topic = cleanTopicText(th?.topic);
-    }
-    if (!topic && e) {
-      const wName = typeof e.re?.worker === "string" ? e.re.worker.trim() : "";
-      if (wName) {
-        const w = (sup.workers || []).find((x) => x?.name === wName && cleanTopicText(x.topic));
-        if (w) topic = cleanTopicText(w.topic);
-      }
-      if (!topic && e.re?.entry && byId) {
-        let cur = byId.get(e.re.entry);
-        for (let step = 0; step < 64 && cur && !topic; step++) {
-          topic = cleanTopicText(cur.topic);
-          cur = cur.re?.entry ? byId.get(cur.re.entry) : null;
-        }
-      }
-    }
-    const hasOpts = (Array.isArray(p.options) && p.options.some((o) => typeof o === "string" && o.trim()))
-      || (e ? entryConfirmOptions(e).length > 0 : false);
-    const kind = hasOpts ? "opt" : "check";
-    const actionLabel = kind === "opt"
-      ? tx("collie.needsDecision", "待拍板")
-      : tx("collie.todoCue", "待处理");
-    return { topic, kind, actionLabel };
-  }
-  function renderPendingBar(opts = {}) {
-    const wrap = $("#pending-wrap"), bar = $("#pending-bar"), listEl = $("#pending-list");
-    if (!wrap) return;
-    const pend = activePending(), pinsAll = activePinned();
-    const pendIds = new Set(pend.map((p) => p.id));
-    const pinIds = new Set(pinsAll.map((p) => p.id));
-    const pinsOnly = pinsAll.filter((p) => !pendIds.has(p.id));
-    const total = pend.length + pinsOnly.length;
-    if (total < 2) pendingOpen = false;
-    if (!total) {
-      wrap.hidden = true;
-      wrap.classList.remove("open", "pin-only");
-      listEl.hidden = true;
-      pendingBarSig = pendingListSig = "";
-      activePinId = lastPinTopId = "";
-      if (!opts.skipJump) updateSuperJump();
-      return;
-    }
-    wrap.hidden = false;
-    wrap.classList.toggle("open", pendingOpen);
-    wrap.classList.toggle("pin-only", pend.length === 0);
-    const P = pend.length, M = pinsAll.length;
-    const lastPend = P ? pend[P - 1] : null;
-    const latestPin = M ? pinsAll[M - 1] : null;
-    const latestPinId = latestPin?.id || "";
-    if (latestPinId && latestPinId !== lastPinTopId) {
-      activePinId = latestPinId;
-      lastPinTopId = latestPinId;
-    } else if (!latestPinId) {
-      activePinId = lastPinTopId = "";
-    }
-    const shownPin = (activePinId && pinsAll.find((p) => p.id === activePinId)) || latestPin;
-    if (shownPin && shownPin.id !== activePinId) activePinId = shownPin.id;
-    const activeItem = lastPend || shownPin;
-    const sum = lastPend ? lastPend.summary : pinDisplaySummary(shownPin);
-    const activeBothPin = !!(lastPend && pinIds.has(lastPend.id));
-    const entries = P ? chatEntries() : [];
-    const byId = P ? new Map(entries.filter((x) => x?.id).map((x) => [x.id, x])) : null;
-    const threadInfo = P ? computeReplyThreads(entries) : null;
-    const activeMeta = lastPend ? pendingItemMeta(lastPend, entries, threadInfo, byId) : null;
-    const barSig = `${curLang()}:${total}:${P}:${M}:${activeItem?.id || ""}:${activeBothPin ? 1 : 0}:${activeMeta?.topic || ""}:${activeMeta?.kind || ""}:${sum}`;
-    if (barSig !== pendingBarSig) {
-      pendingBarSig = barSig;
-      let mainInner = "";
-      let mainTitle = sum;
-      if (P) {
-        const pinHtml = activeBothPin ? `<span class="pending-both-pin" title="${esc(tx("collie.pinned", "已钉住"))}" aria-hidden="true">${ICON_PIN}</span>` : "";
-        if (activeMeta?.topic) {
-          mainTitle = sum ? `${activeMeta.topic} · ${activeMeta.actionLabel} — ${sum}` : `${activeMeta.topic} · ${activeMeta.actionLabel}`;
-          mainInner = `<span class="pending-dot" aria-hidden="true"></span>${pinHtml}<span class="pending-topic">${esc(activeMeta.topic)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-${activeMeta.kind}">${esc(activeMeta.actionLabel)}</span>`;
-        } else {
-          mainInner = `<span class="pending-dot" aria-hidden="true"></span>${pinHtml}<span class="pending-label">${esc(tx("collie.pending", "待处理"))}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(sum)}</span>`;
-        }
-      } else {
-        mainInner = `<span class="pending-pin-ico" aria-hidden="true">${ICON_PIN}</span><span class="visually-hidden">${esc(tx("collie.pinnedColon", "已钉住："))}</span><span class="pending-sum">${esc(sum)}</span>`;
-      }
-      const mainBtn = `<button type="button" class="pending-main" data-goto-pending="${esc(activeItem.id)}" title="${esc(mainTitle)}">${mainInner}</button>`;
-      if (total === 1) {
-        const xBtn = lastPend
-          ? `<button type="button" class="pending-done" data-dismiss="${esc(activeItem.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>`
-          : `<button type="button" class="pending-x" data-unpin="${esc(activeItem.id)}" title="${esc(tx("collie.unpin", "取消钉住"))}" aria-label="${esc(tx("collie.unpin", "取消钉住"))}">${ICON_X}</button>`;
-        bar.innerHTML = `${mainBtn}${xBtn}`;
-      } else {
-        const moreTitle = P && M
-          ? tx("collie.viewAllPendingPin", "查看全部 {p} 条待处理与 {m} 条已钉住消息", { p: P, m: M })
-          : P
-            ? tx("collie.viewAllPending", "查看全部 {p} 条待处理消息", { p: P })
-            : tx("collie.viewAllPin", "查看全部 {m} 条已钉住消息", { m: M });
-        const moreAria = P && M
-          ? tx("collie.expandAllPendingPin", "展开全部 {p} 条待处理与 {m} 条已钉住消息", { p: P, m: M })
-          : P
-            ? tx("collie.expandAllPending", "展开全部 {p} 条待处理消息", { p: P })
-            : tx("collie.expandAllPin", "展开全部 {m} 条已钉住消息", { m: M });
-        const dismissAllBtn = P >= 2
-          ? `<button type="button" class="pending-dismiss-all" data-dismiss-all title="${esc(tx("collie.dismissAllTitle", "略过全部 {n} 条待处理", { n: P }))}" aria-label="${esc(tx("collie.dismissAllAria", "全部略过（{n} 条待处理）", { n: P }))}">${esc(tx("collie.dismissAll", "全部略过"))}</button>`
-          : "";
-        bar.innerHTML = `${mainBtn}<button type="button" class="pending-more" data-toggle-pending aria-expanded="${pendingOpen}" aria-controls="pending-list" title="${esc(moreTitle)}" aria-label="${esc(moreAria)}"><span class="pending-count">${total}</span><svg class="pending-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14l5-5 5 5"/></svg></button>${dismissAllBtn}`;
-      }
-    } else {
-      bar.querySelector("[data-toggle-pending]")?.setAttribute("aria-expanded", String(pendingOpen));
-    }
-    if (total >= 2 && pendingOpen) {
-      const pendMetaList = pend.map((p) => pendingItemMeta(p, entries, threadInfo, byId));
-      const listSig = JSON.stringify([
-        curLang(),
-        P ? "" : (shownPin?.id || ""),
-        pend.map((p, i) => [p.id, p.summary, p.at, pinIds.has(p.id) ? 1 : 0, pendMetaList[i].topic, pendMetaList[i].kind]),
-        pinsOnly.map((p) => [p.id, p.summary, p.at, p.role]),
-      ]);
-      if (listSig !== pendingListSig) {
-        pendingListSig = listSig;
-        const pendRows = [...pend].map((p, i) => ({ p, meta: pendMetaList[i] })).reverse().map(({ p, meta }) => {
-          const pinHtml = pinIds.has(p.id) ? `<span class="pending-both-pin" title="${esc(tx("collie.pinned", "已钉住"))}" aria-hidden="true">${ICON_PIN}</span>` : "";
-          const rowTitle = meta.topic
-            ? (p.summary ? `${meta.topic} · ${meta.actionLabel} — ${p.summary}` : `${meta.topic} · ${meta.actionLabel}`)
-            : p.summary;
-          const bodyHtml = meta.topic
-            ? `<span class="pending-topic-group"><span class="pending-topic">${esc(meta.topic)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-${meta.kind}">${esc(meta.actionLabel)}</span></span>`
-            : `<span class="pending-sum">${esc(p.summary)}</span>`;
-          return `<div class="pending-item">
-          <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" title="${esc(rowTitle)}">
-            <span class="pending-dot" aria-hidden="true"></span>${pinHtml}${bodyHtml}<span class="pending-time">${esc(sepTime(p.at))}</span>
-          </button><button type="button" class="pending-done" data-dismiss="${esc(p.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>
-        </div>`;
-        });
-        const pinRows = [...pinsOnly].reverse().map((p) => {
-          const ps = pinDisplaySummary(p);
-          const isCur = !P && shownPin && p.id === shownPin.id;
-          return `<div class="pending-item is-pin${isCur ? " is-active" : ""}">
-          <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" data-pick-pin="${esc(p.id)}" title="${esc(ps)}">
-            <span class="pending-pin-ico" aria-hidden="true">${ICON_PIN}</span><span class="pending-sum">${esc(ps)}</span><span class="pending-time">${esc(sepTime(p.at))}</span>
-          </button><button type="button" class="pending-x" data-unpin="${esc(p.id)}" title="${esc(tx("collie.unpin", "取消钉住"))}" aria-label="${esc(tx("collie.unpin", "取消钉住"))}">${ICON_X}</button>
-        </div>`;
-        });
-        const sep = pendRows.length && pinRows.length ? `<div class="pending-list-sep" role="separator"></div>` : "";
-        listEl.innerHTML = `${pendRows.join("")}${sep}${pinRows.join("")}`;
-      }
-      listEl.hidden = false;
-    } else {
-      listEl.hidden = true;
-      if (pendingListSig !== "") {
-        listEl.innerHTML = "";
-        pendingListSig = "";
-      }
-    }
-    if (!opts.skipJump) updateSuperJump();
-  }
-  async function dismissPending(id, opts = null) {
-    if (!id || dismissedLocal.has(id)) return;
-    const sc = view === "collie" ? viewScroller("collie") : null;
-    let keepSnap = null;
-    if (sc && !activeThreadRoot && !isCollieNearBottom(sc)) {
-      cancelCollieLayoutLock();
-      cancelInitialAnchor();
-      activeCollieRestore = null;
-      unreadAnchorApplied = true;
-      keepSnap = captureEntryAnchor(sc, id) || captureColliePos(sc);
-      if (keepSnap) keepSnap.atBottom = false;
-    }
-    dismissedLocal.add(id);
-    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
-    if (replyTo?.entry === id) setReply(null);
-    renderSide();
-    if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
-    else if (activeThreadRoot) syncThreadDrawer();
-    try {
-      if (opts?.keepalive) await api("/api/super/dismiss", { body: { id }, keepalive: true });
-      else await api("/api/super/dismiss", { body: { id } });
-    } catch (err) {
-      dismissedLocal.delete(id);
-      renderSide();
-      if (view === "collie") renderSuper();
-      else if (activeThreadRoot) syncThreadDrawer();
-      if (!opts?.silent) toast(err.message, "attn");
-    }
-  }
-  let dismissAllBusy = false;
-  async function dismissAllPending() {
-    if (dismissAllBusy) return;
-    const targets = activePending().map((p) => p.id).filter((id) => id && !dismissedLocal.has(id));
-    if (!targets.length) return;
-    dismissAllBusy = true;
-    const sc = view === "collie" ? viewScroller("collie") : null;
-    let keepSnap = null;
-    if (sc && !activeThreadRoot && !isCollieNearBottom(sc)) {
-      cancelCollieLayoutLock();
-      cancelInitialAnchor();
-      activeCollieRestore = null;
-      unreadAnchorApplied = true;
-      keepSnap = captureColliePos(sc);
-      if (keepSnap) keepSnap.atBottom = false;
-    }
-    const added = [];
-    for (const id of targets) {
-      dismissedLocal.add(id);
-      markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
-      added.push(id);
-      if (replyTo?.entry === id) setReply(null);
-      if (openInlineDecisionId === id) {
-        openInlineDecisionId = null;
-        lastInlineFocusMeta = null;
-      }
-    }
-    pendingOpen = false;
-    renderSide();
-    if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
-    try {
-      await api("/api/super/dismiss-all", { body: { thread: "chat:main" } });
-    } catch (err) {
-      for (const id of added) dismissedLocal.delete(id);
-      renderSide();
-      if (view === "collie") renderSuper();
-      toast(err.message, "attn");
-    } finally {
-      dismissAllBusy = false;
-    }
-  }
 
   // Older chat, loaded a page at a time when you ask: the hub only sends the
-  // latest 200 lines. olderMore: whether there is more before that.
+  // latest 60 lines. olderMore: whether there is more before that.
   let older = [], olderMore = null, olderBusy = false, olderBgFetch = false, olderShowRow = false, olderRowTimer = 0, superScrollRAF = 0;
+  const OLDER_TRIM_THRESHOLD = 250;
+  const OLDER_TRIM_KEEP = 60;
+  let olderTrimTimer = 0;
+  function cancelOlderTrimTimer() {
+    if (olderTrimTimer) { clearTimeout(olderTrimTimer); olderTrimTimer = 0; }
+  }
+  function canTrimOlderAtBottom(sc = $("#super-thread")?.parentElement) {
+    if (!older.length || view !== "collie" || !sc || !sc.isConnected || sc.clientHeight <= 0) return false;
+    if (olderBusy || activeJump || flashEntry.until > Date.now() || collieLayoutLock || collieInitialAnchor) return false;
+    if (activeCollieRestore && performance.now() < activeCollieRestore.until) return false;
+    if (collieScrolling || collieRevealScrollActive || activeThreadRoot || openInlineDecisionId || superSearchOpen) return false;
+    if (vvTransitioning || isKbFlipActive() || superComposing) return false;
+    if (!isCollieNearBottom(sc)) return false;
+    if (sessionUnreadMarkerId && older.some((e) => e?.id === sessionUnreadMarkerId) && computeUnreadInfo().count > 0) return false;
+    return true;
+  }
+  function maybeTrimOlderAtBottom(sc = $("#super-thread")?.parentElement) {
+    cancelOlderTrimTimer();
+    if (!canTrimOlderAtBottom(sc)) return false;
+    const supArr = sup.entries || [];
+    const have = new Set();
+    for (let i = 0; i < supArr.length; i++) if (supArr[i]?.id) have.add(supArr[i].id);
+    const oldUnique = older.filter((e) => e?.id && !have.has(e.id));
+    if (oldUnique.length + supArr.length <= OLDER_TRIM_THRESHOLD) return false;
+    const keepOlder = Math.max(0, OLDER_TRIM_KEEP - supArr.length);
+    if (oldUnique.length - keepOlder <= 0) return false;
+    const distBefore = Math.max(0, sc.scrollHeight - sc.scrollTop - sc.clientHeight);
+    const fromBottomBefore = sc.scrollHeight - sc.scrollTop;
+    const wasStick = collieStickBottom;
+    older = keepOlder > 0 ? oldUnique.slice(oldUnique.length - keepOlder) : [];
+    olderMore = true;
+    _chatEntriesCache = null;
+    _lastRenderedSuperEntries = null;
+    tdRootFetchTried.clear();
+    if (distBefore <= 1) {
+      renderSuper({ noEnterAnim: true });
+    } else {
+      renderSuper({
+        noEnterAnim: true,
+        once: true,
+        restore: { atBottom: false, useFromBottom: true, fromBottom: fromBottomBefore, scrollTop: sc.scrollTop },
+      });
+      if (wasStick) setCollieBottomStick(true);
+    }
+    captureViewScroll("collie", null, navCur);
+    syncCollieResizeBaseline();
+    return true;
+  }
+  function scheduleOlderTrimAtBottom(sc = $("#super-thread")?.parentElement, delayMs = 320) {
+    cancelOlderTrimTimer();
+    if (!older.length) return;
+    olderTrimTimer = setTimeout(() => {
+      olderTrimTimer = 0;
+      maybeTrimOlderAtBottom(sc);
+    }, delayMs);
+  }
   let _chatEntriesCache = null;
   let _lastRenderedSuperEntries = null;
   function findChatEntryById(id) {
@@ -11330,10 +11121,6 @@
           continue;
         }
       }
-      // Fallback for older hubs or mocks that do not echo client_msg_id on Entry:
-      // reconcile strictly newer server user entries with matching text and re.entry
-      // so SSE arriving ahead of the POST /api/super/say response never renders a
-      // duplicate optimistic bubble (which would momentarily flash a redundant quote bar).
       if (pendingSays.length) {
         for (let i = 0; i < pendingSays.length; i++) {
           const m = pendingSays[i];
@@ -11390,6 +11177,7 @@
     renderSuper(snap ? { restore: snap, once: true } : undefined);
   }
   async function loadOlder(keepPos = true, untilId = "") {
+    cancelOlderTrimTimer();
     const first = chatEntries().find((e) => e.id);
     if (olderBusy || !first) return false;
     const scroller = $("#super-thread")?.parentElement || null;
@@ -11400,9 +11188,6 @@
     clearTimeout(olderRowTimer);
     olderRowTimer = 0;
     if (!bgFetch) {
-      // Only show the top "加载中…" row if a slow fetch is still pending when
-      // the user is actually at the top edge; silent prefetching above the
-      // viewport avoids an unnecessary mid-scroll DOM shift and scrollTop write.
       olderRowTimer = setTimeout(() => {
         olderRowTimer = 0;
         showOlderRowIfAtTop(keepPos);
@@ -11433,9 +11218,6 @@
     if (!added && !hadRow) {
       return false;
     }
-    // Capture a FRESH scroll anchor right before prepending so any upward scroll
-    // that happened during the async fetch is preserved with 0px rebound, and
-    // apply it once synchronously without arming the 340ms activeCollieRestore lock.
     const finalSnap = keepPos && scroller
       ? (collieLayoutLock?.snap || { ...captureColliePos(scroller), useFromBottom: true })
       : null;
@@ -11453,7 +11235,7 @@
   function clearJumpFlashes() {
     if (flashClearTimer) { clearTimeout(flashClearTimer); flashClearTimer = 0; }
     if (typeof document?.querySelectorAll !== "function") return;
-    for (const el of document.querySelectorAll("#v-collie .msg.flash, #v-collie .event.flash, #v-collie .inplace-receipt.flash, #v-collie .reply-receipt.flash")) {
+    for (const el of document.querySelectorAll("#v-collie .msg.flash, #v-collie .event.flash, #v-collie .inplace-receipt.flash, #v-collie .reply-receipt.flash, #v-collie .rf-row.flash")) {
       el.classList.remove("flash");
     }
   }
@@ -11697,8 +11479,12 @@
     while (cur && !seen.has(cur)) {
       seen.add(cur);
       const ent = byId.get(cur);
-      if (!ent || !ent.in_place || !ent.re?.entry) return cur;
-      cur = ent.re.entry;
+      if (!ent) return cur;
+      if (ent.in_place && ent.re?.entry) {
+        cur = ent.re.entry;
+        continue;
+      }
+      return cur;
     }
     return id;
   }
@@ -11708,6 +11494,7 @@
     let targetId = resolveVisibleEntryId(opts?.targetId || rawId);
     if (!targetId) return;
     const seq = ++jumpSeq;
+    cancelOlderTrimTimer();
     cancelActiveJump();
     cancelCollieLayoutLock();
     cancelInitialAnchor();
@@ -11839,6 +11626,7 @@
   async function jumpToWorkerEvent(worker, beforeId, opts) {
     if (!worker) return;
     const seq = ++jumpSeq;
+    cancelOlderTrimTimer();
     cancelActiveJump();
     cancelCollieLayoutLock();
     cancelInitialAnchor();
@@ -12086,6 +11874,7 @@
       closeCollieMenus();
       clearDrawerReturnStack({ syncHistory: false });
       superSearchOpen = true;
+      if (typeof flushParkedSuperRows === "function") flushParkedSuperRows();
       wrap.hidden = false;
       btn.classList.add("on");
       btn.setAttribute("aria-expanded", "true");
@@ -12358,9 +12147,6 @@
     window.__collieHideSearchPanel?.();
   }
 
-  // Initial enter/reload scroll-anchor lock: keeps bottom or #unread-sep pinned
-  // while asynchronous screenshots / fonts expand #super-thread height, and
-  // releases immediately on the user's first manual scroll or after 2500ms.
   const INITIAL_ANCHOR_MS = 2500;
   let collieInitialAnchor = null;
   function cancelInitialAnchor() {
@@ -12508,10 +12294,10 @@
     const msgEl = el.querySelector?.(".msg.user");
     if (!msgEl) return null;
     const prevPinned = !!el.classList?.contains("is-pinned");
-    if (prevPinned !== !!item.pinned && typeof onBeforeMutate === "function") onBeforeMutate();
     const hasMedia = el.classList?.contains("has-media");
     const hasQuote = el.classList?.contains("has-quote");
     const isMediaOnly = el.classList?.contains("is-media-only");
+    if (prevPinned !== !!item.pinned && typeof onBeforeMutate === "function") onBeforeMutate();
     const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
@@ -12521,10 +12307,10 @@
     if (nextTitle) msgEl.setAttribute("title", nextTitle);
     else msgEl.removeAttribute("title");
     let layoutChanged = prevPinned !== !!item.pinned;
-    const curPin = el.querySelector?.(".pin-ind");
+    const curPin = el.querySelector?.(":scope > .pin-ind") || el.querySelector?.(".pin-ind");
     if (item.pinned && !curPin) {
       const pinEl = parseSuperNode(`<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>`);
-      if (pinEl) el.insertBefore(pinEl, el.firstElementChild || msgEl);
+      if (pinEl) el.insertBefore(pinEl, el.firstElementChild);
       layoutChanged = true;
     } else if (!item.pinned && curPin && curPin.parentNode === el) {
       el.removeChild(curPin);
@@ -12539,6 +12325,17 @@
       && el._collieEntryId === (item.entryId || "")) {
       const nextLbl = tx("collie.repliesCount", "{n} 条回复", { n: item.teCount });
       if (curCount.textContent !== nextLbl) curCount.textContent = nextLbl;
+      const pinBtn = oldFoot?.querySelector?.(".pin-btn[data-pin]");
+      if (pinBtn) {
+        const wantPin = !!item.pinned;
+        pinBtn.classList?.toggle?.("on", wantPin);
+        pinBtn.setAttribute?.("aria-pressed", String(wantPin));
+        const pinLbl = wantPin ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+        if (pinBtn.getAttribute?.("title") !== pinLbl) {
+          pinBtn.setAttribute?.("title", pinLbl);
+          pinBtn.setAttribute?.("aria-label", pinLbl);
+        }
+      }
     } else {
       const footHtml = item.renderFoot ? item.renderFoot() : "";
       if (footHtml) {
@@ -12577,9 +12374,8 @@
     const clapBtn = actsEl.querySelector?.(".clap-btn[data-clap]");
     const downvoteBtn = actsEl.querySelector?.(".downvote-btn[data-downvote]");
     const dvNoteBtn = actsEl.querySelector?.(".dv-note-btn[data-dv-note]");
-    const pinBtn = actsEl.querySelector?.(".pin-btn[data-pin]");
     if (!reBtn || reBtn.parentNode !== actsEl || reBtn.dataset?.re !== item.entryId) return false;
-    if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl || !pinBtn || pinBtn.parentNode !== actsEl) return false;
+    if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl) return false;
 
     const oldCopyOpenBtn = actsEl.querySelector?.(".copy-open-btn");
     const wantCopyOpenTarget = item.hasCoCheck ? null : item.copyOpenTarget;
@@ -12622,6 +12418,8 @@
     const wantHasEntry = !!(item.teRoot && item.teCount > 0);
     const wantFocusRoot = wantHasEntry ? "" : (item.rootId || "");
     const oldFocusBtn = actsEl.querySelector?.(".focus-btn");
+    const oldPinBtn = actsEl.querySelector?.(".pin-btn[data-pin]");
+    const oldTimeRef = actsEl.querySelector?.(".t");
     if (!wantFocusRoot) {
       if (oldFocusBtn && oldFocusBtn.parentNode === actsEl) actsEl.removeChild(oldFocusBtn);
     } else if (oldFocusBtn && oldFocusBtn.parentNode === actsEl) {
@@ -12636,17 +12434,22 @@
       }
     } else {
       const nextFocusBtn = parseSuperNode(focusActBtn(item.entryId, wantFocusRoot));
-      if (nextFocusBtn) actsEl.insertBefore(nextFocusBtn, pinBtn);
+      if (nextFocusBtn) actsEl.insertBefore(nextFocusBtn, oldPinBtn || oldTimeRef || null);
     }
 
     const wantPinned = !!item.pinned;
-    pinBtn.classList?.toggle?.("on", wantPinned);
-    const wantPressed = String(wantPinned);
-    if (pinBtn.getAttribute?.("aria-pressed") !== wantPressed) pinBtn.setAttribute?.("aria-pressed", wantPressed);
-    const pinLbl = wantPinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
-    if (pinBtn.getAttribute?.("title") !== pinLbl) {
-      pinBtn.setAttribute?.("title", pinLbl);
-      pinBtn.setAttribute?.("aria-label", pinLbl);
+    if (oldPinBtn && oldPinBtn.parentNode === actsEl) {
+      oldPinBtn.classList?.toggle?.("on", wantPinned);
+      const wantPressed = String(wantPinned);
+      if (oldPinBtn.getAttribute?.("aria-pressed") !== wantPressed) oldPinBtn.setAttribute?.("aria-pressed", wantPressed);
+      const pinLbl = wantPinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+      if (oldPinBtn.getAttribute?.("title") !== pinLbl) {
+        oldPinBtn.setAttribute?.("title", pinLbl);
+        oldPinBtn.setAttribute?.("aria-label", pinLbl);
+      }
+    } else {
+      const nextPinBtn = parseSuperNode(pinActBtn(item.entryId, wantPinned));
+      if (nextPinBtn) actsEl.insertBefore(nextPinBtn, oldTimeRef || null);
     }
 
     if (item.at !== undefined) {
@@ -12759,9 +12562,6 @@
 
     carryRichVisualState(msgEl, freshMsg);
 
-    // Preserve live file image galleries, mounted HTML iframe cards, and open inline
-    // reply boxes in place without detaching them (detaching an <iframe> reloads it;
-    // detaching an open <textarea> drops focus/IME composition and replays animations).
     const liveAnchorKey = (node, isLive) => {
       if (!node || node.nodeType !== 1) return "";
       if (node.hasAttribute?.("data-file-gallery-wrap") && node.dataset?.gallerySig) {
@@ -12883,11 +12683,6 @@
         }
       }
     } else {
-      // Avatar-only signature changes (#t17083 identity upload/restore bumps
-      // identityProfile.rev; #t17085 async Pals seed bumps peerAvatarVersion)
-      // keep msgSig/cont unchanged, so the sig-diff path lands here. Sync the
-      // avatar markup whenever it actually differs instead of stamping the new
-      // sig over a stale default mark.
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
       if (av && !item.cont) {
         const entry = item.entryId ? findChatEntryById(item.entryId) : null;
@@ -13433,58 +13228,29 @@
         return { mutated: true, added: 0, updated: 0, removed: 0, reused: 0, animated: 0, earlierAnimated: 0, fullRebuild: true, layoutChanged: true };
       }
       const frag = document.createDocumentFragment();
+      const stampInit = (el, it) => {
+        el._collieKey = it.key;
+        el._collieSig = it.sig;
+        if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
+        if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
+        if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
+        if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
+        if (it.entryId !== undefined) el._collieEntryId = it.entryId;
+        markSuperAnimatedKey(it.key);
+        if (it.entryId) markSuperAnimatedKey(it.entryId);
+        nodeMap.set(it.key, el);
+        frag.appendChild(el);
+      };
+      let parsed = null;
       if (items.length > 16) {
         _superPatchTpl.innerHTML = items.map((it) => it.render()).join("");
-        const parsed = [..._superPatchTpl.content.children];
-        if (parsed.length === items.length) {
-          for (let i = 0; i < items.length; i++) {
-            const el = parsed[i], it = items[i];
-            el._collieKey = it.key;
-            el._collieSig = it.sig;
-            if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
-            if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
-            if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
-            if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
-            if (it.entryId !== undefined) el._collieEntryId = it.entryId;
-            markSuperAnimatedKey(it.key);
-            if (it.entryId) markSuperAnimatedKey(it.entryId);
-            nodeMap.set(it.key, el);
-            frag.appendChild(el);
-          }
-        } else {
-          _superPatchTpl.innerHTML = "";
-          for (let i = 0; i < items.length; i++) {
-            const it = items[i], el = parseSuperNode(it.render());
-            if (!el) continue;
-            el._collieKey = it.key;
-            el._collieSig = it.sig;
-            if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
-            if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
-            if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
-            if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
-            if (it.entryId !== undefined) el._collieEntryId = it.entryId;
-            markSuperAnimatedKey(it.key);
-            if (it.entryId) markSuperAnimatedKey(it.entryId);
-            nodeMap.set(it.key, el);
-            frag.appendChild(el);
-          }
-        }
-      } else {
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i], el = parseSuperNode(it.render());
-          if (!el) continue;
-          el._collieKey = it.key;
-          el._collieSig = it.sig;
-          if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
-          if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
-          if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
-          if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
-          if (it.entryId !== undefined) el._collieEntryId = it.entryId;
-          markSuperAnimatedKey(it.key);
-          if (it.entryId) markSuperAnimatedKey(it.entryId);
-          nodeMap.set(it.key, el);
-          frag.appendChild(el);
-        }
+        const kids = [..._superPatchTpl.content.children];
+        if (kids.length === items.length) parsed = kids;
+        else _superPatchTpl.innerHTML = "";
+      }
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i], el = parsed ? parsed[i] : parseSuperNode(it.render());
+        if (el) stampInit(el, it);
       }
       while (box.firstChild) box.removeChild(box.firstChild);
       box.appendChild(frag);
@@ -13691,12 +13457,6 @@
     return { mutated: added + updated + removed + moved > 0, added, updated, removed, reused, animated, earlierAnimated, fullRebuild: false, layoutChanged, tailCollieEl, optCollapseFlips };
   }
 
-  // Anti-flicker state for the in-stream "Collie 在想…" row (#super-working):
-  // - Background silent turns (worker reports / timers / system checks when the
-  //   human isn't waiting on a reply) stay quietly in the header #router-status
-  //   instead of popping an avatar bubble in and out of the chat stream.
-  // - Human-initiated turns debounce brief (<180ms) mount blips and short (<350ms)
-  //   status dips, while hiding immediately (0ms) the instant Collie replies.
   const SUPER_BUSY_SHOW_MS = 180;
   const SUPER_BUSY_HIDE_MS = 350;
   let superBusyShown = null;
@@ -13740,7 +13500,7 @@
   }
   function resolveSuperBusy(r, allEntries, opts = {}) {
     if (hydratedFromCache && !liveSuperSynced) return null;
-    const rawBusy = r.replied ? null : {
+    const rawBusy = r.replied || (!r.alive && r.status !== "starting" && r.error?.code === "auth") ? null : {
       working: resolveSuperWorkingText(r),
       starting: tx("collie.banner.starting", "Collie 正在醒来…"),
       blocked: tx("collie.banner.blocked", "Collie 在等你在电脑上确认"),
@@ -13983,15 +13743,6 @@
     return true;
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // #t16604 Style A · centered frameless onboarding for the empty Collie chat.
-  // State machine: loading → ready | pick | none | fail. Aggregate data comes
-  // from the additive GET /api/super/onboarding; the fail phase also reads the
-  // live sup.router.error pushed through the super snapshot/SSE. Every mutation
-  // reuses the existing engine-switch / router-restart / onboarding-detect APIs.
-  // Code-suffixed i18n keys are reached through the literal maps below so the
-  // tx() key scanner in i18n_test.go only ever captures real dictionary keys.
-  // ─────────────────────────────────────────────────────────────────────────
   const ONB_CODES = ["not_installed", "auth", "rate", "quota", "network", "launch_failed", "unknown"];
   const ONB_BADGE = {
     not_installed: { key: "collie.onb.failBadge.not_installed", zh: "引擎未安装" },
@@ -14013,7 +13764,7 @@
   };
   const ONB_HUMAN = {
     not_installed: { key: "collie.onb.failHuman.not_installed", zh: "没有在本机找到 {engine} 的可执行文件。请先安装该引擎并完成登录，或一键切换到其他已安装引擎。" },
-    auth: { key: "collie.onb.failHuman.auth", zh: "当前本机登录凭据已失效，暂时无法建立对话。你可以先一键切到其他已就绪引擎，或在终端重新登录后重试。" },
+    auth: { key: "collie.onb.failHuman.auth", zh: "你已登录 Collie，但底层 {engine} CLI 的本机登录凭据已失效，暂时无法建立对话。你可以先一键切到其他已就绪引擎，或在终端重新登录后重试。" },
     rate: { key: "collie.onb.failHuman.rate", zh: "上游接口返回了临时限流，预计几分钟后自动恢复。你可以先切到本机已就绪的其他引擎继续对话。" },
     quota: { key: "collie.onb.failHuman.quota", zh: "{engine} 账户额度或余额已用完，暂时无法发起请求。请在对应账户补充额度后重试，或切换到其他已装引擎。" },
     network: { key: "collie.onb.failHuman.network", zh: "{engine} 无法连接到网络服务，可能是网络、代理或 DNS 问题。检查网络后重试，或切换到其他已装引擎。" },
@@ -14026,13 +13777,30 @@
     network: { key: "collie.onb.hint.network", zh: "检查网络或代理设置后重试。" },
     generic: { key: "collie.onb.hint.generic", zh: "查看上方诊断，或切换其他引擎。" },
   };
-  // Recovery foot for the fail shell. The approved Style A prototype pins a
-  // real re-login command in the <code> chip for the credential case
-  // (`agy auth login` for Antigravity); other codes keep the short localized
-  // action sentence. Returns { cmd } for a neutral command chip or { text }.
+  function cliAuthMeta(kind, loginCmd) {
+    const wk = onbWebKind(kind || sup.router?.kind || "");
+    const engine = wk === "antigravity" ? "Antigravity"
+      : wk === "claude" ? "Claude Code"
+      : wk === "codex" ? "Codex"
+      : wk === "cursor" ? "Cursor"
+      : (onbEngineName(wk) || wk || "CLI");
+    const bin = wk === "antigravity" ? "agy"
+      : wk === "claude" ? "claude"
+      : wk === "codex" ? "codex"
+      : wk === "cursor" ? "cursor-agent"
+      : (wk || "cli");
+    const cmd = String(loginCmd || "").trim() || (
+      wk === "antigravity" ? "agy"
+        : wk === "claude" ? "claude auth login"
+        : wk === "codex" ? "codex login"
+        : wk === "cursor" ? "cursor-agent login"
+        : bin
+    );
+    return { wk, engine, bin, cmd };
+  }
   function onbRetryHint(code, kind) {
     if (code === "auth") {
-      const cmd = kind === "antigravity" ? "agy auth login"
+      const cmd = kind === "antigravity" ? "agy"
         : kind === "claude" ? "claude auth login"
         : kind === "codex" ? "codex login"
         : kind === "cursor" ? "cursor-agent login"
@@ -14045,6 +13813,25 @@
     }
     const hint = ONB_HINT[code] || ONB_HINT.generic;
     return { text: tx(hint.key, hint.zh) };
+  }
+  function routerAuthNoticeError(r) {
+    if (!r || r.alive || r.status === "starting") return null;
+    if (!r.error || r.error.code !== "auth") return null;
+    return r.error;
+  }
+  function renderRouterAuthNotice(r) {
+    const err = routerAuthNoticeError(r);
+    if (!err) return "";
+    const meta = cliAuthMeta(err.kind || r.kind, err.login_cmd);
+    const titleText = err.reason === "not_signed_in"
+      ? tx("collie.authNotice.titleNotSignedIn", "你已登录 Collie，但底层 {engine} CLI（{bin}）尚未登录", { engine: meta.engine, bin: meta.bin })
+      : tx("collie.authNotice.titleExpired", "你已登录 Collie，但底层 {engine} CLI（{bin}）登录态已失效", { engine: meta.engine, bin: meta.bin });
+    const cmdChip = `<span class="ra-cmd-wrap"><code class="ask-login-cmd">${esc(meta.cmd)}</code><button type="button" class="ra-copy" data-act="copy-cli-cmd" data-cmd="${esc(meta.cmd)}" aria-label="${esc(tx("collie.authNotice.copyAria", "复制终端登录命令 {cmd}", { cmd: meta.cmd }))}"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 10.5V3.5A1.5 1.5 0 0 1 4.5 2h7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button><span class="ra-copy-tip" role="status"></span></span>`;
+    const stepTpl = tx("collie.authNotice.step", "请先在电脑终端运行 {cmd} 完成登录，再点「我已登录，重试」（排队中的消息不会丢）。");
+    const stepHTML = esc(stepTpl).replace("{cmd}", cmdChip);
+    const retryBtn = `<button type="button" class="ask-login-retry" data-act="login-retry"><svg class="ask-login-retry-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="ask-login-retry-label">${esc(tx("collie.askLoginRetry", "我已登录，重试"))}</span></button>`;
+    const switchBtn = `<button type="button" class="ra-switch" data-act="open-engine-pop">${esc(tx("collie.authNotice.switchEngine", "切换引擎"))}</button>`;
+    return `<div class="router-auth-note" role="note" data-router-auth-code="auth" data-router-auth-kind="${esc(meta.wk)}"><div class="ra-main"><div class="ra-title"><span class="dot blocked" aria-hidden="true"></span><span>${esc(titleText)}</span></div><div class="ra-step">${stepHTML}</div></div><div class="ra-actions">${retryBtn}${switchBtn}</div></div>`;
   }
   const ONB_COMPOSER_PH = {
     pick: { key: "collie.onb.composer.pick", zh: "选好引擎并启动后，即可在这里直接对话…" },
@@ -14135,8 +13922,7 @@
       const res = await api("/api/super/settings", { body: { settings: nextSettings } });
       if (res?.settings) {
         recommendedBase = { ...res.settings };
-        if (autoCache.settings) autoCache.settings.data = res;
-        else autoCache.settings = { data: res };
+        cacheSettingsData(res, true);
         if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
       }
       morningNudge = { status: "enabled" };
@@ -14305,10 +14091,6 @@
     return CHP_ENGINE_SHORT[wk] || kind || "";
   }
   function onbModelInfo(kind) { return onb.models[kind] || { models: [], default: "" }; }
-  // Human-readable fallback for raw model ids when the catalog has not
-  // resolved (slow/failed /api/models probe, aborted fetch, or an older
-  // backend). Catalog labels such as "Gemini 4 Neon (Medium)" always win;
-  // this keeps the ready sentence readable instead of leaking a kebab id.
   function onbHumanModelId(raw) {
     const id = String(raw || "").split("/").pop().replace(/_/g, "-").trim();
     if (!id) return "";
@@ -14452,12 +14234,6 @@
     const seq = ++onb.fetchSeq;
     if (!silent) onb.loadState = "loading";
     try {
-      // Bounded single-retry aggregate fetch: a request wedged by a hub
-      // restart or a network switch must never leave the empty chat on the
-      // infinite "detecting engines" skeleton. Each attempt is capped at 8s;
-      // a hung first attempt pays the timeout before the immediate retry, and
-      // a fast failure retries once right away. Two failures fall through to
-      // the legacy hello via the catch below; the composer stays live.
       let d = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (seq !== onb.fetchSeq) return;
@@ -14479,11 +14255,6 @@
         onb.selectedKind = cur && kinds.includes(cur) ? cur : (kinds[0] || "");
       }
       if (!onb.selectedModel) onb.selectedModel = "";
-      // Paint the data-driven phase NOW (ready/pick/none/fail shell with the
-      // real CLI checklist / engine rows / error reason) instead of blocking the
-      // first data render on every model-catalog fetch. Model chips and the
-      // ready model label refine in the follow-up force render below; a slow
-      // /api/models probe can never leave the guide on the loading skeleton.
       try { renderSuper({ force: true }); } catch {}
       await Promise.all(kinds.map((kind) => ensureOnbModels(kind)));
       if (seq !== onb.fetchSeq) return;
@@ -14685,10 +14456,20 @@
     const errKind = onbWebKind(err.kind || onb.data?.current || onb.launchKind);
     const engineName = errKind ? onbEngineName(errKind) : "";
     const engineVar = { engine: engineName || "Collie" };
-    const badgeText = tx(ONB_BADGE[code].key, ONB_BADGE[code].zh);
-    const titleText = tx(ONB_TITLE[code].key, ONB_TITLE[code].zh, engineVar);
-    const humanText = tx(ONB_HUMAN[code].key, ONB_HUMAN[code].zh, engineVar);
-    const hint = onbRetryHint(code, errKind);
+    const isNotSignedIn = code === "auth" && err.reason === "not_signed_in";
+    const authMeta = cliAuthMeta(errKind, err.login_cmd);
+    const badgeText = isNotSignedIn
+      ? tx("collie.onb.failBadge.authNotSignedIn", "底层引擎未登录")
+      : tx(ONB_BADGE[code].key, ONB_BADGE[code].zh);
+    const titleText = isNotSignedIn
+      ? tx("collie.onb.failTitle.authNotSignedIn", "底层 {engine} CLI 尚未登录", { engine: authMeta.engine })
+      : tx(ONB_TITLE[code].key, ONB_TITLE[code].zh, engineVar);
+    const humanText = isNotSignedIn
+      ? tx("collie.onb.failHuman.authNotSignedIn", "你已登录 Collie，但底层 {engine} CLI（{bin}）还未在终端登录。请先在本机终端运行 {cmd} 完成登录，再点击下方重试，或直接一键切到其他已就绪引擎。", { engine: authMeta.engine, bin: authMeta.bin, cmd: authMeta.cmd })
+      : tx(ONB_HUMAN[code].key, ONB_HUMAN[code].zh, engineVar);
+    const hint = (code === "auth" && err.login_cmd)
+      ? { cmd: String(err.login_cmd) }
+      : onbRetryHint(code, errKind);
     const hintChip = hint.cmd
       ? `<code class="tech-cmd">${esc(hint.cmd)}</code>`
       : `<code>${esc(hint.text || "")}</code>`;
@@ -14770,9 +14551,6 @@
   }
 
   function onbOpenHeadPop() {
-    // Route through the canonical header trigger so the whole real popover
-    // subsystem (native popovertarget toggle, openPop content/focus/positioning)
-    // runs exactly as when the user clicks the top-bar button.
     const btn = chpBtnEl();
     try {
       if (btn && typeof btn.click === "function") { btn.click(); return; }
@@ -14789,11 +14567,6 @@
     if (!box || typeof box.addEventListener !== "function") return;
     onb.bound = true;
     box.addEventListener("click", (e) => { void onbThreadClick(e); });
-    // The <details> `toggle` event is non-bubbling in Chromium/Firefox, so a
-    // bubble-phase delegate on #super-thread never sees it. Capture phase on
-    // the persistent thread box still receives it and keeps onb.diagOpen in
-    // sync across the re-renders that rebuild the <details> (copy-diag,
-    // launch/alt switching), otherwise the panel collapses on every action.
     box.addEventListener("toggle", (e) => {
       const d = e.target && e.target.closest ? e.target.closest("details.tech-details") : null;
       if (d) onb.diagOpen = !!d.open;
@@ -15016,9 +14789,6 @@
     }
   }
 
-  // Marker-owned composer gating: only this module ever sets/clears the
-  // data-onbgated markers, so bindComposer's private sending state and the
-  // normal placeholder are never fought over.
   function applyOnbComposer(phase) {
     const form = $("#super-composer");
     const input = $("#super-input");
@@ -15107,9 +14877,6 @@
     const stCls = "status " + collieDot(r.status);
     if (st.className !== stCls) st.className = stCls;
     setHTML(st, `<span class="dot ${esc(collieDot(r.status))}"></span>${esc(r.replied ? tx("collie.st.wrapping", "在收尾") : collieStatus(r.status))}`);
-    // While Collie is busy on a human turn (or blocked/dreaming), show the indicator
-    // where its next message will appear; quiet background inspections stay in header,
-    // and desktop side-by-side focus drawer keeps the left stream calm without a mirrored thinking row.
     const rawBusyInfo = resolveSuperBusy(r, allEntries, opts || {});
     const busyInfo = drawerSideBySide ? null : rawBusyInfo;
     const busy = busyInfo?.text || null;
@@ -15191,11 +14958,6 @@
     }
 
     const isEmptyChat = !sup.entries.length && !pendingSays.length;
-    // #t16604 Style A onboarding gate: only the real Collie view after the
-    // pre-auth cache boot, and only when the conversation has no real
-    // user/Collie turns (system/wake/error events do not count). Every other
-    // render path (VM harnesses with view=null, pre-auth paint, active chats)
-    // keeps the exact legacy __hello__/thread rendering.
     const onbHistoryFreeNow = onbHistoryFree(allEntries);
     const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);
     if (onbActiveNow && onb.loadState === "") loadOnboarding();
@@ -15203,13 +14965,7 @@
     let curThreadInfo = { threads: new Map(), allThreads: new Map(), msgToRoot: new Map(), allMsgToRoot: new Map() };
     const pendList = activePending();
     const pinList = activePinned();
-    const needs = state.agents.filter(isAgentAskVisible);
-    if (!cachePreAuth) {
-      for (const a of needs) {
-        const got = superAsks.get(a.pane_id);
-        if (!got || Date.now() - got.at > 4000) loadSuperAsk(a.pane_id);
-      }
-    }
+    ensureSuperAsksFresh();
 
     if (!isEmptyChat) {
       const unreadNow = computeUnreadInfo(allEntries, readCursorId);
@@ -15239,6 +14995,7 @@
 
     const curDayStamp = dayBounds();
     const openFilePathNow = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
+    const routerAuthErr = !onbActiveNow ? routerAuthNoticeError(r) : null;
     // Fast structural key for #super-thread body: skip item diffing when completely unchanged.
     const nextBodyKey = [
       curLang(),
@@ -15248,18 +15005,19 @@
       olderShowRow ? 1 : 0,
       curDayStamp,
       sup.hasPending ? 1 : 0,
-      pendList.map((p) => p.id).join(","),
+      pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(","),
+      pinList.map((p) => p.id).join(","),
       dismissedLocal.size ? [...dismissedLocal].join(",") : "",
       pickedReplyOpts.size ? [...pickedReplyOpts.entries()].map(([k, v]) => `${k}:${v.sending ? 1 : 0}:${v.state || "picked"}:${v.inPlace ? 1 : 0}:${v.text}`).join(",") : "",
       openInlineDecisionId || "",
       replyTo?.mode === "supplement" ? (replyTo.entry || "") : "",
       inlineDraftDotsFingerprint(),
-      pinList.map((p) => p.id).join(","),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
       superThreadWorkerFingerprint(),
       superAsksGen,
       onbActiveNow ? onbBodyPart() : "onb-off",
+      routerAuthErr ? `${routerAuthErr.code}:${routerAuthErr.reason || ""}:${routerAuthErr.kind || ""}:${routerAuthErr.login_cmd || ""}:${routerAuthErr.at || ""}` : "",
       shouldShowMobileNudge() ? 1 : 0,
       morningNudge.status || "",
     ].join("|");
@@ -15282,7 +15040,7 @@
     let pendingOptFlips = null;
     try {
     if (!force && nextBodyKey === superBodyKey && (!canPatchSuperDom(box) || box.firstElementChild)) {
-      renderPendingBar({ skipJump: true });
+      renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
       syncActiveFileMarks(box, openFilePathNow);
       if (!busyChanged && !crewChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
@@ -15321,7 +15079,7 @@
         let prevCollieInfo = null;
         let lastUser = "", sinceUser = 0, lastEvent = "", lastEventId = "", lastCollie = "", sinceCollie = 0;
         const threadInfo = curThreadInfo;
-        const pendIds = new Set(pendList.map((p) => p.id));
+        const actionPendIds = new Set(pendList.map((p) => p.id));
         const pinIds = new Set(pinList.map((p) => p.id));
         const openFilePath = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
         const workerByNameMap = getWorkerLookup().byName;
@@ -15344,8 +15102,8 @@
           if (q.entry && q.entry === lastCollie && !sinceCollie) return null;
           if (q.entry && q.entry === lastEventId) return null;
           if (!q.entry && q.worker && q.worker === lastEvent) return null;
-          const targetId = q.entry || (q.worker ? findWorkerEventBefore(q.worker, idx) : "");
           const k = entryKey(e);
+          const targetId = q.entry || (q.worker ? findWorkerEventBefore(q.worker, idx) : "");
           const tr = threadInfo.allMsgToRoot.get(k) || "";
           const trTh = tr ? threadInfo.allThreads.get(tr) : null;
           const isWorkerQuote = !!(q.worker || threadInfo.workerReportOf?.has(k) || (targetId && threadInfo.byId.get(targetId)?.role === "event"));
@@ -15445,7 +15203,6 @@
             prevCollieInfo = null;
           }
           if (at) lastAt = at;
-          const pinned = !!(e.id && pinIds.has(e.id));
           const eRoot = eKey ? (threadInfo.allMsgToRoot.get(eKey) || "") : "";
           const showEntry = !!(eKey && threadInfo.showEntryOn.has(eKey));
           const teRoot = showEntry ? (threadInfo.msgToRoot.get(eKey) || "") : "";
@@ -15486,11 +15243,12 @@
             const srcSig = `${e.source_label || ""}\x1f${e.source_url || ""}\x1f${e.source_handoff ? 1 : 0}`;
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const vidVerSig = VIDEO_EXT.test(e.text || "") ? `|vf:${failedMediaVideosVer}` : "";
+            const isPinned = !!(e.id && pinIds.has(e.id));
             const msgSig = `u:${curLang()}:${qSig}|${srcSig}|${inPlaceHtml}${vidVerSig}|${e.text || ""}`;
-            const sig = `u|${e.id || ""}|${at}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|${curDayStamp}|${msgSig}`;
+            const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|${curDayStamp}|${msgSig}`;
             const renderFoot = () => {
               const entryBtn = renderThreadEntryBtn(eKey, teRoot, teCount);
-              const acts = mineActs(e, at, pinned, entryBtn ? "" : eRoot);
+              const acts = mineActs(e, at, isPinned, entryBtn ? "" : eRoot);
               return entryBtn ? `<div class="msg-foot">${entryBtn}${acts}</div>` : acts;
             };
             items.push({
@@ -15500,14 +15258,14 @@
               msgSig,
               canPromoteInPlace: true,
               entryId: e.id || "",
-              pinned,
+              pinned: isPinned,
               rootId: eRoot,
               teRoot,
               teCount,
               at,
               renderFoot,
               render: () => {
-                const pinBadge = pinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+                const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
                 const srcBadgeHtml = renderSourceBadgeHtml(e);
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
                 const parts = parseUserParts(e.text);
@@ -15515,10 +15273,11 @@
                 const mediaHtml = renderUserAttachments(parts);
                 const idTitleAttrs = `data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}`;
                 const quoteCls = quoteHtml ? " has-quote" : "";
+                const pinCls = isPinned ? " is-pinned" : "";
                 if (mediaHtml && !parts.hasBubbleContent) {
-                  return `<div class="mine is-media-only${quoteCls}${pinned ? " is-pinned" : ""}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
+                  return `<div class="mine is-media-only${quoteCls}${pinCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
                 }
-                return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinned ? " is-pinned" : ""}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="msg user" ${idTitleAttrs}>${parts.textHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
+                return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="msg user" ${idTitleAttrs}>${parts.textHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
               },
             });
             lastUser = eKey; sinceUser = 0; lastEvent = ""; lastEventId = ""; sinceCollie++;
@@ -15531,18 +15290,19 @@
             const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(e.id));
             const hasCoCheck = !!(copyOpenTarget && isPureCheckEntry(e));
             const actsCopyOpenTarget = hasCoCheck ? null : copyOpenTarget;
-            const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, pendIds, hasCoCheck ? { copyOpenTarget } : null) : "";
-            const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, pendIds, hasCoCheck ? { copyOpenTarget } : null) : "");
+            const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, actionPendIds, hasCoCheck ? { copyOpenTarget } : null) : "";
+            const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, actionPendIds, hasCoCheck ? { copyOpenTarget } : null) : "");
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const artifactsSig = entryArtifactsSig(e);
             const claps = effectiveClaps(e.id, e);
             const downvoted = effectiveDownvoted(e.id, e);
             const dvNote = downvoted && isDownvoteNoteActive(e.id);
+            const isPinned = !!(e.id && pinIds.has(e.id));
             const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${qSig}|${srcSig}|${artifactsSig}|${e.text || ""}`;
-            const sig = `${msgSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|${pinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+            const sig = `${msgSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|${teRoot}:${teCount}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
             const renderFoot = () => {
               const entryBtn = renderThreadEntryBtn(eKey, teRoot, teCount);
-              const acts = msgActs(e, at, pinned, entryBtn ? "" : eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
+              const acts = msgActs(e, at, isPinned, entryBtn ? "" : eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
               return entryBtn ? `<div class="msg-foot">${entryBtn}${acts}</div>` : acts;
             };
             items.push({
@@ -15557,7 +15317,7 @@
               entryId: e.id || "",
               at,
               cont,
-              pinned,
+              pinned: isPinned,
               claps,
               downvoted,
               dvNote,
@@ -15571,13 +15331,13 @@
               teCount,
               renderFoot,
               render: () => {
-                const pinBadge = pinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+                const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
                 const srcBadgeHtml = renderSourceBadgeHtml(e);
                 const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
                 const artifactsHtml = renderEntryArtifacts(e, "");
                 const optsHtml = renderOpts();
                 const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
-                return `<div class="say${cont ? " cont" : ""}${pinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+                return `<div class="say${cont ? " cont" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${renderQuoteHtml(qi, e)}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
               },
             });
             sinceUser++; lastEvent = ""; lastEventId = ""; lastCollie = eKey; sinceCollie = 0;
@@ -15619,7 +15379,13 @@
             const whenStr = hhmm(at || e.at);
             if (e.tone === "spawn") {
               const endedErr = !!(w && w.ended && (w.status === "error" || w.status === "failed"));
-              const dState = retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : (erroredW || endedErr) ? "error" : "done";
+              const spawnAgeMs = e.at ? (Date.now() - (+new Date(e.at) || 0)) : Infinity;
+              const justSpawned = Number.isFinite(spawnAgeMs) && spawnAgeMs >= -5000 && spawnAgeMs < 15000;
+              const liveStarting = !!(
+                (!w && justSpawned && !past) ||
+                (w && !w.ended && (wSt === "unknown" || wSt === "shell" || wSt === "" || (justSpawned && wSt !== "done" && wSt !== "gone")))
+              );
+              const dState = retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : (erroredW || endedErr) ? "error" : liveStarting ? "running" : "done";
               const dlIndHtml = (dState === "running" || dState === "retrying")
                 ? `<span class="dl-spin${dState === "retrying" ? " is-attn" : ""}" aria-hidden="true"></span>`
                 : `<span class="dl-dot${dState === "blocked" ? " is-attn" : dState === "error" ? " is-danger" : " is-done"}" aria-hidden="true"></span>`;
@@ -15726,16 +15492,9 @@
       }
       const morningItem = renderMorningNudgeItem();
       if (morningItem) items.push(morningItem);
-      if (needs.length) {
-        const needsHtml = `<div class="needs">` + needs.map((a) => {
-          const got = superAsks.get(a.pane_id);
-          if (got?.a) return superAskHTML(got.a, a);
-          return `<a class="need" href="#/p/${encodeURIComponent(a.pane_id)}">
-        <span class="dot blocked"></span>
-        <span class="body"><div class="name">${esc(tx("collie.blockedNeedsYou", "{name} 等你确认", { name: title(a) }))}</div><div class="sub">${esc(a.name === ROUTER ? tx("collie.blockedRouterSub", "它停在一个对话框上，处理后才能继续") : (KIND_LABEL[a.kind] || a.kind) + " · " + tilde(a.cwd))}</div></span>
-        <span class="go">${esc(tx("collie.blockedHandle", "处理 →"))}</span></a>`;
-        }).join("") + `</div>`;
-        items.push({ key: "__needs__", sig: "needs:" + needsHtml, render: () => needsHtml });
+      if (routerAuthErr) {
+        const authSig = `ra|${curLang()}|${routerAuthErr.code}|${routerAuthErr.reason || ""}|${routerAuthErr.kind || ""}|${routerAuthErr.login_cmd || ""}`;
+        items.push({ key: "__router_auth__", sig: authSig, render: () => renderRouterAuthNotice(r) });
       }
       superBodyKey = nextBodyKey;
       _lastRenderedSuperEntries = allEntries.slice();
@@ -15773,7 +15532,7 @@
       }
       if (domMutated) {
         hydrateRichContent(box);
-        renderPendingBar({ skipJump: true });
+        renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
         syncActiveFileMarks(box, openFilePathNow);
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
         if (flashEntry.until > Date.now() && flashEntry.id) {
@@ -15792,14 +15551,14 @@
           return;
         }
       } else if (!busyChanged && !crewChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
-        renderPendingBar({ skipJump: true });
+        renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
         syncActiveFileMarks(box, openFilePathNow);
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
         if (activeThreadRoot) syncThreadDrawer();
         updateSuperJump();
         return;
       } else {
-        renderPendingBar({ skipJump: true });
+        renderPendingBar({ skipJump: true, entries: allEntries, threadInfo: curThreadInfo });
         syncActiveFileMarks(box, openFilePathNow);
         syncActiveThreadMarks(curThreadInfo, { skipMenu: true });
         if (activeThreadRoot) syncThreadDrawer();
@@ -15942,9 +15701,6 @@
         pendingUnreadAnchorOnVisible = false;
         clearScrollReadTimer();
       }
-      // Smart tall-reply scroll: when a live Collie reply lands while at the bottom and
-      // overflows the viewport, smoothly bring the top of the new reply into view so the
-      // opening conclusion stays visible instead of pushing it off-screen via scrollHeight.
       if (!forceBottom && !document.hidden && newTailCollieEl && scroller.clientHeight > 0
         && typeof newTailCollieEl.getBoundingClientRect === "function"
         && typeof scroller.getBoundingClientRect === "function") {
@@ -16027,9 +15783,15 @@
           updateSuperJump({ dist: finalDist });
           maybeScheduleReadAtBottom();
           if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
+          if (older.length && isCollieNearBottom(scroller) && (older.length + (sup.entries?.length || 0) > OLDER_TRIM_THRESHOLD)) {
+            scheduleOlderTrimAtBottom(scroller, 600);
+          }
         });
       } else {
         maybeScheduleReadAtBottom();
+        if (older.length && isCollieNearBottom(scroller) && (older.length + (sup.entries?.length || 0) > OLDER_TRIM_THRESHOLD)) {
+          scheduleOlderTrimAtBottom(scroller, 600);
+        }
       }
       return;
     } else {
@@ -16278,6 +16040,7 @@
     }
     sc?.addEventListener("wheel", (e) => {
       if (e.deltaY < 0) {
+        cancelOlderTrimTimer();
         if (superScrollRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(superScrollRAF); superScrollRAF = 0; }
         collieForceBottomUntil = 0;
         collieStickBottom = false;
@@ -16294,6 +16057,7 @@
     sc?.addEventListener("touchmove", (e) => {
       const y = e.touches?.[0]?.clientY || 0;
       if (touchStartY && y > touchStartY + 6) {
+        cancelOlderTrimTimer();
         if (superScrollRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(superScrollRAF); superScrollRAF = 0; }
         collieForceBottomUntil = 0;
         collieStickBottom = false;
@@ -16364,6 +16128,11 @@
           maybeScheduleReadAtBottom();
           scheduleScrollReadCheck(260);
           maybePrefetchOlder();
+          if (older.length) {
+            if (!isCollieNearBottom(sc)) cancelOlderTrimTimer();
+            else if ("onscrollend" in window) cancelOlderTrimTimer();
+            else scheduleOlderTrimAtBottom(sc, 450);
+          }
         }
       };
       if (typeof requestAnimationFrame === "function") superJumpScrollRAF = requestAnimationFrame(run);
@@ -16381,6 +16150,7 @@
         if (performance.now() >= programmaticScrollUntil && performance.now() >= collieResizeGraceUntil) {
           scheduleScrollReadCheck(120);
           captureCollieResizeMidAnchor();
+          if (older.length && isCollieNearBottom(sc)) scheduleOlderTrimAtBottom(sc, 320);
         }
         maybePrefetchOlder();
       }, { passive: true });
@@ -16399,6 +16169,7 @@
       }
     }, { passive: true });
     sc?.addEventListener("touchstart", () => {
+      cancelOlderTrimTimer();
       cancelCollieRevealScroll();
       if (isKbFlipActive()) clearKbFlip({ flushVH: true });
       collieProgScrollExpect = null;
@@ -16422,6 +16193,7 @@
       }
     }, { passive: true });
     sc?.addEventListener("pointerdown", () => {
+      cancelOlderTrimTimer();
       cancelCollieRevealScroll();
       collieProgScrollExpect = null;
       cancelCollieLayoutLock();
@@ -16544,9 +16316,6 @@
       activeCollieRestore = null;
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
 
-      // Stage 1: unread start is below viewport top and doesn't fit in one screen ->
-      // glide to the unread divider / first unread row (leaving ~14px breathing pad)
-      // WITHOUT prematurely clearing unread; subsequent click jumps to bottom.
       const box = $("#super-thread");
       const target = computeUnreadJumpTarget(sc, box);
       if (target?.isStage1) {
@@ -16593,40 +16362,30 @@
       const afterId = latestPersistedEntryId();
       if (afterId) commitChatRead(afterId, { immediate: true });
       updateSuperJump();
+      maybeTrimOlderAtBottom(sc);
     });
   }
 
-  // The dialogs agents are stuck on, read from their screens (pane → {at, a}).
-  const superAsks = new Map();
-  function superAskVisibleSig(a) {
-    if (!a) return "";
-    return JSON.stringify({ q: a.question || "", c: a.choices || [] });
-  }
-  async function loadSuperAsk(pane, force) {
-    const prev = superAsks.get(pane);
-    if ((prev?.loading || prev?.sending) && !force) return;
-    superAsks.set(pane, { ...prev, at: Date.now(), loading: true, sending: false });
-    let a = null;
-    try { const r = await api(paneURL(pane, "ask")); a = r.asking ? r.approval : null; } catch { a = prev?.a || null; }
-    if (superAsks.get(pane)?.sending && !force) return;
-    const changedAsk = superAskVisibleSig(a) !== superAskVisibleSig(prev?.a ?? null);
-    superAsks.set(pane, { at: Date.now(), a });
-    if (changedAsk) superAsksGen++;
-    if ((force || changedAsk) && view === "collie") renderSuper(force ? { force: true } : undefined);
-  }
-  setInterval(() => { if (view === "collie" && state.agents.some(isAgentAskVisible)) renderSuper(); }, 4000);
   function superAskHTML(a, agent) {
     const { q, blocks } = readDialog(a.question);
     const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
     const choices = a.choices || [];
+    const cardText = [a.question || "", a.screen || "", ...choices.map((c) => [c.text, c.label, c.desc].filter(Boolean).join(" "))].join("\n");
+    const loginHint = loginAuthHintHTML(cardText);
+    const isRouterLogin = agent.name === ROUTER && !!loginHint;
+    const headWho = isRouterLogin ? `${cliAuthMeta(agent.kind).engine} CLI` : title(agent);
+    const headVerb = isRouterLogin
+      ? tx("collie.askRouterCliSignIn", "底层引擎待登录（非 Collie 本身）")
+      : tx("collie.askNeedsConfirm", "需要你确认");
     return `<div class="ask" data-pane="${esc(agent.pane_id)}">
-      <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(title(agent))}</span><span>${esc(tx("collie.askNeedsConfirm", "需要你确认"))}</span><span class="spacer"></span>
+      <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(headWho)}</span><span>${esc(headVerb)}</span><span class="spacer"></span>
         <a href="#/p/${encodeURIComponent(agent.pane_id)}">${esc(tx("collie.askOpen", "打开 →"))}</a></div>
       <div class="ask-q"><div class="q">${esc(q)}</div>${body ? `<div class="ctx">${body}</div>` : ""}</div>
       ${choices.length ? `<div class="choices">${choices.map((c, i) => `<button type="button" class="choice ${c.current ? "current" : ""}" data-choice="${i}">
           <span class="n">${esc(c.text || i + 1)}</span><span class="l">${esc(c.label)}${c.desc ? `<span class="d">${esc(c.desc)}</span>` : ""}</span></button>`).join("")}</div>
         <div class="ask-keys"><button type="button" data-k="esc">${esc(tx("collie.askEscCancel", "Esc 取消"))}</button></div>`
         : `<div class="ask-keys"><button type="button" data-k="up">↑</button><button type="button" data-k="down">↓</button><button type="button" data-k="esc">Esc</button><button type="button" class="go" data-k="enter">${esc(tx("collie.askConfirm", "确认 ↵"))}</button></div>`}
+      ${loginHint}
     </div>`;
   }
 
@@ -16687,7 +16446,6 @@
     return true;
   }
 
-  $("#super-thread").addEventListener("mousedown", (e) => { if (e.target.closest(".ask button")) e.preventDefault(); });
   $("#super-thread").addEventListener("click", async (e) => {
     const dismissNudge = e.target.closest?.('[data-act="dismiss-mobile-nudge"]');
     if (dismissNudge) {
@@ -16739,34 +16497,6 @@
     if (wkLink && openWorkerFromLink(wkLink, e, "")) return;
     const idea = e.target.closest("[data-idea]")?.dataset.idea;
     if (idea) { $("#super-input").value = idea; grow($("#super-input")); $("#super-input").focus(); }
-    // Answering a stuck agent from here.
-    const b = e.target.closest("button"), card = b?.closest(".ask[data-pane]");
-    if (!card || card.dataset.busy) return;
-    const pane = card.dataset.pane;
-    let kind, body;
-    if (b.dataset.choice != null) {
-      const c = superAsks.get(pane)?.a?.choices?.[+b.dataset.choice];
-      if (!c) return;
-      if (c.keys?.length) { kind = "keys"; body = { keys: c.keys }; }
-      else if (c.text) { kind = "text"; body = { text: c.text }; }
-      else { kind = "keys"; body = { keys: ["enter"] }; }
-    } else if (b.dataset.k) {
-      kind = "keys"; body = { keys: [b.dataset.k] };
-    } else return;
-    card.dataset.busy = "1";
-    card.style.opacity = ".5";
-    const cur = superAsks.get(pane);
-    if (cur) cur.sending = true;
-    try {
-      await api(paneURL(pane, kind), { body });
-      await new Promise((r) => setTimeout(r, 350));
-      await loadSuperAsk(pane, true);
-    } catch (err) {
-      if (cur) cur.sending = false;
-      delete card.dataset.busy;
-      card.style.opacity = "";
-      toast(err.message, "attn");
-    }
   });
 
   // Models and thinking efforts each agent offers, per computer (asked once per page).
@@ -16856,9 +16586,6 @@
           modelInfoResolved[key] = normalized;
           modelInfoAt[key] = Date.now();
         } else {
-          // Never permanently cache a transient fetch failure or empty catalog:
-          // clear the in-flight entry so subsequent opens can retry, while
-          // preserving any previously resolved non-empty catalog on network error.
           if (modelInfo[key] === req) delete modelInfo[key];
           if (!hasModelCatalog(modelInfoResolved[key])) {
             delete modelInfoResolved[key];
@@ -16872,9 +16599,6 @@
     }
     return modelInfo[key];
   }
-  // "派活": one-shot dispatch target override. Collapsed to a calm "派活 · 默认"
-  // capsule unless expanded or manually overridden, so Collie's memory-based
-  // routing stays clear while single-message overrides remain one click away.
   let target = null, targetDefault = null, targetExpanded = false, _renderTargetSig = "";
   let lastTargetEffState = { hideEff: false, eff: "", defOwn: "", modelLabel: "", machineName: "", manyMachines: false };
   function targetOverrideFlags() {
@@ -17060,7 +16784,7 @@
     if (!targetDefault || fresh) {
       _renderTargetSig = "";
       try {
-        const s = (await api("/api/super/settings")).settings;
+        const s = ((await fetchSettingsCached()) || {}).settings || {};
         targetDefault = { machine: s.worker_machine || "", kind: s.worker_kind === "antigravity" ? "agy" : s.worker_kind === "oh-my-pi" ? "omp" : s.worker_kind || "claude", model: s.worker_model || "", effort: s.worker_effort || "" };
       } catch { targetDefault ||= { machine: "", kind: "claude", model: "", effort: "" }; }
     }
@@ -17296,8 +17020,76 @@
     ? crypto.randomUUID()
     : `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
+  let lastWebSayAt = 0;
+  let superTypingSentActive = false;
+  let superTypingLastPingAt = 0;
+  let superTypingIdleTimer = 0;
+  let superTypingUploadTimer = 0;
+  function hasActiveSuperUpload() {
+    for (const f of [$("#super-composer"), $("#td-composer")]) {
+      if ((f?._files || []).some((x) => x && !x.removed && (x.uploading || (!x.path && !x.err)))) return true;
+    }
+    for (const list of inlineDecisionFiles.values()) {
+      if ((list || []).some((x) => x && !x.removed && (x.uploading || (!x.path && !x.err)))) return true;
+    }
+    return false;
+  }
+  function withinWebCoalesceWindow(now = Date.now()) {
+    if (lastWebSayAt > 0 && now - lastWebSayAt <= 8500) return true;
+    const list = sup.entries;
+    if (!list?.length) return false;
+    const last = list[list.length - 1];
+    if (!last || last.role !== "user" || last.channel || !last.at) return false;
+    const ts = Date.parse(last.at);
+    return Number.isFinite(ts) && now - ts >= 0 && now - ts <= 8500;
+  }
+  function postSuperTyping(active, uploading = false) {
+    if (isLoginVisible() || !booted || cachePreAuth) return;
+    superTypingSentActive = active;
+    if (active) superTypingLastPingAt = Date.now();
+    api("/api/super/typing", {
+      body: uploading ? { active: true, uploading: true } : { active },
+      priority: "low",
+      keepalive: !active,
+      timeout: 3000,
+    }).catch(() => {});
+  }
+  function clearSuperTyping(sendStop = false) {
+    if (superTypingIdleTimer) { clearTimeout(superTypingIdleTimer); superTypingIdleTimer = 0; }
+    if (superTypingUploadTimer) { clearTimeout(superTypingUploadTimer); superTypingUploadTimer = 0; }
+    if (sendStop && superTypingSentActive) postSuperTyping(false);
+    else superTypingSentActive = false;
+  }
+  function pulseSuperTyping(opts = {}) {
+    const uploading = !!opts.uploading || hasActiveSuperUpload();
+    const hasDraft = !!opts.hasDraft;
+    const now = Date.now();
+    if (!withinWebCoalesceWindow(now) || (!hasDraft && !uploading)) {
+      if (superTypingSentActive) clearSuperTyping(true);
+      return;
+    }
+    if (!superTypingSentActive || now - superTypingLastPingAt >= 1100) {
+      postSuperTyping(true, uploading);
+    }
+    if (superTypingIdleTimer) { clearTimeout(superTypingIdleTimer); superTypingIdleTimer = 0; }
+    if (superTypingUploadTimer) { clearTimeout(superTypingUploadTimer); superTypingUploadTimer = 0; }
+    if (uploading) {
+      superTypingUploadTimer = setTimeout(() => {
+        superTypingUploadTimer = 0;
+        pulseSuperTyping({ hasDraft: !!($("#super-input")?.value?.trim() || $("#td-input")?.value?.trim()), uploading: hasActiveSuperUpload() });
+      }, 1150);
+    } else {
+      superTypingIdleTimer = setTimeout(() => {
+        superTypingIdleTimer = 0;
+        if (!hasActiveSuperUpload()) clearSuperTyping(true);
+      }, 1050);
+    }
+  }
+
   async function sendSuper(text, re, restoreRe, clientMsgID = newClientMsgID(), opts = {}) {
     const isPick = !!opts.pick;
+    if (!isPick) lastWebSayAt = Date.now();
+    clearSuperTyping(false);
     const normRe = re?.entry ? { entry: String(re.entry), who: re.who || "Collie", text: re.text || "" } : null;
     const isInPlace = !isPick && !!opts.inPlace && !!normRe?.entry;
     const scrollBottom = (isPick || isInPlace) ? !!opts.scrollBottom : opts.scrollBottom !== false;
@@ -17307,10 +17099,6 @@
     // follows memory preferences and configured defaults.
     const t = targetNow(), ov = targetOverrideFlags(), p = ov.any ? (target || {}) : {};
     const { model, effort } = modelNow(t);
-    // Normal messages show optimistically as user bubbles; pure --opt picks
-    // collapse the decision card in-place without emitting a user bubble;
-    // in-place replies attach optimistically to the target & thread drawer
-    // without appending a stray user bubble to the bottom of the main timeline.
     let mine = null;
     if (!isPick) {
       mine = {
@@ -17365,6 +17153,7 @@
       if (isPick) payload.pick = true;
       if (isInPlace) payload.in_place = true;
       r = await api("/api/super/say", { body: payload });
+      if (!isPick && hasActiveSuperUpload()) pulseSuperTyping({ uploading: true });
     } catch (err) {
       if (mine) {
         const idx = pendingSays.indexOf(mine);
@@ -17545,9 +17334,6 @@
     }
   }
   async function handleQuickOptionClick(ev, opts = {}) {
-    // #t17087: jump from a greyed "superseded" receipt to the newer live
-    // duplicate card. The chip lives inside <summary>, so preventDefault also
-    // stops the details toggle.
     const gotoNew = ev.target.closest("[data-superseded-goto]");
     if (gotoNew) {
       ev.preventDefault();
@@ -17779,10 +17565,6 @@
           },
         },
       );
-      // State-only flip: the SSE reconciliation render (or the next renderSuper)
-      // syncs is-sending on the reused receipt via patchReplyReceiptInPlace.
-      // Manually stripping the class here mutated the DOM outside the keyed
-      // patch cache and could fight the in-place reconciliation.
       const picked = pickedReplyOpts.get(id);
       if (picked) {
         picked.sending = false;
@@ -17817,7 +17599,13 @@
         const tid = inlineFilePickerTargetId;
         const picked = [...(inlineFilePickerEl.files || [])];
         inlineFilePickerEl.value = "";
+        if (document.activeElement === inlineFilePickerEl) inlineFilePickerEl.blur?.();
         if (tid && picked.length) addInlineFileEntries(tid, picked.map((file) => ({ candidates: [{ file }] })), "pick");
+        reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
+      });
+      inlineFilePickerEl.addEventListener("cancel", () => {
+        if (document.activeElement === inlineFilePickerEl) inlineFilePickerEl.blur?.();
+        reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
       });
       document.body?.appendChild?.(inlineFilePickerEl);
     }
@@ -17935,11 +17723,13 @@
         } finally {
           f.abort = null; f.uploading = false;
           if (!f.removed) syncInlineFilesDom(entryId);
+          pulseSuperTyping({ uploading: hasActiveSuperUpload() });
         }
       })();
       list.push(f);
     }
     syncInlineFilesDom(entryId);
+    pulseSuperTyping({ uploading: true });
   }
   document.addEventListener("paste", (ev) => {
     const inp = ev.target?.closest?.("[data-inline-input]");
@@ -18005,6 +17795,7 @@
     }
     const btn = box?.querySelector?.("[data-inline-send]");
     if (btn) btn.disabled = !String(inp.value || "").trim() && !getInlineFiles(id).length;
+    pulseSuperTyping({ hasDraft: !!String(inp.value || "").trim() });
   });
   document.addEventListener("focusin", (ev) => {
     const t = ev.target;
@@ -18060,33 +17851,6 @@
     }
   });
 
-  $("#pending-wrap").addEventListener("click", (ev) => {
-    const disAll = ev.target.closest("[data-dismiss-all]");
-    if (disAll) { ev.preventDefault(); ev.stopPropagation(); dismissAllPending(); return; }
-    const dis = ev.target.closest("[data-dismiss]");
-    if (dis) { ev.preventDefault(); ev.stopPropagation(); dismissPending(dis.dataset.dismiss); return; }
-    const unpin = ev.target.closest("[data-unpin]");
-    if (unpin) { ev.preventDefault(); ev.stopPropagation(); togglePin(unpin.dataset.unpin, false); return; }
-    if (ev.target.closest("[data-toggle-pending]")) { ev.preventDefault(); pendingOpen = !pendingOpen; renderPendingBar(); return; }
-    const go = ev.target.closest("[data-goto-pending]");
-    if (go) {
-      ev.preventDefault();
-      if (go.dataset.pickPin) activePinId = go.dataset.pickPin;
-      jumpToEntry(go.dataset.gotoPending);
-    }
-  });
-  document.addEventListener("click", (ev) => {
-    if (pendingOpen && !ev.composedPath().includes($("#pending-wrap"))) { pendingOpen = false; renderPendingBar(); }
-  });
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && pendingOpen && !document.querySelector("dialog[open]")) {
-      const returnFocus = $("#pending-list")?.contains?.(document.activeElement);
-      pendingOpen = false;
-      renderPendingBar();
-      if (returnFocus) $("#pending-bar")?.querySelector?.("[data-toggle-pending]")?.focus?.();
-    }
-  });
-
   bindComposer($("#super-composer"), $("#super-input"), async (text, ctx) => {
     const re = ctx?.re || null;
     const isInPlace = !!(re?.entry && !ctx?.nearBot);
@@ -18120,6 +17884,7 @@
     }
   }, () => targetNow().machine, {
     fallbackToHubOnOffline: true,
+    routerTyping: true,
     beforeSend: () => {
       const re = replyTo;
       const sc = view === "collie" ? viewScroller("collie") : null;
@@ -18145,6 +17910,675 @@
     },
   });
 
+  // ───────────────────────────── Active Pending Bar & Independent Pinned Popover
+  // Hoisted functions + var state: zero TDZ even when invoked from earlier modules.
+  var pendingOpen = false;
+  var pendingBarSig = "";
+  var pendingListSig = "";
+  var superAsks = new Map();
+  var _pqDismissAllBusy = false;
+  var _pqBound = false;
+  var _pinsBound = false;
+  var _pinsBtnSig = "";
+  var _pinsPopSig = "";
+  var _activePendingCache = { ref: null, len: -1, disKey: "", pickKey: "", sayKey: "", val: [] };
+  var _activePinnedCache = { ref: null, len: -1, locKey: "", val: [] };
+
+  function pqAsksMap() { return superAsks || (superAsks = new Map()); }
+  function pqKeepSnap(anchorEntryId = "") {
+    const sc = view === "collie" ? viewScroller("collie") : null;
+    if (!sc || activeThreadRoot || isCollieNearBottom(sc)) return null;
+    cancelCollieLayoutLock();
+    cancelInitialAnchor();
+    activeCollieRestore = null;
+    unreadAnchorApplied = true;
+    const snap = (anchorEntryId ? captureEntryAnchor(sc, anchorEntryId) : null) || captureColliePos(sc);
+    if (snap) snap.atBottom = false;
+    return snap;
+  }
+
+  function superAskVisibleSig(a) {
+    return a ? JSON.stringify({ q: a.question || "", c: a.choices || [] }) : "";
+  }
+  async function loadSuperAsk(pane, force) {
+    if (!pane) return;
+    const asks = pqAsksMap(), prev = asks.get(pane);
+    if ((prev?.loading || prev?.sending) && !force) return;
+    asks.set(pane, { ...prev, at: Date.now(), loading: true, sending: false });
+    let a = null;
+    try { const r = await api(paneURL(pane, "ask")); a = r.asking ? r.approval : null; } catch { a = prev?.a || null; }
+    if (asks.get(pane)?.sending && !force) return;
+    const changed = superAskVisibleSig(a) !== superAskVisibleSig(prev?.a ?? null);
+    asks.set(pane, { at: Date.now(), a });
+    if (changed) superAsksGen++;
+    if (force || changed) {
+      if (view === "collie") renderPendingBar({ skipJump: true });
+      syncNavPendingBadge();
+    }
+  }
+  function ensureSuperAsksFresh(needs = null) {
+    if (cachePreAuth) return;
+    const list = needs || (state.agents || []).filter(isAgentAskVisible);
+    const asks = pqAsksMap(), now = Date.now();
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!a?.pane_id) continue;
+      const got = asks.get(a.pane_id);
+      if (!got || now - got.at > 4000) loadSuperAsk(a.pane_id);
+    }
+  }
+  setInterval(() => {
+    if (view !== "collie") return;
+    const needs = (state.agents || []).filter(isAgentAskVisible);
+    if (!needs.length) return;
+    ensureSuperAsksFresh(needs);
+    renderPendingBar({ skipJump: true });
+  }, 4000);
+
+  function pendingKindOf(p, e = null) {
+    if (p?.kind === "ask" || p?.kind === "opt" || p?.kind === "check") return p.kind;
+    const hasOpts = (Array.isArray(p?.options) && p.options.some((o) => typeof o === "string" && o.trim()))
+      || (e ? entryConfirmOptions(e).length > 0 : false);
+    return hasOpts ? "opt" : "check";
+  }
+  function pendingKindRank(p) {
+    const k = typeof p === "string" ? p : pendingKindOf(p);
+    if (k === "ask") return 0;
+    if (k === "opt") return p?.reversible ? 2 : 1;
+    return 3;
+  }
+  function optimisticallyResolved(p, list = chatEntries()) {
+    const id = typeof p === "string" ? p : p?.id;
+    if (!id) return false;
+    if (dismissedLocal.has(id) || pickedReplyOpts.has(id)) return true;
+    if (!pendingSays.length) return false;
+    if (optimisticallyReceded(id, list)) return true;
+    return pendingSays.some((m) => userReplyResolvesEntry(m, typeof p === "object" && p ? p : id, list));
+  }
+  function activePending() {
+    const list = sup.pending || [];
+    if (!list.length) return [];
+    const disKey = dismissedLocal.size ? [...dismissedLocal].join(",") : "";
+    const pickKey = pickedReplyOpts.size ? [...pickedReplyOpts.keys()].join(",") : "";
+    const sayKey = pendingSays.length ? `${pendingSays.length}:${pendingSays[pendingSays.length - 1]?._localId || ""}:${sup.entries?.length || 0}` : "";
+    const c = _activePendingCache;
+    if (c.ref === list && c.len === list.length && c.disKey === disKey && c.pickKey === pickKey && c.sayKey === sayKey) {
+      return c.val;
+    }
+    const entries = pendingSays.length ? chatEntries() : sup.entries;
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (!p?.id || p.kind === "later") continue;
+      if (optimisticallyResolved(p, entries)) continue;
+      out.push(p);
+    }
+    if (out.length > 1) {
+      const tsById = new Map();
+      for (let i = 0; i < out.length; i++) tsById.set(out[i].id, +new Date(out[i].at || 0) || 0);
+      out.sort((a, b) => {
+        const ra = pendingKindRank(a), rb = pendingKindRank(b);
+        if (ra !== rb) return ra - rb;
+        const ta = tsById.get(a.id) || 0, tb = tsById.get(b.id) || 0;
+        if (tb !== ta) return tb - ta;
+        const na = entryIdNum(a.id), nb = entryIdNum(b.id);
+        if (nb !== na) return nb - na;
+        return String(b.id || "").localeCompare(String(a.id || ""));
+      });
+    }
+    _activePendingCache = { ref: list, len: list.length, disKey, pickKey, sayKey, val: out };
+    return out;
+  }
+
+  function blockedAskPendingItems() {
+    const needs = (state.agents || []).filter(isAgentAskVisible);
+    if (!needs.length) return [];
+    const asks = pqAsksMap(), wl = getWorkerLookup(), out = [];
+    for (let i = 0; i < needs.length; i++) {
+      const a = needs[i];
+      const paneId = String(a.pane_id || a.id || a.name || "").trim();
+      if (!paneId) continue;
+      const w = (a.name ? wl.byName.get(a.name) : null) || (a.pane_id ? wl.byPane.get(a.pane_id) : null) || null;
+      const got = a.pane_id ? asks.get(a.pane_id) : null;
+      const askObj = got?.a || null;
+      const choices = Array.isArray(askObj?.choices) ? askObj.choices : [];
+      const dlg = askObj ? readDialog(askObj.question) : null;
+      const cardText = askObj ? [askObj.question || "", askObj.screen || "", ...choices.map((c) => [c.text, c.label, c.desc].filter(Boolean).join(" "))].join("\n") : "";
+      const isRouterLogin = a.name === ROUTER && !!cardText && !!loginAuthHintHTML(cardText);
+      const who = isRouterLogin ? `${cliAuthMeta(a.kind).engine} CLI` : title(a);
+      const topic = cleanTopicText(w?.topic || a.topic);
+      const fallbackSub = a.name === ROUTER
+        ? tx("collie.blockedRouterSub", "它停在一个对话框上，处理后才能继续")
+        : [(KIND_LABEL[a.kind] || a.kind || ""), a.cwd ? tilde(a.cwd) : ""].filter(Boolean).join(" · ");
+      out.push({
+        id: "ask:" + paneId,
+        kind: "ask",
+        paneId,
+        agent: a,
+        worker: w,
+        who,
+        topic,
+        summary: plainLine(dlg?.q || "") || fallbackSub || who,
+        at: a.created_at || w?.created_at || "",
+        asking: askObj,
+        choices,
+        sending: !!got?.sending,
+        loading: !askObj && !!got?.loading,
+      });
+    }
+    if (out.length > 1) {
+      out.sort((a, b) => ((+new Date(b.at || 0) || 0) - (+new Date(a.at || 0) || 0)) || a.paneId.localeCompare(b.paneId));
+    }
+    return out;
+  }
+  function unifiedPendingQueue() {
+    const asks = blockedAskPendingItems(), collie = activePending();
+    if (!asks.length) return collie;
+    return collie.length ? [...asks, ...collie] : asks;
+  }
+  function unifiedPendingCount() {
+    return (state.agents || []).filter(isAgentAskVisible).length + activePending().length;
+  }
+  function unifiedActionPendingCount() {
+    return unifiedPendingCount();
+  }
+
+  // ───────────────────────────── Independent Pinned Messages (Feishu-Pin style)
+  function clientPinSummary(e) {
+    if (!e) return "";
+    let t = String(e.text || "");
+    if (e.role === "user") {
+      const split = splitUserAttachmentBlock(t);
+      t = split.paths.length ? (split.body.trim() + " 📎").trim() : split.body;
+    }
+    const sum = plainLine(t.replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")).slice(0, 120) || plainLine(t).slice(0, 120);
+    return sum || (Array.isArray(e.files) && e.files.length ? (String(e.files[0]).split(/[\\/]/).pop() || "") : "");
+  }
+  function activePinned() {
+    const list = sup.pinned || [];
+    if (!list.length && !pinnedLocal.size) return [];
+    const locKey = pinnedLocal.size ? [...pinnedLocal.entries()].map(([id, v]) => `${id}:${v.pinned ? 1 : 0}`).join(",") : "";
+    const c = _activePinnedCache;
+    if (c.ref === list && c.len === list.length && c.locKey === locKey) return c.val;
+    const base = [];
+    const have = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (!p?.id || pinnedLocal.get(p.id)?.pinned === false || have.has(p.id)) continue;
+      have.add(p.id);
+      base.push(p);
+    }
+    const added = [];
+    for (const [id, loc] of pinnedLocal) {
+      if (loc.pinned && !have.has(id) && loc.item) {
+        have.add(id);
+        added.unshift(loc.item);
+      }
+    }
+    const out = added.length ? [...added, ...base] : base;
+    _activePinnedCache = { ref: list, len: list.length, locKey, val: out };
+    return out;
+  }
+  function isPinsPopOpen(pop = $("#super-pins-pop")) {
+    if (!pop) return false;
+    try { if (pop.matches?.(":popover-open")) return true; } catch {}
+    return !!pop.classList?.contains?.("is-fallback-open");
+  }
+  function closePinsPop() {
+    const pop = $("#super-pins-pop"), btn = $("#super-pins-btn");
+    if (pop) {
+      if (typeof pop.hidePopover === "function") {
+        try { if (pop.matches?.(":popover-open")) pop.hidePopover(); } catch {}
+      }
+      pop.classList?.remove("is-fallback-open");
+    }
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+  function positionPinsPopFallback(btn, pop) {
+    if (!btn || !pop || typeof btn.getBoundingClientRect !== "function") return;
+    if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("position-area", "block-end")) return;
+    const br = btn.getBoundingClientRect();
+    const vw = typeof innerWidth === "number" ? innerWidth : 1280;
+    const vh = typeof innerHeight === "number" ? innerHeight : 800;
+    const pw = Math.min(340, vw - 20);
+    const left = Math.max(10, Math.min(vw - pw - 10, br.right - pw));
+    const top = Math.min(vh - 120, Math.max(8, br.bottom + 8));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+  function renderPinsUI() {
+    const btn = $("#super-pins-btn"), cnt = $("#super-pins-cnt"), pop = $("#super-pins-pop");
+    if (!btn) return;
+    const pins = activePinned(), n = pins.length;
+    const btnSig = `${curLang()}:${n}`;
+    if (btnSig !== _pinsBtnSig) {
+      _pinsBtnSig = btnSig;
+      btn.hidden = n === 0;
+      if (cnt) cnt.textContent = n > 99 ? "99+" : (n > 0 ? String(n) : "");
+      const lbl = n > 0
+        ? tx("collie.pinnedCount", "已钉住（{n} 条）", { n })
+        : tx("collie.pinned", "已钉住");
+      btn.title = lbl;
+      btn.setAttribute("aria-label", lbl);
+    }
+    if (n === 0) {
+      if (isPinsPopOpen(pop)) closePinsPop();
+      if (pop && _pinsPopSig !== "") { pop.innerHTML = ""; _pinsPopSig = ""; }
+      return;
+    }
+    if (!pop || !isPinsPopOpen(pop)) return;
+    const popSig = `${curLang()}:${pins.map((p) => `${p.id}|${p.role || ""}|${p.at || ""}|${p.summary || ""}`).join("\x1e")}`;
+    if (popSig === _pinsPopSig) return;
+    _pinsPopSig = popSig;
+    const head = `<div class="pins-pop-head"><span class="pins-pop-title">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span><span class="pins-pop-n">${n}</span></span></div>`;
+    const rows = pins.map((p) => {
+      const who = p.role === "user" ? tx("common.you", "你") : "Collie";
+      const sum = p.summary || tx("collie.pinnedMsg", "已钉住消息");
+      const when = p.at ? sepTime(p.at) : "";
+      return `<div class="pins-pop-row" data-pin-row="${esc(p.id)}"><button type="button" class="pins-pop-jump" data-goto-pin="${esc(p.id)}" title="${esc(sum)}"><span class="pins-pop-meta"><span class="pins-pop-who">${esc(who)}</span>${when ? `<span class="pins-pop-time">${esc(when)}</span>` : ""}</span><span class="pins-pop-sum">${esc(sum)}</span></button><button type="button" class="pins-pop-unpin" data-unpin="${esc(p.id)}" title="${esc(tx("collie.unpin", "取消钉住"))}" aria-label="${esc(tx("collie.unpin", "取消钉住"))}">${ICON_X}</button></div>`;
+    }).join("");
+    pop.innerHTML = `${head}<div class="pins-pop-list">${rows}</div>`;
+  }
+  async function togglePin(id, forceVal) {
+    if (!id) return;
+    const cur = activePinned().some((p) => p.id === id);
+    const next = typeof forceVal === "boolean" ? forceVal : !cur;
+    if (next === cur) return;
+    const e = findChatEntryById(id) || chatEntries().find((x) => x?.id === id) || null;
+    pinnedLocal.set(id, {
+      pinned: next,
+      item: next ? { id, at: e?.at || new Date().toISOString(), summary: clientPinSummary(e), role: e?.role || "collie", topic: cleanTopicText(e?.topic) } : null,
+    });
+    renderPinsUI();
+    if (view === "collie") renderSuper();
+    try {
+      await api("/api/super/pin", { body: { id, pinned: next } });
+    } catch (err) {
+      pinnedLocal.delete(id);
+      renderPinsUI();
+      if (view === "collie") renderSuper();
+      toast(err.message, "attn");
+    }
+  }
+  function bindPinsPopoverEvents() {
+    if (_pinsBound) return;
+    _pinsBound = true;
+    const btn = $("#super-pins-btn"), pop = $("#super-pins-pop");
+    if (!btn || !pop) return;
+    btn.addEventListener("click", (ev) => {
+      if (typeof pop.showPopover !== "function") {
+        ev.preventDefault();
+        const nextOpen = !pop.classList.contains("is-fallback-open");
+        pop.classList.toggle("is-fallback-open", nextOpen);
+        btn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        if (nextOpen) { renderPinsUI(); positionPinsPopFallback(btn, pop); }
+      }
+    });
+    pop.addEventListener("toggle", (ev) => {
+      const open = ev.newState === "open";
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) { renderPinsUI(); positionPinsPopFallback(btn, pop); }
+    });
+    pop.addEventListener("click", (ev) => {
+      const unpin = ev.target.closest("[data-unpin]");
+      if (unpin) { ev.preventDefault(); ev.stopPropagation(); togglePin(unpin.dataset.unpin, false); return; }
+      const go = ev.target.closest("[data-goto-pin]");
+      if (go) { ev.preventDefault(); closePinsPop(); jumpToEntry(go.dataset.gotoPin); }
+    });
+    document.addEventListener("click", (ev) => {
+      if (!pop.classList.contains("is-fallback-open")) return;
+      if (pop.contains(ev.target) || btn.contains(ev.target)) return;
+      closePinsPop();
+    });
+  }
+
+  function pendingItemMeta(p, entries = null, threadInfo = null, byId = null) {
+    if (!p) return { topic: "", kind: "check", actionLabel: tx("collie.todoCue", "待处理") };
+    if (pendingKindOf(p) === "ask") {
+      return { topic: p.who || p.topic || "", kind: "ask", actionLabel: tx("collie.pendingAskTag", "终端审批") };
+    }
+    const e = p.id ? (byId ? (byId.get(p.id) || null) : ((entries || []).find((x) => x?.id === p.id) || null)) : null;
+    let topic = cleanTopicText(e?.topic || p.topic);
+    if (!topic && p.id && threadInfo) {
+      const rootId = threadInfo.allMsgToRoot?.get(p.id) || threadInfo.msgToRoot?.get(p.id) || "";
+      const th = rootId ? (threadInfo.allThreads?.get(rootId) || threadInfo.threads?.get(rootId) || null) : null;
+      topic = cleanTopicText(th?.topic);
+    }
+    if (!topic && e) {
+      const wName = typeof e.re?.worker === "string" ? e.re.worker.trim() : "";
+      if (wName) {
+        const w = (sup.workers || []).find((x) => x?.name === wName && cleanTopicText(x.topic));
+        if (w) topic = cleanTopicText(w.topic);
+      }
+      if (!topic && e.re?.entry && byId) {
+        let cur = byId.get(e.re.entry);
+        for (let step = 0; step < 64 && cur && !topic; step++) {
+          topic = cleanTopicText(cur.topic);
+          cur = cur.re?.entry ? byId.get(cur.re.entry) : null;
+        }
+      }
+    }
+    const kind = pendingKindOf(p, e);
+    const actionLabel = kind === "opt"
+      ? tx("collie.needsDecision", "待拍板")
+      : tx("collie.todoCue", "待处理");
+    return { topic, kind, actionLabel };
+  }
+
+  function closePendingMoreMenu() {
+    const menu = $("#pending-more-menu"), btn = $("#pending-more-btn");
+    if (menu) {
+      if (typeof menu.hidePopover === "function") {
+        try { if (menu.matches?.(":popover-open")) menu.hidePopover(); } catch {}
+      }
+      menu.classList?.remove("is-fallback-open");
+    }
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+  function positionPendingMoreMenuFallback(btn, menu) {
+    if (!btn || !menu || typeof btn.getBoundingClientRect !== "function") return;
+    if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("position-area", "block-end")) return;
+    const br = btn.getBoundingClientRect();
+    const vw = typeof innerWidth === "number" ? innerWidth : 1280;
+    const vh = typeof innerHeight === "number" ? innerHeight : 800;
+    const mw = menu.offsetWidth || 136, mh = menu.offsetHeight || 40;
+    const left = Math.max(8, Math.min(vw - mw - 8, br.right - mw));
+    const top = br.top - mh - 6 < 8 ? Math.min(vh - mh - 8, br.bottom + 6) : br.top - mh - 6;
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+  function syncPendingMorePopoverEvents() {
+    const menu = $("#pending-more-menu");
+    if (!menu || menu._pqToggleBound) return;
+    menu._pqToggleBound = true;
+    menu.addEventListener("toggle", (ev) => {
+      const open = ev.newState === "open";
+      const curBtn = $("#pending-more-btn");
+      if (curBtn) curBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open && curBtn) positionPendingMoreMenuFallback(curBtn, menu);
+    });
+  }
+
+  function renderPendingAskActions(p) {
+    const pane = esc(p.paneId), dis = p.sending ? " disabled" : "";
+    const qHtml = p.summary && p.summary !== p.who ? `<div class="pq-ask-q">${esc(p.summary)}</div>` : "";
+    if (p.choices.length) {
+      const btns = p.choices.map((c, idx) => `<button type="button" class="pq-opt${(c.current || idx === 0) ? " is-primary" : ""}" data-pq-ask-pane="${pane}" data-pq-ask-choice="${idx}"${dis}>${esc(c.label || c.text || String(idx + 1))}</button>`).join("");
+      return `<div class="pq-row-body">${qHtml}<div class="pq-opts">${btns}<button type="button" class="pq-opt is-ghost" data-pq-ask-pane="${pane}" data-pq-ask-key="esc"${dis}>${esc(tx("collie.askEscCancel", "Esc 取消"))}</button></div></div>`;
+    }
+    if (p.asking) {
+      return `<div class="pq-row-body">${qHtml}<div class="pq-opts"><button type="button" class="pq-opt is-primary" data-pq-ask-pane="${pane}" data-pq-ask-key="enter"${dis}>${esc(tx("collie.askConfirm", "确认 ↵"))}</button><button type="button" class="pq-opt is-ghost" data-pq-ask-pane="${pane}" data-pq-ask-key="esc"${dis}>Esc</button><button type="button" class="pq-opt is-ghost" data-pq-open-worker="${pane}">${esc(tx("collie.askOpen", "打开 →"))}</button></div></div>`;
+    }
+    return `<div class="pq-row-body">${qHtml}<div class="pq-opts"><span class="pq-loading">${esc(tx("collie.askLoading", "读取确认项…"))}</span><button type="button" class="pq-opt is-ghost" data-pq-open-worker="${pane}">${esc(tx("collie.askOpen", "打开 →"))}</button></div></div>`;
+  }
+
+  function renderPendingBar(opts = {}) {
+    renderPinsUI();
+    const wrap = $("#pending-wrap"), bar = $("#pending-bar"), listEl = $("#pending-list");
+    if (!wrap || !bar || !listEl) return;
+    ensureSuperAsksFresh();
+    const pend = unifiedPendingQueue(), total = pend.length;
+    if (!total) {
+      pendingOpen = false;
+      closePendingMoreMenu();
+      wrap.hidden = true;
+      wrap.classList.remove("open");
+      listEl.hidden = true;
+      if (pendingListSig !== "") listEl.innerHTML = "";
+      pendingBarSig = pendingListSig = "";
+      if (!opts.skipJump) updateSuperJump();
+      return;
+    }
+    const activeItem = pend[0];
+    const canExpand = total >= 2 || activeItem.kind === "ask";
+    if (!canExpand) pendingOpen = false;
+    wrap.hidden = false;
+    wrap.classList.toggle("open", pendingOpen);
+
+    // Fast path when collapsed and bar inputs haven't changed (zero Map/threadInfo allocations).
+    const fastHeadKey = `${curLang()}:${total}:${canExpand ? 1 : 0}:${activeItem.id}:${activeItem.topic || ""}:${pendingKindOf(activeItem)}:${activeItem.summary || ""}`;
+    if (!pendingOpen && pendingBarSig && pendingBarSig.startsWith(fastHeadKey + "|")) {
+      bar.querySelector("[data-toggle-pending]")?.setAttribute("aria-expanded", "false");
+      closePendingMoreMenu();
+      listEl.hidden = true;
+      if (pendingListSig !== "") { listEl.innerHTML = ""; pendingListSig = ""; }
+      if (!opts.skipJump) updateSuperJump();
+      return;
+    }
+
+    const entries = opts.entries || chatEntries();
+    const byId = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i]?.id) byId.set(entries[i].id, entries[i]);
+    }
+    const threadInfo = opts.threadInfo || computeReplyThreads(entries);
+    const activeMeta = pendingItemMeta(activeItem, entries, threadInfo, byId);
+    const sum = activeItem.summary || "";
+    const barSig = `${fastHeadKey}|${activeMeta.topic}:${activeMeta.kind}`;
+    if (barSig !== pendingBarSig) {
+      pendingBarSig = barSig;
+      let mainInner = "", mainTitle = sum;
+      const dotCls = `pending-dot is-${activeMeta.kind}`;
+      if (activeMeta.kind === "ask") {
+        mainTitle = activeItem.topic ? `${activeItem.who} · ${activeItem.topic} — ${sum}` : `${activeItem.who} · ${activeMeta.actionLabel} — ${sum}`;
+        mainInner = `<span class="${dotCls}" aria-hidden="true"></span><span class="pending-topic">${esc(activeItem.who)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-ask">${esc(activeMeta.actionLabel)}</span>${sum && sum !== activeItem.who ? `<span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(sum)}</span>` : ""}`;
+      } else if (activeMeta.topic) {
+        mainTitle = sum ? `${activeMeta.topic} · ${activeMeta.actionLabel} — ${sum}` : `${activeMeta.topic} · ${activeMeta.actionLabel}`;
+        mainInner = `<span class="${dotCls}" aria-hidden="true"></span><span class="pending-topic">${esc(activeMeta.topic)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-${activeMeta.kind}">${esc(activeMeta.actionLabel)}</span>${sum && sum !== activeMeta.topic ? `<span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(sum)}</span>` : ""}`;
+      } else {
+        mainInner = `<span class="${dotCls}" aria-hidden="true"></span><span class="pending-label">${esc(activeMeta.actionLabel)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(sum)}</span>`;
+      }
+      const mainBtn = activeMeta.kind === "ask"
+        ? `<button type="button" class="pending-main" data-toggle-pending data-pq-ask-pane="${esc(activeItem.paneId)}" title="${esc(mainTitle)}">${mainInner}</button>`
+        : `<button type="button" class="pending-main" data-goto-pending="${esc(activeItem.id)}" title="${esc(mainTitle)}">${mainInner}</button>`;
+      if (!canExpand) {
+        const doneBtn = `<button type="button" class="pending-done" data-dismiss="${esc(activeItem.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>`;
+        bar.innerHTML = `${mainBtn}${doneBtn}`;
+      } else {
+        const moreTitle = tx("collie.viewAllPending", "查看全部 {p} 条待处理消息", { p: total });
+        const moreAria = tx("collie.expandAllPending", "展开全部 {p} 条待处理消息", { p: total });
+        bar.innerHTML = `${mainBtn}<button type="button" class="pending-more" data-toggle-pending aria-expanded="${pendingOpen}" aria-controls="pending-list" title="${esc(moreTitle)}" aria-label="${esc(moreAria)}"><span class="pending-count">${total}</span><svg class="pending-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14l5-5 5 5"/></svg></button>`;
+      }
+    } else {
+      bar.querySelector("[data-toggle-pending]")?.setAttribute("aria-expanded", String(pendingOpen));
+    }
+
+    if (canExpand && pendingOpen) {
+      const pendMetaList = pend.map((p) => pendingItemMeta(p, entries, threadInfo, byId));
+      const dismissableCount = pend.filter((p) => pendingKindOf(p) !== "ask").length;
+      const listSig = JSON.stringify([
+        curLang(), dismissableCount,
+        pend.map((p, i) => [
+          p.id, p.summary, p.at, pendMetaList[i].topic, pendMetaList[i].kind,
+          p.sending ? 1 : 0, p.loading ? 1 : 0,
+          p.kind === "ask" ? (p.choices || []).map((c) => `${c.label || ""}:${c.current ? 1 : 0}`) : 0,
+        ]),
+      ]);
+      if (listSig !== pendingListSig) {
+        pendingListSig = listSig;
+        const moreMenuHtml = dismissableCount >= 1
+          ? `<button type="button" class="pending-overflow-btn" id="pending-more-btn" popovertarget="pending-more-menu" aria-controls="pending-more-menu" aria-expanded="false" aria-label="${esc(tx("collie.pendingMoreActions", "更多操作"))}" title="${esc(tx("collie.pendingMoreActions", "更多操作"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></button><div class="pending-more-menu" id="pending-more-menu" popover="auto"><button type="button" class="pending-menu-item" data-dismiss-all title="${esc(tx("collie.dismissAllTitle", "全部标为不处理（{n} 条）", { n: dismissableCount }))}" aria-label="${esc(tx("collie.dismissAllAria", "全部不处理（{n} 条）", { n: dismissableCount }))}">${esc(tx("collie.dismissAll", "全部不处理"))}</button></div>`
+          : "";
+        const headHtml = `<div class="pending-list-head"><span class="pending-list-title">${esc(tx("collie.pendingQueueTitle", "待拍板"))}<span class="pending-sep" aria-hidden="true">·</span><span class="pending-list-n">${total}</span></span><div class="pending-list-acts">${moreMenuHtml}</div></div>`;
+        const rows = pend.map((p, i) => {
+          const meta = pendMetaList[i];
+          const dotCls = `pending-dot is-${meta.kind}`;
+          const rowTitle = meta.kind === "ask"
+            ? tx("collie.openContext", "查看上下文")
+            : (meta.topic ? (p.summary ? `${meta.topic} · ${meta.actionLabel} — ${p.summary}` : `${meta.topic} · ${meta.actionLabel}`) : p.summary);
+          let bodyHtml = "";
+          if (meta.kind === "ask") {
+            const subTopic = p.topic ? `<span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(p.topic)}</span>` : "";
+            bodyHtml = `<span class="pending-topic-group"><span class="pending-topic">${esc(p.who)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-ask">${esc(meta.actionLabel)}</span>${subTopic}</span>`;
+          } else if (meta.topic) {
+            bodyHtml = `<span class="pending-topic-group"><span class="pending-topic">${esc(meta.topic)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-kind is-${meta.kind}">${esc(meta.actionLabel)}</span>${p.summary && p.summary !== meta.topic ? `<span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(p.summary)}</span>` : ""}</span>`;
+          } else {
+            bodyHtml = `<span class="pending-kind is-${meta.kind}">${esc(meta.actionLabel)}</span><span class="pending-sep" aria-hidden="true">·</span><span class="pending-sum">${esc(p.summary)}</span>`;
+          }
+          const jumpAttr = meta.kind === "ask" ? `data-pq-open-worker="${esc(p.paneId)}"` : `data-goto-pending="${esc(p.id)}"`;
+          const doneBtnHtml = meta.kind === "ask" ? "" : `<button type="button" class="pending-done" data-dismiss="${esc(p.id)}" title="${esc(tx("collie.markHandled", "标为已处理"))}" aria-label="${esc(tx("collie.markHandled", "标为已处理"))}">${ICON_CHECK_BOX}</button>`;
+          const askBodyHtml = meta.kind === "ask" ? renderPendingAskActions(p) : "";
+          return `<div class="pending-item is-${meta.kind}${askBodyHtml ? " has-actions" : ""}" data-pq-id="${esc(p.id)}"><div class="pq-row-head"><button type="button" class="pending-jump" ${jumpAttr} title="${esc(rowTitle)}"><span class="${dotCls}" aria-hidden="true"></span>${bodyHtml}<span class="pending-time">${esc(sepTime(p.at))}</span><span class="pq-chev-go" aria-hidden="true">›</span></button>${doneBtnHtml}</div>${askBodyHtml}</div>`;
+        });
+        listEl.innerHTML = `${headHtml}<div class="pending-list-rows">${rows.join("")}</div>`;
+        syncPendingMorePopoverEvents();
+      }
+      listEl.hidden = false;
+    } else {
+      closePendingMoreMenu();
+      listEl.hidden = true;
+      if (pendingListSig !== "") { listEl.innerHTML = ""; pendingListSig = ""; }
+    }
+    if (!opts.skipJump) updateSuperJump();
+  }
+
+  async function dismissPending(id, opts = null) {
+    if (!id || dismissedLocal.has(id)) return;
+    const keepSnap = pqKeepSnap(id);
+    dismissedLocal.add(id);
+    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
+    if (replyTo?.entry === id) setReply(null);
+    renderSide();
+    if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
+    else if (activeThreadRoot) syncThreadDrawer();
+    try {
+      if (opts?.keepalive) await api("/api/super/dismiss", { body: { id }, keepalive: true });
+      else await api("/api/super/dismiss", { body: { id } });
+    } catch (err) {
+      dismissedLocal.delete(id);
+      renderSide();
+      if (view === "collie") renderSuper();
+      else if (activeThreadRoot) syncThreadDrawer();
+      if (!opts?.silent) toast(err.message, "attn");
+    }
+  }
+
+  async function dismissAllPending() {
+    if (_pqDismissAllBusy) return;
+    const targets = activePending().map((p) => p.id).filter((id) => id && !dismissedLocal.has(id));
+    if (!targets.length) return;
+    _pqDismissAllBusy = true;
+    closePendingMoreMenu();
+    const keepSnap = pqKeepSnap();
+    const added = [];
+    for (const id of targets) {
+      dismissedLocal.add(id);
+      markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
+      added.push(id);
+      if (replyTo?.entry === id) setReply(null);
+      if (openInlineDecisionId === id) { openInlineDecisionId = null; lastInlineFocusMeta = null; }
+    }
+    if (!blockedAskPendingItems().length) pendingOpen = false;
+    renderSide();
+    if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
+    try {
+      await api("/api/super/dismiss-all", { body: { thread: "chat:main" } });
+    } catch (err) {
+      for (const id of added) dismissedLocal.delete(id);
+      renderSide();
+      if (view === "collie") renderSuper();
+      toast(err.message, "attn");
+    } finally {
+      _pqDismissAllBusy = false;
+    }
+  }
+
+  async function answerPendingAsk(pane, choiceIdx = null, keyName = "") {
+    if (!pane) return;
+    const asks = pqAsksMap(), cur = asks.get(pane);
+    if (cur?.sending) return;
+    let kind = "keys", body = null;
+    if (choiceIdx !== null && choiceIdx !== undefined && choiceIdx !== "") {
+      const c = cur?.a?.choices?.[Number(choiceIdx)];
+      if (!c) return;
+      if (c.keys?.length) body = { keys: c.keys };
+      else if (c.text) { kind = "text"; body = { text: c.text }; }
+      else body = { keys: ["enter"] };
+    } else if (keyName) {
+      body = { keys: [keyName] };
+    } else return;
+    asks.set(pane, { ...(cur || { at: Date.now() }), sending: true });
+    if (view === "collie") renderPendingBar({ skipJump: true });
+    try {
+      await api(paneURL(pane, kind), { body });
+      await new Promise((r) => setTimeout(r, 350));
+      await loadSuperAsk(pane, true);
+    } catch (err) {
+      const after = asks.get(pane); if (after) after.sending = false;
+      if (view === "collie") renderPendingBar({ skipJump: true });
+      toast(err.message, "attn");
+    }
+  }
+
+  function openPendingAskContext(paneId) {
+    if (!paneId) return;
+    pendingOpen = false;
+    renderPendingBar();
+    const ag = (state.agents || []).find((a) => a && (a.pane_id === paneId || a.id === paneId));
+    if (ag && ag.name && ag.name !== ROUTER && typeof openWorkerDrawer === "function") {
+      openWorkerDrawer({ worker: ag.name, paneId: ag.pane_id || paneId });
+      return;
+    }
+    location.hash = "#/p/" + encodeURIComponent(paneId);
+  }
+
+  function pqWrapClick(ev) {
+    const disAll = ev.target.closest("[data-dismiss-all]");
+    if (disAll) { ev.preventDefault(); ev.stopPropagation(); dismissAllPending(); return; }
+    const moreBtn = ev.target.closest("#pending-more-btn");
+    if (moreBtn) {
+      const menu = $("#pending-more-menu");
+      if (menu && typeof menu.showPopover !== "function") {
+        ev.preventDefault(); ev.stopPropagation();
+        const nextOpen = !menu.classList.contains("is-fallback-open");
+        menu.classList.toggle("is-fallback-open", nextOpen);
+        moreBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        if (nextOpen) positionPendingMoreMenuFallback(moreBtn, menu);
+      }
+      return;
+    }
+    const dis = ev.target.closest("[data-dismiss]");
+    if (dis) { ev.preventDefault(); ev.stopPropagation(); dismissPending(dis.dataset.dismiss); return; }
+    const askOpt = ev.target.closest("[data-pq-ask-pane][data-pq-ask-choice], [data-pq-ask-pane][data-pq-ask-key]");
+    if (askOpt) { ev.preventDefault(); ev.stopPropagation(); answerPendingAsk(askOpt.dataset.pqAskPane, askOpt.dataset.pqAskChoice ?? null, askOpt.dataset.pqAskKey || ""); return; }
+    if (ev.target.closest("[data-toggle-pending]")) { ev.preventDefault(); pendingOpen = !pendingOpen; renderPendingBar(); return; }
+    const openW = ev.target.closest("[data-pq-open-worker]");
+    if (openW) { ev.preventDefault(); openPendingAskContext(openW.dataset.pqOpenWorker); return; }
+    const go = ev.target.closest("[data-goto-pending]");
+    if (go) {
+      ev.preventDefault();
+      if (pendingOpen) { pendingOpen = false; renderPendingBar({ skipJump: true }); }
+      jumpToEntry(go.dataset.gotoPending);
+    }
+  }
+  function bindPendingQueueEvents() {
+    bindPinsPopoverEvents();
+    if (_pqBound) return;
+    _pqBound = true;
+    const wrap = $("#pending-wrap");
+    if (!wrap) return;
+    wrap.addEventListener("click", pqWrapClick);
+    document.addEventListener("click", (ev) => {
+      if (!pendingOpen) return;
+      const w = $("#pending-wrap");
+      const inside = (typeof ev.composedPath === "function" && ev.composedPath().includes(w)) || !!ev.target?.closest?.("#pending-wrap");
+      if (!inside) { closePendingMoreMenu(); if (pendingOpen) { pendingOpen = false; renderPendingBar(); } }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape") return;
+      const menu = $("#pending-more-menu");
+      if (menu && (menu.classList.contains("is-fallback-open") || menu.matches?.(":popover-open"))) {
+        closePendingMoreMenu();
+        return;
+      }
+      if (!pendingOpen) return;
+      const returnFocus = $("#pending-list")?.contains?.(document.activeElement);
+      pendingOpen = false;
+      renderPendingBar();
+      if (returnFocus) $("#pending-bar")?.querySelector?.("[data-toggle-pending]")?.focus?.({ preventScroll: true });
+    });
+  }
+  bindPendingQueueEvents();
   // ───────────────────────────── automation view
   function normalizeAutoTab(t) {
     if (t === "hooks") return "integrations";
@@ -18309,29 +18743,55 @@
     settings: null,     // { data }
   };
   let intWarmPromise = null;
+  let settingsWarmPromise = null;
+  let settingsCacheGen = 0;
+  let pluginsFetchPromise = null;
+  let pluginsFetchGen = 0;
   let larkCache = { at: 0, data: null, promise: null };
 
   function applyAutoBodyMode(body, tab) {
     if (!body) return;
     body.classList.toggle("is-integrations", tab === "integrations");
-    body.classList.toggle("is-memory", tab === "memory");
+    if (body._renderedTab && body._renderedTab !== tab) gmIn(body, "is-gm-panel-in", 1);
+    else if (body._renderedTab === tab) gmIn(body, "");
+  }
+
+  function plgSig(plg, loading) {
+    return loading && !plg ? "L" : JSON.stringify(plg || null);
+  }
+
+  function fetchAutoPlugins() {
+    if (pluginsFetchPromise) return pluginsFetchPromise;
+    const gen = ++pluginsFetchGen;
+    const p = api("/api/super/plugins", { etagKey: "plugins" }).then((plg) => {
+      if (gen !== pluginsFetchGen) return pluginsPayload;
+      if (plg && !plg._notModified) {
+        pluginsPayload = plg;
+        if (autoCache.integrations) autoCache.integrations.pluginsData = plg;
+      }
+      return pluginsPayload;
+    }).catch(() => pluginsPayload).finally(() => {
+      if (pluginsFetchPromise === p) pluginsFetchPromise = null;
+      if (gen !== pluginsFetchGen || view !== "auto" || autoTab !== "integrations" || !intPayload) return;
+      if (!pluginsPayload && (intPayload.integrations || []).some((x) => x.extra?.provider_type === "cli")) repaintIntegrationsGrid(true);
+      else patchLocalPluginsSection($("#auto-body"), pluginsPayload, false);
+    });
+    return (pluginsFetchPromise = p);
   }
 
   function warmAutoIntegrations() {
+    if (!pluginsPayload && !pluginsFetchPromise) fetchAutoPlugins();
     if (autoCache.integrations) return Promise.resolve(autoCache.integrations);
     if (intWarmPromise) return intWarmPromise;
     intWarmPromise = Promise.all([
       api("/api/super/integrations", { etagKey: "integrations" }).catch(() => null),
       api("/api/super/peers", { etagKey: "peers" }).catch(() => null),
-      api("/api/super/plugins", { etagKey: "plugins" }).catch(() => null),
-    ]).then(([r, pr, plg]) => {
+    ]).then(([r, pr]) => {
       const nextInt = r && !r._notModified ? r : intPayload;
       const nextPeers = pr && !pr._notModified ? pr : peersPayload;
-      const nextPlugins = plg && !plg._notModified ? plg : pluginsPayload;
       if (nextInt) {
         intPayload = nextInt;
         if (nextPeers) peersPayload = nextPeers;
-        if (nextPlugins) pluginsPayload = nextPlugins;
         autoCache.integrations = { intData: nextInt, peersData: peersPayload, pluginsData: pluginsPayload };
       } else if (nextPeers) {
         peersPayload = nextPeers;
@@ -18344,12 +18804,43 @@
     return intWarmPromise;
   }
 
+  function cacheSettingsData(resp, fromWrite = false) {
+    if (!resp || typeof resp !== "object" || !resp.settings || typeof resp.settings !== "object") {
+      return autoCache.settings?.data || null;
+    }
+    if (fromWrite) {
+      settingsCacheGen++;
+      settingsWarmPromise = null;
+    }
+    const prev = autoCache.settings?.data;
+    const merged = prev && typeof prev === "object"
+      ? { ...prev, ...resp, settings: { ...resp.settings } }
+      : { ...resp, settings: { ...resp.settings } };
+    autoCache.settings = { data: merged };
+    return merged;
+  }
+
+  function fetchSettingsCached() {
+    if (settingsWarmPromise) return settingsWarmPromise;
+    if (!autoCache.settings?.data) apiEtags.delete("settings");
+    const gen = settingsCacheGen;
+    const p = api("/api/super/settings", { etagKey: "settings" }).then((r) => {
+      if (r?._notModified || gen !== settingsCacheGen) return autoCache.settings?.data || null;
+      const merged = cacheSettingsData(r);
+      if (merged?.settings) recommendedBase = { ...(recommendedBase || {}), ...merged.settings };
+      return merged;
+    }).finally(() => {
+      if (settingsWarmPromise === p) settingsWarmPromise = null;
+    });
+    return (settingsWarmPromise = p);
+  }
+
   function scheduleAutoWarmup() {
-    if (autoCache.integrations || intWarmPromise) return;
+    if ((autoCache.integrations || intWarmPromise) && (autoCache.settings || settingsWarmPromise)) return;
     const run = () => {
-      if (!document.hidden && !isLoginVisible() && !autoCache.integrations) {
-        warmAutoIntegrations();
-      }
+      if (document.hidden || isLoginVisible()) return;
+      if (!autoCache.integrations) warmAutoIntegrations();
+      if (!autoCache.settings) fetchSettingsCached().catch(() => null);
     };
     if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 1200 });
     else setTimeout(run, 350);
@@ -18428,7 +18919,7 @@
       body._memSig = computeMemorySig(r);
       body._renderedTab = "memory";
       body._tabRendered = true;
-      renderMemoryView(body, r, { preserveScroll: false });
+      renderMemoryView(body, r, { preserveOpen: false, restore });
       restoreAutoScroll(body, restore);
       return true;
     }
@@ -18460,21 +18951,18 @@
       intPayload = c.intData;
       if (c.peersData) peersPayload = c.peersData;
       if (c.pluginsData) pluginsPayload = c.pluginsData;
+      const plgLoading = !pluginsPayload && !!pluginsFetchPromise;
       applyAutoBodyMode(body, "integrations");
-      body._intSig = JSON.stringify({ r: c.intData, p: peersPayload, g: pluginsPayload });
+      body._intSig = JSON.stringify({ r: c.intData, p: peersPayload });
+      body._pluginsSig = plgSig(pluginsPayload, plgLoading);
       body._renderedTab = "integrations";
       body._tabRendered = true;
-      body.innerHTML = integrationsHTML(c.intData, peersPayload, pluginsPayload);
+      body.innerHTML = integrationsHTML(c.intData, peersPayload, pluginsPayload, plgLoading);
       restoreAutoScroll(body, restore);
       return true;
     }
     if (tab === "settings" && autoCache.settings) {
-      const r = autoCache.settings.data;
-      applyAutoBodyMode(body, "settings");
-      body._settingsSig = JSON.stringify(r);
-      body._renderedTab = "settings";
-      body._tabRendered = true;
-      body.innerHTML = settingsHTML(r);
+      mountSettingsView(body, autoCache.settings.data);
       restoreAutoScroll(body, restore);
       return true;
     }
@@ -18486,17 +18974,20 @@
     store.set("autoTab", autoTab);
     memEditing = false;
     if (autoTab !== "memory") {
+      cancelMemoryDeferredRender();
       clearMemoryHighlights();
       cancelMemorySearch();
-      closeMemoryReader({ silent: true });
       memQuery = "";
+      memPreSearchOpen = null;
       memSearchRemote = null;
+      clearMemInsUndo();
     }
     if (autoTab !== "inbox") {
       disconnectInboxObserver();
     }
     const body = $("#auto-body");
-    const sameTabCached = body._renderedTab === autoTab && !!body._tabRendered;
+    const sameTabCached = body._renderedTab === autoTab && !!body._tabRendered
+      && !(autoTab === "settings" && autoCache.settings && body._settingsSig !== computeSettingsSig(autoCache.settings.data));
     prepAutoScrollBeforeRender(body, restore);
     syncAutoTabsUI(autoTab);
     clearInterval(autoTimer);
@@ -18532,17 +19023,19 @@
       body._inboxSig = "";
       body._inboxRendered = false;
       body._timersSig = "";
+      body._pluginsSig = "";
       body._intSig = "";
       body._settingsSig = "";
+      body._settingsPlgSig = "";
       body._tabRendered = false;
       loadAuto(restore);
     }
-    if (autoTab !== "integrations" && !autoCache.integrations) {
+    if ((autoTab !== "integrations" && !autoCache.integrations) || (autoTab !== "settings" && !autoCache.settings)) {
       scheduleAutoWarmup();
     }
     if (autoTab === "inbox") autoTimer = setInterval(() => { if (!document.hidden && !isLoginVisible()) loadAuto(); }, 4000);
     if (autoTab === "memory") autoTimer = setInterval(() => { if (!document.hidden && !memEditing && !isLoginVisible()) loadAuto(); }, 5000);
-    if (autoTab === "integrations") autoTimer = setInterval(() => { if (!document.hidden && !$("#int-modal")?.open && !isLoginVisible()) loadAuto(); }, 6000);
+    if (autoTab === "integrations") autoTimer = setInterval(() => { if (!document.hidden && !$("#int-modal")?.open && !isLoginVisible()) loadAuto(); }, 25000);
   }
 
   function inboxTextId(id) {
@@ -18958,6 +19451,67 @@
       em: !!c?.endedHasMore,
     });
   }
+  function computeSettingsSig(r) {
+    const s = r?.settings || null;
+    const ms = (state.machines || []).filter((m) => !m.hub)
+      .map((m) => `${m.id}:${m.alias || ""}:${m.name || ""}:${m.local ? 1 : 0}:${m.online ? 1 : 0}:${m.home || ""}`);
+    return JSON.stringify({ s, rd: r?.router_dir || "", m: ms, lang: curLang() });
+  }
+  function computeSettingsPlgSig(r) {
+    const wm = r?.settings?.worker_machine || "";
+    const pRec = pluginCatalogByMachine.get("") || { dir: "~/.collie/agents", plugins: [], errors: [] };
+    const wRec = wm ? (pluginCatalogByMachine.get(wm) || { plugins: [] }) : pRec;
+    return JSON.stringify({ pd: pRec.dir || "~/.collie/agents", p: pRec.plugins, e: pRec.errors, wp: wRec.plugins });
+  }
+  function mountSettingsView(body, r, sig = computeSettingsSig(r)) {
+    applyAutoBodyMode(body, "settings");
+    body._settingsSig = sig;
+    body._settingsPlgSig = computeSettingsPlgSig(r);
+    body._renderedTab = "settings";
+    body._tabRendered = true;
+    body.innerHTML = settingsHTML(r);
+    bindSettings($("#settings-form"));
+  }
+  function patchSettingsPluginsInPlace(body, nextSet) {
+    const form = $("#settings-form");
+    if (!body || !form || !form.isConnected || view !== "auto" || autoTab !== "settings" || body._renderedTab !== "settings") return false;
+    const pRec = pluginCatalogByMachine.get("") || { dir: "~/.collie/agents", plugins: [], errors: [] };
+    const box = form.querySelector?.("#eng-plugins-box");
+    if (box) box.innerHTML = localPluginsListHTML();
+    const dirPill = form.querySelector?.("[data-engine-plugins-sec] .eng-dir-pill");
+    if (dirPill) dirPill.textContent = pRec.dir || "~/.collie/agents";
+    const syncKind = (sel, html) => {
+      if (!sel || pickOpen === sel || sel._html === html) return;
+      const cur = sel.value;
+      sel._html = html;
+      sel.innerHTML = html;
+      sel.value = cur;
+      syncPick(sel);
+    };
+    if (form.router_kind) syncKind(form.router_kind, settingsRouterKindOptsHTML(form.router_kind.value));
+    if (form.worker_kind) {
+      const wm = form.worker_machine?.value ?? (nextSet?.settings?.worker_machine || "");
+      syncKind(form.worker_kind, settingsWorkerKindOptsHTML(form.worker_kind.value, wm));
+    }
+    const ovMap = (nextSet?.settings?.engine_overrides && typeof nextSet.settings.engine_overrides === "object") ? nextSet.settings.engine_overrides : {};
+    for (const [k, , defaultCmd] of ENGINE_OVERRIDE_ROWS) {
+      const cmdEl = form["engine_override_cmd_" + k];
+      if (!cmdEl) continue;
+      const fileOv = builtinFileOverrideFor(k, "");
+      const cmdVal = String(cmdEl.value || ovMap[k]?.command || "").trim();
+      cmdEl.placeholder = fileOv
+        ? tx("set.engineOverrideFilePh", "当前由文件覆盖：{cmd}（输入可在此接管）", { cmd: fileOv.command })
+        : defaultCmd;
+      const badge = cmdEl.closest?.(".eng-ov-main")?.querySelector?.(".eng-ov-badge");
+      if (badge && !cmdVal) {
+        badge.textContent = fileOv
+          ? tx("set.engineOverrideFileTag", "文件：{file}", { file: fileOv.source_file || (k + ".json") })
+          : tx("common.default", "默认");
+      }
+    }
+    body._settingsPlgSig = computeSettingsPlgSig(autoCache.settings?.data || nextSet);
+    return true;
+  }
 
   async function loadAuto(restore = null) {
     const body = $("#auto-body");
@@ -19016,7 +19570,7 @@
         body._inboxRendered = true;
         body._renderedTab = "inbox";
         body._tabRendered = true;
-        body.innerHTML = inboxHTML(triggers, threads);
+        gmKeyed(body, ".inbox-row", () => { body.innerHTML = inboxHTML(triggers, threads); }, sameInbox);
         scheduleInboxOverflowSync(body);
         if (restore) restoreAutoScroll(body, restore);
         else restoreInboxScrollAnchor(body, anchor);
@@ -19047,7 +19601,7 @@
         }
         const sig = computeMemorySig(nextData);
         memData = nextData;
-        if (sig !== body._memSig || body._renderedTab !== "memory" || !body.querySelector("#mem-shell")) {
+        if (sig !== body._memSig || body._renderedTab !== "memory" || !body.querySelector("#mem-content")) {
           const first = !body._memSig || body._renderedTab !== "memory";
           const keepTop = captureKeepTop(!first && !!body._tabRendered);
           applyAutoBodyMode(body, "memory");
@@ -19055,7 +19609,8 @@
           body._renderedTab = "memory";
           body._tabRendered = true;
           renderMemoryView(body, memQuery.trim() && memSearchRemote ? buildRemoteSearchMemoryView(nextData, memSearchRemote) : nextData, {
-            preserveScroll: !first && !memQuery.trim(),
+            preserveOpen: !first && !memQuery.trim(),
+            restore,
           });
           if (!memQuery.trim() && memDoneState.loaded && nextData.version && memDoneState.version !== nextData.version) {
             const doneFold = body.querySelector?.("details.mem-done[open]");
@@ -19067,9 +19622,6 @@
         }
         return;
       } else if (targetTab === "timers") {
-        // The Recommended partition renders the three official routines from the
-        // same Settings envelope the Settings tab uses; load it in parallel and
-        // never let its failure block the custom-timer list.
         const [r, routines] = await Promise.all([
           api("/api/super/timers?ended_limit=0", { etagKey: "timers" }),
           loadRecommendedRoutines().catch(() => null),
@@ -19107,79 +19659,82 @@
         body._timersSig = sig;
         body._renderedTab = "timers";
         body._tabRendered = true;
-        body.innerHTML = timersHTML(cacheObj.timers, cacheObj);
-        if (endedOpen) {
-          const d = body.querySelector("details[data-ended-timers]");
-          if (d) d.open = true;
-        }
+        gmKeyed(body, ".tm-row,#tm-recommended", () => {
+          body.innerHTML = timersHTML(cacheObj.timers, cacheObj);
+          if (endedOpen) { const d = body.querySelector("details[data-ended-timers]"); if (d) d.open = true; }
+        }, sameTimers, ".tm-row-meta");
         applyAfter(keepTop);
       } else if (targetTab === "integrations") {
-        const [r, pr, plg] = intWarmPromise
-          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || API_NOT_MODIFIED, c?.pluginsData || API_NOT_MODIFIED])
+        fetchAutoPlugins();
+        const [r, pr] = intWarmPromise
+          ? await intWarmPromise.then((c) => [c?.intData || API_NOT_MODIFIED, c?.peersData || API_NOT_MODIFIED])
           : await Promise.all([
               api("/api/super/integrations", { etagKey: "integrations" }),
               api("/api/super/peers", { etagKey: "peers" }).catch(() => null),
-              api("/api/super/plugins", { etagKey: "plugins" }).catch(() => null),
             ]);
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "integrations") return;
         const nextInt = r?._notModified ? (autoCache.integrations?.intData || intPayload) : r;
         const nextPeers = pr?._notModified ? (autoCache.integrations?.peersData || peersPayload) : (pr || peersPayload);
-        const nextPlugins = plg?._notModified ? (autoCache.integrations?.pluginsData || pluginsPayload) : (plg || pluginsPayload);
         if (!nextInt) return;
         const advOpen = body._renderedTab === "integrations" && !!body.querySelector("#int-adv-fold[open]");
         const focusedWebhook = document.activeElement?.id === "int-adv-webhook";
         const draftWebhook = focusedWebhook ? document.activeElement.value : null;
         intPayload = nextInt;
         if (nextPeers) peersPayload = nextPeers;
-        if (nextPlugins) pluginsPayload = nextPlugins;
         autoCache.integrations = { intData: nextInt, peersData: peersPayload, pluginsData: pluginsPayload };
-        const sig = JSON.stringify({ r: nextInt, p: peersPayload, g: pluginsPayload });
+        const plgLoading = !pluginsPayload && !!pluginsFetchPromise;
+        const sig = JSON.stringify({ r: nextInt, p: peersPayload });
+        const pSig = plgSig(pluginsPayload, plgLoading);
         if (!focusedWebhook) {
           if (sig !== body._intSig || body._renderedTab !== "integrations" || !body._tabRendered) {
-            const keepTop = captureKeepTop(body._renderedTab === "integrations" && !!body._tabRendered);
+            const sameInt = body._renderedTab === "integrations" && !!body._tabRendered;
+            const keepTop = captureKeepTop(sameInt);
             applyAutoBodyMode(body, "integrations");
             body._intSig = sig;
+            body._pluginsSig = pSig;
             body._renderedTab = "integrations";
             body._tabRendered = true;
-            body.innerHTML = integrationsHTML(nextInt, peersPayload, pluginsPayload);
-            if (advOpen) {
-              const d = body.querySelector("#int-adv-fold");
-              if (d) d.open = true;
-              loadLarkStatus("#int-adv-lark-who", "integrations", false);
-            }
+            gmKeyed(body, ".int-card", () => {
+              body.innerHTML = integrationsHTML(nextInt, peersPayload, pluginsPayload, plgLoading);
+              if (advOpen) {
+                const d = body.querySelector("#int-adv-fold");
+                if (d) d.open = true;
+                loadLarkStatus("#int-adv-lark-who", "integrations", false);
+              }
+            }, sameInt, ".int-foot");
             applyAfter(keepTop);
-          } else if (restore) {
-            restoreAutoScroll(body, restore);
+          } else {
+            if (pSig !== body._pluginsSig) patchLocalPluginsSection(body, pluginsPayload, plgLoading);
+            if (restore) restoreAutoScroll(body, restore);
           }
         } else if (draftWebhook !== null && $("#int-adv-webhook")) {
           $("#int-adv-webhook").value = draftWebhook;
         }
       } else {
-        const [r] = await Promise.all([
-          api("/api/super/settings", { etagKey: "settings" }),
-          loadAgentPlugins("", true),
-        ]);
+        const localPlgP = loadAgentPlugins("", false);
+        const nextSet = await fetchSettingsCached();
         if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "settings") return;
-        const nextSet = r?._notModified ? autoCache.settings?.data : r;
         if (!nextSet) return;
         const wm = nextSet.settings?.worker_machine || "";
-        if (wm) await loadAgentPlugins(wm, true);
-        if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "settings") return;
-        autoCache.settings = { data: nextSet };
-        const pRec = pluginCatalogByMachine.get("") || { plugins: [], errors: [] };
-        const wRec = wm ? (pluginCatalogByMachine.get(wm) || { plugins: [] }) : pRec;
-        const sig = JSON.stringify({ s: nextSet, p: pRec.plugins, e: pRec.errors, wp: wRec.plugins });
-        if (sig !== body._settingsSig || body._renderedTab !== "settings" || !body._tabRendered) {
-          const keepTop = captureKeepTop(body._renderedTab === "settings" && !!body._tabRendered);
-          applyAutoBodyMode(body, "settings");
-          body._settingsSig = sig;
-          body._renderedTab = "settings";
-          body._tabRendered = true;
-          body.innerHTML = settingsHTML(nextSet);
-          applyAfter(keepTop);
-        } else if (restore) {
-          restoreAutoScroll(body, restore);
+        const sig = computeSettingsSig(nextSet);
+        const sameSettings = body._renderedTab === "settings" && !!body._tabRendered;
+        if (sig !== body._settingsSig || !sameSettings) {
+          if (!sameSettings || !(pickOpen && body.contains(pickOpen))) {
+            const keepTop = captureKeepTop(sameSettings);
+            mountSettingsView(body, nextSet, sig);
+            applyAfter(keepTop);
+          }
+        } else {
+          if (computeSettingsPlgSig(nextSet) !== body._settingsPlgSig) patchSettingsPluginsInPlace(body, nextSet);
+          if (restore) restoreAutoScroll(body, restore);
         }
+        const plgTasks = [localPlgP];
+        if (wm) plgTasks.push(loadAgentPlugins(wm, false));
+        Promise.all(plgTasks).then(() => {
+          if (seq !== autoLoadSeq || view !== "auto" || autoTab !== "settings") return;
+          const curData = autoCache.settings?.data || nextSet;
+          if (computeSettingsPlgSig(curData) !== body._settingsPlgSig) patchSettingsPluginsInPlace(body, curData);
+        }).catch(() => {});
       }
     } catch (err) {
       if (err?.aborted) return;
@@ -19323,7 +19878,7 @@
               </div>
             </div>
             ${isRevoked
-              ? `<div class="peer-ov-acts"><button type="button" class="btn ghost small" data-peer-open-history="${esc(p.id)}" title="${esc(tx("peer.historyBtnTitle", "查看与 {name} 的往来记录", { name: p.name }))}">${esc(tx("peer.historyBtn", "往来"))}</button><button type="button" class="btn small pm-repair-btn" data-peer-ov-repair="${esc(p.id)}" data-peer-name="${esc(p.name)}" title="${esc(tx("peer.repairCopyTitle", "复制我的邀请链接发给对方重新配对"))}">${esc(tx("peer.repairCopyBtn", "复制邀请链接重配"))}</button></div>`
+              ? `<div class="peer-ov-acts"><button type="button" class="btn ghost small" data-peer-open-history="${esc(p.id)}" title="${esc(tx("peer.historyBtnTitle", "查看与 {name} 的往来记录", { name: p.name }))}">${esc(tx("peer.historyBtn", "往来"))}</button><button type="button" class="btn ghost small" data-peer-ov-repair-cmd="${esc(p.id)}" data-peer-name="${esc(p.name)}" title="${esc(tx("peer.repairCopyCmdTitle", "复制给对方 Collie 的自然语言重配口令"))}">${esc(tx("peer.copyCmdBtn", "复制口令"))}</button><button type="button" class="btn small pm-repair-btn" data-peer-ov-repair="${esc(p.id)}" data-peer-name="${esc(p.name)}" title="${esc(tx("peer.repairCopyTitle", "复制我的邀请链接发给对方重新配对"))}">${esc(tx("peer.repairCopyBtn", "复制邀请链接重配"))}</button></div>`
               : (!isIn && !isOut)
                 ? `<div class="peer-ov-acts"><button type="button" class="btn ghost small" data-peer-open-history="${esc(p.id)}" title="${esc(tx("peer.historyBtnTitle", "查看与 {name} 的往来记录", { name: p.name }))}">${esc(tx("peer.historyBtn", "往来"))}</button><button type="button" class="btn ghost small" data-peer-open="list">${esc(tx("common.manage", "管理 ›"))}</button></div>`
                 : `<button type="button" class="btn ${isIn ? "primary" : "ghost"} small" data-peer-open="list">${esc(isIn ? tx("common.review", "去审批") : tx("common.manage", "管理 ›"))}</button>`}
@@ -19358,24 +19913,72 @@
     }
     return base;
   }
-  function integrationsHTML(r, pr = peersPayload, plg = pluginsPayload) {
+  function integrationsSummaryText(r, pr = peersPayload, plg = pluginsPayload, plgLoading = false) {
     const live = Array.isArray(r?.integrations) ? r.integrations : [];
+    const builtin = (plg || plgLoading) ? live.filter((x) => x.extra?.provider_type !== "cli") : live;
+    const list = Array.isArray(plg?.plugins) ? plg.plugins : [];
+    const errs = Array.isArray(plg?.errors) ? plg.errors : [];
+    const ok = builtin.filter((x) => intEffectiveState(x) === "connected").length
+      + (String(r?.notify?.notify_webhook || "").trim() ? 1 : 0)
+      + (peerCardSummary(pr).state === "connected" ? 1 : 0)
+      + (plg ? list.filter((x) => x.state === "connected").length : (sup.plugins_summary?.running || 0));
+    const err = builtin.filter((x) => intEffectiveState(x) === "error").length
+      + (plg ? list.filter((x) => x.state === "error").length + errs.length : (sup.plugins_summary?.error || 0));
+    return err > 0 ? tx("int.summaryErr", "已连通 {ok} 项 · {err} 项需处理", { ok, err }) : tx("int.summaryOk", "已连通 {ok} 项 · 运行正常", { ok });
+  }
+  function localPluginsSectionHTML(plg = pluginsPayload, loading = false) {
     const pluginList = Array.isArray(plg?.plugins) ? plg.plugins : [];
     const pluginErrors = Array.isArray(plg?.errors) ? plg.errors : [];
-    const builtinLive = plg ? live.filter((x) => x.extra?.provider_type !== "cli") : live;
+    const countLabel = plg ? pluginList.length : (loading ? (sup.plugins_summary?.total ?? "…") : 0);
+    const pluginCards = pluginList.length ? pluginList.map((p) => {
+      const st = p.state || "unconfigured", ver = p.readonly ? "" : plgVer(p.version);
+      const stateLbl = pluginStateLabel(p);
+      const sum = pluginCleanSummary(stateLbl, p.summary || p.legacy_source || "");
+      const webHref = pluginOpenWebHref(p);
+      const canOpenWeb = !!webHref && pluginCanOpenWeb(p);
+      const rightCtrl = (p.readonly || !p.capabilities?.toggle)
+        ? `<span class="int-coming-pill">${esc(tx("plg.readonlyPill"))}</span>`
+        : `<div class="int-switch-wrap"><button type="button" class="switch" role="switch" aria-checked="${p.enabled ? "true" : "false"}" ${st === "connecting" ? "disabled" : ""} aria-label="${esc(tx(p.kind === "service" ? "plg.cardToggleServiceAria" : "plg.cardToggleAria", "", { name: p.name }))}" data-plugin-toggle="${esc(p.id)}"></button></div>`;
+      const manageAct = `<span class="int-act" aria-hidden="true">${esc(tx(st === "error" ? "common.fixChev" : "common.manage"))}</span>`;
+      const footAct = canOpenWeb
+        ? `<span class="int-foot-acts"><a class="int-web-link" href="${esc(webHref)}" target="_blank" rel="noopener noreferrer" title="${esc(webHref)}" aria-label="${esc(tx("plg.openWebAria", "打开 {name} 页面", { name: p.name }))}">${esc(tx("plg.openWeb", "打开 ↗"))}</a>${manageAct}</span>`
+        : manageAct;
+      return `<article class="int-card${st === "error" ? " is-error" : ""}" data-plugin-card="${esc(p.id)}"><div class="int-card-top"><span class="int-logo" aria-hidden="true">${pluginIconSVG(p)}</span><div class="int-head"><h3 class="int-title"><button type="button" class="int-card-hit" data-plugin-open="${esc(p.id)}" aria-label="${esc(tx("plg.cardOpenAria", "", { name: p.name }))}">${esc(p.name)}</button></h3><p class="int-sub is-plugin-sub"><span class="int-kind-tag">${esc(pluginKindLabel(p.kind))}</span>${ver ? `<span class="int-sub-txt mono">${esc(ver)}</span>` : ""}</p></div>${rightCtrl}</div><p class="int-desc is-clamp-2">${esc(p.description || "")}</p><div class="int-foot"><span class="int-status is-${esc(st)}"><span class="sdot ${esc(st)}" aria-hidden="true"></span><span class="int-status-txt"><span class="int-state-lbl">${esc(stateLbl)}</span>${sum ? ` · ${esc(sum)}` : ""}</span></span>${footAct}</div></article>`;
+    }).join("") : (loading && !plg
+      ? `<article class="int-card is-empty-install" data-plugins-loading aria-busy="true"><span class="int-status is-connecting"><span class="sdot connecting" aria-hidden="true"></span>${esc(tx("common.loading", "加载中…"))}</span></article>`
+      : `<article class="int-card is-empty-install"><div><h3 class="int-title" style="margin-bottom:4px">${esc(tx("plg.emptyTitle"))}</h3><p class="int-desc" style="margin:0">${esc(tx("plg.emptyDesc"))}</p></div><button type="button" class="btn small" data-plugin-install-open>${INT_ICONS.plus}${esc(tx("plg.installFirstBtn"))}</button></article>`);
+    const loadErrHTML = pluginErrors.length ? `<div class="int-modal-alert plg-load-errs" role="alert"><span class="sdot error" aria-hidden="true"></span><div><strong>${esc(tx("plg.loadErrTitle"))}</strong><ul>${pluginErrors.map((e) => `<li><code class="mono">${esc(e.path || e.id || "")}</code> — ${esc(e.error || "")}</li>`).join("")}</ul></div></div>` : "";
+    return `<div class="int-sec-bar">
+        <h2 class="int-sec-heading">${esc(tx("plg.secLocal"))} <span class="int-sec-count">${esc(String(countLabel))}</span></h2>
+        <span class="int-sec-path">~/.collie/plugins/</span>
+      </div>
+      ${loadErrHTML}
+      <section class="int-grid" aria-label="${esc(tx("plg.secLocalAria"))}">${pluginCards}</section>`;
+  }
+  function patchLocalPluginsSection(body, plg, loading = false) {
+    if (!body || view !== "auto" || autoTab !== "integrations" || body._renderedTab !== "integrations" || !body._tabRendered) return false;
+    const pSig = plgSig(plg, loading);
+    if (pSig === body._pluginsSig) return false;
+    const sec = body.querySelector?.("#int-plugins-sec");
+    if (!sec) {
+      if (intPayload) repaintIntegrationsGrid(true);
+      return true;
+    }
+    sec.innerHTML = localPluginsSectionHTML(plg, loading);
+    const stat = body.querySelector?.(".int-summary-stat");
+    if (stat && intPayload) stat.textContent = integrationsSummaryText(intPayload, peersPayload, plg, loading);
+    body._pluginsSig = pSig;
+    return true;
+  }
+  function integrationsHTML(r, pr = peersPayload, plg = pluginsPayload, plgLoading = false) {
+    const live = Array.isArray(r?.integrations) ? r.integrations : [];
+    const builtinLive = (plg || plgLoading) ? live.filter((x) => x.extra?.provider_type !== "cli") : live;
     const notify = r?.notify || {};
     const hasWebhook = !!String(notify.notify_webhook || "").trim();
-    // Mirror the backend notification branch (super.go sendNotifications):
-    // once the Feishu bot long connection is ready it owns outbound pushes and
-    // the legacy lark-cli switch is only the disconnect fallback.
     const feishuManaged = live.some((x) => x.kind === "feishu" && intEffectiveState(x) === "connected");
     const peerInfo = peerCardSummary(pr);
     const peerList = Array.isArray(pr?.peers) ? pr.peers : [];
-    const okPlugins = pluginList.filter((x) => x.state === "connected").length;
-    const errPlugins = pluginList.filter((x) => x.state === "error").length + pluginErrors.length;
-    const okCount = builtinLive.filter((x) => intEffectiveState(x) === "connected").length + (hasWebhook ? 1 : 0) + (peerInfo.state === "connected" ? 1 : 0) + okPlugins;
-    const errCount = builtinLive.filter((x) => intEffectiveState(x) === "error").length + errPlugins;
-    const summaryText = errCount > 0 ? tx("int.summaryErr", "已连通 {ok} 项 · {err} 项需处理", { ok: okCount, err: errCount }) : tx("int.summaryOk", "已连通 {ok} 项 · 运行正常", { ok: okCount });
+    const summaryText = integrationsSummaryText(r, pr, plg, plgLoading);
     const hookOrigin = resolveHookOrigin(r);
     const hookURL = `${hookOrigin}/hooks/ci?key=${encodeURIComponent(r?.hook_key || "")}`;
     const advPill = hasWebhook
@@ -19451,26 +20054,8 @@
       </article>`;
     }).join("");
 
-    const pluginCards = pluginList.length ? pluginList.map((p) => {
-      const st = p.state || "unconfigured", ver = p.readonly ? "" : plgVer(p.version);
-      const stateLbl = pluginStateLabel(p);
-      const sum = pluginCleanSummary(stateLbl, p.summary || p.legacy_source || "");
-      const webHref = pluginOpenWebHref(p);
-      const canOpenWeb = !!webHref && pluginCanOpenWeb(p);
-      const rightCtrl = (p.readonly || !p.capabilities?.toggle)
-        ? `<span class="int-coming-pill">${esc(tx("plg.readonlyPill"))}</span>`
-        : `<div class="int-switch-wrap"><button type="button" class="switch" role="switch" aria-checked="${p.enabled ? "true" : "false"}" ${st === "connecting" ? "disabled" : ""} aria-label="${esc(tx(p.kind === "service" ? "plg.cardToggleServiceAria" : "plg.cardToggleAria", "", { name: p.name }))}" data-plugin-toggle="${esc(p.id)}"></button></div>`;
-      const manageAct = `<span class="int-act" aria-hidden="true">${esc(tx(st === "error" ? "common.fixChev" : "common.manage"))}</span>`;
-      const footAct = canOpenWeb
-        ? `<span class="int-foot-acts"><a class="int-web-link" href="${esc(webHref)}" target="_blank" rel="noopener noreferrer" title="${esc(webHref)}" aria-label="${esc(tx("plg.openWebAria", "打开 {name} 页面", { name: p.name }))}">${esc(tx("plg.openWeb", "打开 ↗"))}</a>${manageAct}</span>`
-        : manageAct;
-      return `<article class="int-card${st === "error" ? " is-error" : ""}" data-plugin-card="${esc(p.id)}"><div class="int-card-top"><span class="int-logo" aria-hidden="true">${pluginIconSVG(p)}</span><div class="int-head"><h3 class="int-title"><button type="button" class="int-card-hit" data-plugin-open="${esc(p.id)}" aria-label="${esc(tx("plg.cardOpenAria", "", { name: p.name }))}">${esc(p.name)}</button></h3><p class="int-sub is-plugin-sub"><span class="int-kind-tag">${esc(pluginKindLabel(p.kind))}</span>${ver ? `<span class="int-sub-txt mono">${esc(ver)}</span>` : ""}</p></div>${rightCtrl}</div><p class="int-desc is-clamp-2">${esc(p.description || "")}</p><div class="int-foot"><span class="int-status is-${esc(st)}"><span class="sdot ${esc(st)}" aria-hidden="true"></span><span class="int-status-txt"><span class="int-state-lbl">${esc(stateLbl)}</span>${sum ? ` · ${esc(sum)}` : ""}</span></span>${footAct}</div></article>`;
-    }).join("") : `<article class="int-card is-empty-install"><div><h3 class="int-title" style="margin-bottom:4px">${esc(tx("plg.emptyTitle"))}</h3><p class="int-desc" style="margin:0">${esc(tx("plg.emptyDesc"))}</p></div><button type="button" class="btn small" data-plugin-install-open>${INT_ICONS.plus}${esc(tx("plg.installFirstBtn"))}</button></article>`;
-
-    const loadErrHTML = pluginErrors.length ? `<div class="int-modal-alert plg-load-errs" role="alert"><span class="sdot error" aria-hidden="true"></span><div><strong>${esc(tx("plg.loadErrTitle"))}</strong><ul>${pluginErrors.map((e) => `<li><code class="mono">${esc(e.path || e.id || "")}</code> — ${esc(e.error || "")}</li>`).join("")}</ul></div></div>` : "";
-
     return `<div class="int-intro-row">
-        <span class="int-summary-stat"><span class="sdot ${errCount > 0 ? "error" : "connected"}" aria-hidden="true"></span><span>${esc(summaryText)}</span></span>
+        <span class="int-summary-stat">${esc(summaryText)}</span>
         <div class="int-intro-acts">
           <button type="button" class="btn small" id="btn-open-plugin-install" data-plugin-install-open>${INT_ICONS.plus}${esc(tx("plg.installBtn"))}</button>
         </div>
@@ -19480,12 +20065,7 @@
       </div>
       <section class="int-grid" aria-label="${esc(tx("int.gridAria", "可用接入"))}">${cards}</section>
       ${peerOverview}
-      <div class="int-sec-bar">
-        <h2 class="int-sec-heading">${esc(tx("plg.secLocal"))} <span class="int-sec-count">${pluginList.length}</span></h2>
-        <span class="int-sec-path">~/.collie/plugins/</span>
-      </div>
-      ${loadErrHTML}
-      <section class="int-grid is-two" aria-label="${esc(tx("plg.secLocalAria"))}">${pluginCards}</section>
+      <div id="int-plugins-sec">${localPluginsSectionHTML(plg, plgLoading)}</div>
       <details class="adv-fold" id="int-adv-fold">
         <summary>
           <span class="adv-sum-title">${esc(tx("int.advTitle", "自定义通知与本地脚本（高级）"))}</span>
@@ -19595,16 +20175,6 @@
   const isPeerPopOpen = (pop) => !!(pop && (pop.matches?.(":popover-open") || pop.classList?.contains(":popover-open")));
   const anyPeerPopOpen = () => isPeerPopOpen($("#peer-mode-popover")) || isPeerPopOpen($("#peer-action-popover"));
 
-  // ─── Popover close-position freeze ────────────────────────────────────────
-  // Exit animations keep a popover painted for ~120-160ms after
-  // hidePopover(). Its position must stay frozen at the open spot for that
-  // whole window: tearing down the CSS-anchor name on the trigger (peer menus)
-  // or clearing inline fixed coordinates (worker "more" menu fallback) at
-  // close start makes anchor/inset resolution collapse to the static origin,
-  // so the fading menu flashes to the page corner (reported as the mode
-  // dropdown "flying to (0,0)" over the sidebar). The helper captures the last
-  // on-screen rect and pins explicit fixed insets until the fade ends, then
-  // restores the previous inline positioning state.
   function releasePopoverClosePin(pop) {
     const pin = pop?._closePin;
     if (!pin) return;
@@ -19653,13 +20223,6 @@
       s.setProperty("width", `${Math.round(rect.width)}px`);
       s.setProperty("min-width", `${Math.round(rect.width)}px`);
     }
-    // Neutralize CSS anchor positioning for the freeze. While position-area
-    // stays active, Chrome composes the anchor-derived alignment with the
-    // explicit top/left insets (the pinned box lands offset by the anchor
-    // position), so the captured rect would not be reproduced. `none`/`auto`
-    // are the valid initial keywords (position-area's initial is `none`).
-    // The top-layer popover's fixed containing block is the viewport even
-    // when DOM ancestors carry contain/transform, so viewport coords map 1:1.
     s.setProperty("position-area", "none");
     s.setProperty("position-anchor", "auto");
     // Match the safety window to the actual (possibly slowed/tested) fade.
@@ -19703,9 +20266,6 @@
         const wasOpen = isPeerPopOpen(pop);
         const hadPin = !!pop._closePin || !!pop._lastOpenRect;
         if (wasOpen || hadPin) {
-          // Tab switches and modal teardown hide/unmount the anchor trigger in the
-          // same frame; suppress any in-flight or new exit fade immediately so a
-          // closing menu can never paint a ghost frame over the sidebar or new tab.
           pop.classList?.add("is-instant-hide");
           if (wasOpen) {
             pop._skipClosePin = true;
@@ -19730,20 +20290,7 @@
     clearPeerPopAnchor();
     peerPopOpenMeta = { pop: null, trigger: null, fromPointer: false };
   }
-  // Close-pin chokepoint for every anchored, fade-out popover in the app
-  // (the two peer menus and the worker-drawer "more" menu). Wrapping the
-  // native hidePopover() makes pinPopoverForClose() run SYNCHRONOUSLY before
-  // the close state changes, for every call site — including menu-item
-  // handlers that call hidePopover() and then synchronously re-render their
-  // row/card (rename/addr/revoke, mode picks with optimistic patches). Those
-  // re-renders destroy the CSS-anchor trigger in the same task; the popover
-  // `toggle` event (whose closed handler also pins) is dispatched async, so a
-  // pin taken there could capture the snapped (0,0) origin and the exit fade
-  // would ghost over the sidebar. The pin helper is idempotent via _closePin,
-  // so the toggle handler's own pin and the explicit pins stay no-ops. The
-  // native popovertarget default-action close (wd-more button) does not call
-  // this wrapper and is covered by the early pin in its click listener;
-  // native light-dismiss is covered by the beforetoggle + toggle pins.
+  // Run pinPopoverForClose() synchronously before hidePopover(), since toggle is dispatched async.
   function guardPopoverClosePin(pop) {
     if (!pop || pop.__closePinGuarded || typeof pop.hidePopover !== "function") return;
     pop.__closePinGuarded = true;
@@ -20263,12 +20810,19 @@
     const body = $("#auto-body");
     if (!body) return;
     const advOpen = (!sig || body._renderedTab === "integrations") && !!body.querySelector("#int-adv-fold[open]");
-    if (sig) body._intSig = JSON.stringify({ r: intPayload, p: peersPayload, g: pluginsPayload });
-    body.innerHTML = integrationsHTML(intPayload, peersPayload, pluginsPayload);
-    if (advOpen) { const f = body.querySelector("#int-adv-fold"); if (f) f.open = true; }
+    if (sig) {
+      body._intSig = JSON.stringify({ r: intPayload, p: peersPayload });
+      body._pluginsSig = plgSig(pluginsPayload, false);
+    }
+    gmKeyed(body, ".int-card", () => {
+      body.innerHTML = integrationsHTML(intPayload, peersPayload, pluginsPayload);
+      if (advOpen) { const f = body.querySelector("#int-adv-fold"); if (f) f.open = true; }
+    }, body._renderedTab === "integrations" && !!body._tabRendered, ".int-foot");
   }
   async function refreshPluginsData(force = true) {
+    const gen = ++pluginsFetchGen;
     const r = await api(force ? "/api/super/plugins?refresh=1" : "/api/super/plugins");
+    if (gen !== pluginsFetchGen) return pluginsPayload || r;
     pluginsPayload = r;
     if (autoCache.integrations) autoCache.integrations = { ...autoCache.integrations, pluginsData: r };
     repaintIntegrationsGrid(true);
@@ -20278,11 +20832,16 @@
     const p = findLocalPlugin(id);
     if (!p || p.readonly || p.state === "connecting") return;
     const on = !p.enabled, act = on ? "start" : "stop", s = p.kind === "service";
-    if (btn) btn.disabled = true;
+    const card = btn?.closest?.(".int-card");
+    gmSw(btn, on, 1);
     const prev = [p.state, p.summary, p.enabled];
     p.state = "connecting"; p.enabled = on;
     p.summary = tx(on ? (s ? "plg.togglingStart" : "plg.togglingEnable") : (s ? "plg.togglingStop" : "plg.togglingDisable"));
-    repaintIntegrationsGrid(false);
+    if (card) {
+      const sd = card.querySelector?.(".sdot"), st = card.querySelector?.(".int-status-txt");
+      if (sd) sd.className = "sdot connecting";
+      if (st) st.textContent = p.summary;
+    } else repaintIntegrationsGrid(false);
     try {
       const res = await api(`/api/super/plugins/${encodeURIComponent(id)}/action`, { body: { action: act } });
       if (res?.plugin && pluginsPayload?.plugins) {
@@ -22127,6 +22686,32 @@
     return "";
   }
 
+  let cachedPeerInvite = null;
+  function peerCommandText(inv) {
+    const code = String(inv?.invite_code || "").trim();
+    if (!code) return "";
+    return tx("peer.cmdText", "帮我加这个好狗友：{code}", { code });
+  }
+  function getUsableCachedPeerInvite(draft, data) {
+    const cand = draft?.invite || cachedPeerInvite;
+    if (!cand?.invite_code) return null;
+    if (data?.hub_id && cand.hub_id && cand.hub_id !== data.hub_id) return null;
+    if (data?.hub_name && cand.hub_name && cand.hub_name !== data.hub_name) return null;
+    return cand;
+  }
+  function openPeerCardForRepair(draft) {
+    const revealAdv = () => {
+      const det = $("#peer-adv-details");
+      if (det) det.open = true;
+    };
+    if (draft && intModal?.open && intModalKind === "peers" && intModalDraft === draft) {
+      switchPeerTab("card");
+      revealAdv();
+      return;
+    }
+    openPeerModal("card", { refresh: true }).then(() => revealAdv());
+  }
+
   function peerShareText(inv, fallbackName = tx("peer.myCollie", "我的 Collie")) {
     const joinUrl = peerInviteJoinURL(inv);
     const name = inv?.hub_name || fallbackName || tx("peer.myCollie", "我的 Collie");
@@ -22189,16 +22774,6 @@
 
   function peerDataSig(pr) {
     if (!pr) return "";
-    // default_mode is part of the card's persisted settings: CLI / another
-    // device may change it while this modal is open, so the signature must
-    // cover it or refreshPeerModalData() would never re-sync genMode.
-    // hub_bio and per-peer note are the v0.3.25 one-line bio/note fields;
-    // they must likewise trigger a list/card re-patch when changed elsewhere.
-    // name_auto drives the first-run name guidance; the marker flips once the
-    // user saves a name and must re-patch the hint without a full re-render.
-    // hub_avatar is this hub's custom assistant avatar snapshot; an identity
-    // save changes it and must re-patch the Collie card mark via the same
-    // signature-driven refresh.
     return JSON.stringify([pr.hub_id || "", pr.hub_name || "", pr.hub_bio || "", pr.hub_avatar || "", pr.enabled !== false, pr.default_mode || "", pr.name_auto === true ? "1" : "0", pr.addrs || [], pr.peers || [], pr.blocklist || []]);
   }
 
@@ -22234,9 +22809,6 @@
       // Keep the global peer-avatar map (used by main-chat peer-note rows) in
       // sync with every modal refresh; a changed fingerprint repaints surfaces.
       if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
-      // Mirror the persisted default_mode (e.g. changed via `collie peer
-      // config --mode` or another device). Never clobber an in-flight pick
-      // whose settings POST has not settled yet.
       if (!d.defaultModeSaving) {
         const serverMode = peerModeInfo(pr?.default_mode).id;
         if (serverMode && serverMode !== d.genMode) {
@@ -22248,9 +22820,6 @@
         const nameInput = $("#peer-hub-name");
         if (nameInput && nameInput.value !== d.hubNameInput) nameInput.value = d.hubNameInput;
       }
-      // Mirror the persisted card bio (CLI `peer config --bio` / another
-      // device) without clobbering an open bio editor. The display text is
-      // also re-synced inside patchPeerQRCard() below on signature changes.
       if (!d.editingHubBio) {
         d.hubBioInput = pr.hub_bio || "";
         const bioInput = $("#peer-bio-input");
@@ -22292,13 +22861,6 @@
     d.inviteErr = "";
     patchPeerQRCard();
     try {
-      // Do NOT send `mode` here on plain card open/refresh: the invite
-      // endpoint inherits the persisted peer_card_mode (written by
-      // POST /api/super/peers/settings or `collie peer config --mode`).
-      // Sending the draft's optimistic genMode (hardcoded "advise" before
-      // this fix) overwrote a CLI-selected propose/notify the moment the
-      // card page was opened. Explicit mode changes go through the settings
-      // endpoint first (see the default-mode popover handler).
       const inv = await api("/api/super/peers/invite", { body: { reset: !!reset } });
       if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || seq !== d.inviteSeq) return false;
       const qrTarget = peerInviteJoinURL(inv) || inv?.invite_code || "";
@@ -22308,9 +22870,11 @@
       if (reset) {
         d.invitesByMode = {};
         d.resetConfirm = false;
+        cachedPeerInvite = null;
       }
       d.invitesByMode[cacheKey] = inv;
       d.invite = inv;
+      cachedPeerInvite = inv;
       d.inviteLoading = false;
       d.inviteErr = "";
       patchPeerQRCard();
@@ -22325,7 +22889,8 @@
     }
   }
 
-  async function copyMyPeerInviteForRepair(peerName, btnEl, draft) {
+  async function copyMyPeerInviteForRepair(peerName, btnEl, draft, opts = {}) {
+    const mode = opts?.mode === "command" ? "command" : "link";
     const prevLabel = btnEl?.querySelector?.("span")?.textContent || btnEl?.textContent || "";
     const setBtnLabel = (txt) => {
       if (!btnEl?.isConnected) return;
@@ -22344,34 +22909,49 @@
       toast(tx("peer.nameGuideToast", "先填个好认的名字吧，狗友更容易认出你"));
       return;
     }
-    if (btnEl) btnEl.disabled = true;
+    let inv = getUsableCachedPeerInvite(draft, data);
+    let fetched = false;
     try {
-      let inv = draft?.invite;
       if (!inv?.invite_code) {
+        if (btnEl) btnEl.disabled = true;
+        fetched = true;
         inv = await api("/api/super/peers/invite", { method: "POST", body: {} });
-        if (draft) draft.invite = inv;
+        if (inv?.invite_code) {
+          cachedPeerInvite = inv;
+          if (draft) draft.invite = inv;
+        }
       }
       if (!inv?.invite_code) {
         toast(tx("peer.copyInviteFail", "复制失败，请打开名片页手动复制邀请码"), "attn");
         return;
       }
-      const share = peerShareText(inv, data?.hub_name || tx("peer.myCollie", "我的 Collie"));
-      const ok = await copyText(share);
+      const payload = mode === "command"
+        ? peerCommandText(inv)
+        : peerShareText(inv, data?.hub_name || tx("peer.myCollie", "我的 Collie"));
+      const ok = await copyText(payload);
       if (!ok) {
-        toast(tx("peer.copyInviteFail", "复制失败，请展开下方高级详情手动复制邀请码"), "attn");
+        openPeerCardForRepair(draft);
+        toast(tx("peer.copyInviteFailOpenCard", "自动复制受限，已打开名片页以便手动复制"), "attn");
         return;
       }
-      toast(peerName
-        ? tx("peer.repairCopyOk", "已复制你的邀请链接，发给「{name}」即可重新配对", { name: peerName })
-        : tx("peer.copyInviteOk", "已复制邀请链接，发给狗友即可申请"));
-      setBtnLabel(tx("peer.copiedInviteBtn", "已复制链接"));
+      if (mode === "command") {
+        toast(peerName
+          ? tx("peer.repairCopyCmdOk", "已复制重配口令，发给「{name}」转发给 TA 的 Collie 即可重配", { name: peerName })
+          : tx("peer.copiedCmd", "已复制给 Collie 的口令"));
+        setBtnLabel(tx("peer.copiedCmdBtn", "已复制口令"));
+      } else {
+        toast(peerName
+          ? tx("peer.repairCopyOk", "已复制你的邀请链接，发给「{name}」即可重新配对", { name: peerName })
+          : tx("peer.copyInviteOk", "已复制邀请链接，发给狗友即可申请"));
+        setBtnLabel(tx("peer.copiedInviteBtn", "已复制链接"));
+      }
       setTimeout(() => {
         if (prevLabel) setBtnLabel(prevLabel);
       }, 1800);
     } catch (err) {
       toast(err?.message || tx("common.copyFailed", "复制失败"), "attn");
     } finally {
-      if (btnEl?.isConnected) btnEl.disabled = false;
+      if (fetched && btnEl?.isConnected) btnEl.disabled = false;
     }
   }
 
@@ -22426,9 +23006,6 @@
     const nt = norm(t).replace(/[…\.]{1,3}$/, "").trim();
     const nb = norm(b);
     if (!nt || nb === norm(t) || nb.startsWith(nt) || nb.includes(nt)) return false;
-    // Keep natural Collie conversational flow: when the body is already a full
-    // message, avoid stacking an email-like subject header above it; only show
-    // a concise context lead when the body itself is ultra-brief.
     return nb.length < 20;
   }
 
@@ -23038,6 +23615,16 @@
       });
       return;
     }
+    const revokedStripHTML = peer?.status === "revoked_by_peer"
+      ? `<div class="pm-hist-repair" role="status"><span class="pm-hist-repair-txt"><span class="pm-sdot attn" aria-hidden="true"></span>${esc(tx("peer.histRevokedHint", "令牌已失效，需重新配对"))}</span><span class="pm-hist-repair-acts"><button type="button" class="pm-text-act" data-peer-hist-repair="link">${esc(tx("peer.copyInviteBtn", "复制邀请链接"))}</button><button type="button" class="pm-text-act" data-peer-hist-repair="command">${esc(tx("peer.copyCmdBtn", "复制口令"))}</button><button type="button" class="pm-text-act" data-peer-hist-card>${esc(tx("peer.openCardResetShort", "名片 / 重置"))}</button></span></div>`
+      : "";
+    const bindHistRepair = () => {
+      slot.querySelectorAll?.("[data-peer-hist-repair]")?.forEach?.((btn) => {
+        btn.addEventListener("click", () => copyMyPeerInviteForRepair(displayName, btn, d, { mode: btn.dataset.peerHistRepair }));
+      });
+      slot.querySelector?.("[data-peer-hist-card]")?.addEventListener?.("click", () => openPeerCardForRepair(d));
+    };
+
     if (!d.historyMsgs.length) {
       d.historyTopicCount = 0;
       syncPeerHistoryHeader();
@@ -23045,7 +23632,8 @@
         <svg class="pm-hist-state-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <h3>${esc(tx("peer.historyEmptyTitle", "还没有往来记录"))}</h3>
         <p>${esc(tx("peer.historyEmptyDesc", "你让 Collie 给「{name}」发消息，或对方来信时，往来记录会干净地收在这里。", { name: displayName }))}</p>
-      </div>`;
+      </div>${revokedStripHTML}`;
+      bindHistRepair();
       return;
     }
 
@@ -23086,8 +23674,9 @@
       <span>${esc(tx("peer.historyReadonlyFoot", "往来记录只读归档 · 如需跟进，请在主会话直接交代 Collie"))}</span>
     </footer>`;
 
-    slot.innerHTML = `<div class="pm-hist-timeline" role="log" aria-label="${esc(tx("peer.historyListAria", "与 {name} 的往来记录", { name: displayName }))}">${daysHTML}${moreHTML}</div>${footHTML}`;
+    slot.innerHTML = `<div class="pm-hist-timeline" role="log" aria-label="${esc(tx("peer.historyListAria", "与 {name} 的往来记录", { name: displayName }))}">${daysHTML}${moreHTML}</div>${revokedStripHTML}${footHTML}`;
     slot.querySelector("#peer-hist-more")?.addEventListener("click", () => loadMorePeerHistory());
+    bindHistRepair();
 
     if (peerHistoryScrollRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(peerHistoryScrollRAF);
@@ -23390,9 +23979,6 @@
       // When opened from the first-run Pals enable toggle, auto-focus the
       // card name editor so the user can set a recognizable name immediately.
       focusNameOnce: !!opts.focusName,
-      // Echo the hub's persisted default reception mode (CLI `peer config
-      // --mode` / settings API). peerModeInfo normalizes unknown values to
-      // the "advise" fallback, matching the backend default.
       genMode: peerModeInfo(data?.default_mode).id,
       defaultModeSaving: false,
       hubNameInput: data?.hub_name || "",
@@ -23436,9 +24022,6 @@
       noteDraft: "",
       noteBusyId: "",
       noteBlurTimer: 0,
-      // v0.3.25 pending-approval card: the requester name and the handshake-
-      // seeded note are edited inline and STAGED here; runPeerApprove submits
-      // both with the approve call (note always sent, "" = explicit clear).
       pendingDraft: {}, // peerId -> { name, note }
       pendingNameEditingId: "",
       pendingNameDraft: "",
@@ -23761,9 +24344,6 @@
     for (const id of ["#peer-mode-popover", "#peer-action-popover"]) {
       const pop = $(id);
       if (!pop) continue;
-      // beforetoggle fires synchronously while :popover-open and the CSS anchor
-      // are still live (even on native light-dismiss clicks), so pinning here
-      // captures the true open spot before the exit fade begins.
       pop.addEventListener("beforetoggle", (ev) => {
         if (ev.newState === "closed" && !pop._skipClosePin) {
           pinPopoverForClose(pop);
@@ -23862,10 +24442,8 @@
           d.genMode = next;
           patchPeerQRCard();
           try {
-            // Persist the default mode through the settings contract (same
-            // endpoint `collie peer config --mode` uses), then refresh the
-            // card. The invite call itself no longer carries a mode.
             const res = await api("/api/super/peers/settings", { method: "POST", body: { default_mode: next } });
+            cachedPeerInvite = null;
             const savedMode = peerModeInfo(res?.default_mode || next).id;
             d.genMode = savedMode;
             if (d.data) d.data.default_mode = savedMode;
@@ -23982,6 +24560,14 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
         <span>${esc(tx("peer.renameMenu", "修改备注名"))}</span>
       </button>
+      ${isRevoked ? `<button type="button" class="pm-pop-act"${roleItem} data-pm-act="copy-repair-cmd">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span>${esc(tx("peer.repairCopyCmdBtn", "复制重配口令"))}</span>
+      </button>
+      <button type="button" class="pm-pop-act"${roleItem} data-pm-act="open-card-reset">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span>${esc(tx("peer.openCardResetMenu", "查看名片 / 重置邀请"))}</span>
+      </button>` : ""}
       ${!isRevoked ? `<button type="button" class="pm-pop-act"${roleItem} data-pm-act="ping" ${pingBusy ? "disabled" : ""}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14 0M8.5 16.05a6 6 0 0 1 7 0"/><circle cx="12" cy="19.5" r=".8" fill="currentColor" stroke="none"/></svg>
         <span>${esc(pingBusy ? tx("peer.pingBusy", "探测中…") : tx("peer.pingBtn", "测试连通"))}</span>
@@ -24012,6 +24598,14 @@
         if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
         if (act === "history") {
           enterPeerHistory(p.id);
+          return;
+        }
+        if (act === "copy-repair-cmd") {
+          copyMyPeerInviteForRepair(p.name || "", null, d, { mode: "command" });
+          return;
+        }
+        if (act === "open-card-reset") {
+          openPeerCardForRepair(d);
           return;
         }
         if (act === "ping") {
@@ -24225,13 +24819,6 @@
       if (inp && inp.value !== displayName) inp.value = displayName;
     }
 
-    // The card bio's source of truth is the peers payload (GET
-    // /api/super/peers, the same persisted kv the settings POST writes).
-    // The invite echo carries the same bio for the handshake but can be one
-    // refetch stale right after a save (ensurePeerInvite patches the card
-    // before the new invite lands). Prefer data and use nullish checks so an
-    // explicit "" (bio cleared) is respected instead of falling through to the
-    // stale invite's non-empty bio and reverting the just-saved display.
     const displayBio = String(
       data.hub_bio != null ? data.hub_bio
         : (inv?.hub_bio != null ? inv.hub_bio : (d.hubBioInput || ""))
@@ -24272,6 +24859,12 @@
     if (codeEl) {
       setText(codeEl, inv?.invite_code || (d.inviteLoading ? tx("common.loading", "加载中…") : "-"));
       codeEl.title = inv?.invite_code || "";
+    }
+    const cmdEl = $("#peer-adv-cmd");
+    if (cmdEl) {
+      const cmdTxt = peerCommandText(inv);
+      setText(cmdEl, cmdTxt || (d.inviteLoading ? tx("common.loading", "加载中…") : "-"));
+      cmdEl.title = cmdTxt;
     }
     setText($("#peer-adv-hub-id"), inv?.hub_id || data.hub_id || "-");
 
@@ -24396,10 +24989,6 @@
   const PEER_NOTE_PENCIL_SVG = `<svg class="pm-note-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const PEER_BIO_PENCIL_SVG = `<svg class="pm-bio-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 
-  // Name cell for a known pal: the name itself is a quiet inline-rename
-  // trigger by default (pencil appears on hover / focus / coarse pointers),
-  // and swaps to an inline input while renaming. Pending incoming cards keep
-  // the static requester name — naming happens through the Approve flow.
   function peerNameCellHTML(p, d) {
     const pid = esc(p.id);
     if (d.renamingPeerId === p.id) {
@@ -24413,11 +25002,6 @@
     </button>`;
   }
 
-  // Faint one-line note subtext for an already-added pal row. When a note
-  // exists it is shown as a single ellipsized line; when empty the quiet
-  //「添加一句备注…」affordance is the trigger. Both swap to the same
-  // borderless inline editor as the name cell; saves PATCH {note} and an
-  // empty value clears the note.
   function peerNoteCellHTML(p, d) {
     const pid = esc(p.id);
     if (d.noteEditingId === p.id) {
@@ -24432,9 +25016,6 @@
     </button>`;
   }
 
-  // Staged edits for a pending incoming card. The stage is seeded lazily from
-  // the server row (name = requester card name, note = handshake-seeded bio)
-  // and survives list refreshes; runPeerApprove() submits both fields.
   function pendingStage(p) {
     const d = intModalDraft;
     if (!d.pendingDraft[p.id]) d.pendingDraft[p.id] = { name: p.name || "", note: p.note || "" };
@@ -24669,10 +25250,6 @@
     if (!d || intModalKind !== "peers" || !intModal?.open) return;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
     if (!p) return;
-    // Switching from the note cell: finalize its pending PATCH first so its
-    // 80ms blur commit cannot fire across the re-render and cascade-close the
-    // rename editor being opened. If the save failed and kept the note editor
-    // mounted, stay put for retry / Esc.
     if (d.noteEditingId === pid) {
       await commitPeerNote(pid, true);
       if (d.noteEditingId === pid) return;
@@ -24766,10 +25343,6 @@
     if (!d || intModalKind !== "peers" || !intModal?.open) return;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
     if (!p) return;
-    // Switching from the name cell: finalize the pending rename PATCH first
-    // (the click just blurred the rename input and armed its 80ms commit) so
-    // the delayed commit cannot re-render over the note editor being opened.
-    // If the rename save failed and kept the name editor mounted, stay put.
     if (d.renamingPeerId === pid) {
       await commitPeerRename(pid, true);
       if (d.renamingPeerId === pid) return;
@@ -24850,14 +25423,6 @@
     }
   }
 
-  // ── Pending approval card: staged name + note, submitted on Approve ──
-  // Fold any still-mounted pending name/note inputs into the staged draft and
-  // disarm their 80ms blur commits. Switching between the two cells must call
-  // this BEFORE the full-slot re-render: the click on the other cell blurs the
-  // open input and arms its delayed commit, while the re-render remounts the
-  // cell from its edit-start seed; the stale delayed commit would otherwise
-  // revert the typed value and its re-render would cascade-close the newly
-  // opened editor (real-browser acceptance regression on the fast click path).
   function flushPendingStageInputs(pid) {
     const d = intModalDraft;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
@@ -24884,9 +25449,6 @@
     if (!d || intModalKind !== "peers" || !intModal?.open) return;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
     if (!p || p.status !== "pending_incoming") return;
-    // Switching from the note cell: flush its mounted value and close that
-    // cell so the re-render shows the staged note trigger instead of a
-    // remounted note editor seeded from its old draft with a pending timer.
     if (d.pendingNoteEditingId === pid) {
       flushPendingStageInputs(pid);
       d.pendingNoteEditingId = "";
@@ -24967,9 +25529,6 @@
     trig?.focus?.();
   }
 
-  // Read any still-mounted pending editors synchronously (the 80ms blur
-  // commit may not have fired when the Approve click lands), fold their
-  // values into the stage, and disarm the blur timers.
   function collectPendingStage(pid) {
     const d = intModalDraft;
     const stage = flushPendingStageInputs(pid);
@@ -24980,9 +25539,6 @@
     return stage;
   }
 
-  // Approve a pending card, submitting the staged inline name/note together
-  // with the chosen reception mode. The note key is always present: the
-  // backend treats a JSON "" as an explicit clear of the handshake-seeded bio.
   async function runPeerApprove(pid) {
     const d = intModalDraft;
     if (!d || intModalKind !== "peers" || intModalDraft !== d) return;
@@ -25080,6 +25636,7 @@
       // The invite payload encodes the bio as the other side's initial note;
       // drop the cached invite so the QR/link regenerate with the new bio.
       d.invitesByMode = {};
+      cachedPeerInvite = null;
       d.savingHubBio = false;
       syncPeerBioDisplay(d.hubBioInput);
       await ensurePeerInvite(false);
@@ -25122,9 +25679,6 @@
     d.renameBlurTimer = 0;
     d.renamingPeerId = "";
     d.renameDraft = "";
-    // Same for the one-line note editor and the pending-card staged editors.
-    // d.pendingDraft (the staged values themselves) is kept so a tab round-trip
-    // does not lose edits; only the mounted-editor flags are cleared.
     clearTimeout(d.noteBlurTimer);
     d.noteBlurTimer = 0;
     d.noteEditingId = "";
@@ -25309,6 +25863,13 @@
                   </div>
                 </div>
                 <div class="pm-adv-row">
+                  <span class="pm-adv-k">${esc(tx("peer.advCmd", "对话口令"))}</span>
+                  <div class="pm-adv-v">
+                    <span class="pm-adv-code" id="peer-adv-cmd">-</span>
+                    <button type="button" class="pm-text-act" id="peer-adv-copy-cmd">${esc(tx("common.copy", "复制"))}</button>
+                  </div>
+                </div>
+                <div class="pm-adv-row">
                   <span class="pm-adv-k">${esc(tx("peer.advHubId", "本机标识"))}</span>
                   <div class="pm-adv-v">
                     <span class="pm-adv-code" id="peer-adv-hub-id">${esc(data.hub_id || "-")}</span>
@@ -25409,9 +25970,6 @@
     }
   }
 
-  // patchPeerNameGuidance shows the lightweight first-run name hint whenever
-  // the card nickname is still the unconfirmed auto seed (name_auto). It only
-  // toggles classes/attributes — it never rewrites the input or the name.
   function patchPeerNameGuidance() {
     const d = intModalDraft;
     if (!d || intModalKind !== "peers") return;
@@ -25488,9 +26046,6 @@
       form.hidden = true;
       if (dispBtn) dispBtn.hidden = false;
       d.editingHubName = false;
-      // While the seed is unconfirmed, accepting the prefilled auto name
-      // unchanged (Enter / blur after opening the guidance editor) is an
-      // explicit confirmation and must persist the marker.
       const nameUnconfirmed = d.data?.name_auto === true;
       if (!save || !next) {
         if (inp) inp.value = curName;
@@ -25512,6 +26067,7 @@
         d._dataSig = peerDataSig(pr);
         d.hubNameInput = pr.hub_name || next;
         d.invitesByMode = {};
+        cachedPeerInvite = null;
         d.savingHubName = false;
         patchPeerNameGuidance();
         await ensurePeerInvite(false);
@@ -25554,9 +26110,6 @@
       nameBlurTimer = setTimeout(() => { commitNameEditor(true); }, 80);
     });
 
-    // One-line card bio: the same borderless inline-edit interaction as the
-    // card nickname, but an empty save is allowed (clears the bio) and the
-    // settings POST carries only {bio}.
     const bioInput = $("#peer-bio-input");
     const bioIme = trackIME(bioInput);
     $("#peer-bio-display-btn")?.addEventListener("click", startPeerBioEdit);
@@ -25589,10 +26142,6 @@
     // Primary CTA: copy invite link
     $("#peer-copy-invite")?.addEventListener("click", async () => {
       if (!d.invite?.invite_code) return;
-      // First-run guidance: with the auto seed still unconfirmed, focus the
-      // name editor and nudge the hint instead of copying a card whose name
-      // the user has not recognized/confirmed. Non-blocking: the next click
-      // after saving proceeds to copy.
       if (d.data?.name_auto === true) {
         openNameEditor();
         nudgePeerNameHint();
@@ -25639,6 +26188,18 @@
       }
       const ok = await copyText(d.invite.invite_code);
       toast(ok ? tx("peer.copiedCode", "已复制邀请码") : tx("common.copyFailed", "复制失败"), ok ? undefined : "attn");
+    });
+    $("#peer-adv-copy-cmd")?.addEventListener("click", async () => {
+      const cmdTxt = peerCommandText(d.invite);
+      if (!cmdTxt) return;
+      if (d.data?.name_auto === true) {
+        openNameEditor();
+        nudgePeerNameHint();
+        toast(tx("peer.nameGuideToast", "先填个好认的名字吧，狗友更容易认出你"));
+        return;
+      }
+      const ok = await copyText(cmdTxt);
+      toast(ok ? tx("peer.copiedCmd", "已复制给 Collie 的口令") : tx("common.copyFailed", "复制失败"), ok ? undefined : "attn");
     });
     $("#peer-reset-ask")?.addEventListener("click", () => {
       d.resetConfirm = true;
@@ -25814,9 +26375,6 @@
       });
     });
 
-    // Inline note rename: click the name (or the popover item) to edit;
-    // Enter / blur saves, Esc cancels, with the same IME guards as the card
-    // name editor so CJK composition is never committed mid-composition.
     slot.querySelectorAll("[data-peer-rename]").forEach((btn) => {
       btn.addEventListener("click", () => startPeerRename(btn.dataset.peerRename));
     });
@@ -26054,25 +26612,30 @@
     });
   }
 
-  // ───────────────────────────── memory: minimal paper-flow v2 & split/sheet reader
+  // ───────────────────────────── memory: what Collie keeps between sessions
   let memEditing = false;
   let memData = null;
   let memQuery = "";
-  let memSelectedPath = null;
-  let memDoneFoldOpen = false;
-  let memMsgFoldOpen = false;
-  let memReaderLoadSeq = 0;
-  let memDialogSyncing = false;
-  let memReaderDialogBound = false;
-  let memSaving = false;
-  const memFileCache = new Map(); // path -> { text, size, mod, title, preview }
+  let memPreSearchOpen = null;
+  let memDreamExpanded = false;
+  let memInsUndo = null;
+  const memFileCache = new Map(); // path -> { text, size, mod, preview }
   const memDoneState = { files: [], total: 0, loaded: false, loading: false, hasMore: false, version: "" };
   let memSearchTimer = 0;
   let memSearchAbort = null;
-  let memSearchRemote = null; // { query, files, dreams, totalFiles, totalHits, truncated }
+  let memSearchRemote = null; // { query, files, dreams, totalFiles, totalHits, truncated, loading }
+  let memRenderGen = 0;
+  let memRenderRAF = 0;
+  const MEM_SEARCH_OPEN_CAP = 12;
   const MEM_DONE_PAGE = 60;
   const MEM_SEARCH_HL = "mem-search";
-
+  function cancelMemoryDeferredRender() {
+    memRenderGen++;
+    if (memRenderRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(memRenderRAF);
+      memRenderRAF = 0;
+    }
+  }
   function cancelMemorySearch() {
     clearTimeout(memSearchTimer);
     memSearchTimer = 0;
@@ -26081,58 +26644,23 @@
       memSearchAbort = null;
     }
   }
-  const kb = (n) => `${Math.max(0.1, (Number(n) || 0) / 1024).toFixed(1)} KB`;
-  const kbNum = (n) => ((Number(n) || 0) / 1024).toFixed(1);
+  const kb = (n) => (n / 1024).toFixed(1) + " KB";
+  const kbNum = (n) => (n / 1024).toFixed(1);
   const kbCap = (n) => (n % 1024 === 0 ? String(n / 1024) : (n / 1024).toFixed(1)) + " KB";
-  const memByteLen = (s) => {
-    const str = String(s || "");
-    if (typeof TextEncoder === "function") return new TextEncoder().encode(str).length;
-    return new Blob([str]).size;
-  };
   const dayTime = (t) => {
-    const d = new Date(t);
-    if (Number.isNaN(d.getTime())) return "";
-    const today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
+    const d = new Date(t), today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
     const hm = d.toTimeString().slice(0, 5);
     return d.toDateString() === today ? tx("common.todayTime", "今天 {hm}", { hm }) : d.toDateString() === tmr ? tx("common.tomorrowTime", "明天 {hm}", { hm }) : tx("common.monthDayTime", "{m}月{d}日 {hm}", { m: d.getMonth() + 1, d: d.getDate(), hm });
   };
-  function memCompactTime(mod, nowMs = Date.now()) {
-    if (!mod) return "";
-    const d = new Date(mod);
-    if (Number.isNaN(d.getTime())) return String(mod);
-    const diffMs = nowMs - d.getTime();
-    if (diffMs >= 0 && diffMs < 60000) return tx("mem.timeJustNow", "刚刚");
-    if (diffMs >= 0 && diffMs < 3600000) return tx("mem.timeMinsAgo", "{n} 分钟前", { n: Math.max(1, Math.floor(diffMs / 60000)) });
-    const now = new Date(nowMs);
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const itemDay = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    const diffDays = Math.round((todayStart - itemDay) / 86400000);
-    if (diffDays <= 0) {
-      if (diffMs >= 0 && diffMs < 6 * 3600000) return tx("mem.timeHoursAgo", "{n} 小时前", { n: Math.floor(diffMs / 3600000) });
-      return tx("common.todayTime", "今天 {hm}", { hm: d.toTimeString().slice(0, 5) });
-    }
-    if (diffDays === 1) return tx("mem.timeYesterday", "昨天");
-    if (diffDays > 1 && diffDays < 7) return tx("mem.timeDaysAgo", "{n} 天前", { n: diffDays });
-    const mm = pad2(d.getMonth() + 1), dd = pad2(d.getDate());
-    return d.getFullYear() === now.getFullYear() ? `${mm}-${dd}` : `${d.getFullYear()}-${mm}-${dd}`;
-  }
 
-  function clearMemoryHighlights(root) {
+  function clearMemoryHighlights() {
     try {
       if (typeof CSS !== "undefined" && CSS.highlights) CSS.highlights.delete(MEM_SEARCH_HL);
     } catch {}
-    const scope = root || $("#auto-body");
-    if (scope?.querySelectorAll) {
-      for (const m of scope.querySelectorAll("mark.mem-hl")) {
-        m.replaceWith?.(document.createTextNode(m.textContent || ""));
-      }
-    }
-    const dlg = $("#mem-reader-dialog-inner");
-    if (dlg?.querySelectorAll) {
-      for (const m of dlg.querySelectorAll("mark.mem-hl")) {
-        m.replaceWith?.(document.createTextNode(m.textContent || ""));
-      }
-    }
+  }
+  function clearMemInsUndo() {
+    if (memInsUndo?.timer) clearTimeout(memInsUndo.timer);
+    memInsUndo = null;
   }
   function memQueryTerms(q) {
     return String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -26202,16 +26730,12 @@
     }
     return out + esc(raw.slice(last));
   }
-  function buildMemorySnippetPlain(text, terms) {
+  function buildMemorySnippet(text, terms) {
     if (!terms.length) return "";
     const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
     let bestLine = "", bestScore = 0;
     for (const rawLine of lines) {
-      const clean = cleanMemInline(
-        rawLine
-          .replace(/^\s*(?:[#>*\-+]|\d+[.)])\s+/, "")
-          .replace(/^\[[ xX]\]\s*/, "")
-      );
+      const clean = rawLine.replace(/^\s*(?:[#>*\-+]|\d+[.)])\s+/, "").replace(/`|\*\*|__/g, "").trim();
       if (!clean) continue;
       const low = clean.toLowerCase();
       let distinct = 0, total = 0;
@@ -26230,32 +26754,31 @@
     if (!bestLine) return "";
     const ranges = findTermRanges(bestLine, terms);
     const maxLen = 110;
+    let slice = bestLine;
     if (bestLine.length > maxLen && ranges.length) {
       const first = ranges[0][0];
       const start = Math.max(0, first - 28);
       const end = Math.min(bestLine.length, start + maxLen);
-      return (start > 0 ? "…" : "") + bestLine.slice(start, end) + (end < bestLine.length ? "…" : "");
+      slice = (start > 0 ? "…" : "") + bestLine.slice(start, end) + (end < bestLine.length ? "…" : "");
+    } else if (bestLine.length > maxLen) {
+      slice = bestLine.slice(0, maxLen) + "…";
     }
-    return bestLine.length > maxLen ? bestLine.slice(0, maxLen) + "…" : bestLine;
+    return highlightEscapedText(slice, terms);
   }
-  function buildMemorySnippet(text, terms) {
-    return highlightEscapedText(buildMemorySnippetPlain(text, terms), terms);
-  }
-  function applyMemoryHighlights(roots, terms) {
+  function applyMemoryHighlights(root, terms) {
     clearMemoryHighlights();
-    if (!terms || !terms.length) return;
+    if (!root || !terms.length) return;
     if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") return;
-    const list = (Array.isArray(roots) ? roots : [roots]).filter(Boolean);
-    if (!list.length) return;
+    const targets = root.querySelectorAll?.(".mem-body, .mem-ins-list, .mem-dream-sum") || [];
     const useCustom = typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function" && typeof Range === "function";
     const cssRanges = [];
     const MAX_RANGES = 500;
-    for (const root of list) {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (const el of targets) {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const nodes = [];
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
         const p = n.parentElement;
-        if (!p || p.closest?.("textarea, input, kbd, mark.mem-hl, .katex-mathml, .rv-card, .mem-sec-act, .mem-search-kind, .mem-paper-row-time, .mem-dream-time")) continue;
+        if (!p || p.closest?.("form.mem-edit, textarea, button, mark.mem-hl, .mem-ins-acts, .mem-ins-tag, .katex-mathml, .rv-card")) continue;
         if (n.nodeValue && n.nodeValue.trim()) nodes.push(n);
       }
       for (const textNode of nodes) {
@@ -26436,96 +26959,13 @@
     return { start, end };
   }
 
-  function parseOkrSummary(text) {
-    const items = [];
-    let cur = null;
-    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-      const t = raw.trim();
-      const h2 = /^##\s+(.+)$/.exec(t);
-      if (h2) {
-        const title = cleanMemInline(h2[1].replace(/^O\d+\s*[·:\-—]?\s*/i, ""));
-        cur = { title, focus: "", fallback: "" };
-        items.push(cur);
-        continue;
-      }
-      if (!cur || !t) continue;
-      const unchecked = /^[-*+]\s+\[\s\]\s+(.+)$/.exec(t);
-      if (unchecked && !cur.focus) {
-        cur.focus = cleanMemInline(unchecked[1]);
-        continue;
-      }
-      const checked = /^[-*+]\s+\[[xX]\]\s+(.+)$/.exec(t);
-      if (checked) {
-        cur.fallback = cleanMemInline(checked[1]);
-        continue;
-      }
-      const plain = /^[-*+]\s+(.+)$/.exec(t);
-      if (plain && !cur.focus) {
-        cur.focus = cleanMemInline(plain[1]);
-        continue;
-      }
-      if (!/^#/.test(t) && !cur.focus) {
-        cur.focus = cleanMemInline(t);
-      }
-    }
-    return items;
-  }
-
-  function parseNotesIndexMap(text) {
-    const map = new Map();
-    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-      const m = /^\s*[-*+]\s+`?([^\s`：:]+?\.md)`?\s*[：:\-—–]\s*(.+)$/.exec(raw);
-      if (!m) continue;
-      const rel = m[1].startsWith("notes/") ? m[1] : `notes/${m[1]}`;
-      const desc = cleanMemInline(m[2]);
-      if (desc) map.set(rel, desc);
-    }
-    return map;
-  }
-
-  function parseMessagesLines(text) {
-    const lines = [];
-    for (const raw of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-      const m = /^\s*[-*+]\s+(.+)$/.exec(raw);
-      if (m) {
-        const line = cleanMemInline(m[1]);
-        if (line) lines.push(line);
-      }
-    }
-    return lines;
-  }
-
-  function formatInlineMemMd(s) {
-    return esc(s)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  }
-
   function formatDreamStamp(name) {
     const base = String(name || "").replace(/\.md$/i, "");
     const m = /^(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})$/.exec(base);
     return m ? `${m[1]} ${m[2]}:${m[3]}` : base;
   }
-  function formatDreamShortStamp(name, nowYear = new Date().getFullYear()) {
-    const base = String(name || "").replace(/\.md$/i, "");
-    const m = /^(\d{4})-(\d{2}-\d{2})-(\d{2})(\d{2})$/.exec(base);
-    if (!m) return formatDreamStamp(name);
-    return Number(m[1]) === nowYear ? `${m[2]} ${m[3]}:${m[4]}` : `${m[1]}-${m[2]}`;
-  }
   function extractDreamSummary(dream) {
-    if (!dream) return null;
-    if (!dream.text) {
-      const prev = cleanMemInline(dream.preview || "");
-      if (!prev) return null;
-      return {
-        name: dream.name,
-        stamp: formatDreamStamp(dream.name),
-        headline: prev,
-        oneLine: prev,
-        points: [],
-        hasMore: true,
-      };
-    }
+    if (!dream || !dream.text) return null;
     const lines = String(dream.text).replace(/\r\n?/g, "\n").split("\n");
     let headline = "";
     const points = [];
@@ -26553,9 +26993,7 @@
     const items = points.length ? points : extraProse;
     if (!headline && !items.length) return null;
     const shownCount = (headline ? 1 : 0) + items.length;
-    const plainOne = typeof stripThreadMarkdownLine === "function"
-      ? stripThreadMarkdownLine(headline || items[0] || "")
-      : cleanMemInline(headline || items[0] || "");
+    const plainOne = stripThreadMarkdownLine(headline || items[0] || "");
     return {
       name: dream.name,
       stamp: formatDreamStamp(dream.name),
@@ -26564,6 +27002,90 @@
       points: items.slice(0, 3),
       hasMore: meaningfulLines > shownCount || /```|^#{1,6}\s/m.test(dream.text) || dream.text.length > 260,
     };
+  }
+
+  function renderInstructionItemHTML(item, terms) {
+    const itemHit = terms.length > 0 && matchMemoryItem("", "", item.raw, terms).matched;
+    const secTag = item.section && !/\binferred\b|推断/i.test(item.section)
+      ? `<span class="mem-ins-sec">${esc(item.section)}</span>`
+      : "";
+    return `<li class="mem-ins-item${item.inferred ? " is-inferred" : ""}${itemHit ? " is-match" : ""}" data-line="${item.startLine}" data-end-line="${item.endLine}">
+      ${item.inferred ? `<span class="mem-ins-tag">${esc(tx("mem.insInferredTag", "推断"))}</span>` : `<span class="mem-ins-bullet" aria-hidden="true"></span>`}
+      <div class="mem-ins-main">
+        <div class="mem-ins-text">${md(item.md)}</div>
+        ${secTag}
+      </div>
+      <div class="mem-ins-acts">
+        <button type="button" class="mem-ins-btn" data-act="mem-ins-edit" data-line="${item.startLine}" data-end-line="${item.endLine}" title="${esc(tx("mem.insEditTitle", "在原文中定位编辑"))}">${esc(tx("common.edit", "编辑"))}</button>
+        ${item.inferred ? `<button type="button" class="mem-ins-btn is-del" data-act="mem-ins-del" data-line="${item.startLine}" data-end-line="${item.endLine}" title="${esc(tx("mem.insDelTitle", "删除这条推断习惯并保存"))}">${esc(tx("mem.insDelBtn", "删掉"))}</button>` : ""}
+      </div>
+    </li>`;
+  }
+  function instructionsPreviewParts(f, terms, firstLimit = 0) {
+    const parsed = parseInstructions(f.text);
+    const undoBar = memInsUndo ? `<div class="mem-ins-undo" role="status">
+        <span class="mem-ins-undo-msg">${esc(tx("mem.insUndoMsg", "已移除「{label}」", { label: memInsUndo.label }))}</span>
+        <button type="button" class="mem-ins-btn" data-act="mem-ins-undo">${esc(tx("common.undo", "撤销"))}</button>
+      </div>` : "";
+    if (!parsed.total) {
+      if (parsed.extraBlocks.length) return { html: undoBar + md(f.text), deferred: [] };
+      return { html: `${undoBar}<div class="mem-ins-empty muted">${esc(tx("mem.insEmptyDetail", "还没有长期约定。聊天里直接告诉 Collie「以后都……」，它会记在这里；也可以点下方「编辑」直接写。"))}</div>`, deferred: [] };
+    }
+    const expHeadHtml = parsed.explicit.length
+      ? `<div class="mem-ins-gh"><span>${esc(tx("mem.insExplicitHeading", "你亲口说的"))}<span class="mem-ins-gh-cnt">${parsed.explicit.length}</span></span></div>`
+      : "";
+    const infHeadHtml = parsed.inferred.length
+      ? `<div class="mem-ins-gh">
+          <span>${esc(tx("mem.insInferredHeading", "Collie 从对话中推断的"))}<span class="mem-ins-gh-cnt">${parsed.inferred.length}</span></span>
+        <span class="mem-ins-gh-note">${tx("mem.insInferredNoteHtml", "原文标有 <code>(inferred)</code> · 猜错可一键删掉或编辑")}</span>
+        </div>`
+      : "";
+    if (!firstLimit || parsed.total <= firstLimit) {
+      const explicitBlock = parsed.explicit.length ? `<section class="mem-ins-group" data-ins-group="explicit">${expHeadHtml}<ul class="mem-ins-list">${parsed.explicit.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>` : "";
+      const inferredBlock = parsed.inferred.length ? `<section class="mem-ins-group" data-ins-group="inferred">${infHeadHtml}<ul class="mem-ins-list">${parsed.inferred.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>` : "";
+      const extraBlock = parsed.extraBlocks.length ? `<div class="mem-ins-extra">${md(parsed.extraBlocks.join("\n\n"))}</div>` : "";
+      return { html: `<div class="mem-ins-wrap">${undoBar}${explicitBlock}${inferredBlock}${extraBlock}</div>`, deferred: [] };
+    }
+    const CHUNK = 14;
+    const expInit = parsed.explicit.slice(0, firstLimit);
+    const expRest = parsed.explicit.slice(expInit.length);
+    const infRoom = Math.max(0, firstLimit - expInit.length);
+    const infInit = parsed.inferred.slice(0, infRoom);
+    const infRest = parsed.inferred.slice(infInit.length);
+    const explicitBlock = parsed.explicit.length
+      ? `<section class="mem-ins-group" data-ins-group="explicit">${expHeadHtml}<ul class="mem-ins-list">${expInit.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>`
+      : "";
+    const inferredMounted = infInit.length > 0;
+    const inferredBlock = inferredMounted
+      ? `<section class="mem-ins-group" data-ins-group="inferred">${infHeadHtml}<ul class="mem-ins-list">${infInit.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>`
+      : "";
+    const deferred = [];
+    for (let i = 0; i < expRest.length; i += CHUNK) {
+      const slice = expRest.slice(i, i + CHUNK);
+      deferred.push({ targetSel: '[data-ins-group="explicit"] > .mem-ins-list', build: () => slice.map((it) => renderInstructionItemHTML(it, terms)).join("") });
+    }
+    if (infRest.length) {
+      if (!inferredMounted) {
+        const firstInf = infRest.slice(0, CHUNK);
+        deferred.push({ targetSel: ".mem-ins-wrap", build: () => `<section class="mem-ins-group" data-ins-group="inferred">${infHeadHtml}<ul class="mem-ins-list">${firstInf.map((it) => renderInstructionItemHTML(it, terms)).join("")}</ul></section>` });
+        for (let i = CHUNK; i < infRest.length; i += CHUNK) {
+          const slice = infRest.slice(i, i + CHUNK);
+          deferred.push({ targetSel: '[data-ins-group="inferred"] > .mem-ins-list', build: () => slice.map((it) => renderInstructionItemHTML(it, terms)).join("") });
+        }
+      } else {
+        for (let i = 0; i < infRest.length; i += CHUNK) {
+          const slice = infRest.slice(i, i + CHUNK);
+          deferred.push({ targetSel: '[data-ins-group="inferred"] > .mem-ins-list', build: () => slice.map((it) => renderInstructionItemHTML(it, terms)).join("") });
+        }
+      }
+    }
+    if (parsed.extraBlocks.length) {
+      deferred.push({ targetSel: ".mem-ins-wrap", build: () => `<div class="mem-ins-extra">${md(parsed.extraBlocks.join("\n\n"))}</div>` });
+    }
+    return { html: `<div class="mem-ins-wrap">${undoBar}${explicitBlock}${inferredBlock}</div>`, deferred };
+  }
+  function instructionsPreviewHTML(f, terms) {
+    return instructionsPreviewParts(f, terms, 0).html;
   }
 
   const DONE_WEEKDAY_KEYS = ["timer.weekdaySun", "timer.weekdayMon", "timer.weekdayTue", "timer.weekdayWed", "timer.weekdayThu", "timer.weekdayFri", "timer.weekdaySat"];
@@ -26690,6 +27212,194 @@
     }).join("")}</span>`;
   }
 
+  function memToolsHTML(f, wantCrew) {
+    return `<div class="mem-tools">${wantCrew ? renderMemCrewHTML(f.text) : ""}<span class="muted grow">${esc(tx("mem.updatedAt", "{time} 更新", { time: dayTime(f.mod) }))}</span><button type="button" class="btn small" data-act="mem-edit">${esc(tx("common.edit", "编辑"))}</button></div>`;
+  }
+
+  function resolveCachedMemFile(path, kind = "file") {
+    const key = kind === "dream" ? `dreams/${path}` : path;
+    const cached = memFileCache.get(key);
+    if (kind === "dream") {
+      const d = (memData?.dreams || []).find((x) => x.name === path)
+        || (memSearchRemote?.dreams || []).find((x) => x.name === path);
+      if (cached) return { ...(d || { name: path }), ...cached, name: path, summary_only: false };
+      return d || null;
+    }
+    const f = (memData?.files || []).find((x) => x.name === path)
+      || (memDoneState.files || []).find((x) => x.name === path)
+      || (memSearchRemote?.files || []).find((x) => x.name === path);
+    if (cached) return { ...(f || { name: path }), ...cached, name: path, summary_only: false };
+    return f || null;
+  }
+
+  async function ensureMemFileText(path, kind = "file") {
+    const existing = resolveCachedMemFile(path, kind);
+    if (existing && !existing.summary_only && typeof existing.text === "string" && (existing.text.length > 0 || existing.size === 0)) {
+      return existing;
+    }
+    const reqPath = kind === "dream" ? `dreams/${path}` : path;
+    const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
+    const f = res?.file;
+    if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
+    const entry = {
+      text: f.text || "",
+      size: f.size ?? existing?.size ?? 0,
+      mod: f.mod || existing?.mod,
+      title: f.title || existing?.title || memTitleFromText(f.text || ""),
+      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
+    };
+    memFileCache.set(reqPath, entry);
+    if (existing) {
+      existing.text = entry.text;
+      existing.size = entry.size;
+      existing.mod = entry.mod;
+      existing.title = entry.title;
+      existing.preview = entry.preview;
+      existing.summary_only = false;
+    }
+    return { ...(existing || f), ...entry, name: kind === "dream" ? path : (f.name || path), summary_only: false };
+  }
+
+  function ensureMemoryEditForm(box, text) {
+    if (!box) return null;
+    let form = box.querySelector?.("form.mem-edit");
+    if (!form) {
+      form = document.createElement("form");
+      form.className = "mem-edit";
+      form.hidden = true;
+      form.innerHTML = `<textarea name="text" spellcheck="false"></textarea>
+        <div class="form-actions"><span class="muted grow">${esc(tx("mem.editEffectNote", "Collie 下次读这个文件时生效。"))}</span><button type="button" class="btn small" data-act="mem-cancel">${esc(tx("common.cancel", "取消"))}</button><button class="btn primary small">${esc(tx("common.save", "保存"))}</button></div>`;
+      box.append(form);
+    }
+    const ta = form.querySelector?.("textarea");
+    if (ta && typeof text === "string") ta.value = text;
+    return form;
+  }
+
+  async function hydrateMemoryFold(detailsEl) {
+    if (!detailsEl || !detailsEl.open) return;
+    const viewEl = detailsEl.querySelector?.('[data-view][data-mem-lazy="1"]');
+    if (!viewEl) return;
+    const kind = viewEl.dataset?.memKind === "dream" ? "dream" : "file";
+    const path = kind === "dream"
+      ? String(detailsEl.dataset?.memKey || "").replace(/^dream:/, "")
+      : String(detailsEl.dataset?.path || "");
+    if (!path) return;
+    const wantCrew = viewEl.dataset?.memCrew === "1";
+    const wantEdit = viewEl.dataset?.memEdit === "1";
+    const stripH1 = viewEl.dataset?.memStripH1 === "1";
+    if (viewEl.dataset.memLoading === "1") return;
+    const cached = resolveCachedMemFile(path, kind);
+    const hasBody = cached && !cached.summary_only && (typeof cached.text === "string") && (cached.text.length > 0 || cached.size === 0);
+    if (!hasBody) {
+      viewEl.dataset.memLoading = "1";
+      viewEl.innerHTML = `<div class="mem-lazy-hint muted">${esc(tx("mem.loadingBody", "加载正文…"))}</div>`;
+    }
+    let file = cached;
+    try {
+      if (!hasBody) file = await ensureMemFileText(path, kind);
+    } catch (err) {
+      delete viewEl.dataset.memLoading;
+      if (detailsEl.isConnected) viewEl.innerHTML = `<div class="mem-lazy-hint muted">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
+      return;
+    }
+    delete viewEl.dataset.memLoading;
+    if (!detailsEl.isConnected || !file) return;
+    viewEl.removeAttribute("data-mem-lazy");
+    viewEl.innerHTML = md(stripH1 ? stripLeadingMemHeading(file.text || "") : (file.text || ""));
+    hydrateRichContent(viewEl);
+    gmIn(viewEl, "is-gm-swap");
+    if (wantEdit && !detailsEl.querySelector?.(".mem-tools")) {
+      viewEl.insertAdjacentHTML?.("afterend", memToolsHTML(file, wantCrew));
+    }
+    const terms = memQueryTerms(memQuery);
+    if (terms.length) applyMemoryHighlights($("#mem-content"), terms);
+  }
+
+  function renderDoneBucketsInnerHTML(doneItems, doneTotal, hasMore, searching, terms, cardFn) {
+    const doneBuckets = bucketDoneMemoryItems(doneItems);
+    const bucketsHtml = doneBuckets.map((b, bi) => {
+      const openBucket = searching || (bi === 0 && b.kind === "day");
+      return `<details class="mem-done-bucket" ${openBucket ? "open" : ""} data-mem-key="${esc(b.key)}" data-done-bucket="${esc(b.kind)}"><summary><span class="mem-done-bname">${esc(b.label)}</span><span class="mem-done-bcnt">${esc(tx("mem.doneCount", "{n} 件", { n: b.items.length }))}</span></summary><div class="mem-done-blist">${b.items.map(({ f, hit }) => cardFn(f, { label: f.name.replace(/^tasks\/done\//, ""), crew: true }, hit)).join("")}</div></details>`;
+    }).join("");
+    const moreHtml = !searching && hasMore && doneTotal > doneItems.length
+      ? `<div class="mem-more-row"><button type="button" class="btn small mem-more-btn" data-act="mem-done-more">${esc(tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: doneItems.length, total: doneTotal }))}</button></div>`
+      : "";
+    return bucketsHtml + moreHtml;
+  }
+
+  async function loadMoreDoneMemory(detailsEl, { reset = false } = {}) {
+    if (memDoneState.loading) return;
+    memDoneState.loading = true;
+    const container = detailsEl?.querySelector?.(".mem-done-buckets");
+    const moreBtn = container?.querySelector?.('[data-act="mem-done-more"]');
+    if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = tx("common.loading", "加载中…"); }
+    else if (reset && container && !memDoneState.files.length) {
+      container.innerHTML = `<div class="mem-lazy-hint muted">${esc(tx("mem.doneLoadingList", "加载归档列表…"))}</div>`;
+    }
+    const offset = reset ? 0 : memDoneState.files.length;
+    try {
+      const res = await api(`/api/super/memory/done?offset=${offset}&limit=${MEM_DONE_PAGE}`);
+      const batch = Array.isArray(res?.files) ? res.files : [];
+      if (reset) {
+        memDoneState.files = batch;
+      } else {
+        const seen = new Set(memDoneState.files.map((x) => x.name));
+        for (const f of batch) {
+          if (!seen.has(f.name)) {
+            seen.add(f.name);
+            memDoneState.files.push(f);
+          }
+        }
+      }
+      memDoneState.total = Math.max(Number(res?.total) || 0, memDoneState.files.length);
+      memDoneState.hasMore = !!res?.has_more;
+      memDoneState.loaded = true;
+      memDoneState.version = memData?.version || "";
+      if (detailsEl?.isConnected && container && view === "auto" && autoTab === "memory" && !memQuery.trim()) {
+        detailsEl.removeAttribute("data-done-lazy");
+        const prevOpen = snapshotOpenMemoryKeys(container);
+        const firstLoad = reset && offset === 0 && !prevOpen.size;
+        const doneItems = memDoneState.files.map((f) => ({ f, hit: null }));
+        const renderDoneCard = (f, o) => renderMemoryCardHTML(f, o, null, [], { searching: false, forceOpen: false });
+        container.innerHTML = renderDoneBucketsInnerHTML(doneItems, memDoneState.total, memDoneState.hasMore, false, [], renderDoneCard);
+        gmIn(container, "is-gm-swap");
+        if (!firstLoad && prevOpen.size) {
+          restoreOpenMemoryKeys(container, prevOpen);
+          // Re-hydrate any already-open card inside the preserved buckets.
+          for (const openFold of container.querySelectorAll?.("details.mem-fold[open]") || []) {
+            hydrateMemoryFold(openFold);
+          }
+        }
+      }
+    } catch (err) {
+      if (container && reset && !memDoneState.files.length) {
+        container.innerHTML = `<div class="mem-lazy-hint muted">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
+      } else {
+        toast(err.message || tx("mem.doneLoadFailed", "加载归档失败"), "attn");
+      }
+    } finally {
+      memDoneState.loading = false;
+      const btn = detailsEl?.querySelector?.('[data-act="mem-done-more"]');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: memDoneState.files.length, total: memDoneState.total });
+      }
+    }
+  }
+
+  function buildRemoteSearchMemoryView(base, remote) {
+    return {
+      ...base,
+      files: remote.files || [],
+      dreams: remote.dreams || [],
+      done_count: (remote.files || []).filter((f) => f.name.startsWith("tasks/done/")).length,
+      _searchTotalFiles: remote.totalFiles,
+      _searchTotalHits: remote.totalHits,
+      _searchTruncated: remote.truncated,
+    };
+  }
+
   function cleanMemInline(s) {
     return String(s || "")
       .replace(/\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\)/g, "$1")
@@ -26759,969 +27469,366 @@
     return rest.trim() ? rest : norm;
   }
 
-  function memClassifyPath(path, legacy = false) {
-    if (legacy) return "legacy";
-    const p = String(path || "");
-    if (p === "okr.md") return "okr";
-    if (p === "instructions.md") return "instructions";
-    if (p === "messages.md") return "messages";
-    if (p.startsWith("dreams/")) return "dream";
-    if (p.startsWith("tasks/done/")) return "done";
-    if (p.startsWith("tasks/")) return "task";
-    if (p.startsWith("notes/")) return "note";
-    return "note";
+  function resolveMemoryCardTitle(fUse, label, o = {}) {
+    if (o.sub !== undefined) {
+      return { subText: String(o.sub), usedHeadingTitle: false };
+    }
+    const bodyPreview = (fUse.preview != null && fUse.preview !== "") ? fUse.preview : memFirstLine(fUse.text || "", "");
+    if (o.preferPreview) {
+      return { subText: bodyPreview, usedHeadingTitle: false };
+    }
+    const rawTitle = (fUse.title != null && fUse.title !== "") ? fUse.title : memTitleFromText(fUse.text || "");
+    if (rawTitle && !isRedundantMemTitle(rawTitle, label, fUse.name)) {
+      return { subText: rawTitle, usedHeadingTitle: true };
+    }
+    return { subText: bodyPreview, usedHeadingTitle: false };
   }
 
-  function memIsPathEditable(path, legacy = false) {
-    const kind = memClassifyPath(path, legacy);
-    return kind !== "dream" && kind !== "messages" && kind !== "legacy";
-  }
-
-  function memKindLabel(kind, forReader = false) {
-    switch (kind) {
-      case "okr": return tx("mem.kindOkr", "目标");
-      case "instructions": return tx("mem.kindRules", "长期约定");
-      case "task": return tx("mem.kindTask", "进行中");
-      case "done": return forReader ? tx("mem.kindDone", "已完成归档") : tx("mem.kindDoneShort", "已归档");
-      case "note": return tx("mem.kindNote", "笔记");
-      case "dream": return forReader ? tx("mem.kindDreamRO", "整理日志 · 只读") : tx("mem.kindDream", "整理日志");
-      case "messages": return forReader ? tx("mem.kindMessagesRO", "对话缓存 · 只读") : tx("mem.kindMessages", "对话缓存");
-      case "legacy": return forReader ? tx("mem.kindLegacyRO", "旧版记忆 · 只读") : tx("mem.legacyTitle", "旧版记忆");
-      default: return tx("mem.kindMemory", "记忆");
-    }
-  }
-
-  function resolveMemRowTitle(f, kind) {
-    if (!f) return "";
-    const k = kind || memClassifyPath(f.name, f.legacy);
-    if (k === "dream") {
-      const base = String(f.name || "").replace(/^dreams\//, "");
-      return tx("mem.dreamLogTitle", "整理日志 · {stamp}", { stamp: formatDreamStamp(base) });
-    }
-    if (k === "messages") return tx("mem.msgFootTitle", "最近对话缓存");
-    const rawTitle = (f.title != null && f.title !== "") ? f.title : memTitleFromText(f.text || "");
-    if (k === "instructions") {
-      return rawTitle && !isRedundantMemTitle(rawTitle, "instructions.md", f.name) ? rawTitle : tx("mem.rulesTitle", "长期约定");
-    }
-    if (k === "okr") {
-      return rawTitle || tx("mem.okrTitle", "目标");
-    }
-    const baseName = String(f.name || "").split("/").pop() || f.name || "";
-    if (rawTitle && !isRedundantMemTitle(rawTitle, baseName, f.name)) {
-      return rawTitle;
-    }
-    return baseName;
-  }
-
-  function resolveMemRowSummary(f, kind, noteIdxMap = null) {
-    if (!f) return "";
-    const k = kind || memClassifyPath(f.name, f.legacy);
-    if (k === "dream") {
-      const sum = extractDreamSummary(f);
-      return sum?.oneLine || cleanMemInline(f.preview || "") || f.name;
-    }
-    if (k === "note" && noteIdxMap?.has(f.name)) {
-      return noteIdxMap.get(f.name);
-    }
-    const bodyPreview = (f.preview != null && f.preview !== "") ? cleanMemInline(f.preview) : memFirstLine(f.text || "", "");
-    return bodyPreview;
-  }
-
-  function resolveCachedMemFile(path, kind = "file") {
-    const reqPath = kind === "dream" ? (String(path).startsWith("dreams/") ? path : `dreams/${path}`) : String(path || "");
-    const isDream = kind === "dream" || reqPath.startsWith("dreams/");
-    const dreamName = isDream ? reqPath.replace(/^dreams\//, "") : "";
-    const cached = memFileCache.get(reqPath);
-    if (isDream) {
-      const d = (memData?.dreams || []).find((x) => x.name === dreamName)
-        || (memSearchRemote?.dreams || []).find((x) => x.name === dreamName);
-      if (cached) return { ...(d || { name: dreamName }), ...cached, name: dreamName, path: reqPath, kind: "dream", summary_only: false };
-      return d ? { ...d, path: reqPath, kind: "dream" } : null;
-    }
-    const f = (memData?.files || []).find((x) => x.name === reqPath)
-      || (memDoneState.files || []).find((x) => x.name === reqPath)
-      || (memSearchRemote?.files || []).find((x) => x.name === reqPath);
-    if (cached) return { ...(f || { name: reqPath }), ...cached, name: reqPath, path: reqPath, kind: memClassifyPath(reqPath, f?.legacy), summary_only: false };
-    return f ? { ...f, path: reqPath, kind: memClassifyPath(reqPath, f.legacy) } : null;
-  }
-
-  async function ensureMemFileText(path, kind = "file") {
-    const reqPath = kind === "dream" ? (String(path).startsWith("dreams/") ? path : `dreams/${path}`) : String(path || "");
-    const isDream = kind === "dream" || reqPath.startsWith("dreams/");
-    const existing = resolveCachedMemFile(reqPath, isDream ? "dream" : "file");
-    if (existing && !existing.summary_only && typeof existing.text === "string" && (existing.text.length > 0 || existing.size === 0)) {
-      return existing;
-    }
-    const res = await api(`/api/super/memory/file?path=${encodeURIComponent(reqPath)}`);
-    const f = res?.file;
-    if (!f) throw new Error(tx("mem.notFound", "未找到记忆文件"));
-    const entry = {
-      text: f.text || "",
-      size: f.size ?? existing?.size ?? memByteLen(f.text || ""),
-      mod: f.mod || existing?.mod,
-      title: f.title || existing?.title || memTitleFromText(f.text || ""),
-      preview: f.preview || existing?.preview || memFirstLine(f.text || "", ""),
-    };
-    memFileCache.set(reqPath, entry);
-    // Sync back into live data arrays if present
-    const targetList = isDream ? (memData?.dreams || []) : [...(memData?.files || []), ...(memDoneState.files || [])];
-    const matchName = isDream ? reqPath.replace(/^dreams\//, "") : reqPath;
-    for (const item of targetList) {
-      if (item && item.name === matchName) {
-        item.text = entry.text;
-        item.size = entry.size;
-        item.mod = entry.mod;
-        item.title = entry.title;
-        item.preview = entry.preview;
-        item.summary_only = false;
-      }
-    }
-    return {
-      ...(existing || f),
-      ...entry,
-      name: isDream ? matchName : (f.name || reqPath),
-      path: reqPath,
-      kind: isDream ? "dream" : memClassifyPath(reqPath, f.legacy || existing?.legacy),
-      legacy: !!(f.legacy || existing?.legacy),
-      summary_only: false,
-    };
-  }
-
-  function renderMemPaperRowHTML(f, kind, noteIdxMap = null) {
+  function renderMemoryCardHTML(f, o = {}, hit = null, terms = [], ctx = {}) {
+    const searching = !!ctx.searching;
+    const edit = !f.legacy && o.edit !== false;
+    const label = o.label || f.name;
     const resolved = memFileCache.get(f.name);
     const fUse = resolved ? { ...f, ...resolved, name: f.name, summary_only: false } : f;
-    const title = resolveMemRowTitle(fUse, kind);
-    const summary = resolveMemRowSummary(fUse, kind, noteIdxMap);
-    const timeStr = memCompactTime(fUse.mod);
-    const sel = memSelectedPath === fUse.name ? " is-selected" : "";
-    return `<button type="button" class="mem-paper-row${sel}" data-open-path="${esc(fUse.name)}">
-      <span class="mem-paper-row-top">
-        <span class="mem-paper-row-title">${esc(title)}</span>
-        ${timeStr ? `<span class="mem-paper-row-time tnum">${esc(timeStr)}</span>` : ""}
-      </span>
-      ${summary && summary !== title ? `<span class="mem-paper-row-summary">${esc(summary)}</span>` : ""}
-    </button>`;
-  }
-
-  function renderDoneListInnerHTML(doneFiles, doneTotal, hasMore) {
-    const rowsHtml = doneFiles.map((f) => renderMemPaperRowHTML(f, "done")).join("");
-    const moreHtml = hasMore && doneTotal > doneFiles.length
-      ? `<div class="mem-more-row"><button type="button" class="mem-btn-ghost mem-more-btn tnum" data-act="mem-done-more">${esc(tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: doneFiles.length, total: doneTotal }))}</button></div>`
-      : "";
-    return rowsHtml + moreHtml;
-  }
-
-  async function loadMoreDoneMemory(detailsEl, { reset = false } = {}) {
-    if (memDoneState.loading) return;
-    memDoneState.loading = true;
-    const container = detailsEl?.querySelector?.(".mem-done-list");
-    const moreBtn = container?.querySelector?.('[data-act="mem-done-more"]');
-    if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = tx("common.loading", "加载中…"); }
-    else if (reset && container && !memDoneState.files.length) {
-      container.innerHTML = `<div class="mem-lazy-hint">${esc(tx("mem.doneLoadingList", "加载归档列表…"))}</div>`;
+    const { subText, usedHeadingTitle } = resolveMemoryCardTitle(fUse, label, o);
+    const titleMatches = !!(searching && subText && findTermRanges(subText, terms).length);
+    const snipHtml = searching && !titleMatches && hit?.bodyHit ? buildMemorySnippet(fUse.text || "", terms) : "";
+    const subHtml = snipHtml ? snipHtml : (searching ? highlightEscapedText(subText, terms) : esc(subText));
+    const labelHtml = searching ? highlightEscapedText(label, terms) : esc(label);
+    const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
+    const modText = o.showMod && fUse.mod && !Number.isNaN(new Date(fUse.mod).getTime()) ? dayTime(fUse.mod) : "";
+    const modHtml = modText ? `<span class="muted mem-mod">${esc(modText)}</span>` : "";
+    const chevHtml = o.showChevron ? `<svg class="mem-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg>` : "";
+    const stripH1 = !o.customBody && usedHeadingTitle && !snipHtml;
+    const isLabelOnly = !subHtml;
+    const isOpen = ctx.forceOpen !== undefined ? !!ctx.forceOpen : (searching ? true : !!o.open);
+    const foldCls = `mem-fold${isLabelOnly ? " is-label-only" : ""}${o.plain ? " is-plain" : ""}`;
+    const summaryHtml = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-name" title="${esc(fUse.name)}">${labelHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span>${modHtml}${chevHtml}</span></summary>`;
+    if (isOpen) {
+      const bodyHtml = o.customBody ? o.customBody(fUse) : md(stripH1 ? stripLeadingMemHeading(fUse.text || "") : (fUse.text || ""));
+      return `<details class="${foldCls}" open data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
+        <div class="mem-body msg assistant" data-view>${bodyHtml}</div>
+        ${edit ? memToolsHTML(fUse, !!o.crew) : ""}
+      </details>`;
     }
-    const offset = reset ? 0 : memDoneState.files.length;
-    try {
-      const res = await api(`/api/super/memory/done?offset=${offset}&limit=${MEM_DONE_PAGE}`);
-      const batch = Array.isArray(res?.files) ? res.files : [];
-      if (reset) {
-        memDoneState.files = batch;
-      } else {
-        const seen = new Set(memDoneState.files.map((x) => x.name));
-        for (const f of batch) {
-          if (!seen.has(f.name)) {
-            seen.add(f.name);
-            memDoneState.files.push(f);
-          }
-        }
-      }
-      memDoneState.total = Math.max(Number(res?.total) || 0, memDoneState.files.length);
-      memDoneState.hasMore = !!res?.has_more;
-      memDoneState.loaded = true;
-      memDoneState.version = memData?.version || "";
-      if (detailsEl?.isConnected && container && view === "auto" && autoTab === "memory" && !memQuery.trim()) {
-        detailsEl.removeAttribute("data-done-lazy");
-        container.innerHTML = renderDoneListInnerHTML(memDoneState.files, memDoneState.total, memDoneState.hasMore);
-      }
-    } catch (err) {
-      if (container && reset && !memDoneState.files.length) {
-        container.innerHTML = `<div class="mem-lazy-hint">${esc(err.message || tx("common.loadFailed", "加载失败"))}</div>`;
-      } else {
-        toast(err.message || tx("mem.doneLoadFailed", "加载归档失败"), "attn");
-      }
-    } finally {
-      memDoneState.loading = false;
-      const btn = detailsEl?.querySelector?.('[data-act="mem-done-more"]');
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = tx("mem.doneLoadMore", "加载更早归档（已显示 {shown} / {total} 件）", { shown: memDoneState.files.length, total: memDoneState.total });
-      }
-    }
+    return `<details class="${foldCls}" data-path="${esc(fUse.name)}" data-mem-key="file:${esc(fUse.name)}">${summaryHtml}
+      <div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-crew="${o.crew ? "1" : ""}" data-mem-edit="${edit ? "1" : ""}" data-mem-strip-h1="${stripH1 ? "1" : ""}" data-mem-kind="file"></div>
+    </details>`;
   }
 
-  function buildRemoteSearchMemoryView(base, remote) {
-    return {
-      ...base,
-      files: remote.files || [],
-      dreams: remote.dreams || [],
-      done_count: (remote.files || []).filter((f) => f.name.startsWith("tasks/done/")).length,
-      _searchTotalFiles: remote.totalFiles,
-      _searchTotalHits: remote.totalHits,
-      _searchTruncated: remote.truncated,
-    };
-  }
-
-  function renderMemoryHTML(r, query = "") {
-    const files = r?.files || [];
-    const dreams = r?.dreams || [];
+  function renderMemoryHTML(r, query = "", opts = null) {
+    const staged = !!opts?.staged;
+    const files = r.files || [];
+    const dreams = r.dreams || [];
     const terms = memQueryTerms(query);
     const searching = terms.length > 0;
-    const by = (fn) => files.filter(fn);
-
-    const okrFile = files.find((f) => f.name === "okr.md" && !f.legacy) || null;
-    const insFile = files.find((f) => f.name === "instructions.md" && !f.legacy) || null;
-    const msgFile = files.find((f) => f.name === "messages.md" && !f.legacy) || null;
-    const noteIndexFile = files.find((f) => f.name === "notes/index.md" && !f.legacy) || null;
-    const noteIdxMap = parseNotesIndexMap(
-      (memFileCache.get("notes/index.md")?.text ?? noteIndexFile?.text) || ""
-    );
-
-    const activeTasks = by((f) => !f.legacy && /^tasks\/[^/]+\.md$/.test(f.name))
-      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0));
-    let doneTasks = by((f) => !f.legacy && f.name.startsWith("tasks/done/"))
-      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0));
-    const usingLazyDone = !searching && !doneTasks.length && r === memData && memDoneState.loaded && memDoneState.files.length > 0;
-    if (usingLazyDone) doneTasks = memDoneState.files;
-    const doneTotal = Math.max(doneTasks.length, Number(r?.done_count) || 0, usingLazyDone ? memDoneState.total : 0);
-
-    const allNotes = by((f) => !f.legacy && f.name.startsWith("notes/"))
-      .sort((a, b) => new Date(b.mod || 0) - new Date(a.mod || 0) || a.name.localeCompare(b.name));
-    const topicNotes = allNotes.filter((f) => f.name !== "notes/index.md");
-    const extraFiles = by((f) => !f.legacy && f.name !== "okr.md" && f.name !== "instructions.md" && f.name !== "messages.md" && !f.name.startsWith("tasks/") && !f.name.startsWith("notes/"));
-    const displayNotes = topicNotes.length ? [...topicNotes, ...extraFiles] : [...allNotes, ...extraFiles];
-    const legacyFiles = by((f) => f.legacy);
-
-    const msgBytes = r?.messages ?? (msgFile ? msgFile.size || 0 : 0);
-    const upFront = r?.up_front ?? Math.max(0, (r?.loaded || 0) - msgBytes);
-    const budget = r?.budget || (10 << 10);
-    const overBudget = upFront > budget;
-
-    if (searching) {
-      let matchedFiles = 0;
-      let totalHits = 0;
-      const matches = [];
-      const pushFile = (f) => {
+    const by = (f) => files.filter(f);
+    const dream = r.dreaming ? tx("mem.dreamingBanner", "<b>Collie 正在做梦</b>：回顾最近的对话，整理记忆。整理完会自己醒来，期间的消息会先攒着。")
+      : esc(tx("mem.dreamLast", "上次做梦：{last}　·　下次：{next}", {
+          last: r.last_dream ? dayTime(r.last_dream) : tx("mem.dreamNever", "还没有"),
+          next: r.next_dream ? tx("mem.dreamNextNote", "{time}（当天有新对话才会做）", { time: dayTime(r.next_dream) }) : tx("mem.dreamOff", "已关闭"),
+        }));
+    let matchedFiles = 0;
+    let totalHits = 0;
+    let searchOpenRemaining = MEM_SEARCH_OPEN_CAP;
+    const card = (f, o = {}, hit = null) => {
+      let forceOpen;
+      if (searching) {
+        if (searchOpenRemaining > 0) {
+          searchOpenRemaining--;
+          forceOpen = true;
+        } else {
+          forceOpen = false;
+        }
+      }
+      return renderMemoryCardHTML(f, o, hit, terms, { searching, forceOpen });
+    };
+    const filterFiles = (list, labelOf) => {
+      if (!searching) return list.map((f) => ({ f, hit: null }));
+      const out = [];
+      for (const f of list) {
+        const lbl = labelOf ? labelOf(f) : f.name;
         const cached = memFileCache.get(f.name);
-        const fUse = cached ? { ...f, ...cached, name: f.name, summary_only: false } : f;
-        const kind = memClassifyPath(fUse.name, fUse.legacy);
-        const title = resolveMemRowTitle(fUse, kind);
-        const summary = resolveMemRowSummary(fUse, kind, noteIdxMap);
-        const hayBody = [fUse.text || "", fUse.title || "", fUse.preview || "", summary || ""].filter(Boolean).join("\n");
-        const hit = matchMemoryItem(title, fUse.name, hayBody, terms);
-        if (!hit.matched) return;
-        matchedFiles++;
-        totalHits += hit.hits;
-        const snippet = buildMemorySnippetPlain(fUse.text || summary || "", terms) || summary;
-        matches.push({
-          path: fUse.name,
-          kind,
-          title,
-          time: memCompactTime(fUse.mod),
-          snippet,
-        });
+        const text = cached ? cached.text : (f.text || [f.title, f.preview].filter(Boolean).join("\n") || "");
+        const hit = matchMemoryItem(lbl, f.name, text, terms);
+        if (hit.matched) {
+          matchedFiles++;
+          totalHits += hit.hits;
+          out.push({ f: cached ? { ...f, ...cached, name: f.name } : f, hit });
+        }
+      }
+      return out;
+    };
+    const group = (title, note, list, o = {}) => {
+      const labelOf = (f, i) => {
+        const cfg = typeof o.card === "function" ? o.card(f, i) : o.card || {};
+        return cfg.label || f.name;
       };
+      const items = filterFiles(list, labelOf);
+      if (searching && !items.length) return "";
+      if (!items.length && !o.always) return "";
+      const noteText = searching ? tx("mem.hitFiles", "命中 {n} 项", { n: items.length }) : note;
+      const cardCls = o.deferFolds && !searching ? "card mem-defer-card" : "card";
+      const secAttr = o.secKey ? ` data-mem-sec="${esc(o.secKey)}"` : "";
+      return `<h4 class="mem-h">${title}<span class="muted">${noteText}</span></h4>
+      <div class="${cardCls}"${secAttr}>${items.length ? items.map(({ f, hit }, i) => card(f, typeof o.card === "function" ? o.card(f, i) : o.card || {}, hit)).join("") : `<div class="empty-row">${esc(o.empty || tx("common.empty", "空"))}</div>`}</div>`;
+    };
+    const okrs = by((f) => f.name === "okr.md" && !f.legacy);
+    const ins = by((f) => f.name === "instructions.md");
+    const tasks = by((f) => /^tasks\/[^/]+\.md$/.test(f.name));
+    const notes = by((f) => f.name.startsWith("notes/")).sort((a, b) => (a.name === "notes/index.md" ? -1 : b.name === "notes/index.md" ? 1 : a.name.localeCompare(b.name)));
+    let done = by((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
+    const usingLazyDone = !searching && !done.length && r === memData && memDoneState.loaded && memDoneState.files.length > 0;
+    if (usingLazyDone) {
+      done = memDoneState.files;
+    }
+    const doneTotal = Math.max(done.length, Number(r.done_count) || 0, usingLazyDone ? memDoneState.total : 0);
+    const msgs = by((f) => f.name === "messages.md");
+    const legacy = by((f) => f.legacy);
+    const msgBytes = r.messages ?? msgs.reduce((s, f) => s + (f.size || 0), 0);
+    const upFront = r.up_front ?? Math.max(0, (r.loaded || 0) - msgBytes);
+    const budget = r.budget || (10 << 10);
+    const over = upFront > budget;
 
-      if (okrFile) pushFile(okrFile);
-      for (const f of activeTasks) pushFile(f);
-      if (insFile) pushFile(insFile);
-      for (const f of allNotes) pushFile(f);
-      for (const f of extraFiles) pushFile(f);
-      for (const d of dreams) {
-        const path = `dreams/${d.name}`;
-        const cached = memFileCache.get(path);
-        const dUse = cached ? { ...d, ...cached, name: d.name, summary_only: false } : d;
-        const title = resolveMemRowTitle(dUse, "dream");
-        const summary = resolveMemRowSummary(dUse, "dream");
-        const hayBody = [dUse.text || "", dUse.preview || "", summary || ""].filter(Boolean).join("\n");
-        const hit = matchMemoryItem(title, path, hayBody, terms);
-        if (!hit.matched) continue;
-        matchedFiles++;
-        totalHits += hit.hits;
-        const snippet = buildMemorySnippetPlain(dUse.text || summary || "", terms) || summary;
-        matches.push({
-          path,
-          kind: "dream",
-          title,
-          time: formatDreamShortStamp(dUse.name),
-          snippet,
+    // Top Dream Status Card + Slim 1-Line Latest Dream Summary (click to expand full journal)
+    let statusCard = "";
+    if (!searching) {
+      const latestDream = dreams[0] || null;
+      const latestSum = latestDream ? extractDreamSummary(latestDream) : null;
+      const dreamSumHtml = latestSum ? `<div class="mem-dream-sum" data-dream-name="${esc(latestDream.name)}">
+          <button type="button" class="mem-dream-row" data-act="dream-sum-toggle" aria-expanded="${memDreamExpanded ? "true" : "false"}" aria-controls="mem-dream-full">
+            <span class="mem-dream-sum-title">${esc(tx("mem.dreamSummaryTitle", "最近做梦摘要"))}<span class="mem-dream-sum-stamp">${esc(latestSum.stamp)}</span></span>
+            <span class="mem-dream-one" title="${esc(latestSum.oneLine)}">${esc(latestSum.oneLine)}</span>
+            <span class="mem-dream-chev"><span>${esc(memDreamExpanded ? tx("common.collapse", "收起") : tx("common.expandDetails", "展开详情"))}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg></span>
+          </button>
+          ${memDreamExpanded ? `<div id="mem-dream-full" class="mem-dream-full msg assistant">${md(latestDream.text)}</div>` : ""}
+        </div>` : "";
+      statusCard = `<div class="card mem-status-card"><div class="mem-dream"><span class="dot ${r.dreaming ? "starting" : "asleep"}"></span><span class="grow">${dream}</span>
+          <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${esc(r.dreaming ? tx("mem.dreamingBtn", "做梦中…") : tx("mem.dreamNowBtn", "现在整理"))}</button></div>
+          ${dreamSumHtml}
+          <div class="mem-load">
+            <div class="mem-load-row">
+              <span class="mem-load-main" id="mem-front-label">${esc(tx("mem.frontLabel", "前置记忆"))} <b class="${over ? "warn" : ""}">${kbNum(upFront)}</b> / ${kbCap(budget)}${over ? `<span class="mem-warn-note">${esc(tx("mem.overBudget", "超出预算，做梦时会精简"))}</span>` : ""}</span>
+        <span class="mem-load-msg">${esc(tx("mem.recentMsg", "近期消息"))} <b>${kb(msgBytes)}</b><span class="muted">${esc(tx("mem.autoRecorded", " · 自动记录"))}</span></span>
+      </div>
+      <progress class="mem-meter${over ? " warn" : ""}" max="${budget}" value="${Math.min(upFront, budget)}" aria-labelledby="mem-front-label"></progress>
+      <div class="mem-load-sub muted">${tx("mem.budgetNoteHtml", "仅你的约定、笔记索引与进行中的事计入 {cap} 预算；<code>messages.md</code> 由 hub 自动维护，不占预算", { cap: esc(kbCap(budget)) })}</div>
+          </div></div>`;
+    }
+
+    const buildDreamSection = () => {
+      const dreamItems = searching
+        ? dreams.map((d) => {
+            const title = formatDreamStamp(d.name);
+            const cached = memFileCache.get("dreams/" + d.name);
+            const dUse = cached ? { ...d, ...cached, name: d.name } : d;
+            const hit = matchMemoryItem(title, "dreams/" + d.name, dUse.text || dUse.preview || "", terms);
+            if (!hit.matched) return null;
+            matchedFiles++;
+            totalHits += hit.hits;
+            return { d: dUse, title, hit };
+          }).filter(Boolean)
+        : dreams.map((d) => ({ d, title: formatDreamStamp(d.name), hit: null }));
+      return dreamItems.length ? `<h4 class="mem-h">${esc(tx("mem.dreamLogs", "做梦日志"))}<span class="muted">${esc(searching ? tx("mem.hitDreams", "命中 {n} 篇", { n: dreamItems.length }) : tx("mem.dreamLogsNote", "{n} 篇 · 夜间回顾与跨会话整理", { n: dreams.length }))}</span></h4>
+        <div class="${searching ? "card" : "card mem-defer-card"}">${dreamItems.map(({ d, title, hit }) => {
+          const snipHtml = searching && hit?.bodyHit ? buildMemorySnippet(d.text || "", terms) : "";
+          const subText = d.preview != null && d.preview !== "" ? d.preview : memFirstLine(d.text || "", d.name);
+          const subHtml = snipHtml || (searching ? highlightEscapedText(subText, terms) : esc(subText));
+          const nameHtml = searching ? highlightEscapedText(title, terms) : esc(title);
+          const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
+          const openDream = searching && searchOpenRemaining > 0;
+          const dreamSummary = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="muted mem-name">${nameHtml}</span>${hitBadge ? `<span class="mem-meta-r">${hitBadge}</span>` : ""}</summary>`;
+          if (openDream) {
+            searchOpenRemaining--;
+            return `<details class="mem-fold" open data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view>${md(d.text || "")}</div></details>`;
+          }
+          return `<details class="mem-fold" data-mem-key="dream:${esc(d.name)}">${dreamSummary}<div class="mem-body msg assistant" data-view data-mem-lazy="1" data-mem-kind="dream"></div></details>`;
+        }).join("")}</div>` : "";
+    };
+
+    const buildDoneSection = () => {
+      const doneItems = filterFiles(done, (f) => f.name.replace(/^tasks\/done\//, ""));
+      if (!searching && doneTotal > 0 && doneItems.length === 0) {
+        return `<details class="mem-done" data-path="tasks/done/" data-mem-key="group:done" data-done-lazy="1"><summary class="mem-h">${esc(tx("mem.doneTitle", "已结束"))}<span class="muted">${esc(tx("mem.doneNote", "{n} 件 · 做完或放弃的事，不再先读", { n: doneTotal }))}</span></summary>
+          <div class="mem-done-buckets"><div class="mem-lazy-hint muted">${esc(tx("mem.doneLazyHint", "展开后按时间分组加载归档…"))}</div></div></details>`;
+      }
+      if (doneItems.length) {
+        const hasMoreDone = usingLazyDone ? memDoneState.hasMore : (doneTotal > doneItems.length);
+        return `<details class="mem-done" ${searching ? "open" : ""} data-path="tasks/done/" data-mem-key="group:done"><summary class="mem-h">${esc(tx("mem.doneTitle", "已结束"))}<span class="muted">${esc(searching ? tx("mem.hitDone", "命中 {shown} / {total} 件", { shown: doneItems.length, total: doneTotal }) : tx("mem.doneNote", "{n} 件 · 做完或放弃的事，不再先读", { n: doneTotal }))}</span></summary>
+          <div class="mem-done-buckets">${renderDoneBucketsInnerHTML(doneItems, doneTotal, hasMoreDone, searching, terms, card)}</div></details>`;
+      }
+      return "";
+    };
+
+    const buildNotesSection = () => group(tx("mem.notesTitle", "笔记"), tx("mem.notesNote", "只先读索引，其余需要时读"), notes, {
+      card: (f) => ({ open: f.name === "notes/index.md", label: f.name.replace(/^notes\//, "") }),
+      deferFolds: true,
+    });
+    const buildMsgsSection = () => group(tx("mem.msgsTitle", "最近说过的话"), tx("mem.msgsNote", "hub 自动记录最近 10 条，每次都读，避免重复"), msgs, {
+      card: { edit: false, label: "messages.md", preferPreview: true },
+    });
+
+    // Progressive cold first-paint plan: mount above-the-fold sections synchronously so Frame-0
+    // Layout stays well under 16ms, then stream below-the-fold sections in tiny rAF slices.
+    if (staged && !searching) {
+      const legacyHtml = legacy.length ? group(tx("mem.legacyTitle", "旧版记忆"), tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"), legacy, { card: { open: true } }) : "";
+      const okrHtml = group(tx("mem.okrTitle", "目标"), tx("mem.okrNote", "按需读"), okrs, {
+        card: { label: "okr.md", sub: "", showMod: true, showChevron: true, plain: true },
+      });
+      const TASK_INIT = 10;
+      const tasksInit = tasks.slice(0, TASK_INIT);
+      const tasksRest = tasks.slice(TASK_INIT);
+      const tasksHtml = group(tx("mem.tasksTitle", "进行中的事"), tx("mem.tasksNote", "一件事一个文件，每次都读"), tasksInit, {
+        card: (f) => ({ label: f.name.replace(/^tasks\//, ""), crew: true }),
+        always: true,
+        empty: tx("mem.tasksEmpty", "没有进行中的事"),
+        secKey: "tasks",
+      });
+      const deferred = [];
+      for (let i = 0; i < tasksRest.length; i += 16) {
+        const slice = tasksRest.slice(i, i + 16);
+        deferred.push({
+          targetSel: '[data-mem-sec="tasks"]',
+          build: () => slice.map((f) => card(f, { label: f.name.replace(/^tasks\//, ""), crew: true })).join(""),
         });
       }
-      for (const f of doneTasks) pushFile(f);
-      if (msgFile) pushFile(msgFile);
-      for (const f of legacyFiles) pushFile(f);
-
-      const finalCount = typeof r?._searchTotalFiles === "number" ? r._searchTotalFiles : matchedFiles;
-      const finalHits = typeof r?._searchTotalHits === "number" ? r._searchTotalHits : totalHits;
-      if (!matches.length) {
-        return {
-          html: `<div class="mem-empty-state">
-            <strong>${esc(tx("mem.searchEmptyTitle", "未找到包含「{q}」的记忆", { q: query.trim() }))}</strong>
-            <span>${esc(tx("mem.searchEmptyMinimalSub", "换个关键词试试，支持检索目标、进行中、约定、笔记与整理日志。"))}</span>
-            <button type="button" class="mem-btn-quiet sm" data-act="mem-search-clear">${esc(tx("mem.searchClear", "清空搜索"))}</button>
-          </div>`,
-          matchedFiles: finalCount,
-          totalHits: finalHits,
-          truncated: !!r?._searchTruncated,
-          searching: true,
-          overBudget,
-          upFront,
-          budget,
+      let insHeadHtml = "";
+      if (ins.length === 1) {
+        const insInitCap = tasksInit.length <= 6 ? 10 : 14;
+        const buildInsSection = () => {
+          const parts = instructionsPreviewParts(ins[0], terms, insInitCap);
+          return {
+            html: group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
+              card: { open: true, label: "instructions.md", sub: "", customBody: () => parts.html },
+              always: true,
+              empty: tx("mem.insEmpty", "还没有"),
+            }),
+            tail: parts.deferred,
+          };
         };
+        if (tasksInit.length <= 6) {
+          const built = buildInsSection();
+          insHeadHtml = built.html;
+          for (const d of built.tail) deferred.push(d);
+        } else {
+          deferred.push({
+            targetSel: null,
+            expand: () => {
+              const built = buildInsSection();
+              return { html: built.html, followups: built.tail };
+            },
+          });
+        }
+      } else {
+        const insEmptyHtml = group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
+          card: { open: true, label: "instructions.md", sub: "", customBody: (f) => instructionsPreviewHTML(f, terms) },
+          always: true,
+          empty: tx("mem.insEmpty", "还没有"),
+        });
+        if (tasksInit.length <= 6) insHeadHtml = insEmptyHtml;
+        else if (insEmptyHtml) deferred.push({ targetSel: null, build: () => insEmptyHtml });
       }
-
-      const html = `<section class="mem-sec" aria-label="${esc(tx("mem.searchResultsTitle", "搜索结果"))}">
-        <div class="mem-sec-head">
-          <div class="mem-sec-head-l">
-            <h2 class="mem-sec-title">${esc(tx("mem.searchResultsTitle", "搜索结果"))}</h2>
-            <span class="mem-sec-cnt tnum">${finalCount}</span>
-          </div>
-          <button type="button" class="mem-sec-act" data-act="mem-search-clear">${esc(tx("mem.searchClearShort", "清空"))}</button>
-        </div>
-        <div class="mem-paper-list">
-          ${matches.map((m) => `
-            <button type="button" class="mem-paper-row${memSelectedPath === m.path ? " is-selected" : ""}" data-open-path="${esc(m.path)}">
-              <span class="mem-paper-row-top">
-                <span class="mem-paper-row-title"><span class="mem-search-kind">${esc(memKindLabel(m.kind, false))}</span>${esc(m.title)}</span>
-                ${m.time ? `<span class="mem-paper-row-time tnum">${esc(m.time)}</span>` : ""}
-              </span>
-              ${m.snippet ? `<span class="mem-paper-row-summary">${esc(m.snippet)}</span>` : ""}
-            </button>`).join("")}
-        </div>
-      </section>`;
-
+      if (notes.length) {
+        deferred.push({ targetSel: null, build: buildNotesSection, hydrate: true });
+      }
+      if (msgs.length || dreams.length || doneTotal > 0 || done.length) {
+        deferred.push({
+          targetSel: null,
+          build: () => [buildMsgsSection(), buildDreamSection(), buildDoneSection()].filter(Boolean).join(""),
+          hydrate: true,
+        });
+      }
       return {
-        html,
-        matchedFiles: finalCount,
-        totalHits: finalHits,
-        truncated: !!r?._searchTruncated,
-        searching: true,
-        overBudget,
-        upFront,
-        budget,
+        html: [statusCard, legacyHtml, okrHtml, tasksHtml, insHeadHtml].filter(Boolean).join(""),
+        deferred,
+        matchedFiles: 0,
+        totalHits: 0,
+        truncated: false,
+        searching: false,
       };
     }
 
-    // ── Idle Single-Page Four-Section Paper Stream ──
-    const sections = [];
+    const dreamSection = buildDreamSection();
+    const doneSection = buildDoneSection();
+    const bodySections = [
+      legacy.length ? group(tx("mem.legacyTitle", "旧版记忆"), tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"), legacy, { card: { open: true } }) : "",
+      group(tx("mem.okrTitle", "目标"), tx("mem.okrNote", "按需读"), okrs, {
+        card: {
+          label: "okr.md",
+          sub: "",
+          showMod: true,
+          showChevron: true,
+          plain: true,
+        },
+      }),
+      group(tx("mem.tasksTitle", "进行中的事"), tx("mem.tasksNote", "一件事一个文件，每次都读"), tasks, { card: (f) => ({ label: f.name.replace(/^tasks\//, ""), crew: true }), always: !searching, empty: tx("mem.tasksEmpty", "没有进行中的事") }),
+      group(tx("mem.insTitle", "你的约定"), tx("mem.insNote", "每次都读 · 长期要求和偏好"), ins, {
+        card: {
+          open: true,
+          label: "instructions.md",
+          sub: "",
+          customBody: (f) => instructionsPreviewHTML(f, terms),
+        },
+        always: !searching,
+        empty: tx("mem.insEmpty", "还没有"),
+      }),
+      buildNotesSection(),
+      buildMsgsSection(),
+      dreamSection,
+      doneSection,
+    ].filter(Boolean).join("");
 
-    // Section 1: 目标 (okr.md) — shown cleanly when okr.md exists
-    if (okrFile) {
-      const okrText = (memFileCache.get("okr.md")?.text ?? okrFile.text) || "";
-      const okrItems = parseOkrSummary(okrText);
-      const okrSelected = memSelectedPath === "okr.md" ? " is-selected" : "";
-      sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.okrTitle", "目标"))}">
-        <div class="mem-sec-head">
-          <div class="mem-sec-head-l">
-            <h2 class="mem-sec-title">${esc(tx("mem.okrTitle", "目标"))}</h2>
-            <span class="mem-sec-file">okr.md</span>
-          </div>
-          <button type="button" class="mem-sec-act" data-open-path="okr.md" data-open-edit="1">${esc(tx("common.edit", "编辑"))}</button>
-        </div>
-        <div class="mem-okr-stream${okrSelected}">
-          ${okrItems.length ? okrItems.map((o) => `
-            <button type="button" class="mem-okr-entry" data-open-path="okr.md">
-              <span class="mem-okr-goal">${esc(o.title)}</span>
-              ${(o.focus || o.fallback) ? `<span class="mem-okr-focus"><span class="mem-okr-focus-k">${esc(o.focus ? tx("mem.okrFocusPrefix", "焦点：") : tx("mem.okrRecentPrefix", "近况："))}</span>${esc(o.focus || o.fallback)}</span>` : ""}
-            </button>`).join("") : `
-            <button type="button" class="mem-okr-entry" data-open-path="okr.md">
-              <span class="mem-okr-goal">${esc(resolveMemRowSummary(okrFile, "okr") || tx("mem.okrEmptyHint", "点击查看或编辑目标文档"))}</span>
-            </button>`}
-        </div>
-      </section>`);
-    }
-
-    // Section 2: 进行中 (tasks/) + light collapsible archive (tasks/done/)
-    const hasMoreDone = usingLazyDone ? memDoneState.hasMore : (doneTotal > doneTasks.length);
-    const lazyDone = doneTotal > 0 && doneTasks.length === 0;
-    const doneFoldHtml = doneTotal > 0 ? `<details class="mem-quiet-fold mem-done" id="mem-done-fold" data-path="tasks/done/" data-mem-key="group:done"${lazyDone ? ' data-done-lazy="1"' : ""}${memDoneFoldOpen ? " open" : ""}>
-      <summary class="tnum">${esc(tx("mem.archivedSummary", "已完成归档 ({n})", { n: doneTotal }))}</summary>
-      <div class="mem-quiet-fold-body mem-done-list mem-paper-list">
-        ${lazyDone ? `<div class="mem-lazy-hint">${esc(tx("mem.doneLazyHint", "展开后按时间分组加载归档…"))}</div>` : renderDoneListInnerHTML(doneTasks, doneTotal, hasMoreDone)}
-      </div>
-    </details>` : "";
-
-    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.activeTitle", "进行中"))}">
-      <div class="mem-sec-head">
-        <div class="mem-sec-head-l">
-          <h2 class="mem-sec-title">${esc(tx("mem.activeTitle", "进行中"))}</h2>
-          <span class="mem-sec-cnt tnum">${activeTasks.length}</span>
-          <span class="mem-sec-file">tasks/</span>
-        </div>
-      </div>
-      <div class="mem-paper-list">
-        ${activeTasks.length ? activeTasks.map((f) => renderMemPaperRowHTML(f, "task")).join("") : `<div class="mem-row-empty">${esc(tx("mem.tasksEmpty", "没有进行中的事"))}</div>`}
-      </div>
-      ${doneFoldHtml}
-    </section>`);
-
-    // Section 3: 长期约定 (instructions.md) — unwrapped plain scannable list
-    const insText = (memFileCache.get("instructions.md")?.text ?? insFile?.text) || "";
-    const parsedIns = parseInstructions(insText);
-    const allRules = [...parsedIns.explicit, ...parsedIns.inferred].sort((a, b) => a.startLine - b.startLine);
-    const insSelected = memSelectedPath === "instructions.md" ? " is-selected" : "";
-    const rulesEmptyText = parsedIns.extraBlocks.length
-      ? memFirstLine(parsedIns.extraBlocks[0], tx("mem.rulesEmptyHint", "暂无约定，点击编辑 Markdown 添加"))
-      : tx("mem.rulesEmptyHint", "暂无约定，点击编辑 Markdown 添加");
-    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.rulesTitle", "长期约定"))}">
-      <div class="mem-sec-head">
-        <div class="mem-sec-head-l">
-          <h2 class="mem-sec-title">${esc(tx("mem.rulesTitle", "长期约定"))}</h2>
-          <span class="mem-sec-file">instructions.md</span>
-        </div>
-        <button type="button" class="mem-sec-act" data-open-path="instructions.md" data-open-edit="1">${esc(tx("common.edit", "编辑"))}</button>
-      </div>
-      <button type="button" class="mem-rules-paper${insSelected}" data-open-path="instructions.md" aria-label="${esc(tx("mem.rulesOpenAria", "打开长期约定文档"))}">
-        ${allRules.length ? allRules.map((rule) => `
-          <span class="mem-rule-line">
-            <span class="mem-rule-dash" aria-hidden="true">·</span>
-            <span class="mem-rule-text">${formatInlineMemMd(rule.text)}${rule.inferred ? `<span class="mem-rule-inferred">${esc(tx("mem.rulesInferredNote", "（自动提炼）"))}</span>` : ""}</span>
-          </span>`).join("") : `
-          <span class="mem-rule-line"><span class="mem-rule-text is-muted">${esc(rulesEmptyText)}</span></span>`}
-      </button>
-    </section>`);
-
-    // Section 4: 笔记与归档 (notes/ + dreams/)
-    const indexActHtml = noteIndexFile && topicNotes.length
-      ? `<button type="button" class="mem-sec-act" data-open-path="notes/index.md">${esc(tx("mem.notesIndexAct", "索引"))}</button>`
-      : "";
-    sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.notesArchiveTitle", "笔记与归档"))}">
-      <div class="mem-sec-head">
-        <div class="mem-sec-head-l">
-          <h2 class="mem-sec-title">${esc(tx("mem.notesArchiveTitle", "笔记与归档"))}</h2>
-          <span class="mem-sec-file">notes/ · dreams/</span>
-        </div>
-        ${indexActHtml}
-      </div>
-      <div class="mem-paper-list">
-        ${displayNotes.length ? displayNotes.map((f) => renderMemPaperRowHTML(f, "note", noteIdxMap)).join("") : `<div class="mem-row-empty">${esc(tx("mem.notesEmpty", "暂无笔记"))}</div>`}
-      </div>
-      <div class="mem-sub-head">
-        <span class="mem-sub-head-title">${esc(tx("mem.logsTitle", "整理日志"))}</span>
-        <span class="mem-sec-file">dreams/</span>
-      </div>
-      <div class="mem-dream-list">
-        ${dreams.length ? dreams.map((d) => {
-          const dPath = `dreams/${d.name}`;
-          const dSum = resolveMemRowSummary(d, "dream");
-          return `<button type="button" class="mem-dream-row${memSelectedPath === dPath ? " is-selected" : ""}" data-open-path="${esc(dPath)}">
-            <span class="mem-dream-time tnum">${esc(formatDreamShortStamp(d.name))}</span>
-            <span class="mem-dream-summary">${esc(dSum)}</span>
-          </button>`;
-        }).join("") : `<div class="mem-row-empty">${esc(tx("mem.logsEmpty", "暂无整理日志"))}</div>`}
-      </div>
-    </section>`);
-
-    // Rare legacy memory files (read-only until migrated)
-    if (legacyFiles.length) {
-      sections.push(`<section class="mem-sec" aria-label="${esc(tx("mem.legacyTitle", "旧版记忆"))}">
-        <div class="mem-sec-head">
-          <div class="mem-sec-head-l">
-            <h2 class="mem-sec-title">${esc(tx("mem.legacyTitle", "旧版记忆"))}</h2>
-            <span class="mem-sec-cnt">${esc(tx("mem.legacyNote", "等下次做梦或换会话时拆进 memory/"))}</span>
-          </div>
-        </div>
-        <div class="mem-paper-list">
-          ${legacyFiles.map((f) => renderMemPaperRowHTML(f, "legacy")).join("")}
-        </div>
-      </section>`);
-    }
-
-    // Bottom Read-Only Collapsible Footnote (messages.md)
-    if (msgFile) {
-      const msgText = (memFileCache.get("messages.md")?.text ?? msgFile.text) || "";
-      const msgLines = parseMessagesLines(msgText);
-      sections.push(`<footer class="mem-msg-footnote" aria-label="${esc(tx("mem.msgFootTitle", "最近对话缓存"))}">
-        <details class="mem-quiet-fold" id="mem-msg-fold" data-mem-key="group:messages"${memMsgFoldOpen ? " open" : ""}>
-          <summary>${tx("mem.msgFootSummaryHtml", "最近对话缓存 · <code>messages.md</code>（只读）")}</summary>
-          ${msgLines.length
-            ? `<ul class="mem-msg-foot-list">${msgLines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`
-            : `<div class="mem-row-empty">${esc(tx("mem.msgFootEmpty", "暂无近期对话缓存"))}</div>`}
-          <button type="button" class="mem-msg-foot-open" data-open-path="messages.md">${esc(tx("mem.msgFootOpen", "在阅读栏查看原文"))}</button>
-        </details>
-      </footer>`);
-    }
+    const emptySearch = searching && matchedFiles === 0 ? `<div class="card mem-empty">
+        <svg class="mem-empty-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <div class="mem-empty-title">${esc(tx("mem.searchEmptyTitle", "未找到包含「{q}」的记忆", { q: query.trim() }))}</div>
+      <div class="mem-empty-sub">${esc(tx("mem.searchEmptySub", "试试换个关键词，可按标题、文件路径或正文检索约定、任务、笔记、已结束事项和做梦日志。"))}</div>
+      <button type="button" class="btn small" data-act="mem-search-clear">${esc(tx("mem.searchClear", "清空搜索"))}</button>
+      </div>` : "";
 
     return {
-      html: sections.join(""),
-      matchedFiles: 0,
-      totalHits: 0,
-      truncated: false,
-      searching: false,
-      overBudget,
-      upFront,
-      budget,
+      html: statusCard + (emptySearch || bodySections),
+      deferred: null,
+      matchedFiles: typeof r._searchTotalFiles === "number" ? r._searchTotalFiles : matchedFiles,
+      totalHits: typeof r._searchTotalHits === "number" ? r._searchTotalHits : totalHits,
+      truncated: !!r._searchTruncated,
+      searching,
     };
   }
   function memoryHTML(r, query = "") {
     return renderMemoryHTML(r, query).html;
   }
 
-  // ── Paper Reader & Markdown Light Editor (Desktop 1px Split & Mobile <dialog>) ──
-  function isNarrowMemoryReader() {
-    const shell = $("#mem-shell");
-    const w = shell?.clientWidth || shell?.getBoundingClientRect?.().width || window.innerWidth || 1280;
-    return w <= 900;
+  function snapshotOpenMemoryKeys(root) {
+    const out = new Set();
+    if (!root) return out;
+    for (const d of root.querySelectorAll?.("details[open]") || []) {
+      const k = d.dataset?.memKey || d.dataset?.path || d.querySelector?.("summary")?.textContent;
+      if (k) out.add(k);
+    }
+    return out;
   }
-
-  function syncMemStreamSelection() {
-    const stream = $("#mem-stream");
-    if (!stream?.querySelectorAll) return;
-    for (const el of stream.querySelectorAll("[data-open-path], .mem-okr-stream")) {
-      if (el.classList.contains("mem-okr-stream")) {
-        el.classList.toggle("is-selected", memSelectedPath === "okr.md");
-      } else if (!el.classList.contains("mem-sec-act") && !el.classList.contains("mem-okr-entry") && !el.classList.contains("mem-msg-foot-open")) {
-        el.classList.toggle("is-selected", el.dataset?.openPath === memSelectedPath);
-      }
+  function restoreOpenMemoryKeys(root, openSet) {
+    if (!root || !openSet) return;
+    for (const d of root.querySelectorAll?.("details") || []) {
+      const k = d.dataset?.memKey || d.dataset?.path || d.querySelector?.("summary")?.textContent;
+      if (k) d.open = openSet.has(k);
     }
   }
-
-  async function closeMemReaderDialogAnimated(dlg) {
-    if (!dlg || !dlg.open || dlg.hasAttribute("data-closing")) return;
-    const canNativeExit = typeof supportsTopLayerExit === "function" && supportsTopLayerExit();
-    if (!canNativeExit) {
-      dlg.setAttribute("data-closing", "");
-      const anims = typeof dlg.getAnimations === "function" ? dlg.getAnimations({ subtree: true }) : [];
-      if (anims.length) {
-        await Promise.race([
-          Promise.allSettled(anims.map((a) => a.finished)),
-          new Promise((r) => setTimeout(r, 260)),
-        ]);
-      }
-      if (!dlg.hasAttribute("data-closing")) return;
-      dlg.removeAttribute("data-closing");
-    }
-    if (dlg.open) dlg.close();
-  }
-
-  function bindMemReaderDialogEvents() {
-    if (memReaderDialogBound) return;
-    const dlg = $("#mem-reader-dialog");
-    const card = $("#mem-reader-dialog-inner");
-    if (!dlg || !card) return;
-    memReaderDialogBound = true;
-
-    dlg.addEventListener("cancel", (e) => {
-      if (memEditing) {
-        e.preventDefault();
-        memEditing = false;
-        renderMemoryReader();
-        return;
-      }
-      const canNativeExit = typeof supportsTopLayerExit === "function" && supportsTopLayerExit();
-      if (!canNativeExit) {
-        e.preventDefault();
-        closeMemReaderDialogAnimated(dlg);
-      }
-    });
-    dlg.addEventListener("close", () => {
-      dlg.returnValue = "";
-      dlg.removeAttribute("data-closing");
-      if (memDialogSyncing) return;
-      if (memSelectedPath) {
-        memSelectedPath = null;
-        memEditing = false;
-        syncMemStreamSelection();
-      }
-    });
-
-    // Mandatory fallback for browsers without <dialog closedby="any"> (Safari/WebKit)
-    if (typeof HTMLDialogElement === "undefined" || !("closedBy" in HTMLDialogElement.prototype)) {
-      let pressedOutside = false;
-      const isOutsideCard = (ev) => {
-        const rect = card.getBoundingClientRect();
-        return ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom;
-      };
-      dlg.addEventListener("pointerdown", (ev) => {
-        pressedOutside = ev.target === dlg && isOutsideCard(ev);
-      });
-      dlg.addEventListener("pointerup", (ev) => {
-        if (pressedOutside && isOutsideCard(ev)) {
-          if (memEditing) {
-            memEditing = false;
-            renderMemoryReader();
-          } else {
-            closeMemReaderDialogAnimated(dlg);
-          }
-        }
-        pressedOutside = false;
-      });
-    }
-
-    // Smooth 60 FPS pull-to-dismiss on mobile touch devices
-    const dragZone = $("#mem-reader-drag-zone");
-    const dlgBody = $("#mem-reader-dlg-body");
-    if (typeof bindDrawerSheetDrag === "function" && dragZone) {
-      bindDrawerSheetDrag(
-        dlg,
-        null,
-        [dragZone],
-        () => !!dlg.open && !dlg.hasAttribute("data-closing") && !memEditing,
-        () => { closeMemReaderDialogAnimated(dlg); },
-        {
-          scrollAreas: dlgBody ? [dlgBody] : [],
-          isSheetMode: () => isNarrowMemoryReader(),
-          isDialog: true,
-          handleClickCloses: false,
-          slideOutOnDismiss: true,
-          fadeRatio: 0.65,
-          fadeMin: 200,
-        },
-      );
-    }
-
-    // Delegated actions & editor submission inside top-level mobile dialog
-    dlg.addEventListener("click", (e) => {
-      const wkLink = e.target.closest?.('.mem-crew a, a[data-open-worker], a[href^="#/w/"], a[href^="#/p/"], a[href^="#/h/"]');
-      if (wkLink) {
-        closeMemoryReader({ silent: true });
-        if (typeof openWorkerFromLink === "function") openWorkerFromLink(wkLink, e, "", { allowAnyView: true });
-        return;
-      }
-      const btn = e.target.closest?.("button[data-act]");
-      if (!btn) return;
-      handleMemoryReaderAction(btn.dataset.act);
-    });
-    dlg.addEventListener("submit", (e) => {
-      const form = e.target;
-      if (form?.id === "mem-reader-edit-form" || form?.classList?.contains("mem-edit")) {
-        e.preventDefault();
-        const path = form.dataset?.path || memSelectedPath;
-        const ta = form.querySelector?.("textarea");
-        if (path && ta) saveMemoryReader(path, ta.value, form);
-      }
-    });
-  }
-
-  function buildMemReaderParts(file, isMobileSheet, opts = {}) {
-    const path = file?.path || memSelectedPath || "";
-    const kind = file?.kind || memClassifyPath(path, file?.legacy);
-    const editable = memIsPathEditable(path, file?.legacy);
-    const title = file ? resolveMemRowTitle(file, kind) : (path.split("/").pop() || path);
-    const kindLabel = memKindLabel(kind, true);
-    const loading = !!opts.loading;
-    const errorMsg = opts.error || "";
-    const textVal = opts.draftText !== undefined ? opts.draftText : (file?.text || "");
-    const bytes = memByteLen(textVal);
-
-    const sheetTop = isMobileSheet ? `
-      <div class="mem-sheet-back-row">
-        <button type="button" class="mem-btn-ghost" data-act="mem-close-reader" style="margin-left:-8px;">${esc(tx("mem.readerBack", "← 返回"))}</button>
-        <div class="mem-reader-acts">
-          ${editable && !memEditing && !loading ? `<button type="button" class="mem-btn-quiet sm" data-act="mem-start-edit">${esc(tx("common.edit", "编辑"))}</button>` : ""}
-        </div>
-      </div>` : "";
-
-    const desktopActs = !isMobileSheet ? `
-      <div class="mem-reader-acts">
-        ${editable && !memEditing && !loading ? `<button type="button" class="mem-btn-quiet sm" data-act="mem-start-edit">${esc(tx("common.edit", "编辑"))}</button>` : ""}
-        <button type="button" class="mem-btn-ghost" data-act="mem-close-reader" title="${esc(tx("common.closeEsc", "关闭 (Esc)"))}" aria-label="${esc(tx("mem.readerCloseAria", "关闭阅读栏"))}">✕</button>
-      </div>` : "";
-
-    const headHtml = `${sheetTop}
-      <div class="mem-reader-head">
-        <div class="mem-reader-head-meta">
-          <div class="mem-reader-kicker"><span>${esc(kindLabel)}</span><span>·</span><code>${esc(path)}</code></div>
-          <h2 class="mem-reader-title"${isMobileSheet ? ' id="mem-dlg-title" tabindex="-1"' : ""}>${esc(title)}</h2>
-        </div>
-        ${desktopActs}
-      </div>`;
-
-    let bodyHtml = "";
-    if (loading) {
-      bodyHtml = `<div class="mem-lazy-hint">${esc(tx("mem.loadingBody", "加载正文…"))}</div>`;
-    } else if (errorMsg) {
-      bodyHtml = `<div class="mem-lazy-hint">${esc(errorMsg)}</div>`;
-    } else if (memEditing && editable) {
-      const sizeHint = isMobileSheet ? kb(bytes) : tx("mem.editorSaveShortcut", "{size} · ⌘S 保存", { size: kb(bytes) });
-      bodyHtml = `<form class="mem-editor-wrap mem-edit" id="mem-reader-edit-form" data-path="${esc(path)}">
-        <textarea class="mem-editor-ta mem-scroll-y" name="text" spellcheck="false" aria-label="${esc(tx("mem.editorBodyAria", "Markdown 正文"))}">${esc(textVal)}</textarea>
-        <div class="mem-editor-bar">
-          <span class="tnum" id="mem-editor-live-size">${esc(sizeHint)}</span>
-          <div class="mem-editor-bar-acts">
-            <button type="button" class="mem-btn-ghost" data-act="mem-cancel-edit">${esc(tx("common.cancel", "取消"))}</button>
-            <button type="submit" class="mem-btn-primary">${esc(tx("common.save", "保存"))}</button>
-          </div>
-        </div>
-      </form>`;
-    } else {
-      const rawTitle = (file?.title != null && file.title !== "") ? file.title : memTitleFromText(textVal);
-      const shouldStripH1 = kind !== "dream" && kind !== "messages" && rawTitle && rawTitle === title;
-      const mdSrc = shouldStripH1 ? stripLeadingMemHeading(textVal) : textVal;
-      bodyHtml = `<div class="mem-reader-prose mem-body msg assistant" data-view>${md(mdSrc)}</div>`;
-    }
-
-    const crewHtml = !loading && !memEditing && (kind === "task" || kind === "done") ? renderMemCrewHTML(textVal) : "";
-    const modTime = file?.mod ? dayTime(file.mod) : "";
-    const footHtml = !memEditing && !loading ? `
-      <div class="mem-reader-foot">
-        <div class="mem-reader-foot-l">
-          ${crewHtml}
-          ${modTime ? `<span class="tnum">${esc(tx("mem.updatedAt", "{time} 更新", { time: modTime }))}</span>` : ""}
-        </div>
-        ${editable
-          ? `<button type="button" class="mem-btn-ghost" data-act="mem-start-edit">${esc(tx("mem.readerEditMd", "编辑 Markdown"))}</button>`
-          : `<span>${esc(tx("mem.readerReadOnly", "只读"))}</span>`}
-      </div>` : "";
-
-    return { headHtml, bodyHtml, footHtml };
-  }
-
-  function renderMemReaderInnerHTML(file, isMobileSheet, opts = {}) {
-    const parts = buildMemReaderParts(file, isMobileSheet, opts);
-    return `${parts.headHtml}<div class="mem-reader-body mem-scroll-y">${parts.bodyHtml}</div>${parts.footHtml}`;
-  }
-
-  function wireMemReaderSurface(container, isMobileSheet) {
-    if (!container) return;
-    const prose = container.querySelector?.(".mem-reader-prose");
-    if (prose) {
-      hydrateRichContent(prose);
-      observeRichVisuals(prose);
-    }
-    const ta = container.querySelector?.("textarea.mem-editor-ta");
-    if (ta) {
-      ta.focus?.();
-      ta.addEventListener("input", () => {
-        const live = container.querySelector?.("#mem-editor-live-size");
-        if (live) {
-          const s = kb(memByteLen(ta.value));
-          live.textContent = isMobileSheet ? s : tx("mem.editorSaveShortcut", "{size} · ⌘S 保存", { size: s });
-        }
-      });
-      ta.addEventListener("keydown", (e) => {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-          e.preventDefault();
-          const form = ta.closest?.("form");
-          const path = form?.dataset?.path || memSelectedPath;
-          if (path) saveMemoryReader(path, ta.value, form);
-        }
-      });
-    }
-  }
-
-  function renderMemoryReader(opts = {}) {
-    const shell = $("#mem-shell");
-    const pane = $("#mem-reader-pane");
-    const dlg = $("#mem-reader-dialog");
-    const dlgInner = $("#mem-reader-dialog-inner");
-    if (!shell || !pane) return;
-
-    if (!memSelectedPath) {
-      shell.classList.remove("has-reader");
-      pane.innerHTML = "";
-      if (dlg?.open) closeMemReaderDialogAnimated(dlg);
-      return;
-    }
-
-    // Preserve active draft when resizing across the 900px split/sheet boundary
-    let draftText = opts.draftText;
-    if (draftText === undefined && memEditing) {
-      const existingTa = pane.querySelector?.("textarea.mem-editor-ta") || dlgInner?.querySelector?.("textarea.mem-editor-ta");
-      if (existingTa) draftText = existingTa.value;
-    }
-
-    const isDream = memSelectedPath.startsWith("dreams/");
-    const file = opts.file || resolveCachedMemFile(memSelectedPath, isDream ? "dream" : "file");
-    const narrow = isNarrowMemoryReader();
-
-    if (narrow && dlg && dlgInner) {
-      bindMemReaderDialogEvents();
-      shell.classList.remove("has-reader");
-      pane.innerHTML = "";
-      const dlgHead = $("#mem-reader-dlg-head");
-      const dlgBody = $("#mem-reader-dlg-body");
-      const dlgFoot = $("#mem-reader-dlg-foot");
-      if (dlgHead && dlgBody && dlgFoot) {
-        const parts = buildMemReaderParts(file, true, { ...opts, draftText });
-        dlgHead.innerHTML = parts.headHtml;
-        dlgBody.innerHTML = parts.bodyHtml;
-        dlgBody.scrollTop = 0;
-        dlgFoot.innerHTML = parts.footHtml;
-      } else {
-        dlgInner.innerHTML = renderMemReaderInnerHTML(file, true, { ...opts, draftText });
-      }
-      if (!dlg.open) {
-        dlg.removeAttribute("data-closing");
-        dlg.showModal?.();
-      }
-      if (!memEditing) {
-        const heading = dlgInner.querySelector?.("#mem-dlg-title");
-        if (heading) heading.focus?.({ preventScroll: true });
-      }
-      wireMemReaderSurface(dlgInner, true);
-    } else {
-      if (dlg?.open) {
-        memDialogSyncing = true;
-        try { dlg.close(); } finally { memDialogSyncing = false; }
-      }
-      shell.classList.add("has-reader");
-      pane.innerHTML = renderMemReaderInnerHTML(file, false, { ...opts, draftText });
-      wireMemReaderSurface(pane, false);
-    }
-
-    const terms = memQueryTerms(memQuery);
-    if (terms.length && !memEditing) {
-      const activeProse = narrow ? dlgInner?.querySelector?.(".mem-reader-prose") : pane.querySelector?.(".mem-reader-prose");
-      applyMemoryHighlights([$("#mem-stream"), activeProse], terms);
-    }
-  }
-
-  async function openMemoryReader(path, { edit = false } = {}) {
-    if (!path) return;
-    const isDream = String(path).startsWith("dreams/");
-    const editable = memIsPathEditable(path);
-    const wantEdit = !!(edit && editable);
-    memSelectedPath = path;
-    syncMemStreamSelection();
-
-    const cached = resolveCachedMemFile(path, isDream ? "dream" : "file");
-    const hasBody = cached && !cached.summary_only && typeof cached.text === "string" && (cached.text.length > 0 || cached.size === 0);
-    if (hasBody) {
-      memEditing = wantEdit;
-      renderMemoryReader({ file: cached });
-      return;
-    }
-
-    // Create new file (e.g. clicking Edit on missing okr.md / instructions.md)
-    if (!cached && wantEdit) {
-      memEditing = true;
-      renderMemoryReader({ file: { name: path, path, kind: memClassifyPath(path), text: "", size: 0 } });
-      return;
-    }
-
-    const seq = ++memReaderLoadSeq;
-    memEditing = false;
-    renderMemoryReader({ file: cached, loading: true });
-    try {
-      const loaded = await ensureMemFileText(path, isDream ? "dream" : "file");
-      if (seq !== memReaderLoadSeq || memSelectedPath !== path) return;
-      memEditing = wantEdit && memIsPathEditable(path, loaded.legacy);
-      renderMemoryReader({ file: loaded });
-    } catch (err) {
-      if (seq !== memReaderLoadSeq || memSelectedPath !== path) return;
-      renderMemoryReader({ file: cached, error: err.message || tx("common.loadFailed", "加载失败") });
-    }
-  }
-
-  function closeMemoryReader({ silent = false } = {}) {
-    memReaderLoadSeq++;
-    memSelectedPath = null;
-    memEditing = false;
-    const shell = $("#mem-shell");
-    const pane = $("#mem-reader-pane");
-    const dlg = $("#mem-reader-dialog");
-    if (shell) shell.classList.remove("has-reader");
-    if (pane) pane.innerHTML = "";
-    if (dlg?.open) {
-      if (silent) {
-        memDialogSyncing = true;
-        try { dlg.close(); } finally { memDialogSyncing = false; }
-      } else {
-        closeMemReaderDialogAnimated(dlg);
-      }
-    }
-    syncMemStreamSelection();
-  }
-
-  function handleMemoryReaderAction(act) {
-    if (act === "mem-start-edit") {
-      if (!memSelectedPath || !memIsPathEditable(memSelectedPath)) return;
-      openMemoryReader(memSelectedPath, { edit: true });
-    } else if (act === "mem-cancel-edit") {
-      memEditing = false;
-      renderMemoryReader();
-    } else if (act === "mem-close-reader") {
-      closeMemoryReader();
-    }
-  }
-
-  async function saveMemoryReader(path, nextText, formEl = null) {
-    if (!path || memSaving) return;
-    memSaving = true;
-    const subBtn = formEl?.querySelector?.('button[type="submit"]');
-    if (subBtn) subBtn.disabled = true;
-    try {
-      await api("/api/super/memory", { body: { path, text: nextText } });
-      const nowIso = new Date().toISOString();
-      const entry = {
-        text: nextText,
-        size: memByteLen(nextText),
-        mod: nowIso,
-        title: memTitleFromText(nextText),
-        preview: memFirstLine(nextText, ""),
-      };
-      memFileCache.set(path, entry);
-      if (memData?.files) {
-        const hit = memData.files.find((x) => x.name === path);
-        if (hit) {
-          Object.assign(hit, entry, { summary_only: false });
-        } else {
-          memData.files.push({ name: path, ...entry, summary_only: false });
-        }
-      }
-      memEditing = false;
-      const body = $("#auto-body");
-      if (body) body._memSig = "";
-      toast(tx("mem.savedFile", "已保存 {path}", { path }));
-      if (body && memData && view === "auto" && autoTab === "memory") {
-        renderMemoryView(body, memQuery.trim() && memSearchRemote ? buildRemoteSearchMemoryView(memData, memSearchRemote) : memData, { preserveScroll: true });
-      }
-      loadAuto();
-    } catch (err) {
-      toast(err.message || tx("mem.saveFailed", "保存失败"), "attn");
-    } finally {
-      memSaving = false;
-      if (subBtn) subBtn.disabled = false;
-    }
-  }
-
   function ensureMemoryShell(body) {
-    let shell = body.querySelector?.("#mem-shell");
-    let stream = body.querySelector?.("#mem-stream");
-    if (!shell || !stream) {
-      body.innerHTML = `<section class="mem-shell" id="mem-shell" aria-label="${esc(tx("auto.tab.memory", "记忆"))}">
-        <div class="mem-toolbar-wrap">
-          <div class="mem-toolbar-inner">
-            <div class="mem-bar">
-              <div class="mem-search" role="search">
-                <label for="mem-search-input" class="visually-hidden" data-i18n="mem.searchAria">${esc(tx("mem.searchAria", "搜索记忆"))}</label>
-                <svg class="mem-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-                <input id="mem-search-input" class="mem-search-input" type="search" data-i18n-placeholder="mem.searchShortPlaceholder" placeholder="${esc(tx("mem.searchShortPlaceholder", "搜索记忆…"))}" autocomplete="off" spellcheck="false" value="${esc(memQuery)}">
-                <span id="mem-search-meta" class="mem-search-meta tnum" aria-live="polite" hidden></span>
-                <kbd class="mem-search-kbd" id="mem-search-kbd">/</kbd>
-                <button type="button" id="mem-search-clear" class="mem-search-clear" data-act="mem-search-clear" data-i18n-aria="mem.searchClear" data-i18n-title="mem.searchClear" aria-label="${esc(tx("mem.searchClear", "清空搜索"))}" title="${esc(tx("mem.searchClear", "清空搜索"))}"${memQuery ? "" : " hidden"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
-              </div>
-              <div class="mem-bar-right">
-                <button type="button" class="mem-dream-whisper tnum" id="mem-dream-jump-desktop" data-act="mem-dream-jump" title="${esc(tx("mem.openLatestDreamTitle", "打开最新整理日志"))}"></button>
-                <button type="button" class="mem-btn-quiet" id="mem-dream-now-btn" data-act="dream-now">${esc(tx("mem.organizeBtn", "整理"))}</button>
-              </div>
-            </div>
-            <div class="mem-mob-whisper-row">
-              <button type="button" class="mem-dream-whisper tnum" id="mem-dream-jump-mobile" data-act="mem-dream-jump" title="${esc(tx("mem.openLatestDreamTitle", "打开最新整理日志"))}"></button>
-            </div>
-            <div class="mem-budget-notice tnum" id="mem-budget-notice" role="status" hidden></div>
-          </div>
+    let wrap = body.querySelector?.(".mem-search-wrap");
+    let content = body.querySelector?.("#mem-content");
+    if (!wrap || !content) {
+      body.innerHTML = `<div class="mem-search-wrap" role="search">
+          <label for="mem-search-input" class="visually-hidden" data-i18n="mem.searchAria">${esc(tx("mem.searchAria", "搜索记忆"))}</label>
+        <svg class="mem-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="mem-search-input" class="mem-search-input" type="search" data-i18n-placeholder="mem.searchPlaceholder" placeholder="${esc(tx("mem.searchPlaceholder", "搜索约定、任务、笔记、做梦日志…"))}" autocomplete="off" spellcheck="false" value="${esc(memQuery)}">
+        <span id="mem-search-meta" class="mem-search-meta" aria-live="polite" hidden></span>
+        <button type="button" id="mem-search-clear" class="mem-search-clear" data-act="mem-search-clear" data-i18n-aria="mem.searchClear" data-i18n-title="mem.searchClear" aria-label="${esc(tx("mem.searchClear", "清空搜索"))}" title="${esc(tx("mem.searchClear", "清空搜索"))}"${memQuery ? "" : " hidden"}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
         </div>
-        <div class="mem-workspace">
-          <div class="mem-grid">
-            <div class="mem-stream mem-scroll-y" id="mem-stream"></div>
-            <aside class="mem-reader-pane" id="mem-reader-pane" aria-label="${esc(tx("mem.readerAria", "纸面阅读与轻编辑"))}"></aside>
-          </div>
-        </div>
-      </section>`;
-      shell = body.querySelector?.("#mem-shell");
-      stream = body.querySelector?.("#mem-stream");
-      const inp = shell?.querySelector?.("#mem-search-input");
+        <div id="mem-content"></div>`;
+      wrap = body.querySelector?.(".mem-search-wrap");
+      content = body.querySelector?.("#mem-content");
+      const inp = wrap?.querySelector?.("#mem-search-input");
       if (inp) {
         const ime = trackIME(inp);
         inp.addEventListener("input", () => setMemoryQuery(inp.value));
@@ -27741,63 +27848,30 @@
         });
       }
     }
-    return { shell, stream };
+    return { wrap, content };
   }
-
-  function renderMemoryToolbarState(shell, r, res, opts = {}) {
-    if (!shell || !r) return;
-    const latestDream = (r.dreams || [])[0];
-    const lastDreamLabel = r.last_dream
-      ? dayTime(r.last_dream)
-      : latestDream
-        ? (formatDreamShortStamp(latestDream.name) || (latestDream.mod ? dayTime(latestDream.mod) : ""))
-        : "";
-    const whisperText = r.dreaming
-      ? tx("mem.organizingWhisper", "正在整理记忆…")
-      : tx("mem.lastOrganize", "上次整理：{time}", { time: lastDreamLabel || tx("mem.dreamNever", "还没有") });
-    const hasDreams = (r.dreams || []).length > 0;
-    for (const id of ["#mem-dream-jump-desktop", "#mem-dream-jump-mobile"]) {
-      const el = shell.querySelector?.(id);
-      if (el) {
-        el.textContent = whisperText;
-        el.disabled = !hasDreams && !r.dreaming;
-      }
-    }
-    const orgBtn = shell.querySelector?.("#mem-dream-now-btn");
-    if (orgBtn) {
-      orgBtn.disabled = !!r.dreaming;
-      orgBtn.textContent = r.dreaming ? tx("mem.organizingBtn", "整理中…") : tx("mem.organizeBtn", "整理");
-    }
-    const notice = shell.querySelector?.("#mem-budget-notice");
-    if (notice) {
-      if (res.overBudget) {
-        notice.textContent = tx("mem.budgetOverNotice", "前置记忆已超过 {cap}（当前 {cur}），可点击右侧「整理」让 Collie 精简。", {
-          cap: kbCap(res.budget),
-          cur: kb(res.upFront),
-        });
-        notice.hidden = false;
-      } else {
-        notice.hidden = true;
-        notice.textContent = "";
-      }
-    }
-    const q = memQuery.trim();
-    const kbd = shell.querySelector?.("#mem-search-kbd");
-    const clearBtn = shell.querySelector?.("#mem-search-clear");
-    const meta = shell.querySelector?.("#mem-search-meta");
-    if (kbd) kbd.hidden = !!q;
-    if (clearBtn) clearBtn.hidden = !q;
+  function renderMemoryView(body, r, opts = {}) {
+    if (!body || !r) return;
+    cancelMemoryDeferredRender();
+    const { wrap, content } = ensureMemoryShell(body);
+    if (!content) return;
+    const soft = !!content.innerHTML && gmLive();
+    const prevOpen = opts.preserveOpen ? snapshotOpenMemoryKeys(content) : null;
+    const useStaged = !memQuery.trim() && !soft && !opts.sync && !opts.preserveOpen && !opts.restorePreSearch
+      && !(opts.restore?.scrollTop > 0) && typeof requestAnimationFrame === "function"
+      && typeof content.insertAdjacentHTML === "function";
+    const res = renderMemoryHTML(r, memQuery, { staged: useStaged });
+    gmKeyed(content, ".mem-ins-item", () => { content.innerHTML = res.html; }, soft && !memQuery && content.querySelector?.(".mem-ins-item"));
+    if (soft) gmIn(content.querySelector?.(".mem-ins-undo") || content, "is-gm-swap", 1);
+    hydrateRichContent(content);
+    const meta = wrap?.querySelector?.("#mem-search-meta");
     if (meta) {
       if (res.searching) {
         if (opts.remotePending) {
-          meta.textContent = res.matchedFiles
-            ? tx("mem.searchingCount", "{n} 项 · 全量检索中…", { n: res.matchedFiles })
-            : tx("mem.searchingFull", "全量检索中…");
+          meta.textContent = res.matchedFiles ? tx("mem.searchingCount", "{n} 项 · 全量检索中…", { n: res.matchedFiles }) : tx("mem.searchingFull", "全量检索中…");
         } else {
           const capNote = res.truncated ? tx("mem.searchCap", "（显示前 60 项）") : "";
-          meta.textContent = res.matchedFiles
-            ? `${tx("mem.searchCountShort", "{n} 项", { n: res.matchedFiles })}${capNote}`
-            : tx("mem.searchZero", "0 项");
+      meta.textContent = res.matchedFiles ? tx("mem.searchMeta", "{files} 项 · {hits} 处{cap}", { files: res.matchedFiles, hits: res.totalHits, cap: capNote }) : tx("mem.searchZero", "0 项");
         }
         meta.hidden = false;
       } else {
@@ -27805,32 +27879,57 @@
         meta.hidden = true;
       }
     }
-  }
-
-  function renderMemoryView(body, r, opts = {}) {
-    if (!body || !r) return;
-    const { shell, stream } = ensureMemoryShell(body);
-    if (!shell || !stream) return;
-    const prevScroll = opts.preserveScroll !== false ? (stream.scrollTop || 0) : 0;
-    const res = renderMemoryHTML(r, memQuery);
-    renderMemoryToolbarState(shell, r, res, opts);
-    stream.innerHTML = res.html;
-    if (opts.preserveScroll !== false) stream.scrollTop = prevScroll;
-    if (memSelectedPath) {
-      renderMemoryReader();
-    } else {
-      shell.classList.remove("has-reader");
+    const clearBtn = wrap?.querySelector?.("#mem-search-clear");
+    if (clearBtn) clearBtn.hidden = !memQuery;
+    if (opts.restorePreSearch && memPreSearchOpen && !res.searching) {
+      restoreOpenMemoryKeys(content, memPreSearchOpen);
+      memPreSearchOpen = null;
+    } else if (prevOpen && !res.searching) {
+      restoreOpenMemoryKeys(content, prevOpen);
     }
-    const terms = memQueryTerms(memQuery);
-    if (terms.length) {
-      const readerProse = $("#mem-reader-pane")?.querySelector?.(".mem-reader-prose")
-        || $("#mem-reader-dialog-inner")?.querySelector?.(".mem-reader-prose");
-      applyMemoryHighlights([stream, readerProse], terms);
-    } else {
-      clearMemoryHighlights();
+    if (!res.searching) {
+      for (const openFold of content.querySelectorAll?.("details.mem-fold[open]") || []) {
+        hydrateMemoryFold(openFold);
+      }
+    }
+    applyMemoryHighlights(content, memQueryTerms(memQuery));
+    if (useStaged && Array.isArray(res.deferred) && res.deferred.length) {
+      const queue = [...res.deferred];
+      const gen = memRenderGen;
+      const step = () => {
+        memRenderRAF = 0;
+        if (gen !== memRenderGen || !content.isConnected || view !== "auto" || autoTab !== "memory" || memEditing || memQuery.trim()) return;
+        const job = queue.shift();
+        if (!job) return;
+        let html = "";
+        if (typeof job.expand === "function") {
+          const out = job.expand();
+          html = out?.html || "";
+          if (Array.isArray(out?.followups) && out.followups.length) {
+            queue.unshift(...out.followups);
+          }
+        } else if (typeof job.build === "function") {
+          html = job.build() || "";
+        }
+        if (html) {
+          const host = job.targetSel ? content.querySelector?.(job.targetSel) : content;
+          if (host && typeof host.insertAdjacentHTML === "function") {
+            const beforeLen = host.children ? host.children.length : 0;
+            host.insertAdjacentHTML("beforeend", html);
+            if (job.hydrate && host.children) {
+              for (let i = beforeLen; i < host.children.length; i++) {
+                hydrateRichContent(host.children[i]);
+              }
+            }
+          }
+        }
+        if (queue.length) {
+          memRenderRAF = requestAnimationFrame(step);
+        }
+      };
+      memRenderRAF = requestAnimationFrame(step);
     }
   }
-
   function needsRemoteMemorySearch(data) {
     if (!data) return false;
     if (data.summary_mode) return true;
@@ -27840,12 +27939,16 @@
     const loadedDone = files.filter((f) => f.name.startsWith("tasks/done/")).length;
     return (Number(data.done_count) || 0) > loadedDone;
   }
-
   function setMemoryQuery(q, { syncInput = false, focus = false } = {}) {
     const body = $("#auto-body");
+    const content = body?.querySelector?.("#mem-content");
+    const wasSearching = !!memQuery.trim();
     const next = String(q ?? "");
     const nowSearching = !!next.trim();
     cancelMemorySearch();
+    if (!wasSearching && nowSearching && content) {
+      memPreSearchOpen = snapshotOpenMemoryKeys(content);
+    }
     memQuery = next;
     if (!nowSearching) memSearchRemote = null;
     const inp = body?.querySelector?.("#mem-search-input");
@@ -27855,7 +27958,7 @@
 
     if (nowSearching && needsRemoteMemorySearch(memData)) {
       const trimmed = next.trim();
-      renderMemoryView(body, memData, { remotePending: true, preserveScroll: false });
+      renderMemoryView(body, memData, { remotePending: true });
       memSearchTimer = setTimeout(async () => {
         memSearchTimer = 0;
         if (memQuery.trim() !== trimmed || view !== "auto" || autoTab !== "memory") return;
@@ -27882,10 +27985,10 @@
               memFileCache.set("dreams/" + d.name, { text: d.text, size: d.size, mod: d.mod, title: d.title || memTitleFromText(d.text), preview: d.preview || memFirstLine(d.text, "") });
             }
           }
-          renderMemoryView(body, buildRemoteSearchMemoryView(memData, memSearchRemote), { preserveScroll: false });
+          renderMemoryView(body, buildRemoteSearchMemoryView(memData, memSearchRemote));
         } catch (err) {
           if (err?.aborted) return;
-          if (memQuery.trim() === trimmed) renderMemoryView(body, memData, { preserveScroll: false });
+          if (memQuery.trim() === trimmed) renderMemoryView(body, memData);
         } finally {
           if (memSearchAbort === ac) memSearchAbort = null;
         }
@@ -27893,44 +27996,12 @@
       return;
     }
 
-    renderMemoryView(body, memData, { preserveScroll: false });
+    renderMemoryView(body, memData, {
+      preserveOpen: !wasSearching && !nowSearching,
+      restorePreSearch: wasSearching && !nowSearching,
+    });
   }
 
-  // Keyboard shortcuts & responsive reader sync for Memory tab
-  document.addEventListener("keydown", (e) => {
-    if (view !== "auto" || autoTab !== "memory") return;
-    if (e.isComposing || e.keyCode === 229) return;
-    const openDlg = document.querySelector?.("dialog[open]");
-    if (openDlg && openDlg.id !== "mem-reader-dialog") return;
-    const tag = document.activeElement?.tagName || "";
-    const inEditable = /INPUT|TEXTAREA|SELECT/.test(tag) || !!document.activeElement?.isContentEditable;
-    if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !inEditable && !openDlg) {
-      const inp = $("#mem-search-input");
-      if (inp) {
-        e.preventDefault();
-        inp.focus?.();
-      }
-      return;
-    }
-    if (e.key === "Escape") {
-      const dlg = $("#mem-reader-dialog");
-      if (dlg?.open) return; // handled by dialog cancel event
-      if (memEditing) {
-        e.preventDefault();
-        memEditing = false;
-        renderMemoryReader();
-      } else if (memSelectedPath) {
-        e.preventDefault();
-        closeMemoryReader();
-      }
-    }
-  });
-
-  window.addEventListener("resize", () => {
-    if (view === "auto" && autoTab === "memory" && memSelectedPath) {
-      renderMemoryReader();
-    }
-  });
   const PROVIDER_DISPLAY_NAMES = {
     github: "GitHub",
     gitlab: "GitLab",
@@ -28711,6 +28782,7 @@
       if (detailsEl?.isConnected && ul && view === "auto" && autoTab === "timers") {
         detailsEl.removeAttribute("data-ended-lazy");
         ul.innerHTML = c.endedList.map(renderTimerRowHTML).join("") || `<li class="empty-row">${esc(tx("common.empty", "空"))}</li>`;
+        gmIn(ul, "is-gm-swap");
         const oldMore = detailsEl.querySelector(".mem-more-row");
         if (oldMore) oldMore.remove();
         if (c.endedHasMore && c.endedCount > c.endedList.length) {
@@ -28734,25 +28806,30 @@
     }
   }
 
-  // ───────────────────────────── recommended official routines
-  // The three built-in rhythm presets (daily morning brief, weekly review,
-  // stale-item nudge) live in the Timers tab's "Recommended" partition. They
-  // keep persisting through the same /api/super/settings full-struct contract;
-  // this controller always builds the complete Settings payload from a fetched
-  // base so unrelated Settings fields are never wiped by a partial POST.
   const RECOMMENDED_ROUTINE_NAMES = new Set([
     "morning_brief_enabled", "morning_brief_at",
     "weekly_review_enabled", "weekly_review_day", "weekly_review_at",
     "stale_follow_enabled", "stale_follow_at",
+    "proactive_checkin_enabled", "proactive_checkin_interval",
+    "proactive_checkin_start", "proactive_checkin_end", "proactive_checkin_prompt",
   ]);
+  const PROACTIVE_INTERVAL_HOURS = [1, 2, 3, 4, 6];
   const RECOMMENDED_ROUTINE_DEFAULTS = {
     morning_brief: { enabled: false, at: "09:00" },
     weekly_review: { enabled: false, day: "mon", at: "09:00" },
     stale_follow: { enabled: false, at: "17:30" },
+    proactive_checkin: { enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 3, prompt: "" },
   };
-  const RECOMMENDED_TIME_FALLBACK = { morning_brief_at: "09:00", weekly_review_at: "09:00", stale_follow_at: "17:30" };
-  const RECOMMENDED_ROUTINE_TOTAL = 3;
+  const RECOMMENDED_TIME_FALLBACK = {
+    morning_brief_at: "09:00",
+    weekly_review_at: "09:00",
+    stale_follow_at: "17:30",
+    proactive_checkin_start: "09:00",
+    proactive_checkin_end: "22:00",
+  };
+  const RECOMMENDED_ROUTINE_TOTAL = 4;
   let recommendedFoldOpen = false;   // remembers user's session expand choice when custom timers exist
+  let proactiveExtraOpen = false;    // remembers user's session expand choice for proactive window/prompt
   let recommendedBase = null;        // last complete Settings struct from the server
   let recommendedDraft = null;       // latest routine values read from the live controls
   let recommendedSaveTimer = null;
@@ -28761,17 +28838,59 @@
   let recommendedQueued = false;
   let recommendedLastSig = "";
 
+  function normalizeProactiveIntervalJS(raw) {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 1 && n <= 12) return n;
+    return RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.interval_hours;
+  }
   function recommendedRoutinesFrom(routines) {
     const r = routines && typeof routines === "object" ? routines : {};
+    const pc = r.proactive_checkin && typeof r.proactive_checkin === "object" ? r.proactive_checkin : {};
     return {
       morning_brief: { ...RECOMMENDED_ROUTINE_DEFAULTS.morning_brief, ...(r.morning_brief || {}) },
       weekly_review: { ...RECOMMENDED_ROUTINE_DEFAULTS.weekly_review, ...(r.weekly_review || {}) },
       stale_follow: { ...RECOMMENDED_ROUTINE_DEFAULTS.stale_follow, ...(r.stale_follow || {}) },
+      proactive_checkin: {
+        enabled: !!pc.enabled,
+        start_at: pc.start_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at,
+        end_at: pc.end_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at,
+        interval_hours: normalizeProactiveIntervalJS(pc.interval_hours),
+        prompt: String(pc.prompt || ""),
+      },
     };
   }
   function recommendedEnabledCount(routines) {
     const r = recommendedRoutinesFrom(routines);
-    return (r.morning_brief.enabled ? 1 : 0) + (r.weekly_review.enabled ? 1 : 0) + (r.stale_follow.enabled ? 1 : 0);
+    return (r.morning_brief.enabled ? 1 : 0)
+      + (r.weekly_review.enabled ? 1 : 0)
+      + (r.stale_follow.enabled ? 1 : 0)
+      + (r.proactive_checkin.enabled ? 1 : 0);
+  }
+  function proactiveCustomizeSummaryText(pc) {
+    const start = pc?.start_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at;
+    const end = pc?.end_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at;
+    const hasPrompt = String(pc?.prompt || "").trim().length > 0;
+    return hasPrompt
+      ? tx("set.proactiveCustomizeActive", "时段 {start}–{end} · 已自定义文案", { start, end })
+      : tx("set.proactiveCustomize", "时段 {start}–{end} · 自定义时段与文案", { start, end });
+  }
+  function syncProactiveMeta(root, serverCfg = null) {
+    if (!root) return;
+    const startEl = root.querySelector?.('[name="proactive_checkin_start"]');
+    const endEl = root.querySelector?.('[name="proactive_checkin_end"]');
+    const promptEl = root.querySelector?.('[name="proactive_checkin_prompt"]');
+    if (serverCfg) {
+      if (startEl && document.activeElement !== startEl && serverCfg.start_at) startEl.value = serverCfg.start_at;
+      if (endEl && document.activeElement !== endEl && serverCfg.end_at) endEl.value = serverCfg.end_at;
+    }
+    const metaEl = root.querySelector?.("#routine-proactive-meta");
+    if (!metaEl) return;
+    const pc = {
+      start_at: startEl?.value || serverCfg?.start_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at,
+      end_at: endEl?.value || serverCfg?.end_at || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at,
+      prompt: promptEl ? promptEl.value : (serverCfg?.prompt || ""),
+    };
+    metaEl.textContent = proactiveCustomizeSummaryText(pc);
   }
   function recommendedMetaText(onCount) {
     return onCount > 0
@@ -28796,14 +28915,9 @@
   // missing envelopes and fetch failures so the Timers tab always renders.
   async function loadRecommendedRoutines() {
     try {
-      const r = await api("/api/super/settings", { etagKey: "settings" });
-      const resp = r?._notModified ? autoCache.settings?.data : r;
-      const settings = resp?.settings;
-      if (settings && typeof settings === "object") {
-        recommendedBase = { ...(recommendedBase || {}), ...settings };
-        if (autoCache.settings) autoCache.settings.data = resp;
-        else autoCache.settings = { data: resp };
-        return recommendedRoutinesFrom(settings);
+      const resp = await fetchSettingsCached();
+      if (resp?.settings && typeof resp.settings === "object") {
+        return recommendedRoutinesFrom(resp.settings);
       }
     } catch (err) {
       if (err?.aborted) throw err;
@@ -28813,6 +28927,14 @@
   function recommendedReadDraft(root) {
     const val = (name) => root?.querySelector?.(`[name="${name}"]`)?.value ?? "";
     const checked = (name) => !!root?.querySelector?.(`[name="${name}"]`)?.checked;
+    const promptVal = String(val("proactive_checkin_prompt") || "").trim();
+    const pc = {
+      enabled: checked("proactive_checkin_enabled"),
+      start_at: val("proactive_checkin_start") || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.start_at,
+      end_at: val("proactive_checkin_end") || RECOMMENDED_ROUTINE_DEFAULTS.proactive_checkin.end_at,
+      interval_hours: normalizeProactiveIntervalJS(val("proactive_checkin_interval")),
+    };
+    if (promptVal) pc.prompt = promptVal;
     return {
       morning_brief: { enabled: checked("morning_brief_enabled"), at: val("morning_brief_at") || RECOMMENDED_ROUTINE_DEFAULTS.morning_brief.at },
       weekly_review: {
@@ -28821,6 +28943,7 @@
         at: val("weekly_review_at") || RECOMMENDED_ROUTINE_DEFAULTS.weekly_review.at,
       },
       stale_follow: { enabled: checked("stale_follow_enabled"), at: val("stale_follow_at") || RECOMMENDED_ROUTINE_DEFAULTS.stale_follow.at },
+      proactive_checkin: pc,
     };
   }
   function recommendedPayload() {
@@ -28852,9 +28975,9 @@
       }, 1800);
     }
   }
-  function scheduleRecommendedSave() {
+  function scheduleRecommendedSave(delayMs = 350) {
     clearTimeout(recommendedSaveTimer);
-    recommendedSaveTimer = setTimeout(flushRecommendedRoutines, 350);
+    recommendedSaveTimer = setTimeout(flushRecommendedRoutines, delayMs);
   }
   async function flushRecommendedRoutines() {
     clearTimeout(recommendedSaveTimer);
@@ -28869,10 +28992,11 @@
       if (res?.settings) {
         recommendedBase = { ...res.settings };
         recommendedDraft = null;
-        if (autoCache.settings) autoCache.settings.data = res;
-        else autoCache.settings = { data: res };
+        cacheSettingsData(res, true);
         if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
-        syncRecommendedSummaryMeta(document.getElementById("tm-recommended"));
+        const recRoot = document.getElementById("tm-recommended");
+        syncRecommendedSummaryMeta(recRoot);
+        syncProactiveMeta(recRoot, res.settings.proactive_checkin);
       }
       recommendedLastSig = sig;
       recommendedSetState("saved", tx("common.savedCheck", "✓ 已保存"));
@@ -28890,8 +29014,12 @@
   }
   function recommendedRoutinesHTML(routines, opts = {}) {
     const r = recommendedRoutinesFrom(routines);
-    const mb = r.morning_brief, wr = r.weekly_review, sf = r.stale_follow;
+    const mb = r.morning_brief, wr = r.weekly_review, sf = r.stale_follow, pc = r.proactive_checkin;
     const dayOpts = ROUTINE_DAYS.map(([k, dk, l]) => `<option value="${k}"${wr.day === k ? " selected" : ""}>${esc(tx(dk, l))}</option>`).join("");
+    const intervalChoices = PROACTIVE_INTERVAL_HOURS.includes(pc.interval_hours)
+      ? PROACTIVE_INTERVAL_HOURS
+      : [...PROACTIVE_INTERVAL_HOURS, pc.interval_hours].sort((a, b) => a - b);
+    const intervalOpts = intervalChoices.map((h) => `<option value="${h}"${pc.interval_hours === h ? " selected" : ""}>${esc(tx("set.proactiveEveryHours", "每 {n} 小时", { n: h }))}</option>`).join("");
     const rowsHTML = `<div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
         <div class="set-routine-row${mb.enabled ? " is-on" : ""}">
           <div class="set-routine-copy">
@@ -28925,6 +29053,37 @@
             <input type="checkbox" switch class="set-switch" id="routine-stale-enabled" name="stale_follow_enabled" aria-describedby="routine-stale-desc"${sf.enabled ? " checked" : ""}>
           </div>
         </div>
+        <div class="set-routine-row${pc.enabled ? " is-on" : ""} set-routine-proactive">
+          <div class="set-routine-main">
+            <div class="set-routine-copy">
+              <label class="set-routine-title" for="routine-proactive-enabled">${esc(tx("set.proactiveTitle", "主动参谋"))}</label>
+              <small id="routine-proactive-desc">${esc(tx("set.proactiveDesc", "白天定时对照目标与任务轻量巡盘，提炼 1–2 条高价值建议；零新增或刚提过严格静默"))}</small>
+            </div>
+            <div class="set-routine-ctls">
+              <select class="set-routine-day" name="proactive_checkin_interval" data-pick="compact" data-title="${esc(tx("set.proactiveIntervalTitle", "主动参谋巡盘频率"))}" aria-label="${esc(tx("set.proactiveIntervalAria", "主动参谋巡盘频率"))}" aria-describedby="routine-proactive-desc">${intervalOpts}</select>
+              <input type="checkbox" switch class="set-switch" id="routine-proactive-enabled" name="proactive_checkin_enabled" aria-describedby="routine-proactive-desc"${pc.enabled ? " checked" : ""}>
+            </div>
+          </div>
+          <details class="set-routine-extra" id="routine-proactive-extra"${proactiveExtraOpen ? " open" : ""}>
+            <summary class="set-routine-extra-sum">
+              <span id="routine-proactive-meta">${esc(proactiveCustomizeSummaryText(pc))}</span>
+            </summary>
+            <div class="set-routine-extra-body">
+              <div class="set-routine-window">
+                <span class="set-routine-sub-lbl">${esc(tx("set.proactiveWindowLabel", "白天时段"))}</span>
+                <div class="set-routine-window-ctls">
+                  <input type="time" class="set-routine-time" name="proactive_checkin_start" value="${esc(pc.start_at)}" aria-label="${esc(tx("set.proactiveStartAria", "主动参谋开始时间"))}">
+                  <span class="set-routine-dash" aria-hidden="true">–</span>
+                  <input type="time" class="set-routine-time" name="proactive_checkin_end" value="${esc(pc.end_at)}" aria-label="${esc(tx("set.proactiveEndAria", "主动参谋结束时间"))}">
+                </div>
+              </div>
+              <label class="set-routine-prompt-field">
+                <span class="set-routine-sub-lbl">${esc(tx("set.proactivePromptLabel", "自定义巡盘文案（留空用官方模板）"))}</span>
+                <textarea class="set-routine-prompt" name="proactive_checkin_prompt" rows="3" placeholder="${esc(tx("set.proactivePromptPh", "留空使用官方默认：对照 memory/okr.md 与 memory/tasks/ 检查就绪或闲置项，并结合近期进展提炼 1–2 条高价值建议；零新增严格静默。"))}" aria-label="${esc(tx("set.proactivePromptAria", "主动参谋自定义巡盘文案"))}">${esc(pc.prompt || "")}</textarea>
+              </label>
+            </div>
+          </details>
+        </div>
       </div>`;
     if (opts.collapsible) {
       const onCount = recommendedEnabledCount(r);
@@ -28945,7 +29104,7 @@
           </span>
         </summary>
         <div class="tm-rec-body">
-          <p class="tm-rec-desc">${esc(tx("auto.timersRecDesc", "官方预设的三条节奏：到点自动汇总，没有值得说的事就静默跳过。"))}</p>
+          <p class="tm-rec-desc">${esc(tx("auto.timersRecDesc", "官方预设的四条节奏：到点自动巡盘或汇总，没有值得说的事就静默跳过。"))}</p>
           ${rowsHTML}
         </div>
       </details>
@@ -28957,7 +29116,7 @@
           <h4 id="tm-rec-title">${esc(tx("auto.timersRecTitle", "推荐定时"))}</h4>
           <span class="tm-rec-state" id="tm-rec-state" role="status" aria-live="polite" hidden></span>
         </div>
-        <p>${esc(tx("auto.timersRecDesc", "官方预设的三条节奏：到点自动汇总，没有值得说的事就静默跳过。"))}</p>
+        <p>${esc(tx("auto.timersRecDesc", "官方预设的四条节奏：到点自动巡盘或汇总，没有值得说的事就静默跳过。"))}</p>
       </header>
       ${rowsHTML}
     </section>`;
@@ -28967,7 +29126,7 @@
   // Fills a model picker and its effort picker from what that agent offers.
   async function fillModels(form, who) {
     const kindSel = form[who + "_kind"], modelSel = form[who + "_model"], effSel = form[who + "_effort"];
-    const effField = effSel.closest(".set-row") || effSel.closest("label");
+    const effField = effSel.closest("label");
     const machine = who === "worker" && form.worker_machine ? form.worker_machine.value : "";
     const seq = (modelSel._seq = (modelSel._seq || 0) + 1);
     const want = modelSel.dataset.value ?? modelSel.value;
@@ -29080,18 +29239,25 @@
       ? (form.router_model.value === "__custom" ? "" : String(form.router_model.value || "").trim())
       : String(form.router_model?.dataset.pendingValue ?? latestSettingsBase?.router_model ?? "").trim();
 
-    fbSel.dataset.loading = "1";
-    fbSel.dataset.pendingValue = want;
-    const [enginesRes, curModelsInfo] = await Promise.all([
-      (chpEnginesLoaded && Array.isArray(chpEngines) ? Promise.resolve(chpEngines) : api("/api/super/engines").then((d) => {
-        if (d && Array.isArray(d.engines)) { chpEngines = d.engines; chpEnginesLoaded = true; }
-        return chpEngines || [];
-      }).catch(() => chpEngines || [])),
-      modelsFor(curKind, "").catch(() => ({ models: [] })),
-    ]);
-    if (seq !== fbSel._seq || !fbSel.isConnected) return;
-    delete fbSel.dataset.loading;
-    delete fbSel.dataset.pendingValue;
+    const curInfoCached = modelInfoResolved[normModelKind(curKind) + "@"];
+    let enginesRes, curModelsInfo;
+    if (chpEnginesLoaded && Array.isArray(chpEngines) && curInfoCached) {
+      enginesRes = chpEngines;
+      curModelsInfo = curInfoCached;
+    } else {
+      fbSel.dataset.loading = "1";
+      fbSel.dataset.pendingValue = want;
+      [enginesRes, curModelsInfo] = await Promise.all([
+        (chpEnginesLoaded && Array.isArray(chpEngines) ? Promise.resolve(chpEngines) : api("/api/super/engines").then((d) => {
+          if (d && Array.isArray(d.engines)) { chpEngines = d.engines; chpEnginesLoaded = true; }
+          return chpEngines || [];
+        }).catch(() => chpEngines || [])),
+        modelsFor(curKind, "").catch(() => ({ models: [] })),
+      ]);
+      if (seq !== fbSel._seq || !fbSel.isConnected) return;
+      delete fbSel.dataset.loading;
+      delete fbSel.dataset.pendingValue;
+    }
 
     const seenVals = new Set([""]);
     const offLabel = tx("set.routerFallbackOff", "不自动切换（问我再切）");
@@ -29160,12 +29326,12 @@
     const curModel = curKind ? String(s.router_fallback_model || "").trim() : "";
     const curVal = encodeRouterFallback(curKind, curModel);
     const curLabel = formatRouterFallbackLabel(curKind, curModel);
-    return `<div class="set-row is-stack-mobile set-fallback-row">
-      <div class="set-row-copy set-fallback-copy">
-        <label class="set-row-label set-fallback-label" for="set-router-fallback">${esc(tx("set.routerFallbackLabel", "备用模型"))}</label>
+    return `<div class="set-fallback-row">
+      <div class="set-fallback-copy">
+        <label class="set-fallback-label" for="set-router-fallback">${esc(tx("set.routerFallbackLabel", "备用模型"))}</label>
         <small id="set-router-fallback-help">${esc(tx("set.routerFallbackHelp", "额度用完时自动无损切换并续跑，不改主模型"))}</small>
       </div>
-      <div class="set-row-ctl set-fallback-ctl">
+      <div class="set-fallback-ctl">
         <select id="set-router-fallback" name="router_fallback" data-pick="compact" data-title="${esc(tx("set.routerFallbackTitle", "额度耗尽时的备用模型"))}" data-value="${esc(curVal)}" aria-describedby="set-router-fallback-help"><option value="${esc(curVal)}" selected>${esc(curLabel)}</option></select>
       </div>
     </div>`;
@@ -29370,10 +29536,6 @@
         stall_minutes: readNum(form.stall_minutes, base.stall_minutes || 0, 0),
         rotate_pct: Number(form.rotate_pct.value),
         dream_at: form.dream_at.value,
-        // The three official routines now live in Automation → Timers →
-        // Recommended and are owned by flushRecommendedRoutines. The settings
-        // form no longer renders those controls; fall back to the persisted base
-        // so saving any unrelated Settings field never resets their state.
         morning_brief: {
           enabled: form.morning_brief_enabled ? !!form.morning_brief_enabled.checked : !!base.morning_brief?.enabled,
           at: form.morning_brief_at?.value || base.morning_brief?.at || "09:00",
@@ -29387,10 +29549,17 @@
           enabled: form.stale_follow_enabled ? !!form.stale_follow_enabled.checked : !!base.stale_follow?.enabled,
           at: form.stale_follow_at?.value || base.stale_follow?.at || "17:30",
         },
-        // notify_lark / notify_webhook / always_notify now live only in
-        // Automation → Integrations → advanced section; the settings form no
-        // longer renders those controls. The settings POST replaces the whole
-        // Settings struct, so pass the persisted values through from base.
+        proactive_checkin: (() => {
+          const pcPrompt = String(form.proactive_checkin_prompt ? form.proactive_checkin_prompt.value : (base.proactive_checkin?.prompt || "")).trim();
+          const pc = {
+            enabled: form.proactive_checkin_enabled ? !!form.proactive_checkin_enabled.checked : !!base.proactive_checkin?.enabled,
+            start_at: form.proactive_checkin_start?.value || base.proactive_checkin?.start_at || "09:00",
+            end_at: form.proactive_checkin_end?.value || base.proactive_checkin?.end_at || "22:00",
+            interval_hours: normalizeProactiveIntervalJS(form.proactive_checkin_interval?.value ?? base.proactive_checkin?.interval_hours),
+          };
+          if (pcPrompt) pc.prompt = pcPrompt;
+          return pc;
+        })(),
         notify_lark: !!base.notify_lark,
         notify_webhook: String(base.notify_webhook || ""),
         always_notify: !!base.always_notify,
@@ -29418,6 +29587,13 @@
         if (res?.settings) {
           base = { ...base, ...res.settings };
           if (!res.settings.engine_overrides) delete base.engine_overrides;
+          recommendedBase = { ...(recommendedBase || {}), ...res.settings };
+          const merged = cacheSettingsData(res, true);
+          if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
+          const ab = $("#auto-body");
+          if (ab && view === "auto" && autoTab === "settings" && ab._renderedTab === "settings") {
+            ab._settingsSig = computeSettingsSig(merged);
+          }
           chpCancelSettingsRefresh();
           chpSyncSettingsBase(res.settings, sup.router);
           chpPopSig = "";
@@ -29455,7 +29631,7 @@
     };
   }
   function bindSettings(form) {
-    if (!form || form._bound) return;
+    if (!form || form._bound || !form.router_kind || !form.worker_kind) return;
     form._bound = true;
     const saver = (form._autoSave = createSettingsAutoSaver(form, latestSettingsBase));
     renderRouterPendingBars();
@@ -29501,9 +29677,6 @@
       saver.flush();
     });
 
-    // Selects and checkboxes save immediately on change. The official routine
-    // controls moved to Automation → Timers → Recommended and are bound by the
-    // delegated #auto-body change/focusout handlers + flushRecommendedRoutines.
     for (const name of ["rotate_pct", "dream_at", "notify_level", "bypass", "paused"]) {
       form[name]?.addEventListener("change", () => saver.flush());
     }
@@ -29589,6 +29762,10 @@
           form.worker_kind.innerHTML = settingsWorkerKindOptsHTML(cur, wm);
           syncPick(form.worker_kind);
         }
+        const ab = $("#auto-body");
+        if (ab && autoCache.settings?.data && ab._renderedTab === "settings") {
+          ab._settingsPlgSig = computeSettingsPlgSig(autoCache.settings.data);
+        }
         renderTarget(true);
         toast(tx("set.enginePluginReloaded", "已刷新本地引擎列表"));
       } finally {
@@ -29647,10 +29824,8 @@
             <label for="eng-ov-cmd-${k}">${esc(label)}</label>
             ${badge}
           </div>
-          <div class="eng-ov-input-wrap">
-            <input id="eng-ov-cmd-${k}" name="engine_override_cmd_${k}" type="text" class="mono" value="${esc(cmdVal)}" placeholder="${esc(ph)}" aria-invalid="false" data-error="eng-ov-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-            <small id="eng-ov-err-${k}" class="eng-ov-err" hidden></small>
-          </div>
+          <input id="eng-ov-cmd-${k}" name="engine_override_cmd_${k}" type="text" class="mono" value="${esc(cmdVal)}" placeholder="${esc(ph)}" aria-invalid="false" data-error="eng-ov-err-${k}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          <small id="eng-ov-err-${k}" class="eng-ov-err" hidden></small>
         </div>
         <details class="set-adv eng-ov-adv"${hasAdv ? " open" : ""}>
           <summary>${esc(tx("set.engineOverrideAdv", "参数与环境变量"))}</summary>
@@ -29678,25 +29853,18 @@
           </div>
           <p>${esc(tx("set.enginesDesc", "为内置引擎指定自定义启动命令或包装脚本，并查看本机已加载的外部插件引擎。"))}</p>
         </header>
-        <div class="set-box">
-          <div class="eng-subsec">
-            <div class="eng-ov-list">${rows}</div>
+        <div class="eng-subsec">
+          <div class="eng-subsec-title">${esc(tx("set.engineOverridesTitle", "内置引擎命令覆盖"))}</div>
+          <div class="eng-ov-list">${rows}</div>
+        </div>
+        <div class="eng-subsec eng-subsec-plugins">
+          <div class="eng-subsec-head">
+            <span class="eng-subsec-title">${esc(tx("set.enginePluginsTitle", "已加载的本地插件"))}</span>
+            <code class="eng-dir-pill">${esc(rec.dir || "~/.collie/agents")}</code>
           </div>
-          <div class="eng-subsec eng-subsec-plugins">
-            <div class="eng-subsec-head">
-              <span class="eng-subsec-title">${esc(tx("set.enginePluginsTitle", "已加载的本地插件"))}</span>
-              <code class="eng-dir-pill">${esc(rec.dir || "~/.collie/agents")}</code>
-            </div>
-            <div id="eng-plugins-box">${localPluginsListHTML()}</div>
-          </div>
+          <div id="eng-plugins-box">${localPluginsListHTML()}</div>
         </div>
       </section>`;
-  }
-
-  function splitColonLabel(raw) {
-    const s = String(raw || "");
-    const m = s.match(/^([^：:]+)[：:]\s*([\s\S]+)$/);
-    return m ? { title: m[1].trim(), hint: m[2].trim() } : { title: s.trim(), hint: "" };
   }
 
   function settingsHTML(r) {
@@ -29708,21 +29876,12 @@
       const hideEff = kind === "cursor" || kind === "cursor-agent" || ((kind === "antigravity" || kind === "agy") && agyRejectsEffort(model)) || ((kind === "pi" || kind === "omp" || kind === "oh-my-pi") && PI_THINKING_SUFFIX_RE.test((model || "").trim()));
       const eff = hideEff ? "" : (effort || "");
       return `
-          <div class="set-row">
-            <div class="set-row-copy"><label class="set-row-label" for="set-${who}-model">${esc(tx("set.model", "模型"))}</label></div>
-            <div class="set-row-ctl"><select id="set-${who}-model" name="${who}_model" data-pick="compact" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || tx("common.default", "默认"))}</option></select></div>
-          </div>
-          <div class="set-row is-stack-mobile" data-eff-row${hideEff ? " hidden" : ""}>
-            <div class="set-row-copy"><label class="set-row-label" for="set-${who}-effort">${esc(tx("effort.title", "思考强度"))}</label></div>
-            <div class="set-row-ctl"><select id="set-${who}-effort" name="${who}_effort" data-pick="compact" data-seg-max="5" data-title="${esc(tx("effort.title", "思考强度"))}" data-value="${esc(eff)}"${hideEff ? " hidden disabled" : ""}><option value="${esc(eff)}" selected>${esc(EFFORT_LABEL[eff] || eff || tx("common.default", "默认"))}</option></select></div>
-          </div>`;
+          <label>${esc(tx("set.model", "模型"))}<select name="${who}_model" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || tx("common.default", "默认"))}</option></select></label>
+          <label${hideEff ? " hidden" : ""}>${esc(tx("effort.title", "思考强度"))}<select name="${who}_effort" data-pick="compact" data-title="${esc(tx("effort.title", "思考强度"))}" data-value="${esc(eff)}"${hideEff ? " hidden disabled" : ""}><option value="${esc(eff)}" selected>${esc(EFFORT_LABEL[eff] || eff || tx("common.default", "默认"))}</option></select></label>`;
     };
     const localMs = (state.machines || []).filter((m) => !m.hub);
     const many = localMs.length > 1;
     const cwdDisp = tildeForMachine(s.worker_cwd, s.worker_machine || "");
-    const bypassCopy = splitColonLabel(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"));
-    const pausedCopy = splitColonLabel(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"));
-    setTimeout(() => bindSettings($("#settings-form")));
     return `<form class="settings" id="settings-form">
       <div class="router-pending-bar" id="settings-pending-bar" hidden></div>
       <span class="set-save-state" id="settings-save-state" role="status" aria-live="polite" hidden></span>
@@ -29735,37 +29894,25 @@
           </div>
           <p>${esc(tx("set.routerDesc", "负责理解、分派与回复，选轻量快速的模型即可。"))}</p>
         </header>
-        <div class="set-box">
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy"><label class="set-row-label" for="set-router-kind">Agent</label></div>
-            <div class="set-row-ctl"><select id="set-router-kind" name="router_kind" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.routerKindTitle", "Collie 自己用的 agent"))}">${routerKindOpts(s.router_kind)}</select></div>
-          </div>
+        <div class="set-grid three">
+          <label>Agent<select name="router_kind" data-title="${esc(tx("set.routerKindTitle", "Collie 自己用的 agent"))}">${routerKindOpts(s.router_kind)}</select></label>
           ${modelPick("router", s.router_kind, s.router_model, s.router_effort)}
-          ${routerFallbackFieldHTML(s)}
-          <details class="set-adv set-subfold" ${(s.router_args || []).length ? "open" : ""}><summary>${esc(tx("set.moreArgs", "更多启动参数"))}</summary>
-            <div class="set-subfold-body">
-              <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="${esc(tx("set.argsPh", "例如 --permission-mode plan"))}" autocorrect="off" autocapitalize="off" spellcheck="false"><small>${tx("set.argsHelpHtml", "原样加在启动命令后面；工作目录 <code>{dir}</code>", { dir: esc(tilde(r.router_dir)) })}</small></label>
-            </div>
-          </details>
         </div>
+        ${routerFallbackFieldHTML(s)}
+        <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>${esc(tx("set.moreArgs", "更多启动参数"))}</summary>
+          <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="${esc(tx("set.argsPh", "例如 --permission-mode plan"))}" autocorrect="off" autocapitalize="off" spellcheck="false"><small>${tx("set.argsHelpHtml", "原样加在启动命令后面；工作目录 <code>{dir}</code>", { dir: esc(tilde(r.router_dir)) })}</small></label>
+        </details>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.workerTitle", "派活默认"))}</h4><p>${esc(tx("set.workerDesc", "默认兜底配置；想按任务分模型（如写文档用某模型），对话里告诉 Collie 一次即会长期记住。"))}</p></header>
-        <div class="set-box">
-          <div class="set-row">
-            <div class="set-row-copy"><label class="set-row-label" for="set-worker-kind">Agent</label></div>
-            <div class="set-row-ctl"><select id="set-worker-kind" name="worker_kind" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.workerKindTitle", "派活默认用"))}">${workerKindOpts(s.worker_kind)}</select></div>
-          </div>
+        <div class="set-grid three">
+          <label>Agent<select name="worker_kind" data-title="${esc(tx("set.workerKindTitle", "派活默认用"))}">${workerKindOpts(s.worker_kind)}</select></label>
           ${modelPick("worker", s.worker_kind, s.worker_model, s.worker_effort)}
-          ${many ? `<div class="set-row">
-            <div class="set-row-copy"><label class="set-row-label" for="set-worker-machine">${esc(tx("set.machine", "电脑"))}</label></div>
-            <div class="set-row-ctl"><select id="set-worker-machine" name="worker_machine" data-pick="compact" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => { const alias = String(m.alias || "").trim(); const raw = String(m.name || "").trim(); const sub = alias && raw && raw !== alias ? raw : ""; const suffix = m.local ? tx("common.hubSuffix", "（hub）") : m.online ? "" : tx("common.offlineSuffix", "（离线）"); return `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(machineDisplay(m))}${esc(suffix)}</option>`; }).join("")}</select></div>
-          </div>` : ""}
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy"><label class="set-row-label" for="set-worker-cwd">${esc(tx("set.cwd", "目录"))}</label></div>
-            <div class="set-row-ctl"><input id="set-worker-cwd" name="worker_cwd" class="mono" value="${esc(cwdDisp)}" placeholder="${esc(tx("set.cwdPh", "~ 或输入任意目录路径"))}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
-          </div>
+        </div>
+        <div class="set-grid three">
+          ${many ? `<label>${esc(tx("set.machine", "电脑"))}<select name="worker_machine" data-title="${esc(tx("set.machineTitle", "派活默认在哪台电脑"))}">${localMs.map((m) => { const alias = String(m.alias || "").trim(); const raw = String(m.name || "").trim(); const sub = alias && raw && raw !== alias ? raw : ""; const suffix = m.local ? tx("common.hubSuffix", "（hub）") : m.online ? "" : tx("common.offlineSuffix", "（离线）"); return `<option value="${esc(m.id)}" data-dot="${m.local || m.online ? "online" : "offline"}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${m.id === (s.worker_machine || "") ? "selected" : ""}>${esc(machineDisplay(m))}${esc(suffix)}</option>`; }).join("")}</select></label>` : ""}
+          <label class="${many ? "span2" : "span3"}">${esc(tx("set.cwd", "目录"))}<input name="worker_cwd" class="mono" value="${esc(cwdDisp)}" placeholder="${esc(tx("set.cwdPh", "~ 或输入任意目录路径"))}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></label>
         </div>
       </section>
 
@@ -29773,83 +29920,41 @@
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.memSecTitle", "记忆与会话"))}</h4><p>${esc(tx("set.memSecDesc", "对话超限时自动交接新会话，夜间自动整理记忆。"))}</p></header>
-        <div class="set-box">
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-rotate-pct">${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}</label>
-              <small>${esc(tx("set.rotateHelp", "窗口大小按 agent 自己的设置算"))}</small>
-            </div>
-            <div class="set-row-ctl"><select id="set-rotate-pct" name="rotate_pct" data-pick="compact" data-seg-max="5" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select></div>
+        <div class="set-grid">
+          <label>${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}<select name="rotate_pct" data-pick="compact" data-title="${esc(tx("set.rotateLabel", "上下文用到多少时换新会话"))}">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? esc(tx("common.never", "从不")) : p + "%"}</option>`).join("")}</select><small>${esc(tx("set.rotateHelp", "窗口大小按 agent 算，单次最多 150k"))}</small></label>
+          <label>${esc(tx("set.dreamLabel", "每晚做梦"))}<select name="dream_at" data-pick="compact" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select><small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small></label>
+        </div>
+        <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒、主动参谋已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
+        <div class="set-mem-io">
+          <div class="set-mem-io-copy">
+            <span class="set-mem-io-title">${esc(tx("set.memBackupTitle", "记忆备份与迁移"))}</span>
+            <small>${tx("set.memBackupDescHtml", "打包下载全部 <code>.md</code> 记忆，或从 <code>.zip</code> 备份恢复；导入前会自动备份当前记忆。")}</small>
           </div>
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-dream-at">${esc(tx("set.dreamLabel", "每晚做梦"))}</label>
-              <small>${esc(tx("set.dreamHelp", "当天没有新对话就跳过"))}</small>
-            </div>
-            <div class="set-row-ctl"><select id="set-dream-at" name="dream_at" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.dreamLabel", "每晚做梦"))}">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? esc(tx("common.off", "不做")) : t}</option>`).join("")}</select></div>
-          </div>
-          <div class="set-row set-mem-io">
-            <div class="set-row-copy set-mem-io-copy">
-              <span class="set-row-label set-mem-io-title">${esc(tx("set.memBackupTitle", "记忆备份与迁移"))}</span>
-              <small>${tx("set.memBackupDescHtml", "打包下载全部 <code>.md</code> 记忆，或从 <code>.zip</code> 备份恢复；导入前会自动备份当前记忆。")}</small>
-            </div>
-            <div class="set-row-ctl set-mem-io-acts">
-              <button type="button" class="btn small" data-act="mem-export">${esc(tx("set.memExport", "导出记忆"))}</button>
-              <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
-            </div>
+          <div class="set-mem-io-acts">
+            <button type="button" class="btn small" data-act="mem-export">${esc(tx("set.memExport", "导出记忆"))}</button>
+            <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
           </div>
         </div>
-        <p class="int-set-note set-routines-moved">${tx("set.routinesMovedNoteHtml", '每日晨报、每周复盘、滞留事项轻提醒已统一到 <button type="button" data-go-tab="timers">自动化 → 定时</button> 的「推荐定时」分区。')}</p>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.notifyTitle", "通知"))}</h4></header>
-        <div class="set-box">
-          <div class="set-row is-stack-mobile">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-notify-level">${esc(tx("set.notifyWhenLabel", "什么时候推送"))}</label>
-              <small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small>
-            </div>
-            <div class="set-row-ctl"><select id="set-notify-level" name="notify_level" data-pick="compact" data-seg-max="4" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select></div>
-          </div>
+        <div class="set-grid">
+          <label>${esc(tx("set.notifyWhenLabel", "什么时候推送"))}<select name="notify_level" data-pick="compact" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select><small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small></label>
         </div>
         <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 外部接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
       </section>
 
       <section class="card set-sec">
         <header><h4>${esc(tx("set.otherTitle", "其他"))}</h4></header>
-        <div class="set-box">
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-reply-chars">${esc(tx("set.replyChars", "聊天回复长度"))}</label>
-              <small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small>
-            </div>
-            <div class="set-row-ctl"><input id="set-reply-chars" name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"></div>
-          </div>
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-stall-minutes">${esc(tx("set.stallMins", "多久没进展算卡住"))}</label>
-              <small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small>
-            </div>
-            <div class="set-row-ctl"><input id="set-stall-minutes" name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"></div>
-          </div>
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-bypass">${esc(bypassCopy.title)}</label>
-              ${bypassCopy.hint ? `<small>${esc(bypassCopy.hint)}</small>` : ""}
-            </div>
-            <div class="set-row-ctl"><input id="set-bypass" type="checkbox" switch class="set-switch" name="bypass" ${s.ask_permissions ? "" : "checked"}></div>
-          </div>
-          <div class="set-row">
-            <div class="set-row-copy">
-              <label class="set-row-label" for="set-paused">${esc(pausedCopy.title)}</label>
-              ${pausedCopy.hint ? `<small>${esc(pausedCopy.hint)}</small>` : ""}
-            </div>
-            <div class="set-row-ctl"><input id="set-paused" type="checkbox" switch class="set-switch" name="paused" ${s.paused ? "checked" : ""}></div>
-          </div>
+        <div class="set-grid">
+          <label>${esc(tx("set.replyChars", "聊天回复长度"))}<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small></label>
+          <label>${esc(tx("set.stallMins", "多久没进展算卡住"))}<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small></label>
         </div>
+        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"))}</label>
+        <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> ${esc(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"))}</label>
       </section>
-      <p class="panel-intro set-prefs-note">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
+      <p class="panel-intro">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
     </form>`;
   }
 
@@ -29860,18 +29965,19 @@
       recommendedFoldOpen = !!d.open;
       return;
     }
-    if (d.id === "mem-done-fold" || d.classList.contains("mem-done")) {
-      memDoneFoldOpen = !!d.open;
-      if (d.open && d.hasAttribute("data-done-lazy")) {
-        loadMoreDoneMemory(d, { reset: true });
-      }
-      return;
-    }
-    if (d.id === "mem-msg-fold") {
-      memMsgFoldOpen = !!d.open;
+    if (d.id === "routine-proactive-extra") {
+      proactiveExtraOpen = !!d.open;
       return;
     }
     if (!d.open) return;
+    if (d.classList.contains("mem-done") && d.hasAttribute("data-done-lazy")) {
+      loadMoreDoneMemory(d, { reset: true });
+      return;
+    }
+    if (d.classList.contains("mem-fold")) {
+      hydrateMemoryFold(d);
+      return;
+    }
     if (d.hasAttribute("data-ended-timers") && d.hasAttribute("data-ended-lazy")) {
       loadMoreEndedTimers(d, { reset: true });
       return;
@@ -29885,10 +29991,15 @@
     e.preventDefault();
     const f = e.target;
     try {
-      if (f.id === "mem-reader-edit-form" || f.classList.contains("mem-edit")) {
-        const path = f.dataset?.path || f.closest?.("[data-path]")?.dataset?.path || memSelectedPath;
-        const text = f.text?.value ?? f.querySelector?.("textarea")?.value ?? "";
-        if (path) await saveMemoryReader(path, text, f);
+      if (f.classList.contains("mem-edit")) {
+        const path = f.closest("[data-path]").dataset.path;
+        const text = f.text.value;
+        await api("/api/super/memory", { body: { path, text } });
+        memFileCache.set(path, { text, size: new Blob([text]).size, mod: new Date().toISOString(), preview: memFirstLine(text, "") });
+        memEditing = false;
+        $("#auto-body")._memSig = "";
+        toast(tx("common.saved", "已保存"));
+        loadAuto();
       } else if (f.id === "settings-form") {
         f._autoSave?.flush();
       }
@@ -29903,6 +30014,7 @@
       }
       recommendedDraft = recommendedReadDraft(recRoot);
       syncRecommendedSummaryMeta(recRoot);
+      syncProactiveMeta(recRoot);
       scheduleRecommendedSave();
       return;
     }
@@ -29923,6 +30035,16 @@
     }
   });
 
+  // Debounced auto-save when typing custom proactive check-in prompt copy.
+  $("#auto-body").addEventListener("input", (e) => {
+    if (e.target?.name !== "proactive_checkin_prompt") return;
+    const recRoot = e.target.closest?.("#tm-recommended");
+    if (!recRoot) return;
+    recommendedDraft = recommendedReadDraft(recRoot);
+    syncProactiveMeta(recRoot);
+    scheduleRecommendedSave(600);
+  });
+
   // Empty time fields fall back to the routine's default clock and persist,
   // mirroring the old Settings routine clock blur behavior.
   $("#auto-body").addEventListener("focusout", (e) => {
@@ -29933,6 +30055,7 @@
     if (!el.value) {
       el.value = RECOMMENDED_TIME_FALLBACK[el.name] || "09:00";
       recommendedDraft = recommendedReadDraft(root);
+      syncProactiveMeta(root);
       scheduleRecommendedSave();
     }
   });
@@ -30007,7 +30130,7 @@
       const ov = peerOverviewState(list);
       const card = t.closest(".peer-ov-card");
       const ul = card?.querySelector(".peer-ov-list");
-      if (ul) ul.innerHTML = peerOverviewRowsHTML(ov.shown, peerCardSummary(pr));
+      if (ul) { ul.innerHTML = peerOverviewRowsHTML(ov.shown, peerCardSummary(pr)); gmIn(ul, "is-gm-swap"); }
       if (!ov.canCollapse) {
         t.remove();
       } else {
@@ -30015,6 +30138,10 @@
         const lbl = t.querySelector(".peer-ov-toggle-txt");
         if (lbl) lbl.textContent = peerOverviewToggleLabel(ov.expanded, ov.hiddenCount);
       }
+      return;
+    }
+    if (t.dataset.peerOvRepairCmd) {
+      copyMyPeerInviteForRepair(t.dataset.peerName || "", t, null, { mode: "command" });
       return;
     }
     if (t.dataset.peerOvRepair) {
@@ -30032,7 +30159,7 @@
     if (t.hasAttribute("data-peer-global-toggle")) {
       e.stopPropagation();
       const next = t.getAttribute("aria-checked") !== "true";
-      t.disabled = true;
+      gmSw(t, next, 1);
       try {
         const resp = await api("/api/super/peers/settings", { body: { enabled: next } });
         toast(next ? tx("peer.globalEnabledToast", "已开启狗友收件箱") : tx("peer.globalPausedToast", "已暂停接收全部狗友来信"));
@@ -30042,7 +30169,7 @@
         if (next && resp?.name_auto === true) {
           openPeerModal("card", { focusName: true, refresh: true });
         }
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.dataset.intOpen) {
@@ -30059,19 +30186,21 @@
         toast(tx("int.needConfigFirst", "请先完成必要配置再开启"));
         return;
       }
-      t.disabled = true;
+      const next = !item.enabled;
+      gmSw(t, next, 1);
       try {
-        await api(`/api/super/integrations/${encodeURIComponent(kind)}`, { body: { enabled: !item.enabled } });
-        toast(!item.enabled ? tx("int.enabledToast", "已开启 {name}", { name: locInt(item.name) }) : tx("int.pausedToast", "已暂停 {name}", { name: locInt(item.name) }));
+        await api(`/api/super/integrations/${encodeURIComponent(kind)}`, { body: { enabled: next } });
+        toast(next ? tx("int.enabledToast", "已开启 {name}", { name: locInt(item.name) }) : tx("int.pausedToast", "已暂停 {name}", { name: locInt(item.name) }));
         await loadAuto();
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.hasAttribute("data-int-adv-save")) {
       const url = ($("#int-adv-webhook")?.value || "").trim();
       try {
-        const cur = await api("/api/super/settings");
-        await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_webhook: url } } });
+        const cur = await fetchSettingsCached();
+        const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_webhook: url } } });
+        cacheSettingsData(res, true);
         toast(url ? tx("int.advWebhookSaved", "已保存通用单向推送地址") : tx("int.advWebhookCleared", "已清空通用单向推送地址"));
         loadAuto();
       } catch (err) { toast(err.message, "attn"); }
@@ -30090,24 +30219,26 @@
     }
     if (t.hasAttribute("data-int-adv-lark")) {
       const next = t.getAttribute("aria-checked") !== "true";
-      t.disabled = true;
+      gmSw(t, next, 1);
       try {
-        const cur = await api("/api/super/settings");
-        await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_lark: next } } });
+        const cur = await fetchSettingsCached();
+        const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_lark: next } } });
+        cacheSettingsData(res, true);
         toast(next ? tx("int.advLarkOn", "已开启本机 lark-cli 兜底提醒") : tx("int.advLarkOff", "已关闭本机 lark-cli 兜底提醒"));
         await loadAuto();
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.hasAttribute("data-int-adv-always")) {
       const next = t.getAttribute("aria-checked") !== "true";
-      t.disabled = true;
+      gmSw(t, next, 1);
       try {
-        const cur = await api("/api/super/settings");
-        await api("/api/super/settings", { body: { settings: { ...cur.settings, always_notify: next } } });
+        const cur = await fetchSettingsCached();
+        const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, always_notify: next } } });
+        cacheSettingsData(res, true);
         toast(next ? tx("int.advAlwaysOn", "已开启始终推送") : tx("int.advAlwaysOff", "已关闭始终推送"));
         await loadAuto();
-      } catch (err) { toast(err.message, "attn"); t.disabled = false; }
+      } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
       return;
     }
     if (t.dataset.unsubWorker && t.dataset.unsubThread) {
@@ -30133,28 +30264,134 @@
       t.classList.toggle("is-open", inboxRoutesOpen);
       t.setAttribute("aria-expanded", inboxRoutesOpen ? "true" : "false");
       const panel = $("#auto-body")?.querySelector?.("#inbox-routes-panel");
-      if (panel) panel.hidden = !inboxRoutesOpen;
+      if (panel) { panel.hidden = !inboxRoutesOpen; if (inboxRoutesOpen) gmIn(panel); }
       return;
     }
     if (t.dataset.inboxPickThread) {
       selectInboxThread(t.dataset.inboxPickThread);
       return;
     }
-    if (t.dataset.openPath) {
-      openMemoryReader(t.dataset.openPath, { edit: t.dataset.openEdit === "1" });
-      return;
-    }
-    if (t.dataset.act === "mem-dream-jump") {
-      const latest = (memData?.dreams || [])[0];
-      if (latest) openMemoryReader("dreams/" + latest.name);
-      return;
-    }
-    if (t.dataset.act === "mem-start-edit" || t.dataset.act === "mem-cancel-edit" || t.dataset.act === "mem-close-reader") {
-      handleMemoryReaderAction(t.dataset.act);
+    if (t.dataset.openFile) {
+      openFile(t.dataset.openFile);
       return;
     }
     if (t.dataset.act === "mem-search-clear") {
       setMemoryQuery("", { syncInput: true, focus: true });
+      return;
+    }
+    if (t.dataset.act === "dream-sum-toggle") {
+      memDreamExpanded = !memDreamExpanded;
+      if (memData) renderMemoryView($("#auto-body"), memData, { preserveOpen: true });
+      return;
+    }
+    if (t.dataset.act === "mem-ins-edit") {
+      const box = t.closest("[data-path]");
+      if (!box) return;
+      const path = box.dataset.path || "instructions.md";
+      const file = resolveCachedMemFile(path, "file");
+      clearMemInsUndo();
+      box.open = true;
+      memEditing = true;
+      const form = ensureMemoryEditForm(box, file?.text || "");
+      if (form) { form.hidden = false; gmIn(form); }
+      const viewEl = box.querySelector("[data-view]");
+      if (viewEl) viewEl.hidden = true;
+      const toolsEl = box.querySelector(".mem-tools");
+      if (toolsEl) toolsEl.hidden = true;
+      const ta = form?.querySelector("textarea") || box.querySelector("textarea");
+      if (ta) {
+        const sLine = Number(t.dataset.line);
+        const eLine = Number(t.dataset.endLine ?? t.dataset.line);
+        ta.focus();
+        if (Number.isInteger(sLine) && sLine >= 0) {
+          const { start, end } = lineRangeOffsets(ta.value, sLine, Number.isInteger(eLine) ? eLine : sLine);
+          ta.setSelectionRange?.(start, end);
+          const lineH = parseFloat(getComputedStyle(ta).lineHeight) || 21;
+          ta.scrollTop = Math.max(0, (sLine - 3) * lineH);
+        }
+      }
+      return;
+    }
+    if (t.dataset.act === "mem-ins-del") {
+      const box = t.closest("[data-path]");
+      const path = box?.dataset.path || "instructions.md";
+      const file = (memData?.files || []).find((x) => x.name === path);
+      if (!file) return;
+      const sLine = Number(t.dataset.line);
+      const eLine = Number(t.dataset.endLine ?? t.dataset.line);
+      const prevText = file.text || "";
+      const nextText = removeInstructionLines(prevText, sLine, eLine);
+      if (nextText === prevText) return;
+      const rowText = (t.closest(".mem-ins-item")?.querySelector(".mem-ins-text")?.textContent || "").trim();
+      const label = rowText.length > 26 ? rowText.slice(0, 26) + "…" : (rowText || tx("mem.insInferredFallback", "该条推断"));
+      t.disabled = true;
+      try {
+        await api("/api/super/memory", { body: { path, text: nextText } });
+        clearMemInsUndo();
+        memInsUndo = {
+          prevText,
+          label,
+          timer: setTimeout(() => {
+            memInsUndo = null;
+            if (view === "auto" && autoTab === "memory" && !memEditing && memData) {
+              renderMemoryView($("#auto-body"), memData, { preserveOpen: true });
+            }
+          }, 12000),
+        };
+        file.text = nextText;
+        $("#auto-body")._memSig = "";
+        toast(tx("common.deletedAndSaved", "已删掉并保存"));
+        await loadAuto();
+      } catch (err) {
+        t.disabled = false;
+        toast(err.message, "attn");
+      }
+      return;
+    }
+    if (t.dataset.act === "mem-ins-undo") {
+      if (!memInsUndo) return;
+      const prevText = memInsUndo.prevText;
+      t.disabled = true;
+      try {
+        await api("/api/super/memory", { body: { path: "instructions.md", text: prevText } });
+        clearMemInsUndo();
+        $("#auto-body")._memSig = "";
+        toast(tx("common.restored", "已恢复"));
+        await loadAuto();
+      } catch (err) {
+        t.disabled = false;
+        toast(err.message, "attn");
+      }
+      return;
+    }
+    if (t.dataset.act === "mem-edit" || t.dataset.act === "mem-cancel") {
+      const box = t.closest("[data-path]");
+      if (!box) return;
+      memEditing = t.dataset.act === "mem-edit";
+      if (memEditing) {
+        clearMemInsUndo();
+        const path = box.dataset.path;
+        let file = resolveCachedMemFile(path, "file");
+        if (!file || file.summary_only) {
+          try { file = await ensureMemFileText(path, "file"); } catch (err) { memEditing = false; toast(err.message, "attn"); return; }
+        }
+        const form = ensureMemoryEditForm(box, file?.text || "");
+        if (form) { form.hidden = false; gmIn(form); }
+        const viewEl = box.querySelector("[data-view]");
+        if (viewEl) viewEl.hidden = true;
+        const toolsEl = box.querySelector(".mem-tools");
+        if (toolsEl) toolsEl.hidden = true;
+        form?.querySelector("textarea")?.focus();
+      } else {
+        const form = box.querySelector(".mem-edit");
+        if (form) form.hidden = true;
+        const viewEl = box.querySelector("[data-view]");
+        if (viewEl) { viewEl.hidden = false; gmIn(viewEl); }
+        const toolsEl = box.querySelector(".mem-tools");
+        if (toolsEl) toolsEl.hidden = false;
+        $("#auto-body")._memSig = "";
+        loadAuto();
+      }
       return;
     }
     if (t.dataset.act === "timer-open") {
@@ -30162,7 +30399,7 @@
       return;
     }
     if (t.dataset.act === "dream-now") {
-      t.disabled = true; t.textContent = tx("mem.organizingBtn", "整理中…");
+      t.disabled = true; t.textContent = tx("mem.dreamStarting", "开始中…");
       try { await api("/api/super/dream", { body: {} }); toast(tx("mem.dreamStartedToast", "Collie 去做梦了")); }
       catch (err) { toast(err.message, "attn"); }
       loadAuto();
@@ -30513,7 +30750,9 @@
     }
     return best;
   };
+  let _histFetchSeq = 0;
   async function loadHistory() {
+    const mySeq = ++_histFetchSeq;
     let nextHist;
     try {
       const r = await api("/api/history");
@@ -30521,6 +30760,7 @@
       nextHist = r.sessions;
     } catch { return; }
     nextHist = nextHist.concat(...await fromHubs("/api/history", "hist"));
+    if (mySeq !== _histFetchSeq) return;
     const sig = sessionListSig(nextHist);
     const now = Date.now();
     const changed = sig !== _lastHistSig;
@@ -30533,7 +30773,10 @@
     if (changed && view === "collie") renderSuper();
     if (changed && activeWorkerKey && !wdPaneId) {
       syncWorkerDrawerMeta();
-      if (!wdThreadEl?._msgs && resolveWorkerContext().past) openWorkerDrawerStream({ preserve: true });
+      const curCtx = resolveWorkerContext();
+      const target = curCtx.transcriptTarget || curCtx.past;
+      const sameInflight = !!(wdThreadEl?._awaitingLoad && wdThreadEl?._loadingTranscriptSession && target?.session && wdThreadEl._loadingTranscriptSession === target.session);
+      if (!wdThreadEl?._msgs && target && !sameInflight) openWorkerDrawerStream({ preserve: true });
     }
     if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
   }
@@ -30622,12 +30865,6 @@
     goBack(true);
   });
   const extName = (e) => e.title || (e.cwd ? e.cwd.split("/").filter(Boolean).pop() : "") || KIND_LABEL[e.kind] || e.kind;
-  // The sidebar, by what you need: what is going on now (herdr agents, yours
-  // and Collie's, and other apps' running sessions), then what you did lately
-  // (other apps' resting conversations and ended herdr sessions, merged).
-  // Which computer something is on is a detail on its row.
-  // Plan A: Recent default page size is RECENT_PLAN_A_N (3, defined near the
-  // herd helpers); LIVE_N keeps the 8-row 工作中 paging contract.
   function splitSearchTerms(q) {
     return [...new Set(String(q || "").trim().split(/\s+/).filter(Boolean))];
   }
@@ -30927,7 +31164,27 @@
   }
   let recentFindOpen = false;
   let recentFindQuery = "";
+  let recentGroupOpen = store.get("recentGroupOpen", true) !== false;
+  function syncRecentGroupOpen() {
+    const toggleBtn = $("#recent-toggle");
+    const listEl = $("#recent-list");
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(recentGroupOpen));
+    if (listEl) listEl.hidden = !(recentGroupOpen || recentFindOpen);
+  }
+  function setRecentGroupOpen(next, opts = {}) {
+    const open = !!next;
+    const changed = open !== recentGroupOpen;
+    const snap = opts.animate && changed ? gmSnap([$("#shell-group")]) : null;
+    recentGroupOpen = open;
+    if (opts.persist) store.set("recentGroupOpen", recentGroupOpen);
+    syncRecentGroupOpen();
+    if (opts.animate && changed) {
+      if (recentGroupOpen || recentFindOpen) gmIn($("#recent-list"), "is-gm-item-in", 1);
+      gmFlip(snap, $(".side-scroll"));
+    }
+  }
   function syncRecentFindUI() {
+    syncRecentGroupOpen();
     const titleEl = $("#recent-title");
     const findBtn = $("#recent-find-btn");
     const inlineEl = $("#recent-inline");
@@ -30970,9 +31227,15 @@
     if (opts.refocusBtn) $("#recent-find-btn")?.focus({ preventScroll: true });
   }
   {
+    const toggleBtn = $("#recent-toggle");
     const findBtn = $("#recent-find-btn");
     const findInput = $("#recent-find-input");
     const findClear = $("#recent-find-clear");
+    toggleBtn?.addEventListener("click", (e) => {
+      e.preventDefault();
+      setRecentGroupOpen(!recentGroupOpen, { persist: true, animate: true });
+    });
+    syncRecentGroupOpen();
     findBtn?.addEventListener("click", (e) => {
       e.preventDefault();
       openRecentFind();
@@ -31076,35 +31339,21 @@
 
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
     const visibleExt = ext.filter((e) => !isCollieExternal(e));
-    // 进行中: what is running or has just finished (needs-you rows are already
-    // above). Another app's session that is only open (kept alive in the
-    // background, nothing running) is listed under 最近 by its time, its dot
-    // saying it is still open.
     const going = (e) => e.live && e.status !== "idle" && e.status !== "unknown";
-    // Plan A: blocked / needs-confirmation panes are pinned to the very top of
-    // 工作中 (among themselves they keep compareLiveSession creation order);
-    // every other row keeps the hard-won stable slot order below.
     const blockedPanes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
     const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked");
     const live = [...panes, ...visibleExt.filter(going)].sort(compareLiveSession);
-    const blockedCount = blockedPanes.length;
+    const totalLive = live.length + blockedPanes.length;
     const busy = live.filter((s) => LIVE_BUSY_STATUS.has(s.pane_id ? effectiveAgentStatus(s) : s.status)).length;
-    let liveCountText = !live.length
+    const liveCountText = !totalLive
       ? ""
-      : busy === live.length
-        ? tx("side.liveAllRunning", "{n} 个在跑", { n: live.length })
+      : busy === totalLive
+        ? tx("side.liveAllRunning", "{n} 个在跑", { n: totalLive })
       : busy > 0
-        ? tx("side.liveBusyRatio", "{busy}/{total} 在跑", { busy, total: live.length })
-          : `${live.length}`;
-    if (blockedCount > 0) {
-      const blockedTxt = tx("side.liveBlockedCount", "{n} 等你", { n: blockedCount });
-      liveCountText = liveCountText ? `${liveCountText} · ${blockedTxt}` : blockedTxt;
-    }
+        ? tx("side.liveBusyRatio", "{busy}/{total} 在跑", { busy, total: totalLive })
+          : `${totalLive}`;
     setText($("#live-count"), liveCountText);
 
-    // A deep link may resolve after the first poll: if the target session sits
-    // past the initial 8 items (or the section was collapsed), expand once so
-    // the active item is immediately visible, then let the viewer toggle freely.
     const liveId = (s) => (s.pane_id ? s.pane_id : s.id);
     if (liveRevealTarget) {
       const idx = live.findIndex((s) => liveId(s) === liveRevealTarget);
@@ -31142,7 +31391,8 @@
       const emptyHtml = `<li class="empty-hint">${esc(tx("side.liveEmpty", "没有在跑的会话。点右上角 + 新建，或让 Collie 派一个。"))}</li>`;
       liveItems.push({ key: "__live_empty__", sig: emptyHtml, html: emptyHtml });
     }
-    patchKeyedList($("#live-list"), liveItems);
+    const recGrp = $("#recent-group"), grpB = gmSnap([recGrp, $("#shell-group")]), wasHid = !!recGrp?.hidden;
+    patchKeyedList($("#live-list"), liveItems, 2);
     // While the user is parked on a pane, its completion signature is viewed:
     // a task that finishes in front of them settles straight into 已读完工.
     markActiveHerdSeen();
@@ -31177,7 +31427,7 @@
         const html = `<a class="sr-agent" role="listitem" href="#/x/${encodeURIComponent(s.id)}" title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(st)}" aria-hidden="true"></span></a>`;
         return { key: "rx:" + s.id, sig: html, html };
       });
-      patchKeyedList(railLiveEl, railSpecs);
+      patchKeyedList(railLiveEl, railSpecs, 1, $(".sr-mid"));
     }
 
     // 最近: newest first; Collie's own sessions (including stopped worker disk
@@ -31237,10 +31487,6 @@
         recentCntEl.hidden = true;
         recentCntEl.textContent = "";
       }
-      // Plan A: Recent defaults to 3 rows; the light 「展开更多（N）」 button
-      // expands to the full list and the choice persists via the extAll store
-      // key. Keyed in-place patching keeps .side-scroll untouched — no scroll
-      // jump or forced reflow.
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
       const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
       if (cur) shown = [...shown, cur];
@@ -31255,7 +31501,13 @@
         recentSpecs.push({ key: "__recent_more__", sig: moreHtml, html: moreHtml });
       }
     }
-    patchKeyedList($("#recent-list"), recentSpecs);
+    patchKeyedList($("#recent-list"), recentSpecs, 3);
+    const lf = $("#live-list")._kF, rf = $("#recent-list")._kF;
+    if (lf || rf || (grpB.size && wasHid !== !!recGrp?.hidden)) {
+      const fl = [...grpB, ...(lf || [])];
+      if (rf) for (const [e, t] of rf) fl.push([e, t, recGrp]);
+      gmFlip(fl, $(".side-scroll"));
+    }
     syncSideActive({ skipBadge: true });
   }
   // Look up the open session again in a moment (a few times at most).
@@ -31428,7 +31680,7 @@
   function closeExt() { extStream?.close(); extStream = null; }
   const handleSideWorkerClick = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
-    if (ev.target.closest(".item-th-btn")) return;
+    if (ev.target.closest(".item-th-btn, .item-close-btn")) return;
     const item = ev.target.closest("a.item[data-side-worker]");
     if (!item) return;
     ev.preventDefault();
@@ -31442,6 +31694,17 @@
     openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
   };
   $("#live-list").addEventListener("click", (ev) => {
+    const closeBtn = ev.target.closest(".item-close-btn");
+    if (closeBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void closeLiveSession({
+        paneId: closeBtn.dataset.sideClosePane || "",
+        worker: closeBtn.dataset.sideCloseWorker || "",
+        workspaceId: closeBtn.dataset.sideCloseWs || "",
+      });
+      return;
+    }
     if (ev.target.closest("[data-act=live-more]")) {
       ev.preventDefault();
       liveRevealTarget = null;
@@ -31912,9 +32175,6 @@
   let pairing = { browser: null, machine: null }; // {code, expires}
   let devPayload = null; // last /api/devices payload, for rename cell defaults
 
-  // Inline rename state for the Devices page: exactly one editor at a time.
-  // key = "<kind>:<id>" with kind "hub" (this hub's own computer, id ""),
-  // "machine" (a paired collie node) or "device" (browser/phone).
   const devRename = { key: "", draft: "", busy: false, timer: 0 };
   const DEV_RENAME_PENCIL_SVG = `<svg class="dev-rename-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const devRenameKey = (kind, id) => kind + ":" + (id || "");
@@ -31934,9 +32194,6 @@
     const info = devRowInfo(kind, id);
     return String(info.alias || "").trim() || info.name || "";
   }
-  // Name cell for a computer / browser row: the name itself is a quiet
-  // inline-rename trigger (pencil appears on hover / focus / coarse pointers),
-  // swapping to a borderless input while editing. Empty input clears the alias.
   function devNameCellHTML(kind, id, name, alias) {
     const key = devRenameKey(kind, id);
     const raw = String(name || "");
@@ -32074,12 +32331,6 @@
     return r;
   }
 
-  // Pair codes are one-time server state. The code shown on this page can be
-  // consumed while the tab sits open — by the `collie node --pair-only` step
-  // of the install command, or by a second browser pasting the link. Without a
-  // status check the stale code stays on screen (command, link, QR, copy)
-  // until the 10-minute client expiry, and the next person pastes a dead code
-  // into the login gate. Reconcile every poll and rotate automatically.
   const pairFlash = { browser: "", machine: "" }; // transient inline status line
   const pairFlashTimer = { browser: 0, machine: 0 };
   const pairRecon = { browser: null, machine: null }; // in-flight dedupe
@@ -32096,10 +32347,6 @@
     }
   }
 
-  // Ask the server for the current lifecycle of the code we hold for `kind`.
-  // Used/expired/unknown → mint a fresh code and surface a flash line. Network
-  // or old-hub failures keep the current code (the existing expiry path still
-  // rotates it). Returns the pairing entry to render.
   async function reconcilePairKind(kind) {
     const cur = pairing[kind];
     if (!cur || !cur.code) return cur;
@@ -32536,10 +32783,6 @@
     }
     const addrs = r.addresses || [];
     if (!addrs.includes(devAddr)) devAddr = addrs[0] || location.origin;
-    // Sync one-time code lifecycle with the server before deriving any command,
-    // link or QR: a code consumed by the node installer (or a second browser)
-    // is detected on this tick and replaced, so the render below only ever
-    // shows a code the server still accepts.
     await Promise.all([reconcilePairKind("browser"), reconcilePairKind("machine")]);
     const fresh = (k) => pairing[k] && pairing[k].expires - Date.now() > 15000;
     if (!fresh("browser")) await newCode("browser").catch(() => {});
@@ -32652,9 +32895,6 @@
   $("#devices-body").addEventListener("change", (e) => {
     if (e.target.id === "dev-addr") { devAddr = e.target.value; store.set("pairAddr", devAddr); e.target.blur(); loadDevices(); }
   });
-  // Adding another hub: its phone link carries a one-time pairing code; trade
-  // it for a token of its own (the cookie that link would set can't be used
-  // from this page) and keep the token here, for every browser of this hub.
   $("#devices-body").addEventListener("submit", async (e) => {
     if (e.target.id !== "add-hub") return;
     e.preventDefault();
@@ -32753,9 +32993,6 @@
         await loadHubs(); loadExternal(); loadHistory(); loadDevices();
       }
       else if (b.dataset.delDev) {
-        // If this row's rename editor is open (the remove click blurred it and
-        // armed the 80ms commit), drop that pending edit: the device is going
-        // away and a late rename would 404 into a noisy error toast.
         const rk = devRename.key ? devRenameParseKey(devRename.key) : null;
         if (rk && rk.id === b.dataset.delDev) {
           clearTimeout(devRename.timer);
@@ -32771,11 +33008,6 @@
     } catch (err) { toast(err.message, "attn"); }
   });
 
-  // Inline device rename events are delegated on the stable #devices-body so
-  // the 5s poll's innerHTML repaints never leave stale per-input listeners.
-  // Enter/submit saves, Escape cancels, blur arms an 80ms delayed commit so a
-  // click on another row's trigger lands first and flushes deterministically
-  // (the blur race the peer rename once hit).
   $("#devices-body").addEventListener("submit", async (e) => {
     const form = e.target.closest?.("[data-dev-rename-form]");
     if (!form) return;
@@ -33407,9 +33639,6 @@
       selectionBackground: "rgba(127,127,127,.3)",
     };
   }
-  // The pane keeps its own width (herdr can't resize it for us), so a phone
-  // can't fit 120 columns legibly: there it shows the screen at a readable
-  // size and scrolls sideways, or, with 全览, the whole width at once.
   const narrowScreen = matchMedia("(max-width: 760px)");
   narrowScreen.addEventListener?.("change", () => {
     if (view !== "collie") return;
@@ -33572,10 +33801,6 @@
     term?.blur();
   }
 
-  // Compute minimal ANSI stream delta between consecutive `pane.read(recent, ansi, 500)` frames
-  // while keeping xterm sized to the visible viewport (`visRows`) with native scrollback.
-  // Each emitted frame hides the cursor during mutation (`\x1b[?25l`) and explicitly restores
-  // cursor placement and visibility (`\x1b[?25h`) at frame end without flicker.
   function computeScreenDelta(prevLines, lines, visRows, cols = 120, cursor = null, prevCursorOffBottom = false) {
     const N = lines.length;
     if (!prevLines || !prevLines.length) {
@@ -33859,27 +34084,56 @@
     th.innerHTML = "";
     clearDetailLive();
     cancelThreadScrollPin(th);
-    clearTimeout(th._autoLoadEarlierTimer);
-    th._autoLoadEarlierTimer = 0;
+    clearEarlierLoadTimers(th);
+    th._hasInitialTaskAtTop = false;
     th._earlierIdentity = "";
     th._pendingReconnectAnchor = null;
-    th._sig = ""; th._dataSigAll = ""; th._msgs = null; th._blocks = null; th._turnIds = null; th._turnDataSigs = null; th._turnContentKeys = null; th._tlState = null; th._hasRunningStep = false; th._older = null; th._restore = null; th._expandedPromptKeys = null; th._openCompactKeys = null; showRaw = false;
+    const keepTl = opts?.preserveTlState ? th._tlState : null;
+    clearTimeout(th._chunkTimer);
+    th._chunkTimer = 0;
+    th._chunking = false;
+    th._backfilling = false;
+    th._startBackfill = null;
+    th._fillViewportTail = null;
+    th._chunkState = null;
+    th._renderedCacheKey = "";
+    th._rawMsgsSig = "";
+    th._tailCacheKey = "";
+    th._tailRawSig = "";
+    th._sig = ""; th._dataSigAll = ""; th._msgs = null; th._blocks = null; th._turnIds = null; th._turnDataSigs = null; th._turnContentKeys = null; th._tlState = keepTl; th._hasRunningStep = false; th._lastLiveWorking = undefined; th._lastLiveWaiting = undefined; th._older = null; th._restore = null; th._expandedPromptKeys = null; th._openCompactKeys = null; showRaw = false;
   }
   function openChat(id, restore = null) {
     if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = 0; }
     if (stream) { try { stream.close(); } catch {} stream = null; }
+    const cacheKey = "p:" + id;
     const es = openES(paneURL(id, "chat"));
     stream = es;
     attachPaneStreamRecovery(es, id, "chat");
     const alive = () => id === current && curMode() === "chat" && stream === es;
-    es.addEventListener("reset", () => alive() && resetChat({ preserveBriefPref: true }));
     const th = $("#thread");
+    let receivedPatch = false;
+    es.addEventListener("reset", () => {
+      if (!alive()) return;
+      if (!receivedPatch && ((th._renderedCacheKey === cacheKey && !!(th._blocks || th._sig)) || (th._tailCacheKey === cacheKey && !!th._chunking))) {
+        th._msgs = null;
+        th._base = undefined;
+        th._older = null;
+        th._olderEarlier = 0;
+        return;
+      }
+      resetChat({ preserveBriefPref: true, preserveTlState: true });
+    });
     clearStartupFallback(th);
-    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c, "p:" + id);
+    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c, cacheKey);
     th._restore = restore && !restore.atBottom ? restore : null;
-    th._redraw = () => alive() && drawThread(threadMsgs(th));
-    if (!th._msgs) primeThread(th, "p:" + id);
-    const showPane = (msgs) => { keepThread("p:" + id, msgs); drawThread(msgs); };
+    th._redraw = () => alive() && drawThread(threadMsgs(th), th, undefined, { cacheKey });
+    if (!th._msgs && !(th._renderedCacheKey === cacheKey && th._sig)) primeThread(th, cacheKey);
+    const showPane = (msgs) => {
+      keepThread(cacheKey, msgs);
+      keepThreadPlan(cacheKey, th._serverPlan || null);
+      drawThread(msgs, th, undefined, { cacheKey });
+      if (!th._chunking) th._renderedCacheKey = cacheKey;
+    };
     let metaShell = false;
     es.addEventListener("meta", (e) => {
       if (!alive()) return;
@@ -33912,8 +34166,16 @@
         }
       }
     });
-    es.addEventListener("patch", (e) => alive() && showPane(applyPatch(th, JSON.parse(e.data))));
-    es.addEventListener("messages", (e) => alive() && drawThread(JSON.parse(e.data))); // an older computer
+    es.addEventListener("patch", (e) => {
+      if (!alive()) return;
+      receivedPatch = true;
+      showPane(applyPatch(th, JSON.parse(e.data)));
+    });
+    es.addEventListener("messages", (e) => {
+      if (!alive()) return;
+      receivedPatch = true;
+      showPane(JSON.parse(e.data));
+    }); // an older computer
     es.addEventListener("log", (e) => alive() && drawFallback(JSON.parse(e.data).text, { isAlive: alive, paneId: id, metaShell }));
     es.addEventListener("live", (e) => alive() && drawLive(JSON.parse(e.data)));
     es.addEventListener("gone", () => { if (!alive()) return; clearStartupFallback(th); clearDetailLive(); $("#gone").hidden = false; closeStream(); });
@@ -33922,11 +34184,6 @@
   const scroller = (el) => el.closest(".viewer.chatbg") || el;
   const nearBottom = (el) => { const s = scroller(el); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
 
-  // Bounded scroll reconciler shared by both history-prepend anchoring ("anchor")
-  // and worker open/switch/follow bottom pinning ("bottom"). Re-aligns across
-  // rAF×2 + bounded delays (120/240/360/600/1000ms) and after drawThread /
-  // hydrateRichContent / media loads, and yields control immediately on any
-  // real user scroll or input gesture (Safari/WebKit + 390px compatible).
   const THREAD_PIN_DELAYS = [120, 240, 360, 600, 1000];
   const THREAD_PIN_SMOOTH_DELAYS = [260, 420, 700, 1000];
   const activeThreadScrollPins = new Set();
@@ -34375,14 +34632,14 @@
     }
   }
   function scheduleAutoLoadEarlier(el) {
-    if (!el || el._autoLoadEarlierTimer || !el._earlierURL || el._loadingEarlier || el._earlierFailed || earlierCursor(el) <= 0) return;
+    if (!el || el._autoLoadEarlierTimer || el._hasInitialTaskAtTop || !el._earlierURL || el._loadingEarlier || el._earlierFailed || earlierCursor(el) <= 0) return;
     const s = scroller(el);
     if (!s || s.scrollHeight > s.clientHeight + 100) return;
     const gen = el._earlierGen || 0;
     el._autoLoadEarlierTimer = setTimeout(() => {
       el._autoLoadEarlierTimer = 0;
       if ((el._earlierGen || 0) !== gen) return;
-      if (!el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) loadEarlier(el);
+      if (!el._hasInitialTaskAtTop && !el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) loadEarlier(el, { auto: true });
     });
   }
 
@@ -34429,9 +34686,6 @@
     return true;
   }
 
-  // A stream sends {base, from, msgs}: the first (and every reconnect) has
-  // from === base and carries the whole view; later ones replace the
-  // messages from position `from` on, and `base` moves when old ones fall off.
   function applyPatch(el, p) {
     let list = el._msgs, base = el._base;
     if (!list || p.from === p.base || p.from < base || p.from > base + list.length) {
@@ -34482,8 +34736,29 @@
   // A thread's messages: the older ones loaded on request, then the live view.
   const threadMsgs = (el) => (el._older || []).concat(el._msgs || []);
   const earlierCursor = (el) => (el._older ? el._olderEarlier : el._liveEarlier) || 0;
-  function earlierRowHTML(state = "loading") {
-    const cls = state === "idle" ? " is-idle" : state === "leaving" ? " is-leaving" : " is-loading";
+  const WD_EARLIER_AUTO_DELAY_MS = 200;
+  const WD_EARLIER_MANUAL_DELAY_MS = 190;
+  const WD_EARLIER_MIN_VISIBLE_MS = 420;
+  const WD_EARLIER_LEAVE_MS = 300;
+  const WD_EARLIER_ENTER_MS = 440;
+  const WD_EARLIER_STAGGER_STEP_MS = 40;
+  const WD_EARLIER_STAGGER_MAX_MS = 160;
+  const WD_EARLIER_ANIM_CAP = 8;
+  function clearEarlierLoadTimers(el) {
+    if (!el) return;
+    clearTimeout(el._earlierLeaveTimer); el._earlierLeaveTimer = 0;
+    clearTimeout(el._earlierLoadingDelayTimer); el._earlierLoadingDelayTimer = 0;
+    clearTimeout(el._autoLoadEarlierTimer); el._autoLoadEarlierTimer = 0;
+    if (el._earlierDwellCancel) { const fn = el._earlierDwellCancel; el._earlierDwellCancel = null; fn(); }
+    el._earlierLoadingVisual = false;
+    el._earlierLoadingShownAt = 0;
+  }
+  function earlierRowHTML(state = "loading", opts = null) {
+    const cls = state === "idle"
+      ? " is-idle"
+      : state === "leaving"
+        ? " is-leaving"
+        : (" is-loading" + (opts?.ready ? " is-ready" : ""));
     const aria = state === "loading" ? ' aria-busy="true"' : ' aria-hidden="true"';
     return `<div class="earlier-row${cls}" role="status" aria-live="polite"${aria}><span class="earlier-dot" aria-hidden="true"><span class="earlier-dot-core"></span></span><span class="earlier-label">${esc(tx("common.loading", "加载中…"))}</span></div>`;
   }
@@ -34511,22 +34786,30 @@
   }
   function desiredEarlierRowState(el) {
     if (!el) return "none";
-    if (el._loadingEarlier) return "loading";
+    if (el._loadingEarlier) {
+      if (el._earlierLoadingDelayTimer && !el._earlierLoadingVisual) {
+        return (!el._hasInitialTaskAtTop && el._earlierURL && earlierCursor(el) > 0) ? "idle" : "none";
+      }
+      return "loading";
+    }
     if (el._earlierLeaving) return "leaving";
-    if (el._earlierURL && earlierCursor(el) > 0) return "idle";
     if (el._keepEmptyEarlierSlot) {
       const s = scroller(el);
       if (!s || s.scrollTop <= 80) return "leaving";
       el._keepEmptyEarlierSlot = false;
     }
+    if (el._hasInitialTaskAtTop) return "none";
+    if (el._earlierURL && earlierCursor(el) > 0) return "idle";
     return "none";
   }
-  function applyEarlierRowState(row, state) {
+  function applyEarlierRowState(row, state, opts = null) {
     if (!row) return;
-    row.classList?.toggle?.("is-loading", state === "loading");
+    const isLoading = state === "loading";
+    row.classList?.toggle?.("is-loading", isLoading);
+    row.classList?.toggle?.("is-ready", isLoading && !!opts?.ready);
     row.classList?.toggle?.("is-idle", state === "idle");
     row.classList?.toggle?.("is-leaving", state === "leaving");
-    if (state === "loading") {
+    if (isLoading) {
       row.setAttribute?.("aria-busy", "true");
       row.removeAttribute?.("aria-hidden");
     } else {
@@ -34537,8 +34820,9 @@
     const text = tx("common.loading", "加载中…");
     if (lbl && lbl.textContent !== text) lbl.textContent = text;
   }
-  function syncEarlierRow(el, state = desiredEarlierRowState(el)) {
+  function syncEarlierRow(el, state = desiredEarlierRowState(el), opts = null) {
     if (!el) return null;
+    const rowOpts = opts || (state === "loading" && el._earlierLoadingVisual ? { ready: true } : null);
     const existing = findEarlierRow(el);
     if (state === "none") {
       if (existing) existing.remove?.();
@@ -34548,19 +34832,42 @@
       if (existing !== el.firstElementChild && typeof el.insertBefore === "function") {
         el.insertBefore(existing, el.firstElementChild);
       }
-      applyEarlierRowState(existing, state);
+      applyEarlierRowState(existing, state, rowOpts);
       return existing;
     }
-    const nodes = parseHtmlNodes(earlierRowHTML(state));
+    const nodes = parseHtmlNodes(earlierRowHTML(state, rowOpts));
     if (nodes && nodes[0] && typeof el.insertBefore === "function") {
       el.insertBefore(nodes[0], el.firstElementChild || null);
       return nodes[0];
     }
     if (typeof el.insertAdjacentHTML === "function") {
-      el.insertAdjacentHTML("afterbegin", earlierRowHTML(state));
+      el.insertAdjacentHTML("afterbegin", earlierRowHTML(state, rowOpts));
       return findEarlierRow(el);
     }
     return null;
+  }
+  function syncEarlierRowPreservingScroll(el, state = desiredEarlierRowState(el), opts = null) {
+    if (!el) return null;
+    const existing = findEarlierRow(el);
+    const willInsert = !existing && state !== "none";
+    const willRemove = !!existing && state === "none";
+    if (opts?.skipSyncScroll || (!willInsert && !willRemove)) {
+      return syncEarlierRow(el, state, opts);
+    }
+    const scEl = scroller(el);
+    if (!scEl) return syncEarlierRow(el, state, opts);
+    const prevSH = scEl.scrollHeight;
+    const prevST = scEl.scrollTop;
+    const prevOA = scEl.style ? scEl.style.overflowAnchor : "";
+    if (scEl.style) scEl.style.overflowAnchor = "none";
+    const row = syncEarlierRow(el, state, opts);
+    const dh = scEl.scrollHeight - prevSH;
+    if (Math.abs(dh) > 0.5 && (prevST > 0 || (willInsert && dh > 0 && scEl.scrollHeight > scEl.clientHeight))) {
+      markProgrammaticScroll(80);
+      scEl.scrollTop = Math.max(0, prevST + dh);
+    }
+    if (scEl.style) scEl.style.overflowAnchor = prevOA;
+    return row;
   }
   function findNodeByAnchorKey(el, key) {
     if (!el || !key) return null;
@@ -34727,77 +35034,122 @@
     el._earlierIdentity = identityKey || "";
     el._older = null; el._olderEarlier = 0; el._liveEarlier = 0; el._earlierURL = url;
     el._loadingEarlier = false; el._earlierFailed = false; el._earlierLeaving = false;
+    el._earlierLoadingVisual = false; el._hasInitialTaskAtTop = false;
     el._keepEmptyEarlierSlot = false; el._animateEarlierPrepend = false; el._deferEarlierRowSync = false;
     el._pendingReconnectAnchor = null;
     el._mutatedPrependNodes = null;
     el._mutatedPrependTurnIds = null;
-    clearTimeout(el._earlierLeaveTimer); el._earlierLeaveTimer = 0;
-    clearTimeout(el._autoLoadEarlierTimer); el._autoLoadEarlierTimer = 0;
+    clearEarlierLoadTimers(el);
     cancelThreadScrollPin(el);
     el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
   }
 
   // Scrolled to the top of a conversation: fetch the page before the oldest
   // message shown, keeping the reader's place with 0px anchor drift.
-  async function loadEarlier(el) {
+  async function loadEarlier(el, opts = null) {
     if (!el || el._loadingEarlier || !el._earlierURL) return;
     const cursor = earlierCursor(el);
     if (!cursor) return;
     const gen = el._earlierGen || 0;
+    const isAuto = !!opts?.auto;
+    const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    const loadStartMs = nowMs();
     el._loadingEarlier = true;
     el._earlierLeaving = false;
     el._keepEmptyEarlierSlot = false;
-    clearTimeout(el._earlierLeaveTimer);
-    el._earlierLeaveTimer = 0;
-    clearTimeout(el._autoLoadEarlierTimer);
-    el._autoLoadEarlierTimer = 0;
+    clearEarlierLoadTimers(el);
 
-    // Activate the top breathing indicator in place without rebuilding existing turns.
-    const scStart = scroller(el);
-    const hadRowBefore = !!findEarlierRow(el);
-    const startSH = scStart ? scStart.scrollHeight : 0;
-    const startST = scStart ? scStart.scrollTop : 0;
-    const startOA = scStart?.style ? scStart.style.overflowAnchor : "";
-    if (!hadRowBefore && scStart?.style) scStart.style.overflowAnchor = "none";
-    const rowNode = syncEarlierRow(el, "loading");
-    if (!hadRowBefore && scStart) {
-      const dh = scStart.scrollHeight - startSH;
-      if (dh > 0.5) {
-        markProgrammaticScroll(80);
-        scStart.scrollTop = startST + dh;
+    if (isAuto) {
+      el._earlierLoadingDelayTimer = setTimeout(() => {
+        el._earlierLoadingDelayTimer = 0;
+        if ((el._earlierGen || 0) !== gen || !el._loadingEarlier) return;
+        el._earlierLoadingVisual = true;
+        el._earlierLoadingShownAt = nowMs();
+        syncEarlierRowPreservingScroll(el, "loading", { ready: true });
+      }, WD_EARLIER_AUTO_DELAY_MS);
+    } else {
+      const scStart = scroller(el);
+      const hadRowBefore = !!findEarlierRow(el);
+      const startSH = scStart ? scStart.scrollHeight : 0;
+      const startST = scStart ? scStart.scrollTop : 0;
+      const startOA = scStart?.style ? scStart.style.overflowAnchor : "";
+      if (!hadRowBefore && scStart?.style) scStart.style.overflowAnchor = "none";
+      const rowNode = syncEarlierRow(el, "loading");
+      if (!hadRowBefore && scStart) {
+        const dh = scStart.scrollHeight - startSH;
+        if (dh > 0.5) {
+          markProgrammaticScroll(80);
+          scStart.scrollTop = startST + dh;
+        }
+        if (scStart.style) scStart.style.overflowAnchor = startOA;
       }
-      if (scStart.style) scStart.style.overflowAnchor = startOA;
-    }
-    if (!rowNode && !el.childElementCount) {
-      el._redraw?.();
+      if (!rowNode && !el.childElementCount) {
+        el._redraw?.();
+      }
     }
 
-    let addedCount = 0;
+    let incoming = null;
+    let nextCursor = 0;
+    let failed = false;
     try {
       const r = await api(el._earlierURL(cursor));
       if ((el._earlierGen || 0) !== gen) return;
-      if (el._earlierURL && earlierCursor(el) === cursor) {
-        const incoming = Array.isArray(r?.messages) ? r.messages : [];
-        addedCount = incoming.length;
-        if (addedCount) {
-          el._older = incoming.concat(el._older || []);
-        } else if (!el._older) {
-          el._older = [];
-        }
-        el._olderEarlier = r?.earlier || 0;
-      }
+      incoming = Array.isArray(r?.messages) ? r.messages : [];
+      nextCursor = r?.earlier || 0;
     } catch (err) {
       if ((el._earlierGen || 0) !== gen) return;
+      failed = true;
       el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
       toast(err.message, "attn");
     }
     if ((el._earlierGen || 0) !== gen) return;
+    clearTimeout(el._earlierLoadingDelayTimer);
+    el._earlierLoadingDelayTimer = 0;
+    const shownAt = isAuto
+      ? (el._earlierLoadingShownAt || 0)
+      : ((nowMs() - loadStartMs) >= WD_EARLIER_MANUAL_DELAY_MS ? (loadStartMs + WD_EARLIER_MANUAL_DELAY_MS) : 0);
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reduced && !failed && shownAt > 0) {
+      const remainMs = Math.ceil(WD_EARLIER_MIN_VISIBLE_MS - Math.max(0, nowMs() - shownAt));
+      if (remainMs > 0) {
+        const dwellAborted = await new Promise((res) => {
+          let settled = false;
+          const finish = (aborted) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(el._earlierDwellTimer);
+            el._earlierDwellTimer = 0;
+            if (el._earlierDwellCancel === cancelDwell) el._earlierDwellCancel = null;
+            res(aborted);
+          };
+          const cancelDwell = () => finish(true);
+          el._earlierDwellCancel = cancelDwell;
+          el._earlierDwellTimer = setTimeout(() => finish(false), remainMs);
+        });
+        if (dwellAborted || (el._earlierGen || 0) !== gen) {
+          if ((el._earlierGen || 0) === gen) el._loadingEarlier = false;
+          return;
+        }
+      }
+    }
+    let addedCount = 0;
+    if (!failed && el._earlierURL && earlierCursor(el) === cursor) {
+      addedCount = incoming ? incoming.length : 0;
+      if (addedCount) {
+        el._older = incoming.concat(el._older || []);
+      } else if (!el._older) {
+        el._older = [];
+      }
+      el._olderEarlier = nextCursor;
+    }
+    const showedLoading = !isAuto || !!el._earlierLoadingVisual;
+    el._earlierLoadingVisual = false;
+    el._earlierLoadingShownAt = 0;
     el._loadingEarlier = false;
 
     const s = scroller(el);
     if (addedCount === 0) {
-      // Smoothly fade the top indicator out in place without collapsing top height
-      // so the reader's view never snaps upward at the start of history or on error.
+      if (!showedLoading && !findEarlierRow(el)) return;
       el._earlierLeaving = true;
       const hasMoreAfter = !!(el._earlierURL && earlierCursor(el) > 0);
       if (!hasMoreAfter) el._keepEmptyEarlierSlot = true;
@@ -34812,7 +35164,7 @@
           el._keepEmptyEarlierSlot = false;
           syncEarlierRow(el, "none");
         }
-      }, 220);
+      }, WD_EARLIER_LEAVE_MS);
       return;
     }
 
@@ -34894,10 +35246,10 @@
               el._earlierLeaveTimer = 0;
               if ((el._earlierGen || 0) !== gen || el._loadingEarlier) return;
               el._earlierLeaving = false;
-            }, 220);
+            }, WD_EARLIER_LEAVE_MS);
           } else {
-            measuredDelta -= prevRowFootprint;
             syncEarlierRow(el, "none");
+            measuredDelta = (resolved.node.getBoundingClientRect().top - scTopNow) - resolved.anchor.relTop;
           }
         }
         compensatedByAnchor = true;
@@ -34918,7 +35270,7 @@
               el._earlierLeaveTimer = 0;
               if ((el._earlierGen || 0) !== gen || el._loadingEarlier) return;
               el._earlierLeaving = false;
-            }, 220);
+            }, WD_EARLIER_LEAVE_MS);
           } else {
             shDelta -= prevRowFootprint;
             syncEarlierRow(el, "none");
@@ -34943,9 +35295,6 @@
       });
     }
   }
-  // Any conversation scrolled to its top brings in the page before: each
-  // thread says how (_loadMore), this one listener notices.
-  // (#super-thread is prefetched earlier inside its own rAF-throttled handler.)
   document.addEventListener("scroll", (ev) => {
     if (performance.now() < programmaticScrollUntil) return;
     const s = ev.target;
@@ -34960,9 +35309,6 @@
     el._loadMore();
   }, { capture: true, passive: true });
 
-  // Opening a thread: what was on screen last time shows at once and the live
-  // stream updates it; a thread never opened shows a skeleton of a
-  // conversation, so nothing jumps when the messages land.
   const threadCache = new Map();
   const threadPlanCache = new Map();
   function keepThreadPlan(key, plan) {
@@ -34975,9 +35321,14 @@
   }
   const SKELETON = `<div class="thread-skel" aria-label="Loading">${["user", "a", "a short", "tools", "user short", "a", "a short"].map((c) => `<div class="sk ${c}"></div>`).join("")}</div>`;
   function primeThread(el, key) {
-    el._sig = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._fresh = true;
+    el._sig = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._renderedCacheKey = ""; el._fresh = true;
     const got = key && threadCache.get(key);
-    if (got) { drawThread(got, el); el._fresh = true; } else el.innerHTML = SKELETON;
+    if (got) {
+      el._serverPlan = threadPlanCache.get(key) || null;
+      drawThread(got, el, undefined, { cacheKey: key });
+      if (!el._chunking) el._renderedCacheKey = key;
+      el._fresh = true;
+    } else el.innerHTML = SKELETON;
   }
   function keepThread(key, msgs) {
     if (!key || !msgs || !msgs.length) return;
@@ -35282,9 +35633,6 @@
 
   const WORKER_EVENT_WRAP_RE = /^\[collie\]\s+\d+\s+new\s+events?(?:\s*\([^)]*\))?\s*\n+/i;
   const WORKER_TRIGGER_HEAD_RE = /^#(t\d+)\s*·\s*([^\n]+)\n/;
-  // Light Worker follow-up batches: match both legacy "[collie] Follow-up …"
-  // headers already on disk and the bracket-free "Follow-up (ref #t123):" /
-  // "Follow-ups (N):" + "Ref #t123:" headers.
   const WORKER_FOLLOW_WRAP_RE = /^\[collie\]\s+(?:Follow-up for this task|\d+\s+follow-ups for this task\s*\([^)]*\))\s*\n+/i;
   const WORKER_FOLLOW_HEAD_RE = /^#(t\d+)\s*·\s*(\d{1,2}:\d{2})\s*\n/;
   const WORKER_FOLLOW_SECTION_RE = /\n*#(t\d+)\s*·\s*\d{1,2}:\d{2}\s*\n/g;
@@ -35294,10 +35642,6 @@
   const WORKER_FOLLOW_REF_SEC_RE = /\n*Ref\s+#(t\d+)\s*:\s*\n/gi;
   const WORKER_BRIEF_HEAD_RE = /^You are worker "([^"]+)", managed by Collie \([^)]+\)\.\s*Your task:\s*\n*/i;
   const WORKER_BRIEF_FOOT_RE = /\n+How this works:\s*\n[\s\S]*Collie relays between you and the human[\s\S]*$/i;
-  // Task-first briefs (post fix-worker-brief-wrap): the task body leads and the
-  // stable "Local collaboration notes for worker … (thread …):" footer closes
-  // the prompt. Stripping that footer leaves the clean task for the bubble.
-  // In a mixed batch the footer is followed by another "#id · time" or "Ref #id:" section.
   const WORKER_BRIEF_FOOT_NEW_RE = /\n+Local collaboration notes for worker\s+"([^"]+)"\s*\(thread\s+[^)]+\)\s*:\s*\n[\s\S]*?(?=\n*(?:#t\d+\s*·\s*\d{1,2}:\d{2}|Ref\s+#t\d+:)\s*\n|$)/i;
   const WORKER_SPILLED_TAIL_RE = /(?:\s*(?:…|\.\.\.)\s*)?\[spilled;\s*run\s+`?(?:[^\s`]*\/)?collie\s+show\s+([a-z0-9_-]+)`?\]\s*$/i;
   const WORKER_MD_SIGNAL_RE = /(?:^|\n)\s*(?:#{1,4}\s|[-*+]\s|\d+\.\s|>\s|```)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]]+\]\(https?:\/\//m;
@@ -35575,9 +35919,6 @@
       if (w?.ended || w?.last_report || c.past) return false;
       const st = resolveEffectiveWorkerStatus(w, pane);
       if (st === "done" || st === "idle" || st === "gone" || st === "error" || st === "failed") return false;
-      // Mature live workers (non-starting, past the 45s initial boot window) hitting transient
-      // structured:false or empty patches during cold open / reconnect must keep their task brief
-      // calmly collapsed instead of popping it open over the drawer.
       if (st !== "starting") {
         const createdMs = parseCreatedMs(w?.created_at || pane?.created_at || pane?.started);
         if (createdMs > 0 && (Date.now() - createdMs) >= 45000) return false;
@@ -35594,10 +35935,6 @@
       }
     }
     return true;
-  }
-
-  function syncWdStartupStage(el, active) {
-    if (el?.id === "wd-thread") el.classList?.toggle?.("is-startup-stage", !!active);
   }
 
   function renderStartupRailHtml(label, opts = null) {
@@ -35678,7 +36015,7 @@
     return det.querySelector?.(".tl-det-shell") || null;
   }
   function syncStepDetOpenState(el, det, isOpen) {
-    const st = el?._tlState;
+    const st = el ? ensureTlState(el) : null;
     if (!st || !det) return;
     const sid = det.dataset?.detStep;
     const tid = det.dataset?.stepTurn || "";
@@ -35727,8 +36064,7 @@
         body.innerHTML = rec.items.map((t, idx) => renderToolItem(t, rec.start + idx, emptyOpen)).join("");
         return;
       }
-      const st = el._tlState;
-      if (!st) return;
+      const st = ensureTlState(el);
       if (det.classList?.contains?.("tl-step-det")) {
         const sid = det.dataset?.detStep;
         if (!sid) return;
@@ -35837,8 +36173,8 @@
       const capToggle = ev.target?.closest?.("[data-toggle-capsule]");
       if (capToggle) {
         const cap = capToggle.closest?.(".tl-capsule[data-capsule]");
-        const st = el._tlState;
-        if (!cap || !st) return;
+        if (!cap) return;
+        const st = ensureTlState(el);
         const segKey = cap.dataset.capsule;
         if (!segKey) return;
         const turnId = cap.closest?.(".turn[data-turn-id]")?.dataset?.turnId || "";
@@ -35889,8 +36225,8 @@
       const grpToggle = ev.target?.closest?.("[data-toggle-read-group]");
       if (grpToggle) {
         const stepEl = grpToggle.closest?.(".tl-step[data-group-id]");
-        const st = el._tlState;
-        if (!stepEl || !st) return;
+        if (!stepEl) return;
+        const st = ensureTlState(el);
         const gid = stepEl.dataset.groupId;
         if (!gid) return;
         const open = stepEl.classList.toggle("is-group-open");
@@ -35979,7 +36315,11 @@
         continue;
       }
       if (m.kind === "user") {
-        const isFirstUser = !seenUser && (!hasEarlier || isExplicitTaskBriefText(m.text));
+        const isFirstUser = !seenUser && (
+          !hasEarlier ||
+          isExplicitTaskBriefText(m.text) ||
+          (!!opts?.fullTask && isSameBriefText(parseUserParts(m.text).bodyRaw || m.text, opts.fullTask))
+        );
         seenUser = true;
         startTurn(m, i, isFirstUser);
         continue;
@@ -35997,9 +36337,6 @@
       turn.isLastTurn = isLast;
       const raw = turn.rawItems;
 
-      // Keep thoughts and tool calls folded into collapsible execution rails while letting
-      // human-facing progress narrations (assistant messages between tool steps) flow directly
-      // on the paper stream so active workers stay readable instead of mostly blank.
       let curSteps = [];
       let stepSegCount = 0;
       const flushSteps = () => {
@@ -36046,10 +36383,6 @@
       }
       flushSteps();
 
-      // Decide per-segment active vs done status. A steps segment followed by a
-      // prose reply or ask is already done when the worker is settled; when the
-      // worker is waiting on background tasks (e.g. long command), keep the latest
-      // active turn's CoT capsule live/uncollapsed until the worker truly settles.
       let anySegActive = false;
       let lastStepSegIdx = -1;
       for (let si = 0; si < turn.segments.length; si++) {
@@ -36091,9 +36424,6 @@
         turn.isWaiting = false;
       }
 
-      // Once a turn is completed with a final reply (and no longer live-working or waiting),
-      // collapse all pre-reply thoughts, tool calls, and interim narrations into one
-      // unified chronological execution rail while leaving ask/compaction nodes untouched.
       const hasFinalReply = turn.replies.length > 0;
       const hasExplicitFinal = turn.replies.some((r) => r.msg?.phase === "final");
       if (turn.status === "done" && hasFinalReply && (!isLast || (!isLiveWorking && !isWaiting) || hasExplicitFinal)) {
@@ -36386,8 +36716,10 @@
     el.classList.remove("is-switching-load");
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced) return;
-    if (opts?.fromSkel) spawnWdSkelVeil(el, opts.skelOpacity || "");
+    // Measure visible stagger targets BEFORE appending .wd-skel-veil so getBoundingClientRect()
+    // reuses the clean layout committed by stick() instead of forcing a second full layout pass.
     const { lastTarget, settleMs } = applyWdRevealStagger(el, "reveal");
+    if (opts?.fromSkel) spawnWdSkelVeil(el, opts.skelOpacity || "");
     el._revealBackfillDelay = Math.max(220, Math.min(320, settleMs));
     el.classList.add("is-content-reveal");
     const done = (ev) => {
@@ -36480,10 +36812,13 @@
     node.addEventListener?.("animationend", done, { once: true });
     node._enterTimer = setTimeout(done, 260);
   }
-  function markNodeEarlierEntering(node) {
+  function markNodeEarlierEntering(node, staggerIdx = 0) {
     if (!node?.classList) return;
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced) return;
+    const delay = staggerIdx > 0 ? Math.min(staggerIdx * WD_EARLIER_STAGGER_STEP_MS, WD_EARLIER_STAGGER_MAX_MS) : 0;
+    if (delay > 0) node.style?.setProperty?.("--wd-earlier-delay", `${delay}ms`);
+    else node.style?.removeProperty?.("--wd-earlier-delay");
     node.classList.add("is-earlier-entering");
     clearTimeout(node._earlierEnterTimer);
     if (node._earlierEnterOnEnd) {
@@ -36499,10 +36834,18 @@
         node._earlierEnterOnEnd = null;
       }
       node.classList?.remove?.("is-earlier-entering");
+      node.style?.removeProperty?.("--wd-earlier-delay");
     };
     node._earlierEnterOnEnd = done;
     node.addEventListener?.("animationend", done);
-    node._earlierEnterTimer = setTimeout(done, 240);
+    node._earlierEnterTimer = setTimeout(done, delay + WD_EARLIER_ENTER_MS + 80);
+  }
+  function markEarlierNodesEntering(nodes) {
+    if (!nodes || !nodes.length) return;
+    const list = nodes.length > WD_EARLIER_ANIM_CAP ? nodes.slice(-WD_EARLIER_ANIM_CAP) : nodes;
+    for (let i = list.length - 1; i >= 0; i--) {
+      markNodeEarlierEntering(list[i], list.length - 1 - i);
+    }
   }
   function patchTlRailInPlace(curInner, nextInner, dirtyNodes = null) {
     if (!curInner || !nextInner) return false;
@@ -36548,7 +36891,54 @@
           if (curDet && nextDet) {
             const curSum = curDet.querySelector?.("summary.tl-step-sum");
             const nextSum = nextDet.querySelector?.("summary.tl-step-sum");
-            if (curSum && nextSum && curSum.innerHTML !== nextSum.innerHTML) curSum.innerHTML = nextSum.innerHTML;
+            if (curSum && nextSum && curSum.innerHTML !== nextSum.innerHTML) {
+              const curLine = curSum.querySelector?.(".tl-line");
+              const nextLine = nextSum.querySelector?.(".tl-line");
+              const curVerb = curLine?.querySelector?.(".tl-verb");
+              const nextVerb = nextLine?.querySelector?.(".tl-verb");
+              const curTarget = curLine?.querySelector?.(".tl-target");
+              const nextTarget = nextLine?.querySelector?.(".tl-target");
+              const curNode = curSum.querySelector?.(".tl-node");
+              const nextNode = nextSum.querySelector?.(".tl-node");
+              const curBadge = curLine?.querySelector?.(".tl-badge");
+              const nextBadge = nextLine?.querySelector?.(".tl-badge");
+              const sameStepHeader = !!(
+                curLine && nextLine &&
+                curNode && nextNode && curNode.innerHTML === nextNode.innerHTML &&
+                curVerb && nextVerb && curVerb.textContent === nextVerb.textContent &&
+                !!curTarget === !!nextTarget && (!curTarget || curTarget.textContent === nextTarget.textContent) &&
+                !!curBadge === !!nextBadge && (!curBadge || curBadge.outerHTML === nextBadge.outerHTML)
+              );
+              if (sameStepHeader) {
+                const curDur = curLine.querySelector?.(".tl-dur");
+                const nextDur = nextLine.querySelector?.(".tl-dur");
+                const curChev = curLine.querySelector?.(".tl-chev");
+                if (curDur && nextDur) {
+                  const nStarted = nextDur.dataset?.startedAt || "";
+                  if (!curDur.dataset?.startedAt || curDur.dataset.startedAt !== nStarted) {
+                    if (nStarted) curDur.dataset.startedAt = nStarted;
+                    else delete curDur.dataset.startedAt;
+                    if (curDur.textContent !== nextDur.textContent) curDur.textContent = nextDur.textContent;
+                  }
+                } else if (nextDur && !curDur) {
+                  curLine.insertBefore(nextDur, curChev || null);
+                } else if (!nextDur && curDur) {
+                  curDur.remove();
+                }
+                const curWh = curSum.querySelector?.(".tl-whisper");
+                const nextWh = nextSum.querySelector?.(".tl-whisper");
+                if (curWh && nextWh) {
+                  if (curWh.textContent !== nextWh.textContent) curWh.textContent = nextWh.textContent;
+                  curWh.hidden = !!nextWh.hidden;
+                } else if (nextWh && !curWh) {
+                  curSum.querySelector?.(".tl-main")?.appendChild?.(nextWh);
+                } else if (!nextWh && curWh) {
+                  curWh.remove();
+                }
+              } else {
+                curSum.innerHTML = nextSum.innerHTML;
+              }
+            }
             const curBody = curDet.querySelector?.(".tl-detail");
             const nextBody = nextDet.querySelector?.(".tl-detail");
             if (curBody && nextBody && curBody.innerHTML !== nextBody.innerHTML) {
@@ -36602,6 +36992,9 @@
         curHead.dataset.toggleCapsule = nextHead.dataset.toggleCapsule;
       }
       curHead.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
+      const nextHeadTitle = nextHead.getAttribute?.("title") || "";
+      if (nextHeadTitle) curHead.setAttribute("title", nextHeadTitle);
+      else curHead.removeAttribute?.("title");
       const curIco = curHead.querySelector(".tl-cap-ico");
       const nextIco = nextHead.querySelector(".tl-cap-ico");
       if (curIco && nextIco && curIco.innerHTML !== nextIco.innerHTML) curIco.innerHTML = nextIco.innerHTML;
@@ -36647,8 +37040,20 @@
       if (curRight && nextRight) {
         const curDur = curRight.querySelector(".tl-cap-dur");
         const nextDur = nextRight.querySelector(".tl-cap-dur");
-        if (nextDur && curDur && curDur.dataset.startedAt && curDur.dataset.startedAt === nextDur.dataset.startedAt) {
-          // Timer is already ticking smoothly on curDur; avoid overwriting text on every poll.
+        const curChev = curRight.querySelector(".tl-chev");
+        if (nextDur && curDur) {
+          const nStarted = nextDur.dataset?.startedAt || "";
+          if (curDur.dataset?.startedAt && curDur.dataset.startedAt === nStarted) {
+            // Timer is already ticking smoothly on curDur; avoid overwriting text on every poll.
+          } else {
+            if (nStarted) curDur.dataset.startedAt = nStarted;
+            else delete curDur.dataset.startedAt;
+            if (curDur.textContent !== nextDur.textContent) curDur.textContent = nextDur.textContent;
+          }
+        } else if (nextDur && !curDur && curChev) {
+          curRight.insertBefore(nextDur, curChev);
+        } else if (!nextDur && curDur && curChev) {
+          curDur.remove();
         } else if (curRight.innerHTML !== nextRight.innerHTML) {
           curRight.innerHTML = nextRight.innerHTML;
         }
@@ -36716,6 +37121,12 @@
       if (typeof ch.outerHTML === "string" && ch.outerHTML !== "") {
         ch._rawOuterHtml = ch.outerHTML;
       }
+      const tag = String(ch.tagName || "").toUpperCase();
+      if ((tag === "UL" || tag === "OL") && ch.children) {
+        for (const li of Array.from(ch.children)) {
+          if (typeof li.outerHTML === "string" && li.outerHTML !== "") li._rawOuterHtml = li.outerHTML;
+        }
+      }
     }
   }
   function patchAssistantContentInPlace(curEl, nextEl, dirtyNodes = null, animateNew = false) {
@@ -36756,9 +37167,6 @@
       }
       return true;
     }
-    // Preserve completed leading blocks (paragraphs, code blocks, tables, KaTeX,
-    // Mermaid cards, images) untouched so high-frequency streaming only mutates
-    // and hydrates the trailing growing block(s).
     let prefix = 0;
     const prevLen = curKids.length;
     const minLen = Math.min(prevLen, nextKids.length);
@@ -36825,6 +37233,12 @@
     for (let i = startIdx; i < nextKids.length; i++) {
       const nb = nextKids[i];
       nb._rawOuterHtml = nb.outerHTML;
+      const nbTag = String(nb.tagName || "").toUpperCase();
+      if ((nbTag === "UL" || nbTag === "OL") && nb.children) {
+        for (const li of Array.from(nb.children)) {
+          if (typeof li.outerHTML === "string" && li.outerHTML !== "") li._rawOuterHtml = li.outerHTML;
+        }
+      }
       curEl.appendChild(nb);
       dirtyNodes?.push(nb);
       // Only float-in genuinely newly appended blocks (never replay opacity 0 on an existing growing <p>).
@@ -36956,6 +37370,7 @@
         if (nextChild.classList?.contains?.("assistant")) stampAssistantRawBlocks(nextChild);
         dirtyNodes?.push(nextChild);
         if (k === "u" && patchDirty) patchDirty.promptChanged = true;
+        if (patchDirty?.earlierNodes) patchDirty.earlierNodes.push(nextChild);
         if (animateNew) {
           if (nextChild.classList?.contains?.("assistant") && nextChild.children?.length >= 2) {
             markAssistantBubbleReveal(nextChild);
@@ -36971,19 +37386,82 @@
     return true;
   }
 
+  function alignForwardTurnOverlap(oldIds, turnIds, allowTargetOffset = false) {
+    if (!oldIds?.length || !turnIds?.length) return null;
+    if (allowTargetOffset) {
+      const pos = turnIds.indexOf(oldIds[0]);
+      if (pos >= 0 && pos + oldIds.length <= turnIds.length && oldIds.every((id, idx) => turnIds[pos + idx] === id)) {
+        return { dropHead: 0, targetStart: pos };
+      }
+    } else if (turnIds.length >= oldIds.length && oldIds.every((id, idx) => turnIds[idx] === id)) {
+      return { dropHead: 0, targetStart: 0 };
+    }
+    const firstNewIdxInOld = oldIds.indexOf(turnIds[0]);
+    if (firstNewIdxInOld > 0) {
+      const overlap = oldIds.length - firstNewIdxInOld;
+      if (overlap <= turnIds.length && oldIds.slice(firstNewIdxInOld).every((id, k) => turnIds[k] === id)) {
+        return { dropHead: firstNewIdxInOld, targetStart: 0 };
+      }
+    } else if (oldIds.length >= 2 && turnIds.length >= 2) {
+      const secondInOld = oldIds.indexOf(turnIds[1]);
+      if (secondInOld >= 1) {
+        const drop = secondInOld - 1;
+        const overlap = oldIds.length - drop;
+        if (overlap >= 2 && overlap <= turnIds.length && oldIds.slice(secondInOld).every((id, k) => turnIds[1 + k] === id)) {
+          return { dropHead: drop, targetStart: 0 };
+        }
+      }
+    }
+    return null;
+  }
+  function appendStreamTurns(el, blocksSlice, hydrateTargets) {
+    if (!blocksSlice.length) return true;
+    const appended = parseHtmlNodes(blocksSlice.join(""));
+    if (appended && appended.length && typeof el.appendChild === "function") {
+      for (const node of appended) {
+        for (const a of node.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
+        el.appendChild(node);
+        hydrateTargets?.push(node);
+        const multiAsst = node.classList?.contains?.("turn") && node.children?.length
+          ? Array.from(node.children).filter((c) => c.classList?.contains?.("assistant") && c.children?.length >= 2)
+          : [];
+        if (multiAsst.length && node.children.length <= 3) {
+          for (const seg of Array.from(node.children)) {
+            if (seg.classList?.contains?.("assistant") && seg.children?.length >= 2) {
+              markAssistantBubbleReveal(seg);
+            } else {
+              markNodeEntering(seg);
+            }
+          }
+        } else {
+          markNodeEntering(node);
+        }
+      }
+      return true;
+    }
+    el.insertAdjacentHTML("beforeend", blocksSlice.join(""));
+    return false;
+  }
+
   function drawThread(msgs, el = $("#thread"), empty = tx("detail.emptyThread", "还没有对话。发一条消息开始吧。"), drawOpts = null) {
     const wasChunking = !!el._chunking;
     const wasBackfilling = !!el._backfilling;
-    clearTimeout(el._chunkTimer);
-    el._chunkTimer = 0;
-    el._chunking = false;
-    el._backfilling = false;
-    el._startBackfill = null;
+    const prevChunkState = wasChunking ? el._chunkState : null;
+    const cancelChunking = () => {
+      clearTimeout(el._chunkTimer);
+      el._chunkTimer = 0;
+      el._chunking = false;
+      el._backfilling = false;
+      el._startBackfill = null;
+      el._fillViewportTail = null;
+      el._chunkState = null;
+    };
     const hadSkel = !!(drawOpts?.revealFromSkel && el.querySelector?.(".thread-skel"));
     const skelOpacity = hadSkel ? captureWdSkelOpacity(el) : "";
-    const hadStartup = !!(drawOpts?.revealFromSkel && el.id === "wd-thread" && !hadSkel && !el._blocks && (el.querySelector?.(".wd-startup-note") || el.querySelector?.(".wd-startup-fallback")));
+    const hadStartup = !!(drawOpts?.revealFromSkel && el.id === "wd-thread" && !hadSkel && !el._blocks && !wasChunking && (el.querySelector?.(".wd-startup-note") || el.querySelector?.(".wd-startup-fallback")));
+    const hadStartupInitialBrief = !!(hadStartup && el.querySelector?.('.msg.user.is-task-fold[data-initial-task="1"]'));
     const hadColdWait = !!(drawOpts?.revealFromSkel && el.id === "wd-thread" && (el._awaitingLoad || el.classList?.contains?.("is-switching-load")));
-    const shouldReveal = hadSkel || hadStartup || hadColdWait;
+    let shouldReveal = hadSkel || hadStartup || hadColdWait;
     const wasStartupBriefOpen = !!el._startupBriefAutoExpanded;
     const skipSyncScroll = !!drawOpts?.skipSyncScroll;
     const rest = el._restore;
@@ -36991,6 +37469,7 @@
     const was = skipSyncScroll ? true : (rest ? !!rest.atBottom : (el._fresh || !el.childElementCount || wasChunking || nearBottom(el)));
     if (msgs.length) el._fresh = false;
     if (!msgs.length) {
+      cancelChunking();
       stopTlLiveTicker(el);
       if (el.id === "wd-thread") {
         syncWorkerTodoUI(null);
@@ -37010,12 +37489,12 @@
       clearStartupFallback(el);
       cancelBriefAutoCollapse(el);
       el._startupBriefAutoExpanded = false;
+      el._hasInitialTaskAtTop = false;
       el.innerHTML = `<div class="thread-empty">${empty}</div>`;
       el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._lazyRuns = null; el._startupTermMounted = false; el._hasRunningStep = false;
       if (el.id === "wd-thread") {
         el._awaitingLoad = false;
         el.classList?.remove?.("is-switching-load");
-        syncWdStartupStage(el, false);
         if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
       }
       return;
@@ -37045,7 +37524,7 @@
       if (firstUserMsg) {
         const fp = parseUserParts(firstUserMsg.text);
         const fEnv = parseWorkerPromptEnvelope(fp.bodyRaw || "", { fullTask });
-        const isTrueInitialBrief = !hasEarlier || fEnv.isTaskBrief;
+        const isTrueInitialBrief = !hasEarlier || fEnv.isTaskBrief || (!!fullTask && isSameBriefText(fEnv.body || fp.bodyRaw || "", fullTask));
         el._hasTaskBriefFold = !!(isTrueInitialBrief && (fEnv.body || fp.textHtml));
         el._taskBriefPreview = isTrueInitialBrief
           ? (extractCleanIntent(fEnv.body || fp.bodyRaw || "") || firstCleanThreadLine(fEnv.body || fp.bodyRaw || "") || "")
@@ -37059,15 +37538,19 @@
     const liveCtx = resolveThreadLiveContext(el);
     el._lastLiveWorking = !!liveCtx.isLiveWorking;
     el._lastLiveWaiting = !!liveCtx.isWaiting;
-    const groups = groupThreadMsgs(msgs, { ...liveCtx, hasEarlier });
+    const groups = groupThreadMsgs(msgs, { ...liveCtx, hasEarlier, fullTask });
     const hasProgress = hasTurnRealProgress(groups);
+    el._hasInitialTaskAtTop = !!(groups[0]?.user?.isFirstUser);
+    if (el.id === "wd-thread") el._renderedWorkerKey = activeWorkerKey || "";
+    if (hadStartupInitialBrief && !hasProgress && el._hasInitialTaskAtTop) {
+      shouldReveal = hadSkel;
+    }
     if (hasProgress || hasEarlier) el._hadRealProgress = true;
     const awaitingFirstProgress = !hasEarlier && !hasProgress && !el._hadRealProgress && !!(
       groups[0] && (groups[0].status === "active" || (el.id === "wd-thread" && isBootingAgentWorker(wdCtx)))
     );
     const canAutoExpandBrief = !!(awaitingFirstProgress && shouldAutoExpandStartupBrief(el, wdCtx));
     el._startupBriefAutoExpanded = !!(canAutoExpandBrief && groups[0]?.user?.isFirstUser);
-    syncWdStartupStage(el, !!(awaitingFirstProgress && groups.length === 1));
     const tlState = ensureTlState(el);
     const foldEnabled = prefs.fold();
     // Preserve capsule open/closed/pinned state when loadEarlier shifts a prefix turn's ID
@@ -37080,6 +37563,93 @@
     bindLazyToolRuns(el);
 
     const renderOpts = { fullTask, cwd: workerCwd, home: workerHome, tlState, foldEnabled, liveCtx, awaitingFirstProgress, canAutoExpandBrief, hasRunningStep: false, hasTimedRunningStep: false };
+    // Live incremental tail patching while tail-window chunking/backfill is active:
+    // keeps 60fps open glide & mobile slide intact while streaming newly arrived output in-place.
+    if (prevChunkState && !el._animateEarlierPrepend && (!rest || rest.atBottom) && typeof document.createElement === "function") {
+      const cs = prevChunkState;
+      const mountedOldIds = cs.turnIds.slice(cs.curStart);
+      const mountedOldSigs = cs.turnDataSigs.slice(cs.curStart);
+      const curTurnNodes = getThreadTurnNodes(el);
+      const domMatchesTail = !!(
+        mountedOldIds.length > 0 &&
+        curTurnNodes.length === mountedOldIds.length &&
+        curTurnNodes[mountedOldIds.length - 1] === cs.lastNode
+      );
+      const nextTurnIds = groups.map((g) => g.id);
+      const tailAlign = domMatchesTail ? alignForwardTurnOverlap(mountedOldIds, nextTurnIds, true) : null;
+      if (tailAlign) {
+        const dropHead = tailAlign.dropHead;
+        const newCurStart = tailAlign.targetStart;
+        const overlap = mountedOldIds.length - dropHead;
+        const nextBlocks = new Array(groups.length);
+        const nextDataSigs = new Array(groups.length);
+        const nextContentKeys = groups.map((g) => tlTurnContentKey(g));
+        for (let gi = newCurStart; gi < groups.length; gi++) {
+          nextBlocks[gi] = renderTurnBlock(groups[gi], msgs, el, renderOpts);
+          nextDataSigs[gi] = tlTurnDataSig(groups[gi]) + (awaitingFirstProgress && groups[gi].isLastTurn ? "|boot" : "");
+        }
+        for (let d = 0; d < dropHead; d++) curTurnNodes[d].remove?.();
+        let didIncrementalAppend = false;
+        let hydrateTargets = [];
+        let promptsDirty = false;
+        const patchDirty = { nodes: hydrateTargets, promptChanged: false };
+        for (let k = 0; k < overlap; k++) {
+          const oldTailIdx = dropHead + k;
+          const newIdx = newCurStart + k;
+          const idChanged = mountedOldIds[oldTailIdx] !== nextTurnIds[newIdx];
+          if (!idChanged && mountedOldSigs[oldTailIdx] === nextDataSigs[newIdx]) continue;
+          const nextNode = parseHtmlNodes(nextBlocks[newIdx])?.[0];
+          const curNode = curTurnNodes[oldTailIdx];
+          if (nextNode && curNode) {
+            if (idChanged && curNode.dataset) curNode.dataset.turnId = nextTurnIds[newIdx] || "";
+            const animateTurn = !idChanged || k > 0;
+            if (animateTurn) didIncrementalAppend = true;
+            if (!patchTurnInPlace(curNode, nextNode, animateTurn, el, patchDirty)) {
+              curNode.replaceWith(nextNode);
+              for (const a of nextNode.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
+              hydrateTargets.push(nextNode);
+              promptsDirty = true;
+            }
+          }
+        }
+        if (patchDirty.promptChanged) promptsDirty = true;
+        if (groups.length > newCurStart + overlap) {
+          didIncrementalAppend = true;
+          if (!appendStreamTurns(el, nextBlocks.slice(newCurStart + overlap), hydrateTargets)) hydrateTargets = null;
+          promptsDirty = true;
+        }
+        cs.curStart = newCurStart;
+        cs.groups = groups;
+        cs.msgs = msgs;
+        cs.blocks = nextBlocks;
+        cs.turnIds = nextTurnIds;
+        cs.turnDataSigs = nextDataSigs;
+        cs.turnContentKeys = nextContentKeys;
+        cs.renderOpts = renderOpts;
+        cs.lastNode = el.lastElementChild;
+        if (drawOpts?.cacheKey) { cs.cacheKey = drawOpts.cacheKey; el._tailCacheKey = drawOpts.cacheKey; }
+        if (drawOpts?.rawSig) { cs.rawSig = drawOpts.rawSig; el._tailRawSig = drawOpts.rawSig; }
+        el._hasRunningStep = renderOpts.hasRunningStep;
+        if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
+        else stopTlLiveTicker(el);
+        if (!skipSyncScroll) {
+          if (promptsDirty) syncExpandedPrompts(el);
+          if (hydrateTargets === null) hydrateRichContent(el);
+          else if (hydrateTargets.length) hydrateRichNodes(el, hydrateTargets);
+          else reconcileThreadScrollPinFor(el);
+          if (!el._skipAutoStick && was) stick(el, was, { smooth: didIncrementalAppend && !shouldReveal });
+        }
+        if (cs.curStart <= 0) {
+          clearTimeout(el._chunkTimer);
+          el._chunkTimer = 0;
+          cs.finishAll();
+        } else if (!drawOpts?.deferBackfill && !cs.backfillStarted) {
+          el._startBackfill?.();
+        }
+        return;
+      }
+    }
+    cancelChunking();
     const wantTailGroups = typeof drawOpts?.tailGroups === "number" && drawOpts.tailGroups > 0 ? drawOpts.tailGroups : 0;
     const useTailWindow = !!(wantTailGroups && !wasBackfilling && !el._sig && !el._animateEarlierPrepend && groups.length > wantTailGroups && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
     const useProgressive = useTailWindow || !!(drawOpts?.progressive && !wasChunking && !el._animateEarlierPrepend && groups.length > 60 && (!rest || rest.atBottom) && typeof el.insertAdjacentHTML === "function");
@@ -37093,7 +37663,7 @@
       const tailStart = Math.max(0, groups.length - tailCount);
       for (let gi = tailStart; gi < groups.length; gi++) {
         blocks[gi] = renderTurnBlock(groups[gi], msgs, el, renderOpts);
-        turnDataSigs[gi] = tlTurnDataSig(groups[gi]);
+        turnDataSigs[gi] = tlTurnDataSig(groups[gi]) + (awaitingFirstProgress && groups[gi].isLastTurn ? "|boot" : "");
       }
       el.innerHTML = blocks.slice(tailStart).join("");
       const lastTailTurn = el.lastElementChild;
@@ -37105,70 +37675,71 @@
       else stopTlLiveTicker(el);
       if (drawOpts?.cacheKey) el._tailCacheKey = drawOpts.cacheKey;
       if (drawOpts?.rawSig) el._tailRawSig = drawOpts.rawSig;
-      let curStart = tailStart;
-      let backfillStarted = false;
+      const cs = {
+        curStart: tailStart,
+        backfillStarted: false,
+        groups,
+        msgs,
+        blocks,
+        turnIds,
+        turnDataSigs,
+        turnContentKeys,
+        renderOpts,
+        cacheKey: drawOpts?.cacheKey || "",
+        rawSig: drawOpts?.rawSig || "",
+        lastNode: el.lastElementChild,
+        finishAll: null,
+      };
       const finishAll = (opts = null) => {
         el._chunking = false;
         el._backfilling = false;
         el._startBackfill = null;
         el._fillViewportTail = null;
-        el._sig = blocks.join("");
-        el._dataSigAll = turnDataSigs.join("\u001f");
-        el._blocks = blocks;
-        el._turnIds = turnIds;
-        el._turnDataSigs = turnDataSigs;
-        el._turnContentKeys = turnContentKeys;
+        el._chunkState = null;
+        el._sig = cs.blocks.join("");
+        el._dataSigAll = cs.turnDataSigs.join("\u001f");
+        el._blocks = cs.blocks;
+        el._turnIds = cs.turnIds;
+        el._turnDataSigs = cs.turnDataSigs;
+        el._turnContentKeys = cs.turnContentKeys;
         el._last = el.lastElementChild;
         if (!opts?.skipEarlierRowSync) {
           const nextEarlierState = desiredEarlierRowState(el);
           if (nextEarlierState !== "none") {
-            const scEl = scroller(el);
-            const hadRow = !!findEarlierRow(el);
-            const prevSH = scEl ? scEl.scrollHeight : 0;
-            const prevST = scEl ? scEl.scrollTop : 0;
-            const prevOA = scEl?.style ? scEl.style.overflowAnchor : "";
-            if (!hadRow && scEl?.style) scEl.style.overflowAnchor = "none";
-            syncEarlierRow(el, nextEarlierState);
-            if (!hadRow && scEl) {
-              const dh = scEl.scrollHeight - prevSH;
-              if (dh > 0.5 && (prevST > 0 || nextEarlierState === "idle")) {
-                markProgrammaticScroll(80);
-                scEl.scrollTop = prevST + dh;
-              }
-              if (scEl.style) scEl.style.overflowAnchor = prevOA;
-            }
+            syncEarlierRowPreservingScroll(el, nextEarlierState);
           }
         }
-        if (drawOpts?.cacheKey) el._renderedCacheKey = drawOpts.cacheKey;
-        if (drawOpts?.rawSig) el._rawMsgsSig = drawOpts.rawSig;
+        if (cs.cacheKey) el._renderedCacheKey = cs.cacheKey;
+        if (cs.rawSig) el._rawMsgsSig = cs.rawSig;
         syncExpandedPrompts(el);
         hydrateRichContent(el);
         scheduleAutoLoadEarlier(el);
       };
+      cs.finishAll = finishAll;
+      el._chunkState = cs;
+      const wdStep = el.id === "wd-thread" ? 2 : 10;
       const fillViewportTail = () => {
-        if (curStart <= 0 || !el._chunking) return false;
+        if (cs.curStart <= 0 || !el._chunking || el._chunkState !== cs) return false;
         if (drawOpts?.isAlive && !drawOpts.isAlive()) {
-          el._chunking = false;
-          el._backfilling = false;
-          el._startBackfill = null;
-          el._fillViewportTail = null;
+          cancelChunking();
           return false;
         }
         const scEl = scroller(el);
         if (!scEl || scEl.clientHeight <= 0) return false;
         let prepended = false;
         let guard = 0;
-        while (curStart > 0 && scEl.scrollHeight <= scEl.clientHeight + 24 && guard++ < 8) {
-          const nextStart = Math.max(0, curStart - 10);
-          for (let gi = nextStart; gi < curStart; gi++) {
-            blocks[gi] = renderTurnBlock(groups[gi], msgs, el, renderOpts);
-            turnDataSigs[gi] = tlTurnDataSig(groups[gi]);
+        const maxGuard = wdStep < 10 ? 24 : 8;
+        while (cs.curStart > 0 && scEl.scrollHeight <= scEl.clientHeight + 24 && guard++ < maxGuard) {
+          const nextStart = Math.max(0, cs.curStart - wdStep);
+          for (let gi = nextStart; gi < cs.curStart; gi++) {
+            cs.blocks[gi] = renderTurnBlock(cs.groups[gi], cs.msgs, el, cs.renderOpts);
+            cs.turnDataSigs[gi] = tlTurnDataSig(cs.groups[gi]);
           }
-          el.insertAdjacentHTML("afterbegin", blocks.slice(nextStart, curStart).join(""));
-          curStart = nextStart;
+          el.insertAdjacentHTML("afterbegin", cs.blocks.slice(nextStart, cs.curStart).join(""));
+          cs.curStart = nextStart;
           prepended = true;
         }
-        if (curStart <= 0) {
+        if (cs.curStart <= 0) {
           finishAll();
           return true;
         }
@@ -37176,10 +37747,14 @@
       };
       el._fillViewportTail = fillViewportTail;
       if (!skipSyncScroll) {
-        fillViewportTail();
-        if (el._chunking) {
+        // Batch DOM writes (prompt state + rich hydration) BEFORE the first layout read
+        // inside fillViewportTail()/stick() to eliminate redundant forced synchronous layouts.
+        syncExpandedPrompts(el);
+        hydrateRichContent(el, { skipScrollPin: true });
+        const didFill = fillViewportTail();
+        if (didFill && el._chunking) {
           syncExpandedPrompts(el);
-          hydrateRichContent(el);
+          hydrateRichContent(el, { skipScrollPin: true });
         }
         // ALWAYS commit bottom scroll position BEFORE starting the reveal animation
         // so the viewport is 100% positioned (0px jump) on the very first visible frame.
@@ -37189,7 +37764,7 @@
       if (!el._chunking) return;
       const prependNext = () => {
         el._chunkTimer = 0;
-        if (drawOpts?.isAlive && !drawOpts.isAlive()) { el._chunking = false; el._backfilling = false; el._startBackfill = null; el._fillViewportTail = null; return; }
+        if (el._chunkState !== cs || (drawOpts?.isAlive && !drawOpts.isAlive())) { cancelChunking(); return; }
         // Never mutate scrollTop or prepend above the viewport while the user's finger is touching
         // the scroller (prevents iOS WebKit ScrollingTree scroll-offset fights & jumps).
         if (el._wdTouchActive) {
@@ -37197,12 +37772,12 @@
           return;
         }
         el._backfilling = true;
-        const nextStart = Math.max(0, curStart - 10);
-        for (let gi = nextStart; gi < curStart; gi++) {
-          blocks[gi] = renderTurnBlock(groups[gi], msgs, el, renderOpts);
-          turnDataSigs[gi] = tlTurnDataSig(groups[gi]);
+        const nextStart = Math.max(0, cs.curStart - wdStep);
+        for (let gi = nextStart; gi < cs.curStart; gi++) {
+          cs.blocks[gi] = renderTurnBlock(cs.groups[gi], cs.msgs, el, cs.renderOpts);
+          cs.turnDataSigs[gi] = tlTurnDataSig(cs.groups[gi]);
         }
-        const chunkHtml = blocks.slice(nextStart, curStart).join("");
+        const chunkHtml = cs.blocks.slice(nextStart, cs.curStart).join("");
         const scEl = scroller(el);
         const distBot = scEl ? (scEl.scrollHeight - scEl.scrollTop - scEl.clientHeight) : 0;
         // Strict bottom check (<=2px): if the user already nudged upward (even 10-50px),
@@ -37259,25 +37834,25 @@
           if (scEl.style) scEl.style.overflowAnchor = prevOA;
         }
         if (prependedNodes) {
-          for (const n of prependedNodes) markNodeEarlierEntering(n);
+          markEarlierNodesEntering(prependedNodes);
         }
-        curStart = nextStart;
-        if (curStart > 0) {
-          el._chunkTimer = setTimeout(prependNext, 32);
+        cs.curStart = nextStart;
+        if (cs.curStart > 0) {
+          el._chunkTimer = setTimeout(prependNext, el.id === "wd-thread" ? 20 : 32);
         } else {
           finishAll({ skipEarlierRowSync: syncedEarlierAtomically });
         }
       };
       const startBackfill = () => {
-        if (backfillStarted || !el._chunking) return;
-        backfillStarted = true;
-        if (drawOpts?.isAlive && !drawOpts.isAlive()) { el._chunking = false; el._backfilling = false; el._startBackfill = null; el._fillViewportTail = null; return; }
+        if (cs.backfillStarted || !el._chunking || el._chunkState !== cs) return;
+        cs.backfillStarted = true;
+        if (drawOpts?.isAlive && !drawOpts.isAlive()) { cancelChunking(); return; }
         el._backfilling = true;
         el._chunkTimer = setTimeout(prependNext, 16);
       };
       el._startBackfill = startBackfill;
       if (!drawOpts?.deferBackfill) {
-        backfillStarted = true;
+        cs.backfillStarted = true;
         el._backfilling = true;
         el._chunkTimer = setTimeout(prependNext, shouldReveal ? (el._revealBackfillDelay || 280) : 32);
       }
@@ -37298,7 +37873,7 @@
       el._sig = sig;
       el._blocks = blocks;
       el._turnContentKeys = turnContentKeys;
-      if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+      if (!el._deferEarlierRowSync) syncEarlierRowPreservingScroll(el, desiredEarlierRowState(el), { skipSyncScroll });
       return;
     }
     const old = el._blocks;
@@ -37315,31 +37890,37 @@
       turnNodes.length === old.length &&
       (old.length === 0 || turnNodes[old.length - 1] === el._last)
     );
-    const canPatchInPlace = !!(
-      !el._animateEarlierPrepend &&
-      domMatchesOld &&
-      turnIds.length >= oldIds.length &&
-      oldIds.every((id, idx) => turnIds[idx] === id)
-    );
+    const fwdAlign = (!el._animateEarlierPrepend && domMatchesOld) ? alignForwardTurnOverlap(oldIds, turnIds, false) : null;
+    const canPatchInPlace = !!fwdAlign;
     let didIncrementalAppend = false;
     let didPrependPatch = false;
     let hydrateTargets = null; // null => full container hydrateRichContent(el)
     let promptsDirty = true;
     if (canPatchInPlace && typeof document.createElement === "function") {
-      // Patch only turns whose underlying message/status data actually changed,
-      // reconciling inside each turn by segment/capsule/step key so existing nodes
-      // never flash or replay motion, and live->done CoT collapse glides smoothly (#t21066).
+      const dropHead = fwdAlign.dropHead;
+      const overlap = old.length - dropHead;
+      if (dropHead > 0 && !was && !el._pendingReconnectAnchor) {
+        const s = scroller(el);
+        if (s && s.clientHeight > 0) {
+          el._pendingReconnectAnchor = { anchors: capturePrependAnchors(el, s), prevST: s.scrollTop, prevSH: s.scrollHeight };
+        }
+      }
+      for (let d = 0; d < dropHead; d++) turnNodes[d].remove?.();
       hydrateTargets = [];
       promptsDirty = false;
       const patchDirty = { nodes: hydrateTargets, promptChanged: false };
-      for (let j = 0; j < old.length; j++) {
-        if (oldDataSigs[j] === turnDataSigs[j]) continue;
-        const nextNodes = parseHtmlNodes(blocks[j]);
+      for (let k = 0; k < overlap; k++) {
+        const oldIdx = dropHead + k;
+        const idChanged = oldIds[oldIdx] !== turnIds[k];
+        if (!idChanged && oldDataSigs[oldIdx] === turnDataSigs[k]) continue;
+        const nextNodes = parseHtmlNodes(blocks[k]);
         const nextNode = nextNodes?.[0];
-        if (nextNode && turnNodes[j]) {
-          didIncrementalAppend = true;
-          if (!patchTurnInPlace(turnNodes[j], nextNode, true, el, patchDirty)) {
-            turnNodes[j].replaceWith(nextNode);
+        if (nextNode && turnNodes[oldIdx]) {
+          if (idChanged && turnNodes[oldIdx].dataset) turnNodes[oldIdx].dataset.turnId = turnIds[k] || "";
+          const animateTurn = !idChanged || k > 0;
+          if (animateTurn) didIncrementalAppend = true;
+          if (!patchTurnInPlace(turnNodes[oldIdx], nextNode, animateTurn, el, patchDirty)) {
+            turnNodes[oldIdx].replaceWith(nextNode);
             for (const a of nextNode.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
             hydrateTargets.push(nextNode);
             promptsDirty = true;
@@ -37347,41 +37928,13 @@
         }
       }
       if (patchDirty.promptChanged) promptsDirty = true;
-      if (blocks.length > old.length) {
+      if (blocks.length > overlap) {
         didIncrementalAppend = true;
-        const appended = parseHtmlNodes(blocks.slice(old.length).join(""));
-        if (appended && appended.length && typeof el.appendChild === "function") {
-          for (const node of appended) {
-            for (const a of node.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
-            el.appendChild(node);
-            hydrateTargets.push(node);
-            const multiAsst = node.classList?.contains?.("turn") && node.children?.length
-              ? Array.from(node.children).filter((c) => c.classList?.contains?.("assistant") && c.children?.length >= 2)
-              : [];
-            if (multiAsst.length && node.children.length <= 3) {
-              for (const seg of Array.from(node.children)) {
-                if (seg.classList?.contains?.("assistant") && seg.children?.length >= 2) {
-                  markAssistantBubbleReveal(seg);
-                } else {
-                  markNodeEntering(seg);
-                }
-              }
-            } else {
-              markNodeEntering(node);
-            }
-          }
-          promptsDirty = true;
-        } else {
-          el.insertAdjacentHTML("beforeend", blocks.slice(old.length).join(""));
-          hydrateTargets = null;
-          promptsDirty = true;
-        }
+        if (!appendStreamTurns(el, blocks.slice(overlap), hydrateTargets)) hydrateTargets = null;
+        promptsDirty = true;
       }
-      if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+      if (!el._deferEarlierRowSync) syncEarlierRowPreservingScroll(el, desiredEarlierRowState(el), { skipSyncScroll });
     } else if (domMatchesOld && oldKeys && old.length > 0 && blocks.length >= old.length && typeof el.insertBefore === "function") {
-      // Suffix-preserving prepend reconciliation: keep existing turn DOM nodes alive
-      // (zero replay on existing turns, exact anchor stability) and softly animate only
-      // the newly prepended historical turns.
       let suffixMatched = 0;
       let oi = oldKeys.length - 1;
       let ni = turnContentKeys.length - 1;
@@ -37442,9 +37995,9 @@
               if (!patchTurnInPlace(lastCur, lastNext, false, el)) lastCur.replaceWith(lastNext);
             }
           }
-          if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+          if (!el._deferEarlierRowSync) syncEarlierRowPreservingScroll(el, desiredEarlierRowState(el), { skipSyncScroll });
           if (el._animateEarlierPrepend) {
-            for (const node of newPrefixNodes) markNodeEarlierEntering(node);
+            markEarlierNodesEntering(newPrefixNodes);
           }
         }
       } else if (el._animateEarlierPrepend && oldKeys.length === 1 && turnNodes[0]) {
@@ -37467,15 +38020,16 @@
           if (lastNext?.dataset?.turnId) el._mutatedPrependTurnIds?.add?.(lastNext.dataset.turnId);
           const prefixNodes = blocks.length > 1 ? parseHtmlNodes(blocks.slice(0, blocks.length - 1).join("")) : null;
           if (curTurn.dataset && lastNext.dataset) curTurn.dataset.turnId = lastNext.dataset.turnId || "";
-          if (patchTurnInPlace(curTurn, lastNext, false, el)) {
+          const earlierNodes = [];
+          if (patchTurnInPlace(curTurn, lastNext, false, el, { earlierNodes })) {
             didPrependPatch = true;
             if (prefixNodes && prefixNodes.length) {
               for (const node of prefixNodes) {
                 el.insertBefore(node, curTurn);
-                markNodeEarlierEntering(node);
               }
             }
-            if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+            markEarlierNodesEntering([...(prefixNodes || []), ...earlierNodes]);
+            if (!el._deferEarlierRowSync) syncEarlierRowPreservingScroll(el, desiredEarlierRowState(el), { skipSyncScroll });
           }
         }
       }
@@ -37495,7 +38049,7 @@
         while (k < old.length && k < blocks.length && old[k] === blocks[k]) k++;
         for (let i = turnNodes.length - 1; i >= k; i--) turnNodes[i].remove?.();
         el.insertAdjacentHTML("beforeend", blocks.slice(k).join(""));
-        if (!el._deferEarlierRowSync) syncEarlierRow(el, desiredEarlierRowState(el));
+        if (!el._deferEarlierRowSync) syncEarlierRowPreservingScroll(el, desiredEarlierRowState(el), { skipSyncScroll });
       } else {
         const curRow = findEarlierRow(el);
         const earlierState = el._deferEarlierRowSync
@@ -37707,9 +38261,9 @@
         const key = seg.segKey || t.id;
         if (seg.status === "active") {
           nextActive.add(key);
-        } else if (st.activeTurnIds.has(key) || st.activeTurnIds.has(t.id)) {
+        } else if (st.activeTurnIds.has(key) || (t.status === "done" && key === t.id && st.activeTurnIds.has(t.id))) {
           // Active -> Done transition: keep open silently if the user manually inspected it.
-          if (st.pinnedTurnIds.has(key) || st.pinnedTurnIds.has(t.id)) {
+          if (st.pinnedTurnIds.has(key) || (t.status === "done" && key === t.id && st.pinnedTurnIds.has(t.id))) {
             st.openTurnIds.add(key);
             st.closedTurnIds.delete(key);
           } else {
@@ -37739,7 +38293,7 @@
       const parts = [turn.id, turn.status, segSig, turn.user ? `${turn.user.index}:${turn.user.msg.text || ""}` : ""];
       for (const it of turn.rawItems) {
         const m = it.msg;
-        parts.push(`${it.index}:${m.kind}:${m.phase || ""}:${m.status || ""}:${m.step_id || ""}:${m.name || ""}:${m.error ? 1 : 0}:${m.truncated ? 1 : 0}:${m.duration_ms || 0}:${(m.text || "").length}:${(m.output || "").length}:${(m.diff || "").length}`);
+        parts.push(`${it.index}:${m.kind}:${m.phase || ""}:${m.status || ""}:${m.step_id || ""}:${m.name || ""}:${m.error ? 1 : 0}:${m.truncated ? 1 : 0}:${m.duration_ms || 0}:${(m.text || "").length}:${(m.input || "").length}:${(m.detail || "").length}:${(m.summary || "").length}:${(m.output || "").length}:${(m.diff || "").length}`);
       }
       return parts.join("|");
     } catch {
@@ -37778,17 +38332,7 @@
     const s = rounded % 60;
     return `${m}m ${s < 10 ? "0" : ""}${s}s`;
   }
-  function tlFormatCompactDurMs(ms) {
-    const n = Number(ms);
-    if (!Number.isFinite(n) || n < 50) return "";
-    const sec = n / 1000;
-    if (sec < 10) return sec.toFixed(1) + "s";
-    const rounded = Math.round(sec);
-    if (rounded < 60) return rounded + "s";
-    const m = Math.floor(rounded / 60);
-    const s = rounded % 60;
-    return `${m}m ${s < 10 ? "0" : ""}${s}s`;
-  }
+  function tlFormatCompactDurMs(ms) { return tlFormatDurMs(ms); }
   function tlFormatRunningMs(ms) {
     const sec = Math.max(0.1, Number(ms) / 1000);
     if (sec < 60) return sec.toFixed(1) + "s";
@@ -38401,7 +38945,7 @@
 
       const anchorAttr = anchorKey ? ` data-anchor-key="${esc(anchorKey)}"` : "";
       return `<div class="tl-capsule is-done${isOpen ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
-        + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isOpen ? "true" : "false"}">`
+        + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(summaryText)}">`
         + `<span class="tl-cap-ico" aria-hidden="true">${tlDoneCheckSvg()}</span>`
         + `<span class="tl-cap-main"><span class="tl-cap-summary" title="${esc(summaryText)}">${esc(summaryText)}</span>${warnHtml}</span>`
         + `<span class="tl-cap-right">${tlChevronSvg()}</span>`
@@ -38411,9 +38955,6 @@
         + `</div>`;
     }
 
-    // Active segment: cardless live capsule showing the concrete latest command/file on a single row.
-    // While waiting on background tasks (segWaiting), keep the rail expanded by default (unless
-    // manually collapsed) and never stamp it done until the worker truly settles into idle/done.
     const isExpanded = segWaiting
       ? !tlState.closedTurnIds.has(segKey)
       : (tlState.openTurnIds.has(segKey) || (!foldEnabled && !tlState.closedTurnIds.has(segKey)));
@@ -38482,9 +39023,10 @@
     const grouped = tlGroupConsecutiveSteps(steps);
     const railInnerHtml = grouped.map((s) => renderTlStep(s, tlState)).join("");
 
+    const headTitle = liveHead?.fullTitle || liveHead?.target || phasePhrase;
     const anchorAttr = anchorKey ? ` data-anchor-key="${esc(anchorKey)}"` : "";
     return `<div class="tl-capsule is-live${segWaiting ? " is-waiting" : ""}${isExpanded ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
-      + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isExpanded ? "true" : "false"}">`
+      + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isExpanded ? "true" : "false"}"${headTitle ? ` title="${esc(headTitle)}"` : ""}>`
       + `<span class="tl-cap-ico" aria-hidden="true"><span class="tl-spin"></span></span>`
       + `<span class="tl-cap-main"><span class="shimmer-phrase">${esc(phasePhrase)}</span>${liveSummaryHtml}${warnHtml}</span>`
       + `<span class="tl-cap-right">${durHtml}${tlChevronSvg()}</span>`
@@ -38807,7 +39349,6 @@
     if (el.id === "wd-thread") {
       el._awaitingLoad = false;
       el.classList?.remove?.("is-switching-load");
-      syncWdStartupStage(el, false);
     }
     const note = esc(tx("detail.fallbackShell", "普通终端，这里显示终端输出"));
     el._sig = "";
@@ -38815,6 +39356,7 @@
     el._tailRawSig = "";
     el._tailCacheKey = "";
     el._renderedCacheKey = "";
+    if (el.id === "wd-thread") el._renderedWorkerKey = activeWorkerKey || "";
     el._blocks = null;
     el._last = null;
     el._lazyRuns = null;
@@ -38868,7 +39410,6 @@
       sig = `startup-delayed:${rawTask}|${kickerSig}|${delayedLabel}|${btnLabel}|${hasTerm ? "1" : "0"}`;
     }
     el._startupBriefAutoExpanded = !!(briefHtml && el._taskBriefManualState == null && briefHtml.includes("is-startup-open"));
-    syncWdStartupStage(el, !(isDelayed && hasTerm));
     if (el._sig === sig) {
       if (isDelayed && hasTerm && el._startupTermMounted) {
         const pre = el.querySelector?.(".wd-startup-term");
@@ -38893,6 +39434,7 @@
     el._tailRawSig = "";
     el._tailCacheKey = "";
     el._renderedCacheKey = "";
+    if (el.id === "wd-thread") el._renderedWorkerKey = activeWorkerKey || "";
     el._blocks = null;
     el._last = null;
     el._lazyRuns = null;
@@ -38972,9 +39514,14 @@
       if (pre && pre.textContent !== norm.tail) pre.textContent = norm.tail;
       if (meta && meta.textContent !== norm.meta) meta.textContent = norm.meta;
       box.hidden = false;
+      syncTlLiveWhisper(th, l.tail);
       if (wasHidden) stick(th, was);
+      if (th._msgs?.length && typeof th._redraw === "function" && (th._lastLiveWorking === false || !!th._lastLiveWaiting)) {
+        queueMicrotask(() => { if (current && curMode() === "chat") th._redraw?.(); });
+      }
       return;
     }
+    const nextWaiting = l.status === "waiting";
     let html = "";
     if (l.status === "blocked" && l.approval) {
       const v = find(current);
@@ -38988,6 +39535,9 @@
     const changed = nextHidden !== wasHidden || (htmlChanged && !!html && wasHidden);
     box.hidden = nextHidden;
     if (changed) stick(th, was);
+    if (th._msgs?.length && typeof th._redraw === "function" && (!!th._lastLiveWorking || !!th._lastLiveWaiting !== nextWaiting)) {
+      queueMicrotask(() => { if (current && curMode() === "chat") th._redraw?.(); });
+    }
   }
 
   let _askPatchTpl = null;
@@ -39259,20 +39809,12 @@
     return { q: blocks[last].text, blocks: blocks.filter((_, k) => k !== last) };
   }
 
-  // #t17134: login/auth-shaped cards get a restrained bottom hint (signed-out
-  // engine or service missing proxy inheritance); ordinary approval cards never
-  // match. #t17158: the hint hosts a one-click retry via the existing
-  // POST /api/super/router/restart through the global [data-act] delegation,
-  // covering both #live and #super-thread to relaunch the stuck login process.
   const LOGIN_AUTH_CARD_RE = /(not\s+(?:signed|logged)\s+in|signed\s*out|logged\s*out|please\s+(?:sign|log)\s*in|\bsign[-\s]?in(?:\b|$)|\blog[-\s]?in(?:\b|$)|login\s+required|login\s+method|select\s+login|choose\s+(?:a\s+)?login|oauth|unauthori[sz]ed|authentication\s+required|session\s+(?:has\s+)?expired|token\s+expired|invalid\s+(?:api[ -]?key|credentials?|token)|登录|登陆|未登录|请登录|重新登录|登录(?:已)?(?:过期|失效|超时)|选择登录|登录方式|扫码登录|授权登录|鉴权|身份认证|认证(?:失败|过期|失效))/i;
   function loginAuthCardMatches(text) {
     return !!text && LOGIN_AUTH_CARD_RE.test(String(text));
   }
   function loginAuthHintHTML(cardText) {
     if (!loginAuthCardMatches(cardText)) return "";
-    // tx() returns the template with the {cmd} placeholder intact when no vars
-    // are passed; esc() leaves braces untouched, then we inject the one trusted
-    // command chip as markup.
     const tpl = tx("collie.askLoginProxyHint", "未登录该引擎或后台未继承代理？可点左上角切换其他引擎，或在终端运行 {cmd}");
     const sentence = esc(tpl).replace("{cmd}", '<code class="ask-login-cmd">collie service sync-env</code>');
     const retryBtn = `<button type="button" class="ask-login-retry" data-act="login-retry"><svg class="ask-login-retry-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="ask-login-retry-label">${esc(tx("collie.askLoginRetry", "我已登录，重试"))}</span></button>`;
@@ -39333,13 +39875,7 @@
   // A file path in a message: ~/… or /…, ending in a name with an extension.
   // It runs on escaped text, so it never meets a raw quote or tag.
   const FILE_RE = /(^|[\s`(（：，、；>;])((?:~|\/)[\w.\-+@%~\/]*\/[\w.\-+@%~]+\.[A-Za-z0-9]{1,8})(?![\w\/])/g;
-  // Local system, daemon, socket, binary, key, and temp file extensions that
-  // frequently appear in shell commands (e.g. launchctl .../com.collie.node.plist)
-  // and must stay plain copyable text rather than clickable <a> links/chips.
   const NON_LINK_LOCAL_EXT_RE = /\.(?:plist|service|socket|timer|target|mount|path|slice|scope|sock|pid|lock|lck|dylib|so|dll|exe|dmg|pkg|deb|rpm|app|bin|o|a|class|pyc|pyo|wasm|mobileconfig|provisionprofile|xcodeproj|xcworkspace|pbxproj|icns|ttf|otf|woff2?|eot|pem|key|crt|cer|der|p12|pfx|keystore|jks|sqlite|sqlite3|db|db-shm|db-wal|swp|swo|bak|tmp)$/i;
-  // Local file extensions that are NOT valid ICANN DNS TLDs; guards URL
-  // linkifiers from turning file-like hostnames (e.g. http://com.collie.node.plist)
-  // into external links while keeping valid TLDs (.pl, .dev, .io, .sh, .local, etc.).
   const NON_URL_HOST_EXT_RE = /\.(?:plist|service|socket|timer|target|mount|slice|scope|sock|pid|lock|lck|dylib|dll|exe|dmg|pkg|deb|rpm|bin|pyc|pyo|wasm|mobileconfig|xcodeproj|xcworkspace|pbxproj|icns|ttf|otf|woff2?|eot|pem|crt|cer|der|p12|pfx|keystore|jks|sqlite|sqlite3|swp|swo|bak|tmp|jsonl|yaml|yml|toml|conf|cfg|ini|env|txt|pdf|docx?|xlsx?|pptx?|csv|tsv|xml|html?|css|scss|less|tsx|jsx|mjs|cjs|cpp|hpp|java|swift|kt|vue|svelte|diff|patch|log|png|jpe?g|gif|webp|svg|bmp|ico|mp4|webm|m4v|tar|gz|tgz|bz2|xz|7z|rar)$/i;
   function isNonLinkLocalPath(rawPath) {
     const p = String(rawPath || "").trim();
@@ -39350,10 +39886,6 @@
     return !!h && NON_URL_HOST_EXT_RE.test(h);
   }
 
-  // ───────────────────────────── offline syntax highlighter
-  // Pure local single-pass lexical scanner: zero external dependencies, O(N)
-  // non-backtracking rules, and every slice passes through esc() so output is
-  // XSS-safe and preserves exact textContent when copying selected lines.
   const HL_MAX_BYTES = 200 * 1024, HL_MAX_LINES = 5000;
   const LANG_LABELS = {
     go: "Go", py: "Python", js: "JavaScript", ts: "TypeScript", jsx: "JSX", tsx: "TSX",
@@ -39697,13 +40229,6 @@
   const CSV_MAX_PARSE_ROWS = 5000;
   const CSV_PAGE_SIZE = 100;
   const CSV_NUM_RE = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$/;
-  // Relative-path fallback context for clicks originating in a Worker/Thread
-  // drawer: the clicked spelling is repo-relative (e.g. web/app.js) and the
-  // drawer knows the workspace cwd (e.g. ~/agent-workspace). When the direct
-  // cwd/rel join misses, the backend scans exactly one level of non-hidden
-  // subdirectories for a unique hit and announces the real path via
-  // X-Collie-Resolved-Path; multiple hits come back as a 404 JSON body with
-  // a candidates list and must be surfaced instead of guessed.
   function fileRelContextFromOpts(opts = {}) {
     const cwd = String(opts.cwd || "").trim();
     const rel = String(opts.rawRelPath || "").trim();
@@ -40246,12 +40771,187 @@
     }
     return `<div class="fv-err"><p class="fv-note">${esc(msg)}</p>${pathHtml}${btnHtml}</div>`;
   }
+  let fvAnchorSeq = 0, fvAnchorPulseTimer = 0;
+  function normalizeMdAnchorText(raw) {
+    return String(raw || "")
+      .replace(/^\[[ xX~/]\]\s*/, "")
+      .replace(/[\u200b-\u200d\ufeff]/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/[…]+$/, "")
+      .trim()
+      .toLowerCase();
+  }
+  function stripMdLineForAnchor(rawLine) {
+    let s = String(rawLine || "").trim();
+    s = s.replace(/^#{1,6}\s+/, "");
+    s = s.replace(/^[-*+•]\s+/, "");
+    s = s.replace(/^\d+[.)]\s+/, "");
+    s = s.replace(/^`?\[[ xX~/]\]`?\s+/, "");
+    s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+    s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    s = s.replace(/`([^`]+)`/g, "$1");
+    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "$1");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
+    s = s.replace(/~~([^~]+)~~/g, "$1");
+    s = s.replace(/(^|[\s(（])\*([^*\n]+)\*/g, "$1$2");
+    return normalizeMdAnchorText(s);
+  }
+  function findMarkdownAnchorTarget(rootEl, rawText, anchor) {
+    if (!rootEl || !anchor || typeof rootEl.querySelectorAll !== "function") return null;
+    const normTitle = normalizeMdAnchorText(anchor.title || "");
+    const normObj = normalizeMdAnchorText(anchor.objective || "");
+    const lineNum = Number(anchor.line) || 0;
+    const wantKind = anchor.kind === "heading" ? "heading" : "item";
+
+    let rawNorm = "";
+    let rawKind = wantKind;
+    let rawOrd = -1;
+    if (lineNum > 0 && rawText) {
+      const rawLines = String(rawText).replace(/\r\n?/g, "\n").split("\n");
+      let inFence = false;
+      let hIdx = -1;
+      let liIdx = -1;
+      for (let i = 0; i < rawLines.length; i++) {
+        const l = rawLines[i];
+        const t = l.trim();
+        if (/^(?:`{3,}|~{3,})/.test(t)) { inFence = !inFence; continue; }
+        if (inFence) continue;
+        const isH = /^#{1,4}\s+/.test(l);
+        const isLi = /^\s*(?:[-*+•]|\d+[.)])\s+/.test(l);
+        if (isH) hIdx++;
+        if (isLi) liIdx++;
+        if (i + 1 === lineNum) {
+          rawNorm = stripMdLineForAnchor(l);
+          if (isH) { rawKind = "heading"; rawOrd = hIdx; }
+          else if (isLi) { rawKind = "item"; rawOrd = liIdx; }
+          break;
+        }
+      }
+    }
+
+    const headings = [...(rootEl.querySelectorAll("h1, h2, h3, h4, h5, h6") || [])];
+    const items = [...(rootEl.querySelectorAll("li") || [])];
+    const allNodes = [...(rootEl.querySelectorAll("h1, h2, h3, h4, h5, h6, li") || [])];
+    const objByNode = new Map();
+    let curHeadingNorm = "";
+    for (const n of allNodes) {
+      if (/^H[1-6]$/i.test(n.tagName || "")) curHeadingNorm = normalizeMdAnchorText(n.textContent || "");
+      else objByNode.set(n, curHeadingNorm);
+    }
+
+    const primaryList = rawKind === "heading" ? headings : items;
+    const fallbackList = rawKind === "heading" ? items : headings;
+
+    const matchesText = (elNorm) => {
+      if (!elNorm) return false;
+      if (rawNorm && (elNorm === rawNorm || elNorm.startsWith(rawNorm) || rawNorm.startsWith(elNorm))) return true;
+      if (normTitle && (elNorm === normTitle || elNorm.startsWith(normTitle) || elNorm.includes(normTitle))) return true;
+      return false;
+    };
+
+    if (rawOrd >= 0 && rawOrd < primaryList.length) {
+      const direct = primaryList[rawOrd];
+      if (matchesText(normalizeMdAnchorText(direct.textContent || ""))) return direct;
+    }
+
+    const pickBest = (list, useOrd) => {
+      let best = null, bestScore = 0;
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        const elNorm = normalizeMdAnchorText(el.textContent || "");
+        if (!elNorm) continue;
+        let score = 0;
+        if (rawNorm && elNorm === rawNorm) score = 120;
+        else if (normTitle && elNorm === normTitle) score = 110;
+        else if (normTitle && elNorm.startsWith(normTitle)) score = 95;
+        else if (rawNorm && rawNorm.length >= 4 && (elNorm.startsWith(rawNorm) || rawNorm.startsWith(elNorm))) score = 85;
+        else if (normTitle && normTitle.length >= 2 && elNorm.includes(normTitle)) score = 75;
+        else if (rawNorm && rawNorm.length >= 8 && elNorm.includes(rawNorm.slice(0, 24))) score = 65;
+        if (score <= 0) continue;
+        if (normObj) {
+          const hNorm = objByNode.get(el) || "";
+          if (hNorm && (hNorm === normObj || hNorm.includes(normObj) || normObj.includes(hNorm))) score += 12;
+        }
+        if (useOrd && rawOrd >= 0) {
+          score += Math.max(0, 8 - Math.abs(i - rawOrd));
+        }
+        if (score > bestScore) { bestScore = score; best = el; }
+      }
+      return best;
+    };
+
+    return pickBest(primaryList, true) || pickBest(fallbackList, false) || null;
+  }
+  function scrollIntoViewSettled(target, scroller, behavior) {
+    if (!target || typeof target.scrollIntoView !== "function") return Promise.resolve();
+    let res;
+    try {
+      res = target.scrollIntoView({ behavior, block: "center", inline: "nearest" });
+    } catch {
+      try { res = target.scrollIntoView(); } catch { return Promise.resolve(); }
+    }
+    if (res && typeof res.then === "function") return res;
+    if (behavior !== "smooth" || !scroller || typeof scroller.addEventListener !== "function") {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let tid = 0;
+      const done = () => {
+        clearTimeout(tid);
+        scroller.removeEventListener("scrollend", done);
+        scroller.removeEventListener("scroll", onScroll);
+        resolve();
+      };
+      const onScroll = () => {
+        clearTimeout(tid);
+        tid = setTimeout(done, 100);
+      };
+      scroller.addEventListener("scrollend", done, { once: true });
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+      tid = setTimeout(done, 110);
+    });
+  }
+  function pulseMarkdownAnchor(rootEl, target) {
+    if (!target?.classList) return;
+    if (fvAnchorPulseTimer) { clearTimeout(fvAnchorPulseTimer); fvAnchorPulseTimer = 0; }
+    for (const prev of rootEl?.querySelectorAll?.(".is-anchor-pulse") || []) {
+      prev.classList.remove("is-anchor-pulse");
+    }
+    void target.offsetWidth;
+    target.classList.add("is-anchor-pulse");
+    fvAnchorPulseTimer = setTimeout(() => {
+      fvAnchorPulseTimer = 0;
+      target.classList?.remove("is-anchor-pulse");
+    }, 2500);
+  }
+  function applyFileAnchor(bodyEl, seqId, rawText, anchor) {
+    const rootEl = bodyEl?.querySelector?.("#fv-code-src") || bodyEl;
+    const target = findMarkdownAnchorTarget(rootEl, rawText, anchor);
+    if (!target) return false;
+    const anchorId = ++fvAnchorSeq;
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior = reduced ? "auto" : "smooth";
+    const run = async () => {
+      if (anchorId !== fvAnchorSeq || seqId !== fileSeq || !target.isConnected) return;
+      await scrollIntoViewSettled(target, bodyEl, behavior);
+      if (anchorId !== fvAnchorSeq || seqId !== fileSeq || !target.isConnected) return;
+      pulseMarkdownAnchor(rootEl, target);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => { run(); });
+    else run();
+    return true;
+  }
   function applyFileScroll(bodyEl, seqId, opts = {}) {
     if (!bodyEl) return;
+    if (opts.anchor && !opts.restoringFileNav) {
+      if (applyFileAnchor(bodyEl, seqId, fvCur?.rawText || "", opts.anchor)) return;
+    }
     const top = opts.restoringFileNav ? Math.max(0, Number(opts.restoreScrollTop) || 0) : 0;
     const left = opts.restoringFileNav ? Math.max(0, Number(opts.restoreScrollLeft) || 0) : 0;
-    bodyEl.scrollTop = top;
-    bodyEl.scrollLeft = left;
+    if (opts.restoringFileNav || !opts.preResetScroll) {
+      bodyEl.scrollTop = top;
+      bodyEl.scrollLeft = left;
+    }
     if (opts.restoringFileNav && (top > 0 || left > 0) && typeof requestAnimationFrame === "function") {
       requestAnimationFrame(() => {
         if (seqId === fileSeq && bodyEl) {
@@ -40487,11 +41187,18 @@
     const relQS = fileRelQuerySuffix(fileRelContextFromOpts(opts));
     if (!opts.invalid && IMG_EXT.test(primaryPath)) { openLightbox([{ path: primaryPath }], 0); return; }
     const body = $("#fv-body");
-    if (opts.fromFileNav && !opts.invalid && fvCur) {
+    if (!opts.invalid && fvCur) {
       const sameCur = (fvCur.path && fvCur.path === primaryPath) || (fvCur.reqPath && fvCur.reqPath === primaryPath);
       if (sameCur) {
-        if (body) body.scrollTop = 0;
-        return;
+        if (opts.anchor && !opts.forceReload && fvCur.kind === "text" && MD_EXT.test(fvCur.path || fvCur.reqPath || primaryPath) && body?.querySelector?.("#fv-code-src")) {
+          showFilePane(opts);
+          applyFileScroll(body, fileSeq, opts);
+          return;
+        }
+        if (opts.fromFileNav) {
+          if (body) body.scrollTop = 0;
+          return;
+        }
       }
     }
     const prevEntry = opts.fromFileNav ? captureFileNavEntry() : null;
@@ -40640,15 +41347,17 @@
     }
     if (MD_EXT.test(usedPath)) {
       syncFileBar("fv", { langLabel: "Markdown", copyable: true, copyTitle: tx("file.copyMd", "复制 Markdown 源码"), downloadable: canDl, wideHref: wHref });
+      if (!opts.restoringFileNav && !opts.anchor) { body.scrollTop = 0; body.scrollLeft = 0; }
       body.innerHTML = `<div class="msg assistant fv-md" id="fv-code-src">${md(text, { basePath: f.path || usedPath })}</div>${cut}`;
       hydrateRichContent(body);
-      applyFileScroll(body, seq, opts);
+      applyFileScroll(body, seq, { ...opts, preResetScroll: !opts.restoringFileNav && !opts.anchor });
       if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || usedPath);
       return;
     }
+    if (!opts.restoringFileNav && !opts.anchor) { body.scrollTop = 0; body.scrollLeft = 0; }
     const lang = renderCodeBody(body, usedPath, text, cut, "fv-code-src", false);
     syncFileBar("fv", { langLabel: lang ? lang.label : "", copyable: true, copyTitle: tx("file.copyAll", "复制全文"), downloadable: canDl, wideHref: wHref });
-    applyFileScroll(body, seq, opts);
+    applyFileScroll(body, seq, { ...opts, preResetScroll: !opts.restoringFileNav && !opts.anchor });
     if (view === "collie") syncActiveFileMarks($("#super-thread"), f.path || usedPath);
   }
   async function openWideFile(rawQuery, restore = null) {
@@ -41063,13 +41772,14 @@
   function downvoteNoteBtn(id, show = false) {
     return `<button type="button" class="dv-note-btn" data-dv-note="${esc(id)}" title="${esc(tx("downvote.addNoteTitle", "引用这条回复补充说明"))}"${show ? "" : " hidden"}>${esc(tx("downvote.addNote", "补一句"))}</button>`;
   }
-  const pinActBtn = (id, pinned) => `<button type="button" class="pin-btn${pinned ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${pinned}" title="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(pinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
+  const pinActBtn = (id, on) => `<button type="button" class="pin-btn${on ? " on" : ""}" data-pin="${esc(id)}" aria-pressed="${!!on}" title="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}" aria-label="${esc(on ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住"))}">${ICON_PIN}</button>`;
   const focusActBtn = (id, rootId) => rootId ? `<button type="button" class="focus-btn" data-open-thread="${esc(rootId)}" data-focus-msg="${esc(id)}" aria-expanded="false" title="${esc(tx("collie.focusThread", "话题专注"))}" aria-label="${esc(tx("collie.focusThread", "话题专注"))}">${ICON_TOPIC}</button>` : "";
   const msgActs = (e, at, pinned = false, focusRoot = "", claps = 0, copyOpenTarget = null, downvoted = false, dvNote = false) => e.id ? `<div class="msg-acts">
       ${copyOpenTarget ? renderCopyOpenBtnHtml(e.id, copyOpenTarget, "main") : ""}
       ${clapActBtn(e.id, claps)}
       ${downvoteActBtn(e.id, downvoted)}
       ${downvoteNoteBtn(e.id, downvoted && dvNote)}
+      <span class="act-sep" aria-hidden="true"></span>
       <button type="button" data-copy="${esc(e.id)}" title="${esc(tx("common.copy", "复制"))}" aria-label="${esc(tx("common.copy", "复制"))}">${ICON_COPY}</button>
       <button type="button" class="re-btn" data-re="${esc(e.id)}" title="${esc(tx("collie.quoteReply", "引用回复"))}" aria-label="${esc(tx("collie.quoteReply", "引用回复"))}">${ICON_QUOTE}</button>
       ${focusActBtn(e.id, focusRoot)}
@@ -43100,9 +43810,6 @@
   function openNativeAppUrl(rawUrl) {
     const safeHref = parseSafeSourceUrl(rawUrl);
     if (!safeHref || /^https?:\/\//i.test(safeHref)) return false;
-    // Native custom app schemes (e.g. myapp://...) invoke the OS handler
-    // directly in-place via same-window trigger on every platform
-    // (iOS/iPadOS/macOS/desktop), never opening a _blank tab or popup stub.
     if (openViaGestureAnchor(safeHref, { sameWindow: true })) return true;
     try { window.location.href = safeHref; return true; } catch { return false; }
   }
@@ -43110,13 +43817,6 @@
     if (isNativeAppSourceUrl(rawUrl)) return openNativeAppUrl(rawUrl);
     const parsed = parseSafeExternalUrl(rawUrl);
     if (!parsed) return false;
-    // On iOS/iPadOS Safari & Standalone PWA, target="_blank" allocates a new
-    // blank tab or SFSafariViewController sheet before Universal Link handoff
-    // and leaves it stuck open on return. Same-window anchor dispatch triggers
-    // Universal Link interception in-flight while keeping Collie intact.
-    // On iOS Chrome (CriOS) / third-party iOS browsers, same-window HTTP(S)
-    // handoff can navigate away and destroy the active Collie tab when
-    // Universal Link interception falls back, so keep _blank there.
     const safariHandoff = typeof isIOSSafari === "function"
       ? isIOSSafari()
       : (isIOSWebKit() && !(typeof navigator !== "undefined" && /CriOS\/|FxiOS\/|EdgiOS\//i.test(String(navigator.userAgent || ""))));
@@ -43147,10 +43847,6 @@
     }
     return standalone ? notifyExtLinkBlocked(parsed.href, opts) : true;
   }
-  // macOS Chrome PWA standalone windows can silently drop or bury plain
-  // <a href="https://..." target="_blank" rel="noopener noreferrer"> clicks on
-  // out-of-scope URLs (#t13280). Open explicitly via window.open within the
-  // click user gesture and sever opener immediately; if blocked, copy the URL.
   function openExternalLinkInStandalone(a, ev) {
     if (!a || !ev || ev.defaultPrevented) return false;
     if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return false;
@@ -43209,9 +43905,6 @@
   let wdFromThread = "";
   let wdTaskTitle = "";
   let wdTaskNote = "";
-  // Generation token for Worker drawer scroll restoration (scheduleWdScrollRestore).
-  // Bumped on every open/close so retry callbacks from a previous round-trip
-  // cannot overwrite the scroll position of a newer drawer state.
   let wdScrollRestoreGen = 0;
   let wdScrollRestoreActive = false;
   let wdMode = store.get("wdMode", "chat");
@@ -43224,12 +43917,6 @@
   let _lastDrawerW = 460;
 
   const SIDE_RAIL_W = 54;
-  // Wide-viewport threshold for the right floating notes card. Kept with the
-  // early layout constants (before the synchronous side-collapsed boot restore
-  // in the sidebar setup block): isWideNotesViewport is a hoisted function
-  // reachable from setSideCollapsed during initial IIFE evaluation, so a late
-  // const here would still be in the TDZ and white-screen the whole bundle
-  // (#t16694).
   const NOTES_WIDE_MIN = 1360;
   const NOTES_WIDE_MQ = "(min-width: 1360px) and (hover: hover) and (pointer: fine)";
   const expandedSideW = () => Math.max(268, Math.min(300, 108 + innerWidth * 0.16));
@@ -43266,9 +43953,6 @@
     const sideW = (typeof overrideSideW === "number" && overrideSideW >= 0) ? overrideSideW : currentSideW();
     return Math.max(480, innerWidth - sideW);
   };
-  // Single unified desktop width policy shared by #file-view, #thread-drawer, and #worker-drawer (#t12811, #t12820, #t24295):
-  // default matches CSS --drawer-default-w: clamp(440px, 34vw, 540px); widened state splits remaining desktop space
-  // after the sidebar 50:50 (avail * 0.50) with a comfortable minimum floor and main-chat safety margin.
   const drawerDefaultW = (overrideSideW) => {
     const avail = drawerAvail(overrideSideW);
     const std = Math.round(Math.min(540, Math.max(440, innerWidth * 0.34)));
@@ -43330,9 +44014,284 @@
   let _drawerGlideFallbackTimer = 0;
   let _drawerGlideCleanup = null;
   let _drawerGlideState = null;
+  let _drawerGlideGen = 0;
   const isLayoutGliding = () => !!(_drawerGlideState || _sideGlideCleanup);
   _isGlideActive = isLayoutGliding;
   const scrollerGutterW = (sc) => (sc ? Math.max(0, (sc.offsetWidth || 0) - (sc.clientWidth || 0)) : 0);
+
+  let _parkedSuperRows = [];
+  let _parkedSuperTimer = 0;
+  let _parkedSuperGen = 0;
+  let _parkedSuperScroller = null;
+  let _parkedSuperOnScroll = null;
+  function supportsCvHiddenParking() {
+    return typeof CSS !== "undefined" && typeof CSS.supports === "function"
+      && CSS.supports("content-visibility", "hidden")
+      && CSS.supports("contain-intrinsic-block-size", "1px");
+  }
+  function cancelParkedSuperTimer() {
+    if (_parkedSuperTimer) {
+      if (typeof cancelIdleCallback === "function" && _parkedSuperTimer._isIdle) {
+        cancelIdleCallback(_parkedSuperTimer.id);
+      } else {
+        clearTimeout(_parkedSuperTimer.id ?? _parkedSuperTimer);
+      }
+      _parkedSuperTimer = 0;
+    }
+  }
+  function unbindParkedSuperScroll() {
+    if (_parkedSuperScroller && _parkedSuperOnScroll) {
+      _parkedSuperScroller.removeEventListener?.("scroll", _parkedSuperOnScroll);
+      _parkedSuperScroller.removeEventListener?.("wheel", _parkedSuperOnScroll);
+    }
+    _parkedSuperScroller = null;
+    _parkedSuperOnScroll = null;
+  }
+  function unparkSuperRowBatch(sc, rows) {
+    if (!rows || !rows.length) return;
+    const valid = rows.filter((el) => el && el.isConnected !== false && el.classList?.contains?.("is-layout-parked"));
+    if (!valid.length) return;
+    let atBottom = false;
+    let shBefore = 0;
+    let anchorEl = null;
+    let anchorTopBefore = 0;
+    if (sc && sc.clientHeight > 0 && view === "collie") {
+      const distBot = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      if (distBot <= AT_BOTTOM_PX) {
+        atBottom = true;
+        shBefore = sc.scrollHeight;
+      } else {
+        const superThread = $("#super-thread");
+        const kids = superThread?.children;
+        const sr = sc.getBoundingClientRect?.();
+        if (kids && kids.length && sr) {
+          let lo = 0, hi = kids.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            const r = kids[mid]?.getBoundingClientRect?.();
+            if (r && r.bottom < sr.top) lo = mid + 1;
+            else hi = mid;
+          }
+          for (let i = lo; i < Math.min(kids.length, lo + 12); i++) {
+            const c = kids[i];
+            if (c && !c.classList?.contains?.("is-layout-parked") && typeof c.getBoundingClientRect === "function") {
+              const r = c.getBoundingClientRect();
+              if (r.height > 0 && r.bottom > sr.top && r.top < sr.bottom) {
+                anchorEl = c;
+                anchorTopBefore = r.top;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (sc && sc.clientHeight > 0 && view === "collie") markProgrammaticScroll(120);
+    for (let i = 0; i < valid.length; i++) {
+      const el = valid[i];
+      el.classList.remove("is-layout-parked");
+      if (el.style) el.style.containIntrinsicBlockSize = "";
+    }
+    if (sc && sc.clientHeight > 0 && view === "collie") {
+      if (atBottom) {
+        const delta = sc.scrollHeight - shBefore;
+        if (Math.abs(delta) > 0.5) {
+          markProgrammaticScroll(80);
+          sc.scrollTop += delta;
+        }
+      } else if (anchorEl && anchorEl.isConnected !== false) {
+        const delta = anchorEl.getBoundingClientRect().top - anchorTopBefore;
+        if (Math.abs(delta) > 0.5) {
+          markProgrammaticScroll(80);
+          sc.scrollTop += delta;
+        }
+      }
+    }
+  }
+  function flushParkedSuperRows() {
+    _parkedSuperGen++;
+    cancelParkedSuperTimer();
+    const sc = _parkedSuperScroller || (view === "collie" ? viewScroller("collie") : null);
+    unbindParkedSuperScroll();
+    if (!_parkedSuperRows.length) return;
+    const rows = _parkedSuperRows;
+    _parkedSuperRows = [];
+    unparkSuperRowBatch(sc, rows);
+  }
+  function parkOffscreenSuperRows(sc) {
+    if (!sc || view !== "collie" || superSearchOpen || !supportsCvHiddenParking()) return false;
+    const superThread = $("#super-thread");
+    const kids = superThread?.children;
+    if (!kids || kids.length <= 24 || typeof sc.getBoundingClientRect !== "function") return false;
+    const sr = sc.getBoundingClientRect();
+    if (!sr || sr.height <= 0) return false;
+    _parkedSuperGen++;
+    cancelParkedSuperTimer();
+    const buf = Math.max(600, Math.round(sr.height * 1.35));
+    const topLim = sr.top - buf;
+    const botLim = sr.bottom + buf;
+    // Binary-search first child intersecting [topLim, botLim] (clean read before any DOM writes).
+    let lo = 0, hi = kids.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const r = kids[mid]?.getBoundingClientRect?.();
+      if (r && r.bottom < topLim) lo = mid + 1;
+      else hi = mid;
+    }
+    let visStart = lo;
+    let visEnd = lo;
+    for (let i = lo; i < kids.length; i++) {
+      const r = kids[i]?.getBoundingClientRect?.();
+      visEnd = i;
+      if (r && r.top > botLim) break;
+    }
+    visStart = Math.max(0, visStart - 4);
+    visEnd = Math.min(kids.length - 1, visEnd + 4);
+    if (visStart === 0 && visEnd >= kids.length - 1) return false;
+
+    const toPark = [];
+    const toUnpark = [];
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      if (!el?.classList || !el.style) continue;
+      const isRow = el.classList.contains("say") || el.classList.contains("mine") || el.classList.contains("event");
+      if (!isRow) continue;
+      const inVis = i >= visStart && i <= visEnd;
+      const already = el.classList.contains("is-layout-parked");
+      if (inVis) {
+        if (already) toUnpark.push(el);
+      } else if (!already) {
+        const padY = el.classList.contains("event")
+          ? (el.classList.contains("error") ? 18 : 8)
+          : (el.classList.contains("mine") && !el.classList.contains("is-media-only") ? 20 : 0);
+        const h = Math.max(1, Math.round((el.offsetHeight || 0) - padY));
+        if (h > 0) toPark.push({ el, h, idx: i });
+      }
+    }
+    if (!toPark.length && !toUnpark.length && !_parkedSuperRows.length) return false;
+    // Pure write pass (0 interleaved layout reads).
+    for (let i = 0; i < toUnpark.length; i++) {
+      const el = toUnpark[i];
+      el.classList.remove("is-layout-parked");
+      el.style.containIntrinsicBlockSize = "";
+    }
+    for (let i = 0; i < toPark.length; i++) {
+      const { el, h } = toPark[i];
+      el.style.containIntrinsicBlockSize = h + "px";
+      el.classList.add("is-layout-parked");
+    }
+    // Order parked list closest-to-viewport first so idle un-parking warms adjacent rows first.
+    const nextParked = [];
+    const midIdx = (visStart + visEnd) >> 1;
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      if (el?.classList?.contains?.("is-layout-parked")) {
+        nextParked.push({ el, dist: Math.abs(i - midIdx) });
+      }
+    }
+    nextParked.sort((a, b) => a.dist - b.dist);
+    _parkedSuperRows = nextParked.map((x) => x.el);
+    if (_parkedSuperRows.length && _parkedSuperScroller !== sc) {
+      unbindParkedSuperScroll();
+      _parkedSuperScroller = sc;
+      _parkedSuperOnScroll = (ev) => {
+        if (ev?.type !== "wheel" && (isLayoutGliding() || performance.now() < programmaticScrollUntil)) return;
+        if (_parkedSuperRows.length) flushParkedSuperRows();
+      };
+      sc.addEventListener?.("scroll", _parkedSuperOnScroll, { passive: true });
+      sc.addEventListener?.("wheel", _parkedSuperOnScroll, { passive: true });
+    }
+    return _parkedSuperRows.length > 0;
+  }
+  function scheduleUnparkSuperRows(sc) {
+    if (!_parkedSuperRows.length) {
+      unbindParkedSuperScroll();
+      return;
+    }
+    cancelParkedSuperTimer();
+    const gen = ++_parkedSuperGen;
+    const stepUnpark = (deadline) => {
+      _parkedSuperTimer = 0;
+      if (_parkedSuperGen !== gen || !_parkedSuperRows.length) {
+        if (!_parkedSuperRows.length) unbindParkedSuperScroll();
+        return;
+      }
+      if (isLayoutGliding()) return;
+      if (deadline && !deadline.didTimeout && typeof deadline.timeRemaining === "function" && deadline.timeRemaining() < 7) {
+        queueNext();
+        return;
+      }
+      // Unpark at most ONE bounded batch per idle frame (1 layout + 1 paint pass well
+      // within the 16.6ms budget, avoiding multi-layout loops or 33ms post-glide bumps).
+      const chunk = _parkedSuperRows.splice(0, 14);
+      if (chunk.length) unparkSuperRowBatch(sc, chunk);
+      if (_parkedSuperRows.length) {
+        queueNext();
+      } else {
+        unbindParkedSuperScroll();
+      }
+    };
+    const queueNext = () => {
+      if (typeof requestIdleCallback === "function") {
+        _parkedSuperTimer = { id: requestIdleCallback(stepUnpark, { timeout: 140 }), _isIdle: true };
+      } else {
+        _parkedSuperTimer = { id: setTimeout(() => stepUnpark(null), 16), _isIdle: false };
+      }
+    };
+    queueNext();
+  }
+  function captureVisibleSuperMineEls(sc) {
+    const mineEls = [];
+    const superThread = sc ? $("#super-thread") : null;
+    const kids = superThread?.children;
+    if (!kids || !kids.length || typeof superThread.getBoundingClientRect !== "function") return mineEls;
+    const scRect = sc.getBoundingClientRect?.();
+    const topLim = scRect ? scRect.top - 80 : -80;
+    const botLim = scRect ? scRect.bottom + 80 : innerHeight + 80;
+    const maxScan = Math.min(kids.length, 60);
+    for (let i = kids.length - 1; i >= kids.length - maxScan; i--) {
+      const ch = kids[i];
+      if (!ch?.classList?.contains?.("mine") || !ch.style) continue;
+      const r = ch.getBoundingClientRect?.();
+      if (!r || r.height <= 0) continue;
+      if (r.bottom >= topLim && r.top <= botLim) mineEls.push(ch);
+    }
+    if (!mineEls.length && kids.length > maxScan) {
+      let lo = 0, hi = kids.length - maxScan - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const r = kids[mid]?.getBoundingClientRect?.();
+        if (r && r.bottom < topLim) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let i = Math.max(0, lo - 4); i < Math.min(kids.length - maxScan, lo + 40); i++) {
+        const ch = kids[i];
+        if (!ch?.classList?.contains?.("mine") || !ch.style) continue;
+        const r = ch.getBoundingClientRect?.();
+        if (!r || r.height <= 0) continue;
+        if (r.bottom >= topLim && r.top <= botLim) mineEls.push(ch);
+        else if (r.top > botLim) break;
+      }
+    }
+    return mineEls;
+  }
+  // Pre-mutation read snapshot for desktop drawer open/close: gathers sideW, gutter, scroll
+  // anchor, and visible right-aligned .mine bubbles BEFORE any DOM write (0 forced reflows).
+  function captureDesktopDrawerMetrics(sc = null, opts = null) {
+    const sideW = currentSideW();
+    const gutter = sc ? scrollerGutterW(sc) : 0;
+    const lockSnap = (sc && !opts?.skipLockSnap) ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const mineEls = (sc && opts?.captureMine) ? captureVisibleSuperMineEls(sc) : [];
+    return { sideW, gutter, lockSnap, mineEls };
+  }
+  function mainColWidthChangesForDrawer(drawerW, sideW, gutter = 0) {
+    if (drawerW <= 0) return false;
+    const canvas = Math.max(480, innerWidth - sideW);
+    const colW = currentColW();
+    const fullT = threadMetrics(canvas, colW, gutter);
+    const openT = threadMetrics(Math.max(320, canvas - drawerW), colW, gutter);
+    return openT.effColW < fullT.effColW - 0.5;
+  }
   function threadMetrics(mainW, colW, gutter = 0) {
     const innerW = Math.max(240, mainW - gutter);
     const effColW = Math.min(colW, Math.max(240, innerW - 40));
@@ -43343,28 +44302,11 @@
     return { effCompW, padLeft: (mainW - effCompW) / 2 };
   }
 
-  // Exact cubic-bezier(0.22, 1, 0.36, 1) solver so JS rAF glides match CSS side-card / drawer curves 1:1.
-  function easeOutSilk(t) {
+  function cubicBezierY(t, x1, y1, x2, y2) {
     if (t <= 0) return 0;
     if (t >= 1) return 1;
-    const cx = 3 * 0.22, bx = 3 * (0.36 - 0.22) - cx, ax = 1 - cx - bx;
-    let u = t;
-    for (let i = 0; i < 5; i++) {
-      const x = ((ax * u + bx) * u + cx) * u - t;
-      const dx = (3 * ax * u + 2 * bx) * u + cx;
-      if (Math.abs(x) < 1e-5 || Math.abs(dx) < 1e-6) break;
-      u = Math.min(1, Math.max(0, u - x / dx));
-    }
-    const inv = 1 - u;
-    return 1 - inv * inv * inv;
-  }
-  // Exact cubic-bezier(0.32, 0.72, 0, 1) solver matching iPad/mobile .side-drawer.is-sheet-closing
-  // so desktop drawer close glides out visibly from Frame 1 instead of teleporting off-screen.
-  function easeOutSheetClose(t) {
-    if (t <= 0) return 0;
-    if (t >= 1) return 1;
-    const cx = 3 * 0.32, bx = 3 * (0 - 0.32) - cx, ax = 1 - cx - bx;
-    const cy = 3 * 0.72, by = 3 * (1 - 0.72) - cy, ay = 1 - cy - by;
+    const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx;
+    const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
     let u = t;
     for (let i = 0; i < 6; i++) {
       const x = ((ax * u + bx) * u + cx) * u - t;
@@ -43373,6 +44315,18 @@
       u = Math.min(1, Math.max(0, u - x / dx));
     }
     return Math.min(1, Math.max(0, ((ay * u + by) * u + cy) * u));
+  }
+  function easeOutSilk(t) { return cubicBezierY(t, 0.22, 1, 0.36, 1); }
+  function easeOutDrawerResize(t) { return cubicBezierY(t, 0.28, 0.80, 0.28, 1); }
+  function easeOutSheetClose(t) { return cubicBezierY(t, 0.32, 0.72, 0, 1); }
+  function deferIdle(fn, timeout = 220) {
+    return typeof requestIdleCallback === "function" ? requestIdleCallback(fn, { timeout }) : setTimeout(fn, 0);
+  }
+  function flushDeferredToastOffset() {
+    if (_toastTopOffsetDeferred) {
+      _toastTopOffsetDeferred = false;
+      if (toastHost?.children?.length > 0) syncToastTopOffset(toastHost);
+    }
   }
   function flushPostGlideRichSync() {
     if (_tablePending.size) {
@@ -43398,10 +44352,7 @@
       _pendingHtmlCardHeights.clear();
       for (const [rec, h] of entries) applyHtmlCardHeight(rec, h, { skipStick: true });
     }
-    if (_toastTopOffsetDeferred) {
-      _toastTopOffsetDeferred = false;
-      if (toastHost?.children?.length > 0) syncToastTopOffset(toastHost);
-    }
+    flushDeferredToastOffset();
   }
   function finishDrawerGlide(snapToEnd = true) {
     if (_drawerGlideRAF && typeof cancelAnimationFrame === "function") {
@@ -43417,28 +44368,34 @@
     _drawerGlideState = null;
     if (fn) fn(snapToEnd);
   }
-  function captureCollieVisualShift(wasAnyDrawer, prevOpenW = 0) {
+  function captureCollieVisualShift(wasAnyDrawer, prevOpenW = 0, overrideSideW, overrideGutter) {
     if (_drawerGlideState) {
       const st = _drawerGlideState;
       const thread = st.basePadLeft != null ? (st.basePadLeft + st.curChatX) : st.curChatX;
       const comp = st.baseCompPadLeft != null ? (st.baseCompPadLeft + st.curCompX) : (st.curCompX ?? thread);
       finishDrawerGlide(true);
-      return { thread, comp };
+      return { thread, comp, fromMidGlide: true };
     }
     if (wasAnyDrawer) {
       const sc = view === "collie" ? viewScroller("collie") : null;
-      const canvas = Math.max(480, innerWidth - currentSideW());
-      const gutter = scrollerGutterW(sc);
+      const sideW = (typeof overrideSideW === "number" && overrideSideW >= 0) ? overrideSideW : currentSideW();
+      const canvas = Math.max(480, innerWidth - sideW);
+      const gutter = typeof overrideGutter === "number" ? overrideGutter : scrollerGutterW(sc);
       const colW = currentColW();
       const openMainW = Math.max(320, canvas - (prevOpenW || _lastDrawerW || 0));
       const fromM = threadMetrics(openMainW, colW, gutter);
       const fullM = threadMetrics(canvas, colW, gutter);
       const fromC = composerMetrics(openMainW, colW);
       const fullC = composerMetrics(canvas, colW);
-      return { thread: fromM.padLeft - fullM.padLeft, comp: fromC.padLeft - fullC.padLeft };
+      return {
+        thread: fromM.padLeft - fullM.padLeft,
+        comp: fromC.padLeft - fullC.padLeft,
+        compCenter: (openMainW - canvas) / 2,
+        fromMidGlide: false,
+      };
     }
     const cur = _collieShiftCur || 0;
-    return { thread: cur, comp: cur };
+    return { thread: cur, comp: cur, compCenter: cur, fromMidGlide: false };
   }
   function canRunDesktopDrawerGlide(appEl = $("#app")) {
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -43450,39 +44407,8 @@
     const gutter = scrollerGutterW(sc);
     const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
     // Capture visible right-aligned .mine bubbles BEFORE any DOM mutation (0 forced reflows).
-    const mineEls = [];
-    const superThread = sc ? $("#super-thread") : null;
-    const kids = superThread?.children;
-    if (kids && kids.length && typeof superThread.getBoundingClientRect === "function") {
-      const scRect = sc.getBoundingClientRect?.();
-      const topLim = scRect ? scRect.top - 80 : -80;
-      const botLim = scRect ? scRect.bottom + 80 : innerHeight + 80;
-      const maxScan = Math.min(kids.length, 60);
-      for (let i = kids.length - 1; i >= kids.length - maxScan; i--) {
-        const ch = kids[i];
-        if (!ch?.classList?.contains?.("mine") || !ch.style) continue;
-        const r = ch.getBoundingClientRect?.();
-        if (!r || r.height <= 0) continue;
-        if (r.bottom >= topLim && r.top <= botLim) mineEls.push(ch);
-      }
-      if (!mineEls.length && kids.length > maxScan) {
-        let lo = 0, hi = kids.length - maxScan - 1;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          const r = kids[mid]?.getBoundingClientRect?.();
-          if (r && r.bottom < topLim) lo = mid + 1;
-          else hi = mid;
-        }
-        for (let i = Math.max(0, lo - 4); i < Math.min(kids.length - maxScan, lo + 40); i++) {
-          const ch = kids[i];
-          if (!ch?.classList?.contains?.("mine") || !ch.style) continue;
-          const r = ch.getBoundingClientRect?.();
-          if (!r || r.height <= 0) continue;
-          if (r.bottom >= topLim && r.top <= botLim) mineEls.push(ch);
-          else if (r.top > botLim) break;
-        }
-      }
-    }
+    const mineEls = captureVisibleSuperMineEls(sc);
+    if (sc && view === "collie") parkOffscreenSuperRows(sc);
     let drawerScroller = null;
     let drawerAtBottom = false;
     if (drawerEl === wdDrawer && wdThreadEl && curWdMode() === "chat") {
@@ -43497,6 +44423,14 @@
     }
     return { sideW, gutter, lockSnap, mineEls, drawerScroller, drawerAtBottom };
   }
+  function clearDrawerWidenSettle(drawerEl) {
+    if (!drawerEl) return;
+    if (drawerEl._widenSettleTimer) {
+      clearTimeout(drawerEl._widenSettleTimer);
+      drawerEl._widenSettleTimer = 0;
+    }
+    drawerEl.classList?.remove?.("is-widen-settle");
+  }
   function preStageDesktopDrawer(appEl, kind, fromW = 0, toW = 0) {
     if (!canRunDesktopDrawerGlide(appEl)) return "";
     if (kind === "open") {
@@ -43510,8 +44444,6 @@
       return "is-drawer-widening";
     }
     if (kind === "narrow" && Math.max(0, fromW - toW) >= 1) {
-      appEl.style.setProperty("--drawer-narrow-from", Math.round(fromW) + "px");
-      appEl.style.setProperty("--drawer-narrow-delta", Math.round(fromW - toW) + "px");
       appEl.classList.add("is-drawer-narrowing");
       return "is-drawer-narrowing";
     }
@@ -43521,40 +44453,45 @@
     if (!appEl || !stageCls) return;
     appEl.classList.remove(stageCls);
     if (stageCls === "is-drawer-opening") appEl.style.removeProperty("--drawer-stage-w");
-    else if (stageCls === "is-drawer-widening") appEl.style.removeProperty("--drawer-widen-delta");
-    else if (stageCls === "is-drawer-narrowing") {
-      appEl.style.removeProperty("--drawer-narrow-from");
-      appEl.style.removeProperty("--drawer-narrow-delta");
+    else if (stageCls === "is-drawer-widening" || stageCls === "is-drawer-narrowing") {
+      appEl.style.removeProperty("--drawer-widen-delta");
     }
   }
-  // Unified 60 FPS lockstep GPU glide for desktop right-drawer open / close / widen / narrow (#t12980, #t13467, #t24315, #t24338).
-  // Widen/narrow uses zero-reflow True FLIP: Grid & drawer content settle ONCE to final --drawer-w on Frame 0 while
-  // right-drawer border, right-pinned header/footer chrome, main conversation (.viewer.chatbg + visible .mine bubbles),
-  // top header actions, and bottom composer glide purely on GPU transform/opacity with zero T=240ms reflow or jump.
   function runDesktopDrawerGlide(cfg = {}) {
-    const { kind, drawerEl, fromW = 0, toW = 0, startOffset = 0, targetShift = 0, lockSnap: passedSnap = null, resizeSnap = null, onDone = null } = cfg;
+    const {
+      kind, drawerEl, fromW = 0, toW = 0, startOffset = 0, targetShift = 0,
+      lockSnap: passedSnap = null, resizeSnap = null,
+      sideW: passedSideW = -1, gutter: passedGutter = -1, mineEls: passedMineEls = null,
+      onDone = null, onPostGlide = null,
+    } = cfg;
     const appEl = $("#app");
     const colEl = $("#v-collie");
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced || !isDesktopDrawerViewport() || typeof requestAnimationFrame !== "function" || !appEl) {
       finishDrawerGlide(true);
+      clearDrawerWidenSettle(drawerEl);
       clearCollieShiftInline();
       _collieShiftCur = kind === "close" ? targetShift : 0;
       if (onDone) onDone();
+      if (onPostGlide) onPostGlide();
+      if (_parkedSuperRows.length) flushParkedSuperRows();
       return false;
     }
     finishDrawerGlide(true);
+    clearDrawerWidenSettle(drawerEl);
+    const glideGen = ++_drawerGlideGen;
     if (_collieShiftRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(_collieShiftRAF);
       _collieShiftRAF = 0;
+      colEl?.classList?.remove("is-collie-gliding");
     }
     const isResizeGlide = kind === "widen" || kind === "narrow";
     if (isResizeGlide) {
       const deltaW = kind === "widen" ? Math.max(0, toW - fromW) : Math.max(0, fromW - toW);
-      if (deltaW < 1) { if (onDone) onDone(); return false; }
+      if (deltaW < 1) { if (onDone) onDone(); if (onPostGlide) onPostGlide(); return false; }
       const sc = view === "collie" ? viewScroller("collie") : null;
-      const sideW = typeof resizeSnap?.sideW === "number" ? resizeSnap.sideW : currentSideW();
-      const gutter = typeof resizeSnap?.gutter === "number" ? resizeSnap.gutter : scrollerGutterW(sc);
+      const sideW = typeof resizeSnap?.sideW === "number" ? resizeSnap.sideW : (passedSideW >= 0 ? passedSideW : currentSideW());
+      const gutter = typeof resizeSnap?.gutter === "number" ? resizeSnap.gutter : (passedGutter >= 0 ? passedGutter : scrollerGutterW(sc));
       const lockSnap = resizeSnap ? (resizeSnap.lockSnap || null) : (sc ? (passedSnap || collieLayoutLock?.snap || captureColliePos(sc)) : null);
       const mineEls = Array.isArray(resizeSnap?.mineEls) ? resizeSnap.mineEls : [];
       const drawerScroller = resizeSnap?.drawerScroller || null;
@@ -43563,8 +44500,7 @@
       if (kind === "widen") {
         appEl.style.setProperty("--drawer-widen-delta", Math.round(deltaW) + "px");
       } else {
-        appEl.style.setProperty("--drawer-narrow-from", Math.round(fromW) + "px");
-        appEl.style.setProperty("--drawer-narrow-delta", Math.round(deltaW) + "px");
+        appEl.style.removeProperty("--drawer-widen-delta");
       }
       appEl.classList.add(stageCls);
       const canvas = Math.max(480, innerWidth - sideW);
@@ -43584,8 +44520,6 @@
       const threadWidthChanged = Math.abs(mineDeltaFrom) >= 1;
       const compFrom = (fromMainW - toMainW) / 2;
       const headFrom = fromMainW - toMainW;
-      const drawerFrom = kind === "widen" ? deltaW : 0;
-      const drawerTo = kind === "widen" ? 0 : deltaW;
       const resizeThreadEl = view === "collie" && sc?.style ? sc : null;
       const resizeProseEl = threadWidthChanged && view === "collie" && $("#super-thread")?.style ? $("#super-thread") : null;
       const compEl = view === "collie" && $("#super-composer")?.style ? $("#super-composer") : null;
@@ -43594,31 +44528,12 @@
       const compToW = toC.effCompW;
       const compNeedsScale = !!compEl && Math.abs(compFromW - compToW) >= 0.5 && compToW > 0;
       if (compNeedsScale) compEl.style.transformOrigin = "50% 50%";
-      const drawerPinEls = [];
-      const dActs = drawerEl?.querySelector?.(".sd-head-acts");
-      if (dActs?.style) drawerPinEls.push(dActs);
-      if (drawerEl === wdDrawer) {
-        const ib = $("#wd-interject-btn");
-        if (ib?.style && !$("#wd-peek-foot")?.hidden) drawerPinEls.push(ib);
-      }
-      let drawerCbox = null;
-      const footCandidate = drawerEl === wdDrawer ? $("#wd-composer") : (drawerEl === tdDrawer ? $("#td-composer") : null);
-      if (footCandidate && !footCandidate.hidden) {
-        const cb = footCandidate.querySelector?.(".td-cbox");
-        if (cb?.style) drawerCbox = cb;
-      }
-      const fromPadX = kind === "widen" ? 28 : 44;
-      const toPadX = kind === "widen" ? 44 : 28;
-      const dBoxFromW = Math.max(120, fromW - fromPadX);
-      const dBoxToW = Math.max(120, toW - toPadX);
-      const dBoxNeedsScale = !!drawerCbox && Math.abs(dBoxFromW - dBoxToW) >= 0.5 && dBoxToW > 0;
-      if (dBoxNeedsScale) drawerCbox.style.transformOrigin = "0 50%";
 
-      const dur = 240;
+      const dur = 300;
       let t0 = 0;
       const state = {
-        kind, drawerEl, fromW, toW,
-        curChatX: chatFrom, curCompX: compFrom, curDrawerX: drawerFrom,
+        kind, drawerEl, fromW, toW, curW: fromW,
+        curChatX: chatFrom, curCompX: compFrom,
         targetW: toW, basePadLeft, baseCompPadLeft,
       };
       _drawerGlideState = state;
@@ -43626,21 +44541,19 @@
         const inv = 1 - e;
         const cx = chatFrom * inv;
         const cpx = compFrom * inv;
-        const dx = drawerFrom + (drawerTo - drawerFrom) * e;
+        const curW = fromW + (toW - fromW) * e;
         const hx = headFrom * inv;
+        state.curW = curW;
         state.curChatX = cx;
         state.curCompX = cpx;
-        state.curDrawerX = dx;
         if (drawerEl?.style) {
-          drawerEl.style.transform = `translate3d(${dx.toFixed(2)}px, 0, 0)`;
+          drawerEl.style.transform = "";
+          drawerEl.style.clipPath = "";
+          drawerEl.style.width = curW.toFixed(2) + "px";
         }
-        if (drawerPinEls.length) {
-          const pinTr = `translate3d(${(-dx).toFixed(2)}px, 0, 0)`;
-          for (const el of drawerPinEls) el.style.transform = pinTr;
-        }
-        if (dBoxNeedsScale) {
-          const dsx = (dBoxFromW + (dBoxToW - dBoxFromW) * e) / dBoxToW;
-          drawerCbox.style.transform = `scaleX(${dsx.toFixed(4)})`;
+        if (drawerAtBottom && drawerScroller) {
+          markProgrammaticScroll(80);
+          drawerScroller.scrollTop = drawerScroller.scrollHeight;
         }
         if (headActsEl?.style) {
           headActsEl.style.transform = `translate3d(${hx.toFixed(2)}px, 0, 0)`;
@@ -43669,16 +44582,10 @@
       _drawerGlideCleanup = (snap) => {
         appEl.classList.remove(stageCls);
         appEl.style.removeProperty("--drawer-widen-delta");
-        appEl.style.removeProperty("--drawer-narrow-from");
-        appEl.style.removeProperty("--drawer-narrow-delta");
         if (drawerEl?.style) {
+          drawerEl.style.clipPath = "";
           drawerEl.style.transform = "";
           drawerEl.style.width = "";
-        }
-        for (const el of drawerPinEls) el.style.transform = "";
-        if (drawerCbox) {
-          drawerCbox.style.transform = "";
-          drawerCbox.style.transformOrigin = "";
         }
         if (headActsEl?.style) headActsEl.style.transform = "";
         if (resizeThreadEl) resizeThreadEl.style.transform = "";
@@ -43688,35 +44595,49 @@
           compEl.style.transform = "";
           compEl.style.transformOrigin = "";
         }
+        if (snap && drawerAtBottom && drawerScroller) {
+          markProgrammaticScroll(80);
+          drawerScroller.scrollTop = drawerScroller.scrollHeight;
+        }
         _collieShiftCur = 0;
         if (snap && onDone) onDone();
-        flushPostGlideRichSync();
-        if (view === "collie" && sc) {
-          captureViewScroll("collie", null, navCur);
-          updateSuperJump();
-        }
         if (collieLayoutLock && (!lockSnap || collieLayoutLock.snap === lockSnap)) {
           cancelCollieLayoutLock();
         }
-        syncCollieResizeBaseline();
-        if (activeWorkerKey && curWdMode() === "screen") fitWdTerm();
+        flushDeferredToastOffset();
+        const runDeferredTail = () => {
+          if (_drawerGlideGen !== glideGen || _drawerGlideState) return;
+          if (snap && onPostGlide) onPostGlide();
+          flushPostGlideRichSync();
+          if (view === "collie" && sc) {
+            scheduleUnparkSuperRows(sc);
+            captureViewScroll("collie", null, navCur);
+            updateSuperJump();
+          }
+          syncCollieResizeBaseline();
+          if (activeWorkerKey && curWdMode() === "screen") fitWdTerm();
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            if (_drawerGlideGen !== glideGen || _drawerGlideState) return;
+            deferIdle(runDeferredTail);
+          });
+        } else {
+          runDeferredTail();
+        }
       };
 
       applyResizeFrame(0);
       if (threadWidthChanged && view === "collie" && sc && lockSnap) {
         applyColliePos(sc, lockSnap);
       }
-      if (drawerAtBottom && drawerScroller) {
-        markProgrammaticScroll(80);
-        drawerScroller.scrollTop = drawerScroller.scrollHeight;
-      }
       let sync = true;
       const step = (now) => {
         if (sync) { finishDrawerGlide(true); return; }
-        if (!t0) t0 = now - 16.67;
+        if (!t0) t0 = now - 12;
         const p = Math.min(1, Math.max(0, (now - t0) / dur));
         if (p >= 1) { finishDrawerGlide(true); return; }
-        applyResizeFrame(easeOutSilk(p));
+        applyResizeFrame(easeOutDrawerResize(p));
         _drawerGlideRAF = requestAnimationFrame(step);
       };
       _drawerGlideRAF = requestAnimationFrame(step);
@@ -43736,21 +44657,28 @@
       appEl.style.setProperty("--drawer-stage-w", "0px");
       appEl.classList.add(preStageCls);
     }
-    const sideW = currentSideW();
+    const sideW = passedSideW >= 0 ? passedSideW : currentSideW();
     const canvas = Math.max(480, innerWidth - sideW);
     const sc = view === "collie" ? viewScroller("collie") : null;
-    const gutter = scrollerGutterW(sc);
+    const gutter = passedGutter >= 0 ? passedGutter : scrollerGutterW(sc);
     const colW = currentColW();
     const lockSnap = sc ? (passedSnap || collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const superThreadEl = view === "collie" ? $("#super-thread") : null;
+    const superWorkingEl = view === "collie" ? $("#super-working") : null;
     const threadEls = view === "collie"
-      ? [$("#super-thread"), $("#super-working")].filter((e) => e?.style)
+      ? [superThreadEl, superWorkingEl].filter((e) => e?.style)
       : [];
     const compEl = view === "collie" && $("#super-composer")?.style ? $("#super-composer") : null;
     const headActsEl = view === "collie" ? $("#v-collie .d-head-acts") : null;
     const startThreadOff = (startOffset && typeof startOffset === "object") ? (startOffset.thread || 0) : (typeof startOffset === "number" ? startOffset : 0);
     const startCompOff = (startOffset && typeof startOffset === "object") ? (startOffset.comp ?? startThreadOff) : startThreadOff;
+    const startCompCenter = (startOffset && typeof startOffset === "object" && typeof startOffset.compCenter === "number") ? startOffset.compCenter : null;
+    const startFromMidGlide = !!(startOffset && typeof startOffset === "object" && startOffset.fromMidGlide);
     const hasExplicitStart = (startOffset && typeof startOffset === "object") || typeof startOffset === "number";
     let chatFrom = 0, chatTo = 0, compFrom = 0, compTo = 0, drawerFrom = 0, drawerTo = 0;
+    let compFromW = 0, compToW = 0, compNeedsScale = false;
+    let closeMineEls = [];
+    let closeMineDelta = 0;
     let stageCls = "";
     let fadeDrawer = false;
     let moveDrawer = false;
@@ -43760,8 +44688,15 @@
     const applyColCap = (capColW, capCompW) => {
       if (!colEl?.style || view !== "collie") return;
       useColCap = true;
-      colEl.style.setProperty("--drawer-col-cap", (Math.round(capColW * 100) / 100) + "px");
-      colEl.style.setProperty("--drawer-comp-w", (Math.round(capCompW * 100) / 100) + "px");
+      const capStr = (Math.round(capColW * 100) / 100) + "px";
+      const compStr = (Math.round(capCompW * 100) / 100) + "px";
+      // Non-inheriting @property writes on colEl (contract) + directly on the 3 containers
+      // so Blink/WebKit only recalcs 4 elements instead of 40k chat descendants.
+      colEl.style.setProperty("--drawer-col-cap", capStr);
+      colEl.style.setProperty("--drawer-comp-w", compStr);
+      if (superThreadEl?.style) superThreadEl.style.setProperty("--drawer-col-cap", capStr);
+      if (superWorkingEl?.style) superWorkingEl.style.setProperty("--drawer-col-cap", capStr);
+      if (compEl?.style) compEl.style.setProperty("--drawer-comp-w", compStr);
       colEl.classList.add("has-drawer-col-cap");
     };
     const clearColCap = () => {
@@ -43770,6 +44705,9 @@
       colEl.classList.remove("has-drawer-col-cap");
       colEl.style.removeProperty("--drawer-col-cap");
       colEl.style.removeProperty("--drawer-comp-w");
+      if (superThreadEl?.style) superThreadEl.style.removeProperty("--drawer-col-cap");
+      if (superWorkingEl?.style) superWorkingEl.style.removeProperty("--drawer-col-cap");
+      if (compEl?.style) compEl.style.removeProperty("--drawer-comp-w");
     };
     if (kind === "open") {
       stageCls = "is-drawer-opening";
@@ -43794,7 +44732,6 @@
         chatTo = targetT.padLeft - capT.padLeft;
         compFrom = (startC.padLeft + startCompOff) - capCPadLeft;
         compTo = targetC.padLeft - capCPadLeft;
-        if (view === "collie" && sc && lockSnap) applyColliePos(sc, lockSnap);
       } else {
         basePadLeft = 0;
         baseCompPadLeft = 0;
@@ -43815,23 +44752,23 @@
       const targetC = composerMetrics(canvas, colW);
       const effStartT = hasExplicitStart ? startThreadOff : (startT.padLeft - targetT.padLeft);
       const effStartC = hasExplicitStart ? startCompOff : (startC.padLeft - targetC.padLeft);
-      const needCap = startT.effColW < targetT.effColW - 0.5 || startC.effCompW < targetC.effCompW - 0.5;
-      if (needCap) {
-        applyColCap(startT.effColW, startC.effCompW);
-        const capT = threadMetrics(canvas, startT.effColW, gutter);
-        const capCPadLeft = (canvas - startC.effCompW) / 2;
-        basePadLeft = capT.padLeft - targetT.padLeft;
-        baseCompPadLeft = capCPadLeft - targetC.padLeft;
-        chatFrom = (targetT.padLeft + effStartT) - capT.padLeft;
-        chatTo = (targetT.padLeft + targetShift) - capT.padLeft;
-        compFrom = (targetC.padLeft + effStartC) - capCPadLeft;
-        compTo = (targetC.padLeft + targetShift) - capCPadLeft;
-        if (view === "collie" && sc && lockSnap) applyColliePos(sc, lockSnap);
+      const widthGrew = startT.effColW < targetT.effColW - 0.5;
+      basePadLeft = 0;
+      baseCompPadLeft = 0;
+      chatFrom = effStartT;
+      chatTo = targetShift;
+      if (widthGrew && !startFromMidGlide) {
+        closeMineDelta = startT.effColW - targetT.effColW;
+        closeMineEls = Array.isArray(passedMineEls) ? passedMineEls : [];
+      }
+      if (!startFromMidGlide && compEl && Math.abs(startC.effCompW - targetC.effCompW) >= 0.5 && targetC.effCompW > 0) {
+        compNeedsScale = true;
+        compFromW = startC.effCompW;
+        compToW = targetC.effCompW;
+        compEl.style.transformOrigin = "50% 50%";
+        compFrom = startCompCenter != null ? startCompCenter : ((startMainW - canvas) / 2);
+        compTo = targetShift;
       } else {
-        basePadLeft = 0;
-        baseCompPadLeft = 0;
-        chatFrom = effStartT;
-        chatTo = targetShift;
         compFrom = effStartC;
         compTo = targetShift;
       }
@@ -43839,6 +44776,7 @@
       drawerTo = Math.max(0, fromW);
     } else {
       if (onDone) onDone();
+      if (onPostGlide) onPostGlide();
       return false;
     }
 
@@ -43850,7 +44788,7 @@
       targetW: toW, basePadLeft, baseCompPadLeft,
     };
     _drawerGlideState = state;
-    const applyFrame = (cx, cpx, dx, op) => {
+    const applyFrame = (cx, cpx, dx, op, eVal = 0) => {
       state.curChatX = cx;
       state.curCompX = cpx;
       state.curDrawerX = dx;
@@ -43858,8 +44796,18 @@
         const ctr = `translate3d(${cx.toFixed(2)}px, 0, 0)`;
         for (const el of threadEls) el.style.transform = ctr;
       }
+      if (closeMineEls.length && closeMineDelta) {
+        const mx = closeMineDelta * (1 - eVal);
+        const mtr = `translate3d(${mx.toFixed(2)}px, 0, 0)`;
+        for (let i = 0; i < closeMineEls.length; i++) closeMineEls[i].style.transform = mtr;
+      }
       if (compEl) {
-        compEl.style.transform = `translate3d(${cpx.toFixed(2)}px, 0, 0)`;
+        if (compNeedsScale) {
+          const csx = (compFromW + (compToW - compFromW) * eVal) / compToW;
+          compEl.style.transform = `translate3d(${cpx.toFixed(2)}px, 0, 0) scaleX(${csx.toFixed(4)})`;
+        } else {
+          compEl.style.transform = `translate3d(${cpx.toFixed(2)}px, 0, 0)`;
+        }
       }
       if (headActsEl?.style) {
         if (stageCls === "is-drawer-opening") headActsEl.style.transform = `translate3d(${dx.toFixed(2)}px, 0, 0)`;
@@ -43872,6 +44820,8 @@
       }
     };
     _drawerGlideCleanup = (snap) => {
+      // P0-B Stage 1 (sync in final rAF): geometry handoff ONLY (<1ms, zero forced reflow).
+      colEl?.classList?.remove("is-collie-gliding");
       clearColCap();
       if (stageCls) {
         appEl.classList.remove(stageCls);
@@ -43885,23 +44835,42 @@
         if (fadeDrawer) drawerEl.style.opacity = "";
       }
       for (const el of threadEls) el.style.transform = "";
-      if (compEl) compEl.style.transform = "";
+      for (let i = 0; i < closeMineEls.length; i++) closeMineEls[i].style.transform = "";
+      if (compEl) {
+        compEl.style.transform = "";
+        if (compNeedsScale) compEl.style.transformOrigin = "";
+      }
       _collieShiftCur = kind === "close" ? targetShift : 0;
       if (snap && onDone) onDone();
-      flushPostGlideRichSync();
-      if (view === "collie" && sc && lockSnap) {
-        applyColliePos(sc, lockSnap);
-        captureViewScroll("collie", null, navCur);
-        updateSuperJump();
-      }
       if (collieLayoutLock && (!lockSnap || collieLayoutLock.snap === lockSnap)) {
         cancelCollieLayoutLock();
       }
-      syncCollieResizeBaseline();
-      if (activeWorkerKey && curWdMode() === "screen") fitWdTerm();
+      flushDeferredToastOffset();
+      // P0-B Stage 2 (deferred post-frame + idle, guarded by _drawerGlideGen against rapid re-toggles).
+      const runDeferredTail = () => {
+        if (_drawerGlideGen !== glideGen || _drawerGlideState) return;
+        if (snap && onPostGlide) onPostGlide();
+        flushPostGlideRichSync();
+        if (view === "collie" && sc) {
+          scheduleUnparkSuperRows(sc);
+          captureViewScroll("collie", null, navCur);
+          updateSuperJump();
+        }
+        syncCollieResizeBaseline();
+        if (activeWorkerKey && curWdMode() === "screen") fitWdTerm();
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (_drawerGlideGen !== glideGen || _drawerGlideState) return;
+          deferIdle(runDeferredTail);
+        });
+      } else {
+        runDeferredTail();
+      }
     };
 
-    applyFrame(chatFrom, compFrom, drawerFrom, 1);
+    if (threadEls.length) colEl?.classList?.add("is-collie-gliding");
+    applyFrame(chatFrom, compFrom, drawerFrom, 1, 0);
     const isCloseGlide = kind === "close";
     let sync = true;
     const step = (now) => {
@@ -43920,7 +44889,7 @@
         finishDrawerGlide(true);
         return;
       }
-      applyFrame(cx, cpx, dx, op);
+      applyFrame(cx, cpx, dx, op, e);
       _drawerGlideRAF = requestAnimationFrame(step);
     };
     _drawerGlideRAF = requestAnimationFrame(step);
@@ -43971,40 +44940,16 @@
     }
   }
 
-  // ───────────────────────────── Drawer Return Stack (returnTo), all viewports
-  // Zero stacked multi-drawer DOM: only one drawer is rendered at a time;
-  // parent origin is kept in a tiny acyclic in-memory stack ordered by drawer
-  // rank (notes -> thread -> worker). A file preview opened from any drawer
-  // captures that drawer as its returnTo origin, including the Worker drawer.
-  //
-  // The in-memory stack and the drawer top-bar ← button are width-independent:
-  // the right drawer slot is mutually exclusive on every viewport (desktop
-  // 1440, iPad landscape 1194, portrait and phone), so opening a .md/code page
-  // always hands the slot to #file-viewer and ← must return to the exact origin
-  // with its scroll preserved. Only the browser history.pushState/popstate sync
-  // (physical back gesture) stays gated to narrow sheet viewports (<=1000px);
-  // on wide screens browser Back keeps driving hash routing exactly as before.
   const DRAWER_HISTORY_MAX_W = 1000;
-  // The in-memory return stack and the drawer top-bar ← button are enabled
-  // unconditionally at every width (there is no width predicate for them):
-  // the right drawer slot is mutually exclusive on desktop 1440, iPad
-  // landscape 1194, portrait and phone alike. Only the browser history sync
-  // below stays gated to narrow sheet viewports.
   const isDrawerHistorySyncEnabled = () => innerWidth <= DRAWER_HISTORY_MAX_W;
   const DRAWER_RETURN_LABELS = {
     notes: "小本本",
     thread: "话题",
     worker: "任务",
   };
-  // Lower rank = outer/parent drawer. Pushing an entry drops every existing
-  // entry of equal-or-higher rank, so the stack stays an acyclic chain such as
-  // [worker], [notes, worker] or [notes, thread, worker].
   const DRAWER_KIND_RANK = { notes: 0, thread: 1, worker: 2 };
   let drawerReturnStack = [];
   let drawerHistoryGen = 0;
-  // Tracks which width regime the synthetic drawer history lineage belongs to,
-  // so crossing the 1000px boundary (rotation / window resize) detaches the
-  // lineage without discarding the in-memory return stack.
   let drawerHistorySyncActive = isDrawerHistorySyncEnabled();
   let _pendingDrawerUnwind = 0;
   let _pendingDrawerUnwindTimer = 0;
@@ -44040,9 +44985,6 @@
       scrollTop: tdBodyEl ? Math.max(0, Math.round(tdBodyEl.scrollTop || 0)) : 0,
     };
   }
-  // Captures the currently open Worker drawer as a return origin. The Worker
-  // scroll container is #wd-thread.thread (flex:1; overflow:auto), not the
-  // #wd-viewer wrapper, so scroll position is read from wdThreadEl.
   function captureWorkerReturnTo() {
     if (!activeWorkerKey) return null;
     return {
@@ -44137,9 +45079,6 @@
   }
   function pushDrawerHistoryDepth(depth) {
     if (depth <= 0 || typeof history?.pushState !== "function") return;
-    // Synthetic drawer history (and the physical back-gesture sync) is only
-    // used on narrow sheet viewports. Wide desktop/iPad-landscape keep browser
-    // Back bound to hash routing; the in-memory ← stack works without it.
     if (!isDrawerHistorySyncEnabled()) return;
     if (!drawerHistoryGen || depth === 1) drawerHistoryGen++;
     try {
@@ -44189,9 +45128,6 @@
     if (!entry) return false;
     const rank = DRAWER_KIND_RANK[entry.kind];
     if (rank === undefined) return false;
-    // Enforce an acyclic parent chain by rank: drop entries at the same rank
-    // or deeper (e.g. re-entering a Worker from a Worker origin replaces the
-    // old Worker slot) and keep outer parents such as notes/thread.
     drawerReturnStack = drawerReturnStack
       .filter((e) => (DRAWER_KIND_RANK[e.kind] ?? -1) < rank)
       .concat([entry]);
@@ -44301,11 +45237,6 @@
       entry = drawerReturnStack.pop();
     }
     const appEl = $("#app");
-    // Wide desktop (>= 1360px): #notes-pane is the persistent floating side card
-    // that already choreographs a 240ms baton handoff (is-handoff-in) when a right
-    // drawer closes. Never tear down the drawer with { immediate: true, switching: true }
-    // when returning to wide notes, or closing a Worker/Thread/File opened from 小本本
-    // snaps to display:none in 0ms with zero glide animation (#t24088).
     if (entry?.kind === "notes" && isWideNotesViewport() && !opts.immediate) {
       const targetTab = entry.tab === "threads" ? "threads" : "notes";
       sidePaneActiveMode = targetTab;
@@ -44434,15 +45365,12 @@
       if (onHide) onHide();
     };
     drawerEl._sdCloseOnEnd = done;
-    // Settle only on transitionend + failsafe timer (never transitioncancel): when closing
-    // mid-open or right after a spring-back, Chromium/WebKit fires transitioncancel for the
-    // superseded opening transform on Frame 0 before the new close transition starts (#t24088).
     drawerEl.addEventListener?.("transitionend", done);
     const fallbackMs = innerWidth <= 760 ? 310 : 300;
     drawerEl._sdHideTimer = setTimeout(done, fallbackMs);
     return drawerEl._sdHideTimer;
   }
-  function clearMobileSheetOpen(el) {
+  function clearMobileSheetOpen(el, opts = null) {
     if (!el) return;
     if (el._sdPrepRAF1 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(el._sdPrepRAF1);
     if (el._sdPrepRAF2 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(el._sdPrepRAF2);
@@ -44466,8 +45394,14 @@
     const wasOpening = !!el.classList?.contains("is-sheet-opening") || !!el.classList?.contains("is-sheet-prep");
     el.classList?.remove("is-sheet-prep", "is-sheet-opening", "is-scrim-prep", "is-scrim-opening");
     if (wasOpening && !isAnyMobileSheetAnimating()) {
-      flushDeferredSheetUpdates();
-      if (!isLayoutGliding()) flushPostGlideRichSync();
+      const flush = () => {
+        if (!isAnyMobileSheetAnimating()) {
+          flushDeferredSheetUpdates();
+          if (!isLayoutGliding()) flushPostGlideRichSync();
+        }
+      };
+      if (opts?.deferFlush) setTimeout(flush, 24);
+      else flush();
     }
   }
   function playMobileSheetOpen(drawerEl, scrimEl, opts = null) {
@@ -44489,11 +45423,6 @@
     const mobile = innerWidth <= 760;
     const durMs = mobile ? 340 : 270;
     const scrimDurMs = mobile ? 320 : 250;
-    // Two-phase GPU layer prime: Frame 0 paints offscreen at translate3d(100%, 0, 0) / translate3d(0, 100%, 0)
-    // (mounting header + tail content, pinning scroll, uploading the GPU layer), then rAF #2 removes
-    // .is-sheet-prep so CoreAnimation starts CSS transition at true t=0ms (0% jump).
-    // When reopening mid-close (resume: true), skip .is-sheet-prep so the drawer smoothly reverses
-    // from its current compositor offset instead of snapping back offscreen.
     drawerEl._slideSettleAt = performance.now() + durMs + (resume ? 30 : 60);
     promoteSheetWillChange(drawerEl, "transform", 0);
     if (resume) {
@@ -44517,10 +45446,10 @@
       if (ev && drawerEl.classList?.contains("is-sheet-prep")) return;
       if (ev && ev.type === "transitioncancel" && !drawerOpenStarted) return;
       if (ev && ev.propertyName && ev.propertyName !== "transform") return;
-      clearMobileSheetOpen(drawerEl);
-      clearSheetWillChange(drawerEl);
       const cb = drawerEl._onSlideSettled;
       drawerEl._onSlideSettled = null;
+      clearMobileSheetOpen(drawerEl, { deferFlush: !!cb });
+      clearSheetWillChange(drawerEl);
       if (cb) cb();
       if (drawerEl === wdDrawer) flushWdPendingLive();
     };
@@ -44619,7 +45548,7 @@
     clearMobileSheetOpen(el);
     clearOverlaySheetClose(el);
     clearMobileSheetSwap(el);
-    el.classList.remove("is-closing", "is-sheet-closing", "is-entering", "is-switching", "is-dragging", "is-sheet-spring", "is-drag-dismissing", "is-drag-closed");
+    el.classList.remove("is-closing", "is-closing-wide", "is-sheet-closing", "is-entering", "is-switching", "is-dragging", "is-sheet-spring", "is-drag-dismissing", "is-drag-closed");
     el.style?.removeProperty?.("--drawer-close-w");
     el.style.transform = "";
     el.style.opacity = "";
@@ -44668,9 +45597,16 @@
     const desktopMode = isDesktopDrawerViewport();
     const closingNotesOverlay = !isWideNotesViewport() && notesOpen;
     const prevOpenW = wasAnyDrawer ? (_drawerGlideState ? _drawerGlideState.targetW : _lastDrawerW) : 0;
-    const prevVisualShift = desktopMode ? captureCollieVisualShift(wasAnyDrawer, prevOpenW) : 0;
     const sc = desktopMode && view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const preM = desktopMode ? captureDesktopDrawerMetrics(sc) : null;
+    const preSideW = preM ? preM.sideW : -1;
+    const preGutter = preM ? preM.gutter : -1;
+    const lockSnap = preM ? preM.lockSnap : null;
+    const prevVisualShift = desktopMode ? captureCollieVisualShift(wasAnyDrawer, prevOpenW, preSideW, preGutter) : 0;
+    const baseW = desktopMode ? unifiedDrawerW(preSideW) : unifiedDrawerW();
+    if (desktopMode && !hadFile && !wasAnyDrawer && !opts.immediate && sc && mainColWidthChangesForDrawer(baseW, preSideW, preGutter)) {
+      parkOffscreenSuperRows(sc);
+    }
     applyDrawerReturnOnOpen(opts);
     if (activeThreadRoot) closeThreadDrawer({ immediate: true, rerender: false, switching: true });
     if (activeWorkerKey) closeWorkerDrawer({ immediate: true, switching: true });
@@ -44685,7 +45621,6 @@
     if (pane) pane._sdHideTimer = 0;
     const wasClosingOverlay = !desktopMode && !hadFile && !!pane && !pane.hidden;
     resetDrawerMotion(pane, { keepWillChange: wasClosingOverlay });
-    const baseW = unifiedDrawerW();
     if (desktopMode) {
       setFileW(baseW);
     } else {
@@ -44731,22 +45666,23 @@
     syncFileWidenUI();
     syncDrawerBackButtons();
     if (!closingNotesOverlay) {
-      syncNotebookVisibility({ immediate: wasAnyDrawer || !!opts.immediate, deferShift: !hadFile && desktopMode });
+      syncNotebookVisibility({ immediate: wasAnyDrawer || !!opts.immediate, deferShift: !hadFile && desktopMode, sideW: preSideW });
     }
     let glided = false;
     if (mobileSwap && !hadFile) {
       playMobileSheetSwap(pane, opts.restoring ? "return" : "drill");
     } else if (!hadFile) {
       if (!wasAnyDrawer) {
-        glided = runDesktopDrawerGlide({ kind: "open", drawerEl: pane, fromW: 0, toW: baseW, startOffset: prevVisualShift, lockSnap });
+        glided = runDesktopDrawerGlide({ kind: "open", drawerEl: pane, fromW: 0, toW: baseW, startOffset: prevVisualShift, lockSnap, sideW: preSideW, gutter: preGutter });
         if (!glided) playDrawerTransition(pane, false);
       } else {
-        if (baseW > prevOpenW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: pane, fromW: prevOpenW, toW: baseW, lockSnap });
-        else if (baseW < prevOpenW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: pane, fromW: prevOpenW, toW: baseW, lockSnap });
+        if (baseW > prevOpenW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: pane, fromW: prevOpenW, toW: baseW, lockSnap, sideW: preSideW, gutter: preGutter });
+        else if (baseW < prevOpenW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: pane, fromW: prevOpenW, toW: baseW, lockSnap, sideW: preSideW, gutter: preGutter });
         playDrawerTransition(pane, true);
       }
     }
     if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
+    if (!glided && _parkedSuperRows.length) scheduleUnparkSuperRows(sc);
     if (desktopMode && lockSnap && view === "collie") {
       beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
     }
@@ -44777,9 +45713,12 @@
     const ae = document.activeElement;
     if (ae && pane?.contains?.(ae) && typeof ae.blur === "function") ae.blur();
     const sc = desktopMode && wasOpen && !switching && view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
     const closingW = _lastFileW || _lastDrawerW || 520;
-    const startOffset = desktopMode && !switching && hadFile ? captureCollieVisualShift(true, closingW) : 0;
+    const preM = desktopMode && !switching && hadFile ? captureDesktopDrawerMetrics(sc, { captureMine: true }) : null;
+    const preSideW = preM ? preM.sideW : -1;
+    const preGutter = preM ? preM.gutter : -1;
+    const lockSnap = preM ? preM.lockSnap : (sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null);
+    const startOffset = desktopMode && !switching && hadFile ? captureCollieVisualShift(true, closingW, preSideW, preGutter) : 0;
     if (switching) finishDrawerGlide(true);
     fileSeq++;
     clearTimeout(paneTimer);
@@ -44788,10 +45727,14 @@
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadFile && desktopMode && pane && !pane.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && pane && !pane.hidden;
+    if (desktopCloseAnim && sc && mainColWidthChangesForDrawer(closingW, preSideW, preGutter)) {
+      parkOffscreenSuperRows(sc);
+    }
     if (desktopCloseAnim) {
       resetDrawerMotion(pane);
       pane.style.setProperty("--drawer-close-w", closingW + "px");
       pane.classList.add("is-closing");
+      if (appEl?.classList?.contains("drawer-wide")) pane.classList.add("is-closing-wide");
     } else if (overlayCloseAnim) {
       resetDrawerMotion(pane, { keepWillChange: true });
       pane.classList.add("is-sheet-closing");
@@ -44815,10 +45758,18 @@
     if (!switching) syncDrawerBackButtons();
     if (!switching) ensureDockedSidebarInteractive();
     pane?.setAttribute?.("aria-hidden", "true");
-    if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim });
+    if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim, sideW: preSideW });
     let userScrolled = false;
-    const onUserScroll = () => { if (!isProgrammaticScroll()) userScrolled = true; };
+    const onUserScroll = () => { if (performance.now() >= programmaticScrollUntil) userScrolled = true; };
     if (sc && lockSnap) sc.addEventListener("scroll", onUserScroll, { passive: true });
+    let glided = false;
+    const postCloseRender = () => {
+      if (appEl?.classList?.contains("has-file")) return;
+      if (desktopMode && !switching && view === "collie") {
+        const useRestore = lockSnap && !userScrolled ? { restore: lockSnap, once: true } : undefined;
+        renderSuper(useRestore);
+      }
+    };
     const hideNow = () => {
       paneTimer = 0;
       if (pane) pane._sdHideTimer = 0;
@@ -44837,20 +45788,22 @@
         fileScrim.hidden = true;
       }
       if (fileUrl) URL.revokeObjectURL(fileUrl), fileUrl = "";
-      if (desktopMode && !switching && view === "collie") {
-        const useRestore = lockSnap && !userScrolled ? { restore: lockSnap, once: true } : undefined;
-        renderSuper(useRestore);
+      if (!glided && desktopMode && !switching && view === "collie") {
+        postCloseRender();
       } else if (!desktopMode && !switching) {
         reconcileMobileViewportAfterReturn();
       }
     };
-    let glided = false;
     if (opts.immediate || switching || reduced) {
       hideNow();
     } else if (desktopCloseAnim) {
       const targetShift = view === "collie" && $("#v-collie")?.classList?.contains("has-notes") && isWideNotesViewport()
-        ? computeCollieShiftPx(280) : 0;
-      glided = runDesktopDrawerGlide({ kind: "close", drawerEl: pane, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
+        ? computeCollieShiftPx(280, preSideW) : 0;
+      glided = runDesktopDrawerGlide({
+        kind: "close", drawerEl: pane, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap,
+        sideW: preSideW, gutter: preGutter, mineEls: preM?.mineEls || [],
+        onDone: hideNow, onPostGlide: postCloseRender,
+      });
       if (!glided) { paneTimer = setTimeout(hideNow, 170); if (pane) pane._sdHideTimer = paneTimer; }
     } else if (overlayCloseAnim) {
       paneTimer = playOverlaySheetClose(pane, fileScrim, hideNow);
@@ -44877,8 +45830,9 @@
   fvWidenBtn?.addEventListener("click", (e) => {
     if (!isDesktopDrawerViewport() || pane?.hidden) return;
     if (e?.detail > 0 && typeof fvWidenBtn.blur === "function") fvWidenBtn.blur();
+    const midW = (_drawerGlideState?.drawerEl === pane && _drawerGlideState?.curW > 0) ? _drawerGlideState.curW : 0;
     finishDrawerGlide(true);
-    const prevW = _lastFileW || _lastDrawerW || drawerDefaultW();
+    const prevW = midW || _lastFileW || _lastDrawerW || drawerDefaultW();
     const resizeSnap = captureDrawerResizeSnapshot(pane);
     const lockSnap = resizeSnap.lockSnap;
     const appEl = $("#app");
@@ -44891,7 +45845,8 @@
     let glided = false;
     if (stageKind) glided = runDesktopDrawerGlide({ kind: stageKind, drawerEl: pane, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
     if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
-    if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
+    if (!glided && _parkedSuperRows.length) scheduleUnparkSuperRows(viewScroller("collie"));
+    if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 300, skipInitialApply: glided });
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || pane?.hidden) return;
@@ -44941,11 +45896,6 @@
     grip.addEventListener("pointercancel", up, { once: true });
   });
 
-  // Shared mobile bottom-sheet pull-to-dismiss helper for unified right drawers,
-  // mobile notebook sheet, modal bottom sheets, pickers, and nested sub-sheets.
-  // Supports both direct header/handle pointer drag and touch pull-from-top on scrollable content
-  // (scrollTop <= 0, vertical-dominant |dy| > |dx| * 1.3, long-press text-selection safe,
-  // rAF-batched pure GPU translate3d + scrim/backdrop opacity, zero forced reflows during drag).
   function bindDrawerSheetDrag(drawerEl, scrimEl, zones, isOpenFn, closeFn, opts = null) {
     if (!drawerEl) return;
     const zoneList = Array.isArray(zones) ? zones.filter(Boolean) : [];
@@ -45355,9 +46305,6 @@
       });
     }
 
-    // 2) Scrollable content areas: touch pull-from-top (scrollTop <= 0) to smoothly dismiss.
-    // Never intercepts desktop mouse selection, horizontal code/table swipes, scrolling when scrollTop > 0,
-    // or long-press text selection; blocks iOS Safari rubber-band & CriOS pull-to-refresh on takeover.
     for (const area of scrollAreas) {
       if (!area) continue;
       let state = "idle"; // "idle" | "armed" | "dragging" | "rejected"
@@ -45627,9 +46574,6 @@
           || (_drawerGlideState?.kind === "close" && _drawerGlideState?.drawerEl === dr)
         )
       );
-      // Self-heal any orphaned closed drawer/scrim (e.g. if iOS WebKit suspended a close timer
-      // across app switch / bfcache resume or a drag gesture lost capture), without killing
-      // an active desktop glide or overlay sheet close animation (#t24088).
       if (!open && !isActive && dr && (forceHeal || !isClosing)) {
         if (dr._sdHideTimer) {
           clearTimeout(dr._sdHideTimer);
@@ -45803,9 +46747,16 @@
       if (activeThreadRoot) applyThreadWidth();
       if (activeWorkerKey) applyWorkerWidth();
       if (hasNotes) _collieShiftCur = nextNotesShift;
+      if (_parkedSuperRows.length) flushParkedSuperRows();
       return;
     }
 
+    const sideFromMainW = Math.max(320, layoutW - (want ? sideW : SIDE_RAIL_W) - fromDrawerW);
+    const sideToMainW = Math.max(320, layoutW - (want ? SIDE_RAIL_W : sideW) - toDrawerW);
+    const sideColChanges = view === "collie" && !!sc && (
+      Math.abs(threadMetrics(sideFromMainW, colW, gutter).effColW - threadMetrics(sideToMainW, colW, gutter).effColW) >= 0.5
+    );
+    if (sideColChanges) parkOffscreenSuperRows(sc);
     const stageCollieClose = want && view === "collie" && !!sc?.style;
     const planAExpand = !want && view === "collie" && !!sc?.style;
     const threadEls = view === "collie"
@@ -45822,6 +46773,7 @@
     if (_collieShiftRAF && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(_collieShiftRAF);
       _collieShiftRAF = 0;
+      col?.classList?.remove("is-collie-gliding");
       if (stageCollieClose || planAExpand) {
         for (const el of [$("#super-thread"), $("#super-working")]) {
           if (el?.style) el.style.transform = "";
@@ -45829,11 +46781,6 @@
       }
     }
 
-    // P0-A invariant: write ALL staging state (--side-anim-w + is-side-closing/is-side-opening)
-    // BEFORE toggling steady-state `side-collapsed` with ZERO layout reads in between.
-    // On expand (Plan A, #t22686), --side-w and #crew settle to final expanded layout on Frame 0
-    // (along with any right-drawer width clamp) so the entire 240ms glide is pure GPU translate3d
-    // to 0 with zero T=240ms text rewrap, height shift, or end jolt.
     let isOpening = false;
     sideEl.style.setProperty("--side-anim-w", sideW + "px");
     if (want) {
@@ -45857,17 +46804,12 @@
     const deltaW = Math.max(0, sideW - SIDE_RAIL_W);
     let sideFrom = 0, sideTo = 0, chatFrom = 0, chatTo = 0, compFrom = 0, compTo = 0;
     if (want) {
-      // Collapsing left sidebar (sideW -> 54px rail): flat same-plane glide with anchored counter-translated rail (#t12980, #t12984, #t12988).
-      // On #v-collie, stage --side-w at sideW (.app.is-side-closing) and translate .viewer.chatbg + #super-composer from 0 -> target delta
-      // so Frame 0 has zero layout reflow, zero WebKit scroll-layer desync, and monotonic glide with zero end bounce (#t20924).
       sideFrom = 0;
       sideTo = -deltaW;
-      const fromMainW = Math.max(320, layoutW - sideW - drawerW);
-      const toMainW = Math.max(320, layoutW - SIDE_RAIL_W - drawerW);
-      const fromM = threadMetrics(fromMainW, colW, gutter);
-      const toM = threadMetrics(toMainW, colW, gutter);
-      const fromC = composerMetrics(fromMainW, colW);
-      const toC = composerMetrics(toMainW, colW);
+      const fromM = threadMetrics(sideFromMainW, colW, gutter);
+      const toM = threadMetrics(sideToMainW, colW, gutter);
+      const fromC = composerMetrics(sideFromMainW, colW);
+      const toC = composerMetrics(sideToMainW, colW);
       if (stageCollieClose) {
         chatFrom = 0;
         chatTo = (SIDE_RAIL_W + toM.padLeft + nextNotesShift) - (sideW + fromM.padLeft + prevNotesShift);
@@ -45880,15 +46822,10 @@
         compTo = nextNotesShift;
       }
     } else {
-      // Expanding left sidebar (54px rail -> sideW, Plan A, #t22686): Column 1 already holds final
-      // --side-w and #crew is hidden on Frame 0, so .viewer.chatbg + #super-composer + .d-title
-      // glide purely on GPU from collapsed visual coordinates straight into 0 (exact S1 steady state).
       sideFrom = -deltaW;
       sideTo = 0;
-      const fromMainW = Math.max(320, layoutW - SIDE_RAIL_W - fromDrawerW);
-      const toMainW = Math.max(320, layoutW - sideW - toDrawerW);
-      const fromCenter = SIDE_RAIL_W + fromMainW / 2 + prevNotesShift;
-      const toCenter = sideW + toMainW / 2 + nextNotesShift;
+      const fromCenter = SIDE_RAIL_W + sideFromMainW / 2 + prevNotesShift;
+      const toCenter = sideW + sideToMainW / 2 + nextNotesShift;
       const expandDelta = fromCenter - toCenter;
       chatFrom = planAExpand ? expandDelta : (nextNotesShift + expandDelta);
       chatTo = planAExpand ? 0 : nextNotesShift;
@@ -45931,13 +46868,6 @@
           : `translate3d(${cpx.toFixed(2)}px, 0, 0)`;
       }
     };
-    const deferIdle = (fn) => {
-      if (typeof requestIdleCallback === "function") {
-        requestIdleCallback(fn, { timeout: 240 });
-      } else {
-        setTimeout(fn, 0);
-      }
-    };
     _sideGlideCleanup = () => {
       // P0-B Stage 1 (sync in final rAF): geometry handoff ONLY — zero extra layout reads or rich DOM flushes.
       sideEl.classList.remove("is-side-closing");
@@ -45955,6 +46885,7 @@
       if (compEl) compEl.style.transform = "";
       _collieShiftCur = hasNotes ? nextNotesShift : 0;
       if (!planAExpand && view === "collie" && sc && lockSnap) {
+        markProgrammaticScroll(120);
         applyColliePos(sc, lockSnap);
         syncCollieResizeBaseline();
       }
@@ -45968,7 +46899,10 @@
             if (crewEl) { syncCrewCompact(crewEl); crewEl._syncScrollFade?.(); }
           }
           flushPostGlideRichSync();
-          if (sc) updateSuperJump();
+          if (sc) {
+            scheduleUnparkSuperRows(sc);
+            updateSuperJump();
+          }
           syncCollieResizeBaseline();
         } else {
           flushPostGlideRichSync();
@@ -45991,6 +46925,7 @@
     };
     applyFrame(sideFrom, chatFrom, compFrom, 0);
     if ((planAExpand || stageCollieClose) && sc && lockSnap) {
+      markProgrammaticScroll(120);
       applyColliePos(sc, lockSnap);
     }
     let sync = true;
@@ -46066,7 +47001,7 @@
   // NOTES_WIDE_MIN is declared up with the early layout constants so the
   // hoisted isWideNotesViewport()/currentColW() boot path is TDZ-safe (#t16694).
   const NOTES_COMPACT_TASKS = 3;
-  const NOTES_COMPACT_PLANS = 3;
+  const NOTES_COMPACT_PLANS = 2;
   const NOTES_COMPACT_FILES = 2;
   const NOTES_COMPACT_TIMERS = 1;
   const THREADS_COMPACT_ACTIVE = 3;
@@ -46082,8 +47017,8 @@
   const npPanelThreadsEl = $("#np-panel-threads");
   const npTasksMoreEl = $("#np-tasks-more");
   const npThreadsMoreEl = $("#np-threads-more");
+  const npSecPlansEl = $("#np-sec-plans");
   const npPlansCountEl = $("#np-plans-count");
-  const npPlansOpenEl = $("#np-plans-open");
   const npPlansMoreEl = $("#np-plans-more");
   const npPlansListEl = $("#np-plans-list");
   const npPlansTreeEl = $("#np-plans-tree");
@@ -46111,11 +47046,10 @@
   let notesOpen = false;
   let notesExpanded = false;
   let threadsExpanded = false;
-  let plansExpanded = false;
-  let _npPlansCanExpand = false;
-  let _npPlansAnimTimer = 0;
   let _npHasExtraTasks = false;
   let _npHasExtraThreads = false;
+  let _npHasUnreadThreads = false;
+  let _npHasExtraPlans = false;
   let _lastCollieTopH = 0;
   let _lastNotebookRenderKey = "";
   let _collieShiftMode = null; // null | "none" | "notes"
@@ -46124,14 +47058,6 @@
   let _collieShiftRAF = 0;
   let _npModeAnimTimer = 0;
 
-  // Hoisted function declarations rather than late const arrows: the
-  // synchronous side-collapsed restore (if (sideCollapsed) setSideCollapsed(...)
-  // in the sidebar setup block) runs during the IIFE's initial evaluation,
-  // before this source position is reached. A const arrow would still be in
-  // the TDZ there and throw "Cannot access 'currentColW' before
-  // initialization", aborting app.js before boot() and leaving #app/#login
-  // hidden — the Mac PWA permanent white screen (#t16694). Their free
-  // variable NOTES_WIDE_MIN is initialized with the early layout constants.
   function isWideNotesViewport() {
     if (innerWidth < NOTES_WIDE_MIN) return false;
     if (typeof matchMedia === "function" && matchMedia("(min-width: 1px)").matches) {
@@ -46158,25 +47084,25 @@
       cancelAnimationFrame(_collieShiftRAF);
       _collieShiftRAF = 0;
     }
+    $("#v-collie")?.classList?.remove("is-collie-gliding");
     for (const el of [$("#super-thread"), $("#super-working"), $("#super-composer")]) {
       if (el?.style) el.style.transform = "";
     }
   }
-  // Smooth 60 FPS rAF matrix glide for the floating white-paper side card on wide desktop.
-  // When any right three-in-one drawer is docked in Grid Column 3, .main itself narrows to
-  // (canvas - drawerW) so no translate3d offset is needed (zero double-shift, zero clipping).
   function syncCollieLeftShift(mode, opts = {}) {
     const nextMode = mode === "notes" && isWideNotesViewport() ? "notes" : "none";
     const reserve = nextMode === "notes" ? 280 : 0;
-    const targetX = reserve > 0 ? computeCollieShiftPx(reserve) : 0;
+    const targetX = reserve > 0 ? computeCollieShiftPx(reserve, opts.sideW) : 0;
     syncCollieTopThreadClearance(0);
     const prevMode = _collieShiftMode;
     const prevTarget = _collieShiftTarget;
     _collieShiftMode = nextMode;
     _collieShiftTarget = targetX;
+    const colEl = $("#v-collie");
     const els = [$("#super-thread"), $("#super-working"), $("#super-composer")].filter((e) => e?.style);
     const settle = () => {
       _collieShiftCur = targetX;
+      colEl?.classList?.remove("is-collie-gliding");
       for (const el of els) el.style.transform = "";
     };
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -46207,6 +47133,7 @@
     }
     const dur = 240;
     const t0 = performance.now();
+    colEl?.classList?.add("is-collie-gliding");
     const startTr = `translate3d(${fromX.toFixed(2)}px, 0, 0)`;
     for (const el of els) el.style.transform = startTr;
     let sync = true;
@@ -46245,9 +47172,6 @@
       if (!topEl) return;
       h = Math.round(topEl.offsetHeight || 60);
     }
-    // Wide desktop (>= 1360px): #crew is bounded to the left of #notes-pane, so excluding
-    // #crew's height from --collie-top-h ensures toggling the left sidebar never shifts
-    // #notes-pane vertically when #crew appears or disappears (dy = 0).
     if (isWideNotesViewport()) {
       const crewEl = $("#crew");
       const crewH = crewEl && typeof crewEl.offsetHeight === "number" ? Math.round(crewEl.offsetHeight) : 0;
@@ -46265,6 +47189,7 @@
     const isThreads = sidePaneActiveMode === "threads";
     if (npTasksMoreEl) npTasksMoreEl.hidden = isThreads || !_npHasExtraTasks;
     if (npThreadsMoreEl) npThreadsMoreEl.hidden = !isThreads || !_npHasExtraThreads;
+    if (npThreadsBarEl) npThreadsBarEl.hidden = !isThreads || !_npHasUnreadThreads;
   }
   function formatNotebookDate(isoDate) {
     const d = isoDate ? new Date(isoDate + "T00:00:00") : new Date();
@@ -46297,21 +47222,33 @@
       default: return "";
     }
   }
+  const gmNotes = (sel) => {
+    const b = notesOpen && gmSnap([npSecPlansEl, $("#np-sec-files"), $("#np-sec-timers")]);
+    const w = b && sel && [...(npBodyEl?.querySelectorAll?.(sel) || [])].map((e) => [e, e.innerHTML]);
+    return () => { if (!b) return; for (const [e, h] of w || []) if (!e.hidden && e.innerHTML !== h) gmIn(e, "is-gm-swap"); gmFlip(b, npBodyEl, 190); };
+  };
   function syncNotebookExpanded() {
     if (!notesPane) return;
     const isThreads = sidePaneActiveMode === "threads";
     const showFull = !isWideNotesViewport() || notesExpanded;
     notesPane.classList.toggle("is-expanded", showFull);
     notesPane.setAttribute("data-expanded", showFull ? "true" : "false");
+    const hasPlans = !!(npSecPlansEl && !npSecPlansEl.hidden);
+    const showPlansTree = hasPlans && showFull;
+    if (npPlansListEl) npPlansListEl.hidden = showPlansTree;
+    if (npPlansTreeEl) npPlansTreeEl.hidden = !showPlansTree;
     const moreFolds = notesPane.querySelectorAll?.(".np-fold-more") || [];
+    const wantInert = !showFull;
+    const wantAria = showFull ? "false" : "true";
     for (const el of moreFolds) {
-      if ("inert" in el) el.inert = !showFull;
-      el.setAttribute?.("aria-hidden", showFull ? "false" : "true");
+      if ("inert" in el && el.inert !== wantInert) el.inert = wantInert;
+      if (el.getAttribute?.("aria-hidden") !== wantAria) el.setAttribute?.("aria-hidden", wantAria);
     }
     syncSection1MorePills();
     for (const [id, active] of [
       ["#np-tasks-more", !isThreads],
       ["#np-threads-more", isThreads],
+      ["#np-plans-more", hasPlans && _npHasExtraPlans],
       ["#np-files-more", true],
       ["#np-timers-more", true],
     ]) {
@@ -46332,6 +47269,21 @@
     notesExpanded = want;
     syncNotebookExpanded();
   }
+  function pickCompactGoals(allPlans, limit = NOTES_COMPACT_PLANS) {
+    const doing = [], ready = [], confirm = [], waiting = [];
+    for (const p of allPlans) {
+      if (!p) continue;
+      if (p.status === "doing" || p.state === "doing") doing.push(p);
+      else if (p.status !== "done") {
+        if (p.state === "ready") ready.push(p);
+        else if (p.state === "confirm") confirm.push(p);
+        else waiting.push(p);
+      }
+    }
+    const active = [...doing, ...ready, ...confirm, ...waiting];
+    if (active.length > 0) return active.slice(0, limit);
+    return allPlans.slice(0, limit);
+  }
   function planMarkSVG(state) {
     if (state === "ready" || state === "doing") {
       return '<svg viewBox="0 0 8 8" aria-hidden="true"><circle class="mark-ring" cx="4" cy="4" r="3.1"/><circle class="mark-core" cx="4" cy="4" r="1.35"/></svg>';
@@ -46350,31 +47302,6 @@
     if (p.state === "confirm") return tx("notes.planConfirm", "待确认");
     return "";
   }
-  function syncPlansExpanded(opts = {}) {
-    const open = !!plansExpanded && _npPlansCanExpand;
-    if (npPlansListEl) npPlansListEl.hidden = open;
-    if (npPlansTreeEl) {
-      const wasHidden = npPlansTreeEl.hidden;
-      npPlansTreeEl.hidden = !open;
-      if (opts.animate && open && wasHidden) {
-        clearTimeout(_npPlansAnimTimer);
-        npPlansTreeEl.classList.add("is-entering");
-        _npPlansAnimTimer = setTimeout(() => {
-          _npPlansAnimTimer = 0;
-          npPlansTreeEl.classList.remove("is-entering");
-        }, 170);
-      } else if (!open) {
-        clearTimeout(_npPlansAnimTimer);
-        _npPlansAnimTimer = 0;
-        npPlansTreeEl.classList.remove("is-entering");
-      }
-    }
-    if (npPlansMoreEl) {
-      npPlansMoreEl.hidden = !_npPlansCanExpand;
-      npPlansMoreEl.textContent = open ? tx("notes.plansCollapse", "收起") : tx("notes.plansExpand", "展开全部");
-      npPlansMoreEl.setAttribute("aria-expanded", open ? "true" : "false");
-    }
-  }
   function setThreadsExpanded(next) {
     setNotesExpanded(next);
   }
@@ -46388,13 +47315,13 @@
     const okr = data.okr && typeof data.okr === "object" ? data.okr : null;
     const allFiles = Array.isArray(data.artifacts) ? data.artifacts : [];
     const allTimers = Array.isArray(data.timers) ? data.timers : [];
-    // Stable DOM key: intentionally excludes notesExpanded and plansExpanded so fold/toggle transitions never rebuild nodes.
+    // Stable DOM key: intentionally excludes notesExpanded so fold/toggle transitions never rebuild nodes.
     const renderKey = `${curLang()}|${data.date || ""}|${JSON.stringify(allTasks)}|${JSON.stringify(allPlans)}|${JSON.stringify(okr)}|${JSON.stringify(allFiles)}|${JSON.stringify(allTimers)}`;
     if (renderKey === _lastNotebookRenderKey) {
-      syncPlansExpanded();
       syncNotebookExpanded();
       return;
     }
+    const done = _lastNotebookRenderKey && gmNotes(".np-list,.np-plans-groups,#np-plans-count");
     _lastNotebookRenderKey = renderKey;
     const dateEl = $("#np-date");
     if (dateEl) dateEl.textContent = formatNotebookDate(data.date);
@@ -46427,30 +47354,30 @@
         : `<li class="np-empty">${esc(tx("notes.emptyTasks", "暂无进行中事项"))}</li>`;
     }
 
-    // 1b. 规划中 (Scheme A inline light sub-section: top 3 compact by default, two-tier OKR O1/O2 grouping when expanded)
     const rawObjs = Array.isArray(okr?.objectives)
       ? okr.objectives.filter((o) => o && Array.isArray(o.items) && o.items.length > 0)
       : [];
-    const planGroups = rawObjs.length ? rawObjs : (allPlans.length ? [{ id: "obj-all", title: "", items: allPlans }] : []);
-    const hasObjectiveTitles = rawObjs.some((o) => String(o.title || "").trim() !== "");
-    _npPlansCanExpand = allPlans.length > NOTES_COMPACT_PLANS || (allPlans.length > 0 && hasObjectiveTitles) || !!(allPlans.length > 0 && okr?.done_exists);
-    if (!_npPlansCanExpand) plansExpanded = false;
+    const planGroups = rawObjs.length ? rawObjs : (allPlans.length ? [{ id: "obj-all", title: "", line: 0, items: allPlans }] : []);
+    const hasGoals = allPlans.length > 0;
+    if (npSecPlansEl) npSecPlansEl.hidden = !hasGoals;
+    const topPlans = hasGoals ? pickCompactGoals(allPlans, NOTES_COMPACT_PLANS) : [];
+    const extraPlansCount = hasGoals ? Math.max(0, allPlans.length - topPlans.length) : 0;
+    _npHasExtraPlans = extraPlansCount > 0;
 
     const okrFilePath = okr?.file_path || "";
     const okrDoneFilePath = okr?.done_file_path || "";
     if (npPlansCountEl) {
-      const cnt = okr?.counts
-        ? (okr.counts.todo > 0 ? okr.counts.todo : okr.counts.doing > 0 ? okr.counts.doing : okr.counts.total)
-        : allPlans.length;
-      npPlansCountEl.textContent = cnt > 0 ? String(cnt) : "";
+      const activeCnt = okr?.counts
+        ? ((okr.counts.doing || 0) + (okr.counts.todo || 0))
+        : allPlans.filter((p) => p && p.status !== "done").length;
+      const cnt = activeCnt > 0 ? activeCnt : (okr?.counts?.total || allPlans.length);
+      npPlansCountEl.textContent = hasGoals && cnt > 0 ? String(cnt) : "";
     }
-    if (npPlansOpenEl) {
-      const showHeaderFile = !!(okr?.exists && okrFilePath && !_npPlansCanExpand);
-      npPlansOpenEl.hidden = !showHeaderFile;
-      if (showHeaderFile) {
-        npPlansOpenEl.dataset.npFilePath = okrFilePath;
-        npPlansOpenEl.title = okrFilePath;
-        npPlansOpenEl.setAttribute("aria-label", tx("notes.plansOpenFile", "查看 {name}", { name: tx("notes.plansFile", "okr.md") }));
+    if (npPlansMoreEl) {
+      npPlansMoreEl.hidden = extraPlansCount <= 0;
+      if (extraPlansCount > 0) {
+        npPlansMoreEl.textContent = `+${extraPlansCount}`;
+        npPlansMoreEl.title = tx("notes.morePlansTitle", "展开查看全部 {n} 项目标", { n: allPlans.length });
       }
     }
     const planRowHTML = (p, inGroup) => {
@@ -46465,20 +47392,26 @@
         ? `<div class="np-fold" style="--stagger: 40ms"><div class="np-fold-inner"><div class="np-plan-note">${esc(noteText)}</div></div></div>`
         : "";
       const fp = p.file_path || okrFilePath;
+      const lineNum = Number(p.line) > 0 ? String(Number(p.line)) : "";
       const aria = [p.title, cue].filter(Boolean).join(" · ");
       const tip = [p.objective, p.title, p.trigger_detail || p.detail || cue].filter(Boolean).join(" · ");
-      return `<li><button type="button" class="np-plan-row${rowCls}" data-np-plan="${esc(p.id || "")}" data-np-file-path="${esc(fp)}" aria-label="${esc(aria)}" title="${esc(tip)}"><div class="np-plan-main"><span class="np-plan-mark ${markCls}" aria-hidden="true">${planMarkSVG(st)}</span><span class="np-plan-line"><span class="np-plan-title">${esc(p.title)}</span>${cueHtml}</span></div>${noteHtml}</button></li>`;
+      return `<li><button type="button" class="np-plan-row${rowCls}" data-np-plan="${esc(p.id || "")}" data-np-file-path="${esc(fp)}" data-np-anchor-kind="item" data-np-anchor-title="${esc(p.title || "")}" data-np-anchor-obj="${esc(p.objective || "")}" data-np-anchor-line="${esc(lineNum)}" aria-label="${esc(aria)}" title="${esc(tip)}"><div class="np-plan-main"><span class="np-plan-mark ${markCls}" aria-hidden="true">${planMarkSVG(st)}</span><span class="np-plan-line"><span class="np-plan-title">${esc(p.title)}</span>${cueHtml}</span></div>${noteHtml}</button></li>`;
     };
-    const topPlans = allPlans.slice(0, NOTES_COMPACT_PLANS);
     if (npPlansListEl) {
       npPlansListEl.innerHTML = topPlans.length
         ? topPlans.map((p) => planRowHTML(p, false)).join("")
-        : `<li class="np-empty">${esc(tx("notes.emptyPlans", "暂无规划中事项"))}</li>`;
+        : `<li class="np-empty">${esc(tx("notes.emptyPlans", "暂无目标"))}</li>`;
     }
     if (npPlansGroupsEl) {
       npPlansGroupsEl.innerHTML = planGroups.length
         ? planGroups.map((g) => {
-            const headHtml = g.title ? `<h4 class="np-okr-obj" title="${esc(g.title)}">${esc(g.title)}</h4>` : "";
+            const objLine = Number(g.line) > 0 ? String(Number(g.line)) : "";
+            const objFp = okrFilePath || g.items?.[0]?.file_path || "";
+            const headHtml = g.title
+              ? (objFp
+                ? `<h4 class="np-okr-obj"><button type="button" class="np-okr-obj-btn" data-np-okr-obj="${esc(g.id || "")}" data-np-file-path="${esc(objFp)}" data-np-anchor-kind="heading" data-np-anchor-title="${esc(g.title)}" data-np-anchor-line="${esc(objLine)}" title="${esc(g.title)}">${esc(g.title)}</button></h4>`
+                : `<h4 class="np-okr-obj" title="${esc(g.title)}">${esc(g.title)}</h4>`)
+              : "";
             return `<div class="np-okr-group">${headHtml}<ul class="np-list" role="list">${g.items.map((p) => planRowHTML(p, true)).join("")}</ul></div>`;
           }).join("")
         : "";
@@ -46496,7 +47429,6 @@
         npPlansFootEl.hidden = true;
       }
     }
-    syncPlansExpanded();
 
     // 2. 今日产物
     const primaryFiles = allFiles.slice(0, NOTES_COMPACT_FILES);
@@ -46558,6 +47490,7 @@
     }
 
     syncNotebookExpanded();
+    if (done) done();
   }
   let _noNotesAnimRAF = 0;
   let _notesClosingTimer = 0;
@@ -46574,9 +47507,6 @@
       appEl?.classList?.contains("has-worker")
     );
     const blockedByPopover = hasTopRightOverlay();
-    // On wide desktop, #notes-pane lives inside parked #v-collie (content-visibility: hidden).
-    // Leaving #/collie freezes its open/slot state untouched so returning reveals it in-place
-    // on frame 0 with zero transition replay, zero opacity blink, and zero layout jitter.
     if (view !== "collie" && isWideNotesViewport()) {
       sidePaneOverlay = "";
       notesOpen = false;
@@ -46618,6 +47548,9 @@
     }
     const isThreads = sidePaneActiveMode === "threads";
     const wideNotes = isWideNotesViewport();
+    const preSideW = (typeof opts.sideW === "number" && opts.sideW >= 0)
+      ? opts.sideW
+      : (view === "collie" && !blockedByDrawer && keepSlot && wideNotes ? currentSideW() : -1);
     notesOpen = wantOpen;
     if (hadNotes !== keepSlot) col.classList.toggle("has-notes", keepSlot);
     if (keepSlot || wideNotes || immediate) {
@@ -46639,23 +47572,20 @@
     const shiftMode = view === "collie" && !blockedByDrawer && keepSlot ? "notes" : "none";
     if (opts.deferShift) {
       _collieShiftMode = shiftMode;
-      _collieShiftTarget = shiftMode === "notes" && isWideNotesViewport() ? computeCollieShiftPx(280) : 0;
+      _collieShiftTarget = shiftMode === "notes" && wideNotes ? computeCollieShiftPx(280, preSideW) : 0;
     } else {
-      syncCollieLeftShift(shiftMode, { immediate: immediate || view !== "collie" || blockedByDrawer });
+      syncCollieLeftShift(shiftMode, { immediate: immediate || view !== "collie" || blockedByDrawer, sideW: preSideW });
     }
     if (wasHidden !== !wantOpen) {
+      notesPane._slideSettleAt = (!immediate && wantOpen) ? performance.now() + 280 : 0;
       if (innerWidth <= 760) {
         if (immediate) {
-          notesPane._slideSettleAt = 0;
           clearSheetWillChange(notesPane);
           if (notesScrim) clearSheetWillChange(notesScrim);
         } else {
-          notesPane._slideSettleAt = wantOpen ? performance.now() + 280 : 0;
           promoteSheetWillChange(notesPane, "transform", 320);
           if (notesScrim) promoteSheetWillChange(notesScrim, "opacity", 320);
         }
-      } else {
-        notesPane._slideSettleAt = 0;
       }
       notesPane.classList.toggle("is-handoff-in", !!(wantOpen && opts.fromDrawerClose && !immediate));
       notesPane.classList.toggle("is-hidden", !wantOpen);
@@ -46693,6 +47623,7 @@
       npTabThreadsBtn.setAttribute("aria-selected", isThreads ? "true" : "false");
       npTabThreadsBtn.tabIndex = isThreads ? 0 : -1;
     }
+    const swapDone = opts.animateModeSwap && modeChanged && !wasHidden && !immediate && wantOpen && gmNotes();
     if (npPanelTasksEl) npPanelTasksEl.hidden = isThreads;
     if (npPanelThreadsEl) npPanelThreadsEl.hidden = !isThreads;
     if (npHeadEl) npHeadEl.title = tx("notes.headTitle", "点击空白处切换紧凑或展开");
@@ -46726,6 +47657,7 @@
             incoming.classList.remove("is-mode-entering");
           }, 170);
         }
+        if (swapDone) swapDone();
       }
     }
     syncNotebookExpanded();
@@ -46766,7 +47698,7 @@
         notebookData = r;
         if (notesOpen) {
           const remain = notesPane?._slideSettleAt ? (notesPane._slideSettleAt - performance.now()) : 0;
-          if (!isWideNotesViewport() && remain > 16 && _lastNotebookRenderKey) {
+          if (remain > 16 && _lastNotebookRenderKey) {
             clearTimeout(_notesDeferredRenderTimer);
             _notesDeferredRenderTimer = setTimeout(() => {
               _notesDeferredRenderTimer = 0;
@@ -46815,17 +47747,14 @@
       if (isWideNotesViewport()) persistSidePanePref(targetMode);
       else sidePaneOverlay = targetMode;
       loadNotebook(true);
-      if (targetMode === "threads") {
-        const entries = chatEntries();
-        renderCollieThreadsMenu(computeReplyThreads(entries), entries);
-      }
-      // Smooth 240ms lockstep handoff when switching from an open right 3-in-1 drawer to 小本本 (#t12807):
-      // never pass immediate:true (which caused a 1-frame hard snap); let close*Drawer glide out and
-      // invoke syncNotebookVisibility({ deferShift: desktopCloseAnim }) on the exact same curve.
       const hadThread = !!activeThreadRoot;
       const hadWorker = !!activeWorkerKey;
       const hadFile = !!$("#app")?.classList?.contains("has-file");
       if (hadThread || hadWorker || hadFile) {
+        if (targetMode === "threads") {
+          const entries = chatEntries();
+          renderCollieThreadsMenu(computeReplyThreads(entries), entries);
+        }
         if (hadThread) closeThreadDrawer({ rerender: true, dismissAll: true });
         if (hadWorker) closeWorkerDrawer({ dismissAll: true });
         if (hadFile) closeFilePane({ dismissAll: true });
@@ -46883,16 +47812,8 @@
       return;
     }
     if (ev.target.closest("#np-tabs")) return;
-    if (ev.target.closest("[data-th-pick], [data-th-read-all]")) return;
-    const planExpandBtn = ev.target.closest("[data-np-plans-expand]");
-    if (planExpandBtn) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      plansExpanded = !plansExpanded;
-      syncPlansExpanded({ animate: true });
-      return;
-    }
-    const planBtn = ev.target.closest("[data-np-plan], [data-np-okr-open]");
+    if (ev.target.closest("[data-th-pick], [data-th-read-all], [data-th-inactive-toggle]")) return;
+    const planBtn = ev.target.closest("[data-np-plan], [data-np-okr-obj], [data-np-okr-open]");
     if (planBtn) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -46900,7 +47821,17 @@
       if (fp) {
         const ret = captureNotesReturnTo();
         if (!isWideNotesViewport()) sidePaneOverlay = "";
-        openFile(fp, ret ? { returnTo: ret } : undefined);
+        const anchorTitle = String(planBtn.dataset.npAnchorTitle || "").trim();
+        const anchorLine = Number(planBtn.dataset.npAnchorLine) || 0;
+        const anchorKind = String(planBtn.dataset.npAnchorKind || "").trim();
+        const anchorObj = String(planBtn.dataset.npAnchorObj || "").trim();
+        const anchor = (anchorTitle || anchorLine > 0)
+          ? { kind: anchorKind || "item", title: anchorTitle, objective: anchorObj, line: anchorLine }
+          : null;
+        const openOpts = {};
+        if (ret) openOpts.returnTo = ret;
+        if (anchor) openOpts.anchor = anchor;
+        openFile(fp, Object.keys(openOpts).length ? openOpts : undefined);
       }
       return;
     }
@@ -46996,10 +47927,6 @@
       syncNotebookVisibility({ immediate: true });
     }
     if (wChanged) {
-      // The memory return stack and ← survive every width change (rotation /
-      // window resize) — the drawer slot is mutually exclusive at all widths.
-      // Only the synthetic history lineage is detached when crossing the
-      // narrow/desktop sync boundary, so wide browser Back stays on routing.
       const histSyncNow = isDrawerHistorySyncEnabled();
       if (histSyncNow !== drawerHistorySyncActive) {
         drawerHistorySyncActive = histSyncNow;
@@ -47027,6 +47954,7 @@
 
   // ───────────────────────────── natural reply-chain thread drawer
   let thPopSig = "";
+  let inactiveThreadsOpen = false;
 
   function openThreadFromAnywhere(rootId, focusId = "") {
     if (!rootId) return;
@@ -47100,16 +48028,72 @@
   }
   let _thMenuRowsCache = { key: "", allRows: [], activeRows: [] };
   let _thPopInputSig = "";
+  function supTopicsFingerprint(topics) {
+    if (!Array.isArray(topics) || !topics.length) return "0";
+    let h = 2166136261;
+    for (let i = 0; i < topics.length; i++) {
+      const t = topics[i];
+      if (!t) continue;
+      h = fnvHashStr(h, t.root_id || "");
+      h = fnvHashStr(h, t.latest_id || "");
+      h = fnvHashStr(h, t.latest_at || "");
+      h = fnvHashStr(h, t.latest_role || "");
+      h = fnvHashStr(h, t.topic || "");
+      h = fnvHashStr(h, t.title || "");
+      h = fnvHashStr(h, t.preview || "");
+      h = Math.imul(h ^ (Number(t.total_count) || 0), 16777619);
+      if (Array.isArray(t.pending_ids) && t.pending_ids.length) h = fnvHashStr(h, t.pending_ids.join(","));
+      if (t.pending_kind) h = fnvHashStr(h, t.pending_kind);
+      if (Array.isArray(t.workers) && t.workers.length) h = fnvHashStr(h, t.workers.join(","));
+    }
+    return `${topics.length}:${h >>> 0}`;
+  }
+  var _nbTopicPendingRows = 0, _nbTopicUnreadRows = 0;
+  function syncNotebookPendingIndicators(unifiedTotalOverride = null, blockedCountOverride = null) {
+    const total = unifiedTotalOverride === null ? unifiedPendingCount() : Math.max(0, Number(unifiedTotalOverride) || 0);
+    const action = blockedCountOverride === null
+      ? unifiedActionPendingCount()
+      : Math.max(0, Number(blockedCountOverride) || 0) + activePending().length;
+    const hasPending = _nbTopicPendingRows > 0 || action > 0;
+    const hasAttention = hasPending || _nbTopicUnreadRows > 0;
+    const unreadOnly = !hasPending && _nbTopicUnreadRows > 0;
+    const tdDot = $("#collie-threads-dot");
+    const nbDot = $("#open-notes-dot");
+    const nbBtn = $("#open-notes-btn");
+    if (tdDot) {
+      tdDot.hidden = !hasAttention;
+      tdDot.classList?.toggle("is-unread-only", unreadOnly);
+    }
+    if (nbDot) {
+      nbDot.hidden = !hasAttention;
+      nbDot.classList?.toggle("is-unread-only", unreadOnly);
+    }
+    if (nbBtn) {
+      nbBtn.classList.toggle("has-pending", hasPending);
+      nbBtn.classList.toggle("has-unread", _nbTopicUnreadRows > 0);
+      if (total > 0) nbBtn.dataset.pendingCount = String(total);
+      else delete nbBtn.dataset.pendingCount;
+      const baseLabel = tx("collie.notes", "小本本");
+      const nextAria = hasPending
+        ? tx("notes.btnPendingCountAria", "{label}（{n} 条待拍板）", { label: baseLabel, n: Math.max(total, _nbTopicPendingRows) })
+        : _nbTopicUnreadRows > 0
+          ? tx("notes.btnUnreadAria", "{label}（有未读话题）", { label: baseLabel })
+          : baseLabel;
+      if (nbBtn.getAttribute("aria-label") !== nextAria) {
+        nbBtn.setAttribute("aria-label", nextAria);
+      }
+    }
+  }
   function renderCollieThreadsMenu(threadInfo, allEntries) {
     if (!thPopList) return;
     const entries = allEntries || chatEntries();
     ensureTopicReadSeeded(entries);
-    const info = threadInfo || computeReplyThreads(entries);
     const pendList = activePending();
-    const pendKey = `${sup.hasPending ? 1 : 0}:${pendList.map((p) => p.id).join(",")}:${dismissedLocal.size ? [...dismissedLocal].join(",") : ""}`;
+    const pendKey = `${sup.hasPending ? 1 : 0}:${pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(",")}:${dismissedLocal.size ? [...dismissedLocal].join(",") : ""}`;
     const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
-    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
-    const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${sidePanePref}|${sidePaneOverlay}|${dayBounds()}`;
+    const srvTopics = Array.isArray(sup.topics) ? sup.topics : [];
+    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|tp:${supTopicsFingerprint(srvTopics)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
+    const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
 
@@ -47118,6 +48102,7 @@
       allRows = _thMenuRowsCache.allRows;
       activeRows = _thMenuRowsCache.activeRows;
     } else {
+      const info = threadInfo || computeReplyThreads(entries);
       const pendIds = new Set(pendList.map((p) => p.id));
       const pendById = new Map(pendList.map((p) => [p.id, p]));
       const idxByEntry = new Map();
@@ -47132,7 +48117,8 @@
       for (const th of (info?.allThreads || info?.threads)?.values() || []) {
         const workers = extractThreadWorkers(th, info, entries, wCtx);
         const activeWorkers = workers.filter(isWorkerActiveStatus);
-        const pendingKind = threadPendingKind(th, entries, pendIds, idxByEntry, byId, pendById);
+        const rawKind = threadPendingKind(th, entries, pendIds, idxByEntry, byId, pendById);
+        const pendingKind = (rawKind === "opt" || rawKind === "check") ? rawKind : "";
         const pending = !!pendingKind;
         const hasActiveWorker = activeWorkers.length > 0;
         const inProgress = hasActiveWorker || pending;
@@ -47141,12 +48127,6 @@
         const unread = cursorUnread && isTopicVisuallyUnread(th);
         const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic) continue;
-        // 5-tier priority:
-        // 0 = unclosed pending (--opt / --check)
-        // 1 = unread Collie reply/report on substantial (>=3 msg) topic
-        // 2 = running workers
-        // 3 = settled substantial (>=3 msg) history
-        // 4 = finished 1-2 msg one-offs & truncated 1-msg remnants (parked in history)
         const tier = pending ? 0 : (unread && !isStub ? 1 : (hasActiveWorker ? 2 : (!isStub ? 3 : 4)));
         allRows.push({
           th,
@@ -47161,10 +48141,128 @@
           inProgress,
         });
       }
+      if (srvTopics.length) {
+        const rowByRoot = new Map();
+        const rowByTopicKey = new Map();
+        for (let i = 0; i < allRows.length; i++) {
+          const r = allRows[i];
+          if (r.th.rootId) rowByRoot.set(r.th.rootId, r);
+          if (r.th.topicKey && !rowByTopicKey.has(r.th.topicKey)) rowByTopicKey.set(r.th.topicKey, r);
+        }
+        const collectActiveTopicWorkers = (st, tk) => {
+          const seen = new Set();
+          const out = [];
+          const checkName = (rawName) => {
+            const name = typeof rawName === "string" ? rawName.trim() : "";
+            if (!name || seen.has(name)) return;
+            seen.add(name);
+            const w = wCtx.workerByName.get(name) || null;
+            const live = wCtx.liveAgentByName.get(name) || null;
+            if (!w && !live) return;
+            const ended = w ? !!w.ended : !live;
+            if (ended) return;
+            const status = resolveEffectiveWorkerStatus(w, live);
+            const obj = { name, ended, status };
+            if (isWorkerActiveStatus(obj)) out.push(obj);
+          };
+          if (Array.isArray(st.workers)) for (const wn of st.workers) checkName(wn);
+          if (tk) for (const [wn] of (wCtx.workersByTopic.get(tk) || [])) checkName(wn);
+          if (st.root_id) for (const [wn] of (wCtx.workersByOriginEntry.get(st.root_id) || [])) checkName(wn);
+          return out;
+        };
+        for (let i = 0; i < srvTopics.length; i++) {
+          const st = srvTopics[i];
+          if (!st || !st.root_id) continue;
+          const topicStr = cleanTopicText(st.topic);
+          const stTk = normalizeTopicKey(topicStr);
+          let existing = (stTk && rowByTopicKey.get(stTk)) || rowByRoot.get(st.root_id) || null;
+          if (!existing) {
+            const mapped = (st.latest_id && info?.allMsgToRoot?.get(st.latest_id)) || info?.allMsgToRoot?.get(st.root_id) || "";
+            if (mapped) existing = rowByRoot.get(mapped) || null;
+          }
+          let stRawKind = "";
+          if (Array.isArray(st.pending_ids)) {
+            for (const pid of st.pending_ids) {
+              if (!pid || !pendIds.has(pid)) continue;
+              const pItem = pendById.get(pid);
+              const pk = pItem ? pendingKindOf(pItem) : (st.pending_kind || "check");
+              if (pk === "opt") { stRawKind = "opt"; break; }
+              if (pk === "check") stRawKind = "check";
+            }
+          }
+          const stPendingKind = (stRawKind === "opt" || stRawKind === "check") ? stRawKind : "";
+          const stActiveWorkers = collectActiveTopicWorkers(st, stTk);
+          if (existing) {
+            if (stPendingKind && (!existing.pending || (stPendingKind === "opt" && existing.pendingKind !== "opt"))) {
+              existing.pending = true;
+              existing.pendingKind = stPendingKind;
+            }
+            if (stActiveWorkers.length) {
+              const haveW = new Set(existing.activeWorkers.map((w) => w.name));
+              for (const w of stActiveWorkers) if (!haveW.has(w.name)) existing.activeWorkers.push(w);
+              existing.hasActiveWorker = existing.activeWorkers.length > 0;
+              existing.hasBlockedWorker = existing.activeWorkers.some((w) => w.status === "blocked");
+            }
+            existing.inProgress = existing.hasActiveWorker || existing.pending;
+            const effTotal = Math.max(existing.th.totalCount || 0, Number(st.total_count) || 0);
+            existing.isStub = effTotal < 3 && !existing.inProgress;
+            existing.tier = existing.pending ? 0 : (existing.unread && !existing.isStub ? 1 : (existing.hasActiveWorker ? 2 : (!existing.isStub ? 3 : 4)));
+            continue;
+          }
+          const latestEnt = { id: st.latest_id || st.root_id, role: st.latest_role || "collie", at: st.latest_at || "" };
+          const totalCount = Math.max(1, Number(st.total_count) || 1);
+          const title = topicStr || cleanTopicText(st.title) || tx("drawer.threadTitle", "话题线");
+          const rawPrev = cleanTopicText(st.preview);
+          const preview = rawPrev && !isThreadPreviewRedundant(rawPrev, title, title)
+            ? `${threadWhoLabel(latestEnt)}：${rawPrev}`
+            : "";
+          const th = {
+            rootId: st.root_id,
+            root: null,
+            missingRoot: null,
+            list: [latestEnt],
+            latest: latestEnt,
+            replyCount: Number(st.reply_count) || Math.max(0, totalCount - 1),
+            totalCount,
+            branchCount: 0,
+            hasInPlace: !!st.has_in_place,
+            topic: topicStr,
+            topicKey: stTk,
+            title,
+            fullTitle: title,
+            preview,
+            _fromServer: true,
+          };
+          const pending = !!stPendingKind;
+          const hasActiveWorker = stActiveWorkers.length > 0;
+          const inProgress = hasActiveWorker || pending;
+          const cursorUnread = isTopicCursorUnread(th);
+          if (cursorUnread) anyCursorUnread = true;
+          const unread = cursorUnread && isTopicVisuallyUnread(th);
+          const isStub = totalCount < 3 && !inProgress;
+          if (totalCount < 3 && !inProgress && !unread && !topicStr) continue;
+          const tier = pending ? 0 : (unread && !isStub ? 1 : (hasActiveWorker ? 2 : (!isStub ? 3 : 4)));
+          const row = {
+            th,
+            tier,
+            isStub,
+            pending,
+            pendingKind: stPendingKind,
+            unread,
+            activeWorkers: stActiveWorkers,
+            hasActiveWorker,
+            hasBlockedWorker: stActiveWorkers.some((w) => w.status === "blocked"),
+            inProgress,
+          };
+          allRows.push(row);
+          rowByRoot.set(th.rootId, row);
+          if (stTk) rowByTopicKey.set(stTk, row);
+        }
+      }
       _hasAnyTopicCursorUnread = anyCursorUnread;
       allRows.sort((a, b) => {
         if (a.tier !== b.tier) return a.tier - b.tier;
-        if (a.tier === 4 && a.unread !== b.unread) return a.unread ? -1 : 1;
+        if (a.isStub && b.isStub && a.unread !== b.unread) return a.unread ? -1 : 1;
         const ta = +new Date(a.th.latest?.at || 0) || 0;
         const tb = +new Date(b.th.latest?.at || 0) || 0;
         if (tb !== ta) return tb - ta;
@@ -47176,35 +48274,17 @@
     const inactiveRows = allRows.filter((r) => !r.inProgress && (!r.unread || r.isStub));
     const pendingRowsCount = allRows.filter((r) => r.pending).length;
     const unreadRowsCount = allRows.filter((r) => r.unread).length;
-    const hasAttention = pendingRowsCount > 0 || unreadRowsCount > 0;
-    const unreadOnly = pendingRowsCount === 0 && unreadRowsCount > 0;
-    if (thHeadDot) {
-      thHeadDot.hidden = !hasAttention;
-      thHeadDot.classList?.toggle("is-unread-only", unreadOnly);
-    }
-    if (notesBtnDot) {
-      notesBtnDot.hidden = !hasAttention;
-      notesBtnDot.classList?.toggle("is-unread-only", unreadOnly);
-    }
+    _nbTopicPendingRows = pendingRowsCount;
+    _nbTopicUnreadRows = unreadRowsCount;
+    syncNotebookPendingIndicators();
+    _npHasUnreadThreads = unreadRowsCount > 0;
     if (npThreadsBarEl) {
-      npThreadsBarEl.hidden = unreadRowsCount === 0;
+      npThreadsBarEl.hidden = sidePaneActiveMode !== "threads" || !_npHasUnreadThreads;
     }
     if (npThreadsReadAllEl) {
       const readAllLabel = tx("notes.markAllRead", "全部已读");
       if (npThreadsReadAllEl.textContent !== readAllLabel) npThreadsReadAllEl.textContent = readAllLabel;
-    }
-    if (notesBtn) {
-      notesBtn.classList.toggle("has-pending", pendingRowsCount > 0);
-      notesBtn.classList.toggle("has-unread", unreadRowsCount > 0);
-      const baseLabel = tx("collie.notes", "小本本");
-      const nextAria = pendingRowsCount > 0
-        ? tx("notes.btnPendingAria", "{label}（有待处理话题）", { label: baseLabel })
-        : unreadRowsCount > 0
-          ? tx("notes.btnUnreadAria", "{label}（有未读话题）", { label: baseLabel })
-          : baseLabel;
-      if (notesBtn.getAttribute("aria-label") !== nextAria) {
-        notesBtn.setAttribute("aria-label", nextAria);
-      }
+      if (npThreadsReadAllEl.title !== readAllLabel) npThreadsReadAllEl.title = readAllLabel;
     }
     const shownActive = activeRows.slice(0, 20);
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - shownActive.length));
@@ -47238,21 +48318,17 @@
       syncNotebookExpanded();
       return;
     }
+    const done = thPopSig && sidePaneActiveMode === "threads" && gmNotes("#collie-threads-list");
     thPopSig = sig;
     if (!allRows.length) {
       _npHasExtraThreads = false;
       thPopList.innerHTML = `<div class="np-empty" role="status">${esc(tx("notes.emptyThreads", "暂无多轮话题线"))}</div>`;
       syncNotebookExpanded();
+      if (done) done();
       return;
     }
-    const renderRow = ({ th, isStub, pending, pendingKind, unread, activeWorkers, hasBlockedWorker, inProgress }, foldMeta) => {
+    const renderRow = ({ th, isStub, pending, pendingKind, unread, inProgress }, foldPreview) => {
       const isAct = activeThreadRoot === th.rootId;
-      const lastAt = th.latest?.at ? sepTime(+new Date(th.latest.at)) : "";
-      const metaParts = [];
-      if (activeWorkers.length > 0) {
-        metaParts.push(hasBlockedWorker ? tx("notes.agentBlocked", "Agent 等确认") : tx("side.liveAllRunning", "{n} 个在跑", { n: activeWorkers.length }));
-      }
-      if (th.replyCount > 0) metaParts.push(tx("collie.repliesCount", "{n} 条回复", { n: th.replyCount }));
       const dotCls = pending ? "is-attn" : unread ? "is-unread" : inProgress ? "" : "is-idle";
       const srPrefix = pending
         ? (pendingKind === "opt" ? tx("notes.decisionPrefix", "待拍板，") : tx("notes.pendingPrefix", "待处理，"))
@@ -47268,15 +48344,11 @@
       const cueHtml = cueLabel
         ? `<span class="th-pop-cue is-${pendingKind}" aria-hidden="true">${esc(cueLabel)}</span>`
         : "";
-      const previewHtml = th.preview
+      const previewInner = th.preview
         ? `<div class="th-pop-preview" title="${esc(th.preview)}">${esc(th.preview)}</div>`
         : "";
-      const metaText = metaParts.join(" · ");
-      const metaInner = (metaText || lastAt)
-        ? `<div class="th-pop-meta${metaText ? "" : " is-time-only"}">${metaText ? `<span class="th-pop-meta-info">${esc(metaText)}</span>` : ""}${lastAt ? `<span class="th-pop-meta-time">${esc(lastAt)}</span>` : ""}</div>`
-        : "";
-      const metaHtml = metaInner
-        ? (foldMeta ? `<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner">${metaInner}</div></div>` : metaInner)
+      const previewHtml = previewInner
+        ? (foldPreview ? `<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner">${previewInner}</div></div>` : previewInner)
         : "";
       const pendCls = pending ? ` is-pending is-pending-${pendingKind}` : "";
       const unreadCls = unread && !pending ? " is-unread" : "";
@@ -47284,7 +48356,6 @@
       return `<button type="button" class="th-pop-item${isAct ? " active" : ""}${pendCls}${unreadCls}${surfaced ? " is-active" : " is-inactive"}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}"${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
         <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${dotHtml}<div class="th-pop-title" title="${esc(th.fullTitle || th.title)}">${esc(th.title)}</div>${cueHtml}</div>
         ${previewHtml}
-        ${metaHtml}
       </button>`;
     };
     const primaryActive = shownActive.slice(0, THREADS_COMPACT_ACTIVE);
@@ -47311,11 +48382,13 @@
           ? `<div class="np-fold np-fold-more" style="--stagger: 55ms"><div class="np-fold-inner"><div class="np-th-sublist">${extraActive.map((r) => renderRow(r, true)).join("")}</div></div></div>`
           : "")
       : `<div class="np-empty" role="status">${esc(tx("notes.emptyActiveThreads", "暂无活跃话题"))}</div>`;
+    const histLabel = curLang() === "zh" ? "历史话题" : tx("notes.historyThreads", "历史话题");
     const inactiveSecHtml = shownInactive.length
-      ? `<div class="np-fold np-fold-more np-th-inactive-fold" style="--stagger: 65ms"><div class="np-fold-inner"><div class="np-th-sec-inactive${shownActive.length === 0 ? " is-solo" : ""}"><div class="np-th-subhead">${curLang() === "zh" ? `<h3 class="np-sec-title" id="np-h-th-inactive">历史话题</h3>` : `<h3 class="np-sec-title" id="np-h-th-inactive">${esc(tx("notes.historyThreads", "历史话题"))}</h3>`}<span class="np-sub">${inactiveRows.length}</span></div><div class="np-th-sublist">${shownInactive.map((r) => renderRow(r, false)).join("")}</div></div></div></div>`
+      ? `<div class="np-fold np-fold-more np-th-inactive-fold" style="--stagger: 65ms"><div class="np-fold-inner"><div class="np-th-sec-inactive${shownActive.length === 0 ? " is-solo" : ""}${inactiveThreadsOpen ? " is-open" : ""}"><button type="button" class="np-th-subhead np-th-inactive-toggle" data-th-inactive-toggle aria-expanded="${inactiveThreadsOpen ? "true" : "false"}" aria-controls="np-th-inactive-list"><span class="np-th-inactive-label"><svg class="np-th-chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg><span class="np-sec-title" id="np-h-th-inactive">${esc(histLabel)}</span></span><span class="np-sub">${inactiveRows.length}</span></button><div class="np-th-inactive-body" id="np-th-inactive-list"${inactiveThreadsOpen ? "" : ' aria-hidden="true" inert'}><div class="np-th-inactive-body-inner"><div class="np-th-sublist">${shownInactive.map((r) => renderRow(r, false)).join("")}</div></div></div></div></div></div>`
       : "";
     thPopList.innerHTML = activeRowsHtml + inactiveSecHtml;
     syncNotebookExpanded();
+    if (done) done();
   }
   npThreadsReadAllEl?.addEventListener("click", (ev) => {
     ev.preventDefault();
@@ -47323,6 +48396,21 @@
     markAllTopicsRead();
   });
   thPopList?.addEventListener("click", (e) => {
+    const toggleBtn = e.target.closest("[data-th-inactive-toggle]");
+    if (toggleBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      inactiveThreadsOpen = !inactiveThreadsOpen;
+      const sec = toggleBtn.closest?.(".np-th-sec-inactive");
+      if (sec) sec.classList?.toggle("is-open", inactiveThreadsOpen);
+      toggleBtn.setAttribute?.("aria-expanded", inactiveThreadsOpen ? "true" : "false");
+      const body = sec?.querySelector?.(".np-th-inactive-body");
+      if (body) {
+        if ("inert" in body) body.inert = !inactiveThreadsOpen;
+        body.setAttribute?.("aria-hidden", inactiveThreadsOpen ? "false" : "true");
+      }
+      return;
+    }
     const item = e.target.closest("[data-th-pick]");
     if (!item) return;
     e.stopPropagation();
@@ -47391,8 +48479,9 @@
       syncThreadWideUI();
       return;
     }
+    const midW = (_drawerGlideState?.drawerEl === tdDrawer && _drawerGlideState?.curW > 0) ? _drawerGlideState.curW : 0;
     finishDrawerGlide(true);
-    const prevW = _lastThreadW || _lastDrawerW || drawerDefaultW();
+    const prevW = midW || _lastThreadW || _lastDrawerW || drawerDefaultW();
     const canResize = !opts.immediate && activeThreadRoot && isDesktopDrawerViewport();
     const resizeSnap = canResize ? captureDrawerResizeSnapshot(tdDrawer) : null;
     const lockSnap = resizeSnap ? resizeSnap.lockSnap : null;
@@ -47411,7 +48500,8 @@
       else if (nextW < prevW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: tdDrawer, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
     }
     if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
-    if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
+    if (!glided && _parkedSuperRows.length) scheduleUnparkSuperRows(viewScroller("collie"));
+    if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 300, skipInitialApply: glided });
   }
   let tdHideTimer = 0, tdFocusTimer = 0, tdLoadingRoot = false, tdWorkersSig = "";
   let tdComposerCtrl = null, tdAutoStickUntil = 0, tdDraftRoot = null;
@@ -47974,46 +49064,23 @@
         return { mutated: true, added: 0, updated: 0, removed: 0, reused: 0, fullRebuild: true };
       }
       const frag = document.createDocumentFragment();
+      let parsed = null;
       if (items.length > 16) {
         _superPatchTpl.innerHTML = items.map((it) => it.render()).join("");
-        const parsed = [..._superPatchTpl.content.children];
-        if (parsed.length === items.length) {
-          for (let i = 0; i < items.length; i++) {
-            const el = parsed[i], it = items[i];
-            el._tdKey = it.key;
-            el._tdSig = it.sig;
-            if (it.msgSig !== undefined) el._tdMsgSig = it.msgSig;
-            if (it.optsHtml !== undefined) el._tdOptsHtml = it.optsHtml;
-            if (it.optsSig !== undefined) el._tdOptsSig = it.optsSig;
-            nodeMap.set(it.key, el);
-            frag.appendChild(el);
-          }
-        } else {
-          _superPatchTpl.innerHTML = "";
-          for (let i = 0; i < items.length; i++) {
-            const it = items[i], el = parseSuperNode(it.render());
-            if (!el) continue;
-            el._tdKey = it.key;
-            el._tdSig = it.sig;
-            if (it.msgSig !== undefined) el._tdMsgSig = it.msgSig;
-            if (it.optsHtml !== undefined) el._tdOptsHtml = it.optsHtml;
-            if (it.optsSig !== undefined) el._tdOptsSig = it.optsSig;
-            nodeMap.set(it.key, el);
-            frag.appendChild(el);
-          }
-        }
-      } else {
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i], el = parseSuperNode(it.render());
-          if (!el) continue;
-          el._tdKey = it.key;
-          el._tdSig = it.sig;
-          if (it.msgSig !== undefined) el._tdMsgSig = it.msgSig;
-          if (it.optsHtml !== undefined) el._tdOptsHtml = it.optsHtml;
-          if (it.optsSig !== undefined) el._tdOptsSig = it.optsSig;
-          nodeMap.set(it.key, el);
-          frag.appendChild(el);
-        }
+        const kids = [..._superPatchTpl.content.children];
+        if (kids.length === items.length) parsed = kids;
+        else _superPatchTpl.innerHTML = "";
+      }
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i], el = parsed ? parsed[i] : parseSuperNode(it.render());
+        if (!el) continue;
+        el._tdKey = it.key;
+        el._tdSig = it.sig;
+        if (it.msgSig !== undefined) el._tdMsgSig = it.msgSig;
+        if (it.optsHtml !== undefined) el._tdOptsHtml = it.optsHtml;
+        if (it.optsSig !== undefined) el._tdOptsSig = it.optsSig;
+        nodeMap.set(it.key, el);
+        frag.appendChild(el);
       }
       while (box.firstChild) box.removeChild(box.firstChild);
       box.appendChild(frag);
@@ -48142,7 +49209,10 @@
     }
     const prevCount = tdLastCount;
     const sliceStart = Math.max(0, Math.min(th.list.length, Number(opts.sliceStart) || 0));
-    const renderedCount = th.list.length - sliceStart;
+    const sliceEnd = opts.sliceEnd != null
+      ? Math.max(sliceStart, Math.min(th.list.length, Number(opts.sliceEnd)))
+      : th.list.length;
+    const renderedCount = sliceEnd - sliceStart;
     const activeInlineDrawer = (() => {
       const f = getActiveInlineFocus();
       return f && f.inDrawer ? f : null;
@@ -48169,7 +49239,8 @@
       renderThreadWorkers(th, info, allEntries, !!opts.force);
     }
 
-    const pendIds = new Set(activePending().map((p) => p.id));
+    const pendListNow = activePending();
+    const pendIds = new Set(pendListNow.map((p) => p.id));
     const idxByKey = new Map();
     for (let i = 0; i < allEntries.length; i++) {
       const ek = entryKey(allEntries[i]);
@@ -48179,11 +49250,12 @@
     const sig = JSON.stringify([
       th.rootId,
       sliceStart,
+      sliceEnd,
       curDayStamp,
       th.missingRoot?.id || "",
       tdLoadingRoot ? 1 : 0,
       canLoadOlder() ? 1 : 0,
-      th.list.slice(sliceStart).map((m) => {
+      th.list.slice(sliceStart, sliceEnd).map((m) => {
         const k = entryKey(m);
         const idx = idxByKey.get(k) ?? -1;
         const hasOpts = Array.isArray(m.options) && m.options.some((o) => typeof o === "string" && o.trim());
@@ -48225,7 +49297,7 @@
           },
         });
       }
-      for (let i = sliceStart; i < th.list.length; i++) {
+      for (let i = sliceStart; i < sliceEnd; i++) {
         const m = th.list[i];
         const k = entryKey(m);
         const isRoot = !th.missingRoot && i === 0;
@@ -48384,25 +49456,56 @@
     if (!activeThreadRoot) return;
     renderThreadDrawer(opts);
   }
+  let tdOpenSeq = 0;
   function openThreadDrawer(rootId, focusMsgId = "", anchorId = "", opts = {}) {
     if (!tdDrawer || !rootId) return;
+    const myOpenSeq = ++tdOpenSeq;
     if (replyTo && isSuperComposerEmpty()) setReply(null);
     cancelInitialAnchor();
     const allEntries = chatEntries();
     const info = computeReplyThreads(allEntries);
     const resolved = resolveThread(info, rootId, anchorId || focusMsgId || rootId);
-    if (!resolved) return;
+    if (!resolved) {
+      if (!opts._loaded && canLoadOlder()) {
+        (async () => {
+          const targets = [rootId, focusMsgId, anchorId].filter((x, i, a) => x && entryIdNum(x) > 0 && a.indexOf(x) === i);
+          for (const tid of targets) {
+            while (olderBusy) await new Promise((r) => setTimeout(r, 35));
+            if (myOpenSeq !== tdOpenSeq) return;
+            await loadOlder(true, tid);
+            if (myOpenSeq !== tdOpenSeq) return;
+            const curInfo = computeReplyThreads(chatEntries());
+            if (resolveThread(curInfo, rootId, anchorId || focusMsgId || rootId)) {
+              openThreadDrawer(rootId, focusMsgId, anchorId, { ...opts, _loaded: true });
+              return;
+            }
+          }
+        })();
+      }
+      return;
+    }
     const realRoot = resolved.rootId;
     const clearedTopicUnread = markTopicRead(resolved, null, { entries: allEntries, threadInfo: info, skipRender: true });
     const appEl = $("#app");
     const hadThread = !!appEl.classList.contains("has-thread");
     const wasAnyDrawer = isAnyRightDrawerOpen();
     const desktopMode = isDesktopDrawerViewport();
+    if (desktopMode) {
+      const ae = document.activeElement;
+      if (ae && $("#v-collie")?.contains?.(ae) && typeof ae.blur === "function") ae.blur();
+    }
     const closingNotesOverlay = !isWideNotesViewport() && notesOpen;
     const prevOpenW = wasAnyDrawer ? (_drawerGlideState ? _drawerGlideState.targetW : _lastDrawerW) : 0;
-    const prevVisualShift = desktopMode ? captureCollieVisualShift(wasAnyDrawer, prevOpenW) : 0;
     const sc = desktopMode && view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = sc && !hadThread ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const preM = desktopMode ? captureDesktopDrawerMetrics(sc, { skipLockSnap: hadThread }) : null;
+    const preSideW = preM ? preM.sideW : -1;
+    const preGutter = preM ? preM.gutter : -1;
+    const lockSnap = preM ? preM.lockSnap : null;
+    const prevVisualShift = desktopMode ? captureCollieVisualShift(wasAnyDrawer, prevOpenW, preSideW, preGutter) : 0;
+    const targetNextW = desktopMode ? unifiedDrawerW(preSideW) : (_lastThreadW || _lastDrawerW || 432);
+    if (desktopMode && !hadThread && !wasAnyDrawer && !opts.immediate && sc && mainColWidthChangesForDrawer(targetNextW, preSideW, preGutter)) {
+      parkOffscreenSuperRows(sc);
+    }
     applyDrawerReturnOnOpen(opts);
     if (appEl.classList.contains("has-file")) closeFilePane({ immediate: true, switching: true });
     if (activeWorkerKey) closeWorkerDrawer({ immediate: true, switching: true });
@@ -48428,7 +49531,7 @@
       tdWorkersSig = "";
       tdLastCount = 0;
     }
-    applyThreadWidth();
+    applyThreadWidth(preSideW >= 0 ? preSideW : undefined);
     const nextW = _lastThreadW || _lastDrawerW || 432;
     const mobileSwap = !isDesktopDrawerViewport() && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
     clearTimeout(tdDrawer._fullRenderTimer);
@@ -48476,34 +49579,50 @@
     syncThreadWideUI();
     syncDrawerBackButtons();
     if (!closingNotesOverlay) {
-      syncNotebookVisibility({ immediate: wasAnyDrawer || !!opts.immediate, deferShift: !hadThread && !opts.immediate && desktopMode });
+      syncNotebookVisibility({ immediate: wasAnyDrawer || !!opts.immediate, deferShift: !hadThread && !opts.immediate && desktopMode, sideW: preSideW });
     }
+    let desktopPostBackfill = null;
     let glided = false;
+    const onOpenPostGlide = () => {
+      if (activeThreadRoot === realRoot && !tdDrawer.hidden) {
+        if (desktopPostBackfill) {
+          const fn = desktopPostBackfill;
+          desktopPostBackfill = null;
+          fn();
+        }
+        if (thPopList) {
+          const curEntries = chatEntries();
+          renderCollieThreadsMenu(computeReplyThreads(curEntries), curEntries);
+        }
+      }
+    };
     if (mobileSwap && !hadThread && !opts.immediate) {
       playMobileSheetSwap(tdDrawer, opts.restoring ? "return" : "drill");
     } else if (!hadThread && !opts.immediate) {
       if (!wasAnyDrawer) {
-        glided = runDesktopDrawerGlide({ kind: "open", drawerEl: tdDrawer, fromW: 0, toW: nextW, startOffset: prevVisualShift, lockSnap });
+        glided = runDesktopDrawerGlide({
+          kind: "open", drawerEl: tdDrawer, fromW: 0, toW: nextW, startOffset: prevVisualShift, lockSnap,
+          sideW: preSideW, gutter: preGutter, onPostGlide: onOpenPostGlide,
+        });
         if (!glided) playDrawerTransition(tdDrawer, false);
       } else {
-        if (nextW > prevOpenW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: tdDrawer, fromW: prevOpenW, toW: nextW, lockSnap });
-        else if (nextW < prevOpenW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: tdDrawer, fromW: prevOpenW, toW: nextW, lockSnap });
+        if (nextW > prevOpenW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: tdDrawer, fromW: prevOpenW, toW: nextW, lockSnap, sideW: preSideW, gutter: preGutter, onPostGlide: onOpenPostGlide });
+        else if (nextW < prevOpenW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: tdDrawer, fromW: prevOpenW, toW: nextW, lockSnap, sideW: preSideW, gutter: preGutter, onPostGlide: onOpenPostGlide });
         playDrawerTransition(tdDrawer, true);
       }
     }
     if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
+    if (!glided && _parkedSuperRows.length) scheduleUnparkSuperRows(sc);
     if (desktopMode) {
-      // Quietly hide the main-stream thinking row and clear left focus while side-by-side drawer takes focus.
+      // Quietly hide the main-stream thinking row while side-by-side drawer takes focus.
       const wk = $("#super-working"), st = $("#router-status");
       if (wk) wk.hidden = true;
       if (st) st.hidden = false;
-      const ae = document.activeElement;
-      if (ae && $("#v-collie")?.contains?.(ae) && typeof ae.blur === "function") ae.blur();
     }
     clearTimeout(tdDrawer._markTimer);
     tdDrawer._markTimer = 0;
     if (desktopMode) {
-      syncActiveThreadMarks(info);
+      syncActiveThreadMarks(info, { skipMenu: glided });
     } else {
       if ($("#super-thread")?.querySelector?.(".in-active-thread")) {
         // Mobile bottom sheet covers #super-thread completely; only clear stale marks if resized from desktop.
@@ -48516,36 +49635,64 @@
     }
     const hasRestore = typeof opts.restoreScrollTop === "number";
     const alreadyWarm = tdListEl?._tdRoot === realRoot && (tdListEl?.childElementCount || 0) >= resolved.list.length;
-    const mobileColdSlice = !desktopMode && !hadThread && !opts.immediate && !hasRestore && !alreadyWarm && resolved.list.length > 6;
+    let coldCap = 6;
+    if (desktopMode && resolved.list.length > 6) {
+      let sampleChars = 0;
+      const sampleN = Math.min(6, resolved.list.length);
+      for (let i = resolved.list.length - sampleN; i < resolved.list.length; i++) {
+        sampleChars += (resolved.list[i]?.text || "").length;
+      }
+      coldCap = (sampleChars / sampleN) >= 180 ? 6 : 8;
+    }
+    const coldSlice = (desktopMode ? glided : true) && !hadThread && !opts.immediate && !hasRestore && !alreadyWarm && resolved.list.length > coldCap;
     let initialSliceStart = 0;
-    if (mobileColdSlice) {
+    let initialSliceEnd = resolved.list.length;
+    if (coldSlice) {
       const fIdx = focusMsgId ? resolved.list.findIndex((m) => entryKey(m) === focusMsgId || m.id === focusMsgId) : -1;
       initialSliceStart = fIdx >= 0
-        ? Math.max(0, Math.min(resolved.list.length - 6, fIdx - 2))
-        : Math.max(0, resolved.list.length - 6);
+        ? Math.max(0, Math.min(resolved.list.length - coldCap, fIdx - (desktopMode ? 3 : 2)))
+        : Math.max(0, resolved.list.length - coldCap);
+      initialSliceEnd = desktopMode
+        ? Math.min(resolved.list.length, initialSliceStart + coldCap)
+        : resolved.list.length;
     }
     renderThreadDrawer({
       allEntries,
       info,
       focusMsgId,
-      instantFocus: !desktopMode && !hadThread && !opts.immediate,
+      instantFocus: (!desktopMode || glided) && !hadThread && !opts.immediate,
       scrollBottom: !focusMsgId && !hasRestore,
       restoreScrollTop: hasRestore ? opts.restoreScrollTop : undefined,
       sliceStart: initialSliceStart,
+      sliceEnd: initialSliceEnd,
       force: !alreadyWarm,
     });
-    if (initialSliceStart > 0) {
+    if (initialSliceStart > 0 || initialSliceEnd < resolved.list.length) {
       let remStart = initialSliceStart;
+      let remEnd = initialSliceEnd;
       const mountNextChunk = () => {
         tdDrawer._fullRenderTimer = 0;
         if (activeThreadRoot !== realRoot || tdDrawer.hidden) return;
-        remStart = Math.max(0, remStart - 4);
-        renderThreadDrawer({ sliceStart: remStart, preserveAnchor: true, skipMeta: true });
-        if (remStart > 0) {
-          tdDrawer._fullRenderTimer = setTimeout(mountNextChunk, 40);
+        if (isLayoutGliding()) {
+          tdDrawer._fullRenderTimer = setTimeout(mountNextChunk, 48);
+          return;
+        }
+        const stepSz = 4;
+        if (remEnd < resolved.list.length) {
+          remEnd = Math.min(resolved.list.length, remEnd + stepSz);
+        } else if (remStart > 0) {
+          remStart = Math.max(0, remStart - stepSz);
+        }
+        renderThreadDrawer({ sliceStart: remStart, sliceEnd: remEnd, preserveAnchor: true, skipMeta: true });
+        if (remStart > 0 || remEnd < resolved.list.length) {
+          tdDrawer._fullRenderTimer = setTimeout(mountNextChunk, 48);
         }
       };
-      tdDrawer._fullRenderTimer = setTimeout(mountNextChunk, 290);
+      if (desktopMode && glided) {
+        desktopPostBackfill = mountNextChunk;
+      } else {
+        tdDrawer._fullRenderTimer = setTimeout(mountNextChunk, 290);
+      }
     }
     if (resolved.missingRoot && canLoadOlder()) {
       ensureThreadRootLoaded(activeThreadRoot, false);
@@ -48553,6 +49700,7 @@
   }
   function closeThreadDrawer(opts = {}) {
     if (!tdDrawer) return;
+    tdOpenSeq++;
     const appEl = $("#app");
     const wasOpen = !!activeThreadRoot || !tdDrawer.hidden;
     const hadThread = appEl.classList.contains("has-thread");
@@ -48571,13 +49719,19 @@
     const ae = document.activeElement;
     if (ae && tdDrawer.contains?.(ae) && typeof ae.blur === "function") ae.blur();
     const sc = desktopMode && wasOpen && !switching && view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
     const closingW = _lastThreadW || _lastDrawerW || 432;
-    const startOffset = desktopMode && !switching && hadThread ? captureCollieVisualShift(true, closingW) : 0;
+    const preM = desktopMode && !switching && hadThread ? captureDesktopDrawerMetrics(sc, { captureMine: true }) : null;
+    const preSideW = preM ? preM.sideW : -1;
+    const preGutter = preM ? preM.gutter : -1;
+    const lockSnap = preM ? preM.lockSnap : (sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null);
+    const startOffset = desktopMode && !switching && hadThread ? captureCollieVisualShift(true, closingW, preSideW, preGutter) : 0;
     if (switching) finishDrawerGlide(true);
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadThread && desktopMode && !tdDrawer.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && !tdDrawer.hidden;
+    if (desktopCloseAnim && sc && mainColWidthChangesForDrawer(closingW, preSideW, preGutter)) {
+      parkOffscreenSuperRows(sc);
+    }
     clearTimeout(tdDrawer._markTimer);
     tdDrawer._markTimer = 0;
     clearTimeout(tdDrawer._fullRenderTimer);
@@ -48592,11 +49746,14 @@
     tdLastSig = "";
     tdWorkersSig = "";
     tdLastCount = 0;
-    if (!overlayCloseAnim && tdWorkersEl) { tdWorkersEl.hidden = true; tdWorkersEl.innerHTML = ""; }
+    if (!overlayCloseAnim && !desktopCloseAnim && tdWorkersEl) { tdWorkersEl.hidden = true; tdWorkersEl.innerHTML = ""; }
     if (desktopCloseAnim) {
       resetDrawerMotion(tdDrawer);
       tdDrawer.style.setProperty("--drawer-close-w", closingW + "px");
       tdDrawer.classList.add("is-closing");
+      if (appEl.classList.contains("thread-wide") || appEl.classList.contains("drawer-wide")) {
+        tdDrawer.classList.add("is-closing-wide");
+      }
     } else if (overlayCloseAnim) {
       resetDrawerMotion(tdDrawer, { keepWillChange: true });
       tdDrawer.classList.add("is-sheet-closing");
@@ -48621,7 +49778,7 @@
     syncThreadWideUI();
     if (!switching) syncDrawerBackButtons();
     if (!switching) ensureDockedSidebarInteractive();
-    if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim });
+    if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim, sideW: preSideW });
     tdDrawer.setAttribute("aria-hidden", "true");
     clearTimeout(tdHideTimer);
     tdHideTimer = 0;
@@ -48642,13 +49799,24 @@
       }
       if (!desktopMode && !switching) reconcileMobileViewportAfterReturn();
     };
+    const postCloseSync = () => {
+      if (activeThreadRoot || appEl.classList.contains("has-thread")) return;
+      if (wasOpen && !switching && opts.rerender !== false && view === "collie") {
+        syncActiveThreadMarks();
+        if (hadThread && desktopMode) renderSuper();
+      }
+    };
     let glided = false;
     if (opts.immediate || switching || reduced) {
       hideNow();
     } else if (desktopCloseAnim) {
       const targetShift = view === "collie" && $("#v-collie")?.classList?.contains("has-notes") && isWideNotesViewport()
-        ? computeCollieShiftPx(280) : 0;
-      glided = runDesktopDrawerGlide({ kind: "close", drawerEl: tdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
+        ? computeCollieShiftPx(280, preSideW) : 0;
+      glided = runDesktopDrawerGlide({
+        kind: "close", drawerEl: tdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap,
+        sideW: preSideW, gutter: preGutter, mineEls: preM?.mineEls || [],
+        onDone: hideNow, onPostGlide: postCloseSync,
+      });
       if (!glided) { tdHideTimer = setTimeout(hideNow, 170); if (tdDrawer) tdDrawer._sdHideTimer = tdHideTimer; }
     } else if (overlayCloseAnim) {
       tdHideTimer = playOverlaySheetClose(tdDrawer, tdScrim, hideNow);
@@ -48663,16 +49831,26 @@
       beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
     }
     if (wasOpen && !switching && opts.rerender !== false && view === "collie") {
-      if (desktopMode || $("#super-thread")?.querySelector?.(".in-active-thread")) {
-        syncActiveThreadMarks();
-      }
-      if (hadThread && desktopMode) {
-        renderSuper();
+      if (glided) {
+        // Clear active thread highlight immediately in place (<0.2ms), while deferring full
+        // menu rebuild & renderSuper() to post-glide idle so Frame 0 stays <10ms.
+        syncActiveThreadMarks(null, { skipMenu: true });
+        if (thPopList) {
+          for (const it of thPopList.querySelectorAll?.(".th-pop-item.active") || []) it.classList.remove("active");
+        }
+      } else {
+        if (desktopMode || $("#super-thread")?.querySelector?.(".in-active-thread")) {
+          syncActiveThreadMarks();
+        }
+        if (hadThread && desktopMode) {
+          renderSuper();
+        }
       }
     }
   }
   function locateFromDrawer(msgId) {
     if (!msgId) return;
+    if (typeof flushParkedSuperRows === "function") flushParkedSuperRows();
     if (!isDesktopDrawerViewport() && activeThreadRoot) closeThreadDrawer({ dismissAll: true });
     requestAnimationFrame(() => jumpToEntry(msgId));
   }
@@ -48744,6 +49922,8 @@
       tdInput?.focus({ preventScroll: true });
     });
     tdListEl?.addEventListener("click", (e) => {
+      const tdDis = e.target.closest("[data-dismiss]");
+      if (tdDis) { e.preventDefault(); e.stopPropagation(); dismissPending(tdDis.dataset.dismiss); return; }
       if (e.target.closest(".reply-ack[data-ack], .reply-ack-inline[data-ack], .reply-opt[data-opt], [data-toggle-inline], [data-inline-send], [data-inline-cancel], [data-open-file]")) {
         handleQuickOptionClick(e, { scrollBottom: false, inDrawer: true });
         return;
@@ -48831,6 +50011,7 @@
         if (tdBodyEl) requestAnimationFrame(() => { tdBodyEl.scrollTop = tdBodyEl.scrollHeight; });
       }, () => targetNow().machine, {
         fallbackToHubOnOffline: true,
+        routerTyping: true,
         sendBtn: tdSendBtn,
         grow: growThreadInput,
         trim: true,
@@ -48945,6 +50126,8 @@
   const wdMpDangerGroup = $("#wd-mp-danger-group");
   const wdMpInterrupt = $("#wd-mp-interrupt");
   const wdMpInterruptLabel = $("#wd-mp-interrupt-label");
+  const wdMpStop = $("#wd-mp-stop");
+  const wdMpStopLabel = $("#wd-mp-stop-label");
   const wdGripEl = $("#wd-grip");
   const wdSummaryEl = $("#wd-summary");
   const wdSummaryTextEl = $("#wd-summary-text");
@@ -48952,6 +50135,7 @@
   const wdModeSegEl = $("#wd-mode-seg");
   const wdThreadBtn = $("#wd-thread-btn");
   const wdInterruptBtn = $("#wd-interrupt");
+  const wdStopBtn = $("#wd-stop-session");
   const wdViewerEl = $("#wd-viewer");
   const wdThreadEl = $("#wd-thread");
   const wdLiveEl = $("#wd-live");
@@ -48993,14 +50177,29 @@
   const wdHistoryInflight = new Map();
   const wdHistoryEarlier = new Map();
   const wdHistoryFetchedAt = new Map();
+  const wdWorkerDetailCache = new Map();
+  const wdWorkerDetailInflight = new Map();
+  const WD_SWITCH_SKEL_DELAY_MS = 200;
+  function keepWdEarlier(cacheKey, earlier) {
+    if (!cacheKey) return;
+    const val = Number(earlier) || 0;
+    wdHistoryEarlier.delete(cacheKey);
+    if (val > 0) {
+      wdHistoryEarlier.set(cacheKey, val);
+      while (wdHistoryEarlier.size > 24) wdHistoryEarlier.delete(wdHistoryEarlier.keys().next().value);
+    }
+  }
   const WD_MOBILE_TAIL_GROUPS = 8;
-  // Scale initial overlay tail group count with viewport height so tall desktop
-  // portrait monitors (e.g. 900x1600, 1080x1920, 1200x1920) fill the drawer on
-  // first paint instead of top-aligning a short tail and teleporting on backfill.
+  const WD_DESKTOP_TAIL_GROUPS = 2;
   function wdMobileTailGroups() {
     const vh = typeof innerHeight === "number" && innerHeight > 0 ? innerHeight : 0;
     if (vh <= 960) return WD_MOBILE_TAIL_GROUPS;
     return Math.min(32, Math.max(WD_MOBILE_TAIL_GROUPS, Math.ceil((vh / 700) * WD_MOBILE_TAIL_GROUPS)));
+  }
+  function wdDesktopTailGroups() {
+    const vh = typeof innerHeight === "number" && innerHeight > 0 ? innerHeight : 0;
+    if (vh <= 1080) return WD_DESKTOP_TAIL_GROUPS;
+    return Math.min(6, Math.max(WD_DESKTOP_TAIL_GROUPS, Math.ceil((vh / 900) * 3)));
   }
   let wdShowRaw = false;
   let wdPeekMode = "";
@@ -49264,6 +50463,115 @@
     const hasFiles = !!(wdComposerEl?._files?.length);
     wdSendBtn.disabled = !!sending || (!hasText && !hasFiles);
   }
+  function normTranscriptKind(kind) {
+    const k = String(kind || "").trim().toLowerCase();
+    return k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : k === "oh-my-pi" ? "omp" : k;
+  }
+  function findHistBySession(session, kind = "", machine = "") {
+    if (!session) return null;
+    const wantKind = normTranscriptKind(kind);
+    const wantMach = machine || "";
+    for (let i = 0; i < (hist || []).length; i++) {
+      const h = hist[i];
+      if (!h || h.session !== session) continue;
+      const hk = normTranscriptKind(h.kind);
+      if (wantKind && hk && hk !== wantKind) continue;
+      if ((h.machine || "") !== wantMach) continue;
+      return h;
+    }
+    return null;
+  }
+  function wdTranscriptCacheKey(target) {
+    if (!target) return "";
+    if (target.id) return "h:" + target.id;
+    if (target._cacheKey) return target._cacheKey;
+    if (target.session && target.kind) return `s:${target.machine || ""}:${normTranscriptKind(target.kind)}:${target.session}`;
+    return "";
+  }
+  function makeWorkerTranscriptTarget(w, nameHint = "") {
+    if (!w?.session || !w?.kind) return null;
+    const kind = normTranscriptKind(w.kind);
+    if (!kind) return null;
+    return {
+      id: "",
+      _cacheKey: `s:${w.machine || ""}:${kind}:${w.session}`,
+      kind,
+      session: w.session,
+      cwd: w.cwd || "",
+      machine: w.machine || "",
+      name: nameHint || w.name || "",
+      _fromWorker: true,
+    };
+  }
+  function wdDetailCacheKey(name, supW = null) {
+    return `${name}|${supW?.report_at || ""}|${supW?.ended ? 1 : 0}|${supW?.status || ""}`;
+  }
+  function isClippedWorkerSummary(w) {
+    if (!w) return false;
+    if (w.last_report_clipped || w.last_error_clipped) return true;
+    const rep = String(w.last_report || "").trim();
+    const err = String(w.last_error || "").trim();
+    return (rep.length >= 200 && (rep.endsWith("…") || rep.endsWith("...")))
+      || (err.length >= 200 && (err.endsWith("…") || err.endsWith("...")));
+  }
+  function fetchWdWorkerDetail(name, supW = null) {
+    if (!name) return Promise.resolve(null);
+    const key = wdDetailCacheKey(name, supW);
+    if (wdWorkerDetailCache.has(key)) return Promise.resolve(wdWorkerDetailCache.get(key));
+    const existing = wdWorkerDetailInflight.get(key);
+    if (existing) return existing;
+    const p = api(`/api/super/worker/${encodeURIComponent(name)}`).then((r) => {
+      if (r?.worker) {
+        wdWorkerDetailCache.set(key, r);
+        while (wdWorkerDetailCache.size > 24) wdWorkerDetailCache.delete(wdWorkerDetailCache.keys().next().value);
+        return r;
+      }
+      return null;
+    }).catch(() => null).finally(() => {
+      if (wdWorkerDetailInflight.get(key) === p) wdWorkerDetailInflight.delete(key);
+    });
+    wdWorkerDetailInflight.set(key, p);
+    return p;
+  }
+  function mergeWorkerDetail(supW, detail) {
+    if (!detail?.worker) return supW;
+    return { ...(supW || {}), ...detail.worker, last_report_clipped: false, last_error_clipped: false };
+  }
+  function detailToTranscriptTarget(detail, mergedW, nameHint = "") {
+    if (detail?.history?.session && detail.history.kind) {
+      return detail.history;
+    }
+    return makeWorkerTranscriptTarget(mergedW || detail?.worker, nameHint);
+  }
+  function renderWdEndedFallback(w, emptyErrMsg = "") {
+    if (!wdThreadEl) return;
+    const rep = String(w?.last_report || "").trim();
+    const errTxt = String(w?.last_error || "").trim();
+    const rawTask = String(w?.task || "").trim();
+    if (rep) {
+      let html = `<div class="msg assistant">${md(rep)}</div>`;
+      if (errTxt && !rep.includes(errTxt)) html += `<div class="msg assistant">${md("⚠ " + errTxt)}</div>`;
+      wdThreadEl.innerHTML = html;
+      wdThreadEl._renderedWorkerKey = activeWorkerKey || "";
+      hydrateRichContent(wdThreadEl);
+    } else if (errTxt) {
+      const briefHtml = rawTask ? renderWorkerTaskBriefHtml(rawTask, wdThreadEl, { startupAutoExpand: false }) : "";
+      wdThreadEl._hasTaskBriefFold = !!briefHtml;
+      wdThreadEl._taskBriefPreview = rawTask ? (extractCleanIntent(rawTask) || firstCleanThreadLine(rawTask) || "") : "";
+      wdThreadEl.innerHTML = briefHtml + `<div class="msg assistant">${md("⚠ " + errTxt)}</div>`;
+      wdThreadEl._renderedWorkerKey = activeWorkerKey || "";
+      hydrateRichContent(wdThreadEl);
+    } else if (rawTask) {
+      const briefHtml = renderWorkerTaskBriefHtml(rawTask, wdThreadEl, { startupAutoExpand: false });
+      wdThreadEl._hasTaskBriefFold = !!briefHtml;
+      wdThreadEl._taskBriefPreview = extractCleanIntent(rawTask) || firstCleanThreadLine(rawTask) || "";
+      wdThreadEl.innerHTML = briefHtml + `<div class="thread-empty">${esc(emptyErrMsg || tx("worker.endedNoHist", "该任务已结束，暂无可读取的历史会话记录。"))}</div>`;
+      wdThreadEl._renderedWorkerKey = activeWorkerKey || "";
+      if (briefHtml) hydrateRichContent(wdThreadEl);
+    } else {
+      wdThreadEl.innerHTML = `<div class="thread-empty">${esc(emptyErrMsg || tx("worker.endedNoHist", "该任务已结束，暂无可读取的历史会话记录。"))}</div>`;
+    }
+  }
   function resolveWorkerContextFor(workerName, paneHint = "", histHint = "") {
     const { byName, byPane } = getWorkerLookup();
     const supW = (workerName ? byName.get(workerName) : null) || (paneHint ? byPane.get(paneHint) : null) || null;
@@ -49273,30 +50581,36 @@
     const livePane = livePaneId ? find(livePaneId) : null;
     const liveAgent = livePane && livePane.is_agent ? livePane : null;
     const name = workerName || liveAgent?.name || livePane?.name || supW?.name || "";
-    const past = !liveAgent && name
-      ? (workerHist(name, supW?.created_at || 0) || getHistIndex().byName.get(name)?.[0]?.h || (histHint ? hist.find((x) => x.id === histHint) : null) || null)
-      : (histHint ? hist.find((x) => x.id === histHint) : null);
-    return { supW, livePaneId, livePane, liveAgent, name, past };
+    const histByHint = histHint ? (hist.find((x) => x.id === histHint) || null) : null;
+    const past = !liveAgent
+      ? (histByHint
+        || (supW?.session ? findHistBySession(supW.session, supW.kind, supW.machine) : null)
+        || (!supW?.session && name ? (workerHist(name, supW?.created_at || 0) || getHistIndex().byName.get(name)?.[0]?.h || null) : null))
+      : histByHint;
+    const transcriptTarget = !liveAgent
+      ? (past?.session ? past : (makeWorkerTranscriptTarget(supW, name) || past || null))
+      : (past || null);
+    return { supW, livePaneId, livePane, liveAgent, name, past, transcriptTarget };
   }
   function resolveWorkerContext() {
     return resolveWorkerContextFor(wdWorkerName, wdPaneId, wdHistId);
   }
-  function fetchWdTranscript(past) {
-    if (!past?.id) return Promise.resolve(null);
-    const cacheKey = "h:" + past.id;
+  function fetchWdTranscript(target) {
+    const cacheKey = wdTranscriptCacheKey(target);
+    if (!cacheKey || !target?.session || !target?.kind) return Promise.resolve(null);
     const existing = wdHistoryInflight.get(cacheKey);
     if (existing && (performance.now() - existing.ts) < 10000) return existing.promise;
-    const q = new URLSearchParams({ kind: past.kind, session: past.session, cwd: past.cwd });
-    if (past.machine) q.set("machine", past.machine);
-    const promise = api("/api/transcript?" + q).then((r) => {
+    const q = new URLSearchParams({ kind: target.kind, session: target.session, cwd: target.cwd || "" });
+    if (target.machine) q.set("machine", target.machine);
+    const hub = target.hub ? (hubs.find((h) => h.key === target.hub) || null) : null;
+    const promise = api("/api/transcript?" + q, hub ? { hub } : {}).then((r) => {
       const nextMsgs = r?.messages || [];
       const nextEarlier = r?.earlier || 0;
       const nextPlan = r?.plan || null;
       keepThread(cacheKey, nextMsgs);
       keepThreadPlan(cacheKey, nextPlan);
-      wdHistoryEarlier.set(cacheKey, nextEarlier);
+      keepWdEarlier(cacheKey, nextEarlier);
       wdHistoryFetchedAt.set(cacheKey, performance.now());
-      while (wdHistoryEarlier.size > 24) wdHistoryEarlier.delete(wdHistoryEarlier.keys().next().value);
       while (wdHistoryFetchedAt.size > 24) wdHistoryFetchedAt.delete(wdHistoryFetchedAt.keys().next().value);
       return { messages: nextMsgs, earlier: nextEarlier, plan: nextPlan, q };
     }).finally(() => {
@@ -49306,13 +50620,13 @@
     while (wdHistoryInflight.size > 6) wdHistoryInflight.delete(wdHistoryInflight.keys().next().value);
     return promise;
   }
-  function prefetchWdHistory(past) {
-    if (!past?.id) return;
-    const cacheKey = "h:" + past.id;
+  function prefetchWdHistory(target) {
+    const cacheKey = wdTranscriptCacheKey(target);
+    if (!cacheKey || !target?.session || !target?.kind) return;
     const fetchedAt = wdHistoryFetchedAt.get(cacheKey) || 0;
     if (threadCache.has(cacheKey) && (performance.now() - fetchedAt) < 5000) return;
     if (wdHistoryInflight.has(cacheKey)) return;
-    fetchWdTranscript(past).then((res) => {
+    fetchWdTranscript(target).then((res) => {
       const msgs = res?.messages;
       if (!msgs || !msgs.length) return;
       // Pre-compile tail assistant markdown in tiny <=3ms slices so click-open hits 100% mdCache.
@@ -49345,8 +50659,8 @@
     if (!link) return;
     const target = extractWorkerTargetFromEl(link);
     if (!target) return;
-    const { liveAgent, past } = resolveWorkerContextFor(target.worker, target.paneId, target.histId);
-    if (!liveAgent && past?.id) prefetchWdHistory(past);
+    const { liveAgent, transcriptTarget } = resolveWorkerContextFor(target.worker, target.paneId, target.histId);
+    if (!liveAgent && transcriptTarget?.session) prefetchWdHistory(transcriptTarget);
   }
   const BOOTING_WORKER_GRACE_MS = 90000;
   function isBootingAgentWorker(ctx = null) {
@@ -49376,9 +50690,6 @@
   }
   function clearWdMoreInlinePos() {
     if (!wdMoreMenu?.style) return;
-    // While the close-fade freeze pin owns the coordinates, do not wipe them:
-    // clearing left/top here would make the fading menu snap to its static
-    // origin (the same corner-jump bug as the peer mode menu).
     if (wdMoreMenu._closePin) return;
     wdMoreMenu.style.top = "";
     wdMoreMenu.style.right = "";
@@ -49464,6 +50775,45 @@
     if (prefs.devMode()) return wdMode;
     return wdPeekMode === "screen" ? "screen" : "chat";
   }
+  function wdCloseTarget(ctx = null) {
+    const c = ctx || resolveWorkerContext();
+    const activePane = c.liveAgent || (!c.past ? c.livePane : null);
+    if (!activePane) return null;
+    const isManaged = !!(c.supW && !c.supW.ended && !activePane.hub);
+    if (!isManaged && !activePane.workspace_id) return null;
+    return {
+      pane: activePane,
+      paneId: activePane.pane_id || wdPaneId || "",
+      worker: isManaged ? c.supW.name : "",
+      supW: isManaged ? c.supW : null,
+      workspaceId: activePane.workspace_id || "",
+      isManaged,
+    };
+  }
+  function syncWdStopUI(ctx = null) {
+    const tgt = wdCloseTarget(ctx);
+    const show = !!tgt;
+    const titleTxt = tgt?.isManaged
+      ? tx("worker.stopSessionTitle", "停止任务并关闭会话")
+      : tx("worker.closeSessionTitle", "关闭会话（结束后台进程）");
+    const ariaTxt = tgt?.isManaged
+      ? tx("worker.stopSessionAria", "停止任务并关闭会话")
+      : tx("worker.closeSessionAria", "关闭会话（结束后台进程）");
+    const menuTxt = tgt?.isManaged
+      ? tx("worker.moreStop", "停止任务并关闭会话")
+      : tx("worker.moreClose", "关闭会话（结束后台进程）");
+    if (wdStopBtn) {
+      if (wdStopBtn.hidden !== !show) wdStopBtn.hidden = !show;
+      if (show) {
+        if (wdStopBtn.title !== titleTxt) wdStopBtn.title = titleTxt;
+        if (wdStopBtn.getAttribute("aria-label") !== ariaTxt) wdStopBtn.setAttribute("aria-label", ariaTxt);
+      }
+    }
+    if (wdMpStop) {
+      if (wdMpStop.hidden !== !show) wdMpStop.hidden = !show;
+      if (show && wdMpStopLabel) setText(wdMpStopLabel, menuTxt);
+    }
+  }
   function applyWdModeUI() {
     const m = curWdMode();
     const isLive = !!wdPaneId && !!find(wdPaneId);
@@ -49497,6 +50847,7 @@
     if (wdMpDangerSep) wdMpDangerSep.hidden = !isLive;
     if (wdMpDangerGroup) wdMpDangerGroup.hidden = !isLive;
     if (!isLive) disarmInterrupt("worker-more");
+    syncWdStopUI();
     if (wdBarEl) wdBarEl.hidden = !showDevTabs;
     wdDrawer?.querySelector?.(".wd-top")?.classList?.toggle("has-bar", !!showDevTabs);
     syncWdSummaryBar();
@@ -49601,18 +50952,19 @@
     clearTimeout(wdThreadEl._chunkTimer);
     wdThreadEl._chunkTimer = 0;
     wdThreadEl._chunking = false;
+    wdThreadEl._backfilling = false;
     wdThreadEl._startBackfill = null;
     wdThreadEl._fillViewportTail = null;
+    wdThreadEl._chunkState = null;
+    wdThreadEl._needsPostPrepHydrate = false;
     clearWdContentReveal(wdThreadEl);
     clearWdSkelVeil(wdThreadEl);
     clearWdSwitchFade(wdThreadEl);
     wdThreadEl._awaitingLoad = false;
     wdThreadEl.classList?.remove("is-content-reveal", "is-switching-load", "is-worker-swap");
     stopTlLiveTicker(wdThreadEl);
-    clearTimeout(wdThreadEl._earlierLeaveTimer);
-    wdThreadEl._earlierLeaveTimer = 0;
-    clearTimeout(wdThreadEl._autoLoadEarlierTimer);
-    wdThreadEl._autoLoadEarlierTimer = 0;
+    clearEarlierLoadTimers(wdThreadEl);
+    wdThreadEl._hasInitialTaskAtTop = false;
     cancelThreadScrollPin(wdThreadEl);
     wdThreadEl._earlierIdentity = "";
     wdThreadEl._pendingReconnectAnchor = null;
@@ -49621,8 +50973,14 @@
     wdThreadEl._keepEmptyEarlierSlot = false;
     wdThreadEl._animateEarlierPrepend = false;
     wdThreadEl._deferEarlierRowSync = false;
-    wdThreadEl._sig = ""; wdThreadEl._dataSigAll = ""; wdThreadEl._rawMsgsSig = ""; wdThreadEl._tailRawSig = ""; wdThreadEl._tailCacheKey = ""; wdThreadEl._msgs = null; wdThreadEl._serverPlan = null; wdThreadEl._blocks = null; wdThreadEl._turnIds = null; wdThreadEl._turnDataSigs = null; wdThreadEl._turnContentKeys = null; wdThreadEl._tlState = null; wdThreadEl._hasRunningStep = false; wdThreadEl._lastLiveWorking = undefined; wdThreadEl._lastLiveWaiting = undefined; wdThreadEl._hasTaskBriefFold = false; wdThreadEl._taskBriefPreview = ""; wdThreadEl._lazyRuns = null; wdThreadEl._older = null; wdThreadEl._restore = null; wdThreadEl._expandedPromptKeys = null; wdThreadEl._openCompactKeys = null;
+    const keepTl = opts?.preserveTlState ? wdThreadEl._tlState : null;
+    wdThreadEl._sig = ""; wdThreadEl._dataSigAll = ""; wdThreadEl._rawMsgsSig = ""; wdThreadEl._tailRawSig = ""; wdThreadEl._tailCacheKey = ""; wdThreadEl._msgs = null; wdThreadEl._serverPlan = null; wdThreadEl._blocks = null; wdThreadEl._turnIds = null; wdThreadEl._turnDataSigs = null; wdThreadEl._turnContentKeys = null; wdThreadEl._tlState = keepTl; wdThreadEl._hasRunningStep = false; wdThreadEl._lastLiveWorking = undefined; wdThreadEl._lastLiveWaiting = undefined; wdThreadEl._hasTaskBriefFold = false; wdThreadEl._taskBriefPreview = ""; wdThreadEl._lazyRuns = null; wdThreadEl._older = null; wdThreadEl._restore = null; wdThreadEl._expandedPromptKeys = null; wdThreadEl._openCompactKeys = null;
     wdThreadEl._renderedCacheKey = "";
+    wdThreadEl._loadingTranscriptSession = "";
+    if (!opts?.keepRenderedWorkerKey) {
+      wdThreadEl._renderedWorkerKey = "";
+      wdThreadEl._failedTranscriptKey = "";
+    }
     wdThreadEl._fresh = true;
     wdThreadEl._trackedAtBottom = true;
     wdLastLive = null; wdShowRaw = false;
@@ -49632,7 +50990,7 @@
     clearTimeout(wdSkelTimer);
     wdSkelTimer = 0;
     wdThreadEl.innerHTML = "";
-    wdThreadEl.classList.remove("asking", "is-startup-stage");
+    wdThreadEl.classList.remove("asking");
     if (wdLiveEl) {
       wdLiveEl.hidden = true;
       wdLiveEl.classList?.remove("is-working");
@@ -49640,6 +50998,7 @@
       wdLiveEl._html = "";
       wdLiveEl._lastTail = "";
       wdLiveEl._paneId = "";
+      wdLiveEl._prevLiveStatus = "";
     }
     resetWdChatStateOnly();
   }
@@ -49904,6 +51263,7 @@
       wdLiveEl._html = "";
       wdLiveEl._lastTail = "";
       wdLiveEl._paneId = "";
+      wdLiveEl._prevLiveStatus = "";
     }
     wdWorkingNoteActive = false;
     wdWorkingNoteTail = "";
@@ -49937,6 +51297,7 @@
     const liveStatus = resolveEffectiveWorkerStatus(supW, liveAgent);
     if (liveStatus === "working") {
       const cachedWorking = cachedLive && cachedLive.status === "working" ? cachedLive : null;
+      wdLiveEl._prevLiveStatus = "working";
       wdThreadEl?.classList?.remove("asking");
       if (wdLiveEl._paneId !== id) {
         wdLiveEl._lastTail = "";
@@ -49946,6 +51307,7 @@
       return;
     }
     if (liveStatus === "blocked" && cachedLive && cachedLive.status === "blocked" && cachedLive.approval) {
+      wdLiveEl._prevLiveStatus = "blocked";
       if (isWdSheetPrepping()) {
         wdThreadEl?.classList?.add("asking");
         wdLiveEl.classList?.remove("is-working");
@@ -49967,6 +51329,7 @@
     }
     // Idle / waiting / done / unknown: clear any stale cached working bar so non-working workers leave zero void.
     if (cachedLive && cachedLive.status !== liveStatus) wdLiveCache.delete(id);
+    wdLiveEl._prevLiveStatus = liveStatus || "";
     wdThreadEl?.classList?.remove("asking");
     wdLiveEl.hidden = true;
     wdLiveEl.classList?.remove("is-working");
@@ -50045,7 +51408,10 @@
       }
       mountWdWorkingBar(l.tail, l.meta);
       syncTlLiveWhisper(wdThreadEl, l.tail);
-      if ((!prevLiveWorking || prevLiveWaiting) && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
+      const needWorkingRedraw = wdThreadEl._lastLiveWorking === undefined
+        ? (!prevLiveWorking || prevLiveWaiting)
+        : (!wdThreadEl._lastLiveWorking || !!wdThreadEl._lastLiveWaiting);
+      if (needWorkingRedraw && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
         queueMicrotask(() => { if (activeWorkerKey && wdPaneId && !isWdSlidePending()) wdThreadEl._redraw?.(); });
       }
       return;
@@ -50069,7 +51435,10 @@
     wdLiveEl.hidden = nextHidden;
     renderWdPeekNote();
     if (wasHidden !== nextHidden || wasWorking) stick(wdThreadEl, was);
-    if ((prevLiveWorking || prevLiveWaiting !== nextLiveWaiting) && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
+    const needIdleRedraw = wdThreadEl._lastLiveWorking === undefined
+      ? (prevLiveWorking || prevLiveWaiting !== nextLiveWaiting)
+      : (!!wdThreadEl._lastLiveWorking || !!wdThreadEl._lastLiveWaiting !== nextLiveWaiting);
+    if (needIdleRedraw && wdThreadEl._msgs?.length && typeof wdThreadEl._redraw === "function") {
       queueMicrotask(() => { if (activeWorkerKey && wdPaneId && !isWdSlidePending()) wdThreadEl._redraw?.(); });
     }
   }
@@ -50146,7 +51515,7 @@
   }
   function syncWdSummaryBar() {
     if (!wdSummaryEl || !wdSummaryTextEl || !activeWorkerKey) return;
-    const { supW, name, liveAgent, past } = resolveWorkerContext();
+    const { supW, name, liveAgent, past, transcriptTarget } = resolveWorkerContext();
     const cleanSummary = wdMoreState.summaryText || "";
     const inChat = curWdMode() === "chat";
     const rawSupTask = String(supW?.task || "").trim();
@@ -50154,7 +51523,7 @@
     const briefSource = wdThreadEl?._taskBriefPreview || cleanSupIntent || rawSupTask || "";
     const hasEarlierInChat = !!(inChat && earlierCursor(wdThreadEl) > 0);
     const hasRenderedChat = !!(wdThreadEl?._sig || (wdThreadEl?._msgs?.length && !wdThreadEl?._awaitingLoad));
-    const transcriptLoadingInChat = !!(inChat && !hasRenderedChat && (wdThreadEl?._awaitingLoad || liveAgent || past || isBootingAgentWorker({ supW })));
+    const transcriptLoadingInChat = !!(inChat && !hasRenderedChat && (wdThreadEl?._awaitingLoad || liveAgent || past || transcriptTarget || isBootingAgentWorker({ supW })));
     const hasTaskBriefFold = !!(inChat && (wdThreadEl?._hasTaskBriefFold || rawSupTask || transcriptLoadingInChat || hasEarlierInChat));
     const hasDistinctNotebookTitle = !!(wdTaskTitle && wdTaskTitle !== name && !isSameBriefText(cleanSummary, briefSource));
     const showTopSummary = !!cleanSummary && (!hasTaskBriefFold || hasDistinctNotebookTitle);
@@ -50165,7 +51534,7 @@
   }
   function syncWorkerDrawerMeta(opts = null) {
     if (!activeWorkerKey || !wdDrawer) return;
-    const { supW, livePaneId, livePane, liveAgent, name, past } = resolveWorkerContext();
+    const { supW, livePaneId, livePane, liveAgent, name, past, transcriptTarget } = resolveWorkerContext();
     if (livePaneId && livePaneId !== wdPaneId) wdPaneId = livePaneId;
     if (past?.id) wdHistId = past.id;
     const activePane = liveAgent || (!past ? livePane : null);
@@ -50201,6 +51570,12 @@
       }
       clearWdLive(wdPaneId || wdLastLivePaneId);
       if (wdGoneEl) wdGoneEl.hidden = true;
+      if (!opts?.skipThreadRedraw && wdThreadEl && !wdThreadEl._msgs && !wdThreadEl._awaitingLoad && curWdMode() === "chat" && transcriptTarget?.session) {
+        const tKey = wdTranscriptCacheKey(transcriptTarget);
+        if (tKey && wdThreadEl._failedTranscriptKey !== tKey) {
+          loadWdHistory(transcriptTarget, supW, { preserve: true, _quietUpgrade: true });
+        }
+      }
     }
     if (wdTitleEl) {
       const fullTip = workerLbl && name && workerLbl !== name ? `${workerLbl} (${name})` : dispTitle;
@@ -50342,13 +51717,6 @@
     wdScrollRestoreActive = false;
     if (wdThreadEl) wdThreadEl._restore = null;
   }
-  // Restore the Worker transcript scroll position after a file round-trip
-  // (Worker -> file -> back). The transcript is remounted asynchronously
-  // (cached mount, history fetch or SSE messages) and drawThread would
-  // otherwise pin to the newest message. We arm the same `_restore` hook
-  // drawThread consumes via restoreSimpleScroll, apply the target immediately
-  // and on animation frames, and retry through the open/layout settle window.
-  // Every callback is guarded by a generation token and the active Worker key.
   function scheduleWdScrollRestore(top) {
     if (!wdThreadEl) return;
     cancelThreadScrollPin(wdThreadEl);
@@ -50410,20 +51778,38 @@
     const { cacheKey = "", rawSig = "", isAlive = null, allowReveal = false, switchFade = false } = opts;
     const mobile = !isDesktopDrawerViewport();
     const alive = () => !isAlive || isAlive();
+    const desktopGlideOpen = !mobile && _drawerGlideState?.drawerEl === wdDrawer && _drawerGlideState?.kind === "open";
+    const desktopColdSlice = !mobile && !wdThreadEl._sig && Array.isArray(msgs) && msgs.length > (switchFade ? 24 : 6);
+    const useDesktopTail = desktopGlideOpen ? (Array.isArray(msgs) && msgs.length > 6) : desktopColdSlice;
     const paintNow = (tailOnlyPrepping) => {
       if (!alive()) return;
+      const sliceDesktop = !tailOnlyPrepping && useDesktopTail;
+      const deferDesktopBackfill = sliceDesktop && desktopGlideOpen;
       drawThread(msgs, wdThreadEl, emptyMsg, {
-        tailGroups: mobile ? wdMobileTailGroups() : 0,
-        deferBackfill: tailOnlyPrepping,
+        tailGroups: tailOnlyPrepping ? wdMobileTailGroups() : ((mobile || sliceDesktop) ? wdDesktopTailGroups() : 0),
+        deferBackfill: tailOnlyPrepping || deferDesktopBackfill,
         skipSyncScroll: tailOnlyPrepping,
         revealFromSkel: !tailOnlyPrepping && allowReveal,
         cacheKey,
         rawSig,
         isAlive: alive,
       });
+      if (tailOnlyPrepping) wdThreadEl._needsPostPrepHydrate = true;
+      else if (wdThreadEl._needsPostPrepHydrate) {
+        wdThreadEl._needsPostPrepHydrate = false;
+        syncExpandedPrompts(wdThreadEl);
+        hydrateRichContent(wdThreadEl);
+      }
       if (!wdThreadEl._chunking) {
         wdThreadEl._renderedCacheKey = cacheKey;
         wdThreadEl._rawMsgsSig = rawSig;
+      }
+      if (deferDesktopBackfill && wdThreadEl._chunking && wdDrawer) {
+        wdDrawer._onDesktopGlideSettled = () => {
+          if (!alive()) return;
+          hydrateRichContent(wdThreadEl);
+          wdThreadEl._startBackfill?.();
+        };
       }
       if (!tailOnlyPrepping && switchFade && !allowReveal && !wdThreadEl.classList?.contains?.("is-content-reveal")) {
         triggerWdSwitchFade(wdThreadEl);
@@ -50439,6 +51825,7 @@
         };
         scheduleAfterWdSlide(() => {
           if (!alive()) return;
+          wdThreadEl._needsPostPrepHydrate = false;
           hydrateRichContent(wdThreadEl);
           wdThreadEl._startBackfill?.();
           if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) {
@@ -50479,21 +51866,20 @@
       wdSkelTimer = setTimeout(() => {
         wdSkelTimer = 0;
         if (alive() && !wdThreadEl._msgs) {
-          wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
+          wdThreadEl.classList?.remove?.("is-switching-load");
           wdThreadEl.innerHTML = SKELETON;
         }
-      }, 140);
+      }, WD_SWITCH_SKEL_DELAY_MS);
       return;
     }
     wdThreadEl._awaitingLoad = true;
-    wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
+    wdThreadEl.classList?.remove?.("is-switching-load");
     if (isDesktopDrawerViewport()) {
       // Clear stale previous worker DOM immediately without flashing a skeleton on fast (<90ms) loads.
       if (wdThreadEl.innerHTML) wdThreadEl.innerHTML = "";
       wdSkelTimer = setTimeout(() => {
         wdSkelTimer = 0;
         if (alive() && !wdThreadEl._msgs) {
-          wdThreadEl.classList?.remove?.("is-startup-stage");
           wdThreadEl.innerHTML = SKELETON;
         }
       }, 90);
@@ -50501,7 +51887,6 @@
       // Mobile/tablet overlay keeps Frame-0 skeleton so the sheet slides in structurally framed.
       // Avoid rewriting identical SKELETON markup (prevents pulse phase reset on follow-up loadHistory).
       if (!wdThreadEl.querySelector?.(".thread-skel")) {
-        wdThreadEl.classList?.remove?.("is-startup-stage");
         wdThreadEl.innerHTML = SKELETON;
       }
     }
@@ -50518,31 +51903,75 @@
       wdDrawer._deferredDrawTimer = 0;
       wdDrawer._onSlideSettled = null;
     }
-    if (!past) {
+    const target = past?.session ? past : (makeWorkerTranscriptTarget(supW, wdWorkerName || supW?.name || "") || null);
+    if (!target) {
       resetWdChatStateOnly();
       clearWdLive(wdPaneId);
       if (isBootingAgentWorker({ supW })) {
         renderStartupPlaceholder(wdThreadEl, supW?.task || "");
         return;
       }
-      const rep = String(supW?.last_report || "").trim();
-      const rawTask = String(supW?.task || "").trim();
-      if (!rep && !opts._afterHistRefresh && wdWorkerName && typeof loadHistory === "function") {
-        // Avoid splashing raw supW.task ("### 任务目标 ...") as an assistant message while
-        // /api/history is still catching up after a refresh; hold calm cold-load framing first.
+      const cachedDetail = wdWorkerName ? wdWorkerDetailCache.get(wdDetailCacheKey(wdWorkerName, supW)) : null;
+      const effW = mergeWorkerDetail(supW, cachedDetail);
+      const cachedTarget = detailToTranscriptTarget(cachedDetail, effW, wdWorkerName || effW?.name || "");
+      if (cachedTarget && wdThreadEl._failedTranscriptKey !== wdTranscriptCacheKey(cachedTarget)) {
+        loadWdHistory(cachedTarget, effW, { preserve, _afterHistRefresh: !!opts._afterHistRefresh, _afterDetailRefresh: true });
+        return;
+      }
+      const rep = String(effW?.last_report || "").trim();
+      const errTxt = String(effW?.last_error || "").trim();
+      const clipped = isClippedWorkerSummary(effW);
+      if (((!rep && !errTxt) || clipped) && !opts._afterDetailRefresh && wdWorkerName) {
+        // Hold calm cold-load framing while /api/history and full worker detail catch up so neither
+        // raw supW.task nor a 240-rune clipped last_report flashes in the drawer.
         prepareWdColdLoad(preserve, alive);
-        loadHistory().then(() => {
+        const needHist = !opts._afterHistRefresh && typeof loadHistory === "function";
+        const histP = needHist ? loadHistory().catch(() => {}) : Promise.resolve();
+        fetchWdWorkerDetail(wdWorkerName, effW).then((detail) => {
           if (!alive()) return;
-          const nextCtx = resolveWorkerContext();
-          if (nextCtx.past) {
-            wdHistId = nextCtx.past.id || wdHistId;
-            loadWdHistory(nextCtx.past, nextCtx.supW || supW, { preserve: false, _afterHistRefresh: true });
-          } else {
-            loadWdHistory(null, nextCtx.supW || supW, { preserve: false, _afterHistRefresh: true });
+          const curCtx = resolveWorkerContext();
+          const mergedW = mergeWorkerDetail(curCtx.supW || effW, detail);
+          const fastTarget = curCtx.transcriptTarget || detailToTranscriptTarget(detail, mergedW, wdWorkerName || mergedW?.name || "");
+          if (fastTarget) {
+            if (curCtx.past?.id) wdHistId = curCtx.past.id;
+            loadWdHistory(fastTarget, mergedW, { preserve: false, _afterHistRefresh: !needHist, _afterDetailRefresh: true });
+            return;
           }
+          if (detail?.worker && (String(mergedW?.last_report || "").trim() || String(mergedW?.last_error || "").trim())) {
+            loadWdHistory(null, mergedW, { preserve: false, _afterHistRefresh: true, _afterDetailRefresh: true });
+            const nextSeq = wdSeq;
+            if (needHist) {
+              histP.then(() => {
+                if (wdSeq !== nextSeq || !activeWorkerKey || wdThreadEl._msgs) return;
+                const nextCtx = resolveWorkerContext();
+                if (nextCtx.transcriptTarget) {
+                  if (nextCtx.past?.id) wdHistId = nextCtx.past.id;
+                  loadWdHistory(nextCtx.transcriptTarget, nextCtx.supW || mergedW, {
+                    preserve: !isWdSheetPrepping(),
+                    _afterHistRefresh: true,
+                    _afterDetailRefresh: true,
+                    _quietUpgrade: !isWdSheetPrepping(),
+                  });
+                }
+              });
+            }
+            return;
+          }
+          histP.then(() => {
+            if (!alive()) return;
+            const nextCtx = resolveWorkerContext();
+            const finalW = mergeWorkerDetail(nextCtx.supW || effW, detail);
+            const nextTarget = nextCtx.transcriptTarget || detailToTranscriptTarget(detail, finalW, wdWorkerName || finalW?.name || "");
+            if (nextTarget) {
+              if (nextCtx.past?.id) wdHistId = nextCtx.past.id;
+              loadWdHistory(nextTarget, finalW, { preserve: false, _afterHistRefresh: true, _afterDetailRefresh: true });
+            } else {
+              loadWdHistory(null, finalW, { preserve: false, _afterHistRefresh: true, _afterDetailRefresh: true });
+            }
+          });
         }).catch(() => {
           if (!alive()) return;
-          loadWdHistory(null, supW, { preserve: false, _afterHistRefresh: true });
+          loadWdHistory(null, effW, { preserve: false, _afterHistRefresh: true, _afterDetailRefresh: true });
         });
         return;
       }
@@ -50550,19 +51979,8 @@
       const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
       const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
       wdThreadEl._awaitingLoad = false;
-      wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
-      if (rep) {
-        wdThreadEl.innerHTML = `<div class="msg assistant">${md(rep)}</div>`;
-        hydrateRichContent(wdThreadEl);
-      } else if (rawTask) {
-        const briefHtml = renderWorkerTaskBriefHtml(rawTask, wdThreadEl, { startupAutoExpand: false });
-        wdThreadEl._hasTaskBriefFold = !!briefHtml;
-        wdThreadEl._taskBriefPreview = extractCleanIntent(rawTask) || firstCleanThreadLine(rawTask) || "";
-        wdThreadEl.innerHTML = briefHtml + `<div class="thread-empty">${esc(tx("worker.endedNoHist", "该任务已结束，暂无可读取的历史会话记录。"))}</div>`;
-        if (briefHtml) hydrateRichContent(wdThreadEl);
-      } else {
-        wdThreadEl.innerHTML = `<div class="thread-empty">${esc(tx("worker.endedNoHist", "该任务已结束，暂无可读取的历史会话记录。"))}</div>`;
-      }
+      wdThreadEl.classList?.remove?.("is-switching-load");
+      renderWdEndedFallback(effW);
       if (activeWorkerKey) syncWdSummaryBar();
       if (hadCold && !isWdSheetPrepping() && !isWdSlidePending()) triggerWdContentReveal(wdThreadEl, { fromSkel: hadSkel, skelOpacity });
       else if (preserve && !isWdSheetPrepping() && !isWdSlidePending()) triggerWdSwitchFade(wdThreadEl);
@@ -50570,24 +51988,43 @@
         loadHistory().then(() => {
           if (!alive()) return;
           const nextCtx = resolveWorkerContext();
-          if (nextCtx.past) {
-            wdHistId = nextCtx.past.id || wdHistId;
+          const nextTarget = nextCtx.transcriptTarget || nextCtx.past;
+          if (nextTarget) {
+            if (nextCtx.past?.id) wdHistId = nextCtx.past.id;
             const prepNow = isWdSheetPrepping();
-            loadWdHistory(nextCtx.past, nextCtx.supW || supW, {
+            loadWdHistory(nextTarget, nextCtx.supW || effW, {
               preserve: !prepNow,
               _afterHistRefresh: true,
-              _quietUpgrade: !prepNow && isWdSlidePending(),
+              _afterDetailRefresh: !!opts._afterDetailRefresh,
+              _quietUpgrade: !prepNow && (!!rep || !!errTxt || !!effW?.task || isWdSlidePending()),
             });
+          } else if (!opts._afterDetailRefresh && effW?.ended && !effW?.session) {
+            fetchWdWorkerDetail(wdWorkerName, effW).then((detail) => {
+              if (!alive() || !detail) return;
+              const mergedW = mergeWorkerDetail(resolveWorkerContext().supW || effW, detail);
+              const detailTarget = detailToTranscriptTarget(detail, mergedW, wdWorkerName || mergedW?.name || "");
+              if (detailTarget) {
+                const prepNow = isWdSheetPrepping();
+                loadWdHistory(detailTarget, mergedW, {
+                  preserve: !prepNow,
+                  _afterHistRefresh: true,
+                  _afterDetailRefresh: true,
+                  _quietUpgrade: !prepNow && (!!rep || !!errTxt || !!mergedW?.task || isWdSlidePending()),
+                });
+              } else if (String(mergedW?.last_report || "").trim() !== rep || String(mergedW?.last_error || "").trim() !== errTxt) {
+                renderWdEndedFallback(mergedW);
+              }
+            }).catch(() => {});
           }
         }).catch(() => {});
       }
       return;
     }
-    const cacheKey = "h:" + past.id;
+    const cacheKey = wdTranscriptCacheKey(target);
     const cached = threadCache.get(cacheKey);
     const sameRendered = wdThreadEl._renderedCacheKey === cacheKey && !!wdThreadEl._sig;
-    const q = new URLSearchParams({ kind: past.kind, session: past.session, cwd: past.cwd });
-    if (past.machine) q.set("machine", past.machine);
+    const q = new URLSearchParams({ kind: target.kind, session: target.session, cwd: target.cwd || "" });
+    if (target.machine) q.set("machine", target.machine);
     const bindHistoryMeta = (msgs, earlier, plan = null) => {
       resetEarlier(wdThreadEl, (c) => `/api/transcript?${q}&before=${c}`, cacheKey);
       wdThreadEl._msgs = msgs;
@@ -50605,7 +52042,14 @@
     };
     const emptyMsg = tx("worker.noMsgs", "这个任务会话没有消息记录。");
     if (!sameRendered) {
-      resetWdChatStateOnly();
+      const sameWorkerContentMounted = !!(
+        activeWorkerKey &&
+        wdThreadEl._renderedWorkerKey === activeWorkerKey &&
+        (wdThreadEl.querySelector?.('.msg.user.is-task-fold[data-initial-task="1"]') ||
+          wdThreadEl.querySelector?.(".wd-startup-note") ||
+          wdThreadEl.querySelector?.(".msg.assistant"))
+      );
+      resetWdChatStateOnly(sameWorkerContentMounted ? { preserveBriefPref: true, keepRenderedWorkerKey: true } : null);
       clearWdLive(wdPaneId);
       if (cached) {
         const cachedEarlier = wdHistoryEarlier.get(cacheKey) || 0;
@@ -50617,13 +52061,17 @@
           wdThreadEl._fresh = true;
           const fetchedAt = wdHistoryFetchedAt.get(cacheKey) || 0;
           if (fetchedAt && (performance.now() - fetchedAt) < 3000) return;
+        } else if (preserve && wdThreadEl.childElementCount > 0) {
+          wdThreadEl.classList?.add?.("is-switching-load");
+          mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false, switchFade: true });
+          wdThreadEl._fresh = true;
         } else {
-          wdThreadEl.innerHTML = SKELETON;
+          if (!wdThreadEl.querySelector?.(".thread-skel")) wdThreadEl.innerHTML = SKELETON;
           mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: true });
           wdThreadEl._fresh = true;
         }
       } else {
-        prepareWdColdLoad(preserve, alive, opts._quietUpgrade ? { quietUpgrade: true } : null);
+        prepareWdColdLoad(preserve, alive, (opts._quietUpgrade || sameWorkerContentMounted) ? { quietUpgrade: true } : null);
       }
     } else {
       clearWdSkelVeil(wdThreadEl);
@@ -50635,14 +52083,38 @@
       if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) wdThreadEl._fresh = true;
       armWdBottomPinWhenReady(alive);
     }
+    wdThreadEl._loadingTranscriptSession = target.session || "";
+    if (target._fromWorker && !opts._afterHistRefresh && wdWorkerName && typeof loadHistory === "function") {
+      loadHistory().catch(() => {});
+    }
     try {
-      const r = await fetchWdTranscript(past);
+      const r = await fetchWdTranscript(target);
       if (!alive() || !r) return;
+      wdThreadEl._loadingTranscriptSession = "";
+      wdThreadEl._failedTranscriptKey = "";
       clearTimeout(wdSkelTimer);
       wdSkelTimer = 0;
       const nextMsgs = r.messages || [];
       const nextEarlier = r.earlier || 0;
       const nextPlan = r.plan || null;
+      if (!nextMsgs.length && !nextEarlier && (supW?.last_report || supW?.last_error)) {
+        let effW = supW;
+        const detailName = wdWorkerName || supW?.name || target?.name || "";
+        if (detailName && !opts._afterDetailRefresh && (isClippedWorkerSummary(effW) || effW?.ended)) {
+          const detail = await fetchWdWorkerDetail(detailName, effW);
+          if (!alive()) return;
+          effW = mergeWorkerDetail(effW, detail);
+        }
+        const hadSkel = !!wdThreadEl.querySelector?.(".thread-skel");
+        const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
+        const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
+        wdThreadEl._awaitingLoad = false;
+        wdThreadEl.classList?.remove?.("is-switching-load");
+        renderWdEndedFallback(effW);
+        if (activeWorkerKey) syncWdSummaryBar();
+        if (hadCold) triggerWdContentReveal(wdThreadEl, { fromSkel: hadSkel, skelOpacity });
+        return;
+      }
       bindHistoryMeta(nextMsgs, nextEarlier, nextPlan);
       const allMsgs = threadMsgs(wdThreadEl);
       const nextRawSig = workerMsgsRawSig(allMsgs, nextEarlier, nextPlan);
@@ -50669,31 +52141,50 @@
       mountWdThread(allMsgs, emptyMsg, { cacheKey, rawSig: nextRawSig, isAlive: alive, allowReveal: true });
     } catch (err) {
       if (!alive()) return;
+      wdThreadEl._loadingTranscriptSession = "";
+      wdThreadEl._failedTranscriptKey = cacheKey;
       clearTimeout(wdSkelTimer);
       wdSkelTimer = 0;
       if (sameRendered) return;
+      let effW = supW;
+      const detailName = wdWorkerName || supW?.name || target?.name || "";
+      if (detailName && !opts._afterDetailRefresh && (isClippedWorkerSummary(effW) || !effW || effW.ended || !effW.last_report)) {
+        const detail = await fetchWdWorkerDetail(detailName, effW);
+        if (!alive()) return;
+        if (detail) {
+          effW = mergeWorkerDetail(effW, detail);
+          const altTarget = detailToTranscriptTarget(detail, effW, detailName);
+          const altKey = wdTranscriptCacheKey(altTarget);
+          if (altTarget && altKey && altKey !== cacheKey && altTarget.session !== target.session && !opts._retriedDetailSession) {
+            loadWdHistory(altTarget, effW, {
+              preserve: false,
+              _afterHistRefresh: true,
+              _afterDetailRefresh: true,
+              _retriedDetailSession: true,
+            });
+            return;
+          }
+        }
+      }
       const hadSkel = !!wdThreadEl.querySelector?.(".thread-skel");
       const skelOpacity = hadSkel ? captureWdSkelOpacity(wdThreadEl) : "";
       const hadCold = hadSkel || !!wdThreadEl._awaitingLoad || !!wdThreadEl.classList?.contains?.("is-switching-load");
       wdThreadEl._awaitingLoad = false;
-      wdThreadEl.classList?.remove?.("is-switching-load", "is-startup-stage");
-      const rep = supW?.last_report || "";
-      wdThreadEl.innerHTML = rep
-        ? `<div class="msg assistant">${md(rep)}</div>`
-        : `<div class="thread-empty">${esc(err.message || tx("worker.histUnavailable", "暂时读不到历史记录"))}</div>`;
-      if (rep) hydrateRichContent(wdThreadEl);
+      wdThreadEl.classList?.remove?.("is-switching-load");
+      renderWdEndedFallback(effW, err.message || tx("worker.histUnavailable", "暂时读不到历史记录"));
+      if (activeWorkerKey) syncWdSummaryBar();
       if (hadCold) triggerWdContentReveal(wdThreadEl, { fromSkel: hadSkel, skelOpacity });
     }
   }
   function openWorkerDrawerStream(opts = {}) {
     closeWorkerDrawerStream({ keepRetryAttempt: !!opts._isRetry });
     const preserve = !!opts.preserve;
-    const { supW, livePaneId, livePane, liveAgent, past } = resolveWorkerContext();
+    const { supW, livePaneId, livePane, liveAgent, past, transcriptTarget } = resolveWorkerContext();
     const activePane = liveAgent || (!past ? livePane : null);
     wdPaneId = livePaneId;
     applyWdModeUI();
     if (!activePane || !livePaneId) {
-      loadWdHistory(past, supW, { preserve });
+      loadWdHistory(transcriptTarget, supW, { preserve });
       return;
     }
     const id = livePaneId;
@@ -50707,8 +52198,20 @@
       const isBgReconnect = !!(opts._isRetry || opts._isReconnect);
       const alive = () => seq === wdSeq && !!activeWorkerKey && wdPaneId === id && curWdMode() === "chat";
       const emptyMsg = tx("worker.waitingOutput", "等待任务输出…");
+      const sameWorkerBriefMounted = !!(
+        !sameRendered &&
+        activeWorkerKey &&
+        wdThreadEl._renderedWorkerKey === activeWorkerKey &&
+        (wdThreadEl.querySelector?.('.msg.user.is-task-fold[data-initial-task="1"]') ||
+          wdThreadEl.querySelector?.(".wd-startup-note") ||
+          wdThreadEl.querySelector?.(".msg.assistant"))
+      );
       if (!sameRendered) {
-        resetWdChatStateOnly(opts._isRetry ? { preserveBriefPref: true } : null);
+        resetWdChatStateOnly(
+          (opts._isRetry || sameWorkerBriefMounted)
+            ? { preserveBriefPref: true, preserveTlState: !!opts._isRetry, keepRenderedWorkerKey: sameWorkerBriefMounted }
+            : null
+        );
       } else {
         clearWdSkelVeil(wdThreadEl);
         wdThreadEl._awaitingLoad = false;
@@ -50726,20 +52229,25 @@
           if (Array.isArray(cached) && (cached.length > 1 || (cached.length === 1 && cached[0]?.kind !== "user"))) {
             wdThreadEl._hadRealProgress = true;
           }
+          const cachedEarlier = wdHistoryEarlier.get(cacheKey) || 0;
+          wdThreadEl._liveEarlier = cachedEarlier;
           const cachedPlan = threadPlanCache.get(cacheKey) || null;
           wdThreadEl._serverPlan = cachedPlan;
-          const cachedRawSig = workerMsgsRawSig(cached, 0, cachedPlan);
+          const cachedRawSig = workerMsgsRawSig(cached, cachedEarlier, cachedPlan);
           if (isWdSheetPrepping() || !isWdSlidePending()) {
             mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false, switchFade: preserve && !isWdSheetPrepping() });
             wdThreadEl._fresh = true;
+          } else if (preserve && wdThreadEl.childElementCount > 0) {
+            wdThreadEl.classList?.add?.("is-switching-load");
+            mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: false, switchFade: true });
+            wdThreadEl._fresh = true;
           } else {
-            wdThreadEl.classList?.remove?.("is-startup-stage");
-            wdThreadEl.innerHTML = SKELETON;
+            if (!wdThreadEl.querySelector?.(".thread-skel")) wdThreadEl.innerHTML = SKELETON;
             mountWdThread(cached, emptyMsg, { cacheKey, rawSig: cachedRawSig, isAlive: alive, allowReveal: true });
             wdThreadEl._fresh = true;
           }
         } else {
-          prepareWdColdLoad(preserve, alive);
+          prepareWdColdLoad(preserve, alive, sameWorkerBriefMounted ? { quietUpgrade: true } : null);
         }
       } else if (!isBgReconnect) {
         if (wdThreadEl._trackedAtBottom !== false && !wdThreadEl._restore) wdThreadEl._fresh = true;
@@ -50751,9 +52259,12 @@
         if (!alive()) return;
         const allMsgs = threadMsgs(wdThreadEl);
         const curRawSig = workerMsgsRawSig(allMsgs, earlierCursor(wdThreadEl), wdThreadEl._serverPlan || null);
-        drawThread(allMsgs, wdThreadEl, emptyMsg, { rawSig: curRawSig });
-        wdThreadEl._renderedCacheKey = cacheKey;
-        wdThreadEl._rawMsgsSig = curRawSig;
+        const glidingOpen = isDesktopDrawerViewport() && _drawerGlideState?.drawerEl === wdDrawer && _drawerGlideState?.kind === "open";
+        drawThread(allMsgs, wdThreadEl, emptyMsg, { cacheKey, rawSig: curRawSig, deferBackfill: glidingOpen });
+        if (!wdThreadEl._chunking) {
+          wdThreadEl._renderedCacheKey = cacheKey;
+          wdThreadEl._rawMsgsSig = curRawSig;
+        }
       };
       wdStream = openES(paneURL(id, "chat"));
       attachWdStreamRecovery(wdStream, id, "chat");
@@ -50773,7 +52284,9 @@
         }
         keepThread(cacheKey, msgs);
         keepThreadPlan(cacheKey, wdThreadEl._serverPlan || null);
-        const curRawSig = workerMsgsRawSig(msgs, earlierCursor(wdThreadEl), wdThreadEl._serverPlan || null);
+        const curEarlier = earlierCursor(wdThreadEl);
+        keepWdEarlier(cacheKey, (Array.isArray(msgs) && msgs.length <= 120) ? curEarlier : 0);
+        const curRawSig = workerMsgsRawSig(msgs, curEarlier, wdThreadEl._serverPlan || null);
         if (wdThreadEl._renderedCacheKey === cacheKey && wdThreadEl._rawMsgsSig && wdThreadEl._rawMsgsSig === curRawSig && wdThreadEl._sig) {
           wdThreadEl._pendingReconnectAnchor = null;
           syncWorkerTodoUI(extractWorkerTodos(msgs, wdThreadEl._serverPlan || null));
@@ -50784,6 +52297,9 @@
         }
         if (wdThreadEl._tailCacheKey === cacheKey && wdThreadEl._tailRawSig && wdThreadEl._tailRawSig === curRawSig && wdThreadEl._startBackfill) {
           syncWorkerTodoUI(extractWorkerTodos(msgs, wdThreadEl._serverPlan || null));
+          if (isDesktopDrawerViewport() && _drawerGlideState?.drawerEl === wdDrawer && _drawerGlideState?.kind === "open") {
+            return;
+          }
           scheduleAfterWdSlide(() => {
             if (!alive()) return;
             hydrateRichContent(wdThreadEl);
@@ -50797,15 +52313,13 @@
         mountWdThread(msgs, emptyMsg, { cacheKey, rawSig: curRawSig, isAlive: alive, allowReveal: true });
       };
       let wdMetaShell = false;
+      let receivedPatch = false;
       const showStartup = (logText = null) => {
         if (!alive() || wdThreadEl._msgs?.length) return;
         const ctx = resolveWorkerContext();
         const booting = isBootingAgentWorker(ctx);
         const liveIsAgent = !!(ctx.liveAgent && ctx.liveAgent.is_agent);
         const supIsAgent = !!(ctx.supW && !ctx.supW.ended && ctx.supW.kind && ctx.supW.kind !== "shell");
-        // Never leak raw plain-shell terminal fallback for a live or booting structured agent
-        // worker when a remote/newly-started /chat SSE briefly emits meta{status:"shell",kind:""}
-        // before the remote node identifies the agent CLI process.
         const isStillAgent = liveIsAgent || booting || (supIsAgent && !wdMetaShell);
         if (!isStillAgent) {
           clearSkel();
@@ -50836,7 +52350,8 @@
             renderStartupPlaceholder(wdThreadEl, task);
           }
         };
-        if (isMatureLiveWorker(ctx)) {
+        const hasCachedFrame = !!(wdThreadEl._renderedCacheKey === cacheKey && wdThreadEl._sig);
+        if (isMatureLiveWorker(ctx) || hasCachedFrame) {
           if (wdThreadEl._matureStartupGraceTimer) {
             if (logText !== null && wdThreadEl._startup) {
               wdThreadEl._startup.lastLog = String(logText || "");
@@ -50844,7 +52359,7 @@
             }
             return;
           }
-          if (!wdThreadEl._startup && (wdThreadEl._awaitingLoad || wdThreadEl._hadRealProgress || wdThreadEl.querySelector?.(".thread-skel"))) {
+          if (!wdThreadEl._startup && (hasCachedFrame || wdThreadEl._awaitingLoad || wdThreadEl._hadRealProgress || wdThreadEl.querySelector?.(".thread-skel"))) {
             const st = scheduleStartupFallback(wdThreadEl, stOpts);
             if (logText !== null && st) {
               st.lastLog = String(logText || "");
@@ -50874,7 +52389,23 @@
           paint();
         }
       };
-      wdStream.addEventListener("reset", () => { if (alive()) resetWdChatStateOnly({ preserveBriefPref: true }); });
+      wdStream.addEventListener("reset", () => {
+        if (!alive()) return;
+        // Guard against spurious initial reset (e.g. from an older peer hub) before the
+        // first live patch lands so a primed/cached or chunked worker diffs & streams in-place.
+        const hasMountedSame = !receivedPatch && (
+          (wdThreadEl._renderedCacheKey === cacheKey && !!(wdThreadEl._blocks || wdThreadEl._sig)) ||
+          (wdThreadEl._tailCacheKey === cacheKey && !!wdThreadEl._chunking)
+        );
+        if (hasMountedSame) {
+          wdThreadEl._msgs = null;
+          wdThreadEl._base = undefined;
+          wdThreadEl._older = null;
+          wdThreadEl._olderEarlier = 0;
+          return;
+        }
+        resetWdChatStateOnly({ preserveBriefPref: true, preserveTlState: true });
+      });
       wdStream.addEventListener("meta", (e) => {
         if (!alive()) return;
         const meta = JSON.parse(e.data);
@@ -50888,9 +52419,14 @@
         }
         if (meta && meta.structured === false) showStartup();
       });
-      wdStream.addEventListener("patch", (e) => alive() && showPane(applyPatch(wdThreadEl, JSON.parse(e.data))));
+      wdStream.addEventListener("patch", (e) => {
+        if (!alive()) return;
+        receivedPatch = true;
+        showPane(applyPatch(wdThreadEl, JSON.parse(e.data)));
+      });
       wdStream.addEventListener("messages", (e) => {
         if (!alive()) return;
+        receivedPatch = true;
         showPane(JSON.parse(e.data));
       });
       wdStream.addEventListener("log", (e) => {
@@ -51072,15 +52608,29 @@
       } else if (curWdMode() === "chat" && wdThreadEl && wdThreadEl._trackedAtBottom !== false) {
         armThreadBottomPin(wdThreadEl);
       }
+      if (curWdMode() === "chat" && !wdPaneId && wdThreadEl && !wdThreadEl._msgs && !wdThreadEl._awaitingLoad) {
+        const curCtx = resolveWorkerContext();
+        const tKey = wdTranscriptCacheKey(curCtx.transcriptTarget);
+        if (curCtx.transcriptTarget?.session && tKey && wdThreadEl._failedTranscriptKey !== tKey) {
+          openWorkerDrawerStream({ preserve: true });
+        }
+      }
       return;
     }
     const wasAnyDrawer = isAnyRightDrawerOpen();
     const closingNotesOverlay = !isWideNotesViewport() && notesOpen;
     const prevOpenW = wasAnyDrawer ? (_drawerGlideState ? _drawerGlideState.targetW : _lastDrawerW) : 0;
     const desktopMode = isDesktopDrawerViewport();
-    const prevVisualShift = desktopMode ? captureCollieVisualShift(wasAnyDrawer, prevOpenW) : 0;
     const sc = desktopMode && view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = desktopMode && sc && !hadWorker ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
+    const preM = desktopMode ? captureDesktopDrawerMetrics(sc, { skipLockSnap: hadWorker }) : null;
+    const preSideW = preM ? preM.sideW : -1;
+    const preGutter = preM ? preM.gutter : -1;
+    const lockSnap = preM ? preM.lockSnap : null;
+    const prevVisualShift = desktopMode ? captureCollieVisualShift(wasAnyDrawer, prevOpenW, preSideW, preGutter) : 0;
+    const targetNextW = desktopMode ? unifiedDrawerW(preSideW) : (_lastWorkerW || _lastDrawerW || 480);
+    if (desktopMode && !hadWorker && !wasAnyDrawer && !opts.immediate && sc && mainColWidthChangesForDrawer(targetNextW, preSideW, preGutter)) {
+      parkOffscreenSuperRows(sc);
+    }
     applyDrawerReturnOnOpen(opts);
     closePick();
     closeDirPick(false);
@@ -51122,7 +52672,7 @@
     wdTaskTitle = opts.title || "";
     wdTaskNote = opts.note || "";
     const initCtx = resolveWorkerContext();
-    const nextTargetCacheKey = initCtx.livePaneId ? ("p:" + initCtx.livePaneId) : (initCtx.past?.id ? ("h:" + initCtx.past.id) : "");
+    const nextTargetCacheKey = initCtx.livePaneId ? ("p:" + initCtx.livePaneId) : wdTranscriptCacheKey(initCtx.transcriptTarget);
     const willReuseRendered = !!(wdThreadEl && nextTargetCacheKey && wdThreadEl._renderedCacheKey === nextTargetCacheKey && wdThreadEl._sig);
     if (wdThreadEl && !willReuseRendered) {
       wdThreadEl._hasTaskBriefFold = false;
@@ -51144,7 +52694,7 @@
       sidePaneOverlay = "";
       syncNotebookVisibility({ immediate: true });
     }
-    applyWorkerWidth();
+    applyWorkerWidth(preSideW >= 0 ? preSideW : undefined);
     const nextW = _lastWorkerW || _lastDrawerW || 480;
     const mobileSwap = !desktopMode && (!!opts.returnTo || !!opts.restoring || closingNotesOverlay || wasAnyDrawer);
     const handoffScrim = (wasAnyDrawer || closingNotesOverlay) && !desktopMode;
@@ -51198,21 +52748,31 @@
     syncWorkerWidenUI();
     syncDrawerBackButtons();
     if (!closingNotesOverlay) {
-      syncNotebookVisibility({ immediate: wasAnyDrawer, deferShift: !hadWorker && desktopMode });
+      syncNotebookVisibility({ immediate: wasAnyDrawer, deferShift: !hadWorker && desktopMode, sideW: preSideW });
     }
+    wdDrawer._onDesktopGlideSettled = null;
+    const onWdOpenPostGlide = () => {
+      const cb = wdDrawer._onDesktopGlideSettled;
+      wdDrawer._onDesktopGlideSettled = null;
+      if (cb) cb();
+    };
     let glided = false;
     if (mobileSwap && !hadWorker) {
       playMobileSheetSwap(wdDrawer, opts.restoring ? "return" : "drill");
     } else if (!hadWorker) {
       if (!wasAnyDrawer) {
-        glided = runDesktopDrawerGlide({ kind: "open", drawerEl: wdDrawer, fromW: 0, toW: nextW, startOffset: prevVisualShift, lockSnap });
+        glided = runDesktopDrawerGlide({
+          kind: "open", drawerEl: wdDrawer, fromW: 0, toW: nextW, startOffset: prevVisualShift, lockSnap,
+          sideW: preSideW, gutter: preGutter, onPostGlide: onWdOpenPostGlide,
+        });
         if (!glided) playDrawerTransition(wdDrawer, false);
       } else {
-        if (nextW > prevOpenW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: wdDrawer, fromW: prevOpenW, toW: nextW, lockSnap });
-        else if (nextW < prevOpenW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: wdDrawer, fromW: prevOpenW, toW: nextW, lockSnap });
+        if (nextW > prevOpenW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: wdDrawer, fromW: prevOpenW, toW: nextW, lockSnap, sideW: preSideW, gutter: preGutter, onPostGlide: onWdOpenPostGlide });
+        else if (nextW < prevOpenW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: wdDrawer, fromW: prevOpenW, toW: nextW, lockSnap, sideW: preSideW, gutter: preGutter, onPostGlide: onWdOpenPostGlide });
         playDrawerTransition(wdDrawer, true);
       }
       if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
+      if (!glided && _parkedSuperRows.length) scheduleUnparkSuperRows(sc);
       if (desktopMode && lockSnap && view === "collie") {
         beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
       }
@@ -51238,9 +52798,6 @@
     const switching = !!opts.switching;
     const desktopMode = isDesktopDrawerViewport();
     const dismissAll = !!opts.dismissAll;
-    // Ignore re-entrant non-immediate closes while a close animation is already in flight
-    // (e.g. rapid double-click on × or duplicate SSE end events) so the active glide/slide
-    // completes smoothly instead of snapping straight to hidden (#t24088).
     if (!opts.immediate && !switching && !activeWorkerKey && !hadWorker && !wdDrawer.hidden && (wdDrawer.classList?.contains("is-closing") || wdDrawer.classList?.contains("is-sheet-closing"))) {
       return;
     }
@@ -51251,14 +52808,21 @@
       clearDrawerReturnStack({ syncHistory: dismissAll });
     }
     const sc = desktopMode && wasOpen && !switching && view === "collie" ? viewScroller("collie") : null;
-    const lockSnap = sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null;
     const closingW = _lastWorkerW || _lastDrawerW || 480;
-    const startOffset = desktopMode && !switching && hadWorker ? captureCollieVisualShift(true, closingW) : 0;
+    const preM = desktopMode && !switching && hadWorker ? captureDesktopDrawerMetrics(sc, { captureMine: true }) : null;
+    const preSideW = preM ? preM.sideW : -1;
+    const preGutter = preM ? preM.gutter : -1;
+    const lockSnap = preM ? preM.lockSnap : (sc ? (collieLayoutLock?.snap || captureColliePos(sc)) : null);
+    const startOffset = desktopMode && !switching && hadWorker ? captureCollieVisualShift(true, closingW, preSideW, preGutter) : 0;
     if (switching) finishDrawerGlide(true);
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const wasPreppingOffscreen = !desktopMode && !!wdDrawer.classList?.contains("is-sheet-prep");
     const desktopCloseAnim = !opts.immediate && !switching && !reduced && hadWorker && desktopMode && !wdDrawer.hidden;
     const overlayCloseAnim = !opts.immediate && !switching && !reduced && !desktopMode && wasOpen && !wdDrawer.hidden && !wasPreppingOffscreen;
+    if (desktopCloseAnim && sc && mainColWidthChangesForDrawer(closingW, preSideW, preGutter)) {
+      parkOffscreenSuperRows(sc);
+    }
+    wdDrawer._onDesktopGlideSettled = null;
 
     disarmInterrupt("worker");
     disarmInterrupt("worker-more");
@@ -51277,14 +52841,15 @@
     if (wdThreadEl) {
       stopTlLiveTicker(wdThreadEl);
       cancelThreadScrollPin(wdThreadEl);
-      clearTimeout(wdThreadEl._autoLoadEarlierTimer);
-      wdThreadEl._autoLoadEarlierTimer = 0;
+      clearEarlierLoadTimers(wdThreadEl);
       wdThreadEl._pendingReconnectAnchor = null;
       wdThreadEl._chunkTimer = 0;
       wdThreadEl._chunking = false;
       wdThreadEl._backfilling = false;
       wdThreadEl._startBackfill = null;
       wdThreadEl._fillViewportTail = null;
+      wdThreadEl._chunkState = null;
+    wdThreadEl._needsPostPrepHydrate = false;
       wdThreadEl._tailCacheKey = "";
       wdThreadEl._tailRawSig = "";
       clearWdContentReveal(wdThreadEl);
@@ -51331,6 +52896,7 @@
       resetDrawerMotion(wdDrawer);
       wdDrawer.style.setProperty("--drawer-close-w", closingW + "px");
       wdDrawer.classList.add("is-closing");
+      if (appEl.classList.contains("drawer-wide")) wdDrawer.classList.add("is-closing-wide");
     } else if (overlayCloseAnim) {
       resetDrawerMotion(wdDrawer, { keepWillChange: true });
       wdDrawer.classList.add("is-sheet-closing");
@@ -51354,7 +52920,7 @@
     if (!switching) syncDrawerBackButtons();
     if (!switching) ensureDockedSidebarInteractive();
     syncSideActive({ skipBadge: true });
-    if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim });
+    if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim, sideW: preSideW });
     wdDrawer.setAttribute("aria-hidden", "true");
     syncQuotaContext();
     clearTimeout(wdHideTimer);
@@ -51373,7 +52939,6 @@
         resetWdScreen();
       }
       if (wdGoneEl) wdGoneEl.hidden = true;
-      wdThreadEl?.classList?.remove?.("is-startup-stage");
       wdDrawer.hidden = true;
       if ("inert" in wdDrawer) wdDrawer.inert = true;
       if (wdScrim) {
@@ -51389,8 +52954,12 @@
       hideNow();
     } else if (desktopCloseAnim) {
       const targetShift = view === "collie" && $("#v-collie")?.classList?.contains("has-notes") && isWideNotesViewport()
-        ? computeCollieShiftPx(280) : 0;
-      glided = runDesktopDrawerGlide({ kind: "close", drawerEl: wdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap, onDone: hideNow });
+        ? computeCollieShiftPx(280, preSideW) : 0;
+      glided = runDesktopDrawerGlide({
+        kind: "close", drawerEl: wdDrawer, fromW: closingW, toW: 0, startOffset, targetShift, lockSnap,
+        sideW: preSideW, gutter: preGutter, mineEls: preM?.mineEls || [],
+        onDone: hideNow,
+      });
       if (!glided && !wdDrawer.hidden) { wdHideTimer = setTimeout(hideNow, 170); if (wdDrawer) wdDrawer._sdHideTimer = wdHideTimer; }
     } else if (overlayCloseAnim) {
       wdHideTimer = playOverlaySheetClose(wdDrawer, wdScrim, hideNow);
@@ -51467,8 +53036,9 @@
     wdWidenBtn?.addEventListener("click", (e) => {
       if (!isDesktopDrawerViewport() || !activeWorkerKey) return;
       if (e?.detail > 0 && typeof wdWidenBtn.blur === "function") wdWidenBtn.blur();
+      const midW = (_drawerGlideState?.drawerEl === wdDrawer && _drawerGlideState?.curW > 0) ? _drawerGlideState.curW : 0;
       finishDrawerGlide(true);
-      const prevW = _lastWorkerW || _lastDrawerW || drawerDefaultW();
+      const prevW = midW || _lastWorkerW || _lastDrawerW || drawerDefaultW();
       const resizeSnap = captureDrawerResizeSnapshot(wdDrawer);
       const lockSnap = resizeSnap.lockSnap;
       const appEl = $("#app");
@@ -51482,8 +53052,9 @@
       if (nextW > prevW + 1) glided = runDesktopDrawerGlide({ kind: "widen", drawerEl: wdDrawer, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
       else if (nextW < prevW - 1) glided = runDesktopDrawerGlide({ kind: "narrow", drawerEl: wdDrawer, fromW: prevW, toW: nextW, lockSnap, resizeSnap });
       if (!glided && preStaged) clearPreStagedDesktopDrawer(appEl, preStaged);
+      if (!glided && _parkedSuperRows.length) scheduleUnparkSuperRows(viewScroller("collie"));
       if (curWdMode() === "screen" && !isLayoutGliding()) requestAnimationFrame(() => fitWdTerm());
-      if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 240, skipInitialApply: glided });
+      if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 300, skipInitialApply: glided });
     });
     wdPopoutBtn?.addEventListener("click", (e) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
@@ -51537,14 +53108,12 @@
         sendToTargetPane(wdPaneId, "keys", { keys: ["ctrl+c"] });
       });
     });
+    wdStopBtn?.addEventListener("click", () => {
+      const tgt = wdCloseTarget();
+      if (tgt) void closeLiveSession(tgt);
+    });
     if (wdMoreBtn && wdMoreMenu) {
       wdMoreBtn.addEventListener("click", () => {
-        // Freeze at the live anchored rect BEFORE the native popovertarget
-        // default action toggles the menu closed: the close state drops
-        // :popover-open (and, in older CSS, the anchor block) before the
-        // toggle-event handler runs, so a pin taken there could capture the
-        // snapped (0,0) origin. On an opening click the menu is still
-        // display:none and pinPopoverForClose self-skips.
         pinPopoverForClose(wdMoreMenu);
         if (typeof wdMoreMenu.showPopover === "function") return;
         const willOpen = !wdMoreMenu.classList.contains("is-open");
@@ -51608,6 +53177,11 @@
           sendToTargetPane(wdPaneId, "keys", { keys: ["ctrl+c"] });
           closeWdMoreMenu();
         }, { replaceText: true, labelEl: wdMpInterruptLabel });
+      });
+      wdMpStop?.addEventListener("click", () => {
+        const tgt = wdCloseTarget();
+        closeWdMoreMenu();
+        if (tgt) void closeLiveSession(tgt);
       });
     }
     wdTodoTriggerEl?.addEventListener("click", (e) => {
@@ -51823,27 +53397,10 @@
   let mdWorkerState = new Map();       // workerName -> "${paneId}|${label}|${status}"
   let _mdCurWorkerCandidates = null;
   function workerLinkStatus(w, a) {
-    if (w) {
-      if (w.ended) return (w.status === "error" || w.status === "failed") ? "error" : "ended";
-      const st = workerStatus(w) || w.status || "";
-      if (st === "error") return "error";
-      if (st === "retrying") return "retrying";
-      if (st === "blocked") return "blocked";
-      if (st === "working" || st === "starting" || st === "running") return "working";
-      if (st === "waiting") return "waiting";
-      if (st === "done") return "done";
-      return "idle";
-    }
-    if (a) {
-      const st = effectiveAgentStatus(a) || "";
-      if (st === "error") return "error";
-      if (st === "retrying") return "retrying";
-      if (st === "blocked") return "blocked";
-      if (st === "working" || st === "starting" || st === "running") return "working";
-      if (st === "waiting") return "waiting";
-      if (st === "done") return "done";
-      return "idle";
-    }
+    if (w && w.ended) return (w.status === "error" || w.status === "failed") ? "error" : "ended";
+    const st = w ? (workerStatus(w) || w.status || "") : (a ? (effectiveAgentStatus(a) || "") : "");
+    if (st === "error" || st === "retrying" || st === "blocked" || st === "waiting" || st === "done") return st;
+    if (st === "working" || st === "starting" || st === "running") return "working";
     return "idle";
   }
   function currentMdWorkerState() {
@@ -52031,9 +53588,6 @@
       if (k && typeof k.renderToString === "function") applyAll();
     }).catch(() => { mathHydrating = false; });
   }
-  // A bare link: ASCII URL characters up to whitespace, tags or non-ASCII text
-  // and punctuation, shown as its host and path, shortened ([name](url) is
-  // better still: the name shows).
   const URL_RE = /(?<![A-Za-z0-9_\/])https?:\/\/[^\x00-\x20<>\x7f-\uffff]+/g;
   const unesc = (s) => s.replace(/&(amp|lt|gt|quot|#39);/g, (m) => ({ "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" }[m]));
   const urlLabel = (u) => {
@@ -52244,9 +53798,6 @@
       return false;
     }
   }
-  // CommonMark ASCII punctuation characters that may be backslash-escaped.
-  // inline() runs on HTML-escaped text, so the five escaped entities are
-  // matched alongside the remaining 27 literal ASCII punctuation characters.
   const CM_ESC_ENTITY_RE = /^(?:&amp;|&lt;|&gt;|&quot;|&#39;)/;
   const CM_ESC_PUNCT_RE = /^[!#$%()*+,\-.\/:;=?@\[\\\]^_`{|}~]/;
   const isEscapedAt = (s, idx) => {
@@ -56258,7 +57809,16 @@
       }
       picker.click();
     });
-    picker.addEventListener("change", () => { add([...picker.files], "pick"); picker.value = ""; });
+    picker.addEventListener("change", () => {
+      add([...picker.files], "pick");
+      picker.value = "";
+      if (document.activeElement === picker) picker.blur?.();
+      reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
+    });
+    picker.addEventListener("cancel", () => {
+      if (document.activeElement === picker) picker.blur?.();
+      reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
+    });
     box.addEventListener("error", (e) => {
       const img = e.target;
       if (!img || img.tagName !== "IMG") return;
@@ -56362,14 +57922,6 @@
   // Images a Collie message points at (a screenshot a worker took) show
   // under it, so you need not open each one.
   const IMG_PATH = /(?:^|[\s(（`"'：:，、,;；>])((?:~|\/)[^\s`"'()（）<>，、,;；]*\.(?:png|jpe?g|gif|webp|svg))(?=$|[\s)）`"'，。、,;；!?！？])/gim;
-  // Segment-depth guard for automatic path extraction (#t16517/#t16518): a
-  // single-segment leading-slash token such as /icon.svg, /logo.png or
-  // /app.js is a root-relative WEB route (the embedded web app serves
-  // /icon.svg etc.), not a local disk file. A real absolute filesystem path
-  // has at least one directory segment (/tmp/a.png, /home/u/x.png,
-  // /data00/...); "~/name.ext" is home-relative and stays a local reference.
-  // Without this guard the auto gallery requested /api/file?path=/icon.svg,
-  // got 404 and left a broken "图片读不到" card under the message.
   function isLocalDiskPathToken(p) {
     const s = String(p || "").trim();
     if (!s) return false;
@@ -56533,10 +58085,6 @@
     return (parts.textHtml || "") + imgsHtml + (parts.videoHtml || "") + (parts.attHtml || "");
   }
 
-  // Safari on macOS fires compositionend before the confirming Enter keydown
-  // (WebKit bug 165004), so event.isComposing is already false. Track
-  // compositionend event.timeStamp and swallow plain Enter within 30ms
-  // (Math.abs also handles Safari's inverted timestamp ordering).
   function trackIME(el) {
     if (!el) return null;
     if (el._imeTracker) return el._imeTracker;
@@ -56580,6 +58128,7 @@
         onChange: (files) => {
           syncBtn();
           opts.onFilesChange?.(files);
+          if (opts.routerTyping) pulseSuperTyping({ hasDraft: !!String(input.value || "").trim(), uploading: hasUploading() });
         },
       });
     }
@@ -56627,7 +58176,15 @@
         else form.dispatchEvent(new Event("submit", { cancelable: true }));
       }, { passive: false });
     }
-    input.addEventListener("input", () => { growFn(input); syncBtn(); });
+    input.addEventListener("input", () => {
+      growFn(input); syncBtn();
+      if (opts.routerTyping) pulseSuperTyping({ hasDraft: !!String(input.value || "").trim(), uploading: hasUploading() });
+    });
+    if (opts.routerTyping) {
+      input.addEventListener("blur", () => {
+        if (!String(input.value || "").trim() && !hasUploading()) pulseSuperTyping({ hasDraft: false, uploading: false });
+      });
+    }
     input.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" || e.shiftKey) return;
       if (isIMEComposing(e, ime)) return;
@@ -56753,6 +58310,114 @@
     }
   });
 
+  const closingSessionKeys = new Set();
+  function removeClosedFromStateSlice(s, matchFn) {
+    if (!s) return s;
+    const agents = Array.isArray(s.agents) ? s.agents.filter((a) => !matchFn(a)) : [];
+    const shells = Array.isArray(s.shells) ? s.shells.filter((a) => !matchFn(a)) : [];
+    if (agents.length === (s.agents || []).length && shells.length === (s.shells || []).length) return s;
+    return { ...s, agents, shells };
+  }
+  async function closeLiveSession(opts = {}) {
+    const paneHint = String(opts.paneId || opts.pane?.pane_id || "").trim();
+    const v = opts.pane || (paneHint ? find(paneHint) : null) || null;
+    const workerHint = String(opts.worker || "").trim();
+    const byName = getWorkerLookup().byName;
+    const supW = opts.supW
+      || (v && !v.hub ? findWorkerForAgent(v) : null)
+      || (workerHint ? byName.get(workerHint) : null)
+      || null;
+    const managedWorker = !!(supW && !supW.ended && (!v || !v.hub));
+    const workerName = managedWorker ? (supW.name || workerHint) : "";
+    const wsId = String(v?.workspace_id || opts.workspaceId || (managedWorker ? (supW?.workspace_id || "") : "")).trim();
+    if (!managedWorker && !wsId) return false;
+    const key = managedWorker ? ("w:" + workerName) : ("ws:" + wsId);
+    if (closingSessionKeys.has(key)) return false;
+
+    const displayName = v
+      ? (v.is_agent ? title(v) : (v.workspace_label || wsId || base(tilde(v.cwd))))
+      : (workerDisplayName(supW) || workerName || wsId);
+    const confirmMsg = managedWorker
+      ? tx("worker.stopSessionConfirm", "停止任务「{name}」并关闭会话？里面的后台进程会被结束。", { name: displayName })
+      : tx("detail.closeWsConfirm", "关闭会话「{name}」？里面的后台进程会被结束。", { name: displayName });
+    if (!confirm(confirmMsg)) return false;
+
+    closingSessionKeys.add(key);
+    try {
+      if (managedWorker) {
+        await api("/api/super/stop", { method: "POST", body: { worker: workerName } });
+      } else {
+        await api(`/api/workspaces/${encodeURIComponent(wsId)}/close`, { method: "POST", body: {} });
+      }
+      const targetPaneId = v?.pane_id || paneHint || supW?.pane_id || "";
+      const matchClosed = (a) => {
+        if (!a) return false;
+        if (wsId && a.workspace_id && a.workspace_id === wsId) return true;
+        if (targetPaneId && a.pane_id && a.pane_id === targetPaneId) return true;
+        if (managedWorker && workerName && !a.hub && a.name === workerName) return true;
+        return false;
+      };
+      if (v?.hub && remote.has(v.hub)) {
+        const r = remote.get(v.hub);
+        if (r?.state) r.state = removeClosedFromStateSlice(r.state, matchClosed);
+        state = mergedState();
+      } else {
+        const nextLocal = removeClosedFromStateSlice(localState, matchClosed);
+        if (nextLocal !== localState) setLocalState(nextLocal);
+        state = removeClosedFromStateSlice(state, matchClosed);
+      }
+      if (managedWorker && workerName && Array.isArray(sup?.workers)) {
+        let changedSup = false;
+        const nextWorkers = sup.workers.map((x) => {
+          if (x && x.name === workerName && !x.ended) {
+            changedSup = true;
+            return { ...x, ended: true, stopped: true, status: "gone", pane_id: "", workspace_id: "" };
+          }
+          return x;
+        });
+        if (changedSup) {
+          sup = { ...sup, workers: nextWorkers };
+        }
+      }
+      if (targetPaneId) {
+        const seenMap = herdSeenMap();
+        const pk = "p:" + targetPaneId;
+        if (Object.prototype.hasOwnProperty.call(seenMap, pk)) {
+          delete seenMap[pk];
+          store.set(HERD_SEEN_STORE_KEY, seenMap);
+        }
+      }
+      renderSide();
+      if (managedWorker && view === "collie") renderSuper();
+      const drawerMatches = !!activeWorkerKey && (
+        (workerName && (activeWorkerKey === workerName || wdWorkerName === workerName)) ||
+        (targetPaneId && (activeWorkerKey === targetPaneId || wdPaneId === targetPaneId)) ||
+        (wsId && wdPaneId && !find(wdPaneId))
+      );
+      if (drawerMatches) {
+        closeWdMoreMenu({ immediate: true });
+        closeWorkerDrawer();
+      }
+      const detailMatches = view === "pane" && current && (
+        (targetPaneId && current === targetPaneId) ||
+        (wsId && !find(current))
+      );
+      if (detailMatches) {
+        if (store.get("last") === location.hash) store.set("last", "#/collie");
+        goBack(true);
+      }
+      toast(managedWorker
+        ? tx("worker.stoppedToast", "已停止任务「{name}」", { name: displayName })
+        : tx("detail.closedToast", "已关闭会话「{name}」", { name: displayName }));
+      return true;
+    } catch (err) {
+      toast(err.message, "attn");
+      return false;
+    } finally {
+      closingSessionKeys.delete(key);
+    }
+  }
+
   document.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-act]");
     const act = btn?.dataset.act;
@@ -56772,11 +58437,7 @@
         location.hash = "#/p/" + encodeURIComponent(r.pane_id);
       }
       if (act === "close" && v) {
-        if (!confirm(tx("detail.closeWsConfirm", "关闭工作区「{name}」？里面的进程会被结束。", { name: v.workspace_label || v.workspace_id }))) return;
-        await api(`/api/workspaces/${encodeURIComponent(v.workspace_id)}/close`, { method: "POST", body: {} });
-        state = { ...state, agents: state.agents.filter((a) => a.workspace_id !== v.workspace_id), shells: state.shells.filter((a) => a.workspace_id !== v.workspace_id) };
-        if (store.get("last") === location.hash) store.set("last", "#/collie");
-        goBack(true);
+        await closeLiveSession({ pane: v });
       }
       if (act === "router-open") {
         const p = paneOf(ROUTER);
@@ -56817,10 +58478,6 @@
         }
       }
       if (act === "login-retry") {
-        // #t17158 (root cause #t17154): reuse the existing router restart —
-        // RestartRouter closes the stuck login workspace and relaunches a fresh
-        // process that reads the latest on-disk token; global delegation covers
-        // both the live #live card and the historical #super-thread card.
         if (btn.dataset.busy === "1") return;
         btn.dataset.busy = "1";
         btn.disabled = true;
@@ -56836,7 +58493,7 @@
             renderRouterPendingBars();
             if (view === "collie") renderSuper();
           }).catch(() => {});
-          const retryCard = btn.closest(".ask, .ask-card");
+          const retryCard = btn.closest(".ask, .ask-card, .router-auth-note");
           if (retryCard) retryCard.dataset.loginRetried = "1";
         } catch (err) {
           toast(err.message, "attn");
@@ -56844,6 +58501,17 @@
           btn.dataset.busy = "";
           btn.disabled = false;
         }
+        return;
+      }
+      if (act === "open-engine-pop") {
+        onbOpenHeadPop();
+        return;
+      }
+      if (act === "copy-cli-cmd") {
+        const cmd = btn.dataset.cmd || "";
+        if (!cmd) return;
+        const ok = await copyText(cmd);
+        reportCopy(btn, ok);
         return;
       }
       if (act === "logout") {
@@ -56854,8 +58522,9 @@
       }
       if (act === "test-sound") playChime(true);
       if (act === "pause") {
-        const cur = (await api("/api/super/settings")).settings;
-        await api("/api/super/settings", { body: { settings: { ...cur, paused: !cur.paused } } });
+        const cur = ((await fetchSettingsCached()) || {}).settings || {};
+        const res = await api("/api/super/settings", { body: { settings: { ...cur, paused: !cur.paused } } });
+        cacheSettingsData(res, true);
         toast(cur.paused ? tx("collie.resumedToast", "已恢复投递") : tx("collie.pausedToast", "已暂停投递"));
       }
       if (act === "auto") location.hash = "#/auto";
@@ -57312,16 +58981,6 @@
     finally { go.disabled = false; go.textContent = shell ? tx("common.open", "打开") : tx("common.start", "启动"); }
   });
 
-  // ───────────────────────────── viewport (mobile keyboard)
-  // The app fills the visible area: its height shrinks above the keyboard, and
-  // it follows the visible area when the browser scrolls the page for it.
-  // Coalesce resize/scroll into one rAF, write non-inheriting height/--vtop on #app
-  // (deferring :root --vh until keyboard/FLIP settle), and keep strict read-before-write
-  // so keyboard animations never trigger full-tree recalcs or forced reflows.
-  // When mobile Safari reports a single discrete jump (>=100px, open or dismiss),
-  // run a compositor-only GPU FLIP (translate3d) on ONLY viewport-sized layers
-  // (composer bars + scroll container — never the multi-thousand-pixel #super-thread)
-  // without ever transitioning height or mutating scrollable overflow per frame.
   const KB_FLIP_MIN_DELTA = 100;
   const KB_FLIP_MAX_DELTA = 360;
   const KB_FLIP_MS = 240;
@@ -57345,7 +59004,9 @@
   let lastVH = "", lastVHNum = 0, lastVWNum = 0, lastVTop = "", setVHRAF = 0, setVHPinRAF = 0;
   let lastNarrow = null, lastFH = 0, lastBaseH = 0, lastSideLockH = "";
   var lastKI = -1, lastKT = -1, lastKbBottom = "", lastIsKbOpen = false;
-  var lastBlurAt = 0, kbBlurCheckTimer = 0, kbBlurResetTimer = 0, staleVVUntilNextFocus = false;
+  var lastBlurAt = 0, kbBlurCheckTimer = 0, kbBlurResetTimer = 0, kbBlurFollowupTimer = 0;
+  var kbUnfocusedHealTimer = 0, mobileReturnHealTimer1 = 0, mobileReturnHealTimer2 = 0;
+  var staleVVUntilNextFocus = false;
   let rootVHSyncTimer = 0, vvLastHeightTickAt = 0, vvLastShrankAt = 0, vvSettleTimer = 0, vvCapTimer = 0;
   function clearKbFlip(opts = {}) {
     if (kbFlipRAF && typeof cancelAnimationFrame === "function") {
@@ -57408,9 +59069,6 @@
       clearKbFlip({ flushVH: true });
       return;
     }
-    // When a scrolling chat viewport participates, drive composer + scroller in a single
-    // synchronized rAF translate3d glide (NO CSS transform transition on the scroller) so
-    // Blink/WebKit never expands the scroll container's cull rect to InfiniteIntRect (O(1) paint).
     if (kbFlipScroller) {
       let t0 = 0;
       const step = (now) => {
@@ -57599,10 +59257,28 @@
     return /Mac/i.test(plat) && mtp > 1;
   };
   const isTabletTouchLockEligible = () => isCoarsePrimary() || isIPadTouchDevice();
-  const isEditableFocused = () => {
-    const ae = document.activeElement;
-    return !!(ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT" || ae.isContentEditable || ae.matches?.("input, textarea, [contenteditable]")));
-  };
+  function isKeyboardEditableEl(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    const nonKbType = /^(file|checkbox|radio|button|submit|reset|image|range|color|hidden)$/i;
+    if (tag === "TEXTAREA") return !el.disabled && !el.readOnly;
+    if (tag === "INPUT") {
+      const type = String(el.type || el.getAttribute?.("type") || "text").trim();
+      return !nonKbType.test(type) && !el.disabled && !el.readOnly;
+    }
+    if (el.isContentEditable) return true;
+    if (typeof el.matches === "function") {
+      if (el.matches("textarea, [contenteditable]")) return !el.disabled && !el.readOnly;
+      if (el.matches("input")) {
+        const type = String(el.type || el.getAttribute?.("type") || "text").trim();
+        return !nonKbType.test(type) && !el.disabled && !el.readOnly;
+      }
+    }
+    return false;
+  }
+  function isEditableFocused() {
+    return isKeyboardEditableEl(document.activeElement);
+  }
   function applyWideKeyboardInsets(kbTop, kbInset) {
     for (const sel of [".main", "#v-collie", "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane"]) {
       const st = $(sel)?.style;
@@ -57611,8 +59287,103 @@
       if (st.getPropertyValue?.("--kb-inset") !== kbInset) st.setProperty("--kb-inset", kbInset);
     }
   }
+  function cancelUnfocusedViewportHeal() {
+    if (kbUnfocusedHealTimer) { clearTimeout(kbUnfocusedHealTimer); kbUnfocusedHealTimer = 0; }
+  }
+  function cancelMobileReturnHealTimers() {
+    if (mobileReturnHealTimer1) { clearTimeout(mobileReturnHealTimer1); mobileReturnHealTimer1 = 0; }
+    if (mobileReturnHealTimer2) { clearTimeout(mobileReturnHealTimer2); mobileReturnHealTimer2 = 0; }
+  }
+  function forceResetStuckViewport(opts = {}) {
+    if (isEditableFocused()) return false;
+    const appEl = $("#app");
+    const isN = narrow();
+    const v = window.visualViewport;
+    const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
+    const vvTop = v ? Math.max(0, Math.round(v.offsetTop || 0)) : 0;
+    const curScrollY = window.scrollY || 0;
+    const curScrollX = window.scrollX || 0;
+    const scheduleJumpSync = () => {
+      if (view !== "collie" || opts.skipJump) return;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => { if (view === "collie") updateSuperJump(); });
+      } else {
+        updateSuperJump();
+      }
+    };
+    if (isN) {
+      const winH = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+      const fhNow = winH || lastVHNum;
+      const appHeightNum = appEl?.style?.height ? parseFloat(appEl.style.height) : 0;
+      const vvStuck = vvH > 0 && fhNow > 0 && vvH < fhNow - 40;
+      const appStuck = fhNow > 0 && ((lastVHNum > 0 && lastVHNum < fhNow - 40) || (appHeightNum > 0 && appHeightNum < fhNow - 40));
+      const vtopStuck = !!(lastVTop && lastVTop !== "0px");
+      const wideInsetStuck = (lastKI > 0) || (lastKT > 0);
+      const kbBottomStuck = !!(lastKbBottom && lastKbBottom !== "0px");
+      const needsReset = !!(vvStuck || appStuck || vtopStuck || wideInsetStuck || kbBottomStuck || lastIsKbOpen || vvTop > 2);
+      if (!needsReset) return false;
+      if (isKbFlipActive()) clearKbFlip();
+      if (vvStuck || vvTop > 2) staleVVUntilNextFocus = true;
+      if (wideInsetStuck) {
+        lastKI = 0;
+        lastKT = 0;
+        applyWideKeyboardInsets("0px", "0px");
+      }
+      if (fhNow > 0) {
+        if (appEl?.style) {
+          appEl.style.height = fhNow + "px";
+          appEl.style.setProperty("--vtop", "0px");
+        }
+        lastVH = fhNow + "px";
+        lastVHNum = fhNow;
+        lastFH = fhNow;
+        lastVTop = "0px";
+        lastKbBottom = "0px";
+        syncMobileOverlayInsets("0px", "0px");
+        syncVHConsumers(lastVH);
+      }
+      if (lastIsKbOpen) {
+        lastIsKbOpen = false;
+        appEl?.classList?.remove?.("is-kb-open");
+      }
+      if (curScrollY > 0 || curScrollX > 0) {
+        try { window.scrollTo?.(0, 0); } catch {}
+      }
+      scheduleJumpSync();
+      return true;
+    }
+    const winH = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+    const mightBeStuck = (lastKI > 0) || (lastKT > 0) || lastIsKbOpen || (vvH > 0 && winH > 0 && vvH < winH - 40);
+    if (!mightBeStuck) return false;
+    const rawAppH = (appEl && !appEl.hidden && !appEl.style?.height && typeof appEl.clientHeight === "number" && appEl.clientHeight > 0)
+      ? Math.round(appEl.clientHeight) : 0;
+    const appHNow = rawAppH > 0 ? rawAppH : winH;
+    const vvStuck = vvH > 0 && appHNow > 0 && vvH < appHNow - 40;
+    if ((lastKI > 0) || (lastKT > 0) || vvStuck || lastIsKbOpen) {
+      if (vvStuck || vvTop > 2) staleVVUntilNextFocus = true;
+      lastKI = 0;
+      lastKT = 0;
+      applyWideKeyboardInsets("0px", "0px");
+      if (lastIsKbOpen) {
+        lastIsKbOpen = false;
+        appEl?.classList?.remove?.("is-kb-open");
+      }
+      if (curScrollY > 0) {
+        try { window.scrollTo?.(0, 0); } catch {}
+      }
+      scheduleJumpSync();
+      return true;
+    }
+    return false;
+  }
+  function scheduleUnfocusedViewportHeal(delayMs = 450) {
+    cancelUnfocusedViewportHeal();
+    kbUnfocusedHealTimer = setTimeout(() => {
+      kbUnfocusedHealTimer = 0;
+      if (!isEditableFocused()) forceResetStuckViewport();
+    }, delayMs);
+  }
   function resetWideKeyboardInsetsOnRoute() {
-    if (narrow()) return;
     if (isEditableFocused()) {
       const ae = document.activeElement;
       const aeView = ae?.closest?.(".view");
@@ -57621,6 +59392,10 @@
       } else {
         return;
       }
+    }
+    if (narrow()) {
+      forceResetStuckViewport({ skipJump: true });
+      return;
     }
     if ((lastKI > 0) || (lastKT > 0)) {
       staleVVUntilNextFocus = true;
@@ -57670,16 +59445,13 @@
     const st = el?.style;
     if (typeof st?.setProperty === "function" && st.getPropertyValue?.("--vh") !== v) st.setProperty("--vh", v);
   };
-  // --vh is registered as non-inheriting (@property inherits: false) so writing it on :root
-  // never cascades style recalculation across thousands of chat message nodes; mirror directly
-  // onto the handful of fixed overlays/sheets/composer textareas that read var(--vh).
   function syncVHConsumers(v) {
     if (!v) return;
     for (const sel of [
       "#super-input", "#input", "#x-input", "#wd-input",
       "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane",
       "#super-search", "#super-search-card", "#super-search-list",
-      "#login", "#quota-popover", "#collie-head-pop",
+      "#login", "#quota-popover", "#collie-head-pop", "#pending-list", "#super-pins-pop",
     ]) setVHProp($(sel), v);
     setVHProp(pickPop, v);
     setVHProp(dirPop, v);
@@ -57719,9 +59491,6 @@
       return;
     }
     rootVHSyncPending = false;
-    // On mobile (<=760px), mutating document.documentElement.style triggers a full-document
-    // style recalculation across thousands of chat nodes even for non-inheriting @property rules;
-    // mirror --vh directly onto the fixed overlay/composer consumers instead (0 :root writes).
     if (isN) {
       setRootVH(lastVH, { consumersOnly: true });
       return;
@@ -57782,14 +59551,6 @@
     const widthChanged = !!lastVH && lastVWNum > 0 && Math.abs(nextVWNum - lastVWNum) > 2;
     const modeChg = lastNarrow !== null && lastNarrow !== isN;
 
-    // On real iPadOS Safari/PWA (>760px), opening the soft keyboard may either:
-    //  (a) shrink layout viewport / window.innerHeight / #app.clientHeight alongside visualViewport.height, or
-    //  (b) keep #app at full screen height while visualViewport shrinks and/or pans (offsetTop > 0).
-    // Never size #app taller than the layout viewport (which causes iPadOS document focus-scroll & blank screen).
-    // Keep #app strictly at height: 100% (overflow: clip), pin ONLY .side / #side-full to --side-full-h so
-    // .side-foot/.sr-foot stay anchored behind the keyboard, and compute --kb-top / --kb-inset strictly from
-    // #app's rendered height (appH) so #v-collie & drawers always fit [offsetTop, offsetTop + visH] with 0
-    // double-shrink and 0 :root --vh writes across keyboard open/dismiss/settle.
     const rawAppH = (!isN && !modeChg && appEl && !appEl.hidden && !appEl.style?.height
       && typeof appEl.clientHeight === "number" && appEl.clientHeight > 0)
       ? Math.round(appEl.clientHeight)
@@ -57802,7 +59563,7 @@
     let effVHNum = nextVHNum;
     let effVTopNum = nextVTopNum;
     if (staleVVUntilNextFocus) {
-      const recovered = anyEditable || (isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20));
+      const recovered = anyEditable || ((isN ? (nextVHNum >= fh - 20) : (nextVHNum >= appH - 20)) && nextVTopNum <= 2);
       if (recovered) {
         staleVVUntilNextFocus = false;
       } else {
@@ -57840,12 +59601,12 @@
     const maxPan = !isN ? Math.max(0, appH - visH) : 0;
     const kt = (!isN && !zoomed) ? Math.min(effVTopNum, maxPan) : 0;
     let ki = (!isN && !zoomed) ? Math.max(0, appH - visH - kt) : 0;
-    // Post-blur shrink guard (iOS 26 Safari/PWA P0-0): once focus has left all
-    // editable fields, refuse any further increase in --kb-inset caused by
-    // transient Liquid Glass accessory-bar teardown glitches.
     if (!isN && !zoomed && !editable && lastBlurAt > 0 && lastKI > 0 && ki > lastKI) {
       ki = lastKI;
       visH = Math.max(visH, appH - kt - ki);
+    }
+    if (isN && !zoomed && !anyEditable && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
+      visH = Math.min(fh, lastVHNum);
     }
     const kbBottomNum = (isN && !zoomed) ? Math.max(0, fh - visH - effVTopNum) : 0;
     const nextKbBottom = kbBottomNum + "px";
@@ -57912,6 +59673,7 @@
     }
 
     // 2) Write phase (style mutations only; zero post-write layout reads).
+    const hadWideInsets = (lastKI > 0) || (lastKT > 0);
     if (vhChanged || widthChanged || modeChg) clearKbFlip({ deferPin: true });
     lastNarrow = isN; lastVWNum = nextVWNum; lastFH = fh; lastBaseH = nextBaseH; lastSideLockH = nextSideLockH; lastKI = ki; lastKT = kt;
     lastKbBottom = nextKbBottom;
@@ -57926,9 +59688,9 @@
     if (vtopChanged || curNarrowScrollY > 0) lastVTop = nextVTop;
 
     if (isN) {
-      if (modeChg) {
+      if (modeChg || hadWideInsets) {
         applyWideKeyboardInsets("0px", "0px");
-        applyWideBaseHeight("");
+        if (modeChg) applyWideBaseHeight("");
       }
       if (vhChanged || modeChg) {
         if (appEl?.style) appEl.style.height = nextVH;
@@ -57959,7 +59721,16 @@
       }
       if (modeChg || kbBottomChg) syncMobileOverlayInsets("0px", "0px");
       if (lockChg || modeChg || isInitial) applyWideBaseHeight(nextSideLockH);
-      if (kbChg || modeChg || isInitial) applyWideKeyboardInsets(kt + "px", ki + "px");
+      if (kbChg || modeChg || isInitial) {
+        applyWideKeyboardInsets(kt + "px", ki + "px");
+        if (hadWideInsets && ki === 0 && kt === 0 && view === "collie") {
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => { if (view === "collie") updateSuperJump(); });
+          } else {
+            updateSuperJump();
+          }
+        }
+      }
       const ov = hasWideRootVHOverlayOpen();
       if (isInitial || baseChg || modeChg || ov) {
         if (rootVHSyncTimer) { clearTimeout(rootVHSyncTimer); rootVHSyncTimer = 0; }
@@ -57977,6 +59748,14 @@
       }
     }
     if (kbFlipPlan) beginKbFlip(kbFlipPlan);
+
+    // Self-heal watchdog for unfocused stuck keyboard splits (e.g. focused input
+    // hidden/removed without focusout, interactive swipe dismiss, or delayed iOS vv bug).
+    if (!zoomed && !anyEditable && ((isN && fh - visH > 100) || (!isN && (ki > 40 || kt > 40)))) {
+      if (!kbBlurResetTimer) scheduleUnfocusedViewportHeal(600);
+    } else {
+      cancelUnfocusedViewportHeal();
+    }
 
     // 3) Post-layout pin phase (deferred to next clean frame; zero forced reflow).
     if (pinTargets.length || screenPinned || wdScreenPinned || (vhShrank && activeInline)) {
@@ -58018,22 +59797,38 @@
     }
   }
   function reconcileMobileViewportAfterReturn() {
-    if (!narrow() || isEditableFocused()) return;
-    if ((window.scrollY || 0) > 0 || (window.scrollX || 0) > 0) {
+    const opts = arguments[0] && typeof arguments[0] === "object" ? arguments[0] : null;
+    if (isEditableFocused()) return;
+    const healed = forceResetStuckViewport();
+    if (narrow() && ((window.scrollY || 0) > 0 || (window.scrollX || 0) > 0)) {
       try { window.scrollTo?.(0, 0); } catch {}
     }
     scheduleSetVH();
+    if (healed || opts?.afterExternalReturn) {
+      cancelMobileReturnHealTimers();
+      mobileReturnHealTimer1 = setTimeout(() => {
+        mobileReturnHealTimer1 = 0;
+        if (!isEditableFocused()) { forceResetStuckViewport(); scheduleSetVH(); }
+      }, 180);
+      mobileReturnHealTimer2 = setTimeout(() => {
+        mobileReturnHealTimer2 = 0;
+        if (!isEditableFocused()) { forceResetStuckViewport(); scheduleSetVH(); }
+      }, 450);
+    }
   }
   function cancelKbBlurWatchdogs() {
     if (kbBlurCheckTimer) { clearTimeout(kbBlurCheckTimer); kbBlurCheckTimer = 0; }
     if (kbBlurResetTimer) { clearTimeout(kbBlurResetTimer); kbBlurResetTimer = 0; }
+    if (kbBlurFollowupTimer) { clearTimeout(kbBlurFollowupTimer); kbBlurFollowupTimer = 0; }
   }
   document.addEventListener("focusin", (e) => {
     const t = e.target;
-    if (!t?.matches?.("input, textarea, [contenteditable]")) return;
+    if (!isKeyboardEditableEl(t)) return;
     lastBlurAt = 0;
     staleVVUntilNextFocus = false;
     cancelKbBlurWatchdogs();
+    cancelUnfocusedViewportHeal();
+    cancelMobileReturnHealTimers();
     if (activeJump && t.id !== "super-search-input") {
       cancelActiveJump();
     }
@@ -58042,61 +59837,58 @@
   }, true);
   document.addEventListener("focusout", (e) => {
     const t = e.target;
-    if (!t?.matches?.("input, textarea, [contenteditable]")) return;
+    if (!isKeyboardEditableEl(t)) return;
     lastBlurAt = performance.now();
     cancelKbBlurWatchdogs();
+    cancelUnfocusedViewportHeal();
     const runCheck = () => {
       kbBlurCheckTimer = 0;
       if (isEditableFocused()) return;
-      if (narrow()) reconcileMobileViewportAfterReturn();
-      else scheduleSetVH();
+      if (narrow()) {
+        if ((window.scrollY || 0) > 0 || (window.scrollX || 0) > 0) {
+          try { window.scrollTo?.(0, 0); } catch {}
+        }
+        scheduleSetVH();
+      } else {
+        scheduleSetVH();
+      }
     };
     const runForceReset = () => {
       kbBlurResetTimer = 0;
       if (isEditableFocused()) return;
-      if (narrow()) {
-        const fhNow = Math.round((typeof innerHeight === "number" && innerHeight > 0) ? innerHeight : lastVHNum);
-        if (fhNow > 0 && lastVHNum > 0 && lastVHNum < fhNow - 40) {
-          staleVVUntilNextFocus = true;
-          const appEl = $("#app");
-          if (appEl?.style) {
-            appEl.style.height = fhNow + "px";
-            appEl.style.setProperty("--vtop", "0px");
-          }
-          lastVH = fhNow + "px";
-          lastVHNum = fhNow;
-          lastVTop = "0px";
-          lastKbBottom = "0px";
-          syncMobileOverlayInsets("0px", "0px");
-          syncVHConsumers(lastVH);
-          if (lastIsKbOpen) {
-            lastIsKbOpen = false;
-            appEl?.classList?.remove?.("is-kb-open");
-          }
-        }
-        reconcileMobileViewportAfterReturn();
-        return;
-      }
-      if (lastKI > 0 || lastKT > 0) {
-        staleVVUntilNextFocus = true;
-        lastKI = 0;
-        lastKT = 0;
-        applyWideKeyboardInsets("0px", "0px");
-        if (lastIsKbOpen) {
-          lastIsKbOpen = false;
-          $("#app")?.classList?.remove?.("is-kb-open");
-        }
-        if ((window.scrollY || 0) > 0) {
-          try { window.scrollTo?.(0, 0); } catch {}
-        }
-      }
+      forceResetStuckViewport();
+      scheduleSetVH();
+    };
+    const runFollowupReset = () => {
+      kbBlurFollowupTimer = 0;
+      if (isEditableFocused()) return;
+      forceResetStuckViewport();
     };
     kbBlurCheckTimer = setTimeout(runCheck, narrow() ? 120 : 160);
     kbBlurResetTimer = setTimeout(runForceReset, 380);
+    kbBlurFollowupTimer = setTimeout(runFollowupReset, 750);
   }, true);
-  // CriOS-only document-level pull-to-refresh guard (P0-3): Chrome on iOS
-  // ignores CSS overscroll-behavior: none on WKWebView.scrollView, so downward
-  // drags on non-scrolling chrome or at scrollTop === 0 trigger page reload.
+  // Lightweight zero-reflow safety net: if iOS restored visualViewport.height
+  // silently without firing resize while no input is focused, heal on next tap.
+  document.addEventListener("touchend", () => {
+    if (isEditableFocused() || isKbFlipActive()) return;
+    const v = window.visualViewport;
+    if (narrow()) {
+      const fhNow = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+      const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
+      if (fhNow > 0 && lastVHNum > 0 && fhNow - lastVHNum > 100 && (!vvH || vvH >= fhNow - 20)) {
+        forceResetStuckViewport();
+        scheduleSetVH();
+      }
+    } else if (lastKI > 40 || lastKT > 40) {
+      const vvH = (v && typeof v.height === "number" && v.height > 0) ? Math.round(v.height) : 0;
+      const fhNow = (typeof innerHeight === "number" && innerHeight > 0) ? Math.round(innerHeight) : 0;
+      if (!vvH || (fhNow > 0 && vvH >= fhNow - 20)) {
+        forceResetStuckViewport();
+        scheduleSetVH();
+      }
+    }
+  }, { passive: true });
   if (isIOSCriOS()) {
     let criTouchX = 0, criTouchY = 0, criGuard = false, criScroller = null;
     const findVerticalScroller = (node) => {
@@ -58160,7 +59952,7 @@
     } else {
       syncSideOverlayMode();
       syncDrawerScrimsForViewport({ force: true });
-      reconcileMobileViewportAfterReturn();
+      reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
       scheduleSetVH();
     }
   });
@@ -58171,8 +59963,11 @@
   addEventListener("pageshow", () => {
     syncSideOverlayMode();
     syncDrawerScrimsForViewport({ force: true });
-    reconcileMobileViewportAfterReturn();
+    reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
     scheduleSetVH();
+  });
+  addEventListener("focus", () => {
+    if (!isEditableFocused()) reconcileMobileViewportAfterReturn({ afterExternalReturn: true });
   });
   setVH();
 
@@ -58298,6 +60093,10 @@
     const seqBeforeFetch = loginSeq;
     let stateSettled = false;
     let liveSt = null;
+    if (location.hash === "#/auto" || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/auto")) {
+      if (autoTab === "integrations") warmAutoIntegrations();
+      else if (autoTab === "settings") fetchSettingsCached().catch(() => null);
+    }
     const superP = api("/api/super").catch(() => null);
     loadAgentPlugins("").then((rec) => {
       if ((rec?.plugins || []).length) {
@@ -58395,9 +60194,6 @@
     }
   }
 
-  // On a computer that serves Collie at 127.0.0.1 (a node, or the hub's own
-  // machine), offer to switch there: Chrome installs and opens it as an app
-  // only on a secure origin, which the LAN address is not.
   async function offerLocalApp() {
     const local = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
     if (local || !matchMedia("(pointer: fine)").matches || store.get("local-app-off", false)) return;
@@ -58438,10 +60234,12 @@
       el._timersSig = "";
       el._inboxSig = "";
       el._intSig = "";
+      el._pluginsSig = "";
       el._settingsSig = "";
+      el._settingsPlgSig = "";
       el._devSig = "";
     };
-    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#np-plans-list", "#np-plans-groups", "#collie-threads-list"]) {
+    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#super-pins-pop", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#np-plans-list", "#np-plans-groups", "#collie-threads-list"]) {
       clearCache(sel);
     }
     $$("select").forEach((s) => { s._html = ""; });
@@ -58499,6 +60297,41 @@
       try { const tf = $("#tm-form"); if (tf) syncTimerForm(tf); } catch {}
     }
     try { window.__collieRefreshSearchLang?.(); } catch {}
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    const _scrollRevealTimers = new WeakMap();
+    let _userScrollIntentAt = 0;
+    let _scrollPointerDown = false;
+    const _markScrollIntent = () => {
+      _userScrollIntentAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    };
+    const _scrollKeys = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
+    document.addEventListener("wheel", _markScrollIntent, { capture: true, passive: true });
+    document.addEventListener("touchstart", _markScrollIntent, { capture: true, passive: true });
+    document.addEventListener("touchmove", _markScrollIntent, { capture: true, passive: true });
+    document.addEventListener("pointerdown", () => { _scrollPointerDown = true; _markScrollIntent(); }, { capture: true, passive: true });
+    document.addEventListener("pointerup", () => { _scrollPointerDown = false; }, { capture: true, passive: true });
+    document.addEventListener("pointercancel", () => { _scrollPointerDown = false; }, { capture: true, passive: true });
+    document.addEventListener("keydown", (ev) => {
+      if (ev && _scrollKeys.has(ev.key)) _markScrollIntent();
+    }, { capture: true, passive: true });
+    document.addEventListener("scroll", (ev) => {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now < programmaticScrollUntil) return;
+      if (typeof isLayoutGliding === "function" && isLayoutGliding()) return;
+      const el = ev && ev.target;
+      if (!el || el.nodeType !== 1 || !el.classList) return;
+      if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) return;
+      const active = el.classList.contains("is-scrolling");
+      if (!active && !_scrollPointerDown && (now - _userScrollIntentAt) > 1400) return;
+      if (!active) el.classList.add("is-scrolling");
+      const prev = _scrollRevealTimers.get(el);
+      if (prev) clearTimeout(prev);
+      _scrollRevealTimers.set(el, setTimeout(() => {
+        _scrollRevealTimers.delete(el);
+        el.classList.remove("is-scrolling");
+      }, 780));
+    }, { capture: true, passive: true });
   }
   window.CollieI18n?.onChange?.(() => refreshAllForLang());
   boot();

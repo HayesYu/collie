@@ -149,12 +149,12 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 	// clickable/quotable) while keeping earlier async cards e3 and e4 pending!
 	e4, _ := sp.Reply(mainThread, "问题 A：要不要升级依赖？", "", []string{"升", "不升"})
 	e5, _ := sp.Reply(mainThread, "问题 B：要不要顺手发版？", "", []string{"发版", "先不发"})
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID, e5.ID}) {
-		t.Fatalf("pending before plain reply to consecutive = %v", got)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{e5.ID, e4.ID, e3.ID}) {
+		t.Fatalf("pending before plain reply to consecutive = %v, want [%s %s %s]", got, e5.ID, e4.ID, e3.ID)
 	}
 	call("POST", "/api/super/say", map[string]any{"text": "先看下另一个仓库的报错"})
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID}) {
-		t.Fatalf("unquoted message must recede only immediate e5 and keep e3, e4 pending, got %v", got)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{e4.ID, e3.ID}) {
+		t.Fatalf("unquoted message must recede only immediate e5 and keep e4, e3 pending, got %v", got)
 	}
 	sp.mu.Lock()
 	if p := sp.findEntryLocked(e5.ID).Pick; p == nil || p.State != PickStateReceded {
@@ -164,8 +164,8 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 	sp.mu.Unlock()
 	// Explicitly clicking/quoting the receded e5 still settles e5 cleanly without touching e3/e4.
 	call("POST", "/api/super/say", map[string]any{"text": "先不发", "re": e5.ID})
-	if got := pendingIDs(t, call); !slices.Equal(got, []string{e3.ID, e4.ID}) {
-		t.Fatalf("quoting receded e5 should keep e3, e4 pending, got %v", got)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{e4.ID, e3.ID}) {
+		t.Fatalf("quoting receded e5 should keep e4, e3 pending, got %v", got)
 	}
 
 	// Quoting e3 many turns later resolves e3 (Rule ②).
@@ -437,28 +437,28 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 	}
 }
 
-func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
+func TestLaterPersistenceUnifiedSortCapAndCompatAlias(t *testing.T) {
 	t.Parallel()
 	sp, db, call := newPendingTestEnv(t)
 
-	// Validation: empty id -> 400; unknown or event/other-thread entry -> 404.
-	if rec := call("POST", "/api/super/pin", map[string]any{"id": "", "pinned": true}); rec.Code != 400 {
-		t.Fatalf("empty pin status = %d, want 400", rec.Code)
+	// Validation: empty id -> 400; unknown / event / user / other-thread entry -> 404.
+	if rec := call("POST", "/api/super/later", map[string]any{"id": "", "on": true}); rec.Code != 400 {
+		t.Fatalf("empty later status = %d, want 400", rec.Code)
 	}
-	if rec := call("POST", "/api/super/pin", map[string]any{"id": "e999", "pinned": true}); rec.Code != 404 {
-		t.Fatalf("unknown pin status = %d, want 404", rec.Code)
+	if rec := call("POST", "/api/super/later", map[string]any{"id": "e999", "on": true}); rec.Code != 404 {
+		t.Fatalf("unknown later status = %d, want 404", rec.Code)
 	}
 	sp.mu.Lock()
 	evEntry := sp.addEntryLocked("event", mainThread, "worker-a 完成了一轮", "worker-a", "done")
-	otherThread, _ := &Entry{ID: sp.st.nextID("e"), Role: "collie", Thread: "github:org/repo#1", Text: "other", At: time.Now()}, ""
+	otherThread := &Entry{ID: sp.st.nextID("e"), Role: "collie", Thread: "github:org/repo#1", Text: "other", At: time.Now()}
 	sp.st.Entries = append(sp.st.Entries, otherThread)
-	// Older than 7 days (30 days ago): unlike pending, pinned entries NEVER auto-expire.
-	oldEntry := &Entry{
+	// Older than 7 days: pinned bookmarks do NOT expire (unlike 24h active pending).
+	oldCollie := &Entry{
 		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
-		Text: "**长期架构约定**：见 [设计文档](https://example.com/arch) 第 3 节",
-		At:   time.Now().Add(-30 * 24 * time.Hour),
+		Text: "两周前的重点参考文档",
+		At:   time.Now().Add(-14 * 24 * time.Hour),
 	}
-	sp.st.Entries = append(sp.st.Entries, oldEntry)
+	sp.st.Entries = append(sp.st.Entries, oldCollie)
 	sp.changed()
 	sp.mu.Unlock()
 
@@ -469,12 +469,8 @@ func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
 		t.Fatalf("other-thread pin status = %d, want 404", rec.Code)
 	}
 
-	// User message with attachment metadata + Collie pending message.
-	sayRec := call("POST", "/api/super/say", map[string]any{
-		"text":   "先把线上监控面板地址记一下\n\n附件：\n/tmp/shot.png",
-		"kind":   "codex",
-		"effort": "high",
-	})
+	// Both human and Collie messages can be pinned cleanly.
+	sayRec := call("POST", "/api/super/say", map[string]any{"text": "我自己的备忘消息"})
 	if sayRec.Code != 200 {
 		t.Fatalf("say status = %d", sayRec.Code)
 	}
@@ -482,17 +478,39 @@ func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
 		Entry string `json:"entry"`
 	}
 	json.Unmarshal(sayRec.Body.Bytes(), &sayOut)
-	optEntry, _ := sp.Reply(mainThread, "要现在开启夜间归档吗？", "", []string{"开启", "暂缓"})
+	if rec := call("POST", "/api/super/pin", map[string]any{"id": sayOut.Entry, "pinned": true}); rec.Code != 200 {
+		t.Fatalf("user-message pin status = %d, want 200", rec.Code)
+	}
 
-	// Subscribe to SSE wakeup to confirm Pin broadcasts immediately.
+	// Create pending items (opt + check) plus pinnable Collie messages.
+	base := time.Now().Add(-30 * time.Minute)
+	optEntry, _ := sp.ReplyWithTopic(mainThread, "要现在开启夜间归档吗？", "", []string{"开启", "暂缓"}, false, nil, SourceMeta{}, false, "归档开关")
+	chkEntry, _ := sp.ReplyWithTopic(mainThread, "请确认测试证书已续签。", "", nil, true, nil, SourceMeta{}, false, "证书续签")
+	pinnedCollie, _ := sp.ReplyWithTopic(mainThread, "**架构结论**：见 [设计文档](https://example.com/arch) 第 3 节", "", nil, false, nil, SourceMeta{}, false, "架构设计")
+	fileOnlyCollie, _ := sp.ReplyFiles(mainThread, "", "", nil, false, []string{"/tmp/demo/perf-report.pdf"})
+	sp.mu.Lock()
+	optEntry.At = base
+	chkEntry.At = base.Add(5 * time.Minute)
+	pinnedCollie.At = base.Add(10 * time.Minute)
+	fileOnlyCollie.At = base.Add(15 * time.Minute)
+	sp.mu.Unlock()
+
 	ch, unsub := sp.subscribe()
 	defer unsub()
 
-	// Pin oldEntry, then user sayOut.Entry, then optEntry; repeat oldEntry to verify idempotency & order stability.
-	for _, id := range []string{oldEntry.ID, sayOut.Entry, optEntry.ID, oldEntry.ID} {
-		if rec := call("POST", "/api/super/pin", map[string]any{"id": id, "pinned": true}); rec.Code != 200 {
-			t.Fatalf("pin %s status = %d: %s", id, rec.Code, rec.Body.String())
-		}
+	// Pin via primary POST /api/super/pin and compat alias POST /api/super/later.
+	if rec := call("POST", "/api/super/pin", map[string]any{"id": pinnedCollie.ID, "pinned": true}); rec.Code != 200 {
+		t.Fatalf("pin status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("POST", "/api/super/later", map[string]any{"id": fileOnlyCollie.ID, "on": true}); rec.Code != 200 {
+		t.Fatalf("compat later alias status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := call("POST", "/api/super/pin", map[string]any{"id": oldCollie.ID, "pinned": true}); rec.Code != 200 {
+		t.Fatalf("pin old status = %d", rec.Code)
+	}
+	// Idempotent repeat call keeps no duplicates.
+	if rec := call("POST", "/api/super/pin", map[string]any{"id": pinnedCollie.ID, "pinned": true}); rec.Code != 200 {
+		t.Fatalf("repeat pin status = %d", rec.Code)
 	}
 	select {
 	case <-ch:
@@ -513,30 +531,45 @@ func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
 	}
 
 	snap := getSnap(call)
-	gotPinIDs := []string{}
+	gotPendIDs := make([]string, 0, len(snap.Pending))
+	gotPendKinds := make([]string, 0, len(snap.Pending))
+	for _, p := range snap.Pending {
+		gotPendIDs = append(gotPendIDs, p.ID)
+		gotPendKinds = append(gotPendKinds, p.Kind)
+	}
+	// Pending MUST contain ONLY opt + check; pinned messages NEVER mix into Pending!
+	wantPendIDs := []string{optEntry.ID, chkEntry.ID}
+	wantPendKinds := []string{"opt", "check"}
+	if !slices.Equal(gotPendIDs, wantPendIDs) || !slices.Equal(gotPendKinds, wantPendKinds) {
+		t.Fatalf("pending = ids:%v kinds:%v, want ids:%v kinds:%v", gotPendIDs, gotPendKinds, wantPendIDs, wantPendKinds)
+	}
+	// Pinned contains all 4 pinned messages (newest-pinned-first), including >7d oldCollie and user message.
+	gotPinByID := map[string]PinnedItem{}
 	for _, p := range snap.Pinned {
-		gotPinIDs = append(gotPinIDs, p.ID)
+		gotPinByID[p.ID] = p
 	}
-	wantOrder := []string{oldEntry.ID, sayOut.Entry, optEntry.ID}
-	if !slices.Equal(gotPinIDs, wantOrder) {
-		t.Fatalf("pinned order = %v, want %v", gotPinIDs, wantOrder)
+	if len(snap.Pinned) != 4 || snap.Pinned[0].ID != oldCollie.ID {
+		t.Fatalf("pinned = %+v, want 4 items starting with %s", snap.Pinned, oldCollie.ID)
 	}
-	if snap.Pinned[0].Role != "collie" || snap.Pinned[0].Summary != "长期架构约定：见 设计文档 第 3 节" {
-		t.Fatalf("pinned[0] = %+v", snap.Pinned[0])
+	if gotPinByID[fileOnlyCollie.ID].Summary != "perf-report.pdf" {
+		t.Fatalf("file-card pin summary = %q, want perf-report.pdf", gotPinByID[fileOnlyCollie.ID].Summary)
 	}
-	if snap.Pinned[1].Role != "user" || snap.Pinned[1].Summary != "先把线上监控面板地址记一下 📎" {
-		t.Fatalf("pinned[1] (user summary) = %+v", snap.Pinned[1])
-	}
-
-	// Dismissing optEntry removes it from Pending, while keeping it in Pinned!
-	call("POST", "/api/super/dismiss", map[string]any{"id": optEntry.ID})
-	snap = getSnap(call)
-	if len(snap.Pending) != 0 || len(snap.Pinned) != 3 {
-		t.Fatalf("after dismiss: pending=%d pinned=%d, want 0 and 3", len(snap.Pending), len(snap.Pinned))
+	if gotPinByID[pinnedCollie.ID].Summary != "架构结论：见 设计文档 第 3 节" || gotPinByID[pinnedCollie.ID].Topic != "架构设计" {
+		t.Fatalf("pinnedCollie item = %+v", gotPinByID[pinnedCollie.ID])
 	}
 
-	// Push 620 newer events and flush so oldEntry & sayOut.Entry fall out of in-memory st.Entries (trimmed to 600),
-	// then reload from SQLite herd.db to verify restart recovery + SQLite fallback lookup!
+	// Dismissing pending and quoted follow-up MUST NOT clear pinned items.
+	call("POST", "/api/super/dismiss", map[string]any{"id": fileOnlyCollie.ID})
+	if rec := call("POST", "/api/super/say", map[string]any{"text": "关于架构文档第 3 节补充一下", "re": pinnedCollie.ID}); rec.Code != 200 {
+		t.Fatalf("quoted follow-up status = %d", rec.Code)
+	}
+	snapAfter := getSnap(call)
+	if len(snapAfter.Pinned) != 4 {
+		t.Fatalf("dismiss/quote must not drop pinned items, got %d", len(snapAfter.Pinned))
+	}
+
+	// Push 620 newer events and flush so optEntry, chkEntry, and pinned items fall out of
+	// in-memory st.Entries (trimmed to 600), then reload from SQLite herd.db.
 	for i := 0; i < 620; i++ {
 		sp.mu.Lock()
 		sp.addEntryLocked("event", mainThread, fmt.Sprintf("worker-%d 完成了一轮", i), "w", "done")
@@ -549,8 +582,8 @@ func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range reloaded.Entries {
-		if e.ID == oldEntry.ID {
-			t.Fatal("expected oldEntry to be trimmed out of in-memory working window")
+		if e.ID == fileOnlyCollie.ID {
+			t.Fatal("expected fileOnlyCollie to be trimmed out of in-memory working window")
 		}
 	}
 	srv2 := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
@@ -558,26 +591,28 @@ func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
 	srv2.sup = sp2
 
 	snap2 := srv2.superState(t.Context())
-	gotPinIDs2 := []string{}
-	for _, p := range snap2.Pinned {
-		gotPinIDs2 = append(gotPinIDs2, p.ID)
+	gotIDs2 := []string{}
+	for _, p := range snap2.Pending {
+		gotIDs2 = append(gotIDs2, p.ID)
 	}
-	if !slices.Equal(gotPinIDs2, wantOrder) {
-		t.Fatalf("reloaded + SQLite fallback pinned = %v, want %v", gotPinIDs2, wantOrder)
+	if !slices.Equal(gotIDs2, []string{optEntry.ID, chkEntry.ID}) {
+		t.Fatalf("reloaded + SQLite fallback pending = %v, want [%s %s]", gotIDs2, optEntry.ID, chkEntry.ID)
+	}
+	if len(snap2.Pinned) != 4 {
+		t.Fatalf("reloaded + SQLite fallback pinned = %d, want 4", len(snap2.Pinned))
 	}
 
-	// Unpinning is idempotent (calling pinned:false twice succeeds and removes item).
+	// Unpinning via primary and compat alias is idempotent.
 	for range 2 {
-		if err := sp2.Pin(sayOut.Entry, false); err != nil {
+		if err := sp2.Pin(fileOnlyCollie.ID, false); err != nil {
 			t.Fatalf("unpin err = %v", err)
 		}
+		if err := sp2.Later(fileOnlyCollie.ID, false); err != nil {
+			t.Fatalf("unlater compat err = %v", err)
+		}
 	}
-	snap3 := srv2.superState(t.Context())
-	if len(snap3.Pinned) != 2 || snap3.Pinned[0].ID != oldEntry.ID || snap3.Pinned[1].ID != optEntry.ID {
-		t.Fatalf("after unpin = %+v", snap3.Pinned)
-	}
-
-	// Verify maxPinned (200) cap keeps the newest 200 pins in order.
+	// Verify maxPinned (200) cap keeps the newest 200 items.
+	sp2.DismissAll(mainThread, nil)
 	var tailWant []string
 	for i := 0; i < maxPinned+5; i++ {
 		e, _ := sp2.Reply(mainThread, fmt.Sprintf("pin-cap-%d", i), "", nil)
@@ -591,8 +626,484 @@ func TestPinPersistenceIdempotencyBeyondWindowAndCap(t *testing.T) {
 	if len(snapCap.Pinned) != maxPinned {
 		t.Fatalf("pinned cap len = %d, want %d", len(snapCap.Pinned), maxPinned)
 	}
-	if snapCap.Pinned[0].ID != tailWant[0] || snapCap.Pinned[maxPinned-1].ID != tailWant[maxPinned-1] {
+	if len(snapCap.Pending) != 0 {
+		t.Fatalf("pinned items must never enter pending, got %d", len(snapCap.Pending))
+	}
+	// Newest-first ordering: snapCap.Pinned[0] is newest (tailWant[maxPinned-1]), last is tailWant[0].
+	if snapCap.Pinned[0].ID != tailWant[maxPinned-1] || snapCap.Pinned[maxPinned-1].ID != tailWant[0] {
 		t.Fatalf("pinned cap bounds = [%s .. %s], want [%s .. %s]",
-			snapCap.Pinned[0].ID, snapCap.Pinned[maxPinned-1].ID, tailWant[0], tailWant[maxPinned-1])
+			snapCap.Pinned[0].ID, snapCap.Pinned[maxPinned-1].ID, tailWant[maxPinned-1], tailWant[0])
+	}
+}
+
+func TestLegacyLaterOneTimeMigrationToPinned(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Now()
+	st := defaultState(dir)
+	add := func(e *Entry) *Entry {
+		e.ID = st.nextID("e")
+		e.Thread = mainThread
+		st.Entries = append(st.Entries, e)
+		return e
+	}
+	openOpt := add(&Entry{
+		Role: "collie", Text: "尚未拍板的选项", Options: []string{"推进", "暂缓"}, At: now.Add(-3 * time.Hour),
+	})
+	userMsg := add(&Entry{
+		Role: "user", Text: "人类发的消息", At: now.Add(-2 * time.Hour),
+	})
+	oldCollie := add(&Entry{
+		Role: "collie", Text: "十天前标记的旧报告", At: now.Add(-10 * 24 * time.Hour),
+	})
+	freshCollie := add(&Entry{
+		Role: "collie", Text: "两天前标记的重点结论", At: now.Add(-48 * time.Hour),
+	})
+
+	if err := saveState(db, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate DB upgrading from v0.3.36 dev-239a1d1: kv.pinned has userMsg, kv.later has oldCollie + freshCollie.
+	existingPinned, _ := json.Marshal([]string{userMsg.ID})
+	legacyLater, _ := json.Marshal([]string{oldCollie.ID, freshCollie.ID, userMsg.ID})
+	if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('pinned',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(existingPinned)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('later',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(legacyLater)); err != nil {
+		t.Fatal(err)
+	}
+
+	// First load losslessly merges kv.later into st.Pinned (deduped) and removes kv.later.
+	migrated, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(migrated.Pinned, []string{userMsg.ID, oldCollie.ID, freshCollie.ID}) {
+		t.Fatalf("migrated.Pinned = %v, want [%s %s %s]", migrated.Pinned, userMsg.ID, oldCollie.ID, freshCollie.ID)
+	}
+
+	srv := &Server{token: "tok", home: dir, web: fstest.MapFS{}}
+	sp := &Super{s: srv, db: db, dir: dir, st: migrated, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+	snap := srv.superState(t.Context())
+	// Pending has ONLY openOpt; all 3 migrated items live cleanly in snap.Pinned!
+	if len(snap.Pending) != 1 || snap.Pending[0].ID != openOpt.ID || snap.Pending[0].Kind != "opt" {
+		t.Fatalf("post-migration pending = %+v, want [opt:%s]", snap.Pending, openOpt.ID)
+	}
+	if len(snap.Pinned) != 3 {
+		t.Fatalf("post-migration pinned = %+v, want 3 items", snap.Pinned)
+	}
+
+	// Unpinning freshCollie and reloading must NOT re-migrate deleted kv.later.
+	if err := sp.Pin(freshCollie.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	reloaded2, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(reloaded2.Pinned, freshCollie.ID) {
+		t.Fatalf("deleted kv.later must not re-migrate after unpin: reloaded2.Pinned=%v", reloaded2.Pinned)
+	}
+}
+
+func TestPendingBeyond600WindowP1PersistenceAndExpiry(t *testing.T) {
+	t.Parallel()
+	sp, db, call := newPendingTestEnv(t)
+
+	now := time.Now()
+	optOld, _ := sp.ReplyWithTopic(mainThread, "跨 600 条窗口的 24h 内拍板卡", "", []string{"执行", "延后"}, false, nil, SourceMeta{}, false, "窗口外拍板")
+	chkOld, _ := sp.ReplyWithTopic(mainThread, "跨 600 条窗口的线下待办", "", nil, true, nil, SourceMeta{}, false, "窗口外待办")
+	optChain, _ := sp.Reply(mainThread, "会被回复链关闭的拍板卡", "", []string{"继续", "停止"})
+	optChainFollow, _ := sp.Reply(mainThread, "补充说明：按方案一即可。", optChain.ID, nil)
+	optStale26h, _ := sp.Reply(mainThread, "超过 24 小时的陈旧拍板卡", "", []string{"推进", "忽略"})
+	expiredOpt, _ := sp.Reply(mainThread, "超过七天的拍板卡", "", []string{"是", "否"})
+
+	// Resolve optChain via reply chain before pushing 650 entries.
+	if rec := call("POST", "/api/super/say", map[string]any{"text": "按方案一推进", "re": optChainFollow.ID}); rec.Code != 200 {
+		t.Fatalf("reply-chain resolve status = %d", rec.Code)
+	}
+	// Also create a recent (<24h) opt card directly replied to in SQLite, then intentionally
+	// force its ID into kv.pending_ids to verify loadState prunes already-replied SQLite cards!
+	optDirectReplied, _ := sp.Reply(mainThread, "已回复但残留 pending_ids 的拍板卡", "", []string{"好", "不用"})
+	if rec := call("POST", "/api/super/say", map[string]any{"text": "已按方案处理", "re": optDirectReplied.ID}); rec.Code != 200 {
+		t.Fatalf("direct reply resolve status = %d", rec.Code)
+	}
+
+	sp.mu.Lock()
+	optOld.At = now.Add(-18 * time.Hour)
+	chkOld.At = now.Add(-12 * time.Hour)
+	optDirectReplied.At = now.Add(-6 * time.Hour)
+	optStale26h.At = now.Add(-26 * time.Hour)
+	expiredOpt.At = now.Add(-8 * 24 * time.Hour)
+	// Intentionally re-inject optDirectReplied & optStale26h into PendingIDs to simulate dirty pre-fix DB.
+	sp.trackPendingLocked(optDirectReplied.ID)
+	sp.trackPendingLocked(optStale26h.ID)
+	sp.changed()
+	sp.mu.Unlock()
+
+	// Push 650 newer entries so ALL cards above fall past the 600-entry memory window.
+	for i := 0; i < 650; i++ {
+		sp.mu.Lock()
+		sp.addEntryLocked("event", mainThread, fmt.Sprintf("bg-event-%d", i), "w", "done")
+		sp.mu.Unlock()
+	}
+	sp.flush()
+
+	// Simulate Hub restart from SQLite.
+	reloaded, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range reloaded.Entries {
+		if e.ID == optOld.ID || e.ID == chkOld.ID || e.ID == optChain.ID || e.ID == optDirectReplied.ID {
+			t.Fatalf("expected %s to be trimmed beyond 600-entry memory window", e.ID)
+		}
+	}
+	if slices.Contains(reloaded.PendingIDs, optStale26h.ID) || slices.Contains(reloaded.PendingIDs, optDirectReplied.ID) || slices.Contains(reloaded.PendingIDs, expiredOpt.ID) {
+		t.Fatalf("loadState must prune >24h and SQLite-replied ids from PendingIDs, got %v", reloaded.PendingIDs)
+	}
+	srv2 := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
+	sp2 := &Super{s: srv2, db: db, dir: sp.dir, st: reloaded, subs: map[chan struct{}]bool{}}
+	srv2.sup = sp2
+	mux2 := http.NewServeMux()
+	srv2.superRoutes(mux2)
+	call2 := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rd *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		} else {
+			rd = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("Authorization", "Bearer test-tok")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux2.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Only <24h unanswered optOld (opt) and chkOld (check) remain; >24h optStale26h & expiredOpt faded,
+	// and optChain / optDirectReplied did NOT resurrect after rolling off the 600-entry window!
+	snap := srv2.superState(t.Context())
+	if len(snap.Pending) != 2 ||
+		snap.Pending[0].ID != optOld.ID || snap.Pending[0].Kind != "opt" || snap.Pending[0].Topic != "窗口外拍板" ||
+		snap.Pending[1].ID != chkOld.ID || snap.Pending[1].Kind != "check" || snap.Pending[1].Topic != "窗口外待办" {
+		t.Fatalf("off-window pending after reload = %+v, want [opt:%s, check:%s]", snap.Pending, optOld.ID, chkOld.ID)
+	}
+
+	// Tapping an option on off-window optOld settles it durably in SQLite (survives restart).
+	if rec := call2("POST", "/api/super/say", map[string]any{"text": "执行", "re": optOld.ID, "pick": true}); rec.Code != 200 {
+		t.Fatalf("pick off-window opt status = %d: %s", rec.Code, rec.Body.String())
+	}
+	// Dismissing off-window chkOld settles it durably too.
+	if rec := call2("POST", "/api/super/dismiss", map[string]any{"id": chkOld.ID}); rec.Code != 200 {
+		t.Fatalf("dismiss off-window check status = %d", rec.Code)
+	}
+	sp2.flush()
+
+	reloaded3, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv3 := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
+	sp3 := &Super{s: srv3, db: db, dir: sp.dir, st: reloaded3, subs: map[chan struct{}]bool{}}
+	srv3.sup = sp3
+	if snap3 := srv3.superState(t.Context()); len(snap3.Pending) != 0 {
+		t.Fatalf("pending after resolving off-window items = %+v, want empty", snap3.Pending)
+	}
+	persistedOpt := loadEntryByID(db, optOld.ID)
+	if persistedOpt == nil || persistedOpt.Pick == nil || persistedOpt.Pick.State != "picked" || persistedOpt.Pick.Text != "执行" {
+		t.Fatalf("off-window picked entry not durably updated in SQLite: %+v", persistedOpt)
+	}
+
+	// Verify one-time bootstrap recovers ONLY <24h unanswered off-window --opt when kv.pending_ids is absent
+	// (never resurrecting >24h stale or SQLite-replied historical cards!).
+	optBoot, _ := sp3.Reply(mainThread, "升级前已掉出 600 窗口的 24h 内待办", "", []string{"保留", "关闭"})
+	for i := 0; i < 620; i++ {
+		sp3.mu.Lock()
+		sp3.addEntryLocked("event", mainThread, fmt.Sprintf("boot-ev-%d", i), "w", "done")
+		sp3.mu.Unlock()
+	}
+	sp3.flush()
+	if _, err := db.Exec(`DELETE FROM kv WHERE k = 'pending_ids'`); err != nil {
+		t.Fatal(err)
+	}
+	reloadedBoot, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvBoot := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
+	spBoot := &Super{s: srvBoot, db: db, dir: sp.dir, st: reloadedBoot, subs: map[chan struct{}]bool{}}
+	srvBoot.sup = spBoot
+	snapBoot := srvBoot.superState(t.Context())
+	if len(snapBoot.Pending) != 1 || snapBoot.Pending[0].ID != optBoot.ID {
+		t.Fatalf("bootstrap off-window pending = %+v, want [%s]", snapBoot.Pending, optBoot.ID)
+	}
+}
+
+func TestBriefingFormatAndStaleFollow24hTo7d(t *testing.T) {
+	t.Parallel()
+	// 1) formatPendingSignalLine reports opt/check pending cards concisely.
+	if got := formatPendingSignalLine([]PendingItem{{ID: "e1", Kind: "opt"}}); !strings.Contains(got, "待拍板/待确认卡片（1 项：e1）") {
+		t.Fatalf("opt-only signal line = %q", got)
+	}
+	both := formatPendingSignalLine([]PendingItem{{ID: "e1", Kind: "opt"}, {ID: "e2", Kind: "check"}})
+	if !strings.Contains(both, "待拍板/待确认卡片（2 项：e1、e2）") {
+		t.Fatalf("opt+check signal line = %q", both)
+	}
+
+	// 2) evalStaleFollowGate skips pinned items, while still catching 24h..7d unanswered --opt
+	//    cards even though active UI pending (24h TTL) has already faded them out.
+	sp, _, _ := newPendingTestEnv(t)
+	now := time.Now()
+	pinnedOld, _ := sp.Reply(mainThread, "两天前钉住的长报告", "", nil)
+	sp.mu.Lock()
+	pinnedOld.At = now.Add(-36 * time.Hour)
+	sp.mu.Unlock()
+	if err := sp.Pin(pinnedOld.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	sig := sp.evalStaleFollowGate(now)
+	if sig.Fired {
+		t.Fatalf("stale-follow must skip >24h pinned items, got fired=%v summary=%v", sig.Fired, sig.Summary)
+	}
+
+	opt36h, _ := sp.Reply(mainThread, "36 小时前的未拍板决定", "", []string{"上线", "推迟"})
+	sp.mu.Lock()
+	opt36h.At = now.Add(-36 * time.Hour)
+	activeNow := sp.pendingForThreadLocked(mainThread, now)
+	sp.mu.Unlock()
+	if len(activeNow) != 0 {
+		t.Fatalf("36h opt must auto-fade out of active 24h pending, got %+v", activeNow)
+	}
+	sig2 := sp.evalStaleFollowGate(now)
+	if !sig2.Fired {
+		t.Fatalf("stale-follow gate should still catch 36h unanswered opt, got %+v", sig2)
+	}
+}
+
+func TestReversibleApplyRecommendedAndCheck24hFadeout(t *testing.T) {
+	t.Parallel()
+	// 1) CLI parseReply --reversible flag (default omitted/false; true when passed).
+	bodyDef, err := parseReply([]string{"--opt", "继续", "--opt", "暂停", "默认不可批处理"}, nil, true)
+	if err != nil {
+		t.Fatalf("parseReply default: %v", err)
+	}
+	if _, has := bodyDef["reversible"]; has {
+		t.Fatalf("default parseReply must omit reversible, got %+v", bodyDef)
+	}
+	bodyRev, err := parseReply([]string{"去重阈值定 0.85？", "--opt", "0.85", "--opt", "0.9", "--reversible"}, nil, true)
+	if err != nil {
+		t.Fatalf("parseReply --reversible: %v", err)
+	}
+	if rev, ok := bodyRev["reversible"].(bool); !ok || !rev {
+		t.Fatalf("parseReply --reversible = %+v, want reversible=true", bodyRev)
+	}
+
+	// 2) End-to-end HTTP API + SQLite persistence + cost priority + batch hard-rejection + 24h check fadeout.
+	sp, db, call := newPendingTestEnv(t)
+	now := time.Now()
+
+	// Create: irreversible opt, 2 reversible opts, 1 fresh check (6h), 1 stale check (25h), 1 later (48h).
+	rIrrev := call("POST", "/api/super/reply", map[string]any{
+		"text": "正式发版合并上线？", "topic": "正式发版", "options": []string{"上线", "再等等"},
+	})
+	if rIrrev.Code != 200 {
+		t.Fatalf("reply irrev = %d: %s", rIrrev.Code, rIrrev.Body.String())
+	}
+	var irrevResp struct{ Entry string }
+	_ = json.Unmarshal(rIrrev.Body.Bytes(), &irrevResp)
+
+	rRev1 := call("POST", "/api/super/reply", map[string]any{
+		"text": "去重阈值定 0.85 还是 0.9？", "topic": "语料去重", "options": []string{"0.85", "0.9"}, "reversible": true,
+	})
+	if rRev1.Code != 200 {
+		t.Fatalf("reply rev1 = %d: %s", rRev1.Code, rRev1.Body.String())
+	}
+	var rev1Resp struct{ Entry string }
+	_ = json.Unmarshal(rRev1.Body.Bytes(), &rev1Resp)
+
+	rRev2 := call("POST", "/api/super/reply", map[string]any{
+		"text": "清理已合并的旧分支？", "topic": "分支维护", "options": []string{"清理", "保留"}, "reversible": true,
+	})
+	if rRev2.Code != 200 {
+		t.Fatalf("reply rev2 = %d: %s", rRev2.Code, rRev2.Body.String())
+	}
+	var rev2Resp struct{ Entry string }
+	_ = json.Unmarshal(rRev2.Body.Bytes(), &rev2Resp)
+
+	chkFresh, _ := sp.Reply(mainThread, "6 小时前的待办确认", "", nil, true)
+	chkStale, _ := sp.Reply(mainThread, "25 小时前的过期 check 待办", "", nil, true)
+	pinnedEnt, _ := sp.Reply(mainThread, "48 小时前钉住的报告", "", nil)
+	if err := sp.Pin(pinnedEnt.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	// Quota switch card must NEVER be eligible for batch apply-recommended.
+	sp.mu.Lock()
+	swEnt := &Entry{
+		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread, Text: "配额切引擎", At: now,
+		Options: []string{"切到 Claude"}, Reversible: true,
+		SwitchOptions: []RouterSwitchOption{{Label: "切到 Claude", Kind: "claude"}},
+	}
+	sp.st.Entries = append(sp.st.Entries, swEnt)
+	sp.trackPendingLocked(swEnt.ID)
+	for _, e := range sp.st.Entries {
+		switch e.ID {
+		case chkFresh.ID:
+			e.At = now.Add(-6 * time.Hour)
+		case chkStale.ID:
+			e.At = now.Add(-25 * time.Hour)
+		case pinnedEnt.ID:
+			e.At = now.Add(-48 * time.Hour)
+		}
+	}
+	sp.changed()
+	sp.mu.Unlock()
+	sp.flush()
+
+	// Verify /api/super pending:
+	// - chkStale (>24h) faded out of pending, but remains in entries!
+	// - pinnedEnt stays in snap.Pinned and NEVER enters snap.Pending!
+	// - Priority: non-reversible opt (swEnt, irrevResp) > reversible opt (rev2, rev1) > check (chkFresh).
+	// - Reversible flag propagated accurately (true only on rev1 & rev2; false on irrev and swEnt).
+	snapRec := call("GET", "/api/super", nil)
+	var snap superView
+	if err := json.Unmarshal(snapRec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	var sawStaleInEntries bool
+	for _, e := range snap.Entries {
+		if e.ID == chkStale.ID {
+			sawStaleInEntries = true
+		}
+	}
+	if !sawStaleInEntries {
+		t.Fatalf("25h check entry %s must remain in chat entries after fading out of pending", chkStale.ID)
+	}
+	pendByID := map[string]PendingItem{}
+	pendOrder := make([]string, 0, len(snap.Pending))
+	for _, p := range snap.Pending {
+		pendByID[p.ID] = p
+		pendOrder = append(pendOrder, p.ID)
+	}
+	if _, ok := pendByID[chkStale.ID]; ok {
+		t.Fatalf("25h --check %s must auto-fade from pending queue", chkStale.ID)
+	}
+	if _, ok := pendByID[chkFresh.ID]; !ok {
+		t.Fatalf("6h --check %s must stay in pending queue", chkFresh.ID)
+	}
+	if _, ok := pendByID[pinnedEnt.ID]; ok {
+		t.Fatalf("pinned %s must NOT appear in pending queue", pinnedEnt.ID)
+	}
+	if len(snap.Pinned) != 1 || snap.Pinned[0].ID != pinnedEnt.ID {
+		t.Fatalf("pinned = %+v, want [%s]", snap.Pinned, pinnedEnt.ID)
+	}
+	if pendByID[irrevResp.Entry].Reversible {
+		t.Fatalf("irrev entry must have reversible=false")
+	}
+	if pendByID[swEnt.ID].Reversible {
+		t.Fatalf("quota-switch entry must have PendingItem.Reversible=false")
+	}
+	if !pendByID[rev1Resp.Entry].Reversible || !pendByID[rev2Resp.Entry].Reversible {
+		t.Fatalf("rev entries must have reversible=true: %+v", pendByID)
+	}
+	idxIrrev := slices.Index(pendOrder, irrevResp.Entry)
+	idxRev1 := slices.Index(pendOrder, rev1Resp.Entry)
+	idxRev2 := slices.Index(pendOrder, rev2Resp.Entry)
+	idxChk := slices.Index(pendOrder, chkFresh.ID)
+	if !(idxIrrev >= 0 && idxIrrev < idxRev2 && idxRev2 < idxRev1 && idxRev1 < idxChk) {
+		t.Fatalf("unexpected cost priority order = %v (irrev=%d rev2=%d rev1=%d chk=%d)",
+			pendOrder, idxIrrev, idxRev2, idxRev1, idxChk)
+	}
+
+	// 3) Hard-reject batch apply-recommended when explicit ids include ANY unsafe target.
+	for name, badIDs := range map[string][]string{
+		"non-reversible opt mixed with reversible": {rev1Resp.Entry, irrevResp.Entry},
+		"terminal approval id":                     {"ask:w8:p1"},
+		"raw pane id":                              {"w8:p1"},
+		"check card":                               {chkFresh.ID},
+		"pinned item":                              {pinnedEnt.ID},
+		"quota-switch card":                        {swEnt.ID},
+	} {
+		rec := call("POST", "/api/super/apply-recommended", map[string]any{"ids": badIDs})
+		if rec.Code != 400 {
+			t.Fatalf("%s: status = %d, want 400 (%s)", name, rec.Code, rec.Body.String())
+		}
+	}
+	// Atomicity check: rev1 was NEVER mutated by the rejected mixed batch above.
+	if got := pendingIDs(t, call); !slices.Contains(got, rev1Resp.Entry) {
+		t.Fatalf("rejected batch must not mutate rev1, pending=%v", got)
+	}
+
+	// 4) Batch apply-recommended with empty ids applies ONLY rev1 + rev2 (first option each).
+	recApply := call("POST", "/api/super/apply-recommended", map[string]any{"thread": mainThread})
+	if recApply.Code != 200 {
+		t.Fatalf("apply-recommended status = %d: %s", recApply.Code, recApply.Body.String())
+	}
+	var applyResp struct {
+		OK      bool                         `json:"ok"`
+		Count   int                          `json:"count"`
+		Applied []AppliedRecommendedDecision `json:"applied"`
+	}
+	if err := json.Unmarshal(recApply.Body.Bytes(), &applyResp); err != nil {
+		t.Fatal(err)
+	}
+	if !applyResp.OK || applyResp.Count != 2 || len(applyResp.Applied) != 2 {
+		t.Fatalf("apply-recommended resp = %+v, want 2 applied", applyResp)
+	}
+	gotOpt := map[string]string{}
+	for _, a := range applyResp.Applied {
+		gotOpt[a.ID] = a.Option
+		if a.Trigger == "" {
+			t.Fatalf("applied %s missing router trigger", a.ID)
+		}
+	}
+	if gotOpt[rev1Resp.Entry] != "0.85" || gotOpt[rev2Resp.Entry] != "清理" {
+		t.Fatalf("applied options = %+v, want rev1=0.85, rev2=清理", gotOpt)
+	}
+
+	// Non-reversible opt, switch card, and check MUST remain untouched!
+	rem := pendingIDs(t, call)
+	for _, keep := range []string{irrevResp.Entry, swEnt.ID, chkFresh.ID} {
+		if !slices.Contains(rem, keep) {
+			t.Fatalf("apply-recommended wrongly cleared %s; remaining=%v", keep, rem)
+		}
+	}
+	if slices.Contains(rem, rev1Resp.Entry) || slices.Contains(rem, rev2Resp.Entry) {
+		t.Fatalf("reversible items should be cleared after apply-recommended; remaining=%v", rem)
+	}
+
+	// Idempotent repeat call returns 0 applied with 200 OK.
+	recAgain := call("POST", "/api/super/apply-recommended", map[string]any{"thread": mainThread})
+	if recAgain.Code != 200 {
+		t.Fatalf("repeat apply-recommended status = %d", recAgain.Code)
+	}
+	var againResp struct{ Count int }
+	_ = json.Unmarshal(recAgain.Body.Bytes(), &againResp)
+	if againResp.Count != 0 {
+		t.Fatalf("repeat apply-recommended count = %d, want 0", againResp.Count)
+	}
+
+	// Verify SQLite persistence of Reversible & Pick across reload.
+	reloaded, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRev1Persisted bool
+	for _, e := range reloaded.Entries {
+		if e.ID == rev1Resp.Entry && e.Reversible && e.Pick != nil && e.Pick.State == "picked" && e.Pick.Text == "0.85" {
+			sawRev1Persisted = true
+		}
+	}
+	if !sawRev1Persisted {
+		t.Fatalf("reloaded entries missing persisted reversible pick for %s", rev1Resp.Entry)
 	}
 }

@@ -15,13 +15,14 @@ import (
 )
 
 type workerErrMockPane struct {
-	name   string
-	paneID string
-	wsID   string
-	kind   string
-	status string
-	cwd    string
-	screen string
+	name    string
+	paneID  string
+	wsID    string
+	kind    string
+	status  string
+	cwd     string
+	screen  string
+	session string
 }
 
 type workerErrMockHerdr struct {
@@ -79,7 +80,7 @@ func (m *workerErrMockHerdr) handle(method string, params map[string]any) (any, 
 	case "agent.list":
 		as := make([]map[string]any, 0, len(m.panes))
 		for _, p := range m.panes {
-			as = append(as, map[string]any{
+			entry := map[string]any{
 				"name":              p.name,
 				"pane_id":           p.paneID,
 				"workspace_id":      p.wsID,
@@ -87,7 +88,11 @@ func (m *workerErrMockHerdr) handle(method string, params map[string]any) (any, 
 				"agent_status":      p.status,
 				"cwd":               p.cwd,
 				"interactive_ready": true,
-			})
+			}
+			if p.session != "" {
+				entry["agent_session"] = map[string]any{"kind": "id", "value": p.session}
+			}
+			as = append(as, entry)
 		}
 		m.mu.Unlock()
 		return map[string]any{"agents": as}, nil
@@ -192,18 +197,19 @@ func newWorkerErrTestEnv(t *testing.T, panes []workerErrMockPane) (*Server, *Sup
 	st.Settings.WorkerIdleGCMinutes = -1
 	st.Settings.StallMinutes = 0
 	sp := &Super{
-		s:                     s,
-		db:                    db,
-		dir:                   home,
-		st:                    st,
-		subs:                  map[chan struct{}]bool{},
-		routerLaunching:       true, // keep router triggers queued without spawning a real router binary
-		lastScreen:            map[string]screenMark{},
-		transcripts:           map[string]*transcript{},
-		noAgent:               map[string]time.Time{},
-		sayDedup:              map[string]sayReceipt{},
-		workerRetryWaits:      []time.Duration{25 * time.Millisecond, 40 * time.Millisecond},
-		workerFastSettleDelay: 20 * time.Millisecond,
+		s:                      s,
+		db:                     db,
+		dir:                    home,
+		st:                     st,
+		subs:                   map[chan struct{}]bool{},
+		routerLaunching:        true, // keep router triggers queued without spawning a real router binary
+		routerDebounceDisabled: true, // unit tests in this fixture drive synchronous tick() steps directly
+		lastScreen:             map[string]screenMark{},
+		transcripts:            map[string]*transcript{},
+		noAgent:                map[string]time.Time{},
+		sayDedup:               map[string]sayReceipt{},
+		workerRetryWaits:       []time.Duration{25 * time.Millisecond, 40 * time.Millisecond},
+		workerFastSettleDelay:  20 * time.Millisecond,
 	}
 	s.sup = sp
 	t.Cleanup(func() {

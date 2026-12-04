@@ -59,7 +59,7 @@
     entry("event", "派出 fix-flaky-test（codex · devbox）", { tone: "spawn", ref: "fix-flaky-test", at: ago(14) }),
     entry("event", "派出 release-notes（claude · macbook）", { tone: "spawn", ref: "release-notes", at: ago(14) }),
     entry("user", "另外首页首屏好像有点慢，有空看看。", { at: ago(7.2) }),
-    entry("collie", "顺便问一下，`shop-api/migrations` 整理完了（41 → 33 个文件），那 3 个从没在生产跑过的旧回滚脚本怎么处理？", { at: ago(6.5), options: ["移到 archive 留档", "直接删掉"] }),
+    entry("collie", "顺便问一下，`shop-api/migrations` 整理完了（41 → 33 个文件），那 3 个从没在生产跑过的旧回滚脚本怎么处理？", { at: ago(6.5), options: ["移到 archive 留档", "直接删掉"], reversible: true }),
     entry("event", "release-notes 回报：CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项。", { tone: "done", ref: "release-notes", at: ago(6) }),
     entry("event", "fix-flaky-test 回报：已定位 TestOrdersPagination 偶发失败根因并补齐第二排序键与压测。", { tone: "done", ref: "fix-flaky-test", at: ago(5.8) }),
     entry("collie", "发布说明写好了：6 条改动，其中 **配置项改名** 和 **Node 22 起步** 需要在升级说明里提醒。要我直接开 PR 吗？升级指南放在团队文档（https://docs.example.com/shop-web/upgrade-guide-v1-4#node-22，第 2 节）。详见 ~/code/shop-web/CHANGELOG.md\n\n顺带附上首页明暗主题验收宽截图与架构图：~/code/shop-web/docs/preview-dark.png 、~/code/shop-web/docs/preview-light.png 、~/code/shop-web/docs/architecture.svg\n\n分页测试那边还在跑，初步看是按 `created_at` 排序时同一秒内的订单顺序不稳定。首屏慢的事等它跑完我再派人看。", { at: ago(5.5), re: { worker: "release-notes", who: "release-notes", text: "CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项。" }, options: ["直接开 PR", "我先看一眼改动", "先不用"] }),
@@ -86,7 +86,7 @@
   const demoPeerAckEv = entry("event", "Sam 的 Collie 回执：收到，今晚发布前我会同步切到新索引监控看板", { tone: "info", ref: "peer:sam:orders-index-window", at: ago(0.18) });
   entries.push(
     entry("event", "派出 review-auth（codex · devbox）", { tone: "spawn", ref: "review-auth", at: ago(0.6) }),
-    entry("collie", "shop-api #58 的游标排序评审需要你拍板：评审建议把分页游标从 created_at 换成 (created_at, id) 复合键并补边界页单测，我倾向直接按建议改。要怎么处理？", { at: ago(0.5), options: ["按建议改", "保持现状"] }),
+    entry("collie", "shop-api #58 的游标排序评审需要你拍板：评审建议把分页游标从 created_at 换成 (created_at, id) 复合键并补边界页单测，我倾向直接按建议改。要怎么处理？", { at: ago(0.5), options: ["按建议改", "保持现状"], reversible: true }),
     entry("event", "派出 ux-polish（claude · macbook）", { tone: "spawn", ref: "ux-polish", at: ago(0.3) }),
     demoPeerOutEv,
     demoPeerAckEv,
@@ -97,22 +97,10 @@
     .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1").split("\n")
     .map((l) => l.replace(/^\s*(?:[#>*•\-]+|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "").trim())
     .filter(Boolean).join(" ").slice(0, 120);
-  const humanSummary = (e) => {
-    let t = String(e.text || "");
-    if (e.role === "user") {
-      const att = t.lastIndexOf("附件：\n");
-      if (att >= 0) t = (t.slice(0, att).trim() + " 📎").trim();
-    }
-    return pendingSummary(t);
-  };
-  function computePinned() {
-    const all = [...earlierEntries, ...entries];
-    return pinnedIds.map((id) => all.find((e) => e.id === id)).filter(Boolean)
-      .map((e) => ({ id: e.id, at: e.at, role: e.role, summary: humanSummary(e) }));
-  }
   function computePending() {
     const all = [...earlierEntries, ...entries];
     const out = [];
+    const seen = new Set();
     for (let i = 0; i < all.length; i++) {
       const e = all[i];
       if (e.role !== "collie" || (!e.options?.length && !e.check) || dismissed.has(e.id) || e.pick) continue;
@@ -127,7 +115,22 @@
           chain.add(next.id);
         }
       }
-      if (!resolved) out.push({ id: e.id, at: e.at, summary: pendingSummary(e.text), ...(e.options?.length ? { options: e.options } : {}), ...(e.check ? { check: true } : {}) });
+      if (!resolved) {
+        seen.add(e.id);
+        out.push({ id: e.id, at: e.at, summary: pendingSummary(e.text), kind: e.options?.length ? "opt" : "check", ...(e.options?.length ? { options: e.options } : {}), ...(e.check ? { check: true } : {}), ...(e.reversible && e.options?.length ? { reversible: true } : {}) });
+      }
+    }
+    const rank = (p) => (p.kind === "opt" ? 0 : 1);
+    out.sort((a, b) => rank(a) - rank(b) || (+new Date(b.at) - +new Date(a.at)));
+    return out;
+  }
+  function computePinned() {
+    const all = [...earlierEntries, ...entries];
+    const out = [];
+    for (const id of pinnedIds) {
+      const e = all.find((x) => x.id === id && (x.role === "collie" || x.role === "user"));
+      if (!e) continue;
+      out.push({ id: e.id, at: e.at, summary: pendingSummary(e.text), role: e.role });
     }
     return out;
   }
@@ -660,7 +663,7 @@
   const history = [
     { id: "h1", kind: "codex", cwd: "/home/alex/code/shop-api", name: "codex-3", session: "s3", ended: ago(60 * 20), topic: "升级 Go 到 1.25" },
     { id: "h2", kind: "claude", cwd: "/Users/alex/code/shop-web", name: "claude-4", session: "s4", ended: ago(60 * 30), topic: "图片懒加载", machine: "macbook" },
-    // Plan A (#t16992): enough 最近 rows to exercise the default-3 + expand toggle.
+    // Plan A (#t16992): enough 散养的 (Strays) rows to exercise the default-3 + expand toggle.
     { id: "h3", kind: "codex", cwd: "/home/alex/code/shop-api", name: "codex-5", session: "s5", ended: ago(60 * 50), topic: "订单导出 CSV 流式写入" },
     { id: "h4", kind: "claude", cwd: "/Users/alex/code/shop-web", name: "claude-6", session: "s6", ended: ago(60 * 70), topic: "结算页骨架屏对齐", machine: "macbook" },
     { id: "h5", kind: "agy", cwd: "/home/alex/code/shop-api", name: "agy-2", session: "s7", ended: ago(60 * 90), topic: "迁移脚本回滚演练" },
@@ -743,6 +746,7 @@
       morning_brief: { enabled: false, at: "09:00" },
       weekly_review: { enabled: false, day: "mon", at: "09:00" },
       stale_follow: { enabled: false, at: "17:30" },
+      proactive_checkin: { enabled: false, start_at: "09:00", end_at: "22:00", interval_hours: 3 },
     },
   };
   const models = {
@@ -1206,7 +1210,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         { id: "mobile-lcp", title: "手机端首屏 LCP 与资源瀑布图", note: "排在分页索引上线后启动", tone: "idle", path: "tasks/mobile-lcp.md", file_path: "~/.collie/router/memory/tasks/mobile-lcp.md" },
         { id: "dark-mode", title: "首页暗色模式适配", note: "claude-1 在 macbook 编写 Header 切换", tone: "live", worker: "claude-1" },
       ],
-      plans: [o1Items[1], o1Items[2], o2Items[0], o2Items[1], o1Items[0], o1Items[3]],
+      plans: [o1Items[0], o1Items[1], o1Items[2], o2Items[0], o2Items[1], o1Items[3]],
       okr: {
         exists: true,
         path: "okr.md",
@@ -1216,8 +1220,8 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         done_file_path: okrDoneFile,
         title: "OKR — 活跃目标与关键推进项",
         objectives: [
-          { id: "obj-1", title: "O1 · 稳定性与首屏体验", items: o1Items },
-          { id: "obj-2", title: "O2 · 工程运维与自动化", items: o2Items },
+          { id: "obj-1", title: "O1 · 稳定性与首屏体验", line: 5, items: o1Items },
+          { id: "obj-2", title: "O2 · 工程运维与自动化", line: 11, items: o2Items },
         ],
         counts: { todo: 4, doing: 1, done: 1, ready: 1, total: 6 },
       },
@@ -1389,6 +1393,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json({ ok: true, mode: "restart" }, 202);
     }
     if (p === "/api/super/seen") return json({ ok: true });
+    if (p === "/api/super/typing") return json({ ok: true });
     if (p === "/api/chat/read" && method === "POST") {
       const idN = (id) => parseInt(String(id || "").replace(/^[a-z]+/i, ""), 10) || 0;
       const cand = String(body.entry_id || body.last_read_entry_id || "").trim();
@@ -1446,8 +1451,8 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/super/dismiss") {
       if (body.id) {
-        dismissed.add(body.id);
         const ent = entries.find((e) => e.id === body.id) || earlierEntries.find((e) => e.id === body.id);
+        if (!ent || ent.options?.length || ent.check) dismissed.add(body.id);
         if (ent && ent.role === "collie" && ent.options?.length && (!ent.pick || ent.pick.state === "receded")) {
           ent.pick = { state: "dismissed", at: new Date().toISOString() };
         }
@@ -1460,23 +1465,58 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const done = [];
       const nowIso = new Date().toISOString();
       for (const id of targets) {
-        if (!id || dismissed.has(id)) continue;
-        dismissed.add(id);
+        if (!id) continue;
+        let changed = false;
         const ent = entries.find((e) => e.id === id) || earlierEntries.find((e) => e.id === id);
+        if ((!ent || ent.options?.length || ent.check) && !dismissed.has(id)) {
+          dismissed.add(id);
+          changed = true;
+        }
         if (ent && ent.role === "collie" && ent.options?.length && (!ent.pick || ent.pick.state === "receded")) {
           ent.pick = { state: "dismissed", at: nowIso };
+          changed = true;
         }
-        done.push(id);
+        if (changed) done.push(id);
       }
       pushAll();
       return json({ ok: true, dismissed: done, count: done.length });
     }
-    if (p === "/api/super/pin") {
-      const idx = pinnedIds.indexOf(body.id);
-      if (body.pinned && body.id && idx < 0) pinnedIds.push(body.id);
-      else if (!body.pinned && idx >= 0) pinnedIds.splice(idx, 1);
+    if (p === "/api/super/apply-recommended") {
+      const reqIds = Array.isArray(body.ids) && body.ids.length ? body.ids : null;
+      const all = [...earlierEntries, ...entries];
+      const targets = [];
+      if (reqIds) {
+        for (const id of reqIds) {
+          const ent = all.find((e) => e.id === id);
+          if (!ent || ent.role !== "collie" || !ent.reversible || !ent.options?.length) {
+            return new Response(JSON.stringify({ error: "batch apply-recommended rejected: " + id }), { status: 400, headers: { "Content-Type": "application/json" } });
+          }
+          if (!dismissed.has(id) && (!ent.pick || ent.pick.state === "receded")) targets.push(ent);
+        }
+      } else {
+        for (const item of computePending()) {
+          if (item.kind !== "opt" || !item.reversible) continue;
+          const ent = all.find((e) => e.id === item.id);
+          if (ent && ent.reversible && ent.options?.length) targets.push(ent);
+        }
+      }
+      const nowIso = new Date().toISOString();
+      const applied = [];
+      for (const ent of targets) {
+        const opt = ent.options[0];
+        ent.pick = { state: "picked", text: opt, at: nowIso };
+        applied.push({ id: ent.id, option: opt });
+      }
       pushAll();
-      return json({ ok: true, pinned: !!body.pinned });
+      return json({ ok: true, applied, count: applied.length });
+    }
+    if (p === "/api/super/pin" || p === "/api/super/later") {
+      const on = typeof body.pinned === "boolean" ? body.pinned : !!body.on;
+      const idx = pinnedIds.indexOf(body.id);
+      if (on && body.id && idx < 0) pinnedIds.push(body.id);
+      else if (!on && idx >= 0) pinnedIds.splice(idx, 1);
+      pushAll();
+      return json({ ok: true, pinned: on, on });
     }
     if (p === "/api/super/earlier") { // earlier history pages + direct `until` jump
       const idN = (id) => parseInt(String(id || "").replace(/^[a-z]+/i, ""), 10) || 0;
@@ -2066,7 +2106,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       }
       if (q.get("summary") === "1") {
         const includeDone = q.get("include_done") !== "0";
-        const isUpFront = (n) => n === "okr.md" || n === "instructions.md" || n === "notes/index.md" || n === "messages.md" || /^tasks\/[^/]+\.md$/.test(n);
+        const isUpFront = (n) => n === "instructions.md" || n === "notes/index.md" || n === "messages.md" || /^tasks\/[^/]+\.md$/.test(n);
         const doneCount = (memory.files || []).filter((f) => f.name.startsWith("tasks/done/")).length;
         const files = (memory.files || []).filter((f) => includeDone || !f.name.startsWith("tasks/done/")).map((f) => (
           isUpFront(f.name) || f.legacy ? { ...f, title: demoMemTitle(f.text) } : { name: f.name, text: "", title: demoMemTitle(f.text), preview: demoMemPreview(f.text), summary_only: true, size: f.size, mod: f.mod }
@@ -2130,6 +2170,13 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/say") {
       const inPlace = !!body.in_place && !!body.re && !body.pick;
       return json({ ok: true, entry: collieSay(body.text || "", body.re, body.client_msg_id, !!body.pick, inPlace), ...(body.pick ? { picked: true } : {}), ...(inPlace ? { in_place: true } : {}) });
+    }
+    if (p.startsWith("/api/super/worker/")) {
+      const wn = decodeURIComponent(p.slice("/api/super/worker/".length));
+      const wk = workers.find((x) => x.name === wn);
+      if (!wk) return json({ error: "unknown worker" }, 404);
+      const h = history.find((x) => (wk.session && x.session === wk.session) || x.name === wn) || null;
+      return json({ worker: wk, ...(h ? { history: h } : {}) });
     }
     if (p === "/api/external") return json({ sessions: external });
     if (p === "/api/history") return json({ sessions: history });
@@ -2321,6 +2368,29 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       promptPane(id, body.text || body.prompt || ""); return json({ ok: true });
     }
     if ((m = /^\/api\/panes\/([^/]+)\/(earlier|last)$/.exec(p))) return json({ messages: [], earlier: 0, text: "" });
+    if (p === "/api/super/stop" && method === "POST") {
+      const wn = String(body.worker || "").trim();
+      const w = workers.find((x) => x.name === wn);
+      if (w) {
+        w.ended = true; w.stopped = true; w.status = "gone"; w.pane_id = ""; w.workspace_id = "";
+      }
+      for (let i = agents.length - 1; i >= 0; i--) {
+        if (agents[i].name === wn) agents.splice(i, 1);
+      }
+      pushAll();
+      return json({ ok: true });
+    }
+    if ((m = /^\/api\/workspaces\/([^/]+)\/close$/.exec(p)) && method === "POST") {
+      const wid = decodeURIComponent(m[1]);
+      for (let i = agents.length - 1; i >= 0; i--) {
+        if (agents[i].workspace_id === wid) agents.splice(i, 1);
+      }
+      for (let i = shells.length - 1; i >= 0; i--) {
+        if (shells[i].workspace_id === wid) shells.splice(i, 1);
+      }
+      pushAll();
+      return json({ ok: true });
+    }
     if (p === "/api/agents" && method === "POST") {
       const n = agents.length + 10, pane = `w${n}:p1${body.machine ? "@" + body.machine : ""}`;
       const kind = body.kind === "antigravity" ? "agy" : body.kind;

@@ -200,6 +200,7 @@
       closeCollieMenus();
       clearDrawerReturnStack({ syncHistory: false });
       superSearchOpen = true;
+      if (typeof flushParkedSuperRows === "function") flushParkedSuperRows();
       wrap.hidden = false;
       btn.classList.add("on");
       btn.setAttribute("aria-expanded", "true");
@@ -472,9 +473,6 @@
     window.__collieHideSearchPanel?.();
   }
 
-  // Initial enter/reload scroll-anchor lock: keeps bottom or #unread-sep pinned
-  // while asynchronous screenshots / fonts expand #super-thread height, and
-  // releases immediately on the user's first manual scroll or after 2500ms.
   const INITIAL_ANCHOR_MS = 2500;
   let collieInitialAnchor = null;
   function cancelInitialAnchor() {
@@ -622,10 +620,10 @@
     const msgEl = el.querySelector?.(".msg.user");
     if (!msgEl) return null;
     const prevPinned = !!el.classList?.contains("is-pinned");
-    if (prevPinned !== !!item.pinned && typeof onBeforeMutate === "function") onBeforeMutate();
     const hasMedia = el.classList?.contains("has-media");
     const hasQuote = el.classList?.contains("has-quote");
     const isMediaOnly = el.classList?.contains("is-media-only");
+    if (prevPinned !== !!item.pinned && typeof onBeforeMutate === "function") onBeforeMutate();
     const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
@@ -635,10 +633,10 @@
     if (nextTitle) msgEl.setAttribute("title", nextTitle);
     else msgEl.removeAttribute("title");
     let layoutChanged = prevPinned !== !!item.pinned;
-    const curPin = el.querySelector?.(".pin-ind");
+    const curPin = el.querySelector?.(":scope > .pin-ind") || el.querySelector?.(".pin-ind");
     if (item.pinned && !curPin) {
       const pinEl = parseSuperNode(`<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>`);
-      if (pinEl) el.insertBefore(pinEl, el.firstElementChild || msgEl);
+      if (pinEl) el.insertBefore(pinEl, el.firstElementChild);
       layoutChanged = true;
     } else if (!item.pinned && curPin && curPin.parentNode === el) {
       el.removeChild(curPin);
@@ -653,6 +651,17 @@
       && el._collieEntryId === (item.entryId || "")) {
       const nextLbl = tx("collie.repliesCount", "{n} 条回复", { n: item.teCount });
       if (curCount.textContent !== nextLbl) curCount.textContent = nextLbl;
+      const pinBtn = oldFoot?.querySelector?.(".pin-btn[data-pin]");
+      if (pinBtn) {
+        const wantPin = !!item.pinned;
+        pinBtn.classList?.toggle?.("on", wantPin);
+        pinBtn.setAttribute?.("aria-pressed", String(wantPin));
+        const pinLbl = wantPin ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+        if (pinBtn.getAttribute?.("title") !== pinLbl) {
+          pinBtn.setAttribute?.("title", pinLbl);
+          pinBtn.setAttribute?.("aria-label", pinLbl);
+        }
+      }
     } else {
       const footHtml = item.renderFoot ? item.renderFoot() : "";
       if (footHtml) {
@@ -691,9 +700,8 @@
     const clapBtn = actsEl.querySelector?.(".clap-btn[data-clap]");
     const downvoteBtn = actsEl.querySelector?.(".downvote-btn[data-downvote]");
     const dvNoteBtn = actsEl.querySelector?.(".dv-note-btn[data-dv-note]");
-    const pinBtn = actsEl.querySelector?.(".pin-btn[data-pin]");
     if (!reBtn || reBtn.parentNode !== actsEl || reBtn.dataset?.re !== item.entryId) return false;
-    if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl || !pinBtn || pinBtn.parentNode !== actsEl) return false;
+    if (!copyBtn || copyBtn.parentNode !== actsEl || !clapBtn || clapBtn.parentNode !== actsEl || !downvoteBtn || downvoteBtn.parentNode !== actsEl || !dvNoteBtn || dvNoteBtn.parentNode !== actsEl) return false;
 
     const oldCopyOpenBtn = actsEl.querySelector?.(".copy-open-btn");
     const wantCopyOpenTarget = item.hasCoCheck ? null : item.copyOpenTarget;
@@ -736,6 +744,8 @@
     const wantHasEntry = !!(item.teRoot && item.teCount > 0);
     const wantFocusRoot = wantHasEntry ? "" : (item.rootId || "");
     const oldFocusBtn = actsEl.querySelector?.(".focus-btn");
+    const oldPinBtn = actsEl.querySelector?.(".pin-btn[data-pin]");
+    const oldTimeRef = actsEl.querySelector?.(".t");
     if (!wantFocusRoot) {
       if (oldFocusBtn && oldFocusBtn.parentNode === actsEl) actsEl.removeChild(oldFocusBtn);
     } else if (oldFocusBtn && oldFocusBtn.parentNode === actsEl) {
@@ -750,17 +760,22 @@
       }
     } else {
       const nextFocusBtn = parseSuperNode(focusActBtn(item.entryId, wantFocusRoot));
-      if (nextFocusBtn) actsEl.insertBefore(nextFocusBtn, pinBtn);
+      if (nextFocusBtn) actsEl.insertBefore(nextFocusBtn, oldPinBtn || oldTimeRef || null);
     }
 
     const wantPinned = !!item.pinned;
-    pinBtn.classList?.toggle?.("on", wantPinned);
-    const wantPressed = String(wantPinned);
-    if (pinBtn.getAttribute?.("aria-pressed") !== wantPressed) pinBtn.setAttribute?.("aria-pressed", wantPressed);
-    const pinLbl = wantPinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
-    if (pinBtn.getAttribute?.("title") !== pinLbl) {
-      pinBtn.setAttribute?.("title", pinLbl);
-      pinBtn.setAttribute?.("aria-label", pinLbl);
+    if (oldPinBtn && oldPinBtn.parentNode === actsEl) {
+      oldPinBtn.classList?.toggle?.("on", wantPinned);
+      const wantPressed = String(wantPinned);
+      if (oldPinBtn.getAttribute?.("aria-pressed") !== wantPressed) oldPinBtn.setAttribute?.("aria-pressed", wantPressed);
+      const pinLbl = wantPinned ? tx("collie.unpin", "取消钉住") : tx("collie.pin", "钉住");
+      if (oldPinBtn.getAttribute?.("title") !== pinLbl) {
+        oldPinBtn.setAttribute?.("title", pinLbl);
+        oldPinBtn.setAttribute?.("aria-label", pinLbl);
+      }
+    } else {
+      const nextPinBtn = parseSuperNode(pinActBtn(item.entryId, wantPinned));
+      if (nextPinBtn) actsEl.insertBefore(nextPinBtn, oldTimeRef || null);
     }
 
     if (item.at !== undefined) {
@@ -873,9 +888,6 @@
 
     carryRichVisualState(msgEl, freshMsg);
 
-    // Preserve live file image galleries, mounted HTML iframe cards, and open inline
-    // reply boxes in place without detaching them (detaching an <iframe> reloads it;
-    // detaching an open <textarea> drops focus/IME composition and replays animations).
     const liveAnchorKey = (node, isLive) => {
       if (!node || node.nodeType !== 1) return "";
       if (node.hasAttribute?.("data-file-gallery-wrap") && node.dataset?.gallerySig) {
@@ -997,11 +1009,6 @@
         }
       }
     } else {
-      // Avatar-only signature changes (#t17083 identity upload/restore bumps
-      // identityProfile.rev; #t17085 async Pals seed bumps peerAvatarVersion)
-      // keep msgSig/cont unchanged, so the sig-diff path lands here. Sync the
-      // avatar markup whenever it actually differs instead of stamping the new
-      // sig over a stale default mark.
       const av = el.querySelector?.(":scope > .avatar") || el.querySelector?.(".avatar");
       if (av && !item.cont) {
         const entry = item.entryId ? findChatEntryById(item.entryId) : null;
@@ -1547,58 +1554,29 @@
         return { mutated: true, added: 0, updated: 0, removed: 0, reused: 0, animated: 0, earlierAnimated: 0, fullRebuild: true, layoutChanged: true };
       }
       const frag = document.createDocumentFragment();
+      const stampInit = (el, it) => {
+        el._collieKey = it.key;
+        el._collieSig = it.sig;
+        if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
+        if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
+        if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
+        if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
+        if (it.entryId !== undefined) el._collieEntryId = it.entryId;
+        markSuperAnimatedKey(it.key);
+        if (it.entryId) markSuperAnimatedKey(it.entryId);
+        nodeMap.set(it.key, el);
+        frag.appendChild(el);
+      };
+      let parsed = null;
       if (items.length > 16) {
         _superPatchTpl.innerHTML = items.map((it) => it.render()).join("");
-        const parsed = [..._superPatchTpl.content.children];
-        if (parsed.length === items.length) {
-          for (let i = 0; i < items.length; i++) {
-            const el = parsed[i], it = items[i];
-            el._collieKey = it.key;
-            el._collieSig = it.sig;
-            if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
-            if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
-            if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
-            if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
-            if (it.entryId !== undefined) el._collieEntryId = it.entryId;
-            markSuperAnimatedKey(it.key);
-            if (it.entryId) markSuperAnimatedKey(it.entryId);
-            nodeMap.set(it.key, el);
-            frag.appendChild(el);
-          }
-        } else {
-          _superPatchTpl.innerHTML = "";
-          for (let i = 0; i < items.length; i++) {
-            const it = items[i], el = parseSuperNode(it.render());
-            if (!el) continue;
-            el._collieKey = it.key;
-            el._collieSig = it.sig;
-            if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
-            if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
-            if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
-            if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
-            if (it.entryId !== undefined) el._collieEntryId = it.entryId;
-            markSuperAnimatedKey(it.key);
-            if (it.entryId) markSuperAnimatedKey(it.entryId);
-            nodeMap.set(it.key, el);
-            frag.appendChild(el);
-          }
-        }
-      } else {
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i], el = parseSuperNode(it.render());
-          if (!el) continue;
-          el._collieKey = it.key;
-          el._collieSig = it.sig;
-          if (it.msgSig !== undefined) el._collieMsgSig = it.msgSig;
-          if (it.optsHtml !== undefined) el._collieOptsHtml = it.optsHtml;
-          if (it.optsSig !== undefined) el._collieOptsSig = it.optsSig;
-          if (it.inPlaceHtml !== undefined) el._collieInPlaceHtml = it.inPlaceHtml;
-          if (it.entryId !== undefined) el._collieEntryId = it.entryId;
-          markSuperAnimatedKey(it.key);
-          if (it.entryId) markSuperAnimatedKey(it.entryId);
-          nodeMap.set(it.key, el);
-          frag.appendChild(el);
-        }
+        const kids = [..._superPatchTpl.content.children];
+        if (kids.length === items.length) parsed = kids;
+        else _superPatchTpl.innerHTML = "";
+      }
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i], el = parsed ? parsed[i] : parseSuperNode(it.render());
+        if (el) stampInit(el, it);
       }
       while (box.firstChild) box.removeChild(box.firstChild);
       box.appendChild(frag);
@@ -1805,12 +1783,6 @@
     return { mutated: added + updated + removed + moved > 0, added, updated, removed, reused, animated, earlierAnimated, fullRebuild: false, layoutChanged, tailCollieEl, optCollapseFlips };
   }
 
-  // Anti-flicker state for the in-stream "Collie 在想…" row (#super-working):
-  // - Background silent turns (worker reports / timers / system checks when the
-  //   human isn't waiting on a reply) stay quietly in the header #router-status
-  //   instead of popping an avatar bubble in and out of the chat stream.
-  // - Human-initiated turns debounce brief (<180ms) mount blips and short (<350ms)
-  //   status dips, while hiding immediately (0ms) the instant Collie replies.
   const SUPER_BUSY_SHOW_MS = 180;
   const SUPER_BUSY_HIDE_MS = 350;
   let superBusyShown = null;
@@ -1854,7 +1826,7 @@
   }
   function resolveSuperBusy(r, allEntries, opts = {}) {
     if (hydratedFromCache && !liveSuperSynced) return null;
-    const rawBusy = r.replied ? null : {
+    const rawBusy = r.replied || (!r.alive && r.status !== "starting" && r.error?.code === "auth") ? null : {
       working: resolveSuperWorkingText(r),
       starting: tx("collie.banner.starting", "Collie 正在醒来…"),
       blocked: tx("collie.banner.blocked", "Collie 在等你在电脑上确认"),

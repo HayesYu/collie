@@ -1,0 +1,723 @@
+package collie
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type routerAckMockHerdr struct {
+	mu       sync.Mutex
+	pane     workerErrMockPane
+	session  string
+	prompts  []struct{ target, text string }
+	sentKeys []struct {
+		pane string
+		keys []string
+	}
+	onPrompt   func(callNum int, target, text string)
+	onSendKeys func(pane string, keys []string)
+}
+
+func (m *routerAckMockHerdr) conn() *herdrConn {
+	return &herdrConn{
+		dial: func(ctx context.Context) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				line, err := bufio.NewReader(c2).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID     string         `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				_ = json.Unmarshal(line, &req)
+				res, herr := m.handle(req.Method, req.Params)
+				env := map[string]any{"id": req.ID}
+				if herr != nil {
+					if he, ok := herr.(*HerdrError); ok {
+						env["error"] = he
+					} else {
+						return
+					}
+				} else {
+					env["result"] = res
+				}
+				b, _ := json.Marshal(env)
+				_, _ = c2.Write(append(b, '\n'))
+			}()
+			return c1, nil
+		},
+	}
+}
+
+func (m *routerAckMockHerdr) handle(method string, params map[string]any) (any, error) {
+	m.mu.Lock()
+	switch method {
+	case "workspace.list":
+		p := m.pane
+		m.mu.Unlock()
+		return map[string]any{"workspaces": []map[string]any{
+			{"workspace_id": p.wsID, "label": p.name, "number": 1},
+		}}, nil
+	case "agent.list":
+		p := m.pane
+		sess := m.session
+		m.mu.Unlock()
+		ag := map[string]any{
+			"name":              p.name,
+			"pane_id":           p.paneID,
+			"workspace_id":      p.wsID,
+			"agent":             p.kind,
+			"agent_status":      p.status,
+			"cwd":               p.cwd,
+			"interactive_ready": true,
+		}
+		if sess != "" {
+			ag["session"] = map[string]any{"kind": "id", "value": sess}
+		}
+		return map[string]any{"agents": []map[string]any{ag}}, nil
+	case "pane.list":
+		p := m.pane
+		m.mu.Unlock()
+		return map[string]any{"panes": []map[string]any{{
+			"pane_id":      p.paneID,
+			"workspace_id": p.wsID,
+			"agent":        p.kind,
+			"agent_status": p.status,
+			"cwd":          p.cwd,
+		}}}, nil
+	case "pane.read":
+		p := m.pane
+		m.mu.Unlock()
+		return map[string]any{"read": map[string]any{"text": p.screen, "revision": 1}}, nil
+	case "agent.prompt":
+		target, _ := params["target"].(string)
+		text, _ := params["text"].(string)
+		m.prompts = append(m.prompts, struct{ target, text string }{target: target, text: text})
+		n := len(m.prompts)
+		cb := m.onPrompt
+		m.mu.Unlock()
+		if cb != nil {
+			cb(n, target, text)
+		}
+		return map[string]any{"ok": true}, nil
+	case "pane.send_keys":
+		pane, _ := params["pane_id"].(string)
+		var keys []string
+		if raw, ok := params["keys"].([]any); ok {
+			for _, k := range raw {
+				keys = append(keys, fmt.Sprint(k))
+			}
+		}
+		m.sentKeys = append(m.sentKeys, struct {
+			pane string
+			keys []string
+		}{pane: pane, keys: keys})
+		cb := m.onSendKeys
+		m.mu.Unlock()
+		if cb != nil {
+			cb(pane, keys)
+		}
+		return map[string]any{"ok": true}, nil
+	default:
+		m.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	}
+}
+
+func (m *routerAckMockHerdr) setStatusScreen(status, screen string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if status != "" {
+		m.pane.status = status
+	}
+	m.pane.screen = screen
+}
+
+func (m *routerAckMockHerdr) promptCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.prompts)
+}
+
+func (m *routerAckMockHerdr) promptTexts() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.prompts))
+	for i, p := range m.prompts {
+		out[i] = p.text
+	}
+	return out
+}
+
+func (m *routerAckMockHerdr) enterCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, k := range m.sentKeys {
+		if slices.Contains(k.keys, "enter") {
+			n++
+		}
+	}
+	return n
+}
+
+func newRouterAckTestEnv(t *testing.T, kind, status, screen string, withClaudeTranscript bool) (*Server, *Super, *routerAckMockHerdr, string) {
+	t.Helper()
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+
+	db, err := openDB(filepath.Join(home, "herd.db"))
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	routerDir := filepath.Join(home, "router")
+	if err := os.MkdirAll(routerDir, 0o755); err != nil {
+		t.Fatalf("mkdir routerDir: %v", err)
+	}
+
+	sessID := ""
+	logPath := ""
+	if withClaudeTranscript {
+		sessID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+		projDir := filepath.Join(claudeDir, "projects", claudeProjectSlug(routerDir))
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatalf("mkdir projDir: %v", err)
+		}
+		logPath = filepath.Join(projDir, sessID+".jsonl")
+	}
+
+	mock := &routerAckMockHerdr{
+		pane: workerErrMockPane{
+			name:   routerName,
+			paneID: "r1:p1",
+			wsID:   "r1",
+			kind:   kind,
+			status: status,
+			cwd:    routerDir,
+			screen: screen,
+		},
+		session: sessID,
+	}
+	h := newHerdr(filepath.Join(home, "unused.sock"), "test-host", home)
+	h.local.conn = mock.conn()
+	srv := &Server{herdr: h, home: home}
+	st := defaultState(home)
+	st.Settings.RouterKind = kind
+	st.Settings.WorkerIdleGCMinutes = -1
+	st.Settings.StallMinutes = 0
+	sp := &Super{
+		s:                      srv,
+		db:                     db,
+		dir:                    home,
+		st:                     st,
+		subs:                   map[chan struct{}]bool{},
+		lastScreen:             map[string]screenMark{},
+		transcripts:            map[string]*transcript{},
+		noAgent:                map[string]time.Time{},
+		sayDedup:               map[string]sayReceipt{},
+		routerAckDelay:         25 * time.Millisecond,
+		routerDebounceDisabled: true, // ack tests drive immediate synchronous tick() steps directly
+	}
+	srv.sup = sp
+	t.Cleanup(sp.cancelRouterRetry)
+	return srv, sp, mock, logPath
+}
+
+func appendRouterUserLog(t *testing.T, logPath, text string, ts time.Time) {
+	t.Helper()
+	line, err := json.Marshal(map[string]any{
+		"type":      "user",
+		"timestamp": ts.Format(time.RFC3339Nano),
+		"message":   map[string]any{"role": "user", "content": text},
+	})
+	if err != nil {
+		t.Fatalf("marshal user line: %v", err)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open transcript: %v", err)
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+}
+
+func TestRouterDeliveryAck_EmptyComposerAutoRedeliverSucceeds(t *testing.T) {
+	ctx := context.Background()
+	// Include a prior turn's prompt in scrollback above an empty active composer
+	// to verify we do not misclassify an empty composer as an unsent prompt.
+	emptyComposer := "❯ [collie] 1 new event\n● Done.\n❯ \n  ? for shortcuts"
+	_, sp, mock, logPath := newRouterAckTestEnv(t, "claude", "idle", emptyComposer, true)
+	appendRouterUserLog(t, logPath, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  prior turn", time.Now().Add(-time.Minute))
+
+	mock.onPrompt = func(callNum int, _, text string) {
+		// Attempt 1 is silently dropped by the PTY; attempt 2 is consumed.
+		if callNum == 2 {
+			appendRouterUserLog(t, logPath, text, time.Now())
+		}
+	}
+
+	trig := sp.Ingest("chat", mainThread, "you", "check status", "", "", "")
+	if trig == nil {
+		t.Fatal("expected trigger")
+	}
+
+	// Tick 1: initial delivery succeeds at herdr level but agent does not consume it.
+	sp.tick(ctx)
+	if mock.promptCount() != 1 {
+		t.Fatalf("after tick 1 prompts = %d, want 1", mock.promptCount())
+	}
+	sp.mu.Lock()
+	ackLen := len(sp.routerPendingAck)
+	preCnt := 0
+	if ackLen > 0 {
+		preCnt = sp.routerPendingAck[0].preUserCnt
+	}
+	sp.mu.Unlock()
+	if ackLen != 1 || preCnt != 1 {
+		t.Fatalf("pending ack after deliver = len:%d preUserCnt:%d, want 1/1", ackLen, preCnt)
+	}
+
+	// Wait past routerAckDelay -> Tick 2 detects unconsumed empty composer and auto re-delivers.
+	time.Sleep(35 * time.Millisecond)
+	sp.tick(ctx)
+	if mock.enterCount() != 0 {
+		t.Fatalf("empty composer must not waste a send-enter, got %d enters", mock.enterCount())
+	}
+	if mock.promptCount() != 2 {
+		t.Fatalf("expected automatic re-delivery on tick 2, got prompts=%d", mock.promptCount())
+	}
+
+	// Tick 3: retry wrote #<trig.ID> to transcript -> ack confirmed and cleared.
+	sp.tick(ctx)
+	sp.mu.Lock()
+	remaining := len(sp.routerPendingAck)
+	entries := len(sp.st.Entries)
+	sp.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pending ack cleared after retry consumption, still have %d", remaining)
+	}
+	if entries != 0 {
+		t.Fatalf("successful silent auto-retry should emit 0 error entries, got %d", entries)
+	}
+
+	// Subsequent ticks past routerAckDelay must never duplicate delivery.
+	time.Sleep(35 * time.Millisecond)
+	sp.tick(ctx)
+	if mock.promptCount() != 2 {
+		t.Fatalf("must not re-deliver after confirmation, got prompts=%d", mock.promptCount())
+	}
+}
+
+func TestRouterDeliveryAck_SwallowedEnterSendsSingleEnterAndConfirms(t *testing.T) {
+	ctx := context.Background()
+	_, sp, mock, logPath := newRouterAckTestEnv(t, "claude", "idle", "❯ \n  ? for shortcuts", true)
+	appendRouterUserLog(t, logPath, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  prior", time.Now().Add(-time.Minute))
+
+	var lastPromptText string
+	mock.onPrompt = func(callNum int, _, text string) {
+		lastPromptText = text
+		// Simulate Enter swallowed: pasted text stays sitting in the composer box.
+		mock.setStatusScreen("idle", "● Done.\n❯ [collie] 1 new event\n  ? for shortcuts")
+	}
+	mock.onSendKeys = func(_ string, keys []string) {
+		if slices.Contains(keys, "enter") {
+			appendRouterUserLog(t, logPath, lastPromptText, time.Now())
+			mock.setStatusScreen("idle", "● Working done.\n❯ \n  ? for shortcuts")
+		}
+	}
+
+	trig := sp.Ingest("chat", mainThread, "you", "run tests", "", "", "")
+	sp.tick(ctx)
+	if mock.promptCount() != 1 || trig.Status != "delivered" {
+		t.Fatalf("initial delivery failed: prompts=%d status=%q", mock.promptCount(), trig.Status)
+	}
+
+	time.Sleep(35 * time.Millisecond)
+	sp.tick(ctx)
+	if mock.enterCount() != 1 {
+		t.Fatalf("expected 1 supplemental Enter, got %d", mock.enterCount())
+	}
+	if mock.promptCount() != 1 {
+		t.Fatalf("supplemental Enter must not duplicate Prompt, got prompts=%d", mock.promptCount())
+	}
+
+	// Next tick observes transcript updated by the supplemental Enter and clears ack.
+	sp.tick(ctx)
+	sp.mu.Lock()
+	remaining := len(sp.routerPendingAck)
+	sp.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pending ack cleared after Enter confirmation, got %d", remaining)
+	}
+	if mock.promptCount() != 1 || mock.enterCount() != 1 {
+		t.Fatalf("unexpected extra actions after confirmation: prompts=%d enters=%d", mock.promptCount(), mock.enterCount())
+	}
+
+	// If a supplemental Enter does not submit the draft, a second timeout must
+	// escalate to Prompt re-delivery instead of looping send_keys(enter).
+	t.Run("second timeout after enterSent escalates to Prompt retry", func(t *testing.T) {
+		_, sp2, mock2, logPath2 := newRouterAckTestEnv(t, "claude", "idle", "❯ \n  ? for shortcuts", true)
+		appendRouterUserLog(t, logPath2, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  prior", time.Now().Add(-time.Minute))
+		mock2.onPrompt = func(callNum int, _, text string) {
+			if callNum == 1 {
+				mock2.setStatusScreen("idle", "● Done.\n❯ [collie] 1 new event\n  ? for shortcuts")
+			} else {
+				appendRouterUserLog(t, logPath2, text, time.Now())
+				mock2.setStatusScreen("idle", "● Done.\n❯ \n  ? for shortcuts")
+			}
+		}
+
+		sp2.Ingest("chat", mainThread, "you", "retry after stuck enter", "", "", "")
+		sp2.tick(ctx)
+		time.Sleep(35 * time.Millisecond)
+		sp2.tick(ctx) // sends 1 Enter; screen remains stuck
+		if mock2.enterCount() != 1 || mock2.promptCount() != 1 {
+			t.Fatalf("after enter timeout: enters=%d prompts=%d, want 1/1", mock2.enterCount(), mock2.promptCount())
+		}
+
+		time.Sleep(35 * time.Millisecond)
+		sp2.tick(ctx) // enterSent is already true -> escalates to Prompt retry #1
+		if mock2.enterCount() != 1 || mock2.promptCount() != 2 {
+			t.Fatalf("after escalation: enters=%d prompts=%d, want 1/2", mock2.enterCount(), mock2.promptCount())
+		}
+		sp2.tick(ctx)
+		sp2.mu.Lock()
+		rem := len(sp2.routerPendingAck)
+		sp2.mu.Unlock()
+		if rem != 0 {
+			t.Fatalf("expected ack cleared after escalated retry, got %d", rem)
+		}
+	})
+}
+
+func TestRouterDeliveryAck_BlocksRouterSettledPrematureQuietTurn(t *testing.T) {
+	ctx := context.Background()
+	_, sp, mock, logPath := newRouterAckTestEnv(t, "claude", "idle", "● Done.\n❯ \n  ? for shortcuts", true)
+	appendRouterUserLog(t, logPath, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  prior", time.Now().Add(-time.Minute))
+
+	trig := sp.Ingest("chat", mainThread, "you", "status please", "", "", "")
+	sp.tick(ctx)
+
+	// Backdate routerAskedAt past routerSettled's 4s gate while ack is still pending.
+	sp.mu.Lock()
+	sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+	sp.routerPendingAck[0].deliveredAt = time.Now() // not yet due for retry
+	sp.mu.Unlock()
+
+	sp.routerSettled(ctx, "r1:p1")
+
+	sp.mu.Lock()
+	asked := sp.routerAskedAt
+	askedChat := sp.routerAskedChat
+	turnTrigs := append([]string(nil), sp.routerTurnTriggers...)
+	ackLen := len(sp.routerPendingAck)
+	sp.mu.Unlock()
+	if asked.IsZero() || !askedChat || !slices.Contains(turnTrigs, trig.ID) || ackLen != 1 {
+		t.Fatalf("routerSettled prematurely cleared state while pendingAck existed: askedZero=%v askedChat=%v triggers=%v ackLen=%d",
+			asked.IsZero(), askedChat, turnTrigs, ackLen)
+	}
+
+	// Once transcript confirms consumption, verifyRouterPendingAck clears ack and
+	// routerSettled is free to settle normally.
+	appendRouterUserLog(t, logPath, mock.promptTexts()[0], time.Now())
+	sp.tick(ctx)
+
+	sp.mu.Lock()
+	askedAfter := sp.routerAskedAt
+	ackAfter := len(sp.routerPendingAck)
+	sp.mu.Unlock()
+	if ackAfter != 0 || !askedAfter.IsZero() {
+		t.Fatalf("expected ack cleared and routerSettled to finish after consumption: ack=%d askedZero=%v", ackAfter, askedAfter.IsZero())
+	}
+
+	// Screen error handoff: if an API error appears before transcript confirmation,
+	// verifyRouterPendingAck hands off to routerSettled's existing error chain.
+	sp.routerQuickRetryWaits = []time.Duration{time.Minute}
+	sp.routerRetryWaits = []time.Duration{time.Minute}
+	mock.setStatusScreen("idle", "Reply with `collie reply`.\nAPI Error: 503 Service Unavailable\n❯ \n")
+	sp.Ingest("chat", mainThread, "you", "trigger error handoff", "", "", "")
+	sp.tick(ctx)
+	sp.mu.Lock()
+	sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+	sp.routerPendingAck[0].deliveredAt = time.Now().Add(-time.Second)
+	sp.mu.Unlock()
+
+	sp.tick(ctx)
+	sp.mu.Lock()
+	retrying := sp.routerRetrying
+	retries := sp.routerRetries
+	ackAfterErr := len(sp.routerPendingAck)
+	sp.mu.Unlock()
+	if ackAfterErr != 0 || !retrying || retries != 1 {
+		t.Fatalf("expected screen error handoff to routerSettled retry chain: ack=%d retrying=%v retries=%d", ackAfterErr, retrying, retries)
+	}
+}
+
+func TestRouterDeliveryAck_ExhaustedRetriesRequeueAndAlert(t *testing.T) {
+	ctx := context.Background()
+	_, sp, mock, logPath := newRouterAckTestEnv(t, "claude", "idle", "❯ \n  ? for shortcuts", true)
+	appendRouterUserLog(t, logPath, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  prior", time.Now().Add(-time.Minute))
+
+	trig := sp.Ingest("chat", mainThread, "you", "important command", "", "", "")
+
+	// Tick 1: initial delivery (attempt 0).
+	sp.tick(ctx)
+	if mock.promptCount() != 1 || trig.Status != "delivered" {
+		t.Fatalf("initial delivery: prompts=%d status=%q", mock.promptCount(), trig.Status)
+	}
+
+	// Tick 2: retry 1/2.
+	time.Sleep(35 * time.Millisecond)
+	sp.tick(ctx)
+	if mock.promptCount() != 2 || trig.Status != "delivered" {
+		t.Fatalf("retry 1: prompts=%d status=%q", mock.promptCount(), trig.Status)
+	}
+
+	// Tick 3: retry 2/2.
+	time.Sleep(35 * time.Millisecond)
+	sp.tick(ctx)
+	if mock.promptCount() != 3 || trig.Status != "delivered" {
+		t.Fatalf("retry 2: prompts=%d status=%q", mock.promptCount(), trig.Status)
+	}
+
+	// Tick 4: 2 retries exhausted -> requeue trigger + emit explicit alert in chat:main.
+	time.Sleep(35 * time.Millisecond)
+	sp.tick(ctx)
+	if mock.promptCount() != 3 {
+		t.Fatalf("exhaustion tick must not send a 4th prompt immediately, got %d", mock.promptCount())
+	}
+
+	sp.mu.Lock()
+	ackLen := len(sp.routerPendingAck)
+	trigStatus := trig.Status
+	trigTargets := append([]string(nil), trig.Targets...)
+	askedZero := sp.routerAskedAt.IsZero()
+	entries := append([]*Entry(nil), sp.st.Entries...)
+	sp.mu.Unlock()
+
+	if ackLen != 0 {
+		t.Fatalf("expected pending ack cleared after requeue, got %d", ackLen)
+	}
+	if trigStatus != "queued" || !slices.Contains(trigTargets, routerName) {
+		t.Fatalf("expected trigger requeued for router, got status=%q targets=%v", trigStatus, trigTargets)
+	}
+	if !askedZero {
+		t.Fatal("expected routerAskedAt cleared after requeue so routerSettled does not log a quiet turn")
+	}
+	foundAlert := false
+	for _, e := range entries {
+		if e.Role == "event" && e.Thread == mainThread && e.Ref == routerName && e.Tone == "error" && strings.Contains(e.Text, "放回队列") {
+			foundAlert = true
+			break
+		}
+	}
+	if !foundAlert {
+		t.Fatalf("expected explicit error event in chat:main after retries exhausted, got entries=%+v", entries)
+	}
+}
+
+func TestRouterDeliveryAck_NormalConsumptionAndMidTurnConsecutiveSends(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("normal consumption never duplicates delivery", func(t *testing.T) {
+		_, sp, mock, logPath := newRouterAckTestEnv(t, "claude", "idle", "❯ \n  ? for shortcuts", true)
+		appendRouterUserLog(t, logPath, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  prior", time.Now().Add(-time.Minute))
+		mock.onPrompt = func(_ int, _, text string) {
+			appendRouterUserLog(t, logPath, text, time.Now())
+		}
+
+		sp.Ingest("chat", mainThread, "you", "hello router", "", "", "")
+		sp.tick(ctx)
+		sp.tick(ctx)
+		time.Sleep(40 * time.Millisecond)
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		ackLen := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if mock.promptCount() != 1 || mock.enterCount() != 0 || ackLen != 0 {
+			t.Fatalf("normal consumption mismatch: prompts=%d enters=%d ackLen=%d, want 1/0/0",
+				mock.promptCount(), mock.enterCount(), ackLen)
+		}
+	})
+
+	t.Run("mid-turn consecutive sends do not overwrite and recover partial drop", func(t *testing.T) {
+		_, sp, mock, logPath := newRouterAckTestEnv(t, "claude", "working", "✻ Thinking… (esc to interrupt)", true)
+		appendRouterUserLog(t, logPath, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  turn 0", time.Now().Add(-time.Minute))
+
+		// Human sends two messages consecutively while Router is mid-turn working.
+		t1 := sp.Ingest("chat", mainThread, "you", "first mid-turn note", "", "", "")
+		sp.tick(ctx)
+		t2 := sp.Ingest("chat", mainThread, "you", "second mid-turn note", "", "", "")
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		ackCount := len(sp.routerPendingAck)
+		var ids0, ids1 []string
+		var mid0, mid1 bool
+		if ackCount == 2 {
+			ids0, mid0 = append([]string(nil), sp.routerPendingAck[0].triggerIDs...), sp.routerPendingAck[0].wasMidTurn
+			ids1, mid1 = append([]string(nil), sp.routerPendingAck[1].triggerIDs...), sp.routerPendingAck[1].wasMidTurn
+		}
+		sp.mu.Unlock()
+		if ackCount != 2 || !slices.Contains(ids0, t1.ID) || !slices.Contains(ids1, t2.ID) || !mid0 || !mid1 {
+			t.Fatalf("mid-turn sends must enqueue independently without overwriting: count=%d ids0=%v(mid=%v) ids1=%v(mid=%v)",
+				ackCount, ids0, mid0, ids1, mid1)
+		}
+
+		// Router finishes Turn 0, consumes ONLY t1 (writes #t1 to transcript), drops t2, and goes idle.
+		prompts := mock.promptTexts()
+		appendRouterUserLog(t, logPath, prompts[0], time.Now())
+		mock.setStatusScreen("idle", "● Replied to first.\n❯ \n  ? for shortcuts")
+
+		// Tick right after idle: t1 is confirmed via #t1; t2 MUST remain pending with bumped preUserCnt.
+		sp.tick(ctx)
+		sp.mu.Lock()
+		remCount := len(sp.routerPendingAck)
+		remIDs := []string(nil)
+		remPre := 0
+		if remCount > 0 {
+			remIDs = append([]string(nil), sp.routerPendingAck[0].triggerIDs...)
+			remPre = sp.routerPendingAck[0].preUserCnt
+		}
+		sp.mu.Unlock()
+		if remCount != 1 || !slices.Contains(remIDs, t2.ID) || remPre != 2 {
+			t.Fatalf("after t1 confirmed, t2 must stay pending with preUserCnt=2: count=%d ids=%v pre=%d", remCount, remIDs, remPre)
+		}
+
+		// A second tick before routerAckDelay must NOT falsely confirm t2 from t1's userCount=2.
+		sp.tick(ctx)
+		sp.mu.Lock()
+		stillCount := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if stillCount != 1 {
+			t.Fatalf("t2 must not be falsely confirmed on second tick by t1's transcript line, got count=%d", stillCount)
+		}
+
+		// After routerAckDelay, t2 is automatically re-delivered (and NOT t1).
+		mock.onPrompt = func(callNum int, _, text string) {
+			if callNum == 3 {
+				appendRouterUserLog(t, logPath, text, time.Now())
+			}
+		}
+		time.Sleep(35 * time.Millisecond)
+		sp.tick(ctx)
+		if mock.promptCount() != 3 {
+			t.Fatalf("expected t2 auto re-delivery as prompt #3, got prompts=%d", mock.promptCount())
+		}
+		p3 := mock.promptTexts()[2]
+		if !hasTriggerIDMarker(p3, t2.ID) || hasTriggerIDMarker(p3, t1.ID) {
+			t.Fatalf("retry prompt should contain only #%s (not #%s), got:\n%s", t2.ID, t1.ID, p3)
+		}
+
+		// Next tick confirms t2 via transcript.
+		sp.tick(ctx)
+		sp.mu.Lock()
+		finalLen := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if finalLen != 0 {
+			t.Fatalf("expected all pending acks cleared after t2 retry consumed, got %d", finalLen)
+		}
+	})
+
+	t.Run("no-transcript engine confirms on non-stale working or real collie reply", func(t *testing.T) {
+		_, sp, mock, _ := newRouterAckTestEnv(t, "custom-tui", "idle", "❯ \n", false)
+
+		// 1) Confirm via non-stale working status.
+		sp.Ingest("chat", mainThread, "you", "no-transcript working check", "", "", "")
+		sp.tick(ctx)
+		mock.setStatusScreen("working", "Working...")
+		sp.tick(ctx)
+		sp.mu.Lock()
+		afterWorking := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if afterWorking != 0 {
+			t.Fatalf("no-transcript engine should confirm on working status, got %d pending", afterWorking)
+		}
+
+		// 2) peer-note entry (Tone="peer-note") must NOT falsely confirm; real collie reply confirms.
+		mock.setStatusScreen("idle", "❯ \n")
+		sp.Ingest("chat", mainThread, "you", "no-transcript reply check", "", "", "")
+		sp.tick(ctx)
+		sp.IngestPeerNote("peer:p1", mainThread, "pal", "note", "", "peer:p1", "fyi note", "fyi")
+		sp.tick(ctx)
+		sp.mu.Lock()
+		afterPeerNote := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if afterPeerNote != 1 {
+			t.Fatalf("peer-note must not falsely confirm router delivery ack, got %d pending", afterPeerNote)
+		}
+
+		sp.Reply(mainThread, "收到，已处理", "", nil)
+		sp.tick(ctx)
+		sp.mu.Lock()
+		afterReply := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if afterReply != 0 {
+			t.Fatalf("real collie reply should confirm no-transcript router delivery ack, got %d pending", afterReply)
+		}
+	})
+
+	t.Run("screen actively working clears ack and auth wall hands off", func(t *testing.T) {
+		_, sp, mock, logPath := newRouterAckTestEnv(t, "claude", "idle", "✻ Thinking… (esc to interrupt)", true)
+		appendRouterUserLog(t, logPath, "[collie] 1 new event\n\n#t0 · chat:main · chat · 10:00\n  prior", time.Now().Add(-time.Minute))
+
+		sp.Ingest("chat", mainThread, "you", "active screen check", "", "", "")
+		sp.tick(ctx)
+		time.Sleep(35 * time.Millisecond)
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		remActive := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if remActive != 0 || mock.promptCount() != 1 || mock.enterCount() != 0 {
+			t.Fatalf("actively working screen must clear ack without retrying: rem=%d prompts=%d enters=%d", remActive, mock.promptCount(), mock.enterCount())
+		}
+
+		// CLI auth wall hands off to handleRouterAuthWall via routerSettled.
+		mock.setStatusScreen("idle", "Select login method:\n1. Claude account with subscription\n2. Anthropic Console account")
+		sp.Ingest("chat", mainThread, "you", "auth wall check", "", "", "")
+		sp.tick(ctx)
+		sp.mu.Lock()
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.routerPendingAck[0].deliveredAt = time.Now().Add(-time.Second)
+		sp.mu.Unlock()
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		rErr := sp.routerErr
+		remAuth := len(sp.routerPendingAck)
+		sp.mu.Unlock()
+		if remAuth != 0 || rErr == nil || rErr.Code != "auth" {
+			t.Fatalf("auth wall should clear pending ack and record auth routerErr, got rem=%d err=%+v", remAuth, rErr)
+		}
+	})
+
+	t.Run("trigger ID marker respects token boundaries", func(t *testing.T) {
+		if hasTriggerIDMarker("[collie] 1 new event\n\n#t10 · chat:main · chat", "t1") {
+			t.Fatal("#t1 must not match #t10")
+		}
+		if !hasTriggerIDMarker("[collie] 1 new event\n\n#t10 · chat:main\n#t1 · chat:main", "t1") {
+			t.Fatal("#t1 must match exact #t1 token")
+		}
+	})
+}

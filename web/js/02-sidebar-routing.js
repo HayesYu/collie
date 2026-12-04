@@ -1,4 +1,5 @@
   // ───────────────────────────── sidebar
+  const ICON_SIDE_CLOSE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   function itemSpec(v, workerThreadMap = null, allEntries = null) {
     const where = (state.machines || []).length > 1 ? machineName(v.machine) + " · " : "";
     const named = v.is_agent && v.name !== ROUTER && !isWorker(v.name) && v.name && !autoName(v.name) && v.topic && v.topic !== v.name ? v.name + " · " : "";
@@ -21,11 +22,6 @@
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
     const baseCardTitle = sub && sub !== sumFull ? `${nmTitle} · ${sub}` : nmTitle;
     const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : baseCardTitle;
-    // Plan A (#t16992): unified 工作中 herd carries a restrained three-state
-    // cue. Blocked rows get the amber micro-bar + 等你确认 cue and are pinned
-    // by the list builder; finished rows split into 刚完工未读 (solid dot +
-    // halo + cue) and 已读完工 (muted glyph + hollow ring). Explicit error /
-    // retrying states always override done/idle cues.
     const herd = herdStateOf(v);
     const herdCls = herd ? ` is-${herd}` : "";
     let dotCls = `dot ${effStatus || ""}`;
@@ -61,8 +57,23 @@
       : subTitle
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
-    const itemCls = `item${sumText || lastErr ? " has-sum" : ""}${linked ? " has-th" : ""}${herdCls}`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
+    const closeWorker = isRealAgent && !v.hub ? findWorkerForAgent(v) : null;
+    const isManagedClose = !!(closeWorker && !closeWorker.ended && !v.hub);
+    const canClose = !!(isRealAgent && v.pane_id && (isManagedClose || v.workspace_id));
+    const closeWorkerName = isManagedClose ? closeWorker.name : "";
+    const closeWsId = v.workspace_id || "";
+    const closeTip = canClose
+      ? (isManagedClose
+        ? tx("side.stopWorkerTip", "停止任务并关闭会话")
+        : tx("side.closeSessionTip", "关闭会话（结束后台进程）"))
+      : "";
+    const closeAria = canClose
+      ? (isManagedClose
+        ? tx("side.stopWorkerAria", "停止任务并关闭 {label}", { label })
+        : tx("side.closeSessionAria", "关闭会话 {label}", { label }))
+      : "";
+    const itemCls = `item${sumText || lastErr ? " has-sum" : ""}${linked ? " has-th" : ""}${canClose ? " has-close" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
@@ -75,9 +86,15 @@
       <span class="${dotCls}" title="${esc(statusTitle)}" aria-hidden="true"></span></a>`;
     const thTip = linked ? (linked.title ? tx("side.openLinkedThread", "打开关联话题：{title}", { title: linked.title }) : tx("side.openLinkedThreadDefault", "打开关联话题抽屉")) : "";
     const thAria = linked ? (linked.title ? tx("side.openLinkedThreadAria", "打开 {label} 关联的话题抽屉：{title}", { label, title: linked.title }) : tx("side.openLinkedThreadAriaDefault", "打开 {label} 关联的话题抽屉", { label })) : "";
-    const html = !linked
+    const thBtnHtml = linked
+      ? `<button type="button" class="item-th-btn" data-agent-thread="${esc(linked.rootId)}" data-agent-focus="${esc(linked.focusId)}" aria-expanded="false" title="${esc(thTip)}" aria-label="${esc(thAria)}">${ICON_TOPIC}</button>`
+      : "";
+    const closeBtnHtml = canClose
+      ? `<button type="button" class="item-close-btn" data-side-close-pane="${esc(v.pane_id)}"${closeWorkerName ? ` data-side-close-worker="${esc(closeWorkerName)}"` : ""}${closeWsId ? ` data-side-close-ws="${esc(closeWsId)}"` : ""} title="${esc(closeTip)}" aria-label="${esc(closeAria)}">${ICON_SIDE_CLOSE}</button>`
+      : "";
+    const html = !(linked || canClose)
       ? `<li>${card}</li>`
-      : `<li class="item-wrap">${card}<button type="button" class="item-th-btn" data-agent-thread="${esc(linked.rootId)}" data-agent-focus="${esc(linked.focusId)}" aria-expanded="false" title="${esc(thTip)}" aria-label="${esc(thAria)}">${ICON_TOPIC}</button></li>`;
+      : `<li class="item-wrap">${card}${thBtnHtml}${closeBtnHtml}</li>`;
     return {
       key: "p:" + (v.pane_id || v.name || ""),
       sig: html,
@@ -91,6 +108,7 @@
         status: effStatus || "", statusTitle,
         dotCls, subHtml,
         linked, thTip, thAria,
+        canClose, closeWorkerName, closeWsId, closeTip, closeAria,
       },
     };
   }
@@ -156,13 +174,7 @@
     return { text: "", err: false, title: tx("side.autoTip", "自动化 · {text}", { text: idleDetail }) };
   }
 
-  // ── Plan A (#t16992): unified 工作中 three-state herd + tightened Recent ──
-  // Recent collapses to the first N rows; the expand/collapse choice reuses the
-  // persisted `extAll` store key (localStorage collie.extAll).
   const RECENT_PLAN_A_N = 3;
-  // Per-pane completion signatures for the 刚完工未读 → 已读完工 transition.
-  // Keyed `p:<pane_id>`; value `<status>@<createdMs>`. A status/creation change
-  // (a fresh episode on the same pane) re-arms the unread cue.
   const HERD_SEEN_STORE_KEY = "planAHerdSeen";
   function herdSeenMap() {
     const m = store.get(HERD_SEEN_STORE_KEY, {});
@@ -185,6 +197,7 @@
     if (st === "done") {
       return herdSeenMap()[herdPaneKey(v)] === herdSigOf(v) ? "read-done" : "unread";
     }
+    if (st === "idle" || st === "gone") return "read-done";
     return "running";
   }
   function markHerdSeen(paneId, sig) {
@@ -224,17 +237,19 @@
   }
   function syncNavPendingBadge(allEntries = null, blockedCount = null) {
     const pend = activePending();
-    const bCount = blockedCount === null ? (state.agents || []).filter(isAgentAskVisible).length : blockedCount;
-    syncDocTitleAndBadge(pend.length, bCount);
-    const unreadCount = pend.length === 0 && view !== "collie" ? computeUnreadInfo(allEntries || chatEntries()).count : 0;
+    const bCount = blockedCount === null ? (state.agents || []).filter(isAgentAskVisible).length : Math.max(0, Number(blockedCount) || 0);
+    const totalPending = pend.length + bCount;
+    syncDocTitleAndBadge(totalPending, 0);
+    if (typeof syncNotebookPendingIndicators === "function") syncNotebookPendingIndicators(totalPending, bCount);
+    const unreadCount = totalPending === 0 && view !== "collie" ? computeUnreadInfo(allEntries || chatEntries()).count : 0;
     const np = $("#nav-pending");
     if (!np) return;
-    if (pend.length > 0) {
+    if (totalPending > 0) {
       np.hidden = false;
       np.classList.add("attn");
       np.classList.remove("unread");
-      setText(np, pend.length > 99 ? "99+" : String(pend.length));
-      const lbl = tx("side.pendingCount", "{n} 条待处理", { n: pend.length });
+      setText(np, totalPending > 99 ? "99+" : String(totalPending));
+      const lbl = tx("side.pendingCount", "{n} 条待拍板", { n: totalPending });
       if (np.title !== lbl) { np.title = lbl; np.setAttribute("aria-label", lbl); }
     } else if (unreadCount > 0) {
       np.hidden = false;
@@ -251,7 +266,7 @@
       if (np.title !== "") { np.title = ""; np.removeAttribute("aria-label"); }
     }
     const railCollieDot = $("#rail-collie-dot");
-    if (railCollieDot) railCollieDot.hidden = !(pend.length > 0 || unreadCount > 0);
+    if (railCollieDot) railCollieDot.hidden = !(totalPending > 0 || unreadCount > 0);
   }
   // O(1)-ish click-frame sidebar active sync: toggles only active classes + unread badge
   // without rebuilding #live-list/#recent-list/#shells innerHTML on route changes.
@@ -327,7 +342,6 @@
     sideRenderedOnce = true;
     const allEntries = chatEntries();
     const wtMap = computeWorkerThreadMap(null, allEntries);
-    const blocked = state.agents.filter((a) => effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
     // Plan A: the separate #attention section is gone; blocked rows are pinned
     // to the top of #live-list inside renderSessions() (same stable order).
 
@@ -335,15 +349,12 @@
     const multi = machines.length > 1;
 
     renderSessions(wtMap, allEntries);
-    patchKeyedList($("#shells"), state.shells.map((s) => itemSpec(s, wtMap, allEntries)));
+    patchKeyedList($("#shells"), state.shells.map((s) => itemSpec(s, wtMap, allEntries)), 1);
     setText($("#shell-count"), state.shells.length || "");
     $("#shell-group").hidden = state.shells.length === 0;
 
     const online = machines.filter((m) => m.local ? state.ok : m.online).length;
     setConnDotState(online > 0);
-    // Rich long text stays in the tooltip; the visible footer label is the Plan A
-    // noun-led compact form 「设备 · 本机在线」 / 「设备 · N 在线」 (single inline
-    // line, zero height gain vs the old status-text span).
     const devStatusLong = !online
       ? tx("side.herdrUnavailable", "herdr 不可用")
       : multi
@@ -388,7 +399,7 @@
     }
     const dotCls = "dot " + collieDot(r.status);
     if ($("#nav-collie-dot").className !== dotCls) $("#nav-collie-dot").className = dotCls;
-    syncNavPendingBadge(allEntries, blocked.length);
+    syncNavPendingBadge(allEntries);
     // Keep #nav-int-err hidden: error count lives once in #nav-auto-sub to avoid duplicate digits (#t23443).
     const nie = $("#nav-int-err");
     if (nie) {
@@ -419,19 +430,9 @@
     }
     const navAutoPills = nie?.closest?.(".nav-auto-pills") || navQueue?.closest?.(".nav-auto-pills") || $(".nav-auto-pills");
     if (navAutoPills) navAutoPills.hidden = true;
-    const tabInboxCnt = $("#auto-tab-inbox-cnt");
-    if (tabInboxCnt) {
-      const q = Number(sup.queued) || 0;
-      tabInboxCnt.hidden = q <= 0;
-      setText(tabInboxCnt, q > 0 ? String(q) : "");
-    }
     syncSideActive({ skipBadge: true });
   }
 
-  // ───────────────────────────── routing & scroll restoration
-  // Track in-app history depth on history.state so the header back button pops
-  // back to the exact caller view when available, and falls back inside Collie
-  // on deep links or fresh standalone PWA launches without exiting the app.
   let navCur = typeof history.state?.collieIdx === "number" ? history.state.collieIdx : 0;
   let booted = false;
   // Saved reading position per history entry (collieIdx) and per logical route.
@@ -833,12 +834,7 @@
           if (collieLayoutLock !== lock) return;
           if (sync) { finish(); return; }
           if (_isGlideActive()) {
-            // Keep collieLayoutLock armed for the full glide duration; _drawerGlideCleanup
-            // releases it atomically once the final grid track settles.
-            if (view === "collie") {
-              applyColliePos(sc, snap);
-              updateSuperJump();
-            }
+            if (view === "collie") applyColliePos(sc, snap);
             return;
           }
           finish();
@@ -950,9 +946,6 @@
     apply();
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
   }
-  // Defer scroll-anchor capture until scrolling truly settles (`scrollend` + trailing coalesce
-  // so stepped wheel ticks or programmatic frame-by-frame scroll never trigger per-frame anchors).
-  // route() still captures synchronously before departing a view.
   let scrollEndTimer = 0;
   function scheduleScrollSettleCapture(delayMs) {
     clearTimeout(scrollEndTimer);
@@ -1035,6 +1028,7 @@
     if (parked) {
       clearSuperEnterMarks($("#super-thread"));
       clearSuperFlipMarks($("#super-thread"));
+      gmIn(col, "");
       if (collieMounted || (!col.hidden && superBodyKey)) {
         collieMounted = true;
         if (!col.hidden && col.classList.contains("is-parked")) return;
@@ -1066,7 +1060,6 @@
     const entries = allEntries || chatEntries();
     const r = sup.router || {};
     const pend = activePending();
-    const pins = activePinned();
     return [
       entriesFingerprint(entries),
       r.status || "",
@@ -1083,8 +1076,8 @@
       routerQueued() || 0,
       workerStateFingerprint(),
       superThreadWorkerFingerprint(),
-      pend.map((p) => p.id).join(","),
-      pins.map((p) => p.id).join(","),
+      pend.map((p) => `${p.id}:${pendingKindOf(p)}:${p.reversible ? 1 : 0}`).join(","),
+      (state.agents || []).filter(isAgentAskVisible).map((a) => a.pane_id || a.id || "").join(","),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
       readCursorId || "",
@@ -1161,7 +1154,7 @@
     }
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); extCur = null; }
     if (view === "pane" && (next !== "pane" || id !== current)) { detailPeekMode = ""; closeStream(); }
-    if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); closeMemoryReader({ silent: true }); disconnectInboxObserver(); }
+    if (view === "auto" && next !== "auto") { clearInterval(autoTimer); clearMemoryHighlights(); disconnectInboxObserver(); }
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
     if (prevView === "collie" && next !== "collie") {
       if (replyTo && isSuperComposerEmpty()) setReply(null);
@@ -1337,6 +1330,11 @@
     }
     syncQuotaContext();
     if (toastHost?.children?.length > 0) syncToastTopOffset(toastHost);
+    if (prevView !== undefined && (prevView !== next || ((next === "pane" || next === "ext") && id !== prevId))) {
+      const vEl = (v) => v ? $(v === "pane" ? "#detail" : "#v-" + v) : (narrow() ? $(".side") : 0);
+      if (prevView !== next) gmIn(vEl(prevView), "");
+      gmIn(vEl(next), "is-gm-in", 1);
+    }
   }
   addEventListener("popstate", () => {
     if (handleDrawerPopState()) return;

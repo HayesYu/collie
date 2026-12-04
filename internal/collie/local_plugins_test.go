@@ -1181,7 +1181,6 @@ func TestLocalPluginWebURLWebSyncContract(t *testing.T) {
 		for _, want := range []string{
 			`.int-foot-acts`,
 			`.int-web-link`,
-			`#v-auto .int-web-link`,
 		} {
 			if !strings.Contains(src, want) {
 				t.Errorf("%s missing %q", p, want)

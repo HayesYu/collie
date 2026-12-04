@@ -39,8 +39,12 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(
     src.includes("@starting-style") &&
       src.includes("@keyframes wd-enter-down") &&
-      src.includes(".turn.is-earlier-entering"),
-    name + " must define @starting-style entry and pure-GPU .turn.is-earlier-entering animation",
+      src.includes(".turn.is-earlier-entering") &&
+      src.includes(".turn > .is-earlier-entering") &&
+      src.includes("animation: wd-enter-down 440ms cubic-bezier(.22, .61, .36, 1) var(--wd-earlier-delay, 0ms) both;") &&
+      src.includes("animation: earlier-core-breathe 2.4s ease-in-out infinite;") &&
+      src.includes("animation: earlier-ring-breathe 2.4s cubic-bezier(.22, .61, .36, 1) infinite;"),
+    name + " must define @starting-style entry, calm 2.4s breathing dot, and 440ms staggered .is-earlier-entering animation",
   );
   assert.ok(
     src.includes("@media (prefers-reduced-motion: no-preference)") &&
@@ -511,10 +515,13 @@ function flushAllTimers() {
   assert.equal(afterTurns[5], turn12, "turn12 preserved in place (same DOM node)");
   assert.equal(afterTurns[6], turn13, "turn13 preserved in place (same DOM node)");
 
-  // ONLY the 3 newly prepended turns receive .is-earlier-entering!
+  // ONLY the 3 newly prepended turns receive .is-earlier-entering with bottom-to-top stagger!
   for (let i = 0; i < 3; i++) {
     assert.equal(afterTurns[i].classList.contains("is-earlier-entering"), true, "new prepended turn[" + i + "] must have .is-earlier-entering");
   }
+  assert.equal(afterTurns[2].style.getPropertyValue("--wd-earlier-delay"), "", "closest prepended turn starts immediately (0ms delay)");
+  assert.equal(afterTurns[1].style.getPropertyValue("--wd-earlier-delay"), "40ms", "second-closest prepended turn staggers by 40ms");
+  assert.equal(afterTurns[0].style.getPropertyValue("--wd-earlier-delay"), "80ms", "third-closest prepended turn staggers by 80ms");
   for (let i = 3; i < 7; i++) {
     assert.equal(afterTurns[i].classList.contains("is-earlier-entering"), false, "existing turn[" + i + "] must NOT get .is-earlier-entering");
     assert.equal(afterTurns[i].classList.contains("is-entering"), false, "existing turn[" + i + "] must NOT replay .is-entering");
@@ -535,6 +542,7 @@ function flushAllTimers() {
   assert.equal(newTurn7.classList.contains("is-earlier-entering"), true, "bubbled child animationend must not clear .is-earlier-entering");
   newTurn7.dispatch("animationend", { target: newTurn7 });
   assert.equal(newTurn7.classList.contains("is-earlier-entering"), false, "own animationend clears .is-earlier-entering");
+  assert.equal(newTurn7.style.getPropertyValue("--wd-earlier-delay"), "", "own animationend clears --wd-earlier-delay");
   // Failsafe timer cleans remaining turns
   flushAllTimers();
   for (const n of afterTurns) {
@@ -678,6 +686,109 @@ function flushAllTimers() {
   assert.equal(beforeChunkTurn.classList.contains("is-earlier-entering"), false, "existing tail turn stays un-animated");
   assert.equal(beforeChunkTurn.getBoundingClientRect().top, beforeChunkTop, "0.0px drift during near-top chunk backfill");
   flushAllTimers();
+
+  // ─── Test K: Minimum visible dwell prevents loading blink once indicator became visible, without slowing fast (<190ms) or slow (>=610ms) fetches ───
+  function flushMicrotasks() {
+    return Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve());
+  }
+  function advanceMockTime(ms) {
+    mockNow += ms;
+    const due = [...timers.entries()].filter(([, item]) => (item.at || 0) <= mockNow).sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+    for (const [id, item] of due) {
+      if (!timers.has(id)) continue;
+      timers.delete(id);
+      item.fn();
+    }
+  }
+  // Wrap setTimeout so new timers record their scheduled deadline against mockNow for Test K
+  const origSetTimeout = ctx.setTimeout;
+  ctx.setTimeout = (fn, ms) => {
+    const id = ++timerSeq;
+    timers.set(id, { fn, ms: ms || 0, at: mockNow + (ms || 0) });
+    return id;
+  };
+  T.resetEarlier(wd, (c) => "/api/panes/w-dwell:p1/earlier?before=" + c);
+  wd._sig = ""; wd._blocks = null; wd._turnIds = null; wd._turnDataSigs = null; wd._turnContentKeys = null;
+  wd._msgs = makeTurnMsgs(50, 4);
+  wd._liveEarlier = 600;
+  wd._redraw();
+  wd.scrollTop = 10;
+  const t50 = T.getThreadTurnNodes(wd)[0];
+  const t50Top0 = t50.getBoundingClientRect().top;
+
+  // K1: Fast manual fetch (80ms < 190ms) -> commits immediately (0ms artificial dwell)
+  let resolveFast;
+  nextApiResp = () => new Promise((res) => { resolveFast = res; });
+  const pFast = T.loadEarlier(wd);
+  mockNow += 80;
+  resolveFast({ messages: makeTurnMsgs(48, 2), earlier: 400 });
+  await pFast;
+  assert.equal(T.getThreadTurnNodes(wd).length, 6, "fast <190ms fetch commits immediately with zero dwell");
+  assert.equal(t50.getBoundingClientRect().top, t50Top0, "0.0px drift on fast fetch");
+  flushAllTimers();
+
+  // K2: Medium manual fetch (230ms: 40ms past 190ms anti-flash) -> holds calmly for remaining 380ms dwell, then commits with 0px drift
+  const t48 = T.getThreadTurnNodes(wd)[0];
+  wd.scrollTop = 10;
+  const t48Top0 = t48.getBoundingClientRect().top;
+  let resolveMed;
+  nextApiResp = () => new Promise((res) => { resolveMed = res; });
+  let medSettled = false;
+  const pMed = T.loadEarlier(wd).then(() => { medSettled = true; });
+  mockNow += 230;
+  resolveMed({ messages: makeTurnMsgs(46, 2), earlier: 200 });
+  await flushMicrotasks();
+  assert.equal(medSettled, false, "medium 230ms fetch holds for calm min visible dwell instead of blinking for 40ms");
+  assert.equal(T.findEarlierRow(wd).classList.contains("is-loading"), true, "indicator remains calmly in .is-loading during dwell");
+  assert.equal(T.getThreadTurnNodes(wd).length, 6, "turns not prematurely prepended mid-dwell");
+  advanceMockTime(300); // visible 340ms < 420ms -> still holding
+  await flushMicrotasks();
+  assert.equal(medSettled, false, "still holding at 340ms visible (<420ms)");
+  advanceMockTime(100); // visible 440ms >= 420ms -> commits cleanly
+  await pMed;
+  assert.equal(medSettled, true, "medium fetch commits cleanly after 420ms min visible dwell");
+  assert.equal(T.getThreadTurnNodes(wd).length, 8, "2 older turns prepended after dwell");
+  assert.equal(t48.getBoundingClientRect().top, t48Top0, "0.0px drift after dwell commit");
+  flushAllTimers();
+
+  // K3: Slow manual fetch (680ms: already visible 490ms >= 420ms) -> commits immediately (0ms extra wait)
+  let resolveSlow;
+  nextApiResp = () => new Promise((res) => { resolveSlow = res; });
+  const pSlow = T.loadEarlier(wd);
+  mockNow += 680;
+  resolveSlow({ messages: makeTurnMsgs(44, 2), earlier: 100 });
+  await pSlow;
+  assert.equal(T.getThreadTurnNodes(wd).length, 10, "slow >=610ms fetch commits immediately with 0ms extra wait");
+  flushAllTimers();
+
+  // K4: Worker switch mid-dwell cancels dwell immediately without polluting next worker
+  let resolveSwitchDwell;
+  nextApiResp = () => new Promise((res) => { resolveSwitchDwell = res; });
+  const pSwitchDwell = T.loadEarlier(wd);
+  mockNow += 240;
+  resolveSwitchDwell({ messages: makeTurnMsgs(42, 2), earlier: 0 });
+  await flushMicrotasks();
+  assert.equal(wd._loadingEarlier, true, "waiting in dwell before worker switch");
+  T.resetEarlier(wd, (c) => "/api/panes/w-next:p1/earlier?before=" + c);
+  await pSwitchDwell;
+  assert.equal(T.getThreadTurnNodes(wd).length, 10, "worker switch mid-dwell cleanly cancels without applying stale page");
+
+  // K5: prefers-reduced-motion: reduce skips dwell even on medium 230ms fetch
+  reducedMotion = true;
+  wd._liveEarlier = 100;
+  wd._redraw();
+  let resolveReducedMed;
+  nextApiResp = () => new Promise((res) => { resolveReducedMed = res; });
+  const pReducedMed = T.loadEarlier(wd);
+  mockNow += 230;
+  resolveReducedMed({ messages: makeTurnMsgs(40, 2), earlier: 0 });
+  await pReducedMed;
+  assert.equal(T.getThreadTurnNodes(wd).length, 6, "reduced-motion commits immediately without artificial dwell");
+  for (const n of T.getThreadTurnNodes(wd)) {
+    assert.equal(n.classList.contains("is-earlier-entering"), false, "reduced-motion skips .is-earlier-entering on medium fetch");
+  }
+  reducedMotion = false;
+  ctx.setTimeout = origSetTimeout;
 
   console.log("worker earlier load anim & anchor contracts ok");
 })().catch((err) => {

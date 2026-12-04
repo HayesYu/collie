@@ -1,9 +1,6 @@
 /* ─── v0.2.92: Decision Card Micro-Upgrade (inline 「补充一句」 + collapsible <details> receipt) ─── */
 .decision-wrap { margin: 2px 0 6px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; min-width: 0; max-width: 100%; overflow: visible; }
 .decision-wrap > .reply-opts { margin: 0; }
-/* #t17337 Rule 2: an immediately-preceding --opt card receded by an unquoted
-   direct reply leaves the pending bar/badge and softens in-stream while keeping
-   every capsule clickable (returns to full contrast on hover/focus). */
 .decision-wrap.is-receded > .reply-opts {
   opacity: .6;
   transition: opacity .16s ease;
@@ -555,7 +552,7 @@
 .csv-wrap {
   flex: 1; min-height: 0; overflow: auto; max-inline-size: 100%;
   overscroll-behavior: contain; outline: none;
-  scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
+  scrollbar-width: thin;
 }
 .csv-wrap:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--fg) 18%, transparent); }
 .csv-table {
@@ -968,6 +965,15 @@
     background: linear-gradient(100deg, transparent 18%, var(--rv-skel-sheen, rgba(255, 255, 255, .58)) 50%, transparent 82%);
     transform: translate3d(-100%, 0, 0);
     animation: rv-skel-sweep 1.85s cubic-bezier(.4, 0, .2, 1) infinite;
+  }
+  /* Keep off-screen unloaded gallery tiles & active-scroll spinners inside #super-thread from
+     promoting GPU layers or cascading Overlap compositing layers across subsequent div.say rows. */
+  #super-thread .gal-tile:has(img:not([src])):not(.broken)::after {
+    content: none;
+    animation: none;
+  }
+  #v-collie .viewer.chatbg.is-scrolling #super-thread :is(.gal-tile, .dot, .dl-spin)::after {
+    animation: none;
   }
 }
 .file-gallery .gal-more {
@@ -1387,7 +1393,6 @@ details.md-fold > summary::before {
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
   transform: rotate(0deg);
   transform-origin: center;
-  will-change: transform;
 }
 details.md-fold > summary:hover::before,
 details.md-fold[open] > summary::before { background-color: var(--fg-2); }
@@ -2426,8 +2431,6 @@ a.url.entity-pill .ep-ref { font-weight: 550; color: var(--fg); font-variant-num
   #v-collie .say[data-enter="collie"] .msg.assistant > [data-cm-list="1"] > li:nth-child(n + 9) {
     animation-delay: var(--cm-delay, 960ms);
   }
-  /* Rich media (tables/code/KPI/steps/Callout/Mermaid/SVG/HTML cards) & interactive blocks:
-     0-displacement gentle pure fade-in without mask-image (preserves focus outlines on interactive & scroll regions) */
   #v-collie .say[data-enter^="collie"] .msg.assistant > :is(
     pre, table, figure, img, svg,
     .code-block, .md-code, .md-table, .md-table-card, .md-math-block,
@@ -2517,4 +2520,15 @@ a.url.entity-pill .ep-ref { font-weight: 550; color: var(--fg); font-variant-num
 @keyframes cm-chk-draw {
   to { stroke-dashoffset: 0; }
 }
+
+.side :is(.item,.nav-item,.more-row,.name,.sub,.dot,.sr-dot,.item-st-badge,.count),.tabs button,.sdot,.int-status-txt,.np-dot,.th-pop-dot{transition:color .16s,opacity .16s,background-color .16s,box-shadow .16s}
+@media (prefers-reduced-motion: no-preference) {
+  #auto-body.is-gm-panel-in > *, .is-gm-in { animation: gm-in .17s var(--ease-out-expo); }
+  .is-gm-item-in { --gm-y: -4px; animation: gm-in .19s var(--ease-out-expo) backwards; }
+  .is-gm-swap { animation: gm-swap .16s ease-out; }
+}
+@media (prefers-reduced-motion: reduce) { .switch::after { transition: none; } }
+@keyframes gm-in { from { opacity: 0; transform: translate3d(0, var(--gm-y, 4px), 0); } }
+@keyframes gm-swap { from { opacity: .5; } }
+
 

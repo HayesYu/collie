@@ -142,6 +142,8 @@ func (sp *Super) markSupersededLocked(e *Entry, newerID string, at time.Time) bo
 	}
 	e.Pick = &DecisionPick{State: PickStateSuperseded, At: at, By: newerID}
 	sp.st.Dismissed[e.ID] = true
+	sp.untrackPendingLocked(e.ID)
+	sp.persistEntryMutationLocked(e)
 	for _, x := range sp.st.Entries {
 		if x != nil && x != e && x.Pick != nil &&
 			x.Pick.State == PickStateSuperseded && x.Pick.By == e.ID {

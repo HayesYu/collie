@@ -66,7 +66,7 @@ assert.ok(!cssSrc.includes(".chip:hover .chip-name") && !/\.chip\s*\{[^}]*interp
 // 10) De-colliding labels: left sidebar 工作中 vs notebook section-1 进行中 / 话题 + folded 历史话题
 assert.ok(htmlSrc.includes('<h2>工作中 <span class="count" id="live-count"></span></h2>'), "Item 10: left sidebar uses 工作中");
 assert.ok(!htmlSrc.includes('<h2>进行中 <span class="count" id="live-count"></span></h2>'), "Item 10: left sidebar no longer uses 进行中");
-assert.ok(htmlSrc.includes('>进行中</button>') && htmlSrc.includes('>话题</span>') && appSrc.includes('>历史话题</h3>'), "Item 10: section 1 uses inline 进行中/话题 switcher and folded 历史话题");
+assert.ok(htmlSrc.includes('>进行中</button>') && htmlSrc.includes('>话题</span>') && appSrc.includes('id="np-h-th-inactive"') && appSrc.includes('"历史话题"'), "Item 10: section 1 uses inline 进行中/话题 switcher and folded 历史话题");
 // 11) Zero view-switch jitter on #notes-pane (#t12442): no always-replaying np-swap-in animation
 assert.ok(!cssSrc.includes("np-swap-in"), "Item 11: remove np-swap-in keyframe that replayed opacity/translateY jitter on route return");
 

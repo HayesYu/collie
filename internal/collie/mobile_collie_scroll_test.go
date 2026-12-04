@@ -653,10 +653,10 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.equal(thumbImg.width, 640, "live img width stamped in-place");
   assert.equal(thumbImg.height, 480, "live img height stamped in-place");
 
-  // Trigger a pin update on e300 via renderSuper -> only e300 updates, all other 199 messages reused!
-  T.setSup({ router: { status: "idle", alive: true }, entries: initial200, workers: [], pending: [], pinned: [{ id: "e300", at: initial200[199].at, role: "collie", summary: "p" }], earlier: true });
+  // Trigger a later update on e300 via renderSuper -> only e300 updates, all other 199 messages reused!
+  T.setSup({ router: { status: "idle", alive: true }, entries: initial200, workers: [], pending: [{ id: "e300", at: initial200[199].at, summary: "p", kind: "later" }], earlier: true });
   T.renderSuper();
-  assert.equal(superThread._colliePatchStats.lastUpdated, 1, "only pinned e300 updated, ZERO unrelated collie messages replaced after image load");
+  assert.equal(superThread._colliePatchStats.lastUpdated, 1, "only later e300 updated, ZERO unrelated collie messages replaced after image load");
   for (let i = 0; i < rowsBefore.length - 1; i++) {
     if (rowsBefore[i].querySelector?.('.msg[data-id="e300"]')) continue;
     assert.strictEqual(superThread.children[i], rowsBefore[i], "DOM identity preserved at row " + i);

@@ -411,7 +411,20 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			}
 		}
 		var he *HerdrError
+		var authErr *CLIAuthRequiredError
 		blocked := err != nil && errors.As(err, &he) && he.Code == "agent_not_ready"
+		if blocked && pane != "" && sp.s != nil && sp.s.herdr != nil {
+			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			rr, rerr := sp.s.herdr.Read(rctx, pane, "detection", "text", 0)
+			rcancel()
+			if rerr == nil {
+				if wall, ok := detectCLIAuthWall(rr.Text); ok {
+					err = &CLIAuthRequiredError{Kind: canon, Reason: wall.Reason, Waiting: wall.Waiting}
+					blocked = false
+				}
+			}
+		}
+		isCLIAuthErr := errors.As(err, &authErr)
 		if pane != "" && (err == nil || blocked) {
 			sp.s.herdr.RememberRun(pane, model, effort)
 		}
@@ -448,8 +461,12 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 				w.PaneID, w.WorkspaceID = pane, ws
 				w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, ws)
 			}
-			w.Status, w.Ended, w.Note = "failed", true, err.Error()
-			w.LastError = clip(strings.TrimSpace(err.Error()), 200)
+			errText := err.Error()
+			if isCLIAuthErr {
+				errText = formatWorkerCLIAuthError(canon)
+			}
+			w.Status, w.Ended, w.Note = "failed", true, errText
+			w.LastError = clip(strings.TrimSpace(errText), 200)
 			if w.Session == "" {
 				w.StartupFailed = true
 			}
@@ -459,7 +476,11 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			sp.mu.Unlock()
 			if !tell(err) {
 				sp.mu.Lock()
-				sp.ingestLocked("worker", thread, name, fmt.Sprintf("worker %s failed to start: %v", name, err), "", "", name)
+				trigBody := fmt.Sprintf("worker %s failed to start: %v", name, err)
+				if isCLIAuthErr {
+					trigBody = formatWorkerCLIAuthTrigger(name, canon)
+				}
+				sp.ingestLocked("worker", thread, name, trigBody, "", "", name)
 				sp.mu.Unlock()
 			}
 			return
@@ -632,6 +653,8 @@ func (sp *Super) Report(name, text string) error {
 	delete(sp.workerPromptAt, name)
 	delete(sp.workerBgCheckAt, name)
 	delete(sp.workerPendingAck, name)
+	delete(sp.workerWatchdog, name)
+	delete(sp.lastScreen, name)
 	w.LastReport, w.ReportAt = text, now
 	w.LastError = ""
 	w.RetryCount = 0

@@ -1251,6 +1251,9 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 	talkingSection := routerStr[start:end]
 	normalizedTalking := strings.Join(strings.Fields(talkingSection), " ")
 	for _, want := range []string{
+		"**Save the human's attention**: speak up only for an outcome, a decision needed, or a blocker; stay silent otherwise.",
+		"1–3 plain sentences stating outcome, user impact, key numbers, and decisions needed",
+		"keep technical details in the background",
 		"fenced `metrics`, each line `Label | Value | +Delta` or `Label | Value`",
 		"fenced `steps`, each line `[x]`/`[~]`/`[!]`/`[ ] Title | Note` for done/active/error/todo",
 		"`<details><summary>…</summary>…</details>`",
@@ -1258,12 +1261,11 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 		"Markdown tables",
 		"KaTeX math",
 		"code blocks",
-		"keep routine short replies plain text",
-		"prefer one diagram over bullet walls",
+		"prefer one clear diagram over prose",
 		"`mermaid` (flow/sequence/state)",
-		"`svg` (`--collie-*` + pure-CSS motion, no scripts)",
+		"`svg` (custom/live, `--collie-*` + pure-CSS motion, script-free)",
 		"`html-card`",
-		"heavy charts/full reports via worker `--file`",
+		"share files/heavy charts via `--file PATH` as clean tappable file cards",
 	} {
 		if !strings.Contains(normalizedTalking, want) {
 			t.Fatalf("ROUTER.md Talking to the human section missing %q:\n%s", want, talkingSection)
@@ -1272,20 +1274,31 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 	if strings.Contains(talkingSection, "Use them only when") {
 		t.Fatalf("ROUTER.md should use intuitive scenario guidance instead of discouraging 'Use them only when':\n%s", talkingSection)
 	}
-	richStart := strings.Index(talkingSection, "- Chat natively renders rich blocks")
-	if richStart < 0 {
-		t.Fatalf("ROUTER.md Talking to the human section missing rich blocks bullet:\n%s", talkingSection)
+	if talkingLen := len(strings.TrimSpace(talkingSection)); talkingLen > 1900 {
+		t.Fatalf("ROUTER.md Talking to the human section too verbose (%d bytes > 1900):\n%s", talkingLen, talkingSection)
 	}
-	if richLen := len(strings.TrimSpace(talkingSection[richStart:])); richLen > 1100 {
-		t.Fatalf("ROUTER.md rich blocks guidance too verbose (%d bytes > 1100):\n%s", richLen, talkingSection[richStart:])
+	richStart := strings.Index(talkingSection, "- Match format to information shape")
+	richEnd := strings.Index(talkingSection, "\n- Always pass `--re")
+	if richStart < 0 || richEnd <= richStart {
+		t.Fatalf("ROUTER.md Talking to the human section missing format-mapping block:\n%s", talkingSection)
 	}
-	for _, mirror := range []string{"AGENTS.md", "GEMINI.md", "CLAUDE.md"} {
-		b, err := os.ReadFile(filepath.Join(sp.routerDir(), mirror))
-		if err != nil {
-			t.Fatalf("read %s: %v", mirror, err)
+	if richLen := len(strings.TrimSpace(talkingSection[richStart:richEnd])); richLen > 1150 {
+		t.Fatalf("ROUTER.md format-mapping guidance too verbose (%d bytes > 1150):\n%s", richLen, talkingSection[richStart:richEnd])
+	}
+	activeMirror := routerInstructionFile(sp.st.Settings.RouterKind)
+	b, err := os.ReadFile(filepath.Join(sp.routerDir(), activeMirror))
+	if err != nil {
+		t.Fatalf("read %s: %v", activeMirror, err)
+	}
+	if string(b) != routerStr {
+		t.Fatalf("%s diverged from ROUTER.md", activeMirror)
+	}
+	for _, mirror := range routerInstructionMirrors {
+		if mirror == activeMirror {
+			continue
 		}
-		if string(b) != routerStr {
-			t.Fatalf("%s diverged from ROUTER.md", mirror)
+		if _, err := os.Stat(filepath.Join(sp.routerDir(), mirror)); !os.IsNotExist(err) {
+			t.Fatalf("stale mirror %s must not exist for router kind %q", mirror, sp.st.Settings.RouterKind)
 		}
 	}
 }

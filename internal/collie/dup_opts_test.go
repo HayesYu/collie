@@ -194,8 +194,8 @@ func TestDupOptionsDifferentTopicsAndThreadsUntouched(t *testing.T) {
 	// The pending bar/count is main-thread-only by existing design; the two
 	// peer-thread cards stay open in their own thread drawers (asserted above).
 	ids := dupPendingIDs(sp)
-	if len(ids) != 2 || ids[0] != a.ID || ids[1] != b.ID {
-		t.Fatalf("main-thread pending IDs = %v, want [%s %s]", ids, a.ID, b.ID)
+	if len(ids) != 2 || ids[0] != b.ID || ids[1] != a.ID {
+		t.Fatalf("main-thread pending IDs = %v, want [%s %s]", ids, b.ID, a.ID)
 	}
 }
 

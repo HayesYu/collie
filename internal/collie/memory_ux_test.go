@@ -18,18 +18,18 @@ const assert = require("assert");
 const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
-// ─── 1. Static CSS contracts (minimal paper-flow, 0 reflow, monochrome, highlight & native dialog) ───
+// ─── 1. Static CSS contracts (770dbf2 monochrome hierarchy + highlight + plain MD okr.md fold) ───
 assert.ok(cssSrc.includes("::highlight(mem-search)"), "CSS must style ::highlight(mem-search)");
 assert.ok(cssSrc.includes("mark.mem-hl"), "CSS must provide mark.mem-hl fallback style");
-assert.ok(cssSrc.includes("#v-auto .mem-search {"), "CSS must define #v-auto .mem-search");
-assert.ok(cssSrc.includes("#v-auto .mem-okr-stream {"), "CSS must define #v-auto .mem-okr-stream");
-assert.ok(cssSrc.includes("#v-auto .mem-paper-row {"), "CSS must define #v-auto .mem-paper-row");
-assert.ok(cssSrc.includes("#v-auto .mem-rules-paper {"), "CSS must define #v-auto .mem-rules-paper");
-assert.ok(cssSrc.includes("#v-auto .mem-dream-row {"), "CSS must define #v-auto .mem-dream-row");
-assert.ok(cssSrc.includes("#v-auto .mem-reader-pane {"), "CSS must define #v-auto .mem-reader-pane");
-assert.ok(cssSrc.includes("dialog.mem-reader-dialog {"), "CSS must define dialog.mem-reader-dialog");
-assert.ok(cssSrc.includes("dialog.mem-reader-dialog:modal {\n  overscroll-behavior: contain;"), "mobile reader dialog must contain overscroll");
-assert.ok(!/dialog\.mem-reader-dialog::backdrop\s*\{[^}]*transition-property:\s*background-color/i.test(cssSrc), "reader dialog backdrop must animate GPU opacity, not background-color");
+assert.ok(cssSrc.includes(".mem-search-wrap"), "CSS must define .mem-search-wrap");
+assert.ok(cssSrc.includes(".mem-dream-sum"), "CSS must define .mem-dream-sum");
+assert.ok(!cssSrc.includes(".mem-okr-row"), "CSS must not keep removed .mem-okr-row");
+assert.ok(!cssSrc.includes(".mem-okr-list"), "CSS must not keep removed .mem-okr-list");
+assert.ok(!/\.mem-fold[^}]*summary:hover/.test(cssSrc), "plain .mem-fold summary must not add hover background/border tint");
+assert.ok(cssSrc.includes(".mem-mod"), "CSS must style .mem-mod updated timestamp");
+assert.ok(cssSrc.includes(".mem-chev"), "CSS must style .mem-chev light chevron");
+assert.ok(cssSrc.includes(".mem-ins-group"), "CSS must define .mem-ins-group");
+assert.ok(cssSrc.includes(".mem-ins-tag"), "CSS must define .mem-ins-tag");
 
 function cssBlock(selector) {
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -37,15 +37,12 @@ function cssBlock(selector) {
   assert.ok(m, "expected CSS block for " + selector);
   return m[1];
 }
-// Restrained monochrome chrome: search, paper rows, rules, dreams & reader pane must stay monochrome without --attn
-for (const sel of ["#v-auto .mem-search", "#v-auto .mem-paper-row", "#v-auto .mem-rules-paper", "#v-auto .mem-dream-row", "#v-auto .mem-reader-pane"]) {
+// Restrained monochrome chrome: search bar, dream summary, inferred pill & hit badges must not tint with --attn
+for (const sel of [".mem-search-wrap", ".mem-dream-sum", ".mem-ins-tag", ".mem-hit-cnt", ".mem-ins-item.is-inferred"]) {
   assert.ok(!cssBlock(sel).includes("--attn"), sel + " must stay restrained monochrome without --attn");
 }
-// Zero layout reflow transitions on grid/toolbar width
-assert.ok(!cssBlock("#v-auto .mem-toolbar-inner").includes("transition"), ".mem-toolbar-inner must not animate max-width");
-assert.ok(!cssBlock("#v-auto .mem-grid").includes("transition"), ".mem-grid must not animate max-width");
 
-// ─── 2. Load web/app.js in sandboxed VM and verify parsers, minimal v2 HTML & reader/editor interactions ───
+// ─── 2. Load web/app.js in sandboxed VM and verify parsers, HTML & interactions ───
 function makeClassList() {
   const set = new Set();
   return {
@@ -79,8 +76,7 @@ function makeEl(id = "") {
     scrollTop: 0,
     scrollHeight: 200,
     clientHeight: 200,
-    clientWidth: 1200,
-    offsetWidth: 1200,
+    offsetWidth: 400,
     offsetParent: {},
     isConnected: true,
     _qs: {},
@@ -125,14 +121,13 @@ function makeEl(id = "") {
     append() {},
     remove() {},
     after() {},
+    insertAdjacentHTML(pos, html) { el._inserted = (el._inserted || "") + String(html); },
     focus() { el._focused = true; },
     blur() { el._blurred = true; },
-    showModal() { el.open = true; },
-    close() { el.open = false; },
     setSelectionRange(a, b) { el._sel = [a, b]; },
     click() {},
     scrollIntoView() {},
-    getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: el.clientWidth, width: el.clientWidth, height: 40 }; },
+    getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
   return el;
 }
@@ -186,9 +181,9 @@ const ctx = {
   history: { state: null, pushState() {}, replaceState() {}, back() {} },
   navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
   isSecureContext: true,
-  innerWidth: 1440,
-  innerHeight: 900,
-  visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
+  innerWidth: 1280,
+  innerHeight: 800,
+  visualViewport: { height: 800, offsetTop: 0, addEventListener() {} },
   CSS: { escape: (s) => String(s), supports: () => true, highlights: highlightMap },
   HTMLDialogElement: { prototype: {} },
   Blob, Uint8Array, TextEncoder, atob, AbortController,
@@ -233,9 +228,11 @@ ctx.globalThis = ctx;
 
 const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "expected boot() tail in web/app.js");
+assert.ok(!appSrc.includes("function parseOkrSummary("), "custom parseOkrSummary parser must be removed");
+assert.ok(!appSrc.includes("function okrPreviewHTML("), "custom okrPreviewHTML card shell must be removed");
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { parseInstructions, removeInstructionLines, lineRangeOffsets, parseOkrSummary, parseMessagesLines, extractDreamSummary, formatDreamStamp, renderMemoryHTML, renderMemoryToolbarState, buildMemorySnippet, openMemoryReader, saveMemoryReader, closeMemoryReader, setMemData: (d) => { memData = d; }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getMemSelectedPath: () => memSelectedPath, getMemEditing: () => memEditing };\n})();"
+  "  globalThis.__test = { parseInstructions, removeInstructionLines, lineRangeOffsets, extractDreamSummary, formatDreamStamp, renderMemoryHTML, hydrateMemoryFold, buildMemorySnippet, setMemDreamExpanded: (v) => { memDreamExpanded = !!v; }, setMemData: (d) => { memData = d; }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getMemInsUndo: () => memInsUndo };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 
@@ -268,15 +265,18 @@ assert.equal(parsed.inferred[0].endLine, 3, "nested sub-bullet must stay attache
 assert.equal(parsed.inferred[1].text, "汇报时先给结论再展开细节");
 assert.equal(parsed.inferred[2].text, "合并前确认单测通过。");
 
-// 2b) removeInstructionLines & lineRangeOffsets remain intact
+// 2b) removeInstructionLines: surgical lossless removal preserving every other line verbatim
 const afterDel = T.removeInstructionLines(sampleIns, 2, 3);
 assert.ok(!afterDel.includes("优先在 devbox 上跑测试"), "deleted parent line must be gone");
 assert.ok(!afterDel.includes("界面相关改动放 macbook"), "deleted nested sub-bullet must be gone");
 assert.ok(afterDel.includes("- 发布说明用中文，每条一句话"), "explicit rule must remain verbatim");
+assert.ok(afterDel.includes("- （inferred）：汇报时先给结论再展开细节"), "sibling inferred rule must remain verbatim");
+assert.ok(afterDel.includes("- not a bullet inside code fence"), "code fence must remain verbatim");
+
 const off = T.lineRangeOffsets(sampleIns, 1, 1);
 assert.equal(sampleIns.slice(off.start, off.end), "- 发布说明用中文，每条一句话");
 
-// 2c) parseOkrSummary & extractDreamSummary
+// 2c) extractDreamSummary & sample okr.md fixture
 const sampleOkr = [
   "# Q4 活跃目标",
   "## O1 · 发布 shop-api v1.4 稳定版",
@@ -285,12 +285,6 @@ const sampleOkr = [
   "## 移动端首屏加载达标",
   "- [x] 校准暗色模式对比度",
 ].join("\n");
-const okrItems = T.parseOkrSummary(sampleOkr);
-assert.equal(okrItems.length, 2);
-assert.equal(okrItems[0].title, "发布 shop-api v1.4 稳定版", "must strip O1 prefix cleanly");
-assert.equal(okrItems[0].focus, "修复 /orders 游标分页并跑 200 次压力回归");
-assert.equal(okrItems[1].focus, "");
-assert.equal(okrItems[1].fallback, "校准暗色模式对比度");
 
 const dreamEntry = {
   name: "2026-11-27-0400.md",
@@ -307,9 +301,11 @@ const dreamEntry = {
 const dSum = T.extractDreamSummary(dreamEntry);
 assert.equal(dSum.stamp, "2026-11-27 04:00");
 assert.equal(dSum.headline, "整理了分页测试笔记并归档 1 个已完成任务。");
+assert.ok(dSum.oneLine.includes("整理了分页测试笔记并归档 1 个已完成任务"), "oneLine must carry clean plain-text lead summary");
 assert.equal(dSum.points.length, 3, "summary points must be capped at 3");
+assert.equal(dSum.hasMore, true, "extra 4th bullet must flag hasMore");
 
-// 2d) renderMemoryHTML: minimal four-section paper stream vs flat search results
+// 2d) renderMemoryHTML: 770dbf2 cards (status+10KB meter + OKR card + tasks + grouped instructions + notes + archive) vs search view
 const nowIso = new Date().toISOString();
 mockMem = {
   dir: "~/.collie",
@@ -320,6 +316,7 @@ mockMem = {
   dreaming: false,
   last_dream: nowIso,
   next_dream: nowIso,
+  okr: { file_path: "~/.collie/memory/okr.md" },
   dreams: [dreamEntry],
   files: [
     { name: "okr.md", text: sampleOkr, size: 320, mod: nowIso },
@@ -332,82 +329,109 @@ mockMem = {
   ],
 };
 
+T.setMemDreamExpanded(false);
 const idle = T.renderMemoryHTML(mockMem, "");
 assert.equal(idle.searching, false);
-assert.equal(idle.overBudget, false);
-assert.ok(!idle.html.includes("mem-status-card") && !idle.html.includes("mem-meter"), "minimal v2 omits persistent status card and progress bar");
-assert.ok(idle.html.includes('class="mem-okr-stream"') && idle.html.includes("发布 shop-api v1.4 稳定版") && idle.html.includes("焦点："), "Section 1 renders pure-text OKR summary");
-assert.ok(idle.html.includes('class="mem-paper-row"') && idle.html.includes('data-open-path="tasks/v1.4-release.md"'), "Section 2 renders active task two-line paper row");
-assert.ok(idle.html.includes('id="mem-done-fold"') && idle.html.includes("已完成归档 (1)"), "Section 2 includes inline quiet archive disclosure");
-assert.ok(idle.html.includes('class="mem-rules-paper"') && idle.html.includes("（自动提炼）"), "Section 3 renders unwrapped plain standing rules with subtle inferred note");
-assert.ok(!idle.html.includes("mem-ins-del") && !idle.html.includes("mem-ins-tag"), "Section 3 removes pill tags and per-row button groups");
-assert.ok(idle.html.includes('data-open-path="notes/shop-api.md"') && idle.html.includes("订单分页与索引"), "Section 4 enriches notes with notes/index.md summaries");
-assert.ok(idle.html.includes('class="mem-dream-row"') && idle.html.includes('data-open-path="dreams/2026-11-27-0400.md"'), "Section 4B renders minimal dream rows");
-assert.ok(idle.html.includes('class="mem-msg-footnote"') && idle.html.includes('id="mem-msg-fold"'), "messages.md renders as bottom collapsible read-only footnote");
+assert.ok(idle.html.includes('class="card mem-status-card"') && idle.html.includes('class="mem-meter"'), "idle view must keep 770dbf2 status card and 10KB budget progress bar");
+assert.ok(idle.html.includes("最近做梦"), "idle view must include slim dream summary row");
+assert.ok(idle.html.includes('class="mem-dream-row"') && idle.html.includes('class="mem-dream-one"'), "collapsed dream summary must render single-line row");
+assert.ok(idle.html.includes("2026-11-27 04:00"), "idle view must format dream timestamp");
+assert.ok(idle.html.includes("展开详情"), "idle view must include expand toggle label");
+assert.ok(idle.html.includes('<h4 class="mem-h">目标<span class="muted">按需读</span></h4>'), "OKR section subtitle must be 按需读 (not 每次都读)");
+assert.ok(idle.html.includes('<details class="mem-fold is-label-only is-plain" data-path="okr.md" data-mem-key="file:okr.md">'), "okr.md must default to a single collapsed plain MD fold row");
+assert.ok(idle.html.includes('class="muted mem-mod"') && idle.html.includes('class="mem-chev"'), "collapsed okr.md row must show updated time and light chevron");
+assert.ok(!idle.html.includes("mem-okr-list") && !idle.html.includes("焦点：") && !idle.html.includes("预览全文") && !idle.html.includes('data-open-file="~/.collie/memory/okr.md"'), "okr.md must drop custom focus parsing and preview-file wrapper");
+assert.ok(idle.html.includes('data-ins-group="explicit"') && idle.html.includes("你亲口说的"), "must show explicit instructions group");
+assert.ok(idle.html.includes('data-ins-group="inferred"') && idle.html.includes("Collie 从对话中推断的"), "must show inferred instructions group");
+assert.ok(idle.html.includes('data-act="mem-ins-del"') && idle.html.includes('data-act="mem-ins-edit"'), "inferred items must offer quick edit and delete actions");
+const idleDreamRegion = idle.html.slice(idle.html.indexOf('class="mem-dream-sum"'), idle.html.indexOf('class="mem-load"'));
+assert.ok(!idleDreamRegion.includes("<ul") && !idleDreamRegion.includes("<code"), "collapsed dream summary must stay plain single-line text without bullet list or code chips");
+assert.ok(!idleDreamRegion.includes("第 4 条不应挤进前 3 要点"), "collapsed dream summary must not dump full journal");
 
-// Conditional over-budget notice only appears when up_front > budget
-const mockShell = makeEl("mem-shell");
-const noticeEl = makeEl("mem-budget-notice");
-mockShell._qs["#mem-budget-notice"] = noticeEl;
-T.renderMemoryToolbarState(mockShell, mockMem, idle);
-assert.equal(noticeEl.hidden, true, "budget notice must stay hidden when within 10 KB");
-const overRes = T.renderMemoryHTML({ ...mockMem, up_front: 12000 }, "");
-assert.equal(overRes.overBudget, true);
-T.renderMemoryToolbarState(mockShell, { ...mockMem, up_front: 12000 }, overRes);
-assert.equal(noticeEl.hidden, false, "budget notice appears gently when > 10 KB");
-assert.ok(noticeEl.textContent.includes("10 KB"), "over-budget notice mentions 10 KB cap");
+// Expanded dream summary view
+T.setMemDreamExpanded(true);
+const expandedDream = T.renderMemoryHTML(mockMem, "");
+const expDreamRegion = expandedDream.html.slice(expandedDream.html.indexOf('class="mem-dream-sum"'), expandedDream.html.indexOf('class="mem-load"'));
+assert.ok(expandedDream.html.includes("收起"), "expanded dream toggle must switch label");
+assert.ok(expDreamRegion.includes("第 4 条不应挤进前 3 要点"), "expanded dream view must render full journal");
+T.setMemDreamExpanded(false);
 
-// Search across done task + notes + dreams + instructions
+// Search across done task + notes + dreams + instructions + OKR
 const hitDone = T.renderMemoryHTML(mockMem, "缓存提速");
 assert.equal(hitDone.searching, true);
 assert.equal(hitDone.matchedFiles, 1, "expected 1 matched done task");
-assert.ok(hitDone.html.includes("搜索结果") && hitDone.html.includes('data-open-path="tasks/done/ci-cache.md"'), "search surfaces matched done task in flat results");
+assert.ok(hitDone.html.includes('<details class="mem-done" open'), "matching done section must auto-expand");
+assert.ok(hitDone.html.includes('<mark class="mem-hl">缓存提速</mark>'), "snippet must highlight matched keyword");
+assert.ok(!hitDone.html.includes("mem-status-card"), "status card hides while searching so results stay above the fold");
 
-// Multi-term search matching path + body
+const hitOkr = T.renderMemoryHTML(mockMem, "压力回归");
+assert.equal(hitOkr.matchedFiles, 1);
+assert.ok(hitOkr.html.includes('data-path="okr.md"'), "search must also match okr.md goals");
+
 const hitMulti = T.renderMemoryHTML(mockMem, "shop-api 兜底");
 assert.equal(hitMulti.matchedFiles, 1);
-assert.ok(hitMulti.html.includes('data-open-path="notes/shop-api.md"'), "multi-term search must match across path and body");
+assert.ok(hitMulti.html.includes('data-path="notes/shop-api.md"'), "multi-term search must match across path and body");
 
-// Search matching dream journal
 const hitDream = T.renderMemoryHTML(mockMem, "归档 1 个");
 assert.equal(hitDream.matchedFiles, 1);
-assert.ok(hitDream.html.includes('data-open-path="dreams/2026-11-27-0400.md"'), "dream journal search matches dream entry");
+assert.ok(hitDream.html.includes("做梦日志") && hitDream.html.includes('data-mem-key="dream:2026-11-27-0400.md"'), "dream journal search must auto-expand matched dream");
 
-// Empty search result state + XSS safety
 const hitNone = T.renderMemoryHTML(mockMem, "不存在的关键词xyz");
 assert.equal(hitNone.matchedFiles, 0);
 assert.ok(hitNone.html.includes("未找到包含「不存在的关键词xyz」的记忆"), "empty search must show friendly empty state");
 assert.ok(hitNone.html.includes('data-act="mem-search-clear"'), "empty search must offer clear button");
+
 const xss = T.renderMemoryHTML(mockMem, "<img src=x onerror=alert(1)>");
 assert.ok(!xss.html.includes("<img src=x"), "search query must be HTML-escaped in empty state");
 
-// 2e) Paper Reader open -> edit -> save -> POST /api/super/memory
+// 2e) One-click delete + Undo via #auto-body click delegation
 (async () => {
   T.setView("auto");
   T.setAutoTab("memory");
   T.setMemData(mockMem);
-  getEl("#mem-shell").clientWidth = 1200;
-  await T.openMemoryReader("instructions.md", { edit: true });
-  assert.equal(T.getMemSelectedPath(), "instructions.md");
-  assert.equal(T.getMemEditing(), true);
-  assert.ok(getEl("#mem-shell").classList.contains("has-reader"), "desktop reader opens same-plane split pane");
-  assert.ok(getEl("#mem-reader-pane").innerHTML.includes('id="mem-reader-edit-form"'), "edit mode renders markdown light editor");
+  const autoBody = getEl("#auto-body");
+  const fakeBox = makeEl("ins-box");
+  fakeBox.dataset.path = "instructions.md";
+  const fakeRow = makeEl("ins-row");
+  const fakeText = makeEl("ins-text");
+  fakeText.textContent = "优先在 devbox 上跑测试";
+  fakeRow._qs[".mem-ins-text"] = fakeText;
+  const delBtn = makeEl("del-btn");
+  delBtn.dataset.act = "mem-ins-del";
+  delBtn.dataset.line = "2";
+  delBtn.dataset.endLine = "3";
+  delBtn.closest = (sel) => (sel === "button" ? delBtn : sel === "[data-path]" ? fakeBox : sel === ".mem-ins-item" ? fakeRow : null);
 
-  await T.saveMemoryReader("instructions.md", "# 长期约定\n- 极简纸面排版\n");
-  assert.equal(apiPosts.length, 1, "saving must POST /api/super/memory");
+  autoBody.dispatch("click", { target: delBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiPosts.length, 1, "clicking delete must POST /api/super/memory");
   assert.equal(apiPosts[0].path, "instructions.md");
-  assert.ok(apiPosts[0].text.includes("极简纸面排版"));
-  assert.equal(T.getMemEditing(), false, "saving exits edit mode back to paper reader");
+  assert.ok(!apiPosts[0].text.includes("优先在 devbox 上跑测试"), "saved text must remove the inferred line");
+  assert.ok(T.getMemInsUndo(), "undo snapshot must be armed after one-click delete");
 
-  // Narrow viewport opens native <dialog> bottom sheet
-  getEl("#mem-shell").clientWidth = 390;
-  await T.openMemoryReader("tasks/v1.4-release.md", { edit: false });
-  assert.equal(getEl("#mem-reader-dialog").open, true, "narrow viewport opens native <dialog> bottom sheet");
-  T.closeMemoryReader({ silent: true });
-  assert.equal(T.getMemSelectedPath(), null);
-  assert.equal(getEl("#mem-reader-dialog").open, false);
+  const undoBtn = makeEl("undo-btn");
+  undoBtn.dataset.act = "mem-ins-undo";
+  undoBtn.closest = (sel) => (sel === "button" ? undoBtn : null);
+  autoBody.dispatch("click", { target: undoBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiPosts.length, 2, "clicking undo must POST /api/super/memory");
+  assert.equal(apiPosts[1].text, sampleIns, "undo must restore exact original instructions.md");
+  assert.equal(T.getMemInsUndo(), null, "undo state must clear after restoring");
 
-  console.log("ALL MEMORY MINIMAL V2 UX TESTS PASSED");
+  // 2f) Expanding okr.md in-place renders full Markdown + clean Edit action only (no 预览全文)
+  const okrDetails = makeEl("okr-details");
+  okrDetails.open = true;
+  okrDetails.dataset = { path: "okr.md" };
+  const okrView = makeEl("okr-view");
+  okrView.dataset = { memLazy: "1", memKind: "file", memEdit: "1", memStripH1: "" };
+  okrDetails._qs['[data-view][data-mem-lazy="1"]'] = okrView;
+  okrDetails._qs[".mem-tools"] = null;
+  okrDetails.querySelector = (sel) => okrDetails._qs[sel] ?? null;
+  await T.hydrateMemoryFold(okrDetails);
+  assert.ok(okrView.innerHTML.includes("<h2>Q4 活跃目标</h2>") && okrView.innerHTML.includes("<h3>O1 · 发布 shop-api v1.4 稳定版</h3>") && okrView.innerHTML.includes("修复 /orders 游标分页并跑 200 次压力回归"), "expanding okr.md must render full Markdown body in place");
+  assert.ok((okrView._inserted || "").includes('data-act="mem-edit"') && !(okrView._inserted || "").includes("预览全文"), "expanded okr.md must expose clean Edit button without 预览全文 wrapper");
+
+  console.log("ALL MEMORY UX TESTS PASSED");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

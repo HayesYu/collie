@@ -393,6 +393,12 @@ func (h *herdrConn) callOnce(ctx context.Context, method string, params any) (js
 	} else {
 		conn.SetDeadline(time.Now().Add(30 * time.Second))
 	}
+	if ctx.Done() != nil {
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
+		defer stopCancel()
+	}
 
 	id := "co-" + strconv.FormatUint(h.seq.Add(1), 10)
 	req, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})

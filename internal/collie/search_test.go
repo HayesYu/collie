@@ -170,8 +170,8 @@ func TestSuperSearchFullHistoryAndEarlierUntil(t *testing.T) {
 	if err := json.Unmarshal(snapRec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if !snap.Earlier || len(snap.Entries) != 200 {
-		t.Fatalf("expected 200-entry window with Earlier=true, got len=%d earlier=%v", len(snap.Entries), snap.Earlier)
+	if !snap.Earlier || len(snap.Entries) != 60 {
+		t.Fatalf("expected 60-entry window with Earlier=true, got len=%d earlier=%v", len(snap.Entries), snap.Earlier)
 	}
 	firstInWindow := snap.Entries[0].ID
 
@@ -213,10 +213,10 @@ func TestSuperSearchFullHistoryAndEarlierUntil(t *testing.T) {
 	if !foundTarget {
 		t.Fatalf("target %s missing from single-jump response", eVeryOldCollie.ID)
 	}
-	if jumpOut.Entries[len(jumpOut.Entries)-1].ID != fillerIDs[len(fillerIDs)-199] {
-		// snap.Entries has [filler[1402..1599], eRecentUser, eRecentCollie] = 200 items,
-		// so the item right before snap.Entries[0] (filler[1402]) is filler[1401]!
-		wantLast := fillerIDs[len(fillerIDs)-199]
+	if jumpOut.Entries[len(jumpOut.Entries)-1].ID != fillerIDs[len(fillerIDs)-59] {
+		// snap.Entries has [filler[1542..1599], eRecentUser, eRecentCollie] = 60 items,
+		// so the item right before snap.Entries[0] (filler[1542]) is filler[1541]!
+		wantLast := fillerIDs[len(fillerIDs)-59]
 		t.Fatalf("last entry before window = %s, want %s", jumpOut.Entries[len(jumpOut.Entries)-1].ID, wantLast)
 	}
 	if jumpOut.More {

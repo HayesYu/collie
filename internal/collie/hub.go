@@ -597,6 +597,9 @@ func lanAddressesFiltered(port int, extra []string, ifaces []lanIface, includeIP
 				continue
 			}
 			if ip4 := raw.To4(); ip4 != nil {
+				if ip4[0] == 0 || (ip4[0] == 198 && ip4[1]&0xfe == 18) {
+					continue
+				}
 				hasV4 = true
 				// Company networks are usually 10/8; home Wi-Fi 192.168/16;
 				// 172.16/12 is often a local or container network.
@@ -1201,8 +1204,12 @@ func printQR(w io.Writer, text string) {
 // virtualIf reports container and VM bridges, whose addresses only make sense
 // inside this machine.
 func virtualIf(name string) bool {
-	for _, p := range []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "vmnet", "bridge", "lxc", "podman"} {
-		if strings.HasPrefix(name, p) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, p := range []string{
+		"docker", "br-", "veth", "virbr", "cni", "flannel", "vmnet", "bridge", "lxc", "podman",
+		"vboxnet", "cali", "cilium", "kube", "nerdctl", "weave",
+	} {
+		if strings.HasPrefix(lower, p) {
 			return true
 		}
 	}

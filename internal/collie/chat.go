@@ -64,20 +64,21 @@ type Message struct {
 
 // transcript incrementally parses an agent's JSONL session log.
 type transcript struct {
-	path     string
-	format   string // claude | codex | agy | acp
-	offset   int64
-	msgs     []*Message
-	tools    map[string]*Message
-	pending  []*Message // agy: tool calls waiting for their output, in order
-	lastID   string
-	turnID   string   // current turn_id (immutable byte-offset key of the turn's user line)
-	lastPlan *Message // latest update_steps / TodoWrite / update_plan tool call across the full log
-	dropped  int      // messages trimmed off the front, so positions stay stable
-	partial  bool     // offset may be mid-line: skip to the next line first
-	began    int64    // where reading started (0: the top of the log)
-	lineAt   int64    // where the line being parsed starts
-	limit    int64    // stop reading here (0: at the end)
+	path      string
+	format    string // claude | codex | agy | acp
+	offset    int64
+	msgs      []*Message
+	tools     map[string]*Message
+	pending   []*Message // agy: tool calls waiting for their output, in order
+	lastID    string
+	turnID    string   // current turn_id (immutable byte-offset key of the turn's user line)
+	lastPlan  *Message // latest update_steps / TodoWrite / update_plan tool call across the full log
+	dropped   int      // messages trimmed off the front, so positions stay stable
+	userCount int      // monotonic total user messages parsed in this transcript
+	partial   bool     // offset may be mid-line: skip to the next line first
+	began     int64    // where reading started (0: the top of the log)
+	lineAt    int64    // where the line being parsed starts
+	limit     int64    // stop reading here (0: at the end)
 }
 
 const (
@@ -405,6 +406,7 @@ func (t *transcript) add(m *Message) {
 	m.at = t.lineAt
 	if m.Kind == "user" {
 		t.turnID = fmt.Sprintf("turn-%d", t.lineAt)
+		t.userCount++
 	}
 	if m.TurnID == "" {
 		m.TurnID = t.curTurnID()
@@ -2340,6 +2342,17 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 		}
 		root := s.claudeConfigDir()
 		if value != "" {
+			if cwd != "" {
+				for _, dir := range claudeProjectDirs(root, cwd) {
+					p := filepath.Join(dir, value+".jsonl")
+					if tccPermGuard.isFile(p) {
+						if pane != "" {
+							claimTranscript(p, pane)
+						}
+						return p, "claude"
+					}
+				}
+			}
 			if m, _ := tccPermGuard.glob(filepath.Join(root, "projects", "*", value+".jsonl")); len(m) > 0 {
 				if pane != "" {
 					claimTranscript(m[0], pane)
@@ -2755,6 +2768,10 @@ const (
 	streamChatFastInterval = 100 * time.Millisecond
 )
 
+func isStreamChatFastStatus(status string) bool {
+	return status == "working" || status == "starting"
+}
+
 // streamChat wraps an agent terminal as a conversation: structured messages
 // from the agent's own transcript, plus a live card with what the terminal is
 // showing right now (progress, or the question it is blocked on).
@@ -2804,7 +2821,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 	}
 	for {
 		fullPoll := nextPoll.IsZero() || !time.Now().Before(nextPoll)
-		if !fullPoll && status == "working" && tr != nil {
+		if !fullPoll && isStreamChatFastStatus(status) && tr != nil {
 			if !flushTranscript() {
 				return
 			}
@@ -2845,8 +2862,9 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 
 			if err == nil && kind != "" {
 				if next := s.transcriptFor(id, id, info.Agent, cache); next != tr && next != nil {
+					hadPrev := tr != nil
 					tr, lastLog = next, ""
-					if !send("reset", map[string]any{}) {
+					if hadPrev && !send("reset", map[string]any{}) {
 						cancel()
 						return
 					}
@@ -2901,7 +2919,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 			beat = time.Now()
 		}
 		wait := time.Until(nextPoll)
-		if status == "working" && tr != nil && wait > streamChatFastInterval+10*time.Millisecond {
+		if isStreamChatFastStatus(status) && tr != nil && wait > streamChatFastInterval+10*time.Millisecond {
 			wait = streamChatFastInterval
 		}
 		if wait <= 0 {

@@ -134,18 +134,16 @@ func TestWebMemoryCardHeaderAndPaperFlowJS(t *testing.T) {
 		}
 		css := string(cssBytes)
 		for _, needle := range []string{
-			"#v-auto .mem-shell {",
-			"#v-auto .mem-paper-row {",
-			"#v-auto .mem-okr-stream {",
-			"#v-auto .mem-rules-paper {",
-			"#v-auto .mem-dream-row {",
-			"#v-auto .mem-reader-pane {",
-			"dialog.mem-reader-dialog {",
-			"overscroll-behavior: contain;",
-			"transform: none;",
+			".mem-fold > summary {",
+			".mem-fold > summary .mem-sub {",
+			".mem-fold.is-label-only > summary .mem-sub { display: none; }",
+			".mem-fold.is-label-only > summary .mem-name { flex: 1; max-width: none; }",
+			".mem-fold.is-plain.is-label-only > summary .mem-name {",
+			".mem-chev {",
+			".mem-dream-sum {",
 		} {
 			if !strings.Contains(css, needle) {
-				t.Errorf("%s/app.css missing minimal v2 paper-flow rule %q", prefix, needle)
+				t.Errorf("%s/app.css missing restored memory card rule %q", prefix, needle)
 			}
 		}
 	}
@@ -228,45 +226,48 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { memTitleFromText, memFirstLine, isRedundantMemTitle, stripLeadingMemHeading, resolveMemRowTitle, resolveMemRowSummary, parseNotesIndexMap, renderMemPaperRowHTML, renderMemReaderInnerHTML, renderMemoryHTML };\n})();"
+  "  globalThis.__test = { memTitleFromText, memFirstLine, isRedundantMemTitle, stripLeadingMemHeading, resolveMemoryCardTitle, renderMemoryCardHTML, renderMemoryHTML, hydrateMemoryFold, setMemData: (d) => { memData = d; } };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
 
-// 1) Task starting with # Main Title + "- **已完成（2/3）**：" picks H1 title, skips stub in summary, and deduplicates H1 in reader.
+// 1) Task starting with # Main Title + "- **已完成（2/3）**：" picks H1 title and deduplicates H1 in expanded body.
 const overnightTask = {
   name: "tasks/overnight-prep.md",
-  path: "tasks/overnight-prep.md",
-  kind: "task",
   text: "# 目录系统通宵推进与排期（topic: \x60目录进展\x60）\n- **已完成（2/3）**：\n  - 聚类护栏已线上验活\n- **进行中**：离线去重任务按计划巡检\n",
   size: 1620,
   mod: new Date().toISOString(),
 };
-assert.equal(T.resolveMemRowTitle(overnightTask, "task"), "目录系统通宵推进与排期（topic: 目录进展）");
-assert.equal(T.resolveMemRowSummary(overnightTask, "task"), "聚类护栏已线上验活");
+const resTitle = T.resolveMemoryCardTitle(overnightTask, "overnight-prep.md", {});
+assert.equal(resTitle.subText, "目录系统通宵推进与排期（topic: 目录进展）");
+assert.equal(resTitle.usedHeadingTitle, true);
 
-const rowHtml = T.renderMemPaperRowHTML(overnightTask, "task");
-assert.ok(rowHtml.includes('class="mem-paper-row-title">目录系统通宵推进与排期（topic: 目录进展）</span>'), "paper row must show H1 title");
-assert.ok(rowHtml.includes('class="mem-paper-row-summary">聚类护栏已线上验活</span>'), "paper row summary must skip colon stub");
+const openCard = T.renderMemoryCardHTML(overnightTask, { label: "overnight-prep.md", open: true, crew: true }, null, [], {});
+assert.ok(openCard.includes('<span class="grow mem-sub">目录系统通宵推进与排期（topic: 目录进展）</span>'), "card header must show H1 title");
+assert.ok(!openCard.includes('<span class="grow mem-sub">已完成（2/3）：</span>'), "card header must not grab bullet stub");
+assert.ok(openCard.indexOf('class="grow mem-sub"') < openCard.indexOf('class="mem-name"'), "DOM order puts primary title before secondary filename");
+assert.ok(openCard.indexOf('class="mem-name"') < openCard.indexOf('class="mem-meta-r"'), "DOM order puts filename before right meta/size");
+assert.ok(openCard.includes('title="tasks/overnight-prep.md">overnight-prep.md</span>'), "task label strips tasks/ prefix while keeping full path tooltip");
+const bodyChunk = openCard.slice(openCard.indexOf('class="mem-body'));
+assert.ok(!bodyChunk.includes("<h1>"), "expanded body must strip duplicate leading H1");
+assert.ok(bodyChunk.includes("已完成（2/3）"), "expanded body retains bullet content cleanly");
 
-const readerHtml = T.renderMemReaderInnerHTML(overnightTask, false);
-const proseChunk = readerHtml.slice(readerHtml.indexOf('class="mem-reader-prose'));
-assert.ok(!proseChunk.includes("<h1>"), "paper reader must strip duplicate leading H1");
-assert.ok(proseChunk.includes("已完成（2/3）"), "paper reader retains body bullets cleanly");
+// 2) Collapsed card flags data-mem-strip-h1="1" so lazy hydrateMemoryFold also deduplicates H1.
+const lazyCard = T.renderMemoryCardHTML(overnightTask, { label: "overnight-prep.md" }, null, [], {});
+assert.ok(lazyCard.includes('data-mem-strip-h1="1"'), "collapsed card with heading title marks lazy body for H1 dedup");
 
-// 2) Heading matching filename stem falls back cleanly to filename + index/body summary.
+// 3) Heading matching filename stem falls back to body preview (e.g. notes/shop-api.md with "# shop-api").
 const shopNote = {
   name: "notes/shop-api.md",
   text: "# shop-api\n- Repo ~/code/shop-api, Go 1.25\n",
   size: 400,
   mod: new Date().toISOString(),
 };
-assert.equal(T.resolveMemRowTitle(shopNote, "note"), "shop-api.md");
-assert.equal(T.resolveMemRowSummary(shopNote, "note"), "Repo ~/code/shop-api, Go 1.25");
-const idxMap = T.parseNotesIndexMap("# 索引\n- shop-api.md：订单服务仓库与游标分页排障\n");
-assert.equal(T.resolveMemRowSummary(shopNote, "note", idxMap), "订单服务仓库与游标分页排障");
+const noteRes = T.resolveMemoryCardTitle(shopNote, "shop-api.md", {});
+assert.equal(noteRes.usedHeadingTitle, false);
+assert.equal(noteRes.subText, "Repo ~/code/shop-api, Go 1.25");
 
-// 3) Summary-only note & done task with descriptive H1 use H1 title and preview summary.
+// 4) Note with descriptive H1 uses H1 even in summary_only mode (empty text).
 const sumNote = {
   name: "notes/deploy-guide.md",
   text: "",
@@ -276,9 +277,11 @@ const sumNote = {
   size: 1200,
   mod: new Date().toISOString(),
 };
-assert.equal(T.resolveMemRowTitle(sumNote, "note"), "Deployment Runbook");
-assert.equal(T.resolveMemRowSummary(sumNote, "note"), "Run smoke checks first.");
+const sumNoteRes = T.resolveMemoryCardTitle(sumNote, "deploy-guide.md", {});
+assert.equal(sumNoteRes.usedHeadingTitle, true);
+assert.equal(sumNoteRes.subText, "Deployment Runbook");
 
+// 5) Summary-only done task uses Title instead of boilerplate "- **Thread**: chat:main".
 const sumDone = {
   name: "tasks/done/archive-job.md",
   text: "",
@@ -288,23 +291,55 @@ const sumDone = {
   size: 800,
   mod: new Date().toISOString(),
 };
-assert.equal(T.resolveMemRowTitle(sumDone, "done"), "Archive Compaction Fix");
+const sumDoneRes = T.resolveMemoryCardTitle(sumDone, "archive-job.md", {});
+assert.equal(sumDoneRes.usedHeadingTitle, true);
+assert.equal(sumDoneRes.subText, "Archive Compaction Fix");
 
-// 4) messages.md skips hub boilerplate heading and surfaces recent message line in bottom read-only footnote.
+// 6) instructions.md (sub: "") gets .is-label-only for crisp single-row layout.
+const insCard = T.renderMemoryCardHTML(
+  { name: "instructions.md", text: "# Instructions\n- Keep clean.\n", size: 512, mod: new Date().toISOString() },
+  { label: "instructions.md", sub: "", open: true },
+  null,
+  [],
+  {}
+);
+assert.ok(insCard.includes('class="mem-fold is-label-only"'), "label-only card must carry .is-label-only");
+
+// 7) messages.md skips hub boilerplate heading and keeps recent message line.
 const memAll = T.renderMemoryHTML({
   dir: "~/.collie", up_front: 2000, messages: 500, loaded: 2500, budget: 10240, dreams: [],
+  okr: { file_path: "~/.collie/memory/okr.md" },
   files: [
+    { name: "okr.md", text: "# Q4\n## O1 · Launch v1.4\n- [ ] Verify load test\n", size: 120, mod: new Date().toISOString() },
     overnightTask,
     { name: "messages.md", text: "# What Collie recently told the human (written by the hub, oldest first)\n\n- 12-03 03:00 [chat:main] All checks green.\n", size: 500, mod: new Date().toISOString() },
   ],
 }, "");
-assert.ok(!memAll.html.includes("What Collie recently told the human"), "messages.md must not surface hub boilerplate H1");
-assert.ok(memAll.html.includes("12-03 03:00 [chat:main] All checks green."), "messages.md footnote must include recent message line");
-assert.ok(memAll.html.includes('id="mem-msg-fold"'), "messages.md must live in bottom collapsible footnote");
+assert.ok(!memAll.html.includes("What Collie recently told the human</span>"), "messages.md must not surface hub boilerplate H1");
+assert.ok(memAll.html.includes("12-03 03:00 [chat:main] All checks green."), "messages.md must surface recent message preview");
+assert.ok(memAll.html.includes('<h4 class="mem-h">目标<span class="muted">按需读</span></h4>'), "okr.md heading must show on-demand subtitle");
+assert.ok(memAll.html.includes('<details class="mem-fold is-label-only is-plain" data-path="okr.md" data-mem-key="file:okr.md">') && memAll.html.includes('class="mem-chev"') && !memAll.html.includes("预览全文"), "okr.md must render as collapsed plain MD fold row inside .card");
 
-// 5) Heading-only document and link-bearing heading keep body content safe.
+// 8) Heading-only document and link-bearing heading keep body content safe.
 assert.equal(T.stripLeadingMemHeading("# Solo Title\n"), "# Solo Title\n");
 assert.ok(T.stripLeadingMemHeading("# See [Spec](https://example.com)\nBody\n").includes("[Spec](https://example.com)"));
+
+// 9) Lazy hydrateMemoryFold respects data-mem-strip-h1="1".
+(async () => {
+  T.setMemData({ files: [overnightTask], dreams: [] });
+  const detailsEl = makeEl("lazy-fold");
+  detailsEl.open = true;
+  detailsEl.dataset = { path: "tasks/overnight-prep.md" };
+  const viewEl = makeEl("lazy-view");
+  viewEl.dataset = { memLazy: "1", memKind: "file", memStripH1: "1", memEdit: "0" };
+  detailsEl._qs['[data-view][data-mem-lazy="1"]'] = viewEl;
+  await T.hydrateMemoryFold(detailsEl);
+  assert.ok(!viewEl.innerHTML.includes("<h1>"), "lazy hydration must strip duplicate H1 when data-mem-strip-h1=1");
+  assert.ok(viewEl.innerHTML.includes("已完成（2/3）"), "lazy hydration must render full body below H1");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 `
 	cmd := exec.Command(nodeBin, "-e", script, root)
 	if out, err := cmd.CombinedOutput(); err != nil {

@@ -602,27 +602,36 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   T.syncCollieNotifyWatermark(baseEntries, false);
   assert.equal(notified.length, 0, "cold-start watermark priming must not fire notifications");
 
-  // Put page in background and deliver SSE super event -> BOTH drawer updates AND Collie desktop notification fires!
+  // Put page in background and deliver SSE super event:
+  // drawer updates live, while an ordinary Collie reply stays silent (A4 quiet browser notifications).
   docHidden = true;
   docFocused = false;
   lastES.emit("super", { router: { status: "idle", alive: true }, entries: nextEntries, workers: [] });
   assert.ok(getEl("#td-list").innerHTML.includes("已同步写入抽屉和主聊"), "open drawer refreshes live on Collie SSE reply");
-  assert.equal(notified.length, 1, "new Collie reply in background fires browser notification");
+  assert.equal(notified.length, 0, "ordinary Collie reply in background must not pop browser notification");
+
+  // Decision card (--opt) in background DOES fire browser notification with stripped Markdown and per-entry tag.
+  const decisionEntries = [
+    ...nextEntries,
+    { id: "e503", role: "collie", text: "**请确认**，是否按推荐方案推进？", options: ["按推荐推进", "暂缓"], at: ts(0), re: { entry: confirmedUserId, who: "你", text: "继续补充一条" } },
+  ];
+  lastES.emit("super", { router: { status: "idle", alive: true }, entries: decisionEntries, workers: [] });
+  assert.equal(notified.length, 1, "new Collie decision card in background fires browser notification");
   assert.equal(notified[0].title, "Collie");
-  assert.equal(notified[0].opts.tag, "collie-reply");
-  assert.equal(notified[0].opts.body, "收到，已同步写入抽屉和主聊。", "Markdown stripped cleanly from notification body");
+  assert.equal(notified[0].opts.tag, "collie-entry-e503");
+  assert.equal(notified[0].opts.body, "请确认，是否按推荐方案推进？", "Markdown stripped cleanly from notification body");
   ctx.location.hash = "#/prefs";
   notified[0].onclick();
   assert.equal(ctx.location.hash, "#/collie", "clicking Collie notification navigates to #/collie");
   assert.ok(focusedCount >= 1, "clicking notification focuses window");
 
-  // Foreground Collie reply does NOT fire desktop notification
+  // Foreground Collie decision card does NOT fire desktop notification
   docHidden = false;
   docFocused = true;
   notified.length = 0;
   lastES.emit("super", {
     router: { status: "idle", alive: true },
-    entries: [...nextEntries, { id: "e503", role: "collie", text: "前台消息不弹窗", at: ts(0) }],
+    entries: [...decisionEntries, { id: "e504", role: "collie", text: "前台消息不弹窗", options: ["继续"], at: ts(0) }],
     workers: [],
   });
   assert.equal(notified.length, 0, "foreground page must not pop desktop notification");
@@ -1168,13 +1177,30 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   assert.equal(getEl("#np-threads-more").textContent, "+1 历史", "section-1 threads +N pill surfaces +1 历史 when historical threads exist");
   const thListHtml = getEl("#collie-threads-list").innerHTML;
   assert.ok(thListHtml.includes("历史话题"), "threads list includes foldable 历史话题 sub-section");
-  assert.ok(thListHtml.includes('data-th-pick="q1"') && thListHtml.includes("1 个在跑"), "T1 shows running agent count in foldable meta");
-  assert.ok(thListHtml.includes('data-th-pick="q10"') && thListHtml.includes("Agent 等确认"), "T2 (2-msg blocked agent) included with Agent 等确认 meta");
+  assert.ok(thListHtml.includes('data-th-pick="q1"') && !thListHtml.includes("1 个在跑") && !thListHtml.includes("th-pop-meta"), "T1 drops redundant 3rd-line running-agent meta row");
+  assert.ok(thListHtml.includes('data-th-pick="q10"') && !thListHtml.includes("Agent 等确认"), "T2 (2-msg blocked agent) included without redundant 3rd-line meta");
   const t3Row = (thListHtml.match(/<button[^>]*data-th-pick="q20"[\s\S]*?<\/button>/) || [""])[0];
-  assert.ok(t3Row && !t3Row.includes("1 条消息") && t3Row.includes("th-pop-meta is-time-only") && t3Row.includes("th-pop-meta-time"), "T3 (1-msg pending) drops filler 1 条消息 and keeps aligned timestamp: " + t3Row);
+  assert.ok(t3Row && !t3Row.includes("1 条消息") && !t3Row.includes("th-pop-meta"), "T3 (1-msg pending) drops filler 1 条消息 and redundant 3rd-line meta: " + t3Row);
   assert.ok(!thListHtml.includes("含分支") && !thListHtml.includes("1 条消息"), "threads list never renders 含分支 or 1 条消息 filler");
   assert.ok(thListHtml.includes('np-th-inactive-fold') && thListHtml.includes('data-th-pick="q30"'), "settled T4 lives inside foldable 历史话题 section");
+  assert.ok(thListHtml.includes('data-th-inactive-toggle aria-expanded="false"') && thListHtml.includes('class="np-th-inactive-body" id="np-th-inactive-list" aria-hidden="true" inert'), "历史话题 defaults to collapsed inside expanded notebook");
   assert.ok(!thListHtml.includes('data-th-pick="q40"'), "casual 1-liner q40 stays out of threads list");
+
+  // Clicking [data-th-inactive-toggle] toggles history section open/closed without toggling notesExpanded
+  const histSec = makeEl("hist-sec");
+  const histBody = makeEl("hist-body");
+  histBody.inert = true;
+  histSec._qs[".np-th-inactive-body"] = histBody;
+  const histBtn = makeEl("hist-toggle");
+  histBtn.closest = (sel) => (sel === "[data-th-inactive-toggle]" ? histBtn : (sel === ".np-th-sec-inactive" ? histSec : null));
+  getEl("#collie-threads-list").dispatch("click", { target: histBtn });
+  assert.equal(histSec.classList.contains("is-open"), true, "clicking 历史话题 toggle opens history list");
+  assert.equal(histBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(histBody.inert, false);
+  getEl("#collie-threads-list").dispatch("click", { target: histBtn });
+  assert.equal(histSec.classList.contains("is-open"), false, "second click collapses history list again");
+  assert.equal(histBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(histBody.inert, true);
 
   // Expand / collapse threads card via setThreadsExpanded without rebuilding DOM
   assert.equal(T.getThreadsExpanded(), false, "threads card starts collapsed");
@@ -1801,13 +1827,13 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   const rowS4 = getSumRow("ss1");
   const rowS5 = getSumRow("st1");
 
-  assert.ok(rowS1.includes('<div class="th-pop-preview"') && rowS1.includes("Collie：命中率 94%，已在 index.go 补上复合索引。"), "S1 renders cleaned latest preview with shortened path: " + rowS1);
-  assert.ok(rowS1.includes("3 条回复") && !rowS1.includes("含分支"), "S1 keeps reply count and omits 含分支: " + rowS1);
+  assert.ok(rowS1.includes('<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner"><div class="th-pop-preview"') && rowS1.includes("Collie：命中率 94%，已在 index.go 补上复合索引。"), "S1 wraps latest preview in .np-fold (hidden in compact, shown when expanded): " + rowS1);
+  assert.ok(!rowS1.includes("th-pop-meta") && !rowS1.includes("含分支"), "S1 omits redundant 3rd-line meta and 含分支: " + rowS1);
   assert.ok(!rowS2.includes("th-pop-preview"), "S2 suppresses redundant preview matching title (no empty placeholder): " + rowS2);
   assert.ok(!rowS3.includes("th-pop-preview"), "S3 suppresses code-only preview (no empty placeholder): " + rowS3);
-  assert.ok(rowS4.includes('<div class="th-pop-preview"') && rowS4.includes("Collie：已派 wk-solo 跑预热脚本，预计 3 分钟出结果。"), "S4 surfaces non-redundant preview for 1-msg explicit-topic thread: " + rowS4);
-  assert.ok(rowS4.includes("1 个在跑") && !rowS4.includes("1 条消息") && !rowS4.includes("is-time-only"), "S4 keeps active worker status without 1 条消息: " + rowS4);
-  assert.ok(!rowS5.includes("th-pop-preview") && rowS5.includes("th-pop-meta is-time-only") && rowS5.includes("th-pop-meta-time") && !rowS5.includes("th-pop-meta-info"), "S5 suppresses redundant root preview and renders clean time-only aligned meta: " + rowS5);
+  assert.ok(rowS4.includes('<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner"><div class="th-pop-preview"') && rowS4.includes("Collie：已派 wk-solo 跑预热脚本，预计 3 分钟出结果。"), "S4 wraps non-redundant preview in .np-fold for 1-msg explicit-topic thread: " + rowS4);
+  assert.ok(!rowS4.includes("1 个在跑") && !rowS4.includes("1 条消息") && !rowS4.includes("th-pop-meta"), "S4 omits redundant 1 个在跑 third line: " + rowS4);
+  assert.ok(!rowS5.includes("th-pop-preview") && !rowS5.includes("th-pop-meta"), "S5 suppresses redundant root preview and renders clean single-line title without meta row: " + rowS5);
 
   // 15d) Dynamic language switch invalidates thread preview speaker prefix (You： <-> 你：)
   const langEntries = [
@@ -1839,12 +1865,11 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
     delete ctx.CollieI18n;
   }
 
-  // 15e) CSS contracts for visible single-line .th-pop-preview & right-aligned .th-pop-meta-time
+  // 15e) CSS contracts for visible single-line .th-pop-preview & default-collapsed .np-th-inactive-body disclosure
   const previewBlock = (appCss.match(/\.th-pop-preview\s*\{[^}]*\}/) || [""])[0];
   assert.ok(previewBlock.includes("display: block;") && !previewBlock.includes("display: none"), ".th-pop-preview is visible (display: block)");
   assert.ok(previewBlock.includes("padding-left: 17px;") && previewBlock.includes("white-space: nowrap;") && previewBlock.includes("overflow: hidden;") && previewBlock.includes("text-overflow: ellipsis;"), ".th-pop-preview aligns with title left edge and truncates cleanly on one line");
-  const metaTimeBlock = (appCss.match(/\.th-pop-meta-time\s*\{[^}]*\}/) || [""])[0];
-  assert.ok(metaTimeBlock.includes("margin-inline-start: auto;"), ".th-pop-meta-time stays right-aligned when left meta is empty");
+  assert.ok(appCss.includes(".np-th-inactive-toggle") && appCss.includes(".np-th-inactive-body") && appCss.includes(".np-th-sec-inactive.is-open .np-th-inactive-body"), "CSS defines default-collapsed history threads disclosure");
 
   console.log("OK: all reply-thread, focus-drawer, filter, agent-card, worker-fold, memoization, settings, and notification JS tests passed");
 })().catch((err) => {

@@ -71,8 +71,10 @@ type Server struct {
 	// Signature is (catalogID, serverHome) -> matching desktop bundle present.
 	onbDesktopProbe func(id, home string) bool
 
-	startRetryInterval time.Duration // optional test override (default 600ms)
-	nameTakenDelay     time.Duration // optional test override (default 150ms)
+	startRetryInterval    time.Duration // optional test override (default 600ms)
+	nameTakenDelay        time.Duration // optional test override (default 150ms)
+	authWatchInitialDelay time.Duration // optional test override (default 2.5s)
+	authWatchPollInterval time.Duration // optional test override (default 1.5s)
 }
 
 func (s *Server) markStarted(pane string) {
@@ -1122,24 +1124,76 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 	if retryInterval <= 0 {
 		retryInterval = 600 * time.Millisecond
 	}
-	startLoop := func(limit time.Duration) error {
+	startCtx, cancelStart := context.WithCancel(ctx)
+	defer cancelStart()
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	var authMu sync.Mutex
+	var detectedAuth *cliAuthWall
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		initDelay := s.authWatchInitialDelay
+		if initDelay <= 0 {
+			initDelay = 2500 * time.Millisecond
+		}
+		pollEvery := s.authWatchPollInterval
+		if pollEvery <= 0 {
+			pollEvery = 1500 * time.Millisecond
+		}
+		timer := time.NewTimer(initDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-timer.C:
+			}
+			rctx, rcancel := context.WithTimeout(watchCtx, 2*time.Second)
+			rr, rerr := s.herdr.Read(rctx, paneID, "detection", "text", 0)
+			rcancel()
+			if rerr == nil {
+				if wall, ok := detectCLIAuthWall(rr.Text); ok {
+					authMu.Lock()
+					wcopy := wall
+					detectedAuth = &wcopy
+					authMu.Unlock()
+					cancelStart()
+					return
+				}
+			}
+			timer.Reset(pollEvery)
+		}
+	}()
+	startLoop := func(loopCtx context.Context, limit time.Duration) error {
 		deadline := time.Now().Add(limit)
 		var callErr error
 		for {
-			callErr = s.herdr.Call(ctx, "agent.start", params, nil)
+			callErr = s.herdr.Call(loopCtx, "agent.start", params, nil)
 			var he *HerdrError
 			if callErr == nil || !errors.As(callErr, &he) || he.Code == "agent_not_ready" ||
-				he.Code == "agent_name_taken" || time.Now().After(deadline) || ctx.Err() != nil {
+				he.Code == "agent_name_taken" || time.Now().After(deadline) || loopCtx.Err() != nil {
 				return callErr
 			}
 			select {
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-loopCtx.Done():
+				return loopCtx.Err()
 			case <-time.After(retryInterval):
 			}
 		}
 	}
-	err = startLoop(10 * time.Second)
+	err = startLoop(startCtx, 10*time.Second)
+	cancelWatch()
+	<-watchDone
+	authMu.Lock()
+	foundAuth := detectedAuth
+	authMu.Unlock()
+	if foundAuth != nil {
+		return paneID, wsID, false, &CLIAuthRequiredError{
+			Kind:    herdrKind,
+			Reason:  foundAuth.Reason,
+			Waiting: foundAuth.Waiting,
+		}
+	}
 	var he *HerdrError
 	if err != nil && errors.As(err, &he) && he.Code == "agent_name_taken" {
 		if rPane, rWS, ok, retryStart := s.resolveAgentNameTaken(ctx, machine, herdrKind, name, cwd, paneID, wsID, anchor, he); ok {
@@ -1162,7 +1216,22 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 				return paneID, wsID, false, ctx.Err()
 			case <-time.After(delay):
 			}
-			err = startLoop(3 * time.Second)
+			err = startLoop(ctx, 3*time.Second)
+		}
+	}
+	he = nil
+	if err != nil && errors.As(err, &he) && he.Code == "agent_not_ready" && ctx.Err() == nil {
+		rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+		rr, rerr := s.herdr.Read(rctx, paneID, "detection", "text", 0)
+		rcancel()
+		if rerr == nil {
+			if wall, ok := detectCLIAuthWall(rr.Text); ok {
+				return paneID, wsID, false, &CLIAuthRequiredError{
+					Kind:    herdrKind,
+					Reason:  wall.Reason,
+					Waiting: wall.Waiting,
+				}
+			}
 		}
 	}
 	he = nil

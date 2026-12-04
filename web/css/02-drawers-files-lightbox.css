@@ -1,5 +1,6 @@
 /* ─── automation ─── */
 #v-auto .d-head { min-height: 52px; flex: none; }
+#v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }
 .tabs { display: flex; flex: none; gap: 4px; padding: 9px 16px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tabs button { flex: none; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; color: var(--fg-2); font-size: 13px; }
@@ -7,7 +8,7 @@
 .auto-body { flex: 1; overflow: auto; padding: 20px max(16px, calc((100% - 820px) / 2)) 40px; }
 .panel-intro { margin: 0 0 16px; color: var(--fg-3); font-size: 13px; line-height: 1.7; }
 .card { border: 1px solid var(--line); border-radius: 14px; background: var(--bg); overflow: hidden; margin-bottom: 16px; }
-.card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 13px; }
+.card-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 500; font-size: 13px; }
 .rows { list-style: none; margin: 0; padding: 0; }
 .row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .row:last-child { border-bottom: 0; }
@@ -24,7 +25,7 @@
 .empty-row { padding: 22px 16px; text-align: center; color: var(--fg-3); font-size: 13px; }
 .form { display: grid; gap: 12px; padding: 16px; }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.form label { display: grid; gap: 6px; font-size: 12px; font-weight: 600; color: var(--fg-2); }
+.form label { display: grid; gap: 6px; font-size: 12px; font-weight: 500; color: var(--fg-2); }
 .form label small { font-weight: 400; color: var(--fg-3); }
 .form .check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; }
@@ -95,8 +96,6 @@ dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)[open] {
   dialog.sheet:not(.int-sheet):not(.tm-sheet):not(.mem-io-sheet)::backdrop { transition-duration: .06s; }
 }
 .sheet form { display: flex; flex-direction: column; max-height: inherit; }
-/* One scroller: the body. The dialog itself never scrolls (its border would
-   otherwise make the form 2px too tall and add a second scrollbar). */
 dialog.sheet[open] { display: flex; flex-direction: column; overflow: hidden; }
 dialog.sheet > form { flex: 1 1 auto; min-height: 0; max-height: none; }
 dialog#launch {
@@ -105,14 +104,9 @@ dialog#launch {
 }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px 6px; flex: none; }
 .sheet-head h3 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
-.sheet-body { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; flex: 1; min-height: 0; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+.sheet-body { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; flex: 1; min-height: 0; scrollbar-width: thin; }
 .sheet-note { margin: 0; padding: 0 20px 4px; font-size: 12px; line-height: 1.6; }
 .sheet .field { padding: 10px 20px; }
-/* ─── unified three-in-one right drawer (file preview / reply-thread / dispatched worker) ───
-   Wide fine-pointer desktop (>= 1281px, hover: hover, pointer: fine): docked in column 3 with zero
-   grid-template-columns animation (1 single layout pass so left main stream yields & optically centers);
-   tablet / iPad (all 761-1280px plus touch tablets including 11" 1194x834 & 13" 1366x1024): pure-GPU
-   right slide-over sheet with zero main-chat reflow; mobile (<= 760px): bottom sheet with grabber. */
 @media (min-width: 1281px) and (hover: hover) and (pointer: fine) {
   .app { grid-template-columns: var(--side-w) minmax(0, 1fr) 0px; }
   .drawer-scrim, .file-scrim, .thread-scrim, .worker-scrim { display: none !important; pointer-events: none !important; }
@@ -133,14 +127,13 @@ dialog#launch {
   .app.has-drawer.is-drawer-narrowing > .main {
     overflow: visible;
   }
-  .app.has-drawer.is-drawer-widening #v-collie .viewer.chatbg {
+  .app.has-drawer.is-drawer-widening #v-collie .viewer.chatbg,
+  .app.has-drawer.is-drawer-widening #v-collie .collie-top {
     box-sizing: border-box;
     width: calc(100% + var(--drawer-widen-delta, 0px));
     padding-right: var(--drawer-widen-delta, 0px);
   }
-  .app.has-drawer.is-drawer-opening .side-drawer:not([hidden]):not(.is-closing),
-  .app.has-drawer.is-drawer-widening .side-drawer:not([hidden]):not(.is-closing),
-  .app.has-drawer.is-drawer-narrowing .side-drawer:not([hidden]):not(.is-closing) {
+  .app.has-drawer.is-drawer-opening .side-drawer:not([hidden]):not(.is-closing) {
     position: fixed;
     top: 0;
     right: 0;
@@ -154,22 +147,40 @@ dialog#launch {
     backface-visibility: hidden;
     will-change: transform;
   }
+  .app.has-drawer.is-drawer-widening .side-drawer:not([hidden]):not(.is-closing),
   .app.has-drawer.is-drawer-narrowing .side-drawer:not([hidden]):not(.is-closing) {
-    width: var(--drawer-narrow-from, var(--drawer-w, var(--drawer-default-w, 460px)));
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: auto;
+    z-index: 4;
+    height: 100%;
+    border-left: 1px solid var(--line);
+    box-shadow: none;
+    transform: translate3d(0, 0, 0);
+    backface-visibility: hidden;
   }
-  .app.has-drawer.is-drawer-narrowing .side-drawer:not([hidden]):not(.is-closing) > .sd-inner > :is(.wd-viewer, .td-body, .fv-body) {
-    width: var(--drawer-w, var(--drawer-default-w, 460px));
-    max-width: var(--drawer-w, var(--drawer-default-w, 460px));
+  .app.has-drawer.is-drawer-widening .side-drawer:not([hidden]):not(.is-closing) > .sd-inner > :is(.wd-viewer, .td-body, .fv-body),
+  .app.has-drawer.is-drawer-narrowing .side-drawer:not([hidden]):not(.is-closing) > .sd-inner > :is(.wd-viewer, .td-body, .fv-body),
+  .app.has-drawer.is-drawer-widening .side-drawer:not([hidden]):not(.is-closing) .wd-thread,
+  .app.has-drawer.is-drawer-narrowing .side-drawer:not([hidden]):not(.is-closing) .wd-thread {
+    scrollbar-color: transparent transparent;
   }
-  .app.has-drawer.is-drawer-narrowing .side-drawer:not([hidden]):not(.is-closing) .td-foot {
-    padding-right: calc(14px + var(--drawer-narrow-delta, 0px));
+  .app.has-drawer.is-drawer-widening .side-drawer :is(.sd-top, .sd-head, .wd-peek-foot),
+  .app.has-drawer.is-drawer-narrowing .side-drawer :is(.sd-top, .sd-head, .wd-peek-foot) {
+    overflow: hidden;
   }
   .app.has-drawer.is-drawer-widening .side-drawer :is(.sd-head-acts, #wd-interject-btn),
   .app.has-drawer.is-drawer-narrowing .side-drawer :is(.sd-head-acts, #wd-interject-btn) {
     position: relative;
     z-index: 2;
     background: var(--bg);
-    will-change: transform;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .app.has-drawer:is(.is-drawer-widening, .is-drawer-narrowing) .side-drawer :is(.sd-head, .td-body, .td-workers, .td-foot, .wd-foot, .wd-summary, .wd-bar, .wd-thread, .wd-live, .fv-body) {
+      transition: padding 300ms cubic-bezier(.28, .80, .28, 1);
+    }
   }
   .app.has-drawer.is-drawer-widening .side-drawer .thread-skel .sk,
   .app.has-drawer.is-drawer-widening .side-drawer .dot,
@@ -185,8 +196,9 @@ dialog#launch {
   .app.has-drawer.is-drawer-narrowing .side-drawer .tl-step.is-running .tl-line::after {
     animation-play-state: paused !important;
   }
-  #v-collie.has-drawer-col-cap {
-    --col: var(--drawer-col-cap, 780px);
+  #v-collie.has-drawer-col-cap .thread,
+  #v-collie.has-drawer-col-cap .working-row {
+    padding-inline: max(20px, calc((100% - var(--drawer-col-cap, var(--col))) / 2));
   }
   #v-collie.has-drawer-col-cap .composer {
     padding-inline: max(12px, calc((100% - var(--drawer-comp-w, calc(var(--col) + 24px))) / 2));
@@ -241,6 +253,9 @@ dialog#launch {
     .side-drawer.is-switching > .sd-inner {
       animation: sd-swap 140ms ease-out;
     }
+    .side-drawer.is-widen-settle > .sd-inner > :is(.wd-viewer, .td-body, .fv-body) {
+      animation: sd-widen-settle 120ms ease-out;
+    }
   }
 }
 @keyframes sd-enter {
@@ -250,6 +265,10 @@ dialog#launch {
 @keyframes sd-swap {
   from { opacity: 0; transform: translate3d(0, 4px, 0); }
   to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes sd-widen-settle {
+  from { opacity: .94; }
+  to { opacity: 1; }
 }
 body.dragging .app, body.dragging .side-drawer, body.dragging .sd-inner, body.dragging .threadpane, body.dragging .td-inner { transition: none !important; }
 body.dragging { cursor: col-resize; user-select: none; }
@@ -349,17 +368,8 @@ body.dragging { cursor: col-resize; user-select: none; }
   :root:not([data-theme="light"]) .sd-back { background: var(--bg-3); }
   :root:not([data-theme="light"]) .sd-back:hover { background: color-mix(in srgb, var(--fg) 12%, var(--bg-3)); color: var(--fg); }
 }
-/* The drawer ← return chrome is available at EVERY viewport. The right
-   drawer slot is mutually exclusive on desktop (1440) and iPad landscape
-   (1194) too: opening a markdown/code page replaces the Worker/话题/小本本
-   drawer, so the ← button must be visible and return to the exact origin.
-   The base rule above keeps display:none; [hidden] still wins with !important. */
 .sd-back:not([hidden]) { display: inline-flex; }
 .fv-head.has-back { gap: 8px; padding-left: 12px; }
-/* Wide desktop / iPad-landscape polish: a roomier labeled pill aligned to the
-   60px header. The <=760px block keeps the compact icon-only Worker variant,
-   and .sd-back.is-file-nav keeps its square icon-only treatment (higher
-   specificity) at every width. */
 @media (min-width: 1001px) {
   .sd-back {
     height: 32px; min-block-size: 32px;
@@ -447,9 +457,6 @@ body.dragging { cursor: col-resize; user-select: none; }
 .sd-meta > #wd-model {
   flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
 }
-/* Worker drawer header meta: preserve full metadata (engine, role, model+effort,
-   distinguishable cwd) in calm borderless paper typography while allowing
-   #wd-status's dot halo/pulse ring to render unclipped on all sides. */
 .wd-head .sd-title-row { gap: 5px; }
 .wd-head .wd-kind,
 .wd-head .wd-role {
@@ -565,12 +572,61 @@ body.dragging { cursor: col-resize; user-select: none; }
 @media (pointer: coarse) {
   .sd-act-btn, .fv-act-btn, .fv-copy-btn { min-inline-size: 34px; min-block-size: 34px; width: 34px; height: 34px; }
 }
-.fv-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 20px 28px; overscroll-behavior-y: contain; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+.fv-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 20px 28px; overscroll-behavior-y: contain; scrollbar-width: thin; }
 .fv-body.is-code { padding: 0; background: var(--code-bg); }
 .fv-body.is-html { padding: 0; overflow: hidden; display: flex; flex-direction: column; background: var(--bg); }
 .fv-body.is-csv { padding: 0; overflow: hidden; display: flex; flex-direction: column; background: var(--bg); }
 .fv-md { max-width: none; width: 100%; min-width: 0; background: none; padding: 0; }
 .fv-md img { max-width: 100%; height: auto; }
+.fv-md :is(h1, h2, h3, h4, li) { scroll-margin-block: 28px; }
+.fv-md .is-anchor-pulse { position: relative; isolation: isolate; }
+.fv-md .is-anchor-pulse::after {
+  content: "";
+  position: absolute;
+  inset: -4px -10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--attn) 22%, transparent);
+  box-shadow: inset 2.5px 0 0 color-mix(in srgb, var(--attn) 88%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  z-index: -1;
+}
+:root[data-theme="dark"] .fv-md .is-anchor-pulse::after {
+  background: color-mix(in srgb, var(--attn) 24%, transparent);
+  box-shadow: inset 2.5px 0 0 color-mix(in srgb, var(--attn) 92%, transparent);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .fv-md .is-anchor-pulse::after {
+    background: color-mix(in srgb, var(--attn) 24%, transparent);
+    box-shadow: inset 2.5px 0 0 color-mix(in srgb, var(--attn) 92%, transparent);
+  }
+}
+@media (forced-colors: active) {
+  .fv-md .is-anchor-pulse::after {
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fv-md .is-anchor-pulse::after {
+    animation: fv-anchor-pulse 2200ms cubic-bezier(.22, 1, .36, 1) 180ms both;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fv-md .is-anchor-pulse::after {
+    animation: fv-anchor-pulse-reduced 1500ms ease-out 120ms both;
+  }
+}
+@keyframes fv-anchor-pulse {
+  0%   { opacity: 0; }
+  11%  { opacity: 1; }
+  56%  { opacity: .92; }
+  100% { opacity: 0; }
+}
+@keyframes fv-anchor-pulse-reduced {
+  0%, 55% { opacity: .9; }
+  100%    { opacity: 0; }
+}
 .fv-pre { margin: 14px 0 0; font: 12.5px/1.6 var(--mono); tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--code-fg); }
 .fv-pre.fv-large { margin: 0; padding: 14px 20px 24px; white-space: pre; overflow-wrap: normal; }
 .fv-code { display: grid; grid-template-columns: auto minmax(0, 1fr); min-width: 100%; width: max-content; min-height: 100%; align-items: stretch; }
@@ -620,6 +676,10 @@ body.dragging { cursor: col-resize; user-select: none; }
 .sd-act-btn.is-stop:hover {
   color: var(--attn);
   background: color-mix(in oklab, var(--attn) 8%, transparent);
+}
+.sd-act-btn.is-end:hover {
+  color: var(--danger);
+  background: color-mix(in oklab, var(--danger) 8%, transparent);
 }
 .sd-act-btn .sd-arm-lbl { display: none; font: 550 11.5px/1 var(--sans); white-space: nowrap; }
 .sd-act-btn.is-stop.is-armed {
@@ -819,28 +879,7 @@ body.dragging { cursor: col-resize; user-select: none; }
   overscroll-behavior: contain;
   contain: layout style;
 }
-/* Calm optical vertical centering ONLY during pre-first-content startup stage (#t24226).
-   Transcript flow stays strictly top-aligned with zero mid-stream drift once real steps/replies land. */
-#wd-thread.is-startup-stage:not(.asking)::before,
-#wd-thread.is-startup-stage:not(.asking)::after {
-  content: "";
-  display: block;
-  width: 100%;
-  pointer-events: none;
-}
-#wd-thread.is-startup-stage:not(.asking)::before {
-  flex: 0.72 0 0;
-  margin-bottom: calc(0px - var(--thread-gap, 20px));
-}
-#wd-thread.is-startup-stage:not(.asking)::after {
-  flex: 1.28 0 0;
-  margin-top: calc(0px - var(--thread-gap, 20px));
-}
-#wd-thread.is-startup-stage:not(.asking) > .wd-startup-note.is-solo,
-#wd-thread.is-startup-stage:not(.asking) > .wd-startup-note.is-startup-rail.is-solo,
-#wd-thread.is-startup-stage:not(.asking) > .wd-startup-fallback.is-solo {
-  margin-block: 0;
-}
+#wd-thread > .turn,
 #wd-thread > .msg,
 #wd-thread > .tools,
 #wd-thread > .mine-group,
@@ -876,9 +915,6 @@ body.dragging { cursor: col-resize; user-select: none; }
   50% { opacity: .74; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  /* Pure-GPU viewport-scoped Fluid Reveal: never animate opacity directly on #wd-thread
-     (the overflow-y: auto scroll container) so iOS Safari / WebKit ScrollingTree never
-     creates/tears down a full-scroll-height compositing layer or snaps scrollTop. */
   #wd-thread.is-content-reveal [data-wd-reveal="fluid"] {
     animation: wd-content-reveal 240ms var(--ease-out-expo) var(--wd-delay, 0ms) both;
   }
@@ -909,7 +945,7 @@ body.dragging { cursor: col-resize; user-select: none; }
   }
   .wd-thread > .thread-skel {
     opacity: 1;
-    transition: opacity 130ms ease-out;
+    transition: opacity 180ms var(--ease-out-expo);
   }
   @starting-style {
     .wd-thread > .thread-skel {
@@ -1204,22 +1240,32 @@ body.dragging { cursor: col-resize; user-select: none; }
 @media (min-width: 1281px) and (hover: hover) and (pointer: fine) {
   .app.drawer-wide .head-text-btn:not(.notes-head-btn),
   .app.has-thread.thread-wide .head-text-btn:not(.notes-head-btn) { padding: 0 7px; gap: 3.5px; }
+  .threadpane.is-closing.is-closing-wide .td-head,
   .app.drawer-wide .sd-head,
-  .app.has-thread.thread-wide .td-head { padding-left: 22px; padding-right: 16px; }
-  .app.has-thread.thread-wide .td-body { padding: 18px 26px 28px; }
-  .app.has-thread.thread-wide .td-workers { padding-left: 22px; padding-right: 18px; }
+  .app.has-thread.thread-wide .td-head { padding-left: 22px; padding-right: 12px; }
+  .app.has-thread.thread-wide .td-body,
+  .threadpane.is-closing.is-closing-wide .td-body { padding: 18px 26px 28px; }
+  .app.has-thread.thread-wide .td-workers,
+  .threadpane.is-closing.is-closing-wide .td-workers { padding-left: 22px; padding-right: 18px; }
   .app.has-thread.thread-wide .td-foot,
-  .app.has-worker.drawer-wide .wd-foot { padding: 10px 22px 14px; }
+  .threadpane.is-closing.is-closing-wide .td-foot,
+  .app.has-worker.drawer-wide .wd-foot,
+  .workerpane.is-closing.is-closing-wide .wd-foot { padding: 10px 22px 14px; }
   .app.has-worker.drawer-wide .wd-summary,
-  .app.has-worker.drawer-wide .wd-bar { padding-left: 22px; padding-right: 18px; }
-  .app.has-worker.drawer-wide .wd-thread { padding: 32px max(28px, calc((100% - var(--wd-col, 680px)) / 2)) 32px; }
+  .workerpane.is-closing.is-closing-wide .wd-summary,
+  .app.has-worker.drawer-wide .wd-bar,
+  .workerpane.is-closing.is-closing-wide .wd-bar { padding-left: 22px; padding-right: 18px; }
+  .app.has-worker.drawer-wide .wd-thread,
+  .workerpane.is-closing.is-closing-wide .wd-thread { padding: 32px max(28px, calc((100% - var(--wd-col, 680px)) / 2)) 32px; }
   .app.has-worker.drawer-wide .wd-skel-veil { padding: 32px max(28px, calc((100% - var(--wd-col, 680px)) / 2)) 32px; }
-  .app.has-worker.drawer-wide .wd-live { padding-inline: max(28px, calc((100% - var(--wd-col, 680px)) / 2)); }
-  .app.has-file.drawer-wide .fv-body:not(.is-code):not(.is-html):not(.is-csv) { padding: 14px 26px 28px; }
-  .app.has-thread.thread-wide .td-text .thumb { --thumb-max-w: 320px; --thumb-max-h: 220px; }
-  .app.has-thread.thread-wide .td-text.td-user-text .thumbs > .thumb:only-child { --thumb-max-w: 460px; --thumb-max-h: 300px; }
-  /* Side-by-side focus drawer: gently recede the left main stream and suppress mirrored motion/pulses;
-     hovering, focusing, or clicking the left stream restores full opacity immediately. */
+  .app.has-worker.drawer-wide .wd-live,
+  .workerpane.is-closing.is-closing-wide .wd-live { padding-inline: max(28px, calc((100% - var(--wd-col, 680px)) / 2)); }
+  .app.has-file.drawer-wide .fv-body:not(.is-code):not(.is-html):not(.is-csv),
+  .filepane.is-closing.is-closing-wide .fv-body:not(.is-code):not(.is-html):not(.is-csv) { padding: 14px 26px 28px; }
+  .app.has-thread.thread-wide .td-text .thumb,
+  .threadpane.is-closing.is-closing-wide .td-text .thumb { --thumb-max-w: 320px; --thumb-max-h: 220px; }
+  .app.has-thread.thread-wide .td-text.td-user-text .thumbs > .thumb:only-child,
+  .threadpane.is-closing.is-closing-wide .td-text.td-user-text .thumbs > .thumb:only-child { --thumb-max-w: 460px; --thumb-max-h: 300px; }
   .app.has-thread #v-collie .viewer,
   .app.has-thread #v-collie .composer {
     opacity: .64;
@@ -1234,11 +1280,7 @@ body.dragging { cursor: col-resize; user-select: none; }
     opacity: 1;
   }
   .app.has-thread #super-working,
-  .app.has-thread #super-working .wk-t,
-  .app.has-thread #super-thread > .say,
-  .app.has-thread #super-thread > .mine,
-  .app.has-thread #super-thread > .event:not(.flash),
-  .app.has-thread #super-thread .reply-picked-tag {
+  .app.has-thread #super-working .wk-t {
     animation: none !important;
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1314,7 +1356,8 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   contain: layout style;
 }
 @supports (content-visibility: auto) {
-  #td-list > .td-node:nth-last-child(n+31) {
+  #td-list > .td-node:nth-last-child(n+31),
+  #td-list > .td-node:nth-last-child(n+9) {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 5.5rem;
   }
@@ -1342,14 +1385,10 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
 .td-av.collie img { width: 18px; height: 18px; display: block; }
 .td-av.user { background: var(--human-bg); border: 1px solid var(--human-bg); color: var(--human-line); }
 .td-av.user svg { width: 21px; height: 21px; display: block; }
-/* Continuous vertical rail only connects consecutive messages in the same branch;
-   stops cleanly before any branch switch so sibling branches never look chained. */
 .td-node:not(:last-child):not(:has(+ .td-node.is-branch)) .td-rail::after {
   content: ""; position: absolute; top: 28px; bottom: -14px; left: 50%;
   width: 0; border-left: 1px solid var(--line); transform: translateX(-.5px);
 }
-/* Restrained monochrome branch-switch divider kept strictly inside the node box
-   so content-visibility: auto paint containment never clips it. */
 .td-node.is-branch {
   --td-break-h: 22px;
   margin-top: 6px;
@@ -1461,7 +1500,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
 .td-files {
   padding: 7px 10px 0; gap: 5px;
   max-height: 112px; overflow-y: auto; overscroll-behavior: contain;
-  scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
+  scrollbar-width: thin;
 }
 .td-files[hidden] { display: none; }
 .td-files .file {
@@ -1486,8 +1525,6 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
 .td-cbar .send svg { width: 16px; height: 16px; stroke-width: 1.9; }
 .td-hint { flex: 1; min-width: 0; font-size: 11px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* Tablet, iPad (including 11" 1194x834 & 13" 1366x1024 touch), & narrow desktop (<= 1280px):
-   unified pure-GPU right-side slide-over sheet with zero main-chat reflow (#t20918) */
 @media (max-width: 1280px), (hover: none), (pointer: coarse) {
   .app.has-drawer,
   .app.has-file,
@@ -1692,10 +1729,6 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
     }
   }
   @supports (-webkit-touch-callout: none) {
-    /* iOS Safari / WebKit PWA: tear down closed fixed overlay drawers via
-       display: none instead of retaining a z-index: 50 display: flex layer
-       under content-visibility: hidden, preventing WebKit ScrollingTree /
-       compositor ghost hit-test regions from swallowing #v-collie taps. */
     .side-drawer[hidden] {
       display: none;
       content-visibility: visible;
@@ -1706,11 +1739,6 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
       content-visibility: auto;
       contain-intrinsic-size: auto none auto 5.5rem;
     }
-    /* Do not apply content-visibility: auto to #wd-thread rows: the worker drawer
-       opens pinned at the bottom and scrolls upward into never-laid-out messages
-       with wide tables/code blocks, where placeholder-vs-actual height mismatches
-       cause violent 300-460px scroll jumps (especially on iOS Safari without
-       overflow-anchor). Per-row contain: layout style already isolates updates. */
   }
   .side-drawer.is-dragging,
   .filepane.is-dragging,
@@ -1862,6 +1890,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .wd-head .wd-meta > #wd-model .wd-model-effort { display: none; }
   .wd-head-acts { gap: 2px; }
   #wd-thread-btn, #wd-interrupt, #wd-popout { display: none !important; }
+  #wd-stop-session { display: none !important; }
   .wd-bar { padding: 0 12px 0 16px; }
   #td-close { display: inline-grid; }
   .td-body { padding: 14px 14px 20px; scrollbar-gutter: auto; }
@@ -1917,6 +1946,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .td-worker { min-block-size: 30px; padding: 0 11px 0 10px; }
   .mem-crew a { min-block-size: 30px; }
   #td-locate-root, #td-close, #wd-close, #wd-popout, #wd-thread-btn, #wd-interrupt { min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; }
+  #wd-stop-session { min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; }
   #wd-more-btn { min-inline-size: 36px; min-block-size: 36px; width: 36px; height: 36px; }
   .sd-back { min-block-size: 32px; height: 32px; padding: 0 9px 0 5px; }
   .sd-back.is-file-nav { width: 34px; min-inline-size: 34px; height: 34px; min-block-size: 34px; padding: 0; }
@@ -2023,6 +2053,7 @@ body.reading-file .main { grid-column: 1 !important; grid-row: 1 !important; dis
   flex: 0 0 auto; inline-size: fit-content; max-inline-size: min(var(--thumb-max-w), 100%);
   padding: 0; border: 0; border-radius: 10px; overflow: clip;
   background: var(--img-bg); cursor: zoom-in;
+  contain: layout style paint;
   transition: transform .12s ease, box-shadow .15s ease;
 }
 .thumb:hover { box-shadow: 0 0 0 1px var(--line-2), var(--shadow-sm); }
@@ -2069,10 +2100,9 @@ body.reading-file .main { grid-column: 1 !important; grid-row: 1 !important; dis
   .thumb img.is-img-loading, .md-img-btn img.is-img-loading { transform: none; }
 }
 /* Still on its way: a theme-adaptive quiet card, never a bright white flash or browser broken-image box. */
-.thumb:has(img:not([src])):not(.broken) { inline-size: 144px; block-size: 108px; background: var(--img-skel); animation: thumb-wait 1.4s ease-in-out infinite; }
+.thumb:has(img:not([src])):not(.broken) { inline-size: 144px; block-size: 108px; background: var(--img-skel); }
 .thumb:has(img.is-img-loading):not(.broken) { background: var(--img-bg); }
 .thumb img:not([src]) { display: none; }
-@keyframes thumb-wait { 50% { opacity: .55; } }
 .thumb.broken { background: var(--img-skel); }
 .thumb.broken::after { content: "图片读不到"; display: block; padding: 14px 16px; font-size: 12px; opacity: .7; }
 .thumb.broken img { display: none; }
@@ -2212,7 +2242,6 @@ a:is(.fpath, .url, .worker-link):active > code.code-link {
   color: var(--code-link-cue-hover);
   transform: translateX(1.5px);
 }
-/* File path code links: hairline monochrome file/image glyph bound via Word Joiner and centered out-of-flow so icon never distorts flex baseline or orphans on wrap. */
 :is(.msg, .td-text, .mem-body, .fv-md, .rv-md) a.fpath > code.code-link::before {
   content: "\2060";
   content: "\2060" / "";
@@ -2344,7 +2373,6 @@ a:is(.fpath, .url, .worker-link):active > code.code-link {
 :is(.msg, .td-text, .mem-body, .fv-md, .rv-md) a.url:is(:hover, :focus-visible) > code.code-link::after {
   color: var(--code-link-cue-hover);
 }
-/* Plain-text external links in prose (bare a.url & Markdown [label](https://...)); excludes buttons, cards, images, and code-link wrappers. */
 :is(.msg, .td-text, .mem-body, .fv-md, .rv-md) :is(a.url, a[href^="http://"], a[href^="https://"]):not(.btn, .re, .fpath, .worker-link, .td-worker, .snap-head, .snap-chip):not(:has(> code.code-link)):not(:has(img, svg, button, picture, video, canvas)) {
   color: inherit;
   text-decoration: underline;
@@ -2820,8 +2848,6 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
 .dir-pop.sheet .dp-use { min-block-size: 38px; padding: 0 14px; font-size: 13.5px; }
 
 /* ─── Collie router pending restart bar & settings auto-save bar ─── */
-/* Restrained monochrome strip: pure main canvas background, 1px hairline
-   separator, single 6px dot cue, neutral charcoal copy, monochrome CTA button. */
 .router-pending-bar {
   display: flex; align-items: center; gap: 9px; min-width: 0;
   padding: 7px 16px; background: var(--bg);
@@ -2959,7 +2985,7 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
 .inbox-routes-card { margin-bottom: 0; }
 .inbox-routes-card .rows {
   max-height: min(320px, 46vh); overflow: auto; overscroll-behavior: contain;
-  scrollbar-width: thin; scrollbar-color: var(--line-2) transparent;
+  scrollbar-width: thin;
 }
 .inbox-route-row { align-items: center; padding: 9px 14px; }
 .inbox-route-row .badge { min-width: 28px; text-align: center; font-variant-numeric: tabular-nums; }

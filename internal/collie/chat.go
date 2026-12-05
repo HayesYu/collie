@@ -52,7 +52,7 @@ type Message struct {
 	TurnID     string        `json:"turn_id,omitempty"`     // turn grouping key, advances on each user message
 	StepID     string        `json:"step_id,omitempty"`     // stable disclosure key (tool_call_id / byte-offset)
 	Category   string        `json:"category,omitempty"`    // tool semantic category: read | search | edit | command | subagent | web
-	Status     string        `json:"status,omitempty"`      // running | done | error
+	Status     string        `json:"status,omitempty"`      // running | done | error | interrupted | canceled
 	Summary    string        `json:"summary,omitempty"`     // thought first-line summary / tool single-line target
 	Diff       string        `json:"diff,omitempty"`        // optional unified diff for edit tools
 	DiffStat   *DiffStat     `json:"diff_stat,omitempty"`   // {added, removed}
@@ -280,8 +280,8 @@ func findLatestPlanBefore(path, format string, before int64) *Message {
 			start = minStart
 		}
 		buf := make([]byte, end-start)
-		n, rerr := f.ReadAt(buf, start)
-		if n <= 0 && rerr != nil {
+		n, _ := f.ReadAt(buf, start)
+		if n <= 0 {
 			break
 		}
 		buf = buf[:n]
@@ -289,7 +289,7 @@ func findLatestPlanBefore(path, format string, before int64) *Message {
 		var nextEnd int64
 		if start > 0 {
 			nl := bytes.IndexByte(buf, '\n')
-			if nl < 0 {
+			if nl < 0 || nl == len(buf)-1 || start+int64(nl)+1 >= end {
 				if start == minStart || chunkSize >= maxLineChunk {
 					break
 				}
@@ -334,60 +334,388 @@ func findLatestPlanBefore(path, format string, before int64) *Message {
 	return nil
 }
 
+// TodoProgress summarizes an active agent's latest structured plan/todo list
+// (from update_steps / TodoWrite / update_plan) for compact sidebar display.
+type TodoProgress struct {
+	Done    int    `json:"done"`
+	Total   int    `json:"total"`
+	Step    int    `json:"step,omitempty"`    // 1-based active step index (or Done when none active)
+	Current string `json:"current,omitempty"` // active step title (empty when all done)
+}
+
+type todoCacheEntry struct {
+	size    int64
+	modNano int64
+	format  string
+	todo    *TodoProgress
+}
+
+var todoCache = struct {
+	sync.Mutex
+	m map[string]todoCacheEntry
+}{m: map[string]todoCacheEntry{}}
+
+func cloneTodoProgress(p *TodoProgress) *TodoProgress {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
+func parseTodoProgressFromPlan(m *Message) *TodoProgress {
+	if !isPlanMessage(m) {
+		return nil
+	}
+	var done, total int
+	activeIdx := -1
+	var activeTitle, firstPending, firstTitle string
+
+	if det := strings.TrimSpace(m.Detail); det != "" {
+		for _, rawLine := range strings.Split(det, "\n") {
+			ln := strings.TrimSpace(rawLine)
+			if len(ln) < 5 || ln[0] != '[' || ln[2] != ']' || ln[3] != ' ' {
+				continue
+			}
+			title := strings.TrimSpace(ln[4:])
+			if title == "" {
+				continue
+			}
+			switch ln[1] {
+			case 'x', 'X':
+				done++
+			case '>':
+				if activeIdx < 0 {
+					activeIdx = total
+					activeTitle = title
+				}
+			case ' ':
+				if firstPending == "" {
+					firstPending = title
+				}
+			case '-', '!':
+			default:
+				continue
+			}
+			if firstTitle == "" {
+				firstTitle = title
+			}
+			total++
+		}
+	}
+
+	if total == 0 {
+		raw := strings.TrimSpace(m.Detail)
+		if raw == "" {
+			raw = strings.TrimSpace(m.Input)
+		}
+		if strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[") {
+			var parsed any
+			if json.Unmarshal([]byte(raw), &parsed) == nil {
+				var arr []any
+				switch v := parsed.(type) {
+				case []any:
+					arr = v
+				case map[string]any:
+					if rawSteps, ok := lookupArg(v, "steps", "todos", "plan"); ok {
+						arr, _ = rawSteps.([]any)
+					}
+				}
+				for _, item := range arr {
+					step, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					title := argString(step, "title", "content", "step", "activeForm")
+					if title == "" {
+						continue
+					}
+					st := strings.ToLower(argString(step, "status"))
+					switch st {
+					case "done", "completed":
+						done++
+					case "in_progress", "running", "active":
+						if activeIdx < 0 {
+							activeIdx = total
+							activeTitle = title
+						}
+					case "skipped", "cancelled", "canceled", "failed", "error":
+					default:
+						if firstPending == "" {
+							firstPending = title
+						}
+					}
+					if firstTitle == "" {
+						firstTitle = title
+					}
+					total++
+				}
+			}
+		}
+	}
+
+	if total == 0 {
+		return nil
+	}
+	step := done
+	current := ""
+	if activeIdx >= 0 {
+		step = activeIdx + 1
+		current = activeTitle
+	} else if done < total {
+		current = firstNonEmpty(firstPending, firstTitle)
+	}
+	if current != "" {
+		current = clipWorkerSummaryRunes(strings.Join(strings.Fields(current), " "), 80)
+	}
+	return &TodoProgress{Done: done, Total: total, Step: step, Current: current}
+}
+
+// transcriptTodoProgress returns the latest structured todo/plan progress from
+// a transcript file, reusing chat.go's reverse plan scanner with a stat-keyed
+// cache so unchanged logs incur zero file reads.
+func transcriptTodoProgress(path, format string) *TodoProgress {
+	path = resolveTranscriptPath(strings.TrimSpace(path), format)
+	if path == "" {
+		return nil
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() || fi.Size() <= 0 {
+		return nil
+	}
+	size, modNano := fi.Size(), fi.ModTime().UnixNano()
+	todoCache.Lock()
+	if ent, ok := todoCache.m[path]; ok && ent.size == size && ent.modNano == modNano && ent.format == format {
+		todoCache.Unlock()
+		return cloneTodoProgress(ent.todo)
+	}
+	todoCache.Unlock()
+
+	plan := findLatestPlanBefore(path, format, size)
+	todo := parseTodoProgressFromPlan(plan)
+
+	todoCache.Lock()
+	if len(todoCache.m) >= 128 {
+		todoCache.m = map[string]todoCacheEntry{}
+	}
+	todoCache.m[path] = todoCacheEntry{size: size, modNano: modNano, format: format, todo: cloneTodoProgress(todo)}
+	todoCache.Unlock()
+	return todo
+}
+
 // msgSync sends a transcript to one viewer as patches: the first carries the
 // whole view, later ones only the messages from the first one that changed
-// (a tool call gets its output, a new message lands), so a long conversation
-// is not sent again on every line.
+// (a tool call gets its output, a new message lands), or a compact append_text
+// delta when only the trailing assistant message grew its text suffix.
 type msgSync struct {
-	sent     map[int]string // position → the message as last sent
-	sentPlan string         // JSON of lastPlan as last sent
+	hasSent  bool
+	base     int
+	sent     []msgSnapshot
+	hasPlan  bool
+	sentPlan msgSnapshot
+}
+
+// msgSnapshot holds a comparable value snapshot of Message so msgSync.patch
+// can diff a 60-message view in O(N) pointer/header comparisons with zero
+// json.Marshal allocations per tick.
+type msgSnapshot struct {
+	kind, text, name, input, detail, output, phase, turnID, stepID, category, status, summary, diff string
+	errFlag, truncated                                                                              bool
+	startedAt, durationMs                                                                           int64
+	options                                                                                         []string
+	hasSubagent                                                                                     bool
+	subagent                                                                                        SubagentCall
+	hasDiffStat                                                                                     bool
+	diffStat                                                                                        DiffStat
+}
+
+func snapshotMessage(m *Message) msgSnapshot {
+	if m == nil {
+		return msgSnapshot{}
+	}
+	s := msgSnapshot{
+		kind:       m.Kind,
+		text:       m.Text,
+		name:       m.Name,
+		input:      m.Input,
+		detail:     m.Detail,
+		output:     m.Output,
+		phase:      m.Phase,
+		turnID:     m.TurnID,
+		stepID:     m.StepID,
+		category:   m.Category,
+		status:     m.Status,
+		summary:    m.Summary,
+		diff:       m.Diff,
+		errFlag:    m.Error,
+		truncated:  m.Truncated,
+		startedAt:  m.StartedAt,
+		durationMs: m.DurationMs,
+	}
+	if len(m.Options) > 0 {
+		s.options = append([]string(nil), m.Options...)
+	}
+	if m.Subagent != nil {
+		s.hasSubagent = true
+		s.subagent = *m.Subagent
+	}
+	if m.DiffStat != nil {
+		s.hasDiffStat = true
+		s.diffStat = *m.DiffStat
+	}
+	return s
+}
+
+func msgSnapshotMetaEqual(s *msgSnapshot, m *Message) bool {
+	if m == nil {
+		return false
+	}
+	if s.kind != m.Kind || s.name != m.Name || s.input != m.Input || s.detail != m.Detail ||
+		s.output != m.Output || s.phase != m.Phase || s.turnID != m.TurnID || s.stepID != m.StepID ||
+		s.category != m.Category || s.status != m.Status || s.summary != m.Summary || s.diff != m.Diff ||
+		s.errFlag != m.Error || s.truncated != m.Truncated || s.startedAt != m.StartedAt || s.durationMs != m.DurationMs {
+		return false
+	}
+	if len(s.options) != len(m.Options) {
+		return false
+	}
+	for i := range s.options {
+		if s.options[i] != m.Options[i] {
+			return false
+		}
+	}
+	if s.hasSubagent != (m.Subagent != nil) || (s.hasSubagent && s.subagent != *m.Subagent) {
+		return false
+	}
+	if s.hasDiffStat != (m.DiffStat != nil) || (s.hasDiffStat && s.diffStat != *m.DiffStat) {
+		return false
+	}
+	return true
+}
+
+func msgSnapshotEqual(s *msgSnapshot, m *Message) bool {
+	return m != nil && s.text == m.Text && msgSnapshotMetaEqual(s, m)
+}
+
+func isAppendOnlyAssistantText(prev *msgSnapshot, cur *Message) bool {
+	if cur == nil || prev.kind != "assistant" || cur.Kind != "assistant" {
+		return false
+	}
+	if len(cur.Text) <= len(prev.text) || !strings.HasPrefix(cur.Text, prev.text) {
+		return false
+	}
+	return msgSnapshotMetaEqual(prev, cur)
 }
 
 type msgPatch struct {
-	Base    int        `json:"base"` // position of the first message in the view
-	From    int        `json:"from"` // position of msgs[0]
-	Msgs    []*Message `json:"msgs"`
-	Earlier int64      `json:"earlier,omitempty"` // cursor for older messages (see earlier)
-	Plan    *Message   `json:"plan,omitempty"`    // latest plan tool message even when older than the tail view
+	Base       int        `json:"base"`                  // position of the first message in the view
+	From       int        `json:"from"`                  // position of msgs[0] (or pos for append-only delta)
+	Msgs       []*Message `json:"msgs,omitempty"`        // full messages from From onwards
+	Pos        *int       `json:"pos,omitempty"`         // absolute index of target message for append_text delta
+	AppendText string     `json:"append_text,omitempty"` // text suffix appended to the message at Pos
+	Earlier    int64      `json:"earlier,omitempty"`     // cursor for older messages (see earlier)
+	Plan       *Message   `json:"plan,omitempty"`        // latest plan tool message even when older than the tail view
+}
+
+func (p msgPatch) MarshalJSON() ([]byte, error) {
+	if p.Pos != nil && p.AppendText != "" {
+		type deltaPatch struct {
+			Base       int      `json:"base"`
+			From       int      `json:"from"`
+			Pos        *int     `json:"pos"`
+			AppendText string   `json:"append_text"`
+			Earlier    int64    `json:"earlier,omitempty"`
+			Plan       *Message `json:"plan,omitempty"`
+		}
+		return json.Marshal(deltaPatch{
+			Base:       p.Base,
+			From:       p.From,
+			Pos:        p.Pos,
+			AppendText: p.AppendText,
+			Earlier:    p.Earlier,
+			Plan:       p.Plan,
+		})
+	}
+	msgs := p.Msgs
+	if msgs == nil {
+		msgs = []*Message{}
+	}
+	type fullPatch struct {
+		Base    int        `json:"base"`
+		From    int        `json:"from"`
+		Msgs    []*Message `json:"msgs"`
+		Earlier int64      `json:"earlier,omitempty"`
+		Plan    *Message   `json:"plan,omitempty"`
+	}
+	return json.Marshal(fullPatch{
+		Base:    p.Base,
+		From:    p.From,
+		Msgs:    msgs,
+		Earlier: p.Earlier,
+		Plan:    p.Plan,
+	})
 }
 
 // patch: what changed since the last call, or nil.
 func (m *msgSync) patch(t *transcript) *msgPatch {
 	view := t.view()
 	base := t.dropped + len(t.msgs) - len(view)
-	enc := make([]string, len(view))
-	for i, msg := range view {
-		b, _ := json.Marshal(msg)
-		enc[i] = string(b)
-	}
-	var planEnc string
-	if t.lastPlan != nil {
-		b, _ := json.Marshal(t.lastPlan)
-		planEnc = string(b)
-	}
-	initial := m.sent == nil
-	planChanged := planEnc != m.sentPlan
+	initial := !m.hasSent
+	planChanged := m.hasPlan != (t.lastPlan != nil) || (m.hasPlan && !msgSnapshotEqual(&m.sentPlan, t.lastPlan))
+
 	from := base + len(view)
 	if initial {
 		from = base
 	} else {
-		for i, s := range enc {
-			if m.sent[base+i] != s {
+		for i, msg := range view {
+			oldIdx := (base + i) - m.base
+			if oldIdx < 0 || oldIdx >= len(m.sent) || !msgSnapshotEqual(&m.sent[oldIdx], msg) {
 				from = base + i
 				break
 			}
 		}
-		if from == base+len(view) && len(m.sent) == len(view) && !planChanged {
-			if _, ok := m.sent[base]; ok {
-				return nil
+		if from == base+len(view) && base == m.base && len(m.sent) == len(view) && !planChanged {
+			return nil
+		}
+		// Fast path: only the trailing assistant message appended text.
+		if !planChanged && base == m.base && len(m.sent) == len(view) && len(view) > 0 && from == base+len(view)-1 {
+			last := len(view) - 1
+			if isAppendOnlyAssistantText(&m.sent[last], view[last]) {
+				delta := view[last].Text[len(m.sent[last].text):]
+				m.sent[last].text = view[last].Text
+				pos := from
+				return &msgPatch{
+					Base:       base,
+					From:       from,
+					Pos:        &pos,
+					AppendText: delta,
+					Earlier:    t.earlierCursor(),
+				}
 			}
 		}
 	}
-	m.sent = make(map[int]string, len(enc))
-	for i, s := range enc {
-		m.sent[base+i] = s
+
+	nextSent := make([]msgSnapshot, len(view))
+	for i, msg := range view {
+		if !initial && base+i < from {
+			oldIdx := (base + i) - m.base
+			if oldIdx >= 0 && oldIdx < len(m.sent) {
+				nextSent[i] = m.sent[oldIdx]
+				continue
+			}
+		}
+		nextSent[i] = snapshotMessage(msg)
 	}
-	m.sentPlan = planEnc
+	m.hasSent = true
+	m.base = base
+	m.sent = nextSent
+	m.hasPlan = t.lastPlan != nil
+	if m.hasPlan {
+		m.sentPlan = snapshotMessage(t.lastPlan)
+	} else {
+		m.sentPlan = msgSnapshot{}
+	}
+
 	p := &msgPatch{Base: base, From: from, Msgs: append([]*Message{}, view[from-base:]...), Earlier: t.earlierCursor()}
 	if t.lastPlan != nil && (initial || planChanged || from == base) {
 		p.Plan = t.lastPlan
@@ -1108,6 +1436,23 @@ func acpToolSummary(title, category, input string, locs []string) (summary, deta
 		}
 		return "", ""
 	}
+	if isPlanToolName(title) && (strings.HasPrefix(inp, "{") || strings.HasPrefix(inp, "[")) {
+		var parsed any
+		if json.Unmarshal([]byte(inp), &parsed) == nil {
+			var obj map[string]any
+			switch v := parsed.(type) {
+			case map[string]any:
+				obj = v
+			case []any:
+				obj = map[string]any{"steps": v}
+			}
+			if obj != nil {
+				if sum, det := formatStepsSummary(obj); sum != "" {
+					return sum, det
+				}
+			}
+		}
+	}
 	return clip(inp, maxInput), ""
 }
 
@@ -1812,6 +2157,7 @@ func (t *transcript) codexLine(line []byte) bool {
 		Payload   struct {
 			Type    string          `json:"type"`
 			Role    string          `json:"role"`
+			Message string          `json:"message"`
 			Content json.RawMessage `json:"content"`
 			Summary []struct {
 				Type string `json:"type"`
@@ -1825,11 +2171,38 @@ func (t *transcript) codexLine(line []byte) bool {
 			Output    json.RawMessage `json:"output"`
 		} `json:"payload"`
 	}
-	if json.Unmarshal(line, &e) != nil || e.Type != "response_item" {
+	if json.Unmarshal(line, &e) != nil {
 		return false
 	}
 	tsMs := parseTimestampMs(e.Timestamp)
 	p := e.Payload
+	if e.Type == "event_msg" {
+		if p.Type != "error" {
+			return false
+		}
+		msg := strings.TrimSpace(p.Message)
+		if msg == "" {
+			return false
+		}
+		low := strings.ToLower(msg)
+		if strings.HasPrefix(low, "reconnecting") || strings.HasPrefix(low, "retrying") {
+			return false
+		}
+		if extracted, ok := extractCodexJSONError(msg); ok {
+			t.finishRunningThoughts(tsMs)
+			t.add(&Message{Kind: "assistant", Text: "⚠ " + extracted, StartedAt: tsMs})
+			return true
+		}
+		if workerQuotaRe.MatchString(msg) {
+			t.finishRunningThoughts(tsMs)
+			t.add(&Message{Kind: "assistant", Text: "⚠ " + msg, StartedAt: tsMs})
+			return true
+		}
+		return false
+	}
+	if e.Type != "response_item" {
+		return false
+	}
 	switch p.Type {
 	case "reasoning":
 		var parts []string
@@ -2302,6 +2675,9 @@ func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string
 
 func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, format string) {
 	format = kind
+	if kind == windowsCodexKind {
+		format = "codex"
+	}
 	isBuiltInNative := kind == "claude" || kind == "codex" || kind == "agy"
 	if !isBuiltInNative && !isBridgeKind(kind) {
 		format = "acp"
@@ -2444,13 +2820,49 @@ type Approval struct {
 }
 
 var (
-	numberedRe  = regexp.MustCompile(`^\s*([❯›>▸●➜→]\s*)?(\d)[.)]\s+(.{1,90}?)\s*$`)
-	cursorRe    = regexp.MustCompile(`^\s*[❯›>▸●➜→]\s+(.{1,90}?)\s*$`)
-	hintRe      = regexp.MustCompile(`(?i)((enter|esc|tab)\b|↑|↓).*(confirm|cancel|select|navigate|continue|back|skip|close|review|amend|dismiss|submit)`)
-	idleBelowRe = regexp.MustCompile(`(?i)^\s*[❯›>]\s*$|\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b`)
-	frameRe     = regexp.MustCompile(`^[\s│┃|╭╮╰╯─━═┌┐└┘╌┄┈]*$`)
-	ruleRe      = regexp.MustCompile(`[─━═]{12,}`)
+	numberedRe           = regexp.MustCompile(`^\s*([❯›>▸●➜→]\s*)?(\d)[.)]\s+(.{1,220}?)\s*$`)
+	cursorRe             = regexp.MustCompile(`^\s*[❯›>▸●➜→]\s+(.{1,220}?)\s*$`)
+	hintRe               = regexp.MustCompile(`(?i)((enter|esc|tab)\b|↑|↓).*(confirm|cancel|select|navigate|continue|back|skip|close|review|amend|dismiss|submit)`)
+	pressEnterOnlyHintRe = regexp.MustCompile(`(?i)^\s*press\s+enter\s+to\s+(?:continue|proceed|restart|retry)\b`)
+	pressEnterMultiKeyRe = regexp.MustCompile(`(?i)(?:\bconfirm\b|\bselect\b|\bnavigate\b|\bcancel\b|\bnumber\b|\besc\b|\btab\b|↑|↓)`)
+	blockArtOnlyRe       = regexp.MustCompile(`^[\s.*░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝═║╭╮╰╯┌┐└┘─━│┃]+$`)
+	blockArtGlyphRe      = regexp.MustCompile(`[░▒▓█▀▄\x{2580}-\x{259F}╔╗╚╝]|(?:[.*]\s*){4,}`)
+	idleBelowRe          = regexp.MustCompile(`(?i)^\s*[❯›>]\s*$|\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b`)
+	frameRe              = regexp.MustCompile(`^[\s│┃|╭╮╰╯─━═┌┐└┘╌┄┈]*$`)
+	ruleRe               = regexp.MustCompile(`[─━═]{12,}`)
 )
+
+func isPressEnterOnlyHint(s string) bool {
+	t := strings.TrimSpace(s)
+	return t != "" && pressEnterOnlyHintRe.MatchString(t) && !pressEnterMultiKeyRe.MatchString(t)
+}
+
+func isPureBlockArtLine(s string) bool {
+	t := strings.TrimSpace(s)
+	return t != "" && blockArtOnlyRe.MatchString(t) && blockArtGlyphRe.MatchString(t)
+}
+
+func isSingleEnterContinueChoice(a Approval) bool {
+	return len(a.Choices) == 1 &&
+		a.cursors == 0 &&
+		len(a.Choices[0].Keys) == 1 &&
+		a.Choices[0].Keys[0] == "enter" &&
+		isPressEnterOnlyHint(a.Hint)
+}
+
+func stripBlockArtLines(ls []string) []string {
+	out := make([]string, 0, len(ls))
+	for _, l := range ls {
+		if isPureBlockArtLine(l) {
+			if len(out) > 0 && out[len(out)-1] != "" {
+				out = append(out, "")
+			}
+			continue
+		}
+		out = append(out, l)
+	}
+	return trimBlank(out)
+}
 
 // moveKeys builds the arrow+Enter keystrokes from cur to target idx.
 func moveKeys(cur, idx int) []string {
@@ -2491,25 +2903,53 @@ func parseApproval(screen string) Approval {
 	a := Approval{Screen: strings.Join(tailSlice(lines, 18), "\n")}
 
 	// Find the menu block: the last run of numbered or cursor-style options.
-	end := -1
+	end, hintIdx := -1, -1
 	for i := len(lines) - 1; i >= 0; i-- {
 		if numberedRe.MatchString(lines[i]) || cursorRe.MatchString(lines[i]) {
 			end = i
 			break
 		}
-		if hintRe.MatchString(lines[i]) && a.Hint == "" {
+		if (hintRe.MatchString(lines[i]) || isPressEnterOnlyHint(lines[i])) && a.Hint == "" {
 			a.Hint = strings.TrimSpace(lines[i])
+			hintIdx = i
 		}
 	}
 	if end < 0 {
-		a.Question = strings.Join(tailSlice(trimBlank(lines), 6), "\n")
+		if hintIdx >= 0 && isPressEnterOnlyHint(a.Hint) {
+			for _, l := range lines[hintIdx+1:] {
+				if idleBelowRe.MatchString(l) {
+					a.idleBelow = true
+				}
+				if strings.TrimSpace(l) != "" && !hintRe.MatchString(l) && !isPressEnterOnlyHint(l) {
+					a.after++
+				}
+			}
+			if !a.idleBelow && a.after <= maxBelowMenu {
+				from := hintIdx - 18
+				if top > from && top < hintIdx {
+					from = top
+				}
+				if from < 0 {
+					from = 0
+				}
+				a.Question = strings.Join(stripBlockArtLines(lines[from:hintIdx]), "\n")
+				a.Choices = []Choice{{Label: "Continue (Enter)", Keys: []string{"enter"}, Current: true}}
+				return a
+			}
+		}
+		a.Question = strings.Join(tailSlice(stripBlockArtLines(lines), 6), "\n")
 		return a
 	}
 	start := end
 	numbered := numberedRe.MatchString(lines[end])
-	// A narrow pane wraps long options onto deeper-indented lines.
+	// A narrow pane wraps long options onto deeper-indented lines (or hard-wraps
+	// at column 0 when an option carries a long command/path prefix).
 	wrapped := func(l string) bool {
 		return strings.TrimSpace(l) != "" && len(l)-len(strings.TrimLeft(l, " ")) >= 4 && !numberedRe.MatchString(l)
+	}
+	softWrapped := func(l string) bool {
+		t := strings.TrimSpace(l)
+		return t != "" && !numberedRe.MatchString(l) && !hintRe.MatchString(l) && !idleBelowRe.MatchString(l)
 	}
 	digit := func(l string) int {
 		if m := numberedRe.FindStringSubmatch(l); m != nil {
@@ -2531,6 +2971,19 @@ func parseApproval(screen string) Approval {
 		if numbered && first > 1 && wrapped(prev) {
 			start--
 			continue
+		}
+		// Hard-wrapped or 2-space-indented continuation lines between numbered
+		// options (e.g. `2. Yes, and always allow ...` wrapping onto the next
+		// line before `3. Yes, and always allow ...`).
+		if numbered && first > 1 && softWrapped(prev) {
+			j := start - 1
+			for steps := 0; steps < 4 && j > 0 && softWrapped(lines[j]); steps++ {
+				j--
+			}
+			if d := digit(lines[j]); d >= 0 && d == first-1 {
+				start--
+				continue
+			}
 		}
 		// Claude's question box sets its last options apart with a rule
 		// ("4. Type something." ── "5. Chat about this"): one menu if the
@@ -2556,6 +3009,23 @@ func parseApproval(screen string) Approval {
 	for numbered && start < end && !numberedRe.MatchString(lines[start]) {
 		start++
 	}
+	// Trailing wrapped continuation lines of the final numbered option
+	// (e.g. a wrapped path + "(Persist to settings.json)" below option 3).
+	if numbered && first == 1 {
+		for steps := 0; steps < 3 && end+1 < len(lines); steps++ {
+			next := lines[end+1]
+			if !softWrapped(next) {
+				break
+			}
+			prevLine := lines[end]
+			indented := len(next)-len(strings.TrimLeft(next, " ")) >= 2
+			hardWrap := width >= 40 && cells(strings.TrimRight(prevLine, " ")) >= width-16
+			if !indented && !hardWrap {
+				break
+			}
+			end++
+		}
+	}
 	// Cursor menus may continue below the ❯ line.
 	for !numbered && end+1 < len(lines) && strings.HasPrefix(lines[end+1], "  ") && strings.TrimSpace(lines[end+1]) != "" &&
 		!hintRe.MatchString(lines[end+1]) && !idleBelowRe.MatchString(lines[end+1]) {
@@ -2565,7 +3035,7 @@ func parseApproval(screen string) Approval {
 		if idleBelowRe.MatchString(l) {
 			a.idleBelow = true
 		}
-		if strings.TrimSpace(l) != "" && !hintRe.MatchString(l) {
+		if strings.TrimSpace(l) != "" && !hintRe.MatchString(l) && !isPressEnterOnlyHint(l) {
 			a.after++
 		}
 	}
@@ -2581,7 +3051,7 @@ func parseApproval(screen string) Approval {
 		if numbered {
 			m := numberedRe.FindStringSubmatch(l)
 			if m == nil {
-				if n := len(a.Choices); n > 0 && wrapped(l) {
+				if n := len(a.Choices); n > 0 && (wrapped(l) || softWrapped(l)) {
 					// The terminal wraps a line only when the next word does
 					// not fit; a line that would have fit explains the option.
 					c, t := &a.Choices[n-1], strings.TrimSpace(l)
@@ -2589,7 +3059,7 @@ func parseApproval(screen string) Approval {
 					switch {
 					case c.Desc != "":
 						c.Desc += " " + t
-					case cells(above)+1+cells(strings.Fields(t)[0]) <= width:
+					case wrapped(l) && cells(above)+1+cells(strings.Fields(t)[0]) <= width:
 						c.Desc = t
 					default:
 						c.Label += " " + t
@@ -2632,6 +3102,26 @@ func parseApproval(screen string) Approval {
 			}
 		}
 	}
+	// A cursorless screen ending in a pure single-key "Press Enter to continue"
+	// hint (such as Claude Code's startup "Security notes:" disclaimer with
+	// static numbered notes) must NOT split prose items into digit choices that
+	// the terminal ignores; keep the prose as Question and expose one Enter action.
+	if a.cursors == 0 && !a.idleBelow && a.after <= maxBelowMenu && isPressEnterOnlyHint(a.Hint) {
+		bodyEnd := end + 1
+		if hintIdx > end {
+			bodyEnd = hintIdx
+		}
+		from := bodyEnd - 18
+		if top > from && top < bodyEnd {
+			from = top
+		}
+		if from < 0 {
+			from = 0
+		}
+		a.Question = strings.Join(stripBlockArtLines(lines[from:bodyEnd]), "\n")
+		a.Choices = []Choice{{Label: "Continue (Enter)", Keys: []string{"enter"}, Current: true}}
+		return a
+	}
 	if len(a.Choices) < 2 || len(a.Choices) > 9 {
 		a.Choices = nil
 	}
@@ -2642,7 +3132,7 @@ func parseApproval(screen string) Approval {
 	if from < 0 {
 		from = 0
 	}
-	a.Question = strings.Join(trimBlank(lines[from:start]), "\n")
+	a.Question = strings.Join(stripBlockArtLines(lines[from:start]), "\n")
 	return a
 }
 
@@ -2764,12 +3254,131 @@ func splitCounters(l string) (string, string) {
 // ---------------------------------------------------------------- streaming
 
 const (
-	streamChatSlowInterval = 700 * time.Millisecond
-	streamChatFastInterval = 100 * time.Millisecond
+	streamChatSlowInterval   = 700 * time.Millisecond
+	streamChatFastInterval   = 36 * time.Millisecond
+	streamChatWriteKeepalive = 1500 * time.Millisecond
 )
 
 func isStreamChatFastStatus(status string) bool {
 	return status == "working" || status == "starting"
+}
+
+func isStreamChatFast(status string, tr *transcript, lastWrite, now time.Time) bool {
+	if tr == nil {
+		return false
+	}
+	if isStreamChatFastStatus(status) {
+		return true
+	}
+	return !lastWrite.IsZero() && now.Sub(lastWrite) < streamChatWriteKeepalive
+}
+
+var (
+	startupShellPromptRe = regexp.MustCompile(`^(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#❯›>])\s*(.*)$`)
+	startupLaunchFlagsRe = regexp.MustCompile(`(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--ask-for-approval|--sandbox\b|model_reasoning_effort=|--allowedTools|--disallowedTools|--permission-mode|--append-system-prompt|--output-format|--input-format|--session-id|--resume\b|--auto-approve|--approve\b|\bcollie\s+_bridge\b)`)
+	startupCLIBinRe      = regexp.MustCompile(`^(?:(?:env|exec|nohup|cd\s+\S+\s*&&)\s+)*(?:[A-Z_][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:/[\w./-]+/)?(?:claude|codex|gemini|agy|antigravity|cursor-agent|cursor|doubao|pi|omp|oh-my-pi|collie)\b`)
+	startupLaunchContRe  = regexp.MustCompile(`^(?:--?[\w-]+|['"\x60,/]|Bash\(|Read\b|Edit\b|Write\b|Grep\b|Glob\b)`)
+	startupTrustPromptRe = regexp.MustCompile(`(?i)(?:do you trust (?:the (?:files|contents) (?:in|of) )?this (?:folder|directory|workspace|project)|trust this (?:folder|directory|workspace|project)|yes,\s*(?:i\s+)?trust\s+this\s+folder|hooks\s+need\s+review|continue\s+without\s+trusting|quick safety check|do you want to (?:proceed|continue|allow|trust)|press enter to (?:continue|confirm)|enter to confirm|信任此文件夹|是否信任|确认继续|按回车继续)`)
+	startupShellErrRe    = regexp.MustCompile(`(?i)(?:\b(?:command not found|no such file or directory|permission denied|exec format error|cannot execute|segmentation fault|cannot find module)\b|\bexited with code [1-9]\d*\b|^panic:|^traceback \(most recent call last\)|^(?:syntax|reference|type)error\s*:)`)
+	startupBannerLineRe  = regexp.MustCompile(`(?i)^(?:claude code|>?_?\s*openai codex|gemini cli|antigravity|cursor agent|welcome to |loading\b|initializing\b|booting\b|starting\b|connecting\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s|\?\s*for shortcuts|shift\+tab)`)
+	startupArtLineRe     = regexp.MustCompile(`^[\s█▀▄▌▐░▒▓╔╗╚╝═║╭╮╰╯─━│┃┌┐└┘├┤┬┴┼·•~]+$`)
+	startupZeroErrRe     = regexp.MustCompile(`(?i)\b0\s+errors?\b`)
+)
+
+func isStartupLaunchCmdLine(ln string) bool {
+	if startupLaunchFlagsRe.MatchString(ln) {
+		return true
+	}
+	body := ln
+	if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 {
+		body = strings.TrimSpace(m[1])
+	}
+	return body != "" && startupCLIBinRe.MatchString(body)
+}
+
+// classifyStartupLog inspects raw terminal output captured before a worker's
+// structured transcript appears. It filters out shell prompts and CLI launch
+// command lines (e.g. --dangerously-skip-permissions --allowedTools ...) so
+// startup flags never trigger false alerts or leak as body text, and returns:
+//   - bootOnly: true when only shell prompts, CLI launch commands, ASCII art,
+//     or boot banners/spinners are present;
+//   - alert: "prompt" | "auth" | "error" when an interactive trust/confirm
+//     dialog, login/auth wall, or explicit startup error is detected.
+func classifyStartupLog(raw string) (bootOnly bool, alert string) {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	rawLines := strings.Split(norm, "\n")
+	var kept []string
+	inLaunch := false
+	var openQuote byte
+	updateQuote := func(s string) {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if openQuote == 0 {
+				if c == '\'' || c == '"' {
+					openQuote = c
+				}
+			} else if c == openQuote && (i == 0 || s[i-1] != '\\') {
+				openQuote = 0
+			}
+		}
+	}
+	for _, rl := range rawLines {
+		ln := strings.TrimSpace(rl)
+		if ln == "" {
+			inLaunch = false
+			openQuote = 0
+			continue
+		}
+		if isStartupLaunchCmdLine(ln) {
+			openQuote = 0
+			updateQuote(ln)
+			inLaunch = openQuote != 0 || strings.HasSuffix(ln, `\`) || strings.HasSuffix(ln, ",") || strings.HasSuffix(ln, "=") ||
+				strings.Contains(ln, "--allowedTools") || strings.Contains(ln, "--append-system-prompt")
+			continue
+		}
+		if inLaunch && !startupShellErrRe.MatchString(ln) && !startupTrustPromptRe.MatchString(ln) &&
+			(openQuote != 0 || startupLaunchContRe.MatchString(ln) || startupLaunchFlagsRe.MatchString(ln)) {
+			updateQuote(ln)
+			if openQuote == 0 && !strings.HasSuffix(ln, `\`) && !strings.HasSuffix(ln, ",") && !strings.HasSuffix(ln, "=") {
+				inLaunch = false
+			}
+			continue
+		}
+		inLaunch = false
+		openQuote = 0
+		if startupArtLineRe.MatchString(ln) {
+			continue
+		}
+		kept = append(kept, rl)
+	}
+	if len(kept) == 0 {
+		return true, ""
+	}
+	body := strings.Join(kept, "\n")
+	if _, ok := detectCLIAuthWall(body); ok {
+		return false, "auth"
+	}
+	if screenAsks(body) || startupTrustPromptRe.MatchString(body) {
+		return false, "prompt"
+	}
+	bootOnly = true
+	for _, rl := range kept {
+		ln := strings.TrimSpace(rl)
+		lead := trimWorkerErrorLine(ln)
+		if startupShellErrRe.MatchString(ln) ||
+			(lead != "" && workerSummaryLeadRe.MatchString(lead)) ||
+			(hasExplicitErrorPrefix(ln) && !startupZeroErrRe.MatchString(ln)) {
+			return false, "error"
+		}
+		if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 && strings.TrimSpace(m[1]) == "" {
+			continue
+		}
+		if bareShellLineRe.MatchString(ln) || startupBannerLineRe.MatchString(ln) || strings.ContainsAny(ln, "\ue0b0\ue0b2\ue0b4\ue0b6") {
+			continue
+		}
+		bootOnly = false
+	}
+	return bootOnly, ""
 }
 
 // streamChat wraps an agent terminal as a conversation: structured messages
@@ -2783,15 +3392,17 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 	}
 	cache := map[string]*transcript{}
 	var (
-		tr                *transcript
-		lastLive, lastLog string
-		lastMeta          string
-		lastKind          string
-		kind, status      = "", "shell"
-		beat              = time.Now()
-		nextPoll          time.Time
-		ms                msgSync
-		timer             *time.Timer
+		tr                    *transcript
+		lastLive, lastLog     string
+		lastAgentLogSig       string
+		lastMeta              string
+		lastKind              string
+		lastTranscriptWriteAt time.Time
+		kind, status          = "", "shell"
+		beat                  = time.Now()
+		nextPoll              time.Time
+		ms                    msgSync
+		timer                 *time.Timer
 	)
 	defer func() {
 		if timer != nil {
@@ -2807,11 +3418,16 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		if tr == nil {
 			return true
 		}
-		if lastLog == "" {
+		isInitial := lastLog == ""
+		if isInitial {
 			tr.openTail()
 			ms = msgSync{}
 		}
-		if tr.update() || lastLog == "" {
+		updated := tr.update()
+		if updated && !isInitial {
+			lastTranscriptWriteAt = time.Now()
+		}
+		if updated || isInitial {
 			lastLog = "-"
 			if p := ms.patch(tr); p != nil && !send("patch", p) {
 				return false
@@ -2820,20 +3436,31 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	for {
-		fullPoll := nextPoll.IsZero() || !time.Now().Before(nextPoll)
-		if !fullPoll && isStreamChatFastStatus(status) && tr != nil {
+		now := time.Now()
+		fullPoll := nextPoll.IsZero() || !now.Before(nextPoll)
+		if !fullPoll && isStreamChatFast(status, tr, lastTranscriptWriteAt, now) {
 			if !flushTranscript() {
 				return
 			}
 		} else {
+			// Flush transcript updates BEFORE periodic herdr RPCs (agent.get / pane.read)
+			// so slow RPC round-trips never block streaming text delivery.
+			if tr != nil && lastLog != "" {
+				if !flushTranscript() {
+					return
+				}
+			}
+			prevStatus := status
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 			var info struct {
 				Agent agentDetail `json:"agent"`
 			}
 			err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info)
 			kind, status = "", "shell"
+			agentName := ""
 			if err == nil && info.Agent.Agent != nil {
 				kind, status = *info.Agent.Agent, info.Agent.Status
+				agentName = deref(info.Agent.Name)
 				lastKind = kind
 				// herdr says "idle" while a startup dialog is up (Codex's hooks
 				// review, a folder trust); the header already shows it as needing
@@ -2846,6 +3473,14 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 						status = ov.Status
 					}
 				}
+			} else if err == nil {
+				if knownKind, knownStatus, ok := s.knownAgentPane(id); ok {
+					kind, status = knownKind, knownStatus
+					lastKind = kind
+					if status == "idle" && s.herdr.idleButAsking(ctx, id) {
+						status = "blocked"
+					}
+				}
 			} else if err != nil {
 				if _, e := s.herdr.Read(ctx, id, "visible", "text", 1); e != nil {
 					cancel()
@@ -2853,17 +3488,24 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				// Transient agent.get RPC failure while the pane is still alive:
-				// keep the previously detected agent kind instead of falsely
-				// downgrading meta to status:"shell" and flashing a terminal view.
+				// keep the previously detected agent kind or known worker kind
+				// instead of falsely downgrading meta to status:"shell".
 				if lastKind != "" {
 					kind, status = lastKind, "working"
+				} else if knownKind, knownStatus, ok := s.knownAgentPane(id); ok {
+					kind, status = knownKind, knownStatus
+					lastKind = kind
 				}
 			}
+			if isStreamChatFastStatus(prevStatus) && !isStreamChatFastStatus(status) && tr != nil {
+				lastTranscriptWriteAt = time.Now()
+			}
 
-			if err == nil && kind != "" {
+			if err == nil && info.Agent.Agent != nil && kind != "" {
 				if next := s.transcriptFor(id, id, info.Agent, cache); next != tr && next != nil {
 					hadPrev := tr != nil
-					tr, lastLog = next, ""
+					tr, lastLog, lastAgentLogSig = next, "", ""
+					lastTranscriptWriteAt = time.Time{}
 					if hadPrev && !send("reset", map[string]any{}) {
 						cancel()
 						return
@@ -2883,10 +3525,40 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 					cancel()
 					return
 				}
+			} else if kind != "" {
+				// Known agent/worker without a structured transcript yet: classify
+				// startup alerts server-side and emit structured status only — never
+				// stream raw terminal text into the chat conversation feed.
+				if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil {
+					bootOnly, alert := classifyStartupLog(res.Text)
+					sig := boolStr(bootOnly) + "|" + alert
+					if sig != lastAgentLogSig {
+						lastAgentLogSig = sig
+						payload := map[string]any{"text": ""}
+						if bootOnly {
+							payload["boot_only"] = true
+						}
+						if alert != "" {
+							payload["alert"] = alert
+						}
+						if !send("log", payload) {
+							cancel()
+							return
+						}
+					}
+				}
 			} else if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
-				// No transcript (plain shell, unknown agent): fall back to the terminal log.
+				// Plain shell pane: keep raw terminal log fallback unchanged.
 				lastLog = res.Text
-				if !send("log", map[string]any{"text": res.Text}) {
+				bootOnly, alert := classifyStartupLog(res.Text)
+				payload := map[string]any{"text": res.Text}
+				if bootOnly {
+					payload["boot_only"] = true
+				}
+				if alert != "" {
+					payload["alert"] = alert
+				}
+				if !send("log", payload) {
 					cancel()
 					return
 				}
@@ -2894,13 +3566,25 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 
 			// Live card: progress while working, the question while blocked.
 			live := map[string]any{"status": status}
-			if status == "working" || status == "blocked" {
-				if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-					if status == "blocked" {
+			if status == "blocked" {
+				pollNow := time.Now()
+				if s.sup != nil {
+					pollNow = s.sup.now()
+				}
+				if s.sup != nil && s.sup.isPaneAskSilenced(id, agentName, pollNow) {
+					live["ask_silenced"] = true
+					live["asking"] = false
+				} else if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
+					if screenAsks(res.Text) {
+						live["asking"] = true
 						live["approval"] = parseApproval(res.Text)
 					} else {
-						live["tail"], live["meta"] = activityLine(res.Text)
+						live["asking"] = false
 					}
+				}
+			} else if status == "working" {
+				if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
+					live["tail"], live["meta"] = activityLine(res.Text)
 				}
 			}
 			cancel()
@@ -2919,7 +3603,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 			beat = time.Now()
 		}
 		wait := time.Until(nextPoll)
-		if isStreamChatFastStatus(status) && tr != nil && wait > streamChatFastInterval+10*time.Millisecond {
+		if isStreamChatFast(status, tr, lastTranscriptWriteAt, time.Now()) && wait > streamChatFastInterval+5*time.Millisecond {
 			wait = streamChatFastInterval
 		}
 		if wait <= 0 {

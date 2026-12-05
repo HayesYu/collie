@@ -2,12 +2,11 @@ package collie
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -25,8 +24,8 @@ var (
 // starts it again in a fresh session that begins by reading it. The
 // old session stays readable from the handover line in chat.
 
-// What a session reads up front from memory/. upFrontBudget covers the files
-// Collie writes (instructions.md, notes/index.md, open tasks) and is the number
+// What a session reads up front from memory/. upFrontBudget covers the up-front
+// files (instructions.md, notes/index.md, tasks/index.md) and is the number
 // every prompt and the memory page judge against (10 KB fits ~3K tokens of
 // 3-byte UTF-8 Chinese); messages.md is written by the hub and shown separately.
 const upFrontBudget = 10 << 10
@@ -40,8 +39,12 @@ const (
 	// expires within minutes (such as 5-minute Anthropic API/Bedrock/Vertex
 	// caches, OpenAI Codex default 5–10m caches, or unrecognized engines
 	// without verified long-cache retention).
-	routerIdleDefaultCacheTTL          = 5 * time.Minute
-	routerIdleDefaultCacheRotateTokens = 48000
+	routerIdleDefaultCacheTTL              = 5 * time.Minute
+	routerIdleDefaultCacheRotateTokens     = 48000
+	routerIdleClaudeShortCacheRotateTokens = 80000
+	// Minimum context growth above a freshly sampled startup baseline before
+	// idle cold-cache rotation triggers (effectiveMin = max(floor, baseline+30K, baseline*1.5)).
+	routerIdleBaselineMinGrowthTokens = 30000
 
 	// Long-TTL prompt-cache profile for engines with verified ~1h+ prompt
 	// cache retention (Antigravity/Gemini, and Claude Code sessions observed
@@ -115,14 +118,59 @@ func idleColdCacheMinTTLForKind(kind string) time.Duration {
 	return routerIdleDefaultCacheTTL
 }
 
+// idleColdCacheFloorTokens returns the fallback floor token threshold for an
+// idle cold-cache policy when a session's startup baseline has not been
+// sampled (e.g. Hub restarted and adopted an already-running session) or is
+// small: 100K for long-TTL (>= 60m), 80K for short-TTL Claude sessions, and
+// 48K for all other short-TTL engines.
+func idleColdCacheFloorTokens(kind string, ttl time.Duration) int {
+	if ttl >= routerIdleLongCacheTTL {
+		return routerIdleLongCacheRotateTokens
+	}
+	if normalizeRouterLiveKind(strings.ToLower(strings.TrimSpace(kind))) == "claude" {
+		return routerIdleClaudeShortCacheRotateTokens
+	}
+	return routerIdleDefaultCacheRotateTokens
+}
+
+// effectiveIdleColdCacheMinTokens computes the adaptive context-size threshold
+// for idle cold-cache rotation from the policy floor and the session's first
+// observed non-zero startup baseline:
+//
+//	effectiveMin = max(floorMin, baselineTokens + 30000, baselineTokens * 3 / 2)
+//
+// When baselineTokens <= 0 (e.g. after a Hub restart adopts an existing
+// session without observing its first turn), it falls back cleanly to floorMin.
+func effectiveIdleColdCacheMinTokens(floorMin, baselineTokens int) int {
+	eff := floorMin
+	if baselineTokens > 0 {
+		if byGrowth := baselineTokens + routerIdleBaselineMinGrowthTokens; byGrowth > eff {
+			eff = byGrowth
+		}
+		if byRatio := baselineTokens * 3 / 2; byRatio > eff {
+			eff = byRatio
+		}
+	}
+	return eff
+}
+
 // idleColdCachePolicyForSession resolves the idle cold-cache rotation policy
-// for a router session.
+// (TTL and floor token threshold) for a router session.
+//   - declaredTTL > 0 (from an agent plugin manifest `cache_ttl` or override):
+//     takes precedence over heuristic defaults (100K floor when declaredTTL >= 60m,
+//     80K floor for Claude sessions, otherwise 48K).
 //   - antigravity (agy): always uses the 60m / 100K long-cache profile.
 //   - claude: checks observed transcript cache TTL first (subscription Claude
 //     Code logs ephemeral_1h_input_tokens), then explicit settings/env, falling
-//     back to the 5m / 48K default (API key / Bedrock / Vertex).
+//     back to the 5m / 80K short-TTL Claude floor (API key / Bedrock / Vertex).
 //   - codex and all other engines: use the conservative 5m / 48K default.
-func idleColdCachePolicyForSession(kind string, u ctxUsage, claudeCfg claudeSettings) idleColdCachePolicy {
+func idleColdCachePolicyForSession(kind string, u ctxUsage, claudeCfg claudeSettings, declaredTTL time.Duration) idleColdCachePolicy {
+	if declaredTTL > 0 {
+		return idleColdCachePolicy{
+			ttl:       declaredTTL,
+			minTokens: idleColdCacheFloorTokens(kind, declaredTTL),
+		}
+	}
 	switch normalizeRouterLiveKind(strings.ToLower(strings.TrimSpace(kind))) {
 	case "agy":
 		return longIdleColdCachePolicy
@@ -134,15 +182,21 @@ func idleColdCachePolicyForSession(kind string, u ctxUsage, claudeCfg claudeSett
 		if ttl >= routerIdleLongCacheTTL {
 			return longIdleColdCachePolicy
 		}
-		return defaultIdleColdCachePolicy
+		if ttl <= 0 {
+			ttl = routerIdleDefaultCacheTTL
+		}
+		return idleColdCachePolicy{
+			ttl:       ttl,
+			minTokens: routerIdleClaudeShortCacheRotateTokens,
+		}
 	default:
 		return defaultIdleColdCachePolicy
 	}
 }
 
 // shouldRotateForSize reports whether a router context usage warrants automatic
-// handover under min(rotatePct%, routerRotateMaxTokens). rotatePct <= 0
-// disables automatic rotation completely.
+// handover under min(rotatePct%, routerRotateMaxTokens, autoCompactWindow).
+// rotatePct <= 0 disables automatic rotation completely.
 func shouldRotateForSize(u ctxUsage, rotatePct int) (bool, string) {
 	if rotatePct <= 0 || u.Used <= 0 {
 		return false, ""
@@ -150,29 +204,173 @@ func shouldRotateForSize(u ctxUsage, rotatePct int) (bool, string) {
 	if u.Pct() >= rotatePct {
 		return true, "pct"
 	}
-	if u.Used >= routerRotateMaxTokens {
+	capTokens := routerRotateMaxTokens
+	if u.AutoCompactWindow > 0 && u.AutoCompactWindow < capTokens {
+		capTokens = u.AutoCompactWindow
+	}
+	if u.Used >= capTokens {
 		return true, "tokens"
 	}
 	return false, ""
 }
 
 // shouldRotateIdleColdCache reports whether an idle router session has crossed
-// its engine-specific prompt-cache TTL while holding a heavy context, so a
-// lightweight pre-wake rotation avoids paying full cold-cache recomputation.
-func shouldRotateIdleColdCache(kind string, u ctxUsage, rotatePct int, idleDur time.Duration, claudeCfg claudeSettings) bool {
+// its engine-specific prompt-cache TTL while holding a heavy context (using
+// the policy floor without a sampled startup baseline).
+func shouldRotateIdleColdCache(kind string, u ctxUsage, rotatePct int, idleDur time.Duration, claudeCfg claudeSettings, declaredTTL time.Duration) bool {
+	return shouldRotateIdleColdCacheWithBaseline(kind, u, rotatePct, idleDur, claudeCfg, declaredTTL, 0)
+}
+
+// shouldRotateIdleColdCacheWithBaseline reports whether an idle router session
+// has crossed its engine-specific prompt-cache TTL and grown substantially
+// beyond its sampled startup baseline (or fallback floor when baselineTokens==0).
+func shouldRotateIdleColdCacheWithBaseline(kind string, u ctxUsage, rotatePct int, idleDur time.Duration, claudeCfg claudeSettings, declaredTTL time.Duration, baselineTokens int) bool {
 	if rotatePct <= 0 {
 		return false
 	}
-	p := idleColdCachePolicyForSession(kind, u, claudeCfg)
-	return idleDur >= p.ttl && u.Used >= p.minTokens
+	p := idleColdCachePolicyForSession(kind, u, claudeCfg, declaredTTL)
+	minTokens := effectiveIdleColdCacheMinTokens(p.minTokens, baselineTokens)
+	return idleDur >= p.ttl && u.Used >= minTokens
+}
+
+func (sp *Super) resetRouterBaselineLocked(arm bool) {
+	if sp == nil {
+		return
+	}
+	sp.routerBaselineTokens = 0
+	sp.routerBaselineKey = ""
+	sp.routerBaselineArmed = arm
+}
+
+func routerBaselineIdentity(sess, pane string) string {
+	if s := strings.TrimSpace(sess); s != "" {
+		return "s:" + s
+	}
+	if p := strings.TrimSpace(pane); p != "" {
+		return "p:" + p
+	}
+	return ""
+}
+
+// observeRouterBaselineLocked samples the first non-zero context usage of a
+// freshly launched/rotated router session as its startup baseline. Sessions
+// adopted across a Hub restart keep routerBaselineTokens==0 (falling back to
+// policy floorMin) unless the underlying session ID visibly rotates later.
+func (sp *Super) observeRouterBaselineLocked(sess, pane string, used int, ended bool) {
+	if sp == nil || sp.routerLaunching || sp.handover != nil || sp.dream != nil || ended {
+		return
+	}
+	key := routerBaselineIdentity(sess, pane)
+	if prev := sp.routerBaselineKey; prev != "" && key != "" && prev != key {
+		sameKind := (strings.HasPrefix(prev, "s:") && strings.HasPrefix(key, "s:")) ||
+			(strings.HasPrefix(prev, "p:") && strings.HasPrefix(key, "p:"))
+		if sameKind {
+			sp.routerBaselineTokens = 0
+			sp.routerBaselineKey = ""
+			sp.routerBaselineArmed = true
+		} else if strings.HasPrefix(prev, "p:") && strings.HasPrefix(key, "s:") {
+			// Session ID became known for the same pane: upgrade identity without resetting.
+			sp.routerBaselineKey = key
+		}
+	}
+	if used <= 0 {
+		return
+	}
+	if sp.routerBaselineArmed {
+		sp.routerBaselineTokens = used
+		sp.routerBaselineKey = key
+		sp.routerBaselineArmed = false
+		return
+	}
+	if sp.routerBaselineKey == "" && key != "" {
+		sp.routerBaselineKey = key
+	}
+}
+
+const activeHandoverKVKey = "active_handover"
+
+type activeHandoverMarker struct {
+	At      time.Time `json:"at"`
+	Kind    string    `json:"kind,omitempty"`
+	Session string    `json:"session,omitempty"`
+	Pane    string    `json:"pane,omitempty"`
+	Pct     int       `json:"pct,omitempty"`
+	Worked  bool      `json:"worked,omitempty"`
 }
 
 type handover struct {
 	at      time.Time
 	kind    string
 	session string
+	pane    string
 	pct     int
 	worked  bool // the router picked up the flush prompt
+}
+
+func (sp *Super) setActiveHandover(h *handover) {
+	if sp == nil || sp.db == nil || h == nil {
+		return
+	}
+	m := activeHandoverMarker{
+		At:      h.at,
+		Kind:    h.kind,
+		Session: strings.TrimSpace(h.session),
+		Pane:    strings.TrimSpace(h.pane),
+		Pct:     h.pct,
+		Worked:  h.worked,
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, activeHandoverKVKey, string(b))
+}
+
+func (sp *Super) clearActiveHandover() {
+	if sp == nil || sp.db == nil {
+		return
+	}
+	sp.db.Exec(`DELETE FROM kv WHERE k=?`, activeHandoverKVKey)
+}
+
+func (sp *Super) loadActiveHandover() (activeHandoverMarker, bool) {
+	if sp == nil || sp.db == nil {
+		return activeHandoverMarker{}, false
+	}
+	var raw string
+	if sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, activeHandoverKVKey).Scan(&raw) != nil || strings.TrimSpace(raw) == "" {
+		return activeHandoverMarker{}, false
+	}
+	var m activeHandoverMarker
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return activeHandoverMarker{}, false
+	}
+	if m.Session == "" && m.Pane == "" {
+		return activeHandoverMarker{}, false
+	}
+	if m.At.IsZero() {
+		m.At = time.Now()
+	}
+	return m, true
+}
+
+func (h *handover) matchesPaneOrSession(pane, kind, session string) bool {
+	if h == nil {
+		return false
+	}
+	pane = strings.TrimSpace(pane)
+	session = strings.TrimSpace(session)
+	if session != "" && strings.TrimSpace(h.session) != "" && session == strings.TrimSpace(h.session) {
+		if kind == "" || h.kind == "" || canonicalSessionKind(normalizeRouterLiveKind(kind)) == canonicalSessionKind(normalizeRouterLiveKind(h.kind)) {
+			return true
+		}
+	}
+	if pane != "" && strings.TrimSpace(h.pane) != "" && pane == strings.TrimSpace(h.pane) {
+		if session == "" || strings.TrimSpace(h.session) == "" || session == strings.TrimSpace(h.session) {
+			return true
+		}
+	}
+	return false
 }
 
 func (sp *Super) handingOver() bool {
@@ -193,32 +391,12 @@ func (sp *Super) rotateAtLocked() int {
 	}
 }
 
-// claudeWindow is the context window Claude Code compacts against. Its logs
-// don't record it: a setup can say so (CLAUDE_CODE_AUTO_COMPACT_WINDOW, or
-// CLAUDE_CODE_MAX_CONTEXT_TOKENS, in settings.json's env); otherwise 1M for a
-// "[1m]" model, 200k for the rest.
+// claudeWindow returns the effective context window for native Claude Code
+// sessions. Its logs omit the window size: explicit --settings / settings.json
+// env (CLAUDE_CODE_MAX_CONTEXT_TOKENS, falling back to CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+// takes priority; otherwise 1M for a "[1m]" model and 200k for the rest.
 func (s *Server) claudeWindow(args []string) int {
-	cfg := s.readClaudeSettings()
-	for _, k := range []string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"} {
-		if n, err := strconv.Atoi(strings.TrimSpace(cfg.env(k))); err == nil && n >= 8000 {
-			return n
-		}
-	}
-	model := cfg.Model
-	for i, a := range args {
-		if a == "--model" && i+1 < len(args) {
-			model = args[i+1]
-		} else if strings.HasPrefix(a, "--model=") {
-			model = strings.TrimPrefix(a, "--model=")
-		}
-	}
-	if model == "" {
-		model = os.Getenv("ANTHROPIC_MODEL")
-	}
-	if strings.Contains(strings.ToLower(model), "[1m]") {
-		return 1000000
-	}
-	return 200000
+	return s.claudeWindowSpec(args).effectiveWindow()
 }
 
 // normalizeRouterLiveKind canonicalizes a live router agent kind reported by
@@ -256,29 +434,19 @@ func isACPBridgeRouterKind(s *Server, kind string) bool {
 }
 
 // routerWindowLocked returns the fallback context window for the configured
-// router when its transcript omits an explicit window size. Claude consults
-// ~/.claude/settings.json; Cursor and ACP bridge routers derive 1M vs 200k
-// solely from their own model selection so Claude settings never bleed across.
+// router when its transcript omits an explicit window size. Plugin/override
+// declarations, per-model windows, and native Claude settings are resolved
+// cleanly without bleeding ~/.claude/settings.json onto unrelated engines.
 func (sp *Super) routerWindowLocked() int {
 	eff := sp.effectiveRouterSettingsLocked()
-	kind := normalizeRouterLiveKind(eff.RouterKind)
+	activeKind := sp.routerActiveAgentKindLocked(false, "", eff)
+	activeModel := sp.routerActiveModelLocked(false, eff)
 	args := sp.routerArgsLocked()
-	if kind == "" || kind == "claude" {
-		return sp.s.claudeWindow(args)
+	var configured contextWindowSpec
+	if sp.s != nil {
+		configured = sp.s.resolveConfiguredRouterWindow(activeKind, activeModel, eff.EngineOverrides, eff.AskPermissions)
 	}
-	model := strings.TrimSpace(eff.RouterModel)
-	for i, a := range args {
-		if a == "--model" && i+1 < len(args) {
-			model = args[i+1]
-		} else if strings.HasPrefix(a, "--model=") {
-			model = strings.TrimPrefix(a, "--model=")
-		}
-	}
-	low := strings.ToLower(model)
-	if strings.Contains(low, "[1m]") || strings.Contains(low, "context=1m") {
-		return 1000000
-	}
-	return 200000
+	return sp.routerFallbackWindow(activeKind, activeModel, args, configured).effectiveWindow()
 }
 
 func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, queued bool) {
@@ -294,27 +462,48 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 		sp.mu.Unlock()
 		return
 	}
-	window := sp.routerWindowLocked()
 	at := sp.rotateAtLocked()
 	paused := sp.st.Settings.Paused
-	hubUpdating := sp.hubUpdating
+	hubUpdating := sp.hubUpdating || sp.hubRestartWaiters > 0
 	launched, asked := sp.routerLaunchAt, sp.routerAskedAt
 	sp.mu.Unlock()
 
 	kind := normalizeRouterLiveKind(a.Kind)
-	u, sess := sp.routerContextUsage(a, window)
+	win := sp.resolveRouterWindow(ctx, a, now)
+	u, sess := sp.routerContextUsageWithSpec(a, win)
+	endedSess := sess != "" && sp.isEndedRouterSession(kind, sess)
 	sp.mu.Lock()
+	sp.observeRouterBaselineLocked(sess, a.Pane, u.Used, endedSess)
+	usageChanged := sp.routerUsage != u
 	sp.routerUsage = u
+	if usageChanged {
+		sp.broadcastSSELocked()
+	}
 	sp.mu.Unlock()
 
 	idle := a.Status == "idle" || a.Status == "done"
 	if h != nil {
+		// If a newer canonical router has already replaced the handover pane/session
+		// (for example across a hub restart right after handover), retire the stale
+		// handover marker without restarting the healthy canonical router.
+		if !h.matchesPaneOrSession(a.Pane, kind, sess) &&
+			((h.pane != "" && a.Pane != "" && a.Pane != h.pane) || (h.session != "" && sess != "" && sess != h.session)) &&
+			!sp.isEndedRouterSession(kind, sess) {
+			sp.retireSupersededHandover(ctx, h, a, now)
+			return
+		}
+		var persistWorked *handover
 		sp.mu.Lock()
-		if a.Status == "working" {
+		if a.Status == "working" && !h.worked {
 			h.worked = true
+			cp := *h
+			persistWorked = &cp
 		}
 		worked := h.worked
 		sp.mu.Unlock()
+		if persistWorked != nil {
+			sp.setActiveHandover(persistWorked)
+		}
 		wait := now.Sub(h.at)
 		if (worked && idle && wait > 5*time.Second) || (!worked && idle && wait > 90*time.Second) || wait > 5*time.Minute {
 			sp.finishHandover(ctx, h)
@@ -335,8 +524,9 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 		log.Printf("handover prompt: %v", err)
 		return
 	}
+	hNew := &handover{at: now, kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
 	sp.mu.Lock()
-	sp.handover = &handover{at: now, kind: kind, session: sess, pct: u.Pct()}
+	sp.handover = hNew
 	sp.routerIdleSince = time.Time{}
 	notice := fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct())
 	if reason == "tokens" && u.Pct() < at {
@@ -344,6 +534,7 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	}
 	sp.addEntryLocked("event", mainThread, notice, "", "info")
 	sp.mu.Unlock()
+	sp.setActiveHandover(hNew)
 }
 
 // maybeRotateIdleColdRouter checks whether an idle router about to be woken
@@ -364,10 +555,10 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 		return false
 	}
 	kind := normalizeRouterLiveKind(a.Kind)
-	minTTL := idleColdCacheMinTTLForKind(kind)
 	sp.mu.Lock()
+	routerKind := sp.st.Settings.RouterKind
 	at := sp.rotateAtLocked()
-	if at <= 0 || sp.st.Settings.Paused || sp.hubUpdating || sp.handover != nil || sp.dream != nil ||
+	if at <= 0 || sp.st.Settings.Paused || sp.hubUpdating || sp.hubRestartWaiters > 0 || sp.handover != nil || sp.dream != nil ||
 		sp.routerLaunching || sp.routerRetrying || !sp.routerAskedAt.IsZero() || len(sp.routerPendingAck) > 0 {
 		sp.mu.Unlock()
 		return false
@@ -379,30 +570,43 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 		return false
 	}
 	idleDur := now.Sub(idleSince)
-	if idleDur < minTTL || (!launched.IsZero() && now.Sub(launched) < minTTL) {
-		sp.mu.Unlock()
-		return false
-	}
-	window := sp.routerWindowLocked()
 	sp.mu.Unlock()
 
-	u, sess, trPath := sp.routerContextUsageWithPath(a, window)
+	declaredTTL := time.Duration(0)
+	if sp.s != nil {
+		declaredTTL = sp.s.routerDeclaredCacheTTL(firstNonEmpty(routerKind, a.Kind))
+	}
+	minTTL := idleColdCacheMinTTLForKind(kind)
+	if declaredTTL > 0 {
+		minTTL = declaredTTL
+	}
+	if idleDur < minTTL || (!launched.IsZero() && now.Sub(launched) < minTTL) {
+		return false
+	}
+
+	win := sp.resolveRouterWindow(ctx, a, now)
+	u, sess, trPath := sp.routerContextUsageWithPathSpec(a, win)
 	var claudeCfg claudeSettings
-	if kind == "claude" && u.CacheTTL <= 0 && sp.s != nil {
+	if declaredTTL <= 0 && kind == "claude" && u.CacheTTL <= 0 && sp.s != nil {
 		claudeCfg = sp.s.readClaudeSettings()
 	}
-	policy := idleColdCachePolicyForSession(kind, u, claudeCfg)
+	endedSess := sess != "" && sp.isEndedRouterSession(kind, sess)
+	policy := idleColdCachePolicyForSession(kind, u, claudeCfg, declaredTTL)
 	sp.mu.Lock()
+	sp.observeRouterBaselineLocked(sess, a.Pane, u.Used, endedSess)
+	baseline := sp.routerBaselineTokens
+	effectiveMin := effectiveIdleColdCacheMinTokens(policy.minTokens, baseline)
 	sp.routerUsage = u
 	if (!launched.IsZero() && now.Sub(launched) < policy.ttl) ||
-		!shouldRotateIdleColdCache(kind, u, at, idleDur, claudeCfg) ||
-		sp.st.Settings.Paused || sp.hubUpdating || sp.handover != nil || sp.dream != nil || sp.routerLaunching {
+		!shouldRotateIdleColdCacheWithBaseline(kind, u, at, idleDur, claudeCfg, declaredTTL, baseline) ||
+		sp.st.Settings.Paused || sp.hubUpdating || sp.hubRestartWaiters > 0 || sp.handover != nil || sp.dream != nil || sp.routerLaunching {
 		sp.mu.Unlock()
 		return false
 	}
 	sp.mu.Unlock()
 
 	sp.writeMessages()
+	sp.refreshTasksIndex()
 	ref := ""
 	if sess != "" && sp.s != nil {
 		e := &Ended{
@@ -430,7 +634,7 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 		sp.routerPrevUnflushed = prevPtr
 		sp.mu.Unlock()
 	}
-	if err := sp.RestartRouter(ctx); err != nil {
+	if err := sp.restartRouter(ctx, true); err != nil {
 		if prevPtr != nil {
 			sp.mu.Lock()
 			if sp.routerPrevUnflushed == prevPtr {
@@ -444,34 +648,41 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 	sp.mu.Lock()
 	sp.routerUsage = ctxUsage{}
 	sp.routerIdleSince = time.Time{}
-	tokK := (u.Used + 500) / 1000
-	msg := fmt.Sprintf("Collie 空闲超过 %d 分钟且上下文较重（约 %dK tokens），已轻量切换新会话以避免缓存失效重算", int(idleDur.Minutes()), tokK)
-	if ref != "" {
-		msg += "，点此翻看之前的对话"
-	}
-	sp.addEntryLocked("event", mainThread, msg, ref, "info")
+	sp.changed()
 	sp.mu.Unlock()
-	log.Printf("router idle cold-cache rotate: kind=%s idle=%s ttl=%s cache_ttl=%s used=%d min=%d (%d%%) session=%s", kind, idleDur.Round(time.Second), policy.ttl, u.CacheTTL, u.Used, policy.minTokens, u.Pct(), sess)
+	log.Printf("router idle cold-cache rotate: kind=%s idle=%s ttl=%s declared=%s cache_ttl=%s used=%d baseline=%d floor=%d min=%d (%d%%) session=%s ref=%s", kind, idleDur.Round(time.Second), policy.ttl, declaredTTL, u.CacheTTL, u.Used, baseline, policy.minTokens, effectiveMin, u.Pct(), sess, ref)
 	return true
 }
 
 // routerContextUsage reads the router transcript usage and backfills the
 // session id for kinds whose live agent does not report one.
 func (sp *Super) routerContextUsage(a liveAgent, window int) (u ctxUsage, sess string) {
-	u, sess, _ = sp.routerContextUsageWithPath(a, window)
+	u, sess, _ = sp.routerContextUsageWithPathSpec(a, contextWindowSpec{ContextWindow: window})
+	return u, sess
+}
+
+func (sp *Super) routerContextUsageWithSpec(a liveAgent, win contextWindowSpec) (u ctxUsage, sess string) {
+	u, sess, _ = sp.routerContextUsageWithPathSpec(a, win)
 	return u, sess
 }
 
 // routerContextUsageWithPath reads the router transcript usage, backfills the
 // session id when omitted, and returns the resolved transcript file path.
 func (sp *Super) routerContextUsageWithPath(a liveAgent, window int) (u ctxUsage, sess, trPath string) {
+	return sp.routerContextUsageWithPathSpec(a, contextWindowSpec{ContextWindow: window})
+}
+
+func (sp *Super) routerContextUsageWithPathSpec(a liveAgent, win contextWindowSpec) (u ctxUsage, sess, trPath string) {
 	kind := normalizeRouterLiveKind(a.Kind)
 	sess = a.Session
 	bridgeOrACP := isACPBridgeRouterKind(sp.s, kind)
 	if sess != "" || kind == "agy" || kind == "codex" || bridgeOrACP {
 		if path, format := sp.s.findTranscript(kind, "id", sess, a.Pane, sp.routerDir()); path != "" {
 			trPath = path
-			u = contextUsage(path, format, window)
+			u = contextUsage(path, format, win.effectiveWindow())
+			if ac := win.effectiveAutoCompact(); ac > 0 && (u.Window <= 0 || ac < u.Window) {
+				u.AutoCompactWindow = ac
+			}
 			if sess == "" {
 				switch kind {
 				case "codex":
@@ -492,15 +703,19 @@ func (sp *Super) routerContextUsageWithPath(a liveAgent, window int) (u ctxUsage
 // handoverPrompt is the memory-flush instruction delivered to the router.
 func (sp *Super) handoverPrompt(u ctxUsage) string {
 	sizeDesc := fmt.Sprintf("%d%% full", u.Pct())
-	if u.Used >= routerRotateMaxTokens {
+	if u.Used >= routerRotateMaxTokens || (u.AutoCompactWindow > 0 && u.Used >= u.AutoCompactWindow) {
 		sizeDesc = fmt.Sprintf("%d%% full (about %dK tokens)", u.Pct(), (u.Used+500)/1000)
 	}
-	return fmt.Sprintf(`[collie] Handover. Your context window is %s, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
+	memRef := "memory/"
+	if mdir := sp.resolvedMemDir(); mdir != "" {
+		memRef = filepath.ToSlash(mdir) + "/"
+	}
+	return fmt.Sprintf(`[collie] Handover. Your context window is %s, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except %s (layout in ROUTER.md), so bring it up to date now:
 - instructions.md: every standing instruction or preference the human gave; merge duplicates.
-- tasks/: one file per piece of open work, saying where it stands and the next step. Move finished ones to tasks/done/.
+- tasks/: skip one-off single-worker jobs (%s list is the live source of truth); keep only ≤1 KB pointer files (goal, worker/timer pointers, next step) for multi-step work or items waiting on the human, external replies, or a timer. Put umbrella plans/queues in notes/<topic>.md or okr.md, and move finished ones to tasks/done/ (the hub maintains tasks/index.md automatically).
 - notes/: what you learned that will matter later; keep notes/index.md in step.
-Keep the up-front files (instructions, notes/index.md, open tasks) under ~%d KB together.%s
-This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, sizeDesc, upFrontBudget/1024, func() string {
+Keep the up-front files (instructions.md, notes/index.md, tasks/index.md) under ~%d KB together, and keep open tasks ≤1.5 KB and main notes ≤10 KB.%s
+This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, sizeDesc, memRef, sp.cliBin(), upFrontBudget/1024, func() string {
 		if sp.legacyMemory() {
 			return "\n" + migrateNote
 		}
@@ -534,11 +749,10 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	case sp.dream != nil:
 		sp.mu.Unlock()
 		return 0, ErrHandoverInProgress
-	case sp.hubUpdating:
+	case sp.hubUpdating || sp.hubRestartWaiters > 0:
 		sp.mu.Unlock()
 		return 0, ErrHandoverHubUpdating
 	}
-	window := sp.routerWindowLocked()
 	sp.mu.Unlock()
 	if !alive || isRouterDeadStatus(a.Status) {
 		return 0, ErrHandoverRouterDown
@@ -546,7 +760,8 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	if a.Status != "idle" && a.Status != "done" {
 		return 0, ErrHandoverRouterBusy
 	}
-	u, sess := sp.routerContextUsage(a, window)
+	win := sp.resolveRouterWindow(ctx, a, sp.now())
+	u, sess := sp.routerContextUsageWithSpec(a, win)
 	kind := normalizeRouterLiveKind(a.Kind)
 	if err := sp.writeRouterFiles(); err != nil {
 		log.Printf("router files: %v", err)
@@ -555,26 +770,96 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 		log.Printf("manual handover prompt: %v", err)
 		return 0, fmt.Errorf("deliver handover prompt: %w", err)
 	}
+	hNew := &handover{at: time.Now(), kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
 	sp.mu.Lock()
-	sp.handover = &handover{at: time.Now(), kind: kind, session: sess, pct: u.Pct()}
+	sp.handover = hNew
 	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
 	sp.mu.Unlock()
+	sp.setActiveHandover(hNew)
 	return u.Pct(), nil
 }
 
-func (sp *Super) finishHandover(ctx context.Context, h *handover) {
-	e := &Ended{
-		Kind: h.kind, Cwd: sp.routerDir(), Name: routerName, Session: h.session, Ended: time.Now(),
-		Title: "Collie · 交接前的会话（" + h.at.Format("01-02 15:04") + "）",
+// retireSupersededHandover archives an obsolete handover marker when a newer
+// canonical router is already running (e.g. after a hub restart mid-handover),
+// closes only the old handover pane if it still lingers, and leaves the newer
+// canonical router untouched.
+func (sp *Super) retireSupersededHandover(ctx context.Context, h *handover, canonical liveAgent, now time.Time) {
+	if sp == nil || h == nil {
+		return
 	}
-	sp.s.remember(e)
+	if h.session != "" && sp.s != nil && !sp.isEndedRouterSession(h.kind, h.session) {
+		endedAt := now
+		if endedAt.IsZero() {
+			endedAt = time.Now()
+		}
+		hAt := h.at
+		if hAt.IsZero() {
+			hAt = endedAt
+		}
+		sp.s.remember(&Ended{
+			Kind:    h.kind,
+			Cwd:     sp.routerDir(),
+			Name:    routerName,
+			Session: h.session,
+			Ended:   endedAt,
+			Title:   "Collie · 交接前的会话（" + hAt.Format("01-02 15:04") + "）",
+		})
+	}
+	if h.pane != "" && h.pane != canonical.Pane {
+		sp.closeRouterPaneOnly(ctx, h.pane, canonical.Pane)
+	}
+	if canonical.Pane != "" && sp.s != nil && sp.s.herdr != nil {
+		sp.s.herdr.Remember(canonical.Pane, routerName)
+	}
+	sp.mu.Lock()
+	if sp.handover == h || (sp.handover != nil && sp.handover.matchesPaneOrSession(h.pane, h.kind, h.session)) {
+		sp.handover = nil
+	}
+	sp.routerUsage = ctxUsage{}
+	sp.routerPrevUnflushed = nil
+	sp.resetRouterBaselineLocked(false)
+	if canonical.Pane != "" {
+		sp.observeCanonicalRouterLocked(canonical, now)
+	}
+	sp.mu.Unlock()
+	sp.clearActiveHandover()
+	log.Printf("handover: retired superseded handover pane=%s session=%s in favor of canonical pane=%s session=%s", h.pane, h.session, canonical.Pane, canonical.Session)
+}
+
+func (sp *Super) finishHandover(ctx context.Context, h *handover) {
+	sp.refreshTasksIndex()
+	audit := sp.auditMemoryBudget()
+	log.Printf("handover memory audit: %s", audit.dreamStatsLine())
+
+	var histRef string
+	if h != nil && h.session != "" && sp.s != nil {
+		e := &Ended{
+			Kind: h.kind, Cwd: sp.routerDir(), Name: routerName, Session: h.session, Ended: time.Now(),
+			Title: "Collie · 交接前的会话（" + h.at.Format("01-02 15:04") + "）",
+		}
+		sp.s.remember(e)
+		if e.ID != "" {
+			histRef = "h:" + e.ID
+		}
+	}
+	if h != nil && h.pane != "" {
+		sp.closeRouterPaneOnly(ctx, h.pane, "")
+	}
 	if err := sp.RestartRouter(ctx); err != nil {
 		log.Printf("handover restart: %v", err)
+	}
+	msg := "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话"
+	if audit.HasViolations() {
+		if warn := audit.handoverWarningZH(); warn != "" {
+			msg += "（" + warn + "）"
+		}
 	}
 	sp.mu.Lock()
 	sp.handover = nil
 	sp.routerUsage = ctxUsage{}
 	sp.routerPrevUnflushed = nil
-	sp.addEntryLocked("event", mainThread, "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话", "h:"+e.ID, "info")
+	sp.resetRouterBaselineLocked(true)
+	sp.addEntryLocked("event", mainThread, msg, histRef, "info")
 	sp.mu.Unlock()
+	sp.clearActiveHandover()
 }

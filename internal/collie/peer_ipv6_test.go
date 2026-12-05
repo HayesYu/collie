@@ -491,11 +491,12 @@ func TestPeerIPv6FallbackPairApprovePingAndSend(t *testing.T) {
 		t.Fatalf("seed stale addrs on B: %v", err)
 	}
 	resp, raw = hubB.doOwner("POST", "/api/super/peers/"+peerAOnB+"/send", map[string]any{
-		"topic_id": "ipv6-check",
-		"kind":     "ask",
-		"subject":  "dual-stack connectivity check",
-		"body":     "hello over IPv6 fallback",
-		"confirm":  true,
+		"topic_id":       "ipv6-check",
+		"kind":           "ask",
+		"subject":        "dual-stack connectivity check",
+		"body":           "hello over IPv6 fallback",
+		"confirm":        true,
+		"approval_token": hubB.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("send B->A over IPv6 fallback failed: %d %s", resp.StatusCode, raw)
@@ -511,10 +512,11 @@ func TestPeerIPv6FallbackPairApprovePingAndSend(t *testing.T) {
 
 	// Reply A -> B over IPv6 as well.
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"kind":        "reply",
-		"in_reply_to": sendBA.MsgID,
-		"body":        "ack over IPv6",
-		"confirm":     true,
+		"kind":           "reply",
+		"in_reply_to":    sendBA.MsgID,
+		"body":           "ack over IPv6",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("reply A->B over IPv6 failed: %d %s", resp.StatusCode, raw)

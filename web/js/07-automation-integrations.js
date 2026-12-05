@@ -1,4 +1,12 @@
   // ───────────────────────────── automation view
+  function parseAutoHashTab(h) {
+    const s = String(h || "");
+    if (!s.startsWith("#/auto?")) return "";
+    try {
+      const raw = (new URLSearchParams(s.slice(7)).get("tab") || "").trim().toLowerCase();
+      return ["memory", "timers", "inbox", "integrations", "settings", "hooks", "threads"].includes(raw) ? normalizeAutoTab(raw) : "";
+    } catch { return ""; }
+  }
   function normalizeAutoTab(t) {
     if (t === "hooks") return "integrations";
     if (t === "threads") return "inbox";
@@ -107,6 +115,7 @@
       if (!t) return;
       if (view === "auto") captureViewScroll("auto", null, navCur);
       autoTab = normalizeAutoTab(t); store.set("autoTab", autoTab);
+      if (location.hash.startsWith("#/auto?")) replaceHash("#/auto");
       btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       const saved = scrollByRoute.get("auto:" + autoTab) || null;
       if ((!saved || !(saved.scrollTop > 0)) && $("#auto-body").scrollTop) {
@@ -1658,8 +1667,7 @@
       if (ev.propertyName === "display" || ev.propertyName === "overlay") {
         releasePopoverClosePin(pop);
       } else if (ev.propertyName === "opacity") {
-        // Wait one frame after opacity reaches 0 so discrete display:none has
-        // committed before clearing fixed insets (prevents any (0,0) ghost frame).
+        // Clear fixed insets one frame after opacity hits 0.
         requestAnimationFrame(() => {
           if (pop._closePin === pin && !isPeerPopOpen(pop)) releasePopoverClosePin(pop);
         });
@@ -1700,8 +1708,7 @@
           pop._lastOpenRect = null;
         }
       } else if (isPeerPopOpen(pop)) {
-        // Pin while the menu is still fully anchored/painted; the modal-close
-        // path tears the anchor down right after hidePopover().
+        // Pin menu before modal close tears down anchor.
         pinPopoverForClose(pop);
         try { pop.hidePopover(); } catch {}
       }
@@ -1892,8 +1899,7 @@
       };
       clearTimeout(intModalCloseTabsTimer);
       if (supportsTopLayerExit()) {
-        // Keep tabs mounted during the 180ms top-layer exit fade so closing
-        // the modal doesn't snap its header layout mid-transition.
+        // Keep tabs mounted during top-layer exit fade.
         intModalCloseTabsTimer = setTimeout(clearTabs, 220);
       } else {
         clearTabs();

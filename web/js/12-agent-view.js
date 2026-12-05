@@ -6,10 +6,13 @@
       return;
     }
     markSeen(v);
-    const wLabel = agentLabelOf(v);
-    const hasAlias = !!(v.is_agent && v.name && v.name !== ROUTER && wLabel && wLabel !== v.name);
-    $("#d-name").textContent = v.name === ROUTER ? tx("detail.collieTerm", "Collie 的终端") : v.is_agent ? title(v) : v.workspace_label || base(tilde(v.cwd));
-    $("#d-name").title = v.is_agent && v.name && v.name !== ROUTER
+    const curW = findWorkerForPane(current, v);
+    const isKnown = isKnownAgentPane(current, v, curW);
+    const dispKind = v.kind || curW?.kind || "";
+    const wLabel = agentLabelOf(v) || (isKnown ? workerLabelOf(curW) : "");
+    const hasAlias = !!(isKnown && v.name && v.name !== ROUTER && wLabel && wLabel !== v.name);
+    $("#d-name").textContent = v.name === ROUTER ? tx("detail.collieTerm", "Collie 的终端") : isKnown ? (wLabel || title(v)) : v.workspace_label || base(tilde(v.cwd));
+    $("#d-name").title = isKnown && v.name && v.name !== ROUTER
       ? (hasAlias ? `${wLabel} (${v.name})` : tx("detail.workerNamePrefix", "名字：{name}", { name: v.name }))
       : "";
     const wid = $("#d-worker-id");
@@ -18,18 +21,16 @@
       wid.textContent = hasAlias ? v.name : "";
       wid.title = hasAlias ? tx("detail.rawNameTitle", "底层名称：{name}", { name: v.name }) : "";
     }
-    $("#d-kind").textContent = v.is_agent ? (KIND_LABEL[v.kind] || v.kind) : "";
-    const role = isWorker(v.name) ? tx("side.byCollie", "Collie 派出") : "";
+    $("#d-kind").textContent = isKnown && dispKind ? (KIND_LABEL[dispKind] || dispKind) : "";
+    const role = (isWorker(v.name) || isActiveWorker(curW)) ? tx("side.byCollie", "Collie 派出") : "";
     $("#d-worker").hidden = !role;
     $("#d-worker").textContent = role;
     const st = $("#d-status");
-    const stVal = effectiveAgentStatus(v);
-    const stErr = (stVal === "error" || stVal === "retrying") ? effectiveAgentLastError(v) : "";
+    const stVal = (isKnown && !v.is_agent) ? resolveEffectiveWorkerStatus(curW, v) : effectiveAgentStatus(v);
+    const stErr = (stVal === "error" || stVal === "retrying") ? effectiveAgentLastError(v, curW) : "";
     st.className = "status " + stVal;
     st.title = stErr;
     st.innerHTML = `<span class="dot ${esc(stVal)}" aria-hidden="true"></span>${esc(STATUS_LABEL[stVal] || stVal)}`;
-    // With more than one computer, say which one it runs on; its own home
-    // folder shortens to ~ (big Linux boxes keep homes outside /home).
     const ms = state.machines || [];
     const home = ms.find((m) => m.id === (v.machine || ""))?.home;
     const cwd = home && (v.cwd || "").startsWith(home) ? "~" + v.cwd.slice(home.length) : tilde(v.cwd);
@@ -37,10 +38,9 @@
     const dh = $("#d-handoff");
     if (dh) dh.hidden = !(v.is_agent && !isCollieOwned(v) && v.name !== ROUTER && stVal !== "gone");
     renderWorkerModel(v);
-    // The pane may have shown up before the page knew what it is (a fresh
-    // terminal): once it does, switch to the view that fits.
     if (view === "pane" && $("#viewer").dataset.mode && $("#viewer").dataset.mode !== curMode()) { closeStream(); resetChat(); resetScreen(); openStream(); }
-    $("#input").placeholder = v.name === ROUTER ? tx("detail.inputRouterPh", "直接在 Collie 的终端里输入…") : v.is_agent ? tx("detail.inputKindPh", "给 {kind} 发消息…", { kind: KIND_LABEL[v.kind] || v.kind }) : tx("detail.inputShellPh", "输入命令…");
+    if (view === "pane" && curMode() === "chat") syncStartupTask($("#thread"), curW?.task);
+    $("#input").placeholder = v.name === ROUTER ? tx("detail.inputRouterPh", "直接在 Collie 的终端里输入…") : isKnown ? tx("detail.inputKindPh", "给 {kind} 发消息…", { kind: KIND_LABEL[dispKind] || dispKind }) : tx("detail.inputShellPh", "输入命令…");
     syncQuotaContext();
   }
   $("#d-handoff")?.addEventListener("click", () => {
@@ -55,8 +55,6 @@
     });
   });
 
-  // What model an agent was started with, recorded when Collie (the launcher
-  // or a spawn) started it. Agents started by hand elsewhere show nothing.
   function clearDetailModel(resetKey = false) {
     const el = $("#d-model");
     if (!el) return;
@@ -121,9 +119,12 @@
   let screenSelecting = false;
   let screenCursorOffBottom = false;
 
-  // A plain shell has no conversation to show, so it opens on the screen.
-  // With Developer Mode off (default), agent sessions stay strictly on clean conversation mode (#t12833).
-  const isShell = () => { const v = find(current); return !!v && !v.is_agent; };
+  const isKnownAgentPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
+    !!((v && v.is_agent) || isActiveWorker(w));
+  const isMetaPending = (v) => !v && !state.ok && !(state.agents?.length || state.shells?.length);
+  const isBootingPane = (paneId, v = find(paneId), w = findWorkerForPane(paneId, v)) =>
+    isBootingAgentWorker({ supW: w, livePane: v, liveAgent: v?.is_agent ? v : null });
+  const isShell = () => { const v = find(current); return !!v && !isKnownAgentPane(current, v); };
   let shellMode = null; // a shell's own pick; never overwrites the agent default
   let detailPeekMode = "";
   const curMode = () => {
@@ -517,15 +518,11 @@
         },
       },
     });
-    // Vertical wheel scrolls xterm's native scrollback buffer; horizontal wheel pans #screen;
-    // never translate wheel into Up/Down arrow keys when buffer has no scrollback.
     term.attachCustomWheelEventHandler((e) => {
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return false;
       if (!term?.buffer?.active?.baseY) return false;
       return true;
     });
-    // Mobile 2D touch pan: let horizontal swipes scroll #screen horizontally without xterm
-    // calling preventDefault(), while vertical swipes scroll xterm's scrollback buffer.
     let touchStartX = 0, touchStartY = 0, touchAxis = "";
     el.addEventListener("touchstart", (e) => {
       if (e.touches.length !== 1) return;
@@ -545,8 +542,6 @@
     term.open(el);
     term.onData(typeIntoPane);
     term.onScroll(handleScreenScrollChange);
-    // xterm's Viewport._handleScroll sets suppressScrollEvent=true on native wheel/scrollbar scroll,
-    // so listen passively on .xterm-viewport as well (reads only pure-JS buffer.baseY/viewportY).
     el.querySelector(".xterm-viewport")?.addEventListener("scroll", handleScreenScrollChange, { passive: true });
     bindTermUX(term, el, {
       setSelecting: (v) => { screenSelecting = v; },
@@ -559,8 +554,6 @@
         }
       },
     });
-    // The terminal is the input: tap or click it and type. (A drag that
-    // selected text, or scrolled the screen sideways, isn't a tap.)
     el.addEventListener("click", () => { if (!term.hasSelection()) term.focus(); });
     term.textarea?.setAttribute("enterkeyhint", "enter");
     term.textarea?.addEventListener("focus", () => $("#viewer").classList.add("typing"));
@@ -653,7 +646,6 @@
     const wantRows = desiredTermRows(el, size.rows, fsChanged);
     const rowsChanged = term.rows !== wantRows;
     if (rowsChanged && !screenWriting && !screenSelecting && !term.hasSelection?.() && prevScreenLines) {
-      // Redraw against the new viewport height so buffer row addressing stays exact.
       const replay = { text: prevScreenLines.join("\n"), cols: size.cols, rows: size.rows };
       prevScreenLines = null;
       drawScreen(replay, was ? { atBottom: true } : { atBottom: false, termLine: term.buffer?.active?.viewportY || 0 });
@@ -780,7 +772,6 @@
         }
         return { kind: "noop", out: "", bufLines: screenBufLines, cursorOffBottom: prevCursorOffBottom };
       }
-      // 1b. In-place viewport-only update (e.g. TUI spinner / menu / status line).
       const vpStart = Math.max(0, N - visRows);
       if (firstDiff >= vpStart) {
         let patches = "";
@@ -956,8 +947,6 @@
     term.write(delta.out, () => {
       if (seq !== screenSeq) return;
       screenWriting = false;
-      // Zero-reflow scroll sync: uses pure-JS xterm buffer viewportY/baseY instead of
-      // synchronous DOM `scrollHeight` reads inside the write callback and rAF.
       applyScroll();
       if (screenQueuedFrame) {
         const nextF = screenQueuedFrame;
@@ -1035,6 +1024,9 @@
     }
     th.innerHTML = "";
     clearDetailLive();
+    cancelThreadStreamPacer(th);
+    th._streamSeenSegs = null;
+    stopStreamBottomFollow(th);
     cancelThreadScrollPin(th);
     clearEarlierLoadTimers(th);
     th._hasInitialTaskAtTop = false;
@@ -1052,7 +1044,7 @@
     th._rawMsgsSig = "";
     th._tailCacheKey = "";
     th._tailRawSig = "";
-    th._sig = ""; th._dataSigAll = ""; th._msgs = null; th._blocks = null; th._turnIds = null; th._turnDataSigs = null; th._turnContentKeys = null; th._tlState = keepTl; th._hasRunningStep = false; th._lastLiveWorking = undefined; th._lastLiveWaiting = undefined; th._older = null; th._restore = null; th._expandedPromptKeys = null; th._openCompactKeys = null; showRaw = false;
+    th._sig = ""; th._dataSigAll = ""; th._msgs = null; th._blocks = null; th._turnIds = null; th._turnDataSigs = null; th._turnContentKeys = null; th._tlState = keepTl; th._hasRunningStep = false; th._isEnded = false; th._lastLiveWorking = undefined; th._lastLiveWaiting = undefined; th._older = null; th._restore = null; th._expandedPromptKeys = null; th._openCompactKeys = null; showRaw = false;
   }
   function openChat(id, restore = null) {
     if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = 0; }
@@ -1086,12 +1078,13 @@
       drawThread(msgs, th, undefined, { cacheKey });
       if (!th._chunking) th._renderedCacheKey = cacheKey;
     };
-    let metaShell = false;
+    let metaAgent = false;
     es.addEventListener("meta", (e) => {
       if (!alive()) return;
       const meta = JSON.parse(e.data);
       const v = find(id);
-      metaShell = !!(meta && (meta.status === "shell" || !meta.kind));
+      const w = findWorkerForPane(id, v);
+      metaAgent = !!(meta && meta.kind && meta.status !== "shell");
       if (meta && meta.structured === true) {
         if (th._startup?.timer) {
           clearTimeout(th._startup.timer);
@@ -1099,23 +1092,16 @@
         }
         return;
       }
-      if (meta && meta.structured === false && !th._msgs?.length) {
-        if (v && v.is_agent && !metaShell) {
-          const w = getWorkerLookup().byPane.get(id);
-          scheduleStartupFallback(th, {
-            task: w?.task || "",
-            paneId: id,
-            scope: "detail",
-            isAlive: alive,
-            liveAgent: v,
-            supW: w,
-          });
-          renderStartupPlaceholder(th, w?.task || "");
-        } else if (th._startup?.lastLog) {
-          const prevLog = th._startup.lastLog;
-          clearStartupFallback(th);
-          renderPlainShellFallback(th, prevLog);
-        }
+      if (meta && meta.structured === false && !th._msgs?.length && (isKnownAgentPane(id, v, w) || metaAgent || isMetaPending(v))) {
+        scheduleStartupFallback(th, {
+          task: w?.task || "",
+          paneId: id,
+          scope: "detail",
+          isAlive: alive,
+          liveAgent: (v && v.is_agent) ? v : { status: w?.status || (meta?.status && meta.status !== "shell" ? meta.status : "starting"), created_at: w?.created_at },
+          supW: w,
+        });
+        renderStartupPlaceholder(th, w?.task || "");
       }
     });
     es.addEventListener("patch", (e) => {
@@ -1128,16 +1114,19 @@
       receivedPatch = true;
       showPane(JSON.parse(e.data));
     }); // an older computer
-    es.addEventListener("log", (e) => alive() && drawFallback(JSON.parse(e.data).text, { isAlive: alive, paneId: id, metaShell }));
+    es.addEventListener("log", (e) => {
+      if (!alive()) return;
+      const d = JSON.parse(e.data);
+      drawFallback(d.text, { isAlive: alive, paneId: id, metaAgent, alert: d.alert, bootOnly: d.boot_only });
+    });
     es.addEventListener("live", (e) => alive() && drawLive(JSON.parse(e.data)));
-    es.addEventListener("gone", () => { if (!alive()) return; clearStartupFallback(th); clearDetailLive(); $("#gone").hidden = false; closeStream(); });
+    es.addEventListener("gone", () => { if (!alive()) return; flushThreadStreamPacer(th); clearStartupFallback(th); clearDetailLive(); $("#gone").hidden = false; closeStream(); });
   }
   // Threads on a .viewer.chatbg scroll the viewer around them.
   const scroller = (el) => el.closest(".viewer.chatbg") || el;
   const nearBottom = (el) => { const s = scroller(el); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
 
   const THREAD_PIN_DELAYS = [120, 240, 360, 600, 1000];
-  const THREAD_PIN_SMOOTH_DELAYS = [260, 420, 700, 1000];
   const activeThreadScrollPins = new Set();
 
   function bindThreadScrollPinAbort(sc) {
@@ -1147,6 +1136,10 @@
       const el = sc._activePinEl;
       if (el && el._scrollPin) {
         cancelThreadScrollPin(el, { userAction: true });
+      }
+      const streamEl = sc._activeStreamEl || el;
+      if (streamEl && streamEl._streamFollowBottom) {
+        stopStreamBottomFollow(streamEl, { userAction: true });
       }
       if (el && typeof el._onUserScrollAbort === "function") {
         el._onUserScrollAbort(ev);
@@ -1165,6 +1158,18 @@
       }
     }, { passive: true });
     sc.addEventListener("scroll", () => {
+      const streamEl = sc._activeStreamEl;
+      if (streamEl && streamEl._streamFollowBottom && !streamEl._streamScrollApplying) {
+        const st0 = sc.scrollTop;
+        const sh0 = sc.scrollHeight;
+        const ch0 = sc.clientHeight;
+        const dist0 = sh0 - st0 - ch0;
+        if (streamEl._streamHasWrittenST && st0 < streamEl._streamLastWrittenST - 4 && dist0 > 8) {
+          stopStreamBottomFollow(streamEl, { userAction: true });
+        } else if (streamEl._streamHasWrittenST && st0 > streamEl._streamLastWrittenST + 4) {
+          streamEl._streamLastWrittenST = Math.min(st0, Math.max(0, sh0 - ch0));
+        }
+      }
       const el = sc._activePinEl;
       const pin = el?._scrollPin;
       if (!pin || pin.sc !== sc || pin.applying) return;
@@ -1172,7 +1177,6 @@
       const sh = sc.scrollHeight;
       const ch = sc.clientHeight;
       if (pin.mode === "bottom") {
-        if (pin.smoothUntil && performance.now() < pin.smoothUntil) return;
         const distBottom = sh - st - ch;
         if (pin.hasWritten && st < pin.lastWrittenST - 4 && distBottom > 8) {
           cancelThreadScrollPin(el, { userAction: true });
@@ -1186,8 +1190,6 @@
       }
       if (pin.mode === "anchor") {
         if (Math.abs(st - pin.lastWrittenST) <= 4) return;
-        // Distinguish real user scrolling from native browser overflow-anchor shift:
-        // if the resolved anchor still sits at its target viewport relTop, browser anchored it.
         const resolved = resolvePrependAnchor(el, sc, pin.anchors);
         if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof sc.getBoundingClientRect === "function") {
           const curRelTop = resolved.node.getBoundingClientRect().top - sc.getBoundingClientRect().top;
@@ -1278,7 +1280,10 @@
       sc.removeEventListener?.("touchmove", onUserInterrupt);
       sc.removeEventListener?.("pointerdown", onUserInterrupt);
       if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeyInterrupt);
-      if (sc._foldRevealCancel === cancel) sc._foldRevealCancel = null;
+      if (sc._foldRevealCancel === cancel) {
+        sc._foldRevealCancel = null;
+        sc._foldRevealDriving = false;
+      }
     };
     const cancel = () => {
       if (cancelled) return;
@@ -1307,14 +1312,14 @@
       if (targetBottom <= scRect.bottom - 6) { cleanup(); return; }
       const needDelta = (targetBottom - scRect.bottom) + padBottom;
       const headRelTop = headRect.top - scRect.top;
-      // Keep the clicked fold header >= 16px below the viewport top; never scroll it off-top.
-      const maxDelta = Math.max(0, headRelTop - padTop);
+    const maxDelta = Math.max(0, headRelTop - padTop);
       const delta = Math.min(needDelta, maxDelta);
       if (delta <= 2) { cleanup(); return; }
 
       if (sc._foldRevealCancel === cancel) sc._foldRevealCancel = null;
       cancelThreadScrollPin(threadEl);
       sc._foldRevealCancel = cancel;
+      sc._foldRevealDriving = true;
       const startST = sc.scrollTop;
       const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
       if (reduced) {
@@ -1323,6 +1328,7 @@
         markProgrammaticScroll(80);
         sc.scrollTop = nextST;
         if (threadEl.id === "wd-thread") threadEl._trackedAtBottom = nearBottom(threadEl);
+        if (threadEl.id === "super-thread") syncCollieResizeBaseline();
         cleanup();
         return;
       }
@@ -1333,7 +1339,6 @@
       const step = (now) => {
         rafId = 0;
         if (cancelled || foldEl.isConnected === false || sc.isConnected === false) { cleanup(); return; }
-        // Yield immediately if user dragged scrollbar or scrolled externally.
         if (Math.abs(sc.scrollTop - lastWrittenST) > 4) { cancel(); return; }
         const curNow = typeof now === "number" ? now : (typeof performance !== "undefined" ? performance.now() : Date.now());
         const p = Math.min(1, Math.max(0, (curNow - t0) / durMs));
@@ -1348,6 +1353,7 @@
           rafId = schedFrame(step);
         } else {
           if (threadEl.id === "wd-thread") threadEl._trackedAtBottom = nearBottom(threadEl);
+          if (threadEl.id === "super-thread") syncCollieResizeBaseline();
           cleanup();
         }
       };
@@ -1388,7 +1394,6 @@
         cancelThreadScrollPin(el);
         return false;
       }
-      if (pin.smoothUntil && performance.now() < pin.smoothUntil) return false;
       const sh = sc.scrollHeight;
       const ch = sc.clientHeight;
       const st = sc.scrollTop;
@@ -1497,7 +1502,6 @@
       raf2: 0,
       timer: 0,
       applying: false,
-      smoothUntil: opts?.smoothUntil || 0,
       hasWritten: mode === "anchor" ? true : !!opts?.hasWritten,
       lastWrittenST: typeof opts?.lastWrittenST === "number" ? opts.lastWrittenST : (sc.scrollTop || 0),
       anchors: opts?.anchors || null,
@@ -1517,7 +1521,7 @@
     }
 
     const stillActive = () => el._scrollPin === pin && el._scrollPinGen === gen;
-    if (typeof requestAnimationFrame === "function" && !pin.smoothUntil) {
+    if (typeof requestAnimationFrame === "function") {
       pin.raf1 = requestAnimationFrame(() => {
         pin.raf1 = 0;
         if (!stillActive()) return;
@@ -1605,18 +1609,12 @@
     }
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     const gap = s.scrollHeight - s.scrollTop - s.clientHeight;
-    if (opts?.smooth && !reduced && gap > 2 && gap <= 320 && typeof s.scrollTo === "function") {
-      markProgrammaticScroll(240);
-      try {
-        s.scrollTo({ top: s.scrollHeight, behavior: "smooth" });
-        armThreadBottomPin(el, {
-          smoothUntil: performance.now() + 240,
-          skipInitialWrite: true,
-          delays: THREAD_PIN_SMOOTH_DELAYS,
-        });
-        return;
-      } catch {}
+    const isStreaming = !!(opts?.streaming || el._streamPacer?.active);
+    if (!reduced && (isStreaming || (opts?.smooth && gap > 2 && gap <= 360))) {
+      startStreamBottomFollow(el);
+      return;
     }
+    stopStreamBottomFollow(el);
     armThreadBottomPin(el);
   };
 
@@ -1639,12 +1637,28 @@
   }
 
   function applyPatch(el, p) {
+    if (p && typeof p.pos === "number" && typeof p.append_text === "string" && p.append_text.length > 0) {
+      const curList = el._msgs, curBase = el._base;
+      if (Array.isArray(curList) && typeof curBase === "number" && p.base === curBase) {
+        const idx = p.pos - curBase;
+        if (idx >= 0 && idx < curList.length && curList[idx]) {
+          const prev = curList[idx];
+          const next = { ...prev, text: (prev.text || "") + p.append_text };
+          extendDeltaTextHash(prev, next, p.append_text);
+          curList[idx] = next;
+          if (p.plan !== undefined) el._serverPlan = p.plan || null;
+          if (p.earlier !== undefined) el._liveEarlier = p.earlier || 0;
+          return threadMsgs(el);
+        }
+      }
+    }
+    const incoming = Array.isArray(p?.msgs) ? p.msgs : [];
     let list = el._msgs, base = el._base;
     if (!list || p.from === p.base || p.from < base || p.from > base + list.length) {
       let preservedOlder = false;
       if (list && list.length > 0 && el._older && p.from === p.base && typeof base === "number" && p.base >= base) {
         const shift = p.base - base;
-        if (shift < list.length && Array.isArray(p.msgs) && p.msgs.length > 0 && samePatchMsg(list[shift], p.msgs[0])) {
+        if (shift < list.length && incoming.length > 0 && samePatchMsg(list[shift], incoming[0])) {
           if (shift > 0) el._older = el._older.concat(list.slice(0, shift));
           preservedOlder = true;
           const sc = scroller(el);
@@ -1664,7 +1678,7 @@
         el._serverPlan = null;
       }
     }
-    list = list.slice(0, p.from - base).concat(p.msgs);
+    list = list.slice(0, p.from - base).concat(incoming);
     if (p.base > base) {
       const dropped = list.slice(0, p.base - base);
       if (el._older) el._older = el._older.concat(dropped);
@@ -1880,8 +1894,6 @@
           if (primaryOut.length === 0 && expCapOut.length === 0 && cr.bottom <= scTop + 0.5 && j < kids.length - 1) continue;
           const isExpCap = !!(ch.classList?.contains?.("tl-capsule") && ch.classList?.contains?.("is-expanded"));
           if (isExpCap) {
-            // Capture the first visible steps inside an expanded capsule so prepending
-            // older steps into the same capsule anchors to the reader's step with 0px drift.
             const railKids = ch.querySelector?.(".tl-rail-inner")?.children;
             if (railKids && railKids.length) {
               let capturedSteps = 0;
@@ -1996,8 +2008,6 @@
     el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
   }
 
-  // Scrolled to the top of a conversation: fetch the page before the oldest
-  // message shown, keeping the reader's place with 0px anchor drift.
   async function loadEarlier(el, opts = null) {
     if (!el || el._loadingEarlier || !el._earlierURL) return;
     const cursor = earlierCursor(el);
@@ -2167,8 +2177,6 @@
       if (existingRow) {
         const addedTurns = getThreadTurnNodes(el).length - prevTurnCount;
         if (addedTurns >= 1) {
-          // Removing the top slot during the DOM write phase before the single
-          // anchor measurement combines prepended height and row removal into one layout.
           syncEarlierRow(el, "none");
         } else {
           deferRowCheckToRead = true;
@@ -2233,8 +2241,6 @@
         }
       }
       if (s.style) s.style.overflowAnchor = prevOA;
-      // Arm bounded anchor re-alignment for late layout shifts (rich content,
-      // code blocks, images, fold transitions, SSE redraws); cancels immediately on user scroll.
       armThreadAnchorPin(el, {
         anchors,
         lastWrittenST: s.scrollTop,
@@ -2277,7 +2283,7 @@
     const got = key && threadCache.get(key);
     if (got) {
       el._serverPlan = threadPlanCache.get(key) || null;
-      drawThread(got, el, undefined, { cacheKey: key });
+      drawThread(got, el, undefined, { cacheKey: key, noBirthPace: true });
       if (!el._chunking) el._renderedCacheKey = key;
       el._fresh = true;
     } else el.innerHTML = SKELETON;
@@ -2658,8 +2664,6 @@
       body = body.replace(/^  /gm, "").trim();
     }
 
-    // Light Worker follow-up batches (legacy "[collie] Follow-up …" and new
-    // bracket-free "Follow-up (ref #t…):" / "Follow-ups (N):" formats).
     if (WORKER_FOLLOW_WRAP_RE.test(body)) {
       isWorkerFollow = true;
       isEventEnvelope = true;
@@ -2695,8 +2699,6 @@
       body = body.replace(WORKER_BRIEF_FOOT_RE, "").trim();
     }
 
-    // New task-first brief: remove the trailing collaboration footer before the
-    // spill-tail detection so an oversized brief still restores fullTask.
     const newFootM = WORKER_BRIEF_FOOT_NEW_RE.exec(body);
     if (newFootM) {
       isTaskBrief = true;
@@ -2892,11 +2894,12 @@
   function renderStartupRailHtml(label, opts = null) {
     const soloCls = opts?.solo ? " is-solo" : "";
     const segAttr = opts?.segKey ? ` data-seg-key="${esc(opts.segKey)}"` : "";
+    const actHtml = opts?.actionHtml || "";
     return `<div class="wd-startup-note${soloCls} tl-rail is-startup-rail"${segAttr}>`
       + `<div class="tl-step is-static is-running is-startup-node">`
       + `<div class="tl-step-row">`
       + `<span class="tl-node" aria-hidden="true"><span class="tl-node-live"><span class="tl-node-core"></span></span></span>`
-      + `<div class="tl-main"><div class="tl-line"><span class="tl-verb wd-startup-label">${esc(label)}</span></div></div>`
+      + `<div class="tl-main"><div class="tl-line${actHtml ? " wd-startup-rail-line" : ""}"><span class="tl-verb wd-startup-label">${esc(label)}</span>${actHtml}</div></div>`
       + `</div></div></div>`;
   }
 
@@ -2935,9 +2938,6 @@
     }
   }
 
-  function workerMsgsRawSig(msgs, earlier = 0, plan = null) {
-    try { return `${earlier}|${plan ? JSON.stringify(plan) : ""}|${JSON.stringify(msgs || [])}`; } catch { return ""; }
-  }
   function cancelStepDetAnim(det) {
     if (!det) return;
     if (det._stepOpenRaf1) {
@@ -3229,8 +3229,9 @@
   function groupThreadMsgs(msgs, opts = null) {
     const turns = [];
     const seenTurnIds = new Map();
-    const isLiveWorking = !!(opts?.isLiveWorking ?? opts?.isWorking);
-    const isWaiting = !!opts?.isWaiting;
+    const isEnded = !!opts?.isEnded;
+    const isLiveWorking = !isEnded && !!(opts?.isLiveWorking ?? opts?.isWorking);
+    const isWaiting = !isEnded && !!opts?.isWaiting;
     const hasEarlier = !!opts?.hasEarlier;
     let cur = null;
     let seenUser = false;
@@ -3346,20 +3347,22 @@
         const isTrailingSeg = isLast && si === turn.segments.length - 1;
         let segRunning = false;
         let segPending = false;
-        for (const s of seg.steps) {
-          if (s.msg.status === "running") segRunning = true;
-        }
-        if (seg.steps.length > 0) {
-          const lastS = seg.steps[seg.steps.length - 1].msg;
-          if (lastS.status === "running" || (lastS.kind === "tool" && !lastS.output && !lastS.error && !lastS.status)) {
-            segPending = true;
+        if (!isEnded) {
+          for (const s of seg.steps) {
+            if (s.msg.status === "running") segRunning = true;
+          }
+          if (seg.steps.length > 0) {
+            const lastS = seg.steps[seg.steps.length - 1].msg;
+            if (lastS.status === "running" || (lastS.kind === "tool" && !lastS.output && !lastS.error && !lastS.status)) {
+              segPending = true;
+            }
           }
         }
-        if (isTrailingSeg && (segRunning || isLiveWorking || segPending)) {
+        if (!isEnded && isTrailingSeg && (segRunning || isLiveWorking || segPending)) {
           seg.status = "active";
           seg.waiting = false;
           anySegActive = true;
-        } else if (isLast && isWaiting && si === lastStepSegIdx) {
+        } else if (!isEnded && isLast && isWaiting && si === lastStepSegIdx) {
           seg.status = "active";
           seg.waiting = true;
           anySegActive = true;
@@ -3368,7 +3371,7 @@
           seg.waiting = false;
         }
       }
-      if (isLast && (anySegActive || ((isLiveWorking || isWaiting) && turn.replies.length === 0))) {
+      if (!isEnded && isLast && (anySegActive || ((isLiveWorking || isWaiting) && turn.replies.length === 0))) {
         turn.status = "active";
         turn.isWaiting = isWaiting;
       } else {
@@ -3378,12 +3381,25 @@
 
       const hasFinalReply = turn.replies.length > 0;
       const hasExplicitFinal = turn.replies.some((r) => r.msg?.phase === "final");
-      if (turn.status === "done" && hasFinalReply && (!isLast || (!isLiveWorking && !isWaiting) || hasExplicitFinal)) {
-        let lastReplyIdx = -1;
-        for (let si = turn.segments.length - 1; si >= 0; si--) {
-          if (turn.segments[si].kind === "reply") { lastReplyIdx = si; break; }
+      const canFoldTurn = turn.status === "done" && (
+        (!isLast || isEnded || (!isLiveWorking && !isWaiting)) || (hasFinalReply && hasExplicitFinal)
+      );
+      if (canFoldTurn) {
+        let mergeLimit = -1;
+        if (hasFinalReply) {
+          for (let si = turn.segments.length - 1; si >= 0; si--) {
+            if (turn.segments[si].kind === "reply") { mergeLimit = si; break; }
+          }
+        } else {
+          let stepSegs = 0, hasInterim = false;
+          for (let si = 0; si < turn.segments.length; si++) {
+            const k = turn.segments[si].kind;
+            if (k === "steps") stepSegs++;
+            else if (k === "interim") hasInterim = true;
+          }
+          if (hasInterim || stepSegs > 1) mergeLimit = turn.segments.length;
         }
-        if (lastReplyIdx > 0) {
+        if (mergeLimit > 0) {
           const merged = [];
           let buf = [];
           let mergedStepSeq = 0;
@@ -3396,9 +3412,9 @@
           };
           for (let si = 0; si < turn.segments.length; si++) {
             const seg = turn.segments[si];
-            if (si < lastReplyIdx && seg.kind === "steps") {
+            if (si < mergeLimit && seg.kind === "steps") {
               for (const stItem of seg.steps) buf.push(stItem);
-            } else if (si < lastReplyIdx && seg.kind === "interim") {
+            } else if (si < mergeLimit && seg.kind === "interim") {
               buf.push({ ...seg.item, asNote: true });
             } else {
               flushBuf();
@@ -3668,8 +3684,6 @@
     el.classList.remove("is-switching-load");
     const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced) return;
-    // Measure visible stagger targets BEFORE appending .wd-skel-veil so getBoundingClientRect()
-    // reuses the clean layout committed by stick() instead of forcing a second full layout pass.
     const { lastTarget, settleMs } = applyWdRevealStagger(el, "reveal");
     if (opts?.fromSkel) spawnWdSkelVeil(el, opts.skelOpacity || "");
     el._revealBackfillDelay = Math.max(220, Math.min(320, settleMs));
@@ -4011,8 +4025,6 @@
         }
       }
     }
-    // Reconcile the 3-row micro-viewport by data-step-id so existing rows never replay enter motion,
-    // and keep the last live rows inside .tl-ticker-clip while is-live -> is-done collapses smoothly.
     const curVp = curCap.querySelector(":scope > .tl-ticker-shell .tl-ticker-viewport");
     const nextVp = nextCap.querySelector(":scope > .tl-ticker-shell .tl-ticker-viewport");
     if (curVp && nextVp && curVp.dataset && nextVp.dataset && nextVp.dataset.toggleCapsule !== undefined) {
@@ -4069,17 +4081,7 @@
     if (!node || !node.classList?.contains?.("assistant")) return;
     if (typeof node.innerHTML === "string") node._rawInnerHtml = node.innerHTML;
     if (!node.children) return;
-    for (const ch of Array.from(node.children)) {
-      if (typeof ch.outerHTML === "string" && ch.outerHTML !== "") {
-        ch._rawOuterHtml = ch.outerHTML;
-      }
-      const tag = String(ch.tagName || "").toUpperCase();
-      if ((tag === "UL" || tag === "OL") && ch.children) {
-        for (const li of Array.from(ch.children)) {
-          if (typeof li.outerHTML === "string" && li.outerHTML !== "") li._rawOuterHtml = li.outerHTML;
-        }
-      }
-    }
+    for (const ch of Array.from(node.children)) stampRawBlockTree(ch);
   }
   function patchAssistantContentInPlace(curEl, nextEl, dirtyNodes = null, animateNew = false) {
     if (!curEl || !nextEl) return false;
@@ -4109,95 +4111,12 @@
     if (!canBlockPatch) {
       if (curEl.innerHTML !== nextRaw) {
         curEl.innerHTML = nextRaw;
-        curEl._rawInnerHtml = nextRaw;
-        if (curEl.children) {
-          for (const ch of Array.from(curEl.children)) {
-            if (typeof ch.outerHTML === "string" && ch.outerHTML !== "") ch._rawOuterHtml = ch.outerHTML;
-          }
-        }
+        stampAssistantRawBlocks(curEl);
         dirtyNodes?.push(curEl);
       }
       return true;
     }
-    let prefix = 0;
-    const prevLen = curKids.length;
-    const minLen = Math.min(prevLen, nextKids.length);
-    while (prefix < minLen) {
-      const curRaw = curKids[prefix]._rawOuterHtml !== undefined
-        ? curKids[prefix]._rawOuterHtml
-        : curKids[prefix].outerHTML;
-      const nextBlockRaw = nextKids[prefix].outerHTML;
-      if (curRaw !== nextBlockRaw) break;
-      if (curKids[prefix]._rawOuterHtml === undefined) {
-        curKids[prefix]._rawOuterHtml = nextBlockRaw;
-      }
-      prefix++;
-    }
-    if (prefix === prevLen && prefix === nextKids.length) {
-      curEl._rawInnerHtml = nextRaw;
-      return true;
-    }
-    let startIdx = prefix;
-    let streamIdx = 0;
-    // Smart in-place list growth: keep completed leading <li> items alive (zero replay)
-    // and softly float-in only newly appended <li> items.
-    if (prefix < prevLen && prefix < nextKids.length) {
-      const curList = curKids[prefix];
-      const nextList = nextKids[prefix];
-      const curTag = String(curList.tagName || "").toUpperCase();
-      const nextTag = String(nextList.tagName || "").toUpperCase();
-      if ((curTag === "UL" || curTag === "OL") && curTag === nextTag && curList.children && nextList.children && typeof curList.appendChild === "function") {
-        const curLis = Array.from(curList.children);
-        const nextLis = Array.from(nextList.children);
-        if (
-          curLis.length > 0 &&
-          nextLis.length >= curLis.length &&
-          curLis.every((li) => String(li.tagName || "").toUpperCase() === "LI") &&
-          nextLis.every((li) => String(li.tagName || "").toUpperCase() === "LI")
-        ) {
-          let liPrefix = 0;
-          while (liPrefix < curLis.length) {
-            const cRaw = curLis[liPrefix]._rawOuterHtml !== undefined ? curLis[liPrefix]._rawOuterHtml : curLis[liPrefix].outerHTML;
-            const nRaw = nextLis[liPrefix].outerHTML;
-            if (cRaw !== nRaw) break;
-            if (curLis[liPrefix]._rawOuterHtml === undefined) curLis[liPrefix]._rawOuterHtml = nRaw;
-            liPrefix++;
-          }
-          if (liPrefix > 0 || nextLis.length > curLis.length) {
-            const prevLiLen = curLis.length;
-            for (let j = prevLiLen - 1; j >= liPrefix; j--) curLis[j].remove?.();
-            for (let j = liPrefix; j < nextLis.length; j++) {
-              const nLi = nextLis[j];
-              nLi._rawOuterHtml = nLi.outerHTML;
-              curList.appendChild(nLi);
-              dirtyNodes?.push(nLi);
-              if (animateNew && j >= prevLiLen) markStreamBlockEntering(nLi, streamIdx++);
-            }
-            curList._rawOuterHtml = nextList.outerHTML;
-            startIdx = prefix + 1;
-          }
-        }
-      }
-    }
-    for (let i = prevLen - 1; i >= startIdx; i--) {
-      curKids[i].remove?.();
-    }
-    for (let i = startIdx; i < nextKids.length; i++) {
-      const nb = nextKids[i];
-      nb._rawOuterHtml = nb.outerHTML;
-      const nbTag = String(nb.tagName || "").toUpperCase();
-      if ((nbTag === "UL" || nbTag === "OL") && nb.children) {
-        for (const li of Array.from(nb.children)) {
-          if (typeof li.outerHTML === "string" && li.outerHTML !== "") li._rawOuterHtml = li.outerHTML;
-        }
-      }
-      curEl.appendChild(nb);
-      dirtyNodes?.push(nb);
-      // Only float-in genuinely newly appended blocks (never replay opacity 0 on an existing growing <p>).
-      if (animateNew && i >= prevLen) {
-        markStreamBlockEntering(nb, streamIdx++);
-      }
-    }
+    patchAssistantBlocksFrom(curEl, 0, nextKids, dirtyNodes, !!animateNew);
     curEl._rawInnerHtml = nextRaw;
     return true;
   }
@@ -4249,8 +4168,6 @@
           if (nextChild.dataset.compactKey !== undefined) curChild.dataset.compactKey = nextChild.dataset.compactKey;
         }
         if (k === "u") {
-          // Keep user bubble / folded task brief untouched unless prompt key actually changed,
-          // except smoothly auto-collapsing the startup-open task brief when first progress arrives.
           const curPk = curChild.dataset?.promptKey || curChild.querySelector?.("[data-prompt-key]")?.dataset?.promptKey || "";
           const nextPk = nextChild.dataset?.promptKey || nextChild.querySelector?.("[data-prompt-key]")?.dataset?.promptKey || "";
           if (curPk && curPk === nextPk) {
@@ -4408,7 +4325,8 @@
       el._fillViewportTail = null;
       el._chunkState = null;
     };
-    const hadSkel = !!(drawOpts?.revealFromSkel && el.querySelector?.(".thread-skel"));
+    const hadSkelEl = !!el.querySelector?.(".thread-skel");
+    const hadSkel = !!(drawOpts?.revealFromSkel && hadSkelEl);
     const skelOpacity = hadSkel ? captureWdSkelOpacity(el) : "";
     const hadStartup = !!(drawOpts?.revealFromSkel && el.id === "wd-thread" && !hadSkel && !el._blocks && !wasChunking && (el.querySelector?.(".wd-startup-note") || el.querySelector?.(".wd-startup-fallback")));
     const hadStartupInitialBrief = !!(hadStartup && el.querySelector?.('.msg.user.is-task-fold[data-initial-task="1"]'));
@@ -4417,23 +4335,25 @@
     const wasStartupBriefOpen = !!el._startupBriefAutoExpanded;
     const skipSyncScroll = !!drawOpts?.skipSyncScroll;
     const rest = el._restore;
-    // Just opened: start at the latest message, unless restoring a scroll position.
     const was = skipSyncScroll ? true : (rest ? !!rest.atBottom : (el._fresh || !el.childElementCount || wasChunking || nearBottom(el)));
     if (msgs.length) el._fresh = false;
     if (!msgs.length) {
       cancelChunking();
+      cancelThreadStreamPacer(el);
+      el._streamSeenSegs = null;
+      stopStreamBottomFollow(el);
       stopTlLiveTicker(el);
       if (el.id === "wd-thread") {
         syncWorkerTodoUI(null);
         const ctx = resolveWorkerContext();
-        if ((ctx.liveAgent && ctx.liveAgent.is_agent) || isBootingAgentWorker(ctx)) {
+        if (isKnownAgentWorker(ctx)) {
           renderStartupPlaceholder(el, ctx.supW?.task || "");
           return;
         }
       } else if (el.id === "thread" && current) {
         const curAgent = find(current);
-        if (curAgent && curAgent.is_agent) {
-          const curW = getWorkerLookup().byPane.get(current);
+        const curW = findWorkerForPane(current, curAgent);
+        if (isKnownAgentPane(current, curAgent, curW)) {
           renderStartupPlaceholder(el, curW?.task || "");
           return;
         }
@@ -4443,7 +4363,7 @@
       el._startupBriefAutoExpanded = false;
       el._hasInitialTaskAtTop = false;
       el.innerHTML = `<div class="thread-empty">${empty}</div>`;
-      el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._lazyRuns = null; el._startupTermMounted = false; el._hasRunningStep = false;
+      el._sig = ""; el._rawMsgsSig = ""; el._tailRawSig = ""; el._tailCacheKey = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._lazyRuns = null; el._hasRunningStep = false; el._isEnded = false;
       if (el.id === "wd-thread") {
         el._awaitingLoad = false;
         el.classList?.remove?.("is-switching-load");
@@ -4456,15 +4376,14 @@
       el.classList?.remove?.("is-switching-load");
     }
     clearStartupFallback(el);
-    el._startupTermMounted = false;
     const wdCtx = el.id === "wd-thread" ? resolveWorkerContext() : null;
     const curPaneObj = el.id === "thread" && current ? find(current) : null;
     const fullTask = wdCtx
       ? (wdCtx.supW?.task || "")
-      : (el.id === "thread" && current ? (getWorkerLookup().byPane.get(current)?.task || "") : "");
+      : (el.id === "thread" && current ? (findWorkerForPane(current, curPaneObj)?.task || "") : "");
     const workerCwd = wdCtx
       ? (wdCtx.liveAgent?.cwd || wdCtx.livePane?.cwd || wdCtx.supW?.cwd || wdCtx.past?.cwd || "")
-      : (curPaneObj?.cwd || (current ? getWorkerLookup().byPane.get(current)?.cwd : "") || "");
+      : (curPaneObj?.cwd || (current ? findWorkerForPane(current, curPaneObj)?.cwd : "") || "");
     const workerMach = wdCtx
       ? (wdCtx.liveAgent?.machine || wdCtx.livePane?.machine || wdCtx.supW?.machine || wdCtx.past?.machine || "")
       : (curPaneObj?.machine || "");
@@ -4490,6 +4409,7 @@
     const liveCtx = resolveThreadLiveContext(el);
     el._lastLiveWorking = !!liveCtx.isLiveWorking;
     el._lastLiveWaiting = !!liveCtx.isWaiting;
+    el._isEnded = !!liveCtx.isEnded;
     const groups = groupThreadMsgs(msgs, { ...liveCtx, hasEarlier, fullTask });
     const hasProgress = hasTurnRealProgress(groups);
     el._hasInitialTaskAtTop = !!(groups[0]?.user?.isFirstUser);
@@ -4505,18 +4425,26 @@
     el._startupBriefAutoExpanded = !!(canAutoExpandBrief && groups[0]?.user?.isFirstUser);
     const tlState = ensureTlState(el);
     const foldEnabled = prefs.fold();
-    // Preserve capsule open/closed/pinned state when loadEarlier shifts a prefix turn's ID
-    // (e.g. openTail() "turn-0" -> real byte-offset "turn-128") or renumbers segments.
     migrateTlStateOnPrepend(groups, tlState);
-    // Apply userPinned promotion when an active turn completes (active -> done).
     syncTlTurnTransitions(groups, tlState);
+    if (!liveCtx.isLiveWorking || liveCtx.isEnded) {
+      if (el._streamPacer) {
+        cancelThreadStreamPacer(el);
+        el._sig = "";
+        el._dataSigAll = "";
+      }
+    } else if (tryFeedThreadStreamPacer(el, groups, msgs, liveCtx, { was, skipSyncScroll, shouldReveal, drawOpts, prevChunkState })) {
+      return;
+    } else if (el._streamPacer) {
+      cancelThreadStreamPacer(el);
+      el._sig = "";
+      el._dataSigAll = "";
+    }
     const lazyRuns = new Map();
     el._lazyRuns = lazyRuns;
     bindLazyToolRuns(el);
 
-    const renderOpts = { fullTask, cwd: workerCwd, home: workerHome, tlState, foldEnabled, liveCtx, awaitingFirstProgress, canAutoExpandBrief, hasRunningStep: false, hasTimedRunningStep: false };
-    // Live incremental tail patching while tail-window chunking/backfill is active:
-    // keeps 60fps open glide & mobile slide intact while streaming newly arrived output in-place.
+    const renderOpts = { fullTask, cwd: workerCwd, home: workerHome, tlState, foldEnabled, liveCtx, isEnded: !!liveCtx.isEnded, awaitingFirstProgress, canAutoExpandBrief, hasRunningStep: false, hasTimedRunningStep: false };
     if (prevChunkState && !el._animateEarlierPrepend && (!rest || rest.atBottom) && typeof document.createElement === "function") {
       const cs = prevChunkState;
       const mountedOldIds = cs.turnIds.slice(cs.curStart);
@@ -4581,15 +4509,23 @@
         cs.lastNode = el.lastElementChild;
         if (drawOpts?.cacheKey) { cs.cacheKey = drawOpts.cacheKey; el._tailCacheKey = drawOpts.cacheKey; }
         if (drawOpts?.rawSig) { cs.rawSig = drawOpts.rawSig; el._tailRawSig = drawOpts.rawSig; }
-        el._hasRunningStep = renderOpts.hasRunningStep;
-        if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
+        el._hasRunningStep = !liveCtx.isEnded && renderOpts.hasRunningStep;
+        if (!liveCtx.isEnded && renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
         else stopTlLiveTicker(el);
+        recordThreadStreamMeta(el, groups);
+        const didBirthPace = !skipSyncScroll && tryBirthThreadStreamPacer(el, groups, liveCtx, {
+          was,
+          skipSyncScroll,
+          noBirthPace: !!drawOpts?.noBirthPace,
+          chunkState: cs,
+          hydrateTargets,
+        });
         if (!skipSyncScroll) {
           if (promptsDirty) syncExpandedPrompts(el);
           if (hydrateTargets === null) hydrateRichContent(el);
           else if (hydrateTargets.length) hydrateRichNodes(el, hydrateTargets);
           else reconcileThreadScrollPinFor(el);
-          if (!el._skipAutoStick && was) stick(el, was, { smooth: didIncrementalAppend && !shouldReveal });
+          if (!el._skipAutoStick && was) stick(el, was, { smooth: didIncrementalAppend && !shouldReveal, streaming: (didIncrementalAppend || didBirthPace) && !!liveCtx.isLiveWorking });
         }
         if (cs.curStart <= 0) {
           clearTimeout(el._chunkTimer);
@@ -4622,8 +4558,8 @@
       if (lastTailTurn?.classList?.contains?.("turn")) {
         for (const a of lastTailTurn.querySelectorAll?.(".msg.assistant") || []) stampAssistantRawBlocks(a);
       }
-      el._hasRunningStep = renderOpts.hasRunningStep;
-      if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
+      el._hasRunningStep = !liveCtx.isEnded && renderOpts.hasRunningStep;
+      if (!liveCtx.isEnded && renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
       else stopTlLiveTicker(el);
       if (drawOpts?.cacheKey) el._tailCacheKey = drawOpts.cacheKey;
       if (drawOpts?.rawSig) el._tailRawSig = drawOpts.rawSig;
@@ -4648,8 +4584,9 @@
         el._startBackfill = null;
         el._fillViewportTail = null;
         el._chunkState = null;
-        el._sig = cs.blocks.join("");
-        el._dataSigAll = cs.turnDataSigs.join("\u001f");
+        const tailStreamDirty = !!el._streamPacer?.active || cs.turnDataSigs[cs.turnDataSigs.length - 1] === "";
+        el._sig = tailStreamDirty ? "" : cs.blocks.join("");
+        el._dataSigAll = tailStreamDirty ? "" : cs.turnDataSigs.join("\u001f");
         el._blocks = cs.blocks;
         el._turnIds = cs.turnIds;
         el._turnDataSigs = cs.turnDataSigs;
@@ -4699,8 +4636,6 @@
       };
       el._fillViewportTail = fillViewportTail;
       if (!skipSyncScroll) {
-        // Batch DOM writes (prompt state + rich hydration) BEFORE the first layout read
-        // inside fillViewportTail()/stick() to eliminate redundant forced synchronous layouts.
         syncExpandedPrompts(el);
         hydrateRichContent(el, { skipScrollPin: true });
         const didFill = fillViewportTail();
@@ -4708,17 +4643,14 @@
           syncExpandedPrompts(el);
           hydrateRichContent(el, { skipScrollPin: true });
         }
-        // ALWAYS commit bottom scroll position BEFORE starting the reveal animation
-        // so the viewport is 100% positioned (0px jump) on the very first visible frame.
         stick(el, true);
       }
       if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
+      recordThreadStreamMeta(el, groups);
       if (!el._chunking) return;
       const prependNext = () => {
         el._chunkTimer = 0;
         if (el._chunkState !== cs || (drawOpts?.isAlive && !drawOpts.isAlive())) { cancelChunking(); return; }
-        // Never mutate scrollTop or prepend above the viewport while the user's finger is touching
-        // the scroller (prevents iOS WebKit ScrollingTree scroll-offset fights & jumps).
         if (el._wdTouchActive) {
           el._chunkTimer = setTimeout(prependNext, 120);
           return;
@@ -4732,8 +4664,6 @@
         const chunkHtml = cs.blocks.slice(nextStart, cs.curStart).join("");
         const scEl = scroller(el);
         const distBot = scEl ? (scEl.scrollHeight - scEl.scrollTop - scEl.clientHeight) : 0;
-        // Strict bottom check (<=2px): if the user already nudged upward (even 10-50px),
-        // preserve their exact visual anchor instead of yanking them back to bottom.
         const atBottom = !scEl || (el._trackedAtBottom !== false && distBot <= 2);
         const prevSH = scEl ? scEl.scrollHeight : 0;
         const prevST = scEl ? scEl.scrollTop : 0;
@@ -4817,8 +4747,8 @@
     const turnContentKeys = groups.map((g) => tlTurnContentKey(g));
     const sig = blocks.join("");
     const dataSigAll = turnDataSigs.join("\u001f");
-    el._hasRunningStep = renderOpts.hasRunningStep;
-    if (renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
+    el._hasRunningStep = !liveCtx.isEnded && renderOpts.hasRunningStep;
+    if (!liveCtx.isEnded && renderOpts.hasTimedRunningStep) syncTlLiveTicker(el);
     else stopTlLiveTicker(el);
     if ((sig === el._sig || (el._dataSigAll && dataSigAll === el._dataSigAll && el._turnIds?.length === turnIds.length))
         && !el._animateEarlierPrepend) {
@@ -4953,8 +4883,6 @@
           }
         }
       } else if (el._animateEarlierPrepend && oldKeys.length === 1 && turnNodes[0]) {
-        // Single coarse turn prepend: keep turnNodes[0] and its surviving inner
-        // [data-anchor-key] blocks alive in place instead of tearing down innerHTML.
         const lastNext = parseHtmlNodes(blocks[blocks.length - 1])?.[0];
         const curTurn = turnNodes[0];
         const curKids = curTurn.children ? Array.from(curTurn.children) : [];
@@ -5030,6 +4958,14 @@
     el._turnDataSigs = turnDataSigs;
     el._turnContentKeys = turnContentKeys;
     el._last = el.lastElementChild;
+    recordThreadStreamMeta(el, groups);
+    const didBirthPace = !skipSyncScroll && !didPrependPatch && !hadSkelEl && !hadColdWait && tryBirthThreadStreamPacer(el, groups, liveCtx, {
+      was,
+      skipSyncScroll,
+      didPrependPatch,
+      noBirthPace: !!drawOpts?.noBirthPace,
+      hydrateTargets,
+    });
     const reconnectAnchor = el._pendingReconnectAnchor;
     el._pendingReconnectAnchor = null;
     if (skipSyncScroll) return;
@@ -5046,7 +4982,7 @@
         restoreSimpleScroll(scroller(el), rest);
         if (msgs.length && !el.querySelector(".thread-skel")) el._restore = null;
       } else if (was) {
-        stick(el, was, { smooth: didIncrementalAppend && !shouldReveal });
+        stick(el, was, { smooth: didIncrementalAppend && !shouldReveal, streaming: (didIncrementalAppend || didBirthPace) && !!liveCtx.isLiveWorking });
       } else if (reconnectAnchor && reconnectAnchor.anchors?.length) {
         const s = scroller(el);
         if (s) {
@@ -5078,8 +5014,6 @@
       }
     }
     if (shouldReveal) triggerWdContentReveal(el, { fromSkel: hadSkel, skelOpacity });
-    // Too short to scroll, with more before it: there is no top to scroll
-    // to, so bring the earlier page in now (coalesced per generation).
     scheduleAutoLoadEarlier(el);
   }
 

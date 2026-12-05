@@ -54,8 +54,8 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
   assert.ok(
     css.includes(".rv-html-frame.is-loading") &&
       css.includes("transition: opacity 220ms var(--ease-out-expo), transform 220ms var(--ease-out-expo);") &&
-      css.includes("transform: translate3d(0, 6px, 0);"),
-    label + " must reveal .rv-html-frame from opacity:0 + translate3d(0,6px,0) over 220ms ease-out-expo"
+      css.includes("transform: translateY(6px);"),
+    label + " must reveal .rv-html-frame from opacity:0 + 2D translateY(6px) over 220ms ease-out-expo"
   );
   assert.ok(
     css.includes(".rv-card.is-rv-pre-reveal > .rv-mermaid-stage > svg") &&

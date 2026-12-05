@@ -29,7 +29,7 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.includes(".wd-startup-note.is-solo"), name + " must center solo .wd-startup-note");
   assert.ok(src.includes(".wd-startup-fallback"), name + " must style .wd-startup-fallback");
   assert.ok(src.includes(".wd-startup-btn"), name + " must style .wd-startup-btn");
-  assert.ok(src.includes(".wd-startup-term"), name + " must style .wd-startup-term");
+  assert.ok(!src.includes(".wd-startup-term"), name + " must not style removed .wd-startup-term");
   assert.ok(
     src.includes("#wd-thread.asking > .wd-startup-note") && src.includes("#thread.asking > .wd-startup-note"),
     name + " must hide .wd-startup-note while a confirmation card (.asking) is visible",
@@ -42,12 +42,15 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
 for (const [name, src] of [["web/i18n.js", i18nSrc], ["docs/demo/i18n.js", demoI18nSrc]]) {
   assert.ok(src.includes('"worker.startingOutput": "正在启动，等待首条输出…"'), name + " must include ZH worker.startingOutput");
   assert.ok(src.includes('"worker.startingOutput": "Starting up…"'), name + " must include EN worker.startingOutput");
-  assert.ok(src.includes('"worker.startupDelayedWithTerm":'), name + " must include worker.startupDelayedWithTerm");
+  assert.ok(src.includes('"worker.startupDelayed": "暂未检测到结构化对话记录，可打开实时终端查看"'), name + " must include actionable ZH worker.startupDelayed");
   assert.ok(src.includes('"worker.startupOpenTerm":'), name + " must include worker.startupOpenTerm");
   assert.ok(src.includes('"worker.startupFullTerm":'), name + " must include worker.startupFullTerm");
+  assert.ok(src.includes('"worker.startupAlertAuth": "检测到登录或鉴权提示，请打开实时终端完成登录"'), name + " must include actionable ZH worker.startupAlertAuth");
+  assert.ok(src.includes('"worker.startupAlertError": "检测到启动报错，请打开实时终端查看详情"'), name + " must include actionable ZH worker.startupAlertError");
 }
 for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
   assert.ok(src.includes("renderStartupPlaceholder"), name + " must define renderStartupPlaceholder");
+  assert.ok(!src.includes("wd-startup-term"), name + " must never render .wd-startup-term raw terminal cards");
   assert.ok(!src.includes('wdThreadEl.innerHTML = \x60<div class="fallback-note">'), name + " must not inject raw termcard fallback into #wd-thread");
 }
 
@@ -240,7 +243,7 @@ vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { setView: (v) => { view = v; }, setCurrent: (c) => { current = c; }, setSup: (s) => { sup = normSup(s); }, setState: (s) => { state = s; }, openWorkerDrawer, closeWorkerDrawer, curWdMode, curMode, openChat, closeStream, drawThread, drawFallback, drawWdLive, resolveWorkerContext, prefs, store, syncDevModeUI, STARTUP_FALLBACK_MS };\n})();",
+  "  globalThis.__test = { setView: (v) => { view = v; }, setCurrent: (c) => { current = c; }, setSup: (s) => { sup = normSup(s); }, setState: (s) => { state = s; }, openWorkerDrawer, closeWorkerDrawer, syncWorkerDrawerMeta, renderHead, curWdMode, curMode, isWdShell, isShell, openChat, closeStream, drawThread, drawFallback, drawWdLive, resolveWorkerContext, prefs, store, syncDevModeUI, STARTUP_FALLBACK_MS };\n})();",
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -420,7 +423,7 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "no raw termcard above confi
   T.drawFallback("$ tail -f app.log");
   assert.ok(getEl("#thread").innerHTML.includes("termcard") && getEl("#thread").innerHTML.includes("tail -f app.log"), "plain non-agent shell keeps terminal fallback");
 
-  // Case 9: Timeout fallback in worker drawer after STARTUP_FALLBACK_MS reveals latest terminal output + button, updates in-place, and auto-recovers on structured patch
+  // Case 9: Timeout fallback in worker drawer after STARTUP_FALLBACK_MS shows status + manual terminal button, NEVER auto-expands raw .wd-startup-term
   T.store.set("devMode", false);
   T.syncDevModeUI();
   T.openWorkerDrawer({ worker: "fix-boot-ui", immediate: true });
@@ -429,25 +432,25 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "no raw termcard above confi
   es9.emit("log", { text: "Running go test ./...\nok internal/collie 1.2s" });
   assert.ok(!wdThread.innerHTML.includes("wd-startup-fallback"), "before timeout, startup placeholder stays quiet");
   advanceTimers(T.STARTUP_FALLBACK_MS - 1000);
-  assert.ok(!wdThread.innerHTML.includes("wd-startup-fallback"), "just before threshold, still hides raw output");
+  assert.ok(!wdThread.innerHTML.includes("wd-startup-fallback"), "just before threshold, still hides delayed notice");
   advanceTimers(1500);
   assert.ok(wdThread.innerHTML.includes("wd-startup-fallback"), "after threshold, timeout fallback renders");
   assert.ok(wdThread.innerHTML.includes("wd-startup-note is-delayed"), "delayed notice renders");
   assert.ok(wdThread.innerHTML.includes('data-act="startup-term"'), "one-click terminal button renders");
-  assert.ok(wdThread.innerHTML.includes("wd-startup-term") && wdThread.innerHTML.includes("Running go test ./..."), "latest terminal log renders inside degraded preview");
+  assert.ok(!wdThread.innerHTML.includes("wd-startup-term") && !wdThread.innerHTML.includes("termcard") && !wdThread.innerHTML.includes("Running go test ./..."), "timeout fallback must NEVER auto-expand raw terminal output");
 
-  // Subsequent log frame updates .wd-startup-term in place without rewriting #wd-thread innerHTML
+  // Subsequent log frame without alert causes zero DOM churn and never leaks raw text
   const writesAfterFallback = wdThread._innerHTMLWrites;
-  const termPre = wdThread.querySelector(".wd-startup-term");
   es9.emit("log", { text: "Running go test ./...\nPASS all packages" });
-  assert.equal(wdThread._innerHTMLWrites, writesAfterFallback, "subsequent log ticks update degraded preview in place");
-  assert.ok(termPre.textContent.includes("PASS all packages"), "in-place preview receives fresh terminal text");
+  assert.equal(wdThread._innerHTMLWrites, writesAfterFallback, "subsequent log ticks do not rewrite #wd-thread DOM");
+  assert.ok(!wdThread.innerHTML.includes("PASS all packages") && !wdThread.innerHTML.includes("wd-startup-term"), "subsequent log ticks never leak raw terminal text");
 
   // Language switch while in delayed fallback updates copy
   ctx.window.CollieI18n.setLang("en");
-  assert.ok(wdThread.innerHTML.includes("Open live terminal"), "EN locale updates fallback button label");
+  assert.ok(wdThread.innerHTML.includes("View terminal output"), "EN locale updates fallback button label");
+  assert.ok(wdThread.innerHTML.includes("open live terminal to inspect"), "EN locale updates delayed guidance copy");
   ctx.window.CollieI18n.setLang("zh");
-  assert.ok(wdThread.innerHTML.includes("打开实时终端"), "ZH locale restores fallback button label");
+  assert.ok(wdThread.innerHTML.includes("查看终端输出"), "ZH locale restores fallback button label");
 
   // Structured messages arriving later automatically restore clean structured conversation
   es9.emit("patch", {
@@ -468,7 +471,7 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "no raw termcard above confi
   es10.emit("meta", { kind: "codex", status: "starting", structured: false });
   advanceTimers(T.STARTUP_FALLBACK_MS + 500);
   assert.ok(wdThread.innerHTML.includes("wd-startup-fallback is-solo") && wdThread.innerHTML.includes("查看终端输出"), "empty-log timeout renders prompt + button");
-  assert.ok(!wdThread.innerHTML.includes("wd-startup-term"), "no empty termcard when no log output arrived yet");
+  assert.ok(!wdThread.innerHTML.includes("wd-startup-term"), "no termcard on empty-log timeout");
   const openTermBtn = makeEl("startup-term-btn", "BUTTON");
   openTermBtn.dataset.act = "startup-term";
   openTermBtn.dataset.scope = "wd";
@@ -483,27 +486,118 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "no raw termcard above confi
   assert.equal(getEl("#wd-mode-seg").hidden, true, "returning to chat hides switcher again when devMode is off");
   T.closeWorkerDrawer({ immediate: true });
 
-  // Case 11: Standalone #detail view timeout fallback + one-click live terminal without devMode
+  // Case 11: Standalone #detail view timeout fallback never auto-expands raw terminal text, preserves manual terminal entry without devMode
   T.setView("pane");
   T.setCurrent("w1:p1");
   T.openChat("w1:p1");
   const es11 = openedES[openedES.length - 1];
   es11.emit("meta", { kind: "claude", status: "working", structured: false });
   es11.emit("log", { text: "Building package..." });
-  assert.ok(!getEl("#thread").innerHTML.includes("wd-startup-fallback"), "standalone detail hides raw log before timeout");
+  assert.ok(!getEl("#thread").innerHTML.includes("wd-startup-fallback"), "standalone detail hides delayed notice before timeout");
   advanceTimers(T.STARTUP_FALLBACK_MS + 500);
-  assert.ok(getEl("#thread").innerHTML.includes("wd-startup-fallback") && getEl("#thread").innerHTML.includes("Building package..."), "standalone detail reveals terminal preview after timeout");
+  assert.ok(getEl("#thread").innerHTML.includes("wd-startup-fallback") && getEl("#thread").innerHTML.includes('data-act="startup-term"'), "standalone detail renders delayed notice + manual terminal button after timeout");
+  assert.ok(!getEl("#thread").innerHTML.includes("wd-startup-term") && !getEl("#thread").innerHTML.includes("termcard") && !getEl("#thread").innerHTML.includes("Building package..."), "standalone detail must NEVER auto-expand raw terminal text after timeout");
   const detailTermBtn = makeEl("detail-term-btn", "BUTTON");
   detailTermBtn.dataset.act = "startup-term";
   detailTermBtn.dataset.scope = "detail";
   detailTermBtn.closest = (sel) => (sel === '[data-act="startup-term"]' ? detailTermBtn : null);
   dispatchDocClick(detailTermBtn);
   assert.equal(T.curMode(), "screen", "standalone one-click button enters screen mode without devMode");
+  T.syncDevModeUI();
+  assert.equal(T.curMode(), "chat", "exiting peek screen returns standalone detail to chat mode");
   T.closeStream();
   T.setView("collie");
 
-  // Case 12: resolveWorkerContext checks is_agent when pane drops back to state.shells (never stuck on startup placeholder)
+  // Case 12a: Active known worker (even past old 90s grace or missing created_at) transiently in state.shells stays in chat mode, NEVER opens screen or renders .termcard
+  const staleCreatedAt = new Date(Date.now() - 180000).toISOString();
+  T.setSup({
+    router: { status: "idle", alive: true },
+    workers: [
+      { name: "fix-boot-ui", label: "优化启动抽屉", pane_id: "w1:p1", kind: "codex", status: "working", task: taskText, cwd: "/tmp/demo", created_at: staleCreatedAt, ended: false },
+    ],
+    entries: [],
+  });
   T.setState({
+    ok: true,
+    agents: [],
+    shells: [
+      { pane_id: "w1:p1", name: "fix-boot-ui", kind: "", status: "shell", is_agent: false, cwd: "/tmp/demo" },
+      { pane_id: "w3:p1", name: "logs", kind: "", status: "shell", is_agent: false, cwd: "/tmp/demo" },
+    ],
+    machines: [],
+  });
+  T.openWorkerDrawer({ worker: "fix-boot-ui", paneId: "w1:p1", immediate: true });
+  assert.equal(T.isWdShell(), false, "active worker past grace window in state.shells is NOT misclassified as plain shell");
+  assert.equal(T.curWdMode(), "chat", "active worker past grace stays in chat mode, never jumps to screen");
+  const es12a = openedES[openedES.length - 1];
+  assert.ok(es12a.url.endsWith("/api/panes/w1%3Ap1/chat"), "opens /chat SSE instead of /stream?mode=screen");
+  es12a.emit("meta", { kind: "", status: "shell", structured: false });
+  es12a.emit("log", { text: "dev@box$ codex --dangerously-bypass-approvals-and-sandbox\n>_ OpenAI Codex" });
+  assert.ok(!wdThread.innerHTML.includes("termcard") && !wdThread.innerHTML.includes("OpenAI Codex"), "transient shell meta + log never leaks .termcard for active worker");
+  T.closeWorkerDrawer({ immediate: true });
+
+  // Same guarantee on standalone #detail view
+  T.setView("pane");
+  T.setCurrent("w1:p1");
+  assert.equal(T.isShell(), false, "detail view does not misclassify active worker past grace as plain shell");
+  assert.equal(T.curMode(), "chat", "detail view keeps active worker in chat mode");
+  T.openChat("w1:p1");
+  const es12d = openedES[openedES.length - 1];
+  es12d.emit("meta", { kind: "", status: "shell", structured: false });
+  es12d.emit("log", { text: "dev@box$ codex --dangerously-bypass-approvals-and-sandbox" });
+  assert.ok(!getEl("#thread").innerHTML.includes("termcard") && !getEl("#thread").innerHTML.includes("--dangerously-bypass"), "detail view never renders .termcard for active worker past grace");
+  T.closeStream();
+  T.setView("collie");
+
+  // Case 12b: Delayed worker metadata — drawer opened by worker name before sup.workers arrives, and #detail cold-opened before state/sup arrive
+  T.setSup({ router: { status: "idle", alive: true }, workers: [], entries: [] });
+  T.setState({
+    ok: true,
+    agents: [],
+    shells: [{ pane_id: "w8:p1", name: "wk-delayed-codex", kind: "", status: "shell", is_agent: false, cwd: "/tmp/demo" }],
+    machines: [],
+  });
+  T.openWorkerDrawer({ worker: "wk-delayed-codex", paneId: "w8:p1", immediate: true });
+  assert.equal(T.isWdShell(), false, "named worker drawer with delayed sup metadata is NOT misclassified as plain shell");
+  assert.equal(T.curWdMode(), "chat", "named worker drawer with delayed metadata opens in chat mode");
+  const esDelayWd = openedES[openedES.length - 1];
+  esDelayWd.emit("meta", { kind: "", status: "shell", structured: false });
+  esDelayWd.emit("log", { text: "dev@box$ codex --full-auto\n>_ OpenAI Codex" });
+  assert.ok(!wdThread.innerHTML.includes("termcard") && !wdThread.innerHTML.includes("OpenAI Codex"), "delayed metadata drawer never leaks raw .termcard");
+  // Once sup metadata arrives, task brief populates cleanly into the startup placeholder
+  T.setSup({
+    router: { status: "idle", alive: true },
+    workers: [{ name: "wk-delayed-codex", pane_id: "w8:p1", kind: "codex", status: "starting", task: "Late-arriving Codex task", cwd: "/tmp/demo", ended: false }],
+    entries: [],
+  });
+  T.syncWorkerDrawerMeta();
+  assert.ok(wdThread.innerHTML.includes("Late-arriving Codex task") && !wdThread.innerHTML.includes("termcard"), "late-arriving worker metadata populates task brief without terminal leak");
+  T.closeWorkerDrawer({ immediate: true });
+
+  // #detail cold-opened before state & sup arrive (metadata pending)
+  T.setState({ ok: false, agents: [], shells: [], machines: [] });
+  T.setSup({ router: { status: "idle", alive: true }, workers: [], entries: [] });
+  T.setView("pane");
+  T.setCurrent("w9:p1");
+  assert.equal(T.curMode(), "chat", "detail cold load with pending metadata defaults to chat");
+  T.openChat("w9:p1");
+  const esDelayDetail = openedES[openedES.length - 1];
+  esDelayDetail.emit("meta", { kind: "codex", status: "starting", structured: false });
+  esDelayDetail.emit("log", { text: "dev@box$ codex --full-auto", boot_only: true });
+  assert.ok(getEl("#thread").innerHTML.includes("wd-startup-note") && !getEl("#thread").innerHTML.includes("termcard") && !getEl("#thread").innerHTML.includes("--full-auto"), "detail cold load with meta.kind=codex never leaks .termcard");
+  T.closeStream();
+  T.setView("collie");
+
+  // Case 12c: Ended worker dropped back to state.shells & genuine plain shells still open directly in screen mode
+  T.setSup({
+    router: { status: "idle", alive: true },
+    workers: [
+      { name: "fix-boot-ui", label: "优化启动抽屉", pane_id: "w1:p1", kind: "claude", status: "failed", task: taskText, cwd: "/tmp/demo", ended: true },
+    ],
+    entries: [],
+  });
+  T.setState({
+    ok: true,
     agents: [],
     shells: [
       { pane_id: "w1:p1", name: "fix-boot-ui", kind: "", status: "shell", is_agent: false, cwd: "/tmp/demo" },
@@ -513,11 +607,20 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "no raw termcard above confi
   });
   T.openWorkerDrawer({ worker: "fix-boot-ui", paneId: "w1:p1", immediate: true });
   const shellCtx = T.resolveWorkerContext();
-  assert.equal(shellCtx.liveAgent, null, "shell fallback pane must not be treated as liveAgent");
-  assert.equal(T.curWdMode(), "screen", "dropped-to-shell worker pane opens directly in screen mode instead of startup chat placeholder");
+  assert.equal(shellCtx.liveAgent, null, "ended shell fallback pane must not be treated as liveAgent");
+  assert.equal(T.curWdMode(), "screen", "ended dropped-to-shell worker pane opens directly in screen mode");
   T.drawThread([], wdThread, "这个任务会话没有消息记录。");
-  assert.ok(!wdThread.innerHTML.includes("wd-startup-note"), "drawThread([]) on shell pane never renders startup placeholder");
+  assert.ok(!wdThread.innerHTML.includes("wd-startup-note"), "drawThread([]) on ended shell pane never renders startup placeholder");
   T.closeWorkerDrawer({ immediate: true });
+
+  // Genuine plain shell in #detail keeps screen mode + .termcard fallback untouched
+  T.setView("pane");
+  T.setCurrent("w3:p1");
+  assert.equal(T.isShell(), true, "plain shell stays classified as shell");
+  assert.equal(T.curMode(), "screen", "plain shell opens directly in screen mode");
+  T.drawFallback("$ ps aux");
+  assert.ok(getEl("#thread").innerHTML.includes("termcard") && getEl("#thread").innerHTML.includes("ps aux"), "plain shell retains .termcard fallback");
+  T.setView("collie");
 
   console.log("ALL_WORKER_STARTUP_TERM_TESTS_OK");
 })().catch((err) => {

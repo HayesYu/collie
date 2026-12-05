@@ -259,6 +259,7 @@ const runningMsgs = [
 ];
 es.emit("meta", { kind: "claude", status: "working", structured: true });
 es.emit("patch", { base: 0, from: 0, msgs: runningMsgs });
+runTimers(16);
 assert.ok(wdThread.innerHTML.includes('class="tl-capsule is-live" data-capsule="t1"'), "running capsule rendered");
 assert.ok(wdThread.innerHTML.includes('class="tl-cap-head"'), "capsule head button rendered");
 
@@ -318,6 +319,7 @@ const doneMsgs = [
 ];
 es.emit("meta", { kind: "claude", status: "idle", structured: true });
 es.emit("patch", { base: 0, from: 0, msgs: doneMsgs });
+runTimers(16);
 assert.ok(wdThread.innerHTML.includes('class="tl-capsule is-done" data-capsule="t2"'), "finished capsule rendered");
 const doneDom = makeCapsuleDom("t2", false);
 wdThread.dispatch("click", { target: doneDom.headBtn });

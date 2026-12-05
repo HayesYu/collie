@@ -117,6 +117,9 @@ func agentTitleTokens(workerKind string) []string {
 		add("claude")
 	case "codex":
 		add("codex")
+	case windowsCodexKind:
+		add("codex")
+		add("collie")
 	case "cursor":
 		add("cursor-agent")
 		add("cursor")

@@ -278,6 +278,16 @@ func TestWorkerAPIErrorDetectionAndClassification(t *testing.T) {
 		{"invalid api key", "⚠ Warning: The provided API key is invalid.", ""},
 		{"usage limit screen", "Working on task", "⏺ Working on task\n  ⎿  You've hit your usage limit · resets 5am\n> "},
 		{"credit balance", "⚠ Credit balance is too low", ""},
+		{"claude login time limit summary", "Login reached its time limit · Please run /login", ""},
+		{"claude login time limit only", "Login reached its time limit", ""},
+		{"claude login time limit bullet summary", "⏺ Login reached its time limit · Please run /login", ""},
+		{"claude login time limit screen", "", "⏺ Login reached its time limit · Please run /login\n❯ "},
+		{"claude login time limit subline screen", "Reading config", "⏺ Reading config\n  ⎿  Login reached its time limit · Please run /login\n❯ "},
+		{"claude slash login summary", "Please run /login", ""},
+		{"claude not logged in slash login", "Not logged in · Please run /login", ""},
+		{"claude oauth expired slash login", "OAuth token has expired · Please run /login", ""},
+		{"run slash login to authenticate", "Run /login to authenticate", ""},
+		{"zh login timeout", "登录超时，请重新登录", ""},
 	}
 	for _, tc := range nonRetryableCases {
 		t.Run("non-retryable/"+tc.name, func(t *testing.T) {
@@ -344,6 +354,21 @@ func TestWorkerAPIErrorDetectionAndClassification(t *testing.T) {
 			"claude sub-line curl error without agent prefix",
 			"",
 			"  ⎿  curl: (22) The requested URL returned error: 502 Bad Gateway\n❯ ",
+		},
+		{
+			"prose mentioning login time limit and /login",
+			"Fixed handling for \"Login reached its time limit · Please run /login\" and added unit tests.",
+			"⏺ Fixed handling for \"Login reached its time limit · Please run /login\" and added unit tests.\n❯ ",
+		},
+		{
+			"zh prose mentioning /login and login timeout",
+			"已修复 Claude 遇到 /login 或 Login reached its time limit 时误判为已完成的问题，单测全部通过。",
+			"⏺ 已修复 Claude 遇到 /login 或 Login reached its time limit 时误判为已完成的问题，单测全部通过。\n❯ ",
+		},
+		{
+			"claude bash tool output containing /login test fixture",
+			"",
+			"⏺ Bash(go test ./...)\n  ⎿  Login reached its time limit · Please run /login\n❯ ",
 		},
 	}
 	for _, tc := range falsePositiveCases {
@@ -560,6 +585,10 @@ func TestWorkerNonRetryableErrorMarksErrorImmediatelyWithoutRetry(t *testing.T) 
 		{"403 forbidden", "⎿  API Error: 403 Forbidden\n❯ ", "403"},
 		{"invalid model", "⚠ Error: invalid model \"nonexistent-v9\"\n❯ ", "invalid model"},
 		{"failed precondition", "⚠ FAILED_PRECONDITION: request precondition not met\n❯ ", "FAILED_PRECONDITION"},
+		{"claude login time limit with /login", "Login reached its time limit · Please run /login\n❯ ", "Login reached its time limit"},
+		{"claude login time limit standalone", "Login reached its time limit\n❯ ", "Login reached its time limit"},
+		{"claude slash login prompt", "Not logged in · Please run /login\n❯ ", "/login"},
+		{"claude bare slash login", "Please run /login\n❯ ", "/login"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -742,6 +771,179 @@ func TestWorkerErrorMainChatSuppressionAndLegacyFilter(t *testing.T) {
 			t.Fatalf("isHiddenMainEntry(%q) = true, want false", e.Text)
 		}
 	}
+}
+
+func TestWorkerLoginTimeoutNeverMarksDoneAndAlertsRouter(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		screen    string
+		wantSub   string
+		wantHint  string
+		wantLogin string
+	}{
+		{
+			name:      "claude login reached time limit and /login",
+			screen:    "Login reached its time limit · Please run /login\n❯ ",
+			wantSub:   "Login reached its time limit",
+			wantHint:  "claude auth login",
+			wantLogin: "/login",
+		},
+		{
+			name:      "claude bullet login time limit",
+			screen:    "⏺ Login reached its time limit · Please run /login\n❯ ",
+			wantSub:   "Login reached its time limit",
+			wantHint:  "claude auth login",
+			wantLogin: "/login",
+		},
+		{
+			name:      "claude not logged in /login",
+			screen:    "Not logged in · Please run /login\n❯ ",
+			wantSub:   "Not logged in",
+			wantHint:  "claude auth login",
+			wantLogin: "/login",
+		},
+		{
+			name:      "claude bare /login",
+			screen:    "Please run /login\n❯ ",
+			wantSub:   "Please run /login",
+			wantHint:  "claude auth login",
+			wantLogin: "/login",
+		},
+		{
+			name:      "claude login time limit standalone",
+			screen:    "Login reached its time limit\n❯ ",
+			wantSub:   "Login reached its time limit",
+			wantHint:  "claude auth login",
+			wantLogin: "/login",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			s, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+				{name: "wk-login", paneID: "w7:p1", wsID: "w7", kind: "claude", status: "working", cwd: "/tmp", screen: "Working..."},
+			})
+			sp.st.Workers["wk-login"] = &Worker{
+				Name: "wk-login", Kind: "claude", Cwd: "/tmp", Task: "update config",
+				Thread: mainThread, PaneID: "w7:p1", WorkspaceID: "w7",
+				CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+			}
+
+			// Herdr reports "done" after Claude hits login timeout and drops back to prompt.
+			mock.setPane("wk-login", "done", tc.screen)
+			sp.tick(ctx)
+			// Second tick while herdr still reports "done" must keep error sticky.
+			sp.tick(ctx)
+
+			if got := mock.promptCount(); got != 0 {
+				t.Fatalf("login failure must not auto-retry, got %d prompts", got)
+			}
+
+			sp.mu.Lock()
+			w := sp.st.Workers["wk-login"]
+			if w.Status != "error" || w.RetryCount != 0 || !strings.Contains(w.LastError, tc.wantSub) {
+				sp.mu.Unlock()
+				t.Fatalf("worker state = (status=%q retry=%d last_error=%q), want error/0 containing %q", w.Status, w.RetryCount, w.LastError, tc.wantSub)
+			}
+			for _, e := range sp.st.Entries {
+				if e.Tone == "done" && e.Ref == "wk-login" {
+					sp.mu.Unlock()
+					t.Fatalf("login-failed worker must NOT emit done timeline entry: %+v", e)
+				}
+			}
+			if len(sp.st.Triggers) != 1 {
+				sp.mu.Unlock()
+				t.Fatalf("expected 1 router alert trigger, got %d: %+v", len(sp.st.Triggers), sp.st.Triggers)
+			}
+			trig := sp.st.Triggers[0].Text
+			sp.mu.Unlock()
+
+			if !strings.Contains(trig, "stopped on an error") || !strings.Contains(trig, tc.wantSub) || !strings.Contains(trig, tc.wantHint) || !strings.Contains(trig, tc.wantLogin) {
+				t.Fatalf("router trigger missing clear login alert details: %q", trig)
+			}
+			if strings.Contains(trig, "finished a turn") {
+				t.Fatalf("router trigger must not report normal turn completion: %q", trig)
+			}
+
+			// Both /api/state and /api/super must surface status="error", never "done".
+			st := s.state(ctx)
+			if len(st.Agents) != 1 || st.Agents[0].Status != "error" || !strings.Contains(st.Agents[0].LastError, tc.wantSub) {
+				t.Fatalf("/api/state = %+v, want status=error with %q", st.Agents, tc.wantSub)
+			}
+			sv := s.superState(ctx)
+			if len(sv.Workers) != 1 || sv.Workers[0].Status != "error" || !strings.Contains(sv.Workers[0].LastError, tc.wantSub) {
+				t.Fatalf("/api/super workers = %+v, want status=error with %q", sv.Workers, tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestWorkerDeadAndPendingAckCaptureLoginTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("workerDead records login timeout as LastError", func(t *testing.T) {
+		t.Parallel()
+		_, sp, _ := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-dead-login", paneID: "w8:p1", wsID: "w8", kind: "claude", status: "idle", cwd: "/tmp", screen: "Login reached its time limit · Please run /login\n$ "},
+		})
+		w := &Worker{
+			Name: "wk-dead-login", Kind: "claude", Cwd: "/tmp", Task: "run check",
+			Thread: mainThread, PaneID: "w8:p1", WorkspaceID: "w8",
+			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "failed", Ended: true,
+		}
+		sp.st.Workers["wk-dead-login"] = w
+		sp.workerDead(ctx, w)
+
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if !strings.Contains(w.LastError, "Login reached its time limit") {
+			t.Fatalf("workerDead LastError = %q, want login timeout reason", w.LastError)
+		}
+		if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "Login reached its time limit") {
+			t.Fatalf("workerDead triggers = %+v, want login timeout detail", sp.st.Triggers)
+		}
+	})
+
+	t.Run("verifyWorkerPendingAck fails immediately on login timeout instead of retrying prompt", func(t *testing.T) {
+		t.Parallel()
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-ack-login", paneID: "w9:p1", wsID: "w9", kind: "claude", status: "idle", cwd: "/tmp", screen: "Login reached its time limit · Please run /login\n❯ "},
+		})
+		w := &Worker{
+			Name: "wk-ack-login", Kind: "claude", Cwd: "/tmp", Task: "update settings",
+			Thread: mainThread, PaneID: "w9:p1", WorkspaceID: "w9",
+			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "idle",
+		}
+		sp.st.Workers["wk-ack-login"] = w
+		sp.workerPendingAck = map[string]pendingWorkerDelivery{
+			"wk-ack-login": {
+				deliveredAt: time.Now().Add(-10 * time.Second),
+				prompt:      "update settings",
+				paneID:      "w9:p1",
+			},
+		}
+
+		sp.verifyWorkerPendingAck(ctx, w, sp.workerPendingAck["wk-ack-login"], liveAgent{
+			Name: "wk-ack-login", Pane: "w9:p1", Kind: "claude", Status: "idle", Ready: true,
+		})
+
+		if got := mock.promptCount(); got != 0 {
+			t.Fatalf("pendingAck must not re-deliver prompt into login wall, got %d prompts", got)
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if w.Status != "error" || !w.Ended || !strings.Contains(w.LastError, "claude auth login") {
+			t.Fatalf("worker state after login wall pendingAck = (status=%q ended=%v last_error=%q)", w.Status, w.Ended, w.LastError)
+		}
+		if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "Login reached its time limit") || !strings.Contains(sp.st.Triggers[0].Text, "claude auth login") {
+			t.Fatalf("expected clear CLI auth alert trigger, got %+v", sp.st.Triggers)
+		}
+	})
 }
 
 func TestWorkerErrorFrontendContract(t *testing.T) {

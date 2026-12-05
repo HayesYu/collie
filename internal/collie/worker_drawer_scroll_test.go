@@ -488,7 +488,7 @@ vm.runInContext(i18nSrc, ctx, { filename: "web/i18n.js" });
 const patchedApp = appSrc.replace(
   /boot\(\);\s*\n\}\)\(\);\s*$/,
   "  globalThis.__test = {\n" +
-    "    setState: (s) => { state = s; }, setSup: (s) => { sup = s; }, setView: (v) => { view = v; },\n" +
+    "    setState: (s) => { state = s; }, setSup: (s) => { sup = s; }, setView: (v) => { view = v; }, setWdPane: (id) => { wdPaneId = id; },\n" +
     "    drawThread, resetEarlier, loadEarlier, applyPatch, threadMsgs, earlierCursor,\n" +
     "    stick, hydrateRichContent, armThreadBottomPin, cancelThreadScrollPin, reconcileThreadScrollPin,\n" +
     "    openWorkerDrawer, closeWorkerDrawer, openWorkerDrawerStream,\n" +
@@ -671,6 +671,13 @@ function makeTurnMsgs(start, count) {
   advanceTimers(1200);
 
   // ─── Test 3c: Active/in-progress single coarse turn keeps top-level .is-interim anchored in place on prepend ───
+  T.setState({
+    ok: true,
+    machines: [],
+    agents: [{ pane_id: "w-coarse3:p1", workspace_id: "w-coarse3", name: "wk-c3", kind: "claude", status: "working", is_agent: true, cwd: "/tmp" }],
+    shells: [],
+  });
+  T.setWdPane("w-coarse3:p1");
   T.resetEarlier(wd, (c) => "/api/panes/w-coarse3:p1/earlier?before=" + c, "p:w-coarse3:p1");
   wd._sig = ""; wd._blocks = null; wd._turnIds = null; wd._turnDataSigs = null; wd._turnContentKeys = null;
   wd._msgs = [
@@ -700,6 +707,7 @@ function makeTurnMsgs(start, count) {
   assert.equal(liveInterimZ.isConnected, true, "top-level .is-interim block Z preserved by DOM identity");
   const liveInterimTopAfter = liveInterimZ.getBoundingClientRect().top - wd.getBoundingClientRect().top;
   assert.ok(Math.abs(liveInterimTopAfter - liveInterimTopBefore) <= 1, "0px drift on live .is-interim block, got " + (liveInterimTopAfter - liveInterimTopBefore));
+  T.setWdPane("");
   advanceTimers(1200);
 
   // ─── Test 4: Open / A↔B switch / Warm reopen after display:none scrollTop=0 / Mobile settle + User scroll-up abort ───
@@ -728,6 +736,7 @@ function makeTurnMsgs(start, count) {
   const streamA1 = createdStreams[createdStreams.length - 1];
   const msgsA = makeTurnMsgs(1, 10);
   streamA1.emit("patch", { base: 100, from: 100, msgs: msgsA, earlier: 500 });
+  flushRAF();
   const distOpenA = wd.scrollHeight - wd.scrollTop - wd.clientHeight;
   assert.ok(distOpenA <= 2, "cold open Worker A lands at bottom, distBottom=" + distOpenA);
 
@@ -809,6 +818,7 @@ function makeTurnMsgs(start, count) {
   T.openWorkerDrawer({ worker: "wk-a" });
   const liveS1 = createdStreams[createdStreams.length - 1];
   liveS1.emit("patch", { base: 100, from: 100, msgs: makeTurnMsgs(10, 6), earlier: 500 });
+  flushRAF();
   advanceTimers(1200);
 
   // Scroll up near top and load 1 page of earlier history into _older
@@ -832,6 +842,7 @@ function makeTurnMsgs(start, count) {
   const liveS2 = createdStreams[createdStreams.length - 1];
   const reconnectedLiveMsgs = makeTurnMsgs(11, 6); // turns 11..16 (turn 10 shifted from live to _older!)
   liveS2.emit("patch", { base: 102, from: 102, msgs: reconnectedLiveMsgs, earlier: 520 });
+  flushRAF();
   assert.equal(wd._older.length, 8, "applyPatch bridges 2 shifted live msgs into _older without dropping history");
   assert.equal(T.getThreadTurnNodes(wd).length, 10, "all 3 earlier + 1 shifted + 6 live turns preserved (turns 7..16)");
   const relTopAfterReconnect = anchorBeforeReconnect.getBoundingClientRect().top - wd.getBoundingClientRect().top;

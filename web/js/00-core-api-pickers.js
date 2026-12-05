@@ -9,7 +9,7 @@
     del(k) { try { localStorage.removeItem("collie." + k); } catch {} },
   };
   const narrow = () => matchMedia("(max-width: 760px)").matches;
-  const AGENT_LABEL = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", doubao: "Doubao", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
+  const AGENT_LABEL = { claude: "Claude Code", codex: "Codex", "windows-codex": "Windows Codex", agy: "Antigravity", doubao: "Doubao", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const tilde = (p) => (p || "").replace(/^\/Users\/[^/]+|^\/home\/[^/]+/, "~");
   const interp = (tpl, vars) => (!vars ? String(tpl ?? "") : String(tpl ?? "").replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars[k] !== undefined && vars[k] !== null ? String(vars[k]) : m)));
@@ -37,8 +37,7 @@
   const IDENTITY_AVATAR_PX = 128;
   const IDENTITY_AVATAR_MAX_BYTES = 48 * 1024;
   const IDENTITY_AVATAR_DATA_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
-  // The static GitHub Pages demo ships relative avatar fixtures; the real hub
-  // only ever stores canonical data URLs (backend ValidateAssistantAvatar).
+  // Demo uses relative fixtures; hub stores canonical data URLs.
   const IDENTITY_DEMO_AVATAR_RE = /^avatars\/[A-Za-z0-9._-]+\.(?:png|jpe?g|webp)$/i;
   const identityProfile = {
     name: "Collie", assistant_name: "", assistant_avatar: "",
@@ -48,8 +47,7 @@
   let identityLoadPromise = null;
   const peerAvatarMap = new Map(); // peer id -> sanitized avatar src ("" = default)
   let peerHubAvatarSrc = "";
-  // Compact change fingerprint so render signatures can invalidate when synced
-  // peer avatars arrive (full data URLs must never go into sig strings).
+  // Compact peer-avatar fingerprint for render sigs.
   let peerAvatarVersion = 0;
   let peerAvatarFingerprint = "";
   function peerAvatarFingerprintOf() {
@@ -83,8 +81,7 @@
   function avatarIsRasterSrc(src) {
     return avatarIsBitmapSrc(src) || IDENTITY_DEMO_AVATAR_RE.test(String(src || ""));
   }
-  // Decorative Collie avatar <img> for chat/rail surfaces. The default mark
-  // keeps the legacy literal markup (and its dark-mode invert treatment).
+  // Collie avatar <img>; default keeps legacy markup.
   function collieAvatarImgHTML() {
     const src = collieAvatarSrc();
     if (src === "/icon.svg") return COLLIE_DEFAULT_ICON_HTML;
@@ -102,8 +99,7 @@
     const a = direct || fromMap;
     return isSafeIdentityAvatar(a) ? a : "";
   }
-  // Peer (pal) avatar <img>; absent/invalid synced avatar falls back to the
-  // same default border-collie mark every Collie ships with.
+  // Peer avatar <img> with default Collie mark fallback.
   function peerAvatarImgHTML(p, altName) {
     const a = peerAvatarSrcFor(p);
     if (!a) return COLLIE_DEFAULT_ICON_HTML;
@@ -158,7 +154,8 @@
   }
   async function loadPeerAvatarMap() {
     try {
-      const pr = await api("/api/super/peers");
+      const pr = await api("/api/super/peers", { etagKey: "peer-avatars" });
+      if (!pr || pr._notModified) return null;
       if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
       return pr;
     } catch { return null; }
@@ -214,8 +211,7 @@
     }
     return tx("identity.saveFailed", "保存失败，请稍后重试");
   }
-  // Center-square crop → 128×128 → WebP/JPEG compression under 48 KiB.
-  // Throws an Error tagged with identityKey (an i18n key) on any failure.
+  // Crop -> 128x128 -> WebP/JPEG <= 48 KiB; throws identityKey errors.
   async function processAvatarFile(file) {
     const fail = (key) => { const e = new Error(key); e.identityKey = key; return e; };
     if (!file || !/^image\//i.test(String(file.type || ""))) throw fail("identity.errBadImage");
@@ -313,8 +309,7 @@
     if (!box) return;
     box.innerHTML = collieAvatarImgHTML();
   }
-  // Repaint every surface that shows the Collie name/mark after an identity
-  // change. Signature-gated renderers get their caches invalidated first.
+  // Invalidate caches and repaint all identity surfaces.
   function applyIdentityToChrome() {
     try {
       const title = $(".plan-title");
@@ -443,22 +438,33 @@
   };
 
   // ───────────────────────────── icons & labels
+  const svgF = (b) => `<svg class="eng-fill" viewBox="-1.5 -1.5 27 27" fill-rule="evenodd" aria-hidden="true" focusable="false">${b}</svg>`;
+  const svgS = (b) => `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${b}</svg>`;
   const GLYPHS = {
-    claude: '<svg viewBox="0 0 32 32"><path d="M16 5v22M5 16h22M8.2 8.2l15.6 15.6M23.8 8.2L8.2 23.8"/></svg>',
-    codex: '<svg viewBox="0 0 32 32"><path d="M16 4l10.4 6v12L16 28 5.6 22V10z"/><path d="M13 13l-3 3 3 3M19 13l3 3-3 3"/></svg>',
-    agy: '<svg viewBox="0 0 32 32"><ellipse cx="16" cy="16" rx="11" ry="5" transform="rotate(-30 16 16)"/><path d="M16 21V9M12 13l4-4 4 4"/></svg>',
-    doubao: '<svg viewBox="0 0 32 32"><path d="M16 5c5.8 0 10 4.2 10 10.2C26 21.8 21.8 27 16 27S6 21.8 6 15.2C6 9.2 10.2 5 16 5z"/><circle cx="12.5" cy="14.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="19.5" cy="14.5" r="1.4" fill="currentColor" stroke="none"/><path d="M12.5 19.5c1.1 1.1 2.2 1.6 3.5 1.6s2.4-.5 3.5-1.6"/></svg>',
-    cursor: '<svg viewBox="0 0 32 32"><path d="M8 5l16 9.5-7.2 2.1L14.5 24 8 5z"/><path d="M17.2 16.8L23 22.6"/></svg>',
-    pi: '<svg viewBox="0 0 32 32"><path d="M7 10h18M12 10v13.5c0 1.4-.6 2.5-2 2.5M20 10v12.5c0 2 1 3.5 2.8 3.5.7 0 1.4-.2 2-.6"/></svg>',
-    omp: '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="11.5"/><path d="M10.5 12.5h11M13.5 12.5v7.5c0 1-.4 1.6-1.2 1.8M18.5 12.5v7c0 1.2.6 2 1.8 2"/></svg>',
-    agent: '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="10"/><path d="M12 15h.01M20 15h.01M12 20c2.4 1.8 5.6 1.8 8 0"/></svg>',
-    plugin: '<svg viewBox="0 0 32 32"><path d="M12 6v6M20 6v6M8 12h16v3a8 8 0 0 1-16 0v-3zM16 23v4"/></svg>',
-    code: '<svg viewBox="0 0 32 32"><path d="M11 10l-6 6 6 6M21 10l6 6-6 6M18 7l-4 18"/></svg>',
-    spark: '<svg viewBox="0 0 32 32"><path d="M16 4l2.8 8.2L27 15l-8.2 2.8L16 26l-2.8-8.2L5 15l8.2-2.8z"/></svg>',
-    shell: '<svg viewBox="0 0 32 32"><rect x="4" y="6" width="24" height="20" rx="3"/><path d="M9 13l4 3-4 3M15 20h7"/></svg>',
+    claude: svgF('<path d="M4.71 15.96l4.72-2.65.08-.23-.08-.13H9.2l-.79-.05-2.7-.07-2.34-.1-2.27-.12-.57-.12L0 11.78l.06-.35.48-.32.69.06 1.52.1 2.28.16 1.65.1 2.45.26h.39l.06-.16-.13-.1-.1-.1-2.36-1.6-2.55-1.69-1.34-.97-.72-.49-.36-.46-.16-1.01.66-.72.88.06.23.06.89.69 1.91 1.48 2.49 1.83.37.3.14-.1.02-.07-.16-.27-1.35-2.45-1.45-2.49-.64-1.03-.17-.62a2.97 2.97 0 01-.1-.73L6.28.13 6.7 0l1 .13.42.36.62 1.41 1 2.23 1.56 3.03.46.9.24.83.09.26h.16V9.01l.13-1.71.24-2.1.23-2.69.08-.76.38-.91.75-.49.58.28.48.69-.07.44-.29 1.85-.56 2.9-.36 1.94h.21l.24-.24.99-1.31 1.65-2.06.73-.82.85-.9.55-.43h1.03l.76 1.13-.34 1.17-1.06 1.35-.88 1.14-1.26 1.7-.79 1.36.07.11.19-.02 2.86-.61 1.54-.28 1.84-.31.83.39.09.4-.33.81-1.97.49-2.31.46-3.44.81-.04.03.05.06 1.55.15.66.04h1.62l3.02.23.79.52.47.64-.08.49-1.22.62-1.64-.39-3.83-.91-1.31-.33h-.18v.11l1.09 1.07 2.01 1.81 2.51 2.33.13.58-.32.46-.34-.05-2.2-1.66-.85-.75-1.93-1.62h-.13v.17l.44.65 2.35 3.52.12 1.08-.17.35-.61.21-.67-.12-1.37-1.92-1.41-2.17-1.14-1.94-.14.08-.67 7.25-.32.37-.73.28-.61-.46-.32-.75.32-1.48.39-1.92.32-1.53.29-1.9.17-.63-.01-.04-.14.02-1.43 1.97-2.18 2.95-1.73 1.85-.41.16-.72-.37.07-.66.4-.59 2.39-3.04 1.44-1.88.93-1.09-.01-.16h-.05L4.13 18.56l-1.13.15-.49-.46.06-.75.23-.24 1.91-1.31z"/>'),
+    codex: svgF('<path d="M9.2 8.7v-2.3c0-.2.1-.3.2-.4l4.5-2.6c.6-.4 1.4-.5 2.1-.5 2.9 0 4.7 2.2 4.7 4.6 0 .2 0 .4 0 .5l-4.7-2.8a.8.8 0 00-.9 0l-6 3.5zm10.6 8.8V12.1c0-.3-.1-.6-.4-.7l-6-3.5 2-1.1a.4.4 0 01 .5 0l4.5 2.6c1.3.8 2.2 2.4 2.2 3.9 0 1.8-1.1 3.5-2.8 4.2zM7.8 12.7l-1.9-1.1c-.2-.1-.2-.2-.2-.4V5.9c0-2.5 2-4.5 4.6-4.5 1 0 1.9.3 2.7.9L8.2 5.1c-.3.2-.4.4-.4.7v6.9zM12 15.1l-2.8-1.6v-3.3L12 8.7l2.8 1.6v3.3L12 15.1zm1.8 7.2c-1 0-1.9-.3-2.7-.9l4.7-2.7c.3-.2.4-.4.4-.7v-6.9l2 1.1c.2.1.2.2.2.4v5.2c0 2.5-2 4.5-4.6 4.5zm-5.6-5.3-4.5-2.6c-1.3-.8-2.2-2.4-2.2-3.9A4.5 4.5 0 01 4.2 6.3v5.4c0 .3.1.6.4.7l5.9 3.4-1.9 1.1a.4.4 0 01-.5 0zm-.3 3.9c-2.7 0-4.7-2-4.7-4.5 0-.2 0-.4 0-.6l4.7 2.7c.3.2.6.2.9 0l6-3.4v2.3c0 .2-.1.3-.2.4l-4.5 2.6c-.6.4-1.4.5-2.1.5zm5.9 2.8a5.9 5.9 0 00 5.8-4.8C22.3 18.3 24 15.8 24 13.3c0-1.7-.7-3.3-2-4.4.1-.5.2-1 .2-1.5 0-3.4-2.8-5.9-5.9-5.9-.6 0-1.3.1-1.9.3A6 6 0 00 10.2 0a5.9 5.9 0 00-5.8 4.8C1.7 5.4 0 7.9 0 10.5c0 1.7.7 3.3 2 4.4-.1.5-.2 1-.2 1.5 0 3.4 2.8 5.9 5.9 5.9.6 0 1.3-.1 1.9-.3a6 6 0 00 4.2 1.7z"/>'),
+    "windows-codex": svgF('<path d="M1.5 4.4l9.3-1.3v8.2H1.5zm10.7-1.5L22.5 1.5v9.8H12.2zM1.5 12.7h9.3v8.2l-9.3-1.3zm10.7 0h10.3v9.8l-10.3-1.4z"/>'),
+    agy: svgS('<path d="M3.8 20.1c3.4-4.5 3.9-16.5 8.2-16.5s4.8 12 8.2 16.5c-4-2.8-4.7-7.3-8.2-7.3s-4.2 4.5-8.2 7.3z"/>'),
+    doubao: svgS('<path d="M10 3.5c-3.6 0-5.8 2.8-5.8 6.7v4.1c0 3.6 2.3 6.2 5.6 6.2 2.8 0 6.2-2.1 8.4-4.4 1.8-1.9 2.1-3.8 1.2-5.2-1.8-2.6-5.7-7.4-9.4-7.4z"/><path d="M4.6 15.4c1.9-4.1 5.5-6.6 9.7-6.3 2.1.2 3.8 1 5.1 2.1M13.7 9.1c.4 3.4-.4 7.4-2.8 10.9"/>'),
+    cursor: svgS('<path d="M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9z"/><path d="M4.2 7.5h15.6L12 21v-9z"/>'),
+    pi: svgS('<path d="M5 7.5h14M9 7.5v10c0 1.2-.5 2-1.7 2M15 7.5v9.2c0 1.6.8 2.8 2.2 2.8.6 0 1.1-.2 1.6-.5"/>'),
+    omp: svgS('<circle cx="12" cy="12" r="9"/><path d="M8 9.2h8M10.2 9.2v5.8c0 .8-.3 1.3-1 1.5M13.8 9.2v5.4c0 1 .5 1.6 1.4 1.6"/>'),
+    agent: svgS('<path d="M12 3.2L19.6 7.6v8.8L12 20.8 4.4 16.4V7.6z"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>'),
+    plugin: svgS('<path d="M9 4.5v4.5M15 4.5v4.5M6.5 9h11v2.5a5.5 5.5 0 0 1-11 0V9zM12 17v3"/>'),
+    code: svgS('<path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5.5l-3 13"/>'),
+    spark: svgS('<path d="M12 3.5l2.1 6.4L20.5 12l-6.4 2.1L12 20.5l-2.1-6.4L3.5 12l6.4-2.1z"/>'),
+    shell: svgS('<rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M7.5 10l3 2.2-3 2.2M12 14.5h4.5"/>'),
     collie: '<img src="/icon.svg" alt="" style="width:20px;height:20px">',
   };
-  const KIND_LABEL = { claude: "claude", codex: "codex", agy: "antigravity", antigravity: "antigravity", doubao: "doubao", cursor: "cursor", pi: "pi", omp: "omp", "oh-my-pi": "omp" };
+  const KIND_GLYPH_ALIAS = { antigravity: "agy", "cursor-agent": "cursor", "oh-my-pi": "omp", openai: "codex" };
+  function engineGlyph(kind) {
+    const raw = String(kind || "").trim().toLowerCase();
+    const k = KIND_GLYPH_ALIAS[raw] || raw;
+    if (k && GLYPHS[k]) return GLYPHS[k];
+    if (raw && pluginById.has(raw)) return pluginGlyph(pluginById.get(raw));
+    return GLYPHS.agent;
+  }
+  const KIND_LABEL = { claude: "claude", codex: "codex", "windows-codex": "windows-codex", agy: "antigravity", antigravity: "antigravity", doubao: "doubao", cursor: "cursor", pi: "pi", omp: "omp", "oh-my-pi": "omp" };
   const pluginCatalogByMachine = new Map();
   const pluginById = new Map();
   const pluginInFlight = new Map();
@@ -525,8 +531,7 @@
     },
   });
   const ROUTER = "collie";
-  // Collie is one conversation to the human; the session behind it is an
-  // implementation detail. "done" just means a turn ended: it is idle.
+  // Map "done" to idle for the single Collie conversation view.
   const COLLIE_STATUS_ZH = { asleep: "休眠中", starting: "正在唤醒", working: "在想…", blocked: "等你确认", failed: "出错了", dreaming: "在做梦…" };
   const SOURCE_ZH = { worker: "派出的 agent", chat: "对话", timer: "定时", system: "Collie" };
   const SOURCE_LABEL = new Proxy(SOURCE_ZH, {
@@ -537,19 +542,15 @@
   });
   const collieStatus = (s) => (Object.prototype.hasOwnProperty.call(COLLIE_STATUS_ZH, s) ? tx("collie.st." + s, COLLIE_STATUS_ZH[s]) : tx("collie.st.idle", "空闲"));
   const collieDot = (s) => (s === "done" || s === "unknown" ? "idle" : s === "dreaming" ? "starting" : s || "asleep");
-  // #t17083: the router row in the side list carries the same custom
-  // nickname avatar as the chat surfaces (GLYPHS.collie stays the default).
+  // Side-list router avatar follows the active custom nickname avatar.
   function collieGlyphHTML() {
     const src = collieAvatarSrc();
     if (src === "/icon.svg") return GLYPHS.collie;
     return `<img src="${esc(src)}" alt="" style="width:20px;height:20px" class="av-bitmap">`;
   }
-  // #t17107: unknown agent kinds fall back to a unified local engine plugin glyph.
-  const glyph = (v) => v.name === ROUTER ? collieGlyphHTML() : !v.is_agent ? GLYPHS.shell : (GLYPHS[v.kind] || (pluginById.has(v.kind) ? pluginGlyph(pluginById.get(v.kind)) : GLYPHS.agent));
+  const glyph = (v) => v.name === ROUTER ? collieGlyphHTML() : !v.is_agent ? GLYPHS.shell : engineGlyph(v.kind);
 
-  // ───────────────────────────── api
-  // A page left open keeps its old code after the hub is updated: when the
-  // hub reports a different web app, offer a reload (once).
+  // ───────────────────────────── api (offer reload once on hub web version change)
   let webBuild = null;
   function noteBuild(v) {
     if (!v) return;
@@ -647,6 +648,7 @@
     older = [];
     olderMore = null;
     cancelOlderTrimTimer();
+    stickyRenderedQuotes.clear();
     _lastRenderedSuperEntries = null;
     superBodyKey = "";
     superSig = "";
@@ -976,8 +978,8 @@
   initManualPopover(pickBack);
   document.body.append(pickBack, pickPop);
   let pickOpen = null;
-  const optIcon = (o) => o.dataset.glyph ? `<span class="pi">${GLYPHS[o.dataset.glyph] || ""}</span>`
-    : o.dataset.dot ? `<span class="pi"><span class="dot ${esc(o.dataset.dot)}"></span></span>` : "";
+  const optIcon = (o) => o.dataset.glyph ? `<span class="pi" aria-hidden="true">${engineGlyph(o.dataset.glyph)}</span>`
+    : o.dataset.dot ? `<span class="pi" aria-hidden="true"><span class="dot ${esc(o.dataset.dot)}"></span></span>` : "";
   function syncPick(sel) {
     const b = sel._pick;
     if (!b) return;
@@ -1152,18 +1154,20 @@
     positionPick();
   }, { capture: true, passive: true });
   document.addEventListener("change", (e) => { if (e.target.tagName === "SELECT") syncPick(e.target); });
-  const NO_SELECT_IDS = new Set(["super-thread", "td-list", "live-list", "recent-list", "attention", "shells", "crew", "rail-live", "collie-threads-list", "np-tasks-list", "np-files-list", "np-timers-list", "np-plans-list", "np-plans-groups", "screen", "log"]);
+  const NO_SELECT_IDS = new Set(["super-thread", "wd-thread", "wd-log", "td-list", "live-list", "recent-list", "attention", "shells", "crew", "rail-live", "collie-threads-list", "np-tasks-list", "np-files-list", "np-timers-list", "np-plans-list", "np-plans-groups", "np-pins-list", "screen", "log"]);
+  const NO_SELECT_ANCESTOR_SEL = "#super-thread,#wd-thread,#wd-log,#td-list,#live-list,#recent-list,#attention,#shells,#crew,#rail-live,#collie-threads-list,#np-tasks-list,#np-files-list,#np-timers-list,#np-plans-list,#np-plans-groups,#np-pins-list,#screen,#log";
   let _screenSkipHost = null;
-  const isScreenDomTarget = (t) => {
+  const isNoSelectSubtree = (t) => {
     if (!t) return false;
-    if (t.id === "screen" || t.id === "log") return true;
+    if (NO_SELECT_IDS.has(t.id)) return true;
+    if (typeof t.closest === "function" && t.closest(NO_SELECT_ANCESTOR_SEL)) return true;
     const host = _screenSkipHost || (_screenSkipHost = $("#screen"));
     return !!(host && typeof host.contains === "function" && host.contains(t));
   };
   new MutationObserver((ms) => {
     for (const m of ms) {
       const t = m.target;
-      if (NO_SELECT_IDS.has(t?.id) || isScreenDomTarget(t)) continue;
+      if (isNoSelectSubtree(t)) continue;
       for (const n of m.addedNodes) {
         if (n.nodeType !== 1) continue;
         if (n.tagName === "SELECT") enhance(n);
@@ -1798,10 +1802,38 @@
       }
     }
   }
-  function toast(msg, kind = "") {
+  function dismissToastsWhere(pred) {
+    const host = $("#toasts");
+    if (!host || !host.children?.length) return 0;
+    let count = 0;
+    for (const el of [...host.children]) {
+      if (!el || !pred(el)) continue;
+      if (typeof el._dismiss === "function") el._dismiss(false);
+      else { el.remove?.(); syncToastPopover(host); }
+      count++;
+    }
+    return count;
+  }
+  function dismissBlockedToast(paneId, worker = "") {
+    const pid = String(paneId || "").trim();
+    const wName = String(worker || "").trim();
+    if (!pid && !wName) return 0;
+    return dismissToastsWhere((el) => {
+      if (el.dataset?.toastTag !== "blocked") return false;
+      const elPid = String(el.dataset?.paneId || "").trim();
+      if (pid && elPid) return elPid === pid;
+      if (wName && el.dataset?.worker === wName) return true;
+      return false;
+    });
+  }
+  function toast(msg, kind = "", opts = null) {
     const text = String(msg ?? "");
     const host = $("#toasts");
     if (!host) return;
+    const key = opts?.key ? String(opts.key) : "";
+    if (key) {
+      dismissToastsWhere((el) => el.dataset?.toastKey === key);
+    }
     const t = document.createElement("div");
     t.className = "toast" + (kind ? " " + kind : "");
     const hasAriaNotify = typeof document.ariaNotify === "function";
@@ -1817,21 +1849,26 @@
     closeBtn.textContent = "×";
     t.append(body, closeBtn);
     t.dataset.msg = text;
+    if (key) t.dataset.toastKey = key;
+    if (opts?.tag) t.dataset.toastTag = String(opts.tag);
+    if (opts?.paneId) t.dataset.paneId = String(opts.paneId);
+    if (opts?.worker) t.dataset.worker = String(opts.worker);
     const ttl = kind === "attn" ? Math.min(10000, Math.max(5200, text.length * 140)) : 2600;
     let timer = 0, hovered = false, focused = false;
     const dismiss = (manual = false) => {
       clearTimeout(timer);
       if (t._gone) return;
       t._gone = true;
-      const hadFocus = manual && document.activeElement && (document.activeElement === t || t.contains?.(document.activeElement));
+      const hadFocus = !!(document.activeElement && (document.activeElement === t || t.contains?.(document.activeElement)));
       const nextBtn = hadFocus ? (t.nextElementSibling?.querySelector?.(".toast-x") || t.previousElementSibling?.querySelector?.(".toast-x")) : null;
       t.remove();
       syncToastPopover(host);
-      if (hadFocus) {
+      if (hadFocus && (manual || nextBtn || toastPriorFocus?.isConnected)) {
         if (nextBtn) nextBtn.focus?.({ preventScroll: true });
         else if (toastPriorFocus?.isConnected) { toastPriorFocus.focus?.({ preventScroll: true }); toastPriorFocus = null; }
       }
     };
+    t._dismiss = dismiss;
     const arm = (ms = ttl) => {
       clearTimeout(timer);
       if (hovered || focused) return;
@@ -1846,12 +1883,17 @@
       focused = false;
       arm(1600);
     });
-    while ((host.children?.length ?? 0) >= 4) host.firstElementChild?.remove();
+    while ((host.children?.length ?? 0) >= 4) {
+      const first = host.firstElementChild;
+      if (typeof first?._dismiss === "function") first._dismiss(false);
+      else first?.remove();
+    }
     host.append(t);
     syncToastPopover(host, { promoteTopLayer: true });
     if (hasAriaNotify) {
       try { document.ariaNotify(text, { priority: kind === "attn" ? "high" : "normal" }); } catch {}
     }
     arm();
+    return dismiss;
   }
 

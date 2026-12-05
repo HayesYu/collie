@@ -123,31 +123,39 @@ assert.ok(app.includes("chpModelsInfo = null;") && app.includes('ensureChpEngine
 assert.ok(app.includes('class="pop-head${longBadge ? " is-long-badge" : ""}"'), "pop-head must receive is-long-badge for wide badges");
 assert.ok(app.includes('class="pop-state-badge-txt"'), "badge text must be wrapped for ellipsis guarding");
 
-// ─── 3. CSS: strictly concentric thinking ring (#t16566) ────────────────
+// ─── 3. CSS: opacity-only thinking pulse (#collie-head-dot) avoiding WebKit transform layer glitch ───
 assert.match(
   css,
-  /@keyframes chp-head-ring-spin\s*\{\s*to\s*\{\s*transform:\s*rotate\(360deg\);\s*\}\s*\}/,
-  "must define chp-head-ring-spin keyframes",
+  /@keyframes chp-head-dot-breathe\s*\{[\s\S]*?opacity:\s*1;[\s\S]*?opacity:\s*\.28;/,
+  "must define pure-opacity chp-head-dot-breathe keyframes without transform",
+);
+const breatheIdx = css.indexOf("@keyframes chp-head-dot-breathe");
+const breatheBlock = css.slice(breatheIdx, css.indexOf("}\n", breatheIdx) + 1);
+assert.equal(/transform|rotate|scale/.test(breatheBlock), false, "chp-head-dot-breathe must not use transform/rotate/scale");
+assert.match(
+  css,
+  /#collie-head-btn \.dot\.sm\.working,\s*#collie-head-btn \.dot\.sm\.starting\s*\{[^}]*width:\s*7px;[^}]*height:\s*7px;[^}]*background:\s*var\(--fg\);[^}]*border-radius:\s*50%;/,
+  "header thinking dot must render as a fixed-size monochrome dot",
 );
 assert.match(
   css,
-  /#collie-head-btn \.dot\.sm\.working,\s*#collie-head-btn \.dot\.sm\.starting\s*\{[^}]*--chp-ring-size:\s*11px;[^}]*--chp-ring-bw:\s*1\.5px;[^}]*box-shadow:\s*none;[^}]*border:\s*var\(--chp-ring-bw\) solid var\(--line-2\);[^}]*border-radius:\s*50%;/,
-  "header thinking dot must become a thin track ring with no inset hollow shadow",
-);
-assert.match(
-  css,
-  /#collie-head-btn \.dot\.sm\.working::after,\s*#collie-head-btn \.dot\.sm\.starting::after\s*\{[\s\S]*?left:\s*50%;[\s\S]*?top:\s*50%;[\s\S]*?width:\s*var\(--chp-ring-size\);[\s\S]*?height:\s*var\(--chp-ring-size\);[\s\S]*?margin-left:\s*calc\(var\(--chp-ring-size\)\s*\/\s*-2\);[\s\S]*?margin-top:\s*calc\(var\(--chp-ring-size\)\s*\/\s*-2\);[\s\S]*?border:\s*var\(--chp-ring-bw\) solid transparent;[\s\S]*?border-top-color:\s*var\(--fg\);[\s\S]*?transform-origin:\s*50% 50%;[\s\S]*?contain:\s*none;/,
-  "header arc ::after must be center-anchored and exactly co-sized with the track ring",
+  /#collie-head-btn \.dot\.sm\.working::after,\s*#collie-head-btn \.dot\.sm\.starting::after\s*\{\s*content:\s*none;\s*animation:\s*none;\s*\}/,
+  "header thinking dot must disable inherited rotating ::after pseudo-element",
 );
 assert.ok(
-  /@media \(prefers-reduced-motion: no-preference\) \{[^@]*#collie-head-btn \.dot\.sm\.working::after[\s\S]*?animation:\s*chp-head-ring-spin \.85s linear infinite;/.test(css),
-  "header ring spin must only animate under prefers-reduced-motion: no-preference",
+  /@media \(prefers-reduced-motion: no-preference\) \{[^@]*#collie-head-btn \.dot\.sm\.working,\s*#collie-head-btn \.dot\.sm\.starting\s*\{\s*animation:\s*chp-head-dot-breathe 1\.6s ease-in-out infinite;\s*\}/.test(css),
+  "header dot pulse must only animate under prefers-reduced-motion: no-preference",
 );
-assert.ok(css.includes(".chp-pop .pop-state-badge .dot.sm.working"), "pop badge must get the same concentric ring treatment");
+assert.ok(css.includes(".chp-pop .pop-state-badge .dot.sm.working"), "pop badge must get the same thinking dot treatment");
 assert.match(
   css,
-  /\.chp-pop \.pop-state-badge \.dot\.sm\.working::after[\s\S]*?animation:\s*chp-head-ring-spin/,
-  "pop badge arc must reuse the shared keyframes",
+  /\.chp-pop \.pop-state-badge \.dot\.sm\.working::after,\s*\.chp-pop \.pop-state-badge \.dot\.sm\.starting::after\s*\{\s*content:\s*none;\s*animation:\s*none;\s*\}/,
+  "pop badge thinking dot must disable inherited rotating ::after pseudo-element",
+);
+assert.match(
+  css,
+  /\.chp-pop \.pop-state-badge \.dot\.sm\.working,\s*\.chp-pop \.pop-state-badge \.dot\.sm\.starting\s*\{\s*animation:\s*chp-head-dot-breathe 1\.6s ease-in-out infinite;/,
+  "pop badge thinking dot must reuse the shared opacity-only pulse",
 );
 // The global .dot.working composite must remain untouched for sidebar/crew surfaces.
 assert.match(

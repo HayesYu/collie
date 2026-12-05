@@ -1,4 +1,4 @@
-  // ───────────────────────────── Active Pending Bar & Independent Pinned Popover
+  // ───────────────────────────── Active Pending Bar & Pinned State (Pins live inside #notes-pane)
   // Hoisted functions + var state: zero TDZ even when invoked from earlier modules.
   var pendingOpen = false;
   var pendingBarSig = "";
@@ -6,9 +6,6 @@
   var superAsks = new Map();
   var _pqDismissAllBusy = false;
   var _pqBound = false;
-  var _pinsBound = false;
-  var _pinsBtnSig = "";
-  var _pinsPopSig = "";
   var _activePendingCache = { ref: null, len: -1, disKey: "", pickKey: "", sayKey: "", val: [] };
   var _activePinnedCache = { ref: null, len: -1, locKey: "", val: [] };
 
@@ -28,16 +25,101 @@
   function superAskVisibleSig(a) {
     return a ? JSON.stringify({ q: a.question || "", c: a.choices || [] }) : "";
   }
+  function isAgentPendingAskVisible(a) {
+    if (!isAgentAskVisible(a)) return false;
+    const pid = String(a?.pane_id || "").trim();
+    if (!pid) return true;
+    const got = pqAsksMap().get(pid);
+    if (got && got.asking === false) return false;
+    return true;
+  }
+  function clearSuperAskForPane(pane) {
+    if (!pane) return false;
+    const asks = pqAsksMap();
+    if (!asks.has(pane)) return false;
+    asks.delete(pane);
+    superAsksGen++;
+    return true;
+  }
+  function pruneSuperAsks(visibleAskPanes) {
+    const asks = pqAsksMap();
+    let changed = false;
+    for (const pane of [...asks.keys()]) {
+      if (!visibleAskPanes || !visibleAskPanes.has(pane)) {
+        asks.delete(pane);
+        changed = true;
+      }
+    }
+    if (changed) superAsksGen++;
+    return changed;
+  }
+  function syncSuperAskFromLive(pane, workerName, live) {
+    if (!pane || !live) return;
+    const st = String(live.status || "");
+    const notAsking = (st && st !== "blocked") || (st === "blocked" && (live.asking === false || live.ask_silenced === true));
+    if (!notAsking) {
+      if (st === "blocked" && live.approval && !live.ask_silenced && live.asking !== false) {
+        const asks = pqAsksMap(), prev = asks.get(pane);
+        if (prev && prev.asking === false) {
+          asks.set(pane, { at: Date.now(), a: live.approval, asking: true, loading: false, sending: false });
+          superAsksGen++;
+          if (view === "collie") renderPendingBar({ skipJump: true });
+          syncNavPendingBadge();
+        }
+      }
+      return;
+    }
+    dismissBlockedToast(pane, workerName || "");
+    const asks = pqAsksMap(), prev = asks.get(pane);
+    const agentStillBlocked = (state.agents || []).some((a) => a && a.pane_id === pane && isAgentAskVisible(a));
+    if (!agentStillBlocked) {
+      if (clearSuperAskForPane(pane)) {
+        if (view === "collie") renderPendingBar({ skipJump: true });
+        syncNavPendingBadge();
+      }
+      return;
+    }
+    const prevAsking = prev ? (prev.asking ?? (prev.a ? true : null)) : null;
+    if (prevAsking === false && !prev?.a && !prev?.loading && !prev?.sending) return;
+    asks.set(pane, { at: Date.now(), a: null, asking: false, loading: false, sending: false });
+    superAsksGen++;
+    if (view === "collie") renderPendingBar({ skipJump: true });
+    syncNavPendingBadge();
+  }
   async function loadSuperAsk(pane, force) {
     if (!pane) return;
     const asks = pqAsksMap(), prev = asks.get(pane);
     if ((prev?.loading || prev?.sending) && !force) return;
+    const prevAsking = prev ? (prev.asking ?? (prev.a ? true : null)) : null;
     asks.set(pane, { ...prev, at: Date.now(), loading: true, sending: false });
-    let a = null;
-    try { const r = await api(paneURL(pane, "ask")); a = r.asking ? r.approval : null; } catch { a = prev?.a || null; }
+    let a = null, nextAsking = prevAsking, fetched = false;
+    try {
+      const r = await api(paneURL(pane, "ask"));
+      fetched = true;
+      if (r && r.asking) {
+        a = r.approval || null;
+        nextAsking = true;
+      } else {
+        a = null;
+        nextAsking = false;
+      }
+    } catch {
+      a = prev?.a || null;
+      nextAsking = prevAsking;
+    }
     if (asks.get(pane)?.sending && !force) return;
-    const changed = superAskVisibleSig(a) !== superAskVisibleSig(prev?.a ?? null);
-    asks.set(pane, { at: Date.now(), a });
+    const changed = superAskVisibleSig(a) !== superAskVisibleSig(prev?.a ?? null) || nextAsking !== prevAsking;
+    const ag = (state.agents || []).find((x) => x && x.pane_id === pane);
+    if (fetched && nextAsking === false) {
+      dismissBlockedToast(pane, ag?.name || "");
+      if (ag && isAgentAskVisible(ag)) {
+        asks.set(pane, { at: Date.now(), a: null, asking: false, loading: false, sending: false });
+      } else {
+        asks.delete(pane);
+      }
+    } else {
+      asks.set(pane, { at: Date.now(), a, asking: nextAsking, loading: false, sending: false });
+    }
     if (changed) superAsksGen++;
     if (force || changed) {
       if (view === "collie") renderPendingBar({ skipJump: true });
@@ -56,7 +138,7 @@
     }
   }
   setInterval(() => {
-    if (view !== "collie") return;
+    if (document.hidden || view !== "collie") return;
     const needs = (state.agents || []).filter(isAgentAskVisible);
     if (!needs.length) return;
     ensureSuperAsksFresh(needs);
@@ -119,7 +201,7 @@
   }
 
   function blockedAskPendingItems() {
-    const needs = (state.agents || []).filter(isAgentAskVisible);
+    const needs = (state.agents || []).filter(isAgentPendingAskVisible);
     if (!needs.length) return [];
     const asks = pqAsksMap(), wl = getWorkerLookup(), out = [];
     for (let i = 0; i < needs.length; i++) {
@@ -165,7 +247,7 @@
     return collie.length ? [...asks, ...collie] : asks;
   }
   function unifiedPendingCount() {
-    return (state.agents || []).filter(isAgentAskVisible).length + activePending().length;
+    return (state.agents || []).filter(isAgentPendingAskVisible).length + activePending().length;
   }
   function unifiedActionPendingCount() {
     return unifiedPendingCount();
@@ -207,65 +289,8 @@
     _activePinnedCache = { ref: list, len: list.length, locKey, val: out };
     return out;
   }
-  function isPinsPopOpen(pop = $("#super-pins-pop")) {
-    if (!pop) return false;
-    try { if (pop.matches?.(":popover-open")) return true; } catch {}
-    return !!pop.classList?.contains?.("is-fallback-open");
-  }
-  function closePinsPop() {
-    const pop = $("#super-pins-pop"), btn = $("#super-pins-btn");
-    if (pop) {
-      if (typeof pop.hidePopover === "function") {
-        try { if (pop.matches?.(":popover-open")) pop.hidePopover(); } catch {}
-      }
-      pop.classList?.remove("is-fallback-open");
-    }
-    if (btn) btn.setAttribute("aria-expanded", "false");
-  }
-  function positionPinsPopFallback(btn, pop) {
-    if (!btn || !pop || typeof btn.getBoundingClientRect !== "function") return;
-    if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("position-area", "block-end")) return;
-    const br = btn.getBoundingClientRect();
-    const vw = typeof innerWidth === "number" ? innerWidth : 1280;
-    const vh = typeof innerHeight === "number" ? innerHeight : 800;
-    const pw = Math.min(340, vw - 20);
-    const left = Math.max(10, Math.min(vw - pw - 10, br.right - pw));
-    const top = Math.min(vh - 120, Math.max(8, br.bottom + 8));
-    pop.style.left = `${Math.round(left)}px`;
-    pop.style.top = `${Math.round(top)}px`;
-  }
   function renderPinsUI() {
-    const btn = $("#super-pins-btn"), cnt = $("#super-pins-cnt"), pop = $("#super-pins-pop");
-    if (!btn) return;
-    const pins = activePinned(), n = pins.length;
-    const btnSig = `${curLang()}:${n}`;
-    if (btnSig !== _pinsBtnSig) {
-      _pinsBtnSig = btnSig;
-      btn.hidden = n === 0;
-      if (cnt) cnt.textContent = n > 99 ? "99+" : (n > 0 ? String(n) : "");
-      const lbl = n > 0
-        ? tx("collie.pinnedCount", "已钉住（{n} 条）", { n })
-        : tx("collie.pinned", "已钉住");
-      btn.title = lbl;
-      btn.setAttribute("aria-label", lbl);
-    }
-    if (n === 0) {
-      if (isPinsPopOpen(pop)) closePinsPop();
-      if (pop && _pinsPopSig !== "") { pop.innerHTML = ""; _pinsPopSig = ""; }
-      return;
-    }
-    if (!pop || !isPinsPopOpen(pop)) return;
-    const popSig = `${curLang()}:${pins.map((p) => `${p.id}|${p.role || ""}|${p.at || ""}|${p.summary || ""}`).join("\x1e")}`;
-    if (popSig === _pinsPopSig) return;
-    _pinsPopSig = popSig;
-    const head = `<div class="pins-pop-head"><span class="pins-pop-title">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span><span class="pins-pop-n">${n}</span></span></div>`;
-    const rows = pins.map((p) => {
-      const who = p.role === "user" ? tx("common.you", "你") : "Collie";
-      const sum = p.summary || tx("collie.pinnedMsg", "已钉住消息");
-      const when = p.at ? sepTime(p.at) : "";
-      return `<div class="pins-pop-row" data-pin-row="${esc(p.id)}"><button type="button" class="pins-pop-jump" data-goto-pin="${esc(p.id)}" title="${esc(sum)}"><span class="pins-pop-meta"><span class="pins-pop-who">${esc(who)}</span>${when ? `<span class="pins-pop-time">${esc(when)}</span>` : ""}</span><span class="pins-pop-sum">${esc(sum)}</span></button><button type="button" class="pins-pop-unpin" data-unpin="${esc(p.id)}" title="${esc(tx("collie.unpin", "取消钉住"))}" aria-label="${esc(tx("collie.unpin", "取消钉住"))}">${ICON_X}</button></div>`;
-    }).join("");
-    pop.innerHTML = `${head}<div class="pins-pop-list">${rows}</div>`;
+    if (typeof renderNotebookPins === "function") renderNotebookPins();
   }
   async function togglePin(id, forceVal) {
     if (!id) return;
@@ -287,37 +312,6 @@
       if (view === "collie") renderSuper();
       toast(err.message, "attn");
     }
-  }
-  function bindPinsPopoverEvents() {
-    if (_pinsBound) return;
-    _pinsBound = true;
-    const btn = $("#super-pins-btn"), pop = $("#super-pins-pop");
-    if (!btn || !pop) return;
-    btn.addEventListener("click", (ev) => {
-      if (typeof pop.showPopover !== "function") {
-        ev.preventDefault();
-        const nextOpen = !pop.classList.contains("is-fallback-open");
-        pop.classList.toggle("is-fallback-open", nextOpen);
-        btn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
-        if (nextOpen) { renderPinsUI(); positionPinsPopFallback(btn, pop); }
-      }
-    });
-    pop.addEventListener("toggle", (ev) => {
-      const open = ev.newState === "open";
-      btn.setAttribute("aria-expanded", open ? "true" : "false");
-      if (open) { renderPinsUI(); positionPinsPopFallback(btn, pop); }
-    });
-    pop.addEventListener("click", (ev) => {
-      const unpin = ev.target.closest("[data-unpin]");
-      if (unpin) { ev.preventDefault(); ev.stopPropagation(); togglePin(unpin.dataset.unpin, false); return; }
-      const go = ev.target.closest("[data-goto-pin]");
-      if (go) { ev.preventDefault(); closePinsPop(); jumpToEntry(go.dataset.gotoPin); }
-    });
-    document.addEventListener("click", (ev) => {
-      if (!pop.classList.contains("is-fallback-open")) return;
-      if (pop.contains(ev.target) || btn.contains(ev.target)) return;
-      closePinsPop();
-    });
   }
 
   function pendingItemMeta(p, entries = null, threadInfo = null, byId = null) {
@@ -524,7 +518,7 @@
     if (!id || dismissedLocal.has(id)) return;
     const keepSnap = pqKeepSnap(id);
     dismissedLocal.add(id);
-    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
+    markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true, skipMainSync: true });
     if (replyTo?.entry === id) setReply(null);
     renderSide();
     if (view === "collie") renderSuper(keepSnap ? { restore: keepSnap } : undefined);
@@ -551,7 +545,7 @@
     const added = [];
     for (const id of targets) {
       dismissedLocal.add(id);
-      markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true });
+      markTopicReadByEntryId(id, chatEntries(), { wholeTopic: true, skipRender: true, skipMainSync: true });
       added.push(id);
       if (replyTo?.entry === id) setReply(null);
       if (openInlineDecisionId === id) { openInlineDecisionId = null; lastInlineFocusMeta = null; }
@@ -640,7 +634,6 @@
     }
   }
   function bindPendingQueueEvents() {
-    bindPinsPopoverEvents();
     if (_pqBound) return;
     _pqBound = true;
     const wrap = $("#pending-wrap");

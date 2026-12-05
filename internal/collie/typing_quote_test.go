@@ -179,9 +179,10 @@ class TextNode {
   constructor(text) {
     this.nodeType = 3;
     this.textContent = String(text ?? "");
-    this.parentNode = null;
+    Object.defineProperty(this, "parentNode", { value: null, writable: true, configurable: true, enumerable: false });
   }
   get outerHTML() { return this.textContent; }
+  [Symbol.for("nodejs.util.inspect.custom")]() { return "<TextNode " + JSON.stringify(this.textContent.slice(0, 40)) + ">"; }
 }
 
 class DomNode {
@@ -189,7 +190,11 @@ class DomNode {
     this.nodeType = tag === "#fragment" ? 11 : 1;
     this.tagName = String(tag).toUpperCase();
     this.childNodes = [];
-    this.parentNode = null;
+    Object.defineProperties(this, {
+      parentNode: { value: null, writable: true, configurable: true, enumerable: false },
+      _collieNodes: { value: null, writable: true, configurable: true, enumerable: false },
+      _tdNodes: { value: null, writable: true, configurable: true, enumerable: false },
+    });
     this._attrs = new Map();
     this._listeners = new Map();
     this._classes = new Set();
@@ -448,6 +453,7 @@ class DomNode {
   click() { this.dispatch("click", {}); }
   getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 700, width: 700, height: 40 }; }
   scrollTo(opts) { this.scrollTop = typeof opts === "object" ? opts.top : opts; return Promise.resolve(); }
+  [Symbol.for("nodejs.util.inspect.custom")]() { return "<DomNode " + (this.tagName || "") + "#" + (this.id || "") + "." + (this.className || "") + ">"; }
 }
 
 function matchSimple(el, sel) {
@@ -811,7 +817,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.equal(threadBox._colliePatchStats.lastRemoved, 0, "0 nodes removed");
   assert.equal(threadBox._colliePatchStats.lastReused, snapNodes300.length, "100% of old nodes reused");
   for (let i = 0; i < snapNodes300.length; i++) {
-    assert.strictEqual(threadBox.children[i], snapNodes300[i], "DOM node identity preserved at index " + i);
+    assert.equal(threadBox.children[i] === snapNodes300[i], true, "DOM node identity preserved at index " + i);
   }
 
   // Worker status changes working -> done: ONLY the 1 spawn event row updates, all other 300 nodes reused!
@@ -841,7 +847,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   const optMineEl = myBubbles[myBubbles.length - 1];
   const optMsgUserEl = optMineEl.querySelector(".msg.user");
   assert.ok(optMsgUserEl.textContent.includes("好的，收到"), "optimistic reply rendered");
-  assert.equal(optMineEl.querySelector(".re"), null, "optimistic reply to latest message must NOT show quote bar");
+  assert.equal(optMineEl.querySelector(".re") === null, true, "optimistic reply to latest message must NOT show quote bar");
 
   // Step 2b: Server SSE pushes e302 WITH client_msg_id BEFORE POST /api/super/say returns!
   const with302 = [
@@ -862,8 +868,8 @@ const mkEntry = (n, role, text, extra = {}) => ({
   const afterSseMines = threadBox.querySelectorAll(".mine");
   assert.equal(afterSseMines.length, myBubbles.length, "ZERO duplicate user bubble when SSE beats HTTP reply");
   const sseMineEl = afterSseMines[afterSseMines.length - 1];
-  assert.equal(sseMineEl.querySelector(".re"), null, "ZERO quote bar flash when SSE beats HTTP reply");
-  assert.strictEqual(sseMineEl.querySelector(".msg.user"), optMsgUserEl, "optimistic .msg.user DOM node promoted in-place!");
+  assert.equal(sseMineEl.querySelector(".re") === null, true, "ZERO quote bar flash when SSE beats HTTP reply");
+  assert.equal(sseMineEl.querySelector(".msg.user") === optMsgUserEl, true, "optimistic .msg.user DOM node promoted in-place!");
   assert.equal(optMsgUserEl.dataset.id, "e302", "promoted node received real entry id e302");
 
   // Step 2c: HTTP response finally resolves -> still 0 duplicates, 0 quote bar, same node!
@@ -872,7 +878,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   resolveSayHttp();
   await sendPromise;
   assert.equal(threadBox.querySelectorAll(".mine").length, myBubbles.length, "still 1 bubble after HTTP reply");
-  assert.equal(threadBox.querySelectorAll(".mine").slice(-1)[0].querySelector(".re"), null, "still 0 quote bar after HTTP reply");
+  assert.equal(threadBox.querySelectorAll(".mine").slice(-1)[0].querySelector(".re") === null, true, "still 0 quote bar after HTTP reply");
 
   // Step 2d: Legacy hub fallback (SSE omits client_msg_id on Entry) ALSO avoids duplicate & quote flash!
   const with303Collie = [...with302, mkEntry(303, "collie", "下一条最新消息")];
@@ -886,7 +892,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   const with304 = [...with303Collie, mkEntry(304, "user", "同意这个方案", { re: { entry: "e303", who: "Collie", text: "下一条最新消息" } })];
   liveES.emit("super", { router: { status: "idle", alive: true }, entries: with304, workers: [], pending: [], pinned: [] });
   assert.equal(threadBox.querySelectorAll(".mine").length, countBeforeLegacySse, "legacy fallback prevents duplicate bubble");
-  assert.equal(threadBox.querySelectorAll(".mine").slice(-1)[0].querySelector(".re"), null, "legacy fallback prevents quote flash");
+  assert.equal(threadBox.querySelectorAll(".mine").slice(-1)[0].querySelector(".re") === null, true, "legacy fallback prevents quote flash");
   resolveSayLegacy();
   await legacyPromise;
 
@@ -898,12 +904,14 @@ const mkEntry = (n, role, text, extra = {}) => ({
   await oldPromise;
   const with305 = [...with304, mkEntry(305, "user", "补充前面那条", { client_msg_id: "cid-older-3", re: { entry: "e290", who: "Collie", text: "第 290 条消息内容" } })];
   liveES.emit("super", { router: { status: "idle", alive: true }, entries: with305, workers: [], pending: [], pinned: [] });
-  assert.ok(threadBox.querySelectorAll(".mine").slice(-1)[0].querySelector(".re"), "quoting older message keeps quote bar after SSE");
+  const mineOlderAfter = threadBox.querySelectorAll(".mine").slice(-1)[0];
+  assert.ok(mineOlderAfter.querySelector(".re"), "quoting older message keeps quote bar after SSE");
+  assert.equal(mineOlderAfter.querySelector(".re")?.dataset.focusMsg, "e305", "promoted Plan A quote bar updates data-focus-msg to real entry id");
 
   // ── 3) IME composition guard: zero DOM mutation during active pinyin, focus preserved, flush on compositionend ──
   const superInput = getEl("#super-input");
   superInput.focus();
-  assert.strictEqual(doc.activeElement, superInput);
+  assert.equal(doc.activeElement === superInput, true);
   superInput.dispatch("compositionstart");
   assert.equal(T.getSuperComposing(), true);
   const countBeforeIME = threadBox.children.length;
@@ -913,14 +921,14 @@ const mkEntry = (n, role, text, extra = {}) => ({
   liveES.emit("super", { router: { status: "idle", alive: true }, entries: with306, workers: [], pending: [], pinned: [] });
   liveES.emit("super", { router: { status: "idle", alive: true }, entries: with307, workers: [], pending: [], pinned: [] });
   assert.equal(threadBox.children.length, countBeforeIME, "no DOM mutations while user is mid-IME composition");
-  assert.strictEqual(doc.activeElement, superInput, "focus stays locked in #super-input during SSE");
+  assert.equal(doc.activeElement === superInput, true, "focus stays locked in #super-input during SSE");
   superInput.dispatch("compositionend");
   assert.equal(T.getSuperComposing(), false);
   assert.equal(threadBox.children.length, countBeforeIME + 2, "queued messages flush immediately on compositionend");
   assert.equal(threadBox._colliePatchStats.lastAdded, 2, "both messages appended incrementally");
-  assert.strictEqual(doc.activeElement, superInput, "focus preserved after flush");
+  assert.equal(doc.activeElement === superInput, true, "focus preserved after flush");
   for (let i = 0; i < snapBeforeIME.length; i++) {
-    assert.strictEqual(threadBox.children[i], snapBeforeIME[i], "old nodes 100% reused after IME flush");
+    assert.equal(threadBox.children[i] === snapBeforeIME[i], true, "old nodes 100% reused after IME flush");
   }
 
   // ── 4) Anti-flicker for "Collie 在想…" (#super-working) ──

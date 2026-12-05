@@ -573,6 +573,21 @@ func listNonEmptyMarkdown(dir string) []datedFile {
 	return out
 }
 
+func listOpenTaskMarkdown(dir string) []datedFile {
+	all := listNonEmptyMarkdown(dir)
+	if len(all) == 0 {
+		return nil
+	}
+	out := make([]datedFile, 0, len(all))
+	for _, f := range all {
+		if isTasksIndexName(f.Name) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 func parseDreamJournalTime(name string, fallback time.Time, loc *time.Location) time.Time {
 	base := strings.TrimSuffix(name, ".md")
 	if t, err := time.ParseInLocation("2006-01-02-1504", base, loc); err == nil {
@@ -627,7 +642,7 @@ func dreamAttentionLines(content string) []string {
 	var fallback []string
 	for _, raw := range strings.Split(content, "\n") {
 		l := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), ">-*• "))
-		if l == "" || strings.HasPrefix(l, "#") {
+		if l == "" || strings.HasPrefix(l, "#") || isDreamStatsLine(l) {
 			continue
 		}
 		if isDreamStructuredLine(l) || hasDreamExplicitAttentionPrefix(l) {
@@ -758,7 +773,7 @@ func (sp *Super) evalMorningBriefGate(now time.Time, prevTriggeredAt time.Time) 
 	var summary []string
 
 	// (a) Open tasks and near-24h completed tasks.
-	openFiles := listNonEmptyMarkdown(filepath.Join(sp.memDir(), "tasks"))
+	openFiles := listOpenTaskMarkdown(filepath.Join(sp.memDir(), "tasks"))
 	if len(openFiles) > 0 {
 		names := make([]string, 0, len(openFiles))
 		for _, f := range openFiles {
@@ -920,7 +935,7 @@ func (sp *Super) evalWeeklyReviewGate(now time.Time) routineSignal {
 		summary = append(summary, fmt.Sprintf("近 7 天完工归档（%d 项）：%s", len(names), joinClipNames(names, 8)))
 	}
 
-	openFiles := listNonEmptyMarkdown(filepath.Join(sp.memDir(), "tasks"))
+	openFiles := listOpenTaskMarkdown(filepath.Join(sp.memDir(), "tasks"))
 	var hanging []datedFile
 	for _, f := range openFiles {
 		if !f.Mod.After(staleCutoff) {
@@ -977,7 +992,7 @@ func (sp *Super) evalStaleFollowGate(now time.Time) routineSignal {
 		summary = append(summary, fmt.Sprintf("超 24h 待拍板/待确认（%d 项）：%s", len(stalePending), strings.Join(parts, "；")))
 	}
 
-	openFiles := listNonEmptyMarkdown(filepath.Join(sp.memDir(), "tasks"))
+	openFiles := listOpenTaskMarkdown(filepath.Join(sp.memDir(), "tasks"))
 	var staleTasks []datedFile
 	for _, f := range openFiles {
 		if !f.Mod.After(taskCutoff) {
@@ -1115,7 +1130,7 @@ func (sp *Super) evalProactiveCheckinGate(now time.Time, cfg *RoutineConfig, pre
 
 	// (2) Inspect memory/tasks/ for idle open tasks (>=24h) and recent completions.
 	idleCutoff := now.Add(-24 * time.Hour)
-	openFiles := listNonEmptyMarkdown(filepath.Join(sp.memDir(), "tasks"))
+	openFiles := listOpenTaskMarkdown(filepath.Join(sp.memDir(), "tasks"))
 	var idleTasks []datedFile
 	for _, f := range openFiles {
 		if !f.Mod.After(idleCutoff) {

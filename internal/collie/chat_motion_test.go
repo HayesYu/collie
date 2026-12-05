@@ -54,13 +54,13 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.includes(".msg.assistant ul:not([class]),\n.msg.assistant ol:not([class]) {\n  list-style: none;\n  padding-left: 0;\n}"), name + ": plain assistant lists must move markers inside <li> via list-style: none");
   assert.ok(src.includes(".msg.assistant ul:not([class]) > li::before") && src.includes(".msg.assistant ul:not([class]) ul:not([class]) > li::before"), name + ": unordered and nested lists must render inner ::before bullets inside <li>");
   assert.ok(src.includes("counter-reset: cm-ol var(--ol-start, 0);") && src.includes(".msg.assistant ol:not([class]) > li::before") && src.includes('content: counter(cm-ol) ".";'), name + ": ordered lists must render inner ::before counters compatible with start attribute and nesting");
-  // Waiting row (.working-row.say): 0-displacement Ink Feather on .wk-wrap decoupled from .wk-t background-clip:text shimmer
+  // Waiting row (.working-row.say): 0-displacement Ink Feather entrance on .wk-wrap, pure-opacity phrase swap decoupled from .wk-t shimmer
   const wkInKf = src.match(/@keyframes cm-wk-in\s*\{[\s\S]*?\n\}/)?.[0] || "";
   const wkSwapKf = src.match(/@keyframes cm-wk-swap\s*\{[\s\S]*?\n\}/)?.[0] || "";
   assert.ok(wkInKf.includes("mask-position") && !wkInKf.includes("transform"), name + ": cm-wk-in must use 0-displacement feathered reveal");
-  assert.ok(wkSwapKf.includes("mask-position") && !wkSwapKf.includes("transform"), name + ": cm-wk-swap must use 0-displacement feathered swap");
+  assert.ok(wkSwapKf.includes("opacity: 0") && wkSwapKf.includes("opacity: 1") && !wkSwapKf.includes("transform") && !wkSwapKf.includes("mask-position"), name + ": cm-wk-swap must use pure 0-displacement opacity fade");
   assert.ok(src.includes(".working-row.say[data-entering=\"1\"] > .wk-wrap {\n    animation: cm-wk-in 500ms var(--ease-ink) both;\n  }"), name + ": waiting row entrance must use 500ms Ink Feather on .wk-wrap");
-  assert.ok(src.includes(".working-row.say.working .wk-wrap.is-swap {\n    animation: cm-wk-swap 480ms var(--ease-ink) both;\n  }"), name + ": waiting row phrase swap must use 480ms Ink Feather on .wk-wrap");
+  assert.ok(src.includes(".working-row.say.working .wk-wrap.is-swap {\n    animation: cm-wk-swap 240ms ease-out both;\n  }") && src.includes(".working-row.say.working .wk-wrap.is-swap-out { opacity: 0; }"), name + ": waiting row phrase swap must use pure-opacity crossfade on .wk-wrap");
 }
 assert.ok(appSrc.includes("function captureOptCollapseFlip(") && appSrc.includes("function playOptCollapseFlips("), "web/app.js must implement mid-stream option-collapse GPU FLIP helpers");
 assert.ok(demoAppSrc.includes("function captureOptCollapseFlip(") && demoAppSrc.includes("function playOptCollapseFlips("), "docs/demo/app.js must stay in sync with option-collapse GPU FLIP helpers");
@@ -125,7 +125,11 @@ class DomNode {
     this.nodeType = tag === "#fragment" ? 11 : 1;
     this.tagName = String(tag).toUpperCase();
     this.childNodes = [];
-    this.parentNode = null;
+    Object.defineProperties(this, {
+      parentNode: { value: null, writable: true, configurable: true, enumerable: false },
+      _collieNodes: { value: null, writable: true, configurable: true, enumerable: false },
+    });
+    this[Symbol.for("nodejs.util.inspect.custom")] = () => "<DomNode " + (this.tagName || "") + "#" + (this.id || "") + "." + (this.className || "") + ">";
     this._attrs = new Map();
     this._listeners = new Map();
     this._classes = new Set();
@@ -539,8 +543,28 @@ i18nWin.window = i18nWin;
 i18nWin.globalThis = i18nWin;
 vm.runInNewContext(i18nSrc, i18nWin);
 
+const timerQueue = [];
 const ctx = vm.createContext({
-  console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+  console,
+  setTimeout: (fn, ms = 0, ...args) => {
+    const rec = { fn: () => fn(...args), ms, cancelled: false, raw: 0 };
+    rec.raw = setTimeout(() => {
+      if (rec.cancelled) return;
+      rec.cancelled = true;
+      rec.fn();
+    }, ms);
+    timerQueue.push(rec);
+    return rec;
+  },
+  clearTimeout: (id) => {
+    if (id && typeof id === "object") {
+      id.cancelled = true;
+      clearTimeout(id.raw);
+    } else {
+      clearTimeout(id);
+    }
+  },
+  setInterval: () => 0, clearInterval: () => {},
   CollieI18n: {
     getLang: () => mockLang,
     locale: () => (mockLang === "en" ? "en-US" : "zh-CN"),
@@ -929,56 +953,126 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.equal(scroller.scrollTop, parkedTop, "subsequent SSE tick must not yank tall reply away from top");
   mockRectOverride = null;
 
-  // 18) P1 Semantic micro-status row (#super-working): bilingual, Collie-subject copy, in-place .wk-t swap,
-  //     active only on chat turns, immediately cleared on reply/idle
+  // 18) Playful shuffle-bag rotating thinking copy (#super-working): 40 unique bilingual zh/en phrases,
+  //     full-cycle non-repeating Fisher-Yates rotation every ~3.5s with pure-opacity transition,
+  //     retrying override preserved, background turns silent, instant hide on idle.
   const wkEl = getEl("#super-working");
+  const zhWkKeys = Object.keys(i18nWin.CollieI18n.D.zh).filter((k) => k.startsWith("collie.banner.wk."));
+  const enWkKeys = Object.keys(i18nWin.CollieI18n.D.en).filter((k) => k.startsWith("collie.banner.wk."));
+  assert.equal(zhWkKeys.length, 40, "expected 40 Chinese thinking phrases");
+  assert.equal(enWkKeys.length, 40, "expected 40 English thinking phrases");
+  const zhQuips = new Set();
+  const enQuips = new Set();
+  for (let i = 0; i < 40; i++) {
+    const k = "collie.banner.wk." + i;
+    const zh = i18nWin.CollieI18n.D.zh[k];
+    const en = i18nWin.CollieI18n.D.en[k];
+    assert.ok(zh && zh.endsWith("…"), "zh thinking phrase must end with ellipsis: " + k);
+    assert.ok(en && en.endsWith("…"), "en thinking phrase must end with ellipsis: " + k);
+    const zhBodyLen = [...zh.slice(0, -1)].length;
+    assert.ok(zhBodyLen >= 4 && zhBodyLen <= 7, "zh thinking phrase length must be 4-7 chars: " + zh);
+    assert.ok(!zhQuips.has(zh), "duplicate zh thinking phrase: " + zh);
+    assert.ok(!enQuips.has(en), "duplicate en thinking phrase: " + en);
+    zhQuips.add(zh);
+    enQuips.add(en);
+  }
+  assert.equal(zhQuips.has("整理回复…"), false, "boring '整理回复…' copy must be removed");
+  assert.equal(enQuips.has("Drafting reply…"), false, "boring 'Drafting reply…' copy must be removed");
   mockLang = "zh";
-  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "memory" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
   M.renderSuper({ immediate: true });
   assert.equal(wkEl.hidden, false, "active chat turn shows #super-working");
-  assert.equal(wkEl.textContent, "Collie 在翻小本本…", "Chinese memory micro-status must keep concise Collie subject copy");
+  const firstZh = wkEl.textContent;
+  assert.ok(zhQuips.has(firstZh), "Chinese working copy must come from playful quip set, got: " + firstZh);
   assert.equal(wkEl.getAttribute("role"), "status", "#super-working must expose ARIA status role");
   const avatarNodeBefore = wkEl.querySelector(".avatar");
-  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "progress" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  // Subsequent SSE tick on same turn must keep current phrase steady (no flicker on every SSE push)
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
   M.renderSuper({ immediate: true });
-  assert.equal(wkEl.textContent, "Collie 在当监工…", "Chinese progress micro-status updates cleanly");
-  assert.strictEqual(wkEl.querySelector(".avatar"), avatarNodeBefore, "micro-status text swap must update .wk-t in place without recreating avatar DOM");
+  assert.equal(wkEl.textContent, firstZh, "SSE re-render mid-turn must not randomly jump thinking copy");
+  // Trigger scheduled 3.5s rotation: verify non-repeating swap and pure-opacity .is-swap-out -> .wk-t update in place
+  const stepRotation = () => {
+    const rotTimers = timerQueue.filter((t) => !t.cancelled && t.ms === 3500);
+    assert.ok(rotTimers.length >= 1, "active working chat turn must schedule 3.5s rotation timer");
+    const rotT = rotTimers[rotTimers.length - 1];
+    rotT.cancelled = true;
+    clearTimeout(rotT.raw);
+    rotT.fn();
+    const fadeTimers = timerQueue.filter((t) => !t.cancelled && t.ms === 160);
+    assert.ok(fadeTimers.length >= 1, "rotation fade-out must schedule 160ms text swap timer");
+    const fadeT = fadeTimers[fadeTimers.length - 1];
+    fadeT.cancelled = true;
+    clearTimeout(fadeT.raw);
+    fadeT.fn();
+    return wkEl.textContent;
+  };
+  const rotTimers = timerQueue.filter((t) => !t.cancelled && t.ms === 3500);
+  assert.ok(rotTimers.length >= 1, "active working chat turn must schedule 3.5s rotation timer");
+  const rotT = rotTimers[rotTimers.length - 1];
+  rotT.cancelled = true;
+  clearTimeout(rotT.raw);
+  rotT.fn();
   const wkWrapEl = wkEl.querySelector(".wk-wrap");
-  assert.ok(wkWrapEl && wkWrapEl.classList.contains("is-swap"), "phrase swap must animate outer .wk-wrap (decoupled from .wk-t shimmer)");
-  assert.equal(wkEl.querySelector(".wk-t").classList.contains("is-swap"), false, ".wk-t must stay free of mask-based is-swap to avoid iOS Safari background-clip:text collision");
-  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "reading" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
-  M.renderSuper({ immediate: true });
-  assert.equal(wkEl.textContent, "Collie 在啃资料…", "Chinese reading micro-status renders cleanly");
-  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "dispatch" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
-  M.renderSuper({ immediate: true });
-  assert.equal(wkEl.textContent, "Collie 在摇人干活…", "Chinese dispatch micro-status renders cleanly");
-  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "replying" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
-  M.renderSuper({ immediate: true });
-  assert.equal(wkEl.textContent, "Collie 在输入中…", "Chinese replying micro-status renders cleanly");
-  mockLang = "en";
-  for (const [act, want] of [
-    ["memory", "Collie is flipping through notes…"],
-    ["progress", "Collie is checking on the crew…"],
-    ["reading", "Collie is digging into details…"],
-    ["dispatch", "Collie is rounding up help…"],
-    ["replying", "Collie is typing…"],
-  ]) {
-    M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: act }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
-    M.renderSuper({ immediate: true });
-    assert.equal(wkEl.textContent, want, "English " + act + " micro-status must match approved copy");
+  assert.ok(wkWrapEl && wkWrapEl.classList.contains("is-swap-out"), "rotation must fade out outer .wk-wrap with pure opacity .is-swap-out");
+  assert.equal(wkEl.querySelector(".wk-t").classList.contains("is-swap"), false, ".wk-t must stay free of swap classes");
+  const fadeTimers = timerQueue.filter((t) => !t.cancelled && t.ms === 160);
+  assert.ok(fadeTimers.length >= 1, "rotation fade-out must schedule 160ms text swap timer");
+  const fadeT = fadeTimers[fadeTimers.length - 1];
+  fadeT.cancelled = true;
+  clearTimeout(fadeT.raw);
+  fadeT.fn();
+  const secondZh = wkEl.textContent;
+  assert.ok(zhQuips.has(secondZh), "rotated Chinese copy must belong to quip set, got: " + secondZh);
+  assert.notEqual(secondZh, firstZh, "rotation must never repeat the same phrase consecutively");
+  assert.equal(wkWrapEl.classList.contains("is-swap-out"), false, "fade-in removes .is-swap-out after swapping text");
+  assert.strictEqual(wkEl.querySelector(".avatar"), avatarNodeBefore, "rotation must update .wk-t in place without recreating avatar DOM");
+  // Exhaust the rest of the 40-phrase shuffled deck: every phrase appears once with zero repeats,
+  // and crossing the reshuffle boundary (40 -> 41) never repeats the previous phrase.
+  const seenDeck = new Set([firstZh, secondZh]);
+  let lastZh = secondZh;
+  for (let step = 2; step < 40; step++) {
+    const nextZh = stepRotation();
+    assert.ok(zhQuips.has(nextZh), "step " + step + " must belong to quip set, got: " + nextZh);
+    assert.equal(seenDeck.has(nextZh), false, "shuffle deck must not repeat phrase before completing all 40: " + nextZh);
+    seenDeck.add(nextZh);
+    lastZh = nextZh;
   }
+  assert.equal(seenDeck.size, 40, "full shuffle deck must cover all 40 unique phrases");
+  const postRefillZh = stepRotation();
+  assert.ok(zhQuips.has(postRefillZh), "post-refill phrase must belong to quip set");
+  assert.notEqual(postRefillZh, lastZh, "reshuffled deck must never immediately repeat the last phrase of the previous deck");
+  // Bilingual switch reflects the current quip in English cleanly
+  mockLang = "en";
+  M.renderSuper({ immediate: true });
+  assert.ok(enQuips.has(wkEl.textContent), "English working copy must match bilingual quip set, got: " + wkEl.textContent);
+  // Genuine retrying activity overrides playful copy in both languages
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "retrying" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.textContent, "Collie is retrying…", "English retrying status must remain explicit");
   mockLang = "zh";
-  // Background turn must stay completely silent even if activity field were set
-  M.setSup({ router: { status: "working", alive: true, turn_kind: "background", activity: "memory" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
   M.renderSuper({ immediate: true });
-  assert.equal(wkEl.hidden, true, "background turn must never show #super-working micro-status");
-  // Idle hides immediately
-  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat", activity: "dispatch" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  assert.equal(wkEl.textContent, "Collie 正在重试…", "Chinese retrying status must remain explicit");
+  assert.ok(wkWrapEl && wkWrapEl.classList.contains("is-swap"), "immediate swap must animate outer .wk-wrap with pure opacity .is-swap");
+  // Background turn stays completely silent
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "background" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
   M.renderSuper({ immediate: true });
-  assert.equal(wkEl.textContent, "Collie 在摇人干活…", "dispatch micro-status renders cleanly");
+  assert.equal(wkEl.hidden, true, "background turn must never show #super-working");
+  // Idle hides immediately and clears rotation timer; next turn starts on a fresh unseen phrase
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.hidden, false, "re-entering chat turn shows #super-working");
+  const turnStartA = wkEl.textContent;
+  assert.notEqual(turnStartA, postRefillZh, "new chat turn must advance to a fresh phrase");
   M.setSup({ router: { status: "idle", alive: true }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
   M.renderSuper({ immediate: true });
   assert.equal(wkEl.hidden, true, "idle router immediately hides #super-working");
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat" }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.hidden, false, "subsequent chat turn shows #super-working");
+  assert.notEqual(wkEl.textContent, turnStartA, "consecutive turns must not open with the same phrase");
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries17, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true });
+  assert.equal(wkEl.hidden, true, "idle router hides #super-working after second turn");
 
   // 19) Mid-stream option collapse -> Pure GPU FLIP follow-up for visible siblings below
   const e400 = mkEntry(400, "collie", "这版对外说明你更倾向哪种语气？", { options: ["克制简洁版", "补背景铺垫版", "更口语化一版"] });

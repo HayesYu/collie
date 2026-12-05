@@ -548,6 +548,7 @@ const BRIEF_WRAPPED = BRIEF_BODY + '\n\nLocal collaboration notes for worker "wk
           { kind: "assistant", turn_id: "t-256", phase: "final", text: "已定位并验证完毕。" },
         ],
       });
+      H.flushRAF(1);
       const fold = th.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
       assert.ok(fold, label + "/" + worker + ": 任务背景 rendered");
       assert.equal(H.T.findEarlierRow(th), null, label + "/" + worker + ": MUST NOT render height-occupying .earlier-row above 任务背景");
@@ -612,6 +613,7 @@ const BRIEF_WRAPPED = BRIEF_BODY + '\n\nLocal collaboration notes for worker "wk
     const es = H.openedES[H.openedES.length - 1];
     es.emit("meta", { kind: "claude", status: "starting", structured: true });
     es.emit("patch", { base: 0, from: 0, msgs: [{ kind: "user", turn_id: "b1", text: BRIEF_WRAPPED }] });
+    H.flushRAF(1);
     assert.equal(th.classList.contains("is-content-reveal"), false, label + ": [user]-only patch over existing startup 任务背景 skips redundant reveal blink");
     assert.equal(th.querySelector('.msg.user.is-task-fold[data-initial-task="1"]').getBoundingClientRect().top, topBeforeLive, label + ": 0px shift on [user]-only patch");
     H.T.closeWorkerDrawer({ immediate: true });
@@ -651,6 +653,7 @@ const BRIEF_WRAPPED = BRIEF_BODY + '\n\nLocal collaboration notes for worker "wk
     const esA1 = H.openedES[H.openedES.length - 1];
     esA1.emit("meta", { kind: "claude", status: "working", structured: true });
     esA1.emit("patch", { base: 0, from: 0, earlier: 1200, msgs: longMidMsgs });
+    H.flushRAF(1);
     assert.equal(H.T.wdHistoryEarlier.get("p:w3:p1"), 1200, "live pane earlier cursor cached on showPane");
 
     // Switch to wk-b, then warm-reopen wk-a from threadCache
@@ -669,6 +672,7 @@ const BRIEF_WRAPPED = BRIEF_BODY + '\n\nLocal collaboration notes for worker "wk
     const topBeforePatch = cachedFirstTurn.getBoundingClientRect().top;
     esA2.emit("meta", { kind: "claude", status: "working", structured: true });
     esA2.emit("patch", { base: 0, from: 0, earlier: 1200, msgs: longMidMsgs });
+    H.flushRAF(1);
     assert.equal(H.T.getThreadTurnNodes(th)[0], cachedFirstTurn, "identical SSE patch preserves cached DOM node");
     assert.equal(cachedFirstTurn.getBoundingClientRect().top, topBeforePatch, "0.0px vertical shift on warm SSE patch");
 
@@ -682,6 +686,7 @@ const BRIEF_WRAPPED = BRIEF_BODY + '\n\nLocal collaboration notes for worker "wk
     const midNode = H.T.getThreadTurnNodes(th)[3];
     const midTopBefore = midNode.getBoundingClientRect().top;
     esA3.emit("patch", { base: 0, from: 0, earlier: 2400, msgs: longMidMsgs });
+    H.flushRAF(1);
     assert.ok(H.T.findEarlierRow(th), "late earlier=2400 mounts .earlier-row");
     assert.equal(midNode.getBoundingClientRect().top, midTopBefore, "syncEarlierRowPreservingScroll keeps 0.0px vertical shift when .earlier-row inserts");
     H.T.closeWorkerDrawer({ immediate: true });
@@ -718,6 +723,7 @@ const BRIEF_WRAPPED = BRIEF_BODY + '\n\nLocal collaboration notes for worker "wk
         { kind: "assistant", turn_id: "t-0", phase: "final", text: "短总结。" },
       ],
     });
+    H.flushRAF(1);
     // Trigger scheduleAutoLoadEarlier setTimeout(0)
     H.advance(10);
     assert.ok(resolveFastEarlier, "auto-load fired for short mid-session tail");
@@ -758,6 +764,7 @@ const BRIEF_WRAPPED = BRIEF_BODY + '\n\nLocal collaboration notes for worker "wk
       base: 0, from: 0, earlier: 8000,
       msgs: [{ kind: "assistant", turn_id: "t-0", phase: "final", text: "短总结2。" }],
     });
+    H.flushRAF(1);
     H.advance(10);
     assert.ok(resolveSlowEarlier, "slow auto-load fired");
     H.advance(140); // t=150ms < 200ms

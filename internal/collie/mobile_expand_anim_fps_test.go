@@ -88,8 +88,20 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(src.includes(".notepane .np-fold,\n  .notepane.is-expanded .np-fold { display: block;"), name + " mobile/tablet notebook must flatten .np-fold to display: block");
   assert.ok(src.includes(".rv-head, .set-save-state { backdrop-filter: none; -webkit-backdrop-filter: none; }"), name + " mobile must disable backdrop-filter on .rv-head and .set-save-state");
 
-  // 1h) Never add content-visibility: auto to #super-thread (scroll anchor stability red line)
-  assert.ok(!/#super-thread[^{]*\{[^}]*content-visibility:\s*auto/.test(src), name + " must never apply content-visibility: auto to #super-thread");
+  // 1h) Any content-visibility: auto on #super-thread and #td-list must explicitly exclude
+  // Safari/WebKit (even iPadOS 26 Safari which supports overflow-anchor: auto), skip the
+  // bottom initial fold (n+25), exclude .is-layout-parked, and pair with contain-intrinsic-size.
+  assert.ok(
+    src.includes("@supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first))")
+      && src.includes("#super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked)")
+      && src.includes("contain-intrinsic-size: auto none auto 7rem;"),
+    name + " #super-thread content-visibility: auto must exclude WebKit, be overflow-anchor-gated, skip bottom fold, and exclude .is-layout-parked",
+  );
+  assert.ok(
+    src.includes("@supports (content-visibility: auto) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {\n  #td-list > .td-node:nth-last-child(n+31),")
+      && src.includes("@supports (content-visibility: auto) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {\n    #td-list > .td-node:nth-last-child(n+6) {"),
+    name + " #td-list content-visibility: auto must explicitly exclude Safari/WebKit",
+  );
 
   // 1i) Desktop / iPad landscape docked drawer zero-twitch contract (#t15047):
   // .md-table-vp.is-scrollable MUST NOT alter column geometry (max-width / white-space / width / padding),

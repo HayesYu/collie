@@ -30,24 +30,28 @@ import (
 )
 
 const (
-	localPluginMaxManifestBytes   = 64 * 1024
-	localPluginMaxLogBytes        = 64 * 1024
-	localPluginDefaultLogLines    = 120
-	localPluginMaxLogLines        = 500
-	localPluginStatusTimeout      = 5 * time.Second
-	localPluginActionTimeout      = 20 * time.Second
-	localPluginLogsTimeout        = 10 * time.Second
-	localPluginInstallTimeout     = 120 * time.Second
-	localPluginBatchUpdateTimeout = 5 * time.Minute
-	localPluginProbeCacheTTL      = 45 * time.Second
-	localPluginPreviewTTL         = 5 * time.Minute
-	localPluginProbeConcurrency   = 8
-	localPluginMaxCmdArgs         = 64
-	localPluginMaxCmdArgLen       = 1024
-	localPluginMaxWebURLLen       = 2048
-	localPluginMaxPackCount       = 32
-	localPluginMaxSchemaVersion   = 2
-	localPluginBinProbeTimeout    = 3 * time.Second
+	localPluginMaxManifestBytes    = 64 * 1024
+	localPluginMaxLogBytes         = 64 * 1024
+	localPluginDefaultLogLines     = 120
+	localPluginMaxLogLines         = 500
+	localPluginStatusTimeout       = 5 * time.Second
+	localPluginMaxStatusTimeoutSec = 15
+	localPluginStatusMaxTimeout    = localPluginMaxStatusTimeoutSec * time.Second
+	localPluginSWRTimeoutThreshold = 2
+	localPluginForceRetryBackoff   = 150 * time.Millisecond
+	localPluginActionTimeout       = 20 * time.Second
+	localPluginLogsTimeout         = 10 * time.Second
+	localPluginInstallTimeout      = 120 * time.Second
+	localPluginBatchUpdateTimeout  = 5 * time.Minute
+	localPluginProbeCacheTTL       = 45 * time.Second
+	localPluginPreviewTTL          = 5 * time.Minute
+	localPluginProbeConcurrency    = 8
+	localPluginMaxCmdArgs          = 64
+	localPluginMaxCmdArgLen        = 1024
+	localPluginMaxWebURLLen        = 2048
+	localPluginMaxPackCount        = 32
+	localPluginMaxSchemaVersion    = 2
+	localPluginBinProbeTimeout     = 3 * time.Second
 )
 
 var (
@@ -163,39 +167,43 @@ type LocalPluginPermissions struct {
 
 // LocalPluginManifest is the declarative schema loaded from ~/.collie/plugins/<id>/plugin.json.
 type LocalPluginManifest struct {
-	SchemaVersion    int                                     `json:"schema_version,omitempty"` // 0/1 = v1 (default), 2 = v2
-	ID               string                                  `json:"id"`
-	Name             string                                  `json:"name"`
-	Subtitle         string                                  `json:"subtitle,omitempty"`
-	Description      string                                  `json:"description"`
-	Kind             string                                  `json:"kind"` // "service" | "provider" | "bridge"
-	Version          string                                  `json:"version"`
-	MinCollieVersion string                                  `json:"min_collie_version,omitempty"`
-	Icon             string                                  `json:"icon,omitempty"`
-	Author           string                                  `json:"author,omitempty"`
-	License          string                                  `json:"license,omitempty"`
-	Repository       string                                  `json:"repository,omitempty"`
-	WebURL           string                                  `json:"web_url,omitempty"`
-	Keywords         []string                                `json:"keywords,omitempty"`
-	Requires         *LocalPluginRequires                    `json:"requires,omitempty"`
-	Permissions      *LocalPluginPermissions                 `json:"permissions,omitempty"`
-	Manager          string                                  `json:"manager,omitempty"`
-	StatusCmd        []string                                `json:"status_cmd,omitempty"`
-	StartCmd         []string                                `json:"start_cmd,omitempty"`
-	StopCmd          []string                                `json:"stop_cmd,omitempty"`
-	RestartCmd       []string                                `json:"restart_cmd,omitempty"`
-	DoctorCmd        []string                                `json:"doctor_cmd,omitempty"`
-	Platforms        map[string]*LocalPluginPlatformOverride `json:"platforms,omitempty"`
-	Logs             *LocalPluginLogsSpec                    `json:"logs,omitempty"`
-	ConfigFile       string                                  `json:"config_file,omitempty"`
-	ConfigSchema     []LocalPluginField                      `json:"config_schema,omitempty"`
-	ProviderFile     string                                  `json:"provider_file,omitempty"`
-	Provider         *CLIProviderSpec                        `json:"provider,omitempty"`
-	AgentFile        string                                  `json:"agent_file,omitempty"`
-	Agent            *AgentPluginSpec                        `json:"agent,omitempty"`
-	InstallCmd       []string                                `json:"install_cmd,omitempty"`
-	UpdateCmd        []string                                `json:"update_cmd,omitempty"`
-	UninstallCmd     []string                                `json:"uninstall_cmd,omitempty"`
+	SchemaVersion     int                                     `json:"schema_version,omitempty"` // 0/1 = v1 (default), 2 = v2
+	ID                string                                  `json:"id"`
+	Name              string                                  `json:"name"`
+	Subtitle          string                                  `json:"subtitle,omitempty"`
+	Description       string                                  `json:"description"`
+	Kind              string                                  `json:"kind"` // "service" | "provider" | "bridge"
+	Version           string                                  `json:"version"`
+	MinCollieVersion  string                                  `json:"min_collie_version,omitempty"`
+	Icon              string                                  `json:"icon,omitempty"`
+	Author            string                                  `json:"author,omitempty"`
+	License           string                                  `json:"license,omitempty"`
+	Repository        string                                  `json:"repository,omitempty"`
+	WebURL            string                                  `json:"web_url,omitempty"`
+	Keywords          []string                                `json:"keywords,omitempty"`
+	Requires          *LocalPluginRequires                    `json:"requires,omitempty"`
+	Permissions       *LocalPluginPermissions                 `json:"permissions,omitempty"`
+	Manager           string                                  `json:"manager,omitempty"`
+	StatusCmd         []string                                `json:"status_cmd,omitempty"`
+	StatusTimeoutSec  int                                     `json:"status_timeout_sec,omitempty"`
+	StartCmd          []string                                `json:"start_cmd,omitempty"`
+	StopCmd           []string                                `json:"stop_cmd,omitempty"`
+	RestartCmd        []string                                `json:"restart_cmd,omitempty"`
+	DoctorCmd         []string                                `json:"doctor_cmd,omitempty"`
+	Platforms         map[string]*LocalPluginPlatformOverride `json:"platforms,omitempty"`
+	Logs              *LocalPluginLogsSpec                    `json:"logs,omitempty"`
+	ConfigFile        string                                  `json:"config_file,omitempty"`
+	ConfigSchema      []LocalPluginField                      `json:"config_schema,omitempty"`
+	ProviderFile      string                                  `json:"provider_file,omitempty"`
+	Provider          *CLIProviderSpec                        `json:"provider,omitempty"`
+	AgentFile         string                                  `json:"agent_file,omitempty"`
+	Agent             *AgentPluginSpec                        `json:"agent,omitempty"`
+	QuotaKind         string                                  `json:"quota_kind,omitempty"`
+	ContextWindow     int                                     `json:"context_window,omitempty"`
+	AutoCompactWindow int                                     `json:"auto_compact_window,omitempty"`
+	InstallCmd        []string                                `json:"install_cmd,omitempty"`
+	UpdateCmd         []string                                `json:"update_cmd,omitempty"`
+	UninstallCmd      []string                                `json:"uninstall_cmd,omitempty"`
 }
 
 // LocalPluginMeta is written by Hub to ~/.collie/plugins/<id>/.meta.json.
@@ -513,23 +521,31 @@ type discoveredLocalPlugin struct {
 }
 
 type cachedPluginProbe struct {
-	at        time.Time
-	state     string
-	rawState  string
-	enabled   bool
-	summary   string
-	errMsg    string
-	pid       int
-	uptimeSec int64
-	version   string
-	webURL    string
-	timedOut  bool
-	quota     *PluginQuotaPayload
+	at                  time.Time
+	state               string
+	rawState            string
+	enabled             bool
+	summary             string
+	errMsg              string
+	pid                 int
+	uptimeSec           int64
+	version             string
+	webURL              string
+	timedOut            bool
+	hasExplicitErrJSON  bool
+	consecutiveTimeouts int
+	agentKind           string
+	quotaKind           string
+	quotaAgentKinds     []string
+	quota               *PluginQuotaPayload
+	contextWindow       int
+	autoCompactWindow   int
 }
 
 type pluginProbeFlight struct {
 	done   chan struct{}
 	forced bool
+	swr    bool
 	res    cachedPluginProbe
 }
 
@@ -596,21 +612,22 @@ type LocalPluginManager struct {
 	integrations *IntegrationManager
 	onChange     func()
 
-	mu             sync.Mutex
-	pluginLocks    map[string]*sync.Mutex
-	probeCache     map[string]cachedPluginProbe
-	probeFlights   map[string]*pluginProbeFlight
-	probeGen       map[string]uint64
-	globalProbeGen uint64
-	probeTTL       time.Duration
-	probeSem       chan struct{}
-	bgCtx          context.Context
-	bgCancel       context.CancelFunc
-	bgWG           sync.WaitGroup
-	previews       map[string]*pendingPluginPreview
-	batchPreviews  map[string]*pendingBatchUpdatePreview
-	lastSummary    LocalPluginsSummary
-	hasSummary     bool
+	mu                sync.Mutex
+	pluginLocks       map[string]*sync.Mutex
+	probeCache        map[string]cachedPluginProbe
+	probeFlights      map[string]*pluginProbeFlight
+	probeGen          map[string]uint64
+	globalProbeGen    uint64
+	probeTTL          time.Duration
+	probeRetryBackoff time.Duration
+	probeSem          chan struct{}
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	bgWG              sync.WaitGroup
+	previews          map[string]*pendingPluginPreview
+	batchPreviews     map[string]*pendingBatchUpdatePreview
+	lastSummary       LocalPluginsSummary
+	hasSummary        bool
 
 	// Optional per-manager overrides for deterministic unit tests.
 	runGitFn   func(ctx context.Context, cwd string, args ...string) (string, error)
@@ -672,6 +689,19 @@ func (m *LocalPluginManager) effectiveProbeTTL() time.Duration {
 	return localPluginProbeCacheTTL
 }
 
+func (m *LocalPluginManager) effectiveForceRetryBackoff() time.Duration {
+	m.mu.Lock()
+	d := m.probeRetryBackoff
+	m.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	if d < 0 {
+		return 0
+	}
+	return localPluginForceRetryBackoff
+}
+
 func (m *LocalPluginManager) backgroundCtxLocked() context.Context {
 	if m.bgCtx != nil {
 		return m.bgCtx
@@ -706,7 +736,7 @@ func (m *LocalPluginManager) StartWarmup(ctx context.Context) {
 	m.bgWG.Add(1)
 	go func() {
 		defer m.bgWG.Done()
-		warmCtx, warmCancel := context.WithTimeout(bgCtx, 20*time.Second)
+		warmCtx, warmCancel := context.WithTimeout(bgCtx, localPluginStatusMaxTimeout+10*time.Second)
 		defer warmCancel()
 		m.List(warmCtx, false)
 	}()
@@ -1155,6 +1185,19 @@ func validateLocalPluginManifest(mf *LocalPluginManifest, expectedID string) err
 		mf.Icon = defaultIconForKind(mf.Kind)
 	}
 
+	if mf.StatusTimeoutSec < 0 {
+		mf.StatusTimeoutSec = 0
+	} else if mf.StatusTimeoutSec > localPluginMaxStatusTimeoutSec {
+		mf.StatusTimeoutSec = localPluginMaxStatusTimeoutSec
+	}
+	mf.QuotaKind = normalizeOptionalQuotaKind(mf.QuotaKind)
+	if err := validateOptionalQuotaKind(mf.QuotaKind); err != nil {
+		return err
+	}
+	if err := validateOptionalContextWindows(mf.ContextWindow, mf.AutoCompactWindow); err != nil {
+		return err
+	}
+
 	for _, pair := range []struct {
 		name string
 		argv []string
@@ -1335,6 +1378,17 @@ func isWithinDir(target, root string) bool {
 }
 
 // ---------------------------------------------------------------- Effective manifest helpers
+
+func effectiveStatusTimeout(mf *LocalPluginManifest) time.Duration {
+	if mf == nil || mf.StatusTimeoutSec <= 0 {
+		return localPluginStatusTimeout
+	}
+	sec := mf.StatusTimeoutSec
+	if sec > localPluginMaxStatusTimeoutSec {
+		sec = localPluginMaxStatusTimeoutSec
+	}
+	return time.Duration(sec) * time.Second
+}
 
 func (m *LocalPluginManager) effectiveCommands(mf *LocalPluginManifest) (status, start, stop, restart []string, logs *LocalPluginLogsSpec) {
 	status = mf.StatusCmd
@@ -1978,27 +2032,62 @@ type PluginQuotaPool struct {
 // `status_cmd` may include in its stdout JSON so Collie can surface subscription
 // or gateway quota limits uniformly in `/api/quota`.
 type PluginQuotaPayload struct {
-	Kind      string              `json:"kind,omitempty"`
-	Name      string              `json:"name,omitempty"`
-	Status    string              `json:"status,omitempty"` // "ok" | "degraded" | "optin" | "external" | "error"
-	Plan      string              `json:"plan,omitempty"`
-	Note      string              `json:"note,omitempty"`
-	LinkText  string              `json:"link_text,omitempty"`
-	LinkURL   string              `json:"link_url,omitempty"`
-	UpdatedAt string              `json:"updated_at,omitempty"`
-	Pools     []PluginQuotaPool   `json:"pools,omitempty"`
-	Windows   []PluginQuotaWindow `json:"windows,omitempty"` // shorthand default pool
+	Kind       string              `json:"kind,omitempty"`
+	Name       string              `json:"name,omitempty"`
+	Status     string              `json:"status,omitempty"` // "ok" | "degraded" | "optin" | "external" | "error"
+	Plan       string              `json:"plan,omitempty"`
+	Note       string              `json:"note,omitempty"`
+	LinkText   string              `json:"link_text,omitempty"`
+	LinkURL    string              `json:"link_url,omitempty"`
+	UpdatedAt  string              `json:"updated_at,omitempty"`
+	AgentKinds []string            `json:"agent_kinds,omitempty"`
+	Pools      []PluginQuotaPool   `json:"pools,omitempty"`
+	Windows    []PluginQuotaWindow `json:"windows,omitempty"` // shorthand default pool
+}
+
+type statusCmdLaunchJSON struct {
+	ContextWindow          int               `json:"context_window,omitempty"`
+	ContextWindowCamel     int               `json:"contextWindow,omitempty"`
+	AutoCompactWindow      int               `json:"auto_compact_window,omitempty"`
+	AutoCompactWindowCamel int               `json:"autoCompactWindow,omitempty"`
+	Env                    map[string]string `json:"env,omitempty"`
 }
 
 type statusCmdJSON struct {
-	State     string              `json:"state"`
-	Summary   string              `json:"summary"`
-	PID       int                 `json:"pid"`
-	UptimeSec int64               `json:"uptime_sec"`
-	Version   string              `json:"version"`
-	WebURL    string              `json:"web_url,omitempty"`
-	Error     string              `json:"error"`
-	Quota     *PluginQuotaPayload `json:"quota,omitempty"`
+	State                  string               `json:"state"`
+	Summary                string               `json:"summary"`
+	PID                    int                  `json:"pid"`
+	UptimeSec              int64                `json:"uptime_sec"`
+	Version                string               `json:"version"`
+	WebURL                 string               `json:"web_url,omitempty"`
+	Error                  string               `json:"error"`
+	Quota                  *PluginQuotaPayload  `json:"quota,omitempty"`
+	ContextWindow          int                  `json:"context_window,omitempty"`
+	ContextWindowCamel     int                  `json:"contextWindow,omitempty"`
+	AutoCompactWindow      int                  `json:"auto_compact_window,omitempty"`
+	AutoCompactWindowCamel int                  `json:"autoCompactWindow,omitempty"`
+	Env                    map[string]string    `json:"env,omitempty"`
+	Launch                 *statusCmdLaunchJSON `json:"launch,omitempty"`
+}
+
+func (s *statusCmdJSON) resolvedContextWindow() contextWindowSpec {
+	if s == nil {
+		return contextWindowSpec{}
+	}
+	win := sanitizeContextWindowSpec(
+		firstPositive(s.ContextWindow, s.ContextWindowCamel),
+		firstPositive(s.AutoCompactWindow, s.AutoCompactWindowCamel),
+	)
+	if s.Launch != nil {
+		lwin := sanitizeContextWindowSpec(
+			firstPositive(s.Launch.ContextWindow, s.Launch.ContextWindowCamel),
+			firstPositive(s.Launch.AutoCompactWindow, s.Launch.AutoCompactWindowCamel),
+		)
+		lwin = lwin.mergeFallback(contextWindowFromEnvMap(s.Launch.Env))
+		win = win.mergeFallback(lwin)
+	}
+	win = win.mergeFallback(contextWindowFromEnvMap(s.Env))
+	return win
 }
 
 func firstRedactedLine(secrets *SecretStore, raw []byte, maxRunes int) string {
@@ -2067,6 +2156,10 @@ func (m *LocalPluginManager) waitProbeFlight(ctx context.Context, it *discovered
 	}
 }
 
+func isTransientTimeoutProbe(res cachedPluginProbe) bool {
+	return res.timedOut && res.state == "error" && !res.hasExplicitErrJSON
+}
+
 func (m *LocalPluginManager) finishProbeFlight(id string, fl *pluginProbeFlight, startGen uint64, res cachedPluginProbe, storeInCache bool) bool {
 	stateChanged := false
 	m.mu.Lock()
@@ -2074,14 +2167,38 @@ func (m *LocalPluginManager) finishProbeFlight(id string, fl *pluginProbeFlight,
 	if m.probeFlights[id] == fl {
 		delete(m.probeFlights, id)
 	}
+	finalRes := res
 	if storeInCache && m.currentProbeGenLocked(id) == startGen {
 		prev, hadPrev := m.probeCache[id]
-		if !hadPrev || prev.state != res.state {
+		if isTransientTimeoutProbe(res) {
+			if fl.swr && hadPrev && prev.state == "connected" {
+				nextCount := prev.consecutiveTimeouts + 1
+				if nextCount < localPluginSWRTimeoutThreshold {
+					// Preserve previous healthy connected cache on isolated SWR timeout
+					// so a single transient timeout does not flash the card red.
+					preserved := prev
+					preserved.at = res.at
+					preserved.consecutiveTimeouts = nextCount
+					finalRes = preserved
+					log.Printf("plugin probe transient timeout id=%s streak=%d/%d (keeping healthy cache)",
+						id, nextCount, localPluginSWRTimeoutThreshold)
+				} else {
+					finalRes.consecutiveTimeouts = nextCount
+				}
+			} else if hadPrev {
+				finalRes.consecutiveTimeouts = prev.consecutiveTimeouts + 1
+			} else {
+				finalRes.consecutiveTimeouts = 1
+			}
+		} else {
+			finalRes.consecutiveTimeouts = 0
+		}
+		if !hadPrev || prev.state != finalRes.state {
 			stateChanged = true
 		}
-		m.probeCache[id] = res
+		m.probeCache[id] = finalRes
 	}
-	fl.res = res
+	fl.res = finalRes
 	close(fl.done)
 	m.mu.Unlock()
 	return stateChanged
@@ -2099,22 +2216,44 @@ func (m *LocalPluginManager) executeProbeFlight(it *discoveredLocalPlugin, fl *p
 		runFn = m.runProbe
 	}
 
-	probeCtx, cancel := context.WithTimeout(baseCtx, localPluginStatusTimeout+2*time.Second)
-	defer cancel()
-
+	// Acquire probeSem before creating the per-probe deadline context so queued
+	// plugins never lose timeout budget while waiting on slower sibling probes.
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
-	case <-probeCtx.Done():
-		res := m.canceledProbe(probeCtx, it)
+	case <-baseCtx.Done():
+		res := m.canceledProbe(baseCtx, it)
 		res.at = time.Now()
 		m.finishProbeFlight(it.id, fl, startGen, res, false)
 		return
 	}
 
-	res := runFn(probeCtx, it)
+	statusTimeout := effectiveStatusTimeout(&it.manifest)
+	runAttempt := func() cachedPluginProbe {
+		probeCtx, cancel := context.WithTimeout(baseCtx, statusTimeout+2*time.Second)
+		defer cancel()
+		return runFn(probeCtx, it)
+	}
+
+	res := runAttempt()
+	if fl.forced && isTransientTimeoutProbe(res) && baseCtx.Err() == nil {
+		log.Printf("plugin probe retry id=%s timeout=%s attempt=1", it.id, statusTimeout)
+		if delay := m.effectiveForceRetryBackoff(); delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-baseCtx.Done():
+				timer.Stop()
+			}
+		}
+		if baseCtx.Err() == nil {
+			res = runAttempt()
+		}
+	}
+
 	// Record cache timestamp AFTER runProbe finishes so probe latency never consumes TTL.
 	res.at = time.Now()
+	m.annotateProbeQuotaMeta(it, &res)
 
 	storeInCache := baseCtx.Err() == nil
 	stateChanged := m.finishProbeFlight(it.id, fl, startGen, res, storeInCache)
@@ -2138,7 +2277,7 @@ func (m *LocalPluginManager) probeOne(ctx context.Context, it *discoveredLocalPl
 			// Stale-While-Revalidate: return cached value immediately and deduplicate
 			// background refresh per plugin ID so concurrent callers never stampede probes.
 			if m.probeFlights[it.id] == nil && m.backgroundCtxLocked().Err() == nil {
-				fl := &pluginProbeFlight{done: make(chan struct{}), forced: false}
+				fl := &pluginProbeFlight{done: make(chan struct{}), forced: false, swr: true}
 				m.probeFlights[it.id] = fl
 				startGen := m.currentProbeGenLocked(it.id)
 				m.bgWG.Add(1)
@@ -2263,7 +2402,8 @@ func (m *LocalPluginManager) runProbe(ctx context.Context, it *discoveredLocalPl
 
 	// Execute status_cmd when declared.
 	if len(statusCmd) > 0 {
-		stdout, stderr, exitCode, err := m.runPluginCmd(ctx, it, statusCmd, localPluginStatusTimeout, nil)
+		statusTimeout := effectiveStatusTimeout(&it.manifest)
+		stdout, stderr, exitCode, err := m.runPluginCmd(ctx, it, statusCmd, statusTimeout, nil)
 		trimmed := bytes.TrimSpace(stdout)
 		var parsed statusCmdJSON
 		hasJSON := false
@@ -2327,18 +2467,27 @@ func (m *LocalPluginManager) runProbe(ctx context.Context, it *discoveredLocalPl
 				webURL = clean
 			}
 		}
+		hasExplicitErrJSON := hasJSON && (strings.TrimSpace(parsed.Error) != "" || mapRawStatusState(parsed.State, "") == "error")
+		timedOut := err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timed out"))
+		var statusWin contextWindowSpec
+		if hasJSON {
+			statusWin = parsed.resolvedContextWindow()
+		}
 		return cachedPluginProbe{
-			state:     state,
-			rawState:  rawState,
-			enabled:   state == "connected" || (state == "error" && !it.meta.Disabled),
-			summary:   clipWorkerSummaryRunes(summary, 80),
-			errMsg:    errMsg,
-			pid:       parsed.PID,
-			uptimeSec: parsed.UptimeSec,
-			version:   strings.TrimSpace(parsed.Version),
-			webURL:    webURL,
-			timedOut:  err != nil && (errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timed out")),
-			quota:     parsed.Quota,
+			state:              state,
+			rawState:           rawState,
+			enabled:            state == "connected" || (state == "error" && !it.meta.Disabled),
+			summary:            clipWorkerSummaryRunes(summary, 80),
+			errMsg:             errMsg,
+			pid:                parsed.PID,
+			uptimeSec:          parsed.UptimeSec,
+			version:            strings.TrimSpace(parsed.Version),
+			webURL:             webURL,
+			timedOut:           timedOut,
+			hasExplicitErrJSON: hasExplicitErrJSON,
+			quota:              parsed.Quota,
+			contextWindow:      statusWin.ContextWindow,
+			autoCompactWindow:  statusWin.AutoCompactWindow,
 		}
 	}
 
@@ -4793,6 +4942,15 @@ func (m *LocalPluginManager) loadAgentSpec(it *discoveredLocalPlugin) (*AgentPlu
 		if spec.Label == "" && spec.Name == "" {
 			spec.Label = it.manifest.Name
 		}
+		if strings.TrimSpace(spec.QuotaKind) == "" && it.manifest.QuotaKind != "" {
+			spec.QuotaKind = it.manifest.QuotaKind
+		}
+		if spec.ContextWindow == 0 && it.manifest.ContextWindow > 0 {
+			spec.ContextWindow = it.manifest.ContextWindow
+		}
+		if spec.AutoCompactWindow == 0 && it.manifest.AutoCompactWindow > 0 {
+			spec.AutoCompactWindow = it.manifest.AutoCompactWindow
+		}
 		if err := normalizeAndValidatePluginSpec(&spec); err != nil {
 			return nil, err
 		}
@@ -4806,6 +4964,18 @@ func (m *LocalPluginManager) loadAgentSpec(it *discoveredLocalPlugin) (*AgentPlu
 		}
 		spec, err := loadAgentPluginFile(p)
 		if err != nil {
+			return nil, err
+		}
+		if spec.QuotaKind == "" && it.manifest.QuotaKind != "" {
+			spec.QuotaKind = it.manifest.QuotaKind
+		}
+		if spec.ContextWindow == 0 && it.manifest.ContextWindow > 0 {
+			spec.ContextWindow = it.manifest.ContextWindow
+		}
+		if spec.AutoCompactWindow == 0 && it.manifest.AutoCompactWindow > 0 {
+			spec.AutoCompactWindow = it.manifest.AutoCompactWindow
+		}
+		if err := validateOptionalContextWindows(spec.ContextWindow, spec.AutoCompactWindow); err != nil {
 			return nil, err
 		}
 		if rel, rerr := filepath.Rel(canonicalPluginPath(m.collieDir), canonicalPluginPath(p)); rerr == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
@@ -4997,23 +5167,143 @@ type pluginQuotaProbeResult struct {
 	Duration    time.Duration
 }
 
-func (m *LocalPluginManager) pluginDefaultQuotaIdentity(it *discoveredLocalPlugin) (kind, name string) {
-	kind = strings.ToLower(strings.TrimSpace(it.id))
+func (m *LocalPluginManager) pluginQuotaIdentity(it *discoveredLocalPlugin) (agentKind, defaultQuotaKind, name string) {
+	pluginID := strings.ToLower(strings.TrimSpace(it.id))
 	name = strings.TrimSpace(it.manifest.Name)
+	defaultQuotaKind = normalizeOptionalQuotaKind(it.manifest.QuotaKind)
 	if it.manifest.Kind == "bridge" {
 		if spec, err := m.loadAgentSpec(it); err == nil && spec != nil {
 			if spec.ID != "" {
-				kind = spec.ID
+				agentKind = spec.ID
+			}
+			if spec.QuotaKind != "" {
+				defaultQuotaKind = spec.QuotaKind
 			}
 			if strings.TrimSpace(spec.Label) != "" {
 				name = strings.TrimSpace(spec.Label)
 			}
 		}
+		if agentKind == "" {
+			agentKind = pluginID
+		}
+	}
+	if defaultQuotaKind == "" {
+		defaultQuotaKind = firstNonEmpty(agentKind, pluginID)
 	}
 	if name == "" {
-		name = kind
+		name = defaultQuotaKind
 	}
-	return kind, name
+	return agentKind, defaultQuotaKind, name
+}
+
+func (m *LocalPluginManager) pluginDefaultQuotaIdentity(it *discoveredLocalPlugin) (kind, name string) {
+	_, defQuotaKind, defName := m.pluginQuotaIdentity(it)
+	return defQuotaKind, defName
+}
+
+func (m *LocalPluginManager) annotateProbeQuotaMeta(it *discoveredLocalPlugin, res *cachedPluginProbe) {
+	if m == nil || it == nil || res == nil {
+		return
+	}
+	agentKind, defQuotaKind, defName := m.pluginQuotaIdentity(it)
+	res.agentKind = agentKind
+	if res.quota == nil {
+		return
+	}
+	if ag, ok := normalizePluginQuotaPayload(defQuotaKind, defName, res.quota, m.secrets, time.Now()); ok {
+		res.quotaKind = ag.Kind
+		var assoc []string
+		if agentKind != "" {
+			assoc = []string{agentKind}
+		}
+		res.quotaAgentKinds = mergeQuotaAgentKinds(ag.Kind, ag.AgentKinds, assoc)
+	}
+}
+
+// CachedQuotaKindForAgent resolves the /api/quota kind last reported by an
+// enabled plugin for agentKind from in-memory probeCache without running any
+// subprocesses or touching disk.
+func (m *LocalPluginManager) CachedQuotaKindForAgent(agentKind string) string {
+	if m == nil {
+		return ""
+	}
+	target := normalizeQuotaKind(agentKind)
+	if target == "" {
+		return ""
+	}
+	_, isBuiltin := kinds[target]
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.probeCache) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(m.probeCache))
+	for id := range m.probeCache {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	// Pass 1: direct match on the bridge agent itself (or non-builtin plugin ID).
+	for _, id := range ids {
+		c := m.probeCache[id]
+		if (!c.enabled && c.state == "disabled") || c.quotaKind == "" {
+			continue
+		}
+		if c.agentKind == target || (!isBuiltin && c.agentKind == "" && strings.ToLower(strings.TrimSpace(id)) == target) {
+			return c.quotaKind
+		}
+	}
+	// Pass 2: shared provider/gateway plugin declaring or associated with agent_kinds.
+	for _, id := range ids {
+		c := m.probeCache[id]
+		if (!c.enabled && c.state == "disabled") || c.quotaKind == "" || len(c.quotaAgentKinds) == 0 {
+			continue
+		}
+		if slices.Contains(c.quotaAgentKinds, target) {
+			return c.quotaKind
+		}
+	}
+	return ""
+}
+
+// CachedContextWindowForAgent returns the context window last reported by an
+// enabled plugin's status_cmd for agentKind from in-memory probeCache without
+// running subprocesses or touching disk.
+func (m *LocalPluginManager) CachedContextWindowForAgent(agentKind string) contextWindowSpec {
+	if m == nil {
+		return contextWindowSpec{}
+	}
+	target := normalizeKindToken(agentKind)
+	if target == "" {
+		return contextWindowSpec{}
+	}
+	_, isBuiltin := kinds[target]
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.probeCache) == 0 {
+		return contextWindowSpec{}
+	}
+	ids := make([]string, 0, len(m.probeCache))
+	for id := range m.probeCache {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		c := m.probeCache[id]
+		if !c.enabled && c.state == "disabled" {
+			continue
+		}
+		win := sanitizeContextWindowSpec(c.contextWindow, c.autoCompactWindow)
+		if win.effectiveWindow() <= 0 {
+			continue
+		}
+		if c.agentKind == target || (!isBuiltin && c.agentKind == "" && strings.ToLower(strings.TrimSpace(id)) == target) {
+			return win
+		}
+	}
+	return contextWindowSpec{}
 }
 
 func isSafePluginQuotaURL(raw string) bool {
@@ -5140,6 +5430,12 @@ func normalizePluginQuotaPayload(defaultKind, defaultName string, raw *PluginQuo
 	status := strings.ToLower(strings.TrimSpace(raw.Status))
 	switch status {
 	case "ok", "degraded", "optin", "external", "error":
+	case "unavailable", "failed", "timeout", "unreachable":
+		if len(pools) > 0 {
+			status = "ok"
+		} else {
+			status = "error"
+		}
 	case "over", "exhausted", "limited", "rate_limited":
 		if len(pools) > 0 {
 			status = "ok"
@@ -5166,16 +5462,17 @@ func normalizePluginQuotaPayload(defaultKind, defaultName string, raw *PluginQuo
 	}
 
 	return AgentQuota{
-		Kind:      kind,
-		Name:      name,
-		Plan:      plan,
-		Status:    status,
-		Source:    "plugin",
-		UpdatedAt: updatedAt,
-		Note:      note,
-		LinkText:  linkText,
-		LinkURL:   linkURL,
-		Pools:     pools,
+		Kind:       kind,
+		Name:       name,
+		Plan:       plan,
+		Status:     status,
+		Source:     "plugin",
+		UpdatedAt:  updatedAt,
+		Note:       note,
+		LinkText:   linkText,
+		LinkURL:    linkURL,
+		AgentKinds: mergeQuotaAgentKinds(kind, raw.AgentKinds),
+		Pools:      pools,
 	}, true
 }
 
@@ -5211,7 +5508,7 @@ func (m *LocalPluginManager) CollectPluginQuotas(ctx context.Context, forceRefre
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			start := time.Now()
-			defKind, defName := m.pluginDefaultQuotaIdentity(item)
+			agentKind, defKind, defName := m.pluginQuotaIdentity(item)
 			probe := m.probeOne(ctx, item, forceRefresh)
 			res := pluginQuotaProbeResult{
 				PluginID: item.id,
@@ -5222,6 +5519,9 @@ func (m *LocalPluginManager) CollectPluginQuotas(ctx context.Context, forceRefre
 			}
 			if probe.quota != nil {
 				if ag, ok := normalizePluginQuotaPayload(defKind, defName, probe.quota, m.secrets, now); ok {
+					if agentKind != "" {
+						ag.AgentKinds = mergeQuotaAgentKinds(ag.Kind, ag.AgentKinds, []string{agentKind})
+					}
 					res.HasQuota = true
 					res.Kind = ag.Kind
 					res.Name = ag.Name
@@ -5242,7 +5542,8 @@ func (m *LocalPluginManager) CollectPluginQuotas(ctx context.Context, forceRefre
 }
 
 // CollectPluginQuotaByKind probes a specific enabled plugin matching `kind`
-// (either its plugin ID or bridge agent ID) and returns its normalized quota.
+// (either its plugin ID, bridge agent ID, or declared quota_kind) and returns
+// its normalized quota.
 func (m *LocalPluginManager) CollectPluginQuotaByKind(ctx context.Context, kind string, forceRefresh bool, now time.Time) (pluginQuotaProbeResult, bool) {
 	if m == nil || strings.TrimSpace(m.collieDir) == "" {
 		return pluginQuotaProbeResult{}, false
@@ -5252,18 +5553,9 @@ func (m *LocalPluginManager) CollectPluginQuotaByKind(ctx context.Context, kind 
 		return pluginQuotaProbeResult{}, false
 	}
 	items, _ := m.discover()
-	for _, it := range items {
-		if it.readOnly || it.meta.Disabled || it.permError != "" {
-			continue
-		}
-		statusCmd, _, _, _, _ := m.effectiveCommands(&it.manifest)
-		if len(statusCmd) == 0 {
-			continue
-		}
-		defKind, defName := m.pluginDefaultQuotaIdentity(it)
-		if defKind != target && strings.ToLower(strings.TrimSpace(it.id)) != target {
-			continue
-		}
+
+	probeItem := func(it *discoveredLocalPlugin, extraAgentKind string) (pluginQuotaProbeResult, bool) {
+		agentKind, defKind, defName := m.pluginQuotaIdentity(it)
 		start := time.Now()
 		probe := m.probeOne(ctx, it, forceRefresh)
 		res := pluginQuotaProbeResult{
@@ -5275,6 +5567,16 @@ func (m *LocalPluginManager) CollectPluginQuotaByKind(ctx context.Context, kind 
 		}
 		if probe.quota != nil {
 			if ag, ok := normalizePluginQuotaPayload(defKind, defName, probe.quota, m.secrets, now); ok {
+				var assoc []string
+				if agentKind != "" {
+					assoc = append(assoc, agentKind)
+				}
+				if extraAgentKind != "" {
+					assoc = append(assoc, extraAgentKind)
+				}
+				if len(assoc) > 0 {
+					ag.AgentKinds = mergeQuotaAgentKinds(ag.Kind, ag.AgentKinds, assoc)
+				}
 				res.HasQuota = true
 				res.Kind = ag.Kind
 				res.Name = ag.Name
@@ -5288,6 +5590,41 @@ func (m *LocalPluginManager) CollectPluginQuotaByKind(ctx context.Context, kind 
 			return res, true
 		}
 		return res, false
+	}
+
+	var redirectedQuotaKind string
+	for _, it := range items {
+		if it.readOnly || it.meta.Disabled || it.permError != "" {
+			continue
+		}
+		agentKind, defKind, _ := m.pluginQuotaIdentity(it)
+		matchesTarget := defKind == target || agentKind == target || strings.ToLower(strings.TrimSpace(it.id)) == target
+		statusCmd, _, _, _, _ := m.effectiveCommands(&it.manifest)
+		if len(statusCmd) == 0 {
+			if matchesTarget && defKind != "" && defKind != target && redirectedQuotaKind == "" {
+				redirectedQuotaKind = defKind
+			}
+			continue
+		}
+		if !matchesTarget {
+			continue
+		}
+		return probeItem(it, "")
+	}
+	if redirectedQuotaKind != "" {
+		for _, it := range items {
+			if it.readOnly || it.meta.Disabled || it.permError != "" {
+				continue
+			}
+			statusCmd, _, _, _, _ := m.effectiveCommands(&it.manifest)
+			if len(statusCmd) == 0 {
+				continue
+			}
+			agentKind, defKind, _ := m.pluginQuotaIdentity(it)
+			if defKind == redirectedQuotaKind || agentKind == redirectedQuotaKind || strings.ToLower(strings.TrimSpace(it.id)) == redirectedQuotaKind {
+				return probeItem(it, target)
+			}
+		}
 	}
 	return pluginQuotaProbeResult{}, false
 }

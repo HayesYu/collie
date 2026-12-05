@@ -418,11 +418,13 @@ const makeTurns = (prefix, count = 12) => Array.from({ length: count }, (_, i) =
   D.advance(420);
   assert.equal(wdThread.classList.contains("is-content-reveal"), false, "startup reveal settled");
   es.emit("patch", { base: 0, from: 0, msgs: makeTurns("Live", 4) });
+  D.advance(16);
   assert.ok(wdThread.innerHTML.includes("Live message #4"), "first real live messages mounted");
   assert.equal(wdThread.classList.contains("is-content-reveal"), true, "transitioning from startup placeholder to first real messages reveals smoothly");
   D.advance(420);
   // Subsequent live incremental patch must NOT re-trigger full-thread reveal fade!
   es.emit("patch", { base: 0, from: 4, msgs: [{ kind: "assistant", turn_id: "Live-t2", phase: "final", text: "Incremental reply" }] });
+  D.advance(16);
   assert.equal(wdThread.classList.contains("is-content-reveal"), false, "incremental live SSE patch must never re-trigger .is-content-reveal");
 
   // ─── 2f) Reduced motion: zero reveal class & zero veil ───

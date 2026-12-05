@@ -602,10 +602,7 @@
   }
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   Worker CoT v2 (Cardless + 3-Cut Subtraction), Stream De-Jitter
-   & Main Chat Natural Adoption (#t20976 / #t20989 / #t21010 / #t21066)
-   ═══════════════════════════════════════════════════════════════ */
+/* Worker CoT v2 (Cardless + 3-Cut Subtraction) */
 
 /* Part A #1: Left-aligned compact single-line dispatch strip (no ↗, no engine/timestamp noise) */
 .event.is-dispatch {
@@ -1814,12 +1811,8 @@ dialog::backdrop {
 }
 
 @media (min-width: 761px) and (max-height: 700px) and (pointer: coarse) {
-  :root { --head-h: 48px; }
-  .collie-top { padding: 4px 14px 4px; }
-  .d-head { min-height: 46px; }
   .app.is-kb-open .composer { padding: 6px 14px 6px; }
   .app.is-kb-open .composer .box { padding: 6px 8px 6px 12px; }
   .app.is-kb-open .pending-bar { padding: 5px 12px; }
-  .app.is-kb-open .collie-top { padding: 2px 14px 2px; }
 }
 

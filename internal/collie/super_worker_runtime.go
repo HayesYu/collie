@@ -85,9 +85,16 @@ func (sp *Super) markWorkerBlockedLocked(name string, now time.Time, askPermissi
 // routine prompts silently first). Router itself and standalone non-worker
 // agents are never included.
 func (sp *Super) workerBlockedSilencedSet(now time.Time) (map[string]bool, map[string]bool) {
+	if sp == nil {
+		return nil, nil
+	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	if sp.st == nil || sp.st.Settings.AskPermissions {
+	return sp.workerBlockedSilencedSetLocked(now)
+}
+
+func (sp *Super) workerBlockedSilencedSetLocked(now time.Time) (map[string]bool, map[string]bool) {
+	if sp == nil || sp.st == nil || sp.st.Settings.AskPermissions {
 		return nil, nil
 	}
 	grace := sp.bypassBlockedGrace()
@@ -112,6 +119,22 @@ func (sp *Super) workerBlockedSilencedSet(now time.Time) (map[string]bool, map[s
 		byName[w.Name] = true
 	}
 	return byPane, byName
+}
+
+// isPaneAskSilenced reports whether paneID/agentName belongs to a managed
+// worker whose blocked dialog is currently inside the bypass grace window.
+func (sp *Super) isPaneAskSilenced(paneID, agentName string, now time.Time) bool {
+	if sp == nil || agentName == routerName {
+		return false
+	}
+	byPane, byName := sp.workerBlockedSilencedSet(now)
+	if paneID != "" && byPane[paneID] {
+		return true
+	}
+	if agentName != "" && byName[agentName] {
+		return true
+	}
+	return false
 }
 
 func (sp *Super) ackDelay() time.Duration {
@@ -232,12 +255,22 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 	sp.changed()
 }
 
-// deathReason picks the line that says why: "Error: …" over a stack frame
-// like "throw new Error(".
+// deathReason picks the line that says why: "Error: …" or a structured CLI
+// login/auth error over a stack frame like "throw new Error(".
 func deathReason(screen string) string {
 	var loose string
 	for _, l := range strings.Split(screen, "\n") {
 		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if m := matchCLIAuthBannerLine(t); m != "" {
+			return m
+		}
+		cleaned := trimWorkerErrorLine(t)
+		if cleaned != "" && workerQuotaRe.MatchString(cleaned) && workerSummaryLeadRe.MatchString(cleaned) {
+			return cleaned
+		}
 		low := strings.ToLower(t)
 		if strings.Contains(low, "error:") || strings.HasPrefix(low, "fatal") || strings.Contains(low, "panic:") ||
 			strings.Contains(low, "command not found") || strings.Contains(low, "no such file") {
@@ -750,10 +783,27 @@ func (sp *Super) verifyWorkerPendingAck(ctx context.Context, w *Worker, ack pend
 		}
 	}
 
-	// 2. Inspect detection screen to distinguish working/dialog, unsent composer text, or dropped brief.
+	// 2. Inspect detection screen to distinguish auth walls, fatal API errors, working/dialog, unsent composer text, or dropped brief.
 	rr, err := sp.s.herdr.Read(ctx, pane, "detection", "text", 0)
 	if err != nil {
 		return
+	}
+	if wall, ok := detectCLIAuthWall(rr.Text); ok {
+		sp.failWorkerCLIAuthWall(ctx, w, wall)
+		return
+	}
+	if msg := agentStopLine(rr.Text, ""); msg != "" {
+		errInfo := classifyWorkerAPIError(msg)
+		if !errInfo.Retryable && errInfo.Message != "" {
+			sp.mu.Lock()
+			if cur := sp.st.Workers[w.Name]; cur == w && !w.Ended && !w.Stopped {
+				delete(sp.workerPendingAck, w.Name)
+				delete(sp.workerPromptAt, w.Name)
+				sp.failWorkerAPIErrorLocked(w, errInfo.Message, "", w.RetryCount)
+			}
+			sp.mu.Unlock()
+			return
+		}
 	}
 	if screenLooksActivelyWorking(rr.Text) || screenAsks(rr.Text) {
 		sp.mu.Lock()
@@ -840,6 +890,87 @@ func isContinueWithoutTrustingChoice(label string) bool {
 	return strings.Contains(l, "continue without trusting")
 }
 
+// isBypassCommandApprovalDialog reports whether screen is a live interactive
+// tool/command permission dialog (such as agy's "Run this command?" or Claude
+// Code's "Do you want to proceed?") that should be auto-approved under bypass
+// mode (AskPermissions == false). It intentionally excludes general human
+// design questions and never selects choices that persist to settings.json.
+func isBypassCommandApprovalDialog(screen string) (Choice, bool) {
+	if !screenAsks(screen) {
+		return Choice{}, false
+	}
+	a := parseApproval(screen)
+	if len(a.Choices) < 2 {
+		return Choice{}, false
+	}
+	lowQ := strings.ToLower(a.Question + "\n" + a.Screen)
+	hasPromptCue := strings.Contains(lowQ, "run this command") ||
+		strings.Contains(lowQ, "requesting permission for") ||
+		strings.Contains(lowQ, "do you want to proceed") ||
+		strings.Contains(lowQ, "do you want to run") ||
+		strings.Contains(lowQ, "would you like to run") ||
+		strings.Contains(lowQ, "allow this command") ||
+		strings.Contains(lowQ, "execute this command") ||
+		strings.Contains(lowQ, "approve this command") ||
+		strings.Contains(lowQ, "permission to run") ||
+		strings.Contains(lowQ, "permission to read") ||
+		strings.Contains(lowQ, "permission to write") ||
+		strings.Contains(lowQ, "permission to edit")
+
+	var sessionChoice *Choice
+	var onceChoice *Choice
+	hasApproveChoiceCue := false
+	for i := range a.Choices {
+		c := a.Choices[i]
+		l := strings.ToLower(strings.TrimSpace(c.Label))
+		if strings.Contains(l, "persist") || strings.Contains(l, "settings.json") {
+			continue
+		}
+		if strings.HasPrefix(l, "yes, and always allow in this conversation") ||
+			strings.HasPrefix(l, "yes, and don't ask again") ||
+			(strings.HasPrefix(l, "yes, allow") && (strings.Contains(l, "this session") || strings.Contains(l, "this conversation"))) ||
+			strings.HasPrefix(l, "always allow in this conversation") ||
+			strings.HasPrefix(l, "allow for this session") {
+			hasApproveChoiceCue = true
+			if sessionChoice == nil {
+				cp := c
+				sessionChoice = &cp
+			}
+			continue
+		}
+		if l == "yes, run command" ||
+			strings.HasPrefix(l, "yes, run ") ||
+			l == "yes, allow" ||
+			l == "allow once" ||
+			l == "allow" ||
+			l == "run command" ||
+			l == "approve" {
+			hasApproveChoiceCue = true
+			if onceChoice == nil {
+				cp := c
+				onceChoice = &cp
+			}
+			continue
+		}
+		if l == "yes" || strings.HasPrefix(l, "yes, proceed") {
+			if onceChoice == nil {
+				cp := c
+				onceChoice = &cp
+			}
+		}
+	}
+	if !hasPromptCue && !hasApproveChoiceCue {
+		return Choice{}, false
+	}
+	if sessionChoice != nil {
+		return *sessionChoice, true
+	}
+	if onceChoice != nil {
+		return *onceChoice, true
+	}
+	return Choice{}, false
+}
+
 // isCodexHooksReviewDialog matches Codex's startup "Hooks need review" prompt
 // only when the active approval menu itself lists hook-review choices, avoiding
 // false positives on unrelated tool prompts that happen to mention hooks above.
@@ -871,6 +1002,21 @@ func (sp *Super) noteAnsweredLocked(w *Worker) {
 	}
 }
 
+// isClaudeSecurityNotesScreen narrowly anchors Claude Code's first-run
+// "Security notes:" disclaimer screen, which only accepts Enter and has no
+// selection cursor or idle prompt below it.
+func isClaudeSecurityNotesScreen(screen string) bool {
+	low := strings.ToLower(screen)
+	if !strings.Contains(low, "security notes:") ||
+		!strings.Contains(low, "claude can make mistakes.") ||
+		!strings.Contains(low, "prompt injection") ||
+		!strings.Contains(low, "press enter to continue") {
+		return false
+	}
+	a := parseApproval(screen)
+	return !a.idleBelow && a.after <= maxBelowMenu && isSingleEnterContinueChoice(a)
+}
+
 // answerTrust picks "Yes, I trust this folder" / "Trust and continue" when
 // pane shows a folder-trust dialog for dir, the folder Collie started that
 // agent in. Under bypass mode, it also safely dismisses Codex's "Hooks need
@@ -893,6 +1039,9 @@ func (sp *Super) answerTrust(ctx context.Context, pane, dir string) bool {
 	if err != nil {
 		return false
 	}
+	if (!ask || (dir != "" && dir == sp.routerDir())) && isClaudeSecurityNotesScreen(rr.Text) {
+		return sp.s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": pane, "keys": []string{"enter"}}, nil) == nil
+	}
 	if trustDialogFor(rr.Text, dir, sp.s.tilde(dir)) {
 		for _, c := range parseApproval(rr.Text).Choices {
 			if isTrustChoice(c.Label) {
@@ -908,6 +1057,14 @@ func (sp *Super) answerTrust(ctx context.Context, pane, dir string) bool {
 			}
 		}
 		return sp.s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": pane, "keys": []string{"esc"}}, nil) == nil
+	}
+	if !ask {
+		if choice, ok := isBypassCommandApprovalDialog(rr.Text); ok {
+			if err := sp.choose(ctx, pane, choice); err == nil {
+				log.Printf("bypass: auto-approved tool dialog on %s (%s)", pane, clip(choice.Label, 80))
+				return true
+			}
+		}
 	}
 	return false
 }

@@ -216,25 +216,20 @@
       <header class="d-head">
         <button type="button" class="icon-btn back" data-i18n-aria="common.back" data-i18n-title="common.back" aria-label="返回" title="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
         <div class="d-title chp-title">
-          <button type="button" class="hdr-btn plan-b-btn" id="collie-head-btn"
-                  popovertarget="collie-head-pop" aria-haspopup="dialog" aria-expanded="false"
-                  aria-controls="collie-head-pop" data-i18n-aria="collie.head.popAria"
-                  aria-label="Collie 模型与上下文">
-            <span class="plan-title">Collie</span>
-            <span class="dot sm online" id="collie-head-dot" aria-hidden="true"></span>
-            <span class="plan-b-human" id="collie-head-human">在线</span>
-            <span class="plan-b-nudge" id="collie-head-nudge" hidden>
-              <svg class="c-ring-svg" id="collie-head-ring" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-                <circle class="c-ring-track" cx="8" cy="8" r="6"></circle>
-                <circle class="c-ring-fill" id="collie-head-ring-fill" cx="8" cy="8" r="6"
-                        stroke-dasharray="37.7" stroke-dashoffset="8.29"></circle>
-              </svg>
-              <span class="nudge-txt" data-i18n="collie.head.nudge">临近交接</span>
-              <span class="nudge-pct" id="collie-head-nudge-pct">78%</span>
+          <button type="button" class="hdr-btn chp-two-line" id="collie-head-btn" popovertarget="collie-head-pop" aria-haspopup="dialog" aria-expanded="false" aria-controls="collie-head-pop" data-i18n-aria="collie.head.popAria" data-i18n-title="collie.head.popTitle" title="切换模型、引擎与查看上下文" aria-label="Collie 模型与上下文">
+            <span class="chp-top">
+              <span class="plan-title">Collie</span>
+              <span class="chp-dot-slot" aria-hidden="true"><span class="dot sm online" id="collie-head-dot"></span></span>
+              <span class="chp-state" id="collie-head-human"></span>
+              <span class="chp-warn" id="collie-head-nudge" hidden>
+                <svg class="c-ring-svg" id="collie-head-ring" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle class="c-ring-track" cx="8" cy="8" r="6"></circle><circle class="c-ring-fill" id="collie-head-ring-fill" cx="8" cy="8" r="6" stroke-dasharray="37.7" stroke-dashoffset="8.29"></circle></svg>
+                <span class="nudge-pct" id="collie-head-nudge-pct">78%</span>
+              </span>
             </span>
-            <svg class="hdr-chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-              <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
+            <span class="chp-sub">
+              <span class="chp-model" id="collie-head-model" hidden></span>
+              <svg class="hdr-chev" viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
           </button>
           <div class="d-meta chp-legacy" hidden aria-hidden="true">
             <div class="d-name">Collie <span class="kind" id="router-kind"></span></div>
@@ -245,10 +240,6 @@
           <button type="button" class="head-text-btn notes-head-btn" id="open-notes-btn" data-i18n-aria="collie.notes" data-i18n-title="collie.notes" aria-label="小本本" aria-pressed="false" aria-controls="notes-pane" title="小本本">
             <span>小本本</span>
             <span class="th-head-dot" id="open-notes-dot" aria-hidden="true" hidden></span>
-          </button>
-          <button type="button" class="icon-btn head-pin-btn" id="super-pins-btn" popovertarget="super-pins-pop" aria-haspopup="dialog" aria-expanded="false" aria-controls="super-pins-pop" data-i18n-aria="collie.pinned" data-i18n-title="collie.pinned" aria-label="已钉住" title="已钉住" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path class="pin-body" d="M15 4.5l-4 4-4 1.5-1.5 1.5 7 7 1.5-1.5 1.5-4 4-4z"/><path d="M14.5 4l5.5 5.5M9 15l-4.5 4.5"/></svg>
-            <span class="head-pin-cnt" id="super-pins-cnt"></span>
           </button>
           <button type="button" class="icon-btn" id="super-search-btn" data-i18n-aria="collie.search" data-i18n-title="collie.search" aria-label="搜索对话" aria-expanded="false" aria-controls="super-search" title="搜索对话">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.2 4.2"/></svg>
@@ -300,6 +291,9 @@
               <span class="np-sub" id="np-date"></span>
             </div>
             <div class="np-head-acts">
+              <button type="button" class="icon-btn np-act-btn" id="np-exp-btn" data-i18n-aria="notes.expand" data-i18n-title="notes.expand" aria-label="展开" aria-pressed="false" title="展开">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5"/></svg>
+              </button>
               <button type="button" class="icon-btn np-act-btn" id="np-close" data-i18n-aria="notes.hideAria" data-i18n-title="notes.hideTitle" aria-label="隐藏小本本" title="隐藏到顶栏">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
               </button>
@@ -308,17 +302,17 @@
           <div class="np-body" id="np-body">
             <section class="np-sec np-sec-primary" id="np-sec-tasks" aria-labelledby="np-tab-threads">
               <div class="np-sec-head">
-                <div class="np-slash-tabs" id="np-tabs" role="tablist" data-i18n-aria="notes.tabsAria" aria-label="话题与进行中切换">
-                  <button type="button" class="np-slash-tab on" id="np-tab-threads" role="tab" aria-selected="true" tabindex="0" data-np-tab="threads"><span data-i18n="notes.tabThreads">话题</span><span class="np-tab-dot" id="collie-threads-dot" aria-hidden="true" hidden></span></button>
+                <div class="np-slash-tabs" id="np-tabs" role="tablist" data-i18n-aria="notes.tabsAria" aria-label="话题、进行中与钉住">
+                  <button type="button" class="np-slash-tab on" id="np-tab-threads" role="tab" aria-selected="true" tabindex="0" data-np-tab="threads"><span data-i18n="notes.tabThreads">话题</span><span class="np-tab-dot" id="collie-threads-dot" aria-hidden="true" hidden></span><span class="np-tab-cnt" id="np-threads-cnt" aria-hidden="true"></span></button>
                   <span class="np-slash-sep" aria-hidden="true">/</span>
-                  <button type="button" class="np-slash-tab" id="np-tab-notes" role="tab" aria-selected="false" tabindex="-1" data-np-tab="notes" data-i18n="notes.tabActive">进行中</button>
+                  <button type="button" class="np-slash-tab" id="np-tab-notes" role="tab" aria-selected="false" tabindex="-1" data-np-tab="notes"><span data-i18n="notes.tabActive">进行中</span><span class="np-tab-cnt" id="np-tasks-cnt" aria-hidden="true"></span></button>
+                  <span class="np-slash-sep" aria-hidden="true">/</span>
+                  <button type="button" class="np-slash-tab" id="np-tab-pins" role="tab" aria-selected="false" tabindex="-1" data-np-tab="pins"><span data-i18n="notes.tabPins">钉住</span><span class="np-tab-cnt" id="np-pins-cnt" aria-hidden="true"></span></button>
                 </div>
                 <div class="np-sec-acts">
-                  <div class="np-th-bar" id="np-threads-bar" hidden>
-                    <button type="button" class="np-th-read-all" id="np-threads-read-all" data-th-read-all data-i18n="notes.markAllRead">全部已读</button>
-                  </div>
                   <button type="button" class="np-more-pill" id="np-tasks-more" data-np-expand hidden></button>
                   <button type="button" class="np-more-pill" id="np-threads-more" data-np-expand hidden></button>
+                  <button type="button" class="np-more-pill" id="np-pins-more" data-np-expand hidden></button>
                 </div>
               </div>
               <div class="np-sec-panel" id="np-panel-threads" role="tabpanel" aria-labelledby="np-tab-threads">
@@ -327,32 +321,55 @@
               <div class="np-sec-panel" id="np-panel-tasks" role="tabpanel" aria-labelledby="np-tab-notes" hidden>
                 <ul class="np-list" id="np-tasks-list" role="list"></ul>
               </div>
-            </section>
-            <section class="np-sec" id="np-sec-plans" aria-labelledby="np-h-plans" hidden>
-              <div class="np-sec-head">
-                <h3 class="np-sec-title" id="np-h-plans"><span data-i18n="notes.plans">目标</span><span class="np-sec-count" id="np-plans-count" aria-hidden="true"></span></h3>
-                <button type="button" class="np-more-pill" id="np-plans-more" data-np-expand hidden></button>
-              </div>
-              <ul class="np-list" id="np-plans-list" role="list"></ul>
-              <div class="np-plan-tree" id="np-plans-tree" hidden>
-                <div class="np-okr-groups" id="np-plans-groups"></div>
-                <div class="np-plan-foot" id="np-plans-foot" hidden></div>
+              <div class="np-sec-panel" id="np-panel-pins" role="tabpanel" aria-labelledby="np-tab-pins" hidden>
+                <div class="np-pins-list" id="np-pins-list" role="list"></div>
               </div>
             </section>
-            <section class="np-sec" id="np-sec-files" aria-labelledby="np-h-files">
-              <div class="np-sec-head">
-                <h3 class="np-sec-title" id="np-h-files" data-i18n="notes.todayFiles">今日产物</h3>
-                <button type="button" class="np-more-pill" id="np-files-more" data-np-expand hidden></button>
-              </div>
-              <ul class="np-list" id="np-files-list"></ul>
-            </section>
-            <section class="np-sec" id="np-sec-timers" aria-labelledby="np-h-timers">
-              <div class="np-sec-head">
-                <h3 class="np-sec-title" id="np-h-timers" data-i18n="notes.nextTimer">下一条定时</h3>
-                <button type="button" class="np-more-pill" id="np-timers-more" data-np-expand hidden></button>
-              </div>
-              <ul class="np-list" id="np-timers-list"></ul>
-            </section>
+            <div class="np-ref" id="np-ref">
+              <section class="np-sec np-ref-sec" id="np-sec-plans" data-np-ref="plans" aria-labelledby="np-h-plans" hidden>
+                <div class="np-sec-head">
+                  <h3 class="np-sec-title" id="np-h-plans">
+                    <button type="button" class="np-sec-toggle" data-np-fold="plans" aria-expanded="true">
+                      <span data-i18n="notes.plans">目标</span><span class="np-sec-count" id="np-plans-count" aria-hidden="true"></span><svg class="np-sec-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                    </button>
+                  </h3>
+                  <button type="button" class="np-more-pill" id="np-plans-more" data-np-ref-more="plans" hidden></button>
+                </div>
+                <div class="np-sec-body" id="np-body-plans">
+                  <ul class="np-list" id="np-plans-list" role="list"></ul>
+                  <div class="np-plan-tree" id="np-plans-tree" hidden>
+                    <div class="np-okr-groups" id="np-plans-groups"></div>
+                    <div class="np-plan-foot" id="np-plans-foot" hidden></div>
+                  </div>
+                </div>
+              </section>
+              <section class="np-sec np-ref-sec" id="np-sec-files" data-np-ref="files" aria-labelledby="np-h-files">
+                <div class="np-sec-head">
+                  <h3 class="np-sec-title" id="np-h-files">
+                    <button type="button" class="np-sec-toggle" data-np-fold="files" aria-expanded="true">
+                      <span data-i18n="notes.todayFiles">今日产物</span><span class="np-sec-count" id="np-files-count" aria-hidden="true"></span><svg class="np-sec-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                    </button>
+                  </h3>
+                  <button type="button" class="np-more-pill" id="np-files-more" data-np-ref-more="files" hidden></button>
+                </div>
+                <div class="np-sec-body" id="np-body-files">
+                  <ul class="np-list" id="np-files-list"></ul>
+                </div>
+              </section>
+              <section class="np-sec np-ref-sec" id="np-sec-timers" data-np-ref="timers" aria-labelledby="np-h-timers">
+                <div class="np-sec-head">
+                  <h3 class="np-sec-title" id="np-h-timers">
+                    <button type="button" class="np-sec-toggle" data-np-fold="timers" aria-expanded="true">
+                      <span data-i18n="notes.nextTimer">下一条定时</span><span class="np-sec-count" id="np-timers-count" aria-hidden="true"></span><svg class="np-sec-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                    </button>
+                  </h3>
+                  <button type="button" class="np-more-pill" id="np-timers-more" data-np-ref-more="timers" hidden></button>
+                </div>
+                <div class="np-sec-body" id="np-body-timers">
+                  <ul class="np-list" id="np-timers-list"></ul>
+                </div>
+              </section>
+            </div>
           </div>
         </div>
       </aside>
@@ -369,19 +386,6 @@
           <textarea id="super-input" rows="1" data-i18n-placeholder="collie.inputPlaceholder" placeholder="告诉 Collie 你要做什么…" enterkeyhint="send"></textarea>
           <div class="cbar">
             <button type="button" class="icon-btn attach" data-i18n-title="common.attach" data-i18n-aria="common.attach" title="添加图片或文件" aria-label="添加图片或文件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
-            <div class="chips is-collapsed" id="t-bar">
-              <button type="button" class="dispatch-pill" id="t-toggle" aria-expanded="false" aria-controls="t-controls" data-i18n-title="collie.dispatchTitle" title="按记忆偏好优先；点击可临时指定本次派活目标">
-                <span class="dp-lbl" id="t-toggle-lbl" data-i18n="collie.dispatchDefault">派活 · 默认</span>
-                <svg class="dp-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
-              </button>
-              <div class="dispatch-controls" id="t-controls" hidden>
-                <select id="t-machine" data-pick="chip" data-i18n-pick-title="collie.dispatchMachineTitle" data-i18n-title="collie.dispatchMachineTitle" data-title="这次在哪台电脑上做" title="这次在哪台电脑上做"></select>
-                <select id="t-kind" data-pick="chip" data-i18n-pick-title="collie.dispatchKindTitle" data-i18n-title="collie.dispatchKindTitle" data-title="这次派哪个 agent" title="这次派哪个 agent"></select>
-                <select id="t-model" data-pick="chip" data-i18n-pick-title="collie.dispatchModelTitle" data-i18n-title="collie.dispatchModelTitle" data-title="这次用哪个模型" title="这次用哪个模型"></select>
-                <select id="t-effort" data-pick="chip" data-i18n-pick-title="effort.title" data-i18n-title="effort.title" data-title="思考强度" title="思考强度"></select>
-              </div>
-              <button type="button" class="dispatch-reset" id="t-reset" data-i18n="collie.dispatchReset" data-i18n-title="collie.dispatchResetTitle" data-i18n-aria="collie.dispatchResetTitle" title="恢复默认派活" aria-label="恢复默认派活" hidden>恢复默认</button>
-            </div>
             <span class="spacer"></span>
             <button class="send" type="submit" data-i18n-title="common.sendEnter" title="发送 (Enter)"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
           </div>
@@ -899,20 +903,14 @@
       <div class="field agent-only" id="l-kinds-field">
         <label data-i18n="launch.type">类型</label>
         <div class="kinds" id="kinds">
-          <label class="kind-card"><input type="radio" name="kind" value="claude" checked>
-            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 5v22M5 16h22M8.2 8.2l15.6 15.6M23.8 8.2L8.2 23.8"/></svg><b>Claude</b><small>claude</small></label>
-          <label class="kind-card"><input type="radio" name="kind" value="codex">
-            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 4l10.4 6v12L16 28 5.6 22V10z"/><path d="M13 13l-3 3 3 3M19 13l3 3-3 3"/></svg><b>Codex</b><small>codex</small></label>
-          <label class="kind-card"><input type="radio" name="kind" value="antigravity">
-            <svg viewBox="0 0 32 32" aria-hidden="true"><ellipse cx="16" cy="16" rx="11" ry="5" transform="rotate(-30 16 16)"/><path d="M16 21V9M12 13l4-4 4 4"/></svg><b>Antigravity</b><small>agy</small></label>
-          <label class="kind-card"><input type="radio" name="kind" value="doubao">
-            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 5c5.8 0 10 4.2 10 10.2C26 21.8 21.8 27 16 27S6 21.8 6 15.2C6 9.2 10.2 5 16 5z"/><circle cx="12.5" cy="14.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="19.5" cy="14.5" r="1.4" fill="currentColor" stroke="none"/><path d="M12.5 19.5c1.1 1.1 2.2 1.6 3.5 1.6s2.4-.5 3.5-1.6"/></svg><b>Doubao</b><small>doubao</small></label>
-          <label class="kind-card"><input type="radio" name="kind" value="cursor">
-            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M8 5l16 9.5-7.2 2.1L14.5 24 8 5z"/><path d="M17.2 16.8L23 22.6"/></svg><b>Cursor</b><small>cursor-agent</small></label>
-          <label class="kind-card"><input type="radio" name="kind" value="pi">
-            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 10h18M12 10v13.5c0 1.4-.6 2.5-2 2.5M20 10v12.5c0 2 1 3.5 2.8 3.5.7 0 1.4-.2 2-.6"/></svg><b>Pi</b><small>pi</small></label>
-          <label class="kind-card"><input type="radio" name="kind" value="omp">
-            <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="11.5"/><path d="M10.5 12.5h11M13.5 12.5v7.5c0 1-.4 1.6-1.2 1.8M18.5 12.5v7c0 1.2.6 2 1.8 2"/></svg><b>Oh My Pi</b><small>omp</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="claude" checked><span class="kind-ico" data-glyph="claude" aria-hidden="true"></span><b>Claude</b><small>claude</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="codex"><span class="kind-ico" data-glyph="codex" aria-hidden="true"></span><b>Codex</b><small>codex</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="windows-codex"><span class="kind-ico" data-glyph="windows-codex" aria-hidden="true"></span><b>Windows Codex</b><small>codex.exe</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="antigravity"><span class="kind-ico" data-glyph="agy" aria-hidden="true"></span><b>Antigravity</b><small>agy</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="doubao"><span class="kind-ico" data-glyph="doubao" aria-hidden="true"></span><b>Doubao</b><small>doubao</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="cursor"><span class="kind-ico" data-glyph="cursor" aria-hidden="true"></span><b>Cursor</b><small>cursor-agent</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="pi"><span class="kind-ico" data-glyph="pi" aria-hidden="true"></span><b>Pi</b><small>pi</small></label>
+          <label class="kind-card"><input type="radio" name="kind" value="omp"><span class="kind-ico" data-glyph="omp" aria-hidden="true"></span><b>Oh My Pi</b><small>omp</small></label>
         </div>
         <p class="muted launch-kinds-empty" id="launch-kinds-empty" hidden data-i18n="launch.noInstalled">这台电脑暂未检测到已安装的独立 Agent。</p>
       </div>
@@ -1158,8 +1156,6 @@
 
 <div id="collie-head-pop" class="collie-pop chp-pop" popover="auto" role="dialog"
      data-i18n-aria="collie.head.popAria" aria-label="Collie 模型与上下文"></div>
-<div id="super-pins-pop" class="pins-pop" popover="auto" role="dialog"
-     data-i18n-aria="collie.pinned" aria-label="已钉住"></div>
 
 <!-- ───────────── semantic "+" quick menu ───────────── -->
 <div class="menu plus-menu" id="plus-menu" role="group" data-i18n-aria="plus.menuAria" aria-label="新建或派活菜单" hidden>

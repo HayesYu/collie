@@ -80,4 +80,20 @@ func TestBundleModulesValidJSAndSyncWithNodeHelper(t *testing.T) {
 	}
 	checkSync("readWebAppJS", AppJS())
 	checkSync("readWebAppCSS", AppCSS())
+
+	// 3. Served virtual app.js (comment-stripped) must be smaller than source AppJS() and pass `node --check`.
+	servedJS, err := FS.ReadFile("app.js")
+	if err != nil {
+		t.Fatalf("FS.ReadFile(app.js): %v", err)
+	}
+	if len(servedJS) >= len(AppJS()) {
+		t.Fatalf("served app.js (%d B) should be smaller than source AppJS() (%d B)", len(servedJS), len(AppJS()))
+	}
+	tmpJS := filepath.Join(t.TempDir(), "served-app.js")
+	if err := os.WriteFile(tmpJS, servedJS, 0o600); err != nil {
+		t.Fatalf("write served-app.js: %v", err)
+	}
+	if out, err := exec.Command(nodeBin, "--check", tmpJS).CombinedOutput(); err != nil {
+		t.Fatalf("node --check served app.js failed: %v\n%s", err, string(out))
+	}
 }

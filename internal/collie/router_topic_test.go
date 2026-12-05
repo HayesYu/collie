@@ -563,15 +563,25 @@ function camelToDataAttr(prop) {
   return "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
 }
 class TextNode {
-  constructor(text) { this.nodeType = 3; this.textContent = String(text ?? ""); this.parentNode = null; }
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = String(text ?? "");
+    Object.defineProperty(this, "parentNode", { value: null, writable: true, configurable: true, enumerable: false });
+  }
   get outerHTML() { return this.textContent; }
+  [Symbol.for("nodejs.util.inspect.custom")]() { return "<TextNode " + JSON.stringify(this.textContent.slice(0, 40)) + ">"; }
 }
 class DomNode {
   constructor(tag = "DIV", id = "") {
     this.nodeType = tag === "#fragment" ? 11 : 1;
     this.tagName = String(tag).toUpperCase();
     this.childNodes = [];
-    this.parentNode = null;
+    Object.defineProperties(this, {
+      parentNode: { value: null, writable: true, configurable: true, enumerable: false },
+      _collieNodes: { value: null, writable: true, configurable: true, enumerable: false },
+      _tdNodes: { value: null, writable: true, configurable: true, enumerable: false },
+    });
+    this[Symbol.for("nodejs.util.inspect.custom")] = () => "<DomNode " + (this.tagName || "") + "#" + (this.id || "") + "." + (this.className || "") + ">";
     this._attrs = new Map();
     this._listeners = new Map();
     this._classes = new Set();
@@ -922,7 +932,15 @@ function runSuite(label, appSrc) {
   assert.equal(mergeTh.branchCount, 0, label + ": unquoted topic merge does not invent false branch count");
   assert.equal(mergeInfo.allMsgToRoot.get("m3"), "m3", label + ": unrelated message stays separate");
   assert.equal(mergeInfo.threads.has("m3"), false, label + ": 2-msg untagged Q&A stays out of threads pills");
-  assert.ok(mergeInfo.showEntryOn.has("m2") && mergeInfo.showEntryOn.has("m6"), label + ": showEntryOn marks end of each contiguous topic run");
+  T.renderSuper({ force: true });
+  const mergeHtml = getEl("#super-thread").innerHTML;
+  assert.ok(!mergeHtml.includes("thread-entry") && !mergeHtml.includes("msg-foot"), label + ": Plan A removes bottom thread-entry bar");
+  assert.equal((mergeHtml.match(/class="re"/g) || []).length, 1, label + ": only topic-return m5 renders a top quote bar across continuous/switched runs");
+  assert.ok(
+    mergeHtml.includes('<button type="button" class="re" data-open-thread="m1" data-focus-msg="m5" data-goto="m2"') &&
+    mergeHtml.includes('<span class="re-topic">插件误报排查</span><span class="re-snip">看图是规则冲突，正在排查。</span>'),
+    label + ": unquoted topic-return m5 renders Plan A topic quote bar pointing back to m2"
+  );
 
   // ── 2) Vague root message upgrades naturally via later tagged reply + zero-rebuild drawer update ──
   const upInitEntries = [
@@ -955,7 +973,7 @@ function runSuite(label, appSrc) {
   assert.deepEqual(Array.from(upTh.list, (e) => e.id), ["u1", "u2", "u3", "u4"], label + ": entire quote chain upgrades together");
   assert.equal(tdTitle.textContent, "构建依赖冲突排查", label + ": open drawer title updates in-place");
   assert.equal(tdList._tdPatchStats.fullRebuilds, 1, label + ": drawer topic upgrade must NOT trigger fullRebuild");
-  assert.strictEqual(tdList.querySelector('.td-node[data-td-id="u1"]'), u1NodeBefore, label + ": existing u1 DOM node identity preserved without flicker");
+  assert.equal(tdList.querySelector('.td-node[data-td-id="u1"]') === u1NodeBefore, true, label + ": existing u1 DOM node identity preserved without flicker");
   assert.ok(getEl("#collie-threads-list").innerHTML.includes("构建依赖冲突排查"), label + ": sidebar displays upgraded topic title");
 
   // 2b) Anchor migration: open focus drawer on unquoted follow-up u5 BEFORE it merges into u1's topic -> zero fullRebuild!

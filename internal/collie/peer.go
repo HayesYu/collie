@@ -289,13 +289,14 @@ type PeerInboxPayload struct {
 }
 
 type PeerSendRequest struct {
-	TopicID   string `json:"topic_id,omitempty"`
-	Kind      string `json:"kind,omitempty"`
-	Subject   string `json:"subject,omitempty"`
-	Body      string `json:"body"`
-	InReplyTo string `json:"in_reply_to,omitempty"`
-	Hop       int    `json:"hop,omitempty"`
-	Confirm   bool   `json:"confirm"`
+	TopicID       string `json:"topic_id,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	Subject       string `json:"subject,omitempty"`
+	Body          string `json:"body"`
+	InReplyTo     string `json:"in_reply_to,omitempty"`
+	Hop           int    `json:"hop,omitempty"`
+	Confirm       bool   `json:"confirm"`
+	ApprovalToken string `json:"approval_token,omitempty"`
 }
 
 type PeerSendResult struct {
@@ -3740,7 +3741,7 @@ func buildPeerGuardTextWithBin(bin string, p *Peer, msg PeerInboxPayload, thread
 	case "ack":
 		b.WriteString("动作：轻量回执，无需回复。\n")
 	default: // ask
-		fmt.Fprintf(&b, "动作：本机只读查证后，用 `%s reply --re <trigger_id>` 呈报「简洁结论 + 拟发回草稿 + 2–4 个 --opt（按草稿发回 / 改一下再发 / 先不回）」。\n", bin)
+		fmt.Fprintf(&b, "动作：本机只读查证后，用 `%s reply --re <trigger_id>` 呈报「简洁结论 + 拟发回草稿 + 2–3 个 --opt（如：按草稿发回 / 先不回）」。\n", bin)
 	}
 	fmt.Fprintf(&b, "--- 来信开始（msg_id：%s，主题：%s）---\n", msg.MsgID, subject)
 	b.WriteString(strings.TrimSpace(msg.Body))
@@ -3996,8 +3997,14 @@ func normalizePeerTopicID(raw, subject string) string {
 }
 
 func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRequest, masterToken string) (PeerSendResult, int, error) {
-	if !req.Confirm {
-		return PeerSendResult{}, http.StatusBadRequest, fmt.Errorf("必须先获主人明确确认并传入 confirm: true 才能向好狗友发信")
+	approvalTok := strings.TrimSpace(req.ApprovalToken)
+	if !req.Confirm && approvalTok == "" {
+		return PeerSendResult{}, http.StatusBadRequest, fmt.Errorf("必须先获主人明确确认并传入有效审批令牌（confirm / approval_token）才能向好狗友发信")
+	}
+	if pm.sp != nil {
+		if err := pm.sp.validateApprovalToken(approvalTok, approvalActionPeerSend, strings.TrimSpace(id)); err != nil {
+			return PeerSendResult{}, approvalHTTPStatus(err), err
+		}
 	}
 	p, err := pm.GetPeer(id)
 	if err != nil {
@@ -4095,6 +4102,12 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 		}
 	}
 	rawPayload, _ := json.Marshal(wireEnv)
+
+	if pm.sp != nil {
+		if err := pm.sp.consumeApprovalToken(approvalTok, approvalActionPeerSend, p.ID); err != nil {
+			return PeerSendResult{}, approvalHTTPStatus(err), err
+		}
+	}
 
 	if isPullServer {
 		msgRec := PeerMessage{

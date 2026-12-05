@@ -109,7 +109,7 @@ Protocol:
 
 支持 macOS、Linux（`amd64` / `arm64`）与 Windows（**WSL2**）。一行安装命令自动校验 SHA-256、安装到 `~/.local/bin/collie`、在缺少 [herdr](https://herdr.dev) 时一并装好，并注册后台服务（macOS 用 `launchd`，Linux 用 `systemd --user`）。之后重跑同一条命令就是原地升级。
 
-> **Windows（WSL2）**：直接在 **WSL2（Ubuntu / Debian）** 终端内运行下面同一条命令即可（开箱复用 Linux 二进制）；纯查看或拍板时，直接用 Windows Chrome / Edge 打开 hub 网页即可。
+> **Windows（WSL2）**：直接在 **WSL2（Ubuntu / Debian）** 终端内运行下面同一条命令即可（开箱复用 Linux 二进制）；纯查看或拍板时，直接用 Windows Chrome / Edge 打开 hub 网页即可。如需从 WSL2 启动原生 Windows Codex 后端（含已配置的 Computer Use），并保留原有 Linux Codex，请见 [Windows Codex worker 指南](docs/windows-codex.md)。
 
 <details>
 <summary><b>让本机 AI 助手帮你安装并自检 Collie</b></summary>

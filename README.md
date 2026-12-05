@@ -109,7 +109,7 @@ Protocol:
 
 macOS, Linux (`amd64` / `arm64`), and Windows via **WSL2**. One command verifies SHA-256 checksums, installs `collie` to `~/.local/bin/collie`, installs [herdr](https://herdr.dev) if missing, and registers a background service (`launchd` or `systemd --user`). Re-running upgrades in place.
 
-> **Windows (WSL2):** Run the exact same command inside a **WSL2 (Ubuntu / Debian)** terminal—it uses the Linux binary out of the box. If you only want to view or steer remote agents from Windows, open the hub URL in Chrome or Edge.
+> **Windows (WSL2):** Run the exact same command inside a **WSL2 (Ubuntu / Debian)** terminal—it uses the Linux binary out of the box. If you only want to view or steer remote agents from Windows, open the hub URL in Chrome or Edge. To run the native Windows Codex backend (including configured Computer Use) from WSL2 without replacing Linux Codex, see [Windows Codex workers](docs/windows-codex.md).
 
 <details>
 <summary><b>Ask your AI assistant to install &amp; verify Collie for you</b></summary>

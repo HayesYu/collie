@@ -107,13 +107,28 @@ var (
 		`please\s+sign\s+in\s+to\s+(?:view|continue|use)|` +
 		`launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|` +
 		`authentication\s+required\.?\s+please\s+visit\s+the\s+url\s+to\s+log\s*in|` +
-		`please\s+run\s+/login\b|` +
-		`run\s+['"]?(?:claude\s+auth\s+login|codex\s+login|cursor-agent\s+login)['"]?` +
+		`login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|` +
+		`(?:your\s+)?(?:login|session|oauth\s+token)\s+(?:has\s+)?(?:expired|timed?\s*out|reached\s+its\s+time\s+limit)\b|` +
+		`(?:please\s+)?(?:run|type|use)\s+/login\b|` +
+		`run\s+['"]?(?:claude\s+auth\s+login|codex\s+login|(?:cursor-)?agent\s+login)['"]?|` +
+		`登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录` +
 		`)`)
 
-	// Paired cues for TUI login-method selectors (Antigravity, Claude Code, Codex).
-	cliAuthSelectHeaderRe = regexp.MustCompile(`(?i)(?:select\s+login\s+method|choose\s+(?:a\s+)?login\s+method|choose\s+how\s+to\s+sign\s+in|how\s+would\s+you\s+like\s+to\s+sign\s+in|sign\s+in\s+to\s+(?:antigravity|claude|codex|cursor))`)
-	cliAuthSelectOptionRe = regexp.MustCompile(`(?i)(?:google\s+oauth|use\s+a\s+google\s+cloud\s+project|claude\s+account(?:\s+with\s+subscription)?|anthropic\s+console\s+account|sign\s+in\s+with\s+chatgpt|sign\s+in\s+with\s+api\s+key|device\s+code|login\s+with\s+google)`)
+	// Full-sentence CLI banners that remain unmistakable even when preceded by
+	// a short prefix (such as "Error: " or a status icon). Shorter phrases like
+	// "/login" or "Login reached its time limit" require a structured error lead
+	// (workerSummaryLeadRe) so prose or task prompts discussing them never trip.
+	cliAuthStrongBannerRe = regexp.MustCompile(`(?i)(` +
+		`welcome\s+to\s+the\s+antigravity\s+cli\.?\s+you\s+are\s+currently\s+not\s+signed\s+in|` +
+		`you\s+are\s+currently\s+not\s+signed\s+in|` +
+		`please\s+sign\s+in\s+to\s+(?:view|continue|use)|` +
+		`launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|` +
+		`authentication\s+required\.?\s+please\s+visit\s+the\s+url\s+to\s+log\s*in` +
+		`)`)
+
+	// Paired cues for TUI login-method selectors (Antigravity, Claude Code, Codex, Gemini).
+	cliAuthSelectHeaderRe = regexp.MustCompile(`(?i)(?:select\s+(?:login|auth)\s+method|choose\s+(?:a\s+)?(?:login|auth)\s+method|choose\s+how\s+to\s+sign\s+in|how\s+would\s+you\s+like\s+to\s+sign\s+in|sign\s+in\s+to\s+(?:antigravity|claude|codex|cursor|gemini))`)
+	cliAuthSelectOptionRe = regexp.MustCompile(`(?i)(?:google\s+oauth|use\s+a\s+google\s+cloud\s+project|use\s+gemini\s+api\s+key|claude\s+account(?:\s+with\s+subscription)?|anthropic\s+console\s+account|sign\s+in\s+with\s+chatgpt|sign\s+in\s+with\s+api\s+key|device\s+code|login\s+with\s+google)`)
 
 	// Paired cues for Codex / Claude welcome sign-in screens without a "Select login method" title.
 	cliAuthWelcomeSignInRe = regexp.MustCompile(`(?i)(?:sign\s+in\s+with\s+chatgpt)`)
@@ -130,13 +145,38 @@ var (
 
 	// Used to classify whether an auth RouterErrorView specifically represents
 	// "underlying CLI not signed in yet" versus an expired token / 401.
-	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|尚未登录|未登录)`)
+	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|尚未登录|未登录|登录(?:超时|已?过期|已?失效)|请重新登录)`)
 )
 
-var cliAuthCodeLineRe = regexp.MustCompile(`^(?://|/\*|\*\s|\+|- |\d+\s*[:│|]\s|["'\x60])`)
+var (
+	cliAuthCodeLineRe   = regexp.MustCompile(`^(?://|/\*|\*\s|\+|- |\d+\s*[:│|]\s|["'\x60])`)
+	cliAuthMenuChoiceRe = regexp.MustCompile(`^[❯›>]\s*\d+[.)]\s`)
+)
 
 func isCodeOrDiffLine(s string) bool {
 	return cliAuthCodeLineRe.MatchString(strings.TrimSpace(s))
+}
+
+func isUserPromptInputLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if cliAuthMenuChoiceRe.MatchString(t) {
+		return false
+	}
+	return strings.HasPrefix(t, "❯ ") || strings.HasPrefix(t, "› ") || strings.HasPrefix(t, "> ") || t == "❯" || t == "›" || t == ">"
+}
+
+func matchCLIAuthBannerLine(line string) string {
+	cleaned := trimWorkerErrorLine(line)
+	if cleaned == "" || !cliAuthBannerRe.MatchString(cleaned) {
+		return ""
+	}
+	if hasExplicitErrorPrefix(line) || workerSummaryLeadRe.MatchString(cleaned) || cliAuthStrongBannerRe.MatchString(cleaned) {
+		return cleaned
+	}
+	return ""
 }
 
 // detectCLIAuthWall inspects a terminal pane screen and reports whether the
@@ -164,12 +204,18 @@ func detectCLIAuthWall(screen string) (cliAuthWall, bool) {
 		if info.isTool || isToolOutputLine(info.trimmed) {
 			continue
 		}
-		if looksLikeToolJSONLine(info.trimmed) || isCodeOrDiffLine(info.trimmed) {
+		if looksLikeToolJSONLine(info.trimmed) || isCodeOrDiffLine(info.trimmed) || isUserPromptInputLine(info.trimmed) {
 			continue
 		}
 		// Assistant response bullets indicate a running, authenticated conversation
-		// rather than a startup/TUI login screen.
+		// rather than a startup/TUI login screen — except when the CLI itself
+		// prints a structured auth/login error line with a response bullet
+		// (e.g. "⏺ Login reached its time limit · Please run /login").
 		if strings.HasPrefix(info.trimmed, "⏺ ") || strings.HasPrefix(info.trimmed, "● ") {
+			if m := matchCLIAuthBannerLine(info.trimmed); m != "" {
+				visible = append(visible, m)
+				continue
+			}
 			// Reset prior lines so an earlier startup banner cannot bleed past
 			// an active assistant reply.
 			visible = visible[:0]
@@ -192,11 +238,14 @@ func detectCLIAuthWall(screen string) (cliAuthWall, bool) {
 		return cliAuthWall{Reason: clip(reason, 180), Waiting: true}, true
 	}
 
-	// 2. Unambiguous CLI login banner (e.g. Antigravity "Welcome to the Antigravity CLI. You are currently not signed in.").
-	if m := firstMatchingLine(visible, cliAuthBannerRe); m != "" {
-		waiting := strings.Contains(strings.ToLower(joined), "visit the url to log in") ||
-			(cliAuthWaitingHeaderRe.MatchString(joined) && cliAuthOAuthURLRe.MatchString(joined))
-		return cliAuthWall{Reason: clip(m, 180), Waiting: waiting}, true
+	// 2. Unambiguous CLI login banner (e.g. Antigravity "Welcome to the Antigravity CLI. You are currently not signed in."
+	// or Claude "Login reached its time limit · Please run /login").
+	for _, line := range visible {
+		if m := matchCLIAuthBannerLine(line); m != "" {
+			waiting := strings.Contains(strings.ToLower(joined), "visit the url to log in") ||
+				(cliAuthWaitingHeaderRe.MatchString(joined) && cliAuthOAuthURLRe.MatchString(joined))
+			return cliAuthWall{Reason: clip(m, 180), Waiting: waiting}, true
+		}
 	}
 
 	// 3. TUI login-method selector ("Select login method:" + provider choices).
@@ -268,11 +317,17 @@ func formatWorkerCLIAuthError(kind string) string {
 	return fmt.Sprintf("底层 %s CLI（%s）尚未登录：请在终端运行 %s 完成登录", spec.DisplayName, spec.Bin, spec.LoginCmd)
 }
 
-func formatWorkerCLIAuthTrigger(workerName, kind string) string {
+func formatWorkerCLIAuthTrigger(workerName, kind string, reasons ...string) string {
 	spec := cliAuthSpecFor(kind)
+	detail := ""
+	if len(reasons) > 0 {
+		if r := clip(strings.TrimSpace(reasons[0]), 180); r != "" {
+			detail = fmt.Sprintf(" (screen: %s)", r)
+		}
+	}
 	return fmt.Sprintf(
-		"worker %s stopped because the underlying %s CLI (%s) is not signed in on its machine (this is the CLI login, NOT Collie itself). "+
+		"worker %s stopped because the underlying %s CLI (%s) is not signed in or its login timed out on its machine%s (this is the CLI login, NOT Collie itself). "+
 			"Do not retry %s or answer an OAuth prompt in its pane; hand the job to another signed-in engine if available, or tell the human in one line to run `%s` in their terminal to sign in.",
-		workerName, spec.DisplayName, spec.Bin, spec.Bin, spec.LoginCmd,
+		workerName, spec.DisplayName, spec.Bin, detail, spec.Bin, spec.LoginCmd,
 	)
 }

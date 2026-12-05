@@ -238,6 +238,176 @@ func TestSuperWindow60Unread180Earlier80AndTopicsCompat(t *testing.T) {
 	}
 }
 
+func TestSuperEarlierAnchorWindowAndAfterPagination(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	herdr := newHerdr(filepath.Join(dir, "missing-herdr.sock"), "devbox", dir)
+	herdr.local.conn.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("offline") }
+	srv := &Server{herdr: herdr, token: "tok", home: dir, web: fstest.MapFS{}, auths: newAuth(db, "tok")}
+	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+
+	type earlierResp struct {
+		Entries  []*Entry `json:"entries"`
+		More     bool     `json:"more"`
+		HasOlder bool     `json:"has_older"`
+		HasNewer bool     `json:"has_newer"`
+		OldestID string   `json:"oldest_id"`
+		NewestID string   `json:"newest_id"`
+	}
+	call := func(path string) (int, earlierResp) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.superEarlier(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var resp earlierResp
+		if rec.Code == 200 {
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("GET %s invalid JSON: %v\n%s", path, err, rec.Body.String())
+			}
+		}
+		return rec.Code, resp
+	}
+
+	// 1) Empty DB & invalid parameter validation
+	if code, _ := call("/api/super/earlier?anchor=bad"); code != 400 {
+		t.Fatalf("invalid anchor status=%d, want 400", code)
+	}
+	if code, _ := call("/api/super/earlier?after=bad"); code != 400 {
+		t.Fatalf("invalid after status=%d, want 400", code)
+	}
+	if code, _ := call("/api/super/earlier?before=bad"); code != 400 {
+		t.Fatalf("invalid before status=%d, want 400", code)
+	}
+	if code, r := call("/api/super/earlier?anchor=e10"); code != 200 || len(r.Entries) != 0 || r.HasOlder || r.HasNewer || r.More || r.OldestID != "" || r.NewestID != "" {
+		t.Fatalf("empty DB anchor = code:%d %+v", code, r)
+	}
+	if code, r := call("/api/super/earlier?after=e10"); code != 200 || len(r.Entries) != 0 || r.HasNewer || r.More {
+		t.Fatalf("empty DB after = code:%d %+v", code, r)
+	}
+
+	// Seed 500 main entries (skipping e255 to test missing-anchor gap; e250 uses legacy thread=""),
+	// plus non-main thread entries that must stay excluded.
+	now := time.Now()
+	base := now.Add(-6 * time.Hour)
+	for i := 1; i <= 500; i++ {
+		if i == 255 {
+			// Insert an entry in another thread at n=255 so chat:main has a true gap at e255.
+			e := &Entry{ID: fmt.Sprintf("e%d", i), Thread: "chat:other", Role: "collie", Text: "other thread", At: base.Add(time.Duration(i) * time.Second)}
+			if err := upsertEntryData(db, e); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		th := mainThread
+		if i == 250 {
+			th = "" // legacy main-thread row
+		}
+		role := "user"
+		if i%2 == 0 {
+			role = "collie"
+		}
+		e := &Entry{ID: fmt.Sprintf("e%d", i), Thread: th, Role: role, Text: fmt.Sprintf("msg #%d", i), At: base.Add(time.Duration(i) * time.Second)}
+		if err := upsertEntryData(db, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Add unflushed in-memory entry e501 to ensure anchor/after flush memory to SQLite.
+	st.Entries = append(st.Entries, &Entry{ID: "e501", Thread: mainThread, Role: "collie", Text: "unflushed tail", At: now})
+	sp.dirty = true
+
+	// 2) Middle anchor with default win=120: 120 before + e250 + 120 after = 241 entries (skipping non-main e255)
+	code, mid := call("/api/super/earlier?anchor=e250")
+	if code != 200 || len(mid.Entries) != 241 || !mid.HasOlder || !mid.More || !mid.HasNewer {
+		t.Fatalf("middle anchor = code:%d len:%d hasOlder:%v more:%v hasNewer:%v", code, len(mid.Entries), mid.HasOlder, mid.More, mid.HasNewer)
+	}
+	if mid.OldestID != "e130" || mid.NewestID != "e371" || mid.Entries[0].ID != "e130" || mid.Entries[len(mid.Entries)-1].ID != "e371" {
+		t.Fatalf("middle anchor bounds = [%s..%s], want [e130..e371]", mid.OldestID, mid.NewestID)
+	}
+	found250 := false
+	for i, e := range mid.Entries {
+		if e.ID == "e255" {
+			t.Fatalf("non-main entry e255 leaked into chat:main anchor window")
+		}
+		if e.ID == "e250" {
+			found250 = true
+		}
+		if i > 0 && idNum(mid.Entries[i-1].ID) >= idNum(e.ID) {
+			t.Fatalf("middle anchor not oldest-first at %d: %s >= %s", i, mid.Entries[i-1].ID, e.ID)
+		}
+	}
+	if !found250 {
+		t.Fatalf("legacy empty-thread anchor e250 missing from window")
+	}
+
+	// 3) Clamping excessive win=9999 -> maxWin=200 (200 before + anchor + 200 after = 401 max)
+	code, clamped := call("/api/super/earlier?anchor=e250&win=9999")
+	if code != 200 || len(clamped.Entries) != 401 || !clamped.HasOlder || !clamped.HasNewer {
+		t.Fatalf("clamped anchor = code:%d len:%d hasOlder:%v hasNewer:%v, want 401/true/true", code, len(clamped.Entries), clamped.HasOlder, clamped.HasNewer)
+	}
+
+	// 4) Near-start boundary: anchor=e5&win=20 -> e1..e25 (25 entries), has_older=false, has_newer=true
+	code, nearStart := call("/api/super/earlier?anchor=e5&win=20")
+	if code != 200 || len(nearStart.Entries) != 25 || nearStart.HasOlder || nearStart.More || !nearStart.HasNewer || nearStart.OldestID != "e1" || nearStart.NewestID != "e25" {
+		t.Fatalf("near-start anchor = code:%d len:%d old:%v new:%v [%s..%s]", code, len(nearStart.Entries), nearStart.HasOlder, nearStart.HasNewer, nearStart.OldestID, nearStart.NewestID)
+	}
+
+	// 5) Near-end boundary (includes unflushed e501): anchor=e495&win=20 -> e475..e501 (27 entries), has_older=true, has_newer=false
+	code, nearEnd := call("/api/super/earlier?anchor=e495&win=20")
+	if code != 200 || len(nearEnd.Entries) != 27 || !nearEnd.HasOlder || nearEnd.HasNewer || nearEnd.OldestID != "e475" || nearEnd.NewestID != "e501" {
+		t.Fatalf("near-end anchor = code:%d len:%d old:%v new:%v [%s..%s]", code, len(nearEnd.Entries), nearEnd.HasOlder, nearEnd.HasNewer, nearEnd.OldestID, nearEnd.NewestID)
+	}
+
+	// 6) Missing-anchor gap (e255 not in chat:main): win=10 returns 10 older (e245..e254) + 10 newer (e256..e265) = 20 entries
+	code, gap := call("/api/super/earlier?anchor=e255&win=10")
+	if code != 200 || len(gap.Entries) != 20 || !gap.HasOlder || !gap.HasNewer || gap.OldestID != "e245" || gap.NewestID != "e265" {
+		t.Fatalf("gap anchor = code:%d len:%d old:%v new:%v [%s..%s]", code, len(gap.Entries), gap.HasOlder, gap.HasNewer, gap.OldestID, gap.NewestID)
+	}
+
+	// 7) Anchor past max (e9999&win=10): returns last 10 entries (e492..e501), has_older=true, has_newer=false
+	code, pastMax := call("/api/super/earlier?anchor=e9999&win=10")
+	if code != 200 || len(pastMax.Entries) != 10 || !pastMax.HasOlder || pastMax.HasNewer || pastMax.OldestID != "e492" || pastMax.NewestID != "e501" {
+		t.Fatalf("past-max anchor = code:%d len:%d old:%v new:%v [%s..%s]", code, len(pastMax.Entries), pastMax.HasOlder, pastMax.HasNewer, pastMax.OldestID, pastMax.NewestID)
+	}
+
+	// 8) Forward pagination: after=e371&limit=80 -> e372..e451 (80, has_newer=true), then e452..e501 (50, has_newer=false), then empty
+	code, a1 := call("/api/super/earlier?after=e371&limit=80")
+	if code != 200 || len(a1.Entries) != 80 || !a1.More || !a1.HasNewer || a1.OldestID != "e372" || a1.NewestID != "e451" {
+		t.Fatalf("after page 1 = code:%d len:%d more:%v new:%v [%s..%s]", code, len(a1.Entries), a1.More, a1.HasNewer, a1.OldestID, a1.NewestID)
+	}
+	code, a2 := call("/api/super/earlier?after=e451&limit=80")
+	if code != 200 || len(a2.Entries) != 50 || a2.More || a2.HasNewer || a2.OldestID != "e452" || a2.NewestID != "e501" {
+		t.Fatalf("after page 2 = code:%d len:%d more:%v new:%v [%s..%s]", code, len(a2.Entries), a2.More, a2.HasNewer, a2.OldestID, a2.NewestID)
+	}
+	code, a3 := call("/api/super/earlier?after=e501&limit=80")
+	if code != 200 || len(a3.Entries) != 0 || a3.More || a3.HasNewer || a3.OldestID != "" || a3.NewestID != "" {
+		t.Fatalf("after past end = code:%d %+v", code, a3)
+	}
+	code, aClamp := call("/api/super/earlier?after=e1&limit=9999")
+	if code != 200 || len(aClamp.Entries) != 200 || !aClamp.HasNewer || aClamp.OldestID != "e2" || aClamp.NewestID != "e201" {
+		t.Fatalf("after clamped = code:%d len:%d new:%v [%s..%s]", code, len(aClamp.Entries), aClamp.HasNewer, aClamp.OldestID, aClamp.NewestID)
+	}
+
+	// 9) Backward-compatible before + custom limit & until
+	code, bLim := call("/api/super/earlier?before=e300&limit=50")
+	if code != 200 || len(bLim.Entries) != 50 || !bLim.More || !bLim.HasOlder || bLim.NewestID != "e299" {
+		t.Fatalf("before limit=50 = code:%d len:%d more:%v old:%v [%s..%s]", code, len(bLim.Entries), bLim.More, bLim.HasOlder, bLim.OldestID, bLim.NewestID)
+	}
+	code, bUntil := call("/api/super/earlier?before=e100&until=e40")
+	if code != 200 || bUntil.OldestID != "e4" || bUntil.NewestID != "e99" || !bUntil.More {
+		t.Fatalf("before+until = code:%d len:%d more:%v [%s..%s]", code, len(bUntil.Entries), bUntil.More, bUntil.OldestID, bUntil.NewestID)
+	}
+}
+
 func TestChatWindowBottomAutoTrimAndTopicsCompatJS(t *testing.T) {
 	t.Parallel()
 	nodeBin, err := exec.LookPath("node")
@@ -410,8 +580,7 @@ function createHarness(label, appSrc, opts = {}) {
       return { top, left: 0, right: this.clientWidth, bottom: top + h, width: this.clientWidth, height: h };
     }
     querySelector(sel) {
-      if (sel === "dialog[open]") return null;
-      if (sel === "#unread-sep") return null;
+      if (sel === "dialog[open]" || sel === "#unread-sep" || sel.includes(".is-pending")) return null;
       const idM = /data-id="([^"]+)"/.exec(sel);
       if (idM) {
         const want = idM[1].replace(/\\/g, "");
@@ -484,7 +653,11 @@ function createHarness(label, appSrc, opts = {}) {
     documentElement: new MiniNode("HTML"),
     body: new MiniNode("BODY"),
     head: new MiniNode("HEAD"),
-    querySelector: (s) => (s === "dialog[open]" ? null : getEl(s)),
+    querySelector: (s) => {
+      if (s === "dialog[open]") return null;
+      if (String(s).includes('data-id="')) return threadBox.querySelector(s);
+      return getEl(s);
+    },
     querySelectorAll: () => [],
     getElementById: (id) => getEl("#" + id),
     createElement(tag) {
@@ -578,20 +751,44 @@ function createHarness(label, appSrc, opts = {}) {
       if (u.startsWith("/api/super/earlier")) {
         earlierCalls.push(u);
         const sp = new URLSearchParams(u.split("?")[1] || "");
+        const anchor = Number((sp.get("anchor") || "").replace(/^e/, "")) || 0;
+        const after = Number((sp.get("after") || "").replace(/^e/, "")) || 0;
         const before = Number((sp.get("before") || "").replace(/^e/, "")) || 0;
         const until = Number((sp.get("until") || "").replace(/^e/, "")) || 0;
-        let slice;
-        let more = false;
-        if (until > 0 && until < before) {
-          const start = Math.max(1, until - 36);
-          slice = dbEntries.filter((e) => { const n = Number(e.id.slice(1)); return n >= start && n < before; });
-          more = start > 1;
+        let payload;
+        if (anchor > 0) {
+          const win = Math.min(200, Math.max(1, Number(sp.get("win")) || 120));
+          const olderAll = dbEntries.filter((e) => Number(e.id.slice(1)) < anchor);
+          const newerAll = dbEntries.filter((e) => Number(e.id.slice(1)) >= anchor);
+          const hasOlder = olderAll.length > win;
+          const oSlice = hasOlder ? olderAll.slice(olderAll.length - win) : olderAll;
+          const hasAnchor = newerAll.length > 0 && Number(newerAll[0].id.slice(1)) === anchor;
+          const wantNewer = hasAnchor ? win + 1 : win;
+          const hasNewer = newerAll.length > wantNewer;
+          const nSlice = hasNewer ? newerAll.slice(0, wantNewer) : newerAll;
+          const slice = [...oSlice, ...nSlice];
+          payload = { entries: slice, more: hasOlder, has_older: hasOlder, has_newer: hasNewer, oldest_id: slice[0]?.id || "", newest_id: slice[slice.length - 1]?.id || "" };
+        } else if (after > 0) {
+          const lim = Math.min(200, Math.max(1, Number(sp.get("limit")) || 80));
+          const pool = dbEntries.filter((e) => Number(e.id.slice(1)) > after);
+          const hasNewer = pool.length > lim;
+          const slice = hasNewer ? pool.slice(0, lim) : pool;
+          payload = { entries: slice, more: hasNewer, has_newer: hasNewer, oldest_id: slice[0]?.id || "", newest_id: slice[slice.length - 1]?.id || "" };
         } else {
-          const start = Math.max(1, before - 80);
-          slice = dbEntries.filter((e) => { const n = Number(e.id.slice(1)); return n >= start && n < before; });
-          more = start > 1;
+          let slice;
+          let more = false;
+          if (until > 0 && until < before) {
+            const start = Math.max(1, until - 36);
+            slice = dbEntries.filter((e) => { const n = Number(e.id.slice(1)); return n >= start && n < before; });
+            more = start > 1;
+          } else {
+            const lim = Math.min(200, Math.max(1, Number(sp.get("limit")) || 80));
+            const pool = dbEntries.filter((e) => Number(e.id.slice(1)) < before);
+            more = pool.length > lim;
+            slice = more ? pool.slice(pool.length - lim) : pool;
+          }
+          payload = { entries: slice, more, has_older: more, oldest_id: slice[0]?.id || "", newest_id: slice[slice.length - 1]?.id || "" };
         }
-        const payload = { entries: slice, more };
         return { ok: true, status: 200, headers: { get: () => "application/json" }, text: async () => JSON.stringify(payload), json: async () => payload };
       }
       if (u.startsWith("/api/chat/read") || u.startsWith("/api/super/dismiss")) {
@@ -617,16 +814,24 @@ function createHarness(label, appSrc, opts = {}) {
     "    setState: (s) => { state = { ok: true, agents: [], shells: [], ...s }; },",
     "    renderSuper: (o) => renderSuper(o),",
     "    loadOlder: (...a) => loadOlder(...a),",
+    "    loadNewer: (...a) => loadNewer(...a),",
+    "    jumpToEntry: (...a) => jumpToEntry(...a),",
     "    maybeTrimOlderAtBottom: (s) => maybeTrimOlderAtBottom(s),",
     "    openThreadDrawer: (...a) => openThreadDrawer(...a),",
     "    closeThreadDrawer: (...a) => closeThreadDrawer(...a),",
     "    dismissPending: (id) => dismissPending(id),",
     "    setActiveJump: (v) => { activeJump = v; },",
-    "    setOlder: (arr, more) => { older = arr; olderMore = more; _chatEntriesCache = null; },",
+    "    setOlder: (arr, more) => { anchorWin = null; older = arr; olderMore = more; invalidateEntryCaches(); },",
     "    getOlderLen: () => older.length,",
     "    getOlderMore: () => olderMore,",
+    "    isAnchorWin: () => !!anchorWin,",
+    "    getAnchorWinRange: () => anchorWin ? [anchorWin.entries[0]?.id || '', anchorWin.entries[anchorWin.entries.length - 1]?.id || ''] : null,",
     "    canLoadOlder: () => canLoadOlder(),",
+    "    canLoadNewer: () => canLoadNewer(),",
     "    getChatLen: () => chatEntries().length,",
+    "    getChatIds: () => chatEntries().map((e) => e.id),",
+    "    getLatestPersistedId: () => latestPersistedEntryId(),",
+    "    getTdCacheLen: () => tdEntries.length,",
     "    getActiveThreadRoot: () => activeThreadRoot,",
     "    getTdRootFetchTriedSize: () => tdRootFetchTried.size,",
     "    addTdRootFetchTried: (id) => tdRootFetchTried.add(id),",
@@ -795,12 +1000,15 @@ async function runSuite(label, appSrc) {
   const distAfter = H.scroller.scrollHeight - H.scroller.scrollTop - H.scroller.clientHeight;
   assert.equal(distAfter, targetDist, label + ": dist from bottom preserved at exact 18px (0px visual jump), got " + distAfter);
 
-  // ── 3) Clicking off-window topic in 小本本 after trim auto-loads via /api/super/earlier?until= and opens drawer! ──
+  // ── 3) Clicking off-window topic in 小本本 after trim loads bounded anchor window into tdEntries (0 pollution in main older[])! ──
   H.earlierCalls.length = 0;
   H.T.openThreadDrawer("e50", "e52", "e52", { immediate: true });
   await H.advance(100);
-  assert.ok(H.earlierCalls.some((u) => u.includes("until=e50")), label + ": opening trimmed off-window topic loads via until=e50");
-  assert.equal(H.T.getActiveThreadRoot(), "e50", label + ": off-window topic drawer opened after on-demand fetch");
+  assert.ok(H.earlierCalls.some((u) => u.includes("anchor=e50") && u.includes("win=120")), label + ": opening trimmed off-window topic loads via anchor=e50&win=120");
+  assert.equal(H.earlierCalls.length, 1, label + ": openThreadDrawer avoids redundant gap fetches for covered targets");
+  assert.equal(H.T.getOlderLen(), 0, label + ": openThreadDrawer must NOT pollute global older[]");
+  assert.equal(H.T.getChatLen(), 60, label + ": main feed stays at 60 tail entries when opening off-window topic drawer");
+  assert.equal(H.T.getActiveThreadRoot(), "e50", label + ": off-window topic drawer opened after bounded fetch");
   H.T.closeThreadDrawer({ immediate: true });
 
   // ── 4) Upward wheel cancels pending bottom settle trim timer ──
@@ -857,6 +1065,167 @@ async function runSuite(label, appSrc) {
   assert.equal(HNoSE.T.getOlderLen(), 0, label + ": long-stay SSE crossing 250 auto-trimmed older back to 0");
   assert.equal(HNoSE.T.getChatLen(), 60, label + ": long-stay DOM remains bounded at 60 entries");
   assert.equal(HNoSE.T.getOlderMore(), true, label + ": long-stay trim keeps olderMore=true");
+
+  // ── 7) Large-history (1200 msgs) far jump -> Anchor Window (241 DOM), bidirectional sliding window (<=360 cap), 0px anchor jump, tail re-attach & #super-jump restore ──
+  const bigDb = [];
+  for (let i = 1; i <= 1200; i++) {
+    bigDb.push({ id: "e" + i, role: i % 2 === 0 ? "collie" : "user", text: "远历史消息 #" + i, at: atSec(i) });
+  }
+  const bigTail = bigDb.slice(1140); // e1141..e1200 (60)
+  const HB = createHarness(label + " (anchor-win)", appSrc, { dbEntries: bigDb, withScrollend: true });
+  HB.T.setView("collie");
+  HB.T.setState({ agents: [] });
+  HB.T.setSup({ router: { status: "idle", alive: true }, entries: bigTail, earlier: true, workers: [], pending: [], pinned: [], last_read_entry_id: "e1196" }, { skipSpill: true });
+  HB.T.renderSuper({ force: true, scrollBottom: true });
+  HB.flushRAF();
+  await HB.advance(500);
+  assert.equal(HB.T.getChatLen(), 60, label + ": big-history starts at 60 tail entries");
+
+  // 7a) Far jump to e400 -> single ?anchor=e400&win=120 fetch, 241 DOM nodes (not 800!), centered within +-2px, live unread badge intact
+  HB.earlierCalls.length = 0;
+  await HB.T.jumpToEntry("e400");
+  HB.flushRAF();
+  await HB.advance(400);
+  assert.equal(HB.earlierCalls.length, 1, label + ": far jump issues exactly 1 anchor window request");
+  assert.ok(HB.earlierCalls[0].includes("anchor=e400") && HB.earlierCalls[0].includes("win=120"), label + ": far jump uses anchor=e400&win=120, got " + HB.earlierCalls[0]);
+  assert.equal(HB.T.isAnchorWin(), true, label + ": enters detached anchor-window mode");
+  assert.equal(HB.T.getChatLen(), 241, label + ": anchor window mounts ~241 entries (e280..e520)");
+  assert.equal(HB.threadBox.querySelectorAll('.msg[data-id], .event[data-id]').length, 241, label + ": DOM message node count bounded at 241");
+  assert.equal(HB.T.getOlderLen(), 0, label + ": global older[] stays 0 in anchor-window");
+  assert.equal(HB.T.canLoadOlder(), true, label + ": anchor-window canLoadOlder=true");
+  assert.equal(HB.T.canLoadNewer(), true, label + ": anchor-window canLoadNewer=true");
+  assert.equal(HB.T.getAnchorWinRange().join(".."), "e280..e520", label + ": anchor window bounds [e280..e520]");
+  assert.equal(HB.T.getLatestPersistedId(), "e1200", label + ": latestPersistedEntryId tracks live tail e1200 while detached");
+  assert.equal(HB.getEl("#super-jump").hidden, false, label + ": #super-jump stays visible in anchor-window");
+  assert.equal(HB.getEl("#super-jump").classList.contains("has-unread"), true, label + ": #super-jump preserves live unread indicator in anchor-window");
+  const e400Node = HB.threadBox.querySelector('.msg[data-id="e400"]');
+  assert.ok(e400Node, label + ": target e400 mounted in DOM");
+  const e400Rect = e400Node.getBoundingClientRect();
+  const scRect = HB.scroller.getBoundingClientRect();
+  const centerErr = Math.abs((e400Rect.top + e400Rect.height / 2) - (scRect.top + scRect.height / 2));
+  assert.ok(centerErr <= 2, label + ": far jump target e400 centered within +-2px, got " + centerErr);
+
+  // 7b) SSE update while in anchor-window must NOT yank scrollTop or spill into older[]
+  const stBeforeSSE = HB.scroller.scrollTop;
+  const e1201 = { id: "e1201", role: "collie", text: "实时新消息 #1201", at: new Date(70000).toISOString() };
+  bigDb.push(e1201);
+  HB.T.setSup({ router: { status: "idle", alive: true }, entries: [...bigTail.slice(1), e1201], earlier: true, workers: [], pending: [], pinned: [], last_read_entry_id: "e1196" });
+  HB.T.renderSuper();
+  HB.flushRAF();
+  assert.equal(HB.scroller.scrollTop, stBeforeSSE, label + ": SSE update in anchor-window causes 0px scroll drift");
+  assert.equal(HB.T.getOlderLen(), 0, label + ": SSE update in anchor-window must NOT spill into older[]");
+  assert.equal(HB.T.getChatLen(), 241, label + ": anchor-window DOM unchanged on live SSE tick");
+
+  // 7c) Bidirectional sliding window: scroll up twice (241 -> 321 -> trimmed 320), scroll down once (320 -> trimmed 320), 0px anchor drift!
+  HB.scroller.scrollTop = 200; // e282 sits at viewport top (top=0)
+  const anchorUp1Before = HB.threadBox.querySelector('.msg[data-id="e282"]').getBoundingClientRect().top;
+  await HB.T.loadOlder(true); // prepend e200..e279 -> 321 entries
+  assert.equal(HB.T.getChatLen(), 321, label + ": first upward page in anchor-window reaches 321");
+  const anchorUp1After = HB.threadBox.querySelector('.msg[data-id="e282"]').getBoundingClientRect().top;
+  assert.equal(anchorUp1After, anchorUp1Before, label + ": upward prepend in anchor-window preserves 0px anchor drift");
+
+  HB.scroller.scrollTop = 200; // e202 at viewport top
+  const anchorUp2Before = HB.threadBox.querySelector('.msg[data-id="e202"]').getBoundingClientRect().top;
+  await HB.T.loadOlder(true); // prepend e120..e199 -> 401 > 360 -> trims bottom to 320 (e120..e439)
+  assert.equal(HB.T.getChatLen(), 320, label + ": second upward page enforces bounded sliding window (320 <= 360)");
+  assert.equal(HB.T.getAnchorWinRange().join(".."), "e120..e439", label + ": upward slide trims newer bottom to [e120..e439]");
+  assert.equal(HB.T.canLoadNewer(), true, label + ": trimmed bottom keeps hasNewer=true");
+  const anchorUp2After = HB.threadBox.querySelector('.msg[data-id="e202"]').getBoundingClientRect().top;
+  assert.equal(anchorUp2After, anchorUp2Before, label + ": upward slide with bottom trim preserves 0px anchor drift");
+
+  // Now scroll near bottom of anchor-window -> loadNewer appends 80 and trims top to 320 with 0px anchor drift!
+  HB.scroller.scrollTop = HB.scroller.scrollHeight - HB.scroller.clientHeight - 200; // near bottom, e431 visible
+  const anchorDownBefore = HB.threadBox.querySelector('.msg[data-id="e431"]').getBoundingClientRect().top;
+  HB.earlierCalls.length = 0;
+  await HB.T.loadNewer(true); // after=e439&limit=80 -> e440..e519 -> 400 > 360 -> trims top to 320 (e200..e519)
+  assert.ok(HB.earlierCalls[0].includes("after=e439") && HB.earlierCalls[0].includes("limit=80"), label + ": loadNewer calls after=e439&limit=80");
+  assert.equal(HB.T.getChatLen(), 320, label + ": downward slide enforces bounded sliding window (320 <= 360)");
+  assert.equal(HB.T.getAnchorWinRange().join(".."), "e200..e519", label + ": downward slide trims older top to [e200..e519]");
+  assert.equal(HB.T.canLoadOlder(), true, label + ": trimmed top restores hasOlder=true");
+  const anchorDownAfter = HB.threadBox.querySelector('.msg[data-id="e431"]').getBoundingClientRect().top;
+  assert.equal(anchorDownAfter, anchorDownBefore, label + ": downward slide with top trim preserves exact 0px anchor drift");
+
+  // 7d) Jumping forward from hasOlder=false window (e20 -> e600) and jumping back into live tail (e1180 -> 0 network fetches!)
+  await HB.T.jumpToEntry("e20");
+  HB.flushRAF();
+  await HB.advance(300);
+  assert.equal(HB.T.isAnchorWin(), true, label + ": e20 enters anchor-window");
+  assert.equal(HB.T.canLoadOlder(), false, label + ": e20 window reaches start (hasOlder=false)");
+  assert.equal(HB.T.canLoadNewer(), true, label + ": e20 window hasNewer=true");
+  HB.earlierCalls.length = 0;
+  await HB.T.jumpToEntry("e600");
+  HB.flushRAF();
+  await HB.advance(300);
+  assert.ok(HB.earlierCalls.length === 1 && HB.earlierCalls[0].includes("anchor=e600"), label + ": forward jump from hasOlder=false fetches anchor=e600");
+  HB.earlierCalls.length = 0;
+  await HB.T.jumpToEntry("e1180");
+  HB.flushRAF();
+  await HB.advance(300);
+  assert.equal(HB.earlierCalls.length, 0, label + ": jumping to live-tail entry exits anchor-window with 0 network fetches");
+  assert.equal(HB.T.isAnchorWin(), false, label + ": live-tail jump exits anchor-window");
+  assert.equal(HB.T.getChatLen(), 60, label + ": live-tail jump restores 60-entry tail");
+
+  // 7e) Scrolling down all the way to live tail seamlessly re-attaches & auto-trims at bottom!
+  await HB.T.jumpToEntry("e960"); // window e840..e1080 (detached from live tail e1142..e1201)
+  HB.flushRAF();
+  await HB.advance(300);
+  assert.equal(HB.T.isAnchorWin(), true, label + ": e960 starts detached in anchor-window");
+  HB.scroller.scrollTop = HB.scroller.scrollHeight - HB.scroller.clientHeight - 100;
+  await HB.T.loadNewer(true); // after=e1080 -> e1081..e1160 -> overlaps live tail e1142..e1201 -> seamless re-attach!
+  assert.equal(HB.T.isAnchorWin(), false, label + ": loadNewer overlapping live tail seamlessly re-attaches");
+  assert.ok(HB.T.getChatLen() > 250 && HB.T.getChatLen() <= 360, label + ": re-attached window stays bounded <= 360, got " + HB.T.getChatLen());
+  // Now rest at exact bottom -> existing auto-trim slims back to 60 tail entries (even if scrollend fired before 1.4s flash expired)!
+  HB.scroller.scrollTop = HB.scroller.scrollHeight - HB.scroller.clientHeight;
+  HB.scroller.dispatch("scroll");
+  HB.flushRAF();
+  HB.scroller.dispatch("scrollend");
+  await HB.advance(1500);
+  assert.equal(HB.T.getChatLen(), 60, label + ": resting at bottom after re-attach auto-trims back to 60 tail entries");
+  assert.equal(HB.T.getOlderLen(), 0, label + ": older cleared after re-attach bottom trim");
+  assert.equal(HB.T.canLoadOlder(), true, label + ": canLoadOlder stays true after re-attach bottom trim");
+
+  // 7f) Clicking #super-jump inside anchor-window immediately restores 60-entry tail, live SSE, and upward prefetch!
+  await HB.T.jumpToEntry("e300");
+  HB.flushRAF();
+  await HB.advance(300);
+  assert.equal(HB.T.isAnchorWin(), true, label + ": e300 detached before #super-jump click");
+  HB.getEl("#super-jump").dispatch("click");
+  await HB.advance(250);
+  assert.equal(HB.T.isAnchorWin(), false, label + ": #super-jump exits anchor-window immediately");
+  assert.equal(HB.T.getChatLen(), 60, label + ": #super-jump restores exact 60-entry live tail");
+  assert.equal(HB.T.getOlderLen(), 0, label + ": #super-jump resets older to 0");
+  assert.equal(HB.T.canLoadOlder(), true, label + ": #super-jump restores canLoadOlder=true");
+  assert.equal(HB.scroller.scrollHeight - HB.scroller.scrollTop - HB.scroller.clientHeight, 0, label + ": #super-jump lands at exact bottom");
+  assert.equal(HB.getEl("#super-jump").hidden, true, label + ": #super-jump hides after returning to live bottom");
+  // Verify live SSE resumes normally & upward scroll fetches before=e1143
+  const e1202 = { id: "e1202", role: "collie", text: "恢复实时流 #1202", at: new Date(80000).toISOString() };
+  bigDb.push(e1202);
+  HB.T.setSup({ router: { status: "idle", alive: true }, entries: [...bigTail.slice(2), e1201, e1202], earlier: true, workers: [], pending: [], pinned: [], last_read_entry_id: "e1202" });
+  HB.T.renderSuper();
+  HB.flushRAF();
+  assert.ok(HB.T.getChatIds().includes("e1202"), label + ": live SSE appends e1202 cleanly after #super-jump restore");
+  HB.earlierCalls.length = 0;
+  await HB.advance(600);
+  HB.scroller.scrollTop = 200;
+  HB.scroller.dispatch("scroll");
+  HB.flushRAF();
+  await HB.advance(50);
+  assert.ok(HB.earlierCalls.length === 1 && HB.earlierCalls[0].includes("before=e1143"), label + ": upward scroll after restore prefetches before=e1143");
+}
+
+// ── 8) CSS content-visibility: auto & is-layout-parked sync contract (web + docs/demo) ──
+const fs = require("node:fs");
+const cssTargets = [
+  ["web/app.css", bundle.readWebAppCSS(rootDir)],
+  ["docs/demo/app.css", fs.readFileSync(path.join(rootDir, "docs", "demo", "app.css"), "utf8")],
+];
+for (const [name, css] of cssTargets) {
+  const cvAutoIdx = css.indexOf("@supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first))");
+  const cvParkIdx = css.indexOf("@supports (content-visibility: hidden)");
+  assert.ok(cvAutoIdx > 0, name + ": must gate main-feed content-visibility: auto on overflow-anchor: auto, contain-intrinsic-size, and explicit WebKit exclusion");
+  assert.ok(cvParkIdx > cvAutoIdx, name + ": is-layout-parked (CV:hidden) must follow CV:auto block");
+  assert.ok(css.includes("#super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked)"), name + ": CV:auto skips bottom 24 rows and excludes .is-layout-parked");
+  assert.ok(css.includes("#super-thread > :is(.event):nth-last-child(n+25):not(.is-layout-parked)"), name + ": CV:auto covers off-screen event rows with compact intrinsic size");
 }
 
 (async () => {

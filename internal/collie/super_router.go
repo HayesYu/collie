@@ -20,11 +20,15 @@ import (
 func (sp *Super) routerDir() string { return filepath.Join(sp.dir, "router") }
 
 func (sp *Super) ensureRouter(ctx context.Context) {
+	sp.ensureRouterOpts(ctx, false)
+}
+
+func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 	if sp.s == nil || sp.s.herdr == nil {
 		return
 	}
 	sp.mu.Lock()
-	if sp.routerLaunching || time.Since(sp.routerLaunchAt) < 45*time.Second {
+	if sp.routerLaunching || sp.hubUpdating || sp.hubRestartWaiters > 0 || time.Since(sp.routerLaunchAt) < 45*time.Second {
 		sp.mu.Unlock()
 		return
 	}
@@ -83,6 +87,16 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 				}
 			}
 		}
+		var explicitSess string
+		var launchWin contextWindowSpec
+		var launchWinFromProc bool
+		if paneID != "" && sp.s != nil {
+			explicitSess = sp.s.boundSessionFor(rkind, paneID)
+			he = nil
+			if err == nil || (errors.As(err, &he) && he.Code == "agent_not_ready") {
+				launchWin, launchWinFromProc = sp.resolveLaunchedRouterWindow(lctx, paneID, rkind, eff)
+			}
+		}
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
 		he = nil
@@ -103,10 +117,39 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 			return
 		}
 		sp.resetRouterTurnStateLocked()
+		sp.resetRouterBaselineLocked(true)
 		sp.routerErr = nil
 		sp.routerFresh = true
 		sp.routerWasAlive = true
-		sp.addEntryLocked("event", mainThread, "Collie 已唤醒（"+kind+"）", routerName, "info")
+		if paneID != "" {
+			now := sp.now()
+			persistedWin := launchWin
+			if err != nil && !launchWinFromProc {
+				persistedWin = contextWindowSpec{}
+			}
+			sp.recordCanonicalRouterLaunchWithWindowLocked(paneID, rkind, explicitSess, persistedWin, now)
+			if launchWinFromProc && launchWin.effectiveWindow() > 0 {
+				sp.routerWindowProbe = &routerWindowProbeCache{
+					paneID:  paneID,
+					session: explicitSess,
+					at:      now,
+					found:   true,
+					spec:    launchWin,
+				}
+			}
+			if !eff.AskPermissions {
+				if sp.bypassVerified == nil {
+					sp.bypassVerified = map[string]bool{}
+				}
+				sp.bypassVerified[paneID] = true
+			}
+		}
+		if !silent {
+			sp.addEntryLocked("event", mainThread, "Collie 已唤醒（"+kind+"）", routerName, "info")
+		} else {
+			sp.changed()
+			log.Printf("router woken silently (%s, pane=%s)", kind, paneID)
+		}
 	}()
 }
 
@@ -162,6 +205,7 @@ func (sp *Super) resetRouterTurnStateLocked() {
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
 	sp.routerTurnTriggers = nil
+	sp.routerTurnDeliverAfter = nil
 	sp.routerPendingAck = nil
 	sp.routerNudged = false
 	sp.routerRetries = 0
@@ -172,8 +216,470 @@ func (sp *Super) resetRouterTurnStateLocked() {
 	sp.routerIdleCheckedAt = time.Time{}
 	sp.routerStaleWorking = false
 	sp.routerIdleSince = time.Time{}
-	sp.clearRouterActivityLocked()
+	sp.routerNeedsBypassRelaunch = false
+	sp.routerBypassPane = ""
+	sp.routerBypassSession = ""
 	delete(sp.lastScreen, routerName)
+}
+
+const routerCanonicalKVKey = "router_canonical"
+
+// routerCanonicalState tracks the active canonical router pane and session
+// across Hub restarts and handovers so self-healing recovery never resurrects
+// an obsolete generation into a duplicate router pane, and resolved session
+// context windows survive Hub restarts.
+type routerCanonicalState struct {
+	PaneID            string    `json:"pane_id,omitempty"`
+	Kind              string    `json:"kind,omitempty"`
+	Session           string    `json:"session,omitempty"`
+	ContextWindow     int       `json:"context_window,omitempty"`
+	AutoCompactWindow int       `json:"auto_compact_window,omitempty"`
+	Generation        uint64    `json:"generation,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at,omitempty"`
+}
+
+func (sp *Super) routerCanonicalLocked() *routerCanonicalState {
+	if sp == nil {
+		return nil
+	}
+	if !sp.routerCanonicalLoaded && sp.db != nil {
+		sp.routerCanonicalLoaded = true
+		var raw string
+		var st routerCanonicalState
+		if sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, routerCanonicalKVKey).Scan(&raw) == nil &&
+			json.Unmarshal([]byte(raw), &st) == nil &&
+			(st.PaneID != "" || st.Session != "") {
+			st.Kind = canonicalSessionKind(normalizeRouterLiveKind(st.Kind))
+			sp.routerCanonical = &st
+		}
+	}
+	return sp.routerCanonical
+}
+
+func (sp *Super) setRouterCanonicalLocked(st *routerCanonicalState) {
+	if sp == nil {
+		return
+	}
+	sp.routerCanonicalLoaded = true
+	if st == nil || (strings.TrimSpace(st.PaneID) == "" && strings.TrimSpace(st.Session) == "") {
+		sp.routerCanonical = nil
+		if sp.db != nil {
+			sp.db.Exec(`DELETE FROM kv WHERE k=?`, routerCanonicalKVKey)
+		}
+		return
+	}
+	cp := *st
+	cp.PaneID = strings.TrimSpace(cp.PaneID)
+	cp.Kind = canonicalSessionKind(normalizeRouterLiveKind(cp.Kind))
+	cp.Session = strings.TrimSpace(cp.Session)
+	sp.routerCanonical = &cp
+	if sp.db != nil {
+		if b, err := json.Marshal(&cp); err == nil {
+			sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, routerCanonicalKVKey, string(b))
+		}
+	}
+}
+
+func (sp *Super) recordCanonicalRouterLaunchLocked(paneID, kind, session string, now time.Time) {
+	sp.recordCanonicalRouterLaunchWithWindowLocked(paneID, kind, session, contextWindowSpec{}, now)
+}
+
+func (sp *Super) recordCanonicalRouterLaunchWithWindowLocked(paneID, kind, session string, win contextWindowSpec, now time.Time) {
+	if sp == nil {
+		return
+	}
+	paneID = strings.TrimSpace(paneID)
+	session = strings.TrimSpace(session)
+	if paneID == "" && session == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	win = sanitizeContextWindowSpec(win.ContextWindow, win.AutoCompactWindow)
+	var gen uint64
+	if prev := sp.routerCanonicalLocked(); prev != nil {
+		gen = prev.Generation
+	}
+	sp.routerWindowProbe = nil
+	sp.setRouterCanonicalLocked(&routerCanonicalState{
+		PaneID:            paneID,
+		Kind:              kind,
+		Session:           session,
+		ContextWindow:     win.ContextWindow,
+		AutoCompactWindow: win.AutoCompactWindow,
+		Generation:        gen + 1,
+		UpdatedAt:         now,
+	})
+}
+
+func (sp *Super) setRouterCanonicalWindowLocked(pane, kind, session string, win contextWindowSpec, now time.Time) {
+	if sp == nil {
+		return
+	}
+	win = sanitizeContextWindowSpec(win.ContextWindow, win.AutoCompactWindow)
+	if win.effectiveWindow() <= 0 {
+		return
+	}
+	pane = strings.TrimSpace(pane)
+	session = strings.TrimSpace(session)
+	if pane == "" && session == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	normKind := canonicalSessionKind(normalizeRouterLiveKind(kind))
+	cur := sp.routerCanonicalLocked()
+	if cur == nil {
+		sp.setRouterCanonicalLocked(&routerCanonicalState{
+			PaneID:            pane,
+			Kind:              normKind,
+			Session:           session,
+			ContextWindow:     win.ContextWindow,
+			AutoCompactWindow: win.AutoCompactWindow,
+			Generation:        1,
+			UpdatedAt:         now,
+		})
+		return
+	}
+	matched := (cur.PaneID != "" && pane != "" && cur.PaneID == pane) ||
+		(cur.Session != "" && session != "" && cur.Session == session)
+	if !matched {
+		return
+	}
+	if cur.ContextWindow == win.ContextWindow && cur.AutoCompactWindow == win.AutoCompactWindow {
+		return
+	}
+	next := *cur
+	if pane != "" && next.PaneID == "" {
+		next.PaneID = pane
+	}
+	if session != "" && next.Session == "" {
+		next.Session = session
+	}
+	if normKind != "" && next.Kind == "" {
+		next.Kind = normKind
+	}
+	next.ContextWindow = win.ContextWindow
+	next.AutoCompactWindow = win.AutoCompactWindow
+	next.UpdatedAt = now
+	sp.setRouterCanonicalLocked(&next)
+}
+
+func (sp *Super) observeCanonicalRouterLocked(a liveAgent, now time.Time) {
+	if sp == nil || strings.TrimSpace(a.Pane) == "" {
+		return
+	}
+	pane := strings.TrimSpace(a.Pane)
+	kind := canonicalSessionKind(normalizeRouterLiveKind(a.Kind))
+	sess := strings.TrimSpace(a.Session)
+	cur := sp.routerCanonicalLocked()
+	if cur == nil {
+		sp.setRouterCanonicalLocked(&routerCanonicalState{
+			PaneID:     pane,
+			Kind:       kind,
+			Session:    sess,
+			Generation: 1,
+			UpdatedAt:  now,
+		})
+		return
+	}
+	if cur.PaneID == pane {
+		if (sess != "" && cur.Session != sess) || (kind != "" && cur.Kind != kind) {
+			next := *cur
+			if kind != "" {
+				next.Kind = kind
+			}
+			if sess != "" {
+				next.Session = sess
+			}
+			next.UpdatedAt = now
+			sp.setRouterCanonicalLocked(&next)
+		}
+		return
+	}
+	if sess != "" && cur.Session != "" && cur.Session == sess {
+		// Same canonical session restored under a new pane ID after herdr restart.
+		next := *cur
+		next.PaneID = pane
+		if kind != "" {
+			next.Kind = kind
+		}
+		next.UpdatedAt = now
+		sp.setRouterCanonicalLocked(&next)
+	}
+}
+
+// isEndedRouterSession reports whether (kind, session) was already archived as
+// a retired local router session (e.g. completed handover, idle rotation,
+// fallback switch, or dream). Must be called WITHOUT holding sp.mu.
+func (sp *Super) isEndedRouterSession(kind, session string) bool {
+	if sp == nil {
+		return false
+	}
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return false
+	}
+	kind = canonicalSessionKind(normalizeRouterLiveKind(kind))
+	matches := func(e *Ended) bool {
+		if e == nil || e.Name != routerName || e.Machine != "" || strings.TrimSpace(e.Session) != session {
+			return false
+		}
+		if kind != "" && e.Kind != "" && canonicalSessionKind(normalizeRouterLiveKind(e.Kind)) != kind {
+			return false
+		}
+		return true
+	}
+	if sp.db != nil {
+		var raw string
+		if sp.db.QueryRow(`SELECT v FROM kv WHERE k='ended_sessions'`).Scan(&raw) == nil && strings.TrimSpace(raw) != "" {
+			var list []*Ended
+			if json.Unmarshal([]byte(raw), &list) == nil {
+				for _, e := range list {
+					if matches(e) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	rdir := ""
+	if sp.dir != "" {
+		rdir = sp.routerDir()
+	}
+	history.Lock()
+	defer history.Unlock()
+	if sp.s != nil {
+		sp.s.loadHistory()
+	}
+	for _, e := range history.list {
+		if !matches(e) {
+			continue
+		}
+		if rdir != "" && e.Cwd != "" && !sameCleanPath(e.Cwd, rdir) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (sp *Super) workspaceOfPane(ctx context.Context, paneID string) string {
+	paneID = strings.TrimSpace(paneID)
+	if paneID == "" {
+		return ""
+	}
+	if sp != nil && sp.s != nil && sp.s.herdr != nil {
+		var p Pane
+		if err := sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": paneID}, &struct {
+			Pane *Pane `json:"pane"`
+		}{&p}); err == nil && strings.TrimSpace(p.WorkspaceID) != "" {
+			return strings.TrimSpace(p.WorkspaceID)
+		}
+	}
+	local, machine := split(paneID)
+	if ws, _, ok := strings.Cut(local, ":"); ok && ws != "" {
+		return join(ws, machine)
+	}
+	return ""
+}
+
+func (sp *Super) clearRouterBypassState(paneID string) {
+	if sp == nil {
+		return
+	}
+	paneID = strings.TrimSpace(paneID)
+	sp.mu.Lock()
+	if paneID != "" && sp.bypassVerified != nil {
+		delete(sp.bypassVerified, paneID)
+	}
+	if paneID == "" || sp.routerBypassPane == "" || sp.routerBypassPane == paneID {
+		sp.routerNeedsBypassRelaunch = false
+		sp.routerBypassPane = ""
+		sp.routerBypassSession = ""
+	}
+	sp.mu.Unlock()
+}
+
+// closeRouterPaneOnly closes ONLY obsoletePane's workspace without closing
+// keepPane or unrelated router workspaces, and cleans up stale state bound to
+// obsoletePane.
+func (sp *Super) closeRouterPaneOnly(ctx context.Context, obsoletePane, keepPane string) {
+	if sp == nil {
+		return
+	}
+	obsoletePane = strings.TrimSpace(obsoletePane)
+	keepPane = strings.TrimSpace(keepPane)
+	if obsoletePane == "" || obsoletePane == keepPane {
+		return
+	}
+	if sp.s != nil && sp.s.herdr != nil {
+		closeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		obsWS := sp.workspaceOfPane(closeCtx, obsoletePane)
+		keepWS := ""
+		if keepPane != "" {
+			keepWS = sp.workspaceOfPane(closeCtx, keepPane)
+		}
+		if obsWS != "" && (keepWS == "" || obsWS != keepWS) {
+			sp.s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": obsWS}, nil)
+		}
+		sp.s.herdr.ForgetPane(obsoletePane)
+	}
+	sp.clearRouterBypassState(obsoletePane)
+}
+
+func (sp *Super) liveLocalRouterAgents(ctx context.Context) ([]liveAgent, bool) {
+	if sp == nil || sp.s == nil || sp.s.herdr == nil {
+		return nil, false
+	}
+	_, _, candidates, answered, ok := sp.liveSnapshotWithRouters(ctx)
+	if !ok || !answered[""] {
+		return nil, false
+	}
+	return candidates, true
+}
+
+// checkRouterSessionObsolete verifies before any router self-heal/resurrection
+// whether (oldPane, kind, sessionID) has already completed handover, is part
+// of an active/persisted handover, or has been superseded by a newer canonical
+// router. Must be called WITHOUT holding sp.mu.
+func (sp *Super) checkRouterSessionObsolete(ctx context.Context, oldPane, kind, sessionID string) (obsolete bool, reason string, keepPane string) {
+	if sp == nil {
+		return false, "", ""
+	}
+	oldPane = strings.TrimSpace(oldPane)
+	sessionID = strings.TrimSpace(sessionID)
+	canonKind := canonicalSessionKind(normalizeRouterLiveKind(kind))
+
+	sp.mu.Lock()
+	var hCopy *handover
+	if sp.handover != nil {
+		cp := *sp.handover
+		hCopy = &cp
+	}
+	var canonCopy *routerCanonicalState
+	if c := sp.routerCanonicalLocked(); c != nil {
+		cp := *c
+		canonCopy = &cp
+	}
+	verified := make(map[string]bool, len(sp.bypassVerified))
+	for k, v := range sp.bypassVerified {
+		verified[k] = v
+	}
+	sp.mu.Unlock()
+
+	if hCopy == nil {
+		if hm, ok := sp.loadActiveHandover(); ok {
+			hCopy = &handover{
+				at:      hm.At,
+				kind:    hm.Kind,
+				session: hm.Session,
+				pane:    hm.Pane,
+				pct:     hm.Pct,
+				worked:  hm.Worked,
+			}
+		}
+	}
+
+	liveRouters, liveOK := sp.liveLocalRouterAgents(ctx)
+	findBestKeep := func() string {
+		var best string
+		bestScore := -1
+		for _, a := range liveRouters {
+			if a.Pane == "" || a.Pane == oldPane {
+				continue
+			}
+			if a.Session != "" && sp.isEndedRouterSession(a.Kind, a.Session) {
+				continue
+			}
+			if hCopy != nil && hCopy.matchesPaneOrSession(a.Pane, a.Kind, a.Session) {
+				continue
+			}
+			score := 1
+			if canonCopy != nil {
+				if canonCopy.PaneID != "" && a.Pane == canonCopy.PaneID {
+					score += 200
+				}
+				if canonCopy.Session != "" && a.Session != "" && a.Session == canonCopy.Session {
+					score += 150
+				}
+			}
+			if verified[a.Pane] {
+				score += 50
+			}
+			if a.Ready {
+				score += 10
+			}
+			if score > bestScore {
+				bestScore = score
+				best = a.Pane
+			}
+		}
+		return best
+	}
+
+	// 1. Session already archived as a completed handover / rotated router.
+	if sessionID != "" && sp.isEndedRouterSession(canonKind, sessionID) {
+		return true, "session_ended_handover", findBestKeep()
+	}
+
+	// 2. Session or pane matches an in-flight or persisted handover across Hub restart.
+	if hCopy != nil && hCopy.matchesPaneOrSession(oldPane, canonKind, sessionID) {
+		return true, "handover_in_progress", findBestKeep()
+	}
+
+	// 3. Superseded by persisted/in-memory canonical router state.
+	if canonCopy != nil {
+		if canonCopy.Session != "" && sessionID != "" && canonCopy.Session != sessionID {
+			return true, "superseded_by_canonical_session", findBestKeep()
+		}
+		if canonCopy.PaneID != "" && oldPane != "" && canonCopy.PaneID != oldPane {
+			for _, a := range liveRouters {
+				if a.Pane == canonCopy.PaneID && (a.Session == "" || !sp.isEndedRouterSession(a.Kind, a.Session)) {
+					return true, "superseded_by_canonical_pane", canonCopy.PaneID
+				}
+			}
+		}
+	}
+
+	// 4. Fresh live herdr verification guards against TOCTOU races and dual routers.
+	if liveOK {
+		var oldLive *liveAgent
+		for i := range liveRouters {
+			if liveRouters[i].Pane == oldPane {
+				cp := liveRouters[i]
+				oldLive = &cp
+				break
+			}
+		}
+		if oldLive == nil {
+			return true, "pane_no_longer_live", findBestKeep()
+		}
+		liveSess := strings.TrimSpace(oldLive.Session)
+		if liveSess != "" && sp.isEndedRouterSession(firstNonEmpty(oldLive.Kind, canonKind), liveSess) {
+			return true, "session_ended_handover", findBestKeep()
+		}
+		if sessionID != "" && liveSess != "" && liveSess != sessionID {
+			return true, "session_changed", oldPane
+		}
+		if keep := findBestKeep(); keep != "" {
+			for _, a := range liveRouters {
+				if a.Pane != keep {
+					continue
+				}
+				if (canonCopy != nil && (a.Pane == canonCopy.PaneID || (canonCopy.Session != "" && a.Session == canonCopy.Session))) ||
+					(a.Session != "" && sessionID != "" && a.Session != sessionID) ||
+					verified[a.Pane] {
+					return true, "superseded_by_live_canonical", keep
+				}
+			}
+		}
+	}
+
+	return false, "", ""
 }
 
 func (sp *Super) closeRouterWorkspaces(ctx context.Context, paneID string) {
@@ -207,6 +713,10 @@ func (sp *Super) closeStaleRouterWorkspaces(ctx context.Context) {
 }
 
 func (sp *Super) RestartRouter(ctx context.Context) error {
+	return sp.restartRouter(ctx, false)
+}
+
+func (sp *Super) restartRouter(ctx context.Context, silent bool) error {
 	var routerPane string
 	if live, ok := sp.liveAgents(ctx); ok {
 		if a, ok := live[routerName]; ok {
@@ -216,15 +726,17 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	sp.closeRouterWorkspaces(ctx, routerPane)
 	sp.mu.Lock()
 	sp.resetRouterTurnStateLocked()
+	sp.resetRouterBaselineLocked(true)
 	sp.routerLaunchAt = time.Time{}
 	sp.routerErr = nil
+	sp.routerWindowProbe = nil
 	if blocked := slices.Clone(sp.routerBlockedTriggersLocked()); len(blocked) > 0 {
 		sp.requeueTriggersForRouterLocked(blocked)
 		sp.clearBlockedTriggersLocked()
 	}
 	sp.changed()
 	sp.mu.Unlock()
-	sp.ensureRouter(ctx)
+	sp.ensureRouterOpts(ctx, silent)
 	return nil
 }
 
@@ -276,15 +788,20 @@ func (sp *Super) routerReadsFresh() {
 	sp.mu.Unlock()
 }
 
+const routerMasterFile = "ROUTER.md"
+
 // routerInstructionMirrors lists the engine-specific instruction filenames
 // auto-discovered by supported router CLIs in the router working directory.
+// Each is maintained as a relative symlink -> "ROUTER.md" (with a plain-copy
+// fallback when the underlying filesystem disallows symlinks).
 var routerInstructionMirrors = []string{"CLAUDE.md", "AGENTS.md", "GEMINI.md"}
 
-// routerInstructionFile returns the single engine-native project instruction
-// filename auto-loaded by routerKind. Writing only the active engine's mirror
-// alongside ROUTER.md (and removing stale mirrors) prevents multi-file loaders
-// such as Antigravity (GEMINI.md + AGENTS.md) or Cursor/Pi (AGENTS.md +
-// CLAUDE.md) from injecting duplicate ~12 KB rule blocks into every turn.
+// symlinkRouterMirrorFn is overridden in unit tests to exercise restricted
+// filesystems where os.Symlink is unsupported or denied.
+var symlinkRouterMirrorFn = os.Symlink
+
+// routerInstructionFile returns the primary engine-native project instruction
+// filename auto-loaded by routerKind.
 func routerInstructionFile(kind string) string {
 	k := strings.ToLower(strings.TrimSpace(kind))
 	if canon, ok := kinds[k]; ok {
@@ -297,9 +814,68 @@ func routerInstructionFile(kind string) string {
 		return "GEMINI.md"
 	default:
 		// codex, cursor, doubao, pi, omp, and generic ACP/TUI plugins read
-		// AGENTS.md; ROUTER.md remains on disk for sessionStart fallback.
+		// AGENTS.md; ROUTER.md is the single regular-file source of truth.
 		return "AGENTS.md"
 	}
+}
+
+func writeRouterMasterFile(dir string, doc []byte) error {
+	dst := filepath.Join(dir, routerMasterFile)
+	if fi, err := os.Lstat(dst); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir()) {
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+	}
+	if existing, err := os.ReadFile(dst); err == nil && bytes.Equal(existing, doc) {
+		return nil
+	}
+	tmp, err := os.CreateTemp(dir, ".router-md-*.tmp")
+	if err != nil {
+		return os.WriteFile(dst, doc, 0o600)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(doc); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	_ = tmp.Chmod(0o600)
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return os.WriteFile(dst, doc, 0o600)
+	}
+	return nil
+}
+
+// syncRouterInstructionMirror ensures dir/<mirrorName> is a relative symlink to
+// "ROUTER.md". If it already points to "ROUTER.md", it skips without touching
+// the inode; if it is a legacy duplicate file or wrong symlink, it replaces it
+// with os.Symlink("ROUTER.md", dst), falling back to a plain file copy only
+// when symlinks fail on the host filesystem.
+func syncRouterInstructionMirror(dir, mirrorName string, doc []byte) error {
+	dst := filepath.Join(dir, mirrorName)
+	if fi, err := os.Lstat(dst); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if target, rerr := os.Readlink(dst); rerr == nil && target == routerMasterFile {
+				return nil
+			}
+		}
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := symlinkRouterMirrorFn(routerMasterFile, dst); err == nil {
+		return nil
+	}
+	// Fallback for filesystems where symlinks are disabled/unsupported.
+	_ = os.Remove(dst)
+	return os.WriteFile(dst, doc, 0o600)
 }
 
 func (sp *Super) writeRouterFiles() error {
@@ -309,7 +885,6 @@ func (sp *Super) writeRouterFiles() error {
 	}
 	sp.mu.Lock()
 	st := sp.st.Settings
-	eff := sp.effectiveRouterSettingsLocked()
 	sp.mu.Unlock()
 	words := st.ReplyChars
 	wkind := st.WorkerKind
@@ -334,6 +909,7 @@ func (sp *Super) writeRouterFiles() error {
 	layout := "   " + strings.ReplaceAll(memoryLayout, "\n", "\n   ")
 	doc := strings.NewReplacer(
 		"{{LAYOUT}}", layout,
+		"{{MEMDIR}}", sp.routerMemDisplayDir(),
 		"{{BIN}}", bin,
 		"{{WORDS}}", fmt.Sprint(words),
 		"{{WKIND}}", wkind,
@@ -342,25 +918,24 @@ func (sp *Super) writeRouterFiles() error {
 		"{{PERMS}}", permsMode,
 		"{{BUDGET}}", fmt.Sprint(upFrontBudget>>10),
 	).Replace(routerDoc)
-	activeMirror := routerInstructionFile(eff.RouterKind)
-	for _, name := range []string{"ROUTER.md", activeMirror} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o600); err != nil {
+	docBytes := []byte(doc)
+	if err := writeRouterMasterFile(dir, docBytes); err != nil {
+		return err
+	}
+	for _, mirror := range routerInstructionMirrors {
+		if err := syncRouterInstructionMirror(dir, mirror, docBytes); err != nil {
 			return err
 		}
 	}
-	for _, stale := range routerInstructionMirrors {
-		if stale == activeMirror {
-			continue
-		}
-		if err := os.Remove(filepath.Join(dir, stale)); err != nil && !os.IsNotExist(err) {
-			log.Printf("router files: remove stale %s: %v", stale, err)
-		}
+	sp.routerDocChanged(dir, docBytes)
+	if err := sp.writeRouterGuardFiles(dir); err != nil {
+		log.Printf("router guard files: %v", err)
 	}
-	sp.routerDocChanged(dir, []byte(doc))
 	// Claude Code asks before every shell command; the router's whole job is
-	// running the collie CLI and keeping memory/, so allow exactly that.
+	// running the collie CLI and keeping memory/, so allow strictly that
+	// (dream-only unrestricted shell inspection lives in memoryRules/dreamArgsLocked).
 	perms, _ := json.MarshalIndent(map[string]any{"permissions": map[string]any{
-		"allow": collieAllow(sp.bin, append(memoryRules(dir),
+		"allow": collieAllow(sp.bin, append(routerMemoryRules(dir),
 			// Read-only peeks at a worker's terminal.
 			"Bash(herdr agent read:*)", "Bash(herdr agent list:*)", "Bash(herdr agent get:*)", "Bash(herdr pane read:*)")...),
 	}}, "", "  ")
@@ -372,7 +947,109 @@ func (sp *Super) writeRouterFiles() error {
 	return nil
 }
 
-const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|please run /login|invalid api key|not\s+signed\s+in|not\s+logged\s+in|not\s+authenticated|\bunauthenticated\b|authentication\s+(?:required|failed)|please\s+(?:sign|log)\s*in|select\s+login\s+method|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit\s+reached|hit\s+your(?:\s+\w+){0,2}\s+limit|reached\s+your(?:\s+\w+){0,2}\s+limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|未登录|登录已?失效|请重新登录|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
+const (
+	routerAgySettingsFile    = ".agy-router-settings.json"
+	routerClaudeGuardRelPath = ".claude/router-guard.json"
+)
+
+func dedupCleanPaths(paths ...string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		p = filepath.Clean(p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+		if res, err := filepath.EvalSymlinks(p); err == nil {
+			res = filepath.Clean(res)
+			if res != "" && !seen[res] {
+				seen[res] = true
+				out = append(out, res)
+			}
+		}
+	}
+	return out
+}
+
+func (sp *Super) routerAgySettingsPath() string {
+	if sp == nil || sp.dir == "" {
+		return ""
+	}
+	return filepath.Join(sp.routerDir(), routerAgySettingsFile)
+}
+
+func (sp *Super) routerClaudeGuardPath() string {
+	if sp == nil || sp.dir == "" {
+		return ""
+	}
+	return filepath.Join(sp.routerDir(), routerClaudeGuardRelPath)
+}
+
+// agyRouterSettings builds session-scoped Antigravity CLI settings for the
+// router: non-workspace access is confined to ~/.collie (router/, uploads/,
+// token/addr via --add-dir and read_file/write_file grants), terminal bwrap
+// sandbox is disabled so collie CLI always reads ~/.collie/token cleanly, and
+// direct git execution is denied so coding/repo inspection stays on workers.
+func agyRouterSettings(collieRoot, routerDir, bin string) map[string]any {
+	allow := []string{"command(collie)"}
+	if b := strings.TrimSpace(bin); b != "" && b != "collie" {
+		allow = append(allow, "command("+b+")")
+	}
+	allow = append(allow, "command(herdr)")
+	for _, p := range dedupCleanPaths(collieRoot) {
+		allow = append(allow, "read_file("+p+")")
+	}
+	for _, p := range dedupCleanPaths(routerDir) {
+		allow = append(allow, "write_file("+p+")")
+	}
+	return map[string]any{
+		"allowNonWorkspaceAccess": false,
+		"enableTerminalSandbox":   false,
+		"permissions": map[string]any{
+			"allow": allow,
+			"deny":  []string{"command(git)"},
+		},
+	}
+}
+
+// claudeRouterGuardSettings builds a router-only Claude Code --settings overlay
+// (never loaded by unattended dream runs) that denies direct git and notebook
+// editing while leaving memory/, uploads/, collie CLI, and herdr peeks intact.
+func claudeRouterGuardSettings() map[string]any {
+	return map[string]any{
+		"permissions": map[string]any{
+			"deny": []string{"NotebookEdit", "Bash(git:*)"},
+		},
+	}
+}
+
+func (sp *Super) writeRouterGuardFiles(dir string) error {
+	if sp == nil || sp.dir == "" || dir == "" {
+		return nil
+	}
+	agyCfg, err := json.MarshalIndent(agyRouterSettings(sp.dir, dir, sp.bin), "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, routerAgySettingsFile), agyCfg, 0o600); err != nil {
+		return err
+	}
+	claudeCfg, err := json.MarshalIndent(claudeRouterGuardSettings(), "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".claude"), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, routerClaudeGuardRelPath), claudeCfg, 0o600)
+}
+
+const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|invalid api key|not\s+signed\s+in|not\s+logged\s+in|not\s+authenticated|\bunauthenticated\b|authentication\s+(?:required|failed|timed?\s*out)|please\s+(?:sign|log)\s*in|select\s+login\s+method|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit\s+reached|hit\s+your(?:\s+\w+){0,2}\s+limit|reached\s+your(?:\s+\w+){0,2}\s+limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|rpc error\s+-32000\b|has no llm config\b|no provider is configured\b|未登录|登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
 
 // agentFatalErrRe matches explicit API, auth, quota, and HTTP status failures
 // from an agent CLI regardless of line prefix.
@@ -478,7 +1155,6 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	wasChat := sp.routerAskedChat
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
-	sp.clearRouterActivityLocked()
 	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
 		e := sp.st.Entries[i]
 		if e.At.Before(asked) {
@@ -586,8 +1262,8 @@ var (
 		`(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|422)\b|` +
 		`\b(?:401\s+unauthorized|403\s+forbidden)\b|` +
 		`invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|` +
-		`please run /login|run ['"]?(?:cursor-)?agent login['"]?|cursor login|` +
-		`not logged in|not signed in|not authenticated|authentication (?:required|failed)|` +
+		`(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired|failed|required)\b|run ['"]?(?:claude\s+auth\s+login|codex\s+login|(?:cursor-)?agent\s+login)['"]?|cursor login|` +
+		`not logged in|not signed in|not authenticated|authentication (?:required|failed|timed?\s*out)|` +
 		`\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission[_\s]+denied\b|` +
 		`token(?:\s+has)?\s+expired|auth_unavailable|\breauth\b|` +
 		`invalid model|unsupported model|unknown model|model not found|no models?\s+(?:available|configured)|` +
@@ -595,7 +1271,7 @@ var (
 		`context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|request\s+too\s+large|` +
 		`region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|` +
 		`executable\s+file\s+not\s+found|command\s+not\s+found|failed\s+to\s+initialize\s+session\s+services|` +
-		`登录已?失效|未登录|请重新登录|凭[据证]失效|鉴权失败|认证失败|账号被禁用|账号异常|触发风控|内容审核|登录二维码已过期|模型不可用|不支持的模型|上下文超限` +
+		`登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|未登录|请重新登录|凭[据证]失效|鉴权失败|认证失败|账号被禁用|账号异常|触发风控|内容审核|登录二维码已过期|模型不可用|不支持的模型|上下文超限` +
 		`)`)
 
 	// routerServerBackoffErrRe matches upstream rate-limit, overload, 5xx,
@@ -836,8 +1512,10 @@ func collieAllow(bin string, extra ...string) []string {
 	return append(rules, extra...)
 }
 
-// routerArgsLocked: the extra launch flags plus the chosen model and effort.
-func (sp *Super) routerArgsLocked() []string {
+// routerBaseArgsLocked builds the router's base launch flags (extra args +
+// model/effort + bypass) without router-only tool/directory guardrails so
+// unattended dream sessions can inherit the base launch config cleanly.
+func (sp *Super) routerBaseArgsLocked() []string {
 	st := sp.effectiveRouterSettingsLocked()
 	if sp.s != nil {
 		if p := sp.s.localStandalonePlugin(st.RouterKind); p != nil {
@@ -847,6 +1525,228 @@ func (sp *Super) routerArgsLocked() []string {
 	}
 	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.RouterModel, st.RouterEffort)...)
 	return withBypass(args, st.RouterKind, st.AskPermissions)
+}
+
+func argsHaveFlag(args []string, flag string) bool {
+	prefix := flag + "="
+	for _, a := range args {
+		if a == flag || strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// routerGuardArgsLocked appends lightweight, engine-native tool/directory
+// guardrails for the router session itself (never applied to dream or workers).
+func (sp *Super) routerGuardArgsLocked(kind string, existing []string) []string {
+	if sp == nil || sp.dir == "" {
+		return nil
+	}
+	canon := kinds[strings.ToLower(strings.TrimSpace(kind))]
+	switch canon {
+	case "agy":
+		var out []string
+		for _, p := range dedupCleanPaths(sp.dir) {
+			out = append(out, "--add-dir", p)
+		}
+		if !argsHaveFlag(existing, "--settings") {
+			if p := sp.routerAgySettingsPath(); p != "" {
+				out = append(out, "--settings", p)
+			}
+		}
+		return out
+	case "claude":
+		var out []string
+		for _, p := range dedupCleanPaths(sp.dir) {
+			out = append(out, "--add-dir", p)
+		}
+		if !argsHaveFlag(existing, "--settings") {
+			if p := sp.routerClaudeGuardPath(); p != "" {
+				out = append(out, "--settings", p)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// routerArgsLocked: the extra launch flags plus the chosen model, effort,
+// bypass flag, and engine-native router tool/directory guardrails.
+func (sp *Super) routerArgsLocked() []string {
+	st := sp.effectiveRouterSettingsLocked()
+	args := sp.routerBaseArgsLocked()
+	if sp.s != nil && sp.s.localStandalonePlugin(st.RouterKind) != nil {
+		return args
+	}
+	return append(args, sp.routerGuardArgsLocked(st.RouterKind, args)...)
+}
+
+// relaunchRouterWithFlags losslessly relaunches a live router pane whose
+// process argv drifted from the configured bypass/model flags (for example
+// after herdr restarts and restores a bare `agy --conversation <id>` pane).
+// Before resurrecting oldPane/sessionID, it verifies that the session has not
+// completed handover or been superseded by a newer canonical router.
+func (sp *Super) relaunchRouterWithFlags(ctx context.Context, oldPane, canonKind, sessionID string) bool {
+	relaunched, _, _ := sp.relaunchRouterWithFlagsResult(ctx, oldPane, canonKind, sessionID)
+	return relaunched
+}
+
+func (sp *Super) relaunchRouterWithFlagsResult(ctx context.Context, oldPane, canonKind, sessionID string) (relaunched bool, retired bool, keepPane string) {
+	if sp == nil || sp.s == nil || sp.s.herdr == nil || oldPane == "" {
+		return false, false, ""
+	}
+	now := sp.now()
+	sp.mu.Lock()
+	if sp.routerLaunching || sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+		sp.mu.Unlock()
+		return false, false, ""
+	}
+	if sp.bypassRelaunchAt == nil {
+		sp.bypassRelaunchAt = map[string]time.Time{}
+	}
+	prevRelaunchAt := sp.bypassRelaunchAt[routerName]
+	if !prevRelaunchAt.IsZero() && now.Sub(prevRelaunchAt) < 45*time.Second {
+		sp.mu.Unlock()
+		return false, false, ""
+	}
+	eff := sp.effectiveRouterSettingsLocked()
+	rkind := kinds[eff.RouterKind]
+	if rkind == "" {
+		rkind = canonKind
+	}
+	if !isNativeBypassCheckedKind(rkind) {
+		sp.mu.Unlock()
+		return false, false, ""
+	}
+	sp.routerLaunching = true
+	sp.bypassRelaunchAt[routerName] = now
+	sp.routerNeedsBypassRelaunch = false
+	sp.routerBypassPane = ""
+	sp.routerBypassSession = ""
+	routerArgs := sp.routerArgsLocked()
+	launchCfg := routerLaunchOf(eff)
+	runCfg := [2]string{eff.RouterModel, effectiveEffort(eff.RouterKind, eff.RouterModel, eff.RouterEffort)}
+	sp.mu.Unlock()
+
+	defer func() {
+		sp.mu.Lock()
+		sp.routerLaunching = false
+		sp.mu.Unlock()
+	}()
+
+	sessionID = strings.TrimSpace(sessionID)
+	if obsolete, reason, keep := sp.checkRouterSessionObsolete(ctx, oldPane, rkind, sessionID); obsolete {
+		log.Printf("router bypass self-heal skipped (obsolete=%s): pane=%s kind=%s session=%s keep=%s", reason, oldPane, rkind, sessionID, keep)
+		retiredOld := false
+		switch reason {
+		case "pane_no_longer_live":
+			if oldPane != keep {
+				sp.s.herdr.ForgetPane(oldPane)
+			}
+			sp.clearRouterBypassState(oldPane)
+			retiredOld = true
+		case "session_changed":
+			sp.clearRouterBypassState(oldPane)
+		case "handover_in_progress":
+			// Handover is still finishing or waiting to retire cleanly; clear stale
+			// bypass self-heal flags without killing a pane that may still be flushing
+			// memory unless a newer canonical router already replaced it.
+			if keep != "" && keep != oldPane {
+				sp.closeRouterPaneOnly(ctx, oldPane, keep)
+				retiredOld = true
+			} else {
+				sp.clearRouterBypassState(oldPane)
+			}
+		default:
+			if oldPane != keep {
+				sp.closeRouterPaneOnly(ctx, oldPane, keep)
+				retiredOld = true
+			} else {
+				sp.clearRouterBypassState(oldPane)
+			}
+		}
+		if keep != "" {
+			sp.s.herdr.Remember(keep, routerName)
+		}
+		sp.mu.Lock()
+		if sp.bypassRelaunchAt != nil && sp.bypassRelaunchAt[routerName].Equal(now) {
+			if prevRelaunchAt.IsZero() {
+				delete(sp.bypassRelaunchAt, routerName)
+			} else {
+				sp.bypassRelaunchAt[routerName] = prevRelaunchAt
+			}
+		}
+		sp.mu.Unlock()
+		return false, retiredOld, keep
+	}
+
+	sp.mu.Lock()
+	if sp.handover != nil || sp.dream != nil || sp.hubUpdating {
+		sp.mu.Unlock()
+		return false, false, ""
+	}
+	sp.mu.Unlock()
+
+	if err := sp.writeRouterFiles(); err != nil {
+		log.Printf("router bypass relaunch: writeRouterFiles: %v", err)
+	}
+	closeCtx, closeCancel := context.WithTimeout(ctx, 8*time.Second)
+	sp.closeRouterPaneOnly(closeCtx, oldPane, "")
+	closeCancel()
+
+	args := append(resumeArgs(rkind, sessionID), routerArgs...)
+	lctx, lcancel := context.WithTimeout(ctx, 90*time.Second)
+	paneID, _, err := sp.s.startAgent(lctx, "", rkind, routerName, sp.routerDir(), routerLabel, args)
+	lcancel()
+
+	var he *HerdrError
+	if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
+		log.Printf("router bypass relaunch failed (kind=%s session=%s): %v", rkind, sessionID, err)
+		sp.mu.Lock()
+		sp.routerNeedsBypassRelaunch = true
+		sp.routerBypassPane = oldPane
+		sp.routerBypassSession = sessionID
+		sp.mu.Unlock()
+		return false, false, ""
+	}
+
+	var launchWin contextWindowSpec
+	var launchWinFromProc bool
+	if paneID != "" {
+		launchWin, launchWinFromProc = sp.resolveLaunchedRouterWindow(ctx, paneID, rkind, eff)
+	}
+
+	sp.mu.Lock()
+	sp.setRouterRun(runCfg)
+	sp.setRouterLaunch(launchCfg)
+	sp.routerWasAlive = true
+	if sessionID == "" {
+		sp.routerFresh = true
+		sp.resetRouterBaselineLocked(true)
+	}
+	if sp.bypassVerified == nil {
+		sp.bypassVerified = map[string]bool{}
+	}
+	delete(sp.bypassVerified, oldPane)
+	if paneID != "" {
+		sp.bypassVerified[paneID] = true
+		nowLaunch := sp.now()
+		sp.recordCanonicalRouterLaunchWithWindowLocked(paneID, rkind, sessionID, launchWin, nowLaunch)
+		if launchWinFromProc && launchWin.effectiveWindow() > 0 {
+			sp.routerWindowProbe = &routerWindowProbeCache{
+				paneID:  paneID,
+				session: sessionID,
+				at:      nowLaunch,
+				found:   true,
+				spec:    launchWin,
+			}
+		}
+	}
+	sp.mu.Unlock()
+	log.Printf("router bypass relaunch succeeded: kind=%s pane=%s->%s resumed=%v", rkind, oldPane, paneID, sessionID != "")
+	return true, false, paneID
 }
 
 // The model and effort the router was launched with, kept across hub restarts.
@@ -934,6 +1834,59 @@ func (sp *Super) routerLaunchLocked() *routerLaunchConfig {
 	return sp.routerLaunch
 }
 
+func normalizeKindToken(raw string) string {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	if canon, ok := kinds[k]; ok {
+		return canon
+	}
+	return k
+}
+
+// routerExpectedLiveKindLocked resolves the canonical Herdr agent kind expected
+// on the live router pane for wantKind. Standalone TUI plugins reuse their
+// launch detection rule (detect_as, falling back to the plugin ID) so a pane
+// reported as the underlying native engine matches when config is in sync while
+// mismatched pane types still report pending=true.
+func (sp *Super) routerExpectedLiveKindLocked(wantKind string, st Settings) string {
+	wantNorm := normalizeKindToken(wantKind)
+	if wantNorm == "" {
+		return ""
+	}
+	if _, isBuiltin := kinds[wantNorm]; isBuiltin {
+		if ov, ok := st.EngineOverrides[wantNorm]; ok && strings.TrimSpace(ov.Command) != "" {
+			if det := customCommandDetectKind(ov, wantNorm); det != "" && !strings.EqualFold(det, "none") {
+				return normalizeKindToken(det)
+			}
+		} else if sp != nil && sp.s != nil && (sp.s.dataDir != "" || sp.dir != "" || sp.s.home != "") {
+			if p := sp.s.localBuiltinOverridePlugin(wantNorm); p != nil {
+				if det := customCommandDetectKind(p.toLaunchOverride(), wantNorm); det != "" && !strings.EqualFold(det, "none") {
+					return normalizeKindToken(det)
+				}
+			}
+		}
+		return wantNorm
+	}
+	var spec *AgentPluginSpec
+	if sp != nil {
+		if sp.s != nil {
+			spec = sp.s.localStandalonePlugin(wantNorm)
+		} else if sp.dir != "" {
+			for _, p := range DiscoverAgentPlugins(sp.dir).Plugins {
+				if !p.BuiltinOverride && p.ID == wantNorm {
+					spec = p
+					break
+				}
+			}
+		}
+	}
+	if spec != nil && spec.Protocol == "tui" {
+		if det := customCommandDetectKind(spec.toLaunchOverride(), spec.ID); det != "" && !strings.EqualFold(det, "none") {
+			return normalizeKindToken(det)
+		}
+	}
+	return wantNorm
+}
+
 func (sp *Super) routerPendingLocked(liveKind string, st Settings) bool {
 	want := routerLaunchOf(st)
 	if launch := sp.routerLaunchLocked(); launch != nil {
@@ -945,108 +1898,113 @@ func (sp *Super) routerPendingLocked(liveKind string, st Settings) bool {
 			return true
 		}
 	}
-	liveNorm := kinds[liveKind]
-	if liveNorm == "" {
-		liveNorm = liveKind
+	liveNorm := normalizeKindToken(liveKind)
+	wantNorm := normalizeKindToken(want.Kind)
+	if liveNorm == "" || wantNorm == "" || liveNorm == wantNorm {
+		return false
 	}
-	return liveNorm != "" && want.Kind != "" && liveNorm != want.Kind
+	expected := sp.routerExpectedLiveKindLocked(wantNorm, st)
+	return expected != "" && liveNorm != expected
 }
 
-// ---------------------------------------------------------------- router micro-status (P1)
+// routerActiveAgentKindLocked resolves the logical router agent kind currently
+// running (or configured to launch when asleep). For live panes launched from a
+// standalone TUI plugin declaring detect_as, this recovers the launched plugin
+// ID while preserving Herdr's detected kind on routerView.Kind.
+func (sp *Super) routerActiveAgentKindLocked(alive bool, liveKind string, eff Settings) string {
+	effNorm := normalizeKindToken(eff.RouterKind)
+	if !alive {
+		return effNorm
+	}
+	liveNorm := normalizeKindToken(liveKind)
+	if launch := sp.routerLaunchLocked(); launch != nil && strings.TrimSpace(launch.Kind) != "" {
+		launchNorm := normalizeKindToken(launch.Kind)
+		if liveNorm == "" || liveNorm == launchNorm {
+			return launchNorm
+		}
+		if expected := sp.routerExpectedLiveKindLocked(launchNorm, eff); expected != "" && liveNorm == expected {
+			return launchNorm
+		}
+	} else if effNorm != "" {
+		if liveNorm == "" || liveNorm == effNorm {
+			return effNorm
+		}
+		if expected := sp.routerExpectedLiveKindLocked(effNorm, eff); expected != "" && liveNorm == expected {
+			return effNorm
+		}
+	}
+	return firstNonEmpty(liveNorm, effNorm)
+}
 
-const (
-	routerActivityDebounce = 2 * time.Second
-
-	routerActivityMemory   = "memory"
-	routerActivityProgress = "progress"
-	routerActivityReading  = "reading"
-	routerActivityDispatch = "dispatch"
-	routerActivityReplying = "replying"
-	routerActivityRetrying = "retrying"
-)
-
-var (
-	routerCollieCmdRe = regexp.MustCompile(`(?i)(?:^|[\s;&|("'` + "`" + `])(?:[^\s"'` + "`" + `;&|()]*/)?collie\s+([a-z0-9_-]+)(?:\s+([a-z0-9_-]+))?`)
-	routerHerdrCmdRe  = regexp.MustCompile(`(?i)(?:^|[\s;&|("'` + "`" + `])(?:[^\s"'` + "`" + `;&|()]*/)?herdr\s+(agent|pane)\b`)
-	routerMemoryRefRe = regexp.MustCompile(`(?i)(?:^|[\s"'=/~\\(])memory[/\\]|[/\\]memory(?:$|[\s"'/)])|(?:^|[\s"'=/~\\])memory\.md\b|(?:^|[\s"'=/~\\])instructions\.md\b`)
-)
-
-// normalizeRouterActivity enforces the strict semantic allowlist so raw paths,
-// worker names, command flags, or jargon can never leave the hub.
-func normalizeRouterActivity(act string) string {
-	switch act {
-	case routerActivityMemory,
-		routerActivityProgress,
-		routerActivityReading,
-		routerActivityDispatch,
-		routerActivityReplying,
-		routerActivityRetrying:
-		return act
-	default:
+// resolveRouterQuotaKind resolves the /api/quota agent kind backing agentKind.
+// Precedence:
+//  1. Explicit quota_kind on EngineLaunchOverride or matching plugin manifest/agent spec.
+//  2. Observed quota.kind from an enabled plugin's in-memory probe cache.
+//  3. Cached quota snapshot mapping (including persisted cache/quota.json agent_kinds).
+//  4. Normalized agentKind itself (preserving honest unknown degradation when untracked).
+func (s *Server) resolveRouterQuotaKind(agentKind string, overrides map[string]EngineLaunchOverride) string {
+	norm := normalizeKindToken(agentKind)
+	if norm == "" {
 		return ""
 	}
-}
-
-func (sp *Super) routerActivityHoldDuration() time.Duration {
-	if sp != nil && sp.routerActivityHold > 0 {
-		return sp.routerActivityHold
-	}
-	return routerActivityDebounce
-}
-
-// clearRouterActivityLocked resets the ephemeral router micro-status immediately
-// (no debounce) whenever the router settles, replies, or leaves an active chat turn.
-func (sp *Super) clearRouterActivityLocked() bool {
-	changed := sp.routerActivity != ""
-	sp.routerActivity = ""
-	sp.routerActivityChangedAt = time.Time{}
-	if changed {
-		sp.broadcastSSELocked()
-	}
-	return changed
-}
-
-// applyRouterActivityLocked updates sp.routerActivity with a 2s minimum-hold
-// debounce so rapid tool bursts never flicker in the waiting indicator.
-func (sp *Super) applyRouterActivityLocked(raw string, now time.Time) bool {
-	next := normalizeRouterActivity(raw)
-	if next == sp.routerActivity {
-		return false
-	}
-	hold := sp.routerActivityHoldDuration()
-	if sp.routerActivity == "" {
-		if sp.routerActivityChangedAt.IsZero() || now.Sub(sp.routerActivityChangedAt) >= hold {
-			sp.routerActivity = next
-			sp.routerActivityChangedAt = now
-			sp.broadcastSSELocked()
-			return true
+	hasLocalDir := s != nil && (s.dataDir != "" || s.home != "" || (s.sup != nil && s.sup.dir != ""))
+	if _, isBuiltin := kinds[norm]; isBuiltin {
+		if ov, ok := overrides[norm]; ok && strings.TrimSpace(ov.Command) != "" {
+			if qk := normalizeQuotaKind(ov.QuotaKind); qk != "" {
+				return qk
+			}
 		}
-		return false
-	}
-	if !sp.routerActivityChangedAt.IsZero() && now.Sub(sp.routerActivityChangedAt) < hold {
-		return false
-	}
-	sp.routerActivity = next
-	sp.routerActivityChangedAt = now
-	sp.broadcastSSELocked()
-	return true
-}
-
-func (sp *Super) routerHasRepliedLocked(asked time.Time) bool {
-	if asked.IsZero() {
-		return false
-	}
-	for i := len(sp.st.Entries) - 1; i >= 0 && !sp.st.Entries[i].At.Before(asked); i-- {
-		ent := sp.st.Entries[i]
-		if ent.Role == "collie" && len(ent.SwitchOptions) > 0 {
-			continue
+		if hasLocalDir {
+			if p := s.localBuiltinOverridePlugin(norm); p != nil {
+				if qk := normalizeQuotaKind(p.QuotaKind); qk != "" {
+					return qk
+				}
+			}
 		}
-		if r := ent.Role; r == "collie" || r == "user" {
-			return r == "collie"
+	} else if hasLocalDir {
+		if p := s.localStandalonePlugin(norm); p != nil {
+			if qk := normalizeQuotaKind(p.QuotaKind); qk != "" {
+				return qk
+			}
 		}
 	}
-	return false
+
+	if s != nil {
+		var supPlugins *LocalPluginManager
+		if s.sup != nil {
+			supPlugins = s.sup.plugins
+		}
+		if supPlugins != nil {
+			if qk := supPlugins.CachedQuotaKindForAgent(norm); qk != "" {
+				return qk
+			}
+		}
+		if s.quota != nil && s.quota.pluginMgr != nil && s.quota.pluginMgr != supPlugins {
+			if qk := s.quota.pluginMgr.CachedQuotaKindForAgent(norm); qk != "" {
+				return qk
+			}
+		}
+		if s.quota != nil {
+			if qk := s.quota.CachedQuotaKindForAgent(norm); qk != "" {
+				return qk
+			}
+		} else if cacheRoot := firstNonEmpty(s.quotaDir, s.dataDir, func() string {
+			if s.sup != nil {
+				return s.sup.dir
+			}
+			return ""
+		}()); cacheRoot != "" {
+			if qk := cachedQuotaKindFromFile(filepath.Join(cacheRoot, "cache", "quota.json"), norm); qk != "" {
+				return qk
+			}
+		}
+	}
+	return normalizeQuotaKind(norm)
 }
+
+// ---------------------------------------------------------------- router micro-status
+
+const routerActivityRetrying = "retrying"
 
 func (sp *Super) hasQueuedRouterChatLocked() bool {
 	for _, t := range sp.st.Triggers {
@@ -1055,50 +2013,6 @@ func (sp *Super) hasQueuedRouterChatLocked() bool {
 		}
 	}
 	return false
-}
-
-// refreshRouterActivity samples the router's live transcript only during an
-// active human chat turn and updates the ephemeral semantic micro-status.
-func (sp *Super) refreshRouterActivity(ctx context.Context, live map[string]liveAgent, routerStale bool, now time.Time) {
-	a, alive := live[routerName]
-	sp.mu.Lock()
-	activeChat := alive && a.Status == "working" && !routerStale &&
-		sp.dream == nil && sp.handover == nil &&
-		!sp.routerHasRepliedLocked(sp.routerAskedAt) &&
-		(sp.routerAskedChat || sp.hasQueuedRouterChatLocked())
-	if !activeChat {
-		sp.clearRouterActivityLocked()
-		sp.mu.Unlock()
-		return
-	}
-	askedAt := sp.routerAskedAt
-	dir := sp.routerDir()
-	srv := sp.s
-	sp.mu.Unlock()
-
-	raw := ""
-	if srv != nil {
-		raw = sp.probeRouterTranscriptActivity(srv, a, dir, askedAt)
-	}
-
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	stillActive := sp.dream == nil && sp.handover == nil &&
-		!sp.routerHasRepliedLocked(sp.routerAskedAt) &&
-		(sp.routerAskedChat || sp.hasQueuedRouterChatLocked())
-	if !stillActive {
-		sp.clearRouterActivityLocked()
-		return
-	}
-	sp.applyRouterActivityLocked(raw, now)
-}
-
-func (sp *Super) probeRouterTranscriptActivity(srv *Server, a liveAgent, routerDir string, askedAt time.Time) string {
-	msgs, _, ok := sp.loadRouterTranscript(srv, a.Kind, a.Session, a.Pane, routerDir)
-	if !ok {
-		return ""
-	}
-	return classifyRouterActivity(msgs, askedAt)
 }
 
 type pendingRouterDelivery struct {
@@ -1276,7 +2190,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		return false
 	}
 	a, alive := live[routerName]
-	if !alive || a.Kind == "" || a.Status == "blocked" || a.LaunchPending || (!a.Ready && (a.Status == "unknown" || a.Kind == "codex")) {
+	if !alive || !sp.agentReadyForAckLocked(routerName, a) {
 		sp.mu.Unlock()
 		return false
 	}
@@ -1508,6 +2422,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		dropSet := map[string]bool{}
 		for _, id := range due.triggerIDs {
 			dropSet[id] = true
+			delete(sp.routerTurnDeliverAfter, id)
 		}
 		rem := sp.routerTurnTriggers[:0]
 		for _, id := range sp.routerTurnTriggers {
@@ -1521,7 +2436,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		sp.routerAskedAt = time.Time{}
 		sp.routerAskedChat = false
 		sp.routerTurnTriggers = nil
-		sp.clearRouterActivityLocked()
+		sp.routerTurnDeliverAfter = nil
 	}
 	log.Printf("router delivery requeued: triggers=%v requeued=%d pane=%s mid_turn=%v attempts=%d elapsed=%s",
 		due.triggerIDs, requeued, checkPane, due.wasMidTurn, due.attempts, now.Sub(due.deliveredAt).Round(time.Millisecond))
@@ -1559,117 +2474,4 @@ func (sp *Super) removeRouterPendingAckLocked(seq uint64) bool {
 		sp.routerPendingAck = nil
 	}
 	return true
-}
-
-// classifyRouterActivity inspects the current turn's transcript messages and
-// maps the router's latest tool/output into one of the five semantic codes
-// (or "" for the default thinking state).
-func classifyRouterActivity(msgs []*Message, since time.Time) string {
-	if len(msgs) == 0 {
-		return ""
-	}
-	var minStartMs int64
-	if !since.IsZero() {
-		minStartMs = since.Add(-5 * time.Second).UnixMilli()
-	}
-	for i := len(msgs) - 1; i >= 0; i-- {
-		m := msgs[i]
-		if m == nil {
-			continue
-		}
-		if m.Kind == "user" || m.Kind == "compaction" {
-			break
-		}
-		if minStartMs > 0 && m.StartedAt > 0 && m.StartedAt < minStartMs {
-			break
-		}
-		switch m.Kind {
-		case "tool":
-			if isPlanToolName(m.Name) {
-				continue
-			}
-			return classifyRouterToolActivity(m)
-		case "assistant":
-			if m.Phase == "interim" {
-				continue
-			}
-			if strings.TrimSpace(m.Text) != "" {
-				return routerActivityReplying
-			}
-		case "thought":
-			return ""
-		}
-	}
-	return ""
-}
-
-func classifyRouterToolActivity(m *Message) string {
-	if m == nil {
-		return ""
-	}
-	name := strings.ToLower(strings.TrimSpace(m.Name))
-	cat := strings.ToLower(strings.TrimSpace(m.Category))
-	if cat == "" {
-		cat = toolCategory(m.Name, m.Subagent)
-	}
-	blob := strings.TrimSpace(m.Input + "\n" + m.Summary + "\n" + m.Detail)
-
-	if matches := routerCollieCmdRe.FindAllStringSubmatch(blob, -1); len(matches) > 0 {
-		best := ""
-		for _, sub := range matches {
-			cmd := strings.ToLower(sub[1])
-			arg := ""
-			if len(sub) > 2 {
-				arg = strings.ToLower(sub[2])
-			}
-			switch cmd {
-			case "reply":
-				return routerActivityReplying
-			case "feishu":
-				if arg == "reply" {
-					return routerActivityReplying
-				}
-				if best == "" {
-					best = routerActivityProgress
-				}
-			case "forge":
-				if arg == "comment" {
-					return routerActivityReplying
-				}
-				if best == "" {
-					best = routerActivityProgress
-				}
-			case "spawn", "send", "stop", "answer", "subscribe":
-				best = routerActivityDispatch
-			case "memory":
-				if best == "" {
-					best = routerActivityMemory
-				}
-			case "list", "show", "timer", "peer", "plugin", "hook", "status":
-				if best == "" {
-					best = routerActivityProgress
-				}
-			}
-		}
-		if best != "" {
-			return best
-		}
-	}
-	if routerHerdrCmdRe.MatchString(blob) {
-		return routerActivityProgress
-	}
-	if cat == "subagent" || name == "manage_task" || name == "manage_subagents" {
-		if name == "manage_task" || name == "manage_subagents" {
-			return routerActivityProgress
-		}
-		return routerActivityDispatch
-	}
-	if routerMemoryRefRe.MatchString(blob) {
-		return routerActivityMemory
-	}
-	switch cat {
-	case "read", "search", "web", "command":
-		return routerActivityReading
-	}
-	return ""
 }

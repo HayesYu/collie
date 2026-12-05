@@ -268,6 +268,7 @@
       if (inVis) {
         if (already) toUnpark.push(el);
       } else if (!already) {
+        if (hasMountedHtmlCardIn(el)) continue;
         const padY = el.classList.contains("event")
           ? (el.classList.contains("error") ? 18 : 8)
           : (el.classList.contains("mine") && !el.classList.contains("is-media-only") ? 20 : 0);
@@ -328,8 +329,7 @@
         queueNext();
         return;
       }
-      // Unpark at most ONE bounded batch per idle frame (1 layout + 1 paint pass well
-      // within the 16.6ms budget, avoiding multi-layout loops or 33ms post-glide bumps).
+      // Unpark one bounded batch per idle frame.
       const chunk = _parkedSuperRows.splice(0, 14);
       if (chunk.length) unparkSuperRowBatch(sc, chunk);
       if (_parkedSuperRows.length) {
@@ -1079,7 +1079,7 @@
     if (!notesOpen) return null;
     return {
       kind: "notes",
-      tab: sidePaneActiveMode === "threads" ? "threads" : "notes",
+      tab: normalizeNotesTab(sidePaneActiveMode),
       scrollTop: npBodyEl ? Math.max(0, Math.round(npBodyEl.scrollTop || 0)) : 0,
     };
   }
@@ -1280,11 +1280,11 @@
   function restoreDrawerReturnEntry(entry) {
     if (!entry) return false;
     if (entry.kind === "notes") {
-      const targetTab = entry.tab === "threads" ? "threads" : "notes";
+      const targetTab = normalizeNotesTab(entry.tab);
       sidePaneActiveMode = targetTab;
       sidePaneOverlay = targetTab;
       if (targetTab === "threads") {
-        const entries = chatEntries();
+        const entries = allKnownEntries();
         renderCollieThreadsMenu(computeReplyThreads(entries), entries);
       }
       holdScrimImmediate(notesScrim);
@@ -1309,7 +1309,7 @@
       return true;
     }
     if (entry.kind === "thread" && entry.entryId) {
-      const info = computeReplyThreads(chatEntries());
+      const info = computeReplyThreads(allKnownEntries());
       const resolved = resolveThread(info, entry.entryId, entry.anchorId || entry.entryId);
       if (!resolved) return false;
       openThreadDrawer(resolved.rootId, "", entry.anchorId || resolved.rootId, {
@@ -1345,11 +1345,11 @@
     }
     const appEl = $("#app");
     if (entry?.kind === "notes" && isWideNotesViewport() && !opts.immediate) {
-      const targetTab = entry.tab === "threads" ? "threads" : "notes";
+      const targetTab = normalizeNotesTab(entry.tab);
       sidePaneActiveMode = targetTab;
       if (sidePanePref !== targetTab) sidePanePref = targetTab;
       if (targetTab === "threads") {
-        const entries = chatEntries();
+        const entries = allKnownEntries();
         renderCollieThreadsMenu(computeReplyThreads(entries), entries);
       }
       const hadFile = !!appEl?.classList?.contains("has-file");
@@ -1899,6 +1899,7 @@
         postCloseRender();
       } else if (!desktopMode && !switching) {
         reconcileMobileViewportAfterReturn();
+        flushPendingUnreadAnchor();
       }
     };
     if (opts.immediate || switching || reduced) {

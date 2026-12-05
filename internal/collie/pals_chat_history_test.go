@@ -226,11 +226,12 @@ func TestPeerMessagesAPIPaginationAndEntryAnchor(t *testing.T) {
 	send := func(h *testPeerHub, pid, kind, topic, subject, body string) PeerSendResult {
 		t.Helper()
 		r, b := h.doOwner("POST", "/api/super/peers/"+pid+"/send", map[string]any{
-			"kind":     kind,
-			"topic_id": topic,
-			"subject":  subject,
-			"body":     body,
-			"confirm":  true,
+			"kind":           kind,
+			"topic_id":       topic,
+			"subject":        subject,
+			"body":           body,
+			"confirm":        true,
+			"approval_token": h.approveSend(),
 		})
 		if r.StatusCode != 200 {
 			t.Fatalf("send(%s): %d %s", kind, r.StatusCode, b)

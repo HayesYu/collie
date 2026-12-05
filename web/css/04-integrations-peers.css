@@ -26,7 +26,7 @@
 .sdot { width: 7.5px; height: 7.5px; border-radius: 50%; flex: none; display: inline-block; }
 .sdot.connected { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 16%, transparent); }
 .sdot.connecting { background: var(--fg-3); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fg-3) 18%, transparent); }
-.sdot.error { background: var(--attn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--attn) 20%, transparent); }
+.sdot.error { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 20%, transparent); }
 .sdot.unconfigured { background: transparent; box-shadow: inset 0 0 0 1.5px var(--fg-3); }
 .sdot.disabled { background: var(--fg-3); opacity: .55; }
 @keyframes sdot-pulse { 50% { opacity: .35; } }
@@ -46,7 +46,7 @@
   transition: border-color .16s, box-shadow .16s, background .16s;
 }
 .int-card:hover { border-color: var(--line-2); box-shadow: var(--shadow); }
-.int-card.is-error { border-color: color-mix(in srgb, var(--attn) 38%, var(--line)); }
+.int-card.is-error { border-color: color-mix(in srgb, var(--danger) 38%, var(--line)); }
 .int-card.is-coming { opacity: .74; background: var(--bg-2); }
 .int-card.is-coming:hover { box-shadow: none; }
 .int-card.is-empty-install {
@@ -87,13 +87,13 @@
 .int-status { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--fg-2); }
 .int-status-txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .int-status.is-connected .int-state-lbl { color: var(--fg); font-weight: 500; }
-.int-status.is-error .int-state-lbl { color: var(--attn); font-weight: 500; }
+.int-status.is-error .int-state-lbl { color: var(--danger); font-weight: 500; }
 .int-status.is-connecting .int-state-lbl { color: var(--fg-2); font-weight: 500; }
 .int-status.is-unconfigured .int-state-lbl,
 .int-status.is-disabled .int-state-lbl { color: var(--fg-3); }
 .int-act { flex: none; font-size: 12px; font-weight: 500; color: var(--fg-3); transition: color .14s; }
 .int-card:hover .int-act { color: var(--fg); }
-.int-card.is-error .int-act { color: var(--attn); }
+.int-card.is-error .int-act { color: var(--danger); }
 .int-foot-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; min-width: 0; }
 .int-web-link {
   position: relative; z-index: 2; flex: none;
@@ -289,11 +289,11 @@ dialog.int-sheet .seg button {
 
 .int-modal-alert {
   display: flex; align-items: flex-start; gap: 9px; padding: 9px 12px; border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--attn) 35%, var(--line));
-  background: var(--attn-soft); color: var(--fg); font-size: 12.5px; line-height: 1.5;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  background: var(--danger-soft); color: var(--fg); font-size: 12.5px; line-height: 1.5;
 }
 .int-modal-alert .sdot { margin-top: 5px; }
-.int-modal-alert strong { color: var(--attn); font-weight: 500; }
+.int-modal-alert strong { color: var(--danger); font-weight: 500; }
 
 .int-sec { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; min-width: 0; }
 .int-sec + .int-sec { padding-top: 12px; border-top: 1px solid var(--line); }

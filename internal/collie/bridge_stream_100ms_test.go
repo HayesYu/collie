@@ -232,20 +232,24 @@ func TestStreamChatDualCadence100msWorkingAnd700msIdle(t *testing.T) {
 		t.Fatalf("initial RPC counts = (agent.get=%d, detection=%d), want (1, 1)", gets0, dets0)
 	}
 
-	// 2. While working with transcript active, incremental writes push within ~100ms
-	// without re-invoking agent.get or detection before the 700ms slow cadence.
+	// 2. While working with transcript active, incremental writes push as compact
+	// append_text deltas within the ~36ms fast cadence without re-invoking agent.get
+	// or detection before the 700ms slow cadence.
 	appendAt1 := time.Now()
 	appendLine(acpLogEntry{Type: "assistant_chunk", ID: "msg-1-1", Text: "B"})
-	evB := waitEvent("patch", func(d string) bool { return strings.Contains(d, `"text":"AB"`) }, 450*time.Millisecond)
-	if lat := evB.at.Sub(appendAt1); lat >= 450*time.Millisecond {
-		t.Fatalf("chunk B latency = %v, want < 450ms (~100ms cadence)", lat)
+	evB := waitEvent("patch", func(d string) bool { return strings.Contains(d, `"append_text":"B"`) }, 300*time.Millisecond)
+	if strings.Contains(evB.data, `"msgs"`) {
+		t.Fatalf("append-only delta patch should omit msgs payload, got %s", evB.data)
+	}
+	if lat := evB.at.Sub(appendAt1); lat >= 300*time.Millisecond {
+		t.Fatalf("chunk B latency = %v, want < 300ms (~36ms fast cadence)", lat)
 	}
 
 	appendAt2 := time.Now()
 	appendLine(acpLogEntry{Type: "assistant_chunk", ID: "msg-1-1", Text: "C"})
-	evC := waitEvent("patch", func(d string) bool { return strings.Contains(d, `"text":"ABC"`) }, 450*time.Millisecond)
-	if lat := evC.at.Sub(appendAt2); lat >= 450*time.Millisecond {
-		t.Fatalf("chunk C latency = %v, want < 450ms (~100ms cadence)", lat)
+	evC := waitEvent("patch", func(d string) bool { return strings.Contains(d, `"append_text":"C"`) }, 300*time.Millisecond)
+	if lat := evC.at.Sub(appendAt2); lat >= 300*time.Millisecond {
+		t.Fatalf("chunk C latency = %v, want < 300ms (~36ms fast cadence)", lat)
 	}
 
 	if elapsed := time.Since(poll1At); elapsed < 600*time.Millisecond {
@@ -255,10 +259,11 @@ func TestStreamChatDualCadence100msWorkingAnd700msIdle(t *testing.T) {
 		}
 	}
 
-	// 3. Transition to idle + trailing write flushes both final text and idle meta/live.
+	// 3. Transition to idle + trailing write flushes both final text and idle meta/live,
+	// and the 1.5s write keepalive window keeps fast cadence right after working -> idle.
 	mock.setStatus("idle")
 	appendLine(acpLogEntry{Type: "assistant_chunk", ID: "msg-1-1", Text: "D"})
-	waitEvent("patch", func(d string) bool { return strings.Contains(d, `"text":"ABCD"`) }, 1200*time.Millisecond)
+	waitEvent("patch", func(d string) bool { return strings.Contains(d, `"append_text":"D"`) }, 500*time.Millisecond)
 	waitEvent("live", func(d string) bool { return strings.Contains(d, `"status":"idle"`) }, 1500*time.Millisecond)
 
 	getsIdle, _ := mock.counts()
@@ -266,12 +271,21 @@ func TestStreamChatDualCadence100msWorkingAnd700msIdle(t *testing.T) {
 		t.Fatalf("expected slow poll to refresh agent.get on working->idle, got %d", getsIdle)
 	}
 
-	// 4. Once idle, cadence stays at 700ms (no 100ms fast polling).
-	appendIdleAt := time.Now()
+	// 3b. Immediate post-idle tail write inside the 1.5s keepalive window still flushes fast (< 250ms).
+	appendTailAt := time.Now()
 	appendLine(acpLogEntry{Type: "assistant_chunk", ID: "msg-1-1", Text: "E"})
-	evE := waitEvent("patch", func(d string) bool { return strings.Contains(d, `"text":"ABCDE"`) }, 1600*time.Millisecond)
-	if lat := evE.at.Sub(appendIdleAt); lat < 350*time.Millisecond {
-		t.Fatalf("idle patch arrived too early (%v); idle cadence should remain ~700ms", lat)
+	evE := waitEvent("patch", func(d string) bool { return strings.Contains(d, `"append_text":"E"`) }, 350*time.Millisecond)
+	if lat := evE.at.Sub(appendTailAt); lat >= 350*time.Millisecond {
+		t.Fatalf("post-idle tail write within 1.5s keepalive took %v, want fast flush", lat)
+	}
+
+	// 4. After the 1.5s write keepalive window expires while idle, cadence settles back to 700ms.
+	time.Sleep(streamChatWriteKeepalive + 200*time.Millisecond)
+	appendIdleAt := time.Now()
+	appendLine(acpLogEntry{Type: "assistant_chunk", ID: "msg-1-1", Text: "F"})
+	evF := waitEvent("patch", func(d string) bool { return strings.Contains(d, `"append_text":"F"`) }, 1600*time.Millisecond)
+	if lat := evF.at.Sub(appendIdleAt); lat < 250*time.Millisecond {
+		t.Fatalf("settled idle patch arrived too early (%v); idle cadence should return to ~700ms after keepalive", lat)
 	}
 
 	// 5. Client disconnect cleanly exits streamChat without leaking timers or goroutines.

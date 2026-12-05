@@ -99,6 +99,136 @@ func TestSmartPendingRule1QuotedReplySettlesOptAndCheck(t *testing.T) {
 	}
 }
 
+func TestSmartPendingQuoteUpstreamDoesNotClearDescendantPending(t *testing.T) {
+	t.Parallel()
+	sp, db, call := newPendingTestEnv(t)
+
+	sayRe := func(text, reID string) string {
+		t.Helper()
+		payload := map[string]any{"text": text}
+		if reID != "" {
+			payload["re"] = reID
+		}
+		rec := call("POST", "/api/super/say", payload)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/super/say(%q, re=%q) = %d: %s", text, reID, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Entry string `json:"entry"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Entry
+	}
+
+	// Build a multi-hop reply chain under a named topic:
+	//   ancRoot (plain, topic "数据回填")
+	//     <- ancUser (user, re=ancRoot)
+	//       <- descOpt (collie --opt, re=ancUser, topic "数据回填")
+	//         <- descNote (collie plain, re=descOpt, topic "数据回填")
+	//           <- descCheck (collie --check, re=descNote, topic "数据回填")
+	ancRoot, _ := sp.ReplyWithTopic(mainThread, "前置分析：已定位到缓存命中缺口。", "", nil, false, nil, SourceMeta{}, false, "数据回填")
+	ancUser := sayRe("那接下来怎么推进？", ancRoot.ID)
+	descOpt, _ := sp.ReplyWithTopic(mainThread, "第一步先做全量只读摸底，现在开跑吗？", ancUser, []string{"立刻开跑", "先小样本", "暂缓"}, false, nil, SourceMeta{}, false, "数据回填")
+	descNote, _ := sp.ReplyWithTopic(mainThread, "补充：只读摸底预计耗时 10 分钟。", descOpt.ID, nil, false, nil, SourceMeta{}, false, "数据回填")
+	descCheck, _ := sp.ReplyWithTopic(mainThread, "请线下确认归档开关已打开。", descNote.ID, nil, true, nil, SourceMeta{}, false, "数据回填")
+
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{descOpt.ID, descCheck.ID}) {
+		t.Fatalf("initial pending = %v, want [%s %s]", got, descOpt.ID, descCheck.ID)
+	}
+
+	// 1) User quotes UPSTREAM grandparent ancRoot to ask a clarifying side-question:
+	//    must NOT dismiss or hide later descendants descOpt or descCheck!
+	sideQ := sayRe("刚才说的缓存缺口是按全局维度算的吗？", ancRoot.ID)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{descOpt.ID, descCheck.ID}) {
+		t.Fatalf("quoting upstream ancRoot must keep descendants pending, got %v", got)
+	}
+	sp.mu.Lock()
+	if sp.st.Dismissed[descOpt.ID] || sp.st.Dismissed[descCheck.ID] {
+		sp.mu.Unlock()
+		t.Fatalf("quoting upstream ancRoot must NOT mark descendants dismissed: opt=%v check=%v",
+			sp.st.Dismissed[descOpt.ID], sp.st.Dismissed[descCheck.ID])
+	}
+	if sp.findEntryLocked(descOpt.ID).Pick != nil {
+		sp.mu.Unlock()
+		t.Fatalf("descOpt.Pick must stay nil after quoting upstream ancRoot")
+	}
+	sp.mu.Unlock()
+
+	// Even when Collie answers that upstream side-question under the SAME topic,
+	// descOpt and descCheck must remain pending (neither dismissed nor receded)!
+	sp.ReplyWithTopic(mainThread, "是的，按全局维度统计。", sideQ, nil, false, nil, SourceMeta{}, false, "数据回填")
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{descOpt.ID, descCheck.ID}) {
+		t.Fatalf("Collie reply to upstream side-question must keep descendants pending, got %v", got)
+	}
+
+	// 2) User quotes direct parent ancUser of descOpt: STILL upstream of descOpt & descCheck,
+	//    so neither descendant may be cleared!
+	sayRe("顺便补充下，我们只要最近一周的数据。", ancUser)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{descOpt.ID, descCheck.ID}) {
+		t.Fatalf("quoting parent ancUser must keep descendants pending, got %v", got)
+	}
+
+	// 3) Reload from SQLite (loadState): descendants must STILL stay active and unpruned!
+	sp.flush()
+	reloaded, err := loadState(db, sp.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := &Server{token: "test-tok", home: sp.dir, web: fstest.MapFS{}}
+	sp2 := &Super{s: srv2, db: db, dir: sp.dir, st: reloaded, subs: map[chan struct{}]bool{}}
+	srv2.sup = sp2
+	snap2 := srv2.superState(t.Context())
+	var reloadedIDs []string
+	for _, p := range snap2.Pending {
+		reloadedIDs = append(reloadedIDs, p.ID)
+	}
+	if !slices.Equal(reloadedIDs, []string{descOpt.ID, descCheck.ID}) {
+		t.Fatalf("reloaded pending after upstream quotes = %v, want [%s %s]", reloadedIDs, descOpt.ID, descCheck.ID)
+	}
+
+	// 4) Quoting descNote (a child of descOpt, parent of descCheck) MUST resolve its
+	//    ancestor descOpt while STILL leaving its later descendant descCheck pending!
+	sayRe("10 分钟可以接受，按方案开跑吧。", descNote.ID)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{descCheck.ID}) {
+		t.Fatalf("quoting mid-chain descNote must close ancestor descOpt and keep descendant descCheck, got %v", got)
+	}
+	sp.mu.Lock()
+	if !sp.st.Dismissed[descOpt.ID] || sp.st.Dismissed[descCheck.ID] {
+		sp.mu.Unlock()
+		t.Fatalf("after quoting descNote: want descOpt dismissed=true, descCheck dismissed=false; got %v/%v",
+			sp.st.Dismissed[descOpt.ID], sp.st.Dismissed[descCheck.ID])
+	}
+	sp.mu.Unlock()
+
+	// 5) Quoting descCheck directly (or a child of descCheck) resolves descCheck cleanly.
+	chkFollow, _ := sp.ReplyWithTopic(mainThread, "开关在后台配置页第二行。", descCheck.ID, nil, false, nil, SourceMeta{}, false, "数据回填")
+	sayRe("已经在后台打开了。", chkFollow.ID)
+	if got := pendingIDs(t, call); len(got) != 0 {
+		t.Fatalf("quoting descendant follow-up of descCheck should resolve descCheck, got %v", got)
+	}
+
+	// 6) Verify multi-ancestor resolution: quoting a leaf closes BOTH quoted pending
+	//    card and its ancestor pending card, while keeping an unrelated later descendant
+	//    of an ancestor untouched if quoted higher up.
+	grandOpt, _ := sp.Reply(mainThread, "祖先问题：要开启压缩吗？", "", []string{"开启", "关闭"})
+	midOpt, _ := sp.Reply(mainThread, "子问题：压缩级别选几？", grandOpt.ID, []string{"快速", "高压缩"})
+	leafOpt, _ := sp.Reply(mainThread, "孙问题：顺手清理旧缓存吗？", midOpt.ID, []string{"清理", "保留"})
+
+	// Quoting grandOpt directly resolves ONLY grandOpt; midOpt and leafOpt stay pending!
+	sayRe("先开启压缩", grandOpt.ID)
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{leafOpt.ID, midOpt.ID}) {
+		t.Fatalf("quoting grandOpt must leave descendants midOpt and leafOpt pending, got %v", got)
+	}
+
+	// Quoting leafOpt directly resolves BOTH leafOpt itself AND its ancestor midOpt!
+	sayRe("高压缩并清理旧缓存", leafOpt.ID)
+	if got := pendingIDs(t, call); len(got) != 0 {
+		t.Fatalf("quoting leafOpt should close leafOpt and ancestor midOpt, got %v", got)
+	}
+}
+
 func TestSmartPendingRule2AdjacentDirectReplyRecedesOnlyImmediateRecentOpt(t *testing.T) {
 	t.Parallel()
 	sp, db, call := newPendingTestEnv(t)

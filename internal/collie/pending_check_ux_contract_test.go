@@ -99,11 +99,12 @@ func TestPendingCheckUXContracts(t *testing.T) {
 	contains(app, `class="pending-done" data-dismiss="${esc(activeItem.id)}"`, "single-item bar one-click done")
 	contains(app, `class="pending-done" data-dismiss="${esc(p.id)}"`, "expanded row one-click done")
 	notContains(app, `class="pending-x" data-dismiss`, "dismiss controls no longer wear the X class")
-	// Clean pending bar: legacy pin-only mode & separator retired; Pin lives in independent #super-pins-pop.
+	// Clean pending bar: legacy pin-only mode, separator & standalone #super-pins-pop retired; Pin lives in #notes-pane 3rd tab.
 	notContains(app, `pin-only`, "legacy pin-only mode removed")
 	notContains(app, `pinsOnly`, "legacy pinsOnly split removed")
 	notContains(app, `pending-list-sep`, "legacy pending/pin separator removed")
-	contains(app, `id="super-pins-pop"`[:0]+`super-pins-pop`, "independent pins popover exists")
+	notContains(app, `super-pins-pop`, "deprecated standalone pins popover removed")
+	contains(app, `np-pins-list`, "notebook pins tab list exists")
 	// The unchanged dismiss wiring: wrap-level delegation stops propagation so
 	// the row jump handler never fires, then calls the same API contract.
 	contains(app, `const dis = ev.target.closest("[data-dismiss]");`, "dismiss delegation hook")
@@ -146,7 +147,8 @@ func TestPendingCheckUXContracts(t *testing.T) {
 	// Pending bar focuses strictly on active ask/opt/check items (never mixes pinned/later).
 	notContains(css, ".pending-dot.is-later {", "retired .pending-dot.is-later removed")
 	notContains(css, ".pending-kind.is-later {", "retired .pending-kind.is-later removed")
-	contains(css, ".pins-pop {", "independent pins popover styling present")
+	notContains(css, ".pins-pop {", "deprecated standalone pins popover CSS removed")
+	contains(css, ".np-pin-row {", "notebook pins row styling present")
 }
 
 // cssBlock extracts the first top-level rule body for the exact selector,

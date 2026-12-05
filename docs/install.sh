@@ -241,6 +241,7 @@ $args
   <key>WorkingDirectory</key><string>$(xml "$HOME")</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>AbandonProcessGroup</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>$(xml "$log")</string>
@@ -300,6 +301,7 @@ After=network-online.target
 ExecStart=\"${BIN}\"${quoted}
 WorkingDirectory=%h
 ${env_lines}
+KillMode=process
 Restart=always
 RestartSec=5
 

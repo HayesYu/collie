@@ -30,11 +30,12 @@ type Trigger struct {
 	Action        string    `json:"action"` // respond | candidate | ignore (fast-path decision)
 	Status        string    `json:"status"` // queued | delivered | ignored
 	Targets       []string  `json:"targets,omitempty"`
-	Key           string    `json:"key,omitempty"`       // idempotency key
-	Ref           string    `json:"ref,omitempty"`       // related object id (worker, timer…)
-	Entry         string    `json:"entry,omitempty"`     // main-chat timeline entry created for this trigger, if any
-	Immediate     bool      `json:"immediate,omitempty"` // true for one-click option picks (0ms router dispatch)
-	Channel       string    `json:"channel,omitempty"`   // originating human channel (e.g. "feishu"); empty for Web UI
+	Key           string    `json:"key,omitempty"`            // idempotency key
+	Ref           string    `json:"ref,omitempty"`            // related object id (worker, timer…)
+	Entry         string    `json:"entry,omitempty"`          // main-chat timeline entry created for this trigger, if any
+	Immediate     bool      `json:"immediate,omitempty"`      // true for one-click option picks (0ms router dispatch)
+	Channel       string    `json:"channel,omitempty"`        // originating human channel (e.g. "feishu"); empty for Web UI
+	ApprovalToken string    `json:"approval_token,omitempty"` // hub-activated deferred approval token for one external write
 }
 
 type Thread struct {
@@ -68,12 +69,14 @@ type Worker struct {
 	LastError  string     `json:"last_error,omitempty"`
 	RetryCount int        `json:"retry_count,omitempty"`
 	LastReport string     `json:"last_report,omitempty"`
-	// LastReportClipped and LastErrorClipped are ephemeral view markers set only
-	// on slimmed /api/super snapshots when LastReport or LastError exceeded the
-	// list summary cap, signaling clients to fetch /api/super/worker/{name} when
-	// rendering full report/error text in the drawer.
+	// LastReportClipped, LastErrorClipped, and AskSilenced are ephemeral view
+	// markers populated only on /api/super responses (never persisted onto
+	// sp.st.Workers). LastReportClipped/LastErrorClipped signal clients to fetch
+	// /api/super/worker/{name} for full text; AskSilenced hides orange approval
+	// chrome during the bypass-mode startup/auto-handle grace window.
 	LastReportClipped bool      `json:"last_report_clipped,omitempty"`
 	LastErrorClipped  bool      `json:"last_error_clipped,omitempty"`
+	AskSilenced       bool      `json:"ask_silenced,omitempty"`
 	ReportAt          time.Time `json:"report_at,omitempty"`
 	Ended             bool      `json:"ended,omitempty"`
 	// Stopped records an explicit `collie stop` so herdr pane-recovery polling
@@ -532,13 +535,17 @@ type Policy struct {
 }
 
 // EngineLaunchOverride customizes the launch command, static args, environment,
-// and Herdr agent-detection hint for a built-in engine (e.g. a custom wrapper
-// script or local gateway launcher).
+// Herdr agent-detection hint, quota attribution, and optional context window
+// sizing for a built-in engine (e.g. a custom wrapper script or local gateway launcher).
 type EngineLaunchOverride struct {
-	Command  string            `json:"command"`
-	Args     []string          `json:"args,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
-	DetectAs string            `json:"detect_as,omitempty"`
+	Command           string            `json:"command"`
+	Args              []string          `json:"args,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	DetectAs          string            `json:"detect_as,omitempty"`
+	QuotaKind         string            `json:"quota_kind,omitempty"`
+	ContextWindow     int               `json:"context_window,omitempty"`
+	AutoCompactWindow int               `json:"auto_compact_window,omitempty"`
+	CacheTTL          string            `json:"cache_ttl,omitempty"`
 }
 
 type Settings struct {

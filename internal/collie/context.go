@@ -17,9 +17,10 @@ import (
 // that also carry the model's window.
 
 type ctxUsage struct {
-	Used     int           `json:"used"`
-	Window   int           `json:"window"`
-	CacheTTL time.Duration `json:"-"`
+	Used              int           `json:"used"`
+	Window            int           `json:"window"`
+	AutoCompactWindow int           `json:"-"`
+	CacheTTL          time.Duration `json:"-"`
 }
 
 func (u ctxUsage) Pct() int {
@@ -135,7 +136,7 @@ func contextUsage(path, format string, fallbackWindow int) ctxUsage {
 			fallbackWindow = 200000
 		}
 		u.Window = fallbackWindow
-	} else if isACPUsageFormat(format) && u.Used > 0 && u.Window <= 0 {
+	} else if (format == "codex" || isACPUsageFormat(format)) && u.Used > 0 && u.Window <= 0 {
 		if fallbackWindow <= 0 {
 			fallbackWindow = 200000
 		}

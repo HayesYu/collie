@@ -135,8 +135,7 @@
     }
     applyNoCollapseTextareaHeight(el, innerHeight * 0.4);
   }
-  // Files go to the machine where the agent runs, then their paths ride
-  // along in the message (agents read images and files by path).
+  // Upload files to target machine; paths travel in the message.
   const fmtSize = (n) => n < 1024 ? n + " B" : n < 1 << 20 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
   const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
   const FILE_SVG = '<svg class="fi-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>';
@@ -923,8 +922,7 @@
       for (const entry of entries) {
         const cands = entry.candidates || [];
         if (!cands.length) continue;
-        // Start reading all candidate handles synchronously before the paste/drop
-        // event finishes so transient clipboard file handles stay accessible.
+        // Read transient clipboard/drop file handles synchronously.
         const attempts = cands.map((c) => startReadCandidate(c, source));
         const primary = cands.find((c) => c.file && !isSyntheticClipImg(c.file))?.file
           || cands[0].file
@@ -956,14 +954,14 @@
         f.done = (async () => {
           const results = await Promise.all(attempts);
           if (f.removed) return;
-          // 1) Prefer readable clipboardData file items first (e.g. WeChat memory image/png when sandboxed .jpg fails).
+          // 1) Prefer readable clipboardData file items first.
           const goodFile = results.filter((r) => r.ok && !r.fromHtml);
           let winner = goodFile.find((r) => !r.synthetic && r.sniffed)
             || goodFile.find((r) => r.sniffed)
             || goodFile.find((r) => !r.synthetic && !isUnpreviewableImage(r.type))
             || goodFile[0];
           const tooBig = !winner && results.some((r) => r.reason === "too-large");
-          // 2) If all clipboardData file entries failed to read, try navigator.clipboard.read() bitmap fallback.
+          // 2) Fallback to navigator.clipboard.read() bitmap.
           if (!winner && !tooBig && source === "paste" && f.isImage && !pasteClipReadUsed) {
             pasteClipReadUsed = true;
             winner = await readClipboardBitmapFallback(f.name);
@@ -1338,8 +1336,7 @@
     }
     const ime = trackIME(input);
     if (btn) {
-      // Preserve textarea focus & keep the soft keyboard open on iOS Safari / Android / desktop
-      // when tapping the Send arrow button while typing (like WeChat / iMessage / ChatGPT).
+      // Keep textarea focused & soft keyboard open on Send tap.
       btn.addEventListener("mousedown", (e) => {
         if (document.activeElement === input) e.preventDefault();
       });
@@ -1372,8 +1369,7 @@
             return;
           }
         }
-        // Preventing default on touchend stops iOS Safari from blurring the focused textarea
-        // and collapsing the keyboard, and suppresses synthetic click/double-tap zoom.
+        // Prevent touchend default to keep iOS keyboard open.
         e.preventDefault();
         if (sending || btn.disabled) return;
         if (typeof form.requestSubmit === "function") form.requestSubmit();
@@ -1731,7 +1727,7 @@
         cacheSettingsData(res, true);
         toast(cur.paused ? tx("collie.resumedToast", "已恢复投递") : tx("collie.pausedToast", "已暂停投递"));
       }
-      if (act === "auto") location.hash = "#/auto";
+      if (act === "auto") location.hash = "#/auto?tab=settings";
       if (act === "quota") window.__collieQuota?.open?.();
     } catch (err) { toast(err.message, "attn"); }
   });
@@ -1803,8 +1799,7 @@
     }
     if (!shell && hasValidAgent) fillLaunchModels();
   }
-  // Model and effort for a new agent: "" leaves it to the agent's own settings
-  // on that computer (what it would run if started by hand).
+  // Empty model/effort defers to agent defaults.
   let launchSeq = 0;
   async function fillLaunchModels() {
     const seq = ++launchSeq, kind = $("input[name=kind]:checked")?.value;
@@ -1864,9 +1859,16 @@
   }
   let launchPluginsSeq = 0;
   let launchKindUserPicked = false;
+  function hydrateLaunchKindIcons() {
+    $("#kinds")?.querySelectorAll?.(".kind-ico[data-glyph]").forEach((el) => {
+      if (!el.firstElementChild) el.innerHTML = engineGlyph(el.dataset.glyph);
+    });
+  }
+  hydrateLaunchKindIcons();
   function renderLaunchPluginCards() {
     const kindsBox = $("#kinds");
     if (!kindsBox) return;
+    hydrateLaunchKindIcons();
     const prevChecked = $("input[name=kind]:checked")?.value || "";
     kindsBox.querySelectorAll(".plugin-kind-card").forEach((el) => el.remove());
     const plugins = standalonePluginsFor(pickMachine);
@@ -1878,7 +1880,7 @@
       lbl.title = p.installed
         ? `${p.label || p.id} · ${proto} (${p.command})`
         : tx("launch.missingTitle", "这台电脑上没装 {agent}", { agent: p.label || p.id });
-      lbl.innerHTML = `<input type="radio" name="kind" value="${esc(p.id)}"${prevChecked === p.id ? " checked" : ""}>${pluginGlyph(p)}<b>${esc(p.label || p.id)}</b><small data-cmd="${esc(p.id)}">${esc(p.id)}</small>`;
+      lbl.innerHTML = `<input type="radio" name="kind" value="${esc(p.id)}"${prevChecked === p.id ? " checked" : ""}><span class="kind-ico" aria-hidden="true">${pluginGlyph(p)}</span><b>${esc(p.label || p.id)}</b><small data-cmd="${esc(p.id)}">${esc(p.id)}</small>`;
       kindsBox.appendChild(lbl);
     }
     markKinds();
@@ -1925,7 +1927,7 @@
       const fileOv = builtinFileOverrideFor(k, pickMachine);
       const settingsOv = ovMap[k] && ovMap[k].command ? ovMap[k] : null;
       const hasOverrideInstalled = (fileOv && fileOv.installed) || !!settingsOv;
-      const missing = Array.isArray(have) && k in AGENT_LABEL && !have.includes(k) && !hasOverrideInstalled;
+      const missing = (k === "windows-codex" && !Array.isArray(have)) || (Array.isArray(have) && k in AGENT_LABEL && !have.includes(k) && !hasOverrideInstalled);
       r.disabled = missing;
       if (card) {
         card.hidden = missing;
@@ -2189,8 +2191,7 @@
   const KB_FLIP_MAX_DELTA = 360;
   const KB_FLIP_MS = 240;
   const KB_FLIP_TRANSITION = `transform ${KB_FLIP_MS}ms cubic-bezier(0.32, 0.72, 0, 1)`;
-  // Exact cubic-bezier(0.32, 0.72, 0, 1) evaluator matching iOS keyboard sheet timing
-  // so synchronized rAF scroller+composer glides never trigger Blink InfiniteIntRect paints.
+  // Cubic-bezier(0.32, 0.72, 0, 1) evaluator for iOS keyboard glide.
   function easeKbFlip(x) {
     if (x <= 0) return 0;
     if (x >= 1) return 1;
@@ -2354,12 +2355,11 @@
     const midOpenReversal = dir > 0 && kbFlipDir < 0 && kbFlipScrollerMargin && scroller && scroller === kbFlipScroller;
     if (scroller && scroller.style && scroller.offsetParent) {
       if (midOpenReversal) {
-        // Keyboard dismissed mid-open-FLIP before marginBottom/pinTop settled:
-        // scroller never shifted scrollTop, so smoothly reverse from its current visual Y.
+        // Mid-open dismiss: reverse smoothly from current visual Y.
         contentShiftPx = Math.min(Math.abs(kbFlipScrollerCurY), deltaPx);
         barStartY = Math.min(0, -deltaPx + kbFlipBarCurY);
       } else if (dir > 0) {
-        // Keyboard dismiss (viewport grew): compute exact scrollTop clamp delta without mutating scrollTop.
+        // Keyboard dismiss: compute scrollTop clamp delta without mutating it.
         const oldSH = scroller.scrollHeight;
         const oldCH = scroller.clientHeight;
         const oldST = scroller.scrollTop;
@@ -2367,8 +2367,7 @@
         const clampedST = Math.min(oldST, newMaxST);
         contentShiftPx = Math.min(Math.max(0, oldST - clampedST), deltaPx);
       } else if (pinInfo.has(scroller)) {
-        // Keyboard open (viewport shrank) & bottom-pinned: hold pre-shrink height via negative
-        // marginBottom on the viewport-sized scroller, glide upward on GPU, then atomically commit scrollTop.
+        // Hold pre-shrink height, GPU-glide up, then commit scrollTop.
         const { sh: oldSH, ch: oldCH, st: oldST } = pinInfo.get(scroller);
         let contentH = oldSH;
         if (oldSH <= oldCH + 1) {
@@ -2655,7 +2654,7 @@
       "#super-input", "#input", "#x-input", "#wd-input",
       "#file-view", "#thread-drawer", "#worker-drawer", "#notes-pane",
       "#super-search", "#super-search-card", "#super-search-list",
-      "#login", "#quota-popover", "#collie-head-pop", "#pending-list", "#super-pins-pop",
+      "#login", "#quota-popover", "#collie-head-pop", "#pending-list",
     ]) setVHProp($(sel), v);
     setVHProp(pickPop, v);
     setVHProp(dirPop, v);
@@ -2796,19 +2795,21 @@
     }
 
     let visH = (!isN && !zoomed) ? Math.min(effVHNum, appH) : effVHNum;
-    // Upper-bound clamp on wide keyboard insets: never let an anomalous
-    // visualViewport.height crush #v-collie / #v-auto below usable chrome.
+    // Clamp anomalous keyboard insets.
     if (!isN && !zoomed && appH >= 360) {
       const minVisH = Math.min(200, Math.round(appH * 0.35));
       if (visH < minVisH) visH = minVisH;
     }
-    const maxPan = !isN ? Math.max(0, appH - visH) : 0;
-    const kt = (!isN && !zoomed) ? Math.min(effVTopNum, maxPan) : 0;
-    let ki = (!isN && !zoomed) ? Math.max(0, appH - visH - kt) : 0;
-    if (!isN && !zoomed && !editable && lastBlurAt > 0 && lastKI > 0 && ki > lastKI) {
-      ki = lastKI;
-      visH = Math.max(visH, appH - kt - ki);
+    const wideDismissGuard = !isN && !zoomed && !editable && !!kbBlurResetTimer && !widthChanged && !modeChg;
+    if (wideDismissGuard && lastVHNum > 0 && visH < lastVHNum) {
+      visH = Math.min(appH, lastVHNum);
     }
+    const maxPan = !isN ? Math.max(0, appH - visH) : 0;
+    let kt = (!isN && !zoomed) ? Math.min(effVTopNum, maxPan) : 0;
+    if (wideDismissGuard && kt > lastKT) {
+      kt = lastKT;
+    }
+    const ki = (!isN && !zoomed) ? Math.max(0, appH - visH - kt) : 0;
     if (isN && !zoomed && !anyEditable && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
       visH = Math.min(fh, lastVHNum);
     }
@@ -2823,7 +2824,8 @@
     const kbOpenChg = nextIsKbOpen !== lastIsKbOpen;
     const baseChg = nextBaseH !== lastBaseH, lockChg = nextSideLockH !== lastSideLockH;
     if (!isN) ensureDockedSidebarInteractive();
-    if (!vhChanged && !vtopChanged && !widthChanged && !modeChg && !kbChg && !kbBottomChg && !kbOpenChg && !baseChg && !lockChg) return;
+    const needWideDismissScrollReset = wideDismissGuard && !kt && (window.scrollY || 0) > 0;
+    if (!vhChanged && !vtopChanged && !widthChanged && !modeChg && !kbChg && !kbBottomChg && !kbOpenChg && !baseChg && !lockChg && !needWideDismissScrollReset) return;
     const root = document.documentElement.style;
     const isInitial = !lastVH, prevVHNum = lastVHNum, deltaH = isInitial ? 0 : (visH - prevVHNum);
     const vhShrank = !isInitial && deltaH < 0;
@@ -2834,7 +2836,7 @@
     // 1) Read phase (strictly before any DOM/style writes — zero forced synchronous reflow).
     let screenPinned = false, wdScreenPinned = false, kbFlipPlan = null, activeInline = null;
     const pinTargets = [], pinInfo = new Map();
-    const curScrollY = (!isN && !isInitial && !ki && !kt) ? (window.scrollY || 0) : 0;
+    const curScrollY = (!isN && !isInitial && !kt && (!ki || wideDismissGuard)) ? (window.scrollY || 0) : 0;
     const curNarrowScrollY = (isN && !isInitial && !anyEditable && visH >= fh - 40) ? (window.scrollY || 0) : 0;
     const curAppScrollTop = (!isN && appEl) ? (appEl.scrollTop || 0) : 0;
     if (curNarrowScrollY > 0) nextVTop = "0px";
@@ -2862,8 +2864,7 @@
           }
         }
       } else if (widthChanged && colSc && colSc.offsetParent && collieStickBottom && !activeJump && !(activeInline && activeInline.scroller === colSc)) {
-        // Orientation change (e.g. iPad landscape -> portrait where viewport grows taller & narrower):
-        // keep bottom-pinned chat glued to bottom even when vh did not shrink.
+        // Keep bottom-pinned chat glued across orientation change.
         pinTargets.push({ el: colSc, sh: colSc.scrollHeight });
       }
       if (wantKbFlip) {
@@ -2953,8 +2954,7 @@
     }
     if (kbFlipPlan) beginKbFlip(kbFlipPlan);
 
-    // Self-heal watchdog for unfocused stuck keyboard splits (e.g. focused input
-    // hidden/removed without focusout, interactive swipe dismiss, or delayed iOS vv bug).
+    // Watchdog for stuck keyboard splits when focus is gone.
     if (!zoomed && !anyEditable && ((isN && fh - visH > 100) || (!isN && (ki > 40 || kt > 40)))) {
       if (!kbBlurResetTimer) scheduleUnfocusedViewportHeal(600);
     } else {
@@ -3072,8 +3072,7 @@
     kbBlurResetTimer = setTimeout(runForceReset, 380);
     kbBlurFollowupTimer = setTimeout(runFollowupReset, 750);
   }, true);
-  // Lightweight zero-reflow safety net: if iOS restored visualViewport.height
-  // silently without firing resize while no input is focused, heal on next tap.
+  // Heal silent iOS visualViewport restore on next tap.
   document.addEventListener("touchend", () => {
     if (isEditableFocused() || isKbFlipActive()) return;
     const v = window.visualViewport;
@@ -3234,8 +3233,7 @@
     const t = q.get("t"), code = q.get("pair");
     const hasAuthParam = !!(t || code);
 
-    // 0ms Instant Paint (Stale-While-Revalidate): synchronously paint the last
-    // verified local snapshot for this origin + auth fingerprint before any network RTT.
+    // SWR instant paint from cached local snapshot.
     let paintedFromCache = false;
     if (!hasAuthParam && !liveSuperSynced && !sup.entries.length) {
       const snap = readSnapCache();
@@ -3297,20 +3295,24 @@
     const seqBeforeFetch = loginSeq;
     let stateSettled = false;
     let liveSt = null;
-    if (location.hash === "#/auto" || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/auto")) {
+    const bootAutoTab = parseAutoHashTab(location.hash);
+    if (bootAutoTab) { autoTab = bootAutoTab; store.set("autoTab", autoTab); }
+    if (location.hash === "#/auto" || location.hash.startsWith("#/auto?") || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/auto")) {
       if (autoTab === "integrations") warmAutoIntegrations();
       else if (autoTab === "settings") fetchSettingsCached().catch(() => null);
     }
-    const superP = api("/api/super").catch(() => null);
+    apiEtags.delete("super");
+    apiEtags.delete("state");
+    const superP = api("/api/super", { etagKey: "super" }).then((r) => (r && !r._notModified ? r : null)).catch(() => null);
     loadAgentPlugins("").then((rec) => {
       if ((rec?.plugins || []).length) {
         renderSide();
         renderTarget();
       }
     }).catch(() => {});
-    const stateP = api("/api/state").then((v) => {
+    const stateP = api("/api/state", { etagKey: "state" }).then((v) => {
       stateSettled = true;
-      liveSt = v || null;
+      liveSt = (v && !v._notModified) ? v : null;
       return liveSt;
     }).catch(() => {
       stateSettled = true;
@@ -3367,7 +3369,7 @@
           scheduleSnapCacheWrite();
         });
       }
-      await loadHubs();
+      loadHubs();
       checkUpdates();
       $("#login").hidden = true;
       $("#app").hidden = false;
@@ -3383,13 +3385,12 @@
     loadExternal();
     clearInterval(extTimer);
     loadHistory();
-    // Custom nickname/avatar (#t17083) and Pals-synced peer avatars (#t17085).
-    // Fire-and-forget: each loader repaints its surfaces when the view lands.
+    // Load custom identity & peer avatars asynchronously.
     loadIdentity();
     loadPeerAvatarMap();
     // The hub answers the list from its own copy, so this is cheap.
     let tick = 0;
-    extTimer = setInterval(() => { if (isLoginVisible()) return; loadExternal(); if (++tick % 3 === 0) loadHistory(); }, 3000);
+    extTimer = setInterval(() => { if (isLoginVisible() || document.hidden) return; loadExternal(); if (++tick % 3 === 0) loadHistory(); }, 3000);
     offerLocalApp();
     if (pendingPeerInvite) {
       const rawInv = pendingPeerInvite;
@@ -3418,7 +3419,7 @@
   }
   function refreshAllForLang() {
     rebuildTimeFormatters();
-    // Invalidate cached DOM signatures so every live region repaints immediately in the new language.
+    // Invalidate cached DOM signatures for immediate repaint.
     superBodyKey = "";
     pendingBarSig = "";
     pendingListSig = "";
@@ -3443,7 +3444,7 @@
       el._settingsPlgSig = "";
       el._devSig = "";
     };
-    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#super-pins-pop", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#np-plans-list", "#np-plans-groups", "#collie-threads-list"]) {
+    for (const sel of ["#super-thread", "#crew", "#live-list", "#recent-list", "#shells", "#pending-bar", "#pending-list", "#collie-pending-bar", "#peer-req-bar", "#router-status", "#router-model", "#prefs-body", "#auto-body", "#devices-body", "#thread", "#wd-thread", "#x-thread", "#td-list", "#np-tasks-list", "#np-files-list", "#np-timers-list", "#np-plans-list", "#np-plans-groups", "#np-pins-list", "#collie-threads-list"]) {
       clearCache(sel);
     }
     $$("select").forEach((s) => { s._html = ""; });

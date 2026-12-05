@@ -1187,3 +1187,381 @@ func TestListModelsClaudeSGFallbackCache(t *testing.T) {
 		t.Fatalf("last known-good overwritten: %+v", mk)
 	}
 }
+
+func TestWebEffortsForDefaultModelFallback(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert/strict");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => c && set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; },
+    contains: (c) => set.has(c),
+    toString: () => [...set].join(" "),
+  };
+}
+
+function makeEl(id = "", tagName = "DIV") {
+  const listeners = new Map(), attrs = new Map(), styles = new Map();
+  let _innerHTML = "";
+  const el = {
+    id, tagName, value: "", textContent: "",
+    get innerHTML() { return _innerHTML; },
+    set innerHTML(v) { _innerHTML = String(v); },
+    hidden: false, disabled: false, checked: false, open: false, inert: false, tabIndex: 0,
+    className: "", title: "", href: "",
+    style: {
+      setProperty(k, v) { styles.set(k, String(v)); },
+      getPropertyValue(k) { return styles.get(k) || ""; },
+      removeProperty(k) { styles.delete(k); },
+    },
+    dataset: {}, classList: makeClassList(), children: [], selectedOptions: [], options: [],
+    scrollTop: 0, scrollHeight: 400, clientHeight: 400, scrollWidth: 390, clientWidth: 390,
+    offsetWidth: 390, offsetHeight: 40, offsetLeft: 0, offsetParent: {}, isConnected: true,
+    _qs: {}, _qsa: {},
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    removeEventListener(type, fn) { const l = listeners.get(type); if (!l) return; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); },
+    querySelector(sel) { if (el._qs[sel]) return el._qs[sel]; const c = makeEl(id + ":" + sel); el._qs[sel] = c; return c; },
+    querySelectorAll(sel) { return el._qsa[sel] || []; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k) ?? ""; },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    closest(sel) { return el._closest?.[sel] || null; },
+    contains(node) { return node === el; },
+    append() {}, appendChild(c) { el.children.push(c); return c; }, remove() {}, after() {},
+    focus() {}, blur() {}, click() {}, scrollIntoView() {}, showModal() {}, close() {},
+    getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 390, width: 390, height: 40 }; },
+  };
+  return el;
+}
+
+function optionValues(html) {
+  const vals = [];
+  const re = /<option\b[^>]*value="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(html)) !== null) vals.push(m[1]);
+  return vals;
+}
+
+function okJSON(data) {
+  const raw = JSON.stringify(data);
+  return { ok: true, status: 200, headers: { get: () => "application/json" }, text: async () => raw, json: async () => data };
+}
+
+const mockAgentCatalog = {
+  kind: "mock-agent",
+  default: "mock-model-a",
+  default_effort: "medium",
+  efforts: ["low", "medium", "high", "xhigh", "max"],
+  models: [
+    { id: "mock-model-a", label: "Mock Model A", efforts: ["low", "medium", "high"] },
+    { id: "mock-model-b", label: "Mock Model B", efforts: ["low", "high"] },
+    { id: "mock-model-c", label: "Mock Model C", efforts: [] },
+    { id: "mock-model-null", label: "Mock Model Inherit", efforts: null },
+  ],
+};
+
+const mockFallbackCatalog = {
+  kind: "mock-fallback-agent",
+  default: "",
+  default_effort: "high",
+  efforts: ["low", "medium", "high", "xhigh"],
+  models: [
+    { id: "mock-m1", label: "Mock M1", efforts: ["low", "high"] },
+  ],
+};
+
+const mockDefaultNoEffortsCatalog = {
+  kind: "mock-noeff-agent",
+  default: "mock-model-unset",
+  efforts: ["low", "medium", "high", "max"],
+  models: [
+    { id: "mock-model-unset", label: "Mock Model Unset" },
+    { id: "mock-model-empty", label: "Mock Model Empty", efforts: [] },
+  ],
+};
+
+async function runSuite(label, appSrc) {
+  const bySel = new Map();
+  function getEl(sel) {
+    if (!bySel.has(sel)) {
+      const el = makeEl(sel);
+      el.parentElement = makeEl(sel + ":parent");
+      bySel.set(sel, el);
+    }
+    return bySel.get(sel);
+  }
+  const launchKindRadio = makeEl("launch-kind-radio", "INPUT");
+  launchKindRadio.value = "mock-agent";
+  launchKindRadio.checked = true;
+
+  for (const [formSel, inputSel] of [
+    ["#super-composer", "#super-input"],
+    ["#composer", "#input"],
+    ["#x-composer", "#x-input"],
+    ["#td-composer", "#td-input"],
+    ["#wd-composer", "#wd-input"],
+  ]) {
+    const f = getEl(formSel);
+    f._qs["textarea"] = getEl(inputSel);
+    f._qs[".send"] = makeEl(formSel + " .send");
+    f._qs[".files"] = makeEl(formSel + " .files");
+    f._qs[".attach"] = makeEl(formSel + " .attach");
+    f._qs['input[type="file"]'] = makeEl(formSel + " input[type=file]");
+  }
+  getEl("#re-draft")._qs[".re-t"] = makeEl("#re-draft .re-t");
+  getEl("#re-draft")._qs["button"] = makeEl("#re-draft button");
+  getEl("#collie-menu").hidden = true;
+
+  const routerEnginePosts = [];
+  const catalogs = {
+    "mock-agent": mockAgentCatalog,
+    "mock-fallback-agent": mockFallbackCatalog,
+    "mock-noeff-agent": mockDefaultNoEffortsCatalog,
+  };
+
+  const storage = new Map();
+  const doc = {
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    activeElement: null,
+    hidden: false,
+    hasFocus: () => true,
+    createElement: (tag) => makeEl(tag, tag.toUpperCase()),
+    createDocumentFragment: () => makeEl("frag", "FRAGMENT"),
+    getElementById: (id) => getEl("#" + id),
+    querySelector: (sel) => {
+      if (sel === "dialog[open]") return null;
+      if (sel === "input[name=kind]:checked") return launchKindRadio;
+      return getEl(sel);
+    },
+    querySelectorAll: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  doc.activeElement = doc.body;
+  const ctx = {
+    console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
+    requestAnimationFrame: (fn) => { fn(Date.now()); return 1; }, cancelAnimationFrame() {},
+    document: doc,
+    location: { hash: "#/collie", origin: "http://127.0.0.1:7788", href: "http://127.0.0.1:7788/#/collie", pathname: "/", search: "" },
+    history: { state: null, pushState() {}, replaceState() {}, back() {} },
+    navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    isSecureContext: true, innerWidth: 1280, innerHeight: 800,
+    CSS: { escape: (s) => String(s), supports: () => true },
+    HTMLDialogElement: { prototype: {} },
+    Blob, Uint8Array, TextEncoder, TextDecoder, atob, AbortController,
+    crypto: { randomUUID: () => "effort-default-uuid" },
+    performance: { now: () => 1000 },
+    Event: class Event { constructor(t) { this.type = t; } },
+    CustomEvent: class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    EventSource: class { addEventListener() {} close() {} },
+    Notification: class { static permission = "default"; static async requestPermission() { return "default"; } },
+    localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    getSelection: () => ({ isCollapsed: true, toString: () => "" }),
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+    fetch: async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith("/api/models?")) {
+        const q = new URLSearchParams(u.split("?")[1] || "");
+        const kind = q.get("kind") || "";
+        return okJSON(catalogs[kind] || { kind, models: [], efforts: [] });
+      }
+      if (u === "/api/super/router/engine") {
+        routerEnginePosts.push(init.body ? JSON.parse(init.body) : null);
+        return okJSON({ ok: true });
+      }
+      if (u === "/api/super/onboarding") return okJSON({ clis: [], engines: [], current: "mock-agent" });
+      if (u === "/api/super") return okJSON({ router: { kind: "mock-agent", alive: true, status: "idle" }, entries: [], pending: [], pinned: [], workers: [] });
+      return okJSON({ ok: true });
+    },
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  const marker = "  boot();\n})();";
+  const instrumented = appSrc.replace(
+    marker,
+    "  globalThis.__test = { effortsFor, formatRunModelDisplay, fillLaunchModels, fillLaunchEfforts, fillModels, renderModelChips, onbLaunchEngine, onbLaunchSettled, setTargetDefault: (d) => { targetDefault = d; target = null; } };\n})();",
+  );
+  vm.runInNewContext(instrumented, ctx, { filename: label });
+  const T = ctx.__test;
+
+  // ── 1) Direct unit tests for effortsFor ──
+  const eff = (...args) => Array.from(T.effortsFor(...args));
+  // 1a) Empty model + info.default matching a model with non-empty model-level efforts
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", ""), ["low", "medium", "high"], label + ": empty model uses default model efforts instead of top-level fallback");
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", "   "), ["low", "medium", "high"], label + ": whitespace model uses default model efforts");
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", null), ["low", "medium", "high"], label + ": null model uses default model efforts");
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", undefined), ["low", "medium", "high"], label + ": undefined model uses default model efforts");
+
+  // 1b) Explicit models behave consistently
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", "mock-model-a"), ["low", "medium", "high"], label + ": explicit default model matches empty model");
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", "mock-model-b"), ["low", "high"], label + ": explicit non-default model uses its own efforts");
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", "mock-model-c"), [], label + ": explicit model with empty efforts array disables effort");
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", "mock-model-null"), ["low", "medium", "high", "xhigh", "max"], label + ": explicit model with null efforts inherits top-level efforts");
+  assert.deepEqual(eff(mockAgentCatalog, "mock-agent", "unknown-model"), ["low", "medium", "high", "xhigh", "max"], label + ": unknown explicit model falls back to top-level efforts");
+
+  // 1c) Fallback to top-level info.efforts when info.default is absent, unmatched, unset, or empty []
+  assert.deepEqual(eff(mockFallbackCatalog, "mock-fallback-agent", ""), ["low", "medium", "high", "xhigh"], label + ": empty model without info.default falls back to info.efforts");
+  assert.deepEqual(eff({ kind: "mock-agent", default: "missing-default", efforts: ["low", "high"], models: [{ id: "mock-model-a", efforts: ["medium"] }] }, "mock-agent", ""), ["low", "high"], label + ": unmatched info.default falls back to info.efforts");
+  assert.deepEqual(eff(mockDefaultNoEffortsCatalog, "mock-noeff-agent", ""), ["low", "medium", "high", "max"], label + ": default model without efforts field falls back to info.efforts");
+  assert.deepEqual(eff({ ...mockDefaultNoEffortsCatalog, default: "mock-model-empty" }, "mock-noeff-agent", ""), ["low", "medium", "high", "max"], label + ": default model with empty efforts array falls back to info.efforts");
+
+  // 1d) Built-in engine special rules preserved (agy base-family default vs concrete suffix, cursor, pi/omp suffix, null info)
+  const mockAgyCatalog = {
+    kind: "agy",
+    default: "mock-family-high",
+    default_effort: "high",
+    efforts: ["low", "medium", "high"],
+    models: [
+      { id: "mock-family-high", label: "Mock Family (High)", efforts: [] },
+      { id: "mock-family-low", label: "Mock Family (Low)", efforts: [] },
+    ],
+  };
+  assert.deepEqual(eff(mockAgyCatalog, "agy", ""), ["low", "medium", "high"], label + ": agy empty model preserves top-level base-family efforts when default entry has []");
+  assert.deepEqual(eff(mockAgyCatalog, "agy", "mock-family-high"), [], label + ": agy explicit suffixed model still rejects effort");
+  assert.deepEqual(eff(mockAgentCatalog, "cursor", ""), [], label + ": cursor always returns []");
+  assert.deepEqual(eff(mockAgentCatalog, "cursor-agent", ""), [], label + ": cursor-agent always returns []");
+  assert.deepEqual(eff({ kind: "pi", default: "mock-pi/reasoner", efforts: ["off", "low", "high"], models: [{ id: "mock-pi/reasoner", efforts: ["off", "low", "high"] }] }, "pi", "mock-pi/reasoner:high"), [], label + ": pi explicit thinking suffix still returns []");
+  assert.deepEqual(eff({ kind: "mock-agent", default: "mock-model-a", efforts: ["low", "high"] }, "mock-agent", ""), ["low", "high"], label + ": missing models array falls back to top-level info.efforts");
+  assert.deepEqual(eff(null, "mock-agent", ""), [], label + ": null info safely returns []");
+
+  // ── 2) Manual Launch Worker modal (fillLaunchModels / fillLaunchEfforts) ──
+  const lModel = getEl("#l-model");
+  const lEffort = getEl("#l-effort");
+  lModel.value = "";
+  lEffort.value = "xhigh";
+  await T.fillLaunchModels();
+  assert.equal(lModel.value, "", label + ": launch modal defaults to empty model");
+  assert.deepEqual(optionValues(lEffort.innerHTML), ["", "low", "medium", "high"], label + ": launch modal default model excludes unsupported xhigh/max");
+  assert.equal(lEffort.value, "", label + ": launch modal clears unsupported effort value");
+
+  lModel.value = "mock-model-a";
+  T.fillLaunchEfforts(mockAgentCatalog, "high");
+  assert.deepEqual(optionValues(lEffort.innerHTML), ["", "low", "medium", "high"], label + ": launch modal explicit default model matches default-option efforts");
+  assert.equal(lEffort.value, "high", label + ": launch modal preserves valid effort");
+
+  lModel.value = "mock-model-b";
+  T.fillLaunchEfforts(mockAgentCatalog, "medium");
+  assert.deepEqual(optionValues(lEffort.innerHTML), ["", "low", "high"], label + ": launch modal explicit alternate model narrows efforts");
+  assert.equal(lEffort.value, "", label + ": launch modal clears effort unsupported by alternate model");
+
+  lModel.value = "";
+  T.fillLaunchEfforts(mockAgentCatalog, "xhigh");
+  assert.deepEqual(optionValues(lEffort.innerHTML), ["", "low", "medium", "high"], label + ": launch modal switching back to default restores default model efforts");
+  assert.equal(lEffort.value, "", label + ": launch modal switching back to default drops unsupported effort");
+
+  // ── 3) Settings page router & worker (fillModels) ──
+  for (const who of ["router", "worker"]) {
+    const kindSel = makeEl(who + "_kind", "SELECT");
+    kindSel.value = "mock-agent";
+    const modelSel = makeEl(who + "_model", "SELECT");
+    modelSel.value = "";
+    modelSel.dataset.value = "";
+    const effSel = makeEl(who + "_effort", "SELECT");
+    const effLabel = makeEl(who + "_effort_label", "LABEL");
+    effSel._closest = { label: effLabel };
+    effSel.value = "xhigh";
+    effSel.dataset.value = "xhigh";
+    let flushCount = 0;
+    const form = {
+      [who + "_kind"]: kindSel,
+      [who + "_model"]: modelSel,
+      [who + "_effort"]: effSel,
+      _autoSave: { flush() { flushCount++; } },
+    };
+
+    await T.fillModels(form, who);
+    assert.equal(modelSel.value, "", label + ": settings " + who + " starts on default model");
+    assert.deepEqual(optionValues(effSel.innerHTML), ["", "low", "medium", "high"], label + ": settings " + who + " default model shows only default model efforts");
+    assert.equal(effSel.value, "", label + ": settings " + who + " drops unsupported saved xhigh on default model");
+    assert.equal(effLabel.hidden, false, label + ": settings " + who + " keeps effort field visible");
+
+    // Select concrete default model -> identical options
+    modelSel.value = "mock-model-a";
+    effSel.value = "medium";
+    modelSel.onchange();
+    assert.deepEqual(optionValues(effSel.innerHTML), ["", "low", "medium", "high"], label + ": settings " + who + " concrete default model matches empty model");
+    assert.equal(effSel.value, "medium", label + ": settings " + who + " retains supported medium");
+
+    // Select alternate model -> narrows to low/high and resets medium
+    modelSel.value = "mock-model-b";
+    modelSel.onchange();
+    assert.deepEqual(optionValues(effSel.innerHTML), ["", "low", "high"], label + ": settings " + who + " concrete alternate model uses model efforts");
+    assert.equal(effSel.value, "", label + ": settings " + who + " clears unsupported medium on alternate model");
+
+    // Switch back to default ("") -> matches mock-model-a again
+    modelSel.value = "";
+    effSel.value = "high";
+    modelSel.onchange();
+    assert.deepEqual(optionValues(effSel.innerHTML), ["", "low", "medium", "high"], label + ": settings " + who + " returning to default matches default model");
+    assert.equal(effSel.value, "high", label + ": settings " + who + " preserves supported high");
+    assert.equal(flushCount, 3, label + ": settings " + who + " auto-save flushed cleanly on model changes");
+
+    // Fallback catalog with no info.default -> falls back to top-level info.efforts
+    kindSel.value = "mock-fallback-agent";
+    modelSel.value = "";
+    modelSel.dataset.value = "";
+    effSel.value = "xhigh";
+    effSel.dataset.value = "xhigh";
+    await T.fillModels(form, who);
+    assert.deepEqual(optionValues(effSel.innerHTML), ["", "low", "medium", "high", "xhigh"], label + ": settings " + who + " without info.default falls back to top-level efforts");
+    assert.equal(effSel.value, "xhigh", label + ": settings " + who + " keeps xhigh when top-level efforts allow it");
+  }
+
+  // ── 4) Dispatch chips (renderModelChips) & run display (formatRunModelDisplay) ──
+  T.setTargetDefault({ machine: "", kind: "mock-agent", model: "", effort: "" });
+  await T.renderModelChips();
+  assert.deepEqual(optionValues(getEl("#t-effort").innerHTML), ["", "low", "medium", "high"], label + ": dispatch chips on default model match default model efforts");
+  T.setTargetDefault({ machine: "", kind: "mock-agent", model: "mock-model-a", effort: "" });
+  await T.renderModelChips();
+  assert.deepEqual(optionValues(getEl("#t-effort").innerHTML), ["", "low", "medium", "high"], label + ": dispatch chips on explicit default model match empty model");
+  T.setTargetDefault({ machine: "", kind: "mock-agent", model: "mock-model-b", effort: "" });
+  await T.renderModelChips();
+  assert.deepEqual(optionValues(getEl("#t-effort").innerHTML), ["", "low", "high"], label + ": dispatch chips on explicit alternate model narrow efforts");
+
+  const runOk = T.formatRunModelDisplay(["", ""], "mock-agent", mockAgentCatalog);
+  assert.equal(runOk.effort, "medium", label + ": formatRunModelDisplay applies valid default_effort");
+  const runBad = T.formatRunModelDisplay(["", ""], "mock-agent", { ...mockAgentCatalog, default_effort: "xhigh" });
+  assert.equal(runBad.effort, "", label + ": formatRunModelDisplay rejects default_effort outside default model efforts");
+
+  // ── 5) Onboarding launch sends empty effort consistently for default & explicit models ──
+  await T.onbLaunchEngine("claude", "");
+  assert.equal(routerEnginePosts[0].model, "", label + ": onboarding default launch keeps empty model");
+  assert.equal(routerEnginePosts[0].effort, "", label + ": onboarding default launch keeps empty effort");
+  T.onbLaunchSettled();
+  await T.onbLaunchEngine("claude", "mock-model-a");
+  assert.equal(routerEnginePosts[1].model, "mock-model-a", label + ": onboarding explicit launch sends selected model");
+  assert.equal(routerEnginePosts[1].effort, "", label + ": onboarding explicit launch keeps empty effort");
+}
+
+(async () => {
+  const webAppSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+  const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+  await runSuite("web/app.js", webAppSrc);
+  await runSuite("docs/demo/app.js", demoAppSrc);
+  console.log("web + demo effortsFor default model fallback ok");
+})();
+`
+	cmd := exec.Command("node", "-e", script)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("web effortsFor default model fallback test failed: %v\n%s", err, string(out))
+	}
+}

@@ -138,7 +138,7 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		!strings.Contains(routerStr, "one standing rule per short bullet") ||
 		!strings.Contains(routerStr, "never pack distinct active rules into a dense comma-separated paragraph") ||
 		!strings.Contains(routerStr, "worthwhile one-tap next step") ||
-		!strings.Contains(routerStr, "do low-risk in-scope steps yourself") ||
+		!strings.Contains(routerStr, "handling only routing and `memory/` yourself") ||
 		strings.Contains(routerStr, "whenever you propose an actionable suggestion") {
 		t.Fatalf("ROUTER.md missing timer-in-notes, one-rule-per-bullet, or disciplined --opt guidance:\n%s", routerStr)
 	}
@@ -163,11 +163,10 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		t.Fatalf("%s diverged from ROUTER.md", activeMirror)
 	}
 	for _, mirror := range routerInstructionMirrors {
-		if mirror == activeMirror {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(sp.routerDir(), mirror)); !os.IsNotExist(err) {
-			t.Fatalf("stale mirror %s must not exist for router kind %q", mirror, sp.st.Settings.RouterKind)
+		p := filepath.Join(sp.routerDir(), mirror)
+		target, err := os.Readlink(p)
+		if err != nil || target != "ROUTER.md" {
+			t.Fatalf("mirror %s readlink = (%q, %v), want relative symlink to ROUTER.md", mirror, target, err)
 		}
 	}
 	renderedDream := strings.ReplaceAll(dreamPrompt, "{{BUDGET}}", "10")
@@ -200,7 +199,7 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 	doneBody := "# 已归档任务\n" + strings.Repeat("历史记录\n", 300)        // not counted in upFront
 	noteBody := "# 专题笔记\n" + strings.Repeat("长篇复盘经验\n", 300)       // not counted in upFront
 	okrBody := "# OKR\n" + strings.Repeat("- [ ] 阶段目标与里程碑\n", 200) // on-demand: not counted in upFront
-	msgBody := "# 近期消息\n" + strings.Repeat("- 11-24 08:00 [chat:main] 最近回复内容\n", 120)
+	msgBody := "# 近期消息\n" + strings.Repeat("- 11-24 08:00 [chat:main] 最近回复内容\n", 160)
 
 	mustWrite := func(rel, content string) int64 {
 		p := filepath.Join(memDir, rel)
@@ -213,15 +212,21 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		return int64(len(content))
 	}
 	wantUpFront := mustWrite("instructions.md", insBody) +
-		mustWrite("notes/index.md", idxBody) +
-		mustWrite("tasks/active.md", taskBody)
+		mustWrite("notes/index.md", idxBody)
+	mustWrite("tasks/active.md", taskBody)
 	mustWrite("tasks/done/old.md", doneBody)
 	mustWrite("notes/topic.md", noteBody)
 	mustWrite("okr.md", okrBody)
 	wantMsgs := mustWrite("messages.md", msgBody)
+	sp.writeTasksIndex()
+	if fi, err := os.Stat(filepath.Join(memDir, "tasks", tasksIndexFile)); err != nil {
+		t.Fatalf("stat tasks/index.md: %v", err)
+	} else {
+		wantUpFront += fi.Size()
+	}
 
 	if got := sp.upFrontSize(); got != wantUpFront {
-		t.Fatalf("upFrontSize() = %d, want %d", got, wantUpFront)
+		t.Fatalf("upFrontSize() = %d, want %d (must count instructions.md + notes/index.md + tasks/index.md only)", got, wantUpFront)
 	}
 	if got := sp.messagesSize(); got != wantMsgs {
 		t.Fatalf("messagesSize() = %d, want %d", got, wantMsgs)
@@ -252,13 +257,19 @@ func TestMemoryUpFrontSplitAnd10KBBudget(t *testing.T) {
 		t.Fatalf("expected loaded (%d) > budget (%d) while up_front (%d) < budget", apiOut.Loaded, apiOut.Budget, apiOut.UpFront)
 	}
 
-	// sessionStart only warns when upFrontSize > upFrontBudget*2 (20 KB).
-	if s := sp.sessionStart(); strings.Contains(s, "a lot for every session") {
-		t.Fatalf("unexpected sessionStart bloat warning below 20 KB:\n%s", s)
+	// sessionStart stays quiet when upFrontSize <= 10 KB and all tasks/notes are within limits.
+	if s := sp.sessionStart(); strings.Contains(s, "over the ~10 KB budget") || strings.Contains(s, "Oversized memory files") {
+		t.Fatalf("unexpected sessionStart warning within budget:\n%s", s)
 	}
-	mustWrite("tasks/huge.md", strings.Repeat("超长活跃任务内容\n", 900)) // pushes upFrontSize > 20 KB
-	if s := sp.sessionStart(); !strings.Contains(s, "bring them to ~10 KB") {
-		t.Fatalf("expected ~10 KB sessionStart warning above 20 KB, got:\n%s", s)
+	// Oversized open task (>1.5 KB) triggers per-file alert without inflating upFrontSize.
+	mustWrite("tasks/huge.md", strings.Repeat("超长活跃任务内容\n", 100)) // ~2.5 KB > 1.5 KB
+	if s := sp.sessionStart(); !strings.Contains(s, "tasks/huge.md") || strings.Contains(s, "over the ~10 KB budget") {
+		t.Fatalf("expected per-file oversized task warning (without upFront bloat), got:\n%s", s)
+	}
+	// Pushing up-front files over 1x budget (10 KB) triggers the 10 KB warning naming up-front files.
+	mustWrite("instructions.md", "# 指令\n"+strings.Repeat("中文规则测试行\n", 450)) // >10 KB
+	if s := sp.sessionStart(); !strings.Contains(s, "bring them to ~10 KB") || !strings.Contains(s, "instructions.md") {
+		t.Fatalf("expected ~10 KB sessionStart warning naming instructions.md above 1x budget, got:\n%s", s)
 	}
 }
 

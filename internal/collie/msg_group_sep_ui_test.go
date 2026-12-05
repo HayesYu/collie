@@ -10,8 +10,8 @@ import (
 // for the main timeline (web/app.js + web/app.css):
 //   - different reply targets / a rendered quote bar force independent rows;
 //   - decision cards (--opt options or --check) on either side force a split;
-//   - a thread-entry pill on the previous row and the 10-minute time window
-//     reuse the existing separation signals;
+//   - a multi-message thread boundary on the previous row and the 10-minute
+//     time window reuse the existing separation signals;
 //   - only true same-run plain supplements keep the quiet .cont rail, which
 //     must carry the wider-than-paragraph rhythm and the restrained hairline.
 //
@@ -37,7 +37,7 @@ assert.ok(appSrc.indexOf("@@MSG_GROUP_BOUNDARY_END@@") !== -1, "boundary end mar
 assert.ok(appSrc.indexOf("function collieGroupBoundary(prev, cur)") !== -1, "collieGroupBoundary helper missing");
 assert.ok(appSrc.indexOf("collieGroupBoundary(prevCollieInfo, curCollieInfo)") !== -1, "loop must call collieGroupBoundary");
 assert.ok(appSrc.indexOf("quoteVisible: !!qi") !== -1, "current descriptor must carry rendered-quote visibility");
-assert.ok(appSrc.indexOf("hasThreadEntry: !!(teRoot && teCount > 0)") !== -1, "previous descriptor must carry thread-entry pill state");
+assert.ok(appSrc.indexOf("threadRoot: eThreadRoot") !== -1, "descriptors must carry multi-message thread boundary state");
 assert.ok(appSrc.indexOf("prevCollieRoot") === -1, "old prevCollieRoot grouping state must be removed");
 assert.ok(appSrc.indexOf("prevCollieHasEntry") === -1, "old prevCollieHasEntry grouping state must be removed");
 // Avatar restoration contract: cont rows keep the empty quiet rail; every
@@ -79,8 +79,8 @@ const B = sandbox.__b;
 assert.strictEqual(B.COLLIE_CONT_MAX_GAP_MS, 10 * 60 * 1000, "window must reuse the existing 10-minute threshold");
 
 const T0 = 1000000000000;
-const plainPrev = { role: "collie", key: "c1", at: T0, re: null, hasDecisionCard: false, hasThreadEntry: false };
-const plainCur = (over) => Object.assign({ role: "collie", key: "c2", at: T0 + 20000, re: null, hasDecisionCard: false, quoteVisible: false }, over || {});
+const plainPrev = { role: "collie", key: "c1", at: T0, re: null, hasDecisionCard: false, threadRoot: "" };
+const plainCur = (over) => Object.assign({ role: "collie", key: "c2", at: T0 + 20000, re: null, hasDecisionCard: false, quoteVisible: false, threadRoot: "" }, over || {});
 const cases = [
   { name: "plain same-run supplements join", prev: plainPrev, cur: plainCur(), join: true, reason: "same-run" },
   { name: "current --opt/--check decision card splits", prev: plainPrev, cur: plainCur({ hasDecisionCard: true }), join: false, reason: "decision-card-current" },
@@ -94,7 +94,8 @@ const cases = [
   { name: "visible self-quote bar splits", prev: plainPrev, cur: plainCur({ re: { entry: "c1" }, quoteVisible: true }), join: false, reason: "quote-bar" },
   { name: "gap beyond 10 minutes splits", prev: plainPrev, cur: plainCur({ at: T0 + 11 * 60000 }), join: false, reason: "time-gap" },
   { name: "gap exactly 10 minutes stays grouped", prev: plainPrev, cur: plainCur({ at: T0 + 10 * 60000 }), join: true, reason: "same-run" },
-  { name: "previous row with thread-entry pill splits", prev: Object.assign({}, plainPrev, { hasThreadEntry: true }), cur: plainCur(), join: false, reason: "thread-entry" },
+  { name: "previous row ending a multi-message thread splits", prev: Object.assign({}, plainPrev, { threadRoot: "t1" }), cur: plainCur(), join: false, reason: "thread-boundary" },
+  { name: "consecutive rows inside same multi-message thread join", prev: Object.assign({}, plainPrev, { threadRoot: "t1" }), cur: plainCur({ threadRoot: "t1" }), join: true, reason: "same-run" },
   { name: "non-consecutive previous user splits", prev: { role: "user", key: "u0", at: T0 }, cur: plainCur(), join: false, reason: "not-consecutive" },
   { name: "current non-collie splits", prev: plainPrev, cur: { role: "user", key: "u2", at: T0 + 20000 }, join: false, reason: "not-collie" },
   { name: "missing previous descriptor splits", prev: null, cur: plainCur(), join: false, reason: "not-consecutive" },

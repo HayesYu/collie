@@ -116,7 +116,7 @@ dialog#launch {
   .app.has-worker {
     grid-template-columns: var(--side-w) minmax(0, 1fr) var(--drawer-w, var(--drawer-default-w, 460px));
   }
-  /* Flat same-plane desktop 240ms GPU slide-in / FLIP widen / narrow (#t12760, #t12980, #t24315, #t24338): zero drop-shadow, low z-index */
+  /* Desktop 240ms GPU drawer slide/widen */
   .app.has-drawer.is-drawer-opening,
   .app.has-file.is-drawer-opening,
   .app.has-thread.is-drawer-opening,
@@ -666,7 +666,7 @@ body.dragging { cursor: col-resize; user-select: none; }
 .fv-err-back:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 42%, transparent); outline-offset: 1px; }
 @media (prefers-reduced-motion: reduce) { .fv-err-back { transition: none; } }
 
-/* Dispatched worker live task drawer: ultra-slim header by default; developer mode reveals frameless tabs (#t12760, #t12833) */
+/* Worker drawer header */
 .wd-head {
   height: auto; min-height: 48px;
   padding: 10px 12px 6px 18px;
@@ -938,6 +938,10 @@ body.dragging { cursor: col-resize; user-select: none; }
   #wd-thread [data-wd-stream-in="crisp"],
   #thread [data-wd-stream-in="crisp"] {
     animation: wd-turn-lift 190ms var(--ease-out-expo) var(--wd-delay, 0ms) both;
+  }
+  #wd-thread .msg.assistant.is-stream-pacing [data-wd-stream-in],
+  #thread .msg.assistant.is-stream-pacing [data-wd-stream-in] {
+    animation: none;
   }
   #wd-thread.is-switching-load {
     opacity: .42;
@@ -1266,8 +1270,8 @@ body.dragging { cursor: col-resize; user-select: none; }
   .threadpane.is-closing.is-closing-wide .td-text .thumb { --thumb-max-w: 320px; --thumb-max-h: 220px; }
   .app.has-thread.thread-wide .td-text.td-user-text .thumbs > .thumb:only-child,
   .threadpane.is-closing.is-closing-wide .td-text.td-user-text .thumbs > .thumb:only-child { --thumb-max-w: 460px; --thumb-max-h: 300px; }
-  .app.has-thread #v-collie .viewer,
-  .app.has-thread #v-collie .composer {
+  .app.has-thread:not(.is-drawer-opening) #v-collie .viewer,
+  .app.has-thread:not(.is-drawer-opening) #v-collie .composer {
     opacity: .64;
     transition: opacity .2s ease;
   }
@@ -1355,19 +1359,23 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   border-radius: 10px; cursor: pointer; transition: background .16s;
   contain: layout style;
 }
-@supports (content-visibility: auto) {
+@supports (content-visibility: auto) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {
   #td-list > .td-node:nth-last-child(n+31),
   #td-list > .td-node:nth-last-child(n+9) {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 5.5rem;
   }
 }
-.td-node:not(.is-branch):hover { background: color-mix(in oklab, var(--bg-2) 65%, transparent); }
+.td-node:not(.is-branch):hover {
+  --md-table-bg: color-mix(in oklab, var(--bg-2) 65%, var(--bg));
+  background: color-mix(in oklab, var(--bg-2) 65%, transparent);
+}
 .td-node.is-focused::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit;
-  background: color-mix(in srgb, var(--attn) 13%, transparent);
-  pointer-events: none;
-  animation: td-focus-fade 1.4s ease-out forwards;
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--fg) 38%, transparent);
+  pointer-events: none; z-index: 3;
+  animation: td-focus-fade 1.1s ease-out forwards;
 }
 @keyframes td-focus-fade {
   0%, 28% { opacity: 1; }
@@ -1400,6 +1408,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   border-radius: inherit; background: transparent;
   pointer-events: none; z-index: 0; transition: background .16s;
 }
+.td-node.is-branch:hover { --md-table-bg: color-mix(in oklab, var(--bg-2) 65%, var(--bg)); }
 .td-node.is-branch:hover::before { background: color-mix(in oklab, var(--bg-2) 65%, transparent); }
 .td-node.is-branch.is-focused::after { top: var(--td-break-h); }
 .td-branch-break {
@@ -1734,7 +1743,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
       content-visibility: visible;
     }
   }
-  @supports (content-visibility: auto) {
+  @supports (content-visibility: auto) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {
     #td-list > .td-node:nth-last-child(n+6) {
       content-visibility: auto;
       contain-intrinsic-size: auto none auto 5.5rem;
@@ -1977,7 +1986,7 @@ a.td-worker.is-ended:hover { color: var(--fg-2); }
   .wd-thread > .thread-skel,
   .wd-thread .thread-skel .sk,
   .wd-skel-veil,
-  .thread-entry, .thread-entry .te-chev, .td-worker, .td-cbox, .td-text .att a {
+  .td-worker, .td-cbox, .td-text .att a {
     transition: none !important;
     animation: none !important;
   }
@@ -2668,7 +2677,9 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
   border: 1px solid var(--line-2); border-radius: 12px; cursor: pointer; transition: border-color .15s, background .15s;
 }
 .kind-card input { position: absolute; opacity: 0; pointer-events: none; }
-.kind-card svg { width: 26px; height: 26px; stroke-width: 1.4; margin-bottom: 3px; }
+.kind-card .kind-ico { display: grid; place-items: center; width: 26px; height: 26px; margin-bottom: 3px; }
+.kind-card svg { width: 26px; height: 26px; stroke-width: 1.4; margin-bottom: 3px; display: block; }
+.kind-card .kind-ico svg { margin-bottom: 0; }
 .kind-card b { font-weight: 500; font-size: 12.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kind-card small { margin: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11.5px var(--sans); color: var(--fg-3); }
 .kind-card.missing { opacity: .45; cursor: not-allowed; }
@@ -2916,6 +2927,7 @@ dialog.lightbox.is-dragging .lb-svg { cursor: grabbing !important; }
   contain: none;
   pointer-events: none;
 }
+@keyframes chp-head-ring-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: no-preference) {
   .router-pending-bar.is-handover .dot.working::after {
     animation: chp-head-ring-spin .85s linear infinite;

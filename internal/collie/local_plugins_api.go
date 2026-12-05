@@ -62,7 +62,11 @@ func (s *Server) superPluginsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	timeout := localPluginStatusMaxTimeout + 5*time.Second
+	if refresh {
+		timeout = localPluginStatusMaxTimeout*2 + 5*time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	resp := s.sup.plugins.List(ctx, refresh)
 	if refresh {
@@ -84,7 +88,7 @@ func (s *Server) superPluginAction(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), localPluginActionTimeout+localPluginStatusMaxTimeout)
 	defer cancel()
 	view, out, err := s.sup.plugins.Action(ctx, id, body.Action)
 	if err != nil {
@@ -122,7 +126,7 @@ func (s *Server) superPluginSaveConfig(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), localPluginActionTimeout+localPluginStatusMaxTimeout)
 	defer cancel()
 	cfgResp, view, err := s.sup.plugins.SaveConfig(ctx, id, req)
 	if err != nil {
@@ -285,7 +289,7 @@ func (s *Server) superPluginsDoctor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), localPluginActionTimeout+localPluginStatusMaxTimeout)
 	defer cancel()
 	resp, err := s.sup.plugins.Doctor(ctx, id)
 	if err != nil {

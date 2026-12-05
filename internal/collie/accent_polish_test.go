@@ -38,10 +38,9 @@ function cssBlock(selector) {
 for (const sel of [
   ".unread-sep",
   ".th-head-btn.has-active",
-  ".thread-entry.active",
-  ".thread-entry.active .te-ico",
-  ".thread-entry.active .te-count",
-  ".thread-entry.active .te-chev",
+  "#v-collie .re.active",
+  "#v-collie .re.active :is(.re-topic, .re-who)",
+  "#v-collie .re.active .re-tail",
   ".msg-acts button.focus-btn.active",
   ".item-th-btn.active",
   ".th-pop-item.active",
@@ -49,6 +48,7 @@ for (const sel of [
 ]) {
   assert.ok(!cssBlock(sel).includes("--attn"), sel + " must stay neutral monochrome without --attn");
 }
+assert.ok(!cssSrc.includes(".thread-entry") && !cssSrc.includes(".msg-foot"), "Plan A must remove obsolete .thread-entry and .msg-foot rules");
 assert.ok(
   cssBlock(".unread-sep").includes("var(--fg-3)") &&
   cssBlock(".unread-sep::before, .unread-sep::after").includes("var(--line-2)") &&

@@ -1268,6 +1268,9 @@ func (s *Server) memoryImport(w http.ResponseWriter, r *http.Request) {
 	if sp.peers != nil {
 		sp.peers.ReloadAfterImport()
 	}
+	if isFile(filepath.Join(sp.memDir(), "tasks", tasksIndexFile)) {
+		sp.refreshTasksIndex()
+	}
 	sp.bumpMemoryVersion(true)
 	sp.changed()
 	writeJSON(w, 200, res)

@@ -30,7 +30,7 @@ import (
 // isBridgeKind reports whether a canonical herdr kind runs via `collie _bridge`.
 func isBridgeKind(kind string) bool {
 	switch kind {
-	case "doubao", "cursor", "pi", "omp":
+	case "doubao", "cursor", "pi", "omp", windowsCodexKind:
 		return true
 	}
 	return false
@@ -195,12 +195,16 @@ func runBridge(args []string) {
 		return
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|claude-sg|plugin-id> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|windows-codex|claude-sg|plugin-id> [flags]")
 		os.Exit(2)
 	}
 	kind := args[0]
 	if kind == "oh-my-pi" {
 		kind = "omp"
+	}
+	if kind == windowsCodexKind {
+		runWindowsCodexBridge(args[1:])
+		return
 	}
 	if kind == "pi" {
 		runPiBridgeCLI(args[1:])
@@ -216,7 +220,7 @@ func runBridge(args []string) {
 		provider = pluginACPProviderForKind(kind, chome, home)
 	}
 	if provider == nil {
-		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|claude-sg|plugin-id> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: collie _bridge <doubao|cursor|pi|omp|windows-codex|claude-sg|plugin-id> [flags]")
 		os.Exit(2)
 	}
 	cfg, err := parseACPBridgeArgs(args[1:], provider.BinFlag())

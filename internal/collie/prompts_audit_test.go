@@ -304,6 +304,144 @@ func TestShowWorkerLocalVsRemoteAndListFlag(t *testing.T) {
 	}
 }
 
+func TestShowWorkerActivityAndProgressSignals(t *testing.T) {
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude", "projects", "-tmp-show-proj")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+
+	db, err := openDB(filepath.Join(home, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	st, err := loadState(db, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 5, 2, 54, 30, 0, time.Local)
+	srv := &Server{home: home, herdr: newHerdr("", "hub", home)}
+	sp := &Super{
+		s:     srv,
+		db:    db,
+		dir:   home,
+		st:    st,
+		subs:  map[chan struct{}]bool{},
+		nowFn: func() time.Time { return now },
+	}
+	srv.sup = sp
+
+	// 1. Local working worker with transcript todo progress -> exposes last active, step progress, and --source visible.
+	sessWithTodo := "sess-show-todo-1"
+	txWithTodo := filepath.Join(claudeDir, sessWithTodo+".jsonl")
+	todoLine := `{"type":"assistant","timestamp":"2026-12-05T02:54:00Z","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"content":"Inspect bug","status":"completed"},{"content":"Patch loop","status":"completed"},{"content":"Add tests","status":"completed"},{"content":"Fix show signals","status":"in_progress"},{"content":"Run race suite","status":"pending"},{"content":"Hot swap hub","status":"pending"}]}}]}}` + "\n"
+	if err := os.WriteFile(txWithTodo, []byte(todoLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	activeAt := now.Add(-30 * time.Second)
+	if err := os.Chtimes(txWithTodo, activeAt, activeAt); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Local idle worker with NO todo progress -> exposes last active without progress line or extra blank line.
+	sessNoTodo := "sess-show-notodo-2"
+	txNoTodo := filepath.Join(claudeDir, sessNoTodo+".jsonl")
+	if err := os.WriteFile(txNoTodo, []byte(`{"type":"user","message":{"role":"user","content":"hi"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idleActiveAt := now.Add(-5 * time.Minute)
+	if err := os.Chtimes(txNoTodo, idleActiveAt, idleActiveAt); err != nil {
+		t.Fatal(err)
+	}
+
+	sp.mu.Lock()
+	sp.st.Workers["wk-progress"] = &Worker{
+		Name:      "wk-progress",
+		Kind:      "claude",
+		Cwd:       "/tmp/show-proj",
+		Task:      "Implement show signals",
+		Thread:    mainThread,
+		PaneID:    "w5:p1",
+		Session:   sessWithTodo,
+		Status:    "working",
+		CreatedBy: "collie",
+		CreatedAt: now.Add(-10 * time.Minute),
+	}
+	sp.st.Workers["wk-plain"] = &Worker{
+		Name:      "wk-plain",
+		Kind:      "claude",
+		Cwd:       "/tmp/show-proj",
+		Task:      "Simple lookup",
+		Thread:    mainThread,
+		PaneID:    "w6:p1",
+		Session:   sessNoTodo,
+		Status:    "idle",
+		CreatedBy: "collie",
+		CreatedAt: now.Add(-12 * time.Minute),
+	}
+	sp.mu.Unlock()
+
+	outProg, ok := sp.Show("wk-progress")
+	if !ok {
+		t.Fatal("Show(wk-progress) not found")
+	}
+	wantLast := "last active: " + activeAt.Format("01-02 15:04") + " (30s ago)\n"
+	wantProg := "progress: step 4/6 · Fix show signals\n"
+	if !strings.Contains(outProg, wantLast) {
+		t.Fatalf("Show(wk-progress) missing %q:\n%s", wantLast, outProg)
+	}
+	if !strings.Contains(outProg, wantProg) {
+		t.Fatalf("Show(wk-progress) missing %q:\n%s", wantProg, outProg)
+	}
+	if !strings.Contains(outProg, "terminal: herdr agent read wk-progress --source visible --lines 80") {
+		t.Fatalf("working worker Show() should recommend --source visible:\n%s", outProg)
+	}
+
+	outPlain, ok := sp.Show("wk-plain")
+	if !ok {
+		t.Fatal("Show(wk-plain) not found")
+	}
+	wantPlainLast := "last active: " + idleActiveAt.Format("01-02 15:04") + " (5m ago)\n\ntask:\n"
+	if !strings.Contains(outPlain, wantPlainLast) {
+		t.Fatalf("Show(wk-plain) should omit progress with no extra blank line (want %q):\n%s", wantPlainLast, outPlain)
+	}
+	if strings.Contains(outPlain, "progress:") {
+		t.Fatalf("Show(wk-plain) must omit progress line when absent:\n%s", outPlain)
+	}
+	if !strings.Contains(outPlain, "terminal: herdr agent read wk-plain --source recent-unwrapped --lines 80") {
+		t.Fatalf("idle worker Show() should keep --source recent-unwrapped:\n%s", outPlain)
+	}
+}
+
+func TestRouterDocThinRoutingPositiveGuidance(t *testing.T) {
+	t.Parallel()
+	sp, _, _ := newPendingTestEnv(t)
+	sp.bin = "collie"
+	if err := sp.writeRouterFiles(); err != nil {
+		t.Fatalf("writeRouterFiles: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(sp.routerDir(), "ROUTER.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > 12500 {
+		t.Fatalf("ROUTER.md exceeded 12500 byte budget: %d", len(b))
+	}
+	doc := string(b)
+	for _, want := range []string{
+		"On a human message, reply or dispatch first in the same turn",
+		"prefer over `list`",
+		"--source visible --lines 80",
+		"start from structured status, `show` (activity, progress, report)",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("ROUTER.md missing thin-routing guidance %q:\n%s", want, doc)
+		}
+	}
+}
+
 func TestSessionStartAndDreamPromptImprovements(t *testing.T) {
 	t.Parallel()
 	sp, _, _ := newPendingTestEnv(t)

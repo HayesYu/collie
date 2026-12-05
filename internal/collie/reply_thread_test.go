@@ -511,29 +511,48 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   assert.equal(th.replyCount, 4);
   assert.equal(th.branchCount, 1);
   assert.equal(th.title, "话题抽屉精简版怎么设计");
-  // Contiguous run e10..e14 -> entry button shown ONLY ONCE on e14 (not stacked on e10..e13).
-  assert.equal(info.showEntryOn.size, 1);
-  assert.ok(info.showEntryOn.has("e14"));
+  // Plan A removes bottom ↳ N 条回复 capsules (no showEntryOn, no .thread-entry, no .msg-foot).
+  assert.equal(info.showEntryOn, undefined, "Plan A drops obsolete showEntryOn set");
 
   T.setSup({ router: { status: "idle", alive: true }, entries: baseEntries, workers: [] });
   T.renderSuper({ force: true });
   const mainHtml = getEl("#super-thread").innerHTML;
-  // Exact minimal button copy: 4 条回复, no extra timestamp, no "这条线"
-  assert.ok(mainHtml.includes('data-open-thread="e10"'), "thread entry rendered for e10");
-  assert.ok(mainHtml.includes('<span class="te-count">4 条回复</span>'), "minimal reply count label");
-  assert.ok(!mainHtml.includes("这条线"), "must not contain redundant 这条线 prefix");
-  assert.ok(!mainHtml.includes("te-time"), "must not contain duplicate timestamp in thread entry");
-  // Standalone 1-msg and 2-msg entries get restrained .focus-btn in .msg-acts,
-  // while e14 (which already renders .thread-entry capsule) MUST NOT duplicate .focus-btn in its .msg-acts.
+  assert.ok(!mainHtml.includes("thread-entry") && !mainHtml.includes("msg-foot") && !mainHtml.includes("te-count"), "Plan A removes bottom ↳ N 条回复 bar completely");
+  assert.ok(!mainHtml.includes("这条线") && !mainHtml.includes("te-time"), "no redundant thread-entry filler");
+  // Every message keeps restrained .focus-btn in hover/tap .msg-acts (including e14).
   assert.ok(mainHtml.includes('class="focus-btn" data-open-thread="e1" data-focus-msg="e1"'), "1-msg user entry gets restrained focus-btn");
   assert.ok(mainHtml.includes('class="focus-btn" data-open-thread="e2" data-focus-msg="e2"'), "2-msg root gets restrained focus-btn");
   assert.ok(mainHtml.includes('class="focus-btn" data-open-thread="e2" data-focus-msg="e3"'), "2-msg reply gets restrained focus-btn pointing to root e2");
   assert.ok(mainHtml.includes('class="focus-btn" data-open-thread="e5" data-focus-msg="e5"'), "1-msg Collie entry gets restrained focus-btn");
-  const footE14 = mainHtml.match(/<div class="msg-foot">[\s\S]*?data-focus-msg="e14"[\s\S]*?<\/div><\/div>/);
-  assert.ok(footE14, "e14 renders msg-foot with thread-entry capsule");
-  assert.ok(!footE14[0].includes('class="focus-btn"'), "message with inline thread-entry capsule must NOT duplicate focus-btn in .msg-acts");
-  // Branched >=3-message quote bar carries data-thread-root="e10"
-  assert.ok(mainHtml.includes('data-goto="e11" data-thread-root="e10"'), "thread quote opens drawer");
+  assert.ok(mainHtml.includes('class="focus-btn" data-open-thread="e10" data-focus-msg="e14"'), "thread message e14 keeps restrained focus-btn in .msg-acts");
+  // Continuous same-topic run e10..e13 shows ZERO quote bars; branched e14 renders Plan A top topic-quote bar opening e10.
+  assert.equal((mainHtml.match(/class="re"/g) || []).length, 1, "only branched e14 renders a top quote bar across continuous baseEntries");
+  assert.ok(
+    mainHtml.includes('<button type="button" class="re" data-open-thread="e10" data-focus-msg="e14" data-goto="e11" aria-expanded="false"'),
+    "branched e14 renders Plan A button.re opening thread e10"
+  );
+  assert.ok(
+    mainHtml.includes('<span class="re-topic">话题抽屉精简版怎么设计</span><span class="re-snip">主聊只在形成多轮往返时轻露一行入口。</span><span class="re-tail" aria-hidden="true">5<svg'),
+    "Plan A quote bar shows topic title · snippet + hover count tail"
+  );
+  // Plan A time-gap rule: returning to the same topic after >10min renders a top quote bar, while the immediate follow-up stays silent.
+  const gapEntries = [
+    ...baseEntries,
+    { id: "e15", role: "collie", text: "隔了一段时间再继续这个话题。", at: new Date(now + 15 * 60000).toISOString(), re: { entry: "e14", who: "你", text: "分支补充：引用条点击也要能顺手打开抽屉。" } },
+    { id: "e16", role: "user", text: "紧接着续聊不需要重复引用条。", at: new Date(now + 16 * 60000).toISOString(), re: { entry: "e15", who: "Collie", text: "隔了一段时间再继续这个话题。" } },
+  ];
+  T.setSup({ router: { status: "idle", alive: true }, entries: gapEntries, workers: [] });
+  T.renderSuper({ force: true });
+  const gapHtml = getEl("#super-thread").innerHTML;
+  assert.ok(
+    gapHtml.includes('<div class="say has-quote" data-thread-root="e10">') &&
+    gapHtml.includes('class="re" data-open-thread="e10" data-focus-msg="e15" data-goto="e14"'),
+    "Plan A renders top topic-quote bar and .say.has-quote after >10m time gap"
+  );
+  assert.ok(!gapHtml.includes('data-focus-msg="e16" data-goto="e15"'), "immediate same-topic follow-up after time-gap return suppresses duplicate quote bar");
+  // Restore baseEntries for downstream drawer assertions
+  T.setSup({ router: { status: "idle", alive: true }, entries: baseEntries, workers: [] });
+  T.renderSuper({ force: true });
 
   // ─── 2. Open drawer, verify contents, zero main-chat DOM rebuild, IME-safe + reentrancy-safe send chaining onto user message e14, and live Collie SSE sync ───
   const mainThreadEl = getEl("#super-thread");
@@ -669,7 +688,7 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   fetchCalls.length = 0;
   T.openThreadDrawer("e20");
   await settle();
-  assert.ok(fetchCalls.some((c) => c.url.includes("/api/super/earlier") && c.url.includes("until=e20")), "opening missing-root thread fetches earlier history");
+  assert.ok(fetchCalls.some((c) => c.url.includes("/api/super/earlier") && c.url.includes("anchor=e20")), "opening missing-root thread fetches bounded anchor window");
   assert.ok(getEl("#td-list").innerHTML.includes("更早的起点问题。细节如下。"), "loaded root renders inside drawer");
   assert.equal(getEl("#td-title").textContent, "更早的起点问题");
   T.closeThreadDrawer({ immediate: true });

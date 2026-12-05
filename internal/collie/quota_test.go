@@ -88,6 +88,14 @@ func TestParseAgyUsageOutput(t *testing.T) {
 		}
 	})
 
+	t.Run("upstream ERROR status classifies as error without fabricating API Key mode", func(t *testing.T) {
+		raw := `{"status":"ERROR","response":"503 Service Unavailable"}`
+		ag := parseAgyUsageOutput([]byte(raw), "", 1, nowStr)
+		if ag.Status != "error" || ag.Plan != "" || len(ag.Pools) != 0 {
+			t.Fatalf("expected clean error status without fake API Key plan, got %+v", ag)
+		}
+	})
+
 	t.Run("group models metadata preserved and deep-cloned", func(t *testing.T) {
 		raw := `{
 			"status": "SUCCESS",
@@ -800,6 +808,62 @@ JSON
 	if len(snap2.Agents) != 1 || snap2.Agents[0].Status != "ok" || !snap2.Agents[0].Stale || len(snap2.Agents[0].Pools) != 2 {
 		t.Fatalf("expected failed plugin probe to preserve cached pools with stale=true, got %+v", snap2.Agents)
 	}
+
+	// 4. Cold-start plugin returning quota error (e.g. HTTP 503) preserves error status, note, and safe https link without fabricating 0% pools.
+	errDir := filepath.Join(pluginsDir, "err-gw")
+	if err := os.MkdirAll(errDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	errScript := filepath.Join(errDir, "status.sh")
+	errScriptBody := `#!/bin/sh
+cat <<'JSON'
+{
+  "state": "ready",
+  "quota": {
+    "status": "error",
+    "note": "HTTP 503 Service Unavailable",
+    "link_text": "控制台 ↗",
+    "link_url": "https://console.example.com/quota"
+  }
+}
+JSON
+`
+	if err := os.WriteFile(errScript, []byte(errScriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(errDir, "plugin.json"), []byte(`{"id":"err-gw","name":"Error Gateway","description":"503 test","kind":"service","version":"1.0.0","status_cmd":["${PLUGIN_DIR}/status.sh"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	qmErr := newQuotaManager(home, collieDir)
+	qmErr.detect = func() []string { return nil }
+	qmErr.cacheDir = t.TempDir() // isolated cold start
+	snapErr := qmErr.Get(context.Background(), true)
+	var foundErr *AgentQuota
+	for i := range snapErr.Agents {
+		if snapErr.Agents[i].Kind == "err-gw" {
+			foundErr = &snapErr.Agents[i]
+			break
+		}
+	}
+	if foundErr == nil {
+		t.Fatalf("expected err-gw agent in snapshot, got %+v", snapErr.Agents)
+	}
+	if foundErr.Status != "error" || len(foundErr.Pools) != 0 || foundErr.Note != "HTTP 503 Service Unavailable" || foundErr.LinkURL != "https://console.example.com/quota" || foundErr.LinkText != "控制台 ↗" {
+		t.Fatalf("unexpected cold-start error plugin quota: %+v", *foundErr)
+	}
+
+	// normalizePluginQuotaPayload normalizes unavailable/timeout/failed without pools into status="error".
+	for _, st := range []string{"unavailable", "timeout", "failed", "unreachable"} {
+		agNorm, ok := normalizePluginQuotaPayload("gw", "GW", &PluginQuotaPayload{
+			Status:   st,
+			Note:     "upstream 503",
+			LinkText: "Console ↗",
+			LinkURL:  "https://console.example.com/usage",
+		}, nil, time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC))
+		if !ok || agNorm.Status != "error" || len(agNorm.Pools) != 0 || agNorm.LinkURL != "https://console.example.com/usage" {
+			t.Fatalf("status %q normalization mismatch: ok=%v ag=%+v", st, ok, agNorm)
+		}
+	}
 }
 
 type rewriteHostTransport struct {
@@ -1055,10 +1119,25 @@ assert.ok(demoSrc.includes('"/api/quota"') && demoSrc.includes('"/api/quota/refr
 
 // i18n bilingual parity for quota keys
 const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
-for (const k of ["quota.activeMinTag", "quota.minTag", "quota.progressBottleneck"]) {
+for (const k of [
+  "quota.activeMinTag",
+  "quota.minTag",
+  "quota.progressBottleneck",
+  "quota.unavailableHeadline",
+  "quota.unavailableShort",
+  "quota.activeUnavailable",
+  "quota.activeResetDue",
+  "quota.resetDueShort",
+  "quota.noRollingShort",
+  "quota.noRollingFallback",
+  "quota.activeNoQuota",
+  "quota.fetchFailDetail",
+]) {
   const count = i18nSrc.split('"' + k + '":').length - 1;
   assert.strictEqual(count, 2, "i18n.js must define both zh and en for " + k);
 }
+assert.ok(!/"quota\.[^"]+":\s*"无额度"/.test(i18nSrc), "quota i18n must never label unavailable/non-rolling states as 无额度");
+assert.ok(!/"quota\.[^"]+":\s*"No quota"/.test(i18nSrc), "quota i18n must never label unavailable/non-rolling states as No quota");
 
 // ─── 2. Runtime VM Tests for web/quota.js ───
 function makeClassList() {
@@ -1880,9 +1959,11 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
   Q.onEvent(gatewayClaudeSnap);
   Q.setContext({ kind: "claude", model: "custom-model", source: "pane" });
   assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true, "unavailable active engine must render dashed unknown ring, never 75%");
+  assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unavailable"), false, "non-rolling API/gateway plan must not use error-muted unavailable class");
   assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "0");
-  assert.strictEqual(getEl("#menu-quota-sub").textContent, "无额度");
-  assert.ok(getEl("#nav-quota").title.includes("Claude Code") && !getEl("#nav-quota").title.includes("75%"));
+  assert.strictEqual(getEl("#menu-quota-sub").textContent, "无周期额度");
+  assert.ok(!getEl("#menu-quota-sub").textContent.includes("无额度"), "must never display misleading 无额度");
+  assert.ok(getEl("#nav-quota").title.includes("Claude Code") && !getEl("#nav-quota").title.includes("75%") && !getEl("#nav-quota").title.includes("无额度"));
   const unavailHtml = getEl("#qp-body").innerHTML;
   assert.ok(unavailHtml.includes('data-quota-ctx-unavailable="true"'), "popover must show honest context hint when active engine has no quota");
   assert.ok(!unavailHtml.includes("当前最低"), "unrelated engine must not be highlighted as active bottleneck");
@@ -1946,6 +2027,206 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
   // 6e. docs/demo sync check for updated quota.js, quota.css & demo.js
   assert.ok(demoQuotaJsSrc.includes("summarizeFreshness") && demoQuotaJsSrc.includes("collectOverAlerts") && demoQuotaJsSrc.includes("/api/quota?machine=all"), "docs/demo/quota.js must be synced");
   assert.ok(demoQuotaCssSrc.includes(".qa-stale") && demoQuotaCssSrc.includes(".qp-alert") && demoQuotaCssSrc.includes(".qm-machine-group"), "docs/demo/quota.css must be synced");
+}
+
+// ─── 7. Three-State UX Distinction: API Error/503 vs No Rolling Quota vs True 0% Exhausted ───
+{
+  // 7a. Dual-theme CSS, high-contrast, forced-colors, and docs/demo sync contracts
+  assert.strictEqual((cssSrc.match(/--q-muted-ring:/g) || []).length >= 3, true, "web/quota.css must define --q-muted-ring for light, prefers-color-scheme dark, and data-theme=dark");
+  assert.strictEqual((cssSrc.match(/--q-muted-fg:/g) || []).length >= 3, true, "web/quota.css must define --q-muted-fg across themes");
+  assert.strictEqual((cssSrc.match(/--q-muted-sub:/g) || []).length >= 3, true, "web/quota.css must define --q-muted-sub across themes");
+  assert.ok(cssSrc.includes("progress.q-ring.is-unavailable"), "muted dashed ring style must exist");
+  assert.ok(cssSrc.includes(".qp-ctx-hint.is-unavailable"), "frameless muted active hint style must exist");
+  assert.ok(cssSrc.includes(".qa-sec.is-unavailable") && cssSrc.includes(".qa-err-detail"), "muted error section and secondary detail styles must exist");
+  assert.ok(cssSrc.includes("prefers-contrast: more"), "muted styles must reinforce contrast for prefers-contrast: more");
+  const unavailBlock = cssSrc.match(/progress\.q-ring\.is-unavailable\s*\{[^}]*\}/);
+  assert.ok(unavailBlock && !/danger|attn/i.test(unavailBlock[0]), "unavailable ring must use neutral gray, never red/amber");
+  const errDetailBlock = cssSrc.match(/\.qa-err-detail\s*\{[^}]*\}/);
+  assert.ok(errDetailBlock && !/danger|attn/i.test(errDetailBlock[0]), "secondary error detail must use muted neutral gray, never glaring red");
+
+  const demoI18nSrc = fs.readFileSync("docs/demo/i18n.js", "utf8");
+  assert.strictEqual(demoQuotaJsSrc, jsSrc, "docs/demo/quota.js must stay byte-for-byte synced with web/quota.js");
+  assert.strictEqual(demoQuotaCssSrc, cssSrc, "docs/demo/quota.css must stay byte-for-byte synced with web/quota.css");
+  assert.strictEqual(demoI18nSrc, i18nSrc, "docs/demo/i18n.js must stay byte-for-byte synced with web/i18n.js");
+
+  // 7b. Runtime 3-state verification in BOTH zh and en via real web/i18n.js
+  function runThreeStateVM(lang) {
+    const tEls = new Map();
+    const getTEl = (sel) => { if (!tEls.has(sel)) tEls.set(sel, makeEl(sel)); return tEls.get(sel); };
+    const tDoc = {
+      documentElement: { lang: "", dataset: {}, setAttribute() {} },
+      querySelector: (sel) => getTEl(sel),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      body: { append() {} },
+      addEventListener() {},
+    };
+    const storage = new Map([["collie.lang", lang]]);
+    const tCtx = {
+      console, Math, Date: FixedDate, JSON, Set, Map, Array, Object, Number, String, Boolean, URL, Promise,
+      setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+      CSS: { supports: (q) => q === "position-area: block-start" },
+      matchMedia: () => ({ matches: false }),
+      localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },
+      navigator: { language: lang === "en" ? "en-US" : "zh-CN" },
+      document: tDoc,
+    };
+    tCtx.window = {
+      innerWidth: 1280, innerHeight: 800,
+      localStorage: tCtx.localStorage,
+      navigator: tCtx.navigator,
+      addEventListener() {},
+    };
+    vm.createContext(tCtx);
+    vm.runInContext(i18nSrc, tCtx);
+    vm.runInContext(jsSrc, tCtx);
+    const TQ = tCtx.window.__collieQuota;
+
+    const threeSnap = {
+      updated_at: "2026-11-28T10:00:00Z",
+      agents: [
+        {
+          kind: "err-gw", name: "Upstream Gateway", status: "error", source: "plugin",
+          updated_at: "2026-11-28T09:20:00Z", // >10m old: must NOT flash amber stale badge on error row
+          note: "HTTP 503 Service Unavailable",
+          link_text: "控制台 ↗", link_url: "https://console.example.com/quota",
+        },
+        {
+          kind: "degraded-503", name: "Relay Proxy", status: "degraded", source: "plugin",
+          updated_at: "2026-11-28T10:00:00Z",
+          note: "上游接口 503，读取失败",
+          link_text: "bad", link_url: "javascript:alert(1)",
+        },
+        {
+          kind: "api-gw", name: "Pay-As-You-Go", plan: "API 模式", status: "degraded", source: "plugin",
+          updated_at: "2026-11-28T10:00:00Z",
+          note: "当前走 API 计费，无订阅周期窗口",
+          link_text: "控制台 ↗", link_url: "https://billing.example.com/usage",
+        },
+        {
+          kind: "exhausted-gw", name: "Exhausted Engine", plan: "Pro", status: "ok", source: "plugin",
+          updated_at: "2026-11-28T10:00:00Z",
+          pools: [{ group: "Core", windows: [{ id: "5h", label: "5 小时", remaining_pct: 0, resets_at: "2026-11-28T12:00:00Z", enforcing: true, over: true }] }],
+        },
+      ],
+    };
+
+    TQ.init({ api: async () => threeSnap, toast() {} });
+    TQ.onEvent(threeSnap);
+    TQ.open(getTEl("#nav-quota"));
+
+    // State 1: Upstream error / 503 (never 无额度, never 0%, never red, preserves safe link, demotes error reason)
+    TQ.setContext({ kind: "err-gw", model: "model-x", source: "router" });
+    const ring = getTEl("#nav-quota-ring");
+    const railRing = getTEl("#rail-quota-ring");
+    const navBtn = getTEl("#nav-quota");
+    const menuSub = getTEl("#menu-quota-sub");
+    const bodyHtml = getTEl("#qp-body").innerHTML;
+
+    assert.strictEqual(ring.classList.contains("is-unknown"), true, lang + ": error ring must be dashed unknown");
+    assert.strictEqual(ring.classList.contains("is-unavailable"), true, lang + ": error ring must carry muted is-unavailable class");
+    assert.strictEqual(ring.classList.contains("is-exhausted"), false, lang + ": error ring must NEVER be exhausted red");
+    assert.strictEqual(ring.classList.contains("is-low"), false, lang + ": error ring must NEVER be low amber");
+    assert.strictEqual(railRing.classList.contains("is-unavailable"), true, lang + ": rail ring must match muted state");
+    assert.strictEqual(navBtn.classList.contains("is-quota-muted"), true, lang + ": trigger button must mark muted state");
+    assert.strictEqual(menuSub.classList.contains("is-muted"), true, lang + ": mobile sub must carry muted class");
+    assert.strictEqual(menuSub.classList.contains("is-exhausted"), false, lang + ": mobile sub must NEVER be red on error");
+    assert.strictEqual(menuSub.textContent, lang === "en" ? "Unavailable" : "暂未获取");
+    const errSum = TQ.summarizeQuota(threeSnap, nowMs, { kind: "err-gw", model: "model-x", source: "router" });
+    assert.strictEqual(errSum.summary, lang === "en" ? "Quota unavailable for Upstream Gateway" : "Upstream Gateway 暂未获取到额度");
+    assert.ok(!errSum.summary.includes("无额度") && !errSum.summary.includes("No quota") && !errSum.summary.includes("0%"), lang + ": error summary must never say 无额度/No quota/0%");
+    assert.ok(navBtn.title.includes(errSum.summary), lang + ": calm tooltip expected, got " + navBtn.title);
+    assert.ok(!navBtn.title.includes("无额度") && !navBtn.title.includes("No quota"), lang + ": tooltip must never say 无额度/No quota");
+
+    // Expanded panel for error agent
+    assert.ok(bodyHtml.includes('class="qp-ctx-hint is-unavailable"') && bodyHtml.includes('data-quota-ctx-reason="error"'), lang + ": active hint must use frameless muted unavailable style");
+    assert.ok(bodyHtml.includes('class="qa-sec is-unavailable" data-quota-kind="err-gw" data-quota-status="unavailable"'), lang + ": error section must carry muted class and status without stale amber");
+    assert.ok(bodyHtml.includes(lang === "en" ? "Quota unavailable" : "暂未获取到额度"), lang + ": panel must show calm unavailable headline");
+    assert.ok(bodyHtml.includes('href="https://console.example.com/quota"'), lang + ": error section must retain safe external console link");
+    assert.ok(bodyHtml.includes('class="qa-err-detail" data-quota-err-detail="true"') && bodyHtml.includes("HTTP 503 Service Unavailable"), lang + ": specific error reason must be demoted to secondary detail");
+    assert.ok(!bodyHtml.includes("javascript:alert"), lang + ": unsafe link on degraded-503 must still be rejected");
+
+    // Degraded with 503 error note is also classified as muted error (not 无周期额度 / 无额度)
+    const sumDeg503 = TQ.summarizeQuota(threeSnap, nowMs, { kind: "degraded-503", source: "router" });
+    assert.strictEqual(sumDeg503.muted, true, lang + ": degraded agent with 503 note must classify as muted error");
+    assert.strictEqual(sumDeg503.unavailableKind, "error");
+    assert.strictEqual(sumDeg503.shortLabel, lang === "en" ? "Unavailable" : "暂未获取");
+
+    // Verify zero red mobile dot & zero 0% / 无额度 in tooltip when snapshot has ONLY error agents (no exhausted sibling)
+    const errOnlySnap = { updated_at: "2026-11-28T10:00:00Z", agents: [threeSnap.agents[0]] };
+    TQ.onEvent(errOnlySnap);
+    assert.strictEqual(getTEl("#collie-more-quota-dot").hidden, true, lang + ": error-only snapshot must NOT show mobile corner alert dot");
+    assert.strictEqual(getTEl("#collie-more-quota-dot").classList.contains("is-danger"), false);
+    assert.ok(!navBtn.title.includes("无额度") && !navBtn.title.includes("No quota") && !navBtn.title.includes("0%"), lang + ": error-only tooltip must never say 无额度/No quota/0%, got " + navBtn.title);
+    assert.ok(!getTEl("#qp-body").innerHTML.includes('data-quota-over-alert="true"'), lang + ": error-only snapshot must NOT show red over-limit alert banner");
+    assert.ok(!getTEl("#qp-body").innerHTML.includes('data-quota-stale="true"'), lang + ": error-only row must NOT flash amber stale badge");
+    // Global view with only error agent stays muted & calm
+    TQ.setContext({ kind: "", model: "", source: "" });
+    assert.strictEqual(getTEl("#nav-quota-ring").classList.contains("is-unavailable"), true, lang + ": global all-error must render muted ring");
+    assert.ok(getTEl("#nav-quota").title.includes(lang === "en" ? "Quota unavailable" : "暂未获取到额度"));
+    assert.ok(!getTEl("#nav-quota").title.includes("无额度") && !getTEl("#nav-quota").title.includes("No quota") && !getTEl("#nav-quota").title.includes("0%"));
+
+    // State 2: Genuine no-rolling-quota plan (distinct from error and distinct from 0% exhausted)
+    TQ.onEvent({ updated_at: "2026-11-28T10:00:00Z", agents: [threeSnap.agents[0], threeSnap.agents[2]] });
+    TQ.setContext({ kind: "api-gw", model: "model-y", source: "router" });
+    assert.strictEqual(ring.classList.contains("is-unknown"), true, lang + ": no-rolling ring must be dashed unknown");
+    assert.strictEqual(ring.classList.contains("is-unavailable"), false, lang + ": no-rolling ring must NOT use error-muted class");
+    assert.strictEqual(ring.classList.contains("is-exhausted"), false);
+    assert.strictEqual(navBtn.classList.contains("is-quota-muted"), false);
+    assert.strictEqual(menuSub.classList.contains("is-muted"), false);
+    assert.strictEqual(menuSub.textContent, lang === "en" ? "No window" : "无周期额度");
+    assert.ok(!navBtn.title.includes("无额度") && !navBtn.title.includes("No quota") && !navBtn.title.includes("0%"));
+    assert.ok(getTEl("#qp-body").innerHTML.includes('href="https://billing.example.com/usage"'), lang + ": non-rolling degraded agent must also preserve safe external link");
+
+    // State 3: Truly exhausted 0% (explicit red ring + alert banner + 0% bar)
+    TQ.onEvent(threeSnap);
+    TQ.setContext({ kind: "exhausted-gw", model: "core", source: "router" });
+    assert.strictEqual(ring.classList.contains("is-exhausted"), true, lang + ": true 0% must activate exhausted danger ring");
+    assert.strictEqual(ring.classList.contains("is-unknown"), false);
+    assert.strictEqual(ring.classList.contains("is-unavailable"), false);
+    assert.strictEqual(getTEl("#collie-more-quota-dot").hidden, false);
+    assert.strictEqual(getTEl("#collie-more-quota-dot").classList.contains("is-danger"), true);
+    assert.strictEqual(menuSub.classList.contains("is-exhausted"), true);
+    assert.strictEqual(menuSub.textContent, lang === "en" ? "Min 0%" : "最低 0%");
+    assert.ok(navBtn.title.includes(lang === "en" ? "Quota exhausted" : "额度已用尽") && navBtn.title.includes("0%"));
+    assert.ok(getTEl("#qp-body").innerHTML.includes('data-quota-over-alert="true"'), lang + ": true 0% must render pinned over-limit alert");
+  }
+
+  runThreeStateVM("zh");
+  runThreeStateVM("en");
+
+  // 7c. Initial /api/quota HTTP 503 fetch failure renders calm muted unavailable state instead of "no agent detected"
+  const fEls = new Map();
+  const getFEl = (sel) => { if (!fEls.has(sel)) fEls.set(sel, makeEl(sel)); return fEls.get(sel); };
+  const fCtx = {
+    console, Math, Date: FixedDate, JSON, Set, Map, Array, Object, Number, String, Boolean, URL, Promise,
+    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+    CSS: { supports: (q) => q === "position-area: block-start" },
+    matchMedia: () => ({ matches: false }),
+    document: { querySelector: getFEl, querySelectorAll: () => [], createElement: makeEl, body: { append() {} }, addEventListener() {} },
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {} },
+  };
+  vm.createContext(fCtx);
+  vm.runInContext(jsSrc, fCtx);
+  const FQ = fCtx.window.__collieQuota;
+  let failCheckRan = false;
+  FQ.init({
+    api: () => Promise.reject(new Error("HTTP 503 Service Unavailable")),
+    toast() {},
+  });
+  setImmediate(() => {
+    FQ.open(getFEl("#nav-quota"));
+    assert.strictEqual(getFEl("#nav-quota-ring").classList.contains("is-unavailable"), true, "initial 503 fetch must render muted dashed ring");
+    assert.strictEqual(getFEl("#nav-quota-ring").classList.contains("is-exhausted"), false);
+    assert.ok(getFEl("#nav-quota").title.includes("暂未获取到额度") && !getFEl("#nav-quota").title.includes("无额度"));
+    const failBody = getFEl("#qp-body").innerHTML;
+    assert.ok(failBody.includes("暂未获取到额度") && failBody.includes("HTTP 503 Service Unavailable"), "initial 503 fetch must show calm headline + muted detail");
+    assert.ok(!failBody.includes("未检测到支持额度查询的本机 Agent"), "initial 503 fetch must not falsely claim no local agents found");
+    failCheckRan = true;
+  });
+  process.on("beforeExit", () => {
+    assert.strictEqual(failCheckRan, true, "async initial 503 fetch check must execute");
+  });
 }
 
 console.log("quota web contracts ok");

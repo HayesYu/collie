@@ -590,7 +590,7 @@ func (s *Server) listExternal(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 	all = s.filterCollieOwnedExternal(all)
 	sortSessions(all)
-	writeJSON(w, 200, map[string]any{"sessions": all})
+	writeJSONETag(w, r, map[string]any{"sessions": all})
 }
 
 // filterCollieOwnedExternal strips external disk sessions that belong to

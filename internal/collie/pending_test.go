@@ -199,10 +199,15 @@ func TestPendingScopeAndFourResolutionRules(t *testing.T) {
 	if got := pendingIDs(t, call); !slices.Equal(got, []string{sibB.ID}) {
 		t.Fatalf("picking sibA must leave sibling sibB pending, got %v", got)
 	}
-	// Quoting the shared thread root resolves sibB cleanly.
-	call("POST", "/api/super/say", map[string]any{"text": "缓存先保留吧", "re": rootOut.Entry})
+	// Quoting the upstream shared thread root must NOT cascade downward to dismiss child sibB.
+	call("POST", "/api/super/say", map[string]any{"text": "顺便追问一下原始背景", "re": rootOut.Entry})
+	if got := pendingIDs(t, call); !slices.Equal(got, []string{sibB.ID}) {
+		t.Fatalf("quoting upstream thread root must keep descendant sibB pending, got %v", got)
+	}
+	// Quoting sibB directly resolves sibB cleanly.
+	call("POST", "/api/super/say", map[string]any{"text": "缓存先保留吧", "re": sibB.ID})
 	if got := pendingIDs(t, call); len(got) != 0 {
-		t.Fatalf("replying on thread root should resolve sibB, got %v", got)
+		t.Fatalf("quoting sibB directly should resolve sibB, got %v", got)
 	}
 }
 

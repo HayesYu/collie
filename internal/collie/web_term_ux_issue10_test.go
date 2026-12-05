@@ -28,7 +28,11 @@ class DomNode {
     this.tagName = String(tag).toUpperCase();
     this.id = id;
     this.childNodes = [];
-    this.parentNode = null;
+    Object.defineProperties(this, {
+      parentNode: { value: null, writable: true, configurable: true, enumerable: false },
+      _collieNodes: { value: null, writable: true, configurable: true, enumerable: false },
+    });
+    this[Symbol.for("nodejs.util.inspect.custom")] = () => "<DomNode " + (this.tagName || "") + "#" + (this.id || "") + ">";
     this._attrs = new Map();
     this._listeners = new Map();
     this._classes = new Set();

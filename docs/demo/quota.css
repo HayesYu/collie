@@ -21,6 +21,9 @@
   --q-ring-track: #deded9;
   --q-ring-fill: #55554f;
   --q-ring-fill-hover: #111111;
+  --q-muted-ring: #9a9a94;
+  --q-muted-fg: #73736d;
+  --q-muted-sub: #8a8a84;
   --q-scrim: rgba(17, 17, 17, .28);
 }
 
@@ -39,6 +42,9 @@
     --q-ring-track: #303038;
     --q-ring-fill: #9b9b95;
     --q-ring-fill-hover: #ededeb;
+    --q-muted-ring: #6f6f6a;
+    --q-muted-fg: #8f8f89;
+    --q-muted-sub: #767670;
     --q-scrim: rgba(0, 0, 0, .56);
   }
 }
@@ -57,7 +63,20 @@
   --q-ring-track: #303038;
   --q-ring-fill: #9b9b95;
   --q-ring-fill-hover: #ededeb;
+  --q-muted-ring: #6f6f6a;
+  --q-muted-fg: #8f8f89;
+  --q-muted-sub: #767670;
   --q-scrim: rgba(0, 0, 0, .56);
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  :root[data-theme="light"],
+  :root[data-theme="dark"] {
+    --q-muted-ring: var(--fg-2);
+    --q-muted-fg: var(--fg-2);
+    --q-muted-sub: var(--fg-2);
+  }
 }
 
 /* ─── Pure-Icon Footer Triggers (0px height increase on desktop & mobile) ─── */
@@ -148,6 +167,10 @@
 .menu .hm-sub.is-exhausted {
   color: var(--q-danger);
   font-weight: 550;
+}
+.menu .hm-sub.is-muted {
+  color: var(--q-muted-fg);
+  font-weight: 400;
 }
 
 /* ─── Micro Progress Ring (Native <progress> + conic-gradient + border-area / mask fallback) ─── */
@@ -246,12 +269,38 @@ progress.q-ring.is-unknown {
   mask-image: none;
   opacity: .76;
 }
+progress.q-ring.is-unavailable {
+  background: none;
+  border: 1.5px dashed var(--q-muted-ring);
+  -webkit-mask-image: none;
+  mask-image: none;
+  opacity: .72;
+}
+.sf-quota-btn:hover .q-ring.is-unavailable,
+.sr-quota-btn:hover .q-ring.is-unavailable,
+.sf-quota-btn[aria-expanded="true"] .q-ring.is-unavailable,
+.sr-quota-btn[aria-expanded="true"] .q-ring.is-unavailable {
+  border-color: var(--fg-3);
+  opacity: .92;
+}
+
+@media (prefers-contrast: more) {
+  progress.q-ring.is-unknown,
+  progress.q-ring.is-unavailable {
+    opacity: 1;
+  }
+}
 
 @media (forced-colors: active) {
   progress.q-ring {
     forced-color-adjust: none;
     --fill: CanvasText;
     --track: Canvas;
+  }
+  progress.q-ring.is-unknown,
+  progress.q-ring.is-unavailable {
+    border-color: GrayText;
+    opacity: 1;
   }
 }
 
@@ -738,6 +787,15 @@ progress.q-ring.is-unknown {
   line-height: 1.4;
   color: var(--fg-2);
 }
+.qp-ctx-hint.is-unavailable {
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  border-bottom: 1px solid var(--line);
+  color: var(--q-muted-fg);
+}
 
 /* ─── Multi-Machine Grouping ─── */
 .qm-machine-group + .qm-machine-group {
@@ -1004,6 +1062,38 @@ progress.q-bar::-moz-progress-bar {
   font-size: 12px;
   line-height: 1.45;
   color: var(--fg-2);
+}
+.qa-sec.is-unavailable .qa-name {
+  color: var(--fg-2);
+  font-weight: 500;
+}
+.qa-sec.is-unavailable .qa-plan,
+.qa-sec.is-unavailable .qa-updated {
+  color: var(--q-muted-sub);
+}
+.qa-note.is-unavailable {
+  color: var(--q-muted-fg);
+}
+.qa-unavail-msg {
+  min-width: 0;
+}
+.qa-err-detail {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--q-muted-sub);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.qp-empty.is-unavailable {
+  padding: 18px 14px;
+  text-align: left;
+}
+.qp-empty.is-unavailable .qa-note.is-unavailable {
+  justify-content: flex-start;
 }
 .qa-note.is-sub {
   margin-top: 6px;

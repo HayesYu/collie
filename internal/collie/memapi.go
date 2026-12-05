@@ -298,17 +298,7 @@ func etagMatches(r *http.Request, etag string) bool {
 	if inm == "" {
 		return false
 	}
-	if inm == "*" {
-		return true
-	}
-	for _, part := range strings.Split(inm, ",") {
-		cand := strings.TrimSpace(part)
-		cand = strings.TrimPrefix(cand, "W/")
-		if cand == etag {
-			return true
-		}
-	}
-	return false
+	return matchesIfNoneMatch(inm, etag)
 }
 
 func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
@@ -321,6 +311,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 		includeDone = false
 	}
 
+	sp.refreshTasksIndex()
 	upFront := sp.upFrontSize()
 	msgs := sp.messagesSize()
 	dreaming := sp.dreaming()
@@ -771,8 +762,9 @@ func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := filepath.Clean(filepath.FromSlash(body.Path))
-	if !strings.HasSuffix(rel, ".md") || filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") || rel == "messages.md" {
-		writeJSON(w, 400, map[string]any{"error": "只能改 memory/ 里的 .md 文件"})
+	relSlash := filepath.ToSlash(rel)
+	if !strings.HasSuffix(rel, ".md") || filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") || relSlash == "messages.md" || relSlash == tasksIndexRelPath {
+		writeJSON(w, 400, map[string]any{"error": "只能改 memory/ 里的非自动生成 .md 文件"})
 		return
 	}
 	if len(body.Text) > 256<<10 {
@@ -785,6 +777,9 @@ func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
 	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
 		fail(w, err)
 		return
+	}
+	if strings.HasPrefix(relSlash, "tasks/") && !strings.HasPrefix(relSlash, "tasks/done/") {
+		s.sup.refreshTasksIndex()
 	}
 	s.sup.bumpMemoryVersion(false)
 	writeJSON(w, 200, map[string]any{"ok": true})

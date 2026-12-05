@@ -371,6 +371,9 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 				return p, wsID, false, e
 			case remotePlugin != nil && remotePlugin.Protocol == "tui":
 				p, wsID, e := sp.s.launchRemoteNodeAgent(ctx, m.ID, canon, name, launchDir, name, resumeArgs(canon, resume), model, effort)
+				if p != "" {
+					sp.s.markCustomCommandPane(p)
+				}
 				return p, wsID, false, e
 			case localPlugin != nil && localPlugin.Protocol == "tui":
 				ov := applyTUIPluginEnv(localPlugin.toLaunchOverride(), localPlugin, model, effort, !ask)
@@ -478,7 +481,7 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 				sp.mu.Lock()
 				trigBody := fmt.Sprintf("worker %s failed to start: %v", name, err)
 				if isCLIAuthErr {
-					trigBody = formatWorkerCLIAuthTrigger(name, canon)
+					trigBody = formatWorkerCLIAuthTrigger(name, canon, authErr.Reason)
 				}
 				sp.ingestLocked("worker", thread, name, trigBody, "", "", name)
 				sp.mu.Unlock()
@@ -636,6 +639,14 @@ func workerBrief(bin string, w *Worker) string {
 	b.WriteString(task)
 	b.WriteString("\n\n")
 	fmt.Fprintf(&b, "%s for worker %q (thread %s):\n", workerBriefFooterHeading, w.Name, w.Thread)
+	if canonicalSessionKind(w.Kind) == windowsCodexKind {
+		// The backend shell is native Windows, not the Herdr/WSL shell.
+		// The bridge exports the originating distro and Collie data directory.
+		psQuote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+		cmd := fmt.Sprintf(`wsl.exe --distribution $env:COLLIE_WSL_DISTRO --exec env "COLLIE_HOME=$env:COLLIE_WSL_HOME" %s report --worker %s`, psQuote(bin), psQuote(w.Name))
+		fmt.Fprintf(&b, "- Optional status update when done: from Windows PowerShell, if permitted, use `%s` followed by your quoted summary. Prefix blocked updates with BLOCKED:. If the environment or permission is unavailable, just reply in this chat; do not bypass approvals.\n", cmd)
+		return b.String()
+	}
 	fmt.Fprintf(&b, "- Optional status update when done: run `%s report` with a brief summary of your result.\n", bin)
 	fmt.Fprintf(&b, "- If you are blocked on a user decision or missing access, note it via `%s report` prefixed with BLOCKED: and your suggested option.\n", bin)
 	return b.String()
@@ -681,6 +692,121 @@ func (sp *Super) workerByPane(pane string) string {
 		}
 	}
 	return ""
+}
+
+// relaunchWorkerWithBypass losslessly relaunches an idle/done native CLI
+// worker whose live process argv lost its bypass flag (for example after herdr
+// restarts and restores a bare `agy --conversation <id>` pane). Requires a
+// known sessionID so conversation history is never lost.
+func (sp *Super) relaunchWorkerWithBypass(ctx context.Context, name, oldPane, canon, sessionID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	if sp == nil || sp.s == nil || sp.s.herdr == nil || name == "" || oldPane == "" || sessionID == "" || !isNativeBypassCheckedKind(canon) {
+		return false
+	}
+	now := sp.now()
+	sp.mu.Lock()
+	w := sp.st.Workers[name]
+	if w == nil || w.Ended || w.Hibernating || w.Stopped || w.PaneID != oldPane {
+		sp.mu.Unlock()
+		return false
+	}
+	if sp.bypassRelaunching[name] {
+		sp.mu.Unlock()
+		return false
+	}
+	if sp.bypassRelaunchAt == nil {
+		sp.bypassRelaunchAt = map[string]time.Time{}
+	}
+	if last := sp.bypassRelaunchAt[name]; !last.IsZero() && now.Sub(last) < 45*time.Second {
+		sp.mu.Unlock()
+		return false
+	}
+	if sp.bypassRelaunching == nil {
+		sp.bypassRelaunching = map[string]bool{}
+	}
+	sp.bypassRelaunching[name] = true
+	sp.bypassRelaunchAt[name] = now
+	delete(sp.workerNeedsBypassRelaunch, name)
+	wsID, cwd, machine := w.WorkspaceID, w.Cwd, workerMachineID(w)
+	wKind, wModel, wEffort := w.Kind, w.Model, w.Effort
+	if wModel == "" && wEffort == "" && w.Run != nil {
+		wModel, wEffort = w.Run[0], w.Run[1]
+	}
+	sp.mu.Unlock()
+	bin := sp.binForTarget(name)
+
+	defer func() {
+		sp.mu.Lock()
+		delete(sp.bypassRelaunching, name)
+		sp.mu.Unlock()
+	}()
+
+	if wsID == "" {
+		var p Pane
+		if sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": oldPane}, &struct {
+			Pane *Pane `json:"pane"`
+		}{&p}) == nil && p.WorkspaceID != "" {
+			wsID = p.WorkspaceID
+		}
+	}
+	if wsID != "" {
+		closeCtx, closeCancel := context.WithTimeout(ctx, 8*time.Second)
+		_ = sp.s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": wsID}, nil)
+		closeCancel()
+	}
+
+	wargs := withBypass(modelArgs(wKind, wModel, wEffort), wKind, false)
+	args := append(resumeArgs(canon, sessionID), wargs...)
+	if canon == "claude" {
+		args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
+	}
+	lctx, lcancel := context.WithTimeout(ctx, 90*time.Second)
+	newPane, newWS, err := sp.s.startAgent(lctx, machine, canon, name, cwd, name, args)
+	lcancel()
+
+	var he *HerdrError
+	if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
+		log.Printf("worker %s bypass relaunch failed (kind=%s session=%s): %v", name, canon, sessionID, err)
+		sp.mu.Lock()
+		if sp.workerNeedsBypassRelaunch == nil {
+			sp.workerNeedsBypassRelaunch = map[string]bool{}
+		}
+		sp.workerNeedsBypassRelaunch[name] = true
+		sp.mu.Unlock()
+		return false
+	}
+
+	sp.mu.Lock()
+	if cur := sp.st.Workers[name]; cur != nil && !cur.Ended {
+		if newPane != "" {
+			cur.PaneID = newPane
+		}
+		if newWS != "" {
+			cur.WorkspaceID = newWS
+		}
+		cur.Session = sessionID
+		if sp.workerReadyAt == nil {
+			sp.workerReadyAt = map[string]time.Time{}
+		}
+		sp.workerReadyAt[name] = time.Now()
+		delete(sp.workerMissed, name)
+		sp.clearWorkerBlockedLocked(name)
+		sp.changed()
+	}
+	if sp.bypassVerified == nil {
+		sp.bypassVerified = map[string]bool{}
+	}
+	delete(sp.bypassVerified, oldPane)
+	if newPane != "" {
+		sp.bypassVerified[newPane] = true
+	}
+	hasDB := sp.db != nil
+	sp.mu.Unlock()
+	if hasDB {
+		sp.flush()
+	}
+	log.Printf("worker %s bypass relaunch succeeded: kind=%s pane=%s->%s session=%s", name, canon, oldPane, newPane, sessionID)
+	return true
 }
 
 // workerLabels returns the display labels of active workers, keyed by pane_id

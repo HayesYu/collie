@@ -742,14 +742,17 @@ func TestPeerRemote401MappedTo502AndLocalAuthHeader(t *testing.T) {
 	if respApp.StatusCode != http.StatusOK {
 		t.Fatalf("approve peer on hubA = %d: %s", respApp.StatusCode, appRaw)
 	}
-	respDel, delRaw := hubA.doOwner("DELETE", "/api/super/peers/"+listA.Peers[0].ID, nil)
-	if respDel.StatusCode != http.StatusOK {
-		t.Fatalf("delete peer on hubA = %d: %s", respDel.StatusCode, delRaw)
+	approvalTok := hubB.approveSend()
+	// Simulate silent remote peer loss on hubA (without notifying hubB ahead of time)
+	// so hubB's SendToPeer hits an upstream HTTP 401 and maps it to 502 Bad Gateway.
+	if _, err := hubA.sup.db.Exec(`DELETE FROM peers WHERE id = ?`, listA.Peers[0].ID); err != nil {
+		t.Fatalf("delete peer row on hubA: %v", err)
 	}
 
 	respSend, sendRaw := hubB.doOwner("POST", "/api/super/peers/"+paired.Peer.ID+"/send", map[string]any{
-		"body":    "ping after remote revoke",
-		"confirm": true,
+		"body":           "ping after remote revoke",
+		"confirm":        true,
+		"approval_token": approvalTok,
 	})
 	if respSend.StatusCode != http.StatusBadGateway {
 		t.Fatalf("SendToPeer after remote revoke = %d (want 502, never 401): %s", respSend.StatusCode, sendRaw)

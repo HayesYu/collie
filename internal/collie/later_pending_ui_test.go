@@ -10,8 +10,9 @@ import (
 // UX and lossless legacy "later" migration across both web/ and docs/demo/:
 //  1. Pin button works on BOTH human and Collie messages (including file cards and opt/check),
 //     posting POST /api/super/pin {id, pinned}.
-//  2. Pinned items live strictly in independent #super-pins-btn / #super-pins-pop popover
-//     and NEVER mix into #pending-bar or #nav-pending red-dot badge counts.
+//  2. Pinned items live strictly in the notebook's 3rd tab (#np-tab-pins / #np-pins-list),
+//     with deprecated top-bar #super-pins-btn / #super-pins-pop completely removed,
+//     and NEVER mix into #pending-bar, #open-notes-dot, or #nav-pending red-dot badge counts.
 //  3. web/cache.js & normSup losslessly migrate legacy cached kind="later" entries out of
 //     pending[] into pinned[] without dropping data.
 //  4. Bilingual zh/en Pin copy (钉住/取消钉住, Pin/Unpin) stays in sync.
@@ -42,7 +43,8 @@ for (const [name, css] of [["web/app.css", webCssSrc], ["docs/demo/app.css", dem
   assert.ok(!css.includes(".th-pop-dot.is-later"), name + " must drop .th-pop-dot.is-later");
   assert.ok(!css.includes(".td-later-bar"), name + " must drop .td-later-bar");
   assert.ok(!css.includes(".pending-list-sep"), name + " must drop .pending-list-sep");
-  assert.ok(css.includes(".pins-pop {") && css.includes(".head-pin-btn"), name + " must style independent pins popover");
+  assert.ok(!css.includes(".pins-pop {") && !css.includes(".head-pin-btn"), name + " must remove deprecated standalone pins popover CSS");
+  assert.ok(css.includes(".np-pin-row {") && css.includes(".np-pin-time {") && !css.includes(".np-pin-filter {"), name + " must style compact single-line notebook pins tab without search box");
   assert.ok(css.includes(".pin-ind") && css.includes(".msg-acts button.pin-btn"), name + " must style restored Pin button & indicator");
 }
 for (const [name, js] of [["web/app.js", webAppSrc], ["docs/demo/app.js", demoAppSrc]]) {
@@ -89,6 +91,11 @@ class DomNode {
   constructor(tag = "div", id = "") {
     this.tagName = tag.toUpperCase();
     this.id = id;
+    Object.defineProperties(this, {
+      parentNode: { value: null, writable: true, configurable: true, enumerable: false },
+      _collieNodes: { value: null, writable: true, configurable: true, enumerable: false },
+    });
+    this[Symbol.for("nodejs.util.inspect.custom")] = () => "<DomNode " + (this.tagName || "") + "#" + (this.id || "") + ">";
     this.style = { setProperty() {}, removeProperty() {}, getPropertyValue: () => "" };
     this.dataset = {};
     this.attributes = new Map();
@@ -293,9 +300,9 @@ async function runSuite(label, appSrc) {
   assert.ok(threadHtml.includes('data-pin="cFile"'), label + ": file-card Collie message has Pin button");
   assert.ok(threadHtml.includes('data-pin="cOpt"'), label + ": Collie --opt message can also be pinned");
   assert.ok(!threadHtml.includes('data-later='), label + ": legacy data-later attribute must be gone");
-  assert.equal(getEl("#super-pins-btn").hidden, true, label + ": header pins button stays hidden when 0 pins");
+  assert.equal(getEl("#np-pins-cnt").textContent, "", label + ": notebook pins tab count stays empty when 0 pins");
 
-  // B) Clicking Pin posts /api/super/pin {id, pinned: true}, updates #super-pins-btn & #super-pins-pop,
+  // B) Clicking Pin posts /api/super/pin {id, pinned: true}, updates #np-pins-cnt & #np-pins-list,
   //    and NEVER leaks into #pending-bar or #nav-pending!
   fetchCalls.length = 0;
   await T.togglePin("cFile", true);
@@ -303,11 +310,9 @@ async function runSuite(label, appSrc) {
   assert.ok(pinCall && pinCall.method === "POST" && pinCall.body === JSON.stringify({ id: "cFile", pinned: true }), label + ": togglePin must POST /api/super/pin {id,pinned}");
   assert.deepEqual(T.activePending().map((p) => p.id), ["cOpt", "cChk"], label + ": pinned item MUST NOT enter pending queue");
   assert.deepEqual(T.activePinned().map((p) => p.id), ["cFile"], label + ": pinned item appears in activePinned()");
-  assert.equal(getEl("#super-pins-btn").hidden, false, label + ": header pins button reveals when pinned > 0");
-  assert.equal(getEl("#super-pins-cnt").textContent, "1", label + ": header pins button shows count 1");
-  getEl("#super-pins-pop").classList.add("is-fallback-open");
+  assert.equal(getEl("#np-pins-cnt").textContent, "1", label + ": notebook pins tab shows count 1");
   T.renderPinsUI();
-  assert.ok(getEl("#super-pins-pop").innerHTML.includes('data-goto-pin="cFile"') && getEl("#super-pins-pop").innerHTML.includes('data-unpin="cFile"'), label + ": pins popover lists pinned item with jump & unpin");
+  assert.ok(getEl("#np-pins-list").innerHTML.includes('data-goto-pin="cFile"') && getEl("#np-pins-list").innerHTML.includes('data-unpin="cFile"'), label + ": notebook pins list renders pinned item with jump & unpin");
   T.syncNavPendingBadge();
   assert.equal(getEl("#nav-pending").textContent, "2", label + ": #nav-pending badge stays 2 (never inflated by pins)");
 
@@ -325,14 +330,14 @@ async function runSuite(label, appSrc) {
   assert.deepEqual(T.activePinned().map((p) => p.id), ["cFile", "cPlain"], label + ": normSup preserves legacy kind='later' inside pinned[]");
   assert.equal(getEl("#pending-wrap").hidden, true, label + ": #pending-wrap hides completely when only pinned items exist");
   assert.equal(getEl("#nav-pending").hidden, true, label + ": #nav-pending badge hides when only pinned items exist");
-  assert.equal(getEl("#super-pins-cnt").textContent, "2", label + ": header pins button shows migrated count 2");
+  assert.equal(getEl("#np-pins-cnt").textContent, "2", label + ": notebook pins tab shows migrated count 2");
 
   // English copy check
   ctx.window.CollieI18n.setLang("en");
   T.renderSuper({ force: true });
   T.renderPinsUI();
   assert.ok(threadEl.innerHTML.includes('title="Unpin"'), label + ": en active pin title reads Unpin");
-  assert.ok(getEl("#super-pins-pop").innerHTML.includes("Pinned"), label + ": en pins popover reads Pinned");
+  assert.ok(getEl("#np-pins-list").innerHTML.includes('title="Unpin"'), label + ": en notebook pins list uses Unpin");
   ctx.window.CollieI18n.setLang("zh");
 
   // D) Quoted follow-up reply does NOT auto-clear pinned bookmarks (bookmarks stay until manually unpinned)

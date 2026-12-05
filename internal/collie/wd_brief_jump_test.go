@@ -506,6 +506,7 @@ const taskGoalText = [
         { kind: "assistant", turn_id: "t1", phase: "interim", text: "已经定位关键调用链，正在验证修复方案。" },
       ],
     });
+    H.flushRAF(1);
     const fold = th.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
     assert.ok(fold, "real transcript renders folded task brief row");
     assert.equal(fold.classList.contains("is-expanded"), false, "mature worker task brief stays collapsed on arrival");
@@ -516,6 +517,7 @@ const taskGoalText = [
     es.emit("reset", {});
     es.emit("meta", { kind: "codex", status: "working", structured: false });
     es.emit("patch", { base: 0, from: 0, msgs: [] });
+    H.flushRAF(1);
     H.advanceTimers(1000);
     const foldAfterGrace = th.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
     assert.ok(foldAfterGrace, "after grace expiry without transcript, fallback task brief renders");
@@ -560,6 +562,7 @@ const taskGoalText = [
         { kind: "assistant", turn_id: "t1", phase: "final", text: "修复验证通过。" },
       ],
     });
+    H.flushRAF(1);
     const fold = th.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
     assert.ok(fold && !fold.classList.contains("is-expanded"), "real patch renders collapsed brief with zero pop-out");
     H.T.closeWorkerDrawer({ immediate: true });
@@ -598,6 +601,7 @@ const taskGoalText = [
         { kind: "assistant", turn_id: "t1", phase: "final", text: "已经完成全部改动并跑通测试。" },
       ],
     });
+    H.flushRAF(1);
     const fold1 = th.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
     assert.equal(fold1.classList.contains("is-expanded"), false, "bulk/completed transcript mounts directly collapsed without Frame-0 re-expand");
     assert.equal(fold1.classList.contains("is-startup-open"), false, "bulk/completed transcript never attaches is-startup-open");
@@ -622,6 +626,7 @@ const taskGoalText = [
     const es = H.openedES[H.openedES.length - 1];
 
     es.emit("patch", { base: 0, from: 0, msgs: [{ kind: "user", turn_id: "t1", text: taskGoalText }] });
+    H.flushRAF(1);
     const foldIdle = th.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
     assert.equal(foldIdle.classList.contains("is-expanded"), false, "idle [user]-only turn starts collapsed");
 
@@ -769,6 +774,7 @@ const taskGoalText = [
         { kind: "assistant", turn_id: "t1", phase: "interim", text: "第一段输出" },
       ],
     });
+    H.flushRAF(1);
     assert.equal(th.scrollTop, th.scrollHeight, "initial open pins to bottom");
 
     // Close completely (display:none resets scrollTop to 0 on WebKit/Safari)

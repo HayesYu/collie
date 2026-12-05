@@ -252,12 +252,15 @@ const transientLive = activeInterleaved.slice(0, 5).concat([
 T.drawThread(transientLive, wd);
 assert.ok(wd.innerHTML.includes('class="msg assistant is-interim"'), "live-working turn with non-final trailing assistant text must not prematurely collapse");
 
-// Stopped turn WITHOUT any final reply must NOT swallow interim narration into blankness!
+// Stopped / interrupted turn WITHOUT any final reply folds steps + interim narrations into 1 expandable done capsule (#t26887)
 resetThread();
 T.setWorkerLive(false, "");
 const stoppedNoFinal = activeInterleaved.slice(0, 6);
 T.drawThread(stoppedNoFinal, wd);
-assert.equal((wd.innerHTML.match(/class="msg assistant is-interim"/g) || []).length, 2, "turn without final reply keeps interim narrations visible");
+assert.equal((wd.innerHTML.match(/class="tl-capsule is-done"/g) || []).length, 1, "done turn without final reply unifies steps + interim narrations into 1 collapsed capsule");
+assert.equal((wd.innerHTML.match(/class="msg assistant is-interim"/g) || []).length, 0, "done turn without final reply folds interim narrations into capsule instead of leaving them exposed");
+const clickNoFinal = clickCapsule("t-run", { turnId: "t-run" });
+assert.ok(clickNoFinal.lazyInner.innerHTML.includes("已定位到渲染入口，开始修改。") && clickNoFinal.lazyInner.innerHTML.includes("改完核心代码，准备跑单测。"), "expanding replyless done capsule reveals preserved interim narrations");
 
 // Now complete the turn with final reply -> ALL thoughts + tools + BOTH interims collapse into EXACTLY 1 row!
 resetThread();

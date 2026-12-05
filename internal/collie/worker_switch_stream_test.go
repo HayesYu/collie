@@ -700,25 +700,34 @@ for (const engine of ["cursor", "agy", "codex"]) {
       { kind: "assistant", turn_id: "t-1", text: "已开始排查。\n\n- 已定位要点 1\n- 新增要点 2\n\n马上给出修复方案。" },
     ],
   });
+  H.flushRAF(1);
 
   // Must stream IN PLACE with ZERO full innerHTML teardown!
+  // Active working prefix-growing assistant text flows through the 60fps Streaming Pacer
+  // and suppresses 210ms block bounce (data-wd-stream-in) while pacing.
+  assert.equal(cachedAsst.classList.contains("is-stream-pacing"), true, engine + ": streaming pacer activates on live working prefix growth");
+  H.flushRAF(40);
   assert.equal(th._innerHTMLWrites, writesBeforeLive, engine + ": first patch with new output MUST NOT rewrite #wd-thread.innerHTML");
   assert.equal(H.T.getThreadTurnNodes(th)[0], cachedTurnNode, engine + ": existing turn DOM node stays alive");
   assert.equal(cachedAsst.children[1], cachedUl, engine + ": existing UL stays alive despite is-worker-swap data-wd-reveal");
   assert.equal(cachedUl.children[0], cachedLi0, engine + ": existing LI[0] stays alive without replay");
   assert.equal(cachedUl.children[0].getAttribute("data-wd-stream-in"), null, engine + ": existing LI[0] does not replay stream-in");
-  assert.equal(cachedUl.children[1].getAttribute("data-wd-stream-in"), "1", engine + ": newly streamed LI[1] gets data-wd-stream-in=1");
-  assert.equal(cachedAsst.children[2].getAttribute("data-wd-stream-in"), "1", engine + ": newly streamed trailing <p> gets data-wd-stream-in=1");
+  assert.ok(cachedUl.children[1], engine + ": newly streamed LI[1] converges in-place via pacer");
+  assert.equal(cachedUl.children[1].getAttribute("data-wd-stream-in"), null, engine + ": pacer suppresses 210ms block bounce on paced LI[1]");
+  assert.ok(cachedAsst.children[2], engine + ": newly streamed trailing <p> converges in-place via pacer");
+  assert.equal(cachedAsst.children[2].getAttribute("data-wd-stream-in"), null, engine + ": pacer suppresses 210ms block bounce on paced <p>");
 
-  // Subsequent 100ms incremental chunk continues streaming cleanly in place
+  // Subsequent incremental chunk continues streaming cleanly in place
   esB.emit("patch", {
     base: 0, from: 1,
     msgs: [
       { kind: "assistant", turn_id: "t-1", text: "已开始排查。\n\n- 已定位要点 1\n- 新增要点 2\n\n马上给出修复方案。\n\n第四块增量输出。" },
     ],
   });
-  assert.equal(th._innerHTMLWrites, writesBeforeLive, engine + ": subsequent 100ms chunk keeps zero innerHTML teardown");
-  assert.equal(cachedAsst.children[3].getAttribute("data-wd-stream-in"), "1", engine + ": 4th streamed block gets data-wd-stream-in=1");
+  H.flushRAF(30);
+  assert.equal(th._innerHTMLWrites, writesBeforeLive, engine + ": subsequent incremental chunk keeps zero innerHTML teardown");
+  assert.ok(cachedAsst.children[3], engine + ": 4th streamed block converges in-place via pacer");
+  assert.equal(cachedAsst.children[3].getAttribute("data-wd-stream-in"), null, engine + ": 4th paced block suppresses 210ms block bounce");
 
   // Genuine mid-stream reset (after receivedPatch === true) still resets cleanly!
   esB.emit("reset", {});
@@ -742,6 +751,7 @@ for (const engine of ["cursor", "agy", "codex"]) {
       { kind: "assistant", turn_id: "t-1", text: "第一段输出。" },
     ],
   });
+  H.flushRAF(1);
   const turnNode = H.T.getThreadTurnNodes(th)[0];
   H.T.closeWorkerDrawer({ immediate: true });
 
@@ -757,10 +767,12 @@ for (const engine of ["cursor", "agy", "codex"]) {
       { kind: "assistant", turn_id: "t-1", text: "第一段输出。\n\n切回后的新输出段落。" },
     ],
   });
+  H.flushRAF(30);
   assert.equal(th._innerHTMLWrites, writesBefore, "sameRendered reopen MUST NOT wipe innerHTML");
   assert.equal(H.T.getThreadTurnNodes(th)[0], turnNode, "sameRendered reopen preserves DOM node");
   const asst = turnNode.querySelector(".msg.assistant");
-  assert.equal(asst.children[1].getAttribute("data-wd-stream-in"), "1", "sameRendered reopen streams new paragraph in-place");
+  assert.ok(asst.children[1], "sameRendered reopen streams new paragraph in-place via pacer");
+  assert.equal(asst.children[1].getAttribute("data-wd-stream-in"), null, "sameRendered paced paragraph suppresses 210ms block bounce");
   H.T.closeWorkerDrawer({ immediate: true });
 }
 
@@ -800,18 +812,21 @@ for (const desktop of [true, false]) {
 
   // Streaming patch #1 arrives IMMEDIATELY while chunking/glide is still active!
   es.emit("patch", { base: 0, from: 0, msgs: makeLongMsgs("最后一条已有段落。\n\n刚切入就收到的流式新段落。") });
+  H.flushRAF(30);
   assert.equal(th._innerHTMLWrites, writesDuringChunk, label + ": streaming patch during chunking MUST NOT rewrite innerHTML");
   assert.equal(th._chunking, true, label + ": chunking stays intact (zero mid-glide 60-turn stall)");
   const tailTurns1 = H.T.getThreadTurnNodes(th);
   assert.equal(tailTurns1[tailTurns1.length - 1], lastTurnNode, label + ": last turn DOM node stays alive during chunked stream patch");
   const lastAsst = lastTurnNode.querySelector(".msg.assistant");
-  assert.equal(lastAsst.children[1].getAttribute("data-wd-stream-in"), "1", label + ": new paragraph during chunking gets data-wd-stream-in=1");
+  assert.ok(lastAsst.children[1], label + ": new paragraph during chunking streams in-place via pacer");
+  assert.equal(lastAsst.children[1].getAttribute("data-wd-stream-in"), null, label + ": paced paragraph during chunking suppresses 210ms bounce");
 
   // Streaming patch #2 adds a brand-new turn while chunking is still active!
   const withNewTurn = makeLongMsgs("最后一条已有段落。\n\n刚切入就收到的流式新段落。");
   withNewTurn.push({ kind: "user", turn_id: "lt-12", text: "Follow-up" });
   withNewTurn.push({ kind: "assistant", turn_id: "lt-12", text: "全新回合输出。" });
   es.emit("patch", { base: 0, from: withNewTurn.length - 2, msgs: withNewTurn.slice(-2) });
+  H.flushRAF(1);
   assert.equal(th._innerHTMLWrites, writesDuringChunk, label + ": new turn during chunking appends without innerHTML teardown");
   assert.equal(H.T.getThreadTurnNodes(th).length, tailTurns0.length + 1, label + ": tail grew from 6 -> 7 mounted turns");
   assert.equal(th.lastElementChild.classList.contains("is-entering"), true, label + ": newly appended turn during chunking animates .is-entering");
@@ -855,6 +870,7 @@ for (const desktop of [true, false]) {
   slidMsgs.push({ kind: "user", turn_id: "st-6", text: "U6" });
   slidMsgs.push({ kind: "assistant", turn_id: "st-6", text: "全新第 6 轮输出。" });
   es.emit("patch", { base: 4, from: 4, earlier: 2048, msgs: slidMsgs });
+  H.flushRAF(1);
 
   assert.equal(th._innerHTMLWrites, writesBefore, "forward window slide MUST NOT wipe innerHTML");
   const afterNodes = H.T.getThreadTurnNodes(th);
@@ -893,9 +909,11 @@ for (const desktop of [true, false]) {
       { kind: "assistant", turn_id: "dt-1", text: "第一段分析结果。\n\n详情页即时流式新增段落。" },
     ],
   });
+  H.flushRAF(30);
   assert.equal(th._innerHTMLWrites, writesBefore, "openChat streams new output in-place without innerHTML rewrite");
   assert.equal(H.T.getThreadTurnNodes(th)[0], primedTurn, "openChat keeps primed turn node alive");
-  assert.equal(primedTurn.querySelector(".msg.assistant").children[1].getAttribute("data-wd-stream-in"), "1", "openChat marks new paragraph with data-wd-stream-in=1");
+  assert.ok(primedTurn.querySelector(".msg.assistant").children[1], "openChat streams new paragraph in-place via pacer");
+  assert.equal(primedTurn.querySelector(".msg.assistant").children[1].getAttribute("data-wd-stream-in"), null, "openChat paced paragraph suppresses 210ms bounce");
 }
 
 // ─── Case 6: tlTurnDataSig detects streaming tool input/detail/summary updates ───

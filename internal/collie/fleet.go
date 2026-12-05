@@ -84,6 +84,7 @@ type Herdr struct {
 
 	asks       map[string]askCheck // pane → recent look at an "idle" screen
 	lastListOK map[string]bool     // machine id → whether its herdr answered the latest list call
+	customCmd  map[string]bool     // pane → started via shell custom command / TUI plugin
 }
 
 func newHerdr(socket, hostname, home string) *Herdr {
@@ -96,7 +97,38 @@ func newHerdr(socket, hostname, home string) *Herdr {
 		runs:       map[string][2]string{},
 		asks:       map[string]askCheck{},
 		lastListOK: map[string]bool{},
+		customCmd:  map[string]bool{},
 	}
+}
+
+// MarkCustomCommand records that pane was launched via a custom shell command
+// or TUI plugin override (rather than herdr's built-in agent.start).
+func (h *Herdr) MarkCustomCommand(pane string) {
+	if h == nil || pane == "" {
+		return
+	}
+	local, _ := split(pane)
+	h.mu.Lock()
+	if h.customCmd == nil {
+		h.customCmd = map[string]bool{}
+	}
+	h.customCmd[pane] = true
+	if local != "" && local != pane {
+		h.customCmd[local] = true
+	}
+	h.mu.Unlock()
+}
+
+// IsCustomCommand reports whether pane was launched via a custom shell command
+// or TUI plugin override.
+func (h *Herdr) IsCustomCommand(pane string) bool {
+	if h == nil || pane == "" {
+		return false
+	}
+	local, _ := split(pane)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.customCmd[pane] || (local != "" && h.customCmd[local])
 }
 
 // MachineHerdrOK reports whether machine id's herdr answered its most recent
@@ -133,34 +165,65 @@ func (h *Herdr) AgentsWithStatus(ctx context.Context) ([]Agent, map[string]bool,
 }
 
 type askCheck struct {
-	at   time.Time
-	asks bool
+	at      time.Time
+	asks    bool
+	bgShell bool
+}
+
+func isClaudeAgentKind(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k == "claude" || strings.HasPrefix(k, "claude-") || strings.HasPrefix(k, "claude_")
+}
+
+func (h *Herdr) probeScreenStatus(ctx context.Context, pane string) askCheck {
+	h.mu.RLock()
+	c, ok := h.asks[pane]
+	h.mu.RUnlock()
+	if ok && time.Since(c.at) < 3*time.Second {
+		return c
+	}
+	var next askCheck
+	next.at = time.Now()
+	if res, err := h.Read(ctx, pane, "detection", "text", 0); err == nil {
+		next.asks = screenAsks(res.Text)
+		next.bgShell = hasClaudeBackgroundShell(res.Text)
+	}
+	h.mu.Lock()
+	if h.asks == nil {
+		h.asks = map[string]askCheck{}
+	}
+	h.asks[pane] = next
+	h.mu.Unlock()
+	return next
 }
 
 // idleButAsking corrects herdr's "idle" for a pane whose screen shows a
 // question (herdr 0.8 misses some dialogs, like claude's folder trust).
 func (h *Herdr) idleButAsking(ctx context.Context, pane string) bool {
-	h.mu.RLock()
-	c, ok := h.asks[pane]
-	h.mu.RUnlock()
-	if ok && time.Since(c.at) < 3*time.Second {
-		return c.asks
-	}
-	asks := h.ScreenAsks(ctx, pane)
-	h.mu.Lock()
-	h.asks[pane] = askCheck{time.Now(), asks}
-	h.mu.Unlock()
-	return asks
+	return h.probeScreenStatus(ctx, pane).asks
 }
 
-// fixStatus rewrites agent_status "idle" to "blocked" where the screen asks.
+// fixStatus rewrites agent_status "idle" to "blocked" where the screen asks,
+// and keeps Claude panes in "working" while a background shell is still
+// running in the bottom footer so they are neither mislabeled "done" nor GC'd.
 func (h *Herdr) fixStatus(ctx context.Context, item map[string]any) bool {
 	pane, _ := item["pane_id"].(string)
-	if st, _ := item["agent_status"].(string); st != "idle" || pane == "" || item["agent"] == nil {
+	st, _ := item["agent_status"].(string)
+	kind, _ := item["agent"].(string)
+	if pane == "" || kind == "" || (st != "idle" && st != "done") {
 		return false
 	}
-	if h.idleButAsking(ctx, pane) {
+	isClaude := isClaudeAgentKind(kind)
+	if st == "done" && !isClaude {
+		return false
+	}
+	probe := h.probeScreenStatus(ctx, pane)
+	if st == "idle" && probe.asks {
 		item["agent_status"] = "blocked"
+		return true
+	}
+	if isClaude && probe.bgShell {
+		item["agent_status"] = "working"
 		return true
 	}
 	return false
@@ -182,11 +245,51 @@ func (h *Herdr) Remember(pane, name string) {
 		return
 	}
 	h.mu.Lock()
+	if isHubSystemName(name) && isHubLocalPane(pane) {
+		for p, n := range h.named {
+			if p != pane && n == name && isHubLocalPane(p) {
+				delete(h.named, p)
+			}
+		}
+	}
 	h.named[pane] = name
 	if !isHubSystemName(name) || isHubLocalPane(pane) {
 		h.names[name] = pane
 	}
 	h.persistNamesLocked()
+	h.mu.Unlock()
+}
+
+// ForgetPane clears cached name mappings for a single pane without disturbing
+// any newer canonical pane that now owns the same agent name.
+func (h *Herdr) ForgetPane(pane string) {
+	if h == nil || pane == "" {
+		return
+	}
+	local, _ := split(pane)
+	h.mu.Lock()
+	changed := false
+	for _, p := range []string{pane, local} {
+		if p == "" {
+			continue
+		}
+		delete(h.customCmd, p)
+		if name, ok := h.named[p]; ok {
+			delete(h.named, p)
+			changed = true
+			if cur, exists := h.names[name]; exists && (cur == pane || cur == local) {
+				delete(h.names, name)
+			}
+		}
+	}
+	for name, cur := range h.names {
+		if cur == pane || (local != "" && cur == local) {
+			delete(h.names, name)
+		}
+	}
+	if changed {
+		h.persistNamesLocked()
+	}
 	h.mu.Unlock()
 }
 
@@ -692,6 +795,11 @@ func (h *Herdr) fanOutWithStatus(ctx context.Context, method string) (json.RawMe
 				changed = true
 			}
 		}
+		for pane := range h.customCmd {
+			if _, ok := byMachine[machineOf(pane)]; ok && !live[pane] {
+				delete(h.customCmd, pane)
+			}
+		}
 		if changed {
 			h.persistNamesLocked()
 		}
@@ -788,7 +896,24 @@ func isHerdrUnsupportedPromptErr(msg string) bool {
 }
 
 func isBridgeTerminalTitle(title string) bool {
-	return strings.Contains(title, " _bridge ")
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return false
+	}
+	if strings.Contains(t, " _bridge ") || strings.HasSuffix(t, " _bridge") {
+		return true
+	}
+	fields := strings.Fields(t)
+	if len(fields) >= 2 {
+		cmd := strings.ToLower(strings.TrimLeft(fields[0], "/~"))
+		if cmd == "collie" || strings.HasSuffix(cmd, "/collie") || strings.HasSuffix(cmd, "\\collie") || strings.HasSuffix(cmd, "/collie.exe") {
+			arg := strings.TrimRight(fields[1], "….")
+			if strings.HasPrefix(arg, "_b") && strings.HasPrefix("_bridge", arg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // shouldFallbackBridgePrompt decides whether a Herdr `agent_not_ready` error
@@ -810,7 +935,7 @@ func shouldFallbackBridgePrompt(kind, status, title, errMsg string, launchPendin
 	case "claude", "codex", "agy", "antigravity", "gemini":
 		return false
 	}
-	if isBridgeTerminalTitle(title) {
+	if kind == windowsCodexKind || isBridgeTerminalTitle(title) {
 		return true
 	}
 	if isHerdrUnsupportedPromptErr(errMsg) {
@@ -875,13 +1000,30 @@ func (h *Herdr) Prompt(ctx context.Context, target, text string) error {
 	if fallbackErr, ok := h.tryBridgedPromptFallback(ctx, pane, text, he, info.Agent.LaunchPending, info.Agent.Status); ok {
 		return fallbackErr
 	}
-	if !shouldFallbackBridgePrompt(deref(info.Agent.Agent), info.Agent.Status, info.Agent.TerminalTitle, he.Message, info.Agent.LaunchPending, info.Agent.Ready) {
+	bridgeFallback := shouldFallbackBridgePrompt(deref(info.Agent.Agent), info.Agent.Status, info.Agent.TerminalTitle, he.Message, info.Agent.LaunchPending, info.Agent.Ready)
+	customFallback := !bridgeFallback &&
+		h.IsCustomCommand(pane) &&
+		!info.Agent.LaunchPending &&
+		(info.Agent.Status == "idle" || info.Agent.Status == "done")
+	if !bridgeFallback && !customFallback {
 		return err
 	}
-	// Guard against pasting over an interactive approval/question dialog that
-	// rendered on screen before Herdr reflected blocked status.
-	if res, rerr := h.Read(ctx, pane, "detection", "text", 0); rerr == nil && screenAsks(res.Text) {
+	// Guard against pasting over an interactive approval/question dialog,
+	// active turn, bare shell, or still-booting custom TUI screen.
+	res, rerr := h.Read(ctx, pane, "detection", "text", 0)
+	if rerr == nil && screenAsks(res.Text) {
 		return &HerdrError{Code: "agent_blocked", Message: "agent is showing a question"}
+	}
+	if customFallback {
+		if rerr != nil {
+			return err
+		}
+		if screenLooksActivelyWorking(res.Text) {
+			return &HerdrError{Code: "agent_blocked", Message: "agent is working"}
+		}
+		if screenLooksLikeBareShell(res.Text) || (!screenLooksCodexReady(res.Text) && !screenLooksIdle(res.Text)) {
+			return err
+		}
 	}
 	return h.sendBracketedPrompt(ctx, pane, text)
 }
@@ -959,7 +1101,13 @@ func (h *Herdr) ScreenAsks(ctx context.Context, pane string) bool {
 //   - a non-numbered cursor menu needs both a key hint and a single selection cursor.
 func screenAsks(screen string) bool {
 	a := parseApproval(screen)
-	if len(a.Choices) < 2 || a.idleBelow || a.after > maxBelowMenu {
+	if a.idleBelow || a.after > maxBelowMenu {
+		return false
+	}
+	if isSingleEnterContinueChoice(a) {
+		return true
+	}
+	if len(a.Choices) < 2 {
 		return false
 	}
 	if a.Choices[0].Text == "" {

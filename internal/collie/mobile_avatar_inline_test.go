@@ -64,5 +64,33 @@ func TestMobileCollieAvatarInlineLayoutContract(t *testing.T) {
 		if hideContAvatarRe.MatchString(css) {
 			t.Fatalf("%s must NOT set display:none on #super-thread > .say.cont > .avatar in a 2-column grid", rel)
 		}
+
+		// 4. Quoted Collie messages anchor the avatar at the top-left of the row (margin-top: 0)
+		//    and horizontally align the top quote bar beside it without leaving a blank hole above the avatar.
+		for _, want := range []string{
+			"#v-collie .say.has-quote > .avatar { margin-top: 0; }",
+			"#v-collie .say .msg.assistant > .re:first-child { margin-top: 4px; }",
+			"#v-collie .say .msg.assistant > .re:first-child { margin-top: 0; }",
+		} {
+			if !strings.Contains(css, want) {
+				t.Fatalf("%s missing top-left quote avatar alignment rule %q", rel, want)
+			}
+		}
+		pushedAvatarRe := regexp.MustCompile(`#v-collie\s+\.say(?:\.is-pinned)?\.has-quote\s*>\s*\.avatar\s*\{\s*margin-top:\s*[1-9]`)
+		if pushedAvatarRe.MatchString(css) {
+			t.Fatalf("%s must NOT push .say.has-quote > .avatar downward below the quote bar", rel)
+		}
+
+		// 5. Assistant messages without persistent bottom controls must not reserve empty height
+		//    below the last text block (zero trailing margin before .msg-acts + compact absolute desktop overlay
+		//    strictly under the 22px .say.cont boundary).
+		for _, want := range []string{
+			".msg.assistant > :last-child:not(.msg-acts),\n.msg.assistant > :has(+ .msg-acts) { margin-bottom: 0; }",
+			"#v-collie .say .msg-acts {\n  position: absolute; left: -6px; top: 100%; height: 21px; padding-top: 1px; margin: 0; max-width: calc(100% + 6px);\n}",
+		} {
+			if !strings.Contains(css, want) {
+				t.Fatalf("%s missing compact bottom action-bar rule %q", rel, want)
+			}
+		}
 	}
 }

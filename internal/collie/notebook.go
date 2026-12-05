@@ -311,7 +311,7 @@ func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 	var rawTasks []rawTaskFile
 	if matches, _ := filepath.Glob(filepath.Join(tasksDir, "*.md")); len(matches) > 0 {
 		for _, p := range matches {
-			if !pathWithinDir(tasksDir, p) {
+			if isTasksIndexName(filepath.Base(p)) || !pathWithinDir(tasksDir, p) {
 				continue
 			}
 			fi, err := os.Stat(p)

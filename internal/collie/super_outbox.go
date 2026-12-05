@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -801,6 +802,7 @@ func (sp *Super) dismiss(id string, syncExternal bool) {
 		sp.persistEntryMutationLocked(e)
 		changed = true
 	}
+	sp.revokeApprovalForEntryLocked(id)
 	if changed {
 		sp.dropNotifyBufLocked(map[string]bool{id: true})
 		sp.changed()
@@ -1264,10 +1266,91 @@ func (sp *Super) Search(thread, query string, limit int) SearchResult {
 
 // ---------------------------------------------------------------- recall
 
+func formatShowAgo(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds ago", int(d/time.Second))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm ago", int(d/time.Minute))
+	}
+	if d < 24*time.Hour {
+		h := int(d / time.Hour)
+		m := int((d % time.Hour) / time.Minute)
+		if m > 0 {
+			return fmt.Sprintf("%dh%dm ago", h, m)
+		}
+		return fmt.Sprintf("%dh ago", h)
+	}
+	days := int(d / (24 * time.Hour))
+	h := int((d % (24 * time.Hour)) / time.Hour)
+	if h > 0 {
+		return fmt.Sprintf("%dd%dh ago", days, h)
+	}
+	return fmt.Sprintf("%dd ago", days)
+}
+
+func formatShowProgress(todo *TodoProgress) string {
+	if todo == nil || todo.Total <= 0 {
+		return ""
+	}
+	step := todo.Step
+	if step <= 0 {
+		step = todo.Done
+	}
+	if cur := strings.TrimSpace(firstLine(todo.Current)); cur != "" {
+		return fmt.Sprintf("step %d/%d · %s", step, todo.Total, clip(cur, 90))
+	}
+	if todo.Done >= todo.Total {
+		return fmt.Sprintf("step %d/%d (done)", todo.Total, todo.Total)
+	}
+	return fmt.Sprintf("step %d/%d", step, todo.Total)
+}
+
+func (sp *Super) workerShowSignals(w *Worker, isLocal bool, lastActive time.Time) (time.Time, *TodoProgress) {
+	var todo *TodoProgress
+	sess := w.Session
+	localPane, machine := split(w.PaneID)
+	if !w.Ended && localPane != "" {
+		titles.Lock()
+		if c := titles.by[machine]; c != nil && c.m != nil {
+			if ps, ok := c.m[localPane]; ok {
+				todo = cloneTodoProgress(ps.Todo)
+				if sess == "" {
+					sess = ps.Session
+				}
+			}
+		}
+		titles.Unlock()
+	}
+	if isLocal && sp.s != nil && w.Kind != "" && (sess != "" || (!w.Ended && localPane != "")) {
+		txKind := kinds[w.Kind]
+		if txKind == "" {
+			txKind = w.Kind
+		}
+		var txPath, txFormat string
+		if sess != "" {
+			txPath, txFormat = sp.s.findTranscript(txKind, "id", sess, localPane, w.Cwd)
+		} else {
+			txPath, txFormat = sp.s.findTranscript(txKind, "", "", localPane, w.Cwd)
+		}
+		if txPath != "" {
+			if fi, err := os.Stat(txPath); err == nil && fi.ModTime().After(lastActive) {
+				lastActive = fi.ModTime()
+			}
+			if fresh := transcriptTodoProgress(txPath, txFormat); fresh != nil {
+				todo = fresh
+			}
+		}
+	}
+	return lastActive, todo
+}
+
 // Show renders any object by id with links to related ids (chain of recall).
 func (sp *Super) Show(id string) (string, bool) {
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	var b strings.Builder
 	if t := sp.st.trigger(id); t != nil {
 		fmt.Fprintf(&b, "trigger %s\nsource: %s  thread: %s  from: %s  at: %s  status: %s  action: %s\n", t.ID, t.Source, t.Thread, t.From, t.At.Format(time.RFC3339), t.Status, t.Action)
@@ -1284,10 +1367,14 @@ func (sp *Super) Show(id string) (string, bool) {
 		if t.Ref != "" {
 			fmt.Fprintf(&b, "ref: %s\n", t.Ref)
 		}
+		if tok := strings.TrimSpace(t.ApprovalToken); tok != "" {
+			fmt.Fprintf(&b, "approval_token: %s\n", tok)
+		}
 		if sc := cleanSourceContext(t.SourceContext); sc != "" {
 			fmt.Fprintf(&b, "\nQuoted context:\n%s\n", sc)
 		}
 		fmt.Fprintf(&b, "\n%s\n", t.Text)
+		sp.mu.Unlock()
 		return b.String(), true
 	}
 	if th := sp.st.Threads[id]; th != nil {
@@ -1301,38 +1388,73 @@ func (sp *Super) Show(id string) (string, bool) {
 				fmt.Fprintf(&b, "  #%s %s %s: %s\n", t.ID, t.At.Format("01-02 15:04"), t.Source, clip(firstLine(t.Text), 90))
 			}
 		}
+		sp.mu.Unlock()
 		return b.String(), true
 	}
-	if w := sp.st.Workers[id]; w != nil {
-		fmt.Fprintf(&b, "worker %s (%s)\n", w.Name, w.Kind)
-		if w.Label != "" {
-			fmt.Fprintf(&b, "label: %s\n", w.Label)
-		}
-		if w.Topic != "" {
-			fmt.Fprintf(&b, "topic: %s\n", w.Topic)
-		}
-		if w.OriginEntry != "" {
-			fmt.Fprintf(&b, "origin: %s\n", w.OriginEntry)
-		}
-		fmt.Fprintf(&b, "status: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", w.Status, w.Thread, w.PaneID, w.Cwd, w.CreatedAt.Format("01-02 15:04"), w.CreatedBy)
-		fmt.Fprintf(&b, "\ntask:\n%s\n", w.Task)
-		if w.LastError != "" {
-			fmt.Fprintf(&b, "\nlast error: %s\n", w.LastError)
-		}
-		if w.LastReport != "" {
-			fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", w.ReportAt.Format("01-02 15:04"), w.LastReport)
-		}
-		if w.Note != "" {
-			fmt.Fprintf(&b, "\nnote: %s\n", w.Note)
-		}
-		if sp.isLocalMachine(w.Machine) {
-			fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source recent-unwrapped --lines 80\n", w.Name)
-		} else {
-			fmt.Fprintf(&b, "\nmachine: %s (remote worker; local `herdr agent read` only works on hub workers)\n", w.Machine)
-		}
-		return b.String(), true
+	w := sp.st.Workers[id]
+	if w == nil {
+		sp.mu.Unlock()
+		return "", false
 	}
-	return "", false
+	wc := *w
+	now := sp.now()
+	isLocal := sp.isLocalMachine(w.Machine)
+	lastActive := w.CreatedAt
+	for _, ts := range []time.Time{
+		w.ReportAt,
+		sp.gc.activity[w.Name],
+		sp.workerTurnAt[w.Name],
+		sp.workerPromptAt[w.Name],
+		sp.lastScreen[w.Name].since,
+	} {
+		if ts.After(lastActive) {
+			lastActive = ts
+		}
+	}
+	if w.IdleSince != nil && w.IdleSince.After(lastActive) {
+		lastActive = *w.IdleSince
+	}
+	sp.mu.Unlock()
+
+	lastActive, todo := sp.workerShowSignals(&wc, isLocal, lastActive)
+
+	fmt.Fprintf(&b, "worker %s (%s)\n", wc.Name, wc.Kind)
+	if wc.Label != "" {
+		fmt.Fprintf(&b, "label: %s\n", wc.Label)
+	}
+	if wc.Topic != "" {
+		fmt.Fprintf(&b, "topic: %s\n", wc.Topic)
+	}
+	if wc.OriginEntry != "" {
+		fmt.Fprintf(&b, "origin: %s\n", wc.OriginEntry)
+	}
+	fmt.Fprintf(&b, "status: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", wc.Status, wc.Thread, wc.PaneID, wc.Cwd, wc.CreatedAt.Format("01-02 15:04"), wc.CreatedBy)
+	if !lastActive.IsZero() {
+		fmt.Fprintf(&b, "last active: %s (%s)\n", lastActive.Format("01-02 15:04"), formatShowAgo(now.Sub(lastActive)))
+	}
+	if prog := formatShowProgress(todo); prog != "" {
+		fmt.Fprintf(&b, "progress: %s\n", prog)
+	}
+	fmt.Fprintf(&b, "\ntask:\n%s\n", wc.Task)
+	if wc.LastError != "" {
+		fmt.Fprintf(&b, "\nlast error: %s\n", wc.LastError)
+	}
+	if wc.LastReport != "" {
+		fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", wc.ReportAt.Format("01-02 15:04"), wc.LastReport)
+	}
+	if wc.Note != "" {
+		fmt.Fprintf(&b, "\nnote: %s\n", wc.Note)
+	}
+	if isLocal {
+		src := "recent-unwrapped"
+		if wc.Status == "working" || wc.Status == "starting" {
+			src = "visible"
+		}
+		fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source %s --lines 80\n", wc.Name, src)
+	} else {
+		fmt.Fprintf(&b, "\nmachine: %s (remote worker; local `herdr agent read` only works on hub workers)\n", wc.Machine)
+	}
+	return b.String(), true
 }
 
 func (sp *Super) List() string {

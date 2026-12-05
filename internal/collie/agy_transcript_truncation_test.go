@@ -728,8 +728,19 @@ func TestAgyTranscriptLiveUpgradeFromCompactToFullAndEarlierOffset(t *testing.T)
 			t.Fatalf("expected upgraded path %s, got %s", fullPath, tr.path)
 		}
 		p2 := syncer.patch(tr)
-		if p2 == nil || len(p2.Msgs) != 1 || p2.Msgs[0].Text != fullContent {
+		if p2 == nil {
+			t.Fatalf("expected non-nil patch after upgrade to full transcript")
+		}
+		var gotText string
+		if p2.Pos != nil && *p2.Pos == 0 && p2.AppendText != "" {
+			gotText = truncatedContent + p2.AppendText
+		} else if len(p2.Msgs) == 1 {
+			gotText = p2.Msgs[0].Text
+		} else {
 			t.Fatalf("expected patch to deliver full content (%d bytes), got %+v", len(fullContent), p2)
+		}
+		if gotText != fullContent {
+			t.Fatalf("reconstructed upgraded text len=%d, want %d", len(gotText), len(fullContent))
 		}
 	})
 

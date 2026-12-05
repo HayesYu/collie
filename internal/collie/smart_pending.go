@@ -214,7 +214,10 @@ func (sp *Super) pendingForThreadWithMaxAgeLocked(thread string, now time.Time, 
 			if reID == e.ID {
 				return true
 			}
-			if inReplyChain(reID, e.ID, parentOf) || inReplyChain(e.ID, reID, parentOf) {
+			// Only walk upward from reID to its ancestors: quoting an upstream
+			// message must never cascade downward to close later descendant
+			// pending cards in the same reply chain.
+			if inReplyChain(reID, e.ID, parentOf) {
 				nextTopic := effectiveEntryTopicInMap(next, byID, sp.st.Workers)
 				if topicsConflict(eTopic, nextTopic) {
 					continue
@@ -332,6 +335,25 @@ func (sp *Super) resolvePendingChainForUserReplyLocked(userEntry *Entry, thread 
 		}
 	}
 	reID := userEntry.Re.Entry
+	// Seed parentOf along reID's ancestor chain (falling back to SQLite for
+	// off-window entries) so quoting a reply still closes tracked ancestor
+	// pending items without ever cascading downward to descendants.
+	cur := reID
+	for step := 0; step < 64 && cur != ""; step++ {
+		if p, ok := parentOf[cur]; ok {
+			cur = p
+			continue
+		}
+		anc := byID[cur]
+		if anc == nil {
+			anc = sp.entryByIDCachedLocked(cur)
+		}
+		if anc == nil || anc.Re == nil || anc.Re.Entry == "" {
+			break
+		}
+		parentOf[cur] = anc.Re.Entry
+		cur = anc.Re.Entry
+	}
 	userTopic := normalizeTopicKey(sp.effectiveEntryTopicDisplayWithCacheLocked(userEntry, byID))
 	var closed []string
 	kept := make([]string, 0, len(sp.st.PendingIDs))
@@ -341,13 +363,8 @@ func (sp *Super) resolvePendingChainForUserReplyLocked(userEntry *Entry, thread 
 			kept = append(kept, id)
 			continue
 		}
-		if e.Re != nil && e.Re.Entry != "" {
-			if _, ok := parentOf[id]; !ok {
-				parentOf[id] = e.Re.Entry
-			}
-		}
 		match := reID == id
-		if !match && (inReplyChain(reID, id, parentOf) || inReplyChain(id, reID, parentOf)) {
+		if !match && inReplyChain(reID, id, parentOf) {
 			eTopic := normalizeTopicKey(sp.effectiveEntryTopicDisplayWithCacheLocked(e, byID))
 			if !topicsConflict(eTopic, userTopic) {
 				match = true
@@ -548,9 +565,11 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 	}
 	th := normalizeThreadID(collieReply.Thread)
 	byID := make(map[string]*Entry, len(sp.st.Entries))
-	for _, x := range sp.st.Entries {
+	idxByID := make(map[string]int, len(sp.st.Entries))
+	for idx, x := range sp.st.Entries {
 		if x != nil && x.ID != "" {
 			byID[x.ID] = x
+			idxByID[x.ID] = idx
 		}
 	}
 	rTopic := effectiveEntryTopicInMap(collieReply, byID, sp.st.Workers)
@@ -561,6 +580,7 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 	type userFollow struct {
 		idx     int
 		reID    string
+		reIdx   int
 		reIsDec bool
 		reKnown bool
 	}
@@ -573,11 +593,12 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 		if effectiveEntryTopicInMap(u, byID, sp.st.Workers) != rTopic {
 			continue
 		}
-		uf := userFollow{idx: j}
+		uf := userFollow{idx: j, reIdx: -1}
 		if u.Re != nil && u.Re.Entry != "" {
 			uf.reID = u.Re.Entry
 			if reEntry := byID[uf.reID]; reEntry != nil {
 				uf.reKnown = true
+				uf.reIdx = idxByID[uf.reID]
 				uf.reIsDec = reEntry.Role == "collie" && (len(cleanOptions(reEntry.Options)) > 0 || reEntry.Check)
 			}
 		}
@@ -610,7 +631,10 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 			if uf.idx <= i {
 				break
 			}
-			if uf.reID == "" || uf.reID == cand.ID || (uf.reKnown && !uf.reIsDec) {
+			// A user message quoting an earlier upstream entry (reIdx < i) or a
+			// different decision card is a side-branch / targeted reply and must
+			// never recede a later open --opt card.
+			if uf.reID == "" || uf.reID == cand.ID || (uf.reKnown && !uf.reIsDec && uf.reIdx > i) {
 				hasQualifyingUser = true
 				break
 			}
@@ -684,6 +708,7 @@ func (sp *Super) DismissAll(thread string, ids []string) []string {
 			sp.persistEntryMutationLocked(e)
 			changed = true
 		}
+		sp.revokeApprovalForEntryLocked(id)
 		if changed {
 			dismissed = append(dismissed, id)
 			dismissedSet[id] = true
@@ -822,6 +847,9 @@ func (sp *Super) ApplyRecommended(thread string, ids []string) ([]AppliedRecomme
 		if t != nil {
 			t.Immediate = true
 			trigID = t.ID
+			if tok, ok := sp.activateApprovalOnPickLocked(e.ID, pickedLabel, t.ID, now); ok {
+				t.ApprovalToken = tok
+			}
 		}
 		applied = append(applied, AppliedRecommendedDecision{
 			ID:      e.ID,

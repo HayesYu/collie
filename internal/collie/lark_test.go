@@ -218,59 +218,64 @@ func TestLarkStatusCardHeaderNoRedundantColliePrefix(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name      string
-		raw       string
-		wantTitle string
-		wantTpl   string
-		wantSub   string
-		wantHas   bool
+		name        string
+		raw         string
+		wantTitle   string
+		wantTpl     string
+		wantSub     string
+		wantHas     bool
+		wantSummary string
 	}{
 		{
-			name: "orange single card with topic merges into title and gives subtitle full width",
+			name: "orange single card with topic merges into title and keeps readable worker label in subtitle",
 			raw: larkCard([]notice{{
 				topic:       "发版打磨",
 				workerLabel: "橙红卡主标题去重",
 				options:     []string{"立即发版", "再看看"},
 				text:        "是否立即执行正式发版？",
 			}}, ""),
-			wantTitle: "发版打磨 · 需要你",
-			wantTpl:   "orange",
-			wantSub:   "橙红卡主标题去重",
-			wantHas:   true,
+			wantTitle:   "发版打磨 · 需要你",
+			wantTpl:     "orange",
+			wantSub:     "橙红卡主标题去重",
+			wantHas:     true,
+			wantSummary: "是否立即执行正式发版？",
 		},
 		{
-			name: "orange untagged card falls back to 需要你 without Collie prefix",
+			name: "orange untagged card falls back to 需要你 and omits body-duplicate subtitle",
 			raw: larkCard([]notice{{
 				check: true,
 				text:  "请确认回滚预案是否完整。",
 			}}, ""),
-			wantTitle: "需要你",
-			wantTpl:   "orange",
-			wantSub:   "请确认回滚预案是否完整",
-			wantHas:   true,
+			wantTitle:   "需要你",
+			wantTpl:     "orange",
+			wantSub:     "",
+			wantHas:     false,
+			wantSummary: "请确认回滚预案是否完整。",
 		},
 		{
-			name: "red single card with topic merges into title and keeps clean subtitle",
+			name: "red single card with topic merges into title and omits body-duplicate subtitle",
 			raw: larkCard([]notice{{
 				topic: "发布巡检",
 				tone:  "error",
 				text:  "校验 checksums.txt 失败。",
 			}}, ""),
-			wantTitle: "发布巡检 · 出错了",
-			wantTpl:   "red",
-			wantSub:   "校验 checksums.txt 失败",
-			wantHas:   true,
+			wantTitle:   "发布巡检 · 出错了",
+			wantTpl:     "red",
+			wantSub:     "",
+			wantHas:     false,
+			wantSummary: "校验 checksums.txt 失败。",
 		},
 		{
-			name: "red untagged card falls back to 出错了",
+			name: "red untagged card falls back to 出错了 and omits body-duplicate subtitle",
 			raw: larkCard([]notice{{
 				tone: "error",
 				text: "构建任务意外退出。",
 			}}, ""),
-			wantTitle: "出错了",
-			wantTpl:   "red",
-			wantSub:   "构建任务意外退出",
-			wantHas:   true,
+			wantTitle:   "出错了",
+			wantTpl:     "red",
+			wantSub:     "",
+			wantHas:     false,
+			wantSummary: "构建任务意外退出。",
 		},
 		{
 			name: "orange multi-topic batch compacts topics in title and shows count only in subtitle",
@@ -279,10 +284,11 @@ func TestLarkStatusCardHeaderNoRedundantColliePrefix(t *testing.T) {
 				{topic: "数据库迁移", check: true, text: "请核对索引"},
 				{topic: "监控告警", text: "已收敛"},
 			}, ""),
-			wantTitle: "发版上线等 3 个话题 · 需要你",
-			wantTpl:   "orange",
-			wantSub:   "待你拍板（2 项）",
-			wantHas:   true,
+			wantTitle:   "发版上线等 3 个话题 · 需要你",
+			wantTpl:     "orange",
+			wantSub:     "待你拍板（2 项）",
+			wantHas:     true,
+			wantSummary: "请核对索引",
 		},
 	}
 
@@ -302,10 +308,13 @@ func TestLarkStatusCardHeaderNoRedundantColliePrefix(t *testing.T) {
 			if has != tc.wantHas || gotSub != tc.wantSub {
 				t.Fatalf("subtitle = (%q, %v), want (%q, %v)", gotSub, has, tc.wantSub, tc.wantHas)
 			}
+			if doc.Config.Summary.Content != tc.wantSummary {
+				t.Fatalf("config.summary.content = %q, want %q", doc.Config.Summary.Content, tc.wantSummary)
+			}
 		})
 	}
 
-	// Resolved grey card (with and without topic) via buildFeishuEntryCard & fallback notice card.
+	// Resolved grey card (with and without topic) via buildFeishuEntryCard keeps clean header without duplicating body in subtitle.
 	resolvedTagged, err := marshalCardJSON(buildFeishuEntryCard(&Entry{
 		ID:      "e_res_1",
 		Topic:   "发版打磨",
@@ -319,8 +328,11 @@ func TestLarkStatusCardHeaderNoRedundantColliePrefix(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, resDoc); tit != "发版打磨 · 已处理" || tpl != "grey" {
 		t.Fatalf("resolved tagged header = (%q, %q), want (发版打磨 · 已处理, grey)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(resDoc); !has || sub != "是否立即执行正式发版？" {
-		t.Fatalf("resolved tagged subtitle = (%q, %v), want (是否立即执行正式发版？, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(resDoc); has {
+		t.Fatalf("resolved tagged subtitle = (%q, %v), want omitted", sub, has)
+	}
+	if resDoc.Config.Summary.Content != "是否立即执行正式发版？" {
+		t.Fatalf("resolved tagged summary = %q, want 是否立即执行正式发版？", resDoc.Config.Summary.Content)
 	}
 
 	resolvedUntagged, err := marshalCardJSON(buildFeishuEntryCard(&Entry{
@@ -335,7 +347,10 @@ func TestLarkStatusCardHeaderNoRedundantColliePrefix(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, resUntaggedDoc); tit != "已处理" || tpl != "grey" {
 		t.Fatalf("resolved untagged header = (%q, %q), want (已处理, grey)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(resUntaggedDoc); !has || sub != "请确认回滚预案" {
-		t.Fatalf("resolved untagged subtitle = (%q, %v), want (请确认回滚预案, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(resUntaggedDoc); has {
+		t.Fatalf("resolved untagged subtitle = (%q, %v), want omitted", sub, has)
+	}
+	if resUntaggedDoc.Config.Summary.Content != "请确认回滚预案。" {
+		t.Fatalf("resolved untagged summary = %q, want 请确认回滚预案。", resUntaggedDoc.Config.Summary.Content)
 	}
 }

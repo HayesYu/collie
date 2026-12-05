@@ -66,7 +66,7 @@ assert.ok(!cssSrc.includes(".chip:hover .chip-name") && !/\.chip\s*\{[^}]*interp
 // 10) De-colliding labels: left sidebar 工作中 vs notebook section-1 进行中 / 话题 + folded 历史话题
 assert.ok(htmlSrc.includes('<h2>工作中 <span class="count" id="live-count"></span></h2>'), "Item 10: left sidebar uses 工作中");
 assert.ok(!htmlSrc.includes('<h2>进行中 <span class="count" id="live-count"></span></h2>'), "Item 10: left sidebar no longer uses 进行中");
-assert.ok(htmlSrc.includes('>进行中</button>') && htmlSrc.includes('>话题</span>') && appSrc.includes('id="np-h-th-inactive"') && appSrc.includes('"历史话题"'), "Item 10: section 1 uses inline 进行中/话题 switcher and folded 历史话题");
+assert.ok(htmlSrc.includes('>进行中</span>') && htmlSrc.includes('>话题</span>') && appSrc.includes('id="np-h-th-inactive"') && appSrc.includes('"历史话题"'), "Item 10: section 1 uses inline 进行中/话题 switcher and folded 历史话题");
 // 11) Zero view-switch jitter on #notes-pane (#t12442): no always-replaying np-swap-in animation
 assert.ok(!cssSrc.includes("np-swap-in"), "Item 11: remove np-swap-in keyframe that replayed opacity/translateY jitter on route return");
 
@@ -288,20 +288,20 @@ assert.ok(!a3Inner.includes('class="re"'), "Item 7: text-only user dark bubble m
 const mixStart = html.indexOf('<div class="mine has-media has-quote"');
 assert.ok(mixStart >= 0, "Item 7: media+text quoted user message has .mine.has-media.has-quote");
 const mixSlice = html.slice(mixStart, html.indexOf('data-id="u_mix"') + 60);
-assert.ok(mixSlice.indexOf('<a class="re"') < mixSlice.indexOf('<div class="mine-media'), "Item 7: quote sits ABOVE .mine-media in media+text message");
+assert.ok(mixSlice.indexOf('<button type="button" class="re"') < mixSlice.indexOf('<div class="mine-media'), "Item 7: quote sits ABOVE .mine-media in media+text message");
 
 const imgStart = html.indexOf('<div class="mine is-media-only has-quote"');
 assert.ok(imgStart >= 0, "Item 7: media-only quoted user message has .mine.is-media-only.has-quote");
 const imgSlice = html.slice(imgStart, html.indexOf('data-id="u_img"') + 60);
-assert.ok(imgSlice.indexOf('<a class="re"') < imgSlice.indexOf('<div class="msg user is-media-only"'), "Item 7: quote sits ABOVE .msg.user.is-media-only");
+assert.ok(imgSlice.indexOf('<button type="button" class="re"') < imgSlice.indexOf('<div class="msg user is-media-only"'), "Item 7: quote sits ABOVE .msg.user.is-media-only");
 
 // Item 9 assertions:
-// a2b follows same-topic a2 (no thread entry on a2, no new quote) -> MUST merge (.say cont)
+// a2b follows same-topic a2 (no thread boundary, no new quote) -> MUST merge (.say cont)
 assert.ok(/<div class="say cont"[^>]*><span class="avatar"><\/span><div class="msg assistant" data-id="a2b"/.test(html), "Item 9: same-topic follow-up a2b merges with .say.cont and hides avatar");
-// s1 follows a4 (which carries ↳ N 条回复 thread entry) -> MUST break merge (standalone .say with avatar)
-assert.ok(/<div class="say"[^>]*><span class="avatar"><img src="\/icon\.svg" alt=""><\/span><div class="msg assistant" data-id="s1"/.test(html), "Item 9: message s1 after thread-entry a4 breaks merge and shows Collie avatar");
-// b1 follows s1 with a cross-topic quote to b0 -> MUST break merge (standalone .say with avatar)
-assert.ok(/<div class="say"[^>]*><span class="avatar"><img src="\/icon\.svg" alt=""><\/span><div class="msg assistant" data-id="b1"/.test(html), "Item 9: cross-topic quoted b1 breaks merge and shows Collie avatar");
+// s1 follows a4 (which ends multi-message thread a1) -> MUST break merge (standalone .say with avatar)
+assert.ok(/<div class="say"[^>]*><span class="avatar"><img src="\/icon\.svg" alt=""><\/span><div class="msg assistant" data-id="s1"/.test(html), "Item 9: message s1 after thread-ending a4 breaks merge and shows Collie avatar");
+// b1 follows s1 with a cross-topic quote to b0 -> MUST break merge (.say.has-quote with avatar aligned to body)
+assert.ok(/<div class="say has-quote"[^>]*><span class="avatar"><img src="\/icon\.svg" alt=""><\/span><div class="msg assistant" data-id="b1"/.test(html), "Item 9: cross-topic quoted b1 breaks merge and carries .say.has-quote");
 
 // 2d) Item 6: threads card expands without rebuilding #collie-threads-list innerHTML
 const thListEl = getEl("#collie-threads-list");

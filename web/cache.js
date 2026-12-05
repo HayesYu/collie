@@ -289,6 +289,7 @@
     if (w.created_by) out.created_by = String(w.created_by);
     if (w.created_at) out.created_at = w.created_at;
     if (w.ended) out.ended = true;
+    if (w.ask_silenced) out.ask_silenced = true;
     if (w.task) out.task = clipChars(w.task, 280);
     if (w.last_report) out.last_report = clipChars(w.last_report, 200);
     if (w.report_at) out.report_at = w.report_at;
@@ -337,6 +338,7 @@
       status: String(r.status || "asleep"),
       kind: String(r.kind || ""),
     };
+    if (r.quota_kind) router.quota_kind = String(r.quota_kind);
     if (r.pane_id) router.pane_id = String(r.pane_id);
     if (typeof r.context === "number" && r.context > 0) router.context = r.context;
     if (typeof r.rotate_at === "number") router.rotate_at = r.rotate_at;

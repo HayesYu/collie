@@ -3,7 +3,6 @@ package collie
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"maps"
 	"regexp"
@@ -298,7 +297,7 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 			if now.Sub(ref) >= defaultWorkerGCFaultIdle {
 				tierFault = append(tierFault, workerGCCandidate{
 					name: w.Name, paneID: w.PaneID, workspaceID: w.WorkspaceID, machine: m,
-					rule: "fault", reason: "启动空壳故障超时", fault: true, lastAct: ref, createdAt: w.CreatedAt,
+					rule: "fault", reason: "未能正常启动", fault: true, lastAct: ref, createdAt: w.CreatedAt,
 				})
 				if !w.Ended {
 					pickedByM[m]++
@@ -323,7 +322,7 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 			session: sess, lastAct: lastAct, createdAt: w.CreatedAt,
 		}
 		if idleDur >= idleLimit {
-			cand.rule, cand.reason = "idle", fmt.Sprintf("空闲 %d 分钟", int(idleDur.Minutes()))
+			cand.rule, cand.reason = "idle", "长时间闲置"
 			tierIdle = append(tierIdle, cand)
 			pickedByM[m]++
 		} else if maxLive > 0 && idleDur >= defaultWorkerGCCapIdle {
@@ -342,7 +341,7 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 			slices.SortFunc(lruPool[m], cmpCandLRU)
 			for i := 0; i < min(len(lruPool[m]), excess); i++ {
 				c := lruPool[m][i]
-				c.reason = fmt.Sprintf("单机活体超软上限(%d/%d) LRU", liveByM[m], maxLive)
+				c.reason = "为释放本机内存"
 				tierLRU = append(tierLRU, c)
 			}
 		}
@@ -567,7 +566,8 @@ func (sp *Super) finalizeHibernatedWorker(name, reason string, fault bool, now t
 	sp.mu.Unlock()
 	sp.forgetWorkerTranscripts(name)
 
-	if !fault && strings.TrimSpace(wkCopy.Session) != "" {
+	archived := !fault && strings.TrimSpace(wkCopy.Session) != ""
+	if archived {
 		sp.archiveWorkerSession(&wkCopy, subs, "hibernated", now)
 	}
 
@@ -589,17 +589,12 @@ func (sp *Super) finalizeHibernatedWorker(name, reason string, fault bool, now t
 			th.Subscribers = remove(th.Subscribers, name)
 		}
 	}
-	note := "上下文与目录已保留，可随时 --resume 续聊"
-	if fault || strings.TrimSpace(w.Session) == "" {
-		note = "空壳进程已回收"
-	}
-	msg := fmt.Sprintf("已自动休眠 %s（%s）", name, note)
-	if reason != "" {
-		msg = fmt.Sprintf("已自动休眠 %s（%s，%s）", name, reason, note)
-	}
-	sp.addEntryLocked("event", w.Thread, msg, name, "info")
+	// Keep auto-hibernation silent in the main chat timeline (#t27395): mark state dirty
+	// and wake SSE so sidebar/drawer reflect the ended resumable worker without chatter.
+	sp.changed()
 	hasDB := sp.db != nil
 	sp.mu.Unlock()
+	log.Printf("worker gc: hibernated %s (reason=%q, archived=%v, fault=%v)", name, reason, archived, fault)
 	if hasDB {
 		sp.flush()
 	}
@@ -626,7 +621,7 @@ func (sp *Super) reconcileHibernatingWorker(ctx context.Context, name string, al
 		}
 	}
 	if !alive {
-		sp.finalizeHibernatedWorker(name, "休眠对账完成", fault, now)
+		sp.finalizeHibernatedWorker(name, "", fault, now)
 		return
 	}
 	sp.abortWorkerHibernation(name, true, now)

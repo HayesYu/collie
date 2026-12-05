@@ -43,6 +43,27 @@ var history = struct {
 	loaded bool
 }{}
 
+func (s *Server) healEndedEntryLocked(e *Ended) bool {
+	if e == nil || !isDirtyTerminalTitle(e.Title) {
+		return false
+	}
+	e.Title = ""
+	if lbl := cleanWorkerLabel(e.Label); lbl != "" {
+		e.Title = lbl
+		return true
+	}
+	if e.Name != "" && s != nil && s.sup != nil && s.sup.db != nil {
+		var wLabel string
+		if s.sup.db.QueryRow(`SELECT label FROM workers WHERE name=?`, e.Name).Scan(&wLabel) == nil {
+			if lbl := cleanWorkerLabel(wLabel); lbl != "" {
+				e.Label = lbl
+				e.Title = lbl
+			}
+		}
+	}
+	return true
+}
+
 func (s *Server) loadHistory() {
 	if history.loaded {
 		return
@@ -51,6 +72,15 @@ func (s *Server) loadHistory() {
 	var raw string
 	if s.sup != nil && s.sup.db != nil && s.sup.db.QueryRow(`SELECT v FROM kv WHERE k='ended_sessions'`).Scan(&raw) == nil {
 		json.Unmarshal([]byte(raw), &history.list)
+		healed := false
+		for _, e := range history.list {
+			if s.healEndedEntryLocked(e) {
+				healed = true
+			}
+		}
+		if healed {
+			s.saveHistory()
+		}
 	}
 }
 
@@ -68,17 +98,24 @@ func mergeEndedMeta(dst, prev *Ended) {
 	if dst == nil || prev == nil {
 		return
 	}
+	if isDirtyTerminalTitle(dst.Title) {
+		dst.Title = ""
+	}
 	if dst.Cwd == "" {
 		dst.Cwd = prev.Cwd
-	}
-	if dst.Title == "" {
-		dst.Title = prev.Title
 	}
 	if dst.Name == "" {
 		dst.Name = prev.Name
 	}
 	if dst.Label == "" {
 		dst.Label = prev.Label
+	}
+	if dst.Title == "" {
+		if prev.Title != "" && !isDirtyTerminalTitle(prev.Title) {
+			dst.Title = prev.Title
+		} else if lbl := cleanWorkerLabel(dst.Label); lbl != "" {
+			dst.Title = lbl
+		}
 	}
 	if dst.Model == "" {
 		dst.Model = prev.Model
@@ -104,6 +141,12 @@ func mergeEndedMeta(dst, prev *Ended) {
 }
 
 func (s *Server) remember(e *Ended) {
+	if e == nil {
+		return
+	}
+	if isDirtyTerminalTitle(e.Title) {
+		e.Title = ""
+	}
 	history.Lock()
 	defer history.Unlock()
 	s.loadHistory()
@@ -118,6 +161,11 @@ func (s *Server) remember(e *Ended) {
 			continue
 		}
 		kept = append(kept, x)
+	}
+	if e.Title == "" {
+		if lbl := cleanWorkerLabel(e.Label); lbl != "" {
+			e.Title = lbl
+		}
 	}
 	if prevID != "" {
 		e.ID = prevID
@@ -276,7 +324,23 @@ func (s *Server) watchEndings(ctx context.Context) {
 			if kind == "antigravity" {
 				kind = "agy"
 			}
-			prev[a.PaneID] = &seen{Ended: Ended{Kind: kind, Machine: a.Machine, Cwd: a.Cwd, Title: a.Topic, Name: a.Name, Session: a.Session}}
+			title := a.Topic
+			if isDirtyTerminalTitle(title) {
+				title = ""
+			}
+			label := cleanWorkerLabel(a.Label)
+			if title == "" {
+				title = label
+			}
+			if old := prev[a.PaneID]; old != nil {
+				if label == "" {
+					label = old.Label
+				}
+				if title == "" && !isDirtyTerminalTitle(old.Title) {
+					title = old.Title
+				}
+			}
+			prev[a.PaneID] = &seen{Ended: Ended{Kind: kind, Machine: a.Machine, Cwd: a.Cwd, Title: title, Name: a.Name, Label: label, Session: a.Session}}
 			s.forgetSession(kind, a.Machine, a.Session)
 		}
 		for id, p := range prev {
@@ -304,7 +368,7 @@ func (s *Server) listHistory(w http.ResponseWriter, r *http.Request) {
 	list := append([]*Ended{}, history.list...)
 	history.Unlock()
 	sort.SliceStable(list, func(i, j int) bool { return list[i].Ended.After(list[j].Ended) })
-	writeJSON(w, 200, map[string]any{"sessions": list})
+	writeJSONETag(w, r, map[string]any{"sessions": list})
 }
 
 func (s *Server) deleteHistory(w http.ResponseWriter, r *http.Request) {
@@ -323,6 +387,29 @@ func (s *Server) deleteHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// settleEndedTranscriptMessages closes any dangling in-flight tool or thought
+// steps left behind when a session was interrupted or terminated mid-step.
+func settleEndedTranscriptMessages(msgs []*Message) []*Message {
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		st := strings.ToLower(strings.TrimSpace(m.Status))
+		switch m.Kind {
+		case "tool":
+			if st == "running" || st == "in_progress" || st == "pending" ||
+				(st == "" && !m.Error && m.Output == "" && m.Diff == "") {
+				m.Status = "interrupted"
+			}
+		case "thought":
+			if st == "running" || st == "in_progress" || st == "pending" {
+				m.Status = "interrupted"
+			}
+		}
+	}
+	return msgs
+}
+
 // getTranscript reads a finished conversation on this machine.
 func (s *Server) getTranscript(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -338,12 +425,16 @@ func (s *Server) getTranscript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if before := queryOffset(r); before > 0 {
-		writeEarlier(w, path, format, before)
+		msgs, cursor := earlierMessages(path, format, before, earlierPage)
+		if msgs == nil {
+			msgs = []*Message{}
+		}
+		writeJSON(w, 200, map[string]any{"messages": settleEndedTranscriptMessages(msgs), "earlier": cursor})
 		return
 	}
 	tr := newTranscript(path, format)
 	tr.openTail()
-	resp := map[string]any{"messages": tr.view(), "earlier": tr.earlierCursor()}
+	resp := map[string]any{"messages": settleEndedTranscriptMessages(tr.view()), "earlier": tr.earlierCursor()}
 	if tr.lastPlan != nil {
 		resp["plan"] = tr.lastPlan
 	}

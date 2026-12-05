@@ -301,10 +301,8 @@ func (sp *Super) archiveRouterSessionBeforeSwitch(ctx context.Context, title str
 	if !alive {
 		return ""
 	}
-	sp.mu.Lock()
-	window := sp.routerWindowLocked()
-	sp.mu.Unlock()
-	_, sess := sp.routerContextUsage(a, window)
+	win := sp.resolveRouterWindow(ctx, a, sp.now())
+	_, sess := sp.routerContextUsageWithSpec(a, win)
 	if sess == "" {
 		return ""
 	}

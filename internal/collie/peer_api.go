@@ -482,9 +482,29 @@ func (s *Server) superPeersSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
-	var req PeerSendRequest
-	if !decode(w, r, &req) {
+	var rawReq struct {
+		TopicID       string       `json:"topic_id,omitempty"`
+		Kind          string       `json:"kind,omitempty"`
+		Subject       string       `json:"subject,omitempty"`
+		Body          string       `json:"body"`
+		InReplyTo     string       `json:"in_reply_to,omitempty"`
+		Hop           int          `json:"hop,omitempty"`
+		Confirm       confirmParam `json:"confirm"`
+		ApprovalToken string       `json:"approval_token,omitempty"`
+	}
+	if !decode(w, r, &rawReq) {
 		return
+	}
+	confirmed, tok := resolveConfirmToken(rawReq.Confirm, rawReq.ApprovalToken)
+	req := PeerSendRequest{
+		TopicID:       rawReq.TopicID,
+		Kind:          rawReq.Kind,
+		Subject:       rawReq.Subject,
+		Body:          rawReq.Body,
+		InReplyTo:     rawReq.InReplyTo,
+		Hop:           rawReq.Hop,
+		Confirm:       confirmed,
+		ApprovalToken: tok,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
@@ -494,7 +514,11 @@ func (s *Server) superPeersSend(w http.ResponseWriter, r *http.Request) {
 		if s.sup.secrets != nil {
 			msg = s.sup.secrets.Redact(msg)
 		}
-		writeJSON(w, peerUpstreamHTTPStatus(code), map[string]any{"error": msg})
+		resp := map[string]any{"error": msg}
+		if ac := approvalErrCode(err); ac != "" {
+			resp["code"] = ac
+		}
+		writeJSON(w, peerUpstreamHTTPStatus(code), resp)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

@@ -387,6 +387,22 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 			return string(out)
 		}
 
+		waitListening := func(label string) {
+			t.Helper()
+			waitDeadline := time.Now().Add(3 * time.Second)
+			var lastErr error
+			for time.Now().Before(waitDeadline) {
+				conn, err := net.DialTimeout("tcp", listenAddr, 200*time.Millisecond)
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+				lastErr = err
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Fatalf("%s not listening on %s: %v", label, listenAddr, lastErr)
+		}
+
 		// 1) Initial install starts hub binding listenAddr.
 		runHub()
 		pidFile := filepath.Join(homeDir, ".collie", "hub.pid")
@@ -395,11 +411,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 		assertDetachedSession(t, oldPID)
 
 		// Verify the initial server really bound listenAddr.
-		conn, err := net.DialTimeout("tcp", listenAddr, time.Second)
-		if err != nil {
-			t.Fatalf("initial hub not listening on %s: %v", listenAddr, err)
-		}
-		_ = conn.Close()
+		waitListening("initial hub")
 
 		// 2) Suspend oldPID with SIGSTOP (T state, ignores SIGTERM just like Ctrl+Z).
 		if err := syscall.Kill(oldPID, syscall.SIGSTOP); err != nil {
@@ -434,11 +446,7 @@ func TestInstallScriptContainerFallback(t *testing.T) {
 		}
 		assertDetachedSession(t, newPID)
 
-		conn2, err := net.DialTimeout("tcp", listenAddr, time.Second)
-		if err != nil {
-			t.Fatalf("reinstalled hub not listening on %s: %v", listenAddr, err)
-		}
-		_ = conn2.Close()
+		waitListening("reinstalled hub")
 	})
 
 	t.Run("fallback_without_setsid", func(t *testing.T) {
@@ -642,6 +650,9 @@ esac
 	if !strings.Contains(string(plistBytes), "<key>ProcessType</key><string>Interactive</string>") {
 		t.Fatalf("generated plist missing Interactive ProcessType:\n%s", string(plistBytes))
 	}
+	if !strings.Contains(string(plistBytes), "<key>AbandonProcessGroup</key><true/>") {
+		t.Fatalf("generated plist missing AbandonProcessGroup=true:\n%s", string(plistBytes))
+	}
 }
 
 // TestInstallScriptProxyEnvironmentCapture locks the #t17134 installer
@@ -724,6 +735,7 @@ func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
 			t.Fatalf("systemd unit block not found in output:\n%s", first)
 		}
 		for _, want := range []string{
+			`KillMode=process`,
 			`Environment="http_proxy=http://proxy.example.com:3128"`,
 			`Environment="ALL_PROXY=socks5://proxy.example.com:1080"`,
 			// systemd value escaping: quote -> \", backslash -> \\, percent -> %%.
@@ -790,6 +802,7 @@ func TestInstallScriptProxyEnvironmentCapture(t *testing.T) {
 		}
 		plist := string(out)
 		for _, want := range []string{
+			`<key>AbandonProcessGroup</key><true/>`,
 			`<key>EnvironmentVariables</key>`,
 			`<key>PATH</key><string>`,
 			`<key>http_proxy</key><string>http://proxy.example.com:3128</string>`,

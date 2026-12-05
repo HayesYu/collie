@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,13 +57,15 @@ var (
 )
 
 // AgentPluginModel accepts either a plain model ID string ("my-model") or a
-// structured object ({id/key, label/display_name/name, note, efforts, compatible}).
+// structured object ({id/key, label/display_name/name, note, efforts, compatible, context_window, auto_compact_window}).
 type AgentPluginModel struct {
-	ID         string   `json:"id"`
-	Label      string   `json:"label,omitempty"`
-	Note       string   `json:"note,omitempty"`
-	Efforts    []string `json:"efforts,omitempty"`
-	Compatible *bool    `json:"compatible,omitempty"`
+	ID                string   `json:"id"`
+	Label             string   `json:"label,omitempty"`
+	Note              string   `json:"note,omitempty"`
+	Efforts           []string `json:"efforts,omitempty"`
+	Compatible        *bool    `json:"compatible,omitempty"`
+	ContextWindow     int      `json:"context_window,omitempty"`
+	AutoCompactWindow int      `json:"auto_compact_window,omitempty"`
 }
 
 func (m *AgentPluginModel) UnmarshalJSON(data []byte) error {
@@ -79,14 +82,18 @@ func (m *AgentPluginModel) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var raw struct {
-		ID          string   `json:"id"`
-		Key         string   `json:"key"`
-		Label       string   `json:"label"`
-		DisplayName string   `json:"display_name"`
-		Name        string   `json:"name"`
-		Note        string   `json:"note"`
-		Efforts     []string `json:"efforts"`
-		Compatible  *bool    `json:"compatible"`
+		ID                     string   `json:"id"`
+		Key                    string   `json:"key"`
+		Label                  string   `json:"label"`
+		DisplayName            string   `json:"display_name"`
+		Name                   string   `json:"name"`
+		Note                   string   `json:"note"`
+		Efforts                []string `json:"efforts"`
+		Compatible             *bool    `json:"compatible"`
+		ContextWindow          int      `json:"context_window"`
+		ContextWindowCamel     int      `json:"contextWindow"`
+		AutoCompactWindow      int      `json:"auto_compact_window"`
+		AutoCompactWindowCamel int      `json:"autoCompactWindow"`
 	}
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return err
@@ -96,6 +103,8 @@ func (m *AgentPluginModel) UnmarshalJSON(data []byte) error {
 	m.Note = strings.TrimSpace(raw.Note)
 	m.Efforts = raw.Efforts
 	m.Compatible = raw.Compatible
+	m.ContextWindow = firstPositive(raw.ContextWindow, raw.ContextWindowCamel)
+	m.AutoCompactWindow = firstPositive(raw.AutoCompactWindow, raw.AutoCompactWindowCamel)
 	return nil
 }
 
@@ -135,7 +144,11 @@ type AgentPluginSpec struct {
 	SupportsEffort     *bool             `json:"supports_effort,omitempty"`
 	SendConfigSetModel *bool             `json:"send_config_set_model,omitempty"`
 
-	DetectAs string `json:"detect_as,omitempty"`
+	DetectAs          string `json:"detect_as,omitempty"`
+	QuotaKind         string `json:"quota_kind,omitempty"`
+	ContextWindow     int    `json:"context_window,omitempty"`
+	AutoCompactWindow int    `json:"auto_compact_window,omitempty"`
+	CacheTTL          string `json:"cache_ttl,omitempty"`
 
 	Source               string   `json:"source,omitempty"`
 	PlaceholderToolTitle string   `json:"placeholder_tool_title,omitempty"`
@@ -169,10 +182,14 @@ func (p *AgentPluginSpec) sendConfigSetModel() bool {
 
 func (p *AgentPluginSpec) toLaunchOverride() EngineLaunchOverride {
 	return EngineLaunchOverride{
-		Command:  p.Command,
-		Args:     slices.Clone(p.Args),
-		Env:      cloneStringMap(p.Env),
-		DetectAs: p.DetectAs,
+		Command:           p.Command,
+		Args:              slices.Clone(p.Args),
+		Env:               cloneStringMap(p.Env),
+		DetectAs:          p.DetectAs,
+		QuotaKind:         p.QuotaKind,
+		ContextWindow:     p.ContextWindow,
+		AutoCompactWindow: p.AutoCompactWindow,
+		CacheTTL:          p.CacheTTL,
 	}
 }
 
@@ -196,24 +213,28 @@ type AgentPluginCatalog struct {
 // AgentPluginView is the safe, public metadata returned by GET /api/agent-plugins.
 // It intentionally omits raw Env values to avoid exposing local secrets over HTTP.
 type AgentPluginView struct {
-	ID               string   `json:"id"`
-	Label            string   `json:"label"`
-	Subtitle         string   `json:"subtitle,omitempty"`
-	Description      string   `json:"description,omitempty"`
-	Icon             string   `json:"icon,omitempty"`
-	Protocol         string   `json:"protocol"`
-	Command          string   `json:"command"`
-	ResolvedBin      string   `json:"resolved_bin,omitempty"`
-	Installed        bool     `json:"installed"`
-	BuiltinOverride  bool     `json:"builtin_override,omitempty"`
-	DetectAs         string   `json:"detect_as,omitempty"`
-	DefaultModel     string   `json:"default_model,omitempty"`
-	DefaultEffort    string   `json:"default_effort,omitempty"`
-	Efforts          []string `json:"efforts,omitempty"`
-	HasDynamicModels bool     `json:"has_dynamic_models,omitempty"`
-	ModelCount       int      `json:"model_count,omitempty"`
-	EnvKeys          []string `json:"env_keys,omitempty"`
-	SourceFile       string   `json:"source_file,omitempty"`
+	ID                string   `json:"id"`
+	Label             string   `json:"label"`
+	Subtitle          string   `json:"subtitle,omitempty"`
+	Description       string   `json:"description,omitempty"`
+	Icon              string   `json:"icon,omitempty"`
+	Protocol          string   `json:"protocol"`
+	Command           string   `json:"command"`
+	ResolvedBin       string   `json:"resolved_bin,omitempty"`
+	Installed         bool     `json:"installed"`
+	BuiltinOverride   bool     `json:"builtin_override,omitempty"`
+	DetectAs          string   `json:"detect_as,omitempty"`
+	QuotaKind         string   `json:"quota_kind,omitempty"`
+	ContextWindow     int      `json:"context_window,omitempty"`
+	AutoCompactWindow int      `json:"auto_compact_window,omitempty"`
+	CacheTTL          string   `json:"cache_ttl,omitempty"`
+	DefaultModel      string   `json:"default_model,omitempty"`
+	DefaultEffort     string   `json:"default_effort,omitempty"`
+	Efforts           []string `json:"efforts,omitempty"`
+	HasDynamicModels  bool     `json:"has_dynamic_models,omitempty"`
+	ModelCount        int      `json:"model_count,omitempty"`
+	EnvKeys           []string `json:"env_keys,omitempty"`
+	SourceFile        string   `json:"source_file,omitempty"`
 }
 
 // ---------------------------------------------------------------- validation
@@ -276,6 +297,43 @@ func validateDetectAs(v string) error {
 	return nil
 }
 
+func normalizeOptionalQuotaKind(v string) string {
+	q := strings.ToLower(strings.TrimSpace(v))
+	if q == "" {
+		return ""
+	}
+	if canon, ok := kinds[q]; ok {
+		return canon
+	}
+	return q
+}
+
+func validateOptionalQuotaKind(v string) error {
+	q := normalizeOptionalQuotaKind(v)
+	if q == "" {
+		return nil
+	}
+	if !pluginIDRe.MatchString(q) || pluginReservedID[q] {
+		return fmt.Errorf("invalid quota_kind %q", v)
+	}
+	return nil
+}
+
+func parseOptionalCacheTTL(v string) (time.Duration, error) {
+	raw := strings.TrimSpace(v)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid cache_ttl %q: %w", v, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("invalid cache_ttl %q: must be > 0", v)
+	}
+	return d, nil
+}
+
 func normalizeAndValidateEngineOverrides(raw map[string]EngineLaunchOverride) (map[string]EngineLaunchOverride, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -314,8 +372,10 @@ func normalizeAndValidateEngineOverrides(raw map[string]EngineLaunchOverride) (m
 		if canon, ok := kinds[detectAs]; ok {
 			detectAs = canon
 		}
+		quotaKind := normalizeOptionalQuotaKind(ov.QuotaKind)
+		cacheTTL := strings.TrimSpace(ov.CacheTTL)
 		// Empty command with no extra fields clears the override cleanly.
-		if cmd == "" && len(cleanArgs) == 0 && len(cleanEnv) == 0 {
+		if cmd == "" && len(cleanArgs) == 0 && len(cleanEnv) == 0 && ov.ContextWindow == 0 && ov.AutoCompactWindow == 0 && cacheTTL == "" {
 			continue
 		}
 		if err := validateCommandToken(cmd); err != nil {
@@ -330,11 +390,24 @@ func normalizeAndValidateEngineOverrides(raw map[string]EngineLaunchOverride) (m
 		if err := validateDetectAs(detectAs); err != nil {
 			return nil, fmt.Errorf("engine_overrides.%s: %w", normKey, err)
 		}
+		if err := validateOptionalQuotaKind(quotaKind); err != nil {
+			return nil, fmt.Errorf("engine_overrides.%s: %w", normKey, err)
+		}
+		if err := validateOptionalContextWindows(ov.ContextWindow, ov.AutoCompactWindow); err != nil {
+			return nil, fmt.Errorf("engine_overrides.%s: %w", normKey, err)
+		}
+		if _, err := parseOptionalCacheTTL(cacheTTL); err != nil {
+			return nil, fmt.Errorf("engine_overrides.%s: %w", normKey, err)
+		}
 		out[normKey] = EngineLaunchOverride{
-			Command:  cmd,
-			Args:     cleanArgs,
-			Env:      cleanEnv,
-			DetectAs: detectAs,
+			Command:           cmd,
+			Args:              cleanArgs,
+			Env:               cleanEnv,
+			DetectAs:          detectAs,
+			QuotaKind:         quotaKind,
+			ContextWindow:     ov.ContextWindow,
+			AutoCompactWindow: ov.AutoCompactWindow,
+			CacheTTL:          cacheTTL,
 		}
 	}
 	if len(out) > maxEngineOverrides {
@@ -364,10 +437,14 @@ func cloneEngineOverrides(m map[string]EngineLaunchOverride) map[string]EngineLa
 	cp := make(map[string]EngineLaunchOverride, len(m))
 	for k, v := range m {
 		cp[k] = EngineLaunchOverride{
-			Command:  v.Command,
-			Args:     slices.Clone(v.Args),
-			Env:      cloneStringMap(v.Env),
-			DetectAs: v.DetectAs,
+			Command:           v.Command,
+			Args:              slices.Clone(v.Args),
+			Env:               cloneStringMap(v.Env),
+			DetectAs:          v.DetectAs,
+			QuotaKind:         v.QuotaKind,
+			ContextWindow:     v.ContextWindow,
+			AutoCompactWindow: v.AutoCompactWindow,
+			CacheTTL:          v.CacheTTL,
 		}
 	}
 	return cp
@@ -553,6 +630,17 @@ func normalizeAndValidatePluginSpec(spec *AgentPluginSpec) error {
 	if err := validateDetectAs(spec.DetectAs); err != nil {
 		return err
 	}
+	spec.QuotaKind = normalizeOptionalQuotaKind(spec.QuotaKind)
+	if err := validateOptionalQuotaKind(spec.QuotaKind); err != nil {
+		return err
+	}
+	if err := validateOptionalContextWindows(spec.ContextWindow, spec.AutoCompactWindow); err != nil {
+		return err
+	}
+	spec.CacheTTL = strings.TrimSpace(spec.CacheTTL)
+	if _, err := parseOptionalCacheTTL(spec.CacheTTL); err != nil {
+		return err
+	}
 
 	spec.DefaultModel = strings.TrimSpace(spec.DefaultModel)
 	if spec.DefaultModel != "" && !modelNameRe.MatchString(spec.DefaultModel) {
@@ -585,6 +673,9 @@ func normalizeAndValidatePluginSpec(spec *AgentPluginSpec) error {
 		}
 		if m.ID == "" || !modelNameRe.MatchString(m.ID) || seenModel[m.ID] {
 			continue
+		}
+		if err := validateOptionalContextWindows(m.ContextWindow, m.AutoCompactWindow); err != nil {
+			return fmt.Errorf("models.%s: %w", m.ID, err)
 		}
 		seenModel[m.ID] = true
 		cleanModels = append(cleanModels, m)
@@ -654,6 +745,16 @@ func expandPluginCommandForShell(command, home string) string {
 	return cmd
 }
 
+// customCommandDetectKind resolves the Herdr detection target configured for a
+// custom command launch (built-in engine override or standalone TUI plugin):
+// explicit ov.DetectAs takes precedence, falling back to fallbackKind.
+func customCommandDetectKind(ov EngineLaunchOverride, fallbackKind string) string {
+	if detectAs := strings.TrimSpace(ov.DetectAs); detectAs != "" {
+		return detectAs
+	}
+	return strings.TrimSpace(fallbackKind)
+}
+
 // buildCustomCommandLine builds the POSIX shell command typed into a fresh Herdr
 // pane for a built-in engine override or custom TUI plugin.
 //
@@ -675,10 +776,7 @@ func buildCustomCommandLine(ov EngineLaunchOverride, defaultDetectAs string, col
 			tokens = append(tokens, k+"="+shellQuote(ov.Env[k]))
 		}
 	}
-	detectAs := strings.TrimSpace(ov.DetectAs)
-	if detectAs == "" {
-		detectAs = strings.TrimSpace(defaultDetectAs)
-	}
+	detectAs := customCommandDetectKind(ov, defaultDetectAs)
 	if !hasHerdrAgentEnv && detectAs != "" && !strings.EqualFold(detectAs, "none") {
 		tokens = append(tokens, "HERDR_AGENT="+shellQuote(detectAs))
 	}
@@ -734,10 +832,10 @@ func mergePluginEnv(base []string, layers ...map[string]string) []string {
 
 // ---------------------------------------------------------------- dynamic model discovery
 
-func parsePluginModelsJSON(raw []byte) (models []ModelOpt, defaultModel string, efforts []string, defaultEffort string) {
+func parsePluginModelsJSON(raw []byte) (models []ModelOpt, defaultModel string, efforts []string, defaultEffort string, win contextWindowSpec) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, "", nil, ""
+		return nil, "", nil, "", contextWindowSpec{}
 	}
 	extractList := func(items []AgentPluginModel) []ModelOpt {
 		out := make([]ModelOpt, 0, len(items))
@@ -751,7 +849,14 @@ func parsePluginModelsJSON(raw []byte) (models []ModelOpt, defaultModel string, 
 				continue
 			}
 			seen[id] = true
-			opt := ModelOpt{ID: id, Label: item.Label, Note: item.Note}
+			mw := sanitizeContextWindowSpec(item.ContextWindow, item.AutoCompactWindow)
+			opt := ModelOpt{
+				ID:                id,
+				Label:             item.Label,
+				Note:              item.Note,
+				ContextWindow:     mw.ContextWindow,
+				AutoCompactWindow: mw.AutoCompactWindow,
+			}
 			if item.Efforts != nil {
 				opt.Efforts = slices.Clone(item.Efforts)
 			}
@@ -762,17 +867,21 @@ func parsePluginModelsJSON(raw []byte) (models []ModelOpt, defaultModel string, 
 	if trimmed[0] == '[' {
 		var items []AgentPluginModel
 		if err := json.Unmarshal(trimmed, &items); err == nil {
-			return extractList(items), "", nil, ""
+			return extractList(items), "", nil, "", contextWindowSpec{}
 		}
-		return nil, "", nil, ""
+		return nil, "", nil, "", contextWindowSpec{}
 	}
 	if trimmed[0] == '{' {
 		var env struct {
-			Models        []AgentPluginModel `json:"models"`
-			Default       string             `json:"default"`
-			DefaultModel  string             `json:"default_model"`
-			Efforts       []string           `json:"efforts"`
-			DefaultEffort string             `json:"default_effort"`
+			Models                 []AgentPluginModel `json:"models"`
+			Default                string             `json:"default"`
+			DefaultModel           string             `json:"default_model"`
+			Efforts                []string           `json:"efforts"`
+			DefaultEffort          string             `json:"default_effort"`
+			ContextWindow          int                `json:"context_window"`
+			ContextWindowCamel     int                `json:"contextWindow"`
+			AutoCompactWindow      int                `json:"auto_compact_window"`
+			AutoCompactWindowCamel int                `json:"autoCompactWindow"`
 		}
 		if err := json.Unmarshal(trimmed, &env); err == nil {
 			def := strings.TrimSpace(orStr(env.Default, env.DefaultModel))
@@ -783,10 +892,14 @@ func parsePluginModelsJSON(raw []byte) (models []ModelOpt, defaultModel string, 
 			if !modelNameRe.MatchString(defEff) {
 				defEff = ""
 			}
-			return extractList(env.Models), def, env.Efforts, defEff
+			topWin := sanitizeContextWindowSpec(
+				firstPositive(env.ContextWindow, env.ContextWindowCamel),
+				firstPositive(env.AutoCompactWindow, env.AutoCompactWindowCamel),
+			)
+			return extractList(env.Models), def, env.Efforts, defEff, topWin
 		}
 	}
-	return nil, "", nil, ""
+	return nil, "", nil, "", contextWindowSpec{}
 }
 
 func (s *Server) pluginModels(ctx context.Context, info *ModelInfo, spec *AgentPluginSpec) {
@@ -796,6 +909,8 @@ func (s *Server) pluginModels(ctx context.Context, info *ModelInfo, spec *AgentP
 	info.Kind = spec.ID
 	info.Default = spec.DefaultModel
 	info.DefaultEffort = spec.DefaultEffort
+	info.ContextWindow = spec.ContextWindow
+	info.AutoCompactWindow = spec.AutoCompactWindow
 	if spec.supportsEffort() {
 		if len(spec.Efforts) > 0 {
 			info.Efforts = slices.Clone(spec.Efforts)
@@ -824,7 +939,7 @@ func (s *Server) pluginModels(ctx context.Context, info *ModelInfo, spec *AgentP
 			out, err := cmd.Output()
 			cancel()
 			if err == nil {
-				models, def, effs, defEff := parsePluginModelsJSON(out)
+				models, def, effs, defEff, dynWin := parsePluginModelsJSON(out)
 				if len(models) > 0 {
 					info.Models = models
 				}
@@ -837,6 +952,9 @@ func (s *Server) pluginModels(ctx context.Context, info *ModelInfo, spec *AgentP
 				if info.DefaultEffort == "" && defEff != "" {
 					info.DefaultEffort = defEff
 				}
+				mergedWin := dynWin.mergeFallback(sanitizeContextWindowSpec(info.ContextWindow, info.AutoCompactWindow))
+				info.ContextWindow = mergedWin.ContextWindow
+				info.AutoCompactWindow = mergedWin.AutoCompactWindow
 			}
 		}
 	}
@@ -845,7 +963,14 @@ func (s *Server) pluginModels(ctx context.Context, info *ModelInfo, spec *AgentP
 	if len(info.Models) == 0 && len(spec.Models) > 0 {
 		info.Models = make([]ModelOpt, 0, len(spec.Models))
 		for _, m := range spec.Models {
-			opt := ModelOpt{ID: m.ID, Label: m.Label, Note: m.Note}
+			mw := sanitizeContextWindowSpec(m.ContextWindow, m.AutoCompactWindow)
+			opt := ModelOpt{
+				ID:                m.ID,
+				Label:             m.Label,
+				Note:              m.Note,
+				ContextWindow:     mw.ContextWindow,
+				AutoCompactWindow: mw.AutoCompactWindow,
+			}
 			if m.Efforts != nil {
 				opt.Efforts = slices.Clone(m.Efforts)
 			}
@@ -1032,7 +1157,43 @@ func localPluginDirForHome(home string) string {
 	return collieDir()
 }
 
+type pluginAgentIDsCacheEntry struct {
+	ids        []string
+	at         time.Time
+	pluginsMod int64
+	agentsMod  int64
+}
+
+var localPluginIDsCache = struct {
+	mu sync.Mutex
+	by map[string]pluginAgentIDsCacheEntry
+}{by: map[string]pluginAgentIDsCacheEntry{}}
+
+func dirModNano(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.ModTime().UnixNano()
+}
+
 func localPluginAgentIDs(collieHome, home string) []string {
+	key := collieHome + "\x00" + home
+	now := time.Now()
+	pMod := dirModNano(filepath.Join(collieHome, "plugins"))
+	aMod := dirModNano(filepath.Join(collieHome, "agents"))
+
+	localPluginIDsCache.mu.Lock()
+	if ent, ok := localPluginIDsCache.by[key]; ok &&
+		now.Sub(ent.at) < 5*time.Second &&
+		ent.pluginsMod == pMod &&
+		ent.agentsMod == aMod {
+		out := slices.Clone(ent.ids)
+		localPluginIDsCache.mu.Unlock()
+		return out
+	}
+	localPluginIDsCache.mu.Unlock()
+
 	cat := DiscoverAgentPlugins(collieHome)
 	var out []string
 	for _, p := range cat.Plugins {
@@ -1043,6 +1204,14 @@ func localPluginAgentIDs(collieHome, home string) []string {
 			out = append(out, p.ID)
 		}
 	}
+	localPluginIDsCache.mu.Lock()
+	localPluginIDsCache.by[key] = pluginAgentIDsCacheEntry{
+		ids:        slices.Clone(out),
+		at:         now,
+		pluginsMod: pMod,
+		agentsMod:  aMod,
+	}
+	localPluginIDsCache.mu.Unlock()
 	return out
 }
 
@@ -1105,10 +1274,14 @@ func (s *Server) effectiveEngineOverride(canonKind string) (ov EngineLaunchOverr
 		s.sup.mu.Lock()
 		if raw, exists := s.sup.st.Settings.EngineOverrides[canonKind]; exists && strings.TrimSpace(raw.Command) != "" {
 			ov = EngineLaunchOverride{
-				Command:  raw.Command,
-				Args:     slices.Clone(raw.Args),
-				Env:      cloneStringMap(raw.Env),
-				DetectAs: raw.DetectAs,
+				Command:           raw.Command,
+				Args:              slices.Clone(raw.Args),
+				Env:               cloneStringMap(raw.Env),
+				DetectAs:          raw.DetectAs,
+				QuotaKind:         raw.QuotaKind,
+				ContextWindow:     raw.ContextWindow,
+				AutoCompactWindow: raw.AutoCompactWindow,
+				CacheTTL:          raw.CacheTTL,
 			}
 			s.sup.mu.Unlock()
 			return ov, "settings", true
@@ -1134,6 +1307,33 @@ func (s *Server) canonicalAgentKind(raw string) (canon string, plugin *AgentPlug
 	return "", nil, false
 }
 
+// routerDeclaredCacheTTL resolves an optional prompt-cache TTL declared in an
+// agent plugin manifest (`agent.cache_ttl`) or built-in engine launch override.
+// Returns 0 when no valid positive duration is declared.
+func (s *Server) routerDeclaredCacheTTL(routerKind string) time.Duration {
+	if s == nil {
+		return 0
+	}
+	canon, spec, ok := s.canonicalAgentKind(routerKind)
+	if ok && spec != nil {
+		if d, err := parseOptionalCacheTTL(spec.CacheTTL); err == nil && d > 0 {
+			return d
+		}
+	}
+	lookup := canon
+	if lookup == "" {
+		lookup = strings.ToLower(strings.TrimSpace(routerKind))
+	}
+	if lookup != "" {
+		if ov, _, hasOv := s.effectiveEngineOverride(lookup); hasOv {
+			if d, err := parseOptionalCacheTTL(ov.CacheTTL); err == nil && d > 0 {
+				return d
+			}
+		}
+	}
+	return 0
+}
+
 func (s *Server) isLocalACPPlugin(kind string) bool {
 	p := s.localStandalonePlugin(kind)
 	return p != nil && p.Protocol == "acp"
@@ -1150,24 +1350,28 @@ func (s *Server) pluginView(spec *AgentPluginSpec) AgentPluginView {
 		sort.Strings(envKeys)
 	}
 	return AgentPluginView{
-		ID:               spec.ID,
-		Label:            spec.Label,
-		Subtitle:         spec.Subtitle,
-		Description:      spec.Description,
-		Icon:             spec.Icon,
-		Protocol:         spec.Protocol,
-		Command:          spec.Command,
-		ResolvedBin:      resolved,
-		Installed:        resolved != "",
-		BuiltinOverride:  spec.BuiltinOverride,
-		DetectAs:         spec.DetectAs,
-		DefaultModel:     spec.DefaultModel,
-		DefaultEffort:    spec.DefaultEffort,
-		Efforts:          slices.Clone(spec.Efforts),
-		HasDynamicModels: len(spec.ModelsCommand) > 0,
-		ModelCount:       len(spec.Models),
-		EnvKeys:          envKeys,
-		SourceFile:       spec.SourceFile,
+		ID:                spec.ID,
+		Label:             spec.Label,
+		Subtitle:          spec.Subtitle,
+		Description:       spec.Description,
+		Icon:              spec.Icon,
+		Protocol:          spec.Protocol,
+		Command:           spec.Command,
+		ResolvedBin:       resolved,
+		Installed:         resolved != "",
+		BuiltinOverride:   spec.BuiltinOverride,
+		DetectAs:          spec.DetectAs,
+		QuotaKind:         spec.QuotaKind,
+		ContextWindow:     spec.ContextWindow,
+		AutoCompactWindow: spec.AutoCompactWindow,
+		CacheTTL:          spec.CacheTTL,
+		DefaultModel:      spec.DefaultModel,
+		DefaultEffort:     spec.DefaultEffort,
+		Efforts:           slices.Clone(spec.Efforts),
+		HasDynamicModels:  len(spec.ModelsCommand) > 0,
+		ModelCount:        len(spec.Models),
+		EnvKeys:           envKeys,
+		SourceFile:        spec.SourceFile,
 	}
 }
 

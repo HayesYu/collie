@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -21,7 +23,21 @@ import (
 	"time"
 )
 
-const pluginProxyMaxHTMLBytes = 16 << 20
+const (
+	pluginProxyMaxHTMLBytes = 16 << 20
+	pluginProxyMinGzipBytes = 256
+	pluginProxyGzipLevel    = gzip.DefaultCompression
+)
+
+var pluginProxyGzipWriterPool = sync.Pool{
+	New: func() any {
+		zw, err := gzip.NewWriterLevel(io.Discard, pluginProxyGzipLevel)
+		if err != nil {
+			return gzip.NewWriter(io.Discard)
+		}
+		return zw
+	},
+}
 
 type localPluginForbiddenError struct{ msg string }
 
@@ -188,7 +204,7 @@ func (m *LocalPluginManager) resolveWebProxyTarget(ctx context.Context, id strin
 	if it.permError != "" {
 		return nil, &localPluginForbiddenError{"plugin manifest permissions are unsafe"}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, localPluginStatusTimeout+2*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, effectiveStatusTimeout(&it.manifest)+2*time.Second)
 	defer cancel()
 	probe := m.probeOne(probeCtx, it, false)
 	webURL := m.effectiveWebURL(it, probe)
@@ -313,6 +329,10 @@ func (s *Server) pluginProxy(w http.ResponseWriter, r *http.Request) {
 	targetOrigin := target.Scheme + "://" + target.Host
 	authInfo, _ := r.Context().Value(pluginAuthContextKey{}).(pluginAuthInfo)
 	hubCookieName := s.cookieName()
+	clientAcceptsGzip := pluginClientAcceptsGzip(r)
+	clientIfNoneMatch := strings.Join(r.Header.Values("If-None-Match"), ", ")
+	clientHasRange := strings.TrimSpace(r.Header.Get("Range")) != "" || strings.TrimSpace(r.Header.Get("If-Range")) != ""
+	clientIsUpgrade := strings.TrimSpace(r.Header.Get("Upgrade")) != ""
 
 	// Allow same-origin Referer and self-framing inside the proxied plugin while
 	// preventing cross-origin leaks or third-party clickjacking.
@@ -351,7 +371,9 @@ func (s *Server) pluginProxy(w http.ResponseWriter, r *http.Request) {
 			}
 
 			pr.Out.Header.Set("X-Forwarded-Prefix", prefix)
-			// Request uncompressed payloads so text/html responses can be safely rewritten.
+			// Request uncompressed loopback payloads so text/html responses can be
+			// safely rewritten without unsupported upstream encodings; Hub compresses
+			// eligible egress responses on demand for clients accepting gzip.
 			pr.Out.Header.Set("Accept-Encoding", "identity")
 		},
 		ModifyResponse: func(resp *http.Response) error {
@@ -378,10 +400,23 @@ func (s *Server) pluginProxy(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Rewrite text/html root-relative paths and inject lightweight JS prefix shim.
-			if resp.Request != nil && resp.Request.Method != http.MethodHead && isHTMLContentType(resp.Header.Get("Content-Type")) {
-				if err := rewritePluginHTMLResponse(resp, prefix); err != nil {
+			if resp.Request != nil && isHTMLContentType(resp.Header.Get("Content-Type")) &&
+				resp.StatusCode >= 200 && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+				if resp.Request.Method == http.MethodHead {
+					// HEAD carries no body to rewrite; drop stale upstream ETag / Content-Length
+					// that would mismatch rewritten GET payloads.
+					resp.Header.Del("ETag")
+					resp.Header.Del("Content-Length")
+					resp.ContentLength = -1
+				} else if err := rewritePluginHTMLResponse(resp, prefix, clientIfNoneMatch); err != nil {
 					return err
 				}
+			}
+
+			// Advertise Vary: Accept-Encoding on responses eligible for egress gzip
+			// negotiation (including uncompressed replies and 304s carrying compressible types).
+			if shouldVaryPluginProxyAcceptEncoding(resp.StatusCode, resp.Header, resp.ContentLength) {
+				ensureVaryAcceptEncoding(resp.Header)
 			}
 			return nil
 		},
@@ -407,6 +442,20 @@ func (s *Server) pluginProxy(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
+	if clientAcceptsGzip && r.Method != http.MethodHead && !clientHasRange && !clientIsUpgrade {
+		gw := newPluginProxyGzipResponseWriter(w)
+		completed := false
+		defer func() {
+			if completed {
+				_ = gw.Close()
+			} else {
+				gw.Abort()
+			}
+		}()
+		rp.ServeHTTP(gw, r)
+		completed = true
+		return
+	}
 	rp.ServeHTTP(w, r)
 }
 
@@ -747,7 +796,7 @@ func isHTMLContentType(ct string) bool {
 	return err == nil && strings.EqualFold(mt, "text/html")
 }
 
-func rewritePluginHTMLResponse(resp *http.Response, prefix string) error {
+func rewritePluginHTMLResponse(resp *http.Response, prefix, clientIfNoneMatch string) error {
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	var reader io.Reader
 	var gzReader *gzip.Reader
@@ -798,13 +847,446 @@ func rewritePluginHTMLResponse(resp *http.Response, prefix string) error {
 	_ = resp.Body.Close()
 
 	rewritten := rewritePluginHTML(raw, prefix)
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Transfer-Encoding")
+	// Always clear stale upstream ETag since the HTML bytes changed after rewriting.
+	resp.Header.Del("ETag")
+
+	if resp.StatusCode == http.StatusOK && resp.Request != nil && resp.Request.Method == http.MethodGet &&
+		!hasCacheControlDirective(resp.Header.Values("Cache-Control"), "no-store") {
+		weakETag := computePluginHTMLWeakETag(rewritten)
+		resp.Header.Set("ETag", weakETag)
+		if matchesIfNoneMatch(clientIfNoneMatch, weakETag) {
+			resp.StatusCode = http.StatusNotModified
+			resp.Status = strconv.Itoa(http.StatusNotModified) + " " + http.StatusText(http.StatusNotModified)
+			resp.Body = http.NoBody
+			resp.ContentLength = 0
+			resp.Header.Del("Content-Length")
+			ensureVaryAcceptEncoding(resp.Header)
+			return nil
+		}
+	}
+
 	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
 	resp.ContentLength = int64(len(rewritten))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
-	resp.Header.Del("Content-Encoding")
-	resp.Header.Del("Transfer-Encoding")
-	resp.Header.Del("ETag")
 	return nil
+}
+
+func computePluginHTMLWeakETag(body []byte) string {
+	sum := sha256.Sum256(body)
+	return `W/"` + hex.EncodeToString(sum[:12]) + `"`
+}
+
+func stripWeakETagPrefix(tag string) string {
+	t := strings.TrimSpace(tag)
+	if strings.HasPrefix(t, "W/") {
+		return strings.TrimSpace(t[2:])
+	}
+	return t
+}
+
+// matchesIfNoneMatch evaluates an If-None-Match header against targetETag using
+// RFC 9110 Section 13.1.2 weak comparison.
+func matchesIfNoneMatch(inm, targetETag string) bool {
+	target := stripWeakETagPrefix(targetETag)
+	if target == "" {
+		return false
+	}
+	s := strings.TrimSpace(inm)
+	if s == "" {
+		return false
+	}
+	if s == "*" {
+		return true
+	}
+	for len(s) > 0 {
+		s = strings.TrimLeft(s, " \t,")
+		if s == "" {
+			break
+		}
+		if s[0] == '*' && (len(s) == 1 || s[1] == ',' || s[1] == ' ' || s[1] == '\t') {
+			return true
+		}
+		start := 0
+		if strings.HasPrefix(s, "W/") {
+			start = 2
+		}
+		if start >= len(s) || s[start] != '"' {
+			if idx := strings.IndexByte(s, ','); idx >= 0 {
+				s = s[idx+1:]
+				continue
+			}
+			break
+		}
+		end := strings.IndexByte(s[start+1:], '"')
+		if end < 0 {
+			break
+		}
+		opaque := s[start : start+1+end+1]
+		if opaque == target {
+			return true
+		}
+		s = s[start+1+end+1:]
+	}
+	return false
+}
+
+func pluginClientAcceptsGzip(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	vals := r.Header.Values("Accept-Encoding")
+	if len(vals) == 0 {
+		return false
+	}
+	for _, headerVal := range vals {
+		for _, part := range strings.Split(headerVal, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			tok, params, hasParams := strings.Cut(part, ";")
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok != "gzip" {
+				continue
+			}
+			if !hasParams {
+				return true
+			}
+			q := 1.0
+			for _, kv := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(kv, "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil {
+						q = 0
+					} else {
+						q = parsed
+					}
+				}
+			}
+			return q > 0
+		}
+	}
+	return false
+}
+
+func isPluginProxyCompressibleContentType(ct string) bool {
+	ct = strings.TrimSpace(ct)
+	if ct == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		base, _, _ := strings.Cut(ct, ";")
+		mt = strings.ToLower(strings.TrimSpace(base))
+	}
+	if mt == "" {
+		return false
+	}
+	switch mt {
+	case "text/event-stream",
+		"application/x-ndjson",
+		"application/ndjson",
+		"application/jsonl",
+		"application/json-seq",
+		"application/stream+json":
+		return false
+	}
+	if strings.HasPrefix(mt, "text/") {
+		return true
+	}
+	switch mt {
+	case "application/javascript",
+		"application/x-javascript",
+		"application/ecmascript",
+		"application/json",
+		"application/xml",
+		"application/wasm",
+		"image/svg+xml":
+		return true
+	}
+	if strings.HasPrefix(mt, "application/") && (strings.HasSuffix(mt, "+json") || strings.HasSuffix(mt, "+xml")) {
+		return true
+	}
+	return false
+}
+
+func hasNonIdentityContentEncoding(h http.Header) bool {
+	for _, v := range h.Values("Content-Encoding") {
+		for _, tok := range strings.Split(v, ",") {
+			t := strings.TrimSpace(tok)
+			if t != "" && !strings.EqualFold(t, "identity") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasCacheControlDirective(vals []string, directive string) bool {
+	for _, v := range vals {
+		for _, part := range strings.Split(v, ",") {
+			name, _, _ := strings.Cut(strings.TrimSpace(part), "=")
+			if strings.EqualFold(strings.TrimSpace(name), directive) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ensureVaryAcceptEncoding(h http.Header) {
+	existing := h.Values("Vary")
+	if len(existing) == 0 {
+		h.Set("Vary", "Accept-Encoding")
+		return
+	}
+	kept := make([]string, 0, len(existing)+1)
+	for _, v := range existing {
+		for _, tok := range strings.Split(v, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "" {
+				continue
+			}
+			if t == "*" || strings.EqualFold(t, "Accept-Encoding") {
+				return
+			}
+			kept = append(kept, t)
+		}
+	}
+	kept = append(kept, "Accept-Encoding")
+	h.Set("Vary", strings.Join(kept, ", "))
+}
+
+func isPluginProxyCompressibleStatus(code int) bool {
+	return code >= 200 &&
+		code != http.StatusNoContent &&
+		code != http.StatusPartialContent &&
+		code != http.StatusNotModified
+}
+
+func parseKnownContentLength(h http.Header) int64 {
+	cl := strings.TrimSpace(h.Get("Content-Length"))
+	if cl == "" {
+		return -1
+	}
+	n, err := strconv.ParseInt(cl, 10, 64)
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
+}
+
+func shouldCompressPluginResponse(code int, h http.Header) (bool, int64) {
+	if !isPluginProxyCompressibleStatus(code) {
+		return false, -1
+	}
+	if hasNonIdentityContentEncoding(h) {
+		return false, -1
+	}
+	if hasCacheControlDirective(h.Values("Cache-Control"), "no-transform") {
+		return false, -1
+	}
+	if strings.EqualFold(strings.TrimSpace(h.Get("X-Accel-Buffering")), "no") {
+		return false, -1
+	}
+	if !isPluginProxyCompressibleContentType(h.Get("Content-Type")) {
+		return false, -1
+	}
+	knownLen := parseKnownContentLength(h)
+	if knownLen >= 0 && knownLen < pluginProxyMinGzipBytes {
+		return false, knownLen
+	}
+	return true, knownLen
+}
+
+func shouldVaryPluginProxyAcceptEncoding(code int, h http.Header, contentLength int64) bool {
+	if code == http.StatusNotModified {
+		return !hasNonIdentityContentEncoding(h) &&
+			!hasCacheControlDirective(h.Values("Cache-Control"), "no-transform") &&
+			isPluginProxyCompressibleContentType(h.Get("Content-Type"))
+	}
+	ok, knownLen := shouldCompressPluginResponse(code, h)
+	if !ok {
+		return false
+	}
+	if knownLen < 0 && contentLength >= 0 && contentLength < pluginProxyMinGzipBytes {
+		return false
+	}
+	return true
+}
+
+type pluginProxyGzipState uint8
+
+const (
+	pluginProxyGzipPending pluginProxyGzipState = iota
+	pluginProxyGzipBuffering
+	pluginProxyGzipActive
+	pluginProxyGzipPassthrough
+)
+
+type pluginProxyGzipResponseWriter struct {
+	w      http.ResponseWriter
+	state  pluginProxyGzipState
+	status int
+	buf    []byte
+	zw     *gzip.Writer
+}
+
+func newPluginProxyGzipResponseWriter(w http.ResponseWriter) *pluginProxyGzipResponseWriter {
+	return &pluginProxyGzipResponseWriter{w: w}
+}
+
+func (g *pluginProxyGzipResponseWriter) Header() http.Header {
+	return g.w.Header()
+}
+
+func (g *pluginProxyGzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.w
+}
+
+func (g *pluginProxyGzipResponseWriter) WriteHeader(code int) {
+	if g.state != pluginProxyGzipPending {
+		return
+	}
+	if code >= 100 && code < 200 {
+		if code == http.StatusSwitchingProtocols {
+			g.state = pluginProxyGzipPassthrough
+		}
+		g.w.WriteHeader(code)
+		return
+	}
+	g.status = code
+	eligible, knownLen := shouldCompressPluginResponse(code, g.w.Header())
+	if !eligible {
+		g.state = pluginProxyGzipPassthrough
+		g.w.WriteHeader(code)
+		return
+	}
+	if knownLen >= pluginProxyMinGzipBytes {
+		g.startGzip()
+		return
+	}
+	// Unknown Content-Length: defer header commit until either enough bytes
+	// arrive for gzip or an early Flush/Close signals a small or streaming body.
+	g.state = pluginProxyGzipBuffering
+}
+
+func (g *pluginProxyGzipResponseWriter) startGzip() {
+	h := g.w.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Encoding", "gzip")
+	ensureVaryAcceptEncoding(h)
+	g.w.WriteHeader(g.status)
+	zw := pluginProxyGzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(g.w)
+	g.zw = zw
+	g.state = pluginProxyGzipActive
+}
+
+func (g *pluginProxyGzipResponseWriter) commitPassthrough() error {
+	buffered := g.buf
+	g.buf = nil
+	g.state = pluginProxyGzipPassthrough
+	g.w.WriteHeader(g.status)
+	if len(buffered) > 0 {
+		_, err := g.w.Write(buffered)
+		return err
+	}
+	return nil
+}
+
+func (g *pluginProxyGzipResponseWriter) Write(p []byte) (int, error) {
+	if g.state == pluginProxyGzipPending {
+		g.WriteHeader(http.StatusOK)
+	}
+	switch g.state {
+	case pluginProxyGzipPassthrough:
+		return g.w.Write(p)
+	case pluginProxyGzipActive:
+		return g.zw.Write(p)
+	case pluginProxyGzipBuffering:
+		if len(p) == 0 {
+			return 0, nil
+		}
+		if len(g.buf)+len(p) >= pluginProxyMinGzipBytes {
+			buffered := g.buf
+			g.buf = nil
+			g.startGzip()
+			if len(buffered) > 0 {
+				if _, err := g.zw.Write(buffered); err != nil {
+					return 0, err
+				}
+			}
+			return g.zw.Write(p)
+		}
+		g.buf = append(g.buf, p...)
+		return len(p), nil
+	default:
+		return g.w.Write(p)
+	}
+}
+
+func (g *pluginProxyGzipResponseWriter) Flush() {
+	switch g.state {
+	case pluginProxyGzipPassthrough:
+		if f, ok := g.w.(http.Flusher); ok {
+			f.Flush()
+		}
+	case pluginProxyGzipActive:
+		if g.zw != nil {
+			_ = g.zw.Flush()
+		}
+		if f, ok := g.w.(http.Flusher); ok {
+			f.Flush()
+		}
+	case pluginProxyGzipBuffering:
+		// ReverseProxy's maxLatencyWriter triggers an immediate initial Flush
+		// before the first body Read when FlushInterval < 0; wait until at least
+		// one chunk arrives so chunked compressible responses can still gzip.
+		if len(g.buf) == 0 {
+			return
+		}
+		_ = g.commitPassthrough()
+		if f, ok := g.w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+}
+
+func (g *pluginProxyGzipResponseWriter) Close() error {
+	switch g.state {
+	case pluginProxyGzipBuffering:
+		return g.commitPassthrough()
+	case pluginProxyGzipActive:
+		zw := g.zw
+		g.zw = nil
+		g.state = pluginProxyGzipPassthrough
+		if zw == nil {
+			return nil
+		}
+		err := zw.Close()
+		zw.Reset(io.Discard)
+		pluginProxyGzipWriterPool.Put(zw)
+		return err
+	default:
+		return nil
+	}
+}
+
+// Abort releases pooled resources without emitting a gzip trailer when
+// ReverseProxy aborts mid-stream (e.g. panic(http.ErrAbortHandler)).
+func (g *pluginProxyGzipResponseWriter) Abort() {
+	if g.zw != nil {
+		zw := g.zw
+		g.zw = nil
+		zw.Reset(io.Discard)
+		pluginProxyGzipWriterPool.Put(zw)
+	}
+	g.buf = nil
+	g.state = pluginProxyGzipPassthrough
 }
 
 type multiCloser []io.Closer

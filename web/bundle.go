@@ -2,7 +2,9 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -37,13 +39,17 @@ var AppJSFiles = []string{
 	"js/10-inbox-timers-settings.js",
 	"js/11-sessions-prefs-devices.js",
 	"js/12-agent-view.js",
+	"js/12a-stream-pacer.js",
 	"js/13-worker-timeline.js",
 	"js/14-files-lightbox.js",
 	"js/15-drawer-shell-sidebar-dock.js",
 	"js/16-notebook.js",
+	"js/16a-notebook-pins.js",
+	"js/16b-notebook-morph.js",
 	"js/17-thread-drawer.js",
 	"js/18-worker-drawer.js",
 	"js/19-markdown-visuals.js",
+	"js/19a-markdown-stream.js",
 	"js/20-input-menus-boot.js",
 }
 
@@ -61,7 +67,8 @@ var AppCSSFiles = []string{
 	"css/08-worker-timeline-cot.css",
 }
 
-// AssembleAppJS concatenates AppJSFiles from fsys inside AppJSHeader/AppJSFooter.
+// AssembleAppJS concatenates AppJSFiles from fsys inside AppJSHeader/AppJSFooter
+// verbatim, preserving comments and markers for source-level checks and demo builds.
 func AssembleAppJS(fsys fs.FS) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString(AppJSHeader)
@@ -74,6 +81,241 @@ func AssembleAppJS(fsys fs.FS) ([]byte, error) {
 	}
 	buf.WriteString(AppJSFooter)
 	return buf.Bytes(), nil
+}
+
+// AssembleServedAppJS concatenates AppJSFiles from fsys inside AppJSHeader/AppJSFooter
+// while stripping standalone full-line // comments and blank lines outside strings,
+// regexes, block comments, and template literals to cut HTTP transfer and JS parse cost.
+func AssembleServedAppJS(fsys fs.FS) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteString(AppJSHeader)
+	for _, name := range AppJSFiles {
+		part, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(stripJSCommentLines(part))
+	}
+	buf.WriteString(AppJSFooter)
+	return buf.Bytes(), nil
+}
+
+// stripJSCommentLines removes standalone full-line // comment lines (and
+// whitespace-only lines) outside template literals, block comments, and
+// multiline strings, tracking JS strings, regex literals, and nested ${...}
+// template expressions so literal content is never altered.
+func stripJSCommentLines(src []byte) []byte {
+	n := len(src)
+	out := make([]byte, 0, n)
+
+	// templateStack tracks nested `${ ... }` brace depths inside template literals.
+	// When len(templateStack) > 0 and top == 0, we are inside template body text.
+	// When top > 0, we are inside a `${ ... }` JS expression with `top` open `{`.
+	var tmplStack []int
+	inBlock := false
+	var inStr byte // '\'' or '"' for backslash-continued multiline strings
+	exprAllowed := true
+	var identBuf [16]byte
+
+	inTemplateBody := func() bool {
+		return len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] == 0
+	}
+	isIdentStart := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+	}
+	isIdentPart := func(c byte) bool {
+		return isIdentStart(c) || (c >= '0' && c <= '9')
+	}
+	isRegexKeyword := func(word []byte) bool {
+		switch string(word) {
+		case "return", "typeof", "void", "delete", "in", "instanceof", "new",
+			"throw", "case", "of", "yield", "await", "else", "do":
+			return true
+		}
+		return false
+	}
+
+	i := 0
+	for i < n {
+		lineStart := i
+		lineEnd := i
+		for lineEnd < n && src[lineEnd] != '\n' {
+			lineEnd++
+		}
+		nextLine := lineEnd
+		if nextLine < n && src[nextLine] == '\n' {
+			nextLine++
+		}
+
+		// Standalone comment line or whitespace-only line check when in normal JS state.
+		if !inBlock && inStr == 0 && !inTemplateBody() {
+			p := lineStart
+			for p < lineEnd && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r') {
+				p++
+			}
+			if p == lineEnd || (p+1 < lineEnd && src[p] == '/' && src[p+1] == '/') {
+				i = nextLine
+				continue
+			}
+		}
+
+		out = append(out, src[lineStart:nextLine]...)
+
+		// Advance lexer state across src[lineStart:nextLine].
+		j := lineStart
+		for j < nextLine {
+			c := src[j]
+			if inBlock {
+				if c == '*' && j+1 < nextLine && src[j+1] == '/' {
+					inBlock = false
+					j += 2
+					continue
+				}
+				j++
+				continue
+			}
+			if inStr != 0 {
+				if c == '\\' {
+					if j+1 < nextLine {
+						// Handle CRLF line continuation (\r\n) as one escaped newline.
+						if src[j+1] == '\r' && j+2 < nextLine && src[j+2] == '\n' {
+							j += 3
+						} else {
+							j += 2
+						}
+						continue
+					}
+					j++
+					continue
+				}
+				if c == inStr || c == '\n' {
+					inStr = 0
+					exprAllowed = false
+					j++
+					continue
+				}
+				j++
+				continue
+			}
+			if inTemplateBody() {
+				if c == '\\' {
+					j += 2
+					continue
+				}
+				if c == '`' {
+					tmplStack = tmplStack[:len(tmplStack)-1]
+					exprAllowed = false
+					j++
+					continue
+				}
+				if c == '$' && j+1 < nextLine && src[j+1] == '{' {
+					tmplStack[len(tmplStack)-1] = 1
+					exprAllowed = true
+					j += 2
+					continue
+				}
+				j++
+				continue
+			}
+
+			// Normal JS code state.
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				j++
+				continue
+			}
+			if c == '\'' || c == '"' {
+				inStr = c
+				j++
+				continue
+			}
+			if c == '`' {
+				tmplStack = append(tmplStack, 0)
+				j++
+				continue
+			}
+			if c == '/' && j+1 < nextLine {
+				nxt := src[j+1]
+				if nxt == '/' {
+					break // rest of line is inline comment
+				}
+				if nxt == '*' {
+					inBlock = true
+					j += 2
+					continue
+				}
+				if exprAllowed {
+					// Scan single-line regex literal /.../[flags].
+					j++
+					inClass := false
+					for j < nextLine && src[j] != '\n' {
+						rc := src[j]
+						if rc == '\\' {
+							j += 2
+							continue
+						}
+						if rc == '[' {
+							inClass = true
+						} else if rc == ']' {
+							inClass = false
+						} else if rc == '/' && !inClass {
+							j++
+							break
+						}
+						j++
+					}
+					exprAllowed = false
+					continue
+				}
+			}
+			if c == '{' {
+				if len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] > 0 {
+					tmplStack[len(tmplStack)-1]++
+				}
+				exprAllowed = true
+				j++
+				continue
+			}
+			if c == '}' {
+				if len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] > 0 {
+					tmplStack[len(tmplStack)-1]--
+					j++
+					continue
+				}
+				exprAllowed = true
+				j++
+				continue
+			}
+			if isIdentStart(c) {
+				start := j
+				for j < nextLine && isIdentPart(src[j]) {
+					j++
+				}
+				wlen := j - start
+				if wlen <= len(identBuf) {
+					copy(identBuf[:wlen], src[start:j])
+					exprAllowed = isRegexKeyword(identBuf[:wlen])
+				} else {
+					exprAllowed = false
+				}
+				continue
+			}
+			if (c >= '0' && c <= '9') || c == ')' || c == ']' {
+				exprAllowed = false
+				j++
+				continue
+			}
+			// Punctuators/operators after which a regex literal can start.
+			switch c {
+			case '(', '[', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>':
+				exprAllowed = true
+			case '.':
+				exprAllowed = false
+			}
+			j++
+		}
+		i = nextLine
+	}
+	return out
 }
 
 // AssembleAppCSS concatenates AppCSSFiles from fsys in cascade order.
@@ -91,7 +333,7 @@ func AssembleAppCSS(fsys fs.FS) ([]byte, error) {
 
 // AppJS returns the assembled embedded /app.js bytes.
 func AppJS() []byte {
-	b, err := FS.ReadFile("app.js")
+	b, err := AssembleAppJS(rawFS)
 	if err != nil {
 		panic("web: assemble embedded app.js: " + err.Error())
 	}
@@ -107,8 +349,53 @@ func AppCSS() []byte {
 	return b
 }
 
-// BundleFS wraps an embedded web filesystem and exposes virtual app.js and
-// app.css files assembled lazily in memory from web/js/*.js and web/css/*.css.
+// versionedIndexAssets lists root-relative static assets referenced from
+// index.html that receive content-hash ?v=<hash> query tags in the embedded
+// BundleFS so browsers can cache them with Cache-Control: immutable across
+// revisits while picking up upgrades instantaneously via index.html.
+var versionedIndexAssets = []string{
+	"icon.svg",
+	"manifest.webmanifest",
+	"app.css",
+	"quota.css",
+	"i18n.js",
+	"cache.js",
+	"quota.js",
+	"app.js",
+}
+
+// AssetContentHash returns the deterministic 16-hex SHA-256 prefix matching
+// Server.static()'s ETag token.
+func AssetContentHash(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:8])
+}
+
+// AssetBuildHash returns a compact 8-hex build fingerprint derived from the
+// versioned first-screen assets in fsys so index.html can append one shared
+// ?v=<hash> token across static assets with minimal gzip overhead.
+func AssetBuildHash(fsys fs.FS) string {
+	h := sha256.New()
+	anyAsset := false
+	for _, asset := range versionedIndexAssets {
+		data, err := fs.ReadFile(fsys, asset)
+		if err != nil {
+			continue
+		}
+		anyAsset = true
+		h.Write([]byte(asset))
+		h.Write([]byte{0})
+		h.Write(data)
+		h.Write([]byte{0})
+	}
+	if !anyAsset {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil)[:4])
+}
+
+// BundleFS wraps an embedded web filesystem and exposes virtual app.js,
+// app.css, and content-hashed index.html files assembled lazily in memory.
 type BundleFS struct {
 	raw embed.FS
 
@@ -119,6 +406,10 @@ type BundleFS struct {
 	cssOnce  sync.Once
 	cssBytes []byte
 	cssErr   error
+
+	htmlOnce  sync.Once
+	htmlBytes []byte
+	htmlErr   error
 }
 
 var (
@@ -132,11 +423,31 @@ func newBundleFS(raw embed.FS) *BundleFS {
 	return &BundleFS{raw: raw}
 }
 
+func (b *BundleFS) buildVersionedIndexHTML() ([]byte, error) {
+	raw, err := b.raw.ReadFile("index.html")
+	if err != nil {
+		return nil, err
+	}
+	h := AssetBuildHash(b)
+	if h == "" {
+		return raw, nil
+	}
+	out := raw
+	for _, asset := range versionedIndexAssets {
+		for _, attr := range []string{`href="/`, `src="/`} {
+			oldTok := []byte(attr + asset + `"`)
+			newTok := []byte(attr + asset + "?v=" + h + `"`)
+			out = bytes.ReplaceAll(out, oldTok, newTok)
+		}
+	}
+	return out, nil
+}
+
 func (b *BundleFS) loadVirtual(name string) ([]byte, bool, error) {
 	switch name {
 	case "app.js":
 		b.jsOnce.Do(func() {
-			b.jsBytes, b.jsErr = AssembleAppJS(b.raw)
+			b.jsBytes, b.jsErr = AssembleServedAppJS(b.raw)
 		})
 		return b.jsBytes, true, b.jsErr
 	case "app.css":
@@ -144,6 +455,11 @@ func (b *BundleFS) loadVirtual(name string) ([]byte, bool, error) {
 			b.cssBytes, b.cssErr = AssembleAppCSS(b.raw)
 		})
 		return b.cssBytes, true, b.cssErr
+	case "index.html":
+		b.htmlOnce.Do(func() {
+			b.htmlBytes, b.htmlErr = b.buildVersionedIndexHTML()
+		})
+		return b.htmlBytes, true, b.htmlErr
 	default:
 		return nil, false, nil
 	}
@@ -219,6 +535,15 @@ func (b *BundleFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	merged := make([]fs.DirEntry, 0, len(entries)+2)
 	has := map[string]bool{}
 	for _, e := range entries {
+		if e.Name() == "index.html" {
+			data, _, err := b.loadVirtual("index.html")
+			if err != nil {
+				return nil, err
+			}
+			merged = append(merged, bundleFileInfo{name: "index.html", size: int64(len(data))})
+			has["index.html"] = true
+			continue
+		}
 		merged = append(merged, e)
 		has[e.Name()] = true
 	}

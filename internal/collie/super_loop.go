@@ -117,16 +117,27 @@ func (sp *Super) liveAgentsWithStatus(ctx context.Context) (map[string]liveAgent
 }
 
 func (sp *Super) liveSnapshot(ctx context.Context) (map[string]liveAgent, map[string]liveAgent, map[string]bool, bool) {
+	live, byPane, _, answered, ok := sp.liveSnapshotWithRouters(ctx)
+	return live, byPane, answered, ok
+}
+
+func (sp *Super) liveSnapshotWithRouters(ctx context.Context) (map[string]liveAgent, map[string]liveAgent, []liveAgent, map[string]bool, bool) {
 	if sp.s == nil || sp.s.herdr == nil {
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, false
 	}
 	list, answered, err := sp.s.herdr.AgentsWithStatus(ctx)
 	if err != nil {
-		return nil, nil, answered, false
+		return nil, nil, nil, answered, false
 	}
+	m, byPane, routerCandidates := sp.liveAgentsFromList(ctx, list)
+	return m, byPane, routerCandidates, answered, true
+}
+
+func (sp *Super) liveAgentsFromList(ctx context.Context, list []Agent) (map[string]liveAgent, map[string]liveAgent, []liveAgent) {
 	sp.s.recordLiveHerdrSessions(list)
 	m := map[string]liveAgent{}
 	byPane := map[string]liveAgent{}
+	var routerCandidates []liveAgent
 	var byMachine map[string]map[string]paneSession
 	for _, a := range list {
 		name := ""
@@ -198,19 +209,257 @@ func (sp *Super) liveSnapshot(ctx context.Context) (map[string]liveAgent, map[st
 				}
 			}
 		}
-		m[name] = la
+		if name == routerName {
+			routerCandidates = append(routerCandidates, la)
+		} else {
+			m[name] = la
+		}
 		if a.PaneID != "" {
 			byPane[a.PaneID] = la
 		}
 	}
-	return m, byPane, answered, true
+	if len(routerCandidates) == 1 {
+		m[routerName] = routerCandidates[0]
+	} else if len(routerCandidates) > 1 {
+		winner, _ := sp.partitionRouterCandidates(routerCandidates)
+		if winner.Pane != "" {
+			m[routerName] = winner
+			sp.s.herdr.Remember(winner.Pane, routerName)
+		}
+	}
+	return m, byPane, routerCandidates
+}
+
+// partitionRouterCandidates selects the canonical router winner among multiple
+// local router panes, demoting already-handed-over and stale handover panes so
+// duplicate router panes never hijack routing. Must be called WITHOUT sp.mu.
+func (sp *Super) partitionRouterCandidates(candidates []liveAgent) (winner liveAgent, obsolete []liveAgent) {
+	if len(candidates) == 0 {
+		return liveAgent{}, nil
+	}
+	ended := make([]bool, len(candidates))
+	for i, c := range candidates {
+		if c.Session != "" && sp.isEndedRouterSession(c.Kind, c.Session) {
+			ended[i] = true
+		}
+	}
+
+	sp.mu.Lock()
+	var hCopy *handover
+	if sp.handover != nil {
+		cp := *sp.handover
+		hCopy = &cp
+	}
+	var canonCopy *routerCanonicalState
+	if c := sp.routerCanonicalLocked(); c != nil {
+		cp := *c
+		canonCopy = &cp
+	}
+	verified := make(map[string]bool, len(sp.bypassVerified))
+	for k, v := range sp.bypassVerified {
+		verified[k] = v
+	}
+	sp.mu.Unlock()
+
+	if hCopy == nil {
+		if hm, ok := sp.loadActiveHandover(); ok {
+			hCopy = &handover{
+				at:      hm.At,
+				kind:    hm.Kind,
+				session: hm.Session,
+				pane:    hm.Pane,
+				pct:     hm.Pct,
+				worked:  hm.Worked,
+			}
+		}
+	}
+
+	bestIdx := -1
+	bestScore := -1
+	for i, c := range candidates {
+		if ended[i] {
+			continue
+		}
+		score := 1000
+		if hCopy == nil || !hCopy.matchesPaneOrSession(c.Pane, c.Kind, c.Session) {
+			score += 500
+		}
+		if canonCopy != nil {
+			if canonCopy.PaneID != "" && c.Pane == canonCopy.PaneID {
+				score += 200
+			}
+			if canonCopy.Session != "" && c.Session != "" && c.Session == canonCopy.Session {
+				score += 150
+			}
+		}
+		if verified[c.Pane] {
+			score += 80
+		}
+		if c.Ready {
+			score += 20
+		}
+		if c.Status != "" && c.Status != "unknown" {
+			score += 10
+		}
+		score += i
+		if score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+
+	if bestIdx >= 0 {
+		winner = candidates[bestIdx]
+	}
+	for i, c := range candidates {
+		if i == bestIdx {
+			continue
+		}
+		obsolete = append(obsolete, c)
+	}
+	return winner, obsolete
+}
+
+// reconcileRouterHandoverAndDuplicates resolves duplicate local router panes,
+// cleans up obsolete handover markers across Hub restarts, and keeps persisted
+// canonical router state aligned with the active healthy router.
+func (sp *Super) reconcileRouterHandoverAndDuplicates(ctx context.Context, live map[string]liveAgent, routerCandidates []liveAgent, localOK bool, now time.Time) {
+	if sp == nil || !localOK {
+		return
+	}
+	if len(routerCandidates) > 1 {
+		winner, obsolete := sp.partitionRouterCandidates(routerCandidates)
+		if winner.Pane != "" {
+			live[routerName] = winner
+			if sp.s != nil && sp.s.herdr != nil {
+				sp.s.herdr.Remember(winner.Pane, routerName)
+			}
+		} else {
+			delete(live, routerName)
+		}
+		for _, dup := range obsolete {
+			if dup.Pane == "" || dup.Pane == winner.Pane {
+				continue
+			}
+			sp.closeRouterPaneOnly(ctx, dup.Pane, winner.Pane)
+			log.Printf("router dedup: retired obsolete duplicate router pane=%s session=%s (canonical pane=%s session=%s)", dup.Pane, dup.Session, winner.Pane, winner.Session)
+		}
+	}
+
+	sp.mu.Lock()
+	var hCopy *handover
+	if sp.handover != nil {
+		cp := *sp.handover
+		hCopy = &cp
+	}
+	launching := sp.routerLaunching
+	dreaming := sp.dream != nil
+	fresh := sp.routerFresh
+	var canonCopy *routerCanonicalState
+	if c := sp.routerCanonicalLocked(); c != nil {
+		cp := *c
+		canonCopy = &cp
+	}
+	sp.mu.Unlock()
+
+	// Pick up a persisted active_handover marker if present in SQLite (e.g. after Hub restart).
+	if hCopy == nil {
+		if hm, ok := sp.loadActiveHandover(); ok {
+			restored := &handover{
+				at:      hm.At,
+				kind:    hm.Kind,
+				session: hm.Session,
+				pane:    hm.Pane,
+				pct:     hm.Pct,
+				worked:  hm.Worked,
+			}
+			if ra, alive := live[routerName]; alive && !restored.matchesPaneOrSession(ra.Pane, ra.Kind, ra.Session) && !sp.isEndedRouterSession(ra.Kind, ra.Session) {
+				sp.retireSupersededHandover(ctx, restored, ra, now)
+				return
+			}
+			sp.mu.Lock()
+			if sp.handover == nil {
+				sp.handover = restored
+			}
+			cp := *sp.handover
+			hCopy = &cp
+			sp.mu.Unlock()
+		}
+	}
+
+	ra, alive := live[routerName]
+	if hCopy != nil {
+		if alive {
+			if !hCopy.matchesPaneOrSession(ra.Pane, ra.Kind, ra.Session) &&
+				((hCopy.pane != "" && ra.Pane != "" && ra.Pane != hCopy.pane) || (hCopy.session != "" && ra.Session != "" && ra.Session != hCopy.session)) &&
+				!sp.isEndedRouterSession(ra.Kind, ra.Session) {
+				sp.retireSupersededHandover(ctx, hCopy, ra, now)
+			}
+		} else if !launching && !dreaming {
+			// The old router pane undergoing handover is already gone (e.g. closed
+			// during a Hub restart): archive its session and clear the handover guard
+			// so a fresh canonical router can launch cleanly without wedging.
+			if hCopy.session != "" && sp.s != nil && !sp.isEndedRouterSession(hCopy.kind, hCopy.session) {
+				endedAt := now
+				if endedAt.IsZero() {
+					endedAt = time.Now()
+				}
+				hAt := hCopy.at
+				if hAt.IsZero() {
+					hAt = endedAt
+				}
+				sp.s.remember(&Ended{
+					Kind:    hCopy.kind,
+					Cwd:     sp.routerDir(),
+					Name:    routerName,
+					Session: hCopy.session,
+					Ended:   endedAt,
+					Title:   "Collie · 交接前的会话（" + hAt.Format("01-02 15:04") + "）",
+				})
+			}
+			if hCopy.pane != "" {
+				sp.closeRouterPaneOnly(ctx, hCopy.pane, "")
+			}
+			sp.mu.Lock()
+			if sp.handover != nil && sp.handover.matchesPaneOrSession(hCopy.pane, hCopy.kind, hCopy.session) {
+				sp.handover = nil
+			}
+			sp.routerUsage = ctxUsage{}
+			sp.routerPrevUnflushed = nil
+			sp.resetRouterBaselineLocked(true)
+			sp.routerLaunchAt = time.Time{}
+			sp.mu.Unlock()
+			sp.clearActiveHandover()
+			log.Printf("handover: cleared orphaned handover for gone pane=%s session=%s", hCopy.pane, hCopy.session)
+		}
+		return
+	}
+
+	if alive && !fresh && ra.Session != "" && sp.isEndedRouterSession(ra.Kind, ra.Session) && canonCopy != nil &&
+		((canonCopy.Session != "" && canonCopy.Session != ra.Session) || (canonCopy.PaneID != "" && canonCopy.PaneID != ra.Pane)) {
+		// An already-handed-over router pane superseded by a newer canonical router
+		// reappeared alone (e.g. herdr restored an old pane after restart): retire it
+		// so a fresh canonical session starts instead of resurrecting the old one.
+		sp.closeRouterPaneOnly(ctx, ra.Pane, "")
+		delete(live, routerName)
+		log.Printf("router recovery: retired superseded ended router pane=%s session=%s (canonical pane=%s session=%s)", ra.Pane, ra.Session, canonCopy.PaneID, canonCopy.Session)
+		return
+	}
+
+	if alive && !launching {
+		sp.mu.Lock()
+		if !sp.routerLaunching && sp.handover == nil {
+			sp.observeCanonicalRouterLocked(ra, now)
+		}
+		sp.mu.Unlock()
+	}
 }
 
 func (sp *Super) tick(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	snapAt := sp.now()
-	live, liveByPane, answered, ok := sp.liveSnapshot(ctx)
+	live, liveByPane, routerCandidates, answered, ok := sp.liveSnapshotWithRouters(ctx)
 	if !ok {
 		sp.mu.Lock()
 		sp.herdrWasDown = true
@@ -219,6 +468,7 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	now := sp.now()
 	localOK := answered[""]
+	sp.reconcileRouterHandoverAndDuplicates(ctx, live, routerCandidates, localOK, now)
 
 	type finished struct {
 		w             *Worker
@@ -264,6 +514,7 @@ func (sp *Super) tick(parent context.Context) {
 	} else if sp.herdrWasDown {
 		sp.herdrWasDown = false
 		sp.routerLaunchAt = time.Time{} // allow immediate router recovery after herdr restarts
+		sp.bypassVerified = nil         // re-verify live bypass/model flags on panes herdr restored
 		herdrRecovered = true
 		log.Printf("super: local herdr reconnected")
 	}
@@ -341,6 +592,9 @@ func (sp *Super) tick(parent context.Context) {
 			}
 		}
 		if !alive {
+			if sp.bypassRelaunching[w.Name] {
+				continue
+			}
 			if w.Status != "starting" && w.Status != "failed" {
 				readyAt := sp.workerReadyAt[w.Name]
 				// Causality guard: if this live snapshot started before the worker
@@ -581,6 +835,13 @@ func (sp *Super) tick(parent context.Context) {
 			if a.Status == "idle" || a.Status == "done" {
 				t := now
 				w.IdleSince = &t
+				if a.Status == "done" {
+					turnAt := sp.workerTurnAt[w.Name]
+					base, hasBase := sp.workerBaseline[w.Name]
+					if !(hasBase && base.resumed && base.deliveredAt.IsZero()) && !sp.workerReportedSinceLocked(w, turnAt, now) {
+						fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, errorOnly: true})
+					}
+				}
 			} else {
 				w.IdleSince = nil
 			}
@@ -629,7 +890,7 @@ func (sp *Super) tick(parent context.Context) {
 						fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, errorOnly: true})
 					}
 				}
-				if ack, ok := sp.workerPendingAck[w.Name]; ok && !paused && !a.LaunchPending && (a.Ready || a.Kind != "codex") {
+				if ack, ok := sp.workerPendingAck[w.Name]; ok && !paused && sp.agentReadyForAckLocked(w.Name, a) {
 					if sp.workerReportedSinceLocked(w, ack.deliveredAt, now) {
 						delete(sp.workerPendingAck, w.Name)
 					} else if now.Sub(ack.deliveredAt) >= sp.ackDelay() {
@@ -759,6 +1020,13 @@ func (sp *Super) tick(parent context.Context) {
 		sp.ensureRouter(ctx)
 	}
 
+	if !askPermissions && !sp.handingOver() && !sp.dreaming() && !sp.isHubUpdating() {
+		if sp.reconcileLiveBypassFlags(ctx, live, localOK, now) {
+			delete(live, routerName)
+			routerAlive = false
+		}
+	}
+
 	routerStale := sp.detectRouterStaleWorking(ctx, live, now)
 	routerAckActed := sp.verifyRouterPendingAck(ctx, live, routerStale, now)
 
@@ -816,7 +1084,7 @@ func (sp *Super) tick(parent context.Context) {
 		// questions arrive now rather than after the current step. Collie's
 		// other events (reports, timers) batch up while it works; the human's
 		// own messages don't wait.
-		if a.Kind == "" || a.Status == "blocked" || a.LaunchPending || (!a.Ready && (a.Status == "unknown" || a.Kind == "codex")) {
+		if !sp.agentReadyForDelivery(ctx, target, a) {
 			continue
 		}
 		retrying := false
@@ -850,7 +1118,6 @@ func (sp *Super) tick(parent context.Context) {
 	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle" || routerStale) {
 		sp.routerSettled(ctx, a.Pane)
 	}
-	sp.refreshRouterActivity(ctx, live, routerStale, now)
 	sp.checkHandoverAt(ctx, live, len(deliveries[routerName]) > 0, now)
 	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0, routerStale)
 	sp.checkRoutines(ctx, live, len(deliveries[routerName]) > 0)
@@ -858,6 +1125,342 @@ func (sp *Super) tick(parent context.Context) {
 	// 5. Watchdog & lossless worker hibernation GC.
 	sp.watchdogAt(ctx, live, routerAlive, routerStale, now)
 	sp.maybeRunWorkerGC(parent, live, answered, now)
+}
+
+// reconcileLiveBypassFlags inspects unverified native CLI (agy/claude/codex)
+// router and worker panes in bypass mode via herdr's pane.process_info.
+// When herdr restarted and restored a bare resume command (such as
+// `agy --conversation <id>`) without bypass/model flags, idle panes are
+// losslessly relaunched with full flags immediately while active panes are
+// flagged to self-heal as soon as their current turn settles.
+// Returns true if the router pane was relaunched during this tick.
+func (sp *Super) reconcileLiveBypassFlags(ctx context.Context, live map[string]liveAgent, localOK bool, now time.Time) bool {
+	if sp == nil || sp.s == nil || sp.s.herdr == nil {
+		return false
+	}
+	type target struct {
+		isRouter    bool
+		name        string
+		pane        string
+		kind        string
+		status      string
+		session     string
+		wantModel   string
+		needsHeal   bool
+		canRelaunch bool
+	}
+	var checkList []target
+
+	sp.mu.Lock()
+	eff := sp.effectiveRouterSettingsLocked()
+	if eff.AskPermissions {
+		sp.mu.Unlock()
+		return false
+	}
+	if ra, ok := live[routerName]; ok && localOK && ra.Pane != "" && !sp.routerLaunching && !ra.LaunchPending {
+		if sp.routerNeedsBypassRelaunch && sp.routerBypassPane != "" && sp.routerBypassPane != ra.Pane {
+			// A newer router pane already replaced the pane that needed bypass self-heal.
+			sp.routerNeedsBypassRelaunch = false
+			sp.routerBypassPane = ""
+			sp.routerBypassSession = ""
+		}
+		rk := kinds[ra.Kind]
+		if rk == "" {
+			rk = kinds[eff.RouterKind]
+		}
+		needsHeal := sp.routerNeedsBypassRelaunch && (sp.routerBypassPane == "" || sp.routerBypassPane == ra.Pane)
+		if isStandaloneCustomKind(eff.RouterKind) {
+			// Standalone plugin router is managed by its plugin manifest rather than native CLI relaunch.
+		} else if isNativeBypassCheckedKind(rk) && (needsHeal || !sp.bypassVerified[ra.Pane]) {
+			idle := (ra.Status == "idle" || ra.Status == "done") && sp.routerAskedAt.IsZero() && !sp.routerRetrying
+			sess := strings.TrimSpace(ra.Session)
+			if sess == "" && needsHeal && sp.routerBypassSession != "" {
+				sess = sp.routerBypassSession
+			}
+			checkList = append(checkList, target{
+				isRouter:    true,
+				name:        routerName,
+				pane:        ra.Pane,
+				kind:        rk,
+				status:      ra.Status,
+				session:     sess,
+				wantModel:   strings.TrimSpace(eff.RouterModel),
+				needsHeal:   needsHeal,
+				canRelaunch: idle,
+			})
+		}
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || w.Hibernating || w.Stopped || w.PaneID == "" || sp.bypassRelaunching[w.Name] {
+			continue
+		}
+		a, alive := live[w.Name]
+		if !alive || a.Pane == "" || a.LaunchPending {
+			continue
+		}
+		if isStandaloneCustomKind(w.Kind) {
+			continue
+		}
+		wk := kinds[a.Kind]
+		if wk == "" {
+			wk = kinds[w.Kind]
+		}
+		if !isNativeBypassCheckedKind(wk) {
+			continue
+		}
+		needs := sp.workerNeedsBypassRelaunch[w.Name]
+		if !needs && sp.bypassVerified[a.Pane] {
+			continue
+		}
+		sess := strings.TrimSpace(a.Session)
+		if sess == "" {
+			sess = strings.TrimSpace(w.Session)
+		}
+		idle := (a.Status == "idle" || a.Status == "done") && (w.Status == "idle" || w.Status == "done") && sess != ""
+		checkList = append(checkList, target{
+			name:        w.Name,
+			pane:        a.Pane,
+			kind:        wk,
+			status:      a.Status,
+			session:     sess,
+			needsHeal:   needs,
+			canRelaunch: idle,
+		})
+	}
+	sp.mu.Unlock()
+
+	routerRelaunched := false
+	for _, c := range checkList {
+		drifted := c.needsHeal
+		if !drifted {
+			pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+			pi, err := sp.s.herdr.ProcessInfo(pctx, c.pane)
+			pcancel()
+			if err != nil {
+				continue
+			}
+			var matched *PaneProcess
+			for i := range pi.ForegroundProcesses {
+				if matchesNativeAgentProcess(c.kind, pi.ForegroundProcesses[i]) {
+					matched = &pi.ForegroundProcesses[i]
+					break
+				}
+			}
+			if matched == nil {
+				continue
+			}
+			argv := processArgv(*matched)
+			if len(argv) == 0 {
+				continue
+			}
+			if c.session == "" {
+				c.session = explicitSessionArg(c.kind, argv)
+			}
+			drifted = liveArgvMissingBypass(c.kind, argv)
+			if !drifted && c.isRouter {
+				drifted = liveArgvBareRestoreMissingModel(c.kind, c.wantModel, argv)
+			}
+			if !drifted {
+				sp.mu.Lock()
+				if sp.bypassVerified == nil {
+					sp.bypassVerified = map[string]bool{}
+				}
+				sp.bypassVerified[c.pane] = true
+				sp.mu.Unlock()
+				continue
+			}
+			log.Printf("bypass self-heal: detected stripped launch flags on %s (%s, pane=%s, status=%s, argv=%q)", c.name, c.kind, c.pane, c.status, strings.Join(argv, " "))
+		}
+		if c.isRouter {
+			if c.canRelaunch {
+				relaunched, retired, keep := sp.relaunchRouterWithFlagsResult(ctx, c.pane, c.kind, c.session)
+				if relaunched || (retired && (keep == "" || live[routerName].Pane == c.pane)) {
+					routerRelaunched = true
+				}
+			} else {
+				if obsolete, reason, keep := sp.checkRouterSessionObsolete(ctx, c.pane, c.kind, c.session); obsolete {
+					log.Printf("bypass self-heal: skipped deferring obsolete router (%s): pane=%s session=%s keep=%s", reason, c.pane, c.session, keep)
+					sp.clearRouterBypassState(c.pane)
+					continue
+				}
+				sp.mu.Lock()
+				sp.routerNeedsBypassRelaunch = true
+				sp.routerBypassPane = c.pane
+				sp.routerBypassSession = c.session
+				sp.mu.Unlock()
+			}
+		} else {
+			if c.canRelaunch {
+				sp.relaunchWorkerWithBypass(ctx, c.name, c.pane, c.kind, c.session)
+			} else {
+				sp.mu.Lock()
+				if sp.workerNeedsBypassRelaunch == nil {
+					sp.workerNeedsBypassRelaunch = map[string]bool{}
+				}
+				sp.workerNeedsBypassRelaunch[c.name] = true
+				sp.mu.Unlock()
+			}
+		}
+	}
+	return routerRelaunched
+}
+
+// isStandaloneCustomKind reports whether rawKind names a non-built-in
+// standalone agent plugin (e.g. a derived custom TUI plugin with detect_as="codex").
+func isStandaloneCustomKind(rawKind string) bool {
+	k := strings.ToLower(strings.TrimSpace(rawKind))
+	if k == "" {
+		return false
+	}
+	_, builtin := kinds[k]
+	return !builtin
+}
+
+// isCustomCodexTargetLocked reports whether target (router or worker) runs
+// Codex through a custom TUI plugin or built-in engine command override rather
+// than Herdr's native `agent.start --kind codex` path. Caller holds sp.mu.
+func (sp *Super) isCustomCodexTargetLocked(target string, a liveAgent) (custom bool, needLocalOverrideCheck bool) {
+	if sp == nil {
+		return false, false
+	}
+	if sp.s != nil && sp.s.isCustomCommandPane(a.Pane) {
+		return true, false
+	}
+	if target == routerName {
+		rk := strings.ToLower(strings.TrimSpace(sp.effectiveRouterSettingsLocked().RouterKind))
+		if isStandaloneCustomKind(rk) {
+			return true, false
+		}
+		if kinds[rk] == "codex" {
+			if ov, ok := sp.st.Settings.EngineOverrides["codex"]; ok && strings.TrimSpace(ov.Command) != "" {
+				return true, false
+			}
+			return false, true
+		}
+		return false, false
+	}
+	if w := sp.st.Workers[target]; w != nil {
+		if sp.s != nil && sp.s.isCustomCommandPane(w.PaneID) {
+			return true, false
+		}
+		if isStandaloneCustomKind(w.Kind) {
+			return true, false
+		}
+		if kinds[strings.ToLower(strings.TrimSpace(w.Kind))] == "codex" {
+			if ov, ok := sp.st.Settings.EngineOverrides["codex"]; ok && strings.TrimSpace(ov.Command) != "" {
+				return true, false
+			}
+			if w.Machine == "" && machineOf(firstNonEmpty(a.Pane, w.PaneID)) == "" {
+				return false, true
+			}
+		}
+	}
+	return false, false
+}
+
+func (sp *Super) isCustomCodexTarget(target string, a liveAgent) bool {
+	if sp == nil {
+		return false
+	}
+	sp.mu.Lock()
+	custom, checkLocal := sp.isCustomCodexTargetLocked(target, a)
+	sp.mu.Unlock()
+	if custom {
+		return true
+	}
+	if checkLocal && sp.s != nil && sp.s.localBuiltinOverridePlugin("codex") != nil {
+		return true
+	}
+	return false
+}
+
+// agentReadyForAckLocked reports whether a live agent pane is ready for
+// post-delivery consumption ACK verification. Caller holds sp.mu.
+func (sp *Super) agentReadyForAckLocked(target string, a liveAgent) bool {
+	if a.Kind == "" || a.Status == "blocked" || a.LaunchPending {
+		return false
+	}
+	if a.Ready {
+		return true
+	}
+	if a.Status == "unknown" || a.Status == "starting" || a.Status == "" {
+		return false
+	}
+	if a.Kind != "codex" {
+		return true
+	}
+	if a.Status == "done" {
+		return true
+	}
+	custom, checkLocal := sp.isCustomCodexTargetLocked(target, a)
+	if custom {
+		return true
+	}
+	if checkLocal && sp.s != nil && sp.s.localBuiltinOverridePlugin("codex") != nil {
+		return true
+	}
+	return false
+}
+
+// agentReadyForDelivery reports whether a live agent pane can safely receive a
+// queued prompt on this tick. For custom Codex TUI plugins / overrides launched
+// via shell input (HERDR_AGENT=codex), Herdr reports launch_pending=false and
+// agent_status=idle|done with interactive_ready=false; once the detection
+// screen is verified free of dialogs, auth walls, and boot banners, delivery
+// proceeds reliably without stalling on interactive_ready.
+func (sp *Super) agentReadyForDelivery(ctx context.Context, target string, a liveAgent) bool {
+	if a.Kind == "" || a.Status == "blocked" || a.LaunchPending {
+		return false
+	}
+	if a.Ready {
+		return true
+	}
+	if a.Status == "unknown" || a.Status == "starting" || a.Status == "" {
+		return false
+	}
+	if a.Kind != "codex" {
+		return true
+	}
+	isCustom := sp.isCustomCodexTarget(target, a)
+	if isCustom && sp.s != nil && sp.s.herdr != nil && a.Pane != "" {
+		sp.s.herdr.MarkCustomCommand(a.Pane)
+	}
+	if isCustom && a.Status == "working" {
+		return true
+	}
+	if a.Status != "idle" && a.Status != "done" {
+		return false
+	}
+	// Check live detection screen when Herdr leaves interactive_ready=false so
+	// we never paste into a trust/approval dialog, auth wall, or booting TUI.
+	var screen string
+	var hasScreen bool
+	if a.Pane != "" && sp.s != nil && sp.s.herdr != nil {
+		rctx, rcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		rr, rerr := sp.s.herdr.Read(rctx, a.Pane, "detection", "text", 0)
+		rcancel()
+		if rerr == nil && strings.TrimSpace(rr.Text) != "" {
+			screen = rr.Text
+			hasScreen = true
+		}
+	}
+	if hasScreen {
+		if screenAsks(screen) {
+			return false
+		}
+		if _, isAuth := detectCLIAuthWall(screen); isAuth {
+			return false
+		}
+		if screenLooksCodexBooting(screen) {
+			return false
+		}
+	}
+	if isCustom || a.Status == "done" {
+		return true
+	}
+	// Native built-in Codex still in "idle" with interactive_ready=false:
+	// require positive screen confirmation of the live interactive composer.
+	return hasScreen && screenLooksCodexReady(screen)
 }
 
 // fromHuman keeps what the human said in the chat.
@@ -1273,6 +1876,9 @@ func formatDeliverPrompt(target string, fresh bool, sessionPreamble string, word
 			b.WriteString(" · candidate (act only if a rule or memory says so; otherwise stay silent)")
 		}
 		fmt.Fprintf(&b, " · %s\n", t.At.Format("15:04"))
+		if tok := strings.TrimSpace(t.ApprovalToken); tok != "" {
+			fmt.Fprintf(&b, "  [approval_token: %s — valid for one confirmed external send via --confirm=%s or --approval-token %s]\n", tok, tok, tok)
+		}
 		text := formatTriggerBody(target, t, bin)
 		b.WriteString(indent(text, "  "))
 		b.WriteString("\n")
@@ -1338,6 +1944,7 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 	promptList := list
 	var routerPane, routerKind, routerSession, routerDir string
 	var wasMidTurn bool
+	var freshRouterTurnBoundary bool
 	if target == routerName {
 		promptList = make([]*Trigger, len(list))
 		for i, t := range list {
@@ -1364,6 +1971,7 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 			}
 			routerSession = routerLive.Session
 			wasMidTurn = routerLive.Status == "working" && !routerStale
+			freshRouterTurnBoundary = !wasMidTurn && (routerLive.Status == "idle" || routerLive.Status == "done" || routerStale)
 		}
 		routerKind = normalizeRouterLiveKind(routerKind)
 	}
@@ -1400,6 +2008,32 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 	bin := sp.binForTarget(target)
 	prompt := formatDeliverPrompt(target, fresh, preamble, words, bin, promptList)
 
+	var deliverAfterEntryNum int64
+	if target == routerName {
+		sp.mu.Lock()
+		if n := len(sp.st.Entries); n > 0 && sp.st.Entries[n-1] != nil {
+			deliverAfterEntryNum = idNum(sp.st.Entries[n-1].ID)
+		}
+		if sp.routerDelivering == nil {
+			sp.routerDelivering = map[string]bool{}
+		}
+		for _, t := range list {
+			if t != nil && t.ID != "" {
+				sp.routerDelivering[t.ID] = true
+			}
+		}
+		sp.mu.Unlock()
+		defer func() {
+			sp.mu.Lock()
+			for _, t := range list {
+				if t != nil && t.ID != "" {
+					delete(sp.routerDelivering, t.ID)
+				}
+			}
+			sp.mu.Unlock()
+		}()
+	}
+
 	err := sp.s.herdr.Prompt(ctx, target, prompt)
 	var he *HerdrError
 	if err != nil && target == routerName && errors.As(err, &he) && isAgentBlockedWorkingErr(he) {
@@ -1408,6 +2042,7 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 				log.Printf("deliver to %s: recovered from stale working status on %s via direct dispatch", target, pane)
 				routerPane = pane
 				wasMidTurn = false
+				freshRouterTurnBoundary = true
 				err = nil
 			} else {
 				err = err2
@@ -1426,6 +2061,7 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 	if fresh {
 		sp.routerFresh = false
 		sp.routerPrevUnflushed = nil
+		sp.resetRouterBaselineLocked(true)
 	}
 	if target == routerName {
 		now := sp.now()
@@ -1444,12 +2080,12 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 				hasChat = true
 			}
 		}
-		if sp.routerAskedAt.IsZero() {
+		startNewTurn := sp.routerAskedAt.IsZero() || (freshRouterTurnBoundary && len(sp.routerPendingAck) == 0)
+		if startNewTurn {
 			sp.routerAskedAt = now // a message mid-turn keeps the turn's start
 			sp.routerAskedChat = hasChat
 			sp.routerTurnTriggers = deliveredIDs
-			sp.routerActivity = ""
-			sp.routerActivityChangedAt = time.Time{}
+			sp.routerTurnDeliverAfter = make(map[string]int64, len(deliveredIDs))
 		} else {
 			if hasChat {
 				sp.routerAskedChat = true
@@ -1458,6 +2094,12 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 			if len(sp.routerTurnTriggers) > 40 {
 				sp.routerTurnTriggers = append([]string(nil), sp.routerTurnTriggers[len(sp.routerTurnTriggers)-40:]...)
 			}
+			if sp.routerTurnDeliverAfter == nil {
+				sp.routerTurnDeliverAfter = make(map[string]int64, len(deliveredIDs))
+			}
+		}
+		for _, id := range deliveredIDs {
+			sp.routerTurnDeliverAfter[id] = deliverAfterEntryNum
 		}
 		sp.routerAckSeq++
 		sp.routerPendingAck = append(sp.routerPendingAck, pendingRouterDelivery{

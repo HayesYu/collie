@@ -268,8 +268,8 @@ func TestCustomCSSFrontendAndDemoContract(t *testing.T) {
 		t.Fatalf("GET / status = %d, want 200", rec.Code)
 	}
 	html := rec.Body.String()
-	appIdx := strings.Index(html, `<link rel="stylesheet" href="/app.css">`)
-	quotaIdx := strings.Index(html, `<link rel="stylesheet" href="/quota.css">`)
+	appIdx := strings.Index(html, `<link rel="stylesheet" href="/app.css`)
+	quotaIdx := strings.Index(html, `<link rel="stylesheet" href="/quota.css`)
 	customIdx := strings.Index(html, `<link rel="stylesheet" href="/custom.css">`)
 	if appIdx < 0 || quotaIdx < 0 || customIdx < 0 {
 		t.Fatalf("index.html missing expected stylesheet links (app=%d quota=%d custom=%d)", appIdx, quotaIdx, customIdx)

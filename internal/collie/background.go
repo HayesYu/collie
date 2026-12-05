@@ -15,17 +15,21 @@ import (
 // "1 timer running", etc. Such an agent shows as waiting.
 
 var bgFooter = regexp.MustCompile(
-	`(?i)(\b[1-9]\d*\s+(?:background\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\b|task\(s\)|timer\(s\)|subagent\(s\)|agent\(s\)|(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\s+running\b|active\s+timers?\b|local\s+agents?\b|running\s+(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\b)` +
-		`|\bbackground\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\s+running\b|\btimer\s+(?:running|active|pending)\b)`,
+	`(?i)(\b[1-9]\d*\s+(?:background\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\b|task\(s\)|timer\(s\)|subagent\(s\)|agent\(s\)|(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\s+(?:still\s+)?running\b|active\s+timers?\b|local\s+agents?\b|running\s+(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\b)` +
+		`|\bbackground\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\s+(?:still\s+)?running\b|\btimer\s+(?:running|active|pending)\b)`,
+)
+
+// claudeBgShellFooterRe matches Claude Code's bottom status footer when one or
+// more background shells are still running while the main REPL prompt is idle
+// (e.g. "1 shell still running", "2 shells still running", "· 1 shell · ↓ to manage").
+var claudeBgShellFooterRe = regexp.MustCompile(
+	`(?i)(?:\b[1-9]\d*\s+shells?\s+still\s+running\b|·\s*[1-9]\d*\s+shells?\s*·\s*↓\s*to\s+manage)`,
 )
 
 var bgPromptLineRe = regexp.MustCompile(`^[❯›>](?:\s|$)`)
 
-// hasBackground looks at the bottom status area of a screen (skipping box
-// borders and assistant prose above the prompt when a footer is present) to
-// detect running background tasks, shells, subagents, or timers.
-func hasBackground(screen string) bool {
-	lines := bottomNonEmptyLines(screen, 4)
+func matchBottomFooter(screen string, match func(string) bool) bool {
+	lines := bottomNonEmptyLines(screen, 5)
 	sawFooter := false
 	for _, l := range lines {
 		if bgPromptLineRe.MatchString(l) {
@@ -38,11 +42,26 @@ func hasBackground(screen string) bool {
 			continue
 		}
 		sawFooter = true
-		if bgFooter.MatchString(l) {
+		if match(l) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasBackground looks at the bottom status area of a screen (skipping box
+// borders and assistant prose above the prompt when a footer is present) to
+// detect running background tasks, shells, subagents, or timers.
+func hasBackground(screen string) bool {
+	return matchBottomFooter(screen, func(l string) bool {
+		return bgFooter.MatchString(l) || claudeBgShellFooterRe.MatchString(l)
+	})
+}
+
+// hasClaudeBackgroundShell reports whether Claude Code's bottom status footer
+// shows an active background shell still running beneath an idle prompt.
+func hasClaudeBackgroundShell(screen string) bool {
+	return matchBottomFooter(screen, claudeBgShellFooterRe.MatchString)
 }
 
 var bgSeen = struct {

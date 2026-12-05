@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"errors"
 	"os"
 	"testing"
 )
@@ -14,6 +15,9 @@ func TestMain(m *testing.M) {
 		return defaultSettings(home)
 	}
 	startHerdrServerFn = func() bool { return false }
+	setFindWindowsCodex(func(string) (windowsCodexInstallation, error) {
+		return windowsCodexInstallation{}, errors.New("disabled during unit tests")
+	})
 	authFailDelay = 0
 	pairFailDelay = 0
 	os.Exit(m.Run())

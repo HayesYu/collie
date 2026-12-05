@@ -1,12 +1,12 @@
   // ───────────────────────────── agents in other terminals (outside herdr)
-  let ext = [], extTimer, extStream = null, extCur = null, _lastExtSig = "", _lastExtRenderAt = 0;
+  let ext = [], _localExt = [], extTimer, extStream = null, extCur = null, _lastExtSig = "", _lastExtRenderAt = 0;
   function sessionListSig(list) {
     if (!list || !list.length) return "0";
     let out = String(list.length);
     for (let i = 0; i < list.length; i++) {
       const e = list[i];
       if (!e) continue;
-      out += `|${e.id || ""}:${e.live ? 1 : 0}:${e.status || ""}:${e.title || ""}:${e.updated || e.ended || e.started || ""}`;
+      out += `|${e.id || ""}:${e.live ? 1 : 0}:${e.status || ""}:${e.label || ""}:${e.title || ""}:${e.updated || e.ended || e.started || ""}`;
     }
     return out;
   }
@@ -19,9 +19,23 @@
   }
   async function refreshExternal() {
     if (document.hidden && ext.length) return;
-    let nextExt;
-    try { nextExt = (await api("/api/external")).sessions || []; } catch { return; }
-    nextExt = nextExt.concat(...await fromHubs("/api/external", "ext"));
+    let localChanged = false;
+    try {
+      const r = await api("/api/external", { etagKey: "external" });
+      if (r && !r._notModified) {
+        _localExt = Array.isArray(r.sessions) ? r.sessions : [];
+        localChanged = true;
+      }
+    } catch { return; }
+    if (!localChanged && !hubs.length && _lastExtSig) {
+      const now = Date.now();
+      if (now - _lastExtRenderAt >= 30000) {
+        _lastExtRenderAt = now;
+        renderExt();
+      }
+      return;
+    }
+    const nextExt = _localExt.concat(...await fromHubs("/api/external", "ext"));
     const sig = sessionListSig(nextExt);
     const now = Date.now();
     ext = nextExt;
@@ -33,8 +47,7 @@
     if (view === "ext") renderExtHead();
   }
 
-  // The same list from every other hub, ids tagged; a hub that doesn't
-  // answer keeps what it showed last until it is marked offline.
+  // Merged peer hub lists; offline hubs retain last snapshot.
   async function fromHubs(path, field) {
     return Promise.all(hubs.map(async (h) => {
       const r = remote.get(h.key);
@@ -49,7 +62,7 @@
   }
 
   // ───────────────────────────── ended sessions: read them, continue them
-  let hist = [], _lastHistSig = "", _lastHistRenderAt = 0;
+  let hist = [], _localHist = [], _lastHistSig = "", _lastHistRenderAt = 0;
   let _histIndexCache = { ref: null, len: -1, byName: new Map(), routers: [] };
   function getHistIndex() {
     const arr = hist || [];
@@ -71,8 +84,7 @@
     _histIndexCache = { ref: arr, len: arr.length, byName, routers };
     return _histIndexCache;
   }
-  // workerHist: the ended session named name that a line at time at was
-  // about: the first of that name to end after it.
+  // First ended session named `name` that ended at/after `at`.
   const workerHist = (name, at) => {
     if (!name) return null;
     const list = getHistIndex().byName.get(name);
@@ -85,8 +97,7 @@
     }
     return best;
   };
-  // routerHist: the ended Collie session closest in time to an older
-  // handover/dream line written before explicit "h:<id>" refs.
+  // Ended Collie session closest to a legacy handover/dream line.
   const routerHist = (at) => {
     const t = +new Date(at);
     if (!t) return null;
@@ -100,14 +111,27 @@
   };
   let _histFetchSeq = 0;
   async function loadHistory() {
+    if (document.hidden && hist.length) return;
     const mySeq = ++_histFetchSeq;
-    let nextHist;
+    let localChanged = false;
     try {
-      const r = await api("/api/history");
-      if (!Array.isArray(r?.sessions)) return;
-      nextHist = r.sessions;
+      const r = await api("/api/history", { etagKey: "history" });
+      if (r && !r._notModified) {
+        if (!Array.isArray(r?.sessions)) return;
+        _localHist = r.sessions;
+        localChanged = true;
+      }
     } catch { return; }
-    nextHist = nextHist.concat(...await fromHubs("/api/history", "hist"));
+    if (!localChanged && !hubs.length && _lastHistSig) {
+      if (mySeq !== _histFetchSeq) return;
+      const now = Date.now();
+      if (now - _lastHistRenderAt >= 30000) {
+        _lastHistRenderAt = now;
+        renderHist();
+      }
+      return;
+    }
+    const nextHist = _localHist.concat(...await fromHubs("/api/history", "hist"));
     if (mySeq !== _histFetchSeq) return;
     const sig = sessionListSig(nextHist);
     const now = Date.now();
@@ -132,7 +156,27 @@
     const s = (Date.now() - new Date(t)) / 1000;
     return s < 90 ? tx("common.justNow", "刚刚") : s < 3600 ? tx("common.minsAgo", "{n} 分钟前", { n: Math.round(s / 60) }) : s < 86400 ? tx("common.hoursAgo", "{n} 小时前", { n: Math.round(s / 3600) }) : tx("common.daysAgo", "{n} 天前", { n: Math.round(s / 86400) });
   };
-  const histName = (h) => h.title || (h.name && !autoName(h.name) ? h.name : base(tilde(h.cwd)));
+  function isDirtyHistTitle(t) {
+    const s = cleanLabel(t);
+    if (!s) return false;
+    if (s.includes(" _bridge ") || s.endsWith(" _bridge")) return true;
+    const first = (s.split(/\s+/)[0] || "").replace(/…+$/, "");
+    if (!first) return false;
+    if (/^(?:\/|~\/)/.test(first) && !/\s/.test(s)) return true;
+    const low = first.replace(/^\/+/, "").toLowerCase();
+    if (first.includes("/") && /(?:^|\/)collie(?:\.exe)?$/.test(low)) return true;
+    if (/\/(?:\.local\/bin|usr\/local\/bin|usr\/bin)\//.test("/" + low)) return true;
+    if (/^(?:home|users|usr|opt|var|tmp|mnt|volumes|root|data\d+)\/[^/\s]+\//.test(low)) return true;
+    return false;
+  }
+  const histName = (h) => {
+    if (!h) return "";
+    const lbl = cleanLabel(h.label);
+    if (lbl) return lbl;
+    const t = cleanLabel(h.title);
+    if (t && !isDirtyHistTitle(t)) return t;
+    return (h.name && !autoName(h.name) ? h.name : base(tilde(h.cwd)));
+  };
   const histOnline = (h) => !h.machine || (state.machines || []).some((m) => m.id === h.machine && m.online);
   const renderHist = () => renderSessions();
   function renderHistHead(hid) {
@@ -181,7 +225,7 @@
       if (view === "ext" && extCur === "h:" + hid) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
     }
   }
-  const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], agy: (s) => ["--conversation", s], doubao: (s) => ["--resume", s], cursor: (s) => ["--resume", s], pi: (s) => ["--resume", s], omp: (s) => ["--resume", s] };
+  const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], "windows-codex": (s) => ["--resume", s], agy: (s) => ["--conversation", s], doubao: (s) => ["--resume", s], cursor: (s) => ["--resume", s], pi: (s) => ["--resume", s], omp: (s) => ["--resume", s] };
   const resumeArgsFor = (kind, session) => (RESUME[kind] ? RESUME[kind](session) : ["--resume", session]);
   async function continueHist(hid) {
     const h = hist.find((x) => x.id === hid);
@@ -193,6 +237,7 @@
         kind: h.kind, cwd: h.cwd, machine: h.machine || "", name: "", label: histName(h).slice(0, 40), args: resumeArgsFor(h.kind, h.session),
       } });
       if (r.warning) toast(r.warning);
+      apiEtags.delete("history");
       await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
       hist = hist.filter((x) => x.id !== h.id);
       renderHist();
@@ -206,7 +251,7 @@
   $("#x-forget").addEventListener("click", async () => {
     const hid = extCur?.startsWith("h:") && extCur.slice(2);
     if (!hid) return;
-    try { await api(`/api/history/${encodeURIComponent(hid)}/delete`, { body: {} }); } catch (err) { toast(err.message, "attn"); return; }
+    try { apiEtags.delete("history"); await api(`/api/history/${encodeURIComponent(hid)}/delete`, { body: {} }); } catch (err) { toast(err.message, "attn"); return; }
     hist = hist.filter((x) => x.id !== hid);
     renderHist();
     if (store.get("last") === location.hash) store.set("last", "#/collie");
@@ -395,7 +440,7 @@
         isAttn: false,
         timeMs,
         kind,
-        glyphHtml: GLYPHS[kind] || GLYPHS.agent,
+        glyphHtml: engineGlyph(kind),
         action: { kind: "worker", worker: w.name || "", paneId: "", histId },
       });
     }
@@ -429,7 +474,7 @@
         isAttn: stateBucket === "blocked",
         timeMs,
         kind: e.kind || "agent",
-        glyphHtml: GLYPHS[e.kind] || GLYPHS.agent,
+        glyphHtml: engineGlyph(e.kind),
         liveExt: !!e.live,
         extStatus: e.status || "unknown",
         action: { kind: "ext", extId: e.id },
@@ -461,7 +506,7 @@
         isAttn: false,
         timeMs,
         kind: h.kind || "agent",
-        glyphHtml: GLYPHS[h.kind] || GLYPHS.agent,
+        glyphHtml: engineGlyph(h.kind),
         action: { kind: "hist", histId: h.id },
       });
     }
@@ -674,14 +719,14 @@
       const where = [e.app || KIND_LABEL[e.kind] || e.kind, many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : ago(e.updated || e.started)].filter(Boolean).join(" · ");
       const dot = e.live ? `<span class="dot ${esc(e.status || "unknown")}" title="${esc(EXT_STATE[e.status] || tx("ext.st.running", "正在运行"))}"></span>` : "";
       return `<li><a class="item ${e.live ? "" : "ended"}" href="#/x/${encodeURIComponent(e.id)}" title="${esc(name)}">
-        <span class="glyph">${GLYPHS[e.kind] || GLYPHS.agent}</span>
+        <span class="glyph">${engineGlyph(e.kind)}</span>
         <span class="body"><div class="name">${esc(name)}</div><div class="sub">${esc(where)}</div></span>${dot}</a></li>`;
     };
     const histRow = (h) => {
       const name = histName(h);
       const sub = [KIND_LABEL[h.kind] || h.kind, many ? machineName(h.machine) : "", ago(h.ended)].filter(Boolean).join(" · ");
       return `<li><a class="item ended" href="#/h/${encodeURIComponent(h.id)}" title="${esc(name)}">
-        <span class="glyph">${GLYPHS[h.kind] || GLYPHS.agent}</span>
+        <span class="glyph">${engineGlyph(h.kind)}</span>
         <span class="body"><div class="name">${esc(name)}</div><div class="sub">${esc(sub)}</div></span></a></li>`;
     };
 
@@ -726,8 +771,7 @@
     const streamItems = liveShown.map((s) => s.pane_id
       ? itemSpec(s, wtMap, entries)
       : (() => { const h = extRow(s); return { key: "x:" + s.id, sig: h, html: h }; })());
-    // Blocked rows always render in full at the pinned top (they are never part
-    // of the 8-row stream paging), each carrying its Plan A amber cue.
+    // Blocked rows stay pinned in full above the 8-row cap.
     const blockedItems = blockedPanes.map((a) => itemSpec(a, wtMap, entries));
     const liveItems = [...blockedItems, ...streamItems];
     const liveRest = Math.max(0, live.length - liveShown.length);
@@ -741,8 +785,7 @@
     }
     const recGrp = $("#recent-group"), grpB = gmSnap([recGrp, $("#shell-group")]), wasHid = !!recGrp?.hidden;
     patchKeyedList($("#live-list"), liveItems, 2);
-    // While the user is parked on a pane, its completion signature is viewed:
-    // a task that finishes in front of them settles straight into 已读完工.
+    // Active pane settles straight into read-done on completion.
     markActiveHerdSeen();
 
     // Collapsed 54px Icon Rail: restrained vertical monogram + status dot strip for active agents (#t12760)
@@ -764,7 +807,8 @@
           const st = effectiveAgentStatus(s) || "idle";
           const stTxt = STATUS_LABEL[st] || st;
           const lastErr = (st === "error" || st === "retrying") ? effectiveAgentLastError(s) : "";
-          const tip = `${lbl}${s.name && lbl !== s.name ? ` (${s.name})` : ""} · ${stTxt}${lastErr ? `：${lastErr}` : ""}`;
+          const todoTxt = st === "working" ? (formatSidebarTodo(s.todo)?.text || "") : "";
+          const tip = `${lbl}${s.name && lbl !== s.name ? ` (${s.name})` : ""} · ${stTxt}${todoTxt ? ` · ${todoTxt}` : ""}${lastErr ? `：${lastErr}` : ""}`;
           const cls = `sr-agent${st === "blocked" ? " is-blocked" : st === "error" ? " is-error" : st === "retrying" ? " is-retrying" : ""}`;
           const html = `<a class="${cls}" role="listitem" href="#/p/${encodeURIComponent(s.pane_id)}" data-rail-pane="${esc(s.pane_id)}"${isW ? ` data-rail-worker="${esc(s.name)}"` : ""} title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(st)}" aria-hidden="true"></span></a>`;
           return { key: "rp:" + s.pane_id, sig: html, html };
@@ -778,8 +822,7 @@
       patchKeyedList(railLiveEl, railSpecs, 1, $(".sr-mid"));
     }
 
-    // 最近: newest first; Collie's own sessions (including stopped worker disk
-    // sessions surfaced by ext scanning) are reached from its conversation.
+    // Recent sessions newest first (excluding Collie's own).
     const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
     const recent = [
       ...visibleExt.filter((e) => !going(e)).map((e) => ({ id: e.id, t: +new Date(e.updated || e.started) || 0, html: extRow(e) })),
@@ -1035,8 +1078,7 @@
     // Opening the worker drawer counts as viewing the pane: settle its herd cue.
     if (item.dataset.paneId) {
       markHerdSeenForPane(item.dataset.paneId);
-      // Re-render immediately so 刚完工未读 → 已读完工 settles on click instead
-      // of waiting for the next state/SSE render (#t16992 Plan A three-state).
+      // Re-render immediately so done-unread settles on click.
       renderSessions();
     }
     openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
@@ -1071,8 +1113,7 @@
     const paneId = a.dataset.railPane || "";
     if (!worker && !paneId) return;
     ev.preventDefault();
-    // Opening from the collapsed rail also counts as viewing the pane, so the
-    // full-sidebar herd cue is settled in the persisted seen map (#t16992).
+    // Rail click also marks the pane seen.
     if (paneId) markHerdSeenForPane(paneId);
     openWorkerFromAnywhere({ worker, paneId });
   });
@@ -1109,8 +1150,7 @@
     if (!ext.some((e) => e.id === id)) void loadExternal();
     renderExtHead();
     const mine = () => view === "ext" && extCur === id;
-    // The stream drops when the hub restarts or the computer reconnects:
-    // try again in a moment, keeping what is on screen.
+    // Reconnect SSE automatically while preserving on-screen content.
     let tries = 0, received = false;
     const connect = () => {
       const es = extStream = openES(`/api/external/${encodeURIComponent(id)}/chat`);
@@ -1120,8 +1160,7 @@
         drawThread(msgs, el, tx("ext.noMsgsYet", "这个会话还没有消息。"));
         extWorking();
       };
-      // Some remote connections open the event stream but delay its first
-      // complete event. A finite read can populate the view in the meantime.
+      // Finite snapshot read while remote stream warms up.
       const fallback = setTimeout(async () => {
         if (received || !here()) return;
         if (el.querySelector(".thread-skel")) el.innerHTML = `<div class="thread-empty">${esc(tx("ext.readingRemote", "正在读取远端会话记录…"))}</div>`;
@@ -1357,7 +1396,7 @@
       <div class="card"><div class="card-h">${esc(tx("prefs.auth", "登录状态"))}</div>
         ${row(esc(tx("prefs.logout", "退出登录")), esc(tx("prefs.logoutSub", "清除当前浏览器的登录凭证，下次需要重新配对或输入访问令牌")), `<button type="button" class="btn small danger-ghost" data-act="logout">${esc(tx("prefs.logout", "退出登录"))}</button>`)}
       </div>
-      <p class="panel-intro">${tx("prefs.footerHtml", 'Collie 本身的设置（它自己用哪个 agent、派活默认在哪台电脑、通知机器人）在 <a href="#/auto" data-auto-tab="settings">自动化 → 设置</a>；电脑和手机的连接在 <a href="#/devices">设备</a>。')}</p>
+      <p class="panel-intro">${tx("prefs.footerHtml", 'Collie 本身的设置（它自己用哪个 agent、派活默认在哪台电脑、通知机器人）在 <a href="#/auto?tab=settings" data-auto-tab="settings">自动化 → 设置</a>；电脑和手机的连接在 <a href="#/devices">设备</a>。')}</p>
     </div>`;
     if (restore) restoreSimpleScroll(body, restore);
   }
@@ -1573,8 +1612,7 @@
     const btn = $("#devices-body")?.querySelector?.(`[data-dev-rename="${key}"]`);
     btn?.focus?.();
   }
-  // Open the inline editor for key, flushing an editor open on another row
-  // first so its 80ms blur commit cannot race the new editor's render.
+  // Flush previous inline editor before opening another.
   async function startDevRename(key) {
     clearTimeout(devRename.timer);
     devRename.timer = 0;
@@ -1632,15 +1670,13 @@
       devRename.draft = "";
       devRename.busy = false;
       toast(next === "" ? tx("dev.renameClearedToast", "已恢复默认名称") : tx("dev.renamedToast", "显示名已更新"));
-      // Push the new alias into the shared machine state so the new-task
-      // picker and sidebar labels sync without a full page reload.
+      // Sync updated alias into shared machine state.
       try { setLocalState(await api("/api/state")); renderSide(); } catch {}
       await loadDevices();
     } catch (err) {
       devRename.busy = false;
       devRename.draft = next; // remember the attempted value for a later repaint
-      // The editor is still mounted (polls cache-hit while the key is open):
-      // re-enable it in place and keep the typed value for retry / Esc.
+      // Keep draft in mounted editor for retry/Esc.
       if (inp && inp.isConnected) {
         inp.disabled = false;
         inp.focus?.();
@@ -1727,8 +1763,7 @@
 
   const left = (p) => { const s = Math.max(0, Math.round((p.expires - Date.now()) / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
-  // A newer release: one restrained primary capsule when any online machine
-  // lags behind, and per-machine controls on the devices page kept in sync.
+  // Synced upgrade controls across online machines.
   const INSTALL = "curl -fsSL https://lihuanyu0w0.github.io/collie/install.sh | sh -s --";
   const isOld = (have, latest) => {
     const p = (v) => /^v\d+\.\d+\.\d+$/.test(v || "") ? v.slice(1).split(".").map(Number) : null;
@@ -2158,8 +2193,7 @@
       upPhase: updateFlow.phase,
       upCur: updateFlow.currentId,
       upErrs: [...updateFlow.errors.entries()],
-      // Only the editor identity is part of the paint signature; the typed
-      // draft lives in the input so polling never repaints mid-composition.
+      // Exclude live draft from paint signature to preserve composition.
       renameKey: devRename.key,
     });
     if (body._devSig === devSig && body._devRendered) {

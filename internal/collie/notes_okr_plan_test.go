@@ -237,7 +237,7 @@ func TestNotebookAndMemoryAPIOKRIntegration(t *testing.T) {
 		"[x]`/`[~]`/`[ ]",
 		"read/edit",
 		"on demand (morning/weekly reports, proactive check-ins, milestones, goals).",
-		"Keep up-front files (`instructions.md`, `notes/index.md`, open tasks)",
+		"Keep up-front files (`instructions.md`, `notes/index.md`, `tasks/index.md`)",
 	} {
 		if !strings.Contains(rDoc, want) {
 			t.Fatalf("ROUTER.md missing %q", want)
@@ -278,14 +278,14 @@ const demoHtmlSrc = fs.readFileSync(path.join(rootDir, "docs", "demo", "index.ht
 const cssSrc = require(path.resolve(rootDir, "scripts/web-bundle.cjs")).readWebAppCSS(rootDir);
 const i18nSrc = fs.readFileSync(path.join(rootDir, "web", "i18n.js"), "utf8");
 
-// 1) Standalone permanent Goals section contract: ZERO 3rd tab; default remains 话题;
-//    #np-sec-plans is an independent <section class="np-sec"> inside #np-body (NOT nested inside #np-panel-tasks)
+// 1) Standalone Goals section inside lower reference zone (#np-ref); upper tabs are 话题 / 进行中 / 钉住 (default 话题);
+//    #np-sec-plans is an independent collapsible <section class="np-sec np-ref-sec"> inside #np-ref (NOT nested inside #np-panel-tasks)
 for (const [label, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html", demoHtmlSrc]]) {
   const tabsBlock = src.match(/<div class="np-slash-tabs" id="np-tabs"[\s\S]*?<\/div>/);
   assert.ok(tabsBlock, label + ": #np-tabs exists");
   const tabMatches = tabsBlock[0].match(/role="tab"/g) || [];
-  assert.equal(tabMatches.length, 2, label + ": #np-tabs MUST have exactly 2 tabs (话题 / 进行中), NEVER a 3rd tab");
-  assert.ok(!tabsBlock[0].includes("np-tab-plans"), label + ": rejected Scheme B tab must not exist");
+  assert.equal(tabMatches.length, 3, label + ": #np-tabs has 3 upper tabs (话题 / 进行中 / 钉住)");
+  assert.ok(!tabsBlock[0].includes("np-tab-plans"), label + ": rejected Scheme B plans tab must not exist");
   assert.ok(src.includes('id="np-tab-threads" role="tab" aria-selected="true"'), label + ": 话题 remains default selected tab");
 
   const tasksSection = src.match(/<section class="np-sec np-sec-primary" id="np-sec-tasks"[\s\S]*?<\/section>/);
@@ -295,20 +295,20 @@ for (const [label, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
   const bodyBlock = src.match(/<div class="np-body" id="np-body">[\s\S]*?<\/aside>/);
   assert.ok(bodyBlock, label + ": #np-body exists");
   assert.ok(
-    bodyBlock[0].indexOf('id="np-sec-tasks"') < bodyBlock[0].indexOf('<section class="np-sec" id="np-sec-plans"') &&
-    bodyBlock[0].indexOf('<section class="np-sec" id="np-sec-plans"') < bodyBlock[0].indexOf('id="np-sec-files"'),
+    bodyBlock[0].indexOf('id="np-sec-tasks"') < bodyBlock[0].indexOf('id="np-sec-plans"') &&
+    bodyBlock[0].indexOf('id="np-sec-plans"') < bodyBlock[0].indexOf('id="np-sec-files"'),
     label + ": standalone #np-sec-plans sits between #np-sec-tasks and #np-sec-files"
   );
   assert.ok(bodyBlock[0].includes('<span data-i18n="notes.plans">目标</span>'), label + ": Goals heading copy is 目标");
   assert.ok(bodyBlock[0].includes('id="np-plans-list"') && bodyBlock[0].includes('id="np-plans-tree"') && bodyBlock[0].includes('id="np-plans-groups"'), label + ": compact list & grouped tree exist");
-  assert.ok(bodyBlock[0].includes('class="np-more-pill" id="np-plans-more" data-np-expand'), label + ": #np-plans-more uses unified +N .np-more-pill[data-np-expand]");
-  assert.ok(!bodyBlock[0].includes("data-np-plans-expand") && !bodyBlock[0].includes('id="np-plans-open"'), label + ": no independent Goals expand/collapse toggle remains");
+  assert.ok(bodyBlock[0].includes('data-np-fold="plans"') && bodyBlock[0].includes('id="np-plans-more" data-np-ref-more="plans"'), label + ": #np-sec-plans has independent fold toggle & in-place +N button");
+  assert.ok(bodyBlock[0].includes('id="np-ref"') && !bodyBlock[0].includes('id="np-summary-strip"'), label + ": lower reference zone stays intact without bottom summary strip");
 }
 
-// 2) CSS contract: standalone .np-sec[hidden] hiding, unified expanded max-height, frameless OKR headings, anchor pulse
-assert.ok(cssSrc.includes(".np-sec[hidden] { display: none !important; }"), "standalone hidden section must collapse cleanly");
+// 2) CSS contract: standalone .np-sec[hidden] hiding, 12px SVG rings, frameless OKR headings, anchor pulse, zero max-height reflow transition
+assert.ok(cssSrc.includes(".np-sec[hidden], .np-ref[hidden] { display: none !important; }"), "standalone hidden section must collapse cleanly");
 assert.ok(cssSrc.includes(".np-okr-obj") && cssSrc.includes(".np-okr-obj-btn") && cssSrc.includes(".np-okr-group + .np-okr-group"), "frameless clickable OKR group subheadings defined");
-assert.ok(cssSrc.includes(".np-plan-mark.is-ready .mark-ring") && cssSrc.includes(".np-plan-mark.is-doing .mark-ring"), "ready & doing micro-mark styles defined");
+assert.ok(cssSrc.includes(".np-ring { width: 12px; height: 12px;") && cssSrc.includes(".np-plan-row.is-ready .np-ring .np-ring-fl"), "12px SVG progress ring styles defined");
 assert.ok(cssSrc.includes("max-height: min(62vh, 520px)") && cssSrc.includes("max-height: min(78vh, 720px)"), "compact keeps 62vh/520px while expanded relaxes max-height to 78vh/720px");
 const expNotepaneRule = (cssSrc.match(/\.notepane\.is-expanded\s*\{[^}]*\}/) || [""])[0];
 assert.ok(expNotepaneRule.includes("width: var(--notes-w);") && expNotepaneRule.includes("max-height: min(78vh, 720px);"), ".notepane.is-expanded keeps original 248px width and relaxes max-height");
@@ -320,10 +320,10 @@ assert.ok(
     && cssSrc.includes("2200ms cubic-bezier(.22, 1, .36, 1) 180ms both"),
   "file preview defines unmistakable delayed light/dark adaptive anchor pulse on ::after (collision-free with li::before)"
 );
+const nbCssSlice = fs.readFileSync(path.join(rootDir, "web", "css", "05-notebook-sidecard.css"), "utf8");
 assert.ok(
-  cssSrc.includes("max-height 220ms cubic-bezier(.32, .72, 0, 1)")
-    && cssSrc.includes("max-height 280ms cubic-bezier(.22, 1, .36, 1)"),
-  "floating notebook card smoothly transitions max-height in sync with .np-fold"
+  !/transition:[^;]*max-height/.test(nbCssSlice) && !/transition:[^;]*grid-template-rows/.test(nbCssSlice),
+  "floating notebook card uses pure GPU transform/opacity without max-height or grid-template-rows layout reflow transitions"
 );
 
 async function runSuite(label, appSrc) {
@@ -516,16 +516,17 @@ async function runSuite(label, appSrc) {
   );
   assert.ok(compactHtml.includes('data-np-anchor-title="重连退避 PR"') && compactHtml.includes('data-np-anchor-line="6"'), label + ": compact rows carry anchor title & line metadata");
 
-  // Click +4 pill (data-np-expand) -> expands global notesExpanded uniformly, revealing O1/O2 tree without rebuilding DOM
+  // Click Goals +4 pill (data-np-ref-more="plans") -> expands Goals in-place without rebuilding DOM
   const groupsHtmlBefore = getEl("#np-plans-groups").innerHTML;
-  const expandTarget = makeEl("expand");
-  expandTarget.closest = (sel) => (sel === "[data-np-expand]" ? expandTarget : null);
-  getEl("#notes-pane").dispatch("click", { target: expandTarget });
-  assert.equal(T.getNotesExpanded(), true, label + ": clicking Goals +N pill toggles unified global notesExpanded");
-  assert.equal(getEl("#np-plans-list").hidden, true, label + ": compact list hidden when notebook expanded");
-  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": grouped OKR tree visible when notebook expanded");
-  assert.equal(getEl("#np-plans-more").getAttribute("aria-hidden"), "true", label + ": +N pill hidden from focus/AT when notebook expanded");
-  assert.equal(getEl("#np-plans-groups").innerHTML, groupsHtmlBefore, label + ": toggling global expand must not rebuild DOM");
+  const refMoreTarget = makeEl("ref-more");
+  refMoreTarget.dataset.npRefMore = "plans";
+  refMoreTarget.closest = (sel) => (sel === "[data-np-ref-more]" ? refMoreTarget : null);
+  getEl("#notes-pane").dispatch("click", { target: refMoreTarget });
+  assert.equal(T.getNotesExpanded(), false, label + ": clicking Goals +N expands Goals in-place while keeping compact shell");
+  assert.equal(getEl("#np-plans-list").hidden, true, label + ": compact list hidden when Goals expanded in-place");
+  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": grouped OKR tree visible when Goals expanded in-place");
+  assert.equal(getEl("#np-plans-more").textContent, "收起", label + ": in-place Goals toggle switches to 收起");
+  assert.equal(getEl("#np-plans-groups").innerHTML, groupsHtmlBefore, label + ": toggling Goals expand must not rebuild DOM");
   assert.ok(
     groupsHtmlBefore.includes('data-np-okr-obj="obj-1"') &&
     groupsHtmlBefore.includes('data-np-anchor-title="O1 · 极简体验"') &&
@@ -534,8 +535,9 @@ async function runSuite(label, appSrc) {
     groupsHtmlBefore.includes('data-np-anchor-line="11"') &&
     groupsHtmlBefore.includes("is-doing") &&
     groupsHtmlBefore.includes("is-ready") &&
-    groupsHtmlBefore.includes("is-done"),
-    label + ": expanded tree renders clickable frameless O1/O2 headings with line/title anchors and [~]/[ ]/[x] items"
+    groupsHtmlBefore.includes("is-done") &&
+    groupsHtmlBefore.includes('class="np-ring" viewBox="0 0 12 12"'),
+    label + ": expanded tree renders clickable frameless O1/O2 headings with line/title anchors and 12px progress rings"
   );
   assert.ok(getEl("#np-plans-foot").innerHTML.includes("okr.md") && getEl("#np-plans-foot").innerHTML.includes("okr-done.md"), label + ": expanded footer exposes okr.md and okr-done.md");
 
@@ -563,20 +565,31 @@ async function runSuite(label, appSrc) {
   assert.equal(ctx.__openedFile?.path, okrFile, label + ": clicking Objective opens memory/okr.md preview");
   assert.deepEqual({ ...(ctx.__openedFile?.opts?.anchor || {}) }, { kind: "heading", title: "O2 · 运维自动化", objective: "", line: 11 }, label + ": clicking Objective passes heading anchor metadata");
 
-  // Switching to 进行中 tab keeps global notesExpanded & Goals expanded tree completely intact
+  // Switching to 进行中 tab keeps Goals in-place expanded tree intact; collapsing Goals returns cleanly to 2-row compact + +4 pill
   getEl("#np-tab-notes").dispatch("click");
   assert.equal(T.getMode(), "notes", label + ": switched to 进行中 tab");
   assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals remains visible on 进行中 tab");
-  assert.equal(T.getNotesExpanded(), true, label + ": tab switch keeps unified notesExpanded");
   assert.equal(getEl("#np-plans-tree").hidden, false, label + ": Goals tree stays expanded on 进行中 tab");
 
-  // Collapse notebook globally -> returns cleanly to 2-row compact state + visible +4 pill
-  T.setNotesExpanded(false);
-  assert.equal(T.getNotesExpanded(), false);
+  getEl("#notes-pane").dispatch("click", { target: refMoreTarget });
   assert.equal(getEl("#np-plans-list").hidden, false);
   assert.equal(getEl("#np-plans-tree").hidden, true);
   assert.equal(getEl("#np-plans-more").textContent, "+4");
   assert.equal(getEl("#np-plans-more").getAttribute("aria-hidden"), "false");
+
+  // Global expand opens lower reference sections in one shot (full OKR tree, hides +N) and collapsing restores compact list + +4 pill
+  T.setNotesExpanded(true);
+  assert.equal(getEl("#np-ref").hidden, false, label + ": global expand MUST keep lower reference zone visible");
+  assert.equal(getEl("#np-sec-plans").hidden, false, label + ": Goals section remains visible when expanded");
+  assert.equal(getEl("#np-sec-plans").classList.contains("is-ref-open"), true, label + ": global expand opens Goals section automatically");
+  assert.equal(getEl("#np-plans-list").hidden, true, label + ": global expand hides compact 2-row Goals list");
+  assert.equal(getEl("#np-plans-tree").hidden, false, label + ": global expand shows full OKR Goals tree");
+  assert.equal(getEl("#np-plans-more").hidden, true, label + ": global expand hides Goals +N pill");
+  T.setNotesExpanded(false);
+  assert.equal(getEl("#np-ref").hidden, false);
+  assert.equal(getEl("#np-plans-list").hidden, false, label + ": collapsing restores compact 2-row Goals list");
+  assert.equal(getEl("#np-plans-tree").hidden, true, label + ": collapsing hides OKR Goals tree");
+  assert.equal(getEl("#np-plans-more").hidden, false, label + ": collapsing restores Goals +4 pill");
 
   // 1 active + 1 done case: compact view shows strictly 1 active row (does not pad with [x] done), with +1 pill
   T.setNotebookData({

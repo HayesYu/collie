@@ -96,6 +96,10 @@ type routerView struct {
 	Status string `json:"status"`
 	PaneID string `json:"pane_id,omitempty"`
 	Kind   string `json:"kind"`
+	// QuotaKind is the resolved /api/quota agent kind backing the active router
+	// session (e.g. a standalone plugin ID or shared provider/gateway kind even
+	// when Kind reflects a native detect_as process kind).
+	QuotaKind string `json:"quota_kind,omitempty"`
 	// How full its context is (percent), and when it rotates to a fresh session.
 	Context  int `json:"context,omitempty"`
 	RotateAt int `json:"rotate_at"`
@@ -106,12 +110,14 @@ type routerView struct {
 	Dreaming      bool `json:"dreaming,omitempty"`
 	// It has already replied this turn, and is only wrapping up (memory…).
 	Replied bool `json:"replied,omitempty"`
+	// QueuedChat is true when at least one human chat message is queued (or just
+	// delivered and awaiting router pickup) independently of the active turn.
+	QueuedChat bool `json:"queued_chat,omitempty"`
 	// TurnKind distinguishes human-chat turns ("chat") from background worker/timer/system turns ("background").
 	TurnKind string `json:"turn_kind,omitempty"`
-	// Activity is an ephemeral semantic micro-status code ("memory", "progress",
-	// "reading", "dispatch", "replying", "retrying") shown only while the router is
-	// actively thinking or silently retrying on a human chat turn. Never persisted to
-	// Entries or pushed to Feishu.
+	// Activity is "retrying" only while the router is silently retrying a failed
+	// human chat turn; normal thinking copy rotates client-side. Never persisted
+	// to Entries or pushed to Feishu.
 	Activity string `json:"activity,omitempty"`
 	// The model and effort it runs with ("" = the agent's own default), and
 	// whether the settings have changed since it started.
@@ -209,37 +215,37 @@ func slimEndedWorkerView(cp *Worker) {
 }
 
 func (s *Server) superState(ctx context.Context) superView {
+	live, _ := s.sup.liveAgents(ctx)
+	return s.superStateWithLive(live)
+}
+
+func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	sp := s.sup
-	live, _ := sp.liveAgents(ctx)
 	var pluginsSum *LocalPluginsSummary
 	if sp.plugins != nil {
 		ps := sp.plugins.Summary()
 		pluginsSum = &ps
 	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	st := sp.st.Settings
 	eff := sp.effectiveRouterSettingsLocked()
 	v := superView{Router: routerView{Kind: eff.RouterKind, Status: "asleep"}, Paused: st.Paused}
-	if a, ok := live[routerName]; ok {
-		v.Router = routerView{Alive: true, Status: a.Status, PaneID: a.Pane, Kind: a.Kind}
-		if asked := sp.routerAskedAt; a.Status == "working" && !asked.IsZero() {
-			for i := len(sp.st.Entries) - 1; i >= 0 && !sp.st.Entries[i].At.Before(asked); i-- {
-				ent := sp.st.Entries[i]
-				if ent.Role == "collie" && len(ent.SwitchOptions) > 0 {
-					continue
-				}
-				if r := ent.Role; r == "collie" || r == "user" {
-					v.Router.Replied = r == "collie" // unless the human has said more since
-					break
-				}
-			}
-		}
+	liveRouter, routerAlive := live[routerName]
+	if routerAlive {
+		v.Router = routerView{Alive: true, Status: liveRouter.Status, PaneID: liveRouter.Pane, Kind: liveRouter.Kind}
 	} else if sp.routerLaunching {
 		v.Router.Status = "starting"
 	}
+	activeRouterKind := sp.routerActiveAgentKindLocked(v.Router.Alive, v.Router.Kind, eff)
+	effEngineOverrides := cloneEngineOverrides(eff.EngineOverrides)
+	effAskPermissions := eff.AskPermissions
 	v.Router.Context, v.Router.RotateAt, v.Router.Handover = sp.routerUsage.Pct(), sp.rotateAtLocked(), sp.handover != nil
 	v.Router.ContextUsed, v.Router.ContextWindow = sp.routerUsage.Used, sp.routerUsage.Window
+	if v.Router.ContextWindow <= 0 && routerAlive {
+		if obs := sp.routerObservedWindowLocked(liveRouter.Pane, liveRouter.Session).effectiveWindow(); obs > 0 {
+			v.Router.ContextWindow = obs
+		}
+	}
 	v.Router.Dreaming = sp.dream != nil
 	routerEff := effectiveEffort(eff.RouterKind, eff.RouterModel, eff.RouterEffort)
 	v.Router.Model, v.Router.Effort = eff.RouterModel, routerEff
@@ -285,7 +291,7 @@ func (s *Server) superState(ctx context.Context) superView {
 			v.Earlier = true
 		}
 	}
-	now := time.Now()
+	now := sp.now()
 	v.Entries = append([]*Entry{}, es...)
 	v.Pending = sp.pendingLocked(now)
 	if v.Pending == nil {
@@ -299,10 +305,12 @@ func (s *Server) superState(ctx context.Context) superView {
 		v.Topics = sp.superTopicsLocked(now, start, v.Pending)
 	}
 	v.LastReadEntryID = sp.st.LastReadEntryID
+	silencedByPane, silencedByName := sp.workerBlockedSilencedSetLocked(now)
 	v.Workers = []*Worker{}
 	for _, w := range sp.st.Workers {
 		if !w.Ended || time.Since(w.CreatedAt) < 12*time.Hour {
 			cp := *w
+			cp.AskSilenced = !cp.Ended && cp.Status == "blocked" && (silencedByPane[cp.PaneID] || silencedByName[cp.Name])
 			slimEndedWorkerView(&cp)
 			v.Workers = append(v.Workers, &cp)
 		}
@@ -344,6 +352,7 @@ func (s *Server) superState(ctx context.Context) superView {
 		}
 	}
 	hasQueuedChat := false
+	queuedChatEntries := map[string]bool{}
 	for _, t := range sp.st.Triggers {
 		if t.Status == "queued" {
 			v.Queued++
@@ -351,6 +360,9 @@ func (s *Server) superState(ctx context.Context) superView {
 				v.QueuedRouter++
 				if t.Source == "chat" {
 					hasQueuedChat = true
+					if eid := chatTriggerEntryID(t); eid != "" {
+						queuedChatEntries[eid] = true
+					}
 				}
 			}
 		}
@@ -359,25 +371,306 @@ func (s *Server) superState(ctx context.Context) superView {
 	if retrying {
 		v.Router.Status = "working"
 	}
-	if v.Router.Status == "working" || v.Router.Status == "starting" {
-		if !v.Router.Replied && (sp.routerAskedChat || (retrying && sp.routerRetryWasChat) || hasQueuedChat) {
-			v.Router.TurnKind = "chat"
-		} else if !v.Router.Replied && (!sp.routerAskedAt.IsZero() || retrying || v.Router.Status == "starting") {
-			v.Router.TurnKind = "background"
-		}
+	replied, turnKind, pendingAckChat := sp.routerChatTurnStateLocked(v.Router.Status, retrying, hasQueuedChat, queuedChatEntries)
+	v.Router.Replied = replied
+	v.Router.TurnKind = turnKind
+	v.Router.QueuedChat = hasQueuedChat || pendingAckChat
+	if retrying && v.Router.TurnKind == "chat" && !v.Router.Replied && !v.Router.Dreaming && !v.Router.Handover {
+		v.Router.Activity = routerActivityRetrying
 	}
-	if v.Router.Status == "working" && v.Router.TurnKind == "chat" && !v.Router.Replied && !v.Router.Dreaming && !v.Router.Handover {
-		if retrying {
-			v.Router.Activity = routerActivityRetrying
-		} else {
-			v.Router.Activity = normalizeRouterActivity(sp.routerActivity)
+	sp.mu.Unlock()
+	v.Router.QuotaKind = s.resolveRouterQuotaKind(activeRouterKind, effEngineOverrides)
+	if v.Router.ContextWindow <= 0 {
+		if cfgWin := s.resolveConfiguredRouterWindow(activeRouterKind, v.Router.Model, effEngineOverrides, effAskPermissions).effectiveWindow(); cfgWin > 0 {
+			v.Router.ContextWindow = cfgWin
 		}
 	}
 	return v
 }
 
+func chatTriggerEntryID(t *Trigger) string {
+	if t == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(t.Entry); id != "" {
+		return id
+	}
+	return strings.TrimSpace(t.Ref)
+}
+
+func isCollieChatReplyEntry(e *Entry) bool {
+	if e == nil || e.Role != "collie" {
+		return false
+	}
+	if len(e.SwitchOptions) > 0 || e.Tone == "peer-note" {
+		return false
+	}
+	return true
+}
+
+func collieReplyTargetsNonChat(c *Entry, entryIdx map[string]int, entries []*Entry) bool {
+	if c == nil || c.Re == nil {
+		return false
+	}
+	if strings.TrimSpace(c.Re.Worker) != "" {
+		return true
+	}
+	reEntry := strings.TrimSpace(c.Re.Entry)
+	if reEntry != "" {
+		if idx, ok := entryIdx[reEntry]; ok && idx >= 0 && idx < len(entries) {
+			target := entries[idx]
+			if target != nil {
+				if target.Role == "event" {
+					return true
+				}
+				if target.Role == "user" {
+					return false
+				}
+				if target.Role == "collie" && target.Pick != nil {
+					return false
+				}
+			}
+		}
+	}
+	who := strings.TrimSpace(c.Re.Who)
+	if who != "" && who != "你" && who != "你选择了" {
+		return true
+	}
+	return false
+}
+
+func (sp *Super) collieReplyAnswersChatTriggerLocked(
+	c *Entry, ci int, t *Trigger, ti int, u *Entry, eid string, afterEntryNum int64, asked time.Time,
+	entryIdx map[string]int, entries []*Entry, chatEntryIDs map[string]bool,
+) bool {
+	if !isCollieChatReplyEntry(c) || t == nil {
+		return false
+	}
+	if normalizeThreadID(c.Thread) != normalizeThreadID(t.Thread) {
+		return false
+	}
+	if afterEntryNum > 0 {
+		if cn := idNum(c.ID); cn > 0 && cn <= afterEntryNum {
+			return false
+		}
+	}
+	if ti >= 0 && u != nil {
+		if ci <= ti {
+			return false
+		}
+		if u.Role == "user" {
+			if !u.At.IsZero() && !c.At.IsZero() && c.At.Before(u.At) {
+				return false
+			}
+		} else {
+			if !t.At.IsZero() && !c.At.IsZero() && c.At.Before(t.At) {
+				return false
+			}
+			if u.Pick != nil && !u.Pick.At.IsZero() && !c.At.IsZero() && c.At.Before(u.Pick.At) {
+				return false
+			}
+		}
+	} else if !t.At.IsZero() && !c.At.IsZero() && c.At.Before(t.At) {
+		return false
+	}
+	if c.Re != nil {
+		reEntry := strings.TrimSpace(c.Re.Entry)
+		if reEntry != "" {
+			if eid != "" {
+				if reEntry == eid {
+					return true
+				}
+				if u != nil && u.Role == "user" && u.Re != nil && strings.TrimSpace(u.Re.Entry) == reEntry && !chatEntryIDs[reEntry] {
+					if !asked.IsZero() && !c.At.IsZero() && c.At.Before(asked) {
+						return false
+					}
+					return true
+				}
+				return false
+			}
+			if chatEntryIDs[reEntry] || collieReplyTargetsNonChat(c, entryIdx, entries) {
+				return false
+			}
+			if !asked.IsZero() && !c.At.IsZero() && c.At.Before(asked) {
+				return false
+			}
+			who := strings.TrimSpace(c.Re.Who)
+			return who == "你" || who == "你选择了"
+		}
+		if collieReplyTargetsNonChat(c, entryIdx, entries) {
+			return false
+		}
+		if !asked.IsZero() && !c.At.IsZero() && c.At.Before(asked) {
+			return false
+		}
+		who := strings.TrimSpace(c.Re.Who)
+		return ti < 0 && (who == "你" || who == "你选择了")
+	}
+	if !asked.IsZero() && !c.At.IsZero() && c.At.Before(asked) {
+		return false
+	}
+	return true
+}
+
+func (sp *Super) routerChatTurnStateLocked(status string, retrying, hasQueuedChat bool, queuedChatEntries map[string]bool) (replied bool, turnKind string, pendingAckChat bool) {
+	entries := sp.st.Entries
+	var entryIdx map[string]int
+	ensureEntryIdx := func() map[string]int {
+		if entryIdx == nil {
+			entryIdx = make(map[string]int, len(entries))
+			for i, e := range entries {
+				if e != nil && e.ID != "" {
+					entryIdx[e.ID] = i
+				}
+			}
+		}
+		return entryIdx
+	}
+
+	collectDeliveredChatTrigs := func(ids []string) ([]*Trigger, map[string]bool) {
+		var list []*Trigger
+		chatEntries := make(map[string]bool, len(queuedChatEntries)+len(ids))
+		for k := range queuedChatEntries {
+			chatEntries[k] = true
+		}
+		seen := make(map[string]bool, len(ids))
+		for _, tid := range ids {
+			if tid == "" || seen[tid] {
+				continue
+			}
+			seen[tid] = true
+			t := sp.findTriggerLocked(tid)
+			if t == nil || t.Source != "chat" || t.Status == "ignored" || t.Status == "queued" {
+				continue
+			}
+			list = append(list, t)
+			if eid := chatTriggerEntryID(t); eid != "" {
+				chatEntries[eid] = true
+			}
+		}
+		return list, chatEntries
+	}
+
+	isTriggerAnswered := func(t *Trigger, asked time.Time, chatEntries map[string]bool) bool {
+		idxMap := ensureEntryIdx()
+		eid := chatTriggerEntryID(t)
+		ti := -1
+		var u *Entry
+		if eid != "" {
+			if idx, ok := idxMap[eid]; ok {
+				ti = idx
+				u = entries[idx]
+			}
+		}
+		var afterEntryNum int64
+		if sp.routerTurnDeliverAfter != nil {
+			afterEntryNum = sp.routerTurnDeliverAfter[t.ID]
+		}
+		startIdx := 0
+		if ti >= 0 {
+			startIdx = ti + 1
+		}
+		for ci := len(entries) - 1; ci >= startIdx; ci-- {
+			if sp.collieReplyAnswersChatTriggerLocked(entries[ci], ci, t, ti, u, eid, afterEntryNum, asked, idxMap, entries, chatEntries) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Preserve continuity during the brief window between deliverWithLive
+	// flipping a chat trigger to "delivered" and herdr reporting "working".
+	if (status == "idle" || status == "done") && len(sp.routerPendingAck) > 0 {
+		var ackIDs []string
+		for _, ack := range sp.routerPendingAck {
+			ackIDs = append(ackIDs, ack.triggerIDs...)
+		}
+		ackChatTrigs, ackChatEntries := collectDeliveredChatTrigs(ackIDs)
+		for _, t := range ackChatTrigs {
+			if !isTriggerAnswered(t, sp.routerAskedAt, ackChatEntries) {
+				pendingAckChat = true
+				break
+			}
+		}
+	}
+
+	if status == "starting" {
+		if hasQueuedChat || sp.routerAskedChat {
+			return false, "chat", pendingAckChat
+		}
+		return false, "background", pendingAckChat
+	}
+
+	if status != "working" {
+		return false, "", pendingAckChat
+	}
+
+	asked := sp.routerAskedAt
+	if asked.IsZero() && !retrying {
+		return false, "", pendingAckChat
+	}
+
+	activeChatTrigs, activeChatEntries := collectDeliveredChatTrigs(sp.routerTurnTriggers)
+	if len(activeChatTrigs) > 0 {
+		allAnswered := true
+		for _, t := range activeChatTrigs {
+			if !isTriggerAnswered(t, asked, activeChatEntries) {
+				allAnswered = false
+				break
+			}
+		}
+		if allAnswered {
+			return true, "", pendingAckChat
+		}
+		return false, "chat", pendingAckChat
+	}
+
+	// Fallback when routerTurnTriggers has no chat trigger entries (e.g. direct
+	// retry state or legacy tests setting routerAskedChat without trigger IDs).
+	if sp.routerAskedChat || (retrying && sp.routerRetryWasChat) {
+		if !asked.IsZero() {
+			idxMap := ensureEntryIdx()
+			for i := len(entries) - 1; i >= 0 && !entries[i].At.Before(asked); i-- {
+				ent := entries[i]
+				if ent == nil {
+					continue
+				}
+				if ent.Role == "collie" {
+					if !isCollieChatReplyEntry(ent) || collieReplyTargetsNonChat(ent, idxMap, entries) {
+						continue
+					}
+					replied = true
+					break
+				}
+				if ent.Role == "user" {
+					replied = false
+					break
+				}
+			}
+		}
+		if replied {
+			return true, "", pendingAckChat
+		}
+		return false, "chat", pendingAckChat
+	}
+
+	// Active background turn: never conflate queued human chat into TurnKind="chat".
+	if !asked.IsZero() && !retrying {
+		for i := len(entries) - 1; i >= 0 && !entries[i].At.Before(asked); i-- {
+			if isCollieChatReplyEntry(entries[i]) {
+				replied = true
+				break
+			}
+		}
+	}
+	if replied {
+		return true, "", pendingAckChat
+	}
+	return false, "background", pendingAckChat
+}
+
 func (s *Server) superSnapshot(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.superState(r.Context()))
+	writeJSONETag(w, r, s.superState(r.Context()))
 }
 
 func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
@@ -385,29 +678,38 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ch, done := s.sup.subscribe()
-	defer done()
-	var last string
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
-	beat := time.Now()
+	bc := s.broadcaster()
+	ch, unsub := bc.subscribe(s)
+	defer unsub()
+
+	skipSuperETag := strings.TrimSpace(r.URL.Query().Get("super_etag"))
+	var lastSuperETag string
+	var lastSeq uint64
+	beat := time.NewTicker(15 * time.Second)
+	defer beat.Stop()
 	for {
-		b, _ := json.Marshal(s.superState(r.Context()))
-		if string(b) != last {
-			last = string(b)
-			if sse.send("super", b) != nil {
-				return
+		snap := bc.snapshot()
+		if snap.seq > 0 && snap.seq != lastSeq {
+			lastSeq = snap.seq
+			if snap.hasSuper && snap.superETag != lastSuperETag {
+				if skipSuperETag != "" && matchesIfNoneMatch(skipSuperETag, snap.superETag) {
+					lastSuperETag = snap.superETag
+					skipSuperETag = ""
+				} else {
+					skipSuperETag = ""
+					lastSuperETag = snap.superETag
+					if sse.sendWithID(snap.superETag, "super", snap.superJSON) != nil {
+						return
+					}
+				}
 			}
-			beat = time.Now()
-		} else if time.Since(beat) > 15*time.Second {
-			sse.comment()
-			beat = time.Now()
 		}
 		select {
 		case <-r.Context().Done():
 			return
+		case <-beat.C:
+			sse.comment()
 		case <-ch:
-		case <-tick.C:
 		}
 	}
 }
@@ -547,10 +849,10 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	isInPlace := !isSilentPick && body.InPlace && re != nil && re.Entry != ""
-	var entryID, recededID string
+	var entryID, recededID, pickedLabel string
 	text := body.Text
 	if isSilentPick {
-		pickedLabel := strings.TrimSpace(body.Text)
+		pickedLabel = strings.TrimSpace(body.Text)
 		pickTarget.Pick = &DecisionPick{State: "picked", Text: pickedLabel, At: now}
 		sp.untrackPendingLocked(pickTarget.ID)
 		sp.persistEntryMutationLocked(pickTarget)
@@ -683,6 +985,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		if isSilentPick {
 			t.Immediate = true
 			wakeImmediate = true
+			if tok, ok := sp.activateApprovalOnPickLocked(pickTarget.ID, pickedLabel, t.ID, now); ok {
+				t.ApprovalToken = tok
+			}
 		}
 		if trigChannel != "" {
 			t.Channel = trigChannel
@@ -788,18 +1093,21 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text          string   `json:"text"`
-		Thread        string   `json:"thread"`
-		Re            string   `json:"re"`
-		Topic         string   `json:"topic"`
-		Options       []string `json:"options"`
-		Files         []string `json:"files"`
-		Check         bool     `json:"check"`
-		Reversible    bool     `json:"reversible"`
-		SourceLabel   string   `json:"source_label"`
-		SourceURL     string   `json:"source_url"`
-		SourceHandoff bool     `json:"source_handoff"`
-		NoCopyOpen    bool     `json:"no_copy_open"`
+		Text            string   `json:"text"`
+		Thread          string   `json:"thread"`
+		Re              string   `json:"re"`
+		Topic           string   `json:"topic"`
+		Options         []string `json:"options"`
+		Files           []string `json:"files"`
+		Check           bool     `json:"check"`
+		Reversible      bool     `json:"reversible"`
+		SourceLabel     string   `json:"source_label"`
+		SourceURL       string   `json:"source_url"`
+		SourceHandoff   bool     `json:"source_handoff"`
+		NoCopyOpen      bool     `json:"no_copy_open"`
+		ApprovalAction  string   `json:"approval_action"`
+		ApprovalTarget  string   `json:"approval_target"`
+		ApprovalOptions []string `json:"approval_options"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -807,6 +1115,12 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body.Text) == "" {
 		writeJSON(w, 400, map[string]any{"error": "empty reply"})
 		return
+	}
+	if strings.TrimSpace(body.ApprovalAction) != "" {
+		if _, ok := normalizeApprovalAction(body.ApprovalAction); !ok {
+			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("invalid approval_action %q (supported: feishu_reply | forge_comment | peer_send)", body.ApprovalAction)})
+			return
+		}
 	}
 	if s.sup.dreaming() {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "dream session is offline and silent; write findings to dreams/ instead of messaging the human"})
@@ -817,7 +1131,13 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		URL:     body.SourceURL,
 		Handoff: body.SourceHandoff,
 	}, body.NoCopyOpen, body.Topic, body.Reversible)
+	if len(e.Options) > 0 && (strings.TrimSpace(body.ApprovalAction) != "" || strings.TrimSpace(body.ApprovalTarget) != "" || len(body.ApprovalOptions) > 0) {
+		_ = s.sup.SetApprovalScope(e.ID, body.ApprovalAction, body.ApprovalTarget, body.ApprovalOptions)
+	}
 	res := map[string]any{"ok": true, "entry": e.ID}
+	if len(e.Options) > 0 {
+		res["approval_pending"] = true
+	}
 	if e.Topic != "" {
 		res["topic"] = e.Topic
 	}
@@ -2025,6 +2345,8 @@ func (s *Server) superWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	cp.LastReportClipped = false
 	cp.LastErrorClipped = false
+	silencedByPane, silencedByName := sp.workerBlockedSilencedSetLocked(sp.now())
+	cp.AskSilenced = !cp.Ended && cp.Status == "blocked" && (silencedByPane[cp.PaneID] || silencedByName[cp.Name])
 	sp.mu.Unlock()
 
 	ended := s.findEndedForWorker(&cp)
@@ -2049,8 +2371,7 @@ func writeJSONETag(w http.ResponseWriter, r *http.Request, v any) {
 		writeJSON(w, 200, v)
 		return
 	}
-	sum := sha256.Sum256(b)
-	etag := `"` + hex.EncodeToString(sum[:12]) + `"`
+	etag := jsonContentETag(b)
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "no-cache")
 	if etagMatches(r, etag) {
@@ -2323,22 +2644,89 @@ func (s *Server) superTyping(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// superEarlier is Collie's chat before a given entry, a page at a time,
-// oldest first: what the page shows when you scroll back past what it has.
-// Optional `until=<entryID>` jumps straight down to a target message (plus a
-// small context cushion before it) in a single round-trip.
+// superEarlier serves Collie's chat history, oldest first, in three modes:
+//   - anchor=<id>&win=<N>: bidirectional context window around a target entry;
+//   - after=<id>&limit=<N>: forward pagination toward newer entries;
+//   - before=<id>[&limit=<N>|&until=<id>]: backward pagination (backward compatible).
 func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
-	before := idNum(r.URL.Query().Get("before"))
+	q := r.URL.Query()
+	const (
+		defaultPage = 80
+		maxPage     = 200
+		defaultWin  = 120
+		maxWin      = 200
+	)
+	parseBounded := func(raw string, def, maxV int) int {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+			if n > maxV {
+				return maxV
+			}
+			return n
+		}
+		return def
+	}
+	sp := s.sup
+	if q.Has("anchor") {
+		anchor := idNum(q.Get("anchor"))
+		if anchor <= 0 {
+			writeJSON(w, 400, map[string]any{"error": "anchor?"})
+			return
+		}
+		win := parseBounded(q.Get("win"), defaultWin, maxWin)
+		sp.flush() // what memory has but the DB not yet
+		es, hasOlder, hasNewer := entryHistoryWindow(sp.db, mainThread, anchor, win)
+		if es == nil {
+			es = []*Entry{}
+		}
+		oldestID, newestID := "", ""
+		if len(es) > 0 {
+			oldestID, newestID = es[0].ID, es[len(es)-1].ID
+		}
+		writeJSON(w, 200, map[string]any{
+			"entries":   es,
+			"more":      hasOlder,
+			"has_older": hasOlder,
+			"has_newer": hasNewer,
+			"oldest_id": oldestID,
+			"newest_id": newestID,
+		})
+		return
+	}
+	if q.Has("after") {
+		after := idNum(q.Get("after"))
+		if after <= 0 {
+			writeJSON(w, 400, map[string]any{"error": "after?"})
+			return
+		}
+		limit := parseBounded(q.Get("limit"), defaultPage, maxPage)
+		sp.flush()
+		es, hasNewer := entryHistoryAfter(sp.db, mainThread, after, limit)
+		if es == nil {
+			es = []*Entry{}
+		}
+		oldestID, newestID := "", ""
+		if len(es) > 0 {
+			oldestID, newestID = es[0].ID, es[len(es)-1].ID
+		}
+		writeJSON(w, 200, map[string]any{
+			"entries":   es,
+			"more":      hasNewer,
+			"has_newer": hasNewer,
+			"oldest_id": oldestID,
+			"newest_id": newestID,
+		})
+		return
+	}
+	before := idNum(q.Get("before"))
 	if before <= 0 {
 		writeJSON(w, 400, map[string]any{"error": "before?"})
 		return
 	}
-	sp := s.sup
 	sp.flush() // what memory has but the DB not yet
-	const page = 80
+	page := parseBounded(q.Get("limit"), defaultPage, maxPage)
 	var es []*Entry
 	var more bool
-	if until := idNum(r.URL.Query().Get("until")); until > 0 && until < before {
+	if until := idNum(q.Get("until")); until > 0 && until < before {
 		es, more = entryHistoryUntil(sp.db, mainThread, before, until, 36, 10000)
 	} else {
 		es = entryHistory(sp.db, mainThread, before, page+1)
@@ -2353,7 +2741,17 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	for i, j := 0, len(es)-1; i < j; i, j = i+1, j-1 {
 		es[i], es[j] = es[j], es[i]
 	}
-	writeJSON(w, 200, map[string]any{"entries": es, "more": more})
+	oldestID, newestID := "", ""
+	if len(es) > 0 {
+		oldestID, newestID = es[0].ID, es[len(es)-1].ID
+	}
+	writeJSON(w, 200, map[string]any{
+		"entries":   es,
+		"more":      more,
+		"has_older": more,
+		"oldest_id": oldestID,
+		"newest_id": newestID,
+	})
 }
 
 // superSearch searches full chat:main history for user/collie messages.
@@ -2901,25 +3299,43 @@ func (s *Server) superFeishuReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ChatID           string `json:"chat_id"`
-		ReplyToMessageID string `json:"reply_to_message_id"`
-		Text             string `json:"text"`
-		Confirm          bool   `json:"confirm"`
-		NoMention        bool   `json:"no_mention"`
+		ChatID           string       `json:"chat_id"`
+		ReplyToMessageID string       `json:"reply_to_message_id"`
+		Text             string       `json:"text"`
+		Confirm          confirmParam `json:"confirm"`
+		ApprovalToken    string       `json:"approval_token"`
+		NoMention        bool         `json:"no_mention"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	if !body.Confirm {
-		writeJSON(w, 400, map[string]any{"error": "必须先获主人明确确认并传入 confirm: true 才能向飞书群回复"})
+	confirmed, token := resolveConfirmToken(body.Confirm, body.ApprovalToken)
+	if !confirmed {
+		writeJSON(w, 400, map[string]any{"error": "必须先获主人明确确认并传入有效审批令牌（confirm / approval_token）才能向飞书群回复"})
+		return
+	}
+	targetKey := strings.TrimSpace(body.ChatID) + ":" + strings.TrimSpace(body.ReplyToMessageID)
+	if err := s.sup.validateApprovalToken(token, approvalActionFeishuReply, targetKey); err != nil {
+		resp := map[string]any{"error": err.Error()}
+		if code := approvalErrCode(err); code != "" {
+			resp["code"] = code
+		}
+		writeJSON(w, approvalHTTPStatus(err), resp)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	receipt, err := s.sup.feishu.ReplyFeedbackGroup(ctx, body.ChatID, body.ReplyToMessageID, body.Text, FeishuFeedbackReplyOptions{
 		NoMention: body.NoMention,
+		BeforeSend: func() error {
+			return s.sup.consumeApprovalToken(token, approvalActionFeishuReply, targetKey)
+		},
 	})
 	if err != nil {
+		if code := approvalErrCode(err); code != "" {
+			writeJSON(w, approvalHTTPStatus(err), map[string]any{"error": err.Error(), "code": code})
+			return
+		}
 		msg := err.Error()
 		if s.sup.integrations != nil {
 			msg = s.sup.integrations.redact(msg)
@@ -2947,19 +3363,33 @@ func (s *Server) superForgeComment(w http.ResponseWriter, r *http.Request) {
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.PathValue("kind")))
 	var req struct {
-		Thread  string `json:"thread"`
-		Repo    string `json:"repo"`
-		Number  int    `json:"number"`
-		Kind    string `json:"kind"`
-		Body    string `json:"body"`
-		Text    string `json:"text"`
-		Confirm bool   `json:"confirm"`
+		Thread        string       `json:"thread"`
+		Repo          string       `json:"repo"`
+		Number        int          `json:"number"`
+		Kind          string       `json:"kind"`
+		Body          string       `json:"body"`
+		Text          string       `json:"text"`
+		Confirm       confirmParam `json:"confirm"`
+		ApprovalToken string       `json:"approval_token"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
-	if !req.Confirm {
-		writeJSON(w, 400, map[string]any{"error": "必须先获主人明确确认并传入 confirm: true 才能在远端发表评论"})
+	confirmed, token := resolveConfirmToken(req.Confirm, req.ApprovalToken)
+	if !confirmed {
+		writeJSON(w, 400, map[string]any{"error": "必须先获主人明确确认并传入有效审批令牌（confirm / approval_token）才能在远端发表评论"})
+		return
+	}
+	preTarget := strings.TrimSpace(req.Thread)
+	if preTarget == "" && strings.TrimSpace(req.Repo) != "" && req.Number > 0 {
+		preTarget = fmt.Sprintf("%s:%s#%d", kind, normalizeForgeRepo(req.Repo), req.Number)
+	}
+	if err := s.sup.validateApprovalToken(token, approvalActionForgeComment, preTarget); err != nil {
+		resp := map[string]any{"error": err.Error()}
+		if code := approvalErrCode(err); code != "" {
+			resp["code"] = code
+		}
+		writeJSON(w, approvalHTTPStatus(err), resp)
 		return
 	}
 	repo := strings.TrimSpace(req.Repo)
@@ -3002,6 +3432,16 @@ func (s *Server) superForgeComment(w http.ResponseWriter, r *http.Request) {
 	ga, ok := adapter.(*GitForgeAdapter)
 	if !ok {
 		writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("接入 %s 不支持发表代码托管评论", kind)})
+		return
+	}
+
+	finalTarget := fmt.Sprintf("%s:%s#%d", kind, normalizeForgeRepo(repo), number)
+	if err := s.sup.consumeApprovalToken(token, approvalActionForgeComment, finalTarget); err != nil {
+		resp := map[string]any{"error": err.Error()}
+		if code := approvalErrCode(err); code != "" {
+			resp["code"] = code
+		}
+		writeJSON(w, approvalHTTPStatus(err), resp)
 		return
 	}
 

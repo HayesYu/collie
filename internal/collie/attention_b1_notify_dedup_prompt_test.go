@@ -26,7 +26,7 @@ func TestAttentionB1RouterPromptContract(t *testing.T) {
 	for _, want := range []string{
 		"Ending with a question/confirmation",
 		"(one tap, no typing)",
-		"research until you have a clear pick",
+		"gather facts via a read-only worker for a clear pick",
 		"include key facts/evidence",
 		"put your recommended pick first",
 		"Handle reversible, high-confidence calls yourself and brief the outcome.",

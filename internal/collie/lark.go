@@ -198,27 +198,6 @@ var genericWorkerSlugs = map[string]bool{
 	"antigravity": true, "agy": true, "pi": true, "omp": true,
 }
 
-var genericSubtitleQuotes = map[string]bool{
-	"好": true, "好的": true, "行": true, "嗯": true, "是的": true, "是": true, "否": true,
-	"对": true, "继续": true, "确认": true, "收到": true, "谢谢": true, "感谢": true,
-	"明白": true, "了解": true, "知道了": true, "可以": true, "开始": true, "执行": true,
-	"同意": true, "通过": true, "拒绝": true, "取消": true, "跳过": true, "已处理": true,
-	"完成": true, "完成了": true, "搞定": true, "完成了一轮": true, "等你确认": true,
-	"已退出": true, "已停止": true, "出错了": true, "启动失败": true,
-	"回来了（herdr 恢复了它的窗格）": true,
-	"ok": true, "okay": true, "yes": true, "no": true, "y": true, "n": true,
-	"go": true, "go ahead": true, "continue": true, "proceed": true,
-	"confirm": true, "confirmed": true, "ack": true, "done": true,
-	"thanks": true, "thx": true, "lgtm": true, "sure": true, "yep": true, "nope": true,
-}
-
-var barePointerWords = map[string]bool{
-	"详见": true, "见": true, "参考": true, "路径": true, "文件": true, "代码": true, "日志": true,
-	"collie": true, "collie · 需要你": true, "collie · 出错了": true, "collie · 已处理": true,
-	"需要你": true, "出错了": true, "已处理": true,
-	"see": true, "path": true, "file": true,
-}
-
 // boundCJKSuffixes are single CJK characters that usually form a compound noun
 // with the preceding topic (e.g. "登录" + "态") rather than starting a new clause.
 const boundCJKSuffixes = "态率数量性化中里内外上下前后时页端器层口点项组表库池链键值码权费额度期制型版号名称词语句段文图片卡"
@@ -412,38 +391,16 @@ func isReadableWorkerLabel(label, workerName string) bool {
 	return false
 }
 
-func firstSentenceOfLine(s string) string {
-	r := []rune(s)
-	for i, ch := range r {
-		switch ch {
-		case '。', '；', ';':
-			return strings.TrimRight(string(r[:i]), " \t·•-—/:：,，;；、|。.")
-		case '？', '?', '！', '!':
-			return strings.TrimSpace(string(r[:i+1]))
-		case '.':
-			if i == len(r)-1 || unicode.IsSpace(r[i+1]) {
-				return strings.TrimRight(string(r[:i]), " \t·•-—/:：,，;；、|。.")
-			}
-		}
-	}
-	return strings.TrimRight(s, " \t·•-—/:：,，;；、|。.")
-}
-
-func extractFirstSubtitleSentence(raw string) string {
+func firstVisibleBodyLine(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	s := sanitizeFeishuCardText(raw)
 	s = feishuSubBrTagRe.ReplaceAllString(s, "\n")
 	s = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s)
-	inFence := false
 	for _, line := range strings.Split(s, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-			continue
-		}
-		if inFence || trimmed == "" || feishuSubDividerRe.MatchString(trimmed) {
+		if trimmed == "" || strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") || feishuSubDividerRe.MatchString(trimmed) {
 			continue
 		}
 		for range 4 {
@@ -458,36 +415,12 @@ func extractFirstSubtitleSentence(raw string) string {
 				break
 			}
 		}
-		if strings.HasPrefix(trimmed, "|") && strings.HasSuffix(trimmed, "|") {
-			cells := strings.Split(strings.Trim(trimmed, "|"), "|")
-			var kept []string
-			for _, c := range cells {
-				if c = strings.TrimSpace(c); c != "" {
-					kept = append(kept, c)
-				}
-			}
-			trimmed = strings.Join(kept, " · ")
+		cleaned := collapseSingleLine(stripFeishuSubtitleMarkdown(trimmed))
+		if cleaned != "" {
+			return cleaned
 		}
-		cleaned := stripFeishuSubtitleNoise(stripFeishuSubtitleMarkdown(trimmed))
-		if cleaned == "" || barePointerWords[strings.ToLower(cleaned)] {
-			continue
-		}
-		sent := firstSentenceOfLine(cleaned)
-		sent = strings.TrimSpace(sent)
-		if sent == "" || barePointerWords[strings.ToLower(sent)] {
-			continue
-		}
-		return sent
 	}
 	return ""
-}
-
-func isGenericSubtitleQuote(s string) bool {
-	norm := strings.ToLower(strings.Trim(strings.TrimSpace(s), " \t。！？?!.：:,，;；·-—「」\"'"))
-	if norm == "" || utf8.RuneCountInString(norm) < 2 {
-		return true
-	}
-	return genericSubtitleQuotes[norm]
 }
 
 func normalizeDedupKey(s string) string {
@@ -574,37 +507,70 @@ func dedupContextAgainstTopic(ctx, topic string) string {
 	return ctx
 }
 
-// feishuSingleNoticeContext extracts the most specific single-line context for
-// one notice in priority order: readable Worker label > quote summary > first
-// sentence of the Markdown-stripped body.
+func textDuplicatesSubtitle(target, cand string) bool {
+	targetNorm := normalizeDedupKey(target)
+	candNorm := normalizeDedupKey(cand)
+	if targetNorm == "" || candNorm == "" {
+		return false
+	}
+	if targetNorm == candNorm {
+		return true
+	}
+	if rest, ok := hasFoldRunePrefix(targetNorm, candNorm); ok {
+		if rest == "" {
+			return true
+		}
+		candRunes := []rune(candNorm)
+		lastCand := candRunes[len(candRunes)-1]
+		firstRest, _ := utf8.DecodeRuneInString(rest)
+		if !(isASCIIAlphaNum(lastCand) && isASCIIAlphaNum(firstRest)) {
+			return true
+		}
+	}
+	return false
+}
+
+func feishuSubtitleDuplicatesBody(cand string, n notice) bool {
+	if cand == "" {
+		return true
+	}
+	if line := firstVisibleBodyLine(n.text); textDuplicatesSubtitle(line, cand) {
+		return true
+	}
+	if n.re != nil {
+		qt := strings.TrimSpace(n.re.Text)
+		if n.re.Who == "你选择了" {
+			qt = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(qt, "「"), "」"))
+		}
+		if line := firstVisibleBodyLine(qt); textDuplicatesSubtitle(line, cand) {
+			return true
+		}
+	}
+	return false
+}
+
+// feishuSingleNoticeContext returns optional single-line metadata for one
+// notice card header. It only emits a human-readable Worker label that is
+// distinct from both the header topic and the card's rendered body/quote; it
+// never copies excerpts from the message body or inline quote into
+// header.subtitle (chat-list and mobile push previews use config.summary).
 func feishuSingleNoticeContext(n notice, topic string) string {
 	workerName := ""
 	if n.re != nil {
 		workerName = n.re.Worker
 	}
-	if wl := cleanWorkerLabel(n.workerLabel); isReadableWorkerLabel(wl, workerName) {
-		cand := stripFeishuSubtitleNoise(stripFeishuSubtitleMarkdown(wl))
-		if cand = dedupContextAgainstTopic(cand, topic); cand != "" {
-			return cand
-		}
+	wl := cleanWorkerLabel(n.workerLabel)
+	if !isReadableWorkerLabel(wl, workerName) {
+		return ""
 	}
-	if n.re != nil && strings.TrimSpace(n.re.Text) != "" {
-		qt := strings.TrimSpace(n.re.Text)
-		if n.re.Who == "你选择了" {
-			qt = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(qt, "「"), "」"))
-		}
-		if cand := extractFirstSubtitleSentence(qt); cand != "" && !isGenericSubtitleQuote(cand) {
-			if cand = dedupContextAgainstTopic(cand, topic); cand != "" {
-				return cand
-			}
-		}
+	cand := stripFeishuSubtitleNoise(stripFeishuSubtitleMarkdown(wl))
+	if cand = dedupContextAgainstTopic(cand, topic); cand == "" {
+		return ""
 	}
-	if cand := extractFirstSubtitleSentence(n.text); cand != "" {
-		if cand = dedupContextAgainstTopic(cand, topic); cand != "" {
-			return cand
-		}
+	if feishuSubtitleDuplicatesBody(cand, n) {
+		return ""
 	}
-	return ""
+	return cand
 }
 
 func feishuCombineTopicAndContext(topic, ctx string, maxRunes int, preserveCtx bool) string {
@@ -774,13 +740,16 @@ func feishuBatchTopicWithSuffix(uniqueTopics []string, hasUntagged bool, suffixL
 
 // feishuCardHeaderFields computes the Feishu Card 2.0 header title & subtitle:
 //   - Normal default cards promote the short topic (or concise multi-topic join)
-//     to header.title and put specific context / batch count in header.subtitle
-//     without repeating the topic name (falling back to "Collie" only when untagged).
+//     to header.title (falling back to "Collie" only when untagged).
 //   - Actionable / error / resolved cards drop the redundant "Collie · " prefix
 //     and synthesize "话题 · 需要你" / "话题 · 出错了" / "话题 · 已处理" (or compact
 //     multi-topic equivalents) in header.title, falling back to "需要你" / "出错了" /
-//     "已处理" when untagged so header.subtitle gets the full width for context
-//     or batch summaries.
+//     "已处理" when untagged.
+//   - header.subtitle only carries additive metadata not rendered in the card
+//     body: a readable Worker label (deduplicated against topic and body/quote)
+//     on single-notice cards, or a compact count summary on multi-notice batches.
+//     Single cards without distinct metadata omit header.subtitle cleanly while
+//     config.summary.content continues to provide chat-list and push previews.
 func feishuCardHeaderFields(ns []notice, statusTitle, template string) (title, subtitle string) {
 	if template != "default" {
 		statusTitle = trimCollieStatusPrefix(statusTitle)
@@ -949,6 +918,9 @@ var larkEscape = strings.NewReplacer("<", "&lt;", ">", "&gt;", "*", "\\*", "`", 
 var mdMarks = strings.NewReplacer("**", "", "__", "", "`", "")
 
 func cardSummary(ns []notice) string {
+	if len(ns) == 0 {
+		return "Collie"
+	}
 	pick := ns[len(ns)-1]
 	for _, n := range ns {
 		if n.tone == "error" {

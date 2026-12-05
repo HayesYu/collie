@@ -74,7 +74,7 @@ func TestAssistantIdentityFrontendContract(t *testing.T) {
 		`id="id-name-input"`,
 		`id="id-avatar-file"`,
 		`id="id-name-cnt"`,
-		`collie.banner.workingName`,
+		`collie.banner.act.retrying`,
 		`{ name: identityDisplayName() }`,
 		`identityDisplayName()`,
 		// Bitmap opt-out of the legacy dark-mode icon invert.

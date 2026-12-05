@@ -70,14 +70,14 @@ func TestFeishuCardHeaderTopicVariants(t *testing.T) {
 	wantAt := "<at id=" + ownerID + "></at>"
 	link := "http://127.0.0.1:7788/#/collie"
 
-	t.Run("without topic keeps Collie fallback title and displays specific context subtitle", func(t *testing.T) {
+	t.Run("without topic keeps Collie fallback title, omits body-duplicate subtitle, and preserves config.summary", func(t *testing.T) {
 		cases := []struct {
-			name     string
-			entry    Entry
-			resolved string
-			wantTit  string
-			wantTpl  string
-			wantSub  string
+			name        string
+			entry       Entry
+			resolved    string
+			wantTit     string
+			wantTpl     string
+			wantSummary string
 		}{
 			{"normal", Entry{ID: "e1", Text: "构建完成"}, "", "Collie", "default", "构建完成"},
 			{"decision", Entry{ID: "e2", Text: "选哪个？", Options: []string{"A", "B"}}, "", "需要你", "orange", "选哪个？"},
@@ -96,13 +96,16 @@ func TestFeishuCardHeaderTopicVariants(t *testing.T) {
 			if gotTit != tc.wantTit || gotTpl != tc.wantTpl {
 				t.Fatalf("%s: header=(%q, %q), want (%q, %q)", tc.name, gotTit, gotTpl, tc.wantTit, tc.wantTpl)
 			}
-			if sub, has := cardHeaderSubtitle(doc); !has || sub != tc.wantSub {
-				t.Fatalf("%s: subtitle=(%q, %v), want (%q, true)", tc.name, sub, has, tc.wantSub)
+			if sub, has := cardHeaderSubtitle(doc); has {
+				t.Fatalf("%s: subtitle=(%q, %v), want omitted", tc.name, sub, has)
+			}
+			if doc.Config.Summary.Content != tc.wantSummary {
+				t.Fatalf("%s: config.summary.content=%q, want %q", tc.name, doc.Config.Summary.Content, tc.wantSummary)
 			}
 		}
 	})
 
-	t.Run("with topic promotes topic on default card and merges topic with status on status cards", func(t *testing.T) {
+	t.Run("with topic promotes topic on default card, merges topic with status on status cards, and omits duplicate subtitle", func(t *testing.T) {
 		const topic = "版本发版评审"
 		cases := []struct {
 			name        string
@@ -110,7 +113,7 @@ func TestFeishuCardHeaderTopicVariants(t *testing.T) {
 			resolved    string
 			wantTit     string
 			wantTpl     string
-			wantSub     string
+			wantSummary string
 			wantMention bool
 			wantAction  string
 		}{
@@ -131,9 +134,11 @@ func TestFeishuCardHeaderTopicVariants(t *testing.T) {
 			if gotTit != tc.wantTit || gotTpl != tc.wantTpl {
 				t.Fatalf("%s: header=(%q, %q), want (%q, %q)", tc.name, gotTit, gotTpl, tc.wantTit, tc.wantTpl)
 			}
-			sub, has := cardHeaderSubtitle(doc)
-			if !has || sub != tc.wantSub {
-				t.Fatalf("%s: subtitle=(%q, %v), want (%q, true)", tc.name, sub, has, tc.wantSub)
+			if sub, has := cardHeaderSubtitle(doc); has {
+				t.Fatalf("%s: subtitle=(%q, %v), want omitted", tc.name, sub, has)
+			}
+			if doc.Config.Summary.Content != tc.wantSummary {
+				t.Fatalf("%s: config.summary.content=%q, want %q", tc.name, doc.Config.Summary.Content, tc.wantSummary)
 			}
 			if gotAt := strings.Contains(raw, wantAt); gotAt != tc.wantMention {
 				t.Fatalf("%s: hasMention=%v, want %v\n%s", tc.name, gotAt, tc.wantMention, raw)
@@ -208,9 +213,11 @@ func TestFeishuCardTopicSanitizeClipAndEscape(t *testing.T) {
 		if tit != wantTitle {
 			t.Fatalf("plain_text title roundtrip = %q, want %q", tit, wantTitle)
 		}
-		sub, has := cardHeaderSubtitle(doc)
-		if !has || sub != "完成" {
-			t.Fatalf("plain_text subtitle = (%q, %v), want (完成, true)", sub, has)
+		if sub, has := cardHeaderSubtitle(doc); has {
+			t.Fatalf("plain_text subtitle = (%q, %v), want omitted", sub, has)
+		}
+		if doc.Config.Summary.Content != "完成" {
+			t.Fatalf("plain_text summary = %q, want 完成", doc.Config.Summary.Content)
 		}
 
 		mixedRaw := larkCard([]notice{
@@ -256,8 +263,11 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, optDoc); tit != "灰度发布 · 需要你" || tpl != "orange" {
 		t.Fatalf("opt initial header = (%q, %q), want (灰度发布 · 需要你, orange)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(optDoc); !has || sub != "是否切 10% 流量？" {
-		t.Fatalf("opt initial subtitle = (%q, %v), want (是否切 10%% 流量？, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(optDoc); has {
+		t.Fatalf("opt initial subtitle = (%q, %v), want omitted", sub, has)
+	}
+	if optDoc.Config.Summary.Content != "灰度发布是否切 10% 流量？" {
+		t.Fatalf("opt initial summary = %q, want 灰度发布是否切 10%% 流量？", optDoc.Config.Summary.Content)
 	}
 	if !strings.Contains(extractCardContent(optCall.Body), "<at id="+ownerID+"></at>") {
 		t.Fatalf("opt initial card missing <at> mention")
@@ -282,8 +292,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, pickDoc); tit != "灰度发布 · 已处理" || tpl != "grey" {
 		t.Fatalf("pick_opt updated header = (%q, %q), want (灰度发布 · 已处理, grey)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(pickDoc); !has || sub != "是否切 10% 流量？" {
-		t.Fatalf("pick_opt updated subtitle = (%q, %v), want (是否切 10%% 流量？, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(pickDoc); has {
+		t.Fatalf("pick_opt updated subtitle = (%q, %v), want omitted", sub, has)
 	}
 	if strings.Contains(pickCardRaw, "<at") {
 		t.Fatalf("pick_opt updated card must not contain <at>:\n%s", pickCardRaw)
@@ -306,8 +316,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, dupDoc); tit != "灰度发布 · 已处理" || tpl != "grey" {
 		t.Fatalf("alreadyResolved card header = (%q, %q), want (灰度发布 · 已处理, grey)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(dupDoc); !has || sub != "是否切 10% 流量？" {
-		t.Fatalf("alreadyResolved card subtitle = (%q, %v), want (是否切 10%% 流量？, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(dupDoc); has {
+		t.Fatalf("alreadyResolved card subtitle = (%q, %v), want omitted", sub, has)
 	}
 
 	// 2) Inherited topic via multi-hop Re.Entry chain on a --check todo card:
@@ -329,8 +339,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, chkDoc); tit != "登录白屏排查 · 需要你" || tpl != "orange" {
 		t.Fatalf("inherited --check card header = (%q, %q), want (登录白屏排查 · 需要你, orange)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(chkDoc); !has || sub != "顺便看下刷新令牌" {
-		t.Fatalf("inherited --check card subtitle = (%q, %v), want (顺便看下刷新令牌, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(chkDoc); has {
+		t.Fatalf("inherited --check card subtitle = (%q, %v), want omitted", sub, has)
 	}
 
 	ackResp, err := fa.handleCardAction(ctx, &larkcallback.CardActionTriggerEvent{
@@ -349,8 +359,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, ackDoc); tit != "登录白屏排查 · 已处理" || tpl != "grey" {
 		t.Fatalf("ack updated header = (%q, %q), want (登录白屏排查 · 已处理, grey)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(ackDoc); !has || sub != "顺便看下刷新令牌" {
-		t.Fatalf("ack updated subtitle = (%q, %v), want (顺便看下刷新令牌, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(ackDoc); has {
+		t.Fatalf("ack updated subtitle = (%q, %v), want omitted", sub, has)
 	}
 
 	// 3) Inherited topic via Worker.Topic and Worker.OriginEntry (without --topic on reply).
@@ -378,8 +388,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, pipeDoc); tit != "流水线巡检" || tpl != "default" {
 		t.Fatalf("worker topic card header = (%q, %q), want (流水线巡检, default)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(pipeDoc); !has || sub != "流水线全部绿灯" {
-		t.Fatalf("worker topic card subtitle = (%q, %v), want (流水线全部绿灯, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(pipeDoc); has {
+		t.Fatalf("worker topic card subtitle = (%q, %v), want omitted", sub, has)
 	}
 
 	if err := sp.Report("wk-origin", "缓存命中率提升至 92%。"); err != nil {
@@ -396,8 +406,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, origDoc); tit != "构建缓存优化" || tpl != "default" {
 		t.Fatalf("worker origin fallback header = (%q, %q), want (构建缓存优化, default)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(origDoc); !has || sub != "缓存命中率提升至 92%" {
-		t.Fatalf("worker origin fallback card subtitle = (%q, %v), want (缓存命中率提升至 92%%, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(origDoc); has {
+		t.Fatalf("worker origin fallback card subtitle = (%q, %v), want omitted", sub, has)
 	}
 
 	// 4) Topic pivot: closer explicit topic overrides older ancestor topic.
@@ -413,8 +423,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, pivotDoc); tit != "监控指标收敛" || tpl != "default" {
 		t.Fatalf("pivoted topic header = (%q, %q), want (监控指标收敛, default)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(pivotDoc); !has || sub != "这里顺手开一个新话题" {
-		t.Fatalf("pivoted topic subtitle = (%q, %v), want (这里顺手开一个新话题, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(pivotDoc); has {
+		t.Fatalf("pivoted topic subtitle = (%q, %v), want omitted", sub, has)
 	}
 
 	// 5) Web-side SyncResolved (PATCH) preserves inherited topic in patched card header.
@@ -442,8 +452,8 @@ func TestFeishuCardTopicInheritanceAndCallbacks(t *testing.T) {
 	if tit, tpl := cardHeaderTitle(t, patchDoc); tit != "登录白屏排查 · 已处理" || tpl != "grey" {
 		t.Fatalf("SyncResolved patched header = (%q, %q), want (登录白屏排查 · 已处理, grey)", tit, tpl)
 	}
-	if sub, has := cardHeaderSubtitle(patchDoc); !has || sub != "顺便看下刷新令牌" {
-		t.Fatalf("SyncResolved patched subtitle = (%q, %v), want (顺便看下刷新令牌, true)", sub, has)
+	if sub, has := cardHeaderSubtitle(patchDoc); has {
+		t.Fatalf("SyncResolved patched subtitle = (%q, %v), want omitted", sub, has)
 	}
 
 	// 6) Cycle safety in Re.Entry chain returns empty cleanly.
@@ -466,8 +476,11 @@ func TestLarkCardAndSendNoticesTopicDisplay(t *testing.T) {
 		if tit, tpl := cardHeaderTitle(t, single); tit != "发布巡检" || tpl != "default" {
 			t.Fatalf("single notice header = (%q, %q), want (发布巡检, default)", tit, tpl)
 		}
-		if sub, has := cardHeaderSubtitle(single); !has || sub != "任务完成了" {
-			t.Fatalf("single notice subtitle = (%q, %v), want (任务完成了, true)", sub, has)
+		if sub, has := cardHeaderSubtitle(single); has {
+			t.Fatalf("single notice subtitle = (%q, %v), want omitted", sub, has)
+		}
+		if single.Config.Summary.Content != "任务完成了" {
+			t.Fatalf("single notice summary = %q, want 任务完成了", single.Config.Summary.Content)
 		}
 		if body, _ := single.Body.Elements[0]["content"].(string); strings.Contains(body, "发布巡检") {
 			t.Fatalf("single notice body should not duplicate header topic:\n%s", body)
@@ -544,12 +557,14 @@ func TestLarkCardAndSendNoticesTopicDisplay(t *testing.T) {
 		if tit, tpl := cardHeaderTitle(t, plainDoc); tit != "队列积压排查" || tpl != "default" {
 			t.Fatalf("SendNotices plain inherited header = (%q, %q), want (队列积压排查, default)", tit, tpl)
 		}
-		if sub, has := cardHeaderSubtitle(plainDoc); !has || sub != "积压已清零，吞吐恢复" {
-			t.Fatalf("SendNotices plain inherited subtitle = (%q, %v), want (积压已清零，吞吐恢复, true)", sub, has)
+		if sub, has := cardHeaderSubtitle(plainDoc); has {
+			t.Fatalf("SendNotices plain inherited subtitle = (%q, %v), want omitted", sub, has)
+		}
+		if plainDoc.Config.Summary.Content != "积压已清零，吞吐恢复。" {
+			t.Fatalf("SendNotices plain summary = %q, want 积压已清零，吞吐恢复。", plainDoc.Config.Summary.Content)
 		}
 
 		// Single interactive (--check) notice -> routes through SendReply with inherited topic + ack button.
-		// Quote "排查队列积压" duplicates topic "队列积压排查", so subtitle falls through to the body sentence.
 		if err := fa.SendNotices(ctx, []notice{{entryID: awayCheck.ID, text: awayCheck.Text, check: true}}, "http://127.0.0.1:7788"); err != nil {
 			t.Fatalf("SendNotices check: %v", err)
 		}
@@ -560,12 +575,15 @@ func TestLarkCardAndSendNoticesTopicDisplay(t *testing.T) {
 		if tit, tpl := cardHeaderTitle(t, chkDoc); tit != "队列积压排查 · 需要你" || tpl != "orange" {
 			t.Fatalf("SendNotices interactive header = (%q, %q), want (队列积压排查 · 需要你, orange)", tit, tpl)
 		}
-		if sub, has := cardHeaderSubtitle(chkDoc); !has || sub != "告警阈值已放宽，请复核" {
-			t.Fatalf("SendNotices interactive inherited subtitle = (%q, %v), want (告警阈值已放宽，请复核, true)", sub, has)
+		if sub, has := cardHeaderSubtitle(chkDoc); has {
+			t.Fatalf("SendNotices interactive inherited subtitle = (%q, %v), want omitted", sub, has)
+		}
+		if chkDoc.Config.Summary.Content != "告警阈值已放宽，请复核。" {
+			t.Fatalf("SendNotices interactive summary = %q, want 告警阈值已放宽，请复核。", chkDoc.Config.Summary.Content)
 		}
 	})
 
-	t.Run("legacy larkSend outbox carries ReplyWithTopic topic to header title and deduplicates subtitle", func(t *testing.T) {
+	t.Run("legacy larkSend outbox carries ReplyWithTopic topic to header title without duplicating body in subtitle", func(t *testing.T) {
 		sent := fakeLark(t)
 		sp := &Super{
 			st:   &State{Settings: Settings{NotifyLark: true, NotifyLevel: "normal"}, Threads: map[string]*Thread{}, Workers: map[string]*Worker{}, Dismissed: map[string]bool{}},
@@ -584,8 +602,11 @@ func TestLarkCardAndSendNoticesTopicDisplay(t *testing.T) {
 		}
 		got := string(b)
 		if !strings.Contains(got, `"title":{"content":"夜间批处理","tag":"plain_text"}`) ||
-			!strings.Contains(got, `"subtitle":{"content":"已完成","tag":"plain_text"}`) {
-			t.Fatalf("legacy larkSend card missing upgraded topic header:\n%s", got)
+			!strings.Contains(got, `"summary":{"content":"夜间批处理已完成。"}`) {
+			t.Fatalf("legacy larkSend card missing upgraded topic header or summary:\n%s", got)
+		}
+		if strings.Contains(got, `"subtitle"`) {
+			t.Fatalf("legacy larkSend card must not duplicate body text into header.subtitle:\n%s", got)
 		}
 	})
 }

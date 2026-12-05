@@ -184,8 +184,6 @@
       peersPayload = pr;
       d.data = pr;
       d._dataSig = nextSig;
-      // Keep the global peer-avatar map (used by main-chat peer-note rows) in
-      // sync with every modal refresh; a changed fingerprint repaints surfaces.
       if (seedPeerAvatarData(pr)) repaintPeerAvatarSurfaces();
       if (!d.defaultModeSaving) {
         const serverMode = peerModeInfo(pr?.default_mode).id;
@@ -216,8 +214,6 @@
     } catch {}
   }
 
-  // Returns true when the card is available (cache hit or fresh fetch),
-  // false when the fetch failed or the modal/sequence was superseded.
   async function ensurePeerInvite(reset = false) {
     if (!intModal?.open || intModalKind !== "peers" || !intModalDraft) return false;
     const d = intModalDraft;
@@ -531,8 +527,6 @@
     const n = items.length;
     if (!n) return { topics: [], days: [] };
 
-    // Disjoint-set union groups messages by explicit topic_id / thread topic,
-    // in_reply_to chains, and natural conversational proximity for legacy untagged rows.
     const parent = Array.from({ length: n }, (_, i) => i);
     function find(x) {
       let r = x;
@@ -1354,8 +1348,6 @@
       historyAnchorMsgId: "",
       historyAnchorEntryId: directHistoryPeerId ? (opts.entryId || "") : "",
       historyAnchorTopicId: directHistoryPeerId ? (opts.topicId || "") : "",
-      // When opened from the first-run Pals enable toggle, auto-focus the
-      // card name editor so the user can set a recognizable name immediately.
       focusNameOnce: !!opts.focusName,
       genMode: peerModeInfo(data?.default_mode).id,
       defaultModeSaving: false,
@@ -1388,14 +1380,10 @@
       busyPeerId: "",
       activeModeTarget: null, // { kind: "default" | "add" | "approve" | "peer", peerId?, triggerEl }
       activeActionPeerId: "",
-      // Inline note rename for an already-added pal: the name cell itself is
-      // the trigger; draft/busy state drives the per-row editor re-render.
       renamingPeerId: "",
       renameDraft: "",
       renameBusyId: "",
       renameBlurTimer: 0,
-      // v0.3.25 per-peer one-line note on added rows: the faint subtext under
-      // the name is itself the inline-edit trigger; saves PATCH {note}.
       noteEditingId: "",
       noteDraft: "",
       noteBusyId: "",
@@ -1414,8 +1402,6 @@
     if (!directHistoryPeerId) {
       schedulePeerTabInk({ animate: false, preferObserver: true });
     }
-    // Move initial focus silently onto the dialog heading (tabindex="-1", outline:none)
-    // so neither the close icon nor top tabs receive a stray focus box on open.
     if (!wasOpen && !d.focusNameOnce) {
       try { $("#int-modal-title")?.focus?.({ preventScroll: true }); } catch {}
     }
@@ -1427,8 +1413,6 @@
     // Refresh live peers data in the background in case another device changed it.
     refreshPeerModalData();
     if (d.focusNameOnce && !directHistoryPeerId) {
-      // Wait for showModal's default focus settlement and the mounted card
-      // controls, then open the inline name editor via its canonical trigger.
       requestAnimationFrame(() => requestAnimationFrame(() => {
         if (intModal?.open && intModalKind === "peers" && intModalDraft === d) {
           $("#peer-name-display-btn")?.click();
@@ -1658,8 +1642,6 @@
     if (!pop || !triggerEl) return;
     // Clear any prior instant-hide flag and hand positioning back to the normal path.
     pop.classList?.remove("is-instant-hide");
-    // A rapid reopen may race the previous close-fade pin; hand positioning
-    // back to the normal anchor/fallback path.
     releasePopoverClosePin(pop);
     // Close any other open peer popover first.
     for (const id of ["#peer-mode-popover", "#peer-action-popover"]) {
@@ -1729,8 +1711,6 @@
       });
       pop.addEventListener("toggle", (ev) => {
         if (ev.newState !== "closed") return;
-        // Freeze the closing menu at its open spot BEFORE the anchor name is
-        // torn down below; otherwise the exit fade plays out at (0,0).
         if (!pop._skipClosePin) pinPopoverForClose(pop);
         const meta = peerPopOpenMeta;
         if (meta.pop !== pop) return;
@@ -1825,8 +1805,6 @@
             const savedMode = peerModeInfo(res?.default_mode || next).id;
             d.genMode = savedMode;
             if (d.data) d.data.default_mode = savedMode;
-            // The settings response omits the peer list; re-fetch the full
-            // payload so signature/list stay aligned with server truth.
             const pr = await api("/api/super/peers").catch(() => null);
             if (pr && intModal?.open && intModalKind === "peers" && intModalDraft === d) {
               peersPayload = pr;
@@ -1837,16 +1815,12 @@
             const cardOk = await ensurePeerInvite(false);
             if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
             if (!cardOk) {
-              // The mode is persisted, but the card/QR refresh failed: say so
-              // explicitly instead of claiming the whole switch succeeded.
               toast(tx("peer.defaultModeCardRefreshFailed", "默认模式已保存，但名片刷新失败，请点名片上的重试"), "attn");
             } else {
               toast(tx("peer.defaultModeSaved", "默认接待方式已设为「{mode}」", { mode: peerModeInfo(d.genMode).short }));
             }
           } catch (err) {
             if (intModalDraft === d) {
-              // Persistence failed: roll the optimistic selection back and
-              // surface the real error — never show the success toast.
               d.genMode = prevMode;
               if (d.data) d.data.default_mode = prevMode;
               d._dataSig = peerDataSig(d.data);
@@ -2108,8 +2082,6 @@
       return;
     }
     if (preferObserver) {
-      // ResizeObserver fires after layout and before paint on the current frame with
-      // zero forced layout; fall back on the next frame only if box size did not change.
       peerTabInkRAF = requestAnimationFrame(() => {
         peerTabInkRAF = 0;
         if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d || d.historyPeerId) return;
@@ -2359,11 +2331,7 @@
     }
   }
 
-  // Pencil glyph for the inline rename trigger (also reused by the action
-  // popover item).
   const PEER_RENAME_PENCIL_SVG = `<svg class="pm-rename-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
-  // Same quiet pencil glyph for the one-line note / bio cells; the CSS hides
-  // it until hover / focus / coarse pointers so faint subtext stays clean.
   const PEER_NOTE_PENCIL_SVG = `<svg class="pm-note-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const PEER_BIO_PENCIL_SVG = `<svg class="pm-bio-pencil" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 
@@ -2639,8 +2607,6 @@
     d.renameDraft = cur.name || "";
     d.renameBusyId = "";
     patchPeerHeaderAndList();
-    // The editor is parsed synchronously by innerHTML above; focus/select so
-    // typing replaces the old note immediately.
     const inp = $("#peer-list-slot")?.querySelector?.(`[data-peer-rename-input="${pid}"]`);
     if (inp) {
       inp.focus?.();
@@ -2660,8 +2626,6 @@
     const curName = String(p?.name || "").trim();
     const next = String(inp?.value != null ? inp.value : (d.renameDraft || "")).trim();
 
-    // Esc, blur-cancel intent, empty or unchanged: leave edit mode without a
-    // request. Empty explicit save gets a gentle bilingual toast.
     if (!save || !next || next === curName) {
       const emptySave = save && !next;
       d.renamingPeerId = "";
@@ -2686,8 +2650,6 @@
       if (!intModal?.open || intModalKind !== "peers" || intModalDraft !== d) return;
       d.data = pr;
       d._dataSig = peerDataSig(pr);
-      // A newer rename session may have taken over the row while the request
-      // was in flight; only clear our own editor state in that case.
       if (d.renamingPeerId === pid) {
         d.renamingPeerId = "";
         d.renameDraft = "";
@@ -2747,8 +2709,6 @@
     const curNote = String(p?.note || "").trim();
     const next = String(inp?.value != null ? inp.value : (d.noteDraft || "")).trim();
 
-    // Esc or unchanged: leave edit mode without a request. Unlike the name
-    // cell, an empty value is a legitimate save (clear the note).
     if (!save || next === curNote) {
       d.noteEditingId = "";
       d.noteDraft = "";
@@ -2870,8 +2830,6 @@
     if (!d || intModalKind !== "peers" || !intModal?.open) return;
     const p = (d.data?.peers || []).find((x) => x.id === pid);
     if (!p || p.status !== "pending_incoming") return;
-    // Switching from the name cell: flush the mounted name into the stage and
-    // close the name cell before re-rendering (see flushPendingStageInputs).
     if (d.pendingNameEditingId === pid) {
       flushPendingStageInputs(pid);
       d.pendingNameEditingId = "";
@@ -2899,8 +2857,6 @@
     const next = String(inp?.value != null ? inp.value : (d.pendingNoteDraft || "")).trim();
     d.pendingNoteEditingId = "";
     d.pendingNoteDraft = "";
-    // Enter/blur stages the value (empty = staged clear); Esc leaves the
-    // previous stage untouched.
     if (save) stage.note = next;
     patchPeerHeaderAndList();
     const trig = slot?.querySelector?.(`[data-peer-pending-note="${pid}"]`);
@@ -3011,8 +2967,6 @@
       d.data = pr;
       d._dataSig = peerDataSig(pr);
       d.hubBioInput = pr.hub_bio || next;
-      // The invite payload encodes the bio as the other side's initial note;
-      // drop the cached invite so the QR/link regenerate with the new bio.
       d.invitesByMode = {};
       cachedPeerInvite = null;
       d.savingHubBio = false;
@@ -3556,8 +3510,6 @@
     });
     $("#peer-adv-copy-code")?.addEventListener("click", async () => {
       if (!d.invite?.invite_code) return;
-      // Same first-run guard as the primary copy CTA: an unconfirmed auto
-      // name should be recognized before the invite code is copied.
       if (d.data?.name_auto === true) {
         openNameEditor();
         nudgePeerNameHint();
@@ -3782,8 +3734,6 @@
       });
     });
 
-    // One-line note subtext on added rows: click the faint line (or its
-    // pencil) to edit; Enter / blur saves via PATCH {note}, Esc cancels.
     slot.querySelectorAll("[data-peer-note]").forEach((btn) => {
       btn.addEventListener("click", () => startPeerNote(btn.dataset.peerNote));
     });
@@ -3813,8 +3763,6 @@
       });
     });
 
-    // Pending approval cards: the requester name and the seeded note are
-    // inline-edited into staged drafts and submitted together with Approve.
     slot.querySelectorAll("[data-peer-pending-rename]").forEach((btn) => {
       btn.addEventListener("click", () => startPendingNameEdit(btn.dataset.peerPendingRename));
     });

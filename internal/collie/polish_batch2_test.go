@@ -771,10 +771,11 @@ func TestPolishBatch2Peer401DegradeAndMemoryBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, sendCode, sendErr := hubA.sup.peers.SendToPeer(context.Background(), cPeerIDOnA, PeerSendRequest{
-		Kind:    "ask",
-		TopicID: "ping-check",
-		Body:    "Hello?",
-		Confirm: true,
+		Kind:          "ask",
+		TopicID:       "ping-check",
+		Body:          "Hello?",
+		Confirm:       true,
+		ApprovalToken: hubA.approveSend(),
 	}, hubA.token)
 	if sendErr == nil || sendCode != 502 || !strings.Contains(sendErr.Error(), "已自动降级为需重配") {
 		t.Fatalf("expected 502 auto-degrade error on send to revoked peer, got code=%d err=%v", sendCode, sendErr)

@@ -1,5 +1,20 @@
   // ───────────────────────────── sidebar
   const ICON_SIDE_CLOSE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
+  function formatSidebarTodo(todo) {
+    if (!todo || typeof todo !== "object") return null;
+    const total = Number(todo.total) || 0;
+    if (total <= 0) return null;
+    const done = Math.max(0, Math.min(total, Number(todo.done) || 0));
+    const rawStep = Number(todo.step);
+    const step = Number.isFinite(rawStep) && rawStep > 0 ? Math.min(total, rawStep) : done;
+    const ratio = step > 0
+      ? tx("worker.todoStepRatio", "第{step}/{total}步", { step, total })
+      : tx("worker.todoSteps", "{done}/{total} 步", { done, total });
+    const cur = String(todo.current || "").trim() || (done >= total ? tx("worker.todoAllDone", "全部步骤已完成") : "");
+    const text = cur ? `${ratio} · ${cur}` : ratio;
+    const html = cur ? `<span class="sub-todo-ratio">${esc(ratio)}</span> · ${esc(cur)}` : `<span class="sub-todo-ratio">${esc(ratio)}</span>`;
+    return { text, html };
+  }
   function itemSpec(v, workerThreadMap = null, allEntries = null) {
     const where = (state.machines || []).length > 1 ? machineName(v.machine) + " · " : "";
     const named = v.is_agent && v.name !== ROUTER && !isWorker(v.name) && v.name && !autoName(v.name) && v.topic && v.topic !== v.name ? v.name + " · " : "";
@@ -20,8 +35,9 @@
     const sumFull = sumText ? (sum.full || sumText) : "";
     const nameTip = hasAlias ? `${label} (${v.name})` : label;
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
+    const todoInfo = (isRealAgent && effStatus === "working") ? formatSidebarTodo(v.todo) : null;
     const baseCardTitle = sub && sub !== sumFull ? `${nmTitle} · ${sub}` : nmTitle;
-    const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : baseCardTitle;
+    const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
     const herd = herdStateOf(v);
     const herdCls = herd ? ` is-${herd}` : "";
     let dotCls = `dot ${effStatus || ""}`;
@@ -51,6 +67,10 @@
     } else if (herd === "read-done") {
       dotCls = "dot read-done";
       statusTitle = tx("side.herdReadDoneTip", "已完成 · 已读");
+    } else if (todoInfo) {
+      subHtml = todoInfo.html;
+      subCls = "sub item-sum is-todo";
+      subTitle = todoInfo.text;
     }
     const line2Html = subHtml != null
       ? `<div class="${subCls}"${subTitle ? ` title="${esc(subTitle)}"` : ""}>${subHtml}</div>`
@@ -73,15 +93,16 @@
         ? tx("side.stopWorkerAria", "停止任务并关闭 {label}", { label })
         : tx("side.closeSessionAria", "关闭会话 {label}", { label }))
       : "";
-    const itemCls = `item${sumText || lastErr ? " has-sum" : ""}${linked ? " has-th" : ""}${canClose ? " has-close" : ""}${herdCls}`;
+    const itemCls = `item${sumText || lastErr || todoInfo ? " has-sum" : ""}${linked ? " has-th" : ""}${canClose ? " has-close" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
     const nameInner = hasStBadge
       ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>`
       : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>`;
+    const glyphHtml = glyph(v);
     const card = `<a class="${itemCls}" href="${href}"${workerAttr}${paneAttr} title="${esc(cardTitle)}">
-      <span class="glyph">${glyph(v)}</span>
+      <span class="glyph">${glyphHtml}</span>
       <span class="body"><div class="name">${nameInner}</div>${line2Html}</span>
       <span class="${dotCls}" title="${esc(statusTitle)}" aria-hidden="true"></span></a>`;
     const thTip = linked ? (linked.title ? tx("side.openLinkedThread", "打开关联话题：{title}", { title: linked.title }) : tx("side.openLinkedThreadDefault", "打开关联话题抽屉")) : "";
@@ -106,7 +127,7 @@
         isCollieWorker, hasStBadge, stBadgeText, label, nmTitle, sub, sumText, sumFull,
         subCls, subText, subTitle,
         status: effStatus || "", statusTitle,
-        dotCls, subHtml,
+        dotCls, subHtml, glyphHtml,
         linked, thTip, thAria,
         canClose, closeWorkerName, closeWsId, closeTip, closeAria,
       },
@@ -116,11 +137,9 @@
     return itemSpec(v, workerThreadMap, allEntries).html;
   }
 
-  // Preferred human label for a machine: the user's custom alias first, then
-  // the raw reported hostname. Identity/routing always use m.id / m.name.
+  // Custom alias first, then hostname; identity/routing always use m.id/m.name.
   const machineDisplay = (m) => (String(m?.alias || "").trim()) || (m?.name || "") || "";
-  // Federated (other-hub) machines already carry the "hub · name" composition
-  // in m.name from tagState; local-hub machines prefer their additive alias.
+  // Federated machines carry "hub · name" in m.name; local machines prefer alias.
   const machineName = (id) => {
     const m = (state.machines || []).find((x) => x.id === (id || ""));
     if (!m) return id || tx("common.localMachine", "本机");
@@ -186,8 +205,7 @@
   function herdSigOf(v) {
     return `${effectiveAgentStatus(v) || ""}@${liveCreatedMs(v)}`;
   }
-  // "" for rows that never get a herd state (shells / router); otherwise one of
-  // error | retrying | blocked | running | unread | read-done.
+  // "" for shells/router; else error|retrying|blocked|running|unread|read-done.
   function herdStateOf(v) {
     if (!v || !v.is_agent || v.name === ROUTER) return "";
     const st = effectiveAgentStatus(v);
@@ -237,7 +255,7 @@
   }
   function syncNavPendingBadge(allEntries = null, blockedCount = null) {
     const pend = activePending();
-    const bCount = blockedCount === null ? (state.agents || []).filter(isAgentAskVisible).length : Math.max(0, Number(blockedCount) || 0);
+    const bCount = blockedCount === null ? (state.agents || []).filter(isAgentPendingAskVisible).length : Math.max(0, Number(blockedCount) || 0);
     const totalPending = pend.length + bCount;
     syncDocTitleAndBadge(totalPending, 0);
     if (typeof syncNotebookPendingIndicators === "function") syncNotebookPendingIndicators(totalPending, bCount);
@@ -268,8 +286,7 @@
     const railCollieDot = $("#rail-collie-dot");
     if (railCollieDot) railCollieDot.hidden = !(totalPending > 0 || unreadCount > 0);
   }
-  // O(1)-ish click-frame sidebar active sync: toggles only active classes + unread badge
-  // without rebuilding #live-list/#recent-list/#shells innerHTML on route changes.
+  // Toggle active classes + unread badge in place without rebuilding list DOM.
   function syncSideActive(opts = {}) {
     const syncNavAct = (el, on) => {
       if (!el) return;
@@ -342,8 +359,7 @@
     sideRenderedOnce = true;
     const allEntries = chatEntries();
     const wtMap = computeWorkerThreadMap(null, allEntries);
-    // Plan A: the separate #attention section is gone; blocked rows are pinned
-    // to the top of #live-list inside renderSessions() (same stable order).
+    // Plan A: blocked rows pin to top of #live-list inside renderSessions().
 
     const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
     const multi = machines.length > 1;
@@ -377,7 +393,10 @@
     const r = sup.router || {};
     const active = sup.workers.filter((w) => !w.ended);
     const running = active.filter(workerBusy).length;
-    setText($("#nav-collie-sub"), collieStatus(r.status) + (running ? tx("side.runningTasks", " · {n} 个任务在跑", { n: running }) : active.length ? tx("side.dispatchedTasks", " · 派出 {n} 个", { n: active.length }) : ""));
+    const navStText = r.turn_kind === "background" && (r.status === "working" || r.status === "waiting" || r.status === "starting")
+      ? tx("collie.head.background", "后台处理中")
+      : collieStatus(r.status);
+    setText($("#nav-collie-sub"), navStText + (running ? tx("side.runningTasks", " · {n} 个任务在跑", { n: running }) : active.length ? tx("side.dispatchedTasks", " · 派出 {n} 个", { n: active.length }) : ""));
     const intErr = Math.max(0, Number(sup.integrations_summary?.error) || 0) + Math.max(0, Number(sup.plugins_summary?.error) || 0);
     const autoSub = formatAutoNavSub(sup);
     const autoSubEl = $("#nav-auto-sub");
@@ -474,10 +493,11 @@
           return true;
         }
         const curTop = typeof sc.scrollTop === "number" ? sc.scrollTop : 0;
-        if (!activeJump && collieProgScrollExpect.atBottom && !isCollieNearBottom(sc)
-          && curTop < collieProgScrollExpect.top - AT_BOTTOM_PX) {
-          // User scrolled significantly upward right after an instant bottom write
-          // (e.g. scrollbar drag or quick swipe within the 90ms guard window).
+        if (!activeJump && curTop >= 0 && (
+          (collieProgScrollExpect.atBottom && !isCollieNearBottom(sc) && curTop < collieProgScrollExpect.top - AT_BOTTOM_PX)
+          || (!collieProgScrollExpect.atBottom && Math.abs(curTop - collieProgScrollExpect.top) > 16)
+        )) {
+          // User actively scrolled away from the programmatic scroll target.
           collieProgScrollExpect = null;
           programmaticScrollUntil = 0;
           return false;
@@ -541,6 +561,110 @@
     }
     return null;
   }
+  const COLLIE_ANCHOR_SKIP_CLS = [
+    "msg-acts", "pin-ind", "src-badge", "re", "inplace-receipts",
+    "reply-opts", "decision-wrap", "reply-receipt", "thumbs",
+    "file-gallery-wrap", "file-gallery", "md-gallery", "att-video-wrap",
+    "artifact-chips", "uf-toggle",
+  ];
+  function isStableCollieAnchorBlock(el) {
+    if (!el || el.nodeType !== 1 || el.hidden) return false;
+    const tag = el.tagName;
+    if (tag === "SCRIPT" || tag === "STYLE") return false;
+    const cl = el.classList;
+    if (cl && typeof cl.contains === "function") {
+      for (let i = 0; i < COLLIE_ANCHOR_SKIP_CLS.length; i++) {
+        if (cl.contains(COLLIE_ANCHOR_SKIP_CLS[i])) return false;
+      }
+      if (cl.contains("rv-card") && cl.contains("is-pending")) return false;
+    }
+    return true;
+  }
+  function collieAnchorContainerOf(msgEl) {
+    if (!msgEl || !msgEl.classList?.contains?.("msg")) return null;
+    if (msgEl.classList.contains("is-user-fold")) {
+      return msgEl.querySelector?.(":scope > .uf-body") || msgEl.querySelector?.(".uf-body") || msgEl;
+    }
+    return msgEl;
+  }
+  function pickCollieAnchorBlock(msgEl, sr, pr, efpHits) {
+    const container = collieAnchorContainerOf(msgEl);
+    if (!container || !container.children?.length) return null;
+    const inUfBody = container !== msgEl;
+    const edge = sr.top + 4;
+    const validRect = (r, outer) => !!(r && r.height > 0 && r.bottom > edge && r.top < sr.bottom - 4
+      && r.top >= outer.top - 4 && r.bottom <= outer.bottom + 4);
+    const buildBlock = (blk, path, r) => ({
+      blockEl: blk,
+      blockPath: path,
+      blockTag: blk.tagName || "",
+      blockOffset: r.top - sr.top,
+      blockScreenTop: r.top,
+      inUfBody,
+    });
+    const kids = container.children;
+    if (Array.isArray(efpHits) && efpHits.length) {
+      for (let hi = 0; hi < efpHits.length; hi++) {
+        let cur = efpHits[hi];
+        if (!cur || cur === container || (typeof container.contains === "function" && !container.contains(cur))) continue;
+        let hitLi = null;
+        while (cur && cur.parentElement && cur.parentElement !== container) {
+          if (!hitLi && cur.tagName === "LI") hitLi = cur;
+          cur = cur.parentElement;
+        }
+        if (!cur || cur.parentElement !== container || !isStableCollieAnchorBlock(cur)) continue;
+        if (typeof cur.getBoundingClientRect !== "function") continue;
+        const cr = cur.getBoundingClientRect();
+        if (!validRect(cr, pr)) continue;
+        const ci = Array.prototype.indexOf.call(kids, cur);
+        if (ci < 0) continue;
+        if ((cur.tagName === "UL" || cur.tagName === "OL") && hitLi && hitLi.parentElement === cur
+          && typeof hitLi.getBoundingClientRect === "function") {
+          const lr = hitLi.getBoundingClientRect();
+          if (validRect(lr, cr)) {
+            const li = Array.prototype.indexOf.call(cur.children || [], hitLi);
+            if (li >= 0) return buildBlock(hitLi, [ci, li], lr);
+          }
+        }
+        return buildBlock(cur, [ci], cr);
+      }
+    }
+    for (let ci = 0; ci < kids.length; ci++) {
+      const ch = kids[ci];
+      if (!isStableCollieAnchorBlock(ch) || typeof ch.getBoundingClientRect !== "function") continue;
+      const cr = ch.getBoundingClientRect();
+      if (!validRect(cr, pr)) continue;
+      if ((ch.tagName === "UL" || ch.tagName === "OL") && cr.top < edge && ch.children?.length) {
+        const lis = ch.children;
+        for (let li = 0; li < lis.length; li++) {
+          const item = lis[li];
+          if (item.tagName !== "LI" || typeof item.getBoundingClientRect !== "function") continue;
+          const lr = item.getBoundingClientRect();
+          if (validRect(lr, cr)) return buildBlock(item, [ci, li], lr);
+        }
+      }
+      return buildBlock(ch, [ci], cr);
+    }
+    return null;
+  }
+  function resolveCollieAnchorBlock(msgEl, snap) {
+    if (!msgEl || !snap || typeof snap.blockOffset !== "number") return null;
+    if (snap.blockEl && snap.blockEl.isConnected !== false && (!msgEl.contains || msgEl.contains(snap.blockEl))) {
+      return snap.blockEl;
+    }
+    if (!Array.isArray(snap.blockPath) || !snap.blockPath.length) return null;
+    const container = snap.inUfBody
+      ? (msgEl.querySelector?.(":scope > .uf-body") || msgEl.querySelector?.(".uf-body") || msgEl)
+      : msgEl;
+    let cur = container;
+    for (let i = 0; i < snap.blockPath.length; i++) {
+      const idx = snap.blockPath[i];
+      cur = cur?.children?.[idx] || null;
+      if (!cur) return null;
+    }
+    if (snap.blockTag && cur.tagName && cur.tagName !== snap.blockTag) return null;
+    return cur;
+  }
   function captureCollieAnchor(sc) {
     const box = $("#super-thread");
     if (!box || !sc || sc.clientHeight <= 0) return null;
@@ -548,9 +672,12 @@
     const edge = sr.top + 4;
     let pick = null;
     let pr = null;
+    let pickHits = null;
+    let msgRectReads = 0;
+    const readMsgRect = (el) => { msgRectReads++; return el.getBoundingClientRect(); };
+    const cachedNeighbors = new Map();
 
-    // O(1) hit-test against the visible viewport top so off-screen `content-visibility: auto`
-    // messages are never forced to lay out by a full DOM scan or binary-search rects.
+    // Hit-test viewport top so off-screen content-visibility:auto rows skip layout.
     const hasEfp = typeof document.elementsFromPoint === "function" || typeof document.elementFromPoint === "function";
     if (hasEfp && sr.width > 0 && sr.height > 0 && typeof box.getBoundingClientRect === "function") {
       const br = box.getBoundingClientRect();
@@ -569,17 +696,18 @@
             : [document.elementFromPoint(probeX, probeY)];
           for (let hi = 0; hi < hits.length; hi++) {
             const cand = extractCollieAnchorEl(box, hits[hi]);
-            if (cand) { pick = cand; break; }
+            if (cand) { pick = cand; pickHits = hits; break; }
           }
         }
         if (pick) {
-          pr = pick.getBoundingClientRect();
+          pr = readMsgRect(pick);
           // If the probe stepped past a compact row sitting right at the top edge, walk back.
           for (let back = 0; back < 3 && pr.top > edge; back++) {
             const prev = neighborCollieAnchor(box, pick, -1);
             if (!prev) break;
-            const prevR = prev.getBoundingClientRect();
-            if (prevR.bottom > edge) { pick = prev; pr = prevR; }
+            const prevR = readMsgRect(prev);
+            if (prev.dataset?.id) cachedNeighbors.set(prev.dataset.id, prevR);
+            if (prevR.bottom > edge) { pick = prev; pr = prevR; pickHits = null; }
             else break;
           }
           // If the hit element ended above the edge, advance to the first row crossing `edge`.
@@ -587,20 +715,12 @@
             const next = neighborCollieAnchor(box, pick, 1);
             if (!next) break;
             pick = next;
-            pr = next.getBoundingClientRect();
+            pr = readMsgRect(next);
+            pickHits = null;
           }
           if (pr.bottom <= edge) {
             pick = null;
             pr = null;
-          } else if (pr.top < sr.top - 4) {
-            const next = neighborCollieAnchor(box, pick, 1);
-            if (next) {
-              const nr = next.getBoundingClientRect();
-              if (nr.top >= sr.top - 4 && nr.top < sr.bottom - 24) {
-                pick = next;
-                pr = nr;
-              }
-            }
           }
         }
       }
@@ -613,7 +733,7 @@
       let lo = 0, hi = msgs.length - 1, pickIdx = msgs.length - 1;
       while (lo <= hi) {
         const mid = (lo + hi) >> 1;
-        const mr = msgs[mid].getBoundingClientRect();
+        const mr = readMsgRect(msgs[mid]);
         if (mr.bottom > edge) {
           pickIdx = mid;
           hi = mid - 1;
@@ -622,34 +742,80 @@
         }
       }
       pick = msgs[pickIdx];
-      pr = pick.getBoundingClientRect();
-      if (pr.top < sr.top - 4 && pickIdx + 1 < msgs.length) {
-        const next = msgs[pickIdx + 1];
-        const nr = next.getBoundingClientRect();
-        if (nr.top >= sr.top - 4 && nr.top < sr.bottom - 24) {
-          pick = next;
-          pr = nr;
+      pr = readMsgRect(pick);
+    }
+
+    let blockAnc = pick && pr ? pickCollieAnchorBlock(pick, sr, pr, pickHits) : null;
+    if (pick && pr && pr.top < sr.top - 4) {
+      const sliverCutoff = sr.top + Math.min(72, Math.max(36, sr.height * 0.18));
+      if (!blockAnc || pr.bottom <= sliverCutoff) {
+        const next = neighborCollieAnchor(box, pick, 1);
+        if (next) {
+          const nr = cachedNeighbors.get(next.dataset?.id) || readMsgRect(next);
+          if (next.dataset?.id) cachedNeighbors.set(next.dataset.id, nr);
+          if (nr.top >= sr.top - 4 && nr.top < sr.bottom - 24) {
+            if (pick.dataset?.id) cachedNeighbors.set(pick.dataset.id, pr);
+            pick = next;
+            pr = nr;
+            blockAnc = pickCollieAnchorBlock(pick, sr, pr, null);
+          }
         }
       }
     }
+
     const anchorId = pick?.dataset.id || "";
     if (!anchorId || !pr) return null;
-    return { anchorId, anchorOffset: pr.top - sr.top, screenTop: pr.top };
+
+    const fallbacks = [];
+    const fallbackIds = [anchorId];
+    const seenFb = new Set([anchorId]);
+    const pushFbId = (el) => {
+      const id = el?.dataset?.id || "";
+      if (!id || seenFb.has(id)) return "";
+      seenFb.add(id);
+      fallbackIds.push(id);
+      return id;
+    };
+    const next1 = neighborCollieAnchor(box, pick, 1);
+    const prev1 = neighborCollieAnchor(box, pick, -1);
+    const next2 = next1 ? neighborCollieAnchor(box, next1, 1) : null;
+    const prev2 = prev1 ? neighborCollieAnchor(box, prev1, -1) : null;
+    for (const nb of [next1, prev1]) {
+      if (!nb) continue;
+      const id = pushFbId(nb);
+      if (!id) continue;
+      let nr = cachedNeighbors.get(id) || null;
+      if (!nr && msgRectReads < 3) nr = readMsgRect(nb);
+      if (nr) fallbacks.push({ id, offset: nr.top - sr.top, screenTop: nr.top });
+    }
+    pushFbId(next2);
+    pushFbId(prev2);
+
+    return {
+      anchorId,
+      anchorOffset: pr.top - sr.top,
+      screenTop: pr.top,
+      ...(blockAnc || null),
+      ...(fallbacks.length ? { fallbacks } : null),
+      fallbackIds,
+    };
   }
   function applyCollieAnchor(sc, snap) {
     if (!sc || !snap) return false;
     const box = $("#super-thread");
+    const applyDelta = (delta) => {
+      if (Math.abs(delta) > 0.5) {
+        markProgrammaticScroll(120);
+        sc.scrollTop += delta;
+        noteCollieProgScrollPos(sc, false);
+      }
+    };
     if (snap.unreadSep && box) {
       const sep = $("#unread-sep", box);
       if (sep) {
         const sr = sc.getBoundingClientRect();
         const mr = sep.getBoundingClientRect();
-        const delta = (mr.top - sr.top) - snap.anchorOffset;
-        if (Math.abs(delta) > 0.5) {
-          markProgrammaticScroll(120);
-          sc.scrollTop += delta;
-          noteCollieProgScrollPos(sc, false);
-        }
+        applyDelta((mr.top - sr.top) - snap.anchorOffset);
         return true;
       }
     }
@@ -658,16 +824,38 @@
       const el = box.querySelector(`.msg[data-id="${eid}"], .event[data-id="${eid}"]`);
       if (el) {
         const sr = sc.getBoundingClientRect();
+        const blk = resolveCollieAnchorBlock(el, snap);
+        if (blk && typeof blk.getBoundingClientRect === "function") {
+          const br = blk.getBoundingClientRect();
+          if (br && br.height > 0) {
+            const wantTop = (snap.pinScreen && typeof snap.blockScreenTop === "number")
+              ? snap.blockScreenTop
+              : (sr.top + snap.blockOffset);
+            applyDelta(br.top - wantTop);
+            return true;
+          }
+        }
         const mr = el.getBoundingClientRect();
         const wantTop = (snap.pinScreen && typeof snap.screenTop === "number")
           ? snap.screenTop
           : (sr.top + snap.anchorOffset);
-        const delta = mr.top - wantTop;
-        if (Math.abs(delta) > 0.5) {
-          markProgrammaticScroll(120);
-          sc.scrollTop += delta;
-          noteCollieProgScrollPos(sc, false);
-        }
+        applyDelta(mr.top - wantTop);
+        return true;
+      }
+    }
+    if (box && Array.isArray(snap.fallbacks) && snap.fallbacks.length) {
+      const sr = sc.getBoundingClientRect();
+      for (let i = 0; i < snap.fallbacks.length; i++) {
+        const fb = snap.fallbacks[i];
+        if (!fb?.id) continue;
+        const fid = CSS.escape(fb.id);
+        const fbEl = box.querySelector(`.msg[data-id="${fid}"], .event[data-id="${fid}"]`);
+        if (!fbEl) continue;
+        const mr = fbEl.getBoundingClientRect();
+        const wantTop = (snap.pinScreen && typeof fb.screenTop === "number")
+          ? fb.screenTop
+          : (sr.top + fb.offset);
+        applyDelta(mr.top - wantTop);
         return true;
       }
     }
@@ -706,14 +894,13 @@
   function captureColliePos(sc = viewScroller("collie"), opts = null) {
     if (!sc || sc.clientHeight <= 0) return null;
     const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-    const atBottom = dist <= AT_BOTTOM_PX;
+    const atBottom = !anchorWin && dist <= AT_BOTTOM_PX;
     const anc = !atBottom ? captureCollieAnchor(sc) : null;
     return {
       atBottom,
       scrollTop: sc.scrollTop,
       fromBottom: sc.scrollHeight - sc.scrollTop,
-      anchorId: anc?.anchorId || "",
-      anchorOffset: anc?.anchorOffset || 0,
+      ...(anc || { anchorId: "", anchorOffset: 0 }),
       ...(opts?.pinScreen && typeof anc?.screenTop === "number" ? { pinScreen: true, screenTop: anc.screenTop } : null),
     };
   }
@@ -731,8 +918,11 @@
     return applyCollieAnchor(sc, snap);
   }
   let syncCollieResizeBaseline = () => {};
+  let syncCollieContentAnchor = () => {};
+  let compensateCollieAsyncAnchor = () => false;
   let reanchorCollieOnViewportChange = () => {};
   let _inRenderSuper = false;
+  let _collieStreamAnchorDepth = 0;
   function preserveCollieChromeAnchor(mutateFn) {
     if (_inRenderSuper) return mutateFn();
     const sc = view === "collie" ? viewScroller("collie") : null;
@@ -752,48 +942,56 @@
     return res;
   }
   function withCollieStreamScrollAnchor(targetEl, mutateFn, opts = {}) {
-    if (_inRenderSuper || opts.skipCollie) return mutateFn();
+    if (_inRenderSuper || _collieStreamAnchorDepth > 0 || opts.skipCollie) return mutateFn();
     const box = $("#super-thread");
     const inSuper = view === "collie" && box
       && (!targetEl || targetEl === box || box.contains?.(targetEl) || !!targetEl.closest?.("#super-thread"));
     const sc = inSuper ? box.parentElement : null;
-    if (!sc || sc.clientHeight <= 0 || isLayoutGliding()) {
+    if (!sc || sc.clientHeight <= 0 || isLayoutGliding() || collieTouchActive || collieScrolling) {
       return mutateFn();
     }
-    if (collieInitialAnchor) {
+    _collieStreamAnchorDepth++;
+    try {
+      if (collieInitialAnchor) {
+        const r = mutateFn();
+        applyInitialAnchor();
+        return r;
+      }
+      if (activeJump) {
+        const r = mutateFn();
+        activeJump.scheduleRecheck?.();
+        return r;
+      }
+      if (activeCollieRestore && !activeCollieRestore.atBottom && performance.now() < activeCollieRestore.until) {
+        const r = mutateFn();
+        applyCollieAnchor(sc, activeCollieRestore);
+        syncCollieContentAnchor(sc, activeCollieRestore);
+        return r;
+      }
+      const af = getActiveInlineFocus();
+      const nearBottom = isCollieNearBottom(sc);
+      const stick = !opts.skipStick && nearBottom && (collieStickBottom || performance.now() < collieForceBottomUntil)
+        && !isDesktopThreadSideBySide()
+        && !(af && !af.inDrawer)
+        && !(flashEntry.until > Date.now());
+      const anc = !stick ? captureCollieAnchor(sc) : null;
       const r = mutateFn();
-      applyInitialAnchor();
+      if (stick) {
+        markProgrammaticScroll(120);
+        sc.scrollTop = sc.scrollHeight;
+        noteCollieProgScrollPos(sc, true);
+        captureViewScroll("collie", null, navCur);
+        updateSuperJump({ dist: 0 });
+        syncCollieContentAnchor(sc, null);
+      } else if (anc) {
+        applyCollieAnchor(sc, anc);
+        updateSuperJump();
+        syncCollieContentAnchor(sc, anc);
+      }
       return r;
+    } finally {
+      _collieStreamAnchorDepth--;
     }
-    if (activeJump) {
-      const r = mutateFn();
-      activeJump.scheduleRecheck?.();
-      return r;
-    }
-    if (activeCollieRestore && !activeCollieRestore.atBottom && performance.now() < activeCollieRestore.until) {
-      const r = mutateFn();
-      applyCollieAnchor(sc, activeCollieRestore);
-      return r;
-    }
-    const af = getActiveInlineFocus();
-    const nearBottom = isCollieNearBottom(sc);
-    const stick = !opts.skipStick && nearBottom && (collieStickBottom || performance.now() < collieForceBottomUntil)
-      && !isDesktopThreadSideBySide()
-      && !(af && !af.inDrawer)
-      && !(flashEntry.until > Date.now());
-    const anc = !stick ? captureCollieAnchor(sc) : null;
-    const r = mutateFn();
-    if (stick) {
-      markProgrammaticScroll(120);
-      sc.scrollTop = sc.scrollHeight;
-      noteCollieProgScrollPos(sc, true);
-      captureViewScroll("collie", null, navCur);
-      updateSuperJump({ dist: 0 });
-    } else if (anc) {
-      applyCollieAnchor(sc, anc);
-      updateSuperJump();
-    }
-    return r;
   }
   function cancelCollieLayoutLock() {
     const lock = collieLayoutLock;
@@ -929,6 +1127,15 @@
         if (anc) {
           snap.anchorId = anc.anchorId;
           snap.anchorOffset = anc.anchorOffset;
+          if (typeof anc.blockOffset === "number") {
+            snap.blockPath = anc.blockPath;
+            snap.blockTag = anc.blockTag;
+            snap.blockOffset = anc.blockOffset;
+            snap.blockScreenTop = anc.blockScreenTop;
+            snap.inUfBody = !!anc.inUfBody;
+          }
+          if (anc.fallbacks) snap.fallbacks = anc.fallbacks;
+          if (anc.fallbackIds) snap.fallbackIds = anc.fallbackIds;
         }
       }
     }
@@ -1049,6 +1256,7 @@
       col.hidden = false;
       col.classList.remove("is-parked");
       col.removeAttribute("aria-hidden");
+      if (wasParked) syncHtmlCardsOnShow(col);
       if (wasParked && typeof isIOSWebKit === "function" && isIOSWebKit()) {
         // Force WebKit to refresh hit-test & compositor layer geometry when returning to #/collie.
         void col.offsetHeight;
@@ -1064,6 +1272,9 @@
       entriesFingerprint(entries),
       r.status || "",
       r.replied ? 1 : 0,
+      r.turn_kind || "",
+      r.queued_chat ? 1 : 0,
+      r.activity || "",
       r.alive ? 1 : 0,
       r.context || 0,
       r.handover ? 1 : 0,
@@ -1077,7 +1288,7 @@
       workerStateFingerprint(),
       superThreadWorkerFingerprint(),
       pend.map((p) => `${p.id}:${pendingKindOf(p)}:${p.reversible ? 1 : 0}`).join(","),
-      (state.agents || []).filter(isAgentAskVisible).map((a) => a.pane_id || a.id || "").join(","),
+      (state.agents || []).filter(isAgentPendingAskVisible).map((a) => a.pane_id || a.id || "").join(","),
       clapLocalFingerprint(),
       downvoteLocalFingerprint(),
       readCursorId || "",
@@ -1094,12 +1305,13 @@
   function route() {
     closePick();
     closeDirPick(false);
+    if (chpOpen) closeCollieHeadPop();
     resetWideKeyboardInsetsOnRoute();
     const prevView = view, prevId = view === "ext" ? extCur : current, prevIdx = navCur;
     const wasExistingIdx = typeof history.state?.collieIdx === "number";
     syncHistoryIndex();
     let h = location.hash;
-    let next = null, id = null;
+    let next = null, id = null, autoHashTab = "";
     if (h.startsWith("#/w/")) {
       const wName = decodeURIComponent(h.slice(4)).trim();
       const livePane = wName ? paneOf(wName) : "";
@@ -1115,7 +1327,7 @@
     else if (h.startsWith("#/h/")) { next = "ext"; id = "h:" + decodeURIComponent(h.slice(4)); }
     else if (h === "#/file" || h.startsWith("#/file?")) { next = "file"; id = h.slice(6); }
     else if (h === "#/collie") next = "collie";
-    else if (h === "#/auto") next = "auto";
+    else if (h === "#/auto" || h.startsWith("#/auto?")) { next = "auto"; autoHashTab = parseAutoHashTab(h); }
     else if (h === "#/devices") next = "devices";
     else if (h === "#/prefs") next = "prefs";
     else if (!narrow()) {
@@ -1131,9 +1343,14 @@
       if (h.startsWith("#/p/")) { next = "pane"; id = decodeURIComponent(h.slice(4)); }
       else next = h.slice(2);
     }
-    if (next && next !== "file") store.set("last", h);
+    if (next && next !== "file") store.set("last", next === "auto" ? "#/auto" : h);
     if (next === view && id === (next === "ext" ? extCur : current)) {
-      if (next === "collie" && pendingOpenWorker) {
+      if (next === "auto" && autoHashTab && autoHashTab !== autoTab) {
+        if (performance.now() >= programmaticScrollUntil) captureViewScroll("auto", null, navCur);
+        autoTab = autoHashTab;
+        store.set("autoTab", autoTab);
+        openAuto(scrollByRoute.get("auto:" + autoTab) || null);
+      } else if (next === "collie" && pendingOpenWorker) {
         const wantWorker = pendingOpenWorker;
         pendingOpenWorker = null;
         openWorkerDrawer(wantWorker);
@@ -1177,10 +1394,12 @@
       clearScrollReadTimer();
       cancelCollieLayoutLock();
       cancelInitialAnchor();
+      jumpSeq++;
       cancelActiveJump();
       activeCollieRestore = null;
       collieProgScrollExpect = null;
       pendingUnreadAnchorOnVisible = false;
+      pendingResumeAnchor = false;
       pendingOpen = false;
       if (superSearchOpen) closeSuperSearchFn?.(false);
       else hideSearchPanel();
@@ -1192,10 +1411,13 @@
     }
     if (next !== "pane" || id !== current) disarmInterrupt("detail");
     view = next; current = next === "ext" ? null : id;
-    // Plan A: navigating to a pane is a view event — settle its herd cue so a
-    // finished row the user opens transitions 刚完工未读 → 已读完工.
+    // Opening a pane settles its unread-done herd cue.
     if (next === "pane" && id) markHerdSeenForPane(id);
     liveRevealTarget = next === "pane" || (next === "ext" && !id.startsWith("h:")) ? id : null;
+    if (next === "auto" && autoHashTab) {
+      autoTab = autoHashTab;
+      store.set("autoTab", autoTab);
+    }
     const nextKey = routeKeyFor(next, id);
     const byIdx = wasExistingIdx ? scrollByIdx.get(navCur) : null;
     const saved = (byIdx && byIdx.routeKey === nextKey ? byIdx : null)
@@ -1206,8 +1428,7 @@
     ensureDockedSidebarInteractive();
     const colEl = $("#v-collie");
     const wasCollieParked = !!colEl?.classList?.contains("is-parked");
-    // Sync notebook steady state BEFORE revealing #v-collie so returning from another route
-    // never flashes an un-shifted frame or replays the notebook open transition.
+    // Sync notebook state before showing #v-collie to avoid layout flash.
     if (next === "collie") syncNotebookVisibility({ immediate: true });
     setCollieParked(next !== "collie");
     syncDrawerScrimsForViewport({ force: next === "collie" && !activeWorkerKey && !activeThreadRoot && !$("#app")?.classList?.contains("has-file") });

@@ -13,22 +13,24 @@ import (
 // Starting an agent checks again where it runs, so a stale list only greys
 // out the wrong choices in the UI, it never starts a pane for nothing.
 
-var agentKinds = []string{"claude", "codex", "agy", "doubao", "cursor", "pi", "omp"}
+var agentKinds = []string{"claude", "codex", "agy", "doubao", "cursor", "pi", "omp", windowsCodexKind}
 
 var agentNames = map[string]string{
-	"claude": "Claude Code",
-	"codex":  "Codex",
-	"agy":    "Antigravity",
-	"doubao": "Doubao",
-	"cursor": "Cursor",
-	"pi":     "Pi",
-	"omp":    "Oh My Pi",
+	"claude":         "Claude Code",
+	"codex":          "Codex",
+	"agy":            "Antigravity",
+	"doubao":         "Doubao",
+	"cursor":         "Cursor",
+	"pi":             "Pi",
+	"omp":            "Oh My Pi",
+	windowsCodexKind: "Windows Codex",
 }
 
 // agentBins maps a herdr kind to its CLI executable when the binary name
 // differs from the kind name (avoids matching generic `agent` binaries).
 var agentBins = map[string]string{
-	"cursor": "cursor-agent",
+	"cursor":         "cursor-agent",
+	windowsCodexKind: "codex.exe",
 }
 
 func binForKind(kind string) string {
@@ -43,6 +45,12 @@ func detectAgents(home string) []string {
 	for _, k := range agentKinds {
 		if k == "claude" && claudeSGLauncher() != "" {
 			if isExecutable(claudeSGLauncher()) {
+				out = append(out, k)
+			}
+			continue
+		}
+		if k == windowsCodexKind {
+			if _, err := findWindowsCodex(home); err == nil {
 				out = append(out, k)
 			}
 			continue
@@ -134,6 +142,10 @@ func (s *Server) agentMissing(machine, kind string) error {
 				return nil
 			}
 			return fmt.Errorf("找不到可执行的 Claude SG 启动器：%s", claudeSGLauncher())
+		}
+		if kind == windowsCodexKind {
+			_, err := findWindowsCodex(s.home)
+			return err
 		}
 		if !isBridgeKind(kind) {
 			if ov, _, ok := s.effectiveEngineOverride(kind); ok && strings.TrimSpace(ov.Command) != "" {

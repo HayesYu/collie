@@ -37,26 +37,27 @@ type Super struct {
 	deletedTimers []string
 	subs          map[chan struct{}]bool
 
-	routerLaunching       bool
-	rereadTrig            *Trigger // the pending "re-read ROUTER.md", if any
-	routerLaunchAt        time.Time
-	routerFresh           bool
-	routerWasAlive        bool                    // router was observed alive; guides immediate recovery after herdr restart
-	herdrWasDown          bool                    // local herdr was unreachable on a prior tick
-	routerAskedAt         time.Time               // last delivery to the router not yet followed by a reply or check
-	routerAskedChat       bool                    // whether the active router turn includes a human chat trigger
-	routerTurnTriggers    []string                // trigger IDs delivered to the router in the active/latest turn
-	routerPendingAck      []pendingRouterDelivery // post-delivery consumption verification queue for the router
-	routerAckSeq          uint64                  // monotonic id generator for pendingRouterDelivery entries
-	routerAckDelay        time.Duration           // optional test override for router post-delivery ack delay
-	routerRetries         int                     // turns in a row that ended on a retryable error
-	routerRetryGen        uint64                  // monotonic token guarding scheduled router retry timers
-	routerRetryTimer      *time.Timer             // pending automatic retry timer for the router
-	routerRetrying        bool                    // true while waiting on a silent automatic router retry
-	routerRetryWasChat    bool                    // whether the turn being retried was a human chat turn
-	routerRetryNextAt     time.Time               // scheduled fire time of the active router retry timer
-	routerRetryWaits      []time.Duration         // optional test override for router server-backoff waits
-	routerQuickRetryWaits []time.Duration         // optional test override for router quick-retry waits
+	routerLaunching        bool
+	rereadTrig             *Trigger // the pending "re-read ROUTER.md", if any
+	routerLaunchAt         time.Time
+	routerFresh            bool
+	routerWasAlive         bool                    // router was observed alive; guides immediate recovery after herdr restart
+	herdrWasDown           bool                    // local herdr was unreachable on a prior tick
+	routerAskedAt          time.Time               // last delivery to the router not yet followed by a reply or check
+	routerAskedChat        bool                    // whether the active router turn includes a human chat trigger
+	routerTurnTriggers     []string                // trigger IDs delivered to the router in the active/latest turn
+	routerTurnDeliverAfter map[string]int64        // trigger ID → max Entry idNum right before prompt delivery (immune to st.Entries head trimming)
+	routerPendingAck       []pendingRouterDelivery // post-delivery consumption verification queue for the router
+	routerAckSeq           uint64                  // monotonic id generator for pendingRouterDelivery entries
+	routerAckDelay         time.Duration           // optional test override for router post-delivery ack delay
+	routerRetries          int                     // turns in a row that ended on a retryable error
+	routerRetryGen         uint64                  // monotonic token guarding scheduled router retry timers
+	routerRetryTimer       *time.Timer             // pending automatic retry timer for the router
+	routerRetrying         bool                    // true while waiting on a silent automatic router retry
+	routerRetryWasChat     bool                    // whether the turn being retried was a human chat turn
+	routerRetryNextAt      time.Time               // scheduled fire time of the active router retry timer
+	routerRetryWaits       []time.Duration         // optional test override for router server-backoff waits
+	routerQuickRetryWaits  []time.Duration         // optional test override for router quick-retry waits
 	// routerErr is the classified last hard router failure (launch failure or
 	// exhausted API-error retries), surfaced as router.error for the Style A
 	// onboarding fail state. Cleared on successful launch, recovery, restart
@@ -73,6 +74,9 @@ type Super struct {
 	// The model and effort the running router was launched with (unknown after a hub restart).
 	routerRun                  *[2]string
 	routerLaunch               *routerLaunchConfig
+	routerCanonical            *routerCanonicalState
+	routerCanonicalLoaded      bool
+	routerWindowProbe          *routerWindowProbeCache
 	handover                   *handover            // set while the router writes its memory before a fresh session
 	dream                      *dreamRun            // set while Collie sleeps and a dream session tidies its memory
 	activeDreamPending         bool                 // persisted active_dream marker waiting for restart cleanup
@@ -84,11 +88,11 @@ type Super struct {
 	routerIdleScreen           screenMark           // static idle-looking screen observed while router reports "working"
 	routerIdleCheckedAt        time.Time            // throttle pane.read checks during stale-working detection
 	routerStaleWorking         bool                 // router is verified idle despite herdr reporting "working"
-	routerActivity             string               // ephemeral semantic micro-status code while working on a chat turn
-	routerActivityChangedAt    time.Time            // when routerActivity last changed (2s hold/debounce)
-	routerActivityHold         time.Duration        // optional test override for routerActivityDebounce
 	nowFn                      func() time.Time     // optional deterministic test clock (defaults to time.Now)
 	routerIdleSince            time.Time            // when alive router entered continuous idle/done state (Prompt Cache TTL)
+	routerBaselineTokens       int                  // first non-zero context usage observed in a freshly started router session (0 when adopted/unsampled)
+	routerBaselineKey          string               // session or pane identity bound to routerBaselineTokens
+	routerBaselineArmed        bool                 // true after Hub launches/rotates a fresh router session until its first non-zero usage is sampled
 	routerPrevUnflushed        *routerUnflushedPrev // one-shot pointer to the session rotated lightly without a memory flush
 	routerDebounceDisabled     bool                 // optional test override to bypass router delivery debounce
 	webTypingUntil             time.Time            // deadline until which Web UI reports active typing/upload
@@ -98,13 +102,25 @@ type Super struct {
 	routineDates               map[string]string    // official routine kind → last evaluated local YYYY-MM-DD
 	proactiveState             *routineState        // cached multi-run daytime state for proactive_checkin
 	hubUpdating                bool                 // set while Hub self-update has reserved an idle restart window
+	hubRestartWaiters          int                  // count of Hub self-update restart paths currently waiting for an active dream to finish
 	lastTrust                  map[string]time.Time // pane → when its trust dialog was last answered
 	lastAnswer                 map[string]time.Time // pane → when a dialog there was just answered
+	bypassVerified             map[string]bool      // pane → live process argv verified to have bypass/model flags
+	bypassRelaunchAt           map[string]time.Time // target (router or worker name) → last bypass self-heal relaunch
+	bypassRelaunching          map[string]bool      // worker name → in-flight lossless bypass relaunch (shields missing-pane check)
+	routerNeedsBypassRelaunch  bool                 // router pane missing bypass/model flags; heal once idle
+	routerBypassPane           string               // pane ID tied to routerNeedsBypassRelaunch
+	routerBypassSession        string               // session ID tied to routerNeedsBypassRelaunch
+	workerNeedsBypassRelaunch  map[string]bool      // worker name → pane missing bypass flags; heal once idle
+	routerDelivering           map[string]bool      // trigger IDs currently mid-flight in deliverWithLive for router
 	lastScreen                 map[string]screenMark
 	workerWatchdog             map[string]workerWatchdogState // worker → exponential stall-reminder backoff per working turn
 	transcriptsMu              sync.Mutex
 	transcripts                map[string]*transcript
 	msgWriteMu                 sync.Mutex
+	taskIndexWriteMu           sync.Mutex
+	approvalTokens             map[string]*approvalToken
+	approvalLoaded             bool
 	noAgent                    map[string]time.Time             // worker → since when its pane has had no agent in it
 	workerReadyAt              map[string]time.Time             // worker → when startAgent finished and left "starting"
 	workerSeenLive             map[string]bool                  // worker → observed alive in at least one live snapshot
@@ -217,6 +233,16 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		return nil, err
 	}
 	_, sp.activeDreamPending = sp.loadActiveDream()
+	if hm, ok := sp.loadActiveHandover(); ok {
+		sp.handover = &handover{
+			at:      hm.At,
+			kind:    hm.Kind,
+			session: hm.Session,
+			pane:    hm.Pane,
+			pct:     hm.Pct,
+			worked:  hm.Worked,
+		}
+	}
 	sec, err := openSecretStore(dir)
 	if err != nil {
 		return nil, err
@@ -466,11 +492,11 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	sp.mu.Lock()
 	now := time.Now()
 	limit := sp.st.Settings.ReplyChars
-	re := sp.quoteLocked(reID)
+	re, effReID, reWarn := sp.resolveReplyQuoteLocked(reID, tp)
 	if re == nil && strings.TrimSpace(reID) == "" && sm.URL == "" && normalizeThreadID(thread) == mainThread {
 		re = sp.autoExternalSourceQuoteLocked(now, tp)
 	}
-	originChain := sp.originEntryChainLocked(re, reID)
+	originChain := sp.originEntryChainLocked(re, effReID)
 	reFromFeishu := false
 	for _, oid := range originChain {
 		if ref := sp.findEntryLocked(oid); ref != nil && ref.Channel == feishuKind {
@@ -479,18 +505,15 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		}
 	}
 	if !reFromFeishu {
-		if tid := strings.TrimPrefix(strings.TrimSpace(reID), "#"); tid != "" {
+		if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 			if trig := sp.findTriggerLocked(tid); trig != nil && (trig.Source == "webhook:"+feishuKind || (trig.Source == "chat" && trig.From == feishuKind)) {
 				reFromFeishu = true
 			}
 		}
 	}
-	externalOrigin := sp.isExternalReplyOriginLocked(thread, tp, re, reID, originChain, sm, reFromFeishu, now)
-	peerRef, suppressMention := sp.peerReplyMetaLocked(reID, re)
+	externalOrigin := sp.isExternalReplyOriginLocked(thread, tp, re, effReID, originChain, sm, reFromFeishu, now)
+	peerRef, suppressMention := sp.peerReplyMetaLocked(effReID, re)
 	e := sp.addEntryReplyWithOriginLocked("collie", thread, text, peerRef, "", re, opts, check, externalOrigin, fs...)
-	if normalizeThreadID(thread) == mainThread {
-		sp.clearRouterActivityLocked()
-	}
 	sp.routerErr = nil
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
@@ -504,6 +527,9 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	}
 	if isReversible && len(opts) > 0 {
 		e.Reversible = true
+	}
+	if len(opts) > 0 {
+		sp.issueApprovalTokenLocked(e, now)
 	}
 	if tp != "" {
 		e.Topic = tp
@@ -535,7 +561,7 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		effectiveTopic = sp.effectiveEntryTopicDisplayLocked(e)
 	}
 	if effectiveTopic == "" {
-		if tid := strings.TrimPrefix(strings.TrimSpace(reID), "#"); tid != "" {
+		if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 			if trig := sp.findTriggerLocked(tid); trig != nil {
 				if ttp := cleanTopic(trig.Topic); ttp != "" {
 					effectiveTopic = ttp
@@ -545,7 +571,7 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	}
 	effectiveWorkerLabel := sp.effectiveEntryWorkerLabelLocked(e)
 	if effectiveWorkerLabel == "" {
-		if tid := strings.TrimPrefix(strings.TrimSpace(reID), "#"); tid != "" {
+		if tid := strings.TrimPrefix(strings.TrimSpace(effReID), "#"); tid != "" {
 			if trig := sp.findTriggerLocked(tid); trig != nil && trig.Source == "worker" {
 				wname := strings.TrimSpace(trig.Ref)
 				if wname == "" {
@@ -611,11 +637,18 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 		}
 	}
 	var warn string
-	if strings.TrimSpace(reID) != "" && re == nil {
+	if reWarn != "" {
+		warn = reWarn
+	} else if strings.TrimSpace(reID) != "" && re == nil {
 		warn = "--re " + reID + " is not an event or message I know; the reply went out without it"
 	}
 	if n := replyLen(text); limit > 0 && n > limit {
-		warn = fmt.Sprintf("reply is %d characters; chat replies are usually ≤%d. Fine if the human asked for detail or the result needs a list; otherwise keep the next one shorter", n, limit)
+		lenWarn := fmt.Sprintf("reply is %d characters; chat replies are usually ≤%d. Fine if the human asked for detail or the result needs a list; otherwise keep the next one shorter", n, limit)
+		if warn != "" {
+			warn += "; " + lenWarn
+		} else {
+			warn = lenWarn
+		}
 	}
 	return e, warn
 }
@@ -877,9 +910,13 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	if target == "" {
 		topic = sp.workerEventTopicLocked(source, from, ref)
 	}
+	entry := ""
+	if source == "chat" {
+		entry = ref
+	}
 	t := &Trigger{
 		ID: sp.st.nextID("t"), Source: source, Thread: thread, From: from, Topic: topic, Text: text,
-		At: sp.now(), Action: action, Status: "queued", Key: key, Ref: ref,
+		At: sp.now(), Action: action, Status: "queued", Key: key, Ref: ref, Entry: entry,
 	}
 	if action == "ignore" {
 		t.Status = "ignored"

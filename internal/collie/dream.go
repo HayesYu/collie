@@ -55,7 +55,10 @@ var (
 	completedSummaryRe   = regexp.MustCompile(`(?i)\bfor\s+\d+\s*[hms]\b`)
 	activeWorkingVerbRe  = regexp.MustCompile(`(?i)\b(working|thinking|pondering|running|interrupting|connecting|loading|compacting|searching|reading|writing|editing|executing|fetching)\b`)
 	idlePromptLineRe     = regexp.MustCompile(`(?i)^\s*[❯›>](?:\s*$|\s+(?:try\s+|ask\s+|type\s+|message\s+|what\s+|describe\s+|enter\s+|auto mode:))`)
-	idleFooterLineRe     = regexp.MustCompile(`(?i)\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b|\bbypass permissions on\b|\baccept edits on\b|\bplan mode on\b|\bauto mode on\b`)
+	idleFooterLineRe     = regexp.MustCompile(`(?i)\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b|\bbypass permissions on\b|\baccept edits on\b|\bplan mode on\b|\bauto mode on\b|\b\d{1,3}%\s+context\s+left\b|[·•|]\s*\d{1,3}%\s+left\b`)
+	codexPromptLineRe    = regexp.MustCompile(`^\s*›(?:\s*$|\s+\S)`)
+	codexNumberedItemRe  = regexp.MustCompile(`^\s*›\s*\d+[.)]\s`)
+	codexBootOnlyLineRe  = regexp.MustCompile(`(?i)^(?:booting|starting|loading|initializing|connecting|launching)\b`)
 )
 
 func bottomNonEmptyLines(screen string, n int) []string {
@@ -125,6 +128,51 @@ func screenLooksIdle(screen string) bool {
 	}
 	for _, l := range bottomNonEmptyLines(screen, 8) {
 		if idlePromptLineRe.MatchString(l) || idleFooterLineRe.MatchString(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// screenLooksCodexReady reports whether a detection screen positively displays
+// a live, idle Codex interactive composer/footer (no dialog, no auth wall, no
+// active working spinner, no bare shell prompt).
+func screenLooksCodexReady(screen string) bool {
+	if strings.TrimSpace(screen) == "" {
+		return false
+	}
+	if screenAsks(screen) || screenLooksActivelyWorking(screen) || hasBackground(screen) || screenLooksLikeBareShell(screen) {
+		return false
+	}
+	if _, authWall := detectCLIAuthWall(screen); authWall {
+		return false
+	}
+	for _, l := range bottomNonEmptyLines(screen, 8) {
+		if idleFooterLineRe.MatchString(l) || idlePromptLineRe.MatchString(l) {
+			return true
+		}
+		if codexPromptLineRe.MatchString(l) && !codexNumberedItemRe.MatchString(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// screenLooksCodexBooting reports whether a Codex detection screen still shows
+// startup/booting output (or a bare shell) without any interactive TUI composer.
+func screenLooksCodexBooting(screen string) bool {
+	if strings.TrimSpace(screen) == "" || screenLooksCodexReady(screen) {
+		return false
+	}
+	if screenLooksLikeBareShell(screen) {
+		return true
+	}
+	lines := bottomNonEmptyLines(screen, 6)
+	if len(lines) == 0 {
+		return false
+	}
+	for _, l := range lines {
+		if codexBootOnlyLineRe.MatchString(l) {
 			return true
 		}
 	}
@@ -333,6 +381,27 @@ func (sp *Super) dreaming() bool {
 	return sp.dream != nil
 }
 
+// dreamInProgress reports whether a live dream session is currently running
+// (in-memory sp.dream, or an active_dream SQLite marker that is not merely an
+// orphan left over from a prior Hub crash awaiting startup recovery).
+func (sp *Super) dreamInProgress() bool {
+	if sp == nil {
+		return false
+	}
+	sp.mu.Lock()
+	inMem := sp.dream != nil
+	pendingRecovery := sp.activeDreamPending
+	sp.mu.Unlock()
+	if inMem {
+		return true
+	}
+	if pendingRecovery {
+		return false
+	}
+	_, active := sp.loadActiveDream()
+	return active
+}
+
 func (sp *Super) lastDream() time.Time {
 	if sp.db == nil {
 		return time.Time{}
@@ -533,7 +602,7 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 	}
 	routerBusy := alive && a.Status != "idle" && a.Status != "done" && !(a.Status == "working" && routerStale)
 	askedBusy := (!sp.routerAskedAt.IsZero() && !routerStale) || sp.routerRetrying
-	busy := sp.handover != nil || sp.hubUpdating || sp.st.Settings.Paused || queued || askedBusy || routerBusy
+	busy := sp.handover != nil || sp.hubUpdating || sp.hubRestartWaiters > 0 || sp.st.Settings.Paused || queued || askedBusy || routerBusy
 	happened := sp.somethingHappenedLocked(sp.lastDream())
 	sp.mu.Unlock()
 	if busy {
@@ -553,7 +622,7 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 // StartDream puts Collie to sleep and starts the dream session.
 func (sp *Super) StartDream(ctx context.Context, reason string) error {
 	sp.mu.Lock()
-	if sp.hubUpdating {
+	if sp.hubUpdating || sp.hubRestartWaiters > 0 {
 		sp.mu.Unlock()
 		return errors.New("Hub 正在更新重启，请稍后再整理记忆")
 	}
@@ -590,6 +659,8 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			sp.dream = nil
 			sp.routerLaunchAt = time.Time{}
 			sp.resetRouterTurnStateLocked()
+			sp.resetRouterBaselineLocked(true)
+			skipEnsureRouter := sp.hubUpdating || sp.hubRestartWaiters > 0
 			if reason == "nightly" && isDreamRetryableStartErr(err) {
 				nowFail := time.Now()
 				today := nowFail.Format("2006-01-02")
@@ -623,7 +694,9 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				}
 				sp.setLastDreamOutcome("failed")
 			}
-			sp.ensureRouter(context.Background())
+			if !skipEnsureRouter {
+				sp.ensureRouter(context.Background())
+			}
 		}
 		// Collie's current session ends here; its log is part of what gets reviewed.
 		var routerPane string
@@ -649,6 +722,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		sp.closeDreamWorkspaces(bg)
 		sp.mu.Lock()
 		sp.resetRouterTurnStateLocked()
+		sp.resetRouterBaselineLocked(true)
 		sp.mu.Unlock()
 		if err := sp.writeRouterFiles(); err != nil {
 			log.Printf("router files: %v", err)
@@ -870,15 +944,42 @@ func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]li
 	}
 }
 
+func appendDreamVolumeStats(journalPath, statsLine string) {
+	if journalPath == "" || strings.TrimSpace(statsLine) == "" {
+		return
+	}
+	b, err := os.ReadFile(journalPath)
+	if err != nil {
+		return
+	}
+	content := string(b)
+	for _, raw := range strings.Split(content, "\n") {
+		l := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), ">-*• "))
+		if isDreamStatsLine(l) {
+			return
+		}
+	}
+	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	content += statsLine + "\n"
+	_ = os.WriteFile(journalPath, []byte(content), 0o600)
+}
+
 func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 	sp.closeDreamWorkspaces(ctx)
 	sp.clearActiveDream()
+	sp.refreshTasksIndex()
+	audit := sp.auditMemoryBudget()
+	statsLine := audit.dreamStatsLine()
+	log.Printf("dream memory audit (ok=%v): %s", ok, statsLine)
 	summary := ""
 	if ok {
 		sp.setLastDream(time.Now())
 		sp.setLastDreamOutcome("ok")
 		journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
 		summary = dreamSummary(journal)
+		appendDreamVolumeStats(journal, statsLine)
 	} else {
 		if d != nil && d.reason == "nightly" {
 			// Advance nightly watermark on failure too so the 3-hour window does not spin every 2 minutes.
@@ -896,6 +997,8 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 		sp.routerPrevUnflushed = nil
 	}
 	sp.resetRouterTurnStateLocked()
+	sp.resetRouterBaselineLocked(true)
+	skipEnsureRouter := sp.hubUpdating || sp.hubRestartWaiters > 0
 	// Dreaming is strictly silent: never emit proactive "collie" messages or
 	// push Feishu/Lark/webhook notifications that could wake the human. Any
 	// skill candidates, skill fixes, or flagged anomalies stay recorded in
@@ -909,7 +1012,9 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, ok bool) {
 		sp.addSilentEntryLocked("event", mainThread, "Collie 醒了，记忆整理好了", "", "info")
 	}
 	sp.mu.Unlock()
-	sp.ensureRouter(ctx)
+	if !skipEnsureRouter {
+		sp.ensureRouter(ctx)
+	}
 }
 
 // dreamSummary is the journal's first line of prose.
@@ -932,11 +1037,19 @@ func journalName(at time.Time) string { return at.Format("2006-01-02-1504") }
 // judgement work that runs once a day with nobody waiting.
 func (sp *Super) dreamArgsLocked() []string {
 	st := sp.st.Settings
+	var args []string
 	if st.WorkerModel == "" || kinds[st.RouterKind] == "" || kinds[st.WorkerKind] != kinds[st.RouterKind] {
-		return sp.routerArgsLocked()
+		args = sp.routerBaseArgsLocked()
+	} else {
+		args = append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.WorkerModel, st.WorkerEffort)...)
+		args = withBypass(args, st.RouterKind, st.AskPermissions)
 	}
-	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.WorkerModel, st.WorkerEffort)...)
-	return withBypass(args, st.RouterKind, st.AskPermissions)
+	if kinds[st.RouterKind] == "claude" && sp.dir != "" {
+		// Unattended dream retains read-only disk/git inventory tools even
+		// though the router's own .claude/settings.json omits them.
+		args = append(args, "--allowedTools", strings.Join(collieAllow(sp.bin, memoryRules(sp.routerDir())...), ","))
+	}
+	return args
 }
 
 func trimDreamPrefix(line, prefix string) (string, bool) {
@@ -993,8 +1106,8 @@ func dreamSummary(path string) string {
 			continue
 		}
 		l = strings.TrimSpace(strings.TrimLeft(l, ">-* "))
-		if l == "" || isDreamStructuredLine(l) {
-			continue // the title; the skills, said on their own
+		if l == "" || isDreamStructuredLine(l) || isDreamStatsLine(l) {
+			continue // the title; the skills and hub stats, kept out of summary
 		}
 		if r := []rune(l); len(r) > 160 {
 			l = string(r[:160]) + "…"
@@ -1266,8 +1379,9 @@ const dreamPrompt = `Scheduled offline memory-maintenance session (not a live us
 - dreams/: earlier dream journals, if any.
 Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually still around.
 {{MIGRATE}}
-Tidy memory/. Every session reads the up-front files Collie writes (instructions.md, notes/index.md, open tasks; messages.md is written by the hub and counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
+Tidy memory/. Every session reads the up-front files (instructions.md, notes/index.md, tasks/index.md; tasks/index.md and messages.md are maintained by the hub, with messages.md counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
 1. Replace stale entries: tasks that are finished, abandoned or whose agents are gone go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
+1b. Keep open tasks lean and single-purpose: inspect every open ` + "`memory/tasks/<slug>.md`" + ` (do not hand-edit hub-maintained ` + "`tasks/index.md`" + `). Remove one-off single-worker task files already tracked by ` + "`{{BIN}} list`" + `, split or slim any open task exceeding 1.5 KB or bundling multiple goals down to a ≤1 KB pointer (goal, worker/timer pointers, next step), move progress logs/history into ` + "`notes/archive/<topic>-history.md`" + ` or ` + "`tasks/done/`" + `, and move umbrella plans or work queues into ` + "`notes/<topic>.md`" + ` or ` + "`okr.md`" + `.
 2. Rewrite instructions.md line by line. Each line is one concise rule or preference (one short sentence): what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("see notes/x.md" / "见 notes/x.md"). Remove directly (exempt from rule 6): recurring automation already backed by an active timer and a notes/ workflow (schedule lives in the timer, how-to in the note), and rules already fully covered or internalized by ROUTER.md or an installed skill. Prune or merge "(inferred)" entries once internalized into ROUTER.md or a skill, moved into notes/, or no longer needed. Merge only duplicates that say the same thing — keep one standing rule or redline per short bullet, prefer deleting outdated items, and never pack distinct active rules into a dense comma-separated paragraph (hard constraints buried in long paragraphs get missed when scanning).
 3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once, replies the human applauded (` + "`[claps:N]`" + ` under "Replies the human applauded" — positive signals of the style, format, or level of detail they value), and replies the human downvoted (` + "`[downvoted]`" + ` under "Replies the human downvoted", along with any linked correction note — negative signals to distill into habit/preference lessons when a clear takeaway emerges). Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.
 4. Finished work that taught something reusable (where data lives, the command or query that worked, a pitfall, where results are) belongs in notes/, filed by topic so the next similar job finds it; read the task files and the logs for it. Add what Collie missed; skip one-off details. Pointers (paths, thread ids, URLs), not copies; merge duplicates. List only top-level active topic notes in notes/index.md (one line each). What the logs show about agents (availability, failures/workarounds on each computer, and explicit human preferences — not subjective quality recommendations to override the default model) goes into notes/agents.md. Dated facts that are old enough to have changed: check them (` + "`{{BIN}} list`" + `, the files) and fix or drop them.
@@ -1275,7 +1389,7 @@ Tidy memory/. Every session reads the up-front files Collie writes (instructions
    - A how-to in notes/ that three or more jobs have used, whose steps stopped changing and that no skill covers yet, could become one. The human decides about skills: list these on a line starting "可做成 skill：" (or "Skill candidates: "), separated by 、 or commas (each a short recognizable name).
    - An existing skill the logs show agents working around, failing with, or correcting by hand needs fixing: list it on a line starting "可改进 skill：" (or "Skills to fix: ") as "name（what to fix, a few words）" (or "name (what to fix)"), separated by 、 or commas.
    Both lines go right under the journal's first line so they stay silently recorded in ` + "`dreams/{{DATE}}.md`" + ` for later daytime review (never message the human or trigger notifications about them). Leave a line out when it has nothing; a skill that already exists belongs on the second line or nowhere.
-6. Keep every explicit instruction from the human unless a later one overrides it, or unless rule 2 exempts it (a recurring routine already backed by an active timer and a notes/ file, or a rule already fully covered or internalized by ROUTER.md or an installed skill; shortening wording is fine). "(inferred)" entries carry no permanent protection and may be pruned or merged under rule 2. memory/messages.md is the hub's to write; read it as input.
+6. Keep every explicit instruction from the human unless a later one overrides it, or unless rule 2 exempts it (a recurring routine already backed by an active timer and a notes/ file, or a rule already fully covered or internalized by ROUTER.md or an installed skill; shortening wording is fine). "(inferred)" entries carry no permanent protection and may be pruned or merged under rule 2. memory/messages.md and memory/tasks/index.md are the hub's to write; read them as input.
 7. If ` + "`memory/okr.md`" + ` exists: reconcile it against ` + "`tasks/done/`" + ` and the logs — move milestones marked ` + "`[x]`" + ` for >3 days and completed objectives into ` + "`memory/okr-done.md`" + `, note items stalled >7 days or with trigger conditions now met in tonight's dream journal, and never silently delete or rewrite unconfirmed objectives.
 8. Keep topic notes lean (L2/L3 split with hysteresis): inspect top-level ` + "`memory/notes/*.md`" + ` topic notes. When a main note exceeds ~10 KB, split it by active state vs. history to bring the main file to ≤ ~8 KB: replace history reproducible from git, CHANGELOG, ` + "`tasks/done/`" + `, or saved reports with a one-line pointer, and move remaining unique historical processes, past runs, and superseded details verbatim as-is into ` + "`memory/notes/archive/<topic>-history.md`" + ` (creating ` + "`memory/notes/archive/`" + ` when needed). Retain current active state, working pointers/commands, and hard-won pitfalls in ` + "`memory/notes/<topic>.md`" + ` with a one-line archive link at the end, keep ` + "`notes/index.md`" + ` limited to top-level active topic notes, and prune orphan files in ` + "`memory/notes/archive/`" + ` whose main topic note has been removed (when permissions allow silent removal).
 
@@ -1287,7 +1401,7 @@ Environment & resource hygiene. After tidying memory/, do a brief, low-risk swee
   * Git worktrees with uncommitted changes or unmerged branches.
   * Large workspaces or artifact directories (e.g. >1 GB) and noticeably high disk usage.
   * Suspected forgotten long-running orphan processes or idle external compute resources.
-- Reporting: record routine safe cleanup and normal inventory silently in tonight's ` + "`dreams/{{DATE}}.md`" + ` journal with zero interruption (do NOT use the attention prefix for routine cleanup). Only when inventory finds anomalies that genuinely need a human decision (e.g. critically high disk usage, piled-up dirty/unmerged worktrees, or suspected forgotten long-running orphan processes), flag each item on a line starting with ` + "`Attention: `" + ` (or ` + "`待关注：`" + `) in ` + "`dreams/{{DATE}}.md`" + ` and optionally leave a short reminder in ` + "`memory/`" + ` (an open task or note) so Collie can bring it up naturally next time it talks to the human.
+- Reporting: record routine safe cleanup and normal inventory silently in tonight's ` + "`dreams/{{DATE}}.md`" + ` journal with zero interruption (do NOT use the attention prefix for routine cleanup). Only when inventory finds anomalies that genuinely need a human decision (e.g. critically high disk usage, piled-up dirty/unmerged worktrees, or suspected forgotten long-running orphan processes), flag each item ONLY on a line starting with ` + "`Attention: `" + ` (or ` + "`待关注：`" + `) in ` + "`dreams/{{DATE}}.md`" + ` — never write hygiene reminders into ` + "`memory/tasks/`" + `.
 - Hard redlines — NEVER delete user project source code, databases, configs, credentials, or any active worker's workspace.
 
 Then write a new file dreams/{{DATE}}.md. Its first line: one concise sentence in the human's language (matching recent chat/memory) saying what you changed (and cleaned, if any). Then the skill lines, if any. Then, in under 30 lines: what you changed and why, patterns you noticed but didn't act on, and any environment/resource cleanup done or inventory items flagged with ` + "`Attention: `" + `/` + "`待关注：`" + ` for human review.

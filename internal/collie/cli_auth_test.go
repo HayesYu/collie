@@ -81,6 +81,36 @@ func TestDetectCLIAuthWall(t *testing.T) {
 			wantWaiting: false,
 		},
 		{
+			name:        "claude login reached time limit and /login",
+			screen:      "Login reached its time limit · Please run /login\n❯ ",
+			wantWaiting: false,
+		},
+		{
+			name:        "claude login reached time limit standalone",
+			screen:      "Login reached its time limit",
+			wantWaiting: false,
+		},
+		{
+			name:        "claude bullet login time limit",
+			screen:      "⏺ Login reached its time limit · Please run /login\n❯ ",
+			wantWaiting: false,
+		},
+		{
+			name:        "claude subline login time limit",
+			screen:      "  ⎿  Login reached its time limit · Please run /login\n❯ ",
+			wantWaiting: false,
+		},
+		{
+			name:        "claude run /login hint",
+			screen:      "Run /login to authenticate",
+			wantWaiting: false,
+		},
+		{
+			name:        "zh login timeout hint",
+			screen:      "登录超时，请重新登录",
+			wantWaiting: false,
+		},
+		{
 			name:        "codex TUI login selector",
 			screen:      realCodexLoginSelectorScreen,
 			wantWaiting: false,
@@ -148,6 +178,18 @@ Do you want to proceed?
 		{
 			name:   "json tool stdout",
 			screen: `{"error": "not signed in", "hint": "Select login method: Google OAuth"}`,
+		},
+		{
+			name:   "echoed user prompt mentioning /login and login time limit",
+			screen: "❯ 修复 Claude 遇到 Login reached its time limit 和 Please run /login 时误标已完成的问题\n✻ Thinking…",
+		},
+		{
+			name:   "assistant reply discussing login timeout fix",
+			screen: "⏺ Fixed handling for \"Login reached its time limit · Please run /login\" and added unit tests.\n❯ ",
+		},
+		{
+			name:   "bare prose discussing login timeout and /login",
+			screen: "当 worker 遇到 /login 或 Login reached its time limit 时不要误判为已完成。",
 		},
 	}
 	for _, tc := range negatives {

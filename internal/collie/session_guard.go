@@ -142,6 +142,8 @@ func explicitSessionArg(kind string, args []string) string {
 			}
 		}
 		return ""
+	case windowsCodexKind:
+		return claudeSessionArg(args) // same --resume form, separate kind/store
 	case "agy":
 		return agyConversationArg(args)
 	}
@@ -633,6 +635,10 @@ func (s *Server) findTranscriptByExplicitID(kind, id string) (path, format strin
 		if m, _ := tccPermGuard.glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+id+".jsonl")); len(m) > 0 {
 			return m[len(m)-1], "codex"
 		}
+	case windowsCodexKind:
+		if p := filepath.Join(s.bridgeTranscriptDir(kind), id+".jsonl"); isFile(p) {
+			return p, "codex"
+		}
 	case "agy":
 		brain := filepath.Join(s.agyCLIHome(), "brain")
 		if p := s.agyTranscriptByID(brain, id); p != "" {
@@ -756,6 +762,9 @@ func (s *Server) applyNodePaneContext(pc nodePaneContext) {
 		local, _ := split(pc.PaneID)
 		if pc.MarkStarted {
 			s.markStarted(local)
+		}
+		if pc.Kind != "" {
+			s.rememberPaneKind(local, canonicalSessionKind(pc.Kind))
 		}
 		if pc.Name != "" {
 			s.observePaneName(local, pc.Name)

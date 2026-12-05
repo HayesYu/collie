@@ -44,6 +44,7 @@ var (
 	selfUpdateForwardTimeout = 2*time.Minute + 50*time.Second
 	selfUpdateRelayTimeout   = 2*time.Minute + 30*time.Second
 	hubUpdateIdleWait        = 8 * time.Second
+	hubUpdateDreamWait       = 3 * time.Minute
 	hubUpdateIdlePoll        = 400 * time.Millisecond
 	maxRelayBinarySize       = int64(128 << 20)
 	relayCacheTTL            = 15 * time.Minute
@@ -660,7 +661,73 @@ func (sp *Super) isHubUpdating() bool {
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	return sp.hubUpdating
+	return sp.hubUpdating || sp.hubRestartWaiters > 0
+}
+
+func (sp *Super) enterHubRestartWait() func() {
+	if sp == nil {
+		return func() {}
+	}
+	sp.mu.Lock()
+	sp.hubRestartWaiters++
+	sp.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			sp.mu.Lock()
+			if sp.hubRestartWaiters > 0 {
+				sp.hubRestartWaiters--
+			}
+			sp.mu.Unlock()
+		})
+	}
+}
+
+// waitForDreamBeforeRestart waits up to maxWait for an in-progress dream to
+// finish before a Hub self-update exec/restart so dream finalization (writing
+// dreams/ journals and clearing active_dream) is not interrupted. Returns true
+// when no dream is active (immediately or after completion), or false if
+// maxWait expires or ctx is canceled.
+func (sp *Super) waitForDreamBeforeRestart(ctx context.Context, maxWait time.Duration) bool {
+	if sp == nil || !sp.dreamInProgress() {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxWait <= 0 || ctx.Err() != nil {
+		return false
+	}
+	leaveWait := sp.enterHubRestartWait()
+	defer leaveWait()
+
+	poll := hubUpdateIdlePoll
+	if poll <= 0 {
+		poll = 200 * time.Millisecond
+	}
+	start := time.Now()
+	deadline := start.Add(maxWait)
+	log.Printf("hub self-update: dream in progress; waiting up to %s for dream to finish before restart", maxWait)
+	for {
+		if !sp.dreamInProgress() {
+			log.Printf("hub self-update: dream finished after %s; proceeding with restart", time.Since(start).Round(time.Millisecond))
+			return true
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			log.Printf("hub self-update: dream still in progress after %s; wait limit reached", time.Since(start).Round(time.Millisecond))
+			return false
+		}
+		wait := min(poll, rem)
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			log.Printf("hub self-update: dream wait canceled after %s (%v)", time.Since(start).Round(time.Millisecond), ctx.Err())
+			return false
+		case <-t.C:
+		}
+	}
 }
 
 // tryReserveHubRestart checks that the Hub is idle (no active Dream, Handover,
@@ -668,13 +735,21 @@ func (sp *Super) isHubUpdating() bool {
 // exclusive hubUpdating guard blocking new Dream/Handover/Router turns until
 // release() is called or the process execs into the new binary.
 func (sp *Super) tryReserveHubRestart(ctx context.Context) (func(), bool, string) {
+	release, ok, reason, _ := sp.tryReserveHubRestartKind(ctx)
+	return release, ok, reason
+}
+
+func (sp *Super) tryReserveHubRestartKind(ctx context.Context) (func(), bool, string, bool) {
 	if sp == nil {
-		return func() {}, true, ""
+		return func() {}, true, "", false
+	}
+	if sp.dreamInProgress() {
+		return nil, false, "Collie 正在做梦整理记忆，为避免中断，请稍等完成后再更新 Hub", true
 	}
 	if sp.s != nil && sp.s.herdr != nil {
 		if live, ok := sp.liveAgents(ctx); ok {
 			if a, alive := live[routerName]; alive && a.Status != "idle" && a.Status != "done" {
-				return nil, false, "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub"
+				return nil, false, "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub", false
 			}
 		}
 	}
@@ -683,22 +758,22 @@ func (sp *Super) tryReserveHubRestart(ctx context.Context) (func(), bool, string
 	switch {
 	case sp.hubUpdating:
 		sp.mu.Unlock()
-		return nil, false, "Hub 正在执行更新重启，请稍候"
+		return nil, false, "Hub 正在执行更新重启，请稍候", false
 	case sp.dream != nil:
 		sp.mu.Unlock()
-		return nil, false, "Collie 正在做梦整理记忆，为避免中断，请稍等完成后再更新 Hub"
+		return nil, false, "Collie 正在做梦整理记忆，为避免中断，请稍等完成后再更新 Hub", true
 	case sp.handover != nil:
 		sp.mu.Unlock()
-		return nil, false, "Collie 正在交接会话记忆，为避免中断，请稍等完成后再更新 Hub"
+		return nil, false, "Collie 正在交接会话记忆，为避免中断，请稍等完成后再更新 Hub", false
 	case sp.routerLaunching || !sp.routerAskedAt.IsZero() || sp.routerRetrying:
 		sp.mu.Unlock()
-		return nil, false, "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub"
+		return nil, false, "Collie 正在处理当前轮次，为避免中断，请等待本轮结束后再更新 Hub", false
 	}
 	if sp.st != nil && !sp.st.Settings.Paused {
 		for _, t := range sp.st.Triggers {
 			if t.Status == "queued" && (len(t.Targets) == 0 || contains(t.Targets, routerName)) {
 				sp.mu.Unlock()
-				return nil, false, "有待投递给 Collie 的对话消息，请稍等处理完后再更新 Hub"
+				return nil, false, "有待投递给 Collie 的对话消息，请稍等处理完后再更新 Hub", false
 			}
 		}
 	}
@@ -713,16 +788,38 @@ func (sp *Super) tryReserveHubRestart(ctx context.Context) (func(), bool, string
 			sp.mu.Unlock()
 		})
 	}
-	return release, true, ""
+	return release, true, "", false
 }
 
-// waitAndReserveHubRestart waits briefly (up to maxWait) for an in-flight
-// Router turn or handover to finish before claiming the exclusive Hub restart
-// guard; if still busy after maxWait, it returns a clear user-facing reason.
+// waitAndReserveHubRestart waits for an in-flight Dream (up to
+// hubUpdateDreamWait) or a brief Router turn / handover (up to maxWait) to
+// finish before claiming the exclusive Hub restart guard; if still busy after
+// the limit or ctx cancellation, it returns a clear user-facing reason.
 func (sp *Super) waitAndReserveHubRestart(ctx context.Context, maxWait time.Duration) (func(), bool, string) {
-	release, ok, reason := sp.tryReserveHubRestart(ctx)
-	if ok || maxWait <= 0 {
-		return release, ok, reason
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	release, ok, reason, isDream := sp.tryReserveHubRestartKind(ctx)
+	if ok {
+		return release, true, ""
+	}
+	if isDream {
+		dreamWait := hubUpdateDreamWait
+		if dreamWait <= 0 {
+			return nil, false, reason
+		}
+		leaveWait := sp.enterHubRestartWait()
+		defer leaveWait()
+		if !sp.waitForDreamBeforeRestart(ctx, dreamWait) {
+			return nil, false, reason
+		}
+		release, ok, reason, isDream = sp.tryReserveHubRestartKind(ctx)
+		if ok || isDream {
+			return release, ok, reason
+		}
+	}
+	if maxWait <= 0 {
+		return nil, false, reason
 	}
 	poll := hubUpdateIdlePoll
 	if poll <= 0 {
@@ -742,11 +839,53 @@ func (sp *Super) waitAndReserveHubRestart(ctx context.Context, maxWait time.Dura
 			return nil, false, reason
 		case <-t.C:
 		}
-		release, ok, reason = sp.tryReserveHubRestart(ctx)
+		release, ok, reason, isDream = sp.tryReserveHubRestartKind(ctx)
 		if ok {
 			return release, true, ""
 		}
+		if isDream {
+			dreamWait := hubUpdateDreamWait
+			if dreamWait <= 0 {
+				return nil, false, reason
+			}
+			leaveWait := sp.enterHubRestartWait()
+			waited := sp.waitForDreamBeforeRestart(ctx, dreamWait)
+			if waited {
+				release, ok, reason, _ = sp.tryReserveHubRestartKind(ctx)
+				leaveWait()
+				if ok {
+					return release, true, ""
+				}
+				deadline = time.Now().Add(maxWait)
+				continue
+			}
+			leaveWait()
+			return nil, false, reason
+		}
 	}
+}
+
+// execUpdatedAfterDream waits for any active dream to finish (up to
+// hubUpdateDreamWait, honoring ctx cancellation) and flushes dirty Hub state
+// to SQLite before invoking execUpdated. If ctx is canceled before restart
+// runs, it returns without calling execUpdated.
+func (s *Server) execUpdatedAfterDream(ctx context.Context, exe string) {
+	if s != nil && s.sup != nil && !s.node {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if !s.sup.waitForDreamBeforeRestart(ctx, hubUpdateDreamWait) {
+			if ctx.Err() != nil {
+				log.Printf("hub self-update restart aborted while waiting for dream: %v", ctx.Err())
+				return
+			}
+			log.Printf("hub self-update: proceeding with exec after dream wait limit (%s)", hubUpdateDreamWait)
+		}
+		if s.sup.db != nil {
+			s.sup.flush()
+		}
+	}
+	execUpdated(exe)
 }
 
 // selfUpdate replaces this computer's collie with the latest release and
@@ -771,12 +910,11 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("self-update start (current=%s)", version)
-	// Shield the download from transient client disconnects or short browser
-	// timeouts while still bounding total update runtime.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), selfUpdateTimeout)
-	defer cancel()
-
-	latest, usedIPv4, err := fetchLatestTagErr(ctx)
+	// Shield the check and download from transient client disconnects or short
+	// browser timeouts while still bounding total update runtime.
+	checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(r.Context()), selfUpdateTimeout)
+	latest, usedIPv4, err := fetchLatestTagErr(checkCtx)
+	checkCancel()
 	if err != nil || latest == "" {
 		msg := formatUpdateError(err)
 		if msg == "" {
@@ -792,7 +930,13 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.sup != nil && !s.node {
-		releaseHubRestart, ok, busyReason := s.sup.waitAndReserveHubRestart(ctx, hubUpdateIdleWait)
+		waitCap := max(hubUpdateIdleWait, hubUpdateDreamWait) + 10*time.Second
+		if waitCap < selfUpdateTimeout {
+			waitCap = selfUpdateTimeout
+		}
+		waitCtx, waitCancel := context.WithTimeout(r.Context(), waitCap)
+		releaseHubRestart, ok, busyReason := s.sup.waitAndReserveHubRestart(waitCtx, hubUpdateIdleWait)
+		waitCancel()
 		if !ok {
 			log.Printf("self-update deferred (current=%s target=%s dur=%s): %s", version, latest, time.Since(start).Round(time.Millisecond), busyReason)
 			writeJSON(w, 409, map[string]any{"error": busyReason})
@@ -810,7 +954,9 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": "找不到自己的程序文件：" + err.Error()})
 		return
 	}
-	viaNode, err := s.downloadSelfUpdate(ctx, latest, exe, usedIPv4)
+	dlCtx, dlCancel := context.WithTimeout(context.WithoutCancel(r.Context()), selfUpdateTimeout)
+	defer dlCancel()
+	viaNode, err := s.downloadSelfUpdate(dlCtx, latest, exe, usedIPv4)
 	if err != nil {
 		msg := formatUpdateError(err)
 		var fe *updateFileError
@@ -829,7 +975,7 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		f.Flush()
 	}
 	restarting = true
-	go execUpdated(exe)
+	go s.execUpdatedAfterDream(context.Background(), exe)
 }
 
 func isValidSHA256Hex(s string) bool {

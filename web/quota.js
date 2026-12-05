@@ -17,6 +17,7 @@
   const REMOTE_REFRESH_POLL_MS = 3000;
   const MAX_REMOTE_REFRESH_POLLS = 3;
   const STALE_NOTE_RE = /超时.*保留.*缓存|保留上次缓存|kept previous cache|refresh timed out|cached quota/i;
+  const ERROR_NOTE_RE = /(?:\b(?:http\s*[45]\d\d|50[0-9]|429|40[134]|timeout|timed?\s*out|econn\w*|enotfound|unreachable|service unavailable|bad gateway|gateway timeout|fetch failed|request failed|network error|upstream error|api error)\b|超时|服务不可用|接口不可用|接口异常|接口报错|接口错误|请求失败|读取.*失败|获取.*失败|拉取.*失败|解析.*失败|未获取到|无法读取|连接失败|网络异常|暂不可用)/i;
   const getClaudeOptinGuide = () => tr("quota.claudeGuide", "Collie 绝不修改 ~/.claude/settings.json，也不抓取私有 OAuth 接口；若你自行配置了 Claude Code 官方 statusLine 写入本地缓存，Collie 会自动读取并展示 5 小时与 7 天余量。");
 
   function isNarrow() {
@@ -42,6 +43,34 @@
     if (!win || typeof win !== "object") return false;
     if (win.over === true) return true;
     return typeof win.remaining_pct === "number" && Number.isFinite(win.remaining_pct) && win.remaining_pct <= 0;
+  }
+
+  function hasAnyExpiredWindow(ag, nowMs = Date.now()) {
+    if (!ag || !Array.isArray(ag.pools)) return false;
+    for (const p of ag.pools) {
+      for (const w of (p?.windows || [])) {
+        if (isWindowExpired(w, nowMs)) return true;
+      }
+    }
+    return false;
+  }
+
+  // classifyUnavailableAgent distinguishes fetch/API failures ("error") from
+  // non-rolling billing plans ("no-rolling"), passive opt-in ("optin"), external
+  // consoles ("external"), and expired windows awaiting refresh ("expired").
+  // Returns "" when the agent currently exposes at least one valid active window.
+  function classifyUnavailableAgent(ag, nowMs = Date.now()) {
+    if (!ag || typeof ag !== "object") return "untracked";
+    const st = String(ag.status || "").trim().toLowerCase();
+    if (st === "error" || st === "unavailable") return "error";
+    if (st === "optin") return "optin";
+    if (st === "external") return "external";
+    if (st === "ok") {
+      if (selectAgentBottleneck(ag, "", nowMs)) return "";
+      return hasAnyExpiredWindow(ag, nowMs) ? "expired" : "error";
+    }
+    if (typeof ag.note === "string" && ERROR_NOTE_RE.test(ag.note)) return "error";
+    return "no-rolling";
   }
 
   function isAgentStale(ag, nowMs = Date.now(), fallbackUpdatedAt = "") {
@@ -141,7 +170,7 @@
           oldestValidTs = tsStr;
           oldestKind = ag.kind || ag.name || "";
         }
-        if (isAgentStale(ag, nowMs, mgFallback)) {
+        if (classifyUnavailableAgent(ag, nowMs) !== "error" && isAgentStale(ag, nowMs, mgFallback)) {
           staleAgents.push({
             kind: ag.kind || ag.name || "",
             name: ag.name || ag.kind || "",
@@ -520,6 +549,16 @@
     return winLbl || pool?.group || "";
   }
 
+  function matchQuotaAgent(agents, kind) {
+    if (!Array.isArray(agents) || !kind) return null;
+    const direct = agents.find((ag) => normalizeQuotaKind(ag?.kind) === kind) || null;
+    if (direct && direct.status === "ok") return direct;
+    const assocOk = agents.find((ag) => ag?.status === "ok" && Array.isArray(ag?.agent_kinds) && ag.agent_kinds.some((k) => normalizeQuotaKind(k) === kind)) || null;
+    if (assocOk) return assocOk;
+    if (direct) return direct;
+    return agents.find((ag) => Array.isArray(ag?.agent_kinds) && ag.agent_kinds.some((k) => normalizeQuotaKind(k) === kind)) || null;
+  }
+
   // summarizeQuota extracts the bottleneck remaining % scoped to the active
   // Agent & Model (and machine when multi-machine). When an active engine is
   // set but has no valid numeric quota, it stays honest (unknown/unavailable)
@@ -536,9 +575,7 @@
       } else {
         targetGroup = groups.find((g) => g.local || !g.machine) || groups[0] || null;
       }
-      const matchedAg = targetGroup
-        ? targetGroup.agents.find((ag) => normalizeQuotaKind(ag?.kind) === ctx.kind)
-        : null;
+      const matchedAg = targetGroup ? matchQuotaAgent(targetGroup.agents, ctx.kind) : null;
       const sel = matchedAg && matchedAg.status === "ok"
         ? selectAgentBottleneck(matchedAg, ctx.model, nowMs)
         : null;
@@ -587,14 +624,28 @@
         };
       }
 
-      // Active engine has no valid numeric quota: stay honest instead of masquerading another engine's %.
+      // Active engine has no valid numeric quota: stay honest instead of masquerading another engine's %,
+      // and never mislabel upstream fetch/API errors as "no quota" or 0% exhaustion.
       const agLabel = matchedAg?.name || ctx.kind;
+      const reasonKind = matchedAg
+        ? classifyUnavailableAgent(matchedAg, nowMs)
+        : ((targetGroup?.error || snap?.fetch_error) ? "error" : "untracked");
       let reason = "";
       let shortLabel = "";
-      if (matchedAg) {
-        const detail = matchedAg.plan ? locQ(matchedAg.plan) : (matchedAg.note ? locQ(matchedAg.note) : tr("quota.unavailShort", "无额度"));
-        reason = tr("quota.activeNoQuotaWithDetail", "{agent} 当前无周期额度（{detail}）", { agent: agLabel, detail });
-        shortLabel = tr("quota.unavailShort", "无额度");
+      let muted = false;
+      if (reasonKind === "error") {
+        muted = true;
+        reason = tr("quota.activeUnavailable", "{agent} 暂未获取到额度", { agent: agLabel });
+        shortLabel = tr("quota.unavailableShort", "暂未获取");
+      } else if (reasonKind === "expired") {
+        reason = tr("quota.activeResetDue", "{agent} 额度已到重置点，待刷新", { agent: agLabel });
+        shortLabel = tr("quota.resetDueShort", "待刷新");
+      } else if (matchedAg) {
+        const detail = matchedAg.plan ? locQ(matchedAg.plan) : (matchedAg.note ? locQ(matchedAg.note) : "");
+        reason = detail
+          ? tr("quota.activeNoQuotaWithDetail", "{agent} 无周期额度（{detail}）", { agent: agLabel, detail })
+          : tr("quota.activeNoQuota", "{agent} 无周期额度", { agent: agLabel });
+        shortLabel = tr("quota.noRollingShort", "无周期额度");
       } else {
         reason = tr("quota.activeUntracked", "{agent} 未接入额度", { agent: agLabel });
         shortLabel = tr("quota.untrackedShort", "未接入");
@@ -609,6 +660,8 @@
         known: false,
         min: null,
         level: "unknown",
+        muted,
+        unavailableKind: reasonKind,
         stale: false,
         staleAgo: "",
         tooltip: `${tr("quota.title", "订阅额度")} · ${reason}${overSuffix}`,
@@ -659,10 +712,37 @@
       }
     }
     if (!items.length || !globalBest) {
+      const hasError = !!snap?.fetch_error
+        || groups.some((g) => !!g.error)
+        || groups.some((g) => g.agents.some((ag) => classifyUnavailableAgent(ag, nowMs) === "error"));
+      if (hasError) {
+        const headline = tr("quota.unavailableHeadline", "暂未获取到额度");
+        return {
+          known: false,
+          min: null,
+          level: "unknown",
+          muted: true,
+          unavailableKind: "error",
+          stale: false,
+          staleAgo: "",
+          tooltip: `${tr("quota.title", "订阅额度")} · ${headline}`,
+          shortPct: "",
+          shortLabel: tr("quota.unavailableShort", "暂未获取"),
+          summary: headline,
+          scope: "unavailable",
+          activeKind: ctx.kind,
+          activeModel: ctx.model,
+          activeMachine: ctx.machine,
+          hasGlobalAlert: overAlerts.length > 0,
+          bottleneck: null,
+        };
+      }
       return {
         known: false,
         min: null,
         level: "unknown",
+        muted: false,
+        unavailableKind: "",
         stale: false,
         staleAgo: "",
         tooltip: tr("quota.clickToView", "订阅额度 · 点击查看"),
@@ -736,6 +816,7 @@
   let initialized = false;
   let wired = false;
   let snapshot = { updated_at: "", agents: [], machines: null };
+  let fetchError = "";
   let isRefreshing = false;
   let lastTrigger = null;
   let pendingCloseTrigger = null;
@@ -786,11 +867,16 @@
     return pop.classList.contains(":popover-open");
   }
 
-  function applyRing(el, val, level) {
+  function effectiveSnapshot() {
+    return fetchError ? { ...snapshot, fetch_error: fetchError } : snapshot;
+  }
+
+  function applyRing(el, val, level, muted = false) {
     if (!el) return;
-    el.classList.remove("is-low", "is-exhausted", "is-unknown");
+    el.classList.remove("is-low", "is-exhausted", "is-unknown", "is-unavailable");
     if (level === "unknown" || val === null || !Number.isFinite(val)) {
       el.classList.add("is-unknown");
+      if (muted) el.classList.add("is-unavailable");
       el.setAttribute("value", "0");
       el.style.setProperty("--q-val", "0");
       return;
@@ -803,9 +889,10 @@
   }
 
   function renderTriggers(nowMs = Date.now()) {
-    const sum = summarizeQuota(snapshot, nowMs, activeContext);
+    const sum = summarizeQuota(effectiveSnapshot(), nowMs, activeContext);
     const warn = sum.level === "low" || sum.level === "exhausted";
     const danger = sum.level === "exhausted";
+    const muted = !!sum.muted;
 
     // The sidebar footer and narrow-rail quota triggers carry only the q-ring,
     // whose own color/value already encodes low/exhausted state (#t16489): the
@@ -813,17 +900,19 @@
     const navBtn = $("#nav-quota");
     const navRing = $("#nav-quota-ring");
     if (navBtn) {
-      applyRing(navRing, sum.min, sum.level);
+      applyRing(navRing, sum.min, sum.level, muted);
       navBtn.title = sum.tooltip;
       navBtn.setAttribute("aria-label", sum.tooltip);
+      navBtn.classList.toggle("is-quota-muted", muted);
     }
 
     const railBtn = $("#rail-quota");
     const railRing = $("#rail-quota-ring");
     if (railBtn) {
-      applyRing(railRing, sum.min, sum.level);
+      applyRing(railRing, sum.min, sum.level, muted);
       railBtn.title = sum.tooltip;
       railBtn.setAttribute("aria-label", sum.tooltip);
+      railBtn.classList.toggle("is-quota-muted", muted);
     }
 
     // Mobile main chat header: 0 extra widgets; only a 5px corner dot on ⋯ when <20% or over-limit alert.
@@ -839,6 +928,7 @@
       menuSub.textContent = sum.shortLabel || (sum.known ? (warn ? tr("quota.minPct", "最低 {pct}", { pct: sum.shortPct }) : sum.shortPct) : tr("common.view", "查看"));
       menuSub.classList.toggle("is-low", sum.level === "low");
       menuSub.classList.toggle("is-exhausted", danger);
+      menuSub.classList.toggle("is-muted", muted);
     }
   }
 
@@ -920,16 +1010,13 @@
       : "";
 
     const agUpdatedAt = ag.updated_at || mg.updated_at || snapshot?.updated_at || "";
-    const agStale = isAgentStale(ag, nowMs, mg.updated_at || snapshot?.updated_at || "");
-    const updatedHtml = agUpdatedAt
-      ? `<time class="qa-updated${agStale ? " is-stale" : ""}" datetime="${esc(agUpdatedAt)}" title="${esc(agUpdatedAt)}">${esc(formatUpdatedAgo(agUpdatedAt, nowMs))}</time>`
-      : "";
-    const staleHtml = agStale
-      ? `<span class="qa-stale" data-quota-stale="true">${esc(tr("quota.staleBadge", "滞后"))}</span>`
+    const idPrefix = mg.machine ? `${mg.machine}-` : "";
+    const linkHtml = isSafeHttpsURL(ag.link_url)
+      ? `<a class="qa-link" href="${esc(ag.link_url)}" target="_blank" rel="noopener noreferrer">${esc(ag.link_text ? locQ(ag.link_text) : tr("quota.consoleLink", "控制台 ↗"))}</a>`
       : "";
 
-    const idPrefix = mg.machine ? `${mg.machine}-` : "";
     let innerHtml = "";
+    let hasMeters = false;
     if (ag.status === "ok" && Array.isArray(ag.pools) && ag.pools.length) {
       const rows = [];
       let wIdx = 0;
@@ -1005,35 +1092,67 @@
           `);
         }
       }
-      innerHtml = `<div class="qa-meters">${rows.join("")}</div>`;
-      if (ag.note) {
-        innerHtml += `<div class="qa-note is-sub"><span>${esc(locQ(ag.note))}</span></div>`;
+      if (rows.length > 0) {
+        hasMeters = true;
+        innerHtml = `<div class="qa-meters">${rows.join("")}</div>`;
+        if (ag.note) {
+          innerHtml += `<div class="qa-note is-sub"><span>${esc(locQ(ag.note))}</span></div>`;
+        }
       }
-    } else if (ag.status === "optin") {
-      const toggleTxt = claudeGuideOpen ? tr("quota.hideGuide", "收起说明") : tr("int.guide", "说明");
-      innerHtml = `
-        <div class="qa-note">
-          <span>${esc(ag.note ? locQ(ag.note) : tr("quota.optinFallback", "按对话被动同步 · 未开启状态行采集"))}</span>
-          <button type="button" class="qa-link" data-quota-guide="claude" aria-expanded="${claudeGuideOpen ? "true" : "false"}">${esc(toggleTxt)}</button>
-        </div>
-        ${claudeGuideOpen ? `<div class="qa-guide">${esc(getClaudeOptinGuide()).replace("~/.claude/settings.json", "<code>~/.claude/settings.json</code>")}</div>` : ""}
-      `;
-    } else if (ag.status === "external") {
-      const link = isSafeHttpsURL(ag.link_url)
-        ? `<a class="qa-link" href="${esc(ag.link_url)}" target="_blank" rel="noopener noreferrer">${esc(ag.link_text ? locQ(ag.link_text) : tr("quota.consoleLink", "控制台 ↗"))}</a>`
-        : "";
-      innerHtml = `
-        <div class="qa-note">
-          <span>${esc(ag.note ? locQ(ag.note) : tr("quota.externalFallback", "CLI 未开放实时额度接口"))}</span>
-          ${link}
-        </div>
-      `;
-    } else {
-      innerHtml = `<div class="qa-note"><span>${esc(ag.note ? locQ(ag.note) : tr("quota.unavailFallback", "暂不可用"))}</span></div>`;
     }
 
+    const unavailKind = hasMeters ? "" : classifyUnavailableAgent(ag, nowMs);
+    const isUnavailableSec = !hasMeters && unavailKind === "error";
+
+    if (!hasMeters) {
+      if (ag.status === "optin") {
+        const toggleTxt = claudeGuideOpen ? tr("quota.hideGuide", "收起说明") : tr("int.guide", "说明");
+        innerHtml = `
+          <div class="qa-note">
+            <span>${esc(ag.note ? locQ(ag.note) : tr("quota.optinFallback", "按对话被动同步 · 未开启状态行采集"))}</span>
+            <button type="button" class="qa-link" data-quota-guide="claude" aria-expanded="${claudeGuideOpen ? "true" : "false"}">${esc(toggleTxt)}</button>
+          </div>
+          ${claudeGuideOpen ? `<div class="qa-guide">${esc(getClaudeOptinGuide()).replace("~/.claude/settings.json", "<code>~/.claude/settings.json</code>")}</div>` : ""}
+        `;
+      } else if (ag.status === "external") {
+        innerHtml = `
+          <div class="qa-note">
+            <span>${esc(ag.note ? locQ(ag.note) : tr("quota.externalFallback", "CLI 未开放实时额度接口"))}</span>
+            ${linkHtml}
+          </div>
+        `;
+      } else if (isUnavailableSec) {
+        const headline = tr("quota.unavailableHeadline", "暂未获取到额度");
+        const rawDetail = ag.note ? locQ(ag.note).trim() : "";
+        const showDetail = rawDetail && rawDetail !== headline && rawDetail !== tr("quota.unavailFallback", "暂不可用");
+        innerHtml = `
+          <div class="qa-note is-unavailable" data-quota-unavailable="true">
+            <span class="qa-unavail-msg">${esc(headline)}</span>
+            ${linkHtml}
+          </div>
+          ${showDetail ? `<div class="qa-err-detail" data-quota-err-detail="true" title="${esc(rawDetail)}">${esc(rawDetail)}</div>` : ""}
+        `;
+      } else {
+        innerHtml = `
+          <div class="qa-note">
+            <span>${esc(ag.note ? locQ(ag.note) : tr("quota.noRollingFallback", "当前无周期额度"))}</span>
+            ${linkHtml}
+          </div>
+        `;
+      }
+    }
+
+    const agStale = !isUnavailableSec && isAgentStale(ag, nowMs, mg.updated_at || snapshot?.updated_at || "");
+    const updatedHtml = agUpdatedAt
+      ? `<time class="qa-updated${agStale ? " is-stale" : ""}" datetime="${esc(agUpdatedAt)}" title="${esc(agUpdatedAt)}">${esc(formatUpdatedAgo(agUpdatedAt, nowMs))}</time>`
+      : "";
+    const staleHtml = agStale
+      ? `<span class="qa-stale" data-quota-stale="true">${esc(tr("quota.staleBadge", "滞后"))}</span>`
+      : "";
+    const statusAttr = isUnavailableSec ? "unavailable" : (ag.status || "");
+
     return `
-      <section class="qa-sec${isActiveAg ? " is-active-agent" : ""}${agStale ? " is-stale" : ""}" data-quota-kind="${esc(ag.kind)}"${mg.machine ? ` data-quota-machine="${esc(mg.machine)}"` : ""}>
+      <section class="qa-sec${isActiveAg ? " is-active-agent" : ""}${agStale ? " is-stale" : ""}${isUnavailableSec ? " is-unavailable" : ""}" data-quota-kind="${esc(ag.kind)}" data-quota-status="${esc(statusAttr)}"${mg.machine ? ` data-quota-machine="${esc(mg.machine)}"` : ""}>
         <div class="qa-head">
           <div class="qa-id">
             <h3 class="qa-name">${esc(ag.name || ag.kind)}</h3>
@@ -1060,6 +1179,18 @@
     const totalAgents = groups.reduce((acc, g) => acc + g.agents.length, 0);
     const anyError = groups.some((g) => !!g.error);
     if (!totalAgents && !anyError) {
+      if (fetchError && !isRefreshing && !snapshot?.refreshing) {
+        const headline = tr("quota.unavailableHeadline", "暂未获取到额度");
+        const detail = locQ(fetchError);
+        const showDetail = detail && detail !== headline;
+        body.innerHTML = `
+          <div class="qp-empty is-unavailable" data-quota-unavailable="true">
+            <div class="qa-note is-unavailable"><span class="qa-unavail-msg">${esc(headline)}</span></div>
+            ${showDetail ? `<div class="qa-err-detail" data-quota-err-detail="true" title="${esc(detail)}">${esc(detail)}</div>` : ""}
+          </div>
+        `;
+        return;
+      }
       const msg = isRefreshing || snapshot?.refreshing
         ? tr("quota.emptyLoading", "正在读取本机 Agent 订阅额度…")
         : tr("quota.emptyNone", "未检测到支持额度查询的本机 Agent");
@@ -1067,7 +1198,7 @@
       return;
     }
 
-    const sum = summarizeQuota(snapshot, nowMs, activeContext);
+    const sum = summarizeQuota(effectiveSnapshot(), nowMs, activeContext);
     const bn = sum.bottleneck;
     const isScopedActive = sum.scope === "model" || sum.scope === "agent";
     const bnTagText = isScopedActive
@@ -1117,9 +1248,11 @@
 
     // 2. Honest hint when active engine context has no rolling quota data
     if (sum.scope === "unavailable" && activeContext.kind) {
+      const hintCls = sum.muted ? "qp-ctx-hint is-unavailable" : "qp-ctx-hint";
+      const reasonAttr = sum.unavailableKind ? ` data-quota-ctx-reason="${esc(sum.unavailableKind)}"` : "";
       parts.push(`
-        <div class="qp-ctx-hint" data-quota-ctx-unavailable="true">
-          ${esc(sum.summary || tr("quota.activeUnavailableBanner", "当前引擎 {agent} 无可用周期额度", { agent: activeContext.kind }))}
+        <div class="${hintCls}" data-quota-ctx-unavailable="true"${reasonAttr}>
+          ${esc(sum.summary || tr("quota.activeUnavailableBanner", "{agent} 暂未获取到额度", { agent: activeContext.kind }))}
         </div>
       `);
     }
@@ -1134,7 +1267,10 @@
       const mName = mg.name || (mg.local ? tr("quota.localMachine", "本机") : mg.machine);
       let mBody = secHtml;
       if (mg.error && !mg.agents.length) {
-        mBody = `<div class="qa-note qm-machine-msg"><span>${esc(locQ(mg.error) || tr("quota.machineErrFallback", "节点额度读取失败"))}</span></div>`;
+        const headline = tr("quota.unavailableHeadline", "暂未获取到额度");
+        const detail = locQ(mg.error);
+        const showDetail = detail && detail !== headline;
+        mBody = `<div class="qm-machine-msg is-unavailable" data-quota-unavailable="true"><div class="qa-note is-unavailable"><span class="qa-unavail-msg">${esc(headline)}</span></div>${showDetail ? `<div class="qa-err-detail" data-quota-err-detail="true" title="${esc(detail)}">${esc(detail)}</div>` : ""}</div>`;
       } else if (!mg.agents.length) {
         const emptyTxt = mg.refreshing
           ? tr("quota.emptyLoading", "正在读取本机 Agent 订阅额度…")
@@ -1382,9 +1518,16 @@
       const data = await hostAPI("/api/quota?machine=all");
       applySnapshot(data);
       scheduleRemotePollIfNeeded();
-    } catch {
+    } catch (err) {
       // Quietly keep previous state; never disrupt main chat on quota errors.
       isRefreshing = false;
+      const hasAnyAgents = getMachineGroups(snapshot).some((g) => g.agents.length > 0 || !!g.error);
+      if (!hasAnyAgents) {
+        fetchError = String(err?.message || "").trim() || tr("quota.fetchFailDetail", "额度接口暂时不可用");
+        renderTriggers();
+        const pop = $("#quota-popover");
+        if (isPopoverOpen(pop)) renderPopoverBody();
+      }
       syncRefreshControls();
     }
   }
@@ -1417,6 +1560,7 @@
 
   function applySnapshot(data, { mergeLocalOnly = false } = {}) {
     if (!data || typeof data !== "object") return;
+    fetchError = "";
     const incomingAgents = Array.isArray(data.agents) ? data.agents : [];
     const hasMachinesField = Array.isArray(data.machines);
 
@@ -2183,6 +2327,7 @@
     summarizeQuota,
     summarizeFreshness,
     collectOverAlerts,
+    classifyUnavailableAgent,
     isAgentStale,
     isWindowOver,
     getMachineGroups,

@@ -12,8 +12,8 @@ import (
 //   - P0: active DOM text selection must never swallow clicks on .re-btn[data-re].
 //   - P2a: streaming / content updates to a Collie message reuse .say, .msg.assistant,
 //     .msg-acts, and .re-btn in place instead of replacing the entire row.
-//   - P2b: foot/meta transitions in promoteCollieNodeInPlace (pin, claps, thread-entry
-//     wrap/unwrap, focus-btn, copy-open, decision receipt, cont) reuse .msg-acts and
+//   - P2b: foot/meta transitions in promoteCollieNodeInPlace (pin, claps,
+//     focus-btn, copy-open, decision receipt, cont) reuse .msg-acts and
 //     .re-btn in place with zero forced reflow.
 //   - P2c: snapshot window shifts before the next renderSuper fall back to the latest
 //     rendered entries cache via findChatEntryById instead of silently failing.
@@ -45,7 +45,6 @@ for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppS
   // All helpers must be hoisted function declarations (zero TDZ risk)
   for (const fn of [
     "findChatEntryById",
-    "renderSuperThreadEntryBtn",
     "findCollieFootEl",
     "patchCollieActsInPlace",
     "patchCollieFootInPlace",
@@ -80,8 +79,13 @@ function camelToDataAttr(prop) {
 }
 
 class TextNode {
-  constructor(text) { this.nodeType = 3; this.textContent = String(text ?? ""); this.parentNode = null; }
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = String(text ?? "");
+    Object.defineProperty(this, "parentNode", { value: null, writable: true, configurable: true, enumerable: false });
+  }
   get outerHTML() { return this.textContent; }
+  [Symbol.for("nodejs.util.inspect.custom")]() { return "<TextNode " + JSON.stringify(this.textContent.slice(0, 40)) + ">"; }
 }
 
 let threadReplaceChildCalls = 0;
@@ -91,7 +95,12 @@ class DomNode {
     this.nodeType = tag === "#fragment" ? 11 : 1;
     this.tagName = String(tag).toUpperCase();
     this.childNodes = [];
-    this.parentNode = null;
+    Object.defineProperties(this, {
+      parentNode: { value: null, writable: true, configurable: true, enumerable: false },
+      _collieNodes: { value: null, writable: true, configurable: true, enumerable: false },
+      _tdNodes: { value: null, writable: true, configurable: true, enumerable: false },
+    });
+    this[Symbol.for("nodejs.util.inspect.custom")] = () => "<DomNode " + (this.tagName || "") + "#" + (this.id || "") + "." + (this.className || "") + ">";
     this._attrs = new Map();
     this._listeners = new Map();
     this._classes = new Set();
@@ -548,13 +557,13 @@ const rowAfterStream = superThread.querySelector('.msg.assistant[data-id="e1"]')
 const msgAfterStream = rowAfterStream.querySelector(".msg.assistant");
 const actsAfterStream = msgAfterStream.querySelector(".msg-acts");
 const reBtnAfterStream = actsAfterStream.querySelector('.re-btn[data-re="e1"]');
-assert.strictEqual(rowAfterStream, row0, "P2a: .say row reused in place on streaming update");
-assert.strictEqual(msgAfterStream, msg0, "P2a: .msg.assistant reused in place on streaming update");
-assert.strictEqual(actsAfterStream, acts0, "P2a: .msg-acts reused in place on streaming update");
-assert.strictEqual(reBtnAfterStream, reBtn0, "P2a: .re-btn DOM node stays identical across streaming update");
-assert.strictEqual(actsAfterStream.querySelector('[data-copy="e1"]'), copyBtn0, "P2a: copy button reused");
-assert.strictEqual(actsAfterStream.querySelector('.clap-btn[data-clap="e1"]'), clapBtn0, "P2a: clap button reused");
-assert.strictEqual(actsAfterStream.querySelector('.pin-btn[data-pin="e1"]'), pinBtn0, "P2a: pin button reused");
+assert.equal(rowAfterStream === row0, true, "P2a: .say row reused in place on streaming update");
+assert.equal(msgAfterStream === msg0, true, "P2a: .msg.assistant reused in place on streaming update");
+assert.equal(actsAfterStream === acts0, true, "P2a: .msg-acts reused in place on streaming update");
+assert.equal(reBtnAfterStream === reBtn0, true, "P2a: .re-btn DOM node stays identical across streaming update");
+assert.equal(actsAfterStream.querySelector('[data-copy="e1"]') === copyBtn0, true, "P2a: copy button reused");
+assert.equal(actsAfterStream.querySelector('.clap-btn[data-clap="e1"]') === clapBtn0, true, "P2a: clap button reused");
+assert.equal(actsAfterStream.querySelector('.pin-btn[data-pin="e1"]') === pinBtn0, true, "P2a: pin button reused");
 assert.equal(msgAfterStream.classList.contains("show-time"), true, "P2a: runtime .show-time class preserved");
 assert.ok(msgAfterStream.textContent.includes("第二段流式追加内容"), "P2a: updated body content rendered");
 // Clicking the original preserved reBtn0 reflects the latest streamed text
@@ -581,9 +590,9 @@ T.setSup({
 });
 T.renderSuper();
 assert.equal(threadReplaceChildCalls, 0, "P2b-1: meta transitions perform 0 row replaceChild");
-assert.strictEqual(msg0.querySelector(".msg-acts"), acts0, "P2b-1: .msg-acts reused across pin/clap/copy-open/receipt update");
-assert.strictEqual(msg0.querySelector('.re-btn[data-re="e1"]'), reBtn0, "P2b-1: .re-btn reused across pin/clap/copy-open/receipt update");
-assert.strictEqual(acts0.querySelector('.pin-btn[data-pin="e1"]'), pinBtn0, "P2b-1: pin button reused and toggled on in place");
+assert.equal(msg0.querySelector(".msg-acts") === acts0, true, "P2b-1: .msg-acts reused across pin/clap/copy-open/receipt update");
+assert.equal(msg0.querySelector('.re-btn[data-re="e1"]') === reBtn0, true, "P2b-1: .re-btn reused across pin/clap/copy-open/receipt update");
+assert.equal(acts0.querySelector('.pin-btn[data-pin="e1"]') === pinBtn0, true, "P2b-1: pin button reused and toggled on in place");
 assert.ok(pinBtn0.classList.contains("on"), "P2b-1: pin button toggled on in place");
 assert.equal(pinBtn0.getAttribute("aria-pressed"), "true");
 assert.equal(clapBtn0.dataset.claps, "4", "P2b-1: clap count updated in place");
@@ -591,7 +600,7 @@ assert.ok(acts0.querySelector(".copy-open-btn"), "P2b-1: copy-open button insert
 assert.ok(msg0.querySelector(".pin-ind"), "P2b-1: pin indicator inserted");
 assert.ok(msg0.querySelector(".reply-receipt"), "P2b-1: decision card settled into receipt");
 
-// 2) Thread-entry appears (wrapping .msg-acts into .msg-foot), increments count, then unwraps back to bare .msg-acts
+// 2) Multi-message thread growth keeps bare .msg-acts (zero .msg-foot / .thread-entry) and reuses .msg-acts, .re-btn & .focus-btn in place
 const e3Reply1 = { id: "e3", role: "user", text: "第一条跟进", at: at2, re: { entry: "e1", who: "Collie", text: e1Meta.text } };
 const e4Reply2 = { id: "e4", role: "collie", text: "收到跟进", at: at3, re: { entry: "e3", who: "你", text: "第一条跟进" } };
 T.setSup({
@@ -602,18 +611,20 @@ T.setSup({
   pinned: [],
 });
 T.renderSuper();
-// Now e1 is root of a 2-reply thread -> either e1 or e4 gets thread-entry; also check e1's focus-btn / unpin
-assert.strictEqual(msg0.querySelector(".msg-acts"), acts0, "P2b-2: .msg-acts reused when thread state & unpin change");
-assert.strictEqual(msg0.querySelector('.re-btn[data-re="e1"]'), reBtn0, "P2b-2: .re-btn reused when thread state & unpin change");
+assert.equal(msg0.querySelector(".msg-acts") === acts0, true, "P2b-2: .msg-acts reused when thread state & unpin change");
+assert.equal(msg0.querySelector('.re-btn[data-re="e1"]') === reBtn0, true, "P2b-2: .re-btn reused when thread state & unpin change");
 assert.equal(pinBtn0.classList.contains("on"), false, "P2b-2: pin button toggled off in place");
 
-// Check the node that actually gets .msg-foot (.thread-entry) wraps its existing .msg-acts in place!
+// Under Plan A, e4 renders bare .msg-acts with .focus-btn (no .msg-foot or .thread-entry)
 const rowE4 = superThread.querySelector('.msg.assistant[data-id="e4"]').closest(".say");
 const msgE4 = rowE4.querySelector(".msg.assistant");
 const actsE4 = msgE4.querySelector(".msg-acts");
 const reBtnE4 = actsE4.querySelector('.re-btn[data-re="e4"]');
-assert.ok(msgE4.querySelector(".msg-foot > .thread-entry"), "e4 has .msg-foot with .thread-entry");
-// Add another reply e5 to e4 so thread-entry moves off e4 -> e4 unwraps .msg-foot back to bare .msg-acts while reusing actsE4 & reBtnE4!
+assert.equal(msgE4.querySelector(".msg-foot") === null, true, "P2b-2: Plan A removes .msg-foot wrapper");
+assert.equal(msgE4.querySelector(".thread-entry") === null, true, "P2b-2: Plan A removes bottom .thread-entry bar");
+assert.ok(actsE4.querySelector('.focus-btn[data-open-thread="e1"]'), "P2b-2: e4 keeps .focus-btn in .msg-acts");
+
+// Add another reply e5 to e4 -> e4 preserves exact .msg-acts & .re-btn in place with zero wrap/unwrap churn
 const e5Reply3 = { id: "e5", role: "user", text: "继续追问", at: "2026-12-01T08:03:00Z", re: { entry: "e4", who: "Collie", text: e4Reply2.text } };
 T.setSup({
   router: { status: "idle", alive: true },
@@ -623,12 +634,12 @@ T.setSup({
   pinned: [],
 });
 T.renderSuper();
-assert.equal(msgE4.querySelector(".msg-foot"), null, "P2b-3: e4 unwrapped from .msg-foot when thread-entry moved to e5");
-assert.strictEqual(msgE4.querySelector(".msg-acts"), actsE4, "P2b-3: unwrap preserves exact .msg-acts node");
-assert.strictEqual(msgE4.querySelector('.re-btn[data-re="e4"]'), reBtnE4, "P2b-3: unwrap preserves exact .re-btn node");
-assert.ok(actsE4.querySelector(".focus-btn"), "P2b-3: .focus-btn restored in place after unwrap");
+assert.equal(msgE4.querySelector(".msg-foot") === null, true, "P2b-3: e4 stays unwrapped without .msg-foot");
+assert.equal(msgE4.querySelector(".msg-acts") === actsE4, true, "P2b-3: preserves exact .msg-acts node");
+assert.equal(msgE4.querySelector('.re-btn[data-re="e4"]') === reBtnE4, true, "P2b-3: preserves exact .re-btn node");
+assert.ok(actsE4.querySelector(".focus-btn"), "P2b-3: .focus-btn stays intact in place");
 
-// Remove e5 so e4 wraps bare .msg-acts back into .msg-foot while preserving actsE4 & reBtnE4!
+// Remove e5 -> e4 still preserves exact .msg-acts & .re-btn in place
 T.setSup({
   router: { status: "idle", alive: true },
   entries: [e1Meta, e3Reply1, e4Reply2],
@@ -637,10 +648,10 @@ T.setSup({
   pinned: [],
 });
 T.renderSuper();
-assert.ok(msgE4.querySelector(".msg-foot > .thread-entry"), "P2b-4: e4 re-wrapped into .msg-foot");
-assert.strictEqual(msgE4.querySelector(".msg-acts"), actsE4, "P2b-4: wrap preserves exact .msg-acts node");
-assert.strictEqual(msgE4.querySelector('.re-btn[data-re="e4"]'), reBtnE4, "P2b-4: wrap preserves exact .re-btn node");
-assert.equal(actsE4.querySelector(".focus-btn"), null, "P2b-4: .focus-btn removed in place when .thread-entry appears");
+assert.equal(msgE4.querySelector(".msg-foot") === null, true, "P2b-4: e4 stays unwrapped without .msg-foot");
+assert.equal(msgE4.querySelector(".msg-acts") === actsE4, true, "P2b-4: preserves exact .msg-acts node");
+assert.equal(msgE4.querySelector('.re-btn[data-re="e4"]') === reBtnE4, true, "P2b-4: preserves exact .re-btn node");
+assert.ok(actsE4.querySelector(".focus-btn"), "P2b-4: .focus-btn stays intact in place");
 
 // ─── P2c: Snapshot window switch before next renderSuper falls back to last rendered entries cache ───
 // Simulate a new 200-entry snapshot arriving (with skipSpill=true) where e1 slid out before renderSuper runs.

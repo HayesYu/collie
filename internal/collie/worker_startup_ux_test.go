@@ -479,6 +479,7 @@ const longTask = [
       { kind: "thought", turn_id: "t1", step_id: "s1", summary: "阅读 web/app.js", status: "running" },
     ],
   });
+  H.flushRAF(1);
   const fold1 = wdThread.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
   assert.ok(fold1, "first real step keeps task brief node");
   assert.equal(fold1.classList.contains("is-expanded"), true, "Frame 0 holds expanded before paint so CSS transition can animate smoothly");
@@ -505,6 +506,7 @@ const longTask = [
       { kind: "assistant", turn_id: "t1", phase: "final", text: "Done." },
     ],
   });
+  H.flushRAF(1);
   const foldAfterMore = wdThread.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
   assert.equal(foldAfterMore.classList.contains("is-expanded"), true, "subsequent steps/replies MUST NOT collapse user-expanded task brief");
   assert.equal(foldAfterMore.querySelector(".wd-task-fold-head")?.getAttribute("aria-expanded"), "true", "aria-expanded stays true across patches");
@@ -538,6 +540,7 @@ const longTask = [
   const wdThread = H.getEl("#wd-thread");
 
   es.emit("patch", { base: 0, from: 0, msgs: [{ kind: "user", turn_id: "t1", text: longTask }] });
+  H.flushRAF(1);
   const foldU = wdThread.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
   assert.ok(foldU && foldU.classList.contains("is-expanded") && foldU.classList.contains("is-startup-open"), "user-only active transcript keeps task brief auto-expanded");
   assert.ok(wdThread.querySelector('.wd-startup-note.is-startup-rail[data-seg-key="startup-rail"]'), "user-only active transcript renders 1px startup rail below brief");
@@ -548,6 +551,7 @@ const longTask = [
     from: 1,
     msgs: [{ kind: "tool", turn_id: "t1", step_id: "s1", name: "Read", category: "read", input: "web/app.js", status: "running" }],
   });
+  H.flushRAF(1);
   const foldAfter = wdThread.querySelector('.msg.user.is-task-fold[data-initial-task="1"]');
   assert.equal(foldAfter, foldU, "patchTurnInPlace reuses the exact same task-fold DOM node so CSS transition runs natively");
   assert.equal(foldAfter.classList.contains("is-expanded"), false, "in-place patch collapses auto-expanded task brief on first step");
@@ -639,7 +643,8 @@ const longTask = [
   H.advanceTimers(H.T.STARTUP_FALLBACK_MS + 500);
   assert.ok(wdThread.querySelector(".wd-startup-fallback"), "delayed fallback mounts after STARTUP_FALLBACK_MS");
   assert.ok(wdThread.querySelector(".wd-startup-note.is-delayed"), "delayed notice mounts cleanly");
-  assert.ok(wdThread.querySelector(".wd-startup-term"), "delayed terminal output mounts cleanly");
+  assert.equal(wdThread.querySelector(".wd-startup-term"), null, "delayed fallback must never auto-expand .wd-startup-term");
+  assert.ok(!wdThread.innerHTML.includes("go test ./internal/collie"), "delayed fallback must never leak raw terminal output");
   assert.equal(wdThread.querySelector('.msg.user.is-task-fold[data-initial-task="1"]').classList.contains("is-expanded"), true, "brief remains open until first structured step/reply arrives");
 
   // First structured reply arrives under reduced motion -> immediate collapse (no deferred rAF hold)
@@ -651,6 +656,7 @@ const longTask = [
       { kind: "assistant", turn_id: "t1", phase: "final", text: "All tests pass." },
     ],
   });
+  H.flushRAF(1);
   assert.equal(wdThread.querySelector(".wd-startup-fallback"), null, "structured reply clears delayed fallback");
   assert.equal(wdThread.querySelector('.msg.user.is-task-fold[data-initial-task="1"]').classList.contains("is-expanded"), false, "prefers-reduced-motion collapses task brief immediately");
 }

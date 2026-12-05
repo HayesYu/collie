@@ -13,10 +13,12 @@ func (q *Quote) line() string {
 	return q.Who + "：" + clip(t, 60)
 }
 
-// workerChatterRe and workerErrorChatterRe mirror web/app.js CHATTER /
-// WORKER_ERR_CHATTER so quotes never target an event row that the main chat
-// timeline intentionally hides.
+// workerChatterRe, workerSleepChatterRe, and workerErrorChatterRe mirror
+// web/app.js CHATTER / WORKER_SLEEP_CHATTER / WORKER_ERR_CHATTER so quotes
+// never target an event row that the main chat timeline intentionally hides.
 var workerChatterRe = regexp.MustCompile(`\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$`)
+
+var workerSleepChatterRe = regexp.MustCompile(`^已自动休眠\s+\S+`)
 
 var workerErrorChatterRe = regexp.MustCompile(`\s(?:出错了(?:（已自动重试\s*\d+\s*次）)?[：:]|的\s+\S+\s+没有跑起来（或已退出），任务没发出去)`)
 
@@ -28,6 +30,9 @@ func isVisibleTimelineEvent(e *Entry) bool {
 		return false
 	}
 	if e.Ref != "" && e.Ref != routerName && (e.Tone == "done" || e.Tone == "info" || e.Tone == "blocked") && workerChatterRe.MatchString(e.Text) {
+		return false
+	}
+	if e.Ref != "" && e.Ref != routerName && e.Tone == "info" && workerSleepChatterRe.MatchString(e.Text) {
 		return false
 	}
 	if e.Ref != "" && e.Ref != routerName && e.Tone == "error" && workerErrorChatterRe.MatchString(e.Text) {
@@ -253,6 +258,100 @@ func workerQuoteText(t *Trigger, linked *Entry, w *Worker, name string) string {
 		return clip(strings.TrimSpace(w.Task), 600)
 	}
 	return ""
+}
+
+// routerHasDeliveryHistoryLocked reports whether this Super has actually run
+// a live router session or delivered a turn via deliverWithLive (distinguishing
+// production/integration turns from direct unit tests that ingest a trigger and
+// call Reply immediately without ever running the router loop).
+func (sp *Super) routerHasDeliveryHistoryLocked() bool {
+	if sp == nil || sp.st == nil {
+		return false
+	}
+	return sp.routerWasAlive || !sp.routerAskedAt.IsZero()
+}
+
+// peerTriggerConflictsWithTopicLocked reports whether a peer:* trigger is being
+// attached to an explicit --topic that already exists in chat:main for
+// unrelated non-peer (or different-peer) entries. Brand-new topic titles and
+// topics already linked to the same peer thread are allowed.
+func (sp *Super) peerTriggerConflictsWithTopicLocked(t *Trigger, tp string) bool {
+	if sp == nil || sp.st == nil || t == nil || !strings.HasPrefix(t.Source, "peer:") {
+		return false
+	}
+	tpKey := normalizeTopicKey(tp)
+	if tpKey == "" {
+		return false
+	}
+	if tKey := normalizeTopicKey(t.Topic); tKey != "" {
+		return tKey != tpKey
+	}
+	peerThread := strings.TrimSpace(t.Thread)
+	peerEntryID := strings.TrimSpace(t.Entry)
+	hasExisting := false
+	hasMatch := false
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		e := sp.st.Entries[i]
+		if e == nil || normalizeThreadID(e.Thread) != mainThread {
+			continue
+		}
+		if normalizeTopicKey(e.Topic) != tpKey {
+			continue
+		}
+		hasExisting = true
+		if (peerEntryID != "" && (e.ID == peerEntryID || (e.Re != nil && e.Re.Entry == peerEntryID))) ||
+			(peerThread != "" && e.Ref == peerThread) {
+			hasMatch = true
+			break
+		}
+	}
+	if !hasMatch {
+		for _, w := range sp.st.Workers {
+			if w == nil || normalizeTopicKey(w.Topic) != tpKey {
+				continue
+			}
+			hasExisting = true
+			if peerThread != "" && w.Thread == peerThread {
+				hasMatch = true
+				break
+			}
+		}
+	}
+	return hasExisting && !hasMatch
+}
+
+// resolveReplyQuoteLocked validates and resolves --re for ReplyWithTopic.
+// Guards against guessed/hallucinated trigger IDs (undelivered queued triggers
+// sitting in the inbox, ignored triggers, or peer:* triggers conflicting with
+// an unrelated existing --topic) so neither e.Re nor downstream metadata (Ref,
+// origin chain, topic, Feishu routing) is polluted.
+func (sp *Super) resolveReplyQuoteLocked(reID, tp string) (*Quote, string, string) {
+	raw := strings.TrimSpace(reID)
+	id := strings.TrimPrefix(raw, "#")
+	if id == "" {
+		return nil, "", ""
+	}
+	if sp.findEntryLocked(id) != nil {
+		return sp.quoteLocked(id), raw, ""
+	}
+	t := sp.findTriggerLocked(id)
+	if t == nil {
+		return nil, "", "--re " + raw + " is not an event or message I know; the reply went out without it"
+	}
+	if t.Status == "ignored" {
+		return nil, "", "--re " + raw + " was ignored and never delivered; the reply went out without it"
+	}
+	if t.Status == "queued" && !sp.routerDelivering[t.ID] && sp.routerHasDeliveryHistoryLocked() {
+		return nil, "", "--re " + raw + " is still queued and has not been delivered yet; the reply went out without it"
+	}
+	if strings.HasPrefix(t.Source, "peer:") && sp.peerTriggerConflictsWithTopicLocked(t, tp) {
+		return nil, "", "--re " + raw + " belongs to peer thread " + t.Thread + " which conflicts with existing --topic " + strconvQuote(tp) + "; the reply went out without it"
+	}
+	q := sp.quoteLocked(id)
+	if q == nil {
+		return nil, "", "--re " + raw + " is not an event or message I know; the reply went out without it"
+	}
+	return q, raw, ""
 }
 
 // quoteLocked finds what a reply's --re points at: an event Collie was given

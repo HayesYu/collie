@@ -445,10 +445,11 @@ func TestRouterDocCalmContractAndByteBudget(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Keep turns light and responsive: delegate deep dives to workers, and send each reply as you handle its event.",
-		"track delegated/waiting work in `tasks/<slug>.md`",
-		"(with a follow-up `timer`)",
+		"skip `tasks/` for one-off single-worker jobs",
+		"≤1 KB pointer `tasks/<slug>.md`",
 		"worthwhile one-tap next step",
-		"do low-risk in-scope steps yourself",
+		"gather facts via a read-only worker for a clear pick",
+		"handling only routing and `memory/` yourself",
 		"Make every `--opt` a distinct, concrete next action (the UI already has a free-text reply box).",
 		"new side-work from patrols",
 		"**Ask first** (`--opt` buttons)",

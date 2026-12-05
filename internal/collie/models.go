@@ -31,15 +31,19 @@ type ModelOpt struct {
 	// Efforts lists the thinking efforts this model accepts independently.
 	// nil (JSON null) inherits ModelInfo.Efforts; an empty non-nil slice
 	// (JSON []) explicitly means this model does not accept --effort.
-	Efforts []string `json:"efforts"`
+	Efforts           []string `json:"efforts"`
+	ContextWindow     int      `json:"context_window,omitempty"`
+	AutoCompactWindow int      `json:"auto_compact_window,omitempty"`
 }
 
 type ModelInfo struct {
-	Kind          string     `json:"kind"`
-	Models        []ModelOpt `json:"models"`
-	Efforts       []string   `json:"efforts"`
-	Default       string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
-	DefaultEffort string     `json:"default_effort,omitempty"`
+	Kind              string     `json:"kind"`
+	Models            []ModelOpt `json:"models"`
+	Efforts           []string   `json:"efforts"`
+	Default           string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
+	DefaultEffort     string     `json:"default_effort,omitempty"`
+	ContextWindow     int        `json:"context_window,omitempty"`
+	AutoCompactWindow int        `json:"auto_compact_window,omitempty"`
 }
 
 var (
@@ -130,7 +134,7 @@ func modelArgs(kind, model, effort string) []string {
 		if effort != "" {
 			a = append(a, "-c", "model_reasoning_effort="+strconvQuote(effort))
 		}
-	case "claude", "agy", "pi", "omp":
+	case "claude", "agy", "pi", "omp", windowsCodexKind:
 		if model != "" {
 			a = append(a, "--model", model)
 		}
@@ -189,6 +193,108 @@ func withBypass(args []string, kind string, ask bool) []string {
 	return args
 }
 
+// isNativeBypassCheckedKind reports whether kind is a native CLI agent managed
+// directly in a herdr pane whose launch flags can be stripped on herdr restore.
+func isNativeBypassCheckedKind(kind string) bool {
+	switch kinds[strings.ToLower(strings.TrimSpace(kind))] {
+	case "agy", "claude", "codex":
+		return true
+	}
+	return false
+}
+
+// matchesNativeAgentProcess reports whether proc matches the expected native
+// CLI agent binary (agy, claude, or codex).
+func matchesNativeAgentProcess(kind string, proc PaneProcess) bool {
+	canon := kinds[strings.ToLower(strings.TrimSpace(kind))]
+	if canon == "" {
+		return false
+	}
+	check := func(tok string) bool {
+		base := strings.ToLower(filepath.Base(strings.TrimSpace(tok)))
+		switch canon {
+		case "agy":
+			return base == "agy" || base == "antigravity"
+		case "claude":
+			return base == "claude"
+		case "codex":
+			return base == "codex"
+		default:
+			return false
+		}
+	}
+	if len(proc.Argv) > 0 {
+		if check(proc.Argv[0]) {
+			return true
+		}
+		// Node/Bun/env-wrapped CLIs (e.g. `node /usr/local/bin/claude ...`).
+		if len(proc.Argv) > 1 {
+			first := strings.ToLower(filepath.Base(strings.TrimSpace(proc.Argv[0])))
+			if (first == "node" || first == "bun" || first == "env") && check(proc.Argv[1]) {
+				return true
+			}
+		}
+	}
+	return proc.Name != "" && check(proc.Name)
+}
+
+// processArgv extracts argv from a PaneProcess, falling back to whitespace
+// splitting Cmdline when herdr provides cmdline without argv.
+func processArgv(proc PaneProcess) []string {
+	if len(proc.Argv) > 0 {
+		return proc.Argv
+	}
+	if s := strings.TrimSpace(proc.Cmdline); s != "" {
+		return strings.Fields(s)
+	}
+	return nil
+}
+
+// liveArgvMissingBypass reports whether a live native CLI agent process is
+// missing its expected permission-bypass launch flag (for example after herdr
+// restores a pane with a bare `agy --conversation <id>` command).
+func liveArgvMissingBypass(kind string, argv []string) bool {
+	if !isNativeBypassCheckedKind(kind) || len(argv) == 0 {
+		return false
+	}
+	want := bypassArgs(kind)
+	if len(want) == 0 {
+		return false
+	}
+	for _, f := range want {
+		if contains(argv, f) {
+			return false
+		}
+	}
+	return true
+}
+
+// liveArgvBareRestoreMissingModel reports whether a live native CLI agent
+// process was restored with a bare resume flag (`--conversation`, `--resume`,
+// `-r`, or `resume`) and dropped an explicitly configured model flag.
+func liveArgvBareRestoreMissingModel(kind, wantModel string, argv []string) bool {
+	wantModel = strings.TrimSpace(wantModel)
+	if wantModel == "" || !isNativeBypassCheckedKind(kind) || len(argv) < 2 {
+		return false
+	}
+	hasResume := false
+	hasModel := false
+	for i := 1; i < len(argv); i++ {
+		a := strings.TrimSpace(argv[i])
+		switch {
+		case a == "--conversation" || strings.HasPrefix(a, "--conversation=") ||
+			a == "--resume" || strings.HasPrefix(a, "--resume=") ||
+			a == "-r" || strings.HasPrefix(a, "-r=") ||
+			(kinds[strings.ToLower(strings.TrimSpace(kind))] == "codex" && a == "resume"):
+			hasResume = true
+		case a == "--model" || strings.HasPrefix(a, "--model=") ||
+			a == "-m" || strings.HasPrefix(a, "-m="):
+			hasModel = true
+		}
+	}
+	return hasResume && !hasModel
+}
+
 func strconvQuote(s string) string { b, _ := json.Marshal(s); return string(b) }
 
 const modelCacheTTL = 10 * time.Minute
@@ -217,6 +323,36 @@ type modelMark struct {
 	fallback bool
 }
 
+// cachedPluginModelWindow reads per-model or catalog-level context window
+// metadata from the in-memory modelCache for spec without running subprocesses.
+func cachedPluginModelWindow(spec *AgentPluginSpec, modelID string) contextWindowSpec {
+	if spec == nil {
+		return contextWindowSpec{}
+	}
+	cacheKey := "plugin:" + spec.fingerprint()
+	modelCache.Lock()
+	mk := modelCache.m[cacheKey]
+	info := mk.info
+	modelCache.Unlock()
+	if info == nil {
+		return contextWindowSpec{}
+	}
+	want := strings.TrimSpace(modelID)
+	if want == "" {
+		want = strings.TrimSpace(info.Default)
+	}
+	var out contextWindowSpec
+	if want != "" {
+		for _, m := range info.Models {
+			if strings.EqualFold(strings.TrimSpace(m.ID), want) {
+				out = sanitizeContextWindowSpec(m.ContextWindow, m.AutoCompactWindow)
+				break
+			}
+		}
+	}
+	return out.mergeFallback(sanitizeContextWindowSpec(info.ContextWindow, info.AutoCompactWindow))
+}
+
 // probeModels also reports whether the list is a static fallback rather than
 // one read from the agent itself (only claude distinguishes the two today).
 func (s *Server) probeModels(ctx context.Context, kind string, plugin *AgentPluginSpec) (*ModelInfo, bool) {
@@ -230,6 +366,10 @@ func (s *Server) probeModels(ctx context.Context, kind string, plugin *AgentPlug
 			fallback = !s.claudeModels(ctx, info)
 		case "codex":
 			s.codexModels(ctx, info)
+		case windowsCodexKind:
+			if inst, err := findWindowsCodex(s.home); err == nil {
+				info.Models = codexModelListWithEnv(ctx, inst.bin, windowsCodexEnv(os.Environ()))
+			}
 		case "agy":
 			s.agyModels(ctx, info)
 		case "doubao":
@@ -497,7 +637,12 @@ func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
 
 // codexModelList asks a short-lived `codex app-server` (stdio, JSON lines).
 func codexModelList(ctx context.Context, bin string) []ModelOpt {
+	return codexModelListWithEnv(ctx, bin, nil)
+}
+
+func codexModelListWithEnv(ctx context.Context, bin string, env []string) []ModelOpt {
 	cmd := exec.CommandContext(ctx, bin, "app-server")
+	cmd.Env = env
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
 	if cmd.Start() != nil {

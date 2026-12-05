@@ -20,11 +20,11 @@ const htmlSrc = fs.readFileSync("web/index.html", "utf8");
 const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
-// 1) Static contract checks
-assert.ok(htmlSrc.includes('id="t-bar"') && htmlSrc.includes('id="t-toggle"') && htmlSrc.includes('id="t-controls" hidden') && htmlSrc.includes('id="t-reset"'), "index.html must contain collapsed dispatch capsule markup");
-assert.ok(appSrc.includes("默认兜底配置；想按任务分模型（如写文档用某模型），对话里告诉 Collie 一次即会长期记住。"), "settings subtitle must explain memory-based routing");
+// 1) Static contract checks (static #t-bar removed from main composer; fallback lives in Settings)
+assert.ok(!htmlSrc.includes('id="t-bar"') && !htmlSrc.includes('id="t-toggle"'), "index.html must omit static default-dispatch capsule from main composer");
+assert.ok(appSrc.includes("不同任务想用不同模型？直接在对话里告诉 Collie，说一遍就能记住。"), "settings fallback card must carry the pale-gray chat hint");
 assert.ok(appSrc.includes('id="fs-swap-toggle-btn"') && appSrc.includes('id="fs-swap-panel"'), "Feishu configured modal must provide inline swap bot entry");
-assert.ok(cssSrc.includes(".dispatch-pill") && cssSrc.includes(".dispatch-reset") && cssSrc.includes(".int-sec-head"), "app.css must style dispatch capsule and swap button header");
+assert.ok(cssSrc.includes(".int-sec-head") && cssSrc.includes(".int-set-note"), "app.css must style swap button header and settings hint note");
 
 function makeClassList() {
   const set = new Set();
@@ -162,42 +162,9 @@ vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
   T.setView("collie");
   T.setState({ ok: true, machines: [{ id: "", name: "本机", local: true, online: true, agents: ["codex", "claude"] }], agents: [], shells: [] });
 
-  // 2) Dispatch bar starts collapsed with "派活 · 默认", expands on click, shows override & reset
+  // 2) renderTarget(true) still hydrates targetDefault from settings without crashing when #t-bar is absent
   await T.renderTarget(true);
   await new Promise((r) => setImmediate(r));
-  const tBar = getEl("#t-bar"), tToggle = getEl("#t-toggle"), tLbl = getEl("#t-toggle-lbl"), tControls = getEl("#t-controls"), tReset = getEl("#t-reset");
-  assert.equal(tControls.hidden, true, "dispatch controls must start hidden");
-  assert.equal(tBar.classList.contains("is-collapsed"), true);
-  assert.equal(tLbl.textContent, "派活 · 默认");
-  assert.equal(tReset.hidden, true, "reset button hidden when no override");
-  assert.ok(tToggle.title.includes("按记忆偏好优先") && tToggle.title.toLowerCase().includes("codex"), "tooltip must describe memory-first + fallback: " + tToggle.title);
-  assert.ok(tToggle.getAttribute("aria-description").includes("按记忆偏好优先") && tToggle.getAttribute("aria-description").toLowerCase().includes("codex"), "aria-description must mirror fallback tooltip");
-
-  // Click toggle to expand
-  tToggle.dispatch("click");
-  assert.equal(tControls.hidden, false, "clicking toggle expands dispatch controls");
-  assert.equal(tToggle.getAttribute("aria-expanded"), "true");
-
-  // Change agent to claude -> override active, reset visible
-  const kSel = getEl("#t-kind");
-  kSel.value = "claude";
-  kSel.dispatch("change", { target: kSel });
-  await new Promise((r) => setImmediate(r));
-  assert.equal(tReset.hidden, false, "reset button must appear when overridden");
-  assert.equal(tToggle.classList.contains("is-override"), true);
-
-  // Collapse while overridden -> pill clearly displays active override + reset stays visible
-  tToggle.dispatch("click");
-  assert.equal(tControls.hidden, true);
-  assert.ok(tLbl.textContent.includes("本次") && tLbl.textContent.toLowerCase().includes("claude"), "collapsed override label = " + tLbl.textContent);
-  assert.equal(tReset.hidden, false, "reset stays visible while collapsed with override");
-
-  // Click reset -> snaps back to default & collapsed
-  tReset.dispatch("click");
-  await new Promise((r) => setImmediate(r));
-  assert.equal(tLbl.textContent, "派活 · 默认");
-  assert.equal(tReset.hidden, true);
-  assert.equal(tToggle.classList.contains("is-override"), false);
 
   // 3) #t17337 Rule 2 guard: unquoted sendSuper recedes ONLY an immediately
   //    preceding <5m --opt card; >5m --opt and earlier async cards stay pending.
@@ -230,9 +197,10 @@ vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
   legacy.push({ id: "e3", role: "user", text: "合并", at: nowIso, re: { entry: "e1" } });
   assert.equal(T.entryPendingNow(legacy, 0, "e1"), false, "explicit quote resolves --opt in legacy fallback");
 
-  // 4) Settings HTML contains updated subtitle
+  // 4) Settings HTML contains fallback subtitle and pale-gray chat hint below the worker fields
   const sHtml = T.settingsHTML({ settings: { router_kind: "claude", worker_kind: "codex", worker_cwd: "~", reply_chars: 200, stall_minutes: 10 }, router_dir: "/tmp/r" });
-  assert.ok(sHtml.includes("默认兜底配置；想按任务分模型（如写文档用某模型），对话里告诉 Collie 一次即会长期记住。"));
+  assert.ok(sHtml.includes("不同任务想用不同模型？直接在对话里告诉 Collie，说一遍就能记住。"));
+  assert.ok(sHtml.includes('class="int-set-note set-worker-chat-hint"'));
 
   console.log("ALL V0290 WEB UI TESTS PASSED");
 })().catch((err) => { console.error(err); process.exit(1); });

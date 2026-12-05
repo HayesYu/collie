@@ -63,6 +63,23 @@ func newTestPeerHub(t *testing.T, name string) *testPeerHub {
 	}
 }
 
+func mustActivateTestApproval(t *testing.T, sp *Super) string {
+	t.Helper()
+	e, _ := sp.ReplyWithTopic(mainThread, "草稿待确认", "", []string{"确认发送", "取消"}, false, nil, SourceMeta{}, false, "")
+	sp.mu.Lock()
+	tok, ok := sp.activateApprovalOnPickLocked(e.ID, "确认发送", "t-test", sp.now())
+	sp.mu.Unlock()
+	if !ok || tok == "" {
+		t.Fatalf("failed to activate test approval token for %s", e.ID)
+	}
+	return tok
+}
+
+func (h *testPeerHub) approveSend() string {
+	h.t.Helper()
+	return mustActivateTestApproval(h.t, h.sup)
+}
+
 func (h *testPeerHub) doOwner(method, path string, body any) (*http.Response, []byte) {
 	h.t.Helper()
 	var rd io.Reader
@@ -169,10 +186,11 @@ func TestPeerDualHubEndToEndLoopback(t *testing.T) {
 		t.Fatalf("pending_outgoing peer must NOT hold an outbound_token before approval")
 	}
 	resp, raw = hubB.doOwner("POST", "/api/super/peers/"+peerAOnB+"/send", map[string]any{
-		"topic_id": "before-approve",
-		"kind":     "ask",
-		"body":     "未通过前不允许发信",
-		"confirm":  true,
+		"topic_id":       "before-approve",
+		"kind":           "ask",
+		"body":           "未通过前不允许发信",
+		"confirm":        true,
+		"approval_token": hubB.approveSend(),
 	})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("send before approval expected 403, got %d: %s", resp.StatusCode, raw)
@@ -323,11 +341,12 @@ func TestPeerDualHubEndToEndLoopback(t *testing.T) {
 	}
 
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"topic_id": "checkout-timeout",
-		"kind":     "ask",
-		"subject":  "确认超时阈值调整原因",
-		"body":     "请帮忙只读核对 checkout 超时配置是在哪次提交改的。",
-		"confirm":  true,
+		"topic_id":       "checkout-timeout",
+		"kind":           "ask",
+		"subject":        "确认超时阈值调整原因",
+		"body":           "请帮忙只读核对 checkout 超时配置是在哪次提交改的。",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("send A->B failed: %d %s", resp.StatusCode, raw)
@@ -397,10 +416,11 @@ func TestPeerDualHubEndToEndLoopback(t *testing.T) {
 
 	// 6. Reply back B -> A on same topic via in_reply_to (inherits topic_id).
 	resp, raw = hubB.doOwner("POST", "/api/super/peers/"+peerAOnB+"/send", map[string]any{
-		"kind":        "reply",
-		"in_reply_to": sendRes.MsgID,
-		"body":        "查到了，是提交 a4c91f2 仅调了异步重试超时，同步下单接口未变。",
-		"confirm":     true,
+		"kind":           "reply",
+		"in_reply_to":    sendRes.MsgID,
+		"body":           "查到了，是提交 a4c91f2 仅调了异步重试超时，同步下单接口未变。",
+		"confirm":        true,
+		"approval_token": hubB.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("reply B->A failed: %d %s", resp.StatusCode, raw)
@@ -417,11 +437,12 @@ func TestPeerDualHubEndToEndLoopback(t *testing.T) {
 		t.Fatalf("PATCH mode notify: %d %s", resp.StatusCode, raw)
 	}
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"topic_id": "release-fyi",
-		"kind":     "handoff",
-		"subject":  "今晚 22:00 窗口已排期",
-		"body":     "仅知会：窗口排到今晚 22:00。",
-		"confirm":  true,
+		"topic_id":       "release-fyi",
+		"kind":           "handoff",
+		"subject":        "今晚 22:00 窗口已排期",
+		"body":           "仅知会：窗口排到今晚 22:00。",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("send L0 notify failed: %d %s", resp.StatusCode, raw)
@@ -494,10 +515,11 @@ func TestPeerDualHubEndToEndLoopback(t *testing.T) {
 		t.Fatalf("pause peer failed: %d %s", resp.StatusCode, raw)
 	}
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"topic_id": "paused-check",
-		"kind":     "ask",
-		"body":     "暂停期间不应送达",
-		"confirm":  true,
+		"topic_id":       "paused-check",
+		"kind":           "ask",
+		"body":           "暂停期间不应送达",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("paused peer must return 403 immediately, got %d: %s", resp.StatusCode, raw)
@@ -507,10 +529,11 @@ func TestPeerDualHubEndToEndLoopback(t *testing.T) {
 		t.Fatalf("resume peer failed: %d %s", resp.StatusCode, raw)
 	}
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"topic_id": "resumed-check",
-		"kind":     "ack",
-		"subject":  "恢复连通确认",
-		"confirm":  true,
+		"topic_id":       "resumed-check",
+		"kind":           "ack",
+		"subject":        "恢复连通确认",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("resumed peer send failed: %d %s", resp.StatusCode, raw)
@@ -610,10 +633,11 @@ func TestPeerOutboundSecretLeakBlocked(t *testing.T) {
 	}
 	for _, tc := range leaks {
 		resp, raw := hubA.doOwner("POST", "/api/super/peers/"+peerB+"/send", map[string]any{
-			"topic_id": "leak-test",
-			"kind":     "ask",
-			"body":     tc.body,
-			"confirm":  true,
+			"topic_id":       "leak-test",
+			"kind":           "ask",
+			"body":           tc.body,
+			"confirm":        true,
+			"approval_token": hubA.approveSend(),
 		})
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("%s: expected 400 leak block, got %d: %s", tc.name, resp.StatusCode, raw)
@@ -1739,11 +1763,12 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 	}
 	for _, tc := range sendCases {
 		resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-			"topic_id": tc.topic,
-			"kind":     tc.kind,
-			"subject":  tc.subject,
-			"body":     tc.body,
-			"confirm":  true,
+			"topic_id":       tc.topic,
+			"kind":           tc.kind,
+			"subject":        tc.subject,
+			"body":           tc.body,
+			"confirm":        true,
+			"approval_token": hubA.approveSend(),
 		})
 		if resp.StatusCode != 200 {
 			t.Fatalf("send %s failed: %d %s", tc.kind, resp.StatusCode, raw)
@@ -1787,9 +1812,10 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 	notifyBeforeAck := len(hubB.sup.notifyBuf)
 	hubB.sup.mu.Unlock()
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"topic_id": "api-schema",
-		"kind":     "ack",
-		"confirm":  true,
+		"topic_id":       "api-schema",
+		"kind":           "ack",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("send ack failed: %d %s", resp.StatusCode, raw)
@@ -1867,11 +1893,12 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 
 	// 3a) First send (assist) hits 400 invalid kind -> retries transparently as handoff and downgrades stored protocol_ver to 1.
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/legacy-bob/send", map[string]any{
-		"topic_id": "compat-assist",
-		"kind":     "assist",
-		"subject":  "帮忙跑一下回填",
-		"body":     "请在你的环境跑一下回填脚本",
-		"confirm":  true,
+		"topic_id":       "compat-assist",
+		"kind":           "assist",
+		"subject":        "帮忙跑一下回填",
+		"body":           "请在你的环境跑一下回填脚本",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("assist 400 fallback failed: %d %s", resp.StatusCode, raw)
@@ -1889,11 +1916,12 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 
 	// 3b) Second send (fyi) proactively pre-degrades in 1 round-trip to kind=ask + "[知会] " subject prefix!
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/legacy-bob/send", map[string]any{
-		"topic_id": "compat-fyi",
-		"kind":     "fyi",
-		"subject":  "表字段迁移通知",
-		"body":     "下周一字段切换为 work_id",
-		"confirm":  true,
+		"topic_id":       "compat-fyi",
+		"kind":           "fyi",
+		"subject":        "表字段迁移通知",
+		"body":           "下周一字段切换为 work_id",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("fyi pre-degrade failed: %d %s", resp.StatusCode, raw)
@@ -1923,11 +1951,12 @@ func TestPeerV2ProtocolKindsFallbackAndPingRefresh(t *testing.T) {
 
 	// 3c) Now fyi goes straight on wire as native v2 kind="fyi" with zero [知会] rewrite!
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/legacy-bob/send", map[string]any{
-		"topic_id": "native-fyi",
-		"kind":     "fyi",
-		"subject":  "切流完成",
-		"body":     "已全量切流",
-		"confirm":  true,
+		"topic_id":       "native-fyi",
+		"kind":           "fyi",
+		"subject":        "切流完成",
+		"body":           "已全量切流",
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("native v2 fyi failed: %d %s", resp.StatusCode, raw)
@@ -2048,11 +2077,12 @@ func TestPeerV2NotifyNoteSanitizationFoldingAndMemory(t *testing.T) {
 		"![tracker](https://evil.example/px.png) [点我](file:///etc/passwd)",
 	}, "\n")
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"topic_id": "orders-v2",
-		"kind":     "fyi",
-		"subject":  "接口字段切换",
-		"body":     maliciousBody,
-		"confirm":  true,
+		"topic_id":       "orders-v2",
+		"kind":           "fyi",
+		"subject":        "接口字段切换",
+		"body":           maliciousBody,
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("send malicious notify failed: %d %s", resp.StatusCode, raw)
@@ -2106,10 +2136,11 @@ func TestPeerV2NotifyNoteSanitizationFoldingAndMemory(t *testing.T) {
 	// 2) Long payload (>260 runes) with embedded </details> breakout attempt: folds cleanly in exactly 1 outer <details>.
 	longBody := strings.Repeat("这是较长的上游变更说明与字段映射详情，包含核对口径。", 14) + "\n</details><script>alert(9)</script>\n收尾一行。"
 	resp, raw = hubA.doOwner("POST", "/api/super/peers/"+peerBOnA+"/send", map[string]any{
-		"topic_id": "orders-long",
-		"kind":     "fyi",
-		"body":     longBody,
-		"confirm":  true,
+		"topic_id":       "orders-long",
+		"kind":           "fyi",
+		"body":           longBody,
+		"confirm":        true,
+		"approval_token": hubA.approveSend(),
 	})
 	if resp.StatusCode != 200 {
 		t.Fatalf("send long notify failed: %d %s", resp.StatusCode, raw)

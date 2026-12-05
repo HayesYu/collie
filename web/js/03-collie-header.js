@@ -5,8 +5,6 @@
   function chpStartOptimisticHandover() {
     chpOptimisticHandover = true;
     if (chpOptimisticTimer) clearTimeout(chpOptimisticTimer);
-    // Safety net: never leave the header or pending bar stuck in handover state
-    // if the snapshot/SSE transition is missed (the real r.handover clears it sooner).
     chpOptimisticTimer = setTimeout(() => {
       chpOptimisticHandover = false;
       chpOptimisticTimer = 0;
@@ -32,17 +30,29 @@
     const handoverActive = !!(r.handover || chpOptimisticHandover);
     const busy = isRouterBusy(r);
     let text = "";
+    let pendingModelName = chpPendingModelName;
+    if (show && !pendingModelName) {
+      const setObj = (chpSettingsLoaded && chpSettingsBase) || autoCache?.settings?.data?.settings;
+      const targetModel = setObj && typeof setObj.router_model === "string" ? setObj.router_model : null;
+      if (targetModel !== null && targetModel !== (r.model || "")) {
+        const targetKind = chpKindKey(setObj.router_kind || r.kind || "claude");
+        const info = (chpModelsKind === targetKind ? chpModelsInfo : null) || modelInfoResolved[targetKind + "@"];
+        pendingModelName = targetModel === ""
+          ? tx("collie.head.modelDefault", "默认模型")
+          : ((info?.models || []).find((m) => m.id === targetModel)?.label || onbHumanModelId(targetModel));
+      }
+    }
     if (show) {
       if (handoverActive) {
-        text = tx("collie.pendingRouterHandover", "正在交接记忆，完成后自动重启应用新设置…");
-      } else if (chpPendingModelName) {
+        text = tx("collie.pendingRouterHandover", "正在交接记忆，完成后自动重启由新设置接管…");
+      } else if (pendingModelName) {
         text = busy
-          ? tx("collie.pendingRouterModelBusy", "已切换模型为 {name}（当前正在忙碌，回复结束后可交接重启）", { name: chpPendingModelName })
-          : tx("collie.pendingRouterModelIdle", "已切换模型为 {name} · 交接记忆并重启后生效", { name: chpPendingModelName });
+          ? tx("collie.pendingRouterModelBusy", "已切至 {name}（本轮回复结束后，点「交接并重启生效」由新模型接管）", { name: pendingModelName })
+          : tx("collie.pendingRouterModelIdle", "已切至 {name}，点「交接并重启生效」后新模型接管", { name: pendingModelName });
       } else {
         text = busy
-          ? tx("collie.pendingRouterBusy", "Collie 启动设置已更新（当前正在忙碌，回复结束后可交接重启）")
-          : tx("collie.pendingRouterIdle", "Collie 启动设置已更新 · 交接记忆并重启后生效");
+          ? tx("collie.pendingRouterBusy", "新配置已保存（本轮回复结束后，点「交接并重启生效」生效）")
+          : tx("collie.pendingRouterIdle", "新配置已保存，点「交接并重启生效」后新设置接管");
       }
     }
     const dotCls = handoverActive ? "working" : "blocked";
@@ -119,6 +129,7 @@
     el.innerHTML = parts.join(" · ");
     el.title = tx("collie.modelTitle", "Collie 自己用的模型{model}{effort}（自动化 → 设置 → Collie 自己）", { model: model ? tx("collie.modelColon", "：{model}", { model }) : "", effort: r.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: r.effort }) : "" });
     syncQuotaContext();
+    renderCollieHead();
   }
 
   const CHP_NUDGE_PCT = 75;
@@ -134,18 +145,15 @@
   let chpBusy = false, chpModelSaving = null;
   let chpHandoverDoneAt = 0, chpPrevHandover = false;
   let chpReposRaf = 0;
-  // Lightweight engine switcher: installed Router-capable engines from
-  // GET /api/super/engines, plus the transient cross-engine preview state.
   let chpEngines = null, chpEnginesLoaded = false;
-  let chpEnginePreview = "";        // web kind currently previewed ("" = live engine)
-  let chpPreviewInfo = null;        // modelsFor() catalog of the preview kind
-  let chpPreviewKind = "";         // canonical kind the preview catalog belongs to
-  let chpPreviewModel = "";        // selected preview model id ("" = engine default)
+  let chpEnginePreview = "", chpPreviewInfo = null, chpPreviewKind = "", chpPreviewModel = "";
   let chpPreviewLoading = false, chpPreviewErr = false, chpPreviewSeq = 0;
-  let chpEngineSaving = false;
-  let chpRestoringPrimary = false;
-  let chpEngineErr = "";
-  let chpEngineMenuOpen = false;
+  let chpEngineSaving = false, chpRestoringPrimary = false, chpEngineErr = "", chpEngineMenuOpen = false;
+  function chpFocusEl(el) {
+    if (el && typeof el.focus === "function" && !el.disabled) {
+      try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+    }
+  }
 
   const CHP_ENGINE_SHORT = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", cursor: "Cursor" };
 
@@ -220,16 +228,12 @@
     const runningModel = typeof r.model === "string" ? r.model : "";
     const runningKind = chpRouterKindKey(r.kind || "");
     const pending = !!r.pending;
-    // Live router moved away from the state observed when chpSettingsBase was
-    // synced and still disagrees with cached settings.
     if (chpSettingsRouterModel !== null && runningModel !== chpSettingsRouterModel && runningModel !== settingsModel) {
       return true;
     }
     if (chpSettingsRouterKind && runningKind && runningKind !== chpSettingsRouterKind && runningKind !== settingsKind) {
       return true;
     }
-    // A previously pending change cleared externally while cached settings
-    // still disagree with the running model.
     if (chpSettingsRouterPending === true && !pending && runningModel !== settingsModel) {
       return true;
     }
@@ -251,8 +255,6 @@
     const raw = (chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || (chpSettingsBase && chpSettingsBase.router_kind) || "claude";
     return chpKindKey(raw);
   }
-  // Inverse of chpKindKey for the web-facing Settings.RouterKind vocabulary
-  // ("antigravity" is the web name; herdr canonical is "agy").
   const chpWebKindOf = (k) => (k === "agy" ? "antigravity" : k === "cursor-agent" ? "cursor" : (k || "claude"));
   function chpCurrentWebKind() {
     const r = sup.router || {};
@@ -265,8 +267,6 @@
     return (e && e.label) || CHP_ENGINE_SHORT[webKind] || webKind;
   }
 
-  // Installed Router-capable engines. Fail closed to an empty list so the
-  // slot keeps the exact static「引擎 · …」label if the endpoint is unavailable.
   async function ensureChpEngines(force) {
     if (chpEnginesLoaded && !force) return chpEngines;
     try {
@@ -290,9 +290,15 @@
     }
     const st = (r && r.status) || "idle";
     if (st === "working" || st === "waiting") {
+      if (r && r.turn_kind === "background") {
+        return { dot: "working", human: tx("collie.head.background", "后台处理中"), active: false, warn: false, pct, handover: false };
+      }
       return { dot: "working", human: tx("collie.head.thinking", "在想…"), active: true, warn: false, pct, handover: false };
     }
     if (st === "starting" || st === "dreaming") {
+      if (st === "starting" && r && r.turn_kind === "background") {
+        return { dot: collieDot(st), human: tx("collie.head.background", "后台处理中"), active: false, warn: false, pct, handover: false };
+      }
       return { dot: collieDot(st), human: collieStatus(st), active: true, warn: false, pct, handover: false };
     }
     if (st === "blocked") {
@@ -316,13 +322,21 @@
     if (!alive) {
       return { dot: "asleep", human: tx("collie.head.asleep", "休眠中"), active: false, warn: false, pct, handover: false };
     }
-    return { dot: "online", human: tx("collie.head.online", "在线"), active: false, warn, pct, handover: false };
+    return { dot: "online", human: tx("collie.head.online", "在线"), idle: true, active: false, warn, pct, handover: false };
   }
 
-  // Called from renderSuper on every snapshot/SSE-driven render. Signature-gated
-  // so the DOM writes below only happen when the visible state actually changes.
+  function chpHeadModelText(r) {
+    r = r || {};
+    const kind = chpRouterKindKey((chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || onb.data?.current || "");
+    const info = kind ? ((chpModelsKind === kind && chpModelsInfo) || modelInfoResolved[kind + "@"] || onbModelInfo(chpWebKindOf(kind))) : null;
+    const rawId = (r.alive ? r.model : (chpResolvedCheckedModel(r) || r.model)) || r.model || chpResolvedCheckedModel(r) || onb.data?.model || info?.default || "";
+    if (!rawId) return kind ? tx("collie.head.modelDefault", "默认模型") : "";
+    return info?.models?.find((m) => m?.id === rawId)?.label || onbHumanModelId(rawId);
+  }
+
   function renderCollieHead(r) {
     const btn = chpBtnEl(), dot = $("#collie-head-dot"), human = $("#collie-head-human");
+    const modelEl = $("#collie-head-model");
     const nudge = $("#collie-head-nudge"), nudgePct = $("#collie-head-nudge-pct");
     const ringFill = $("#collie-head-ring-fill"), ringSvg = $("#collie-head-ring");
     if (!btn || !dot || !human) return;
@@ -336,12 +350,19 @@
       chpHandoverDoneAt = Date.now();
     }
     const st = chpHeadState(r);
-    const sig = [curLang(), st.dot, st.human, st.active ? 1 : 0, st.warn ? 1 : 0, st.pct, chpOpen ? 1 : 0].join("|");
+    const barText = st.idle ? "" : st.human;
+    const modelText = chpHeadModelText(r);
+    const dotCls = st.warn ? "warn" : st.dot;
+    const sig = [curLang(), dotCls, barText, modelText, st.active ? 1 : 0, st.warn ? 1 : 0, st.pct, chpOpen ? 1 : 0].join("|");
     if (sig !== chpSig) {
       chpSig = sig;
-      dot.className = "dot sm " + st.dot;
-      human.textContent = st.human;
+      dot.className = "dot sm " + dotCls;
+      human.textContent = barText;
       human.classList.toggle("is-active", !!st.active);
+      if (modelEl) {
+        modelEl.textContent = modelText;
+        modelEl.hidden = !modelText;
+      }
       if (nudge) nudge.hidden = !st.warn;
       if (nudgePct) nudgePct.textContent = st.pct + "%";
       if (ringFill) {
@@ -368,10 +389,7 @@
           cacheSettingsData(data);
           chpSyncSettingsBase(data.settings, routerSnap);
         }
-      } catch {
-        // Catalog + live router model still render; the picker falls back to r.model
-        // whenever settings have not loaded yet or have drifted from the live router.
-      } finally {
+      } catch {} finally {
         if (seq === chpSettingsSeq) {
           chpSettingsLoading = false;
           chpSettingsInflight = null;
@@ -409,8 +427,6 @@
     const modelMatches = runningModel === settingsModel;
     const kindMatches = !runningKind || !settingsKind || runningKind === settingsKind;
 
-    // Live router converged onto the settings we already hold (e.g. a pending
-    // model or engine switch finished restarting). Advance baseline cleanly.
     if (modelMatches && kindMatches && !pending) {
       chpSettingsRouterModel = runningModel;
       if (runningKind) chpSettingsRouterKind = runningKind;
@@ -444,8 +460,6 @@
     chpInvalidateSettingsCache({ stale: drifted, engines: kindChanged && !kindMatches });
     if (drifted && !wasStale) chpPopSig = "";
 
-    // When the popover is already open, silently re-fetch settings (and catalog
-    // if the engine changed) so the visible checkmark reconciles immediately.
     if (chpOpen && chpModelSaving === null && !chpEngineSaving) {
       if (kindChanged && !kindMatches) {
         ensureChpPopData(runningKind, { refreshSettings: true }).then(() => {
@@ -495,8 +509,6 @@
 
     await Promise.all([settingsTask, modelsTask]);
 
-    // If settings revealed a different router_kind than the initial snapshot
-    // fallback, fetch the real engine's catalog before settling.
     const resolvedKey = chpCurrentKind();
     if (resolvedKey && resolvedKey !== chpModelsKind) {
       await ensureChpPopData(resolvedKey, { refresh: force, refreshSettings: false });
@@ -510,8 +522,10 @@
     const preview = st.preview || "";
     const open = !!st.open;
     const ariaLabel = st.ariaLabel || "Switch Collie engine";
+    const iconOf = typeof st.iconOf === "function" ? st.iconOf : null;
+    const ico = (k) => (iconOf ? `<span class="chp-eng-ico" aria-hidden="true">${iconOf(k)}</span>` : "");
     if (engines.length <= 1) {
-      return `<div class="pop-id-engine chp-engine-static">${esc(st.staticText || "")}</div>`;
+      return `<div class="pop-id-engine chp-engine-static">${ico(cur)}${esc(st.staticText || "")}</div>`;
     }
     const curEng = engines.find((e) => e && e.kind === cur);
     const triggerName = (st.triggerName)
@@ -529,7 +543,7 @@
       if (isCur) cls.push("is-current");
       if (isPrev) cls.push("is-preview");
       return `<button type="button" class="${cls.join(" ")}" role="option" aria-selected="${isCur ? "true" : "false"}" tabindex="${isCur ? "0" : "-1"}" data-engine-opt="${esc(k)}">
-          <span class="chp-eng-opt-name">${esc(name)}</span>
+          ${ico(k)}<span class="chp-eng-opt-name">${esc(name)}</span>
           ${checkSvg}
         </button>`;
     }).join("");
@@ -538,7 +552,7 @@
       : "";
     return `<div class="pop-id-engine chp-engine-dd" data-engine-dd>
         <button type="button" class="chp-eng-trigger" data-engine-menu-toggle aria-haspopup="listbox" aria-expanded="${open ? "true" : "false"}" aria-controls="chp-engine-menu" aria-label="${esc(st.triggerAria || triggerName)}">
-          <span class="chp-eng-trigger-name">${esc(triggerName)}</span>
+          ${ico(cur)}<span class="chp-eng-trigger-name">${esc(triggerName)}</span>
           ${caretSvg}
         </button>
         ${menuHtml}
@@ -615,21 +629,10 @@
     }
     const modelRowsHtml = rows.map((row) => {
       const checked = !!row.checked;
-      if (preview) {
-        return `<button type="button" class="model-opt" role="radio" aria-checked="${checked ? "true" : "false"}" tabindex="${checked ? "0" : "-1"}" data-preview-model="${esc(row.id)}">
-          <span class="model-opt-txt">
-            <span class="model-opt-name">${esc(row.name)}</span>
-            ${row.sub ? `<span class="model-opt-sub">${esc(row.sub)}</span>` : ""}
-          </span>
-          <svg class="model-check" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>`;
-      }
-      const saving = chpModelSaving === row.id;
-      return `<button type="button" class="model-opt${saving ? " is-saving" : ""}" role="radio" aria-checked="${checked ? "true" : "false"}" tabindex="${checked ? "0" : "-1"}" data-pick-model="${esc(row.id)}">
-        <span class="model-opt-txt">
-          <span class="model-opt-name">${esc(row.name)}</span>
-          ${row.sub ? `<span class="model-opt-sub">${esc(row.sub)}</span>` : ""}
-        </span>
+      const saving = !preview && chpModelSaving === row.id;
+      const attr = preview ? "data-preview-model" : "data-pick-model";
+      return `<button type="button" class="model-opt${saving ? " is-saving" : ""}" role="radio" aria-checked="${checked}" tabindex="${checked ? "0" : "-1"}" ${attr}="${esc(row.id)}">
+        <span class="model-opt-txt"><span class="model-opt-name">${esc(row.name)}</span>${row.sub ? `<span class="model-opt-sub">${esc(row.sub)}</span>` : ""}</span>
         <svg class="model-check" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>`;
     }).join("");
@@ -644,6 +647,7 @@
       triggerName: chpEngineLabel(curWeb),
       triggerAria: tx("collie.head.engineTriggerAria", "切换引擎（当前：{engine}）", { engine: chpEngineLabel(curWeb) }),
       staticText: tx("collie.head.engine", "引擎 · {engine}", { engine }),
+      iconOf: engineGlyph,
     });
 
     const confirmBarHtml = preview ? `
@@ -657,7 +661,7 @@
           </div>
         </div>` : "";
 
-    const modelHint = r.pending
+    const modelHint = (r.pending || r.alive)
       ? tx("collie.head.modelPending", "重启后生效")
       : tx("collie.head.modelInstant", "即时生效");
     const rotateHint = rotate > 0
@@ -807,16 +811,9 @@
     const scrollTop = pop.scrollTop || 0;
     pop.innerHTML = chpPopHtml(r, { pct, warn, doneNow, kindKey });
     pop.scrollTop = scrollTop;
-    if (activeSel) {
-      const restored = pop.querySelector(activeSel);
-      if (restored && typeof restored.focus === "function" && !restored.disabled) {
-        try { restored.focus({ preventScroll: true }); } catch { try { restored.focus(); } catch {} }
-      }
-    }
+    if (activeSel) chpFocusEl(pop.querySelector(activeSel));
   }
 
-  // JS fixed-position clamp for engines without CSS Anchor Positioning (notably
-  // older Safari/WebKit) and as a clip-safety net on anchor-capable browsers.
   function positionChpPopJS() {
     const pop = chpPopEl(), btn = chpBtnEl();
     if (!pop || !btn || !btn.getBoundingClientRect) return;
@@ -871,16 +868,11 @@
     const pop = chpPopEl();
     if (!chpOpen || !pop || !pop.querySelector) return;
     if (!force && document.activeElement && pop.contains && pop.contains(document.activeElement)) return;
-    const target = pop.querySelector('.model-opt[aria-checked="true"]') || pop.querySelector("[data-handover-btn]:not([disabled])");
-    if (target && typeof target.focus === "function") {
-      try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
-    }
+    chpFocusEl(pop.querySelector('.model-opt[aria-checked="true"]') || pop.querySelector("[data-handover-btn]:not([disabled])"));
   }
 
   async function chpPickModel(id) {
     if (chpModelSaving !== null) return;
-    // Radio semantics: activating the already-checked row is a no-op (also
-    // covers the roving-arrow handler landing back on the current choice).
     const currentChecked = chpResolvedCheckedModel(sup.router);
     if (id === currentChecked) return;
     chpModelSaving = id;
@@ -909,8 +901,13 @@
       if (res?.settings) cacheSettingsData(res, true);
       chpCancelSettingsRefresh();
       chpModelSaving = null;
-      const opt = ((chpModelsInfo && chpModelsInfo.models) || []).find((m) => m.id === id);
-      const name = id === "" ? tx("collie.head.modelDefault", "默认模型") : (opt && opt.label) || String(id).split("/").pop();
+      const curKind = chpCurrentKind();
+      const catModels = (chpModelsInfo && chpModelsInfo.models)
+        || (modelInfoResolved[curKind + "@"] && modelInfoResolved[curKind + "@"].models)
+        || (onbModelInfo(chpCurrentWebKind()).models)
+        || [];
+      const opt = catModels.find((m) => m && m.id === id);
+      const name = id === "" ? tx("collie.head.modelDefault", "默认模型") : (opt && opt.label) || onbHumanModelId(id) || String(id).split("/").pop();
       const prevRunningModel = (sup.router && typeof sup.router.model === "string") ? sup.router.model : "";
       if (sup.router) {
         if (wasFallback) {
@@ -935,17 +932,20 @@
       } else {
         chpSyncSettingsBase(payload, sup.router);
       }
+      if (onb.data && onbWebKind(onb.data.current) === chpCurrentWebKind()) onb.data.model = id;
       chpPopSig = "";
       renderCollieHead();
       renderCollieHeadPop();
       renderRouterPendingBars();
+      syncQuotaContext();
+      if (view === "collie" && onb.loadState === "ok" && onbPhase() === "ready") {
+        try { renderSuper({ force: true }); } catch {}
+      }
       const switchedMsg = tx("collie.head.modelSwitched", "已切换模型为 {name}", { name });
       const pendingBar = $("#collie-pending-bar");
       const vCollie = $("#v-collie");
       const pendingBarShown = !!(pendingBar && !pendingBar.hidden && vCollie && !vCollie.hidden);
       if (pendingBarShown) {
-        // The top restart bar already surfaces the new model and handover CTA;
-        // skip stacking a redundant black toast over the header region.
         if (typeof document.ariaNotify === "function") {
           try { document.ariaNotify(switchedMsg, { priority: "normal" }); } catch {}
         }
@@ -990,8 +990,6 @@
     renderRouterPendingBars();
     try {
       const res = await api("/api/super/handover", { method: "POST", body: {} });
-      // 202 means the flush *started*; stay optimistic until r.handover confirms
-      // (renderCollieHead clears the flag on the first snapshot carrying it).
       if (res && typeof res.pct === "number" && sup.router) sup.router.context = res.pct;
       toast(tx("collie.head.handoverOk", "已开始交接：Collie 正在整理记忆，完成后自动开启新会话"));
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
@@ -1001,6 +999,7 @@
       renderCollieHead();
       renderCollieHeadPop();
       renderRouterPendingBars();
+      syncQuotaContext();
       toast(chpHandoverErrText(err && err.code, err), "attn");
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     } finally {
@@ -1032,8 +1031,6 @@
   }
   function chpToggleEngineMenu() { chpSetEngineMenuOpen(!chpEngineMenuOpen); }
 
-  // Keyboard roving inside the engine list. Returns true when the key was
-  // handled so the pop's generic radio-arrow routing does not hijack it.
   function chpEngineMenuKey(e) {
     const pop = chpPopEl();
     const dd = e.target && e.target.closest ? e.target.closest("[data-engine-dd]") : null;
@@ -1045,22 +1042,17 @@
       e.preventDefault();
       e.stopPropagation();
       chpSetEngineMenuOpen(false);
-      if (trigger && typeof trigger.focus === "function") {
-        try { trigger.focus({ preventScroll: true }); } catch { try { trigger.focus(); } catch {} }
-      }
+      chpFocusEl(trigger);
       return true;
     }
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!chpEngineMenuOpen) {
         chpSetEngineMenuOpen(true);
-        // The re-render rebuilds the list; focus the live row (or first)
-        // after the paint so roving starts on a real option.
         requestAnimationFrame(() => {
           const menu = chpPopEl() && chpPopEl().querySelector("[data-engine-dd]");
           const rows = menu ? Array.from(menu.querySelectorAll("[data-engine-opt]")) : [];
-          const target = rows.find((r) => r.getAttribute("aria-selected") === "true") || rows[0];
-          if (target) target.focus({ preventScroll: true });
+          chpFocusEl(rows.find((r) => r.getAttribute("aria-selected") === "true") || rows[0]);
         });
         return true;
       }
@@ -1068,19 +1060,16 @@
       const next = idx < 0
         ? (e.key === "ArrowDown" ? 0 : opts.length - 1)
         : (idx + (e.key === "ArrowDown" ? 1 : opts.length - 1)) % opts.length;
-      if (opts[next]) opts[next].focus({ preventScroll: true });
+      chpFocusEl(opts[next]);
       return true;
     }
     if ((e.key === "Enter" || e.key === " ") && onTrigger) {
-      // Native button activation already toggles via the click delegation;
-      // prevent the page scroll for Space and let the click happen.
       if (e.key === " ") e.preventDefault();
       return false;
     }
     if (e.key === "Home" || e.key === "End") {
       e.preventDefault();
-      const target = e.key === "Home" ? opts[0] : opts[opts.length - 1];
-      if (target) target.focus({ preventScroll: true });
+      chpFocusEl(e.key === "Home" ? opts[0] : opts[opts.length - 1]);
       return true;
     }
     return false;
@@ -1147,10 +1136,7 @@
     chpPopSig = "";
     renderCollieHeadPop();
     const pop = chpPopEl();
-    const trigger = pop && pop.querySelector ? pop.querySelector("[data-engine-menu-toggle]") : null;
-    if (trigger && typeof trigger.focus === "function") {
-      try { trigger.focus({ preventScroll: true }); } catch { try { trigger.focus(); } catch {} }
-    }
+    chpFocusEl(pop?.querySelector?.("[data-engine-menu-toggle]"));
   }
 
   async function chpConfirmEngineSwitch() {
@@ -1188,12 +1174,11 @@
       chpPopSig = "";
       ensureChpEngines(true);
       if (res && res.mode === "handover") {
-        // Same optimistic handover pattern as the manual CTA: the trigger dot
-        // stays in the working state until the snapshot carries r.handover.
         chpStartOptimisticHandover();
         if (typeof res.pct === "number" && sup.router) sup.router.context = res.pct;
       } else if (sup.router) {
         sup.router.kind = chpKindKey(switchedKind);
+        sup.router.quota_kind = "";
         sup.router.model = model;
         sup.router.pending = !!sup.router.alive;
       }
@@ -1203,6 +1188,7 @@
       renderCollieHead();
       renderCollieHeadPop();
       renderRouterPendingBars();
+      syncQuotaContext();
       ensureChpPopData(chpKindKey(switchedKind), { refreshSettings: false }).then(() => {
         if (chpOpen) { chpPopSig = ""; renderCollieHeadPop(); }
       }).catch(() => {});
@@ -1237,7 +1223,10 @@
       chpPopSig = "";
       if (sup.router) {
         sup.router.fallback_active = false;
-        if (res && res.kind) sup.router.kind = chpKindKey(res.kind);
+        if (res && res.kind) {
+          sup.router.kind = chpKindKey(res.kind);
+          sup.router.quota_kind = "";
+        }
         if (res && typeof res.model === "string") sup.router.model = res.model;
         if (res && res.mode === "handover") chpStartOptimisticHandover();
       }
@@ -1247,6 +1236,7 @@
       renderCollieHead();
       renderCollieHeadPop();
       renderRouterPendingBars();
+      syncQuotaContext();
       const lbl = (res && res.label) || chpEngineLabel((res && res.kind) || chpCurrentWebKind());
       toast(tx("collie.head.fallbackRestored", "已切回主模型 {name}，正在开启新会话", { name: lbl }));
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
@@ -1281,8 +1271,6 @@
       if (!supportsChpNativeAnchor() || window.innerWidth <= 430) {
         requestAnimationFrame(() => { if (chpOpen) positionChpPopJS(); });
       } else {
-        // Anchor positioning + position-try fallbacks normally keep it on-screen;
-        // re-check after the top-layer paint and JS-clamp only if clipped.
         const clipClampIfNeeded = () => {
           if (!chpOpen || !pop.getBoundingClientRect || pop.classList.contains("is-js-pos")) return;
           const rc = pop.getBoundingClientRect();
@@ -1310,13 +1298,11 @@
       }
     });
     pop.addEventListener("keydown", (e) => {
-      // The engine dropdown owns Escape/arrows/Home/End while focus is in
-      // its trigger/list so the generic radio roving never hijacks them.
       if (chpEngineMenuKey(e)) return;
       if (e.key === "Escape") {
         e.stopPropagation();
         closeCollieHeadPop();
-        try { btn.focus({ preventScroll: true }); } catch { try { btn.focus(); } catch {} }
+        chpFocusEl(btn);
         return;
       }
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
@@ -1325,7 +1311,7 @@
       const idx = rows.indexOf(document.activeElement);
       const next = idx < 0 ? 0 : (idx + (e.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length;
       e.preventDefault();
-      try { rows[next].focus({ preventScroll: true }); } catch { try { rows[next].focus(); } catch {} }
+      chpFocusEl(rows[next]);
       rows[next].click();
     });
 
@@ -1364,8 +1350,6 @@
       });
     }
 
-    // Action delegation: the pop body is replaced wholesale on every signature
-    // change, so model/engine/handover clicks are handled at document level.
     document.addEventListener("click", (e) => {
       if (!e.target || !e.target.closest) return;
       if (chpEngineMenuOpen && !e.target.closest("[data-engine-dd]")) {

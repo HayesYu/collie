@@ -4,6 +4,70 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.4.1 (2026-12-05)
+
+### Highlights
+
+- **Engine-Agnostic Adaptive Idle Cold-Cache Baseline & Silent Rotation (`internal/collie/{handover.go,super.go,super_router.go,super_loop.go,dream.go,router_token_burn_test.go}`)**:
+  - Sampled each freshly launched or rotated Router session's first non-zero context usage as `baselineTokens` (resetting and re-arming cleanly on session rotation, and falling back to policy floor thresholds when adopting an existing session across a Hub restart: `80K` for short-TTL Claude sessions, `48K` for other short-TTL engines, and `100K` for long-TTL `>= 60m` sessions).
+  - Triggered idle cold-cache rotation past the engine/declared prompt-cache TTL only after substantial net context growth beyond the startup baseline (`effectiveMin = max(floorMin, baselineTokens + 30000, baselineTokens * 3 / 2)`), eliminating cold-cache churn right after startup across lightweight and heavy-MCP engines alike while preserving declared `cache_ttl` and capacity handover behavior.
+  - Made routine idle cold-cache rotation silent in `chat:main` (omitting grey `event`/`info` notice entries on the success path) while retaining backend logs, unflushed session archiving, one-shot startup transcript pointers, and error notices on restart failure.
+- **Hub Self-Update Dream Deferral Before Restart (`internal/collie/{updates.go,dream.go,super.go,super_router.go,updates_test.go}`)**:
+  - Coordinated Hub self-update reservation and pre-`exec` restart with live dream state (`sp.dream` / `active_dream`), gracefully waiting up to 3 minutes (with `context` cancellation support and non-deadlocking timeout bounds) for an in-progress dream to finalize `dreams/` journals and clear `active_dream` before restarting.
+  - Suppressed redundant Router launches at dream finalization while a Hub self-update restart is waiting and flushed dirty SQLite state prior to `syscall.Exec`.
+
+### Client / API Changes
+
+- None (pure backend runtime hardening; no HTTP API, SSE, JSON schema, or CLI contract changes).
+
+---
+
+## v0.4.0 (2026-12-05)
+
+### Highlights
+
+- **Native Windows Codex Workers from WSL2 (`#15 by @yingxu95827`) (`internal/collie/{windows_codex.go,windows_codex_test.go,agents.go,cli.go,super_workers.go,super_worker_runtime.go,worker_liveness.go}`, `docs/windows-codex.md`, `web/`)**:
+  - Added first-class `windows-codex` agent kind enabling WSL2 hubs and nodes to launch, monitor, and interact with native Windows `codex.exe` workers via `wslpath` translation and `WSLENV` bridging, hardened with liveness detection, stderr logging, race safety, launcher labels, and setup documentation (`docs/windows-codex.md`).
+- **Hub Transport, Broadcaster & 60 FPS Streaming Overhaul (`internal/collie/{api_gzip.go,state_broadcaster.go,local_plugin_proxy.go,superapi.go,server.go,chat.go,worker_stream_60fps_test.go}`, `web/js/{12a-stream-pacer.js,19a-markdown-stream.js,04-collie-chat.js,12-agent-view.js,18-worker-drawer.js}`, `web/bundle.go`, `docs/demo/`)**:
+  - Added automatic HTTP gzip compression across `/api/*` JSON/NDJSON/SSE responses (`api_gzip.go`) and `/plugins/{id}/*` reverse-proxy egress with weak ETag / `If-None-Match` (`304 Not Modified`) caching (`local_plugin_proxy.go`).
+  - Introduced a shared snapshot broadcaster (`state_broadcaster.go`) with concurrent `herdr` snapshot fetches, ETag caching on `/api/state` and `/api/super`, and `super_etag` / `state_etag` SSE handshake deduplication to eliminate redundant serialization and reconnect payloads.
+  - Added bidirectional anchor-window (`anchor`+`win`) and forward (`after`+`limit`) main-chat pagination with bounded sliding windows and `content-visibility: auto`, paired with a 60 FPS worker report streaming pacer (`12a-stream-pacer.js`), frozen Markdown tail (`19a-markdown-stream.js`), incremental `append_text` transcript patches, birth reveals, two-tier catchup, and rAF patch coalescing.
+- **Deferred External-Write Approval Tokens, Always-On Memory Guardrails & Runtime/Plugin Hardening (`internal/collie/{approval.go,memory.go,dream.go,handover.go,router_context_window.go,agent_plugin.go,local_plugins.go,quota.go,super_router.go,herdr.go,cli.go,always_on_guardrails_test.go,herdr_cgroup_test.go,local_plugins_probe_timeout_test.go}`, `docs/install.sh`)**:
+  - Enforced human-activated, single-use deferred approval tokens (`approval.go`) bound to `--opt` decision cards (`--approval-action`, `--approval-target`, `--approve-opt`) before executing external write operations (`feishu reply`, `forge comment`, `peer send`), persisted in SQLite with live SSE validation and automatic revocation on decline or dismissal.
+  - Added `memory/tasks/index.md` auto-indexing, memory budget guardrails, a unified `ROUTER.md` master with relative CLI mirror symlinks, handover-restart self-heal race guards, cold-start memory path resolution, and `herdr` server isolation inside a `systemd` user scope (`KillMode=process`) so Hub restarts preserve live workers.
+  - Resolved `quota_kind`, `context_window`, `auto_compact_window`, and `cache_ttl` across TUI proxy plugins, `detect_as` sessions, and custom engine launch overrides; tolerated transient plugin probe timeouts; muted unavailable quota errors instead of showing out-of-quota; and fixed custom Codex auto-delivery, default-model effort fallback, and enriched `collie show` output.
+- **3-Tab Notebook with Pins, Two-Line Topbar, Worker Clarity & Chat Polish (`web/{index.html,i18n.js,quota.js,quota.css,css/*,js/*}`, `internal/collie/{superapi.go,lark.go,worker_error.go,titles.go,cli_auth.go,chat_polish_html_fold_test.go,topbar_two_line_decouple_test.go,thinking_timing_and_confirm_clear_test.go,worker_boot_and_progress_test.go,v040_final_fixes_test.go}`, `docs/demo/`)**:
+  - Integrated pinned messages into a 3-tab Notebook (`16a-notebook-pins.js`, `16b-notebook-morph.js`) with progress rings, pure-GPU morph transitions, pinned stuck/pending urgency sorting, jump-highlight locating (wrapping the Collie avatar cleanly), always-expanded notebook drawer sections, and single-line tab rows.
+  - Decoupled the main-chat topbar into two-line status and model tracks; added edge-triggered topic quote bars, 40 bilingual shuffle-bag thinking phrases, zero-shift floating message action bars (desktop reacted hover & touch in-gap reveal), long user message folding, HTML-card preview ghost prevention, lighter engine brand SVGs, onboarding quick model pick / settings deep-link polish, and elimination of duplicate Feishu card `header.subtitle` text.
+  - Hardened main-chat unread anchoring, badge/overlay/read sync, thinking-state timing continuity (decoupling queued vs active replies and isolating background turn status), worker CLI login timeout detection, raw terminal startup leak prevention, terminal status detection, sidebar todo progress ratios, neutral `ask_silenced` worker badges, silent auto-hibernation, bridge title sanitization, and settling interrupted tools on ended workers.
+- **macOS Desktop, iPadOS 26 Safari & Mobile Stability (`web/{css/*,js/*}`, `internal/collie/{ipad_kb_dismiss_flash_test.go,chat_scroll_glitch_test.go,main_unread_anchor_p0p1_test.go,v040_final_fixes_test.go}`, `docs/demo/`)**:
+  - Eliminated iPadOS 26 Safari white flashes, keyboard-dismiss viewport bounces, coarse-pointer input zoom, rubber-band anchor loss, and older-load scroll cascades.
+  - Eliminated macOS desktop main-chat scroll glitches and GPU layer cascades, stabilized mobile mid-unread scroll anchors and quote visibility, and kept first-screen gzipped assets within the 860 KiB budget.
+
+### Client / API Changes
+
+- **Deferred Approval Tokens for External Write Endpoints (`POST /api/super/feishu/reply`, `POST /api/super/forge/comment`, `POST /api/super/peers/{id}/send`, `POST /api/super/reply`) — Breaking / Security Enforcement**:
+  - External write endpoints now require a Hub-issued, human-activated single-use approval token (`confirm: "<token>"` or `approval_token: "<token>"`); passing a bare boolean `confirm: true` without an active token now returns `403 Forbidden` with structured error `code` (`approval_required`, `approval_invalid`, `approval_pending`, `approval_revoked`, `approval_used`, `approval_expired`, `approval_scope_mismatch`, `approval_target_mismatch`).
+  - `POST /api/super/reply` accepts optional `approval_action` (`"feishu_reply" | "forge_comment" | "peer_send"`), `approval_target` (`string`), and `approval_options` (`[]string`), returning `approval_pending: true` when scoped on `--opt` cards.
+  - `Trigger` adds optional `approval_token` (`string`, `omitempty`) populated when the human selects an approving `--opt` option.
+  - CLI updates: `collie reply` adds `--approval-action`, `--approval-target`, and repeatable `--approve-opt`; `collie feishu reply`, `collie forge comment`, and `collie peer send` accept `--confirm=<approval_token>` or `--approval-token <token>`.
+- **New Agent Kind: `windows-codex` (additive, backward compatible)**:
+  - Added `windows-codex` (`Windows Codex` / `codex.exe`) across `POST /api/super/spawn`, `POST /api/agents/start`, `collie spawn --kind windows-codex`, and `/api/models` on WSL2 hosts.
+- **API/SSE Gzip Compression, ETag Caching & SSE Handshake Deduplication (additive, backward compatible)**:
+  - `/api/*` JSON/NDJSON/SSE responses and `/plugins/{id}/*` proxied responses automatically serve `Content-Encoding: gzip` (weakening strong ETags to `W/"..."` per RFC 9110) when `Accept-Encoding: gzip` is sent; proxied plugin HTML responses also emit weak ETags and honor `If-None-Match` (`304 Not Modified`).
+  - `GET /api/state` and `GET /api/super` emit `ETag` and honor `If-None-Match` (`304 Not Modified`).
+  - `GET /api/events` accepts optional `super_etag` and `state_etag` query parameters (and `GET /api/super/events` accepts optional `super_etag`) to skip redundant initial SSE frames when the client already holds the matching snapshot; SSE `super` and `state` frames include `id:` set to the snapshot ETag.
+- **Bidirectional Main-Chat Pagination & Incremental Transcript Streaming Patches (additive, backward compatible)**:
+  - `GET /api/super/earlier` adds bidirectional anchor mode (`anchor=<entryID>&win=<N>`, default `120`, max `200`) and forward mode (`after=<entryID>&limit=<N>`, default `80`, max `200`) alongside existing `before=<entryID>[&limit=<N>|&until=<entryID>]`; responses add `has_older`, `has_newer`, `oldest_id`, and `newest_id` while preserving `entries` and `more`.
+  - Pane transcript SSE `msgs` patches (`GET /api/panes/{id}/events`) add optional append-only text delta fields `pos` (`*int`) and `append_text` (`string`) when only the tail message text grows; `Message.status` adds `"interrupted"` and `"canceled"`.
+- **Agent/Plugin Metadata, Quota Mapping, Todo Progress & Router/Worker View Fields (additive, backward compatible)**:
+  - `Agent` (`GET /api/state`) adds optional `todo` (`*TodoProgress`: `done`, `total`, `step?`, `current?`) for live sidebar progress; `Worker` (`GET /api/super`) adds optional `ask_silenced` (`bool`); `RouterView` adds optional `quota_kind` (`string`) and `queued_chat` (`bool`).
+  - `AgentQuota` (`GET /api/quota`) and plugin `status_cmd` quota payloads add optional `agent_kinds` (`[]string`) for proxy-plugin quota resolution.
+  - `plugin.json` manifests, `EngineLaunchOverride` (`GET/POST /api/super/settings`), `AgentPluginView`, `ModelCatalog`, and `ModelOpt` (`GET /api/models`) add optional `quota_kind`, `context_window`, `auto_compact_window`, `cache_ttl`, and `status_timeout_sec` (with `status_cmd` also accepting `context_window` / `auto_compact_window` / `launch`).
+- **Breaking changes**: External write endpoints (`POST /api/super/feishu/reply`, `POST /api/super/forge/comment`, `POST /api/super/peers/{id}/send`) and their corresponding CLI commands now require an active human-approved `approval_token` instead of a bare boolean `confirm: true` (`403 Forbidden`, `code: "approval_required"`). All other routes, query parameters, SSE deltas, headers, and JSON fields are strictly additive and backward compatible.
+
+---
+
 ## v0.3.36 (2026-12-04)
 
 ### Highlights

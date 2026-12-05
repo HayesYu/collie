@@ -85,17 +85,18 @@ type MachineQuota struct {
 
 // AgentQuota describes one installed agent's normalized subscription quota state.
 type AgentQuota struct {
-	Kind      string      `json:"kind"`
-	Name      string      `json:"name"`
-	Plan      string      `json:"plan,omitempty"`
-	Status    string      `json:"status"` // "ok" | "degraded" | "optin" | "external" | "error"
-	Source    string      `json:"source,omitempty"`
-	UpdatedAt string      `json:"updated_at,omitempty"`
-	Stale     bool        `json:"stale,omitempty"`
-	Note      string      `json:"note,omitempty"`
-	LinkText  string      `json:"link_text,omitempty"`
-	LinkURL   string      `json:"link_url,omitempty"`
-	Pools     []QuotaPool `json:"pools,omitempty"`
+	Kind       string      `json:"kind"`
+	Name       string      `json:"name"`
+	Plan       string      `json:"plan,omitempty"`
+	Status     string      `json:"status"` // "ok" | "degraded" | "optin" | "external" | "error"
+	Source     string      `json:"source,omitempty"`
+	UpdatedAt  string      `json:"updated_at,omitempty"`
+	Stale      bool        `json:"stale,omitempty"`
+	Note       string      `json:"note,omitempty"`
+	LinkText   string      `json:"link_text,omitempty"`
+	LinkURL    string      `json:"link_url,omitempty"`
+	AgentKinds []string    `json:"agent_kinds,omitempty"`
+	Pools      []QuotaPool `json:"pools,omitempty"`
 
 	timedOut bool // internal marker: collection hit timeout (drives 1x retry & stale cache note)
 }
@@ -555,6 +556,126 @@ func (qm *quotaManager) CachedSnapshot() (QuotaSnapshot, bool) {
 	return qm.viewLocked(qm.now()), true
 }
 
+func resolveQuotaKindFromAgents(agents []AgentQuota, agentKind string) string {
+	target := normalizeQuotaKind(agentKind)
+	if target == "" || len(agents) == 0 {
+		return ""
+	}
+	fallbackAssoc := ""
+	for _, ag := range agents {
+		if len(ag.AgentKinds) == 0 {
+			continue
+		}
+		for _, ak := range ag.AgentKinds {
+			if normalizeQuotaKind(ak) == target {
+				qk := normalizeQuotaKind(ag.Kind)
+				if qk == "" {
+					continue
+				}
+				if ag.Status == "ok" && len(ag.Pools) > 0 {
+					return qk
+				}
+				if fallbackAssoc == "" {
+					fallbackAssoc = qk
+				}
+			}
+		}
+	}
+	if fallbackAssoc != "" {
+		return fallbackAssoc
+	}
+	for _, ag := range agents {
+		if normalizeQuotaKind(ag.Kind) == target {
+			return target
+		}
+	}
+	return ""
+}
+
+func cachedQuotaKindFromFile(path, agentKind string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var snap QuotaSnapshot
+	if json.Unmarshal(b, &snap) != nil {
+		return ""
+	}
+	return resolveQuotaKindFromAgents(snap.Agents, agentKind)
+}
+
+// CachedQuotaKindForAgent resolves the cached /api/quota agent kind backing
+// agentKind from memory or the persisted quota cache without spawning probes.
+func (qm *quotaManager) CachedQuotaKindForAgent(agentKind string) string {
+	if qm == nil {
+		return ""
+	}
+	qm.mu.Lock()
+	defer qm.mu.Unlock()
+	qm.ensureLoadedLocked()
+	return resolveQuotaKindFromAgents(qm.snapshot.Agents, agentKind)
+}
+
+const maxQuotaAgentKinds = 16
+
+// mergeQuotaAgentKinds normalizes, deduplicates, sorts, and caps associated
+// agent kinds for a quota entry while excluding quotaKind itself.
+func mergeQuotaAgentKinds(quotaKind string, lists ...[]string) []string {
+	self := normalizeQuotaKind(quotaKind)
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range lists {
+		for _, raw := range list {
+			k := normalizeQuotaKind(raw)
+			if k == "" || k == self || seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	if len(out) > maxQuotaAgentKinds {
+		out = out[:maxQuotaAgentKinds]
+	}
+	return out
+}
+
+// declaredAgentKindsByQuotaKind maps explicit plugin-declared quota_kind values
+// to the standalone/override agent kinds that rely on them, so shared gateway
+// plugins surface agent_kinds even when the bridge plugin has no status_cmd.
+func (qm *quotaManager) declaredAgentKindsByQuotaKind() map[string][]string {
+	if qm == nil || strings.TrimSpace(qm.collieDir) == "" {
+		return nil
+	}
+	cat := DiscoverAgentPlugins(qm.collieDir)
+	if len(cat.Plugins) == 0 {
+		return nil
+	}
+	out := map[string][]string{}
+	for _, spec := range cat.Plugins {
+		if spec == nil || spec.QuotaKind == "" {
+			continue
+		}
+		qk := normalizeQuotaKind(spec.QuotaKind)
+		ak := normalizeQuotaKind(spec.ID)
+		if qk == "" || ak == "" || qk == ak {
+			continue
+		}
+		out[qk] = append(out[qk], ak)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Get returns the current cached snapshot immediately (0ms non-blocking).
 // When the cache is missing or stale (> 3m or past a window reset), it starts a
 // background singleflight refresh unless syncMode is true.
@@ -888,10 +1009,16 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 	for _, pr := range pluginResults {
 		if pr.HasQuota && pr.Quota.Kind != "" {
 			if idx, exists := byKind[pr.Quota.Kind]; exists {
-				// Allow a plugin returning live numeric quota to enrich a degraded/optin/external/error built-in entry.
+				// Allow a plugin returning live numeric quota to enrich a degraded/optin/external/error built-in entry,
+				// while always preserving associated agent_kinds across plugins sharing the same quota kind.
 				existing := pending[idx].cur
+				mergedKinds := mergeQuotaAgentKinds(pr.Quota.Kind, existing.AgentKinds, pr.Quota.AgentKinds)
 				if (existing.Status != "ok" || len(existing.Pools) == 0) && pr.Quota.Status == "ok" && len(pr.Quota.Pools) > 0 {
-					pending[idx] = pendingEntry{cur: pr.Quota, dur: pr.Duration, attempts: 1, timedOut: pr.TimedOut}
+					next := pr.Quota
+					next.AgentKinds = mergedKinds
+					pending[idx] = pendingEntry{cur: next, dur: pr.Duration, attempts: 1, timedOut: pr.TimedOut}
+				} else {
+					pending[idx].cur.AgentKinds = mergedKinds
 				}
 				continue
 			}
@@ -908,13 +1035,14 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 				byKind[pr.Kind] = len(pending)
 				pending = append(pending, pendingEntry{
 					cur: AgentQuota{
-						Kind:      pr.Kind,
-						Name:      orStr(prev.Name, pr.Name),
-						Status:    "error",
-						Source:    "plugin",
-						UpdatedAt: now.Format(time.RFC3339),
-						Note:      errNote,
-						timedOut:  pr.TimedOut,
+						Kind:       pr.Kind,
+						Name:       orStr(prev.Name, pr.Name),
+						Status:     "error",
+						Source:     "plugin",
+						UpdatedAt:  now.Format(time.RFC3339),
+						Note:       errNote,
+						AgentKinds: slices.Clone(prev.AgentKinds),
+						timedOut:   pr.TimedOut,
 					},
 					dur:      pr.Duration,
 					attempts: 1,
@@ -924,9 +1052,16 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 		}
 	}
 
+	declaredKinds := qm.declaredAgentKindsByQuotaKind()
 	merged := make([]AgentQuota, 0, len(pending))
 	for _, pe := range pending {
+		if extra := declaredKinds[pe.cur.Kind]; len(extra) > 0 {
+			pe.cur.AgentKinds = mergeQuotaAgentKinds(pe.cur.Kind, pe.cur.AgentKinds, extra)
+		}
 		reconciled, keptCache := reconcileQuotaAgent(prevByKind[pe.cur.Kind], pe.cur, now)
+		if extra := declaredKinds[reconciled.Kind]; len(extra) > 0 {
+			reconciled.AgentKinds = mergeQuotaAgentKinds(reconciled.Kind, reconciled.AgentKinds, extra)
+		}
 		merged = append(merged, reconciled)
 		log.Printf("quota collect trigger=all kind=%s status=%s source=%s dur=%s attempts=%d timed_out=%v kept_cache=%v",
 			reconciled.Kind, reconciled.Status, reconciled.Source, pe.dur.Round(time.Millisecond), pe.attempts, pe.timedOut, keptCache)
@@ -961,6 +1096,12 @@ func (qm *quotaManager) mergeAgentResult(kind string, cur AgentQuota) bool {
 	var prev AgentQuota
 	if idx >= 0 {
 		prev = qm.snapshot.Agents[idx]
+	}
+	declaredKinds := qm.declaredAgentKindsByQuotaKind()
+	if cur.Source == "plugin" && prev.Source == "plugin" {
+		cur.AgentKinds = mergeQuotaAgentKinds(cur.Kind, prev.AgentKinds, cur.AgentKinds, declaredKinds[cur.Kind])
+	} else if len(cur.AgentKinds) > 0 || len(declaredKinds[cur.Kind]) > 0 {
+		cur.AgentKinds = mergeQuotaAgentKinds(cur.Kind, cur.AgentKinds, declaredKinds[cur.Kind])
 	}
 	next, keptCache := reconcileQuotaAgent(prev, cur, now)
 	if idx >= 0 {
@@ -1095,6 +1236,9 @@ func (qm *quotaManager) viewLocked(now time.Time) QuotaSnapshot {
 
 func cloneAgentQuota(a AgentQuota) AgentQuota {
 	out := a
+	if len(a.AgentKinds) > 0 {
+		out.AgentKinds = slices.Clone(a.AgentKinds)
+	}
 	if len(a.Pools) > 0 {
 		out.Pools = make([]QuotaPool, len(a.Pools))
 		for i, p := range a.Pools {
@@ -1337,9 +1481,8 @@ func parseAgyUsageOutput(stdout []byte, stderr string, exitCode int, updatedAt s
 
 	if len(pools) == 0 {
 		if strings.EqualFold(env.Status, "ERROR") || exitCode != 0 {
-			base.Status = "degraded"
-			base.Plan = "API Key 模式"
-			base.Note = "未获取到订阅周期窗口"
+			base.Status = "error"
+			base.Note = "上游额度接口返回异常"
 			return base
 		}
 		base.Status = "degraded"

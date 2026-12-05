@@ -481,11 +481,10 @@ func TestRouterDocTopicAggregationGuidance(t *testing.T) {
 		t.Fatalf("%s diverged from ROUTER.md", activeMirror)
 	}
 	for _, mirror := range routerInstructionMirrors {
-		if mirror == activeMirror {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(sp.routerDir(), mirror)); !os.IsNotExist(err) {
-			t.Fatalf("stale mirror %s must not exist for router kind %q", mirror, sp.st.Settings.RouterKind)
+		p := filepath.Join(sp.routerDir(), mirror)
+		target, err := os.Readlink(p)
+		if err != nil || target != "ROUTER.md" {
+			t.Fatalf("mirror %s readlink = (%q, %v), want relative symlink to ROUTER.md", mirror, target, err)
 		}
 	}
 }

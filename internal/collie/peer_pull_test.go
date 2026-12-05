@@ -494,11 +494,12 @@ func TestPeerPullZeroInboundApproveAndBidirectional(t *testing.T) {
 
 	// A -> B send via outbox; B receives and piggybacks ACK -> outbox deleted & status='delivered'.
 	sendRes, code, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-		TopicID: "hello-pull",
-		Kind:    "ask",
-		Subject: "Can you check this?",
-		Body:    "Hello across NAT!",
-		Confirm: true,
+		TopicID:       "hello-pull",
+		Kind:          "ask",
+		Subject:       "Can you check this?",
+		Body:          "Hello across NAT!",
+		Confirm:       true,
+		ApprovalToken: hubA.approveSend(),
 	}, hubA.token)
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("SendToPeer A->B: code=%d err=%v", code, err)
@@ -536,12 +537,13 @@ func TestPeerPullZeroInboundApproveAndBidirectional(t *testing.T) {
 
 	// B -> A direct push over POST /api/peer/inbox using the single shared clp_ token.
 	replyRes, code, err := hubB.sup.peers.SendToPeer(context.Background(), peerAOnB.ID, PeerSendRequest{
-		TopicID:   "hello-pull",
-		Kind:      "reply",
-		InReplyTo: sendRes.MsgID,
-		Subject:   "Re: Can you check this?",
-		Body:      "Looks good from behind NAT!",
-		Confirm:   true,
+		TopicID:       "hello-pull",
+		Kind:          "reply",
+		InReplyTo:     sendRes.MsgID,
+		Subject:       "Re: Can you check this?",
+		Body:          "Looks good from behind NAT!",
+		Confirm:       true,
+		ApprovalToken: hubB.approveSend(),
 	}, hubB.token)
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("SendToPeer B->A: code=%d err=%v", code, err)
@@ -565,13 +567,13 @@ func TestPeerPullOfflineQueueCardCoalesceAnd7DayClock(t *testing.T) {
 
 	// B is offline (poller not started yet). A sends 2 messages and 2 avatar card updates.
 	m1, code, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-		TopicID: "offline-sync", Kind: "fyi", Subject: "First", Body: "Msg 1 while offline", Confirm: true,
+		TopicID: "offline-sync", Kind: "fyi", Subject: "First", Body: "Msg 1 while offline", Confirm: true, ApprovalToken: hubA.approveSend(),
 	}, hubA.token)
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("send M1: code=%d err=%v", code, err)
 	}
 	m2, code, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-		TopicID: "offline-sync", Kind: "fyi", Subject: "Second", Body: "Msg 2 while offline", Confirm: true,
+		TopicID: "offline-sync", Kind: "fyi", Subject: "Second", Body: "Msg 2 while offline", Confirm: true, ApprovalToken: hubA.approveSend(),
 	}, hubA.token)
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("send M2: code=%d err=%v", code, err)
@@ -683,7 +685,7 @@ func TestPeerPullIdempotencyPoisonPillAnd429(t *testing.T) {
 		_, _ = hubB.sup.db.Exec(`UPDATE peers SET addrs=? WHERE id=?`, string(addrsJSON), peerAOnB.ID)
 
 		res, code, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-			TopicID: "dedup-pull", Kind: "ask", Subject: "Once only", Body: "Deliver once", Confirm: true,
+			TopicID: "dedup-pull", Kind: "ask", Subject: "Once only", Body: "Deliver once", Confirm: true, ApprovalToken: hubA.approveSend(),
 		}, hubA.token)
 		if err != nil || code != http.StatusOK {
 			t.Fatalf("send: code=%d err=%v", code, err)
@@ -740,7 +742,7 @@ func TestPeerPullIdempotencyPoisonPillAnd429(t *testing.T) {
 
 		// 3) Valid message behind the poison pills.
 		goodRes, code, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-			TopicID: "after-poison", Kind: "fyi", Subject: "Good", Body: "Must arrive!", Confirm: true,
+			TopicID: "after-poison", Kind: "fyi", Subject: "Good", Body: "Must arrive!", Confirm: true, ApprovalToken: hubA.approveSend(),
 		}, hubA.token)
 		if err != nil || code != http.StatusOK {
 			t.Fatalf("send good msg: code=%d err=%v", code, err)
@@ -775,13 +777,13 @@ func TestPeerPullIdempotencyPoisonPillAnd429(t *testing.T) {
 		hubB.sup.peers.mu.Unlock()
 
 		m1, _, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-			TopicID: "rl-pull", Kind: "fyi", Subject: "One", Body: "Msg 1", Confirm: true,
+			TopicID: "rl-pull", Kind: "fyi", Subject: "One", Body: "Msg 1", Confirm: true, ApprovalToken: hubA.approveSend(),
 		}, hubA.token)
 		if err != nil {
 			t.Fatalf("send m1: %v", err)
 		}
 		m2, _, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-			TopicID: "rl-pull", Kind: "fyi", Subject: "Two", Body: "Msg 2", Confirm: true,
+			TopicID: "rl-pull", Kind: "fyi", Subject: "Two", Body: "Msg 2", Confirm: true, ApprovalToken: hubA.approveSend(),
 		}, hubA.token)
 		if err != nil {
 			t.Fatalf("send m2: %v", err)
@@ -843,7 +845,7 @@ func TestPeerPullRejectRevokeAndBlockConvergence(t *testing.T) {
 		hubA, hubB, peerBOnA, peerAOnB := setupPullPair(t, true)
 		// Queue a message while B is offline.
 		if _, _, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-			TopicID: "before-block", Kind: "fyi", Subject: "Bye", Body: "Will be wiped", Confirm: true,
+			TopicID: "before-block", Kind: "fyi", Subject: "Bye", Body: "Will be wiped", Confirm: true, ApprovalToken: hubA.approveSend(),
 		}, hubA.token); err != nil {
 			t.Fatalf("send before block: %v", err)
 		}
@@ -885,7 +887,7 @@ func TestPeerPullQuotaTTLDualConnectAndGracefulStop(t *testing.T) {
 		msgIDs := make([]string, 0, peerOutboxMaxPerPeer)
 		for i := 0; i < peerOutboxMaxPerPeer; i++ {
 			res, code, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-				TopicID: "quota", Kind: "fyi", Subject: fmt.Sprintf("M%d", i), Body: fmt.Sprintf("body %d", i), Confirm: true,
+				TopicID: "quota", Kind: "fyi", Subject: fmt.Sprintf("M%d", i), Body: fmt.Sprintf("body %d", i), Confirm: true, ApprovalToken: hubA.approveSend(),
 			}, hubA.token)
 			if err != nil || code != http.StatusOK {
 				t.Fatalf("send #%d failed: code=%d err=%v", i, code, err)
@@ -894,7 +896,7 @@ func TestPeerPullQuotaTTLDualConnectAndGracefulStop(t *testing.T) {
 		}
 		// 65th message must fail with 429.
 		_, code, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-			TopicID: "quota", Kind: "fyi", Subject: "Overflow", Body: "65th", Confirm: true,
+			TopicID: "quota", Kind: "fyi", Subject: "Overflow", Body: "65th", Confirm: true, ApprovalToken: hubA.approveSend(),
 		}, hubA.token)
 		if err == nil || code != http.StatusTooManyRequests {
 			t.Fatalf("expected 429 on 65th message, got code=%d err=%v", code, err)
@@ -1022,7 +1024,7 @@ func TestPeerPullPingOnlinePauseAndGlobalToggle(t *testing.T) {
 
 	// While B is paused, A queues a message -> PingPeer reports offline + outbox_pending=1.
 	queuedMsg, _, err := hubA.sup.peers.SendToPeer(context.Background(), peerBOnA.ID, PeerSendRequest{
-		TopicID: "while-paused", Kind: "fyi", Subject: "Queued", Body: "Wait for resume", Confirm: true,
+		TopicID: "while-paused", Kind: "fyi", Subject: "Queued", Body: "Wait for resume", Confirm: true, ApprovalToken: hubA.approveSend(),
 	}, hubA.token)
 	if err != nil {
 		t.Fatalf("send while paused: %v", err)

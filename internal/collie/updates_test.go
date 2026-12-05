@@ -35,6 +35,7 @@ func saveUpdateHooks(t *testing.T) {
 	origFwdTimeout := selfUpdateForwardTimeout
 	origRelayTimeout := selfUpdateRelayTimeout
 	origHubIdleWait := hubUpdateIdleWait
+	origHubDreamWait := hubUpdateDreamWait
 	origHubIdlePoll := hubUpdateIdlePoll
 	origMaxRelaySize := maxRelayBinarySize
 	origRelayTTL := relayCacheTTL
@@ -69,6 +70,7 @@ func saveUpdateHooks(t *testing.T) {
 		selfUpdateForwardTimeout = origFwdTimeout
 		selfUpdateRelayTimeout = origRelayTimeout
 		hubUpdateIdleWait = origHubIdleWait
+		hubUpdateDreamWait = origHubDreamWait
 		hubUpdateIdlePoll = origHubIdlePoll
 		maxRelayBinarySize = origMaxRelaySize
 		relayCacheTTL = origRelayTTL
@@ -1204,6 +1206,7 @@ func TestHubRelayChecksumRejectionAndOldNodeDegradation(t *testing.T) {
 func TestSelfUpdateHubIdleGuard(t *testing.T) {
 	saveUpdateHooks(t)
 	hubUpdateIdleWait = 80 * time.Millisecond
+	hubUpdateDreamWait = 80 * time.Millisecond
 	hubUpdateIdlePoll = 10 * time.Millisecond
 
 	dir := t.TempDir()
@@ -1334,4 +1337,344 @@ func TestSelfUpdateHubIdleGuard(t *testing.T) {
 	sp.mu.Lock()
 	sp.hubUpdating = false
 	sp.mu.Unlock()
+}
+
+func TestSelfUpdateDeferWhileDreaming(t *testing.T) {
+	t.Run("selfUpdate waits for active dream finishDream and proceeds after dreams journal finalizes", func(t *testing.T) {
+		saveUpdateHooks(t)
+		hubUpdateIdleWait = 80 * time.Millisecond
+		hubUpdateDreamWait = 2 * time.Second
+		hubUpdateIdlePoll = 10 * time.Millisecond
+
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "collie")
+		if err := os.WriteFile(exe, []byte("#!/bin/sh\necho collie v0.4.0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		newTag := "v0.4.1"
+		newScript := "#!/bin/sh\necho collie " + newTag + "\n"
+		sum := sha256.Sum256([]byte(newScript))
+		goodSum := hex.EncodeToString(sum[:])
+		asset := "collie-" + runtime.GOOS + "-" + runtime.GOARCH
+
+		var ts *httptest.Server
+		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/releases/latest":
+				w.Header().Set("Location", ts.URL+"/releases/tag/"+newTag)
+				w.WriteHeader(http.StatusFound)
+			case "/releases/download/" + newTag + "/checksums.txt":
+				fmt.Fprintf(w, "%s  %s\n", goodSum, asset)
+			case "/releases/download/" + newTag + "/" + asset:
+				_, _ = w.Write([]byte(newScript))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		restarted := make(chan string, 1)
+		version = "v0.4.0"
+		releaseRepoURL = ts.URL
+		executablePath = func() (string, error) { return exe, nil }
+		execUpdated = func(p string) { restarted <- p }
+
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		st, err := loadState(db, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &Server{home: dir}
+		sp := &Super{
+			s:    srv,
+			db:   db,
+			dir:  dir,
+			st:   st,
+			subs: map[chan struct{}]bool{},
+		}
+		srv.sup = sp
+
+		at := time.Date(2026, 12, 5, 4, 2, 0, 0, time.Local)
+		dreamsDir := filepath.Join(sp.routerDir(), "dreams")
+		if err := os.MkdirAll(dreamsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		journalPath := filepath.Join(dreamsDir, journalName(at)+".md")
+		if err := os.WriteFile(journalPath, []byte("整理了记忆并归档完成任务。\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dream is actively running both in memory and in SQLite active_dream marker.
+		d := &dreamRun{at: at, started: true, worked: true, reason: "nightly"}
+		sp.setActiveDream(at, "nightly")
+		sp.mu.Lock()
+		sp.dream = d
+		sp.mu.Unlock()
+
+		var finishedDream atomic.Bool
+		rec := httptest.NewRecorder()
+		updateDone := make(chan struct{})
+		go func() {
+			defer close(updateDone)
+			srv.selfUpdate(rec, httptest.NewRequest("POST", "/api/update", nil))
+		}()
+
+		// Confirm selfUpdate actually entered dream-wait and did NOT restart early.
+		waitUntil(t, time.Second, "selfUpdate waiting for dream", func() bool {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			return sp.hubRestartWaiters > 0
+		})
+		select {
+		case p := <-restarted:
+			t.Fatalf("execUpdated fired prematurely while dream still active: %s", p)
+		default:
+		}
+
+		// Finish the dream cleanly (writes dreams/ volume stats, clears active_dream & sp.dream).
+		sp.finishDream(context.Background(), d, true)
+		finishedDream.Store(true)
+
+		select {
+		case <-updateDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("selfUpdate did not complete after dream finished")
+		}
+		if rec.Code != 200 {
+			t.Fatalf("selfUpdate after dream finished = %d: %s", rec.Code, rec.Body.String())
+		}
+		select {
+		case gotExe := <-restarted:
+			if gotExe != exe {
+				t.Fatalf("execUpdated path = %q, want %q", gotExe, exe)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected execUpdated after dream completed")
+		}
+		if !finishedDream.Load() {
+			t.Fatal("execUpdated ran before finishDream completed")
+		}
+		if _, active := sp.loadActiveDream(); active {
+			t.Fatal("active_dream marker must be cleared after finishDream")
+		}
+		// Ensure dreams/ journal received volume stats and state was flushed cleanly.
+		jb, err := os.ReadFile(journalPath)
+		if err != nil || !strings.Contains(string(jb), "整理了记忆") {
+			t.Fatalf("dream journal missing or damaged: err=%v body=%q", err, string(jb))
+		}
+		sp.mu.Lock()
+		waiters := sp.hubRestartWaiters
+		sp.hubUpdating = false
+		sp.mu.Unlock()
+		if waiters != 0 {
+			t.Fatalf("hubRestartWaiters leaked: %d", waiters)
+		}
+	})
+
+	t.Run("execUpdatedAfterDream waits for active dream (in-memory and DB marker) before exec", func(t *testing.T) {
+		saveUpdateHooks(t)
+		hubUpdateDreamWait = 2 * time.Second
+		hubUpdateIdlePoll = 10 * time.Millisecond
+
+		dir := t.TempDir()
+		db, err := openDB(filepath.Join(dir, "herd.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		st, err := loadState(db, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &Server{home: dir}
+		sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+		srv.sup = sp
+
+		restarted := make(chan string, 1)
+		execUpdated = func(p string) { restarted <- p }
+
+		// Case 1: active in-memory sp.dream + DB marker.
+		sp.setActiveDream(time.Now(), "manual")
+		sp.mu.Lock()
+		sp.dream = &dreamRun{at: time.Now(), started: true, reason: "manual"}
+		sp.mu.Unlock()
+
+		var dreamDone atomic.Bool
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.execUpdatedAfterDream(context.Background(), "/tmp/collie-bin")
+		}()
+
+		waitUntil(t, time.Second, "execUpdatedAfterDream waiting", func() bool {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			return sp.hubRestartWaiters > 0
+		})
+		select {
+		case <-restarted:
+			t.Fatal("execUpdated called while dream still running")
+		default:
+		}
+
+		// Clear DB marker first; in-memory sp.dream still holds the gate until cleared too.
+		sp.clearActiveDream()
+		time.Sleep(30 * time.Millisecond)
+		select {
+		case <-restarted:
+			t.Fatal("execUpdated called while sp.dream still active")
+		default:
+		}
+
+		dreamDone.Store(true)
+		sp.mu.Lock()
+		sp.dream = nil
+		sp.mu.Unlock()
+
+		select {
+		case got := <-restarted:
+			if got != "/tmp/collie-bin" || !dreamDone.Load() {
+				t.Fatalf("unexpected restart result: got=%q dreamDone=%v", got, dreamDone.Load())
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for execUpdated after dream cleared")
+		}
+		<-done
+
+		// Case 2: stale activeDreamPending (from prior crash awaiting recovery) with sp.dream==nil does NOT block.
+		sp.setActiveDream(time.Now().Add(-time.Hour), "nightly")
+		sp.mu.Lock()
+		sp.activeDreamPending = true
+		sp.mu.Unlock()
+		if sp.dreamInProgress() {
+			t.Fatal("stale activeDreamPending without live sp.dream must not report dreamInProgress")
+		}
+		srv.execUpdatedAfterDream(context.Background(), "/tmp/collie-bin-2")
+		if got := <-restarted; got != "/tmp/collie-bin-2" {
+			t.Fatalf("expected immediate exec with stale activeDreamPending, got %q", got)
+		}
+	})
+
+	t.Run("timeout and context cancel do not deadlock and cleanly release state", func(t *testing.T) {
+		saveUpdateHooks(t)
+		hubUpdateIdleWait = 40 * time.Millisecond
+		hubUpdateDreamWait = 70 * time.Millisecond
+		hubUpdateIdlePoll = 10 * time.Millisecond
+
+		srv := &Server{}
+		sp := &Super{s: srv, st: &State{}, subs: map[chan struct{}]bool{}}
+		srv.sup = sp
+
+		sp.mu.Lock()
+		sp.dream = &dreamRun{at: time.Now(), started: true, reason: "nightly"}
+		sp.mu.Unlock()
+
+		// 1) Timeout on waitForDreamBeforeRestart returns false promptly without deadlock.
+		t0 := time.Now()
+		if ok := sp.waitForDreamBeforeRestart(context.Background(), 60*time.Millisecond); ok {
+			t.Fatal("waitForDreamBeforeRestart must return false when dream outlives maxWait")
+		}
+		if dur := time.Since(t0); dur > time.Second {
+			t.Fatalf("waitForDreamBeforeRestart took too long on timeout: %v", dur)
+		}
+
+		// 2) Timeout on execUpdatedAfterDream proceeds cleanly after hubUpdateDreamWait instead of hanging forever.
+		restarted := make(chan string, 1)
+		execUpdated = func(p string) { restarted <- p }
+		doneTimeout := make(chan struct{})
+		go func() {
+			defer close(doneTimeout)
+			srv.execUpdatedAfterDream(context.Background(), "/tmp/collie-timeout")
+		}()
+		select {
+		case got := <-restarted:
+			if got != "/tmp/collie-timeout" {
+				t.Fatalf("got %q, want /tmp/collie-timeout", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("execUpdatedAfterDream deadlocked past hubUpdateDreamWait")
+		}
+		<-doneTimeout
+
+		// 3) Context cancellation on waitForDreamBeforeRestart and execUpdatedAfterDream unblocks immediately and aborts exec.
+		hubUpdateDreamWait = 10 * time.Second
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		doneCancel := make(chan struct{})
+		go func() {
+			defer close(doneCancel)
+			srv.execUpdatedAfterDream(cancelCtx, "/tmp/collie-canceled")
+		}()
+		waitUntil(t, time.Second, "execUpdatedAfterDream waiting before cancel", func() bool {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			return sp.hubRestartWaiters > 0
+		})
+		cancel()
+		select {
+		case <-doneCancel:
+		case <-time.After(time.Second):
+			t.Fatal("execUpdatedAfterDream deadlocked after context cancellation")
+		}
+		select {
+		case p := <-restarted:
+			t.Fatalf("canceled execUpdatedAfterDream must not invoke execUpdated, got %q", p)
+		default:
+		}
+
+		// 4) Context cancellation on selfUpdate request while waiting for dream exits immediately and releases locks.
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "collie")
+		_ = os.WriteFile(exe, []byte("#!/bin/sh\necho collie v0.4.0\n"), 0o755)
+		var ts *httptest.Server
+		ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/releases/latest" {
+				w.Header().Set("Location", ts.URL+"/releases/tag/v0.4.1")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer ts.Close()
+		version = "v0.4.0"
+		releaseRepoURL = ts.URL
+		executablePath = func() (string, error) { return exe, nil }
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		req := httptest.NewRequest("POST", "/api/update", nil).WithContext(reqCtx)
+		rec := httptest.NewRecorder()
+		doneHTTP := make(chan struct{})
+		go func() {
+			defer close(doneHTTP)
+			srv.selfUpdate(rec, req)
+		}()
+		waitUntil(t, time.Second, "selfUpdate waiting on dream before cancel", func() bool {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			return sp.hubRestartWaiters > 0
+		})
+		cancelReq()
+		select {
+		case <-doneHTTP:
+		case <-time.After(time.Second):
+			t.Fatal("selfUpdate deadlocked after request context cancellation during dream wait")
+		}
+		if rec.Code != 409 {
+			t.Fatalf("canceled selfUpdate status = %d, want 409: %s", rec.Code, rec.Body.String())
+		}
+		sp.mu.Lock()
+		waiters := sp.hubRestartWaiters
+		updating := sp.hubUpdating
+		sp.mu.Unlock()
+		if waiters != 0 || updating {
+			t.Fatalf("leaked hub restart state after cancel: waiters=%d updating=%v", waiters, updating)
+		}
+		if !selfUpdateMu.TryLock() {
+			t.Fatal("selfUpdateMu remained locked after canceled selfUpdate")
+		}
+		selfUpdateMu.Unlock()
+	})
 }

@@ -241,7 +241,8 @@ type feishuFeedbackMsgMeta struct {
 
 // FeishuFeedbackReplyOptions controls optional behavior of ReplyFeedbackGroup.
 type FeishuFeedbackReplyOptions struct {
-	NoMention bool
+	NoMention  bool
+	BeforeSend func() error
 }
 
 // FeishuAdapter implements Integration, OutboundIntegration, and
@@ -818,7 +819,7 @@ func formatFeishuGroupFeedbackWithBin(bin, senderLabel, chatID, messageID, text,
 		fmt.Fprintf(&b, "\n消息 ID：%s", messageID)
 	}
 	if chatID != "" && messageID != "" {
-		fmt.Fprintf(&b, "\n[受控回群指引：私下用 `%s reply` 汇报结论、草稿与 --opt；仅经人类明确确认后，才可调用 `%s feishu reply --chat %s --reply-to %s --confirm \"…\"` 原地回群]", bin, bin, chatID, messageID)
+		fmt.Fprintf(&b, "\n[受控回群指引：私下用 `%s reply` 汇报结论、草稿与 --opt；仅经人类点选确认获得审批令牌后，才可调用 `%s feishu reply --chat %s --reply-to %s --confirm=<approval_token> \"…\"` 原地回群]", bin, bin, chatID, messageID)
 	}
 	fmt.Fprintf(&b, "\n反馈内容：\n%s", strings.TrimSpace(text))
 	if ctxBlock := strings.TrimSpace(groupCtx); ctxBlock != "" {
@@ -4231,6 +4232,11 @@ func (f *FeishuAdapter) ReplyFeedbackGroup(ctx context.Context, chatID, replyToM
 	contentStr, err := marshalJSONNoEscapeHTML(map[string]string{"text": outboundText})
 	if err != nil {
 		return OutboundReceipt{}, err
+	}
+	if opt.BeforeSend != nil {
+		if err := opt.BeforeSend(); err != nil {
+			return OutboundReceipt{}, err
+		}
 	}
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

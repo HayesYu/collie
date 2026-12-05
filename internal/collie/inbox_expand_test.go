@@ -33,11 +33,13 @@ assert.match(css, /\.inbox-toggle\[hidden\]\s*\{\s*display:\s*none;\s*\}/, "hidd
 assert.match(css, /\.inbox-toggle:focus-visible\s*\{[\s\S]*?outline:/, "inbox toggle must expose visible keyboard focus ring");
 assert.match(css, /@media \(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.inbox-toggle/, "inbox toggle must honor prefers-reduced-motion");
 
-// Mobile sidebar footer layout (#t7173): only + in header, status left + prefs gear right (44px) in footer.
+// Mobile sidebar footer layout (#t7173): clean header without global +, status left + prefs gear right (44px) in footer.
 const headBlock = html.match(/<header class="side-head">([\s\S]*?)<\/header>/);
 assert.ok(headBlock, "side-head must exist");
 assert.doesNotMatch(headBlock[1], /nav-prefs-mobile|href="#\/prefs"/, "mobile header must not duplicate prefs gear");
-assert.match(headBlock[1], /id="new-btn"/, "side-head keeps + button");
+assert.doesNotMatch(headBlock[1], /id="new-btn"/, "side-head drops global + button");
+assert.match(html, /id="recent-add-btn"/, "Strays group keeps subtle + trigger");
+assert.match(html, /id="shell-add-btn"/, "Terminals group keeps subtle + trigger");
 const footBlock = html.match(/<footer class="side-foot">([\s\S]*?)<\/footer>/);
 assert.ok(footBlock, "side-foot must exist");
 assert.match(footBlock[1], /id="nav-devices"/, "side-foot keeps device status link");

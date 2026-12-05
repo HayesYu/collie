@@ -119,6 +119,10 @@ type routerView struct {
 	// human chat turn; normal thinking copy rotates client-side. Never persisted
 	// to Entries or pushed to Feishu.
 	Activity string `json:"activity,omitempty"`
+	// SilentAck is an ephemeral signal broadcast for ~15s after a human chat
+	// turn settles cleanly without a Collie reply, letting live clients play
+	// the brief in-place "Noted" transition.
+	SilentAck *routerSilentAckState `json:"silent_ack,omitempty"`
 	// The model and effort it runs with ("" = the agent's own default), and
 	// whether the settings have changed since it started.
 	Model   string `json:"model,omitempty"`
@@ -136,6 +140,14 @@ type routerView struct {
 	PrimaryKind    string `json:"primary_kind,omitempty"`
 	PrimaryModel   string `json:"primary_model,omitempty"`
 }
+
+type routerSilentAckState struct {
+	Seq     uint64    `json:"seq"`
+	Entries []string  `json:"entries,omitempty"`
+	At      time.Time `json:"at"`
+}
+
+const routerSilentAckTTL = 15 * time.Second
 
 type superView struct {
 	Router  routerView `json:"router"`
@@ -378,6 +390,13 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	if retrying && v.Router.TurnKind == "chat" && !v.Router.Replied && !v.Router.Dreaming && !v.Router.Handover {
 		v.Router.Activity = routerActivityRetrying
 	}
+	if sp.routerSilentAck != nil && now.Sub(sp.routerSilentAck.At) <= routerSilentAckTTL && !v.Router.QueuedChat && v.Router.TurnKind != "chat" && !v.Router.Dreaming && !v.Router.Handover {
+		sa := *sp.routerSilentAck
+		if len(sp.routerSilentAck.Entries) > 0 {
+			sa.Entries = append([]string(nil), sp.routerSilentAck.Entries...)
+		}
+		v.Router.SilentAck = &sa
+	}
 	sp.mu.Unlock()
 	v.Router.QuotaKind = s.resolveRouterQuotaKind(activeRouterKind, effEngineOverrides)
 	if v.Router.ContextWindow <= 0 {
@@ -510,6 +529,124 @@ func (sp *Super) collieReplyAnswersChatTriggerLocked(
 		return false
 	}
 	return true
+}
+
+func (sp *Super) hasCollieReplySinceLocked(asked time.Time) bool {
+	if sp == nil || sp.st == nil || asked.IsZero() {
+		return false
+	}
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		e := sp.st.Entries[i]
+		if e == nil {
+			continue
+		}
+		if e.At.Before(asked) {
+			break
+		}
+		if isCollieChatReplyEntry(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// markSilentAckTriggersLocked finds unanswered human chat:main triggers from
+// the settled router turn, marks their corresponding user message or resolved
+// decision receipt entries with SilentAck=true (persisted via SQLite), and
+// returns the marked entry IDs. Background triggers (worker/timer/system/webhook)
+// are ignored so they never receive a silent-ack paw or UI flash.
+func (sp *Super) markSilentAckTriggersLocked(triggerIDs []string, asked time.Time, deliverAfter map[string]int64) []string {
+	if sp == nil || sp.st == nil || len(triggerIDs) == 0 {
+		return nil
+	}
+	entries := sp.st.Entries
+	entryIdx := make(map[string]int, len(entries))
+	for i, e := range entries {
+		if e != nil && e.ID != "" {
+			entryIdx[e.ID] = i
+		}
+	}
+	var chatTrigs []*Trigger
+	chatEntries := make(map[string]bool, len(triggerIDs))
+	seenTrig := make(map[string]bool, len(triggerIDs))
+	for _, tid := range triggerIDs {
+		if tid == "" || seenTrig[tid] {
+			continue
+		}
+		seenTrig[tid] = true
+		t := sp.findTriggerLocked(tid)
+		if t == nil || t.Source != "chat" || normalizeThreadID(t.Thread) != mainThread || t.Status == "ignored" || t.Status == "queued" {
+			continue
+		}
+		chatTrigs = append(chatTrigs, t)
+		if eid := chatTriggerEntryID(t); eid != "" {
+			chatEntries[eid] = true
+		}
+	}
+	if len(chatTrigs) == 0 {
+		return nil
+	}
+	var acked []string
+	seenAck := make(map[string]bool, len(chatTrigs))
+	markEntry := func(e *Entry) {
+		if e == nil || e.ID == "" || normalizeThreadID(e.Thread) != mainThread {
+			return
+		}
+		if !e.SilentAck {
+			e.SilentAck = true
+			sp.persistEntryMutationLocked(e)
+		}
+		if !seenAck[e.ID] {
+			seenAck[e.ID] = true
+			acked = append(acked, e.ID)
+		}
+	}
+	for _, t := range chatTrigs {
+		eid := chatTriggerEntryID(t)
+		ti := -1
+		var u *Entry
+		if eid != "" {
+			if idx, ok := entryIdx[eid]; ok {
+				ti = idx
+				u = entries[idx]
+			}
+		}
+		var afterNum int64
+		if deliverAfter != nil {
+			afterNum = deliverAfter[t.ID]
+		}
+		startIdx := 0
+		if ti >= 0 {
+			startIdx = ti + 1
+		}
+		answered := false
+		for ci := len(entries) - 1; ci >= startIdx; ci-- {
+			if sp.collieReplyAnswersChatTriggerLocked(entries[ci], ci, t, ti, u, eid, afterNum, asked, entryIdx, entries, chatEntries) {
+				answered = true
+				break
+			}
+		}
+		if answered {
+			continue
+		}
+		if u == nil && eid != "" {
+			u = sp.findEntryLocked(eid)
+		}
+		if u == nil || normalizeThreadID(u.Thread) != mainThread {
+			continue
+		}
+		if u.Role == "user" {
+			markEntry(u)
+			if u.InPlace && u.Re != nil && strings.TrimSpace(u.Re.Entry) != "" {
+				if card := sp.findEntryLocked(strings.TrimSpace(u.Re.Entry)); card != nil && card.Role == "collie" && card.Pick != nil && card.Pick.InPlace && (card.Pick.State == "picked" || card.Pick.State == "custom") {
+					markEntry(card)
+				}
+			}
+		} else if u.Role == "collie" && u.Pick != nil && (u.Pick.State == "picked" || u.Pick.State == "custom") {
+			markEntry(u)
+		}
+	}
+	return acked
 }
 
 func (sp *Super) routerChatTurnStateLocked(status string, retrying, hasQueuedChat bool, queuedChatEntries map[string]bool) (replied bool, turnKind string, pendingAckChat bool) {
@@ -2029,6 +2166,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	delete(sp.workerReadyAt, wk.Name)
 	delete(sp.workerSeenLive, wk.Name)
 	delete(sp.workerMissed, wk.Name)
+	sp.clearWorkerBlockedLocked(wk.Name)
 	if wkCopy.PaneID != "" {
 		sp.recordRecentlyClosedPaneLocked(wkCopy.PaneID, now)
 	}
@@ -2274,6 +2412,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		sp.cancelWorkerRetryLocked(cur.Name)
 		delete(sp.noAgent, cur.Name)
 		delete(sp.workerBgCheckAt, cur.Name)
+		sp.clearWorkerBlockedLocked(cur.Name)
 		for _, pid := range closedPanes {
 			sp.recordRecentlyClosedPaneLocked(pid, closeAt)
 		}
@@ -2786,6 +2925,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var resolvedSwitchIDs []string
 	var resolvedSwitchSummary string
 	var syncMgr *IntegrationManager
+	var wakeRouter bool
 	sp.mu.Lock()
 	if body.Settings != nil {
 		prev := sp.st.Settings
@@ -2890,12 +3030,16 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			effNext.RouterModel = fb.ToModel
 			effNext.RouterEffort = effectiveEffort(fb.ToKind, fb.ToModel, "")
 		}
-		if sp.routerLaunchLocked() == nil && !routerLaunchEqual(routerLaunchOf(effPrev), routerLaunchOf(effNext)) {
-			prevLaunch := routerLaunchOf(effPrev)
-			if run := sp.routerRunLocked(); run != nil {
-				prevLaunch.Model, prevLaunch.Effort = run[0], run[1]
+		if !routerLaunchEqual(routerLaunchOf(effPrev), routerLaunchOf(effNext)) {
+			sp.pendingHandoverRetryAfter = time.Time{}
+			wakeRouter = true
+			if sp.routerLaunchLocked() == nil {
+				prevLaunch := routerLaunchOf(effPrev)
+				if run := sp.routerRunLocked(); run != nil {
+					prevLaunch.Model, prevLaunch.Effort = run[0], run[1]
+				}
+				sp.setRouterLaunch(prevLaunch)
 			}
-			sp.setRouterLaunch(prevLaunch)
 		}
 		sp.st.Settings = ns
 	}
@@ -2920,6 +3064,9 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if err := sp.writeRouterFiles(); err != nil {
 			log.Printf("router files: %v", err)
 		}
+	}
+	if wakeRouter {
+		sp.wakeRouterLoop()
 	}
 	if syncMgr != nil && len(resolvedSwitchIDs) > 0 {
 		for _, rid := range resolvedSwitchIDs {

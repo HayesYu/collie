@@ -482,26 +482,27 @@ assert.deepEqual(dotStatusByHref(getEl("#live-list").innerHTML), {
   "w5:p1": "unread-done", "w3:p1": "starting", "w4:p1": "waiting", "claude-901": "blocked", "w2:p1": "working",
 });
 
-// Round 2: flip statuses completely + bump external updated + refresh topics + reverse input arrays
+// Round 2: flip statuses completely + bump external updated + refresh topics + reverse input arrays.
+// Note: Collie worker w3:p1 entering idle (read-done) retires promptly from #live-list/#rail-live, while active/unread-done/standalone rows keep strict creation-time order!
 const r2 = { "w2:p1": "done", "w3:p1": "idle", "w4:p1": "working", "w5:p1": "working" };
 T.setState({ ok: true, agents: makeAgents(r2, { "w2:p1": "finished!", "w5:p1": "streaming..." }).reverse(), shells: [], machines: [{ id: "", name: "devbox", local: true, online: true }] });
 T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: makeWorkers(r2).reverse() });
 T.setExt(makeExt("working", 99));
 T.renderSide();
 
-assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), wantLiveOrder, "status & output transitions must NEVER reorder #live-list");
-assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveOrder, "status & output transitions must NEVER reorder #rail-live");
-assert.equal(getEl("#live-count").textContent, "3/5 在跑");
+const wantLiveWithoutW3 = ["w5:p1", "w4:p1", "claude-901", "w2:p1"];
+assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), wantLiveWithoutW3, "active/unread rows keep creation order while read-done worker w3:p1 retires from #live-list");
+assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveWithoutW3, "active/unread rows keep creation order in #rail-live while read-done worker retires");
+assert.equal(getEl("#live-count").textContent, "3/4 在跑");
 assert.deepEqual(dotStatusByHref(getEl("#live-list").innerHTML), {
-  "w5:p1": "working", "w3:p1": "read-done", "w4:p1": "working", "claude-901": "working", "w2:p1": "unread-done",
-}, "status dots must reflect latest statuses in place (fresh done uses unread-done; idle aligns with read-done)");
+  "w5:p1": "working", "w4:p1": "working", "claude-901": "working", "w2:p1": "unread-done",
+}, "status dots must reflect latest statuses in place");
 
 // Round 3: herdr pane transitions working -> blocked -> working (Plan A):
 // blocked panes are pinned to the TOP of #live-list (among themselves kept in
 // created_at DESC order: w4 before w2) with the restrained amber is-blocked row
-// + 等你确认 cue; the stream below keeps its exact creation-time slots; the
-// 54px #rail-live keeps the full merged creation order with zero icon jump;
-// unblocking restores every pane to its exact original slot in #live-list.
+// + 等你确认 cue; idle/read-done worker w3:p1 stays retired; unblocking restores
+// every remaining pane to its exact original slot.
 const r3 = { "w2:p1": "blocked", "w3:p1": "idle", "w4:p1": "blocked", "w5:p1": "done" };
 T.setState({ ok: true, agents: makeAgents(r3), shells: [], machines: [{ id: "", name: "devbox", local: true, online: true }] });
 T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: makeWorkers(r3) });
@@ -509,7 +510,7 @@ T.setExt(makeExt("working", 105));
 T.renderSide();
 
 const live3Html = getEl("#live-list").innerHTML;
-assert.deepEqual(hrefIds(live3Html), ["w4:p1", "w2:p1", "w5:p1", "w3:p1", "claude-901"], "Plan A pins blocked rows (created_at DESC among themselves) above the stable stream order");
+assert.deepEqual(hrefIds(live3Html), ["w4:p1", "w2:p1", "w5:p1", "claude-901"], "Plan A pins blocked rows (created_at DESC among themselves) above the stable stream order");
 for (const pane of ["w4:p1", "w2:p1"]) {
   const enc = pane.replace(":", "%3A");
   const row = live3Html.match(new RegExp("<li[^>]*>(?:(?!</li>)[\\s\\S])*" + enc + "(?:(?!</li>)[\\s\\S])*</li>"))?.[0] || "";
@@ -520,16 +521,17 @@ for (const pane of ["w4:p1", "w2:p1"]) {
 }
 const w5Row3 = live3Html.match(/<li[^>]*>(?:(?!<\/li>)[\s\S])*w5%3Ap1(?:(?!<\/li>)[\s\S])*<\/li>/)?.[0] || "";
 assert.ok(/<a class="item[^"]*\bis-unread\b"/.test(w5Row3) && w5Row3.includes("unread-done") && w5Row3.includes("刚完工"), "fresh done w5 row is unread-done with 刚完工 cue: " + w5Row3);
-assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveOrder, "#rail-live must NOT jump icons when agents toggle blocked");
+assert.deepEqual(hrefIds(getEl("#rail-live").innerHTML), wantLiveWithoutW3, "#rail-live must NOT jump icons when agents toggle blocked");
 assert.equal(dotStatusByHref(getEl("#rail-live").innerHTML)["w4:p1"], "blocked", "#rail-live shows blocked dot in place");
 assert.equal(getEl("#attention").innerHTML, "", "legacy #attention container is no longer rendered");
 
-// Unblock w4:p1 & w2:p1 -> return to exact original slots in #live-list.
+// Unblock w4:p1 (standalone) & w3:p1 becomes working again; idle worker w2:p1 retires cleanly.
 const r4 = { "w2:p1": "idle", "w3:p1": "working", "w4:p1": "done", "w5:p1": "working" };
 T.setState({ ok: true, agents: makeAgents(r4), shells: [], machines: [{ id: "", name: "devbox", local: true, online: true }] });
 T.setSup({ router: { status: "idle", alive: true }, entries: [], workers: makeWorkers(r4) });
 T.renderSide();
-assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), wantLiveOrder, "unblocked agents return to exact creation-time slots");
+const wantLiveR4 = ["w5:p1", "w3:p1", "w4:p1", "claude-901"];
+assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), wantLiveR4, "unblocked/working agents return to exact creation-time slots while idle worker w2:p1 retires");
 
 // 2) Newly dispatched worker lands at index 0 without disturbing existing items.
 const withNew = [
@@ -538,7 +540,7 @@ const withNew = [
 ];
 T.setState({ ok: true, agents: withNew, shells: [], machines: [{ id: "", name: "devbox", local: true, online: true }] });
 T.renderSide();
-assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), ["w9:p1", ...wantLiveOrder], "newly spawned worker inserts cleanly at top");
+assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), ["w9:p1", ...wantLiveR4], "newly spawned worker inserts cleanly at top");
 
 // 3) Identical creation timestamps break ties deterministically with natural numeric key order regardless of input permutation.
 const tied = [

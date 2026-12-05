@@ -240,6 +240,9 @@ type Entry struct {
 	// Downvoted records lightweight negative feedback on a Collie reply;
 	// purely a zero-token UI/memory signal that never wakes the router or creates triggers.
 	Downvoted bool `json:"downvoted,omitempty"`
+	// SilentAck marks a human message or resolved option receipt that Collie
+	// processed and chose to absorb silently without sending a visible reply.
+	SilentAck bool `json:"silent_ack,omitempty"`
 	// Optional external origin badge shown on messages pushed by external
 	// sidecars, plugins, bridges, or webhooks (e.g. "Bridge · #ops").
 	SourceLabel string `json:"source_label,omitempty"`

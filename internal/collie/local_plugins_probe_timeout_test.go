@@ -629,3 +629,479 @@ func TestIntegrationsErrorStylesUseSemanticDangerNotAccent(t *testing.T) {
 		t.Fatal("00-tokens-layout.css missing semantic red --danger / --danger-soft root definitions")
 	}
 }
+
+func TestLocalPluginSelfHealBackoffAndRecovery(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	collieDir := filepath.Join(home, ".collie")
+	createMinimalTestPlugin(t, collieDir, "alpha")
+
+	var onChangeCount atomic.Int32
+	mgr := newLocalPluginManager(collieDir, home, nil, nil, func() {
+		onChangeCount.Add(1)
+	})
+	mgr.selfHealSchedule = []time.Duration{25 * time.Millisecond, 70 * time.Millisecond, 120 * time.Millisecond}
+	mgr.selfHealJitter = 0
+	t.Cleanup(func() { mgr.Stop(2 * time.Second) })
+
+	var (
+		mu    sync.Mutex
+		times []time.Time
+		calls atomic.Int32
+	)
+	recovered := make(chan struct{})
+	mgr.runProbeFn = func(_ context.Context, _ *discoveredLocalPlugin) cachedPluginProbe {
+		n := calls.Add(1)
+		mu.Lock()
+		times = append(times, time.Now())
+		mu.Unlock()
+		if n <= 3 {
+			return cachedPluginProbe{
+				state:    "error",
+				rawState: "error",
+				enabled:  true,
+				summary:  "command timed out after 5s",
+				errMsg:   "command timed out after 5s",
+				timedOut: true,
+			}
+		}
+		select {
+		case <-recovered:
+		default:
+			close(recovered)
+		}
+		return cachedPluginProbe{
+			state:    "connected",
+			rawState: "running",
+			enabled:  true,
+			summary:  "healed-v1",
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.StartWarmup(ctx)
+
+	select {
+	case <-recovered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for plugin self-heal recovery (calls=%d)", calls.Load())
+	}
+
+	// Wait for cache & summary update to settle.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r := mgr.List(context.Background(), false)
+		sum := mgr.Summary()
+		mgr.mu.Lock()
+		activeHeal := mgr.selfHeals["alpha"]
+		mgr.mu.Unlock()
+		if len(r.Plugins) == 1 && r.Plugins[0].State == "connected" && r.Plugins[0].Summary == "healed-v1" &&
+			sum.Running == 1 && sum.Error == 0 && activeHeal == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	r := mgr.List(context.Background(), false)
+	if len(r.Plugins) != 1 || r.Plugins[0].State != "connected" || r.Plugins[0].Summary != "healed-v1" {
+		t.Fatalf("after self-heal List = %+v, want connected/healed-v1", r)
+	}
+	if sum := mgr.Summary(); sum.Running != 1 || sum.Error != 0 {
+		t.Fatalf("Summary after self-heal = %+v, want Running=1 Error=0", sum)
+	}
+	if onChangeCount.Load() < 2 {
+		t.Fatalf("expected onChange notifications for error and recovery, got %d", onChangeCount.Load())
+	}
+
+	// Verify backoff cleared: no additional background self-heal probes should fire.
+	callsAtRecovery := calls.Load()
+	time.Sleep(180 * time.Millisecond)
+	if got := calls.Load(); got != callsAtRecovery {
+		t.Fatalf("expected no extra probes after recovery; before=%d after=%d", callsAtRecovery, got)
+	}
+
+	// Verify backoff intervals increased (attempt 1 gap > attempt 0 gap).
+	mu.Lock()
+	ts := append([]time.Time(nil), times...)
+	mu.Unlock()
+	if len(ts) < 4 {
+		t.Fatalf("expected 4 probe calls (1 warmup + 3 self-heal), got %d", len(ts))
+	}
+	gap0 := ts[1].Sub(ts[0])
+	gap1 := ts[2].Sub(ts[1])
+	gap2 := ts[3].Sub(ts[2])
+	if gap1 <= gap0 || gap2 <= gap1 {
+		t.Fatalf("expected increasing self-heal backoff gaps: gap0=%v gap1=%v gap2=%v", gap0, gap1, gap2)
+	}
+}
+
+func TestLocalPluginSelfHealStaggerAndSWRConcurrencyCap(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	collieDir := filepath.Join(home, ".collie")
+	ids := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"}
+	for _, id := range ids {
+		createMinimalTestPlugin(t, collieDir, id)
+	}
+
+	mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+	mgr.probeTTL = 30 * time.Millisecond
+	t.Cleanup(func() { mgr.Stop(2 * time.Second) })
+
+	// 1) Deterministic stagger spreads sibling plugins across [base, base*(1+jitter)].
+	seenDelays := map[time.Duration]bool{}
+	base := defaultLocalPluginSelfHealSchedule[0]
+	maxAllowed := base + time.Duration(float64(base)*mgr.selfHealJitter)
+	for _, id := range ids {
+		d := mgr.nextSelfHealDelay(id, 0)
+		if d < base || d > maxAllowed {
+			t.Fatalf("stagger delay for %s = %v, want in [%v, %v]", id, d, base, maxAllowed)
+		}
+		seenDelays[d] = true
+	}
+	if len(seenDelays) < 3 {
+		t.Fatalf("expected distinct staggered delays across plugins, got only %d distinct values", len(seenDelays))
+	}
+
+	// 2) Background SWR probes must respect localPluginSWRProbeConcurrency (<= 2)
+	// even when all 6 plugins expire simultaneously.
+	var (
+		phase        atomic.Int32
+		inFlight     atomic.Int32
+		peakSWR      atomic.Int32
+		swrCompleted atomic.Int32
+	)
+	mgr.runProbeFn = func(ctx context.Context, it *discoveredLocalPlugin) cachedPluginProbe {
+		if phase.Load() == 0 {
+			return cachedPluginProbe{state: "connected", rawState: "running", enabled: true, summary: "init-" + it.id}
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := peakSWR.Load()
+			if cur <= prev || peakSWR.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		// Verify timeout budget was NOT eroded while waiting in swrProbeSem.
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 4*time.Second {
+			t.Errorf("SWR probe %s deadline eroded while queued: remaining=%v", it.id, time.Until(dl))
+		}
+		time.Sleep(45 * time.Millisecond)
+		inFlight.Add(-1)
+		swrCompleted.Add(1)
+		return cachedPluginProbe{state: "connected", rawState: "running", enabled: true, summary: "swr-" + it.id}
+	}
+
+	// Seed healthy cache via initial cold List.
+	r0 := mgr.List(context.Background(), false)
+	if len(r0.Plugins) != len(ids) {
+		t.Fatalf("initial List count = %d, want %d", len(r0.Plugins), len(ids))
+	}
+
+	// Expire cache and trigger simultaneous SWR refreshes for all 6 plugins.
+	time.Sleep(45 * time.Millisecond)
+	phase.Store(1)
+	_ = mgr.List(context.Background(), false)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if int(swrCompleted.Load()) >= len(ids) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := int(swrCompleted.Load()); got != len(ids) {
+		t.Fatalf("SWR completed = %d, want %d", got, len(ids))
+	}
+	if peak := int(peakSWR.Load()); peak > localPluginSWRProbeConcurrency || peak < 1 {
+		t.Fatalf("peak concurrent background SWR probes = %d, want in [1, %d]", peak, localPluginSWRProbeConcurrency)
+	}
+}
+
+func TestLocalPluginSelfHealManualCheckClearsAndResetsBackoff(t *testing.T) {
+	t.Parallel()
+
+	t.Run("manual_check_recovers_and_cancels_self_heal", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		collieDir := filepath.Join(home, ".collie")
+		createMinimalTestPlugin(t, collieDir, "alpha")
+
+		mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+		mgr.selfHealSchedule = []time.Duration{10 * time.Second}
+		mgr.selfHealJitter = 0
+		t.Cleanup(func() { mgr.Stop(2 * time.Second) })
+
+		var healthy atomic.Bool
+		mgr.runProbeFn = func(_ context.Context, _ *discoveredLocalPlugin) cachedPluginProbe {
+			if !healthy.Load() {
+				return cachedPluginProbe{
+					state:    "error",
+					rawState: "error",
+					enabled:  true,
+					summary:  "command timed out after 5s",
+					errMsg:   "command timed out after 5s",
+					timedOut: true,
+				}
+			}
+			return cachedPluginProbe{state: "connected", rawState: "running", enabled: true, summary: "manual-ok"}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.StartWarmup(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mgr.mu.Lock()
+			hasHeal := mgr.selfHeals["alpha"] != nil
+			mgr.mu.Unlock()
+			if hasHeal {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		mgr.mu.Lock()
+		if mgr.selfHeals["alpha"] == nil {
+			mgr.mu.Unlock()
+			t.Fatal("expected active self-heal goroutine after warmup timeout")
+		}
+		mgr.mu.Unlock()
+
+		healthy.Store(true)
+		view, _, err := mgr.Action(context.Background(), "alpha", "check")
+		if err != nil {
+			t.Fatalf("Action(check) error = %v", err)
+		}
+		if view.State != "connected" || view.Summary != "manual-ok" {
+			t.Fatalf("Action(check) view = %+v, want connected/manual-ok", view)
+		}
+		mgr.mu.Lock()
+		remainingHeal := mgr.selfHeals["alpha"]
+		mgr.mu.Unlock()
+		if remainingHeal != nil {
+			t.Fatal("expected manual check recovery to clear active self-heal")
+		}
+	})
+
+	t.Run("manual_check_resets_long_backoff_to_first_step", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		collieDir := filepath.Join(home, ".collie")
+		createMinimalTestPlugin(t, collieDir, "beta")
+
+		mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+		mgr.probeRetryBackoff = 5 * time.Millisecond
+		mgr.selfHealSchedule = []time.Duration{25 * time.Millisecond, 10 * time.Second}
+		mgr.selfHealJitter = 0
+		t.Cleanup(func() { mgr.Stop(2 * time.Second) })
+
+		var calls atomic.Int32
+		var healAfterManual atomic.Bool
+		recovered := make(chan struct{})
+		mgr.runProbeFn = func(_ context.Context, _ *discoveredLocalPlugin) cachedPluginProbe {
+			n := calls.Add(1)
+			if healAfterManual.Load() && n >= 5 {
+				select {
+				case <-recovered:
+				default:
+					close(recovered)
+				}
+				return cachedPluginProbe{state: "connected", rawState: "running", enabled: true, summary: "fast-reset-ok"}
+			}
+			return cachedPluginProbe{
+				state:    "error",
+				rawState: "error",
+				enabled:  true,
+				summary:  "command timed out after 5s",
+				errMsg:   "command timed out after 5s",
+				timedOut: true,
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.StartWarmup(ctx)
+
+		// Wait until call 1 (warmup) + call 2 (self-heal attempt 0 = 25ms) complete so
+		// self-heal is now sleeping on attempt 1 (10s).
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && calls.Load() < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if calls.Load() < 2 {
+			t.Fatalf("expected warmup + attempt 0 before manual check, got calls=%d", calls.Load())
+		}
+
+		// Manual check still times out (calls 3 & 4 due to single forced fast retry),
+		// but must reset self-heal back to step 0 (25ms) rather than sleeping 10s.
+		healAfterManual.Store(true)
+		start := time.Now()
+		_, _, err := mgr.Action(context.Background(), "beta", "check")
+		if err != nil {
+			t.Fatalf("Action(check) error = %v", err)
+		}
+		select {
+		case <-recovered:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatalf("self-heal did not reset backoff to 25ms after manual check (elapsed=%v, calls=%d)", time.Since(start), calls.Load())
+		}
+	})
+}
+
+func TestLocalPluginSelfHealMaxAttemptsAndExplicitErrorIgnored(t *testing.T) {
+	t.Parallel()
+
+	t.Run("max_attempts_stops_storm", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		collieDir := filepath.Join(home, ".collie")
+		createMinimalTestPlugin(t, collieDir, "stuck")
+
+		mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+		mgr.selfHealSchedule = []time.Duration{15 * time.Millisecond}
+		mgr.selfHealJitter = 0
+		mgr.selfHealMaxAttempts = 3
+		t.Cleanup(func() { mgr.Stop(2 * time.Second) })
+
+		var calls atomic.Int32
+		mgr.runProbeFn = func(_ context.Context, _ *discoveredLocalPlugin) cachedPluginProbe {
+			calls.Add(1)
+			return cachedPluginProbe{
+				state:    "error",
+				rawState: "error",
+				enabled:  true,
+				summary:  "command timed out after 5s",
+				errMsg:   "command timed out after 5s",
+				timedOut: true,
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.StartWarmup(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mgr.mu.Lock()
+			active := mgr.selfHeals["stuck"] != nil
+			mgr.mu.Unlock()
+			if calls.Load() >= 4 && !active {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("calls = %d, want 4 (1 warmup + 3 max self-heal attempts)", got)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("self-heal continued past max attempts: calls=%d, want 4", got)
+		}
+	})
+
+	t.Run("explicit_business_error_not_self_healed", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		collieDir := filepath.Join(home, ".collie")
+		createMinimalTestPlugin(t, collieDir, "bizerr")
+
+		mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+		mgr.selfHealSchedule = []time.Duration{15 * time.Millisecond}
+		mgr.selfHealJitter = 0
+		t.Cleanup(func() { mgr.Stop(2 * time.Second) })
+
+		var calls atomic.Int32
+		mgr.runProbeFn = func(_ context.Context, _ *discoveredLocalPlugin) cachedPluginProbe {
+			calls.Add(1)
+			return cachedPluginProbe{
+				state:              "error",
+				rawState:           "error",
+				enabled:            true,
+				summary:            "invalid credentials",
+				errMsg:             "invalid credentials",
+				timedOut:           false,
+				hasExplicitErrJSON: true,
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.StartWarmup(ctx)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && calls.Load() < 1 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("explicit business error triggered %d calls, want 1", got)
+		}
+		mgr.mu.Lock()
+		active := mgr.selfHeals["bizerr"] != nil
+		mgr.mu.Unlock()
+		if active {
+			t.Fatal("explicit business error must not schedule self-heal")
+		}
+	})
+}
+
+func TestLocalPluginSelfHealCancelStopsCleanly(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	collieDir := filepath.Join(home, ".collie")
+	for _, id := range []string{"p1", "p2", "p3", "p4"} {
+		createMinimalTestPlugin(t, collieDir, id)
+	}
+
+	mgr := newLocalPluginManager(collieDir, home, nil, nil, nil)
+	mgr.selfHealSchedule = []time.Duration{10 * time.Second}
+	mgr.selfHealJitter = 0
+
+	mgr.runProbeFn = func(_ context.Context, _ *discoveredLocalPlugin) cachedPluginProbe {
+		return cachedPluginProbe{
+			state:    "error",
+			rawState: "error",
+			enabled:  true,
+			summary:  "command timed out after 5s",
+			errMsg:   "command timed out after 5s",
+			timedOut: true,
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.StartWarmup(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		n := len(mgr.selfHeals)
+		mgr.mu.Unlock()
+		if n == 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mgr.mu.Lock()
+	activeBefore := len(mgr.selfHeals)
+	mgr.mu.Unlock()
+	if activeBefore != 4 {
+		cancel()
+		mgr.Stop(time.Second)
+		t.Fatalf("expected 4 active self-heal goroutines, got %d", activeBefore)
+	}
+
+	stopStart := time.Now()
+	cancel()
+	mgr.Stop(time.Second)
+	if elapsed := time.Since(stopStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop took %v waiting on canceled self-heal goroutines (want <500ms)", elapsed)
+	}
+	mgr.mu.Lock()
+	activeAfter := len(mgr.selfHeals)
+	mgr.mu.Unlock()
+	if activeAfter != 0 {
+		t.Fatalf("expected 0 active self-heal goroutines after Stop, got %d", activeAfter)
+	}
+}

@@ -47,15 +47,46 @@ assert.ok(appSrc.indexOf("<img src=\"/icon.svg\" alt=\"\">") !== -1, "avatar img
 
 // 2) Static CSS contracts: same-run cont rhythm is wider than a paragraph and
 //    gets a restrained theme-adaptive hairline; the row itself stays frameless.
-assert.ok(cssSrc.indexOf(".thread > .say.cont { margin-top: calc(22px - var(--thread-gap)); }") !== -1, "cont boundary rhythm must be 22px effective");
+assert.ok(cssSrc.indexOf(".thread > .say.cont { margin-top: calc(20px - var(--thread-gap)); }") !== -1, "cont boundary rhythm must be 20px effective");
+assert.ok(cssSrc.indexOf(".thread > .say.cont { margin-top: calc(22px - var(--thread-gap)); }") === -1, "old 22px cont rhythm must be gone");
 assert.ok(cssSrc.indexOf(".thread > .say.cont { margin-top: calc(10px - var(--thread-gap)); }") === -1, "old 10px cont rhythm must be gone");
 assert.ok(cssSrc.indexOf("#v-collie .thread > .say.cont::after {") !== -1, "cont hairline rule missing");
 const hairIdx = cssSrc.indexOf("#v-collie .thread > .say.cont::after {");
 const hairBlock = cssSrc.slice(hairIdx, cssSrc.indexOf("}", hairIdx));
-assert.ok(hairBlock.indexOf("top: -11px;") !== -1, "hairline must sit at the midpoint of the 22px rhythm");
+assert.ok(hairBlock.indexOf("top: -10px;") !== -1, "hairline must sit at the midpoint of the 20px rhythm");
 assert.ok(hairBlock.indexOf("left: calc(var(--say-av, 26px) + var(--say-gap, 12px));") !== -1, "hairline must align to the message column");
-assert.ok(hairBlock.indexOf("color-mix(in srgb, var(--line-2) 60%, var(--bg))") !== -1, "hairline must use a theme-adaptive restrained mix");
+assert.ok(hairBlock.indexOf("color-mix(in srgb, var(--line-2) 72%, var(--bg))") !== -1, "hairline must use a theme-adaptive restrained mix");
 assert.ok(hairBlock.indexOf("pointer-events: none;") !== -1, "hairline must not intercept pointer events");
+
+// 2a) Spacing calibration: consecutive human bubbles compress inside one burst,
+//     and the time separator keeps 10px below its line on desktop and mobile.
+assert.ok(cssSrc.indexOf("#super-thread > .mine + .mine { margin-top: calc(12px - var(--thread-gap)); }") !== -1, "consecutive .mine bubbles must compress to a 12px effective gap");
+assert.ok(cssSrc.indexOf(".thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 calc(10px - var(--thread-gap)); }") !== -1, "time separator must keep 10px below its line (desktop and mobile)");
+assert.ok(cssSrc.indexOf(".thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 6px; }") === -1, "old 6px time-sep bottom margin (34px effective) must be gone");
+
+// 2b) Silent-ack tail: the paw row collapses its box smoothly instead of being
+//     hard-hidden in one frame (runtime timing lives in silent_ack_test.go).
+const collapseSel = ".working-row.say.is-ack-collapsing {";
+assert.ok(cssSrc.indexOf(collapseSel) !== -1, "silent-ack collapse rule missing");
+const collapseBlock = cssSrc.slice(cssSrc.indexOf(collapseSel), cssSrc.indexOf("}", cssSrc.indexOf(collapseSel)));
+assert.ok(/height:\s*var\(--ack-collapse-h, auto\)/.test(collapseBlock), "collapse must start from the measured row height");
+assert.ok(/overflow:\s*hidden/.test(collapseBlock), "collapse must clip the row while it shrinks");
+for (const prop of ["height 200ms ease", "padding-top 200ms ease", "padding-bottom 200ms ease", "margin-top 200ms ease"]) {
+  assert.ok(collapseBlock.indexOf(prop) !== -1, "collapse must transition " + prop);
+}
+const collapseEndSel = ".working-row.say.is-ack-collapsing.is-ack-collapsed {";
+assert.ok(cssSrc.indexOf(collapseEndSel) !== -1, "collapse target rule missing");
+const collapseEndBlock = cssSrc.slice(cssSrc.indexOf(collapseEndSel), cssSrc.indexOf("}", cssSrc.indexOf(collapseEndSel)));
+for (const prop of ["height: 0;", "padding-top: 0;", "padding-bottom: 0;", "margin-top: 0;"]) {
+  assert.ok(collapseEndBlock.indexOf(prop) !== -1, "collapse target must zero " + prop);
+}
+assert.ok(appSrc.indexOf("const SUPER_SILENT_ACK_COLLAPSE_MS = 200;") !== -1, "collapse duration constant must be 200ms");
+assert.ok(appSrc.indexOf('wk.classList?.add("is-ack-collapsing");') !== -1, "leave timer must arm the smooth collapse");
+assert.ok(appSrc.indexOf('wk.classList?.add("is-ack-collapsed");') !== -1, "leave timer must arm the collapse target");
+assert.ok(
+  !/wk\.classList\?\.remove\("is-ack-leaving", "is-ack-flash"\);\s*wk\.querySelector\?\.\("\.ack-paw"\)\?\.remove\?\.\(\);\s*wk\.hidden = true;/.test(appSrc),
+  "silent-ack leave must no longer hard-hide the row in one frame",
+);
 const cssNoComments = cssSrc.replace(/\/\*[\s\S]*?\*\//g, "");
 const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
 let rm;

@@ -765,9 +765,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .side-full { display: flex !important; }
   .brand-toggle .bt-ico { display: none; }
 }
-@media (min-width: 1001px) {
-  .app:not(.side-collapsed) #v-collie #crew { display: none; }
-}
+#crew { display: none !important; }
 @media (min-width: 761px) and (max-width: 1000px) {
   .app, .app.side-collapsed, .app.is-side-opening {
     --side-w: 54px;
@@ -775,8 +773,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   }
   .app > .side { grid-column: 1; grid-row: 1; position: relative; z-index: auto; overflow: visible; box-shadow: none; }
   .app > .main { grid-column: 2; grid-row: 1; }
-  .app:not(.side-collapsed) #v-collie #crew { display: flex; }
-  .app:not(.side-collapsed) #v-collie #crew:empty { display: none; }
   .app > .side .side-rail,
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-rail,
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-full { display: flex; }

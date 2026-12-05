@@ -78,22 +78,7 @@
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
-    const closeWorker = isRealAgent && !v.hub ? findWorkerForAgent(v) : null;
-    const isManagedClose = !!(closeWorker && !closeWorker.ended && !v.hub);
-    const canClose = !!(isRealAgent && v.pane_id && (isManagedClose || v.workspace_id));
-    const closeWorkerName = isManagedClose ? closeWorker.name : "";
-    const closeWsId = v.workspace_id || "";
-    const closeTip = canClose
-      ? (isManagedClose
-        ? tx("side.stopWorkerTip", "停止任务并关闭会话")
-        : tx("side.closeSessionTip", "关闭会话（结束后台进程）"))
-      : "";
-    const closeAria = canClose
-      ? (isManagedClose
-        ? tx("side.stopWorkerAria", "停止任务并关闭 {label}", { label })
-        : tx("side.closeSessionAria", "关闭会话 {label}", { label }))
-      : "";
-    const itemCls = `item${sumText || lastErr || todoInfo ? " has-sum" : ""}${linked ? " has-th" : ""}${canClose ? " has-close" : ""}${herdCls}`;
+    const itemCls = `item${sumText || lastErr || todoInfo ? " has-sum" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
@@ -105,17 +90,7 @@
       <span class="glyph">${glyphHtml}</span>
       <span class="body"><div class="name">${nameInner}</div>${line2Html}</span>
       <span class="${dotCls}" title="${esc(statusTitle)}" aria-hidden="true"></span></a>`;
-    const thTip = linked ? (linked.title ? tx("side.openLinkedThread", "打开关联话题：{title}", { title: linked.title }) : tx("side.openLinkedThreadDefault", "打开关联话题抽屉")) : "";
-    const thAria = linked ? (linked.title ? tx("side.openLinkedThreadAria", "打开 {label} 关联的话题抽屉：{title}", { label, title: linked.title }) : tx("side.openLinkedThreadAriaDefault", "打开 {label} 关联的话题抽屉", { label })) : "";
-    const thBtnHtml = linked
-      ? `<button type="button" class="item-th-btn" data-agent-thread="${esc(linked.rootId)}" data-agent-focus="${esc(linked.focusId)}" aria-expanded="false" title="${esc(thTip)}" aria-label="${esc(thAria)}">${ICON_TOPIC}</button>`
-      : "";
-    const closeBtnHtml = canClose
-      ? `<button type="button" class="item-close-btn" data-side-close-pane="${esc(v.pane_id)}"${closeWorkerName ? ` data-side-close-worker="${esc(closeWorkerName)}"` : ""}${closeWsId ? ` data-side-close-ws="${esc(closeWsId)}"` : ""} title="${esc(closeTip)}" aria-label="${esc(closeAria)}">${ICON_SIDE_CLOSE}</button>`
-      : "";
-    const html = !(linked || canClose)
-      ? `<li>${card}</li>`
-      : `<li class="item-wrap">${card}${thBtnHtml}${closeBtnHtml}</li>`;
+    const html = `<li>${card}</li>`;
     return {
       key: "p:" + (v.pane_id || v.name || ""),
       sig: html,
@@ -128,8 +103,8 @@
         subCls, subText, subTitle,
         status: effStatus || "", statusTitle,
         dotCls, subHtml, glyphHtml,
-        linked, thTip, thAria,
-        canClose, closeWorkerName, closeWsId, closeTip, closeAria,
+        linked: null, thTip: "", thAria: "",
+        canClose: false, closeWorkerName: "", closeWsId: "", closeTip: "", closeAria: "",
       },
     };
   }
@@ -365,9 +340,9 @@
     const multi = machines.length > 1;
 
     renderSessions(wtMap, allEntries);
-    patchKeyedList($("#shells"), state.shells.map((s) => itemSpec(s, wtMap, allEntries)), 1);
-    setText($("#shell-count"), state.shells.length || "");
-    $("#shell-group").hidden = state.shells.length === 0;
+    patchKeyedList($("#shells"), (state.shells || []).map((s) => itemSpec(s, wtMap, allEntries)), 1);
+    setText($("#shell-count"), (state.shells || []).length || "");
+    $("#shell-group").hidden = false;
 
     const online = machines.filter((m) => m.local ? state.ok : m.online).length;
     setConnDotState(online > 0);
@@ -1311,7 +1286,7 @@
     const wasExistingIdx = typeof history.state?.collieIdx === "number";
     syncHistoryIndex();
     let h = location.hash;
-    let next = null, id = null, autoHashTab = "";
+    let next = null, id = null, autoHashTab = "", prefsHashTab = "";
     if (h.startsWith("#/w/")) {
       const wName = decodeURIComponent(h.slice(4)).trim();
       const livePane = wName ? paneOf(wName) : "";
@@ -1329,7 +1304,7 @@
     else if (h === "#/collie") next = "collie";
     else if (h === "#/auto" || h.startsWith("#/auto?")) { next = "auto"; autoHashTab = parseAutoHashTab(h); }
     else if (h === "#/devices") next = "devices";
-    else if (h === "#/prefs") next = "prefs";
+    else if (h === "#/prefs" || h.startsWith("#/prefs?")) { next = "prefs"; prefsHashTab = typeof parsePrefsHashTab === "function" ? parsePrefsHashTab(h) : ""; }
     else if (!narrow()) {
       // Desktop has no empty home: reopen where you were on fresh launch, else Collie.
       let dest = "#/collie";
@@ -1343,13 +1318,15 @@
       if (h.startsWith("#/p/")) { next = "pane"; id = decodeURIComponent(h.slice(4)); }
       else next = h.slice(2);
     }
-    if (next && next !== "file") store.set("last", next === "auto" ? "#/auto" : h);
+    if (next && next !== "file") store.set("last", next === "auto" ? "#/auto" : next === "prefs" ? "#/prefs" : h);
     if (next === view && id === (next === "ext" ? extCur : current)) {
       if (next === "auto" && autoHashTab && autoHashTab !== autoTab) {
         if (performance.now() >= programmaticScrollUntil) captureViewScroll("auto", null, navCur);
         autoTab = autoHashTab;
         store.set("autoTab", autoTab);
         openAuto(scrollByRoute.get("auto:" + autoTab) || null);
+      } else if (next === "prefs" && prefsHashTab && typeof setPrefsTab === "function") {
+        setPrefsTab(prefsHashTab);
       } else if (next === "collie" && pendingOpenWorker) {
         const wantWorker = pendingOpenWorker;
         pendingOpenWorker = null;
@@ -1417,6 +1394,10 @@
     if (next === "auto" && autoHashTab) {
       autoTab = autoHashTab;
       store.set("autoTab", autoTab);
+    }
+    if (next === "prefs" && prefsHashTab && typeof prefsTab !== "undefined") {
+      prefsTab = prefsHashTab;
+      store.set("prefsTab", prefsTab);
     }
     const nextKey = routeKeyFor(next, id);
     const byIdx = wasExistingIdx ? scrollByIdx.get(navCur) : null;
@@ -1518,7 +1499,7 @@
     if (!cachePreAuth) {
       if (next === "auto") openAuto(saved);
       if (next === "devices") openDevices(saved);
-      if (next === "prefs") renderPrefs(saved);
+      if (next === "prefs") (typeof openPrefs === "function" ? openPrefs(saved) : renderPrefs(saved));
       if (next === "file") openWideFile(id, saved);
       if (next === "ext") openExt(id, saved);
       if (next === "pane") {

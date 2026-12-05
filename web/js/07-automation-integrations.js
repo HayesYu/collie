@@ -142,12 +142,15 @@
     });
   }
 
-  // Clicking 自动化 while integrations or local plugins have errors jumps straight to 接入.
+  // Clicking 自动化 while integrations or local plugins have errors jumps straight to 接入,
+  // and keeps visible Automation focused on its 3 pure tabs (memory · timers · integrations).
   const jumpAutoIntegrationsOnErr = () => {
     if (((sup.integrations_summary?.error || 0) + (sup.plugins_summary?.error || 0)) > 0) {
       autoTab = "integrations"; store.set("autoTab", autoTab);
       scrollByRoute.delete("auto:integrations");
       if (view === "auto") { markProgrammaticScroll(); $("#auto-body").scrollTop = 0; openAuto(); }
+    } else if (autoTab === "settings" || autoTab === "inbox") {
+      autoTab = "memory"; store.set("autoTab", autoTab);
     }
   };
   $("#nav-auto-sub")?.addEventListener("click", jumpAutoIntegrationsOnErr);
@@ -901,8 +904,10 @@
     bindSettings($("#settings-form"));
   }
   function patchSettingsPluginsInPlace(body, nextSet) {
-    const form = $("#settings-form");
-    if (!body || !form || !form.isConnected || view !== "auto" || autoTab !== "settings" || body._renderedTab !== "settings") return false;
+    const isPrefs = view === "prefs";
+    const form = isPrefs ? $("#prefs-settings-form") : $("#settings-form");
+    if (!body || !form || !form.isConnected) return false;
+    if (!isPrefs && (view !== "auto" || autoTab !== "settings" || body._renderedTab !== "settings")) return false;
     const pRec = pluginCatalogByMachine.get("") || { dir: "~/.collie/agents", plugins: [], errors: [] };
     const box = form.querySelector?.("#eng-plugins-box");
     if (box) box.innerHTML = localPluginsListHTML();

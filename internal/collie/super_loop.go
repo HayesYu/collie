@@ -494,9 +494,10 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	var fin []finished
 	var goneArchives []goneArchive
-	var noAgentChecks []noAgentCheck // candidate no-agent timeouts awaiting liveness cross-check
-	var trustWorkers []*Worker       // bypass-mode workers sitting on a blocked screen (may be folder trust)
-	var blockedAuthWorkers []*Worker // blocked workers to inspect for underlying CLI sign-in walls
+	var noAgentChecks []noAgentCheck    // candidate no-agent timeouts awaiting liveness cross-check
+	var trustWorkers []*Worker          // bypass-mode workers sitting on a blocked screen (may be folder trust)
+	var blockedAuthWorkers []*Worker    // blocked workers to inspect for underlying CLI sign-in walls & screen activity
+	var blockedSurfaceWorkers []*Worker // bypass-mode blocked workers checked for grace surfacing after screen activity read
 	var reconcile []gcReconcile
 	var pendingAcks []ackCheck
 	var rememberPanes [][2]string
@@ -568,10 +569,17 @@ func (sp *Super) tick(parent context.Context) {
 				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s is back: herdr restored its pane (status %s).", w.Name, a.Status), "", "", w.Name)
 				sp.addEntryLocked("event", w.Thread, w.Name+" 回来了（herdr 恢复了它的窗格）", w.Name, "info")
 				if a.Status == "blocked" {
+					blockedAuthWorkers = append(blockedAuthWorkers, w)
+					if sp.workerBlockedAt == nil {
+						sp.workerBlockedAt = map[string]time.Time{}
+					}
+					if sp.workerBlockedAt[w.Name].IsZero() {
+						sp.workerBlockedAt[w.Name] = now
+					}
 					if !askPermissions {
 						trustWorkers = append(trustWorkers, w)
-					}
-					if sp.markWorkerBlockedLocked(w.Name, now, askPermissions) {
+						blockedSurfaceWorkers = append(blockedSurfaceWorkers, w)
+					} else if sp.markWorkerBlockedLocked(w.Name, now, askPermissions) {
 						sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
 					}
 				} else {
@@ -734,6 +742,9 @@ func (sp *Super) tick(parent context.Context) {
 					} else if sentAt.IsZero() && !sp.workerRetryInFlight[w.Name] && sp.workerRetryTimers[w.Name] == nil && !paused {
 						// Orphaned "retrying" restored across a hub restart: resume backoff or fail cleanly.
 						waits := sp.retryWaits()
+						if isRegionRestrictedError(w.LastError) {
+							waits = sp.regionRetryWaits()
+						}
 						if w.RetryCount > 0 && w.RetryCount <= len(waits) {
 							sp.scheduleWorkerRetryLocked(w.Name, waits[w.RetryCount-1], w.LastError)
 						} else {
@@ -871,13 +882,19 @@ func (sp *Super) tick(parent context.Context) {
 			if a.Status == "blocked" {
 				w.PaneID = a.Pane
 				blockedAuthWorkers = append(blockedAuthWorkers, w)
+				if sp.workerBlockedAt == nil {
+					sp.workerBlockedAt = map[string]time.Time{}
+				}
+				if sp.workerBlockedAt[w.Name].IsZero() {
+					sp.workerBlockedAt[w.Name] = now
+				}
 				if !askPermissions {
 					// A worker that started or recovered directly in "blocked" (e.g.
 					// agent_not_ready on folder trust or herdr pane restore) did not
 					// transition status; still check folder trust proactively.
 					trustWorkers = append(trustWorkers, w)
-				}
-				if sp.markWorkerBlockedLocked(w.Name, now, askPermissions) {
+					blockedSurfaceWorkers = append(blockedSurfaceWorkers, w)
+				} else if sp.markWorkerBlockedLocked(w.Name, now, askPermissions) {
 					sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
 					sp.changed()
 				}
@@ -957,16 +974,23 @@ func (sp *Super) tick(parent context.Context) {
 	// auto-trusting folders or queuing delivery, and close it cleanly instead
 	// of letting the user hit a misleading "Collie needs confirmation" loop.
 	routerAuthStopped := false
+	routerAuthPending := false
 	if blockedRouterPane != "" {
 		if rr, rerr := sp.s.herdr.Read(ctx, blockedRouterPane, "detection", "text", 0); rerr == nil {
-			if wall, ok := detectCLIAuthWall(rr.Text); ok {
-				sp.handleRouterAuthWall(ctx, blockedRouterPane, blockedRouterKind, wall)
-				routerAuthStopped = true
-				delete(live, routerName)
-				routerAlive = false
+			if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions()); ok {
+				if sp.confirmAuthWall(routerName, blockedRouterPane, wall, now) {
+					sp.handleRouterAuthWall(ctx, blockedRouterPane, blockedRouterKind, wall)
+					routerAuthStopped = true
+					delete(live, routerName)
+					routerAlive = false
+				} else {
+					routerAuthPending = true
+				}
+			} else {
+				sp.clearAuthWallPending(routerName)
 			}
 		}
-		if !routerAuthStopped {
+		if !routerAuthStopped && !routerAuthPending {
 			sp.trustOwnDir(ctx, blockedRouterPane)
 		}
 	}
@@ -976,9 +1000,18 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		if rr, rerr := sp.s.herdr.Read(ctx, w.PaneID, "detection", "text", 0); rerr == nil {
-			if wall, ok := detectCLIAuthWall(rr.Text); ok {
-				sp.failWorkerCLIAuthWall(ctx, w, wall)
+			if wall, ok := detectCLIAuthWallEx(rr.Text, sp.workerAuthDetectOptions(w)); ok {
+				if sp.confirmAuthWall(w.Name, w.PaneID, wall, now) {
+					sp.failWorkerCLIAuthWall(ctx, w, wall)
+				}
 				authStoppedWorkers[w.Name] = true
+			} else {
+				sp.clearAuthWallPending(w.Name)
+				sp.mu.Lock()
+				if cur := sp.st.Workers[w.Name]; cur == w && !w.Stopped && !w.Ended && w.Status == "blocked" {
+					sp.observeWorkerBlockedScreenLocked(w.Name, w.PaneID, rr, now)
+				}
+				sp.mu.Unlock()
 			}
 		}
 	}
@@ -992,6 +1025,19 @@ func (sp *Super) tick(parent context.Context) {
 			sp.mu.Unlock()
 			log.Printf("worker %s: trusted its folder %s", w.Name, w.Cwd)
 		}
+	}
+	for _, w := range blockedSurfaceWorkers {
+		if authStoppedWorkers[w.Name] {
+			continue
+		}
+		sp.mu.Lock()
+		if cur := sp.st.Workers[w.Name]; cur == w && !w.Stopped && !w.Ended && w.Status == "blocked" {
+			if sp.markWorkerBlockedLocked(w.Name, now, sp.st.Settings.AskPermissions) {
+				sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
+				sp.changed()
+			}
+		}
+		sp.mu.Unlock()
 	}
 
 	// Worker completion summaries need file/screen IO: do it outside the lock.
@@ -1448,7 +1494,16 @@ func (sp *Super) agentReadyForDelivery(ctx context.Context, target string, a liv
 		if screenAsks(screen) {
 			return false
 		}
-		if _, isAuth := detectCLIAuthWall(screen); isAuth {
+		var authOpts cliAuthDetectOptions
+		if target == routerName {
+			authOpts = sp.routerAuthDetectOptions()
+		} else {
+			sp.mu.Lock()
+			w := sp.st.Workers[target]
+			sp.mu.Unlock()
+			authOpts = sp.workerAuthDetectOptions(w)
+		}
+		if _, isAuth := detectCLIAuthWallEx(screen, authOpts); isAuth {
 			return false
 		}
 		if screenLooksCodexBooting(screen) {
@@ -2080,6 +2135,9 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 				hasChat = true
 			}
 		}
+		if hasChat {
+			sp.routerSilentAck = nil
+		}
 		startNewTurn := sp.routerAskedAt.IsZero() || (freshRouterTurnBoundary && len(sp.routerPendingAck) == 0)
 		if startNewTurn {
 			sp.routerAskedAt = now // a message mid-turn keeps the turn's start
@@ -2101,6 +2159,7 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 		for _, id := range deliveredIDs {
 			sp.routerTurnDeliverAfter[id] = deliverAfterEntryNum
 		}
+		sp.recordRouterPromptLocked(prompt)
 		sp.routerAckSeq++
 		sp.routerPendingAck = append(sp.routerPendingAck, pendingRouterDelivery{
 			seq:         sp.routerAckSeq,
@@ -2137,6 +2196,7 @@ func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Tri
 			w.LastError = ""
 			w.RetryCount = 0
 		}
+		sp.recordWorkerPromptLocked(target, prompt)
 		sp.workerPendingAck[target] = pendingWorkerDelivery{
 			deliveredAt: now,
 			prompt:      prompt,
@@ -2211,10 +2271,13 @@ func (sp *Super) watchdogAt(ctx context.Context, live map[string]liveAgent, rout
 		if err != nil {
 			continue
 		}
-		if wall, ok := detectCLIAuthWall(res.Text); ok {
-			sp.failWorkerCLIAuthWall(ctx, w, wall)
+		if wall, ok := detectCLIAuthWallEx(res.Text, sp.workerAuthDetectOptions(w)); ok {
+			if sp.confirmAuthWall(w.Name, a.Pane, wall, now) {
+				sp.failWorkerCLIAuthWall(ctx, w, wall)
+			}
 			continue
 		}
+		sp.clearAuthWallPending(w.Name)
 		h := progressHash(res.Text)
 		var fireMins int
 		sp.mu.Lock()
@@ -2256,18 +2319,21 @@ func (sp *Super) watchdogAt(ctx context.Context, live map[string]liveAgent, rout
 				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `%s show %s`; send guidance, stop it, or tell the human.", w.Name, fireMins, sp.cliBin(), w.Name), "", "", w.Name)
 		}
 	}
-	sp.watchRouter(ctx, live, stall, routerStale)
+	sp.watchRouter(ctx, live, stall, routerStale, now)
 }
 
 // watchRouter catches Collie itself hanging mid-turn (a stream that never
 // ends, a tool that never returns): nothing but the timer moves on its screen.
 // The first time it interrupts and tells Collie to carry on; if that turn
 // hangs again, it tells the human instead of looping.
-func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, stall time.Duration, routerStale bool) {
+func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, stall time.Duration, routerStale bool, now time.Time) {
 	a, ok := live[routerName]
 	if !ok || a.Status != "working" || routerStale {
 		sp.mu.Lock()
 		delete(sp.lastScreen, routerName)
+		if !ok || (a.Status != "working" && a.Status != "blocked") {
+			delete(sp.authWallPending, routerName)
+		}
 		if ok && (a.Status == "done" || a.Status == "idle" || routerStale) {
 			sp.routerNudged = false
 		}
@@ -2279,12 +2345,16 @@ func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, sta
 		return
 	}
 	// Catch an OAuth browser-wait screen ("Signing in... Your browser should
-	// open automatically") immediately — never stall for StallMinutes or press
-	// Esc into an infinite Select-login-method loop.
-	if wall, ok := detectCLIAuthWall(res.Text); ok {
-		sp.handleRouterAuthWall(ctx, a.Pane, a.Kind, wall)
+	// open automatically") without stalling for StallMinutes or pressing Esc
+	// into an infinite Select-login-method loop, after a short re-scan confirms
+	// the sign-in screen is persistent rather than transient command output.
+	if wall, ok := detectCLIAuthWallEx(res.Text, sp.routerAuthDetectOptions()); ok {
+		if sp.confirmAuthWall(routerName, a.Pane, wall, now) {
+			sp.handleRouterAuthWall(ctx, a.Pane, a.Kind, wall)
+		}
 		return
 	}
+	sp.clearAuthWallPending(routerName)
 	if stall <= 0 {
 		return
 	}
@@ -2309,7 +2379,7 @@ func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, sta
 		return
 	}
 	sp.routerNudged = true
-	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 卡住了 %d 分钟没有动静，已自动打断让它继续", mins), "", "info")
+	sp.addSilentEntryLocked("event", mainThread, fmt.Sprintf("Collie 卡住了 %d 分钟没有动静，已自动打断让它继续", mins), "", "info")
 	sp.mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

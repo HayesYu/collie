@@ -1,6 +1,8 @@
-/* ─── automation ─── */
+/* ─── automation & unified settings ─── */
 #v-auto .d-head { min-height: 52px; flex: none; }
 #v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }
+#v-prefs .d-head { min-height: 52px; flex: none; }
+#v-prefs .d-head .d-name { font-size: 13.5px; font-weight: 500; }
 .tabs { display: flex; flex: none; gap: 4px; padding: 9px 16px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tabs button { flex: none; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; color: var(--fg-2); font-size: 13px; }
@@ -770,8 +772,19 @@ body.dragging { cursor: col-resize; user-select: none; }
     position: fixed; inset: auto; margin: 0;
   }
 }
-.wd-mp-info { display: grid; gap: 4px; padding: 6px 9px 7px; }
+.wd-mp-info { display: grid; gap: 5px; padding: 6px 9px 7px; }
 .wd-mp-info[hidden] { display: none !important; }
+.wd-mp-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.wd-mp-tags[hidden] { display: none !important; }
+.wd-mp-tag {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  background: var(--bg-2); border: 1px solid var(--line); color: var(--fg-2);
+  font-size: 11px; font-weight: 500; line-height: 1.35;
+}
+.wd-mp-tag.is-role { color: var(--fg-3); }
+.wd-mp-tag.is-slug { font-size: 10.5px; color: var(--fg-3); }
+.wd-head .wd-meta #wd-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.wd-head .wd-meta .wd-status-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .wd-mp-meta {
   font-size: 11.5px; line-height: 1.4; color: var(--fg-3);
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums;

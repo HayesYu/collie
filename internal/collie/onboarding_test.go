@@ -30,6 +30,8 @@ func TestClassifyRouterErrorCode(t *testing.T) {
 		{"auth 403", "403 Forbidden: permission denied", "auth"},
 		{"quota", "quota exceeded: insufficient balance, billing required", "quota"},
 		{"quota zh", "额度已用完，账户余额不足，请充值", "quota"},
+		{"region failed precondition", `API Error: 400 {"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}`, "region"},
+		{"region unsupported", "⚠ Error: region is not supported for this account", "region"},
 		{"network refused", "dial tcp 127.0.0.1:443: connect: connection refused", "network"},
 		{"network timeout", "context deadline exceeded: request timed out after 30s", "network"},
 		{"network zh", "网络连接超时，无法连接到服务", "network"},

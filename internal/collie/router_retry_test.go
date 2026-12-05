@@ -116,8 +116,18 @@ func TestRouterErrorClassification(t *testing.T) {
 			want: routerErrPermanent,
 		},
 		{
-			name: "region unsupported is permanent",
+			name: "region unsupported gets single short silent retry",
 			msg:  "⚠ Error: region is not supported for this account",
+			want: routerErrRegionTransient,
+		},
+		{
+			name: "FAILED_PRECONDITION user location not supported gets single short silent retry",
+			msg:  `API Error: 400 {"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}`,
+			want: routerErrRegionTransient,
+		},
+		{
+			name: "generic FAILED_PRECONDITION without region stays permanent",
+			msg:  "⚠ FAILED_PRECONDITION: request precondition not met",
 			want: routerErrPermanent,
 		},
 		{
@@ -605,12 +615,33 @@ const samples = [
   ["Collie 当前引擎登录态或鉴权失效，请重新登录后再试，或在 自动化 → 设置 里更换引擎", "credentials expired"],
   ["Collie 当前配置的模型不可用，请在 自动化 → 设置 里更换模型或引擎", "model is unavailable"],
   ["Collie 当前会话上下文超出模型限制，可以发起交接或重启会话后再试", "context exceeded"],
+  ["当前网络出口落在了该引擎不支持的地区（常见为代理节点波动），自动重试 1 次后仍未恢复；可点击下方「重试」或「切换其他引擎」（排队消息不会丢）", "unsupported by this engine"],
 ];
 for (const [zh, wantEn] of samples) {
   const en = I.localizeEventText(zh, "en");
   assert.ok(en.includes(wantEn), "expected English translation to include " + wantEn + ", got: " + en);
   assert.strictEqual(I.localizeEventText(zh, "zh"), zh, "zh text must stay unchanged");
 }
+
+// Region-400 plain-language notice card & onboarding fail card bilingual parity.
+for (const key of [
+  "collie.head.regionBlocked",
+  "collie.regionNotice.title",
+  "collie.regionNotice.step",
+  "collie.regionNotice.retry",
+  "collie.regionNotice.retryBusy",
+  "collie.regionNotice.retryDone",
+  "collie.regionNotice.switchEngine",
+  "collie.onb.failBadge.region",
+  "collie.onb.failTitle.region",
+  "collie.onb.failHuman.region",
+  "collie.onb.hint.region",
+]) {
+  assert.ok(I.D.zh[key], "missing zh key: " + key);
+  assert.ok(I.D.en[key], "missing en key: " + key);
+}
+assert.ok(I.D.zh["collie.regionNotice.title"].includes("当前网络出口落在了该引擎不支持的地区（常见为代理节点波动）"));
+assert.ok(appSrc.includes("function renderRouterRegionNotice(") && demoAppSrc.includes("function renderRouterRegionNotice("));
 `
 	cmd := exec.Command("node", "-e", script)
 	cmd.Dir = "../.."
@@ -618,4 +649,204 @@ for (const [zh, wantEn] of samples) {
 	if err != nil {
 		t.Fatalf("node i18n contract failed: %v\n%s", err, out)
 	}
+}
+
+func TestRouterRegion400SilentRetryFallbackAndCardUI(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	if len(routerRegionRetryWait) != 1 || routerRegionRetryWait[0] < 2*time.Second || routerRegionRetryWait[0] > 3*time.Second {
+		t.Fatalf("routerRegionRetryWait = %v, want single 2-3s delay", routerRegionRetryWait)
+	}
+
+	regionScreen := strings.Join([]string{
+		"Reply with `collie reply`.",
+		`API Error: 400 {"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}`,
+		"❯ ",
+	}, "\n")
+
+	t.Run("first hit retries once silently after 2-3s; persistent failure preserves triggers and sets code=region", func(t *testing.T) {
+		t.Parallel()
+		_, sp, mock, _ := newQuotaFallbackTestEnv(t, regionScreen)
+		t.Cleanup(sp.cancelRouterRetry)
+
+		// Default schedule check: 1st hit schedules 2.5s silent retry with zero chat entries.
+		trig := sp.Ingest("chat", mainThread, "you", "帮我查一下今天的构建", "", routerName, "e-user-1")
+		sp.mu.Lock()
+		trig.Status = "delivered"
+		trig.Targets = nil
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.routerAskedChat = true
+		sp.routerTurnTriggers = []string{trig.ID}
+		sp.dirty = false
+		sp.mu.Unlock()
+
+		before := time.Now()
+		sp.routerSettled(ctx, "w1:p1")
+
+		sp.mu.Lock()
+		retries1 := sp.routerRetries
+		retrying1 := sp.routerRetrying
+		next1 := sp.routerRetryNextAt
+		entries1 := len(sp.st.Entries)
+		err1 := sp.routerErr
+		sp.mu.Unlock()
+
+		if retries1 != 1 || !retrying1 || err1 != nil || entries1 != 0 {
+			t.Fatalf("1st region hit state: retries=%d retrying=%v err=%+v entries=%d, want 1/true/nil/0", retries1, retrying1, err1, entries1)
+		}
+		delay := next1.Sub(before)
+		if delay < 2*time.Second || delay > 3500*time.Millisecond {
+			t.Fatalf("1st region retry delay = %v, want ~2.5s", delay)
+		}
+
+		// Simulate the single short retry firing and hitting region 400 again -> surfaces plain-language card + preserves triggers.
+		sp.cancelRouterRetry()
+		sp.mu.Lock()
+		sp.routerAskedAt = time.Now().Add(-10 * time.Second)
+		sp.routerAskedChat = true
+		sp.routerRetries = 1
+		sp.routerTurnTriggers = []string{trig.ID}
+		sp.mu.Unlock()
+
+		sp.routerSettled(ctx, "w1:p1")
+
+		sp.mu.Lock()
+		rErr := sp.routerErr
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		blocked := append([]string(nil), sp.routerBlockedTriggersLocked()...)
+		sp.mu.Unlock()
+
+		if rErr == nil || rErr.Code != "region" || rErr.Retries != 1 {
+			t.Fatalf("after exhausted region retry: routerErr = %+v, want code=region retries=1", rErr)
+		}
+		if len(entries) != 1 || !strings.Contains(entries[0].Text, "当前网络出口落在了该引擎不支持的地区（常见为代理节点波动）") {
+			t.Fatalf("unexpected region notice entry: %+v", entries)
+		}
+		if len(blocked) != 1 || blocked[0] != trig.ID {
+			t.Fatalf("blocked triggers = %v, want [%s] preserved for retry/switch", blocked, trig.ID)
+		}
+		_ = mock
+	})
+
+	t.Run("node VM renders plain-language region notice card with retry and switch buttons", func(t *testing.T) {
+		t.Parallel()
+		if _, err := exec.LookPath("node"); err != nil {
+			t.Skip("node not installed")
+		}
+		script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
+
+function makeClassList() {
+  const set = new Set();
+  return { add: (...cs) => cs.forEach((c) => c && set.add(c)), remove: (...cs) => cs.forEach((c) => set.delete(c)), toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); return on; }, contains: (c) => set.has(c) };
+}
+function makeEl(id = "") {
+  const attrs = new Map();
+  const el = {
+    id, tagName: "DIV", value: "", textContent: "", innerHTML: "", hidden: false, disabled: false, checked: false,
+    className: "", title: "", dataset: {}, classList: makeClassList(), children: [], selectedOptions: [], options: [],
+    style: { setProperty() {}, getPropertyValue: () => "", removeProperty() {} }, _qs: {},
+    addEventListener() {}, removeEventListener() {},
+    setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.get(k) ?? null; },
+    removeAttribute(k) { attrs.delete(k); }, hasAttribute(k) { return attrs.has(k); }, toggleAttribute() {},
+    closest() { return null; }, contains() { return false; },
+    querySelector(sel) { if (!el._qs[sel]) el._qs[sel] = makeEl(id + ":" + sel); return el._qs[sel]; },
+    querySelectorAll: () => [], focus() {}, blur() {}, click() {}, scrollIntoView() {}, after() {}, appendChild(c) { return c; }, append() {}, remove() {},
+    getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }),
+  };
+  return el;
+}
+const els = new Map();
+const getEl = (s) => { const k = String(s || ""); if (!els.has(k)) { const e = makeEl(k); e.parentElement = makeEl(k + ":p"); els.set(k, e); } return els.get(k); };
+const ls = new Map();
+const doc = {
+  documentElement: makeEl("html"), body: makeEl("body"), hidden: false, title: "", activeElement: null,
+  querySelector: (s) => getEl(s), querySelectorAll: () => [], getElementById: (id) => getEl("#" + id),
+  addEventListener() {}, removeEventListener() {}, createElement: (t) => { const e = makeEl(); e.tagName = String(t).toUpperCase(); return e; },
+};
+const sandbox = {
+  console, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
+  Promise, URL, URLSearchParams, Map, Set, WeakMap, Date, Math, JSON, RegExp, Error, Object, Array, Number, String, Boolean, Proxy,
+  Intl, Blob, Uint8Array, TextEncoder, TextDecoder, atob, AbortController,
+  isSecureContext: true, innerWidth: 1440, innerHeight: 900,
+  visualViewport: { height: 900, offsetTop: 0, addEventListener() {} },
+  navigator: { language: "zh-CN", languages: ["zh-CN"], platform: "Linux", userAgent: "Mozilla/5.0", maxTouchPoints: 0, clipboard: { writeText: async () => {}, readText: async () => "" } },
+  localStorage: { getItem: (k) => (ls.has(k) ? ls.get(k) : null), setItem: (k, v) => ls.set(k, String(v)), removeItem: (k) => ls.delete(k) },
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  location: { hash: "#/collie", href: "http://127.0.0.1:7788/#/collie", origin: "http://127.0.0.1:7788", pathname: "/", search: "" },
+  history: { state: null, replaceState() {}, pushState() {}, back() {} },
+  fetch: async () => {
+    const obj = { ok: true, agents: [], shells: [], machines: [], router: { status: "idle", alive: true }, workers: [], entries: [], pending: [], models: [], efforts: [] };
+    return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(obj), json: async () => obj };
+  },
+  document: doc,
+  crypto: { randomUUID: () => "region-test-uuid" },
+  CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+  Event: class Event { constructor(t) { this.type = t; } },
+  addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+  requestAnimationFrame: (fn) => { fn(Date.now()); return 1; }, cancelAnimationFrame() {},
+  performance: { now: () => Date.now() },
+  CSS: { escape: (s) => String(s), supports: () => true },
+  ResizeObserver: class { observe() {} disconnect() {} },
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  MutationObserver: class { observe() {} disconnect() {} },
+  HTMLElement: { prototype: {} }, HTMLDialogElement: { prototype: {} },
+  EventSource: class { addEventListener() {} close() {} },
+  Notification: { permission: "denied" },
+};
+sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox;
+const vmCtx = vm.createContext(sandbox);
+vm.runInContext(i18nSrc, vmCtx);
+const instrumented = appSrc.replace(
+  /\n\}\)\(\);\s*$/,
+  "\n  globalThis.__regionTest = { renderRouterRegionNotice, routerRegionNoticeError, chpHeadState, resolveSuperBusy, onbRenderFail, onb, setSup: (s) => { sup = normSup(s); } };\n})();\n"
+);
+vm.runInContext(instrumented, vmCtx);
+const T = sandbox.__regionTest;
+const I18N = sandbox.CollieI18n;
+
+// Router remains alive/idle after a 400 region failure: card must still render!
+const liveRegionRouter = {
+  alive: true,
+  status: "idle",
+  kind: "antigravity",
+  error: {
+    code: "region",
+    kind: "antigravity",
+    detail: "FAILED_PRECONDITION: User location is not supported for the API use.",
+    retries: 1,
+    at: "2026-12-05T14:00:00Z",
+  },
+};
+
+I18N.setLang("zh");
+T.setSup({ router: liveRegionRouter, entries: [{ id: "e1", role: "user", text: "你好", at: "2026-12-05T14:00:00Z" }], workers: [] });
+const zhCard = T.renderRouterRegionNotice(liveRegionRouter);
+assert.ok(zhCard.includes("router-region-note"), "zh region card class");
+assert.ok(zhCard.includes("当前网络出口落在了该引擎不支持的地区（常见为代理节点波动）"), "zh plain-language region title");
+assert.ok(zhCard.includes('data-act="region-retry"') && zhCard.includes(">重试<"), "zh retry action");
+assert.ok(zhCard.includes('data-act="open-engine-pop"') && zhCard.includes("切换其他引擎"), "zh switch engine action");
+assert.strictEqual(T.chpHeadState(liveRegionRouter).human, "地区受限");
+assert.strictEqual(T.resolveSuperBusy(liveRegionRouter, [{ id: "e1", role: "user", text: "你好" }], { immediate: true }), null);
+
+I18N.setLang("en");
+const enCard = T.renderRouterRegionNotice(liveRegionRouter);
+assert.ok(enCard.includes("unsupported by this engine") && enCard.includes("proxy node drift"), "en plain-language region title");
+assert.ok(enCard.includes('data-act="region-retry"') && enCard.includes(">Retry<"), "en retry action");
+assert.ok(enCard.includes('data-act="open-engine-pop"') && enCard.includes("Switch engine"), "en switch engine action");
+assert.strictEqual(T.chpHeadState(liveRegionRouter).human, "Region restricted");
+`
+		cmd := exec.Command("node", "-e", script)
+		cmd.Dir = "../.."
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node region UI test failed: %v\n%s", err, out)
+		}
+	})
 }

@@ -44,7 +44,7 @@ assert.ok(cssSrc.includes("@keyframes np-mode-enter") && cssSrc.includes(".np-se
 
 // 1d) Worker drawer ultra-slim header by default + Developer Mode toggle for frameless tabs (#t12601, #t12760, #t12833)
 assert.ok(htmlSrc.includes('id="wd-peek-foot"') && htmlSrc.includes('id="wd-interject-btn"') && htmlSrc.includes('id="wd-composer"') && htmlSrc.includes('id="wd-composer-collapse"'), "worker drawer must expose calm peek bar with on-demand 直接插话 composer");
-assert.ok(htmlSrc.includes('class="wd-mode-tabs" id="wd-mode-seg"') && htmlSrc.includes('id="wd-bar" hidden') && htmlSrc.includes('class="wd-mode-tabs d-mode-tabs" id="mode-seg"') && htmlSrc.includes('id="wd-thread-btn"') && htmlSrc.includes('id="wd-interrupt"'), "worker drawer and standalone detail share frameless mode tabs hidden by default, with restrained header icon actions");
+assert.ok(htmlSrc.includes('class="wd-mode-tabs" id="wd-mode-seg"') && htmlSrc.includes('id="wd-bar" hidden') && htmlSrc.includes('class="wd-mode-tabs d-mode-tabs" id="mode-seg"') && htmlSrc.includes('id="wd-more-btn"') && htmlSrc.includes('id="wd-mp-thread"') && htmlSrc.includes('id="wd-mp-interrupt"'), "worker drawer keeps minimal header with #wd-more-btn housing thread & interrupt actions, and mode tabs hidden by default");
 assert.ok(!/\.wd-summary-text\s*\{[^}]*background:\s*var\(--bg-2\)/.test(cssSrc), "worker drawer summary must NOT use heavy gray bordered card box");
 
 // 1e) Raycast/Linear centered command search outside #v-collie (escaping contain: strict) (#t12579)
@@ -60,7 +60,7 @@ assert.ok(cssSrc.includes("#v-collie .mine .msg-acts { justify-content: flex-end
 
 // 1g) Desktop 54px Icon Rail, merged Collie brand toggle, flat same-plane zero-shadow transitions, unified sidebar topic-icon alignment (#t12760, #t12764, #t12772, #t12988)
 assert.ok(htmlSrc.includes('id="side-toggle-btn"') && !htmlSrc.includes('id="side-collapse-btn"') && htmlSrc.includes('id="side-expand-btn"') && htmlSrc.includes('id="side-rail"') && htmlSrc.includes('id="rail-live"') && htmlSrc.includes('id="rail-peers"'), "desktop 54px icon rail and merged top-left Collie toggle controls must exist");
-assert.ok(cssSrc.includes(".app:not(.side-collapsed) #v-collie #crew { display: none; }"), "desktop (>1000px) hides duplicate top #crew strip from Frame 0 when expanding sidebar (Plan A, #t22686)");
+assert.ok(cssSrc.includes("#crew { display: none !important; }"), "duplicate top #crew strip is permanently removed in favor of sidebar live list");
 assert.ok(cssSrc.includes(".app > .main { grid-column: 2; grid-row: 1; }"), "desktop .main must stay pinned to grid column 2");
 assert.ok(cssSrc.includes(".app.side-collapsed { --side-w: 54px; }") && !cssSrc.includes(".app.is-side-opening { --side-w: 54px; }") && cssSrc.includes(".app.is-side-opening > .main { overflow: visible; }"), "desktop left sidebar collapses to 54px icon rail and settles final --side-w on Frame 0 during expand (Plan A, #t22686)");
 assert.ok(cssSrc.includes(':root[data-theme="dark"] .brand img') && cssSrc.includes('.sr-brand img'), "dark mode inverts 54px icon rail Collie brand icon consistently");
@@ -267,7 +267,7 @@ assert.equal(getEl("#wd-peek-foot").hidden, false);
 // Seamless 3-way mutual exclusion & 100% identical unified desktop width: Worker -> Thread -> File -> Close (#t12811)
 const workerDrawerW = getEl("#app").style.getPropertyValue("--drawer-w");
 assert.ok(workerDrawerW, "worker drawer sets unified --drawer-w");
-getEl("#wd-thread-btn").dispatch("click");
+getEl("#wd-mp-thread").dispatch("click");
 assert.equal(getEl("#app").classList.contains("has-worker"), false, "switching to thread closes worker drawer");
 assert.equal(getEl("#app").classList.contains("has-thread"), true, "thread drawer opens seamlessly");
 assert.equal(getEl("#app").classList.contains("has-drawer"), true);
@@ -335,14 +335,7 @@ T.setSideCollapsed(false);
 assert.equal(getEl("#app").classList.contains("side-collapsed"), false, "expanding sidebar removes .side-collapsed");
 assert.equal(storage.get("collie.sideCollapsed"), "false");
 
-// 2f) Clicking a #crew chip, left sidebar 工作中 Collie worker, or icon-rail agent opens right 3-in-1 worker drawer (#t12693, #t12760)
-const chipTarget = makeEl("chip");
-chipTarget.dataset.worker = "fix-drawer";
-chipTarget.closest = (sel) => (sel === "a.chip[data-worker]" ? chipTarget : null);
-getEl("#crew").dispatch("click", { target: chipTarget, button: 0 });
-assert.equal(getEl("#app").classList.contains("has-worker"), true, "clicking #crew chip opens right 3-in-1 worker drawer");
-T.closeWorkerDrawer({ immediate: true });
-
+// 2f) Clicking a left sidebar 工作中 Collie worker or icon-rail agent opens right 3-in-1 worker drawer (#t12693, #t12760)
 const liveWorkerTarget = makeEl("side-worker");
 liveWorkerTarget.dataset.sideWorker = "fix-drawer";
 liveWorkerTarget.dataset.paneId = "p-w1";
@@ -380,8 +373,8 @@ T.openWorkerDrawer({ worker: "fix-drawer", fromThreadRoot: "e1" });
 assert.equal(getEl("#wd-bar").hidden, true, "worker drawer hides mode tab bar when developer mode is off");
 assert.equal(getEl("#wd-mode-seg").hidden, true, "worker drawer hides 对话/屏幕/日志 tabs when developer mode is off");
 assert.equal(getEl("#wd-viewer").dataset.mode, "chat", "worker drawer forces clean 对话 view when developer mode is off");
-assert.equal(getEl("#wd-thread-btn").hidden, false, "关联话题 icon stays accessible in drawer header");
-assert.equal(getEl("#wd-interrupt").hidden, false, "中断 icon stays accessible in drawer header");
+assert.equal(getEl("#wd-mp-thread").hidden, false, "关联话题 stays accessible in worker drawer More menu");
+assert.equal(getEl("#wd-mp-interrupt").hidden, false, "中断 stays accessible in worker drawer More menu");
 
 T.setCurrent("p-w1");
 T.applyMode();
@@ -400,8 +393,11 @@ T.renderPrefs();
 assert.equal(T.prefs.devMode(), true);
 assert.ok(getEl("#prefs-body").innerHTML.includes('data-pref="devMode"') && getEl("#prefs-body").innerHTML.includes('aria-checked="true"'), "prefs reflects developer mode ON");
 assert.ok(getEl("#prefs-body").innerHTML.includes('data-pref="mode2"'), "prefs reveals default-view selector when developer mode is ON");
-assert.equal(getEl("#wd-bar").hidden, false, "enabling developer mode reveals worker drawer tab bar");
-assert.equal(getEl("#wd-mode-seg").hidden, false, "enabling developer mode reveals worker drawer 对话/屏幕/日志 tabs");
+assert.equal(getEl("#wd-bar").hidden, true, "worker drawer stays strictly 2-line minimal in default chat view even when developer mode is ON");
+assert.equal(getEl("#wd-mp-log").hidden, false, "enabling developer mode exposes raw log toggle in worker drawer More menu");
+getEl("#wd-mp-screen").dispatch("click");
+assert.equal(getEl("#wd-bar").hidden, false, "switching to screen mode reveals worker drawer tab bar");
+assert.equal(getEl("#wd-mode-seg").hidden, false, "switching to screen mode reveals worker drawer 对话/屏幕/日志 tabs");
 T.setCurrent("p-w1");
 T.applyMode();
 assert.equal(getEl("#mode-seg").hidden, false, "enabling developer mode reveals standalone detail 对话/屏幕/日志 tabs");
@@ -410,6 +406,7 @@ assert.equal(getEl("#mode-seg").hidden, false, "enabling developer mode reveals 
 T.store.set("devMode", false);
 T.syncDevModeUI();
 assert.equal(getEl("#wd-bar").hidden, true, "disabling developer mode hides worker drawer tab bar again");
+assert.equal(getEl("#wd-mp-log").hidden, true, "disabling developer mode hides raw log toggle in More menu");
 assert.equal(getEl("#mode-seg").hidden, true, "disabling developer mode hides standalone detail tabs again");
 assert.equal(T.curWdMode(), "chat", "disabling developer mode returns worker drawer to 对话");
 T.closeWorkerDrawer({ immediate: true });

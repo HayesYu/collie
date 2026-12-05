@@ -24,8 +24,8 @@ func TestRouterDocDispatchReceiptAndPreferenceContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", fname, err)
 		}
-		if len(b) > 12500 {
-			t.Fatalf("%s exceeded 12500 byte budget: %d", fname, len(b))
+		if len(b) > 12700 {
+			t.Fatalf("%s exceeded 12700 byte budget: %d", fname, len(b))
 		}
 		doc := string(b)
 		for _, want := range []string{
@@ -82,10 +82,9 @@ for (const [name, js] of [["web/app.js", webJS], ["docs/demo/app.js", demoJS]]) 
     "ready-models-row",
     "function chpHeadModelText(",
     "function parseAutoHashTab(",
-    'location.hash = "#/auto?tab=settings"',
     'if (location.hash.startsWith("#/auto?")) replaceHash("#/auto")',
-    'collie.pendingRouterModelIdle',
-    '点「交接并重启生效」后新模型接管',
+    'collie.head.modelSwitchedAuto',
+    'collie.head.modelAuto',
   ]) {
     assert.ok(js.includes(needle), name + " missing " + needle);
   }
@@ -469,17 +468,16 @@ function makeHarness(bundlePath, opts = {}) {
       assert.ok(!html.includes("ready-model-more"), bundlePath + ": <=4 models omits More trigger");
       assert.ok(html.includes('data-onb-ready-model="sonnet"') && html.includes('class="ready-model-rec">快 · 推荐<'), bundlePath + ": sonnet marked fast rec");
 
-      // Switching on an ALIVE router reveals the amber handover bar with clear new-model takeover copy
+      // Switching on an ALIVE router does NOT show an amber banner; it shows a light toast & subtle header subline
       await h.T.onbPickReadyModel("sonnet");
       await flush();
       const bar = h.getEl("#collie-pending-bar");
-      assert.equal(bar.hidden, false, bundlePath + ": live router switch reveals amber bar");
-      assert.ok(bar.innerHTML.includes("已切至 Sonnet，点「交接并重启生效」后新模型接管"), bundlePath + ": amber bar clearly explains handover takeover");
-      assert.ok(bar.innerHTML.includes("交接并重启生效"), bundlePath + ": amber bar CTA present");
+      assert.equal(bar.hidden, true, bundlePath + ": live router switch keeps amber pending bar hidden (seamless handover)");
+      assert.ok(h.getEl("#collie-head-model").textContent.includes("Sonnet") && h.getEl("#collie-head-model").textContent.includes("空闲后生效"), bundlePath + ": header subline subtly indicates next model on idle");
 
-      // Popover hint on live router says 重启后生效 (not 即时生效)
+      // Popover hint on live router says 空闲后自动生效
       h.T.renderCollieHeadPop();
-      assert.ok(h.getEl("#collie-head-pop").innerHTML.includes("重启后生效"), bundlePath + ": live router popover hint says 重启后生效");
+      assert.ok(h.getEl("#collie-head-pop").innerHTML.includes("空闲后自动生效"), bundlePath + ": live router popover hint says 空闲后自动生效");
 
       // Single-model catalog produces 0 quick chips
       const single = h.T.onbReadyQuickModels("codex", "codex-one");
@@ -517,12 +515,13 @@ function makeHarness(bundlePath, opts = {}) {
       assert.equal(h.T.getView(), "collie");
       assert.equal(h.T.getAutoTab(), "memory");
 
-      // Top-bar ⋯ menu "自动化与设置" (data-act="auto") jumps to #/auto?tab=settings
+      // Legacy data-act="auto" jumps straight to unified Settings (#/prefs), while #/auto?tab=settings deep link still works
       const menuBtn = makeEl("menu-auto", "BUTTON");
       menuBtn.dataset.act = "auto";
       menuBtn.closest = (sel) => (sel === "[data-act]" ? menuBtn : null);
       h.doc.dispatch("click", { target: menuBtn });
-      assert.equal(h.loc.hash, "#/auto?tab=settings", bundlePath + ": ⋯ menu auto action navigates to #/auto?tab=settings");
+      assert.equal(h.loc.hash, "#/prefs", bundlePath + ": auto settings action navigates to unified #/prefs");
+      h.loc.hash = "#/auto?tab=settings";
 
       // Route resolves #/auto?tab=settings directly to Settings tab & stores plain #/auto in last
       h.T.route();

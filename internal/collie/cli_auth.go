@@ -77,6 +77,7 @@ func cliAuthSpecFor(kind string) cliAuthSpec {
 type CLIAuthRequiredError struct {
 	Kind    string
 	Reason  string
+	Rule    string
 	Waiting bool
 }
 
@@ -95,7 +96,29 @@ func (e *CLIAuthRequiredError) Error() string {
 // cliAuthWall holds a matched interactive CLI sign-in screen or OAuth wait.
 type cliAuthWall struct {
 	Reason  string
-	Waiting bool // true when stuck waiting on an OAuth browser redirect ("Signing in...")
+	Rule    string // normalized rule name for sanitized cross-session summaries
+	Waiting bool   // true when stuck waiting on an OAuth browser redirect ("Signing in...")
+}
+
+const (
+	cliAuthRuleOAuthWait     = "oauth_wait"
+	cliAuthRuleLoginTimeout  = "login_timeout"
+	cliAuthRuleLoginBanner   = "login_banner"
+	cliAuthRuleLoginSelector = "login_selector"
+	cliAuthRuleSignInChooser = "signin_chooser"
+	cliAuthRuleNotLoggedIn   = "not_logged_in"
+	cliAuthRuleGeneric       = "cli_auth_required"
+)
+
+// cliAuthDetectOptions carries session context for detectCLIAuthWallEx so
+// prompts/triggers delivered by Collie itself never self-trigger auth detection.
+type cliAuthDetectOptions struct {
+	// IgnoreSpans holds recently delivered prompt/trigger payloads for this
+	// pane; matching lines and hard-wrapped continuations are excluded.
+	IgnoreSpans []string
+	// AnchorAfterRouterPrompt skips lines up through the latest Collie router
+	// prompt delivery marker/footer so only fresh CLI output is scanned.
+	AnchorAfterRouterPrompt bool
 }
 
 var (
@@ -143,18 +166,81 @@ var (
 	cliAuthNotLoggedRe = regexp.MustCompile(`(?i)\b(?:not\s+logged\s+in|not\s+signed\s+in)\b`)
 	cliAuthLoginCueRe  = regexp.MustCompile(`(?i)(?:/login\b|auth\s+login|codex\s+login|cursor-agent\s+login|sign\s+in|log\s*in|oauth)`)
 
+	// Timeout/expiry qualifier for mapping banner hits to login_timeout vs login_banner.
+	cliAuthTimeoutRuleRe = regexp.MustCompile(`(?i)(?:time\s+limit|timed?\s*out|expired|登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期)))`)
+
 	// Used to classify whether an auth RouterErrorView specifically represents
 	// "underlying CLI not signed in yet" versus an expired token / 401.
 	cliAuthNotSignedInRe = regexp.MustCompile(`(?i)(?:not\s+signed\s+in|not\s+logged\s+in|select\s+login\s+method|signing\s+in\.\.\.|your\s+browser\s+should\s+open\s+automatically|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|authentication\s+required\.?\s+please\s+visit|please\s+sign\s+in|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|尚未登录|未登录|登录(?:超时|已?过期|已?失效)|请重新登录)`)
 )
 
 var (
-	cliAuthCodeLineRe   = regexp.MustCompile(`^(?://|/\*|\*\s|\+|- |\d+\s*[:│|]\s|["'\x60])`)
+	cliAuthCodeLineRe   = regexp.MustCompile(`^(?://|/\*|\*\s|\+|- |\d+\s*[:│|-]\s|["'\x60])`)
 	cliAuthMenuChoiceRe = regexp.MustCompile(`^[❯›>]\s*\d+[.)]\s`)
+	// Matches detector/test source code lines, regex literals with metacharacters,
+	// grep/ripgrep file:line: output, and multi-alternation search patterns.
+	cliAuthRegexSourceRe = regexp.MustCompile(`(?:regexp\.MustCompile\(|\\s[+*?]|\\S[+*?]|\\b|\\d[+*?]|\\w[+*?]|\(\?[imsU-]*:|\(\?i\)|[^\s|]+\|[^\s|]+\|[^\s|]+)`)
+	cliAuthGrepLineRe    = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+:\d+(?::\d+)?[:-]|[A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+:\d+[:-])`)
+	cliAuthTriggerHdrRe  = regexp.MustCompile(`^#t\d+\s*·`)
+	cliAuthWorkerRelayRe = regexp.MustCompile(`(?i)^worker\s+\S+\s+(?:stopped\s+(?:because|on\s+an\s+)|is\s+blocked\s+on\s+a\s+dialog|failed(?:\s+to\s+start)?\s*:|finished\s+a\s+turn)`)
+	cliAuthRelayMetaRe   = regexp.MustCompile(`(?i)(?:^\s*(?:[❯›>]\s*)?\[collie\]\s+\d+\s+new\s+event|^\s*report\s+from\s+\S+\s*:|^\s*local\s+collaboration\s+notes\b|^\s*\[approval_token:|^\s*quoted\s+context:|^\s*follow-ups?\s*\(|^\s*ref\s+#t\d+\s*:|\(screen:\s|\(summary:\s*rule=|\(this\s+is\s+the\s+cli\s+(?:login|account),\s*not\s+collie\s+itself\)|do\s+not\s+retry\s+\S+\s+or\s+answer\s+|this\s+is\s+the\s+underlying\s+.+\s+cli\s+\([^)]+\)\s+(?:login|account)\s+on\s+that\s+machine|你已登录\s*Collie，但底层|底层\s+.+\s+CLI（[^）]+）尚未登录)`)
+	cliAuthRouterFootRe  = regexp.MustCompile(`(?i)(?:use\s+\x60[^\x60]*reply\x60\s+only\s+when\s+the\s+human\s+needs\s+a\s+response|only\s+when\s+the\s+human\s+needs\s+a\s+response)`)
 )
 
 func isCodeOrDiffLine(s string) bool {
 	return cliAuthCodeLineRe.MatchString(strings.TrimSpace(s))
+}
+
+func isDetectorSourceOrGrepLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if cliAuthGrepLineRe.MatchString(t) || cliAuthRegexSourceRe.MatchString(t) {
+		return true
+	}
+	// Tool invocation lines rendered with checkmark/cross prefixes (e.g. "✓ Bash: ...", "✗ Command: ...").
+	if isToolCallHeaderLine(t) {
+		return true
+	}
+	return false
+}
+
+func isCollieRelayEnvelopeStart(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	unpref := strings.TrimSpace(strings.TrimLeft(t, "❯›> "))
+	return strings.HasPrefix(unpref, "[collie] ") ||
+		cliAuthTriggerHdrRe.MatchString(unpref) ||
+		strings.HasPrefix(unpref, "report from ") ||
+		strings.HasPrefix(unpref, workerBriefFooterHeading) ||
+		strings.HasPrefix(unpref, "Follow-up (ref #") ||
+		strings.HasPrefix(unpref, "Follow-ups (")
+}
+
+func isCollieRelayOrMetaLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if isCollieRelayEnvelopeStart(t) || cliAuthRouterFootRe.MatchString(t) {
+		return true
+	}
+	unpref := strings.TrimSpace(strings.TrimLeft(t, "❯›> "))
+	return cliAuthWorkerRelayRe.MatchString(unpref) || cliAuthRelayMetaRe.MatchString(t)
+}
+
+func isRouterPromptAnchorLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	return cliAuthRouterFootRe.MatchString(t) ||
+		strings.Contains(t, routerRetryMark) ||
+		strings.Contains(t, "Reply with `collie reply`") ||
+		strings.Contains(t, "collie reply` only when")
 }
 
 func isUserPromptInputLine(s string) bool {
@@ -168,6 +254,134 @@ func isUserPromptInputLine(s string) bool {
 	return strings.HasPrefix(t, "❯ ") || strings.HasPrefix(t, "› ") || strings.HasPrefix(t, "> ") || t == "❯" || t == "›" || t == ">"
 }
 
+func normalizeSpanText(s string) string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(s)))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Join(fields, " ")
+}
+
+type cliAuthSpanMatcher struct {
+	fullSpans []string
+	exactLine map[string]bool
+	prevNorm  string
+	prevHit   bool
+}
+
+func newCLIAuthSpanMatcher(spans []string) *cliAuthSpanMatcher {
+	if len(spans) == 0 {
+		return nil
+	}
+	m := &cliAuthSpanMatcher{exactLine: map[string]bool{}}
+	for _, sp := range spans {
+		if strings.TrimSpace(sp) == "" {
+			continue
+		}
+		if full := normalizeSpanText(sp); len([]rune(full)) >= 12 {
+			m.fullSpans = append(m.fullSpans, full)
+		}
+		for _, ln := range strings.Split(strings.ReplaceAll(sp, "\r\n", "\n"), "\n") {
+			if nl := normalizeSpanText(ln); len([]rune(nl)) >= 8 {
+				m.exactLine[nl] = true
+			}
+		}
+	}
+	if len(m.fullSpans) == 0 && len(m.exactLine) == 0 {
+		return nil
+	}
+	return m
+}
+
+func (m *cliAuthSpanMatcher) matchLine(line string) bool {
+	if m == nil {
+		return false
+	}
+	stripped := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "❯›>│┃ "))
+	norm := normalizeSpanText(stripped)
+	if norm == "" {
+		m.prevNorm = ""
+		m.prevHit = false
+		return false
+	}
+	nRunes := len([]rune(norm))
+	matched := false
+	if nRunes >= 8 && m.exactLine[norm] {
+		matched = true
+	}
+	if !matched && nRunes >= 12 {
+		for _, fs := range m.fullSpans {
+			if strings.Contains(fs, norm) {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched && m.prevHit && m.prevNorm != "" && nRunes >= 3 {
+		withSpace := m.prevNorm + " " + norm
+		joined := m.prevNorm + norm
+		for _, fs := range m.fullSpans {
+			if strings.Contains(fs, withSpace) || strings.Contains(fs, joined) {
+				matched = true
+				break
+			}
+		}
+	}
+	m.prevNorm = norm
+	m.prevHit = matched
+	return matched
+}
+
+// markCollieRelayLines flags lines that belong to a Collie-delivered trigger
+// batch or worker relay message (including terminal hard-wrapped continuation
+// lines) so relayed worker auth errors never trigger the receiving session.
+func markCollieRelayLines(scanned []screenLineInfo) []bool {
+	flags := make([]bool, len(scanned))
+	inEnvelope := false
+	inPara := false
+	for i, info := range scanned {
+		t := info.trimmed
+		if info.isTool {
+			inEnvelope = false
+			inPara = false
+			continue
+		}
+		if isCollieRelayEnvelopeStart(t) {
+			inEnvelope = true
+			inPara = true
+			flags[i] = true
+			continue
+		}
+		if cliAuthRouterFootRe.MatchString(t) {
+			flags[i] = true
+			inEnvelope = false
+			inPara = false
+			continue
+		}
+		if isCollieRelayOrMetaLine(t) {
+			inPara = true
+			flags[i] = true
+			continue
+		}
+		if inEnvelope || inPara {
+			isAssistantBullet := strings.HasPrefix(t, "⏺ ") || strings.HasPrefix(t, "● ")
+			isPrompt := isUserPromptInputLine(t)
+			isFooter := codexFooterStopRe.MatchString(t)
+			if isAssistantBullet || isPrompt || isFooter || hasExplicitErrorPrefix(t) {
+				inEnvelope = false
+				inPara = false
+				continue
+			}
+			if !inEnvelope && info.hadBlankBefore {
+				inPara = false
+				continue
+			}
+			flags[i] = true
+		}
+	}
+	return flags
+}
+
 func matchCLIAuthBannerLine(line string) string {
 	cleaned := trimWorkerErrorLine(line)
 	if cleaned == "" || !cliAuthBannerRe.MatchString(cleaned) {
@@ -179,32 +393,95 @@ func matchCLIAuthBannerLine(line string) string {
 	return ""
 }
 
+// classifyCLIAuthRule maps a raw screen reason or existing rule name into a
+// stable, sanitized rule identifier so cross-session triggers never echo raw
+// terminal login banners.
+func classifyCLIAuthRule(reasonOrRule string) string {
+	s := strings.TrimSpace(reasonOrRule)
+	switch s {
+	case cliAuthRuleOAuthWait, cliAuthRuleLoginTimeout, cliAuthRuleLoginBanner,
+		cliAuthRuleLoginSelector, cliAuthRuleSignInChooser, cliAuthRuleNotLoggedIn, cliAuthRuleGeneric:
+		return s
+	}
+	if s == "" {
+		return cliAuthRuleGeneric
+	}
+	low := strings.ToLower(s)
+	switch {
+	case cliAuthWaitingHeaderRe.MatchString(s) || cliAuthOAuthURLRe.MatchString(s) || strings.Contains(low, "visit the url to log in"):
+		return cliAuthRuleOAuthWait
+	case cliAuthTimeoutRuleRe.MatchString(s):
+		return cliAuthRuleLoginTimeout
+	case cliAuthSelectHeaderRe.MatchString(s):
+		return cliAuthRuleLoginSelector
+	case cliAuthWelcomeSignInRe.MatchString(s):
+		return cliAuthRuleSignInChooser
+	case cliAuthBannerRe.MatchString(s):
+		return cliAuthRuleLoginBanner
+	case cliAuthNotLoggedRe.MatchString(s):
+		return cliAuthRuleNotLoggedIn
+	default:
+		return cliAuthRuleGeneric
+	}
+}
+
 // detectCLIAuthWall inspects a terminal pane screen and reports whether the
 // underlying CLI is sitting on an interactive sign-in wall or OAuth browser
-// wait. Indented tool output, JSON lines, code/diff lines, and normal
-// assistant prose are ignored so ordinary coding sessions discussing OAuth or
-// login never trigger.
+// wait. Indented tool output, JSON lines, code/diff lines, Collie relay text,
+// detector source/regex lines, and normal assistant prose are ignored so
+// ordinary coding sessions discussing OAuth or login never trigger.
 func detectCLIAuthWall(screen string) (cliAuthWall, bool) {
+	return detectCLIAuthWallEx(screen, cliAuthDetectOptions{})
+}
+
+// detectCLIAuthWallEx is the context-aware entry point for CLI sign-in wall
+// detection. Callers with delivered prompts/triggers pass them in opts so
+// echoed delivery text and router prompt batches can never self-trigger.
+func detectCLIAuthWallEx(screen string, opts cliAuthDetectOptions) (cliAuthWall, bool) {
 	raw := strings.TrimSpace(screen)
 	if raw == "" {
 		return cliAuthWall{}, false
 	}
 	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	// Scan only the active tail so stale scrolled-off output never triggers.
+	if opts.AnchorAfterRouterPrompt {
+		anchor := 0
+		for i, l := range rawLines {
+			if isRouterPromptAnchorLine(l) {
+				anchor = i + 1
+			}
+		}
+		if anchor > 0 {
+			if anchor >= len(rawLines) {
+				return cliAuthWall{}, false
+			}
+			rawLines = rawLines[anchor:]
+		}
+	}
 	scanned := scanWorkerScreenLines(rawLines)
 	if len(scanned) == 0 {
 		return cliAuthWall{}, false
 	}
+	relayFlags := markCollieRelayLines(scanned)
+	// Scan only the active tail so stale scrolled-off output never triggers.
 	if len(scanned) > 32 {
-		scanned = scanned[len(scanned)-32:]
+		offset := len(scanned) - 32
+		scanned = scanned[offset:]
+		relayFlags = relayFlags[offset:]
 	}
 
+	spanMatcher := newCLIAuthSpanMatcher(opts.IgnoreSpans)
 	var visible []string
-	for _, info := range scanned {
-		if info.isTool || isToolOutputLine(info.trimmed) {
+	for i, info := range scanned {
+		if info.isTool || isToolOutputLine(info.trimmed) || relayFlags[i] || isCollieRelayOrMetaLine(info.trimmed) {
+			if spanMatcher != nil {
+				spanMatcher.prevHit = false
+			}
 			continue
 		}
-		if looksLikeToolJSONLine(info.trimmed) || isCodeOrDiffLine(info.trimmed) || isUserPromptInputLine(info.trimmed) {
+		if spanMatcher.matchLine(info.trimmed) {
+			continue
+		}
+		if looksLikeToolJSONLine(info.trimmed) || isCodeOrDiffLine(info.trimmed) || isDetectorSourceOrGrepLine(info.trimmed) || isUserPromptInputLine(info.trimmed) {
 			continue
 		}
 		// Assistant response bullets indicate a running, authenticated conversation
@@ -235,16 +512,21 @@ func detectCLIAuthWall(screen string) (cliAuthWall, bool) {
 		if reason == "" {
 			reason = "Signing in... waiting for browser OAuth"
 		}
-		return cliAuthWall{Reason: clip(reason, 180), Waiting: true}, true
+		return cliAuthWall{Reason: clip(reason, 180), Rule: cliAuthRuleOAuthWait, Waiting: true}, true
 	}
 
-	// 2. Unambiguous CLI login banner (e.g. Antigravity "Welcome to the Antigravity CLI. You are currently not signed in."
-	// or Claude "Login reached its time limit · Please run /login").
+	// 2. Unambiguous CLI login banner (e.g. Antigravity sign-in banner or Claude session timeout).
 	for _, line := range visible {
 		if m := matchCLIAuthBannerLine(line); m != "" {
 			waiting := strings.Contains(strings.ToLower(joined), "visit the url to log in") ||
 				(cliAuthWaitingHeaderRe.MatchString(joined) && cliAuthOAuthURLRe.MatchString(joined))
-			return cliAuthWall{Reason: clip(m, 180), Waiting: waiting}, true
+			rule := cliAuthRuleLoginBanner
+			if waiting {
+				rule = cliAuthRuleOAuthWait
+			} else if cliAuthTimeoutRuleRe.MatchString(m) {
+				rule = cliAuthRuleLoginTimeout
+			}
+			return cliAuthWall{Reason: clip(m, 180), Rule: rule, Waiting: waiting}, true
 		}
 	}
 
@@ -254,19 +536,19 @@ func detectCLIAuthWall(screen string) (cliAuthWall, bool) {
 		if reason == "" {
 			reason = "Select login method"
 		}
-		return cliAuthWall{Reason: clip(reason, 180), Waiting: false}, true
+		return cliAuthWall{Reason: clip(reason, 180), Rule: cliAuthRuleLoginSelector, Waiting: false}, true
 	}
 
 	// 4. Codex / ChatGPT TUI sign-in chooser.
 	if cliAuthWelcomeSignInRe.MatchString(joined) && cliAuthAPIKeyOptionRe.MatchString(joined) {
 		reason := firstMatchingLine(visible, cliAuthWelcomeSignInRe)
-		return cliAuthWall{Reason: clip(reason, 180), Waiting: false}, true
+		return cliAuthWall{Reason: clip(reason, 180), Rule: cliAuthRuleSignInChooser, Waiting: false}, true
 	}
 
 	// 5. Short bare "Not logged in" / "Not signed in" output paired with a login instruction.
 	if len(visible) <= 12 && cliAuthNotLoggedRe.MatchString(joined) && cliAuthLoginCueRe.MatchString(joined) {
 		reason := firstMatchingLine(visible, cliAuthNotLoggedRe)
-		return cliAuthWall{Reason: clip(reason, 180), Waiting: false}, true
+		return cliAuthWall{Reason: clip(reason, 180), Rule: cliAuthRuleNotLoggedIn, Waiting: false}, true
 	}
 
 	return cliAuthWall{}, false
@@ -319,15 +601,13 @@ func formatWorkerCLIAuthError(kind string) string {
 
 func formatWorkerCLIAuthTrigger(workerName, kind string, reasons ...string) string {
 	spec := cliAuthSpecFor(kind)
-	detail := ""
-	if len(reasons) > 0 {
-		if r := clip(strings.TrimSpace(reasons[0]), 180); r != "" {
-			detail = fmt.Sprintf(" (screen: %s)", r)
-		}
+	rule := cliAuthRuleGeneric
+	if len(reasons) > 0 && strings.TrimSpace(reasons[0]) != "" {
+		rule = classifyCLIAuthRule(reasons[0])
 	}
 	return fmt.Sprintf(
-		"worker %s stopped because the underlying %s CLI (%s) is not signed in or its login timed out on its machine%s (this is the CLI login, NOT Collie itself). "+
-			"Do not retry %s or answer an OAuth prompt in its pane; hand the job to another signed-in engine if available, or tell the human in one line to run `%s` in their terminal to sign in.",
-		workerName, spec.DisplayName, spec.Bin, detail, spec.Bin, spec.LoginCmd,
+		"worker %s stopped on an underlying CLI auth gate (summary: rule=%s, kind=%s; %s/%s; this is the CLI account, NOT Collie itself). "+
+			"Do not retry %s or answer prompts in its pane; hand the job to another signed-in engine if available, or tell the human in one line to re-authenticate via `%s` in their terminal.",
+		workerName, rule, spec.WebKind, spec.DisplayName, spec.Bin, spec.Bin, spec.LoginCmd,
 	)
 }

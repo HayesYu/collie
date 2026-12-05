@@ -341,6 +341,18 @@ func (g *GitForgeAdapter) Health() IntegrationHealth {
 	return IntegrationHealth{State: HealthUnconfigured}
 }
 
+// SupportsAuthHalfOpen reports true when authentication depends on a local CLI
+// session (e.g. `gh` or a CLI provider) rather than a static PAT saved in Collie,
+// allowing IntegrationManager to slowly half-open probe after ErrAuthFailed.
+func (g *GitForgeAdapter) SupportsAuthHalfOpen(cfg IntegrationConfig) bool {
+	fc := g.parseConfig(cfg.Config, cfg.Secrets)
+	mode := strings.ToLower(strings.TrimSpace(fc.AuthMode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(g.defaultAuthMode()))
+	}
+	return mode == "gh" || mode == "cli"
+}
+
 func (g *GitForgeAdapter) ProbeView(ctx context.Context, cfg IntegrationConfig) (map[string]any, error) {
 	fc := g.parseConfig(cfg.Config, cfg.Secrets)
 	id, err := g.provider.Probe(ctx, fc)

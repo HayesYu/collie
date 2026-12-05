@@ -19,8 +19,8 @@ func TestAttentionB1RouterPromptContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
-	if len(b) > 12500 {
-		t.Fatalf("ROUTER.md exceeded 12500 byte budget: %d", len(b))
+	if len(b) > 12700 {
+		t.Fatalf("ROUTER.md exceeded 12700 byte budget: %d", len(b))
 	}
 	doc := string(b)
 	for _, want := range []string{
@@ -384,10 +384,10 @@ const i18nSrc = fs.readFileSync(path.join(root, "web", "i18n.js"), "utf8");
   T.renderSuper({ force: true });
   const html = getEl("#super-thread").innerHTML;
 
-  // 2a) Worker report & Collie reply render cleanly without noisy "> 原汇报" fold under Collie reply
+  // 2a) Raw worker report event rows (e1, e3) are hidden from main chat by default while Collie reply e2 renders cleanly
   assert.ok(!html.includes('class="report-fold"'), "Collie reply must NOT render noisy > 原汇报 report-fold");
   assert.ok(html.includes('data-id="e2"') && html.includes("鉴权问题已定位并修完"), "Collie reply e2 renders normally");
-  assert.ok(html.includes('data-id="e3"') && html.includes("指标核对完毕，等待汇报"), "unreplied report e3 remains normally visible");
+  assert.ok(!html.includes('data-id="e1"') && !html.includes('data-id="e3"'), "raw worker report events stay hidden from main chat by default");
   assert.equal(T.resolveVisibleEntryId("e1"), "e1", "e1 resolves directly without report folding");
   assert.equal(T.resolveVisibleEntryId("e3"), "e3", "e3 resolves directly");
 

@@ -271,6 +271,7 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	// re-queue any triggers stalled on the exhausted model.
 	wasQuotaErr := sp.routerErr != nil && sp.routerErr.Code == "quota"
 	wasAuthErr := sp.routerErr != nil && sp.routerErr.Code == "auth"
+	wasRegionErr := sp.routerErr != nil && sp.routerErr.Code == "region"
 	sp.routerErr = nil
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
@@ -314,11 +315,11 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	resp["switched"] = true
-	if errors.Is(preflightErr, ErrHandoverRouterDown) || wasQuotaErr || wasAuthErr {
+	if errors.Is(preflightErr, ErrHandoverRouterDown) || wasQuotaErr || wasAuthErr || wasRegionErr {
 		// No live router to flush memory from (or current router just hit
-		// quota exhaustion or CLI auth failure and cannot run an LLM handover
-		// turn): archive/flush deterministically and relaunch directly with
-		// the persisted new engine.
+		// quota exhaustion, CLI auth failure, or region restriction and cannot
+		// run an LLM handover turn): archive/flush deterministically and
+		// relaunch directly with the persisted new engine.
 		if wasQuotaErr {
 			sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+time.Now().Format("01-02 15:04")+"）")
 		}

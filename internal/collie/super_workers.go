@@ -422,7 +422,7 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			rcancel()
 			if rerr == nil {
 				if wall, ok := detectCLIAuthWall(rr.Text); ok {
-					err = &CLIAuthRequiredError{Kind: canon, Reason: wall.Reason, Waiting: wall.Waiting}
+					err = &CLIAuthRequiredError{Kind: canon, Reason: wall.Reason, Rule: wall.Rule, Waiting: wall.Waiting}
 					blocked = false
 				}
 			}
@@ -481,7 +481,7 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 				sp.mu.Lock()
 				trigBody := fmt.Sprintf("worker %s failed to start: %v", name, err)
 				if isCLIAuthErr {
-					trigBody = formatWorkerCLIAuthTrigger(name, canon, authErr.Reason)
+					trigBody = formatWorkerCLIAuthTrigger(name, canon, firstNonEmpty(authErr.Rule, authErr.Reason))
 				}
 				sp.ingestLocked("worker", thread, name, trigBody, "", "", name)
 				sp.mu.Unlock()

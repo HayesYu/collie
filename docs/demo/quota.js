@@ -915,20 +915,13 @@
       railBtn.classList.toggle("is-quota-muted", muted);
     }
 
-    // Mobile main chat header: 0 extra widgets; only a 5px corner dot on ⋯ when <20% or over-limit alert.
-    const mobMoreDot = $("#collie-more-quota-dot");
-    if (mobMoreDot) {
-      const showDot = warn || !!sum.hasGlobalAlert;
-      mobMoreDot.hidden = !showDot;
-      mobMoreDot.classList.toggle("is-danger", danger || !!sum.hasGlobalAlert);
-    }
-
-    const menuSub = $("#menu-quota-sub");
-    if (menuSub) {
-      menuSub.textContent = sum.shortLabel || (sum.known ? (warn ? tr("quota.minPct", "最低 {pct}", { pct: sum.shortPct }) : sum.shortPct) : tr("common.view", "查看"));
-      menuSub.classList.toggle("is-low", sum.level === "low");
-      menuSub.classList.toggle("is-exhausted", danger);
-      menuSub.classList.toggle("is-muted", muted);
+    // Update secondary quota label inside the Collie head popover maintenance fold if mounted.
+    const chpQuotaSub = $("#chp-quota-sub");
+    if (chpQuotaSub) {
+      chpQuotaSub.textContent = sum.shortLabel || (sum.known ? (warn ? tr("quota.minPct", "最低 {pct}", { pct: sum.shortPct }) : sum.shortPct) : tr("common.view", "查看"));
+      chpQuotaSub.classList.toggle("is-low", sum.level === "low");
+      chpQuotaSub.classList.toggle("is-exhausted", danger);
+      chpQuotaSub.classList.toggle("is-muted", muted);
     }
   }
 

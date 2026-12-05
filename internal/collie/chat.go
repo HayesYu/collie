@@ -82,12 +82,14 @@ type transcript struct {
 }
 
 const (
-	maxMessages = 60 // what a viewer gets first; older ones load on demand
-	maxOutput   = 1600
-	maxInput    = 400
-	maxDetail   = 2400
-	maxThought  = 8000
-	maxDiff     = 4000
+	maxMessages         = 60      // what a viewer gets first; older ones load on demand
+	maxTailTurnMessages = 240     // bounded lookback for a single long turn without a user boundary in the last maxMessages
+	maxTailTurnBytes    = 4 << 20 // max tail byte window grown while looking back for a single long turn's starting user
+	maxOutput           = 1600
+	maxInput            = 400
+	maxDetail           = 2400
+	maxThought          = 8000
+	maxDiff             = 4000
 )
 
 // resolveTranscriptPath maps Antigravity's compact transcript.jsonl to its
@@ -193,15 +195,21 @@ func (t *transcript) update() bool {
 		changed = t.line(line) || changed
 	}
 	if len(t.msgs) > maxMessages*2 && t.limit == 0 { // a bounded read keeps all it reads
-		t.dropped += len(t.msgs) - maxMessages
-		t.msgs = append([]*Message(nil), t.msgs[len(t.msgs)-maxMessages:]...)
+		if len(t.msgs) > maxTailTurnMessages || t.hasUserInLast(maxMessages) {
+			if keepFrom := t.tailStart(); keepFrom > 0 {
+				t.dropped += keepFrom
+				t.msgs = append([]*Message(nil), t.msgs[keepFrom:]...)
+			}
+		}
 	}
 	return changed
 }
 
 // openTail reads only the end of a long log: enough of it to fill the view,
-// growing the window when the last few megabytes hold too few messages. A
-// 40 MB Claude session otherwise takes most of a second to open.
+// growing the window when the last few megabytes hold too few messages or when
+// a single long turn has not yet reached its starting user message within the
+// bounded lookback cap. A 40 MB Claude session otherwise takes most of a second
+// to open.
 func (t *transcript) openTail() {
 	fi, err := os.Stat(t.path)
 	if err != nil {
@@ -216,6 +224,9 @@ func (t *transcript) openTail() {
 		t.offset, t.partial = fi.Size()-win, true
 		t.update()
 		if len(t.msgs) >= maxMessages/2 {
+			if !t.viewHasUser() && len(t.msgs) < maxTailTurnMessages && t.dropped == 0 && win < maxTailTurnBytes {
+				continue
+			}
 			if t.lastPlan == nil && t.began > 0 {
 				t.lastPlan = findLatestPlanBefore(t.path, t.format, t.began)
 			}
@@ -1100,9 +1111,52 @@ func (t *transcript) line(line []byte) bool {
 	return t.claudeLine(line)
 }
 
+func (t *transcript) hasUserInLast(n int) bool {
+	start := len(t.msgs) - n
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(t.msgs); i++ {
+		if t.msgs[i] != nil && t.msgs[i].Kind == "user" {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *transcript) tailStart() int {
+	n := len(t.msgs)
+	if n <= maxMessages {
+		return 0
+	}
+	start := n - maxMessages
+	if t.hasUserInLast(maxMessages) {
+		return start
+	}
+	floor := n - maxTailTurnMessages
+	if floor < 0 {
+		floor = 0
+	}
+	for i := start - 1; i >= floor; i-- {
+		if t.msgs[i] != nil && t.msgs[i].Kind == "user" {
+			return i
+		}
+	}
+	return start
+}
+
+func (t *transcript) viewHasUser() bool {
+	for _, m := range t.view() {
+		if m != nil && m.Kind == "user" {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *transcript) view() []*Message {
-	if len(t.msgs) > maxMessages {
-		return t.msgs[len(t.msgs)-maxMessages:]
+	if start := t.tailStart(); start > 0 {
+		return t.msgs[start:]
 	}
 	return t.msgs
 }

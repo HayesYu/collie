@@ -1065,6 +1065,7 @@
         th._olderEarlier = 0;
         return;
       }
+      if (receivedPatch) clearThreadEarlierCache(cacheKey);
       resetChat({ preserveBriefPref: true, preserveTlState: true });
     });
     clearStartupFallback(th);
@@ -1075,6 +1076,7 @@
     const showPane = (msgs) => {
       keepThread(cacheKey, msgs);
       keepThreadPlan(cacheKey, th._serverPlan || null);
+      if (th._older && th._older.length) keepThreadEarlier(cacheKey, msgs, earlierCursor(th));
       drawThread(msgs, th, undefined, { cacheKey });
       if (!th._chunking) th._renderedCacheKey = cacheKey;
     };
@@ -1618,11 +1620,17 @@
     armThreadBottomPin(el);
   };
 
+  function samePatchStepId(aId, bId) {
+    if (!aId || !bId || aId === bId) return true;
+    const ma = /^(thought|tool):(\d+):\d+$/.exec(aId);
+    const mb = /^(thought|tool):(\d+):\d+$/.exec(bId);
+    return !!(ma && mb && ma[1] === mb[1] && ma[2] === mb[2]);
+  }
   function samePatchMsg(a, b) {
     if (!a || !b) return false;
     if (a.kind !== b.kind) return false;
-    if (a.turn_id && b.turn_id && a.turn_id !== b.turn_id) return false;
-    if (a.step_id && b.step_id && a.step_id !== b.step_id) return false;
+    if (a.turn_id && b.turn_id && a.turn_id !== b.turn_id && a.turn_id !== "turn-0" && b.turn_id !== "turn-0") return false;
+    if (a.step_id && b.step_id && !samePatchStepId(a.step_id, b.step_id)) return false;
     if (a.started_at && b.started_at && a.started_at !== b.started_at) return false;
     if ((a.name || "") !== (b.name || "")) return false;
     const at = String(a.text || "");
@@ -1634,6 +1642,26 @@
     const ni = Math.min(ai.length, bi.length, 64);
     if (ni > 0 && ai.slice(0, ni) !== bi.slice(0, ni)) return false;
     return true;
+  }
+  function findCachedPrefixOverlap(cachedMsgs, incoming) {
+    if (!Array.isArray(cachedMsgs) || !cachedMsgs.length || !Array.isArray(incoming) || !incoming.length) return -1;
+    for (let i = 0; i < cachedMsgs.length; i++) {
+      const overlapLen = Math.min(cachedMsgs.length - i, incoming.length);
+      const headCheck = Math.min(overlapLen, 6);
+      let ok = true;
+      for (let k = 0; k < headCheck; k++) {
+        if (!samePatchMsg(cachedMsgs[i + k], incoming[k])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && overlapLen > headCheck) {
+        const mid = Math.floor(overlapLen / 2);
+        if (!samePatchMsg(cachedMsgs[i + mid], incoming[mid])) ok = false;
+      }
+      if (ok) return i;
+    }
+    return -1;
   }
 
   function applyPatch(el, p) {
@@ -1668,6 +1696,27 @@
               prevST: sc.scrollTop,
               prevSH: sc.scrollHeight,
             };
+          }
+        }
+      }
+      if (!preservedOlder && p.from === p.base && incoming.length > 0 && el._earlierIdentity) {
+        const ec = getThreadEarlierCache(el._earlierIdentity);
+        if (ec && ec.msgs.length) {
+          const overlapIdx = findCachedPrefixOverlap(ec.msgs, incoming);
+          if (overlapIdx > 0) {
+            el._older = ec.msgs.slice(0, overlapIdx);
+            el._olderEarlier = ec.earlier;
+            preservedOlder = true;
+            const sc = scroller(el);
+            if (sc && !nearBottom(el) && sc.clientHeight > 0) {
+              el._pendingReconnectAnchor = {
+                anchors: capturePrependAnchors(el, sc),
+                prevST: sc.scrollTop,
+                prevSH: sc.scrollHeight,
+              };
+            }
+          } else if (overlapIdx < 0) {
+            clearThreadEarlierCache(el._earlierIdentity);
           }
         }
       }
@@ -1991,13 +2040,13 @@
     if (sameIdentity) {
       el._earlierURL = url;
       el._earlierFailed = false;
-      el._loadMore = () => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); };
+      el._loadMore = () => { if (el._earlierTerminal) return; el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); };
       return;
     }
     el._earlierGen = (el._earlierGen || 0) + 1;
     el._earlierIdentity = identityKey || "";
     el._older = null; el._olderEarlier = 0; el._liveEarlier = 0; el._earlierURL = url;
-    el._loadingEarlier = false; el._earlierFailed = false; el._earlierLeaving = false;
+    el._loadingEarlier = false; el._earlierFailed = false; el._earlierTerminal = false; el._earlierLeaving = false;
     el._earlierLoadingVisual = false; el._hasInitialTaskAtTop = false;
     el._keepEmptyEarlierSlot = false; el._animateEarlierPrepend = false; el._deferEarlierRowSync = false;
     el._pendingReconnectAnchor = null;
@@ -2005,11 +2054,11 @@
     el._mutatedPrependTurnIds = null;
     clearEarlierLoadTimers(el);
     cancelThreadScrollPin(el);
-    el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
+    el._loadMore = url && (() => { if (el._earlierTerminal) return; el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
   }
 
   async function loadEarlier(el, opts = null) {
-    if (!el || el._loadingEarlier || !el._earlierURL) return;
+    if (!el || el._loadingEarlier || el._earlierTerminal || !el._earlierURL) return;
     const cursor = earlierCursor(el);
     if (!cursor) return;
     const gen = el._earlierGen || 0;
@@ -2062,7 +2111,14 @@
       if ((el._earlierGen || 0) !== gen) return;
       failed = true;
       el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
-      toast(err.message, "attn");
+      if (err?.status === 404 || err?.code === "pane_agent_gone") {
+        el._earlierTerminal = true;
+        el._liveEarlier = 0;
+        el._olderEarlier = 0;
+        el._keepEmptyEarlierSlot = false;
+      } else {
+        toast(err.message, "attn", { key: "earlier-load:" + (el._earlierIdentity || el._earlierURL || "") });
+      }
     }
     if ((el._earlierGen || 0) !== gen) return;
     clearTimeout(el._earlierLoadingDelayTimer);
@@ -2103,6 +2159,15 @@
         el._older = [];
       }
       el._olderEarlier = nextCursor;
+      if (el._earlierIdentity && (addedCount > 0 || el._older.length > 0)) {
+        const merged = threadMsgs(el);
+        const curCursor = earlierCursor(el);
+        keepThread(el._earlierIdentity, merged);
+        keepThreadEarlier(el._earlierIdentity, merged, curCursor);
+        if (typeof keepWdEarlier === "function") {
+          keepWdEarlier(el._earlierIdentity, merged.length <= 240 ? curCursor : 0);
+        }
+      }
     }
     const showedLoading = !isAuto || !!el._earlierLoadingVisual;
     el._earlierLoadingVisual = false;
@@ -2113,14 +2178,17 @@
     if (addedCount === 0) {
       if (!showedLoading && !findEarlierRow(el)) return;
       el._earlierLeaving = true;
-      const hasMoreAfter = !!(el._earlierURL && earlierCursor(el) > 0);
-      if (!hasMoreAfter) el._keepEmptyEarlierSlot = true;
+      const hasMoreAfter = !el._earlierTerminal && !!(el._earlierURL && earlierCursor(el) > 0);
+      if (!hasMoreAfter && !el._earlierTerminal) el._keepEmptyEarlierSlot = true;
       syncEarlierRow(el, "leaving");
       el._earlierLeaveTimer = setTimeout(() => {
         el._earlierLeaveTimer = 0;
         if ((el._earlierGen || 0) !== gen || el._loadingEarlier) return;
         el._earlierLeaving = false;
-        if (hasMoreAfter) {
+        if (el._earlierTerminal) {
+          el._keepEmptyEarlierSlot = false;
+          syncEarlierRow(el, "none");
+        } else if (hasMoreAfter) {
           syncEarlierRow(el, "idle");
         } else if (s && s.scrollTop > 80) {
           el._keepEmptyEarlierSlot = false;
@@ -2269,6 +2337,21 @@
 
   const threadCache = new Map();
   const threadPlanCache = new Map();
+  const threadEarlierCache = new Map();
+  const THREAD_EARLIER_CACHE_MAX_MSGS = 600;
+  function getThreadEarlierCache(key) {
+    return (key && threadEarlierCache.get(key)) || null;
+  }
+  function keepThreadEarlier(key, msgs, earlier) {
+    if (!key || !Array.isArray(msgs) || !msgs.length) return;
+    threadEarlierCache.delete(key);
+    if (msgs.length > THREAD_EARLIER_CACHE_MAX_MSGS) return;
+    threadEarlierCache.set(key, { msgs: msgs.slice(), earlier: Number(earlier) || 0 });
+    while (threadEarlierCache.size > 12) threadEarlierCache.delete(threadEarlierCache.keys().next().value);
+  }
+  function clearThreadEarlierCache(key) {
+    if (key) threadEarlierCache.delete(key);
+  }
   function keepThreadPlan(key, plan) {
     if (!key) return;
     threadPlanCache.delete(key);
@@ -2280,8 +2363,10 @@
   const SKELETON = `<div class="thread-skel" aria-label="Loading">${["user", "a", "a short", "tools", "user short", "a", "a short"].map((c) => `<div class="sk ${c}"></div>`).join("")}</div>`;
   function primeThread(el, key) {
     el._sig = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._renderedCacheKey = ""; el._fresh = true;
-    const got = key && threadCache.get(key);
+    const ec = getThreadEarlierCache(key);
+    const got = (ec?.msgs?.length ? ec.msgs : null) || (key && threadCache.get(key));
     if (got) {
+      if (ec?.msgs?.length) el._liveEarlier = ec.earlier;
       el._serverPlan = threadPlanCache.get(key) || null;
       drawThread(got, el, undefined, { cacheKey: key, noBirthPace: true });
       if (!el._chunking) el._renderedCacheKey = key;
@@ -2291,7 +2376,7 @@
   function keepThread(key, msgs) {
     if (!key || !msgs || !msgs.length) return;
     threadCache.delete(key);
-    threadCache.set(key, msgs.slice(-120));
+    threadCache.set(key, msgs.slice(-240));
     while (threadCache.size > 20) threadCache.delete(threadCache.keys().next().value);
   }
 
@@ -4008,6 +4093,7 @@
         const nextDur = nextRight.querySelector(".tl-cap-dur");
         const curChev = curRight.querySelector(".tl-chev");
         if (nextDur && curDur) {
+          if (nextDur.dataset?.durFor !== undefined && curDur.dataset) curDur.dataset.durFor = nextDur.dataset.durFor;
           const nStarted = nextDur.dataset?.startedAt || "";
           if (curDur.dataset?.startedAt && curDur.dataset.startedAt === nStarted) {
             // Timer is already ticking smoothly on curDur; avoid overwriting text on every poll.
@@ -4126,7 +4212,8 @@
     curTurn.dataset.turnStatus = nextTurn.dataset.turnStatus || "";
     const curByKey = new Map();
     const curByAnchor = new Map();
-    for (const ch of Array.from(curTurn.children)) {
+    const curChildren = Array.from(curTurn.children);
+    for (const ch of curChildren) {
       const k = ch.dataset?.segKey || "";
       if (k && !curByKey.has(k)) curByKey.set(k, ch);
       const ak = ch.dataset?.anchorKey || "";
@@ -4138,6 +4225,29 @@
       const nak = nc.dataset?.anchorKey || "";
       if (nak) nextAnchors.add(nak);
     }
+    const fallbackCapByNext = new Map();
+    if (el?._animateEarlierPrepend) {
+      for (const liveFlag of [true, false]) {
+        const unmatchedCur = curChildren.filter((ch) =>
+          ch.classList?.contains?.("tl-capsule")
+          && ch.classList.contains("is-live") === liveFlag
+          && !(ch.dataset?.anchorKey && nextAnchors.has(ch.dataset.anchorKey))
+        );
+        const unmatchedNext = nextChildren.filter((nc) =>
+          (nc.dataset?.segKey || "").startsWith("cap:")
+          && nc.classList?.contains?.("tl-capsule")
+          && nc.classList.contains("is-live") === liveFlag
+          && !(nc.dataset?.anchorKey && curByAnchor.has(nc.dataset.anchorKey))
+        );
+        const pairs = Math.min(unmatchedCur.length, unmatchedNext.length);
+        for (let pi = 0; pi < pairs; pi++) {
+          fallbackCapByNext.set(
+            unmatchedNext[unmatchedNext.length - 1 - pi],
+            unmatchedCur[unmatchedCur.length - 1 - pi]
+          );
+        }
+      }
+    }
     const kept = new Set();
     let cursor = curTurn.firstElementChild;
     for (const nextChild of nextChildren) {
@@ -4145,17 +4255,19 @@
       const ak = nextChild.dataset?.anchorKey || "";
       let curChild = ak ? curByAnchor.get(ak) : null;
       if (curChild && kept.has(curChild)) curChild = null;
+      if (!curChild && fallbackCapByNext.has(nextChild)) {
+        const fb = fallbackCapByNext.get(nextChild);
+        if (fb && !kept.has(fb)) {
+          curChild = fb;
+          el._mutatedPrependNodes?.add?.(fb);
+        }
+      }
       if (!curChild && k) {
         const byK = curByKey.get(k);
         const byKAnchor = byK?.dataset?.anchorKey || "";
-        const allowReuseByKey = !el?._animateEarlierPrepend
-          || !ak || !byKAnchor || byKAnchor === ak
-          || (k.startsWith("cap:") && byK?.classList?.contains?.("tl-capsule"));
+        const allowReuseByKey = !el?._animateEarlierPrepend || !ak || !byKAnchor || byKAnchor === ak;
         if (byK && !kept.has(byK) && allowReuseByKey && (!byKAnchor || !nextAnchors.has(byKAnchor) || (ak && byKAnchor === ak))) {
           curChild = byK;
-          if (el?._animateEarlierPrepend && ak && byKAnchor && byKAnchor !== ak) {
-            el._mutatedPrependNodes?.add?.(byK);
-          }
         }
       }
       if (curChild) {
@@ -4891,7 +5003,10 @@
         if (canReuseSingle && blocks.length > 1) {
           const curAnchors = new Set();
           for (const ch of curKids) if (ch.dataset?.anchorKey) curAnchors.add(ch.dataset.anchorKey);
-          canReuseSingle = curAnchors.size > 0 && nextKids.some((ch) => ch.dataset?.anchorKey && curAnchors.has(ch.dataset.anchorKey));
+          const hasSharedAnchor = curAnchors.size > 0 && nextKids.some((ch) => ch.dataset?.anchorKey && curAnchors.has(ch.dataset.anchorKey));
+          const hasSharedLiveCap = curKids.some((ch) => ch.classList?.contains?.("tl-capsule") && ch.classList.contains("is-live"))
+            && nextKids.some((ch) => ch.classList?.contains?.("tl-capsule") && ch.classList.contains("is-live"));
+          canReuseSingle = hasSharedAnchor || hasSharedLiveCap;
         }
         if (canReuseSingle) {
           el._mutatedPrependNodes?.add?.(curTurn);

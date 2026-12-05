@@ -274,7 +274,7 @@ func TestWorkerAPIErrorDetectionAndClassification(t *testing.T) {
 		{"403 forbidden", "API Error: 403 Forbidden", ""},
 		{"invalid model", "Error: invalid model \"unknown-v9\"", ""},
 		{"model not found", "⚠ Error: Model not found: provider/missing", ""},
-		{"failed precondition", "⚠ FAILED_PRECONDITION: user location is not supported", ""},
+		{"failed precondition", "⚠ FAILED_PRECONDITION: request precondition not met", ""},
 		{"invalid api key", "⚠ Warning: The provided API key is invalid.", ""},
 		{"usage limit screen", "Working on task", "⏺ Working on task\n  ⎿  You've hit your usage limit · resets 5am\n> "},
 		{"credit balance", "⚠ Credit balance is too low", ""},
@@ -577,18 +577,19 @@ func TestWorkerAutoRetryExhaustedMarksErrorAndNotifiesRouter(t *testing.T) {
 func TestWorkerNonRetryableErrorMarksErrorImmediatelyWithoutRetry(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name   string
-		screen string
-		want   string
+		name      string
+		screen    string
+		want      string
+		isCLIAuth bool
 	}{
-		{"401 unauthorized", "⎿  API Error: 401 Unauthorized\n❯ ", "401"},
-		{"403 forbidden", "⎿  API Error: 403 Forbidden\n❯ ", "403"},
-		{"invalid model", "⚠ Error: invalid model \"nonexistent-v9\"\n❯ ", "invalid model"},
-		{"failed precondition", "⚠ FAILED_PRECONDITION: request precondition not met\n❯ ", "FAILED_PRECONDITION"},
-		{"claude login time limit with /login", "Login reached its time limit · Please run /login\n❯ ", "Login reached its time limit"},
-		{"claude login time limit standalone", "Login reached its time limit\n❯ ", "Login reached its time limit"},
-		{"claude slash login prompt", "Not logged in · Please run /login\n❯ ", "/login"},
-		{"claude bare slash login", "Please run /login\n❯ ", "/login"},
+		{"401 unauthorized", "⎿  API Error: 401 Unauthorized\n❯ ", "401", false},
+		{"403 forbidden", "⎿  API Error: 403 Forbidden\n❯ ", "403", false},
+		{"invalid model", "⚠ Error: invalid model \"nonexistent-v9\"\n❯ ", "invalid model", false},
+		{"failed precondition", "⚠ FAILED_PRECONDITION: request precondition not met\n❯ ", "FAILED_PRECONDITION", false},
+		{"claude login time limit with /login", "Login reached its time limit · Please run /login\n❯ ", "Login reached its time limit", true},
+		{"claude login time limit standalone", "Login reached its time limit\n❯ ", "Login reached its time limit", true},
+		{"claude slash login prompt", "Not logged in · Please run /login\n❯ ", "/login", true},
+		{"claude bare slash login", "Please run /login\n❯ ", "/login", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -612,13 +613,25 @@ func TestWorkerNonRetryableErrorMarksErrorImmediatelyWithoutRetry(t *testing.T) 
 			}
 			sp.mu.Lock()
 			w := sp.st.Workers["wk-perm"]
-			if w.Status != "error" || w.RetryCount != 0 || !strings.Contains(w.LastError, tc.want) {
-				t.Fatalf("worker state = (status=%q retry=%d last_error=%q), want error/0/%q", w.Status, w.RetryCount, w.LastError, tc.want)
-			}
-			if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, tc.want) {
-				t.Fatalf("expected immediate router trigger containing %q, got %+v", tc.want, sp.st.Triggers)
-			}
+			status, retryCnt, lastErr := w.Status, w.RetryCount, w.LastError
+			trigs := append([]*Trigger(nil), sp.st.Triggers...)
 			sp.mu.Unlock()
+			if status != "error" || retryCnt != 0 || !strings.Contains(lastErr, tc.want) {
+				t.Fatalf("worker state = (status=%q retry=%d last_error=%q), want error/0/%q", status, retryCnt, lastErr, tc.want)
+			}
+			if len(trigs) != 1 {
+				t.Fatalf("expected 1 immediate router trigger, got %+v", trigs)
+			}
+			if tc.isCLIAuth {
+				if !strings.Contains(trigs[0].Text, "rule=") || !strings.Contains(trigs[0].Text, "kind=claude") || !strings.Contains(trigs[0].Text, "claude auth login") {
+					t.Fatalf("CLI auth trigger must use sanitized rule/kind summary: %q", trigs[0].Text)
+				}
+				if strings.Contains(trigs[0].Text, tc.want) {
+					t.Fatalf("CLI auth trigger must not echo raw login banner %q: %q", tc.want, trigs[0].Text)
+				}
+			} else if !strings.Contains(trigs[0].Text, tc.want) {
+				t.Fatalf("expected immediate router trigger containing %q, got %+v", tc.want, trigs)
+			}
 
 			st := s.state(ctx)
 			if len(st.Agents) != 1 || st.Agents[0].Status != "error" {
@@ -862,8 +875,14 @@ func TestWorkerLoginTimeoutNeverMarksDoneAndAlertsRouter(t *testing.T) {
 			trig := sp.st.Triggers[0].Text
 			sp.mu.Unlock()
 
-			if !strings.Contains(trig, "stopped on an error") || !strings.Contains(trig, tc.wantSub) || !strings.Contains(trig, tc.wantHint) || !strings.Contains(trig, tc.wantLogin) {
-				t.Fatalf("router trigger missing clear login alert details: %q", trig)
+			if !strings.Contains(trig, "stopped on an error") || !strings.Contains(trig, "rule=") || !strings.Contains(trig, "kind=claude") || !strings.Contains(trig, tc.wantHint) {
+				t.Fatalf("router trigger missing sanitized login alert details: %q", trig)
+			}
+			if strings.Contains(trig, tc.wantSub) {
+				t.Fatalf("router trigger must not leak raw login banner %q: %q", tc.wantSub, trig)
+			}
+			if wall, ok := detectCLIAuthWall(trig); ok {
+				t.Fatalf("sanitized router trigger must never self-trigger detectCLIAuthWall: %+v", wall)
 			}
 			if strings.Contains(trig, "finished a turn") {
 				t.Fatalf("router trigger must not report normal turn completion: %q", trig)
@@ -940,8 +959,106 @@ func TestWorkerDeadAndPendingAckCaptureLoginTimeout(t *testing.T) {
 		if w.Status != "error" || !w.Ended || !strings.Contains(w.LastError, "claude auth login") {
 			t.Fatalf("worker state after login wall pendingAck = (status=%q ended=%v last_error=%q)", w.Status, w.Ended, w.LastError)
 		}
-		if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "Login reached its time limit") || !strings.Contains(sp.st.Triggers[0].Text, "claude auth login") {
-			t.Fatalf("expected clear CLI auth alert trigger, got %+v", sp.st.Triggers)
+		if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "rule=login_timeout") || !strings.Contains(sp.st.Triggers[0].Text, "kind=claude") || !strings.Contains(sp.st.Triggers[0].Text, "claude auth login") {
+			t.Fatalf("expected sanitized CLI auth alert trigger, got %+v", sp.st.Triggers)
+		}
+		if strings.Contains(sp.st.Triggers[0].Text, "Login reached its time limit") {
+			t.Fatalf("CLI auth trigger must not leak raw login banner: %q", sp.st.Triggers[0].Text)
+		}
+	})
+}
+
+func TestWorkerRegionRestricted400SingleShortRetryAndFallback(t *testing.T) {
+	t.Parallel()
+
+	if len(workerRegionRetryWait) != 1 || workerRegionRetryWait[0] < 2*time.Second || workerRegionRetryWait[0] > 3*time.Second {
+		t.Fatalf("workerRegionRetryWait = %v, want single 2-3s delay", workerRegionRetryWait)
+	}
+
+	clsRegion := classifyWorkerAPIError(`API Error: 400 {"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}`)
+	if !clsRegion.Retryable || !clsRegion.Region {
+		t.Fatalf("region 400 classification = %+v, want Retryable=true Region=true", clsRegion)
+	}
+	clsOtherPrecond := classifyWorkerAPIError("FAILED_PRECONDITION: request precondition not met")
+	if clsOtherPrecond.Retryable || clsOtherPrecond.Region {
+		t.Fatalf("generic FAILED_PRECONDITION classification = %+v, want Retryable=false Region=false", clsOtherPrecond)
+	}
+
+	t.Run("silent self-heal on first short retry", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-reg-ok", paneID: "w10:p1", wsID: "w10", kind: "agy", status: "working", cwd: "/tmp", screen: "Working..."},
+		})
+		sp.workerRegionRetryWaits = []time.Duration{25 * time.Millisecond}
+		sp.st.Workers["wk-reg-ok"] = &Worker{
+			Name: "wk-reg-ok", Kind: "antigravity", Cwd: "/tmp", Task: "run task",
+			Thread: mainThread, PaneID: "w10:p1", WorkspaceID: "w10",
+			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+		}
+
+		mock.setPane("wk-reg-ok", "done", "⚠ FAILED_PRECONDITION: User location is not supported for the API use.\n❯ ")
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		w := sp.st.Workers["wk-reg-ok"]
+		st1, rc1, trig1 := w.Status, w.RetryCount, len(sp.st.Triggers)
+		sp.mu.Unlock()
+		if st1 != "retrying" || rc1 != 1 || trig1 != 0 {
+			t.Fatalf("after 1st region 400: status=%q retry=%d triggers=%d, want retrying/1/0", st1, rc1, trig1)
+		}
+
+		waitUntil(t, 2*time.Second, "region retry prompt", func() bool { return mock.promptCount() == 1 })
+		mock.setPane("wk-reg-ok", "working", "❯ "+workerRetryPrompt+"\nThinking...")
+		sp.tick(ctx)
+		mock.setPane("wk-reg-ok", "done", "❯ "+workerRetryPrompt+"\n⏺ Done cleanly.\n❯ ")
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		st2, rc2, le2 := w.Status, w.RetryCount, w.LastError
+		sp.mu.Unlock()
+		if st2 != "done" || rc2 != 0 || le2 != "" {
+			t.Fatalf("after silent region self-heal: status=%q retry=%d last_error=%q, want done/0/empty", st2, rc2, le2)
+		}
+	})
+
+	t.Run("fails cleanly after 1 short retry when region restriction persists", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-reg-fail", paneID: "w11:p1", wsID: "w11", kind: "agy", status: "working", cwd: "/tmp", screen: "Working..."},
+		})
+		sp.workerRegionRetryWaits = []time.Duration{25 * time.Millisecond}
+		sp.st.Workers["wk-reg-fail"] = &Worker{
+			Name: "wk-reg-fail", Kind: "antigravity", Cwd: "/tmp", Task: "run task",
+			Thread: mainThread, PaneID: "w11:p1", WorkspaceID: "w11",
+			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+		}
+
+		regionLine := `API Error: 400 {"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}`
+		mock.setPane("wk-reg-fail", "done", regionLine+"\n❯ ")
+		sp.tick(ctx)
+		waitUntil(t, 2*time.Second, "single region retry", func() bool { return mock.promptCount() == 1 })
+
+		mock.setPane("wk-reg-fail", "working", "❯ "+workerRetryPrompt+"\n...")
+		sp.tick(ctx)
+		mock.setPane("wk-reg-fail", "done", "❯ "+workerRetryPrompt+"\n"+regionLine+"\n❯ ")
+		sp.tick(ctx)
+
+		time.Sleep(60 * time.Millisecond)
+		if got := mock.promptCount(); got != 1 {
+			t.Fatalf("region 400 must retry at most once, got %d prompts", got)
+		}
+		sp.mu.Lock()
+		w := sp.st.Workers["wk-reg-fail"]
+		st, rc := w.Status, w.RetryCount
+		trigs := append([]*Trigger(nil), sp.st.Triggers...)
+		sp.mu.Unlock()
+		if st != "error" || rc != 1 {
+			t.Fatalf("after exhausted region retry: status=%q retry=%d, want error/1", st, rc)
+		}
+		if len(trigs) != 1 || !strings.Contains(trigs[0].Text, "region-restricted") || !strings.Contains(trigs[0].Text, "after 1 automatic retries") {
+			t.Fatalf("expected region-restricted router trigger, got %+v", trigs)
 		}
 	})
 }

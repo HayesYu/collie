@@ -1917,3 +1917,217 @@ func TestLocalPluginUpdateAllMultiGitRepoDeduplicationAndSecurity(t *testing.T) 
 		t.Fatalf("replayed batch preview_token must return 400, got %d: %s", replayRec.Code, replayRec.Body.String())
 	}
 }
+
+func TestIsWithinDirSymlinkedHomeMissingSubdir(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	realHome := filepath.Join(base, "real-home")
+	realCollieDir := filepath.Join(realHome, ".collie")
+	realPluginDir := filepath.Join(realCollieDir, "plugins", "myplugin")
+	if err := os.MkdirAll(realPluginDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existingReal := filepath.Join(realCollieDir, "existing.json")
+	if err := os.WriteFile(existingReal, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	homeLink := filepath.Join(base, "home-link")
+	if err := os.Symlink(realHome, homeLink); err != nil {
+		t.Fatal(err)
+	}
+	linkCollieDir := filepath.Join(homeLink, ".collie")
+	linkPluginDir := filepath.Join(linkCollieDir, "plugins", "myplugin")
+
+	// .collie/myplugin does not exist yet.
+	missingCfg := filepath.Join(linkCollieDir, "myplugin", "config.json")
+	if !isWithinDir(missingCfg, realCollieDir) {
+		t.Fatalf("expected %q to be within real collieDir %q", missingCfg, realCollieDir)
+	}
+	if !isWithinDir(missingCfg, linkCollieDir) {
+		t.Fatalf("expected %q to be within symlinked collieDir %q", missingCfg, linkCollieDir)
+	}
+	if !isWithinDir(missingCfg, realHome) {
+		t.Fatalf("expected %q to be within real home %q", missingCfg, realHome)
+	}
+	if !isWithinDir(missingCfg, homeLink) {
+		t.Fatalf("expected %q to be within symlinked home %q", missingCfg, homeLink)
+	}
+	if isWithinDir(missingCfg, realPluginDir) {
+		t.Fatalf("expected %q NOT to be within real plugin dir %q", missingCfg, realPluginDir)
+	}
+	if isWithinDir(missingCfg, linkPluginDir) {
+		t.Fatalf("expected %q NOT to be within symlinked plugin dir %q", missingCfg, linkPluginDir)
+	}
+
+	// Two levels of missing subdirectories under symlinked home.
+	deepMissing := filepath.Join(linkCollieDir, "a", "b", "c.json")
+	if !isWithinDir(deepMissing, realCollieDir) || !isWithinDir(deepMissing, linkCollieDir) {
+		t.Fatalf("expected multi-level missing path %q to be within collieDir", deepMissing)
+	}
+	if !isWithinDir(deepMissing, realHome) || !isWithinDir(deepMissing, homeLink) {
+		t.Fatalf("expected multi-level missing path %q to be within home", deepMissing)
+	}
+
+	// Existing file accessed through symlinked home.
+	existingViaLink := filepath.Join(linkCollieDir, "existing.json")
+	if !isWithinDir(existingViaLink, realCollieDir) || !isWithinDir(existingViaLink, linkCollieDir) {
+		t.Fatalf("expected existing symlinked file %q to be within collieDir", existingViaLink)
+	}
+	if !isWithinDir(existingViaLink, realHome) || !isWithinDir(existingViaLink, homeLink) {
+		t.Fatalf("expected existing symlinked file %q to be within home", existingViaLink)
+	}
+
+	// canonicalPluginPath resolves missing nested paths consistently across symlinked and real prefixes.
+	realMissingCfg := filepath.Join(realCollieDir, "myplugin", "config.json")
+	if gotLink, gotReal := canonicalPluginPath(missingCfg), canonicalPluginPath(realMissingCfg); gotLink != gotReal {
+		t.Fatalf("canonicalPluginPath mismatch for missing subdir: link=%q real=%q", gotLink, gotReal)
+	}
+}
+
+func TestIsWithinDirContainmentSecurity(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	innerDir := filepath.Join(root, "inner")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(innerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideExisting := filepath.Join(outside, "existing.txt")
+	if err := os.WriteFile(outsideExisting, []byte("outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	escapeLink := filepath.Join(root, "escape-link")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	goodLink := filepath.Join(root, "good-link")
+	if err := os.Symlink(innerDir, goodLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Path traversal via .. must be rejected.
+	if isWithinDir(filepath.Join(root, "..", "outside", "missing.json"), root) {
+		t.Fatalf("expected ../ traversal to be rejected")
+	}
+	if isWithinDir(filepath.Join(root, "sub", "..", "..", "outside", "existing.txt"), root) {
+		t.Fatalf("expected nested ../ traversal to be rejected")
+	}
+	if isWithinDir(root+"-sibling/file.json", root) {
+		t.Fatalf("expected sibling prefix collision to be rejected")
+	}
+
+	// Absolute paths outside root must be rejected.
+	if isWithinDir(filepath.Join(outside, "missing.json"), root) {
+		t.Fatalf("expected outside missing absolute path to be rejected")
+	}
+	if isWithinDir(outsideExisting, root) {
+		t.Fatalf("expected outside existing absolute path to be rejected")
+	}
+
+	// Symlink inside root pointing outside must be rejected whether target exists or not.
+	if isWithinDir(filepath.Join(escapeLink, "missing.json"), root) {
+		t.Fatalf("expected escape-link with missing tail file to be rejected")
+	}
+	if isWithinDir(filepath.Join(escapeLink, "deep", "missing.json"), root) {
+		t.Fatalf("expected escape-link with nested missing tail file to be rejected")
+	}
+	if isWithinDir(filepath.Join(escapeLink, "existing.txt"), root) {
+		t.Fatalf("expected escape-link with existing tail file to be rejected")
+	}
+
+	// Benign symlink pointing inside root with missing tail segments must be allowed.
+	if !isWithinDir(filepath.Join(goodLink, "config.json"), root) {
+		t.Fatalf("expected benign in-root symlink with missing file to be allowed")
+	}
+	if !isWithinDir(filepath.Join(goodLink, "nested", "config.json"), root) {
+		t.Fatalf("expected benign in-root symlink with nested missing subdir to be allowed")
+	}
+}
+
+func TestResolveConfigPathSymlinkedHomeFirstInstall(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	realHome := filepath.Join(base, "real-home")
+	realCollieDir := filepath.Join(realHome, ".collie")
+	realPluginDir := filepath.Join(realCollieDir, "plugins", "myplugin")
+	if err := os.MkdirAll(realPluginDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	homeLink := filepath.Join(base, "home-link")
+	if err := os.Symlink(realHome, homeLink); err != nil {
+		t.Fatal(err)
+	}
+	linkCollieDir := filepath.Join(homeLink, ".collie")
+
+	mgr := newLocalPluginManager(linkCollieDir, homeLink, nil, nil, nil)
+	it := &discoveredLocalPlugin{
+		id:          "myplugin",
+		dir:         filepath.Join(linkCollieDir, "plugins", "myplugin"),
+		resolvedDir: realPluginDir,
+		manifest: LocalPluginManifest{
+			ID:         "myplugin",
+			ConfigFile: "${COLLIE_DIR}/myplugin/config.json",
+			AgentFile:  "${COLLIE_DIR}/myplugin/agent.json",
+			Logs: &LocalPluginLogsSpec{
+				Type: "file",
+				Path: "${COLLIE_DIR}/myplugin/logs/app.log",
+			},
+		},
+	}
+
+	// None of .collie/myplugin or .collie/myplugin/logs exist yet.
+	cfgPath, err := mgr.resolveConfigPath(it)
+	if err != nil {
+		t.Fatalf("resolveConfigPath failed on symlinked home first install: %v", err)
+	}
+	wantCfgPath := filepath.Join(linkCollieDir, "myplugin", "config.json")
+	if cfgPath != wantCfgPath {
+		t.Fatalf("resolveConfigPath = %q, want %q", cfgPath, wantCfgPath)
+	}
+
+	logPath, err := mgr.resolveLogFilePath(it.manifest.Logs.Path, it, cfgPath)
+	if err != nil {
+		t.Fatalf("resolveLogFilePath failed on symlinked home first install: %v", err)
+	}
+	wantLogPath := filepath.Join(linkCollieDir, "myplugin", "logs", "app.log")
+	if logPath != wantLogPath {
+		t.Fatalf("resolveLogFilePath = %q, want %q", logPath, wantLogPath)
+	}
+
+	agentPath, err := mgr.resolveSubSpecPath(it.manifest.AgentFile, it.resolvedDir)
+	if err != nil {
+		t.Fatalf("resolveSubSpecPath failed on symlinked home first install: %v", err)
+	}
+	wantAgentPath := filepath.Join(linkCollieDir, "myplugin", "agent.json")
+	if agentPath != wantAgentPath {
+		t.Fatalf("resolveSubSpecPath = %q, want %q", agentPath, wantAgentPath)
+	}
+
+	// Writing atomically to cfgPath creates the missing directory and lands in realHome.
+	payload := []byte("{\"enabled\":true}\n")
+	if err := writeFileAtomic0600(cfgPath, payload); err != nil {
+		t.Fatalf("writeFileAtomic0600(%q): %v", cfgPath, err)
+	}
+	realCfgPath := filepath.Join(realCollieDir, "myplugin", "config.json")
+	got, err := os.ReadFile(realCfgPath)
+	if err != nil {
+		t.Fatalf("expected config written to real path %q: %v", realCfgPath, err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("written config mismatch: got %q, want %q", string(got), string(payload))
+	}
+	fi, err := os.Stat(realCfgPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected mode 0600 on %q, err=%v mode=%v", realCfgPath, err, fi)
+	}
+}

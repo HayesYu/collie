@@ -15,15 +15,16 @@ import (
 // "1 timer running", etc. Such an agent shows as waiting.
 
 var bgFooter = regexp.MustCompile(
-	`(?i)(\b[1-9]\d*\s+(?:background\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\b|task\(s\)|timer\(s\)|subagent\(s\)|agent\(s\)|(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\s+(?:still\s+)?running\b|active\s+timers?\b|local\s+agents?\b|running\s+(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?)\b)` +
+	`(?i)(\b[1-9]\d*\s+(?:background\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\b|task\(s\)|timer\(s\)|subagent\(s\)|agent\(s\)|(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?|monitors?)\s+(?:still\s+)?running\b|active\s+timers?\b|local\s+agents?\b|running\s+(?:tasks?|jobs?|shells?|agents?|subagents?|timers?|terminals?|monitors?)\b)` +
 		`|\bbackground\s+(?:task|shell|job|agent|subagent|timer|terminal)s?\s+(?:still\s+)?running\b|\btimer\s+(?:running|active|pending)\b)`,
 )
 
 // claudeBgShellFooterRe matches Claude Code's bottom status footer when one or
-// more background shells are still running while the main REPL prompt is idle
-// (e.g. "1 shell still running", "2 shells still running", "· 1 shell · ↓ to manage").
+// more background shells or monitors are still running while the main REPL
+// prompt is idle (e.g. "1 shell still running", "2 shells still running",
+// "· 1 shell · ↓ to manage", "· 1 monitor · ↓ to manage").
 var claudeBgShellFooterRe = regexp.MustCompile(
-	`(?i)(?:\b[1-9]\d*\s+shells?\s+still\s+running\b|·\s*[1-9]\d*\s+shells?\s*·\s*↓\s*to\s+manage)`,
+	`(?i)(?:\b[1-9]\d*\s+(?:shells?|monitors?)\s+still\s+running\b|·\s*[1-9]\d*\s+(?:shells?|monitors?)\s*·\s*↓\s*to\s+manage)`,
 )
 
 var bgPromptLineRe = regexp.MustCompile(`^[❯›>](?:\s|$)`)

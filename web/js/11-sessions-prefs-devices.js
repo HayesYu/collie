@@ -580,13 +580,15 @@
     syncRecentGroupOpen();
     const titleEl = $("#recent-title");
     const findBtn = $("#recent-find-btn");
+    const addBtn = $("#recent-add-btn");
     const inlineEl = $("#recent-inline");
     if (!inlineEl) return;
     if (titleEl) titleEl.hidden = recentFindOpen;
     if (findBtn) {
-      findBtn.hidden = recentFindOpen;
+      findBtn.hidden = recentFindOpen || (!recentFindOpen && !!findBtn._emptyHidden);
       findBtn.setAttribute("aria-expanded", String(recentFindOpen));
     }
+    if (addBtn) addBtn.hidden = recentFindOpen;
     inlineEl.hidden = !recentFindOpen;
   }
   function openRecentFind() {
@@ -733,8 +735,46 @@
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
     const visibleExt = ext.filter((e) => !isCollieExternal(e));
     const going = (e) => e.live && e.status !== "idle" && e.status !== "unknown";
+    const shouldRetireReadDoneWorker = (a) => {
+      if (!a || a.name === ROUTER) return false;
+      if (!(isCollieOwned(a) && a.name !== ROUTER)) return false;
+      if (view === "pane" && current && a.pane_id === current) return false;
+      if (activeWorkerKey && (a.pane_id === wdPaneId || a.name === wdWorkerName)) return false;
+      return herdStateOf(a) === "read-done";
+    };
+    // A worker whose last turn died on an API error has stopped for good: its
+    // pane sits idle while the red row would otherwise hang in 工作中 forever.
+    // It retires once a human has read it in the drawer, or once a newer worker
+    // on the same topic has taken over (running or already finished) — and then
+    // stays visible as a red row under 散养的 instead of being swallowed.
+    // "retrying" is NOT terminal, so it keeps its row.
+    const ERR_TAKEOVER_STATUS = new Set(["working", "starting", "waiting", "retrying", "blocked", "done"]);
+    const errTopicKeyOf = (a) => normalizeTopicKey(findWorkerForAgent(a)?.topic || a?.topic || "");
+    const hasNewerSameTopicTakeover = (a) => {
+      const key = errTopicKeyOf(a);
+      if (!key) return false;
+      const mine = liveCreatedMs(a);
+      for (const w of (sup.workers || [])) {
+        if (!w || w.ended || w.name === ROUTER) continue;
+        if ((w.name && w.name === a.name) || (w.pane_id && w.pane_id === a.pane_id)) continue;
+        if (normalizeTopicKey(w.topic) !== key) continue;
+        if ((parseCreatedMs(w.created_at) || 0) <= mine) continue;
+        if (ERR_TAKEOVER_STATUS.has(workerStatus(w) || "")) return true;
+      }
+      return false;
+    };
+    const shouldRetireErrorWorker = (a) => {
+      if (!a || a.name === ROUTER) return false;
+      if (!(isCollieOwned(a) && a.name !== ROUTER)) return false;
+      if (effectiveAgentStatus(a) !== "error") return false;
+      if (view === "pane" && current && a.pane_id === current) return false;
+      if (activeWorkerKey && (a.pane_id === wdPaneId || a.name === wdWorkerName)) return false;
+      if (herdSeenMap()[herdPaneKey(a)] === herdSigOf(a)) return true;
+      return hasNewerSameTopicTakeover(a);
+    };
     const blockedPanes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
-    const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked");
+    const retiredErrPanes = state.agents.filter((a) => shouldRetireErrorWorker(a));
+    const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked" && !shouldRetireReadDoneWorker(a) && !shouldRetireErrorWorker(a));
     const live = [...panes, ...visibleExt.filter(going)].sort(compareLiveSession);
     const totalLive = live.length + blockedPanes.length;
     const busy = live.filter((s) => LIVE_BUSY_STATUS.has(s.pane_id ? effectiveAgentStatus(s) : s.status)).length;
@@ -780,7 +820,7 @@
       liveItems.push({ key: "__live_more__", sig: moreHtml, html: moreHtml });
     }
     if (!liveItems.length) {
-      const emptyHtml = `<li class="empty-hint">${esc(tx("side.liveEmpty", "没有在跑的会话。点右上角 + 新建，或让 Collie 派一个。"))}</li>`;
+      const emptyHtml = `<li class="empty-hint">${esc(tx("side.liveEmpty", "目前没有运行中的任务，直接和 Collie 说就好。"))}</li>`;
       liveItems.push({ key: "__live_empty__", sig: emptyHtml, html: emptyHtml });
     }
     const recGrp = $("#recent-group"), grpB = gmSnap([recGrp, $("#shell-group")]), wasHid = !!recGrp?.hidden;
@@ -825,6 +865,8 @@
     // Recent sessions newest first (excluding Collie's own).
     const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
     const recent = [
+      // Retired error workers stay reviewable here (red badge + last_error intact).
+      ...retiredErrPanes.map((a) => ({ id: "p:" + a.pane_id, t: liveCreatedMs(a) || 0, html: itemSpec(a, wtMap, entries).html })),
       ...visibleExt.filter((e) => !going(e)).map((e) => ({ id: e.id, t: +new Date(e.updated || e.started) || 0, html: extRow(e) })),
       ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ id: "h:" + h.id, t: +new Date(h.ended) || 0, html: histRow(h) })),
     ].sort((x, y) => y.t - x.t);
@@ -881,7 +923,12 @@
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
       const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
       if (cur) shown = [...shown, cur];
-      $("#recent-group").hidden = !recentFindOpen && !recent.length;
+      const findBtn = $("#recent-find-btn");
+      if (findBtn) {
+        findBtn._emptyHidden = recent.length === 0;
+        findBtn.hidden = recentFindOpen || recent.length === 0;
+      }
+      $("#recent-group").hidden = false;
       recentSpecs = shown.map((x) => ({ key: "rc:" + x.id, sig: x.html, html: x.html }));
       const recentRest = Math.max(0, recent.length - RECENT_PLAN_A_N);
       if (recent.length > RECENT_PLAN_A_N) {
@@ -1075,13 +1122,12 @@
     const item = ev.target.closest("a.item[data-side-worker]");
     if (!item) return;
     ev.preventDefault();
-    // Opening the worker drawer counts as viewing the pane: settle its herd cue.
+    openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
+    // Opening the worker drawer counts as viewing the pane: settle its herd cue while keeping it highlighted until closed.
     if (item.dataset.paneId) {
       markHerdSeenForPane(item.dataset.paneId);
-      // Re-render immediately so done-unread settles on click.
       renderSessions();
     }
-    openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
   };
   $("#live-list").addEventListener("click", (ev) => {
     const closeBtn = ev.target.closest(".item-close-btn");
@@ -1117,9 +1163,17 @@
     if (paneId) markHerdSeenForPane(paneId);
     openWorkerFromAnywhere({ worker, paneId });
   });
-  $("#rail-new-btn")?.addEventListener("click", (e) => {
+  $("#recent-add-btn")?.addEventListener("click", (e) => {
+    e.preventDefault();
     e.stopPropagation();
-    togglePlusMenu(e.currentTarget, { focusFirst: e.detail === 0 });
+    if (sideOverlayOpen) setSideOverlayOpen(false);
+    openLauncher({ mode: "agent" });
+  });
+  $("#shell-add-btn")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (sideOverlayOpen) setSideOverlayOpen(false);
+    openLauncher({ mode: "shell" });
   });
   $("#rail-peers")?.addEventListener("click", () => openPeerModal("auto"));
   $("#nav-peers")?.addEventListener("click", () => openPeerModal("auto"));
@@ -1313,22 +1367,132 @@
   });
   applyLook();
 
+  function parsePrefsHashTab(h) {
+    const s = String(h || "");
+    if (!s.startsWith("#/prefs?")) return "";
+    try {
+      const raw = (new URLSearchParams(s.slice(8)).get("tab") || "").trim().toLowerCase();
+      return ["collie", "notify", "appearance"].includes(raw) ? raw : "";
+    } catch { return ""; }
+  }
+  function normalizePrefsTab(t) {
+    return ["collie", "notify", "appearance"].includes(t) ? t : "collie";
+  }
+  let prefsTab = normalizePrefsTab(store.get("prefsTab", "collie"));
+  let prefsSettingsSeq = 0;
+  function syncPrefsTabsUI(activeTab = prefsTab) {
+    const btns = $$("#prefs-tabs button");
+    for (const b of btns) {
+      const on = b.dataset.prefsTab === activeTab;
+      b.classList.toggle("on", on);
+      b.setAttribute?.("aria-selected", on ? "true" : "false");
+      b.tabIndex = on ? 0 : -1;
+    }
+    const body = $("#prefs-body");
+    if (body && typeof body.querySelectorAll === "function") {
+      body.querySelectorAll(".prefs-panel[data-prefs-panel]").forEach((p) => {
+        p.hidden = p.dataset.prefsPanel !== activeTab;
+      });
+    }
+  }
+  function setPrefsTab(t) {
+    const next = normalizePrefsTab(t);
+    if (prefsTab === next && $("#prefs-body")?._prefsRendered) {
+      syncPrefsTabsUI(next);
+      return;
+    }
+    prefsTab = next;
+    store.set("prefsTab", prefsTab);
+    if (location.hash.startsWith("#/prefs?")) replaceHash("#/prefs");
+    syncPrefsTabsUI(prefsTab);
+    const body = $("#prefs-body");
+    if (body && body.scrollTop) {
+      markProgrammaticScroll();
+      body.scrollTop = 0;
+    }
+    if (!body?._prefsRendered) renderPrefs();
+    if ((prefsTab === "collie" || prefsTab === "notify") && !autoCache.settings?.data) {
+      openPrefs();
+    }
+  }
+  const prefsTabsEl = $("#prefs-tabs");
+  if (prefsTabsEl) {
+    syncPrefsTabsUI(prefsTab);
+    prefsTabsEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-prefs-tab]");
+      if (!btn) return;
+      setPrefsTab(btn.dataset.prefsTab);
+      btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    });
+    prefsTabsEl.addEventListener("keydown", (e) => {
+      const btns = $$("#prefs-tabs button");
+      if (!btns.length) return;
+      const cur = btns.indexOf(document.activeElement);
+      if (cur < 0) return;
+      let next = -1;
+      if (e.key === "ArrowRight") next = (cur + 1) % btns.length;
+      else if (e.key === "ArrowLeft") next = (cur - 1 + btns.length) % btns.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = btns.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      btns[next].focus?.({ preventScroll: true });
+      btns[next].click?.();
+    });
+  }
+  function openPrefs(restore = null) {
+    prefsTab = normalizePrefsTab(prefsTab);
+    syncPrefsTabsUI(prefsTab);
+    renderPrefs(restore);
+    const seq = ++prefsSettingsSeq;
+    const warm = autoCache.settings?.data;
+    const body = $("#prefs-body");
+    if (!pluginCatalogByMachine.has("")) {
+      loadAgentPlugins("", false).then(() => {
+        if (view === "prefs" && autoCache.settings?.data) patchSettingsPluginsInPlace($("#prefs-body"), autoCache.settings.data);
+      }).catch(() => {});
+    }
+    fetchSettingsCached().then((r) => {
+      if (seq !== prefsSettingsSeq || view !== "prefs" || !r?.settings) return;
+      const wm = r.settings.worker_machine || "";
+      if (wm && !pluginCatalogByMachine.has(wm)) {
+        loadAgentPlugins(wm, false).then(() => {
+          if (view === "prefs" && autoCache.settings?.data) patchSettingsPluginsInPlace($("#prefs-body"), autoCache.settings.data);
+        }).catch(() => {});
+      }
+      const nextSig = computeSettingsSig(r);
+      if (!warm || body?._prefsSettingsSig !== nextSig) {
+        renderPrefs();
+      }
+    }).catch(() => {});
+  }
+
   function renderPrefs(restore = null) {
     const body = $("#prefs-body");
+    if (!body) return;
+    prefsTab = normalizePrefsTab(prefsTab);
+    syncPrefsTabsUI(prefsTab);
     const env = notifyEnvState();
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     const devOn = prefs.devMode();
     const langPref = prefs.lang();
+    const setData = autoCache?.settings?.data || null;
+    const setSig = setData ? computeSettingsSig(setData) : "";
+    const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
+    const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
     const sig = [
-      curLang(), langPref, prefs.theme(), prefs.accent(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      curLang(), prefsTab, langPref, prefs.theme(), prefs.accent(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
+      prefs.sound() ? 1 : 0,
       `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
+      `set:${setSig}`, `m:${machSig}`,
     ].join("|");
     if (body._prefsSig === sig && body._prefsRendered) {
       if (restore) restoreSimpleScroll(body, restore);
       return;
     }
     body._prefsSig = sig;
+    body._prefsSettingsSig = setSig;
     body._prefsRendered = true;
     const seg = (key, cur, opts) => `<div class="seg" data-pref="${key}">${opts.map(([v, label]) =>
       `<button type="button" data-v="${v}" class="${v === cur ? "on" : ""}">${label}</button>`).join("")}</div>`;
@@ -1345,6 +1509,34 @@
     const notifyCtl = env.active
       ? `<div class="pref-ctls"><button type="button" class="btn small ghost pref-test-btn" data-act="test-notify">${esc(tx("prefs.testBtn", "测试"))}</button>${sw("notify", true)}</div>`
       : sw("notify", false, !env.supported);
+    const s = setData?.settings || null;
+    const colliePanelHtml = setData
+      ? settingsCollieHTML(setData)
+      : `<div class="card set-sec"><p class="panel-intro">${esc(tx("common.loading", "读取中…"))}</p></div>`;
+    const notifyLevelVal = s?.notify_level === "normal" ? "normal" : "quiet";
+    const notifyChanParts = [];
+    if (s?.notify_lark) notifyChanParts.push("lark-cli");
+    if (s?.notify_webhook) notifyChanParts.push("Webhook");
+    const notifyChanSummary = notifyChanParts.length
+      ? tx("prefs.notifyChanActive", "已启用：{list}", { list: notifyChanParts.join(" · ") })
+      : tx("prefs.notifyChanNone", "暂未配置外部推送渠道，可在「自动化 → 接入」添加飞书或 Webhook");
+    const notifyPanelHtml = `<div class="prefs">
+      <div class="card"><div class="card-h">${esc(tx("prefs.notify", "通知"))}</div>
+        ${row(esc(tx("prefs.browserNotify", "浏览器通知")), esc(env.text), notifyCtl, env.warn)}
+        ${row(esc(tx("prefs.sound", "消息提示音")), esc(tx("prefs.soundSub", "Collie 有新回复、agent 完成或需要你确认时「叮咚」一声；仅对本设备生效")), `<div class="pref-ctls"><button type="button" class="btn small ghost pref-test-btn" data-act="test-sound">${esc(tx("prefs.soundTest", "试听"))}</button>${sw("sound", prefs.sound())}</div>`)}
+        ${row(esc(tx("set.notifyWhenLabel", "什么时候推送")), esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推")),
+          `<select id="prefs-notify-level" class="prefs-sel" aria-label="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}">
+            <option value="quiet"${notifyLevelVal === "quiet" ? " selected" : ""}>${esc(tx("set.notifyQuiet", "只在需要你时"))}</option>
+            <option value="normal"${notifyLevelVal === "normal" ? " selected" : ""}>${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option>
+          </select>`)}
+      </div>
+      <div class="card"><div class="card-h">${esc(tx("prefs.channelsTitle", "外部推送与移动端"))}</div>
+        ${row(esc(tx("prefs.channelsLabel", "飞书 / Webhook 通知渠道")), esc(notifyChanSummary),
+          `<button type="button" class="btn small" data-go-tab="integrations" data-go-adv="1">${esc(tx("prefs.manageChannels", "前往配置"))}</button>`)}
+        ${row(esc(tx("nudge.sheetTitle", "在手机上接着看")), esc(tx("nudge.sheetSub", "合上电脑后，随时用手机查看进展或拍板确认。")),
+          `<button type="button" class="btn small ghost" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
+      </div>
+    </div>`;
     // #t17083 restrained personalization card: nickname + cropped avatar.
     const idName = identityProfile.assistant_name || "";
     const idMax = identityProfile.max_name_runes || 32;
@@ -1373,7 +1565,11 @@
         </div>
       </div>
     </div>`;
-    body.innerHTML = `<div class="prefs">
+    const onlineCnt = machines.filter((m) => (m.local ? state.ok : m.online)).length;
+    const devSummary = machines.length > 1
+      ? tx("side.machinesOnline", "{online}/{total} 台电脑在线", { online: onlineCnt, total: machines.length })
+      : (onlineCnt > 0 ? tx("side.localOnline", "本机在线") : tx("side.herdrUnavailable", "herdr 不可用"));
+    const appearancePanelHtml = `<div class="prefs">
       ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
         ${row(esc(tx("prefs.lang", "语言")), esc(tx("prefs.langSub", "自动时跟随系统语言，切换后立即生效")), langSeg(langPref))}
@@ -1385,9 +1581,8 @@
         ${row(esc(tx("prefs.sendKey", "发送消息")), esc(tx("prefs.sendKeySub", "另一种按法用来换行；Shift+Enter 总是换行")), seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
         ${row(esc(tx("prefs.fold", "折叠连续的工具步骤")), esc(tx("prefs.foldSub", "超过 3 步时收成一行，只露出最后一步")), sw("fold", prefs.fold()))}
       </div>
-      <div class="card"><div class="card-h">${esc(tx("prefs.notify", "通知"))}</div>
-        ${row(esc(tx("prefs.browserNotify", "浏览器通知")), esc(env.text), notifyCtl, env.warn)}
-        ${row(esc(tx("prefs.sound", "消息提示音")), esc(tx("prefs.soundSub", "Collie 有新回复、agent 完成或需要你确认时「叮咚」一声；仅对本设备生效")), `<div class="pref-ctls"><button type="button" class="btn small ghost pref-test-btn" data-act="test-sound">${esc(tx("prefs.soundTest", "试听"))}</button>${sw("sound", prefs.sound())}</div>`)}
+      <div class="card"><div class="card-h">${esc(tx("dev.title", "设备"))}</div>
+        ${row(esc(tx("side.devicesConn", "设备与连接")), esc(devSummary), `<a class="btn small" href="#/devices">${esc(tx("prefs.manageDevices", "管理设备与配对"))}</a>`)}
       </div>
       <div class="card"><div class="card-h">${esc(tx("prefs.dev", "开发者"))}</div>
         ${row(esc(tx("prefs.devMode", "开发者模式")), esc(tx("prefs.devModeSub", "在工作会话中显示底层终端屏幕与原始日志视图")), sw("devMode", devOn))}
@@ -1396,11 +1591,67 @@
       <div class="card"><div class="card-h">${esc(tx("prefs.auth", "登录状态"))}</div>
         ${row(esc(tx("prefs.logout", "退出登录")), esc(tx("prefs.logoutSub", "清除当前浏览器的登录凭证，下次需要重新配对或输入访问令牌")), `<button type="button" class="btn small danger-ghost" data-act="logout">${esc(tx("prefs.logout", "退出登录"))}</button>`)}
       </div>
-      <p class="panel-intro">${tx("prefs.footerHtml", 'Collie 本身的设置（它自己用哪个 agent、派活默认在哪台电脑、通知机器人）在 <a href="#/auto?tab=settings" data-auto-tab="settings">自动化 → 设置</a>；电脑和手机的连接在 <a href="#/devices">设备</a>。')}</p>
     </div>`;
+    body.innerHTML = `
+      <div class="prefs-panel" data-prefs-panel="collie"${prefsTab === "collie" ? "" : " hidden"}>${colliePanelHtml}</div>
+      <div class="prefs-panel" data-prefs-panel="notify"${prefsTab === "notify" ? "" : " hidden"}>${notifyPanelHtml}</div>
+      <div class="prefs-panel" data-prefs-panel="appearance"${prefsTab === "appearance" ? "" : " hidden"}>${appearancePanelHtml}</div>`;
+    if (setData) {
+      const form = $("#prefs-settings-form");
+      if (form) bindSettings(form);
+    }
     if (restore) restoreSimpleScroll(body, restore);
   }
+  $("#prefs-body").addEventListener("submit", (e) => {
+    if (e.target?.id === "prefs-settings-form") {
+      e.preventDefault();
+      e.target._autoSave?.flush();
+    }
+  });
+  $("#prefs-body").addEventListener("change", async (e) => {
+    if (e.target?.id === "prefs-notify-level") {
+      const nextLevel = e.target.value === "normal" ? "normal" : "quiet";
+      try {
+        const cur = ((await fetchSettingsCached()) || {}).settings || {};
+        const res = await api("/api/super/settings", { body: { settings: { ...cur, notify_level: nextLevel } } });
+        if (res?.settings) {
+          cacheSettingsData(res, true);
+          // 通知级别在这里保存，而「Collie 与派活」面板的 autosave 闭包仍握着旧快照；
+          // 同步进所有存活的 base，避免下一次 autosave 把这次保存静默回写覆盖。
+          noteSettingsSaved(res.settings);
+        }
+        toast(tx("common.saved", "已保存"));
+      } catch (err) {
+        toast(err.message, "attn");
+      }
+    }
+  });
   $("#prefs-body").addEventListener("click", async (e) => {
+    const goTabBtn = e.target.closest("button[data-go-tab]");
+    if (goTabBtn) {
+      autoTab = normalizeAutoTab(goTabBtn.dataset.goTab);
+      store.set("autoTab", autoTab);
+      location.hash = "#/auto";
+      if (goTabBtn.dataset.goAdv) {
+        const openAdvFold = (tries) => {
+          const d = $("#int-adv-fold");
+          if (d) {
+            d.open = true;
+            loadLarkStatus("#int-adv-lark-who", "integrations", false);
+          } else if (tries < 25) {
+            setTimeout(() => openAdvFold(tries + 1), 100);
+          }
+        };
+        setTimeout(() => openAdvFold(0), 60);
+      }
+      return;
+    }
+    const memBtn = e.target.closest('button[data-act="mem-export"], button[data-act="mem-import"]');
+    if (memBtn) {
+      if (memBtn.dataset.act === "mem-export") exportMemoryZipUI(memBtn);
+      else if (memBtn.dataset.act === "mem-import" && memImportFile) { memImportFile.value = ""; memImportFile.click(); }
+      return;
+    }
     const link = e.target.closest("a[data-auto-tab]");
     if (link) autoTab = link.dataset.autoTab;
     const b = e.target.closest(".seg[data-pref] button, .accent-pick[data-pref] button, button.switch[data-pref]");
@@ -1855,13 +2106,10 @@
     return out;
   }
   function updatePillButtons() {
-    return [$("#update-all-btn"), $("#collie-update-btn")].filter(Boolean);
+    return [$("#update-all-btn")].filter(Boolean);
   }
   function renderUpdateEntry() {
     const btns = updatePillButtons();
-    const updateDot = $("#collie-update-dot");
-    const updateSep = $("#collie-update-sep");
-    const moreBtn = $("#collie-menu-btn");
     if (!btns.length) return;
     const list = outdatedOnlineMachines();
     for (const k of [...updateFlow.errors.keys()]) {
@@ -1876,15 +2124,7 @@
         b.removeAttribute("aria-disabled");
         b.classList.remove("busy", "failed");
       }
-      if (updateSep) updateSep.hidden = true;
-      if (updateDot) {
-        updateDot.hidden = true;
-        updateDot.classList.remove("is-failed");
-      }
-      if (moreBtn) {
-        moreBtn.title = tx("common.more", "更多");
-        moreBtn.setAttribute("aria-label", tx("common.more", "更多"));
-      }
+      if (typeof chpOpen !== "undefined" && chpOpen) renderCollieHeadPop();
       syncDeviceUpdateButtons();
       return;
     }
@@ -1928,16 +2168,7 @@
       b.setAttribute("aria-label", aria);
       if (b.innerHTML !== html) b.innerHTML = html;
     }
-    if (updateSep) updateSep.hidden = false;
-    if (updateDot) {
-      updateDot.hidden = false;
-      updateDot.classList.toggle("is-failed", cls === "failed");
-    }
-    if (moreBtn) {
-      const moreLbl = cls === "failed" ? tx("upd.moreFailed", "更多（更新失败，可重试）") : latest ? tx("upd.moreNew", "更多（有新版本 {ver}）", { ver: latest }) : tx("upd.moreBusy", "更多（正在更新）");
-      moreBtn.title = moreLbl;
-      moreBtn.setAttribute("aria-label", moreLbl);
-    }
+    if (typeof chpOpen !== "undefined" && chpOpen) renderCollieHeadPop();
     syncDeviceUpdateButtons();
   }
   function syncDeviceUpdateButtons() {

@@ -440,8 +440,8 @@ func TestRouterDocCalmContractAndByteBudget(t *testing.T) {
 	doc := string(b)
 
 	// Strictly disciplined prompt size (shorter than prior ~12.2 KB baseline).
-	if len(b) > 12500 {
-		t.Fatalf("ROUTER.md grew too large (%d bytes > 12500)", len(b))
+	if len(b) > 12700 {
+		t.Fatalf("ROUTER.md grew too large (%d bytes > 12700)", len(b))
 	}
 	for _, want := range []string{
 		"Keep turns light and responsive: delegate deep dives to workers, and send each reply as you handle its event.",
@@ -453,6 +453,7 @@ func TestRouterDocCalmContractAndByteBudget(t *testing.T) {
 		"Make every `--opt` a distinct, concrete next action (the UI already has a free-text reply box).",
 		"new side-work from patrols",
 		"**Ask first** (`--opt` buttons)",
+		"say plainly that the task is unfinished and which step awaits the human",
 		"At natural milestones (deliverable done, batch merged, before release), surface deferred plans whose trigger is now met and 1–2 high-value next steps you spotted.",
 	} {
 		if !strings.Contains(doc, want) {

@@ -21,26 +21,12 @@ const cssSrc = require("./scripts/web-bundle.cjs").readWebAppCSS();
 const appSrc = require("./scripts/web-bundle.cjs").readWebAppJS();
 
 // ─── 1. Static HTML / CSS Contracts ───
-// 1a) Update capsule moved out of mobile top bar into #collie-menu top, with 5px green dot on ⋯
+// 1a) Topbar right keeps only Search and Notebook; topbar ⋯ menu is removed and troubleshooting/update lives in #collie-head-pop + sidebar footer
 const collieHeadBlock = htmlSrc.match(/<section class="view" id="v-collie"[\s\S]*?<\/header>/)?.[0] || "";
 assert.ok(collieHeadBlock, "expected #v-collie header in index.html");
-const headActsBeforeMenu = collieHeadBlock.split('<div class="menu-wrap">')[0] || "";
-assert.ok(!headActsBeforeMenu.includes('id="collie-update-btn"'), "#collie-update-btn must not sit directly in the top bar before menu-wrap");
-const collieMenuBlock = collieHeadBlock.match(/<div class="menu" id="collie-menu" hidden>([\s\S]*?)<\/div>/)?.[1] || "";
-assert.ok(collieMenuBlock.includes('id="collie-update-btn"') && collieMenuBlock.includes('id="collie-update-sep"'), "#collie-menu must host #collie-update-btn and #collie-update-sep");
-assert.ok(
-  collieMenuBlock.indexOf('id="collie-update-btn"') < collieMenuBlock.indexOf('data-act="router-open"'),
-  "#collie-update-btn must appear at the very top of #collie-menu",
-);
-const moreBtnBlock = collieHeadBlock.match(/<button[^>]*id="collie-menu-btn"[\s\S]*?<\/button>/)?.[0] || "";
-assert.ok(
-  moreBtnBlock.includes('data-menu="collie-menu"')
-    && moreBtnBlock.includes('aria-label="更多"')
-    && moreBtnBlock.includes('id="collie-update-dot"'),
-  "#collie-menu-btn must carry aria-label and mobile update dot",
-);
-assert.match(cssSrc, /\.menu-update-dot\s*\{[\s\S]*?width:\s*5px;\s*height:\s*5px;[\s\S]*?background:\s*var\(--ok\);/, "mobile ⋯ update indicator must be a 5px green dot");
-assert.ok(cssSrc.includes("@media (min-width: 761px) {\n  .mobile-only { display: none !important; }"), "desktop (>760px) hides mobile-only update dot and menu entry");
+assert.ok(!collieHeadBlock.includes('id="collie-menu-btn"') && !collieHeadBlock.includes('id="collie-menu"'), "topbar ⋯ menu must be removed");
+assert.ok(collieHeadBlock.includes('id="super-search-btn"') && collieHeadBlock.includes('id="open-notes-btn"'), "topbar right keeps Search and Notebook");
+assert.ok(appSrc.includes('chp-maint-fold') && appSrc.includes('data-chp-maint="update"'), "#collie-head-pop hosts collapsible troubleshooting & update entry");
 
 // 1b) Both desktop and mobile show minimalist plain-text 小本本 (no icon, i18n-friendly) & inline unread dot
 const notesBtnHtml = collieHeadBlock.match(/<button[^>]*id="open-notes-btn"[\s\S]*?<\/button>/)?.[0] || "";
@@ -281,7 +267,7 @@ const instrumented = appSrc.replace(
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
 
-// 2a) Up-to-date hides menu update item, divider, and 5px green dot
+// 2a) Up-to-date hides sidebar update pill
 T.setVersionInfo({
   version: "v0.3.12",
   latest: "v0.3.12",
@@ -289,12 +275,9 @@ T.setVersionInfo({
   machines: [{ local: true, name: "hub", version: "v0.3.12", online: true }],
 });
 T.renderUpdateEntry();
-assert.equal(getEl("#collie-update-btn").hidden, true);
-assert.equal(getEl("#collie-update-sep").hidden, true);
-assert.equal(getEl("#collie-update-dot").hidden, true);
-assert.equal(getEl("#collie-menu-btn").getAttribute("aria-label"), "更多");
+assert.equal(getEl("#update-all-btn").hidden, true);
 
-// 2b) Outdated version shows menu update item with full label + divider + 5px green dot on ⋯
+// 2b) Outdated version shows sidebar update pill with full label
 T.setVersionInfo({
   version: "v0.3.11",
   latest: "v0.3.12",
@@ -302,20 +285,14 @@ T.setVersionInfo({
   machines: [{ local: true, name: "hub", version: "v0.3.11", online: true }],
 });
 T.renderUpdateEntry();
-assert.equal(getEl("#collie-update-btn").hidden, false);
-assert.ok(getEl("#collie-update-btn").innerHTML.includes("更新到 v0.3.12"), "menu update button shows full version label");
-assert.equal(getEl("#collie-update-sep").hidden, false);
-assert.equal(getEl("#collie-update-dot").hidden, false);
-assert.equal(getEl("#collie-update-dot").classList.contains("is-failed"), false);
-assert.equal(getEl("#collie-menu-btn").getAttribute("aria-label"), "更多（有新版本 v0.3.12）");
+assert.equal(getEl("#update-all-btn").hidden, false);
+assert.ok(getEl("#update-all-btn").innerHTML.includes("更新到 v0.3.12"), "update button shows full version label");
 
-// 2c) Failed update switches indicator dot to amber failed state and shows retry label
+// 2c) Failed update marks update button failed and shows retry label
 T.setUpdateFlow({ busy: false, phase: "failed", failedMachine: "hub", error: "network timeout" });
 T.renderUpdateEntry();
-assert.equal(getEl("#collie-update-btn").classList.contains("failed"), true);
-assert.ok(getEl("#collie-update-btn").innerHTML.includes("重试更新"));
-assert.equal(getEl("#collie-update-dot").hidden, false);
-assert.equal(getEl("#collie-update-dot").classList.contains("is-failed"), true);
+assert.equal(getEl("#update-all-btn").classList.contains("failed"), true);
+assert.ok(getEl("#update-all-btn").innerHTML.includes("重试更新"));
 
 // 2d) Reply options preserve full <=16-char labels verbatim without truncation
 const entry = {

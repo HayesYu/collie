@@ -466,6 +466,12 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	paused := sp.st.Settings.Paused
 	hubUpdating := sp.hubUpdating || sp.hubRestartWaiters > 0
 	launched, asked := sp.routerLaunchAt, sp.routerAskedAt
+	eff := sp.effectiveRouterSettingsLocked()
+	pending := sp.routerPendingLocked(a.Kind, eff)
+	launching, retrying := sp.routerLaunching, sp.routerRetrying
+	pendingAck := len(sp.routerPendingAck) > 0
+	typing := now.Before(sp.webTypingUntil)
+	retryAfter := sp.pendingHandoverRetryAfter
 	sp.mu.Unlock()
 
 	kind := normalizeRouterLiveKind(a.Kind)
@@ -510,6 +516,43 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 		}
 		return
 	}
+	// Automatically and silently apply pending router settings (e.g. model switch)
+	// in the first safe idle window without requiring a manual banner click.
+	if pending && !paused && !hubUpdating && idle && !queued && asked.IsZero() && !pendingAck && !launching && !retrying && !typing &&
+		(retryAfter.IsZero() || !now.Before(retryAfter)) && sp.s != nil && sp.s.herdr != nil {
+		if sess != "" {
+			if err := sp.writeRouterFiles(); err != nil {
+				log.Printf("router files: %v", err)
+			}
+			if err := sp.s.herdr.Prompt(ctx, routerName, sp.handoverPrompt(u)); err != nil {
+				log.Printf("pending auto-handover prompt: %v", err)
+				sp.mu.Lock()
+				sp.pendingHandoverRetryAfter = now.Add(30 * time.Second)
+				sp.mu.Unlock()
+				return
+			}
+			hNew := &handover{at: now, kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
+			sp.mu.Lock()
+			sp.handover = hNew
+			sp.routerIdleSince = time.Time{}
+			sp.pendingHandoverRetryAfter = time.Time{}
+			sp.addSilentEntryLocked("event", mainThread, "Collie 新模型配置已保存，正在无感交接记忆并切换新会话", "", "info")
+			sp.mu.Unlock()
+			sp.setActiveHandover(hNew)
+			return
+		}
+		sp.mu.Lock()
+		sp.pendingHandoverRetryAfter = now.Add(30 * time.Second)
+		sp.mu.Unlock()
+		if err := sp.RestartRouter(ctx); err != nil {
+			log.Printf("pending auto-restart: %v", err)
+		} else {
+			sp.mu.Lock()
+			sp.pendingHandoverRetryAfter = time.Time{}
+			sp.mu.Unlock()
+		}
+		return
+	}
 	// Only between conversations: nothing queued, the last batch answered, and
 	// not right after a (re)start.
 	rotate, reason := shouldRotateForSize(u, at)
@@ -532,7 +575,7 @@ func (sp *Super) checkHandoverAt(ctx context.Context, live map[string]liveAgent,
 	if reason == "tokens" && u.Pct() < at {
 		notice = fmt.Sprintf("Collie 的上下文已达 %dK tokens（%d%%），正在把要记住的事写进记忆，马上换一个新会话", (u.Used+500)/1000, u.Pct())
 	}
-	sp.addEntryLocked("event", mainThread, notice, "", "info")
+	sp.addSilentEntryLocked("event", mainThread, notice, "", "info")
 	sp.mu.Unlock()
 	sp.setActiveHandover(hNew)
 }
@@ -773,7 +816,7 @@ func (sp *Super) RequestHandover(ctx context.Context) (int, error) {
 	hNew := &handover{at: time.Now(), kind: kind, session: sess, pane: a.Pane, pct: u.Pct()}
 	sp.mu.Lock()
 	sp.handover = hNew
-	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
+	sp.addSilentEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
 	sp.mu.Unlock()
 	sp.setActiveHandover(hNew)
 	return u.Pct(), nil
@@ -859,7 +902,7 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 	sp.routerUsage = ctxUsage{}
 	sp.routerPrevUnflushed = nil
 	sp.resetRouterBaselineLocked(true)
-	sp.addEntryLocked("event", mainThread, msg, histRef, "info")
+	sp.addSilentEntryLocked("event", mainThread, msg, histRef, "info")
 	sp.mu.Unlock()
 	sp.clearActiveHandover()
 }

@@ -25,7 +25,8 @@ const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 
 // ─── 1. Static HTML / CSS / Demo Sync Contracts ───
 for (const [name, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html", demoHtmlSrc]]) {
-  assert.ok(src.includes('id="wd-meta-kind"'), name + " must declare inline mobile #wd-meta-kind");
+  assert.ok(src.includes('id="wd-mp-tags"') && src.includes('id="wd-status"'), name + " must declare minimal #wd-status line and #wd-mp-tags details inside More popover");
+  assert.ok(!src.includes('id="wd-meta-kind"') && !src.includes('id="wd-thread-btn"') && !src.includes('id="wd-interrupt"') && !src.includes('id="wd-popout"'), name + " must keep top worker drawer header minimal without redundant badges or icon clutter");
   assert.ok(
     src.includes('id="wd-more-btn"') &&
       src.includes('popovertarget="wd-more-menu"') &&
@@ -409,8 +410,10 @@ T.setSup({
 });
 
 T.openWorkerDrawer({ worker: "impl-parser-cleanup", fromThreadRoot: "e1", title: "沉淀解析模块", note: "13:36 已派发" });
-assert.equal(getEl("#wd-meta-kind").textContent, "antigravity");
-assert.equal(getEl("#wd-meta-kind").hidden, false);
+assert.equal(getEl("#wd-mp-tags").hidden, false);
+assert.ok(getEl("#wd-mp-tags").innerHTML.includes("antigravity"), "engine tag lives inside #wd-mp-tags");
+assert.ok(getEl("#wd-mp-tags").innerHTML.includes("Collie 派出"), "role tag lives inside #wd-mp-tags");
+assert.ok(getEl("#wd-status").innerHTML.includes("wd-status-txt"), "header second line renders concise #wd-status");
 assert.equal(getEl("#wd-mp-cwd-text").textContent, "~/workspace/app");
 assert.equal(getEl("#wd-mp-thread").hidden, false);
 assert.equal(getEl("#wd-mp-screen").hidden, false);

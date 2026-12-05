@@ -327,3 +327,139 @@ func TestIntegrationRateLimitAntiStorm(t *testing.T) {
 		t.Fatalf("expected folded storm summary, got %q", last.Text)
 	}
 }
+
+type halfOpenFakeIntegration struct {
+	*fakeIntegration
+	halfOpen bool
+}
+
+func (h *halfOpenFakeIntegration) SupportsAuthHalfOpen(_ IntegrationConfig) bool {
+	return h.halfOpen
+}
+
+func TestIntegrationAuthCircuitBreakHalfOpenRecoveryAndCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("half_open_stays_quiet_in_error_then_recovers", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, _ := openDB(filepath.Join(dir, "herd.db"))
+		defer db.Close()
+		st, _ := initState(db, dir, defaultSettings)
+		sec, _ := openSecretStore(dir)
+		_ = sec.Update("cli-auth", map[string]string{"token": "sec_half_open_secret_999"})
+		sp := &Super{db: db, st: st, subs: map[chan struct{}]bool{}}
+		mgr := newIntegrationManager(sp, db, sec)
+		mgr.authHalfOpenInterval = 40 * time.Millisecond
+
+		var sawConnectingOnHalfOpen atomic.Bool
+		var attempt atomic.Int32
+		adapter := &halfOpenFakeIntegration{
+			halfOpen: true,
+			fakeIntegration: &fakeIntegration{
+				kind:       "cli-auth",
+				configured: true,
+				runFn: func(ctx context.Context, cfg IntegrationConfig, sink EventSink) error {
+					n := attempt.Add(1)
+					sink.ReportHealth(HealthConnecting, "checking auth...")
+					if n == 2 {
+						// During a half-open probe, ReportHealth(HealthConnecting) must be
+						// suppressed so UI stays steadily in HealthError without flickering.
+						if mgr.Health("cli-auth").State == HealthConnecting {
+							sawConnectingOnHalfOpen.Store(true)
+						}
+					}
+					if n <= 2 {
+						return fmt.Errorf("%w: token sec_half_open_secret_999 expired", ErrAuthFailed)
+					}
+					sink.ReportHealth(HealthConnected, "已连通 · @relogged")
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			},
+		}
+
+		mgr.Register(adapter)
+		_ = saveIntegration(db, IntegrationRecord{Kind: "cli-auth", Enabled: true, Config: json.RawMessage(`{}`)})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Stop(time.Second)
+
+		seenError := false
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			h := mgr.Health("cli-auth")
+			if h.State == HealthError {
+				if strings.Contains(h.LastError, "sec_half_open_secret_999") {
+					t.Fatalf("half-open auth error leaked secret: %q", h.LastError)
+				}
+				seenError = true
+			}
+			if seenError && h.State == HealthConnected {
+				if sawConnectingOnHalfOpen.Load() {
+					t.Fatal("half-open probe flickered health state to HealthConnecting before recovering")
+				}
+				if h.LastError != "" || h.LastOKAt == nil || !strings.Contains(h.Detail, "@relogged") {
+					t.Fatalf("unexpected recovered health: %+v", h)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for half-open recovery (seenError=%v, health=%+v, attempts=%d)", seenError, mgr.Health("cli-auth"), attempt.Load())
+	})
+
+	t.Run("half_open_stop_cancels_cleanly", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		db, _ := openDB(filepath.Join(dir, "herd.db"))
+		defer db.Close()
+		st, _ := initState(db, dir, defaultSettings)
+		sec, _ := openSecretStore(dir)
+		sp := &Super{db: db, st: st, subs: map[chan struct{}]bool{}}
+		mgr := newIntegrationManager(sp, db, sec)
+		mgr.authHalfOpenInterval = 10 * time.Second
+
+		tripped := make(chan struct{})
+		adapter := &halfOpenFakeIntegration{
+			halfOpen: true,
+			fakeIntegration: &fakeIntegration{
+				kind:       "cli-cancel",
+				configured: true,
+				runFn: func(ctx context.Context, cfg IntegrationConfig, sink EventSink) error {
+					select {
+					case <-tripped:
+					default:
+						close(tripped)
+					}
+					return fmt.Errorf("%w: not logged in", ErrAuthFailed)
+				},
+			},
+		}
+
+		mgr.Register(adapter)
+		_ = saveIntegration(db, IntegrationRecord{Kind: "cli-cancel", Enabled: true, Config: json.RawMessage(`{}`)})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		mgr.Start(ctx)
+
+		select {
+		case <-tripped:
+		case <-time.After(2 * time.Second):
+			cancel()
+			mgr.Stop(time.Second)
+			t.Fatal("timed out waiting for auth circuit-break")
+		}
+		// Give runLoop a moment to enter the 10s half-open timer select.
+		time.Sleep(30 * time.Millisecond)
+
+		stopStart := time.Now()
+		cancel()
+		mgr.Stop(2 * time.Second)
+		if elapsed := time.Since(stopStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("Stop took %v waiting on half-open sleep (want <500ms)", elapsed)
+		}
+	})
+}

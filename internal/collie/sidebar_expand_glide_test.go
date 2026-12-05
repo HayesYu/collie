@@ -34,8 +34,7 @@ const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
   assert.ok(!src.includes(".app.is-side-opening { --side-w: 54px; }"), name + ": expand must settle final --side-w on Frame 0 instead of pinning 54px");
   assert.ok(src.includes(".app.is-side-opening > .main { overflow: visible; }"), name + ": expand must keep .main overflow visible for negative translate3d glide");
-  assert.ok(src.includes(".app:not(.side-collapsed) #v-collie #crew { display: none; }"), name + ": expand must hide #crew on Frame 0 to avoid T=240ms dy jump");
-  assert.ok(!src.includes(".app.is-side-closing #v-collie #crew { display: none; }"), name + ": collapse must still never hide #crew");
+  assert.ok(src.includes("#crew { display: none !important; }"), name + ": duplicate top #crew strip is permanently hidden");
   assert.ok(src.includes(".app.side-collapsed.is-side-closing,\n  .app.is-side-closing { --side-w: var(--side-anim-w, 300px); }"), name + ": collapse keeps staged --side-w");
 }
 assert.ok(demoAppSrc.includes("const planAExpand ="), "docs/demo/app.js synced with Plan A expand logic");

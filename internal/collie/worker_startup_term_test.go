@@ -381,16 +381,19 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "no raw termcard above confi
   assert.ok(!wdThread.innerHTML.includes("wd-startup-note"), "real transcript replaces startup note");
   assert.ok(wdThread.innerHTML.includes("Inspecting the worker drawer now."), "assistant message renders");
 
-  // Case 5: Top-bar terminal view toggle remains functional (devMode tabs + mobile overflow menu)
+  // Case 5: Terminal view toggle remains functional via More menu + mode bar when viewing screen/log
   T.store.set("devMode", true);
   T.syncDevModeUI();
-  assert.equal(getEl("#wd-mode-seg").hidden, false, "devMode exposes top-bar mode tabs");
-  getEl("#wd-mode-seg").dispatch("click", { target: wdModeScreenBtn });
-  assert.equal(T.curWdMode(), "screen", "clicking top-bar 屏幕 tab switches to raw terminal view");
+  assert.equal(getEl("#wd-mode-seg").hidden, true, "devMode keeps top-bar mode tabs hidden in default chat view");
+  assert.equal(getEl("#wd-mp-log").hidden, false, "devMode exposes raw log toggle in More menu");
+  getEl("#wd-mp-screen").dispatch("click");
+  assert.equal(T.curWdMode(), "screen", "clicking 查看终端屏幕 switches to raw terminal view");
+  assert.equal(getEl("#wd-mode-seg").hidden, false, "mode tabs reveal while viewing terminal screen");
   assert.equal(getEl("#wd-viewer").dataset.mode, "screen", "#wd-viewer enters screen mode");
   assert.ok(openedES[openedES.length - 1].url.includes("/stream?mode=screen"), "switching to screen opens /stream?mode=screen");
   getEl("#wd-mode-seg").dispatch("click", { target: wdModeChatBtn });
   assert.equal(T.curWdMode(), "chat", "clicking 对话 tab returns to chat view");
+  assert.equal(getEl("#wd-mode-seg").hidden, true, "returning to chat view collapses mode tabs back");
 
   // Also verify mobile overflow menu terminal toggle with devMode OFF
   T.store.set("devMode", false);

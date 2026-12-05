@@ -14,7 +14,7 @@
 #super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }
 #super-thread > .event { contain: layout style paint; }
 @supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {
-  #super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash)) {
+  #super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash)):not(:hover):not(:focus-within):not(.has-claps):not(.has-downvote):not(.has-copy-open):not(.in-active-thread):not(:has(> .msg.show-time)) {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 7rem;
   }
@@ -483,6 +483,7 @@
 #v-collie .mine .msg-acts { justify-content: flex-end; height: 26px; padding-top: 2px; margin: 0 -6px -26px 0; }
 #v-collie .mine .msg-acts .t { margin: 0 10px 0 0; }
 #v-collie .mine:hover .msg-acts, #v-collie .mine .msg.show-time + .msg-acts, #v-collie .mine .msg-acts:focus-within { opacity: 1; visibility: visible; pointer-events: auto; }
+#v-collie .mine .msg.show-time ~ .msg-acts { opacity: 1; visibility: visible; pointer-events: auto; }
 .msg-acts button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: none; color: inherit; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
 .msg-acts button:hover { background: var(--bg-2, rgba(127,127,127,.12)); color: var(--fg); }
 .msg-acts button:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 35%, transparent); outline-offset: 1px; }
@@ -792,7 +793,7 @@
   #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg-acts {
     height: 23px; padding-top: 3px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
     height: 25px; padding-top: 5px;
   }
 }
@@ -1325,7 +1326,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
     height: 24px;
     padding-top: 2px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
     height: 25px;
     padding-top: 3px;
   }
@@ -1341,7 +1342,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
     height: 25px;
     padding-top: 3px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
     height: 26px;
     padding-top: 4px;
   }
@@ -1650,7 +1651,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   .reply-picked-tag { animation: none; transition: none; }
 }
 .time-sep { margin: 18px 0 6px; text-align: center; font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
-.thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 6px; }
+.thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 calc(10px - var(--thread-gap)); }
 .thread > .time-sep:first-child { margin-top: 18px; }
 .unread-sep {
   display: flex; align-items: center; gap: 10px;
@@ -1788,18 +1789,20 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .avatar { width: var(--say-av, 26px); height: var(--say-av, 26px); border-radius: 8px; border: 1px solid var(--line); display: grid; place-items: center; background: var(--bg); margin-top: 2px; }
 .avatar img { display: block; width: 20px; height: 20px; }
 
-.thread > .say.cont { margin-top: calc(22px - var(--thread-gap)); }
+.thread > .say.cont { margin-top: calc(20px - var(--thread-gap)); }
 .say.cont .avatar { border-color: transparent; background: none; }
 #v-collie .thread > .say.cont::after {
   content: "";
   position: absolute;
-  top: -11px;
+  top: -10px;
   left: calc(var(--say-av, 26px) + var(--say-gap, 12px));
   right: 0;
   height: 1px;
-  background: color-mix(in srgb, var(--line-2) 60%, var(--bg));
+  background: color-mix(in srgb, var(--line-2) 72%, var(--bg));
   pointer-events: none;
 }
+/* consecutive human bubbles: compress the gap inside one burst (12px effective) */
+#super-thread > .mine + .mine { margin-top: calc(12px - var(--thread-gap)); }
 
 /* system events in the super-agent conversation: one quiet row each,
    lined up with the messages (dot under the avatar column) */

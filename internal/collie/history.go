@@ -410,11 +410,24 @@ func settleEndedTranscriptMessages(msgs []*Message) []*Message {
 	return msgs
 }
 
+func (s *Server) transcriptKindForHistory(kind string) string {
+	kind = canonicalSessionKind(normalizeRouterLiveKind(kind))
+	if kind == "claude" || kind == "codex" || kind == "agy" || kind == windowsCodexKind {
+		return kind
+	}
+	if p := s.localStandalonePlugin(kind); p != nil && p.Protocol == "tui" {
+		if detectAs := canonicalSessionKind(p.DetectAs); detectAs == "claude" || detectAs == "codex" || detectAs == "agy" {
+			return detectAs
+		}
+	}
+	return kind
+}
+
 // getTranscript reads a finished conversation on this machine.
 func (s *Server) getTranscript(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	kind, session := q.Get("kind"), q.Get("session")
-	kind = canonicalSessionKind(normalizeRouterLiveKind(kind))
+	kind = s.transcriptKindForHistory(kind)
 	if session == "" || strings.ContainsAny(session, "/\\*?[") {
 		writeJSON(w, 400, map[string]any{"error": "bad session"})
 		return
@@ -476,7 +489,7 @@ func (s *Server) paneEarlier(w http.ResponseWriter, r *http.Request) {
 		Agent agentDetail `json:"agent"`
 	}
 	if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info); err != nil || info.Agent.Agent == nil {
-		writeJSON(w, 404, map[string]any{"error": "这个窗格里没有 agent"})
+		writeJSON(w, 404, map[string]any{"error": "这个窗格里没有 agent", "code": "pane_agent_gone"})
 		return
 	}
 	tr := s.transcriptFor(id, id, info.Agent, map[string]*transcript{})

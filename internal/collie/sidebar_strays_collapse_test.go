@@ -65,9 +65,10 @@ func TestSidebarStraysCopyAndCollapseContract(t *testing.T) {
 		t.Fatalf("failed to slice #recent-head block from web/index.html")
 	}
 	recentHeadSlice := indexHTML[headStart:headEnd]
-	if got := strings.Count(recentHeadSlice, "<button "); got != 3 {
-		t.Errorf("#recent-head must have exactly 3 buttons (heading toggle, find trigger, inline clear), got %d:\n%s", got, recentHeadSlice)
+	if got := strings.Count(recentHeadSlice, "<button "); got != 4 {
+		t.Errorf("#recent-head must have exactly 4 buttons (heading toggle, find trigger, add-stray trigger, inline clear), got %d:\n%s", got, recentHeadSlice)
 	}
+	mustContain(recentHeadSlice, `id="recent-add-btn"`, "#recent-head includes subtle add-agent button")
 
 	// Frameless CSS + chevron parity + reduced-motion & coarse-pointer guards.
 	mustContain(appCSS, `.side.is-plan-a .recent-toggle {`, "frameless recent-toggle rule")

@@ -1059,8 +1059,8 @@ assert.ok(railFootMatch && railFootMatch[0].includes('id="rail-quota"'), "pure i
 const collieHeadMatch = htmlSrc.match(/<section class="view" id="v-collie"[\s\S]*?<\/header>/);
 assert.ok(collieHeadMatch, "#v-collie header must exist");
 assert.ok(!collieHeadMatch[0].includes("mob-quota-chip"), "mobile main chat header must have ZERO extra chips (#t14082)");
-assert.ok(collieHeadMatch[0].includes('id="collie-more-quota-dot"'), "mobile low-quota indicator must be 5px corner dot on ⋯ button");
-assert.ok(collieHeadMatch[0].includes('data-act="quota"') && collieHeadMatch[0].includes('id="menu-open-quota"'), "⋯ menu must expose 订阅额度 shortcut");
+assert.ok(!collieHeadMatch[0].includes('id="collie-menu-btn"'), "topbar ⋯ menu must be removed in minimal header");
+assert.ok(jsSrc.includes("#chp-quota-sub"), "quota.js updates secondary quota label inside #collie-head-pop maintenance fold");
 
 assert.ok(htmlSrc.includes('id="quota-scrim"') && htmlSrc.includes('popover="manual"'), "top-layer mobile quota scrim with popover=manual must exist");
 assert.ok(htmlSrc.indexOf('id="quota-scrim"') < htmlSrc.indexOf('id="quota-popover"'), "#quota-scrim must precede #quota-popover in web/index.html");
@@ -1078,7 +1078,6 @@ assert.ok(!jsSrc.includes("nav-quota-dot") && !jsSrc.includes("rail-quota-dot"),
 assert.ok(!cssSrc.includes("sf-quota-btn .sf-badge-dot") && !cssSrc.includes("sr-quota-btn .sr-badge-dot"), "web/quota.css must drop the quota-specific corner-dot rules");
 assert.ok(appCssSrc.includes(".sf-badge-dot {") && appCssSrc.includes(".sr-badge-dot {"), "shared .sf-badge-dot/.sr-badge-dot base rules must remain for peers/nav dots");
 assert.ok(htmlSrc.includes('id="nav-peers-dot"') && htmlSrc.includes('id="rail-peers-dot"') && htmlSrc.includes('id="rail-collie-dot"'), "sibling badge dots (peers/collie) must remain");
-assert.ok(cssSrc.includes(".mob-more-dot") && htmlSrc.includes('id="collie-more-quota-dot"'), "mobile ⋯ quota dot must remain as the mobile low-quota signal");
 
 // Mobile scrim pure-GPU opacity & zero-click-through CSS contracts
 const scrimRuleMatch = cssSrc.match(/\.quota-scrim\s*\{[^}]*\}/);
@@ -1258,15 +1257,13 @@ Q.init({
 });
 assert.ok(calls.some((c) => c.path === "/api/quota?machine=all"), "init must fetch multi-machine /api/quota?machine=all");
 Q.onEvent(normalSnap);
-assert.strictEqual(getEl("#collie-more-quota-dot").hidden, true, "normal state must hide mobile ⋯ dot");
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), false);
 assert.strictEqual(getEl("#rail-quota-ring").classList.contains("is-low"), false);
 assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "62");
 assert.strictEqual(getEl("#nav-quota").title, "订阅额度 · agy 78% · codex 62%");
-assert.strictEqual(getEl("#menu-quota-sub").textContent, "codex 62%", "global view menu subtitle must explicitly label engine name");
+assert.strictEqual(getEl("#chp-quota-sub").textContent, "codex 62%", "global view maintenance fold quota subtitle must explicitly label engine name");
 
-// Low quota (<20%) turns both q-rings amber (the ring is the sole desktop/rail
-// state encoding after #t16489) and reveals the 5px mobile ⋯ corner dot.
+// Low quota (<20%) turns both q-rings amber.
 const lowSnap = {
   updated_at: "2026-11-28T09:59:00Z",
   agents: [
@@ -1278,8 +1275,7 @@ const lowSnap = {
 Q.onEvent(lowSnap);
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), true);
 assert.strictEqual(getEl("#rail-quota-ring").classList.contains("is-low"), true);
-assert.strictEqual(getEl("#collie-more-quota-dot").hidden, false);
-assert.strictEqual(getEl("#menu-quota-sub").textContent, "最低 agy 14%", "global view low-quota subtitle must explicitly label engine name");
+assert.strictEqual(getEl("#chp-quota-sub").textContent, "最低 agy 14%", "global view low-quota subtitle must explicitly label engine name");
 
 // Open desktop popover from #nav-quota -> anchored upward (pos-anchor-full)
 Q.onEvent(normalSnap);
@@ -1502,7 +1498,7 @@ assert.ok(getEl("#qp-body").innerHTML.includes("gemini-4-neon-xhigh"), "active a
 Q.setContext({ kind: "claude", model: "sonnet", source: "dispatch" });
 assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "10");
 assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-low"), true);
-assert.strictEqual(getEl("#menu-quota-sub").textContent, "最低 10%");
+assert.strictEqual(getEl("#chp-quota-sub").textContent, "最低 10%");
 
 // Switch to Antigravity Claude/GPT model (compact_full 100% -> warning clears, compact pool highlighted)
 Q.setContext({ kind: "agy", model: "claude-opus-5-5-high", source: "dispatch" });
@@ -1961,8 +1957,8 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
   assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unknown"), true, "unavailable active engine must render dashed unknown ring, never 75%");
   assert.strictEqual(getEl("#nav-quota-ring").classList.contains("is-unavailable"), false, "non-rolling API/gateway plan must not use error-muted unavailable class");
   assert.strictEqual(getEl("#nav-quota-ring").style.getPropertyValue("--q-val"), "0");
-  assert.strictEqual(getEl("#menu-quota-sub").textContent, "无周期额度");
-  assert.ok(!getEl("#menu-quota-sub").textContent.includes("无额度"), "must never display misleading 无额度");
+  assert.strictEqual(getEl("#chp-quota-sub").textContent, "无周期额度");
+  assert.ok(!getEl("#chp-quota-sub").textContent.includes("无额度"), "must never display misleading 无额度");
   assert.ok(getEl("#nav-quota").title.includes("Claude Code") && !getEl("#nav-quota").title.includes("75%") && !getEl("#nav-quota").title.includes("无额度"));
   const unavailHtml = getEl("#qp-body").innerHTML;
   assert.ok(unavailHtml.includes('data-quota-ctx-unavailable="true"'), "popover must show honest context hint when active engine has no quota");
@@ -2120,7 +2116,7 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
     const ring = getTEl("#nav-quota-ring");
     const railRing = getTEl("#rail-quota-ring");
     const navBtn = getTEl("#nav-quota");
-    const menuSub = getTEl("#menu-quota-sub");
+    const menuSub = getTEl("#chp-quota-sub");
     const bodyHtml = getTEl("#qp-body").innerHTML;
 
     assert.strictEqual(ring.classList.contains("is-unknown"), true, lang + ": error ring must be dashed unknown");
@@ -2152,11 +2148,9 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
     assert.strictEqual(sumDeg503.unavailableKind, "error");
     assert.strictEqual(sumDeg503.shortLabel, lang === "en" ? "Unavailable" : "暂未获取");
 
-    // Verify zero red mobile dot & zero 0% / 无额度 in tooltip when snapshot has ONLY error agents (no exhausted sibling)
+    // Verify zero 0% / 无额度 in tooltip when snapshot has ONLY error agents (no exhausted sibling)
     const errOnlySnap = { updated_at: "2026-11-28T10:00:00Z", agents: [threeSnap.agents[0]] };
     TQ.onEvent(errOnlySnap);
-    assert.strictEqual(getTEl("#collie-more-quota-dot").hidden, true, lang + ": error-only snapshot must NOT show mobile corner alert dot");
-    assert.strictEqual(getTEl("#collie-more-quota-dot").classList.contains("is-danger"), false);
     assert.ok(!navBtn.title.includes("无额度") && !navBtn.title.includes("No quota") && !navBtn.title.includes("0%"), lang + ": error-only tooltip must never say 无额度/No quota/0%, got " + navBtn.title);
     assert.ok(!getTEl("#qp-body").innerHTML.includes('data-quota-over-alert="true"'), lang + ": error-only snapshot must NOT show red over-limit alert banner");
     assert.ok(!getTEl("#qp-body").innerHTML.includes('data-quota-stale="true"'), lang + ": error-only row must NOT flash amber stale badge");
@@ -2184,8 +2178,6 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
     assert.strictEqual(ring.classList.contains("is-exhausted"), true, lang + ": true 0% must activate exhausted danger ring");
     assert.strictEqual(ring.classList.contains("is-unknown"), false);
     assert.strictEqual(ring.classList.contains("is-unavailable"), false);
-    assert.strictEqual(getTEl("#collie-more-quota-dot").hidden, false);
-    assert.strictEqual(getTEl("#collie-more-quota-dot").classList.contains("is-danger"), true);
     assert.strictEqual(menuSub.classList.contains("is-exhausted"), true);
     assert.strictEqual(menuSub.textContent, lang === "en" ? "Min 0%" : "最低 0%");
     assert.ok(navBtn.title.includes(lang === "en" ? "Quota exhausted" : "额度已用尽") && navBtn.title.includes("0%"));

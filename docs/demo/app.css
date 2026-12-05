@@ -765,9 +765,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .side-full { display: flex !important; }
   .brand-toggle .bt-ico { display: none; }
 }
-@media (min-width: 1001px) {
-  .app:not(.side-collapsed) #v-collie #crew { display: none; }
-}
+#crew { display: none !important; }
 @media (min-width: 761px) and (max-width: 1000px) {
   .app, .app.side-collapsed, .app.is-side-opening {
     --side-w: 54px;
@@ -775,8 +773,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   }
   .app > .side { grid-column: 1; grid-row: 1; position: relative; z-index: auto; overflow: visible; box-shadow: none; }
   .app > .main { grid-column: 2; grid-row: 1; }
-  .app:not(.side-collapsed) #v-collie #crew { display: flex; }
-  .app:not(.side-collapsed) #v-collie #crew:empty { display: none; }
   .app > .side .side-rail,
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-rail,
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-full { display: flex; }
@@ -1222,7 +1218,7 @@ html.is-idle .working-row .wk-t {
 #super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }
 #super-thread > .event { contain: layout style paint; }
 @supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {
-  #super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash)) {
+  #super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash)):not(:hover):not(:focus-within):not(.has-claps):not(.has-downvote):not(.has-copy-open):not(.in-active-thread):not(:has(> .msg.show-time)) {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 7rem;
   }
@@ -1691,6 +1687,7 @@ html.is-idle .working-row .wk-t {
 #v-collie .mine .msg-acts { justify-content: flex-end; height: 26px; padding-top: 2px; margin: 0 -6px -26px 0; }
 #v-collie .mine .msg-acts .t { margin: 0 10px 0 0; }
 #v-collie .mine:hover .msg-acts, #v-collie .mine .msg.show-time + .msg-acts, #v-collie .mine .msg-acts:focus-within { opacity: 1; visibility: visible; pointer-events: auto; }
+#v-collie .mine .msg.show-time ~ .msg-acts { opacity: 1; visibility: visible; pointer-events: auto; }
 .msg-acts button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: none; color: inherit; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
 .msg-acts button:hover { background: var(--bg-2, rgba(127,127,127,.12)); color: var(--fg); }
 .msg-acts button:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 35%, transparent); outline-offset: 1px; }
@@ -2000,7 +1997,7 @@ html.is-idle .working-row .wk-t {
   #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg-acts {
     height: 23px; padding-top: 3px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .time-sep, .day-sep, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
     height: 25px; padding-top: 5px;
   }
 }
@@ -2533,7 +2530,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
     height: 24px;
     padding-top: 2px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
     height: 25px;
     padding-top: 3px;
   }
@@ -2549,7 +2546,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
     height: 25px;
     padding-top: 3px;
   }
-  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos) + .msg-acts) > .msg-acts {
+  #v-collie .say:is(:not(.has-copy-open), .has-copy-open.has-co-check):not(:has(+ :is(.say.cont, .unread-sep, .tools))) .msg.assistant:has(> :is(.reply-receipt, .decision-wrap, .reply-opts, .inplace-receipts, pre, .snap-card, .rv-card, .thumbs, .md-gallery, .file-gallery-wrap, .file-videos, .reply-receipt-wrap) + .msg-acts) > .msg-acts {
     height: 26px;
     padding-top: 4px;
   }
@@ -2858,7 +2855,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   .reply-picked-tag { animation: none; transition: none; }
 }
 .time-sep { margin: 18px 0 6px; text-align: center; font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
-.thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 6px; }
+.thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 calc(10px - var(--thread-gap)); }
 .thread > .time-sep:first-child { margin-top: 18px; }
 .unread-sep {
   display: flex; align-items: center; gap: 10px;
@@ -2996,18 +2993,20 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .avatar { width: var(--say-av, 26px); height: var(--say-av, 26px); border-radius: 8px; border: 1px solid var(--line); display: grid; place-items: center; background: var(--bg); margin-top: 2px; }
 .avatar img { display: block; width: 20px; height: 20px; }
 
-.thread > .say.cont { margin-top: calc(22px - var(--thread-gap)); }
+.thread > .say.cont { margin-top: calc(20px - var(--thread-gap)); }
 .say.cont .avatar { border-color: transparent; background: none; }
 #v-collie .thread > .say.cont::after {
   content: "";
   position: absolute;
-  top: -11px;
+  top: -10px;
   left: calc(var(--say-av, 26px) + var(--say-gap, 12px));
   right: 0;
   height: 1px;
-  background: color-mix(in srgb, var(--line-2) 60%, var(--bg));
+  background: color-mix(in srgb, var(--line-2) 72%, var(--bg));
   pointer-events: none;
 }
+/* consecutive human bubbles: compress the gap inside one burst (12px effective) */
+#super-thread > .mine + .mine { margin-top: calc(12px - var(--thread-gap)); }
 
 /* system events in the super-agent conversation: one quiet row each,
    lined up with the messages (dot under the avatar column) */
@@ -4546,9 +4545,11 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .detail.chat-mode .kbd-toggle { display: inline-grid; }
 .kbd-toggle.on { background: var(--bg-3); color: var(--fg); }
 
-/* ─── automation ─── */
+/* ─── automation & unified settings ─── */
 #v-auto .d-head { min-height: 52px; flex: none; }
 #v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }
+#v-prefs .d-head { min-height: 52px; flex: none; }
+#v-prefs .d-head .d-name { font-size: 13.5px; font-weight: 500; }
 .tabs { display: flex; flex: none; gap: 4px; padding: 9px 16px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tabs button { flex: none; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; color: var(--fg-2); font-size: 13px; }
@@ -5318,8 +5319,19 @@ body.dragging { cursor: col-resize; user-select: none; }
     position: fixed; inset: auto; margin: 0;
   }
 }
-.wd-mp-info { display: grid; gap: 4px; padding: 6px 9px 7px; }
+.wd-mp-info { display: grid; gap: 5px; padding: 6px 9px 7px; }
 .wd-mp-info[hidden] { display: none !important; }
+.wd-mp-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.wd-mp-tags[hidden] { display: none !important; }
+.wd-mp-tag {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  background: var(--bg-2); border: 1px solid var(--line); color: var(--fg-2);
+  font-size: 11px; font-weight: 500; line-height: 1.35;
+}
+.wd-mp-tag.is-role { color: var(--fg-3); }
+.wd-mp-tag.is-slug { font-size: 10.5px; color: var(--fg-3); }
+.wd-head .wd-meta #wd-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.wd-head .wd-meta .wd-status-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .wd-mp-meta {
   font-size: 11.5px; line-height: 1.4; color: var(--fg-3);
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
@@ -7947,8 +7959,15 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 :root[data-text="large"] { --msg-fs: 17px; --msg-fs-m: 17px; }
 :root[data-text="large"] .composer textarea { font-size: 16px; }
 
-/* preferences */
+/* preferences & unified settings */
 .prefs { max-width: 680px; }
+.prefs-panel[hidden] { display: none; }
+.prefs-sel { height: 32px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg); color: var(--fg); font-size: 13px; max-width: 220px; }
+.prefs-maint-card summary { padding: 12px 16px; cursor: pointer; font-size: 13px; font-weight: 500; color: var(--fg-2); list-style: none; display: flex; align-items: center; justify-content: space-between; }
+.prefs-maint-card summary::-webkit-details-marker { display: none; }
+.prefs-maint-card summary::after { content: ""; width: 6px; height: 6px; border: solid var(--fg-3); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform .15s; }
+.prefs-maint-card[open] summary::after { transform: translateY(-1.5px) rotate(45deg); }
+.prefs-maint-acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 14px; }
 .pref { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; border-top: 1px solid var(--line); }
 .card-h + .pref { border-top: 0; }
 .pref .pl { min-width: 0; }
@@ -9236,6 +9255,83 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 @media (max-width: 760px) {
   .working-row { padding: 0 16px 18px; }
   #v-collie .working-row.say { margin-top: 4px; }
+}
+/* Silent-ack 1.2s in-place confirmation inside #super-working (Variant C + monochrome paw) */
+.working-row.say.is-ack-flash .wk-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.working-row.say.is-ack-flash .wk-t {
+  color: var(--fg-2);
+  background: none;
+  animation: none;
+}
+.working-row.say.is-ack-flash .ack-paw {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+  color: var(--fg-2);
+  flex: none;
+  display: block;
+}
+.working-row.say.is-ack-leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .working-row.say.is-ack-flash .ack-paw {
+    animation: cm-ack-pop 240ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)) both;
+  }
+  .working-row.say.is-ack-leaving {
+    transition: opacity 220ms ease;
+  }
+}
+@keyframes cm-ack-pop {
+  from { opacity: 0; transform: scale(.82); }
+  to { opacity: 1; transform: scale(1); }
+}
+/* Silent-ack tail: after the fade, the row box collapses smoothly (height +
+   padding + margin) instead of being hard-hidden in one frame, so the transcript
+   tail never jumps. JS seeds --ack-collapse-h with the measured row height and
+   removes the row (hidden) once the ~200ms collapse has landed. */
+@media (prefers-reduced-motion: no-preference) {
+  #v-collie .working-row.say.is-ack-collapsing {
+    height: var(--ack-collapse-h, auto);
+    overflow: hidden;
+    transition:
+      height 200ms ease,
+      padding-top 200ms ease,
+      padding-bottom 200ms ease,
+      margin-top 200ms ease;
+  }
+  #v-collie .working-row.say.is-ack-collapsing.is-ack-collapsed {
+    height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    margin-top: 0;
+    opacity: 0;
+  }
+  /* the thread's bottom clearance flips when the row is finally hidden: move that
+     change inside the same 200ms window so it never steps in one frame */
+  #v-collie .thread:has(+ .working-row.is-ack-collapsing) {
+    padding-bottom: 30px;
+    transition: padding-bottom 200ms ease;
+  }
+}
+@media (hover: hover) and (max-width: 760px) and (prefers-reduced-motion: no-preference) {
+  #v-collie .thread:has(+ .working-row.is-ack-collapsing) { padding-bottom: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-leaving {
+    animation: none;
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .working-row.say.is-ack-flash .wk-t,
+  .working-row.say.is-ack-flash .ack-paw { color: CanvasText; background: none; }
 }
 
 /* markdown tables */
@@ -13841,6 +13937,96 @@ dialog.int-sheet[data-modal-kind="peers"] .pm-line1 .pm-note-input {
   margin: 2px 0 6px;
   transition: opacity .15s;
 }
+.reply-receipt-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: 100%;
+  margin: 2px 0 6px;
+}
+.reply-receipt-wrap > .reply-receipt {
+  margin: 0;
+}
+.silent-ack-slot {
+  min-height: 18px;
+  margin-top: 3px;
+  padding-right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+.silent-ack {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 11.5px;
+  line-height: 1.3;
+  letter-spacing: .01em;
+  user-select: none;
+  cursor: pointer;
+  opacity: .58;
+  transition: opacity .22s ease, color .18s ease;
+}
+.silent-ack:hover,
+.silent-ack:focus-visible,
+.silent-ack.is-revealed {
+  opacity: .94;
+  color: var(--fg-2);
+  outline: none;
+}
+.silent-ack:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg) 18%, transparent);
+}
+.silent-ack .ack-paw {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+  flex: none;
+  display: block;
+  transition: transform .22s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1));
+}
+.silent-ack:hover .ack-paw,
+.silent-ack.is-revealed .ack-paw {
+  transform: scale(1.06);
+}
+.silent-ack .ack-reveal-txt {
+  display: inline-block;
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  margin-right: 0;
+  transform: translateX(4px);
+  transition: max-width .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)), opacity .2s ease, margin-right .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)), transform .24s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1));
+}
+.silent-ack:hover .ack-reveal-txt,
+.silent-ack:focus-visible .ack-reveal-txt,
+.silent-ack.is-revealed .ack-reveal-txt {
+  max-width: 64px;
+  opacity: 1;
+  margin-right: 4px;
+  transform: translateX(0);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .silent-ack[data-ack-enter="1"] {
+    animation: cm-ack-fade .32s var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)) both;
+  }
+}
+@keyframes cm-ack-fade {
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: .58; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .silent-ack, .silent-ack .ack-paw, .silent-ack .ack-reveal-txt {
+    transition: none;
+    animation: none;
+  }
+}
 .reply-receipt.is-sending { opacity: .68; }
 .reply-receipt > summary {
   list-style: none; cursor: pointer; user-select: none;
@@ -16058,7 +16244,7 @@ a.url.entity-pill .ep-ref { font-weight: 550; color: var(--fg); font-variant-num
     .code-block, .md-code, .md-table, .md-table-card, .md-math-block,
     .rv-card, .md-metrics, .md-steps, .thumbs, .md-img-btn, .snap-card, .artifact-chips,
     .file-gallery-wrap, .file-gallery, .md-gallery, .att-video-wrap, .att-video-card, .msg-files,
-    .decision-wrap, .reply-opts, .reply-receipt, .re, .pin-ind, .src-badge,
+    .decision-wrap, .reply-opts, .reply-receipt, .reply-receipt-wrap, .re, .pin-ind, .src-badge,
     .md-callout, details.md-fold, .mem-ins-card
   ) {
     -webkit-mask-image: none;
@@ -16516,6 +16702,32 @@ a.url.entity-pill .ep-ref { font-weight: 550; color: var(--fg); font-variant-num
   border-color: var(--attn);
   background: color-mix(in srgb, var(--attn) 15%, var(--attn-soft));
 }
+.chp-pop .chp-maint-fold { padding: 0; flex: none; }
+.chp-pop .chp-maint-sum {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 14px; font-size: 11.5px; font-weight: 500; color: var(--fg-3);
+  cursor: pointer; list-style: none; user-select: none;
+  transition: color .12s ease, background .12s ease;
+}
+.chp-pop .chp-maint-sum::-webkit-details-marker { display: none; }
+.chp-pop .chp-maint-sum:hover { color: var(--fg-2); background: var(--bg-2); }
+.chp-pop .chp-maint-sum::after {
+  content: ""; width: 5px; height: 5px; border: solid currentColor;
+  border-width: 0 1.4px 1.4px 0; transform: rotate(-45deg); opacity: .7;
+  transition: transform .15s ease;
+}
+.chp-pop .chp-maint-fold[open] .chp-maint-sum::after { transform: translateY(-1.5px) rotate(45deg); }
+.chp-pop .chp-maint-list { display: flex; flex-direction: column; padding: 0 6px 8px; gap: 1px; }
+.chp-pop .chp-maint-btn {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; padding: 7px 10px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--fg-2); font: 450 12.5px/1.3 var(--sans);
+  text-align: left; cursor: pointer; transition: background .12s ease, color .12s ease;
+}
+.chp-pop .chp-maint-btn:hover { background: var(--bg-2); color: var(--fg); }
+.chp-pop .chp-maint-btn.is-update { color: var(--ok, #16a34a); font-weight: 500; }
+.chp-pop .chp-maint-sub { font-size: 11.5px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.chp-pop .chp-maint-sub.is-low, .chp-pop .chp-maint-sub.is-exhausted { color: var(--attn); }
 
 /* Phone: keep the pop within the viewport and give the action full width. */
 @media (max-width: 430px) {
@@ -17538,6 +17750,40 @@ html.is-bg .side.is-plan-a .nav-auto-slim .auto-meta.is-queued::before {
 .side.is-plan-a .recent-find-btn svg,
 .side.is-plan-a .recent-find-clear svg,
 .side.is-plan-a .recent-inline-ico svg { width: 13.5px; height: 13.5px; stroke-width: 1.75; }
+.side .group-add-btn {
+  position: relative; display: inline-grid; place-items: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg-3); opacity: .64; flex: none; cursor: pointer;
+  transition: color .12s ease, opacity .12s ease, background .12s ease;
+}
+.side .group-add-btn:hover { background: var(--bg-3); color: var(--fg); opacity: 1; }
+.side .group-add-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent); outline-offset: -1px; }
+.side .group-add-btn svg { width: 13.5px; height: 13.5px; stroke-width: 1.75; }
+/* Desktop pointers: the + stays out of the way until its own group header row is hovered or focused,
+   so a collapsed Strays group never stacks two + buttons on the right. Space is kept, so nothing shifts. */
+@media (hover: hover) and (pointer: fine) {
+  .side .recent-head .group-add-btn,
+  .side #shell-group > summary.shell-head .group-add-btn { opacity: 0; pointer-events: none; }
+  .side .recent-head:hover .group-add-btn,
+  .side .recent-head:focus-within .group-add-btn,
+  .side #shell-group > summary.shell-head:hover .group-add-btn,
+  .side #shell-group > summary.shell-head:focus-within .group-add-btn { opacity: .64; pointer-events: auto; }
+  .side .recent-head .group-add-btn:hover,
+  .side .recent-head .group-add-btn:focus-visible,
+  .side #shell-group > summary.shell-head .group-add-btn:hover,
+  .side #shell-group > summary.shell-head .group-add-btn:focus-visible { opacity: 1; }
+}
+/* Touch (phones, tablets, iPad): stay lightly visible and tappable — there is no hover to reveal it. */
+@media (hover: none), (pointer: coarse) {
+  .side .group-add-btn { opacity: .64; pointer-events: auto; }
+}
+#shell-group > summary.shell-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  height: 24px; margin: 0 0 4px; padding: 0 6px 0 10px;
+}
+#shell-group > summary.shell-head h2 {
+  display: inline-flex; align-items: center; gap: 4px; margin: 0; padding: 0;
+}
 .side.is-plan-a .recent-inline {
   position: relative; display: flex; align-items: center; gap: 6px;
   width: 100%; height: 24px; margin: 0; padding: 0; box-sizing: border-box;

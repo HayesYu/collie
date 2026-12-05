@@ -262,7 +262,7 @@ ctx.innerWidth = 1440;
 getEl(".side").offsetWidth = 300;
 T.store.set("drawerW", 795);
 T.openWorkerDrawer({ worker: "fix-nits" });
-const wdWiden = getEl("#wd-widen");
+const wdWiden = getEl("#wd-mp-widen");
 const wBefore = parseInt(getEl("#app").style.getPropertyValue("--drawer-w"), 10);
 // Pointer click widen -> blurs button, widens to 570px (exact 50:50 of 1140px avail)
 wdWiden.dispatch("click", { detail: 1 });
@@ -287,17 +287,19 @@ wdGrip.dispatch("pointerup", { pointerId: 9 });
 assert.equal(T.store.get("drawerW", 0), 0, "zero-movement click on #wd-grip does not write wide width into drawerW");
 assert.equal(wdWiden.getAttribute("aria-pressed"), "true");
 
-// ─── 2c. Polish #3: Header #wd-summary hides when 任务背景 fold row already displays the same brief ───
+// ─── 2c. Polish #3: Header stays minimal 2 lines (top #wd-summary always hidden; details tucked in #wd-mp-summary) ───
 const wdSummary = getEl("#wd-summary");
-assert.equal(wdSummary.hidden, true, "direct worker open with supW.task hides duplicate top #wd-summary immediately (0 CLS)");
+assert.equal(wdSummary.hidden, true, "direct worker open hides top #wd-summary immediately (0 CLS)");
 
-// Opened from notebook with distinct parent project title -> keeps distinct top summary; same text -> hides
+// Opened from notebook with distinct parent project title -> tucked inside #wd-mp-summary while top header stays 2 lines
 T.closeWorkerDrawer({ immediate: true });
 T.openWorkerDrawer({ worker: "fix-nits", title: "Collie v0.3.33 灰度队列", note: "串行合入验收" });
-assert.equal(wdSummary.hidden, false, "distinct notebook parent title/note remains visible in top #wd-summary");
+assert.equal(wdSummary.hidden, true, "top #wd-summary stays hidden to preserve minimal 2-line header");
+assert.equal(getEl("#wd-mp-summary").hidden, false, "distinct notebook parent title/note lives in #wd-mp-summary");
+assert.ok(getEl("#wd-mp-summary").textContent.includes("Collie v0.3.33 灰度队列"), "#wd-mp-summary shows distinct notebook title");
 T.closeWorkerDrawer({ immediate: true });
 T.openWorkerDrawer({ worker: "fix-nits", title: "在独立 git worktree 里修复做梦静默与 plist 误链问题" });
-assert.equal(wdSummary.hidden, true, "notebook title duplicating 任务背景 brief is deduplicated");
+assert.equal(wdSummary.hidden, true, "notebook title duplicating 任务背景 brief keeps top #wd-summary hidden");
 
 // ─── 2d. Polish #1 & #2: Concrete active command/file headline + cwd strip + visible interim narration ───
 assert.equal(

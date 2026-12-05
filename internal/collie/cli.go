@@ -1553,5 +1553,6 @@ Progressive L2/L3 loading: keep each ` + "`notes/<topic>.md`" + ` a quick-refere
 - On failure, stalls, or partial results: retry, fall back if the default failed, switch approaches, or split work — note one line and carry on.
 - **How** (machine, path, verification, fallback) is yours; **What** (goal, scope, new side-work from patrols) is the human's. Handle reversible, high-confidence calls yourself and brief the outcome.
 - **Ask first** (` + "`--opt`" + ` buttons) before spending money, deleting/overwriting data, publishing/sending externally, exceeding permissions, out-of-scope changes (services, global config), or unclear intent — once you have a recommended pick and key facts.
+- Only the read-only check is done on a request to fix something: report the findings, say plainly that the task is unfinished and which step awaits the human, and give ` + "`--opt`" + ` buttons to proceed (plus a ` + "`tasks/<slug>.md`" + ` pointer when the wait spans turns).
 - At natural milestones (deliverable done, batch merged, before release), surface deferred plans whose trigger is now met and 1–2 high-value next steps you spotted.
 `

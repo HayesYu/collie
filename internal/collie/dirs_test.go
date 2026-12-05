@@ -432,7 +432,7 @@ const css = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppCSS(
 const appJs = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
 
 // 1. HTML structure contracts:
-assert.match(html, /id="collie-pending-bar"/, "main chat must have #collie-pending-bar");
+assert.doesNotMatch(html, /id="collie-pending-bar"/, "main chat must not render persistent amber #collie-pending-bar (seamless handover)");
 assert.match(html, /id="l-cwd"/, "launcher must keep #l-cwd input");
 assert.doesNotMatch(html, /id="dir-up"/, "legacy launcher #dir-up should be replaced by unified picker");
 const sideNavMatch = html.match(/<nav class="side-nav"[^>]*>([\s\S]*?)<\/nav>/);
@@ -456,7 +456,7 @@ assert.match(css, /\.update-pill\s*\{[\s\S]*?color:\s*var\(--ok\);/, "update pil
 assert.match(css, /\.router-pending-bar\s*\{/, "router-pending-bar styles must exist");
 
 // 3. JS contracts: settings auto-save (no Save button), logout in prefs, dir picker helpers.
-assert.match(appJs, /id="settings-pending-bar"/, "settings must render #settings-pending-bar");
+assert.doesNotMatch(appJs, /id="settings-pending-bar"/, "settings must not render persistent amber #settings-pending-bar (seamless handover)");
 assert.match(appJs, /id="settings-save-state"/, "settings must render #settings-save-state");
 assert.doesNotMatch(appJs, /<div class="set-actions">[\s\S]*?>保存<\/button>/, "settings must not render bottom Save button");
 assert.match(appJs, /data-act="logout"/, "prefs must expose logout button");
@@ -465,11 +465,15 @@ assert.match(appJs, /enhanceDirInput\(cwdInput/, "launcher #l-cwd must use unifi
 assert.doesNotMatch(html, /<select[^>]*data-native/, "no HTML select may opt out of custom dropdown");
 assert.doesNotMatch(appJs, /<select[^>]*data-native/, "no dynamic JS select may opt out of custom dropdown");
 
-// 3b. Automation 5-tab contracts (memory, timers, inbox, integrations, settings):
+// 3b. Automation 3-tab contracts (memory, timers, integrations) & Unified 3-tab Settings (collie, notify, appearance):
 const tabsMatch = html.match(/<div class="tabs" id="auto-tabs">([\s\S]*?)<\/div>/);
 assert.ok(tabsMatch, "auto-tabs must exist");
 const tabKeys = [...tabsMatch[1].matchAll(/data-tab="([^"]+)"/g)].map((m) => m[1]);
-assert.deepEqual(tabKeys, ["memory", "timers", "inbox", "integrations", "settings"], "auto-tabs must contain memory, timers, inbox, integrations, settings");
+assert.deepEqual(tabKeys, ["memory", "timers", "integrations"], "auto-tabs must contain strictly memory, timers, integrations");
+const prefsTabsMatch = html.match(/<div class="tabs" id="prefs-tabs"[^>]*>([\s\S]*?)<\/div>/);
+assert.ok(prefsTabsMatch, "prefs-tabs must exist in unified settings");
+const prefsTabKeys = [...prefsTabsMatch[1].matchAll(/data-prefs-tab="([^"]+)"/g)].map((m) => m[1]);
+assert.deepEqual(prefsTabKeys, ["collie", "notify", "appearance"], "prefs-tabs must contain collie, notify, appearance");
 assert.match(sideNavMatch[1], /id="nav-auto"[^>]*title="自动化 · 接入与定时"/, "side-nav #nav-auto keeps tooltip 自动化 · 接入与定时");
 assert.doesNotMatch(appJs, /id="settings-hooks-fold"/, "hooks UI must not be rendered in settings");
 assert.match(appJs, /id="inbox-thread-filter"/, "multi-thread filter must live in inbox");
@@ -479,10 +483,12 @@ const autoHeadMatch = html.match(/<section class="view" id="v-auto"[\s\S]*?<head
 assert.ok(autoHeadMatch, "v-auto header must exist");
 assert.doesNotMatch(autoHeadMatch[1], /Always-on/, "v-auto header must drop verbose Always-on subtitle");
 assert.match(html, /<dialog class="sheet tm-sheet" id="timer-modal" closedby="any" aria-labelledby="tm-modal-title">/, "timer modal must use native dialog with closedby=any");
-assert.doesNotMatch(html, /id="nav-prefs-mobile"/, "sidebar header must keep only + on mobile; prefs gear stays in side-foot");
+assert.doesNotMatch(html, /id="nav-prefs-mobile"/, "sidebar header must not duplicate prefs gear; prefs stays in side-foot");
 const sideHeadMatch = html.match(/<header class="side-head">([\s\S]*?)<\/header>/);
 assert.ok(sideHeadMatch, "side-head must exist");
-assert.match(sideHeadMatch[1], /id="new-btn"/, "side-head must keep #new-btn");
+assert.doesNotMatch(sideHeadMatch[1], /id="new-btn"/, "side-head drops global + button; manual creation lives beside Strays and Terminals");
+assert.match(html, /id="recent-add-btn"/, "Strays group header exposes subtle add-agent button");
+assert.match(html, /id="shell-add-btn"/, "Terminals group header exposes subtle add-shell button");
 assert.doesNotMatch(sideHeadMatch[1], /href="#\/prefs"/, "side-head must not duplicate prefs gear");
 assert.doesNotMatch(css, /\.side-foot\s+\.side-prefs-btn\s*\{\s*display:\s*none;/, "mobile side-foot must keep prefs gear visible");
 assert.doesNotMatch(appJs, /class="set-top-meta"/, "settings must not reserve static top auto-save row");

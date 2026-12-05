@@ -5119,22 +5119,7 @@
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
-    const closeWorker = isRealAgent && !v.hub ? findWorkerForAgent(v) : null;
-    const isManagedClose = !!(closeWorker && !closeWorker.ended && !v.hub);
-    const canClose = !!(isRealAgent && v.pane_id && (isManagedClose || v.workspace_id));
-    const closeWorkerName = isManagedClose ? closeWorker.name : "";
-    const closeWsId = v.workspace_id || "";
-    const closeTip = canClose
-      ? (isManagedClose
-        ? tx("side.stopWorkerTip", "停止任务并关闭会话")
-        : tx("side.closeSessionTip", "关闭会话（结束后台进程）"))
-      : "";
-    const closeAria = canClose
-      ? (isManagedClose
-        ? tx("side.stopWorkerAria", "停止任务并关闭 {label}", { label })
-        : tx("side.closeSessionAria", "关闭会话 {label}", { label }))
-      : "";
-    const itemCls = `item${sumText || lastErr || todoInfo ? " has-sum" : ""}${linked ? " has-th" : ""}${canClose ? " has-close" : ""}${herdCls}`;
+    const itemCls = `item${sumText || lastErr || todoInfo ? " has-sum" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
@@ -5146,17 +5131,7 @@
       <span class="glyph">${glyphHtml}</span>
       <span class="body"><div class="name">${nameInner}</div>${line2Html}</span>
       <span class="${dotCls}" title="${esc(statusTitle)}" aria-hidden="true"></span></a>`;
-    const thTip = linked ? (linked.title ? tx("side.openLinkedThread", "打开关联话题：{title}", { title: linked.title }) : tx("side.openLinkedThreadDefault", "打开关联话题抽屉")) : "";
-    const thAria = linked ? (linked.title ? tx("side.openLinkedThreadAria", "打开 {label} 关联的话题抽屉：{title}", { label, title: linked.title }) : tx("side.openLinkedThreadAriaDefault", "打开 {label} 关联的话题抽屉", { label })) : "";
-    const thBtnHtml = linked
-      ? `<button type="button" class="item-th-btn" data-agent-thread="${esc(linked.rootId)}" data-agent-focus="${esc(linked.focusId)}" aria-expanded="false" title="${esc(thTip)}" aria-label="${esc(thAria)}">${ICON_TOPIC}</button>`
-      : "";
-    const closeBtnHtml = canClose
-      ? `<button type="button" class="item-close-btn" data-side-close-pane="${esc(v.pane_id)}"${closeWorkerName ? ` data-side-close-worker="${esc(closeWorkerName)}"` : ""}${closeWsId ? ` data-side-close-ws="${esc(closeWsId)}"` : ""} title="${esc(closeTip)}" aria-label="${esc(closeAria)}">${ICON_SIDE_CLOSE}</button>`
-      : "";
-    const html = !(linked || canClose)
-      ? `<li>${card}</li>`
-      : `<li class="item-wrap">${card}${thBtnHtml}${closeBtnHtml}</li>`;
+    const html = `<li>${card}</li>`;
     return {
       key: "p:" + (v.pane_id || v.name || ""),
       sig: html,
@@ -5169,8 +5144,8 @@
         subCls, subText, subTitle,
         status: effStatus || "", statusTitle,
         dotCls, subHtml, glyphHtml,
-        linked, thTip, thAria,
-        canClose, closeWorkerName, closeWsId, closeTip, closeAria,
+        linked: null, thTip: "", thAria: "",
+        canClose: false, closeWorkerName: "", closeWsId: "", closeTip: "", closeAria: "",
       },
     };
   }
@@ -5406,9 +5381,9 @@
     const multi = machines.length > 1;
 
     renderSessions(wtMap, allEntries);
-    patchKeyedList($("#shells"), state.shells.map((s) => itemSpec(s, wtMap, allEntries)), 1);
-    setText($("#shell-count"), state.shells.length || "");
-    $("#shell-group").hidden = state.shells.length === 0;
+    patchKeyedList($("#shells"), (state.shells || []).map((s) => itemSpec(s, wtMap, allEntries)), 1);
+    setText($("#shell-count"), (state.shells || []).length || "");
+    $("#shell-group").hidden = false;
 
     const online = machines.filter((m) => m.local ? state.ok : m.online).length;
     setConnDotState(online > 0);
@@ -6352,7 +6327,7 @@
     const wasExistingIdx = typeof history.state?.collieIdx === "number";
     syncHistoryIndex();
     let h = location.hash;
-    let next = null, id = null, autoHashTab = "";
+    let next = null, id = null, autoHashTab = "", prefsHashTab = "";
     if (h.startsWith("#/w/")) {
       const wName = decodeURIComponent(h.slice(4)).trim();
       const livePane = wName ? paneOf(wName) : "";
@@ -6370,7 +6345,7 @@
     else if (h === "#/collie") next = "collie";
     else if (h === "#/auto" || h.startsWith("#/auto?")) { next = "auto"; autoHashTab = parseAutoHashTab(h); }
     else if (h === "#/devices") next = "devices";
-    else if (h === "#/prefs") next = "prefs";
+    else if (h === "#/prefs" || h.startsWith("#/prefs?")) { next = "prefs"; prefsHashTab = typeof parsePrefsHashTab === "function" ? parsePrefsHashTab(h) : ""; }
     else if (!narrow()) {
       // Desktop has no empty home: reopen where you were on fresh launch, else Collie.
       let dest = "#/collie";
@@ -6384,13 +6359,15 @@
       if (h.startsWith("#/p/")) { next = "pane"; id = decodeURIComponent(h.slice(4)); }
       else next = h.slice(2);
     }
-    if (next && next !== "file") store.set("last", next === "auto" ? "#/auto" : h);
+    if (next && next !== "file") store.set("last", next === "auto" ? "#/auto" : next === "prefs" ? "#/prefs" : h);
     if (next === view && id === (next === "ext" ? extCur : current)) {
       if (next === "auto" && autoHashTab && autoHashTab !== autoTab) {
         if (performance.now() >= programmaticScrollUntil) captureViewScroll("auto", null, navCur);
         autoTab = autoHashTab;
         store.set("autoTab", autoTab);
         openAuto(scrollByRoute.get("auto:" + autoTab) || null);
+      } else if (next === "prefs" && prefsHashTab && typeof setPrefsTab === "function") {
+        setPrefsTab(prefsHashTab);
       } else if (next === "collie" && pendingOpenWorker) {
         const wantWorker = pendingOpenWorker;
         pendingOpenWorker = null;
@@ -6458,6 +6435,10 @@
     if (next === "auto" && autoHashTab) {
       autoTab = autoHashTab;
       store.set("autoTab", autoTab);
+    }
+    if (next === "prefs" && prefsHashTab && typeof prefsTab !== "undefined") {
+      prefsTab = prefsHashTab;
+      store.set("prefsTab", prefsTab);
     }
     const nextKey = routeKeyFor(next, id);
     const byIdx = wasExistingIdx ? scrollByIdx.get(navCur) : null;
@@ -6559,7 +6540,7 @@
     if (!cachePreAuth) {
       if (next === "auto") openAuto(saved);
       if (next === "devices") openDevices(saved);
-      if (next === "prefs") renderPrefs(saved);
+      if (next === "prefs") (typeof openPrefs === "function" ? openPrefs(saved) : renderPrefs(saved));
       if (next === "file") openWideFile(id, saved);
       if (next === "ext") openExt(id, saved);
       if (next === "pane") {
@@ -6632,41 +6613,8 @@
   }
   function renderRouterPendingBars(onBeforeCollieMutate) {
     const r = sup.router || {};
-    const show = !!(r.alive && r.pending);
-    if (!show) chpPendingModelName = "";
-    const handoverActive = !!(r.handover || chpOptimisticHandover);
-    const busy = isRouterBusy(r);
-    let text = "";
-    let pendingModelName = chpPendingModelName;
-    if (show && !pendingModelName) {
-      const setObj = (chpSettingsLoaded && chpSettingsBase) || autoCache?.settings?.data?.settings;
-      const targetModel = setObj && typeof setObj.router_model === "string" ? setObj.router_model : null;
-      if (targetModel !== null && targetModel !== (r.model || "")) {
-        const targetKind = chpKindKey(setObj.router_kind || r.kind || "claude");
-        const info = (chpModelsKind === targetKind ? chpModelsInfo : null) || modelInfoResolved[targetKind + "@"];
-        pendingModelName = targetModel === ""
-          ? tx("collie.head.modelDefault", "默认模型")
-          : ((info?.models || []).find((m) => m.id === targetModel)?.label || onbHumanModelId(targetModel));
-      }
-    }
-    if (show) {
-      if (handoverActive) {
-        text = tx("collie.pendingRouterHandover", "正在交接记忆，完成后自动重启由新设置接管…");
-      } else if (pendingModelName) {
-        text = busy
-          ? tx("collie.pendingRouterModelBusy", "已切至 {name}（本轮回复结束后，点「交接并重启生效」由新模型接管）", { name: pendingModelName })
-          : tx("collie.pendingRouterModelIdle", "已切至 {name}，点「交接并重启生效」后新模型接管", { name: pendingModelName });
-      } else {
-        text = busy
-          ? tx("collie.pendingRouterBusy", "新配置已保存（本轮回复结束后，点「交接并重启生效」生效）")
-          : tx("collie.pendingRouterIdle", "新配置已保存，点「交接并重启生效」后新设置接管");
-      }
-    }
-    const dotCls = handoverActive ? "working" : "blocked";
-    const btnHtml = handoverActive
-      ? `<button type="button" class="rp-btn" data-act="router-restart-apply" disabled aria-busy="true">${esc(tx("collie.handover", "正在交接记忆…"))}</button>`
-      : `<button type="button" class="rp-btn" data-act="router-restart-apply">${esc(tx("collie.pendingRouterApply", "交接并重启生效"))}</button>`;
-    const html = show ? `<span class="dot ${dotCls}" aria-hidden="true"></span><span class="rp-text" title="${esc(text)}">${esc(text)}</span>${btnHtml}` : "";
+    if (!(r.alive && r.pending)) chpPendingModelName = "";
+    // Model/settings switches now hand over seamlessly in the background without an amber top banner.
     const colBar = $("#collie-pending-bar");
     const setBar = $("#settings-pending-bar");
     const peerReqBar = $("#peer-req-bar");
@@ -6675,14 +6623,14 @@
     const pHtml = pin > 0
       ? `<span class="dot blocked" aria-hidden="true"></span><span class="rp-text" title="${esc(peerText)}">${esc(peerText)}</span><button type="button" class="rp-btn" data-peer-open="list">${esc(tx("common.review", "去审批"))}</button>`
       : "";
-    const colBarChanged = !!(colBar && (colBar.hidden !== !show || colBar._html !== html));
+    const colBarChanged = !!(colBar && (!colBar.hidden || colBar._html));
     const peerBarChanged = !!(peerReqBar && (peerReqBar.hidden !== (pin <= 0) || peerReqBar._html !== pHtml));
     const collieChromeChanged = colBarChanged || peerBarChanged;
     const applyCollieBars = () => {
       if (colBar) {
-        colBar.hidden = !show;
-        colBar.classList?.toggle("is-handover", !!(show && handoverActive));
-        if (colBar._html !== html) { colBar._html = html; colBar.innerHTML = html; }
+        colBar.hidden = true;
+        colBar.classList?.remove("is-handover");
+        if (colBar._html) { colBar._html = ""; colBar.innerHTML = ""; }
       }
       if (peerReqBar) {
         peerReqBar.hidden = pin <= 0;
@@ -6699,9 +6647,9 @@
       }
     }
     if (setBar) {
-      setBar.hidden = !show;
-      setBar.classList?.toggle("is-handover", !!(show && handoverActive));
-      if (setBar._html !== html) { setBar._html = html; setBar.innerHTML = html; }
+      setBar.hidden = true;
+      setBar.classList?.remove("is-handover");
+      if (setBar._html) { setBar._html = ""; setBar.innerHTML = ""; }
     }
     if (toastHost?.children?.length > 0) syncToastTopOffset(toastHost);
     return collieChromeChanged;
@@ -6734,7 +6682,7 @@
     if (model) parts.push(esc(model.split("/").pop()) + (r.model ? "" : esc(tx("common.defaultParen", "（默认）"))));
     if (r.effort) parts.push(esc(tx("effort.prefix", "思考 {v}", { v: EFFORT_LABEL[r.effort] || r.effort })));
     el.innerHTML = parts.join(" · ");
-    el.title = tx("collie.modelTitle", "Collie 自己用的模型{model}{effort}（自动化 → 设置 → Collie 自己）", { model: model ? tx("collie.modelColon", "：{model}", { model }) : "", effort: r.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: r.effort }) : "" });
+    el.title = tx("collie.modelTitle", "Collie 自己用的模型{model}{effort}（设置 → Collie 与派活）", { model: model ? tx("collie.modelColon", "：{model}", { model }) : "", effort: r.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: r.effort }) : "" });
     syncQuotaContext();
     renderCollieHead();
   }
@@ -6742,7 +6690,7 @@
   const CHP_NUDGE_PCT = 75;
   const CHP_RING_C = 2 * Math.PI * 6;
   const CHP_DONE_WINDOW_MS = 90000;
-  let chpSig = "", chpPopSig = "", chpOpen = false, chpInitBound = false;
+  let chpSig = "", chpPopSig = "", chpOpen = false, chpInitBound = false, chpMaintOpen = false;
   let chpModelsInfo = null, chpModelsKind = "";
   let chpModelsLoading = false, chpModelsErr = false, chpModelsSeq = 0;
   let chpSettingsBase = null, chpSettingsLoaded = false, chpSettingsLoading = false;
@@ -6926,14 +6874,35 @@
     if (!alive && r && r.error && r.error.code === "auth") {
       return { dot: "blocked", human: tx("collie.head.cliAuthNeeded", "底层引擎待登录"), active: false, warn: false, pct, handover: false };
     }
+    if (r && r.error && r.error.code === "region") {
+      return { dot: "blocked", human: tx("collie.head.regionBlocked", "地区受限"), active: false, warn: false, pct, handover: false };
+    }
     if (!alive) {
       return { dot: "asleep", human: tx("collie.head.asleep", "休眠中"), active: false, warn: false, pct, handover: false };
     }
     return { dot: "online", human: tx("collie.head.online", "在线"), idle: true, active: false, warn, pct, handover: false };
   }
 
+  function chpPendingTargetName(r) {
+    if (chpPendingModelName) return chpPendingModelName;
+    const setObj = (chpSettingsLoaded && chpSettingsBase) || autoCache?.settings?.data?.settings;
+    const targetModel = setObj && typeof setObj.router_model === "string" ? setObj.router_model : null;
+    if (targetModel === null || targetModel === (r?.model || "")) return "";
+    if (targetModel === "") return tx("collie.head.modelDefault", "默认模型");
+    const targetKind = chpKindKey(setObj.router_kind || r?.kind || "claude");
+    const info = (chpModelsKind === targetKind ? chpModelsInfo : null) || modelInfoResolved[targetKind + "@"];
+    return (info?.models || []).find((m) => m && m.id === targetModel)?.label || onbHumanModelId(targetModel);
+  }
   function chpHeadModelText(r) {
     r = r || {};
+    if (r.alive && r.pending) {
+      const pendingName = chpPendingTargetName(r);
+      if (pendingName) {
+        return (r.handover || chpOptimisticHandover)
+          ? tx("collie.head.modelSwitchingSub", "正在切换至 {name}…", { name: pendingName })
+          : tx("collie.head.modelPendingSub", "已选 {name} · 空闲后生效", { name: pendingName });
+      }
+    }
     const kind = chpRouterKindKey((chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || onb.data?.current || "");
     const info = kind ? ((chpModelsKind === kind && chpModelsInfo) || modelInfoResolved[kind + "@"] || onbModelInfo(chpWebKindOf(kind))) : null;
     const rawId = (r.alive ? r.model : (chpResolvedCheckedModel(r) || r.model)) || r.model || chpResolvedCheckedModel(r) || onb.data?.model || info?.default || "";
@@ -7269,7 +7238,7 @@
         </div>` : "";
 
     const modelHint = (r.pending || r.alive)
-      ? tx("collie.head.modelPending", "重启后生效")
+      ? tx("collie.head.modelAuto", "空闲后自动生效")
       : tx("collie.head.modelInstant", "即时生效");
     const rotateHint = rotate > 0
       ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 150k）", { pct: rotate })
@@ -7312,6 +7281,34 @@
         <button type="button" class="chp-restore-btn" data-restore-primary${chpRestoringPrimary ? " disabled" : ""}>${esc(chpRestoringPrimary ? tx("collie.head.fallbackRestoring", "切回中…") : tx("collie.head.fallbackRestore", "切回主模型"))}</button>
       </div>`;
     })() : "";
+
+    const pausedNow = !!sup.paused;
+    const outdatedList = typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines() : [];
+    const showMaintUpdate = !!(typeof updateFlow !== "undefined" && (updateFlow.busy || updateFlow.phase === "failed" || outdatedList.length > 0));
+    const maintUpdateLabel = typeof updateFlow !== "undefined" && updateFlow.phase === "updating"
+      ? tx("upd.updatingStep", "更新中{step}…", { step: updateFlow.total > 1 ? ` ${updateFlow.index}/${updateFlow.total}` : "" })
+      : typeof updateFlow !== "undefined" && updateFlow.phase === "restarting"
+        ? tx("upd.restarting", "重启中…")
+        : typeof updateFlow !== "undefined" && updateFlow.phase === "reconnecting"
+          ? tx("upd.reconnecting", "重连中…")
+          : typeof updateFlow !== "undefined" && updateFlow.phase === "failed"
+            ? tx("upd.retry", "重试更新")
+            : tx("upd.toVer", "更新到 {ver}", { ver: (typeof updateFlow !== "undefined" && updateFlow.targetVersion) || (typeof versionInfo !== "undefined" && versionInfo.latest) || "" });
+    const maintUpdateBtnHtml = showMaintUpdate
+      ? `<button type="button" class="chp-maint-btn is-update" data-chp-maint="update"${typeof updateFlow !== "undefined" && updateFlow.busy ? " disabled" : ""}><span>${esc(maintUpdateLabel)}</span></button>`
+      : "";
+    const maintFoldHtml = `
+      <details class="pop-sec chp-maint-fold"${chpMaintOpen ? " open" : ""}>
+        <summary class="chp-maint-sum">${esc(tx("collie.head.maintFold", "排障与维护"))}</summary>
+        <div class="chp-maint-list">
+          ${maintUpdateBtnHtml}
+          <button type="button" class="chp-maint-btn" data-chp-maint="quota"><span>${esc(tx("collie.menuQuota", "订阅额度"))}</span><span class="chp-maint-sub" id="chp-quota-sub">${esc(tx("common.view", "查看"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="router-open"><span>${esc(tx("collie.menuRouterTerm", "查看 Collie 的终端"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="router-restart"><span>${esc(tx("collie.menuRestart", "重启 Collie"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="pause"><span>${esc(pausedNow ? tx("collie.menuResume", "恢复投递") : tx("collie.menuPause", "暂停投递"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="open-prefs"><span>${esc(tx("collie.head.openSettings", "打开全部设置"))}</span></button>
+        </div>
+      </details>`;
 
     return `
       <div class="pop-head${longBadge ? " is-long-badge" : ""}">
@@ -7358,7 +7355,8 @@
             </button>
           </div>
         </div>
-      </div>`;
+      </div>
+      ${maintFoldHtml}`;
   }
 
   function renderCollieHeadPop() {
@@ -7389,6 +7387,9 @@
       (chpPreviewInfo && chpPreviewInfo.default) || "",
       ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
       chpEngineSaving ? 1 : 0, chpEngineErr,
+      sup.paused ? 1 : 0, chpMaintOpen ? 1 : 0,
+      typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}` : "",
+      typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines().length : 0,
     ].join("|");
     if (sig === chpPopSig && pop.innerHTML) return;
     chpPopSig = sig;
@@ -7548,17 +7549,10 @@
       if (view === "collie" && onb.loadState === "ok" && onbPhase() === "ready") {
         try { renderSuper({ force: true }); } catch {}
       }
-      const switchedMsg = tx("collie.head.modelSwitched", "已切换模型为 {name}", { name });
-      const pendingBar = $("#collie-pending-bar");
-      const vCollie = $("#v-collie");
-      const pendingBarShown = !!(pendingBar && !pendingBar.hidden && vCollie && !vCollie.hidden);
-      if (pendingBarShown) {
-        if (typeof document.ariaNotify === "function") {
-          try { document.ariaNotify(switchedMsg, { priority: "normal" }); } catch {}
-        }
-      } else {
-        toast(switchedMsg);
-      }
+      const switchedMsg = (sup.router && sup.router.alive && !wasFallback && id !== prevRunningModel)
+        ? tx("collie.head.modelSwitchedAuto", "已切至 {name}，本轮空闲后自动无感生效", { name })
+        : tx("collie.head.modelSwitched", "已切换模型为 {name}", { name });
+      toast(switchedMsg);
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     } catch (err) {
       chpModelSaving = null;
@@ -7994,11 +7988,52 @@
       const pick = e.target.closest("[data-pick-model]");
       if (pick && pop.contains(pick)) { chpPickModel(pick.dataset.pickModel || ""); return; }
       const ho = e.target.closest("[data-handover-btn]");
-      if (ho && pop.contains(ho) && !ho.disabled) chpManualHandover();
+      if (ho && pop.contains(ho) && !ho.disabled) { chpManualHandover(); return; }
+      const maintBtn = e.target.closest("[data-chp-maint]");
+      if (maintBtn && pop.contains(maintBtn) && !maintBtn.disabled) {
+        const mAct = maintBtn.dataset.chpMaint;
+        closeCollieHeadPop();
+        if (mAct === "update") {
+          if (typeof runUpdateAll === "function") runUpdateAll();
+          return;
+        }
+        if (mAct === "quota") { window.__collieQuota?.open?.(); return; }
+        if (mAct === "router-open") {
+          const p = paneOf(ROUTER);
+          if (p) location.hash = "#/p/" + encodeURIComponent(p); else toast(tx("collie.asleepHint", "Collie 还在休眠；发一条消息就会唤醒它"));
+          return;
+        }
+        if (mAct === "router-restart") {
+          if (!confirm(tx("collie.restartConfirm", "重启 Collie？它会读自己的记忆恢复上下文，排队的消息不会丢。"))) return;
+          api("/api/super/router/restart", { method: "POST", body: {} })
+            .then(() => toast(tx("collie.restarting", "Collie 正在重启")))
+            .catch((err) => toast(err.message, "attn"));
+          return;
+        }
+        if (mAct === "pause") {
+          fetchSettingsCached().then((data) => {
+            const cur = (data || {}).settings || {};
+            return api("/api/super/settings", { body: { settings: { ...cur, paused: !cur.paused } } }).then((res) => {
+              cacheSettingsData(res, true);
+              toast(cur.paused ? tx("collie.resumedToast", "已恢复投递") : tx("collie.pausedToast", "已暂停投递"));
+            });
+          }).catch((err) => toast(err.message, "attn"));
+          return;
+        }
+        if (mAct === "open-prefs") {
+          location.hash = "#/prefs";
+          return;
+        }
+      }
     });
+    pop.addEventListener("toggle", (e) => {
+      if (e.target && e.target.classList?.contains?.("chp-maint-fold")) {
+        chpMaintOpen = !!e.target.open;
+      }
+    }, true);
     // Opening the other top-right surfaces must dismiss the head pop first.
     document.addEventListener("click", (e) => {
-      if (e.target && e.target.closest && (e.target.closest("#collie-menu-btn") || e.target.closest("#super-search-btn"))) {
+      if (e.target && e.target.closest && e.target.closest("#super-search-btn")) {
         closeCollieHeadPop();
       }
     }, true);
@@ -8008,16 +8043,31 @@
   const CHATTER = /\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$/;
   const WORKER_ERR_CHATTER = /\s(?:出错了(?:（已自动重试\s*\d+\s*次）)?[：:]|的\s+\S+\s+没有跑起来（或已退出），任务没发出去)/;
   const WORKER_SLEEP_CHATTER = /^已自动休眠\s+\S+/;
-  const workerChatter = (e) => e.ref && e.ref !== ROUTER && (
+  const WORKER_REPORT_EVENT = /\s(?:回报[：:]|reported:)/i;
+  const INTERNAL_MAINT_EVENT = /^(?:Collie\s+(?:睡一会儿|醒了|的上下文|换了一个新会话|卡住了\s+\d+\s+分钟|新模型配置已保存)|Hub\s+重启后已自动清理上次未完成的整理记忆工作区|Collie\s+(?:switched to a new session|is handing over|is dreaming|woke up|context))/i;
+  const isPeerEventRef = (ref) => {
+    const r = String(ref || "");
+    return r.startsWith("peer:") || r.startsWith("peer-req:");
+  };
+  const workerChatter = (e) => e.ref && e.ref !== ROUTER && !isPeerEventRef(e.ref) && (
     ((e.tone === "done" || e.tone === "info" || e.tone === "blocked") && CHATTER.test(e.text)) ||
     (e.tone === "info" && WORKER_SLEEP_CHATTER.test(e.text)) ||
     (e.tone === "error" && WORKER_ERR_CHATTER.test(e.text))
+  );
+  const workerReportEvent = (e) => !!(
+    e && e.role === "event" && e.ref && e.ref !== ROUTER && !isPeerEventRef(e.ref) &&
+    e.tone !== "spawn" && e.tone !== "error" && e.tone !== "blocked" &&
+    WORKER_REPORT_EVENT.test(String(e.text || ""))
+  );
+  const internalMaintEvent = (e) => !!(
+    e && e.role === "event" && e.tone === "info" && !isPeerEventRef(e.ref) &&
+    INTERNAL_MAINT_EVENT.test(String(e.text || ""))
   );
   const isHiddenSuperEntry = (e) => {
     if (!e) return true;
     if (e.role === "user" && e.in_place && e.re?.entry) return true;
     if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") return true;
-    if (e.role === "event" && workerChatter(e)) return true;
+    if (e.role === "event" && (workerChatter(e) || workerReportEvent(e) || internalMaintEvent(e))) return true;
     return false;
   };
   const isSubstantiveUnread = (e) => {
@@ -9251,6 +9301,49 @@
     return { layoutChanged: false };
   }
   function patchDecisionWrapInPlace(oldOpts, newOpts) {
+    if (oldOpts?.classList?.contains?.("reply-receipt-wrap") && newOpts?.classList?.contains?.("reply-receipt-wrap")) {
+      const oldInner = oldOpts.querySelector?.(":scope > .reply-receipt") || oldOpts.querySelector?.(".reply-receipt");
+      const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
+      const innerRes = oldInner && newInner ? patchReplyReceiptInPlace(oldInner, newInner) : null;
+      if (!innerRes) return null;
+      const oldSlot = oldOpts.querySelector?.(":scope > .silent-ack-slot");
+      const newSlot = newOpts.querySelector?.(":scope > .silent-ack-slot");
+      if (newSlot && !oldSlot) {
+        oldOpts.appendChild(newSlot);
+        return { layoutChanged: true };
+      }
+      if (!newSlot && oldSlot && oldSlot.parentNode === oldOpts) {
+        oldOpts.removeChild(oldSlot);
+        return { layoutChanged: true };
+      }
+      if (newSlot && oldSlot) {
+        const ob = oldSlot.querySelector?.(".silent-ack"), nb = newSlot.querySelector?.(".silent-ack");
+        if (ob && nb) {
+          if (ob.title !== nb.title) ob.title = nb.title;
+          const ar = nb.getAttribute?.("aria-label");
+          if (ar != null && ob.getAttribute?.("aria-label") !== ar) ob.setAttribute?.("aria-label", ar);
+          const ot = ob.querySelector?.(".ack-reveal-txt"), nt = nb.querySelector?.(".ack-reveal-txt");
+          if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
+        }
+      }
+      return innerRes;
+    }
+    if (oldOpts?.classList?.contains?.("reply-receipt") && newOpts?.classList?.contains?.("reply-receipt-wrap")) {
+      const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
+      if (newInner && oldOpts.open) {
+        newInner.open = true;
+        newInner.setAttribute?.("open", "");
+      }
+      return null;
+    }
+    if (oldOpts?.classList?.contains?.("reply-receipt-wrap") && newOpts?.classList?.contains?.("reply-receipt")) {
+      const oldInner = oldOpts.querySelector?.(":scope > .reply-receipt") || oldOpts.querySelector?.(".reply-receipt");
+      if (oldInner?.open) {
+        newOpts.open = true;
+        newOpts.setAttribute?.("open", "");
+      }
+      return null;
+    }
     if (oldOpts?.classList?.contains?.("reply-receipt") && newOpts?.classList?.contains?.("reply-receipt")) {
       return patchReplyReceiptInPlace(oldOpts, newOpts);
     }
@@ -9360,6 +9453,14 @@
   };
   const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
+  const ICON_SILENT_PAW = `<svg class="ack-paw" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="7.2" cy="9.2" rx="1.9" ry="2.5" transform="rotate(-14 7.2 9.2)"/><ellipse cx="12" cy="7.2" rx="1.95" ry="2.6"/><ellipse cx="16.8" cy="9.2" rx="1.9" ry="2.5" transform="rotate(14 16.8 9.2)"/><path d="M12 11.7c-2.6 0-4.9 2.1-4.9 4.5 0 1.5 1.1 2.5 2.5 2.5 1 0 1.7-.4 2.4-.4s1.4.4 2.4.4c1.4 0 2.5-1 2.5-2.5 0-2.4-2.3-4.5-4.9-4.5z"/></svg>`;
+  function renderSilentAckSlotHtml(entryId = "", opts = null) {
+    const noted = tx("collie.silentAck.noted", "已记下");
+    const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+    const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
+    const idAttr = entryId ? ` data-silent-ack="${esc(entryId)}"` : "";
+    return `<div class="silent-ack-slot"><button type="button" class="silent-ack"${idAttr}${enterAttr} title="${esc(noted)}" aria-label="${esc(aria)}" aria-expanded="false"><span class="ack-reveal-txt">${esc(noted)}</span>${ICON_SILENT_PAW}</button></div>`;
+  }
   const ICON_CHECK_BOX = `<svg class="reply-ack-box" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/></svg>`;
   const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
@@ -9471,7 +9572,8 @@
       const res = resolveDecisionInfo(e, idx, allEntries);
       if (res) {
         const atStr = res.at ? hhmm(res.at) : "";
-        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|${optList.join("\x1e")}`;
+        const hasSilentAck = !!(e.silent_ack && res.state !== "dismissed" && res.state !== "superseded");
+        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|sa:${hasSilentAck ? 1 : 0}|${optList.join("\x1e")}`;
       }
       return "";
     }
@@ -9518,7 +9620,7 @@
           : isInPlaceCustom ? "" : isCustom ? tx("collie.receiptReplied", "已文字回复") : tx("collie.receiptPicked", "已选：");
         const rawVal = isSuperseded ? ""
           : isDismissed ? tx("collie.receiptDismissedVal", "暂不处理")
-          : isInPlaceCustom ? plainLine(res.text || "") : isCustom ? "" : (res.text || "");
+          : isInPlaceCustom ? receiptSummaryText(res.text) : isCustom ? "" : (res.text || "");
         const val = (e.tone === "quota-switch" && curLang() === "en" && rawVal && !isDismissed && !isSuperseded && !isCustom) ? locEv(rawVal) : rawVal;
         const atStr = res.at ? hhmm(res.at) : "";
         const origHtml = optList.map((o) => {
@@ -9534,9 +9636,16 @@
         const settleRequested = !isDismissed && !isSuperseded && justSettledDecisions.has(e.id);
         const justSettled = settleRequested && !receiptAnimSeen.has(e.id);
         if (justSettled) markReceiptAnimSeen(e.id);
-        const noteHtml = isInPlaceCustom && res.text ? `<div class="rr-custom-note">${esc(res.text)}</div>` : "";
+        const notePlain = isInPlaceCustom && res.text ? threadEntryPlainText({ role: "user", text: res.text }).trim() : "";
+        const noteHtml = notePlain ? `<div class="rr-custom-note">${esc(notePlain)}</div>` : "";
         const stateClass = isSuperseded ? " is-superseded" : isDismissed ? " is-dismissed" : isCustom ? " is-replied" : "";
-        return `<details class="reply-receipt${stateClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${justSettled ? ' data-just-settled="1"' : ""}><summary>${ICON_RECEIPT_CHK}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
+        const receiptHtml = `<details class="reply-receipt${stateClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${justSettled ? ' data-just-settled="1"' : ""}><summary>${ICON_RECEIPT_CHK}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
+        const hasSilentAck = !!(e.silent_ack && !isDismissed && !isSuperseded);
+        if (hasSilentAck) {
+          const entering = typeof isSilentAckEntering === "function" && isSilentAckEntering(e.id);
+          return `<div class="reply-receipt-wrap has-silent-ack" data-entry="${esc(e.id)}">${receiptHtml}${renderSilentAckSlotHtml(e.id, { entering })}</div>`;
+        }
+        return receiptHtml;
       }
       return "";
     }
@@ -9988,6 +10097,9 @@
       t = split.paths.length ? (split.body.trim() || tx("collie.attachMsg", "附件消息")) : split.body;
     }
     return t;
+  }
+  function receiptSummaryText(text) {
+    return plainLine(threadEntryPlainText({ role: "user", text: String(text || "") }));
   }
   function stripThreadMarkdownLine(raw) {
     return String(raw || "")
@@ -10510,6 +10622,7 @@
       if (e.picked || e.resolved || e.dismissed) h = Math.imul(h ^ 43, 16777619);
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
+      if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
       if (e.pick) {
         h = fnvHashStr(h, e.pick.state || "");
         h = fnvHashStr(h, e.pick.text || "");
@@ -12566,8 +12679,7 @@
       for (let i = end; i >= 0; i--) {
         const x = all[i];
         if (x.role !== "event" || x.ref !== worker || !x.id) continue;
-        if (x.ref === ROUTER && x.tone === "info") continue;
-        if (workerChatter(x)) continue;
+        if (isHiddenSuperEntry(x)) continue;
         return x.id;
       }
       return "";
@@ -12587,6 +12699,10 @@
     if (seq !== jumpSeq) return;
     if (!id) {
       cancelActiveJump();
+      if (typeof openWorkerDrawer === "function") {
+        openWorkerDrawer({ worker });
+        return;
+      }
       toast(tx("collie.recTooOld", "这条记录太早了，已经不在这里"));
       return;
     }
@@ -13415,13 +13531,15 @@
     const msgEl = el.querySelector?.(".msg.user");
     if (!msgEl) return null;
     const prevPinned = !!el.classList?.contains("is-pinned");
+    const prevSilentAck = !!el.classList?.contains("has-silent-ack");
+    const wantSilentAck = !!item.silentAck;
     const hasMedia = el.classList?.contains("has-media");
     const prevHasQuote = !!el.classList?.contains("has-quote");
     const hasQuote = item.hasQuote !== undefined ? !!item.hasQuote : prevHasQuote;
     const isMediaOnly = el.classList?.contains("is-media-only");
     const quoteChanged = item.quoteSig !== undefined && el._collieQuoteSig !== item.quoteSig;
-    if ((prevPinned !== !!item.pinned || prevHasQuote !== hasQuote) && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}`;
+    if ((prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevSilentAck !== wantSilentAck) && typeof onBeforeMutate === "function") onBeforeMutate();
+    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
@@ -13437,7 +13555,7 @@
         }
       }
     }
-    let layoutChanged = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote;
+    let layoutChanged = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevSilentAck !== wantSilentAck;
     if (quoteChanged) {
       const qRes = patchQuoteNodeInPlace(el, item, onBeforeMutate);
       if (qRes.layoutChanged) layoutChanged = true;
@@ -13455,6 +13573,32 @@
       layoutChanged = true;
     } else if (!item.pinned && curPin && curPin.parentNode === el) {
       el.removeChild(curPin);
+      layoutChanged = true;
+    }
+    const curAckSlot = el.querySelector?.(":scope > .silent-ack-slot");
+    if (wantSilentAck) {
+      if (!curAckSlot) {
+        const ackEl = parseSuperNode(renderSilentAckSlotHtml(item.entryId || "", { entering: isSilentAckEntering(item.entryId || "") }));
+        if (ackEl) {
+          const refEl = el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
+          if (refEl && refEl.parentNode === el) el.insertBefore(ackEl, refEl);
+          else el.appendChild(ackEl);
+        }
+        layoutChanged = true;
+      } else {
+        const ackBtn = curAckSlot.querySelector?.(".silent-ack");
+        if (ackBtn) {
+          if (item.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = item.entryId;
+          const noted = tx("collie.silentAck.noted", "已记下");
+          const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+          if (ackBtn.title !== noted) ackBtn.title = noted;
+          if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
+          const txt = ackBtn.querySelector?.(".ack-reveal-txt");
+          if (txt && txt.textContent !== noted) txt.textContent = noted;
+        }
+      }
+    } else if (curAckSlot && curAckSlot.parentNode === el) {
+      el.removeChild(curAckSlot);
       layoutChanged = true;
     }
     const oldActs = el.querySelector?.(":scope > .msg-acts")
@@ -13840,7 +13984,7 @@
       : (item.optsHtml !== undefined && el._collieOptsHtml !== item.optsHtml);
     if (optsChanged) {
       const nextOptsHtml = typeof item.renderOpts === "function" ? item.renderOpts() : item.optsHtml;
-      const oldOpts = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt");
+      const oldOpts = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap");
       const beforeEl = msgEl.querySelector?.(":scope > .inplace-receipts") || oldFoot;
       if (nextOptsHtml) {
         const newOpts = parseSuperNode(nextOptsHtml);
@@ -13989,7 +14133,7 @@
     return false;
   }
   function isInteractiveRevealBlock(el) {
-    return !!(el?.classList?.contains("decision-wrap") || el?.classList?.contains("reply-opts") || el?.classList?.contains("reply-receipt"));
+    return !!(el?.classList?.contains("decision-wrap") || el?.classList?.contains("reply-opts") || el?.classList?.contains("reply-receipt") || el?.classList?.contains("reply-receipt-wrap"));
   }
   function isFooterRevealBlock(el) {
     return !!el?.classList?.contains("inplace-receipts");
@@ -14062,7 +14206,7 @@
     if (rowEl.parentNode !== box || !rowEl.nextElementSibling) return null;
     const isOptToReceipt = !!(
       (oldOptsEl.classList?.contains("decision-wrap") || oldOptsEl.classList?.contains("reply-opts"))
-      && newOptsEl.classList?.contains("reply-receipt")
+      && (newOptsEl.classList?.contains("reply-receipt") || newOptsEl.classList?.contains("reply-receipt-wrap"))
     );
     if (!isOptToReceipt) return null;
     if (typeof scroller.getBoundingClientRect !== "function" || typeof oldOptsEl.getBoundingClientRect !== "function") return null;
@@ -14607,6 +14751,36 @@
   let superBusyShowTimer = 0;
   let superBusyHideTimer = 0;
   let superLastCollieId = "";
+  const SUPER_SILENT_ACK_MS = 1200;
+  const SUPER_SILENT_ACK_LEAVE_MS = 240;
+  // Smooth row-box collapse after the silent-ack fade (see .is-ack-collapsing).
+  const SUPER_SILENT_ACK_COLLAPSE_MS = 200;
+  let superSilentAckSeeded = false;
+  let superSilentAckSeq = 0;
+  let superSilentAckUntil = 0;
+  let superSilentAckTimer = 0;
+  let superSilentAckLeaveTimer = 0;
+  let superSilentAckCollapseTimer = 0;
+  let superSilentAckCollapsing = false;
+  const superSilentAckFreshEntries = new Set();
+  function clearSuperSilentAck() {
+    if (superSilentAckTimer) { clearTimeout(superSilentAckTimer); superSilentAckTimer = 0; }
+    if (superSilentAckLeaveTimer) { clearTimeout(superSilentAckLeaveTimer); superSilentAckLeaveTimer = 0; }
+    superSilentAckUntil = 0;
+  }
+  // Abort an in-flight silent-ack collapse (the row is about to be shown again).
+  function cancelSuperSilentAckCollapse(wk) {
+    if (superSilentAckCollapseTimer) { clearTimeout(superSilentAckCollapseTimer); superSilentAckCollapseTimer = 0; }
+    if (!superSilentAckCollapsing) return;
+    superSilentAckCollapsing = false;
+    wk?.classList?.remove("is-ack-collapsing", "is-ack-collapsed");
+    wk?.style?.removeProperty?.("--ack-collapse-h");
+  }
+  function isSilentAckEntering(entryId) {
+    if (!entryId || !superSilentAckFreshEntries.has(entryId)) return false;
+    superSilentAckFreshEntries.delete(entryId);
+    return true;
+  }
   let superWorkingQuipIdx = -1;
   let superWorkingTurnActive = false;
   let superWorkingRotateTimer = 0;
@@ -14664,7 +14838,7 @@
     if (!superLocalSend) return;
     if (nextSup?.paused) { clearSuperLocalSend(); return; }
     const r = nextSup?.router || {};
-    if (r.queued_chat || (r.status === "working" && r.turn_kind === "chat" && !r.replied) || r.status === "blocked" || r.status === "dreaming") {
+    if (r.queued_chat || (r.status === "working" && r.turn_kind === "chat" && !r.replied) || r.status === "blocked" || r.status === "dreaming" || (Number(r.silent_ack?.seq) > 0 && Number(r.silent_ack?.seq) !== superSilentAckSeq)) {
       clearSuperLocalSend();
       return;
     }
@@ -14747,15 +14921,40 @@
     const gotNewCollieReply = !!(collieId && superLastCollieId && collieId !== superLastCollieId);
     if (collieId) superLastCollieId = collieId;
     const authBlocked = !!(!r.alive && r.status !== "starting" && r.error?.code === "auth");
+    const regionBlocked = !!(r.status !== "starting" && r.status !== "working" && r.error?.code === "region");
+    const errBlocked = authBlocked || regionBlocked;
     const persistentState = r.status === "blocked" || r.status === "dreaming";
     const chatTurn = isWaitingCollieReply(r);
-    const localSendActive = !sup.paused && !authBlocked && (pendingSays.length > 0 || hasLocalPendingSend(allEntries));
-    const serverQueuedChat = !sup.paused && !authBlocked && !!r.queued_chat;
-    const activeWorking = !authBlocked && !r.replied && r.status === "working" && chatTurn;
+    const localSendActive = !sup.paused && !errBlocked && (pendingSays.length > 0 || hasLocalPendingSend(allEntries));
+    const serverQueuedChat = !sup.paused && !errBlocked && !!r.queued_chat;
+    const activeWorking = !errBlocked && !r.replied && r.status === "working" && chatTurn;
     const queuedWaiting = !persistentState && !activeWorking && (serverQueuedChat || localSendActive);
     const retrying = activeWorking && isSuperWorkingRetrying(r);
 
+    const saSeq = Number(r?.silent_ack?.seq) || 0;
+    if (!superSilentAckSeeded) {
+      superSilentAckSeeded = true;
+      superSilentAckSeq = saSeq;
+    } else if (saSeq > 0 && saSeq !== superSilentAckSeq) {
+      superSilentAckSeq = saSeq;
+      if (!gotNewCollieReply && !r.replied && !errBlocked && !sup.paused && !persistentState && !activeWorking && !queuedWaiting) {
+        clearSuperSilentAck();
+        if (Array.isArray(r.silent_ack?.entries)) {
+          for (const eid of r.silent_ack.entries) {
+            if (eid) superSilentAckFreshEntries.add(String(eid));
+          }
+        }
+        superSilentAckUntil = performance.now() + SUPER_SILENT_ACK_MS;
+        superSilentAckTimer = setTimeout(() => {
+          superSilentAckTimer = 0;
+          superSilentAckUntil = 0;
+          if (view === "collie") renderSuper({ busyTimer: true, silentAckDone: true });
+        }, SUPER_SILENT_ACK_MS);
+      }
+    }
+
     if (persistentState) {
+      clearSuperSilentAck();
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       if (superBusyShowTimer) { clearTimeout(superBusyShowTimer); superBusyShowTimer = 0; }
       superWorkingTurnActive = false;
@@ -14768,6 +14967,7 @@
     }
 
     if (activeWorking) {
+      clearSuperSilentAck();
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       const alreadyWorkingPhase = superBusyShown?.phase === "working";
       if (opts.immediate || opts.busyTimer || alreadyWorkingPhase || retrying) {
@@ -14789,6 +14989,7 @@
     }
 
     if (queuedWaiting) {
+      clearSuperSilentAck();
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       if (superBusyShowTimer) { clearTimeout(superBusyShowTimer); superBusyShowTimer = 0; }
       superWorkingTurnActive = false;
@@ -14802,6 +15003,23 @@
         cls: "working-row say " + (waking ? "starting" : "working"),
         rotating: false,
         phase: waking ? "waking" : "queued",
+      };
+      return superBusyShown;
+    }
+
+    if (gotNewCollieReply || r.replied || errBlocked || sup.paused) {
+      clearSuperSilentAck();
+    }
+    if (superSilentAckUntil > 0 && performance.now() < superSilentAckUntil && !opts.silentAckDone) {
+      if (superBusyShowTimer) { clearTimeout(superBusyShowTimer); superBusyShowTimer = 0; }
+      if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
+      superWorkingTurnActive = false;
+      stopSuperWorkingRotate();
+      superBusyShown = {
+        text: tx("collie.silentAck.noted", "已记下"),
+        cls: "working-row say is-ack-flash",
+        rotating: false,
+        phase: "silent-ack",
       };
       return superBusyShown;
     }
@@ -15038,10 +15256,11 @@
     return true;
   }
 
-  const ONB_CODES = ["not_installed", "auth", "rate", "quota", "network", "launch_failed", "unknown"];
+  const ONB_CODES = ["not_installed", "auth", "region", "rate", "quota", "network", "launch_failed", "unknown"];
   const ONB_BADGE = {
     not_installed: { key: "collie.onb.failBadge.not_installed", zh: "引擎未安装" },
     auth: { key: "collie.onb.failBadge.auth", zh: "凭据已过期" },
+    region: { key: "collie.onb.failBadge.region", zh: "当前地区不支持" },
     rate: { key: "collie.onb.failBadge.rate", zh: "额度暂受限" },
     quota: { key: "collie.onb.failBadge.quota", zh: "额度不足" },
     network: { key: "collie.onb.failBadge.network", zh: "网络连接异常" },
@@ -15051,6 +15270,7 @@
   const ONB_TITLE = {
     not_installed: { key: "collie.onb.failTitle.not_installed", zh: "没有找到可用的引擎" },
     auth: { key: "collie.onb.failTitle.auth", zh: "{engine} 登录态已过期" },
+    region: { key: "collie.onb.failTitle.region", zh: "{engine} 不支持当前网络地区" },
     rate: { key: "collie.onb.failTitle.rate", zh: "{engine} 当前触发频率限制" },
     quota: { key: "collie.onb.failTitle.quota", zh: "{engine} 额度已用完" },
     network: { key: "collie.onb.failTitle.network", zh: "{engine} 连接网络失败" },
@@ -15060,6 +15280,7 @@
   const ONB_HUMAN = {
     not_installed: { key: "collie.onb.failHuman.not_installed", zh: "没有在本机找到 {engine} 的可执行文件。请先安装该引擎并完成登录，或一键切换到其他已安装引擎。" },
     auth: { key: "collie.onb.failHuman.auth", zh: "你已登录 Collie，但底层 {engine} CLI 的本机登录凭据已失效，暂时无法建立对话。你可以先一键切到其他已就绪引擎，或在终端重新登录后重试。" },
+    region: { key: "collie.onb.failHuman.region", zh: "当前网络出口落在了该引擎不支持的地区（常见为代理节点波动）。可切换代理节点后重试，或直接切换到其他已装引擎。" },
     rate: { key: "collie.onb.failHuman.rate", zh: "上游接口返回了临时限流，预计几分钟后自动恢复。你可以先切到本机已就绪的其他引擎继续对话。" },
     quota: { key: "collie.onb.failHuman.quota", zh: "{engine} 账户额度或余额已用完，暂时无法发起请求。请在对应账户补充额度后重试，或切换到其他已装引擎。" },
     network: { key: "collie.onb.failHuman.network", zh: "{engine} 无法连接到网络服务，可能是网络、代理或 DNS 问题。检查网络后重试，或切换到其他已装引擎。" },
@@ -15067,6 +15288,7 @@
     unknown: { key: "collie.onb.failHuman.unknown", zh: "{engine} 启动时遇到未预期的问题。展开技术细节查看诊断，或重试启动、切换其他已装引擎。" },
   };
   const ONB_HINT = {
+    region: { key: "collie.onb.hint.region", zh: "切换代理节点到受支持地区后点击重试，或切换其他引擎。" },
     rate: { key: "collie.onb.hint.rate", zh: "等待几分钟后点击重试。" },
     quota: { key: "collie.onb.hint.quota", zh: "在对应 CLI 账户中补充额度后重试。" },
     network: { key: "collie.onb.hint.network", zh: "检查网络或代理设置后重试。" },
@@ -15127,6 +15349,21 @@
     const retryBtn = `<button type="button" class="ask-login-retry" data-act="login-retry"><svg class="ask-login-retry-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="ask-login-retry-label">${esc(tx("collie.askLoginRetry", "我已登录，重试"))}</span></button>`;
     const switchBtn = `<button type="button" class="ra-switch" data-act="open-engine-pop">${esc(tx("collie.authNotice.switchEngine", "切换引擎"))}</button>`;
     return `<div class="router-auth-note" role="note" data-router-auth-code="auth" data-router-auth-kind="${esc(meta.wk)}"><div class="ra-main"><div class="ra-title"><span class="dot blocked" aria-hidden="true"></span><span>${esc(titleText)}</span></div><div class="ra-step">${stepHTML}</div></div><div class="ra-actions">${retryBtn}${switchBtn}</div></div>`;
+  }
+  function routerRegionNoticeError(r) {
+    if (!r || r.status === "starting" || r.status === "working") return null;
+    if (!r.error || r.error.code !== "region") return null;
+    return r.error;
+  }
+  function renderRouterRegionNotice(r) {
+    const err = routerRegionNoticeError(r);
+    if (!err) return "";
+    const meta = cliAuthMeta(err.kind || r.kind, err.login_cmd);
+    const titleText = tx("collie.regionNotice.title", "当前网络出口落在了该引擎不支持的地区（常见为代理节点波动）");
+    const stepText = tx("collie.regionNotice.step", "已自动重试 1 次仍未恢复。可切换代理节点后点「重试」，或直接「切换其他引擎」（排队中的消息不会丢）。");
+    const retryBtn = `<button type="button" class="ask-login-retry" data-act="region-retry"><svg class="ask-login-retry-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 4v4h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="ask-login-retry-label">${esc(tx("collie.regionNotice.retry", "重试"))}</span></button>`;
+    const switchBtn = `<button type="button" class="ra-switch" data-act="open-engine-pop">${esc(tx("collie.regionNotice.switchEngine", "切换其他引擎"))}</button>`;
+    return `<div class="router-auth-note router-region-note" role="note" data-router-auth-code="region" data-router-auth-kind="${esc(meta.wk)}"><div class="ra-main"><div class="ra-title"><span class="dot blocked" aria-hidden="true"></span><span>${esc(titleText)}</span></div><div class="ra-step">${esc(stepText)}</div></div><div class="ra-actions">${retryBtn}${switchBtn}</div></div>`;
   }
   const ONB_COMPOSER_PH = {
     pick: { key: "collie.onb.composer.pick", zh: "选好引擎并启动后，即可在这里直接对话…" },
@@ -16221,7 +16458,9 @@
       return liveAnchor;
     };
     const prevScrollTop = needLiveAnchor ? scroller.scrollTop : 0;
-    const wasWorking = !wk.hidden, prevBusy = wasWorking ? wk.textContent : "";
+    const wasWorking = !wk.hidden && !wk.classList?.contains?.("is-ack-leaving");
+    const wasSilentAck = !wk.hidden && !!wk.classList?.contains?.("is-ack-flash");
+    const prevBusy = wasWorking ? wk.textContent : "";
     const r = sup.router || {};
     const allEntries = chatEntries();
     reconcileStaleReplyTo(allEntries);
@@ -16246,16 +16485,40 @@
     const busyChanged = (busy || "") !== prevBusy;
     if (busyChanged) ensureLiveAnchor();
     st.hidden = !!busy;
+    let keepWkLeaving = false;
     if (busy) {
+      if (superSilentAckLeaveTimer) { clearTimeout(superSilentAckLeaveTimer); superSilentAckLeaveTimer = 0; }
+      cancelSuperSilentAckCollapse(wk);
+      const isSilentAckFlash = busyInfo.phase === "silent-ack";
       if (wk.className !== busyInfo.cls) wk.className = busyInfo.cls;
       if (wk.getAttribute?.("role") !== "status") {
         wk.setAttribute?.("role", "status");
         wk.setAttribute?.("aria-live", "polite");
         wk.setAttribute?.("aria-atomic", "true");
       }
+      const syncSilentAckPaw = (wrapEl) => {
+        if (!wrapEl) return;
+        const curPaw = wrapEl.querySelector?.(".ack-paw");
+        if (isSilentAckFlash) {
+          if (!curPaw) {
+            const pawNode = parseSuperNode(ICON_SILENT_PAW);
+            const textNode = wrapEl.querySelector?.(".wk-t");
+            if (pawNode) {
+              if (textNode && textNode.parentNode === wrapEl) wrapEl.insertBefore(pawNode, textNode);
+              else wrapEl.insertBefore(pawNode, wrapEl.firstElementChild || null);
+            }
+          }
+        } else if (curPaw && curPaw.parentNode === wrapEl) {
+          wrapEl.removeChild(curPaw);
+        }
+      };
       const effectivePrev = wk._swapTargetText || prevBusy;
+      const curTextEl = wasWorking ? wk.querySelector?.(".wk-t") : null;
+      if (curTextEl) {
+        const swapTarget = curTextEl.parentElement?.classList?.contains?.("wk-wrap") ? curTextEl.parentElement : curTextEl;
+        syncSilentAckPaw(swapTarget);
+      }
       if (busy !== effectivePrev) {
-        const curTextEl = wasWorking ? wk.querySelector?.(".wk-t") : null;
         if (curTextEl) {
           const swapTarget = curTextEl.parentElement?.classList?.contains?.("wk-wrap") ? curTextEl.parentElement : curTextEl;
           if (wk._swapRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(wk._swapRAF); wk._swapRAF = 0; }
@@ -16299,7 +16562,7 @@
           }
         } else {
           wk._swapTargetText = "";
-          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap"><span class="wk-t">${esc(busy)}</span></span>`;
+          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${isSilentAckFlash ? ICON_SILENT_PAW : ""}<span class="wk-t">${esc(busy)}</span></span>`;
         }
       }
       if (!wasWorking && view === "collie" && !document.hidden && !prefersReducedMotion()) {
@@ -16322,8 +16585,38 @@
       if (wk.dataset) delete wk.dataset.entering;
       wk.querySelector?.(".wk-wrap.is-swap")?.classList?.remove("is-swap");
       wk.querySelector?.(".wk-wrap.is-swap-out")?.classList?.remove("is-swap-out");
+      if (superSilentAckCollapsing) {
+        // A smooth row collapse is already running: keep the row mounted until it lands.
+        keepWkLeaving = true;
+      } else if (opts?.silentAckDone && wasSilentAck && view === "collie" && !document.hidden && !prefersReducedMotion()) {
+        keepWkLeaving = true;
+        wk.classList?.add("is-ack-leaving");
+        if (superSilentAckLeaveTimer) clearTimeout(superSilentAckLeaveTimer);
+        superSilentAckLeaveTimer = setTimeout(() => {
+          superSilentAckLeaveTimer = 0;
+          // Collapse the row box smoothly instead of hard-hiding it: a single-frame
+          // hidden=true drops the whole row height (and shifts the pinned transcript).
+          superSilentAckCollapsing = true;
+          wk.style?.setProperty?.("--ack-collapse-h", Math.max(0, Number(wk.offsetHeight) || 0) + "px");
+          wk.classList?.add("is-ack-collapsing");
+          void wk.offsetHeight; // flush the starting height so the transition has a from-value
+          wk.classList?.add("is-ack-collapsed");
+          if (superSilentAckCollapseTimer) clearTimeout(superSilentAckCollapseTimer);
+          superSilentAckCollapseTimer = setTimeout(() => {
+            superSilentAckCollapseTimer = 0;
+            superSilentAckCollapsing = false;
+            wk.classList?.remove("is-ack-leaving", "is-ack-flash", "is-ack-collapsing", "is-ack-collapsed");
+            wk.style?.removeProperty?.("--ack-collapse-h");
+            wk.querySelector?.(".ack-paw")?.remove?.();
+            wk.hidden = true;
+          }, SUPER_SILENT_ACK_COLLAPSE_MS + 20);
+        }, SUPER_SILENT_ACK_LEAVE_MS);
+      } else {
+        if (superSilentAckLeaveTimer) { clearTimeout(superSilentAckLeaveTimer); superSilentAckLeaveTimer = 0; }
+        wk.classList?.remove("is-ack-leaving", "is-ack-flash");
+      }
     }
-    wk.hidden = !busy;
+    wk.hidden = !busy && !keepWkLeaving;
     setText($("#router-queue"), sup.paused ? tx("collie.paused", "已暂停投递") : routerQueued() ? tx("collie.queued", "{n} 条排队中", { n: routerQueued() }) : "");
     const cx = $("#router-ctx");
     setText(cx, r.handover ? tx("collie.handover", "正在交接记忆…") : r.alive && r.context ? tx("collie.ctx", "上下文 {pct}%", { pct: r.context }) : "");
@@ -16337,15 +16630,11 @@
     const pauseLabel = sup.paused ? tx("collie.menuResume", "恢复投递") : tx("collie.menuPause", "暂停投递");
     $$('[data-act="pause"]').forEach((b) => setText(b, pauseLabel));
 
-    const active = sup.workers.filter((w) => !w.ended);
+    const crewChanged = false;
     if (view === "collie" && !cachePreAuth) renderTarget();
-    const prevCrewScroll = crew.scrollLeft || 0;
-    const crewChanged = patchCrewStrip(crew, active, ensureLiveAnchor);
-    if (crewChanged) {
-      if (prevCrewScroll > 0) crew.scrollLeft = prevCrewScroll;
-      syncCrewCompact(crew);
-      crew._syncScrollFade?.();
-      syncCollieTopHeight();
+    if (crew) {
+      crew.hidden = true;
+      if (crew.innerHTML) crew.innerHTML = "";
     }
 
     const isEmptyChat = !allEntries.length && !sup.entries.length && !pendingSays.length;
@@ -16394,6 +16683,7 @@
     unreadSepDirty = false;
     const openFilePathNow = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
     const routerAuthErr = !onbActiveNow ? routerAuthNoticeError(r) : null;
+    const routerRegionErr = !onbActiveNow && !routerAuthErr ? routerRegionNoticeError(r) : null;
     const nextBodyKey = [
       curLang(),
       isEmptyChat ? "E" : "L",
@@ -16417,6 +16707,7 @@
       superAsksGen,
       onbActiveNow ? onbBodyPart() : "onb-off",
       routerAuthErr ? `${routerAuthErr.code}:${routerAuthErr.reason || ""}:${routerAuthErr.kind || ""}:${routerAuthErr.login_cmd || ""}:${routerAuthErr.at || ""}` : "",
+      routerRegionErr ? `${routerRegionErr.code}:${routerRegionErr.kind || ""}:${routerRegionErr.at || ""}` : "",
       shouldShowMobileNudge() ? 1 : 0,
       morningNudge.status || "",
     ].join("|");
@@ -16487,8 +16778,7 @@
           for (let j = idx - 1; j >= 0; j--) {
             const p = allEntries[j];
             if (p.role !== "event" || p.ref !== worker || !p.id) continue;
-            if (p.ref === ROUTER && p.tone === "info") continue;
-            if (workerChatter(p)) continue;
+            if (isHiddenSuperEntry(p)) continue;
             return p.id;
           }
           return "";
@@ -16557,6 +16847,9 @@
                   text: threadEntryPlainText(prevInTh) || String(prevInTh.text || ""),
                 };
           } else {
+            const qEnt = q.entry ? (entryById.get(q.entry) || threadInfo.byId.get(q.entry) || knownThreadInfo.byId.get(q.entry)) : null;
+            // Suppress redundant raw worker-report top quote bars now that worker reports are hidden from main chat.
+            if (e.role === "collie" && qEnt && workerReportEvent(qEnt)) return null;
             const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
             const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
             if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
@@ -16597,10 +16890,17 @@
             ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${esc(snip)}</span>`
             : `<span class="${who ? "re-who" : "re-snip"}">${esc(who || snip)}</span>`;
           if (targetId) {
+            const targetEnt = entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId);
+            if (targetEnt && isHiddenSuperEntry(targetEnt)) {
+              const wName = q.worker || (targetEnt.ref && targetEnt.ref !== ROUTER && !isPeerEventRef(targetEnt.ref) ? targetEnt.ref : "");
+              if (wName) {
+                return `<a class="re" href="#/w/${encodeURIComponent(wName)}" data-open-worker="${esc(wName)}" title="${esc(q.text || who)}">${body}</a>`;
+              }
+            }
             return `<a class="re" href="#" data-goto="${esc(targetId)}" title="${esc(q.text || who)}">${body}</a>`;
           }
           if (q.worker) {
-            return `<a class="re" href="#" data-goto-worker="${esc(q.worker)}" data-before="${esc(e.id || "")}" title="${esc(q.text || who)}">${body}</a>`;
+            return `<a class="re" href="#/w/${encodeURIComponent(q.worker)}" data-open-worker="${esc(q.worker)}" data-goto-worker="${esc(q.worker)}" data-before="${esc(e.id || "")}" title="${esc(q.text || who)}">${body}</a>`;
           }
           return `<div class="re" title="${esc(q.text || who)}">${body}</div>`;
         };
@@ -16620,9 +16920,10 @@
           if (e.role === "collie" && Array.isArray(e.options) && e.options.length > 0) {
             const localPick = pickedReplyOpts.get(e.id);
             const pickText = (localPick?.inPlace ? localPick.text : e.pick?.in_place ? e.pick.text : "").trim();
+            const pickNorm = receiptSummaryText(pickText);
             let skipped = false;
             shown = list.filter((r) => {
-              if (!skipped && pickText && (threadEntryPlainText(r).trim() || String(r.text || "").trim()) === pickText) {
+              if (!skipped && pickNorm && receiptSummaryText(r.text) === pickNorm) {
                 skipped = true;
                 return false;
               }
@@ -16727,8 +17028,9 @@
             const inPlaceHtml = renderInPlaceReceipts(e, eKey);
             const vidVerSig = VIDEO_EXT.test(e.text || "") ? `|vf:${failedMediaVideosVer}` : "";
             const isPinned = !!(e.id && pinIds.has(e.id));
+            const isSilentAck = !!e.silent_ack;
             const msgSig = `u:${curLang()}:${srcSig}|${inPlaceHtml}${vidVerSig}|${e.text || ""}`;
-            const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|${eRoot}|${curDayStamp}|q:${qSig}|${msgSig}`;
+            const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|sa:${isSilentAck ? 1 : 0}|${eRoot}|${curDayStamp}|q:${qSig}|${msgSig}`;
             const renderQuote = () => renderQuoteHtml(qi, e);
             const renderFoot = () => mineActs(e, at, isPinned, eRoot);
             items.push({
@@ -16742,6 +17044,7 @@
               canPromoteInPlace: true,
               entryId: e.id || "",
               pinned: isPinned,
+              silentAck: isSilentAck,
               rootId: eRoot,
               at,
               renderFoot,
@@ -16755,10 +17058,12 @@
                 const idTitleAttrs = `data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}`;
                 const quoteCls = quoteHtml ? " has-quote" : "";
                 const pinCls = isPinned ? " is-pinned" : "";
+                const ackCls = isSilentAck ? " has-silent-ack" : "";
+                const silentAckHtml = isSilentAck ? renderSilentAckSlotHtml(e.id || "", { entering: isSilentAckEntering(e.id || "") }) : "";
                 if (mediaHtml && !parts.hasBubbleContent) {
-                  return `<div class="mine is-media-only${quoteCls}${pinCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${inPlaceHtml}${renderFoot()}</div>`;
+                  return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${silentAckHtml}${inPlaceHtml}${renderFoot()}</div>`;
                 }
-                return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${inPlaceHtml}${renderFoot()}</div>`;
+                return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${silentAckHtml}${inPlaceHtml}${renderFoot()}</div>`;
               },
             });
             renderedVisibleKeys.add(eKey);
@@ -16982,6 +17287,9 @@
         if (routerAuthErr) {
           const authSig = `ra|${curLang()}|${routerAuthErr.code}|${routerAuthErr.reason || ""}|${routerAuthErr.kind || ""}|${routerAuthErr.login_cmd || ""}`;
           items.push({ key: "__router_auth__", sig: authSig, render: () => renderRouterAuthNotice(r) });
+        } else if (routerRegionErr) {
+          const regionSig = `rr|${curLang()}|${routerRegionErr.code}|${routerRegionErr.kind || ""}`;
+          items.push({ key: "__router_region__", sig: regionSig, render: () => renderRouterRegionNotice(r) });
         }
       } else if (newerShowRow) {
         items.push({ key: "__newer__", sig: "newer|" + curLang(), render: () => earlierRowHTML("loading") });
@@ -18624,6 +18932,24 @@
     }
   });
   document.addEventListener("click", (ev) => {
+    const ackBtn = ev.target?.closest?.("button.silent-ack");
+    if (ackBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const on = ackBtn.classList.toggle("is-revealed");
+      ackBtn.setAttribute?.("aria-expanded", on ? "true" : "false");
+      for (const other of document.querySelectorAll?.("button.silent-ack.is-revealed") || []) {
+        if (other !== ackBtn) {
+          other.classList.remove("is-revealed");
+          other.setAttribute?.("aria-expanded", "false");
+        }
+      }
+      return;
+    }
+    for (const openAck of document.querySelectorAll?.("button.silent-ack.is-revealed") || []) {
+      openAck.classList.remove("is-revealed");
+      openAck.setAttribute?.("aria-expanded", "false");
+    }
     const b = ev.target?.closest?.(".re-btn[data-re]");
     if (!b) return;
     const threadBox = $("#super-thread");
@@ -20348,12 +20674,15 @@
     });
   }
 
-  // Clicking 自动化 while integrations or local plugins have errors jumps straight to 接入.
+  // Clicking 自动化 while integrations or local plugins have errors jumps straight to 接入,
+  // and keeps visible Automation focused on its 3 pure tabs (memory · timers · integrations).
   const jumpAutoIntegrationsOnErr = () => {
     if (((sup.integrations_summary?.error || 0) + (sup.plugins_summary?.error || 0)) > 0) {
       autoTab = "integrations"; store.set("autoTab", autoTab);
       scrollByRoute.delete("auto:integrations");
       if (view === "auto") { markProgrammaticScroll(); $("#auto-body").scrollTop = 0; openAuto(); }
+    } else if (autoTab === "settings" || autoTab === "inbox") {
+      autoTab = "memory"; store.set("autoTab", autoTab);
     }
   };
   $("#nav-auto-sub")?.addEventListener("click", jumpAutoIntegrationsOnErr);
@@ -21107,8 +21436,10 @@
     bindSettings($("#settings-form"));
   }
   function patchSettingsPluginsInPlace(body, nextSet) {
-    const form = $("#settings-form");
-    if (!body || !form || !form.isConnected || view !== "auto" || autoTab !== "settings" || body._renderedTab !== "settings") return false;
+    const isPrefs = view === "prefs";
+    const form = isPrefs ? $("#prefs-settings-form") : $("#settings-form");
+    if (!body || !form || !form.isConnected) return false;
+    if (!isPrefs && (view !== "auto" || autoTab !== "settings" || body._renderedTab !== "settings")) return false;
     const pRec = pluginCatalogByMachine.get("") || { dir: "~/.collie/agents", plugins: [], errors: [] };
     const box = form.querySelector?.("#eng-plugins-box");
     if (box) box.innerHTML = localPluginsListHTML();
@@ -30571,6 +30902,7 @@
         recommendedBase = { ...res.settings };
         recommendedDraft = null;
         cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
         if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
         const recRoot = document.getElementById("tm-recommended");
         syncRecommendedSummaryMeta(recRoot);
@@ -31046,10 +31378,35 @@
   }
 
   let latestSettingsBase = null;
+  // Notification settings are saved from several panels (#/prefs 「通知与渠道」的
+  // notify_level、自动化 → 接入的 notify_lark / notify_webhook / always_notify), but every
+  // autosave closure keeps its own `base` snapshot taken at bind/render time. A save that
+  // lands in another panel would then be silently written back by the next autosave of an
+  // untouched field, so every successful settings write pushes the notification keys into
+  // all live bases.
+  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify"];
+  const notifyBaseSync = new Set();
+  function absorbNotifySettings(target, settings) {
+    if (!target || !settings || typeof settings !== "object") return;
+    for (const k of NOTIFY_BASE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(settings, k)) target[k] = settings[k];
+    }
+  }
+  function noteSettingsSaved(settings) {
+    if (!settings || typeof settings !== "object") return;
+    latestSettingsBase = { ...(latestSettingsBase && typeof latestSettingsBase === "object" ? latestSettingsBase : {}), ...settings };
+    for (const sync of [...notifyBaseSync]) {
+      try { sync(settings); } catch { /* a detached saver must never break a save */ }
+    }
+  }
+  // 自动化 → 定时「推荐定时」保存同样整份回写 Settings，必须跟着吸收通知字段。
+  notifyBaseSync.add((settings) => absorbNotifySettings(recommendedBase, settings));
   function createSettingsAutoSaver(form, initial) {
     let base = { ...(initial || {}) };
+    const absorbNotify = (settings) => absorbNotifySettings(base, settings);
+    notifyBaseSync.add(absorbNotify);
     let saving = false, queued = false, debounceTimer = null, statusTimer = null;
-    const statusEl = () => $("#settings-save-state", form);
+    const statusEl = () => form.querySelector?.(".set-save-state") || $("#settings-save-state", form);
     const setStatus = (mode, text) => {
       const el = statusEl();
       if (!el) return;
@@ -31141,9 +31498,9 @@
         notify_lark: !!base.notify_lark,
         notify_webhook: String(base.notify_webhook || ""),
         always_notify: !!base.always_notify,
-        notify_level: form.notify_level.value,
-        paused: form.paused.checked,
-        ask_permissions: !form.bypass.checked,
+        notify_level: form.notify_level ? form.notify_level.value : (base.notify_level || "quiet"),
+        paused: form.paused ? form.paused.checked : !!base.paused,
+        ask_permissions: form.bypass ? !form.bypass.checked : !!base.ask_permissions,
       };
       if (ovRes.value) out.engine_overrides = ovRes.value;
       else delete out.engine_overrides;
@@ -31152,25 +31509,38 @@
     let lastSent = JSON.stringify(collect());
 
     async function run() {
-      if (!form.isConnected) return;
+      if (!form.isConnected) { notifyBaseSync.delete(absorbNotify); return; }
       if (!readEngineOverridesFromForm(form, base.engine_overrides).valid) return;
       const payload = collect();
       const sig = JSON.stringify(payload);
       if (sig === lastSent) return;
       if (saving) { queued = true; return; }
+      const prevSnap = { ...base };
       saving = true;
       setStatus("saving", tx("common.saving", "保存中…"));
       try {
         const res = await api("/api/super/settings", { body: { settings: payload } });
+        const routerChanged = payload.router_kind !== prevSnap.router_kind
+          || payload.router_model !== prevSnap.router_model
+          || payload.router_effort !== prevSnap.router_effort
+          || payload.ask_permissions !== prevSnap.ask_permissions
+          || JSON.stringify(payload.router_args || []) !== JSON.stringify(prevSnap.router_args || []);
         if (res?.settings) {
           base = { ...base, ...res.settings };
           if (!res.settings.engine_overrides) delete base.engine_overrides;
+          // Keep every other live base (and latestSettingsBase) in step with what the
+          // server now holds, so a sibling panel cannot write this save back out.
+          noteSettingsSaved(res.settings);
           recommendedBase = { ...(recommendedBase || {}), ...res.settings };
           const merged = cacheSettingsData(res, true);
           if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
           const ab = $("#auto-body");
           if (ab && view === "auto" && autoTab === "settings" && ab._renderedTab === "settings") {
             ab._settingsSig = computeSettingsSig(merged);
+          }
+          const pb = $("#prefs-body");
+          if (pb && view === "prefs") {
+            pb._prefsSettingsSig = computeSettingsSig(merged);
           }
           chpCancelSettingsRefresh();
           chpSyncSettingsBase(res.settings, sup.router);
@@ -31181,11 +31551,15 @@
         chpPendingModelName = "";
         renderTarget(true);
         setStatus("saved", tx("common.savedCheck", "✓ 已保存"));
-        // Refresh router.pending immediately so the amber restart bar reflects changes right away.
+        if (routerChanged && sup.router?.alive) {
+          toast(tx("set.savedAutoHandover", "配置已保存，本轮空闲后自动无感生效"));
+        }
+        // Refresh router state immediately so subtle header status reflects pending auto-handover.
         api("/api/super").then((d) => {
           sup = normSup(d);
           chpHandleLiveRouter(sup.router);
           renderSide();
+          renderCollieHead();
           renderRouterPendingBars();
           if (view === "collie") renderSuper();
         }).catch(() => {});
@@ -31445,7 +31819,7 @@
       </section>`;
   }
 
-  function settingsHTML(r) {
+  function settingsCoreSectionsHTML(r) {
     const s = r.settings;
     latestSettingsBase = s;
     const routerKindOpts = (v) => settingsRouterKindOptsHTML(v);
@@ -31460,10 +31834,8 @@
     const localMs = (state.machines || []).filter((m) => !m.hub);
     const many = localMs.length > 1;
     const cwdDisp = tildeForMachine(s.worker_cwd, s.worker_machine || "");
-    return `<form class="settings" id="settings-form">
-      <div class="router-pending-bar" id="settings-pending-bar" hidden></div>
-      <span class="set-save-state" id="settings-save-state" role="status" aria-live="polite" hidden></span>
-
+    return {
+      routerAndWorker: `
       <section class="card set-sec">
         <header>
           <div class="set-head-row">
@@ -31514,26 +31886,51 @@
             <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
           </div>
         </div>
-      </section>
-
+      </section>`,
+      notify: `
       <section class="card set-sec">
         <header><h4>${esc(tx("set.notifyTitle", "通知"))}</h4></header>
         <div class="set-grid">
           <label>${esc(tx("set.notifyWhenLabel", "什么时候推送"))}<select name="notify_level" data-pick="compact" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select><small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small></label>
         </div>
-        <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 外部接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
-      </section>
-
+        <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
+      </section>`,
+      other: `
       <section class="card set-sec">
         <header><h4>${esc(tx("set.otherTitle", "其他"))}</h4></header>
         <div class="set-grid">
           <label>${esc(tx("set.replyChars", "聊天回复长度"))}<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small></label>
           <label>${esc(tx("set.stallMins", "多久没进展算卡住"))}<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small></label>
         </div>
-        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"))}</label>
+        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（新会话与新派 agent 生效）"))}</label>
         <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> ${esc(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"))}</label>
-      </section>
-      <p class="panel-intro">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
+      </section>`,
+    };
+  }
+  function settingsCollieHTML(r) {
+    const parts = settingsCoreSectionsHTML(r);
+    return `<form class="settings" id="prefs-settings-form">
+      <span class="set-save-state" role="status" aria-live="polite" hidden></span>
+      ${parts.routerAndWorker}
+      ${parts.other}
+      <details class="card set-sec prefs-maint-card">
+        <summary>${esc(tx("collie.head.maintFold", "排障与维护"))}</summary>
+        <div class="prefs-maint-acts">
+          <button type="button" class="btn small" data-act="router-open">${esc(tx("collie.menuRouterTerm", "查看 Collie 的终端"))}</button>
+          <button type="button" class="btn small" data-act="router-restart">${esc(tx("collie.menuRestart", "重启 Collie"))}</button>
+          <button type="button" class="btn small" data-act="quota">${esc(tx("collie.menuQuota", "订阅额度"))}</button>
+        </div>
+      </details>
+    </form>`;
+  }
+  function settingsHTML(r) {
+    const parts = settingsCoreSectionsHTML(r);
+    return `<form class="settings" id="settings-form">
+      <span class="set-save-state" id="settings-save-state" role="status" aria-live="polite" hidden></span>
+      ${parts.routerAndWorker}
+      ${parts.notify}
+      ${parts.other}
+      <p class="panel-intro">${tx("set.localPrefsHintHtml", '界面语言、主题、通知渠道与设备连接已统一收进 <a href="#/prefs">设置</a>。')}</p>
     </form>`;
   }
 
@@ -31778,6 +32175,7 @@
         const cur = await fetchSettingsCached();
         const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_webhook: url } } });
         cacheSettingsData(res, true);
+        noteSettingsSaved(res?.settings);
         toast(url ? tx("int.advWebhookSaved", "已保存通用单向推送地址") : tx("int.advWebhookCleared", "已清空通用单向推送地址"));
         loadAuto();
       } catch (err) { toast(err.message, "attn"); }
@@ -31801,6 +32199,7 @@
         const cur = await fetchSettingsCached();
         const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_lark: next } } });
         cacheSettingsData(res, true);
+        noteSettingsSaved(res?.settings);
         toast(next ? tx("int.advLarkOn", "已开启本机 lark-cli 兜底提醒") : tx("int.advLarkOff", "已关闭本机 lark-cli 兜底提醒"));
         await loadAuto();
       } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
@@ -31813,6 +32212,7 @@
         const cur = await fetchSettingsCached();
         const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, always_notify: next } } });
         cacheSettingsData(res, true);
+        noteSettingsSaved(res?.settings);
         toast(next ? tx("int.advAlwaysOn", "已开启始终推送") : tx("int.advAlwaysOff", "已关闭始终推送"));
         await loadAuto();
       } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
@@ -32809,13 +33209,15 @@
     syncRecentGroupOpen();
     const titleEl = $("#recent-title");
     const findBtn = $("#recent-find-btn");
+    const addBtn = $("#recent-add-btn");
     const inlineEl = $("#recent-inline");
     if (!inlineEl) return;
     if (titleEl) titleEl.hidden = recentFindOpen;
     if (findBtn) {
-      findBtn.hidden = recentFindOpen;
+      findBtn.hidden = recentFindOpen || (!recentFindOpen && !!findBtn._emptyHidden);
       findBtn.setAttribute("aria-expanded", String(recentFindOpen));
     }
+    if (addBtn) addBtn.hidden = recentFindOpen;
     inlineEl.hidden = !recentFindOpen;
   }
   function openRecentFind() {
@@ -32962,8 +33364,46 @@
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
     const visibleExt = ext.filter((e) => !isCollieExternal(e));
     const going = (e) => e.live && e.status !== "idle" && e.status !== "unknown";
+    const shouldRetireReadDoneWorker = (a) => {
+      if (!a || a.name === ROUTER) return false;
+      if (!(isCollieOwned(a) && a.name !== ROUTER)) return false;
+      if (view === "pane" && current && a.pane_id === current) return false;
+      if (activeWorkerKey && (a.pane_id === wdPaneId || a.name === wdWorkerName)) return false;
+      return herdStateOf(a) === "read-done";
+    };
+    // A worker whose last turn died on an API error has stopped for good: its
+    // pane sits idle while the red row would otherwise hang in 工作中 forever.
+    // It retires once a human has read it in the drawer, or once a newer worker
+    // on the same topic has taken over (running or already finished) — and then
+    // stays visible as a red row under 散养的 instead of being swallowed.
+    // "retrying" is NOT terminal, so it keeps its row.
+    const ERR_TAKEOVER_STATUS = new Set(["working", "starting", "waiting", "retrying", "blocked", "done"]);
+    const errTopicKeyOf = (a) => normalizeTopicKey(findWorkerForAgent(a)?.topic || a?.topic || "");
+    const hasNewerSameTopicTakeover = (a) => {
+      const key = errTopicKeyOf(a);
+      if (!key) return false;
+      const mine = liveCreatedMs(a);
+      for (const w of (sup.workers || [])) {
+        if (!w || w.ended || w.name === ROUTER) continue;
+        if ((w.name && w.name === a.name) || (w.pane_id && w.pane_id === a.pane_id)) continue;
+        if (normalizeTopicKey(w.topic) !== key) continue;
+        if ((parseCreatedMs(w.created_at) || 0) <= mine) continue;
+        if (ERR_TAKEOVER_STATUS.has(workerStatus(w) || "")) return true;
+      }
+      return false;
+    };
+    const shouldRetireErrorWorker = (a) => {
+      if (!a || a.name === ROUTER) return false;
+      if (!(isCollieOwned(a) && a.name !== ROUTER)) return false;
+      if (effectiveAgentStatus(a) !== "error") return false;
+      if (view === "pane" && current && a.pane_id === current) return false;
+      if (activeWorkerKey && (a.pane_id === wdPaneId || a.name === wdWorkerName)) return false;
+      if (herdSeenMap()[herdPaneKey(a)] === herdSigOf(a)) return true;
+      return hasNewerSameTopicTakeover(a);
+    };
     const blockedPanes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
-    const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked");
+    const retiredErrPanes = state.agents.filter((a) => shouldRetireErrorWorker(a));
+    const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked" && !shouldRetireReadDoneWorker(a) && !shouldRetireErrorWorker(a));
     const live = [...panes, ...visibleExt.filter(going)].sort(compareLiveSession);
     const totalLive = live.length + blockedPanes.length;
     const busy = live.filter((s) => LIVE_BUSY_STATUS.has(s.pane_id ? effectiveAgentStatus(s) : s.status)).length;
@@ -33009,7 +33449,7 @@
       liveItems.push({ key: "__live_more__", sig: moreHtml, html: moreHtml });
     }
     if (!liveItems.length) {
-      const emptyHtml = `<li class="empty-hint">${esc(tx("side.liveEmpty", "没有在跑的会话。点右上角 + 新建，或让 Collie 派一个。"))}</li>`;
+      const emptyHtml = `<li class="empty-hint">${esc(tx("side.liveEmpty", "目前没有运行中的任务，直接和 Collie 说就好。"))}</li>`;
       liveItems.push({ key: "__live_empty__", sig: emptyHtml, html: emptyHtml });
     }
     const recGrp = $("#recent-group"), grpB = gmSnap([recGrp, $("#shell-group")]), wasHid = !!recGrp?.hidden;
@@ -33054,6 +33494,8 @@
     // Recent sessions newest first (excluding Collie's own).
     const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
     const recent = [
+      // Retired error workers stay reviewable here (red badge + last_error intact).
+      ...retiredErrPanes.map((a) => ({ id: "p:" + a.pane_id, t: liveCreatedMs(a) || 0, html: itemSpec(a, wtMap, entries).html })),
       ...visibleExt.filter((e) => !going(e)).map((e) => ({ id: e.id, t: +new Date(e.updated || e.started) || 0, html: extRow(e) })),
       ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ id: "h:" + h.id, t: +new Date(h.ended) || 0, html: histRow(h) })),
     ].sort((x, y) => y.t - x.t);
@@ -33110,7 +33552,12 @@
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
       const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
       if (cur) shown = [...shown, cur];
-      $("#recent-group").hidden = !recentFindOpen && !recent.length;
+      const findBtn = $("#recent-find-btn");
+      if (findBtn) {
+        findBtn._emptyHidden = recent.length === 0;
+        findBtn.hidden = recentFindOpen || recent.length === 0;
+      }
+      $("#recent-group").hidden = false;
       recentSpecs = shown.map((x) => ({ key: "rc:" + x.id, sig: x.html, html: x.html }));
       const recentRest = Math.max(0, recent.length - RECENT_PLAN_A_N);
       if (recent.length > RECENT_PLAN_A_N) {
@@ -33304,13 +33751,12 @@
     const item = ev.target.closest("a.item[data-side-worker]");
     if (!item) return;
     ev.preventDefault();
-    // Opening the worker drawer counts as viewing the pane: settle its herd cue.
+    openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
+    // Opening the worker drawer counts as viewing the pane: settle its herd cue while keeping it highlighted until closed.
     if (item.dataset.paneId) {
       markHerdSeenForPane(item.dataset.paneId);
-      // Re-render immediately so done-unread settles on click.
       renderSessions();
     }
-    openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
   };
   $("#live-list").addEventListener("click", (ev) => {
     const closeBtn = ev.target.closest(".item-close-btn");
@@ -33346,9 +33792,17 @@
     if (paneId) markHerdSeenForPane(paneId);
     openWorkerFromAnywhere({ worker, paneId });
   });
-  $("#rail-new-btn")?.addEventListener("click", (e) => {
+  $("#recent-add-btn")?.addEventListener("click", (e) => {
+    e.preventDefault();
     e.stopPropagation();
-    togglePlusMenu(e.currentTarget, { focusFirst: e.detail === 0 });
+    if (sideOverlayOpen) setSideOverlayOpen(false);
+    openLauncher({ mode: "agent" });
+  });
+  $("#shell-add-btn")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (sideOverlayOpen) setSideOverlayOpen(false);
+    openLauncher({ mode: "shell" });
   });
   $("#rail-peers")?.addEventListener("click", () => openPeerModal("auto"));
   $("#nav-peers")?.addEventListener("click", () => openPeerModal("auto"));
@@ -33542,22 +33996,132 @@
   });
   applyLook();
 
+  function parsePrefsHashTab(h) {
+    const s = String(h || "");
+    if (!s.startsWith("#/prefs?")) return "";
+    try {
+      const raw = (new URLSearchParams(s.slice(8)).get("tab") || "").trim().toLowerCase();
+      return ["collie", "notify", "appearance"].includes(raw) ? raw : "";
+    } catch { return ""; }
+  }
+  function normalizePrefsTab(t) {
+    return ["collie", "notify", "appearance"].includes(t) ? t : "collie";
+  }
+  let prefsTab = normalizePrefsTab(store.get("prefsTab", "collie"));
+  let prefsSettingsSeq = 0;
+  function syncPrefsTabsUI(activeTab = prefsTab) {
+    const btns = $$("#prefs-tabs button");
+    for (const b of btns) {
+      const on = b.dataset.prefsTab === activeTab;
+      b.classList.toggle("on", on);
+      b.setAttribute?.("aria-selected", on ? "true" : "false");
+      b.tabIndex = on ? 0 : -1;
+    }
+    const body = $("#prefs-body");
+    if (body && typeof body.querySelectorAll === "function") {
+      body.querySelectorAll(".prefs-panel[data-prefs-panel]").forEach((p) => {
+        p.hidden = p.dataset.prefsPanel !== activeTab;
+      });
+    }
+  }
+  function setPrefsTab(t) {
+    const next = normalizePrefsTab(t);
+    if (prefsTab === next && $("#prefs-body")?._prefsRendered) {
+      syncPrefsTabsUI(next);
+      return;
+    }
+    prefsTab = next;
+    store.set("prefsTab", prefsTab);
+    if (location.hash.startsWith("#/prefs?")) replaceHash("#/prefs");
+    syncPrefsTabsUI(prefsTab);
+    const body = $("#prefs-body");
+    if (body && body.scrollTop) {
+      markProgrammaticScroll();
+      body.scrollTop = 0;
+    }
+    if (!body?._prefsRendered) renderPrefs();
+    if ((prefsTab === "collie" || prefsTab === "notify") && !autoCache.settings?.data) {
+      openPrefs();
+    }
+  }
+  const prefsTabsEl = $("#prefs-tabs");
+  if (prefsTabsEl) {
+    syncPrefsTabsUI(prefsTab);
+    prefsTabsEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-prefs-tab]");
+      if (!btn) return;
+      setPrefsTab(btn.dataset.prefsTab);
+      btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    });
+    prefsTabsEl.addEventListener("keydown", (e) => {
+      const btns = $$("#prefs-tabs button");
+      if (!btns.length) return;
+      const cur = btns.indexOf(document.activeElement);
+      if (cur < 0) return;
+      let next = -1;
+      if (e.key === "ArrowRight") next = (cur + 1) % btns.length;
+      else if (e.key === "ArrowLeft") next = (cur - 1 + btns.length) % btns.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = btns.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      btns[next].focus?.({ preventScroll: true });
+      btns[next].click?.();
+    });
+  }
+  function openPrefs(restore = null) {
+    prefsTab = normalizePrefsTab(prefsTab);
+    syncPrefsTabsUI(prefsTab);
+    renderPrefs(restore);
+    const seq = ++prefsSettingsSeq;
+    const warm = autoCache.settings?.data;
+    const body = $("#prefs-body");
+    if (!pluginCatalogByMachine.has("")) {
+      loadAgentPlugins("", false).then(() => {
+        if (view === "prefs" && autoCache.settings?.data) patchSettingsPluginsInPlace($("#prefs-body"), autoCache.settings.data);
+      }).catch(() => {});
+    }
+    fetchSettingsCached().then((r) => {
+      if (seq !== prefsSettingsSeq || view !== "prefs" || !r?.settings) return;
+      const wm = r.settings.worker_machine || "";
+      if (wm && !pluginCatalogByMachine.has(wm)) {
+        loadAgentPlugins(wm, false).then(() => {
+          if (view === "prefs" && autoCache.settings?.data) patchSettingsPluginsInPlace($("#prefs-body"), autoCache.settings.data);
+        }).catch(() => {});
+      }
+      const nextSig = computeSettingsSig(r);
+      if (!warm || body?._prefsSettingsSig !== nextSig) {
+        renderPrefs();
+      }
+    }).catch(() => {});
+  }
+
   function renderPrefs(restore = null) {
     const body = $("#prefs-body");
+    if (!body) return;
+    prefsTab = normalizePrefsTab(prefsTab);
+    syncPrefsTabsUI(prefsTab);
     const env = notifyEnvState();
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     const devOn = prefs.devMode();
     const langPref = prefs.lang();
+    const setData = autoCache?.settings?.data || null;
+    const setSig = setData ? computeSettingsSig(setData) : "";
+    const machines = (state.machines || [{ id: "", name: tx("common.localMachine", "本机"), local: true, online: state.ok }]);
+    const machSig = machines.map((m) => `${m.id}:${m.alias || m.name}:${m.online ? 1 : 0}`).join(",");
     const sig = [
-      curLang(), langPref, prefs.theme(), prefs.accent(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
+      curLang(), prefsTab, langPref, prefs.theme(), prefs.accent(), prefs.text(), mode, prefs.sendKey(), prefs.fold(), devOn ? 1 : 0,
       env.active ? 1 : 0, env.supported ? 1 : 0, env.warn ? 1 : 0, env.text, mac ? 1 : 0,
+      prefs.sound() ? 1 : 0,
       `id:${identityProfile.rev}:${identityProfile.loaded ? 1 : 0}`,
+      `set:${setSig}`, `m:${machSig}`,
     ].join("|");
     if (body._prefsSig === sig && body._prefsRendered) {
       if (restore) restoreSimpleScroll(body, restore);
       return;
     }
     body._prefsSig = sig;
+    body._prefsSettingsSig = setSig;
     body._prefsRendered = true;
     const seg = (key, cur, opts) => `<div class="seg" data-pref="${key}">${opts.map(([v, label]) =>
       `<button type="button" data-v="${v}" class="${v === cur ? "on" : ""}">${label}</button>`).join("")}</div>`;
@@ -33574,6 +34138,34 @@
     const notifyCtl = env.active
       ? `<div class="pref-ctls"><button type="button" class="btn small ghost pref-test-btn" data-act="test-notify">${esc(tx("prefs.testBtn", "测试"))}</button>${sw("notify", true)}</div>`
       : sw("notify", false, !env.supported);
+    const s = setData?.settings || null;
+    const colliePanelHtml = setData
+      ? settingsCollieHTML(setData)
+      : `<div class="card set-sec"><p class="panel-intro">${esc(tx("common.loading", "读取中…"))}</p></div>`;
+    const notifyLevelVal = s?.notify_level === "normal" ? "normal" : "quiet";
+    const notifyChanParts = [];
+    if (s?.notify_lark) notifyChanParts.push("lark-cli");
+    if (s?.notify_webhook) notifyChanParts.push("Webhook");
+    const notifyChanSummary = notifyChanParts.length
+      ? tx("prefs.notifyChanActive", "已启用：{list}", { list: notifyChanParts.join(" · ") })
+      : tx("prefs.notifyChanNone", "暂未配置外部推送渠道，可在「自动化 → 接入」添加飞书或 Webhook");
+    const notifyPanelHtml = `<div class="prefs">
+      <div class="card"><div class="card-h">${esc(tx("prefs.notify", "通知"))}</div>
+        ${row(esc(tx("prefs.browserNotify", "浏览器通知")), esc(env.text), notifyCtl, env.warn)}
+        ${row(esc(tx("prefs.sound", "消息提示音")), esc(tx("prefs.soundSub", "Collie 有新回复、agent 完成或需要你确认时「叮咚」一声；仅对本设备生效")), `<div class="pref-ctls"><button type="button" class="btn small ghost pref-test-btn" data-act="test-sound">${esc(tx("prefs.soundTest", "试听"))}</button>${sw("sound", prefs.sound())}</div>`)}
+        ${row(esc(tx("set.notifyWhenLabel", "什么时候推送")), esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推")),
+          `<select id="prefs-notify-level" class="prefs-sel" aria-label="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}">
+            <option value="quiet"${notifyLevelVal === "quiet" ? " selected" : ""}>${esc(tx("set.notifyQuiet", "只在需要你时"))}</option>
+            <option value="normal"${notifyLevelVal === "normal" ? " selected" : ""}>${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option>
+          </select>`)}
+      </div>
+      <div class="card"><div class="card-h">${esc(tx("prefs.channelsTitle", "外部推送与移动端"))}</div>
+        ${row(esc(tx("prefs.channelsLabel", "飞书 / Webhook 通知渠道")), esc(notifyChanSummary),
+          `<button type="button" class="btn small" data-go-tab="integrations" data-go-adv="1">${esc(tx("prefs.manageChannels", "前往配置"))}</button>`)}
+        ${row(esc(tx("nudge.sheetTitle", "在手机上接着看")), esc(tx("nudge.sheetSub", "合上电脑后，随时用手机查看进展或拍板确认。")),
+          `<button type="button" class="btn small ghost" data-act="open-mobile-connect">${esc(tx("prefs.pairPhone", "手机扫码配对"))}</button>`)}
+      </div>
+    </div>`;
     // #t17083 restrained personalization card: nickname + cropped avatar.
     const idName = identityProfile.assistant_name || "";
     const idMax = identityProfile.max_name_runes || 32;
@@ -33602,7 +34194,11 @@
         </div>
       </div>
     </div>`;
-    body.innerHTML = `<div class="prefs">
+    const onlineCnt = machines.filter((m) => (m.local ? state.ok : m.online)).length;
+    const devSummary = machines.length > 1
+      ? tx("side.machinesOnline", "{online}/{total} 台电脑在线", { online: onlineCnt, total: machines.length })
+      : (onlineCnt > 0 ? tx("side.localOnline", "本机在线") : tx("side.herdrUnavailable", "herdr 不可用"));
+    const appearancePanelHtml = `<div class="prefs">
       ${identityCardHtml}
       <div class="card"><div class="card-h">${esc(tx("prefs.appearance", "外观"))}</div>
         ${row(esc(tx("prefs.lang", "语言")), esc(tx("prefs.langSub", "自动时跟随系统语言，切换后立即生效")), langSeg(langPref))}
@@ -33614,9 +34210,8 @@
         ${row(esc(tx("prefs.sendKey", "发送消息")), esc(tx("prefs.sendKeySub", "另一种按法用来换行；Shift+Enter 总是换行")), seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
         ${row(esc(tx("prefs.fold", "折叠连续的工具步骤")), esc(tx("prefs.foldSub", "超过 3 步时收成一行，只露出最后一步")), sw("fold", prefs.fold()))}
       </div>
-      <div class="card"><div class="card-h">${esc(tx("prefs.notify", "通知"))}</div>
-        ${row(esc(tx("prefs.browserNotify", "浏览器通知")), esc(env.text), notifyCtl, env.warn)}
-        ${row(esc(tx("prefs.sound", "消息提示音")), esc(tx("prefs.soundSub", "Collie 有新回复、agent 完成或需要你确认时「叮咚」一声；仅对本设备生效")), `<div class="pref-ctls"><button type="button" class="btn small ghost pref-test-btn" data-act="test-sound">${esc(tx("prefs.soundTest", "试听"))}</button>${sw("sound", prefs.sound())}</div>`)}
+      <div class="card"><div class="card-h">${esc(tx("dev.title", "设备"))}</div>
+        ${row(esc(tx("side.devicesConn", "设备与连接")), esc(devSummary), `<a class="btn small" href="#/devices">${esc(tx("prefs.manageDevices", "管理设备与配对"))}</a>`)}
       </div>
       <div class="card"><div class="card-h">${esc(tx("prefs.dev", "开发者"))}</div>
         ${row(esc(tx("prefs.devMode", "开发者模式")), esc(tx("prefs.devModeSub", "在工作会话中显示底层终端屏幕与原始日志视图")), sw("devMode", devOn))}
@@ -33625,11 +34220,67 @@
       <div class="card"><div class="card-h">${esc(tx("prefs.auth", "登录状态"))}</div>
         ${row(esc(tx("prefs.logout", "退出登录")), esc(tx("prefs.logoutSub", "清除当前浏览器的登录凭证，下次需要重新配对或输入访问令牌")), `<button type="button" class="btn small danger-ghost" data-act="logout">${esc(tx("prefs.logout", "退出登录"))}</button>`)}
       </div>
-      <p class="panel-intro">${tx("prefs.footerHtml", 'Collie 本身的设置（它自己用哪个 agent、派活默认在哪台电脑、通知机器人）在 <a href="#/auto?tab=settings" data-auto-tab="settings">自动化 → 设置</a>；电脑和手机的连接在 <a href="#/devices">设备</a>。')}</p>
     </div>`;
+    body.innerHTML = `
+      <div class="prefs-panel" data-prefs-panel="collie"${prefsTab === "collie" ? "" : " hidden"}>${colliePanelHtml}</div>
+      <div class="prefs-panel" data-prefs-panel="notify"${prefsTab === "notify" ? "" : " hidden"}>${notifyPanelHtml}</div>
+      <div class="prefs-panel" data-prefs-panel="appearance"${prefsTab === "appearance" ? "" : " hidden"}>${appearancePanelHtml}</div>`;
+    if (setData) {
+      const form = $("#prefs-settings-form");
+      if (form) bindSettings(form);
+    }
     if (restore) restoreSimpleScroll(body, restore);
   }
+  $("#prefs-body").addEventListener("submit", (e) => {
+    if (e.target?.id === "prefs-settings-form") {
+      e.preventDefault();
+      e.target._autoSave?.flush();
+    }
+  });
+  $("#prefs-body").addEventListener("change", async (e) => {
+    if (e.target?.id === "prefs-notify-level") {
+      const nextLevel = e.target.value === "normal" ? "normal" : "quiet";
+      try {
+        const cur = ((await fetchSettingsCached()) || {}).settings || {};
+        const res = await api("/api/super/settings", { body: { settings: { ...cur, notify_level: nextLevel } } });
+        if (res?.settings) {
+          cacheSettingsData(res, true);
+          // 通知级别在这里保存，而「Collie 与派活」面板的 autosave 闭包仍握着旧快照；
+          // 同步进所有存活的 base，避免下一次 autosave 把这次保存静默回写覆盖。
+          noteSettingsSaved(res.settings);
+        }
+        toast(tx("common.saved", "已保存"));
+      } catch (err) {
+        toast(err.message, "attn");
+      }
+    }
+  });
   $("#prefs-body").addEventListener("click", async (e) => {
+    const goTabBtn = e.target.closest("button[data-go-tab]");
+    if (goTabBtn) {
+      autoTab = normalizeAutoTab(goTabBtn.dataset.goTab);
+      store.set("autoTab", autoTab);
+      location.hash = "#/auto";
+      if (goTabBtn.dataset.goAdv) {
+        const openAdvFold = (tries) => {
+          const d = $("#int-adv-fold");
+          if (d) {
+            d.open = true;
+            loadLarkStatus("#int-adv-lark-who", "integrations", false);
+          } else if (tries < 25) {
+            setTimeout(() => openAdvFold(tries + 1), 100);
+          }
+        };
+        setTimeout(() => openAdvFold(0), 60);
+      }
+      return;
+    }
+    const memBtn = e.target.closest('button[data-act="mem-export"], button[data-act="mem-import"]');
+    if (memBtn) {
+      if (memBtn.dataset.act === "mem-export") exportMemoryZipUI(memBtn);
+      else if (memBtn.dataset.act === "mem-import" && memImportFile) { memImportFile.value = ""; memImportFile.click(); }
+      return;
+    }
     const link = e.target.closest("a[data-auto-tab]");
     if (link) autoTab = link.dataset.autoTab;
     const b = e.target.closest(".seg[data-pref] button, .accent-pick[data-pref] button, button.switch[data-pref]");
@@ -34084,13 +34735,10 @@
     return out;
   }
   function updatePillButtons() {
-    return [$("#update-all-btn"), $("#collie-update-btn")].filter(Boolean);
+    return [$("#update-all-btn")].filter(Boolean);
   }
   function renderUpdateEntry() {
     const btns = updatePillButtons();
-    const updateDot = $("#collie-update-dot");
-    const updateSep = $("#collie-update-sep");
-    const moreBtn = $("#collie-menu-btn");
     if (!btns.length) return;
     const list = outdatedOnlineMachines();
     for (const k of [...updateFlow.errors.keys()]) {
@@ -34105,15 +34753,7 @@
         b.removeAttribute("aria-disabled");
         b.classList.remove("busy", "failed");
       }
-      if (updateSep) updateSep.hidden = true;
-      if (updateDot) {
-        updateDot.hidden = true;
-        updateDot.classList.remove("is-failed");
-      }
-      if (moreBtn) {
-        moreBtn.title = tx("common.more", "更多");
-        moreBtn.setAttribute("aria-label", tx("common.more", "更多"));
-      }
+      if (typeof chpOpen !== "undefined" && chpOpen) renderCollieHeadPop();
       syncDeviceUpdateButtons();
       return;
     }
@@ -34157,16 +34797,7 @@
       b.setAttribute("aria-label", aria);
       if (b.innerHTML !== html) b.innerHTML = html;
     }
-    if (updateSep) updateSep.hidden = false;
-    if (updateDot) {
-      updateDot.hidden = false;
-      updateDot.classList.toggle("is-failed", cls === "failed");
-    }
-    if (moreBtn) {
-      const moreLbl = cls === "failed" ? tx("upd.moreFailed", "更多（更新失败，可重试）") : latest ? tx("upd.moreNew", "更多（有新版本 {ver}）", { ver: latest }) : tx("upd.moreBusy", "更多（正在更新）");
-      moreBtn.title = moreLbl;
-      moreBtn.setAttribute("aria-label", moreLbl);
-    }
+    if (typeof chpOpen !== "undefined" && chpOpen) renderCollieHeadPop();
     syncDeviceUpdateButtons();
   }
   function syncDeviceUpdateButtons() {
@@ -35724,6 +36355,7 @@
         th._olderEarlier = 0;
         return;
       }
+      if (receivedPatch) clearThreadEarlierCache(cacheKey);
       resetChat({ preserveBriefPref: true, preserveTlState: true });
     });
     clearStartupFallback(th);
@@ -35734,6 +36366,7 @@
     const showPane = (msgs) => {
       keepThread(cacheKey, msgs);
       keepThreadPlan(cacheKey, th._serverPlan || null);
+      if (th._older && th._older.length) keepThreadEarlier(cacheKey, msgs, earlierCursor(th));
       drawThread(msgs, th, undefined, { cacheKey });
       if (!th._chunking) th._renderedCacheKey = cacheKey;
     };
@@ -36277,11 +36910,17 @@
     armThreadBottomPin(el);
   };
 
+  function samePatchStepId(aId, bId) {
+    if (!aId || !bId || aId === bId) return true;
+    const ma = /^(thought|tool):(\d+):\d+$/.exec(aId);
+    const mb = /^(thought|tool):(\d+):\d+$/.exec(bId);
+    return !!(ma && mb && ma[1] === mb[1] && ma[2] === mb[2]);
+  }
   function samePatchMsg(a, b) {
     if (!a || !b) return false;
     if (a.kind !== b.kind) return false;
-    if (a.turn_id && b.turn_id && a.turn_id !== b.turn_id) return false;
-    if (a.step_id && b.step_id && a.step_id !== b.step_id) return false;
+    if (a.turn_id && b.turn_id && a.turn_id !== b.turn_id && a.turn_id !== "turn-0" && b.turn_id !== "turn-0") return false;
+    if (a.step_id && b.step_id && !samePatchStepId(a.step_id, b.step_id)) return false;
     if (a.started_at && b.started_at && a.started_at !== b.started_at) return false;
     if ((a.name || "") !== (b.name || "")) return false;
     const at = String(a.text || "");
@@ -36293,6 +36932,26 @@
     const ni = Math.min(ai.length, bi.length, 64);
     if (ni > 0 && ai.slice(0, ni) !== bi.slice(0, ni)) return false;
     return true;
+  }
+  function findCachedPrefixOverlap(cachedMsgs, incoming) {
+    if (!Array.isArray(cachedMsgs) || !cachedMsgs.length || !Array.isArray(incoming) || !incoming.length) return -1;
+    for (let i = 0; i < cachedMsgs.length; i++) {
+      const overlapLen = Math.min(cachedMsgs.length - i, incoming.length);
+      const headCheck = Math.min(overlapLen, 6);
+      let ok = true;
+      for (let k = 0; k < headCheck; k++) {
+        if (!samePatchMsg(cachedMsgs[i + k], incoming[k])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && overlapLen > headCheck) {
+        const mid = Math.floor(overlapLen / 2);
+        if (!samePatchMsg(cachedMsgs[i + mid], incoming[mid])) ok = false;
+      }
+      if (ok) return i;
+    }
+    return -1;
   }
 
   function applyPatch(el, p) {
@@ -36327,6 +36986,27 @@
               prevST: sc.scrollTop,
               prevSH: sc.scrollHeight,
             };
+          }
+        }
+      }
+      if (!preservedOlder && p.from === p.base && incoming.length > 0 && el._earlierIdentity) {
+        const ec = getThreadEarlierCache(el._earlierIdentity);
+        if (ec && ec.msgs.length) {
+          const overlapIdx = findCachedPrefixOverlap(ec.msgs, incoming);
+          if (overlapIdx > 0) {
+            el._older = ec.msgs.slice(0, overlapIdx);
+            el._olderEarlier = ec.earlier;
+            preservedOlder = true;
+            const sc = scroller(el);
+            if (sc && !nearBottom(el) && sc.clientHeight > 0) {
+              el._pendingReconnectAnchor = {
+                anchors: capturePrependAnchors(el, sc),
+                prevST: sc.scrollTop,
+                prevSH: sc.scrollHeight,
+              };
+            }
+          } else if (overlapIdx < 0) {
+            clearThreadEarlierCache(el._earlierIdentity);
           }
         }
       }
@@ -36650,13 +37330,13 @@
     if (sameIdentity) {
       el._earlierURL = url;
       el._earlierFailed = false;
-      el._loadMore = () => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); };
+      el._loadMore = () => { if (el._earlierTerminal) return; el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); };
       return;
     }
     el._earlierGen = (el._earlierGen || 0) + 1;
     el._earlierIdentity = identityKey || "";
     el._older = null; el._olderEarlier = 0; el._liveEarlier = 0; el._earlierURL = url;
-    el._loadingEarlier = false; el._earlierFailed = false; el._earlierLeaving = false;
+    el._loadingEarlier = false; el._earlierFailed = false; el._earlierTerminal = false; el._earlierLeaving = false;
     el._earlierLoadingVisual = false; el._hasInitialTaskAtTop = false;
     el._keepEmptyEarlierSlot = false; el._animateEarlierPrepend = false; el._deferEarlierRowSync = false;
     el._pendingReconnectAnchor = null;
@@ -36664,11 +37344,11 @@
     el._mutatedPrependTurnIds = null;
     clearEarlierLoadTimers(el);
     cancelThreadScrollPin(el);
-    el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
+    el._loadMore = url && (() => { if (el._earlierTerminal) return; el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
   }
 
   async function loadEarlier(el, opts = null) {
-    if (!el || el._loadingEarlier || !el._earlierURL) return;
+    if (!el || el._loadingEarlier || el._earlierTerminal || !el._earlierURL) return;
     const cursor = earlierCursor(el);
     if (!cursor) return;
     const gen = el._earlierGen || 0;
@@ -36721,7 +37401,14 @@
       if ((el._earlierGen || 0) !== gen) return;
       failed = true;
       el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
-      toast(err.message, "attn");
+      if (err?.status === 404 || err?.code === "pane_agent_gone") {
+        el._earlierTerminal = true;
+        el._liveEarlier = 0;
+        el._olderEarlier = 0;
+        el._keepEmptyEarlierSlot = false;
+      } else {
+        toast(err.message, "attn", { key: "earlier-load:" + (el._earlierIdentity || el._earlierURL || "") });
+      }
     }
     if ((el._earlierGen || 0) !== gen) return;
     clearTimeout(el._earlierLoadingDelayTimer);
@@ -36762,6 +37449,15 @@
         el._older = [];
       }
       el._olderEarlier = nextCursor;
+      if (el._earlierIdentity && (addedCount > 0 || el._older.length > 0)) {
+        const merged = threadMsgs(el);
+        const curCursor = earlierCursor(el);
+        keepThread(el._earlierIdentity, merged);
+        keepThreadEarlier(el._earlierIdentity, merged, curCursor);
+        if (typeof keepWdEarlier === "function") {
+          keepWdEarlier(el._earlierIdentity, merged.length <= 240 ? curCursor : 0);
+        }
+      }
     }
     const showedLoading = !isAuto || !!el._earlierLoadingVisual;
     el._earlierLoadingVisual = false;
@@ -36772,14 +37468,17 @@
     if (addedCount === 0) {
       if (!showedLoading && !findEarlierRow(el)) return;
       el._earlierLeaving = true;
-      const hasMoreAfter = !!(el._earlierURL && earlierCursor(el) > 0);
-      if (!hasMoreAfter) el._keepEmptyEarlierSlot = true;
+      const hasMoreAfter = !el._earlierTerminal && !!(el._earlierURL && earlierCursor(el) > 0);
+      if (!hasMoreAfter && !el._earlierTerminal) el._keepEmptyEarlierSlot = true;
       syncEarlierRow(el, "leaving");
       el._earlierLeaveTimer = setTimeout(() => {
         el._earlierLeaveTimer = 0;
         if ((el._earlierGen || 0) !== gen || el._loadingEarlier) return;
         el._earlierLeaving = false;
-        if (hasMoreAfter) {
+        if (el._earlierTerminal) {
+          el._keepEmptyEarlierSlot = false;
+          syncEarlierRow(el, "none");
+        } else if (hasMoreAfter) {
           syncEarlierRow(el, "idle");
         } else if (s && s.scrollTop > 80) {
           el._keepEmptyEarlierSlot = false;
@@ -36928,6 +37627,21 @@
 
   const threadCache = new Map();
   const threadPlanCache = new Map();
+  const threadEarlierCache = new Map();
+  const THREAD_EARLIER_CACHE_MAX_MSGS = 600;
+  function getThreadEarlierCache(key) {
+    return (key && threadEarlierCache.get(key)) || null;
+  }
+  function keepThreadEarlier(key, msgs, earlier) {
+    if (!key || !Array.isArray(msgs) || !msgs.length) return;
+    threadEarlierCache.delete(key);
+    if (msgs.length > THREAD_EARLIER_CACHE_MAX_MSGS) return;
+    threadEarlierCache.set(key, { msgs: msgs.slice(), earlier: Number(earlier) || 0 });
+    while (threadEarlierCache.size > 12) threadEarlierCache.delete(threadEarlierCache.keys().next().value);
+  }
+  function clearThreadEarlierCache(key) {
+    if (key) threadEarlierCache.delete(key);
+  }
   function keepThreadPlan(key, plan) {
     if (!key) return;
     threadPlanCache.delete(key);
@@ -36939,8 +37653,10 @@
   const SKELETON = `<div class="thread-skel" aria-label="Loading">${["user", "a", "a short", "tools", "user short", "a", "a short"].map((c) => `<div class="sk ${c}"></div>`).join("")}</div>`;
   function primeThread(el, key) {
     el._sig = ""; el._blocks = null; el._turnIds = null; el._turnDataSigs = null; el._turnContentKeys = null; el._renderedCacheKey = ""; el._fresh = true;
-    const got = key && threadCache.get(key);
+    const ec = getThreadEarlierCache(key);
+    const got = (ec?.msgs?.length ? ec.msgs : null) || (key && threadCache.get(key));
     if (got) {
+      if (ec?.msgs?.length) el._liveEarlier = ec.earlier;
       el._serverPlan = threadPlanCache.get(key) || null;
       drawThread(got, el, undefined, { cacheKey: key, noBirthPace: true });
       if (!el._chunking) el._renderedCacheKey = key;
@@ -36950,7 +37666,7 @@
   function keepThread(key, msgs) {
     if (!key || !msgs || !msgs.length) return;
     threadCache.delete(key);
-    threadCache.set(key, msgs.slice(-120));
+    threadCache.set(key, msgs.slice(-240));
     while (threadCache.size > 20) threadCache.delete(threadCache.keys().next().value);
   }
 
@@ -38667,6 +39383,7 @@
         const nextDur = nextRight.querySelector(".tl-cap-dur");
         const curChev = curRight.querySelector(".tl-chev");
         if (nextDur && curDur) {
+          if (nextDur.dataset?.durFor !== undefined && curDur.dataset) curDur.dataset.durFor = nextDur.dataset.durFor;
           const nStarted = nextDur.dataset?.startedAt || "";
           if (curDur.dataset?.startedAt && curDur.dataset.startedAt === nStarted) {
             // Timer is already ticking smoothly on curDur; avoid overwriting text on every poll.
@@ -38785,7 +39502,8 @@
     curTurn.dataset.turnStatus = nextTurn.dataset.turnStatus || "";
     const curByKey = new Map();
     const curByAnchor = new Map();
-    for (const ch of Array.from(curTurn.children)) {
+    const curChildren = Array.from(curTurn.children);
+    for (const ch of curChildren) {
       const k = ch.dataset?.segKey || "";
       if (k && !curByKey.has(k)) curByKey.set(k, ch);
       const ak = ch.dataset?.anchorKey || "";
@@ -38797,6 +39515,29 @@
       const nak = nc.dataset?.anchorKey || "";
       if (nak) nextAnchors.add(nak);
     }
+    const fallbackCapByNext = new Map();
+    if (el?._animateEarlierPrepend) {
+      for (const liveFlag of [true, false]) {
+        const unmatchedCur = curChildren.filter((ch) =>
+          ch.classList?.contains?.("tl-capsule")
+          && ch.classList.contains("is-live") === liveFlag
+          && !(ch.dataset?.anchorKey && nextAnchors.has(ch.dataset.anchorKey))
+        );
+        const unmatchedNext = nextChildren.filter((nc) =>
+          (nc.dataset?.segKey || "").startsWith("cap:")
+          && nc.classList?.contains?.("tl-capsule")
+          && nc.classList.contains("is-live") === liveFlag
+          && !(nc.dataset?.anchorKey && curByAnchor.has(nc.dataset.anchorKey))
+        );
+        const pairs = Math.min(unmatchedCur.length, unmatchedNext.length);
+        for (let pi = 0; pi < pairs; pi++) {
+          fallbackCapByNext.set(
+            unmatchedNext[unmatchedNext.length - 1 - pi],
+            unmatchedCur[unmatchedCur.length - 1 - pi]
+          );
+        }
+      }
+    }
     const kept = new Set();
     let cursor = curTurn.firstElementChild;
     for (const nextChild of nextChildren) {
@@ -38804,17 +39545,19 @@
       const ak = nextChild.dataset?.anchorKey || "";
       let curChild = ak ? curByAnchor.get(ak) : null;
       if (curChild && kept.has(curChild)) curChild = null;
+      if (!curChild && fallbackCapByNext.has(nextChild)) {
+        const fb = fallbackCapByNext.get(nextChild);
+        if (fb && !kept.has(fb)) {
+          curChild = fb;
+          el._mutatedPrependNodes?.add?.(fb);
+        }
+      }
       if (!curChild && k) {
         const byK = curByKey.get(k);
         const byKAnchor = byK?.dataset?.anchorKey || "";
-        const allowReuseByKey = !el?._animateEarlierPrepend
-          || !ak || !byKAnchor || byKAnchor === ak
-          || (k.startsWith("cap:") && byK?.classList?.contains?.("tl-capsule"));
+        const allowReuseByKey = !el?._animateEarlierPrepend || !ak || !byKAnchor || byKAnchor === ak;
         if (byK && !kept.has(byK) && allowReuseByKey && (!byKAnchor || !nextAnchors.has(byKAnchor) || (ak && byKAnchor === ak))) {
           curChild = byK;
-          if (el?._animateEarlierPrepend && ak && byKAnchor && byKAnchor !== ak) {
-            el._mutatedPrependNodes?.add?.(byK);
-          }
         }
       }
       if (curChild) {
@@ -39550,7 +40293,10 @@
         if (canReuseSingle && blocks.length > 1) {
           const curAnchors = new Set();
           for (const ch of curKids) if (ch.dataset?.anchorKey) curAnchors.add(ch.dataset.anchorKey);
-          canReuseSingle = curAnchors.size > 0 && nextKids.some((ch) => ch.dataset?.anchorKey && curAnchors.has(ch.dataset.anchorKey));
+          const hasSharedAnchor = curAnchors.size > 0 && nextKids.some((ch) => ch.dataset?.anchorKey && curAnchors.has(ch.dataset.anchorKey));
+          const hasSharedLiveCap = curKids.some((ch) => ch.classList?.contains?.("tl-capsule") && ch.classList.contains("is-live"))
+            && nextKids.some((ch) => ch.classList?.contains?.("tl-capsule") && ch.classList.contains("is-live"));
+          canReuseSingle = hasSharedAnchor || hasSharedLiveCap;
         }
         if (canReuseSingle) {
           el._mutatedPrependNodes?.add?.(curTurn);
@@ -49280,9 +50026,8 @@
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && sideOverlayOpen && !e.isComposing && e.keyCode !== 229) {
-      const plusOpen = !!$("#plus-menu")?.classList?.contains?.("is-open");
       const pop = [$("#quota-popover"), $("#wd-more-menu")].some((el) => { try { return el?.matches?.(":popover-open") || el?.classList?.contains?.("is-open"); } catch { return false; } });
-      if (plusOpen || superSearchOpen || document.querySelector("dialog[open]") || pickOpen || dirCtx || pop) return;
+      if (superSearchOpen || document.querySelector("dialog[open]") || pickOpen || dirCtx || pop) return;
       e.preventDefault(); e.stopImmediatePropagation?.();
       setSideOverlayOpen(false, { restoreFocus: true });
       return;
@@ -51547,8 +52292,8 @@
       : (it.optsHtml !== undefined && el._tdOptsHtml !== it.optsHtml);
     if (optsChanged) {
       const nextOptsHtml = typeof it.renderOpts === "function" ? it.renderOpts() : it.optsHtml;
-      const oldOpts = textEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt")
-        || textEl.querySelector?.(".decision-wrap, .reply-opts, .reply-receipt");
+      const oldOpts = textEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap")
+        || textEl.querySelector?.(".decision-wrap, .reply-opts, .reply-receipt, .reply-receipt-wrap");
       if (nextOptsHtml) {
         const newOpts = parseSuperNode(nextOptsHtml);
         if (!newOpts) return false;
@@ -52743,14 +53488,20 @@
   const wdMoreBtn = $("#wd-more-btn");
   const wdMoreMenu = $("#wd-more-menu");
   const wdMpInfo = $("#wd-mp-info");
+  const wdMpTags = $("#wd-mp-tags");
   const wdMpMeta = $("#wd-mp-meta");
   const wdMpSummary = $("#wd-mp-summary");
   const wdMpCwd = $("#wd-mp-cwd");
   const wdMpCwdText = $("#wd-mp-cwd-text");
   const wdMpInfoSep = $("#wd-mp-info-sep");
+  const wdMpInterject = $("#wd-mp-interject");
   const wdMpThread = $("#wd-mp-thread");
   const wdMpScreen = $("#wd-mp-screen");
   const wdMpScreenLabel = $("#wd-mp-screen-label");
+  const wdMpLog = $("#wd-mp-log");
+  const wdMpLogLabel = $("#wd-mp-log-label");
+  const wdMpWiden = $("#wd-mp-widen");
+  const wdMpWidenLabel = $("#wd-mp-widen-label");
   const wdMpPopout = $("#wd-mp-popout");
   const wdMpPopoutLabel = $("#wd-mp-popout-label");
   const wdMpDangerSep = $("#wd-mp-danger-sep");
@@ -52839,7 +53590,31 @@
   let wdShowRaw = false;
   let wdPeekMode = "";
   let wdMoreClosedAt = 0;
-  const wdMoreState = { kindLabel: "", workerName: "", dispTitle: "", modelText: "", cwdText: "", rawCwd: "", summaryText: "" };
+  let wdModelKey = "";
+  // Compact model name for the drawer header's second line (status · engine · model).
+  let wdHeaderModel = "";
+  const WD_ENGINE_LABEL = { claude: "Claude", codex: "Codex", "windows-codex": "Windows Codex", agy: "Antigravity", antigravity: "Antigravity", doubao: "Doubao", cursor: "Cursor", pi: "Pi", omp: "Oh My Pi" };
+  function wdEngineShortLabel(kind) {
+    const raw = String(kind || "").trim();
+    if (!raw) return "";
+    const k = normModelKind(raw);
+    const lbl = WD_ENGINE_LABEL[k] || WD_ENGINE_LABEL[raw] || pluginLabelOf(k) || raw;
+    return lbl ? lbl.charAt(0).toUpperCase() + lbl.slice(1) : "";
+  }
+  // Model segment is dropped when the worker has no model of its own (placeholder only);
+  // syncWdStatusLine also drops it when the name merely repeats the engine label.
+  function wdHeaderModelName(disp) {
+    if (!disp || !disp.model) return "";
+    let name = String(disp.modelMain || "").trim();
+    if (disp.own) name = name.split(tx("common.defaultParen", "（默认）"))[0].trim();
+    return name;
+  }
+  function wdShortErrText(err) {
+    const first = String(err || "").split(/\r?\n/)[0].replace(/\s+/g, " ").trim();
+    return first.length > 28 ? first.slice(0, 28).trimEnd() + "…" : first;
+  }
+  const wdMoreState = { kindLabel: "", isCollieWorker: false, workerName: "", dispTitle: "", modelText: "", cwdText: "", rawCwd: "", summaryText: "" };
+  let wdLastStatusCtx = null;
   let wdComposerCtrl = null;
   let wdTerm = null;
   let wdSize = { cols: 0, rows: 0 };
@@ -52863,12 +53638,19 @@
   const workerMax = () => drawerDragMaxW();
   const workerWideW = () => drawerWideW();
   function syncWorkerWidenUI() {
-    if (!wdWidenBtn) return;
-    const on = !!(activeWorkerKey && drawerWide && isDesktopDrawerViewport());
-    wdWidenBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    const desktop = isDesktopDrawerViewport();
+    const on = !!(activeWorkerKey && drawerWide && desktop);
     const lbl = on ? tx("drawer.restoreWidth", "还原宽度") : tx("drawer.widen", "拓宽抽屉");
-    wdWidenBtn.title = lbl;
-    wdWidenBtn.setAttribute("aria-label", lbl);
+    if (wdWidenBtn) {
+      wdWidenBtn.setAttribute("aria-pressed", on ? "true" : "false");
+      wdWidenBtn.title = lbl;
+      wdWidenBtn.setAttribute("aria-label", lbl);
+    }
+    if (wdMpWiden) {
+      wdMpWiden.hidden = !desktop;
+      wdMpWiden.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    if (wdMpWidenLabel) setText(wdMpWidenLabel, lbl);
     syncAppDrawerClasses();
   }
   function applyWorkerWidth(overrideSideW) {
@@ -53076,6 +53858,7 @@
       }).join("");
     }
     renderWdPeekNote();
+    syncWdStatusLine();
   }
   function syncWorkerComposerUI() {
     const isLive = !!wdPaneId && !!find(wdPaneId);
@@ -53215,9 +53998,11 @@
     const { byName } = getWorkerLookup();
     const paneObj = paneHint ? find(paneHint) : null;
     const supW = (workerName ? byName.get(workerName) : null) || (paneHint ? findWorkerForPane(paneHint, paneObj) : null) || null;
-    const livePaneId = (paneHint && paneObj ? paneHint : "")
-      || (workerName ? (paneOf(workerName) || "") : "")
-      || (supW && !supW.ended && supW.pane_id && find(supW.pane_id) ? supW.pane_id : "");
+    const livePaneId = supW?.ended
+      ? (paneHint && paneObj && !paneObj.is_agent ? paneHint : "")
+      : ((paneHint && paneObj ? paneHint : "")
+        || (workerName ? (paneOf(workerName) || "") : "")
+        || (supW && supW.pane_id && find(supW.pane_id) ? supW.pane_id : ""));
     const livePane = livePaneId ? find(livePaneId) : null;
     const liveAgent = livePane && livePane.is_agent ? livePane : null;
     const name = workerName || liveAgent?.name || livePane?.name || supW?.name || "";
@@ -53384,13 +54169,18 @@
   }
   function syncWdMoreMenuInfo() {
     if (!wdMoreMenu) return;
-    const metaParts = [];
-    if (wdMoreState.kindLabel) metaParts.push(wdMoreState.kindLabel);
-    if (wdMoreState.modelText) metaParts.push(wdMoreState.modelText);
+    const tags = [];
+    if (wdMoreState.kindLabel) tags.push({ cls: "wd-mp-tag", text: wdMoreState.kindLabel });
+    if (wdMoreState.isCollieWorker) tags.push({ cls: "wd-mp-tag is-role", text: tx("side.byCollie", "Collie 派出") });
     if (wdMoreState.workerName && wdMoreState.workerName !== wdMoreState.dispTitle) {
-      metaParts.push(wdMoreState.workerName);
+      tags.push({ cls: "wd-mp-tag is-slug mono", text: wdMoreState.workerName });
     }
-    const metaStr = metaParts.join(" · ");
+    if (wdMpTags) {
+      const tagsHtml = tags.map((t) => `<span class="${t.cls}">${esc(t.text)}</span>`).join("");
+      setHTML(wdMpTags, tagsHtml);
+      if (wdMpTags.hidden !== !tags.length) wdMpTags.hidden = !tags.length;
+    }
+    const metaStr = wdMoreState.modelText || "";
     if (wdMpMeta) {
       setText(wdMpMeta, metaStr);
       if (wdMpMeta.hidden !== !metaStr) wdMpMeta.hidden = !metaStr;
@@ -53404,7 +54194,7 @@
       if (wdMpCwd.dataset.cwd !== (wdMoreState.rawCwd || "")) wdMpCwd.dataset.cwd = wdMoreState.rawCwd || "";
       if (wdMpCwd.hidden !== !wdMoreState.cwdText) wdMpCwd.hidden = !wdMoreState.cwdText;
     }
-    const hasInfo = !!(metaStr || wdMoreState.summaryText || wdMoreState.cwdText);
+    const hasInfo = !!(tags.length || metaStr || wdMoreState.summaryText || wdMoreState.cwdText);
     if (wdMpInfo && wdMpInfo.hidden !== !hasInfo) wdMpInfo.hidden = !hasInfo;
     if (wdMpInfoSep && wdMpInfoSep.hidden !== !hasInfo) wdMpInfoSep.hidden = !hasInfo;
   }
@@ -53456,11 +54246,12 @@
   function applyWdModeUI() {
     const m = curWdMode();
     const isLive = !!wdPaneId && !!find(wdPaneId);
-    const showDevTabs = isLive && (prefs.devMode() || (!isWdShell() && wdPeekMode === "screen"));
+    // Keep the top header strictly 2 lines in default chat view; show mode switch bar only when viewing screen/log.
+    const showModeBar = isLive && m !== "chat" && (prefs.devMode() || (!isWdShell() && wdPeekMode === "screen"));
     if (wdViewerEl) wdViewerEl.dataset.mode = m;
     if (wdJumpBtn && m === "chat") wdJumpBtn.hidden = true;
     if (wdModeSegEl) {
-      wdModeSegEl.hidden = !showDevTabs;
+      wdModeSegEl.hidden = !showModeBar;
       wdModeSegEl.querySelectorAll("button").forEach((b) => {
         const bm = b.dataset.wdMode;
         const on = bm === m;
@@ -53474,21 +54265,34 @@
       wdInterruptBtn.hidden = !isLive;
       if (!isLive) disarmInterrupt("worker");
     }
+    if (wdMpInterject) {
+      wdMpInterject.hidden = !isLive;
+    }
     if (wdMpScreen) {
       const canToggleScreen = isLive && !isWdShell();
       wdMpScreen.hidden = !canToggleScreen;
       if (canToggleScreen && wdMpScreenLabel) {
-        wdMpScreenLabel.textContent = m === "chat"
-          ? tx("worker.moreViewScreen", "查看终端屏幕")
-          : tx("worker.moreViewChat", "返回对话视图");
+        wdMpScreenLabel.textContent = m === "screen"
+          ? tx("worker.moreViewChat", "返回对话视图")
+          : tx("worker.moreViewScreen", "查看终端屏幕");
+      }
+    }
+    if (wdMpLog) {
+      const canToggleLog = isLive && prefs.devMode();
+      wdMpLog.hidden = !canToggleLog;
+      if (canToggleLog && wdMpLogLabel) {
+        wdMpLogLabel.textContent = m === "log"
+          ? tx("worker.moreViewChat", "返回对话视图")
+          : tx("worker.moreViewLog", "查看原始日志");
       }
     }
     if (wdMpDangerSep) wdMpDangerSep.hidden = !isLive;
     if (wdMpDangerGroup) wdMpDangerGroup.hidden = !isLive;
     if (!isLive) disarmInterrupt("worker-more");
     syncWdStopUI();
-    if (wdBarEl) wdBarEl.hidden = !showDevTabs;
-    wdDrawer?.querySelector?.(".wd-top")?.classList?.toggle("has-bar", !!showDevTabs);
+    syncWorkerWidenUI();
+    if (wdBarEl) wdBarEl.hidden = !showModeBar;
+    wdDrawer?.querySelector?.(".wd-top")?.classList?.toggle("has-bar", !!showModeBar);
     syncWdSummaryBar();
   }
   function syncDevModeUI() {
@@ -53946,6 +54750,7 @@
       }
     }
     renderWdPeekNote();
+    syncWdStatusLine();
   }
   function primeWdLiveForOpen(id, liveAgent, supW) {
     if (!wdLiveEl) return;
@@ -53997,6 +54802,7 @@
     wdWorkingNoteActive = false;
     wdWorkingNoteTail = "";
     renderWdPeekNote();
+    syncWdStatusLine();
   }
   function flushWdPendingLive() {
     if (!wdPendingLive) return;
@@ -54110,33 +54916,39 @@
       wdModelEl.title = "";
     }
     wdMoreState.modelText = "";
+    wdHeaderModel = "";
     if (syncMenu) syncWdMoreMenuInfo();
+    syncWdStatusLine();
   }
   function resetWdModel(syncMenu = false) {
+    wdModelKey = "";
     if (wdModelEl) wdModelEl._key = "";
     clearWdModelDisplay(syncMenu);
   }
   function applyWdModelDisplay(disp) {
-    if (!wdModelEl) return;
-    if (disp.modelEffort) {
-      setHTML(wdModelEl, `<span class="wd-model-name">${esc(disp.modelMain)}</span><span class="wd-model-effort"> · ${esc(disp.modelEffort)}</span>`);
-    } else {
-      setText(wdModelEl, disp.modelMain);
+    if (wdModelEl) {
+      if (disp.modelEffort) {
+        setHTML(wdModelEl, `<span class="wd-model-name">${esc(disp.modelMain)}</span><span class="wd-model-effort"> · ${esc(disp.modelEffort)}</span>`);
+      } else {
+        setText(wdModelEl, disp.modelMain);
+      }
+      wdModelEl._modelText = disp.modelStr;
+      wdModelEl.title = disp.modelStr;
+      wdModelEl.hidden = false;
     }
-    wdModelEl._modelText = disp.modelStr;
-    wdModelEl.title = disp.modelStr;
-    wdModelEl.hidden = false;
     wdMoreState.modelText = disp.modelStr;
+    wdHeaderModel = wdHeaderModelName(disp);
     syncWdMoreMenuInfo();
+    syncWdStatusLine();
   }
   async function renderWdModel(v, supW) {
-    if (!wdModelEl) return;
     const run = v?.run || supW?.run;
     const kind = normModelKind(v?.run ? v.kind : supW?.kind);
     const machine = v?.run ? v.machine : supW?.machine;
     const key = run ? [v?.pane_id || supW?.name || "", kind, machine, ...run].join("|") : "";
-    if (wdModelEl._key === key) return;
-    wdModelEl._key = key;
+    if (wdModelKey === key) return;
+    wdModelKey = key;
+    if (wdModelEl) wdModelEl._key = key;
     if (!key) {
       clearWdModelDisplay(true);
       return;
@@ -54154,7 +54966,7 @@
       clearWdModelDisplay(true);
     }
     const info = await modelsFor(kind, machine || "").catch(() => ({}));
-    if (!activeWorkerKey || wdModelEl._key !== key) return;
+    if (!activeWorkerKey || wdModelKey !== key) return;
     applyWdModelDisplay(formatRunModelDisplay(run, kind, info));
     syncQuotaContext();
   }
@@ -54173,23 +54985,27 @@
     return false;
   }
   function syncWdSummaryBar() {
-    if (!wdSummaryEl || !wdSummaryTextEl || !activeWorkerKey) return;
-    const { supW, name, liveAgent, past, transcriptTarget } = resolveWorkerContext();
-    const cleanSummary = wdMoreState.summaryText || "";
-    const inChat = curWdMode() === "chat";
-    const rawSupTask = String(supW?.task || "").trim();
-    const cleanSupIntent = rawSupTask ? (extractCleanIntent(rawSupTask) || firstCleanThreadLine(rawSupTask) || rawSupTask) : "";
-    const briefSource = wdThreadEl?._taskBriefPreview || cleanSupIntent || rawSupTask || "";
-    const hasEarlierInChat = !!(inChat && earlierCursor(wdThreadEl) > 0);
-    const hasRenderedChat = !!(wdThreadEl?._sig || (wdThreadEl?._msgs?.length && !wdThreadEl?._awaitingLoad));
-    const transcriptLoadingInChat = !!(inChat && !hasRenderedChat && (wdThreadEl?._awaitingLoad || liveAgent || past || transcriptTarget || isKnownAgentWorker({ supW, workerName: wdWorkerName, liveAgent, past })));
-    const hasTaskBriefFold = !!(inChat && (wdThreadEl?._hasTaskBriefFold || rawSupTask || transcriptLoadingInChat || hasEarlierInChat));
-    const hasDistinctNotebookTitle = !!(wdTaskTitle && wdTaskTitle !== name && !isSameBriefText(cleanSummary, briefSource));
-    const showTopSummary = !!cleanSummary && (!hasTaskBriefFold || hasDistinctNotebookTitle);
-    if (wdSummaryEl.hidden !== !showTopSummary) wdSummaryEl.hidden = !showTopSummary;
-    setText(wdSummaryTextEl, showTopSummary ? cleanSummary : "");
-    if (wdSummaryTextEl.title !== (showTopSummary ? cleanSummary : "")) wdSummaryTextEl.title = showTopSummary ? cleanSummary : "";
-    wdDrawer?.querySelector?.(".wd-top")?.classList?.toggle("has-summary", showTopSummary);
+    // Task summary is tucked inside the "More" details popover so the drawer opens straight to progress.
+    if (wdSummaryEl && !wdSummaryEl.hidden) wdSummaryEl.hidden = true;
+    wdDrawer?.querySelector?.(".wd-top")?.classList?.remove("has-summary");
+  }
+  // Header second line: `状态 · 引擎 · 模型`. Live run state / token summary belongs to the
+  // drawer footer bar, so it is never repeated here.
+  function syncWdStatusLine(ctx = wdLastStatusCtx) {
+    if (!wdStatusEl || !ctx) return;
+    const { status, isLive, lastErr, kind } = ctx;
+    const wantCls = "status " + status;
+    if (wdStatusEl.className !== wantCls) wdStatusEl.className = wantCls;
+    const stLabel = isLive
+      ? (STATUS_LABEL[status] || status)
+      : (status === "failed" ? tx("st.execFailed", "执行失败") : status === "error" ? tx("st.error", "出错") : tx("st.ended", "已结束"));
+    const engine = wdEngineShortLabel(kind);
+    const model = wdHeaderModel && wdHeaderModel.toLowerCase() !== engine.toLowerCase() ? wdHeaderModel : "";
+    const showErr = !(isLive && status === "working") && !!lastErr;
+    const line = [stLabel, showErr ? wdShortErrText(lastErr) : "", engine, model].filter(Boolean).join(" · ");
+    const tip = [stLabel, showErr ? String(lastErr).replace(/\s+/g, " ").trim() : "", engine, model].filter(Boolean).join(" · ");
+    if (wdStatusEl.title !== tip) wdStatusEl.title = tip;
+    setHTML(wdStatusEl, `<span class="dot ${esc(status)}" aria-hidden="true"></span><span class="wd-status-txt">${esc(line)}</span>`);
   }
   function syncWorkerDrawerMeta(opts = null) {
     if (!activeWorkerKey || !wdDrawer) return;
@@ -54251,19 +55067,12 @@
       setText(wdMetaKindEl, kl);
       if (wdMetaKindEl.hidden !== !kl) wdMetaKindEl.hidden = !kl;
     }
+    const showRole = !!(isWorker(name) || supW);
     if (wdRoleEl) {
-      const showRole = !!(isWorker(name) || supW);
       if (wdRoleEl.hidden !== !showRole) wdRoleEl.hidden = !showRole;
     }
-    if (wdStatusEl) {
-      const wantCls = "status " + status;
-      if (wdStatusEl.className !== wantCls) wdStatusEl.className = wantCls;
-      if (wdStatusEl.title !== lastErr) wdStatusEl.title = lastErr;
-      const stLabel = isLive
-        ? (STATUS_LABEL[status] || status)
-        : (status === "failed" ? tx("st.execFailed", "执行失败") : status === "error" ? tx("st.error", "出错") : tx("st.ended", "已结束"));
-      setHTML(wdStatusEl, `<span class="dot ${esc(status)}" aria-hidden="true"></span>${esc(stLabel)}`);
-    }
+    wdLastStatusCtx = { status, isLive, activePane, lastErr, kind };
+    syncWdStatusLine(wdLastStatusCtx);
     const rawCwd = activePane?.cwd || supW?.cwd || past?.cwd || "";
     const mach = activePane?.machine ?? supW?.machine ?? past?.machine ?? "";
     const ms = state.machines || [];
@@ -54309,6 +55118,7 @@
       : (sum.full || sum.short || supW?.task || supW?.last_report || wdTaskNote || "");
     const cleanSummary = noteText && noteText.trim() !== dispTitle.trim() ? noteText : "";
     wdMoreState.kindLabel = kl;
+    wdMoreState.isCollieWorker = showRole;
     wdMoreState.workerName = name;
     wdMoreState.dispTitle = dispTitle;
     wdMoreState.cwdText = cwdTxt;
@@ -54317,8 +55127,6 @@
     syncWdSummaryBar();
     if (wdModelEl && !wdModelEl.hidden && (wdModelEl._modelText || wdModelEl.textContent)) {
       wdMoreState.modelText = wdModelEl._modelText || wdModelEl.textContent;
-    } else {
-      wdMoreState.modelText = "";
     }
     syncWdMoreMenuInfo();
     if (wdGoneEl && !wdGoneEl.hidden) wdGoneEl.hidden = true;
@@ -54673,7 +55481,8 @@
       return;
     }
     const cacheKey = wdTranscriptCacheKey(target);
-    const cached = threadCache.get(cacheKey);
+    const earlierCached = getThreadEarlierCache(cacheKey);
+    const cached = (earlierCached?.msgs?.length ? earlierCached.msgs : null) || threadCache.get(cacheKey);
     const sameRendered = wdThreadEl._renderedCacheKey === cacheKey && !!wdThreadEl._sig;
     const q = new URLSearchParams({ kind: target.kind, session: target.session, cwd: target.cwd || "" });
     if (target.machine) q.set("machine", target.machine);
@@ -54704,7 +55513,7 @@
       resetWdChatStateOnly(sameWorkerContentMounted ? { preserveBriefPref: true, keepRenderedWorkerKey: true } : null);
       clearWdLive(wdPaneId);
       if (cached) {
-        const cachedEarlier = wdHistoryEarlier.get(cacheKey) || 0;
+        const cachedEarlier = earlierCached ? earlierCached.earlier : (wdHistoryEarlier.get(cacheKey) || 0);
         const cachedPlan = threadPlanCache.get(cacheKey) || null;
         const cachedRawSig = workerMsgsRawSig(cached, cachedEarlier, cachedPlan);
         bindHistoryMeta(cached, cachedEarlier, cachedPlan);
@@ -54768,8 +55577,19 @@
         return;
       }
       bindHistoryMeta(nextMsgs, nextEarlier, nextPlan);
+      const liveEarlierCached = getThreadEarlierCache(cacheKey);
+      if (liveEarlierCached?.msgs?.length) {
+        const overlapIdx = findCachedPrefixOverlap(liveEarlierCached.msgs, nextMsgs);
+        if (overlapIdx > 0) {
+          wdThreadEl._older = liveEarlierCached.msgs.slice(0, overlapIdx);
+          wdThreadEl._olderEarlier = liveEarlierCached.earlier;
+          keepThreadEarlier(cacheKey, threadMsgs(wdThreadEl), earlierCursor(wdThreadEl));
+        } else if (overlapIdx < 0) {
+          clearThreadEarlierCache(cacheKey);
+        }
+      }
       const allMsgs = threadMsgs(wdThreadEl);
-      const nextRawSig = workerMsgsRawSig(allMsgs, nextEarlier, nextPlan);
+      const nextRawSig = workerMsgsRawSig(allMsgs, earlierCursor(wdThreadEl), nextPlan);
       if (wdThreadEl._renderedCacheKey === cacheKey && wdThreadEl._rawMsgsSig && wdThreadEl._rawMsgsSig === nextRawSig && wdThreadEl._sig) {
         wdThreadEl._pendingReconnectAnchor = null;
         syncWorkerTodoUI(extractWorkerTodos(allMsgs, wdThreadEl._serverPlan || null));
@@ -54843,7 +55663,8 @@
     if (m === "chat") {
       const seq = ++wdSeq;
       const cacheKey = "p:" + id;
-      const cached = threadCache.get(cacheKey);
+      const earlierCached = getThreadEarlierCache(cacheKey);
+      const cached = (earlierCached?.msgs?.length ? earlierCached.msgs : null) || threadCache.get(cacheKey);
       const sameRendered = wdThreadEl._renderedCacheKey === cacheKey && !!wdThreadEl._sig;
       const isBgReconnect = !!(opts._isRetry || opts._isReconnect);
       const alive = () => seq === wdSeq && !!activeWorkerKey && wdPaneId === id && curWdMode() === "chat";
@@ -54878,7 +55699,7 @@
           if (Array.isArray(cached) && (cached.length > 1 || (cached.length === 1 && cached[0]?.kind !== "user"))) {
             wdThreadEl._hadRealProgress = true;
           }
-          const cachedEarlier = wdHistoryEarlier.get(cacheKey) || 0;
+          const cachedEarlier = earlierCached ? earlierCached.earlier : (wdHistoryEarlier.get(cacheKey) || 0);
           wdThreadEl._liveEarlier = cachedEarlier;
           const cachedPlan = threadPlanCache.get(cacheKey) || null;
           wdThreadEl._serverPlan = cachedPlan;
@@ -54938,7 +55759,10 @@
         keepThread(cacheKey, msgs);
         keepThreadPlan(cacheKey, wdThreadEl._serverPlan || null);
         const curEarlier = earlierCursor(wdThreadEl);
-        keepWdEarlier(cacheKey, (Array.isArray(msgs) && msgs.length <= 120) ? curEarlier : 0);
+        if (wdThreadEl._older && wdThreadEl._older.length) {
+          keepThreadEarlier(cacheKey, msgs, curEarlier);
+        }
+        keepWdEarlier(cacheKey, (Array.isArray(msgs) && msgs.length <= 240) ? curEarlier : 0);
         const curRawSig = workerMsgsRawSig(msgs, curEarlier, wdThreadEl._serverPlan || null);
         if (wdThreadEl._renderedCacheKey === cacheKey && wdThreadEl._rawMsgsSig && wdThreadEl._rawMsgsSig === curRawSig && wdThreadEl._sig) {
           wdThreadEl._pendingReconnectAnchor = null;
@@ -55074,6 +55898,7 @@
           wdThreadEl._olderEarlier = 0;
           return;
         }
+        if (receivedPatch) clearThreadEarlierCache(cacheKey);
         resetWdChatStateOnly({ preserveBriefPref: true, preserveTlState: true });
       });
       wdStream.addEventListener("meta", (e) => {
@@ -55340,7 +56165,11 @@
     }
     activeWorkerKey = nextKey;
     wdWorkerName = worker;
-    wdPaneId = paneHint || (worker ? paneOf(worker) || "" : "");
+    const initSupW = worker ? getWorkerLookup().byName.get(worker) : null;
+    const initPaneObj = paneHint ? find(paneHint) : null;
+    wdPaneId = initSupW?.ended
+      ? (paneHint && initPaneObj && !initPaneObj.is_agent ? paneHint : "")
+      : (paneHint || (worker ? paneOf(worker) || "" : ""));
     wdHistId = histHint;
     wdFromThread = opts.fromThreadRoot || "";
     wdTaskTitle = opts.title || "";
@@ -55354,6 +56183,7 @@
     }
     wdWasLive = !!(initCtx.liveAgent || (!initCtx.past ? initCtx.livePane : null));
     wdLastLivePaneId = initCtx.livePaneId || wdPaneId || "";
+    if (wdLastLivePaneId) markHerdSeenForPane(wdLastLivePaneId);
     wdLastLiveTitle = "";
     if (wdGoneEl && !wdGoneEl.hidden) wdGoneEl.hidden = true;
     if (wantMode) wdMode = wantMode;
@@ -55552,6 +56382,8 @@
     if (!desktopCloseAnim && !overlayCloseAnim && wdGoneEl) wdGoneEl.hidden = true;
     closeWorkerDrawerStream();
     clearWdScrollRestore();
+    const closingPaneId = wdPaneId || wdLastLivePaneId;
+    if (closingPaneId) markHerdSeenForPane(closingPaneId);
     activeWorkerKey = null;
     wdPaneId = "";
     wdWorkerName = "";
@@ -55592,7 +56424,8 @@
     syncWorkerWidenUI();
     if (!switching) syncDrawerBackButtons();
     if (!switching) ensureDockedSidebarInteractive();
-    syncSideActive({ skipBadge: true });
+    if (!switching && sideRenderedOnce) renderSide();
+    else syncSideActive({ skipBadge: true });
     if (!switching) syncNotebookVisibility({ immediate: !!opts.immediate, deferShift: desktopCloseAnim, fromDrawerClose: desktopCloseAnim, sideW: preSideW });
     wdDrawer.setAttribute("aria-hidden", "true");
     syncQuotaContext();
@@ -55709,9 +56542,9 @@
         },
       );
     }
-    wdWidenBtn?.addEventListener("click", (e) => {
+    const toggleWorkerDrawerWiden = (triggerEl, ev) => {
       if (!isDesktopDrawerViewport() || !activeWorkerKey) return;
-      if (e?.detail > 0 && typeof wdWidenBtn.blur === "function") wdWidenBtn.blur();
+      if (ev?.detail > 0 && typeof triggerEl?.blur === "function") triggerEl.blur();
       const midW = (_drawerGlideState?.drawerEl === wdDrawer && _drawerGlideState?.curW > 0) ? _drawerGlideState.curW : 0;
       finishDrawerGlide(true);
       const prevW = midW || _lastWorkerW || _lastDrawerW || drawerDefaultW();
@@ -55731,7 +56564,27 @@
       if (!glided && _parkedSuperRows.length) scheduleUnparkSuperRows(viewScroller("collie"));
       if (curWdMode() === "screen" && !isLayoutGliding()) requestAnimationFrame(() => fitWdTerm());
       if (lockSnap && view === "collie") beginCollieLayoutLock(lockSnap, { trackTransition: false, duration: 300, skipInitialApply: glided });
-    });
+    };
+    const openLinkedWorkerThread = (rootId) => {
+      if (!rootId) return;
+      if (view === "collie") {
+        const top = peekDrawerReturn();
+        if (top?.kind === "thread") {
+          const info = computeReplyThreads(chatEntries());
+          const wantRoot = resolveThread(info, rootId, rootId)?.rootId || rootId;
+          const topRoot = resolveThread(info, top.entryId, top.entryId)?.rootId || top.entryId;
+          if (wantRoot === topRoot) {
+            popDrawerReturnStack();
+            return;
+          }
+        }
+        trimDrawerReturnToKind("notes");
+        openThreadDrawer(rootId, "", rootId, { preserveReturnStack: true });
+        return;
+      }
+      openThreadFromAnywhere(rootId, "");
+    };
+    wdWidenBtn?.addEventListener("click", (e) => toggleWorkerDrawerWiden(wdWidenBtn, e));
     wdPopoutBtn?.addEventListener("click", (e) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
       closeWorkerDrawer({ immediate: true });
@@ -55758,26 +56611,7 @@
       applyWdModeUI();
       openWorkerDrawerStream();
     });
-    wdThreadBtn?.addEventListener("click", () => {
-      const rootId = wdThreadBtn.dataset.wdThread || "";
-      if (!rootId) return;
-      if (view === "collie") {
-        const top = peekDrawerReturn();
-        if (top?.kind === "thread") {
-          const info = computeReplyThreads(chatEntries());
-          const wantRoot = resolveThread(info, rootId, rootId)?.rootId || rootId;
-          const topRoot = resolveThread(info, top.entryId, top.entryId)?.rootId || top.entryId;
-          if (wantRoot === topRoot) {
-            popDrawerReturnStack();
-            return;
-          }
-        }
-        trimDrawerReturnToKind("notes");
-        openThreadDrawer(rootId, "", rootId, { preserveReturnStack: true });
-        return;
-      }
-      openThreadFromAnywhere(rootId, "");
-    });
+    wdThreadBtn?.addEventListener("click", () => openLinkedWorkerThread(wdThreadBtn.dataset.wdThread || ""));
     wdInterruptBtn?.addEventListener("click", () => {
       if (!wdPaneId) return;
       triggerArmedInterrupt("worker", wdInterruptBtn, wdPaneId, () => {
@@ -55823,16 +56657,28 @@
           toast(tx("worker.moreCwdCopyFail", "复制工作目录失败"), "attn");
         }
       });
+      wdMpInterject?.addEventListener("click", () => {
+        closeWdMoreMenu();
+        if (!wdPaneId) return;
+        setWdTodoOpen(false);
+        const wasAtBottom = wdThreadEl && nearBottom(wdThreadEl);
+        wdComposerOpen = true;
+        syncWorkerComposerUI();
+        syncWorkerSendBtn();
+        if (wasAtBottom && wdThreadEl && typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => { if (wdThreadEl) wdThreadEl.scrollTop = wdThreadEl.scrollHeight; });
+        }
+        wdInputEl?.focus({ preventScroll: true });
+      });
       wdMpThread?.addEventListener("click", () => {
         const rootId = wdMpThread.dataset.wdThread || wdThreadBtn?.dataset.wdThread || "";
         closeWdMoreMenu();
-        if (!rootId) return;
-        wdThreadBtn?.click();
+        openLinkedWorkerThread(rootId);
       });
       wdMpScreen?.addEventListener("click", () => {
         closeWdMoreMenu();
         if (!activeWorkerKey || !wdPaneId || isWdShell()) return;
-        const nextM = curWdMode() === "chat" ? "screen" : "chat";
+        const nextM = curWdMode() === "screen" ? "chat" : "screen";
         if (prefs.devMode()) {
           wdMode = nextM;
           store.set("wdMode", nextM);
@@ -55841,6 +56687,19 @@
         }
         applyWdModeUI();
         openWorkerDrawerStream();
+      });
+      wdMpLog?.addEventListener("click", () => {
+        closeWdMoreMenu();
+        if (!activeWorkerKey || !wdPaneId || !prefs.devMode()) return;
+        const nextM = curWdMode() === "log" ? "chat" : "log";
+        wdMode = nextM;
+        store.set("wdMode", nextM);
+        applyWdModeUI();
+        openWorkerDrawerStream();
+      });
+      wdMpWiden?.addEventListener("click", (e) => {
+        closeWdMoreMenu();
+        toggleWorkerDrawerWiden(wdMpWiden, e);
       });
       wdMpPopout?.addEventListener("click", (e) => {
         closeWdMoreMenu({ immediate: true });
@@ -56096,7 +56955,12 @@
   function syncMdWorkerCache() {
     const next = currentMdWorkerState();
     let changed = null;
+    let added = null;
     for (const [k, v] of next) {
+      if (!mdWorkerState.has(k)) {
+        if (!added) added = new Set();
+        added.add(k);
+      }
       if (mdWorkerState.get(k) !== v) {
         if (!changed) changed = new Set();
         changed.add(k);
@@ -56110,7 +56974,6 @@
     }
     if (!changed) return;
     mdWorkerState = next;
-    if (!mdCacheWorkerKeys.size) return;
     for (const [cacheKey, cands] of [...mdCacheWorkerKeys.entries()]) {
       let hit = false;
       for (const name of changed) {
@@ -56123,10 +56986,59 @@
         mdCacheWorkerKeys.delete(cacheKey);
       }
     }
+    if (added && mdCache.size) {
+      for (const cacheKey of [...mdCache.keys()]) {
+        let hit = false;
+        for (const name of added) {
+          if (cacheKey.includes(name)) { hit = true; break; }
+        }
+        if (hit) {
+          mdCache.delete(cacheKey);
+          mdCacheImgKeys.delete(cacheKey);
+          mdCacheMathKeys.delete(cacheKey);
+          mdCacheWorkerKeys.delete(cacheKey);
+        }
+      }
+    }
+  }
+  const INLINE_WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+  let _bareWorkerNamesKey = "";
+  let _bareWorkerRe = null;
+  function getBareInlineWorkerRe() {
+    const names = [];
+    const seen = new Set();
+    const addName = (raw) => {
+      if (!raw || raw === ROUTER || raw.length < 2 || raw.length > 64 || seen.has(raw)) return;
+      if (!INLINE_WORKER_NAME_RE.test(raw)) return;
+      seen.add(raw);
+      names.push(raw);
+    };
+    for (const name of getWorkerLookup().byName.keys()) addName(name);
+    for (const [name, a] of getAgentByName()) {
+      if (a && a.is_agent && a.name !== ROUTER) addName(name);
+    }
+    if (!names.length) {
+      _bareWorkerNamesKey = "";
+      _bareWorkerRe = null;
+      return null;
+    }
+    names.sort((a, b) => (b.length - a.length) || (a < b ? -1 : a > b ? 1 : 0));
+    const key = names.join("\u001f");
+    if (key !== _bareWorkerNamesKey) {
+      _bareWorkerNamesKey = key;
+      const alt = names.map(escRegex).join("|");
+      _bareWorkerRe = new RegExp(`(^|[^A-Za-z0-9_\\-/.\\\\])(${alt})(?![A-Za-z0-9_\\-/\\\\]|\\.[A-Za-z0-9_])`, "g");
+    }
+    return _bareWorkerRe;
+  }
+  function renderInlineWorkerLink(wk, labelHtml) {
+    const href = wk.paneId ? `#/p/${encodeURIComponent(wk.paneId)}` : `#/w/${encodeURIComponent(wk.name)}`;
+    const tip = tx("worker.viewTaskTip", "查看任务：{name}", { name: wk.label && wk.label !== wk.name ? `${wk.label} (${wk.name})` : wk.name });
+    return `<a class="worker-link has-code-link" href="${href}" data-open-worker="${esc(wk.name)}" data-worker-status="${esc(wk.status || "idle")}" title="${esc(tip)}"><code class="code-link">${labelHtml}</code></a>`;
   }
   function resolveInlineWorker(raw) {
     if (!raw || raw === ROUTER || raw.length < 2 || raw.length > 64) return null;
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw)) return null;
+    if (!INLINE_WORKER_NAME_RE.test(raw)) return null;
     const w = getWorkerLookup().byName.get(raw) || null;
     if (w) return { name: raw, label: workerDisplayName(w), paneId: paneOf(raw) || (!w.ended ? w.pane_id || "" : ""), status: workerLinkStatus(w, null) };
     const a = getAgentByName().get(raw) || null;
@@ -59222,9 +60134,7 @@
                 }
                 const wk = resolveInlineWorker(raw);
                 if (wk) {
-                  const href = wk.paneId ? `#/p/${encodeURIComponent(wk.paneId)}` : `#/w/${encodeURIComponent(wk.name)}`;
-                  const tip = tx("worker.viewTaskTip", "查看任务：{name}", { name: wk.label && wk.label !== wk.name ? `${wk.label} (${wk.name})` : wk.name });
-                  scanned += keep(`<a class="worker-link has-code-link" href="${href}" data-open-worker="${esc(wk.name)}" data-worker-status="${esc(wk.status || "idle")}" title="${esc(tip)}"><code class="code-link">${c}</code></a>`);
+                  scanned += keep(renderInlineWorkerLink(wk, c));
                 } else {
                   scanned += keep(`<code>${c}</code>`);
                 }
@@ -59371,6 +60281,19 @@
           const ep = esc(resolved);
           const lineAttr = parsed.line ? ` data-line="${esc(parsed.line)}"` : "";
           return `${pre}${keep(`<a ${fileLinkAttrs(resolved, ep, ep)} data-raw-path="${esc(parsed.path)}"${lineAttr}>${rawP}</a>`)}`;
+        });
+      }
+      const bareWorkerRe = getBareInlineWorkerRe();
+      if (bareWorkerRe) {
+        bareWorkerRe.lastIndex = 0;
+        r = r.replace(bareWorkerRe, (full, pre, raw, offset, str) => {
+          const nextCh = str[offset + full.length] || "";
+          if (pre === "&" && nextCh === ";") return full;
+          if ((pre === "\u0001" || pre === "\u0000") && nextCh === pre && /^\d+$/.test(raw)) return full;
+          const wk = resolveInlineWorker(raw);
+          if (!wk) return full;
+          _mdCurWorkerCandidates?.add(wk.name);
+          return `${pre}${keep(renderInlineWorkerLink(wk, raw))}`;
         });
       }
       r = applyInlineStyle(r);
@@ -61911,6 +62834,32 @@
         }
         return;
       }
+      if (act === "region-retry") {
+        if (btn.dataset.busy === "1") return;
+        btn.dataset.busy = "1";
+        btn.disabled = true;
+        const retryLabel = btn.querySelector(".ask-login-retry-label");
+        const retryIdleLabel = retryLabel ? retryLabel.textContent : "";
+        if (retryLabel) retryLabel.textContent = tx("collie.regionNotice.retryBusy", "正在重试…");
+        try {
+          await api("/api/super/router/restart", { method: "POST", body: {} });
+          toast(tx("collie.regionNotice.retryDone", "已触发重试，排队中的消息将重新投递"));
+          api("/api/super").then((d) => {
+            sup = normSup(d);
+            renderSide();
+            renderRouterPendingBars();
+            if (view === "collie") renderSuper();
+          }).catch(() => {});
+          const retryCard = btn.closest(".ask, .ask-card, .router-auth-note");
+          if (retryCard) retryCard.dataset.loginRetried = "1";
+        } catch (err) {
+          toast(err.message, "attn");
+          if (retryLabel) retryLabel.textContent = retryIdleLabel;
+          btn.dataset.busy = "";
+          btn.disabled = false;
+        }
+        return;
+      }
       if (act === "open-engine-pop") {
         onbOpenHeadPop();
         return;
@@ -61935,7 +62884,9 @@
         cacheSettingsData(res, true);
         toast(cur.paused ? tx("collie.resumedToast", "已恢复投递") : tx("collie.pausedToast", "已暂停投递"));
       }
-      if (act === "auto") location.hash = "#/auto?tab=settings";
+      if (act === "auto") location.hash = "#/prefs";
+      if (act === "open-prefs") location.hash = "#/prefs";
+      if (act === "open-mobile-connect") openMobileConnectSheet?.();
       if (act === "quota") window.__collieQuota?.open?.();
     } catch (err) { toast(err.message, "attn"); }
   });
@@ -62235,134 +63186,6 @@
       fadeMin: 200,
     },
   );
-
-  // ───────────────────────────── semantic "+" quick menu (#t21010)
-  const plusMenuEl = $("#plus-menu");
-  let plusMenuAnchor = null;
-  function plusMenuItems() {
-    return plusMenuEl ? [...plusMenuEl.querySelectorAll(".plus-item:not([hidden]):not(:disabled)")] : [];
-  }
-  function positionPlusMenu(anchor) {
-    if (!plusMenuEl || !anchor?.getBoundingClientRect) return;
-    const rect = anchor.getBoundingClientRect();
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
-    const mw = plusMenuEl.offsetWidth || 248;
-    const mh = plusMenuEl.offsetHeight || 168;
-    const isRail = anchor.id === "rail-new-btn";
-    let left = isRail ? (rect.right + 8) : rect.left;
-    let top = isRail ? rect.top : (rect.bottom + 6);
-    if (left + mw > vw - 10) left = Math.max(10, rect.right - mw);
-    if (left < 10) left = 10;
-    if (top + mh > vh - 10) top = Math.max(10, isRail ? (vh - mh - 10) : (rect.top - mh - 6));
-    plusMenuEl.style.left = Math.round(left) + "px";
-    plusMenuEl.style.top = Math.round(top) + "px";
-  }
-  function closePlusMenu(opts = {}) {
-    if (!plusMenuEl || !plusMenuEl.classList?.contains?.("is-open")) return;
-    const prevAnchor = plusMenuAnchor;
-    plusMenuEl.hidden = true;
-    plusMenuEl.classList.remove("is-open");
-    plusMenuAnchor = null;
-    for (const btn of [$("#new-btn"), $("#rail-new-btn")]) {
-      btn?.setAttribute?.("aria-expanded", "false");
-    }
-    if (opts.restoreFocus && prevAnchor?.focus) prevAnchor.focus();
-  }
-  function openPlusMenu(anchor, opts = {}) {
-    if (!plusMenuEl || !anchor) return;
-    closeAllColliePopovers?.();
-    plusMenuAnchor = anchor;
-    plusMenuEl.hidden = false;
-    plusMenuEl.classList.add("is-open");
-    positionPlusMenu(anchor);
-    for (const btn of [$("#new-btn"), $("#rail-new-btn")]) {
-      btn?.setAttribute?.("aria-expanded", btn === anchor ? "true" : "false");
-    }
-    if (opts.focusFirst) {
-      const first = plusMenuItems()[0];
-      first?.focus?.();
-    }
-  }
-  function togglePlusMenu(anchor, opts = {}) {
-    if (!plusMenuEl) { openLauncher(); return; }
-    if (plusMenuEl.classList?.contains?.("is-open") && plusMenuAnchor === anchor) {
-      closePlusMenu({ restoreFocus: !!opts.restoreFocus });
-    } else {
-      openPlusMenu(anchor, opts);
-    }
-  }
-  $("#new-btn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    togglePlusMenu(e.currentTarget, { focusFirst: e.detail === 0 });
-  });
-  for (const btn of [$("#new-btn"), $("#rail-new-btn")]) {
-    btn?.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        openPlusMenu(btn, { focusFirst: true });
-      }
-    });
-  }
-  plusMenuEl?.addEventListener("click", (e) => {
-    const item = e.target?.closest?.("[data-plus-act]");
-    if (!item) return;
-    e.preventDefault();
-    const act = item.dataset.plusAct;
-    closePlusMenu();
-    if (sideOverlayOpen) setSideOverlayOpen(false);
-    if (act === "collie") {
-      if (location.hash !== "#/collie") {
-        location.hash = "#/collie";
-        route();
-      } else {
-        if (view !== "collie") route();
-        if (narrow()) showMain();
-      }
-      setTimeout(() => $("#super-input")?.focus?.(), 0);
-    } else if (act === "agent") {
-      openLauncher({ mode: "agent" });
-    } else if (act === "shell") {
-      openLauncher({ mode: "shell" });
-    }
-  });
-  plusMenuEl?.addEventListener("keydown", (e) => {
-    const items = plusMenuItems();
-    if (!items.length) return;
-    const idx = items.indexOf(document.activeElement);
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      items[(idx + 1 + items.length) % items.length].focus();
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      items[(idx - 1 + items.length) % items.length].focus();
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      items[0].focus();
-    } else if (e.key === "End") {
-      e.preventDefault();
-      items[items.length - 1].focus();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      closePlusMenu({ restoreFocus: true });
-    } else if (e.key === "Tab") {
-      closePlusMenu();
-    }
-  });
-  document.addEventListener("pointerdown", (e) => {
-    if (!plusMenuEl || !plusMenuEl.classList?.contains?.("is-open")) return;
-    if (e.target?.closest?.("#plus-menu, #new-btn, #rail-new-btn")) return;
-    closePlusMenu();
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && plusMenuEl?.classList?.contains?.("is-open")) {
-      e.preventDefault();
-      e.stopImmediatePropagation?.();
-      closePlusMenu({ restoreFocus: true });
-    }
-  });
-  window.addEventListener("resize", () => { if (plusMenuEl?.classList?.contains?.("is-open")) closePlusMenu(); }, { passive: true });
   $("#kinds").addEventListener("change", (e) => {
     if (e.target && e.target.matches && e.target.matches("input[name=kind]")) {
       if (e.isTrusted) launchKindUserPicked = true;
@@ -63508,6 +64331,8 @@
     if (location.hash === "#/auto" || location.hash.startsWith("#/auto?") || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/auto")) {
       if (autoTab === "integrations") warmAutoIntegrations();
       else if (autoTab === "settings") fetchSettingsCached().catch(() => null);
+    } else if (location.hash === "#/prefs" || location.hash.startsWith("#/prefs?") || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/prefs")) {
+      fetchSettingsCached().catch(() => null);
     }
     apiEtags.delete("super");
     apiEtags.delete("state");

@@ -866,29 +866,10 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.ok(receiptEl, "decision settled to .reply-receipt");
   assert.equal(receiptEl.getAttribute("data-just-settled"), "1", "newly settled receipt carries data-just-settled=1 for emerge + checkmark draw");
 
-  // 14) #crew keyed incremental add, blocked ping, and animated exit
+  // 14) Duplicate top #crew strip stays hidden/empty (no duplicate running-task strip above main chat)
   const crewEl = getEl("#crew");
-  const lintChip = crewEl.querySelector('.chip[data-worker="w-lint"]');
-  assert.ok(lintChip, "initial w-lint chip exists");
-  assert.equal(crewEl.dataset.live, "1", "#crew armed live after initial render");
-  // Add w-ui and transition w-lint -> blocked (lintChip identity must be preserved!)
-  M.setSup({ router: { status: "idle", alive: true }, entries: [...batchEntries, e304, e305, e306, e307, e308], workers: [{ name: "w-lint", kind: "claude", status: "blocked" }, { name: "w-ui", kind: "codex", status: "working" }], pending: [], pinned: [], earlier: true });
-  M.renderSuper();
-  assert.strictEqual(crewEl.querySelector('.chip[data-worker="w-lint"]'), lintChip, "existing worker chip must be reused in place");
-  assert.equal(lintChip.classList.contains("is-blocked"), true, "blocked worker chip gets is-blocked");
-  assert.equal(lintChip.classList.contains("ping-blocked"), true, "transition to blocked triggers single-shot ping-blocked");
-  assert.ok(crewEl.querySelector('.chip[data-worker="w-ui"]'), "new worker chip added incrementally");
-  // Remove w-ui with animated exit
-  let resolveChipExit;
-  const uiChip = crewEl.querySelector('.chip[data-worker="w-ui"]');
-  mockAnimFactory = (el) => el === uiChip ? [{ finished: new Promise((r) => { resolveChipExit = r; }) }] : [];
-  M.setSup({ router: { status: "idle", alive: true }, entries: [...batchEntries, e304, e305, e306, e307, e308], workers: [{ name: "w-lint", kind: "claude", status: "blocked" }], pending: [], pinned: [], earlier: true });
-  M.renderSuper();
-  assert.equal(uiChip.hasAttribute("data-closing"), true, "removed worker chip enters data-closing");
-  resolveChipExit();
-  await wait(10);
-  assert.equal(crewEl.querySelector('.chip[data-worker="w-ui"]'), null, "worker chip removed cleanly after exit animation");
-  mockAnimFactory = () => [];
+  assert.equal(crewEl.hidden, true, "duplicate #crew strip stays hidden");
+  assert.equal(crewEl.innerHTML, "", "duplicate #crew strip remains empty");
 
   // 15) Clap odometer roll keeps exact textContent and supports reduced-motion skip
   const clapBtn = superThread.querySelector('.clap-btn[data-clap="e2"]');

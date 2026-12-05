@@ -451,8 +451,8 @@ func TestRouterDocTopicAggregationGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
-	if len(rb) > 12500 {
-		t.Fatalf("ROUTER.md exceeded 12500 byte budget: %d", len(rb))
+	if len(rb) > 12700 {
+		t.Fatalf("ROUTER.md exceeded 12700 byte budget: %d", len(rb))
 	}
 	doc := string(rb)
 	for _, want := range []string{

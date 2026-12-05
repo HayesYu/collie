@@ -988,6 +988,7 @@
         recommendedBase = { ...res.settings };
         recommendedDraft = null;
         cacheSettingsData(res, true);
+        noteSettingsSaved(res.settings);
         if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
         const recRoot = document.getElementById("tm-recommended");
         syncRecommendedSummaryMeta(recRoot);
@@ -1463,10 +1464,35 @@
   }
 
   let latestSettingsBase = null;
+  // Notification settings are saved from several panels (#/prefs 「通知与渠道」的
+  // notify_level、自动化 → 接入的 notify_lark / notify_webhook / always_notify), but every
+  // autosave closure keeps its own `base` snapshot taken at bind/render time. A save that
+  // lands in another panel would then be silently written back by the next autosave of an
+  // untouched field, so every successful settings write pushes the notification keys into
+  // all live bases.
+  const NOTIFY_BASE_KEYS = ["notify_level", "notify_lark", "notify_webhook", "always_notify"];
+  const notifyBaseSync = new Set();
+  function absorbNotifySettings(target, settings) {
+    if (!target || !settings || typeof settings !== "object") return;
+    for (const k of NOTIFY_BASE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(settings, k)) target[k] = settings[k];
+    }
+  }
+  function noteSettingsSaved(settings) {
+    if (!settings || typeof settings !== "object") return;
+    latestSettingsBase = { ...(latestSettingsBase && typeof latestSettingsBase === "object" ? latestSettingsBase : {}), ...settings };
+    for (const sync of [...notifyBaseSync]) {
+      try { sync(settings); } catch { /* a detached saver must never break a save */ }
+    }
+  }
+  // 自动化 → 定时「推荐定时」保存同样整份回写 Settings，必须跟着吸收通知字段。
+  notifyBaseSync.add((settings) => absorbNotifySettings(recommendedBase, settings));
   function createSettingsAutoSaver(form, initial) {
     let base = { ...(initial || {}) };
+    const absorbNotify = (settings) => absorbNotifySettings(base, settings);
+    notifyBaseSync.add(absorbNotify);
     let saving = false, queued = false, debounceTimer = null, statusTimer = null;
-    const statusEl = () => $("#settings-save-state", form);
+    const statusEl = () => form.querySelector?.(".set-save-state") || $("#settings-save-state", form);
     const setStatus = (mode, text) => {
       const el = statusEl();
       if (!el) return;
@@ -1558,9 +1584,9 @@
         notify_lark: !!base.notify_lark,
         notify_webhook: String(base.notify_webhook || ""),
         always_notify: !!base.always_notify,
-        notify_level: form.notify_level.value,
-        paused: form.paused.checked,
-        ask_permissions: !form.bypass.checked,
+        notify_level: form.notify_level ? form.notify_level.value : (base.notify_level || "quiet"),
+        paused: form.paused ? form.paused.checked : !!base.paused,
+        ask_permissions: form.bypass ? !form.bypass.checked : !!base.ask_permissions,
       };
       if (ovRes.value) out.engine_overrides = ovRes.value;
       else delete out.engine_overrides;
@@ -1569,25 +1595,38 @@
     let lastSent = JSON.stringify(collect());
 
     async function run() {
-      if (!form.isConnected) return;
+      if (!form.isConnected) { notifyBaseSync.delete(absorbNotify); return; }
       if (!readEngineOverridesFromForm(form, base.engine_overrides).valid) return;
       const payload = collect();
       const sig = JSON.stringify(payload);
       if (sig === lastSent) return;
       if (saving) { queued = true; return; }
+      const prevSnap = { ...base };
       saving = true;
       setStatus("saving", tx("common.saving", "保存中…"));
       try {
         const res = await api("/api/super/settings", { body: { settings: payload } });
+        const routerChanged = payload.router_kind !== prevSnap.router_kind
+          || payload.router_model !== prevSnap.router_model
+          || payload.router_effort !== prevSnap.router_effort
+          || payload.ask_permissions !== prevSnap.ask_permissions
+          || JSON.stringify(payload.router_args || []) !== JSON.stringify(prevSnap.router_args || []);
         if (res?.settings) {
           base = { ...base, ...res.settings };
           if (!res.settings.engine_overrides) delete base.engine_overrides;
+          // Keep every other live base (and latestSettingsBase) in step with what the
+          // server now holds, so a sibling panel cannot write this save back out.
+          noteSettingsSaved(res.settings);
           recommendedBase = { ...(recommendedBase || {}), ...res.settings };
           const merged = cacheSettingsData(res, true);
           if (autoCache.timers) autoCache.timers.routines = recommendedRoutinesFrom(res.settings);
           const ab = $("#auto-body");
           if (ab && view === "auto" && autoTab === "settings" && ab._renderedTab === "settings") {
             ab._settingsSig = computeSettingsSig(merged);
+          }
+          const pb = $("#prefs-body");
+          if (pb && view === "prefs") {
+            pb._prefsSettingsSig = computeSettingsSig(merged);
           }
           chpCancelSettingsRefresh();
           chpSyncSettingsBase(res.settings, sup.router);
@@ -1598,11 +1637,15 @@
         chpPendingModelName = "";
         renderTarget(true);
         setStatus("saved", tx("common.savedCheck", "✓ 已保存"));
-        // Refresh router.pending immediately so the amber restart bar reflects changes right away.
+        if (routerChanged && sup.router?.alive) {
+          toast(tx("set.savedAutoHandover", "配置已保存，本轮空闲后自动无感生效"));
+        }
+        // Refresh router state immediately so subtle header status reflects pending auto-handover.
         api("/api/super").then((d) => {
           sup = normSup(d);
           chpHandleLiveRouter(sup.router);
           renderSide();
+          renderCollieHead();
           renderRouterPendingBars();
           if (view === "collie") renderSuper();
         }).catch(() => {});
@@ -1862,7 +1905,7 @@
       </section>`;
   }
 
-  function settingsHTML(r) {
+  function settingsCoreSectionsHTML(r) {
     const s = r.settings;
     latestSettingsBase = s;
     const routerKindOpts = (v) => settingsRouterKindOptsHTML(v);
@@ -1877,10 +1920,8 @@
     const localMs = (state.machines || []).filter((m) => !m.hub);
     const many = localMs.length > 1;
     const cwdDisp = tildeForMachine(s.worker_cwd, s.worker_machine || "");
-    return `<form class="settings" id="settings-form">
-      <div class="router-pending-bar" id="settings-pending-bar" hidden></div>
-      <span class="set-save-state" id="settings-save-state" role="status" aria-live="polite" hidden></span>
-
+    return {
+      routerAndWorker: `
       <section class="card set-sec">
         <header>
           <div class="set-head-row">
@@ -1931,26 +1972,51 @@
             <button type="button" class="btn small" data-act="mem-import">${esc(tx("set.memImport", "导入记忆"))}</button>
           </div>
         </div>
-      </section>
-
+      </section>`,
+      notify: `
       <section class="card set-sec">
         <header><h4>${esc(tx("set.notifyTitle", "通知"))}</h4></header>
         <div class="set-grid">
           <label>${esc(tx("set.notifyWhenLabel", "什么时候推送"))}<select name="notify_level" data-pick="compact" data-title="${esc(tx("set.notifyWhenLabel", "什么时候推送"))}"><option value="quiet" ${s.notify_level === "quiet" ? "selected" : ""} data-sub="${esc(tx("set.notifyQuietSub", "卡住、要你确认、出错"))}">${esc(tx("set.notifyQuiet", "只在需要你时"))}</option><option value="normal" ${s.notify_level === "normal" ? "selected" : ""} data-sub="${esc(tx("set.notifyNormalSub", "外加 Collie 的回复，比如做完事的汇报"))}">${esc(tx("set.notifyNormal", "也推送 Collie 的回复"))}</option></select><small>${esc(tx("set.notifyWhenHelp", "你正开着 Collie 的网页时不推"))}</small></label>
         </div>
-        <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 外部接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
-      </section>
-
+        <p class="int-set-note set-notify-channels">${tx("set.notifyChannelsNoteHtml", '飞书 / Webhook 推送渠道统一在 <button type="button" data-go-tab="integrations" data-go-adv="1">自动化 → 接入</button> 的「自定义通知与本地脚本（高级）」中管理。')}</p>
+      </section>`,
+      other: `
       <section class="card set-sec">
         <header><h4>${esc(tx("set.otherTitle", "其他"))}</h4></header>
         <div class="set-grid">
           <label>${esc(tx("set.replyChars", "聊天回复长度"))}<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small></label>
           <label>${esc(tx("set.stallMins", "多久没进展算卡住"))}<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small></label>
         </div>
-        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（重启 Collie、新派 agent 生效）"))}</label>
+        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（新会话与新派 agent 生效）"))}</label>
         <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> ${esc(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"))}</label>
-      </section>
-      <p class="panel-intro">${tx("set.localPrefsHintHtml", '本机界面语言、主题与外观在 <a href="#/prefs">偏好设置</a>。')}</p>
+      </section>`,
+    };
+  }
+  function settingsCollieHTML(r) {
+    const parts = settingsCoreSectionsHTML(r);
+    return `<form class="settings" id="prefs-settings-form">
+      <span class="set-save-state" role="status" aria-live="polite" hidden></span>
+      ${parts.routerAndWorker}
+      ${parts.other}
+      <details class="card set-sec prefs-maint-card">
+        <summary>${esc(tx("collie.head.maintFold", "排障与维护"))}</summary>
+        <div class="prefs-maint-acts">
+          <button type="button" class="btn small" data-act="router-open">${esc(tx("collie.menuRouterTerm", "查看 Collie 的终端"))}</button>
+          <button type="button" class="btn small" data-act="router-restart">${esc(tx("collie.menuRestart", "重启 Collie"))}</button>
+          <button type="button" class="btn small" data-act="quota">${esc(tx("collie.menuQuota", "订阅额度"))}</button>
+        </div>
+      </details>
+    </form>`;
+  }
+  function settingsHTML(r) {
+    const parts = settingsCoreSectionsHTML(r);
+    return `<form class="settings" id="settings-form">
+      <span class="set-save-state" id="settings-save-state" role="status" aria-live="polite" hidden></span>
+      ${parts.routerAndWorker}
+      ${parts.notify}
+      ${parts.other}
+      <p class="panel-intro">${tx("set.localPrefsHintHtml", '界面语言、主题、通知渠道与设备连接已统一收进 <a href="#/prefs">设置</a>。')}</p>
     </form>`;
   }
 
@@ -2195,6 +2261,7 @@
         const cur = await fetchSettingsCached();
         const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_webhook: url } } });
         cacheSettingsData(res, true);
+        noteSettingsSaved(res?.settings);
         toast(url ? tx("int.advWebhookSaved", "已保存通用单向推送地址") : tx("int.advWebhookCleared", "已清空通用单向推送地址"));
         loadAuto();
       } catch (err) { toast(err.message, "attn"); }
@@ -2218,6 +2285,7 @@
         const cur = await fetchSettingsCached();
         const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, notify_lark: next } } });
         cacheSettingsData(res, true);
+        noteSettingsSaved(res?.settings);
         toast(next ? tx("int.advLarkOn", "已开启本机 lark-cli 兜底提醒") : tx("int.advLarkOff", "已关闭本机 lark-cli 兜底提醒"));
         await loadAuto();
       } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }
@@ -2230,6 +2298,7 @@
         const cur = await fetchSettingsCached();
         const res = await api("/api/super/settings", { body: { settings: { ...cur.settings, always_notify: next } } });
         cacheSettingsData(res, true);
+        noteSettingsSaved(res?.settings);
         toast(next ? tx("int.advAlwaysOn", "已开启始终推送") : tx("int.advAlwaysOff", "已关闭始终推送"));
         await loadAuto();
       } catch (err) { gmSw(t, !next, 0); toast(err.message, "attn"); }

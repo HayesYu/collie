@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -123,6 +124,15 @@ type IntegrationDescriptor interface {
 // local CLI login state or suggested repositories) without mutating state.
 type IntegrationProber interface {
 	ProbeView(ctx context.Context, cfg IntegrationConfig) (map[string]any, error)
+}
+
+// AuthHalfOpenProber is optionally implemented by integrations whose auth
+// depends on external host state (such as a local CLI login session or OS
+// keychain). When ErrAuthFailed trips the circuit breaker, IntegrationManager
+// keeps the integration in HealthError and performs slow periodic half-open
+// probes so re-logging in or unlocking the keychain auto-recovers.
+type AuthHalfOpenProber interface {
+	SupportsAuthHalfOpen(cfg IntegrationConfig) bool
 }
 
 // ForgeProvider defines the Phase 2 pluggable code-hosting data source contract.
@@ -350,16 +360,19 @@ type IntegrationManager struct {
 	stopCh  chan struct{}
 
 	// Tunables (overridden in tests for fast deterministic runs).
-	backoffSchedule []time.Duration
-	backoffJitter   float64
-	stableReset     time.Duration
-	eventRatePerMin float64
-	eventBurst      float64
-	humanRatePerSec float64
-	humanBurst      float64
-	foldWindow      time.Duration
-	nowFn           func() time.Time
+	backoffSchedule      []time.Duration
+	backoffJitter        float64
+	stableReset          time.Duration
+	authHalfOpenInterval time.Duration
+	eventRatePerMin      float64
+	eventBurst           float64
+	humanRatePerSec      float64
+	humanBurst           float64
+	foldWindow           time.Duration
+	nowFn                func() time.Time
 }
+
+const defaultAuthHalfOpenInterval = 5 * time.Minute
 
 var defaultBackoffSchedule = []time.Duration{
 	2 * time.Second,
@@ -372,21 +385,22 @@ var defaultBackoffSchedule = []time.Duration{
 
 func newIntegrationManager(sp *Super, db *sql.DB, secrets *SecretStore) *IntegrationManager {
 	return &IntegrationManager{
-		sp:              sp,
-		db:              db,
-		secrets:         secrets,
-		items:           map[string]*managedIntegration{},
-		records:         map[string]IntegrationRecord{},
-		buckets:         map[string]*tokenBucket{},
-		backoffSchedule: defaultBackoffSchedule,
-		backoffJitter:   0.25,
-		stableReset:     2 * time.Minute,
-		eventRatePerMin: 20,
-		eventBurst:      8,
-		humanRatePerSec: 2,
-		humanBurst:      4,
-		foldWindow:      time.Minute,
-		nowFn:           time.Now,
+		sp:                   sp,
+		db:                   db,
+		secrets:              secrets,
+		items:                map[string]*managedIntegration{},
+		records:              map[string]IntegrationRecord{},
+		buckets:              map[string]*tokenBucket{},
+		backoffSchedule:      defaultBackoffSchedule,
+		backoffJitter:        0.25,
+		stableReset:          2 * time.Minute,
+		authHalfOpenInterval: defaultAuthHalfOpenInterval,
+		eventRatePerMin:      20,
+		eventBurst:           8,
+		humanRatePerSec:      2,
+		humanBurst:           4,
+		foldWindow:           time.Minute,
+		nowFn:                time.Now,
 	}
 }
 
@@ -631,6 +645,50 @@ func (m *IntegrationManager) Reload(kind string) {
 	go m.runLoop(runCtx, done, item, cfg)
 }
 
+type halfOpenSink struct {
+	inner     *managerSink
+	recovered atomic.Bool
+}
+
+func (s *halfOpenSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
+	return s.inner.EmitHuman(ctx, ev)
+}
+
+func (s *halfOpenSink) EmitEvent(ctx context.Context, ev ExternalEvent) (bool, error) {
+	return s.inner.EmitEvent(ctx, ev)
+}
+
+func (s *halfOpenSink) ReportHealth(state HealthState, detail string) {
+	if !s.recovered.Load() {
+		if state == HealthConnecting {
+			// Keep steady HealthError during quiet half-open probes to avoid UI flicker.
+			return
+		}
+		if state == HealthConnected {
+			s.recovered.Store(true)
+			log.Printf("integration %s recovered from auth circuit-break", s.inner.kind)
+		}
+	}
+	s.inner.ReportHealth(state, detail)
+}
+
+func (m *IntegrationManager) supportsAuthHalfOpen(adapter Integration, cfg IntegrationConfig) bool {
+	if p, ok := adapter.(AuthHalfOpenProber); ok {
+		return p.SupportsAuthHalfOpen(cfg)
+	}
+	return false
+}
+
+func (m *IntegrationManager) effectiveAuthHalfOpenInterval() time.Duration {
+	m.mu.Lock()
+	d := m.authHalfOpenInterval
+	m.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return defaultAuthHalfOpenInterval
+}
+
 func (m *IntegrationManager) runLoop(ctx context.Context, done chan struct{}, item *managedIntegration, cfg IntegrationConfig) {
 	defer m.wg.Done()
 	defer close(done)
@@ -638,15 +696,27 @@ func (m *IntegrationManager) runLoop(ctx context.Context, done chan struct{}, it
 	kind := item.adapter.Kind()
 	sink := &managerSink{mgr: m, kind: kind}
 	attempt := 0
+	authCircuitBroken := false
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		startAt := m.now()
-		err := item.adapter.Run(ctx, cfg, sink)
+		var runSink EventSink = sink
+		var hoSink *halfOpenSink
+		if authCircuitBroken {
+			hoSink = &halfOpenSink{inner: sink}
+			runSink = hoSink
+		}
+		err := item.adapter.Run(ctx, cfg, runSink)
 		if ctx.Err() != nil {
 			return
+		}
+
+		if hoSink != nil && hoSink.recovered.Load() {
+			authCircuitBroken = false
+			attempt = 0
 		}
 
 		// Reset backoff if the adapter remained healthy for long enough.
@@ -656,33 +726,55 @@ func (m *IntegrationManager) runLoop(ctx context.Context, done chan struct{}, it
 
 		if err == nil {
 			// Clean return without context cancellation: reconnect after brief delay.
+			authCircuitBroken = false
 			attempt = 0
 			m.reportHealth(kind, HealthConnecting, "连接已断开，正在重连…")
 		} else if errors.Is(err, ErrAuthFailed) {
 			msg := m.redact(cleanAuthError(err))
+			alreadyBroken := authCircuitBroken
 			m.reportHealthError(kind, msg)
-			log.Printf("integration %s auth circuit-broken: %s", kind, msg)
-			return
+			if !m.supportsAuthHalfOpen(item.adapter, cfg) {
+				log.Printf("integration %s auth circuit-broken: %s", kind, msg)
+				return
+			}
+			authCircuitBroken = true
+			wait := m.effectiveAuthHalfOpenInterval()
+			if !alreadyBroken {
+				log.Printf("integration %s auth circuit-broken (half-open probe every %v): %s", kind, wait, msg)
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		} else {
+			authCircuitBroken = false
 			msg := m.redact(err.Error())
 			wait := m.nextBackoff(attempt)
 			attempt++
 			m.reportHealthTransient(kind, fmt.Sprintf("连接中断，%s 后重试：%s", formatShortWait(wait), clip(msg, 120)), msg)
 			log.Printf("integration %s error (retry in %v): %s", kind, wait, msg)
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(wait):
+			case <-timer.C:
 			}
 			continue
 		}
 
 		wait := m.nextBackoff(attempt)
 		attempt++
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 	}
 }
@@ -765,15 +857,21 @@ func (m *IntegrationManager) reportHealth(kind string, state HealthState, detail
 
 func (m *IntegrationManager) reportHealthError(kind, msg string) {
 	msg = m.redact(strings.TrimSpace(msg))
+	changed := false
 	m.mu.Lock()
 	item := m.items[kind]
 	if item != nil {
-		item.health.State = HealthError
-		item.health.Detail = msg
-		item.health.LastError = msg
+		if item.health.State != HealthError || item.health.Detail != msg || item.health.LastError != msg {
+			item.health.State = HealthError
+			item.health.Detail = msg
+			item.health.LastError = msg
+			changed = true
+		}
 	}
 	m.mu.Unlock()
-	m.notifyChanged()
+	if changed {
+		m.notifyChanged()
+	}
 }
 
 func (m *IntegrationManager) reportHealthTransient(kind, detail, lastErr string) {

@@ -44,10 +44,13 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 		css := read(filepath.Join(prefix, "app.css"))
 		app := read(filepath.Join(prefix, "app.js"))
 
-		// 1. HTML shell: lightweight #auto-tabs directly under #v-auto (no .auto-tabs-bar / #mem-reader-dialog).
+		// 1. HTML shell: lightweight #auto-tabs directly under #v-auto with 3 pure tabs (memory · timers · integrations).
 		contains(html, `<div class="tabs" id="auto-tabs">`, prefix+" keeps lightweight #auto-tabs directly under #v-auto")
-		for _, tab := range []string{"memory", "timers", "inbox", "integrations", "settings"} {
+		for _, tab := range []string{"memory", "timers", "integrations"} {
 			contains(html, `role="tab" data-tab="`+tab+`"`, prefix+" tab "+tab+" carries role=tab")
+		}
+		for _, removedTab := range []string{"inbox", "settings"} {
+			notContains(html, `role="tab" data-tab="`+removedTab+`"`, prefix+" automation tabs must omit "+removedTab)
 		}
 		notContains(html, `<div class="auto-tabs-bar">`, prefix+" must not wrap #auto-tabs in removed .auto-tabs-bar")
 		notContains(html, `id="auto-tab-inbox-cnt"`, prefix+" must not carry removed #auto-tab-inbox-cnt badge")

@@ -29,7 +29,12 @@
   function syncMdWorkerCache() {
     const next = currentMdWorkerState();
     let changed = null;
+    let added = null;
     for (const [k, v] of next) {
+      if (!mdWorkerState.has(k)) {
+        if (!added) added = new Set();
+        added.add(k);
+      }
       if (mdWorkerState.get(k) !== v) {
         if (!changed) changed = new Set();
         changed.add(k);
@@ -43,7 +48,6 @@
     }
     if (!changed) return;
     mdWorkerState = next;
-    if (!mdCacheWorkerKeys.size) return;
     for (const [cacheKey, cands] of [...mdCacheWorkerKeys.entries()]) {
       let hit = false;
       for (const name of changed) {
@@ -56,10 +60,59 @@
         mdCacheWorkerKeys.delete(cacheKey);
       }
     }
+    if (added && mdCache.size) {
+      for (const cacheKey of [...mdCache.keys()]) {
+        let hit = false;
+        for (const name of added) {
+          if (cacheKey.includes(name)) { hit = true; break; }
+        }
+        if (hit) {
+          mdCache.delete(cacheKey);
+          mdCacheImgKeys.delete(cacheKey);
+          mdCacheMathKeys.delete(cacheKey);
+          mdCacheWorkerKeys.delete(cacheKey);
+        }
+      }
+    }
+  }
+  const INLINE_WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+  let _bareWorkerNamesKey = "";
+  let _bareWorkerRe = null;
+  function getBareInlineWorkerRe() {
+    const names = [];
+    const seen = new Set();
+    const addName = (raw) => {
+      if (!raw || raw === ROUTER || raw.length < 2 || raw.length > 64 || seen.has(raw)) return;
+      if (!INLINE_WORKER_NAME_RE.test(raw)) return;
+      seen.add(raw);
+      names.push(raw);
+    };
+    for (const name of getWorkerLookup().byName.keys()) addName(name);
+    for (const [name, a] of getAgentByName()) {
+      if (a && a.is_agent && a.name !== ROUTER) addName(name);
+    }
+    if (!names.length) {
+      _bareWorkerNamesKey = "";
+      _bareWorkerRe = null;
+      return null;
+    }
+    names.sort((a, b) => (b.length - a.length) || (a < b ? -1 : a > b ? 1 : 0));
+    const key = names.join("\u001f");
+    if (key !== _bareWorkerNamesKey) {
+      _bareWorkerNamesKey = key;
+      const alt = names.map(escRegex).join("|");
+      _bareWorkerRe = new RegExp(`(^|[^A-Za-z0-9_\\-/.\\\\])(${alt})(?![A-Za-z0-9_\\-/\\\\]|\\.[A-Za-z0-9_])`, "g");
+    }
+    return _bareWorkerRe;
+  }
+  function renderInlineWorkerLink(wk, labelHtml) {
+    const href = wk.paneId ? `#/p/${encodeURIComponent(wk.paneId)}` : `#/w/${encodeURIComponent(wk.name)}`;
+    const tip = tx("worker.viewTaskTip", "查看任务：{name}", { name: wk.label && wk.label !== wk.name ? `${wk.label} (${wk.name})` : wk.name });
+    return `<a class="worker-link has-code-link" href="${href}" data-open-worker="${esc(wk.name)}" data-worker-status="${esc(wk.status || "idle")}" title="${esc(tip)}"><code class="code-link">${labelHtml}</code></a>`;
   }
   function resolveInlineWorker(raw) {
     if (!raw || raw === ROUTER || raw.length < 2 || raw.length > 64) return null;
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw)) return null;
+    if (!INLINE_WORKER_NAME_RE.test(raw)) return null;
     const w = getWorkerLookup().byName.get(raw) || null;
     if (w) return { name: raw, label: workerDisplayName(w), paneId: paneOf(raw) || (!w.ended ? w.pane_id || "" : ""), status: workerLinkStatus(w, null) };
     const a = getAgentByName().get(raw) || null;
@@ -3155,9 +3208,7 @@
                 }
                 const wk = resolveInlineWorker(raw);
                 if (wk) {
-                  const href = wk.paneId ? `#/p/${encodeURIComponent(wk.paneId)}` : `#/w/${encodeURIComponent(wk.name)}`;
-                  const tip = tx("worker.viewTaskTip", "查看任务：{name}", { name: wk.label && wk.label !== wk.name ? `${wk.label} (${wk.name})` : wk.name });
-                  scanned += keep(`<a class="worker-link has-code-link" href="${href}" data-open-worker="${esc(wk.name)}" data-worker-status="${esc(wk.status || "idle")}" title="${esc(tip)}"><code class="code-link">${c}</code></a>`);
+                  scanned += keep(renderInlineWorkerLink(wk, c));
                 } else {
                   scanned += keep(`<code>${c}</code>`);
                 }
@@ -3304,6 +3355,19 @@
           const ep = esc(resolved);
           const lineAttr = parsed.line ? ` data-line="${esc(parsed.line)}"` : "";
           return `${pre}${keep(`<a ${fileLinkAttrs(resolved, ep, ep)} data-raw-path="${esc(parsed.path)}"${lineAttr}>${rawP}</a>`)}`;
+        });
+      }
+      const bareWorkerRe = getBareInlineWorkerRe();
+      if (bareWorkerRe) {
+        bareWorkerRe.lastIndex = 0;
+        r = r.replace(bareWorkerRe, (full, pre, raw, offset, str) => {
+          const nextCh = str[offset + full.length] || "";
+          if (pre === "&" && nextCh === ";") return full;
+          if ((pre === "\u0001" || pre === "\u0000") && nextCh === pre && /^\d+$/.test(raw)) return full;
+          const wk = resolveInlineWorker(raw);
+          if (!wk) return full;
+          _mdCurWorkerCandidates?.add(wk.name);
+          return `${pre}${keep(renderInlineWorkerLink(wk, raw))}`;
         });
       }
       r = applyInlineStyle(r);

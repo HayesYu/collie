@@ -426,8 +426,8 @@ func TestRouterDocThinRoutingPositiveGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b) > 12500 {
-		t.Fatalf("ROUTER.md exceeded 12500 byte budget: %d", len(b))
+	if len(b) > 12700 {
+		t.Fatalf("ROUTER.md exceeded 12700 byte budget: %d", len(b))
 	}
 	doc := string(b)
 	for _, want := range []string{

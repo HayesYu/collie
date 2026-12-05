@@ -52,7 +52,7 @@ type workerGCCandidate struct {
 }
 
 var gcActiveFooterRe = regexp.MustCompile(
-	`(?i)(\b[1-9]\d*\s+(background\s+(task|shell|job|agent|subagent|timer)s?\b|task\(s\)|timer\(s\)|(tasks?|jobs?|shells?|agents?|subagents?|timers?)\s+running\b|running\b|active\s+timers?\b)` +
+	`(?i)(\b[1-9]\d*\s+(background\s+(task|shell|job|agent|subagent|timer)s?\b|task\(s\)|timer\(s\)|(tasks?|jobs?|shells?|agents?|subagents?|timers?|monitors?)\s+running\b|running\b|active\s+timers?\b)` +
 		`|\besc\s+to\s+(interrupt|cancel)\b|\bbackground\s+(task|shell|job|timer)s?\s+running\b|\btimer\s+(running|active|pending)\b|\bwaiting\s+for\s+(timer|background|subagent))`,
 )
 

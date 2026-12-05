@@ -1703,6 +1703,32 @@
         }
         return;
       }
+      if (act === "region-retry") {
+        if (btn.dataset.busy === "1") return;
+        btn.dataset.busy = "1";
+        btn.disabled = true;
+        const retryLabel = btn.querySelector(".ask-login-retry-label");
+        const retryIdleLabel = retryLabel ? retryLabel.textContent : "";
+        if (retryLabel) retryLabel.textContent = tx("collie.regionNotice.retryBusy", "正在重试…");
+        try {
+          await api("/api/super/router/restart", { method: "POST", body: {} });
+          toast(tx("collie.regionNotice.retryDone", "已触发重试，排队中的消息将重新投递"));
+          api("/api/super").then((d) => {
+            sup = normSup(d);
+            renderSide();
+            renderRouterPendingBars();
+            if (view === "collie") renderSuper();
+          }).catch(() => {});
+          const retryCard = btn.closest(".ask, .ask-card, .router-auth-note");
+          if (retryCard) retryCard.dataset.loginRetried = "1";
+        } catch (err) {
+          toast(err.message, "attn");
+          if (retryLabel) retryLabel.textContent = retryIdleLabel;
+          btn.dataset.busy = "";
+          btn.disabled = false;
+        }
+        return;
+      }
       if (act === "open-engine-pop") {
         onbOpenHeadPop();
         return;
@@ -1727,7 +1753,9 @@
         cacheSettingsData(res, true);
         toast(cur.paused ? tx("collie.resumedToast", "已恢复投递") : tx("collie.pausedToast", "已暂停投递"));
       }
-      if (act === "auto") location.hash = "#/auto?tab=settings";
+      if (act === "auto") location.hash = "#/prefs";
+      if (act === "open-prefs") location.hash = "#/prefs";
+      if (act === "open-mobile-connect") openMobileConnectSheet?.();
       if (act === "quota") window.__collieQuota?.open?.();
     } catch (err) { toast(err.message, "attn"); }
   });
@@ -2027,134 +2055,6 @@
       fadeMin: 200,
     },
   );
-
-  // ───────────────────────────── semantic "+" quick menu (#t21010)
-  const plusMenuEl = $("#plus-menu");
-  let plusMenuAnchor = null;
-  function plusMenuItems() {
-    return plusMenuEl ? [...plusMenuEl.querySelectorAll(".plus-item:not([hidden]):not(:disabled)")] : [];
-  }
-  function positionPlusMenu(anchor) {
-    if (!plusMenuEl || !anchor?.getBoundingClientRect) return;
-    const rect = anchor.getBoundingClientRect();
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
-    const mw = plusMenuEl.offsetWidth || 248;
-    const mh = plusMenuEl.offsetHeight || 168;
-    const isRail = anchor.id === "rail-new-btn";
-    let left = isRail ? (rect.right + 8) : rect.left;
-    let top = isRail ? rect.top : (rect.bottom + 6);
-    if (left + mw > vw - 10) left = Math.max(10, rect.right - mw);
-    if (left < 10) left = 10;
-    if (top + mh > vh - 10) top = Math.max(10, isRail ? (vh - mh - 10) : (rect.top - mh - 6));
-    plusMenuEl.style.left = Math.round(left) + "px";
-    plusMenuEl.style.top = Math.round(top) + "px";
-  }
-  function closePlusMenu(opts = {}) {
-    if (!plusMenuEl || !plusMenuEl.classList?.contains?.("is-open")) return;
-    const prevAnchor = plusMenuAnchor;
-    plusMenuEl.hidden = true;
-    plusMenuEl.classList.remove("is-open");
-    plusMenuAnchor = null;
-    for (const btn of [$("#new-btn"), $("#rail-new-btn")]) {
-      btn?.setAttribute?.("aria-expanded", "false");
-    }
-    if (opts.restoreFocus && prevAnchor?.focus) prevAnchor.focus();
-  }
-  function openPlusMenu(anchor, opts = {}) {
-    if (!plusMenuEl || !anchor) return;
-    closeAllColliePopovers?.();
-    plusMenuAnchor = anchor;
-    plusMenuEl.hidden = false;
-    plusMenuEl.classList.add("is-open");
-    positionPlusMenu(anchor);
-    for (const btn of [$("#new-btn"), $("#rail-new-btn")]) {
-      btn?.setAttribute?.("aria-expanded", btn === anchor ? "true" : "false");
-    }
-    if (opts.focusFirst) {
-      const first = plusMenuItems()[0];
-      first?.focus?.();
-    }
-  }
-  function togglePlusMenu(anchor, opts = {}) {
-    if (!plusMenuEl) { openLauncher(); return; }
-    if (plusMenuEl.classList?.contains?.("is-open") && plusMenuAnchor === anchor) {
-      closePlusMenu({ restoreFocus: !!opts.restoreFocus });
-    } else {
-      openPlusMenu(anchor, opts);
-    }
-  }
-  $("#new-btn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    togglePlusMenu(e.currentTarget, { focusFirst: e.detail === 0 });
-  });
-  for (const btn of [$("#new-btn"), $("#rail-new-btn")]) {
-    btn?.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        openPlusMenu(btn, { focusFirst: true });
-      }
-    });
-  }
-  plusMenuEl?.addEventListener("click", (e) => {
-    const item = e.target?.closest?.("[data-plus-act]");
-    if (!item) return;
-    e.preventDefault();
-    const act = item.dataset.plusAct;
-    closePlusMenu();
-    if (sideOverlayOpen) setSideOverlayOpen(false);
-    if (act === "collie") {
-      if (location.hash !== "#/collie") {
-        location.hash = "#/collie";
-        route();
-      } else {
-        if (view !== "collie") route();
-        if (narrow()) showMain();
-      }
-      setTimeout(() => $("#super-input")?.focus?.(), 0);
-    } else if (act === "agent") {
-      openLauncher({ mode: "agent" });
-    } else if (act === "shell") {
-      openLauncher({ mode: "shell" });
-    }
-  });
-  plusMenuEl?.addEventListener("keydown", (e) => {
-    const items = plusMenuItems();
-    if (!items.length) return;
-    const idx = items.indexOf(document.activeElement);
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      items[(idx + 1 + items.length) % items.length].focus();
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      items[(idx - 1 + items.length) % items.length].focus();
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      items[0].focus();
-    } else if (e.key === "End") {
-      e.preventDefault();
-      items[items.length - 1].focus();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      closePlusMenu({ restoreFocus: true });
-    } else if (e.key === "Tab") {
-      closePlusMenu();
-    }
-  });
-  document.addEventListener("pointerdown", (e) => {
-    if (!plusMenuEl || !plusMenuEl.classList?.contains?.("is-open")) return;
-    if (e.target?.closest?.("#plus-menu, #new-btn, #rail-new-btn")) return;
-    closePlusMenu();
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && plusMenuEl?.classList?.contains?.("is-open")) {
-      e.preventDefault();
-      e.stopImmediatePropagation?.();
-      closePlusMenu({ restoreFocus: true });
-    }
-  });
-  window.addEventListener("resize", () => { if (plusMenuEl?.classList?.contains?.("is-open")) closePlusMenu(); }, { passive: true });
   $("#kinds").addEventListener("change", (e) => {
     if (e.target && e.target.matches && e.target.matches("input[name=kind]")) {
       if (e.isTrusted) launchKindUserPicked = true;
@@ -3300,6 +3200,8 @@
     if (location.hash === "#/auto" || location.hash.startsWith("#/auto?") || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/auto")) {
       if (autoTab === "integrations") warmAutoIntegrations();
       else if (autoTab === "settings") fetchSettingsCached().catch(() => null);
+    } else if (location.hash === "#/prefs" || location.hash.startsWith("#/prefs?") || (!location.hash && !narrow() && store.get("last", "#/collie") === "#/prefs")) {
+      fetchSettingsCached().catch(() => null);
     }
     apiEtags.delete("super");
     apiEtags.delete("state");

@@ -571,7 +571,7 @@ func TestRouterBlockedAndWorkingOAuthCaughtWithoutEscLoop(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("blocked router on Select login method closes cleanly", func(t *testing.T) {
+	t.Run("blocked router on Select login method closes cleanly after re-scan confirm", func(t *testing.T) {
 		t.Parallel()
 		mock := newCLIAuthMockHerdr()
 		mock.panes["ws1:p1"] = &workerErrMockPane{
@@ -583,6 +583,20 @@ func TestRouterBlockedAndWorkingOAuthCaughtWithoutEscLoop(t *testing.T) {
 			screen: realAgyLoginSelectorScreen,
 		}
 		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
+
+		// First tick arms the re-scan confirmation window without killing immediately.
+		sp.tick(ctx)
+		sp.mu.Lock()
+		rErr1 := sp.routerErr
+		sp.mu.Unlock()
+		if rErr1 != nil {
+			t.Fatalf("first tick must arm re-scan confirmation before stopping, got routerErr=%+v", rErr1)
+		}
+
+		// Second tick after 3s confirms the persistent login wall and closes cleanly.
+		now = now.Add(3 * time.Second)
 		sp.tick(ctx)
 
 		sp.mu.Lock()
@@ -599,7 +613,7 @@ func TestRouterBlockedAndWorkingOAuthCaughtWithoutEscLoop(t *testing.T) {
 		}
 	})
 
-	t.Run("working router stuck on OAuth Signing in stops immediately without Esc loop", func(t *testing.T) {
+	t.Run("working router stuck on OAuth Signing in stops cleanly without Esc loop", func(t *testing.T) {
 		t.Parallel()
 		mock := newCLIAuthMockHerdr()
 		mock.panes["ws1:p1"] = &workerErrMockPane{
@@ -611,6 +625,13 @@ func TestRouterBlockedAndWorkingOAuthCaughtWithoutEscLoop(t *testing.T) {
 			screen: realAgyOAuthWaitScreen,
 		}
 		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
+
+		// First tick arms confirmation without pressing Esc or sending prompts.
+		sp.tick(ctx)
+		// Second tick after 3s confirms the persistent OAuth wait and stops cleanly.
+		now = now.Add(3 * time.Second)
 		sp.tick(ctx)
 
 		sp.mu.Lock()
@@ -729,7 +750,7 @@ func TestWorkerCLIAuthWallFailsCleanly(t *testing.T) {
 		}
 	})
 
-	t.Run("watchdog catches working worker stuck on agy OAuth wait immediately", func(t *testing.T) {
+	t.Run("watchdog catches working worker stuck on agy OAuth wait after re-scan confirm", func(t *testing.T) {
 		t.Parallel()
 		mock := newCLIAuthMockHerdr()
 		mock.panes["ws3:p1"] = &workerErrMockPane{
@@ -741,6 +762,8 @@ func TestWorkerCLIAuthWallFailsCleanly(t *testing.T) {
 			screen: realAgyOAuthWaitScreen,
 		}
 		_, sp := newCLIAuthTestSuper(t, mock, "antigravity")
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
 		w := &Worker{
 			Name:        "agy-1",
 			Kind:        "antigravity",
@@ -757,12 +780,315 @@ func TestWorkerCLIAuthWallFailsCleanly(t *testing.T) {
 			"agy-1": {Name: "agy-1", Pane: "ws3:p1", Kind: "agy", Status: "working"},
 		}
 		sp.watchdog(ctx, live, false, false)
+		sp.mu.Lock()
+		status1, ended1 := w.Status, w.Ended
+		sp.mu.Unlock()
+		if status1 != "working" || ended1 {
+			t.Fatalf("first watchdog tick should arm confirmation, got status=%q ended=%v", status1, ended1)
+		}
+
+		now = now.Add(3 * time.Second)
+		sp.watchdog(ctx, live, false, false)
 
 		sp.mu.Lock()
 		status, ended, lastErr := w.Status, w.Ended, w.LastError
 		sp.mu.Unlock()
 		if status != "error" || !ended || !strings.Contains(lastErr, "运行 agy") {
 			t.Fatalf("worker after OAuth watchdog = status=%q ended=%v err=%q", status, ended, lastErr)
+		}
+	})
+}
+
+func TestDetectCLIAuthWallHardeningAndAntiContagion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sanitized trigger text never echoes raw login banner and cannot self-trigger", func(t *testing.T) {
+		t.Parallel()
+		trig := formatWorkerCLIAuthTrigger("wk-agy", "antigravity", "Welcome to the Antigravity CLI. You are currently not signed in.")
+		if !strings.Contains(trig, "rule=login_banner") || !strings.Contains(trig, "kind=antigravity") || !strings.Contains(trig, "`agy`") {
+			t.Fatalf("sanitized trigger missing rule/kind/cmd: %q", trig)
+		}
+		if strings.Contains(trig, "Welcome to the Antigravity CLI") || strings.Contains(trig, "currently not signed in") || strings.Contains(trig, "(screen:") {
+			t.Fatalf("sanitized trigger must not leak raw banner text: %q", trig)
+		}
+		if wall, ok := detectCLIAuthWall(trig); ok {
+			t.Fatalf("sanitized trigger must never trip detectCLIAuthWall: %+v", wall)
+		}
+	})
+
+	t.Run("relayed trigger batch with wrapped raw banner does not false-trigger router", func(t *testing.T) {
+		t.Parallel()
+		relayScreen := strings.Join([]string{
+			"> [collie] 2 new events (batched)",
+			"",
+			"#t30095 · chat:main · worker · from wk-alpha · 13:39",
+			"  report from wk-alpha: all checks green.",
+			"",
+			"#t30099 · chat:main · worker · from wk-beta · 13:39",
+			"  worker wk-beta stopped because the underlying Antigravity CLI (agy) is not",
+			"  signed in or its login timed out on its machine (screen: Welcome to the",
+			"Antigravity CLI. You are currently not signed in.) (this is the CLI login, NOT",
+			"  Collie itself).",
+			"",
+			"Use `collie reply` only when the human needs a response (usually ≤180 chars for plain updates).",
+			"✻ Thinking… (2s · esc to interrupt)",
+		}, "\n")
+		if wall, ok := detectCLIAuthWall(relayScreen); ok {
+			t.Fatalf("relayed trigger screen false-positived: %+v", wall)
+		}
+		if wall, ok := detectCLIAuthWallEx(relayScreen, cliAuthDetectOptions{AnchorAfterRouterPrompt: true}); ok {
+			t.Fatalf("router-anchored relay screen false-positived: %+v", wall)
+		}
+		if msg := routerScreenError(relayScreen); msg != "" {
+			t.Fatalf("routerScreenError false-positived on relay screen: %q", msg)
+		}
+	})
+
+	t.Run("detector regex source, grep file:line output, and checkmark tool headers never trip", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name   string
+			screen string
+		}{
+			{
+				name: "rg output showing detector regex source",
+				screen: strings.Join([]string{
+					`internal/collie/cli_auth.go:105: ` + "`welcome\\s+to\\s+the\\s+antigravity\\s+cli\\.?\\s+you\\s+are\\s+currently\\s+not\\s+signed\\s+in|` +",
+					`internal/collie/cli_auth.go:143: cliAuthNotLoggedRe = regexp.MustCompile("(?i)\\b(?:not\\s+logged\\s+in|not\\s+signed\\s+in)\\b")`,
+					`internal/collie/cli_auth.go:329: "worker %s stopped ... /login"`,
+				}, "\n"),
+			},
+			{
+				name: "checkmark Bash header with wrapped alternation query",
+				screen: strings.Join([]string{
+					`✓ Bash: rg -n "Welcome to the Antigravity CLI|You are currently not signed`,
+					`in|Please run /login|尚未登录|detect_as" internal/collie/`,
+					`internal/collie/cli_auth.go:106: you are currently not signed in`,
+					`Welcome to the Antigravity CLI. You are currently not signed in.`,
+					`❯ `,
+				}, "\n"),
+			},
+			{
+				name: "checkmark Command header with wrapped output",
+				screen: strings.Join([]string{
+					`✓ Command: git show HEAD:internal/collie/cli_auth_test.go`,
+					`Select login method:`,
+					`> 1. Google OAuth`,
+					`❯ `,
+				}, "\n"),
+			},
+			{
+				name: "failed cross Bash header with wrapped login phrase",
+				screen: strings.Join([]string{
+					`✗ Bash: rg -n "Not logged in|Please run /login" internal/collie/`,
+					`Not logged in · Please run /login`,
+					`❯ `,
+				}, "\n"),
+			},
+			{
+				name: "Claude Bash tool call with hard-wrapped command and output",
+				screen: strings.Join([]string{
+					`⏺ Bash(rg -n "Welcome to the Antigravity CLI. You are currently`,
+					`not signed in." internal/collie/cli_auth_test.go)`,
+					`  ⎿  internal/collie/cli_auth_test.go:20: realAgyLoginSelectorScreen = Welcome to the Antigravity CLI.`,
+					`You are currently not signed in.`,
+					`❯ `,
+				}, "\n"),
+			},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if wall, ok := detectCLIAuthWall(tc.screen); ok {
+					t.Fatalf("%s false-positived: %+v", tc.name, wall)
+				}
+			})
+		}
+	})
+
+	t.Run("IgnoreSpans excludes wrapped delivered prompt while catching real wall after prompt", func(t *testing.T) {
+		t.Parallel()
+		delivered := "Please audit why Welcome to the Antigravity CLI. You are currently not signed in. happened in the relay path."
+		echoedOnly := strings.Join([]string{
+			"Please audit why Welcome to the Antigravity CLI. You are currently",
+			"not signed in. happened in the relay path.",
+			"✻ Thinking…",
+		}, "\n")
+		if wall, ok := detectCLIAuthWallEx(echoedOnly, cliAuthDetectOptions{IgnoreSpans: []string{delivered}}); ok {
+			t.Fatalf("echoed delivered prompt false-positived despite IgnoreSpans: %+v", wall)
+		}
+
+		// Real auth wall printed AFTER the delivered router prompt must still be detected.
+		routerWithRealWall := strings.Join([]string{
+			"[collie] 1 new event",
+			"#t42 · chat:main · chat · 14:00",
+			"  " + delivered,
+			"Use `collie reply` only when the human needs a response (usually ≤180 chars for plain updates).",
+			"⏺ Login reached its time limit · Please run /login",
+			"❯ ",
+		}, "\n")
+		wall, ok := detectCLIAuthWallEx(routerWithRealWall, cliAuthDetectOptions{
+			IgnoreSpans:             []string{delivered},
+			AnchorAfterRouterPrompt: true,
+		})
+		if !ok || wall.Rule != cliAuthRuleLoginTimeout {
+			t.Fatalf("real post-prompt auth wall missed: ok=%v wall=%+v", ok, wall)
+		}
+	})
+}
+
+func TestCLIAuthIntegrationRelaySourceSearchTransientAndDetectAs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("router screen showing relayed auth trigger never stops router", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		relayPrompt := "[collie] 1 new event\n\n#t30099 · chat:main · worker · from wk-agy · 13:39\n  " +
+			"worker wk-agy stopped (screen: Welcome to the Antigravity CLI. You are currently not signed in.)\n\n" +
+			"Use `collie reply` only when the human needs a response (usually ≤180 chars for plain updates)."
+		mock.panes["ws1:p1"] = &workerErrMockPane{
+			name:   routerName,
+			paneID: "ws1:p1",
+			wsID:   "ws1",
+			kind:   "claude",
+			status: "working",
+			screen: relayPrompt + "\n✻ Thinking…",
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "claude")
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
+		sp.mu.Lock()
+		sp.recordRouterPromptLocked(relayPrompt)
+		sp.mu.Unlock()
+
+		sp.tick(ctx)
+		now = now.Add(4 * time.Second)
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		rErr := sp.routerErr
+		sp.mu.Unlock()
+		mock.mu.Lock()
+		live := len(mock.panes)
+		mock.mu.Unlock()
+		if rErr != nil || live != 1 {
+			t.Fatalf("relay screen must never stop router: routerErr=%+v live=%d", rErr, live)
+		}
+	})
+
+	t.Run("working worker running source regex search via checkmark Bash is never killed", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws2:p1"] = &workerErrMockPane{
+			name:   "audit-wk",
+			paneID: "ws2:p1",
+			wsID:   "ws2",
+			kind:   "claude",
+			status: "working",
+			screen: strings.Join([]string{
+				`✓ Bash: rg -n "Welcome to the Antigravity CLI|You are currently not signed`,
+				`in|Please run /login" internal/collie/`,
+				`internal/collie/cli_auth.go:106: you\s+are\s+currently\s+not\s+signed\s+in`,
+				`Welcome to the Antigravity CLI. You are currently not signed in.`,
+			}, "\n"),
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "claude")
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
+		w := &Worker{Name: "audit-wk", Kind: "claude", Thread: mainThread, PaneID: "ws2:p1", WorkspaceID: "ws2", Status: "working"}
+		sp.mu.Lock()
+		sp.st.Workers[w.Name] = w
+		sp.mu.Unlock()
+
+		live := map[string]liveAgent{"audit-wk": {Name: "audit-wk", Pane: "ws2:p1", Kind: "claude", Status: "working"}}
+		sp.watchdog(ctx, live, false, false)
+		now = now.Add(4 * time.Second)
+		sp.watchdog(ctx, live, false, false)
+
+		sp.mu.Lock()
+		status, ended := w.Status, w.Ended
+		sp.mu.Unlock()
+		if status != "working" || ended {
+			t.Fatalf("worker running source search must stay alive: status=%q ended=%v", status, ended)
+		}
+	})
+
+	t.Run("transient auth-like screen cleared before re-scan window does not kill worker", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws3:p1"] = &workerErrMockPane{
+			name:   "wk-transient",
+			paneID: "ws3:p1",
+			wsID:   "ws3",
+			kind:   "claude",
+			status: "working",
+			screen: "Not logged in · Please run /login",
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "claude")
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
+		w := &Worker{Name: "wk-transient", Kind: "claude", Thread: mainThread, PaneID: "ws3:p1", WorkspaceID: "ws3", Status: "working"}
+		sp.mu.Lock()
+		sp.st.Workers[w.Name] = w
+		sp.mu.Unlock()
+
+		live := map[string]liveAgent{"wk-transient": {Name: "wk-transient", Pane: "ws3:p1", Kind: "claude", Status: "working"}}
+		// Tick 1 hits and arms confirmation.
+		sp.watchdog(ctx, live, false, false)
+		// Output scrolls off before 2.5s confirmation.
+		mock.mu.Lock()
+		mock.panes["ws3:p1"].screen = "⏺ Continuing work on unit tests...\n✻ Working…"
+		mock.mu.Unlock()
+		now = now.Add(3 * time.Second)
+		sp.watchdog(ctx, live, false, false)
+
+		sp.mu.Lock()
+		status, ended, pending := w.Status, w.Ended, len(sp.authWallPending)
+		sp.mu.Unlock()
+		if status != "working" || ended || pending != 0 {
+			t.Fatalf("transient hit must clear without killing: status=%q ended=%v pending=%d", status, ended, pending)
+		}
+	})
+
+	t.Run("standalone TUI plugin with detect_as=claude still detects real Claude login wall", func(t *testing.T) {
+		t.Parallel()
+		mock := newCLIAuthMockHerdr()
+		mock.panes["ws4:p1"] = &workerErrMockPane{
+			name:   routerName,
+			paneID: "ws4:p1",
+			wsID:   "ws4",
+			kind:   "claude", // live kind mapped from plugin detect_as="claude"
+			status: "blocked",
+			screen: realClaudeLoginSelectorScreen,
+		}
+		_, sp := newCLIAuthTestSuper(t, mock, "custom-claude-bridge")
+		// Install a local standalone TUI plugin declaring detect_as="claude".
+		plugDir := filepath.Join(sp.dir, "plugins", "custom-claude-bridge")
+		if err := os.MkdirAll(plugDir, 0o755); err != nil {
+			t.Fatalf("mkdir plugin: %v", err)
+		}
+		manifest := `{"id":"custom-claude-bridge","name":"Custom Claude Bridge","kind":"agent","agent":{"protocol":"tui","command":"claude","detect_as":"claude"}}`
+		if err := os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+			t.Fatalf("write plugin.json: %v", err)
+		}
+		now := time.Now()
+		sp.nowFn = func() time.Time { return now }
+
+		sp.tick(ctx)
+		now = now.Add(3 * time.Second)
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		rErr := sp.routerErr
+		entries := append([]*Entry(nil), sp.st.Entries...)
+		sp.mu.Unlock()
+		if rErr == nil || rErr.Code != "auth" || rErr.Reason != "not_signed_in" || rErr.Kind != "claude" || rErr.LoginCmd != "claude auth login" {
+			t.Fatalf("detect_as=claude real wall routerErr = %+v, want claude/claude auth login", rErr)
+		}
+		if len(entries) != 1 || !strings.Contains(entries[0].Text, "Claude Code CLI（claude）") {
+			t.Fatalf("detect_as=claude real wall notice = %+v", entries)
 		}
 	})
 }

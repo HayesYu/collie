@@ -224,6 +224,7 @@
     if (e.client_msg_id) out.client_msg_id = String(e.client_msg_id);
     if (typeof e.claps === "number" && e.claps > 0) out.claps = e.claps;
     if (e.downvoted) out.downvoted = true;
+    if (e.silent_ack) out.silent_ack = true;
     if (typeof e.source_label === "string" && e.source_label.trim()) {
       out.source_label = clipChars(e.source_label.trim(), 80);
     }

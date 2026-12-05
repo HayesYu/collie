@@ -917,14 +917,12 @@ for (const [idx, [label, engineKind, logPayload, wantCls, wantCopy]] of [
 
   // In-place patching: todo update 第1/3步 -> 第2/3步 -> cleared (no todo) & glyph update cleanly patch DOM
   const li = makeEl("li", "LI");
-  li.classList.add("item-wrap");
   const aEl = makeEl("a", "A");
   const glyphEl = makeEl("glyph", "SPAN");
   const nameEl = makeEl("name", "DIV");
   const nmEl = makeEl("nm", "SPAN");
   const subEl = makeEl("sub", "DIV");
   const dotEl = makeEl("dot", "SPAN");
-  const closeBtn = makeEl("close-btn", "BUTTON");
   nameEl._qs[".nm"] = nmEl;
   nameEl._qs[".item-st-badge"] = null;
   aEl._qs[".glyph"] = glyphEl;
@@ -933,7 +931,7 @@ for (const [idx, [label, engineKind, logPayload, wantCls, wantCopy]] of [
   aEl._qs[".dot"] = dotEl;
   li._qs["a.item"] = aEl;
   li._qs[".item-th-btn"] = null;
-  li._qs[".item-close-btn"] = closeBtn;
+  li._qs[".item-close-btn"] = null;
   const origQuery = li.querySelector.bind(li);
   li.querySelector = (sel) => (sel in li._qs ? li._qs[sel] : origQuery(sel));
   const origAQuery = aEl.querySelector.bind(aEl);

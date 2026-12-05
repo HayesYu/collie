@@ -55,11 +55,70 @@ func (sp *Super) bypassBlockedGrace() time.Duration {
 func (sp *Super) clearWorkerBlockedLocked(name string) {
 	delete(sp.workerBlockedAt, name)
 	delete(sp.workerBlockedSurfaced, name)
+	delete(sp.workerBlockedActivity, name)
+}
+
+// workerBlockedSinceLocked returns the timestamp from which a blocked worker's
+// bypass grace window is measured: the latest observed terminal activity time
+// when a screen baseline exists, falling back fail-open to first-seen blocked
+// time when pane.read has not succeeded.
+func (sp *Super) workerBlockedSinceLocked(name string) time.Time {
+	if act, ok := sp.workerBlockedActivity[name]; ok && !act.lastActiveAt.IsZero() {
+		return act.lastActiveAt
+	}
+	return sp.workerBlockedAt[name]
+}
+
+// observeWorkerBlockedScreenLocked records the terminal revision & progress
+// hash while a worker reports "blocked". Whenever the revision advances or the
+// non-numeric screen progress hash changes, lastActiveAt refreshes to now so an
+// async question widget rendered alongside active tool execution does not
+// falsely escalate to a human confirmation card.
+func (sp *Super) observeWorkerBlockedScreenLocked(name, paneID string, res ReadResult, now time.Time) {
+	if sp == nil || name == "" {
+		return
+	}
+	if sp.workerBlockedAt == nil {
+		sp.workerBlockedAt = map[string]time.Time{}
+	}
+	if sp.workerBlockedAt[name].IsZero() {
+		sp.workerBlockedAt[name] = now
+	}
+	if sp.workerBlockedActivity == nil {
+		sp.workerBlockedActivity = map[string]workerBlockedActivity{}
+	}
+	h := progressHash(res.Text)
+	prev, ok := sp.workerBlockedActivity[name]
+	if !ok || prev.paneID != paneID {
+		initAt := sp.workerBlockedAt[name]
+		if initAt.IsZero() {
+			initAt = now
+		}
+		sp.workerBlockedActivity[name] = workerBlockedActivity{
+			paneID:       paneID,
+			revision:     res.Revision,
+			hash:         h,
+			lastActiveAt: initAt,
+		}
+		return
+	}
+	if (res.Revision > 0 && res.Revision > prev.revision) || h != prev.hash {
+		prev.revision = res.Revision
+		prev.hash = h
+		prev.lastActiveAt = now
+		sp.workerBlockedActivity[name] = prev
+		return
+	}
+	if res.Revision > 0 && res.Revision < prev.revision {
+		prev.revision = res.Revision
+		sp.workerBlockedActivity[name] = prev
+	}
 }
 
 // markWorkerBlockedLocked records a worker's active blocked dialog timestamp
 // and returns true once when it should surface to the human (immediately when
-// AskPermissions is enabled, or after bypassBlockedGrace in bypass mode).
+// AskPermissions is enabled, or after bypassBlockedGrace of screen stillness in
+// bypass mode).
 func (sp *Super) markWorkerBlockedLocked(name string, now time.Time, askPermissions bool) bool {
 	if sp.workerBlockedAt == nil {
 		sp.workerBlockedAt = map[string]time.Time{}
@@ -73,7 +132,11 @@ func (sp *Super) markWorkerBlockedLocked(name string, now time.Time, askPermissi
 	if sp.workerBlockedSurfaced[name] {
 		return false
 	}
-	if askPermissions || now.Sub(sp.workerBlockedAt[name]) >= sp.bypassBlockedGrace() {
+	ref := sp.workerBlockedSinceLocked(name)
+	if ref.IsZero() {
+		ref = now
+	}
+	if askPermissions || now.Sub(ref) >= sp.bypassBlockedGrace() {
 		sp.workerBlockedSurfaced[name] = true
 		return true
 	}
@@ -106,7 +169,7 @@ func (sp *Super) workerBlockedSilencedSetLocked(now time.Time) (map[string]bool,
 		if sp.workerBlockedSurfaced[w.Name] {
 			continue
 		}
-		if at := sp.workerBlockedAt[w.Name]; !at.IsZero() && now.Sub(at) >= grace {
+		if at := sp.workerBlockedSinceLocked(w.Name); !at.IsZero() && now.Sub(at) >= grace {
 			continue
 		}
 		if byPane == nil {
@@ -328,10 +391,14 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 	summary, foundNew, newTurnID, newAssistantAt := sp.lastAssistantWithBaseline(ctx, w, base, !blocked && !errorOnly)
 	if blocked {
 		var screenText string
+		var readRes ReadResult
+		var readOK bool
 		if w.PaneID != "" && sp.s != nil && sp.s.herdr != nil {
 			if res, err := sp.s.herdr.Read(ctx, w.PaneID, "detection", "text", 0); err == nil {
+				readRes = res
+				readOK = true
 				screenText = res.Text
-				if wall, ok := detectCLIAuthWall(screenText); ok {
+				if wall, ok := detectCLIAuthWallEx(screenText, sp.workerAuthDetectOptions(w)); ok {
 					sp.failWorkerCLIAuthWall(ctx, w, wall)
 					return
 				}
@@ -349,8 +416,12 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 		}
 		delete(sp.workerBgCheckAt, w.Name)
 		delete(sp.workerPendingAck, w.Name)
+		now := sp.now()
+		if readOK {
+			sp.observeWorkerBlockedScreenLocked(w.Name, w.PaneID, readRes, now)
+		}
 		askNow := sp.st.Settings.AskPermissions
-		surfaceNow := sp.markWorkerBlockedLocked(w.Name, time.Now(), askNow)
+		surfaceNow := sp.markWorkerBlockedLocked(w.Name, now, askNow)
 		note := "the human also sees it as a card in chat"
 		if !askNow && !surfaceNow {
 			note = fmt.Sprintf("bypass mode: routed to you silently first — handle routine prompts via `%s answer %s <choice>` so the human is not interrupted; if unresolved after %ds it will surface as a card", sp.cliBin(), w.Name, int(sp.bypassBlockedGrace().Seconds()))
@@ -391,8 +462,11 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool, set
 		delete(sp.workerBgCheckAt, w.Name)
 		delete(sp.workerPendingAck, w.Name)
 		// Its agent stopped on a model API error (outage, rate limit, auth,
-		// quota, invalid model...): the turn ended, the work did not.
+		// quota, region drift, invalid model...): the turn ended, the work did not.
 		waits := sp.retryWaits()
+		if errInfo.Region {
+			waits = sp.regionRetryWaits()
+		}
 		if errInfo.Retryable && !sp.st.Settings.Paused && w.RetryCount < len(waits) {
 			wait := waits[w.RetryCount]
 			w.RetryCount++
@@ -788,7 +862,7 @@ func (sp *Super) verifyWorkerPendingAck(ctx context.Context, w *Worker, ack pend
 	if err != nil {
 		return
 	}
-	if wall, ok := detectCLIAuthWall(rr.Text); ok {
+	if wall, ok := detectCLIAuthWallEx(rr.Text, sp.workerAuthDetectOptions(w, ack.prompt)); ok {
 		sp.failWorkerCLIAuthWall(ctx, w, wall)
 		return
 	}

@@ -53,14 +53,14 @@ assert.ok(!footBlock[1].includes('id="nav-auto"'), "expanded side-foot must not 
 const footIds = [...footBlock[1].matchAll(/id="nav-(devices|peers|prefs)"/g)].map((m) => m[1]);
 assert.deepEqual(footIds, ["devices", "peers", "prefs"], "expanded footer order must be left devices status + right peers, prefs");
 const railTopIds = [...railTopBlock[1].matchAll(/id="(side-expand-btn|rail-collie|rail-new-btn|rail-auto)"/g)].map((m) => m[1]);
-assert.deepEqual(railTopIds, ["side-expand-btn", "rail-collie", "rail-new-btn", "rail-auto"], "54px rail top nav order must be expand toggle, main chat, new, automation");
+assert.deepEqual(railTopIds, ["side-expand-btn", "rail-collie", "rail-auto"], "54px rail top nav order must be expand toggle, main chat, automation (no global +)");
 assert.ok(railTopBlock[1].includes('id="rail-collie" href="#/collie"') && railTopBlock[1].includes('id="rail-collie-dot"'), "54px rail #rail-collie links to #/collie and carries unread dot");
 const railFootIds = [...railFootBlock[1].matchAll(/id="rail-(devices|peers|prefs)"/g)].map((m) => m[1]);
 assert.deepEqual(railFootIds, ["devices", "peers", "prefs"], "54px rail footer order must be devices, peers, prefs");
 assert.match(cssSrc, /\.sr-conn-dot\s*\{[\s\S]*?position:\s*absolute;\s*right:\s*6px;\s*bottom:\s*6px;[\s\S]*?width:\s*6px;\s*height:\s*6px;[\s\S]*?box-shadow:\s*0 0 0 1\.5px var\(--bg-2\);/, "rail device online dot must be a 6px bottom-right cutout micro-badge");
 assert.ok(!appSrc.includes('$("#conn").className ='), "connect() must never overwrite #conn className and strip positioning classes");
 assert.match(cssSrc, /\.notepane\s*\{[\s\S]*?left:\s*auto;\s*right:\s*var\(--notes-right/, ".notepane must anchor from right via viewport-only --notes-right");
-assert.match(cssSrc, /#v-collie\.has-notes #crew\s*\{[\s\S]*?margin-right:\s*calc\(var\(--notes-right\) \+ var\(--notes-w\) \+ 16px\);/, "#crew must stop clear of #notes-pane on >=1360px");
+assert.ok(cssSrc.includes("#crew { display: none !important; }"), "duplicate top #crew strip is permanently hidden");
 
 // 1d) Smooth GPU drawer narrow glide + containment + graceful notebook handoff (#t12980, #t13038)
 assert.ok(cssSrc.includes(".app.has-drawer.is-drawer-narrowing"), "narrowing drawer from wide to default width must use GPU staging class");
@@ -88,7 +88,7 @@ assert.ok(!cssSrc.includes("is-scroll-paused") && !appSrc.includes("is-scroll-pa
 assert.ok(cssSrc.includes("html.is-bg .dot::after") && appSrc.includes('root.classList.toggle("is-bg", bg)'), "background-tab animation pause stays intact");
 
 // 1j) Ctrl-C interrupt buttons require 3s double-click confirmation (#t13368)
-assert.ok(htmlSrc.includes('id="wd-interrupt"') && htmlSrc.includes('class="sd-arm-lbl"'), "#wd-interrupt must include armed confirmation label");
+assert.ok(htmlSrc.includes('id="wd-mp-interrupt"') && htmlSrc.includes('id="wd-mp-interrupt-label"'), "#wd-mp-interrupt must include armed confirmation label inside worker drawer More menu");
 assert.ok(cssSrc.includes(".sd-act-btn.is-stop.is-armed") && cssSrc.includes(".menu button.is-armed"), "armed red danger styles must exist for both drawer and terminal menu interrupt buttons");
 assert.ok(appSrc.includes("const INTERRUPT_ARM_MS = 3000;") && appSrc.includes("function triggerArmedInterrupt("), "3s double-click interrupt confirmation controller must exist");
 
@@ -596,40 +596,38 @@ assert.equal(getEl("#open-notes-btn").tabIndex, 0);
   stepRaf(260);
   assert.equal(getEl("#notes-pane").style.getPropertyValue("--collie-top-h"), "60px", "expanding sidebar must keep --collie-top-h fixed at 60px (dy=0)");
 
-  // 2l) Ctrl-C interrupt 3s double-click confirmation for #wd-interrupt and #more-menu [data-act="interrupt"] (#t13368)
+  // 2l) Ctrl-C interrupt 3s double-click confirmation for #wd-mp-interrupt and #more-menu [data-act="interrupt"] (#t13368)
   const keyCalls = () => fetchCalls.filter((c) => c.url.includes("/keys"));
-  const wdInt = getEl("#wd-interrupt");
-  wdInt.title = "发送 Ctrl-C 中断当前执行";
-  wdInt.setAttribute("aria-label", "中断当前执行");
+  const wdInt = getEl("#wd-mp-interrupt");
+  const wdIntLbl = getEl("#wd-mp-interrupt-label");
+  wdIntLbl.textContent = "中断当前执行 (Ctrl-C)";
   T.openWorkerDrawer({ worker: "fix-alpha", immediate: true });
   fetchCalls.length = 0;
 
   // First click arms only — zero keys sent
   wdInt.dispatch("click");
-  assert.equal(keyCalls().length, 0, "first click on #wd-interrupt must NOT send ctrl+c");
+  assert.equal(keyCalls().length, 0, "first click on #wd-mp-interrupt must NOT send ctrl+c");
   assert.equal(wdInt.classList.contains("is-armed"), true, "first click enters armed highlight state");
-  assert.equal(wdInt.title, "再点一次确认中断");
-  assert.equal(wdInt.getAttribute("aria-label"), "再点一次确认中断");
+  assert.equal(wdIntLbl.textContent, "再点一次确认中断");
 
   // Wait > 3s -> auto-disarms with zero keys sent
   advanceTimers(3100);
-  assert.equal(wdInt.classList.contains("is-armed"), false, "3s timeout auto-disarms #wd-interrupt");
-  assert.equal(wdInt.title, "发送 Ctrl-C 中断当前执行");
-  assert.equal(wdInt.getAttribute("aria-label"), "中断当前执行");
+  assert.equal(wdInt.classList.contains("is-armed"), false, "3s timeout auto-disarms #wd-mp-interrupt");
+  assert.equal(wdIntLbl.textContent, "中断当前执行 (Ctrl-C)");
   assert.equal(keyCalls().length, 0, "timeout must not send ctrl+c");
 
   // Arm then switch worker -> auto-disarms with zero keys sent
   wdInt.dispatch("click");
   assert.equal(wdInt.classList.contains("is-armed"), true);
   T.openWorkerDrawer({ worker: "fix-beta", immediate: true });
-  assert.equal(wdInt.classList.contains("is-armed"), false, "switching worker must auto-disarm #wd-interrupt");
+  assert.equal(wdInt.classList.contains("is-armed"), false, "switching worker must auto-disarm #wd-mp-interrupt");
   assert.equal(keyCalls().length, 0);
 
   // Arm then close drawer -> auto-disarms with zero keys sent
   wdInt.dispatch("click");
   assert.equal(wdInt.classList.contains("is-armed"), true);
   T.closeWorkerDrawer({ immediate: true });
-  assert.equal(wdInt.classList.contains("is-armed"), false, "closing worker drawer must auto-disarm #wd-interrupt");
+  assert.equal(wdInt.classList.contains("is-armed"), false, "closing worker drawer must auto-disarm #wd-mp-interrupt");
   assert.equal(keyCalls().length, 0);
 
   // Re-open worker, click twice within 3s -> sends ["ctrl+c"] and disarms cleanly
@@ -640,8 +638,8 @@ assert.equal(getEl("#open-notes-btn").tabIndex, 0);
   advanceTimers(1200);
   wdInt.dispatch("click");
   for (let i = 0; i < 8; i++) await Promise.resolve();
-  assert.equal(wdInt.classList.contains("is-armed"), false, "second click disarms #wd-interrupt");
-  assert.equal(wdInt.title, "发送 Ctrl-C 中断当前执行");
+  assert.equal(wdInt.classList.contains("is-armed"), false, "second click disarms #wd-mp-interrupt");
+  assert.equal(wdIntLbl.textContent, "中断当前执行 (Ctrl-C)");
   assert.equal(keyCalls().length, 1, "second click within 3s sends ctrl+c");
   assert.ok(keyCalls()[0].url.includes("/api/panes/p-w1/keys") && keyCalls()[0].body.includes('"ctrl+c"'));
   T.closeWorkerDrawer({ immediate: true });

@@ -515,7 +515,7 @@ func (sp *Super) recoverActiveDream(ctx context.Context) {
 	sp.activeDreamPending = false
 	if closed > 0 {
 		sp.routerLaunchAt = time.Time{}
-		sp.addEntryLocked("event", mainThread, "Hub 重启后已自动清理上次未完成的整理记忆工作区", "", "info")
+		sp.addSilentEntryLocked("event", mainThread, "Hub 重启后已自动清理上次未完成的整理记忆工作区", "", "info")
 	}
 	sp.mu.Unlock()
 	log.Printf("dream: recovered active_dream marker after hub restart (closed=%d, reason=%s)", closed, marker.Reason)
@@ -641,7 +641,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 	}
 	var entry *Entry
 	if reason != "nightly" {
-		entry = sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", "", "info")
+		entry = sp.addSilentEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", "", "info")
 	}
 	sp.mu.Unlock()
 	sp.setActiveDream(at, reason)
@@ -757,7 +757,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			sp.dreamNightlyRetries = 0
 			sp.dreamRetryDay = ""
 			if entry == nil {
-				sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", preDreamRef, "info")
+				sp.addSilentEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", preDreamRef, "info")
 			}
 		}
 		sp.mu.Unlock()

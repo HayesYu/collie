@@ -1270,18 +1270,15 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   const wkRunItem = liveListHtml.match(/<li[^>]*>(?:(?!<\/li>)[\s\S])*w31%3Ap1(?:(?!<\/li>)[\s\S])*<\/li>/)?.[0] || "";
   assert.equal((wkRunItem.match(/class="sub(?:\s|")/g) || []).length, 1, "uniform 2-line card renders strictly 1 subtitle line (no 3-line cards): " + wkRunItem);
   assert.ok(liveListHtml.includes("查询索引优化 — 重构查询索引并补齐基准测试"), "wk-run hover tooltip combines topic and full task description");
-  assert.ok(liveListHtml.includes('data-agent-thread="q1"'), "wk-run gets direct topic drawer button for q1");
-  assert.ok(liveListHtml.includes('</a><button type="button" class="item-th-btn"'), "topic button rendered immediately after </a>");
-  assert.ok(!/<a\b[^>]*>(?:(?!<\/a>)[\s\S])*<button\b/.test(liveListHtml), "topic button must be a sibling of <a>, never nested inside <a>");
+  assert.ok(!liveListHtml.includes('class="item-th-btn"') && !liveListHtml.includes('class="item-close-btn"'), "sidebar rows stay minimal without hover thread or close mini-buttons");
 
   // wk-blk (blocked -> Plan A pinned top of #live-list): restrained amber row
-  // with 等你确认 cue, extracts 任务目标 summary + direct topic button to q10.
+  // with 等你确认 cue, extracts 任务目标 summary.
   const wkBlkItem = liveListHtml.match(/<li[^>]*>(?:(?!<\/li>)[\s\S])*w32%3Ap1(?:(?!<\/li>)[\s\S])*<\/li>/)?.[0] || "";
   assert.ok(wkBlkItem, "blocked wk-blk card rendered inside #live-list");
   assert.ok(/<a class="item[^"]*\bis-blocked\b"/.test(wkBlkItem), "blocked wk-blk row carries is-blocked class: " + wkBlkItem);
   assert.ok(wkBlkItem.includes('class="sub-attn"') && wkBlkItem.includes("等你确认"), "blocked wk-blk shows restrained 等你确认 cue: " + wkBlkItem);
   assert.ok(wkBlkItem.includes("修复登录态刷新回调"), "blocked wk-blk extracts explicit 任务目标 summary");
-  assert.ok(wkBlkItem.includes('data-agent-thread="q10"'), "blocked wk-blk gets direct topic button to 2-msg thread q10");
   // Plan A pinning: the blocked row's href precedes every stream row in #live-list.
   const blkHrefPos = liveListHtml.indexOf("w32%3Ap1");
   const runHrefPos = liveListHtml.indexOf("w31%3Ap1");
@@ -1290,8 +1287,8 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
   // The old standalone attention container is gone from the rendered sidebar.
   assert.equal(getEl("#attention").innerHTML, "", "removed #attention section no longer renders rows");
 
-  // wk-fin: task summary + linked to 1-msg pending thread q20
-  assert.ok(liveListHtml.includes("清理历史废弃脚本") && liveListHtml.includes('data-agent-thread="q20"'), "wk-fin gets summary and topic link to q20");
+  // wk-fin: task summary stays visible while unread-done
+  assert.ok(liveListHtml.includes("清理历史废弃脚本"), "wk-fin shows task summary");
 
   // claude-1 (non-worker whose label already IS its topic "首页暗色模式"): NO duplicate .item-sum and NO .item-th-btn
   const claude1Item = liveListHtml.match(/<li[^>]*>(?:(?!<\/li>)[\s\S])*w34%3Ap1(?:(?!<\/li>)[\s\S])*<\/li>/)?.[0] || "";
@@ -1388,10 +1385,11 @@ const settle = async (n = 8) => { for (let i = 0; i < n; i++) await flush(); };
     "n1, n2 (second trigger report), and n3 (user follow-up) form one unified thread",
   );
 
-  // Main stream retains original worker-report quote bars (pointing to m_ev1 / m_ev2, NOT overwritten)
+  // Main stream suppresses raw worker-report system events and redundant top quote bars while keeping Collie's formal replies
   const mergeMainHtml = getEl("#super-thread").innerHTML;
-  assert.ok(mergeMainHtml.includes('data-goto="m_ev1"') && mergeMainHtml.includes("阶段一完成 35%，无报错。"), "main stream preserves report #1 quote bar");
-  assert.ok(mergeMainHtml.includes('data-goto="m_ev2"') && mergeMainHtml.includes("阶段二校验全绿，等待切换。"), "main stream preserves report #2 quote bar");
+  assert.ok(!mergeMainHtml.includes('data-goto="m_ev1"') && !mergeMainHtml.includes("阶段一完成 35%，无报错。"), "main stream hides raw report #1 event & redundant quote bar");
+  assert.ok(!mergeMainHtml.includes('data-goto="m_ev2"') && !mergeMainHtml.includes("阶段二校验全绿，等待切换。"), "main stream hides raw report #2 event & redundant quote bar");
+  assert.ok(mergeMainHtml.includes("进度更新：阶段一已完成 35%") && mergeMainHtml.includes("全部跑完且校验全绿"), "main stream keeps Collie formal replies");
 
   // Sidebar Agent card links directly to full lifecycle origin root (m1 for ingest-batch-50m, n1 for nightly-audit)
   const mergeWtMap = T.computeWorkerThreadMap(mergeInfo, mergeEntries);

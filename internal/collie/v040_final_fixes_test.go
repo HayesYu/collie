@@ -437,6 +437,12 @@ func TestClaudeBackgroundShellKeepsWorkingStatus(t *testing.T) {
 		{"zero shells still running", "────\n❯ \n────\n  0 shells still running\n", false},
 		{"prose mentioning 1 shell still running above footer", "● Fixed handling for 1 shell still running in status bar.\n────\n❯ \n────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n", false},
 		{"normal idle claude footer", "● All checks passed.\n────\n❯ \n────\n  ? for shortcuts\n", false},
+		{"footer manage 1 monitor", "────\n❯ \n────\n  ⏵⏵ bypass permissions on · 1 monitor · ↓ to manage\n", true},
+		{"done footer 1 monitor still running", "✻ Churned for 4s · done 5:41 PM · 1 monitor still running\n", true},
+		{"2 monitors still running", "────\n❯ \n────\n  2 monitors still running\n", true},
+		{"zero monitors still running", "────\n❯ \n────\n  0 monitors still running\n", false},
+		{"zero monitors manage footer", "────\n❯ \n────\n  ⏵⏵ bypass permissions on · 0 monitors · ↓ to manage\n", false},
+		{"prose mentioning 1 monitor still running above footer", "● Fixed handling for 1 monitor still running in status bar.\n────\n❯ \n────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n", false},
 	}
 	for _, tc := range bgCases {
 		t.Run("detect/"+tc.name, func(t *testing.T) {
@@ -459,6 +465,8 @@ func TestClaudeBackgroundShellKeepsWorkingStatus(t *testing.T) {
 		{"done + 1 shell still running", "done", "● Monitoring job.\n────\n❯ \n────\n  1 shell still running\n"},
 		{"idle + 2 shells still running", "idle", "● Monitoring 2 jobs.\n────\n❯ \n────\n  ⏵⏵ bypass permissions on\n  2 shells still running\n"},
 		{"done + footer 1 shell manage", "done", "● Watching task.\n────\n❯ \n────\n  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage\n"},
+		{"done + footer 1 monitor manage", "done", "● Watching task.\n────\n❯ \n────\n  ⏵⏵ bypass permissions on · 1 monitor · ↓ to manage\n"},
+		{"done + 1 monitor still running", "done", "✻ Churned for 4s · done 5:41 PM · 1 monitor still running\n"},
 	} {
 		t.Run("e2e/"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -532,6 +540,28 @@ func TestClaudeBackgroundShellKeepsWorkingStatus(t *testing.T) {
 			t.Fatalf("/api/state = %+v, want done", st.Agents)
 		}
 	})
+
+	// 4. /api/state chain (pane.list -> Herdr.fixStatus -> probeScreenStatus ->
+	//    hasClaudeBackgroundShell): a pane herdr reports as "done" while the
+	//    footer still shows a live monitor must not read "done".
+	for _, tc := range []struct {
+		name, screen, want string
+	}{
+		{"done + 1 monitor still running", "✻ Churned for 4s · done 5:41 PM · 1 monitor still running\n", "working"},
+		{"done + footer 1 monitor manage", "● Watching task.\n────\n❯ \n────\n  ⏵⏵ bypass permissions on · 1 monitor · ↓ to manage\n", "working"},
+		{"done + 0 monitors still running", "✻ Churned for 4s · done 5:41 PM · 0 monitors still running\n", "done"},
+	} {
+		t.Run("state/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, _ := newWorkerErrTestEnv(t, []workerErrMockPane{
+				{name: "adopted-monitor", paneID: "wmon:p1", wsID: "wmon", kind: "claude", status: "done", cwd: "/tmp", screen: tc.screen},
+			})
+			st := s.state(ctx)
+			if len(st.Agents) != 1 || st.Agents[0].Status != tc.want {
+				t.Fatalf("/api/state = %+v, want status=%q", st.Agents, tc.want)
+			}
+		})
+	}
 }
 
 func TestIPadMainChatUpwardScrollNoFlickerJS(t *testing.T) {

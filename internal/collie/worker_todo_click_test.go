@@ -20,8 +20,8 @@ func TestTranscriptPlanPreservedPastTailWindow(t *testing.T) {
 	lines = append(lines, `{"type":"PLANNER_RESPONSE","created_at":"2026-12-03T01:00:01Z","thinking":"Plan steps","tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"Inspect screenshot","status":"done"},{"title":"Trace truncation","status":"in_progress"},{"title":"Fix & verify","status":"pending"}]}}]}`)
 	lines = append(lines, `{"type":"GENERIC","content":"OK"}`)
 
-	// Emit 90 subsequent tool calls (> maxMessages=60) so update_steps falls off the tail view.
-	for i := 0; i < 90; i++ {
+	// Emit enough subsequent tool calls (> maxTailTurnMessages) so update_steps falls off the tail view.
+	for i := 0; i < maxTailTurnMessages+10; i++ {
 		lines = append(lines, fmt.Sprintf(
 			`{"type":"PLANNER_RESPONSE","created_at":"2026-12-03T01:01:%02dZ","tool_calls":[{"name":"read_file","args":{"Path":"/repo/file_%d.js"}}]}`,
 			i%60, i,
@@ -100,9 +100,13 @@ func TestTranscriptPlanReverseScanBeyondInitialByteWindow(t *testing.T) {
 	_, _ = f.WriteString(`{"type":"user","timestamp":"2026-12-03T01:00:00Z","message":{"role":"user","content":"Fix worker drawer"}}` + "\n")
 	_, _ = f.WriteString(`{"type":"assistant","timestamp":"2026-12-03T01:00:02Z","message":{"id":"m0","role":"assistant","content":[{"type":"tool_use","id":"tu-plan-1","name":"TodoWrite","input":{"todos":[{"content":"Audit layout","status":"completed"},{"content":"Patch backend","status":"in_progress"},{"content":"Verify UI","status":"pending"}]}}]}}` + "\n")
 
-	// Write ~1.6 MiB of later messages so openTail() starts with t.began > 0.
+	// Write ~1.6 MiB of later messages (with a second user turn in the last 1 MiB)
+	// so openTail() stops at its 1 MiB window with t.began > 0.
 	pad := strings.Repeat("a", 32*1024)
 	for i := 0; i < 52; i++ {
+		if i == 35 {
+			_, _ = f.WriteString(`{"type":"user","timestamp":"2026-12-03T01:02:35Z","message":{"role":"user","content":"Continue verification"}}` + "\n")
+		}
 		rec := map[string]any{
 			"type":      "assistant",
 			"timestamp": fmt.Sprintf("2026-12-03T01:02:%02dZ", i%60),

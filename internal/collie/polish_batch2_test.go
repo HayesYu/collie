@@ -1016,9 +1016,12 @@ T.setSup({
     { name: "wk-just-stopped", kind: "codex", ended: true, status: "done", last_report: "刚停机汇报内容" },
   ],
   entries: [
+    { id: "e0", role: "event", ref: "wk-live", tone: "spawn", text: "已派发任务 · 在线任务检查", at: nowIso },
     { id: "e1", role: "event", ref: "wk-live", tone: "done", text: "wk-live 回报：在线任务完成", at: nowIso },
-    { id: "e2", role: "event", ref: "wk-hist", tone: "done", text: "wk-hist 回报：历史任务完成（时间晚于 ended_at）", at: nowIso },
-    { id: "e3", role: "event", ref: "wk-just-stopped", tone: "done", text: "wk-just-stopped 回报：刚停机，尚未刷新 hist", at: nowIso },
+    { id: "e2", role: "event", ref: "wk-hist", tone: "spawn", text: "已派发任务 · 历史任务检查", at: nowIso },
+    { id: "e2r", role: "event", ref: "wk-hist", tone: "done", text: "wk-hist 回报：历史任务完成（时间晚于 ended_at）", at: nowIso },
+    { id: "e3", role: "event", ref: "wk-just-stopped", tone: "spawn", text: "已派发任务 · 停机任务检查", at: nowIso },
+    { id: "e3r", role: "event", ref: "wk-just-stopped", tone: "done", text: "wk-just-stopped 回报：刚停机，尚未刷新 hist", at: nowIso },
     { id: "e4", role: "event", ref: "", tone: "info", text: "Collie 醒了，记忆整理好了", at: nowIso },
   ],
 });
@@ -1026,10 +1029,11 @@ T.setSup({
 T.renderSuper({ force: true });
 const st = getEl("#super-thread");
 const html = st.innerHTML || st.children.map((c) => c.outerHTML || c.innerHTML).join("");
-assert.ok(html.includes('<a href="#/p/w1%3Ap1"') && html.includes('data-ref="wk-live"') && html.includes("wk-live 回报：在线任务完成") && html.includes("ev-chev"), "live report banner clickable with chevron: " + html);
-assert.ok(html.includes('<a href="#/h/h-past-1"') && html.includes('data-ref="wk-hist"') && html.includes("wk-hist 回报："), "ended-before-report worker banner falls back to hist link with chevron: " + html);
-assert.ok(html.includes('<a href="#/w/wk-just-stopped"') && html.includes('data-ref="wk-just-stopped"') && html.includes("wk-just-stopped 回报："), "just-stopped worker report banner is clickable #/w/... with chevron: " + html);
-assert.ok(html.includes('<div class="event" data-id="e4">') && !html.includes('data-id="e4"><span class="dot unknown"></span><span class="when">14:00</span><span class="ev-text">Collie 醒了，记忆整理好了</span><span class="ev-chev"'), "non-worker system event stays non-clickable div without chevron: " + html);
+assert.ok(html.includes('<a href="#/p/w1%3Ap1"') && html.includes('data-ref="wk-live"') && html.includes("is-dispatch"), "live dispatch bar clickable into worker drawer: " + html);
+assert.ok(html.includes('<a href="#/h/h-past-1"') && html.includes('data-ref="wk-hist"') && html.includes("is-dispatch"), "ended worker dispatch bar falls back to hist link: " + html);
+assert.ok(html.includes('<a href="#/w/wk-just-stopped"') && html.includes('data-ref="wk-just-stopped"') && html.includes("is-dispatch"), "just-stopped worker dispatch bar is clickable #/w/...: " + html);
+assert.ok(!html.includes('data-id="e1"') && !html.includes('data-id="e2r"') && !html.includes('data-id="e3r"'), "raw worker report events stay hidden from main chat: " + html);
+assert.ok(!html.includes('data-id="e4"'), "routine internal maintenance event stays silent/hidden from main chat: " + html);
 
 // Clicking the just-stopped report link resolves target and triggers background /api/history refresh to load full transcript.
 const stopNode = makeEl("", "A");

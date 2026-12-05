@@ -507,19 +507,18 @@ const T = ctx.__test;
   assert.equal(host.style.getPropertyValue("--toast-top"), "", "no banner keeps default toast top");
   host.children.length = 0;
 
-  // 3b) Restart banner visible (bottom=103) -> toast shifts to 115px (12px clear gap)
-  getEl("#collie-pending-bar").hidden = false;
-  getEl("#collie-pending-bar")._rect = { top: 60, bottom: 103, height: 43, left: 0, right: 1200, width: 1200 };
+  // 3b) Peer request bar visible (bottom=103) -> toast shifts to 115px (12px clear gap)
+  getEl("#peer-req-bar").hidden = false;
+  getEl("#peer-req-bar")._rect = { top: 60, bottom: 103, height: 43, left: 0, right: 1200, width: 1200 };
   getEl("#v-collie .collie-top")._rect = { top: 0, bottom: 103, height: 103, left: 0, right: 1200, width: 1200 };
   T.toast("操作提醒");
-  assert.equal(host.style.getPropertyValue("--toast-top"), "115px", "toast must clear #collie-pending-bar by 12px");
+  assert.equal(host.style.getPropertyValue("--toast-top"), "115px", "toast must clear #peer-req-bar by 12px");
 
-  // 3c) Peer request bar also visible (bottom=136) -> live toast shifts to 148px
-  getEl("#peer-req-bar").hidden = false;
+  // 3c) Taller peer request bar (bottom=136) -> live toast shifts to 148px
   getEl("#peer-req-bar")._rect = { top: 103, bottom: 136, height: 33, left: 0, right: 1200, width: 1200 };
   getEl("#v-collie .collie-top")._rect = { top: 0, bottom: 136, height: 136, left: 0, right: 1200, width: 1200 };
   T.syncToastTopOffset();
-  assert.equal(host.style.getPropertyValue("--toast-top"), "148px", "toast must clear stacked banners");
+  assert.equal(host.style.getPropertyValue("--toast-top"), "148px", "toast must clear visible top banners");
 
   // 3d) Modal dialog open -> --toast-top cleared
   openDialogEl = { open: true };
@@ -527,33 +526,26 @@ const T = ctx.__test;
   assert.equal(host.style.getPropertyValue("--toast-top"), "", "open modal dialog clears banner offset");
   openDialogEl = null;
 
-  // 3e) Settings view with #settings-pending-bar at bottom=150 -> --toast-top = 162px
-  getEl("#v-collie").hidden = true;
-  getEl("#v-auto").hidden = false;
-  getEl("#settings-pending-bar").hidden = false;
-  getEl("#settings-pending-bar")._rect = { top: 106, bottom: 150, height: 44, left: 0, right: 900, width: 900 };
-  T.syncToastTopOffset();
-  assert.equal(host.style.getPropertyValue("--toast-top"), "162px", "settings view toast must clear #settings-pending-bar");
-  getEl("#v-auto").hidden = true;
-  getEl("#v-collie").hidden = false;
   getEl("#peer-req-bar").hidden = true;
   getEl("#collie-pending-bar").hidden = true;
+  getEl("#v-collie .collie-top")._rect = { top: 0, bottom: 60, height: 60, left: 0, right: 1200, width: 1200 };
   host.children.length = 0;
 
-  // 3f) Same-engine model pick when router is alive -> shows warm bar with model name, NO redundant black toast
+  // 3f) Seamless model pick when router is alive -> NO persistent amber bar, shows calm auto-switch toast & subtle header subline
   T.setView("collie");
   T.setSup({ router: { alive: true, status: "idle", kind: "agy", model: "gemini-4-carbon-high", pending: false, handover: false } });
   T.setChpSettings({ router_kind: "antigravity", router_model: "gemini-4-carbon-high" });
   T.setChpModels({ models: [{ id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" }] });
   ariaNotifies.length = 0;
   await T.chpPickModel("gemini-4-neon-medium");
-  assert.equal(getEl("#collie-pending-bar").hidden, false, "picking model on live router reveals #collie-pending-bar immediately");
-  assert.ok(getEl("#collie-pending-bar").innerHTML.includes("Gemini 4 Neon (Medium)"), "pending bar carries chosen model name");
-  assert.ok(getEl("#collie-pending-bar").innerHTML.includes("交接并重启生效"), "pending bar CTA offers handover restart");
-  assert.equal(host.children.length, 0, "must NOT stack a redundant black toast over visible restart bar");
+  assert.equal(getEl("#collie-pending-bar").hidden, true, "picking model on live router keeps #collie-pending-bar hidden (seamless handover)");
+  assert.equal(host.children.length, 1, "picking model on live router shows calm auto-switch toast");
+  assert.ok(host.children[0].dataset.msg.includes("Gemini 4 Neon (Medium)") && host.children[0].dataset.msg.includes("空闲后自动无感生效"), "toast informs user of automatic idle handover: " + host.children[0].dataset.msg);
+  assert.ok(getEl("#collie-head-model").textContent.includes("空闲后生效"), "header model subline softly indicates pending switch");
   assert.equal(ariaNotifies.length, 1, "still announces model switch politely via ariaNotify");
+  host.children.length = 0;
 
-  // 3g) Clicking router-restart-apply sends { handover: true } and transitions bar + header into handover state
+  // 3g) Clicking router-restart-apply sends { handover: true } and transitions header into handover state without amber bar
   fetchCalls.length = 0;
   nextRestartResp = { ok: true, status: 202, data: { ok: true, mode: "handover", pct: 35 } };
   currentSuperResp = {
@@ -569,18 +561,14 @@ const T = ctx.__test;
   const restartCall = fetchCalls.find((c) => c.url === "/api/super/router/restart");
   assert.ok(restartCall, "router-restart-apply must POST /api/super/router/restart");
   assert.deepEqual(restartCall.body, { handover: true }, "router-restart-apply must request handover:true");
-  assert.equal(getEl("#collie-pending-bar").classList.contains("is-handover"), true, "pending bar must transition to .is-handover");
-  assert.ok(getEl("#collie-pending-bar").innerHTML.includes("正在交接记忆…"), "pending bar button must show 正在交接记忆…");
-  assert.ok(getEl("#collie-pending-bar").innerHTML.includes("disabled"), "pending bar button must be disabled during handover");
+  assert.equal(getEl("#collie-pending-bar").hidden, true, "handover transition keeps amber pending bar hidden");
   assert.equal(getEl("#collie-head-human").textContent, "正在整理记忆…", "header trigger must mirror handover status");
-  assert.equal(host.children.length, 0, "handover transition must stay clean without stacking a colliding black toast");
 
-  // 3h) Busy rejection (409 router_busy) surfaces friendly toast positioned BELOW #collie-pending-bar
+  // 3h) Busy rejection (409 router_busy) surfaces friendly toast cleanly
   T.clearOptimistic();
   T.setSup({ router: { alive: true, status: "working", kind: "agy", model: "gemini-4-carbon-high", pending: true, handover: false } });
   T.renderRouterPendingBars();
-  getEl("#collie-pending-bar")._rect = { top: 60, bottom: 103, height: 43, left: 0, right: 1200, width: 1200 };
-  getEl("#v-collie .collie-top")._rect = { top: 0, bottom: 103, height: 103, left: 0, right: 1200, width: 1200 };
+  assert.equal(getEl("#collie-pending-bar").hidden, true, "pending bar stays hidden even when router is busy");
   nextRestartResp = { ok: false, status: 409, data: { error: "busy", code: "router_busy" } };
   currentSuperResp = {
     router: { alive: true, status: "working", kind: "agy", model: "gemini-4-carbon-high", pending: true, handover: false, rotate_at: 60 },
@@ -595,7 +583,6 @@ const T = ctx.__test;
   assert.equal(busyBtn.disabled, false, "busy rejection must re-enable button");
   assert.equal(host.children.length, 1, "busy rejection must surface friendly toast");
   assert.ok(host.children[0].dataset.msg.includes("回复"), "busy toast explains current turn");
-  assert.equal(host.style.getPropertyValue("--toast-top"), "115px", "busy toast must clear #collie-pending-bar");
   host.children.length = 0;
 
   // 3i) Asleep router model switch has no restart bar -> still shows switched toast

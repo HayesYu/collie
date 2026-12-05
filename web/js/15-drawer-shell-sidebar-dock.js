@@ -3072,9 +3072,8 @@
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && sideOverlayOpen && !e.isComposing && e.keyCode !== 229) {
-      const plusOpen = !!$("#plus-menu")?.classList?.contains?.("is-open");
       const pop = [$("#quota-popover"), $("#wd-more-menu")].some((el) => { try { return el?.matches?.(":popover-open") || el?.classList?.contains?.("is-open"); } catch { return false; } });
-      if (plusOpen || superSearchOpen || document.querySelector("dialog[open]") || pickOpen || dirCtx || pop) return;
+      if (superSearchOpen || document.querySelector("dialog[open]") || pickOpen || dirCtx || pop) return;
       e.preventDefault(); e.stopImmediatePropagation?.();
       setSideOverlayOpen(false, { restoreFocus: true });
       return;

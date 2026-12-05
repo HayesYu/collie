@@ -683,14 +683,14 @@ func TestColdStartMemoryPathsResolvedAndOpenSourceClean(t *testing.T) {
 			t.Fatalf("handoverPrompt missing resolved router/memory dir %q:\n%s", wantMemBase+"/", hp)
 		}
 
-		// ROUTER.md uses compact generic ~/.collie/router/memory/, replaces all placeholders, and stays <=12500B.
+		// ROUTER.md uses compact generic ~/.collie/router/memory/, replaces all placeholders, and stays <=12700B.
 		docBytes, err := os.ReadFile(filepath.Join(sp.routerDir(), "ROUTER.md"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		doc := string(docBytes)
-		if len(docBytes) > 12500 {
-			t.Fatalf("ROUTER.md exceeded 12500 byte budget: %d", len(docBytes))
+		if len(docBytes) > 12700 {
+			t.Fatalf("ROUTER.md exceeded 12700 byte budget: %d", len(docBytes))
 		}
 		if re := regexp.MustCompile(`\{\{[^}]+\}\}`); re.MatchString(doc) {
 			t.Fatalf("ROUTER.md has unreplaced placeholders: %v", re.FindAllString(doc, -1))

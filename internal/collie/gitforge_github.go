@@ -18,6 +18,7 @@ import (
 const (
 	githubKind        = "github"
 	githubDefaultBase = "https://api.github.com"
+	ghTokenTimeout    = 8 * time.Second
 )
 
 // GitHubProvider implements ForgeProvider and ForgeProviderMeta using GitHub
@@ -124,7 +125,7 @@ func (p *GitHubProvider) resolveToken(ctx context.Context, cfg ForgeConfig) (str
 	}
 	tok, err := fn(ctx)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrAuthFailed, err)
+		return "", err
 	}
 	tok = strings.TrimSpace(tok)
 	if tok == "" {
@@ -135,30 +136,138 @@ func (p *GitHubProvider) resolveToken(ctx context.Context, cfg ForgeConfig) (str
 
 // defaultGHToken invokes GitHub CLI (`gh auth token`) safely. Some hosts carry
 // an unrelated binary also named `gh`, so we verify both exit code and a clean
-// single-line token shape before accepting the output.
+// single-line token shape before accepting the output. Only genuine unauthenticated
+// or misconfigured states wrap ErrAuthFailed; timeouts and temporary OS keychain/keyring
+// lock errors return plain transient errors so IntegrationManager retries with backoff.
 func defaultGHToken(ctx context.Context) (string, error) {
 	bin, err := exec.LookPath("gh")
 	if err != nil {
-		return "", errors.New("本机未安装 GitHub CLI (gh)，可安装并登录 gh，或切换为个人令牌（PAT）")
+		return "", fmt.Errorf("%w: 本机未安装 GitHub CLI (gh)，可安装并登录 gh，或切换为个人令牌（PAT）", ErrAuthFailed)
 	}
-	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	return execGHToken(ctx, bin, ghTokenTimeout)
+}
+
+func execGHToken(ctx context.Context, bin string, timeout time.Duration) (string, error) {
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if timeout <= 0 {
+		timeout = ghTokenTimeout
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, "auth", "token")
+	configureCLIProcGroup(cmd)
+	cmd.WaitDelay = time.Second
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
-		errTxt := strings.ToLower(errBuf.String() + " " + outBuf.String())
-		if strings.Contains(errTxt, "unknown command") || strings.Contains(errTxt, "unknown flag") || strings.Contains(errTxt, "usage:") {
-			return "", errors.New("本机 PATH 中的 gh 不是 GitHub CLI，请切换为个人令牌（PAT）或安装官方 GitHub CLI")
-		}
-		return "", errors.New("本机 gh 尚未登录 GitHub，请先运行 gh auth login 或切换为个人令牌（PAT）")
+		return "", classifyGHTokenError(ctx.Err(), cctx.Err(), err, errBuf.String(), outBuf.String(), timeout)
 	}
 	tok := strings.TrimSpace(outBuf.String())
 	if tok == "" || strings.ContainsAny(tok, " \t\r\n") || len(tok) < 10 {
-		return "", errors.New("本机 gh 未返回有效的 GitHub 令牌，请改用个人令牌（PAT）")
+		return "", fmt.Errorf("%w: 本机 gh 未返回有效的 GitHub 令牌，请改用个人令牌（PAT）", ErrAuthFailed)
 	}
 	return tok, nil
+}
+
+func classifyGHTokenError(parentCtxErr, cmdCtxErr, runErr error, stderrStr, stdoutStr string, timeout time.Duration) error {
+	if parentCtxErr != nil {
+		return parentCtxErr
+	}
+	if errors.Is(cmdCtxErr, context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded) {
+		return fmt.Errorf("获取本机 gh 令牌超时（>%s），稍后自动重试: %w", timeout, context.DeadlineExceeded)
+	}
+	if errors.Is(runErr, exec.ErrNotFound) {
+		return fmt.Errorf("%w: 本机未安装 GitHub CLI (gh)，可安装并登录 gh，或切换为个人令牌（PAT）", ErrAuthFailed)
+	}
+
+	combined := strings.TrimSpace(stderrStr + "\n" + stdoutStr)
+	low := strings.ToLower(combined)
+
+	if strings.Contains(low, "unknown command") || strings.Contains(low, "unknown flag") || strings.Contains(low, "usage:") {
+		return fmt.Errorf("%w: 本机 PATH 中的 gh 不是 GitHub CLI，请切换为个人令牌（PAT）或安装官方 GitHub CLI", ErrAuthFailed)
+	}
+
+	// Check transient OS keychain/keyring locks and timeouts BEFORE unauthenticated
+	// patterns, because `gh` can emit both a keyring error and a fallback token miss.
+	if isTransientGHTokenError(low) {
+		if detail := clip(oneLine(combined), 120); detail != "" {
+			return fmt.Errorf("读取本机 gh 凭据暂时受限（系统钥匙串锁定或超时），稍后自动重试：%s", detail)
+		}
+		return errors.New("读取本机 gh 凭据暂时受限（系统钥匙串锁定或超时），稍后自动重试")
+	}
+
+	if isUnauthenticatedGHTokenError(low) {
+		return fmt.Errorf("%w: 本机 gh 尚未登录 GitHub，请先运行 gh auth login 或切换为个人令牌（PAT）", ErrAuthFailed)
+	}
+
+	// Unexpected non-auth CLI failure (e.g., OS signal kill or transient I/O):
+	// keep it transient so IntegrationManager retries with exponential backoff.
+	if detail := clip(oneLine(combined), 120); detail != "" {
+		return fmt.Errorf("调用本机 gh auth token 失败，稍后自动重试：%s", detail)
+	}
+	return fmt.Errorf("调用本机 gh auth token 失败，稍后自动重试：%v", runErr)
+}
+
+func isTransientGHTokenError(low string) bool {
+	for _, kw := range []string{
+		"user interaction is not allowed",
+		"interaction is not allowed",
+		"errsecinteractionnotallowed",
+		"-25308",
+		"keychain is locked",
+		"keychain locked",
+		"locked keychain",
+		"keychain cannot be accessed",
+		"cannot access keychain",
+		"errsecauthfailed",
+		"-25293",
+		"failed to unlock",
+		"keyring is locked",
+		"keyring locked",
+		"collection is locked",
+		"object is locked",
+		"cannot autolaunch d-bus",
+		"timed out",
+		"timeout",
+		"deadline exceeded",
+		"temporarily unavailable",
+		"resource busy",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	if strings.Contains(low, "keychain") || strings.Contains(low, "secret service") {
+		for _, sub := range []string{"locked", "unavailable", "not allowed", "busy", "denied", "cannot be opened"} {
+			if strings.Contains(low, sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isUnauthenticatedGHTokenError(low string) bool {
+	for _, kw := range []string{
+		"no oauth token",
+		"no token found",
+		"not logged in",
+		"gh auth login",
+		"not authenticated",
+		"authentication required",
+		"no hosts",
+		"no default host",
+		"could not be found in the keychain",
+		"secret not found in keyring",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 type ghHTTPResp struct {

@@ -312,6 +312,7 @@ const hook = [
   "    applyHtmlCardHeight,",
   "    renderRouterPendingBars,",
   "    setRouterPending: (r) => { sup.router = r; },",
+  "    setPeersSummary: (p) => { sup.peers_summary = p; },",
   "    setStickBottom: (v) => { setCollieBottomStick(!!v); },",
   "    getStickBottom: () => collieStickBottom,",
   "    markProgBottom: () => { markProgrammaticScroll(90); noteCollieProgScrollPos(viewScroller('collie'), true); },",
@@ -404,9 +405,11 @@ assert.equal(msgA.getBoundingClientRect().top, screenY2, "Case 2a: visible messa
 fireResizeOn(scroller);
 assert.equal(scroller.scrollTop, 1802, "Case 2a: ResizeObserver after preserveCollieChromeAnchor is a no-op");
 
-// Verify renderRouterPendingBars preserves reading position on appear/disappear & sets title tooltip
+// Verify renderRouterPendingBars keeps #collie-pending-bar hidden (seamless handover) and preserves reading position when #peer-req-bar appears/disappears
 pendingBar.hidden = true;
-Object.defineProperty(pendingBar, "hidden", {
+const peerReqBar = getEl("#peer-req-bar");
+peerReqBar.hidden = true;
+Object.defineProperty(peerReqBar, "hidden", {
   configurable: true,
   get() { return this._hid; },
   set(v) {
@@ -418,18 +421,22 @@ Object.defineProperty(pendingBar, "hidden", {
     }
   },
 });
-pendingBar._hid = true;
+peerReqBar._hid = true;
 T.syncCollieResizeBaseline();
 const screenY2b = msgA.getBoundingClientRect().top;
 T.setRouterPending({ alive: true, pending: true, status: "working" });
 T.renderRouterPendingBars();
-assert.equal(pendingBar.hidden, false, "Case 2b: #collie-pending-bar visible when sup.router.pending is set");
-assert.ok(pendingBar.innerHTML.includes('class="rp-text" title="'), "Case 2b: .rp-text carries title tooltip for truncated text");
-assert.equal(msgA.getBoundingClientRect().top, screenY2b, "Case 2b: pending bar appearing (+49px) preserves exact visible screenY (0px)");
-T.setRouterPending({ alive: true, pending: false, status: "waiting" });
+assert.equal(pendingBar.hidden, true, "Case 2b: #collie-pending-bar stays hidden during seamless handover");
+assert.equal(msgA.getBoundingClientRect().top, screenY2b, "Case 2b: router.pending toggle causes 0px shift");
+T.setPeersSummary({ pending_incoming: 2 });
 T.renderRouterPendingBars();
-assert.equal(pendingBar.hidden, true, "Case 2b: #collie-pending-bar hidden when sup.router.pending clears");
-assert.equal(msgA.getBoundingClientRect().top, screenY2b, "Case 2b: pending bar hiding (-49px) preserves exact visible screenY (0px)");
+assert.equal(peerReqBar.hidden, false, "Case 2b: #peer-req-bar visible when pending_incoming > 0");
+assert.ok(peerReqBar.innerHTML.includes('class="rp-text" title="'), "Case 2b: .rp-text carries title tooltip for truncated text");
+assert.equal(msgA.getBoundingClientRect().top, screenY2b, "Case 2b: peer bar appearing (+49px) preserves exact visible screenY (0px)");
+T.setPeersSummary({ pending_incoming: 0 });
+T.renderRouterPendingBars();
+assert.equal(peerReqBar.hidden, true, "Case 2b: #peer-req-bar hidden when pending_incoming clears");
+assert.equal(msgA.getBoundingClientRect().top, screenY2b, "Case 2b: peer bar hiding (-49px) preserves exact visible screenY (0px)");
 
 // ─── Case 3: Async rich content anchoring (applyMermaidSvg & applyHtmlCardHeight) ───
 // 3a. At bottom: tall Mermaid render pins bottom synchronously (0 stranded frames) and caches height

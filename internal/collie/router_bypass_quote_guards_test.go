@@ -419,7 +419,7 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 	if len(docBytes) > 13000 {
 		t.Fatalf("ROUTER.md size with absolute bin = %d > 13000", len(docBytes))
 	}
-	// Also verify default short-bin ROUTER.md stays within the strict 12500B budget.
+	// Also verify default short-bin ROUTER.md stays within the strict 12700B budget.
 	sp.bin = "collie"
 	if err := sp.writeRouterFiles(); err != nil {
 		t.Fatalf("writeRouterFiles short bin: %v", err)
@@ -428,8 +428,8 @@ func TestRouterThreeGuardrailsAndDreamIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(shortDocBytes) > 12500 {
-		t.Fatalf("ROUTER.md size with default bin = %d > 12500", len(shortDocBytes))
+	if len(shortDocBytes) > 12700 {
+		t.Fatalf("ROUTER.md size with default bin = %d > 12700", len(shortDocBytes))
 	}
 	sp.bin = "/usr/local/bin/collie"
 	if err := sp.writeRouterFiles(); err != nil {

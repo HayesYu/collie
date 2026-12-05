@@ -4,6 +4,46 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.4.2 (2026-12-05)
+
+### Highlights
+
+- **Plugin Timeout & CLI Auth Auto Self-Healing (`#18 by @patric-lynn`) (`internal/collie/{local_plugins.go,gitforge.go,gitforge_github.go,integration.go,local_plugins_probe_timeout_test.go,gitforge_github_test.go,integration_test.go}`)**:
+  - Added single-flight staggered exponential backoff self-healing (`15s → 30s → 60s → 5m`, capped at 6 attempts) for local plugins entering `error` due to transient probe timeouts, capped background SWR/self-heal probe concurrency (`swrProbeSem = 2`) to avoid thundering-herd timeouts, and cleared/notified UI immediately upon recovery or manual refresh.
+  - Classified `gh auth token` timeouts and temporary OS keychain/keyring locks as transient retryable errors instead of tripping permanent `ErrAuthFailed`, and added quiet half-open probing (`5m` default) in `IntegrationManager.runLoop()` so CLI-backed integrations automatically recover to `HealthConnected` once re-authenticated or unlocked.
+- **Minimal UX Overhaul, Unified Settings & Automatic Model-Switch Handover (`internal/collie/{handover.go,dream.go,super_loop.go,superapi.go,cli.go,minimal_ux_six_items_test.go,prefs_notify_overwrite_test.go,sidebar_error_retire_test.go}`, `web/{index.html,i18n.js,quota.js,css/*,js/*}`, `docs/demo/`)**:
+  - Quieted `chat:main` by suppressing raw worker report echo lines and internal maintenance notices (dream/handover/nudge events) while preserving dispatch bars, peer events, and Collie replies.
+  - Consolidated Collie/dispatch, Notifications & Channels, and Appearance & Devices into a 3-tab unified Settings view (`#/prefs`), tucked secondary header controls (quota, terminal, restart, pause/resume, update, settings) into a collapsible maintenance fold inside the Collie header popover, and synced cross-panel `notify_level` saves into active settings autosaver bases so unrelated saves never overwrite notification preferences.
+  - Streamlined Sidebar "Working" items (removing hover close/thread clutter, auto-retiring read-done workers on drawer close and read/superseded stopped error workers into Strays while keeping `retrying` workers visible and Notebook "In Progress" untouched), tightened the Worker drawer header to a 2-line `status · engine · model` layout with details tucked under "More", and fixed hover action bar visibility on jump-highlighted messages.
+  - Saving a changed Router engine/model/effort immediately wakes the router loop and silently triggers background memory handover (or restart when no session is active) in the first safe idle window without interrupting active turns, queued triggers, or typing users.
+- **Silent-Ack Feedback & Bare Worker Name Auto-Linking (`internal/collie/{store.go,super.go,super_loop.go,super_router.go,superapi.go,silent_ack_test.go}`, `web/{cache.js,css/06-rich-rendering-motion.css,js/04-collie-chat.js,js/19-markdown-visuals.js}`, `internal/collie/bare_worker_link_test.go`)**:
+  - Persisted `Entry.silent_ack` and emitted ephemeral `router.silent_ack` when a human `chat:main` turn settles cleanly without a visible Collie reply, displaying an in-place "Noted" transition and subtle monochrome paw mark (cleared if Collie replies later).
+  - Automatically rendered bare known worker names in chat messages as clickable worker chips while skipping URLs, inline code, and existing links.
+- **CLI Auth-Wall Precision, Region-400 Silent Retry & Attachment Receipt Dedup (`internal/collie/{cli_auth.go,worker_error.go,engine_switch.go,onboarding.go,server.go,super.go,super_loop.go,super_router.go,super_worker_runtime.go,super_workers.go,cli_auth_test.go,router_retry_test.go,upload_dup_pill_test.go,worker_error_test.go}`, `web/{i18n.js,js/*}`, `docs/demo/`)**:
+  - Eliminated cross-session CLI auth-wall false positives via context-aware `detectCLIAuthWallEx` (router prompt anchoring, ignore spans, tool header/source/regex exclusions, redacted worker auth trigger summaries) and a 2.5s double-tick live confirmation window.
+  - Added a single 2.5s silent auto-retry for region-restricted 400 (`FAILED_PRECONDITION`) errors on both Router and Workers, plus a bilingual plain-language fallback notice card with one-click retry and switch-engine actions preserving queued messages.
+  - Deduplicated in-place option replies with attachments and stripped local file paths from `.reply-receipt` titles and expanded notes via a shared normalizer while preserving backend storage contracts.
+- **Worker Runtime, Long-Turn Transcript Stability & Symlink Path Hardening (`internal/collie/{background.go,worker_gc.go,chat.go,history.go,local_plugins.go,super_worker_runtime.go,worker_blocked_activity_test.go,worker_long_turn_flicker_test.go,worker_earlier_terminal_test.go,local_plugins_test.go}`, `web/js/{12-agent-view.js,18-worker-drawer.js}`)**:
+  - Tracked terminal revision and screen progress hash while bypass-mode workers report `blocked` so active tool execution delays false human confirmation cards; recognized background `monitor(s)` alongside `shell(s)` in idle footers and worker GC.
+  - Added bounded long-turn tail lookback (`240` messages / `4 MiB`) in `transcript.openTail()` / `update()` and cached earlier-page prefix matching across SSE reconnects/switches to prevent long-turn flicker and white flashes.
+  - Made `GET /api/panes/{id}/earlier` return `code: "pane_agent_gone"` on `404` to stop repeated upward-scroll error toasts on ended panes, resolved standalone TUI plugin kinds via `detect_as` in `GET /api/transcript`, routed ended worker drawers directly to archived transcript history, and resolved symlinked home ancestors for not-yet-created plugin subpaths (`evalSymlinksLoose`).
+
+### Client / API Changes
+
+- **Silent-Ack Fields (`GET /api/super`, SSE `super` snapshots) — additive, backward compatible**:
+  - `Entry` adds optional `silent_ack` (`bool`, `omitempty`), persisted in SQLite on unanswered human `chat:main` messages / resolved option receipts absorbed cleanly without a visible reply.
+  - `RouterView` adds optional ephemeral `silent_ack` (`{seq: uint64, entries?: string[], at: string}`, ~15s TTL) for live in-place "Noted" UI transitions.
+- **Region-Restricted Router Error Code (`GET /api/super`, `POST /api/super/router/switch`) — additive, backward compatible**:
+  - `RouterError.code` adds `"region"` for geographic/region-restricted 400 failures after the single 2.5s silent retry; `POST /api/super/router/switch` handles `"region"` errors with direct deterministic engine switching preserving queued messages.
+- **Dead-Pane Pagination Code & TUI Plugin Transcript Resolution (`GET /api/panes/{id}/earlier`, `GET /api/transcript`) — additive, backward compatible**:
+  - `GET /api/panes/{id}/earlier` adds `"code": "pane_agent_gone"` to its `404` JSON response when the pane no longer has an active agent so clients treat upward pagination as terminal.
+  - `GET /api/transcript?kind=<kind>&session=<id>` resolves standalone TUI plugin kinds via `detect_as` to their underlying transcript format.
+- **Automatic Idle Handover on Router Model Save (`POST /api/super/settings`) — behavioral refinement, backward compatible**:
+  - Persisting a changed Router engine/model/effort immediately wakes the router loop to perform silent background handover (or restart when no active session exists) in the next safe idle window.
+- **Breaking changes**: None.
+
+---
+
 ## v0.4.1 (2026-12-05)
 
 ### Highlights

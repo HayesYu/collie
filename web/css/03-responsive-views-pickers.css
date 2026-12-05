@@ -322,8 +322,15 @@ a.foot-status:focus-visible { outline: none; box-shadow: 0 0 0 2.5px color-mix(i
 :root[data-text="large"] { --msg-fs: 17px; --msg-fs-m: 17px; }
 :root[data-text="large"] .composer textarea { font-size: 16px; }
 
-/* preferences */
+/* preferences & unified settings */
 .prefs { max-width: 680px; }
+.prefs-panel[hidden] { display: none; }
+.prefs-sel { height: 32px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg); color: var(--fg); font-size: 13px; max-width: 220px; }
+.prefs-maint-card summary { padding: 12px 16px; cursor: pointer; font-size: 13px; font-weight: 500; color: var(--fg-2); list-style: none; display: flex; align-items: center; justify-content: space-between; }
+.prefs-maint-card summary::-webkit-details-marker { display: none; }
+.prefs-maint-card summary::after { content: ""; width: 6px; height: 6px; border: solid var(--fg-3); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform .15s; }
+.prefs-maint-card[open] summary::after { transform: translateY(-1.5px) rotate(45deg); }
+.prefs-maint-acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 14px; }
 .pref { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; border-top: 1px solid var(--line); }
 .card-h + .pref { border-top: 0; }
 .pref .pl { min-width: 0; }
@@ -1611,6 +1618,83 @@ dialog.tm-sheet[open][data-closing] { display: flex; flex-direction: column; }
 @media (max-width: 760px) {
   .working-row { padding: 0 16px 18px; }
   #v-collie .working-row.say { margin-top: 4px; }
+}
+/* Silent-ack 1.2s in-place confirmation inside #super-working (Variant C + monochrome paw) */
+.working-row.say.is-ack-flash .wk-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.working-row.say.is-ack-flash .wk-t {
+  color: var(--fg-2);
+  background: none;
+  animation: none;
+}
+.working-row.say.is-ack-flash .ack-paw {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+  color: var(--fg-2);
+  flex: none;
+  display: block;
+}
+.working-row.say.is-ack-leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .working-row.say.is-ack-flash .ack-paw {
+    animation: cm-ack-pop 240ms var(--ease-out-expo, cubic-bezier(.22, 1, .36, 1)) both;
+  }
+  .working-row.say.is-ack-leaving {
+    transition: opacity 220ms ease;
+  }
+}
+@keyframes cm-ack-pop {
+  from { opacity: 0; transform: scale(.82); }
+  to { opacity: 1; transform: scale(1); }
+}
+/* Silent-ack tail: after the fade, the row box collapses smoothly (height +
+   padding + margin) instead of being hard-hidden in one frame, so the transcript
+   tail never jumps. JS seeds --ack-collapse-h with the measured row height and
+   removes the row (hidden) once the ~200ms collapse has landed. */
+@media (prefers-reduced-motion: no-preference) {
+  #v-collie .working-row.say.is-ack-collapsing {
+    height: var(--ack-collapse-h, auto);
+    overflow: hidden;
+    transition:
+      height 200ms ease,
+      padding-top 200ms ease,
+      padding-bottom 200ms ease,
+      margin-top 200ms ease;
+  }
+  #v-collie .working-row.say.is-ack-collapsing.is-ack-collapsed {
+    height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    margin-top: 0;
+    opacity: 0;
+  }
+  /* the thread's bottom clearance flips when the row is finally hidden: move that
+     change inside the same 200ms window so it never steps in one frame */
+  #v-collie .thread:has(+ .working-row.is-ack-collapsing) {
+    padding-bottom: 30px;
+    transition: padding-bottom 200ms ease;
+  }
+}
+@media (hover: hover) and (max-width: 760px) and (prefers-reduced-motion: no-preference) {
+  #v-collie .thread:has(+ .working-row.is-ack-collapsing) { padding-bottom: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .working-row.say.is-ack-flash .ack-paw,
+  .working-row.say.is-ack-leaving {
+    animation: none;
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .working-row.say.is-ack-flash .wk-t,
+  .working-row.say.is-ack-flash .ack-paw { color: CanvasText; background: none; }
 }
 
 /* markdown tables */

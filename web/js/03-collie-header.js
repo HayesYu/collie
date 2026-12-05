@@ -25,41 +25,8 @@
   }
   function renderRouterPendingBars(onBeforeCollieMutate) {
     const r = sup.router || {};
-    const show = !!(r.alive && r.pending);
-    if (!show) chpPendingModelName = "";
-    const handoverActive = !!(r.handover || chpOptimisticHandover);
-    const busy = isRouterBusy(r);
-    let text = "";
-    let pendingModelName = chpPendingModelName;
-    if (show && !pendingModelName) {
-      const setObj = (chpSettingsLoaded && chpSettingsBase) || autoCache?.settings?.data?.settings;
-      const targetModel = setObj && typeof setObj.router_model === "string" ? setObj.router_model : null;
-      if (targetModel !== null && targetModel !== (r.model || "")) {
-        const targetKind = chpKindKey(setObj.router_kind || r.kind || "claude");
-        const info = (chpModelsKind === targetKind ? chpModelsInfo : null) || modelInfoResolved[targetKind + "@"];
-        pendingModelName = targetModel === ""
-          ? tx("collie.head.modelDefault", "默认模型")
-          : ((info?.models || []).find((m) => m.id === targetModel)?.label || onbHumanModelId(targetModel));
-      }
-    }
-    if (show) {
-      if (handoverActive) {
-        text = tx("collie.pendingRouterHandover", "正在交接记忆，完成后自动重启由新设置接管…");
-      } else if (pendingModelName) {
-        text = busy
-          ? tx("collie.pendingRouterModelBusy", "已切至 {name}（本轮回复结束后，点「交接并重启生效」由新模型接管）", { name: pendingModelName })
-          : tx("collie.pendingRouterModelIdle", "已切至 {name}，点「交接并重启生效」后新模型接管", { name: pendingModelName });
-      } else {
-        text = busy
-          ? tx("collie.pendingRouterBusy", "新配置已保存（本轮回复结束后，点「交接并重启生效」生效）")
-          : tx("collie.pendingRouterIdle", "新配置已保存，点「交接并重启生效」后新设置接管");
-      }
-    }
-    const dotCls = handoverActive ? "working" : "blocked";
-    const btnHtml = handoverActive
-      ? `<button type="button" class="rp-btn" data-act="router-restart-apply" disabled aria-busy="true">${esc(tx("collie.handover", "正在交接记忆…"))}</button>`
-      : `<button type="button" class="rp-btn" data-act="router-restart-apply">${esc(tx("collie.pendingRouterApply", "交接并重启生效"))}</button>`;
-    const html = show ? `<span class="dot ${dotCls}" aria-hidden="true"></span><span class="rp-text" title="${esc(text)}">${esc(text)}</span>${btnHtml}` : "";
+    if (!(r.alive && r.pending)) chpPendingModelName = "";
+    // Model/settings switches now hand over seamlessly in the background without an amber top banner.
     const colBar = $("#collie-pending-bar");
     const setBar = $("#settings-pending-bar");
     const peerReqBar = $("#peer-req-bar");
@@ -68,14 +35,14 @@
     const pHtml = pin > 0
       ? `<span class="dot blocked" aria-hidden="true"></span><span class="rp-text" title="${esc(peerText)}">${esc(peerText)}</span><button type="button" class="rp-btn" data-peer-open="list">${esc(tx("common.review", "去审批"))}</button>`
       : "";
-    const colBarChanged = !!(colBar && (colBar.hidden !== !show || colBar._html !== html));
+    const colBarChanged = !!(colBar && (!colBar.hidden || colBar._html));
     const peerBarChanged = !!(peerReqBar && (peerReqBar.hidden !== (pin <= 0) || peerReqBar._html !== pHtml));
     const collieChromeChanged = colBarChanged || peerBarChanged;
     const applyCollieBars = () => {
       if (colBar) {
-        colBar.hidden = !show;
-        colBar.classList?.toggle("is-handover", !!(show && handoverActive));
-        if (colBar._html !== html) { colBar._html = html; colBar.innerHTML = html; }
+        colBar.hidden = true;
+        colBar.classList?.remove("is-handover");
+        if (colBar._html) { colBar._html = ""; colBar.innerHTML = ""; }
       }
       if (peerReqBar) {
         peerReqBar.hidden = pin <= 0;
@@ -92,9 +59,9 @@
       }
     }
     if (setBar) {
-      setBar.hidden = !show;
-      setBar.classList?.toggle("is-handover", !!(show && handoverActive));
-      if (setBar._html !== html) { setBar._html = html; setBar.innerHTML = html; }
+      setBar.hidden = true;
+      setBar.classList?.remove("is-handover");
+      if (setBar._html) { setBar._html = ""; setBar.innerHTML = ""; }
     }
     if (toastHost?.children?.length > 0) syncToastTopOffset(toastHost);
     return collieChromeChanged;
@@ -127,7 +94,7 @@
     if (model) parts.push(esc(model.split("/").pop()) + (r.model ? "" : esc(tx("common.defaultParen", "（默认）"))));
     if (r.effort) parts.push(esc(tx("effort.prefix", "思考 {v}", { v: EFFORT_LABEL[r.effort] || r.effort })));
     el.innerHTML = parts.join(" · ");
-    el.title = tx("collie.modelTitle", "Collie 自己用的模型{model}{effort}（自动化 → 设置 → Collie 自己）", { model: model ? tx("collie.modelColon", "：{model}", { model }) : "", effort: r.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: r.effort }) : "" });
+    el.title = tx("collie.modelTitle", "Collie 自己用的模型{model}{effort}（设置 → Collie 与派活）", { model: model ? tx("collie.modelColon", "：{model}", { model }) : "", effort: r.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: r.effort }) : "" });
     syncQuotaContext();
     renderCollieHead();
   }
@@ -135,7 +102,7 @@
   const CHP_NUDGE_PCT = 75;
   const CHP_RING_C = 2 * Math.PI * 6;
   const CHP_DONE_WINDOW_MS = 90000;
-  let chpSig = "", chpPopSig = "", chpOpen = false, chpInitBound = false;
+  let chpSig = "", chpPopSig = "", chpOpen = false, chpInitBound = false, chpMaintOpen = false;
   let chpModelsInfo = null, chpModelsKind = "";
   let chpModelsLoading = false, chpModelsErr = false, chpModelsSeq = 0;
   let chpSettingsBase = null, chpSettingsLoaded = false, chpSettingsLoading = false;
@@ -319,14 +286,35 @@
     if (!alive && r && r.error && r.error.code === "auth") {
       return { dot: "blocked", human: tx("collie.head.cliAuthNeeded", "底层引擎待登录"), active: false, warn: false, pct, handover: false };
     }
+    if (r && r.error && r.error.code === "region") {
+      return { dot: "blocked", human: tx("collie.head.regionBlocked", "地区受限"), active: false, warn: false, pct, handover: false };
+    }
     if (!alive) {
       return { dot: "asleep", human: tx("collie.head.asleep", "休眠中"), active: false, warn: false, pct, handover: false };
     }
     return { dot: "online", human: tx("collie.head.online", "在线"), idle: true, active: false, warn, pct, handover: false };
   }
 
+  function chpPendingTargetName(r) {
+    if (chpPendingModelName) return chpPendingModelName;
+    const setObj = (chpSettingsLoaded && chpSettingsBase) || autoCache?.settings?.data?.settings;
+    const targetModel = setObj && typeof setObj.router_model === "string" ? setObj.router_model : null;
+    if (targetModel === null || targetModel === (r?.model || "")) return "";
+    if (targetModel === "") return tx("collie.head.modelDefault", "默认模型");
+    const targetKind = chpKindKey(setObj.router_kind || r?.kind || "claude");
+    const info = (chpModelsKind === targetKind ? chpModelsInfo : null) || modelInfoResolved[targetKind + "@"];
+    return (info?.models || []).find((m) => m && m.id === targetModel)?.label || onbHumanModelId(targetModel);
+  }
   function chpHeadModelText(r) {
     r = r || {};
+    if (r.alive && r.pending) {
+      const pendingName = chpPendingTargetName(r);
+      if (pendingName) {
+        return (r.handover || chpOptimisticHandover)
+          ? tx("collie.head.modelSwitchingSub", "正在切换至 {name}…", { name: pendingName })
+          : tx("collie.head.modelPendingSub", "已选 {name} · 空闲后生效", { name: pendingName });
+      }
+    }
     const kind = chpRouterKindKey((chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || onb.data?.current || "");
     const info = kind ? ((chpModelsKind === kind && chpModelsInfo) || modelInfoResolved[kind + "@"] || onbModelInfo(chpWebKindOf(kind))) : null;
     const rawId = (r.alive ? r.model : (chpResolvedCheckedModel(r) || r.model)) || r.model || chpResolvedCheckedModel(r) || onb.data?.model || info?.default || "";
@@ -662,7 +650,7 @@
         </div>` : "";
 
     const modelHint = (r.pending || r.alive)
-      ? tx("collie.head.modelPending", "重启后生效")
+      ? tx("collie.head.modelAuto", "空闲后自动生效")
       : tx("collie.head.modelInstant", "即时生效");
     const rotateHint = rotate > 0
       ? tx("collie.head.autoRotate", "自动交接 {pct}%（上限 150k）", { pct: rotate })
@@ -705,6 +693,34 @@
         <button type="button" class="chp-restore-btn" data-restore-primary${chpRestoringPrimary ? " disabled" : ""}>${esc(chpRestoringPrimary ? tx("collie.head.fallbackRestoring", "切回中…") : tx("collie.head.fallbackRestore", "切回主模型"))}</button>
       </div>`;
     })() : "";
+
+    const pausedNow = !!sup.paused;
+    const outdatedList = typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines() : [];
+    const showMaintUpdate = !!(typeof updateFlow !== "undefined" && (updateFlow.busy || updateFlow.phase === "failed" || outdatedList.length > 0));
+    const maintUpdateLabel = typeof updateFlow !== "undefined" && updateFlow.phase === "updating"
+      ? tx("upd.updatingStep", "更新中{step}…", { step: updateFlow.total > 1 ? ` ${updateFlow.index}/${updateFlow.total}` : "" })
+      : typeof updateFlow !== "undefined" && updateFlow.phase === "restarting"
+        ? tx("upd.restarting", "重启中…")
+        : typeof updateFlow !== "undefined" && updateFlow.phase === "reconnecting"
+          ? tx("upd.reconnecting", "重连中…")
+          : typeof updateFlow !== "undefined" && updateFlow.phase === "failed"
+            ? tx("upd.retry", "重试更新")
+            : tx("upd.toVer", "更新到 {ver}", { ver: (typeof updateFlow !== "undefined" && updateFlow.targetVersion) || (typeof versionInfo !== "undefined" && versionInfo.latest) || "" });
+    const maintUpdateBtnHtml = showMaintUpdate
+      ? `<button type="button" class="chp-maint-btn is-update" data-chp-maint="update"${typeof updateFlow !== "undefined" && updateFlow.busy ? " disabled" : ""}><span>${esc(maintUpdateLabel)}</span></button>`
+      : "";
+    const maintFoldHtml = `
+      <details class="pop-sec chp-maint-fold"${chpMaintOpen ? " open" : ""}>
+        <summary class="chp-maint-sum">${esc(tx("collie.head.maintFold", "排障与维护"))}</summary>
+        <div class="chp-maint-list">
+          ${maintUpdateBtnHtml}
+          <button type="button" class="chp-maint-btn" data-chp-maint="quota"><span>${esc(tx("collie.menuQuota", "订阅额度"))}</span><span class="chp-maint-sub" id="chp-quota-sub">${esc(tx("common.view", "查看"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="router-open"><span>${esc(tx("collie.menuRouterTerm", "查看 Collie 的终端"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="router-restart"><span>${esc(tx("collie.menuRestart", "重启 Collie"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="pause"><span>${esc(pausedNow ? tx("collie.menuResume", "恢复投递") : tx("collie.menuPause", "暂停投递"))}</span></button>
+          <button type="button" class="chp-maint-btn" data-chp-maint="open-prefs"><span>${esc(tx("collie.head.openSettings", "打开全部设置"))}</span></button>
+        </div>
+      </details>`;
 
     return `
       <div class="pop-head${longBadge ? " is-long-badge" : ""}">
@@ -751,7 +767,8 @@
             </button>
           </div>
         </div>
-      </div>`;
+      </div>
+      ${maintFoldHtml}`;
   }
 
   function renderCollieHeadPop() {
@@ -782,6 +799,9 @@
       (chpPreviewInfo && chpPreviewInfo.default) || "",
       ((chpPreviewInfo && chpPreviewInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
       chpEngineSaving ? 1 : 0, chpEngineErr,
+      sup.paused ? 1 : 0, chpMaintOpen ? 1 : 0,
+      typeof updateFlow !== "undefined" ? `${updateFlow.phase}:${updateFlow.index}/${updateFlow.total}` : "",
+      typeof outdatedOnlineMachines === "function" ? outdatedOnlineMachines().length : 0,
     ].join("|");
     if (sig === chpPopSig && pop.innerHTML) return;
     chpPopSig = sig;
@@ -941,17 +961,10 @@
       if (view === "collie" && onb.loadState === "ok" && onbPhase() === "ready") {
         try { renderSuper({ force: true }); } catch {}
       }
-      const switchedMsg = tx("collie.head.modelSwitched", "已切换模型为 {name}", { name });
-      const pendingBar = $("#collie-pending-bar");
-      const vCollie = $("#v-collie");
-      const pendingBarShown = !!(pendingBar && !pendingBar.hidden && vCollie && !vCollie.hidden);
-      if (pendingBarShown) {
-        if (typeof document.ariaNotify === "function") {
-          try { document.ariaNotify(switchedMsg, { priority: "normal" }); } catch {}
-        }
-      } else {
-        toast(switchedMsg);
-      }
+      const switchedMsg = (sup.router && sup.router.alive && !wasFallback && id !== prevRunningModel)
+        ? tx("collie.head.modelSwitchedAuto", "已切至 {name}，本轮空闲后自动无感生效", { name })
+        : tx("collie.head.modelSwitched", "已切换模型为 {name}", { name });
+      toast(switchedMsg);
       api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
     } catch (err) {
       chpModelSaving = null;
@@ -1387,11 +1400,52 @@
       const pick = e.target.closest("[data-pick-model]");
       if (pick && pop.contains(pick)) { chpPickModel(pick.dataset.pickModel || ""); return; }
       const ho = e.target.closest("[data-handover-btn]");
-      if (ho && pop.contains(ho) && !ho.disabled) chpManualHandover();
+      if (ho && pop.contains(ho) && !ho.disabled) { chpManualHandover(); return; }
+      const maintBtn = e.target.closest("[data-chp-maint]");
+      if (maintBtn && pop.contains(maintBtn) && !maintBtn.disabled) {
+        const mAct = maintBtn.dataset.chpMaint;
+        closeCollieHeadPop();
+        if (mAct === "update") {
+          if (typeof runUpdateAll === "function") runUpdateAll();
+          return;
+        }
+        if (mAct === "quota") { window.__collieQuota?.open?.(); return; }
+        if (mAct === "router-open") {
+          const p = paneOf(ROUTER);
+          if (p) location.hash = "#/p/" + encodeURIComponent(p); else toast(tx("collie.asleepHint", "Collie 还在休眠；发一条消息就会唤醒它"));
+          return;
+        }
+        if (mAct === "router-restart") {
+          if (!confirm(tx("collie.restartConfirm", "重启 Collie？它会读自己的记忆恢复上下文，排队的消息不会丢。"))) return;
+          api("/api/super/router/restart", { method: "POST", body: {} })
+            .then(() => toast(tx("collie.restarting", "Collie 正在重启")))
+            .catch((err) => toast(err.message, "attn"));
+          return;
+        }
+        if (mAct === "pause") {
+          fetchSettingsCached().then((data) => {
+            const cur = (data || {}).settings || {};
+            return api("/api/super/settings", { body: { settings: { ...cur, paused: !cur.paused } } }).then((res) => {
+              cacheSettingsData(res, true);
+              toast(cur.paused ? tx("collie.resumedToast", "已恢复投递") : tx("collie.pausedToast", "已暂停投递"));
+            });
+          }).catch((err) => toast(err.message, "attn"));
+          return;
+        }
+        if (mAct === "open-prefs") {
+          location.hash = "#/prefs";
+          return;
+        }
+      }
     });
+    pop.addEventListener("toggle", (e) => {
+      if (e.target && e.target.classList?.contains?.("chp-maint-fold")) {
+        chpMaintOpen = !!e.target.open;
+      }
+    }, true);
     // Opening the other top-right surfaces must dismiss the head pop first.
     document.addEventListener("click", (e) => {
-      if (e.target && e.target.closest && (e.target.closest("#collie-menu-btn") || e.target.closest("#super-search-btn"))) {
+      if (e.target && e.target.closest && e.target.closest("#super-search-btn")) {
         closeCollieHeadPop();
       }
     }, true);

@@ -1,16 +1,31 @@
   const CHATTER = /\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$/;
   const WORKER_ERR_CHATTER = /\s(?:出错了(?:（已自动重试\s*\d+\s*次）)?[：:]|的\s+\S+\s+没有跑起来（或已退出），任务没发出去)/;
   const WORKER_SLEEP_CHATTER = /^已自动休眠\s+\S+/;
-  const workerChatter = (e) => e.ref && e.ref !== ROUTER && (
+  const WORKER_REPORT_EVENT = /\s(?:回报[：:]|reported:)/i;
+  const INTERNAL_MAINT_EVENT = /^(?:Collie\s+(?:睡一会儿|醒了|的上下文|换了一个新会话|卡住了\s+\d+\s+分钟|新模型配置已保存)|Hub\s+重启后已自动清理上次未完成的整理记忆工作区|Collie\s+(?:switched to a new session|is handing over|is dreaming|woke up|context))/i;
+  const isPeerEventRef = (ref) => {
+    const r = String(ref || "");
+    return r.startsWith("peer:") || r.startsWith("peer-req:");
+  };
+  const workerChatter = (e) => e.ref && e.ref !== ROUTER && !isPeerEventRef(e.ref) && (
     ((e.tone === "done" || e.tone === "info" || e.tone === "blocked") && CHATTER.test(e.text)) ||
     (e.tone === "info" && WORKER_SLEEP_CHATTER.test(e.text)) ||
     (e.tone === "error" && WORKER_ERR_CHATTER.test(e.text))
+  );
+  const workerReportEvent = (e) => !!(
+    e && e.role === "event" && e.ref && e.ref !== ROUTER && !isPeerEventRef(e.ref) &&
+    e.tone !== "spawn" && e.tone !== "error" && e.tone !== "blocked" &&
+    WORKER_REPORT_EVENT.test(String(e.text || ""))
+  );
+  const internalMaintEvent = (e) => !!(
+    e && e.role === "event" && e.tone === "info" && !isPeerEventRef(e.ref) &&
+    INTERNAL_MAINT_EVENT.test(String(e.text || ""))
   );
   const isHiddenSuperEntry = (e) => {
     if (!e) return true;
     if (e.role === "user" && e.in_place && e.re?.entry) return true;
     if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") return true;
-    if (e.role === "event" && workerChatter(e)) return true;
+    if (e.role === "event" && (workerChatter(e) || workerReportEvent(e) || internalMaintEvent(e))) return true;
     return false;
   };
   const isSubstantiveUnread = (e) => {
@@ -1244,6 +1259,49 @@
     return { layoutChanged: false };
   }
   function patchDecisionWrapInPlace(oldOpts, newOpts) {
+    if (oldOpts?.classList?.contains?.("reply-receipt-wrap") && newOpts?.classList?.contains?.("reply-receipt-wrap")) {
+      const oldInner = oldOpts.querySelector?.(":scope > .reply-receipt") || oldOpts.querySelector?.(".reply-receipt");
+      const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
+      const innerRes = oldInner && newInner ? patchReplyReceiptInPlace(oldInner, newInner) : null;
+      if (!innerRes) return null;
+      const oldSlot = oldOpts.querySelector?.(":scope > .silent-ack-slot");
+      const newSlot = newOpts.querySelector?.(":scope > .silent-ack-slot");
+      if (newSlot && !oldSlot) {
+        oldOpts.appendChild(newSlot);
+        return { layoutChanged: true };
+      }
+      if (!newSlot && oldSlot && oldSlot.parentNode === oldOpts) {
+        oldOpts.removeChild(oldSlot);
+        return { layoutChanged: true };
+      }
+      if (newSlot && oldSlot) {
+        const ob = oldSlot.querySelector?.(".silent-ack"), nb = newSlot.querySelector?.(".silent-ack");
+        if (ob && nb) {
+          if (ob.title !== nb.title) ob.title = nb.title;
+          const ar = nb.getAttribute?.("aria-label");
+          if (ar != null && ob.getAttribute?.("aria-label") !== ar) ob.setAttribute?.("aria-label", ar);
+          const ot = ob.querySelector?.(".ack-reveal-txt"), nt = nb.querySelector?.(".ack-reveal-txt");
+          if (ot && nt && ot.textContent !== nt.textContent) ot.textContent = nt.textContent;
+        }
+      }
+      return innerRes;
+    }
+    if (oldOpts?.classList?.contains?.("reply-receipt") && newOpts?.classList?.contains?.("reply-receipt-wrap")) {
+      const newInner = newOpts.querySelector?.(":scope > .reply-receipt") || newOpts.querySelector?.(".reply-receipt");
+      if (newInner && oldOpts.open) {
+        newInner.open = true;
+        newInner.setAttribute?.("open", "");
+      }
+      return null;
+    }
+    if (oldOpts?.classList?.contains?.("reply-receipt-wrap") && newOpts?.classList?.contains?.("reply-receipt")) {
+      const oldInner = oldOpts.querySelector?.(":scope > .reply-receipt") || oldOpts.querySelector?.(".reply-receipt");
+      if (oldInner?.open) {
+        newOpts.open = true;
+        newOpts.setAttribute?.("open", "");
+      }
+      return null;
+    }
     if (oldOpts?.classList?.contains?.("reply-receipt") && newOpts?.classList?.contains?.("reply-receipt")) {
       return patchReplyReceiptInPlace(oldOpts, newOpts);
     }
@@ -1353,6 +1411,14 @@
   };
   const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
+  const ICON_SILENT_PAW = `<svg class="ack-paw" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="7.2" cy="9.2" rx="1.9" ry="2.5" transform="rotate(-14 7.2 9.2)"/><ellipse cx="12" cy="7.2" rx="1.95" ry="2.6"/><ellipse cx="16.8" cy="9.2" rx="1.9" ry="2.5" transform="rotate(14 16.8 9.2)"/><path d="M12 11.7c-2.6 0-4.9 2.1-4.9 4.5 0 1.5 1.1 2.5 2.5 2.5 1 0 1.7-.4 2.4-.4s1.4.4 2.4.4c1.4 0 2.5-1 2.5-2.5 0-2.4-2.3-4.5-4.9-4.5z"/></svg>`;
+  function renderSilentAckSlotHtml(entryId = "", opts = null) {
+    const noted = tx("collie.silentAck.noted", "已记下");
+    const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+    const enterAttr = opts?.entering ? ' data-ack-enter="1"' : "";
+    const idAttr = entryId ? ` data-silent-ack="${esc(entryId)}"` : "";
+    return `<div class="silent-ack-slot"><button type="button" class="silent-ack"${idAttr}${enterAttr} title="${esc(noted)}" aria-label="${esc(aria)}" aria-expanded="false"><span class="ack-reveal-txt">${esc(noted)}</span>${ICON_SILENT_PAW}</button></div>`;
+  }
   const ICON_CHECK_BOX = `<svg class="reply-ack-box" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="4.5"/></svg>`;
   const ICON_ACK_DONE = `<svg class="reply-ack-done-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_SEND_UP = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
@@ -1464,7 +1530,8 @@
       const res = resolveDecisionInfo(e, idx, allEntries);
       if (res) {
         const atStr = res.at ? hhmm(res.at) : "";
-        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|${optList.join("\x1e")}`;
+        const hasSilentAck = !!(e.silent_ack && res.state !== "dismissed" && res.state !== "superseded");
+        return `rec|${curLang()}|${e.id}|${res.state}|${res.text || ""}|${atStr}|${res.sending ? 1 : 0}|${res.inPlace ? 1 : 0}|${e.pick?.by || ""}|sa:${hasSilentAck ? 1 : 0}|${optList.join("\x1e")}`;
       }
       return "";
     }
@@ -1511,7 +1578,7 @@
           : isInPlaceCustom ? "" : isCustom ? tx("collie.receiptReplied", "已文字回复") : tx("collie.receiptPicked", "已选：");
         const rawVal = isSuperseded ? ""
           : isDismissed ? tx("collie.receiptDismissedVal", "暂不处理")
-          : isInPlaceCustom ? plainLine(res.text || "") : isCustom ? "" : (res.text || "");
+          : isInPlaceCustom ? receiptSummaryText(res.text) : isCustom ? "" : (res.text || "");
         const val = (e.tone === "quota-switch" && curLang() === "en" && rawVal && !isDismissed && !isSuperseded && !isCustom) ? locEv(rawVal) : rawVal;
         const atStr = res.at ? hhmm(res.at) : "";
         const origHtml = optList.map((o) => {
@@ -1527,9 +1594,16 @@
         const settleRequested = !isDismissed && !isSuperseded && justSettledDecisions.has(e.id);
         const justSettled = settleRequested && !receiptAnimSeen.has(e.id);
         if (justSettled) markReceiptAnimSeen(e.id);
-        const noteHtml = isInPlaceCustom && res.text ? `<div class="rr-custom-note">${esc(res.text)}</div>` : "";
+        const notePlain = isInPlaceCustom && res.text ? threadEntryPlainText({ role: "user", text: res.text }).trim() : "";
+        const noteHtml = notePlain ? `<div class="rr-custom-note">${esc(notePlain)}</div>` : "";
         const stateClass = isSuperseded ? " is-superseded" : isDismissed ? " is-dismissed" : isCustom ? " is-replied" : "";
-        return `<details class="reply-receipt${stateClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${justSettled ? ' data-just-settled="1"' : ""}><summary>${ICON_RECEIPT_CHK}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
+        const receiptHtml = `<details class="reply-receipt${stateClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"${justSettled ? ' data-just-settled="1"' : ""}><summary>${ICON_RECEIPT_CHK}${lblHtml}${valHtml}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body">${noteHtml}<div class="rr-body-cap">${esc(tx("collie.origOptions", "原候选选项"))}</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
+        const hasSilentAck = !!(e.silent_ack && !isDismissed && !isSuperseded);
+        if (hasSilentAck) {
+          const entering = typeof isSilentAckEntering === "function" && isSilentAckEntering(e.id);
+          return `<div class="reply-receipt-wrap has-silent-ack" data-entry="${esc(e.id)}">${receiptHtml}${renderSilentAckSlotHtml(e.id, { entering })}</div>`;
+        }
+        return receiptHtml;
       }
       return "";
     }
@@ -1981,6 +2055,9 @@
       t = split.paths.length ? (split.body.trim() || tx("collie.attachMsg", "附件消息")) : split.body;
     }
     return t;
+  }
+  function receiptSummaryText(text) {
+    return plainLine(threadEntryPlainText({ role: "user", text: String(text || "") }));
   }
   function stripThreadMarkdownLine(raw) {
     return String(raw || "")
@@ -2503,6 +2580,7 @@
       if (e.picked || e.resolved || e.dismissed) h = Math.imul(h ^ 43, 16777619);
       if (e.claps) h = Math.imul(h ^ (((Number(e.claps) || 0) * 2654435761) >>> 0), 16777619);
       if (e.downvoted) h = Math.imul(h ^ 61, 16777619);
+      if (e.silent_ack) h = Math.imul(h ^ 67, 16777619);
       if (e.pick) {
         h = fnvHashStr(h, e.pick.state || "");
         h = fnvHashStr(h, e.pick.text || "");
@@ -4559,8 +4637,7 @@
       for (let i = end; i >= 0; i--) {
         const x = all[i];
         if (x.role !== "event" || x.ref !== worker || !x.id) continue;
-        if (x.ref === ROUTER && x.tone === "info") continue;
-        if (workerChatter(x)) continue;
+        if (isHiddenSuperEntry(x)) continue;
         return x.id;
       }
       return "";
@@ -4580,6 +4657,10 @@
     if (seq !== jumpSeq) return;
     if (!id) {
       cancelActiveJump();
+      if (typeof openWorkerDrawer === "function") {
+        openWorkerDrawer({ worker });
+        return;
+      }
       toast(tx("collie.recTooOld", "这条记录太早了，已经不在这里"));
       return;
     }

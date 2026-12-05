@@ -56,13 +56,15 @@ func TestSessionCloseAndIdleHerdContract(t *testing.T) {
 		name, src := pair[0], pair[1]
 		for _, want := range []string{
 			`data-act="close" class="danger" data-i18n="detail.closeWs">关闭会话（结束后台进程）</button>`,
-			`id="wd-stop-session"`,
 			`id="wd-mp-stop"`,
 			`id="wd-mp-stop-label"`,
 		} {
 			if !strings.Contains(src, want) {
 				t.Errorf("%s missing %q", name, want)
 			}
+		}
+		if strings.Contains(src, `id="wd-stop-session"`) {
+			t.Errorf("%s must keep worker stop action inside #wd-more-menu (#wd-mp-stop), not top bar", name)
 		}
 		if strings.Contains(src, `>关闭工作区</button>`) {
 			t.Errorf("%s still contains legacy 关闭工作区 button label", name)
@@ -327,18 +329,17 @@ async function flush() {
 
   const html1 = getEl("#live-list").innerHTML;
   const idleRow = rowOf(html1, "w1:p1");
-  assert.ok(rowHasClass(idleRow, "is-read-done"), "idle row carries is-read-done class: " + idleRow);
+  assert.ok(rowHasClass(idleRow, "is-read-done"), "idle standalone row carries is-read-done class: " + idleRow);
   assert.ok(!rowHasClass(idleRow, "is-running"), "idle row must NOT carry is-running: " + idleRow);
   assert.ok(idleRow.includes("dot read-done"), "idle row uses hollow read-done dot");
   assert.ok(!idleRow.includes("sub-done-cue"), "idle row does not show unread 刚完工 cue");
-  assert.ok(idleRow.includes('class="item-close-btn"') && idleRow.includes('data-side-close-ws="w1"') && !idleRow.includes("data-side-close-worker="),
-    "regular pane renders minimalist hover/focus close button targeting workspace w1");
+  assert.ok(!idleRow.includes('class="item-close-btn"'), "sidebar rows omit hover close button (stop lives in drawer More menu)");
 
   const runRow = rowOf(html1, "w3:p1");
-  assert.ok(runRow.includes('class="item-close-btn"') && runRow.includes('data-side-close-worker="wk-run"'),
-    "managed worker renders sibling close button targeting worker wk-run");
+  assert.ok(!runRow.includes('class="item-close-btn"') && !runRow.includes('class="item-th-btn"'),
+    "managed worker sidebar row omits hover close and thread mini-buttons");
 
-  // ── 2) Sidebar close button: cancel confirm -> 0 API calls; confirm -> routes correctly + optimistic cleanup ──
+  // ── 2) closeLiveSession: cancel confirm -> 0 API calls; confirm -> routes correctly + optimistic cleanup ──
   confirmNext = false;
   fetchCalls.length = 0;
   confirmCalls.length = 0;
@@ -349,7 +350,7 @@ async function flush() {
   getEl("#live-list").dispatch("click", { target: closeBtnCancel, button: 0 });
   await flush();
   const closeCalls = () => fetchCalls.filter((c) => c.url === "/api/super/stop" || /\/api\/workspaces\/.+\/close$/.test(c.url));
-  assert.equal(confirmCalls.length, 1, "sidebar close prompts confirmation");
+  assert.equal(confirmCalls.length, 1, "close prompts confirmation");
   assert.equal(closeCalls().length, 0, "cancelling confirm makes 0 close/stop API calls");
   assert.equal(T.getLocalState().agents.length, 3, "cancelled close keeps localState untouched");
 
@@ -389,7 +390,7 @@ async function flush() {
   assert.equal(T.getSup().workers.find((w) => w.name === "wk-run").ended, true, "successful stop marks sup.workers ended");
   assert.equal(getEl("#live-list").innerHTML.includes("w3%3Ap1"), false, "successful stop removes sidebar item immediately");
 
-  // ── 3) #worker-drawer header #wd-stop-session & mobile #wd-mp-stop ──
+  // ── 3) #worker-drawer More menu #wd-mp-stop (desktop & mobile) ──
   const wManaged = { pane_id: "w4:p1", workspace_id: "w4", name: "wk-drawer", kind: "codex", status: "done", is_agent: true, cwd: "/tmp/wd", created_at: ts };
   const wManual = { pane_id: "w5:p1", workspace_id: "w5", name: "manual-codex", kind: "codex", status: "idle", is_agent: true, cwd: "/tmp/m", created_at: ts };
   T.setLocalState({ ok: true, agents: [wManaged, wManual], shells: [], machines: oneMachine });
@@ -405,12 +406,11 @@ async function flush() {
   T.renderSide();
 
   T.openWorkerDrawer({ worker: "wk-drawer", paneId: "w4:p1" });
-  assert.equal(getEl("#wd-stop-session").hidden, false, "header #wd-stop-session visible for live managed worker");
-  assert.equal(getEl("#wd-mp-stop").hidden, false, "mobile #wd-mp-stop visible for live managed worker");
+  assert.equal(getEl("#wd-mp-stop").hidden, false, "More menu #wd-mp-stop visible for live managed worker");
   assert.equal(getEl("#wd-mp-stop-label").textContent, "停止任务并关闭会话");
 
   fetchCalls.length = 0;
-  getEl("#wd-stop-session").dispatch("click");
+  getEl("#wd-mp-stop").dispatch("click");
   await flush();
   assert.equal(closeCalls().length, 1);
   assert.equal(closeCalls()[0].url, "/api/super/stop");
@@ -421,8 +421,7 @@ async function flush() {
 
   // Regular pane opened in worker drawer -> uses /api/workspaces/{id}/close via #wd-mp-stop
   T.openWorkerDrawer({ paneId: "w5:p1" });
-  assert.equal(getEl("#wd-stop-session").hidden, false, "header #wd-stop-session visible for live regular pane");
-  assert.equal(getEl("#wd-mp-stop").hidden, false, "mobile #wd-mp-stop visible for live regular pane");
+  assert.equal(getEl("#wd-mp-stop").hidden, false, "More menu #wd-mp-stop visible for live regular pane");
   assert.equal(getEl("#wd-mp-stop-label").textContent, "关闭会话（结束后台进程）");
   fetchCalls.length = 0;
   getEl("#wd-mp-stop").dispatch("click");
@@ -434,7 +433,6 @@ async function flush() {
 
   // Historical ended worker -> stop/close controls stay hidden
   T.openWorkerDrawer({ worker: "wk-ended" });
-  assert.equal(getEl("#wd-stop-session").hidden, true, "ended worker hides #wd-stop-session");
   assert.equal(getEl("#wd-mp-stop").hidden, true, "ended worker hides #wd-mp-stop");
   T.closeWorkerDrawer({ immediate: true });
 
@@ -492,9 +490,9 @@ async function flush() {
   T.setView("collie", null);
   T.renderSide();
   const enRow = rowOf(getEl("#live-list").innerHTML, "w7:p1");
-  assert.ok(enRow.includes('title="Close session"'), "EN sidebar close button tooltip: " + enRow);
-  assert.ok(enRow.includes('aria-label="Close session codex-en"'), "EN sidebar close button disambiguated aria-label: " + enRow);
+  assert.ok(!enRow.includes("item-close-btn"), "EN sidebar row omits inline close button: " + enRow);
   T.openWorkerDrawer({ paneId: "w7:p1" });
+  assert.equal(getEl("#wd-mp-stop").hidden, false, "EN worker drawer overflow menu exposes stop/close action");
   assert.equal(getEl("#wd-mp-stop-label").textContent, "Close session");
   T.closeWorkerDrawer({ immediate: true });
 

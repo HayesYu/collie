@@ -47,6 +47,8 @@ type Super struct {
 	routerAskedChat        bool                    // whether the active router turn includes a human chat trigger
 	routerTurnTriggers     []string                // trigger IDs delivered to the router in the active/latest turn
 	routerTurnDeliverAfter map[string]int64        // trigger ID → max Entry idNum right before prompt delivery (immune to st.Entries head trimming)
+	routerSilentAckSeq     uint64                  // monotonic counter for live silent-ack flashes
+	routerSilentAck        *routerSilentAckState   // ephemeral silent-ack signal emitted when a human chat turn finishes cleanly without a reply
 	routerPendingAck       []pendingRouterDelivery // post-delivery consumption verification queue for the router
 	routerAckSeq           uint64                  // monotonic id generator for pendingRouterDelivery entries
 	routerAckDelay         time.Duration           // optional test override for router post-delivery ack delay
@@ -58,6 +60,8 @@ type Super struct {
 	routerRetryNextAt      time.Time               // scheduled fire time of the active router retry timer
 	routerRetryWaits       []time.Duration         // optional test override for router server-backoff waits
 	routerQuickRetryWaits  []time.Duration         // optional test override for router quick-retry waits
+	routerRegionRetryWaits []time.Duration         // optional test override for router region-restricted retry waits
+	routerLastPrompts      []string                // recent prompts delivered to router (for auth-wall self-trigger exclusion)
 	// routerErr is the classified last hard router failure (launch failure or
 	// exhausted API-error retries), surfaced as router.error for the Style A
 	// onboarding fail state. Cleared on successful launch, recovery, restart
@@ -78,6 +82,7 @@ type Super struct {
 	routerCanonicalLoaded      bool
 	routerWindowProbe          *routerWindowProbeCache
 	handover                   *handover            // set while the router writes its memory before a fresh session
+	pendingHandoverRetryAfter  time.Time            // backoff gate before retrying auto-handover for pending router config
 	dream                      *dreamRun            // set while Collie sleeps and a dream session tidies its memory
 	activeDreamPending         bool                 // persisted active_dream marker waiting for restart cleanup
 	dreamRetryAfter            time.Time            // backoff gate before retrying a deferred nightly dream
@@ -126,13 +131,18 @@ type Super struct {
 	workerSeenLive             map[string]bool                  // worker → observed alive in at least one live snapshot
 	workerMissed               map[string]int                   // worker → consecutive ticks absent from live snapshot
 	workerRetryWaits           []time.Duration                  // optional test override for worker API error retry backoff
+	workerRegionRetryWaits     []time.Duration                  // optional test override for worker region-restricted 400 retry backoff
 	workerFastSettleDelay      time.Duration                    // optional test override for fast-settle detection delay
 	workerBgRecheckInterval    time.Duration                    // optional test override for waiting-worker background recheck interval
 	workerAckDelay             time.Duration                    // optional test override for post-delivery consumption check delay
 	workerFlushGrace           time.Duration                    // optional test override for transcript flush grace re-check
 	bypassBlockedGraceOverride time.Duration                    // optional test override for bypass-mode worker blocked silence window
+	authWallConfirmDelay       time.Duration                    // optional test override for double-tick auth-wall re-scan confirmation (default 2.5s; <0 disables)
+	authWallPending            map[string]authWallPendingHit    // target ("collie" or worker name) → first-seen unconfirmed auth-wall candidate
+	workerLastPrompts          map[string][]string              // worker name → recent prompts delivered (for auth-wall self-trigger exclusion)
 	workerBlockedAt            map[string]time.Time             // worker → when current blocked dialog was first seen
 	workerBlockedSurfaced      map[string]bool                  // worker → whether current blocked dialog has surfaced to the human
+	workerBlockedActivity      map[string]workerBlockedActivity // worker → screen/revision activity baseline while blocked
 	workerRetryGen             map[string]uint64                // worker → monotonic retry generation token
 	workerRetryTimers          map[string]*time.Timer           // worker → active backoff retry timer
 	workerRetryInFlight        map[string]bool                  // worker → retry prompt delivery in progress / just sent
@@ -178,6 +188,154 @@ type workerWatchdogState struct {
 	lastAlertAt time.Time
 }
 
+type workerBlockedActivity struct {
+	paneID       string
+	revision     uint64
+	hash         string
+	lastActiveAt time.Time
+}
+
+const (
+	defaultAuthWallConfirmDelay = 2500 * time.Millisecond
+	authWallPendingStaleWindow  = 15 * time.Second
+	maxTrackedPromptsPerTarget  = 4
+)
+
+type authWallPendingHit struct {
+	paneID  string
+	rule    string
+	firstAt time.Time
+	lastAt  time.Time
+}
+
+func (sp *Super) recordRouterPromptLocked(prompt string) {
+	if sp == nil || strings.TrimSpace(prompt) == "" {
+		return
+	}
+	sp.routerLastPrompts = append(sp.routerLastPrompts, prompt)
+	if len(sp.routerLastPrompts) > maxTrackedPromptsPerTarget {
+		sp.routerLastPrompts = append([]string(nil), sp.routerLastPrompts[len(sp.routerLastPrompts)-maxTrackedPromptsPerTarget:]...)
+	}
+}
+
+func (sp *Super) recordWorkerPromptLocked(name, prompt string) {
+	if sp == nil || name == "" || strings.TrimSpace(prompt) == "" {
+		return
+	}
+	if sp.workerLastPrompts == nil {
+		sp.workerLastPrompts = map[string][]string{}
+	}
+	ps := append(sp.workerLastPrompts[name], prompt)
+	if len(ps) > maxTrackedPromptsPerTarget {
+		ps = append([]string(nil), ps[len(ps)-maxTrackedPromptsPerTarget:]...)
+	}
+	sp.workerLastPrompts[name] = ps
+}
+
+func (sp *Super) routerAuthDetectOptions(extraSpans ...string) cliAuthDetectOptions {
+	if sp == nil {
+		return cliAuthDetectOptions{
+			IgnoreSpans:             extraSpans,
+			AnchorAfterRouterPrompt: true,
+		}
+	}
+	sp.mu.Lock()
+	spans := make([]string, 0, len(sp.routerLastPrompts)+len(sp.routerPendingAck)+len(extraSpans))
+	spans = append(spans, sp.routerLastPrompts...)
+	for _, p := range sp.routerPendingAck {
+		if strings.TrimSpace(p.prompt) != "" {
+			spans = append(spans, p.prompt)
+		}
+	}
+	sp.mu.Unlock()
+	for _, s := range extraSpans {
+		if strings.TrimSpace(s) != "" {
+			spans = append(spans, s)
+		}
+	}
+	return cliAuthDetectOptions{
+		IgnoreSpans:             spans,
+		AnchorAfterRouterPrompt: true,
+	}
+}
+
+func (sp *Super) workerAuthDetectOptions(w *Worker, extraSpans ...string) cliAuthDetectOptions {
+	if sp == nil || w == nil {
+		return cliAuthDetectOptions{IgnoreSpans: extraSpans}
+	}
+	sp.mu.Lock()
+	ps := sp.workerLastPrompts[w.Name]
+	spans := make([]string, 0, len(ps)+len(extraSpans)+2)
+	spans = append(spans, ps...)
+	if ack, ok := sp.workerPendingAck[w.Name]; ok && strings.TrimSpace(ack.prompt) != "" {
+		spans = append(spans, ack.prompt)
+	}
+	if strings.TrimSpace(w.Task) != "" {
+		spans = append(spans, w.Task)
+	}
+	sp.mu.Unlock()
+	for _, s := range extraSpans {
+		if strings.TrimSpace(s) != "" {
+			spans = append(spans, s)
+		}
+	}
+	return cliAuthDetectOptions{
+		IgnoreSpans: spans,
+	}
+}
+
+// confirmAuthWall enforces a short re-scan confirmation window (default 2.5s)
+// on live running sessions before stopping a router or worker, so transient
+// tool/search output that scrolls off within a tick never triggers a false kill
+// while genuine interactive sign-in screens stay pinned and confirm promptly.
+func (sp *Super) confirmAuthWall(targetKey, paneID string, wall cliAuthWall, now time.Time) bool {
+	if sp == nil {
+		return true
+	}
+	delay := sp.authWallConfirmDelay
+	if delay < 0 {
+		return true
+	}
+	if delay == 0 {
+		delay = defaultAuthWallConfirmDelay
+	}
+	rule := firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason))
+	sp.mu.Lock()
+	if sp.authWallPending == nil {
+		sp.authWallPending = map[string]authWallPendingHit{}
+	}
+	prev, ok := sp.authWallPending[targetKey]
+	if !ok || prev.paneID != paneID || prev.rule != rule || now.Sub(prev.lastAt) > authWallPendingStaleWindow {
+		sp.authWallPending[targetKey] = authWallPendingHit{
+			paneID:  paneID,
+			rule:    rule,
+			firstAt: now,
+			lastAt:  now,
+		}
+		sp.mu.Unlock()
+		log.Printf("auth-wall candidate on %s (pane=%s rule=%s); awaiting %.1fs re-scan confirmation", targetKey, paneID, rule, delay.Seconds())
+		return false
+	}
+	if now.Sub(prev.firstAt) < delay {
+		prev.lastAt = now
+		sp.authWallPending[targetKey] = prev
+		sp.mu.Unlock()
+		return false
+	}
+	delete(sp.authWallPending, targetKey)
+	sp.mu.Unlock()
+	return true
+}
+
+func (sp *Super) clearAuthWallPending(targetKey string) {
+	if sp == nil || targetKey == "" {
+		return
+	}
+	sp.mu.Lock()
+	delete(sp.authWallPending, targetKey)
+	sp.mu.Unlock()
+}
+
 func (sp *Super) now() time.Time {
 	if sp != nil && sp.nowFn != nil {
 		return sp.nowFn()
@@ -204,25 +362,26 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	bin = stableBin(bin, dir)
 	sp := &Super{
 		s: s, dir: dir, bin: bin,
-		subs:                map[chan struct{}]bool{},
-		lastScreen:          map[string]screenMark{},
-		workerWatchdog:      map[string]workerWatchdogState{},
-		routerWakeCh:        make(chan struct{}, 1),
-		transcripts:         map[string]*transcript{},
-		noAgent:             map[string]time.Time{},
-		workerReadyAt:       map[string]time.Time{},
-		workerSeenLive:      map[string]bool{},
-		workerMissed:        map[string]int{},
-		workerRetryGen:      map[string]uint64{},
-		workerRetryTimers:   map[string]*time.Timer{},
-		workerRetryInFlight: map[string]bool{},
-		workerRetrySentAt:   map[string]time.Time{},
-		workerTurnAt:        map[string]time.Time{},
-		workerPromptAt:      map[string]time.Time{},
-		workerBaseline:      map[string]workerTurnBaseline{},
-		workerPendingAck:    map[string]pendingWorkerDelivery{},
-		sayDedup:            map[string]sayReceipt{},
-		gc:                  workerGCState{startedAt: time.Now()},
+		subs:                  map[chan struct{}]bool{},
+		lastScreen:            map[string]screenMark{},
+		workerWatchdog:        map[string]workerWatchdogState{},
+		routerWakeCh:          make(chan struct{}, 1),
+		transcripts:           map[string]*transcript{},
+		noAgent:               map[string]time.Time{},
+		workerReadyAt:         map[string]time.Time{},
+		workerSeenLive:        map[string]bool{},
+		workerMissed:          map[string]int{},
+		workerRetryGen:        map[string]uint64{},
+		workerRetryTimers:     map[string]*time.Timer{},
+		workerRetryInFlight:   map[string]bool{},
+		workerRetrySentAt:     map[string]time.Time{},
+		workerTurnAt:          map[string]time.Time{},
+		workerPromptAt:        map[string]time.Time{},
+		workerBlockedActivity: map[string]workerBlockedActivity{},
+		workerBaseline:        map[string]workerTurnBaseline{},
+		workerPendingAck:      map[string]pendingWorkerDelivery{},
+		sayDedup:              map[string]sayReceipt{},
+		gc:                    workerGCState{startedAt: time.Now()},
 	}
 	db, err := openDB(filepath.Join(dir, "herd.db")) // ~/.collie/collie.db belongs to another app
 	if err != nil {
@@ -516,6 +675,13 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	e := sp.addEntryReplyWithOriginLocked("collie", thread, text, peerRef, "", re, opts, check, externalOrigin, fs...)
 	sp.routerErr = nil
 	sp.routerRetries = 0
+	sp.routerSilentAck = nil
+	if re != nil && strings.TrimSpace(re.Entry) != "" {
+		if ref := sp.findEntryLocked(strings.TrimSpace(re.Entry)); ref != nil && ref.SilentAck {
+			ref.SilentAck = false
+			sp.persistEntryMutationLocked(ref)
+		}
+	}
 	sp.cancelRouterRetryLocked()
 	sp.clearBlockedTriggersLocked()
 	e.feishuOriginChain = originChain

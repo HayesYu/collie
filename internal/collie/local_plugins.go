@@ -46,6 +46,8 @@ const (
 	localPluginProbeCacheTTL       = 45 * time.Second
 	localPluginPreviewTTL          = 5 * time.Minute
 	localPluginProbeConcurrency    = 8
+	localPluginSWRProbeConcurrency = 2
+	localPluginSelfHealMaxAttempts = 6
 	localPluginMaxCmdArgs          = 64
 	localPluginMaxCmdArgLen        = 1024
 	localPluginMaxWebURLLen        = 2048
@@ -93,6 +95,13 @@ var (
 	pluginLookPathFn        = resolvePluginCommand
 	pluginProbeBinVersionFn = probePluginBinVersion
 	pluginRunGitReadOnlyFn  = runGitReadOnly
+
+	defaultLocalPluginSelfHealSchedule = []time.Duration{
+		15 * time.Second,
+		30 * time.Second,
+		60 * time.Second,
+		5 * time.Minute,
+	}
 
 	// Generic secret redaction patterns applied on top of SecretStore.Redact.
 	redactPEMRe    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
@@ -543,10 +552,15 @@ type cachedPluginProbe struct {
 }
 
 type pluginProbeFlight struct {
-	done   chan struct{}
-	forced bool
-	swr    bool
-	res    cachedPluginProbe
+	done     chan struct{}
+	forced   bool
+	swr      bool
+	selfHeal bool
+	res      cachedPluginProbe
+}
+
+type pluginSelfHeal struct {
+	cancel context.CancelFunc
 }
 
 type stagedPreviewItem struct {
@@ -612,22 +626,27 @@ type LocalPluginManager struct {
 	integrations *IntegrationManager
 	onChange     func()
 
-	mu                sync.Mutex
-	pluginLocks       map[string]*sync.Mutex
-	probeCache        map[string]cachedPluginProbe
-	probeFlights      map[string]*pluginProbeFlight
-	probeGen          map[string]uint64
-	globalProbeGen    uint64
-	probeTTL          time.Duration
-	probeRetryBackoff time.Duration
-	probeSem          chan struct{}
-	bgCtx             context.Context
-	bgCancel          context.CancelFunc
-	bgWG              sync.WaitGroup
-	previews          map[string]*pendingPluginPreview
-	batchPreviews     map[string]*pendingBatchUpdatePreview
-	lastSummary       LocalPluginsSummary
-	hasSummary        bool
+	mu                  sync.Mutex
+	pluginLocks         map[string]*sync.Mutex
+	probeCache          map[string]cachedPluginProbe
+	probeFlights        map[string]*pluginProbeFlight
+	probeGen            map[string]uint64
+	globalProbeGen      uint64
+	probeTTL            time.Duration
+	probeRetryBackoff   time.Duration
+	probeSem            chan struct{}
+	swrProbeSem         chan struct{}
+	selfHeals           map[string]*pluginSelfHeal
+	selfHealSchedule    []time.Duration
+	selfHealJitter      float64
+	selfHealMaxAttempts int
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
+	bgWG                sync.WaitGroup
+	previews            map[string]*pendingPluginPreview
+	batchPreviews       map[string]*pendingBatchUpdatePreview
+	lastSummary         LocalPluginsSummary
+	hasSummary          bool
 
 	// Optional per-manager overrides for deterministic unit tests.
 	runGitFn   func(ctx context.Context, cwd string, args ...string) (string, error)
@@ -649,18 +668,21 @@ func newLocalPluginManager(collieDir, home string, secrets *SecretStore, integra
 		home = inferHomeForCollieDir(collieDir)
 	}
 	return &LocalPluginManager{
-		collieDir:     collieDir,
-		home:          home,
-		secrets:       secrets,
-		integrations:  integrations,
-		onChange:      onChange,
-		pluginLocks:   map[string]*sync.Mutex{},
-		probeCache:    map[string]cachedPluginProbe{},
-		probeFlights:  map[string]*pluginProbeFlight{},
-		probeGen:      map[string]uint64{},
-		probeSem:      make(chan struct{}, localPluginProbeConcurrency),
-		previews:      map[string]*pendingPluginPreview{},
-		batchPreviews: map[string]*pendingBatchUpdatePreview{},
+		collieDir:      collieDir,
+		home:           home,
+		secrets:        secrets,
+		integrations:   integrations,
+		onChange:       onChange,
+		pluginLocks:    map[string]*sync.Mutex{},
+		probeCache:     map[string]cachedPluginProbe{},
+		probeFlights:   map[string]*pluginProbeFlight{},
+		probeGen:       map[string]uint64{},
+		probeSem:       make(chan struct{}, localPluginProbeConcurrency),
+		swrProbeSem:    make(chan struct{}, localPluginSWRProbeConcurrency),
+		selfHeals:      map[string]*pluginSelfHeal{},
+		selfHealJitter: 0.25,
+		previews:       map[string]*pendingPluginPreview{},
+		batchPreviews:  map[string]*pendingBatchUpdatePreview{},
 	}
 }
 
@@ -676,6 +698,12 @@ func (m *LocalPluginManager) ensureProbeStateLocked() {
 	}
 	if m.probeSem == nil {
 		m.probeSem = make(chan struct{}, localPluginProbeConcurrency)
+	}
+	if m.swrProbeSem == nil {
+		m.swrProbeSem = make(chan struct{}, localPluginSWRProbeConcurrency)
+	}
+	if m.selfHeals == nil {
+		m.selfHeals = map[string]*pluginSelfHeal{}
 	}
 }
 
@@ -724,6 +752,7 @@ func (m *LocalPluginManager) StartWarmup(ctx context.Context) {
 	}
 	bgCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
+	m.cancelAllSelfHealsLocked()
 	if m.bgCancel != nil {
 		m.bgCancel()
 	}
@@ -742,12 +771,13 @@ func (m *LocalPluginManager) StartWarmup(ctx context.Context) {
 	}()
 }
 
-// Stop cancels in-flight background warmup/SWR probes and waits up to timeout.
+// Stop cancels in-flight background warmup/SWR/self-heal probes and waits up to timeout.
 func (m *LocalPluginManager) Stop(timeout time.Duration) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
+	m.cancelAllSelfHealsLocked()
 	cancel := m.bgCancel
 	m.mu.Unlock()
 	if cancel != nil {
@@ -836,10 +866,12 @@ func (m *LocalPluginManager) invalidateCache(id string) {
 		m.probeCache = map[string]cachedPluginProbe{}
 		m.probeFlights = map[string]*pluginProbeFlight{}
 		m.globalProbeGen++
+		m.cancelAllSelfHealsLocked()
 	} else {
 		delete(m.probeCache, id)
 		delete(m.probeFlights, id)
 		m.probeGen[id]++
+		m.cancelSelfHealLocked(id)
 	}
 	m.mu.Unlock()
 }
@@ -1353,23 +1385,51 @@ func checkSafeFilePerms(path string) error {
 	return nil
 }
 
+// evalSymlinksLoose resolves symlinks for p even when one or more trailing
+// path segments do not exist yet. It walks upward with os.Lstat to find the
+// nearest existing ancestor, resolves symlinks on that ancestor, and rejoins
+// the missing tail segments. If symlink resolution fails (for example, on a
+// broken symlink), it falls back to filepath.Clean(p) so containment checks
+// remain fail-closed.
+func evalSymlinksLoose(p string) string {
+	if p == "" {
+		return ""
+	}
+	clean := filepath.Clean(p)
+	cur := clean
+	var missingRev []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		missingRev = append(missingRev, filepath.Base(cur))
+		cur = parent
+	}
+	realAnc, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return clean
+	}
+	if len(missingRev) == 0 {
+		return filepath.Clean(realAnc)
+	}
+	parts := make([]string, 0, 1+len(missingRev))
+	parts = append(parts, realAnc)
+	for i := len(missingRev) - 1; i >= 0; i-- {
+		parts = append(parts, missingRev[i])
+	}
+	return filepath.Join(parts...)
+}
+
 func isWithinDir(target, root string) bool {
 	if root == "" || target == "" {
 		return false
 	}
-	rClean := filepath.Clean(root)
-	tClean := filepath.Clean(target)
-	if rEval, err := filepath.EvalSymlinks(rClean); err == nil {
-		rClean = rEval
-	}
-	if tEval, err := filepath.EvalSymlinks(tClean); err == nil {
-		tClean = tEval
-	} else {
-		// Target file may not exist yet: resolve parent directory if possible.
-		if pEval, err := filepath.EvalSymlinks(filepath.Dir(tClean)); err == nil {
-			tClean = filepath.Join(pEval, filepath.Base(tClean))
-		}
-	}
+	rClean := evalSymlinksLoose(root)
+	tClean := evalSymlinksLoose(target)
 	rel, err := filepath.Rel(rClean, tClean)
 	if err != nil {
 		return false
@@ -1443,14 +1503,7 @@ func canonicalPluginPath(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
 	}
-	clean := filepath.Clean(p)
-	if eval, err := filepath.EvalSymlinks(clean); err == nil {
-		return filepath.Clean(eval)
-	}
-	if pEval, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
-		return filepath.Clean(filepath.Join(pEval, filepath.Base(clean)))
-	}
-	return clean
+	return evalSymlinksLoose(p)
 }
 
 func sameLocalPluginFile(a, b string) bool {
@@ -2197,11 +2250,171 @@ func (m *LocalPluginManager) finishProbeFlight(id string, fl *pluginProbeFlight,
 			stateChanged = true
 		}
 		m.probeCache[id] = finalRes
+		if finalRes.state == "error" && isTransientTimeoutProbe(finalRes) {
+			m.scheduleSelfHealLocked(id)
+		} else {
+			m.cancelSelfHealLocked(id)
+		}
 	}
 	fl.res = finalRes
 	close(fl.done)
 	m.mu.Unlock()
 	return stateChanged
+}
+
+func (m *LocalPluginManager) effectiveSelfHealMaxAttempts() int {
+	m.mu.Lock()
+	n := m.selfHealMaxAttempts
+	m.mu.Unlock()
+	if n > 0 {
+		return n
+	}
+	return localPluginSelfHealMaxAttempts
+}
+
+func (m *LocalPluginManager) nextSelfHealDelay(id string, attempt int) time.Duration {
+	m.mu.Lock()
+	sched := m.selfHealSchedule
+	jitter := m.selfHealJitter
+	m.mu.Unlock()
+	if len(sched) == 0 {
+		sched = defaultLocalPluginSelfHealSchedule
+	}
+	idx := attempt
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sched) {
+		idx = len(sched) - 1
+	}
+	base := sched[idx]
+	if base <= 0 {
+		base = time.Millisecond
+	}
+	if jitter <= 0 {
+		return base
+	}
+	// Deterministic per-plugin stagger in [0, base*jitter] using FNV-1a so
+	// sibling plugins that timed out together wake up spread out.
+	h := uint32(2166136261)
+	for i := 0; i < len(id); i++ {
+		h ^= uint32(id[i])
+		h *= 16777619
+	}
+	h ^= uint32(attempt + 1)
+	h *= 16777619
+	extra := time.Duration((float64(h%1000) / 1000.0) * float64(base) * jitter)
+	return base + extra
+}
+
+func (m *LocalPluginManager) cancelSelfHealLocked(id string) {
+	if sh := m.selfHeals[id]; sh != nil {
+		if sh.cancel != nil {
+			sh.cancel()
+		}
+		delete(m.selfHeals, id)
+	}
+}
+
+func (m *LocalPluginManager) cancelAllSelfHealsLocked() {
+	for id, sh := range m.selfHeals {
+		if sh != nil && sh.cancel != nil {
+			sh.cancel()
+		}
+		delete(m.selfHeals, id)
+	}
+}
+
+// scheduleSelfHealLocked ensures at most one staggered background backoff
+// self-heal goroutine is active for a plugin that entered error via transient
+// timeout. Only runs when bound to a Hub lifecycle context via StartWarmup.
+func (m *LocalPluginManager) scheduleSelfHealLocked(id string) {
+	if id == "" || m.bgCtx == nil || m.bgCtx.Err() != nil {
+		return
+	}
+	m.ensureProbeStateLocked()
+	if m.selfHeals[id] != nil {
+		return
+	}
+	healCtx, cancel := context.WithCancel(m.bgCtx)
+	heal := &pluginSelfHeal{cancel: cancel}
+	m.selfHeals[id] = heal
+	m.bgWG.Add(1)
+	go m.runSelfHeal(id, heal, healCtx)
+}
+
+func (m *LocalPluginManager) runSelfHeal(id string, heal *pluginSelfHeal, healCtx context.Context) {
+	defer m.bgWG.Done()
+	defer func() {
+		heal.cancel()
+		m.mu.Lock()
+		if m.selfHeals[id] == heal {
+			delete(m.selfHeals, id)
+		}
+		m.mu.Unlock()
+	}()
+
+	maxAttempts := m.effectiveSelfHealMaxAttempts()
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		wait := m.nextSelfHealDelay(id, attempt)
+		timer := time.NewTimer(wait)
+		select {
+		case <-healCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if healCtx.Err() != nil {
+			return
+		}
+
+		it, err := m.findByID(id)
+		if err != nil || it == nil || it.meta.Disabled || it.permError != "" {
+			return
+		}
+
+		m.mu.Lock()
+		m.ensureProbeStateLocked()
+		if m.selfHeals[id] != heal || healCtx.Err() != nil {
+			m.mu.Unlock()
+			return
+		}
+		if cached, ok := m.probeCache[id]; ok && (!isTransientTimeoutProbe(cached) || cached.state != "error") {
+			m.mu.Unlock()
+			return
+		}
+		if fl := m.probeFlights[id]; fl != nil {
+			m.mu.Unlock()
+			select {
+			case <-fl.done:
+			case <-healCtx.Done():
+				return
+			}
+			if !isTransientTimeoutProbe(fl.res) || fl.res.state != "error" {
+				return
+			}
+			continue
+		}
+		fl := &pluginProbeFlight{done: make(chan struct{}), forced: false, swr: false, selfHeal: true}
+		m.probeFlights[id] = fl
+		startGen := m.currentProbeGenLocked(id)
+		m.bgWG.Add(1)
+		go m.executeProbeFlight(it, fl, startGen, true)
+		m.mu.Unlock()
+
+		select {
+		case <-fl.done:
+		case <-healCtx.Done():
+			return
+		}
+		if !isTransientTimeoutProbe(fl.res) || fl.res.state != "error" {
+			if fl.res.state == "connected" {
+				log.Printf("plugin self-heal recovered id=%s state=%s attempt=%d", id, fl.res.state, attempt+1)
+			}
+			return
+		}
+	}
+	log.Printf("plugin self-heal stopped after max attempts id=%s attempts=%d", id, maxAttempts)
 }
 
 func (m *LocalPluginManager) executeProbeFlight(it *discoveredLocalPlugin, fl *pluginProbeFlight, startGen uint64, notifyOnChange bool) {
@@ -2210,10 +2423,25 @@ func (m *LocalPluginManager) executeProbeFlight(it *discoveredLocalPlugin, fl *p
 	m.ensureProbeStateLocked()
 	baseCtx := m.backgroundCtxLocked()
 	sem := m.probeSem
+	swrSem := m.swrProbeSem
 	runFn := m.runProbeFn
 	m.mu.Unlock()
 	if runFn == nil {
 		runFn = m.runProbe
+	}
+
+	// Throttle background SWR and self-heal probes to avoid cold-start CPU
+	// thundering herds while keeping deadlines strictly post-acquisition.
+	if (fl.swr || fl.selfHeal) && swrSem != nil {
+		select {
+		case swrSem <- struct{}{}:
+			defer func() { <-swrSem }()
+		case <-baseCtx.Done():
+			res := m.canceledProbe(baseCtx, it)
+			res.at = time.Now()
+			m.finishProbeFlight(it.id, fl, startGen, res, false)
+			return
+		}
 	}
 
 	// Acquire probeSem before creating the per-probe deadline context so queued
@@ -2313,6 +2541,7 @@ func (m *LocalPluginManager) probeOne(ctx context.Context, it *discoveredLocalPl
 		m.mu.Unlock()
 		return m.canceledProbe(ctx, it)
 	}
+	m.cancelSelfHealLocked(it.id)
 	if m.probeFlights[it.id] != nil {
 		m.probeGen[it.id]++
 	}

@@ -37,7 +37,7 @@ assert.ok(cssSrc.includes("#v-collie.no-notes-anim .notes-scrim,"), "notebook ov
 // 1c) Mobile safe-area, right-aligned composer controls, and coarse touch targets
 assert.ok(cssSrc.includes(".wd-cbar .wd-collapse-btn { margin-left: auto; }"), "mobile worker composer must keep 收起 + 发送 right-aligned when hint hides");
 assert.ok(cssSrc.includes("#td-locate-root, #td-close, #wd-close, #wd-popout, #wd-thread-btn, #wd-interrupt"), "all worker drawer header actions must share coarse touch target sizing");
-assert.ok(htmlSrc.includes('id="wd-popout"') && htmlSrc.includes('id="wd-handle"'), "worker drawer retains #wd-popout full-screen button and mobile #wd-handle");
+assert.ok(htmlSrc.includes('id="wd-mp-popout"') && htmlSrc.includes('id="wd-more-btn"') && htmlSrc.includes('id="wd-handle"'), "worker drawer retains #wd-mp-popout full-screen button in More menu and mobile #wd-handle");
 
 // 1d) Mobile keyboard resize pins #wd-thread / #wd-log and refits wdTerm
 assert.ok(appSrc.includes('".viewer, #log, #td-body, #wd-thread, #wd-log"'), "setVH must keep #wd-thread and #wd-log anchored when mobile keyboard opens");
@@ -252,8 +252,8 @@ assert.equal(getEl("#app").classList.contains("has-worker"), true);
 assert.equal(getEl("#worker-drawer").hidden, false);
 assert.equal(getEl("#worker-scrim").hidden, false);
 assert.equal(T.getActiveWorkerKey(), "fix-alpha");
-assert.equal(getEl("#wd-popout").hidden, false, "#wd-popout remains visible for explicit full-screen escape");
-assert.equal(getEl("#wd-popout").href, "#/p/p-live-1");
+assert.equal(getEl("#wd-mp-popout").hidden, false, "#wd-mp-popout remains visible in More menu for explicit full-screen escape");
+assert.equal(getEl("#wd-mp-popout").href, "#/p/p-live-1");
 
 // Switching worker via the pinned blocked row inside #live-list (Plan A merged
 // the old #attention section into 工作中) switches in-place cleanly.
@@ -346,18 +346,18 @@ for (const w of [390, 768]) {
   assert.equal(meEv.defaultPrevented, true, "memory ended .mem-crew opens drawer at width=" + w);
   assert.equal(T.getActiveWorkerKey(), "done-worker");
   assert.equal(T.getWdHistId(), "h-ended-1");
-  assert.equal(getEl("#wd-popout").href, "#/h/h-ended-1");
+  assert.equal(getEl("#wd-mp-popout").href, "#/h/h-ended-1");
   assert.equal(getEl("#wd-interject-btn").hidden, true, "ended worker hides interject button");
 
   // Modifier click is NOT intercepted
   const modEv = getEl("#auto-body").dispatch("click", { target: memEnded, button: 0, metaKey: true });
   assert.equal(modEv.defaultPrevented, false, "Cmd+Click leaves native link behavior alone");
 
-  // Clicking #wd-thread-btn while drawer is open over #/auto cleanly routes to #/collie + opens #thread-drawer
-  getEl("#wd-thread-btn").dataset.wdThread = "e1";
-  getEl("#wd-thread-btn").dispatch("click");
-  assert.equal(T.getView(), "collie", "#wd-thread-btn from #/auto transitions to #/collie");
-  assert.equal(T.getActiveThreadRoot(), "e1", "#wd-thread-btn opens linked thread drawer");
+  // Clicking #wd-mp-thread while drawer is open over #/auto cleanly routes to #/collie + opens #thread-drawer
+  getEl("#wd-mp-thread").dataset.wdThread = "e1";
+  getEl("#wd-mp-thread").dispatch("click");
+  assert.equal(T.getView(), "collie", "#wd-mp-thread from #/auto transitions to #/collie");
+  assert.equal(T.getActiveThreadRoot(), "e1", "#wd-mp-thread opens linked thread drawer");
   T.closeThreadDrawer({ immediate: true });
 }
 
@@ -379,10 +379,10 @@ const railEv = getEl("#rail-live").dispatch("click", { target: railTarget, butto
 assert.equal(railEv.defaultPrevented, true, "#rail-live opens worker drawer even at <=1000px");
 assert.equal(T.getActiveWorkerKey(), "fix-beta");
 
-// Clicking #wd-popout closes drawer immediately and allows full-screen navigation
-const popEv = getEl("#wd-popout").dispatch("click", { button: 0 });
-assert.equal(popEv.defaultPrevented, false, "#wd-popout lets browser navigate to full-screen pane/history");
-assert.equal(getEl("#app").classList.contains("has-worker"), false, "#wd-popout closes drawer immediately");
+// Clicking #wd-mp-popout closes drawer immediately and allows full-screen navigation
+const popEv = getEl("#wd-mp-popout").dispatch("click", { button: 0 });
+assert.equal(popEv.defaultPrevented, false, "#wd-mp-popout lets browser navigate to full-screen pane/history");
+assert.equal(getEl("#app").classList.contains("has-worker"), false, "#wd-mp-popout closes drawer immediately");
 
 console.log("ALL_V0311_MOBILE_TABLET_WORKER_DRAWER_TESTS_OK");
 `

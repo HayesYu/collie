@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -241,4 +245,308 @@ func TestGitHubProviderPATSecretStore0600AndAuthCircuitBreak(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("expected github to circuit-break into HealthError, got %+v", mgr.Health("github"))
+}
+
+func TestGitHubGHTokenErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		parentErr    error
+		cmdErr       error
+		runErr       error
+		stderr       string
+		stdout       string
+		wantAuthFail bool
+		wantDeadline bool
+		wantCanceled bool
+	}{
+		{
+			name:         "cmd_context_deadline_exceeded",
+			cmdErr:       context.DeadlineExceeded,
+			runErr:       errors.New("signal: killed"),
+			wantAuthFail: false,
+			wantDeadline: true,
+		},
+		{
+			name:         "macos_keychain_interaction_not_allowed",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "failed to get token from keyring: security: SecKeychainSearchCopyNext: User interaction is not allowed. (-25308)",
+			wantAuthFail: false,
+		},
+		{
+			name:         "macos_keychain_locked",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "error accessing keychain: keychain is locked",
+			wantAuthFail: false,
+		},
+		{
+			name:         "keyring_timeout",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "timeout while trying to get secret from keyring",
+			wantAuthFail: false,
+		},
+		{
+			name:         "keychain_locked_with_fallback_no_token",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "security: User interaction is not allowed\nno oauth token found for github.com",
+			wantAuthFail: false,
+		},
+		{
+			name:         "linux_dbus_unavailable",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "Cannot autolaunch D-Bus without X11 $DISPLAY",
+			wantAuthFail: false,
+		},
+		{
+			name:         "genuine_no_oauth_token",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "no oauth token found for github.com\n",
+			wantAuthFail: true,
+		},
+		{
+			name:         "genuine_not_logged_in",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+			wantAuthFail: true,
+		},
+		{
+			name:         "genuine_item_not_found_in_keychain",
+			runErr:       errors.New("exit status 1"),
+			stderr:       "The specified item could not be found in the keychain.",
+			wantAuthFail: true,
+		},
+		{
+			name:         "wrong_gh_binary",
+			runErr:       errors.New("exit status 2"),
+			stderr:       "unknown command \"auth\"",
+			wantAuthFail: true,
+		},
+		{
+			name:         "missing_gh_binary",
+			runErr:       exec.ErrNotFound,
+			wantAuthFail: true,
+		},
+		{
+			name:         "parent_context_canceled",
+			parentErr:    context.Canceled,
+			cmdErr:       context.Canceled,
+			runErr:       errors.New("signal: killed"),
+			wantAuthFail: false,
+			wantCanceled: true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := classifyGHTokenError(tc.parentErr, tc.cmdErr, tc.runErr, tc.stderr, tc.stdout, 8*time.Second)
+			if err == nil {
+				t.Fatal("expected non-nil error")
+			}
+			if got := errors.Is(err, ErrAuthFailed); got != tc.wantAuthFail {
+				t.Fatalf("errors.Is(err, ErrAuthFailed) = %v, want %v (err=%v)", got, tc.wantAuthFail, err)
+			}
+			if tc.wantDeadline && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+			}
+			if tc.wantCanceled && !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		})
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	t.Run("execGHToken_real_scripts", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+
+		slowBin := filepath.Join(dir, "gh-slow")
+		writeTestExecutable(t, slowBin, "#!/bin/sh\nsleep 5\necho gho_never_reached_123456\n")
+		_, err := execGHToken(context.Background(), slowBin, 150*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("slow gh script error = %v, want DeadlineExceeded and NOT ErrAuthFailed", err)
+		}
+
+		lockedBin := filepath.Join(dir, "gh-locked")
+		writeTestExecutable(t, lockedBin, "#!/bin/sh\necho 'security: User interaction is not allowed.' >&2\nexit 1\n")
+		_, err = execGHToken(context.Background(), lockedBin, 10*time.Second)
+		if err == nil || errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("keychain-locked gh script error = %v, want non-nil transient error (NOT ErrAuthFailed)", err)
+		}
+
+		unauthBin := filepath.Join(dir, "gh-unauth")
+		writeTestExecutable(t, unauthBin, "#!/bin/sh\necho 'no oauth token found for github.com' >&2\nexit 1\n")
+		_, err = execGHToken(context.Background(), unauthBin, 10*time.Second)
+		if !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("unauthenticated gh script error = %v, want ErrAuthFailed", err)
+		}
+
+		okBin := filepath.Join(dir, "gh-ok")
+		writeTestExecutable(t, okBin, "#!/bin/sh\necho 'gho_valid_test_token_123456'\n")
+		tok, err := execGHToken(context.Background(), okBin, 10*time.Second)
+		if err != nil || tok != "gho_valid_test_token_123456" {
+			t.Fatalf("valid gh script = (%q, %v), want token", tok, err)
+		}
+	})
+}
+
+func TestGitHubGHTransientTimeoutRetriesInsteadOfCircuitBreak(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer gh_tok_recovered_123456" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"octodev"}`))
+		case "/user/repos":
+			_, _ = w.Write([]byte(`[{"full_name":"octodev/collie"}]`))
+		case "/notifications":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var attempts atomic.Int32
+	prov := newGitHubProvider()
+	prov.baseURL = srv.URL
+	prov.httpClient = srv.Client()
+	prov.ghTokenFn = func(ctx context.Context) (string, error) {
+		switch attempts.Add(1) {
+		case 1:
+			return "", classifyGHTokenError(nil, context.DeadlineExceeded, errors.New("killed"), "", "", 8*time.Second)
+		case 2:
+			return "", classifyGHTokenError(nil, nil, errors.New("exit status 1"), "security: User interaction is not allowed.", "", 8*time.Second)
+		default:
+			return "gh_tok_recovered_123456", nil
+		}
+	}
+
+	_, mgr, _, _ := newTestForgeEnv(t, prov)
+	mgr.backoffSchedule = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	mgr.backoffJitter = 0
+
+	enabled := true
+	if _, err := mgr.Save("github", SaveRequest{
+		Enabled: &enabled,
+		Config:  json.RawMessage(`{"auth_mode":"gh","watch_mentions":true,"configured":true}`),
+	}); err != nil {
+		t.Fatalf("Save github gh mode: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Stop(time.Second)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h := mgr.Health("github")
+		if h.State == HealthError {
+			t.Fatalf("transient gh timeout/keychain lock falsely circuit-broke into HealthError: %+v", h)
+		}
+		if h.State == HealthConnected {
+			if !strings.Contains(h.Detail, "octodev") {
+				t.Fatalf("unexpected connected detail: %+v", h)
+			}
+			if attempts.Load() < 3 {
+				t.Fatalf("expected >=3 token attempts before connecting, got %d", attempts.Load())
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for github to recover via transient backoff, health=%+v attempts=%d", mgr.Health("github"), attempts.Load())
+}
+
+func TestGitHubGHAuthCircuitBreakHalfOpenAutoRecovery(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer gh_tok_relogin_987654" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"octodev"}`))
+		case "/user/repos":
+			_, _ = w.Write([]byte(`[{"full_name":"octodev/collie"}]`))
+		case "/notifications":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var attempts atomic.Int32
+	prov := newGitHubProvider()
+	prov.baseURL = srv.URL
+	prov.httpClient = srv.Client()
+	prov.ghTokenFn = func(ctx context.Context) (string, error) {
+		n := attempts.Add(1)
+		if n <= 2 {
+			return "", classifyGHTokenError(nil, nil, errors.New("exit status 1"), "no oauth token found for github.com", "", 8*time.Second)
+		}
+		return "gh_tok_relogin_987654", nil
+	}
+
+	_, mgr, adapter, _ := newTestForgeEnv(t, prov)
+	mgr.authHalfOpenInterval = 40 * time.Millisecond
+
+	// Verify half-open eligibility: gh/cli -> true, pat -> false.
+	if !adapter.SupportsAuthHalfOpen(IntegrationConfig{Config: json.RawMessage(`{"auth_mode":"gh"}`)}) {
+		t.Fatal("expected SupportsAuthHalfOpen=true for gh auth mode")
+	}
+	if adapter.SupportsAuthHalfOpen(IntegrationConfig{Config: json.RawMessage(`{"auth_mode":"pat"}`)}) {
+		t.Fatal("expected SupportsAuthHalfOpen=false for static pat auth mode")
+	}
+	cliAdapter := newGitForgeAdapter(nil, nil, &CLIProvider{spec: CLIProviderSpec{Kind: "cli-test", Name: "CLI"}})
+	if !cliAdapter.SupportsAuthHalfOpen(IntegrationConfig{Config: json.RawMessage(`{}`)}) {
+		t.Fatal("expected SupportsAuthHalfOpen=true for CLIProvider default cli auth mode")
+	}
+
+	enabled := true
+	if _, err := mgr.Save("github", SaveRequest{
+		Enabled: &enabled,
+		Config:  json.RawMessage(`{"auth_mode":"gh","watch_mentions":true,"configured":true}`),
+	}); err != nil {
+		t.Fatalf("Save github gh mode: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Stop(time.Second)
+
+	// 1) Must first enter HealthError when gh is genuinely logged out.
+	seenError := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h := mgr.Health("github")
+		if h.State == HealthError {
+			seenError = true
+		}
+		if seenError && h.State == HealthConnected {
+			if h.LastError != "" || h.LastOKAt == nil || !strings.Contains(h.Detail, "octodev") {
+				t.Fatalf("unexpected recovered health: %+v", h)
+			}
+			if got := attempts.Load(); got < 3 {
+				t.Fatalf("expected >=3 attempts (initial + failed half-open + recovered half-open), got %d", got)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected HealthError -> half-open HealthConnected recovery (seenError=%v, health=%+v, attempts=%d)", seenError, mgr.Health("github"), attempts.Load())
 }

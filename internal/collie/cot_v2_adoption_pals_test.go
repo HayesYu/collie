@@ -189,7 +189,7 @@ assert.ok(cssSrc.includes("--co-pri-bg: transparent;") && cssSrc.includes("--co-
 assert.ok(cssSrc.includes(".side .dot.working, .side .dot.starting") && cssSrc.includes("inset: 0;"), "sidebar task status spinner upgraded to concentric 1px ring");
 assert.ok(cssSrc.includes("@media (max-width: 1359px), (hover: none), (pointer: coarse)") && cssSrc.includes("width: min(460px, 92vw);"), "iPad notes drawer aligned to 460px + touch MQ (#t21025)");
 assert.ok(!cssSrc.includes(".app.is-side-closing #v-collie #crew { display: none; }"), "iPad sidebar collapse must never hide #crew (#t21041)");
-assert.ok(demoCssSrc.includes("Worker CoT v2") && demoAppSrc.includes("buildCollieSessionFilter") && demoHtmlSrc.includes('id="plus-menu"'), "docs/demo synced with all changes");
+assert.ok(demoCssSrc.includes("Worker CoT v2") && demoAppSrc.includes("buildCollieSessionFilter") && !demoHtmlSrc.includes('id="plus-menu"') && demoHtmlSrc.includes('id="recent-add-btn"') && demoHtmlSrc.includes('id="shell-add-btn"'), "docs/demo synced with all changes");
 
 // ─── 2. Runtime VM Contracts: Dispatch line, Handoff disambiguation, Neutral Nudge 4-guards, ext leak filter, + menu ───
 function makeClassList() {

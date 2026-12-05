@@ -215,9 +215,10 @@ for (const [name, src] of [
     assert.equal(filters.isSubstantiveUnread(ev), false, name + " isSubstantiveUnread must ignore: " + ev.text);
   }
 
-  // Must NOT suppress real worker reports, user messages, or router/system errors.
+  // Raw worker report events are also hidden from main chat by default, while dispatch bars, Collie replies, and errors remain visible.
+  assert.equal(filters.isHiddenSuperEntry({ id: "e4", role: "event", ref: "wk-1", tone: "done", text: "wk-1 回报：已完成验收" }), true, name + " must hide raw worker report event");
   for (const ev of [
-    { id: "e4", role: "event", ref: "wk-1", tone: "done", text: "wk-1 回报：已完成验收" },
+    { id: "e4s", role: "event", ref: "wk-1", tone: "spawn", text: "已派发任务 · 验收检查" },
     { id: "e5", role: "collie", ref: "collie", tone: "", text: "已自动休眠 mem-1 不是系统事件而是回复文本" },
     { id: "e6", role: "event", ref: "collie", tone: "error", text: "Collie 出错了：401" },
   ]) {

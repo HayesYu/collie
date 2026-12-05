@@ -69,7 +69,7 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 			sp.mu.Lock()
 			sp.recordRouterCLIAuthLocked(kind, authErr.Reason)
 			sp.mu.Unlock()
-			log.Printf("router launch paused: underlying %s CLI not signed in (%s)", kind, authErr.Reason)
+			log.Printf("router launch paused: underlying %s CLI not signed in (rule=%s)", kind, firstNonEmpty(authErr.Rule, classifyCLIAuthRule(authErr.Reason)))
 			return
 		}
 		if err != nil && errors.As(err, &he) && he.Code == "agent_not_ready" && paneID != "" {
@@ -77,12 +77,12 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 			rr, rerr := sp.s.herdr.Read(rctx, paneID, "detection", "text", 0)
 			rcancel()
 			if rerr == nil {
-				if wall, ok := detectCLIAuthWall(rr.Text); ok {
+				if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions()); ok {
 					sp.closeRouterWorkspaces(context.Background(), paneID)
 					sp.mu.Lock()
 					sp.recordRouterCLIAuthLocked(kind, wall.Reason)
 					sp.mu.Unlock()
-					log.Printf("router launch paused on agent_not_ready auth wall (%s): %s", kind, wall.Reason)
+					log.Printf("router launch paused on agent_not_ready auth wall (%s, rule=%s)", kind, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)))
 					return
 				}
 			}
@@ -120,6 +120,8 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 		sp.resetRouterBaselineLocked(true)
 		sp.routerErr = nil
 		sp.routerFresh = true
+		sp.routerLastPrompts = nil
+		delete(sp.authWallPending, routerName)
 		sp.routerWasAlive = true
 		if paneID != "" {
 			now := sp.now()
@@ -157,13 +159,21 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 // single deduplicated plain-language notice in chat:main, and keeps queued
 // messages intact until the user signs in and retries or switches engines.
 func (sp *Super) recordRouterCLIAuthLocked(kind, detail string) {
+	eff := sp.effectiveRouterSettingsLocked()
 	if kind == "" {
-		kind = sp.effectiveRouterSettingsLocked().RouterKind
+		kind = eff.RouterKind
+	}
+	if expected := sp.routerExpectedLiveKindLocked(kind, eff); expected != "" {
+		if _, isBuiltin := kinds[expected]; isBuiltin {
+			kind = expected
+		}
 	}
 	if len(sp.routerTurnTriggers) > 0 {
 		sp.recordBlockedTriggersLocked(sp.routerTurnTriggers)
 	}
 	sp.resetRouterTurnStateLocked()
+	sp.routerLastPrompts = nil
+	delete(sp.authWallPending, routerName)
 	sp.routerErr = newCLIAuthRouterError(kind, detail)
 	text := formatRouterCLIAuthNotice(kind)
 	dup := false
@@ -196,7 +206,7 @@ func (sp *Super) handleRouterAuthWall(ctx context.Context, pane, kind string, wa
 	}
 	sp.recordRouterCLIAuthLocked(kind, wall.Reason)
 	sp.mu.Unlock()
-	log.Printf("router stopped on underlying %s CLI sign-in wall (waiting=%v): %s", kind, wall.Waiting, wall.Reason)
+	log.Printf("router stopped on underlying %s CLI sign-in wall (waiting=%v, rule=%s)", kind, wall.Waiting, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)))
 }
 
 // resetRouterTurnStateLocked clears ephemeral per-session turn and stale-working
@@ -219,6 +229,7 @@ func (sp *Super) resetRouterTurnStateLocked() {
 	sp.routerNeedsBypassRelaunch = false
 	sp.routerBypassPane = ""
 	sp.routerBypassSession = ""
+	delete(sp.authWallPending, routerName)
 	delete(sp.lastScreen, routerName)
 }
 
@@ -1049,7 +1060,7 @@ func (sp *Super) writeRouterGuardFiles(dir string) error {
 	return os.WriteFile(filepath.Join(dir, routerClaudeGuardRelPath), claudeCfg, 0o600)
 }
 
-const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|invalid api key|not\s+signed\s+in|not\s+logged\s+in|not\s+authenticated|\bunauthenticated\b|authentication\s+(?:required|failed|timed?\s*out)|please\s+(?:sign|log)\s*in|select\s+login\s+method|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit\s+reached|hit\s+your(?:\s+\w+){0,2}\s+limit|reached\s+your(?:\s+\w+){0,2}\s+limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|rpc error\s+-32000\b|has no llm config\b|no provider is configured\b|未登录|登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
+const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|(?:please\s+)?(?:run|type|use)\s+/login\b|login\s+(?:reached\s+its\s+time\s+limit|timed?\s*out|expired)\b|invalid api key|not\s+signed\s+in|not\s+logged\s+in|not\s+authenticated|\bunauthenticated\b|authentication\s+(?:required|failed|timed?\s*out)|please\s+(?:sign|log)\s*in|select\s+login\s+method|launch\s+the\s+cli\s+without\s+arguments\s+to\s+sign\s+in|failed_precondition|user\s+location\s+is\s+not\s+supported(?:\s+for\s+the\s+api\s+use)?|location\s+is\s+not\s+supported|region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit\s+reached|hit\s+your(?:\s+\w+){0,2}\s+limit|reached\s+your(?:\s+\w+){0,2}\s+limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|rpc error\s+-32000\b|has no llm config\b|no provider is configured\b|未登录|登录(?:超时|已?过期|已?失效|态已?(?:失效|过期)|状态已?(?:失效|过期))|请重新登录|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|当前(?:网络出口落在了该引擎不支持的)?地区不支持|所在地区不支持`
 
 // agentFatalErrRe matches explicit API, auth, quota, and HTTP status failures
 // from an agent CLI regardless of line prefix.
@@ -1111,6 +1122,9 @@ func routerScreenError(screen string) string {
 		if l == "" {
 			continue
 		}
+		if isCollieRelayOrMetaLine(l) || isToolCallHeaderLine(l) || isDetectorSourceOrGrepLine(l) {
+			continue
+		}
 		if agentWarnRe.MatchString(l) && !agentFatalErrRe.MatchString(l) {
 			for i+1 < len(lines) {
 				next := strings.TrimSpace(lines[i+1])
@@ -1153,6 +1167,14 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		return
 	}
 	wasChat := sp.routerAskedChat
+	turnTriggers := append([]string(nil), sp.routerTurnTriggers...)
+	var deliverAfter map[string]int64
+	if len(sp.routerTurnDeliverAfter) > 0 {
+		deliverAfter = make(map[string]int64, len(sp.routerTurnDeliverAfter))
+		for k, v := range sp.routerTurnDeliverAfter {
+			deliverAfter[k] = v
+		}
+	}
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
 	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
@@ -1172,11 +1194,11 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	}
 	sp.mu.Unlock()
 
-	rr, err := sp.s.herdr.Read(ctx, pane, "recent", "text", 60)
+	rr, err := sp.s.herdr.Read(ctx, pane, "recent_unwrapped", "text", 60)
 	if err != nil {
 		return
 	}
-	if wall, ok := detectCLIAuthWall(rr.Text); ok {
+	if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions()); ok {
 		sp.mu.Lock()
 		curKind := sp.effectiveRouterSettingsLocked().RouterKind
 		sp.mu.Unlock()
@@ -1212,9 +1234,14 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		sp.routerRetries = 0
 		sp.cancelRouterRetryLocked()
 		log.Printf("router %s error surfaced (retries=%d): %s", class.logLabel(), attempts, msg)
+		if (class == routerErrRegionTransient || isRegionRestrictedError(msg)) && len(sp.routerTurnTriggers) > 0 {
+			sp.recordBlockedTriggersLocked(sp.routerTurnTriggers)
+		}
 		text := formatRouterErrorNotice(msg, class, attempts)
 		for i := len(sp.st.Entries) - 1; i >= 0 && i >= len(sp.st.Entries)-6; i-- {
 			if e := sp.st.Entries[i]; e.Role == "event" && e.Ref == routerName && e.Tone == "error" && e.Text == text && time.Since(e.At) < 10*time.Minute {
+				sp.routerErr = classifyRouterError(sp.effectiveRouterSettingsLocked().RouterKind, msg, attempts)
+				sp.changed()
 				sp.mu.Unlock()
 				return // same failure again; one notice is enough
 			}
@@ -1225,11 +1252,24 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		return
 	}
 	sp.mu.Lock()
+	now := sp.now()
 	sp.routerRetries = 0 // a quiet turn, no error: it is working again
 	sp.cancelRouterRetryLocked()
 	sp.routerErr = nil
-	sp.routerIdleSince = sp.now()
+	sp.routerIdleSince = now
 	sp.clearBlockedTriggersLocked()
+	if sp.routerAskedAt.IsZero() && !sp.hasCollieReplySinceLocked(asked) {
+		ackEntries := sp.markSilentAckTriggersLocked(turnTriggers, asked, deliverAfter)
+		if len(ackEntries) > 0 || (wasChat && len(turnTriggers) == 0) {
+			sp.routerSilentAckSeq++
+			sp.routerSilentAck = &routerSilentAckState{
+				Seq:     sp.routerSilentAckSeq,
+				Entries: ackEntries,
+				At:      now,
+			}
+			sp.changed()
+		}
+	}
 	sp.mu.Unlock()
 }
 
@@ -1238,13 +1278,16 @@ type routerErrorClass int
 const (
 	routerErrServerTransient routerErrorClass = iota // upstream 5xx / 429 burst / overload / network / timeout
 	routerErrQuickTransient                          // local executor state glitch / canceled / aborted / interrupted
-	routerErrPermanent                               // deterministic auth / model / bad-request / region / not-installed
+	routerErrRegionTransient                         // region-restricted 400 (proxy node drift): 1 short silent retry, then fallback card
+	routerErrPermanent                               // deterministic auth / model / bad-request / not-installed
 )
 
 func (c routerErrorClass) logLabel() string {
 	switch c {
 	case routerErrQuickTransient:
 		return "transient-cancel"
+	case routerErrRegionTransient:
+		return "transient-region"
 	case routerErrPermanent:
 		return "permanent"
 	default:
@@ -1308,16 +1351,20 @@ var (
 
 	routerModelErrRe   = regexp.MustCompile(`(?i)(invalid model|unsupported model|unknown model|model not found|no models?\s+(?:available|configured)|模型不可用|不支持的模型)`)
 	routerContextErrRe = regexp.MustCompile(`(?i)(context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|request\s+too\s+large|上下文超限)`)
-	routerRegionErrRe  = regexp.MustCompile(`(?i)(region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported)`)
+	routerRegionErrRe  = workerRegionRestrictedRe
 )
 
-// classifyRouterTurnError distinguishes deterministic non-transient failures,
-// upstream rate-limit/outage/network backoff errors, and local transient
+// classifyRouterTurnError distinguishes region-restricted 400 drift (1 short
+// silent retry), deterministic non-transient failures, upstream
+// rate-limit/outage/network backoff errors, and local transient
 // cancellation/executor glitches.
 func classifyRouterTurnError(msg string) routerErrorClass {
 	s := strings.TrimSpace(msg)
 	if s == "" {
 		return routerErrServerTransient
+	}
+	if isRegionRestrictedError(s) {
+		return routerErrRegionTransient
 	}
 	if routerPermanentErrRe.MatchString(s) {
 		return routerErrPermanent
@@ -1335,6 +1382,12 @@ func classifyRouterTurnError(msg string) routerErrorClass {
 // notice without leaking raw CLI internals, stack traces, or truncated error dumps.
 func formatRouterErrorNotice(rawMsg string, class routerErrorClass, retries int) string {
 	code := classifyRouterErrorCode(rawMsg)
+	if class == routerErrRegionTransient || code == "region" || routerRegionErrRe.MatchString(rawMsg) {
+		if retries > 0 {
+			return fmt.Sprintf("当前网络出口落在了该引擎不支持的地区（常见为代理节点波动），自动重试 %d 次后仍未恢复；可点击下方「重试」或「切换其他引擎」（排队消息不会丢）", retries)
+		}
+		return "当前网络出口落在了该引擎不支持的地区（常见为代理节点波动）；可切换代理后点「重试」，或「切换其他引擎」（排队消息不会丢）"
+	}
 	if class == routerErrPermanent {
 		switch {
 		case code == "not_installed":
@@ -1343,8 +1396,6 @@ func formatRouterErrorNotice(rawMsg string, class routerErrorClass, retries int)
 			return "Collie 当前配置的模型不可用，请在 自动化 → 设置 里更换模型或引擎"
 		case routerContextErrRe.MatchString(rawMsg):
 			return "Collie 当前会话上下文超出模型限制，可以发起交接或重启会话后再试"
-		case routerRegionErrRe.MatchString(rawMsg):
-			return "Collie 当前模型服务在当前网络地区不可用，请检查代理，或在 自动化 → 设置 里更换引擎"
 		case code == "auth":
 			return "Collie 当前引擎登录态或鉴权失效，请重新登录后再试，或在 自动化 → 设置 里更换引擎"
 		default:
@@ -1375,6 +1426,10 @@ var routerRetryWait = []time.Duration{20 * time.Second, time.Minute, 3 * time.Mi
 // executor state glitches that are not upstream rate-limits or outages.
 var routerQuickRetryWait = []time.Duration{2 * time.Second, 5 * time.Second}
 
+// routerRegionRetryWait: a single short retry (2.5s) for region-restricted 400
+// errors caused by transient proxy node drift.
+var routerRegionRetryWait = []time.Duration{2500 * time.Millisecond}
+
 // routerRetryMark starts the retry prompt; the error scan reads from there.
 // The prompt deliberately omits raw error text so wrapped terminal lines never
 // self-trigger routerScreenError.
@@ -1384,11 +1439,17 @@ const (
 )
 
 func (sp *Super) routerRetryScheduleLocked(class routerErrorClass) []time.Duration {
-	if class == routerErrQuickTransient {
+	switch class {
+	case routerErrQuickTransient:
 		if sp != nil && len(sp.routerQuickRetryWaits) > 0 {
 			return sp.routerQuickRetryWaits
 		}
 		return routerQuickRetryWait
+	case routerErrRegionTransient:
+		if sp != nil && len(sp.routerRegionRetryWaits) > 0 {
+			return sp.routerRegionRetryWaits
+		}
+		return routerRegionRetryWait
 	}
 	if sp != nil && len(sp.routerRetryWaits) > 0 {
 		return sp.routerRetryWaits
@@ -2328,8 +2389,8 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 	if err != nil {
 		return false
 	}
-	if wall, ok := detectCLIAuthWall(rr.Text); ok {
-		log.Printf("router delivery ack: auth wall on %s (%s); hand off to router error path (triggers=%v)", checkPane, wall.Reason, due.triggerIDs)
+	if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions(due.prompt)); ok {
+		log.Printf("router delivery ack: auth wall on %s (rule=%s); hand off to router error path (triggers=%v)", checkPane, firstNonEmpty(wall.Rule, classifyCLIAuthRule(wall.Reason)), due.triggerIDs)
 		sp.mu.Lock()
 		sp.routerPendingAck = nil
 		sp.mu.Unlock()

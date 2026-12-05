@@ -700,13 +700,15 @@
     const msgEl = el.querySelector?.(".msg.user");
     if (!msgEl) return null;
     const prevPinned = !!el.classList?.contains("is-pinned");
+    const prevSilentAck = !!el.classList?.contains("has-silent-ack");
+    const wantSilentAck = !!item.silentAck;
     const hasMedia = el.classList?.contains("has-media");
     const prevHasQuote = !!el.classList?.contains("has-quote");
     const hasQuote = item.hasQuote !== undefined ? !!item.hasQuote : prevHasQuote;
     const isMediaOnly = el.classList?.contains("is-media-only");
     const quoteChanged = item.quoteSig !== undefined && el._collieQuoteSig !== item.quoteSig;
-    if ((prevPinned !== !!item.pinned || prevHasQuote !== hasQuote) && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}`;
+    if ((prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevSilentAck !== wantSilentAck) && typeof onBeforeMutate === "function") onBeforeMutate();
+    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
@@ -722,7 +724,7 @@
         }
       }
     }
-    let layoutChanged = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote;
+    let layoutChanged = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevSilentAck !== wantSilentAck;
     if (quoteChanged) {
       const qRes = patchQuoteNodeInPlace(el, item, onBeforeMutate);
       if (qRes.layoutChanged) layoutChanged = true;
@@ -740,6 +742,32 @@
       layoutChanged = true;
     } else if (!item.pinned && curPin && curPin.parentNode === el) {
       el.removeChild(curPin);
+      layoutChanged = true;
+    }
+    const curAckSlot = el.querySelector?.(":scope > .silent-ack-slot");
+    if (wantSilentAck) {
+      if (!curAckSlot) {
+        const ackEl = parseSuperNode(renderSilentAckSlotHtml(item.entryId || "", { entering: isSilentAckEntering(item.entryId || "") }));
+        if (ackEl) {
+          const refEl = el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
+          if (refEl && refEl.parentNode === el) el.insertBefore(ackEl, refEl);
+          else el.appendChild(ackEl);
+        }
+        layoutChanged = true;
+      } else {
+        const ackBtn = curAckSlot.querySelector?.(".silent-ack");
+        if (ackBtn) {
+          if (item.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = item.entryId;
+          const noted = tx("collie.silentAck.noted", "已记下");
+          const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
+          if (ackBtn.title !== noted) ackBtn.title = noted;
+          if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
+          const txt = ackBtn.querySelector?.(".ack-reveal-txt");
+          if (txt && txt.textContent !== noted) txt.textContent = noted;
+        }
+      }
+    } else if (curAckSlot && curAckSlot.parentNode === el) {
+      el.removeChild(curAckSlot);
       layoutChanged = true;
     }
     const oldActs = el.querySelector?.(":scope > .msg-acts")
@@ -1125,7 +1153,7 @@
       : (item.optsHtml !== undefined && el._collieOptsHtml !== item.optsHtml);
     if (optsChanged) {
       const nextOptsHtml = typeof item.renderOpts === "function" ? item.renderOpts() : item.optsHtml;
-      const oldOpts = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt");
+      const oldOpts = msgEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap");
       const beforeEl = msgEl.querySelector?.(":scope > .inplace-receipts") || oldFoot;
       if (nextOptsHtml) {
         const newOpts = parseSuperNode(nextOptsHtml);
@@ -1274,7 +1302,7 @@
     return false;
   }
   function isInteractiveRevealBlock(el) {
-    return !!(el?.classList?.contains("decision-wrap") || el?.classList?.contains("reply-opts") || el?.classList?.contains("reply-receipt"));
+    return !!(el?.classList?.contains("decision-wrap") || el?.classList?.contains("reply-opts") || el?.classList?.contains("reply-receipt") || el?.classList?.contains("reply-receipt-wrap"));
   }
   function isFooterRevealBlock(el) {
     return !!el?.classList?.contains("inplace-receipts");
@@ -1347,7 +1375,7 @@
     if (rowEl.parentNode !== box || !rowEl.nextElementSibling) return null;
     const isOptToReceipt = !!(
       (oldOptsEl.classList?.contains("decision-wrap") || oldOptsEl.classList?.contains("reply-opts"))
-      && newOptsEl.classList?.contains("reply-receipt")
+      && (newOptsEl.classList?.contains("reply-receipt") || newOptsEl.classList?.contains("reply-receipt-wrap"))
     );
     if (!isOptToReceipt) return null;
     if (typeof scroller.getBoundingClientRect !== "function" || typeof oldOptsEl.getBoundingClientRect !== "function") return null;
@@ -1892,6 +1920,36 @@
   let superBusyShowTimer = 0;
   let superBusyHideTimer = 0;
   let superLastCollieId = "";
+  const SUPER_SILENT_ACK_MS = 1200;
+  const SUPER_SILENT_ACK_LEAVE_MS = 240;
+  // Smooth row-box collapse after the silent-ack fade (see .is-ack-collapsing).
+  const SUPER_SILENT_ACK_COLLAPSE_MS = 200;
+  let superSilentAckSeeded = false;
+  let superSilentAckSeq = 0;
+  let superSilentAckUntil = 0;
+  let superSilentAckTimer = 0;
+  let superSilentAckLeaveTimer = 0;
+  let superSilentAckCollapseTimer = 0;
+  let superSilentAckCollapsing = false;
+  const superSilentAckFreshEntries = new Set();
+  function clearSuperSilentAck() {
+    if (superSilentAckTimer) { clearTimeout(superSilentAckTimer); superSilentAckTimer = 0; }
+    if (superSilentAckLeaveTimer) { clearTimeout(superSilentAckLeaveTimer); superSilentAckLeaveTimer = 0; }
+    superSilentAckUntil = 0;
+  }
+  // Abort an in-flight silent-ack collapse (the row is about to be shown again).
+  function cancelSuperSilentAckCollapse(wk) {
+    if (superSilentAckCollapseTimer) { clearTimeout(superSilentAckCollapseTimer); superSilentAckCollapseTimer = 0; }
+    if (!superSilentAckCollapsing) return;
+    superSilentAckCollapsing = false;
+    wk?.classList?.remove("is-ack-collapsing", "is-ack-collapsed");
+    wk?.style?.removeProperty?.("--ack-collapse-h");
+  }
+  function isSilentAckEntering(entryId) {
+    if (!entryId || !superSilentAckFreshEntries.has(entryId)) return false;
+    superSilentAckFreshEntries.delete(entryId);
+    return true;
+  }
   let superWorkingQuipIdx = -1;
   let superWorkingTurnActive = false;
   let superWorkingRotateTimer = 0;
@@ -1949,7 +2007,7 @@
     if (!superLocalSend) return;
     if (nextSup?.paused) { clearSuperLocalSend(); return; }
     const r = nextSup?.router || {};
-    if (r.queued_chat || (r.status === "working" && r.turn_kind === "chat" && !r.replied) || r.status === "blocked" || r.status === "dreaming") {
+    if (r.queued_chat || (r.status === "working" && r.turn_kind === "chat" && !r.replied) || r.status === "blocked" || r.status === "dreaming" || (Number(r.silent_ack?.seq) > 0 && Number(r.silent_ack?.seq) !== superSilentAckSeq)) {
       clearSuperLocalSend();
       return;
     }
@@ -2032,15 +2090,40 @@
     const gotNewCollieReply = !!(collieId && superLastCollieId && collieId !== superLastCollieId);
     if (collieId) superLastCollieId = collieId;
     const authBlocked = !!(!r.alive && r.status !== "starting" && r.error?.code === "auth");
+    const regionBlocked = !!(r.status !== "starting" && r.status !== "working" && r.error?.code === "region");
+    const errBlocked = authBlocked || regionBlocked;
     const persistentState = r.status === "blocked" || r.status === "dreaming";
     const chatTurn = isWaitingCollieReply(r);
-    const localSendActive = !sup.paused && !authBlocked && (pendingSays.length > 0 || hasLocalPendingSend(allEntries));
-    const serverQueuedChat = !sup.paused && !authBlocked && !!r.queued_chat;
-    const activeWorking = !authBlocked && !r.replied && r.status === "working" && chatTurn;
+    const localSendActive = !sup.paused && !errBlocked && (pendingSays.length > 0 || hasLocalPendingSend(allEntries));
+    const serverQueuedChat = !sup.paused && !errBlocked && !!r.queued_chat;
+    const activeWorking = !errBlocked && !r.replied && r.status === "working" && chatTurn;
     const queuedWaiting = !persistentState && !activeWorking && (serverQueuedChat || localSendActive);
     const retrying = activeWorking && isSuperWorkingRetrying(r);
 
+    const saSeq = Number(r?.silent_ack?.seq) || 0;
+    if (!superSilentAckSeeded) {
+      superSilentAckSeeded = true;
+      superSilentAckSeq = saSeq;
+    } else if (saSeq > 0 && saSeq !== superSilentAckSeq) {
+      superSilentAckSeq = saSeq;
+      if (!gotNewCollieReply && !r.replied && !errBlocked && !sup.paused && !persistentState && !activeWorking && !queuedWaiting) {
+        clearSuperSilentAck();
+        if (Array.isArray(r.silent_ack?.entries)) {
+          for (const eid of r.silent_ack.entries) {
+            if (eid) superSilentAckFreshEntries.add(String(eid));
+          }
+        }
+        superSilentAckUntil = performance.now() + SUPER_SILENT_ACK_MS;
+        superSilentAckTimer = setTimeout(() => {
+          superSilentAckTimer = 0;
+          superSilentAckUntil = 0;
+          if (view === "collie") renderSuper({ busyTimer: true, silentAckDone: true });
+        }, SUPER_SILENT_ACK_MS);
+      }
+    }
+
     if (persistentState) {
+      clearSuperSilentAck();
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       if (superBusyShowTimer) { clearTimeout(superBusyShowTimer); superBusyShowTimer = 0; }
       superWorkingTurnActive = false;
@@ -2053,6 +2136,7 @@
     }
 
     if (activeWorking) {
+      clearSuperSilentAck();
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       const alreadyWorkingPhase = superBusyShown?.phase === "working";
       if (opts.immediate || opts.busyTimer || alreadyWorkingPhase || retrying) {
@@ -2074,6 +2158,7 @@
     }
 
     if (queuedWaiting) {
+      clearSuperSilentAck();
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
       if (superBusyShowTimer) { clearTimeout(superBusyShowTimer); superBusyShowTimer = 0; }
       superWorkingTurnActive = false;
@@ -2087,6 +2172,23 @@
         cls: "working-row say " + (waking ? "starting" : "working"),
         rotating: false,
         phase: waking ? "waking" : "queued",
+      };
+      return superBusyShown;
+    }
+
+    if (gotNewCollieReply || r.replied || errBlocked || sup.paused) {
+      clearSuperSilentAck();
+    }
+    if (superSilentAckUntil > 0 && performance.now() < superSilentAckUntil && !opts.silentAckDone) {
+      if (superBusyShowTimer) { clearTimeout(superBusyShowTimer); superBusyShowTimer = 0; }
+      if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
+      superWorkingTurnActive = false;
+      stopSuperWorkingRotate();
+      superBusyShown = {
+        text: tx("collie.silentAck.noted", "已记下"),
+        cls: "working-row say is-ack-flash",
+        rotating: false,
+        phase: "silent-ack",
       };
       return superBusyShown;
     }

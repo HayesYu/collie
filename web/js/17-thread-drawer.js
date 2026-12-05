@@ -1130,8 +1130,8 @@
       : (it.optsHtml !== undefined && el._tdOptsHtml !== it.optsHtml);
     if (optsChanged) {
       const nextOptsHtml = typeof it.renderOpts === "function" ? it.renderOpts() : it.optsHtml;
-      const oldOpts = textEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt")
-        || textEl.querySelector?.(".decision-wrap, .reply-opts, .reply-receipt");
+      const oldOpts = textEl.querySelector?.(":scope > .decision-wrap, :scope > .reply-opts, :scope > .reply-receipt, :scope > .reply-receipt-wrap")
+        || textEl.querySelector?.(".decision-wrap, .reply-opts, .reply-receipt, .reply-receipt-wrap");
       if (nextOptsHtml) {
         const newOpts = parseSuperNode(nextOptsHtml);
         if (!newOpts) return false;

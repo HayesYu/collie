@@ -700,14 +700,11 @@ T.setSup({
   pinned: [],
 });
 
-// 1) Crew strip prioritizes label, keeps ASCII name + task summary in title, falls back to name when unlabeled
+// 1) Duplicate top #crew strip stays hidden/empty in main chat (workers live cleanly in left sidebar and dispatch bars)
 T.setView("collie");
 T.renderSuper({ force: true });
-const crewHtml = getEl("#crew").innerHTML;
-assert.ok(crewHtml.includes('data-worker="fix-pagination"'), "crew chip must preserve ASCII data-worker");
-assert.ok(crewHtml.includes('<span class="chip-name">修分页单测</span>'), "crew chip must show worker label");
-assert.ok(crewHtml.includes('title="fix-pagination · codex · 工作中 — 修复 TestOrdersPagination 偶发失败"'), "crew chip title must show ASCII name and task summary, got: " + crewHtml);
-assert.ok(crewHtml.includes('<span class="chip-name">plain-worker</span>'), "unlabeled worker in crew strip must fall back to ASCII name");
+assert.equal(getEl("#crew").innerHTML, "", "duplicate top #crew strip must remain empty");
+assert.equal(getEl("#crew").hidden, true, "duplicate top #crew strip stays hidden");
 
 // 2) Left sidebar worker list prioritizes label, omits redundant [Collie 派出] badge (#t20976), exposes ASCII name & task summary in title, falls back cleanly
 T.renderSide();

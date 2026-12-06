@@ -2,7 +2,6 @@ package collie
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,9 +9,7 @@ import (
 
 func TestIPadKeyboardDismissFlashAndCoarseInputFont(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not available")
-	}
+	requireNode(t)
 
 	root := filepath.Join("..", "..")
 	demoCSS, err := os.ReadFile(filepath.Join(root, "docs", "demo", "app.css"))
@@ -85,9 +82,12 @@ for (const [label, css] of [["web/app.css", webCSS], ["docs/demo/app.css", demoC
   assert.ok(headDotSlice.includes("content: none;") && headDotSlice.includes("chp-head-dot-breathe"), label + ": #collie-head-dot uses pure-opacity pulse with ::after disabled");
 }
 
-// ─── Part 2: setVH() source guard (no lastKI post-blur clamp) + iPad out-of-order recovery trajectory ───
+// ─── Part 2: setVH() source guard (non-increasing --kb-inset clamp, visH still held) + iPad out-of-order recovery trajectory ───
 for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", demoAppSrc]]) {
-  assert.equal(appSrc.includes("ki > lastKI"), false, label + ": legacy lastKI post-blur clamp must be removed");
+  assert.ok(
+    appSrc.includes("if (wideDismissGuard && lastKI >= 0 && ki > lastKI) ki = lastKI;"),
+    label + ": wide dismiss must clamp --kb-inset so appH recovering ahead of visualViewport cannot rebound the inset",
+  );
 
   let fakeNow = 10000;
   let timerSeq = 1;
@@ -370,23 +370,28 @@ for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", d
   assert.equal(KB.getState().kbBlurResetTimer, true, label + ": 380ms kbBlurResetTimer armed on blur");
 
   const trajectory = [KB.getState().lastVHNum];
+  const insetTrajectory = [KB.getState().lastKI];
 
   // Frame 1 (out-of-order): #app.clientHeight recovers FIRST to 834 while visualViewport.height is STILL 460!
-  // Old lastKI clamp caused visH to jump 460 -> 734 prematurely; fixed setVH keeps visH=460, ki=374 (834-374=460 visible).
+  // visH stays held at 460 (no premature 734 jump) and the raw 834-460=374px inset must NOT
+  // leak back up: it is clamped to the pre-blur 100px so #v-collie cannot be squeezed mid-screen.
   sandbox.innerHeight = 834;
   appEl.clientHeight = 834;
   fakeVV.height = 460;
   fakeVV.offsetTop = 0;
   KB.setVH();
   trajectory.push(KB.getState().lastVHNum);
+  insetTrajectory.push(KB.getState().lastKI);
   assert.equal(KB.getState().lastVHNum, 460, label + ": frame 1 (appH=834, vv=460) stays at 460 without premature 734 jump");
-  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "374px", label + ": frame 1 inset matches 834 - 460 = 374px");
-  assert.equal(colEl.style.getPropertyValue("--kb-inset"), "374px", label + ": #v-collie matches .main inset");
+  assert.equal(KB.getState().lastKI, 100, label + ": frame 1 --kb-inset holds at pre-blur 100px instead of spiking to 374px");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "100px", label + ": frame 1 .main inset stays 100px");
+  assert.equal(colEl.style.getPropertyValue("--kb-inset"), "100px", label + ": frame 1 #v-collie inset stays 100px");
 
   // Frame 2: vv.height rises to 734 -> visH=734, ki=100
   fakeVV.height = 734;
   KB.setVH();
   trajectory.push(KB.getState().lastVHNum);
+  insetTrajectory.push(KB.getState().lastKI);
   assert.equal(KB.getState().lastVHNum, 734, label + ": frame 2 rises cleanly to 734");
   assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "100px", label + ": frame 2 inset = 100px");
 
@@ -397,6 +402,7 @@ for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", d
   fakeVV.offsetTop = 60;
   KB.setVH();
   trajectory.push(KB.getState().lastVHNum);
+  insetTrajectory.push(KB.getState().lastKI);
   assert.equal(KB.getState().lastVHNum, 734, label + ": frame 3 rejects single-frame drop 734 -> 460");
   assert.equal(mainEl.style.getPropertyValue("--kb-top"), "0px", label + ": frame 3 blocks 0 -> 60px --kb-top bounce during dismiss");
   assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "100px", label + ": frame 3 recomputes ki=100px (834-734-0)");
@@ -406,6 +412,7 @@ for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", d
   fakeVV.offsetTop = 0;
   KB.setVH();
   trajectory.push(KB.getState().lastVHNum);
+  insetTrajectory.push(KB.getState().lastKI);
   assert.equal(KB.getState().lastVHNum, 834, label + ": frame 4 settles at full 834");
   assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": frame 4 inset = 0px");
   assert.equal(mainEl.style.getPropertyValue("--kb-top"), "0px", label + ": frame 4 kb-top = 0px");
@@ -416,13 +423,16 @@ for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", d
   fakeVV.offsetTop = 30;
   KB.setVH();
   trajectory.push(KB.getState().lastVHNum);
+  insetTrajectory.push(KB.getState().lastKI);
   assert.equal(KB.getState().lastVHNum, 834, label + ": frame 5 rejects late bounce 834 -> 460");
   assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": frame 5 stays at 0px inset");
   assert.equal(mainEl.style.getPropertyValue("--kb-top"), "0px", label + ": frame 5 stays at 0px kb-top");
 
-  // Entire dismiss trajectory must be monotonically non-decreasing (never 460->734->834->460->834).
+  // Entire dismiss trajectory must be monotonically non-decreasing (never 460->734->834->460->834)
+  // while --kb-inset must never rebound upward mid-dismiss (100 -> 100 -> 100 -> 0 -> 0).
   for (let i = 1; i < trajectory.length; i++) {
     assert.ok(trajectory[i] >= trajectory[i - 1], label + ": visH trajectory must be non-decreasing: " + JSON.stringify(trajectory));
+    assert.ok(insetTrajectory[i] <= insetTrajectory[i - 1], label + ": --kb-inset must be non-increasing during dismiss: " + JSON.stringify(insetTrajectory));
   }
 
   // After 380ms timer expires, normal window resize shorter (834 -> 620) is NOT blocked.
@@ -541,14 +551,142 @@ for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", d
   for (let i = 1; i < ktDecay.length; i++) {
     assert.ok(ktDecay[i] <= ktDecay[i - 1], label + ": gradual --kb-top decay must be non-increasing: " + JSON.stringify(ktDecay));
   }
+
+  // ─── Part 4: layout-shrink-only keyboard dismiss (appH 400 -> 840 while vv still 400) ───
+  // This is the real iPadOS wide PWA report: the layout viewport recovers first, so the raw
+  // appH - visH inset jumps by the whole desync distance (~440px) and squeezes #v-collie to
+  // half screen while the sidebar is already full-height. --kb-inset must never increase.
+  sandbox.innerWidth = 1194; sandbox.innerHeight = 840; appEl.clientWidth = 1194; appEl.clientHeight = 840;
+  fakeVV.width = 1194; fakeVV.height = 840; fakeVV.offsetTop = 0; fakeVV.scale = 1; sandbox.scrollY = 0;
+  advanceTimers(500);
+  flushRAF();
+  KB.setVH();
+  assert.equal(KB.getState().lastVHNum, 840, label + ": layout-shrink baseline visH=840");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": layout-shrink baseline inset=0px");
+
+  superInput.focus();
+  sandbox.document.dispatch("focusin", { target: superInput });
+  sandbox.innerHeight = 400; appEl.clientHeight = 400;
+  fakeVV.height = 400; fakeVV.offsetTop = 0;
+  KB.setVH();
+  assert.equal(KB.getState().lastVHNum, 400, label + ": layout-shrink kb open visH=400");
+  assert.equal(KB.getState().lastKI, 0, label + ": layout-shrink kb open needs no bottom inset");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": layout-shrink kb open inset=0px");
+
+  superInput.blur();
+  sandbox.document.dispatch("focusout", { target: superInput });
+  const layoutTrajectory = [KB.getState().lastVHNum];
+  const layoutInset = [KB.getState().lastKI];
+
+  // Frame 1: appH recovers 400 -> 840 first; vv still reports 400. The phantom 440px
+  // inset must be suppressed (held at 0) and visH must stay at 400.
+  sandbox.innerHeight = 840; appEl.clientHeight = 840;
+  fakeVV.height = 400; fakeVV.offsetTop = 0;
+  KB.setVH();
+  layoutTrajectory.push(KB.getState().lastVHNum);
+  layoutInset.push(KB.getState().lastKI);
+  assert.equal(KB.getState().lastVHNum, 400, label + ": layout-shrink frame 1 holds visH=400");
+  assert.equal(KB.getState().lastKI, 0, label + ": layout-shrink frame 1 suppresses phantom 440px inset");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": layout-shrink frame 1 .main inset stays 0px");
+  assert.equal(colEl.style.getPropertyValue("--kb-inset"), "0px", label + ": layout-shrink frame 1 #v-collie stays full screen");
+
+  // Frame 2: visualViewport catches up -> full height, inset still 0.
+  fakeVV.height = 840; fakeVV.offsetTop = 0;
+  KB.setVH();
+  layoutTrajectory.push(KB.getState().lastVHNum);
+  layoutInset.push(KB.getState().lastKI);
+  assert.equal(KB.getState().lastVHNum, 840, label + ": layout-shrink frame 2 settles at full height");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": layout-shrink frame 2 inset stays 0px");
+  for (let i = 1; i < layoutTrajectory.length; i++) {
+    assert.ok(layoutTrajectory[i] >= layoutTrajectory[i - 1], label + ": layout-shrink visH must not regress: " + JSON.stringify(layoutTrajectory));
+    assert.ok(layoutInset[i] <= layoutInset[i - 1], label + ": layout-shrink --kb-inset must not rebound: " + JSON.stringify(layoutInset));
+  }
+
+  // Re-focusing DURING the dismissal window on pure layout-shrink (0px -> 440px):
+  // focusin alone must schedule setVH() so flushing rAF recovers 440px even if the
+  // browser emits no further resize/scroll event.
+  superInput.focus();
+  sandbox.document.dispatch("focusin", { target: superInput }); // cancels kbBlurResetTimer
+  assert.equal(KB.getState().kbBlurResetTimer, false, label + ": re-focus releases the dismiss guard");
+  flushRAF();
+  sandbox.innerHeight = 400; appEl.clientHeight = 400;
+  fakeVV.height = 400; fakeVV.offsetTop = 0;
+  KB.setVH();
+  assert.equal(KB.getState().lastKI, 0, label + ": pure layout-shrink re-open starts at inset=0");
+
+  superInput.blur();
+  sandbox.document.dispatch("focusout", { target: superInput });
+  sandbox.innerHeight = 840; appEl.clientHeight = 840;
+  fakeVV.height = 400; fakeVV.offsetTop = 0;
+  KB.setVH();
+  assert.equal(KB.getState().lastKI, 0, label + ": pure layout-shrink re-dismiss clamps inset to 0");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": pure layout-shrink re-dismiss .main keeps 0px");
+  flushRAF();
+  assert.equal(rafs.size, 0, label + ": no pending rAF before pure layout-shrink mid-dismiss focusin");
+
+  superInput.focus();
+  sandbox.document.dispatch("focusin", { target: superInput });
+  assert.equal(KB.getState().kbBlurResetTimer, false, label + ": pure layout-shrink mid-dismiss focusin clears dismiss guard");
+  flushRAF();
+  assert.equal(KB.getState().lastKI, 440, label + ": pure layout-shrink mid-dismiss focusin restores 440px via rAF alone");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "440px", label + ": pure layout-shrink mid-dismiss .main updates to 440px");
+  assert.equal(colEl.style.getPropertyValue("--kb-inset"), "440px", label + ": pure layout-shrink mid-dismiss #v-collie updates to 440px");
+
+  // Mixed layout-shrink + vv shrink (100px -> 374px): re-focusing mid-dismiss must also
+  // adopt live geometry via the rAF scheduled by focusin alone.
+  sandbox.innerHeight = 560; appEl.clientHeight = 560;
+  fakeVV.height = 460; fakeVV.offsetTop = 0;
+  KB.setVH();
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "100px", label + ": re-opened keyboard re-establishes its inset (560-460)");
+
+  superInput.blur();
+  sandbox.document.dispatch("focusout", { target: superInput });
+  sandbox.innerHeight = 834; appEl.clientHeight = 834;
+  fakeVV.height = 460; fakeVV.offsetTop = 0;
+  KB.setVH();
+  assert.equal(KB.getState().lastKI, 100, label + ": re-dismiss holds inset at pre-blur 100px");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "100px", label + ": re-dismiss .main keeps 100px");
+  flushRAF();
+  assert.equal(rafs.size, 0, label + ": no pending rAF before mixed mid-dismiss focusin");
+
+  // Tapping the input again while the keyboard is still sliding up: focusin schedules setVH()
+  // so geometry follows vv again on the next rAF even though appH has not shrunk yet.
+  superInput.focus();
+  sandbox.document.dispatch("focusin", { target: superInput });
+  flushRAF();
+  assert.equal(KB.getState().lastKI, 374, label + ": re-focus mid-dismiss adopts live geometry (834-460)");
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "374px", label + ": re-focus mid-dismiss writes 374px");
+  sandbox.innerHeight = 560; appEl.clientHeight = 560;
+  fakeVV.height = 460;
+  KB.setVH();
+  assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "100px", label + ": settled re-opened keyboard returns to 100px");
+
+  // Desktop / synchronous window resize during the guard: appH and vv move together, inset stays 0.
+  mockTouch = false;
+  try {
+    superInput.blur();
+    sandbox.document.dispatch("focusout", { target: superInput });
+    sandbox.innerWidth = 1194; sandbox.innerHeight = 834; appEl.clientWidth = 1194; appEl.clientHeight = 834;
+    fakeVV.width = 1194; fakeVV.height = 834; fakeVV.offsetTop = 0;
+    KB.setVH();
+    assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": sync-resize reset inset=0px");
+    sandbox.innerHeight = 620; appEl.clientHeight = 620; fakeVV.height = 620;
+    KB.setVH();
+    assert.equal(KB.getState().lastVHNum, 620, label + ": synchronous shrink during guard is not held");
+    assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": synchronous shrink keeps inset 0px");
+    sandbox.innerHeight = 834; appEl.clientHeight = 834; fakeVV.height = 834;
+    KB.setVH();
+    assert.equal(KB.getState().lastVHNum, 834, label + ": synchronous grow during guard is not held");
+    assert.equal(mainEl.style.getPropertyValue("--kb-inset"), "0px", label + ": synchronous grow keeps inset 0px");
+  } finally {
+    mockTouch = true;
+  }
 }
 
 console.log("ALL IPAD KB DISMISS FLASH & COARSE 16PX TESTS PASSED");
 `
 
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("iPad keyboard dismiss flash test failed: %v\n%s", err, string(out))
 	}

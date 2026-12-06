@@ -2,8 +2,6 @@ package collie
 
 import (
 	"context"
-	"crypto/sha1"
-	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -11,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // ---------------------------------------------------------------- run loop
@@ -23,6 +20,7 @@ func (sp *Super) Run(ctx context.Context) {
 		log.Printf("router files: %v", err)
 	}
 	sp.recoverActiveDream(ctx)
+	sp.recoverStartingWorkers(ctx)
 	if sp.integrations != nil {
 		sp.integrations.Start(ctx)
 	}
@@ -36,6 +34,8 @@ func (sp *Super) Run(ctx context.Context) {
 	defer tick.Stop()
 	save := time.NewTicker(2 * time.Second)
 	defer save.Stop()
+	walTick := time.NewTicker(walPassiveInterval)
+	defer walTick.Stop()
 	runTick := func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -50,6 +50,9 @@ func (sp *Super) Run(ctx context.Context) {
 			sp.stopRouterDebounceTimer()
 			sp.cancelAllWorkerRetries()
 			sp.cancelRouterRetry()
+			// Abort a running index backfill so shutdown never waits on it and a
+			// half-built index is never marked complete.
+			sp.stopSearchBackfill()
 			if sp.feishuOnboard != nil {
 				sp.feishuOnboard.Close()
 			}
@@ -63,10 +66,15 @@ func (sp *Super) Run(ctx context.Context) {
 				sp.plugins.Stop(2 * time.Second)
 			}
 			sp.flush()
+			if sp.db != nil {
+				_, _ = walCheckpoint(sp.db, "TRUNCATE")
+			}
 			return
 		case <-save.C:
 			sp.flush()
 			sp.sendNotifications()
+		case <-walTick.C:
+			sp.maybeCheckpointWAL(sp.now())
 		case <-sp.routerWakeCh:
 			runTick()
 		case <-tick.C:
@@ -455,6 +463,66 @@ func (sp *Super) reconcileRouterHandoverAndDuplicates(ctx context.Context, live 
 	}
 }
 
+type tickFinishedWorker struct {
+	w             *Worker
+	blocked       bool
+	settledStatus string
+	turnAt        time.Time
+	errorOnly     bool
+	fromWaiting   bool
+}
+
+type tickWorkerAckCheck struct {
+	w   *Worker
+	ack pendingWorkerDelivery
+	a   liveAgent
+}
+
+type tickNoAgentCheck struct {
+	w     *Worker
+	a     liveAgent
+	since time.Time
+}
+
+type tickGoneArchive struct {
+	wk   Worker
+	subs []string
+}
+
+type tickStaleWorkingCheck struct {
+	w        *Worker
+	a        liveAgent
+	mark     workerStaleWorkingMark
+	prev     string
+	sentAt   time.Time
+	inFlight bool
+	hasTimer bool
+	turnAt   time.Time
+}
+
+// tickPlan carries the immutable/owned work items computed under Super.mu during
+// Phase 1 so subsequent phases execute herdr/file I/O strictly outside the lock.
+type tickPlan struct {
+	paused                bool
+	askPermissions        bool
+	routerAlive           bool
+	wakeRouterAfterHerdr  bool
+	blockedRouterPane     string
+	blockedRouterKind     string
+	rememberPanes         [][2]string
+	fin                   []tickFinishedWorker
+	staleWorkingChecks    []tickStaleWorkingCheck
+	goneArchives          []tickGoneArchive
+	noAgentChecks         []tickNoAgentCheck
+	trustWorkers          []*Worker
+	blockedAuthWorkers    []*Worker
+	blockedSurfaceWorkers []*Worker
+	reconcile             []gcReconcile
+	pendingAcks           []tickWorkerAckCheck
+	startingChecks        []*Worker
+	deliveries            map[string][]*Trigger
+}
+
 func (sp *Super) tick(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
@@ -466,49 +534,57 @@ func (sp *Super) tick(parent context.Context) {
 		sp.mu.Unlock()
 		return // herdr unavailable; keep everything queued
 	}
+	if sp.hasStartingRecoveryPending() {
+		sp.recoverStartingWorkers(ctx)
+		if l2, lbp2, rc2, ans2, ok2 := sp.liveSnapshotWithRouters(ctx); ok2 {
+			live, liveByPane, routerCandidates, answered = l2, lbp2, rc2, ans2
+		}
+	}
 	now := sp.now()
 	localOK := answered[""]
 	sp.reconcileRouterHandoverAndDuplicates(ctx, live, routerCandidates, localOK, now)
 
-	type finished struct {
-		w             *Worker
-		blocked       bool
-		settledStatus string
-		turnAt        time.Time
-		errorOnly     bool
-		fromWaiting   bool
+	// Phase 1 (lock-only snapshot & pure state transitions, zero external I/O):
+	// fire due timers, reconcile worker lifecycle state, route queued triggers,
+	// and update router presence/idle watermarks.
+	plan := sp.snapshotTickState(live, liveByPane, answered, localOK, snapAt, now)
+
+	// Phase 2 (lock-free I/O + narrow lock commits):
+	// remember unnamed panes, screen-check blocked router/worker panes for CLI
+	// auth walls, auto-trust folders, and commit blocked-dialog activity/surfacing.
+	sp.processBlockedTickPanes(ctx, live, &plan, now)
+
+	// Phase 3 (lock-free worker I/O):
+	// archive gone sessions, reconcile hibernating workers, settle completed turns,
+	// verify post-delivery worker acks, and cross-check no-agent/startup timeouts.
+	sp.runWorkerTickIO(ctx, live, &plan, now)
+
+	if plan.paused {
+		return
 	}
-	type ackCheck struct {
-		w   *Worker
-		ack pendingWorkerDelivery
-		a   liveAgent
+
+	// Phase 4 (router health + lock-free delivery dispatch):
+	// recover router after herdr restart, reconcile bypass launch flags, detect
+	// stale-working & verify router acks, then deliver trigger batches.
+	routerStale := sp.dispatchTickDeliveries(ctx, live, answered, localOK, &plan, now)
+
+	// Phase 5 (post-delivery router settlement, lifecycle hooks, watchdog & GC):
+	sp.finalizeTickMaintenance(parent, ctx, live, answered, &plan, routerStale, now)
+}
+
+// snapshotTickState executes Phase 1 of tick() under Super.mu with zero I/O,
+// updating pure in-memory state transitions and collecting the lock-free work
+// plan for Phases 2–5.
+func (sp *Super) snapshotTickState(live, liveByPane map[string]liveAgent, answered map[string]bool, localOK bool, snapAt, now time.Time) tickPlan {
+	plan := tickPlan{
+		deliveries: map[string][]*Trigger{},
 	}
-	type noAgentCheck struct {
-		w     *Worker
-		a     liveAgent
-		since time.Time
-	}
-	type goneArchive struct {
-		wk   Worker
-		subs []string
-	}
-	var fin []finished
-	var goneArchives []goneArchive
-	var noAgentChecks []noAgentCheck    // candidate no-agent timeouts awaiting liveness cross-check
-	var trustWorkers []*Worker          // bypass-mode workers sitting on a blocked screen (may be folder trust)
-	var blockedAuthWorkers []*Worker    // blocked workers to inspect for underlying CLI sign-in walls & screen activity
-	var blockedSurfaceWorkers []*Worker // bypass-mode blocked workers checked for grace surfacing after screen activity read
-	var reconcile []gcReconcile
-	var pendingAcks []ackCheck
-	var rememberPanes [][2]string
-	deliveries := map[string][]*Trigger{}
-	var blockedRouterPane string
-	var blockedRouterKind string
-	var wakeRouterAfterHerdr bool
 
 	sp.mu.Lock()
-	paused := sp.st.Settings.Paused
-	askPermissions := sp.st.Settings.AskPermissions
+	defer sp.mu.Unlock()
+
+	plan.paused = sp.st.Settings.Paused
+	plan.askPermissions = sp.st.Settings.AskPermissions
 	herdrRecovered := false
 	if !localOK {
 		sp.herdrWasDown = true
@@ -519,406 +595,456 @@ func (sp *Super) tick(parent context.Context) {
 		herdrRecovered = true
 		log.Printf("super: local herdr reconnected")
 	}
-	// 1. Timers → triggers.
+
+	sp.fireDueTimersLocked(now)
+	sp.reconcileWorkersTickLocked(live, liveByPane, answered, snapAt, now, &plan)
+	sp.routeQueuedTriggersLocked(&plan)
+	sp.updateRouterPresenceLocked(live, localOK, herdrRecovered, now, &plan)
+	return plan
+}
+
+func (sp *Super) fireDueTimersLocked(now time.Time) {
 	for _, t := range sp.st.Timers {
 		if t.Enabled && !t.NextRun.After(now) {
 			at := now
 			t.LastRun = &at
 			t.advance(now)
-			sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
+			trig := sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
+			if trig != nil {
+				t.FireCount++
+				run := TimerRun{
+					TriggerID: trig.ID,
+					FiredAt:   at,
+					Status:    timerRunStatusRunning,
+				}
+				if trig.Status == "ignored" {
+					end := at
+					run.EndedAt = &end
+					run.Status = timerRunStatusSilent
+				}
+				t.Runs = prependTimerRun(t.Runs, run)
+				sp.changedLocked()
+			}
 		}
 	}
-	// 2. Worker lifecycle → triggers for the router.
+}
+
+func (sp *Super) recordWorkerBlockedAtLocked(name string, now time.Time) {
+	if sp.workerBlockedAt == nil {
+		sp.workerBlockedAt = map[string]time.Time{}
+	}
+	if sp.workerBlockedAt[name].IsZero() {
+		sp.workerBlockedAt[name] = now
+	}
+}
+
+func (sp *Super) noteWorkerEnteredWorkingLocked(name string, now time.Time) {
+	sp.initWorkerRetryMapsLocked()
+	sp.workerTurnAt[name] = now
+	delete(sp.workerPromptAt, name)
+	delete(sp.workerPendingAck, name)
+	delete(sp.workerWatchdog, name)
+	delete(sp.lastScreen, name)
+	sp.markWorkerPostReportWorkLocked(name)
+}
+
+func (sp *Super) reconcileWorkersTickLocked(live, liveByPane map[string]liveAgent, answered map[string]bool, snapAt, now time.Time, plan *tickPlan) {
 	for _, w := range sp.st.Workers {
-		wMachine := w.Machine
-		if wMachine == "" && w.PaneID != "" {
-			wMachine = machineOf(w.PaneID)
+		sp.reconcileWorkerTickLocked(w, live, liveByPane, answered, snapAt, now, plan)
+	}
+}
+
+func (sp *Super) reconcileWorkerTickLocked(w *Worker, live, liveByPane map[string]liveAgent, answered map[string]bool, snapAt, now time.Time, plan *tickPlan) {
+	wMachine := w.Machine
+	if wMachine == "" && w.PaneID != "" {
+		wMachine = machineOf(w.PaneID)
+	}
+	if !answered[wMachine] {
+		// That machine's herdr is restarting or unreachable right now:
+		// leave worker state and queued triggers intact until it answers again.
+		return
+	}
+	if w.Hibernating {
+		if !sp.isWorkerGCClosingLocked(w) {
+			_, alive := live[w.Name]
+			plan.reconcile = append(plan.reconcile, gcReconcile{name: w.Name, worker: w, createdAt: w.CreatedAt, alive: alive})
 		}
-		if !answered[wMachine] {
-			// That machine's herdr is restarting or unreachable right now:
-			// leave worker state and queued triggers intact until it answers again.
-			continue
-		}
-		if w.Hibernating {
-			if !sp.isWorkerGCClosingLocked(w.Name) {
-				_, alive := live[w.Name]
-				reconcile = append(reconcile, gcReconcile{name: w.Name, alive: alive})
-			}
-			continue
-		}
-		if w.Stopped {
-			delete(sp.noAgent, w.Name)
-			delete(sp.workerBgCheckAt, w.Name)
-			delete(sp.workerReadyAt, w.Name)
-			delete(sp.workerSeenLive, w.Name)
-			delete(sp.workerMissed, w.Name)
-			delete(sp.workerWatchdog, w.Name)
-			delete(sp.lastScreen, w.Name)
-			sp.clearWorkerBlockedLocked(w.Name)
-			continue
-		}
-		if w.Ended {
-			// herdr restored its pane (a herdr restart or update): it's back.
-			if a, ok := live[w.Name]; ok && w.Status == "gone" && w.PaneID != "" && !sp.isRecentlyClosedPaneLocked(a.Pane, now) && (a.Pane == w.PaneID || machineOf(a.Pane) == wMachine) {
-				w.Ended, w.Status, w.PaneID = false, a.Status, a.Pane
-				if sp.workerSeenLive == nil {
-					sp.workerSeenLive = map[string]bool{}
-				}
-				sp.workerSeenLive[w.Name] = true
-				delete(sp.workerMissed, w.Name)
-				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s is back: herdr restored its pane (status %s).", w.Name, a.Status), "", "", w.Name)
-				sp.addEntryLocked("event", w.Thread, w.Name+" 回来了（herdr 恢复了它的窗格）", w.Name, "info")
-				if a.Status == "blocked" {
-					blockedAuthWorkers = append(blockedAuthWorkers, w)
-					if sp.workerBlockedAt == nil {
-						sp.workerBlockedAt = map[string]time.Time{}
-					}
-					if sp.workerBlockedAt[w.Name].IsZero() {
-						sp.workerBlockedAt[w.Name] = now
-					}
-					if !askPermissions {
-						trustWorkers = append(trustWorkers, w)
-						blockedSurfaceWorkers = append(blockedSurfaceWorkers, w)
-					} else if sp.markWorkerBlockedLocked(w.Name, now, askPermissions) {
-						sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
-					}
-				} else {
-					sp.clearWorkerBlockedLocked(w.Name)
-				}
-				sp.changed()
-			}
-			continue
-		}
-		a, alive := live[w.Name]
-		if !alive && w.PaneID != "" {
-			if pa, ok := liveByPane[w.PaneID]; ok && (pa.Name == "" || pa.Name == w.Name) {
-				a, alive = pa, true
-				live[w.Name] = pa
-				if pa.Name == "" {
-					rememberPanes = append(rememberPanes, [2]string{w.PaneID, w.Name})
-				}
-			}
-		}
-		if !alive {
-			if sp.bypassRelaunching[w.Name] {
-				continue
-			}
-			if w.Status != "starting" && w.Status != "failed" {
-				readyAt := sp.workerReadyAt[w.Name]
-				// Causality guard: if this live snapshot started before the worker
-				// was created or before startAgent completed, the snapshot cannot
-				// prove the pane is gone.
-				if (!w.CreatedAt.IsZero() && snapAt.Before(w.CreatedAt)) ||
-					(!readyAt.IsZero() && snapAt.Before(readyAt)) {
-					continue
-				}
-				// Startup grace: before we have seen a new worker alive at least
-				// once, allow a brief window for herdr/remote nodes to surface it.
-				if !sp.workerSeenLive[w.Name] {
-					ref := readyAt
-					if ref.IsZero() {
-						ref = w.CreatedAt
-					}
-					if !ref.IsZero() && now.Sub(ref) < workerStartGrace {
-						continue
-					}
-				}
-				// Consecutive-miss debounce (3 ticks ≈ 4.5s) absorbs single-frame
-				// herdr/tunnel glitches without falsely emitting exited -> is back.
-				if sp.workerMissed == nil {
-					sp.workerMissed = map[string]int{}
-				}
-				sp.workerMissed[w.Name]++
-				if sp.workerMissed[w.Name] < workerMissThreshold {
-					continue
-				}
-				delete(sp.workerMissed, w.Name)
-				delete(sp.workerReadyAt, w.Name)
-				delete(sp.workerSeenLive, w.Name)
-				sp.cancelWorkerRetryLocked(w.Name)
-				delete(sp.workerBgCheckAt, w.Name)
-				delete(sp.workerBaseline, w.Name)
-				delete(sp.workerPendingAck, w.Name)
-				delete(sp.workerWatchdog, w.Name)
-				delete(sp.lastScreen, w.Name)
-				sp.clearWorkerBlockedLocked(w.Name)
-				w.Ended, w.Status = true, "gone"
-				if strings.TrimSpace(w.Session) != "" {
-					goneArchives = append(goneArchives, goneArchive{wk: *w, subs: sp.workerSubscribersLocked(w.Name)})
-				}
-				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s exited (its herdr pane is gone).", w.Name), "", "", w.Name)
-				sp.addEntryLocked("event", w.Thread, w.Name+" 已退出", w.Name, "info")
-			}
-			continue
-		}
-		if sp.workerSeenLive == nil {
-			sp.workerSeenLive = map[string]bool{}
-		}
-		sp.workerSeenLive[w.Name] = true
-		delete(sp.workerMissed, w.Name)
-		// No agent in the pane for a while: cross-check liveness outside the
-		// lock before marking failed, so a transient herdr detector drop never
-		// kills or misreports a still-running worker.
-		if a.Kind == "" {
-			since, seen := sp.noAgent[w.Name]
-			if !seen {
-				sp.noAgent[w.Name], since = now, now
-			}
-			if now.Sub(since) > 30*time.Second && now.Sub(w.CreatedAt) > 45*time.Second {
-				noAgentChecks = append(noAgentChecks, noAgentCheck{w: w, a: a, since: since})
-			}
-			continue
-		}
+		return
+	}
+	if w.Stopped {
 		delete(sp.noAgent, w.Name)
-		if a.Session != "" && a.Session != w.Session {
-			if !sp.sessionOwnedByOtherWorkerLocked(wMachine, w.Kind, a.Session, w.Name) {
-				w.Session = a.Session
-				sp.dirty = true
+		delete(sp.workerBgCheckAt, w.Name)
+		delete(sp.workerReadyAt, w.Name)
+		delete(sp.workerSeenLive, w.Name)
+		delete(sp.workerMissed, w.Name)
+		delete(sp.workerWatchdog, w.Name)
+		delete(sp.workerStartupWarned, w.Name)
+		delete(sp.lastScreen, w.Name)
+		delete(sp.workerReportState, w.Name)
+		delete(sp.workerStaleWorking, w.Name)
+		sp.clearWorkerBlockedLocked(w.Name)
+		return
+	}
+	if w.Ended {
+		// herdr restored its pane (a herdr restart or update): it's back.
+		if a, ok := live[w.Name]; ok && w.Status == "gone" && w.PaneID != "" && !sp.isRecentlyClosedPaneLocked(a.Pane, now) && (a.Pane == w.PaneID || machineOf(a.Pane) == wMachine) {
+			w.Ended, w.Status, w.PaneID = false, a.Status, a.Pane
+			w.EndedAt = time.Time{}
+			if sp.workerSeenLive == nil {
+				sp.workerSeenLive = map[string]bool{}
 			}
-		}
-		prev := w.Status
-		if a.Status == "blocked" && now.Sub(sp.lastAnswer[a.Pane]) < 2*time.Second {
-			continue // give a just-answered dialog a moment to clear (or show the next one)
-		}
-		if prev == "error" || prev == "retrying" {
-			w.PaneID = a.Pane
-			switch a.Status {
-			case "working":
-				if prev == "error" {
-					sp.cancelWorkerRetryLocked(w.Name)
-					w.LastError = ""
-					w.RetryCount = 0
-				} else if !sp.workerRetryInFlight[w.Name] && sp.workerRetrySentAt[w.Name].IsZero() {
-					// Someone manually woke the worker during backoff wait: cancel our retry timer.
-					sp.cancelWorkerRetryLocked(w.Name)
-					w.LastError = ""
-					w.RetryCount = 0
-				} else {
-					// Our scheduled retry started executing; keep RetryCount until this turn settles cleanly.
-					delete(sp.workerRetryInFlight, w.Name)
-					delete(sp.workerRetrySentAt, w.Name)
-					w.LastError = ""
-				}
-				w.Status = "working"
-				w.IdleSince = nil
-				sp.initWorkerRetryMapsLocked()
-				sp.workerTurnAt[w.Name] = now
-				delete(sp.workerPromptAt, w.Name)
-				delete(sp.workerPendingAck, w.Name)
-				delete(sp.workerWatchdog, w.Name)
-				delete(sp.lastScreen, w.Name)
-				sp.changed()
-			case "blocked":
-				sp.cancelWorkerRetryLocked(w.Name)
-				w.Status = "blocked"
-				w.IdleSince = nil
-				if sp.workerBlockedAt == nil {
-					sp.workerBlockedAt = map[string]time.Time{}
-				}
-				if sp.workerBlockedAt[w.Name].IsZero() {
-					sp.workerBlockedAt[w.Name] = now
-				}
-				sp.changed()
-				fin = append(fin, finished{w: w, blocked: true})
-			default:
-				// Keep "error" or "retrying" sticky while herdr reports "idle"/"done"/"unknown"
-				// so an errored worker is never mislabeled as "done".
-				if prev == "retrying" {
-					sentAt := sp.workerRetrySentAt[w.Name]
-					if !sentAt.IsZero() && now.Sub(sentAt) >= sp.fastSettleDelay() && (a.Status == "idle" || a.Status == "done") {
-						turnAt := sp.workerTurnAt[w.Name]
-						delete(sp.workerRetrySentAt, w.Name)
-						delete(sp.workerRetryInFlight, w.Name)
-						if sp.workerReportedSinceLocked(w, turnAt, now) {
-							w.Status = a.Status
-							w.LastError = ""
-							w.RetryCount = 0
-							t := now
-							w.IdleSince = &t
-							sp.changed()
-						} else {
-							fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt})
-						}
-					} else if sentAt.IsZero() && !sp.workerRetryInFlight[w.Name] && sp.workerRetryTimers[w.Name] == nil && !paused {
-						// Orphaned "retrying" restored across a hub restart: resume backoff or fail cleanly.
-						waits := sp.retryWaits()
-						if isRegionRestrictedError(w.LastError) {
-							waits = sp.regionRetryWaits()
-						}
-						if w.RetryCount > 0 && w.RetryCount <= len(waits) {
-							sp.scheduleWorkerRetryLocked(w.Name, waits[w.RetryCount-1], w.LastError)
-						} else {
-							sp.failWorkerAPIErrorLocked(w, w.LastError, "", w.RetryCount)
-						}
-					}
-				}
-			}
-			continue
-		}
-		if prev == "waiting" {
-			w.PaneID = a.Pane
-			switch a.Status {
-			case "working":
-				delete(sp.workerBgCheckAt, w.Name)
-				w.Status = "working"
-				w.IdleSince = nil
-				sp.initWorkerRetryMapsLocked()
-				sp.workerTurnAt[w.Name] = now
-				delete(sp.workerPromptAt, w.Name)
-				delete(sp.workerPendingAck, w.Name)
-				delete(sp.workerWatchdog, w.Name)
-				delete(sp.lastScreen, w.Name)
-				sp.changed()
-			case "blocked":
-				delete(sp.workerBgCheckAt, w.Name)
-				w.Status = "blocked"
-				w.IdleSince = nil
-				if sp.workerBlockedAt == nil {
-					sp.workerBlockedAt = map[string]time.Time{}
-				}
-				if sp.workerBlockedAt[w.Name].IsZero() {
-					sp.workerBlockedAt[w.Name] = now
-				}
-				sp.changed()
-				fin = append(fin, finished{w: w, blocked: true})
-			case "idle", "done":
-				turnAt := sp.workerTurnAt[w.Name]
-				if sp.workerReportedSinceLocked(w, turnAt, now) {
-					delete(sp.workerBgCheckAt, w.Name)
-					w.Status = a.Status
-					w.LastError = ""
-					w.RetryCount = 0
-					t := now
-					w.IdleSince = &t
-					sp.changed()
-				} else if lastCheck := sp.workerBgCheckAt[w.Name]; lastCheck.IsZero() || now.Sub(lastCheck) >= sp.bgRecheckInterval() {
-					// Background task/timer may have finished without starting a new turn.
-					// Re-check the footer via workerSettled so genuine completion is never missed.
-					sp.initWorkerRetryMapsLocked()
-					sp.workerBgCheckAt[w.Name] = now
-					fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, fromWaiting: true})
-				}
-			}
-			continue
-		}
-		if a.Status != prev {
-			w.PaneID = a.Pane
-			if prev == "working" && (a.Status == "done" || a.Status == "idle") {
-				turnAt := sp.workerTurnAt[w.Name]
-				delete(sp.workerPromptAt, w.Name)
-				delete(sp.workerPendingAck, w.Name)
-				if base, hasBase := sp.workerBaseline[w.Name]; hasBase && base.resumed && base.deliveredAt.IsZero() {
-					// Startup/reconnect jitter during `spawn --resume` before the new
-					// brief has even been delivered must never settle and emit a prior
-					// turn's final message.
-					w.Status = a.Status
-					t := now
-					w.IdleSince = &t
-					sp.changed()
-					continue
-				}
-				if sp.workerReportedSinceLocked(w, turnAt, now) {
-					w.Status = a.Status
-					w.LastError = ""
-					w.RetryCount = 0
-					t := now
-					w.IdleSince = &t
-					sp.changed()
-				} else {
-					// Defer setting w.Status until workerSettled checks for model API errors
-					// so an errored turn never flickers through "done".
-					fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt})
-				}
-				continue
-			}
-			w.Status = a.Status
-			if a.Status != "blocked" {
-				sp.clearWorkerBlockedLocked(w.Name)
-			}
-			if a.Status == "working" {
-				sp.initWorkerRetryMapsLocked()
-				sp.workerTurnAt[w.Name] = now
-				delete(sp.workerPromptAt, w.Name)
-				delete(sp.workerPendingAck, w.Name)
-				delete(sp.workerWatchdog, w.Name)
-				delete(sp.lastScreen, w.Name)
-			}
-			if a.Status == "idle" || a.Status == "done" {
-				t := now
-				w.IdleSince = &t
-				if a.Status == "done" {
-					turnAt := sp.workerTurnAt[w.Name]
-					base, hasBase := sp.workerBaseline[w.Name]
-					if !(hasBase && base.resumed && base.deliveredAt.IsZero()) && !sp.workerReportedSinceLocked(w, turnAt, now) {
-						fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, errorOnly: true})
-					}
+			sp.workerSeenLive[w.Name] = true
+			delete(sp.workerMissed, w.Name)
+			sp.ingestWorkerEventLocked(w.Thread, w.Name, fmt.Sprintf("worker %s is back: herdr restored its pane (status %s).", w.Name, a.Status), w.Name+" 回来了（herdr 恢复了它的窗格）", "info")
+			if a.Status == "blocked" {
+				plan.blockedAuthWorkers = append(plan.blockedAuthWorkers, w)
+				sp.recordWorkerBlockedAtLocked(w.Name, now)
+				if !plan.askPermissions {
+					plan.trustWorkers = append(plan.trustWorkers, w)
+					plan.blockedSurfaceWorkers = append(plan.blockedSurfaceWorkers, w)
+				} else if sp.markWorkerBlockedLocked(w.Name, now, plan.askPermissions) {
+					sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
 				}
 			} else {
-				w.IdleSince = nil
-			}
-			if a.Status == "blocked" {
-				delete(sp.workerPendingAck, w.Name)
-				if sp.workerBlockedAt == nil {
-					sp.workerBlockedAt = map[string]time.Time{}
-				}
-				if sp.workerBlockedAt[w.Name].IsZero() {
-					sp.workerBlockedAt[w.Name] = now
-				}
-				fin = append(fin, finished{w: w, blocked: true})
-			}
-			sp.changed()
-		} else {
-			if a.Status != "blocked" {
 				sp.clearWorkerBlockedLocked(w.Name)
 			}
-			if (a.Status == "idle" || a.Status == "done") && w.IdleSince == nil {
-				t := now
-				w.IdleSince = &t
-				sp.dirty = true
-			} else if (a.Status == "working" || a.Status == "blocked" || a.Status == "starting") && w.IdleSince != nil {
-				w.IdleSince = nil
-				sp.dirty = true
+			sp.changedLocked()
+		}
+		return
+	}
+	a, alive := live[w.Name]
+	if !alive && w.PaneID != "" {
+		if pa, ok := liveByPane[w.PaneID]; ok && (pa.Name == "" || pa.Name == w.Name) {
+			a, alive = pa, true
+			live[w.Name] = pa
+			if pa.Name == "" {
+				plan.rememberPanes = append(plan.rememberPanes, [2]string{w.PaneID, w.Name})
 			}
-			if a.Status == "blocked" {
-				w.PaneID = a.Pane
-				blockedAuthWorkers = append(blockedAuthWorkers, w)
-				if sp.workerBlockedAt == nil {
-					sp.workerBlockedAt = map[string]time.Time{}
-				}
-				if sp.workerBlockedAt[w.Name].IsZero() {
-					sp.workerBlockedAt[w.Name] = now
-				}
-				if !askPermissions {
-					// A worker that started or recovered directly in "blocked" (e.g.
-					// agent_not_ready on folder trust or herdr pane restore) did not
-					// transition status; still check folder trust proactively.
-					trustWorkers = append(trustWorkers, w)
-					blockedSurfaceWorkers = append(blockedSurfaceWorkers, w)
-				} else if sp.markWorkerBlockedLocked(w.Name, now, askPermissions) {
-					sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
-					sp.changed()
-				}
-			}
-			if a.Status == "idle" || a.Status == "done" {
-				if asked := sp.workerPromptAt[w.Name]; !asked.IsZero() && now.Sub(asked) >= sp.fastSettleDelay() {
-					turnAt := sp.workerTurnAt[w.Name]
-					delete(sp.workerPromptAt, w.Name)
-					if !sp.workerReportedSinceLocked(w, turnAt, now) {
-						fin = append(fin, finished{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, errorOnly: true})
-					}
-				}
-				if ack, ok := sp.workerPendingAck[w.Name]; ok && !paused && sp.agentReadyForAckLocked(w.Name, a) {
-					if sp.workerReportedSinceLocked(w, ack.deliveredAt, now) {
-						delete(sp.workerPendingAck, w.Name)
-					} else if now.Sub(ack.deliveredAt) >= sp.ackDelay() {
-						w.PaneID = a.Pane
-						pendingAcks = append(pendingAcks, ackCheck{w: w, ack: ack, a: a})
-					}
+		}
+	}
+	if !alive {
+		sp.reconcileMissingWorkerLocked(w, snapAt, now, plan)
+		return
+	}
+	if w.Status == "starting" {
+		if sp.isWorkerSpawningLocked(w) {
+			return
+		}
+		if a.Kind == "" || a.Status == "" || a.Status == "unknown" || a.Status == "starting" {
+			return
+		}
+	}
+	if sp.workerSeenLive == nil {
+		sp.workerSeenLive = map[string]bool{}
+	}
+	sp.workerSeenLive[w.Name] = true
+	delete(sp.workerMissed, w.Name)
+	// No agent in the pane for a while: cross-check liveness outside the
+	// lock before marking failed, so a transient herdr detector drop never
+	// kills or misreports a still-running worker.
+	if a.Kind == "" {
+		since, seen := sp.noAgent[w.Name]
+		if !seen {
+			sp.noAgent[w.Name], since = now, now
+		}
+		if now.Sub(since) > 30*time.Second && now.Sub(w.CreatedAt) > 45*time.Second {
+			plan.noAgentChecks = append(plan.noAgentChecks, tickNoAgentCheck{w: w, a: a, since: since})
+		}
+		return
+	}
+	delete(sp.noAgent, w.Name)
+	if a.Status != "working" {
+		delete(sp.workerStaleWorking, w.Name)
+	}
+	if a.Session != "" && a.Session != w.Session {
+		if !sp.sessionOwnedByOtherWorkerLocked(wMachine, w.Kind, a.Session, w.Name) {
+			w.Session = a.Session
+			sp.dirty = true
+		}
+	}
+	prev := w.Status
+	if a.Status == "blocked" && now.Sub(sp.lastAnswer[a.Pane]) < 2*time.Second {
+		return // give a just-answered dialog a moment to clear (or show the next one)
+	}
+	if prev == "error" || prev == "retrying" {
+		sp.reconcileWorkerErrorOrRetryingLocked(w, a, prev, now, plan)
+		return
+	}
+	if prev == "waiting" {
+		sp.reconcileWorkerWaitingLocked(w, a, now, plan)
+		return
+	}
+	if a.Status != prev {
+		sp.reconcileWorkerStatusChangeLocked(w, a, prev, now, plan)
+		return
+	}
+	sp.reconcileWorkerSteadyStateLocked(w, a, now, plan)
+}
+
+func (sp *Super) reconcileMissingWorkerLocked(w *Worker, snapAt, now time.Time, plan *tickPlan) {
+	if sp.bypassRelaunching[w.Name] {
+		return
+	}
+	if w.Status == "starting" {
+		if !w.CreatedAt.IsZero() && !snapAt.Before(w.CreatedAt) && now.Sub(w.CreatedAt) >= sp.startupSoftTimeout() {
+			plan.startingChecks = append(plan.startingChecks, w)
+		}
+		return
+	}
+	if w.Status == "failed" {
+		return
+	}
+	readyAt := sp.workerReadyAt[w.Name]
+	// Causality guard: if this live snapshot started before the worker
+	// was created or before startAgent completed, the snapshot cannot
+	// prove the pane is gone.
+	if (!w.CreatedAt.IsZero() && snapAt.Before(w.CreatedAt)) ||
+		(!readyAt.IsZero() && snapAt.Before(readyAt)) {
+		return
+	}
+	// Startup grace: before we have seen a new worker alive at least
+	// once, allow a brief window for herdr/remote nodes to surface it.
+	if !sp.workerSeenLive[w.Name] {
+		ref := readyAt
+		if ref.IsZero() {
+			ref = w.CreatedAt
+		}
+		if !ref.IsZero() && now.Sub(ref) < workerStartGrace {
+			return
+		}
+	}
+	// Consecutive-miss debounce (3 ticks ≈ 4.5s) absorbs single-frame
+	// herdr/tunnel glitches without falsely emitting exited -> is back.
+	if sp.workerMissed == nil {
+		sp.workerMissed = map[string]int{}
+	}
+	sp.workerMissed[w.Name]++
+	if sp.workerMissed[w.Name] < workerMissThreshold {
+		return
+	}
+	delete(sp.workerMissed, w.Name)
+	delete(sp.workerReadyAt, w.Name)
+	delete(sp.workerSeenLive, w.Name)
+	sp.cancelWorkerRetryLocked(w.Name)
+	delete(sp.workerBgCheckAt, w.Name)
+	delete(sp.workerBaseline, w.Name)
+	delete(sp.workerPendingAck, w.Name)
+	delete(sp.workerWatchdog, w.Name)
+	delete(sp.lastScreen, w.Name)
+	delete(sp.workerReportState, w.Name)
+	delete(sp.workerStaleWorking, w.Name)
+	sp.clearWorkerBlockedLocked(w.Name)
+	w.markEnded(now)
+	w.Status = "gone"
+	if strings.TrimSpace(w.Session) != "" {
+		plan.goneArchives = append(plan.goneArchives, tickGoneArchive{wk: *w, subs: sp.workerSubscribersLocked(w.Name)})
+	}
+	sp.ingestWorkerEventLocked(w.Thread, w.Name, fmt.Sprintf("worker %s exited (its herdr pane is gone).", w.Name), w.Name+" 已退出", "info")
+}
+
+func (sp *Super) reconcileWorkerErrorOrRetryingLocked(w *Worker, a liveAgent, prev string, now time.Time, plan *tickPlan) {
+	w.PaneID = a.Pane
+	staleMark, hasStale := sp.workerStaleWorking[w.Name]
+	validStale := hasStale && (staleMark.paneID == "" || a.Pane == "" || staleMark.paneID == a.Pane)
+	if hasStale && !validStale {
+		delete(sp.workerStaleWorking, w.Name)
+	}
+	switch a.Status {
+	case "working":
+		if validStale {
+			plan.staleWorkingChecks = append(plan.staleWorkingChecks, tickStaleWorkingCheck{
+				w:        w,
+				a:        a,
+				mark:     staleMark,
+				prev:     prev,
+				sentAt:   sp.workerRetrySentAt[w.Name],
+				inFlight: sp.workerRetryInFlight[w.Name],
+				hasTimer: sp.workerRetryTimers[w.Name] != nil,
+				turnAt:   sp.workerTurnAt[w.Name],
+			})
+			return
+		}
+		if prev == "error" {
+			sp.cancelWorkerRetryLocked(w.Name)
+			w.LastError = ""
+			w.RetryCount = 0
+		} else if !sp.workerRetryInFlight[w.Name] && sp.workerRetrySentAt[w.Name].IsZero() {
+			// Someone manually woke the worker during backoff wait: cancel our retry timer.
+			sp.cancelWorkerRetryLocked(w.Name)
+			w.LastError = ""
+			w.RetryCount = 0
+		} else {
+			// Our scheduled retry started executing; keep RetryCount until this turn settles cleanly.
+			delete(sp.workerRetryInFlight, w.Name)
+			delete(sp.workerRetrySentAt, w.Name)
+			w.LastError = ""
+		}
+		w.Status = "working"
+		w.IdleSince = nil
+		sp.noteWorkerEnteredWorkingLocked(w.Name, now)
+		sp.changedLocked()
+	case "blocked":
+		sp.cancelWorkerRetryLocked(w.Name)
+		sp.markWorkerPostReportWorkLocked(w.Name)
+		w.Status = "blocked"
+		w.IdleSince = nil
+		sp.recordWorkerBlockedAtLocked(w.Name, now)
+		sp.changedLocked()
+		plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: true})
+	default:
+		// Keep "error" or "retrying" sticky while herdr reports "idle"/"done"/"unknown"
+		// so an errored worker is never mislabeled as "done".
+		if prev == "retrying" {
+			sentAt := sp.workerRetrySentAt[w.Name]
+			if !sentAt.IsZero() && now.Sub(sentAt) >= sp.fastSettleDelay() && (a.Status == "idle" || a.Status == "done") {
+				turnAt := sp.workerTurnAt[w.Name]
+				delete(sp.workerRetrySentAt, w.Name)
+				delete(sp.workerRetryInFlight, w.Name)
+				// Always route through workerSettled so API error detection and
+				// post-report work verification are never bypassed by `collie report`.
+				plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt})
+			} else if sentAt.IsZero() && !sp.workerRetryInFlight[w.Name] && sp.workerRetryTimers[w.Name] == nil && !plan.paused {
+				// Orphaned "retrying" restored across a hub restart: resume backoff or fail cleanly.
+				waits := sp.workerRetryWaitsFor(classifyWorkerAPIError(w.LastError))
+				if w.RetryCount > 0 && w.RetryCount <= len(waits) {
+					sp.scheduleWorkerRetryLocked(w.Name, waits[w.RetryCount-1], w.LastError)
+				} else {
+					sp.failWorkerAPIErrorLocked(w, w.LastError, "", w.RetryCount)
 				}
 			}
 		}
 	}
-	// 3. Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
+}
+
+func (sp *Super) reconcileWorkerWaitingLocked(w *Worker, a liveAgent, now time.Time, plan *tickPlan) {
+	w.PaneID = a.Pane
+	switch a.Status {
+	case "working":
+		delete(sp.workerBgCheckAt, w.Name)
+		w.Status = "working"
+		w.IdleSince = nil
+		sp.noteWorkerEnteredWorkingLocked(w.Name, now)
+		sp.changedLocked()
+	case "blocked":
+		delete(sp.workerBgCheckAt, w.Name)
+		sp.markWorkerPostReportWorkLocked(w.Name)
+		w.Status = "blocked"
+		w.IdleSince = nil
+		sp.recordWorkerBlockedAtLocked(w.Name, now)
+		sp.changedLocked()
+		plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: true})
+	case "idle", "done":
+		turnAt := sp.workerTurnAt[w.Name]
+		if lastCheck := sp.workerBgCheckAt[w.Name]; lastCheck.IsZero() || now.Sub(lastCheck) >= sp.bgRecheckInterval() {
+			// Background task/timer may have finished without starting a new turn.
+			// Re-check the footer via workerSettled so genuine completion is never missed.
+			sp.initWorkerRetryMapsLocked()
+			sp.workerBgCheckAt[w.Name] = now
+			plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, fromWaiting: true})
+		}
+	}
+}
+
+func (sp *Super) reconcileWorkerStatusChangeLocked(w *Worker, a liveAgent, prev string, now time.Time, plan *tickPlan) {
+	w.PaneID = a.Pane
+	if prev == "starting" && a.Status != "starting" {
+		delete(sp.workerStartupWarned, w.Name)
+	}
+	if prev == "working" && (a.Status == "done" || a.Status == "idle") {
+		turnAt := sp.workerTurnAt[w.Name]
+		delete(sp.workerPromptAt, w.Name)
+		delete(sp.workerPendingAck, w.Name)
+		if base, hasBase := sp.workerBaseline[w.Name]; hasBase && base.resumed && base.deliveredAt.IsZero() {
+			// Startup/reconnect jitter during `spawn --resume` before the new
+			// brief has even been delivered must never settle and emit a prior
+			// turn's final message.
+			w.Status = a.Status
+			t := now
+			w.IdleSince = &t
+			sp.changedLocked()
+			return
+		}
+		// Always defer settlement to workerSettled so model API error detection
+		// always runs (never swallowed by `collie report`) and Hub can verify
+		// whether `collie report` genuinely closed the turn or was followed by more work.
+		plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt})
+		return
+	}
+	w.Status = a.Status
+	if a.Status != "blocked" {
+		sp.clearWorkerBlockedLocked(w.Name)
+	}
+	if a.Status == "working" {
+		sp.noteWorkerEnteredWorkingLocked(w.Name, now)
+	}
+	if a.Status == "idle" || a.Status == "done" {
+		t := now
+		w.IdleSince = &t
+		if a.Status == "done" {
+			turnAt := sp.workerTurnAt[w.Name]
+			base, hasBase := sp.workerBaseline[w.Name]
+			if !(hasBase && base.resumed && base.deliveredAt.IsZero()) {
+				plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, errorOnly: true})
+			}
+		}
+	} else {
+		w.IdleSince = nil
+	}
+	if a.Status == "blocked" {
+		delete(sp.workerPendingAck, w.Name)
+		sp.markWorkerPostReportWorkLocked(w.Name)
+		sp.recordWorkerBlockedAtLocked(w.Name, now)
+		plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: true})
+	}
+	sp.changedLocked()
+}
+
+func (sp *Super) reconcileWorkerSteadyStateLocked(w *Worker, a liveAgent, now time.Time, plan *tickPlan) {
+	if a.Status != "blocked" {
+		sp.clearWorkerBlockedLocked(w.Name)
+	}
+	if (a.Status == "idle" || a.Status == "done") && w.IdleSince == nil {
+		t := now
+		w.IdleSince = &t
+		sp.dirty = true
+	} else if (a.Status == "working" || a.Status == "blocked" || a.Status == "starting") && w.IdleSince != nil {
+		w.IdleSince = nil
+		sp.dirty = true
+	}
+	if a.Status == "blocked" {
+		w.PaneID = a.Pane
+		plan.blockedAuthWorkers = append(plan.blockedAuthWorkers, w)
+		sp.recordWorkerBlockedAtLocked(w.Name, now)
+		if !plan.askPermissions {
+			// A worker that started or recovered directly in "blocked" (e.g.
+			// agent_not_ready on folder trust or herdr pane restore) did not
+			// transition status; still check folder trust proactively.
+			plan.trustWorkers = append(plan.trustWorkers, w)
+			plan.blockedSurfaceWorkers = append(plan.blockedSurfaceWorkers, w)
+		} else if sp.markWorkerBlockedLocked(w.Name, now, plan.askPermissions) {
+			sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
+			sp.changedLocked()
+		}
+	}
+	if a.Status == "idle" || a.Status == "done" {
+		if asked := sp.workerPromptAt[w.Name]; !asked.IsZero() && now.Sub(asked) >= sp.fastSettleDelay() {
+			turnAt := sp.workerTurnAt[w.Name]
+			delete(sp.workerPromptAt, w.Name)
+			plan.fin = append(plan.fin, tickFinishedWorker{w: w, blocked: false, settledStatus: a.Status, turnAt: turnAt, errorOnly: true})
+		}
+		if ack, ok := sp.workerPendingAck[w.Name]; ok && !plan.paused && sp.agentReadyForAckLocked(w.Name, a) {
+			if sp.workerReportedSinceLocked(w, ack.deliveredAt, now) {
+				delete(sp.workerPendingAck, w.Name)
+			} else if now.Sub(ack.deliveredAt) >= sp.ackDelay() {
+				w.PaneID = a.Pane
+				plan.pendingAcks = append(plan.pendingAcks, tickWorkerAckCheck{w: w, ack: ack, a: a})
+			}
+		}
+	}
+}
+
+func (sp *Super) routeQueuedTriggersLocked(plan *tickPlan) {
+	// Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" {
 			continue
@@ -938,15 +1064,21 @@ func (sp *Super) tick(parent context.Context) {
 			}
 		}
 		for _, target := range t.Targets {
-			deliveries[target] = append(deliveries[target], t)
+			plan.deliveries[target] = append(plan.deliveries[target], t)
 		}
 	}
+}
+
+func (sp *Super) updateRouterPresenceLocked(live map[string]liveAgent, localOK, herdrRecovered bool, now time.Time, plan *tickPlan) {
 	ra, routerAlive := live[routerName]
+	plan.routerAlive = routerAlive
+	sp.reconcileRestoredRouterTurnLocked(live, localOK, now)
+	sp.reconcileCrashedRouterTurnLocked(routerAlive, localOK, now)
 	if routerAlive {
 		sp.routerWasAlive = true
 		if ra.Status == "blocked" {
-			blockedRouterPane = ra.Pane
-			blockedRouterKind = ra.Kind
+			plan.blockedRouterPane = ra.Pane
+			plan.blockedRouterKind = ra.Kind
 		}
 		if ra.Status == "working" && !sp.routerStaleWorking {
 			sp.routerIdleSince = time.Time{}
@@ -958,15 +1090,19 @@ func (sp *Super) tick(parent context.Context) {
 	} else {
 		sp.routerIdleSince = time.Time{}
 		if localOK && herdrRecovered && sp.routerWasAlive {
-			wakeRouterAfterHerdr = true
+			plan.wakeRouterAfterHerdr = true
 		}
 	}
 	if !sp.routerDebounceDueAt.IsZero() && !now.Before(sp.routerDebounceDueAt) {
 		sp.routerDebounceDueAt = time.Time{}
 	}
-	sp.mu.Unlock()
+}
 
-	for _, p := range rememberPanes {
+// processBlockedTickPanes executes Phase 2 of tick() strictly outside Super.mu:
+// herdr pane remember/read/trust/auth-wall I/O runs lock-free, followed by narrow
+// lock commits for screen activity, answered dialogs, and blocked-dialog surfacing.
+func (sp *Super) processBlockedTickPanes(ctx context.Context, live map[string]liveAgent, plan *tickPlan, now time.Time) {
+	for _, p := range plan.rememberPanes {
 		sp.s.herdr.Remember(p[0], p[1])
 	}
 
@@ -975,14 +1111,14 @@ func (sp *Super) tick(parent context.Context) {
 	// of letting the user hit a misleading "Collie needs confirmation" loop.
 	routerAuthStopped := false
 	routerAuthPending := false
-	if blockedRouterPane != "" {
-		if rr, rerr := sp.s.herdr.Read(ctx, blockedRouterPane, "detection", "text", 0); rerr == nil {
+	if plan.blockedRouterPane != "" {
+		if rr, rerr := sp.s.herdr.Read(ctx, plan.blockedRouterPane, "detection", "text", 0); rerr == nil {
 			if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions()); ok {
-				if sp.confirmAuthWall(routerName, blockedRouterPane, wall, now) {
-					sp.handleRouterAuthWall(ctx, blockedRouterPane, blockedRouterKind, wall)
+				if sp.confirmAuthWall(routerName, plan.blockedRouterPane, wall, now) {
+					sp.handleRouterAuthWall(ctx, plan.blockedRouterPane, plan.blockedRouterKind, wall)
 					routerAuthStopped = true
 					delete(live, routerName)
-					routerAlive = false
+					plan.routerAlive = false
 				} else {
 					routerAuthPending = true
 				}
@@ -991,11 +1127,11 @@ func (sp *Super) tick(parent context.Context) {
 			}
 		}
 		if !routerAuthStopped && !routerAuthPending {
-			sp.trustOwnDir(ctx, blockedRouterPane)
+			sp.trustOwnDir(ctx, plan.blockedRouterPane)
 		}
 	}
 	authStoppedWorkers := map[string]bool{}
-	for _, w := range blockedAuthWorkers {
+	for _, w := range plan.blockedAuthWorkers {
 		if w.PaneID == "" {
 			continue
 		}
@@ -1015,7 +1151,7 @@ func (sp *Super) tick(parent context.Context) {
 			}
 		}
 	}
-	for _, w := range trustWorkers {
+	for _, w := range plan.trustWorkers {
 		if authStoppedWorkers[w.Name] {
 			continue
 		}
@@ -1026,7 +1162,7 @@ func (sp *Super) tick(parent context.Context) {
 			log.Printf("worker %s: trusted its folder %s", w.Name, w.Cwd)
 		}
 	}
-	for _, w := range blockedSurfaceWorkers {
+	for _, w := range plan.blockedSurfaceWorkers {
 		if authStoppedWorkers[w.Name] {
 			continue
 		}
@@ -1034,55 +1170,180 @@ func (sp *Super) tick(parent context.Context) {
 		if cur := sp.st.Workers[w.Name]; cur == w && !w.Stopped && !w.Ended && w.Status == "blocked" {
 			if sp.markWorkerBlockedLocked(w.Name, now, sp.st.Settings.AskPermissions) {
 				sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
-				sp.changed()
+				sp.changedLocked()
 			}
 		}
 		sp.mu.Unlock()
 	}
+}
 
-	// Worker completion summaries need file/screen IO: do it outside the lock.
-	for _, ga := range goneArchives {
+// runWorkerTickIO executes Phase 3 of tick() outside Super.mu so worker session
+// archiving, hibernation reconciliation, turn settlement, ack verification, and
+// no-agent/startup liveness checks never hold the state mutex across file/herdr I/O.
+func (sp *Super) runWorkerTickIO(ctx context.Context, live map[string]liveAgent, plan *tickPlan, now time.Time) {
+	for _, ga := range plan.goneArchives {
 		wk := ga.wk
 		sp.archiveWorkerSession(&wk, ga.subs, "gone", now)
 	}
-	for _, r := range reconcile {
-		sp.reconcileHibernatingWorker(ctx, r.name, r.alive, now)
+	for _, r := range plan.reconcile {
+		sp.reconcileHibernatingWorker(ctx, r, now)
 	}
-	for _, f := range fin {
+	for _, f := range plan.fin {
 		sp.workerSettled(ctx, f.w, f.blocked, f.settledStatus, f.turnAt, f.errorOnly, f.fromWaiting)
 	}
-	for _, ck := range pendingAcks {
+	for _, sc := range plan.staleWorkingChecks {
+		sp.reconcileStaleWorkingWorker(ctx, sc, plan.paused, now)
+	}
+	for _, ck := range plan.pendingAcks {
 		sp.verifyWorkerPendingAck(ctx, ck.w, ck.ack, ck.a)
 	}
-	for _, nc := range noAgentChecks {
+	for _, nc := range plan.noAgentChecks {
 		sp.handleNoAgentTimeout(ctx, nc.w, nc.a, nc.since, now)
 	}
+	for _, sw := range plan.startingChecks {
+		sp.checkStartingWorker(ctx, sw, live, now)
+	}
+}
 
-	if paused {
+// reconcileStaleWorkingWorker performs lock-free screen verification in Phase 3
+// for an error/retrying worker whose herdr pane still reports "working".
+func (sp *Super) reconcileStaleWorkingWorker(ctx context.Context, ck tickStaleWorkingCheck, paused bool, now time.Time) {
+	if sp == nil || sp.s == nil || sp.s.herdr == nil || ck.w == nil || ck.a.Pane == "" {
 		return
 	}
+	res, err := sp.s.herdr.Read(ctx, ck.a.Pane, "detection", "text", 0)
+	if err != nil {
+		return
+	}
+	screen := res.Text
+	if screenLooksActivelyWorking(screen) {
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		cur := sp.st.Workers[ck.w.Name]
+		if cur != ck.w || cur.Stopped || cur.Ended || (cur.Status != "error" && cur.Status != "retrying") {
+			return
+		}
+		delete(sp.workerStaleWorking, cur.Name)
+		if cur.Status == "error" {
+			sp.cancelWorkerRetryLocked(cur.Name)
+			cur.LastError = ""
+			cur.RetryCount = 0
+		} else if !sp.workerRetryInFlight[cur.Name] && sp.workerRetrySentAt[cur.Name].IsZero() {
+			sp.cancelWorkerRetryLocked(cur.Name)
+			cur.LastError = ""
+			cur.RetryCount = 0
+		} else {
+			delete(sp.workerRetryInFlight, cur.Name)
+			delete(sp.workerRetrySentAt, cur.Name)
+			cur.LastError = ""
+		}
+		cur.Status = "working"
+		cur.IdleSince = nil
+		sp.noteWorkerEnteredWorkingLocked(cur.Name, now)
+		sp.changedLocked()
+		return
+	}
+	if ck.prev != "retrying" {
+		return
+	}
+	retryAt := ck.sentAt
+	if ck.mark.retriedAt.After(retryAt) {
+		retryAt = ck.mark.retriedAt
+	}
+	if retryAt.IsZero() {
+		if !ck.inFlight && !ck.hasTimer && !paused {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			cur := sp.st.Workers[ck.w.Name]
+			if cur != ck.w || cur.Stopped || cur.Ended || cur.Status != "retrying" || sp.st.Settings.Paused {
+				return
+			}
+			if !sp.workerRetrySentAt[cur.Name].IsZero() || sp.workerRetryInFlight[cur.Name] || sp.workerRetryTimers[cur.Name] != nil {
+				return
+			}
+			waits := sp.workerRetryWaitsFor(classifyWorkerAPIError(cur.LastError))
+			if cur.RetryCount > 0 && cur.RetryCount <= len(waits) {
+				sp.scheduleWorkerRetryLocked(cur.Name, waits[cur.RetryCount-1], cur.LastError)
+			} else {
+				sp.failWorkerAPIErrorLocked(cur, cur.LastError, "", cur.RetryCount)
+			}
+		}
+		return
+	}
+	elapsed := now.Sub(retryAt)
+	if elapsed < sp.fastSettleDelay() {
+		return
+	}
+	screenHash := progressHash(screen)
+	if screenLooksIdle(screen) {
+		if errInfo, isErr := sp.detectWorkerStaleAPIError(ctx, ck.w, screen, ck.a.TerminalTitle); isErr {
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			cur := sp.st.Workers[ck.w.Name]
+			if cur != ck.w || cur.Stopped || cur.Ended || cur.Status != "retrying" {
+				return
+			}
+			delete(sp.workerRetryInFlight, cur.Name)
+			delete(sp.workerRetrySentAt, cur.Name)
+			sp.handleWorkerStaleWorkingErrorLocked(cur, ck.a.Pane, errInfo, screenHash, now)
+			return
+		}
+		if ck.mark.hash != "" && screenHash != ck.mark.hash {
+			sp.mu.Lock()
+			cur := sp.st.Workers[ck.w.Name]
+			if cur == ck.w && !cur.Stopped && !cur.Ended && cur.Status == "retrying" {
+				delete(sp.workerRetryInFlight, cur.Name)
+				delete(sp.workerRetrySentAt, cur.Name)
+			}
+			sp.mu.Unlock()
+			sp.workerSettled(ctx, ck.w, false, "idle", ck.turnAt, false, false)
+			return
+		}
+	}
+	if elapsed >= workerStaleRetryStuckTimeout && (ck.mark.hash == "" || screenHash == ck.mark.hash) {
+		fallbackMsg := firstNonEmpty(ck.mark.lastErr, ck.w.LastError, workerResendFallbackErrorText)
+		errInfo := classifyWorkerAPIError(fallbackMsg)
+		if errInfo.Message == "" {
+			errInfo = workerAPIError{Message: workerResendFallbackErrorText, Retryable: true}
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		cur := sp.st.Workers[ck.w.Name]
+		if cur != ck.w || cur.Stopped || cur.Ended || cur.Status != "retrying" {
+			return
+		}
+		delete(sp.workerRetryInFlight, cur.Name)
+		delete(sp.workerRetrySentAt, cur.Name)
+		sp.handleWorkerStaleWorkingErrorLocked(cur, ck.a.Pane, errInfo, screenHash, now)
+	}
+}
 
-	if wakeRouterAfterHerdr && !sp.handingOver() && !sp.dreaming() && !sp.isHubUpdating() {
+// dispatchTickDeliveries executes Phase 4 of tick() outside Super.mu:
+// recovers the router after herdr reconnects, reconciles bypass launch flags,
+// checks stale-working/router acks, and delivers queued trigger batches with
+// human chat triggers prioritized ahead of background/remote targets.
+func (sp *Super) dispatchTickDeliveries(ctx context.Context, live map[string]liveAgent, answered map[string]bool, localOK bool, plan *tickPlan, now time.Time) bool {
+	if plan.wakeRouterAfterHerdr && !sp.handingOver() && !sp.dreaming() && !sp.isHubUpdating() {
 		sp.ensureRouter(ctx)
 	}
 
-	if !askPermissions && !sp.handingOver() && !sp.dreaming() && !sp.isHubUpdating() {
+	if !plan.askPermissions && !sp.handingOver() && !sp.dreaming() && !sp.isHubUpdating() {
 		if sp.reconcileLiveBypassFlags(ctx, live, localOK, now) {
 			delete(live, routerName)
-			routerAlive = false
+			plan.routerAlive = false
 		}
 	}
 
 	routerStale := sp.detectRouterStaleWorking(ctx, live, now)
 	routerAckActed := sp.verifyRouterPendingAck(ctx, live, routerStale, now)
 
-	// 4. Deliver batches to free sessions (deliver human router messages first so
+	// Deliver batches to free sessions (deliver human router messages first so
 	// slow remote worker RPCs never add latency ahead of chat:main replies).
-	targets := make([]string, 0, len(deliveries))
-	for target := range deliveries {
+	targets := make([]string, 0, len(plan.deliveries))
+	for target := range plan.deliveries {
 		targets = append(targets, target)
 	}
-	routerHasHuman := len(fromHuman(deliveries[routerName])) > 0
+	routerHasHuman := len(fromHuman(plan.deliveries[routerName])) > 0
 	sort.Slice(targets, func(i, j int) bool {
 		if routerHasHuman {
 			if targets[i] == routerName {
@@ -1095,7 +1356,7 @@ func (sp *Super) tick(parent context.Context) {
 		return targets[i] < targets[j]
 	})
 	for _, target := range targets {
-		list := deliveries[target]
+		list := plan.deliveries[target]
 		if target == routerName && (routerAckActed || !localOK || sp.handingOver() || sp.dreaming() || sp.isHubUpdating()) {
 			continue // events wait for local herdr recovery, ack retry/handoff, fresh session, or hub restart
 		}
@@ -1160,16 +1421,23 @@ func (sp *Super) tick(parent context.Context) {
 			sp.deliverWithLive(ctx, target, list, nil, false)
 		}
 	}
+	return routerStale
+}
 
+// finalizeTickMaintenance executes Phase 5 of tick() outside Super.mu:
+// settles an idle router, runs handover/dream/routine checks, runs the stall
+// watchdog, and schedules lossless worker hibernation GC.
+func (sp *Super) finalizeTickMaintenance(parent, ctx context.Context, live map[string]liveAgent, answered map[string]bool, plan *tickPlan, routerStale bool, now time.Time) {
 	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle" || routerStale) {
 		sp.routerSettled(ctx, a.Pane)
 	}
-	sp.checkHandoverAt(ctx, live, len(deliveries[routerName]) > 0, now)
-	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0, routerStale)
-	sp.checkRoutines(ctx, live, len(deliveries[routerName]) > 0)
+	hasRouterDeliveries := len(plan.deliveries[routerName]) > 0
+	sp.checkHandoverAt(ctx, live, hasRouterDeliveries, now)
+	sp.checkDream(ctx, live, hasRouterDeliveries, routerStale)
+	sp.checkRoutines(ctx, live, hasRouterDeliveries)
 
-	// 5. Watchdog & lossless worker hibernation GC.
-	sp.watchdogAt(ctx, live, routerAlive, routerStale, now)
+	// Watchdog & lossless worker hibernation GC.
+	sp.watchdogAt(ctx, live, plan.routerAlive, routerStale, now)
 	sp.maybeRunWorkerGC(parent, live, answered, now)
 }
 
@@ -1349,1071 +1617,4 @@ func (sp *Super) reconcileLiveBypassFlags(ctx context.Context, live map[string]l
 		}
 	}
 	return routerRelaunched
-}
-
-// isStandaloneCustomKind reports whether rawKind names a non-built-in
-// standalone agent plugin (e.g. a derived custom TUI plugin with detect_as="codex").
-func isStandaloneCustomKind(rawKind string) bool {
-	k := strings.ToLower(strings.TrimSpace(rawKind))
-	if k == "" {
-		return false
-	}
-	_, builtin := kinds[k]
-	return !builtin
-}
-
-// isCustomCodexTargetLocked reports whether target (router or worker) runs
-// Codex through a custom TUI plugin or built-in engine command override rather
-// than Herdr's native `agent.start --kind codex` path. Caller holds sp.mu.
-func (sp *Super) isCustomCodexTargetLocked(target string, a liveAgent) (custom bool, needLocalOverrideCheck bool) {
-	if sp == nil {
-		return false, false
-	}
-	if sp.s != nil && sp.s.isCustomCommandPane(a.Pane) {
-		return true, false
-	}
-	if target == routerName {
-		rk := strings.ToLower(strings.TrimSpace(sp.effectiveRouterSettingsLocked().RouterKind))
-		if isStandaloneCustomKind(rk) {
-			return true, false
-		}
-		if kinds[rk] == "codex" {
-			if ov, ok := sp.st.Settings.EngineOverrides["codex"]; ok && strings.TrimSpace(ov.Command) != "" {
-				return true, false
-			}
-			return false, true
-		}
-		return false, false
-	}
-	if w := sp.st.Workers[target]; w != nil {
-		if sp.s != nil && sp.s.isCustomCommandPane(w.PaneID) {
-			return true, false
-		}
-		if isStandaloneCustomKind(w.Kind) {
-			return true, false
-		}
-		if kinds[strings.ToLower(strings.TrimSpace(w.Kind))] == "codex" {
-			if ov, ok := sp.st.Settings.EngineOverrides["codex"]; ok && strings.TrimSpace(ov.Command) != "" {
-				return true, false
-			}
-			if w.Machine == "" && machineOf(firstNonEmpty(a.Pane, w.PaneID)) == "" {
-				return false, true
-			}
-		}
-	}
-	return false, false
-}
-
-func (sp *Super) isCustomCodexTarget(target string, a liveAgent) bool {
-	if sp == nil {
-		return false
-	}
-	sp.mu.Lock()
-	custom, checkLocal := sp.isCustomCodexTargetLocked(target, a)
-	sp.mu.Unlock()
-	if custom {
-		return true
-	}
-	if checkLocal && sp.s != nil && sp.s.localBuiltinOverridePlugin("codex") != nil {
-		return true
-	}
-	return false
-}
-
-// agentReadyForAckLocked reports whether a live agent pane is ready for
-// post-delivery consumption ACK verification. Caller holds sp.mu.
-func (sp *Super) agentReadyForAckLocked(target string, a liveAgent) bool {
-	if a.Kind == "" || a.Status == "blocked" || a.LaunchPending {
-		return false
-	}
-	if a.Ready {
-		return true
-	}
-	if a.Status == "unknown" || a.Status == "starting" || a.Status == "" {
-		return false
-	}
-	if a.Kind != "codex" {
-		return true
-	}
-	if a.Status == "done" {
-		return true
-	}
-	custom, checkLocal := sp.isCustomCodexTargetLocked(target, a)
-	if custom {
-		return true
-	}
-	if checkLocal && sp.s != nil && sp.s.localBuiltinOverridePlugin("codex") != nil {
-		return true
-	}
-	return false
-}
-
-// agentReadyForDelivery reports whether a live agent pane can safely receive a
-// queued prompt on this tick. For custom Codex TUI plugins / overrides launched
-// via shell input (HERDR_AGENT=codex), Herdr reports launch_pending=false and
-// agent_status=idle|done with interactive_ready=false; once the detection
-// screen is verified free of dialogs, auth walls, and boot banners, delivery
-// proceeds reliably without stalling on interactive_ready.
-func (sp *Super) agentReadyForDelivery(ctx context.Context, target string, a liveAgent) bool {
-	if a.Kind == "" || a.Status == "blocked" || a.LaunchPending {
-		return false
-	}
-	if a.Ready {
-		return true
-	}
-	if a.Status == "unknown" || a.Status == "starting" || a.Status == "" {
-		return false
-	}
-	if a.Kind != "codex" {
-		return true
-	}
-	isCustom := sp.isCustomCodexTarget(target, a)
-	if isCustom && sp.s != nil && sp.s.herdr != nil && a.Pane != "" {
-		sp.s.herdr.MarkCustomCommand(a.Pane)
-	}
-	if isCustom && a.Status == "working" {
-		return true
-	}
-	if a.Status != "idle" && a.Status != "done" {
-		return false
-	}
-	// Check live detection screen when Herdr leaves interactive_ready=false so
-	// we never paste into a trust/approval dialog, auth wall, or booting TUI.
-	var screen string
-	var hasScreen bool
-	if a.Pane != "" && sp.s != nil && sp.s.herdr != nil {
-		rctx, rcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		rr, rerr := sp.s.herdr.Read(rctx, a.Pane, "detection", "text", 0)
-		rcancel()
-		if rerr == nil && strings.TrimSpace(rr.Text) != "" {
-			screen = rr.Text
-			hasScreen = true
-		}
-	}
-	if hasScreen {
-		if screenAsks(screen) {
-			return false
-		}
-		var authOpts cliAuthDetectOptions
-		if target == routerName {
-			authOpts = sp.routerAuthDetectOptions()
-		} else {
-			sp.mu.Lock()
-			w := sp.st.Workers[target]
-			sp.mu.Unlock()
-			authOpts = sp.workerAuthDetectOptions(w)
-		}
-		if _, isAuth := detectCLIAuthWallEx(screen, authOpts); isAuth {
-			return false
-		}
-		if screenLooksCodexBooting(screen) {
-			return false
-		}
-	}
-	if isCustom || a.Status == "done" {
-		return true
-	}
-	// Native built-in Codex still in "idle" with interactive_ready=false:
-	// require positive screen confirmation of the live interactive composer.
-	return hasScreen && screenLooksCodexReady(screen)
-}
-
-// fromHuman keeps what the human said in the chat.
-func fromHuman(list []*Trigger) []*Trigger {
-	var out []*Trigger
-	for _, t := range list {
-		if t != nil && t.Source == "chat" {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-const (
-	routerTriggerPrioHumanMain  = 0
-	routerTriggerPrioHumanOther = 1
-	routerTriggerPrioNormal     = 2
-	routerTriggerPrioLow        = 3
-
-	routerLowPrioDeferMaxAge = 3 * time.Minute
-	maxDeliverBatchSize      = 20
-
-	// Dual-track & typing-aware router coalescing windows:
-	// - Option picks: 0ms immediate dispatch
-	// - Web human: ~1s quiet window, auto-extended while typing/uploading (cap 7s)
-	// - External channel human (Feishu, bridges): 1.8s quiet window (cap 4.5s)
-	// - Non-human events (worker/timer/watchdog/peer/webhook): 3.5s quiet window (cap 6s)
-	routerDebounceBackground       = 3500 * time.Millisecond
-	routerDebounceBackgroundMax    = 6 * time.Second
-	routerDebounceExternalHuman    = 1800 * time.Millisecond
-	routerDebounceExternalHumanMax = 4500 * time.Millisecond
-	routerDebounceWebHuman         = 1000 * time.Millisecond
-	routerDebounceWebHumanMax      = 7 * time.Second
-	routerTypingTTL                = 2200 * time.Millisecond
-)
-
-type routerDeliveryTrack int
-
-const (
-	routerTrackOptionPick routerDeliveryTrack = iota
-	routerTrackWebHuman
-	routerTrackExternalHuman
-	routerTrackBackground
-)
-
-func routerTriggerTrack(t *Trigger) routerDeliveryTrack {
-	if t == nil || t.Source != "chat" {
-		return routerTrackBackground
-	}
-	if t.Immediate || strings.HasPrefix(t.Text, "[The human picked option \"") {
-		return routerTrackOptionPick
-	}
-	if t.Channel != "" || cleanSourceLabel(t.SourceLabel) != "" || (t.From != "" && t.From != "you" && t.From != "human") {
-		return routerTrackExternalHuman
-	}
-	return routerTrackWebHuman
-}
-
-// routerDeliveryWait returns how long the router should hold a queued batch to
-// coalesce bursts before waking up, or 0 when ready to deliver immediately.
-func routerDeliveryWait(list []*Trigger, typingUntil, now time.Time) time.Duration {
-	if len(list) == 0 {
-		return 0
-	}
-	var (
-		hasWeb, hasExt, hasBg bool
-		webFirst, webLast     time.Time
-		extFirst, extLast     time.Time
-		bgFirst, bgLast       time.Time
-	)
-	updateBounds := func(ts time.Time, has *bool, first, last *time.Time) {
-		if ts.IsZero() {
-			return
-		}
-		if !*has {
-			*has = true
-			*first, *last = ts, ts
-			return
-		}
-		if ts.Before(*first) {
-			*first = ts
-		}
-		if ts.After(*last) {
-			*last = ts
-		}
-	}
-	for _, t := range list {
-		if t == nil {
-			continue
-		}
-		switch routerTriggerTrack(t) {
-		case routerTrackOptionPick:
-			return 0
-		case routerTrackWebHuman:
-			updateBounds(t.At, &hasWeb, &webFirst, &webLast)
-		case routerTrackExternalHuman:
-			updateBounds(t.At, &hasExt, &extFirst, &extLast)
-		default:
-			updateBounds(t.At, &hasBg, &bgFirst, &bgLast)
-		}
-	}
-	windowWait := func(first, last time.Time, quiet, maxWait time.Duration, activeUntil time.Time) time.Duration {
-		capAt := first.Add(maxWait)
-		if !now.Before(capAt) {
-			return 0
-		}
-		due := last.Add(quiet)
-		if !activeUntil.IsZero() && activeUntil.After(due) {
-			due = activeUntil
-		}
-		if due.After(capAt) {
-			due = capAt
-		}
-		if !now.Before(due) {
-			return 0
-		}
-		return due.Sub(now)
-	}
-	if hasWeb || hasExt {
-		best := time.Duration(-1)
-		if hasWeb {
-			best = windowWait(webFirst, webLast, routerDebounceWebHuman, routerDebounceWebHumanMax, typingUntil)
-		}
-		if hasExt {
-			w := windowWait(extFirst, extLast, routerDebounceExternalHuman, routerDebounceExternalHumanMax, time.Time{})
-			if best < 0 || w < best {
-				best = w
-			}
-		}
-		if best < 0 {
-			return 0
-		}
-		return best
-	}
-	if hasBg {
-		return windowWait(bgFirst, bgLast, routerDebounceBackground, routerDebounceBackgroundMax, time.Time{})
-	}
-	return 0
-}
-
-func (sp *Super) routerDebounceRemaining(list []*Trigger, now time.Time) time.Duration {
-	if sp == nil || len(list) == 0 {
-		return 0
-	}
-	sp.mu.Lock()
-	disabled := sp.routerDebounceDisabled
-	typingUntil := sp.webTypingUntil
-	sp.mu.Unlock()
-	if disabled {
-		return 0
-	}
-	return routerDeliveryWait(list, typingUntil, now)
-}
-
-func (sp *Super) wakeRouterLoop() {
-	if sp == nil || sp.routerWakeCh == nil {
-		return
-	}
-	select {
-	case sp.routerWakeCh <- struct{}{}:
-	default:
-	}
-}
-
-func (sp *Super) scheduleRouterDebounceWakeLocked(wait time.Duration, now time.Time) {
-	if sp == nil || sp.routerWakeCh == nil || sp.routerDebounceDisabled {
-		return
-	}
-	if wait <= 0 {
-		sp.wakeRouterLoop()
-		return
-	}
-	due := now.Add(wait)
-	if sp.routerDebounceTimer != nil && !sp.routerDebounceDueAt.IsZero() && !due.Before(sp.routerDebounceDueAt) {
-		return
-	}
-	if sp.routerDebounceTimer != nil {
-		sp.routerDebounceTimer.Stop()
-	}
-	sp.routerDebounceDueAt = due
-	sp.routerDebounceTimer = time.AfterFunc(wait, sp.wakeRouterLoop)
-}
-
-func (sp *Super) stopRouterDebounceTimer() {
-	if sp == nil {
-		return
-	}
-	sp.mu.Lock()
-	if sp.routerDebounceTimer != nil {
-		sp.routerDebounceTimer.Stop()
-		sp.routerDebounceTimer = nil
-	}
-	sp.routerDebounceDueAt = time.Time{}
-	sp.mu.Unlock()
-}
-
-func (sp *Super) hasQueuedWebHumanLocked() bool {
-	if sp == nil || sp.st == nil {
-		return false
-	}
-	for _, t := range sp.st.Triggers {
-		if t != nil && t.Status == "queued" && routerTriggerTrack(t) == routerTrackWebHuman {
-			return true
-		}
-	}
-	return false
-}
-
-// SetWebTyping updates the browser's active typing/uploading signal used to
-// extend the Web human coalescing window (up to routerDebounceWebHumanMax).
-// Clearing active while a Web human message is queued immediately pokes the
-// router loop so dispatch happens without waiting for the next periodic tick.
-func (sp *Super) SetWebTyping(active bool) {
-	sp.setWebTypingAt(active, sp.now())
-}
-
-func (sp *Super) setWebTypingAt(active bool, now time.Time) {
-	if sp == nil {
-		return
-	}
-	sp.mu.Lock()
-	wasActive := now.Before(sp.webTypingUntil)
-	if active {
-		sp.webTypingUntil = now.Add(routerTypingTTL)
-		sp.mu.Unlock()
-		return
-	}
-	sp.webTypingUntil = time.Time{}
-	shouldWake := wasActive && sp.hasQueuedWebHumanLocked()
-	sp.mu.Unlock()
-	if shouldWake {
-		sp.wakeRouterLoop()
-	}
-}
-
-func isWorkerTurnFinishedTrigger(t *Trigger) bool {
-	if t == nil || t.Source != "worker" {
-		return false
-	}
-	if t.From != "" && strings.HasPrefix(t.Text, "worker "+t.From+" finished a turn.") {
-		return true
-	}
-	return strings.HasPrefix(t.Text, "worker ") && strings.Contains(firstLine(t.Text), " finished a turn.")
-}
-
-func routerTriggerPriority(t *Trigger) int {
-	if t == nil {
-		return routerTriggerPrioLow
-	}
-	if t.Source == "chat" {
-		if t.Thread == "" || t.Thread == mainThread {
-			return routerTriggerPrioHumanMain
-		}
-		return routerTriggerPrioHumanOther
-	}
-	if t.Action == "candidate" || t.Source == "timer" || isWorkerTurnFinishedTrigger(t) {
-		return routerTriggerPrioLow
-	}
-	return routerTriggerPrioNormal
-}
-
-// routerBatchForDelivery orders queued router triggers by priority (human chat:main
-// first, then other human chat, then urgent/actionable events such as worker reports,
-// BLOCKED, exits and system notices, and finally low-priority background pings) before
-// applying the batch size cap. Whenever the router is being woken, ready low-priority
-// events already sitting in the queue are piggybacked into the same batch rather than
-// deferred into an artificial extra LLM turn; aged low-priority pings (>=
-// routerLowPrioDeferMaxAge) sort ahead of fresh low-priority pings so burst truncation
-// never starves them.
-func routerBatchForDelivery(list []*Trigger, now time.Time, maxBatch int) []*Trigger {
-	if len(list) == 0 {
-		return nil
-	}
-	out := make([]*Trigger, 0, len(list))
-	for _, t := range list {
-		if t == nil {
-			continue
-		}
-		out = append(out, t)
-	}
-	effPrio := func(t *Trigger) int {
-		p := routerTriggerPriority(t)
-		if p == routerTriggerPrioLow && !t.At.IsZero() && now.Sub(t.At) >= routerLowPrioDeferMaxAge {
-			return routerTriggerPrioNormal
-		}
-		return p
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		pi, pj := effPrio(out[i]), effPrio(out[j])
-		if pi != pj {
-			return pi < pj
-		}
-		return out[i].At.Before(out[j].At)
-	})
-	if maxBatch > 0 && len(out) > maxBatch {
-		out = out[:maxBatch]
-	}
-	return out
-}
-
-func (sp *Super) rerouteToRouter(target string, list []*Trigger) {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	w := sp.st.Workers[target]
-	if w != nil && !w.Ended && (w.Status == "starting" || time.Since(w.CreatedAt) < 2*time.Minute || sp.workerMissed[target] > 0) {
-		return // still launching or transiently missing
-	}
-	for _, t := range list {
-		t.Targets = replace(t.Targets, target, routerName)
-	}
-	sp.changed()
-}
-
-func replace(list []string, from, to string) []string {
-	out := []string{}
-	for _, x := range list {
-		if x == from {
-			x = to
-		}
-		if !contains(out, x) {
-			out = append(out, x)
-		}
-	}
-	return out
-}
-
-const (
-	defaultDeliverSpillRunes     = 700
-	workerBriefDeliverSpillRunes = 6000
-	// workerBriefFooterHeading is the plain heading that starts the local
-	// collaboration notes appended after the task body of every Worker's
-	// first brief. It is the stable anchor for the oversized-brief spill
-	// logic and for the web drawer's prompt cleaner / agy transcript pairing.
-	workerBriefFooterHeading = "Local collaboration notes"
-	// workerBriefFooterMarker is the blank-line anchor immediately before
-	// the footer heading.
-	workerBriefFooterMarker = "\n\n" + workerBriefFooterHeading
-)
-
-func formatTriggerBody(target string, t *Trigger, bin string) string {
-	bin = orStr(strings.TrimSpace(bin), "collie")
-	text := strings.TrimSpace(t.Text)
-	limit := defaultDeliverSpillRunes
-	isWorkerSystem := target != routerName && t.Source == "system"
-	if isWorkerSystem {
-		limit = workerBriefDeliverSpillRunes
-	}
-	body := text
-	runes := []rune(text)
-	if len(runes) > limit {
-		spillNote := fmt.Sprintf(" … [spilled; run `%s show %s`]", bin, t.ID)
-		// For oversized worker initial briefs (>6000 runes), spill only the task body and
-		// preserve the trailing collaboration footer so the worker never loses its
-		// report/BLOCKED instructions.
-		if isWorkerSystem {
-			if idx := strings.Index(text, workerBriefFooterMarker); idx > 0 {
-				head := []rune(text[:idx])
-				foot := text[idx:]
-				headLimit := limit - len([]rune(foot))
-				if headLimit < 400 {
-					headLimit = 400
-				}
-				if len(head) > headLimit {
-					body = string(head[:headLimit]) + spillNote + foot
-				}
-			} else {
-				body = string(runes[:limit]) + spillNote
-			}
-		} else {
-			body = string(runes[:limit]) + spillNote
-		}
-	}
-	if sc := cleanSourceContext(t.SourceContext); sc != "" {
-		if body == "" {
-			return "Quoted context:\n" + sc
-		}
-		return "Quoted context:\n" + sc + "\n\n" + body
-	}
-	return body
-}
-
-func formatDeliverPrompt(target string, fresh bool, sessionPreamble string, words int, bin string, list []*Trigger) string {
-	bin = orStr(strings.TrimSpace(bin), "collie")
-	// Worker agents receive a plain, task-first prompt: the spawn brief is
-	// the task itself followed by local collaboration notes, and later
-	// follow-ups use a light [collie] header. The Router keeps the historical
-	// "[collie] N new event(s)" batch envelope exactly as before.
-	if target != routerName {
-		return formatWorkerDeliverPrompt(target, bin, list)
-	}
-	var b strings.Builder
-	if fresh {
-		b.WriteString(sessionPreamble)
-		b.WriteString("\n")
-	}
-	if len(list) == 1 {
-		b.WriteString("[collie] 1 new event\n")
-	} else {
-		fmt.Fprintf(&b, "[collie] %d new events (batched)\n", len(list))
-	}
-	for _, t := range list {
-		fmt.Fprintf(&b, "\n#%s · %s · %s", t.ID, t.Thread, t.Source)
-		if t.From != "" {
-			fmt.Fprintf(&b, " · from %s", t.From)
-		}
-		if lbl := cleanSourceLabel(t.SourceLabel); lbl != "" {
-			fmt.Fprintf(&b, " · via %s", lbl)
-		}
-		if tp := cleanTopic(t.Topic); tp != "" {
-			fmt.Fprintf(&b, " · [topic: %s]", tp)
-		}
-		if t.Action == "candidate" {
-			b.WriteString(" · candidate (act only if a rule or memory says so; otherwise stay silent)")
-		}
-		fmt.Fprintf(&b, " · %s\n", t.At.Format("15:04"))
-		if tok := strings.TrimSpace(t.ApprovalToken); tok != "" {
-			fmt.Fprintf(&b, "  [approval_token: %s — valid for one confirmed external send via --confirm=%s or --approval-token %s]\n", tok, tok, tok)
-		}
-		text := formatTriggerBody(target, t, bin)
-		b.WriteString(indent(text, "  "))
-		b.WriteString("\n")
-	}
-	if target == routerName {
-		fmt.Fprintf(&b, "\nUse `%s reply` only when the human needs a response (usually ≤%d chars for plain updates).", bin, words)
-	}
-	return b.String()
-}
-
-// isWorkerInitialBrief reports whether a worker-directed trigger is the
-// spawn-time first task brief. That brief is ingested as
-// source=system/from=collie with the worker name as target and ref; no other
-// worker-directed trigger shares the pair (send follow-ups are source
-// "router", the stall watchdog is source "system" from "watchdog").
-func isWorkerInitialBrief(t *Trigger) bool {
-	return t != nil && t.Source == "system" && t.From == routerName
-}
-
-// formatWorkerDeliverPrompt renders prompts destined for a Worker agent
-// without bracketed "[collie]" control headers or "#id · thread · source · from"
-// metadata lines that tripped model safety classifiers as injected instructions.
-// The lone initial brief is delivered verbatim (task body first, collaboration
-// footer last); later follow-ups use a plain natural heading carrying only ref id.
-func formatWorkerDeliverPrompt(target, bin string, list []*Trigger) string {
-	if len(list) == 1 && isWorkerInitialBrief(list[0]) {
-		return formatTriggerBody(target, list[0], bin)
-	}
-	var b strings.Builder
-	if len(list) == 1 {
-		t := list[0]
-		fmt.Fprintf(&b, "Follow-up (ref #%s):\n%s\n", t.ID, formatTriggerBody(target, t, bin))
-		return b.String()
-	}
-	fmt.Fprintf(&b, "Follow-ups (%d):\n", len(list))
-	for _, t := range list {
-		fmt.Fprintf(&b, "\nRef #%s:\n%s\n", t.ID, formatTriggerBody(target, t, bin))
-	}
-	return b.String()
-}
-
-// deliver submits pending triggers for one session as a single prompt.
-func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
-	sp.deliverWithLive(ctx, target, list, nil, false)
-}
-
-func (sp *Super) deliverWithLive(ctx context.Context, target string, list []*Trigger, routerLive *liveAgent, routerStale bool) {
-	if target == routerName {
-		list = routerBatchForDelivery(list, sp.now(), maxDeliverBatchSize)
-	} else {
-		list = append([]*Trigger(nil), list...)
-		sort.SliceStable(list, func(i, j int) bool { return list[i].At.Before(list[j].At) })
-		if len(list) > maxDeliverBatchSize {
-			list = list[:maxDeliverBatchSize]
-		}
-	}
-	if len(list) == 0 {
-		return
-	}
-	sp.mu.Lock()
-	fresh := target == routerName && sp.routerFresh
-	words := sp.st.Settings.ReplyChars
-	promptList := list
-	var routerPane, routerKind, routerSession, routerDir string
-	var wasMidTurn bool
-	var freshRouterTurnBoundary bool
-	if target == routerName {
-		promptList = make([]*Trigger, len(list))
-		for i, t := range list {
-			if t == nil {
-				continue
-			}
-			cp := *t
-			if cleanTopic(cp.Topic) == "" {
-				if tp := sp.workerEventTopicLocked(cp.Source, cp.From, cp.Ref); tp != "" {
-					cp.Topic = tp
-				}
-			}
-			promptList[i] = &cp
-		}
-		routerDir = sp.routerDir()
-		routerKind = sp.effectiveRouterSettingsLocked().RouterKind
-		routerPane = sp.routerWorkingPane
-		if routerLive != nil {
-			if routerLive.Pane != "" {
-				routerPane = routerLive.Pane
-			}
-			if routerLive.Kind != "" {
-				routerKind = routerLive.Kind
-			}
-			routerSession = routerLive.Session
-			wasMidTurn = routerLive.Status == "working" && !routerStale
-			freshRouterTurnBoundary = !wasMidTurn && (routerLive.Status == "idle" || routerLive.Status == "done" || routerStale)
-		}
-		routerKind = normalizeRouterLiveKind(routerKind)
-	}
-	var targetWorker *Worker
-	var prevBase workerTurnBaseline
-	if target != routerName {
-		if w := sp.st.Workers[target]; w != nil && !w.Ended {
-			cp := *w
-			targetWorker = &cp
-		}
-		prevBase = sp.workerBaseline[target]
-	}
-	sp.mu.Unlock()
-
-	preRouterUserCnt := 0
-	if target == routerName {
-		preRouterUserCnt = sp.readRouterTranscriptSnap(sp.s, routerKind, routerSession, routerPane, routerDir).userCount
-	}
-	var preBase workerTurnBaseline
-	if targetWorker != nil {
-		preBase = sp.captureLocalWorkerBaseline(ctx, targetWorker)
-		if preBase.lastTurnID == "" && prevBase.lastTurnID != "" {
-			preBase.lastTurnID = prevBase.lastTurnID
-		}
-		if preBase.lastAssistantAt == 0 && prevBase.lastAssistantAt > 0 {
-			preBase.lastAssistantAt = prevBase.lastAssistantAt
-		}
-	}
-
-	preamble := ""
-	if fresh {
-		preamble = sp.sessionStart()
-	}
-	bin := sp.binForTarget(target)
-	prompt := formatDeliverPrompt(target, fresh, preamble, words, bin, promptList)
-
-	var deliverAfterEntryNum int64
-	if target == routerName {
-		sp.mu.Lock()
-		if n := len(sp.st.Entries); n > 0 && sp.st.Entries[n-1] != nil {
-			deliverAfterEntryNum = idNum(sp.st.Entries[n-1].ID)
-		}
-		if sp.routerDelivering == nil {
-			sp.routerDelivering = map[string]bool{}
-		}
-		for _, t := range list {
-			if t != nil && t.ID != "" {
-				sp.routerDelivering[t.ID] = true
-			}
-		}
-		sp.mu.Unlock()
-		defer func() {
-			sp.mu.Lock()
-			for _, t := range list {
-				if t != nil && t.ID != "" {
-					delete(sp.routerDelivering, t.ID)
-				}
-			}
-			sp.mu.Unlock()
-		}()
-	}
-
-	err := sp.s.herdr.Prompt(ctx, target, prompt)
-	var he *HerdrError
-	if err != nil && target == routerName && errors.As(err, &he) && isAgentBlockedWorkingErr(he) {
-		if pane, stale := sp.routerStalePane(); stale && pane != "" {
-			if err2 := sp.s.herdr.PromptPaneDirect(ctx, pane, prompt); err2 == nil {
-				log.Printf("deliver to %s: recovered from stale working status on %s via direct dispatch", target, pane)
-				routerPane = pane
-				wasMidTurn = false
-				freshRouterTurnBoundary = true
-				err = nil
-			} else {
-				err = err2
-			}
-		}
-	}
-	if err != nil && errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
-		return
-	}
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if err != nil {
-		log.Printf("deliver to %s: %v", target, err)
-		return
-	}
-	if fresh {
-		sp.routerFresh = false
-		sp.routerPrevUnflushed = nil
-		sp.resetRouterBaselineLocked(true)
-	}
-	if target == routerName {
-		now := sp.now()
-		sp.cancelRouterRetryLocked()
-		sp.routerStaleWorking = false
-		sp.routerIdleScreen = screenMark{}
-		sp.routerIdleSince = time.Time{}
-		sp.routerWorkingSince = now
-		hasChat := false
-		deliveredIDs := make([]string, 0, len(list))
-		for _, t := range list {
-			if t.ID != "" {
-				deliveredIDs = append(deliveredIDs, t.ID)
-			}
-			if t.Source == "chat" {
-				hasChat = true
-			}
-		}
-		if hasChat {
-			sp.routerSilentAck = nil
-		}
-		startNewTurn := sp.routerAskedAt.IsZero() || (freshRouterTurnBoundary && len(sp.routerPendingAck) == 0)
-		if startNewTurn {
-			sp.routerAskedAt = now // a message mid-turn keeps the turn's start
-			sp.routerAskedChat = hasChat
-			sp.routerTurnTriggers = deliveredIDs
-			sp.routerTurnDeliverAfter = make(map[string]int64, len(deliveredIDs))
-		} else {
-			if hasChat {
-				sp.routerAskedChat = true
-			}
-			sp.routerTurnTriggers = append(sp.routerTurnTriggers, deliveredIDs...)
-			if len(sp.routerTurnTriggers) > 40 {
-				sp.routerTurnTriggers = append([]string(nil), sp.routerTurnTriggers[len(sp.routerTurnTriggers)-40:]...)
-			}
-			if sp.routerTurnDeliverAfter == nil {
-				sp.routerTurnDeliverAfter = make(map[string]int64, len(deliveredIDs))
-			}
-		}
-		for _, id := range deliveredIDs {
-			sp.routerTurnDeliverAfter[id] = deliverAfterEntryNum
-		}
-		sp.recordRouterPromptLocked(prompt)
-		sp.routerAckSeq++
-		sp.routerPendingAck = append(sp.routerPendingAck, pendingRouterDelivery{
-			seq:         sp.routerAckSeq,
-			deliveredAt: now,
-			paneID:      routerPane,
-			kind:        routerKind,
-			session:     routerSession,
-			prompt:      prompt,
-			triggerIDs:  append([]string(nil), deliveredIDs...),
-			preUserCnt:  preRouterUserCnt,
-			wasMidTurn:  wasMidTurn,
-		})
-		log.Printf("router delivered: triggers=%v pane=%s mid_turn=%v pre_user=%d", deliveredIDs, routerPane, wasMidTurn, preRouterUserCnt)
-	}
-	if target != routerName {
-		now := sp.now()
-		sp.touchWorkerActivityLocked(target, now, true)
-		sp.cancelWorkerRetryLocked(target)
-		sp.initWorkerRetryMapsLocked()
-		delete(sp.workerBgCheckAt, target)
-		delete(sp.workerWatchdog, target)
-		delete(sp.lastScreen, target)
-		sp.workerPromptAt[target] = now
-		sp.workerTurnAt[target] = now
-		preBase.deliveredAt = now
-		preBase.resumed = false
-		sp.workerBaseline[target] = preBase
-		paneID := ""
-		if w := sp.st.Workers[target]; w != nil && !w.Ended {
-			paneID = w.PaneID
-			if w.Status == "error" || w.Status == "retrying" || w.Status == "waiting" {
-				w.Status = "idle"
-			}
-			w.LastError = ""
-			w.RetryCount = 0
-		}
-		sp.recordWorkerPromptLocked(target, prompt)
-		sp.workerPendingAck[target] = pendingWorkerDelivery{
-			deliveredAt: now,
-			prompt:      prompt,
-			paneID:      paneID,
-			preUserCnt:  preBase.userCount,
-		}
-	}
-	for _, t := range list {
-		t.Targets = remove(t.Targets, target)
-		if len(t.Targets) == 0 {
-			t.Status = "delivered"
-		}
-	}
-	sp.changed()
-}
-
-func remove(list []string, v string) []string {
-	out := list[:0:0]
-	for _, x := range list {
-		if x != v {
-			out = append(out, x)
-		}
-	}
-	return out
-}
-
-func indent(s, p string) string {
-	return p + strings.ReplaceAll(s, "\n", "\n"+p)
-}
-
-// ---------------------------------------------------------------- watchdog
-
-// workerWatchdogThreshold returns the stall threshold for a worker's Nth
-// reminder within the same continuous working turn, backing off exponentially
-// (for the default 12m base: 12m → 30m → 60m, capped at 60m).
-func workerWatchdogThreshold(base time.Duration, alerts int) time.Duration {
-	if base <= 0 {
-		return 0
-	}
-	switch {
-	case alerts <= 0:
-		return base
-	case alerts == 1:
-		return base * 5 / 2
-	default:
-		return base * 5
-	}
-}
-
-// watchdog is the external control loop: it restarts the router when work is
-// waiting and flags workers that look stuck (screen unchanged while working).
-func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent, routerAlive, routerStale bool) {
-	sp.watchdogAt(ctx, live, routerAlive, routerStale, sp.now())
-}
-
-func (sp *Super) watchdogAt(ctx context.Context, live map[string]liveAgent, routerAlive, routerStale bool, now time.Time) {
-	sp.mu.Lock()
-	stall := time.Duration(sp.st.Settings.StallMinutes) * time.Minute
-	var watch []*Worker
-	for _, w := range sp.st.Workers {
-		if !w.Ended && w.Status == "working" {
-			watch = append(watch, w)
-		}
-	}
-	sp.mu.Unlock()
-	for _, w := range watch {
-		a, ok := live[w.Name]
-		if !ok {
-			continue
-		}
-		res, err := sp.s.herdr.Read(ctx, a.Pane, "detection", "text", 0)
-		if err != nil {
-			continue
-		}
-		if wall, ok := detectCLIAuthWallEx(res.Text, sp.workerAuthDetectOptions(w)); ok {
-			if sp.confirmAuthWall(w.Name, a.Pane, wall, now) {
-				sp.failWorkerCLIAuthWall(ctx, w, wall)
-			}
-			continue
-		}
-		sp.clearAuthWallPending(w.Name)
-		h := progressHash(res.Text)
-		var fireMins int
-		sp.mu.Lock()
-		if sp.lastScreen == nil {
-			sp.lastScreen = map[string]screenMark{}
-		}
-		if sp.workerWatchdog == nil {
-			sp.workerWatchdog = map[string]workerWatchdogState{}
-		}
-		turnAt := sp.workerTurnAt[w.Name]
-		ws := sp.workerWatchdog[w.Name]
-		if (!turnAt.IsZero() && !ws.turnAt.Equal(turnAt)) || (!w.ReportAt.IsZero() && !ws.lastAlertAt.IsZero() && w.ReportAt.After(ws.lastAlertAt)) {
-			ws = workerWatchdogState{turnAt: turnAt}
-		} else if ws.turnAt.IsZero() && !turnAt.IsZero() {
-			ws.turnAt = turnAt
-		}
-		m := sp.lastScreen[w.Name]
-		if m.hash != h {
-			sp.lastScreen[w.Name] = screenMark{hash: h, since: now}
-			sp.workerWatchdog[w.Name] = ws
-			sp.mu.Unlock()
-			continue
-		}
-		threshold := workerWatchdogThreshold(stall, ws.alerts)
-		if threshold > 0 && now.Sub(m.since) >= threshold && (ws.lastAlertAt.IsZero() || now.Sub(ws.lastAlertAt) >= threshold) {
-			ws.alerts++
-			ws.lastAlertAt = now
-			sp.workerWatchdog[w.Name] = ws
-			m.flag = true
-			sp.lastScreen[w.Name] = m
-			fireMins = int(now.Sub(m.since).Minutes())
-			if minTh := int(threshold.Minutes()); fireMins < minTh {
-				fireMins = minTh
-			}
-		}
-		sp.mu.Unlock()
-		if fireMins > 0 {
-			sp.Ingest("system", w.Thread, "watchdog",
-				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `%s show %s`; send guidance, stop it, or tell the human.", w.Name, fireMins, sp.cliBin(), w.Name), "", "", w.Name)
-		}
-	}
-	sp.watchRouter(ctx, live, stall, routerStale, now)
-}
-
-// watchRouter catches Collie itself hanging mid-turn (a stream that never
-// ends, a tool that never returns): nothing but the timer moves on its screen.
-// The first time it interrupts and tells Collie to carry on; if that turn
-// hangs again, it tells the human instead of looping.
-func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, stall time.Duration, routerStale bool, now time.Time) {
-	a, ok := live[routerName]
-	if !ok || a.Status != "working" || routerStale {
-		sp.mu.Lock()
-		delete(sp.lastScreen, routerName)
-		if !ok || (a.Status != "working" && a.Status != "blocked") {
-			delete(sp.authWallPending, routerName)
-		}
-		if ok && (a.Status == "done" || a.Status == "idle" || routerStale) {
-			sp.routerNudged = false
-		}
-		sp.mu.Unlock()
-		return
-	}
-	res, err := sp.s.herdr.Read(ctx, a.Pane, "detection", "text", 0)
-	if err != nil {
-		return
-	}
-	// Catch an OAuth browser-wait screen ("Signing in... Your browser should
-	// open automatically") without stalling for StallMinutes or pressing Esc
-	// into an infinite Select-login-method loop, after a short re-scan confirms
-	// the sign-in screen is persistent rather than transient command output.
-	if wall, ok := detectCLIAuthWallEx(res.Text, sp.routerAuthDetectOptions()); ok {
-		if sp.confirmAuthWall(routerName, a.Pane, wall, now) {
-			sp.handleRouterAuthWall(ctx, a.Pane, a.Kind, wall)
-		}
-		return
-	}
-	sp.clearAuthWallPending(routerName)
-	if stall <= 0 {
-		return
-	}
-	h := progressHash(res.Text)
-	sp.mu.Lock()
-	m := sp.lastScreen[routerName]
-	if m.hash != h {
-		sp.lastScreen[routerName] = screenMark{hash: h, since: time.Now()}
-		sp.mu.Unlock()
-		return
-	}
-	if m.flag || time.Since(m.since) < stall {
-		sp.mu.Unlock()
-		return
-	}
-	m.flag = true
-	sp.lastScreen[routerName] = m
-	mins := int(time.Since(m.since).Minutes())
-	if sp.routerNudged {
-		sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 又卡住了（%d 分钟没有动静，自动打断过一次没好）；可以在终端里看看它，或在 自动化 → 设置 里给 Collie 换一个 agent", mins), routerName, "error")
-		sp.mu.Unlock()
-		return
-	}
-	sp.routerNudged = true
-	sp.addSilentEntryLocked("event", mainThread, fmt.Sprintf("Collie 卡住了 %d 分钟没有动静，已自动打断让它继续", mins), "", "info")
-	sp.mu.Unlock()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		sp.s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": a.Pane, "keys": []string{"esc"}}, nil)
-		time.Sleep(2 * time.Second)
-		if err := sp.s.herdr.Prompt(ctx, routerName, fmt.Sprintf("%s: nothing on your screen changed for %d min, so Collie interrupted it. Carry on with what you were doing; the events you had are still yours to handle. A command that hangs is a job for a worker: hand it over.", routerRetryMark, mins)); err != nil {
-			log.Printf("router nudge: %v", err)
-			return
-		}
-		sp.mu.Lock()
-		if sp.routerAskedAt.IsZero() {
-			sp.routerAskedAt = time.Now()
-		}
-		sp.mu.Unlock()
-	}()
-}
-
-// progressHash fingerprints a pane's screen for the watchdog, leaving out what
-// moves on its own while an agent waits: the spinner line ("✻ Thinking… (3m
-// 21s · esc to interrupt)", "Working (12s • esc to interrupt)") and numbers.
-func progressHash(screen string) string {
-	var b strings.Builder
-	for _, l := range strings.Split(screen, "\n") {
-		if strings.Contains(strings.ToLower(l), "esc to interrupt") || strings.Contains(strings.ToLower(l), "esc to cancel") {
-			continue
-		}
-		b.WriteString(strings.Map(func(r rune) rune {
-			if unicode.IsDigit(r) {
-				return -1
-			}
-			return r
-		}, l))
-		b.WriteByte('\n')
-	}
-	return fmt.Sprintf("%x", sha1.Sum([]byte(b.String())))
 }

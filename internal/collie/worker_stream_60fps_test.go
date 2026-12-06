@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -297,10 +296,7 @@ func TestStreamChatKeepaliveWindowAndFlushBeforeSlowRPC(t *testing.T) {
 
 func TestWebStream60fpsPacerScrollAndFreezeContracts(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const assert = require("node:assert/strict");
@@ -642,6 +638,8 @@ function createDomEnv(opts = {}) {
     };
     el.classList = makeClassList(el);
     if (tagName === "TEMPLATE") el.content = { get children() { return el.children; } };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -1291,10 +1289,7 @@ function createDomEnv(opts = {}) {
 
 console.log("ALL_WORKER_STREAM_60FPS_TESTS_OK");
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTestWithTimeout(t, 20*time.Second, "", jsTest, root)
 	if err != nil {
 		t.Fatalf("worker_stream_60fps JS tests failed: %v\n%s", err, string(out))
 	}

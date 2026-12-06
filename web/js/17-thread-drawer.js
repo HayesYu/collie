@@ -90,6 +90,7 @@
       h = Math.imul(h ^ (Number(t.total_count) || 0), 16777619);
       if (Array.isArray(t.pending_ids) && t.pending_ids.length) h = fnvHashStr(h, t.pending_ids.join(","));
       if (t.pending_kind) h = fnvHashStr(h, t.pending_kind);
+      if (t.router_busy) h = Math.imul(h ^ 1, 16777619);
       if (Array.isArray(t.workers) && t.workers.length) h = fnvHashStr(h, t.workers.join(","));
     }
     return `${topics.length}:${h >>> 0}`;
@@ -158,7 +159,7 @@
     const pendKey = `${sup.hasPending ? 1 : 0}:${pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(",")}:${dismissedLocal.size ? [...dismissedLocal].join(",") : ""}`;
     const decayBucket = _hasAnyTopicCursorUnread ? Math.floor(Date.now() / 60000) : 0;
     const srvTopics = Array.isArray(sup.topics) ? sup.topics : [];
-    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|tp:${supTopicsFingerprint(srvTopics)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
+    const rowsKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${pendKey}|ms:${msgStatesFingerprint(sup.msg_states)}|tp:${supTopicsFingerprint(srvTopics)}|tr:${_topicReadGen}|rc:${readCursorId || ""}|db:${decayBucket}`;
     const fullInputSig = `${curLang()}|${rowsKey}|${activeThreadRoot || ""}|${dayBounds()}`;
     if (fullInputSig === _thPopInputSig) return;
     _thPopInputSig = fullInputSig;
@@ -189,13 +190,15 @@
         const pending = !!pendingKind;
         const hasBlockedWorker = stuckWorkers.length > 0;
         const hasActiveWorker = activeWorkers.length > 0;
-        const inProgress = hasActiveWorker || pending;
+        const hasCollieBusy = !!(th.list && th.list.some((m) => m?.id && isEntryCollieProcessing(m.id))) || !!(th.rootId && isEntryCollieProcessing(th.rootId));
+        const hasTopicLike = th.totalCount >= 2 || !!th.topic;
+        const inProgress = hasActiveWorker || pending || (hasCollieBusy && hasTopicLike);
         const cursorUnread = isTopicCursorUnread(th);
         if (cursorUnread) anyCursorUnread = true;
         const unread = cursorUnread && isTopicVisuallyUnread(th);
         const isStub = th.totalCount < 3 && !inProgress;
         if (th.totalCount < 3 && !inProgress && !unread && !th.topic) continue;
-        const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : (hasActiveWorker ? 3 : (!isStub ? 4 : 5))));
+        const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : ((hasActiveWorker || hasCollieBusy) ? 3 : (!isStub ? 4 : 5))));
         const urgentTargetId = hasBlockedWorker
           ? (findWorkerMsgInThread(th, stuckWorkers.map((w) => w.name), wCtx.workerByName) || pendInfo.id || entryKey(th.latest) || th.rootId)
           : (pendInfo.id || entryKey(th.latest) || th.rootId);
@@ -212,6 +215,7 @@
           activeWorkers,
           hasActiveWorker,
           hasBlockedWorker,
+          hasCollieBusy,
           inProgress,
         });
       }
@@ -267,6 +271,7 @@
           }
           const stPendingKind = (stRawKind === "opt" || stRawKind === "check") ? stRawKind : "";
           const stActiveWorkers = collectActiveTopicWorkers(st, stTk);
+          const stCollieBusy = !!st.router_busy || !!(st.root_id && isEntryCollieProcessing(st.root_id)) || !!(st.latest_id && isEntryCollieProcessing(st.latest_id));
           if (existing) {
             if (stPendingKind && (!existing.pending || (stPendingKind === "opt" && existing.pendingKind !== "opt"))) {
               existing.pending = true;
@@ -281,11 +286,12 @@
               existing.hasActiveWorker = existing.activeWorkers.length > 0;
               existing.hasBlockedWorker = existing.activeWorkers.some(isWorkerStuckStatus);
             }
-            existing.inProgress = existing.hasActiveWorker || existing.pending;
+            if (stCollieBusy) existing.hasCollieBusy = true;
+            existing.inProgress = existing.hasActiveWorker || existing.pending || !!existing.hasCollieBusy;
             const effTotal = Math.max(existing.th.totalCount || 0, Number(st.total_count) || 0);
             existing.hasTopic = existing.hasTopic || !!topicStr || effTotal >= 2;
             existing.isStub = effTotal < 3 && !existing.inProgress;
-            existing.tier = existing.hasBlockedWorker ? 0 : (existing.pending ? 1 : (existing.unread && !existing.isStub ? 2 : (existing.hasActiveWorker ? 3 : (!existing.isStub ? 4 : 5))));
+            existing.tier = existing.hasBlockedWorker ? 0 : (existing.pending ? 1 : (existing.unread && !existing.isStub ? 2 : ((existing.hasActiveWorker || existing.hasCollieBusy) ? 3 : (!existing.isStub ? 4 : 5))));
             if (existing.hasBlockedWorker) {
               const stNames = existing.activeWorkers.filter(isWorkerStuckStatus).map((w) => w.name);
               existing.urgentTargetId = findWorkerMsgInThread(existing.th, stNames, wCtx.workerByName) || existing.pendingTargetId || entryKey(existing.th.latest) || existing.th.rootId;
@@ -321,13 +327,14 @@
           const pending = !!stPendingKind;
           const hasBlockedWorker = stActiveWorkers.some(isWorkerStuckStatus);
           const hasActiveWorker = stActiveWorkers.length > 0;
-          const inProgress = hasActiveWorker || pending;
+          const hasCollieBusy = stCollieBusy;
+          const inProgress = hasActiveWorker || pending || hasCollieBusy;
           const cursorUnread = isTopicCursorUnread(th);
           if (cursorUnread) anyCursorUnread = true;
           const unread = cursorUnread && isTopicVisuallyUnread(th);
           const isStub = totalCount < 3 && !inProgress;
           if (totalCount < 3 && !inProgress && !unread && !topicStr) continue;
-          const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : (hasActiveWorker ? 3 : (!isStub ? 4 : 5))));
+          const tier = hasBlockedWorker ? 0 : (pending ? 1 : (unread && !isStub ? 2 : ((hasActiveWorker || hasCollieBusy) ? 3 : (!isStub ? 4 : 5))));
           const row = {
             th,
             tier,
@@ -341,6 +348,7 @@
             activeWorkers: stActiveWorkers,
             hasActiveWorker,
             hasBlockedWorker,
+            hasCollieBusy,
             inProgress,
           };
           allRows.push(row);
@@ -373,7 +381,7 @@
     syncNotebookPendingIndicators();
     const shownActive = activeRows.slice(0, 20);
     const shownInactive = inactiveRows.slice(0, Math.max(0, 30 - shownActive.length));
-    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, inProgress }) => [
+    const rowSigOf = ({ th, tier, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, activeWorkers, hasBlockedWorker, hasCollieBusy, inProgress }) => [
       th.rootId,
       tier,
       isStub ? 1 : 0,
@@ -390,6 +398,7 @@
       unread ? 1 : 0,
       activeWorkers.length,
       hasBlockedWorker ? 1 : 0,
+      hasCollieBusy ? 1 : 0,
       inProgress ? 1 : 0,
     ];
     // Stable DOM signature: intentionally excludes notesExpanded so CSS 0fr -> 1fr runs without DOM rebuild.
@@ -414,17 +423,17 @@
       if (done) done();
       return;
     }
-    const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasBlockedWorker, inProgress }, foldPreview) => {
+    const renderRow = ({ th, isStub, hasTopic, pending, pendingKind, urgentTargetId, unread, hasBlockedWorker, hasCollieBusy, inProgress }, foldPreview) => {
       const isAct = activeThreadRoot === th.rootId, stuck = !!hasBlockedWorker;
-      const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : unread ? "is-unread" : inProgress ? "" : "is-idle";
+      const dotCls = stuck ? "is-stuck" : pending ? "is-attn" : hasCollieBusy ? "is-collie-busy" : unread ? "is-unread" : inProgress ? "" : "is-idle";
       const cue = notebookUrgentCue(stuck, pendingKind);
-      const srPrefix = cue ? cue.prefix : unread ? tx("notes.unreadPrefix", "未读，") : "";
+      const srPrefix = cue ? cue.prefix : hasCollieBusy ? tx("notes.collieBusyPrefix", "Collie 处理中，") : unread ? tx("notes.unreadPrefix", "未读，") : "";
       const dotHtml = `<span class="th-pop-dot${dotCls ? " " + dotCls : ""}" aria-hidden="true"></span>${srPrefix ? `<span class="visually-hidden">${esc(srPrefix)}</span>` : ""}`;
       const cueHtml = cue ? `<span class="th-pop-cue is-${cue.kind}" aria-hidden="true">${esc(cue.label)}</span>` : "";
       const previewInner = th.preview ? `<div class="th-pop-preview" title="${esc(th.preview)}">${esc(th.preview)}</div>` : "";
       const previewHtml = previewInner ? (foldPreview ? `<div class="np-fold" style="--stagger: 35ms"><div class="np-fold-inner">${previewInner}</div></div>` : previewInner) : "";
-      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${unread && !pending && !stuck ? " is-unread" : ""}${(inProgress || (unread && !isStub)) ? " is-active" : " is-inactive"}`;
-      return `<button type="button" class="${cls}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
+      const cls = `th-pop-item${isAct ? " active" : ""}${stuck ? " is-stuck" : ""}${pending ? ` is-pending is-pending-${pendingKind}` : ""}${hasCollieBusy && !pending && !stuck ? " is-collie-busy" : ""}${unread && !pending && !stuck ? " is-unread" : ""}${(inProgress || (unread && !isStub)) ? " is-active" : " is-inactive"}`;
+      return `<button type="button" class="${cls}" role="listitem" data-th-pick="${esc(th.rootId)}" data-th-latest="${esc(entryKey(th.latest))}" data-th-focus="${esc(urgentTargetId || entryKey(th.latest))}"${hasTopic ? ' data-th-has-topic="1"' : ""}${stuck ? ' data-th-stuck="1"' : ""}${pending ? ` data-th-pending="1" data-th-pending-kind="${pendingKind}"` : ""}${hasCollieBusy ? ' data-th-collie-busy="1"' : ""}${unread ? ' data-th-unread="1"' : ""}${inProgress ? ' data-th-active="1"' : ""}${isStub ? ' data-th-stub="1"' : ""}>
         <div class="th-pop-main${cueHtml ? " has-cue" : ""}">${dotHtml}<div class="th-pop-title" title="${esc(th.fullTitle || th.title)}">${esc(th.title)}</div>${cueHtml}</div>
         ${previewHtml}
       </button>`;
@@ -497,13 +506,13 @@
     const urgentTone = item.dataset.thStuck === "1" ? "stuck" : (item.dataset.thPending === "1" ? "attn" : "");
     const hasTopic = item.dataset.thHasTopic === "1";
     if (urgentTone && !hasTopic && focusId) {
-      if (!isWideNotesViewport()) { sidePaneOverlay = ""; syncNotebookVisibility(); }
+      DrawerShell.clearNotesOverlay({ sync: true });
       clearDrawerReturnStack({ syncHistory: false });
       jumpToNotebookEntry(focusId, urgentTone);
       return;
     }
     const ret = rootId ? captureNotesReturnTo() : null;
-    if (!isWideNotesViewport()) sidePaneOverlay = "";
+    DrawerShell.clearNotesOverlay();
     if (rootId) openThreadDrawer(rootId, focusId, focusId, { ...(ret ? { returnTo: ret } : {}), ...(urgentTone ? { urgentTone } : {}) });
   });
 
@@ -538,7 +547,6 @@
   const threadWideW = () => drawerWideW();
   const threadMax = () => drawerMaxW();
   const threadDragMax = () => drawerDragMaxW();
-  let threadWide = drawerWide;
   function syncThreadWideUI() {
     const activeWide = !!(activeThreadRoot && drawerWide && isDesktopDrawerViewport());
     $("#app")?.classList?.toggle("thread-wide", activeWide);
@@ -831,7 +839,7 @@
         : resolveEffectiveWorkerStatus(w, live);
       const lastError = (status === "error" || status === "retrying") ? effectiveAgentLastError(live, w) : "";
       const pane = !ended ? (live?.pane_id || w?.pane_id || "") : "";
-      const past = !pane ? (workerHist(name, w?.created_at || 0) || histByName.get(name)?.[0]?.h || null) : null;
+      const past = !pane ? ((w ? archiveForWorker(w) : workerHist(name, 0)) || (!w?.session ? histByName.get(name)?.[0]?.h : null) || null) : null;
       const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : "";
       const kind = live?.kind || w?.kind || past?.kind || "";
       const lastActive = Math.max(
@@ -866,10 +874,21 @@
     c.threadWorkersWeak.set(th, out);
     return out;
   }
+  function compareWorkerThreadCand(a, b) {
+    if (a.topicMatch !== b.topicMatch) return a.topicMatch ? -1 : 1;
+    if (a.lastMentionAt !== b.lastMentionAt) return b.lastMentionAt - a.lastMentionAt;
+    if (a.structured !== b.structured) return a.structured ? -1 : 1;
+    const aMulti = (a.totalCount || 0) >= 3, bMulti = (b.totalCount || 0) >= 3;
+    if (aMulti !== bMulti) return aMulti ? -1 : 1;
+    if (a.latestAt !== b.latestAt) return b.latestAt - a.latestAt;
+    return String(a.rootId || "").localeCompare(String(b.rootId || ""));
+  }
   function computeWorkerThreadMap(threadInfo = null, allEntries = null) {
     const entries = allEntries || allKnownEntries();
-    if (!entries.length) return new Map();
-    const cacheKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}`;
+    const srvTopics = Array.isArray(sup?.topics) ? sup.topics : [];
+    if (!entries.length && !srvTopics.length) return new Map();
+    const topicsSig = srvTopics.length ? srvTopics.map((t) => `${t?.root_id || ""}:${t?.total_count || 0}:${t?.latest_id || ""}`).join(",") : "";
+    const cacheKey = `${entriesFingerprint(entries)}|${workerStateFingerprint()}|${topicsSig}`;
     if (!threadInfo && _workerThreadMapCache.val && _workerThreadMapCache.key === cacheKey) {
       return _workerThreadMapCache.val;
     }
@@ -880,39 +899,87 @@
       if (!threadInfo) _workerThreadMapCache = { key: cacheKey, val: out };
       return out;
     }
+    const byWorker = new Map(); // workerName -> Map<rootId, cand>
+    const addCand = (workerName, cand) => {
+      if (!workerName || !cand?.rootId) return;
+      let m = byWorker.get(workerName);
+      if (!m) { m = new Map(); byWorker.set(workerName, m); }
+      const prev = m.get(cand.rootId);
+      if (!prev || compareWorkerThreadCand(cand, prev) < 0) m.set(cand.rootId, cand);
+    };
+    const seenTopicKeysByWorker = new Map();
+    const noteTopicKey = (workerName, tk) => {
+      if (!workerName || !tk) return;
+      let s = seenTopicKeysByWorker.get(workerName);
+      if (!s) { s = new Set(); seenTopicKeysByWorker.set(workerName, s); }
+      s.add(tk);
+    };
     for (const th of (info.allThreads || info.threads).values()) {
       const workers = extractThreadWorkers(th, info, entries, wCtx);
       if (!workers.length) continue;
       const latestAt = +new Date(th.latest?.at || 0) || 0;
       const focusId = entryKey(th.latest) || th.rootId;
+      const thTopicKey = th.topicKey || normalizeTopicKey(th.topic);
       for (const w of workers) {
         const wRec = wCtx.workerByName.get(w.name);
         const wTopicKey = normalizeTopicKey(wRec?.topic);
-        const topicMatch = !!(wTopicKey && (th.topicKey || normalizeTopicKey(th.topic)) === wTopicKey);
-        const cand = {
+        const topicMatch = !!(wTopicKey && thTopicKey === wTopicKey);
+        addCand(w.name, {
           rootId: th.rootId,
           focusId,
-          title: th.title,
+          title: th.title || cleanTopicText(th.topic) || "",
+          topic: th.topic || "",
           list: th.list,
           lastMentionAt: w.lastMentionAt || latestAt,
           structured: !!w.structured,
           topicMatch,
           totalCount: th.totalCount,
           latestAt,
-        };
-        const prev = out.get(w.name);
-        if (!prev) {
-          out.set(w.name, cand);
-          continue;
-        }
-        const better =
-          cand.topicMatch !== prev.topicMatch ? cand.topicMatch
-          : cand.lastMentionAt !== prev.lastMentionAt ? cand.lastMentionAt > prev.lastMentionAt
-          : cand.structured !== prev.structured ? cand.structured
-          : (cand.totalCount >= 3) !== (prev.totalCount >= 3) ? cand.totalCount >= 3
-          : cand.latestAt > prev.latestAt;
-        if (better) out.set(w.name, cand);
+        });
+        if (thTopicKey) noteTopicKey(w.name, thTopicKey);
       }
+    }
+    // Also fold in server-indexed older topics outside the loaded entry window.
+    for (let i = 0; i < srvTopics.length; i++) {
+      const st = srvTopics[i];
+      if (!st || !st.root_id) continue;
+      const topicStr = cleanTopicText(st.topic);
+      const totalCount = Math.max(1, Number(st.total_count) || 1);
+      if (!topicStr && totalCount < 2) continue;
+      const stTk = normalizeTopicKey(topicStr);
+      const mappedRoot = (st.latest_id && info?.allMsgToRoot?.get(st.latest_id)) || info?.allMsgToRoot?.get(st.root_id) || "";
+      const rootId = mappedRoot || st.root_id;
+      const latestAt = +new Date(st.latest_at || 0) || 0;
+      const title = topicStr || cleanTopicText(st.title) || tx("drawer.threadTitle", "话题线");
+      const names = new Set();
+      if (Array.isArray(st.workers)) for (const wn of st.workers) if (wn && wn !== ROUTER) names.add(wn);
+      if (stTk) for (const [wn] of (wCtx.workersByTopic.get(stTk) || [])) names.add(wn);
+      if (st.root_id) for (const [wn] of (wCtx.workersByOriginEntry.get(st.root_id) || [])) names.add(wn);
+      for (const wn of names) {
+        if (!wCtx.workerByName.has(wn) && !wCtx.liveAgentByName.has(wn)) continue;
+        if (byWorker.get(wn)?.has(rootId)) continue;
+        if (stTk && seenTopicKeysByWorker.get(wn)?.has(stTk)) continue;
+        const wRec = wCtx.workerByName.get(wn);
+        const wTopicKey = normalizeTopicKey(wRec?.topic);
+        const topicMatch = !!(wTopicKey && stTk === wTopicKey);
+        addCand(wn, {
+          rootId,
+          focusId: st.latest_id || rootId,
+          title,
+          topic: topicStr,
+          list: [],
+          lastMentionAt: latestAt,
+          structured: true,
+          topicMatch,
+          totalCount,
+          latestAt,
+        });
+        if (stTk) noteTopicKey(wn, stTk);
+      }
+    }
+    for (const [wName, candByRoot] of byWorker.entries()) {
+      const threads = [...candByRoot.values()].sort(compareWorkerThreadCand);
+      if (threads.length) out.set(wName, { ...threads[0], threads });
     }
     if (!threadInfo) _workerThreadMapCache = { key: cacheKey, val: out };
     return out;
@@ -941,8 +1008,10 @@
     tdWorkersEl.innerHTML = list.map((w) => {
       const disp = w.label || w.name;
       const stLabel = STATUS_LABEL[w.status] || (w.ended ? tx("st.stopped", "已停止") : w.status);
-      const kindLabel = KIND_LABEL[w.kind] || w.kind || "";
-      const metaTip = [w.name, kindLabel, stLabel].filter(Boolean).join(" · ");
+      const wRec = getWorkerLookup().byName.get(w.name);
+      const liveA = w.pane ? find(w.pane) : null;
+      const badge = renderEngineModelBadge({ kind: wRec?.kind || w.kind, run: resolveWorkerRunTuple(liveA, wRec, null), machine: liveA?.machine ?? wRec?.machine ?? "" });
+      const metaTip = [w.name, badge.tip || engineDisplayName(w.kind), stLabel].filter(Boolean).join(" · ");
       const goal = w.task ? extractGoalFromTask(w.task).goal : "";
       const tip = w.last_error ? `${metaTip} — ${w.last_error}` : (goal && goal !== disp && goal !== w.name ? `${metaTip} — ${goal}` : metaTip);
       const cls = `td-worker${w.ended ? " is-ended" : ""}${w.href ? "" : " is-static"}${w.status === "error" ? " is-error" : w.status === "retrying" ? " is-retrying" : ""}`;
@@ -1109,6 +1178,16 @@
     } else if (oldActs && oldActs.parentNode === top) {
       top.removeChild(oldActs);
     }
+    const contentEl = el.querySelector?.(".td-content");
+    if (contentEl && item.msgState !== undefined) {
+      const actsRef = top.querySelector?.(".td-node-acts") || null;
+      const curTopPaw = top.querySelector?.(":scope > .silent-ack-slot");
+      patchUserLeftPawSlotInPlace(top, curTopPaw, item.msgState, actsRef, { variant: "drawer" });
+      const curBar = contentEl.querySelector?.(":scope > .mine-state-bar");
+      patchUserBelowStateBarInPlace(contentEl, curBar, item.msgState, null);
+      el.classList?.toggle?.("has-silent-ack", item.msgState?.kind === "silent_ack");
+      el.classList?.toggle?.("has-msg-state", !!item.msgState && item.msgState.kind !== "silent_ack");
+    }
     el._tdKey = item.key;
     el._tdSig = item.sig;
     return true;
@@ -1179,7 +1258,7 @@
         stats.fullRebuilds++;
         stats.lastAdded = stats.lastUpdated = stats.lastRemoved = stats.lastReused = 0;
         stats.lastMs = performance.now() - t0;
-        return { mutated: true, added: 0, updated: 0, removed: 0, reused: 0, fullRebuild: true };
+        return { mutated: true, added: 0, updated: 0, removed: 0, reused: 0, fullRebuild: true, changedNodes: null };
       }
       const frag = document.createDocumentFragment();
       let parsed = null;
@@ -1206,10 +1285,11 @@
       stats.lastAdded = items.length;
       stats.lastUpdated = stats.lastRemoved = stats.lastReused = 0;
       stats.lastMs = performance.now() - t0;
-      return { mutated: true, added: items.length, updated: 0, removed: 0, reused: 0, fullRebuild: true };
+      return { mutated: true, added: items.length, updated: 0, removed: 0, reused: 0, fullRebuild: true, changedNodes: null };
     }
 
     let added = 0, updated = 0, removed = 0, reused = 0, moved = 0;
+    const changedNodes = [];
     const nextKeys = new Set();
     for (let i = 0; i < items.length; i++) {
       const k = items[i].key;
@@ -1256,18 +1336,21 @@
         nodeMap.set(it.key, el);
         if (!pendingFrag) pendingFrag = document.createDocumentFragment();
         pendingFrag.appendChild(el);
+        changedNodes.push(el);
         added++;
         continue;
       }
       flushFrag();
       if (el._tdSig !== it.sig) {
         if (it.canPromoteInPlace && el._tdMsgSig && el._tdMsgSig === it.msgSig && promoteThreadDrawerNodeInPlace(el, it)) {
+          changedNodes.push(el);
           updated++;
           reused++;
         } else if (it.canPatchClapInPlace && el._tdMsgSig && el._tdMsgSig === it.msgSig && updateTdClapInPlace(el, it)) {
           updated++;
           reused++;
         } else if (it.canPatchCollieInPlace && el._tdMsgSig && el._tdMsgSig === it.msgSig && patchThreadDrawerCollieInPlace(el, it)) {
+          changedNodes.push(el);
           updated++;
           reused++;
         } else {
@@ -1285,6 +1368,7 @@
             el = fresh;
             nodeMap.set(it.key, el);
             if (wasCursor) cursor = el;
+            changedNodes.push(el);
             updated++;
           }
         }
@@ -1311,7 +1395,7 @@
     stats.lastRemoved = removed;
     stats.lastReused = reused;
     stats.lastMs = performance.now() - t0;
-    return { mutated: added + updated + removed + moved > 0, added, updated, removed, reused, fullRebuild: false };
+    return { mutated: added + updated + removed + moved > 0, added, updated, removed, reused, fullRebuild: false, changedNodes };
   }
 
   function renderThreadDrawer(opts = {}) {
@@ -1367,15 +1451,19 @@
       if (ek) idxByKey.set(ek, i);
     }
     const curDayStamp = dayBounds();
+    const tdSlice = th.list.slice(sliceStart, sliceEnd);
+    const tdMsgCtx = computeMsgStateContext(tdSlice, { inDrawer: true, atBottom: false });
     const sig = JSON.stringify([
       th.rootId,
       sliceStart,
       sliceEnd,
       curDayStamp,
+      curLang(),
+      tdMsgCtx.sig,
       th.missingRoot?.id || "",
       tdLoadingRoot ? 1 : 0,
       canLoadOlder() ? 1 : 0,
-      th.list.slice(sliceStart, sliceEnd).map((m) => {
+      tdSlice.map((m) => {
         const k = entryKey(m);
         const idx = idxByKey.get(k) ?? -1;
         const hasOpts = Array.isArray(m.options) && m.options.some((o) => typeof o === "string" && o.trim());
@@ -1386,7 +1474,8 @@
         const coTarget = m.role === "collie" ? resolveCopyOpenTarget(m, info.byId) : null;
         const coUsed = !!(coTarget && isCopyOpenUsed(m.id));
         const hasCoCheck = !!(coTarget && isPureCheckEntry(m));
-        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0];
+        const tdMsSig = msgStateSlotSig(resolveEntryMicroState(m, tdMsgCtx));
+        return [k, m.id || "", m.role, m.text, m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, m.no_copy_open ? 1 : 0, coTarget ? `${coTarget.url}:${coTarget.handoff ? 1 : 0}:${coUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}` : "", m.re?.entry || "", m.at || "", hasPendingOpts ? 1 : 0, picked ? `${picked.sending ? 1 : 0}:${picked.state || "picked"}:${picked.text}` : "", srvPick, m.id && m.id === openInlineDecisionId ? 1 : 0, filesSig, m.role === "collie" && m.id ? effectiveClaps(m.id, m) : 0, tdMsSig];
       }),
     ]);
     if (sig !== tdLastSig || opts.force) {
@@ -1447,12 +1536,15 @@
           m.role, who, m.text || "", m.source_label || "", m.source_url || "", m.source_handoff ? 1 : 0, copyOpenBaseSig, isRoot ? 1 : 0, isBranch ? 1 : 0,
           branchSig, rootQuoteSig, filesSig, avatarSig,
         ].join("\x1f");
-        const optsSig = entryIdx >= 0 ? replyOptsSig(m, entryIdx, allEntries, pendIds, hasCoCheck ? { inDrawer: true, copyOpenTarget } : { inDrawer: true }) : "";
-        const renderOpts = () => (entryIdx >= 0 ? replyOptsMarkup(m, entryIdx, allEntries, pendIds, hasCoCheck ? { inDrawer: true, copyOpenTarget } : { inDrawer: true }) : "");
+        const tdOptsArg = hasCoCheck ? { inDrawer: true, copyOpenTarget, msgCtx: tdMsgCtx } : { inDrawer: true, msgCtx: tdMsgCtx };
+        const optsSig = entryIdx >= 0 ? replyOptsSig(m, entryIdx, allEntries, pendIds, tdOptsArg) : "";
+        const renderOpts = () => (entryIdx >= 0 ? replyOptsMarkup(m, entryIdx, allEntries, pendIds, tdOptsArg) : "");
+        const tdUserMs = m.role === "user" ? resolveEntryMicroState(m, tdMsgCtx) : null;
+        const tdUserMsSig = msgStateSlotSig(tdUserMs);
         const itemSig = [
           k, m.id || "", at ? sepTime(at) : "", msgSig,
           hasPendingOpts ? 1 : 0, pickedSig, srvPickSig, m.id && m.id === openInlineDecisionId ? 1 : 0,
-          copyOpenUsed ? 1 : 0, optsSig,
+          copyOpenUsed ? 1 : 0, optsSig, tdUserMsSig,
         ].join("\x1f");
         const renderActs = () => m.id
           ? `<div class="td-node-acts">
@@ -1471,6 +1563,7 @@
           renderOpts,
           copyOpenTarget,
           copyOpenUsed,
+          msgState: m.role === "user" ? tdUserMs : undefined,
           canPromoteInPlace: m.role === "user",
           canPatchCollieInPlace: m.role === "collie",
           renderActs,
@@ -1496,10 +1589,14 @@
             const artifactsHtml = renderEntryArtifacts(m);
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
             const optsHtml = m.role === "collie" ? renderOpts() : "";
+            const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: tdUserMs.kind === "silent_ack" && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
+            const tdUserBarHtml = tdUserMs ? renderUserBelowStateBarHtml(tdUserMs) : "";
+            const tdAckCls = tdUserMs?.kind === "silent_ack" ? " has-silent-ack" : "";
+            const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" ? " has-msg-state" : "";
             const bodyHtml = m.role === "user"
               ? `<div class="td-text td-user-text">${rootQuoteHtml}${userText(m.text)}</div>`
               : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files, m.tone === "peer-note")}${artifactsHtml}${optsHtml}</div>`;
-            return `<article class="td-node${isBranch ? " is-branch" : ""}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
+            return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
           ${branchBreakHtml}
           <div class="td-rail">${avHtml}</div>
           <div class="td-content">
@@ -1507,17 +1604,20 @@
               <span class="td-who">${esc(who)}</span>
               ${at ? `<span class="td-when" title="${esc(fullTime(at))}">${esc(sepTime(at))}</span>` : ""}
               ${tagHtml}
+              ${tdUserPawHtml}
               ${renderActs()}
             </div>
             ${srcBadgeHtml}
             ${branchRefHtml}
             ${bodyHtml}
+            ${tdUserBarHtml}
           </div>
         </article>`;
           },
         });
       }
       const savedDrawerInlineFocus = captureInlineInputFocus(tdListEl);
+      let tdChangedNodes = null;
       if (canPatchSuperDom(tdListEl)) {
         // Preserve reading scroll position if older messages were prepended while scrolled up.
         let prepAnchor = null, prepTop = 0;
@@ -1541,8 +1641,13 @@
             prepTop = curFirst.getBoundingClientRect().top;
           }
         }
-        patchThreadDrawerList(tdListEl, th.rootId, items);
-        observeRichVisuals(tdListEl);
+        const tdPatch = patchThreadDrawerList(tdListEl, th.rootId, items);
+        if (!tdPatch.fullRebuild) {
+          tdChangedNodes = tdPatch.changedNodes || [];
+          for (const node of tdChangedNodes) observeRichVisuals(node);
+        } else {
+          observeRichVisuals(tdListEl);
+        }
         if (prepAnchor && prepAnchor.isConnected && typeof prepAnchor.getBoundingClientRect === "function") {
           const delta = prepAnchor.getBoundingClientRect().top - prepTop;
           if (Math.abs(delta) > 0.5) tdBodyEl.scrollTop += delta;
@@ -1554,7 +1659,11 @@
       if (savedDrawerInlineFocus) {
         restoreInlineInputFocus(tdListEl, savedDrawerInlineFocus);
       }
-      hydrateRichContent(tdListEl);
+      if (tdChangedNodes === null) {
+        hydrateRichContent(tdListEl);
+      } else {
+        hydrateRichNodes(tdListEl, tdChangedNodes);
+      }
     }
     updateThreadTargetBanner(th, info.byId);
     syncThreadComposerHint();
@@ -1637,11 +1746,10 @@
     if (appEl.classList.contains("has-file")) closeFilePane({ immediate: true, switching: true });
     if (activeWorkerKey) closeWorkerDrawer({ immediate: true, switching: true });
     if (closingNotesOverlay) {
-      sidePaneOverlay = "";
-      syncNotebookVisibility({ immediate: true });
+      DrawerShell.clearNotesOverlay({ force: true, sync: true, immediate: true });
     }
     const closingSideOverlay = !desktopMode && sideOverlayOpen && isOverlaySidebarViewport();
-    if (closingSideOverlay) setSideOverlayOpen(false);
+    if (closingSideOverlay) DrawerShell.setSidebarOverlay(false);
     clearTimeout(tdHideTimer);
     tdHideTimer = 0;
     if (tdDrawer) tdDrawer._sdHideTimer = 0;
@@ -1923,6 +2031,7 @@
       if (popDrawerReturnStack()) return;
     }
     if (!switching && (dismissAll || opts.immediate)) {
+      if (dismissAll) DrawerShell.clearNotesOverlay();
       clearDrawerReturnStack({ syncHistory: dismissAll });
     }
     const ae = document.activeElement;
@@ -2098,7 +2207,7 @@
       if (activeThreadRoot) applyThreadWidth();
       else syncThreadWideUI();
     }, { passive: true });
-    tdCloseBtn?.addEventListener("click", () => closeThreadDrawer());
+    tdCloseBtn?.addEventListener("click", () => closeThreadDrawer({ dismissAll: true }));
     tdScrim?.addEventListener("click", () => closeThreadDrawer({ dismissAll: true }));
     bindDrawerSheetDrag(
       tdDrawer,
@@ -2106,7 +2215,7 @@
       [tdHandleBtn, tdHeadEl],
       () => !!activeThreadRoot,
       () => {
-        if (!isWideNotesViewport()) sidePaneOverlay = "";
+        DrawerShell.clearNotesOverlay();
         closeThreadDrawer({ dismissAll: true });
       },
       { scrollAreas: [tdBodyEl] },
@@ -2300,11 +2409,11 @@
       grip.addEventListener("pointercancel", up, { once: true });
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || !activeThreadRoot || tdDrawer.hidden) return;
+      if (e.key !== "Escape" || e.defaultPrevented || !activeThreadRoot || tdDrawer.hidden) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (superSearchOpen || document.querySelector("dialog[open]") || pickOpen || dirCtx) return;
       e.preventDefault();
-      closeThreadDrawer();
+      closeThreadDrawer({ dismissAll: true });
     });
     syncThreadComposerHint();
     syncThreadSendBtn();

@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebMobileWorkerSheetUIAndPromptBubble(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -25,7 +22,8 @@ const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 
 // ─── 1. Static HTML / CSS / Demo Sync Contracts ───
 for (const [name, src] of [["web/index.html", htmlSrc], ["docs/demo/index.html", demoHtmlSrc]]) {
-  assert.ok(src.includes('id="wd-mp-tags"') && src.includes('id="wd-status"'), name + " must declare minimal #wd-status line and #wd-mp-tags details inside More popover");
+  assert.ok(src.includes('id="wd-topic-btn"') && src.includes('id="wd-status"') && src.includes('id="wd-mp-cwd"'), name + " must declare minimal #wd-status line, topbar #wd-topic-btn, and copyable #wd-mp-cwd inside slimmed More popover");
+  assert.ok(!src.includes('id="wd-mp-tags"') && !src.includes('id="wd-mp-meta"') && !src.includes('id="wd-mp-summary"') && !src.includes('id="wd-mp-interject"') && !src.includes('id="wd-mp-thread"'), name + " must keep slimmed More popover free of redundant info/interject/thread rows");
   assert.ok(!src.includes('id="wd-meta-kind"') && !src.includes('id="wd-thread-btn"') && !src.includes('id="wd-interrupt"') && !src.includes('id="wd-popout"'), name + " must keep top worker drawer header minimal without redundant badges or icon clutter");
   assert.ok(
     src.includes('id="wd-more-btn"') &&
@@ -122,6 +120,8 @@ function makeEl(id = "", tagName = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 20, bottom: 56, left: 300, right: 336, width: 36, height: 36 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -410,12 +410,9 @@ T.setSup({
 });
 
 T.openWorkerDrawer({ worker: "impl-parser-cleanup", fromThreadRoot: "e1", title: "沉淀解析模块", note: "13:36 已派发" });
-assert.equal(getEl("#wd-mp-tags").hidden, false);
-assert.ok(getEl("#wd-mp-tags").innerHTML.includes("antigravity"), "engine tag lives inside #wd-mp-tags");
-assert.ok(getEl("#wd-mp-tags").innerHTML.includes("Collie 派出"), "role tag lives inside #wd-mp-tags");
-assert.ok(getEl("#wd-status").innerHTML.includes("wd-status-txt"), "header second line renders concise #wd-status");
+assert.ok(getEl("#wd-status").innerHTML.includes("wd-status-txt") && getEl("#wd-status").innerHTML.includes('title="Antigravity"'), "header second line renders concise #wd-status with engine icon");
 assert.equal(getEl("#wd-mp-cwd-text").textContent, "~/workspace/app");
-assert.equal(getEl("#wd-mp-thread").hidden, false);
+assert.equal(getEl("#wd-topic-btn").hidden, false, "linked topic surfaces in topbar #wd-topic-btn");
 assert.equal(getEl("#wd-mp-screen").hidden, false);
 assert.equal(getEl("#wd-mp-screen-label").textContent, "查看终端屏幕");
 assert.equal(getEl("#wd-mp-popout").href, "#/p/p-w1");
@@ -480,9 +477,7 @@ assert.equal(getEl("#wd-mp-interrupt-label").textContent, "中断当前执行 (C
   process.exit(1);
 });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("mobile worker sheet UI test failed: %v\n%s", err, out)
 	}

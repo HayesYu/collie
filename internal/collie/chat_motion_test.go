@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,10 +8,7 @@ import (
 
 func TestChatMotionContractsAndRuntimeJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -21,6 +17,7 @@ const vm = require("vm");
 const assert = require("assert/strict");
 
 const root = process.argv[1];
+const htmlSrc = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
 const cssSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppCSS(root);
 const demoCssSrc = fs.readFileSync(path.join(root, "docs", "demo", "app.css"), "utf8");
 const appSrc = require(path.resolve(root, "scripts/web-bundle.cjs")).readWebAppJS(root);
@@ -60,10 +57,15 @@ for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(wkInKf.includes("mask-position") && !wkInKf.includes("transform"), name + ": cm-wk-in must use 0-displacement feathered reveal");
   assert.ok(wkSwapKf.includes("opacity: 0") && wkSwapKf.includes("opacity: 1") && !wkSwapKf.includes("transform") && !wkSwapKf.includes("mask-position"), name + ": cm-wk-swap must use pure 0-displacement opacity fade");
   assert.ok(src.includes(".working-row.say[data-entering=\"1\"] > .wk-wrap {\n    animation: cm-wk-in 500ms var(--ease-ink) both;\n  }"), name + ": waiting row entrance must use 500ms Ink Feather on .wk-wrap");
+  assert.ok(src.includes('.working-row.say[data-entering="1"][data-enter-delay="pick"] > .avatar') && src.includes('animation-delay: 140ms;') && src.includes('animation-fill-mode: both;'), name + ": pick delayed working row must stagger visually via 140ms CSS animation-delay + fill-mode both");
+  const wkPickKf = src.match(/@keyframes cm-wk-in-pick\s*\{[\s\S]*?\n\}/)?.[0] || "";
+  assert.ok(wkPickKf.includes("opacity: 0") && wkPickKf.includes("mask-position") && !wkPickKf.includes("transform"), name + ": cm-wk-in-pick must start at opacity: 0 with 0-displacement mask sweep");
   assert.ok(src.includes(".working-row.say.working .wk-wrap.is-swap {\n    animation: cm-wk-swap 240ms ease-out both;\n  }") && src.includes(".working-row.say.working .wk-wrap.is-swap-out { opacity: 0; }"), name + ": waiting row phrase swap must use pure-opacity crossfade on .wk-wrap");
 }
 assert.ok(appSrc.includes("function captureOptCollapseFlip(") && appSrc.includes("function playOptCollapseFlips("), "web/app.js must implement mid-stream option-collapse GPU FLIP helpers");
+assert.ok(appSrc.includes("function captureWorkingEnterFlip(") && appSrc.includes("function playWorkingEnterFlip("), "web/app.js must implement general #super-working enter GPU FLIP helpers");
 assert.ok(demoAppSrc.includes("function captureOptCollapseFlip(") && demoAppSrc.includes("function playOptCollapseFlips("), "docs/demo/app.js must stay in sync with option-collapse GPU FLIP helpers");
+assert.ok(demoAppSrc.includes("function captureWorkingEnterFlip(") && demoAppSrc.includes("function playWorkingEnterFlip("), "docs/demo/app.js must stay in sync with general #super-working enter GPU FLIP helpers");
 
 // 1b) Strict GPU compositor guardrails (no box-shadow flash animation, no height/max-height motion, no content-visibility: auto on #super-thread rows)
 assert.ok(!cssSrc.includes("@keyframes flash-collie"), "legacy box-shadow flash-collie keyframe must be replaced");
@@ -84,9 +86,9 @@ assert.ok(!/transition:\s*[^;]*allow-discrete/.test(jumpCssBlock), "#super-jump 
 assert.ok(cssSrc.includes("@starting-style") && cssSrc.includes(".super-jump:where([hidden], [data-closing])"), "#super-jump must provide @starting-style and [data-closing] fallback");
 assert.ok(cssSrc.includes("cm-badge-pop-a") && cssSrc.includes("cm-arrow-nod-a"), "#super-jump must include unread nudge bounce and arrow nod");
 
-// 1e) Decision convergence, #crew enter/exit/ping, clap odometer roll, and reduced-motion hygiene
-assert.ok(cssSrc.includes(".reply-opts.is-settling .reply-opt.is-chosen") && cssSrc.includes(".reply-receipt[data-just-settled=\"1\"] .rr-ico path") && cssSrc.includes("cm-chk-draw"), "decision convergence and checkmark draw styles must exist");
-assert.ok(cssSrc.includes(".crew[data-live=\"1\"] .chip") && cssSrc.includes(".crew .chip[data-closing]") && cssSrc.includes("cm-chip-ping"), "#crew keyed enter/exit and single-shot blocked ping styles must exist");
+// 1e) Decision convergence, deprecated #crew removal, clap odometer roll, and reduced-motion hygiene
+assert.ok(cssSrc.includes(".reply-opts.is-settling .reply-opt.is-chosen") && cssSrc.includes(".reply-receipt[data-just-settled=\"1\"]:not(.is-processing):not(.is-sending) .rr-ico") && cssSrc.includes("cm-paw-settle"), "decision convergence and receipt paw settle styles must exist");
+assert.ok(!cssSrc.includes(".crew[data-live=\"1\"] .chip") && !cssSrc.includes(".crew .chip[data-closing]") && !cssSrc.includes("cm-chip-ping"), "deprecated #crew keyed enter/exit and ping styles must be removed");
 assert.ok(cssSrc.includes("cm-num-in-a") && cssSrc.includes("cm-num-out-a") && cssSrc.includes("content: attr(data-prev);"), "clap and unread odometer roll styles must exist");
 assert.ok(!/\*\s*\{[^}]*animation-duration:\s*0\.01ms\s*!important/.test(cssSrc), "must never use blunt global * { animation-duration: 0.01ms !important }");
 
@@ -153,6 +155,8 @@ class DomNode {
       display: "",
       transform: "",
       transition: "",
+      willChange: "",
+      overflow: "",
       opacity: "",
       setProperty(k, v) { self._styleProps.set(k, String(v)); },
       getPropertyValue(k) { return self._styleProps.get(k) || ""; },
@@ -160,6 +164,8 @@ class DomNode {
         self._styleProps.delete(k);
         if (k === "transform") this.transform = "";
         if (k === "transition") this.transition = "";
+        if (k === "will-change") this.willChange = "";
+        if (k === "overflow") this.overflow = "";
       },
     };
     this.classList = {
@@ -543,6 +549,7 @@ i18nWin.window = i18nWin;
 i18nWin.globalThis = i18nWin;
 vm.runInNewContext(i18nSrc, i18nWin);
 
+const computedStyleReads = [];
 const timerQueue = [];
 const ctx = vm.createContext({
   console,
@@ -594,10 +601,14 @@ const ctx = vm.createContext({
   EventSource: class { addEventListener() {} close() {} },
   MutationObserver: class { observe() {} disconnect() {} },
   ResizeObserver: class { observe() {} disconnect() {} },
-  getComputedStyle: (el) => ({
-    display: mockSupportsDisplay && el?.style?.cssText?.includes("allow-discrete") ? "block" : (el?.style?.display || "block"),
-    getPropertyValue: () => "",
-  }),
+  getComputedStyle: (el) => {
+    if (el) computedStyleReads.push(el);
+    return {
+      display: mockSupportsDisplay && el?.style?.cssText?.includes("allow-discrete") ? "block" : (el?.style?.display || "block"),
+      transform: el?.style?.transform || "none",
+      getPropertyValue: () => "",
+    };
+  },
   crypto: { randomUUID: () => "motion-uuid-" + (++saySeq) },
   navigator: { platform: "MacIntel", userAgent: "Chrome", clipboard: null },
   localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
@@ -864,12 +875,11 @@ const mkEntry = (n, role, text, extra = {}) => ({
   await optP;
   const receiptEl = superThread.querySelector('.reply-receipt[data-entry="e4"]');
   assert.ok(receiptEl, "decision settled to .reply-receipt");
-  assert.equal(receiptEl.getAttribute("data-just-settled"), "1", "newly settled receipt carries data-just-settled=1 for emerge + checkmark draw");
+  assert.equal(receiptEl.getAttribute("data-just-settled"), "1", "newly settled receipt carries data-just-settled=1 for emerge + paw settle");
 
-  // 14) Duplicate top #crew strip stays hidden/empty (no duplicate running-task strip above main chat)
-  const crewEl = getEl("#crew");
-  assert.equal(crewEl.hidden, true, "duplicate #crew strip stays hidden");
-  assert.equal(crewEl.innerHTML, "", "duplicate #crew strip remains empty");
+  // 14) Duplicate top #crew strip no longer exists in HTML/CSS/JS
+  assert.ok(!htmlSrc.includes('id="crew"') && !cssSrc.includes("#crew") && !appSrc.includes("function patchCrewStrip") && !appSrc.includes("function syncCrewCompact"), "duplicate #crew strip and dead handlers are removed");
+  assert.equal(getEl("#crew").innerHTML, "", "duplicate #crew strip remains untouched/empty");
 
   // 15) Clap odometer roll keeps exact textContent and supports reduced-motion skip
   const clapBtn = superThread.querySelector('.clap-btn[data-clap="e2"]');
@@ -1139,6 +1149,260 @@ const mkEntry = (n, role, text, extra = {}) => ({
   mockReducedMotion = false;
   mockRectOverride = null;
 
+  // 19c) Bottom multi-row option collapse (!rowEl.nextElementSibling, nearBot) ->
+  //      GPU translate3d FLIP on clicked bottom row + visible preceding siblings after snapToBottom
+  const e420 = mkEntry(420, "collie", "最底部多行决策测试，选哪条路径？", { options: ["路径一：立即发布", "路径二：灰度一天", "路径三：补充压力测试"] });
+  const entries19c = [...entries19, e420];
+  M.setSup({
+    router: { status: "idle", alive: true },
+    entries: entries19c,
+    workers: [],
+    pending: [{ id: "e420", options: e420.options }],
+    pinned: [],
+    earlier: true,
+  });
+  M.renderSuper({ noEnterAnim: true });
+  scroller.scrollHeight = 6000;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 5300; // at bottom (nearBot)
+  const row420 = superThread.querySelector('.msg[data-id="e420"]').closest(".say");
+  assert.equal(row420.nextElementSibling, null, "e420 must be the bottom-most row in #super-thread");
+  const flipLog420 = [];
+  const flipLog411b = [];
+  const hookFlipLog = (node, log) => {
+    const st = node.style;
+    let _t = "", _tr = "";
+    Object.defineProperty(st, "transform", {
+      configurable: true,
+      get() { return _t; },
+      set(v) { _t = String(v); log.push({ prop: "transform", val: _t, tr: _tr }); },
+    });
+    Object.defineProperty(st, "transition", {
+      configurable: true,
+      get() { return _tr; },
+      set(v) { _tr = String(v); },
+    });
+  };
+  hookFlipLog(row420, flipLog420);
+  hookFlipLog(row411, flipLog411b);
+  const is420Collapsed = () => !!row420.querySelector(".reply-receipt");
+  // Simulate scrollHeight shrink + browser scrollTop clamp when snapToBottom sets scrollTop = scrollHeight.
+  const orig420Replace = row420.querySelector(".msg").replaceChild.bind(row420.querySelector(".msg"));
+  row420.querySelector(".msg").replaceChild = (fresh, old) => {
+    const out = orig420Replace(fresh, old);
+    if (fresh?.classList?.contains?.("reply-receipt")) scroller.scrollHeight = 5920;
+    return out;
+  };
+  const origSTDesc = Object.getOwnPropertyDescriptor(scroller, "scrollTop");
+  let _stVal = scroller.scrollTop;
+  Object.defineProperty(scroller, "scrollTop", {
+    configurable: true,
+    get() { return _stVal; },
+    set(v) { _stVal = Math.max(0, Math.min(Number(v) || 0, Math.max(0, scroller.scrollHeight - scroller.clientHeight))); },
+  });
+  mockRectOverride = (node) => {
+    if (node === scroller) return { top: 56, bottom: 756, left: 0, right: 900, width: 900, height: 700 };
+    const topOff = 5300 - scroller.scrollTop; // 0 before collapse, +80 after snapToBottom clamp to 5220
+    if (node.classList?.contains("decision-wrap") && row420.contains(node)) {
+      return { top: 600 + topOff, bottom: 712 + topOff, left: 40, right: 700, width: 660, height: 112 };
+    }
+    if (node.classList?.contains("reply-receipt") && row420.contains(node)) {
+      return { top: 600 + topOff, bottom: 632 + topOff, left: 40, right: 700, width: 660, height: 32 };
+    }
+    if (node === row420 || node.dataset?.id === "e420") {
+      const h = is420Collapsed() ? 92 : 172;
+      return { top: 540 + topOff, bottom: 540 + topOff + h, left: 0, right: 900, width: 900, height: h };
+    }
+    if (node === row411) return { top: 460 + topOff, bottom: 510 + topOff, left: 0, right: 900, width: 900, height: 50 };
+    if (node === row410) return { top: 320 + topOff, bottom: 440 + topOff, left: 0, right: 900, width: 900, height: 120 };
+    return { top: -400, bottom: -360, left: 0, right: 900, width: 900, height: 40 };
+  };
+  computedStyleReads.length = 0;
+  const opt420Btn = row420.querySelector('.reply-opt[data-opt="路径一：立即发布"]');
+  assert.ok(opt420Btn, "bottom multi-row option button present");
+  await M.handleQuickOptionClick({ target: opt420Btn, preventDefault() {} });
+  assert.ok(is420Collapsed(), "bottom option card collapsed into .reply-receipt");
+  assert.equal(row420.dataset.cmFlip, "1", "bottom clicked row marked active for FLIP");
+  assert.equal(row411.dataset.cmFlip, "1", "visible preceding sibling e411 marked active for FLIP");
+  assert.equal(row420.style.willChange, "transform", "FLIP must promote will-change: transform on active rows");
+  assert.ok(computedStyleReads.includes(row420) && computedStyleReads.includes(row411), "WebKit flush must read getComputedStyle(el).transform on active rows");
+  assert.ok(
+    flipLog420.some((x) => x.val === "translate3d(0, -80.00px, 0)" && x.tr === "none"),
+    "bottom FLIP must invert clicked row with translate3d(0, -80.00px, 0) and transition: none",
+  );
+  assert.ok(
+    flipLog420.some((x) => x.val === "translate3d(0, 0, 0)" && x.tr === "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"),
+    "bottom FLIP must play clicked row to translate3d(0, 0, 0) over 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+  );
+  assert.ok(
+    flipLog411b.some((x) => x.val === "translate3d(0, -80.00px, 0)" && x.tr === "none")
+      && flipLog411b.some((x) => x.val === "translate3d(0, 0, 0)" && x.tr === "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"),
+    "bottom FLIP must animate preceding visible sibling e411 in lockstep",
+  );
+  row420.dispatch("transitionend", { target: row420, propertyName: "transform" });
+  row411.dispatch("transitionend", { target: row411, propertyName: "transform" });
+  assert.equal(row420.dataset.cmFlip, undefined, "bottom FLIP transitionend clears data-cm-flip on clicked row");
+  assert.equal(row420.style.willChange, "", "bottom FLIP transitionend clears will-change on clicked row");
+  assert.equal(row411.dataset.cmFlip, undefined, "bottom FLIP transitionend clears data-cm-flip on preceding row");
+  M.setCollieParked(true);
+  M.setCollieParked(false);
+  // Reset idle before 19d
+  M.setSup({ router: { status: "idle", alive: true }, entries: [...entries19c, mkEntry(421, "collie", "收到，执行路径一。")], workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true, noEnterAnim: true });
+
+  // 19d) Single-line bottom opt collapse (oldHeight-newHeight=3.2px < 8px, rowHeightDrop=12.2px):
+  //      (i) with #pending-wrap hiding (+42px clientHeight) & #super-working mounting (+50px) -> net +4.2px down smoothly FLIPs
+  //      (ii) with #pending-wrap staying open (+0px) & #super-working mounting (+50px) -> net -37.8px UP smoothly FLIPs (bidirectional!)
+  const e430 = mkEntry(430, "collie", "单行选项一，选哪个？", { options: ["好", "先等等"] });
+  const entries19d1 = [...entries19c, mkEntry(421, "collie", "收到，执行路径一。"), e430];
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries19d1, workers: [], pending: [{ id: "e430", options: e430.options }], pinned: [], earlier: true });
+  M.renderSuper({ noEnterAnim: true });
+  const row430 = superThread.querySelector('.msg[data-id="e430"]').closest(".say");
+  const flipLog430 = [];
+  hookFlipLog(row430, flipLog430);
+  scroller.scrollHeight = 6200;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 5500;
+  const is430Collapsed = () => !!row430.querySelector(".reply-receipt");
+  const orig430Replace = row430.querySelector(".msg").replaceChild.bind(row430.querySelector(".msg"));
+  row430.querySelector(".msg").replaceChild = (fresh, old) => {
+    const out = orig430Replace(fresh, old);
+    if (fresh?.classList?.contains?.("reply-receipt")) {
+      // Simulate single-line row shrink (-12.2px) + same-frame #super-working mount (+50px) + #pending-wrap hide (+42px clientHeight)
+      scroller.scrollHeight = 6237.8;
+      scroller.clientHeight = 742;
+    }
+    return out;
+  };
+  mockRectOverride = (node) => {
+    if (node === scroller) return { top: 56, bottom: 56 + scroller.clientHeight, left: 0, right: 900, width: 900, height: scroller.clientHeight };
+    if (node === wkEl) return { top: 690, bottom: 740, left: 0, right: 900, width: 900, height: 50 };
+    const topOff = 5500 - scroller.scrollTop; // 0 before; after clamp to 6237.8-742=5495.8 -> +4.2px down
+    if (node.classList?.contains("decision-wrap") && row430.contains(node)) return { top: 600 + topOff, bottom: 632 + topOff, left: 40, right: 700, width: 660, height: 32 };
+    if (node.classList?.contains("reply-receipt") && row430.contains(node)) return { top: 600 + topOff, bottom: 628.8 + topOff, left: 40, right: 700, width: 660, height: 28.8 };
+    if (node === row430 || node.dataset?.id === "e430") {
+      const h = is430Collapsed() ? 79.8 : 92;
+      return { top: 550 + topOff, bottom: 550 + topOff + h, left: 0, right: 900, width: 900, height: h };
+    }
+    return { top: -400, bottom: -360, left: 0, right: 900, width: 900, height: 40 };
+  };
+  await M.handleQuickOptionClick({ target: row430.querySelector('.reply-opt[data-opt="好"]'), preventDefault() {} });
+  assert.equal(wkEl.hidden, false, "19d-i: #super-working mounts on the same frame as single-line opt collapse");
+  assert.equal(wkEl.dataset.enterDelay, "pick", "19d-i: #super-working carries data-enter-delay=pick");
+  assert.equal(row430.dataset.cmFlip, "1", "19d-i: single-line opt (3.2px opt diff, 12.2px row diff + 42px clientH) must NOT skip FLIP");
+  assert.ok(
+    flipLog430.some((x) => x.val === "translate3d(0, -4.20px, 0)" && x.tr === "none")
+      && flipLog430.some((x) => x.val === "translate3d(0, 0, 0)" && x.tr === "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"),
+    "19d-i: net +4.2px downward shift must smoothly invert (-4.20px) and glide to 0",
+  );
+  M.setCollieParked(true);
+  M.setCollieParked(false);
+
+  // 19d-ii: Bidirectional UPWARD FLIP when #pending-wrap stays open (clientHGrow=0) and #super-working mounts (+50px > 12.2px drop -> net -37.8px up)
+  const e432 = mkEntry(432, "collie", "单行选项二（仍有其它待确认），选哪个？", { options: ["继续", "取消"] });
+  const entries19d2 = [...entries19d1, mkEntry(431, "collie", "好的。"), e432];
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries19d2, workers: [], pending: [{ id: "e432", options: e432.options }], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true, noEnterAnim: true });
+  const row432 = superThread.querySelector('.msg[data-id="e432"]').closest(".say");
+  const flipLog432 = [];
+  hookFlipLog(row432, flipLog432);
+  scroller.scrollHeight = 6400;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 5700;
+  const is432Collapsed = () => !!row432.querySelector(".reply-receipt");
+  const orig432Replace = row432.querySelector(".msg").replaceChild.bind(row432.querySelector(".msg"));
+  row432.querySelector(".msg").replaceChild = (fresh, old) => {
+    const out = orig432Replace(fresh, old);
+    if (fresh?.classList?.contains?.("reply-receipt")) {
+      // clientHeight unchanged (0); scrollHeight grows net +37.8px (50 - 12.2)
+      scroller.scrollHeight = 6437.8;
+    }
+    return out;
+  };
+  mockRectOverride = (node) => {
+    if (node === scroller) return { top: 56, bottom: 756, left: 0, right: 900, width: 900, height: 700 };
+    if (node === wkEl) return { top: 706, bottom: 756, left: 0, right: 900, width: 900, height: 50 };
+    const topOff = 5700 - scroller.scrollTop; // 0 before; after clamp to 5737.8 -> -37.8px up
+    if (node.classList?.contains("decision-wrap") && row432.contains(node)) return { top: 600 + topOff, bottom: 632 + topOff, left: 40, right: 700, width: 660, height: 32 };
+    if (node.classList?.contains("reply-receipt") && row432.contains(node)) return { top: 600 + topOff, bottom: 628.8 + topOff, left: 40, right: 700, width: 660, height: 28.8 };
+    if (node === row432 || node.dataset?.id === "e432") {
+      const h = is432Collapsed() ? 79.8 : 92;
+      return { top: 550 + topOff, bottom: 550 + topOff + h, left: 0, right: 900, width: 900, height: h };
+    }
+    return { top: -400, bottom: -360, left: 0, right: 900, width: 900, height: 40 };
+  };
+  await M.handleQuickOptionClick({ target: row432.querySelector('.reply-opt[data-opt="继续"]'), preventDefault() {} });
+  assert.equal(row432.dataset.cmFlip, "1", "19d-ii: bidirectional bottom opt collapse with net upward shift must FLIP");
+  assert.ok(
+    flipLog432.some((x) => x.val === "translate3d(0, 37.80px, 0)" && x.tr === "none")
+      && flipLog432.some((x) => x.val === "translate3d(0, 0, 0)" && x.tr === "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"),
+    "19d-ii: net -37.8px upward shift must invert (+37.80px) and glide smoothly to 0",
+  );
+  assert.equal(wkEl.style.overflow, "clip", "19d-ii: positive-dy FLIP clips #super-working to prevent scrollHeight inflation");
+  M.setCollieParked(true);
+  assert.equal(wkEl.style.overflow, "", "19d-ii: parking clears #super-working clip overflow");
+  assert.equal(wkEl.dataset.cmFlip, undefined, "19d-ii: parking clears #super-working data-cm-flip");
+  M.setCollieParked(false);
+
+  // 19e) General #super-working enter FLIP (non-opt wk.hidden true -> false while at bottom):
+  //      captures visible rows before showing wk, snapToBottom, then GPU FLIPs visible rows + #super-working children
+  const entries19e = [...entries19d2, mkEntry(433, "collie", "已完成。"), mkEntry(434, "user", "再帮我检查一下")];
+  M.setSup({ router: { status: "idle", alive: true }, entries: entries19e, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ immediate: true, noEnterAnim: true });
+  assert.equal(wkEl.hidden, true, "19e: starts with #super-working hidden");
+  const row434 = superThread.querySelector('.msg[data-id="e434"]').closest(".mine");
+  const flipLog434 = [];
+  hookFlipLog(row434, flipLog434);
+  scroller.scrollHeight = 6600;
+  scroller.clientHeight = 700;
+  scroller.scrollTop = 5900;
+  const origWkHiddenDesc = Object.getOwnPropertyDescriptor(wkEl, "hidden");
+  let _wkHid = wkEl.hidden;
+  Object.defineProperty(wkEl, "hidden", {
+    configurable: true,
+    get() { return _wkHid; },
+    set(v) {
+      const next = !!v;
+      if (next !== _wkHid) {
+        _wkHid = next;
+        scroller.scrollHeight += next ? -50 : 50;
+      }
+    },
+  });
+  mockRectOverride = (node) => {
+    if (node === scroller) return { top: 56, bottom: 756, left: 0, right: 900, width: 900, height: 700 };
+    if (node === wkEl) return { top: 706, bottom: 756, left: 0, right: 900, width: 900, height: 50 };
+    const topOff = 5900 - scroller.scrollTop; // 0 before wk mounts; -50 after snapToBottom
+    if (node === row434) return { top: 640 + topOff, bottom: 690 + topOff, left: 0, right: 900, width: 900, height: 50 };
+    return { top: -400, bottom: -360, left: 0, right: 900, width: 900, height: 40 };
+  };
+  M.setSup({ router: { status: "working", alive: true, turn_kind: "chat" }, entries: entries19e, workers: [], pending: [], pinned: [], earlier: true });
+  M.renderSuper({ busyTimer: true });
+  assert.equal(wkEl.hidden, false, "19e: #super-working shown on busyTimer");
+  assert.equal(row434.dataset.cmFlip, "1", "19e: visible row marked active for general #super-working enter FLIP");
+  assert.ok(
+    flipLog434.some((x) => x.val === "translate3d(0, 50.00px, 0)" && x.tr === "none")
+      && flipLog434.some((x) => x.val === "translate3d(0, 0, 0)" && x.tr === "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"),
+    "19e: general #super-working enter FLIP must smoothly glide visible row up +50px -> 0",
+  );
+  assert.equal(wkEl.dataset.cmFlip, "1", "19e: #super-working marked active during enter FLIP");
+  assert.equal(wkEl.style.overflow, "clip", "19e: #super-working clips inner children during upward FLIP");
+  const wkAv = wkEl.querySelector(".avatar");
+  const wkWrap = wkEl.querySelector(".wk-wrap");
+  assert.equal(wkAv.dataset.cmFlip, "1", "19e: #super-working .avatar flips in lockstep");
+  assert.equal(wkWrap.dataset.cmFlip, "1", "19e: #super-working .wk-wrap flips in lockstep");
+  assert.equal(wkAv.style.transform, "translate3d(0, 0, 0)", "19e: #super-working .avatar plays to translate3d(0, 0, 0)");
+  row434.dispatch("transitionend", { target: row434, propertyName: "transform" });
+  wkAv.dispatch("transitionend", { target: wkAv, propertyName: "transform" });
+  wkWrap.dispatch("transitionend", { target: wkWrap, propertyName: "transform" });
+  assert.equal(row434.dataset.cmFlip, undefined, "19e: transitionend cleans row434 data-cm-flip");
+  assert.equal(wkEl.dataset.cmFlip, undefined, "19e: transitionend cleans #super-working data-cm-flip once children finish");
+  assert.equal(wkEl.style.overflow, "", "19e: transitionend cleans #super-working overflow clip");
+  assert.equal(wkAv.style.willChange, "", "19e: transitionend cleans .avatar will-change");
+  if (origWkHiddenDesc) Object.defineProperty(wkEl, "hidden", origWkHiddenDesc);
+  if (origSTDesc) Object.defineProperty(scroller, "scrollTop", origSTDesc);
+  mockRectOverride = null;
+
   console.log("OK: all chat motion contracts & runtime tests passed");
   process.exit(0);
 })().catch((err) => {
@@ -1146,8 +1410,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("chat motion test failed: %v\n%s", err, string(out))
 	}

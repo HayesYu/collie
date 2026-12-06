@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,9 +15,7 @@ import (
 //  3. Failed close API responses leave localState/sidebar intact for retry.
 func TestSessionCloseAndIdleHerdContract(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	readRepo := func(rel string) string {
 		b, err := readWebBundleFile(filepath.Join(root, rel))
@@ -170,6 +167,8 @@ function makeEl(id = "", tagName = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -502,9 +501,7 @@ async function flush() {
   process.exit(1);
 });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("session close & idle herd VM contract failed: %v\n%s", err, string(out))
 	}

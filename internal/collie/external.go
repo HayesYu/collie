@@ -601,19 +601,7 @@ func (s *Server) filterCollieOwnedExternal(list []*External) []*External {
 	if len(list) == 0 || s == nil {
 		return list
 	}
-	type sessKey struct{ machine, session string }
-	owned := map[sessKey]bool{}
-	workerNames := map[string]bool{}
-	if s.sup != nil {
-		s.sup.mu.Lock()
-		for name, w := range s.sup.st.Workers {
-			workerNames[name] = true
-			if w != nil && w.Session != "" {
-				owned[sessKey{w.Machine, w.Session}] = true
-			}
-		}
-		s.sup.mu.Unlock()
-	}
+	workerNames, owned := s.sup.ownedWorkerSessions()
 	history.Lock()
 	s.loadHistory()
 	for _, h := range history.list {
@@ -621,7 +609,7 @@ func (s *Server) filterCollieOwnedExternal(list []*External) []*External {
 			continue
 		}
 		if h.Name == routerName || h.CreatedBy != "" || workerNames[h.Name] {
-			owned[sessKey{h.Machine, h.Session}] = true
+			owned[workerMachineSessionKey{machine: h.Machine, session: h.Session}] = true
 		}
 	}
 	history.Unlock()
@@ -630,7 +618,7 @@ func (s *Server) filterCollieOwnedExternal(list []*External) []*External {
 		if e == nil {
 			continue
 		}
-		if e.Session != "" && owned[sessKey{e.Machine, e.Session}] {
+		if e.Session != "" && owned[workerMachineSessionKey{machine: e.Machine, session: e.Session}] {
 			continue
 		}
 		if collieSession(e.Title) {

@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -410,10 +409,7 @@ func TestSuperEarlierAnchorWindowAndAfterPagination(t *testing.T) {
 
 func TestChatWindowBottomAutoTrimAndTopicsCompatJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -465,8 +461,11 @@ function createHarness(label, appSrc, opts = {}) {
       this.attrs = new Map();
       this.listeners = new Map();
       this.children = [];
-      this.parentNode = null;
-      this.parentElement = null;
+      Object.defineProperties(this, {
+        parentNode: { value: null, writable: true, enumerable: false, configurable: true },
+        parentElement: { value: null, writable: true, enumerable: false, configurable: true },
+        [Symbol.for("nodejs.util.inspect.custom")]: { value: () => "<MiniNode " + (this.tagName || "") + (this.id ? "#" + this.id : "") + ">", enumerable: false, configurable: true },
+      });
       this.hidden = false;
       this.disabled = false;
       this.open = false;
@@ -1238,8 +1237,7 @@ for (const [name, css] of cssTargets) {
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("chat window trim & topics compat JS test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

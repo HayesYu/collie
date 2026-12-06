@@ -146,7 +146,7 @@ func (s *Server) peerCard(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or oversized JSON body"})
 		return
 	}
-	resp, code := s.sup.peers.HandleCard(p, card)
+	resp, code := s.sup.peerManager().HandleCard(p, card)
 	writeJSON(w, code, resp)
 }
 
@@ -157,10 +157,13 @@ func (s *Server) peerCard(w http.ResponseWriter, r *http.Request) {
 // is intentionally local-only for this restrained edition; the pals wire
 // carries the avatar field per #t17085.
 func (s *Server) broadcastIdentityToPals(_ string, avatar string) {
-	if s == nil || s.sup == nil || s.sup.peers == nil {
+	if s == nil {
 		return
 	}
-	pm := s.sup.peers
+	pm := s.sup.peerManager()
+	if pm == nil {
+		return
+	}
 	peers, err := pm.ListPeers()
 	if err != nil {
 		log.Printf("identity broadcast: list peers: %v", err)

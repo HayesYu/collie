@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,10 +24,7 @@ import (
 //     (returning null from DOM queries).
 func TestWebNotebookTabRowOverlapContracts(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -186,6 +182,8 @@ function runSuite(label, src) {
       showModal() { el.open = true; }, close() { el.open = false; },
       getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 248, width: 248, height: 40 }; },
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -398,8 +396,7 @@ runSuite("web/app.js", appSrc);
 runSuite("docs/demo/app.js", demoAppSrc);
 `
 
-	cmd := exec.Command(nodeBin, "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("notebook tab row overlap contracts failed:\n%s\n%v", strings.TrimSpace(string(out)), err)
 	}

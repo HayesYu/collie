@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,10 +8,7 @@ import (
 
 func TestWebTermUXIssue10JS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -587,8 +583,7 @@ vm.runInContext(appSrc.replace(marker, hook + "\n" + marker), ctx);
 })().catch((err) => { console.error(err); process.exit(1); });
 `
 
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("node test failed: %v\n%s", err, string(out))
 	}

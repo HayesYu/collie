@@ -1,5 +1,5 @@
 .notes-scrim {
-  display: none; position: fixed; inset: 0; z-index: 44;
+  display: none; position: fixed; inset: 0; z-index: var(--z-drawer-scrim);
   background: rgba(10, 10, 12, .32);
   opacity: 0; pointer-events: none;
   transition: opacity 260ms cubic-bezier(.24, .82, .30, 1);
@@ -20,7 +20,7 @@
   right: var(--notes-right, 24px);
   width: var(--notes-w);
   max-height: min(62vh, 520px);
-  z-index: 16;
+  z-index: var(--z-notes-card);
   contain: layout style paint;
   display: flex; flex-direction: column;
   border-radius: 14px;
@@ -52,11 +52,13 @@
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: 5px 13px 11px;
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   opacity: 1; transform: translate3d(0, 0, 0);
 }
-.np-body:hover { scrollbar-color: var(--scroll-thumb) transparent; }
+@supports not (scrollbar-width: none) {
+  .np-body::-webkit-scrollbar { display: none; width: 0; height: 0; }
+}
 .notepane.is-hidden .np-body { opacity: 0; transform: translate3d(0, -2px, 0); }
 @media (prefers-reduced-motion: no-preference) {
   /* Pure GPU compositor transitions (transform / opacity / clip-path only, 0 per-frame layout reflow) */
@@ -179,7 +181,6 @@
   opacity: 1;
   box-shadow: none;
 }
-.np-tab-dot[hidden] { display: none !important; }
 
 /* Zero-reflow fold slots (instant grid track switch + GPU opacity/transform reveal) */
 .np-fold {
@@ -277,7 +278,6 @@
   transition: opacity 150ms ease, transform 180ms var(--ease-out-expo), background .12s, color .12s;
 }
 .np-more-pill:hover { background: var(--bg-3); color: var(--fg); }
-.np-more-pill[hidden] { display: none !important; }
 .notepane.is-expanded .np-more-pill { opacity: 0; transform: scale(.86); pointer-events: none; }
 .np-sec-acts > .np-more-pill { max-inline-size: 96px; overflow: hidden; }
 .notepane.is-expanded .np-sec-acts > .np-more-pill { max-inline-size: 0; padding-inline: 0; }
@@ -421,7 +421,6 @@
 .np-plan-row.is-ready .np-plan-cue,
 .np-plan-row.is-confirm .np-plan-cue { color: var(--attn); font-weight: 500; }
 .np-plan-tree { min-width: 0; }
-.np-plan-tree[hidden] { display: none !important; }
 .np-okr-groups { display: flex; flex-direction: column; min-width: 0; }
 .np-okr-group { min-width: 0; }
 .np-okr-group + .np-okr-group { margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--line); }
@@ -446,7 +445,6 @@
   padding: 6px 0 1px; margin-top: 5px; border-top: 1px solid var(--line);
   font-size: 10.5px; line-height: 1.35; color: var(--fg-3);
 }
-.np-plan-foot[hidden] { display: none !important; }
 .np-plan-src-link {
   border: 0; border-radius: 4px; padding: 1px 2px; margin: -1px -2px;
   background: transparent; font: 400 10.5px/1.35 var(--mono); color: var(--fg-3);
@@ -539,7 +537,6 @@
   .app.side-collapsed:not(.is-side-closing) #v-collie :is(#super-thread, #super-working, #super-composer) {
     --side-w: 54px;
   }
-  #v-collie.has-notes #crew { margin-right: calc(var(--notes-right) + var(--notes-w) + 16px); }
   #v-collie.has-notes .thread,
   #v-collie.has-notes .working-row,
   #v-collie.has-notes .composer {
@@ -564,7 +561,7 @@
     border: 1px solid var(--np-border);
     border-top: 0;
     pointer-events: none;
-    z-index: 20;
+    z-index: var(--z-menu);
     transform: translate3d(0, var(--np-cap-y, 0px), 0);
     will-change: transform;
   }
@@ -600,14 +597,14 @@
   #v-collie.has-notes:not(.is-parked),
   #v-collie.is-notes-closing:not(.is-parked) {
     contain: style;
-    z-index: 44;
+    z-index: var(--z-drawer-scrim);
   }
   .notes-scrim { display: block; }
   #v-collie.has-notes .notes-scrim { opacity: 1; pointer-events: auto; }
   .notepane,
   .notepane:not(.is-hidden),
   .notepane.is-expanded {
-    position: fixed; top: 0; left: auto; right: 0; bottom: 0; z-index: 48;
+    position: fixed; top: 0; left: auto; right: 0; bottom: 0; z-index: var(--z-drawer);
     width: min(460px, 92vw); max-width: 92vw; max-height: none;
     border-radius: 0; border: 0; border-left: 1px solid var(--line);
     background: var(--bg); box-shadow: var(--shadow-lg);
@@ -718,7 +715,7 @@
   .notepane,
   .notepane:not(.is-hidden),
   .notepane.is-expanded {
-    position: fixed; top: auto; left: 0; right: 0; bottom: 0; z-index: 50;
+    position: fixed; top: auto; left: 0; right: 0; bottom: 0; z-index: var(--z-sheet);
     width: 100%; max-width: 100%; max-height: none;
     height: min(calc(var(--vh) * 0.92), calc(var(--vh) - max(36px, env(safe-area-inset-top) + 10px)));
     border: 0; border-top: 1px solid var(--line-2); border-radius: 20px 20px 0 0;

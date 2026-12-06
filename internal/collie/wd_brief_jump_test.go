@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWorkerDrawerBriefNoUnexpectedJump(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -30,7 +27,7 @@ for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppS
   assert.ok(src.includes("function migrateTlStateOnPrepend("), name + " must define migrateTlStateOnPrepend");
   assert.ok(src.includes("function isExplicitTaskBriefText("), name + " must define isExplicitTaskBriefText");
   assert.ok(src.includes("function findNodeByStepAnchor("), name + " must define findNodeByStepAnchor");
-  assert.ok(src.includes("function syncWdSummaryBar(") && src.includes("wdMpSummary"), name + " must keep top #wd-summary hidden and render summary in #wd-mp-summary");
+  assert.ok(src.includes("function syncWdSummaryBar(") && !src.includes("wdMpSummary"), name + " must keep top #wd-summary hidden and omit redundant #wd-mp-summary from slimmed More menu");
 }
 
 function createHarness({ width = 1194, height = 834, coarse = true, hoverNone = true, reducedMotion = false } = {}) {
@@ -309,6 +306,8 @@ function createHarness({ width = 1194, height = 834, coarse = true, hoverNone = 
     };
     el.classList = makeClassList(el);
     if (tagName === "TEMPLATE") el.content = makeEl("tpl-content", "FRAGMENT");
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -805,9 +804,7 @@ const taskGoalText = [
   console.log("ALL_WD_BRIEF_JUMP_TESTS_OK");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("worker drawer brief jump regression test failed: %v\n%s", err, out)
 	}
@@ -816,9 +813,7 @@ const taskGoalText = [
 
 func TestWorkerDrawerLoadEarlierBriefAndAnchor(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -1133,6 +1128,8 @@ function createEarlierHarness() {
       focus() {}, blur() {}, scrollTo() {},
     };
     el.classList = makeClassList(el);
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -1489,9 +1486,7 @@ function mkSteps(from, to, tid, prefix) {
   console.log("ALL_WD_LOAD_EARLIER_BRIEF_TESTS_OK");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("worker drawer loadEarlier regression test failed: %v\n%s", err, out)
 	}

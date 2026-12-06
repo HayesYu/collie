@@ -44,7 +44,7 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 	args := sp.routerArgsLocked()
 	sp.setRouterRun([2]string{eff.RouterModel, effectiveEffort(kind, eff.RouterModel, eff.RouterEffort)})
 	sp.setRouterLaunch(routerLaunchOf(eff))
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 
 	go func() {
@@ -149,7 +149,7 @@ func (sp *Super) ensureRouterOpts(ctx context.Context, silent bool) {
 		if !silent {
 			sp.addEntryLocked("event", mainThread, "Collie 已唤醒（"+kind+"）", routerName, "info")
 		} else {
-			sp.changed()
+			sp.changedLocked()
 			log.Printf("router woken silently (%s, pane=%s)", kind, paneID)
 		}
 	}()
@@ -171,6 +171,14 @@ func (sp *Super) recordRouterCLIAuthLocked(kind, detail string) {
 	if len(sp.routerTurnTriggers) > 0 {
 		sp.recordBlockedTriggersLocked(sp.routerTurnTriggers)
 	}
+	var authFailedIDs []string
+	authFailedIDs = append(authFailedIDs, sp.routerTurnTriggers...)
+	for _, ack := range sp.routerPendingAck {
+		authFailedIDs = append(authFailedIDs, ack.triggerIDs...)
+	}
+	if len(authFailedIDs) > 0 {
+		sp.settleRunningTimerTriggersLocked(authFailedIDs, timerRunStatusFailed, firstLine(detail), sp.now())
+	}
 	sp.resetRouterTurnStateLocked()
 	sp.routerLastPrompts = nil
 	delete(sp.authWallPending, routerName)
@@ -187,7 +195,7 @@ func (sp *Super) recordRouterCLIAuthLocked(kind, detail string) {
 		sp.addEntryLocked("event", mainThread, text, routerName, "error")
 		return
 	}
-	sp.changed()
+	sp.changedLocked()
 }
 
 // handleRouterAuthWall stops a live router pane that is sitting on an
@@ -216,10 +224,15 @@ func (sp *Super) resetRouterTurnStateLocked() {
 	sp.routerAskedChat = false
 	sp.routerTurnTriggers = nil
 	sp.routerTurnDeliverAfter = nil
+	sp.routerRestoredTurn = nil
+	sp.routerTurnPane = ""
+	sp.routerTurnSession = ""
+	sp.routerTurnPreUserCnt = 0
 	sp.routerPendingAck = nil
 	sp.routerNudged = false
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
+	sp.clearActiveTurnCheckpointLocked()
 	sp.routerWorkingSince = time.Time{}
 	sp.routerWorkingPane = ""
 	sp.routerIdleScreen = screenMark{}
@@ -736,16 +749,43 @@ func (sp *Super) restartRouter(ctx context.Context, silent bool) error {
 	}
 	sp.closeRouterWorkspaces(ctx, routerPane)
 	sp.mu.Lock()
+	blocked := slices.Clone(sp.routerBlockedTriggersLocked())
+	blockedSet := make(map[string]bool, len(blocked))
+	for _, bid := range blocked {
+		blockedSet[bid] = true
+	}
+	var interruptedIDs []string
+	if !sp.routerAskedAt.IsZero() || sp.routerRetrying || len(sp.routerPendingAck) > 0 {
+		for _, id := range sp.routerTurnTriggers {
+			if id != "" && !blockedSet[id] {
+				interruptedIDs = append(interruptedIDs, id)
+			}
+		}
+		for _, ack := range sp.routerPendingAck {
+			for _, id := range ack.triggerIDs {
+				if id != "" && !blockedSet[id] {
+					interruptedIDs = append(interruptedIDs, id)
+				}
+			}
+		}
+	}
+	interruptedAsked := sp.routerAskedAt
+	interruptedDA := cloneDeliverAfter(sp.routerTurnDeliverAfter)
 	sp.resetRouterTurnStateLocked()
 	sp.resetRouterBaselineLocked(true)
 	sp.routerLaunchAt = time.Time{}
 	sp.routerErr = nil
 	sp.routerWindowProbe = nil
-	if blocked := slices.Clone(sp.routerBlockedTriggersLocked()); len(blocked) > 0 {
+	if len(blocked) > 0 {
 		sp.requeueTriggersForRouterLocked(blocked)
 		sp.clearBlockedTriggersLocked()
 	}
-	sp.changed()
+	if len(interruptedIDs) > 0 {
+		now := sp.now()
+		sp.markMissedChatTriggersLocked(interruptedIDs, interruptedAsked, interruptedDA, "interrupted", now)
+		sp.settleRunningTimerTriggersLocked(interruptedIDs, timerRunStatusFailed, "", now)
+	}
+	sp.changedLocked()
 	sp.mu.Unlock()
 	sp.ensureRouterOpts(ctx, silent)
 	return nil
@@ -1168,34 +1208,60 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	}
 	wasChat := sp.routerAskedChat
 	turnTriggers := append([]string(nil), sp.routerTurnTriggers...)
-	var deliverAfter map[string]int64
-	if len(sp.routerTurnDeliverAfter) > 0 {
-		deliverAfter = make(map[string]int64, len(sp.routerTurnDeliverAfter))
-		for k, v := range sp.routerTurnDeliverAfter {
-			deliverAfter[k] = v
-		}
-	}
+	deliverAfter := cloneDeliverAfter(sp.routerTurnDeliverAfter)
+	restoredTurn := sp.routerRestoredTurn
+	routerDir := sp.routerDir()
+	effKind := sp.effectiveRouterSettingsLocked().RouterKind
+	turnSession := sp.routerTurnSession
+	_, unansweredChat := sp.classifyChatTriggersLocked(turnTriggers, asked, deliverAfter)
+	unansweredIDs := triggerIDSlice(unansweredChat)
+	hadAnyReply := sp.hasCollieReplySinceLocked(asked)
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
-	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
-		e := sp.st.Entries[i]
-		if e.At.Before(asked) {
-			break
-		}
-		if e.Role == "collie" && len(e.SwitchOptions) == 0 {
-			sp.routerRetries = 0
-			sp.cancelRouterRetryLocked()
-			sp.routerErr = nil // a real reply means the router recovered
-			sp.routerIdleSince = sp.now()
-			sp.clearBlockedTriggersLocked()
-			sp.mu.Unlock()
-			return
-		}
+	sp.routerRestoredTurn = nil
+	if hadAnyReply && len(unansweredIDs) == 0 {
+		now := sp.now()
+		sp.settleRunningTimerTriggersLocked(turnTriggers, timerRunStatusSilent, "", now)
+		sp.routerRetries = 0
+		sp.cancelRouterRetryLocked()
+		sp.routerErr = nil // a real reply means the router recovered
+		sp.routerIdleSince = now
+		sp.routerTurnTriggers = nil
+		sp.routerTurnDeliverAfter = nil
+		sp.routerTurnPane = ""
+		sp.routerTurnSession = ""
+		sp.routerTurnPreUserCnt = 0
+		sp.clearBlockedTriggersLocked()
+		sp.clearActiveTurnCheckpointLocked()
+		sp.mu.Unlock()
+		return
+	}
+	if hadAnyReply && len(unansweredIDs) > 0 {
+		sp.routerTurnTriggers = append([]string(nil), unansweredIDs...)
+		sp.saveActiveTurnCheckpointLocked()
 	}
 	sp.mu.Unlock()
 
 	rr, err := sp.s.herdr.Read(ctx, pane, "recent_unwrapped", "text", 60)
 	if err != nil {
+		if isHerdrNotFoundErr(err) || restoredTurn != nil {
+			reason := "interrupted"
+			if restoredTurn != nil {
+				reason = "restart"
+			}
+			sp.mu.Lock()
+			if sp.routerAskedAt.IsZero() {
+				now := sp.now()
+				if len(unansweredIDs) > 0 {
+					sp.markMissedChatTriggersLocked(unansweredIDs, asked, deliverAfter, reason, now)
+				}
+				sp.settleRunningTimerTriggersLocked(turnTriggers, timerRunStatusFailed, "", now)
+				sp.routerTurnTriggers = nil
+				sp.routerTurnDeliverAfter = nil
+				sp.clearActiveTurnCheckpointLocked()
+			}
+			sp.mu.Unlock()
+		}
 		return
 	}
 	if wall, ok := detectCLIAuthWallEx(rr.Text, sp.routerAuthDetectOptions()); ok {
@@ -1222,7 +1288,8 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 				sp.routerRetries++
 				wait := waits[n]
 				log.Printf("router %s error (%d/%d), retrying silently in %s: %s", class.logLabel(), sp.routerRetries, len(waits), wait, msg)
-				sp.scheduleRouterRetryLocked(wait, wasChat)
+				retryChat := len(unansweredIDs) > 0 || (wasChat && len(turnTriggers) == 0)
+				sp.scheduleRouterRetryLocked(wait, retryChat)
 				sp.mu.Unlock()
 				return
 			}
@@ -1234,22 +1301,59 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		sp.routerRetries = 0
 		sp.cancelRouterRetryLocked()
 		log.Printf("router %s error surfaced (retries=%d): %s", class.logLabel(), attempts, msg)
-		if (class == routerErrRegionTransient || isRegionRestrictedError(msg)) && len(sp.routerTurnTriggers) > 0 {
+		classifiedErr := classifyRouterError(sp.effectiveRouterSettingsLocked().RouterKind, msg, attempts)
+		isRegion := class == routerErrRegionTransient || isRegionRestrictedError(msg)
+		if isRegion && len(sp.routerTurnTriggers) > 0 {
 			sp.recordBlockedTriggersLocked(sp.routerTurnTriggers)
 		}
+		if classifiedErr != nil && classifiedErr.Code == "auth" && len(sp.routerTurnTriggers) > 0 {
+			sp.recordBlockedTriggersLocked(sp.routerTurnTriggers)
+		} else if len(unansweredIDs) > 0 {
+			missReason := "error"
+			if isRegion {
+				missReason = "region"
+			}
+			sp.markMissedChatTriggersLocked(unansweredIDs, asked, deliverAfter, missReason, sp.now())
+		}
+		failedTimerIDs := make([]string, 0, len(turnTriggers)+len(sp.routerTurnTriggers))
+		failedTimerIDs = append(failedTimerIDs, turnTriggers...)
+		failedTimerIDs = append(failedTimerIDs, sp.routerTurnTriggers...)
+		sp.settleRunningTimerTriggersLocked(failedTimerIDs, timerRunStatusFailed, firstLine(msg), sp.now())
+		sp.routerTurnTriggers = nil
+		sp.routerTurnDeliverAfter = nil
+		sp.routerTurnPane = ""
+		sp.routerTurnSession = ""
+		sp.routerTurnPreUserCnt = 0
+		sp.clearActiveTurnCheckpointLocked()
 		text := formatRouterErrorNotice(msg, class, attempts)
 		for i := len(sp.st.Entries) - 1; i >= 0 && i >= len(sp.st.Entries)-6; i-- {
 			if e := sp.st.Entries[i]; e.Role == "event" && e.Ref == routerName && e.Tone == "error" && e.Text == text && time.Since(e.At) < 10*time.Minute {
-				sp.routerErr = classifyRouterError(sp.effectiveRouterSettingsLocked().RouterKind, msg, attempts)
-				sp.changed()
+				sp.routerErr = classifiedErr
+				sp.changedLocked()
 				sp.mu.Unlock()
 				return // same failure again; one notice is enough
 			}
 		}
 		sp.addEntryLocked("event", mainThread, text, routerName, "error")
-		sp.routerErr = classifyRouterError(sp.effectiveRouterSettingsLocked().RouterKind, msg, attempts)
+		sp.routerErr = classifiedErr
 		sp.mu.Unlock()
 		return
+	}
+	restoredDropped := false
+	if restoredTurn != nil && len(unansweredIDs) > 0 {
+		snap := sp.readRouterTranscriptSnap(sp.s, effKind, turnSession, pane, routerDir)
+		consumed := false
+		if snap.hasTranscript {
+			for _, u := range snap.recentUsers {
+				if userMsgMatchesAnyTrigger(u.text, unansweredIDs) {
+					consumed = true
+					break
+				}
+			}
+		}
+		if !consumed {
+			restoredDropped = true
+		}
 	}
 	sp.mu.Lock()
 	now := sp.now()
@@ -1258,16 +1362,37 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	sp.routerErr = nil
 	sp.routerIdleSince = now
 	sp.clearBlockedTriggersLocked()
-	if sp.routerAskedAt.IsZero() && !sp.hasCollieReplySinceLocked(asked) {
-		ackEntries := sp.markSilentAckTriggersLocked(turnTriggers, asked, deliverAfter)
-		if len(ackEntries) > 0 || (wasChat && len(turnTriggers) == 0) {
-			sp.routerSilentAckSeq++
-			sp.routerSilentAck = &routerSilentAckState{
-				Seq:     sp.routerSilentAckSeq,
-				Entries: ackEntries,
-				At:      now,
+	if sp.routerAskedAt.IsZero() {
+		sp.routerTurnTriggers = nil
+		sp.routerTurnDeliverAfter = nil
+		sp.routerTurnPane = ""
+		sp.routerTurnSession = ""
+		sp.routerTurnPreUserCnt = 0
+		sp.clearActiveTurnCheckpointLocked()
+		if restoredDropped {
+			sp.markMissedChatTriggersLocked(unansweredIDs, asked, deliverAfter, "restart", now)
+			sp.settleRunningTimerTriggersLocked(turnTriggers, timerRunStatusFailed, "", now)
+		} else {
+			sp.settleRunningTimerTriggersLocked(turnTriggers, timerRunStatusSilent, "", now)
+			checkIDs := unansweredIDs
+			if len(checkIDs) == 0 && len(turnTriggers) > 0 {
+				checkIDs = turnTriggers
 			}
-			sp.changed()
+			ackEntries := sp.markSilentAckTriggersLocked(checkIDs, asked, deliverAfter)
+			if len(ackEntries) > 0 {
+				for _, eid := range ackEntries {
+					sp.clearMissedEntryLocked(eid)
+				}
+			}
+			if len(ackEntries) > 0 || (wasChat && len(turnTriggers) == 0 && !sp.hasCollieReplySinceLocked(asked)) {
+				sp.routerSilentAckSeq++
+				sp.routerSilentAck = &routerSilentAckState{
+					Seq:     sp.routerSilentAckSeq,
+					Entries: ackEntries,
+					At:      now,
+				}
+				sp.changedLocked()
+			}
 		}
 	}
 	sp.mu.Unlock()
@@ -1330,7 +1455,7 @@ var (
 		`overloaded(?:_error)?\b|service[\s_-]+unavailable|\btemporarily\s+unavailable\b|bad[\s_-]+gateway|gateway[\s_-]+timeout|internal\s+server\s+error|` +
 		`connection\s+reset(?:\s+by\s+peer)?|\beconnreset\b|connection\s+refused|dial\s+tcp|no\s+such\s+host|network\s+is\s+unreachable|` +
 		`broken\s+pipe|unexpected\s+eof|tls\s+handshake\s+timeout|deadline[_\s]+exceeded|request\s+timed?\s*out|\btimed?\s*out\b|` +
-		`upstream\s+stream\s+error|stream\s+error|` +
+		`upstream\s+stream\s+error|stream\s+error|server\s+error\s+mid-response|the\s+response\s+above\s+may\s+be\s+incomplete|api\s+error:\s*server\s+error\b|` +
 		`请求频率过高|触发限流|频率限制|网络连接|连接超时` +
 		`)`)
 
@@ -1528,6 +1653,16 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 		if sp.routerRetryGen == gen {
 			sp.routerRetrying = false
 			sp.routerRetryWasChat = false
+			if sp.routerAskedAt.IsZero() && len(sp.routerTurnTriggers) > 0 {
+				ids := append([]string(nil), sp.routerTurnTriggers...)
+				da := cloneDeliverAfter(sp.routerTurnDeliverAfter)
+				sp.routerTurnTriggers = nil
+				sp.routerTurnDeliverAfter = nil
+				sp.clearActiveTurnCheckpointLocked()
+				now := sp.now()
+				sp.markMissedChatTriggersLocked(ids, time.Time{}, da, "error", now)
+				sp.settleRunningTimerTriggersLocked(ids, timerRunStatusFailed, "", now)
+			}
 			sp.broadcastSSELocked()
 		}
 		sp.mu.Unlock()
@@ -1541,6 +1676,16 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 		if sp.routerRetryGen == gen {
 			sp.routerRetrying = false
 			sp.routerRetryWasChat = false
+			if sp.routerAskedAt.IsZero() && len(sp.routerTurnTriggers) > 0 {
+				ids := append([]string(nil), sp.routerTurnTriggers...)
+				da := cloneDeliverAfter(sp.routerTurnDeliverAfter)
+				sp.routerTurnTriggers = nil
+				sp.routerTurnDeliverAfter = nil
+				sp.clearActiveTurnCheckpointLocked()
+				now := sp.now()
+				sp.markMissedChatTriggersLocked(ids, time.Time{}, da, "error", now)
+				sp.settleRunningTimerTriggersLocked(ids, timerRunStatusFailed, "", now)
+			}
 			sp.broadcastSSELocked()
 		}
 		sp.mu.Unlock()
@@ -2479,6 +2624,7 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		return false
 	}
 	requeued := sp.requeueTriggersForRouterLocked(due.triggerIDs)
+	sp.settleRunningTimerTriggersLocked(due.triggerIDs, timerRunStatusFailed, "", now)
 	if len(due.triggerIDs) > 0 && len(sp.routerTurnTriggers) > 0 {
 		dropSet := map[string]bool{}
 		for _, id := range due.triggerIDs {
@@ -2498,6 +2644,10 @@ func (sp *Super) verifyRouterPendingAck(ctx context.Context, live map[string]liv
 		sp.routerAskedChat = false
 		sp.routerTurnTriggers = nil
 		sp.routerTurnDeliverAfter = nil
+		sp.routerTurnPane = ""
+		sp.routerTurnSession = ""
+		sp.routerTurnPreUserCnt = 0
+		sp.clearActiveTurnCheckpointLocked()
 	}
 	log.Printf("router delivery requeued: triggers=%v requeued=%d pane=%s mid_turn=%v attempts=%d elapsed=%s",
 		due.triggerIDs, requeued, checkPane, due.wasMidTurn, due.attempts, now.Sub(due.deliveredAt).Round(time.Millisecond))

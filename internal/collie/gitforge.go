@@ -740,22 +740,7 @@ func (g *GitForgeAdapter) PostComment(ctx context.Context, target ForgeCommentTa
 }
 
 func (g *GitForgeAdapter) activeSubscribers(thread string) []string {
-	if g.sp == nil || thread == "" {
-		return nil
-	}
-	g.sp.mu.Lock()
-	defer g.sp.mu.Unlock()
-	th := g.sp.st.Threads[thread]
-	if th == nil || len(th.Subscribers) == 0 {
-		return nil
-	}
-	var active []string
-	for _, sub := range th.Subscribers {
-		if w := g.sp.st.Workers[sub]; w != nil && !w.Ended {
-			active = append(active, sub)
-		}
-	}
-	return active
+	return g.sp.activeThreadSubscribers(thread)
 }
 
 func (g *GitForgeAdapter) toSampleEvent(fc ForgeConfig, it ForgeItem) SampleEvent {

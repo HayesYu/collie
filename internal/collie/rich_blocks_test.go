@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,10 +8,7 @@ import (
 
 func TestRichExpressionBlocksAndInlineMicroSyntax(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping JS rich expression tests")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const assert = require("node:assert/strict");
@@ -313,8 +309,7 @@ const bt4 = bt.repeat(4);
 
 console.log("ALL_RICH_BLOCKS_TESTS_PASSED");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("rich blocks JS test failed: %v\n%s", err, string(out))
 	}

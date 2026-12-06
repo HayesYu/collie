@@ -691,7 +691,7 @@ func (sp *Super) maybeRotateIdleColdRouter(ctx context.Context, live map[string]
 	sp.mu.Lock()
 	sp.routerUsage = ctxUsage{}
 	sp.routerIdleSince = time.Time{}
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 	log.Printf("router idle cold-cache rotate: kind=%s idle=%s ttl=%s declared=%s cache_ttl=%s used=%d baseline=%d floor=%d min=%d (%d%%) session=%s ref=%s", kind, idleDur.Round(time.Second), policy.ttl, declaredTTL, u.CacheTTL, u.Used, baseline, policy.minTokens, effectiveMin, u.Pct(), sess, ref)
 	return true

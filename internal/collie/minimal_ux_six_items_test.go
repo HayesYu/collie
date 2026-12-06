@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -195,9 +194,7 @@ func TestSeamlessModelSwitchAutoHandover(t *testing.T) {
 // bug fix #t30682 across web/, docs/demo/, and runtime VM behavior.
 func TestWebMinimalUXSixItemsAndHoverActionBarFix(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -225,10 +222,10 @@ for (const [name, html] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
   );
   assert.ok(!html.includes('id="collie-menu-btn"') && !html.includes('id="collie-menu"'), name + ": topbar overflow menu removed");
 
-  // Item 2: Automation has strictly 3 tabs; unified Settings has strictly 3 tabs
+  // Item 2: Automation has strictly 4 tabs (memory/timers/inbox/integrations); unified Settings has strictly 3 tabs
   const autoTabs = html.match(/<div class="tabs" id="auto-tabs">([\s\S]*?)<\/div>/);
   assert.ok(autoTabs, name + ": #auto-tabs must exist");
-  assert.deepEqual([...autoTabs[1].matchAll(/data-tab="([^"]+)"/g)].map((m) => m[1]), ["memory", "timers", "integrations"], name + ": #auto-tabs strictly memory/timers/integrations");
+  assert.deepEqual([...autoTabs[1].matchAll(/data-tab="([^"]+)"/g)].map((m) => m[1]), ["memory", "timers", "inbox", "integrations"], name + ": #auto-tabs strictly memory/timers/inbox/integrations");
   const prefsTabs = html.match(/<div class="tabs" id="prefs-tabs"[^>]*>([\s\S]*?)<\/div>/);
   assert.ok(prefsTabs, name + ": #prefs-tabs must exist");
   assert.deepEqual([...prefsTabs[1].matchAll(/data-prefs-tab="([^"]+)"/g)].map((m) => m[1]), ["collie", "notify", "appearance"], name + ": #prefs-tabs strictly collie/notify/appearance");
@@ -237,17 +234,18 @@ for (const [name, html] of [["web/index.html", htmlSrc], ["docs/demo/index.html"
   assert.ok(html.includes('id="np-tab-notes"') && html.includes('id="np-panel-tasks"') && html.includes('id="np-tasks-list"'), name + ": Notebook 进行中 (memory/tasks) must stay completely intact");
   assert.ok(!html.includes('id="crew"'), name + ": duplicate top #crew strip removed from HTML");
 
-  // Item 4: Worker drawer header compressed to 2 lines + ONLY More & Close (no mobile-only on #wd-more-btn)
+  // Item 4: Worker drawer header compressed to 2 lines + topbar linked topic + slimmed More & Close
   const wdHead = html.match(/<header class="wd-head sd-head">([\s\S]*?)<\/header>/);
   assert.ok(wdHead, name + ": .wd-head must exist");
   assert.ok(wdHead[1].includes('id="wd-title"') && wdHead[1].includes('id="wd-status"'), name + ": .wd-head keeps title + single status line");
+  assert.ok(wdHead[1].includes('id="wd-topic-btn"') && wdHead[1].includes('id="wd-topic-menu"'), name + ": .wd-head surfaces topbar linked-topic trigger & popover");
   assert.ok(wdHead[1].includes('id="wd-more-btn"') && !wdHead[1].includes('wd-more-btn mobile-only'), name + ": #wd-more-btn visible on both desktop and mobile");
   assert.ok(wdHead[1].includes('id="wd-close"'), name + ": .wd-head keeps #wd-close");
-  for (const dropped of ['id="wd-kind"', 'id="wd-role"', 'id="wd-meta-kind"', 'id="wd-model"', 'id="wd-cwd"', 'id="wd-thread-btn"', 'id="wd-interrupt"', 'id="wd-stop-session"', 'id="wd-popout"', 'id="wd-widen"', 'id="wd-summary"']) {
-    assert.ok(!html.includes(dropped), name + ": worker drawer header must drop " + dropped);
+  for (const dropped of ['id="wd-kind"', 'id="wd-role"', 'id="wd-meta-kind"', 'id="wd-model"', 'id="wd-cwd"', 'id="wd-thread-btn"', 'id="wd-interrupt"', 'id="wd-stop-session"', 'id="wd-popout"', 'id="wd-widen"', 'id="wd-summary"', 'id="wd-mp-tags"', 'id="wd-mp-meta"', 'id="wd-mp-summary"', 'id="wd-mp-interject"', 'id="wd-mp-thread"']) {
+    assert.ok(!html.includes(dropped), name + ": worker drawer header/menu must drop redundant " + dropped);
   }
-  for (const tucked of ['id="wd-mp-tags"', 'id="wd-mp-meta"', 'id="wd-mp-summary"', 'id="wd-mp-cwd"', 'id="wd-mp-interject"', 'id="wd-mp-thread"', 'id="wd-mp-screen"', 'id="wd-mp-log"', 'id="wd-mp-widen"', 'id="wd-mp-popout"', 'id="wd-mp-interrupt"', 'id="wd-mp-stop"']) {
-    assert.ok(html.includes(tucked), name + ": worker drawer More popover must include " + tucked);
+  for (const tucked of ['id="wd-mp-cwd"', 'id="wd-mp-screen"', 'id="wd-mp-log"', 'id="wd-mp-widen"', 'id="wd-mp-popout"', 'id="wd-mp-interrupt"', 'id="wd-mp-stop"']) {
+    assert.ok(html.includes(tucked), name + ": worker drawer slimmed More popover must include " + tucked);
   }
 
   // Item 5: Persistent amber model-switch top banners removed
@@ -265,19 +263,19 @@ for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   for (const guard of [":not(:hover)", ":not(:focus-within)", ":not(.has-claps)", ":not(.has-downvote)", ":not(.has-copy-open)", ":not(.in-active-thread)", ":not(:has(> .msg.show-time))"]) {
     assert.ok(cvLine.includes(guard), name + ": #t30682 content-visibility selector must exclude " + guard + " so .msg-acts is never paint-clipped on jumped older messages");
   }
-  assert.ok(css.includes("#crew { display: none !important; }"), name + ": #crew permanently hidden");
   assert.ok(css.includes(".chp-maint-fold"), name + ": popover secondary maintenance fold styled");
-  assert.ok(css.includes(".wd-mp-tags") && css.includes(".wd-status-txt"), name + ": worker drawer tags and single-line status styled");
+  assert.ok(css.includes(".wd-topic-btn") && css.includes(".wd-status-txt"), name + ": worker drawer topbar topic entry and single-line status styled");
 }
+assert.ok(!cssSrc.includes("#crew"), "web/app.css: deprecated #crew rules removed");
 assert.ok(demoAppSrc.includes("shouldRetireReadDoneWorker") && demoAppSrc.includes("INTERNAL_MAINT_EVENT"), "docs/demo/app.js synced");
 
-// Item 4: header second line is 状态 · 引擎 · 模型 and never repeats the footer live bar
+// Item 4: header second line is 状态 · [引擎图标] 模型 · 思考强度 and never repeats the footer live bar
 for (const [name, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
   const i0 = src.indexOf("function syncWdStatusLine");
   const i1 = src.indexOf("function syncWorkerDrawerMeta");
   assert.ok(i0 >= 0 && i1 > i0, name + ": syncWdStatusLine must exist");
   const fn = src.slice(i0, i1);
-  assert.ok(fn.includes("wdEngineShortLabel") && fn.includes("wdHeaderModel"), name + ": header second line must compose status · engine · model");
+  assert.ok(fn.includes("renderEngineModelBadge") && fn.includes("wdHeaderModel"), name + ": header second line must compose status · engine icon + model + effort");
   for (const banned of ["wdWorkingNoteTail", "wdWorkingNoteActive", "statusStepCur", "statusStepOnly", "formatSidebarTodo", "tokens"]) {
     assert.ok(!fn.includes(banned), name + ": header second line must not repeat footer live state (" + banned + ")");
   }
@@ -336,6 +334,8 @@ function makeEl(id = "", tagName = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect: () => ({ top: 10, bottom: 46, left: 10, right: 200, width: 190, height: 36 }),
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -510,14 +510,14 @@ T.syncWorkerTodoUI({
 });
 assert.equal(getEl("#wd-title").textContent, "正在跑的", "Item 4: drawer title shows Chinese label");
 const wdStatusTxt = () => getEl("#wd-status").innerHTML.replace(/<[^>]*>/g, "");
-assert.equal(wdStatusTxt(), "工作中 · Codex", "Item 4: second header line is status · engine (no own model name): " + getEl("#wd-status").innerHTML);
+assert.ok(getEl("#wd-status").innerHTML.includes('class="eng-ico"') && getEl("#wd-status").innerHTML.includes('title="Codex"'), "Item 4: second header line renders Codex monochrome SVG icon with hover title: " + getEl("#wd-status").innerHTML);
+assert.equal(getEl("#wd-status").title, "工作中 · Codex", "Item 4: header tooltip preserves full status & engine name");
 for (const banned of ["第 2/2 步", "跑全量验绿", "tokens"]) {
   assert.ok(!getEl("#wd-status").innerHTML.includes(banned), "Item 4: header must not repeat footer live state (" + banned + "): " + getEl("#wd-status").innerHTML);
 }
-assert.ok(getEl("#wd-mp-tags").innerHTML.toLowerCase().includes("codex") && getEl("#wd-mp-tags").innerHTML.includes("Collie 派出"), "Item 4: engine & role tags tucked inside #wd-more-menu: " + getEl("#wd-mp-tags").innerHTML);
 T.closeWorkerDrawer({ immediate: true });
 
-// Item 4: a worker with its own model name shows status · engine · model
+// Item 4: a worker with its own model name shows status · [engine icon] friendly model (tooltip keeps raw model id)
 T.setState({
   agents: [{ pane_id: "w1:p1", name: "wk-run", label: "正在跑的", kind: "claude", status: "working", is_agent: true, created_at: tNow, run: ["gemini-4-neon", ""] }],
   shells: [],
@@ -529,7 +529,8 @@ T.setSup({
   entries: [],
 });
 T.openWorkerDrawer({ worker: "wk-run", immediate: true });
-assert.equal(wdStatusTxt(), "工作中 · Claude · gemini-4-neon", "Item 4: second header line shows status · engine · model: " + getEl("#wd-status").innerHTML);
+assert.ok(getEl("#wd-status").innerHTML.includes('title="Claude"') && wdStatusTxt().includes("工作中") && wdStatusTxt().includes("Gemini 4 Neon"), "Item 4: second header line shows status · engine icon + friendly model: " + getEl("#wd-status").innerHTML);
+assert.equal(getEl("#wd-status").title, "工作中 · Claude · gemini-4-neon", "Item 4: header tooltip keeps full engine name and raw model ID");
 T.closeWorkerDrawer({ immediate: true });
 
 // Item 4: error status keeps a short error hint on the second line
@@ -539,15 +540,64 @@ T.setState({
   machines: [{ id: "", name: "hub", local: true, online: true }],
 });
 T.openWorkerDrawer({ worker: "wk-run", immediate: true });
-assert.equal(wdStatusTxt(), "出错 · API Error: 400 bad request · Codex", "Item 4: error keeps a short error hint: " + getEl("#wd-status").innerHTML);
-assert.ok(getEl("#wd-status").title.includes("second line detail"), "Item 4: full error stays in the tooltip: " + getEl("#wd-status").title);
+assert.ok(wdStatusTxt().includes("出错") && wdStatusTxt().includes("API Error: 400 bad request") && getEl("#wd-status").innerHTML.includes('title="Codex"'), "Item 4: error keeps a short error hint + engine icon: " + getEl("#wd-status").innerHTML);
+assert.ok(getEl("#wd-status").title.includes("second line detail") && getEl("#wd-status").title.includes("Codex"), "Item 4: full error & engine stay in the tooltip: " + getEl("#wd-status").title);
 T.closeWorkerDrawer({ immediate: true });
 
-console.log("ALL_MINIMAL_UX_SIX_ITEMS_AND_HOVER_FIX_CONTRACTS_OK");
+// Item 7: compatible CLI plugin workers (pane reports kind=claude, Collie worker
+// kind=minimax-claude, empty run) must keep their own engine label and query
+// their own model catalog — never borrow the plain Claude kind/default model.
+const modelCalls = [];
+const origFetch = ctx.fetch;
+ctx.fetch = async (url, opts) => {
+  modelCalls.push(String(url));
+  if (String(url).includes("/api/models")) {
+    return { ok: true, status: 200, json: async () => ({ kind: "minimax-claude", models: [{ id: "minimax-m1", label: "MiniMax M1" }], default: "minimax-m1" }) };
+  }
+  return origFetch(url, opts);
+};
+T.setState({
+  agents: [{ pane_id: "w9:p1", name: "wk-plugin", label: "插件引擎", kind: "claude", status: "working", is_agent: true, created_at: tNow, run: [] }],
+  shells: [],
+  machines: [{ id: "", name: "hub", local: true, online: true }],
+});
+T.setSup({
+  router: { status: "idle", alive: true },
+  workers: [{ name: "wk-plugin", label: "插件引擎", pane_id: "w9:p1", kind: "minimax-claude", status: "working", ended: false, created_at: tNow, run: [] }],
+  entries: [],
+});
+T.openWorkerDrawer({ worker: "wk-plugin", immediate: true });
+assert.ok(getEl("#wd-status").innerHTML.includes('title="Minimax-claude"') && getEl("#wd-status").title === "工作中 · Minimax-claude", "Item 7: header engine keeps the plugin worker kind, not the pane's claude kind: " + getEl("#wd-status").innerHTML);
+assert.ok(!getEl("#wd-status").title.includes("Claude"), "Item 7: header must not relabel the plugin worker as Claude: " + getEl("#wd-status").title);
+
+let item7Guard = null;
+const item7Done = (async () => {
+  // renderWdModel resolves the catalog asynchronously via microtasks only.
+  for (let i = 0; i < 200 && !getEl("#wd-model").textContent; i++) await Promise.resolve();
+  const modelUrl = modelCalls.find((u) => u.includes("/api/models")) || "";
+  assert.ok(modelUrl.includes("kind=minimax-claude"), "Item 7: model catalog lookup must use the worker kind: " + modelUrl);
+  assert.ok(!/[?&]kind=claude(&|$)/.test(modelUrl), "Item 7: model catalog lookup must not fall back to kind=claude: " + modelUrl);
+  const modelTxt = getEl("#wd-model").textContent;
+  assert.ok(modelTxt.includes("MiniMax M1"), "Item 7: plugin default model comes from its own catalog: " + modelTxt);
+  assert.ok(!modelTxt.includes("默认模型") && !/sonnet|opus/i.test(modelTxt), "Item 7: must not surface a borrowed Claude default model: " + modelTxt);
+  assert.ok(getEl("#wd-status").innerHTML.includes('title="Minimax-claude"') && wdStatusTxt().includes("MiniMax M1"), "Item 7: header second line uses plugin engine icon + plugin default model: " + getEl("#wd-status").innerHTML);
+  T.closeWorkerDrawer({ immediate: true });
+  console.log("ALL_MINIMAL_UX_SIX_ITEMS_AND_HOVER_FIX_CONTRACTS_OK");
+})()
+  .then(() => {
+    if (item7Guard) clearTimeout(item7Guard);
+  })
+  .catch((e) => {
+    if (item7Guard) clearTimeout(item7Guard);
+    console.error(e && e.stack ? e.stack : String(e));
+    process.exitCode = 1;
+  });
+item7Guard = setTimeout(() => {
+  console.error("Item 7 assertions never settled (item7Done did not resolve)");
+  process.exitCode = 1;
+}, 5000);
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("minimal UX 6 items + #t30682 contract failed: %v\n%s", err, string(out))
 	}

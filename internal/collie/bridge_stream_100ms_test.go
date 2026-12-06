@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -457,10 +456,7 @@ func TestACPBridgeEmptyMessageIDSegmentFallback(t *testing.T) {
 
 func TestDrawThreadIncrementalAssistantHydration(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping JS incremental hydration test")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const assert = require("node:assert/strict");
@@ -749,6 +745,8 @@ function createHarness() {
     };
     el.classList = makeClassList(el);
     if (el.tagName === "TEMPLATE") el.content = makeEl("tpl-content", "FRAGMENT");
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -984,10 +982,7 @@ assert.equal(newCodeBlock._richHydrated, true, "newly streamed direct-child fold
 assert.equal(turn2Assistant.children[1], origMermaid, "earlier Mermaid card still intact");
 assert.equal(turn2Assistant.children[turn2Assistant.children.length - 2], newTableBlock, "previous table card stayed intact when code block appended");
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTestWithTimeout(t, 15*time.Second, "", jsTest, root)
 	if err != nil {
 		t.Fatalf("JS incremental hydration test failed: %v\n%s", err, string(out))
 	}

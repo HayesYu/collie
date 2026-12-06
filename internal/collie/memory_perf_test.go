@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -232,6 +231,24 @@ func TestMemorySummaryDoneFileSearchAndETag(t *testing.T) {
 	if sOut.TotalFiles != 1 || len(sOut.Files) != 1 || sOut.Files[0].Name != "tasks/done/2026-11-task-077.md" {
 		t.Fatalf("unexpected search match: %+v", sOut)
 	}
+	// Default /api/super/memory/search returns compact snippets only (SummaryOnly=true, Text="").
+	if !sOut.Files[0].SummaryOnly || sOut.Files[0].Text != "" || !strings.Contains(sOut.Files[0].Snippet, "quantum-zebra-77") || sOut.Files[0].Preview == "" || sOut.Files[0].Hits < 1 {
+		t.Fatalf("default memory search must return snippet-only summary, got %+v", sOut.Files[0])
+	}
+	// Explicit include_text=1 opts in to full file bodies.
+	sFullRec := call("GET", "/api/super/memory/search?q=quantum-zebra-77+077&include_text=1", nil)
+	if sFullRec.Code != 200 {
+		t.Fatalf("GET /api/super/memory/search?include_text=1 = %d: %s", sFullRec.Code, sFullRec.Body.String())
+	}
+	var sFullOut struct {
+		Files []memFile `json:"files"`
+	}
+	if err := json.Unmarshal(sFullRec.Body.Bytes(), &sFullOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(sFullOut.Files) != 1 || sFullOut.Files[0].SummaryOnly || !strings.Contains(sFullOut.Files[0].Text, "Detail line.") {
+		t.Fatalf("include_text=1 must return full file text, got %+v", sFullOut.Files)
+	}
 	broadRec := call("GET", "/api/super/memory/search?q=Finished+batch&limit=10", nil)
 	if err := json.Unmarshal(broadRec.Body.Bytes(), &sOut); err != nil {
 		t.Fatal(err)
@@ -239,6 +256,11 @@ func TestMemorySummaryDoneFileSearchAndETag(t *testing.T) {
 	if sOut.TotalFiles != 120 || len(sOut.Files) != 10 || !sOut.Truncated {
 		t.Fatalf("expected capped broad search (total=120, len=10, truncated=true), got total=%d len=%d truncated=%v",
 			sOut.TotalFiles, len(sOut.Files), sOut.Truncated)
+	}
+	for _, f := range sOut.Files {
+		if !f.SummaryOnly || f.Text != "" || f.Snippet == "" {
+			t.Fatalf("broad search item must be snippet-only: %+v", f)
+		}
 	}
 }
 
@@ -338,10 +360,7 @@ func TestTimersPaginationAndAutoETags(t *testing.T) {
 
 func TestAutoTabsPerfAndZeroFlashContractsJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -404,6 +423,8 @@ function makeEl(id = "", tag = "DIV") {
     focus() {}, blur() {}, click() {}, scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 800, width: 800, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -523,7 +544,7 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { renderMemoryHTML, renderMemCrewHTML, inboxHTML, timersHTML, recommendedRoutinesHTML, syncRecommendedSummaryMeta, syncInboxOverflow, setupInboxInfiniteScroll, selectInboxThread, openAuto, loadAuto, autoCache, getInboxLimit: () => inboxRenderLimit, getRecommendedFoldOpen: () => recommendedFoldOpen, setRecommendedFoldOpen: (v) => { recommendedFoldOpen = !!v; }, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getBody: () => $(\"#auto-body\") };\n})();"
+  "  globalThis.__test = { renderMemoryHTML, buildRemoteSearchMemoryView, renderMemCrewHTML, inboxHTML, timersHTML, recommendedRoutinesHTML, syncRecommendedSummaryMeta, syncInboxOverflow, setupInboxInfiniteScroll, selectInboxThread, openAuto, loadAuto, autoCache, getInboxLimit: () => inboxRenderLimit, getRecommendedFoldOpen: () => recommendedFoldOpen, setRecommendedFoldOpen: (v) => { recommendedFoldOpen = !!v; }, setSup: (s) => { sup = normSup(s); }, setView: (v) => { view = v; }, setAutoTab: (t) => { autoTab = t; }, getBody: () => $(\"#auto-body\") };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -565,6 +586,26 @@ assert.ok(!crewHtml.includes("worker-010"), "crew matcher must respect word/hyph
 const sumRes = T.renderMemoryHTML({ dir: "~/.collie", summary_mode: true, done_count: 350, up_front: 200, messages: 0, loaded: 200, budget: 10240, files: bigFiles.slice(0, 2), dreams: [] }, "");
 assert.ok(sumRes.html.includes('data-done-lazy="1"'), "summary mode must render lazy done section");
 assert.ok(sumRes.html.includes("350 ä»¶"), "lazy done section must show accurate archive count");
+
+// Remote snippet-only memory search results keep server hits, render snippet highlight, and stay lazy until expanded
+const remoteView = T.buildRemoteSearchMemoryView(
+  { dir: "~/.collie", summary_mode: true, done_count: 120, up_front: 200, messages: 0, loaded: 200, budget: 10240, files: [], dreams: [] },
+  {
+    query: "quantum zebra",
+    files: [{ name: "tasks/done/2026-11-task-077.md", text: "", title: "Done Task 077", preview: "Unique needle: quantum-zebra-77", snippet: "Unique needle: quantum-zebra-77", hits: 3, summary_only: true, size: 4200, mod: nowIso }],
+    dreams: [{ name: "2026-11-21-0400.md", text: "", title: "Dream 1", preview: "Dream mentions quantum only", snippet: "Dream mentions quantum only", hits: 2, summary_only: true, size: 3100, mod: nowIso }],
+    totalFiles: 2,
+    totalHits: 5,
+    truncated: false,
+  },
+);
+const remoteRes = T.renderMemoryHTML(remoteView, "quantum zebra");
+assert.ok(remoteRes.html.includes("2026-11-task-077.md"), "remote snippet-only file hit must remain visible");
+assert.ok(remoteRes.html.includes("2026-11-21 04:00"), "remote snippet-only dream hit must remain visible even when snippet holds only one query term");
+assert.ok(remoteRes.html.includes('data-mem-lazy="1"'), "remote snippet-only search results must keep lazy body for on-demand expansion");
+assert.ok(remoteRes.html.includes('<mark class="mem-hl">quantum</mark>'), "remote snippet-only hit must highlight query term in snippet");
+assert.equal(remoteRes.matchedFiles, 2);
+assert.equal(remoteRes.totalHits, 5);
 
 // 3) Timers lazy ended section, #t17774 hierarchy order + collapsible recommended fold & Inbox 40-row pagination
 const tmHtml = T.timersHTML([{ id: "m1", spec: "daily 09:00", text: "ping", enabled: true, next_run: nowIso }], { endedCount: 120, endedHasMore: true, endedList: [], endedLoaded: false });
@@ -826,9 +867,7 @@ assert.ok(inbHtml.includes('data-inbox-sentinel="more"') && inbHtml.includes("æ­
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("auto perf & zero-flash JS contract test failed: %v\n%s", err, out)
 	}

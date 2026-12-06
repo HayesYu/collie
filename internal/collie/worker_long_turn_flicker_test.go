@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -169,9 +168,7 @@ func TestTranscriptUpdatePreservesSingleLongTurnWithinLookbackCap(t *testing.T) 
 
 func TestWebLongTurnEarlierPrependAndSwitchCacheNoFlicker(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	script := `
 const fs = require("fs");
@@ -488,6 +485,8 @@ function createHarness() {
       scrollTo(o) { if (typeof o === "object" && o && typeof o.top === "number") el.scrollTop = o.top; },
     };
     el.classList = makeClassList(el);
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -793,9 +792,7 @@ run().catch((err) => {
   process.exit(1);
 });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("node long-turn flicker VM test failed: %v\n%s", err, string(out))
 	}
 }

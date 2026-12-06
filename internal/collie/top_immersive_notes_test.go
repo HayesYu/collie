@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebTopImmersiveAndNotesLabelContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -96,8 +93,9 @@ assert.ok(
 );
 
 // ─── 3. Pre-Paint Inline Script Contract (Zero First-Paint Status Bar Flash) ───
-const headScript = htmlSrc.match(/<head>[\s\S]*?<script>([\s\S]*?)<\/script>[\s\S]*?<\/head>/)?.[1] || "";
-assert.ok(headScript, "expected pre-paint inline script in <head>");
+const headHtml = htmlSrc.match(/<head>([\s\S]*?)<\/head>/)?.[1] || "";
+const headScripts = [...headHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+assert.ok(headScripts.length > 0, "expected pre-paint inline script in <head>");
 function makeMeta(name, content, media = "", themeColorKind = "") {
   const attrs = new Map();
   if (media) attrs.set("media", media);
@@ -119,7 +117,7 @@ function runPrePaint(storedTheme) {
   const root = { dataset: {} };
   const s = new Map();
   if (storedTheme !== null) s.set("collie.theme", JSON.stringify(storedTheme));
-  vm.runInNewContext(headScript, {
+  const ctx = vm.createContext({
     JSON,
     localStorage: { getItem: (k) => (s.has(k) ? s.get(k) : null) },
     document: {
@@ -128,6 +126,7 @@ function runPrePaint(storedTheme) {
       querySelectorAll: (sel) => (sel === 'meta[name="theme-color"]' ? [lightM, darkM] : []),
     },
   });
+  for (const sc of headScripts) vm.runInContext(sc, ctx);
   return { root, cs, lightM, darkM };
 }
 {
@@ -193,6 +192,8 @@ function makeEl(id = "", tagName = "DIV") {
     focus() {}, blur() {}, click() {}, scrollIntoView() {}, showModal() {}, close() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 390, width: 390, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -333,9 +334,7 @@ assert.equal(metaLight.content, "#111113");
 
 console.log("top immersive & notes label contracts ok");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("top immersive & notes label test failed: %v\n%s", err, string(out))
 	}

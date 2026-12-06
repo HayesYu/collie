@@ -20,6 +20,14 @@ import (
 // Worker sessions (other herdr agents) that do it. Everything that reaches the
 // system is a Trigger in a durable inbox; Collie filters, routes, batches and
 // delivers triggers whenever the target session is free.
+//
+// Runtime state is organized into five embedded subdomains by lifecycle and
+// lock responsibility:
+//   - routerRuntime: resident router lifecycle, turns, retries, context window, and bypass self-heal
+//   - workerRuntime: worker liveness, turn/ack/blocked tracking, retry backoff, transcripts, and GC
+//   - dreamHandover: handover, nightly/manual dream, routines, and hub self-update restart gates
+//   - deliveryQueue: router delivery/debounce/ack queue, say-dedup, approval tokens, outbox, and presence
+//   - searchSync:    memory I/O locks, metadata cache, FTS5 search backfill/sync, and WAL checkpointing
 type Super struct {
 	s   *Server
 	db  *sql.DB
@@ -27,41 +35,63 @@ type Super struct {
 	dir string // ~/.config/collie
 
 	mu            sync.Mutex
-	memIOMu       sync.Mutex
-	memMetaMu     sync.Mutex
-	memMeta       map[string]memMetaEntry
-	memGen        atomic.Uint64
+	flushMu       sync.Mutex // serializes SQLite state flushes outside Super.mu
 	st            *State
 	saved         *flushCache
 	dirty         bool
+	dirtyGen      uint64
+	sseGen        atomic.Uint64
 	deletedTimers []string
 	subs          map[chan struct{}]bool
+	nowFn         func() time.Time                                                                                  // optional deterministic test clock (defaults to time.Now)
+	flushSaveFn   func(db *sql.DB, st *State, deletedTimers []string, cache *flushCache) (map[string]string, error) // optional test hook; defaults to saveStateCachedWithSearchDelta
+	herdrWasDown  bool                                                                                              // local herdr was unreachable on a prior tick
 
+	routerRuntime
+	workerRuntime
+	dreamHandover
+	deliveryQueue
+	searchSync
+
+	secrets       *SecretStore
+	integrations  *IntegrationManager
+	feishu        *FeishuAdapter
+	feishuOnboard *feishuOnboarder
+	peers         *PeerManager
+	plugins       *LocalPluginManager
+}
+
+// routerRuntime holds the resident router's in-memory session lifecycle,
+// turn/retry state, stale-working & idle/cache-TTL tracking, context-window
+// probes, quota fallback, and bypass self-heal flags. Guarded by Super.mu.
+type routerRuntime struct {
 	routerLaunching        bool
 	rereadTrig             *Trigger // the pending "re-read ROUTER.md", if any
 	routerLaunchAt         time.Time
 	routerFresh            bool
-	routerWasAlive         bool                    // router was observed alive; guides immediate recovery after herdr restart
-	herdrWasDown           bool                    // local herdr was unreachable on a prior tick
-	routerAskedAt          time.Time               // last delivery to the router not yet followed by a reply or check
-	routerAskedChat        bool                    // whether the active router turn includes a human chat trigger
-	routerTurnTriggers     []string                // trigger IDs delivered to the router in the active/latest turn
-	routerTurnDeliverAfter map[string]int64        // trigger ID → max Entry idNum right before prompt delivery (immune to st.Entries head trimming)
-	routerSilentAckSeq     uint64                  // monotonic counter for live silent-ack flashes
-	routerSilentAck        *routerSilentAckState   // ephemeral silent-ack signal emitted when a human chat turn finishes cleanly without a reply
-	routerPendingAck       []pendingRouterDelivery // post-delivery consumption verification queue for the router
-	routerAckSeq           uint64                  // monotonic id generator for pendingRouterDelivery entries
-	routerAckDelay         time.Duration           // optional test override for router post-delivery ack delay
-	routerRetries          int                     // turns in a row that ended on a retryable error
-	routerRetryGen         uint64                  // monotonic token guarding scheduled router retry timers
-	routerRetryTimer       *time.Timer             // pending automatic retry timer for the router
-	routerRetrying         bool                    // true while waiting on a silent automatic router retry
-	routerRetryWasChat     bool                    // whether the turn being retried was a human chat turn
-	routerRetryNextAt      time.Time               // scheduled fire time of the active router retry timer
-	routerRetryWaits       []time.Duration         // optional test override for router server-backoff waits
-	routerQuickRetryWaits  []time.Duration         // optional test override for router quick-retry waits
-	routerRegionRetryWaits []time.Duration         // optional test override for router region-restricted retry waits
-	routerLastPrompts      []string                // recent prompts delivered to router (for auth-wall self-trigger exclusion)
+	routerWasAlive         bool                        // router was observed alive; guides immediate recovery after herdr restart
+	routerAskedAt          time.Time                   // last delivery to the router not yet followed by a reply or check
+	routerAskedChat        bool                        // whether the active router turn includes a human chat trigger
+	routerTurnTriggers     []string                    // trigger IDs delivered to the router in the active/latest turn
+	routerTurnDeliverAfter map[string]int64            // trigger ID → max Entry idNum right before prompt delivery (immune to st.Entries head trimming)
+	routerSilentAckSeq     uint64                      // monotonic counter for live silent-ack flashes
+	routerSilentAck        *routerSilentAckState       // ephemeral silent-ack signal emitted when a human chat turn finishes cleanly without a reply
+	routerMissed           map[string]missedHumanEntry // persisted unclosed human entries whose turn errored, crashed, or dropped on restart
+	routerMissedLoaded     bool
+	routerRestoredTurn     *routerActiveTurnCheckpoint // active human turn restored from SQLite across a Hub restart, awaiting first-tick reconciliation
+	routerTurnPane         string                      // pane ID of the active router turn (for restart-drop detection)
+	routerTurnSession      string                      // session ID of the active router turn (for restart-drop detection)
+	routerTurnPreUserCnt   int                         // router transcript user message count before active turn delivery
+	routerRetries          int                         // turns in a row that ended on a retryable error
+	routerRetryGen         uint64                      // monotonic token guarding scheduled router retry timers
+	routerRetryTimer       *time.Timer                 // pending automatic retry timer for the router
+	routerRetrying         bool                        // true while waiting on a silent automatic router retry
+	routerRetryWasChat     bool                        // whether the turn being retried was a human chat turn
+	routerRetryNextAt      time.Time                   // scheduled fire time of the active router retry timer
+	routerRetryWaits       []time.Duration             // optional test override for router server-backoff waits
+	routerQuickRetryWaits  []time.Duration             // optional test override for router quick-retry waits
+	routerRegionRetryWaits []time.Duration             // optional test override for router region-restricted retry waits
+	routerLastPrompts      []string                    // recent prompts delivered to router (for auth-wall self-trigger exclusion)
 	// routerErr is the classified last hard router failure (launch failure or
 	// exhausted API-error retries), surfaced as router.error for the Style A
 	// onboarding fail state. Cleared on successful launch, recovery, restart
@@ -76,96 +106,202 @@ type Super struct {
 	routerNudged          bool // the watchdog interrupted this turn once already
 	routerUsage           ctxUsage
 	// The model and effort the running router was launched with (unknown after a hub restart).
-	routerRun                  *[2]string
-	routerLaunch               *routerLaunchConfig
-	routerCanonical            *routerCanonicalState
-	routerCanonicalLoaded      bool
-	routerWindowProbe          *routerWindowProbeCache
-	handover                   *handover            // set while the router writes its memory before a fresh session
-	pendingHandoverRetryAfter  time.Time            // backoff gate before retrying auto-handover for pending router config
-	dream                      *dreamRun            // set while Collie sleeps and a dream session tidies its memory
-	activeDreamPending         bool                 // persisted active_dream marker waiting for restart cleanup
-	dreamRetryAfter            time.Time            // backoff gate before retrying a deferred nightly dream
-	dreamNightlyRetries        int                  // deferred nightly dream attempts used today
-	dreamRetryDay              string               // local YYYY-MM-DD for dreamNightlyRetries
-	routerWorkingSince         time.Time            // when router was first seen continuously "working"
-	routerWorkingPane          string               // pane id tied to routerWorkingSince
-	routerIdleScreen           screenMark           // static idle-looking screen observed while router reports "working"
-	routerIdleCheckedAt        time.Time            // throttle pane.read checks during stale-working detection
-	routerStaleWorking         bool                 // router is verified idle despite herdr reporting "working"
-	nowFn                      func() time.Time     // optional deterministic test clock (defaults to time.Now)
-	routerIdleSince            time.Time            // when alive router entered continuous idle/done state (Prompt Cache TTL)
-	routerBaselineTokens       int                  // first non-zero context usage observed in a freshly started router session (0 when adopted/unsampled)
-	routerBaselineKey          string               // session or pane identity bound to routerBaselineTokens
-	routerBaselineArmed        bool                 // true after Hub launches/rotates a fresh router session until its first non-zero usage is sampled
-	routerPrevUnflushed        *routerUnflushedPrev // one-shot pointer to the session rotated lightly without a memory flush
-	routerDebounceDisabled     bool                 // optional test override to bypass router delivery debounce
-	webTypingUntil             time.Time            // deadline until which Web UI reports active typing/upload
-	routerWakeCh               chan struct{}        // non-blocking wake signal for Run() on immediate/debounce-due delivery
-	routerDebounceTimer        *time.Timer          // one-shot wake timer aligned to the next router debounce deadline
-	routerDebounceDueAt        time.Time            // scheduled fire time of routerDebounceTimer
-	routineDates               map[string]string    // official routine kind → last evaluated local YYYY-MM-DD
-	proactiveState             *routineState        // cached multi-run daytime state for proactive_checkin
-	hubUpdating                bool                 // set while Hub self-update has reserved an idle restart window
-	hubRestartWaiters          int                  // count of Hub self-update restart paths currently waiting for an active dream to finish
+	routerRun                 *[2]string
+	routerLaunch              *routerLaunchConfig
+	routerCanonical           *routerCanonicalState
+	routerCanonicalLoaded     bool
+	routerWindowProbe         *routerWindowProbeCache
+	routerWorkingSince        time.Time            // when router was first seen continuously "working"
+	routerWorkingPane         string               // pane id tied to routerWorkingSince
+	routerIdleScreen          screenMark           // static idle-looking screen observed while router reports "working"
+	routerIdleCheckedAt       time.Time            // throttle pane.read checks during stale-working detection
+	routerStaleWorking        bool                 // router is verified idle despite herdr reporting "working"
+	routerIdleSince           time.Time            // when alive router entered continuous idle/done state (Prompt Cache TTL)
+	routerBaselineTokens      int                  // first non-zero context usage observed in a freshly started router session (0 when adopted/unsampled)
+	routerBaselineKey         string               // session or pane identity bound to routerBaselineTokens
+	routerBaselineArmed       bool                 // true after Hub launches/rotates a fresh router session until its first non-zero usage is sampled
+	routerPrevUnflushed       *routerUnflushedPrev // one-shot pointer to the session rotated lightly without a memory flush
+	routerNeedsBypassRelaunch bool                 // router pane missing bypass/model flags; heal once idle
+	routerBypassPane          string               // pane ID tied to routerNeedsBypassRelaunch
+	routerBypassSession       string               // session ID tied to routerNeedsBypassRelaunch
+}
+
+// workerRuntime holds per-worker and pane-level liveness, turn/prompt/ack
+// watermarks, blocked-dialog & auth-wall guards, bypass self-heal tracking,
+// retry backoff timers, transcript caches, and hibernation GC state.
+// Guarded by Super.mu except transcripts (guarded by transcriptsMu).
+type workerRuntime struct {
 	lastTrust                  map[string]time.Time // pane → when its trust dialog was last answered
 	lastAnswer                 map[string]time.Time // pane → when a dialog there was just answered
 	bypassVerified             map[string]bool      // pane → live process argv verified to have bypass/model flags
 	bypassRelaunchAt           map[string]time.Time // target (router or worker name) → last bypass self-heal relaunch
 	bypassRelaunching          map[string]bool      // worker name → in-flight lossless bypass relaunch (shields missing-pane check)
-	routerNeedsBypassRelaunch  bool                 // router pane missing bypass/model flags; heal once idle
-	routerBypassPane           string               // pane ID tied to routerNeedsBypassRelaunch
-	routerBypassSession        string               // session ID tied to routerNeedsBypassRelaunch
 	workerNeedsBypassRelaunch  map[string]bool      // worker name → pane missing bypass flags; heal once idle
-	routerDelivering           map[string]bool      // trigger IDs currently mid-flight in deliverWithLive for router
 	lastScreen                 map[string]screenMark
 	workerWatchdog             map[string]workerWatchdogState // worker → exponential stall-reminder backoff per working turn
 	transcriptsMu              sync.Mutex
 	transcripts                map[string]*transcript
-	msgWriteMu                 sync.Mutex
-	taskIndexWriteMu           sync.Mutex
-	approvalTokens             map[string]*approvalToken
-	approvalLoaded             bool
-	noAgent                    map[string]time.Time             // worker → since when its pane has had no agent in it
-	workerReadyAt              map[string]time.Time             // worker → when startAgent finished and left "starting"
-	workerSeenLive             map[string]bool                  // worker → observed alive in at least one live snapshot
-	workerMissed               map[string]int                   // worker → consecutive ticks absent from live snapshot
-	workerRetryWaits           []time.Duration                  // optional test override for worker API error retry backoff
-	workerRegionRetryWaits     []time.Duration                  // optional test override for worker region-restricted 400 retry backoff
-	workerFastSettleDelay      time.Duration                    // optional test override for fast-settle detection delay
-	workerBgRecheckInterval    time.Duration                    // optional test override for waiting-worker background recheck interval
-	workerAckDelay             time.Duration                    // optional test override for post-delivery consumption check delay
-	workerFlushGrace           time.Duration                    // optional test override for transcript flush grace re-check
-	bypassBlockedGraceOverride time.Duration                    // optional test override for bypass-mode worker blocked silence window
-	authWallConfirmDelay       time.Duration                    // optional test override for double-tick auth-wall re-scan confirmation (default 2.5s; <0 disables)
-	authWallPending            map[string]authWallPendingHit    // target ("collie" or worker name) → first-seen unconfirmed auth-wall candidate
-	workerLastPrompts          map[string][]string              // worker name → recent prompts delivered (for auth-wall self-trigger exclusion)
-	workerBlockedAt            map[string]time.Time             // worker → when current blocked dialog was first seen
-	workerBlockedSurfaced      map[string]bool                  // worker → whether current blocked dialog has surfaced to the human
-	workerBlockedActivity      map[string]workerBlockedActivity // worker → screen/revision activity baseline while blocked
-	workerRetryGen             map[string]uint64                // worker → monotonic retry generation token
-	workerRetryTimers          map[string]*time.Timer           // worker → active backoff retry timer
-	workerRetryInFlight        map[string]bool                  // worker → retry prompt delivery in progress / just sent
-	workerRetrySentAt          map[string]time.Time             // worker → when the latest retry prompt was delivered
-	workerTurnAt               map[string]time.Time             // worker → when the current turn started
-	workerPromptAt             map[string]time.Time             // worker → when a prompt was delivered, awaiting work/settle
-	workerBgCheckAt            map[string]time.Time             // worker → when its background-task footer was last checked while waiting
-	workerBaseline             map[string]workerTurnBaseline    // worker → watermark before current turn (blocks stale resume replay)
-	workerPendingAck           map[string]pendingWorkerDelivery // worker → post-delivery consumption verification state
-	entryCache                 map[string]*Entry                // older later/pending entries resolved from SQLite
-	sayDedup                   map[string]sayReceipt            // client_msg_id → recent /api/super/say receipt
-	notifyBuf                  []notice
-	notifyAt                   time.Time
-	seenAt                     time.Time // when a page of Collie was last open in front of you
-	seenURL                    string    // where that page was, for the link in a notification
+	noAgent                    map[string]time.Time              // worker → since when its pane has had no agent in it
+	workerReadyAt              map[string]time.Time              // worker → when startAgent finished and left "starting"
+	workerSeenLive             map[string]bool                   // worker → observed alive in at least one live snapshot
+	workerMissed               map[string]int                    // worker → consecutive ticks absent from live snapshot
+	workerRetryWaits           []time.Duration                   // optional test override for worker API error retry backoff
+	workerRateLimitRetryWaits  []time.Duration                   // optional test override for worker 429/rate-limit retry backoff
+	workerRegionRetryWaits     []time.Duration                   // optional test override for worker region-restricted 400 retry backoff
+	workerFastSettleDelay      time.Duration                     // optional test override for fast-settle detection delay
+	workerBgRecheckInterval    time.Duration                     // optional test override for waiting-worker background recheck interval
+	workerAckDelay             time.Duration                     // optional test override for post-delivery consumption check delay
+	workerAckEmptyGrace        time.Duration                     // optional test override for empty-composer grace before re-delivery (<0 disables)
+	workerFlushGrace           time.Duration                     // optional test override for transcript flush grace re-check
+	bypassBlockedGraceOverride time.Duration                     // optional test override for bypass-mode worker blocked silence window
+	workerReportCloseGrace     time.Duration                     // optional test override for no-transcript post-report closing-reply grace
+	authWallConfirmDelay       time.Duration                     // optional test override for double-tick auth-wall re-scan confirmation (default 2.5s; <0 disables)
+	authWallPending            map[string]authWallPendingHit     // target ("collie" or worker name) → first-seen unconfirmed auth-wall candidate
+	workerLastPrompts          map[string][]string               // worker name → recent prompts delivered (for auth-wall self-trigger exclusion)
+	workerBlockedAt            map[string]time.Time              // worker → when current blocked dialog was first seen
+	workerBlockedSurfaced      map[string]bool                   // worker → whether current blocked dialog has surfaced to the human
+	workerBlockedActivity      map[string]workerBlockedActivity  // worker → screen/revision activity baseline while blocked
+	workerRetryGen             map[string]uint64                 // worker → monotonic retry generation token
+	workerRetryTimers          map[string]*time.Timer            // worker → active backoff retry timer
+	workerRetryInFlight        map[string]bool                   // worker → retry prompt delivery in progress / just sent
+	workerRetrySentAt          map[string]time.Time              // worker → when the latest retry prompt was delivered
+	workerTurnAt               map[string]time.Time              // worker → when the current turn started
+	workerPromptAt             map[string]time.Time              // worker → when a prompt was delivered, awaiting work/settle
+	workerBgCheckAt            map[string]time.Time              // worker → when its background-task footer was last checked while waiting
+	workerBaseline             map[string]workerTurnBaseline     // worker → watermark before current turn (blocks stale resume replay)
+	workerPendingAck           map[string]pendingWorkerDelivery  // worker → post-delivery consumption verification state
+	workerReportState          map[string]workerReportTrack      // worker → post-report activity tracker for automatic mid-turn vs closing detection
+	workerStaleWorking         map[string]workerStaleWorkingMark // worker → stale herdr "working" status override after mid-response API error
+	workerSpawnCancels         map[string]workerSpawnHandle      // worker → in-flight SpawnWithTopic cancellation handle
+	workerStartupWarned        map[string]time.Time              // worker → when startup watchdog warning was emitted (dedup)
+	workerStartupSoftTimeout   time.Duration                     // optional test override for startup watchdog soft threshold
+	workerStartupHardTimeout   time.Duration                     // optional test override for startup watchdog hard threshold
+	startingRecoveryPending    bool                              // DB-loaded starting workers waiting for herdr/node to answer
+	gc                         workerGCState
+}
 
-	secrets       *SecretStore
-	integrations  *IntegrationManager
-	feishu        *FeishuAdapter
-	feishuOnboard *feishuOnboarder
-	peers         *PeerManager
-	plugins       *LocalPluginManager
-	gc            workerGCState
+type workerSpawnHandle struct {
+	w      *Worker
+	cancel context.CancelFunc
+}
+
+const (
+	defaultWorkerStartupSoftTimeout = 75 * time.Second
+	defaultWorkerStartupHardTimeout = 3 * time.Minute
+)
+
+func (sp *Super) startupSoftTimeout() time.Duration {
+	if sp != nil && sp.workerStartupSoftTimeout > 0 {
+		return sp.workerStartupSoftTimeout
+	}
+	return defaultWorkerStartupSoftTimeout
+}
+
+func (sp *Super) startupHardTimeout() time.Duration {
+	if sp != nil && sp.workerStartupHardTimeout > 0 {
+		return sp.workerStartupHardTimeout
+	}
+	return defaultWorkerStartupHardTimeout
+}
+
+func (sp *Super) registerWorkerSpawnLocked(w *Worker, cancel context.CancelFunc) {
+	if sp == nil || w == nil || w.Name == "" || cancel == nil {
+		return
+	}
+	if sp.workerSpawnCancels == nil {
+		sp.workerSpawnCancels = map[string]workerSpawnHandle{}
+	}
+	sp.workerSpawnCancels[w.Name] = workerSpawnHandle{w: w, cancel: cancel}
+}
+
+func (sp *Super) clearWorkerSpawnLocked(w *Worker) {
+	if sp == nil || w == nil || w.Name == "" {
+		return
+	}
+	if cur, ok := sp.workerSpawnCancels[w.Name]; ok && cur.w == w {
+		delete(sp.workerSpawnCancels, w.Name)
+	}
+}
+
+func (sp *Super) cancelWorkerSpawnLocked(name string) {
+	if sp == nil || name == "" {
+		return
+	}
+	if cur, ok := sp.workerSpawnCancels[name]; ok {
+		delete(sp.workerSpawnCancels, name)
+		if cur.cancel != nil {
+			cur.cancel()
+		}
+	}
+}
+
+func (sp *Super) isWorkerSpawningLocked(w *Worker) bool {
+	if sp == nil || w == nil || w.Name == "" {
+		return false
+	}
+	cur, ok := sp.workerSpawnCancels[w.Name]
+	return ok && cur.w == w
+}
+
+// dreamHandover tracks memory handover, nightly/manual dream consolidation,
+// scheduled routines, and hub self-update restart window gates. Guarded by Super.mu.
+type dreamHandover struct {
+	handover                  *handover                // set while the router writes its memory before a fresh session
+	pendingHandoverRetryAfter time.Time                // backoff gate before retrying auto-handover for pending router config
+	dream                     *dreamRun                // set while Collie sleeps and a dream session tidies its memory
+	activeDreamPending        bool                     // persisted active_dream marker waiting for restart cleanup
+	dreamRetryAfter           time.Time                // backoff gate before retrying a deferred nightly dream
+	dreamNightlyRetries       int                      // deferred nightly dream attempts used today
+	dreamRetryDay             string                   // local YYYY-MM-DD for dreamNightlyRetries
+	routineDates              map[string]string        // official routine kind → last evaluated local YYYY-MM-DD
+	routineStates             map[string]*routineState // official routine kind → cached routineState (incl. recent runs)
+	proactiveState            *routineState            // cached multi-run daytime state for proactive_checkin
+	hubUpdating               bool                     // set while Hub self-update has reserved an idle restart window
+	hubRestartWaiters         int                      // count of Hub self-update restart paths currently waiting for an active dream to finish
+}
+
+// deliveryQueue tracks router delivery in-flight/ack/debounce/wake state,
+// /say deduplication, approval tokens, entry cache, away notification outbox,
+// and browser presence. Guarded by Super.mu.
+type deliveryQueue struct {
+	routerDelivering       map[string]bool         // trigger IDs currently mid-flight in deliverWithLive for router
+	routerPendingAck       []pendingRouterDelivery // post-delivery consumption verification queue for the router
+	routerAckSeq           uint64                  // monotonic id generator for pendingRouterDelivery entries
+	routerAckDelay         time.Duration           // optional test override for router post-delivery ack delay
+	routerDebounceDisabled bool                    // optional test override to bypass router delivery debounce
+	webTypingUntil         time.Time               // deadline until which Web UI reports active typing/upload
+	routerWakeCh           chan struct{}           // non-blocking wake signal for Run() on immediate/debounce-due delivery
+	routerDebounceTimer    *time.Timer             // one-shot wake timer aligned to the next router debounce deadline
+	routerDebounceDueAt    time.Time               // scheduled fire time of routerDebounceTimer
+	entryCache             map[string]*Entry       // older later/pending entries resolved from SQLite
+	sayDedup               map[string]sayReceipt   // client_msg_id → recent /api/super/say receipt
+	approvalTokens         map[string]*approvalToken
+	approvalLoaded         bool
+	notifyBuf              []notice
+	notifyAt               time.Time
+	seenAt                 time.Time // when a page of Collie was last open in front of you
+	seenURL                string    // where that page was, for the link in a notification
+}
+
+// searchSync isolates memory file I/O locks, memory metadata caching, FTS5
+// search backfill/synchronization, and SQLite WAL checkpoint scheduling so
+// heavy I/O never contends with Super.mu.
+type searchSync struct {
+	memIOMu            sync.Mutex
+	memMetaMu          sync.Mutex
+	memMeta            map[string]memMetaEntry
+	memGen             atomic.Uint64
+	msgWriteMu         sync.Mutex
+	taskIndexWriteMu   sync.Mutex
+	searchSyncMu       sync.Mutex
+	walCheckpointMu    sync.Mutex
+	lastWALPassive     time.Time
+	lastWALTruncate    time.Time
+	searchBackfillOnce sync.Once
+	searchBackfillDone chan struct{}
+	searchStop         chan struct{} // closed on shutdown to abort a running backfill
+	searchStopOnce     sync.Once
+	searchHashesInit   bool
 }
 
 type sayReceipt struct {
@@ -193,6 +329,24 @@ type workerBlockedActivity struct {
 	revision     uint64
 	hash         string
 	lastActiveAt time.Time
+}
+
+// workerReportTrack records a worker's latest `collie report` within its active
+// turn so Hub can automatically tell whether the report closed the turn (suppress
+// duplicate "finished a turn") or was merely a mid-turn progress update followed
+// by further work (clear suppression so settlement notifies normally).
+type workerReportTrack struct {
+	reportAt          time.Time // when Report() was invoked
+	turnAt            time.Time // sp.workerTurnAt[name] at the time of Report()
+	paneID            string    // worker's pane ID when tracked
+	lifecycleWorked   bool      // authoritative post-report lifecycle activity (blocked dialog, waiting bg work)
+	screenWorked      bool      // screen-level post-report work observed while no local transcript is available
+	screenInitialized bool      // true once first post-report working screen was sampled
+	sawReportOnScreen bool      // true if a `collie report` command line was observed on screen
+	lastHash          string    // latest observed progressHash while working after Report()
+	lastRev           uint64    // latest observed pane revision while working after Report()
+	lastTool          string    // bottom-most non-report tool header observed on screen
+	screenChanges     int       // distinct progressHash updates after the initial post-report working sample
 }
 
 const (
@@ -362,26 +516,35 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	bin = stableBin(bin, dir)
 	sp := &Super{
 		s: s, dir: dir, bin: bin,
-		subs:                  map[chan struct{}]bool{},
-		lastScreen:            map[string]screenMark{},
-		workerWatchdog:        map[string]workerWatchdogState{},
-		routerWakeCh:          make(chan struct{}, 1),
-		transcripts:           map[string]*transcript{},
-		noAgent:               map[string]time.Time{},
-		workerReadyAt:         map[string]time.Time{},
-		workerSeenLive:        map[string]bool{},
-		workerMissed:          map[string]int{},
-		workerRetryGen:        map[string]uint64{},
-		workerRetryTimers:     map[string]*time.Timer{},
-		workerRetryInFlight:   map[string]bool{},
-		workerRetrySentAt:     map[string]time.Time{},
-		workerTurnAt:          map[string]time.Time{},
-		workerPromptAt:        map[string]time.Time{},
-		workerBlockedActivity: map[string]workerBlockedActivity{},
-		workerBaseline:        map[string]workerTurnBaseline{},
-		workerPendingAck:      map[string]pendingWorkerDelivery{},
-		sayDedup:              map[string]sayReceipt{},
-		gc:                    workerGCState{startedAt: time.Now()},
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen:            map[string]screenMark{},
+			workerWatchdog:        map[string]workerWatchdogState{},
+			workerStaleWorking:    map[string]workerStaleWorkingMark{},
+			transcripts:           map[string]*transcript{},
+			noAgent:               map[string]time.Time{},
+			workerReadyAt:         map[string]time.Time{},
+			workerSeenLive:        map[string]bool{},
+			workerMissed:          map[string]int{},
+			workerRetryGen:        map[string]uint64{},
+			workerRetryTimers:     map[string]*time.Timer{},
+			workerRetryInFlight:   map[string]bool{},
+			workerRetrySentAt:     map[string]time.Time{},
+			workerTurnAt:          map[string]time.Time{},
+			workerPromptAt:        map[string]time.Time{},
+			workerBlockedActivity: map[string]workerBlockedActivity{},
+			workerBaseline:        map[string]workerTurnBaseline{},
+			workerPendingAck:      map[string]pendingWorkerDelivery{},
+			workerReportState:     map[string]workerReportTrack{},
+			gc:                    workerGCState{startedAt: time.Now()},
+		},
+		deliveryQueue: deliveryQueue{
+			routerWakeCh: make(chan struct{}, 1),
+			sayDedup:     map[string]sayReceipt{},
+		},
+		searchSync: searchSync{
+			searchStop: make(chan struct{}),
+		},
 	}
 	db, err := openDB(filepath.Join(dir, "herd.db")) // ~/.collie/collie.db belongs to another app
 	if err != nil {
@@ -418,13 +581,15 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	sp.peers = newPeerManager(sp, db, sec)
 	sp.plugins = newLocalPluginManager(dir, s.home, sec, sp.integrations, func() {
 		sp.mu.Lock()
-		sp.changed()
+		sp.changedLocked()
 		sp.mu.Unlock()
 	})
+	sp.plugins.defaultWebPluginFn = sp.defaultWebPlugin
 	// #t17087: collapse duplicate open option groups already in the loaded
 	// state (stacks accumulated before this feature or cards written through
 	// direct entry paths) so the first snapshot after upgrade is clean.
 	sp.mu.Lock()
+	sp.loadActiveTurnCheckpointLocked()
 	reconciledIDs := sp.reconcileDuplicateOptionsLocked(time.Now())
 	sp.mu.Unlock()
 	if len(reconciledIDs) > 0 {
@@ -437,13 +602,17 @@ func newSuper(s *Server, dir string) (*Super, error) {
 			}
 		}
 	}
+	// First boot after the FTS5 upgrade builds the unified index in the
+	// background (500 rows/batch, 10ms yield) so startup never blocks on it.
+	sp.startSearchBackfill()
 	return sp, nil
 }
 
 // ---------------------------------------------------------------- state plumbing
 
-func (sp *Super) changed() {
+func (sp *Super) changedLocked() {
 	sp.dirty = true
+	sp.dirtyGen++
 	sp.broadcastSSELocked()
 }
 
@@ -451,12 +620,20 @@ func (sp *Super) changed() {
 // UI-only state updates (such as router micro-status) without dirtying persisted
 // SQLite state or emitting chat/Feishu notifications.
 func (sp *Super) broadcastSSELocked() {
+	sp.sseGen.Add(1)
 	for ch := range sp.subs {
 		select {
 		case ch <- struct{}{}:
 		default:
 		}
 	}
+}
+
+func (sp *Super) sseGeneration() uint64 {
+	if sp == nil {
+		return 0
+	}
+	return sp.sseGen.Load()
 }
 
 func (sp *Super) subscribe() (chan struct{}, func()) {
@@ -467,22 +644,262 @@ func (sp *Super) subscribe() (chan struct{}, func()) {
 	return ch, func() { sp.mu.Lock(); delete(sp.subs, ch); sp.mu.Unlock() }
 }
 
+func cloneEntry(e *Entry) *Entry {
+	if e == nil {
+		return nil
+	}
+	ec := *e
+	if e.Re != nil {
+		re := *e.Re
+		ec.Re = &re
+	}
+	ec.Options = slices.Clone(e.Options)
+	ec.SwitchOptions = slices.Clone(e.SwitchOptions)
+	if e.Pick != nil {
+		pk := *e.Pick
+		ec.Pick = &pk
+	}
+	ec.Files = slices.Clone(e.Files)
+	ec.feishuOriginChain = nil
+	return &ec
+}
+
+func cloneWorker(w *Worker) *Worker {
+	if w == nil {
+		return nil
+	}
+	wc := *w
+	wc.WorkspaceHistory = slices.Clone(w.WorkspaceHistory)
+	if w.Run != nil {
+		r := *w.Run
+		wc.Run = &r
+	}
+	if w.IdleSince != nil {
+		ts := *w.IdleSince
+		wc.IdleSince = &ts
+	}
+	return &wc
+}
+
+func clonePolicies(ps []Policy) []Policy {
+	if ps == nil {
+		return nil
+	}
+	out := make([]Policy, len(ps))
+	for i, p := range ps {
+		p.Allow = slices.Clone(p.Allow)
+		out[i] = p
+	}
+	return out
+}
+
+func cloneStateForFlush(st *State) *State {
+	if st == nil {
+		return nil
+	}
+	cp := &State{
+		Seq:             st.Seq,
+		Pinned:          slices.Clone(st.Pinned),
+		PendingIDs:      slices.Clone(st.PendingIDs),
+		LastReadEntryID: st.LastReadEntryID,
+		Settings:        cloneSettingsForFlush(st.Settings),
+	}
+	if st.Triggers != nil {
+		cp.Triggers = make([]*Trigger, 0, len(st.Triggers))
+		for _, t := range st.Triggers {
+			if t == nil {
+				continue
+			}
+			tc := *t
+			tc.Targets = slices.Clone(t.Targets)
+			cp.Triggers = append(cp.Triggers, &tc)
+		}
+	}
+	if st.Threads != nil {
+		cp.Threads = make(map[string]*Thread, len(st.Threads))
+		for k, th := range st.Threads {
+			if th == nil {
+				continue
+			}
+			thc := *th
+			thc.Subscribers = slices.Clone(th.Subscribers)
+			thc.Triggers = slices.Clone(th.Triggers)
+			cp.Threads[k] = &thc
+		}
+	}
+	if st.Workers != nil {
+		cp.Workers = make(map[string]*Worker, len(st.Workers))
+		for k, w := range st.Workers {
+			if w == nil {
+				continue
+			}
+			cp.Workers[k] = cloneWorker(w)
+		}
+	}
+	if st.Entries != nil {
+		cp.Entries = make([]*Entry, 0, len(st.Entries))
+		for _, e := range st.Entries {
+			if e == nil {
+				continue
+			}
+			cp.Entries = append(cp.Entries, cloneEntry(e))
+		}
+	}
+	if st.Dismissed != nil {
+		cp.Dismissed = make(map[string]bool, len(st.Dismissed))
+		for k, v := range st.Dismissed {
+			cp.Dismissed[k] = v
+		}
+	}
+	if st.Timers != nil {
+		cp.Timers = make([]*Timer, 0, len(st.Timers))
+		for _, tm := range st.Timers {
+			if tm == nil {
+				continue
+			}
+			tmc := *tm
+			if tm.LastRun != nil {
+				ts := *tm.LastRun
+				tmc.LastRun = &ts
+			}
+			tmc.Runs = cloneTimerRuns(tm.Runs)
+			cp.Timers = append(cp.Timers, &tmc)
+		}
+	}
+	if st.Policies != nil {
+		cp.Policies = clonePolicies(st.Policies)
+	}
+	return cp
+}
+
+func cloneSettingsForFlush(s Settings) Settings {
+	s.RouterArgs = slices.Clone(s.RouterArgs)
+	s.EngineOverrides = cloneEngineOverrides(s.EngineOverrides)
+	s.MorningBrief = cloneRoutineConfig(s.MorningBrief)
+	s.WeeklyReview = cloneRoutineConfig(s.WeeklyReview)
+	s.StaleFollow = cloneRoutineConfig(s.StaleFollow)
+	s.ProactiveCheckin = cloneRoutineConfig(s.ProactiveCheckin)
+	return s
+}
+
+func timePtrEqual(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
+// stateSilentlyChangedSinceSnapshot catches rare in-place mutations that set
+// sp.dirty = true directly without bumping sp.dirtyGen via sp.changedLocked()
+// (e.g. worker Session/IdleSince updates in super_loop.go or topic backbinding),
+// ensuring flush never drops their dirty flag or trims unflushed state.
+func stateSilentlyChangedSinceSnapshot(snap, cur *State) bool {
+	if snap == nil || cur == nil {
+		return snap != cur
+	}
+	if cur.Seq != snap.Seq ||
+		cur.LastReadEntryID != snap.LastReadEntryID ||
+		len(cur.Triggers) != len(snap.Triggers) ||
+		len(cur.Threads) != len(snap.Threads) ||
+		len(cur.Workers) != len(snap.Workers) ||
+		len(cur.Entries) != len(snap.Entries) ||
+		len(cur.Timers) != len(snap.Timers) ||
+		len(cur.Pinned) != len(snap.Pinned) ||
+		len(cur.PendingIDs) != len(snap.PendingIDs) ||
+		len(cur.Dismissed) != len(snap.Dismissed) {
+		return true
+	}
+	for name, sw := range snap.Workers {
+		cw := cur.Workers[name]
+		if cw == nil || cw.Session != sw.Session || !timePtrEqual(cw.IdleSince, sw.IdleSince) || cw.Status != sw.Status || cw.Topic != sw.Topic {
+			return true
+		}
+	}
+	for i, se := range snap.Entries {
+		ce := cur.Entries[i]
+		if se == nil || ce == nil {
+			if se != ce {
+				return true
+			}
+			continue
+		}
+		if ce.ID != se.ID || ce.Topic != se.Topic || ce.Claps != se.Claps || ce.Downvoted != se.Downvoted {
+			return true
+		}
+	}
+	return false
+}
+
 func (sp *Super) flush() {
+	if sp == nil || sp.db == nil {
+		return
+	}
+	sp.flushMu.Lock()
+	defer sp.flushMu.Unlock()
+
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if !sp.dirty {
+	if !sp.dirty || sp.st == nil {
+		sp.mu.Unlock()
 		return
 	}
 	if sp.saved == nil {
 		sp.saved = newFlushCache()
+	} else {
+		sp.saved.ensureMaps()
 	}
-	if err := saveStateCached(sp.db, sp.st, sp.deletedTimers, sp.saved); err != nil {
+	snap := cloneStateForFlush(sp.st)
+	delTimers := slices.Clone(sp.deletedTimers)
+	delCount := len(sp.deletedTimers)
+	gen := sp.dirtyGen
+	saveFn := sp.flushSaveFn
+	// Non-search maps in sp.saved are exclusively accessed under sp.flushMu.
+	// Only sp.saved.search is shared with search_index.go under sp.mu, so pass
+	// a snapshot copy and merge newly indexed hashes back under sp.mu after commit.
+	workCache := &flushCache{
+		kv:       sp.saved.kv,
+		triggers: sp.saved.triggers,
+		threads:  sp.saved.threads,
+		workers:  sp.saved.workers,
+		entries:  sp.saved.entries,
+		timers:   sp.saved.timers,
+		search:   cloneStringMap(sp.saved.search),
+	}
+	if workCache.search == nil {
+		workCache.search = map[string]string{}
+	}
+	sp.mu.Unlock()
+
+	if saveFn == nil {
+		saveFn = saveStateCachedWithSearchDelta
+	}
+	searchDelta, err := saveFn(sp.db, snap, delTimers, workCache)
+	if err != nil {
 		log.Printf("save state: %v", err)
 		return
 	}
-	sp.st.trim() // history beyond the working set stays in SQLite
-	sp.saved.prune(sp.st)
-	sp.dirty, sp.deletedTimers = false, nil
+
+	sp.mu.Lock()
+	if sp.saved == nil {
+		sp.saved = newFlushCache()
+	} else {
+		sp.saved.ensureMaps()
+	}
+	for k, v := range searchDelta {
+		sp.saved.search[k] = v
+	}
+	if delCount > 0 {
+		if len(sp.deletedTimers) <= delCount {
+			sp.deletedTimers = nil
+		} else {
+			sp.deletedTimers = append([]string(nil), sp.deletedTimers[delCount:]...)
+		}
+	}
+	if sp.dirtyGen == gen && !stateSilentlyChangedSinceSnapshot(snap, sp.st) {
+		sp.st.trim() // history beyond the working set stays in SQLite
+		sp.saved.prune(sp.st)
+		sp.dirty = false
+	}
+	sp.mu.Unlock()
 }
 
 func (sp *Super) addEntryLocked(role, thread, text, ref, tone string) *Entry {
@@ -495,7 +912,7 @@ func (sp *Super) addEntryLocked(role, thread, text, ref, tone string) *Entry {
 func (sp *Super) addSilentEntryLocked(role, thread, text, ref, tone string) *Entry {
 	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone}
 	sp.st.Entries = append(sp.st.Entries, e)
-	sp.changed()
+	sp.changedLocked()
 	return e
 }
 
@@ -509,6 +926,13 @@ func (sp *Super) addEntryReplyLocked(role, thread, text, ref, tone string, re *Q
 
 func (sp *Super) addEntryReplyWithOriginLocked(role, thread, text, ref, tone string, re *Quote, opts []string, check, externalOrigin bool, files ...string) *Entry {
 	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Files: files, Check: check}
+	if role == "event" && isWorkerEntryRef(ref) && sp.st != nil {
+		if w := sp.st.Workers[ref]; w != nil {
+			if tp := cleanTopic(w.Topic); tp != "" {
+				e.Topic = tp
+			}
+		}
+	}
 	sp.st.Entries = append(sp.st.Entries, e)
 	if role == "collie" && e.ID != "" && (len(cleanOptions(opts)) > 0 || check) {
 		sp.trackPendingLocked(e.ID)
@@ -522,7 +946,7 @@ func (sp *Super) addEntryReplyWithOriginLocked(role, thread, text, ref, tone str
 			sp.notifyBuf[idx].workerLabel = sp.effectiveEntryWorkerLabelLocked(e)
 		}
 	}
-	sp.changed()
+	sp.changedLocked()
 	return e
 }
 
@@ -677,13 +1101,22 @@ func (sp *Super) ReplyWithTopic(thread, text, reID string, options []string, che
 	sp.routerRetries = 0
 	sp.routerSilentAck = nil
 	if re != nil && strings.TrimSpace(re.Entry) != "" {
-		if ref := sp.findEntryLocked(strings.TrimSpace(re.Entry)); ref != nil && ref.SilentAck {
+		reIDClean := strings.TrimSpace(re.Entry)
+		if ref := sp.findEntryLocked(reIDClean); ref != nil && ref.SilentAck {
 			ref.SilentAck = false
 			sp.persistEntryMutationLocked(ref)
+		}
+		sp.clearMissedEntryLocked(reIDClean)
+	}
+	if len(sp.routerTurnTriggers) > 0 {
+		answeredNow, _ := sp.classifyChatTriggersLocked(sp.routerTurnTriggers, sp.routerAskedAt, sp.routerTurnDeliverAfter)
+		if len(answeredNow) > 0 {
+			sp.clearMissedForTriggersLocked(triggerIDSlice(answeredNow))
 		}
 	}
 	sp.cancelRouterRetryLocked()
 	sp.clearBlockedTriggersLocked()
+	sp.attributeTimerReplyLocked(reID, effReID, e.ID, text, sp.now())
 	e.feishuOriginChain = originChain
 	e.SourceLabel = sm.Label
 	e.SourceURL = sm.URL
@@ -902,7 +1335,7 @@ func (sp *Super) IngestIntegration(source, thread, from, text, key, target, ref,
 		} else {
 			t.Status = "queued"
 		}
-		sp.changed()
+		sp.changedLocked()
 	}
 	return t
 }
@@ -962,7 +1395,7 @@ func (sp *Super) ingestNotify(source, thread, from, text, key, ref, summary, ton
 			sp.notifyBuf[n-1].workerLabel = sp.effectiveEntryWorkerLabelLocked(e)
 		}
 	}
-	sp.changed()
+	sp.changedLocked()
 	return t
 }
 
@@ -1007,7 +1440,7 @@ func (sp *Super) IngestPeerNote(source, thread, from, triggerText, key, ref, not
 	if n := len(sp.notifyBuf); n > 0 {
 		sp.notifyBuf[n-1].entryID = e.ID
 	}
-	sp.changed()
+	sp.changedLocked()
 	return t
 }
 
@@ -1096,7 +1529,20 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	if t.Status == "queued" && (len(t.Targets) == 0 || slices.Contains(t.Targets, routerName)) && t.Source != "chat" {
 		sp.scheduleRouterDebounceWakeLocked(routerDebounceBackground, t.At)
 	}
-	sp.changed()
+	sp.changedLocked()
+	return t
+}
+
+// ingestWorkerEventLocked queues a worker trigger and records the hidden
+// timeline row it stands for, linking t.Entry back to that row. Without this
+// link, --re dereferencing cannot tell that a trigger represents an invisible
+// chatter/error/exit row once the worker also has a visible spawn row.
+func (sp *Super) ingestWorkerEventLocked(thread, name, text, entryText, tone string) *Trigger {
+	t := sp.ingestLocked("worker", thread, name, text, "", "", name)
+	e := sp.addEntryLocked("event", thread, entryText, name, tone)
+	if t != nil && e != nil {
+		t.Entry = e.ID
+	}
 	return t
 }
 
@@ -1216,4 +1662,329 @@ func (sp *Super) settings() Settings {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	return sp.st.Settings
+}
+
+// ---------------------------------------------------------------- narrow cross-file accessors
+
+func (sp *Super) dataDir() string {
+	if sp == nil {
+		return ""
+	}
+	return sp.dir
+}
+
+func (sp *Super) executableBin() string {
+	if sp == nil {
+		return ""
+	}
+	return sp.bin
+}
+
+func (sp *Super) hasDB() bool {
+	return sp != nil && sp.db != nil
+}
+
+func (sp *Super) loadKV(key string) (string, bool) {
+	if sp == nil || sp.db == nil || key == "" {
+		return "", false
+	}
+	var raw string
+	if err := sp.db.QueryRow(`SELECT v FROM kv WHERE k = ?`, key).Scan(&raw); err != nil {
+		return "", false
+	}
+	return raw, true
+}
+
+func (sp *Super) saveKV(key, val string) error {
+	if sp == nil || sp.db == nil {
+		return fmt.Errorf("kv store unavailable")
+	}
+	_, err := sp.db.Exec(
+		`INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+		key, val,
+	)
+	return err
+}
+
+func (sp *Super) peerManager() *PeerManager {
+	if sp == nil {
+		return nil
+	}
+	return sp.peers
+}
+
+func (sp *Super) localPlugins() *LocalPluginManager {
+	if sp == nil {
+		return nil
+	}
+	return sp.plugins
+}
+
+func (sp *Super) secretStore() *SecretStore {
+	if sp == nil {
+		return nil
+	}
+	return sp.secrets
+}
+
+func (sp *Super) redactSecret(s string) string {
+	if sp == nil || sp.secrets == nil {
+		return s
+	}
+	return sp.secrets.Redact(s)
+}
+
+func (sp *Super) memoryGeneration() uint64 {
+	if sp == nil {
+		return 0
+	}
+	return sp.memGen.Load()
+}
+
+func (sp *Super) markChanged() {
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	sp.changedLocked()
+	sp.mu.Unlock()
+}
+
+func (sp *Super) workerMatchesGenerationLocked(name string, old *Worker, createdAt time.Time) (*Worker, bool) {
+	if sp == nil || sp.st == nil || name == "" || old == nil {
+		return nil, false
+	}
+	cur := sp.st.Workers[name]
+	if cur == nil || cur != old || !cur.CreatedAt.Equal(createdAt) {
+		return nil, false
+	}
+	return cur, true
+}
+
+func (sp *Super) workerMatchesGeneration(name string, old *Worker, createdAt time.Time) bool {
+	if sp == nil || name == "" || old == nil {
+		return false
+	}
+	sp.mu.Lock()
+	_, ok := sp.workerMatchesGenerationLocked(name, old, createdAt)
+	sp.mu.Unlock()
+	return ok
+}
+
+func (sp *Super) feishuOwnerDisplayName() (string, bool) {
+	if sp == nil || sp.feishu == nil {
+		return "", false
+	}
+	return sp.feishu.ownerDisplayName(), true
+}
+
+func (sp *Super) effectiveRouterKind() string {
+	if sp == nil {
+		return ""
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.effectiveRouterSettingsLocked().RouterKind
+}
+
+func (sp *Super) defaultWebPlugin() string {
+	if sp == nil {
+		return ""
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(sp.st.Settings.DefaultWebPlugin))
+}
+
+func (sp *Super) engineOverride(canonKind string) (EngineLaunchOverride, bool) {
+	if sp == nil {
+		return EngineLaunchOverride{}, false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return EngineLaunchOverride{}, false
+	}
+	raw, exists := sp.st.Settings.EngineOverrides[canonKind]
+	if !exists || strings.TrimSpace(raw.Command) == "" {
+		return EngineLaunchOverride{}, false
+	}
+	return EngineLaunchOverride{
+		Command:           raw.Command,
+		Args:              slices.Clone(raw.Args),
+		Env:               cloneStringMap(raw.Env),
+		DetectAs:          raw.DetectAs,
+		QuotaKind:         raw.QuotaKind,
+		ContextWindow:     raw.ContextWindow,
+		AutoCompactWindow: raw.AutoCompactWindow,
+		CacheTTL:          raw.CacheTTL,
+	}, true
+}
+
+func (sp *Super) activeThreadSubscribers(thread string) []string {
+	if sp == nil || thread == "" {
+		return nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return nil
+	}
+	th := sp.st.Threads[thread]
+	if th == nil || len(th.Subscribers) == 0 {
+		return nil
+	}
+	var active []string
+	for _, sub := range th.Subscribers {
+		if w := sp.st.Workers[sub]; w != nil && !w.Ended {
+			active = append(active, sub)
+		}
+	}
+	return active
+}
+
+type workerStateSnap struct {
+	lastReadEntryID string
+	labelByPane     map[string]string
+	labelByName     map[string]string
+	createdByPane   map[string]time.Time
+	createdByName   map[string]time.Time
+	errByPane       map[string]workerStatusOverlay
+	errByName       map[string]workerStatusOverlay
+	silencedByPane  map[string]bool
+	silencedByName  map[string]bool
+	activeByPane    map[string]activeWorkerPaneInfo
+	activeByName    map[string]activeWorkerPaneInfo
+}
+
+// workerStateSnapshot captures all active worker overlays and the persisted
+// read cursor needed by Server.stateFromSnapshot under a single sp.mu lock.
+func (sp *Super) workerStateSnapshot(pollNow time.Time) workerStateSnap {
+	if sp == nil {
+		return workerStateSnap{}
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return workerStateSnap{}
+	}
+	snap := workerStateSnap{
+		lastReadEntryID: sp.st.LastReadEntryID,
+	}
+	if len(sp.st.Workers) == 0 {
+		return snap
+	}
+	snap.silencedByPane, snap.silencedByName = sp.workerBlockedSilencedSetLocked(pollNow)
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended {
+			continue
+		}
+		if lbl := cleanWorkerLabel(w.Label); lbl != "" {
+			if w.PaneID != "" {
+				if snap.labelByPane == nil {
+					snap.labelByPane = map[string]string{}
+				}
+				snap.labelByPane[w.PaneID] = lbl
+			}
+			if w.Name != "" {
+				if snap.labelByName == nil {
+					snap.labelByName = map[string]string{}
+				}
+				snap.labelByName[w.Name] = lbl
+			}
+		}
+		if !w.CreatedAt.IsZero() {
+			if w.PaneID != "" {
+				if snap.createdByPane == nil {
+					snap.createdByPane = map[string]time.Time{}
+				}
+				snap.createdByPane[w.PaneID] = w.CreatedAt
+			}
+			if w.Name != "" {
+				if snap.createdByName == nil {
+					snap.createdByName = map[string]time.Time{}
+				}
+				snap.createdByName[w.Name] = w.CreatedAt
+			}
+		}
+		if w.Status == "error" || w.Status == "retrying" {
+			staleMark, hasStale := sp.workerStaleWorking[w.Name]
+			overrideWorking := hasStale && (staleMark.paneID == "" || w.PaneID == "" || staleMark.paneID == w.PaneID)
+			ov := workerStatusOverlay{
+				Status:          w.Status,
+				LastError:       w.LastError,
+				RetryCount:      w.RetryCount,
+				OverrideWorking: overrideWorking,
+			}
+			if w.PaneID != "" {
+				if snap.errByPane == nil {
+					snap.errByPane = map[string]workerStatusOverlay{}
+				}
+				snap.errByPane[w.PaneID] = ov
+			}
+			if w.Name != "" {
+				if snap.errByName == nil {
+					snap.errByName = map[string]workerStatusOverlay{}
+				}
+				snap.errByName[w.Name] = ov
+			}
+		}
+		k := strings.TrimSpace(w.Kind)
+		if k != "" && !strings.EqualFold(k, "shell") {
+			st := strings.TrimSpace(w.Status)
+			if st == "" || st == "shell" {
+				st = "starting"
+			}
+			model, effort, run := resolveWorkerEffectiveRun(w)
+			info := activeWorkerPaneInfo{
+				Name:   w.Name,
+				Kind:   k,
+				Status: st,
+				Model:  model,
+				Effort: effort,
+				Run:    run,
+			}
+			if w.Name != "" {
+				if snap.activeByName == nil {
+					snap.activeByName = map[string]activeWorkerPaneInfo{}
+				}
+				snap.activeByName[w.Name] = info
+			}
+			if w.PaneID != "" {
+				if snap.activeByPane == nil {
+					snap.activeByPane = map[string]activeWorkerPaneInfo{}
+				}
+				snap.activeByPane[w.PaneID] = info
+				if w.Machine == "" {
+					if local, _ := split(w.PaneID); local != "" && local != w.PaneID {
+						snap.activeByPane[local] = info
+					}
+				}
+			}
+		}
+	}
+	return snap
+}
+
+func (sp *Super) notebookSnapshot(now time.Time) (entries []*Entry, pending []PendingItem, workers []*Worker, timers []*Timer, memDir string) {
+	if sp == nil {
+		return nil, nil, nil, nil, ""
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st != nil {
+		entries = append([]*Entry(nil), sp.st.Entries...)
+		pending = sp.pendingLocked(now)
+		workers = make([]*Worker, 0, len(sp.st.Workers))
+		for _, wk := range sp.st.Workers {
+			cp := *wk
+			workers = append(workers, &cp)
+		}
+		timers = sortedTimers(sp.st.Timers)
+	}
+	memDir = sp.memDir()
+	return entries, pending, workers, timers, memDir
 }

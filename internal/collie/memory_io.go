@@ -1272,7 +1272,7 @@ func (s *Server) memoryImport(w http.ResponseWriter, r *http.Request) {
 		sp.refreshTasksIndex()
 	}
 	sp.bumpMemoryVersion(true)
-	sp.changed()
+	sp.markChanged()
 	writeJSON(w, 200, res)
 }
 

@@ -246,6 +246,7 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 		kind := deref(a.Agent)
 		var t string
 		var txPath, txFormat string
+		var metaRun *[2]string
 		switch kind {
 		case "claude":
 			if sess == "" {
@@ -294,6 +295,10 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 					if meta.Path != "" {
 						txPath, txFormat = meta.Path, "acp"
 					}
+					if m, e := strings.TrimSpace(meta.Model), cleanEffortForView(meta.Effort); m != "" || e != "" {
+						r := [2]string{m, e}
+						metaRun = &r
+					}
 				}
 			}
 		}
@@ -321,6 +326,9 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 			}
 		}
 		run, _ := s.herdr.Run(local)
+		if run == nil && metaRun != nil {
+			run = metaRun
+		}
 		if t != "" || sess != "" || run != nil || todo != nil {
 			out[local] = paneSession{Title: t, Session: sess, Run: run, Todo: todo}
 		}

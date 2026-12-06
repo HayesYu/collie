@@ -365,9 +365,9 @@ func (sp *Super) SetApprovalScope(entryID, action, target string, approveOpts []
 		return fmt.Errorf("invalid approval_action %q (supported: feishu_reply | forge_comment | peer_send)", action)
 	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	rec := sp.findApprovalByEntryLocked(strings.TrimSpace(entryID))
 	if rec == nil || rec.Status != approvalStatusPending {
+		sp.mu.Unlock()
 		return nil
 	}
 	rec.Action = normAction
@@ -387,6 +387,24 @@ func (sp *Super) SetApprovalScope(entryID, action, target string, approveOpts []
 		rec.ApproveOpts = cleaned
 	}
 	sp.persistApprovalTokenLocked(rec)
+	scopeLabel := normAction
+	if scopeLabel == "" && (rec.Target != "" || len(rec.ApproveOpts) > 0) {
+		scopeLabel = "external"
+	}
+	entryMutated := false
+	if scopeLabel != "" {
+		if e := sp.entryByIDCachedLocked(rec.EntryID); e != nil && e.ApprovalAction != scopeLabel {
+			e.ApprovalAction = scopeLabel
+			sp.persistEntryMutationLocked(e)
+			sp.changedLocked()
+			entryMutated = true
+		}
+	}
+	hasDB := sp.db != nil
+	sp.mu.Unlock()
+	if entryMutated && hasDB {
+		sp.flush()
+	}
 	return nil
 }
 
@@ -411,7 +429,24 @@ var (
 		"不要发", "不要回", "别发", "别回", "不发送", "不回复", "不评论", "不发", "不回",
 		"取消", "拒绝", "驳回", "忽略", "跳过", "放弃",
 	}
+	delegateDecisionExact = map[string]bool{
+		"就决定交给你了": true, "交给你": true, "交给你了": true, "交给你吧": true,
+		"交给你来定": true, "交给你决定": true, "交给你判断": true, "全权交给你": true,
+		"你来定": true, "你看着办": true, "你来判断": true, "你来决定": true, "由你决定": true,
+		"由你来定": true, "由你判断": true, "听你的": true, "都听你的": true, "随你": true,
+		"your call": true, "you decide": true, "up to you": true, "your choice": true,
+		"leave it to you": true,
+	}
 )
+
+func isDelegateDecisionOption(label string) bool {
+	s := strings.TrimSpace(stripMarkdownInline(label))
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimRight(s, ".。!！"))
+	return delegateDecisionExact[low]
+}
 
 func isDeclineApprovalOption(label string) bool {
 	s := strings.TrimSpace(stripMarkdownInline(label))
@@ -478,7 +513,8 @@ func (sp *Super) activateApprovalOnPickLocked(entryID, pickedLabel, triggerID st
 	if len(rec.ApproveOpts) > 0 {
 		approved = optionMatchesApprovalList(pickedLabel, rec.Options, rec.ApproveOpts)
 	} else {
-		approved = !isDeclineApprovalOption(pickedLabel)
+		inDeclaredOpts := len(rec.Options) == 0 || optionMatchesApprovalList(pickedLabel, rec.Options, rec.Options)
+		approved = inDeclaredOpts && !isDeclineApprovalOption(pickedLabel) && !isDelegateDecisionOption(pickedLabel)
 	}
 	rec.PickedOption = strings.TrimSpace(pickedLabel)
 	rec.TriggerID = strings.TrimSpace(triggerID)

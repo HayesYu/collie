@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,10 +26,7 @@ import (
 //     localStorage (sidePane="pins", notesFold=["files"]).
 func TestWebNotebookPinsV2Refactor(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -126,6 +122,8 @@ async function runSuite(label, appSrc) {
       scrollIntoView() {}, showModal() { el.open = true; }, close() { el.open = false; },
       getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 248, width: 248, height: 40 }; },
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
   const bySel = new Map();
@@ -367,8 +365,7 @@ async function runSuite(label, appSrc) {
   console.log("OK_NOTEBOOK_PINS_V2");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command(nodeBin, "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("notebook pins v2 test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

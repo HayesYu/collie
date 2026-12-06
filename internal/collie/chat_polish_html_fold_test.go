@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,10 +17,7 @@ import (
 //     in-place optimistic-to-persisted state migration.
 func TestChatPolishHtmlCardNoGhostAndLongUserFold(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -715,8 +711,7 @@ async function runTests() {
 
 runTests().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("chat polish html-card & user-fold test failed: %v\n%s", err, string(out))
 	}

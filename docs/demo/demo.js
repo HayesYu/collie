@@ -172,6 +172,7 @@
       running: demoPlugins.filter((x) => x.state === "connected").length,
       stopped: demoPlugins.filter((x) => x.state !== "connected" && x.state !== "error").length,
       error: demoPlugins.filter((x) => x.state === "error").length,
+      update_available: demoPlugins.filter((x) => !x.readonly && x.update_available).length,
     },
   });
   let demoPeersEnabled = true;
@@ -461,6 +462,8 @@
       description: "通过本机已登录会话轮询外部聊天频道，命中前缀指令后附带前文上下文转发至 Collie 主会话。",
       kind: "service",
       version: "0.4.2",
+      latest_version: "0.5.0",
+      update_available: true,
       icon: "chat",
       enabled: true,
       state: "connected",
@@ -743,7 +746,7 @@
     bin: "collie", hook_key: "demo-key", router_dir: "~/.collie/router",
     policies: [{ source: "chat", action: "respond" }, { source: "github", action: "candidate" }, { source: "timer", action: "respond" }],
     settings: {
-      router_kind: "claude", router_model: "sonnet", router_fallback_kind: "", router_fallback_model: "", worker_model: "", worker_effort: "", worker_kind: "codex", worker_cwd: "~/code", worker_machine: "", notify_level: "normal", stall_minutes: 20, reply_chars: 400, rotate_pct: 70, dream_at: "04:00", ask_permissions: false,
+      router_kind: "claude", router_model: "sonnet", router_fallback_kind: "", router_fallback_model: "", worker_model: "", worker_effort: "", worker_kind: "codex", worker_cwd: "~/code", worker_machine: "", notify_level: "normal", default_web_plugin: "", stall_minutes: 20, reply_chars: 400, rotate_pct: 70, dream_at: "04:00", ask_permissions: false,
       morning_brief: { enabled: false, at: "09:00" },
       weekly_review: { enabled: false, day: "mon", at: "09:00" },
       stale_follow: { enabled: false, at: "17:30" },
@@ -882,6 +885,7 @@
       refreshing: false,
       refresh_cooldown_sec: cd,
       agents: localAgents,
+      token_usage: { today_tokens: 12400000, week_tokens: 84000000 },
     };
     if (allMachines) {
       snap.machines = [
@@ -895,6 +899,7 @@
           refreshing: false,
           refresh_cooldown_sec: cd,
           agents: localAgents,
+          token_usage: { today_tokens: 8200000, week_tokens: 58000000 },
         },
         {
           machine: machines[1]?.id || "macbook",
@@ -904,6 +909,7 @@
           updated_at: demoQuotaUpdatedAt,
           stale: false,
           refreshing: false,
+          token_usage: { today_tokens: 4200000, week_tokens: 26000000 },
           agents: [
             {
               kind: "codex",
@@ -1695,6 +1701,15 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       pushAll();
       return json({ ok: true, plugin: demoPluginView(item), output: "ok" });
     }
+    const plugAutoM = /^\/api\/super\/plugins\/([^/]+)\/autostart$/.exec(p);
+    if (plugAutoM && method === "POST") {
+      const pid = decodeURIComponent(plugAutoM[1]);
+      const item = demoPlugins.find((x) => x.id === pid);
+      if (!item) return json({ error: "unknown plugin" }, 404);
+      item.auto_start = !!body.auto_start;
+      pushAll();
+      return json({ ok: true, plugin: demoPluginView(item) });
+    }
     const plugCfgM = /^\/api\/super\/plugins\/([^/]+)\/config$/.exec(p);
     if (plugCfgM) {
       const pid = decodeURIComponent(plugCfgM[1]);
@@ -1717,6 +1732,70 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const item = demoPlugins.find((x) => x.id === pid);
       if (!item) return json({ error: "unknown plugin" }, 404);
       return json({ lines: item._logs || [], source: item.log_source || "stdout", truncated: false, updated_at: new Date().toISOString() });
+    }
+    if (p === "/api/super/plugins/update" && method === "POST") {
+      if (body.dry_run || !body.preview_token) {
+        const tok = "demo-batch-upd-" + Math.random().toString(36).slice(2, 10);
+        const items = demoPlugins.map((it) => {
+          if (it.update_available && it.latest_version) {
+            return {
+              id: it.id,
+              name: it.name,
+              kind: it.kind,
+              status: "update_available",
+              has_update: true,
+              current_version: it.version,
+              latest_version: it.latest_version,
+              source: it.source,
+              diff: {
+                has_changes: true,
+                requires_confirmation: false,
+                changes: [],
+              },
+            };
+          }
+          return {
+            id: it.id,
+            name: it.name,
+            kind: it.kind,
+            status: "up_to_date",
+            has_update: false,
+            current_version: it.version,
+            latest_version: it.version,
+            source: it.source,
+          };
+        });
+        const avail = items.filter((x) => x.status === "update_available").length;
+        const up = items.filter((x) => x.status === "up_to_date").length;
+        return json({
+          dry_run: true,
+          preview_token: avail > 0 ? tok : "",
+          requires_confirmation: false,
+          items,
+          errors: [],
+          summary: { total: items.length, update_available: avail, updated: 0, up_to_date: up, skipped: 0, failed: 0 },
+        });
+      }
+      const sel = new Set(Array.isArray(body.selected_ids) && body.selected_ids.length ? body.selected_ids : demoPlugins.filter((x) => x.update_available).map((x) => x.id));
+      let updated = 0, up = 0;
+      const items = demoPlugins.map((it) => {
+        if (it.update_available && sel.has(it.id)) {
+          const prev = it.version;
+          it.version = it.latest_version || it.version;
+          it.update_available = false;
+          updated++;
+          return { id: it.id, name: it.name, kind: it.kind, status: "updated", current_version: prev, latest_version: it.version, plugin: demoPluginView(it) };
+        }
+        up++;
+        return { id: it.id, name: it.name, kind: it.kind, status: "up_to_date", current_version: it.version, latest_version: it.version };
+      });
+      pushAll();
+      return json({
+        dry_run: false,
+        items,
+        errors: [],
+        summary: { total: items.length, update_available: 0, updated, up_to_date: up, skipped: 0, failed: 0 },
+      });
     }
     const plugUpdM = /^\/api\/super\/plugins\/([^/]+)\/update$/.exec(p);
     if (plugUpdM && method === "POST") {
@@ -2209,6 +2288,15 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/say") {
       const inPlace = !!body.in_place && !!body.re && !body.pick;
       return json({ ok: true, entry: collieSay(body.text || "", body.re, body.client_msg_id, !!body.pick, inPlace), ...(body.pick ? { picked: true } : {}), ...(inPlace ? { in_place: true } : {}) });
+    }
+    if (p === "/api/super/resend" && method === "POST") {
+      return json({ ok: true, entry_id: body.entry_id || "", state: "queued" });
+    }
+    if (p === "/api/super/ask-reply" && method === "POST") {
+      const id = String(body.entry_id || "");
+      const ent = superEntries.find((e) => e && e.id === id);
+      if (ent && ent.silent_ack) ent.silent_ack = false;
+      return json({ ok: true, entry_id: id, state: "queued" });
     }
     if (p.startsWith("/api/super/worker/")) {
       const wn = decodeURIComponent(p.slice("/api/super/worker/".length));

@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,9 +8,7 @@ import (
 
 func TestWebDrawerReturnStackAllViewports(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -114,6 +111,8 @@ function makeEl(id = "", tagName = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 776, left: 0, right: 390, width: 390, height: 776 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -519,13 +518,14 @@ assert.equal(T.getNotesOpen(), true, "browser back restores notes drawer");
 assert.equal(npBody.scrollTop, 166);
 assert.equal(T.getReturnStack().length, 0);
 
-// ── Case 2: 小本本 (话题 Tab + scrollTop=210) -> 话题抽屉 -> close × returns to 小本本 话题 Tab + scrollTop=210 ──
+// ── Case 2: 小本本 (话题 Tab + scrollTop=210) -> 话题抽屉 -> ← 返回小本本 / × 一键关闭回主聊天 ──
 openMobileNotes("threads", 210);
 const thItem = makeEl("th-pick-e1", "BUTTON");
 thItem.dataset.thPick = "e1";
 thItem.dataset.thLatest = "e3";
 thItem.closest = (sel) => (sel === "[data-th-pick]" ? thItem : null);
 
+const histBefore2 = histIdx;
 getEl("#collie-threads-list").dispatch("click", { target: thItem, button: 0 });
 assert.equal(T.getActiveThreadRoot(), "e1");
 assert.equal(visibleDrawerCount(), 1, "zero stacked drawers: notes hidden immediately when thread opens");
@@ -533,29 +533,52 @@ assert.equal(tdBack.hidden, false, "#td-back visible");
 assert.equal(getEl("#td-return-label").textContent, "小本本");
 assert.deepEqual(T.getReturnStack(), [{ kind: "notes", tab: "threads", scrollTop: 210 }]);
 
-// Regular close button (#td-close) returns to notes with 话题 tab & scrollTop preserved
-tdClose.dispatch("click");
+// Top-left ← (#td-return) returns to notes with 话题 tab & scrollTop preserved
+tdBack.dispatch("click");
 assert.equal(T.getActiveThreadRoot(), null);
 assert.equal(T.getNotesOpen(), true);
 assert.equal(T.getSidePaneActiveMode(), "threads", "preserves 话题 tab on return");
 assert.equal(npBody.scrollTop, 210, "preserves notes scrollTop on return");
 assert.equal(visibleDrawerCount(), 1);
+assert.equal(histIdx, histBefore2);
 
-// ── Case 3: 小本本 (进行中 Tab + scrollTop=92) -> 文件预览抽屉 -> < 小本本 returns cleanly ──
+// Re-enter thread drawer from notes, then click × (#td-close) -> directly closes straight to main chat & clears stack/history
+getEl("#collie-threads-list").dispatch("click", { target: thItem, button: 0 });
+assert.equal(T.getActiveThreadRoot(), "e1");
+assert.equal(T.getReturnStack().length, 1);
+tdClose.dispatch("click");
+assert.equal(T.getActiveThreadRoot(), null);
+assert.equal(T.getNotesOpen(), false, "clicking #td-close dismisses straight to main chat without reopening notes");
+assert.equal(T.getReturnStack().length, 0, "clicking #td-close clears drawerReturnStack");
+assert.equal(tdBack.hidden, true);
+assert.equal(histIdx, histBefore2, "clicking #td-close unwinds synthetic drawer history");
+
+// ── Case 3: 小本本 (进行中 Tab + scrollTop=92) -> 文件预览抽屉 -> < 小本本 返回 / × 一键关闭 ──
 openMobileNotes("notes", 92);
 const npFile = makeEl("np-f1", "BUTTON");
 npFile.dataset.npFile = "/tmp/demo/plan.md";
 npFile.closest = (sel) => (sel === "[data-np-file]" ? npFile : null);
+const histBefore3 = histIdx;
 notesPane.dispatch("click", { target: npFile, button: 0 });
 assert.equal(getEl("#app").classList.contains("has-file"), true);
 assert.equal(visibleDrawerCount(), 1, "only file drawer visible");
 assert.equal(fvBack.hidden, false);
 assert.equal(getEl("#fv-return-label").textContent, "小本本");
-fvDrawer.dispatch("click", { target: fvClose });
+fvBack.dispatch("click");
 assert.equal(getEl("#app").classList.contains("has-file"), false);
-assert.equal(T.getNotesOpen(), true, "closing file drawer returns to notes");
+assert.equal(T.getNotesOpen(), true, "clicking < 小本本 returns to notes");
 assert.equal(T.getSidePaneActiveMode(), "notes");
 assert.equal(npBody.scrollTop, 92);
+assert.equal(histIdx, histBefore3);
+
+// Re-enter file drawer from notes, then click × -> closes directly to main chat & clears stack/history
+notesPane.dispatch("click", { target: npFile, button: 0 });
+assert.equal(getEl("#app").classList.contains("has-file"), true);
+fvDrawer.dispatch("click", { target: fvClose });
+assert.equal(getEl("#app").classList.contains("has-file"), false);
+assert.equal(T.getNotesOpen(), false, "clicking file × dismisses straight to main chat without reopening notes");
+assert.equal(T.getReturnStack().length, 0);
+assert.equal(histIdx, histBefore3);
 
 // ── Case 3b: 小本本「进行中」无 Worker (空心点) 任务 -> 直接在 #file-view 打开任务 .md + < 小本本 返回 ──
 openMobileNotes("notes", 124);
@@ -627,8 +650,8 @@ assert.equal(getEl("#app").classList.contains("has-file"), true);
 assert.equal(T.getActiveThreadRoot(), null);
 assert.equal(visibleDrawerCount(), 1);
 assert.equal(fvBack.hidden, false);
-assert.equal(getEl("#fv-return-label").textContent, "话题");
-assert.equal(fvBack.getAttribute("aria-label"), "返回话题");
+assert.equal(getEl("#fv-return-label").textContent, "帮忙修分页");
+assert.equal(fvBack.getAttribute("aria-label"), "返回帮忙修分页");
 assert.equal(T.getReturnStack()[0].kind, "thread");
 assert.equal(T.getReturnStack()[0].entryId, "e1");
 assert.equal(T.getReturnStack()[0].scrollTop, 180);
@@ -652,7 +675,7 @@ fpathLink.closest = (sel) => {
 };
 doc.dispatch("click", { target: fpathLink, button: 0 });
 assert.equal(getEl("#app").classList.contains("has-file"), true);
-assert.equal(getEl("#fv-return-label").textContent, "话题");
+assert.equal(getEl("#fv-return-label").textContent, "帮忙修分页");
 dragDownDrawer(fvHandle, fvDrawer);
 assert.equal(getEl("#app").classList.contains("has-file"), false, "swiping down file drawer closes it");
 assert.equal(T.getActiveThreadRoot(), null, "swiping down file drawer returns straight to main chat without reopening thread");
@@ -668,7 +691,8 @@ tdWorkerLink.closest = (sel) => (sel === "a.td-worker[data-td-worker]" ? tdWorke
 getEl("#td-workers").dispatch("click", { target: tdWorkerLink, button: 0 });
 assert.equal(T.getActiveWorkerKey(), "fix-alpha");
 assert.equal(wdBack.hidden, false);
-assert.equal(getEl("#wd-return-label").textContent, "话题");
+assert.equal(getEl("#wd-return-label").textContent, "帮忙修分页");
+assert.equal(wdBack.getAttribute("aria-label"), "返回帮忙修分页");
 assert.equal(T.getReturnStack().length, 1);
 
 getEl("#wd-thread-btn").dataset.wdThread = "e1";
@@ -687,7 +711,7 @@ assert.equal(getEl("#td-return-label").textContent, "小本本");
 tdBody.scrollTop = 240;
 getEl("#td-list").dispatch("click", { target: tdFileBtn, button: 0 });
 assert.equal(getEl("#app").classList.contains("has-file"), true);
-assert.equal(getEl("#fv-return-label").textContent, "话题");
+assert.equal(getEl("#fv-return-label").textContent, "帮忙修分页");
 assert.equal(T.getReturnStack().length, 2, "2-level stack: [notes, thread]");
 
 // Step back 1: file -> thread (retains < 小本本!)
@@ -822,8 +846,8 @@ getEl("#td-list").dispatch("click", { target: tdFileBtn, button: 0 });
 assert.equal(getEl("#app").classList.contains("has-file"), true, "1194 话题->.md opens file");
 assert.equal(T.getActiveThreadRoot(), null);
 assert.equal(fvBack.hidden, false, "1194 thread->file shows #fv-return");
-assert.equal(getEl("#fv-return-label").textContent, "话题");
-assert.equal(fvBack.getAttribute("aria-label"), "返回话题");
+assert.equal(getEl("#fv-return-label").textContent, "帮忙修分页");
+assert.equal(fvBack.getAttribute("aria-label"), "返回帮忙修分页");
 assert.equal(fvBack.dataset.returnKind, "thread");
 assert.equal(T.getReturnStack()[0].kind, "thread");
 assert.equal(T.getReturnStack()[0].entryId, "e1");
@@ -1063,9 +1087,7 @@ function assertFvBackToWorker() {
   process.exit(1);
 });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("drawer return stack (all viewports) test failed: %v\n%s", err, out)
 	}

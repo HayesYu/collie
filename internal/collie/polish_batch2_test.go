@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -352,10 +351,7 @@ func TestPolishBatch2IPhoneDuoAndCriOS(t *testing.T) {
 		t.Fatalf("sseWriter.comment must emit named event: ping for CriOS watchdog, got %q", gotSSE)
 	}
 
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -435,6 +431,8 @@ function makeEl(id = "", tagName = "DIV") {
     append() {}, appendChild(c) { return c; }, removeChild(c) { return c; },
     getBoundingClientRect() { return { top: 0, left: 0, right: 800, bottom: 500, width: 800, height: 500 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -617,8 +615,7 @@ assert.ok(scrollToCalls.some(([x, y]) => x === 0 && y === 0), "narrow CriOS keyb
 
 console.log("OK: iPhone Duo P0-0 and CriOS 5 P0s verified");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("iPhone Duo & CriOS test failed: %v\n%s", err, string(out))
 	}
@@ -812,10 +809,7 @@ func TestPolishBatch2Peer401DegradeAndMemoryBackup(t *testing.T) {
 
 func TestPolishBatch2ClickableWorkerReportBanner(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -896,6 +890,8 @@ function makeEl(id = "", tagName = "DIV") {
     removeChild(n) { el.children = el.children.filter((x) => x !== n); return n; },
     getBoundingClientRect() { return { top: 0, left: 0, right: 800, bottom: 600, width: 800, height: 600 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -1055,8 +1051,7 @@ assert.deepEqual({ ...target }, { worker: "wk-just-stopped", paneId: "", histId:
   console.log("OK: clickable worker report banner verified");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("clickable worker report banner test failed: %v\n%s", err, string(out))
 	}
@@ -1107,10 +1102,7 @@ func TestPolishBatch2ClaudeAutoCompactDivider(t *testing.T) {
 	}
 
 	// 5b) Frontend rendering: centered light collapsed <details class="compact-sep"> (zero dark .msg.user), open state preserved across updates.
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -1162,6 +1154,8 @@ function makeEl(id = "", tagName = "DIV") {
     append() {}, appendChild(c) { return c; }, removeChild(c) { return c; },
     getBoundingClientRect() { return { top: 0, left: 0, right: 600, bottom: 600, width: 600, height: 600 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -1238,8 +1232,7 @@ assert.ok(wdEl.innerHTML.includes('data-compact-key="' + keyMatch[1] + '" open>'
 
 console.log("OK: Claude auto-compact continuation divider verified");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("Claude auto-compact divider test failed: %v\n%s", err, string(out))
 	}

@@ -1,27 +1,28 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 // TestWebMsgGroupSepSplitRules locks the consecutive-Collie grouping contract
 // for the main timeline (web/app.js + web/app.css):
-//   - different reply targets / a rendered quote bar force independent rows;
-//   - decision cards (--opt options or --check) on either side force a split;
-//   - a multi-message thread boundary on the previous row and the 10-minute
-//     time window reuse the existing separation signals;
-//   - only true same-run plain supplements keep the quiet .cont rail, which
-//     must carry the wider-than-paragraph rhythm and the restrained hairline.
+//   - adjacent Collie messages within 10 minutes (same sender avatar, with no
+//     intervening human message, visible event, date/time/unread separator)
+//     ALWAYS group into .say.cont (including cross-topic replies, quoted bars,
+//     decision cards, and source badges) so only the first message shows the
+//     Collie avatar;
+//   - subsequent consecutive Collie rows hide the duplicate avatar while keeping
+//     identical left gutter alignment for body text and quote bars, separated by
+//     clean whitespace only (no divider line) with breathing room;
+//   - gaps > 10 minutes, non-Collie rows, and peer-note sender switches start a
+//     fresh group with a visible avatar.
 //
 // The pure helper is extracted from its marked block in app.js and table-tested
 // in Node, mirroring the DOM-harness pattern in v0294_ui_test.go.
 func TestWebMsgGroupSepSplitRules(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -45,22 +46,56 @@ assert.ok(appSrc.indexOf("prevCollieHasEntry") === -1, "old prevCollieHasEntry g
 assert.ok(appSrc.indexOf("cont ? \"\" :") !== -1, "avatar must still be gated on cont");
 assert.ok(appSrc.indexOf("<img src=\"/icon.svg\" alt=\"\">") !== -1, "avatar img markup must remain");
 
-// 2) Static CSS contracts: same-run cont rhythm is wider than a paragraph and
-//    gets a restrained theme-adaptive hairline; the row itself stays frameless.
-assert.ok(cssSrc.indexOf(".thread > .say.cont { margin-top: calc(20px - var(--thread-gap)); }") !== -1, "cont boundary rhythm must be 20px effective");
-assert.ok(cssSrc.indexOf(".thread > .say.cont { margin-top: calc(22px - var(--thread-gap)); }") === -1, "old 22px cont rhythm must be gone");
-assert.ok(cssSrc.indexOf(".thread > .say.cont { margin-top: calc(10px - var(--thread-gap)); }") === -1, "old 10px cont rhythm must be gone");
-assert.ok(cssSrc.indexOf("#v-collie .thread > .say.cont::after {") !== -1, "cont hairline rule missing");
-const hairIdx = cssSrc.indexOf("#v-collie .thread > .say.cont::after {");
-const hairBlock = cssSrc.slice(hairIdx, cssSrc.indexOf("}", hairIdx));
-assert.ok(hairBlock.indexOf("top: -10px;") !== -1, "hairline must sit at the midpoint of the 20px rhythm");
-assert.ok(hairBlock.indexOf("left: calc(var(--say-av, 26px) + var(--say-gap, 12px));") !== -1, "hairline must align to the message column");
-assert.ok(hairBlock.indexOf("color-mix(in srgb, var(--line-2) 72%, var(--bg))") !== -1, "hairline must use a theme-adaptive restrained mix");
-assert.ok(hairBlock.indexOf("pointer-events: none;") !== -1, "hairline must not intercept pointer events");
+// 2) Static CSS contracts: same-run cont rhythm and the trailing gap after a
+//    message stay pure whitespace (no divider line); the row itself stays
+//    frameless. Intra-message prose→receipt spacing (6px) stays tighter than
+//    same-run continuation (32px) < human→Collie (34px) < Collie→human/new group (40px),
+//    and stays scoped to #v-collie.
+assert.ok(
+  cssSrc.indexOf(".msg.assistant > :has(+ :is(.reply-receipt, .reply-receipt-wrap, .inplace-receipts)) { margin-bottom: 6px; }") !== -1,
+  "intra-message prose→receipt margin must tighten to 6px so receipt groups closely with its message",
+);
+assert.ok(cssSrc.indexOf("#v-collie .thread > .say.cont { margin-top: calc(32px - var(--thread-gap)); }") !== -1, "cont boundary must be scoped to #v-collie with a calibrated 32px effective gap");
+assert.ok(!/(?:^|\n)\.thread > \.say\.cont\s*\{/.test(cssSrc), ".thread > .say.cont must not leak outside #v-collie scope");
+assert.ok(cssSrc.indexOf(".say.cont { margin-top: calc(36px - var(--thread-gap)); }") === -1, "inverted 36px cont rhythm must be gone");
+assert.ok(cssSrc.indexOf(".say.cont { margin-top: calc(38px - var(--thread-gap)); }") === -1, "non-cont breathing gap belongs to the sibling rule, not the cont rule");
+assert.ok(cssSrc.indexOf(".say.cont { margin-top: calc(20px - var(--thread-gap)); }") === -1, "old cramped 20px cont rhythm must be gone");
+assert.ok(cssSrc.indexOf(".say.cont { margin-top: calc(22px - var(--thread-gap)); }") === -1, "old 22px cont rhythm must be gone");
+assert.ok(cssSrc.indexOf(".say.cont { margin-top: calc(10px - var(--thread-gap)); }") === -1, "old 10px cont rhythm must be gone");
+assert.ok(
+  cssSrc.indexOf("#v-collie .thread > .mine + .say:not(.working-row) { margin-top: calc(34px - var(--thread-gap)); }") !== -1,
+  "human→Collie turn must keep a 34px effective gap below .mine .msg-acts",
+);
+assert.ok(
+  cssSrc.indexOf("#v-collie .thread > .say:not(.working-row) + .say:not(.cont):not(.working-row),") !== -1
+  && cssSrc.indexOf("#v-collie .thread > .say:not(.working-row) + .mine { margin-top: calc(40px - var(--thread-gap)); }") !== -1,
+  "next message row after a Collie reply must keep a 40px effective band below the floating action bar (wider than 32px cont)",
+);
+const contGapMatch = cssSrc.match(/#v-collie \.thread > \.say\.cont \{ margin-top: calc\((\d+)px - var\(--thread-gap\)\); \}/);
+const humanTurnMatch = cssSrc.match(/#v-collie \.thread > \.mine \+ \.say:not\(\.working-row\) \{ margin-top: calc\((\d+)px - var\(--thread-gap\)\); \}/);
+const turnGapMatch = cssSrc.match(/#v-collie \.thread > \.say:not\(\.working-row\) \+ \.mine \{ margin-top: calc\((\d+)px - var\(--thread-gap\)\); \}/);
+assert.ok(contGapMatch && humanTurnMatch && turnGapMatch, "must parse cont, human→Collie, and Collie→human gap values");
+assert.ok(Number(contGapMatch[1]) >= 30 && Number(contGapMatch[1]) <= 34, "cont gap must stay in 30-34px, got " + contGapMatch[1]);
+assert.ok(Number(humanTurnMatch[1]) >= 32 && Number(humanTurnMatch[1]) <= 36, "human→Collie gap must stay in 32-36px, got " + humanTurnMatch[1]);
+assert.ok(Number(turnGapMatch[1]) >= 38 && Number(turnGapMatch[1]) <= 42, "turn gap must stay in 38-42px, got " + turnGapMatch[1]);
+assert.ok(Number(contGapMatch[1]) < Number(turnGapMatch[1]), "speaker turn gap must exceed same-run continuation gap");
+assert.ok(cssSrc.indexOf(".say.cont .avatar { border-color: transparent; background: none; visibility: hidden; }") !== -1, ".say.cont .avatar must keep grid gutter while hiding duplicate avatar");
+assert.ok(cssSrc.indexOf("#v-collie .thread > .say.cont::after") === -1, "consecutive Collie rows must not draw a 1px hairline divider");
+assert.ok(!/\.say\.cont::after/.test(cssSrc), "no .say.cont::after hover/transition divider rules may remain");
+// Unread and day separators are distinct affordances and must survive untouched.
+assert.ok(cssSrc.indexOf(".unread-sep") !== -1, "unread separator styles must remain");
+assert.ok(cssSrc.indexOf(".day-sep") !== -1, "day separator styles must remain");
 
-// 2a) Spacing calibration: consecutive human bubbles compress inside one burst,
-//     and the time separator keeps 10px below its line on desktop and mobile.
-assert.ok(cssSrc.indexOf("#super-thread > .mine + .mine { margin-top: calc(12px - var(--thread-gap)); }") !== -1, "consecutive .mine bubbles must compress to a 12px effective gap");
+// 2a) Spacing calibration: consecutive human bubbles stay tighter than Collie continuations
+//     (30px < 32px) while clearing the 26px floating .mine .msg-acts bar and 20px corner paw;
+//     quoted/pinned/source-badged consecutive human rows use the full 34px band so hover actions
+//     never collide with .re; time separator keeps 10px below its line on desktop and mobile.
+assert.ok(cssSrc.indexOf("#super-thread > .mine + .mine { margin-top: calc(30px - var(--thread-gap)); }") !== -1, "consecutive .mine bubbles must keep a 30px effective gap to clear .mine .msg-acts and corner paw");
+assert.ok(
+  cssSrc.indexOf("#super-thread > .mine + .mine:is(.has-quote, .is-pinned, :has(> .re, > .pin-ind, > .src-badge)) { margin-top: calc(34px - var(--thread-gap)); }") !== -1,
+  "consecutive .mine with top quote/pin/source header must keep a 34px effective gap so hover .msg-acts never overlaps .re",
+);
+assert.ok(cssSrc.indexOf("#super-thread > .mine + .mine { margin-top: calc(12px - var(--thread-gap)); }") === -1, "old cramped 12px .mine + .mine gap that collided with .msg-acts/.re must be gone");
 assert.ok(cssSrc.indexOf(".thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 calc(10px - var(--thread-gap)); }") !== -1, "time separator must keep 10px below its line (desktop and mobile)");
 assert.ok(cssSrc.indexOf(".thread > .time-sep { margin: calc(18px - var(--thread-gap)) 0 6px; }") === -1, "old 6px time-sep bottom margin (34px effective) must be gone");
 
@@ -110,23 +145,22 @@ const B = sandbox.__b;
 assert.strictEqual(B.COLLIE_CONT_MAX_GAP_MS, 10 * 60 * 1000, "window must reuse the existing 10-minute threshold");
 
 const T0 = 1000000000000;
-const plainPrev = { role: "collie", key: "c1", at: T0, re: null, hasDecisionCard: false, threadRoot: "" };
-const plainCur = (over) => Object.assign({ role: "collie", key: "c2", at: T0 + 20000, re: null, hasDecisionCard: false, quoteVisible: false, threadRoot: "" }, over || {});
+const plainPrev = { role: "collie", key: "c1", at: T0, re: null, senderKey: "collie", hasDecisionCard: false, threadRoot: "" };
+const plainCur = (over) => Object.assign({ role: "collie", key: "c2", at: T0 + 20000, re: null, senderKey: "collie", hasDecisionCard: false, quoteVisible: false, threadRoot: "" }, over || {});
 const cases = [
   { name: "plain same-run supplements join", prev: plainPrev, cur: plainCur(), join: true, reason: "same-run" },
-  { name: "current --opt/--check decision card splits", prev: plainPrev, cur: plainCur({ hasDecisionCard: true }), join: false, reason: "decision-card-current" },
-  { name: "previous decision card splits", prev: Object.assign({}, plainPrev, { hasDecisionCard: true }), cur: plainCur(), join: false, reason: "decision-card-prev" },
-  { name: "rendered quote bar on later row splits", prev: plainPrev, cur: plainCur({ re: { entry: "u9" }, quoteVisible: true }), join: false, reason: "quote-bar" },
-  { name: "different reply_to entry targets split", prev: Object.assign({}, plainPrev, { re: { entry: "u1" } }), cur: plainCur({ re: { entry: "u2" } }), join: false, reason: "reply-target" },
-  { name: "different worker reply targets split", prev: Object.assign({}, plainPrev, { re: { worker: "worker-a" } }), cur: plainCur({ re: { worker: "worker-b" } }), join: false, reason: "reply-target" },
-  { name: "new quote anchor with no previous anchor splits", prev: plainPrev, cur: plainCur({ re: { who: "Reviewer", text: "a quoted line" } }), join: false, reason: "reply-target" },
-  { name: "same reply target without visible bar stays same-run", prev: Object.assign({}, plainPrev, { re: { entry: "u1" } }), cur: plainCur({ re: { entry: "u1" } }), join: true, reason: "same-run" },
-  { name: "suppressed self-quote of previous Collie stays grouped", prev: plainPrev, cur: plainCur({ re: { entry: "c1" } }), join: true, reason: "same-run" },
-  { name: "visible self-quote bar splits", prev: plainPrev, cur: plainCur({ re: { entry: "c1" }, quoteVisible: true }), join: false, reason: "quote-bar" },
+  { name: "current --opt/--check decision card still groups consecutive Collie avatar", prev: plainPrev, cur: plainCur({ hasDecisionCard: true }), join: true, reason: "same-run" },
+  { name: "previous decision card still groups consecutive Collie avatar", prev: Object.assign({}, plainPrev, { hasDecisionCard: true }), cur: plainCur(), join: true, reason: "same-run" },
+  { name: "rendered quote bar on later consecutive Collie row still groups", prev: plainPrev, cur: plainCur({ re: { entry: "u9" }, quoteVisible: true }), join: true, reason: "same-run" },
+  { name: "cross-topic / different reply_to entry targets still group", prev: Object.assign({}, plainPrev, { re: { entry: "u1" } }), cur: plainCur({ re: { entry: "u2" } }), join: true, reason: "same-run" },
+  { name: "different worker reply targets still group", prev: Object.assign({}, plainPrev, { re: { worker: "worker-a" } }), cur: plainCur({ re: { worker: "worker-b" } }), join: true, reason: "same-run" },
+  { name: "source badge on consecutive Collie row still groups", prev: plainPrev, cur: plainCur({ hasSourceBadge: true }), join: true, reason: "same-run" },
+  { name: "previous row ending a multi-message thread still groups consecutive Collie", prev: Object.assign({}, plainPrev, { threadRoot: "t1" }), cur: plainCur(), join: true, reason: "same-run" },
+  { name: "consecutive rows inside same multi-message thread join", prev: Object.assign({}, plainPrev, { threadRoot: "t1" }), cur: plainCur({ threadRoot: "t1" }), join: true, reason: "same-run" },
   { name: "gap beyond 10 minutes splits", prev: plainPrev, cur: plainCur({ at: T0 + 11 * 60000 }), join: false, reason: "time-gap" },
   { name: "gap exactly 10 minutes stays grouped", prev: plainPrev, cur: plainCur({ at: T0 + 10 * 60000 }), join: true, reason: "same-run" },
-  { name: "previous row ending a multi-message thread splits", prev: Object.assign({}, plainPrev, { threadRoot: "t1" }), cur: plainCur(), join: false, reason: "thread-boundary" },
-  { name: "consecutive rows inside same multi-message thread join", prev: Object.assign({}, plainPrev, { threadRoot: "t1" }), cur: plainCur({ threadRoot: "t1" }), join: true, reason: "same-run" },
+  { name: "peer-note avatar switch splits from Collie", prev: plainPrev, cur: plainCur({ senderKey: "peer:pal-1" }), join: false, reason: "sender-change" },
+  { name: "Collie reply after peer-note restores Collie avatar", prev: Object.assign({}, plainPrev, { senderKey: "peer:pal-1" }), cur: plainCur({ senderKey: "collie" }), join: false, reason: "sender-change" },
   { name: "non-consecutive previous user splits", prev: { role: "user", key: "u0", at: T0 }, cur: plainCur(), join: false, reason: "not-consecutive" },
   { name: "current non-collie splits", prev: plainPrev, cur: { role: "user", key: "u2", at: T0 + 20000 }, join: false, reason: "not-collie" },
   { name: "missing previous descriptor splits", prev: null, cur: plainCur(), join: false, reason: "not-consecutive" },
@@ -153,9 +187,7 @@ assert.strictEqual(B.collieQuoteTargetKey(null), "");
 
 console.log("msg-group-sep contract checks passed: " + cases.length + " boundary cases");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("msg-group-sep UI contract checks failed: %v\n%s", err, string(out))
 	}

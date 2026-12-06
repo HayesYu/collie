@@ -826,9 +826,7 @@ func TestSuperRouterEnginesIncludesPluginsAndOverrides(t *testing.T) {
 
 func TestWebEnginePluginsContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const assert = require("assert");
@@ -857,9 +855,7 @@ assert.ok(demo.includes('"/api/agent-plugins"'), "demo.js must mock /api/agent-p
 assert.ok(i18n.includes('"set.enginesTitle"') && i18n.includes('"Local engines & command overrides"'), "i18n must include bilingual engine plugin strings");
 console.log("web engine plugin contracts ok");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("web engine plugins contract failed: %v\n%s", err, string(out))
 	}

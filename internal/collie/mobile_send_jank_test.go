@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,10 +8,7 @@ import (
 
 func TestMobileSendJankAndKeyboardFocusJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -1061,8 +1057,7 @@ const mkEntry = (n, role, text) => ({
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("mobile send jank JS test failed: %v\n%s", err, string(out))
 	}

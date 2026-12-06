@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -428,7 +427,7 @@ func TestStateParallelFanOutAndSharedSSEBroadcaster(t *testing.T) {
 	}
 	t.Logf("%d concurrent /api/events clients shared %d Herdr list RPCs (vs %d unshared)", numClients, gotRPCs, numClients*4)
 
-	// 3) Reconnect with matching ?super_etag & ?state_etag skips duplicate initial push, then receives new push on sp.changed().
+	// 3) Reconnect with matching ?super_etag & ?state_etag skips duplicate initial push, then receives new push on sp.markChanged().
 	dedupCtx, dedupCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer dedupCancel()
 	dedupURL := ts.URL + "/api/events?super_etag=" + results[0].superID + "&state_etag=" + results[0].stateID
@@ -465,14 +464,14 @@ func TestStateParallelFanOutAndSharedSSEBroadcaster(t *testing.T) {
 	sp2.mu.Lock()
 	sp2.addEntryLocked("collie", mainThread, "fresh-after-dedup-marker", "", "")
 	sp2.mu.Unlock()
-	sp2.changed()
+	sp2.markChanged()
 	select {
 	case ev := <-gotEvents:
 		if !strings.HasPrefix(ev, "super:") || !strings.Contains(ev, "fresh-after-dedup-marker") {
 			t.Fatalf("unexpected pushed event after mutation: %q", ev[:min(len(ev), 160)])
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for fresh super event after sp.changed()")
+		t.Fatal("timed out waiting for fresh super event after sp.markChanged()")
 	}
 
 	// 4) Closing all SSE subscribers stops the shared broadcaster automatically.
@@ -576,10 +575,7 @@ func TestStaticVersionedImmutableCacheAndPluginIDCache(t *testing.T) {
 
 func TestWebPerfFrontendGuardsNodeVM(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const assert = require("node:assert/strict");
@@ -786,8 +782,7 @@ assert.equal(qs.get("state_etag"), 'W/"st456"');
   assert.equal(fetchCalls.length, beforeHidden, "hidden tab skips /api/history poll");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeScript(t, jsTest, root); err != nil {
 		t.Fatalf("Node VM perf guards test failed: %v\n%s", err, string(out))
 	}
 }

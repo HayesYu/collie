@@ -85,7 +85,7 @@ func serve() {
 	}
 	srv.sup = sup
 	srv.auths = newAuth(sup.db, *token)
-	srv.herdr.onChange = sup.changed
+	srv.herdr.onChange = sup.markChanged
 	loadAgentNames(sup.db, srv.herdr)
 	loadAgentRuns(sup.db, srv.herdr)
 	loadMachineAliases(sup.db, srv.herdr)

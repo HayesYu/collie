@@ -6,7 +6,6 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -389,9 +388,7 @@ func TestPWAFrontendRecoveryAndAvatarContract(t *testing.T) {
 		}
 	}
 
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	// Execute real app.js auth/recovery helpers in a lightweight Node harness.
 	script := `
@@ -450,6 +447,8 @@ function makeEl(id) {
     contains() { return false; },
     dispatch(type, ev = {}) { for (const fn of listeners.get(type) || []) fn(ev); },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 function getEl(sel) {
@@ -626,8 +625,7 @@ const T = sandbox.__authTest;
   assert.equal(reloadCount, 1);
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script, filepath.Join("..", "..", "web", "app.js"))
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, filepath.Join("..", "..", "web", "app.js"))
 	if err != nil {
 		t.Fatalf("node auth/PWA contract failed: %v\n%s", err, out)
 	}

@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"testing/fstest"
@@ -95,9 +94,7 @@ func TestPaneEarlierDeadPaneCodeAndPluginDetectAsTranscript(t *testing.T) {
 
 func TestWebEarlier404TerminalAndEndedWorkerHistoryRouting(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	script := `
 const fs = require("fs");
@@ -304,6 +301,8 @@ function createEnv() {
     };
     Object.setPrototypeOf(el, FakeElement.prototype);
     el.classList = makeClassList(el);
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -522,9 +521,7 @@ run().then(() => {
   process.exit(1);
 });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("earlier terminal VM test failed: %v\n%s", err, string(out))
 	}

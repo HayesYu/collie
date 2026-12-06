@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,9 +22,7 @@ import (
 //     in-place and "全部不处理 / Dismiss all" lives inside #pending-more-menu[popover="auto"].
 func TestUnifiedPendingBarA1A2A3ContractsAndBehaviorJS(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -122,6 +119,8 @@ async function runSuite(label, appSrc) {
       getBoundingClientRect: () => ({ top: 600, bottom: 640, left: 0, right: 400, width: 400, height: 40 }),
       scrollTo(o) { if (o && typeof o.top === "number") el.scrollTop = o.top; },
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
   const els = new Map();
@@ -372,9 +371,7 @@ async function runSuite(label, appSrc) {
   console.log("ALL UNIFIED PENDING BAR A1-A3 TESTS PASSED");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("unified pending bar A1-A3 test failed: %v\n%s", err, string(out))
 	}

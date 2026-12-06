@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -131,10 +130,7 @@ func TestSuperSayClientMsgIDAndRouterTurnKind(t *testing.T) {
 
 func TestTypingIncrementalDomQuoteBusyAndWidenJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -1111,8 +1107,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("node typing/quote/widen test failed: %v\n%s", err, string(out))
 	}

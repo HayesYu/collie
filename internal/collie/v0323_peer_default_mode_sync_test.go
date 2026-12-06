@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -19,9 +18,7 @@ import (
 //     successful save also gets an explicit error toast;
 //   - refreshPeerModalData re-syncs default_mode changed out-of-band.
 func TestWebV0323PeerDefaultModeSync(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -92,6 +89,8 @@ function makeEl(id = "") {
     showModal() { el.open = true; }, close() { el.open = false; el.dispatch("close"); },
     getBoundingClientRect() { return { top: 200, bottom: 236, left: 20, right: 20 + el.offsetWidth, width: el.offsetWidth, height: el.offsetHeight }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -310,9 +309,7 @@ const seedModeItems = (pop) => {
   console.log("OK: v0.3.23 peer default_mode sync contracts passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("v0.3.23 peer default_mode sync tests failed: %v\n%s", err, string(out))
 	}

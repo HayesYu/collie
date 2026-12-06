@@ -24,9 +24,11 @@ import (
 )
 
 const (
-	pluginProxyMaxHTMLBytes = 16 << 20
-	pluginProxyMinGzipBytes = 256
-	pluginProxyGzipLevel    = gzip.DefaultCompression
+	pluginProxyMaxHTMLBytes      = 16 << 20
+	pluginProxyMinGzipBytes      = 256
+	pluginProxyGzipLevel         = gzip.DefaultCompression
+	defaultWebPluginProbeTimeout = 2 * time.Second
+	defaultWebPluginDialTimeout  = 300 * time.Millisecond
 )
 
 var pluginProxyGzipWriterPool = sync.Pool{
@@ -218,6 +220,223 @@ func (m *LocalPluginManager) resolveWebProxyTarget(ctx context.Context, id strin
 	return target, nil
 }
 
+func probeLoopbackTargetReachable(ctx context.Context, target *url.URL) bool {
+	if target == nil {
+		return false
+	}
+	host := strings.TrimSpace(target.Hostname())
+	if host == "" {
+		return false
+	}
+	port := target.Port()
+	if port == "" {
+		port = defaultSchemePort(target.Scheme)
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, defaultWebPluginDialTimeout)
+	defer cancel()
+	dialer := &net.Dialer{Timeout: defaultWebPluginDialTimeout}
+	conn, err := dialLoopbackOnly(dialCtx, dialer, net.DefaultResolver, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// ResolveDefaultWebProxyTarget verifies that plugin id is installed, enabled,
+// healthy, exposes a valid loopback web_url, and currently accepts loopback TCP
+// connections. Returns ("/plugins/<id>/", true) only when all checks succeed;
+// otherwise returns ("", false) so `/` degrades cleanly to native Collie UI.
+func (m *LocalPluginManager) ResolveDefaultWebProxyTarget(ctx context.Context, id string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	id = strings.ToLower(strings.TrimSpace(id))
+	if validateLocalPluginID(id) != nil {
+		return "", false
+	}
+	it, err := m.findByID(id)
+	if err != nil || it.readOnly || it.permError != "" || it.meta.Disabled {
+		return "", false
+	}
+	timeout := effectiveStatusTimeout(&it.manifest)
+	if timeout > defaultWebPluginProbeTimeout {
+		timeout = defaultWebPluginProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	probe := m.probeOne(probeCtx, it, false)
+	statusCmd, _, _, _, _ := m.effectiveCommands(&it.manifest)
+	switch {
+	case len(statusCmd) > 0:
+		if probe.state != "connected" {
+			return "", false
+		}
+	case it.manifest.Kind != "service":
+		if !probe.enabled || probe.state == "disabled" || probe.state == "error" {
+			return "", false
+		}
+	}
+	webURL := m.effectiveWebURL(it, probe)
+	target, ok := parseLoopbackPluginWebURL(webURL)
+	if !ok {
+		return "", false
+	}
+	if !probeLoopbackTargetReachable(probeCtx, target) {
+		m.invalidateCache(it.id)
+		return "", false
+	}
+	return "/plugins/" + it.id + "/", true
+}
+
+func hasNativeEscapeQuery(q url.Values) bool {
+	if !q.Has("native") {
+		return false
+	}
+	v := strings.ToLower(strings.TrimSpace(q.Get("native")))
+	return v != "0" && v != "false" && v != "no"
+}
+
+func isNativeEscapeHeader(raw string) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v != "" && v != "0" && v != "false" && v != "no"
+}
+
+func acceptsHTMLNavigation(accept string) bool {
+	s := strings.ToLower(strings.TrimSpace(accept))
+	if s == "" {
+		return true
+	}
+	for _, part := range strings.Split(s, ",") {
+		mt, _, _ := strings.Cut(strings.TrimSpace(part), ";")
+		mt = strings.TrimSpace(mt)
+		if mt == "text/html" || mt == "application/xhtml+xml" || mt == "text/*" || mt == "*/*" {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldBypassDefaultWebRedirect(r *http.Request) bool {
+	q := r.URL.Query()
+	if hasNativeEscapeQuery(q) || q.Has("pair") || q.Has("peer_invite") || q.Has("lk_mobile_jump_to_browser") || q.Has("lk_jump_to_browser") {
+		return true
+	}
+	if isNativeEscapeHeader(r.Header.Get("X-Collie-Native")) {
+		return true
+	}
+	if strings.TrimSpace(r.Header.Get("X-Forwarded-Prefix")) != "" {
+		return true
+	}
+	if strings.TrimSpace(r.Header.Get("Upgrade")) != "" {
+		return true
+	}
+	if sfd := strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")); sfd != "" && !strings.EqualFold(sfd, "document") {
+		return true
+	}
+	if sfm := strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")); sfm != "" && !strings.EqualFold(sfm, "navigate") {
+		return true
+	}
+	if !acceptsHTMLNavigation(r.Header.Get("Accept")) {
+		return true
+	}
+	return false
+}
+
+// authenticateDefaultWebRoot only authenticates browser document navigations
+// carrying a Hub session cookie or valid ?t=<token>. Unauthenticated requests
+// (including transparent reverse-proxy back-origin fetches whose Hub cookies
+// were stripped by pluginProxy) and Authorization: Bearer API/script calls are
+// excluded so login, QR pairing, and transparent proxy plugins never loop.
+func (s *Server) authenticateDefaultWebRoot(r *http.Request) (mintToken string, stripParams []string, ok bool) {
+	q := r.URL.Query()
+	collectExtra := func(base []string) []string {
+		if at := strings.TrimSpace(q.Get("access_token")); at != "" {
+			if am, adev := s.whoToken(at); am || adev != nil {
+				base = append(base, "access_token")
+			}
+		}
+		return base
+	}
+	if q.Has("t") {
+		t := strings.TrimSpace(q.Get("t"))
+		if t == "" {
+			return "", nil, false
+		}
+		m, dev := s.whoToken(t)
+		if m || (dev != nil && dev.Kind == "browser") {
+			return t, collectExtra([]string{"t"}), true
+		}
+		return "", nil, false
+	}
+	master, dev, _, fromCookie := s.identityWithToken(r)
+	if fromCookie && (master || (dev != nil && dev.Kind == "browser")) {
+		return "", collectExtra(nil), true
+	}
+	return "", nil, false
+}
+
+func (s *Server) resolveDefaultWebPluginRedirect(ctx context.Context) string {
+	if s.node || s.sup == nil || s.sup.plugins == nil {
+		return ""
+	}
+	pluginID := s.sup.defaultWebPlugin()
+	if pluginID == "" {
+		return ""
+	}
+	loc, ok := s.sup.plugins.ResolveDefaultWebProxyTarget(ctx, pluginID)
+	if !ok {
+		return ""
+	}
+	return loc
+}
+
+// rootHandler wraps static asset serving to optionally redirect authenticated
+// browser navigations on `/` to a configured default local web plugin
+// (`/plugins/<id>/`). Default-off (opt-in), loop-safe for transparent proxy
+// plugins, bypassable via `/?native=1` or `X-Collie-Native: 1`, and degrades
+// cleanly to native Collie UI whenever the plugin is missing, disabled, or down.
+func (s *Server) rootHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.node || s.sup == nil || s.sup.plugins == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		pluginID := s.sup.defaultWebPlugin()
+		if pluginID == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if shouldBypassDefaultWebRedirect(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		mintToken, stripParams, authed := s.authenticateDefaultWebRoot(r)
+		if !authed {
+			next.ServeHTTP(w, r)
+			return
+		}
+		loc, ok := s.sup.plugins.ResolveDefaultWebProxyTarget(r.Context(), pluginID)
+		if !ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if mintToken != "" {
+			s.setTokenCookie(w, r, mintToken)
+		}
+		if rawQ := stripQueryParams(r.URL.RawQuery, stripParams); rawQ != "" {
+			loc += "?" + rawQ
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Add("Vary", "Cookie")
+		http.Redirect(w, r, loc, http.StatusFound)
+	})
+}
+
 // pluginAuth authenticates /plugins/{id} and /plugins/{id}/... using Collie Hub's
 // existing session cookie / Bearer token / SSE access_token, plus ?t=<token>
 // for GET/HEAD navigation. Unauthenticated requests are rejected with 401 before
@@ -285,7 +504,8 @@ func (s *Server) pluginProxyRedirect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pluginProxy(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -309,7 +529,7 @@ func (s *Server) pluginProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	target, err := s.sup.plugins.resolveWebProxyTarget(r.Context(), id)
+	target, err := pm.resolveWebProxyTarget(r.Context(), id)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		var nf *localPluginNotFoundError
@@ -1617,5 +1837,5 @@ func renderPluginProxyErrorHTML(id string, status int) string {
 		desc = "The local plugin returned an invalid upstream response."
 	}
 	safeID := html.EscapeString(id)
-	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + title + `</title><style>body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;margin:0;padding:48px 20px;background:#faf9f6;color:#222}main{max-width:460px;margin:0 auto;padding:24px;border:1px solid #e5e2db;border-radius:12px;background:#fff}h1{font-size:18px;margin:0 0 8px}p{font-size:14px;line-height:1.5;color:#555;margin:0 0 12px}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#f3f1ec;padding:2px 6px;border-radius:4px}</style></head><body><main><h1>` + title + ` (` + strconv.Itoa(status) + `)</h1><p>Plugin <code>` + safeID + `</code>: ` + desc + `</p><p>Start or check the plugin in Collie Hub, then reload this page.</p></main></body></html>`
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + title + `</title><style>body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;margin:0;padding:48px 20px;background:#faf9f6;color:#222}main{max-width:460px;margin:0 auto;padding:24px;border:1px solid #e5e2db;border-radius:12px;background:#fff}h1{font-size:18px;margin:0 0 8px}p{font-size:14px;line-height:1.5;color:#555;margin:0 0 12px}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#f3f1ec;padding:2px 6px;border-radius:4px}a{color:#2563eb;text-decoration:none}a:hover{text-decoration:underline}</style></head><body><main><h1>` + title + ` (` + strconv.Itoa(status) + `)</h1><p>Plugin <code>` + safeID + `</code>: ` + desc + `</p><p>Start or check the plugin in Collie Hub, then reload this page.</p><p><a href="/?native=1">Open native Collie Hub</a></p></main></body></html>`
 }

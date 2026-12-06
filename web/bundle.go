@@ -30,8 +30,14 @@ var AppJSFiles = []string{
 	"js/02-sidebar-routing.js",
 	"js/03-collie-header.js",
 	"js/04-collie-chat.js",
+	"js/04b-collie-chat-receipts.js",
+	"js/04c-collie-chat-threads.js",
+	"js/04d-collie-chat-paging.js",
 	"js/05-collie-search.js",
-	"js/06-collie-onboarding-asks.js",
+	"js/06-collie-onboarding.js",
+	"js/06-super-render.js",
+	"js/06-super-scroll.js",
+	"js/06-collie-asks-compose.js",
 	"js/06a-pending-queue.js",
 	"js/07-automation-integrations.js",
 	"js/08-peers.js",
@@ -39,6 +45,8 @@ var AppJSFiles = []string{
 	"js/10-inbox-timers-settings.js",
 	"js/11-sessions-prefs-devices.js",
 	"js/12-agent-view.js",
+	"js/12b-agent-chat-stream.js",
+	"js/12c-agent-thread-render.js",
 	"js/12a-stream-pacer.js",
 	"js/13-worker-timeline.js",
 	"js/14-files-lightbox.js",
@@ -84,11 +92,12 @@ func AssembleAppJS(fsys fs.FS) ([]byte, error) {
 }
 
 // AssembleServedAppJS concatenates AppJSFiles from fsys inside AppJSHeader/AppJSFooter
-// while stripping standalone full-line // comments and blank lines outside strings,
-// regexes, block comments, and template literals to cut HTTP transfer and JS parse cost.
+// while safely stripping comments, blank lines, leading/trailing indentation, and
+// unambiguous separator whitespace outside strings, regex literals, and template
+// bodies to cut HTTP transfer and JS parse cost.
 func AssembleServedAppJS(fsys fs.FS) ([]byte, error) {
 	var buf bytes.Buffer
-	buf.WriteString(AppJSHeader)
+	buf.Write(stripJSCommentLines([]byte(AppJSHeader)))
 	for _, name := range AppJSFiles {
 		part, err := fs.ReadFile(fsys, name)
 		if err != nil {
@@ -100,28 +109,40 @@ func AssembleServedAppJS(fsys fs.FS) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// stripJSCommentLines removes standalone full-line // comment lines (and
-// whitespace-only lines) outside template literals, block comments, and
-// multiline strings, tracking JS strings, regex literals, and nested ${...}
-// template expressions so literal content is never altered.
+// stripJSCommentLines removes JS line comments (standalone and trailing), safe
+// block comments (preserving ASI newlines for multiline block comments and token
+// separation for inline block comments), leading indentation, trailing spaces,
+// blank lines, and unambiguous horizontal spaces adjacent to `, ; ( [ { ) ] }`.
+// It tracks single/double-quoted strings (including backslash continuations),
+// template literals with nested `${...}` expressions, and regex literals
+// `/.../flags` (including character classes and regex-vs-division context) so
+// literal content and URLs like http:// or https:// are never altered.
 func stripJSCommentLines(src []byte) []byte {
 	n := len(src)
 	out := make([]byte, 0, n)
 
-	// templateStack tracks nested `${ ... }` brace depths inside template literals.
-	// When len(templateStack) > 0 and top == 0, we are inside template body text.
+	// tmplStack tracks nested `${ ... }` brace depths inside template literals.
+	// When len(tmplStack) > 0 and top == 0, we are inside template body text.
 	// When top > 0, we are inside a `${ ... }` JS expression with `top` open `{`.
 	var tmplStack []int
+	// parenStack tracks whether each open `(` belongs to an if/while/for/with
+	// condition header so a `/` immediately following its matching `)` is
+	// recognized as a regex literal rather than division.
+	var parenStack []bool
 	inBlock := false
-	var inStr byte // '\'' or '"' for backslash-continued multiline strings
+	blockHasNewline := false
+	var inStr byte // '\'' or '"' for strings (including backslash-continued lines)
 	exprAllowed := true
+	afterDot := false
+	lastKwNeedsParen := false
+	lineStart := true
 	var identBuf [16]byte
 
 	inTemplateBody := func() bool {
 		return len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] == 0
 	}
 	isIdentStart := func(c byte) bool {
-		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
 	}
 	isIdentPart := func(c byte) bool {
 		return isIdentStart(c) || (c >= '0' && c <= '9')
@@ -129,196 +150,370 @@ func stripJSCommentLines(src []byte) []byte {
 	isRegexKeyword := func(word []byte) bool {
 		switch string(word) {
 		case "return", "typeof", "void", "delete", "in", "instanceof", "new",
-			"throw", "case", "of", "yield", "await", "else", "do":
+			"throw", "case", "of", "yield", "await", "else", "do",
+			"export", "default", "extends":
 			return true
 		}
 		return false
 	}
+	isCondParenKeyword := func(word []byte) bool {
+		switch string(word) {
+		case "if", "while", "for", "with":
+			return true
+		}
+		return false
+	}
+	trimTrailingHSpace := func() {
+		for len(out) > 0 && (out[len(out)-1] == ' ' || out[len(out)-1] == '\t' || out[len(out)-1] == '\r') {
+			out = out[:len(out)-1]
+		}
+	}
 
 	i := 0
 	for i < n {
-		lineStart := i
-		lineEnd := i
-		for lineEnd < n && src[lineEnd] != '\n' {
-			lineEnd++
-		}
-		nextLine := lineEnd
-		if nextLine < n && src[nextLine] == '\n' {
-			nextLine++
-		}
-
-		// Standalone comment line or whitespace-only line check when in normal JS state.
-		if !inBlock && inStr == 0 && !inTemplateBody() {
-			p := lineStart
-			for p < lineEnd && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r') {
-				p++
+		c := src[i]
+		if inBlock {
+			if c == '\n' || c == '\r' {
+				blockHasNewline = true
 			}
-			if p == lineEnd || (p+1 < lineEnd && src[p] == '/' && src[p+1] == '/') {
-				i = nextLine
-				continue
-			}
-		}
-
-		out = append(out, src[lineStart:nextLine]...)
-
-		// Advance lexer state across src[lineStart:nextLine].
-		j := lineStart
-		for j < nextLine {
-			c := src[j]
-			if inBlock {
-				if c == '*' && j+1 < nextLine && src[j+1] == '/' {
-					inBlock = false
-					j += 2
-					continue
-				}
-				j++
-				continue
-			}
-			if inStr != 0 {
-				if c == '\\' {
-					if j+1 < nextLine {
-						// Handle CRLF line continuation (\r\n) as one escaped newline.
-						if src[j+1] == '\r' && j+2 < nextLine && src[j+2] == '\n' {
-							j += 3
-						} else {
-							j += 2
+			if c == '*' && i+1 < n && src[i+1] == '/' {
+				inBlock = false
+				i += 2
+				if blockHasNewline {
+					// Per ECMAScript spec, a multiline block comment acts as a
+					// LineTerminator for ASI; preserve a single newline.
+					if !lineStart {
+						trimTrailingHSpace()
+						if len(out) > 0 && out[len(out)-1] != '\n' {
+							out = append(out, '\n')
 						}
-						continue
+						lineStart = true
 					}
-					j++
-					continue
+				} else if !lineStart && len(out) > 0 {
+					last := out[len(out)-1]
+					if last != ' ' && last != '\t' && last != '\n' {
+						out = append(out, ' ')
+					}
 				}
-				if c == inStr || c == '\n' {
-					inStr = 0
-					exprAllowed = false
-					j++
-					continue
-				}
-				j++
 				continue
 			}
-			if inTemplateBody() {
-				if c == '\\' {
-					j += 2
-					continue
+			i++
+			continue
+		}
+		if inStr != 0 {
+			out = append(out, c)
+			if c == '\\' && i+1 < n {
+				// Handle CRLF line continuation (\r\n) as one escaped newline.
+				if src[i+1] == '\r' && i+2 < n && src[i+2] == '\n' {
+					out = append(out, '\r', '\n')
+					i += 3
+				} else {
+					out = append(out, src[i+1])
+					i += 2
 				}
-				if c == '`' {
-					tmplStack = tmplStack[:len(tmplStack)-1]
-					exprAllowed = false
-					j++
-					continue
-				}
-				if c == '$' && j+1 < nextLine && src[j+1] == '{' {
-					tmplStack[len(tmplStack)-1] = 1
-					exprAllowed = true
-					j += 2
-					continue
-				}
-				j++
 				continue
 			}
-
-			// Normal JS code state.
-			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-				j++
-				continue
+			if c == inStr || c == '\n' {
+				inStr = 0
+				exprAllowed = false
+				afterDot = false
+				lastKwNeedsParen = false
 			}
-			if c == '\'' || c == '"' {
-				inStr = c
-				j++
+			i++
+			continue
+		}
+		if inTemplateBody() {
+			if c == '\\' && i+1 < n {
+				out = append(out, c, src[i+1])
+				i += 2
 				continue
 			}
 			if c == '`' {
-				tmplStack = append(tmplStack, 0)
-				j++
+				out = append(out, c)
+				tmplStack = tmplStack[:len(tmplStack)-1]
+				exprAllowed = false
+				afterDot = false
+				lastKwNeedsParen = false
+				lineStart = false
+				i++
 				continue
 			}
-			if c == '/' && j+1 < nextLine {
-				nxt := src[j+1]
-				if nxt == '/' {
-					break // rest of line is inline comment
+			if c == '$' && i+1 < n && src[i+1] == '{' {
+				out = append(out, '$', '{')
+				tmplStack[len(tmplStack)-1] = 1
+				exprAllowed = true
+				afterDot = false
+				lastKwNeedsParen = false
+				lineStart = false
+				i += 2
+				continue
+			}
+			out = append(out, c)
+			i++
+			continue
+		}
+
+		// Normal JS code state.
+		if c == '\r' {
+			i++
+			continue
+		}
+		if c == '\n' {
+			if !lineStart {
+				trimTrailingHSpace()
+				if len(out) > 0 && out[len(out)-1] != '\n' {
+					out = append(out, '\n')
 				}
-				if nxt == '*' {
-					inBlock = true
-					j += 2
-					continue
+				lineStart = true
+			}
+			i++
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			if lineStart {
+				i++
+				continue
+			}
+			if len(out) > 0 && (out[len(out)-1] == ' ' || out[len(out)-1] == '\t') {
+				i++
+				continue
+			}
+			if len(out) > 0 {
+				p := i + 1
+				for p < n && (src[p] == ' ' || src[p] == '\t') {
+					p++
 				}
-				if exprAllowed {
-					// Scan single-line regex literal /.../[flags].
-					j++
-					inClass := false
-					for j < nextLine && src[j] != '\n' {
-						rc := src[j]
-						if rc == '\\' {
-							j += 2
-							continue
-						}
-						if rc == '[' {
-							inClass = true
-						} else if rc == ']' {
-							inClass = false
-						} else if rc == '/' && !inClass {
-							j++
-							break
-						}
-						j++
+				if p < n && src[p] != '\n' && src[p] != '\r' {
+					prev := out[len(out)-1]
+					next := src[p]
+					// No JS multi-character token starts with `, ; ( [ {` or
+					// ends with `, ; ) ] } {`, so horizontal spaces on those
+					// sides can never merge tokens or alter regex/ASI parsing.
+					if prev == ',' || prev == ';' || prev == '(' || prev == '[' || prev == '{' ||
+						next == ',' || next == ';' || next == ')' || next == ']' || next == '}' || next == '{' {
+						i = p
+						continue
 					}
-					exprAllowed = false
-					continue
 				}
 			}
-			if c == '{' {
-				if len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] > 0 {
-					tmplStack[len(tmplStack)-1]++
+			out = append(out, ' ')
+			i++
+			continue
+		}
+		if c == '/' && i+1 < n {
+			nxt := src[i+1]
+			if nxt == '/' {
+				for i < n && src[i] != '\n' {
+					i++
 				}
-				exprAllowed = true
-				j++
+				if i < n && src[i] == '\n' {
+					if !lineStart {
+						trimTrailingHSpace()
+						if len(out) > 0 && out[len(out)-1] != '\n' {
+							out = append(out, '\n')
+						}
+						lineStart = true
+					}
+					i++
+				}
 				continue
 			}
-			if c == '}' {
-				if len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] > 0 {
-					tmplStack[len(tmplStack)-1]--
-					j++
-					continue
-				}
-				exprAllowed = true
-				j++
+			if nxt == '*' {
+				inBlock = true
+				blockHasNewline = false
+				i += 2
 				continue
 			}
-			if isIdentStart(c) {
-				start := j
-				for j < nextLine && isIdentPart(src[j]) {
-					j++
+			if exprAllowed {
+				// Scan single-line regex literal /.../[flags].
+				lineStart = false
+				out = append(out, '/')
+				i++
+				inClass := false
+				for i < n && src[i] != '\n' {
+					rc := src[i]
+					out = append(out, rc)
+					if rc == '\\' && i+1 < n && src[i+1] != '\n' {
+						out = append(out, src[i+1])
+						i += 2
+						continue
+					}
+					if rc == '[' {
+						inClass = true
+					} else if rc == ']' {
+						inClass = false
+					} else if rc == '/' && !inClass {
+						i++
+						break
+					}
+					i++
 				}
-				wlen := j - start
+				for i < n && isIdentPart(src[i]) {
+					out = append(out, src[i])
+					i++
+				}
+				exprAllowed = false
+				afterDot = false
+				lastKwNeedsParen = false
+				continue
+			}
+		}
+
+		lineStart = false
+		if c == '\'' || c == '"' {
+			inStr = c
+			out = append(out, c)
+			afterDot = false
+			lastKwNeedsParen = false
+			i++
+			continue
+		}
+		if c == '`' {
+			tmplStack = append(tmplStack, 0)
+			out = append(out, c)
+			afterDot = false
+			lastKwNeedsParen = false
+			i++
+			continue
+		}
+		if c == '{' {
+			if len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] > 0 {
+				tmplStack[len(tmplStack)-1]++
+			}
+			exprAllowed = true
+			afterDot = false
+			lastKwNeedsParen = false
+			out = append(out, c)
+			i++
+			continue
+		}
+		if c == '}' {
+			out = append(out, c)
+			exprAllowed = true
+			afterDot = false
+			lastKwNeedsParen = false
+			if len(tmplStack) > 0 && tmplStack[len(tmplStack)-1] > 0 {
+				tmplStack[len(tmplStack)-1]--
+			}
+			i++
+			continue
+		}
+		if c == '(' {
+			parenStack = append(parenStack, lastKwNeedsParen)
+			lastKwNeedsParen = false
+			exprAllowed = true
+			afterDot = false
+			out = append(out, c)
+			i++
+			continue
+		}
+		if c == ')' {
+			isCond := false
+			if len(parenStack) > 0 {
+				isCond = parenStack[len(parenStack)-1]
+				parenStack = parenStack[:len(parenStack)-1]
+			}
+			exprAllowed = isCond
+			afterDot = false
+			lastKwNeedsParen = false
+			out = append(out, c)
+			i++
+			continue
+		}
+		if isIdentStart(c) {
+			start := i
+			for i < n && isIdentPart(src[i]) {
+				i++
+			}
+			word := src[start:i]
+			out = append(out, word...)
+			if afterDot {
+				exprAllowed = false
+				lastKwNeedsParen = false
+				afterDot = false
+			} else {
+				wlen := len(word)
 				if wlen <= len(identBuf) {
-					copy(identBuf[:wlen], src[start:j])
+					copy(identBuf[:wlen], word)
 					exprAllowed = isRegexKeyword(identBuf[:wlen])
+					// Preserve `for await (...)` header flag across `await`.
+					if !(lastKwNeedsParen && string(identBuf[:wlen]) == "await") {
+						lastKwNeedsParen = isCondParenKeyword(identBuf[:wlen])
+					}
 				} else {
 					exprAllowed = false
+					lastKwNeedsParen = false
 				}
-				continue
 			}
-			if (c >= '0' && c <= '9') || c == ')' || c == ']' {
-				exprAllowed = false
-				j++
-				continue
-			}
-			// Punctuators/operators after which a regex literal can start.
-			switch c {
-			case '(', '[', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>':
-				exprAllowed = true
-			case '.':
-				exprAllowed = false
-			}
-			j++
+			continue
 		}
-		i = nextLine
+		if (c >= '0' && c <= '9') || c == ']' {
+			out = append(out, c)
+			exprAllowed = false
+			afterDot = false
+			lastKwNeedsParen = false
+			i++
+			continue
+		}
+		if c == '.' {
+			if i+2 < n && src[i+1] == '.' && src[i+2] == '.' {
+				out = append(out, '.', '.', '.')
+				exprAllowed = true
+				afterDot = false
+				lastKwNeedsParen = false
+				i += 3
+				continue
+			}
+			out = append(out, c)
+			exprAllowed = false
+			afterDot = true
+			lastKwNeedsParen = false
+			i++
+			continue
+		}
+		if c == '?' && i+1 < n && src[i+1] == '.' && (i+2 >= n || src[i+2] < '0' || src[i+2] > '9') {
+			out = append(out, '?', '.')
+			exprAllowed = false
+			afterDot = true
+			lastKwNeedsParen = false
+			i += 2
+			continue
+		}
+		if c == '#' {
+			out = append(out, c)
+			exprAllowed = false
+			afterDot = true
+			lastKwNeedsParen = false
+			i++
+			continue
+		}
+		if (c == '+' && i+1 < n && src[i+1] == '+') || (c == '-' && i+1 < n && src[i+1] == '-') {
+			out = append(out, c, c)
+			// Preserve exprAllowed: postfix x++ keeps false, prefix ++x keeps true.
+			afterDot = false
+			lastKwNeedsParen = false
+			i += 2
+			continue
+		}
+		out = append(out, c)
+		afterDot = false
+		lastKwNeedsParen = false
+		// Punctuators/operators after which a regex literal can start.
+		switch c {
+		case '[', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>', '/':
+			exprAllowed = true
+		}
+		i++
+	}
+	trimTrailingHSpace()
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
 	}
 	return out
 }
 
-// AssembleAppCSS concatenates AppCSSFiles from fsys in cascade order.
+// AssembleAppCSS concatenates AppCSSFiles from fsys in cascade order verbatim,
+// preserving comments and formatting for source-level checks and demo builds.
 func AssembleAppCSS(fsys fs.FS) ([]byte, error) {
 	var buf bytes.Buffer
 	for _, name := range AppCSSFiles {
@@ -329,6 +524,318 @@ func AssembleAppCSS(fsys fs.FS) ([]byte, error) {
 		buf.Write(part)
 	}
 	return buf.Bytes(), nil
+}
+
+// AssembleServedAppCSS concatenates AppCSSFiles from fsys in cascade order
+// while safely stripping CSS block comments and redundant whitespace for HTTP
+// serving without altering strings, unquoted url(...) values, descendant
+// combinators, media query operators, or calc(...) operator spacing.
+func AssembleServedAppCSS(fsys fs.FS) ([]byte, error) {
+	var buf bytes.Buffer
+	for _, name := range AppCSSFiles {
+		part, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return nil, err
+		}
+		stripped := stripServedCSS(part)
+		if len(stripped) == 0 {
+			continue
+		}
+		if buf.Len() > 0 && isCSSWordByte(buf.Bytes()[buf.Len()-1]) && isCSSWordByte(stripped[0]) {
+			buf.WriteByte(' ')
+		}
+		buf.Write(stripped)
+	}
+	return buf.Bytes(), nil
+}
+
+func isCSSWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+		b == '_' || b == '-' || b == '%' || b >= 0x80
+}
+
+// stripServedCSS removes CSS /* ... */ comments, blank lines, and redundant
+// whitespace outside quoted strings and unquoted url(...) values while keeping
+// spaces required by calc()/min()/max()/clamp() operators (`+`, `-`, `*`, `/`),
+// media-query keywords (`and (`), descendant pseudo-selectors (`.a :is(...)`),
+// and custom property space values (`--x: ;`).
+func stripServedCSS(src []byte) []byte {
+	n := len(src)
+	out := make([]byte, 0, n)
+	var inStr byte
+	pendingSpace := false
+
+	endsWithURLOpen := func() bool {
+		if len(out) < 4 {
+			return false
+		}
+		k := len(out)
+		if out[k-1] != '(' ||
+			(out[k-2] != 'l' && out[k-2] != 'L') ||
+			(out[k-3] != 'r' && out[k-3] != 'R') ||
+			(out[k-4] != 'u' && out[k-4] != 'U') {
+			return false
+		}
+		if k > 4 && isCSSWordByte(out[k-5]) {
+			return false
+		}
+		return true
+	}
+
+	i := 0
+	for i < n {
+		c := src[i]
+		if inStr != 0 {
+			out = append(out, c)
+			if c == '\\' && i+1 < n {
+				out = append(out, src[i+1])
+				i += 2
+				continue
+			}
+			if c == inStr {
+				inStr = 0
+			}
+			i++
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			prevWord := len(out) > 0 && isCSSWordByte(out[len(out)-1])
+			i += 2
+			for i < n {
+				if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			if prevWord && i < n && isCSSWordByte(src[i]) {
+				pendingSpace = true
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			pendingSpace = true
+			i++
+			continue
+		}
+		// Drop trailing ';' immediately before '}'.
+		if c == '}' && len(out) > 0 && out[len(out)-1] == ';' {
+			out = out[:len(out)-1]
+			pendingSpace = false
+		}
+		if pendingSpace && len(out) > 0 {
+			prev := out[len(out)-1]
+			if prev == ':' && (c == ';' || c == '}') {
+				// Preserve CSS custom property space values such as `--flag: ;`.
+				out = append(out, ' ')
+			} else {
+				// Never strip space before `:` (descendant pseudo-selectors like
+				// `.a :hover` / `#v-collie :is(...)`), around `+ - * /` (calc()),
+				// or before `(` / after `)` (`and (`, `translateX(1px) scale(2)`).
+				omit := prev == '{' || prev == '}' || prev == ';' || prev == ',' || prev == '>' || prev == '~' || prev == ':' || prev == '(' ||
+					c == '{' || c == '}' || c == ';' || c == ',' || c == '>' || c == '~' || c == ')'
+				if !omit {
+					out = append(out, ' ')
+				}
+			}
+		}
+		pendingSpace = false
+		if c == '\'' || c == '"' {
+			inStr = c
+		}
+		out = append(out, c)
+		i++
+
+		// Preserve unquoted url(...) values verbatim (only trimming outer spaces).
+		if c == '(' && endsWithURLOpen() {
+			p := i
+			for p < n && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r' || src[p] == '\f') {
+				p++
+			}
+			if p < n && src[p] != '\'' && src[p] != '"' {
+				i = p
+				urlStart := len(out)
+				for i < n {
+					uc := src[i]
+					if uc == '\\' && i+1 < n {
+						out = append(out, uc, src[i+1])
+						i += 2
+						continue
+					}
+					if uc == ')' {
+						for len(out) > urlStart && (out[len(out)-1] == ' ' || out[len(out)-1] == '\t' || out[len(out)-1] == '\n' || out[len(out)-1] == '\r' || out[len(out)-1] == '\f') {
+							out = out[:len(out)-1]
+						}
+						out = append(out, ')')
+						i++
+						break
+					}
+					out = append(out, uc)
+					i++
+				}
+			}
+		}
+	}
+	return out
+}
+
+// stripServedHTML removes HTML comments (<!-- ... -->), blank lines, leading
+// indentation, and trailing spaces while preserving <script>, <style>, <pre>,
+// and <textarea> inner content and quoted tag attributes verbatim.
+func stripServedHTML(src []byte) []byte {
+	n := len(src)
+	out := make([]byte, 0, n)
+	rawTag := ""
+	inTag := false
+	var attrQuote byte
+	lineStart := true
+
+	matchTagName := func(pos int, tag string) bool {
+		if pos+len(tag) > n {
+			return false
+		}
+		for k := 0; k < len(tag); k++ {
+			b := src[pos+k]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != tag[k] {
+				return false
+			}
+		}
+		if pos+len(tag) == n {
+			return true
+		}
+		sep := src[pos+len(tag)]
+		return sep == '>' || sep == ' ' || sep == '\t' || sep == '\n' || sep == '\r' || sep == '/'
+	}
+
+	i := 0
+	for i < n {
+		if rawTag != "" {
+			if src[i] == '<' && i+2 < n && src[i+1] == '/' && matchTagName(i+2, rawTag) {
+				for i < n && src[i] != '>' {
+					out = append(out, src[i])
+					i++
+				}
+				if i < n {
+					out = append(out, '>')
+					i++
+				}
+				rawTag = ""
+				lineStart = false
+				continue
+			}
+			out = append(out, src[i])
+			i++
+			continue
+		}
+
+		c := src[i]
+		if attrQuote != 0 {
+			out = append(out, c)
+			if c == attrQuote {
+				attrQuote = 0
+			}
+			i++
+			continue
+		}
+		if inTag {
+			if c == '\'' || c == '"' {
+				attrQuote = c
+				out = append(out, c)
+				lineStart = false
+				i++
+				continue
+			}
+			if c == '>' {
+				inTag = false
+				out = append(out, c)
+				lineStart = false
+				i++
+				continue
+			}
+		} else if c == '<' && i+4 <= n && src[i+1] == '!' && src[i+2] == '-' && src[i+3] == '-' {
+			if end := bytes.Index(src[i+4:], []byte("-->")); end >= 0 {
+				i = i + 4 + end + 3
+				continue
+			}
+		}
+
+		if c == '\r' {
+			i++
+			continue
+		}
+		if c == '\n' {
+			if !lineStart {
+				for len(out) > 0 && (out[len(out)-1] == ' ' || out[len(out)-1] == '\t') {
+					out = out[:len(out)-1]
+				}
+				if len(out) > 0 && out[len(out)-1] != '\n' {
+					out = append(out, '\n')
+				}
+				lineStart = true
+			}
+			i++
+			continue
+		}
+		if (c == ' ' || c == '\t') && lineStart {
+			i++
+			continue
+		}
+
+		lineStart = false
+		if !inTag && c == '<' {
+			matchedRaw := ""
+			for _, tag := range []string{"script", "style", "pre", "textarea"} {
+				if matchTagName(i+1, tag) {
+					matchedRaw = tag
+					break
+				}
+			}
+			if matchedRaw != "" {
+				var q byte
+				selfClosing := false
+				for i < n {
+					tc := src[i]
+					out = append(out, tc)
+					i++
+					if q != 0 {
+						if tc == q {
+							q = 0
+						}
+						continue
+					}
+					if tc == '\'' || tc == '"' {
+						q = tc
+						continue
+					}
+					if tc == '>' {
+						if len(out) >= 2 && out[len(out)-2] == '/' {
+							selfClosing = true
+						}
+						break
+					}
+				}
+				if !selfClosing {
+					rawTag = matchedRaw
+				}
+				continue
+			}
+			if i+1 < n && ((src[i+1] >= 'a' && src[i+1] <= 'z') || (src[i+1] >= 'A' && src[i+1] <= 'Z') || src[i+1] == '/') {
+				inTag = true
+			}
+		}
+		out = append(out, c)
+		i++
+	}
+	for len(out) > 0 && (out[len(out)-1] == ' ' || out[len(out)-1] == '\t') {
+		out = out[:len(out)-1]
+	}
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	return out
 }
 
 // AppJS returns the assembled embedded /app.js bytes.
@@ -342,7 +849,7 @@ func AppJS() []byte {
 
 // AppCSS returns the assembled embedded /app.css bytes.
 func AppCSS() []byte {
-	b, err := FS.ReadFile("app.css")
+	b, err := AssembleAppCSS(rawFS)
 	if err != nil {
 		panic("web: assemble embedded app.css: " + err.Error())
 	}
@@ -428,11 +935,11 @@ func (b *BundleFS) buildVersionedIndexHTML() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	out := stripServedHTML(raw)
 	h := AssetBuildHash(b)
 	if h == "" {
-		return raw, nil
+		return out, nil
 	}
-	out := raw
 	for _, asset := range versionedIndexAssets {
 		for _, attr := range []string{`href="/`, `src="/`} {
 			oldTok := []byte(attr + asset + `"`)
@@ -452,7 +959,7 @@ func (b *BundleFS) loadVirtual(name string) ([]byte, bool, error) {
 		return b.jsBytes, true, b.jsErr
 	case "app.css":
 		b.cssOnce.Do(func() {
-			b.cssBytes, b.cssErr = AssembleAppCSS(b.raw)
+			b.cssBytes, b.cssErr = AssembleServedAppCSS(b.raw)
 		})
 		return b.cssBytes, true, b.cssErr
 	case "index.html":

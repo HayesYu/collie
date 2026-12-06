@@ -44,13 +44,17 @@ func TestFinishHandoverLinksHistory(t *testing.T) {
 		dir:  dir,
 		st:   defaultState(dir),
 		subs: map[chan struct{}]bool{},
-		handover: &handover{
-			at:      time.Date(2026, 11, 23, 16, 20, 0, 0, time.Local),
-			kind:    "claude",
-			session: "sess-handover-1",
-			pct:     65,
+		dreamHandover: dreamHandover{
+			handover: &handover{
+				at:      time.Date(2026, 11, 23, 16, 20, 0, 0, time.Local),
+				kind:    "claude",
+				session: "sess-handover-1",
+				pct:     65,
+			},
 		},
-		routerUsage: ctxUsage{Used: 130000, Window: 200000},
+		routerRuntime: routerRuntime{
+			routerUsage: ctxUsage{Used: 130000, Window: 200000},
+		},
 	}
 	srv.sup = sp
 

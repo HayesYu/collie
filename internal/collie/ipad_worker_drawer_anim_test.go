@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebIPadWorkerDrawerSmoothAnimAndZeroJumpContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -174,6 +171,8 @@ function createIPadEnv(opts) {
         return { top: 0, left: 0, right: width, bottom: height, width, height };
       },
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -555,9 +554,7 @@ function makeMsgs(prefix, n) {
   console.log("ALL_IPAD_WORKER_DRAWER_ANIM_CONTRACTS_OK");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Clean("../..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Clean("../.."), script)
 	if err != nil {
 		t.Fatalf("iPad worker drawer animation contracts failed: %v\n%s", err, string(out))
 	}

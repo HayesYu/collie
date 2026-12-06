@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,9 +17,7 @@ import (
 //   - the noun-led footer device label in zh/en with structured spans;
 //   - zh/en runtime parity for every new copy key.
 func TestSidebarPlanAContract(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	readRepo := func(rel string) string {
 		b, err := readWebBundleFile(filepath.Join(root, rel))
@@ -180,6 +177,8 @@ function makeEl(id) {
     append() {}, remove() {}, after() {}, focus() {}, click() {}, scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -434,9 +433,7 @@ assert.equal(env2.ctx.CollieI18n.getLang(), "zh", "second context defaults to zh
 
 console.log("OK: sidebar Plan A contract (three-state herd, recent paging/persistence, footer copy, zh/en parity) passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("sidebar Plan A VM contract failed: %v\n%s", err, string(out))
 	}

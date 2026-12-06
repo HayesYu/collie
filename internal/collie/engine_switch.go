@@ -155,10 +155,7 @@ func (s *Server) isRouterEngineInstalled(webKind string) (canon, resolvedWebKind
 // this machine (built-in router engines plus installed local standalone plugins),
 // in fixed UI order, plus the currently persisted RouterKind.
 func (s *Server) superRouterEngines(w http.ResponseWriter, r *http.Request) {
-	sp := s.sup
-	sp.mu.Lock()
-	current := sp.effectiveRouterSettingsLocked().RouterKind
-	sp.mu.Unlock()
+	current := s.sup.effectiveRouterKind()
 	installed := s.installedRouterEngines()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"engines": installed,
@@ -238,18 +235,88 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 		// restart with the new engine; idle/done -> memory handover first.
 	}
 
+	res := sp.applyRouterEngineSwitch(webKind, body.Model, body.Effort, time.Now())
+	if res.integrations != nil && len(res.resolvedSwitchIDs) > 0 {
+		sum := "已切至 " + sp.formatRouterTargetLabel(webKind, res.model)
+		for _, rid := range res.resolvedSwitchIDs {
+			rid := rid
+			go res.integrations.SyncResolved(context.Background(), rid, sum, "")
+		}
+	}
+
+	// ROUTER.md quotes settings; rewrite for the new engine.
+	if err := sp.writeRouterFiles(); err != nil {
+		log.Printf("router files: %v", err)
+	}
+
+	resp := map[string]any{
+		"ok":       true,
+		"settings": res.settings,
+		"kind":     webKind,
+		"current":  webKind,
+	}
+	sameKind := res.prevKind == webKind
+	if sameKind && !res.wasFallback {
+		resp["switched"] = false
+		resp["mode"] = "model"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp["switched"] = true
+	if errors.Is(preflightErr, ErrHandoverRouterDown) || res.wasQuotaErr || res.wasAuthErr || res.wasRegionErr {
+		// No live router to flush memory from (or current router just hit
+		// quota exhaustion, CLI auth failure, or region restriction and cannot
+		// run an LLM handover turn): archive/flush deterministically and
+		// relaunch directly with the persisted new engine.
+		if res.wasQuotaErr {
+			sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+time.Now().Format("01-02 15:04")+"）")
+		}
+		if err := sp.RestartRouter(ctx); err != nil {
+			log.Printf("engine switch restart: %v", err)
+		}
+		resp["mode"] = "restart"
+		writeJSON(w, http.StatusAccepted, resp)
+		return
+	}
+	pct, err := sp.RequestHandover(ctx)
+	if err != nil {
+		// A race with a turn starting between preflight and prompt delivery:
+		// the new settings are persisted; surface the guard so the UI can
+		// offer a retry without losing the chosen engine.
+		writeHandoverError(w, err)
+		return
+	}
+	resp["mode"] = "handover"
+	resp["pct"] = pct
+	writeJSON(w, http.StatusAccepted, resp)
+}
+
+type routerEngineSwitchResult struct {
+	prevKind          string
+	model             string
+	wasFallback       bool
+	wasQuotaErr       bool
+	wasAuthErr        bool
+	wasRegionErr      bool
+	resolvedSwitchIDs []string
+	integrations      *IntegrationManager
+	settings          Settings
+}
+
+func (sp *Super) applyRouterEngineSwitch(webKind, rawModel, rawEffort string, now time.Time) routerEngineSwitchResult {
 	sp.mu.Lock()
+	defer sp.mu.Unlock()
 	prev := sp.st.Settings
 	effPrev := sp.effectiveRouterSettingsLocked()
 	curKind := effPrev.RouterKind
 	wasFallback := sp.clearRouterFallbackLocked()
 	ns := prev // scalar-only mutation below; slices/maps are never touched
 	ns.RouterKind = webKind
-	model := strings.TrimSpace(body.Model)
+	model := strings.TrimSpace(rawModel)
 	if !modelNameRe.MatchString(model) {
 		model = ""
 	}
-	effort := strings.TrimSpace(body.Effort)
+	effort := strings.TrimSpace(rawEffort)
 	if !modelNameRe.MatchString(effort) {
 		effort = ""
 	}
@@ -275,72 +342,27 @@ func (s *Server) superSwitchRouterEngine(w http.ResponseWriter, r *http.Request)
 	sp.routerErr = nil
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
-	resolvedSwitchIDs := sp.resolveOpenSwitchCardsLocked("已切至 "+sp.formatRouterTargetLabel(webKind, model), time.Now())
+	resolvedSwitchIDs := sp.resolveOpenSwitchCardsLocked("已切至 "+sp.formatRouterTargetLabel(webKind, model), now)
 	if blocked := slices.Clone(sp.routerBlockedTriggersLocked()); len(blocked) > 0 {
 		sp.requeueTriggersForRouterLocked(blocked)
 		sp.clearBlockedTriggersLocked()
 	}
-	mgr := sp.integrations
 	respSettings := sp.st.Settings
 	respSettings.RouterArgs = slices.Clone(respSettings.RouterArgs)
 	respSettings.EngineOverrides = cloneEngineOverrides(respSettings.EngineOverrides)
 	respSettings.MorningBrief, respSettings.WeeklyReview, respSettings.StaleFollow, respSettings.ProactiveCheckin = respSettings.effectiveRoutines()
-	sp.changed()
-	sp.mu.Unlock()
-
-	if mgr != nil && len(resolvedSwitchIDs) > 0 {
-		sum := "已切至 " + sp.formatRouterTargetLabel(webKind, model)
-		for _, rid := range resolvedSwitchIDs {
-			rid := rid
-			go mgr.SyncResolved(context.Background(), rid, sum, "")
-		}
+	sp.changedLocked()
+	return routerEngineSwitchResult{
+		prevKind:          curKind,
+		model:             model,
+		wasFallback:       wasFallback,
+		wasQuotaErr:       wasQuotaErr,
+		wasAuthErr:        wasAuthErr,
+		wasRegionErr:      wasRegionErr,
+		resolvedSwitchIDs: resolvedSwitchIDs,
+		integrations:      sp.integrations,
+		settings:          respSettings,
 	}
-
-	// ROUTER.md quotes settings; rewrite for the new engine.
-	if err := sp.writeRouterFiles(); err != nil {
-		log.Printf("router files: %v", err)
-	}
-
-	resp := map[string]any{
-		"ok":       true,
-		"settings": respSettings,
-		"kind":     webKind,
-		"current":  webKind,
-	}
-	sameKind := curKind == webKind
-	if sameKind && !wasFallback {
-		resp["switched"] = false
-		resp["mode"] = "model"
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-	resp["switched"] = true
-	if errors.Is(preflightErr, ErrHandoverRouterDown) || wasQuotaErr || wasAuthErr || wasRegionErr {
-		// No live router to flush memory from (or current router just hit
-		// quota exhaustion, CLI auth failure, or region restriction and cannot
-		// run an LLM handover turn): archive/flush deterministically and
-		// relaunch directly with the persisted new engine.
-		if wasQuotaErr {
-			sp.archiveRouterSessionBeforeSwitch(ctx, "Collie · 切换模型前的会话（"+time.Now().Format("01-02 15:04")+"）")
-		}
-		if err := sp.RestartRouter(ctx); err != nil {
-			log.Printf("engine switch restart: %v", err)
-		}
-		resp["mode"] = "restart"
-		writeJSON(w, http.StatusAccepted, resp)
-		return
-	}
-	pct, err := sp.RequestHandover(ctx)
-	if err != nil {
-		// A race with a turn starting between preflight and prompt delivery:
-		// the new settings are persisted; surface the guard so the UI can
-		// offer a retry without losing the chosen engine.
-		writeHandoverError(w, err)
-		return
-	}
-	resp["mode"] = "handover"
-	resp["pct"] = pct
-	writeJSON(w, http.StatusAccepted, resp)
 }
 
 // handoverPreflight runs the same state guards as RequestHandover without

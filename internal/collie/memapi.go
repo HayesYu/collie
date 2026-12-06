@@ -3,6 +3,7 @@ package collie
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -24,6 +25,8 @@ type memFile struct {
 	Text        string    `json:"text"`
 	Title       string    `json:"title,omitempty"`
 	Preview     string    `json:"preview,omitempty"`
+	Snippet     string    `json:"snippet,omitempty"`
+	Hits        int       `json:"hits,omitempty"`
 	SummaryOnly bool      `json:"summary_only,omitempty"`
 	Size        int64     `json:"size"`
 	Mod         time.Time `json:"mod"`
@@ -201,6 +204,8 @@ func (sp *Super) listDreamPaths() []string {
 	}
 	// Newest first: "2026-11-21-1840" after "2026-11-21", so compare without ".md".
 	sort.Slice(m, func(i, j int) bool { return strings.TrimSuffix(m[i], ".md") > strings.TrimSuffix(m[j], ".md") })
+	// The legacy listing stays bounded (newest 30); the search index walks the
+	// full history via searchDreamPaths instead.
 	if len(m) > 30 {
 		m = m[:30]
 	}
@@ -339,7 +344,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	// Build a fast deterministic version tag before reading deferred dream bodies.
 	h := sha256.New()
 	fmt.Fprintf(h, "v3|s=%v|d=%v|g=%d|u=%d|m=%d|dr=%v|ld=%d|nd=%d|dc=%d|ds=%s\n",
-		summaryMode, includeDone, sp.memGen.Load(), upFront, msgs, dreaming,
+		summaryMode, includeDone, sp.memoryGeneration(), upFront, msgs, dreaming,
 		lastDream.UnixNano(), nextDream.UnixNano(), doneCount, doneSig)
 	for _, f := range files {
 		fmt.Fprintf(h, "f|%s|%d|%d|%v\n", f.Name, f.Size, f.Mod.UnixNano(), f.SummaryOnly)
@@ -622,10 +627,18 @@ func formatDreamStampGo(name string) string {
 	return base
 }
 
+func parseBoolQueryParam(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) superMemorySearch(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	terms := strings.Fields(strings.ToLower(q))
 	limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
 	if limit <= 0 {
 		limit = 60
@@ -633,124 +646,154 @@ func (s *Server) superMemorySearch(w http.ResponseWriter, r *http.Request) {
 	if limit > 200 {
 		limit = 200
 	}
-	if len(terms) == 0 {
-		writeJSON(w, 200, map[string]any{
-			"query":       q,
-			"files":       []*memFile{},
-			"dreams":      []*memFile{},
-			"total_files": 0,
-			"total_hits":  0,
-			"truncated":   false,
-		})
-		return
-	}
-
-	var activeMatches []*memFile
-	var doneMatches []*memFile
-	var dreamMatches []*memFile
-	totalMatches := 0
-	totalHits := 0
-
-	root := sp.memDir()
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".md") {
-			return nil
-		}
-		f := readMemFile(p)
-		if f == nil {
-			return nil
-		}
-		relRaw, err := filepath.Rel(root, p)
-		if err != nil {
-			return nil
-		}
-		rel := filepath.ToSlash(relRaw)
-		f.Name = rel
-		label := rel
-		if strings.HasPrefix(rel, "notes/") {
-			label = strings.TrimPrefix(rel, "notes/")
-		} else if strings.HasPrefix(rel, "tasks/done/") {
-			label = strings.TrimPrefix(rel, "tasks/done/")
-		} else if strings.HasPrefix(rel, "tasks/") {
-			label = strings.TrimPrefix(rel, "tasks/")
-		}
-		ok, hits := matchMemoryTerms(label, rel, f.Text, terms)
-		if !ok {
-			return nil
-		}
-		totalMatches++
-		totalHits += hits
-		if strings.HasPrefix(rel, "tasks/done/") {
-			doneMatches = append(doneMatches, f)
-		} else {
-			activeMatches = append(activeMatches, f)
-		}
-		return nil
-	})
-	for _, name := range []string{"memory.md", "memory-archive.md"} {
-		if f := readMemFile(filepath.Join(sp.routerDir(), name)); f != nil {
-			f.Name, f.Legacy = name, true
-			if ok, hits := matchMemoryTerms(name, name, f.Text, terms); ok {
-				totalMatches++
-				totalHits += hits
-				activeMatches = append(activeMatches, f)
-			}
-		}
-	}
-	for _, p := range sp.listDreamPaths() {
-		if f := readMemFile(p); f != nil {
-			title := formatDreamStampGo(f.Name)
-			if ok, hits := matchMemoryTerms(title, "dreams/"+f.Name, f.Text, terms); ok {
-				totalMatches++
-				totalHits += hits
-				dreamMatches = append(dreamMatches, f)
-			}
-		}
-	}
-
-	// Sort done matches newest-first before applying the response cap.
-	sort.Slice(doneMatches, func(i, j int) bool {
-		if !doneMatches[i].Mod.Equal(doneMatches[j].Mod) {
-			return doneMatches[i].Mod.After(doneMatches[j].Mod)
-		}
-		return doneMatches[i].Name > doneMatches[j].Name
-	})
-
-	// Fill up to limit: prioritize active/notes/instructions, then dreams, then newest done tasks.
-	outFiles := []*memFile{}
-	outDreams := []*memFile{}
-	rem := limit
-	for _, f := range activeMatches {
-		if rem <= 0 {
-			break
-		}
-		outFiles = append(outFiles, f)
-		rem--
-	}
-	for _, d := range dreamMatches {
-		if rem <= 0 {
-			break
-		}
-		outDreams = append(outDreams, d)
-		rem--
-	}
-	for _, f := range doneMatches {
-		if rem <= 0 {
-			break
-		}
-		outFiles = append(outFiles, f)
-		rem--
-	}
-	truncated := len(outFiles)+len(outDreams) < totalMatches
-
+	includeText := parseBoolQueryParam(r.URL.Query().Get("include_text")) || parseBoolQueryParam(r.URL.Query().Get("full"))
+	outFiles, outDreams, totalFiles, totalHits, truncated := sp.memorySearchFTS(q, limit, includeText)
 	writeJSON(w, 200, map[string]any{
 		"query":       q,
 		"files":       outFiles,
 		"dreams":      outDreams,
-		"total_files": totalMatches,
+		"total_files": totalFiles,
 		"total_hits":  totalHits,
 		"truncated":   truncated,
 	})
+}
+
+// memorySearchFTS serves the legacy memory/search response shape from the
+// unified FTS5 index: active notes/instructions first, then dreams, then the
+// newest archived tasks. File bodies come from the index, so no disk walk runs
+// on the request path beyond the watermark stat reconciliation. By default only
+// compact snippets are returned (SummaryOnly=true, Text=""); callers can opt in
+// to full file bodies via includeText=true (?include_text=1 or ?full=1).
+func (sp *Super) memorySearchFTS(q string, limit int, includeText bool) (outFiles, outDreams []*memFile, totalFiles, totalHits int, truncated bool) {
+	outFiles, outDreams = []*memFile{}, []*memFile{}
+	if q == "" {
+		return
+	}
+	terms := searchQueryTerms(q)
+	match, groups := buildFTSQuery(q)
+	if match == "" {
+		return
+	}
+	sp.syncMemorySearchDocs()
+
+	countSQL := `SELECT COUNT(*) FROM search_fts JOIN search_docs d NOT INDEXED ON d.id = search_fts.rowid
+		WHERE search_fts MATCH ? AND d.kind IN ('memory','dream')`
+	countArgs := []any{match}
+	totalFiles = sp.searchCount(countSQL, countArgs)
+	if totalFiles == 0 {
+		for _, fb := range ftsFallbackQueries(groups) {
+			if fb.query == "" || fb.query == match {
+				continue
+			}
+			countArgs = []any{fb.query}
+			if n := sp.searchCount(countSQL, countArgs); n > 0 {
+				match, totalFiles = fb.query, n
+				break
+			}
+		}
+	}
+	if totalFiles == 0 {
+		return
+	}
+	const capRows = 5000
+	// Spell the ranking out instead of referencing a select alias: SQLite can
+	// resolve a bare "rank" to FTS5's hidden bm25 column (negative), which
+	// silently inverts the order.
+	pageSQL := `SELECT d.doc_id,d.kind,d.title,d.body,d.meta,d.route_json,d.ts,d.boost,
+		(-bm25(search_fts,0.0,0.0,3.0,2.0,1.0)) AS rank
+		FROM search_fts JOIN search_docs d NOT INDEXED ON d.id = search_fts.rowid
+		WHERE search_fts MATCH ? AND d.kind IN ('memory','dream')
+		ORDER BY ` + searchRankExpr() + ` DESC, d.ts DESC
+		LIMIT ?`
+	rows, err := sp.searchRows(pageSQL, []any{match, time.Now().UnixMilli(), capRows})
+	if err != nil {
+		return
+	}
+
+	var active []*memFile
+	var done []*memFile
+	var dreams []*memFile
+	doneMod := map[*memFile]time.Time{}
+	for _, r := range rows {
+		var route struct {
+			Rel  string `json:"rel"`
+			Path string `json:"path"`
+			Kind string `json:"kind"`
+		}
+		_ = json.Unmarshal([]byte(r.routeJSON), &route)
+		rel := route.Rel
+		if rel == "" {
+			rel = strings.TrimPrefix(strings.TrimPrefix(r.docID, "memory:"), "dream:")
+		}
+		low := strings.ToLower(r.body)
+		hits := 0
+		for _, term := range terms {
+			hits += strings.Count(low, strings.ToLower(string(term)))
+		}
+		if hits < 1 {
+			hits = 1
+		}
+		snippet := bodySearchSnippet(r.body, terms)
+		f := &memFile{
+			Title:       r.title,
+			Preview:     snippet,
+			Snippet:     snippet,
+			Hits:        hits,
+			SummaryOnly: !includeText,
+			Size:        int64(len(r.body)),
+			Mod:         time.UnixMilli(r.ts),
+		}
+		if includeText {
+			f.Text = r.body
+		}
+		if r.kind == searchKindDream {
+			f.Name = filepath.Base(rel)
+			dreams = append(dreams, f)
+		} else {
+			f.Name = strings.TrimPrefix(rel, "memory/")
+			if f.Name == "memory.md" || f.Name == "memory-archive.md" {
+				f.Legacy = true
+			}
+			if strings.HasPrefix(f.Name, "tasks/done/") {
+				done = append(done, f)
+				doneMod[f] = f.Mod
+			} else {
+				active = append(active, f)
+			}
+		}
+		totalHits += hits
+	}
+	sort.SliceStable(done, func(i, j int) bool {
+		if !doneMod[done[i]].Equal(doneMod[done[j]]) {
+			return doneMod[done[i]].After(doneMod[done[j]])
+		}
+		return done[i].Name > done[j].Name
+	})
+
+	rem := limit
+	for _, f := range active {
+		if rem <= 0 {
+			break
+		}
+		outFiles = append(outFiles, f)
+		rem--
+	}
+	for _, f := range dreams {
+		if rem <= 0 {
+			break
+		}
+		outDreams = append(outDreams, f)
+		rem--
+	}
+	for _, f := range done {
+		if rem <= 0 {
+			break
+		}
+		outFiles = append(outFiles, f)
+		rem--
+	}
+	truncated = len(outFiles)+len(outDreams) < totalFiles
+	return
 }
 
 func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
@@ -781,6 +824,9 @@ func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(relSlash, "tasks/") && !strings.HasPrefix(relSlash, "tasks/done/") {
 		s.sup.refreshTasksIndex()
 	}
+	// Keep the FTS index in step with the edit instead of waiting for the next
+	// query-time stat reconciliation.
+	s.sup.syncMemorySearchDocs()
 	s.sup.bumpMemoryVersion(false)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

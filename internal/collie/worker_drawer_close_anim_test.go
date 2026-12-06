@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebWorkerDrawerCloseAnimContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -145,6 +142,8 @@ function createEnv(opts) {
       matches: () => false,
       getBoundingClientRect: () => ({ top: 0, bottom: 56, left: 0, right: el.clientWidth, width: el.clientWidth, height: 56 }),
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -404,15 +403,26 @@ function seedLiveWorkers(T) {
   assert.equal(wdDrawer.classList.contains("is-closing"), false, ".is-closing removed on settle");
   assert.equal(npBody.scrollTop, 144, "notes scrollTop restored after wide return");
 
-  // 3c) Esc close when opened from wide #notes-pane also glides smoothly
+  // 3c) Esc close when opened from wide #notes-pane glides smoothly & clears return stack (honest close),
+  //     while clicking #wd-return steps back and restores captured notes scrollTop.
   T.openWorkerDrawer({ worker: "wk-alpha", returnTo: { kind: "notes", tab: "notes", scrollTop: 96 } });
   for (let i = 0; i < 18; i++) stepRAF(16.67);
   ctx.document.dispatch("keydown", { key: "Escape" });
   assert.equal(wdDrawer.hidden, false, "Esc close on wide desktop must animate, not snap");
   assert.equal(wdDrawer.classList.contains("is-closing"), true);
+  assert.equal(T.getReturnStack().length, 0, "Esc close clears return stack cleanly");
   for (let i = 0; i < 20; i++) stepRAF(16.67);
   assert.equal(wdDrawer.hidden, true);
-  assert.equal(npBody.scrollTop, 96);
+  assert.equal(T.getNotesOpen(), true, "wide desktop floating notes stays restored after Esc close");
+
+  T.openWorkerDrawer({ worker: "wk-alpha", returnTo: { kind: "notes", tab: "notes", scrollTop: 96 } });
+  for (let i = 0; i < 18; i++) stepRAF(16.67);
+  getEl("#wd-return").dispatch("click");
+  assert.equal(wdDrawer.hidden, false, "wide desktop ← back to notes also glides smoothly");
+  assert.equal(wdDrawer.classList.contains("is-closing"), true);
+  for (let i = 0; i < 20; i++) stepRAF(16.67);
+  assert.equal(wdDrawer.hidden, true);
+  assert.equal(npBody.scrollTop, 96, "← back restores captured notes scrollTop");
 
   // 3d) Live Worker ends via SSE "gone" while opened from wide notes -> smooth glide + #wd-live cleared + #wd-peek-note frozen until settle
   T.openWorkerDrawer({ worker: "wk-beta", returnTo: { kind: "notes", tab: "notes", scrollTop: 50 } });
@@ -526,9 +536,7 @@ for (const cfg of [
 console.log("ALL_WORKER_DRAWER_CLOSE_ANIM_CONTRACTS_OK");
 `
 	root := filepath.Join("..", "..")
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("worker drawer close anim regression test failed: %v\n%s", err, out)
 	}

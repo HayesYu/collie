@@ -634,7 +634,7 @@ func (s *Server) peerPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
-	s.sup.peers.HandlePoll(w, r, p)
+	s.sup.peerManager().HandlePoll(w, r, p)
 }
 
 // HandlePoll serves `GET /api/peer/poll?wait=25&ack=po_1,po_2` on pull_server

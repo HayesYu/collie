@@ -236,7 +236,7 @@ func TestPendingDismissPersistenceAgeAndTrimmedQuote(t *testing.T) {
 		Options: []string{"继续", "算了"},
 	}
 	sp.st.Entries = append(sp.st.Entries, stale)
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 
 	eKeep, _ := sp.Reply(mainThread, "**标题**：看 [升级指南](https://example.com/doc) 里的 `config.yaml`，要继续吗？\n```sh\nrm -rf tmp\n```", "", []string{"继续", "取消"})
@@ -393,7 +393,7 @@ func TestReplyCheckPersistencePendingAndFourResolutions(t *testing.T) {
 		ID: sp.st.nextID("e"), Role: "collie", Thread: mainThread,
 		Text: "八天前的陈年 --check", At: time.Now().Add(-8 * 24 * time.Hour), Check: true,
 	})
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 
 	cKeep, _ := sp.Reply(mainThread, "测试环境密钥需要手动轮换。", "", nil, true)
@@ -464,7 +464,7 @@ func TestLaterPersistenceUnifiedSortCapAndCompatAlias(t *testing.T) {
 		At:   time.Now().Add(-14 * 24 * time.Hour),
 	}
 	sp.st.Entries = append(sp.st.Entries, oldCollie)
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 
 	if rec := call("POST", "/api/super/pin", map[string]any{"id": evEntry.ID, "pinned": true}); rec.Code != 404 {
@@ -750,7 +750,7 @@ func TestPendingBeyond600WindowP1PersistenceAndExpiry(t *testing.T) {
 	// Intentionally re-inject optDirectReplied & optStale26h into PendingIDs to simulate dirty pre-fix DB.
 	sp.trackPendingLocked(optDirectReplied.ID)
 	sp.trackPendingLocked(optStale26h.ID)
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 
 	// Push 650 newer entries so ALL cards above fall past the 600-entry memory window.
@@ -970,7 +970,7 @@ func TestReversibleApplyRecommendedAndCheck24hFadeout(t *testing.T) {
 			e.At = now.Add(-48 * time.Hour)
 		}
 	}
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 	sp.flush()
 

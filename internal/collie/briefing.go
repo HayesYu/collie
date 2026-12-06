@@ -53,11 +53,19 @@ type RoutineConfig struct {
 }
 
 type routineState struct {
-	Date            string    `json:"date"`                        // local "YYYY-MM-DD"
-	Outcome         string    `json:"outcome,omitempty"`           // "triggered" | "skipped"
-	At              time.Time `json:"at,omitempty"`                // last evaluated timestamp
-	LastTriggeredAt time.Time `json:"last_triggered_at,omitempty"` // last triggered timestamp (multi-run routines)
-	StandingKeys    []string  `json:"standing_keys,omitempty"`     // last surfaced standing signal keys (anti-repeat)
+	Date            string     `json:"date"`                        // local "YYYY-MM-DD"
+	Outcome         string     `json:"outcome,omitempty"`           // "triggered" | "skipped"
+	At              time.Time  `json:"at,omitempty"`                // last evaluated timestamp
+	LastTriggeredAt time.Time  `json:"last_triggered_at,omitempty"` // last triggered timestamp (multi-run routines)
+	StandingKeys    []string   `json:"standing_keys,omitempty"`     // last surfaced standing signal keys (anti-repeat)
+	Runs            []TimerRun `json:"runs,omitempty"`              // newest first, capped at maxTimerRuns (10)
+}
+
+var allOfficialRoutineKinds = []string{
+	routineMorningBrief,
+	routineWeeklyReview,
+	routineStaleFollow,
+	routineProactiveCheckin,
 }
 
 type routineSignal struct {
@@ -220,7 +228,15 @@ func (s *Settings) normalizeRoutines(prev Settings) {
 	}
 }
 
-func (sp *Super) loadRoutineState(kind string) routineState {
+func (sp *Super) loadRoutineStateLocked(kind string) routineState {
+	if sp.routineStates != nil {
+		if rs, ok := sp.routineStates[kind]; ok && rs != nil {
+			return cloneRoutineState(*rs)
+		}
+	}
+	if kind == routineProactiveCheckin && sp.proactiveState != nil {
+		return cloneRoutineState(*sp.proactiveState)
+	}
 	if sp.db == nil {
 		return routineState{}
 	}
@@ -231,49 +247,90 @@ func (sp *Super) loadRoutineState(kind string) routineState {
 	var rs routineState
 	if err := json.Unmarshal([]byte(raw), &rs); err != nil {
 		// Tolerate plain date string if ever stored directly.
-		return routineState{Date: strings.TrimSpace(raw)}
+		rs = routineState{Date: strings.TrimSpace(raw)}
 	}
-	return rs
+	cp := cloneRoutineState(rs)
+	if sp.routineStates == nil {
+		sp.routineStates = map[string]*routineState{}
+	}
+	sp.routineStates[kind] = &cp
+	if kind == routineProactiveCheckin && sp.proactiveState == nil {
+		pc := cloneRoutineState(rs)
+		sp.proactiveState = &pc
+	}
+	return cloneRoutineState(rs)
 }
 
-func (sp *Super) saveRoutineState(kind string, rs routineState) {
+func (sp *Super) loadRoutineState(kind string) routineState {
 	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.loadRoutineStateLocked(kind)
+}
+
+func (sp *Super) saveRoutineStateLocked(kind string, rs routineState) {
+	cp := cloneRoutineState(rs)
 	if sp.routineDates == nil {
 		sp.routineDates = map[string]string{}
 	}
-	sp.routineDates[kind] = rs.Date
-	sp.mu.Unlock()
+	sp.routineDates[kind] = cp.Date
+	if sp.routineStates == nil {
+		sp.routineStates = map[string]*routineState{}
+	}
+	sp.routineStates[kind] = &cp
+	if kind == routineProactiveCheckin {
+		pc := cloneRoutineState(cp)
+		sp.proactiveState = &pc
+	}
 	if sp.db == nil {
 		return
 	}
-	b, err := json.Marshal(rs)
+	b, err := json.Marshal(cp)
 	if err != nil {
 		return
 	}
 	_, _ = sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, routineKVPrefix+kind, string(b))
 }
 
+func (sp *Super) saveRoutineState(kind string, rs routineState) {
+	sp.mu.Lock()
+	sp.saveRoutineStateLocked(kind, rs)
+	sp.mu.Unlock()
+}
+
+func (sp *Super) recordRoutineSkipped(kind, today string, now time.Time) {
+	sp.mu.Lock()
+	prev := sp.loadRoutineStateLocked(kind)
+	end := now
+	next := routineState{
+		Date:    today,
+		Outcome: "skipped",
+		At:      now,
+		Runs: prependTimerRun(prev.Runs, TimerRun{
+			FiredAt: now,
+			EndedAt: &end,
+			Status:  timerRunStatusSkipped,
+		}),
+	}
+	sp.saveRoutineStateLocked(kind, next)
+	sp.mu.Unlock()
+}
+
 func (sp *Super) routineDoneOnDate(kind, today string) (done bool, prev routineState) {
 	sp.mu.Lock()
+	defer sp.mu.Unlock()
 	if sp.routineDates != nil {
 		if d, ok := sp.routineDates[kind]; ok && d == today {
-			sp.mu.Unlock()
-			return true, routineState{Date: d}
+			return true, sp.loadRoutineStateLocked(kind)
 		}
 	}
-	sp.mu.Unlock()
-
-	rs := sp.loadRoutineState(kind)
-	sp.mu.Lock()
+	rs := sp.loadRoutineStateLocked(kind)
 	if sp.routineDates == nil {
 		sp.routineDates = map[string]string{}
 	}
 	if sp.routineDates[kind] == "" {
 		sp.routineDates[kind] = rs.Date
 	}
-	cur := sp.routineDates[kind]
-	sp.mu.Unlock()
-	return cur == today, rs
+	return sp.routineDates[kind] == today, rs
 }
 
 func routineDueAt(kind string, cfg *RoutineConfig, now time.Time) bool {
@@ -312,35 +369,26 @@ func (sp *Super) checkRoutines(ctx context.Context, live map[string]liveAgent, q
 
 func cloneRoutineState(rs routineState) routineState {
 	rs.StandingKeys = slices.Clone(rs.StandingKeys)
+	rs.Runs = cloneTimerRuns(rs.Runs)
 	return rs
 }
 
 func (sp *Super) getProactiveState() routineState {
 	sp.mu.Lock()
+	defer sp.mu.Unlock()
 	if sp.proactiveState != nil {
-		cp := cloneRoutineState(*sp.proactiveState)
-		sp.mu.Unlock()
-		return cp
+		return cloneRoutineState(*sp.proactiveState)
 	}
-	sp.mu.Unlock()
-
-	rs := sp.loadRoutineState(routineProactiveCheckin)
-	sp.mu.Lock()
-	if sp.proactiveState == nil {
-		cp := cloneRoutineState(rs)
-		sp.proactiveState = &cp
-	}
-	out := cloneRoutineState(*sp.proactiveState)
-	sp.mu.Unlock()
-	return out
+	rs := sp.loadRoutineStateLocked(routineProactiveCheckin)
+	cp := cloneRoutineState(rs)
+	sp.proactiveState = &cp
+	return rs
 }
 
 func (sp *Super) saveProactiveState(rs routineState) {
-	cp := cloneRoutineState(rs)
 	sp.mu.Lock()
-	sp.proactiveState = &cp
+	sp.saveRoutineStateLocked(routineProactiveCheckin, rs)
 	sp.mu.Unlock()
-	sp.saveRoutineState(routineProactiveCheckin, cp)
 }
 
 func proactiveInWindow(cfg *RoutineConfig, now time.Time) bool {
@@ -425,24 +473,32 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 					}
 					sp.routineDates[routineMorningBrief] = today
 					sp.routineDates[routineWeeklyReview] = today
-					sp.ingestLocked("system", mainThread, "routine:"+routineMorningWeekly, prompt, "routine:"+routineMorningWeekly+":"+today, "", "routine:"+routineMorningWeekly)
+					trig := sp.ingestLocked("system", mainThread, "routine:"+routineMorningWeekly, prompt, "routine:"+routineMorningWeekly+":"+today, "", "routine:"+routineMorningWeekly)
+					run := routineTriggeredRun(trig, now)
+					for _, rk := range []string{routineMorningBrief, routineWeeklyReview} {
+						prevRS := sp.loadRoutineStateLocked(rk)
+						nextRS := routineState{
+							Date:    today,
+							Outcome: "triggered",
+							At:      now,
+							Runs:    prevRS.Runs,
+						}
+						if run != nil {
+							nextRS.Runs = prependTimerRun(prevRS.Runs, *run)
+						}
+						sp.saveRoutineStateLocked(rk, nextRS)
+					}
 				}
 				sp.mu.Unlock()
-				if !already {
-					rs := routineState{Date: today, Outcome: "triggered", At: now}
-					sp.saveRoutineState(routineMorningBrief, rs)
-					sp.saveRoutineState(routineWeeklyReview, rs)
-				}
 			case mSig.Fired:
-				sp.saveRoutineState(routineWeeklyReview, routineState{Date: today, Outcome: "skipped", At: now})
+				sp.recordRoutineSkipped(routineWeeklyReview, today, now)
 				sp.fireSingleRoutine(routineMorningBrief, today, now, mSig.Summary)
 			case wSig.Fired:
-				sp.saveRoutineState(routineMorningBrief, routineState{Date: today, Outcome: "skipped", At: now})
+				sp.recordRoutineSkipped(routineMorningBrief, today, now)
 				sp.fireSingleRoutine(routineWeeklyReview, today, now, wSig.Summary)
 			default:
-				rs := routineState{Date: today, Outcome: "skipped", At: now}
-				sp.saveRoutineState(routineMorningBrief, rs)
-				sp.saveRoutineState(routineWeeklyReview, rs)
+				sp.recordRoutineSkipped(routineMorningBrief, today, now)
+				sp.recordRoutineSkipped(routineWeeklyReview, today, now)
 			}
 		}
 	}
@@ -474,7 +530,7 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 		}
 
 		if !sig.Fired {
-			sp.saveRoutineState(it.kind, routineState{Date: today, Outcome: "skipped", At: now})
+			sp.recordRoutineSkipped(it.kind, today, now)
 			continue
 		}
 		sp.fireSingleRoutine(it.kind, today, now, sig.Summary)
@@ -485,12 +541,18 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 		if proactiveDueAt(proactiveCfg, prev, now) {
 			sig, nextStanding := sp.evalProactiveCheckinGate(now, proactiveCfg, prev)
 			if !sig.Fired {
+				end := now
 				sp.saveProactiveState(routineState{
 					Date:            today,
 					Outcome:         "skipped",
 					At:              now,
 					LastTriggeredAt: prev.LastTriggeredAt,
 					StandingKeys:    nextStanding,
+					Runs: prependTimerRun(prev.Runs, TimerRun{
+						FiredAt: now,
+						EndedAt: &end,
+						Status:  timerRunStatusSkipped,
+					}),
 				})
 			} else {
 				sp.fireProactiveRoutine(today, now, proactiveCfg, sig.Summary, nextStanding)
@@ -499,26 +561,46 @@ func (sp *Super) checkRoutinesAt(_ context.Context, now time.Time, _ map[string]
 	}
 }
 
+func routineTriggeredRun(trig *Trigger, now time.Time) *TimerRun {
+	if trig == nil {
+		return nil
+	}
+	run := TimerRun{
+		TriggerID: trig.ID,
+		FiredAt:   now,
+		Status:    timerRunStatusRunning,
+	}
+	if trig.Status == "ignored" {
+		end := now
+		run.EndedAt = &end
+		run.Status = timerRunStatusSilent
+	}
+	return &run
+}
+
 func (sp *Super) fireProactiveRoutine(today string, now time.Time, cfg *RoutineConfig, signals []string, standingKeys []string) {
 	prompt := buildProactiveCheckinPrompt(sp.cliBin(), now, cfg.Prompt, signals)
+	sp.mu.Lock()
+	if sp.proactiveState != nil && !proactiveDueAt(cfg, *sp.proactiveState, now) {
+		sp.mu.Unlock()
+		return
+	}
+	prev := sp.loadRoutineStateLocked(routineProactiveCheckin)
+	key := "routine:" + routineProactiveCheckin + ":" + now.Format("2006-01-02T15:04")
+	trig := sp.ingestLocked("system", mainThread, "routine:"+routineProactiveCheckin, prompt, key, "", "routine:"+routineProactiveCheckin)
 	nextState := routineState{
 		Date:            today,
 		Outcome:         "triggered",
 		At:              now,
 		LastTriggeredAt: now,
 		StandingKeys:    slices.Clone(standingKeys),
+		Runs:            prev.Runs,
 	}
-	sp.mu.Lock()
-	if sp.proactiveState != nil && !proactiveDueAt(cfg, *sp.proactiveState, now) {
-		sp.mu.Unlock()
-		return
+	if run := routineTriggeredRun(trig, now); run != nil {
+		nextState.Runs = prependTimerRun(prev.Runs, *run)
 	}
-	cp := cloneRoutineState(nextState)
-	sp.proactiveState = &cp
-	key := "routine:" + routineProactiveCheckin + ":" + now.Format("2006-01-02T15:04")
-	sp.ingestLocked("system", mainThread, "routine:"+routineProactiveCheckin, prompt, key, "", "routine:"+routineProactiveCheckin)
+	sp.saveRoutineStateLocked(routineProactiveCheckin, nextState)
 	sp.mu.Unlock()
-	sp.saveRoutineState(routineProactiveCheckin, nextState)
 }
 
 func (sp *Super) fireSingleRoutine(kind, today string, now time.Time, signals []string) {
@@ -532,9 +614,19 @@ func (sp *Super) fireSingleRoutine(kind, today string, now time.Time, signals []
 		sp.routineDates = map[string]string{}
 	}
 	sp.routineDates[kind] = today
-	sp.ingestLocked("system", mainThread, "routine:"+kind, prompt, "routine:"+kind+":"+today, "", "routine:"+kind)
+	prev := sp.loadRoutineStateLocked(kind)
+	trig := sp.ingestLocked("system", mainThread, "routine:"+kind, prompt, "routine:"+kind+":"+today, "", "routine:"+kind)
+	nextState := routineState{
+		Date:    today,
+		Outcome: "triggered",
+		At:      now,
+		Runs:    prev.Runs,
+	}
+	if run := routineTriggeredRun(trig, now); run != nil {
+		nextState.Runs = prependTimerRun(prev.Runs, *run)
+	}
+	sp.saveRoutineStateLocked(kind, nextState)
 	sp.mu.Unlock()
-	sp.saveRoutineState(kind, routineState{Date: today, Outcome: "triggered", At: now})
 }
 
 // ---------------------------------------------------------------- pure-Go zero-token gates

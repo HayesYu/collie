@@ -50,7 +50,8 @@ func (s *Server) peerRoutes(mux *http.ServeMux) {
 func (s *Server) peerAuth(h http.HandlerFunc, scope peerAuthScope) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if s.sup == nil || s.sup.peers == nil {
+		pm := s.sup.peerManager()
+		if pm == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer inbox unavailable"})
 			return
 		}
@@ -63,7 +64,7 @@ func (s *Server) peerAuth(h http.HandlerFunc, scope peerAuthScope) http.Handler 
 			return
 		}
 		tok := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
-		res := s.sup.peers.Authenticate(tok, scope)
+		res := pm.Authenticate(tok, scope)
 		if res.statusCode != http.StatusOK {
 			if res.statusCode == http.StatusUnauthorized && authFailDelay > 0 {
 				time.Sleep(authFailDelay)
@@ -139,7 +140,8 @@ func (s *Server) peerAddrs(r *http.Request) []string {
 
 func (s *Server) peerPairAccept(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer inbox unavailable"})
 		return
 	}
@@ -148,12 +150,16 @@ func (s *Server) peerPairAccept(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
 		return
 	}
-	resp, code, err := s.sup.peers.AcceptPair(r.Context(), req, s.peerAddrs(r))
+	resp, code, err := pm.AcceptPair(r.Context(), req, s.peerAddrs(r))
 	if err != nil {
 		if code == http.StatusUnauthorized && pairFailDelay > 0 {
 			time.Sleep(pairFailDelay)
 		}
-		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		body := map[string]any{"ok": false, "error": err.Error()}
+		if c := peerErrorCode(err); c != "" {
+			body["code"] = c
+		}
+		writeJSON(w, code, body)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -170,7 +176,7 @@ func (s *Server) peerPairActivate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
 		return
 	}
-	resp, code, err := s.sup.peers.ActivateOutgoingPeer(p, req, s.peerAddrs(r))
+	resp, code, err := s.sup.peerManager().ActivateOutgoingPeer(p, req, s.peerAddrs(r))
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -179,14 +185,15 @@ func (s *Server) peerPairActivate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) peerPing(w http.ResponseWriter, r *http.Request) {
-	_, hubName, enabled := s.sup.peers.Identity()
+	pm := s.sup.peerManager()
+	_, hubName, enabled := pm.Identity()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"hub_name":     hubName,
 		"version":      version,
 		"protocol_ver": peerProtocolVer,
 		"paused":       !enabled,
-		"avatar":       s.sup.peers.localAssistantAvatar(),
+		"avatar":       pm.localAssistantAvatar(),
 	})
 }
 
@@ -201,7 +208,7 @@ func (s *Server) peerInbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or oversized JSON body (max 256 KB)"})
 		return
 	}
-	resp, code := s.sup.peers.HandleInbound(p, payload)
+	resp, code := s.sup.peerManager().HandleInbound(p, payload)
 	if code == http.StatusTooManyRequests {
 		w.Header().Set("Retry-After", "15")
 	}
@@ -221,7 +228,7 @@ func (s *Server) peerRevokeInbound(w http.ResponseWriter, r *http.Request) {
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		_ = json.Unmarshal(raw, &body)
 	}
-	if err := s.sup.peers.HandleRemoteRevoke(p, body.Reason); err != nil {
+	if err := s.sup.peerManager().HandleRemoteRevoke(p, body.Reason); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
@@ -231,38 +238,40 @@ func (s *Server) peerRevokeInbound(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- /api/super/peers* handlers
 
 func (s *Server) superPeersList(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
-	hubID, hubName, enabled := s.sup.peers.Identity()
-	peers, err := s.sup.peers.ListViews()
+	hubID, hubName, enabled := pm.Identity()
+	peers, err := pm.ListViews()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	blocked, err := s.sup.peers.ListBlocklist()
+	blocked, err := pm.ListBlocklist()
 	if err != nil {
 		blocked = []PeerBlockEntry{}
 	}
 	writeJSONETag(w, r, map[string]any{
 		"hub_id":        hubID,
 		"hub_name":      hubName,
-		"hub_bio":       s.sup.peers.HubBio(),
-		"name_auto":     s.sup.peers.NameAuto(),
-		"hub_avatar":    s.sup.peers.localAssistantAvatar(),
+		"hub_bio":       pm.HubBio(),
+		"name_auto":     pm.NameAuto(),
+		"hub_avatar":    pm.localAssistantAvatar(),
 		"enabled":       enabled,
-		"default_mode":  s.sup.peers.DefaultMode(),
+		"default_mode":  pm.DefaultMode(),
 		"addrs":         s.peerAddrs(r),
 		"peers":         peers,
 		"blocklist":     blocked,
 		"blocked_count": len(blocked),
-		"summary":       s.sup.peers.Summary(),
+		"summary":       pm.Summary(),
 	})
 }
 
 func (s *Server) superPeersSettings(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
@@ -300,26 +309,27 @@ func (s *Server) superPeersSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	name, bio, enabled, mode, err := s.sup.peers.UpdateSettingsFull(body.Enabled, body.HubName, modePtr, body.Bio)
+	name, bio, enabled, mode, err := pm.UpdateSettingsFull(body.Enabled, body.HubName, modePtr, body.Bio)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	hubID, _, _ := s.sup.peers.Identity()
+	hubID, _, _ := pm.Identity()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"hub_id":       hubID,
 		"hub_name":     name,
 		"hub_bio":      bio,
-		"name_auto":    s.sup.peers.NameAuto(),
+		"name_auto":    pm.NameAuto(),
 		"enabled":      enabled,
 		"default_mode": mode,
-		"summary":      s.sup.peers.Summary(),
+		"summary":      pm.Summary(),
 	})
 }
 
 func (s *Server) superPeersInvite(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
@@ -334,9 +344,9 @@ func (s *Server) superPeersInvite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := s.sup.peers.CreateInviteWithReset(body.Mode, s.peerAddrs(r), body.Reset)
+	res, err := pm.CreateInviteWithReset(body.Mode, s.peerAddrs(r), body.Reset)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writePeerErrorJSON(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -352,8 +362,19 @@ func peerUpstreamHTTPStatus(code int) int {
 	return code
 }
 
+// writePeerErrorJSON serializes a peer error, including its stable code when
+// present, so the web UI can localize guidance (e.g. loopback-only cards).
+func writePeerErrorJSON(w http.ResponseWriter, code int, err error) {
+	body := map[string]any{"error": err.Error()}
+	if c := peerErrorCode(err); c != "" {
+		body["code"] = c
+	}
+	writeJSON(w, code, body)
+}
+
 func (s *Server) superPeersPair(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
@@ -367,9 +388,9 @@ func (s *Server) superPeersPair(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	view, code, err := s.sup.peers.PairWithInvite(ctx, body.InviteCode, body.Name, body.Mode, s.peerAddrs(r))
+	view, code, err := pm.PairWithInvite(ctx, body.InviteCode, body.Name, body.Mode, s.peerAddrs(r))
 	if err != nil {
-		writeJSON(w, peerUpstreamHTTPStatus(code), map[string]any{"error": err.Error()})
+		writePeerErrorJSON(w, peerUpstreamHTTPStatus(code), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -380,7 +401,8 @@ func (s *Server) superPeersPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPeersApprove(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
@@ -398,7 +420,7 @@ func (s *Server) superPeersApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	view, code, err := s.sup.peers.ApprovePeer(ctx, r.PathValue("id"), body.Name, body.Mode, body.Note, s.peerAddrs(r))
+	view, code, err := pm.ApprovePeer(ctx, r.PathValue("id"), body.Name, body.Mode, body.Note, s.peerAddrs(r))
 	if err != nil {
 		writeJSON(w, peerUpstreamHTTPStatus(code), map[string]any{"error": err.Error()})
 		return
@@ -407,7 +429,8 @@ func (s *Server) superPeersApprove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPeersReject(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
@@ -422,7 +445,7 @@ func (s *Server) superPeersReject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	block := body.Block || r.URL.Query().Get("block") == "1" || strings.EqualFold(r.URL.Query().Get("block"), "true")
-	blocked, code, err := s.sup.peers.RejectPeer(r.Context(), r.PathValue("id"), block)
+	blocked, code, err := pm.RejectPeer(r.Context(), r.PathValue("id"), block)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
@@ -431,7 +454,8 @@ func (s *Server) superPeersReject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPeersUpdate(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
@@ -444,7 +468,7 @@ func (s *Server) superPeersUpdate(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	view, blocked, code, err := s.sup.peers.UpdatePeer(r.Context(), r.PathValue("id"), body.Name, body.Mode, body.Status, body.Note)
+	view, blocked, code, err := pm.UpdatePeer(r.Context(), r.PathValue("id"), body.Name, body.Mode, body.Status, body.Note)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
@@ -453,23 +477,25 @@ func (s *Server) superPeersUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPeersPing(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	res, code := s.sup.peers.PingPeer(ctx, r.PathValue("id"))
+	res, code := pm.PingPeer(ctx, r.PathValue("id"))
 	writeJSON(w, code, res)
 }
 
 func (s *Server) superPeersDelete(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
 	block := r.URL.Query().Get("block") == "1" || strings.EqualFold(r.URL.Query().Get("block"), "true")
-	blocked, code, err := s.sup.peers.RevokePeer(r.Context(), r.PathValue("id"), block)
+	blocked, code, err := pm.RevokePeer(r.Context(), r.PathValue("id"), block)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
@@ -478,7 +504,8 @@ func (s *Server) superPeersDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPeersSend(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
@@ -508,12 +535,9 @@ func (s *Server) superPeersSend(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	res, code, err := s.sup.peers.SendToPeer(ctx, r.PathValue("id"), req, s.token)
+	res, code, err := pm.SendToPeer(ctx, r.PathValue("id"), req, s.token)
 	if err != nil {
-		msg := err.Error()
-		if s.sup.secrets != nil {
-			msg = s.sup.secrets.Redact(msg)
-		}
+		msg := s.sup.redactSecret(err.Error())
 		resp := map[string]any{"error": msg}
 		if ac := approvalErrCode(err); ac != "" {
 			resp["code"] = ac
@@ -525,13 +549,14 @@ func (s *Server) superPeersSend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPeersMessages(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	page, err := s.sup.peers.ListPeerMessagesPage(r.PathValue("id"), PeerMessagesQuery{
+	page, err := pm.ListPeerMessagesPage(r.PathValue("id"), PeerMessagesQuery{
 		Limit:   limit,
 		Before:  strings.TrimSpace(q.Get("before")),
 		EntryID: strings.TrimSpace(q.Get("entry_id")),
@@ -545,11 +570,12 @@ func (s *Server) superPeersMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPeersUnblock(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.peers == nil {
+	pm := s.sup.peerManager()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer manager not ready"})
 		return
 	}
-	removed, err := s.sup.peers.UnblockHub(r.PathValue("hub_id"))
+	removed, err := pm.UnblockHub(r.PathValue("hub_id"))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return

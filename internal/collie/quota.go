@@ -60,27 +60,30 @@ var quotaAgentOrder = []string{"agy", "codex", "claude", "cursor"}
 // When queried with ?machine=all on a hub, Machines contains one grouped entry
 // per online machine (local hub first, followed by connected remote nodes).
 type QuotaSnapshot struct {
-	UpdatedAt          string         `json:"updated_at,omitempty"`
-	Stale              bool           `json:"stale,omitempty"`
-	Refreshing         bool           `json:"refreshing,omitempty"`
-	RefreshCooldownSec int            `json:"refresh_cooldown_sec,omitempty"`
-	Agents             []AgentQuota   `json:"agents"`
-	Machines           []MachineQuota `json:"machines,omitempty"`
+	UpdatedAt          string           `json:"updated_at,omitempty"`
+	Stale              bool             `json:"stale,omitempty"`
+	Refreshing         bool             `json:"refreshing,omitempty"`
+	RefreshCooldownSec int              `json:"refresh_cooldown_sec,omitempty"`
+	Agents             []AgentQuota     `json:"agents"`
+	Machines           []MachineQuota   `json:"machines,omitempty"`
+	TokenUsage         *QuotaTokenUsage `json:"token_usage,omitempty"`
+	UsageLink          *QuotaUsageLink  `json:"usage_link,omitempty"`
 }
 
 // MachineQuota groups one machine's subscription quota snapshot so multi-machine
 // views never overwrite agents across hosts.
 type MachineQuota struct {
-	Machine            string       `json:"machine"`
-	Name               string       `json:"name"`
-	Local              bool         `json:"local,omitempty"`
-	Online             bool         `json:"online"`
-	UpdatedAt          string       `json:"updated_at,omitempty"`
-	Stale              bool         `json:"stale,omitempty"`
-	Refreshing         bool         `json:"refreshing,omitempty"`
-	RefreshCooldownSec int          `json:"refresh_cooldown_sec,omitempty"`
-	Error              string       `json:"error,omitempty"`
-	Agents             []AgentQuota `json:"agents"`
+	Machine            string           `json:"machine"`
+	Name               string           `json:"name"`
+	Local              bool             `json:"local,omitempty"`
+	Online             bool             `json:"online"`
+	UpdatedAt          string           `json:"updated_at,omitempty"`
+	Stale              bool             `json:"stale,omitempty"`
+	Refreshing         bool             `json:"refreshing,omitempty"`
+	RefreshCooldownSec int              `json:"refresh_cooldown_sec,omitempty"`
+	Error              string           `json:"error,omitempty"`
+	Agents             []AgentQuota     `json:"agents"`
+	TokenUsage         *QuotaTokenUsage `json:"token_usage,omitempty"`
 }
 
 // AgentQuota describes one installed agent's normalized subscription quota state.
@@ -135,6 +138,10 @@ type quotaManager struct {
 	codexHome            string
 	claudeConfigDir      string
 	pluginMgr            *LocalPluginManager
+	lazyPluginMu         sync.Mutex
+	lazyPluginDir        string
+	lazyPluginMgr        *LocalPluginManager
+	tokenUsage           *tokenUsageCollector
 	now                  func() time.Time
 	detect               func() []string
 	collectors           map[string]quotaCollectorFunc
@@ -195,7 +202,60 @@ func newQuotaManager(home, dataDir string) *quotaManager {
 		"claude": qm.collectClaude,
 		"cursor": qm.collectCursor,
 	}
+	qm.tokenUsage = newTokenUsageCollector(qm.tokenUsageRoots, qm.nowTime)
 	return qm
+}
+
+func (qm *quotaManager) nowTime() time.Time {
+	qm.mu.Lock()
+	fn := qm.now
+	qm.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (qm *quotaManager) tokenUsageRoots() tokenUsageRoots {
+	qm.mu.Lock()
+	r := tokenUsageRoots{
+		home:            qm.home,
+		collieDir:       qm.collieDir,
+		cacheDir:        qm.cacheDir,
+		codexHome:       qm.codexHome,
+		claudeConfigDir: qm.claudeConfigDir,
+	}
+	qm.mu.Unlock()
+	return r
+}
+
+func (qm *quotaManager) notifyAsync() {
+	if qm == nil {
+		return
+	}
+	qm.mu.Lock()
+	qm.notifyLocked()
+	qm.mu.Unlock()
+}
+
+func (qm *quotaManager) discoverUsageLink(triggerProbe bool) *QuotaUsageLink {
+	mgr := qm.effectivePluginManager()
+	if mgr == nil {
+		return nil
+	}
+	return mgr.DiscoverUsageLink(triggerProbe, qm.notifyAsync)
+}
+
+func (qm *quotaManager) attachUsage(snap *QuotaSnapshot, now time.Time, triggerAsync bool) {
+	if qm == nil || snap == nil {
+		return
+	}
+	if triggerAsync {
+		snap.TokenUsage = qm.tokenUsage.GetNonBlocking(now, qm.notifyAsync)
+	} else {
+		snap.TokenUsage = qm.tokenUsage.Cached(now)
+	}
+	snap.UsageLink = qm.discoverUsageLink(triggerAsync)
 }
 
 func (qm *quotaManager) getAgyTimeout() time.Duration {
@@ -253,8 +313,15 @@ func (qm *quotaManager) effectivePluginManager() *LocalPluginManager {
 	if !isDir(filepath.Join(qm.collieDir, "plugins")) {
 		return nil
 	}
+	qm.lazyPluginMu.Lock()
+	defer qm.lazyPluginMu.Unlock()
+	if qm.lazyPluginMgr != nil && qm.lazyPluginDir == qm.collieDir {
+		return qm.lazyPluginMgr
+	}
 	ss, _ := openSecretStore(qm.collieDir)
-	return newLocalPluginManager(qm.collieDir, qm.home, ss, nil, nil)
+	qm.lazyPluginDir = qm.collieDir
+	qm.lazyPluginMgr = newLocalPluginManager(qm.collieDir, qm.home, ss, nil, nil)
+	return qm.lazyPluginMgr
 }
 
 func (qm *quotaManager) collectPlugins(ctx context.Context, forceRefresh bool) []pluginQuotaProbeResult {
@@ -306,8 +373,8 @@ func (s *Server) quotaMgr() *quotaManager {
 				dir = s.collieDataDir()
 			}
 			s.quota = newQuotaManager(s.home, dir)
-			if s.sup != nil && s.sup.plugins != nil {
-				s.quota.pluginMgr = s.sup.plugins
+			if pm := s.sup.localPlugins(); pm != nil {
+				s.quota.pluginMgr = pm
 			}
 		}
 	})
@@ -406,6 +473,7 @@ func (s *Server) collectAllMachinesQuota(ctx context.Context, refresh, syncMode 
 			Refreshing:         localSnap.Refreshing,
 			RefreshCooldownSec: localSnap.RefreshCooldownSec,
 			Agents:             nonNilAgentQuotas(localSnap.Agents),
+			TokenUsage:         cloneQuotaTokenUsage(localSnap.TokenUsage),
 		}
 	}()
 
@@ -421,6 +489,8 @@ func (s *Server) collectAllMachinesQuota(ctx context.Context, refresh, syncMode 
 	mergedUpdated := localSnap.UpdatedAt
 	anyStale := localSnap.Stale
 	anyRefreshing := localSnap.Refreshing
+	tokenUsageParts := make([]*QuotaTokenUsage, 0, len(outMachines))
+	tokenUsageParts = append(tokenUsageParts, outMachines[0].TokenUsage)
 	for _, mq := range outMachines[1:] {
 		if mq.Stale {
 			anyStale = true
@@ -431,6 +501,9 @@ func (s *Server) collectAllMachinesQuota(ctx context.Context, refresh, syncMode 
 		if mergedUpdated == "" && mq.UpdatedAt != "" {
 			mergedUpdated = mq.UpdatedAt
 		}
+		if mq.Online && mq.TokenUsage != nil {
+			tokenUsageParts = append(tokenUsageParts, mq.TokenUsage)
+		}
 	}
 
 	return QuotaSnapshot{
@@ -440,6 +513,8 @@ func (s *Server) collectAllMachinesQuota(ctx context.Context, refresh, syncMode 
 		RefreshCooldownSec: localSnap.RefreshCooldownSec,
 		Agents:             nonNilAgentQuotas(localSnap.Agents),
 		Machines:           outMachines,
+		TokenUsage:         mergeQuotaTokenUsage(tokenUsageParts...),
+		UsageLink:          cloneQuotaUsageLink(localSnap.UsageLink),
 	}
 }
 
@@ -509,6 +584,7 @@ func (s *Server) fetchRemoteMachineQuota(ctx context.Context, m Machine, refresh
 	base.Refreshing = snap.Refreshing
 	base.RefreshCooldownSec = snap.RefreshCooldownSec
 	base.Agents = nonNilAgentQuotas(snap.Agents)
+	base.TokenUsage = cloneQuotaTokenUsage(snap.TokenUsage)
 	return base
 }
 
@@ -548,12 +624,23 @@ func (qm *quotaManager) notifyLocked() {
 // refresh or subprocesses (used by SSE streamState so idle connections never poll).
 func (qm *quotaManager) CachedSnapshot() (QuotaSnapshot, bool) {
 	qm.mu.Lock()
-	defer qm.mu.Unlock()
 	qm.ensureLoadedLocked()
-	if qm.snapshot.UpdatedAt == "" && len(qm.snapshot.Agents) == 0 {
+	now := qm.now()
+	hasBase := qm.snapshot.UpdatedAt != "" || len(qm.snapshot.Agents) > 0
+	var snap QuotaSnapshot
+	if hasBase {
+		snap = qm.viewLocked(now)
+	}
+	qm.mu.Unlock()
+
+	qm.attachUsage(&snap, now, false)
+	if !hasBase && snap.TokenUsage == nil && snap.UsageLink == nil {
 		return QuotaSnapshot{}, false
 	}
-	return qm.viewLocked(qm.now()), true
+	if snap.Agents == nil {
+		snap.Agents = []AgentQuota{}
+	}
+	return snap, true
 }
 
 func resolveQuotaKindFromAgents(agents []AgentQuota, agentKind string) string {
@@ -687,6 +774,7 @@ func (qm *quotaManager) Get(ctx context.Context, syncMode bool) QuotaSnapshot {
 	if !stale {
 		snap := qm.viewLocked(now)
 		qm.mu.Unlock()
+		qm.attachUsage(&snap, now, true)
 		return snap
 	}
 	if syncMode {
@@ -706,6 +794,7 @@ func (qm *quotaManager) Get(ctx context.Context, syncMode bool) QuotaSnapshot {
 	snap.Stale = true
 	snap.Refreshing = true
 	qm.mu.Unlock()
+	qm.attachUsage(&snap, now, false)
 	return snap
 }
 
@@ -720,6 +809,7 @@ func (qm *quotaManager) Refresh(ctx context.Context) QuotaSnapshot {
 		snap := qm.viewLocked(now)
 		snap.RefreshCooldownSec = rem
 		qm.mu.Unlock()
+		qm.attachUsage(&snap, now, true)
 		return snap
 	}
 	qm.lastManualAt = now
@@ -740,6 +830,7 @@ func (qm *quotaManager) OnWorkerSettled(kind string) {
 	if k == "" {
 		return
 	}
+	qm.tokenUsage.TriggerAsync(qm.nowTime(), qm.notifyAsync)
 	qm.mu.Lock()
 	qm.ensureLoadedLocked()
 	now := qm.now()
@@ -842,8 +933,11 @@ func (qm *quotaManager) runAllSingleflight(ctx context.Context) QuotaSnapshot {
 		case <-ctx.Done():
 		}
 		qm.mu.Lock()
-		defer qm.mu.Unlock()
-		return qm.viewLocked(qm.now())
+		now := qm.now()
+		snap := qm.viewLocked(now)
+		qm.mu.Unlock()
+		qm.attachUsage(&snap, now, false)
+		return snap
 	}
 	fl := &quotaFlight{done: make(chan struct{})}
 	qm.inFlight = fl
@@ -865,8 +959,11 @@ func (qm *quotaManager) runAllSingleflight(ctx context.Context) QuotaSnapshot {
 	}
 
 	qm.mu.Lock()
-	defer qm.mu.Unlock()
-	return qm.viewLocked(qm.now())
+	now := qm.now()
+	snap := qm.viewLocked(now)
+	qm.mu.Unlock()
+	qm.attachUsage(&snap, now, false)
+	return snap
 }
 
 func isQuotaTimeoutResult(ag AgentQuota) bool {
@@ -973,6 +1070,15 @@ func (qm *quotaManager) executeAllRefresh(ctx context.Context, fl *quotaFlight) 
 				retried.Duration += pr.Duration
 				pluginResults[i] = retried
 			}
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if qm.tokenUsage != nil {
+			tctx, tcancel := context.WithTimeout(ctx, qm.tokenUsage.effectiveScanTimeout())
+			defer tcancel()
+			_ = qm.tokenUsage.Refresh(tctx)
 		}
 	}()
 	wg.Wait()

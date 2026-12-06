@@ -288,15 +288,19 @@ func TestSuperHerdrRestartSelfHealNoFalseExitAndAutoTrust(t *testing.T) {
 	}
 	srv := &Server{herdr: herdr, token: "tok", home: dir, web: fstest.MapFS{}}
 	sp := &Super{
-		s:           srv,
-		db:          db,
-		dir:         dir,
-		st:          st,
-		subs:        map[chan struct{}]bool{},
-		lastScreen:  map[string]screenMark{},
-		transcripts: map[string]*transcript{},
-		noAgent:     map[string]time.Time{},
-		sayDedup:    map[string]sayReceipt{},
+		s:    srv,
+		db:   db,
+		dir:  dir,
+		st:   st,
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen:  map[string]screenMark{},
+			transcripts: map[string]*transcript{},
+			noAgent:     map[string]time.Time{},
+		},
+		deliveryQueue: deliveryQueue{
+			sayDedup: map[string]sayReceipt{},
+		},
 	}
 	srv.sup = sp
 

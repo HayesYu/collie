@@ -130,7 +130,7 @@
       }
     } catch {}
     try {
-      if (activeWorkerKey && wdPaneId && !$("#worker-drawer")?.hidden) {
+      if (drawerShell().hasLiveWorkerPane() && !$("#worker-drawer")?.hidden) {
         const wClosed = !wdStream || wdStream.readyState === esClosedState();
         if (wClosed || forceRecycle) {
           openWorkerDrawerStream({ preserve: true, _isReconnect: true });
@@ -172,6 +172,10 @@
     clearSnapCache();
     resetCachedHydration();
     liveSuperSynced = false;
+    if (msgStateRevealTimer) { clearTimeout(msgStateRevealTimer); msgStateRevealTimer = 0; }
+    msgStateFirstQueued.clear();
+    msgActionInFlight.clear();
+    msgResumeInFlight = false;
     if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
     liveEvRetryAttempt = 0;
     if (liveEv) { try { liveEv.close(); } catch {} liveEv = null; }
@@ -185,6 +189,20 @@
     syncLoginTip();
     setTimeout(() => $("#login-token")?.focus(), 50);
   }
+  function isNativeEscapeRequested() {
+    const q = new URLSearchParams(location.search || "");
+    if (!q.has("native")) return false;
+    const v = String(q.get("native") || "").trim().toLowerCase();
+    return v !== "0" && v !== "false" && v !== "no";
+  }
+  let pendingPeerInvite = "";
+  function maybeRedirectToDefaultPlugin(redirectPath) {
+    if (location.pathname !== "/" || isNativeEscapeRequested() || pendingPeerInvite) return false;
+    const safe = parseSafePluginProxyUrl(redirectPath);
+    if (!safe) return false;
+    location.replace(safe + (location.search || "") + (location.hash || ""));
+    return true;
+  }
   async function login(token) {
     const tok = String(token || "").trim();
     const prevTok = authBackup.get();
@@ -195,8 +213,10 @@
       body: JSON.stringify({ token: tok }),
     });
     if (!res.ok) throw new Error("bad token");
+    const data = await res.json().catch(() => ({}));
     if (prevTok !== tok) clearSnapCache();
     authBackup.set(tok);
+    return data?.redirect || "";
   }
   // A name the hub shows in its device list, e.g. "iPhone · Safari".
   function deviceName() {
@@ -221,6 +241,7 @@
       authBackup.set(data.token);
       store.set("nudge.phonePaired", true);
     }
+    return data?.redirect || "";
   }
   $("#login-token")?.addEventListener("input", () => {
     $("#login-token").removeAttribute("aria-invalid");
@@ -236,9 +257,10 @@
     const isPair = /^[A-Z2-7]{8}$/i.test(v);
     if (btn) btn.disabled = true;
     try {
-      if (isPair) await pair(v); else await login(v);
+      const redir = isPair ? await pair(v) : await login(v);
       loginPairFailed = false;
       input.value = "";
+      if (maybeRedirectToDefaultPlugin(redir)) return;
       await boot();
     } catch (err) {
       if (isPair) {
@@ -299,7 +321,7 @@
     state = m;
     renderSide();
     if (view === "pane") renderHead();
-    if (activeWorkerKey) syncWorkerDrawerMeta();
+    if (drawerShell().isWorkerOpen()) syncWorkerDrawerMeta();
   }
   function connectHub(h) {
     let r = remote.get(h.key);
@@ -327,7 +349,87 @@
     state = mergedState();
     renderSide();
   }
-  let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0 };
+  let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0, msg_states: {} };
+  const MSG_QUEUED_REVEAL_MS = 2000;
+  const msgStateFirstQueued = new Map();
+  const msgActionInFlight = new Set();
+  let msgStateRevealTimer = 0;
+  let msgResumeInFlight = false;
+  let lastMsgNearBottom = true;
+  function msgStatesFingerprint(ms = sup.msg_states) {
+    if (!ms || typeof ms !== "object") return "0";
+    const keys = Object.keys(ms);
+    if (!keys.length) return "0";
+    keys.sort();
+    const parts = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = ms[k];
+      if (!v) continue;
+      parts.push(`${k}:${v.state || ""}:${v.reason || ""}:${v.since || ""}`);
+    }
+    return parts.join(",");
+  }
+  function isEntryCollieProcessing(entryId) {
+    if (!entryId) return false;
+    return sup.msg_states?.[entryId]?.state === "processing";
+  }
+  function hasAnyProcessingMsgState() {
+    const ms = sup.msg_states;
+    if (!ms || typeof ms !== "object") return false;
+    for (const st of Object.values(ms)) {
+      if (st && st.state === "processing") return true;
+    }
+    return false;
+  }
+  function queuedEntryElapsedMs(entryId, rawState, now = Date.now()) {
+    const tracked = msgStateFirstQueued.get(entryId);
+    if (typeof tracked === "number") return Math.max(0, now - tracked);
+    if (rawState?.since) {
+      const parsed = Date.parse(rawState.since);
+      if (Number.isFinite(parsed) && parsed > 0) return Math.max(0, now - parsed);
+    }
+    return 0;
+  }
+  function syncMsgStateTracking(nextSup, hadSyncedBefore = false) {
+    if (msgStateRevealTimer) { clearTimeout(msgStateRevealTimer); msgStateRevealTimer = 0; }
+    const ms = nextSup?.msg_states && typeof nextSup.msg_states === "object" ? nextSup.msg_states : {};
+    const now = Date.now();
+    const activeQueued = new Set();
+    let soonestDelay = Infinity;
+    for (const [id, st] of Object.entries(ms)) {
+      if (!id || !st || st.state !== "queued") continue;
+      activeQueued.add(id);
+      if (!msgStateFirstQueued.has(id)) {
+        let firstAt = now;
+        if (!hadSyncedBefore && st.since) {
+          const parsed = Date.parse(st.since);
+          if (Number.isFinite(parsed) && parsed > 0 && (now - parsed) >= MSG_QUEUED_REVEAL_MS) {
+            firstAt = parsed;
+          }
+        }
+        msgStateFirstQueued.set(id, firstAt);
+      }
+      if (!st.reason) {
+        const elapsed = now - msgStateFirstQueued.get(id);
+        if (elapsed < MSG_QUEUED_REVEAL_MS) {
+          const rem = Math.max(40, MSG_QUEUED_REVEAL_MS - elapsed + 20);
+          if (rem < soonestDelay) soonestDelay = rem;
+        }
+      }
+    }
+    for (const id of [...msgStateFirstQueued.keys()]) {
+      if (!activeQueued.has(id)) msgStateFirstQueued.delete(id);
+    }
+    if (soonestDelay < Infinity) {
+      msgStateRevealTimer = setTimeout(() => {
+        msgStateRevealTimer = 0;
+        syncMsgStateTracking(sup, true);
+        if (view === "collie") renderSuper({ busyTimer: true });
+        if (activeThreadRoot && typeof syncThreadDrawer === "function") syncThreadDrawer();
+      }, soonestDelay);
+    }
+  }
   let prevStatus = new Map();
   let prevAskVisible = new Map();
   let prevNotifyKind = new Map();
@@ -389,6 +491,7 @@
     const rs = sup.router?.status;
     if (rs === "working" || rs === "starting" || rs === "waiting" || rs === "dreaming") return true;
     if (sup.router?.queued_chat && !sup.paused) return true;
+    if (hasAnyProcessingMsgState()) return true;
     if ((pendingSays?.length || 0) > 0 || (typeof hasLocalPendingSend === "function" && hasLocalPendingSend())) return true;
     for (const w of sup.workers || []) {
       if (w && !w.ended && workerBusy(w)) return true;
@@ -449,6 +552,13 @@
       return;
     }
     if (!sc || sc.scrollTop >= 0) collieTouchMomentum = false;
+    if (sc && view === "collie") {
+      const curNear = isCollieNearBottom(sc);
+      if (curNear !== lastMsgNearBottom) {
+        lastMsgNearBottom = curNear;
+        if (hasAnyProcessingMsgState()) deferredScrollMask |= LIVE_SUPER;
+      }
+    }
     if (typeof onCollieUserScrollSettled === "function") onCollieUserScrollSettled();
     if (!collieTouchActive && pendingOlderCommit && typeof flushPendingOlderBatch === "function") {
       if (sc && sc.scrollTop < 0) {
@@ -465,7 +575,7 @@
   }
   function noteCollieUserScroll(sc, opts = null) {
     if (view !== "collie" || !sc) return false;
-    if (!opts?.checkedProg && consumeCollieProgrammaticScroll(sc)) return false;
+    if (!opts?.checkedProg && collieScroll().consumeProgrammatic(sc)) return false;
     const nearB = isCollieNearBottom(sc);
     if (hydratedFromCache && !liveSuperSynced) {
       if (!nearB || collieUserGestureSinceHydrate) {
@@ -474,12 +584,20 @@
         return false;
       }
     }
-    activeCollieRestore = null;
+    collieScroll().clearRestore();
     cancelInitialAnchor();
     if (nearB) {
       olderCommitChainLatch = false;
+      if (!lastMsgNearBottom) {
+        lastMsgNearBottom = true;
+        if (hasAnyProcessingMsgState()) scheduleLiveUpdates(LIVE_SUPER);
+      }
       if (collieScrolling) endCollieUserScroll(false);
       return true;
+    }
+    if (lastMsgNearBottom) {
+      lastMsgNearBottom = false;
+      if (hasAnyProcessingMsgState()) deferredScrollMask |= LIVE_SUPER;
     }
     collieScrolling = true;
     if (collieScrollEndTimer) clearTimeout(collieScrollEndTimer);
@@ -499,7 +617,7 @@
     if (mask & LIVE_PENDING_BARS) renderRouterPendingBars();
     if (mask & LIVE_UPDATE_ENTRY) renderUpdateEntry();
     if ((mask & LIVE_HEAD) && view === "pane") renderHead();
-    if ((mask & LIVE_HEAD || mask & LIVE_SIDE || mask & LIVE_SUPER) && activeWorkerKey) syncWorkerDrawerMeta();
+    if ((mask & LIVE_HEAD || mask & LIVE_SIDE || mask & LIVE_SUPER) && drawerShell().isWorkerOpen()) syncWorkerDrawerMeta();
     if ((mask & LIVE_SUPER) && view === "collie") renderSuper();
   }
   function scheduleLiveUpdates(mask) {
@@ -638,17 +756,27 @@
   function clearUnreadMarker() {
     if (sessionUnreadMarkerId) unreadSepDirty = true;
     sessionUnreadMarkerId = "";
-    if (collieInitialAnchor?.mode === "unread" || collieInitialAnchor?.mode === "unread-auto") cancelInitialAnchor();
-    if (activeCollieRestore?.unreadSep) activeCollieRestore = null;
+    skippedUnreadReturn = null;
+    collieScroll().cancelUnreadAnchor();
   }
   function reanchorCollieUnread(noAnim, clearMarker) {
-    cancelInitialAnchor();
-    activeCollieRestore = null;
+    collieScroll().cancelUnreadAnchor({ clearAllRestore: true });
     unreadAnchorApplied = false;
+    skippedUnreadReturn = null;
     if (clearMarker) sessionUnreadMarkerId = "";
     renderSuper(noAnim ? { unreadAnchor: true, noEnterAnim: true } : { unreadAnchor: true });
   }
-  function resumeStream(reason) {
+  function isMainSSEHealthy(now = Date.now()) {
+    if (!liveEv || liveEv.readyState !== esOpenState()) return false;
+    if (lastSSEActivityAt > 0 && (now - lastSSEActivityAt) > SSE_ZOMBIE_MS) return false;
+    return true;
+  }
+  function resumeStream(reason, opts = {}) {
+    const force = !!opts?.force || reason === "watchdog" || reason === "pageshow" || reason === "online";
+    if (!force && isMainSSEHealthy()) {
+      reconnectActiveAuxStreams(false);
+      return;
+    }
     armResumeAnchor();
     connect();
     reconnectActiveAuxStreams(true);
@@ -665,10 +793,10 @@
     const firstPrevId = sup.entries?.[0]?.id || "";
     const maybeSpilled = !anchorWin && !!sup.entries?.length && (!firstPrevId || nextRawEntries[0]?.id !== firstPrevId);
     const needScrollProbe = view === "collie" && (fromCacheReconcile || fromResume || maybeSpilled);
-    const layoutFrozen = vvTransitioning || isKbFlipActive() || isLayoutGliding();
+    const layoutFrozen = vvTransitioning || isKbFlipActive() || drawerShell().isGliding();
     const beforeScroll = needScrollProbe ? viewScroller("collie") : null;
     const wasAtBottom = beforeScroll
-      ? (layoutFrozen ? collieStickBottom : (beforeScroll.clientHeight > 0 ? isCollieNearBottom(beforeScroll) : true))
+      ? (layoutFrozen ? collieScroll().stickBottom : (beforeScroll.clientHeight > 0 ? isCollieNearBottom(beforeScroll) : true))
       : true;
     const prevCached = fromCacheReconcile ? chatEntries() : null;
     const prevBlockedWorkers = new Set();
@@ -701,6 +829,7 @@
       }
     }
     sup = normSup(rawSup, { skipSpill, preserveAnchor: beforeAnchor, prevHadOlder });
+    syncMsgStateTracking(sup, hadSyncedBefore);
     if (typeof reconcileSuperLocalSend === "function") reconcileSuperLocalSend(sup);
     if (prevBlockedWorkers.size) {
       for (const nw of sup.workers || []) {
@@ -818,7 +947,7 @@
   }
   var lastSSEActivityAt = 0, lastFocusProbeAt = 0, sseWatchdogTimer = 0;
   const SSE_ZOMBIE_MS = 35000;
-  const SSE_FOCUS_STALE_MS = 20000;
+  const SSE_FOCUS_STALE_MS = 35000;
   const SSE_FOCUS_THROTTLE_MS = 3000;
   function ensureSSEWatchdog() {
     if (sseWatchdogTimer) return;
@@ -964,18 +1093,18 @@
       cancelSessionAutoRecover();
       scheduleSessionAutoRecover();
     }
-    const evClosed = !liveEv || liveEv.readyState === esClosedState();
-    const quietMs = lastSSEActivityAt > 0 ? (Date.now() - lastSSEActivityAt) : 0;
-    const evStale = hiddenMs >= RESUME_SSE_RECYCLE_MS || quietMs >= SSE_FOCUS_STALE_MS || liveEv?.readyState !== esOpenState();
-    if (evClosed || evStale || hiddenMs >= RESUME_REVALIDATE_MS) armResumeAnchor();
-    if (evClosed || evStale) connect();
-    reconnectActiveAuxStreams(evClosed || evStale || hiddenMs >= RESUME_SSE_RECYCLE_MS);
-    if (evClosed || evStale || hiddenMs >= RESUME_REVALIDATE_MS || (hydratedFromCache && !liveSuperSynced)) {
+    const now = Date.now();
+    const evHealthy = isMainSSEHealthy(now);
+    const needReconnect = !evHealthy || hiddenMs >= RESUME_SSE_RECYCLE_MS;
+    if (needReconnect || hiddenMs >= RESUME_REVALIDATE_MS) armResumeAnchor();
+    if (needReconnect) connect();
+    reconnectActiveAuxStreams(needReconnect);
+    if (needReconnect || (hydratedFromCache && !liveSuperSynced)) {
       silentRevalidateOnResume("visible");
     }
     if (hiddenMs >= 3000) {
-      loadExternal();
-      if (hiddenMs >= 9000) loadHistory();
+      loadExternal({ minIntervalMs: 3000 });
+      if (hiddenMs >= 9000) loadHistory({ minIntervalMs: 9000 });
     }
   });
   const bindResumeEv = (name, guard) => addEventListener(name, (ev) => {
@@ -983,7 +1112,7 @@
     if (isLoginVisible()) { trySelfHealFromLogin(); return; }
     if (!$("#login")?.hidden) return;
     if (offlineBootPending) { cancelBootRetry(); boot(); return; }
-    if (booted && !cachePreAuth) resumeStream(name);
+    if (booted && !cachePreAuth) resumeStream(name, { force: true });
   });
   bindResumeEv("pageshow", (ev) => !!ev?.persisted);
   bindResumeEv("online");
@@ -992,9 +1121,7 @@
     const now = Date.now();
     if (now - lastFocusProbeAt < SSE_FOCUS_THROTTLE_MS) return;
     lastFocusProbeAt = now;
-    const evDead = !liveEv || liveEv.readyState !== esOpenState();
-    const evQuiet = lastSSEActivityAt > 0 && (now - lastSSEActivityAt) > SSE_FOCUS_STALE_MS;
-    if (evDead || evQuiet) resumeStream("focus");
+    if (!isMainSSEHealthy(now)) resumeStream("focus");
   });
   syncAnimPowerState();
 
@@ -1254,8 +1381,17 @@
   }
 
   // Tell the hub a page of Collie is in front of you: it holds back
-  // notifications while you can see them here.
-  const seen = () => { if (!document.hidden && document.hasFocus() && !isLoginVisible() && booted && !cachePreAuth) api("/api/super/seen", { body: { url: location.origin } }).catch(() => {}); };
+  // notifications while you can see them here. Throttled across rapid focus/
+  // visibilitychange bursts (server holds seenAt for 75s; 30s interval still refreshes).
+  const SEEN_THROTTLE_MS = 20000;
+  let lastSeenSentAt = 0;
+  const seen = () => {
+    if (document.hidden || !document.hasFocus() || isLoginVisible() || !booted || cachePreAuth) return;
+    const now = Date.now();
+    if (lastSeenSentAt > 0 && (now - lastSeenSentAt) < SEEN_THROTTLE_MS) return;
+    lastSeenSentAt = now;
+    api("/api/super/seen", { body: { url: location.origin } }).catch(() => {});
+  };
   setInterval(seen, 30e3);
   document.addEventListener("visibilitychange", seen);
   addEventListener("focus", seen);
@@ -1378,6 +1514,7 @@
         const sel = `.reply-receipt[data-entry="${CSS.escape(id)}"]`;
         for (const el of document.querySelectorAll(sel)) {
           el.removeAttribute?.("data-just-settled");
+          el.removeAttribute?.("data-paw-breathed");
         }
       }
     }, 440);
@@ -1945,6 +2082,7 @@
   let readCursorId = "";
   let serverReadCursorId = "";
   let sessionUnreadMarkerId = "";
+  let skippedUnreadReturn = null; // { anchorId, anchorOffset, unreadFirstId, fromAnchorWin, returning: false }
   let unreadAnchorApplied = false;
   let pendingUnreadAnchorOnVisible = false;
   let readSyncTimer = 0;
@@ -1996,6 +2134,8 @@
     }
     if (srvN > prevReadN && sessionUnreadMarkerId && entryIdNum(sessionUnreadMarkerId) <= entryIdNum(readCursorId) && computeUnreadInfo(entries, readCursorId).count === 0) {
       clearUnreadMarker();
+    } else if (srvN > prevReadN && skippedUnreadReturn && computeUnreadInfo(entries, readCursorId).count === 0) {
+      skippedUnreadReturn = null;
     }
   }
   function sendChatReadNow(entryId, keepalive = false) {
@@ -2387,15 +2527,10 @@
     return changed;
   }
   function isMainOverlayBlocked() {
-    if (document.hidden) return true;
-    if (view !== "collie") return false;
-    const desk = typeof isDesktopDrawerViewport === "function" ? isDesktopDrawerViewport() : true;
-    const wide = typeof isWideNotesViewport === "function" ? isWideNotesViewport() : true;
-    return (!wide && notesOpen) || (!desk && !!(activeThreadRoot || activeWorkerKey || !$("#file-view")?.hidden));
+    return drawerShell().isMainOverlayBlocked();
   }
   function isMainChatObscuredForRead(allowSide = false) {
-    return view !== "collie" || !!collieLayoutLock || isMainOverlayBlocked()
-      || (!allowSide && !!(activeThreadRoot || activeWorkerKey || !$("#file-view")?.hidden));
+    return drawerShell().isMainObscuredForRead(allowSide);
   }
   function flushPendingUnreadAnchor() {
     if (!pendingUnreadAnchorOnVisible || view !== "collie" || isMainOverlayBlocked()) return false;
@@ -2603,6 +2738,7 @@
   function normSup(s, opts = null) {
     s.hasPending = Array.isArray(s.pending);
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.pinned = Array.isArray(s.pinned) ? s.pinned : []; s.topics = Array.isArray(s.topics) ? s.topics : []; s.router ||= { status: "asleep" };
+    s.msg_states = (s.msg_states && typeof s.msg_states === "object" && !Array.isArray(s.msg_states)) ? s.msg_states : {};
     // Migrate legacy kind="later" pending items into pinned.
     if (s.pending.some((p) => p?.kind === "later")) {
       const pinIds = new Set(s.pinned.map((p) => p?.id).filter(Boolean));
@@ -2627,9 +2763,9 @@
       const maybeSpilled = !firstPrevId || s.entries[0]?.id !== firstPrevId;
       if (maybeSpilled) {
         const sc = $("#super-thread")?.parentElement;
-        const keepSpilled = !!opts?.preserveAnchor || older.length > 0 || olderBusy || !!activeJump || !!activeThreadRoot || (view === "collie"
+        const keepSpilled = !!opts?.preserveAnchor || older.length > 0 || olderBusy || !!collieScroll().activeJump || !!activeThreadRoot || (view === "collie"
           ? (vvTransitioning
-              ? !collieStickBottom
+              ? !collieScroll().stickBottom
               : !!(sc && sc.clientHeight > 0 && sc.scrollHeight - sc.scrollTop - sc.clientHeight > AT_BOTTOM_PX))
           : scrollByRoute.get("collie")?.atBottom === false);
         if (keepSpilled) {
@@ -2637,7 +2773,7 @@
           const firstNextN = entryIdNum(s.entries[0]?.id);
           const lastPrevN = latestEntryNum(sup.entries);
           const hasGap = firstNextN > 0 && lastPrevN > 0 && firstNextN > lastPrevN + 1;
-          const layoutFrozen = vvTransitioning || isKbFlipActive() || isLayoutGliding();
+          const layoutFrozen = vvTransitioning || isKbFlipActive() || drawerShell().isGliding();
           let fallbackAnchor = opts?.preserveAnchor || null;
           if (!fallbackAnchor && view === "collie") {
             if (layoutFrozen) {
@@ -2740,6 +2876,12 @@
   function effectiveAgentLastError(v, supW = null) {
     const w = supW || (v && v.is_agent && v.name !== ROUTER ? findWorkerForAgent(v) : null);
     return String(v?.last_error || w?.last_error || "").trim();
+  }
+  function effectiveAgentRetryCount(v, supW = null) {
+    const w = supW || (v && v.is_agent && v.name !== ROUTER ? findWorkerForAgent(v) : null);
+    const raw = (w && typeof w.retry_count === "number") ? w.retry_count : v?.retry_count;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
   }
   const workerStatus = (w) => resolveEffectiveWorkerStatus(w, (!w?.ended && w?.name) ? getAgentByName().get(w.name) : null);
   const workerBusy = (w) => !w.ended && ["working", "starting", "waiting", "retrying"].includes(workerStatus(w));
@@ -2880,7 +3022,10 @@
       delete a.dataset.paneId;
     }
     const glyphEl = a.querySelector(".glyph");
-    if (glyphEl && p.glyphHtml != null && glyphEl.innerHTML !== p.glyphHtml) glyphEl.innerHTML = p.glyphHtml;
+    if (glyphEl) {
+      if (p.glyphHtml != null && glyphEl.innerHTML !== p.glyphHtml) glyphEl.innerHTML = p.glyphHtml;
+      if (p.glyphTitle !== undefined && glyphEl.title !== p.glyphTitle) glyphEl.title = p.glyphTitle;
+    }
     const nameEl = a.querySelector(".name");
     if (nameEl) {
       const stBadge = nameEl.querySelector(".item-st-badge");

@@ -83,8 +83,7 @@
     clearTimeout(_npPinJumpTimer);
     _npPinJumpTimer = 0;
     if (!isWideNotesViewport()) {
-      sidePaneOverlay = "";
-      syncNotebookVisibility();
+      DrawerShell.clearNotesOverlay({ force: true, sync: true });
       const delay = typeof prefersReducedMotion === "function" && prefersReducedMotion() ? 0 : 180;
       if (delay > 0) { _npPinJumpTimer = setTimeout(() => { _npPinJumpTimer = 0; jumpToEntry(id); }, delay); return; }
     }

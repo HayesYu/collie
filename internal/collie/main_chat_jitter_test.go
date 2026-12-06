@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -24,9 +23,7 @@ import (
 //     and escape consumeCollieProgrammaticScroll.
 func TestMainChatJitterRegressionContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -149,6 +146,8 @@ function makeEl(id = "", tagName = "DIV") {
       return { top: 0, bottom: el.clientHeight, left: 0, right: el.offsetWidth, width: el.offsetWidth, height: el.clientHeight };
     },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -535,9 +534,7 @@ assert.equal(msgA.getBoundingClientRect().top, screenY5, "Case 5: visible messag
 
 console.log("OK: all main-chat jitter regression contracts passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("main-chat jitter regression contracts failed: %v\n%s", err, string(out))
 	}

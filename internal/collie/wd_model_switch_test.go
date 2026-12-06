@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebWorkerDrawerAndPaneModelSwitchNoStale(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -90,6 +87,8 @@ function makeEl(id = "", tagName = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -256,7 +255,7 @@ async function flushMicrotasks(n = 24) {
   });
 
   const wdModel = getEl("#wd-model");
-  const wdMpMeta = getEl("#wd-mp-meta");
+  const wdStatus = getEl("#wd-status");
 
   // ── Case 1: claude (custom-claude-gw) -> agy (gemini-4-neon-xhigh) with SLOW modelsFor("agy") ──
   const claudeDef = deferModels("claude");
@@ -266,24 +265,21 @@ async function flushMicrotasks(n = 24) {
   T.openWorkerDrawer({ worker: "audit-query-fp" });
   await flushMicrotasks();
   assert.equal(wdModel.hidden, false);
-  assert.equal(wdModel.textContent, "custom-claude-gw");
-  assert.equal(T.wdMoreState.modelText, "custom-claude-gw");
+  assert.equal(wdModel.textContent, "Custom Claude Gw");
+  assert.ok(wdStatus.innerHTML.includes("Custom Claude Gw") && wdStatus.title.includes("custom-claude-gw"));
 
   // Now switch drawer to agy worker while /api/models?kind=agy is STILL pending!
   T.openWorkerDrawer({ worker: "fix-chip-align" });
-  // Synchronously — zero microtasks later — custom-claude-gw MUST be completely gone!
-  assert.ok(!wdModel.textContent.includes("custom-claude"), "stale claude model must NEVER remain in #wd-model during slow modelsFor");
-  assert.ok(!wdModel.innerHTML.includes("custom-claude"), "stale claude model must NEVER remain in #wd-model innerHTML");
+  // Synchronously — zero microtasks later — Custom Claude Gw MUST be completely gone!
+  assert.ok(!wdModel.textContent.includes("Custom Claude"), "stale claude model must NEVER remain in #wd-model during slow modelsFor");
+  assert.ok(!wdStatus.innerHTML.includes("Custom Claude") && !wdStatus.title.includes("custom-claude"), "stale claude model must NEVER remain in #wd-status during slow modelsFor");
   assert.equal(wdModel.hidden, false, "known run[0] renders preliminary model immediately");
-  assert.equal(wdModel.textContent, "gemini-4-neon-xhigh", "known run[0] must show immediate formatted fallback before modelsFor resolves");
-  assert.equal(T.wdMoreState.modelText, "gemini-4-neon-xhigh", "wdMoreState.modelText must not retain stale claude model");
-  assert.ok(!wdMpMeta.textContent.includes("custom-claude"), "more popover meta must not retain stale claude model");
-  assert.ok(wdMpMeta.textContent.includes("gemini-4-neon-xhigh"), "more popover meta shows new preliminary model");
+  assert.equal(wdModel.textContent, "Gemini 4 Neon · 很高", "known run[0] must show immediate friendly fallback + extracted effort before modelsFor resolves");
 
   // SSE tick while modelsFor("agy") is still pending must keep new preliminary model intact
   T.syncWorkerDrawerMeta();
-  assert.equal(wdModel.textContent, "gemini-4-neon-xhigh");
-  assert.equal(T.wdMoreState.modelText, "gemini-4-neon-xhigh");
+  assert.equal(wdModel.textContent, "Gemini 4 Neon · 很高");
+  assert.ok(wdStatus.innerHTML.includes("Gemini 4 Neon") && wdStatus.innerHTML.includes("很高"));
 
   // Now resolve /api/models?kind=agy
   agyDef.resolve({
@@ -293,47 +289,42 @@ async function flushMicrotasks(n = 24) {
   await flushMicrotasks();
   assert.equal(wdModel.hidden, false);
   assert.ok(wdModel.innerHTML.includes('<span class="wd-model-name">Gemini 4 Neon</span>'), "resolved agy model upgrades to pretty label");
-  assert.ok(wdModel.innerHTML.includes('<span class="wd-model-effort"> · 思考 很高</span>'), "resolved agy model extracts effort span");
-  assert.equal(wdModel.textContent, "Gemini 4 Neon · 思考 很高");
-  assert.equal(T.wdMoreState.modelText, "Gemini 4 Neon · 思考 很高");
-  assert.ok(wdMpMeta.textContent.includes("Gemini 4 Neon · 思考 很高"));
+  assert.ok(wdModel.innerHTML.includes('<span class="wd-model-effort"> · 很高</span>'), "resolved agy model extracts compact effort span");
+  assert.equal(wdModel.textContent, "Gemini 4 Neon · 很高");
+  assert.ok(wdStatus.innerHTML.includes("Gemini 4 Neon") && wdStatus.title.includes("gemini-4-neon-xhigh"));
 
   // ── Case 2: setHTML dirty-_html regression (agy effort -> claude no-effort -> agy same effort) ──
   // Switch agy1 (effort) -> claude (no effort) -> agy2 (same effort, cached modelsFor).
   // Previously setText/textContent left wdModel._html stale, causing setHTML to skip updating innerHTML!
   T.openWorkerDrawer({ worker: "audit-query-fp" });
-  assert.equal(wdModel.textContent, "custom-claude-gw");
-  assert.equal(wdModel.innerHTML, "custom-claude-gw");
-  assert.equal(T.wdMoreState.modelText, "custom-claude-gw");
+  assert.equal(wdModel.textContent, "Custom Claude Gw");
+  assert.equal(wdModel.innerHTML, "Custom Claude Gw");
 
   T.openWorkerDrawer({ worker: "fix-term-copy" });
-  assert.ok(!wdModel.textContent.includes("custom-claude"), "cached agy switch must immediately replace claude model");
+  assert.ok(!wdModel.textContent.includes("Custom Claude"), "cached agy switch must immediately replace claude model");
   assert.ok(wdModel.innerHTML.includes('<span class="wd-model-name">Gemini 4 Neon</span>'), "cached agy switch renders immediately without stale _html skip");
-  assert.equal(wdModel.textContent, "Gemini 4 Neon · 思考 很高");
-  assert.equal(T.wdMoreState.modelText, "Gemini 4 Neon · 思考 很高");
+  assert.equal(wdModel.textContent, "Gemini 4 Neon · 很高");
 
   // Also test direct renderWdModel transitions without openWorkerDrawer reset (defending setText -> setHTML coherence)
   await T.renderWdModel({ pane_id: "p-claude", kind: "claude", run: ["custom-claude-gw", ""] }, null);
-  assert.equal(wdModel.textContent, "custom-claude-gw");
+  assert.equal(wdModel.textContent, "Custom Claude Gw");
   await T.renderWdModel({ pane_id: "p-agy1", kind: "agy", run: ["gemini-4-neon-xhigh", ""] }, null);
-  assert.equal(wdModel.textContent, "Gemini 4 Neon · 思考 很高", "direct renderWdModel must never hit stale setHTML _html cache");
+  assert.equal(wdModel.textContent, "Gemini 4 Neon · 很高", "direct renderWdModel must never hit stale setHTML _html cache");
   assert.ok(wdModel.innerHTML.includes('<span class="wd-model-name">Gemini 4 Neon</span>'));
 
   // ── Case 3: Switch from custom-claude-gw to default-only worker (run: ["", ""]) with SLOW modelsFor("codex") ──
   const codexDef = deferModels("codex");
   T.openWorkerDrawer({ worker: "audit-query-fp" });
-  assert.equal(wdModel.textContent, "custom-claude-gw");
+  assert.equal(wdModel.textContent, "Custom Claude Gw");
 
   T.openWorkerDrawer({ worker: "default-codex" });
   assert.equal(wdModel.hidden, true, "default-only worker hides #wd-model while modelsFor is pending");
   assert.equal(wdModel.textContent, "", "default-only worker clears old text while modelsFor is pending");
-  assert.equal(T.wdMoreState.modelText, "", "wdMoreState.modelText cleared while modelsFor is pending");
-  assert.ok(!wdMpMeta.textContent.includes("custom-claude"), "more menu must not show stale claude model");
+  assert.ok(!wdStatus.innerHTML.includes("Custom Claude"), "#wd-status must not show stale claude model");
 
-  // Repeated SSE tick while codex modelsFor is still pending must keep wdMoreState.modelText empty
+  // Repeated SSE tick while codex modelsFor is still pending must keep #wd-model hidden
   T.syncWorkerDrawerMeta();
   assert.equal(wdModel.hidden, true);
-  assert.equal(T.wdMoreState.modelText, "");
 
   codexDef.resolve({
     default: "gpt-5.4",
@@ -343,7 +334,7 @@ async function flushMicrotasks(n = 24) {
   await flushMicrotasks();
   assert.equal(wdModel.hidden, false);
   assert.equal(wdModel.textContent, "GPT-5.4（默认）");
-  assert.equal(T.wdMoreState.modelText, "GPT-5.4（默认）");
+  assert.ok(wdStatus.innerHTML.includes("GPT-5.4") && wdStatus.title.includes("gpt-5.4"));
 
   // ── Case 4: Close drawer while modelsFor is in flight -> late resolve must NOT pollute closed drawer ──
   const slowDef = deferModels("pi");
@@ -365,7 +356,6 @@ async function flushMicrotasks(n = 24) {
   await flushMicrotasks();
   assert.equal(wdModel.hidden, true, "late modelsFor must not unhide closed drawer #wd-model");
   assert.equal(wdModel.textContent, "", "late modelsFor must not write into closed drawer #wd-model");
-  assert.equal(T.wdMoreState.modelText, "", "late modelsFor must not pollute closed drawer wdMoreState.modelText");
 
   // ── Case 5: Standalone pane view (#d-model) switching with slow modelsFor ──
   // Reset model caches for a fresh uncached slow lookup on standalone pane view
@@ -392,18 +382,20 @@ async function flushMicrotasks(n = 24) {
   T.route();
   await flushMicrotasks();
   assert.equal(dModel.hidden, false);
-  assert.equal(dModel.textContent, "custom-claude-gw");
+  assert.equal(dModel.textContent, "Custom Claude Gw");
+  assert.ok(dModel.innerHTML.includes('class="eng-ico"') && dModel.title.includes("custom-claude-gw"));
 
   // Switch standalone pane to agy while /api/models?kind=agy is pending
   ctx.location.hash = "#/p/p-agy1";
   T.route();
-  assert.ok(!dModel.textContent.includes("custom-claude"), "standalone #d-model must never retain stale claude model during slow modelsFor");
+  assert.ok(!dModel.textContent.includes("Custom Claude"), "standalone #d-model must never retain stale claude model during slow modelsFor");
   assert.equal(dModel.hidden, false);
-  assert.equal(dModel.textContent, "gemini-4-neon-xhigh");
+  assert.equal(dModel.textContent, "Gemini 4 Neon·很高");
 
   paneAgyDef.resolve({ models: [{ id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" }], efforts: [] });
   await flushMicrotasks();
-  assert.equal(dModel.textContent, "Gemini 4 Neon · 思考 很高");
+  assert.equal(dModel.textContent, "Gemini 4 Neon·很高");
+  assert.ok(dModel.title.includes("gemini-4-neon-xhigh"));
 
   // Switch standalone pane to default-only doubao while /api/models?kind=doubao is pending
   ctx.location.hash = "#/p/p-doubao";
@@ -414,7 +406,8 @@ async function flushMicrotasks(n = 24) {
   paneDoubaoDef.resolve({ default: "Auto", models: [{ id: "Auto", label: "Doubao Auto" }], efforts: ["high"] });
   await flushMicrotasks();
   assert.equal(dModel.hidden, false);
-  assert.equal(dModel.textContent, "Doubao Auto（默认）");
+  assert.equal(dModel.textContent, "Doubao Auto");
+  assert.ok(dModel.innerHTML.includes('title="Doubao"'));
 
   // Switch standalone pane to a pane without run info -> cleared & hidden
   ctx.location.hash = "#/p/p-plain";
@@ -429,9 +422,7 @@ async function flushMicrotasks(n = 24) {
   process.exit(1);
 });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("node verification failed: %v\n%s", err, out)
 	}

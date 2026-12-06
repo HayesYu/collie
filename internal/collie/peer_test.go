@@ -43,6 +43,9 @@ func newTestPeerHub(t *testing.T, name string) *testPeerHub {
 	t.Cleanup(func() { _ = sup.db.Close() })
 	srv.sup = sup
 	srv.auths = newAuth(sup.db, tok)
+	// httptest hubs bind 127.0.0.1, so E2E pairing cards need loopback addrs.
+	// Production hubs never set this; see CreateInviteWithReset.
+	sup.peers.allowLoopbackInvite = true
 	_, _, err = sup.peers.UpdateSettings(nil, &name)
 	if err != nil {
 		t.Fatalf("set hub name: %v", err)

@@ -1,15 +1,12 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebV0311UnifiedMobileTabletWorkerDrawer(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -97,6 +94,8 @@ function makeEl(id = "", tagName = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 390, width: 390, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -353,11 +352,11 @@ for (const w of [390, 768]) {
   const modEv = getEl("#auto-body").dispatch("click", { target: memEnded, button: 0, metaKey: true });
   assert.equal(modEv.defaultPrevented, false, "Cmd+Click leaves native link behavior alone");
 
-  // Clicking #wd-mp-thread while drawer is open over #/auto cleanly routes to #/collie + opens #thread-drawer
-  getEl("#wd-mp-thread").dataset.wdThread = "e1";
-  getEl("#wd-mp-thread").dispatch("click");
-  assert.equal(T.getView(), "collie", "#wd-mp-thread from #/auto transitions to #/collie");
-  assert.equal(T.getActiveThreadRoot(), "e1", "#wd-mp-thread opens linked thread drawer");
+  // Clicking topbar #wd-topic-btn while drawer is open over #/auto cleanly routes to #/collie + opens #thread-drawer
+  T.openWorkerDrawer({ worker: "done-worker", histId: "h-ended-1", fromThreadRoot: "e1", immediate: true });
+  getEl("#wd-topic-btn").dispatch("click");
+  assert.equal(T.getView(), "collie", "#wd-topic-btn from #/auto transitions to #/collie");
+  assert.equal(T.getActiveThreadRoot(), "e1", "#wd-topic-btn opens linked thread drawer");
   T.closeThreadDrawer({ immediate: true });
 }
 
@@ -386,9 +385,7 @@ assert.equal(getEl("#app").classList.contains("has-worker"), false, "#wd-mp-popo
 
 console.log("ALL_V0311_MOBILE_TABLET_WORKER_DRAWER_TESTS_OK");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("v0.3.11 mobile/tablet worker drawer test failed: %v\n%s", err, out)
 	}

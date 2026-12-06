@@ -227,7 +227,7 @@ func (s *Server) workerTranscriptModTime(kind, session, paneID, machine, cwd str
 		return time.Time{}, false
 	}
 	localPane, _ := split(paneID)
-	canon := canonicalSessionKind(kind)
+	canon := s.resolveTranscriptKind(kind)
 	var path string
 	if session != "" {
 		path, _ = s.findTranscriptByExplicitID(canon, session)

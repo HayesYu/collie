@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -348,9 +347,15 @@ func TestLiveProcessBypassAndModelSelfHeal(t *testing.T) {
 	}
 	sp := &Super{
 		s: srv, dir: dir, bin: "collie", st: st,
-		subs: map[chan struct{}]bool{}, lastScreen: map[string]screenMark{},
-		transcripts: map[string]*transcript{}, noAgent: map[string]time.Time{},
-		sayDedup: map[string]sayReceipt{},
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen:  map[string]screenMark{},
+			transcripts: map[string]*transcript{},
+			noAgent:     map[string]time.Time{},
+		},
+		deliveryQueue: deliveryQueue{
+			sayDedup: map[string]sayReceipt{},
+		},
 	}
 	srv.sup = sp
 
@@ -687,8 +692,8 @@ func TestWorkerGCAutoSleepHumanCopy(t *testing.T) {
 	// Ended state + archive metadata preserved for resumable workers; startup fault marked failed without archive.
 	for _, name := range []string{"mem-1", "idle-1"} {
 		w := sp.st.Workers[name]
-		if w == nil || !w.Ended || w.Status != "done" || w.Hibernating {
-			t.Fatalf("worker %s state = %+v, want ended/done", name, w)
+		if w == nil || !w.Ended || w.Status != "idle" || w.Hibernating || w.PaneID != "" {
+			t.Fatalf("worker %s state = %+v, want ended/idle with cleared pane", name, w)
 		}
 		if arch := srv.findEndedByName(name); arch == nil || arch.Reason != "hibernated" || arch.Session == "" {
 			t.Fatalf("resumable worker %s missing archived hibernated session: %+v", name, arch)
@@ -707,10 +712,7 @@ func TestWorkerGCAutoSleepHumanCopy(t *testing.T) {
 
 func TestThreadDrawerNotesHandoffColorAndZeroMidGlideReflowJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	script := `
 const fs = require("fs");
@@ -815,6 +817,8 @@ function makeEl(id, tag = "DIV") {
   };
   el.classList = makeClassList(el);
   if (id) els.set("#" + id, el);
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 function getEl(sel) {
@@ -936,9 +940,7 @@ for (let k = 0; k < 50; k++) {
 assert.equal(T.getTdLastCount(), 45, "post-glide chunked backfill must mount all 45 messages, got " + T.getTdLastCount());
 console.log("OK: drawer color parity, #notes-pane immediate handoff, <=4 cold slice, 0 mid-glide layout reads, 45/45 backfill");
 `
-	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("drawer JS/CSS regression test failed: %v\n%s", err, string(out))
 	}

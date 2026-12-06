@@ -2,7 +2,6 @@ package collie
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,10 +9,7 @@ import (
 
 func TestCompactInlinePathChipContracts(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping compact path chip JS tests")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const assert = require("node:assert/strict");
@@ -291,8 +287,7 @@ assert.equal(fvPathEl.title, designPath, "preview header #fv-path title preserve
 
 console.log("ALL_COMPACT_PATH_CHIP_TESTS_PASSED");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("compact path chip test failed: %v\n%s", err, string(out))
 	}

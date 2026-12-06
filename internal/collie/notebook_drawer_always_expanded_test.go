@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,10 +19,7 @@ import (
 //     or leaving morph/animation residue.
 func TestWebNotebookDrawerAlwaysExpandedContracts(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +132,8 @@ function runSuite(label, src) {
         return { top: base.top + dy, bottom: base.top + dy + base.height, left: base.left + dx, right: base.left + dx + base.width, width: base.width, height: base.height };
       },
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -591,8 +589,7 @@ for (const [label, src] of [["web/app.js", appSrc], ["docs/demo/app.js", demoApp
 }
 console.log("OK_NOTEBOOK_DRAWER_ALWAYS_EXPANDED");
 `
-	cmd := exec.Command(nodeBin, "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("notebook drawer always-expanded test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

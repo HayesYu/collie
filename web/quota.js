@@ -33,6 +33,92 @@
     }
   }
 
+  function isSafeUsageLinkURL(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return false;
+    if (/^\/plugins\/[a-z0-9][a-z0-9_-]{0,31}\/$/.test(s)) return true;
+    return isSafeHttpsURL(s);
+  }
+
+  function formatCompactTokens(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n < 999.5) return String(Math.round(n));
+    const fmt = (val, unit) => {
+      if (val >= 100) return `${Math.round(val)}${unit}`;
+      const rounded = Math.round(val * 10) / 10;
+      if (rounded >= 100) return `${Math.round(rounded)}${unit}`;
+      const s = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1).replace(/\.0$/, "");
+      return `${s}${unit}`;
+    };
+    if (n < 1e6) {
+      const k = n / 1e3;
+      if (k >= 999.5) return "1M";
+      return fmt(k, "K");
+    }
+    if (n < 1e9) {
+      const m = n / 1e6;
+      if (m >= 999.5) return "1B";
+      return fmt(m, "M");
+    }
+    return fmt(n / 1e9, "B");
+  }
+
+  function normalizeTokenUsage(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const today = Number(raw.today_tokens);
+    const week = Number(raw.week_tokens);
+    const t = Number.isFinite(today) && today > 0 ? Math.round(today) : 0;
+    const w = Number.isFinite(week) && week > 0 ? Math.round(week) : 0;
+    if (t <= 0 && w <= 0) return null;
+    return { today_tokens: t, week_tokens: w };
+  }
+
+  function mergeMachineTokenUsage(machines) {
+    if (!Array.isArray(machines) || !machines.length) return null;
+    let today = 0;
+    let week = 0;
+    for (const m of machines) {
+      if (!m || m.online === false || !m.token_usage) continue;
+      const u = normalizeTokenUsage(m.token_usage);
+      if (!u) continue;
+      today += u.today_tokens;
+      week += u.week_tokens;
+    }
+    if (today <= 0 && week <= 0) return null;
+    return { today_tokens: today, week_tokens: week };
+  }
+
+  function formatTokenUsageSummary(usage) {
+    const norm = normalizeTokenUsage(usage);
+    if (!norm) return "";
+    const today = formatCompactTokens(norm.today_tokens);
+    const week = formatCompactTokens(norm.week_tokens);
+    if (today && week) {
+      return tr("quota.usageBoth", "今日 {today} · 7日 {week} tok", { today, week });
+    }
+    if (week) {
+      return tr("quota.usageWeek", "7日 {week} tok", { week });
+    }
+    if (today) {
+      return tr("quota.usageToday", "今日 {today} tok", { today });
+    }
+    return "";
+  }
+
+  function resolveUsageLink(snap) {
+    const link = snap?.usage_link;
+    if (!link || typeof link !== "object") return null;
+    const name = String(link.name || "").trim();
+    const url = String(link.url || "").trim();
+    if (!name || !isSafeUsageLinkURL(url)) return null;
+    return {
+      plugin_id: String(link.plugin_id || "").trim(),
+      name,
+      url,
+    };
+  }
+
   function isWindowExpired(win, nowMs) {
     if (!win?.resets_at) return false;
     const t = Date.parse(win.resets_at);
@@ -815,7 +901,7 @@
   let activeContextSig = "";
   let initialized = false;
   let wired = false;
-  let snapshot = { updated_at: "", agents: [], machines: null };
+  let snapshot = { updated_at: "", agents: [], machines: null, token_usage: null, usage_link: null };
   let fetchError = "";
   let isRefreshing = false;
   let lastTrigger = null;
@@ -1163,10 +1249,55 @@
     `;
   }
 
+  function renderFooterUsage() {
+    const row = $("#qp-usage-row");
+    if (!row) return;
+    const summaryEl = $("#qp-usage-summary");
+    const linkEl = $("#qp-usage-link");
+    const linkNameEl = $("#qp-usage-link-name");
+    const summaryText = formatTokenUsageSummary(snapshot?.token_usage);
+    const link = resolveUsageLink(snapshot);
+    if (!summaryText && !link) {
+      row.hidden = true;
+      if (summaryEl) {
+        summaryEl.hidden = true;
+        summaryEl.textContent = "";
+        summaryEl.title = "";
+      }
+      if (linkEl) {
+        linkEl.hidden = true;
+        linkEl.removeAttribute?.("href");
+        linkEl.title = "";
+      }
+      if (linkNameEl) linkNameEl.textContent = "";
+      return;
+    }
+    row.hidden = false;
+    if (summaryEl) {
+      summaryEl.hidden = !summaryText;
+      summaryEl.textContent = summaryText;
+      summaryEl.title = summaryText;
+    }
+    if (linkEl) {
+      if (link) {
+        linkEl.hidden = false;
+        linkEl.setAttribute("href", link.url);
+        linkEl.title = tr("quota.usageLinkTitle", "打开 {name}", { name: link.name });
+        if (linkNameEl) linkNameEl.textContent = link.name;
+      } else {
+        linkEl.hidden = true;
+        linkEl.removeAttribute?.("href");
+        linkEl.title = "";
+        if (linkNameEl) linkNameEl.textContent = "";
+      }
+    }
+  }
+
   function renderPopoverBody(nowMs = Date.now()) {
     const body = $("#qp-body");
     if (!body) return;
     syncRefreshControls(nowMs);
+    renderFooterUsage();
 
     const groups = getMachineGroups(snapshot);
     const totalAgents = groups.reduce((acc, g) => acc + g.agents.length, 0);
@@ -1556,6 +1687,8 @@
     fetchError = "";
     const incomingAgents = Array.isArray(data.agents) ? data.agents : [];
     const hasMachinesField = Array.isArray(data.machines);
+    const incomingUsage = normalizeTokenUsage(data.token_usage);
+    const incomingLink = resolveUsageLink(data);
 
     if (mergeLocalOnly && !hasMachinesField && Array.isArray(snapshot.machines) && snapshot.machines.length > 1) {
       const nextMachines = snapshot.machines.map((m) => {
@@ -1567,6 +1700,7 @@
             refreshing: !!data.refreshing,
             refresh_cooldown_sec: Number(data.refresh_cooldown_sec) || 0,
             agents: incomingAgents,
+            token_usage: incomingUsage,
           };
         }
         return m;
@@ -1578,6 +1712,8 @@
         refresh_cooldown_sec: Number(data.refresh_cooldown_sec) || 0,
         agents: incomingAgents,
         machines: nextMachines,
+        token_usage: mergeMachineTokenUsage(nextMachines) || incomingUsage,
+        usage_link: incomingLink,
       };
     } else {
       snapshot = {
@@ -1587,6 +1723,8 @@
         refresh_cooldown_sec: Number(data.refresh_cooldown_sec) || 0,
         agents: incomingAgents,
         machines: hasMachinesField ? data.machines : null,
+        token_usage: incomingUsage || (hasMachinesField ? mergeMachineTokenUsage(data.machines) : null),
+        usage_link: incomingLink,
       };
     }
     isRefreshing = !!snapshot.refreshing;
@@ -2302,7 +2440,10 @@
     renderTriggers();
     const pop = $("#quota-popover");
     if (isPopoverOpen(pop)) renderPopoverBody();
-    else syncRefreshControls();
+    else {
+      syncRefreshControls();
+      renderFooterUsage();
+    }
   }
 
   window.__collieQuota = {
@@ -2329,5 +2470,9 @@
     normalizeModelKey,
     formatResetCountdown,
     formatUpdatedAgo,
+    formatCompactTokens,
+    formatTokenUsageSummary,
+    isSafeUsageLinkURL,
+    resolveUsageLink,
   };
 })();

@@ -3,7 +3,10 @@ package collie
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,6 +153,37 @@ CREATE TABLE IF NOT EXISTS approval_tokens (
 );
 CREATE INDEX IF NOT EXISTS approval_tokens_entry ON approval_tokens(entry_id);
 CREATE INDEX IF NOT EXISTS approval_tokens_status_exp ON approval_tokens(status, expires_at);
+CREATE TABLE IF NOT EXISTS search_docs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id     TEXT NOT NULL UNIQUE,
+    kind       TEXT NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    body       TEXT NOT NULL DEFAULT '',
+    meta       TEXT NOT NULL DEFAULT '',
+    route_json TEXT NOT NULL DEFAULT '{}',
+    ts         INTEGER NOT NULL DEFAULT 0,
+    boost      REAL NOT NULL DEFAULT 0,
+    hash       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS search_docs_kind ON search_docs(kind);
+CREATE INDEX IF NOT EXISTS search_docs_ts ON search_docs(ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+    doc_id UNINDEXED,
+    kind UNINDEXED,
+    title,
+    meta,
+    body,
+    content='',
+    contentless_delete=1,
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS search_files (
+    rel      TEXT PRIMARY KEY,
+    size     INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    hash     TEXT NOT NULL DEFAULT '',
+    doc_id   TEXT NOT NULL DEFAULT ''
+);
 `
 
 func openDB(path string) (*sql.DB, error) {
@@ -281,7 +315,285 @@ func migrateDB(db *sql.DB) error {
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS peer_messages_entry ON peer_messages(peer_id, entry_id) WHERE entry_id != ''`); err != nil {
 		return err
 	}
+	if err := migrateSearchDocsRowID(db); err != nil {
+		return err
+	}
+	if err := migrateSearchFTSContentless(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateSearchDocsRowID upgrades the original search_docs table (doc_id TEXT
+// PRIMARY KEY, implicit rowid) to an explicit INTEGER PRIMARY KEY so its rowid
+// is stable across VACUUM. Existing ids are preserved verbatim because
+// search_fts rows were written against those same rowids.
+func migrateSearchDocsRowID(db *sql.DB) error {
+	hasID, err := tableHasColumn(db, "search_docs", "id")
+	if err != nil {
+		return err
+	}
+	if hasID {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`ALTER TABLE search_docs RENAME TO search_docs_legacy`,
+		`CREATE TABLE search_docs (
+			id         INTEGER PRIMARY KEY AUTOINCREMENT,
+			doc_id     TEXT NOT NULL UNIQUE,
+			kind       TEXT NOT NULL,
+			title      TEXT NOT NULL DEFAULT '',
+			body       TEXT NOT NULL DEFAULT '',
+			meta       TEXT NOT NULL DEFAULT '',
+			route_json TEXT NOT NULL DEFAULT '{}',
+			ts         INTEGER NOT NULL DEFAULT 0,
+			boost      REAL NOT NULL DEFAULT 0,
+			hash       TEXT NOT NULL DEFAULT ''
+		)`,
+		`INSERT INTO search_docs(id,doc_id,kind,title,body,meta,route_json,ts,boost,hash)
+			SELECT rowid,doc_id,kind,title,body,meta,route_json,ts,boost,hash FROM search_docs_legacy`,
+		`DROP TABLE search_docs_legacy`,
+		`CREATE INDEX IF NOT EXISTS search_docs_kind ON search_docs(kind)`,
+		`CREATE INDEX IF NOT EXISTS search_docs_ts ON search_docs(ts)`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func isContentlessSearchFTS(createSQL string) bool {
+	low := strings.ToLower(strings.ReplaceAll(createSQL, " ", ""))
+	hasContentless := strings.Contains(low, "content=''") || strings.Contains(low, `content=""`)
+	return hasContentless && strings.Contains(low, "contentless_delete=1")
+}
+
+// migrateSearchFTSContentless upgrades legacy content-storing search_fts tables
+// (which duplicated every tokenized document body inside search_fts_content) to
+// a contentless FTS5 index (content=”, contentless_delete=1) and repopulates
+// the inverted index from search_docs while keeping rowid alignment intact.
+// Existing gone-worker rows above the 4 KB cap are trimmed in the same pass.
+func migrateSearchFTSContentless(db *sql.DB) error {
+	var createSQL string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='search_fts'`).Scan(&createSQL)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil && isContentlessSearchFTS(createSQL) {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS search_fts`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE VIRTUAL TABLE search_fts USING fts5(
+		doc_id UNINDEXED,
+		kind UNINDEXED,
+		title,
+		meta,
+		body,
+		content='',
+		contentless_delete=1,
+		tokenize='unicode61 remove_diacritics 2'
+	)`); err != nil {
+		return err
+	}
+
+	insStmt, err := tx.Prepare(`INSERT INTO search_fts(rowid,doc_id,kind,title,meta,body) VALUES(?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer insStmt.Close()
+
+	updStmt, err := tx.Prepare(`UPDATE search_docs SET body=?, hash=? WHERE id=?`)
+	if err != nil {
+		return err
+	}
+	defer updStmt.Close()
+
+	type docRow struct {
+		id        int64
+		docID     string
+		kind      string
+		title     string
+		meta      string
+		body      string
+		routeJSON string
+		ts        int64
+		boost     float64
+	}
+	var lastID int64
+	for {
+		rows, err := tx.Query(`SELECT id, doc_id, kind, title, meta, body, route_json, ts, boost
+			FROM search_docs WHERE id > ? ORDER BY id ASC LIMIT 500`, lastID)
+		if err != nil {
+			return err
+		}
+		batch := make([]docRow, 0, 500)
+		for rows.Next() {
+			var r docRow
+			if err := rows.Scan(&r.id, &r.docID, &r.kind, &r.title, &r.meta, &r.body, &r.routeJSON, &r.ts, &r.boost); err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(batch) == 0 {
+			break
+		}
+		for _, r := range batch {
+			lastID = r.id
+			body := r.body
+			if r.kind == searchKindWorker && len(body) > searchGoneWorkerMaxBodyBytes && isGoneWorkerStatus(searchRouteStatus(r.routeJSON)) {
+				body = truncateUTF8Bytes(body, searchGoneWorkerMaxBodyBytes)
+				updated := searchDoc{
+					DocID:     r.docID,
+					Kind:      r.kind,
+					Title:     r.title,
+					Body:      body,
+					Meta:      r.meta,
+					RouteJSON: r.routeJSON,
+					TS:        r.ts,
+					Boost:     r.boost,
+				}.withHash()
+				if _, err := updStmt.Exec(body, updated.Hash, r.id); err != nil {
+					return err
+				}
+			}
+			if _, err := insStmt.Exec(r.id, r.docID, r.kind, searchIndexText(r.title), searchIndexText(r.meta), searchIndexText(body)); err != nil {
+				return err
+			}
+		}
+	}
+	_ = insStmt.Close()
+	_ = updStmt.Close()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Reclaim WAL frames produced by the one-time FTS5 rebuild immediately.
+	_, _ = walCheckpoint(db, "TRUNCATE")
+	return nil
+}
+
+type walCheckpointResult struct {
+	Busy         int
+	Log          int
+	Checkpointed int
+}
+
+const (
+	walPassiveInterval     = 5 * time.Minute
+	walTruncateInterval    = 30 * time.Minute
+	walTruncateMinBytes    = 4 << 20  // 4 MiB: skip low-frequency TRUNCATE when WAL is small
+	walTruncateUrgentBytes = 16 << 20 // 16 MiB: eligible for idle TRUNCATE on passive tick
+)
+
+func walCheckpoint(db *sql.DB, mode string) (walCheckpointResult, error) {
+	if db == nil {
+		return walCheckpointResult{}, nil
+	}
+	switch mode {
+	case "PASSIVE", "FULL", "RESTART", "TRUNCATE":
+	default:
+		return walCheckpointResult{}, fmt.Errorf("invalid wal_checkpoint mode: %q", mode)
+	}
+	var res walCheckpointResult
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(`+mode+`)`).Scan(&res.Busy, &res.Log, &res.Checkpointed); err != nil {
+		return walCheckpointResult{}, err
+	}
+	return res, nil
+}
+
+func walFileSize(dbPath string) int64 {
+	if dbPath == "" {
+		return 0
+	}
+	fi, err := os.Stat(dbPath + "-wal")
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+func (sp *Super) searchBackfillIdle() bool {
+	if sp == nil || sp.searchBackfillDone == nil {
+		return true
+	}
+	select {
+	case <-sp.searchBackfillDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// maybeCheckpointWAL runs periodic lightweight PASSIVE checkpoints and low-frequency
+// idle TRUNCATE checkpoints so herd.db-wal cannot stay bloated indefinitely.
+func (sp *Super) maybeCheckpointWAL(now time.Time) (string, walCheckpointResult, bool) {
+	return sp.maybeCheckpointWALWith(now, walTruncateMinBytes, walTruncateUrgentBytes)
+}
+
+func (sp *Super) maybeCheckpointWALWith(now time.Time, minTruncateBytes, urgentTruncateBytes int64) (string, walCheckpointResult, bool) {
+	if sp == nil || sp.db == nil {
+		return "", walCheckpointResult{}, false
+	}
+	sp.walCheckpointMu.Lock()
+	defer sp.walCheckpointMu.Unlock()
+
+	dbPath := ""
+	if sp.dir != "" {
+		dbPath = filepath.Join(sp.dir, "herd.db")
+	}
+	walBytes := walFileSize(dbPath)
+
+	sp.mu.Lock()
+	idle := !sp.dirty && !sp.routerLaunching && sp.handover == nil && sp.dream == nil && sp.searchBackfillIdle()
+	lastPassive := sp.lastWALPassive
+	lastTruncate := sp.lastWALTruncate
+	sp.mu.Unlock()
+
+	mode := ""
+	switch {
+	case idle && now.Sub(lastTruncate) >= walTruncateInterval && (walBytes >= minTruncateBytes || dbPath == ""):
+		mode = "TRUNCATE"
+	case idle && walBytes >= urgentTruncateBytes && now.Sub(lastTruncate) >= walPassiveInterval:
+		mode = "TRUNCATE"
+	case now.Sub(lastPassive) >= walPassiveInterval && (walBytes > 0 || dbPath == ""):
+		mode = "PASSIVE"
+	default:
+		return "", walCheckpointResult{}, false
+	}
+
+	res, err := walCheckpoint(sp.db, mode)
+	if err != nil {
+		log.Printf("db: wal_checkpoint(%s): %v", mode, err)
+		return mode, res, false
+	}
+
+	sp.mu.Lock()
+	sp.lastWALPassive = now
+	if mode == "TRUNCATE" && res.Busy == 0 {
+		sp.lastWALTruncate = now
+	}
+	sp.mu.Unlock()
+	return mode, res, true
 }
 
 func tableHasColumn(db *sql.DB, table, col string) (bool, error) {
@@ -415,6 +727,26 @@ func loadEntryRows(db *sql.DB, q string, into func(*Entry), args ...any) error {
 	return rows.Err()
 }
 
+func loadEntryRowsWithN(db *sql.DB, q string, into func(*Entry), args ...any) error {
+	rows, err := db.Query(q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var data, colSourceLabel, colSourceURL string
+		var colClaps, colDownvoted, colSourceHandoff int
+		var n int64
+		if err := rows.Scan(&data, &colClaps, &colDownvoted, &colSourceLabel, &colSourceURL, &colSourceHandoff, &n); err != nil {
+			return err
+		}
+		if v, ok := hydrateEntryRow(data, colClaps, colDownvoted, colSourceLabel, colSourceURL, colSourceHandoff); ok {
+			into(v)
+		}
+	}
+	return rows.Err()
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1
@@ -423,6 +755,13 @@ func boolToInt(b bool) int {
 }
 
 func upsertEntryClaps(db *sql.DB, e *Entry) error {
+	return upsertEntryClapsPinned(db, e, nil)
+}
+
+// upsertEntryClapsPinned persists a single entry mutation and refreshes its
+// search document. pinned carries the caller's current pin set so the indexed
+// boost keeps its +0.35 instead of being reset by every clap/downvote/pick.
+func upsertEntryClapsPinned(db *sql.DB, e *Entry, pinned map[string]bool) error {
 	if db == nil || e == nil || e.ID == "" {
 		return nil
 	}
@@ -435,12 +774,27 @@ func upsertEntryClaps(db *sql.DB, e *Entry) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(
+	// Keep the entry row and its search document in one transaction so a
+	// clap/pick/downvote never leaves the index describing the old content.
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(
 		`INSERT INTO entries(id,n,at,thread,data,claps,downvoted,source_label,source_url,source_handoff) VALUES(?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET data=excluded.data, claps=excluded.claps, downvoted=excluded.downvoted, source_label=excluded.source_label, source_url=excluded.source_url, source_handoff=excluded.source_handoff`,
 		cp.ID, idNum(cp.ID), cp.At.Unix(), cp.Thread, string(b), cp.Claps, boolToInt(cp.Downvoted), cp.SourceLabel, cp.SourceURL, boolToInt(cp.SourceHandoff),
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	// role=event rows are timeline chrome, never searchable content.
+	if searchEntryIndexable(&cp) {
+		if err := upsertSearchDoc(tx, searchDocForEntry(&cp, pinned)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // upsertEntryData persists a single Entry update (such as Pick on an off-window
@@ -564,6 +918,26 @@ func loadStateWithMeta(db *sql.DB, home string) (*State, bool, error) {
 		return nil, false, err
 	}
 	loadRows(db, `SELECT data FROM timers`, func(t *Timer) { st.Timers = append(st.Timers, t) })
+	loadNow := time.Now()
+	for _, t := range st.Timers {
+		if t != nil && convergeOrphanTimerRuns(t.Runs, loadNow) {
+			if b, merr := json.Marshal(t); merr == nil {
+				_, _ = db.Exec(`INSERT INTO timers(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, t.ID, string(b))
+			}
+		}
+	}
+	for _, kind := range allOfficialRoutineKinds {
+		raw, ok := kv[routineKVPrefix+kind]
+		if !ok || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		var rs routineState
+		if json.Unmarshal([]byte(raw), &rs) == nil && convergeOrphanTimerRuns(rs.Runs, loadNow) {
+			if b, merr := json.Marshal(rs); merr == nil {
+				_, _ = db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, routineKVPrefix+kind, string(b))
+			}
+		}
+	}
 
 	inMemEntries := make(map[string]*Entry, len(st.Entries))
 	for _, e := range st.Entries {
@@ -754,6 +1128,9 @@ type flushCache struct {
 	workers  map[string]string
 	entries  map[string]string
 	timers   map[string]string
+	// search maps search doc IDs to their indexed content hash, letting both
+	// saveStateCached and the search path skip unchanged documents.
+	search map[string]string
 }
 
 func newFlushCache() *flushCache {
@@ -764,6 +1141,34 @@ func newFlushCache() *flushCache {
 		workers:  map[string]string{},
 		entries:  map[string]string{},
 		timers:   map[string]string{},
+		search:   map[string]string{},
+	}
+}
+
+func (c *flushCache) ensureMaps() {
+	if c == nil {
+		return
+	}
+	if c.kv == nil {
+		c.kv = map[string]string{}
+	}
+	if c.triggers == nil {
+		c.triggers = map[string]string{}
+	}
+	if c.threads == nil {
+		c.threads = map[string]string{}
+	}
+	if c.workers == nil {
+		c.workers = map[string]string{}
+	}
+	if c.entries == nil {
+		c.entries = map[string]string{}
+	}
+	if c.timers == nil {
+		c.timers = map[string]string{}
+	}
+	if c.search == nil {
+		c.search = map[string]string{}
 	}
 }
 
@@ -816,6 +1221,42 @@ func (c *flushCache) prune(st *State) {
 		}
 		c.timers = keep
 	}
+	// search hashes outlive their documents when history is trimmed; rebuild the
+	// keep set from the live working set so the cache stays proportional to it.
+	// Memory/dream hashes live in search_files watermarks, not this map, and
+	// dropped file hashes only cost one redundant idempotent re-index.
+	if limit := 3*len(st.Entries) + len(st.Workers) + len(st.Threads) + 512; len(c.search) > limit {
+		keep := make(map[string]string, limit)
+		keepDoc := func(id string) {
+			if raw, ok := c.search[id]; ok {
+				keep[id] = raw
+			}
+		}
+		for _, e := range st.Entries {
+			if e == nil {
+				continue
+			}
+			keepDoc("entry:" + e.ID)
+			for _, fd := range searchDocsForEntryFiles(e) {
+				keepDoc(fd.DocID)
+			}
+			if key := strings.ToLower(cleanTopic(e.Topic)); key != "" {
+				keepDoc("topic:" + key)
+			}
+		}
+		for name, w := range st.Workers {
+			keepDoc("worker:" + name)
+			if w != nil {
+				if key := strings.ToLower(cleanTopic(w.Topic)); key != "" {
+					keepDoc("topic:" + key)
+				}
+			}
+		}
+		for id := range st.Threads {
+			keepDoc("topic:thread:" + id)
+		}
+		c.search = keep
+	}
 }
 
 // saveState upserts the in-memory working set in one transaction.
@@ -824,14 +1265,29 @@ func saveState(db *sql.DB, st *State, deletedTimers []string) error {
 }
 
 func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flushCache) error {
+	_, err := saveStateCachedWithSearchDelta(db, st, deletedTimers, cache)
+	return err
+}
+
+func saveStateCachedWithSearchDelta(db *sql.DB, st *State, deletedTimers []string, cache *flushCache) (map[string]string, error) {
+	if cache != nil {
+		cache.ensureMaps()
+	}
 	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	js := func(v any) string { b, _ := json.Marshal(v); return string(b) }
 
-	var nextKV, nextTriggers, nextThreads, nextWorkers, nextEntries, nextTimers map[string]string
+	pinnedSet := make(map[string]bool, len(st.Pinned))
+	for _, id := range st.Pinned {
+		if id != "" {
+			pinnedSet[id] = true
+		}
+	}
+
+	var nextKV, nextTriggers, nextThreads, nextWorkers, nextEntries, nextTimers, nextSearch map[string]string
 	if cache != nil {
 		nextKV = map[string]string{}
 		nextTriggers = map[string]string{}
@@ -839,6 +1295,7 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 		nextWorkers = map[string]string{}
 		nextEntries = map[string]string{}
 		nextTimers = map[string]string{}
+		nextSearch = map[string]string{}
 	}
 
 	var kvStmt, trigStmt, threadStmt, workerStmt, entryStmt, timerStmt, delTimerStmt *sql.Stmt
@@ -904,6 +1361,20 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 	putKV("pending_ids", js(pendingIDs))
 	putKV("last_read_entry_id", st.LastReadEntryID)
 
+	// Aggregate entry/worker topic titles into topic docs before the per-row
+	// loops so scope=topic spans the full historical topic vocabulary.
+	for _, d := range searchDocsForTopics(st) {
+		if cache != nil && cache.search[d.DocID] == d.Hash {
+			continue
+		}
+		if err = upsertSearchDoc(tx, d); err != nil {
+			break
+		}
+		if nextSearch != nil {
+			nextSearch[d.DocID] = d.Hash
+		}
+	}
+
 	for _, t := range st.Triggers {
 		if err != nil {
 			break
@@ -938,8 +1409,17 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 				break
 			}
 		}
-		if _, err = threadStmt.Exec(th.ID, th.LastAt.Unix(), raw); err == nil && nextThreads != nil {
-			nextThreads[th.ID] = raw
+		if _, err = threadStmt.Exec(th.ID, th.LastAt.Unix(), raw); err == nil {
+			if nextThreads != nil {
+				nextThreads[th.ID] = raw
+			}
+			doc := searchDocForThread(th)
+			if ierr := upsertSearchDoc(tx, doc); ierr != nil {
+				err = ierr
+				break
+			} else if nextSearch != nil {
+				nextSearch[doc.DocID] = doc.Hash
+			}
 		}
 	}
 
@@ -959,8 +1439,17 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 				break
 			}
 		}
-		if _, err = workerStmt.Exec(cp.Name, cp.CreatedAt.Unix(), cp.Label, cp.OriginEntry, raw); err == nil && nextWorkers != nil {
-			nextWorkers[w.Name] = raw
+		if _, err = workerStmt.Exec(cp.Name, cp.CreatedAt.Unix(), cp.Label, cp.OriginEntry, raw); err == nil {
+			if nextWorkers != nil {
+				nextWorkers[w.Name] = raw
+			}
+			doc := searchDocForWorker(&cp)
+			if ierr := upsertSearchDoc(tx, doc); ierr != nil {
+				err = ierr
+				break
+			} else if nextSearch != nil {
+				nextSearch[doc.DocID] = doc.Hash
+			}
 		}
 	}
 
@@ -983,8 +1472,31 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 				break
 			}
 		}
-		if _, err = entryStmt.Exec(cp.ID, idNum(cp.ID), cp.At.Unix(), cp.Thread, raw, cp.Claps, boolToInt(cp.Downvoted), cp.SourceLabel, cp.SourceURL, boolToInt(cp.SourceHandoff)); err == nil && nextEntries != nil {
-			nextEntries[e.ID] = raw
+		if _, err = entryStmt.Exec(cp.ID, idNum(cp.ID), cp.At.Unix(), cp.Thread, raw, cp.Claps, boolToInt(cp.Downvoted), cp.SourceLabel, cp.SourceURL, boolToInt(cp.SourceHandoff)); err == nil {
+			if nextEntries != nil {
+				nextEntries[e.ID] = raw
+			}
+			// role=event rows are timeline chrome, never searchable content.
+			if searchEntryIndexable(&cp) {
+				doc := searchDocForEntry(&cp, pinnedSet)
+				if ierr := upsertSearchDoc(tx, doc); ierr != nil {
+					err = ierr
+					break
+				} else if nextSearch != nil {
+					nextSearch[doc.DocID] = doc.Hash
+				}
+				for _, fd := range searchDocsForEntryFiles(&cp) {
+					if ierr := upsertSearchDoc(tx, fd); ierr != nil {
+						err = ierr
+						break
+					} else if nextSearch != nil {
+						nextSearch[fd.DocID] = fd.Hash
+					}
+				}
+			}
+			if err != nil {
+				break
+			}
 		}
 	}
 
@@ -1022,10 +1534,10 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 	closeStmts()
 	kvStmt, trigStmt, threadStmt, workerStmt, entryStmt, timerStmt, delTimerStmt = nil, nil, nil, nil, nil, nil, nil
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return nil, err
 	}
 	if cache != nil {
 		for k, v := range nextKV {
@@ -1046,11 +1558,17 @@ func saveStateCached(db *sql.DB, st *State, deletedTimers []string, cache *flush
 		for k, v := range nextTimers {
 			cache.timers[k] = v
 		}
+		if cache.search == nil {
+			cache.search = map[string]string{}
+		}
+		for k, v := range nextSearch {
+			cache.search[k] = v
+		}
 		for _, id := range deletedTimers {
 			delete(cache.timers, id)
 		}
 	}
-	return nil
+	return nextSearch, nil
 }
 
 // threadHistory reads older triggers of a thread straight from the DB, for
@@ -1062,6 +1580,62 @@ func threadHistory(db *sql.DB, thread string, before int64, limit int) []*Trigge
 	return out
 }
 
+const entryHistoryCols = `data, claps, downvoted, source_label, source_url, source_handoff, n`
+
+func entryHistoryQuery(thread string, before int64, limit int) (string, []any) {
+	if thread == mainThread {
+		return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n < ? ` +
+			`UNION ALL ` +
+			`SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = '' AND n < ? ` +
+			`ORDER BY n DESC LIMIT ?`, []any{mainThread, before, before, limit}
+	}
+	return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n < ? ORDER BY n DESC LIMIT ?`,
+		[]any{thread, before, limit}
+}
+
+func entryHistoryUntilQuery(thread string, before, until int64, limit int) (string, []any) {
+	if thread == mainThread {
+		return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n < ? AND n >= ? ` +
+			`UNION ALL ` +
+			`SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = '' AND n < ? AND n >= ? ` +
+			`ORDER BY n DESC LIMIT ?`, []any{mainThread, before, until, before, until, limit}
+	}
+	return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n < ? AND n >= ? ORDER BY n DESC LIMIT ?`,
+		[]any{thread, before, until, limit}
+}
+
+func entryHistoryAfterQuery(thread string, after int64, limit int) (string, []any) {
+	if thread == mainThread {
+		return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n > ? ` +
+			`UNION ALL ` +
+			`SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = '' AND n > ? ` +
+			`ORDER BY n ASC LIMIT ?`, []any{mainThread, after, after, limit}
+	}
+	return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n > ? ORDER BY n ASC LIMIT ?`,
+		[]any{thread, after, limit}
+}
+
+func entryHistoryFromQuery(thread string, from int64, limit int) (string, []any) {
+	if thread == mainThread {
+		return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n >= ? ` +
+			`UNION ALL ` +
+			`SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = '' AND n >= ? ` +
+			`ORDER BY n ASC LIMIT ?`, []any{mainThread, from, from, limit}
+	}
+	return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? AND n >= ? ORDER BY n ASC LIMIT ?`,
+		[]any{thread, from, limit}
+}
+
+func threadEntriesQuery(thread string) (string, []any) {
+	if thread == mainThread {
+		return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? ` +
+			`UNION ALL ` +
+			`SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = '' ` +
+			`ORDER BY n DESC`, []any{mainThread}
+	}
+	return `SELECT ` + entryHistoryCols + ` FROM entries WHERE thread = ? ORDER BY n DESC`, []any{thread}
+}
+
 // entryHistory reads a thread's chat from before entry number `before`,
 // newest first, straight from the DB (memory keeps only the recent ones).
 func entryHistory(db *sql.DB, thread string, before int64, limit int) []*Entry {
@@ -1069,8 +1643,8 @@ func entryHistory(db *sql.DB, thread string, before int64, limit int) []*Entry {
 		return nil
 	}
 	var out []*Entry
-	loadEntryRows(db, `SELECT data, claps, downvoted, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n < ? ORDER BY n DESC LIMIT ?`,
-		func(e *Entry) { out = append(out, e) }, thread, thread, before, limit)
+	q, args := entryHistoryQuery(thread, before, limit)
+	loadEntryRowsWithN(db, q, func(e *Entry) { out = append(out, e) }, args...)
 	return out
 }
 
@@ -1081,8 +1655,8 @@ func entryHistoryUntil(db *sql.DB, thread string, before, until int64, pad, maxR
 		return nil, false
 	}
 	var out []*Entry
-	loadEntryRows(db, `SELECT data, claps, downvoted, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n < ? AND n >= ? ORDER BY n DESC LIMIT ?`,
-		func(e *Entry) { out = append(out, e) }, thread, thread, before, until, maxRows+1)
+	q, args := entryHistoryUntilQuery(thread, before, until, maxRows+1)
+	loadEntryRowsWithN(db, q, func(e *Entry) { out = append(out, e) }, args...)
 	if len(out) > maxRows {
 		return out[:maxRows], true
 	}
@@ -1105,8 +1679,8 @@ func entryHistoryAfter(db *sql.DB, thread string, after int64, limit int) ([]*En
 		return nil, false
 	}
 	var out []*Entry
-	loadEntryRows(db, `SELECT data, claps, downvoted, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n > ? ORDER BY n ASC LIMIT ?`,
-		func(e *Entry) { out = append(out, e) }, thread, thread, after, limit+1)
+	q, args := entryHistoryAfterQuery(thread, after, limit+1)
+	loadEntryRowsWithN(db, q, func(e *Entry) { out = append(out, e) }, args...)
 	hasNewer := len(out) > limit
 	if hasNewer {
 		out = out[:limit]
@@ -1131,8 +1705,8 @@ func entryHistoryWindow(db *sql.DB, thread string, anchor int64, win int) (entri
 		older[i], older[j] = older[j], older[i]
 	}
 	var newer []*Entry
-	loadEntryRows(db, `SELECT data, claps, downvoted, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) AND n >= ? ORDER BY n ASC LIMIT ?`,
-		func(e *Entry) { newer = append(newer, e) }, thread, thread, anchor, win+2)
+	q, args := entryHistoryFromQuery(thread, anchor, win+2)
+	loadEntryRowsWithN(db, q, func(e *Entry) { newer = append(newer, e) }, args...)
 	wantNewer := win
 	if len(newer) > 0 && idNum(newer[0].ID) == anchor {
 		wantNewer = win + 1
@@ -1153,8 +1727,8 @@ func threadEntries(db *sql.DB, thread string) []*Entry {
 		return nil
 	}
 	var out []*Entry
-	loadEntryRows(db, `SELECT data, claps, downvoted, source_label, source_url, source_handoff FROM entries WHERE (thread = ? OR (? = 'chat:main' AND thread = '')) ORDER BY n DESC`,
-		func(e *Entry) { out = append(out, e) }, thread, thread)
+	q, args := threadEntriesQuery(thread)
+	loadEntryRowsWithN(db, q, func(e *Entry) { out = append(out, e) }, args...)
 	return out
 }
 

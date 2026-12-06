@@ -3,7 +3,6 @@ package collie
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,10 +10,7 @@ import (
 
 func TestWebTopicUnreadDotAndCollapsedIndicatorContracts(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -200,6 +196,8 @@ function createHarness(label, appSrc, sharedStorage = new Map()) {
         return { top: 0, left: 0, right: el.clientWidth || 900, bottom: el.clientHeight || 600, width: el.clientWidth || 900, height: el.clientHeight || 600 };
       },
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -782,8 +780,7 @@ async function runSuite(label, appSrc) {
 });
 `
 
-	cmd := exec.Command(nodeBin, "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("topic unread dot contract test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

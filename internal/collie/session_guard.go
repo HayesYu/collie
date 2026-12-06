@@ -290,20 +290,10 @@ func (s *Server) boundSessionFor(kind, pane string) string {
 			return id
 		}
 	}
-	if machine == "" && s.sup != nil {
-		s.sup.mu.Lock()
-		for _, w := range s.sup.st.Workers {
-			if w == nil || w.Ended || w.Session == "" || w.Machine != "" || w.PaneID == "" {
-				continue
-			}
-			wLocal, _ := split(w.PaneID)
-			if (w.PaneID == pane || wLocal == local) && canonicalSessionKind(w.Kind) == kind {
-				sess := w.Session
-				s.sup.mu.Unlock()
-				return sess
-			}
+	if machine == "" {
+		if sess := s.sup.localWorkerSessionForPane(pane, local, kind); sess != "" {
+			return sess
 		}
-		s.sup.mu.Unlock()
 	}
 	return ""
 }
@@ -343,25 +333,10 @@ func (s *Server) expectedPromptFor(pane, wantName string) string {
 		return p
 	}
 	s.startMu.Unlock()
-	if machine == "" && s.sup != nil {
-		s.sup.mu.Lock()
-		for _, w := range s.sup.st.Workers {
-			if w == nil || w.Ended || w.Machine != "" || strings.TrimSpace(w.Task) == "" {
-				continue
-			}
-			// Resumed workers keep an earlier conversation whose first user
-			// message is unrelated to the follow-up task.
-			if w.Session != "" {
-				continue
-			}
-			wLocal, _ := split(w.PaneID)
-			if (w.PaneID != "" && (w.PaneID == pane || wLocal == local)) || (wantName != "" && w.Name == wantName) {
-				task := w.Task
-				s.sup.mu.Unlock()
-				return task
-			}
+	if machine == "" {
+		if task := s.sup.localWorkerInitialTask(pane, local, wantName); task != "" {
+			return task
 		}
-		s.sup.mu.Unlock()
 	}
 	return ""
 }
@@ -548,23 +523,7 @@ func (s *Server) collectExcludedSessions(kind, pane string) map[string]bool {
 	}
 
 	if s.sup != nil {
-		s.sup.mu.Lock()
-		for _, w := range s.sup.st.Workers {
-			if w == nil || w.Session == "" || w.Machine != "" {
-				continue
-			}
-			if canonicalSessionKind(w.Kind) != kind {
-				continue
-			}
-			if !w.Ended && w.PaneID != "" {
-				wLocal, _ := split(w.PaneID)
-				if w.PaneID == pane || wLocal == local {
-					continue
-				}
-			}
-			out[w.Session] = true
-		}
-		s.sup.mu.Unlock()
+		s.sup.appendLocalWorkerClaimedSessions(out, kind, pane, local)
 
 		history.Lock()
 		s.loadHistory()
@@ -623,7 +582,7 @@ func (s *Server) findTranscriptByExplicitID(kind, id string) (path, format strin
 	if s == nil || id == "" || strings.ContainsAny(id, "/*?[") {
 		return "", ""
 	}
-	kind = canonicalSessionKind(kind)
+	kind = s.resolveTranscriptKind(kind)
 	switch kind {
 	case "claude":
 		root := s.claudeConfigDir()
@@ -662,13 +621,9 @@ func (s *Server) collectRemoteExcludeSessions(machine string) []string {
 		}
 	}
 	if s.sup != nil {
-		s.sup.mu.Lock()
-		for _, w := range s.sup.st.Workers {
-			if w != nil && w.Machine == machine && w.Session != "" {
-				add(w.Kind, w.Session)
-			}
+		for _, ref := range s.sup.workerSessionsForMachine(machine) {
+			add(ref.Kind, ref.Session)
 		}
-		s.sup.mu.Unlock()
 
 		history.Lock()
 		s.loadHistory()
@@ -726,26 +681,8 @@ func (s *Server) syncRemoteMachineSessions(machine string) {
 	}
 	payload := nodePaneContext{
 		ExcludeSessions: s.collectRemoteExcludeSessions(machine),
+		Panes:           s.sup.activeWorkerPaneContexts(machine),
 	}
-	s.sup.mu.Lock()
-	for _, w := range s.sup.st.Workers {
-		if w == nil || w.Ended || w.Machine != machine || w.PaneID == "" {
-			continue
-		}
-		local, _ := split(w.PaneID)
-		pc := nodePaneContext{
-			PaneID:          local,
-			Name:            w.Name,
-			Kind:            canonicalSessionKind(w.Kind),
-			Cwd:             w.Cwd,
-			ExplicitSession: w.Session,
-		}
-		if w.Session == "" && strings.TrimSpace(w.Task) != "" {
-			pc.Prompt = w.Task
-		}
-		payload.Panes = append(payload.Panes, pc)
-	}
-	s.sup.mu.Unlock()
 	if len(payload.ExcludeSessions) == 0 && len(payload.Panes) == 0 {
 		return
 	}

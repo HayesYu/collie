@@ -19,6 +19,7 @@ func (s *Server) localPluginRoutes(mux *http.ServeMux) {
 	api("POST /api/super/plugins/install", s.superPluginsInstallConfirm)
 	api("POST /api/super/plugins/update", s.superPluginsUpdateAll)
 	api("POST /api/super/plugins/{id}/action", s.superPluginAction)
+	api("POST /api/super/plugins/{id}/autostart", s.superPluginAutoStart)
 	api("GET /api/super/plugins/{id}/config", s.superPluginGetConfig)
 	api("POST /api/super/plugins/{id}/config", s.superPluginSaveConfig)
 	api("GET /api/super/plugins/{id}/logs", s.superPluginLogs)
@@ -36,10 +37,7 @@ func (s *Server) writeLocalPluginError(w http.ResponseWriter, err error) {
 	if err == nil {
 		return
 	}
-	var sec *SecretStore
-	if s.sup != nil {
-		sec = s.sup.secrets
-	}
+	sec := s.sup.secretStore()
 	msg := redactPluginText(sec, err.Error())
 	var bad *localPluginBadRequestError
 	var nf *localPluginNotFoundError
@@ -57,7 +55,8 @@ func (s *Server) writeLocalPluginError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) superPluginsList(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -68,7 +67,7 @@ func (s *Server) superPluginsList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-	resp := s.sup.plugins.List(ctx, refresh)
+	resp := pm.List(ctx, refresh)
 	if refresh {
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -77,7 +76,8 @@ func (s *Server) superPluginsList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPluginAction(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -90,7 +90,7 @@ func (s *Server) superPluginAction(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginActionTimeout+localPluginStatusMaxTimeout)
 	defer cancel()
-	view, out, err := s.sup.plugins.Action(ctx, id, body.Action)
+	view, out, err := pm.Action(ctx, id, body.Action)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -102,13 +102,39 @@ func (s *Server) superPluginAction(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) superPluginGetConfig(w http.ResponseWriter, r *http.Request) {
+func (s *Server) superPluginAutoStart(w http.ResponseWriter, r *http.Request) {
 	if s.sup == nil || s.sup.plugins == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	resp, err := s.sup.plugins.GetConfig(id)
+	var body struct {
+		AutoStart bool `json:"auto_start"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), localPluginStatusMaxTimeout+5*time.Second)
+	defer cancel()
+	view, err := s.sup.plugins.SetAutoStart(ctx, id, body.AutoStart)
+	if err != nil {
+		s.writeLocalPluginError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"plugin": view,
+	})
+}
+
+func (s *Server) superPluginGetConfig(w http.ResponseWriter, r *http.Request) {
+	pm := s.sup.localPlugins()
+	if pm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	resp, err := pm.GetConfig(id)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -117,7 +143,8 @@ func (s *Server) superPluginGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPluginSaveConfig(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -128,7 +155,7 @@ func (s *Server) superPluginSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginActionTimeout+localPluginStatusMaxTimeout)
 	defer cancel()
-	cfgResp, view, err := s.sup.plugins.SaveConfig(ctx, id, req)
+	cfgResp, view, err := pm.SaveConfig(ctx, id, req)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -144,7 +171,8 @@ func (s *Server) superPluginSaveConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPluginLogs(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -157,7 +185,7 @@ func (s *Server) superPluginLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	resp, err := s.sup.plugins.GetLogs(ctx, id, lines)
+	resp, err := pm.GetLogs(ctx, id, lines)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -166,7 +194,8 @@ func (s *Server) superPluginLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPluginsInstallPreview(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -179,7 +208,7 @@ func (s *Server) superPluginsInstallPreview(w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginInstallTimeout+5*time.Second)
 	defer cancel()
-	resp, err := s.sup.plugins.PreviewInstall(ctx, req.Source, req.Ref)
+	resp, err := pm.PreviewInstall(ctx, req.Source, req.Ref)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -188,7 +217,8 @@ func (s *Server) superPluginsInstallPreview(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) superPluginsInstallConfirm(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -198,7 +228,7 @@ func (s *Server) superPluginsInstallConfirm(w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginInstallTimeout+10*time.Second)
 	defer cancel()
-	installed, out, err := s.sup.plugins.ConfirmInstall(ctx, req)
+	installed, out, err := pm.ConfirmInstall(ctx, req)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -214,7 +244,8 @@ func (s *Server) superPluginsInstallConfirm(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) superPluginUpdate(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -229,7 +260,7 @@ func (s *Server) superPluginUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginInstallTimeout+10*time.Second)
 	defer cancel()
-	resp, err := s.sup.plugins.Update(ctx, id, req)
+	resp, err := pm.Update(ctx, id, req)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -238,7 +269,8 @@ func (s *Server) superPluginUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPluginsUpdateAll(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -252,7 +284,7 @@ func (s *Server) superPluginsUpdateAll(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginBatchUpdateTimeout+10*time.Second)
 	defer cancel()
-	resp, err := s.sup.plugins.UpdateAll(ctx, req)
+	resp, err := pm.UpdateAll(ctx, req)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return
@@ -261,7 +293,8 @@ func (s *Server) superPluginsUpdateAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPluginDelete(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
@@ -272,10 +305,16 @@ func (s *Server) superPluginDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginInstallTimeout+5*time.Second)
 	defer cancel()
-	if err := s.sup.plugins.Uninstall(ctx, id, keepConfig); err != nil {
+	if err := pm.Uninstall(ctx, id, keepConfig); err != nil {
 		s.writeLocalPluginError(w, err)
 		return
 	}
+	s.sup.mu.Lock()
+	if strings.EqualFold(strings.TrimSpace(s.sup.st.Settings.DefaultWebPlugin), id) {
+		s.sup.st.Settings.DefaultWebPlugin = ""
+		s.sup.changedLocked()
+	}
+	s.sup.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"id":          id,
@@ -284,14 +323,15 @@ func (s *Server) superPluginDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superPluginsDoctor(w http.ResponseWriter, r *http.Request) {
-	if s.sup == nil || s.sup.plugins == nil {
+	pm := s.sup.localPlugins()
+	if pm == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "plugins manager not ready"})
 		return
 	}
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	ctx, cancel := context.WithTimeout(r.Context(), localPluginActionTimeout+localPluginStatusMaxTimeout)
 	defer cancel()
-	resp, err := s.sup.plugins.Doctor(ctx, id)
+	resp, err := pm.Doctor(ctx, id)
 	if err != nil {
 		s.writeLocalPluginError(w, err)
 		return

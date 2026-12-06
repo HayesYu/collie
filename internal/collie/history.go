@@ -52,9 +52,8 @@ func (s *Server) healEndedEntryLocked(e *Ended) bool {
 		e.Title = lbl
 		return true
 	}
-	if e.Name != "" && s != nil && s.sup != nil && s.sup.db != nil {
-		var wLabel string
-		if s.sup.db.QueryRow(`SELECT label FROM workers WHERE name=?`, e.Name).Scan(&wLabel) == nil {
+	if e.Name != "" && s != nil {
+		if wLabel, ok := s.sup.storedWorkerLabel(e.Name); ok {
 			if lbl := cleanWorkerLabel(wLabel); lbl != "" {
 				e.Label = lbl
 				e.Title = lbl
@@ -69,8 +68,7 @@ func (s *Server) loadHistory() {
 		return
 	}
 	history.loaded = true
-	var raw string
-	if s.sup != nil && s.sup.db != nil && s.sup.db.QueryRow(`SELECT v FROM kv WHERE k='ended_sessions'`).Scan(&raw) == nil {
+	if raw, ok := s.sup.loadKV("ended_sessions"); ok {
 		json.Unmarshal([]byte(raw), &history.list)
 		healed := false
 		for _, e := range history.list {
@@ -85,11 +83,11 @@ func (s *Server) loadHistory() {
 }
 
 func (s *Server) saveHistory() {
-	if s.sup == nil || s.sup.db == nil {
+	if !s.sup.hasDB() {
 		return
 	}
 	b, _ := json.Marshal(history.list)
-	if _, err := s.sup.db.Exec(`INSERT INTO kv(k,v) VALUES('ended_sessions',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
+	if err := s.sup.saveKV("ended_sessions", string(b)); err != nil {
 		log.Printf("save ended sessions: %v", err)
 	}
 }
@@ -340,7 +338,16 @@ func (s *Server) watchEndings(ctx context.Context) {
 					title = old.Title
 				}
 			}
-			prev[a.PaneID] = &seen{Ended: Ended{Kind: kind, Machine: a.Machine, Cwd: a.Cwd, Title: title, Name: a.Name, Label: label, Session: a.Session}}
+			model, effort := strings.TrimSpace(a.Model), cleanEffortForView(a.Effort)
+			if a.Run != nil {
+				if model == "" {
+					model = strings.TrimSpace(a.Run[0])
+				}
+				if effort == "" {
+					effort = cleanEffortForView(a.Run[1])
+				}
+			}
+			prev[a.PaneID] = &seen{Ended: Ended{Kind: kind, Machine: a.Machine, Cwd: a.Cwd, Title: title, Name: a.Name, Label: label, Model: model, Effort: effort, Session: a.Session}}
 			s.forgetSession(kind, a.Machine, a.Session)
 		}
 		for id, p := range prev {
@@ -411,16 +418,7 @@ func settleEndedTranscriptMessages(msgs []*Message) []*Message {
 }
 
 func (s *Server) transcriptKindForHistory(kind string) string {
-	kind = canonicalSessionKind(normalizeRouterLiveKind(kind))
-	if kind == "claude" || kind == "codex" || kind == "agy" || kind == windowsCodexKind {
-		return kind
-	}
-	if p := s.localStandalonePlugin(kind); p != nil && p.Protocol == "tui" {
-		if detectAs := canonicalSessionKind(p.DetectAs); detectAs == "claude" || detectAs == "codex" || detectAs == "agy" {
-			return detectAs
-		}
-	}
-	return kind
+	return s.resolveTranscriptKind(kind)
 }
 
 // getTranscript reads a finished conversation on this machine.

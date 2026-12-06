@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -257,10 +256,7 @@ func TestSuperStateExpandsWindowForOlderLastReadEntryID(t *testing.T) {
 
 func TestUnreadAnchorAndJumpPillJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -270,6 +266,10 @@ const assert = require("assert/strict");
 
 const appSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppJS(process.argv[1]);
 const cssSrc = require(path.resolve(process.argv[1], "scripts/web-bundle.cjs")).readWebAppCSS(process.argv[1]);
+const i18nSrc = fs.readFileSync(path.resolve(process.argv[1], "web/i18n.js"), "utf8");
+const demoAppSrc = fs.readFileSync(path.resolve(process.argv[1], "docs/demo/app.js"), "utf8");
+const demoCssSrc = fs.readFileSync(path.resolve(process.argv[1], "docs/demo/app.css"), "utf8");
+const demoI18nSrc = fs.readFileSync(path.resolve(process.argv[1], "docs/demo/i18n.js"), "utf8");
 
 function makeClassList() {
   const set = new Set();
@@ -360,6 +360,7 @@ function makeEl(id = "") {
     click() {},
     scrollIntoView() {},
     scrollTo(opts) {
+      if (typeof el._onScrollTo === "function") return el._onScrollTo(opts);
       const top = typeof opts === "object" ? opts.top : opts;
       const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
       el.scrollTop = Math.max(0, Math.min(maxTop, top));
@@ -370,6 +371,8 @@ function makeEl(id = "") {
       return el._rect;
     },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -480,6 +483,7 @@ let serverLastRead = "";
 let saySeq = 500;
 let sayFail = false;
 let uuidSeq = 0;
+let earlierAnchorResp = null;
 
 class FakeES {
   constructor(url) { this.url = url; this.readyState = 1; this.ls = {}; }
@@ -495,7 +499,13 @@ const doc = {
   hasFocus: () => !docHidden,
   createElement: (tag) => makeEl(tag),
   getElementById: (id) => getEl("#" + id),
-  querySelector: (sel) => (sel === "dialog[open]" ? null : getEl(sel)),
+  querySelector: (sel) => {
+    if (sel === "dialog[open]") return null;
+    if (typeof sel === "string" && sel.includes('data-id="')) {
+      return threadBox._querySelector(sel) || null;
+    }
+    return getEl(sel);
+  },
   querySelectorAll: () => [],
   addEventListener(type, fn) {
     if (!docListeners.has(type)) docListeners.set(type, []);
@@ -627,6 +637,11 @@ const ctx = vm.createContext({
       const id = "e" + seq;
       return okJSON({ entry: id, trigger: "t" + seq });
     }
+    if (u.startsWith("/api/super/earlier")) {
+      if (typeof earlierAnchorResp === "function") return okJSON(earlierAnchorResp(u));
+      if (earlierAnchorResp) return okJSON(earlierAnchorResp);
+      return okJSON({ entries: [], has_older: false, has_newer: false });
+    }
     if (u.startsWith("/api/super/settings")) return okJSON({ settings: { router_kind: "claude", worker_kind: "claude" } });
     if (u.startsWith("/api/models")) return okJSON({ models: [], efforts: [] });
     if (u === "/api/hubs") return okJSON({ hubs: [] });
@@ -642,7 +657,7 @@ const marker = "  boot();\n})();";
 assert.ok(appSrc.includes(marker), "expected boot marker in web/app.js");
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { getSup: () => sup, setSup: (s) => { sup = normSup(s); }, setLocalState, setView: (v) => { view = v; }, setBooted: (b) => { booted = !!b; }, route, renderSide, renderSuper, renderPendingBar, dismissPending, setPendingOpen: (v) => { pendingOpen = !!v; renderPendingBar(); }, activePending, sendSuper, computeUnreadInfo, updateSuperJump, maybeScheduleReadAtBottom, maybeAdvanceReadByScroll, flushPendingChatRead, openThreadDrawer, closeThreadDrawer, clearProgScroll: () => { programmaticScrollUntil = 0; }, getActiveCollieRestore: () => activeCollieRestore, getReadState: () => ({ readCursorId, serverReadCursorId, sessionUnreadMarkerId, unreadAnchorApplied, pendingUnreadAnchorOnVisible }), resetReadState: (srv = '', loc = '') => { older = []; sup = { router: { status: 'idle' }, entries: [], workers: [], pending: [], pinned: [] }; pendingSays.length = 0; dismissedLocal.clear(); pickedReplyOpts.clear(); readCursorId = ''; serverReadCursorId = srv; sessionUnreadMarkerId = ''; unreadAnchorApplied = false; pendingUnreadAnchorOnVisible = false; activeCollieRestore = null; scrollByRoute.clear(); scrollByIdx.clear(); cancelInitialAnchor(); clearScrollReadTimer(); cancelPendingChatRead(); if (loc) localStorage.setItem('collie.chatReadEntryId', JSON.stringify(loc)); else localStorage.removeItem('collie.chatReadEntryId'); } };\n})();"
+  "  globalThis.__test = { getSup: () => sup, setSup: (s) => { sup = normSup(s); }, setLocalState, applyLiveSuper, setView: (v) => { view = v; }, setBooted: (b) => { booted = !!b; }, route, renderSide, renderSuper, renderPendingBar, dismissPending, setPendingOpen: (v) => { pendingOpen = !!v; renderPendingBar(); }, activePending, sendSuper, setReply, computeUnreadInfo, updateSuperJump, maybeScheduleReadAtBottom, maybeAdvanceReadByScroll, hasReachedSkippedUnreadAnchor, canTrimOlderAtBottom, flushPendingChatRead, openThreadDrawer, closeThreadDrawer, setOlder: (arr) => { older = arr || []; invalidateEntryCaches(); }, setAnchorWin: (w) => { anchorWin = w || null; invalidateEntryCaches(); }, getAnchorWin: () => anchorWin, clearProgScroll: () => { programmaticScrollUntil = 0; }, getActiveCollieRestore: () => activeCollieRestore, getReadState: () => ({ readCursorId, serverReadCursorId, sessionUnreadMarkerId, skippedUnreadReturn, unreadAnchorApplied, pendingUnreadAnchorOnVisible }), resetReadState: (srv = '', loc = '') => { older = []; anchorWin = null; sup = { router: { status: 'idle' }, entries: [], workers: [], pending: [], pinned: [] }; pendingSays.length = 0; dismissedLocal.clear(); pickedReplyOpts.clear(); setReply(null); readCursorId = ''; serverReadCursorId = srv; sessionUnreadMarkerId = ''; skippedUnreadReturn = null; unreadAnchorApplied = false; pendingUnreadAnchorOnVisible = false; activeCollieRestore = null; scrollByRoute.clear(); scrollByIdx.clear(); cancelInitialAnchor(); clearScrollReadTimer(); cancelPendingChatRead(); invalidateEntryCaches(); if (loc) localStorage.setItem('collie.chatReadEntryId', JSON.stringify(loc)); else localStorage.removeItem('collie.chatReadEntryId'); } };\n})();"
 );
 vm.runInContext(instrumented, ctx);
 
@@ -792,15 +807,37 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.equal(serverLastRead, "e12", "hidden tab must not auto-advance read cursor");
   docHidden = false;
 
-  // 8) Sending a message clears unread divider and advances read cursor to the new entry.
+  // 8) Sending a normal message while scrolled above unread preserves unread divider & cursor and surfaces unread-return pill;
+  //    sending when already at bottom clears divider and advances cursor to the new entry.
   curRowHeight = 140;
+  serverLastRead = "e4";
   T.resetReadState("", "");
   T.setSup({ router: { status: "idle" }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
   T.renderSuper({ force: true, unreadAnchor: true });
   assert.ok(threadBox.innerHTML.includes('id="unread-sep"'));
   await T.sendSuper("收到，继续", null, false);
-  assert.ok(!threadBox.innerHTML.includes('id="unread-sep"'), "sending message clears unread divider");
-  assert.equal(serverLastRead, "e501", "sending message advances server cursor to new entry");
+  assert.equal(scroller.scrollTop, scroller.scrollHeight, "sending message while off-bottom still scrolls to bottom to confirm send");
+  assert.ok(threadBox.innerHTML.includes('id="unread-sep"'), "off-bottom send with unread keeps unread divider intact");
+  assert.equal(serverLastRead, "e4", "off-bottom send with unread must NOT clear skipped unread cursor");
+  assert.equal(T.getReadState().readCursorId, "e4", "client read cursor stays at e4");
+  assert.equal(getEl("#super-jump").hidden, false, "unread-return pill appears after skipping unreads");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return", "jump pill enters unread-return stage");
+  assert.equal(getEl("#super-jump").classList.contains("stage-unread"), true, "unread-return reuses stage-unread pill style");
+  assert.equal(getEl("#super-jump").classList.contains("stage-unread-up"), true, "unread-return rotates arrow upward");
+  assert.equal(getEl("#super-jump-badge").textContent, "回到未读（6 条）", "unread-return pill shows count");
+  assert.ok(getEl("#super-jump-badge").innerHTML.includes('<span class="sj-n">6</span>'), "unread-return wraps count in .sj-n for odometer roll");
+  assert.equal(getEl("#super-jump").getAttribute("aria-label"), "回到未读（6 条）", "unread-return aria-label preserves exact count");
+  assert.equal(getEl("#super-jump").title, "回到未读（6 条）", "unread-return title preserves exact count");
+  // At bottom with no skipped unreads: sending advances cursor normally and clears divider.
+  serverLastRead = "e12";
+  T.resetReadState("", "");
+  T.setSup({ router: { status: "idle" }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e12" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  await T.sendSuper("底部正常发一条", null, false);
+  assert.ok(!threadBox.innerHTML.includes('id="unread-sep"'), "at-bottom send keeps unread divider absent");
+  assert.equal(serverLastRead, "e" + saySeq, "at-bottom send advances server cursor to new entry");
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "at-bottom send without unread does not arm unread-return");
+  assert.equal(getEl("#super-jump").hidden, true, "at-bottom send keeps jump pill hidden");
 
   // 9) Stale localStorage cursor higher than hub sequence is ignored cleanly.
   serverLastRead = "";
@@ -1276,7 +1313,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   assert.ok(getEl("#td-list").innerHTML.includes("reply-receipt") && getEl("#td-list").innerHTML.includes("按方案 A 推进"), "focus drawer collapses card in-place into receipt");
   T.closeThreadDrawer({ immediate: true });
 
-  // 14g) Quoting an older message via bottom composer still scrolls to bottom as expected when user types & sends.
+  // 14g) Direct non-in-place scrollBottom send while off-bottom with unread scrolls to bottom, preserves unread cursor, and surfaces unread-return pill.
   fetchCalls.length = 0;
   serverLastRead = "e4";
   T.resetReadState("", "");
@@ -1290,8 +1327,9 @@ const mkEntry = (n, role, text, extra = {}) => ({
   });
   T.renderSuper({ force: true, unreadAnchor: true });
   await T.sendSuper("我补充一句自定义意见", { entry: "e7", who: "Collie", text: "first unread collie reply" }, true);
-  assert.equal(scroller.scrollTop, scroller.scrollHeight, "composer send with quote still scrolls to bottom");
-  assert.equal(serverLastRead, "e" + saySeq, "composer send advances read cursor");
+  assert.equal(scroller.scrollTop, scroller.scrollHeight, "scrollBottom send with quote still scrolls to bottom");
+  assert.equal(serverLastRead, "e4", "scrollBottom send while off-bottom with unread preserves skipped unread cursor");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return", "scrollBottom send over unread arms unread-return pill");
   simOptHeights = false;
 
   // 15) P0-1 & P2-1: Leaving #/collie clears activeCollieRestore; returning via forward click
@@ -1476,6 +1514,307 @@ const mkEntry = (n, role, text, extra = {}) => ({
   const evReal = superIn.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, keyCode: 13, timeStamp: 1050 });
   assert.equal(evReal.defaultPrevented, true, "normal Enter prevents newline");
   assert.equal(superSubmits, 1, "normal Enter >30ms after compositionend submits form");
+  await wait(40);
+
+  // 22) Unread-send-return zero-race state machine & full regression matrix.
+  // 22a) CSS, i18n, and docs/demo sync contracts.
+  assert.ok(cssSrc.includes(".super-jump.stage-unread-up svg { transform: rotate(180deg); }"), "web CSS must rotate arrow 180deg for .stage-unread-up");
+  assert.ok(demoCssSrc.includes(".super-jump.stage-unread-up svg { transform: rotate(180deg); }"), "docs/demo/app.css must stay synced");
+  assert.ok(demoAppSrc.includes("skippedUnreadReturn") && demoAppSrc.includes("unread-return"), "docs/demo/app.js must stay synced");
+  assert.equal(demoI18nSrc, i18nSrc, "docs/demo/i18n.js must stay synced with web/i18n.js");
+  assert.ok(i18nSrc.includes('"collie.jumpBackUnread": "回到未读（{n} 条）"'), "web/i18n.js zh must define collie.jumpBackUnread");
+  assert.ok(i18nSrc.includes('"collie.jumpBackUnread": "Back to unread ({n})"'), "web/i18n.js en must define collie.jumpBackUnread");
+
+  // 22b) Off-bottom normal send via #super-composer (suppresses bindComposer commitRead:true), preserves exact mid-unread anchor e9, blocks older trim.
+  curRowHeight = 140;
+  fetchCalls.length = 0;
+  serverLastRead = "e4";
+  T.resetReadState("", "");
+  T.setView("collie");
+  T.setSup({ router: { status: "idle", alive: true }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  const e9Node22 = layoutNodes.find((x) => x.id === "e9");
+  assert.ok(e9Node22, "e9 layout node must exist");
+  // Position viewport in mid-unread zone with e9 partially scrolled (-12px offset).
+  scroller.scrollTop = e9Node22.y + 12;
+  T.clearProgScroll();
+  getEl("#super-input").value = "先帮我跑下编译";
+  getEl("#super-composer").requestSubmit();
+  await wait(40);
+  assert.equal(scroller.scrollTop, scroller.scrollHeight, "composer normal send scrolls to bottom to confirm delivery");
+  assert.equal(serverLastRead, "e4", "composer normal send suppresses bindComposer commitRead and preserves unread cursor");
+  assert.equal(fetchCalls.filter((c) => c.url === "/api/chat/read").length, 0, "no /api/chat/read POST while skipped unreads preserved");
+  const st22b = T.getReadState();
+  assert.ok(st22b.skippedUnreadReturn, "skippedUnreadReturn must be armed");
+  assert.equal(st22b.skippedUnreadReturn.anchorId, "e9", "captures exact mid-unread anchor e9");
+  assert.equal(st22b.skippedUnreadReturn.anchorOffset, -12, "captures exact -12px anchor offset");
+  assert.equal(st22b.skippedUnreadReturn.unreadFirstId, "e7", "records unreadFirstId e7");
+  assert.equal(st22b.skippedUnreadReturn.returning, false, "returning starts false");
+  assert.equal(getEl("#super-jump").hidden, false);
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return");
+  assert.equal(getEl("#super-jump").classList.contains("stage-unread-up"), true);
+  assert.equal(getEl("#super-jump-badge").textContent, "回到未读（6 条）");
+  // Older trim at bottom is blocked while skippedUnreadReturn is active.
+  T.setOlder([mkEntry(1, "user", "old")]);
+  assert.equal(T.canTrimOlderAtBottom(scroller), false, "canTrimOlderAtBottom must refuse trimming while skippedUnreadReturn is active");
+  T.setOlder([]);
+
+  // 22c) Staying at bottom + visibilitychange + new SSE reply + 2nd consecutive normal send NEVER clear or overwrite anchor.
+  await wait(600);
+  docHidden = true;
+  doc.dispatchDoc("visibilitychange");
+  docHidden = false;
+  doc.dispatchDoc("visibilitychange");
+  T.maybeScheduleReadAtBottom();
+  await wait(520);
+  assert.equal(serverLastRead, "e4", "dwelling & foregrounding at bottom must NOT mark skipped unreads read");
+  const sent1Id = "e" + saySeq;
+  const sseReplyId = "e" + (++saySeq);
+  const entries22c = [
+    ...manyEntries,
+    mkEntry(parseInt(sent1Id.slice(1), 10), "user", "先帮我跑下编译"),
+    mkEntry(parseInt(sseReplyId.slice(1), 10), "collie", "好的，已经在跑编译了。"),
+  ];
+  T.setSup({ router: { status: "idle", alive: true }, entries: entries22c, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
+  T.renderSuper();
+  await wait(520);
+  assert.equal(serverLastRead, "e4", "new SSE reply at bottom must NOT clear skipped unreads");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return", "unread-return stays active across SSE arrival");
+  assert.equal(getEl("#super-jump-badge").textContent, "回到未读（7 条）", "new SSE reply increments unread-return count 6 -> 7");
+  // 2nd consecutive normal send while already at bottom preserves original e9 anchor without overwriting.
+  getEl("#super-input").value = "顺便把单测也跑了";
+  getEl("#super-composer").requestSubmit();
+  await wait(520);
+  assert.equal(serverLastRead, "e4", "2nd consecutive bottom send must NOT mark skipped unreads read");
+  assert.equal(T.getReadState().skippedUnreadReturn?.anchorId, "e9", "2nd send preserves original anchor e9");
+  assert.equal(T.getReadState().skippedUnreadReturn?.anchorOffset, -12, "2nd send preserves original offset -12");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return", "unread-return stays active after 2nd send");
+
+  // 22d) Halfway scroll-up with tiny downward wobble must NOT advance read cursor or clear skippedUnreadReturn.
+  const e11Node22 = layoutNodes.find((x) => x.id === "e11");
+  assert.ok(e11Node22);
+  T.clearProgScroll();
+  scroller.scrollTop = e11Node22.y;
+  scroller.dispatch("scroll");
+  // Small downward wobble (+20px) halfway up while e9 is still far above viewport top.
+  scroller.scrollTop = e11Node22.y + 20;
+  scroller.dispatch("scroll");
+  T.maybeAdvanceReadByScroll();
+  await wait(520);
+  assert.equal(serverLastRead, "e4", "downward wobble halfway up must NOT advance read cursor");
+  assert.equal(T.getReadState().readCursorId, "e4", "client cursor remains e4 during halfway wobble");
+  assert.equal(T.getReadState().skippedUnreadReturn?.anchorId, "e9", "halfway scroll keeps skippedUnreadReturn intact");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return", "pill stays in unread-return while halfway up");
+
+  // 22e) Click unread-return: mid-flight wheel interruption recovers returning=false (no deadlock); next click lands cleanly at e9 without marking read.
+  scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  T.updateSuperJump();
+  let finishPausedScroll = null;
+  scroller._onScrollTo = () => {
+    // Move halfway up (still well below e9) and pause promise until user interrupts.
+    scroller.scrollTop = e11Node22.y;
+    return new Promise((resolve) => { finishPausedScroll = resolve; });
+  };
+  getEl("#super-jump").dispatch("click");
+  await flushMicrotasks();
+  assert.equal(T.getReadState().skippedUnreadReturn?.returning, true, "click sets returning lock while smooth scroll is in flight");
+  // User interrupts mid-flight via wheel before reaching e9.
+  scroller.dispatch("wheel", { deltaY: -40 });
+  if (finishPausedScroll) finishPausedScroll();
+  scroller._onScrollTo = null;
+  await wait(30);
+  assert.ok(T.getReadState().skippedUnreadReturn, "mid-flight interrupt before anchor keeps skippedUnreadReturn alive");
+  assert.equal(T.getReadState().skippedUnreadReturn.returning, false, "mid-flight interrupt resets returning=false (no deadlock)");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return", "pill recovers to unread-return after mid-flight interrupt");
+  assert.equal(serverLastRead, "e4", "mid-flight interrupt must NOT advance read cursor");
+  // Second click finishes cleanly and lands at exact captured reading position (e9 at -12px offset).
+  getEl("#super-jump").dispatch("click");
+  await wait(30);
+  const e9NodeAfter = layoutNodes.find((x) => x.id === "e9");
+  assert.ok(Math.abs(scroller.scrollTop - (e9NodeAfter.y + 12)) <= 2, "click returns to exact captured e9 reading position");
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "landing clears skippedUnreadReturn");
+  assert.equal(serverLastRead, "e4", "returning to unread anchor must NOT mark unreads read");
+  assert.equal(getEl("#super-jump").classList.contains("stage-unread-up"), false, "upward arrow class clears after landing");
+  assert.equal(getEl("#super-jump").dataset.stage, "latest", "after landing at e9, button flips back to stage 2 (latest)");
+
+  // 22f) Scrolled ABOVE #unread-sep (at e2 < e7) falls back to e7; manual scroll back up clears pill on same frame; scrolling to bottom clears unreads normally.
+  fetchCalls.length = 0;
+  serverLastRead = "e4";
+  T.resetReadState("", "");
+  T.setSup({ router: { status: "idle", alive: true }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  scroller.scrollTop = 0; // reading e1/e2 above #unread-sep
+  T.clearProgScroll();
+  await T.sendSuper("从更早历史发一条", null, false);
+  const st22f = T.getReadState();
+  assert.equal(st22f.skippedUnreadReturn?.anchorId, "e7", "above-unread send falls back to firstUnreadId e7");
+  assert.equal(st22f.skippedUnreadReturn?.anchorOffset, 14, "above-unread fallback uses UNREAD_TOP_PAD (14px)");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return");
+  // Manually scroll back up to e7 -> clears skippedUnreadReturn on that same rAF and hides unread-return pill.
+  T.clearProgScroll();
+  const e7Node22f = layoutNodes.find((x) => x.id === "e7");
+  scroller.scrollTop = e7Node22f.y - 14;
+  scroller.dispatch("scroll");
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "manually scrolling back to e7 clears skippedUnreadReturn immediately");
+  assert.equal(getEl("#super-jump").classList.contains("stage-unread-up"), false, "unread-return pill clears immediately on arrival");
+  assert.equal(serverLastRead, "e4", "manually scrolling up to e7 keeps unreads unread");
+  // Now user reads all the way down to bottom -> normal read advancement clears all unreads!
+  T.clearProgScroll();
+  scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  scroller.dispatch("scroll");
+  await wait(800);
+  assert.equal(serverLastRead, "e" + saySeq, "reaching bottom after clearing skippedUnreadReturn advances read cursor normally");
+  assert.equal(getEl("#super-jump").hidden, true, "jump button hides at bottom once all read");
+
+  // 22g) Single-screen short unread fallback: scrolled far up to e1 with short unread fitting at bottom -> releases skippedUnreadReturn immediately after scrollBottom.
+  curRowHeight = 90;
+  fetchCalls.length = 0;
+  serverLastRead = "e11";
+  T.resetReadState("", "");
+  T.setSup({ router: { status: "idle", alive: true }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e11" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  scroller.scrollTop = 0; // off-bottom at e1 while e12 is a single short unread fitting at bottom
+  T.clearProgScroll();
+  await T.sendSuper("单屏短未读发一条", null, false);
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "single-screen short unread visible in bottom viewport releases skippedUnreadReturn");
+  assert.equal(getEl("#super-jump").hidden, true, "single-screen short unread does NOT show unread-return pill");
+  await wait(520);
+  assert.equal(serverLastRead, "e12", "short unread visible at bottom advances read cursor after debounce");
+  curRowHeight = 140;
+
+  // 22h) Unread > 99 in unread-return pill caps display at 99+ while preserving exact count in aria-label/title.
+  serverLastRead = "e1";
+  T.resetReadState("", "");
+  T.setSup({ router: { status: "idle", alive: true }, entries: hugeEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e1" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  await T.sendSuper("大量未读发一条", null, false);
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return");
+  assert.equal(getEl("#super-jump-badge").textContent, "回到未读（99+ 条）", "unread-return pill caps badge at 99+");
+  assert.ok(getEl("#super-jump-badge").innerHTML.includes('<span class="sj-n">99+</span>'), "99+ rendered inside .sj-n");
+  assert.equal(getEl("#super-jump").getAttribute("aria-label"), "回到未读（105 条）", "aria-label preserves exact 105 count");
+  assert.equal(getEl("#super-jump").title, "回到未读（105 条）", "title preserves exact 105 count");
+
+  // 22i) Far-history anchorWin fallback: send while viewing far-history unread e20 in anchorWin -> exits to tail, keeps unread-return; click jumps back via jumpToEntry (/api/super/earlier).
+  fetchCalls.length = 0;
+  serverLastRead = "e4";
+  T.resetReadState("", "");
+  const tailEntries22i = [];
+  for (let i = 200; i <= 210; i++) tailEntries22i.push(mkEntry(i, "collie", "tail unread " + i));
+  const farEntries22i = [];
+  for (let i = 15; i <= 30; i++) farEntries22i.push(mkEntry(i, "collie", "far unread " + i));
+  T.setSup({ router: { status: "idle", alive: true }, entries: tailEntries22i, earlier: true, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
+  T.setAnchorWin({ entries: farEntries22i, hasOlder: true, hasNewer: true, anchorId: "e20" });
+  T.renderSuper({ force: true });
+  const e20Node = layoutNodes.find((x) => x.id === "e20");
+  assert.ok(e20Node, "e20 rendered in anchorWin");
+  scroller.scrollTop = e20Node.y;
+  T.clearProgScroll();
+  earlierAnchorResp = (u) => {
+    assert.ok(u.includes("anchor=e20"), "jumpToEntry fetches far-history anchor e20, got " + u);
+    return { entries: farEntries22i, has_older: true, has_newer: true };
+  };
+  await T.sendSuper("在远历史发一条", null, false);
+  assert.equal(T.getAnchorWin(), null, "send exits anchorWin to live tail");
+  assert.equal(serverLastRead, "e4", "send from anchorWin preserves unread cursor e4");
+  assert.equal(T.getReadState().skippedUnreadReturn?.anchorId, "e20", "preserves far-history unread anchor e20");
+  assert.equal(T.getReadState().skippedUnreadReturn?.fromAnchorWin, true, "marks fromAnchorWin=true");
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return");
+  // Click unread-return pill -> e20 not in tail DOM -> falls back to jumpToEntry("e20") and reloads anchorWin!
+  getEl("#super-jump").dispatch("click");
+  await wait(80);
+  earlierAnchorResp = null;
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "anchorWin fallback clears skippedUnreadReturn");
+  assert.ok(T.getAnchorWin() && T.getAnchorWin().anchorId === "e20", "jumpToEntry restored far-history anchorWin around e20");
+  assert.ok(fetchCalls.some((c) => c.url.includes("/api/super/earlier?anchor=e20")), "fetched /api/super/earlier for e20");
+  assert.equal(serverLastRead, "e4", "returning via jumpToEntry must NOT mark unreads read");
+
+  // 22j) Cross-device read self-heal (partial read clamping + full read clear) & leaving #/collie clears state.
+  fetchCalls.length = 0;
+  serverLastRead = "e4";
+  T.resetReadState("", "");
+  T.setView("collie");
+  ctx.location.hash = "#/collie";
+  ctx.history.state = { collieIdx: 10 };
+  T.setSup({ router: { status: "idle", alive: true }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  await T.sendSuper("跨端测试1", null, false);
+  assert.equal(T.getReadState().skippedUnreadReturn?.anchorId, "e7");
+  // Partial cross-device read advances server cursor e4 -> e7 (leaving e8..e12 = 5 unreads > 1 screen).
+  serverLastRead = "e7";
+  T.setLocalState({ ok: true, agents: [], shells: [], machines: [], last_read_entry_id: "e7" });
+  T.updateSuperJump();
+  assert.equal(getEl("#super-jump").dataset.stage, "unread-return", "partial cross-device read keeps unread-return for remaining 5 unreads");
+  assert.equal(getEl("#super-jump-badge").textContent, "回到未读（5 条）", "count updates 6 -> 5");
+  // Clicking unread-return must clamp target from stale e7 forward to current firstUnreadId e8!
+  getEl("#super-jump").dispatch("click");
+  await wait(30);
+  const e8Node22j = layoutNodes.find((x) => x.id === "e8");
+  assert.ok(Math.abs(e8Node22j.y - scroller.scrollTop - 14) <= 2, "click clamps target forward to current firstUnreadId e8 instead of already-read e7");
+  assert.equal(T.getReadState().skippedUnreadReturn, null);
+  // Full cross-device read self-heals skippedUnreadReturn to null and hides pill.
+  serverLastRead = "e4";
+  T.resetReadState("", "");
+  T.setSup({ router: { status: "idle", alive: true }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  await T.sendSuper("跨端测试2", null, false);
+  assert.ok(T.getReadState().skippedUnreadReturn);
+  serverLastRead = "e12";
+  T.setLocalState({ ok: true, agents: [], shells: [], machines: [], last_read_entry_id: "e12" });
+  T.updateSuperJump();
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "full cross-device read self-heals skippedUnreadReturn to null");
+  assert.equal(getEl("#super-jump").hidden, true, "full cross-device read hides unread-return pill");
+  // Leaving #/collie via route() clears skippedUnreadReturn.
+  serverLastRead = "e4";
+  T.resetReadState("", "");
+  T.setView("collie");
+  ctx.location.hash = "#/collie";
+  ctx.history.state = { collieIdx: 11 };
+  T.setSup({ router: { status: "idle", alive: true }, entries: manyEntries, workers: [], pending: [], pinned: [], last_read_entry_id: "e4" });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  await T.sendSuper("切页测试", null, false);
+  assert.ok(T.getReadState().skippedUnreadReturn, "precondition: armed before leaving #/collie");
+  T.clearProgScroll();
+  ctx.location.hash = "#/auto";
+  ctx.history.state = null;
+  T.route();
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "leaving #/collie clears skippedUnreadReturn");
+
+  // 22k) --opt & --re in-place settling zero regression while off-bottom with unread.
+  fetchCalls.length = 0;
+  serverLastRead = "e4";
+  T.resetReadState("", "");
+  T.setView("collie");
+  ctx.location.hash = "#/collie";
+  T.setSup({
+    router: { status: "idle", alive: true },
+    entries: optUnreadEntries,
+    workers: [],
+    pending: [{ id: "e7", at: optUnreadEntries[6].at, summary: "first unread collie reply", options: ["按方案 A 推进", "先观望"] }],
+    pinned: [],
+    last_read_entry_id: "e4",
+  });
+  T.renderSuper({ force: true, unreadAnchor: true });
+  const scroll22k = scroller.scrollTop;
+  // --opt click while off-bottom settles in-place with 0px drift and does NOT arm unread-return.
+  const click22k = makeOptClickTarget("e7", "按方案 A 推进");
+  threadBox.dispatch("click", { target: click22k.btn });
+  await wait(40);
+  const optCall22k = fetchCalls.find((c) => c.url === "/api/super/say" && JSON.parse(c.body).pick === true);
+  assert.ok(optCall22k, "--opt while off-bottom still sends pick: true");
+  assert.equal(scroller.scrollTop, scroll22k, "--opt keeps 0px scroll drift");
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "--opt in-place does NOT trigger unread-return");
+  assert.equal(serverLastRead, "e4", "--opt in-place preserves unread cursor");
+  // --re quoted reply via #super-composer settles in-place with 0px drift and does NOT arm unread-return.
+  fetchCalls.length = 0;
+  T.setReply(optUnreadEntries[7], { mode: "quote", focus: false });
+  getEl("#super-input").value = "按这个方向细节我补充一下";
+  getEl("#super-composer").requestSubmit();
+  await wait(40);
+  const reCall22k = fetchCalls.find((c) => c.url === "/api/super/say");
+  assert.ok(reCall22k && JSON.parse(reCall22k.body).in_place === true, "--re while off-bottom still sends in_place: true");
+  assert.equal(scroller.scrollTop, scroll22k, "--re keeps 0px scroll drift");
+  assert.equal(T.getReadState().skippedUnreadReturn, null, "--re in-place does NOT trigger unread-return");
+  assert.equal(serverLastRead, "e4", "--re in-place preserves unread cursor");
 
   console.log("OK: all unread anchor & chat read JS regression checks passed");
 })().catch((err) => {
@@ -1483,8 +1822,7 @@ const mkEntry = (n, role, text, extra = {}) => ({
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("node unread anchor test failed: %v\n%s", err, string(out))
 	}

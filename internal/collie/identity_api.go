@@ -41,12 +41,11 @@ func (s *Server) identityView() IdentityView {
 		MaxNameRunes:   MaxAssistantNameRunes,
 		MaxAvatarBytes: MaxAssistantAvatarBytes,
 	}
-	if s.sup == nil || s.sup.db == nil {
+	if !s.sup.hasDB() {
 		return v
 	}
-	var customName, avatar string
-	_ = s.sup.db.QueryRow(`SELECT v FROM kv WHERE k = ?`, kvIdentityName).Scan(&customName)
-	_ = s.sup.db.QueryRow(`SELECT v FROM kv WHERE k = ?`, kvIdentityAvatar).Scan(&avatar)
+	customName, _ := s.sup.loadKV(kvIdentityName)
+	avatar, _ := s.sup.loadKV(kvIdentityAvatar)
 	v.AssistantName = customName
 	v.Name = EffectiveAssistantName(customName)
 	// Defensive: every stored value was validated on write, but re-sanitize on
@@ -75,7 +74,7 @@ func (s *Server) saveIdentity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp := s.sup
-	if sp == nil || sp.db == nil {
+	if !sp.hasDB() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "identity store unavailable"})
 		return
 	}
@@ -110,17 +109,11 @@ func (s *Server) saveIdentity(w http.ResponseWriter, r *http.Request) {
 
 	// Single-connection SQLite (db.SetMaxOpenConns(1)); two upserts are atomic
 	// enough for this low-frequency settings write and each is its own tx.
-	if _, err := sp.db.Exec(
-		`INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-		kvIdentityName, name,
-	); err != nil {
+	if err := sp.saveKV(kvIdentityName, name); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "persist assistant name failed"})
 		return
 	}
-	if _, err := sp.db.Exec(
-		`INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-		kvIdentityAvatar, avatar,
-	); err != nil {
+	if err := sp.saveKV(kvIdentityAvatar, avatar); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "persist assistant avatar failed"})
 		return
 	}

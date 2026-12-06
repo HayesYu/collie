@@ -2,7 +2,6 @@ package collie
 
 import (
 	"context"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -279,9 +278,7 @@ func TestRouterSilentAckSignalsAndPersistence(t *testing.T) {
 
 func TestWebSilentAckVariantCAndMonochromePaw(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	script := `
 const fs = require("fs");
@@ -571,6 +568,8 @@ function createEnv() {
       focus() {}, blur() {}, scrollIntoView() {}, showModal() { el.open = true; }, close() { el.open = false; },
     };
     el.classList = makeClassList(el);
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -716,9 +715,9 @@ function createEnv() {
   assert.equal(mineNode0.querySelector(".msg.user"), bubbleNode0, ".msg.user bubble preserved in-place");
   assert.equal(mineNode0.classList.contains("has-silent-ack"), true, ".mine gains has-silent-ack");
   const ackBtn = mineNode0.querySelector(".silent-ack-slot button.silent-ack");
-  assert.ok(ackBtn && ackBtn.querySelector(".ack-paw"), "in-place monochrome SVG paw rendered under user bubble");
+  assert.ok(ackBtn && ackBtn.querySelector(".ack-paw"), "in-place monochrome SVG paw rendered beside user bubble");
   assert.equal(ackBtn.getAttribute("title"), "已记下", "paw tooltip shows 已记下");
-  assert.equal(ackBtn.querySelector(".ack-reveal-txt").textContent, "已记下", "hover/tap reveal text is 已记下");
+  assert.equal(mineNode0.querySelector(".silent-ack-slot .ack-reveal-txt").textContent, "已记下", "hover/tap reveal text is 已记下");
 
   // Tap toggles reveal; outside click collapses it
   E.clickEl(ackBtn);
@@ -732,7 +731,7 @@ function createEnv() {
   E.T.renderSuper({ force: true });
   assert.equal(wk.querySelector(".wk-t").textContent, "Noted", "EN silent-ack label is Noted");
   assert.equal(box.querySelector(".mine .silent-ack").getAttribute("title"), "Noted", "EN paw tooltip is Noted");
-  assert.equal(box.querySelector(".mine .silent-ack .ack-reveal-txt").textContent, "Noted", "EN paw reveal text is Noted");
+  assert.equal(box.querySelector(".mine .silent-ack-slot .ack-reveal-txt").textContent, "Noted", "EN paw reveal text is Noted");
   E.ctx.CollieI18n.setLang("zh");
   E.T.renderSuper({ force: true });
 
@@ -758,7 +757,7 @@ function createEnv() {
   assert.ok(box.querySelector(".mine .silent-ack .ack-paw"), "in-place paw remains permanently on user bubble");
 }
 
-// ─── Case 2: Picked option receipt silent-ack wraps receipt with monochrome paw ───
+// ─── Case 2: Picked option receipt silent-ack flashes #super-working without stacking a paw on .reply-receipt ───
 {
   const E = createEnv();
   E.T.setView("collie");
@@ -786,10 +785,11 @@ function createEnv() {
   });
   assert.equal(wk.hidden, false, "#super-working shows silent-ack flash for picked option");
   assert.equal(wk.querySelector(".wk-t").textContent, "已记下", "option silent-ack shows 已记下");
-  const wrap = box.querySelector(".reply-receipt-wrap.has-silent-ack");
-  assert.ok(wrap, "picked option receipt gains .reply-receipt-wrap.has-silent-ack");
-  assert.ok(wrap.querySelector("details.reply-receipt"), "inner details.reply-receipt preserved");
-  assert.ok(wrap.querySelector(".silent-ack-slot button.silent-ack .ack-paw"), "monochrome paw anchored under picked receipt");
+  assert.equal(box.querySelector(".reply-receipt-wrap"), null, "picked option receipt does not wrap or stack a paw");
+  assert.equal(box.querySelector("details.reply-receipt ~ .silent-ack-slot"), null, "zero silent-ack paw stacked beside picked receipt");
+  assert.equal(box.querySelector(".msg.assistant svg.ack-paw"), null, "zero ack-paw SVG inside decision message");
+  const settledRec = box.querySelector("details.reply-receipt");
+  assert.ok(settledRec && settledRec.querySelector(".rr-ico") && settledRec.querySelectorAll(".rr-ico ellipse").length === 4 && settledRec.querySelector(".rr-ico path"), "picked option receipt uses its own static bare left green paw");
 }
 
 // ─── Case 3: Pure background event emits zero paw & keeps #super-working silent ───
@@ -868,9 +868,7 @@ function createEnv() {
 
 console.log("ALL_SILENT_ACK_VM_TESTS_OK");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("silent ack VM test failed: %v\n%s", err, string(out))
 	}

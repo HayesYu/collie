@@ -588,7 +588,7 @@
     }
     if (!matched.length) return "";
     return `<span class="mem-crew">${matched.map((w) => {
-      const pane = !w.ended && paneOf(w.name), past = !pane && workerHist(w.name, w.created_at);
+      const pane = !w.ended && paneOf(w.name), past = !pane && archiveForWorker(w);
       const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : `#/w/${encodeURIComponent(w.name)}`;
       const st = workerStatus(w);
       const disp = workerDisplayName(w);
@@ -780,6 +780,7 @@
       files: remote.files || [],
       dreams: remote.dreams || [],
       done_count: (remote.files || []).filter((f) => f.name.startsWith("tasks/done/")).length,
+      _isRemoteSearch: true,
       _searchTotalFiles: remote.totalFiles,
       _searchTotalHits: remote.totalHits,
       _searchTruncated: remote.truncated,
@@ -876,9 +877,13 @@
     const label = o.label || f.name;
     const resolved = memFileCache.get(f.name);
     const fUse = resolved ? { ...f, ...resolved, name: f.name, summary_only: false } : f;
+    const hasBody = !fUse.summary_only && typeof fUse.text === "string" && (fUse.text.length > 0 || fUse.size === 0);
     const { subText, usedHeadingTitle } = resolveMemoryCardTitle(fUse, label, o);
     const titleMatches = !!(searching && subText && findTermRanges(subText, terms).length);
-    const snipHtml = searching && !titleMatches && hit?.bodyHit ? buildMemorySnippet(fUse.text || "", terms) : "";
+    const snipFallback = fUse.snippet || fUse.preview || "";
+    const snipHtml = searching && !titleMatches && hit?.bodyHit
+      ? (buildMemorySnippet(fUse.text || snipFallback, terms) || (snipFallback ? highlightEscapedText(snipFallback, terms) : ""))
+      : "";
     const subHtml = snipHtml ? snipHtml : (searching ? highlightEscapedText(subText, terms) : esc(subText));
     const labelHtml = searching ? highlightEscapedText(label, terms) : esc(label);
     const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
@@ -887,7 +892,8 @@
     const chevHtml = o.showChevron ? `<svg class="mem-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 6.25L8 10l3.75-3.75"/></svg>` : "";
     const stripH1 = !o.customBody && usedHeadingTitle && !snipHtml;
     const isLabelOnly = !subHtml;
-    const isOpen = ctx.forceOpen !== undefined ? !!ctx.forceOpen : (searching ? true : !!o.open);
+    const wantOpen = ctx.forceOpen !== undefined ? !!ctx.forceOpen : (searching ? true : !!o.open);
+    const isOpen = wantOpen && (hasBody || !!o.customBody);
     const foldCls = `mem-fold${isLabelOnly ? " is-label-only" : ""}${o.plain ? " is-plain" : ""}`;
     const summaryHtml = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="mem-name" title="${esc(fUse.name)}">${labelHtml}</span><span class="mem-meta-r">${hitBadge}<span class="muted mem-size">${kb(fUse.size)}</span>${modHtml}${chevHtml}</span></summary>`;
     if (isOpen) {
@@ -917,10 +923,14 @@
     let matchedFiles = 0;
     let totalHits = 0;
     let searchOpenRemaining = MEM_SEARCH_OPEN_CAP;
+    const isRemoteSearch = !!r._isRemoteSearch;
     const card = (f, o = {}, hit = null) => {
       let forceOpen;
       if (searching) {
-        if (searchOpenRemaining > 0) {
+        const resolved = memFileCache.get(f.name);
+        const fEff = resolved ? { ...f, ...resolved, summary_only: false } : f;
+        const hasBody = !fEff.summary_only && typeof fEff.text === "string" && (fEff.text.length > 0 || fEff.size === 0);
+        if (hasBody && searchOpenRemaining > 0) {
           searchOpenRemaining--;
           forceOpen = true;
         } else {
@@ -935,12 +945,30 @@
       for (const f of list) {
         const lbl = labelOf ? labelOf(f) : f.name;
         const cached = memFileCache.get(f.name);
-        const text = cached ? cached.text : (f.text || [f.title, f.preview].filter(Boolean).join("\n") || "");
-        const hit = matchMemoryItem(lbl, f.name, text, terms);
+        const snippetText = f.snippet || f.preview || "";
+        const text = cached ? cached.text : (f.text || [f.title, snippetText].filter(Boolean).join("\n") || "");
+        let hit = matchMemoryItem(lbl, f.name, text, terms);
+        if (!hit.matched && isRemoteSearch && f.summary_only && !cached) {
+          const titleHit = findTermRanges(lbl, terms).length > 0
+            || findTermRanges(f.name, terms).length > 0
+            || findTermRanges(f.title || "", terms).length > 0;
+          hit = {
+            matched: true,
+            hits: Math.max(1, Number(f.hits) || 1),
+            titleHit,
+            bodyHit: !!snippetText || !titleHit,
+          };
+        } else if (hit.matched && f.summary_only && !cached) {
+          hit = {
+            ...hit,
+            hits: Math.max(hit.hits, Number(f.hits) || 1),
+            bodyHit: hit.bodyHit || !!snippetText,
+          };
+        }
         if (hit.matched) {
           matchedFiles++;
           totalHits += hit.hits;
-          out.push({ f: cached ? { ...f, ...cached, name: f.name } : f, hit });
+          out.push({ f: cached ? { ...f, ...cached, name: f.name, summary_only: false } : f, hit });
         }
       }
       return out;
@@ -1007,8 +1035,24 @@
         ? dreams.map((d) => {
             const title = formatDreamStamp(d.name);
             const cached = memFileCache.get("dreams/" + d.name);
-            const dUse = cached ? { ...d, ...cached, name: d.name } : d;
-            const hit = matchMemoryItem(title, "dreams/" + d.name, dUse.text || dUse.preview || "", terms);
+            const dUse = cached ? { ...d, ...cached, name: d.name, summary_only: false } : d;
+            const snippetText = dUse.snippet || dUse.preview || "";
+            let hit = matchMemoryItem(title, "dreams/" + d.name, dUse.text || snippetText, terms);
+            if (!hit.matched && isRemoteSearch && dUse.summary_only && !cached) {
+              const titleHit = findTermRanges(title, terms).length > 0 || findTermRanges(d.name, terms).length > 0;
+              hit = {
+                matched: true,
+                hits: Math.max(1, Number(dUse.hits) || 1),
+                titleHit,
+                bodyHit: !!snippetText || !titleHit,
+              };
+            } else if (hit.matched && dUse.summary_only && !cached) {
+              hit = {
+                ...hit,
+                hits: Math.max(hit.hits, Number(dUse.hits) || 1),
+                bodyHit: hit.bodyHit || !!snippetText,
+              };
+            }
             if (!hit.matched) return null;
             matchedFiles++;
             totalHits += hit.hits;
@@ -1017,12 +1061,16 @@
         : dreams.map((d) => ({ d, title: formatDreamStamp(d.name), hit: null }));
       return dreamItems.length ? `<h4 class="mem-h">${esc(tx("mem.dreamLogs", "做梦日志"))}<span class="muted">${esc(searching ? tx("mem.hitDreams", "命中 {n} 篇", { n: dreamItems.length }) : tx("mem.dreamLogsNote", "{n} 篇 · 夜间回顾与跨会话整理", { n: dreams.length }))}</span></h4>
         <div class="${searching ? "card" : "card mem-defer-card"}">${dreamItems.map(({ d, title, hit }) => {
-          const snipHtml = searching && hit?.bodyHit ? buildMemorySnippet(d.text || "", terms) : "";
-          const subText = d.preview != null && d.preview !== "" ? d.preview : memFirstLine(d.text || "", d.name);
+          const snipFallback = d.snippet || d.preview || "";
+          const snipHtml = searching && hit?.bodyHit
+            ? (buildMemorySnippet(d.text || snipFallback, terms) || (snipFallback ? highlightEscapedText(snipFallback, terms) : ""))
+            : "";
+          const subText = snipFallback !== "" ? snipFallback : memFirstLine(d.text || "", d.name);
           const subHtml = snipHtml || (searching ? highlightEscapedText(subText, terms) : esc(subText));
           const nameHtml = searching ? highlightEscapedText(title, terms) : esc(title);
           const hitBadge = searching && hit ? `<span class="mem-hit-cnt">${esc(tx("mem.hitSpots", "{n} 处", { n: hit.hits }))}</span>` : "";
-          const openDream = searching && searchOpenRemaining > 0;
+          const hasBody = !d.summary_only && typeof d.text === "string" && (d.text.length > 0 || d.size === 0);
+          const openDream = searching && hasBody && searchOpenRemaining > 0;
           const dreamSummary = `<summary><span class="grow mem-sub${snipHtml ? " is-snip" : ""}">${subHtml}</span><span class="muted mem-name">${nameHtml}</span>${hitBadge ? `<span class="mem-meta-r">${hitBadge}</span>` : ""}</summary>`;
           if (openDream) {
             searchOpenRemaining--;

@@ -28,6 +28,8 @@ Commands:
   restart <id>                                 restart a plugin service
   enable <id>                                  enable a plugin
   disable <id>                                 disable a plugin
+  autostart <id> [on|off]                      view or toggle Hub-startup auto-start for a service plugin
+  default-web [id | --clear] [--json]          view, set, or clear the default web plugin homepage
   logs <id> [--lines N]                        show redacted plugin logs
   update <id> [--source SRC] [--ref REF] [--check] [--yes] [--no-restart] [--json]
                                                preview command/permission diff and update a plugin
@@ -77,7 +79,7 @@ func (r *pluginCLIRunner) run(args []string) error {
 		r.in = strings.NewReader("")
 	}
 	if len(args) == 0 {
-		return fmt.Errorf("usage: collie plugin ls|info|add|start|stop|restart|enable|disable|logs|update|remove|doctor|validate …")
+		return fmt.Errorf("usage: collie plugin ls|info|add|start|stop|restart|enable|disable|autostart|default-web|logs|update|remove|doctor|validate …")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -91,6 +93,10 @@ func (r *pluginCLIRunner) run(args []string) error {
 		return r.cmdAdd(args[1:])
 	case "start", "stop", "restart", "enable", "disable", "check":
 		return r.cmdAction(args[0], args[1:])
+	case "autostart":
+		return r.cmdAutoStart(args[1:])
+	case "default-web":
+		return r.cmdDefaultWeb(args[1:])
 	case "logs":
 		return r.cmdLogs(args[1:])
 	case "update":
@@ -102,7 +108,7 @@ func (r *pluginCLIRunner) run(args []string) error {
 	case "validate":
 		return r.cmdValidate(args[1:])
 	default:
-		return fmt.Errorf("unknown plugin command %q (supported: ls, info, add, start, stop, restart, enable, disable, logs, update, remove, doctor, validate)", args[0])
+		return fmt.Errorf("unknown plugin command %q (supported: ls, info, add, start, stop, restart, enable, disable, autostart, default-web, logs, update, remove, doctor, validate)", args[0])
 	}
 }
 
@@ -276,6 +282,13 @@ func (r *pluginCLIRunner) cmdInfo(args []string) error {
 		fmt.Fprintf(r.out, "Min Collie:   %s\n", found.MinCollieVersion)
 	}
 	fmt.Fprintf(r.out, "State:        %s (enabled=%v)\n", found.State, found.Enabled)
+	if found.Kind == "service" && found.Capabilities.Start {
+		autoLabel := "off"
+		if found.AutoStart {
+			autoLabel = "on"
+		}
+		fmt.Fprintf(r.out, "Auto-start:   %s\n", autoLabel)
+	}
 	if found.Summary != "" {
 		fmt.Fprintf(r.out, "Summary:      %s\n", found.Summary)
 	}
@@ -300,6 +313,9 @@ func (r *pluginCLIRunner) cmdInfo(args []string) error {
 	}
 	if found.WebURL != "" {
 		fmt.Fprintf(r.out, "Web URL:      %s\n", found.WebURL)
+	}
+	if found.WebProxyURL != "" {
+		fmt.Fprintf(r.out, "Web proxy:    %s\n", found.WebProxyURL)
 	}
 	if len(found.Keywords) > 0 {
 		fmt.Fprintf(r.out, "Keywords:     %s\n", strings.Join(found.Keywords, ", "))
@@ -621,6 +637,147 @@ func (r *pluginCLIRunner) cmdAction(action string, args []string) error {
 	fmt.Fprintf(r.out, "✓ %s %s: state=%s (%s)\n", action, res.Plugin.ID, res.Plugin.State, orStr(res.Plugin.Summary, "ok"))
 	if strings.TrimSpace(res.Output) != "" {
 		fmt.Fprintln(r.out, res.Output)
+	}
+	return nil
+}
+
+func (r *pluginCLIRunner) cmdAutoStart(args []string) error {
+	fs := flag.NewFlagSet("plugin autostart", flag.ContinueOnError)
+	fs.SetOutput(r.errOut)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() < 1 || fs.NArg() > 2 {
+		return fmt.Errorf("usage: collie plugin autostart <id> [on|off]")
+	}
+	id := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	if fs.NArg() == 1 {
+		b, err := r.callAPI("GET", "/api/super/plugins", nil, 30*time.Second)
+		if err != nil {
+			return err
+		}
+		var resp LocalPluginsListResponse
+		if err := json.Unmarshal(b, &resp); err != nil {
+			return err
+		}
+		for _, p := range resp.Plugins {
+			if strings.EqualFold(p.ID, id) {
+				state := "off"
+				if p.AutoStart {
+					state = "on"
+				}
+				fmt.Fprintf(r.out, "%s: auto-start=%s\n", p.ID, state)
+				return nil
+			}
+		}
+		return fmt.Errorf("unknown plugin %q", id)
+	}
+	val := strings.ToLower(strings.TrimSpace(fs.Arg(1)))
+	var want bool
+	switch val {
+	case "on", "true", "1", "enable", "enabled":
+		want = true
+	case "off", "false", "0", "disable", "disabled":
+		want = false
+	default:
+		return fmt.Errorf("invalid autostart value %q (expected on or off)", fs.Arg(1))
+	}
+	b, err := r.callAPI("POST", "/api/super/plugins/"+url.PathEscape(id)+"/autostart", map[string]any{
+		"auto_start": want,
+	}, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	var res struct {
+		OK     bool            `json:"ok"`
+		Plugin LocalPluginView `json:"plugin"`
+	}
+	if err := json.Unmarshal(b, &res); err != nil {
+		r.out.Write(b)
+		return nil
+	}
+	state := "off"
+	if res.Plugin.AutoStart {
+		state = "on"
+	}
+	fmt.Fprintf(r.out, "✓ %s auto-start=%s\n", res.Plugin.ID, state)
+	return nil
+}
+
+func (r *pluginCLIRunner) cmdDefaultWeb(args []string) error {
+	fs := flag.NewFlagSet("plugin default-web", flag.ContinueOnError)
+	fs.SetOutput(r.errOut)
+	clearFlag := fs.Bool("clear", false, "clear the default web plugin and use native Collie UI")
+	asJSON := fs.Bool("json", false, "output raw JSON")
+	reordered := reorderKnownFlagsFirst(args, map[string]bool{}, map[string]bool{"clear": true, "json": true, "h": true, "help": true})
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *clearFlag && fs.NArg() > 0 {
+		return fmt.Errorf("cannot combine --clear with a plugin id")
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("usage: collie plugin default-web [id | --clear] [--json]")
+	}
+	b, err := r.callAPI("GET", "/api/super/settings", nil, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	var cur struct {
+		Settings Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(b, &cur); err != nil {
+		return fmt.Errorf("parse settings: %w", err)
+	}
+	if !*clearFlag && fs.NArg() == 0 {
+		if *asJSON {
+			out, _ := json.Marshal(map[string]any{"default_web_plugin": cur.Settings.DefaultWebPlugin})
+			fmt.Fprintln(r.out, string(out))
+			return nil
+		}
+		if cur.Settings.DefaultWebPlugin == "" {
+			fmt.Fprintln(r.out, "Default web plugin: (none — native Collie UI)")
+		} else {
+			fmt.Fprintf(r.out, "Default web plugin: %s (/plugins/%s/; bypass via /?native=1)\n", cur.Settings.DefaultWebPlugin, cur.Settings.DefaultWebPlugin)
+		}
+		return nil
+	}
+	nextID := ""
+	if !*clearFlag {
+		raw := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		if raw != "" && raw != "none" && raw != "off" && raw != "native" {
+			nextID = raw
+		}
+	}
+	cur.Settings.DefaultWebPlugin = nextID
+	sb, err := r.callAPI("POST", "/api/super/settings", map[string]any{
+		"settings": cur.Settings,
+	}, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	var saved struct {
+		Settings Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(sb, &saved); err != nil {
+		r.out.Write(sb)
+		return nil
+	}
+	if *asJSON {
+		out, _ := json.Marshal(map[string]any{"default_web_plugin": saved.Settings.DefaultWebPlugin})
+		fmt.Fprintln(r.out, string(out))
+		return nil
+	}
+	if saved.Settings.DefaultWebPlugin == "" {
+		fmt.Fprintln(r.out, "✓ Default web plugin cleared (using native Collie UI)")
+	} else {
+		fmt.Fprintf(r.out, "✓ Default web plugin set to %s (/plugins/%s/; bypass via /?native=1)\n", saved.Settings.DefaultWebPlugin, saved.Settings.DefaultWebPlugin)
 	}
 	return nil
 }

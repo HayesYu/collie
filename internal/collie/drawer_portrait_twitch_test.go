@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebDrawerPortraitZeroTwitchContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -147,6 +144,8 @@ function makeEl(id = "", tagName = "DIV", onClassAdd = null) {
     remove: () => {},
     getBoundingClientRect: () => ({ top: 0, bottom: 58, left: 0, right: el.clientWidth, width: el.clientWidth, height: 58 }),
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -463,9 +462,7 @@ for (const [w, h] of [[900, 1600], [1080, 1920], [1200, 1920], [390, 844]]) {
 
 console.log("drawer portrait zero-twitch contracts ok");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("drawer portrait zero-twitch test failed: %v\n%s", err, string(out))
 	}

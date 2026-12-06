@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestJoinPageV1V2AndPWAContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -587,9 +584,7 @@ assert.deepEqual(runV2.J.extractInviteFromInput("collie-peer://v1/" + v1B64), { 
   console.log("OK: all join page v1/v2/PWA, mobile UX & probe-first contracts passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("join page v1/v2/PWA contracts failed: %v\n%s", err, string(out))
 	}

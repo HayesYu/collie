@@ -350,7 +350,7 @@ func (sp *Super) bindEntryTopicLocked(eid, topic string) bool {
 				return false
 			}
 			e.Topic = topic
-			_ = upsertEntryClaps(sp.db, e)
+			_ = upsertEntryClapsPinned(sp.db, e, sp.pinnedSetLocked())
 			if sp.entryCache != nil {
 				if _, ok := sp.entryCache[eid]; ok {
 					cp := *e
@@ -597,13 +597,24 @@ func (sp *Super) isLinkedToEntryLocked(entryID, targetID string) bool {
 	cur := entryID
 	for steps := 0; steps < 8 && cur != ""; steps++ {
 		ent := sp.findEntryLocked(cur)
-		if ent == nil || ent.Re == nil || ent.Re.Entry == "" {
+		if ent == nil {
 			return false
 		}
-		if ent.Re.Entry == targetID {
+		next := ""
+		if ent.Re != nil && ent.Re.Entry != "" {
+			next = ent.Re.Entry
+		} else if ent.Role == "event" && isWorkerEntryRef(ent.Ref) && sp.st != nil {
+			if w := sp.st.Workers[ent.Ref]; w != nil {
+				next = strings.TrimSpace(w.OriginEntry)
+			}
+		}
+		if next == "" {
+			return false
+		}
+		if next == targetID {
 			return true
 		}
-		cur = ent.Re.Entry
+		cur = next
 	}
 	return false
 }
@@ -871,6 +882,7 @@ type SuperTopicView struct {
 	PendingKind string    `json:"pending_kind,omitempty"` // "opt" | "check" | "later"
 	Workers     []string  `json:"workers,omitempty"`
 	HasInPlace  bool      `json:"has_in_place,omitempty"`
+	RouterBusy  bool      `json:"router_busy,omitempty"`
 }
 
 func peerThreadKeyGo(raw string) string {
@@ -912,7 +924,7 @@ func topicEntrySummaryText(e *Entry, maxRunes int) string {
 // have at least one message before cutStart (wholly off-window or split across
 // the window boundary). Caller holds sp.mu. Output is deterministically sorted
 // so SSE JSON diffing never produces spurious updates.
-func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []PendingItem) []SuperTopicView {
+func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []PendingItem, processingEntries map[string]bool) []SuperTopicView {
 	if sp == nil || sp.st == nil || cutStart <= 0 || cutStart >= len(sp.st.Entries) {
 		return nil
 	}
@@ -1376,6 +1388,7 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 		var pendingIDs []string
 		pendingKind := ""
 		hasInPlace := false
+		hasRouterBusy := processingEntries[g.rootID]
 		wSet := map[string]bool{}
 		addW := func(name string) {
 			name = strings.TrimSpace(name)
@@ -1389,6 +1402,9 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 		}
 		for _, m := range g.list {
 			nodeIDs[m.ID] = true
+			if processingEntries[m.ID] {
+				hasRouterBusy = true
+			}
 			if m.InPlace {
 				hasInPlace = true
 			}
@@ -1446,12 +1462,12 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 		}
 		isRecent24h := !latest.At.IsZero() && now.Sub(latest.At) <= superTopicsWindow24
 		isInOld200 := latestIdx >= old200Floor
-		if len(pendingIDs) == 0 && !hasActiveWorker && !isRecent24h && !isInOld200 {
+		if len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && !isRecent24h && !isInOld200 {
 			continue
 		}
-		// Match frontend filter: keep >=3 msg, pending, active worker, explicit topic,
-		// or recent Collie replies that may still carry an unread dot.
-		if totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && g.topic == "" && latest.Role != "collie" {
+		// Match frontend filter: keep >=3 msg, pending, active worker, active router turn,
+		// explicit topic, or recent Collie replies that may still carry an unread dot.
+		if totalCount < 3 && len(pendingIDs) == 0 && !hasActiveWorker && !hasRouterBusy && g.topic == "" && latest.Role != "collie" {
 			continue
 		}
 
@@ -1474,7 +1490,7 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 		tier := 3
 		if pendingKind == "opt" || pendingKind == "check" {
 			tier = 0
-		} else if hasActiveWorker {
+		} else if hasActiveWorker || hasRouterBusy {
 			tier = 1
 		} else if totalCount >= 3 || pendingKind == "later" {
 			tier = 2
@@ -1495,6 +1511,7 @@ func (sp *Super) superTopicsLocked(now time.Time, cutStart int, pending []Pendin
 				PendingKind: pendingKind,
 				Workers:     workers,
 				HasInPlace:  hasInPlace,
+				RouterBusy:  hasRouterBusy,
 			},
 			tier:      tier,
 			latestAt:  latest.At,

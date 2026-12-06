@@ -3,6 +3,32 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <script>
+    // Clamp iOS/iPadOS WebKit automatic viewport scale before first paint so
+    // keyboard dismissal cannot rasterize a 1-frame zoom jump when html/body/.app
+    // height is locked; keep Android and desktop browsers untouched.
+    try {
+      const nav = typeof navigator !== "undefined" ? navigator : null;
+      const ua = nav && nav.userAgent ? String(nav.userAgent) : "";
+      const plat = nav && nav.platform ? String(nav.platform) : "";
+      const mtp = nav ? Number(nav.maxTouchPoints || 0) : 0;
+      const isIOS = /iPad|iPhone|iPod/.test(ua)
+        || /iPad|iPhone|iPod/.test(plat)
+        || ((plat === "MacIntel" || (!plat && /Macintosh/i.test(ua))) && mtp > 1);
+      if (isIOS) {
+        const vp = document.querySelector('meta[name="viewport"]');
+        if (vp) {
+          const raw = typeof vp.getAttribute === "function" ? vp.getAttribute("content") : null;
+          const cur = String(raw != null ? raw : (vp.content || "")).trim();
+          if (!/(?:^|[,;\s])maximum-scale\s*=/i.test(cur)) {
+            const next = cur ? cur.replace(/[,;\s]+$/, "") + ", maximum-scale=1" : "maximum-scale=1";
+            if (typeof vp.setAttribute === "function") vp.setAttribute("content", next);
+            if (vp.content !== next) vp.content = next;
+          }
+        }
+      }
+    } catch {}
+  </script>
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" data-theme-color="light">
   <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)" data-theme-color="dark">
@@ -227,7 +253,9 @@
               </span>
             </span>
             <span class="chp-sub">
+              <span class="chp-eng" id="collie-head-eng" aria-hidden="true" hidden></span>
               <span class="chp-model" id="collie-head-model" hidden></span>
+              <span class="chp-effort" id="collie-head-effort" hidden></span>
               <svg class="hdr-chev" viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </span>
           </button>
@@ -379,6 +407,7 @@
       <div class="tabs" id="auto-tabs">
         <button type="button" role="tab" data-tab="memory" class="on" aria-selected="true" data-i18n="auto.tab.memory">记忆</button>
         <button type="button" role="tab" data-tab="timers" aria-selected="false" data-i18n="auto.tab.timers">定时</button>
+        <button type="button" role="tab" data-tab="inbox" aria-selected="false" data-i18n="auto.tab.inbox">收件箱</button>
         <button type="button" role="tab" data-tab="integrations" aria-selected="false" data-i18n="auto.tab.integrations">接入</button>
       </div>
       <div class="auto-body" id="auto-body"></div>
@@ -694,14 +723,19 @@
             </div>
           </div>
           <div class="wd-head-acts sd-head-acts">
+            <button type="button" class="wd-topic-btn" id="wd-topic-btn" hidden>
+              <svg class="wd-topic-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 12a7.5 7.5 0 0 1-7.5 7.5c-1.2 0-2.4-.3-3.4-.8L5 20l1.3-4.1A7.46 7.46 0 0 1 5.5 12 7.5 7.5 0 1 1 21 12z"/></svg>
+              <span class="wd-topic-label" id="wd-topic-label"></span>
+              <span class="wd-topic-count" id="wd-topic-count" hidden></span>
+            </button>
+            <div id="wd-topic-menu" class="wd-topic-pop" popover="auto" data-i18n-aria="worker.linkedTopicsAria" aria-label="关联话题列表">
+              <div class="wd-topic-list" id="wd-topic-list"></div>
+            </div>
             <button type="button" class="icon-btn sd-act-btn wd-more-btn" id="wd-more-btn" popovertarget="wd-more-menu" aria-expanded="false" aria-controls="wd-more-menu" data-i18n-aria="worker.moreAria" data-i18n-title="worker.moreTitle" aria-label="任务操作与详情" title="更多操作">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.25"/><circle cx="12" cy="12" r="1.25"/><circle cx="19" cy="12" r="1.25"/></svg>
             </button>
             <div id="wd-more-menu" class="wd-more-pop" popover="auto" data-i18n-aria="worker.moreAria" aria-label="任务操作与详情">
               <div class="wd-mp-info" id="wd-mp-info" hidden>
-                <div class="wd-mp-tags" id="wd-mp-tags" hidden></div>
-                <div class="wd-mp-meta" id="wd-mp-meta" hidden></div>
-                <div class="wd-mp-summary" id="wd-mp-summary" hidden></div>
                 <button type="button" class="wd-mp-cwd" id="wd-mp-cwd" data-i18n-title="worker.moreCopyCwd" title="复制工作目录" hidden>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
                   <span class="mono" id="wd-mp-cwd-text"></span>
@@ -709,14 +743,6 @@
               </div>
               <hr class="wd-mp-sep" id="wd-mp-info-sep" hidden>
               <div class="wd-mp-acts" id="wd-mp-acts">
-                <button type="button" class="wd-mp-item" id="wd-mp-interject" hidden>
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-                  <span data-i18n="worker.interject">直接插话</span>
-                </button>
-                <button type="button" class="wd-mp-item" id="wd-mp-thread" hidden>
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a7.5 7.5 0 0 1-7.5 7.5c-1.2 0-2.4-.3-3.4-.8L5 20l1.3-4.1A7.46 7.46 0 0 1 5.5 12 7.5 7.5 0 1 1 21 12z"/></svg>
-                  <span data-i18n="worker.openThread">打开关联话题</span>
-                </button>
                 <button type="button" class="wd-mp-item" id="wd-mp-screen" hidden>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M8 10l3 2.5L8 15M13 15h4"/></svg>
                   <span id="wd-mp-screen-label" data-i18n="worker.moreViewScreen">查看终端屏幕</span>
@@ -759,6 +785,7 @@
           </div>
         </div>
       </div>
+      <div class="wd-err-banner" id="wd-err-banner" role="status" hidden></div>
       <div class="viewer wd-viewer" id="wd-viewer" data-mode="chat">
         <div class="chat wd-chat" id="wd-chat">
           <div class="thread wd-thread" id="wd-thread"></div>
@@ -1115,8 +1142,14 @@
   </header>
   <div class="qp-body" id="qp-body"></div>
   <footer class="qp-foot">
-    <span data-i18n="quota.foot">仅读取本机官方状态，不消耗模型额度</span>
-    <span id="qp-cooldown" class="qp-cooldown"></span>
+    <div class="qp-usage-row" id="qp-usage-row" hidden>
+      <span class="qp-usage-summary" id="qp-usage-summary" hidden></span>
+      <a class="qp-usage-link" id="qp-usage-link" target="_blank" rel="noopener noreferrer" hidden><span class="qp-usage-link-name" id="qp-usage-link-name"></span><span class="qp-usage-chev" aria-hidden="true">›</span></a>
+    </div>
+    <div class="qp-foot-meta">
+      <span data-i18n="quota.foot">仅读取本机官方状态，不消耗模型额度</span>
+      <span id="qp-cooldown" class="qp-cooldown"></span>
+    </div>
   </footer>
 </div>
 <div class="visually-hidden" role="status" aria-live="polite" id="quota-live-status"></div>

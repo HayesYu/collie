@@ -365,6 +365,9 @@ func newTestIPv6PeerHub(t *testing.T, name string, unreachableIPv4 string) *test
 	t.Cleanup(func() { _ = sup.db.Close() })
 	srv.sup = sup
 	srv.auths = newAuth(sup.db, tok)
+	// This harness only has loopback listeners; allow invite generation so the
+	// IPv6 failover path can be exercised end to end.
+	sup.peers.allowLoopbackInvite = true
 	if _, _, err := sup.peers.UpdateSettings(nil, &name); err != nil {
 		_ = ln.Close()
 		t.Fatalf("set hub name: %v", err)

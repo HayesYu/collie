@@ -15,43 +15,68 @@
     const html = cur ? `<span class="sub-todo-ratio">${esc(ratio)}</span> · ${esc(cur)}` : `<span class="sub-todo-ratio">${esc(ratio)}</span>`;
     return { text, html };
   }
-  function itemSpec(v, workerThreadMap = null, allEntries = null) {
-    const where = (state.machines || []).length > 1 ? machineName(v.machine) + " · " : "";
-    const named = v.is_agent && v.name !== ROUTER && !isWorker(v.name) && v.name && !autoName(v.name) && v.topic && v.topic !== v.name ? v.name + " · " : "";
-    const sub = v.name === ROUTER ? tx("side.routerBlockedSub", "Collie 停在一个对话框上")
-      : v.is_agent ? `${named}${KIND_LABEL[v.kind] || v.kind} · ${where}${base(tilde(v.cwd))}` : where + tilde(v.cwd);
-    const label = v.is_agent ? title(v) : v.workspace_label || base(tilde(v.cwd));
+  function itemSpec(v, workerThreadMap = null, allEntries = null, seenMap = null) {
     const isRealAgent = v.is_agent && v.name !== ROUTER;
+    const supW = isRealAgent ? findWorkerForAgent(v) : null;
+    const effKind = isRealAgent
+      ? ((supW?.kind && !KIND_LABEL[supW.kind] && supW.kind !== v.kind) ? supW.kind : (v.kind || supW?.kind || ""))
+      : (v.kind || "");
+    const where = (state.machines || []).length > 1 ? machineName(v.machine) + " · " : "";
+    const named = isRealAgent && !isWorker(v.name) && v.name && !autoName(v.name) && v.topic && v.topic !== v.name ? v.name + " · " : "";
+    const engBadge = isRealAgent
+      ? renderEngineModelBadge({
+        kind: effKind,
+        run: resolveWorkerRunTuple(v, supW, null),
+        machine: v.machine ?? supW?.machine ?? "",
+        omitIcon: true,
+        className: "eng-meta-sm",
+      })
+      : { html: "", text: "", tip: "", engineName: "" };
+    const locTail = `${where}${base(tilde(v.cwd))}`;
+    const subParts = [engBadge.text, locTail].filter(Boolean);
+    const sub = v.name === ROUTER ? tx("side.routerBlockedSub", "Collie 停在一个对话框上")
+      : v.is_agent ? `${named}${subParts.join(" · ") || engBadge.engineName || ""}` : where + tilde(v.cwd);
+    const label = v.is_agent ? title(v) : v.workspace_label || base(tilde(v.cwd));
     const workerLbl = isRealAgent ? agentLabelOf(v) : "";
     const hasAlias = !!(workerLbl && v.name && workerLbl !== v.name);
     const entries = isRealAgent ? (allEntries || chatEntries()) : null;
     const linked = isRealAgent ? ((workerThreadMap || computeWorkerThreadMap(null, entries)).get(v.name) || null) : null;
     const effStatus = effectiveAgentStatus(v);
-    const lastErr = (effStatus === "error" || effStatus === "retrying") ? effectiveAgentLastError(v) : "";
-    const hasStBadge = effStatus === "error" || effStatus === "retrying";
+    const isTerminalErr = effStatus === "error";
+    const isAutoRetrying = effStatus === "retrying";
+    const lastErr = isTerminalErr ? effectiveAgentLastError(v, supW) : "";
+    const retryCount = isTerminalErr ? effectiveAgentRetryCount(v, supW) : 0;
+    const hasStBadge = isTerminalErr;
     const stBadgeText = hasStBadge ? (STATUS_LABEL[effStatus] || effStatus) : "";
-    const sum = isRealAgent ? agentTaskSummary(v, findWorkerForAgent(v), linked, entries) : null;
+    const sum = isRealAgent ? agentTaskSummary(v, supW, linked, entries) : null;
     const sumText = sum && sum.short && !isRedundantWithLabel(sum.short, label) ? sum.short : "";
     const sumFull = sumText ? (sum.full || sumText) : "";
     const nameTip = hasAlias ? `${label} (${v.name})` : label;
     const nmTitle = sumFull ? `${nameTip} — ${sumFull}` : nameTip;
-    const todoInfo = (isRealAgent && effStatus === "working") ? formatSidebarTodo(v.todo) : null;
-    const baseCardTitle = sub && sub !== sumFull ? `${nmTitle} · ${sub}` : nmTitle;
+    const todoInfo = (isRealAgent && (effStatus === "working" || isAutoRetrying)) ? formatSidebarTodo(v.todo) : null;
+    const tipMeta = isRealAgent ? [engBadge.tip, locTail].filter(Boolean).join(" · ") : sub;
+    const baseCardTitle = tipMeta && tipMeta !== sumFull ? `${nmTitle} · ${tipMeta}` : nmTitle;
     const cardTitle = lastErr ? `${baseCardTitle} · ${stBadgeText}: ${lastErr}` : todoInfo ? `${baseCardTitle} · ${todoInfo.text}` : baseCardTitle;
-    const herd = herdStateOf(v);
+    const herd = herdStateOf(v, seenMap);
     const herdCls = herd ? ` is-${herd}` : "";
-    let dotCls = `dot ${effStatus || ""}`;
-    let statusTitle = lastErr ? `${STATUS_LABEL[effStatus] || effStatus}：${lastErr}` : (STATUS_LABEL[effStatus] || effStatus);
+    let dotCls = isAutoRetrying ? "dot working" : `dot ${effStatus || ""}`;
+    let statusTitle = isTerminalErr && lastErr
+      ? `${STATUS_LABEL[effStatus] || effStatus}：${lastErr}`
+      : (STATUS_LABEL[isAutoRetrying ? "working" : effStatus] || effStatus);
     let subHtml = null; // when set, the .sub line renders this rich inner HTML
     let subCls = sumText ? "sub item-sum" : "sub";
     let subText = sumText || sub;
-    let subTitle = sumFull || "";
-    if (effStatus === "error" || effStatus === "retrying") {
-      if (lastErr) {
-        subCls = effStatus === "error" ? "sub is-err-danger" : "sub is-err";
-        subText = lastErr;
-        subTitle = lastErr;
-      }
+    let subTitle = sumFull || (isRealAgent && !sumText ? tipMeta : "");
+    if (isTerminalErr) {
+      const errCue = retryCount > 0
+        ? (retryCount === 1
+          ? tx("side.errExhaustedSubOne", "已重试 1 次仍失败，点开查看")
+          : tx("side.errExhaustedSub", "已重试 {n} 次仍失败，点开查看", { n: retryCount }))
+        : tx("side.errInterruptedSub", "已中断，点开查看");
+      subCls = "sub";
+      subText = errCue;
+      subHtml = `<span class="sub-danger">${esc(errCue)}</span>`;
+      subTitle = lastErr || errCue;
     } else if (herd === "blocked") {
       statusTitle = tx("side.herdBlockedCue", "等你确认");
       const cue = esc(tx("side.herdBlockedCue", "等你确认"));
@@ -71,6 +96,10 @@
       subHtml = todoInfo.html;
       subCls = "sub item-sum is-todo";
       subTitle = todoInfo.text;
+    } else if (isRealAgent && !sumText && engBadge.html) {
+      const lead = named ? esc(named) : "";
+      const tail = locTail ? `<span class="eng-sep" aria-hidden="true"> · </span>${esc(locTail)}` : "";
+      subHtml = `${lead}${engBadge.html}${tail}`;
     }
     const line2Html = subHtml != null
       ? `<div class="${subCls}"${subTitle ? ` title="${esc(subTitle)}"` : ""}>${subHtml}</div>`
@@ -78,16 +107,17 @@
         ? `<div class="${subCls}" title="${esc(subTitle)}">${esc(subText)}</div>`
         : `<div class="${subCls}">${esc(subText)}</div>`;
     const isCollieWorker = isCollieOwned(v) && v.name !== ROUTER;
-    const itemCls = `item${sumText || lastErr || todoInfo ? " has-sum" : ""}${herdCls}`;
+    const itemCls = `item${sumText || isTerminalErr || todoInfo ? " has-sum" : ""}${herdCls}`;
     const href = `#/p/${encodeURIComponent(v.pane_id)}`;
     const workerAttr = isCollieWorker ? ` data-side-worker="${esc(v.name)}"` : "";
     const paneAttr = v.pane_id ? ` data-pane-id="${esc(v.pane_id)}"` : "";
     const nameInner = hasStBadge
       ? `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span><span class="item-st-badge is-${esc(effStatus)}">${esc(stBadgeText)}</span>`
       : `<span class="nm" title="${esc(nmTitle)}">${esc(label)}</span>`;
-    const glyphHtml = glyph(v);
+    const glyphHtml = isRealAgent ? engineGlyph(effKind) : glyph(v);
+    const glyphTitle = isRealAgent ? (engBadge.engineName || "") : "";
     const card = `<a class="${itemCls}" href="${href}"${workerAttr}${paneAttr} title="${esc(cardTitle)}">
-      <span class="glyph">${glyphHtml}</span>
+      <span class="glyph"${glyphTitle ? ` title="${esc(glyphTitle)}"` : ""}>${glyphHtml}</span>
       <span class="body"><div class="name">${nameInner}</div>${line2Html}</span>
       <span class="${dotCls}" title="${esc(statusTitle)}" aria-hidden="true"></span></a>`;
     const html = `<li>${card}</li>`;
@@ -102,7 +132,7 @@
         isCollieWorker, hasStBadge, stBadgeText, label, nmTitle, sub, sumText, sumFull,
         subCls, subText, subTitle,
         status: effStatus || "", statusTitle,
-        dotCls, subHtml, glyphHtml,
+        dotCls, subHtml, glyphHtml, glyphTitle,
         linked: null, thTip: "", thAria: "",
         canClose: false, closeWorkerName: "", closeWsId: "", closeTip: "", closeAria: "",
       },
@@ -170,9 +200,24 @@
 
   const RECENT_PLAN_A_N = 3;
   const HERD_SEEN_STORE_KEY = "planAHerdSeen";
+  const HERD_SEEN_LS_KEY = "collie." + HERD_SEEN_STORE_KEY;
+  let _herdSeenRaw = null;
+  let _herdSeenCache = null;
+  function readHerdSeenCache() {
+    let raw = null;
+    try { raw = localStorage.getItem(HERD_SEEN_LS_KEY); } catch { raw = null; }
+    if (raw == null) raw = null;
+    if (_herdSeenCache && raw === _herdSeenRaw) return _herdSeenCache;
+    let parsed = null;
+    if (raw !== null) {
+      try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    }
+    _herdSeenRaw = raw;
+    _herdSeenCache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    return _herdSeenCache;
+  }
   function herdSeenMap() {
-    const m = store.get(HERD_SEEN_STORE_KEY, {});
-    return m && typeof m === "object" && !Array.isArray(m) ? m : {};
+    return { ...readHerdSeenCache() };
   }
   function herdPaneKey(v) {
     return "p:" + (v?.pane_id || v?.name || "");
@@ -180,26 +225,38 @@
   function herdSigOf(v) {
     return `${effectiveAgentStatus(v) || ""}@${liveCreatedMs(v)}`;
   }
-  // "" for shells/router; else error|retrying|blocked|running|unread|read-done.
-  function herdStateOf(v) {
+  // "" for shells/router; else error|blocked|running|unread|read-done.
+  // Auto-retrying workers stay calm ("running") in the sidebar until retries
+  // exhaust and escalate into terminal "error".
+  function herdStateOf(v, seenMap = null) {
     if (!v || !v.is_agent || v.name === ROUTER) return "";
     const st = effectiveAgentStatus(v);
     if (st === "error") return "error";
-    if (st === "retrying") return "retrying";
     if (st === "blocked") return "blocked";
     if (st === "done") {
-      return herdSeenMap()[herdPaneKey(v)] === herdSigOf(v) ? "read-done" : "unread";
+      const m = typeof seenMap === "function"
+        ? seenMap()
+        : (seenMap && typeof seenMap === "object" ? seenMap : readHerdSeenCache());
+      return m[herdPaneKey(v)] === herdSigOf(v) ? "read-done" : "unread";
     }
     if (st === "idle" || st === "gone") return "read-done";
     return "running";
   }
   function markHerdSeen(paneId, sig) {
     if (!paneId) return;
-    const m = herdSeenMap();
+    const m = readHerdSeenCache();
     const key = "p:" + paneId;
     if (m[key] === sig) return;
-    m[key] = sig;
-    store.set(HERD_SEEN_STORE_KEY, m);
+    const next = { ...m, [key]: sig };
+    try {
+      const raw = JSON.stringify(next);
+      localStorage.setItem(HERD_SEEN_LS_KEY, raw);
+      _herdSeenRaw = raw;
+      _herdSeenCache = next;
+    } catch {
+      _herdSeenRaw = null;
+      _herdSeenCache = null;
+    }
   }
   function markHerdSeenForPane(paneId) {
     const av = (state.agents || []).find((a) => a.pane_id === paneId);
@@ -437,10 +494,29 @@
   let programmaticScrollSeq = 0;
   let collieProgScrollExpect = null; // { top, atBottom } for delayed browser scroll events after scroller.scrollTop writes
   let collieRestoreRAF = 0;
+  let superScrollRAF = 0;
   let activeCollieRestore = null;
   let collieLayoutLock = null;
   let activeJump = null;
   let scrollTrackRAF = 0;
+  const INITIAL_ANCHOR_MS = 2500;
+  let collieInitialAnchor = null;
+  let collieStickBottom = true;
+  let collieResizeWasBottom = true;
+  let collieForceBottomUntil = 0;
+  let collieRevealScrollSeq = 0;
+  let collieRevealScrollActive = false;
+
+  const setCollieBottomStick = (on) => {
+    collieStickBottom = !!on;
+    collieResizeWasBottom = !!on;
+  };
+  function cancelCollieRevealScroll() {
+    if (!collieRevealScrollActive) return;
+    collieRevealScrollActive = false;
+    collieRevealScrollSeq++;
+    programmaticScrollUntil = 0;
+  }
 
   const markProgrammaticScroll = (ms = 90) => {
     programmaticScrollSeq++;
@@ -486,6 +562,148 @@
     }
     collieProgScrollExpect = null;
     return false;
+  };
+
+  // Lightweight state-machine facade over main-chat scroll stickiness, unread/initial
+  // anchoring, layout locks, and anti-jitter restore snapshots. Backing lexical bindings
+  // stay live-synced so existing diagnostics and tests observe identical state.
+  function collieScroll() { return ScrollController; }
+  const ScrollController = {
+    get stickBottom() { return collieStickBottom; },
+    set stickBottom(v) { collieStickBottom = !!v; },
+    get resizeWasBottom() { return collieResizeWasBottom; },
+    set resizeWasBottom(v) { collieResizeWasBottom = !!v; },
+    get forceBottomUntil() { return collieForceBottomUntil; },
+    set forceBottomUntil(v) { collieForceBottomUntil = v; },
+    get initialAnchor() { return collieInitialAnchor; },
+    set initialAnchor(v) { collieInitialAnchor = v; },
+    get restore() { return activeCollieRestore; },
+    set restore(v) { activeCollieRestore = v; },
+    get layoutLock() { return collieLayoutLock; },
+    get activeJump() { return activeJump; },
+    get revealActive() { return collieRevealScrollActive; },
+    set revealActive(v) { collieRevealScrollActive = !!v; },
+    get revealSeq() { return collieRevealScrollSeq; },
+    nextRevealSeq() { return ++collieRevealScrollSeq; },
+    get progSeq() { return programmaticScrollSeq; },
+    get progUntil() { return programmaticScrollUntil; },
+    setBottomStick(on) { setCollieBottomStick(on); },
+    isForceBottomActive(now = performance.now()) { return now < collieForceBottomUntil; },
+    isStickyBottom(now = performance.now()) { return collieStickBottom || now < collieForceBottomUntil; },
+    armBottomStick({ forceMs = 0, clearRestore = false, cancelReveal = false } = {}) {
+      if (cancelReveal) cancelCollieRevealScroll();
+      setCollieBottomStick(true);
+      collieForceBottomUntil = forceMs > 0 ? (performance.now() + forceMs) : 0;
+      if (clearRestore) activeCollieRestore = null;
+    },
+    releaseBottomStick({ clearRestore = false, cancelRAF = false } = {}) {
+      if (cancelRAF) this.cancelSuperRAF();
+      setCollieBottomStick(false);
+      collieForceBottomUntil = 0;
+      if (clearRestore) activeCollieRestore = null;
+    },
+    clearForceBottom() { collieForceBottomUntil = 0; },
+    activeRestore(now = performance.now()) {
+      return (activeCollieRestore && now < activeCollieRestore.until) ? activeCollieRestore : null;
+    },
+    setRestore(snap, minHoldMs = 0) {
+      activeCollieRestore = snap && minHoldMs > 0
+        ? { ...snap, until: Math.max(snap.until || 0, performance.now() + minHoldMs) }
+        : snap;
+    },
+    clearRestore({ onlyUnread = false } = {}) {
+      if (!onlyUnread || activeCollieRestore?.unreadSep) activeCollieRestore = null;
+    },
+    isUnreadInitialAnchor() {
+      return collieInitialAnchor?.mode === "unread" || collieInitialAnchor?.mode === "unread-auto";
+    },
+    isBottomInitialAnchor(now = performance.now()) {
+      return !!(collieInitialAnchor
+        && (collieInitialAnchor.mode === "bottom" || (collieInitialAnchor.mode === "unread-auto" && collieInitialAnchor.atBottom))
+        && now <= collieInitialAnchor.until);
+    },
+    cancelInitialAnchor() { cancelInitialAnchor(); },
+    cancelUnreadAnchor({ clearAllRestore = false } = {}) {
+      if (clearAllRestore) {
+        cancelInitialAnchor();
+        activeCollieRestore = null;
+        return;
+      }
+      if (this.isUnreadInitialAnchor()) cancelInitialAnchor();
+      if (activeCollieRestore?.unreadSep) activeCollieRestore = null;
+    },
+    cancelRevealScroll() { cancelCollieRevealScroll(); },
+    cancelSuperRAF() {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
+      superScrollRAF = 0;
+    },
+    scheduleSuperRAF(fn) {
+      this.cancelSuperRAF();
+      if (typeof requestAnimationFrame === "function") {
+        superScrollRAF = requestAnimationFrame(fn);
+        return true;
+      }
+      return false;
+    },
+    cancelRestoreRAF() {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(collieRestoreRAF);
+      collieRestoreRAF = 0;
+    },
+    scheduleRestoreRAF(fn) {
+      this.cancelRestoreRAF();
+      if (typeof requestAnimationFrame === "function") {
+        collieRestoreRAF = requestAnimationFrame(fn);
+        return true;
+      }
+      return false;
+    },
+    cancelPendingRAFs() {
+      this.cancelSuperRAF();
+      this.cancelRestoreRAF();
+    },
+    markProgrammatic(ms = 90) { markProgrammaticScroll(ms); },
+    noteProgPos(sc, atBottom = false) { noteCollieProgScrollPos(sc, atBottom); },
+    setProgExpect(top, atBottom = false) { collieProgScrollExpect = { top, atBottom: !!atBottom }; },
+    clearProgExpect() { collieProgScrollExpect = null; },
+    consumeProgrammatic(sc) { return consumeCollieProgrammaticScroll(sc); },
+    snapToBottom(sc, markMs = 90) {
+      markProgrammaticScroll(markMs);
+      sc.scrollTop = sc.scrollHeight;
+      noteCollieProgScrollPos(sc, true);
+    },
+    cancelLayoutLock() { cancelCollieLayoutLock(); },
+    captureInPlaceSnap(sc, anchorId = "") {
+      cancelCollieLayoutLock();
+      cancelInitialAnchor();
+      activeCollieRestore = null;
+      unreadAnchorApplied = true;
+      const snap = (anchorId ? captureEntryAnchor(sc, anchorId) : null) || captureColliePos(sc);
+      if (snap) snap.atBottom = false;
+      return snap;
+    },
+    prepareForJump({ flushParked = false } = {}) {
+      cancelOlderTrimTimer();
+      cancelActiveJump();
+      cancelCollieLayoutLock();
+      cancelInitialAnchor();
+      clearKbFlip();
+      if (flushParked && typeof flushParkedSuperRows === "function") flushParkedSuperRows();
+      this.releaseBottomStick({ clearRestore: true, cancelRAF: true });
+    },
+    resetOnRouteLeave() {
+      cancelCollieLayoutLock();
+      cancelInitialAnchor();
+      cancelActiveJump();
+      activeCollieRestore = null;
+      collieProgScrollExpect = null;
+    },
+    clearAutoOnUserGesture() {
+      cancelCollieRevealScroll();
+      collieProgScrollExpect = null;
+      cancelCollieLayoutLock();
+      cancelInitialAnchor();
+      activeCollieRestore = null;
+    },
   };
   function routeKeyFor(v, id) {
     if (v === "collie") return "collie";
@@ -1260,6 +1478,7 @@
       r.effort || "",
       sup.paused ? 1 : 0,
       routerQueued() || 0,
+      msgStatesFingerprint(sup.msg_states),
       workerStateFingerprint(),
       superThreadWorkerFingerprint(),
       pend.map((p) => `${p.id}:${pendingKindOf(p)}:${p.reversible ? 1 : 0}`).join(","),
@@ -1277,6 +1496,8 @@
     ].join("|");
   }
 
+  let pendingJumpEntry = null;
+
   function route() {
     closePick();
     closeDirPick(false);
@@ -1290,7 +1511,8 @@
     if (h.startsWith("#/w/")) {
       const wName = decodeURIComponent(h.slice(4)).trim();
       const livePane = wName ? paneOf(wName) : "";
-      const pastH = !livePane && wName ? (workerHist(wName, 0) || getHistIndex().byName.get(wName)?.[0]?.h || null) : null;
+      const supW = wName ? getWorkerLookup().byName.get(wName) : null;
+      const pastH = !livePane && wName ? ((supW ? archiveForWorker(supW) : workerHist(wName, 0)) || (!supW?.session ? getHistIndex().byName.get(wName)?.[0]?.h : null) || null) : null;
       next = "collie";
       h = "#/collie";
       replaceHash(h);
@@ -1335,6 +1557,10 @@
         const wantThread = pendingOpenThread;
         pendingOpenThread = null;
         openThreadDrawer(wantThread.rootId, wantThread.focusId || "", wantThread.focusId || wantThread.rootId);
+      } else if (next === "collie" && pendingJumpEntry) {
+        const wantEntry = pendingJumpEntry;
+        pendingJumpEntry = null;
+        jumpToEntry(wantEntry);
       }
       return;
     }
@@ -1373,8 +1599,9 @@
       cancelInitialAnchor();
       jumpSeq++;
       cancelActiveJump();
-      activeCollieRestore = null;
-      collieProgScrollExpect = null;
+      ScrollController.clearRestore();
+      skippedUnreadReturn = null;
+      ScrollController.clearProgExpect();
       pendingUnreadAnchorOnVisible = false;
       pendingResumeAnchor = false;
       pendingOpen = false;
@@ -1382,9 +1609,7 @@
       else hideSearchPanel();
       closeCollieMenus();
       closeCollieThreadsPop({ sync: false });
-      clearDrawerReturnStack({ syncHistory: false });
-      if (activeThreadRoot) closeThreadDrawer({ rerender: false, immediate: true });
-      if (activeWorkerKey) closeWorkerDrawer({ immediate: true });
+      drawerShell().closeAllForRouteLeave();
     }
     if (next !== "pane" || id !== current) disarmInterrupt("detail");
     view = next; current = next === "ext" ? null : id;
@@ -1412,7 +1637,7 @@
     // Sync notebook state before showing #v-collie to avoid layout flash.
     if (next === "collie") syncNotebookVisibility({ immediate: true });
     setCollieParked(next !== "collie");
-    syncDrawerScrimsForViewport({ force: next === "collie" && !activeWorkerKey && !activeThreadRoot && !$("#app")?.classList?.contains("has-file") });
+    syncDrawerScrimsForViewport({ force: next === "collie" && !drawerShell().isAnyRightOpen() });
     $("#v-auto").hidden = next !== "auto";
     $("#v-devices").hidden = next !== "devices";
     $("#v-prefs").hidden = next !== "prefs";
@@ -1429,7 +1654,9 @@
       pendingOpenWorker = null;
       const wantThread = pendingOpenThread;
       pendingOpenThread = null;
-      const savedThread = !wantThread && wasExistingIdx ? threadByIdx.get(navCur) : null;
+      const wantEntry = pendingJumpEntry;
+      pendingJumpEntry = null;
+      const savedThread = !wantThread && !wantEntry && wasExistingIdx ? threadByIdx.get(navCur) : null;
       const superEl = $("#super-thread");
       const sc = superEl?.parentElement || null;
       const needRebuild = !superBodyKey || (canPatchSuperDom(superEl) && !superEl?.firstElementChild);
@@ -1451,10 +1678,10 @@
       if (canSkipSuperRender) {
         unreadAnchorApplied = true;
         if (preferUnreadAnchor) {
-          collieStickBottom = true;
+          ScrollController.stickBottom = true;
           scrollByRoute.delete("collie");
           if (typeof navCur === "number") scrollByIdx.delete(navCur);
-          activeCollieRestore = null;
+          ScrollController.clearRestore();
         }
         updateSuperJump();
         if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ entries: allEntries, allowDwellArm: true });
@@ -1464,7 +1691,8 @@
       } else {
         scrollByRoute.delete("collie");
         if (typeof navCur === "number") scrollByIdx.delete(navCur);
-        activeCollieRestore = null;
+        ScrollController.clearRestore();
+        skippedUnreadReturn = null;
         unreadAnchorApplied = false;
         sessionUnreadMarkerId = "";
         renderSuper({ force: needRebuild, unreadAnchor: true });
@@ -1488,13 +1716,19 @@
         openWorkerDrawer(wantWorker);
       } else if (wantThread?.rootId) {
         openThreadDrawer(wantThread.rootId, wantThread.focusId || "", wantThread.focusId || wantThread.rootId);
+      } else if (wantEntry) {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => { if (view === "collie") jumpToEntry(wantEntry); });
+        } else {
+          jumpToEntry(wantEntry);
+        }
       } else if (savedThread?.rootId) {
         openThreadDrawer(savedThread.rootId, "", savedThread.anchorId || savedThread.rootId, {
           restoreScrollTop: savedThread.scrollTop,
           immediate: true,
         });
       }
-      if (!narrow() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId) $("#super-input").focus({ preventScroll: true });
+      if (!narrow() && ($("#super-search")?.hidden ?? true) && !activeThreadRoot && !activeWorkerKey && !openInlineDecisionId && !wantEntry) $("#super-input").focus({ preventScroll: true });
     }
     if (!cachePreAuth) {
       if (next === "auto") openAuto(saved);

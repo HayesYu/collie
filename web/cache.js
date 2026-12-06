@@ -290,6 +290,8 @@
     if (w.created_by) out.created_by = String(w.created_by);
     if (w.created_at) out.created_at = w.created_at;
     if (w.ended) out.ended = true;
+    if (w.ended_at) out.ended_at = w.ended_at;
+    if (w.session) out.session = w.session;
     if (w.ask_silenced) out.ask_silenced = true;
     if (w.task) out.task = clipChars(w.task, 280);
     if (w.last_report) out.last_report = clipChars(w.last_report, 200);
@@ -399,10 +401,14 @@
     for (let i = 0; i < rawWorkers.length; i++) {
       const w = rawWorkers[i];
       if (!w || !w.name) continue;
-      if (w.ended) endedWorkers.push(w);
+      if (w.ended || w.status === "gone") endedWorkers.push(w);
       else activeWorkers.push(w);
     }
-    const keptWorkers = [...activeWorkers, ...endedWorkers.slice(-Math.max(0, MAX_WORKERS - activeWorkers.length))]
+    if (rawWorkers.length > MAX_WORKERS) {
+      const endTime = (w) => Date.parse(w.ended_at) || Math.max(Date.parse(w.report_at) || 0, Date.parse(w.created_at) || 0);
+      endedWorkers.sort((a, b) => endTime(b) - endTime(a));
+    }
+    const keptWorkers = [...activeWorkers, ...endedWorkers]
       .slice(0, MAX_WORKERS)
       .map(compactWorker)
       .filter(Boolean);

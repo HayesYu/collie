@@ -10,8 +10,11 @@
     }
     return out;
   }
-  let externalLoad = null;
-  function loadExternal() {
+  let externalLoad = null, _lastExtOkAt = 0;
+  function loadExternal(opts = {}) {
+    if (opts?.minIntervalMs > 0 && _lastExtOkAt > 0 && (Date.now() - _lastExtOkAt) < opts.minIntervalMs) {
+      return externalLoad || Promise.resolve();
+    }
     if (!externalLoad) {
       externalLoad = refreshExternal().finally(() => { externalLoad = null; });
     }
@@ -22,6 +25,7 @@
     let localChanged = false;
     try {
       const r = await api("/api/external", { etagKey: "external" });
+      _lastExtOkAt = Date.now();
       if (r && !r._notModified) {
         _localExt = Array.isArray(r.sessions) ? r.sessions : [];
         localChanged = true;
@@ -63,17 +67,29 @@
 
   // ───────────────────────────── ended sessions: read them, continue them
   let hist = [], _localHist = [], _lastHistSig = "", _lastHistRenderAt = 0;
-  let _histIndexCache = { ref: null, len: -1, byName: new Map(), routers: [] };
+  function ensureHistoryLoaded() {
+    if (!hist.length && !_lastHistSig && typeof loadHistory === "function") loadHistory();
+  }
+  let _histIndexCache = { ref: null, len: -1, byName: new Map(), bySession: new Map(), byId: new Map(), routers: [] };
+  const transcriptKey = (s) => JSON.stringify([s.hub || "", s.machine || "", normTranscriptKind(s.kind), s.session]);
   function getHistIndex() {
     const arr = hist || [];
     if (_histIndexCache.ref === arr && _histIndexCache.len === arr.length) return _histIndexCache;
     const byName = new Map();
+    const bySession = new Map();
+    const byId = new Map();
     const routers = [];
     for (let i = 0; i < arr.length; i++) {
       const h = arr[i];
       if (!h) continue;
       const endedMs = +new Date(h.ended) || 0;
       const item = { h, endedMs };
+      if (h.id) byId.set(h.id, h);
+      if (h.session) {
+        const sk = transcriptKey(h);
+        const prev = bySession.get(sk);
+        if (!prev || endedMs >= (+new Date(prev.ended) || 0)) bySession.set(sk, h);
+      }
       if (h.name === ROUTER) routers.push(item);
       if (h.name) {
         let list = byName.get(h.name);
@@ -81,11 +97,11 @@
         list.push(item);
       }
     }
-    _histIndexCache = { ref: arr, len: arr.length, byName, routers };
+    _histIndexCache = { ref: arr, len: arr.length, byName, bySession, byId, routers };
     return _histIndexCache;
   }
   // First ended session named `name` that ended at/after `at`.
-  const workerHist = (name, at) => {
+  const workerHist = (name, at, scope = null) => {
     if (!name) return null;
     const list = getHistIndex().byName.get(name);
     if (!list || !list.length) return null;
@@ -93,10 +109,15 @@
     let best = null, bestMs = Infinity;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
+      if (scope && ((item.h.hub || "") !== (scope.hub || "") || (item.h.machine || "") !== (scope.machine || ""))) continue;
       if (item.endedMs >= t && item.endedMs < bestMs) { best = item.h; bestMs = item.endedMs; }
     }
     return best;
   };
+  function archiveForWorker(w) {
+    if (!w) return null;
+    return w.session ? (getHistIndex().bySession.get(transcriptKey(w)) || null) : workerHist(w.name, w.created_at, w);
+  }
   // Ended Collie session closest to a legacy handover/dream line.
   const routerHist = (at) => {
     const t = +new Date(at);
@@ -109,8 +130,20 @@
     }
     return best;
   };
-  let _histFetchSeq = 0;
-  async function loadHistory() {
+  let _histFetchSeq = 0, historyLoad = null, _lastHistOkAt = 0;
+  function loadHistory(opts = {}) {
+    if (opts?.minIntervalMs > 0 && _lastHistOkAt > 0 && (Date.now() - _lastHistOkAt) < opts.minIntervalMs) {
+      return historyLoad || Promise.resolve();
+    }
+    if (opts?.force || !historyLoad) {
+      const req = refreshHistory().finally(() => {
+        if (historyLoad === req) historyLoad = null;
+      });
+      historyLoad = req;
+    }
+    return historyLoad;
+  }
+  async function refreshHistory() {
     if (document.hidden && hist.length) return;
     const mySeq = ++_histFetchSeq;
     let localChanged = false;
@@ -121,6 +154,7 @@
         _localHist = r.sessions;
         localChanged = true;
       }
+      _lastHistOkAt = Date.now();
     } catch { return; }
     if (!localChanged && !hubs.length && _lastHistSig) {
       if (mySeq !== _histFetchSeq) return;
@@ -143,7 +177,8 @@
       renderHist();
     }
     if (changed && view === "collie") renderSuper();
-    if (changed && activeWorkerKey && !wdPaneId) {
+    if (changed && superSearchOpen) window.__collieRefreshSearchResults?.();
+    if (changed && drawerShell().isWorkerOpen() && !drawerShell().workerPaneId) {
       syncWorkerDrawerMeta();
       const curCtx = resolveWorkerContext();
       const target = curCtx.transcriptTarget || curCtx.past;
@@ -183,7 +218,19 @@
     const h = hist.find((x) => x.id === hid);
     const on = h && histOnline(h);
     $("#x-name").textContent = h ? histName(h) : tx("ext.endedTitle", "已结束的会话");
-    $("#x-kind").textContent = h ? KIND_LABEL[h.kind] || h.kind : "";
+    const xKindEl = $("#x-kind");
+    if (xKindEl) {
+      if (h && h.kind) {
+        const hb = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", allowCatalogDefault: false, className: "eng-meta-sm" });
+        xKindEl.classList.add("is-eng-badge");
+        xKindEl.innerHTML = hb.html;
+        xKindEl.title = hb.tip || engineDisplayName(h.kind);
+      } else {
+        xKindEl.classList.remove("is-eng-badge");
+        xKindEl.textContent = "";
+        xKindEl.title = "";
+      }
+    }
     $("#x-tag").textContent = tx("st.ended", "已结束");
     $("#x-status").className = "status ended";
     $("#x-status").textContent = h ? tx("ext.endedAt", "结束于 {ago}", { ago: ago(h.ended) }) : "";
@@ -296,6 +343,7 @@
     ["等我", "blocked"], ["等我处理", "blocked"], ["待确认", "blocked"], ["blocked", "blocked"], ["status:blocked", "blocked"],
     ["进行中", "active"], ["在跑", "active"], ["active", "active"], ["running", "active"], ["status:active", "active"],
     ["已结束", "ended"], ["已完成", "ended"], ["ended", "ended"], ["done", "ended"], ["status:ended", "ended"],
+    ["已归档", "archived"], ["归档", "archived"], ["archived", "archived"], ["status:archived", "archived"],
   ]);
   function parseTaskStatusPrefix(raw) {
     const trimmed = String(raw || "").trim();
@@ -347,12 +395,15 @@
     const out = [];
     const livePaneIds = new Set();
     const liveWorkerNames = new Set();
+    const matchedHistIds = new Set();
 
     for (const a of agents) {
       if (!a || a.name === ROUTER) continue;
       if (a.pane_id) livePaneIds.add(a.pane_id);
       if (a.name) liveWorkerNames.add(a.name);
       const w = findWorkerForAgent(a);
+      const liveArch = w?.session ? archiveForWorker(w) : (a.session ? getHistIndex().bySession.get(transcriptKey(a)) : null);
+      if (liveArch?.id) matchedHistIds.add(liveArch.id);
       const isCollie = isCollieOwned(a) || !!(w && !w.ended);
       const effStatus = effectiveAgentStatus(a);
       const displayTitle = a.is_agent ? title(a) : (a.workspace_label || base(tilde(a.cwd)));
@@ -360,7 +411,8 @@
       const sum = a.is_agent ? agentTaskSummary(a, w, linked, entries) : { short: "", full: "" };
       const goal = w?.task ? extractGoalFromTask(w.task) : { goal: "", full: "" };
       const rawBrief = sum.full || sum.short || goal.full || goal.goal || (w?.note ? firstCleanThreadLine(w.note) : "") || (a.topic && a.topic !== a.name ? a.topic : "") || "";
-      const subFallback = [KIND_LABEL[a.kind] || a.kind || "", many && a.machine ? machineName(a.machine) : "", a.cwd ? base(tilde(a.cwd)) : ""].filter(Boolean).join(" · ");
+      const aBadge = renderEngineModelBadge({ kind: w?.kind || a.kind || "", run: resolveWorkerRunTuple(a, w, null), machine: a.machine ?? w?.machine ?? "", omitIcon: true });
+      const subFallback = [aBadge.text || aBadge.engineName || "", many && a.machine ? machineName(a.machine) : "", a.cwd ? base(tilde(a.cwd)) : ""].filter(Boolean).join(" · ");
       const briefText = rawBrief && rawBrief !== displayTitle ? rawBrief : "";
       const rawSearchBrief = [rawBrief, w?.task || "", w?.note || "", w?.last_report || "", a.topic || "", subFallback].filter(Boolean).join(" ");
       let stateBucket = "active";
@@ -372,7 +424,7 @@
         dotCls = "blocked";
         stateLabel = tx("search.taskStatusBlocked", "等我处理");
         isAttn = true;
-      } else if (effStatus === "error" || effStatus === "retrying") {
+      } else if (effStatus === "error") {
         stateBucket = "active";
         dotCls = "blocked";
         stateLabel = STATUS_LABEL[effStatus] || tx("search.taskStatusActive", "进行中");
@@ -408,25 +460,34 @@
 
     const seenEndedWorker = new Set();
     for (const w of workers) {
-      if (!w || !w.ended || w.name === ROUTER) continue;
+      if (!w || (!w.ended && w.status !== "gone") || w.name === ROUTER) continue;
       if (w.pane_id && livePaneIds.has(w.pane_id)) continue;
       if (w.name && liveWorkerNames.has(w.name)) continue;
       const wKey = `${w.name || ""}|${w.created_at || w.ended_at || ""}`;
       if (seenEndedWorker.has(wKey)) continue;
       seenEndedWorker.add(wKey);
-      const h = workerHist(w.name, w.created_at || w.ended_at || 0);
+      const h = archiveForWorker(w);
       const histId = h?.id || w.hist_id || "";
+      if (histId) matchedHistIds.add(histId);
       const displayTitle = workerLabelOf(w) || (h ? histName(h) : "") || w.name || "";
       const goal = w.task ? extractGoalFromTask(w.task) : { goal: "", full: "" };
       const briefText = goal.full || goal.goal || (w.note ? firstCleanThreadLine(w.note) : "") || (w.last_report ? firstCleanThreadLine(w.last_report) : "") || "";
-      const timeMs = parseCreatedMs(w.ended_at || h?.ended || w.updated_at || w.created_at);
+      const timeMs = parseCreatedMs(w.ended_at) || parseCreatedMs(h?.ended) || Math.max(parseCreatedMs(w.updated_at), parseCreatedMs(w.report_at), parseCreatedMs(w.created_at));
       const kind = w.kind || h?.kind || "agent";
       const machine = w.machine || h?.machine || "";
-      const subFallback = [KIND_LABEL[kind] || kind, many && machine ? machineName(machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
+      const wBadge = renderEngineModelBadge({ kind, run: resolveWorkerRunTuple(null, w, h), machine, omitIcon: true });
+      const subFallback = [wBadge.text || wBadge.engineName || "", many && machine ? machineName(machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
       const rawSearchBrief = [briefText, w.task || "", w.note || "", w.last_report || "", h?.title || "", subFallback].filter(Boolean).join(" ");
+      const stateLabel = w.status === "failed"
+        ? tx("st.execFailed", "执行失败")
+        : w.status === "error"
+          ? tx("st.error", "出错")
+          : tx("search.taskStatusEnded", "已结束");
       out.push({
         key: "w:" + wKey,
         source: "ended-worker",
+        isArchivedWorker: false,
+        isCollieEnded: true,
         isRecentEligible: true,
         displayTitle,
         matchSlug: w.name || "",
@@ -436,7 +497,7 @@
         stateBucket: "ended",
         dotCls: "ended",
         effStatus: "gone",
-        stateLabel: tx("search.taskStatusEnded", "已结束"),
+        stateLabel,
         isAttn: false,
         timeMs,
         kind,
@@ -482,11 +543,44 @@
     }
 
     for (const h of histList) {
-      if (!h || !h.id) continue;
-      if (isCollieHist(h) || (h.kind === "agy" && agyHistory.has(sessionKey(h)))) continue;
+      if (!h || !h.id || h.name === ROUTER) continue;
+      if (matchedHistIds.has(h.id)) continue;
+      if (isCollieHist(h)) {
+        const displayTitle = histName(h);
+        const timeMs = parseCreatedMs(h.ended);
+        const kind = h.kind || "agent";
+        const subText = [KIND_LABEL[kind] || kind, many && h.machine ? machineName(h.machine) : "", h.cwd ? base(tilde(h.cwd)) : ""].filter(Boolean).join(" · ");
+        const topic = cleanLabel(h.topic || "");
+        const briefText = topic || subText;
+        const rawSearchBrief = [topic, h.label || "", h.title || "", h.name || "", h.cwd || "", kind, KIND_LABEL[kind] || "", h.model || "", subText].filter(Boolean).join(" ");
+        out.push({
+          key: "aw:" + h.id,
+          source: "archived-worker",
+          isArchivedWorker: true,
+          isCollieEnded: true,
+          isRecentEligible: true,
+          displayTitle,
+          matchSlug: h.name || "",
+          briefText,
+          subText: topic ? `${topic} · ${subText}` : subText,
+          rawSearchBrief,
+          stateBucket: "ended",
+          dotCls: "archived",
+          effStatus: "gone",
+          stateLabel: tx("search.taskStatusArchived", "已归档"),
+          isAttn: false,
+          timeMs,
+          kind,
+          glyphHtml: engineGlyph(kind),
+          action: { kind: "worker", worker: h.name || "", paneId: "", histId: h.id, archiveOnly: true },
+        });
+        continue;
+      }
+      if (h.kind === "agy" && agyHistory.has(sessionKey(h))) continue;
       const displayTitle = histName(h);
       const timeMs = parseCreatedMs(h.ended);
-      const subText = [KIND_LABEL[h.kind] || h.kind, many && h.machine ? machineName(h.machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
+      const hBadge = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", omitIcon: true });
+      const subText = [hBadge.text || hBadge.engineName || "", many && h.machine ? machineName(h.machine) : "", timeMs ? ago(timeMs) : ""].filter(Boolean).join(" · ");
       const topic = cleanLabel(h.topic || "");
       const briefText = topic || subText;
       const rawSearchBrief = [topic, h.name || "", h.cwd || "", h.kind || "", subText].filter(Boolean).join(" ");
@@ -521,7 +615,11 @@
     const matched = [];
     for (const t of pool) {
       if (recentOnly && !t.isRecentEligible) continue;
-      if (statusFilter && t.stateBucket !== statusFilter) continue;
+      if (statusFilter === "archived") {
+        if (!t.isCollieEnded) continue;
+      } else if (statusFilter && t.stateBucket !== statusFilter) {
+        continue;
+      }
       const titleL = String(t.displayTitle || "").toLowerCase();
       const slugL = String(t.matchSlug || "").toLowerCase();
       const briefL = String(t.rawSearchBrief || "").toLowerCase();
@@ -555,14 +653,30 @@
   function searchTasksLocal(q) {
     return scoreAndFilterTasks(collectSearchableTasks(), q, { recentOnly: false });
   }
+  function collectArchivedWorkerTasks() {
+    return collectSearchableTasks()
+      .filter((t) => t.isCollieEnded)
+      .sort((a, b) => (b.timeMs || 0) - (a.timeMs || 0))
+      .map((t) => ({
+        ...t,
+        highlightQuery: "",
+        briefSnippet: snippetAroundTerms(t.briefText, "", 78),
+      }));
+  }
   let recentFindOpen = false;
   let recentFindQuery = "";
   let recentGroupOpen = store.get("recentGroupOpen", true) !== false;
   function syncRecentGroupOpen() {
     const toggleBtn = $("#recent-toggle");
     const listEl = $("#recent-list");
-    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(recentGroupOpen));
-    if (listEl) listEl.hidden = !(recentGroupOpen || recentFindOpen);
+    if (toggleBtn) {
+      const wantExp = String(recentGroupOpen);
+      if (toggleBtn.getAttribute("aria-expanded") !== wantExp) toggleBtn.setAttribute("aria-expanded", wantExp);
+    }
+    if (listEl) {
+      const wantHid = !(recentGroupOpen || recentFindOpen);
+      if (listEl.hidden !== wantHid) listEl.hidden = wantHid;
+    }
   }
   function setRecentGroupOpen(next, opts = {}) {
     const open = !!next;
@@ -583,13 +697,16 @@
     const addBtn = $("#recent-add-btn");
     const inlineEl = $("#recent-inline");
     if (!inlineEl) return;
-    if (titleEl) titleEl.hidden = recentFindOpen;
+    if (titleEl && titleEl.hidden !== recentFindOpen) titleEl.hidden = recentFindOpen;
     if (findBtn) {
-      findBtn.hidden = recentFindOpen || (!recentFindOpen && !!findBtn._emptyHidden);
-      findBtn.setAttribute("aria-expanded", String(recentFindOpen));
+      const wantFindHid = recentFindOpen || (!recentFindOpen && !!findBtn._emptyHidden);
+      if (findBtn.hidden !== wantFindHid) findBtn.hidden = wantFindHid;
+      const wantExp = String(recentFindOpen);
+      if (findBtn.getAttribute("aria-expanded") !== wantExp) findBtn.setAttribute("aria-expanded", wantExp);
     }
-    if (addBtn) addBtn.hidden = recentFindOpen;
-    inlineEl.hidden = !recentFindOpen;
+    if (addBtn && addBtn.hidden !== recentFindOpen) addBtn.hidden = recentFindOpen;
+    const wantInlineHid = !recentFindOpen;
+    if (inlineEl.hidden !== wantInlineHid) inlineEl.hidden = wantInlineHid;
   }
   function openRecentFind() {
     $("#recent-head")?.setAttribute?.("data-find-toggled", "1");
@@ -676,6 +793,37 @@
   const EXT_STATE_ZH = { working: "在干活", waiting: "在等后台任务", idle: "开着，在等你", blocked: "等电脑那边确认" };
   const EXT_STATE = new Proxy(EXT_STATE_ZH, { get(t, p) { return typeof p === "string" && Object.prototype.hasOwnProperty.call(t, p) ? tx("ext.st." + p, t[p]) : t[p]; } });
   const LIVE_BUSY_STATUS = new Set(["working", "waiting", "starting", "retrying"]);
+  const ERR_TAKEOVER_STATUS = new Set(["working", "starting", "waiting", "retrying", "blocked", "done"]);
+  // Maintain the minimal dominating set (<= 5 entries sorted by created desc) per
+  // normalized topic so hasNewerSameTopicTakeover answers any (name, pane_id, created)
+  // exclusion query in O(1) while staying equivalent to a full scan of sup.workers.
+  function addTopicTakeoverCandidate(bucket, cand) {
+    let pos = bucket.length;
+    while (pos > 0 && bucket[pos - 1].created < cand.created) pos--;
+    bucket.splice(pos, 0, cand);
+    const k0 = bucket[0];
+    let aAlive = !!k0.name, aName = k0.name, aPane = null;
+    let bAlive = !!k0.paneId, bPane = k0.paneId, bName = null;
+    let write = 1;
+    for (let i = 1; i < bucket.length && (aAlive || bAlive); i++) {
+      const c = bucket[i];
+      const aReaches = aAlive && c.name !== aName && (aPane === null || c.paneId !== aPane);
+      const bReaches = bAlive && c.paneId !== bPane && (bName === null || c.name !== bName);
+      if (!aReaches && !bReaches) continue;
+      bucket[write++] = c;
+      if (aAlive && c.name !== aName) {
+        if (!c.paneId) aAlive = false;
+        else if (aPane === null) aPane = c.paneId;
+        else if (aPane !== c.paneId) aAlive = false;
+      }
+      if (bAlive && c.paneId !== bPane) {
+        if (!c.name) bAlive = false;
+        else if (bName === null) bName = c.name;
+        else if (bName !== c.name) bAlive = false;
+      }
+    }
+    bucket.length = write;
+  }
   const LIVE_KEY_COLLATOR = typeof Intl !== "undefined" && Intl.Collator
     ? new Intl.Collator("en", { numeric: true })
     : null;
@@ -715,21 +863,31 @@
     const entries = allEntries || chatEntries();
     const wtMap = workerThreadMap || computeWorkerThreadMap(null, entries);
     const many = (state.machines || []).length > 1;
+    let herdSeen = null;
+    const getHerdSeen = () => (herdSeen || (herdSeen = readHerdSeenCache()));
     const extRow = (e) => {
       const open = e.live && e.status === "idle";
       const name = extName(e);
-      const where = [e.app || KIND_LABEL[e.kind] || e.kind, many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : ago(e.updated || e.started)].filter(Boolean).join(" · ");
+      const engName = engineDisplayName(e.kind);
+      const where = [e.app || engName, many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : ago(e.updated || e.started)].filter(Boolean).join(" · ");
       const dot = e.live ? `<span class="dot ${esc(e.status || "unknown")}" title="${esc(EXT_STATE[e.status] || tx("ext.st.running", "正在运行"))}"></span>` : "";
       return `<li><a class="item ${e.live ? "" : "ended"}" href="#/x/${encodeURIComponent(e.id)}" title="${esc(name)}">
-        <span class="glyph">${engineGlyph(e.kind)}</span>
+        <span class="glyph"${engName ? ` title="${esc(engName)}"` : ""}>${engineGlyph(e.kind)}</span>
         <span class="body"><div class="name">${esc(name)}</div><div class="sub">${esc(where)}</div></span>${dot}</a></li>`;
     };
     const histRow = (h) => {
       const name = histName(h);
-      const sub = [KIND_LABEL[h.kind] || h.kind, many ? machineName(h.machine) : "", ago(h.ended)].filter(Boolean).join(" · ");
-      return `<li><a class="item ended" href="#/h/${encodeURIComponent(h.id)}" title="${esc(name)}">
-        <span class="glyph">${engineGlyph(h.kind)}</span>
-        <span class="body"><div class="name">${esc(name)}</div><div class="sub">${esc(sub)}</div></span></a></li>`;
+      const hBadge = renderEngineModelBadge({ kind: h.kind, model: h.model, effort: h.effort, machine: h.machine || "", omitIcon: true, className: "eng-meta-sm" });
+      const tailParts = [many ? machineName(h.machine) : "", ago(h.ended)].filter(Boolean);
+      const subParts = [hBadge.text, ...tailParts].filter(Boolean);
+      const subText = subParts.join(" · ") || hBadge.engineName || "";
+      const subHtml = hBadge.html
+        ? `${hBadge.html}${tailParts.length ? `<span class="eng-sep" aria-hidden="true"> · </span>${esc(tailParts.join(" · "))}` : ""}`
+        : esc(subText);
+      const tip = [name, hBadge.tip, ...tailParts].filter(Boolean).join(" · ");
+      return `<li><a class="item ended" href="#/h/${encodeURIComponent(h.id)}" title="${esc(tip)}">
+        <span class="glyph"${hBadge.engineName ? ` title="${esc(hBadge.engineName)}"` : ""}>${engineGlyph(h.kind)}</span>
+        <span class="body"><div class="name">${esc(name)}</div><div class="sub"${hBadge.tip ? ` title="${esc(hBadge.tip)}"` : ""}>${subHtml}</div></span></a></li>`;
     };
 
     const { sessionKey, isCollieExternal, isCollieHist } = buildCollieSessionFilter();
@@ -739,27 +897,46 @@
       if (!a || a.name === ROUTER) return false;
       if (!(isCollieOwned(a) && a.name !== ROUTER)) return false;
       if (view === "pane" && current && a.pane_id === current) return false;
-      if (activeWorkerKey && (a.pane_id === wdPaneId || a.name === wdWorkerName)) return false;
-      return herdStateOf(a) === "read-done";
+      if (drawerShell().matchesWorker({ worker: a.name, paneId: a.pane_id })) return false;
+      return herdStateOf(a, getHerdSeen) === "read-done";
     };
-    // A worker whose last turn died on an API error has stopped for good: its
-    // pane sits idle while the red row would otherwise hang in 工作中 forever.
-    // It retires once a human has read it in the drawer, or once a newer worker
-    // on the same topic has taken over (running or already finished) — and then
-    // stays visible as a red row under 散养的 instead of being swallowed.
-    // "retrying" is NOT terminal, so it keeps its row.
-    const ERR_TAKEOVER_STATUS = new Set(["working", "starting", "waiting", "retrying", "blocked", "done"]);
+    // A worker whose retries exhausted or hit a terminal error needs human
+    // attention in 工作中 until a human has opened/read it in the drawer (and
+    // closed it) or a newer same-topic worker has taken over — after which it
+    // retires quietly into 散养的 so it stays reviewable without nagging.
+    // "retrying" is handled automatically and keeps a calm running row in 工作中.
     const errTopicKeyOf = (a) => normalizeTopicKey(findWorkerForAgent(a)?.topic || a?.topic || "");
+    let takeoverByTopic = null;
+    const getTakeoverByTopic = () => {
+      if (takeoverByTopic) return takeoverByTopic;
+      takeoverByTopic = new Map();
+      for (const w of (sup.workers || [])) {
+        if (!w || w.ended || w.name === ROUTER) continue;
+        const key = normalizeTopicKey(w.topic);
+        if (!key) continue;
+        if (!ERR_TAKEOVER_STATUS.has(workerStatus(w) || "")) continue;
+        const cand = {
+          created: parseCreatedMs(w.created_at) || 0,
+          name: w.name || "",
+          paneId: w.pane_id || "",
+        };
+        const bucket = takeoverByTopic.get(key);
+        if (!bucket) takeoverByTopic.set(key, [cand]);
+        else addTopicTakeoverCandidate(bucket, cand);
+      }
+      return takeoverByTopic;
+    };
     const hasNewerSameTopicTakeover = (a) => {
       const key = errTopicKeyOf(a);
       if (!key) return false;
+      const bucket = getTakeoverByTopic().get(key);
+      if (!bucket) return false;
       const mine = liveCreatedMs(a);
-      for (const w of (sup.workers || [])) {
-        if (!w || w.ended || w.name === ROUTER) continue;
-        if ((w.name && w.name === a.name) || (w.pane_id && w.pane_id === a.pane_id)) continue;
-        if (normalizeTopicKey(w.topic) !== key) continue;
-        if ((parseCreatedMs(w.created_at) || 0) <= mine) continue;
-        if (ERR_TAKEOVER_STATUS.has(workerStatus(w) || "")) return true;
+      for (let i = 0; i < bucket.length; i++) {
+        const w = bucket[i];
+        if (w.created <= mine) return false;
+        if ((w.name && w.name === a.name) || (w.paneId && w.paneId === a.pane_id)) continue;
+        return true;
       }
       return false;
     };
@@ -768,15 +945,30 @@
       if (!(isCollieOwned(a) && a.name !== ROUTER)) return false;
       if (effectiveAgentStatus(a) !== "error") return false;
       if (view === "pane" && current && a.pane_id === current) return false;
-      if (activeWorkerKey && (a.pane_id === wdPaneId || a.name === wdWorkerName)) return false;
-      if (herdSeenMap()[herdPaneKey(a)] === herdSigOf(a)) return true;
+      if (drawerShell().matchesWorker({ worker: a.name, paneId: a.pane_id })) return false;
+      if (getHerdSeen()[herdPaneKey(a)] === herdSigOf(a)) return true;
       return hasNewerSameTopicTakeover(a);
     };
-    const blockedPanes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked").sort(compareLiveSession);
-    const retiredErrPanes = state.agents.filter((a) => shouldRetireErrorWorker(a));
-    const panes = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) !== "blocked" && !shouldRetireReadDoneWorker(a) && !shouldRetireErrorWorker(a));
+    const blockedPanes = [];
+    const activeErrPanes = [];
+    const retiredErrPanes = [];
+    const panes = [];
+    for (const a of (state.agents || [])) {
+      if (!a || a.name === ROUTER) continue;
+      const st = effectiveAgentStatus(a);
+      if (st === "blocked") {
+        blockedPanes.push(a);
+      } else if (st === "error") {
+        if (shouldRetireErrorWorker(a)) retiredErrPanes.push(a);
+        else activeErrPanes.push(a);
+      } else if (!shouldRetireReadDoneWorker(a)) {
+        panes.push(a);
+      }
+    }
+    blockedPanes.sort(compareLiveSession);
+    activeErrPanes.sort(compareLiveSession);
     const live = [...panes, ...visibleExt.filter(going)].sort(compareLiveSession);
-    const totalLive = live.length + blockedPanes.length;
+    const totalLive = live.length + blockedPanes.length + activeErrPanes.length;
     const busy = live.filter((s) => LIVE_BUSY_STATUS.has(s.pane_id ? effectiveAgentStatus(s) : s.status)).length;
     const liveCountText = !totalLive
       ? ""
@@ -785,14 +977,14 @@
       : busy > 0
         ? tx("side.liveBusyRatio", "{busy}/{total} 在跑", { busy, total: totalLive })
           : `${totalLive}`;
-    setText($("#live-count"), liveCountText);
 
     const liveId = (s) => (s.pane_id ? s.pane_id : s.id);
+    let shouldOpenLiveGroup = false;
     if (liveRevealTarget) {
       const idx = live.findIndex((s) => liveId(s) === liveRevealTarget);
       if (idx >= 0) {
         if (!liveGroup.open) {
-          liveGroup.open = true;
+          shouldOpenLiveGroup = true;
           store.set("liveGroupOpen", true);
         }
         if (idx >= LIVE_N && !liveAll) {
@@ -809,11 +1001,12 @@
       if (activeItem) liveShown = [...liveShown, activeItem];
     }
     const streamItems = liveShown.map((s) => s.pane_id
-      ? itemSpec(s, wtMap, entries)
+      ? itemSpec(s, wtMap, entries, getHerdSeen)
       : (() => { const h = extRow(s); return { key: "x:" + s.id, sig: h, html: h }; })());
-    // Blocked rows stay pinned in full above the 8-row cap.
-    const blockedItems = blockedPanes.map((a) => itemSpec(a, wtMap, entries));
-    const liveItems = [...blockedItems, ...streamItems];
+    // Blocked & unread terminal-error rows stay pinned in full above the 8-row cap.
+    const blockedItems = blockedPanes.map((a) => itemSpec(a, wtMap, entries, getHerdSeen));
+    const activeErrItems = activeErrPanes.map((a) => itemSpec(a, wtMap, entries, getHerdSeen));
+    const liveItems = [...blockedItems, ...activeErrItems, ...streamItems];
     const liveRest = Math.max(0, live.length - liveShown.length);
     if (live.length > LIVE_N) {
       const moreHtml = `<li><button type="button" class="more-row" data-act="live-more" aria-expanded="${liveAll}">${esc(liveAll ? tx("common.collapse", "收起") : tx("side.liveMore", "展开其余 {n} 个", { n: liveRest }))}</button></li>`;
@@ -823,65 +1016,17 @@
       const emptyHtml = `<li class="empty-hint">${esc(tx("side.liveEmpty", "目前没有运行中的任务，直接和 Collie 说就好。"))}</li>`;
       liveItems.push({ key: "__live_empty__", sig: emptyHtml, html: emptyHtml });
     }
-    const recGrp = $("#recent-group"), grpB = gmSnap([recGrp, $("#shell-group")]), wasHid = !!recGrp?.hidden;
-    patchKeyedList($("#live-list"), liveItems, 2);
-    // Active pane settles straight into read-done on completion.
-    markActiveHerdSeen();
 
-    // Collapsed 54px Icon Rail: restrained vertical monogram + status dot strip for active agents (#t12760)
-    const railLiveEl = $("#rail-live");
-    const railSepEl = $("#rail-live-sep");
-    if (railLiveEl) {
-      const blockedAgents = state.agents.filter((a) => a.name !== ROUTER && effectiveAgentStatus(a) === "blocked");
-      const railItems = [...blockedAgents, ...live].sort(compareLiveSession).slice(0, 10);
-      if (railSepEl) railSepEl.hidden = railItems.length === 0;
-      const monoOf = (str) => {
-        const s = String(str || "").replace(/^[^A-Za-z0-9\u4e00-\u9fff]+/, "").trim();
-        const ch = Array.from(s)[0] || "•";
-        return /[a-z]/.test(ch) ? ch.toUpperCase() : ch;
-      };
-      const railSpecs = railItems.map((s) => {
-        if (s.pane_id) {
-          const lbl = title(s);
-          const isW = isCollieOwned(s) && s.name !== ROUTER;
-          const st = effectiveAgentStatus(s) || "idle";
-          const stTxt = STATUS_LABEL[st] || st;
-          const lastErr = (st === "error" || st === "retrying") ? effectiveAgentLastError(s) : "";
-          const todoTxt = st === "working" ? (formatSidebarTodo(s.todo)?.text || "") : "";
-          const tip = `${lbl}${s.name && lbl !== s.name ? ` (${s.name})` : ""} · ${stTxt}${todoTxt ? ` · ${todoTxt}` : ""}${lastErr ? `：${lastErr}` : ""}`;
-          const cls = `sr-agent${st === "blocked" ? " is-blocked" : st === "error" ? " is-error" : st === "retrying" ? " is-retrying" : ""}`;
-          const html = `<a class="${cls}" role="listitem" href="#/p/${encodeURIComponent(s.pane_id)}" data-rail-pane="${esc(s.pane_id)}"${isW ? ` data-rail-worker="${esc(s.name)}"` : ""} title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(st)}" aria-hidden="true"></span></a>`;
-          return { key: "rp:" + s.pane_id, sig: html, html };
-        }
-        const lbl = extName(s);
-        const st = s.status || "unknown";
-        const tip = `${lbl} · ${EXT_STATE[st] || tx("ext.st.running", "正在运行")}`;
-        const html = `<a class="sr-agent" role="listitem" href="#/x/${encodeURIComponent(s.id)}" title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(st)}" aria-hidden="true"></span></a>`;
-        return { key: "rx:" + s.id, sig: html, html };
-      });
-      patchKeyedList(railLiveEl, railSpecs, 1, $(".sr-mid"));
-    }
-
-    // Recent sessions newest first (excluding Collie's own).
-    const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
-    const recent = [
-      // Retired error workers stay reviewable here (red badge + last_error intact).
-      ...retiredErrPanes.map((a) => ({ id: "p:" + a.pane_id, t: liveCreatedMs(a) || 0, html: itemSpec(a, wtMap, entries).html })),
-      ...visibleExt.filter((e) => !going(e)).map((e) => ({ id: e.id, t: +new Date(e.updated || e.started) || 0, html: extRow(e) })),
-      ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ id: "h:" + h.id, t: +new Date(h.ended) || 0, html: histRow(h) })),
-    ].sort((x, y) => y.t - x.t);
-    syncRecentFindUI();
-    const recentCntEl = $("#recent-inline-cnt");
+    // Recent sessions newest first (excluding Collie's own): sort lightweight
+    // items first and only build HTML for the rows actually shown.
     const activeRecentQuery = recentFindOpen ? recentFindQuery.trim() : "";
     let recentSpecs;
+    let recentMatchCount = 0;
+    let recentTotalCount = 0;
     if (activeRecentQuery) {
       const pool = collectSearchableTasks(wtMap, entries);
       const matches = scoreAndFilterTasks(pool, activeRecentQuery, { recentOnly: true });
-      if (recentCntEl) {
-        recentCntEl.hidden = false;
-        recentCntEl.textContent = String(matches.length);
-      }
-      $("#recent-group").hidden = false;
+      recentMatchCount = matches.length;
       if (!matches.length) {
         const emptyHtml = `<li class="empty-hint">${esc(tx("side.recentFindEmpty", "没有匹配的任务"))}<button type="button" class="recent-empty-clear" data-act="recent-find-clear">${esc(tx("side.recentFindClear", "清空"))}</button></li>`;
         recentSpecs = [{ key: "__recent_find_empty__", sig: emptyHtml, html: emptyHtml }];
@@ -894,8 +1039,8 @@
           if (t.action.kind === "worker") {
             href = t.action.paneId
               ? `#/p/${encodeURIComponent(t.action.paneId)}`
-              : (t.action.histId ? `#/h/${encodeURIComponent(t.action.histId)}` : "#/collie");
-            attrs = ` data-side-worker="${esc(t.action.worker)}"${t.action.paneId ? ` data-pane-id="${esc(t.action.paneId)}"` : ""}${t.action.histId ? ` data-hist-id="${esc(t.action.histId)}"` : ""}`;
+              : (!t.action.archiveOnly && t.action.histId ? `#/h/${encodeURIComponent(t.action.histId)}` : "#/collie");
+            attrs = `${t.action.worker ? ` data-side-worker="${esc(t.action.worker)}"` : ""}${t.action.paneId ? ` data-pane-id="${esc(t.action.paneId)}"` : ""}${t.action.histId ? ` data-hist-id="${esc(t.action.histId)}"` : ""}${t.action.archiveOnly ? ' data-archive-only="1"' : ""}`;
           } else if (t.action.kind === "pane") {
             href = `#/p/${encodeURIComponent(t.action.paneId)}`;
           } else if (t.action.kind === "ext") {
@@ -906,7 +1051,7 @@
           const dotHtml = t.stateBucket === "blocked"
             ? `<span class="dot blocked" title="${esc(t.stateLabel)}" aria-hidden="true"></span>`
             : t.stateBucket === "active"
-              ? `<span class="dot ${esc(t.effStatus || "working")}" title="${esc(t.stateLabel)}" aria-hidden="true"></span>`
+              ? `<span class="dot ${esc(t.effStatus === "retrying" ? "working" : (t.effStatus || "working"))}" title="${esc(t.stateLabel)}" aria-hidden="true"></span>`
               : (t.liveExt ? `<span class="dot ${esc(t.extStatus || "idle")}" title="${esc(EXT_STATE[t.extStatus] || tx("ext.st.running", "正在运行"))}" aria-hidden="true"></span>` : "");
           const subRaw = t.briefSnippet || t.subText || "";
           const html = `<li><a class="${itemCls}" href="${href}"${attrs} title="${esc(t.displayTitle)}">
@@ -916,20 +1061,25 @@
         });
       }
     } else {
-      if (recentCntEl) {
-        recentCntEl.hidden = true;
-        recentCntEl.textContent = "";
-      }
+      const agyHistory = new Set(visibleExt.filter((e) => e.app === "Antigravity CLI").map(sessionKey).filter(Boolean));
+      const recent = [
+        // Retired error workers stay quietly reviewable here (neutral row + small red dot + full error in tooltip/drawer).
+        ...retiredErrPanes.map((a) => ({ kind: "pane", id: "p:" + a.pane_id, t: liveCreatedMs(a) || 0, raw: a })),
+        ...visibleExt.filter((e) => !going(e)).map((e) => ({ kind: "ext", id: e.id, t: +new Date(e.updated || e.started) || 0, raw: e })),
+        ...hist.filter((h) => !isCollieHist(h) && !(h.kind === "agy" && agyHistory.has(sessionKey(h)))).map((h) => ({ kind: "hist", id: "h:" + h.id, t: +new Date(h.ended) || 0, raw: h })),
+      ].sort((x, y) => y.t - x.t);
+      recentTotalCount = recent.length;
       let shown = extAll ? recent : recent.slice(0, RECENT_PLAN_A_N);
       const cur = view === "ext" && extCur && !shown.some((x) => x.id === extCur) && recent.find((x) => x.id === extCur);
       if (cur) shown = [...shown, cur];
-      const findBtn = $("#recent-find-btn");
-      if (findBtn) {
-        findBtn._emptyHidden = recent.length === 0;
-        findBtn.hidden = recentFindOpen || recent.length === 0;
-      }
-      $("#recent-group").hidden = false;
-      recentSpecs = shown.map((x) => ({ key: "rc:" + x.id, sig: x.html, html: x.html }));
+      recentSpecs = shown.map((x) => {
+        const html = x.kind === "pane"
+          ? itemSpec(x.raw, wtMap, entries).html
+          : x.kind === "ext"
+            ? extRow(x.raw)
+            : histRow(x.raw);
+        return { key: "rc:" + x.id, sig: html, html };
+      });
       const recentRest = Math.max(0, recent.length - RECENT_PLAN_A_N);
       if (recent.length > RECENT_PLAN_A_N) {
         const moreLabel = extAll
@@ -939,8 +1089,111 @@
         recentSpecs.push({ key: "__recent_more__", sig: moreHtml, html: moreHtml });
       }
     }
-    patchKeyedList($("#recent-list"), recentSpecs, 3);
-    const lf = $("#live-list")._kF, rf = $("#recent-list")._kF;
+
+    // Compute list signatures before writing DOM; only snapshot group layout
+    // when a real list change can produce a FLIP transition (eliminates forced
+    // synchronous reflow on unchanged 1s SSE ticks).
+    const liveBox = $("#live-list");
+    const recentBox = $("#recent-list");
+    const liveFullHtml = liveItems.map((it) => it.html).join("");
+    const recentFullHtml = recentSpecs.map((it) => it.html).join("");
+    const liveChanged = !!liveBox && liveBox._html !== liveFullHtml;
+    const recentChanged = !!recentBox && recentBox._html !== recentFullHtml;
+    const recGrp = $("#recent-group");
+    const wasHid = !!recGrp?.hidden;
+    const listKeysChanged = (box, specs) => {
+      const m = box?._keyedMap;
+      if (!(m instanceof Map)) return false;
+      if (m.size !== specs.length) return true;
+      for (let i = 0; i < specs.length; i++) if (!m.has(specs[i].key)) return true;
+      return false;
+    };
+    const liveWillFlip = liveChanged && !!liveBox._kR && !liveBox.hidden;
+    const recentStructWillFlip = recentChanged && !!recentBox._kR && (recentGroupOpen || recentFindOpen) && listKeysChanged(recentBox, recentSpecs);
+    if (shouldOpenLiveGroup) liveGroup.open = true;
+    const grpB = (liveWillFlip || wasHid)
+      ? gmSnap([recGrp, $("#shell-group")])
+      : recentStructWillFlip
+        ? gmSnap([$("#shell-group")])
+        : new Map();
+
+    // Patch #live-list before writing #live-count so patchKeyedList's internal
+    // gmSnap(nodeMap.values()) also runs before any DOM mutation in renderSessions.
+    if (liveChanged) {
+      patchKeyedList(liveBox, liveItems, 2);
+    } else if (liveBox) {
+      liveBox._kF = 0;
+      if (state.ok) liveBox._kR = 1;
+    }
+    setText($("#live-count"), liveCountText);
+    // Active pane settles straight into read-done on completion.
+    markActiveHerdSeen();
+
+    // Collapsed 54px Icon Rail: restrained vertical monogram + status dot strip for active agents (#t12760)
+    const railLiveEl = $("#rail-live");
+    const railSepEl = $("#rail-live-sep");
+    if (railLiveEl) {
+      const railItems = [...blockedPanes, ...activeErrPanes, ...live].sort(compareLiveSession).slice(0, 10);
+      const wantSepHid = railItems.length === 0;
+      if (railSepEl && railSepEl.hidden !== wantSepHid) railSepEl.hidden = wantSepHid;
+      const monoOf = (str) => {
+        const s = String(str || "").replace(/^[^A-Za-z0-9\u4e00-\u9fff]+/, "").trim();
+        const ch = Array.from(s)[0] || "•";
+        return /[a-z]/.test(ch) ? ch.toUpperCase() : ch;
+      };
+      const railSpecs = railItems.map((s) => {
+        if (s.pane_id) {
+          const lbl = title(s);
+          const isW = isCollieOwned(s) && s.name !== ROUTER;
+          const st = effectiveAgentStatus(s) || "idle";
+          const railSt = st === "retrying" ? "working" : st;
+          const stTxt = STATUS_LABEL[railSt] || railSt;
+          const lastErr = st === "error" ? effectiveAgentLastError(s) : "";
+          const todoTxt = (st === "working" || st === "retrying") ? (formatSidebarTodo(s.todo)?.text || "") : "";
+          const tip = `${lbl}${s.name && lbl !== s.name ? ` (${s.name})` : ""} · ${stTxt}${todoTxt ? ` · ${todoTxt}` : ""}${lastErr ? `：${lastErr}` : ""}`;
+          const cls = `sr-agent${railSt === "blocked" ? " is-blocked" : railSt === "error" ? " is-error" : ""}`;
+          const html = `<a class="${cls}" role="listitem" href="#/p/${encodeURIComponent(s.pane_id)}" data-rail-pane="${esc(s.pane_id)}"${isW ? ` data-rail-worker="${esc(s.name)}"` : ""} title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(railSt)}" aria-hidden="true"></span></a>`;
+          return { key: "rp:" + s.pane_id, sig: html, html };
+        }
+        const lbl = extName(s);
+        const st = s.status || "unknown";
+        const tip = `${lbl} · ${EXT_STATE[st] || tx("ext.st.running", "正在运行")}`;
+        const html = `<a class="sr-agent" role="listitem" href="#/x/${encodeURIComponent(s.id)}" title="${esc(tip)}" aria-label="${esc(tip)}"><span class="sr-mono" aria-hidden="true">${esc(monoOf(lbl))}</span><span class="sr-dot ${esc(st)}" aria-hidden="true"></span></a>`;
+        return { key: "rx:" + s.id, sig: html, html };
+      });
+      patchKeyedList(railLiveEl, railSpecs, 1, $(".sr-mid"));
+    }
+
+    const recentCntEl = $("#recent-inline-cnt");
+    if (activeRecentQuery) {
+      syncRecentFindUI();
+      if (recentCntEl) {
+        if (recentCntEl.hidden) recentCntEl.hidden = false;
+        setText(recentCntEl, String(recentMatchCount));
+      }
+      if (recGrp && recGrp.hidden !== false) recGrp.hidden = false;
+    } else {
+      const findBtn = $("#recent-find-btn");
+      if (findBtn) findBtn._emptyHidden = recentTotalCount === 0;
+      syncRecentFindUI();
+      if (recentCntEl) {
+        if (!recentCntEl.hidden) recentCntEl.hidden = true;
+        setText(recentCntEl, "");
+      }
+      if (findBtn) {
+        const wantFindHid = recentFindOpen || recentTotalCount === 0;
+        if (findBtn.hidden !== wantFindHid) findBtn.hidden = wantFindHid;
+      }
+      if (recGrp && recGrp.hidden !== false) recGrp.hidden = false;
+    }
+
+    if (recentChanged) {
+      patchKeyedList(recentBox, recentSpecs, 3);
+    } else if (recentBox) {
+      recentBox._kF = 0;
+      if (recentSpecs.some((it) => it.key?.[0] !== "_")) recentBox._kR = 1;
+    }
+    const lf = liveBox?._kF, rf = recentBox?._kF;
     if (lf || rf || (grpB.size && wasHid !== !!recGrp?.hidden)) {
       const fl = [...grpB, ...(lf || [])];
       if (rf) for (const [e, t] of rf) fl.push([e, t, recGrp]);
@@ -1049,7 +1302,13 @@
       return;
     }
     $("#x-name").textContent = extName(e);
-    $("#x-kind").textContent = KIND_LABEL[e.kind] || e.kind;
+    const xKindEl = $("#x-kind");
+    if (xKindEl) {
+      const eb = renderEngineModelBadge({ kind: e.kind, model: e.model, effort: e.effort, machine: e.machine || "", allowCatalogDefault: false, className: "eng-meta-sm" });
+      xKindEl.classList.add("is-eng-badge");
+      xKindEl.innerHTML = eb.html;
+      xKindEl.title = eb.tip || engineDisplayName(e.kind);
+    }
     $("#x-status").textContent = gone ? tx("st.gone", "已退出") : tx("ext.runningApp", "正在运行 · {app}", { app: e.app || tx("ext.otherTerm", "另一个终端") });
     $("#x-status").className = "status " + (gone ? "ended" : "unknown");
     $("#x-cwd").textContent = (e.machine ? machineName(e.machine) + " · " : "") + tilde(e.cwd);
@@ -1119,10 +1378,15 @@
   const handleSideWorkerClick = (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
     if (ev.target.closest(".item-th-btn, .item-close-btn")) return;
-    const item = ev.target.closest("a.item[data-side-worker]");
+    const item = ev.target.closest("a.item[data-side-worker]") || ev.target.closest("a.item[data-archive-only]");
     if (!item) return;
     ev.preventDefault();
-    openWorkerFromAnywhere({ worker: item.dataset.sideWorker, paneId: item.dataset.paneId || "", histId: item.dataset.histId || "" });
+    openWorkerFromAnywhere({
+      worker: item.dataset.sideWorker || "",
+      paneId: item.dataset.paneId || "",
+      histId: item.dataset.histId || "",
+      archiveOnly: item.dataset.archiveOnly === "1",
+    });
     // Opening the worker drawer counts as viewing the pane: settle its herd cue while keeping it highlighted until closed.
     if (item.dataset.paneId) {
       markHerdSeenForPane(item.dataset.paneId);
@@ -1166,13 +1430,13 @@
   $("#recent-add-btn")?.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (sideOverlayOpen) setSideOverlayOpen(false);
+    drawerShell().closeSidebarOverlay();
     openLauncher({ mode: "agent" });
   });
   $("#shell-add-btn")?.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (sideOverlayOpen) setSideOverlayOpen(false);
+    drawerShell().closeSidebarOverlay();
     openLauncher({ mode: "shell" });
   });
   $("#rail-peers")?.addEventListener("click", () => openPeerModal("auto"));

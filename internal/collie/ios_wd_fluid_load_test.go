@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebIOSWorkerDrawerFluidLoadAndFollowupContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -170,6 +167,8 @@ function createEnv(opts = {}) {
       getBoundingClientRect: () => _rect || { top: 0, left: 0, right: 390, bottom: 700, width: 390, height: 700 },
     };
     el.classList = makeClassList(el);
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -491,9 +490,7 @@ function createEnv(opts = {}) {
 
 console.log("ALL_IOS_WD_FLUID_LOAD_AND_FOLLOWUP_CONTRACTS_OK");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("iOS worker drawer fluid load & followup contract test failed: %v\n%s", err, out)
 	}
 }

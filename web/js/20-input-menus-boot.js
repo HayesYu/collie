@@ -1589,13 +1589,10 @@
       }
       renderSide();
       if (managedWorker && view === "collie") renderSuper();
-      const drawerMatches = !!activeWorkerKey && (
-        (workerName && (activeWorkerKey === workerName || wdWorkerName === workerName)) ||
-        (targetPaneId && (activeWorkerKey === targetPaneId || wdPaneId === targetPaneId)) ||
-        (wsId && wdPaneId && !find(wdPaneId))
-      );
+      const drawerMatches = DrawerShell.matchesWorker({ worker: workerName, paneId: targetPaneId, wsId });
       if (drawerMatches) {
         closeWdMoreMenu({ immediate: true });
+        closeWdTopicMenu({ immediate: true });
         closeWorkerDrawer();
       }
       const detailMatches = view === "pane" && current && (
@@ -1841,7 +1838,10 @@
     const list = info.models || [];
     const def = defaultModelName(info);
     mSel.innerHTML = `<option value="" data-short="${esc(def ? tx("collie.defaultModelShort", "默认 · {name}", { name: def }) : tx("common.defaultModel", "默认模型"))}" data-sub="${esc(def ? tx("collie.nowModel", "现在是 {name}", { name: def }) : tx("collie.agentOwnSettingShort", "agent 自己的设置"))}">${esc(def ? tx("collie.defaultWithVal", "默认（{val}）", { val: def }) : tx("common.default", "默认"))}</option>` +
-      list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(m.label && m.label !== m.id ? m.id : "")}">${esc(m.label || m.id)}</option>`).join("");
+      list.map((m) => {
+        const disp = friendlyCatalogModelName(m) || m.id;
+        return `<option value="${esc(m.id)}" data-sub="${esc(disp && disp !== m.id ? m.id : "")}">${esc(disp)}</option>`;
+      }).join("");
     mSel.value = same && list.some((m) => m.id === keep.model) ? keep.model : "";
     fillLaunchEfforts(info, same ? keep.effort : "");
     syncPick(mSel);
@@ -2709,7 +2709,13 @@
     if (wideDismissGuard && kt > lastKT) {
       kt = lastKT;
     }
-    const ki = (!isN && !zoomed) ? Math.max(0, appH - visH - kt) : 0;
+    let ki = (!isN && !zoomed) ? Math.max(0, appH - visH - kt) : 0;
+    // iPadOS wide PWA: appH (layout viewport) can recover before visualViewport.height
+    // does when the keyboard dismisses. visH is held at lastVHNum above, so the raw
+    // inset would spike by the whole desync distance and squeeze #v-collie to half
+    // screen for a frame or two. The inset may recover downward during the guard
+    // window, but must never grow back up until the guard ends or focus returns.
+    if (wideDismissGuard && lastKI >= 0 && ki > lastKI) ki = lastKI;
     if (isN && !zoomed && !anyEditable && lastBlurAt > 0 && fh - nextVHNum > 40 && lastVHNum > 0 && visH < lastVHNum) {
       visH = Math.min(fh, lastVHNum);
     }
@@ -2930,12 +2936,14 @@
     if (!isKeyboardEditableEl(t)) return;
     lastBlurAt = 0;
     staleVVUntilNextFocus = false;
+    const hadWideDismissGuard = !narrow() && !!kbBlurResetTimer;
     cancelKbBlurWatchdogs();
     cancelUnfocusedViewportHeal();
     cancelMobileReturnHealTimers();
     if (activeJump && t.id !== "super-search-input") {
       cancelActiveJump();
     }
+    if (hadWideDismissGuard) scheduleSetVH();
     if (!isKbFlipActive()) return;
     if (kbFlipDir > 0 || t !== kbFlipFocusedEl) clearKbFlip({ flushVH: true });
   }, true);
@@ -3160,7 +3168,8 @@
     if (hasAuthParam) {
       const isAccountSwitch = !!(code || (t && t.trim() !== authBackup.get()));
       if (isAccountSwitch) clearSnapCache();
-      try { if (code) await pair(code); else await login(t); }
+      let authRedirect = "";
+      try { authRedirect = (code ? await pair(code) : await login(t)) || ""; }
       catch (err) {
         if (code) {
           loginPairFailed = true;
@@ -3170,6 +3179,7 @@
       q.delete("t"); q.delete("pair");
       const rest = q.toString();
       history.replaceState(history.state, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
+      if (maybeRedirectToDefaultPlugin(authRedirect)) return;
     }
 
     try { await api("/api/session"); } catch (err) {
@@ -3359,6 +3369,7 @@
     try { syncThreadComposerHint(); } catch {}
     try { renderNotebook(); } catch {}
     try { syncDrawerBackButtons(); } catch {}
+    if (activeWorkerKey) try { syncWorkerDrawerMeta({ skipThreadRedraw: true }); } catch {}
     try { window.__collieQuota?.onLangChange?.(); } catch {}
     try { $$("select").forEach((s) => syncPick(s)); } catch {}
     if (view === "prefs") {

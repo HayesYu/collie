@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,9 +20,7 @@ import (
 //     without timer noise, with queued count surfaced in tooltip), and zh/en
 //     runtime parity.
 func TestAutoNavQueueInPlaceContract(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	readRepo := func(rel string) string {
 		b, err := readWebBundleFile(filepath.Join(root, rel))
@@ -156,6 +153,8 @@ function makeEl(id) {
     append() {}, remove() {}, after() {}, focus() {}, click() { this.dispatch("click"); }, scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 34, left: 0, right: 260, width: 260, height: 34 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -208,7 +207,7 @@ const ctx = {
 ctx.window = ctx;
 ctx.globalThis = ctx;
 vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
-const expose = "  globalThis.__T = { setState: (s) => { state = s; }, setSup: (s) => { sup = normSup(s); }, setExt: (e) => { ext = e; }, setHist: (h) => { hist = h || []; }, renderSide, formatAutoNavSub };\n})();";
+const expose = "  globalThis.__T = { setState: (s) => { state = s; }, setSup: (s) => { sup = normSup(s); }, setExt: (e) => { ext = e; }, setHist: (h) => { hist = h || []; }, getAutoTab: () => autoTab, setAutoTab: (t) => { autoTab = t; }, renderSide, formatAutoNavSub };\n})();";
 vm.runInNewContext(appSrc.replace(marker, expose), ctx, { filename: "web/app.js" });
 const T = ctx.__T;
 
@@ -415,9 +414,23 @@ assert.equal(navIntErr.textContent, "");
 assert.equal(navAutoPills.hidden, true);
 assert.equal(railDot.hidden, true);
 assert.equal(navAuto.title, "自动化 · 已连通 2 项 · 4 个定时");
+T.setAutoTab("timers");
 storage.set("collie.autoTab", JSON.stringify("timers"));
 navAuto.click();
+assert.equal(T.getAutoTab(), "timers", "healthy click must keep timers tab");
 assert.equal(JSON.parse(storage.get("collie.autoTab")), "timers", "healthy click must not hijack autoTab to integrations");
+T.setAutoTab("inbox");
+storage.set("collie.autoTab", JSON.stringify("inbox"));
+navAuto.click();
+assert.equal(T.getAutoTab(), "inbox", "healthy click must preserve inbox tab");
+assert.equal(JSON.parse(storage.get("collie.autoTab")), "inbox", "healthy click must not reset inbox autoTab in localStorage");
+for (const legacyTab of ["settings", "removed-tab"]) {
+  T.setAutoTab(legacyTab);
+  storage.set("collie.autoTab", JSON.stringify(legacyTab));
+  navAuto.click();
+  assert.equal(T.getAutoTab(), "memory", "healthy click must reset removed tab " + legacyTab + " back to memory");
+  assert.equal(JSON.parse(storage.get("collie.autoTab")), "memory", "removed tab " + legacyTab + " resets localStorage autoTab to memory");
+}
 
 // 4) Negative / missing queued treated as 0 (quiet blank + hover tooltip)
 assert.deepEqual(
@@ -509,9 +522,7 @@ assert.equal(navAuto.title, "Automation · Manage memory, timers & integrations"
 
 console.log("OK: auto nav quiet-by-default & actionable states contract (zh/en, 4 states, empty container collapsed) passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("auto nav queue VM contract failed: %v\n%s", err, string(out))
 	}

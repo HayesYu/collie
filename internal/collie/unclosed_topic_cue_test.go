@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -304,9 +303,7 @@ func TestCrossTopicSmartPendingNeverFalselyDismisses(t *testing.T) {
 
 func TestWebUnclosedTopicCueContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -784,8 +781,7 @@ async function runSuite(label, appSrc) {
 })().catch((err) => { console.error(err); process.exit(1); });
 `
 
-	cmd := exec.Command("node", "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("node unclosed topic cue contract test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

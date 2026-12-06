@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -184,9 +183,7 @@ func TestSuperIntegrationsHookBaseURL(t *testing.T) {
 //     location.origin.
 func TestHookBaseURLFrontendContract(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	root := filepath.Join("..", "..")
 	webApp, err := readWebBundleFile(filepath.Join(root, "web", "app.js"))
@@ -230,7 +227,7 @@ function makeClassList() {
 function makeEl(id) {
   const attrs = new Map();
   const listeners = new Map();
-  return {
+  const el = {
     id, tagName: "DIV", value: "", textContent: "", innerHTML: "",
     hidden: false, disabled: false, checked: false, className: "", title: "",
     style: { setProperty() {}, removeProperty() {} },
@@ -253,6 +250,12 @@ function makeEl(id) {
     append() {}, remove() {}, after() {}, focus() {}, click() {}, scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 260, width: 260, height: 40 }; },
   };
+  Object.defineProperties(el, {
+    parentNode: { value: null, writable: true, enumerable: false, configurable: true },
+    parentElement: { value: null, writable: true, enumerable: false, configurable: true },
+    [Symbol.for("nodejs.util.inspect.custom")]: { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true },
+  });
+  return el;
 }
 
 const storage = new Map();
@@ -374,9 +377,7 @@ async function clickCopyAI(payload) {
 });
 `
 
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("node frontend contract failed: %v\n%s", err, string(out))
 	}

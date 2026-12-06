@@ -1220,8 +1220,8 @@ func (s *Server) collieDataDir() string {
 		if s.dataDir != "" {
 			return s.dataDir
 		}
-		if s.sup != nil && s.sup.dir != "" {
-			return s.sup.dir
+		if dir := s.sup.dataDir(); dir != "" {
+			return dir
 		}
 		if s.home != "" {
 			if env := strings.TrimSpace(os.Getenv("COLLIE_HOME")); env != "" {
@@ -1270,23 +1270,10 @@ func (s *Server) effectiveEngineOverride(canonKind string) (ov EngineLaunchOverr
 	if canon, found := kinds[canonKind]; found {
 		canonKind = canon
 	}
-	if s != nil && s.sup != nil {
-		s.sup.mu.Lock()
-		if raw, exists := s.sup.st.Settings.EngineOverrides[canonKind]; exists && strings.TrimSpace(raw.Command) != "" {
-			ov = EngineLaunchOverride{
-				Command:           raw.Command,
-				Args:              slices.Clone(raw.Args),
-				Env:               cloneStringMap(raw.Env),
-				DetectAs:          raw.DetectAs,
-				QuotaKind:         raw.QuotaKind,
-				ContextWindow:     raw.ContextWindow,
-				AutoCompactWindow: raw.AutoCompactWindow,
-				CacheTTL:          raw.CacheTTL,
-			}
-			s.sup.mu.Unlock()
+	if s != nil {
+		if ov, found := s.sup.engineOverride(canonKind); found {
 			return ov, "settings", true
 		}
-		s.sup.mu.Unlock()
 	}
 	if p := s.localBuiltinOverridePlugin(canonKind); p != nil {
 		return p.toLaunchOverride(), "file", true
@@ -1467,6 +1454,9 @@ func (s *Server) launchRemoteNodeAgent(ctx context.Context, machine, kind, name,
 	wsID = join(out.WorkspaceID, machine)
 	if paneID != "" && name != "" && s.herdr != nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted) {
 		s.herdr.Remember(paneID, name)
+	}
+	if paneID != "" || wsID != "" {
+		notifyWorkspaceCreated(ctx, paneID, wsID)
 	}
 	if resp.StatusCode == http.StatusAccepted {
 		return paneID, wsID, &HerdrError{Code: "agent_not_ready", Message: orStr(out.Warning, kind+" blocked on startup")}

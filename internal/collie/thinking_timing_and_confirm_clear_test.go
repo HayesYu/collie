@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -503,9 +502,7 @@ func TestRouterStandaloneBackgroundOverwriteAndBridging(t *testing.T) {
 
 func TestThinkingTimingAndConfirmClearJS(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -675,6 +672,8 @@ async function runSuite(label, appSrc) {
       scrollTo(o) { if (o && typeof o.top === "number") el.scrollTop = o.top; },
     };
     el.classList = makeClassList(el);
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -1103,7 +1102,7 @@ async function runSuite(label, appSrc) {
   assert.ok(getEl("#nav-collie-sub").textContent.includes("Background"), label + ": EN #nav-collie-sub shows neutral background label");
   sandbox.CollieI18n.setLang("zh");
 
-  // ── Scenario F: Option click (pick: true) & consecutive rapid sends keep 0ms continuous handoff ──
+  // ── Scenario F: Option click (pick: true) mounts #super-working on the same frame with CSS data-enter-delay="pick" (zero 50px bounce); consecutive rapid sends keep 0ms continuous handoff ──
   const optEntry = { id: "e210", role: "collie", text: "请选择方案：", options: ["方案 A", "方案 B"], at: new Date(fakeNow + 200).toISOString() };
   const entriesWithOpt = [...entriesTrailingUser, optEntry];
   T.setSup({ router: { alive: true, status: "idle" }, entries: entriesWithOpt, workers: [], pending: [], pinned: [] });
@@ -1117,21 +1116,48 @@ async function runSuite(label, appSrc) {
     }),
   };
   const pickP = T.sendSuper("方案 A", { entry: "e210", who: "Collie", text: "请选择方案：" }, false, "cid-pick-1", { pick: true });
-  assert.equal(wkEl.hidden, false, label + ": option click mounts #super-working at 0ms");
-  assert.equal(wkEl.textContent, "已收到，马上看…", label + ": option click shows received copy immediately");
+  assert.equal(wkEl.hidden, false, label + ": option click mounts #super-working on the same frame to reserve layout height without secondary bounce");
+  assert.equal(wkEl.textContent, "已收到，马上看…", label + ": option click shows received copy immediately in layout");
+  assert.equal(wkEl.dataset.entering, "1", label + ": option click arms entrance attribute on #super-working");
+  assert.equal(wkEl.dataset.enterDelay, "pick", label + ": option click marks data-enter-delay=pick for 140ms CSS visual stagger");
+  assert.ok(activeTimers(680).length >= 1, label + ": option click arms 680ms (140ms delay + 540ms enter) cleanup timer");
   resolvePick();
   await pickP;
-  // Intermediate SSE before queued_chat flips true still has e210 in entries -> isPick guard must NOT drop #super-working!
+  // Intermediate SSE before queued_chat flips true still has e210 in entries -> isPick guard must NOT drop #super-working or strip enterDelay early!
   T.applyLiveSuper({ router: { alive: true, status: "idle", queued_chat: false }, entries: entriesWithOpt, workers: [], pending: [], pinned: [] });
   assert.equal(wkEl.hidden, false, label + ": option click survives intermediate SSE referencing existing option entry");
+  assert.equal(wkEl.dataset.enterDelay, "pick", label + ": intermediate SSE preserves data-enter-delay=pick during CSS fade-in window");
   T.applyLiveSuper({ router: { alive: true, status: "idle", queued_chat: true }, entries: entriesWithOpt, workers: [], pending: [], pinned: [] });
   assert.equal(wkEl.hidden, false, label + ": option click hands off seamlessly to server queued_chat");
+  assert.equal(wkEl.dataset.enterDelay, "pick", label + ": queued_chat SSE preserves in-flight data-enter-delay=pick");
+  advanceMs(680);
+  assert.equal(wkEl.dataset.entering, undefined, label + ": 680ms enter timer strips data-entering");
+  assert.equal(wkEl.dataset.enterDelay, undefined, label + ": 680ms enter timer strips data-enter-delay");
   T.applyLiveSuper({ router: { alive: true, status: "working", turn_kind: "chat", queued_chat: false }, entries: entriesWithOpt, workers: [], pending: [], pinned: [] });
   advanceMs(180);
   assert.ok(zhQuips.has(wkEl.textContent), label + ": option click promotes to playful thinking copy");
   const entriesAfterPick = [...entriesWithOpt, { id: "e211", role: "collie", text: "好的，执行方案 A。", at: new Date(fakeNow + 300).toISOString() }];
   T.applyLiveSuper({ router: { alive: true, status: "working", replied: true, queued_chat: false }, entries: entriesAfterPick, workers: [], pending: [], pinned: [] });
   assert.equal(wkEl.hidden, true, label + ": option click hides immediately on Collie reply");
+  assert.equal(wkEl.dataset.enterDelay, undefined, label + ": hiding clears data-enter-delay");
+
+  // Fast SSE queued_chat=true arriving during CSS pick delay keeps #super-working mounted steadily and clears delay cleanly on reply.
+  const optEntry2 = { id: "e212", role: "collie", text: "第二个确认：", options: ["继续", "暂停"], at: new Date(fakeNow + 320).toISOString() };
+  const entriesWithOpt2 = [...entriesAfterPick, optEntry2];
+  T.setSup({ router: { alive: true, status: "idle" }, entries: entriesWithOpt2, workers: [], pending: [], pinned: [] });
+  T.renderSuper({ immediate: true });
+  await T.sendSuper("继续", { entry: "e212", who: "Collie", text: "第二个确认：" }, false, "cid-pick-2", { pick: true });
+  assert.equal(wkEl.hidden, false, label + ": second option click mounts #super-working on same frame");
+  assert.equal(wkEl.dataset.enterDelay, "pick", label + ": second option click marks data-enter-delay=pick");
+  advanceMs(40);
+  T.applyLiveSuper({ router: { alive: true, status: "idle", queued_chat: true }, entries: entriesWithOpt2, workers: [], pending: [], pinned: [] });
+  assert.equal(wkEl.hidden, false, label + ": early queued_chat SSE keeps #super-working steadily mounted");
+  assert.equal(wkEl.textContent, "已收到，马上看…", label + ": same-frame handoff keeps received copy");
+  assert.equal(wkEl.dataset.enterDelay, "pick", label + ": early queued_chat SSE keeps CSS visual stagger intact");
+  const entriesAfterPick2 = [...entriesWithOpt2, { id: "e213", role: "collie", text: "收到，继续推进。", at: new Date(fakeNow + 520).toISOString() }];
+  T.applyLiveSuper({ router: { alive: true, status: "idle", queued_chat: false }, entries: entriesAfterPick2, workers: [], pending: [], pinned: [] });
+  assert.equal(wkEl.hidden, true, label + ": hides cleanly on second pick reply");
+  assert.equal(wkEl.dataset.enterDelay, undefined, label + ": second pick reply clears data-enter-delay immediately");
 
   // Consecutive rapid sends (U1 + U2 while idle) keep 0ms continuity across first POST ack and SSE.
   T.setSup({ router: { alive: true, status: "idle" }, entries: entriesAfterPick, workers: [], pending: [], pinned: [] });
@@ -1176,9 +1202,7 @@ async function runSuite(label, appSrc) {
   console.log("ALL THINKING TIMING & CONFIRM CLEAR JS TESTS PASSED");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("thinking timing & confirm clear JS test failed: %v\n%s", err, string(out))
 	}

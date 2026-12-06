@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebMobileNotesClipAndTextSizeAdjustContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const assert = require("assert");
@@ -127,9 +124,7 @@ for (const [name, src] of [
 
 console.log("ALL_MOBILE_NOTES_CLIP_CONTRACTS_OK");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("mobile notes clip contract test failed: %v\n%s", err, out)
 	}

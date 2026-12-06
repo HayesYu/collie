@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -546,4 +547,407 @@ func TestClaudePastedContentMessages(t *testing.T) {
 	if len(msgs) != 5 || msgs[1].Kind != "assistant" || msgs[1].Text != "收到任务，开始修复。" {
 		t.Fatalf("full message order = %+v, want user(brief), assistant, user(follow), user(block), user(block-queued)", msgs)
 	}
+}
+
+func TestChunkHasPlanMarkerCaseInsensitiveAndZeroAlloc(t *testing.T) {
+	// Not parallel: verifies zero allocations with testing.AllocsPerRun.
+	cases := []struct {
+		name string
+		in   []byte
+		want bool
+	}{
+		{name: "nil", in: nil, want: false},
+		{name: "empty", in: []byte{}, want: false},
+		{name: "shorter_than_min_marker", in: []byte("todowrit"), want: false},
+		{name: "update_steps_lower", in: []byte(`{"name":"update_steps"}`), want: true},
+		{name: "update_steps_upper", in: []byte(`{"name":"UPDATE_STEPS"}`), want: true},
+		{name: "update_steps_mixed", in: []byte(`prefix UpDaTe_StEpS`), want: true},
+		{name: "todowrite_camel", in: []byte(`{"name":"TodoWrite"}`), want: true},
+		{name: "todowrite_upper_at_end", in: []byte(`xxxTODOWRITE`), want: true},
+		{name: "todo_write_mixed", in: []byte(`ToDo_WrItE`), want: true},
+		{name: "update_plan_mixed_at_end", in: []byte(`abcUpdate_Plan`), want: true},
+		{name: "false_prefix_before_hit_u", in: []byte(`uupdate_steps`), want: true},
+		{name: "false_prefix_before_hit_t", in: []byte(`ttodowrite`), want: true},
+		{name: "update_followed_by_todowrite", in: []byte(`update_todowrite`), want: true},
+		{name: "utf8_surrounding_hit", in: []byte("步骤记录：TodoWrite完成"), want: true},
+		{name: "near_miss_update_step", in: []byte(`{"name":"update_step"}`), want: false},
+		{name: "near_miss_update_pla", in: []byte(`{"name":"update_pla"}`), want: false},
+		{name: "near_miss_todo_double_underscore", in: []byte(`{"name":"todo__write"}`), want: false},
+		{name: "near_miss_del_not_underscore_update", in: []byte("update\x7fsteps"), want: false},
+		{name: "near_miss_del_not_underscore_todo", in: []byte("todo\x7fwrite"), want: false},
+		{name: "plain_json_miss", in: []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"running tests and updating code"}]}}`), want: false},
+	}
+
+	for _, tc := range cases {
+		if got := chunkHasPlanMarker(tc.in); got != tc.want {
+			t.Errorf("chunkHasPlanMarker(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify 0 heap allocations per call on realistic 512 KiB chunks (miss & tail hit).
+	missBuf := bytes.Repeat([]byte(`{"type":"assistant","text":"regular tool output"}`+"\n"), (512<<10)/50)
+	hitBuf := append(append([]byte(nil), missBuf...), []byte(`{"name":"ToDo_WrItE"}`)...)
+
+	if chunkHasPlanMarker(missBuf) {
+		t.Fatal("expected 512 KiB non-plan chunk to return false")
+	}
+	if !chunkHasPlanMarker(hitBuf) {
+		t.Fatal("expected 512 KiB tail-hit chunk to return true")
+	}
+
+	if allocs := testing.AllocsPerRun(20, func() {
+		if chunkHasPlanMarker(missBuf) {
+			t.Fatal("unexpected hit")
+		}
+	}); allocs != 0 {
+		t.Fatalf("chunkHasPlanMarker(miss 512 KiB) allocs = %.1f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		if !chunkHasPlanMarker(hitBuf) {
+			t.Fatal("unexpected miss")
+		}
+	}); allocs != 0 {
+		t.Fatalf("chunkHasPlanMarker(hit 512 KiB) allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestTranscriptTodoProgressIncrementalAppendAndNoHeadRescan(t *testing.T) {
+	t.Parallel()
+
+	claudePlanLine := func(id, s1Status, s2Status, s2Title string) string {
+		return fmt.Sprintf(
+			`{"type":"assistant","timestamp":"2026-12-06T01:00:00Z","message":{"id":%q,"role":"assistant","content":[{"type":"tool_use","id":"tu-%s","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":%q},{"content":%q,"status":%q}]}}]}}`+"\n",
+			id, id, s1Status, s2Title, s2Status,
+		)
+	}
+	padLine := `{"type":"assistant","timestamp":"2026-12-06T01:00:01Z","message":{"id":"pad","role":"assistant","content":[{"type":"text","text":"` + strings.Repeat("x", 32<<10) + `"}]}}` + "\n"
+
+	t.Run("pure_append_reuses_cache_without_rescanning_head_and_truncation_rescans", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "claude-incr.jsonl")
+
+		planHeadOrig := claudePlanLine("p1", "completed", "in_progress", "OrigTask")
+		planHeadMut := claudePlanLine("p1", "completed", "in_progress", "HeadEdit")
+		if len(planHeadOrig) != len(planHeadMut) {
+			t.Fatalf("test invariant violated: head plan lengths differ (%d vs %d)", len(planHeadOrig), len(planHeadMut))
+		}
+
+		// Write >1.2 MiB file so head is well outside any incremental tail window.
+		var sb strings.Builder
+		sb.WriteString(planHeadOrig)
+		for i := 0; i < 40; i++ {
+			sb.WriteString(padLine)
+		}
+		if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Initial cold scan reads head plan and caches watermark.
+		got := transcriptTodoProgress(path, "claude")
+		if got == nil || got.Done != 1 || got.Total != 2 || got.Step != 2 || got.Current != "OrigTask" {
+			t.Fatalf("initial = %+v, want OrigTask (1/2)", got)
+		}
+
+		// 2. Mutate the head in place (same byte length) AND append a non-plan line.
+		// Incremental scan must only read the appended tail, reuse cached OrigTask,
+		// and NEVER re-scan byte 0 (otherwise it would see HeadEdit).
+		f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte(planHeadMut), 0); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, 2); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		nonPlanTail := `{"type":"assistant","timestamp":"2026-12-06T01:02:00Z","message":{"id":"tail1","role":"assistant","content":[{"type":"text","text":"still working"}]}}` + "\n"
+		if _, err := f.WriteString(nonPlanTail); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		fiAfterAppend, err := f.Stat()
+		if err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+
+		gotAfterNoPlanAppend := transcriptTodoProgress(path, "claude")
+		if gotAfterNoPlanAppend == nil || gotAfterNoPlanAppend.Current != "OrigTask" {
+			t.Fatalf("pure append without new plan = %+v, want cached OrigTask (head must not be re-scanned)", gotAfterNoPlanAppend)
+		}
+
+		// Verify cache watermark advanced to the new file size.
+		todoCache.Lock()
+		ent := todoCache.m[path]
+		todoCache.Unlock()
+		if ent.size != fiAfterAppend.Size() {
+			t.Fatalf("cache watermark size = %d, want %d", ent.size, fiAfterAppend.Size())
+		}
+
+		// 3. Append a new plan split across two writes (incomplete trailing line then finish).
+		planNew := claudePlanLine("p2", "completed", "completed", "ShipFix!")
+		half := len(planNew) / 2
+
+		f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(planNew[:half]); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+
+		gotMidLine := transcriptTodoProgress(path, "claude")
+		if gotMidLine == nil || gotMidLine.Current != "OrigTask" {
+			t.Fatalf("mid-line partial append = %+v, want cached OrigTask until line completes", gotMidLine)
+		}
+
+		f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(planNew[half:]); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+
+		gotNewPlan := transcriptTodoProgress(path, "claude")
+		if gotNewPlan == nil || gotNewPlan.Done != 2 || gotNewPlan.Total != 2 || gotNewPlan.Step != 2 || gotNewPlan.Current != "" {
+			t.Fatalf("after completing appended plan = %+v, want done=2 total=2 step=2 current=\"\"", gotNewPlan)
+		}
+
+		// 4. Truncate the file shorter than cached watermark -> must fall back to full scan
+		// and discover the edited head plan (HeadEdit).
+		truncSize := int64(len(planHeadMut) + len(padLine)*10)
+		if err := os.Truncate(path, truncSize); err != nil {
+			t.Fatal(err)
+		}
+		gotAfterTrunc := transcriptTodoProgress(path, "claude")
+		if gotAfterTrunc == nil || gotAfterTrunc.Done != 1 || gotAfterTrunc.Total != 2 || gotAfterTrunc.Current != "HeadEdit" {
+			t.Fatalf("after truncation = %+v, want full-scan HeadEdit (1/2)", gotAfterTrunc)
+		}
+
+		// 5. Same-size rewrite with different mtime must fall back to full scan.
+		if err := os.WriteFile(path, []byte(planHeadOrig+strings.Repeat(padLine, 10)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(5 * time.Second)
+		if err := os.Chtimes(path, future, future); err != nil {
+			t.Fatal(err)
+		}
+		gotSameSize := transcriptTodoProgress(path, "claude")
+		if gotSameSize == nil || gotSameSize.Current != "OrigTask" {
+			t.Fatalf("same-size mtime change = %+v, want full-scan OrigTask", gotSameSize)
+		}
+
+		// 5b. Format change must fall back to full scan even when the file grows.
+		f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(`{"type":"PLANNER_RESPONSE","created_at":"2026-12-06T01:05:00Z","content":"plain agy note"}` + "\n")
+		f.Close()
+		if gotFormatChange := transcriptTodoProgress(path, "agy"); gotFormatChange != nil {
+			t.Fatalf("format change claude->agy = %+v, want nil (must not reuse claude cache)", gotFormatChange)
+		}
+		// Switching back to claude must full-scan and recover OrigTask from the head.
+		if gotBackToClaude := transcriptTodoProgress(path, "claude"); gotBackToClaude == nil || gotBackToClaude.Current != "OrigTask" {
+			t.Fatalf("format change agy->claude = %+v, want full-scan OrigTask", gotBackToClaude)
+		}
+
+		// 6. Truncating to 0 bytes must evict cached todo so a subsequent larger rewrite
+		// without plans never resurrects stale todo progress.
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		if gotEmpty := transcriptTodoProgress(path, "claude"); gotEmpty != nil {
+			t.Fatalf("empty file = %+v, want nil", gotEmpty)
+		}
+		if err := os.WriteFile(path, []byte(strings.Repeat(padLine, 15)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if gotRewritten := transcriptTodoProgress(path, "claude"); gotRewritten != nil {
+			t.Fatalf("rewritten larger file after zero-truncate = %+v, want nil", gotRewritten)
+		}
+	})
+
+	t.Run("nil_cached_todo_skips_head_rescan_on_pure_append_and_detects_new_plan", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "claude-nil-cache.jsonl")
+
+		planInjected := claudePlanLine("p0", "completed", "in_progress", "Injected")
+		headPlaceholder := `{"type":"assistant","timestamp":"2026-12-06T01:00:00Z","message":{"id":"h0","role":"assistant","content":[{"type":"text","text":"` + strings.Repeat("h", len(planInjected)-140) + `"}]}}` + "\n"
+		// Ensure exact same byte length for in-place head replacement.
+		diff := len(planInjected) - len(headPlaceholder)
+		if diff > 0 {
+			headPlaceholder = strings.TrimSuffix(headPlaceholder, `"}]}}`+"\n") + strings.Repeat("h", diff) + `"}]}}` + "\n"
+		} else if diff < 0 {
+			t.Fatalf("unexpected headPlaceholder longer than planInjected by %d", -diff)
+		}
+
+		var sb strings.Builder
+		sb.WriteString(headPlaceholder)
+		for i := 0; i < 40; i++ {
+			sb.WriteString(padLine)
+		}
+		if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := transcriptTodoProgress(path, "claude"); got != nil {
+			t.Fatalf("initial no-plan log = %+v, want nil", got)
+		}
+
+		// Overwrite head with a valid plan AND append a non-plan line at tail.
+		f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte(planInjected), 0); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, 2); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(`{"type":"assistant","timestamp":"2026-12-06T01:03:00Z","message":{"id":"t2","role":"assistant","content":[{"type":"text","text":"noise"}]}}` + "\n")
+		f.Close()
+
+		if got := transcriptTodoProgress(path, "claude"); got != nil {
+			t.Fatalf("pure append on nil-cached log = %+v, want nil (must not re-scan head)", got)
+		}
+
+		// Appending a real plan at the tail must immediately be picked up.
+		f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(claudePlanLine("p3", "in_progress", "pending", "TailStep"))
+		f.Close()
+
+		got := transcriptTodoProgress(path, "claude")
+		if got == nil || got.Done != 0 || got.Total != 2 || got.Step != 1 || got.Current != "Step A" {
+			t.Fatalf("tail plan append = %+v, want done=0 total=2 step=1 current=Step A", got)
+		}
+	})
+}
+
+func TestTranscriptTodoProgressACPCrossBoundaryOverlap(t *testing.T) {
+	t.Parallel()
+
+	acpChunkLine := func(id string, payloadBytes int) string {
+		return fmt.Sprintf(`{"type":"assistant_chunk","id":%q,"ts":1700000000000,"text":%q}`+"\n", id, strings.Repeat("a", payloadBytes))
+	}
+
+	t.Run("incremental_append_looks_back_64KiB_for_acp_tool_call_header", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "acp-incr-overlap.jsonl")
+
+		var sb strings.Builder
+		// Leading ~120 KiB prefix so start-of-file is well outside the 64 KiB lookback.
+		for i := 0; i < 30; i++ {
+			sb.WriteString(acpChunkLine(fmt.Sprintf("pre-%d", i), 4000))
+		}
+		// ACP tool start line declares title="update_steps" without input yet.
+		sb.WriteString(`{"type":"tool","id":"plan-incr","ts":1700000001000,"title":"update_steps","status":"running"}` + "\n")
+		// ~40 KiB of intermediate chunks before the cached watermark (within 64 KiB overlap).
+		for i := 0; i < 10; i++ {
+			sb.WriteString(acpChunkLine(fmt.Sprintf("mid-%d", i), 4000))
+		}
+		if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cold scan sees no completed plan input yet and caches watermark.
+		if got := transcriptTodoProgress(path, "acp"); got != nil {
+			t.Fatalf("before completion line = %+v, want nil", got)
+		}
+
+		// Append completion line that references id="plan-incr" with input, WITHOUT repeating "update_steps".
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(`{"type":"tool","id":"plan-incr","ts":1700000002000,"status":"completed","input":"[{\"title\":\"Inspect\",\"status\":\"done\"},{\"title\":\"Patch\",\"status\":\"in_progress\"},{\"title\":\"Test\",\"status\":\"pending\"}]"}` + "\n")
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got := transcriptTodoProgress(path, "acp")
+		if got == nil || got.Done != 1 || got.Total != 3 || got.Step != 2 || got.Current != "Patch" {
+			t.Fatalf("acp incremental overlap = %+v, want done=1 total=3 step=2 current=Patch", got)
+		}
+	})
+
+	t.Run("cross_512KiB_chunk_boundary_overlap_for_acp_and_doubao", func(t *testing.T) {
+		t.Parallel()
+		for _, format := range []string{"acp", "doubao"} {
+			format := format
+			t.Run(format, func(t *testing.T) {
+				t.Parallel()
+				path := filepath.Join(t.TempDir(), format+"-chunk-overlap.jsonl")
+
+				var sb strings.Builder
+				// Prefix (~100 KiB) so the tool start isn't at offset 0.
+				for i := 0; i < 25; i++ {
+					sb.WriteString(acpChunkLine(fmt.Sprintf("p-%d", i), 4000))
+				}
+				// Tool start line (~16 KiB before the 512 KiB chunk split).
+				sb.WriteString(`{"type":"tool","id":"plan-split","ts":1700000001000,"title":"update_steps","status":"running"}` + "\n")
+				// ~32 KiB between start and completion so the 512 KiB chunk boundary
+				// falls strictly between them.
+				for i := 0; i < 8; i++ {
+					sb.WriteString(acpChunkLine(fmt.Sprintf("gap-%d", i), 4000))
+				}
+				// Tool completion line WITHOUT repeating title="update_steps".
+				sb.WriteString(`{"type":"tool","id":"plan-split","ts":1700000002000,"status":"completed","input":"[{\"title\":\"Alpha\",\"status\":\"done\"},{\"title\":\"Beta\",\"status\":\"done\"},{\"title\":\"Gamma\",\"status\":\"in_progress\"}]"}` + "\n")
+				// ~496 KiB trailing chunks so completion lands near the start of Chunk 1
+				// ([size-512KiB, size)) while the start line sits in Chunk 2.
+				for i := 0; i < 124; i++ {
+					sb.WriteString(acpChunkLine(fmt.Sprintf("tail-%d", i), 4000))
+				}
+				if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				got := transcriptTodoProgress(path, format)
+				if got == nil || got.Done != 2 || got.Total != 3 || got.Step != 3 || got.Current != "Gamma" {
+					t.Fatalf("%s cross-512KiB-chunk scan = %+v, want done=2 total=3 step=3 current=Gamma", format, got)
+				}
+
+				// Appending >512 KiB with a new split plan across chunks must also work on incremental scan.
+				f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var delta strings.Builder
+				delta.WriteString(`{"type":"tool","id":"plan-split-2","ts":1700000003000,"title":"update_steps","status":"running"}` + "\n")
+				for i := 0; i < 8; i++ {
+					delta.WriteString(acpChunkLine(fmt.Sprintf("gap2-%d", i), 4000))
+				}
+				delta.WriteString(`{"type":"tool","id":"plan-split-2","ts":1700000004000,"status":"completed","input":"[{\"title\":\"Alpha\",\"status\":\"done\"},{\"title\":\"Beta\",\"status\":\"done\"},{\"title\":\"Gamma\",\"status\":\"done\"}]"}` + "\n")
+				for i := 0; i < 124; i++ {
+					delta.WriteString(acpChunkLine(fmt.Sprintf("tail2-%d", i), 4000))
+				}
+				_, err = f.WriteString(delta.String())
+				f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got2 := transcriptTodoProgress(path, format)
+				if got2 == nil || got2.Done != 3 || got2.Total != 3 || got2.Step != 3 || got2.Current != "" {
+					t.Fatalf("%s incremental cross-512KiB-chunk scan = %+v, want done=3 total=3 step=3 current=\"\"", format, got2)
+				}
+			})
+		}
+	})
 }

@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -9,10 +8,7 @@ import (
 
 func TestWebUploadProgressXHRAndUI(t *testing.T) {
 	t.Parallel()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot resolve test path")
@@ -187,6 +183,8 @@ function makeEl(id = "") {
     scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -627,8 +625,7 @@ function makeFile(name, sizeBytes = 4096, type = "video/mp4") {
 })().catch((e) => { console.error(e); process.exit(1); });
 `
 
-	cmd := exec.Command(node, "-e", script, appPath, i18nPath, cssPath, demoJsPath)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, appPath, i18nPath, cssPath, demoJsPath)
 	if err != nil {
 		t.Fatalf("node upload progress test failed: %v\n%s", err, out)
 	}

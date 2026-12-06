@@ -8,8 +8,68 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const superResyncInterval = 30 * time.Second
+
+type broadcastRefreshKind int
+
+const (
+	refreshFull broadcastRefreshKind = iota
+	refreshTick
+	refreshSuper
+	refreshQuota
+)
+
+type superLiveDigest struct {
+	routerAlive   bool
+	routerPane    string
+	routerStatus  string
+	routerKind    string
+	routerSession string
+}
+
+func computeSuperLiveDigest(live map[string]liveAgent) superLiveDigest {
+	lr, ok := live[routerName]
+	if !ok {
+		return superLiveDigest{}
+	}
+	return superLiveDigest{
+		routerAlive:   true,
+		routerPane:    lr.Pane,
+		routerStatus:  lr.Status,
+		routerKind:    lr.Kind,
+		routerSession: lr.Session,
+	}
+}
+
+func superViewHasEphemeralTTL(v *superView) bool {
+	if v == nil {
+		return false
+	}
+	if v.Router.SilentAck != nil {
+		return true
+	}
+	for _, w := range v.Workers {
+		if w != nil && w.AskSilenced {
+			return true
+		}
+	}
+	return false
+}
+
+type broadcasterRunState struct {
+	lastHerdrSnap    herdrSnapshot
+	hasHerdrSnap     bool
+	lastLive         map[string]liveAgent
+	lastSuperBuilt   bool
+	lastSuperGen     uint64
+	lastSuperLive    superLiveDigest
+	lastSuperHasTTL  bool
+	lastSuperBuildAt time.Time
+}
 
 func jsonContentETag(b []byte) string {
 	sum := sha256.Sum256(b)
@@ -80,6 +140,12 @@ type stateBroadcaster struct {
 	running      bool
 	stopCancel   context.CancelFunc
 	pollInterval time.Duration
+
+	herdrFetches atomic.Uint64
+	superBuilds  atomic.Uint64
+	superSkips   atomic.Uint64
+	stateBuilds  atomic.Uint64
+	quotaBuilds  atomic.Uint64
 }
 
 func (s *Server) broadcaster() *stateBroadcaster {
@@ -163,25 +229,68 @@ func (b *stateBroadcaster) run(ctx context.Context, s *Server, runGen uint64, in
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 
+	var rs broadcasterRunState
+	b.refresh(ctx, s, runGen, refreshFull, &rs)
 	for {
-		b.refresh(ctx, s, runGen)
 		select {
 		case <-ctx.Done():
 			return
 		case <-supCh:
+			b.refresh(ctx, s, runGen, refreshSuper, &rs)
 		case <-quotaCh:
+			b.refresh(ctx, s, runGen, refreshQuota, &rs)
 		case <-tick.C:
+			b.refresh(ctx, s, runGen, refreshTick, &rs)
 		}
 	}
 }
 
-func (b *stateBroadcaster) refresh(ctx context.Context, s *Server, runGen uint64) {
+func (b *stateBroadcaster) refresh(ctx context.Context, s *Server, runGen uint64, kind broadcastRefreshKind, rs *broadcasterRunState) {
+	if kind == refreshQuota {
+		var hasQuota bool
+		var quotaJSON []byte
+		if qm := s.quotaMgr(); qm != nil {
+			if snap, ok := qm.CachedSnapshot(); ok {
+				quotaJSON, _ = json.Marshal(snap)
+				hasQuota = true
+				b.quotaBuilds.Add(1)
+			}
+		}
+		b.commitSnapshot(runGen, false, nil, hasQuota, quotaJSON, false, nil)
+		return
+	}
+
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	var hsnap herdrSnapshot
-	if s.herdr != nil {
-		hsnap = s.fetchHerdrSnapshot(qctx)
+	var (
+		hsnap     herdrSnapshot
+		haveHerdr bool
+		prune     bool
+	)
+	switch kind {
+	case refreshFull, refreshTick:
+		if s.herdr != nil {
+			hsnap = s.fetchHerdrSnapshot(qctx)
+			b.herdrFetches.Add(1)
+			rs.lastHerdrSnap = hsnap
+			rs.hasHerdrSnap = true
+			haveHerdr = true
+			prune = true
+		}
+		if s.sup != nil {
+			if haveHerdr && hsnap.agentsOK {
+				rs.lastLive, _, _ = s.sup.liveAgentsFromList(qctx, hsnap.agents)
+			} else {
+				rs.lastLive = nil
+			}
+		}
+	case refreshSuper:
+		if s.herdr != nil && rs.hasHerdrSnap {
+			hsnap = rs.lastHerdrSnap
+			haveHerdr = true
+			prune = false
+		}
 	}
 
 	var (
@@ -193,24 +302,45 @@ func (b *stateBroadcaster) refresh(ctx context.Context, s *Server, runGen uint64
 		stateJSON []byte
 	)
 	if s.sup != nil {
-		var live map[string]liveAgent
-		if hsnap.agentsOK {
-			live, _, _ = s.sup.liveAgentsFromList(qctx, hsnap.agents)
+		curGen := s.sup.sseGeneration()
+		curDigest := computeSuperLiveDigest(rs.lastLive)
+		now := s.sup.now()
+		rebuildSuper := kind != refreshTick || !rs.lastSuperBuilt || rs.lastSuperHasTTL ||
+			curGen != rs.lastSuperGen || curDigest != rs.lastSuperLive ||
+			now.Sub(rs.lastSuperBuildAt) >= superResyncInterval || now.Before(rs.lastSuperBuildAt)
+		if rebuildSuper {
+			sv := s.superStateWithLive(rs.lastLive)
+			superJSON, _ = json.Marshal(sv)
+			hasSuper = true
+			rs.lastSuperBuilt = true
+			rs.lastSuperGen = curGen
+			rs.lastSuperLive = curDigest
+			rs.lastSuperHasTTL = superViewHasEphemeralTTL(&sv)
+			rs.lastSuperBuildAt = now
+			b.superBuilds.Add(1)
+		} else {
+			b.superSkips.Add(1)
 		}
-		superJSON, _ = json.Marshal(s.superStateWithLive(live))
-		hasSuper = true
 	}
-	if qm := s.quotaMgr(); qm != nil {
-		if snap, ok := qm.CachedSnapshot(); ok {
-			quotaJSON, _ = json.Marshal(snap)
-			hasQuota = true
+	if kind == refreshFull {
+		if qm := s.quotaMgr(); qm != nil {
+			if snap, ok := qm.CachedSnapshot(); ok {
+				quotaJSON, _ = json.Marshal(snap)
+				hasQuota = true
+				b.quotaBuilds.Add(1)
+			}
 		}
 	}
-	if s.herdr != nil {
-		stateJSON, _ = json.Marshal(s.stateFromSnapshot(qctx, hsnap))
+	if s.herdr != nil && haveHerdr {
+		stateJSON, _ = json.Marshal(s.stateFromSnapshotWithPrune(qctx, hsnap, prune))
 		hasState = true
+		b.stateBuilds.Add(1)
 	}
 
+	b.commitSnapshot(runGen, hasSuper, superJSON, hasQuota, quotaJSON, hasState, stateJSON)
+}
+
+func (b *stateBroadcaster) commitSnapshot(runGen uint64, hasSuper bool, superJSON []byte, hasQuota bool, quotaJSON []byte, hasState bool, stateJSON []byte) {
 	b.mu.Lock()
 	if !b.running || b.gen != runGen {
 		b.mu.Unlock()

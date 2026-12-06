@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebMobileHeaderPolishContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -57,11 +54,10 @@ assert.ok(
   "mobile <=760px hides kind pill and router model so status and context stay clean",
 );
 
-// 1d) Crew chip spinner breathing room on mobile (including .crew.is-no-kind specificity)
+// 1d) Deprecated #crew top strip CSS removed while keeping mobile .td-workers padding
 assert.ok(
-  cssSrc.includes(".crew .chip, .crew.is-no-kind .chip { height: 27px; padding: 0 11px 0 10.5px; gap: 9px; }")
-    && cssSrc.includes(".chip > .dot.working, .chip > .dot.starting { margin-inline: 1.5px 2px; }"),
-  "mobile crew chips must leave airy clearance around spinning indicator ring",
+  !cssSrc.includes(".crew .chip") && !cssSrc.includes(".crew.is-no-kind") && cssSrc.includes(".td-workers { padding: 4px 14px 10px 16px; }"),
+  "deprecated mobile .crew chip rules removed while .td-workers mobile spacing stays intact",
 );
 
 // 1e) On 390px the option row wraps whole capsules via flex-wrap and allows
@@ -103,8 +99,8 @@ assert.match(
 );
 assert.match(
   cssSrc,
-  /\.chp-pop \.pop-sec-models\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*display:\s*flex;\s*flex-direction:\s*column;/,
-  "model section must be the shrinkable flex middle",
+  /\.chp-pop \.pop-sec-models\s*\{[^}]*--chp-list-min:\s*46px;[^}]*--chp-extra-min:\s*0px;[^}]*--chp-state-min:\s*0px;[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*calc\(44px \+ var\(--chp-list-min\) \+ var\(--chp-extra-min\) \+ var\(--chp-state-min\)\);[^}]*display:\s*flex;\s*flex-direction:\s*column;/,
+  "model section must be a shrinkable flex middle with a content-aware min-height floor",
 );
 assert.match(
   cssSrc,
@@ -184,6 +180,8 @@ function makeEl(id = "", tagName = "DIV") {
     focus() {}, blur() {}, click() {}, scrollIntoView() {}, showModal() {}, close() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 390, width: 390, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -307,9 +305,7 @@ assert.ok(optsHtml.includes('data-opt="先把更新胶囊移进更多菜单再�
 
 console.log("mobile header polish contracts ok");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("mobile header polish test failed: %v\n%s", err, string(out))
 	}

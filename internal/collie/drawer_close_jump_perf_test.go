@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebDrawerCloseJumpAnd60FPSPerfContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -149,6 +146,8 @@ function createEnv(width = 1916, height = 984) {
       matches: () => false,
       getBoundingClientRect: () => ({ top: 0, bottom: el.offsetHeight || 100, left: 0, right: el.clientWidth, width: el.clientWidth, height: el.offsetHeight || 100 }),
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -425,9 +424,7 @@ function createEnv(width = 1916, height = 984) {
 
 console.log("ALL_DRAWER_CLOSE_JUMP_AND_60FPS_PERF_CONTRACTS_OK");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("drawer close-jump & 60fps perf test failed: %v\n%s", err, string(out))
 	}

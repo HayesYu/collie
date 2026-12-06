@@ -157,7 +157,9 @@ func TestSequentialSameCwdNeverCrossReadsOldSession(t *testing.T) {
 				},
 				Threads: map[string]*Thread{},
 			},
-			transcripts: map[string]*transcript{},
+			workerRuntime: workerRuntime{
+				transcripts: map[string]*transcript{},
+			},
 		}
 		srv.sup = sp
 
@@ -726,7 +728,9 @@ func TestRemoteNodePaneContextSyncProtectsMacWorkers(t *testing.T) {
 			},
 			Threads: map[string]*Thread{},
 		},
-		transcripts: map[string]*transcript{},
+		workerRuntime: workerRuntime{
+			transcripts: map[string]*transcript{},
+		},
 	}
 	hubSrv.sup = hubSup
 
@@ -883,9 +887,11 @@ func TestReusedWorkerNameDoesNotReuseStaleTranscriptCache(t *testing.T) {
 		started: map[string]time.Time{"w1:p1": t1.Add(-1 * time.Second)},
 	}
 	sp := &Super{
-		s:           srv,
-		st:          &State{Workers: map[string]*Worker{}, Threads: map[string]*Thread{}},
-		transcripts: map[string]*transcript{},
+		s:  srv,
+		st: &State{Workers: map[string]*Worker{}, Threads: map[string]*Thread{}},
+		workerRuntime: workerRuntime{
+			transcripts: map[string]*transcript{},
+		},
 	}
 	srv.sup = sp
 

@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,9 +15,7 @@ import (
 // current/preview states) that the browser matrix then exercises end to end.
 func TestWebEngineSwitchContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -220,7 +217,7 @@ assert.ok(menuKeyframes.includes("opacity") && menuKeyframes.includes("transform
 assert.ok(!/width|height|left|top|margin/.test(menuKeyframes.replace(/transform[^;]*/g, "")), "menu keyframes must not animate layout properties");
 assert.ok(/@media \(prefers-reduced-motion: reduce\)[^@]*\.chp-eng-menu\s*\{\s*animation:\s*none;\s*\}/.test(css), "menu animation must be disabled under reduced motion");
 assert.ok(
-  css.includes("@media (max-width: 430px) {\n  .chp-pop { width: calc(100vw - 24px); max-height: min(440px, calc(var(--vh, 100dvh) - 24px)); }"),
+  css.includes("@media (max-width: 430px) {\n  .chp-pop { width: calc(100vw - 24px); max-height: min(520px, calc(var(--vh, 100dvh) - 24px)); }"),
   "phone media query must keep the full-viewport pop width",
 );
 
@@ -381,9 +378,7 @@ assert.ok(apiGo.includes("writeHandoverError(w, err)"), "legacy superHandover mu
 
 console.log("engine dropdown contract ok (" + NEW_KEYS.length + " i18n keys, extracted renderer cases 0/1/3/5, ring + routes)");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("engine switch frontend contract failed: %v\n%s", err, string(out))
 	}

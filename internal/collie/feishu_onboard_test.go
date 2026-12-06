@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -999,10 +998,7 @@ func TestFeishuOnboardPersonaPresetsAndValidation(t *testing.T) {
 
 func TestFeishuOnboardPersonaJSContract(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -1058,8 +1054,7 @@ assert(Array.from(presets.default_desc).length <= presets.limits.cn.desc_max, "d
 assert(presets.default_desc.includes("https://lihuanyu0w0.github.io/collie/"), "default_desc missing homepage link");
 console.log("feishu-persona-js-contract OK (desc runes=" + Array.from(presets.default_desc).length + ")");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("JS contract failed: %v\n%s", err, string(out))
 	}

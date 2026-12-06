@@ -526,23 +526,8 @@ func (s *Server) mergeRecentDirs(machine, home, realHome string, base []DirShort
 	}
 	var recents []timedDir
 
-	if s.sup != nil {
-		s.sup.mu.Lock()
-		for _, w := range s.sup.st.Workers {
-			if w == nil || w.Machine != machine || strings.TrimSpace(w.Cwd) == "" {
-				continue
-			}
-			at := w.CreatedAt
-			if w.ReportAt.After(at) {
-				at = w.ReportAt
-			}
-			recents = append(recents, timedDir{dir: w.Cwd, at: at})
-		}
-		st := s.sup.st.Settings
-		if st.WorkerMachine == machine && strings.TrimSpace(st.WorkerCwd) != "" {
-			recents = append(recents, timedDir{dir: st.WorkerCwd, at: time.Time{}})
-		}
-		s.sup.mu.Unlock()
+	for _, r := range s.sup.recentWorkerDirs(machine) {
+		recents = append(recents, timedDir{dir: r.dir, at: r.at})
 	}
 
 	history.Lock()

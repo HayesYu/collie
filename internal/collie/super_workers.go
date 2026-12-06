@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -243,13 +244,21 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 		sp.bindEntryTopicLocked(originEntry, topic)
 	}
 	sp.cancelWorkerRetryLocked(name)
+	sp.cancelWorkerSpawnLocked(name)
 	delete(sp.workerTurnAt, name)
 	delete(sp.workerPromptAt, name)
 	delete(sp.workerBgCheckAt, name)
+	delete(sp.workerReportState, name)
 	delete(sp.workerReadyAt, name)
 	delete(sp.workerSeenLive, name)
 	delete(sp.workerMissed, name)
+	delete(sp.workerStartupWarned, name)
 	sp.st.Workers[name] = w
+	if explicitOrigin == "" && (by == "" || by == routerName) {
+		if trig := sp.uniqueRunningTimerTurnTriggerLocked(); trig != nil {
+			sp.markTimerRunDispatchedLocked(trig, name, cleanIntentSummary(task), sp.now())
+		}
+	}
 	if subscribe {
 		th := sp.threadLocked(thread)
 		if !contains(th.Subscribers, name) {
@@ -346,9 +355,68 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			return false
 		}
 	}
+	spawnCtx, spawnCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	sp.mu.Lock()
+	if cur := sp.st.Workers[name]; cur == w && !w.Stopped && !w.Ended {
+		sp.registerWorkerSpawnLocked(w, spawnCancel)
+	} else {
+		spawnCancel()
+	}
+	sp.mu.Unlock()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
+		defer func() {
+			spawnCancel()
+			sp.mu.Lock()
+			sp.clearWorkerSpawnLocked(w)
+			sp.mu.Unlock()
+		}()
+		if spawnCtx.Err() != nil {
+			tell(errors.New("worker stopped"))
+			return
+		}
+		var createdMu sync.Mutex
+		var createdPane, createdWS string
+		ctx := withWorkspaceCreatedCallback(spawnCtx, func(pID, wID string) {
+			createdMu.Lock()
+			if pID != "" {
+				createdPane = pID
+			}
+			if wID != "" {
+				createdWS = wID
+			}
+			createdMu.Unlock()
+
+			sp.mu.Lock()
+			cur := sp.st.Workers[name]
+			stoppedOrGone := cur != w || w.Stopped || w.Ended
+			if !stoppedOrGone {
+				if pID != "" {
+					w.PaneID = pID
+				}
+				if wID != "" {
+					w.WorkspaceID = wID
+					w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, wID)
+				}
+				sp.changedLocked()
+			}
+			hasDB := sp.db != nil
+			sp.mu.Unlock()
+
+			if stoppedOrGone {
+				if wID != "" && wID != prevWS && sp.s != nil && sp.s.herdr != nil {
+					closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = sp.s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": wID}, nil)
+					closeCancel()
+				}
+				if pID != "" && pID != prevPane && sp.s != nil && sp.s.herdr != nil {
+					sp.s.herdr.ForgetPane(pID)
+				}
+				return
+			}
+			if hasDB {
+				sp.flush()
+			}
+		})
 		bin := workerCollieBin(sp.bin, m, kind)
 		var pane, ws string
 		var rebound bool
@@ -391,15 +459,37 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			}
 		}
 		pane, ws, rebound, err = launchIn(dir)
+		createdMu.Lock()
+		if pane == "" {
+			pane = createdPane
+		}
+		if ws == "" {
+			ws = createdWS
+		}
+		createdMu.Unlock()
 		if err != nil && !m.Local && isMissingDirErr(err) && m.Home != "" && dir != m.Home {
 			if ws != "" && ws != prevWS && sp.s != nil && sp.s.herdr != nil {
 				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				_ = sp.s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": ws}, nil)
 				closeCancel()
+				if pane != "" && pane != prevPane {
+					sp.s.herdr.ForgetPane(pane)
+				}
 			}
+			createdMu.Lock()
+			createdPane, createdWS = "", ""
+			createdMu.Unlock()
 			origDir := dir
 			dir = m.Home
 			pane, ws, rebound, err = launchIn(dir)
+			createdMu.Lock()
+			if pane == "" {
+				pane = createdPane
+			}
+			if ws == "" {
+				ws = createdWS
+			}
+			createdMu.Unlock()
 			var retryHE *HerdrError
 			if err == nil || (errors.As(err, &retryHE) && retryHE.Code == "agent_not_ready") {
 				fbNote := fmt.Sprintf("目录 %s 在 %s 上不存在，已自动回退到家目录 %s", origDir, m.Name, dir)
@@ -428,54 +518,89 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			}
 		}
 		isCLIAuthErr := errors.As(err, &authErr)
+
+		// Re-check worker state before tearing down the workspace: if the
+		// startup watchdog already escalated a live dialog to "blocked" and
+		// cancelled spawnCtx, keep the workspace open and proceed to brief queuing.
+		sp.mu.Lock()
+		curPre := sp.st.Workers[name]
+		alreadyBlocked := curPre == w && !w.Stopped && !w.Ended && w.Status == "blocked"
+		alreadyStoppedOrEnded := curPre != w || w.Stopped || w.Ended
+		if alreadyBlocked && err != nil && !isCLIAuthErr {
+			blocked = true
+		}
+		sp.mu.Unlock()
+
 		if pane != "" && (err == nil || blocked) {
 			sp.s.herdr.RememberRun(pane, model, effort)
 		}
 		closedFailedWS := false
-		if err != nil && !blocked && ws != "" && ws != prevWS && sp.s != nil && sp.s.herdr != nil {
+		if err != nil && !blocked && !alreadyStoppedOrEnded && ws != "" && ws != prevWS && sp.s != nil && sp.s.herdr != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			cerr := sp.s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": ws}, nil)
 			closeCancel()
 			if cerr == nil || isHerdrNotFoundErr(cerr) {
 				closedFailedWS = true
+				if pane != "" && pane != prevPane {
+					sp.s.herdr.ForgetPane(pane)
+				}
 			} else {
 				log.Printf("spawn %s: cleanup failed workspace %s: %v", name, ws, cerr)
 			}
 		}
 		sp.mu.Lock()
-		if cur := sp.st.Workers[name]; cur != w || w.Stopped {
-			stopped := w.Stopped
+		if cur := sp.st.Workers[name]; cur != w || w.Stopped || w.Ended {
+			stopped := cur == w && w.Stopped
 			sp.mu.Unlock()
-			if ws != "" && !closedFailedWS && (!rebound || stopped) && sp.s != nil && sp.s.herdr != nil {
-				sp.s.herdr.Call(context.Background(), "workspace.close", map[string]any{"workspace_id": ws}, nil)
+			if ws != "" && ws != prevWS && !closedFailedWS && (!rebound || stopped) && sp.s != nil && sp.s.herdr != nil {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = sp.s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": ws}, nil)
+				closeCancel()
+				if pane != "" && pane != prevPane {
+					sp.s.herdr.ForgetPane(pane)
+				}
 			}
 			tell(errors.New("worker stopped"))
 			return
 		}
+		delete(sp.workerStartupWarned, w.Name)
 		if err != nil && !blocked {
 			// Preserve the prior pane/workspace anchor when a spawn/resume fails
 			// so a follow-up stop or resume never loses track of the original pane.
+			// If cleanup failed to close the new workspace, retain its pane/ws so
+			// follow-up stop/GC can still clean it up; if cleanup succeeded, clear
+			// the early-bound IDs so we don't keep pointers to a closed workspace.
 			if prevPane != "" || prevWS != "" {
 				w.PaneID, w.WorkspaceID = prevPane, prevWS
-				if ws != "" && !closedFailedWS {
-					w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, ws)
+				if ws != "" && ws != prevWS {
+					if closedFailedWS {
+						w.WorkspaceHistory = remove(w.WorkspaceHistory, ws)
+					} else {
+						w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, ws)
+					}
 				}
 			} else if !closedFailedWS {
 				w.PaneID, w.WorkspaceID = pane, ws
 				w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, ws)
+			} else {
+				w.PaneID, w.WorkspaceID = "", ""
+				if ws != "" {
+					w.WorkspaceHistory = remove(w.WorkspaceHistory, ws)
+				}
 			}
 			errText := err.Error()
 			if isCLIAuthErr {
 				errText = formatWorkerCLIAuthError(canon)
 			}
-			w.Status, w.Ended, w.Note = "failed", true, errText
+			w.Status, w.Note = "failed", errText
 			w.LastError = clip(strings.TrimSpace(errText), 200)
 			if w.Session == "" {
 				w.StartupFailed = true
 			}
 			now := time.Now()
+			w.markEnded(now)
 			w.IdleSince = &now
-			sp.changed()
+			sp.changedLocked()
 			sp.mu.Unlock()
 			if !tell(err) {
 				sp.mu.Lock()
@@ -488,8 +613,13 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			}
 			return
 		}
-		w.PaneID, w.WorkspaceID = pane, ws
-		w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, ws)
+		if pane != "" {
+			w.PaneID = pane
+		}
+		if ws != "" {
+			w.WorkspaceID = ws
+			w.WorkspaceHistory = appendUniqueWorkspace(w.WorkspaceHistory, ws)
+		}
 		if rebound {
 			if w.Session == "" && prevSess != "" {
 				w.Session = prevSess
@@ -518,7 +648,7 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 			resumeBase := sp.captureLocalWorkerBaseline(ctx, &cp)
 			resumeBase.resumed = true
 			sp.mu.Lock()
-			if cur := sp.st.Workers[name]; cur != w || w.Stopped {
+			if cur := sp.st.Workers[name]; cur != w || w.Stopped || w.Ended {
 				sp.mu.Unlock()
 				tell(errors.New("worker stopped"))
 				return
@@ -534,12 +664,24 @@ func (sp *Super) SpawnWithTopic(kind, cwd, task, thread, name, label, by, machin
 		} else {
 			w.IdleSince = &now
 		}
-		sp.changed()
+		sp.changedLocked()
 		sp.mu.Unlock()
 		tell(nil)
 		// The task brief is delivered like any other trigger, so it waits
 		// politely if the worker is stuck on a startup dialog.
 		sp.Ingest("system", thread, routerName, workerBrief(bin, w), "", name, name)
+		if sp.s != nil {
+			// Stale same-topic error workers are cleaned up only after the spawn
+			// has been acknowledged and its brief delivered, and off the spawn
+			// path entirely, so stopping stale panes never delays `collie spawn`
+			// returning. Use a fresh context: this goroutine's 2-minute spawn ctx
+			// is cancelled as soon as it returns.
+			go func() {
+				cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer ccancel()
+				sp.s.cleanupSupersededErrorWorkers(cctx, w)
+			}()
+		}
 	}()
 	return w, started, nil
 }
@@ -659,7 +801,7 @@ func (sp *Super) Report(name, text string) error {
 	if w == nil {
 		return fmt.Errorf("unknown worker %s", name)
 	}
-	now := time.Now()
+	now := sp.now()
 	sp.cancelWorkerRetryLocked(name)
 	delete(sp.workerPromptAt, name)
 	delete(sp.workerBgCheckAt, name)
@@ -674,10 +816,18 @@ func (sp *Super) Report(name, text string) error {
 		t := now
 		w.IdleSince = &t
 	}
+	if sp.workerReportState == nil {
+		sp.workerReportState = map[string]workerReportTrack{}
+	}
+	sp.workerReportState[name] = workerReportTrack{
+		reportAt: now,
+		turnAt:   sp.workerTurnAt[name],
+		paneID:   w.PaneID,
+	}
 	sp.touchWorkerActivityLocked(name, now, false)
 	t := sp.ingestLocked("worker", w.Thread, name, fmt.Sprintf("report from %s:\n%s", name, text), "", "", name)
 	e := sp.addEntryLocked("event", w.Thread, name+" 回报："+clip(text, 160), name, "done")
-	if t != nil {
+	if t != nil && e != nil {
 		t.Entry = e.ID
 	}
 	return nil
@@ -791,7 +941,7 @@ func (sp *Super) relaunchWorkerWithBypass(ctx context.Context, name, oldPane, ca
 		sp.workerReadyAt[name] = time.Now()
 		delete(sp.workerMissed, name)
 		sp.clearWorkerBlockedLocked(name)
-		sp.changed()
+		sp.changedLocked()
 	}
 	if sp.bypassVerified == nil {
 		sp.bypassVerified = map[string]bool{}
@@ -868,6 +1018,330 @@ func (sp *Super) workerCreatedAt() (byPane, byName map[string]time.Time) {
 		}
 	}
 	return byPane, byName
+}
+
+type activeWorkerPaneInfo struct {
+	Name   string
+	Kind   string
+	Status string
+	Model  string
+	Effort string
+	Run    *[2]string
+}
+
+func cleanEffortForView(raw string) string {
+	e := strings.TrimSpace(raw)
+	if strings.EqualFold(e, "default") {
+		return ""
+	}
+	return e
+}
+
+func resolveWorkerEffectiveRun(w *Worker) (model, effort string, run *[2]string) {
+	if w == nil {
+		return "", "", nil
+	}
+	if w.Run != nil {
+		model = strings.TrimSpace(w.Run[0])
+		effort = cleanEffortForView(w.Run[1])
+	}
+	if model == "" {
+		model = strings.TrimSpace(w.Model)
+	}
+	if effort == "" {
+		effort = cleanEffortForView(w.Effort)
+	}
+	if w.Run != nil || model != "" || effort != "" {
+		r := [2]string{model, effort}
+		run = &r
+	}
+	return model, effort, run
+}
+
+type workerSessionRef struct {
+	Kind    string
+	Session string
+}
+
+type workerMachineSessionKey struct {
+	machine string
+	session string
+}
+
+type workerDirRecord struct {
+	dir string
+	at  time.Time
+}
+
+func (sp *Super) activeWorkersByPane() (map[string]activeWorkerPaneInfo, map[string]activeWorkerPaneInfo) {
+	if sp == nil {
+		return nil, nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil || len(sp.st.Workers) == 0 {
+		return nil, nil
+	}
+	byPane := make(map[string]activeWorkerPaneInfo, len(sp.st.Workers))
+	byName := make(map[string]activeWorkerPaneInfo, len(sp.st.Workers))
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended {
+			continue
+		}
+		k := strings.TrimSpace(w.Kind)
+		if k == "" || strings.EqualFold(k, "shell") {
+			continue
+		}
+		st := strings.TrimSpace(w.Status)
+		if st == "" || st == "shell" {
+			st = "starting"
+		}
+		model, effort, run := resolveWorkerEffectiveRun(w)
+		info := activeWorkerPaneInfo{Name: w.Name, Kind: k, Status: st, Model: model, Effort: effort, Run: run}
+		if w.Name != "" {
+			byName[w.Name] = info
+		}
+		if w.PaneID == "" {
+			continue
+		}
+		byPane[w.PaneID] = info
+		if w.Machine == "" {
+			if local, _ := split(w.PaneID); local != "" && local != w.PaneID {
+				byPane[local] = info
+			}
+		}
+	}
+	return byPane, byName
+}
+
+func (sp *Super) localWorkerCreatedAt(pane, local string) (time.Time, bool) {
+	if sp == nil {
+		return time.Time{}, false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return time.Time{}, false
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || w.Machine != "" || w.PaneID == "" || w.CreatedAt.IsZero() {
+			continue
+		}
+		wLocal, _ := split(w.PaneID)
+		if w.PaneID == pane || wLocal == local {
+			return w.CreatedAt, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func (sp *Super) knownWorkerPane(pane, local, machine string) (kind, status string, ok bool) {
+	if sp == nil {
+		return "", "", false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return "", "", false
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || w.PaneID == "" {
+			continue
+		}
+		wLocal, _ := split(w.PaneID)
+		if w.PaneID != pane && !(machine == "" && w.Machine == "" && wLocal == local) {
+			continue
+		}
+		k := strings.TrimSpace(w.Kind)
+		if k == "" || strings.EqualFold(k, "shell") {
+			continue
+		}
+		st := strings.TrimSpace(w.Status)
+		if st == "" || st == "shell" {
+			st = "starting"
+		}
+		return k, st, true
+	}
+	return "", "", false
+}
+
+func (sp *Super) localWorkerSessionForPane(pane, local, kind string) string {
+	if sp == nil {
+		return ""
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return ""
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || w.Session == "" || w.Machine != "" || w.PaneID == "" {
+			continue
+		}
+		wLocal, _ := split(w.PaneID)
+		if (w.PaneID == pane || wLocal == local) && canonicalSessionKind(w.Kind) == kind {
+			return w.Session
+		}
+	}
+	return ""
+}
+
+func (sp *Super) localWorkerInitialTask(pane, local, wantName string) string {
+	if sp == nil {
+		return ""
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return ""
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || w.Machine != "" || strings.TrimSpace(w.Task) == "" {
+			continue
+		}
+		// Resumed workers keep an earlier conversation whose first user
+		// message is unrelated to the follow-up task.
+		if w.Session != "" {
+			continue
+		}
+		wLocal, _ := split(w.PaneID)
+		if (w.PaneID != "" && (w.PaneID == pane || wLocal == local)) || (wantName != "" && w.Name == wantName) {
+			return w.Task
+		}
+	}
+	return ""
+}
+
+func (sp *Super) appendLocalWorkerClaimedSessions(out map[string]bool, kind, excludePane, excludeLocal string) {
+	if sp == nil || out == nil {
+		return
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Session == "" || w.Machine != "" {
+			continue
+		}
+		if canonicalSessionKind(w.Kind) != kind {
+			continue
+		}
+		if !w.Ended && w.PaneID != "" {
+			wLocal, _ := split(w.PaneID)
+			if w.PaneID == excludePane || wLocal == excludeLocal {
+				continue
+			}
+		}
+		out[w.Session] = true
+	}
+}
+
+func (sp *Super) workerSessionsForMachine(machine string) []workerSessionRef {
+	if sp == nil || machine == "" {
+		return nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return nil
+	}
+	var out []workerSessionRef
+	for _, w := range sp.st.Workers {
+		if w != nil && w.Machine == machine && w.Session != "" {
+			out = append(out, workerSessionRef{Kind: w.Kind, Session: w.Session})
+		}
+	}
+	return out
+}
+
+func (sp *Super) activeWorkerPaneContexts(machine string) []nodePaneContext {
+	if sp == nil || machine == "" {
+		return nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return nil
+	}
+	var out []nodePaneContext
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || w.Machine != machine || w.PaneID == "" {
+			continue
+		}
+		local, _ := split(w.PaneID)
+		pc := nodePaneContext{
+			PaneID:          local,
+			Name:            w.Name,
+			Kind:            canonicalSessionKind(w.Kind),
+			Cwd:             w.Cwd,
+			ExplicitSession: w.Session,
+		}
+		if w.Session == "" && strings.TrimSpace(w.Task) != "" {
+			pc.Prompt = w.Task
+		}
+		out = append(out, pc)
+	}
+	return out
+}
+
+func (sp *Super) recentWorkerDirs(machine string) []workerDirRecord {
+	if sp == nil {
+		return nil
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return nil
+	}
+	var out []workerDirRecord
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Machine != machine || strings.TrimSpace(w.Cwd) == "" {
+			continue
+		}
+		at := w.CreatedAt
+		if w.ReportAt.After(at) {
+			at = w.ReportAt
+		}
+		out = append(out, workerDirRecord{dir: w.Cwd, at: at})
+	}
+	st := sp.st.Settings
+	if st.WorkerMachine == machine && strings.TrimSpace(st.WorkerCwd) != "" {
+		out = append(out, workerDirRecord{dir: st.WorkerCwd})
+	}
+	return out
+}
+
+func (sp *Super) ownedWorkerSessions() (workerNames map[string]bool, sessions map[workerMachineSessionKey]bool) {
+	workerNames = map[string]bool{}
+	sessions = map[workerMachineSessionKey]bool{}
+	if sp == nil {
+		return workerNames, sessions
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return workerNames, sessions
+	}
+	for name, w := range sp.st.Workers {
+		workerNames[name] = true
+		if w != nil && w.Session != "" {
+			sessions[workerMachineSessionKey{machine: w.Machine, session: w.Session}] = true
+		}
+	}
+	return workerNames, sessions
+}
+
+func (sp *Super) storedWorkerLabel(name string) (string, bool) {
+	if sp == nil || sp.db == nil || name == "" {
+		return "", false
+	}
+	var wLabel string
+	if err := sp.db.QueryRow(`SELECT label FROM workers WHERE name=?`, name).Scan(&wLabel); err != nil {
+		return "", false
+	}
+	return wLabel, true
 }
 
 // workerCollieBin is the collie command a worker of kind on machine m is

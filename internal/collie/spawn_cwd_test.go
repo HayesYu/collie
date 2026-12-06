@@ -126,15 +126,17 @@ func newSpawnCwdTestEnv(t *testing.T, onCreateWS func(machine, cwd string) (stri
 	herdr := newHerdr(sock, "hub", home)
 	srv := &Server{herdr: herdr, home: home, token: "test-tok"}
 	sp := &Super{
-		s:           srv,
-		db:          db,
-		dir:         home,
-		bin:         "collie",
-		st:          st,
-		subs:        map[chan struct{}]bool{},
-		lastScreen:  map[string]screenMark{},
-		transcripts: map[string]*transcript{},
-		noAgent:     map[string]time.Time{},
+		s:    srv,
+		db:   db,
+		dir:  home,
+		bin:  "collie",
+		st:   st,
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen:  map[string]screenMark{},
+			transcripts: map[string]*transcript{},
+			noAgent:     map[string]time.Time{},
+		},
 	}
 	srv.sup = sp
 	st.Settings.WorkerKind = "codex"

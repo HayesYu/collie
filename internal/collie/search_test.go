@@ -27,7 +27,7 @@ func TestSuperSearchFullHistoryAndEarlierUntil(t *testing.T) {
 			Options: opts,
 		}
 		sp.st.Entries = append(sp.st.Entries, e)
-		sp.changed()
+		sp.changedLocked()
 		return e
 	}
 
@@ -237,7 +237,7 @@ func TestSuperSearchInPlaceTargetResolutionAndHiddenFiltering(t *testing.T) {
 			e.Thread = mainThread
 		}
 		sp.st.Entries = append(sp.st.Entries, e)
-		sp.changed()
+		sp.changedLocked()
 		return e
 	}
 

@@ -160,7 +160,7 @@ const (
 
 var (
 	feishuSubAtTagRe        = regexp.MustCompile(`(?i)<at\b[^>]*>.*?</at>|<at\b[^>]*/?>`)
-	feishuSubFontTagRe      = regexp.MustCompile(`(?i)</?font\b[^>]*>`)
+	feishuSubFontTagRe      = regexp.MustCompile(`(?i)</?(?:font|text_tag|link|number_tag|person|local_datetime)\b[^>]*>`)
 	feishuSubBrTagRe        = regexp.MustCompile(`(?i)<br\s*/?>`)
 	feishuSubMDImageRe      = regexp.MustCompile(`!\[([^\]\n]*)\]\([^)\s\n]+\)`)
 	feishuSubMDLinkRe       = regexp.MustCompile(`\[([^\]\n]+)\]\([^)\s\n]+\)`)
@@ -858,7 +858,7 @@ func larkCard(ns []notice, link string) string {
 		if i > 0 {
 			els = append(els, map[string]any{"tag": "hr"})
 		}
-		t := clip(sanitizeFeishuCardText(n.text), 1500)
+		t := clipFeishuCardMarkdown(sanitizeFeishuCardText(n.text), 1500)
 		if n.re != nil {
 			t = "<font color='grey'>↩ " + larkEscape(n.re.line()) + "</font>\n" + t
 		}
@@ -933,9 +933,17 @@ func cardSummary(ns []notice) string {
 		}
 	}
 	for _, l := range strings.Split(sanitizeFeishuCardText(pick.text), "\n") {
-		l = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l), "#>-*• "))
-		if l = strings.TrimSpace(mdMarks.Replace(l)); l != "" {
-			return l
+		trim := strings.TrimSpace(l)
+		if trim == "" || strings.HasPrefix(trim, "```") || strings.HasPrefix(trim, "~~~") || feishuSubDividerRe.MatchString(trim) {
+			continue
+		}
+		l = feishuSubAtTagRe.ReplaceAllString(l, " ")
+		l = feishuSubFontTagRe.ReplaceAllString(l, "")
+		l = feishuSubBrTagRe.ReplaceAllString(l, " ")
+		l = mdMarks.Replace(l)
+		l = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l), "#>-*•▸ "))
+		if l != "" {
+			return collapseSingleLine(l)
 		}
 	}
 	return pick.label()

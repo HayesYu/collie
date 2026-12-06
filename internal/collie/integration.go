@@ -826,11 +826,7 @@ func (m *IntegrationManager) redact(s string) string {
 }
 
 func (m *IntegrationManager) notifyChanged() {
-	if m.sp != nil {
-		m.sp.mu.Lock()
-		m.sp.changed()
-		m.sp.mu.Unlock()
-	}
+	m.sp.markChanged()
 }
 
 func (m *IntegrationManager) reportHealth(kind string, state HealthState, detail string) {
@@ -1384,7 +1380,7 @@ func (s *managerSink) EmitHuman(ctx context.Context, ev HumanEvent) error {
 		sp.untrackPendingLocked(pickTarget.ID)
 		sp.persistEntryMutationLocked(pickTarget)
 		entryID = pickTarget.ID
-		sp.changed()
+		sp.changedLocked()
 		promptText = "[The human picked option \"" + clip(oneLine(text), 300) + "\" in reply to your message \"" + clip(pickTarget.Text, 240) + "\"]\n" + promptText
 	} else {
 		beforeIdx := len(sp.st.Entries)

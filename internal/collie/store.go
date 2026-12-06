@@ -2,6 +2,7 @@ package collie
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -79,6 +80,7 @@ type Worker struct {
 	AskSilenced       bool      `json:"ask_silenced,omitempty"`
 	ReportAt          time.Time `json:"report_at,omitempty"`
 	Ended             bool      `json:"ended,omitempty"`
+	EndedAt           time.Time `json:"ended_at,omitzero"`
 	// Stopped records an explicit `collie stop` so herdr pane-recovery polling
 	// never resurrects the worker or fires follow-up failure alerts.
 	Stopped bool `json:"stopped,omitempty"`
@@ -106,6 +108,14 @@ type Worker struct {
 	// cwdFallbackNote holds an in-memory notice when spawn fell back to home (~)
 	// because the requested cwd did not exist and could not be created.
 	cwdFallbackNote string
+}
+
+// markEnded preserves the first end time across repeated stops and later cleanup.
+func (w *Worker) markEnded(at time.Time) {
+	if !w.Ended {
+		w.EndedAt = at
+	}
+	w.Ended = true
 }
 
 const (
@@ -229,6 +239,10 @@ type Entry struct {
 	// Marked by Collie (--reversible) when an --opt decision is safely reversible
 	// and eligible for one-click batch "apply recommended" of its first option.
 	Reversible bool `json:"reversible,omitempty"`
+	// ApprovalAction records an explicit external-write approval scope bound via
+	// --approval-action / SetApprovalScope ("feishu_reply", "forge_comment",
+	// "peer_send", or "external" when target/options were explicitly scoped).
+	ApprovalAction string `json:"approval_action,omitempty"`
 	// External chat channel that originated this entry (e.g. "feishu"), empty for Web UI.
 	Channel string `json:"channel,omitempty"`
 	// ClientMsgID echoes the sender's idempotency token so optimistic UI entries
@@ -485,26 +499,34 @@ func cleanSourceContext(s string) string {
 	return s
 }
 
-// SearchHit is one matched user/collie message in a conversation search.
+// SearchHit is one matched item in a conversation, worker, topic, memory or
+// file search. Entry hits keep their original fields for backward compatibility.
 type SearchHit struct {
-	ID            string    `json:"id"`
-	Role          string    `json:"role"`
-	At            time.Time `json:"at"`
-	Snippet       string    `json:"snippet"`
-	Topic         string    `json:"topic,omitempty"`
-	InPlace       bool      `json:"in_place,omitempty"`
-	TargetID      string    `json:"target_id,omitempty"`
-	SourceLabel   string    `json:"source_label,omitempty"`
-	SourceURL     string    `json:"source_url,omitempty"`
-	SourceHandoff bool      `json:"source_handoff,omitempty"`
+	ID            string          `json:"id"`
+	Role          string          `json:"role"`
+	At            time.Time       `json:"at"`
+	Snippet       string          `json:"snippet"`
+	Topic         string          `json:"topic,omitempty"`
+	InPlace       bool            `json:"in_place,omitempty"`
+	TargetID      string          `json:"target_id,omitempty"`
+	SourceLabel   string          `json:"source_label,omitempty"`
+	SourceURL     string          `json:"source_url,omitempty"`
+	SourceHandoff bool            `json:"source_handoff,omitempty"`
+	Kind          string          `json:"kind,omitempty"`
+	Title         string          `json:"title,omitempty"`
+	Thread        string          `json:"thread,omitempty"`
+	Route         json.RawMessage `json:"route,omitempty"`
+	Score         float64         `json:"score,omitempty"`
 }
 
 // SearchResult is the response payload of GET /api/super/search.
 type SearchResult struct {
-	Query   string      `json:"query"`
-	Results []SearchHit `json:"results"`
-	Total   int         `json:"total"`
-	HasMore bool        `json:"has_more"`
+	Query      string      `json:"query"`
+	Results    []SearchHit `json:"results"`
+	Total      int         `json:"total"`
+	HasMore    bool        `json:"has_more"`
+	Scope      string      `json:"scope,omitempty"`
+	NextCursor string      `json:"next_cursor,omitempty"`
 }
 
 // A Quote is what a reply answers: a message of yours, a worker report/event, or a timer.
@@ -518,16 +540,124 @@ type Quote struct {
 	SourceHandoff bool   `json:"source_handoff,omitempty"` // copied app-handoff hint from the quoted entry
 }
 
+const (
+	maxTimerRuns            = 10
+	timerRunSummaryMaxRunes = 80
+	timerRunOrphanTimeout   = 30 * time.Minute
+
+	timerRunStatusRunning    = "running"
+	timerRunStatusReplied    = "replied"
+	timerRunStatusDispatched = "dispatched"
+	timerRunStatusSilent     = "silent"
+	timerRunStatusSkipped    = "skipped"
+	timerRunStatusFailed     = "failed"
+)
+
+// TimerRun records one recent execution of a custom timer or official routine.
+type TimerRun struct {
+	TriggerID string     `json:"trigger_id,omitempty"`
+	FiredAt   time.Time  `json:"fired_at"`
+	EndedAt   *time.Time `json:"ended_at,omitempty"`
+	Status    string     `json:"status"` // running | replied | dispatched | silent | skipped | failed
+	Summary   string     `json:"summary,omitempty"`
+	EntryID   string     `json:"entry_id,omitempty"`
+	Worker    string     `json:"worker,omitempty"`
+}
+
+func cloneTimerRuns(in []TimerRun) []TimerRun {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]TimerRun, len(in))
+	for i, r := range in {
+		if r.EndedAt != nil {
+			t := *r.EndedAt
+			r.EndedAt = &t
+		}
+		out[i] = r
+	}
+	return out
+}
+
+func cleanTimerRunSummary(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	if len(s) <= timerRunSummaryMaxRunes || utf8.RuneCountInString(s) <= timerRunSummaryMaxRunes {
+		return s
+	}
+	limit := timerRunSummaryMaxRunes - 1
+	n := 0
+	for i := range s {
+		if n == limit {
+			return strings.TrimRightFunc(s[:i], unicode.IsSpace) + "…"
+		}
+		n++
+	}
+	return s
+}
+
+func prependTimerRun(runs []TimerRun, run TimerRun) []TimerRun {
+	run.Summary = cleanTimerRunSummary(run.Summary)
+	if run.EndedAt != nil {
+		t := *run.EndedAt
+		run.EndedAt = &t
+	}
+	keep := len(runs)
+	if keep >= maxTimerRuns {
+		keep = maxTimerRuns - 1
+	}
+	out := make([]TimerRun, 0, keep+1)
+	out = append(out, run)
+	for i := 0; i < keep; i++ {
+		r := runs[i]
+		if r.EndedAt != nil {
+			t := *r.EndedAt
+			r.EndedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func convergeOrphanTimerRuns(runs []TimerRun, now time.Time) bool {
+	changed := false
+	for i := range runs {
+		if runs[i].Status == timerRunStatusRunning && !runs[i].FiredAt.IsZero() && now.Sub(runs[i].FiredAt) > timerRunOrphanTimeout {
+			end := now
+			runs[i].Status = timerRunStatusFailed
+			runs[i].EndedAt = &end
+			changed = true
+		}
+	}
+	return changed
+}
+
 type Timer struct {
-	ID      string     `json:"id"`
-	Spec    string     `json:"spec"` // "in 30m" | "every 2h" | "daily 09:00" | "weekdays 09:00" | "weekly mon,thu 09:00" | "at 2026-11-18 09:00"
-	Thread  string     `json:"thread"`
-	Target  string     `json:"target,omitempty"` // worker name; empty = router
-	Text    string     `json:"text"`
-	NextRun time.Time  `json:"next_run"`
-	LastRun *time.Time `json:"last_run,omitempty"`
-	Enabled bool       `json:"enabled"`
-	Owner   string     `json:"owner,omitempty"`
+	ID        string     `json:"id"`
+	Spec      string     `json:"spec"` // "in 30m" | "every 2h" | "daily 09:00" | "weekdays 09:00" | "weekly mon,thu 09:00" | "at 2026-11-18 09:00"
+	Thread    string     `json:"thread"`
+	Target    string     `json:"target,omitempty"` // worker name; empty = router
+	Text      string     `json:"text"`
+	NextRun   time.Time  `json:"next_run"`
+	LastRun   *time.Time `json:"last_run,omitempty"`
+	Enabled   bool       `json:"enabled"`
+	Owner     string     `json:"owner,omitempty"`
+	FireCount int        `json:"fire_count,omitempty"`
+	Runs      []TimerRun `json:"runs,omitempty"`
 }
 
 // Policy is the deterministic fast-path filter for one trigger source.
@@ -602,6 +732,9 @@ type Settings struct {
 	// Soft cap of live managed workers per machine before LRU hibernation kicks
 	// in for idle workers (>=15m): 0 means default (6), -1 disables cap LRU.
 	WorkerMaxLivePerMachine int `json:"worker_max_live_per_machine,omitempty"`
+	// Optional local loopback web plugin ID to redirect authenticated `/`
+	// navigations to (`/plugins/<id>/`). Empty (default) serves native `/`.
+	DefaultWebPlugin string `json:"default_web_plugin,omitempty"`
 }
 
 type State struct {

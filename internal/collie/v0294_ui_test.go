@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebV0294UIPolishAndReplyToGuard(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -29,9 +26,10 @@ assert.ok(cssSrc.includes(".working-row { padding: 0 16px 18px; }"), "mobile wor
 assert.ok(!cssSrc.includes(".collie-top::after"), ".collie-top::after must be removed so header stays seamless when static or scrolled");
 assert.ok(!cssSrc.includes(".collie-top.is-scrolled"), ".collie-top.is-scrolled hairline must be removed");
 
-// 1c) #crew readable horizontal strip: hides secondary agent kind on overflow, never crushes chip names with .is-tight
-assert.ok(cssSrc.includes(".crew.is-no-kind .chip .k { display: none; }"), "crew tier 1 must hide secondary agent kind");
-assert.ok(!cssSrc.includes(".crew.is-tight") && cssSrc.includes("max-inline-size: 184px"), "crew chips must preserve readable width and scroll horizontally instead of crushing");
+// 1c) Deprecated #crew top strip removed cleanly from HTML/CSS/JS while preserving .td-workers and .mem-crew
+assert.ok(!htmlSrc.includes('id="crew"') && !cssSrc.includes("#crew") && !cssSrc.includes(".crew "), "deprecated #crew strip must be removed from HTML and CSS");
+assert.ok(cssSrc.includes(".td-workers") && cssSrc.includes(".mem-crew"), "shared .td-workers and valid .mem-crew styles must remain intact");
+assert.ok(!appSrc.includes("function syncCrewCompact") && !appSrc.includes("function patchCrewStrip"), "deprecated syncCrewCompact/patchCrewStrip dead code must be removed");
 
 // 1d) Whole-card clickable .snap-card without redundant .snap-open-btn box
 assert.ok(!cssSrc.includes(".snap-open-btn"), "redundant .snap-open-btn button box must be removed");
@@ -99,6 +97,8 @@ function makeEl(id = "") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -178,7 +178,7 @@ ctx.globalThis = ctx;
 const marker = "  boot();\n})();";
 const instrumented = appSrc.replace(
   marker,
-  "  globalThis.__test = { sup, syncNotebookVisibility, renderNotebook, setNotesExpanded, getNotesExpanded: () => notesExpanded, setNotebookData: (d) => { notebookData = d; }, setView: (v) => { view = v; }, syncCrewCompact, renderEntryArtifacts, replyOptsMarkup, setReply, getReplyTo: () => replyTo, reconcileStaleReplyTo, openThreadDrawer, route };\n})();"
+  "  globalThis.__test = { sup, syncNotebookVisibility, renderNotebook, setNotesExpanded, getNotesExpanded: () => notesExpanded, setNotebookData: (d) => { notebookData = d; }, setView: (v) => { view = v; }, renderEntryArtifacts, replyOptsMarkup, setReply, getReplyTo: () => replyTo, reconcileStaleReplyTo, openThreadDrawer, route };\n})();"
 );
 vm.runInNewContext(instrumented, ctx, { filename: "web/app.js" });
 const T = ctx.__test;
@@ -229,21 +229,6 @@ doc.dispatch("keydown", { key: "Escape" });
 assert.equal(getEl("#collie-menu").hidden, true);
 assert.equal(getEl("#notes-pane").classList.contains("is-hidden"), false, "Escape closing more menu must restore floating notebook");
 
-// 2b) #crew single-pass compacting: hides agent kind on overflow while keeping chips readable for horizontal scrolling (no .is-tight crush)
-const crew = makeEl("crew-test");
-crew.children = [{}, {}, {}, {}, {}, {}];
-crew.clientWidth = 500;
-Object.defineProperty(crew, "scrollWidth", {
-  get() {
-    if (crew.classList.contains("is-no-kind")) return 620;
-    return 900;
-  },
-});
-T.syncCrewCompact(crew);
-assert.equal(crew.classList.contains("is-no-kind"), true, "overflowing crew must hide agent kind first");
-assert.equal(crew.classList.contains("is-tight"), false, "overflowing crew must NOT crush chips with .is-tight");
-assert.equal(crew.style.getPropertyValue("--crew-chip-max"), "", "crew must NOT dynamically crush chip width via --crew-chip-max");
-
 // 2d) Whole-card clickable .snap-card without 分屏预览 button box
 const snapHtml = T.renderEntryArtifacts({ id: "e90", role: "collie", text: "见 ~/work/prototype.html", files: ["~/work/prototype.html"] });
 assert.ok(snapHtml.includes('<button type="button" class="snap-head" data-open-file="~/work/prototype.html"'), "snap-card head must be a clickable button opening the file");
@@ -292,9 +277,7 @@ assert.equal(T.getReplyTo()?.entry, "e103", "opening thread drawer must preserve
 
 console.log("OK: all v0.2.94 UI & replyTo guard checks passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("v0.2.94 UI checks failed: %v\n%s", err, string(out))
 	}

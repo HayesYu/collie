@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,10 +16,7 @@ import (
 //     unread decision card / while #pending-wrap is expanded.
 func TestWebIOSKeyboardBottomGapAndJumpButtonRegression(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -135,6 +131,8 @@ function makeEl(id = "", tagName = "DIV") {
     getAnimations() { return []; },
     getBoundingClientRect() { return { top: 0, left: 0, right: 420, bottom: 600, width: 420, height: 600 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -471,8 +469,7 @@ assert.equal(superJump.hidden, false, "multi-screen unread backlog (fitsAtBottom
 
 console.log("OK: iOS keyboard bottom gap & mobile #super-jump regression verified");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("iOS keyboard bottom gap & jump button test failed: %v\n%s", err, string(out))
 	}

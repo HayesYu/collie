@@ -507,7 +507,7 @@ func TestLocalPluginProxyHTMLRewriteAndShim(t *testing.T) {
 	}
 
 	// Optional runtime JS verification of the injected shim via node when available.
-	if nodeBin, err := exec.LookPath("node"); err == nil {
+	if _, err := exec.LookPath("node"); err == nil {
 		shim := string(buildPluginProxyShimScript("/plugins/board"))
 		jsCode := strings.TrimSuffix(strings.TrimPrefix(shim, "<script>"), "</script>")
 		harness := `
@@ -536,7 +536,7 @@ const es = new EventSource("/api/events");
 if (!(es instanceof EventSource)) throw new Error("EventSource instanceof broken");
 console.log(JSON.stringify(seen));
 `
-		out, err := exec.Command(nodeBin, "-e", harness).CombinedOutput()
+		out, err := runNodeScript(t, harness)
 		if err != nil {
 			t.Fatalf("node shim harness failed: %v\n%s", err, string(out))
 		}

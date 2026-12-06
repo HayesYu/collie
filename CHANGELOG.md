@@ -4,6 +4,63 @@ All notable changes to Collie are documented in this file. Each release includes
 
 ---
 
+## v0.4.3 (2026-12-06)
+
+### Highlights
+
+- **Opt-In Default Web Plugin Homepage & Service Auto-Start (`#17 by @patric-lynn`) (`internal/collie/{local_plugins.go,local_plugins_ops.go,local_plugins_probe.go,local_plugins_install.go,local_plugins_api.go,local_plugin_proxy.go,cli_plugin.go,server.go,store.go,super.go,superapi_settings.go,default_web_plugin_test.go}`, `web/`)**:
+  - Added opt-in Hub-startup auto-start for local service plugins (`auto_start` in `.meta.json`, `POST /api/super/plugins/{id}/autostart`, `collie plugin autostart <id> [on|off]`, and Integrations toggle), plus opt-in default web plugin homepage redirection (`Settings.default_web_plugin`, `collie plugin default-web [id | --clear]`, safe `/?native=1` / `?pair` / `?peer_invite` escape hatches, loopback health/TCP fallback to native UI, and auto-clearing on plugin uninstall).
+- **Worker `EndedAt` 12h Retention & Archived Workers in Cmd+K Read-Only Drawer (`#16 by @Sunny15151`) (`internal/collie/{store.go,super_loop.go,superapi.go,superapi_worker_stop.go,worker_gc.go,worker_error.go,ended_worker_report_test.go,sidebar_task_search_contract_test.go}`, `web/{cache.js,js/{05-collie-search.js,06-collie-asks-compose.js,11-sessions-prefs-devices.js,14-files-lightbox.js,15-drawer-shell-sidebar-dock.js,18-worker-drawer.js}}`)**:
+  - Persisted `Worker.ended_at` (`markEnded`) across stop/gone/failure/GC paths so long-running workers (`>12h`) stay visible in `/api/super` for 12 hours after completion rather than vanishing immediately.
+  - Surfaced archived Collie workers on demand in `Cmd+K` search and sidebar inline filter, opening archive-only runs in an isolated read-only Worker drawer (`archiveOnly` mode matched by session key so reused worker names never collide with live panes).
+- **Unified FTS5 Search, Contentless Index & Fast History Queries (`internal/collie/{search_index.go,search_tokenize.go,super_search.go,memapi.go,db.go,store.go,search_fts_test.go}`)**:
+  - Added a unified SQLite FTS5 index (`content=''`, `contentless_delete=1`) spanning chat entries, workers, topics, memory notes/dreams, and workspace files with incremental watermark reconciliation, shutdown-safe backfill, automatic WAL checkpoints, and 4 KB UTF-8 caps on archived worker bodies.
+  - Extended `GET /api/super/search` with `scope` (`chat` / `worker` / `topic` / `memory` / `file` / `all`) and cursor pagination (`cursor` / `next_cursor`), ranking non-chat hits by BM25 + recency while preserving newest-first `chat` ordering; served `GET /api/super/memory/search` from the FTS5 index with compact snippet-only payloads by default (`summary_only=true`, opt-in `include_text=1` / `full=1`).
+  - Rewrote `entryHistory` and sibling history queries to indexed `UNION ALL` merge plans, eliminating temporary B-tree sorts on `GET /api/super/earlier`.
+- **Interactive UX Upgrades: Thinking-Effort Picker, Delegate-Decision Chip, Pending Micro-States, Quota Usage Footer & Timer Run History (`internal/collie/{msg_lifecycle.go,timer_runs.go,briefing.go,approval.go,superapi_timers.go,token_usage.go,quota.go}`, `web/{index.html,i18n.js,quota.js,quota.css,css/*,js/*}`, `docs/demo/`)**:
+  - Added a segmented thinking-effort picker inside the Collie header popover (with localized effort chips and automatic idle handover on change) and a restrained token usage footer (today/7d totals plus a generic link to any installed usage plugin) in the Quota panel.
+  - Added a lightweight `Your call` quick-delegate chip on multi-option `--opt` decision cards while keeping external-write approval tokens strictly human-activated (`Entry.approval_action`) and structural exemptions intact; polished tilted paw micro-states, frameless decision receipts, bidirectional GPU FLIP on option clicks, cross-floor jump-to-reply pills, and unread-return jump on send.
+  - Added minimal pending-state micro-indicators (`queued` / `processing` / `missed`) with per-entry recovery on unclosed human messages (`msg_states`), restored the Automation Inbox tab, and added lightweight recent execution history (`runs`, up to 10 entries) for custom timers and built-in routines.
+  - Surfaced clickable linked topics in the Worker drawer header (`#wd-topic-btn` / `#wd-topic-menu`), unified monochrome engine icons + friendly model/effort badges across views, rendered Hub auto-retry prompts as quiet timeline notices (`Kind="retry"`), hid noisy scrollbars, and hardened iOS/iPadOS viewport scale and keyboard-dismiss stability.
+- **Plugin Update Checks, One-Click Update UI & Peer Loopback Guards (`internal/collie/{local_plugins_updates.go,local_plugins.go,local_plugins_install.go,local_plugins_validate.go,peer.go}`, `web/{i18n.js,css/04-integrations-peers.css,js/07-automation-integrations.js,js/08-peers.js}`, `docs/demo/`)**:
+  - Added non-blocking periodic read-only plugin update checks (via optional `COLLIE_PLUGIN_CATALOG_URL` HTTPS catalog, local manifest reads, or deduplicated `git ls-remote` with TTL caching and error backoff), persistent `RepoURL` fallback when local install paths move, `web_url` diff confirmation gates, and Web UI update badges + batch preview/apply modals.
+  - Refused generating loopback-only Peer invite cards (`peer_loopback_only_generate`) and separated loopback-card pairing failures (`peer_loopback_card`) from self-pairing (`peer_self_add`) with localized guidance.
+- **Worker Startup Hardening, Mid-Response Error Recovery & Hub Concurrency Guards (`internal/collie/{super_worker_runtime.go,super_workers.go,worker_error.go,worker_gc.go,trust.go,super_loop.go,super.go,feishu_card_sanitize.go}`)**:
+  - Bound worker panes early during spawn, pre-trusted workspace directories for Claude bypass mode, recovered orphaned `starting` workers, and added a startup watchdog.
+  - Closed silent-worker guard gaps, auto-distinguished mid-turn `collie report` updates from closing reports without suppressing error or background-task checks, recovered stale-working mid-response API errors with automatic retry, calmed auto-retrying workers in the sidebar while surfacing unread terminal errors and selectable drawer diagnostics (`retry_count`), and hardened Feishu card sanitization.
+  - Hardened Hub concurrency via compile-time `changedLocked()` enforcement, deep-cloned published snapshots (`superStateWithLive` and `cloneStateForFlush`), and worker generation guards across `worker_gc.go` and stop/auth/quota handlers.
+- **Performance, Memory-Stripped Serving & Modular Architecture Refactors (`internal/collie/{state_broadcaster.go,superapi*.go,chat_*.go,feishu_*.go,super_loop*.go,local_plugins_*.go}`, `web/{bundle.go,js/*,css/*}`, `internal/nodetest/`)**:
+  - Added single-pass in-memory lexical stripping for served `/app.js`, `/app.css`, and `/index.html` inside `web.BundleFS` (zero build toolchain, keeping first-screen gzip transfer well within the 900 KB budget).
+  - Decoupled `Super.mu` from SQLite flushes, split `stateBroadcaster` refreshes by event source with unified worker snapshot locking and slimmer ended-worker views, optimized incremental transcript todo scanning, sidebar topic takeover (`O(W+A)`), `drawThread` turn diffing, incremental rich-node hydration, and rAF SSE coalescing, and removed dead `#crew` DOM paths.
+  - Split backend and frontend hotspots by domain (`superapi.go`, `chat.go`, `feishu_ws.go`, `local_plugins.go`, `super_loop.go`, `04-collie-chat.js`, `06-collie-onboarding-asks.js`, `12-agent-view.js`), converged `DrawerShell` / `ScrollController` / `anchorPopover()`, tokenized CSS overlay z-index layers, and added Node test memory/cycle caging (`internal/nodetest`) plus `herdr` systemd scope memory limits.
+
+### Client / API Changes
+
+- **Default Web Plugin Homepage & Service Auto-Start (`POST /api/super/plugins/{id}/autostart`, `GET/POST /api/super/settings`, `POST /api/login`, `GET /`, `GET /api/super/plugins`, `collie plugin`) — additive, backward compatible**:
+  - Added `POST /api/super/plugins/{id}/autostart` (`{"auto_start": bool}`) and optional `LocalPluginView.auto_start` (`bool`); CLI adds `collie plugin autostart <id> [on|off]` and `collie plugin default-web [id | --clear] [--json]`.
+  - `Settings` adds optional `default_web_plugin` (`string`); `POST /api/super/settings` validates eligible loopback web plugins (error code `"invalid_default_web_plugin"`), `POST /api/login` returns optional `redirect` (`"/plugins/<id>/"`), and authenticated browser `GET /` redirects to the healthy configured plugin unless bypassed (`/?native=1`, `?pair`, `?peer_invite`, or `X-Collie-Native`).
+- **Unified Scoped Search & Memory Snippet Search (`GET /api/super/search`, `GET /api/super/memory/search`) — additive, backward compatible**:
+  - `GET /api/super/search` adds optional `scope` (`"chat"` default, `"worker"`, `"topic"`, `"memory"`, `"file"`, `"all"`) and `cursor` query parameters; `SearchResult` adds optional `scope` and `next_cursor`; `SearchHit` adds optional `kind`, `title`, `thread`, `route`, and `score`.
+  - `GET /api/super/memory/search` returns compact snippet-only hits (`summary_only: true`, `snippet`, `hits`, empty `text`) by default; pass `include_text=1` or `full=1` to include full file text.
+- **Message Pending Lifecycle States & Approval Action Scope (`GET /api/super`, SSE `super`) — additive, backward compatible**:
+  - `superView` adds optional `msg_states` (`map[string]MsgStateView`: `{state: "queued" | "processing" | "missed", reason?, since?}`) for active unclosed human `chat:main` entries; `RouterView` adds optional `router_busy` (`bool`) and `deliver_after` (`map[string]int64`).
+  - `Entry` adds optional `approval_action` (`string`, `omitempty`) when scoped to an external-write approval token.
+- **Worker/Agent Metadata, `ended_at` Retention, Retry Counts, Transcript Retry Kind & Ended View Slimming (`GET /api/state`, `GET /api/super`, `GET /api/history`, `GET /api/panes/{id}/events`, `GET /api/transcript`) — additive, backward compatible**:
+  - `Worker` (`GET /api/super` / SSE `super`) adds optional `ended_at` (`time.Time`, `omitzero`) for 12h completion-based retention (falling back to `created_at` for legacy records); ended views tighten `last_report` clipping to 160 runes and clip `task` to 120 runes after 1 hour (`last_report_clipped: true`; full details remain at `GET /api/super/worker/{name}`).
+  - `AgentView` (`GET /api/state` / SSE `state`) adds optional `model` (`string`), `effort` (`string`), and `retry_count` (`int`); `Ended` (`GET /api/history`) adds optional `model` and `effort`.
+  - Transcript `Message.kind` adds `"retry"` for Hub-injected automatic retry/resume prompts.
+- **Timer & Routine Run History (`GET /api/super/timers`) — additive, backward compatible**:
+  - `Timer` adds optional `runs` (`[]TimerRun`, newest first, max 10: `{trigger_id?, fired_at, ended_at?, status, summary?, entry_id?}`); `GET /api/super/timers` adds `routine_runs` (`map[string][]TimerRun`).
+- **Quota Token Usage & Usage-Plugin Link (`GET /api/quota`, SSE `quota`) — additive, backward compatible**:
+  - `QuotaSnapshot` and `MachineQuota` add optional `token_usage` (`{today_tokens?, week_tokens?}`); `QuotaSnapshot` adds optional `usage_link` (`{plugin_id?, name, url}`) auto-discovered from installed usage plugins.
+- **Plugin Update Check Fields (`GET /api/super/plugins`) — additive, backward compatible**:
+  - `LocalPluginView` adds optional `latest_version`, `update_available` (`bool`), and `update_check_error`; `LocalPluginsSummary` adds optional `update_available` (`int`).
+- **Peer Invite Structured Error Codes (`POST /api/super/peers/invite`, `POST /api/super/peers/pair`) — additive, backward compatible**:
+  - Error responses add stable `code` values (`"peer_loopback_only_generate"`, `"peer_loopback_card"`, `"peer_self_add"`) alongside human-readable messages.
+- **Breaking changes**: None.
+
+---
+
 ## v0.4.2 (2026-12-05)
 
 ### Highlights

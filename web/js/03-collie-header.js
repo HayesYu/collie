@@ -91,7 +91,10 @@
     }
     if (el._key !== key) return;
     const parts = [];
-    if (model) parts.push(esc(model.split("/").pop()) + (r.model ? "" : esc(tx("common.defaultParen", "（默认）"))));
+    if (model) {
+      const fm = friendlyModelDisplay(model, { info: r.kind ? modelInfoResolved[normModelKind(r.kind) + "@"] : null, kind: r.kind, effort: r.effort, keepEffortInName: !r.effort });
+      parts.push(esc(fm.name || model.split("/").pop()) + (r.model ? "" : esc(tx("common.defaultParen", "（默认）"))));
+    }
     if (r.effort) parts.push(esc(tx("effort.prefix", "思考 {v}", { v: EFFORT_LABEL[r.effort] || r.effort })));
     el.innerHTML = parts.join(" · ");
     el.title = tx("collie.modelTitle", "Collie 自己用的模型{model}{effort}（设置 → Collie 与派活）", { model: model ? tx("collie.modelColon", "：{model}", { model }) : "", effort: r.effort ? tx("collie.effortComma", "，思考强度 {effort}", { effort: r.effort }) : "" });
@@ -109,7 +112,7 @@
   let chpSettingsStale = false, chpSettingsDirty = false, chpSettingsSeq = 0, chpSettingsInflight = null;
   let chpSettingsRouterModel = null, chpSettingsRouterKind = null, chpSettingsRouterPending = null;
   let chpSettingsHandledKey = "";
-  let chpBusy = false, chpModelSaving = null;
+  let chpBusy = false, chpModelSaving = null, chpEffortSaving = null;
   let chpHandoverDoneAt = 0, chpPrevHandover = false;
   let chpReposRaf = 0;
   let chpEngines = null, chpEnginesLoaded = false;
@@ -143,10 +146,7 @@
     return isPopoverShown(pop);
   }
   function supportsChpNativeAnchor() {
-    try {
-      return typeof CSS !== "undefined" && !!CSS.supports
-        && CSS.supports("position-area: block-end");
-    } catch { return false; }
+    return supportsNativeAnchorPositioning();
   }
   const chpKindKey = (k) => (k === "antigravity" ? "agy" : k === "cursor-agent" ? "cursor" : (k || "claude"));
   const chpRouterKindKey = (k) => (k ? chpKindKey(k) : "");
@@ -216,6 +216,17 @@
       return typeof chpSettingsBase.router_model === "string" ? chpSettingsBase.router_model : "";
     }
     return typeof r.model === "string" ? r.model : "";
+  }
+  // Thinking effort picked in the header popover: saved settings win (an empty
+  // string means 默认), the live router value is only the fallback before the
+  // first /api/super/settings refresh or when the settings snapshot drifted.
+  function chpResolvedEffort(r = sup.router) {
+    r = r || {};
+    if (chpUseSettingsBase(r) && chpSettingsBase && typeof chpSettingsBase.router_effort === "string") {
+      return chpSettingsBase.router_effort.trim().toLowerCase();
+    }
+    const raw = ((chpSettingsBase && chpSettingsBase.router_effort) || r.effort || "");
+    return String(raw || "").trim().toLowerCase();
   }
   function chpCurrentKind() {
     const r = sup.router || {};
@@ -295,15 +306,99 @@
     return { dot: "online", human: tx("collie.head.online", "在线"), idle: true, active: false, warn, pct, handover: false };
   }
 
+  const chpWarmCatalogKeys = new Set();
+  function chpCandidateKinds(r, primaryKind = "") {
+    const setObj = (chpSettingsLoaded && chpSettingsBase) || autoCache?.settings?.data?.settings || null;
+    const preferSet = !!(setObj?.router_kind) && !r?.fallback_active && (!chpSettingsLoaded || !chpSettingsDrifted(r));
+    const raw = preferSet
+      ? [primaryKind, setObj.router_kind, r?.kind || "", onb.data?.current || ""]
+      : [primaryKind, r?.kind || "", setObj?.router_kind || "", onb.data?.current || ""];
+    const out = [];
+    for (const k of raw) {
+      const nk = chpRouterKindKey(k);
+      if (nk && !out.includes(nk)) out.push(nk);
+    }
+    return out;
+  }
+  function chpCatalogForKind(k) {
+    if (!k) return null;
+    const nk = typeof normModelKind === "function" ? normModelKind(k) : k;
+    for (const info of [
+      chpModelsKind === k ? chpModelsInfo : null,
+      chpModelsKind === nk ? chpModelsInfo : null,
+      modelInfoResolved[k + "@"],
+      modelInfoResolved[nk + "@"],
+      onbModelInfo(chpWebKindOf(k)),
+    ]) {
+      if (info && Array.isArray(info.models) && info.models.length) return info;
+    }
+    return null;
+  }
+  function chpResolveModelLabel(rawId, r, opts = {}) {
+    const id = String(rawId || "").trim();
+    if (!id) return "";
+    const kinds = chpCandidateKinds(r, opts.primaryKind || "");
+    const sepEffort = normalizeEffortValue(opts.effort);
+    const keepEff = !sepEffort;
+    for (const k of kinds) {
+      const info = chpCatalogForKind(k);
+      const hit = info?.models?.find((m) => m && m.id === id && (m.label || m.displayName || m.display_name));
+      if (hit) return friendlyModelDisplay(id, { info, kind: k, effort: sepEffort, keepEffortInName: keepEff }).name;
+    }
+    for (const info of Object.values(modelInfoResolved)) {
+      const hit = info?.models?.find((m) => m && m.id === id && (m.label || m.displayName || m.display_name));
+      if (hit) return friendlyModelDisplay(id, { info, effort: sepEffort, keepEffortInName: keepEff }).name;
+    }
+    if (!cachePreAuth && typeof modelsFor === "function") {
+      for (const k of kinds) {
+        const nk = typeof normModelKind === "function" ? normModelKind(k) : k;
+        if (hasModelCatalog(modelInfoResolved[nk + "@"])) continue;
+        const warmKey = `${nk}|${id}`;
+        if (chpWarmCatalogKeys.has(warmKey)) continue;
+        chpWarmCatalogKeys.add(warmKey);
+        modelsFor(nk, "").then((info) => {
+          if (hasModelCatalog(info)) renderCollieHead();
+        }).catch(() => {});
+      }
+    }
+    return friendlyModelDisplay(id, { effort: sepEffort, keepEffortInName: keepEff }).name;
+  }
+  function chpHeadEngineKind(r) {
+    const kinds = chpCandidateKinds(r);
+    if (!kinds.length) return "";
+    for (const k of kinds) {
+      const raw = String(k || "").trim().toLowerCase();
+      const alias = KIND_GLYPH_ALIAS[raw] || raw;
+      if ((alias && GLYPHS[alias]) || (raw && pluginById.has(raw))) return k;
+    }
+    return kinds[0];
+  }
+  function chpHeadEngineGlyph(r) {
+    const k = chpHeadEngineKind(r);
+    return k ? engineGlyph(k) : "";
+  }
+  function chpHeadEffort(r) {
+    r = r || {};
+    if (r.alive && r.pending) return "";
+    const raw = r.alive
+      ? (typeof r.effort === "string" ? r.effort : (chpUseSettingsBase(r) ? chpSettingsBase.router_effort : ""))
+      : ((chpUseSettingsBase(r) && typeof chpSettingsBase.router_effort === "string" ? chpSettingsBase.router_effort : "") || r.effort || "");
+    const eff = String(raw || "").trim().toLowerCase();
+    if (!eff || eff === "default") return "";
+    return eff;
+  }
+  function chpHeadEffortLabel(rawEffort) {
+    const eff = String(rawEffort || "").trim().toLowerCase();
+    if (!eff || eff === "default") return "";
+    return EFFORT_LABEL[eff] || eff;
+  }
   function chpPendingTargetName(r) {
     if (chpPendingModelName) return chpPendingModelName;
     const setObj = (chpSettingsLoaded && chpSettingsBase) || autoCache?.settings?.data?.settings;
     const targetModel = setObj && typeof setObj.router_model === "string" ? setObj.router_model : null;
     if (targetModel === null || targetModel === (r?.model || "")) return "";
     if (targetModel === "") return tx("collie.head.modelDefault", "默认模型");
-    const targetKind = chpKindKey(setObj.router_kind || r?.kind || "claude");
-    const info = (chpModelsKind === targetKind ? chpModelsInfo : null) || modelInfoResolved[targetKind + "@"];
-    return (info?.models || []).find((m) => m && m.id === targetModel)?.label || onbHumanModelId(targetModel);
+    return chpResolveModelLabel(targetModel, r, { primaryKind: setObj.router_kind || r?.kind || "claude" });
   }
   function chpHeadModelText(r) {
     r = r || {};
@@ -315,16 +410,31 @@
           : tx("collie.head.modelPendingSub", "已选 {name} · 空闲后生效", { name: pendingName });
       }
     }
-    const kind = chpRouterKindKey((chpUseSettingsBase(r) && chpSettingsBase.router_kind) || r.kind || onb.data?.current || "");
-    const info = kind ? ((chpModelsKind === kind && chpModelsInfo) || modelInfoResolved[kind + "@"] || onbModelInfo(chpWebKindOf(kind))) : null;
-    const rawId = (r.alive ? r.model : (chpResolvedCheckedModel(r) || r.model)) || r.model || chpResolvedCheckedModel(r) || onb.data?.model || info?.default || "";
-    if (!rawId) return kind ? tx("collie.head.modelDefault", "默认模型") : "";
-    return info?.models?.find((m) => m?.id === rawId)?.label || onbHumanModelId(rawId);
+    const kinds = chpCandidateKinds(r);
+    const primaryKind = kinds[0] || "";
+    let defId = "";
+    for (const k of kinds) {
+      const info = chpCatalogForKind(k);
+      if (info?.default) { defId = info.default; break; }
+    }
+    const rawId = (r.alive ? r.model : (chpResolvedCheckedModel(r) || r.model)) || r.model || chpResolvedCheckedModel(r) || onb.data?.model || defId || "";
+    if (!rawId) return primaryKind ? tx("collie.head.modelDefault", "默认模型") : "";
+    return chpResolveModelLabel(rawId, r, { primaryKind, effort: chpHeadEffort(r) });
+  }
+  function chpHeadRawModelId(r) {
+    r = r || {};
+    const kinds = chpCandidateKinds(r);
+    let defId = "";
+    for (const k of kinds) {
+      const info = chpCatalogForKind(k);
+      if (info?.default) { defId = info.default; break; }
+    }
+    return (r.alive ? r.model : (chpResolvedCheckedModel(r) || r.model)) || r.model || chpResolvedCheckedModel(r) || onb.data?.model || defId || "";
   }
 
   function renderCollieHead(r) {
     const btn = chpBtnEl(), dot = $("#collie-head-dot"), human = $("#collie-head-human");
-    const modelEl = $("#collie-head-model");
+    const engEl = $("#collie-head-eng"), modelEl = $("#collie-head-model"), effortEl = $("#collie-head-effort");
     const nudge = $("#collie-head-nudge"), nudgePct = $("#collie-head-nudge-pct");
     const ringFill = $("#collie-head-ring-fill"), ringSvg = $("#collie-head-ring");
     if (!btn || !dot || !human) return;
@@ -340,16 +450,43 @@
     const st = chpHeadState(r);
     const barText = st.idle ? "" : st.human;
     const modelText = chpHeadModelText(r);
+    const engKind = modelText ? chpHeadEngineKind(r) : "";
+    const engHtml = engKind ? engineGlyph(engKind) : "";
+    const engName = engKind ? engineDisplayName(engKind) : "";
+    const rawModelId = modelText ? chpHeadRawModelId(r) : "";
+    const rawEffort = modelText ? chpHeadEffort(r) : "";
+    const effortLabel = rawEffort ? chpHeadEffortLabel(rawEffort) : "";
+    const effortEscRe = (s) => new RegExp("\\(" + s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\)\\s*$", "i");
+    const effortInLabel = rawEffort && (
+      effortEscRe(rawEffort).test(modelText)
+      || (effortLabel && effortLabel !== rawEffort && effortEscRe(effortLabel).test(modelText))
+    );
+    const effortText = effortLabel && !effortInLabel ? `· ${effortLabel}` : "";
     const dotCls = st.warn ? "warn" : st.dot;
-    const sig = [curLang(), dotCls, barText, modelText, st.active ? 1 : 0, st.warn ? 1 : 0, st.pct, chpOpen ? 1 : 0].join("|");
+    const sig = [curLang(), dotCls, barText, engHtml, engName, modelText, rawModelId, effortText, st.active ? 1 : 0, st.warn ? 1 : 0, st.pct, chpOpen ? 1 : 0].join("|");
     if (sig !== chpSig) {
       chpSig = sig;
       dot.className = "dot sm " + dotCls;
       human.textContent = barText;
       human.classList.toggle("is-active", !!st.active);
+      if (engEl) {
+        if (engHtml) {
+          if (engEl.innerHTML !== engHtml) engEl.innerHTML = engHtml;
+          if (engEl.title !== engName) engEl.title = engName;
+          engEl.hidden = false;
+        } else {
+          engEl.title = "";
+          engEl.hidden = true;
+        }
+      }
       if (modelEl) {
         modelEl.textContent = modelText;
+        modelEl.title = rawModelId && rawModelId !== modelText ? rawModelId : "";
         modelEl.hidden = !modelText;
+      }
+      if (effortEl) {
+        effortEl.textContent = effortText;
+        effortEl.hidden = !effortText;
       }
       if (nudge) nudge.hidden = !st.warn;
       if (nudgePct) nudgePct.textContent = st.pct + "%";
@@ -597,10 +734,10 @@
     }];
     for (const m of catalog) {
       if (!m || !m.id) continue;
-      const name = m.label || m.id;
+      const name = friendlyCatalogModelName(m) || m.id;
       const subParts = [];
       if (m.note) subParts.push(m.note);
-      if (m.label && m.label !== m.id) subParts.push(m.id);
+      if (name && name !== m.id) subParts.push(m.id);
       if (m.id === info.default) subParts.push(tx("common.default", "默认"));
       rows.push({
         id: m.id, name, sub: subParts.join(" · "),
@@ -610,10 +747,12 @@
     if (!preview) {
       const extraId = checkedId || runningModel;
       if (extraId && !catalogIds.has(extraId)) {
-        rows.push({ id: extraId, name: String(extraId).split("/").pop(), sub: extraId, checked: extraId === checkedId });
+        const extraName = friendlyCatalogModelName(extraId);
+        rows.push({ id: extraId, name: extraName, sub: extraName !== extraId ? extraId : "", checked: extraId === checkedId });
       }
     } else if (chpPreviewModel && !catalogIds.has(chpPreviewModel)) {
-      rows.push({ id: chpPreviewModel, name: String(chpPreviewModel).split("/").pop(), sub: chpPreviewModel, checked: true });
+      const prevName = friendlyCatalogModelName(chpPreviewModel);
+      rows.push({ id: chpPreviewModel, name: prevName, sub: prevName !== chpPreviewModel ? chpPreviewModel : "", checked: true });
     }
     const modelRowsHtml = rows.map((row) => {
       const checked = !!row.checked;
@@ -624,6 +763,26 @@
         <svg class="model-check" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>`;
     }).join("");
+
+    // Thinking effort: a compact segmented control under the model list. It is
+    // skipped entirely when the selected engine/model exposes no effort levels
+    // (cursor, effort-suffixed agy/pi models, or a catalog without efforts).
+    const effortChoices = preview ? [] : (typeof effortsFor === "function" ? effortsFor(info, kindKey, checkedId) : []);
+    const curEffort = chpResolvedEffort(r);
+    const pickedEffort = effortChoices.includes(curEffort) ? curEffort : "";
+    const effortHtml = effortChoices.length === 0 ? "" : (() => {
+      const opts = [["", tx("common.default", "默认")], ...effortChoices.map((e) => [e, EFFORT_LABEL[e] || e])];
+      const btns = opts.map(([val, label]) => {
+        const checked = val === pickedEffort;
+        const saving = chpEffortSaving === val;
+        return `<button type="button" class="eff-opt${saving ? " is-saving" : ""}" aria-pressed="${checked}" data-pick-effort="${esc(val)}">${esc(label)}</button>`;
+      }).join("");
+      return `
+      <div class="pop-sec pop-sec-effort">
+        <div class="pop-sec-label"><span>${esc(tx("effort.title", "思考强度"))}</span></div>
+        <div class="eff-seg" role="group" aria-label="${esc(tx("effort.title", "思考强度"))}">${btns}</div>
+      </div>`;
+    })();
 
     const engineList = Array.isArray(chpEngines) ? chpEngines : [];
     const engineSlotHtml = chpEngineDropdownHtml({
@@ -747,6 +906,7 @@
         </div>
         ${modelStateHtml}
       </div>
+      ${effortHtml}
       <div class="pop-sec pop-sec-ctx">
         <div class="pop-sec-label">
           <span>${esc(tx("collie.head.ctxSection", "当前会话上下文"))}</span>
@@ -785,12 +945,15 @@
       r.rotate_at || 0, r.handover ? 1 : 0, r.status || "", r.alive ? 1 : 0,
       r.fallback_active ? 1 : 0, r.primary_kind || "", r.primary_model || "", chpRestoringPrimary ? 1 : 0,
       chpBusy ? 1 : 0, chpModelSaving === null ? "" : chpModelSaving,
+      chpEffortSaving === null ? "" : chpEffortSaving,
       chpOptimisticHandover ? 1 : 0, doneNow ? 1 : 0,
       chpSettingsLoaded ? 1 : 0, (chpSettingsBase && chpSettingsBase.router_model) || "",
+      (chpSettingsBase && chpSettingsBase.router_effort) || "", r.effort || "",
       chpUseSettingsBase(r) ? 1 : 0, chpResolvedCheckedModel(r),
       chpModelsLoading ? 1 : 0, chpModelsErr ? 1 : 0,
       (chpModelsInfo && chpModelsInfo.default) || "",
-      ((chpModelsInfo && chpModelsInfo.models) || []).map((m) => m.id + ":" + (m.label || "")).join(","),
+      ((chpModelsInfo && chpModelsInfo.efforts) || []).join(","),
+      ((chpModelsInfo && chpModelsInfo.models) || []).map((m) => m.id + ":" + (m.label || "") + ":" + ((m.efforts || []).join("/"))).join(","),
       chpEnginesLoaded ? 1 : 0,
       (chpEngines || []).map((e) => e.kind + (e.installed ? "1" : "0")).join(","),
       chpEngineMenuOpen ? 1 : 0,
@@ -812,6 +975,8 @@
     if (activeEl && activeEl.closest && pop.contains && pop.contains(activeEl)) {
       if (activeEl.dataset && activeEl.dataset.pickModel !== undefined) {
         activeSel = `[data-pick-model="${chpCssEsc(activeEl.dataset.pickModel)}"]`;
+      } else if (activeEl.dataset && activeEl.dataset.pickEffort !== undefined) {
+        activeSel = `[data-pick-effort="${chpCssEsc(activeEl.dataset.pickEffort)}"]`;
       } else if (activeEl.dataset && activeEl.dataset.previewModel !== undefined) {
         activeSel = `[data-preview-model="${chpCssEsc(activeEl.dataset.previewModel)}"]`;
       } else if (activeEl.dataset && activeEl.dataset.engineMenuToggle !== undefined) {
@@ -838,24 +1003,20 @@
     const pop = chpPopEl(), btn = chpBtnEl();
     if (!pop || !btn || !btn.getBoundingClientRect) return;
     pop.classList.add("is-js-pos");
-    try { pop.style.setProperty("position", "fixed"); } catch {}
-    const rect = btn.getBoundingClientRect();
-    const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 1024;
-    const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 768;
-    const pw = Math.min(pop.offsetWidth || 296, vw - 24);
-    const ph = Math.min(pop.offsetHeight || 380, vh - 32);
-    let left = Math.round(rect.left);
-    if (left + pw > vw - 12) left = Math.round(vw - pw - 12);
-    if (left < 12) left = 12;
-    let top = Math.round(rect.bottom + 8);
-    if (top + ph > vh - 12 && rect.top - ph - 8 >= 12) {
-      top = Math.round(rect.top - ph - 8);
-      pop.style.setProperty("transform-origin", "bottom left");
-    } else {
-      pop.style.setProperty("transform-origin", "top left");
-    }
-    pop.style.setProperty("left", left + "px");
-    pop.style.setProperty("top", top + "px");
+    anchorPopover(pop, btn, {
+      fixed: true,
+      align: "start",
+      gap: 8,
+      margin: 12,
+      fallbackVW: 1024,
+      fallbackVH: 768,
+      estWidth: 296,
+      estHeight: 380,
+      capWidthMargin: 24,
+      capHeightMargin: 32,
+      clampTop: false,
+      transformOrigin: true,
+    });
   }
   function queueChpReposition() {
     if (chpReposRaf) return;
@@ -872,6 +1033,10 @@
   function closeCollieHeadPop() {
     chpOpen = false;
     chpEngineMenuOpen = false;
+    if (chpMaintOpen) {
+      chpMaintOpen = false;
+      chpPopSig = "";
+    }
     const btn = chpBtnEl(), pop = chpPopEl();
     if (btn) btn.setAttribute("aria-expanded", "false");
     if (pop) {
@@ -927,7 +1092,8 @@
         || (onbModelInfo(chpCurrentWebKind()).models)
         || [];
       const opt = catModels.find((m) => m && m.id === id);
-      const name = id === "" ? tx("collie.head.modelDefault", "默认模型") : (opt && opt.label) || onbHumanModelId(id) || String(id).split("/").pop();
+      const name = id === "" ? tx("collie.head.modelDefault", "默认模型")
+        : friendlyCatalogModelName(opt || id);
       const prevRunningModel = (sup.router && typeof sup.router.model === "string") ? sup.router.model : "";
       if (sup.router) {
         if (wasFallback) {
@@ -971,6 +1137,61 @@
       chpPopSig = "";
       renderCollieHeadPop();
       toast(tx("collie.head.modelSwitchFailed", "模型切换失败，请稍后重试") + "：" + ((err && err.message) || ""), "attn");
+    }
+  }
+
+  async function chpPickEffort(effort) {
+    if (chpEffortSaving !== null) return;
+    const next = String(effort || "").trim().toLowerCase();
+    if (next === chpResolvedEffort(sup.router)) return;
+    chpEffortSaving = next;
+    chpPopSig = "";
+    renderCollieHeadPop();
+    try {
+      if (!chpSettingsBase || chpSettingsDirty || chpSettingsDrifted(sup.router)) {
+        chpCancelSettingsRefresh();
+        const data = await api("/api/super/settings");
+        if (data && data.settings && typeof data.settings === "object") {
+          chpSyncSettingsBase(data.settings, sup.router);
+        }
+      }
+      chpCancelSettingsRefresh();
+      const payload = { ...(chpSettingsBase || {}), router_effort: next };
+      const res = await api("/api/super/settings", { body: { settings: payload } });
+      if (res?.settings) cacheSettingsData(res, true);
+      chpCancelSettingsRefresh();
+      chpEffortSaving = null;
+      if (res && res.settings && typeof res.settings === "object") {
+        chpSyncSettingsBase(res.settings, sup.router);
+      } else {
+        chpSyncSettingsBase(payload, sup.router);
+      }
+      const runningEffort = String((sup.router && typeof sup.router.effort === "string" && sup.router.effort) || "").trim().toLowerCase();
+      if (sup.router) {
+        if (sup.router.alive && next !== runningEffort) {
+          // A live router keeps its launch args until the next idle handover.
+          sup.router.pending = true;
+          chpPendingModelName = "";
+        } else if (!sup.router.alive) {
+          sup.router.effort = next;
+          sup.router.pending = false;
+        }
+      }
+      chpPopSig = "";
+      renderCollieHead();
+      renderCollieHeadPop();
+      renderRouterPendingBars();
+      syncQuotaContext();
+      const label = next ? (EFFORT_LABEL[next] || next) : tx("common.default", "默认");
+      toast((sup.router && sup.router.alive)
+        ? tx("collie.head.effortSwitchedAuto", "思考强度已设为 {name}，本轮空闲后自动生效", { name: label })
+        : tx("collie.head.effortSwitched", "思考强度已设为 {name}", { name: label }));
+      api("/api/super").then((d) => applyLiveSuper(d)).catch(() => {});
+    } catch (err) {
+      chpEffortSaving = null;
+      chpPopSig = "";
+      renderCollieHeadPop();
+      toast(tx("collie.head.effortSwitchFailed", "思考强度切换失败，请稍后重试") + "：" + ((err && err.message) || ""), "attn");
     }
   }
 
@@ -1308,6 +1529,10 @@
       if (!open) {
         pop.classList.remove("chp-fallback-open");
         chpEngineMenuOpen = false;
+        if (chpMaintOpen) {
+          chpMaintOpen = false;
+          chpPopSig = "";
+        }
       }
     });
     pop.addEventListener("keydown", (e) => {
@@ -1397,6 +1622,8 @@
       }
       const restoreBtn = e.target.closest("[data-restore-primary]");
       if (restoreBtn && pop.contains(restoreBtn) && !restoreBtn.disabled) { chpRestorePrimary(); return; }
+      const pickEff = e.target.closest("[data-pick-effort]");
+      if (pickEff && pop.contains(pickEff)) { chpPickEffort(pickEff.dataset.pickEffort || ""); return; }
       const pick = e.target.closest("[data-pick-model]");
       if (pick && pop.contains(pick)) { chpPickModel(pick.dataset.pickModel || ""); return; }
       const ho = e.target.closest("[data-handover-btn]");

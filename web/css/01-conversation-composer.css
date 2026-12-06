@@ -14,7 +14,7 @@
 #super-thread > .say, #super-thread > .mine, #super-thread > .event { contain: layout style; }
 #super-thread > .event { contain: layout style paint; }
 @supports (content-visibility: auto) and (overflow-anchor: auto) and (contain-intrinsic-size: auto none auto 7rem) and (not (-webkit-touch-callout: none)) and (not (hanging-punctuation: first)) {
-  #super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash)):not(:hover):not(:focus-within):not(.has-claps):not(.has-downvote):not(.has-copy-open):not(.in-active-thread):not(:has(> .msg.show-time)) {
+  #super-thread > :is(.say, .mine):nth-last-child(n+25):not(.is-layout-parked):not(:has(.rv-html-card)):not(:has(> .msg.flash)):not(:has(.msg.flash)):not(:hover):not(:focus-within):not(.has-claps):not(.has-downvote):not(.has-copy-open):not(.in-active-thread):not(:has(> .msg.show-time)):not(:has(.msg.show-time)):not(:has(.silent-ack-slot.is-revealed)) {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 7rem;
   }
@@ -132,6 +132,7 @@
 .msg.assistant > :first-child { margin-top: 0; }
 .msg.assistant > :last-child:not(.msg-acts),
 .msg.assistant > :has(+ .msg-acts) { margin-bottom: 0; }
+.msg.assistant > :has(+ :is(.reply-receipt, .reply-receipt-wrap, .inplace-receipts)) { margin-bottom: 6px; }
 .msg.assistant p { margin: 0 0 1em; }
 .msg hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
 .msg.assistant h2, .msg.assistant h3, .msg.assistant h4 { font-size: 15.5px; font-weight: 600; margin: 1.5em 0 .5em; letter-spacing: -.01em; }
@@ -480,10 +481,38 @@
 }
 #v-collie .say:hover .msg-acts, #v-collie .msg.show-time .msg-acts, #v-collie .say .msg-acts:focus-within { opacity: 1; visibility: visible; pointer-events: auto; }
 #v-collie .mine { display: flex; flex-direction: column; align-items: flex-end; align-self: stretch; }
+#v-collie .mine-bubble-row {
+  position: relative;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 0;
+  width: 100%;
+  min-width: 0;
+}
+#v-collie .mine-bubble-row > .msg.user {
+  flex: 0 1 auto;
+  max-width: min(84%, 620px);
+}
+#v-collie .mine-bubble-row > .msg.user.is-media-only {
+  max-width: min(84%, 440px);
+}
+@media (max-width: 760px) {
+  #v-collie .mine-bubble-row > .msg.user {
+    max-width: 82%;
+  }
+  #v-collie .mine-bubble-row > .msg.user.is-media-only {
+    max-width: min(84%, 340px);
+  }
+}
 #v-collie .mine .msg-acts { justify-content: flex-end; height: 26px; padding-top: 2px; margin: 0 -6px -26px 0; }
+#v-collie .mine:has(> .mine-bubble-row > .silent-ack-slot.is-corner-paw:not([data-closing])) > .msg-acts {
+  padding-right: 34px;
+}
 #v-collie .mine .msg-acts .t { margin: 0 10px 0 0; }
 #v-collie .mine:hover .msg-acts, #v-collie .mine .msg.show-time + .msg-acts, #v-collie .mine .msg-acts:focus-within { opacity: 1; visibility: visible; pointer-events: auto; }
-#v-collie .mine .msg.show-time ~ .msg-acts { opacity: 1; visibility: visible; pointer-events: auto; }
+#v-collie .mine .msg.show-time ~ .msg-acts, #v-collie .mine:has(.msg.show-time) > .msg-acts { opacity: 1; visibility: visible; pointer-events: auto; }
 .msg-acts button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: none; color: inherit; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
 .msg-acts button:hover { background: var(--bg-2, rgba(127,127,127,.12)); color: var(--fg); }
 .msg-acts button:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 35%, transparent); outline-offset: 1px; }
@@ -736,7 +765,32 @@
   }
 }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  #v-collie .say.has-downvote:not(.has-claps) .msg-acts > .clap-btn {
+  #v-collie .say .msg-acts,
+  #v-collie .mine .msg-acts {
+    transition: opacity 110ms ease-out, visibility 0ms linear 110ms;
+  }
+  #v-collie .say:hover .msg-acts,
+  #v-collie .msg.show-time .msg-acts,
+  #v-collie .say .msg-acts:focus-within,
+  #v-collie .mine:hover .msg-acts,
+  #v-collie .mine .msg.show-time + .msg-acts,
+  #v-collie .mine .msg.show-time ~ .msg-acts,
+  #v-collie .mine:has(.msg.show-time) > .msg-acts,
+  #v-collie .mine .msg-acts:focus-within {
+    transition: opacity 150ms ease-out, visibility 0ms linear 0ms;
+  }
+  #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg-acts > :not(.dv-note-btn):not(.copy-open-btn) {
+    transition: opacity 110ms ease-out, background-color 140ms ease, color 140ms ease;
+  }
+  #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open):hover .msg-acts > :not(.dv-note-btn):not(.copy-open-btn),
+  #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg.show-time .msg-acts > :not(.dv-note-btn):not(.copy-open-btn),
+  #v-collie .say:is(.has-claps, .has-downvote, .has-copy-open) .msg-acts:has(:focus-visible) > :not(.dv-note-btn):not(.copy-open-btn) {
+    transition: opacity 140ms ease-out, background-color 140ms ease, color 140ms ease;
+  }
+  #v-collie .say.has-downvote:not(.has-claps) .msg-acts > .clap-btn,
+  #v-collie .say.has-downvote:not(.has-claps):hover .msg-acts > .clap-btn,
+  #v-collie .say.has-downvote:not(.has-claps) .msg.show-time .msg-acts > .clap-btn,
+  #v-collie .say.has-downvote:not(.has-claps) .msg-acts:has(:focus-visible) > .clap-btn {
     transition:
       opacity .14s ease,
       width .16s var(--ease-out-expo, ease),
@@ -1235,13 +1289,14 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   /* Neutralize sticky touch :hover and non-keyboard :focus-within on closed rows. */
   #v-collie .say:not(.has-claps, .has-downvote, .has-copy-open) .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)),
   #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)),
-  #v-collie .mine:not(:has(> .msg.show-time)) > .msg-acts:not(:has(:focus-visible)) {
+  #v-collie .mine:not(:has(.msg.show-time)) > .msg-acts:not(:has(:focus-visible)) {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
   }
   #v-collie .say .msg.show-time .msg-acts,
   #v-collie .mine .msg.show-time ~ .msg-acts,
+  #v-collie .mine:has(.msg.show-time) > .msg-acts,
   #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg.show-time .msg-acts,
   #v-collie .say .msg-acts:has(:focus-visible),
   #v-collie .mine > .msg-acts:has(:focus-visible) {
@@ -1292,12 +1347,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   }
   #v-collie .say:is(.has-claps, .has-downvote) { z-index: 2; }
   #v-collie .say:has(> .msg.show-time),
-  #v-collie .mine:has(> .msg.show-time) { z-index: 4; }
-  #v-collie .say:is(:not(.has-copy-open), .has-co-check):is(.has-claps, .has-downvote) + .say.cont::after,
-  #v-collie .say:is(:not(.has-copy-open), .has-co-check):has(> .msg.show-time) + .say.cont::after,
-  #v-collie .say:is(:not(.has-copy-open), .has-co-check):has(.msg-acts :focus-visible) + .say.cont::after {
-    opacity: 0;
-  }
+  #v-collie .mine:has(.msg.show-time) { z-index: 4; }
   #v-collie .thread > :is(.say, .mine) + :is(.time-sep, .day-sep) {
     margin-top: calc(26px - var(--thread-gap));
   }
@@ -1356,7 +1406,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
       opacity 110ms ease-out,
       visibility 0ms linear 120ms;
   }
-  #v-collie .mine:not(:has(> .msg.show-time)) > .msg-acts:not(:has(:focus-visible)) {
+  #v-collie .mine:not(:has(.msg.show-time)) > .msg-acts:not(:has(:focus-visible)) {
     transform: translateX(4px);
     transition:
       transform 120ms ease-out,
@@ -1365,6 +1415,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   }
   #v-collie .say .msg.show-time .msg-acts,
   #v-collie .mine .msg.show-time ~ .msg-acts,
+  #v-collie .mine:has(.msg.show-time) > .msg-acts,
   #v-collie .say.has-copy-open.has-co-check:not(.has-claps):not(.has-downvote) .msg.show-time .msg-acts,
   #v-collie .say .msg-acts:has(:focus-visible),
   #v-collie .mine > .msg-acts:has(:focus-visible) {
@@ -1397,9 +1448,6 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
       color .14s ease,
       background-color .14s ease;
   }
-  #v-collie .say + .say.cont::after {
-    transition: opacity 140ms ease;
-  }
 }
 #v-collie .say, #v-collie .mine { position: relative; }
 #v-collie .say { isolation: isolate; }
@@ -1410,7 +1458,7 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 #v-collie .viewer.chatbg.is-scrolling :is(.msg-acts, .msg-acts > *, .re, .re-tail) { transition: none !important; }
 @media (hover: hover) {
   #v-collie .viewer.chatbg.is-scrolling .say:is(:not(.has-claps, .has-downvote, .has-copy-open), .has-copy-open.has-co-check:not(.has-claps, .has-downvote)):hover .msg:not(.show-time) .msg-acts:not(:focus-within),
-  #v-collie .viewer.chatbg.is-scrolling .mine:not(:has(> .msg.show-time)):hover > .msg-acts:not(:focus-within) {
+  #v-collie .viewer.chatbg.is-scrolling .mine:not(:has(.msg.show-time)):hover > .msg-acts:not(:focus-within) {
     opacity: 0; visibility: hidden; pointer-events: none;
   }
   #v-collie .viewer.chatbg.is-scrolling .say:is(.has-claps, .has-downvote, .has-copy-open):hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > :not(.dv-note-btn) {
@@ -1423,10 +1471,6 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
   }
   #v-collie .viewer.chatbg.is-scrolling .say.has-downvote:not(.has-claps):hover .msg:not(.show-time) .msg-acts:not(:has(:focus-visible)) > .clap-btn {
     opacity: 0; pointer-events: none; width: 0; min-width: 0; padding-inline: 0; margin-inline-end: -2px; overflow: clip;
-  }
-  #v-collie .say:is(:not(.has-copy-open), .has-co-check):is(.has-claps, .has-downvote) + .say.cont::after,
-  #v-collie .viewer.chatbg:not(.is-scrolling) .say:is(:not(.has-copy-open), .has-co-check):is(:hover, :focus-within) + .say.cont::after {
-    opacity: 0;
   }
 }
 @media (hover: hover) and (min-width: 761px) {
@@ -1789,20 +1833,23 @@ a.src-badge.is-link:focus-visible { outline: 2px solid color-mix(in oklab, var(-
 .avatar { width: var(--say-av, 26px); height: var(--say-av, 26px); border-radius: 8px; border: 1px solid var(--line); display: grid; place-items: center; background: var(--bg); margin-top: 2px; }
 .avatar img { display: block; width: 20px; height: 20px; }
 
-.thread > .say.cont { margin-top: calc(20px - var(--thread-gap)); }
-.say.cont .avatar { border-color: transparent; background: none; }
-#v-collie .thread > .say.cont::after {
-  content: "";
-  position: absolute;
-  top: -10px;
-  left: calc(var(--say-av, 26px) + var(--say-gap, 12px));
-  right: 0;
-  height: 1px;
-  background: color-mix(in srgb, var(--line-2) 72%, var(--bg));
-  pointer-events: none;
-}
-/* consecutive human bubbles: compress the gap inside one burst (12px effective) */
-#super-thread > .mine + .mine { margin-top: calc(12px - var(--thread-gap)); }
+/* The floating reaction bar sits in the whitespace below its own message.
+   Keep consecutive Collie continuations tighter than speaker turns (32px vs
+   34px human→Collie and 40px Collie→human/new group) while leaving clearly
+   more breathing room below the 21–25px floating bar than intra-message
+   prose→receipt spacing (6px). Margins are static, so desktop hover reveals
+   the bar without any layout shift. */
+#v-collie .thread > .say.cont { margin-top: calc(32px - var(--thread-gap)); }
+#v-collie .thread > .mine + .say:not(.working-row) { margin-top: calc(34px - var(--thread-gap)); }
+#v-collie .thread > .say:not(.working-row) + .say:not(.cont):not(.working-row),
+#v-collie .thread > .say:not(.working-row) + .mine { margin-top: calc(40px - var(--thread-gap)); }
+.say.cont .avatar { border-color: transparent; background: none; visibility: hidden; }
+/* consecutive human bubbles: stay tighter than Collie continuations (30px < 32px)
+   while clearing the 26px floating .msg-acts bar and 20px corner paw with 0px shift;
+   when the next human message starts with a quote/pin/source header, give it the
+   full 34px human-turn band so hover actions never collide with .re. */
+#super-thread > .mine + .mine { margin-top: calc(30px - var(--thread-gap)); }
+#super-thread > .mine + .mine:is(.has-quote, .is-pinned, :has(> .re, > .pin-ind, > .src-badge)) { margin-top: calc(34px - var(--thread-gap)); }
 
 /* system events in the super-agent conversation: one quiet row each,
    lined up with the messages (dot under the avatar column) */
@@ -2279,31 +2326,22 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .need .go { font-size: 12px; color: var(--fg-2); flex: none; margin-left: 8px; white-space: nowrap; }
 .need:hover .go { color: var(--fg); }
 
-.crew {
-  display: flex; align-items: center; gap: 6px; flex: none; min-width: 0;
-  height: var(--strip-h); padding: 0 14px;
-  overflow-x: auto; overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  border-bottom: 0;
-  scrollbar-width: none;
-  touch-action: pan-x;
-}
-.crew, .td-workers {
+.td-workers {
   --fade-size: 28px;
   --fade-dir: right;
   --fade-start-pos: 0;
   --fade-end-pos: 100%;
   scroll-padding-inline: var(--fade-size);
 }
-.crew.is-overflow, .td-workers.is-overflow {
+.td-workers.is-overflow {
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent 100%);
   mask-image: linear-gradient(to right, transparent 0, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent 100%);
   transition: --fade-start .16s ease, --fade-end .16s ease;
 }
-.crew.more-start, .td-workers.more-start { --fade-start: var(--fade-size); }
-.crew.more-end, .td-workers.more-end { --fade-end: var(--fade-size); }
+.td-workers.more-start { --fade-start: var(--fade-size); }
+.td-workers.more-end { --fade-end: var(--fade-size); }
 @supports (animation-timeline: scroll(self inline)) and (mask-composite: subtract) and (mask-clip: no-clip) {
-  .crew.is-overflow, .td-workers.is-overflow {
+  .td-workers.is-overflow {
     transition: none;
     mask:
       linear-gradient(#000, #000) no-clip subtract,
@@ -2313,7 +2351,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
     animation-timeline: scroll(self inline);
     animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
   }
-  .crew.is-overflow:dir(rtl), .td-workers.is-overflow:dir(rtl) {
+  .td-workers.is-overflow:dir(rtl) {
     --fade-dir: left;
     --fade-start-pos: 100%;
     --fade-end-pos: 0;
@@ -2327,7 +2365,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 }
 
 .super-search {
-  position: fixed; inset: 0; z-index: 60;
+  position: fixed; inset: 0; z-index: var(--z-modal);
   display: flex; align-items: flex-start; justify-content: center;
   padding: min(12vh, 96px) 16px 24px;
   background: rgba(15, 15, 18, .22);
@@ -2466,8 +2504,13 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 .ss-dot.blocked { background: var(--attn); }
 .ss-dot.active { background: var(--fg); }
 .ss-dot.ended { box-shadow: inset 0 0 0 1.4px var(--fg-3); opacity: .75; }
+.ss-dot.archived { box-shadow: inset 0 0 0 1.4px var(--fg-3); opacity: .55; }
 .ss-state-txt { flex: none; font-size: 11.5px; color: var(--fg-3); white-space: nowrap; }
 .ss-state-txt.is-attn { color: var(--attn); font-weight: 500; }
+.ss-state-txt.is-archived {
+  padding: 0 5px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--bg-2); font-size: 10.5px; line-height: 16px;
+}
 .ss-src {
   min-width: 0;
   max-width: 52%;
@@ -2529,122 +2572,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .ss-item { padding: 10px 12px; }
   .ss-foot-keys { display: none; }
 }
-.crew::-webkit-scrollbar { display: none; }
-.crew:empty { display: none; }
-@media (width > 760px) {
-  .crew .dot.working, .crew .dot.starting, .crew .dot.waiting {
-    width: 8px; height: 8px;
-    border: 0; background: var(--accent);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
-    animation: none;
-  }
-  .crew .dot.retrying {
-    width: 8px; height: 8px;
-    border: 0; background: var(--attn);
-    box-shadow: 0 0 0 3px color-mix(in oklab, var(--attn) 22%, transparent);
-    animation: none;
-  }
-  .crew .dot.working::after, .crew .dot.starting::after, .crew .dot.waiting::after, .crew .dot.retrying::after { content: none; animation: none; }
-}
-.chip {
-  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7.5px;
-  height: 27px; padding: 0 10.5px 0 9.5px;
-  border: 1px solid color-mix(in srgb, var(--line-2) 64%, var(--line)); border-radius: 999px;
-  font-size: 12px; line-height: 1; white-space: nowrap; text-decoration: none;
-  background: transparent; color: var(--fg-2);
-  opacity: 1; translate: 0 0; scale: 1;
-  transition: background .14s, border-color .14s, color .14s;
-}
-.chip:hover {
-  background: color-mix(in srgb, var(--bg-2) 76%, transparent);
-  border-color: var(--line-2); color: var(--fg);
-}
-.chip.is-blocked {
-  border-color: color-mix(in srgb, var(--attn) 45%, var(--line));
-  background: color-mix(in srgb, var(--attn-soft) 75%, transparent);
-}
-.chip.is-error {
-  border-color: color-mix(in oklab, var(--danger) 42%, var(--line));
-  background: color-mix(in oklab, var(--danger-soft) 82%, transparent);
-}
-.chip.is-retrying {
-  border-color: color-mix(in oklab, var(--attn) 42%, var(--line));
-  background: color-mix(in oklab, var(--attn-soft) 72%, transparent);
-}
-.crew[data-live="1"] .chip {
-  transition:
-    background .14s ease,
-    border-color .14s ease,
-    color .14s ease,
-    opacity 180ms var(--ease-out-expo),
-    translate 200ms var(--ease-out-expo),
-    scale 200ms var(--ease-out-expo);
-}
-@starting-style {
-  .crew[data-live="1"] .chip {
-    opacity: 0;
-    translate: -6px 0;
-    scale: .94;
-  }
-}
-.crew .chip[data-closing] {
-  opacity: 0;
-  translate: 0 -2px;
-  scale: .94;
-  pointer-events: none;
-  transition-duration: 150ms;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .crew .chip.ping-blocked .dot.blocked { position: relative; }
-  .crew .chip.ping-blocked .dot.blocked::before {
-    content: "";
-    position: absolute;
-    inset: -3px;
-    border-radius: 50%;
-    border: 1.5px solid var(--attn);
-    pointer-events: none;
-    animation: cm-chip-ping 480ms var(--ease-out-expo) forwards;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .crew[data-live="1"] .chip {
-    translate: 0 0;
-    scale: 1;
-    transition: background .14s ease, border-color .14s ease, color .14s ease;
-  }
-  @starting-style {
-    .crew[data-live="1"] .chip {
-      opacity: 1;
-      translate: 0 0;
-      scale: 1;
-    }
-  }
-  .crew .chip[data-closing] {
-    translate: 0 0;
-    scale: 1;
-    transition: none;
-  }
-}
-@keyframes cm-chip-ping {
-  0% { opacity: .85; transform: scale(.85); }
-  100% { opacity: 0; transform: scale(2.1); }
-}
-.chip:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 40%, transparent); outline-offset: -2px; }
-.chip-name {
-  display: block; min-width: 0; color: var(--fg);
-  max-inline-size: 184px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.chip .k { color: var(--fg-3); font-family: var(--sans); font-size: 11px; flex: none; }
-.crew.is-no-kind { gap: 6px; }
-.crew.is-no-kind .chip { height: 26px; padding: 0 10px 0 9.5px; gap: 7.5px; }
-.crew.is-no-kind .chip .k { display: none; }
-@media (max-width: 760px) {
-  .crew, .crew.is-no-kind { gap: 6px; padding: 0 12px; }
-  .crew .chip, .crew.is-no-kind .chip { height: 27px; padding: 0 11px 0 10.5px; gap: 9px; }
-  .chip > .dot.working, .chip > .dot.starting { margin-inline: 1.5px 2px; }
-  .chip > .dot.retrying { margin-inline: 1.5px 2px; }
-  .chip-name { max-inline-size: 164px; }
-}
 @container collie-top (inline-size < 740px) {
   .head-text-btn { padding: 0 7px; gap: 3.5px; }
 }
@@ -2679,7 +2606,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   opacity: 1;
   translate: -50% 0;
   scale: 1;
-  z-index: 15;
+  z-index: var(--z-super-jump);
   width: 34px;
   height: 34px;
   padding: 0;
@@ -2770,6 +2697,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   }
 }
 .super-jump.stage-unread svg { width: 14px; height: 14px; color: var(--attn); }
+.super-jump.stage-unread-up svg { transform: rotate(180deg); }
 .super-jump .sj-badge {
   position: absolute;
   top: -5px;
@@ -2877,12 +2805,12 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   100% { transform: scale(1); }
 }
 @keyframes cm-arrow-nod-a {
-  0%, 100% { transform: translate3d(0, 0, 0); }
-  45% { transform: translate3d(0, 2.5px, 0); }
+  0%, 100% { translate: 0 0; }
+  45% { translate: 0 2.5px; }
 }
 @keyframes cm-arrow-nod-b {
-  0%, 100% { transform: translate3d(0, 0, 0); }
-  45% { transform: translate3d(0, 2.5px, 0); }
+  0%, 100% { translate: 0 0; }
+  45% { translate: 0 2.5px; }
 }
 @media (pointer: coarse) {
   .super-jump::after { content: ""; position: absolute; inset: -5px; border-radius: 999px; }
@@ -3020,7 +2948,7 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
   .pending-dismiss-all { transition: none; }
 }
 .pending-list {
-  position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 25;
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: var(--z-pending-list);
   display: flex; flex-direction: column;
   max-height: min(340px, 46vh); max-height: min(340px, 46dvh); overflow: hidden;
   contain: layout style;
@@ -3221,7 +3149,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 }
 .dispatch-pill[aria-expanded="true"] .dp-chev { transform: rotate(180deg); opacity: .95; }
 .dispatch-controls { display: inline-flex; align-items: center; gap: 4px; flex: none; }
-.dispatch-controls[hidden] { display: none !important; }
 .dispatch-reset {
   display: inline-flex; align-items: center; justify-content: center;
   min-block-size: 26px; padding: 0 8px; border-radius: 999px; flex: none;
@@ -3231,7 +3158,6 @@ a.event:hover .ev-chev, button.event:hover .ev-chev, button.event:focus-visible 
 }
 .dispatch-reset:hover { background: var(--bg-2); border-color: var(--line); color: var(--fg); }
 .dispatch-reset:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 42%, transparent); outline-offset: -2px; }
-.dispatch-reset[hidden] { display: none !important; }
 .cbar .chips .pick.chip:focus-visible { outline: 2px solid color-mix(in srgb, var(--fg) 42%, transparent); outline-offset: -2px; }
 @media (max-width: 760px) {
   .dispatch-pill { max-inline-size: calc(100vw - 178px); padding: 0 7px 0 9px; }

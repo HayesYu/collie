@@ -398,7 +398,7 @@ func (s *Server) resolveConfiguredRouterWindow(agentKind, model string, override
 		return contextWindowSpec{}
 	}
 	wantModel := strings.TrimSpace(model)
-	hasLocalDir := s != nil && (s.dataDir != "" || s.home != "" || (s.sup != nil && s.sup.dir != ""))
+	hasLocalDir := s != nil && (s.dataDir != "" || s.home != "" || s.sup.dataDir() != "")
 
 	fromSpec := func(spec *AgentPluginSpec) contextWindowSpec {
 		if spec == nil {
@@ -433,10 +433,7 @@ func (s *Server) resolveConfiguredRouterWindow(agentKind, model string, override
 	}
 
 	if s != nil {
-		var supPlugins *LocalPluginManager
-		if s.sup != nil {
-			supPlugins = s.sup.plugins
-		}
+		supPlugins := s.sup.localPlugins()
 		if supPlugins != nil {
 			if pw := supPlugins.CachedContextWindowForAgent(norm); pw.effectiveWindow() > 0 {
 				out = out.mergeFallback(pw)

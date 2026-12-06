@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -15,9 +14,7 @@ import (
 //   - #t24475: notifyTransitions never fires a bare-path completion toast when a Collie worker stops.
 func TestWebDrawerWidenFlipAndWorkerStartupLayout(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -163,6 +160,8 @@ function createEnv({ width = 1440, height = 900, sideW = 300, reducedMotion = fa
         return { top: 0, bottom: el.clientHeight, left: 0, right: _clientW, width: _clientW, height: el.clientHeight };
       },
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -677,9 +676,7 @@ for (const [vw, defW, wideW, expectChatFrom, expectMineDelta, expectCompScale] o
 
 console.log("OK: drawer 50:50 widen, right-pinned zero-clip GPU glide (worker/file/thread), top-aligned startup, stop-toast & spawn-capsule guards passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("drawer widen FLIP & worker startup layout contract test failed: %v\n%s", err, string(out))
 	}

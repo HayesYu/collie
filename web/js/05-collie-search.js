@@ -61,9 +61,10 @@
       searchTotal = Number(total) || 0;
       searchHasMore = !!hasMore;
       if (queryChanged) searchTasksExpanded = false;
-      searchTasks = q ? searchTasksLocal(q) : [];
+      const isEmptyQuery = !q;
+      searchTasks = isEmptyQuery ? collectArchivedWorkerTasks() : searchTasksLocal(q);
       if (headEl) headEl.hidden = true;
-      if (!q) {
+      if (isEmptyQuery && !searchTasks.length) {
         searchFlat = [];
         if (metaEl) {
           metaEl.hidden = true;
@@ -79,7 +80,7 @@
       const chatTotal = searchTotal || searchHits.length;
       const totalCombined = searchTasks.length + chatTotal;
       const shownCombined = shownTasks.length + searchHits.length;
-      if (!shownTasks.length && !searchHits.length) {
+      if (!isEmptyQuery && !shownTasks.length && !searchHits.length) {
         if (opts.pendingRemote) return;
         searchFlat = [];
         if (metaEl) {
@@ -94,18 +95,25 @@
         return;
       }
       if (metaEl) {
-        metaEl.hidden = false;
-        const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
-        const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
-        const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
-        metaEl.textContent = partial
-          ? tx("search.countMore", "{shown}/{total} 条", { shown: shownCount, total: totalCount })
-          : tx("search.countTotal", "{total} 条", { total: totalCount });
+        if (isEmptyQuery) {
+          metaEl.hidden = true;
+          metaEl.textContent = "";
+        } else {
+          metaEl.hidden = false;
+          const partial = !opts.pendingRemote && (searchHasMore || shownTasks.length < searchTasks.length);
+          const shownCount = opts.pendingRemote ? shownTasks.length : shownCombined;
+          const totalCount = opts.pendingRemote ? searchTasks.length : totalCombined;
+          metaEl.textContent = partial
+            ? tx("search.countMore", "{shown}/{total} 条", { shown: shownCount, total: totalCount })
+            : tx("search.countTotal", "{total} 条", { total: totalCount });
+        }
       }
       if (hintEl) {
-        hintEl.textContent = searchHasMore
-          ? tx("search.hintMore", "共 {total} 条命中，展示最近 {shown} 条", { total: chatTotal, shown: searchHits.length })
-          : tx("search.hintJump", "回车或点击打开任务或定位消息");
+        hintEl.textContent = isEmptyQuery
+          ? tx("search.hintArchived", "输入关键词搜索对话或任务 · 回车打开只读归档")
+          : searchHasMore
+            ? tx("search.hintMore", "共 {total} 条命中，展示最近 {shown} 条", { total: chatTotal, shown: searchHits.length })
+            : tx("search.hintJump", "回车或点击打开任务或定位消息");
       }
       searchFlat = [];
       const parts = [];
@@ -132,14 +140,18 @@
         const moreBtn = searchTasks.length > SEARCH_TASK_COLLAPSED_N
           ? `<button type="button" class="ss-group-more" data-act="ss-tasks-toggle" aria-expanded="${searchTasksExpanded}">${esc(searchTasksExpanded ? tx("search.tasksCollapse", "收起") : tx("search.tasksExpandAll", "展开全部 {n} 个", { n: searchTasks.length }))}</button>`
           : "";
-        parts.push(`<div class="ss-group-head${searchHits.length ? " has-sep" : ""}" role="presentation"><span>${esc(tx("search.groupTasks", "任务"))}</span>${moreBtn}</div>`);
+        const groupTitle = isEmptyQuery
+          ? tx("search.groupArchived", "已归档任务")
+          : tx("search.groupTasks", "任务");
+        parts.push(`<div class="ss-group-head${searchHits.length ? " has-sep" : ""}" role="presentation"><span>${esc(groupTitle)}</span>${moreBtn}</div>`);
         shownTasks.forEach((t, ti) => {
           const idx = optIdx++;
           searchFlat.push({ kind: "task", key: "t:" + t.key, task: t });
           const whenStr = t.timeMs ? ago(t.timeMs) : "";
           const snipHtml = t.briefSnippet ? `<div class="ss-snip">${highlightTermsHTML(t.briefSnippet, t.highlightQuery)}</div>` : "";
+          const stateCls = t.isAttn ? " is-attn" : t.isArchivedWorker ? " is-archived" : "";
           parts.push(`<button type="button" class="ss-item" id="ss-opt-${idx}" role="option" aria-selected="false" data-task-idx="${ti}">
-          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${t.isAttn ? " is-attn" : ""}">${esc(t.stateLabel)}</span><span class="ss-when"${t.timeMs ? ` title="${esc(fullTime(t.timeMs))}"` : ""}>${esc(whenStr)}</span></div>
+          <div class="ss-top"><span class="ss-dot ${esc(t.dotCls)}" aria-hidden="true"></span><span class="ss-who task">${highlightTermsHTML(t.displayTitle, t.highlightQuery)}</span><span class="ss-state-txt${stateCls}">${esc(t.stateLabel)}</span><span class="ss-when"${t.timeMs ? ` title="${esc(fullTime(t.timeMs))}"` : ""}>${esc(whenStr)}</span></div>
           ${snipHtml}
         </button>`);
         });
@@ -154,9 +166,14 @@
       showSearchPanel();
       syncSearchActive(false);
     };
+    window.__collieRefreshSearchResults = () => {
+      if (superSearchOpen) {
+        renderSearchResults(searchQuery, searchHits, searchTotal, searchHasMore);
+      }
+    };
     window.__collieRefreshSearchLang = () => {
       syncSearchBtnTitle();
-      if (superSearchOpen && searchQuery) {
+      if (superSearchOpen) {
         renderSearchResults(searchQuery, searchHits, searchTotal, searchHasMore);
       }
     };
@@ -209,6 +226,7 @@
       if (selectExisting && !wasHidden && input.value) input.select();
       const q = input.value.trim();
       if (clearBtn) clearBtn.hidden = !input.value.length;
+      if (wasHidden) searchTasksExpanded = false;
       if (q) {
         if (q === searchQuery && (searchFlat.length || !panel.hidden)) showSearchPanel();
         else {
@@ -217,8 +235,9 @@
           runSuperSearch(q);
         }
       } else {
-        window.__collieHideSearchPanel();
+        renderSearchResults("", [], 0, false);
       }
+      ensureHistoryLoaded();
     };
     const closeSuperSearch = (refocus = false) => {
       if (!wrap || !input || !btn) return;
@@ -308,7 +327,12 @@
           markHerdSeenForPane(act.paneId);
           renderSessions();
         }
-        openWorkerFromAnywhere({ worker: act.worker || "", paneId: act.paneId || "", histId: act.histId || "" });
+        openWorkerFromAnywhere({
+          worker: act.worker || "",
+          paneId: act.paneId || "",
+          histId: act.histId || "",
+          archiveOnly: !!act.archiveOnly,
+        });
       } else if (act.kind === "pane" && act.paneId) {
         markHerdSeenForPane(act.paneId);
         renderSessions();
@@ -384,7 +408,7 @@
     input?.addEventListener("focus", () => {
       searchInputLastFocusedAt = performance.now();
       const q = input.value.trim();
-      if (q && q === searchQuery && panel.hidden) showSearchPanel();
+      if (q === searchQuery && searchFlat.length && panel.hidden) showSearchPanel();
     });
     input?.addEventListener("blur", () => {
       searchInputLastFocusedAt = performance.now();
@@ -405,12 +429,11 @@
       } else if (e.key === "Enter") {
         e.preventDefault();
         const q = input.value.trim();
-        if (!q) return;
         if (q === searchQuery && searchFlat.length) {
           const active = searchFlat[Math.max(0, searchIdx)];
           if (active?.kind === "task") selectSearchTask(active.task);
           else if (active?.kind === "hit" && active.hit?.id) selectSearchHit({ id: active.hit.id, targetId: active.hit.target_id || "" });
-        } else {
+        } else if (q) {
           clearTimeout(searchTimer);
           runSuperSearch(q);
         }
@@ -473,13 +496,11 @@
     window.__collieHideSearchPanel?.();
   }
 
-  const INITIAL_ANCHOR_MS = 2500;
-  let collieInitialAnchor = null;
   function cancelInitialAnchor() {
-    if (!collieInitialAnchor) return;
-    clearTimeout(collieInitialAnchor.timer);
-    try { collieInitialAnchor.ro?.disconnect?.(); } catch {}
-    collieInitialAnchor = null;
+    if (!ScrollController.initialAnchor) return;
+    clearTimeout(ScrollController.initialAnchor.timer);
+    try { ScrollController.initialAnchor.ro?.disconnect?.(); } catch {}
+    ScrollController.initialAnchor = null;
   }
   function hasPendingUnreadImages(box, sepEl) {
     if (!box || !sepEl || typeof box.querySelectorAll !== "function") return false;
@@ -509,17 +530,15 @@
     // completely inside the viewport, all unread messages fit in one screen.
     const fitsAtBottom = maxTop <= 0 || sepTop - UNREAD_TOP_PAD >= maxTop;
     if (fitsAtBottom) {
-      activeCollieRestore = null;
-      setCollieBottomStick(true);
-      markProgrammaticScroll(120);
-      scroller.scrollTop = scroller.scrollHeight;
-      noteCollieProgScrollPos(scroller, true);
+      ScrollController.clearRestore();
+      ScrollController.setBottomStick(true);
+      ScrollController.snapToBottom(scroller, 120);
       return { fitsAtBottom: true, wantTop: maxTop };
     }
-    markProgrammaticScroll(240);
-    setCollieBottomStick(false);
+    ScrollController.markProgrammatic(240);
+    ScrollController.setBottomStick(false);
     scroller.scrollTop = wantTop;
-    noteCollieProgScrollPos(scroller, false);
+    ScrollController.noteProgPos(scroller, false);
     return { fitsAtBottom: false, wantTop };
   }
   function applyInitialAnchor(fromResize = false) {
@@ -537,9 +556,7 @@
     collieInitialAnchor.lastH = sh;
     collieInitialAnchor.lastCH = ch;
     if (collieInitialAnchor.mode === "bottom") {
-      markProgrammaticScroll(120);
-      sc.scrollTop = sh;
-      noteCollieProgScrollPos(sc, true);
+      ScrollController.snapToBottom(sc, 120);
       const snap = { routeKey: "collie", atBottom: true, scrollTop: sc.scrollTop, anchorId: "", anchorOffset: 0, readCursorId: readCursorId || "", wasUnreadAnchor: false };
       if (typeof navCur === "number") scrollByIdx.set(navCur, snap);
       scrollByRoute.set("collie", snap);
@@ -556,7 +573,7 @@
       // late-loading images expanding below #unread-sep can flip back cleanly.
       collieInitialAnchor.mode = "unread-auto";
       collieInitialAnchor.atBottom = true;
-      activeCollieRestore = null;
+      ScrollController.clearRestore();
       const snap = { routeKey: "collie", atBottom: true, scrollTop: sc.scrollTop, anchorId: "", anchorOffset: 0, readCursorId: readCursorId || "", wasUnreadAnchor: false };
       if (typeof navCur === "number") scrollByIdx.set(navCur, snap);
       scrollByRoute.set("collie", snap);
@@ -567,14 +584,14 @@
       collieInitialAnchor.mode = "unread";
       collieInitialAnchor.atBottom = false;
       if (pendingReadDeferCursor || readSyncTimer) cancelPendingChatRead();
-      activeCollieRestore = {
+      ScrollController.setRestore({
         unreadSep: true,
         anchorId: sessionUnreadMarkerId,
         anchorOffset: UNREAD_TOP_PAD,
         atBottom: false,
         scrollTop: placed.wantTop,
         until: collieInitialAnchor.until,
-      };
+      });
       captureViewScroll("collie", null, navCur);
     }
     updateSuperJump();
@@ -697,18 +714,27 @@
     return { layoutChanged: true };
   }
   function promoteUserNodeInPlace(el, item, onBeforeMutate) {
-    const msgEl = el.querySelector?.(".msg.user");
+    const bubbleRow = el.querySelector?.(":scope > .mine-bubble-row") || null;
+    const msgEl = bubbleRow ? bubbleRow.querySelector?.(".msg.user") : el.querySelector?.(".msg.user");
     if (!msgEl) return null;
     const prevPinned = !!el.classList?.contains("is-pinned");
-    const prevSilentAck = !!el.classList?.contains("has-silent-ack");
-    const wantSilentAck = !!item.silentAck;
+    const ms = item.msgState !== undefined ? item.msgState : (item.silentAck ? { kind: "silent_ack", entryId: item.entryId || "", reason: "", busy: false } : null);
+    const wantSilentAck = ms?.kind === "silent_ack";
+    const wantMsgState = !!ms && ms.kind !== "silent_ack";
+    const curBar = el.querySelector?.(":scope > .mine-state-bar") || null;
+    const curJump = el.querySelector?.(":scope > .mine-reply-jump") || null;
+    const prevBelowBar = !!curBar;
+    const wantBelowBar = userHasBelowStateBar(ms);
+    const prevReplyJump = !!curJump;
+    const wantReplyJump = !!(item.replyJump && item.replyJump.replyId);
     const hasMedia = el.classList?.contains("has-media");
     const prevHasQuote = !!el.classList?.contains("has-quote");
     const hasQuote = item.hasQuote !== undefined ? !!item.hasQuote : prevHasQuote;
     const isMediaOnly = el.classList?.contains("is-media-only");
     const quoteChanged = item.quoteSig !== undefined && el._collieQuoteSig !== item.quoteSig;
-    if ((prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevSilentAck !== wantSilentAck) && typeof onBeforeMutate === "function") onBeforeMutate();
-    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}`;
+    const structuralLayoutDelta = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevBelowBar !== wantBelowBar || prevReplyJump !== wantReplyJump;
+    if (structuralLayoutDelta && typeof onBeforeMutate === "function") onBeforeMutate();
+    const nextCls = `mine${hasMedia ? " has-media" : ""}${hasQuote ? " has-quote" : ""}${isMediaOnly ? " is-media-only" : ""}${item.pinned ? " is-pinned" : ""}${wantSilentAck ? " has-silent-ack" : ""}${wantMsgState ? " has-msg-state" : ""}`;
     if (el.className !== nextCls) el.className = nextCls;
     if (item.rootId) el.dataset.threadRoot = item.rootId;
     else delete el.dataset.threadRoot;
@@ -724,7 +750,7 @@
         }
       }
     }
-    let layoutChanged = prevPinned !== !!item.pinned || prevHasQuote !== hasQuote || prevSilentAck !== wantSilentAck;
+    let layoutChanged = structuralLayoutDelta;
     if (quoteChanged) {
       const qRes = patchQuoteNodeInPlace(el, item, onBeforeMutate);
       if (qRes.layoutChanged) layoutChanged = true;
@@ -744,34 +770,17 @@
       el.removeChild(curPin);
       layoutChanged = true;
     }
-    const curAckSlot = el.querySelector?.(":scope > .silent-ack-slot");
-    if (wantSilentAck) {
-      if (!curAckSlot) {
-        const ackEl = parseSuperNode(renderSilentAckSlotHtml(item.entryId || "", { entering: isSilentAckEntering(item.entryId || "") }));
-        if (ackEl) {
-          const refEl = el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
-          if (refEl && refEl.parentNode === el) el.insertBefore(ackEl, refEl);
-          else el.appendChild(ackEl);
-        }
-        layoutChanged = true;
-      } else {
-        const ackBtn = curAckSlot.querySelector?.(".silent-ack");
-        if (ackBtn) {
-          if (item.entryId && ackBtn.dataset) ackBtn.dataset.silentAck = item.entryId;
-          const noted = tx("collie.silentAck.noted", "已记下");
-          const aria = tx("collie.silentAck.aria", "Collie 已静默记下");
-          if (ackBtn.title !== noted) ackBtn.title = noted;
-          if (ackBtn.getAttribute?.("aria-label") !== aria) ackBtn.setAttribute?.("aria-label", aria);
-          const txt = ackBtn.querySelector?.(".ack-reveal-txt");
-          if (txt && txt.textContent !== noted) txt.textContent = noted;
-        }
-      }
-    } else if (curAckSlot && curAckSlot.parentNode === el) {
-      el.removeChild(curAckSlot);
-      layoutChanged = true;
+    if (bubbleRow) {
+      const curPawSlot = bubbleRow.querySelector?.(":scope > .silent-ack-slot");
+      patchUserLeftPawSlotInPlace(bubbleRow, curPawSlot, ms, null);
     }
-    const oldActs = el.querySelector?.(":scope > .msg-acts")
-      || (msgEl.nextElementSibling?.classList?.contains("msg-acts") ? msgEl.nextElementSibling : null);
+    const barRefEl = curJump || el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
+    const barRes = patchUserBelowStateBarInPlace(el, curBar, ms, barRefEl);
+    if (barRes.layoutChanged) layoutChanged = true;
+    const jumpRefEl = el.querySelector?.(":scope > .inplace-receipts") || el.querySelector?.(":scope > .msg-acts") || null;
+    const jumpRes = patchUserReplyJumpInPlace(el, curJump, item.replyJump || null, jumpRefEl);
+    if (jumpRes.layoutChanged) layoutChanged = true;
+    const oldActs = el.querySelector?.(":scope > .msg-acts") || null;
     if (oldActs && oldActs.parentNode === el && el._collieEntryId === (item.entryId || "") && item.entryId) {
       const wantFocusRoot = item.rootId || "";
       const oldFocusBtn = oldActs.querySelector?.(".focus-btn");
@@ -1185,11 +1194,19 @@
       if (item.inPlaceHtml) {
         const newInPlace = parseSuperNode(item.inPlaceHtml);
         if (newInPlace) {
-          if (oldInPlace && oldInPlace.parentNode === msgEl) msgEl.replaceChild(newInPlace, oldInPlace);
-          else if (oldFoot && oldFoot.parentNode === msgEl) msgEl.insertBefore(newInPlace, oldFoot);
-          else msgEl.appendChild(newInPlace);
+          if (oldInPlace && oldInPlace.parentNode === msgEl) {
+            if (!patchInPlaceReceiptsInPlace(oldInPlace, newInPlace)) {
+              msgEl.replaceChild(newInPlace, oldInPlace);
+              layoutChanged = true;
+            }
+          } else if (oldFoot && oldFoot.parentNode === msgEl) {
+            msgEl.insertBefore(newInPlace, oldFoot);
+            layoutChanged = true;
+          } else {
+            msgEl.appendChild(newInPlace);
+            layoutChanged = true;
+          }
         }
-        layoutChanged = true;
       } else if (oldInPlace && oldInPlace.parentNode === msgEl) {
         msgEl.removeChild(oldInPlace);
         layoutChanged = true;
@@ -1355,11 +1372,37 @@
       el._cmFlipOnEnd = null;
     }
     el._cmFlipCleanup = null;
+    if (el._cmFlipClipRefs > 0 && el.children) {
+      for (const ch of el.children) {
+        if (ch && ch._cmFlipClipHost === el) cancelSuperRowFlip(ch);
+      }
+      el._cmFlipClipRefs = 0;
+    }
     if (el.style) {
       el.style.transition = "";
       el.style.transform = "";
+      el.style.willChange = "";
       el.style.removeProperty?.("transition");
       el.style.removeProperty?.("transform");
+      el.style.removeProperty?.("will-change");
+      if (el._cmFlipClipOverflow) {
+        el.style.overflow = "";
+        el.style.removeProperty?.("overflow");
+      }
+    }
+    el._cmFlipClipOverflow = false;
+    if (el._cmFlipClipHost) {
+      const host = el._cmFlipClipHost;
+      el._cmFlipClipHost = null;
+      if (host._cmFlipClipRefs > 0) host._cmFlipClipRefs--;
+      if (!host._cmFlipClipRefs) {
+        host._cmFlipClipOverflow = false;
+        if (host.style) {
+          host.style.overflow = "";
+          host.style.removeProperty?.("overflow");
+        }
+        if (host.dataset) delete host.dataset.cmFlip;
+      }
     }
     if (el.dataset) delete el.dataset.cmFlip;
   }
@@ -1368,86 +1411,61 @@
     for (const el of box.querySelectorAll("[data-cm-flip]")) {
       cancelSuperRowFlip(el);
     }
-  }
-  function captureOptCollapseFlip(box, scroller, rowEl, oldOptsEl, newOptsEl) {
-    if (!box || !scroller || !rowEl || !oldOptsEl || !newOptsEl) return null;
-    if (prefersReducedMotion() || document.hidden) return null;
-    if (rowEl.parentNode !== box || !rowEl.nextElementSibling) return null;
-    const isOptToReceipt = !!(
-      (oldOptsEl.classList?.contains("decision-wrap") || oldOptsEl.classList?.contains("reply-opts"))
-      && (newOptsEl.classList?.contains("reply-receipt") || newOptsEl.classList?.contains("reply-receipt-wrap"))
-    );
-    if (!isOptToReceipt) return null;
-    if (typeof scroller.getBoundingClientRect !== "function" || typeof oldOptsEl.getBoundingClientRect !== "function") return null;
-    const sr = scroller.getBoundingClientRect();
-    if (!sr || sr.height <= 0) return null;
-    const oldRect = oldOptsEl.getBoundingClientRect();
-    const oldHeight = (oldRect && oldRect.height > 0) ? oldRect.height : (oldOptsEl.offsetHeight || 0);
-    if (oldHeight < 20) return null;
-    const lookaheadBottom = sr.bottom + Math.max(oldHeight, 180) + 40;
-    const followers = [];
-    let sib = rowEl.nextElementSibling;
-    while (sib) {
-      if (typeof sib.getBoundingClientRect === "function") {
-        const r = sib.getBoundingClientRect();
-        if (r.top >= lookaheadBottom) break;
-        if (r.bottom > sr.top - 40) {
-          followers.push({ el: sib, beforeTop: r.top });
+    const wk = $("#super-working");
+    if (wk && wk !== box) {
+      if (typeof wk.querySelectorAll === "function") {
+        for (const el of wk.querySelectorAll("[data-cm-flip]")) {
+          cancelSuperRowFlip(el);
         }
       }
-      sib = sib.nextElementSibling;
-    }
-    if (!followers.length) return null;
-    for (let i = 0; i < followers.length; i++) {
-      if (typeof followers[i].el._cmFlipCleanup === "function") followers[i].el._cmFlipCleanup();
-    }
-    return { rowEl, newOptsEl, oldHeight, followers };
-  }
-  function playOptCollapseFlips(box, scroller, flips) {
-    if (!box || !scroller || !flips || !flips.length) return 0;
-    if (prefersReducedMotion() || document.hidden) return 0;
-    if (typeof scroller.getBoundingClientRect !== "function") return 0;
-    const sr = scroller.getBoundingClientRect();
-    if (!sr || sr.height <= 0) return 0;
-    const byEl = new Map();
-    for (let i = 0; i < flips.length; i++) {
-      const f = flips[i];
-      if (!f || !f.rowEl || f.rowEl.parentNode !== box || !f.newOptsEl) continue;
-      const newRect = typeof f.newOptsEl.getBoundingClientRect === "function" ? f.newOptsEl.getBoundingClientRect() : null;
-      const newHeight = (newRect && newRect.height > 0) ? newRect.height : (f.newOptsEl.offsetHeight || 0);
-      const heightDrop = f.oldHeight - newHeight;
-      if (heightDrop < 8) continue;
-      for (let j = 0; j < f.followers.length; j++) {
-        const item = f.followers[j];
-        const prev = byEl.get(item.el);
-        if (prev) {
-          prev.maxDrop += heightDrop;
-        } else {
-          byEl.set(item.el, { el: item.el, beforeTop: item.beforeTop, maxDrop: heightDrop });
-        }
+      if (wk.dataset?.cmFlip || wk._cmFlipCleanup || wk._cmFlipClipRefs) {
+        cancelSuperRowFlip(wk);
       }
     }
-    if (!byEl.size) return 0;
-    const active = [];
-    for (const info of byEl.values()) {
-      const el = info.el;
-      if (el.parentNode !== box || typeof el.getBoundingClientRect !== "function") continue;
-      const r = el.getBoundingClientRect();
-      if (r.bottom < sr.top - 40 || r.top > sr.bottom + 40) continue;
-      const rawDy = info.beforeTop - r.top;
-      const dy = Math.min(rawDy, info.maxDrop + 8);
-      if (dy < 2) continue;
-      active.push({ el, dy });
+  }
+  function appendWorkingFlipTargets(active, wk, dy) {
+    if (!wk || wk.hidden || !dy || Math.abs(dy) < 2) return;
+    if (dy > 0) {
+      // Positive translateY on #super-working itself extends past .viewer.chatbg's
+      // bottom overflow edge and inflates scrollHeight (bouncing superScrollRAF).
+      // Clip #super-working and translate its inner children in lockstep instead.
+      const kids = wk.children ? [...wk.children].filter((c) => c && c.style) : [];
+      if (kids.length) {
+        for (let i = 0; i < kids.length; i++) {
+          active.push({ el: kids[i], dy, clipHost: wk });
+        }
+        return;
+      }
     }
-    if (!active.length) return 0;
+    if (wk.style) active.push({ el: wk, dy, clipHost: null });
+  }
+  function runSuperGpuFlip(box, active) {
+    if (!active || !active.length) return 0;
     for (let i = 0; i < active.length; i++) {
-      const { el, dy } = active[i];
+      const { el, dy, clipHost } = active[i];
       cancelSuperRowFlip(el);
+      if (clipHost) {
+        if (!clipHost._cmFlipClipRefs) {
+          clipHost._cmFlipClipRefs = 0;
+          clipHost._cmFlipClipOverflow = true;
+          if (clipHost.dataset) clipHost.dataset.cmFlip = "1";
+          if (clipHost.style) clipHost.style.overflow = "clip";
+        }
+        clipHost._cmFlipClipRefs++;
+        el._cmFlipClipHost = clipHost;
+      }
       if (el.dataset) el.dataset.cmFlip = "1";
+      el.style.willChange = "transform";
       el.style.transition = "none";
       el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0)`;
     }
-    void box.offsetHeight;
+    if (typeof getComputedStyle === "function") {
+      for (let i = 0; i < active.length; i++) {
+        void getComputedStyle(active[i].el)?.transform;
+      }
+    } else if (box) {
+      void box.offsetHeight;
+    }
     for (let i = 0; i < active.length; i++) {
       const { el } = active[i];
       let done = false;
@@ -1471,6 +1489,197 @@
       el.style.transform = "translate3d(0, 0, 0)";
     }
     return active.length;
+  }
+  function captureOptCollapseFlip(box, scroller, rowEl, oldOptsEl, newOptsEl) {
+    if (!box || !scroller || !rowEl || !oldOptsEl || !newOptsEl) return null;
+    if (prefersReducedMotion() || document.hidden) return null;
+    if (rowEl.parentNode !== box) return null;
+    const isOptToReceipt = !!(
+      (oldOptsEl.classList?.contains("decision-wrap") || oldOptsEl.classList?.contains("reply-opts"))
+      && (newOptsEl.classList?.contains("reply-receipt") || newOptsEl.classList?.contains("reply-receipt-wrap"))
+    );
+    if (!isOptToReceipt) return null;
+    if (typeof scroller.getBoundingClientRect !== "function" || typeof oldOptsEl.getBoundingClientRect !== "function") return null;
+    const sr = scroller.getBoundingClientRect();
+    if (!sr || sr.height <= 0) return null;
+    const oldRect = oldOptsEl.getBoundingClientRect();
+    const oldHeight = (oldRect && oldRect.height > 0) ? oldRect.height : (oldOptsEl.offsetHeight || 0);
+    if (oldHeight < 20) return null;
+    const rowRect = typeof rowEl.getBoundingClientRect === "function" ? rowEl.getBoundingClientRect() : null;
+    const beforeRowH = (rowRect && rowRect.height > 0) ? rowRect.height : (rowEl.offsetHeight || 0);
+    const beforeClientH = typeof scroller.clientHeight === "number" && scroller.clientHeight > 0 ? scroller.clientHeight : sr.height;
+    const isBottomRow = !rowEl.nextElementSibling;
+    const followers = [];
+    if (isBottomRow) {
+      const lookaheadTop = sr.top - Math.max(oldHeight, 180) - 40;
+      const prevRowEl = (el) => {
+        if (!el) return null;
+        if ("previousElementSibling" in el) return el.previousElementSibling;
+        const cs = box.children;
+        if (!cs || !cs.length) return null;
+        const idx = Array.prototype.indexOf.call(cs, el);
+        return idx > 0 ? cs[idx - 1] : null;
+      };
+      let cur = rowEl;
+      while (cur) {
+        if (typeof cur.getBoundingClientRect === "function") {
+          const r = cur.getBoundingClientRect();
+          if (r.bottom <= lookaheadTop) break;
+          if (r.top < sr.bottom + 40) {
+            followers.push({ el: cur, beforeTop: r.top });
+          }
+        }
+        cur = prevRowEl(cur);
+      }
+    } else {
+      const lookaheadBottom = sr.bottom + Math.max(oldHeight, 180) + 40;
+      let sib = rowEl.nextElementSibling;
+      while (sib) {
+        if (typeof sib.getBoundingClientRect === "function") {
+          const r = sib.getBoundingClientRect();
+          if (r.top >= lookaheadBottom) break;
+          if (r.bottom > sr.top - 40) {
+            followers.push({ el: sib, beforeTop: r.top });
+          }
+        }
+        sib = sib.nextElementSibling;
+      }
+    }
+    if (!followers.length) return null;
+    for (let i = 0; i < followers.length; i++) {
+      if (typeof followers[i].el._cmFlipCleanup === "function") followers[i].el._cmFlipCleanup();
+    }
+    return { rowEl, newOptsEl, oldHeight, beforeRowH, beforeClientH, isBottomRow, followers };
+  }
+  function playOptCollapseFlips(box, scroller, flips, opts = {}) {
+    if (!box || !scroller || !flips || !flips.length) return 0;
+    if (prefersReducedMotion() || document.hidden) return 0;
+    if (typeof scroller.getBoundingClientRect !== "function") return 0;
+    const sr = scroller.getBoundingClientRect();
+    if (!sr || sr.height <= 0) return 0;
+    const wk = opts?.wk || null;
+    const wkMountedNow = !!(opts?.wkMountedNow && wk && !wk.hidden);
+    const wkRect = wkMountedNow && typeof wk.getBoundingClientRect === "function" ? wk.getBoundingClientRect() : null;
+    const wkGrow = wkMountedNow ? Math.max(0, (wkRect && wkRect.height > 0) ? wkRect.height : (wk.offsetHeight || 0)) : 0;
+    const afterClientH = typeof scroller.clientHeight === "number" && scroller.clientHeight > 0 ? scroller.clientHeight : sr.height;
+    const byEl = new Map();
+    let bottomRowEl = null;
+    for (let i = 0; i < flips.length; i++) {
+      const f = flips[i];
+      if (!f || !f.rowEl || f.rowEl.parentNode !== box || !f.newOptsEl) continue;
+      const newRect = typeof f.newOptsEl.getBoundingClientRect === "function" ? f.newOptsEl.getBoundingClientRect() : null;
+      const newHeight = (newRect && newRect.height > 0) ? newRect.height : (f.newOptsEl.offsetHeight || 0);
+      const heightDrop = Math.max(0, f.oldHeight - newHeight);
+      const afterRowRect = typeof f.rowEl.getBoundingClientRect === "function" ? f.rowEl.getBoundingClientRect() : null;
+      const afterRowH = (afterRowRect && afterRowRect.height > 0) ? afterRowRect.height : (f.rowEl.offsetHeight || 0);
+      const rowHeightDrop = f.beforeRowH > 0 ? Math.max(0, f.beforeRowH - afterRowH) : 0;
+      const clientHGrow = f.beforeClientH > 0 ? Math.max(0, afterClientH - f.beforeClientH) : 0;
+      const effectiveDrop = f.isBottomRow
+        ? (Math.max(heightDrop, rowHeightDrop) + clientHGrow)
+        : Math.max(heightDrop, rowHeightDrop);
+      const effectiveUp = f.isBottomRow ? wkGrow : 0;
+      if (effectiveDrop < 2 && effectiveUp < 2) continue;
+      if (f.isBottomRow) bottomRowEl = f.rowEl;
+      for (let j = 0; j < f.followers.length; j++) {
+        const item = f.followers[j];
+        let entry = byEl.get(item.el);
+        if (!entry) {
+          entry = { el: item.el, beforeTop: item.beforeTop, maxUp: 0, maxDown: 0 };
+          byEl.set(item.el, entry);
+        }
+        if (f.isBottomRow) {
+          entry.maxDown += effectiveDrop;
+          entry.maxUp += effectiveUp;
+        } else {
+          entry.maxUp += effectiveDrop;
+        }
+      }
+    }
+    if (!byEl.size) return 0;
+    const active = [];
+    let bottomRowDy = 0;
+    for (const info of byEl.values()) {
+      const el = info.el;
+      if (el.parentNode !== box || typeof el.getBoundingClientRect !== "function") continue;
+      const r = el.getBoundingClientRect();
+      if (r.bottom < sr.top - 40 || r.top > sr.bottom + 40) continue;
+      const rawDy = info.beforeTop - r.top;
+      let dy = 0;
+      if (rawDy >= 2 && info.maxUp > 0) {
+        dy = Math.min(rawDy, info.maxUp + 8);
+      } else if (rawDy <= -2 && info.maxDown > 0) {
+        dy = Math.max(rawDy, -(info.maxDown + 8));
+      } else {
+        continue;
+      }
+      if (el === bottomRowEl) bottomRowDy = dy;
+      active.push({ el, dy, clipHost: null });
+    }
+    if (!active.length) return 0;
+    if (wkMountedNow && bottomRowDy) {
+      appendWorkingFlipTargets(active, wk, bottomRowDy);
+    }
+    return runSuperGpuFlip(box, active);
+  }
+  function captureWorkingEnterFlip(box, scroller, wk) {
+    if (!box || !scroller || !wk) return null;
+    if (prefersReducedMotion() || document.hidden) return null;
+    if (typeof scroller.getBoundingClientRect !== "function") return null;
+    const sr = scroller.getBoundingClientRect();
+    if (!sr || sr.height <= 0) return null;
+    const rows = [];
+    const lookaheadTop = sr.top - 120;
+    const lookaheadBottom = sr.bottom + 40;
+    const prevRowEl = (el) => {
+      if (!el) return null;
+      if ("previousElementSibling" in el) return el.previousElementSibling;
+      const cs = box.children;
+      if (!cs || !cs.length) return null;
+      const idx = Array.prototype.indexOf.call(cs, el);
+      return idx > 0 ? cs[idx - 1] : null;
+    };
+    let cur = box.lastElementChild;
+    while (cur) {
+      if (typeof cur.getBoundingClientRect === "function") {
+        const r = cur.getBoundingClientRect();
+        if (r.bottom <= lookaheadTop) break;
+        if (r.top < lookaheadBottom) {
+          rows.push({ el: cur, beforeTop: r.top });
+        }
+      }
+      cur = prevRowEl(cur);
+    }
+    if (!rows.length) return null;
+    return { rows };
+  }
+  function playWorkingEnterFlip(box, scroller, wk, snap) {
+    if (!box || !scroller || !wk || wk.hidden || !snap || !snap.rows?.length) return 0;
+    if (prefersReducedMotion() || document.hidden) return 0;
+    if (typeof scroller.getBoundingClientRect !== "function") return 0;
+    const sr = scroller.getBoundingClientRect();
+    if (!sr || sr.height <= 0) return 0;
+    const wkRect = typeof wk.getBoundingClientRect === "function" ? wk.getBoundingClientRect() : null;
+    const wkH = (wkRect && wkRect.height > 0) ? wkRect.height : (wk.offsetHeight || 0);
+    if (wkH < 2) return 0;
+    const maxShift = wkH + 16;
+    const active = [];
+    let leadDy = 0;
+    for (let i = 0; i < snap.rows.length; i++) {
+      const info = snap.rows[i];
+      const el = info.el;
+      if (!el || el.parentNode !== box || typeof el.getBoundingClientRect !== "function") continue;
+      if (typeof el._cmFlipCleanup === "function") el._cmFlipCleanup();
+      const r = el.getBoundingClientRect();
+      if (r.bottom < sr.top - 40 || r.top > sr.bottom + 40) continue;
+      const rawDy = info.beforeTop - r.top;
+      if (rawDy < 2) continue;
+      const dy = Math.min(rawDy, maxShift);
+      if (!leadDy) leadDy = dy;
+      active.push({ el, dy, clipHost: null });
+    }
+    if (!active.length) return 0;
+    appendWorkingFlipTargets(active, wk, leadDy);
+    return runSuperGpuFlip(box, active);
   }
   function armSuperRowEnter(rowEl, role) {
     if (!rowEl || !rowEl.dataset || prefersReducedMotion()) return false;
@@ -2160,6 +2369,14 @@
     if (queuedWaiting) {
       clearSuperSilentAck();
       if (superBusyHideTimer) { clearTimeout(superBusyHideTimer); superBusyHideTimer = 0; }
+      const pickDelay = !superBusyShown
+        && !opts.immediate
+        && !opts.busyTimer
+        && !prefersReducedMotion()
+        && !document.hidden
+        && pendingSays.length === 0
+        && !!superLocalSend?.isPick
+        && (Date.now() - superLocalSend.at < SUPER_BUSY_SHOW_MS);
       if (superBusyShowTimer) { clearTimeout(superBusyShowTimer); superBusyShowTimer = 0; }
       superWorkingTurnActive = false;
       stopSuperWorkingRotate();
@@ -2172,6 +2389,7 @@
         cls: "working-row say " + (waking ? "starting" : "working"),
         rotating: false,
         phase: waking ? "waking" : "queued",
+        ...(pickDelay ? { enterDelay: "pick" } : {}),
       };
       return superBusyShown;
     }
@@ -2230,198 +2448,26 @@
 
   const THREAD_DESKTOP_MIN = 1280;
   const DESKTOP_DRAWER_MQ = "(min-width: 1281px) and (hover: hover) and (pointer: fine)";
-  let collieStickBottom = true;
-  let collieResizeWasBottom = true;
-  const setCollieBottomStick = (on) => {
-    collieStickBottom = !!on;
-    collieResizeWasBottom = !!on;
-  };
-  let collieForceBottomUntil = 0;
-  let collieRevealScrollSeq = 0;
-  let collieRevealScrollActive = false;
-  function cancelCollieRevealScroll() {
-    if (!collieRevealScrollActive) return;
-    collieRevealScrollActive = false;
-    collieRevealScrollSeq++;
-    programmaticScrollUntil = 0;
-  }
-  const isDesktopThreadSideBySide = () => !!(activeThreadRoot && isDesktopDrawerViewport() && $("#app")?.classList?.contains("has-thread"));
+  const isDesktopThreadSideBySide = () => !!(activeThreadRoot && drawerShell().isDesktopViewport() && $("#app")?.classList?.contains("has-thread"));
   function snapCollieStickBottom(sc = viewScroller("collie")) {
-    if (view !== "collie" || !sc || isMainOverlayBlocked() || collieInitialAnchor || activeCollieRestore || olderBusy || activeJump) return;
+    if (view !== "collie" || !sc || isMainOverlayBlocked() || ScrollController.initialAnchor || ScrollController.restore || olderBusy || ScrollController.activeJump) return;
     if (isDesktopThreadSideBySide()) return;
     const af = getActiveInlineFocus();
     if (af && !af.inDrawer) return;
     if (flashEntry.until > Date.now()) return;
-    if (!collieStickBottom && performance.now() >= collieForceBottomUntil) return;
-    markProgrammaticScroll(140);
-    sc.scrollTop = sc.scrollHeight;
-    noteCollieProgScrollPos(sc, true);
-    if (typeof requestAnimationFrame === "function") {
-      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
-      superScrollRAF = requestAnimationFrame(() => {
-        if (view !== "collie" || collieInitialAnchor || activeCollieRestore || activeJump || isDesktopThreadSideBySide()) return;
-        if (!collieStickBottom && performance.now() >= collieForceBottomUntil) return;
-        markProgrammaticScroll(120);
-        sc.scrollTop = sc.scrollHeight;
-        noteCollieProgScrollPos(sc, true);
-        captureViewScroll("collie", null, navCur);
-        updateSuperJump();
-        maybeScheduleReadAtBottom();
-      });
-    } else {
+    if (!ScrollController.isStickyBottom()) return;
+    ScrollController.snapToBottom(sc, 140);
+    if (!ScrollController.scheduleSuperRAF(() => {
+      if (view !== "collie" || ScrollController.initialAnchor || ScrollController.restore || ScrollController.activeJump || isDesktopThreadSideBySide()) return;
+      if (!ScrollController.isStickyBottom()) return;
+      ScrollController.snapToBottom(sc, 120);
+      captureViewScroll("collie", null, navCur);
+      updateSuperJump();
+      maybeScheduleReadAtBottom();
+    })) {
       captureViewScroll("collie", null, navCur);
       updateSuperJump();
       maybeScheduleReadAtBottom();
     }
-  }
-
-  function patchCrewStrip(crew, active, onBeforeMutate) {
-    if (!crew) return false;
-    const items = active.map((w) => {
-      const pane = paneOf(w.name);
-      const disp = workerDisplayName(w);
-      const kindLbl = KIND_LABEL[w.kind] || w.kind;
-      const status = workerStatus(w);
-      const stLbl = STATUS_LABEL[status] || "";
-      const lastErr = (status === "error" || status === "retrying") ? effectiveAgentLastError(getAgentByName().get(w.name), w) : "";
-      const metaTip = [w.name, kindLbl, stLbl].filter(Boolean).join(" · ");
-      const goal = w.task ? extractGoalFromTask(w.task).goal : "";
-      const tipBase = goal && goal !== disp && goal !== w.name ? `${metaTip} — ${goal}` : metaTip;
-      const tip = lastErr ? `${metaTip} — ${lastErr}` : tipBase;
-      const href = pane ? `#/p/${encodeURIComponent(pane)}` : "";
-      const sig = `${w.name}|${href}|${disp}|${kindLbl}|${status}|${tip}`;
-      return { name: w.name, href, disp, kindLbl, status, tip, sig };
-    });
-    const crewSig = items.map((x) => x.sig).join("\n");
-    const chipCls = (st) => `chip${st === "blocked" ? " is-blocked" : st === "error" ? " is-error" : st === "retrying" ? " is-retrying" : ""}`;
-    if (!canPatchSuperDom(crew)) {
-      const prevCrew = crew._html ?? crew.innerHTML;
-      const crewHTML = items.map((x) =>
-        `<a class="${chipCls(x.status)}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`
-      ).join("");
-      const crewWillChange = crewHTML !== prevCrew;
-      if (crewWillChange && onBeforeMutate) onBeforeMutate();
-      return setHTML(crew, crewHTML) || crewWillChange;
-    }
-    if (crew._crewHydrated && crewSig === crew._crewSig) return false;
-    if (onBeforeMutate) onBeforeMutate();
-    let nodeMap = crew._crewNodes;
-    const isInitial = !crew._crewHydrated || !nodeMap;
-    if (isInitial) {
-      crew._crewHydrated = true;
-      nodeMap = new Map();
-      crew._crewNodes = nodeMap;
-      while (crew.firstChild) crew.removeChild(crew.firstChild);
-      const frag = document.createDocumentFragment();
-      for (const x of items) {
-        const el = parseSuperNode(`<a class="${chipCls(x.status)}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`);
-        if (!el) continue;
-        el._workerStatus = x.status;
-        el._chipSig = x.sig;
-        nodeMap.set(x.name, el);
-        frag.appendChild(el);
-      }
-      crew.appendChild(frag);
-      crew._crewSig = crewSig;
-      if (crew.dataset && !crew.dataset.live) {
-        if (typeof requestAnimationFrame === "function") {
-          requestAnimationFrame(() => { if (crew.dataset) crew.dataset.live = "1"; });
-        } else {
-          crew.dataset.live = "1";
-        }
-      }
-      return true;
-    }
-    const nextNames = new Set(items.map((x) => x.name));
-    const canAnimateExit = !!crew.dataset?.live && !document.hidden && !prefersReducedMotion();
-    for (const [name, el] of [...nodeMap.entries()]) {
-      if (nextNames.has(name)) continue;
-      if (el.hasAttribute?.("data-closing")) continue;
-      if (!canAnimateExit || typeof el.getAnimations !== "function") {
-        if (el.parentNode === crew) crew.removeChild(el);
-        nodeMap.delete(name);
-        continue;
-      }
-      el.setAttribute("data-closing", "");
-      el.setAttribute("aria-hidden", "true");
-      el.tabIndex = -1;
-      const anims = el.getAnimations();
-      const finishExit = () => {
-        if (!el.hasAttribute?.("data-closing")) return;
-        preserveCollieChromeAnchor(() => {
-          if (el.parentNode === crew) crew.removeChild(el);
-          if (crew._crewNodes?.get(name) === el) crew._crewNodes.delete(name);
-          syncCrewCompact(crew);
-          crew._syncScrollFade?.();
-          syncCollieTopHeight();
-        });
-      };
-      if (!anims.length) {
-        finishExit();
-      } else {
-        Promise.race([
-          Promise.allSettled(anims.map((a) => a.finished)),
-          new Promise((r) => setTimeout(r, 240)),
-        ]).then(finishExit);
-      }
-    }
-    const nextNonClosing = (node) => {
-      let cur = node;
-      while (cur && cur.hasAttribute?.("data-closing")) cur = cur.nextElementSibling;
-      return cur;
-    };
-    let cursor = nextNonClosing(crew.firstElementChild);
-    for (const x of items) {
-      let el = nodeMap.get(x.name);
-      if (el) {
-        if (el.hasAttribute?.("data-closing")) {
-          el.removeAttribute("data-closing");
-          el.removeAttribute("aria-hidden");
-          el.removeAttribute("tabindex");
-        }
-        if (el._chipSig !== x.sig) {
-          const prevStatus = el._workerStatus || "";
-          if (x.href) el.setAttribute("href", x.href);
-          else el.removeAttribute("href");
-          if (el.title !== x.tip) el.title = x.tip;
-          const dotEl = el.querySelector?.(".dot");
-          const nextDotCls = `dot ${x.status}`;
-          if (dotEl && dotEl.className !== nextDotCls) dotEl.className = nextDotCls;
-          const nameEl = el.querySelector?.(".chip-name");
-          if (nameEl && nameEl.textContent !== x.disp) nameEl.textContent = x.disp;
-          const kindEl = el.querySelector?.(".k");
-          if (kindEl && kindEl.textContent !== x.kindLbl) kindEl.textContent = x.kindLbl;
-          el.classList?.toggle("is-blocked", x.status === "blocked");
-          el.classList?.toggle("is-error", x.status === "error");
-          el.classList?.toggle("is-retrying", x.status === "retrying");
-          if (x.status === "blocked" && prevStatus && prevStatus !== "blocked" && !document.hidden && !prefersReducedMotion()) {
-            el.classList?.remove("ping-blocked");
-            void el.offsetWidth;
-            el.classList?.add("ping-blocked");
-            if (el._pingTimer) clearTimeout(el._pingTimer);
-            el._pingTimer = setTimeout(() => {
-              el._pingTimer = 0;
-              el.classList?.remove("ping-blocked");
-            }, 540);
-          }
-          el._workerStatus = x.status;
-          el._chipSig = x.sig;
-        }
-      } else {
-        el = parseSuperNode(`<a class="${chipCls(x.status)}" ${x.href ? `href="${x.href}"` : ""} data-worker="${esc(x.name)}" title="${esc(x.tip)}"><span class="dot ${esc(x.status)}" aria-hidden="true"></span><span class="chip-name">${esc(x.disp)}</span><span class="k">${esc(x.kindLbl)}</span></a>`);
-        if (!el) continue;
-        el._workerStatus = x.status;
-        el._chipSig = x.sig;
-        nodeMap.set(x.name, el);
-      }
-      if (el === cursor) {
-        cursor = nextNonClosing(el.nextElementSibling);
-      } else {
-        if (cursor) crew.insertBefore(el, cursor);
-        else crew.appendChild(el);
-      }
-    }
-    crew._crewSig = crewSig;
-    return true;
   }
 

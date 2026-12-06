@@ -881,7 +881,7 @@ func (s *Server) execUpdatedAfterDream(ctx context.Context, exe string) {
 			}
 			log.Printf("hub self-update: proceeding with exec after dream wait limit (%s)", hubUpdateDreamWait)
 		}
-		if s.sup.db != nil {
+		if s.sup.hasDB() {
 			s.sup.flush()
 		}
 	}

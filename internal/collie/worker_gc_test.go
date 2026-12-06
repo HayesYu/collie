@@ -255,21 +255,25 @@ func newWorkerGCTestEnv(t *testing.T, localNode *gcMockNode, remotes map[string]
 		auths: newAuth(db, "test-tok"),
 	}
 	sp := &Super{
-		s:           srv,
-		db:          db,
-		dir:         dir,
-		bin:         "collie",
-		st:          st,
-		subs:        map[chan struct{}]bool{},
-		lastScreen:  map[string]screenMark{},
-		transcripts: map[string]*transcript{},
-		noAgent:     map[string]time.Time{},
-		sayDedup:    map[string]sayReceipt{},
-		gc: workerGCState{
-			startedAt:        time.Now().Add(-10 * time.Minute),
-			gracePeriod:      -1,
-			activityCooldown: -1,
-			interval:         -1,
+		s:    srv,
+		db:   db,
+		dir:  dir,
+		bin:  "collie",
+		st:   st,
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen:  map[string]screenMark{},
+			transcripts: map[string]*transcript{},
+			noAgent:     map[string]time.Time{},
+			gc: workerGCState{
+				startedAt:        time.Now().Add(-10 * time.Minute),
+				gracePeriod:      -1,
+				activityCooldown: -1,
+				interval:         -1,
+			},
+		},
+		deliveryQueue: deliveryQueue{
+			sayDedup: map[string]sayReceipt{},
 		},
 	}
 	srv.sup = sp
@@ -380,7 +384,7 @@ func TestWorkerGCIdleTimeoutScopeAndMaxPerCycle(t *testing.T) {
 
 	sp.st.Workers = map[string]*Worker{
 		"wk-old-1":   {Name: "wk-old-1", Label: "老任务1", Kind: "claude", Model: "claude-opus-4-6", Effort: "high", Cwd: workDir, Thread: "github:org/r#1", PaneID: "w1:p1", WorkspaceID: "w1", CreatedBy: routerName, CreatedAt: now.Add(-180 * time.Minute), Status: "idle", IdleSince: mkTime(150 * time.Minute), Session: "s-old-1"},
-		"wk-old-2":   {Name: "wk-old-2", Label: "老任务2", Kind: "codex", Cwd: workDir, Thread: mainThread, PaneID: "w2:p1", WorkspaceID: "w2", CreatedBy: "router", CreatedAt: now.Add(-170 * time.Minute), Status: "done", IdleSince: mkTime(140 * time.Minute), Session: "s-old-2"},
+		"wk-old-2":   {Name: "wk-old-2", Label: "老任务2", Kind: "codex", Cwd: workDir, Thread: mainThread, PaneID: "w2:p1", WorkspaceID: "w2", CreatedBy: "router", CreatedAt: now.Add(-170 * time.Minute), Status: "done", ReportAt: now.Add(-145 * time.Minute), LastReport: "finished", IdleSince: mkTime(140 * time.Minute), Session: "s-old-2"},
 		"wk-old-3":   {Name: "wk-old-3", Label: "老任务3", Kind: "antigravity", Cwd: workDir, Thread: mainThread, PaneID: "w3:p1", WorkspaceID: "w3", CreatedBy: routerName, CreatedAt: now.Add(-160 * time.Minute), Status: "idle", IdleSince: mkTime(130 * time.Minute), Session: "s-old-3"},
 		"wk-fresh":   {Name: "wk-fresh", Kind: "claude", Cwd: workDir, Thread: mainThread, PaneID: "w4:p1", WorkspaceID: "w4", CreatedBy: routerName, CreatedAt: now.Add(-80 * time.Minute), Status: "idle", IdleSince: mkTime(60 * time.Minute), Session: "s-fresh"},
 		"wk-nosess":  {Name: "wk-nosess", Kind: "claude", Cwd: workDir, Thread: mainThread, PaneID: "w5:p1", WorkspaceID: "w5", CreatedBy: routerName, CreatedAt: now.Add(-180 * time.Minute), Status: "idle", IdleSince: mkTime(150 * time.Minute)},
@@ -399,11 +403,11 @@ func TestWorkerGCIdleTimeoutScopeAndMaxPerCycle(t *testing.T) {
 	if got := sp.runWorkerGCSweep(ctx, live, answered, now); got != 2 {
 		t.Fatalf("cycle 1 hibernated %d, want 2", got)
 	}
-	if !sp.st.Workers["wk-old-1"].Ended || sp.st.Workers["wk-old-1"].Status != "done" || sp.st.Workers["wk-old-1"].Hibernating {
-		t.Fatalf("wk-old-1 bad state: %+v", sp.st.Workers["wk-old-1"])
+	if !sp.st.Workers["wk-old-1"].Ended || !sp.st.Workers["wk-old-1"].EndedAt.Equal(now) || sp.st.Workers["wk-old-1"].Status != "idle" || sp.st.Workers["wk-old-1"].Hibernating || sp.st.Workers["wk-old-1"].PaneID != "" {
+		t.Fatalf("wk-old-1 bad state (unreported must not become done, EndedAt recorded, pane cleared): %+v", sp.st.Workers["wk-old-1"])
 	}
-	if !sp.st.Workers["wk-old-2"].Ended || sp.st.Workers["wk-old-3"].Ended {
-		t.Fatalf("cycle 1 cap violated: old2.Ended=%v old3.Ended=%v", sp.st.Workers["wk-old-2"].Ended, sp.st.Workers["wk-old-3"].Ended)
+	if !sp.st.Workers["wk-old-2"].Ended || sp.st.Workers["wk-old-2"].Status != "done" || sp.st.Workers["wk-old-2"].PaneID != "" || sp.st.Workers["wk-old-3"].Ended {
+		t.Fatalf("cycle 1 cap/reported status violated: old2=%+v old3.Ended=%v", sp.st.Workers["wk-old-2"], sp.st.Workers["wk-old-3"].Ended)
 	}
 	if len(sp.st.Threads["github:org/r#1"].Subscribers) != 0 {
 		t.Fatalf("subscribers not cleaned: %v", sp.st.Threads["github:org/r#1"].Subscribers)
@@ -624,8 +628,8 @@ func TestWorkerGCTwoPhaseHibernatingAndCrashReconcile(t *testing.T) {
 	// Next tick observes pane gone -> must reconcile quietly without "exited" trigger or "gone" status.
 	sp.tick(ctx)
 	w := sp.st.Workers["wk-2pc"]
-	if !w.Ended || w.Hibernating || w.Status != "done" {
-		t.Fatalf("reconciled worker state = %+v, want Ended=true Hibernating=false Status=done", w)
+	if !w.Ended || w.Hibernating || w.Status != "idle" || w.PaneID != "" {
+		t.Fatalf("reconciled worker state = %+v, want Ended=true Hibernating=false Status=idle PaneID=\"\"", w)
 	}
 	for _, tr := range sp.st.Triggers {
 		if strings.Contains(tr.Text, "exited") {

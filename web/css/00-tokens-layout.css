@@ -72,6 +72,7 @@
   --pin-list-line: rgba(17, 17, 17, .09);
   --pin-list-shadow: 0 8px 26px rgba(0, 0, 0, .085), 0 1px 3px rgba(0, 0, 0, .05);
   --ok: #15803d;
+  --ok-muted: #1f864f;
   --ok-soft: #f2f9f4;
   --note-bar: #55554f;
   --note-soft: #f7f7f6;
@@ -116,6 +117,30 @@
   --strip-h: 38px;
   --notes-w: 248px;
   --notes-gap: 32px;
+  /* Overlay z-index ladder (local z<=8 stays inline; .wd-dock-wrap stays z=14) */
+  --z-jump: 10;
+  --z-ack-pop: 12;
+  --z-super-jump: 15;
+  --z-notes-card: 16;
+  --z-menu: 20;
+  --z-pending-list: 25;
+  --z-side-scrim: 41;
+  --z-side-overlay: 42;
+  --z-drawer-scrim: 44;
+  --z-drawer: 48;
+  --z-sheet: 50;
+  --z-modal: 60;
+  --z-plus-menu: 64;
+  --z-toast: 65;
+  --z-picker-scrim: 69;
+  --z-picker: 70;
+  --z-dir-scrim: 71;
+  --z-dir-picker: 72;
+  --z-update-bar: 80;
+  --z-header-pop: 90;
+  --z-popover-fallback-scrim: 998;
+  --z-popover-fallback: 999;
+  --z-boot-offline: 9999;
   --sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", "SF Mono", ui-monospace, "MesloLGS NF", "Symbols Nerd Font Mono", Menlo, Consolas, monospace;
   --collie-bg: var(--bg);
@@ -193,6 +218,7 @@
     --pin-list-line: rgba(255, 255, 255, .09);
     --pin-list-shadow: 0 10px 30px rgba(0, 0, 0, .52), 0 2px 6px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .04);
     --ok: #58c285;
+    --ok-muted: #54ba83;
     --ok-soft: #122019;
     --note-bar: #858580;
     --note-soft: #16161a;
@@ -285,6 +311,7 @@
   --pin-list-line: rgba(255, 255, 255, .09);
   --pin-list-shadow: 0 10px 30px rgba(0, 0, 0, .52), 0 2px 6px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .04);
   --ok: #58c285;
+  --ok-muted: #54ba83;
   --ok-soft: #122019;
   --note-bar: #858580;
   --note-soft: #16161a;
@@ -418,6 +445,31 @@ button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 svg.eng-fill { fill: currentColor; stroke: none; }
+/* Unified monochrome engine icon + compact model + effort badge */
+.eng-meta {
+  display: inline-flex; align-items: center; gap: 4px;
+  min-width: 0; max-width: 100%; vertical-align: baseline;
+  color: inherit; font-variant-numeric: tabular-nums;
+}
+.eng-meta > .eng-ico {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 12.5px; height: 12.5px; flex: none;
+  color: currentColor; opacity: .78;
+  transform: translateY(-0.5px);
+}
+.eng-meta > .eng-ico svg { width: 100%; height: 100%; display: block; stroke-width: 1.85; }
+.eng-meta.eng-meta-sm { gap: 3.5px; }
+.eng-meta.eng-meta-sm > .eng-ico { width: 12px; height: 12px; }
+.eng-meta > .eng-model {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.eng-meta > .eng-sep { flex: none; opacity: .52; }
+.eng-meta > .eng-effort { flex: none; white-space: nowrap; opacity: .78; }
+.kind.is-eng-badge {
+  display: inline-flex; align-items: center; border: 0; border-radius: 0; padding: 0;
+  color: var(--fg-3); font-weight: 450; max-width: 240px; min-width: 0; overflow: hidden;
+}
+#d-model > .eng-meta { vertical-align: middle; }
 .muted { color: var(--fg-3); }
 .mono { font-family: var(--mono); }
 a { color: inherit; }
@@ -581,7 +633,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 .brand-name:hover { color: var(--fg); }
 .brand-toggle:active { background: var(--bg-3); }
 .side-scrim {
-  display: none; position: fixed; inset: 0; z-index: 41;
+  display: none; position: fixed; inset: 0; z-index: var(--z-side-scrim);
   background: rgba(10, 10, 12, .20); opacity: 0; pointer-events: none;
   overflow: hidden; overscroll-behavior: contain; touch-action: none;
 }
@@ -647,7 +699,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   }
   .sr-btn:hover .sr-badge-dot { box-shadow: 0 0 0 2px var(--bg-3); }
   .sr-btn.active .sr-badge-dot { box-shadow: 0 0 0 2px var(--bg); }
-  .sr-badge-dot[hidden] { display: none !important; }
   .sr-conn-dot {
     position: absolute; right: 6px; bottom: 6px;
     width: 6px; height: 6px; border-radius: 50%;
@@ -674,7 +725,8 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .sr-agent.active { background: var(--bg); border-color: var(--line); color: var(--fg); }
   .sr-agent.is-blocked { background: var(--attn-soft); color: var(--fg); }
   .sr-agent.is-error { background: var(--danger-soft); color: var(--danger); }
-  .sr-agent.is-retrying { background: var(--attn-soft); color: var(--attn); }
+  .sr-agent.is-error:hover { background: color-mix(in oklab, var(--danger) 14%, var(--bg-2)); color: var(--danger); }
+  .sr-agent.is-error.active { background: var(--bg); border-color: color-mix(in oklab, var(--danger) 42%, var(--line)); color: var(--danger); }
   .sr-mono {
     font: 550 11.5px/1 var(--sans); letter-spacing: -.01em;
     pointer-events: none; user-select: none;
@@ -687,8 +739,8 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
     pointer-events: none;
   }
   .sr-agent.active .sr-dot { box-shadow: 0 0 0 1.5px var(--bg); }
-  .sr-dot.working, .sr-dot.starting { background: var(--fg); }
-  .sr-dot.blocked, .sr-dot.retrying { background: var(--attn); }
+  .sr-dot.working, .sr-dot.starting, .sr-dot.retrying { background: var(--fg); }
+  .sr-dot.blocked { background: var(--attn); }
   .sr-dot.error { background: var(--danger); }
   .sr-dot.waiting { background: var(--fg-3); }
   .sr-dot.done { background: var(--ok); }
@@ -706,15 +758,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .app.is-side-closing > .main { overflow: visible; }
   .app.is-side-opening > .main { overflow: visible; }
   .app.is-side-opening .d-head .d-title,
-  .app.is-side-closing .d-head .d-title,
-  .app.is-side-closing #crew { will-change: transform; }
-  /* Keep #crew chips visible at full opacity across collapse glide (#t21041). */
-  .app.is-side-closing #v-collie #crew .chip {
-    opacity: 1;
-    translate: 0 0;
-    scale: 1;
-    transition: none;
-  }
+  .app.is-side-closing .d-head .d-title { will-change: transform; }
   .app.is-side-opening > .side,
   .side.is-side-closing {
     display: flex !important;
@@ -765,7 +809,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .side-full { display: flex !important; }
   .brand-toggle .bt-ico { display: none; }
 }
-#crew { display: none !important; }
 @media (min-width: 761px) and (max-width: 1000px) {
   .app, .app.side-collapsed, .app.is-side-opening {
     --side-w: 54px;
@@ -777,7 +820,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-rail,
   .app.side-collapsed:not(.is-side-opening) > .side:not(.is-side-closing) .side-full { display: flex; }
   .app > .side .side-full {
-    display: flex; position: fixed; top: 0; left: 0; bottom: auto; height: var(--side-full-h, 100%); z-index: 42;
+    display: flex; position: fixed; top: 0; left: 0; bottom: auto; height: var(--side-full-h, 100%); z-index: var(--z-side-overlay);
     width: var(--side-overlay-w, 292px); max-width: calc(100vw - 48px);
     background: var(--bg-2); border-right: 1px solid var(--line-2); box-shadow: var(--shadow);
     padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left);
@@ -895,7 +938,6 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 }
 .sf-btn:hover .sf-badge-dot { box-shadow: 0 0 0 2px var(--bg-3); }
 .sf-btn.active .sf-badge-dot { box-shadow: 0 0 0 2px var(--bg); }
-.sf-badge-dot[hidden] { display: none !important; }
 .foot-status { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .foot-status > #herdr-status, .foot-status > span:not(.conn) {
   flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -951,27 +993,17 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
     contain: strict; animation: spin 1.1s linear infinite;
   }
 }
-/* Sidebar concentric 1px spinner */
-.side .dot.working, .side .dot.starting {
+/* Sidebar concentric 1px spinner (auto-retrying stays calm & monochrome like working) */
+.side .dot.working, .side .dot.starting, .side .dot.retrying {
   width: 10px; height: 10px;
   background: transparent;
   box-shadow: inset 0 0 0 1.15px color-mix(in srgb, var(--fg) 18%, transparent);
 }
-.side .dot.retrying {
-  width: 10px; height: 10px;
-  background: transparent;
-  box-shadow: inset 0 0 0 1.15px color-mix(in oklab, var(--attn) 26%, transparent);
-}
 @media (prefers-reduced-motion: no-preference) {
-  .side .dot.working::after, .side .dot.starting::after {
+  .side .dot.working::after, .side .dot.starting::after, .side .dot.retrying::after {
     inset: 0;
     border: 1.15px solid transparent; border-top-color: var(--fg); border-right-color: color-mix(in srgb, var(--fg) 36%, transparent);
     animation: spin .95s linear infinite;
-  }
-  .side .dot.retrying::after {
-    inset: 0;
-    border: 1.15px solid transparent; border-top-color: var(--attn); border-right-color: color-mix(in oklab, var(--attn) 40%, transparent);
-    animation: spin 1.1s linear infinite;
   }
 }
 #worker-drawer .dot.working, #worker-drawer .dot.starting,
@@ -1018,6 +1050,7 @@ input[type=time]:hover::-webkit-calendar-picker-indicator, input[type=datetime-l
 }
 @media (prefers-reduced-motion: reduce) {
   .dot.retrying { background: var(--attn); box-shadow: 0 0 0 3px color-mix(in oklab, var(--attn) 22%, transparent); }
+  .side .dot.retrying { background: transparent; box-shadow: inset 0 0 0 1.5px var(--fg); }
 }
 @media (forced-colors: active) {
   .dot.error, .dot.retrying, .dot.blocked, .dot.done { border: 1.5px solid CanvasText; box-shadow: none; }
@@ -1167,7 +1200,7 @@ html.is-idle .working-row .wk-t {
 
 .menu-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
 .menu {
-  position: absolute; right: 0; top: 40px; z-index: 20; min-width: 190px; padding: 6px;
+  position: absolute; right: 0; top: 40px; z-index: var(--z-menu); min-width: 190px; padding: 6px;
   background: var(--bg); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow);
 }
 .menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: 8px; }
@@ -1197,7 +1230,7 @@ html.is-idle .working-row .wk-t {
   font: 12.5px/1.6 var(--mono); color: var(--term-fg); white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
 }
 .jump {
-  position: absolute; right: 16px; bottom: 16px; z-index: 10; width: 36px; height: 36px; display: grid; place-items: center;
+  position: absolute; right: 16px; bottom: 16px; z-index: var(--z-jump); width: 36px; height: 36px; display: grid; place-items: center;
   border-radius: 50%; border: 1px solid var(--line-2); background: var(--bg); box-shadow: var(--shadow);
 }
 .viewer > .gone { position: absolute; inset: auto 0 0 0; padding: 10px; text-align: center; background: var(--attn-soft); color: var(--attn); font-size: 13px; }

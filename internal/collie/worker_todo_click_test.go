@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -158,9 +157,7 @@ func TestTranscriptPlanACPFormat(t *testing.T) {
 
 func TestWebWorkerTodoBottomClickAndSingleSource(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -254,6 +251,8 @@ function makeEl(id = "", tagName = "DIV") {
     removeChild: (n) => { el.children = el.children.filter((x) => x !== n); return n; },
     getBoundingClientRect: () => ({ top: 0, left: 0, right: 520, bottom: 740, width: 520, height: 740 }),
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -529,9 +528,7 @@ assert.equal(dockWrap.classList.contains("is-todo-open"), true, "ended worker to
   console.log("ALL_WORKER_TODO_CLICK_AND_SINGLE_SOURCE_TESTS_OK");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("worker todo click & single-source contract test failed: %v\n%s", err, out)
 	}
 }

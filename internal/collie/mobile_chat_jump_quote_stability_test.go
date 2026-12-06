@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,10 +25,7 @@ import (
 //     interval and anchor IDs.
 func TestMobileChatJumpAndQuoteStabilityWebJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("abs root: %v", err)
@@ -1186,8 +1182,7 @@ function runSuite(label, appSrc) {
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("mobile chat jump & quote stability JS test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

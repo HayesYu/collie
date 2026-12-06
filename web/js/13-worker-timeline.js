@@ -96,41 +96,43 @@
     st.capStepFingerprints = nextFp;
   }
   function resolveThreadLiveContext(el) {
-    if (!el) return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: false, liveTail: "" };
+    if (!el) return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: false, liveTail: "" };
     if (el.id === "wd-thread") {
       const ctx = resolveWorkerContext();
       const activePane = ctx.liveAgent || (!ctx.past ? ctx.livePane : null);
       if (!activePane) {
-        return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: !isBootingAgentWorker(ctx), liveTail: "" };
+        return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: !isBootingAgentWorker(ctx), liveTail: "" };
       }
-      if (ctx.supW?.ended) return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: true, liveTail: "" };
+      if (ctx.supW?.ended) return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: true, liveTail: "" };
       const st = resolveEffectiveWorkerStatus(ctx.supW, activePane);
-      if (st === "gone" || st === "stopped") return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: true, liveTail: "" };
-      const liveStreamWorking = wdLastLive?.status === "working";
-      const isWorking = st === "working" || st === "starting" || liveStreamWorking;
-      const isWaiting = !isWorking && (st === "waiting" || wdLastLive?.status === "waiting");
+      if (st === "gone" || st === "stopped") return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: true, liveTail: "" };
+      const isRetrying = st === "retrying" || wdLastLive?.status === "retrying";
+      const liveStreamWorking = !isRetrying && wdLastLive?.status === "working";
+      const isWorking = !isRetrying && (st === "working" || st === "starting" || liveStreamWorking);
+      const isWaiting = !isWorking && !isRetrying && (st === "waiting" || wdLastLive?.status === "waiting");
       const liveTail = isWorking && liveStreamWorking ? String(wdLastLive.tail || "") : "";
-      return { isWorking, isLiveWorking: isWorking, isWaiting, isEnded: false, liveTail };
+      return { isWorking, isLiveWorking: isWorking, isWaiting, isRetrying, isEnded: false, liveTail };
     }
     if (el.id === "x-thread") {
       if (extCur?.startsWith("h:")) {
-        return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: true, liveTail: "" };
+        return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: true, liveTail: "" };
       }
       const ex = extCur ? ext.find((x) => x.id === extCur) : null;
-      return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: !ex || !ex.live, liveTail: "" };
+      return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: !ex || !ex.live, liveTail: "" };
     }
     if (el.id === "thread") {
       const curAgent = current ? find(current) : null;
       const curW = current ? findWorkerForPane(current, curAgent) : null;
-      if (!curAgent || curW?.ended) return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: true, liveTail: "" };
+      if (!curAgent || curW?.ended) return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: true, liveTail: "" };
       const st = resolveEffectiveWorkerStatus(curW, curAgent);
-      const liveStreamWorking = lastLive?.status === "working";
-      const isWorking = st === "working" || st === "starting" || liveStreamWorking;
-      const isWaiting = !isWorking && (st === "waiting" || lastLive?.status === "waiting");
+      const isRetrying = st === "retrying" || lastLive?.status === "retrying";
+      const liveStreamWorking = !isRetrying && lastLive?.status === "working";
+      const isWorking = !isRetrying && (st === "working" || st === "starting" || liveStreamWorking);
+      const isWaiting = !isWorking && !isRetrying && (st === "waiting" || lastLive?.status === "waiting");
       const liveTail = isWorking && liveStreamWorking ? String(lastLive.tail || "") : "";
-      return { isWorking, isLiveWorking: isWorking, isWaiting, isEnded: false, liveTail };
+      return { isWorking, isLiveWorking: isWorking, isWaiting, isRetrying, isEnded: false, liveTail };
     }
-    return { isWorking: false, isLiveWorking: false, isWaiting: false, isEnded: false, liveTail: "" };
+    return { isWorking: false, isLiveWorking: false, isWaiting: false, isRetrying: false, isEnded: false, liveTail: "" };
   }
   function syncTlTurnTransitions(turns, st) {
     const nextActive = new Set();
@@ -169,8 +171,8 @@
   }
   function tlTurnDataSig(turn) {
     try {
-      const segSig = (turn.segments || []).map((s) => `${s.kind}:${s.segKey || ""}:${s.status || ""}:${s.waiting ? "w" : ""}:${s.steps ? s.steps.length : 1}`).join(",");
-      const parts = [turn.id, turn.status, segSig, turn.user ? `${turn.user.index}:${turn.user.msg.text || ""}` : ""];
+      const segSig = (turn.segments || []).map((s) => `${s.kind}:${s.segKey || ""}:${s.status || ""}:${s.waiting ? "w" : ""}:${s.interrupted ? "i" : ""}:${s.steps ? s.steps.length : 1}`).join(",");
+      const parts = [turn.id, turn.status, turn.isRetrying ? "r" : "", segSig, turn.user ? `${turn.user.index}:${turn.user.msg.text || ""}` : ""];
       for (const it of turn.rawItems) {
         const m = it.msg;
         parts.push(`${it.index}:${m.kind}:${m.phase || ""}:${m.status || ""}:${m.step_id || ""}:${m.name || ""}:${m.error ? 1 : 0}:${m.truncated ? 1 : 0}:${m.duration_ms || 0}:${(m.text || "").length}:${(m.input || "").length}:${(m.detail || "").length}:${(m.summary || "").length}:${(m.output || "").length}:${(m.diff || "").length}`);
@@ -312,6 +314,12 @@
   }
   function tlDoneCheckSvg() {
     return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" opacity=".45"/><path d="M5.6 8.2l1.6 1.6 3.4-3.6"/></svg>`;
+  }
+  function tlRetryResumeIconSvg() {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12.6 8a4.6 4.6 0 1 1-1.35-3.25"/><path d="M11.6 2.7v2.4h-2.4"/></svg>`;
+  }
+  function tlInterruptIconSvg() {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke-dasharray="24 6" opacity=".58"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.8" r=".75" fill="currentColor" stroke="none"/></svg>`;
   }
   function tlStackIconSvg() {
     return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="4.2" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="11.8" r="1.2" fill="currentColor" stroke="none"/></svg>`;
@@ -496,7 +504,8 @@
     }
     const isEnded = !!(liveCtx?.isEnded ?? renderOpts?.isEnded);
     if (m.kind === "thought") {
-      const running = !isEnded && m.status === "running" && segActive;
+      const interrupted = m.status === "interrupted";
+      const running = !isEnded && !interrupted && m.status === "running" && segActive;
       const summary = String(m.summary || "").trim() || tlSummaryFromText(m.text);
       const prose = String(m.text || "").trim();
       const startedAt = Number(m.started_at) || 0;
@@ -510,7 +519,9 @@
         turnId: turn.id,
         kind: "thought",
         running,
+        interrupted,
         error: false,
+        badge: interrupted ? { tone: "neutral", text: tx("tl.badgeInterrupted", "已中断") } : null,
         verb: running && !summary ? tx("tl.thinking", "思考中…") : tx("tl.verbThought", "思考"),
         target: summary,
         prose,
@@ -795,7 +806,7 @@
       + `</div>${whisperHtml}</div>`
       + `</summary><div class="tl-det-shell"><div class="tl-det-clip">${detailHtml}</div></div></details></div>`;
   }
-  function renderTurnTimelineSegment(turn, steps, segKey, tlState, foldEnabled, segStatus = turn.status, anchorKey = "", segWaiting = false) {
+  function renderTurnTimelineSegment(turn, steps, segKey, tlState, foldEnabled, segStatus = turn.status, anchorKey = "", segWaiting = false, segInterrupted = false) {
     if (!steps.length) return "";
     const errCount = steps.filter((s) => s.error).length;
     const sumDurMs = steps.reduce((acc, s) => acc + (s.durationMs > 0 ? s.durationMs : 0), 0);
@@ -805,19 +816,29 @@
       : "";
 
     if (segStatus === "done") {
+      const isInterrupted = !!segInterrupted;
       const hasAnyProse = turn.replies.length > 0 || (turn.segments || []).some((s) => s.kind === "interim") || steps.some((s) => s.kind === "note");
       let isOpen = false;
       if (tlState.openTurnIds.has(segKey)) isOpen = true;
       else if (tlState.closedTurnIds.has(segKey)) isOpen = false;
       else if (!foldEnabled) isOpen = true;
-      else if (turn.status === "done" && !hasAnyProse && turn.asks.length === 0 && turn.isLastTurn) isOpen = true;
+      else if (!isInterrupted && turn.status === "done" && !hasAnyProse && turn.asks.length === 0 && turn.isLastTurn) isOpen = true;
 
       const durStr = tlFormatDurMs(sumDurMs);
       let summaryText = "";
-      if (durStr && countsText) summaryText = tx("tl.doneSummaryWithDur", "思考 {dur} · {counts}", { dur: durStr, counts: countsText });
-      else if (durStr) summaryText = tx("tl.doneSummaryDurOnly", "思考 {dur}", { dur: durStr });
-      else if (countsText) summaryText = tx("tl.doneSummaryCountsOnly", "{counts}", { counts: countsText });
-      else summaryText = steps.length === 1 ? tx("tl.doneStepOne", "执行 1 步") : tx("tl.doneStepsOnly", "执行 {n} 步", { n: steps.length });
+      if (isInterrupted) {
+        if (durStr) summaryText = tx("tl.doneSummaryInterruptedWithDur", "思考 {dur} · 已中断", { dur: durStr });
+        else if (countsText) summaryText = tx("tl.doneSummaryInterruptedWithCounts", "{counts} · 已中断", { counts: countsText });
+        else summaryText = tx("tl.doneInterrupted", "已中断");
+      } else if (durStr && countsText) {
+        summaryText = tx("tl.doneSummaryWithDur", "思考 {dur} · {counts}", { dur: durStr, counts: countsText });
+      } else if (durStr) {
+        summaryText = tx("tl.doneSummaryDurOnly", "思考 {dur}", { dur: durStr });
+      } else if (countsText) {
+        summaryText = tx("tl.doneSummaryCountsOnly", "{counts}", { counts: countsText });
+      } else {
+        summaryText = steps.length === 1 ? tx("tl.doneStepOne", "执行 1 步") : tx("tl.doneStepsOnly", "执行 {n} 步", { n: steps.length });
+      }
 
       let railInnerHtml = "";
       let lazyAttr = "";
@@ -831,10 +852,11 @@
       }
       tlState.prevStepCounts?.delete?.(segKey);
 
+      const capIconHtml = isInterrupted ? tlInterruptIconSvg() : tlDoneCheckSvg();
       const anchorAttr = anchorKey ? ` data-anchor-key="${esc(anchorKey)}"` : "";
-      return `<div class="tl-capsule is-done${isOpen ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
+      return `<div class="tl-capsule is-done${isInterrupted ? " is-interrupted" : ""}${isOpen ? " is-expanded" : ""}" data-capsule="${esc(segKey)}" data-seg-key="cap:${esc(segKey)}"${anchorAttr}>`
         + `<button type="button" class="tl-cap-head" data-toggle-capsule="${esc(segKey)}" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(summaryText)}">`
-        + `<span class="tl-cap-ico" aria-hidden="true">${tlDoneCheckSvg()}</span>`
+        + `<span class="tl-cap-ico" aria-hidden="true">${capIconHtml}</span>`
         + `<span class="tl-cap-main"><span class="tl-cap-summary" title="${esc(summaryText)}">${esc(summaryText)}</span>${warnHtml}</span>`
         + `<span class="tl-cap-right">${tlChevronSvg()}</span>`
         + `</button>`
@@ -927,7 +949,7 @@
     if (m.name === "recap") {
       return `<div class="recap-note">${esc(m.input)}</div>`;
     }
-    const later = msgs.slice(idx + 1).some((x) => x.kind === "user");
+    const later = msgs.slice(idx + 1).some((x) => x.kind === "user" && !isCompactContinuationMsg(x) && !isSystemRetryMsg(x));
     const box = m.name === "wrap_up";
     const isAskOpen = box ? !later : !m.output;
     const opts = (m.options || []).map((o) => box && isAskOpen
@@ -982,6 +1004,8 @@
     let interimSeq = 0;
     let replySeq = 0;
     let compactSeq = 0;
+    let retrySeq = 0;
+    let apiErrSeq = 0;
     let lastStepSegIdx = -1;
     for (let si = 0; si < turn.segments.length; si++) {
       if (turn.segments[si].kind === "steps") lastStepSegIdx = si;
@@ -1010,7 +1034,7 @@
           ? `${rawRef?.step_id || ""}|${refStep.kind || ""}|${refStep.startedAt || Number(rawRef?.started_at) || 0}|${refStep.rawName || rawRef?.name || ""}|${String(refStep.target || refStep.text || rawRef?.text || "").slice(0, 64)}`
           : segKey;
         const capAnchor = allocAnchorKey("cap", capSeed);
-        partsHtml.push(renderTurnTimelineSegment(turn, built, segKey, tlState, foldEnabled, segStatus, capAnchor, !!seg.waiting));
+        partsHtml.push(renderTurnTimelineSegment(turn, built, segKey, tlState, foldEnabled, segStatus, capAnchor, !!seg.waiting, !!seg.interrupted));
       } else if (seg.kind === "ask") {
         const am = seg.item.msg;
         const askAnchor = allocAnchorKey("ask", `${am.started_at || 0}|${am.name || ""}|${(am.text || "").length}|${String(am.text || "").slice(0, 96)}`);
@@ -1036,6 +1060,23 @@
           + `<div class="compact-sep-body">${md(cm.text || "")}</div>`
           + `</details>`
         );
+      } else if (seg.kind === "retry") {
+        const rm = seg.item.msg;
+        const rtyKey = `rty:${retrySeq++}`;
+        const rtyAnchor = allocAnchorKey("rty", `${rm.started_at || 0}|${(rm.text || "").length}|${String(rm.text || "").slice(0, 96)}`);
+        partsHtml.push(renderSystemRetryNoticeHtml(rm.text || "", classifySystemRetryPromptText(rm.text || ""), ` data-seg-key="${rtyKey}" data-anchor-key="${esc(rtyAnchor)}"`));
+      } else if (seg.kind === "api-error") {
+        const em = seg.item.msg;
+        const errKey = `err:${apiErrSeq++}`;
+        const errAnchor = allocAnchorKey("err", `${em.started_at || 0}|${(em.text || "").length}|${String(em.text || "").slice(0, 96)}`);
+        const hasLaterSeg = si < turn.segments.length - 1;
+        let errState = "interrupted";
+        if (hasLaterSeg || !turn.isLastTurn) {
+          errState = "retried";
+        } else if (liveCtx?.isRetrying || liveCtx?.isLiveWorking) {
+          errState = "retrying";
+        }
+        partsHtml.push(renderApiErrorNoticeHtml(em.text || "", seg.errKind || classifyApiErrorMsg(em), errState, ` data-seg-key="${errKey}" data-anchor-key="${esc(errAnchor)}"`));
       } else if (seg.kind === "interim" || seg.kind === "reply") {
         const isInterim = seg.kind === "interim";
         const rm = seg.item.msg;
@@ -1439,6 +1480,7 @@
       return;
     }
     const nextWaiting = l.status === "waiting";
+    const nextRetrying = l.status === "retrying";
     if (l.status !== "working") flushThreadStreamPacer(th);
     let html = "";
     if (isBlockedAsk) {
@@ -1453,7 +1495,7 @@
     const changed = nextHidden !== wasHidden || (htmlChanged && !!html && wasHidden);
     box.hidden = nextHidden;
     if (changed) stick(th, was);
-    if (th._msgs?.length && typeof th._redraw === "function" && (!!th._lastLiveWorking || !!th._lastLiveWaiting !== nextWaiting)) {
+    if (th._msgs?.length && typeof th._redraw === "function" && (!!th._lastLiveWorking || !!th._lastLiveWaiting !== nextWaiting || !!th._lastLiveRetrying !== nextRetrying)) {
       queueMicrotask(() => { if (current && curMode() === "chat") th._redraw?.(); });
     }
   }

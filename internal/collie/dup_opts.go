@@ -235,7 +235,7 @@ func (sp *Super) supersedeDuplicatesOnWriteLocked(newE *Entry) []string {
 	}
 	if len(closed) > 0 {
 		sp.dropNotifyBufLocked(closedSet)
-		sp.changed()
+		sp.changedLocked()
 	}
 	return closed
 }
@@ -303,7 +303,7 @@ func (sp *Super) supersedeExactPeersOnPickLocked(target *Entry, now time.Time) [
 	}
 	if len(closed) > 0 {
 		sp.dropNotifyBufLocked(closedSet)
-		sp.changed()
+		sp.changedLocked()
 	}
 	return closed
 }
@@ -357,7 +357,7 @@ func (sp *Super) reconcileDuplicateOptionsLocked(now time.Time) []string {
 	}
 	if len(closed) > 0 {
 		sp.dropNotifyBufLocked(closedSet)
-		sp.changed()
+		sp.changedLocked()
 	}
 	return closed
 }

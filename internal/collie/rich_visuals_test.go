@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -73,10 +72,7 @@ func TestWebEmbeddedMermaidOfflineAndLazy(t *testing.T) {
 
 func TestRichVisualsAndCommonMarkFences(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping JS rich visuals tests")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const assert = require("node:assert/strict");
@@ -335,6 +331,8 @@ function makeEl(tag = "div") {
     pauseAnimations() { this._animPaused = true; },
     unpauseAnimations() { this._animPaused = false; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -1221,8 +1219,7 @@ function testDefaultWrappedCodeNoFalseScrollShadows() {
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("rich visuals JS test failed: %v\n%s", err, string(out))
 	}
@@ -1262,14 +1259,16 @@ func TestRouterDocIncludesRichReplyGuidance(t *testing.T) {
 		"KaTeX math",
 		"code blocks",
 		"prefer one clear diagram over prose",
-		"`mermaid` (flow/sequence/state)",
-		"`svg` (custom/live, `--collie-*` + pure-CSS motion, script-free)",
+		"`svg` (accurate `viewBox` fitting width, script-free; prefer restrained low-saturation `--collie-*` semantic hues for module layers, with optional lightweight pure-CSS flow motion for data flows, working in both light and dark modes)",
 		"`html-card`",
 		"share files/heavy charts via `--file PATH` as clean tappable file cards",
 	} {
 		if !strings.Contains(normalizedTalking, want) {
 			t.Fatalf("ROUTER.md Talking to the human section missing %q:\n%s", want, talkingSection)
 		}
+	}
+	if strings.Contains(strings.ToLower(routerStr), "mermaid") {
+		t.Fatalf("ROUTER.md must no longer recommend mermaid (prefer svg or html-card while frontend keeps legacy mermaid rendering):\n%s", routerStr)
 	}
 	if strings.Contains(talkingSection, "Use them only when") {
 		t.Fatalf("ROUTER.md should use intuitive scenario guidance instead of discouraging 'Use them only when':\n%s", talkingSection)

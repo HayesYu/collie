@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebV035SmoothnessAndLayoutContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -57,11 +54,9 @@ assert.ok(!/dialog\.(?:lightbox|mem-io-sheet|tm-sheet|int-sheet)::backdrop\s*\{[
 assert.ok(cssSrc.includes("#v-collie .mine > .re") && cssSrc.includes("align-self: flex-end;"), "Item 7: external right-aligned user quote bar CSS must exist");
 assert.ok(!cssSrc.includes(".msg.user .re {"), "Item 7: legacy in-bubble .msg.user .re styles must be replaced");
 
-// 8) Crew strip readability & zero hover expand
-assert.ok(cssSrc.includes(".chip {") && cssSrc.includes("flex: 0 0 auto;"), "Item 8: crew chips must use flex: 0 0 auto");
-assert.ok(cssSrc.includes("max-inline-size: 184px;"), "Item 8: crew chip names keep comfortable readable width");
-assert.ok(!cssSrc.includes(".crew.is-tight") && !cssSrc.includes("--crew-chip-max"), "Item 8: remove over-truncating .is-tight / --crew-chip-max");
-assert.ok(!cssSrc.includes(".chip:hover .chip-name") && !/\.chip\s*\{[^}]*interpolate-size/.test(cssSrc), "Item 8: remove hover width-expansion animation on crew chips");
+// 8) Deprecated #crew top strip CSS removed while preserving .td-workers and .mem-crew
+assert.ok(!cssSrc.includes(".crew {") && !cssSrc.includes(".crew.is-tight") && !cssSrc.includes("--crew-chip-max"), "Item 8: deprecated .crew / .is-tight / --crew-chip-max rules removed");
+assert.ok(cssSrc.includes(".td-workers.is-overflow") && cssSrc.includes(".mem-crew"), "Item 8: .td-workers and .mem-crew rules remain intact");
 
 // 10) De-colliding labels: left sidebar 工作中 vs notebook section-1 进行中 / 话题 + folded 历史话题
 assert.ok(htmlSrc.includes('<h2>工作中 <span class="count" id="live-count"></span></h2>'), "Item 10: left sidebar uses 工作中");
@@ -132,6 +127,8 @@ function makeEl(id = "", tagName = "DIV") {
       return i >= 0 ? (el.parentNode.children[i + 1] || null) : null;
     },
   });
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -295,13 +292,11 @@ assert.ok(imgStart >= 0, "Item 7: media-only quoted user message has .mine.is-me
 const imgSlice = html.slice(imgStart, html.indexOf('data-id="u_img"') + 60);
 assert.ok(imgSlice.indexOf('<button type="button" class="re"') < imgSlice.indexOf('<div class="msg user is-media-only"'), "Item 7: quote sits ABOVE .msg.user.is-media-only");
 
-// Item 9 assertions:
-// a2b follows same-topic a2 (no thread boundary, no new quote) -> MUST merge (.say cont)
+// Item 9 assertions: consecutive Collie replies within 10m (including cross-topic / quoted)
+// hide duplicate avatars via .say.cont and keep left alignment + subtle 1px body hairline.
 assert.ok(/<div class="say cont"[^>]*><span class="avatar"><\/span><div class="msg assistant" data-id="a2b"/.test(html), "Item 9: same-topic follow-up a2b merges with .say.cont and hides avatar");
-// s1 follows a4 (which ends multi-message thread a1) -> MUST break merge (standalone .say with avatar)
-assert.ok(/<div class="say"[^>]*><span class="avatar"><img src="\/icon\.svg" alt=""><\/span><div class="msg assistant" data-id="s1"/.test(html), "Item 9: message s1 after thread-ending a4 breaks merge and shows Collie avatar");
-// b1 follows s1 with a cross-topic quote to b0 -> MUST break merge (.say.has-quote with avatar aligned to body)
-assert.ok(/<div class="say has-quote"[^>]*><span class="avatar"><img src="\/icon\.svg" alt=""><\/span><div class="msg assistant" data-id="b1"/.test(html), "Item 9: cross-topic quoted b1 breaks merge and carries .say.has-quote");
+assert.ok(/<div class="say cont"[^>]*><span class="avatar"><\/span><div class="msg assistant" data-id="s1"/.test(html), "Item 9: consecutive Collie message s1 after a4 hides duplicate avatar with .say.cont");
+assert.ok(/<div class="say cont has-quote"[^>]*><span class="avatar"><\/span><div class="msg assistant" data-id="b1"/.test(html), "Item 9: cross-topic quoted b1 keeps .say.cont.has-quote (hidden avatar + hairline + left-aligned quote bar)");
 
 // 2d) Item 6: threads card expands without rebuilding #collie-threads-list innerHTML
 const thListEl = getEl("#collie-threads-list");
@@ -347,9 +342,7 @@ assert.equal(replaceChildCalls, 0, "P0-3: in-place event update performs 0 repla
 
 console.log("OK: all v0.3.5 smoothness & layout contracts passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("v0.3.5 smoothness checks failed: %v\n%s", err, string(out))
 	}

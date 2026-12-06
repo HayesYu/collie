@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -317,7 +316,7 @@ func TestSmartPendingRule2AdjacentDirectReplyRecedesOnlyImmediateRecentOpt(t *te
 		Options: []string{"开启", "关闭"},
 	}
 	sp.st.Entries = append(sp.st.Entries, oldOpt)
-	sp.changed()
+	sp.changedLocked()
 	sp.mu.Unlock()
 
 	call("POST", "/api/super/say", map[string]any{"text": "帮我查个新问题"})
@@ -695,6 +694,8 @@ function makeEl(id = "") {
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
     parentElement: null,
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const els = new Map();
@@ -916,9 +917,7 @@ const T = sandbox.__test;
   console.log("ALL SMART PENDING WEB UI TESTS PASSED");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("smart pending web UI test failed: %v\n%s", err, out)
 	}

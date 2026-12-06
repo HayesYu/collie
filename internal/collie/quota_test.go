@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1032,9 +1031,7 @@ func TestQuotaMultiMachineAllEndpoint(t *testing.T) {
 }
 
 func TestWebQuotaBadgeContracts(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -2223,9 +2220,7 @@ assert.strictEqual(navBtn.getAttribute("aria-expanded"), "false");
 
 console.log("quota web contracts ok");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("quota web contract tests failed: %v\n%s", err, string(out))
 	}

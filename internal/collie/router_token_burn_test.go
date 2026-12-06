@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -2184,9 +2183,7 @@ func TestDualTrackAndTypingAwareDebounce(t *testing.T) {
 
 func TestFrontendSuperTypingSignalContract(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	appJS := string(web.AppJS())
 	i18nJS, err := web.FS.ReadFile("i18n.js")
@@ -2230,6 +2227,8 @@ function makeEl(id = "") {
     focus() {}, blur() {}, click() {}, scrollIntoView() {},
     getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }),
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -2385,8 +2384,7 @@ const settle = async (n = 6) => { for (let i = 0; i < n; i++) await flush(); };
 	if err := os.WriteFile(runner, []byte(harness), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("node", runner)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeFile(t, "", runner); err != nil {
 		t.Fatalf("frontend typing contract failed: %v\n%s", err, out)
 	}
 }

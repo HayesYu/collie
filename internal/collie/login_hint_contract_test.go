@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -287,9 +286,7 @@ func TestLoginProxyHintContracts(t *testing.T) {
 // the matcher precision (login walls only) and the bilingual rendered output.
 func TestLoginAuthHintNodeMatrix(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -347,6 +344,8 @@ function makeEl(id = "") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -569,9 +568,7 @@ I18n.setLang("zh");
 assert.deepStrictEqual(unhandled, [], "no unhandled VM promise rejections: " + unhandled.join("\n"));
 console.log("OK: t17134 login hint runtime matrix passed (" + positive.length + " positive / " + negative.length + " negative cases, zh+en)");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("login hint Node VM matrix failed: %v\n%s", err, string(out))
 	}
 }

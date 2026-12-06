@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebUnifiedDrawerSearchGlideAndFixes(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -44,7 +41,7 @@ assert.ok(cssSrc.includes("@keyframes np-mode-enter") && cssSrc.includes(".np-se
 
 // 1d) Worker drawer ultra-slim header by default + Developer Mode toggle for frameless tabs (#t12601, #t12760, #t12833)
 assert.ok(htmlSrc.includes('id="wd-peek-foot"') && htmlSrc.includes('id="wd-interject-btn"') && htmlSrc.includes('id="wd-composer"') && htmlSrc.includes('id="wd-composer-collapse"'), "worker drawer must expose calm peek bar with on-demand 直接插话 composer");
-assert.ok(htmlSrc.includes('class="wd-mode-tabs" id="wd-mode-seg"') && htmlSrc.includes('id="wd-bar" hidden') && htmlSrc.includes('class="wd-mode-tabs d-mode-tabs" id="mode-seg"') && htmlSrc.includes('id="wd-more-btn"') && htmlSrc.includes('id="wd-mp-thread"') && htmlSrc.includes('id="wd-mp-interrupt"'), "worker drawer keeps minimal header with #wd-more-btn housing thread & interrupt actions, and mode tabs hidden by default");
+assert.ok(htmlSrc.includes('class="wd-mode-tabs" id="wd-mode-seg"') && htmlSrc.includes('id="wd-bar" hidden') && htmlSrc.includes('class="wd-mode-tabs d-mode-tabs" id="mode-seg"') && htmlSrc.includes('id="wd-topic-btn"') && htmlSrc.includes('id="wd-more-btn"') && htmlSrc.includes('id="wd-mp-interrupt"'), "worker drawer keeps minimal header with topbar #wd-topic-btn and #wd-more-btn housing interrupt actions, and mode tabs hidden by default");
 assert.ok(!/\.wd-summary-text\s*\{[^}]*background:\s*var\(--bg-2\)/.test(cssSrc), "worker drawer summary must NOT use heavy gray bordered card box");
 
 // 1e) Raycast/Linear centered command search outside #v-collie (escaping contain: strict) (#t12579)
@@ -60,7 +57,7 @@ assert.ok(cssSrc.includes("#v-collie .mine .msg-acts { justify-content: flex-end
 
 // 1g) Desktop 54px Icon Rail, merged Collie brand toggle, flat same-plane zero-shadow transitions, unified sidebar topic-icon alignment (#t12760, #t12764, #t12772, #t12988)
 assert.ok(htmlSrc.includes('id="side-toggle-btn"') && !htmlSrc.includes('id="side-collapse-btn"') && htmlSrc.includes('id="side-expand-btn"') && htmlSrc.includes('id="side-rail"') && htmlSrc.includes('id="rail-live"') && htmlSrc.includes('id="rail-peers"'), "desktop 54px icon rail and merged top-left Collie toggle controls must exist");
-assert.ok(cssSrc.includes("#crew { display: none !important; }"), "duplicate top #crew strip is permanently removed in favor of sidebar live list");
+assert.ok(!htmlSrc.includes('id="crew"') && !cssSrc.includes("#crew"), "duplicate top #crew strip is completely removed from HTML and CSS in favor of sidebar live list");
 assert.ok(cssSrc.includes(".app > .main { grid-column: 2; grid-row: 1; }"), "desktop .main must stay pinned to grid column 2");
 assert.ok(cssSrc.includes(".app.side-collapsed { --side-w: 54px; }") && !cssSrc.includes(".app.is-side-opening { --side-w: 54px; }") && cssSrc.includes(".app.is-side-opening > .main { overflow: visible; }"), "desktop left sidebar collapses to 54px icon rail and settles final --side-w on Frame 0 during expand (Plan A, #t22686)");
 assert.ok(cssSrc.includes(':root[data-theme="dark"] .brand img') && cssSrc.includes('.sr-brand img'), "dark mode inverts 54px icon rail Collie brand icon consistently");
@@ -127,6 +124,8 @@ function makeEl(id = "", tagName = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -267,7 +266,7 @@ assert.equal(getEl("#wd-peek-foot").hidden, false);
 // Seamless 3-way mutual exclusion & 100% identical unified desktop width: Worker -> Thread -> File -> Close (#t12811)
 const workerDrawerW = getEl("#app").style.getPropertyValue("--drawer-w");
 assert.ok(workerDrawerW, "worker drawer sets unified --drawer-w");
-getEl("#wd-mp-thread").dispatch("click");
+getEl("#wd-topic-btn").dispatch("click");
 assert.equal(getEl("#app").classList.contains("has-worker"), false, "switching to thread closes worker drawer");
 assert.equal(getEl("#app").classList.contains("has-thread"), true, "thread drawer opens seamlessly");
 assert.equal(getEl("#app").classList.contains("has-drawer"), true);
@@ -428,9 +427,7 @@ assert.equal(superClickHits, 2, "showPicker() error cleanly falls back to picker
 
 console.log("OK: all v0.3.8 + v0.3.9 unified drawer, inline slash tabs, 54px rail, flat glide, alignment & developer mode contracts passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("unified drawer contracts failed: %v\n%s", err, string(out))
 	}

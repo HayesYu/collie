@@ -2,7 +2,6 @@ package collie
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,11 +55,11 @@ func TestV0324PeerRenameBackendContracts(t *testing.T) {
 		t.Errorf("peer.go still builds the peer-request text with a raw address wrapper")
 	}
 
-	ws := read("internal/collie/feishu_ws.go")
+	cards := read("internal/collie/feishu_cards.go")
 	lark := read("internal/collie/lark.go")
 	san := read("internal/collie/feishu_card_sanitize.go")
-	if !strings.Contains(ws, "sanitizeFeishuCardText(e.Text)") {
-		t.Error("feishu_ws.go must sanitize the entry card body text")
+	if !strings.Contains(cards, "sanitizeFeishuCardText(e.Text)") {
+		t.Error("feishu_cards.go must sanitize the entry card body text")
 	}
 	if !strings.Contains(lark, "sanitizeFeishuCardText(n.text)") {
 		t.Error("lark.go must sanitize notice card text before clipping")
@@ -111,9 +110,7 @@ func TestV0324PeerRenameBackendContracts(t *testing.T) {
 //     idempotent.
 func TestWebV0324PeerRenamePolishAndClosePin(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -267,6 +264,8 @@ function makeEl(id = "") {
     showModal() { el.open = true; }, close() { el.open = false; el.dispatch("close"); },
     getBoundingClientRect() { return { top: 200, bottom: 236, left: 20, right: 20 + el.offsetWidth, width: el.offsetWidth, height: el.offsetHeight }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -490,9 +489,7 @@ const renameInput = (pid) => slot.querySelector('[data-peer-rename-input="' + pi
   console.log("OK: v0.3.24 peer rename polish + close-pin guard contracts passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("v0324 peer rename polish VM contracts failed: %v\n%s", err, string(out))
 	}

@@ -3,7 +3,6 @@ package collie
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,9 +10,7 @@ import (
 
 func TestWebNotesExpandPendingBadgeStabilityContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	rootDir, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -146,6 +143,8 @@ function makeEl(id = "") {
     replaceChildren() {}, remove() {}, after() {}, focus() {}, blur() {}, click() {}, scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 236, width: 236, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -276,8 +275,7 @@ for (const [label, appSrc] of [
 console.log("ALL_NOTES_BADGE_SHIFT_CONTRACTS_OK");
 `
 
-	cmd := exec.Command("node", "-e", script, rootDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, rootDir)
 	if err != nil {
 		t.Fatalf("notes badge shift contract test failed: %v\n%s", err, strings.TrimSpace(string(out)))
 	}

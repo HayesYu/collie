@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -293,9 +292,7 @@ func TestSidebarStableSortBackend(t *testing.T) {
 }
 
 func TestSidebarStableSortUI(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	script := `
 const fs = require("fs");
@@ -358,6 +355,8 @@ function makeEl(id, tag = "DIV") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -581,9 +580,7 @@ assert.deepEqual(hrefIds(getEl("#live-list").innerHTML), ["w5:p1", "w6:p1"], "re
 
 console.log("OK: all sidebar stable created_at DESC sort UI contracts passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("sidebar stable sort UI test failed: %v\n%s", err, string(out))
 	}

@@ -2,7 +2,6 @@ package collie
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,10 +9,7 @@ import (
 
 func TestRefreshUnreadAnchorRegression(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -338,6 +334,8 @@ function createHarness(appSrc, { clientH = 600, rowH = 80 } = {}) {
     if (node.tagName === "TEMPLATE") {
       node.content = { children: [], get firstElementChild() { return this.children[0] || null; } };
     }
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(node, _k, Object.prototype.hasOwnProperty.call(node, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(node, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (node.tagName || "") + (node.id ? "#" + node.id : "") + ">", enumerable: false, configurable: true });
     return node;
   }
 
@@ -750,8 +748,7 @@ async function runForTarget({ label, file }) {
 });
 `
 
-	cmd := exec.Command(nodeBin, "-e", script, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, root)
 	if err != nil {
 		t.Fatalf("refresh unread anchor regression test failed: %v\n%s", err, string(out))
 	}

@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebDrawerWidenAndWorkerDrawerPolish(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -101,6 +98,8 @@ function makeEl(id = "", tagName = "DIV") {
     remove: () => {},
     getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }),
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -291,12 +290,10 @@ assert.equal(wdWiden.getAttribute("aria-pressed"), "true");
 const wdSummary = getEl("#wd-summary");
 assert.equal(wdSummary.hidden, true, "direct worker open hides top #wd-summary immediately (0 CLS)");
 
-// Opened from notebook with distinct parent project title -> tucked inside #wd-mp-summary while top header stays 2 lines
+// Opened from notebook with distinct parent project title -> top header stays strictly 2 lines (no redundant summary in topbar or More menu)
 T.closeWorkerDrawer({ immediate: true });
 T.openWorkerDrawer({ worker: "fix-nits", title: "Collie v0.3.33 灰度队列", note: "串行合入验收" });
 assert.equal(wdSummary.hidden, true, "top #wd-summary stays hidden to preserve minimal 2-line header");
-assert.equal(getEl("#wd-mp-summary").hidden, false, "distinct notebook parent title/note lives in #wd-mp-summary");
-assert.ok(getEl("#wd-mp-summary").textContent.includes("Collie v0.3.33 灰度队列"), "#wd-mp-summary shows distinct notebook title");
 T.closeWorkerDrawer({ immediate: true });
 T.openWorkerDrawer({ worker: "fix-nits", title: "在独立 git worktree 里修复做梦静默与 plist 误链问题" });
 assert.equal(wdSummary.hidden, true, "notebook title duplicating 任务背景 brief keeps top #wd-summary hidden");
@@ -419,9 +416,7 @@ assert.ok(!wdThread.innerHTML.includes("termcard"), "zero terminal artifacts aft
 T.closeWorkerDrawer({ immediate: true });
 assert.equal(wdViewer.dataset.mode, "chat", "closing drawer resets #wd-viewer cleanly to chat mode");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("drawer widen & worker drawer polish contract test failed: %v\n%s", err, out)
 	}
 }

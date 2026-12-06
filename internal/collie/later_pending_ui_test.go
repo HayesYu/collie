@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -18,9 +17,7 @@ import (
 //  4. Bilingual zh/en Pin copy (钉住/取消钉住, Pin/Unpin) stays in sync.
 func TestLaterPendingWebUIContractsAndBehaviorJS(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -353,9 +350,7 @@ async function runSuite(label, appSrc) {
   console.log("ALL LATER PENDING WEB UI TESTS PASSED");
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("later pending web UI test failed: %v\n%s", err, out)
 	}

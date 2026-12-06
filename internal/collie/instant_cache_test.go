@@ -2,7 +2,6 @@ package collie
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -52,9 +51,7 @@ func TestInstantPaintCacheContractsAndRuntime(t *testing.T) {
 		t.Fatalf("docs/demo/index.html must include cache.js and demo.js")
 	}
 
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed; skipping JS instant cache runtime tests")
-	}
+	requireNode(t)
 
 	// 2. Unit tests for web/cache.js (SHA-256, 200KB cap & trimming, QuotaExceededError,
 	//    origin/token isolation, schema mismatch invalidation, debounce/flush/cancel).
@@ -152,7 +149,13 @@ for (const sample of ["", "abc", "http://127.0.0.1:7788", "tok-secret-99887766",
     pending: [{ id: "e70", at: entries[69].at, summary: "确认方案", options: ["好", "先等等"] }],
     pinned: [{ id: "e68", at: entries[67].at, role: "collie", summary: "关键结论" }],
     last_read_entry_id: "e69",
-    workers: [{ name: "w-demo", label: "跑测试", kind: "codex", status: "working", pane_id: "w2:p1" }],
+    workers: [
+      { name: "w-demo", label: "跑测试", kind: "codex", status: "working", pane_id: "w2:p1" },
+      ...Array.from({ length: 45 }, (_, i) => ({
+        name: "ended-" + i, session: "s" + i, status: "gone",
+        ended_at: entries[44 - i].at, created_at: entries[0].at, ended: true,
+      })),
+    ],
     queued: 1,
   };
   const state = {
@@ -182,6 +185,10 @@ for (const sample of ["", "abc", "http://127.0.0.1:7788", "tok-secret-99887766",
   assert.equal(snap.sup.pinned.length, 1);
   assert.equal(snap.sup.last_read_entry_id, "e69");
   assert.equal(snap.state.agents.length, 1);
+  assert.equal(snap.sup.workers[0].name, "w-demo");
+  assert.equal(snap.sup.workers[1].session, "s0", "retain most recently ended session when cache is capped");
+  assert.equal(snap.sup.workers[1].ended_at, entries[44].at);
+  assert.ok(!snap.sup.workers.some(w => w.name === "ended-44"));
 }
 
 // 2c) Strict 200 KB UTF-8 cap: huge Chinese messages auto-trim oldest entries & clip oversized single message.
@@ -310,8 +317,7 @@ for (const sample of ["", "abc", "http://127.0.0.1:7788", "tok-secret-99887766",
   assert.equal(C.read({ origin: "http://127.0.0.1:7788", token: "tok-deb", storage: st }), null);
 }
 `
-	cmd1 := exec.Command("node", "-e", cacheUnitScript, filepath.Join(root, "web", "cache.js"))
-	if out, err := cmd1.CombinedOutput(); err != nil {
+	if out, err := runNodeScript(t, cacheUnitScript, filepath.Join(root, "web", "cache.js")); err != nil {
 		t.Fatalf("web/cache.js unit tests failed: %v\n%s", err, out)
 	}
 
@@ -533,6 +539,8 @@ function createDomHarness({ origin = "http://127.0.0.1:7788", hash = "#/collie",
     if (node.tagName === "TEMPLATE") {
       node.content = { children: [], get firstElementChild() { return this.children[0] || null; } };
     }
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(node, _k, Object.prototype.hasOwnProperty.call(node, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(node, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (node.tagName || "") + (node.id ? "#" + node.id : "") + ">", enumerable: false, configurable: true });
     return node;
   }
 
@@ -886,7 +894,7 @@ function makeEntries(from, to) {
     const sepNode = box.children.find((c) => c.id === "unread-sep");
     assert.ok(sepNode && sepNode.dataset.firstUnread === "e146", "#unread-sep must anchor at first new unread e146");
 
-    // Verify iOS visibilitychange background -> flush snapshot synchronously, foreground -> keep DOM + reconnect SSE + catch-up e148.
+    // Verify iOS visibilitychange background -> flush snapshot synchronously, foreground -> keep DOM + reconnect SSE + catch-up e148. A healthy stream is now reused for hides under 60s, so hide for >=60s to exercise recycle.
     h.setHidden(true);
     h.doc.dispatchDoc("visibilitychange");
     const flushedSnap = h.C.read({ origin: "http://127.0.0.1:7788", token: "tok-alpha", storage: h.storage });
@@ -899,13 +907,13 @@ function makeEntries(from, to) {
       if (url === "/api/state") return Promise.resolve(mkRes(200, { ok: true, agents: [], shells: [], machines: [{ id: "", name: "hub", local: true, online: true }], last_read_entry_id: "e145" }));
       return Promise.resolve(mkRes(200, { ok: true }));
     });
-    h.advanceMs(6000);
+    h.advanceMs(61000);
     h.setHidden(false);
     h.doc.dispatchDoc("visibilitychange");
     await new Promise((r) => setTimeout(r, 30));
 
     assert.equal(h.getEl("#app").hidden, false, "foreground resume keeps #app visible (0 white screen)");
-    assert.ok(h.esInstances.length > esCountBefore, "foreground resume after >5s hidden recycles stale SSE connection");
+    assert.ok(h.esInstances.length > esCountBefore, "foreground resume after >=60s hidden recycles stale SSE connection");
     const afterResumeIds = box.children.filter((c) => c._entryId).map((c) => c._entryId);
     assert.equal(afterResumeIds[afterResumeIds.length - 1], "e148", "foreground resume incrementally pulls new entry e148");
     assert.equal(new Set(afterResumeIds).size, afterResumeIds.length, "0 duplicate bubbles after resume catch-up");
@@ -1000,8 +1008,7 @@ function makeEntries(from, to) {
   }
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd2 := exec.Command("node", "-e", appIntegScript, filepath.Join(root, "web", "cache.js"), filepath.Join(root, "web", "app.js"))
-	if out, err := cmd2.CombinedOutput(); err != nil {
+	if out, err := runNodeScript(t, appIntegScript, filepath.Join(root, "web", "cache.js"), filepath.Join(root, "web", "app.js")); err != nil {
 		t.Fatalf("integrated instant cache runtime tests failed: %v\n%s", err, out)
 	}
 }

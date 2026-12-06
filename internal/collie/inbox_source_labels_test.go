@@ -3,7 +3,6 @@ package collie
 import (
 	"encoding/json"
 	"net/http"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -108,10 +107,7 @@ func TestInboxTriggersIncludePeerNames(t *testing.T) {
 
 func TestInboxSourceLabelsJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("node:fs");
@@ -208,6 +204,8 @@ function makeEl(id = "", tag = "DIV") {
     scrollIntoView() {},
     getBoundingClientRect() { return { top: 40, bottom: 72, left: 20, right: 220, width: 200, height: 32 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -550,8 +548,7 @@ const T = ctx.__test;
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("inbox source labels JS test failed: %v\n%s", err, out)
 	}

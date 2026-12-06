@@ -231,10 +231,15 @@ func (sp *Super) requeueTriggersForRouterLocked(ids []string) int {
 		if !slices.Contains(t.Targets, routerName) {
 			t.Targets = append(t.Targets, routerName)
 		}
+		if t.Source == "chat" {
+			if eid := chatTriggerEntryID(t); eid != "" {
+				sp.clearMissedEntryLocked(eid)
+			}
+		}
 		n++
 	}
 	if n > 0 {
-		sp.changed()
+		sp.changedLocked()
 	}
 	return n
 }
@@ -506,6 +511,11 @@ func (sp *Super) postQuotaSwitchRecoveryCard(
 	sp.mu.Lock()
 	sp.setRouterFallbackLocked(nextFB)
 	sp.recordBlockedTriggersLocked(blocked)
+	sp.markMissedChatTriggersLocked(blocked, time.Time{}, cloneDeliverAfter(sp.routerTurnDeliverAfter), "quota", now)
+	sp.settleRunningTimerTriggersLocked(blocked, timerRunStatusFailed, firstLine(rawErr), now)
+	sp.routerTurnTriggers = nil
+	sp.routerTurnDeliverAfter = nil
+	sp.clearActiveTurnCheckpointLocked()
 	sp.routerErr = classifyRouterError(curKind, rawErr, 0)
 
 	// Avoid flooding if an identical unresolved recovery card was just posted
@@ -584,7 +594,7 @@ func (sp *Super) supersedeOpenSwitchCardsLocked(newEntryID string, now time.Time
 		ids = append(ids, prev.ID)
 	}
 	if len(ids) > 0 {
-		sp.changed()
+		sp.changedLocked()
 	}
 	return ids
 }
@@ -610,7 +620,7 @@ func (sp *Super) resolveOpenSwitchCardsLocked(summary string, now time.Time) []s
 		ids = append(ids, prev.ID)
 	}
 	if len(ids) > 0 {
-		sp.changed()
+		sp.changedLocked()
 	}
 	return ids
 }
@@ -703,7 +713,7 @@ func (sp *Super) ApplyQuotaSwitchRecovery(ctx context.Context, entryID string, o
 	}
 	requeued := sp.requeueTriggersForRouterLocked(blocked)
 	sp.clearBlockedTriggersLocked()
-	sp.changed()
+	sp.changedLocked()
 	mgr := sp.integrations
 	sp.mu.Unlock()
 
@@ -769,7 +779,7 @@ func (sp *Super) RestorePrimaryRouter(ctx context.Context) (kind, model string, 
 	blocked := slices.Clone(sp.routerBlockedTriggersLocked())
 	sp.requeueTriggersForRouterLocked(blocked)
 	sp.clearBlockedTriggersLocked()
-	sp.changed()
+	sp.changedLocked()
 	mgr := sp.integrations
 	sp.mu.Unlock()
 

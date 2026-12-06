@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -444,14 +443,18 @@ func newCLIAuthTestSuper(t *testing.T, mock *cliAuthMockHerdr, kind string) (*Se
 	st.Settings.RouterKind = kind
 	st.Settings.WorkerKind = kind
 	sp := &Super{
-		s:                      srv,
-		db:                     db,
-		bin:                    "collie",
-		dir:                    dir,
-		st:                     st,
-		subs:                   map[chan struct{}]bool{},
-		lastScreen:             map[string]screenMark{},
-		routerDebounceDisabled: true, // auth-wall recovery tests drive immediate synchronous tick() steps
+		s:    srv,
+		db:   db,
+		bin:  "collie",
+		dir:  dir,
+		st:   st,
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen: map[string]screenMark{},
+		},
+		deliveryQueue: deliveryQueue{
+			routerDebounceDisabled: true, // auth-wall recovery tests drive immediate synchronous tick() steps
+		},
 	}
 	srv.sup = sp
 	t.Cleanup(sp.cancelRouterRetry)
@@ -1103,9 +1106,7 @@ func TestParseAgyUsageOutputUnauthenticated(t *testing.T) {
 
 func TestWebCLIAuthNoticeAndSuperAskNodeMatrix(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -1156,6 +1157,8 @@ function makeEl(id = "") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const els = new Map();
@@ -1286,9 +1289,7 @@ I18N.setLang("en");
 const enOnb = T.onbRenderFail("");
 assert.ok(enOnb.includes("CLI not signed in") && enOnb.includes("Underlying Antigravity CLI isn&#39;t signed in") && enOnb.includes('<code class="tech-cmd">agy</code>'), "en onboarding not_signed_in copy");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("node CLI auth matrix failed: %v\n%s", err, string(out))
 	}

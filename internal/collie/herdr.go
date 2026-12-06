@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -31,22 +32,39 @@ type herdrConn struct {
 }
 
 var (
-	herdrBootWait              = 10 * time.Second
-	herdrReconnectWait         = 4 * time.Second
-	herdrDialPollInterval      = 200 * time.Millisecond
-	herdrRetryDelay            = 150 * time.Millisecond
-	herdrStartCooldown         = int64(30)
-	herdrRecoveredGuard        = int64(5)
-	herdrSystemdProbeTimeout   = 2 * time.Second
-	herdrSystemdFallbackWindow = 2 * time.Second
-	startHerdrServerFn         = startHerdrServer
-	herdrGOOS                  = runtime.GOOS
-	herdrLookPath              = exec.LookPath
-	herdrSystemdUserReachable  = probeHerdrSystemdUserSession
-	herdrUserHomeDir           = os.UserHomeDir
-	herdrFindBin               = findBin
-	herdrStartCmd              = func(cmd *exec.Cmd) error { return cmd.Start() }
-	herdrWaitCmd               = func(cmd *exec.Cmd) error { return cmd.Wait() }
+	herdrBootWait                   = 10 * time.Second
+	herdrReconnectWait              = 4 * time.Second
+	herdrDialPollInterval           = 200 * time.Millisecond
+	herdrRetryDelay                 = 150 * time.Millisecond
+	herdrStartCooldown              = int64(30)
+	herdrRecoveredGuard             = int64(5)
+	herdrSystemdProbeTimeout        = 2 * time.Second
+	herdrSystemdFallbackWindow      = 2 * time.Second
+	startHerdrServerFn              = startHerdrServer
+	herdrGOOS                       = runtime.GOOS
+	herdrLookPath                   = exec.LookPath
+	herdrSystemdUserReachable       = probeHerdrSystemdUserSession
+	herdrSystemdUserMemoryAvailable = probeHerdrSystemdUserMemoryController
+	herdrMemTotalBytes              = readLinuxMemTotalBytes
+	herdrGetenv                     = os.Getenv
+	herdrCgroupRoot                 = "/sys/fs/cgroup"
+	herdrProcSelfCgroupPath         = "/proc/self/cgroup"
+	herdrProcMeminfoPath            = "/proc/meminfo"
+	herdrGetUID                     = os.Getuid
+	herdrUserHomeDir                = os.UserHomeDir
+	herdrFindBin                    = findBin
+	herdrStartCmd                   = func(cmd *exec.Cmd) error { return cmd.Start() }
+	herdrWaitCmd                    = func(cmd *exec.Cmd) error { return cmd.Wait() }
+)
+
+const (
+	herdrMemoryMaxEnv      = "COLLIE_HERDR_MEMORY_MAX"
+	herdrMiB               = uint64(1 << 20)
+	herdrGiB               = uint64(1 << 30)
+	herdrAutoMemMinHost    = 32 * herdrGiB
+	herdrAutoMemMinReserve = 32 * herdrGiB
+	herdrOverrideMinMemory = 64 * herdrMiB
+	herdrMemoryHighPct     = 85
 )
 
 func unixDialer(socket string) func(ctx context.Context) (net.Conn, error) {
@@ -359,10 +377,286 @@ func herdrSystemdRunPath() string {
 	return sr
 }
 
+type herdrMemoryLimits struct {
+	HighBytes uint64
+	MaxBytes  uint64
+}
+
+func alignDownMiB(bytes uint64) uint64 {
+	return (bytes / herdrMiB) * herdrMiB
+}
+
+func formatSystemdMemorySize(bytes uint64) string {
+	if bytes >= herdrGiB && bytes%herdrGiB == 0 {
+		return strconv.FormatUint(bytes/herdrGiB, 10) + "G"
+	}
+	return strconv.FormatUint(bytes/herdrMiB, 10) + "M"
+}
+
+func parseMemInfoTotalBytes(raw string) (uint64, bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "MemTotal:"))
+		if len(fields) == 0 {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil || n == 0 {
+			return 0, false
+		}
+		mult := uint64(1)
+		if len(fields) >= 2 {
+			switch strings.ToLower(fields[1]) {
+			case "kb", "kib", "k":
+				mult = 1 << 10
+			case "mb", "mib", "m":
+				mult = 1 << 20
+			case "gb", "gib", "g":
+				mult = 1 << 30
+			case "b":
+				mult = 1
+			default:
+				return 0, false
+			}
+		}
+		if n > math.MaxUint64/mult {
+			return 0, false
+		}
+		return n * mult, true
+	}
+	return 0, false
+}
+
+func readLinuxMemTotalBytes() (uint64, bool) {
+	if herdrGOOS != "linux" {
+		return 0, false
+	}
+	data, err := os.ReadFile(herdrProcMeminfoPath)
+	if err != nil {
+		return 0, false
+	}
+	return parseMemInfoTotalBytes(string(data))
+}
+
+func cgroupControllersHasMemory(raw string) bool {
+	for _, tok := range strings.Fields(raw) {
+		if tok == "memory" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseUnifiedCgroupRelPath(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.HasPrefix(line, "0::") {
+			rel := strings.TrimSpace(strings.TrimPrefix(line, "0::"))
+			return strings.TrimPrefix(rel, "/")
+		}
+	}
+	return ""
+}
+
+// probeHerdrSystemdUserMemoryController reports whether the current Linux user
+// systemd manager has the cgroup v2 memory controller delegated so that
+// systemd-run --user --scope -p MemoryHigh=... -p MemoryMax=... is supported.
+func probeHerdrSystemdUserMemoryController() bool {
+	if herdrGOOS != "linux" {
+		return false
+	}
+	root := herdrCgroupRoot
+	if root == "" {
+		return false
+	}
+	// Unified cgroup v2 exposes cgroup.controllers at the cgroupfs root.
+	if _, err := os.ReadFile(filepath.Join(root, "cgroup.controllers")); err != nil {
+		return false
+	}
+
+	uid := herdrGetUID()
+	userSvc := fmt.Sprintf("user@%d.service", uid)
+	candidates := []string{
+		filepath.Join(root, "user.slice", fmt.Sprintf("user-%d.slice", uid), userSvc, "cgroup.controllers"),
+	}
+	if rawSelf, err := os.ReadFile(herdrProcSelfCgroupPath); err == nil {
+		if rel := parseUnifiedCgroupRelPath(string(rawSelf)); rel != "" {
+			if idx := strings.Index(rel, userSvc); idx >= 0 {
+				prefix := rel[:idx+len(userSvc)]
+				candidates = append(candidates, filepath.Join(root, filepath.FromSlash(prefix), "cgroup.controllers"))
+			}
+			candidates = append(candidates, filepath.Join(root, filepath.FromSlash(rel), "cgroup.controllers"))
+		}
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err == nil && cgroupControllersHasMemory(string(data)) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseHerdrMemoryMaxValue parses COLLIE_HERDR_MEMORY_MAX values:
+//   - "" / "auto" -> (0, false, false) for automatic host-based calculation
+//   - "off" / "0" / "false" / "no" / "none" / "disable" / "disabled" / "infinity" -> disabled
+//   - "<N>%" -> percentage of memTotal (requires memTotal > 0)
+//   - "<N>[B|K|KiB|KB|M|MiB|MB|G|GiB|GB|T|TiB|TB]" -> IEC binary size (systemd convention)
+func parseHerdrMemoryMaxValue(raw string, memTotal uint64) (maxBytes uint64, disabled bool, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false, false
+	}
+	low := strings.ToLower(s)
+	switch low {
+	case "auto":
+		return 0, false, false
+	case "off", "0", "false", "no", "none", "disable", "disabled", "infinity":
+		return 0, true, true
+	}
+	if strings.HasSuffix(low, "%") {
+		numStr := strings.TrimSpace(strings.TrimSuffix(low, "%"))
+		pct, err := strconv.ParseFloat(numStr, 64)
+		if err != nil || math.IsNaN(pct) || math.IsInf(pct, 0) || pct <= 0 || pct > 100 || memTotal == 0 {
+			return 0, false, false
+		}
+		bytes := uint64(float64(memTotal) * (pct / 100.0))
+		if bytes < herdrOverrideMinMemory {
+			return 0, false, false
+		}
+		return bytes, false, true
+	}
+
+	split := len(low)
+	for i := 0; i < len(low); i++ {
+		c := low[i]
+		if (c >= '0' && c <= '9') || c == '.' {
+			continue
+		}
+		split = i
+		break
+	}
+	numStr := strings.TrimSpace(low[:split])
+	unit := strings.TrimSpace(low[split:])
+	if numStr == "" {
+		return 0, false, false
+	}
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, false, false
+	}
+	var mult float64
+	switch unit {
+	case "", "b":
+		mult = 1
+	case "k", "kb", "kib":
+		mult = float64(uint64(1) << 10)
+	case "m", "mb", "mib":
+		mult = float64(uint64(1) << 20)
+	case "g", "gb", "gib":
+		mult = float64(uint64(1) << 30)
+	case "t", "tb", "tib":
+		mult = float64(uint64(1) << 40)
+	default:
+		return 0, false, false
+	}
+	prod := val * mult
+	if math.IsNaN(prod) || math.IsInf(prod, 0) || prod < float64(herdrOverrideMinMemory) || prod > float64(math.MaxUint64/2) {
+		return 0, false, false
+	}
+	return uint64(prod), false, true
+}
+
+// calcHerdrMemoryLimits computes MemoryHigh and MemoryMax for the herdr
+// systemd-run user scope. Hosts with >= 32 GiB RAM automatically reserve
+// max(20%, 32 GiB) (capped at 50% on 32-64 GiB hosts) for OS/Hub/SSH/PageCache
+// and set MemoryHigh = 85% * MemoryMax to apply gentle kernel pressure before
+// the hard OOM boundary.
+func calcHerdrMemoryLimits(memTotal uint64, envOverride string) (herdrMemoryLimits, bool) {
+	trimmed := strings.TrimSpace(envOverride)
+	if trimmed != "" && !strings.EqualFold(trimmed, "auto") {
+		overrideBytes, disabled, ok := parseHerdrMemoryMaxValue(trimmed, memTotal)
+		if disabled {
+			return herdrMemoryLimits{}, false
+		}
+		if ok {
+			maxB := alignDownMiB(overrideBytes)
+			if maxB < herdrOverrideMinMemory {
+				maxB = herdrOverrideMinMemory
+			}
+			highB := alignDownMiB(maxB * herdrMemoryHighPct / 100)
+			if highB == 0 || highB >= maxB {
+				highB = maxB
+			}
+			return herdrMemoryLimits{HighBytes: highB, MaxBytes: maxB}, true
+		}
+		log.Printf("ignoring invalid %s=%q; falling back to auto herdr memory limit", herdrMemoryMaxEnv, trimmed)
+	}
+
+	if memTotal < herdrAutoMemMinHost {
+		return herdrMemoryLimits{}, false
+	}
+	reserve := memTotal / 5 // 20%
+	if reserve < herdrAutoMemMinReserve {
+		reserve = herdrAutoMemMinReserve
+	}
+	if maxReserve := memTotal / 2; reserve > maxReserve {
+		reserve = maxReserve
+	}
+	maxB := alignDownMiB(memTotal - reserve)
+	if maxB < herdrOverrideMinMemory {
+		return herdrMemoryLimits{}, false
+	}
+	highB := alignDownMiB(maxB * herdrMemoryHighPct / 100)
+	if highB == 0 || highB >= maxB {
+		highB = maxB
+	}
+	return herdrMemoryLimits{HighBytes: highB, MaxBytes: maxB}, true
+}
+
+func herdrScopeMemoryArgs() []string {
+	if herdrGOOS != "linux" {
+		return nil
+	}
+	envOverride := herdrGetenv(herdrMemoryMaxEnv)
+	if _, disabled, ok := parseHerdrMemoryMaxValue(envOverride, 0); ok && disabled {
+		return nil
+	}
+	if !herdrSystemdUserMemoryAvailable() {
+		return nil
+	}
+	memTotal, _ := herdrMemTotalBytes()
+	limits, ok := calcHerdrMemoryLimits(memTotal, envOverride)
+	if !ok {
+		return nil
+	}
+	return []string{
+		"-p", "MemoryHigh=" + formatSystemdMemorySize(limits.HighBytes),
+		"-p", "MemoryMax=" + formatSystemdMemorySize(limits.MaxBytes),
+	}
+}
+
+func herdrCmdMemorySummary(cmd *exec.Cmd) string {
+	if cmd == nil {
+		return ""
+	}
+	var parts []string
+	for i := 0; i < len(cmd.Args)-1; i++ {
+		if cmd.Args[i] == "-p" && (strings.HasPrefix(cmd.Args[i+1], "MemoryHigh=") || strings.HasPrefix(cmd.Args[i+1], "MemoryMax=")) {
+			parts = append(parts, cmd.Args[i+1])
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
 func buildHerdrServerCmd(bin, home, systemdRun string) *exec.Cmd {
 	var cmd *exec.Cmd
 	if systemdRun != "" {
-		cmd = exec.Command(systemdRun, "--user", "--scope", "--collect", "--quiet", "--description=herdr server", "--", bin, "server")
+		args := []string{"--user", "--scope", "--collect", "--quiet", "--description=herdr server"}
+		args = append(args, herdrScopeMemoryArgs()...)
+		args = append(args, "--", bin, "server")
+		cmd = exec.Command(systemdRun, args...)
 	} else {
 		cmd = exec.Command(bin, "server")
 	}
@@ -405,7 +699,11 @@ func startHerdrServer() bool {
 		err := startFn(cmd)
 		if err == nil {
 			startedAt := time.Now()
-			log.Printf("herdr was not running: started `herdr server` via systemd-run scope (pid %d)", cmdPid(cmd))
+			if memInfo := herdrCmdMemorySummary(cmd); memInfo != "" {
+				log.Printf("herdr was not running: started `herdr server` via systemd-run scope (pid %d, %s)", cmdPid(cmd), memInfo)
+			} else {
+				log.Printf("herdr was not running: started `herdr server` via systemd-run scope (pid %d)", cmdPid(cmd))
+			}
 			go func() {
 				if werr := waitFn(cmd); werr != nil && time.Since(startedAt) < fbWindow {
 					log.Printf("systemd-run herdr server exited early (%v); falling back to setsid", werr)

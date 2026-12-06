@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,10 +8,7 @@ import (
 
 func TestMarkdownTableAndSafeLineBreakContracts(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping JS markdown table & <br> tests")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const assert = require("node:assert/strict");
@@ -285,8 +281,7 @@ const { mdRender, plainLine, extractTableRows } = loadApp();
 
 console.log("ALL_MD_TABLE_BR_TESTS_PASSED");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("node md table & <br> test failed: %v\n%s", err, string(out))
 	}

@@ -278,20 +278,8 @@ func textMentionsToken(haystack, token string) bool {
 
 func (s *Server) superNotebook(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
-	sp := s.sup
-
-	sp.mu.Lock()
-	entries := append([]*Entry(nil), sp.st.Entries...)
-	pending := sp.pendingLocked(now)
-	workers := make([]*Worker, 0, len(sp.st.Workers))
-	for _, wk := range sp.st.Workers {
-		cp := *wk
-		workers = append(workers, &cp)
-	}
-	timers := sortedTimers(sp.st.Timers)
-	memDir := sp.memDir()
+	entries, pending, workers, timers, memDir := s.sup.notebookSnapshot(now)
 	tasksDir := filepath.Join(memDir, "tasks")
-	sp.mu.Unlock()
 
 	sort.Slice(workers, func(i, j int) bool { return workers[i].CreatedAt.After(workers[j].CreatedAt) })
 	activeWorkers := make([]*Worker, 0, len(workers))

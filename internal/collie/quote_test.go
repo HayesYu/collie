@@ -169,6 +169,90 @@ func TestLegacyWorkerReportTriggerAndOtherWorkerQuotes(t *testing.T) {
 	}
 }
 
+func TestReplyDereferencesHiddenWorkerEventsToHumanOrigin(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Now()
+	sp := &Super{
+		db:   db,
+		dir:  dir,
+		st:   defaultState(dir),
+		subs: map[chan struct{}]bool{},
+	}
+	sp.st.Workers["img-fix"] = &Worker{Name: "img-fix", Kind: "claude", Thread: mainThread, OriginEntry: "e20"}
+	sp.st.Workers["picked-fix"] = &Worker{Name: "picked-fix", Kind: "claude", Thread: mainThread, OriginEntry: "e25"}
+	// Timer/routine workers have no human origin.
+	sp.st.Workers["daily-audit"] = &Worker{Name: "daily-audit", Kind: "claude", Thread: mainThread}
+	sp.st.Entries = append(sp.st.Entries,
+		&Entry{ID: "e20", Role: "user", Thread: mainThread, Text: "帮我修一下图片上传的 bug", At: now.Add(-9 * time.Minute)},
+		&Entry{ID: "e21", Role: "event", Thread: mainThread, Ref: "img-fix", Tone: "done", Text: "img-fix 完成了一轮", At: now.Add(-8 * time.Minute)},
+		&Entry{ID: "e22", Role: "event", Thread: mainThread, Ref: "img-fix", Tone: "done", Text: "img-fix 回报：修好了，附带回归用例", At: now.Add(-7 * time.Minute)},
+		&Entry{ID: "e23", Role: "event", Thread: mainThread, Ref: "daily-audit", Tone: "done", Text: "daily-audit 完成了一轮", At: now.Add(-6 * time.Minute)},
+		&Entry{ID: "e24", Role: "user", Thread: mainThread, Text: "把配色统一成低饱和", At: now.Add(-5 * time.Minute)},
+		&Entry{ID: "e25", Role: "collie", Thread: mainThread, Text: "明白，我按低饱和方案改。", Re: &Quote{Entry: "e24", Who: "你", Text: "把配色统一成低饱和"}, At: now.Add(-4 * time.Minute)},
+		&Entry{ID: "e26", Role: "event", Thread: mainThread, Ref: "picked-fix", Tone: "done", Text: "picked-fix 完成了一轮", At: now.Add(-3 * time.Minute)},
+	)
+	sp.st.Triggers = append(sp.st.Triggers,
+		&Trigger{ID: "t21", Source: "worker", Thread: mainThread, From: "img-fix", Ref: "img-fix", Entry: "e21", Text: "worker img-fix finished a turn. Last message:\n修好了", At: now.Add(-8 * time.Minute)},
+		&Trigger{ID: "t22", Source: "worker", Thread: mainThread, From: "img-fix", Ref: "img-fix", Entry: "e22", Text: "report from img-fix:\n修好了，附带回归用例", At: now.Add(-7 * time.Minute)},
+		&Trigger{ID: "t23", Source: "worker", Thread: mainThread, From: "daily-audit", Ref: "daily-audit", Entry: "e23", Text: "worker daily-audit finished a turn. Last message:\n巡检完成", At: now.Add(-6 * time.Minute)},
+		&Trigger{ID: "t24", Source: "worker", Thread: mainThread, From: "picked-fix", Ref: "picked-fix", Entry: "e26", Text: "worker picked-fix finished a turn. Last message:\n改完了", At: now.Add(-3 * time.Minute)},
+	)
+
+	// Hidden worker chatter trigger dereferences to the human message that
+	// spawned the worker instead of anchoring on the invisible e21 row.
+	q, _, warn := sp.resolveReplyQuoteLocked("t21", "")
+	if q == nil || warn != "" {
+		t.Fatalf("t21 quote = %+v warn = %q, want human-origin quote and no warning", q, warn)
+	}
+	if q.Entry != "e20" || q.Who != "你" || q.Text != "帮我修一下图片上传的 bug" {
+		t.Fatalf("t21 quote = %+v, want Entry=e20 human message", q)
+	}
+
+	// Same dereference applies to a direct entry ID (collie reply --re e21).
+	q, _, warn = sp.resolveReplyQuoteLocked("e21", "")
+	if q == nil || warn != "" || q.Entry != "e20" {
+		t.Fatalf("e21 quote = %+v warn = %q, want Entry=e20", q, warn)
+	}
+
+	// A visible worker report row keeps its own quote.
+	q, _, warn = sp.resolveReplyQuoteLocked("t22", "")
+	if q == nil || warn != "" || q.Entry != "e22" || q.Worker != "img-fix" {
+		t.Fatalf("t22 quote = %+v warn = %q, want visible report entry e22", q, warn)
+	}
+
+	// A worker without a human origin yields no quote and an explanatory
+	// warning instead of pointing at the hidden row.
+	q, _, warn = sp.resolveReplyQuoteLocked("t23", "")
+	if q != nil || !strings.Contains(warn, "hidden worker event with no human original message") {
+		t.Fatalf("t23 quote = %+v warn = %q, want nil quote + hidden-worker warning", q, warn)
+	}
+
+	// A worker spawned from a Collie pick reply walks through the collie
+	// entry's own quote back to the human pick prompt.
+	q, _, warn = sp.resolveReplyQuoteLocked("t24", "")
+	if q == nil || warn != "" || q.Entry != "e24" {
+		t.Fatalf("t24 quote = %+v warn = %q, want Entry=e24", q, warn)
+	}
+
+	// Full Reply path: the hub API warning must be the dereference warning,
+	// not the generic "not an event or message I know".
+	reply, warn := sp.Reply(mainThread, "这段说明要挂在人类原消息下", "t21", nil)
+	if warn != "" || reply.Re == nil || reply.Re.Entry != "e20" {
+		t.Fatalf("Reply(t21) = %+v warn = %q, want human-origin quote", reply.Re, warn)
+	}
+	_, warn = sp.Reply(mainThread, "定时任务没有人类原消息", "e23", nil)
+	if !strings.Contains(warn, "hidden worker event with no human original message") {
+		t.Fatalf("Reply(e23) warn = %q, want hidden-worker warning", warn)
+	}
+}
+
 func TestQuoteFallbackFromSQLiteAndEarlierTimelineJump(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

@@ -47,9 +47,37 @@ const (
 	peerGuardTagPrefix     = "[狗友来信 · "
 	peerNotifyFoldRunes    = 260
 	peerNotifyPreviewRunes = 160
+	peerSummaryCacheTTL    = 5 * time.Second
+
+	// Stable machine-readable error codes surfaced to the web UI (and any
+	// other client) so the loopback-card guidance can be localized instead of
+	// pattern-matching Chinese error text.
+	peerErrCodeSelfAdd              = "peer_self_add"
+	peerErrCodeLoopbackCard         = "peer_loopback_card"
+	peerErrCodeLoopbackOnlyGenerate = "peer_loopback_only_generate"
 )
 
+// peerCodedError carries a stable code alongside a human-readable message.
+// Handlers serialize both so the web UI can translate the code while CLI and
+// older clients still get the Chinese message.
+type peerCodedError struct {
+	code string
+	msg  string
+}
+
+func (e *peerCodedError) Error() string { return e.msg }
+
+func peerErrorCode(err error) string {
+	var ce *peerCodedError
+	if errors.As(err, &ce) {
+		return ce.code
+	}
+	return ""
+}
+
 var (
+	errPeerSelfAdd           = &peerCodedError{code: peerErrCodeSelfAdd, msg: "不能添加自己的 Collie"}
+	errPeerLoopbackCard      = &peerCodedError{code: peerErrCodeLoopbackCard, msg: "这张名片只包含本机回环地址，连接会回到你自己的 Collie，无法跨机配对。请让对方配置可达的局域网或公网地址后重新生成名片。"}
 	errPeerRedirectBlocked   = errors.New("HTTP redirects are disabled for peer requests")
 	peerNoteDangerousBlockRe = regexp.MustCompile(`(?is)<(?:script|style|iframe|object|embed|svg)\b[^>]*>.*?</(?:script|style|iframe|object|embed|svg)>`)
 	peerNoteUnclosedDangerRe = regexp.MustCompile(`(?i)<(?:script|style|iframe|object|embed|svg)\b[^\n]*`)
@@ -254,6 +282,7 @@ type peerPairAcceptResp struct {
 	LinkMode          string   `json:"link_mode,omitempty"`
 	ProtocolVer       int      `json:"protocol_ver"`
 	Error             string   `json:"error,omitempty"`
+	Code              string   `json:"code,omitempty"` // stable error code on failures
 }
 
 type peerPairActivateReq struct {
@@ -360,35 +389,44 @@ type PeerManager struct {
 	// nickname (or a legacy persisted peer_hub_name predates the marker).
 	// While false the current hubName is an auto-generated generic seed and
 	// the UI shows the first-run rename guidance.
-	hubNameConfirmed   bool
-	hubBio             string
-	enabled            bool
-	cardSecret         string
-	cardMode           string
-	invites            map[string]*peerInviteRecord
-	pendingTokens      map[string]peerPendingToken // sha256(tok) -> pending handshake token
-	peerBuckets        map[string]*tokenBucket
-	globalBucket       *tokenBucket
-	pairAcceptBucket   *tokenBucket
-	peerRatePerMin     float64
-	peerBurst          float64
-	foldWindow         time.Duration
-	nowFn              func() time.Time
-	pollWaiters        map[string]*pollWaiter
-	lastPollAt         map[string]time.Time
-	lastPollDBSync     map[string]time.Time
-	clientPollOnline   map[string]bool
-	pollers            map[string]*peerPoller
-	pollerCtx          context.Context
-	pollerCancel       context.CancelFunc
-	pollerWG           sync.WaitGroup
-	started            bool
-	stopped            bool
-	pollWaitSec        int
-	pollOnlineWindow   time.Duration
-	pollRetry429       time.Duration
-	pollPausedInterval time.Duration
-	pollBackoffBase    time.Duration
+	hubNameConfirmed bool
+	hubBio           string
+	enabled          bool
+	cardSecret       string
+	cardMode         string
+	// allowLoopbackInvite is a TEST-ONLY escape hatch: httptest hubs listen on
+	// 127.0.0.1, so their E2E pairing cards must keep loopback addrs. Production
+	// never sets it, and cards whose only addresses are loopback are refused.
+	allowLoopbackInvite bool
+	invites             map[string]*peerInviteRecord
+	pendingTokens       map[string]peerPendingToken // sha256(tok) -> pending handshake token
+	peerBuckets         map[string]*tokenBucket
+	globalBucket        *tokenBucket
+	pairAcceptBucket    *tokenBucket
+	peerRatePerMin      float64
+	peerBurst           float64
+	foldWindow          time.Duration
+	nowFn               func() time.Time
+	pollWaiters         map[string]*pollWaiter
+	lastPollAt          map[string]time.Time
+	lastPollDBSync      map[string]time.Time
+	clientPollOnline    map[string]bool
+	pollers             map[string]*peerPoller
+	pollerCtx           context.Context
+	pollerCancel        context.CancelFunc
+	pollerWG            sync.WaitGroup
+	started             bool
+	stopped             bool
+	pollWaitSec         int
+	pollOnlineWindow    time.Duration
+	pollRetry429        time.Duration
+	pollPausedInterval  time.Duration
+	pollBackoffBase     time.Duration
+	summaryCache        PeersSummary
+	summaryCached       bool
+	summaryCachedAt     time.Time
+	summaryGen          uint64
+	summaryTTL          time.Duration // optional test override; defaults to peerSummaryCacheTTL
 }
 
 func newPeerManager(sp *Super, db *sql.DB, secrets *SecretStore) *PeerManager {
@@ -1001,6 +1039,7 @@ func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaul
 	pm.mu.Lock()
 	if enabled != nil {
 		pm.enabled = *enabled
+		pm.invalidateSummaryCacheLocked()
 	}
 	if hubName != nil {
 		n := strings.TrimSpace(*hubName)
@@ -1066,10 +1105,35 @@ func (pm *PeerManager) UpdateSettingsFull(enabled *bool, hubName *string, defaul
 	return curName, curBio, curEnabled, curMode, nil
 }
 
+func (pm *PeerManager) summaryCacheTTL() time.Duration {
+	if pm != nil && pm.summaryTTL > 0 {
+		return pm.summaryTTL
+	}
+	return peerSummaryCacheTTL
+}
+
+func (pm *PeerManager) invalidateSummaryCacheLocked() {
+	pm.summaryCached = false
+	pm.summaryGen++
+}
+
+func (pm *PeerManager) invalidateSummaryCache() {
+	if pm == nil {
+		return
+	}
+	pm.mu.Lock()
+	pm.invalidateSummaryCacheLocked()
+	pm.mu.Unlock()
+}
+
 func (pm *PeerManager) notifyChanged() {
-	if pm != nil && pm.sp != nil {
+	if pm == nil {
+		return
+	}
+	pm.invalidateSummaryCache()
+	if pm.sp != nil {
 		pm.sp.mu.Lock()
-		pm.sp.changed()
+		pm.sp.changedLocked()
 		pm.sp.mu.Unlock()
 	}
 }
@@ -1507,6 +1571,9 @@ func (pm *PeerManager) savePeer(p *Peer) error {
 			updated_at=excluded.updated_at`,
 		p.ID, p.HubID, p.Name, p.Note, avatar, string(addrsJSON), p.Mode, p.Status, linkMode, p.InboundHash, p.ProtocolVer,
 		p.LastOKAt, p.LastActiveAt, p.CreatedAt, p.UpdatedAt)
+	if err == nil {
+		pm.invalidateSummaryCache()
+	}
 	return err
 }
 
@@ -1659,21 +1726,37 @@ func (pm *PeerManager) ListViews() ([]PeerView, error) {
 }
 
 func (pm *PeerManager) Summary() PeersSummary {
-	_, _, enabled := pm.Identity()
+	if pm == nil {
+		return PeersSummary{}
+	}
+	now := pm.now()
+	ttl := pm.summaryCacheTTL()
+	pm.mu.Lock()
+	if pm.summaryCached && !now.Before(pm.summaryCachedAt) && now.Sub(pm.summaryCachedAt) < ttl {
+		s := pm.summaryCache
+		pm.mu.Unlock()
+		return s
+	}
+	enabled := pm.enabled
+	gen := pm.summaryGen
+	pm.mu.Unlock()
+
 	s := PeersSummary{Enabled: enabled}
 	list, err := pm.ListPeers()
 	if err != nil {
 		return s
 	}
-	cutoff := pm.now().Add(-15 * time.Minute).Unix()
+	cutoff := now.Add(-15 * time.Minute).Unix()
 	s.Total = len(list)
+	pm.mu.Lock()
+	s.Enabled = pm.enabled
 	for _, p := range list {
 		switch p.Status {
 		case "active":
 			s.Active++
 			mode := normalizePeerLinkMode(p.LinkMode)
 			if mode == peerLinkPullServer || mode == peerLinkPullClient {
-				if pm.isPullOnline(p.ID) {
+				if pm.isPullOnlineLocked(p.ID, now) {
 					s.Online++
 				}
 			} else if p.LastOKAt >= cutoff {
@@ -1689,6 +1772,12 @@ func (pm *PeerManager) Summary() PeersSummary {
 			s.PendingOutgoing++
 		}
 	}
+	if pm.summaryGen == gen {
+		pm.summaryCache = s
+		pm.summaryCachedAt = now
+		pm.summaryCached = true
+	}
+	pm.mu.Unlock()
 	return s
 }
 
@@ -2349,6 +2438,28 @@ func (pm *PeerManager) CreateInviteWithReset(mode string, addrs []string, reset 
 	if len(cleanAddrs) == 0 {
 		return PeerInviteResult{}, fmt.Errorf("当前 Hub 无可用直连地址，请使用 -url 指定或检查网络接口")
 	}
+	if !pm.allowLoopbackInvite {
+		// A card must never ship loopback-only targets: the recipient's dial
+		// would land back on their own Hub ("can't add your own Collie").
+		// Mixed cards may still contain a loopback entry; drop it and keep the
+		// LAN/public addresses.
+		reachable := make([]string, 0, len(cleanAddrs))
+		var loopback []string
+		for _, a := range cleanAddrs {
+			if classifyPeerAddr(a) == peerAddrLoopback {
+				loopback = append(loopback, a)
+				continue
+			}
+			reachable = append(reachable, a)
+		}
+		if len(reachable) == 0 {
+			return PeerInviteResult{}, &peerCodedError{
+				code: peerErrCodeLoopbackOnlyGenerate,
+				msg:  fmt.Sprintf("当前 Hub 只有回环地址（%s），无法生成可跨机使用的名片。请先配置可达的局域网或公网地址（例如启动时用 -url 指定，或让 Hub 监听局域网地址）后再试。", strings.Join(loopback, "、")),
+			}
+		}
+		cleanAddrs = reachable
+	}
 
 	pm.mu.Lock()
 	if reset || pm.cardSecret == "" {
@@ -2443,7 +2554,7 @@ func (pm *PeerManager) AcceptPair(ctx context.Context, req peerPairAcceptReq, se
 	selfHubBio := pm.HubBio()
 	selfAvatar := pm.localAssistantAvatar()
 	if remoteHubID == selfHubID {
-		return nil, http.StatusBadRequest, fmt.Errorf("不能添加自己的 Collie")
+		return nil, http.StatusBadRequest, errPeerSelfAdd
 	}
 	if pm.IsHubBlocked(remoteHubID) {
 		return nil, http.StatusForbidden, fmt.Errorf("对方已将该 Hub 加入黑名单，拒绝配对")
@@ -2685,7 +2796,7 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 
 	selfHubID, selfHubName, _ := pm.Identity()
 	if inv.HubID == selfHubID {
-		return nil, http.StatusBadRequest, fmt.Errorf("不能添加自己的 Collie")
+		return nil, http.StatusBadRequest, errPeerSelfAdd
 	}
 	if pm.IsHubBlocked(inv.HubID) {
 		return nil, http.StatusForbidden, fmt.Errorf("该边牧在黑名单中，请先解除拉黑再配对")
@@ -2739,6 +2850,11 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		chosenAAddr string
 		acceptResp  peerPairAcceptResp
 		lastDialErr error
+		// loopbackSelfHit records that a loopback candidate answered with this
+		// machine's own hub_id. That proves the card's loopback address points
+		// back at us rather than at a sibling Collie instance (which would
+		// return its own distinct hub_id and be accepted normally).
+		loopbackSelfHit bool
 	)
 	for _, addr := range inv.Addrs {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, addr+"/api/peer/pair/accept", bytes.NewReader(reqBody))
@@ -2761,6 +2877,16 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 			if msg == "" {
 				msg = fmt.Sprintf("对端返回 HTTP %d", resp.StatusCode)
 			}
+			// A loopback card whose target hub differs from ours dialed this
+			// very machine (possibly an old Collie card). Skip that candidate
+			// and try the remaining addrs; same-machine multi-instance pairing
+			// still works because a sibling instance answers with its own ID.
+			isSelfAdd := parsed.Code == peerErrCodeSelfAdd || msg == errPeerSelfAdd.msg
+			if isSelfAdd && inv.HubID != selfHubID && classifyPeerAddr(addr) == peerAddrLoopback {
+				loopbackSelfHit = true
+				lastDialErr = nil
+				continue
+			}
 			// Logical errors (invalid code, expired, blocked, reverse-probe failed) must not retry other addrs.
 			// Never forward a remote peer's 401 verbatim to the local owner UI, which treats 401 as local session expiry.
 			status := resp.StatusCode
@@ -2777,6 +2903,9 @@ func (pm *PeerManager) PairWithInvite(ctx context.Context, rawInvite, nameOverri
 		break
 	}
 	if chosenAAddr == "" {
+		if loopbackSelfHit && !hasNonLoopbackAddr(inv.Addrs) {
+			return nil, http.StatusBadRequest, errPeerLoopbackCard
+		}
 		return nil, http.StatusBadGateway, fmt.Errorf("无法连接到对端 Hub（已探测 %s）：%v", strings.Join(inv.Addrs, ", "), lastDialErr)
 	}
 	if acceptResp.HubID != "" && acceptResp.HubID != inv.HubID {
@@ -2972,6 +3101,7 @@ func (pm *PeerManager) ApprovePeer(ctx context.Context, id, nameOverride, modeOv
 		if err := tx.Commit(); err != nil {
 			return nil, http.StatusInternalServerError, fmt.Errorf("激活好友状态失败：%w", err)
 		}
+		pm.invalidateSummaryCache()
 
 		p.Status = "active"
 		p.LastOKAt = nowUnix
@@ -3215,6 +3345,7 @@ func (pm *PeerManager) RejectPeer(ctx context.Context, id string, block bool) (b
 	delete(pm.lastPollAt, p.ID)
 	delete(pm.lastPollDBSync, p.ID)
 	delete(pm.clientPollOnline, p.ID)
+	pm.invalidateSummaryCacheLocked()
 	pm.mu.Unlock()
 	reason := "rejected"
 	if block {
@@ -3353,6 +3484,7 @@ func (pm *PeerManager) UpdatePeer(ctx context.Context, id string, name, mode, st
 			pm.closePollWaiter(p.ID)
 			pm.mu.Lock()
 			delete(pm.lastPollAt, p.ID)
+			pm.invalidateSummaryCacheLocked()
 			pm.mu.Unlock()
 		}
 		pm.reconcilePollers()
@@ -3416,6 +3548,7 @@ func (pm *PeerManager) RevokePeer(ctx context.Context, id string, block bool) (b
 	delete(pm.lastPollAt, p.ID)
 	delete(pm.lastPollDBSync, p.ID)
 	delete(pm.clientPollOnline, p.ID)
+	pm.invalidateSummaryCacheLocked()
 	pm.mu.Unlock()
 	reason := "revoked"
 	if block {
@@ -3482,6 +3615,7 @@ func (pm *PeerManager) ReloadAfterImport() {
 	}
 	pm.mu.Lock()
 	pm.initIdentity()
+	pm.invalidateSummaryCacheLocked()
 	pm.mu.Unlock()
 	pm.reconcilePollers()
 	pm.notifyChanged()
@@ -3504,6 +3638,7 @@ func (pm *PeerManager) HandleRemoteRevoke(p *Peer, reason string) error {
 	delete(pm.lastPollAt, p.ID)
 	delete(pm.lastPollDBSync, p.ID)
 	delete(pm.clientPollOnline, p.ID)
+	pm.invalidateSummaryCacheLocked()
 	pm.mu.Unlock()
 	pm.reconcilePollers()
 	if pm.sp != nil {
@@ -3871,6 +4006,7 @@ func (pm *PeerManager) handleInboundWithOpts(p *Peer, msg PeerInboxPayload, opts
 	p.Avatar = msgAvatar
 	_, _ = pm.db.Exec(`UPDATE peers SET last_ok_at=?, last_active_at=?, updated_at=?, avatar=? WHERE id=?`,
 		nowUnix, nowUnix, nowUnix, msgAvatar, p.ID)
+	pm.invalidateSummaryCache()
 
 	subject := msg.Subject
 	if subject == "" {
@@ -4132,6 +4268,7 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 		}
 		nowUnix := now.Unix()
 		_, _ = pm.db.Exec(`UPDATE peers SET last_active_at=?, updated_at=? WHERE id=?`, nowUnix, nowUnix, p.ID)
+		pm.invalidateSummaryCache()
 
 		var entryID string
 		if pm.sp != nil {
@@ -4223,6 +4360,7 @@ func (pm *PeerManager) SendToPeer(ctx context.Context, id string, req PeerSendRe
 				_, _ = pm.db.Exec(`UPDATE peers SET addrs=?, last_ok_at=?, last_active_at=?, updated_at=? WHERE id=?`,
 					string(addrsJSON), nowUnix, nowUnix, nowUnix, p.ID)
 			}
+			pm.invalidateSummaryCache()
 
 			var entryID string
 			if pm.sp != nil {

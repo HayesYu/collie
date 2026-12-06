@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebDialogPopoverOffsetAndTopLayerContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -158,6 +155,8 @@ function makeNode(name) {
       if (idx >= 0) topLayerStack.splice(idx, 1);
     },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(node, _k, Object.prototype.hasOwnProperty.call(node, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(node, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (node.tagName || "") + (node.id ? "#" + node.id : "") + ">", enumerable: false, configurable: true });
   return node;
 }
 
@@ -274,9 +273,7 @@ assert.equal(scrollIntoViewCalls, 0);
 assert.equal(focusedEl.el, "first");
 assert.equal(focusedEl.opts?.preventScroll, true);
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("dialog popover offset contract tests failed: %v\n%s", err, out)
 	}
 }

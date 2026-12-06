@@ -146,19 +146,23 @@ func TestStopWorkerFailedSuppressesRecoveryAndFalseAlert(t *testing.T) {
 		t.Fatalf("loadState failed: %v", err)
 	}
 	sp2 := &Super{
-		s:           srv,
-		db:          sp.db,
-		dir:         sp.dir,
-		bin:         "collie",
-		st:          reloaded,
-		subs:        map[chan struct{}]bool{},
-		lastScreen:  map[string]screenMark{},
-		transcripts: map[string]*transcript{},
-		noAgent:     map[string]time.Time{},
-		sayDedup:    map[string]sayReceipt{},
-		gc: workerGCState{
-			startedAt:      time.Now().Add(-10 * time.Minute),
-			recentCloseTTL: -1,
+		s:    srv,
+		db:   sp.db,
+		dir:  sp.dir,
+		bin:  "collie",
+		st:   reloaded,
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen:  map[string]screenMark{},
+			transcripts: map[string]*transcript{},
+			noAgent:     map[string]time.Time{},
+			gc: workerGCState{
+				startedAt:      time.Now().Add(-10 * time.Minute),
+				recentCloseTTL: -1,
+			},
+		},
+		deliveryQueue: deliveryQueue{
+			sayDedup: map[string]sayReceipt{},
 		},
 	}
 	sp2.tick(context.Background())
@@ -311,7 +315,7 @@ func TestSuperStopCloseErrorPreservesTrackingAndAllowsRetry(t *testing.T) {
 
 		sp.mu.Lock()
 		wk := sp.st.Workers["wk-codex"]
-		if wk.Stopped || wk.Ended || wk.Status != "done" || wk.WorkspaceID != "w20" || wk.PaneID != "w20:p1" || wk.IdleSince == nil {
+		if wk.Stopped || wk.Ended || !wk.EndedAt.IsZero() || wk.Status != "done" || wk.WorkspaceID != "w20" || wk.PaneID != "w20:p1" || wk.IdleSince == nil {
 			sp.mu.Unlock()
 			t.Fatalf("failed close must preserve tracking info & non-stopped state, got %+v", wk)
 		}
@@ -335,7 +339,7 @@ func TestSuperStopCloseErrorPreservesTrackingAndAllowsRetry(t *testing.T) {
 		}
 		sp.mu.Lock()
 		wk2 := sp.st.Workers["wk-codex"]
-		if !wk2.Stopped || !wk2.Ended || wk2.Status != "gone" || wk2.PaneID != "" || wk2.WorkspaceID != "" || len(wk2.WorkspaceHistory) != 0 {
+		if !wk2.Stopped || !wk2.Ended || wk2.EndedAt.IsZero() || wk2.Status != "gone" || wk2.PaneID != "" || wk2.WorkspaceID != "" || len(wk2.WorkspaceHistory) != 0 {
 			sp.mu.Unlock()
 			t.Fatalf("after successful retry: worker = %+v", wk2)
 		}

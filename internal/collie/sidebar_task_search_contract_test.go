@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,9 +16,7 @@ import (
 //     prefixes like 等我 / blocked), handles IME/Safari 229 safely, and restores
 //     the 3-row default view on Esc or clear.
 func TestSidebarTaskSearchContract(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	readRepo := func(rel string) string {
 		b, err := readWebBundleFile(filepath.Join(root, rel))
@@ -47,6 +44,8 @@ func TestSidebarTaskSearchContract(t *testing.T) {
 	}
 
 	// ── Static markup / CSS / i18n checks ──
+	mustNotContain(indexHTML, `id="completed-group"`, "sidebar must NOT add a permanent Completed section")
+	mustNotContain(indexHTML, `id="completed-list"`, "sidebar must NOT add a permanent Completed list")
 	mustContain(indexHTML, `class="recent-head"`, "recent heading wrapper")
 	mustContain(indexHTML, `id="recent-title"`, "recent heading title id")
 	mustContain(indexHTML, `id="recent-find-btn"`, "recent inline search trigger")
@@ -62,7 +61,9 @@ func TestSidebarTaskSearchContract(t *testing.T) {
 	mustContain(appCSS, `.ss-group-head.has-sep`, "Plan A group separator CSS")
 	mustContain(appCSS, `.ss-group-more`, "Plan A expand-all toggle CSS")
 	mustContain(appCSS, `.ss-dot`, "Plan A static status dot CSS")
+	mustContain(appCSS, `.ss-dot.archived`, "Plan A archived worker dot CSS")
 	mustContain(appCSS, `.ss-state-txt`, "Plan A inline status text CSS")
+	mustContain(appCSS, `.ss-state-txt.is-archived`, "Plan A archived worker pill CSS")
 	mustContain(appCSS, `color-mix(in srgb, var(--accent) 10%, transparent)`, "light-mode faint accent highlight wash")
 	mustContain(appCSS, `color-mix(in srgb, var(--accent) 16%, transparent)`, "dark-mode faint accent highlight wash")
 	mustContain(appCSS, `@keyframes recent-inline-fade { from { opacity: 0; } to { opacity: 1; } }`, "opacity-only fade animation")
@@ -87,9 +88,11 @@ func TestSidebarTaskSearchContract(t *testing.T) {
 	keys := []string{
 		"side.recentFindAria", "side.recentFindPh", "side.recentFindClose",
 		"side.recentFindEmpty", "side.recentFindClear",
-		"search.groupTasks", "search.groupChats",
+		"st.archived",
+		"search.groupTasks", "search.groupArchived", "search.groupChats",
 		"search.tasksExpandAll", "search.tasksCollapse",
-		"search.taskStatusActive", "search.taskStatusBlocked", "search.taskStatusEnded",
+		"search.taskStatusActive", "search.taskStatusBlocked", "search.taskStatusEnded", "search.taskStatusArchived",
+		"search.hintArchived",
 	}
 	for _, k := range keys {
 		if n := strings.Count(i18nJS, `"`+k+`":`); n < 2 {
@@ -187,6 +190,8 @@ function makeEl(rawId) {
     scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -288,7 +293,7 @@ function buildEnv() {
   ctx.window = ctx;
   ctx.globalThis = ctx;
   vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
-  const expose = "  globalThis.__ts = { setState: (s) => { state = s; }, setSup: (s) => { sup = normSup(s); }, setExt: (e) => { ext = e; }, setHist: (h) => { hist = h || []; }, setView: (v) => { view = v; }, renderSide, searchTasksLocal, getSearchIdx: () => searchIdx, getSearchFlat: () => searchFlat, getActiveWorker: () => ({ key: activeWorkerKey, name: wdWorkerName, paneId: wdPaneId, histId: wdHistId }), readKbFlipPlan };\n})();";
+  const expose = "  globalThis.__ts = { setState: (s) => { state = s; }, setSup: (s) => { sup = normSup(s); }, setExt: (e) => { ext = e; }, setHist: (h) => { hist = h || []; }, setView: (v) => { view = v; }, getView: () => view, renderSide, searchTasksLocal, collectArchivedWorkerTasks, archiveForWorker, getSearchIdx: () => searchIdx, getSearchFlat: () => searchFlat, getActiveWorker: () => ({ key: activeWorkerKey, name: wdWorkerName, paneId: wdPaneId, histId: wdHistId, archiveOnly: wdArchiveOnly }), closeWorkerDrawer, readKbFlipPlan };\n})();";
   vm.runInNewContext(appSrc.replace(marker, expose), ctx, { filename: "web/app.js" });
   return { ctx, doc, getEl, T: ctx.__ts };
 }
@@ -489,15 +494,126 @@ function buildEnv() {
   sInp.dispatch("keydown", { key: "Enter" });
   assert.equal(getEl("#super-search").hidden, true, "Enter on task closes super-search");
   assert.equal(T.getActiveWorker().name, "cache-metrics", "Enter opens selected task in Task Drawer");
+
+  // ── 4. Archived Collie workers via Cmd+K (session-key match, >12h archive, reused name isolation) ──
+  ctx.CollieI18n.setLang("zh-CN", { notify: false, persist: false });
+  T.closeWorkerDrawer({ immediate: true });
+  T.setSup({
+    entries: [],
+    workers: [
+      { name: "cache-hotfix", label: "修复缓存穿透与锁超时", pane_id: "w1:p1", session: "sess-live-hotfix", task: "排查并修复热点 key 缓存穿透问题", status: "blocked", ended: false, created_at: iso(10) },
+      { name: "cache-metrics", label: "补充缓存命中率指标面板", pane_id: "w2:p1", session: "sess-live-metrics", task: "增加二级缓存命中率统计与告警阈值", status: "working", ended: false, created_at: iso(20) },
+      { name: "cache-eviction-old", label: "排查缓存淘汰策略回归", task: "验证 LRU 淘汰在高峰流量下的缓存命中表现", status: "done", ended: true, kind: "codex", session: "sess-1", created_at: iso(120), ended_at: iso(90) },
+      { name: "cache-warmup-cli", label: "编写缓存预热命令行工具", task: "实现离线缓存预热脚本并补充单元测试", status: "done", ended: true, kind: "claude", created_at: iso(180), ended_at: iso(150) },
+    ],
+    pending: [],
+    pinned: [],
+    router: { status: "idle" },
+  });
+  T.setHist([
+    { id: "h-router-1", name: "collie", title: "Collie · 交接前的会话", kind: "claude", session: "sess-router", cwd: "/repo", ended: iso(5) },
+    { id: "h-collie-1", name: "cache-eviction-old", created_by: "collie", kind: "codex", session: "sess-1", cwd: "/repo/cache", ended: iso(90) },
+    { id: "h-older-same-name", name: "cache-eviction-old", title: "旧版缓存淘汰复盘", created_by: "collie", kind: "codex", session: "sess-old-run", cwd: "/repo/cache", ended: iso(110) },
+    { id: "h-reused-live", name: "cache-hotfix", label: "上周热点锁排查", created_by: "collie", kind: "codex", session: "sess-old-hotfix", cwd: "/repo/api", ended: iso(60 * 20) },
+    { id: "h-ancient-worker", name: "db-migrate", label: "数据库分库迁移", created_by: "collie", kind: "claude", model: "opus", effort: "high", session: "sess-ancient", cwd: "/repo/db", ended: iso(60 * 48) },
+    { id: "h-user-1", name: "notes-1", title: "整理前端性能优化笔记", kind: "claude", cwd: "/repo/web", ended: iso(15) },
+  ]);
+  T.renderSide();
+
+  // Resting sidebar Strays must remain completely unchanged and exclude all archived Collie workers
+  const restAfterArch = getEl("#recent-list").innerHTML;
+  assert.ok(!restAfterArch.includes("数据库分库迁移"), "resting sidebar must not show >12h archived Collie workers");
+  assert.ok(!restAfterArch.includes("旧版缓存淘汰复盘"), "resting sidebar must not show earlier reused-name Collie runs");
+  assert.ok(!restAfterArch.includes("上周热点锁排查"), "resting sidebar must not show archived runs of live workers");
+  assert.ok(restAfterArch.includes("整理前端性能优化笔记"), "resting sidebar keeps user Stray history intact");
+
+  // archiveForWorker matches exact session key rather than earlier same-name run
+  assert.equal(
+    T.archiveForWorker({ name: "cache-eviction-old", kind: "codex", session: "sess-1", created_at: iso(120) })?.id,
+    "h-collie-1",
+    "archiveForWorker matches exact session key even when earlier same-name archive exists",
+  );
+  assert.equal(
+    T.archiveForWorker({ name: "cache-eviction-old", kind: "codex", session: "sess-unarchived", created_at: iso(120) }),
+    null,
+    "archiveForWorker must not bind mismatched session to an older same-name archive",
+  );
+
+  // Empty-query Cmd+K surfaces archived/completed Collie workers (top 3 + expand toggle), excluding router & Strays
+  sInp.value = "";
+  getEl("#super-search-btn").dispatch("click", { button: 0 });
+  assert.equal(getEl("#super-search-panel").hidden, false, "empty Cmd+K opens panel when archived workers exist");
+  const emptyArchHtml = ssList.innerHTML;
+  assert.ok(emptyArchHtml.includes("已归档任务"), "empty Cmd+K renders Archived tasks group heading");
+  assert.ok(emptyArchHtml.includes('data-act="ss-tasks-toggle"'), "empty Cmd+K caps archived workers to 3 with expand toggle");
+  assert.equal((emptyArchHtml.match(/class="ss-item"/g) || []).length, 3, "empty Cmd+K shows 3 archived tasks by default");
+  assert.ok(emptyArchHtml.includes("旧版缓存淘汰复盘"), "empty Cmd+K includes earlier same-name archived run");
+  assert.ok(emptyArchHtml.includes("ss-state-txt is-archived"), "archive-only run displays distinct Archived pill");
+  assert.ok(!emptyArchHtml.includes("交接前的会话"), "empty Cmd+K never includes router handover archive");
+  assert.ok(!emptyArchHtml.includes("整理前端性能优化笔记"), "empty Cmd+K excludes non-Collie Stray history");
+
+  // Expand empty-query Cmd+K to reveal all 5 ended/archived Collie workers (2 ended-worker + 3 archived-worker)
+  ssList.dispatch("click", { target: toggleBtn, button: 0 });
+  assert.equal(T.getSearchFlat().length, 5, "expanded empty Cmd+K shows all 5 ended/archived Collie workers");
+  assert.ok(ssList.innerHTML.includes("数据库分库迁移"), "expanded empty Cmd+K reveals >12h archive-only worker");
+  assert.ok(ssList.innerHTML.includes("上周热点锁排查"), "expanded empty Cmd+K reveals earlier archived run of currently live worker");
+
+  // Selecting an earlier archived run of a LIVE worker opens read-only drawer isolated from live pane & without leaving #/collie
+  const reusedLiveIdx = T.getSearchFlat().findIndex((x) => x.task?.action?.histId === "h-reused-live");
+  assert.ok(reusedLiveIdx >= 0, "earlier archived run of live worker present in Cmd+K list");
+  const reusedTaskEl = {
+    dataset: { taskIdx: String(reusedLiveIdx) },
+    closest: (sel) => (sel === ".ss-item[data-task-idx]" ? reusedTaskEl : null),
+  };
+  ssList.dispatch("click", { target: reusedTaskEl, button: 0 });
+  assert.equal(T.getView(), "collie", "opening archived worker stays in main Collie chat view");
+  assert.equal(ctx.location.hash, "#/collie", "opening archived worker never navigates to #/h/...");
+  assert.equal(T.getActiveWorker().key, "h:h-reused-live", "archive-only run gets distinct h:<id> drawer key");
+  assert.equal(T.getActiveWorker().histId, "h-reused-live", "drawer pins to exact archived histId");
+  assert.equal(T.getActiveWorker().paneId, "", "archived run of reused name must NOT hijack live pane");
+  assert.equal(T.getActiveWorker().archiveOnly, true, "drawer opens in archiveOnly read-only mode");
+  assert.equal(getEl("#wd-mp-popout").hidden, true, "archive-only drawer hides #/h/... popout that would expose resume controls");
+  assert.equal(getEl("#wd-interject-btn").hidden, true, "archive-only drawer stays strictly read-only");
+  assert.equal(getEl("#wd-composer").hidden, true, "archive-only drawer keeps composer hidden");
+
+  // Searching with status prefix 已归档 / keyword 分库 finds >12h archive-only worker and opens via Enter
+  T.closeWorkerDrawer({ immediate: true });
+  getEl("#super-search-btn").dispatch("click", { button: 0 });
+  sInp.value = "已归档 分库";
+  sInp.dispatch("input", {});
+  assert.equal(T.getSearchFlat().length, 1, "已归档 prefix + keyword finds >12h archived worker");
+  assert.ok(ssList.innerHTML.includes("数据库<mark>分库</mark>迁移"), "highlights keyword without highlighting status prefix");
+  assert.ok(!ssList.innerHTML.includes("<mark>已归档</mark>"), "status prefix not highlighted");
+  sInp.dispatch("keydown", { key: "Enter" });
+  assert.equal(T.getView(), "collie", "Enter on >12h archive-only worker keeps main chat view");
+  assert.equal(ctx.location.hash, "#/collie", "Enter on >12h archive-only worker never navigates to #/h/...");
+  assert.equal(T.getActiveWorker().key, "h:h-ancient-worker", "Enter opens >12h archived worker in read-only drawer");
+  assert.equal(T.getActiveWorker().archiveOnly, true);
+
+  // Recent inline search also surfaces >12h archived Collie worker and opens read-only drawer without #/h/...
+  T.closeWorkerDrawer({ immediate: true });
+  getEl("#recent-find-btn").dispatch("click", { button: 0 });
+  rInp.value = "分库";
+  rInp.dispatch("input", {});
+  const rfArchHtml = getEl("#recent-list").innerHTML;
+  assert.ok(rfArchHtml.includes("数据库<mark>分库</mark>迁移"), "inline filter finds >12h archived Collie worker");
+  assert.ok(rfArchHtml.includes('data-archive-only="1"'), "inline filter marks archive-only Collie row");
+  assert.ok(rfArchHtml.includes('href="#/collie"'), "inline filter does not link archive-only Collie row to #/h/...");
+  const archClickItem = {
+    dataset: { sideWorker: "db-migrate", paneId: "", histId: "h-ancient-worker", archiveOnly: "1" },
+    closest: (sel) => (sel === "a.item[data-side-worker]" ? archClickItem : null),
+  };
+  getEl("#recent-list").dispatch("click", { target: archClickItem, button: 0 });
+  assert.equal(T.getActiveWorker().key, "h:h-ancient-worker", "clicking inline filtered archived worker opens read-only drawer");
+  assert.equal(T.getActiveWorker().archiveOnly, true);
+  assert.equal(ctx.location.hash, "#/collie", "clicking inline filtered archived worker never navigates to #/h/...");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 `
 
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, root, script); err != nil {
 		t.Fatalf("sidebar task search contract VM test failed: %v\n%s", err, string(out))
 	}
 }

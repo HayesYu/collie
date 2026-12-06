@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,12 +43,12 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 		css := read(filepath.Join(prefix, "app.css"))
 		app := read(filepath.Join(prefix, "app.js"))
 
-		// 1. HTML shell: lightweight #auto-tabs directly under #v-auto with 3 pure tabs (memory · timers · integrations).
+		// 1. HTML shell: lightweight #auto-tabs directly under #v-auto with 4 tabs (memory · timers · inbox · integrations).
 		contains(html, `<div class="tabs" id="auto-tabs">`, prefix+" keeps lightweight #auto-tabs directly under #v-auto")
-		for _, tab := range []string{"memory", "timers", "integrations"} {
+		for _, tab := range []string{"memory", "timers", "inbox", "integrations"} {
 			contains(html, `role="tab" data-tab="`+tab+`"`, prefix+" tab "+tab+" carries role=tab")
 		}
-		for _, removedTab := range []string{"inbox", "settings"} {
+		for _, removedTab := range []string{"settings"} {
 			notContains(html, `role="tab" data-tab="`+removedTab+`"`, prefix+" automation tabs must omit "+removedTab)
 		}
 		notContains(html, `<div class="auto-tabs-bar">`, prefix+" must not wrap #auto-tabs in removed .auto-tabs-bar")
@@ -60,6 +59,7 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 		for _, needle := range []string{
 			"#v-auto .d-head { min-height: 52px; flex: none; }",
 			"#v-auto .d-head .d-name { font-size: 13.5px; font-weight: 500; }",
+			".tabs button { flex: none; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; color: var(--fg-2); font-size: 13px; white-space: nowrap; }",
 			".tabs button.on { background: var(--bg-3); color: var(--fg); font-weight: 500; }",
 			"calc((100% - 820px) / 2)",
 			".card { border: 1px solid var(--line); border-radius: 14px; background: var(--bg);",
@@ -118,10 +118,7 @@ func TestAuto5TabsV3StaticContracts(t *testing.T) {
 // select helpers and syncAutoTabsUI from web/app.js inside a Node VM sandbox.
 func TestAuto5TabsV3SelectorBehaviorJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const path = require("node:path");
@@ -278,8 +275,7 @@ for (const b of tabBtns) {
   assert.equal(b.tabIndex, isInt ? 0 : -1);
 }
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeScript(t, jsTest, root); err != nil {
 		t.Fatalf("selector behavior contract failed: %v\n%s", err, string(out))
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -412,10 +411,7 @@ func TestAutoIntegrationsDecoupledRenderAndDemoSync(t *testing.T) {
 	}
 
 	// 2) Behavioral Node VM contracts against the real assembled web/app.js.
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
@@ -505,6 +501,8 @@ function makeHarness({ initialHash = "#/auto", initialAutoTab = "integrations", 
       focus() {}, blur() {}, click() {}, scrollIntoView() {},
       getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, right: 1000, height: 600, width: 1000 }),
     };
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
   function getEl(sel) {
@@ -731,9 +729,7 @@ function makeHarness({ initialHash = "#/auto", initialAutoTab = "integrations", 
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("node decoupled integrations contract failed: %v\n%s", err, string(out))
 	}

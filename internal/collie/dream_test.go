@@ -389,7 +389,7 @@ func TestRecoverActiveDreamClosesOrphanWorkspaceOnHubRestart(t *testing.T) {
 
 	herdr := newHerdr(sockPath, "hub", dir)
 	srv := &Server{herdr: herdr, home: dir}
-	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}, activeDreamPending: true}
+	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}, dreamHandover: dreamHandover{activeDreamPending: true}}
 	srv.sup = sp
 
 	startedAt := time.Now().Add(-10 * time.Minute)
@@ -650,15 +650,17 @@ func newFakeHerdrSuper(t *testing.T, handler func(method string, params map[stri
 	herdr := newHerdr(sock, "hub", dir)
 	srv := &Server{herdr: herdr, home: dir}
 	sp := &Super{
-		s:           srv,
-		db:          db,
-		dir:         dir,
-		bin:         "collie",
-		st:          st,
-		subs:        map[chan struct{}]bool{},
-		lastScreen:  map[string]screenMark{},
-		transcripts: map[string]*transcript{},
-		noAgent:     map[string]time.Time{},
+		s:    srv,
+		db:   db,
+		dir:  dir,
+		bin:  "collie",
+		st:   st,
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastScreen:  map[string]screenMark{},
+			transcripts: map[string]*transcript{},
+			noAgent:     map[string]time.Time{},
+		},
 	}
 	srv.sup = sp
 	return sp, herdr

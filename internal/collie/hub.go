@@ -927,10 +927,14 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auths.save()
+	resp := map[string]any{"ok": true, "id": d.ID, "token": token}
 	if d.Kind == "browser" && !body.WantToken {
 		s.setTokenCookie(w, r, token)
+		if redir := s.resolveDefaultWebPluginRedirect(r.Context()); redir != "" {
+			resp["redirect"] = redir
+		}
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "id": d.ID, "token": token})
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) setTokenCookie(w http.ResponseWriter, r *http.Request, token string) {

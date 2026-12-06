@@ -17,9 +17,15 @@
 .chp-warn .c-ring-track { fill: none; stroke: var(--line-2); stroke-width: 2; }
 .chp-warn .c-ring-fill { fill: none; stroke: var(--attn); stroke-width: 2; stroke-linecap: round; transition: stroke-dashoffset .3s var(--ease-out-expo); }
 .chp-sub { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; min-height: 15px; font-size: 11.5px; font-weight: 450; color: var(--fg-3); transition: color .14s ease-out; }
+.chp-eng { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; flex: none; opacity: .52; transition: opacity .14s ease-out; }
+.chp-eng[hidden] { display: none; }
+.chp-eng svg { width: 12px; height: 12px; display: block; }
 #collie-head-model { min-width: 0; }
+.chp-effort { flex: none; white-space: nowrap; font-weight: 400; color: var(--fg-3); opacity: .76; }
+.chp-effort[hidden] { display: none; }
 #collie-head-btn .hdr-chev { flex: none; width: 10.5px; height: 10.5px; color: var(--fg-3); opacity: .72; transition: transform .18s var(--ease-out-expo), opacity .14s ease-out, color .14s ease-out; }
 #collie-head-btn:hover .chp-sub, #collie-head-btn[aria-expanded="true"] .chp-sub { color: var(--fg-2); }
+#collie-head-btn:hover .chp-eng, #collie-head-btn[aria-expanded="true"] .chp-eng { opacity: .8; }
 #collie-head-btn:hover .hdr-chev, #collie-head-btn[aria-expanded="true"] .hdr-chev { opacity: 1; color: var(--fg-2); }
 #collie-head-btn[aria-expanded="true"] .hdr-chev { transform: rotate(180deg); }
 @container collie-top (inline-size <= 430px) {
@@ -30,7 +36,7 @@
   .chp-sub { font-size: 11px; min-height: 14px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #collie-head-btn, .chp-sub, #collie-head-btn .hdr-chev, .chp-warn .c-ring-fill { transition: none; }
+  #collie-head-btn, .chp-sub, .chp-eng, #collie-head-btn .hdr-chev, .chp-warn .c-ring-fill { transition: none; }
   #collie-head-btn:active { scale: none; }
 }
 @media (forced-colors: active) {
@@ -41,7 +47,7 @@
 .chp-pop {
   box-sizing: border-box;
   width: min(336px, calc(100vw - 24px));
-  max-height: min(460px, calc(var(--vh, 100dvh) - 32px));
+  max-height: min(540px, calc(var(--vh, 100dvh) - 32px));
   padding: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -59,7 +65,7 @@
   display: flex;
   flex-direction: column;
 }
-.chp-pop.chp-fallback-open { display: block; z-index: 90; }
+.chp-pop.chp-fallback-open { display: block; z-index: var(--z-header-pop); }
 
 @media (prefers-reduced-motion: no-preference) {
   @keyframes chp-pop-in {
@@ -88,14 +94,14 @@
     position: fixed;
     inset: auto;
     margin: 0;
-    z-index: 90;
+    z-index: var(--z-header-pop);
   }
 }
 .chp-pop.is-js-pos {
   position: fixed;
   inset: auto;
   margin: 0;
-  z-index: 90;
+  z-index: var(--z-header-pop);
   position-area: none;
   position-anchor: auto;
 }
@@ -162,17 +168,26 @@
 .chp-pop .pop-sec { padding: 10px; }
 .chp-pop .pop-sec + .pop-sec { border-top: 1px solid var(--line); }
 .chp-pop .pop-sec-models {
+  --chp-list-min: 46px;
+  --chp-extra-min: 0px;
+  --chp-state-min: 0px;
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: calc(44px + var(--chp-list-min) + var(--chp-extra-min) + var(--chp-state-min));
   display: flex;
   flex-direction: column;
 }
+.chp-pop .pop-sec-models:has(.model-opt:nth-child(2)) { --chp-list-min: 92px; }
+.chp-pop .pop-sec-models:has(.model-opt:nth-child(3)) { --chp-list-min: 116px; }
+.chp-pop .pop-sec-models:has(.chp-fallback-bar) { --chp-extra-min: 46px; }
+.chp-pop .pop-sec-models:has(.chp-eng-confirm) { --chp-extra-min: 118px; }
+.chp-pop .pop-sec-models:has(.model-list-state) { --chp-state-min: 30px; }
 .chp-pop .pop-sec-ctx { flex: none; }
 .chp-pop .pop-sec-label {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  flex: none;
   padding: 0 6px 6px;
   font-size: 11px;
   font-weight: 550;
@@ -278,6 +293,44 @@
   outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent);
   outline-offset: 2px;
 }
+
+/* ── Thinking effort segmented picker ───────────────────────────────── */
+.chp-pop .pop-sec-effort {
+  flex: none;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.chp-pop .eff-seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 0 6px;
+}
+.chp-pop .eff-opt {
+  flex: 1 1 auto;
+  min-width: 42px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-3);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .12s ease, color .12s ease, transform .08s ease, opacity .12s ease;
+}
+.chp-pop .eff-opt:hover { color: var(--fg); background: var(--bg-2); }
+.chp-pop .eff-opt:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg) 32%, transparent);
+  outline-offset: -1px;
+}
+.chp-pop .eff-opt:active { transform: scale(.97); }
+.chp-pop .eff-opt[aria-pressed="true"] { background: var(--bg-2); color: var(--fg); }
+.chp-pop .eff-opt.is-saving { opacity: .6; cursor: progress; }
 
 /* ── Context meter + handover action ────────────────────────────────── */
 .chp-pop .ctx-box { padding: 2px 6px 4px; }
@@ -388,7 +441,7 @@
 
 /* Phone: keep the pop within the viewport and give the action full width. */
 @media (max-width: 430px) {
-  .chp-pop { width: calc(100vw - 24px); max-height: min(440px, calc(var(--vh, 100dvh) - 24px)); }
+  .chp-pop { width: calc(100vw - 24px); max-height: min(520px, calc(var(--vh, 100dvh) - 24px)); }
 }
 
 /* Monochrome opacity-only thinking pulse for the header dot (avoids iPadOS
@@ -1339,7 +1392,42 @@ html.is-bg .side.is-plan-a .nav-auto-slim .auto-meta.is-queued::before {
   background: var(--bg);
   box-shadow: 0 0 0 1px var(--attn-line);
 }
+.side.is-plan-a .item.is-error {
+  position: relative;
+  background: var(--danger-soft);
+  border-radius: 10px;
+  padding-left: 12px;
+}
+.side.is-plan-a .item.is-error::before {
+  content: "";
+  position: absolute; left: 3px; top: 9px; bottom: 9px;
+  width: 2.5px; border-radius: 999px;
+  background: var(--danger);
+}
+.side.is-plan-a .item.is-error:hover {
+  background: color-mix(in oklab, var(--danger) 12%, var(--bg-2));
+}
+.side.is-plan-a .item.is-error.active {
+  background: var(--bg);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--danger) 42%, var(--line));
+}
+@media (max-width: 760px) {
+  .side.is-plan-a .item.is-blocked.active {
+    background: var(--bg-2);
+    box-shadow: 0 0 0 1px var(--attn-line);
+  }
+  .side.is-plan-a .item.is-error.active {
+    background: var(--bg-2);
+    box-shadow: 0 0 0 1px color-mix(in oklab, var(--danger) 42%, var(--line));
+  }
+}
+@media (forced-colors: active) {
+  .side.is-plan-a .item.is-blocked::before,
+  .side.is-plan-a .item.is-error::before { background: CanvasText; }
+  .side.is-plan-a .item.is-error.active { outline: 1px solid Highlight; }
+}
 .side.is-plan-a .sub-attn { color: var(--attn); font-weight: 500; }
+.side.is-plan-a .sub-danger { color: var(--danger); font-weight: 500; }
 .side.is-plan-a .sub-todo-ratio { font-variant-numeric: tabular-nums; font-weight: 500; color: var(--fg-2); }
 
 /* 刚完工未读: bold name + solid dot with faint halo + cue */
@@ -1480,6 +1568,25 @@ html.is-bg .side.is-plan-a .nav-auto-slim .auto-meta.is-queued::before {
   white-space: nowrap; user-select: none;
 }
 .side.is-plan-a #recent-list .item { padding-block: 7px; }
+.side.is-plan-a #recent-list .item.is-error {
+  background: transparent;
+  padding-left: 10px;
+}
+.side.is-plan-a #recent-list .item.is-error::before { display: none; }
+.side.is-plan-a #recent-list .item.is-error:hover { background: var(--bg-3); }
+.side.is-plan-a #recent-list .item.is-error.active {
+  background: var(--bg);
+  box-shadow: 0 0 0 1px var(--line), var(--shadow-sm);
+}
+.side.is-plan-a #recent-list .item.is-error .item-st-badge.is-error {
+  color: var(--fg-3);
+  background: var(--bg-2);
+  border-color: var(--line);
+}
+.side.is-plan-a #recent-list .item.is-error .sub-danger {
+  color: var(--fg-3);
+  font-weight: 400;
+}
 .side.is-plan-a #recent-list .name { font-size: 13px; color: var(--fg-2); }
 .side.is-plan-a #recent-list .sub { font-size: 11.5px; }
 .side.is-plan-a #recent-list .glyph svg { width: 14px; height: 14px; }
@@ -1516,6 +1623,7 @@ html.is-bg .side.is-plan-a .nav-auto-slim .auto-meta.is-queued::before {
 }
 @media (max-width: 760px) {
   .side.is-plan-a #recent-list .item { padding-block: 9px; }
+  .side.is-plan-a #recent-list .item.is-error.active { background: var(--bg-2); }
   .side.is-plan-a .recent-head { padding: 0 4px 0 10px; }
 }
 

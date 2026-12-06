@@ -697,11 +697,92 @@
 
   const TIMERS_ENDED_PAGE = 40;
   let timersEndedLoading = false;
+  let activeRenderRoutineRuns = null;
+  const TIMER_RUN_STATUS_ZH = {
+    running: "运行中",
+    replied: "已汇报",
+    dispatched: "已派单",
+    silent: "静默",
+    skipped: "跳过",
+    failed: "失败",
+  };
+  function timerRunStatusLabel(st) {
+    const k = String(st || "").trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(TIMER_RUN_STATUS_ZH, k)
+      ? tx("timer.runSt." + k, TIMER_RUN_STATUS_ZH[k])
+      : (k || tx("timer.runSt.silent", "静默"));
+  }
+  function formatTimerRunClock(iso) {
+    const d = iso ? new Date(iso) : null;
+    if (!d || isNaN(d.getTime())) return "";
+    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay ? hm : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
+  }
+  function renderTimerRunsHTML(runs, key) {
+    if (!Array.isArray(runs) || runs.length === 0) return "";
+    const shown = runs.slice(0, 10);
+    const latest = shown[0] || {};
+    const latestSt = String(latest.status || "silent").trim().toLowerCase();
+    const latestTime = formatTimerRunClock(latest.fired_at || latest.ended_at);
+    const latestStLbl = timerRunStatusLabel(latestSt);
+    const lastLabel = latestTime
+      ? tx("timer.runLast", "上次 {time} · {status}", { time: latestTime, status: latestStLbl })
+      : latestStLbl;
+    const isOpen = !!key && timerRunsOpen.has(key);
+    const itemsHTML = shown.map((run) => {
+      const st = String(run?.status || "silent").trim().toLowerCase();
+      const stLbl = timerRunStatusLabel(st);
+      const tm = formatTimerRunClock(run?.fired_at || run?.ended_at);
+      const entryId = String(run?.entry_id || "").trim();
+      const worker = String(run?.worker || "").trim();
+      const sumRaw = String(run?.summary || "").replace(/\s+/g, " ").trim();
+      const sumText = sumRaw || (st === "dispatched" && worker ? worker : "");
+      let linkHTML = "";
+      if (entryId) {
+        linkHTML = `<button type="button" class="tm-run-link" data-tm-jump-entry="${esc(entryId)}">${esc(tx("timer.runViewReply", "查看回复 ↗"))}</button>`;
+      } else if (worker && st !== "silent" && st !== "skipped" && st !== "failed") {
+        linkHTML = `<button type="button" class="tm-run-link" data-tm-open-worker="${esc(worker)}">${esc(tx("timer.runViewWorker", "看任务 ↗"))}</button>`;
+      }
+      return `<li class="tm-run-item">
+        <span class="tm-run-dot is-${esc(st)}" aria-hidden="true"></span>
+        <time class="tm-run-time"${run?.fired_at ? ` datetime="${esc(run.fired_at)}"` : ""}>${esc(tm)}</time>
+        <span class="tm-run-st is-${esc(st)}">${esc(stLbl)}</span>${sumText ? `
+        <span class="tm-run-sum" title="${esc(sumText)}">${esc(sumText)}</span>` : ""}${linkHTML ? `
+        ${linkHTML}` : ""}
+      </li>`;
+    }).join("");
+    return `<details class="tm-runs" data-tm-runs-key="${esc(key)}"${isOpen ? " open" : ""}>
+      <summary class="tm-runs-sum">
+        <span class="tm-run-dot is-${esc(latestSt)}" aria-hidden="true"></span>
+        <span class="tm-runs-last">${esc(lastLabel)}</span>
+        <span class="tm-runs-recent">${esc(tx("timer.runsRecent", "近 {n} 次", { n: shown.length }))}<span class="tm-runs-chev" aria-hidden="true"></span></span>
+      </summary>
+      <ul class="tm-runs-list">${itemsHTML}</ul>
+    </details>`;
+  }
+  function openEntryFromAnywhere(entryId) {
+    const eid = String(entryId || "").trim();
+    if (!eid) return;
+    if (view === "collie") {
+      jumpToEntry(eid);
+      return;
+    }
+    pendingJumpEntry = eid;
+    if (location.hash === "#/collie") {
+      route();
+    } else {
+      location.hash = "#/collie";
+      if (view !== "collie") route();
+    }
+  }
   function renderTimerRowHTML(t) {
     const meta = [
       t.enabled ? tx("timer.nextRun", "下次 {time}", { time: when(t.next_run) }) : t.last_run ? tx("timer.lastRun", "上次 {time}", { time: when(t.last_run) }) : tx("st.ended", "已结束"),
       t.owner ? (t.owner === "you" ? tx("timer.ownerYou", "你设的") : tx("timer.ownerOther", "{owner} 设的", { owner: t.owner })) : "",
     ].filter(Boolean);
+    const runsHTML = renderTimerRunsHTML(t.runs, "timer:" + t.id);
     return `<li class="tm-row${t.enabled ? "" : " is-ended"}">
       <div class="tm-row-head">
         <span class="sdot ${t.enabled ? "connected" : "disabled"}" aria-hidden="true"></span>
@@ -712,7 +793,7 @@
         </button>
       </div>
       <div class="tm-row-meta">${meta.map((m) => `<span>${esc(m)}</span>`).join('<span class="tm-sep" aria-hidden="true">·</span>')}</div>
-      <div class="tm-row-text">${esc(t.text)}</div>
+      <div class="tm-row-text">${esc(t.text)}</div>${runsHTML ? `\n      ${runsHTML}` : ""}
     </li>`;
   }
   function timersHTML(ts = [], opts = {}) {
@@ -735,7 +816,16 @@
     const endedHasMore = opts.endedHasMore || endedTotal > endedList.length;
     const hasCustomTimers = active.length > 0;
     const recOpen = typeof opts.recommendedOpen === "boolean" ? opts.recommendedOpen : recommendedFoldOpen;
-    const recSection = recommendedRoutinesHTML(opts.routines, { collapsible: hasCustomTimers, open: recOpen });
+    const prevRenderRoutineRuns = activeRenderRoutineRuns;
+    activeRenderRoutineRuns = (opts.routineRuns && typeof opts.routineRuns === "object")
+      ? opts.routineRuns
+      : (opts.routine_runs && typeof opts.routine_runs === "object" ? opts.routine_runs : null);
+    let recSection = "";
+    try {
+      recSection = recommendedRoutinesHTML(opts.routines, { collapsible: hasCustomTimers, open: recOpen });
+    } finally {
+      activeRenderRoutineRuns = prevRenderRoutineRuns;
+    }
     const customSection = `<h4 class="tm-custom-title">${esc(tx("auto.timersCustomTitle", "自定义定时"))}</h4>
       <div class="tm-bar">
         <span class="tm-bar-stat">${esc(active.length ? tx("timer.activeStat", "启用中 · {n}", { n: active.length }) : tx("timer.barTitle", "定时任务"))}</span>
@@ -1016,8 +1106,15 @@
       ? PROACTIVE_INTERVAL_HOURS
       : [...PROACTIVE_INTERVAL_HOURS, pc.interval_hours].sort((a, b) => a - b);
     const intervalOpts = intervalChoices.map((h) => `<option value="${h}"${pc.interval_hours === h ? " selected" : ""}>${esc(tx("set.proactiveEveryHours", "每 {n} 小时", { n: h }))}</option>`).join("");
+    const routineRunsMap = (opts.routineRuns && typeof opts.routineRuns === "object")
+      ? opts.routineRuns
+      : (opts.routine_runs && typeof opts.routine_runs === "object" ? opts.routine_runs : activeRenderRoutineRuns);
+    const mbRuns = renderTimerRunsHTML(routineRunsMap?.morning_brief, "routine:morning_brief");
+    const wrRuns = renderTimerRunsHTML(routineRunsMap?.weekly_review, "routine:weekly_review");
+    const sfRuns = renderTimerRunsHTML(routineRunsMap?.stale_follow, "routine:stale_follow");
+    const pcRuns = renderTimerRunsHTML(routineRunsMap?.proactive_checkin, "routine:proactive_checkin");
     const rowsHTML = `<div class="set-routines" aria-label="${esc(tx("set.routinesAria", "官方定时"))}">
-        <div class="set-routine-row${mb.enabled ? " is-on" : ""}">
+        <div class="set-routine-row${mb.enabled ? " is-on" : ""}${mbRuns ? " has-runs" : ""}">
           <div class="set-routine-copy">
             <label class="set-routine-title" for="routine-morning-enabled">${esc(tx("set.morningTitle", "每日晨报"))}</label>
             <small id="routine-morning-desc">${esc(tx("set.morningDesc", "大主线进度 + 近 24h 完工、在跑、待拍板与今日节点，无事零打扰"))}</small>
@@ -1025,9 +1122,9 @@
           <div class="set-routine-ctls">
             <input type="time" class="set-routine-time" name="morning_brief_at" value="${esc(mb.at)}" aria-label="${esc(tx("set.morningTimeAria", "每日晨报时间"))}" aria-describedby="routine-morning-desc">
             <input type="checkbox" switch class="set-switch" id="routine-morning-enabled" name="morning_brief_enabled" aria-describedby="routine-morning-desc"${mb.enabled ? " checked" : ""}>
-          </div>
+          </div>${mbRuns ? `\n          ${mbRuns}` : ""}
         </div>
-        <div class="set-routine-row${wr.enabled ? " is-on" : ""}">
+        <div class="set-routine-row${wr.enabled ? " is-on" : ""}${wrRuns ? " has-runs" : ""}">
           <div class="set-routine-copy">
             <label class="set-routine-title" for="routine-weekly-enabled">${esc(tx("set.weeklyTitle", "每周复盘"))}</label>
             <small id="routine-weekly-desc">${esc(tx("set.weeklyDesc", "汇总本周主线跃迁、超一周搁置债与下周主攻；与晨报同点自动合并为一条"))}</small>
@@ -1036,9 +1133,9 @@
             <select class="set-routine-day" name="weekly_review_day" data-pick="compact" data-title="${esc(tx("set.weeklyDayTitle", "每周复盘日期"))}" aria-label="${esc(tx("set.weeklyDayAria", "每周复盘星期"))}">${dayOpts}</select>
             <input type="time" class="set-routine-time" name="weekly_review_at" value="${esc(wr.at)}" aria-label="${esc(tx("set.weeklyTimeAria", "每周复盘时间"))}" aria-describedby="routine-weekly-desc">
             <input type="checkbox" switch class="set-switch" id="routine-weekly-enabled" name="weekly_review_enabled" aria-describedby="routine-weekly-desc"${wr.enabled ? " checked" : ""}>
-          </div>
+          </div>${wrRuns ? `\n          ${wrRuns}` : ""}
         </div>
-        <div class="set-routine-row${sf.enabled ? " is-on" : ""}">
+        <div class="set-routine-row${sf.enabled ? " is-on" : ""}${sfRuns ? " has-runs" : ""}">
           <div class="set-routine-copy">
             <label class="set-routine-title" for="routine-stale-enabled">${esc(tx("set.staleTitle", "滞留事项轻提醒"))}</label>
             <small id="routine-stale-desc">${esc(tx("set.staleDesc", "工作日检查超 24h 待拍板或超 48h 未推进任务，无滞留静默跳过"))}</small>
@@ -1047,7 +1144,7 @@
             <span class="set-routine-cadence" aria-hidden="true">${esc(tx("timer.modeWeekdays", "工作日"))}</span>
             <input type="time" class="set-routine-time" name="stale_follow_at" value="${esc(sf.at)}" aria-label="${esc(tx("set.staleTimeAria", "滞留事项轻提醒时间"))}" aria-describedby="routine-stale-desc">
             <input type="checkbox" switch class="set-switch" id="routine-stale-enabled" name="stale_follow_enabled" aria-describedby="routine-stale-desc"${sf.enabled ? " checked" : ""}>
-          </div>
+          </div>${sfRuns ? `\n          ${sfRuns}` : ""}
         </div>
         <div class="set-routine-row${pc.enabled ? " is-on" : ""} set-routine-proactive">
           <div class="set-routine-main">
@@ -1078,7 +1175,7 @@
                 <textarea class="set-routine-prompt" name="proactive_checkin_prompt" rows="3" placeholder="${esc(tx("set.proactivePromptPh", "留空使用官方默认：对照 memory/okr.md 与 memory/tasks/ 检查就绪或闲置项，并结合近期进展提炼 1–2 条高价值建议；零新增严格静默。"))}" aria-label="${esc(tx("set.proactivePromptAria", "主动参谋自定义巡盘文案"))}">${esc(pc.prompt || "")}</textarea>
               </label>
             </div>
-          </details>
+          </details>${pcRuns ? `\n          ${pcRuns}` : ""}
         </div>
       </div>`;
     if (opts.collapsible) {
@@ -1144,10 +1241,14 @@
     }
     const list = [...(info.models || [])];
     if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
-    const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
+    const dispOf = (m) => friendlyCatalogModelName(m) || m.id;
+    const sub = (m, disp) => [disp && disp !== m.id ? m.id : "", m.note && m.note !== m.id && !(disp && m.note.startsWith(disp)) ? m.note : ""].filter(Boolean).join(" · ");
     const defName = defaultModelName(info);
     modelSel.innerHTML = `<option value="" data-sub="${esc(defName ? tx("collie.nowModel", "现在是 {name}", { name: defName }) : tx("collie.agentOwnSetting", "用 agent 自己的设置"))}">${esc(tx("common.default", "默认"))}</option>`
-      + list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(sub(m))}" ${m.id === want ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("")
+      + list.map((m) => {
+        const disp = dispOf(m);
+        return `<option value="${esc(m.id)}" data-sub="${esc(sub(m, disp))}" ${m.id === want ? "selected" : ""}>${esc(disp)}</option>`;
+      }).join("")
       + `<option value="__custom" data-sub="${esc(tx("set.otherModelSub", "输入列表里没有的模型名"))}">${esc(tx("set.otherModel", "其他…"))}</option>`;
     modelSel.value = want || "";
     delete modelSel.dataset.value;
@@ -1222,7 +1323,8 @@
     if (!k) return tx("set.routerFallbackOff", "不自动切换（问我再切）");
     const eng = routerFallbackEngineLabel(k);
     const m = String(model || "").trim();
-    return m ? `${eng} · ${m}` : `${eng} · ${tx("set.routerFallbackDefaultModel", "默认模型")}`;
+    const dispM = m ? (typeof friendlyModelDisplay === "function" ? friendlyModelDisplay(m, { kind: k, keepEffortInName: true }).name || m : m) : "";
+    return dispM ? `${eng} · ${dispM}` : `${eng} · ${tx("set.routerFallbackDefaultModel", "默认模型")}`;
   }
   async function fillRouterFallback(form) {
     const fbSel = form && form.router_fallback;
@@ -1279,8 +1381,8 @@
       const val = encodeRouterFallback(curKind, mid);
       if (seenVals.has(val)) continue;
       seenVals.add(val);
-      const disp = (m.label && m.label !== mid) ? m.label : mid;
-      const sub = m.label && m.label !== mid ? mid : "";
+      const disp = friendlyCatalogModelName(m) || mid;
+      const sub = disp && disp !== mid ? mid : "";
       sameOpts.push(`<option value="${esc(val)}" data-glyph="${esc(curGlyph)}"${sub ? ` data-sub="${esc(sub)}"` : ""} ${want === val ? "selected" : ""}>${esc(curEngLabel)} · ${esc(disp)}</option>`);
       if (sameOpts.length >= 6) break;
     }
@@ -1585,6 +1687,7 @@
         notify_webhook: String(base.notify_webhook || ""),
         always_notify: !!base.always_notify,
         notify_level: form.notify_level ? form.notify_level.value : (base.notify_level || "quiet"),
+        default_web_plugin: form.default_web_plugin ? form.default_web_plugin.value : (base.default_web_plugin || ""),
         paused: form.paused ? form.paused.checked : !!base.paused,
         ask_permissions: form.bypass ? !form.bypass.checked : !!base.ask_permissions,
       };
@@ -1715,8 +1818,18 @@
       saver.flush();
     });
 
-    for (const name of ["rotate_pct", "dream_at", "notify_level", "bypass", "paused"]) {
+    for (const name of ["rotate_pct", "dream_at", "notify_level", "default_web_plugin", "bypass", "paused"]) {
       form[name]?.addEventListener("change", () => saver.flush());
+    }
+    if (form.default_web_plugin && !pluginsPayload && typeof fetchAutoPlugins === "function") {
+      fetchAutoPlugins().then((plg) => {
+        if (!form.isConnected || !form.default_web_plugin || !Array.isArray(plg?.plugins)) return;
+        if (pickOpen === form.default_web_plugin) return;
+        const cur = form.default_web_plugin.value;
+        form.default_web_plugin.innerHTML = settingsDefaultWebPluginOptsHTML(cur);
+        form.default_web_plugin.value = cur;
+        syncPick(form.default_web_plugin);
+      }).catch(() => {});
     }
     // Auto-save text/number inputs (500ms debounce or blur/Enter).
     for (const name of ["router_args", "worker_cwd", "reply_chars", "stall_minutes"]) {
@@ -1817,6 +1930,31 @@
     ["thu", "timer.weekdayThu", "周四"], ["fri", "timer.weekdayFri", "周五"], ["sat", "timer.weekdaySat", "周六"], ["sun", "timer.weekdaySun", "周日"],
   ];
 
+  function isEligibleDefaultWebPlugin(p) {
+    if (!p || p.readonly || !p.id) return false;
+    if (parseSafePluginProxyUrl(p.web_proxy_url)) return true;
+    return p.kind === "service" && !p.web_url && Array.isArray(p.commands?.status_cmd) && p.commands.status_cmd.length > 0;
+  }
+
+  function settingsDefaultWebPluginOptsHTML(curVal) {
+    const cur = String(curVal || "").trim().toLowerCase();
+    const list = Array.isArray(pluginsPayload?.plugins) ? pluginsPayload.plugins.filter(isEligibleDefaultWebPlugin) : [];
+    const opts = [`<option value="" ${!cur ? "selected" : ""}>${esc(tx("set.defaultWebPluginNative", "原生 Collie 界面（默认）"))}</option>`];
+    let seenCur = !cur;
+    for (const p of list) {
+      if (p.id === cur) seenCur = true;
+      const proxyPath = parseSafePluginProxyUrl(p.web_proxy_url);
+      const stLbl = pluginStateLabel(p);
+      const sub = proxyPath ? `${stLbl} · ${proxyPath}` : stLbl;
+      const label = p.name && p.name !== p.id ? `${p.name} (${p.id})` : p.id;
+      opts.push(`<option value="${esc(p.id)}" data-sub="${esc(sub)}" ${p.id === cur ? "selected" : ""}>${esc(label)}</option>`);
+    }
+    if (!seenCur && cur) {
+      opts.push(`<option value="${esc(cur)}" selected>${esc(tx("set.defaultWebPluginUnavailable", "{id}（当前不可用）", { id: cur }))}</option>`);
+    }
+    return opts.join("");
+  }
+
   function settingsRouterKindOptsHTML(v) {
     const cur = v === "cursor-agent" ? "cursor" : v;
     const builtins = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["cursor", "Cursor", "cursor"]];
@@ -1914,7 +2052,7 @@
       const hideEff = kind === "cursor" || kind === "cursor-agent" || ((kind === "antigravity" || kind === "agy") && agyRejectsEffort(model)) || ((kind === "pi" || kind === "omp" || kind === "oh-my-pi") && PI_THINKING_SUFFIX_RE.test((model || "").trim()));
       const eff = hideEff ? "" : (effort || "");
       return `
-          <label>${esc(tx("set.model", "模型"))}<select name="${who}_model" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || tx("common.default", "默认"))}</option></select></label>
+          <label>${esc(tx("set.model", "模型"))}<select name="${who}_model" data-title="${esc(tx("set.model", "模型"))}" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model ? (friendlyModelDisplay(model, { kind, keepEffortInName: true }).name || model) : tx("common.default", "默认"))}</option></select></label>
           <label${hideEff ? " hidden" : ""}>${esc(tx("effort.title", "思考强度"))}<select name="${who}_effort" data-pick="compact" data-title="${esc(tx("effort.title", "思考强度"))}" data-value="${esc(eff)}"${hideEff ? " hidden disabled" : ""}><option value="${esc(eff)}" selected>${esc(EFFORT_LABEL[eff] || eff || tx("common.default", "默认"))}</option></select></label>`;
     };
     const localMs = (state.machines || []).filter((m) => !m.hub);
@@ -1987,6 +2125,7 @@
         <div class="set-grid">
           <label>${esc(tx("set.replyChars", "聊天回复长度"))}<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>${esc(tx("set.replyCharsHelp", "平时每条回复的大致字数，要求详述时会自动写长"))}</small></label>
           <label>${esc(tx("set.stallMins", "多久没进展算卡住"))}<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>${esc(tx("set.stallMinsHelp", "分钟；0 表示不检查"))}</small></label>
+          <label class="span2">${esc(tx("set.defaultWebPluginLabel", "默认 Web 插件首页"))}<select name="default_web_plugin" data-title="${esc(tx("set.defaultWebPluginLabel", "默认 Web 插件首页"))}">${settingsDefaultWebPluginOptsHTML(s.default_web_plugin)}</select><small>${tx("set.defaultWebPluginHelpHtml", "已登录访问 <code>/</code> 时自动跳转至所选插件；选为默认首页会在 Hub 启动时自动拉起该服务；插件停止或不可达时自动回退原生界面，随时可访问 <code>/?native=1</code> 直达原生首页。")}</small></label>
         </div>
         <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> ${esc(tx("set.bypassLabel", "跳过权限确认：自动执行命令与改文件（新会话与新派 agent 生效）"))}</label>
         <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> ${esc(tx("set.pausedLabel", "暂停投递：事件照收，先不交给 agent"))}</label>
@@ -2029,6 +2168,14 @@
     }
     if (d.id === "routine-proactive-extra") {
       proactiveExtraOpen = !!d.open;
+      return;
+    }
+    if (d.hasAttribute("data-tm-runs-key")) {
+      const rk = d.dataset?.tmRunsKey;
+      if (rk) {
+        if (d.open) timerRunsOpen.add(rk);
+        else timerRunsOpen.delete(rk);
+      }
       return;
     }
     if (!d.open) return;
@@ -2166,6 +2313,15 @@
     }
     if (t.hasAttribute("data-plugin-install-open")) {
       openPluginInstallModal();
+      return;
+    }
+    if (t.hasAttribute("data-plugin-check-updates")) {
+      checkAllPluginUpdates();
+      return;
+    }
+    if (t.hasAttribute("data-plugin-update-all")) {
+      if (t.getAttribute("aria-disabled") === "true" || t.disabled) return;
+      openPluginBatchUpdateModal();
       return;
     }
     if (t.dataset.pluginOpen) {
@@ -2477,6 +2633,14 @@
         memImportFile.value = "";
         memImportFile.click();
       }
+      return;
+    }
+    if (t.dataset.tmJumpEntry) {
+      openEntryFromAnywhere(t.dataset.tmJumpEntry);
+      return;
+    }
+    if (t.dataset.tmOpenWorker) {
+      openWorkerFromAnywhere({ worker: t.dataset.tmOpenWorker });
       return;
     }
     if (t.dataset.delTimer) {

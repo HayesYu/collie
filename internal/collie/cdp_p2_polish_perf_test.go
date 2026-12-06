@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,10 +18,7 @@ import (
 //     containment, and frame-separated doneDrawer live-update flush).
 func TestWebCDPP2PolishPerfContracts(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -172,6 +168,8 @@ function makeEl(id = "", tagName = "DIV") {
     append() {}, appendChild(c) { return c; }, removeChild() {},
     getBoundingClientRect() { return { top: 0, left: 0, right: 680, bottom: 790, width: 680, height: 790 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -376,8 +374,7 @@ assert.equal(wd._turnCount, 12, "post-glide callback backfills all 12 turns");
 
 console.log("OK: all 3 CDP P2 polish perf contracts verified");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("CDP P2 polish perf test failed: %v\n%s", err, string(out))
 	}

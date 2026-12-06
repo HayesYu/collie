@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -501,9 +500,7 @@ func TestRouterQuotaKindMatchUnavailableAndValidation(t *testing.T) {
 }
 
 func TestRouterQuotaKindMatchWebContracts(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed; skipping quota web contract test")
-	}
+	requireNode(t)
 
 	script := `
 const fs = require("fs");
@@ -511,7 +508,7 @@ const vm = require("vm");
 const assert = require("assert");
 
 const files = [
-  ["web/quota.js", "web/cache.js", "web/js/06-collie-onboarding-asks.js", "web/js/03-collie-header.js"],
+  ["web/quota.js", "web/cache.js", "web/js/06-collie-asks-compose.js", "web/js/03-collie-header.js"],
   ["docs/demo/quota.js", "docs/demo/cache.js", "docs/demo/app.js", "docs/demo/app.js"],
 ];
 
@@ -777,9 +774,7 @@ runSuite("web", ...files[0]);
 runSuite("docs/demo", ...files[1]);
 console.log("router quota kind match web contracts ok");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("router quota kind match web contracts failed: %v\n%s", err, string(out))
 	}

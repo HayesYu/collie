@@ -3,7 +3,6 @@ package collie
 import (
 	"encoding/json"
 	"net/http"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,6 +48,8 @@ func TestSuperStateSlimsEndedWorkersPreservesActiveAndShow(t *testing.T) {
 	longActiveReport := "阶段进展：" + strings.Repeat("活跃汇报详情", 120)
 	longEndedTask := "任务目标（#t101）：" + strings.Repeat("已结束历史长提示词内容", 200)
 	longEndedReport := "最终总结：" + strings.Repeat("已结束长最终报告细节", 120)
+	recentEndedTask := "近期任务（#t102）：" + strings.Repeat("一小时内刚结束任务详情", 60)
+	recentEndedReport := "近期汇报：" + strings.Repeat("一小时内刚结束汇报内容", 22)
 	longGoneTask := "GoneTask:" + strings.Repeat("abcdefghij", 80)
 	longGoneReport := "GoneReport:" + strings.Repeat("0123456789", 60)
 	shortStoppedTask := "短任务说明"
@@ -72,8 +73,35 @@ func TestSuperStateSlimsEndedWorkersPreservesActiveAndShow(t *testing.T) {
 		LastReport: longEndedReport,
 		Status:     "done",
 		Ended:      true,
-		CreatedAt:  now.Add(-2 * time.Hour),
-		ReportAt:   now.Add(-1 * time.Hour),
+		CreatedAt:  now.Add(-24 * time.Hour),
+		EndedAt:    now.Add(-90 * time.Minute),
+		ReportAt:   now.Add(-90 * time.Minute),
+	}
+	sup.st.Workers["wk-ended-recent"] = &Worker{
+		Name:       "wk-ended-recent",
+		Kind:       "claude",
+		Task:       recentEndedTask,
+		LastReport: recentEndedReport,
+		Status:     "done",
+		Ended:      true,
+		CreatedAt:  now.Add(-30 * time.Minute),
+		EndedAt:    now.Add(-15 * time.Minute),
+		ReportAt:   now.Add(-15 * time.Minute),
+	}
+	sup.st.Workers["wk-expired-ended"] = &Worker{
+		Name:      "wk-expired-ended",
+		Kind:      "codex",
+		Status:    "done",
+		Ended:     true,
+		CreatedAt: now.Add(-36 * time.Hour),
+		EndedAt:   now.Add(-13 * time.Hour),
+	}
+	sup.st.Workers["wk-legacy-expired"] = &Worker{
+		Name:      "wk-legacy-expired",
+		Kind:      "codex",
+		Status:    "done",
+		Ended:     true,
+		CreatedAt: now.Add(-13 * time.Hour),
 	}
 	sup.st.Workers["wk-gone"] = &Worker{
 		Name:       "wk-gone",
@@ -118,26 +146,38 @@ func TestSuperStateSlimsEndedWorkersPreservesActiveAndShow(t *testing.T) {
 		byName[w.Name] = w
 	}
 
-	if got := byName["wk-active"]; got == nil || got.Task != longActiveTask || got.LastReport != longActiveReport {
+	if got := byName["wk-active"]; got == nil || got.Task != longActiveTask || got.LastReport != longActiveReport || got.LastReportClipped {
 		t.Fatalf("active worker must not be slimmed: got=%+v", got)
 	}
-	if got := byName["wk-ended"]; got == nil || !strings.HasSuffix(got.Task, "…") || utf8.RuneCountInString(got.Task) > endedWorkerTaskMaxRunes+1 {
-		t.Fatalf("ended worker task not properly slimmed: got=%+v", got)
+	if got := byName["wk-ended"]; got == nil || !strings.HasSuffix(got.Task, "…") || utf8.RuneCountInString(got.Task) > endedWorkerOldTaskMaxRunes+1 {
+		t.Fatalf("ended (>1h) worker task not slimmed to <=%d+1 runes: runes=%d got=%+v", endedWorkerOldTaskMaxRunes, utf8.RuneCountInString(got.Task), got)
 	}
-	if got := byName["wk-ended"]; !strings.HasSuffix(got.LastReport, "…") || utf8.RuneCountInString(got.LastReport) > endedWorkerLastReportMaxRunes+1 {
-		t.Fatalf("ended worker last_report not properly slimmed: runes=%d", utf8.RuneCountInString(got.LastReport))
+	if got := byName["wk-ended"]; !strings.HasSuffix(got.LastReport, "…") || utf8.RuneCountInString(got.LastReport) > endedWorkerLastReportMaxRunes+1 || !got.LastReportClipped {
+		t.Fatalf("ended worker last_report not slimmed to <=%d+1 runes with clipped flag: runes=%d clipped=%v", endedWorkerLastReportMaxRunes, utf8.RuneCountInString(got.LastReport), got.LastReportClipped)
 	}
 	if got := byName["wk-ended"]; !strings.HasPrefix(got.Task, "任务目标（#t101）：") || !strings.HasPrefix(got.LastReport, "最终总结：") {
 		t.Fatalf("ended worker prefix lost: task=%q report=%q", got.Task, got.LastReport)
 	}
-	if got := byName["wk-gone"]; got == nil || !strings.HasSuffix(got.Task, "…") || utf8.RuneCountInString(got.Task) > endedWorkerTaskMaxRunes+1 {
-		t.Fatalf("gone worker task not slimmed: got=%+v", got)
+	if got := byName["wk-ended-recent"]; got == nil || !strings.HasSuffix(got.Task, "…") || utf8.RuneCountInString(got.Task) > endedWorkerTaskMaxRunes+1 || utf8.RuneCountInString(got.Task) <= endedWorkerOldTaskMaxRunes+1 {
+		t.Fatalf("recent (<1h) ended worker task should keep 400-rune cap (not 120-rune old cap): runes=%d got=%+v", utf8.RuneCountInString(got.Task), got)
 	}
-	if got := byName["wk-gone"]; !strings.HasSuffix(got.LastReport, "…") || utf8.RuneCountInString(got.LastReport) > endedWorkerLastReportMaxRunes+1 {
-		t.Fatalf("gone worker last_report not slimmed: runes=%d", utf8.RuneCountInString(got.LastReport))
+	if got := byName["wk-ended-recent"]; !strings.HasSuffix(got.LastReport, "…") || utf8.RuneCountInString(got.LastReport) > endedWorkerLastReportMaxRunes+1 || !got.LastReportClipped {
+		t.Fatalf("recent ended worker last_report (>160 runes) must slim to <=%d+1 with LastReportClipped=true: runes=%d clipped=%v", endedWorkerLastReportMaxRunes, utf8.RuneCountInString(got.LastReport), got.LastReportClipped)
 	}
-	if got := byName["wk-stopped"]; got == nil || got.Task != shortStoppedTask || got.LastReport != shortStoppedReport {
+	if got := byName["wk-gone"]; got == nil || !strings.HasSuffix(got.Task, "…") || utf8.RuneCountInString(got.Task) > endedWorkerOldTaskMaxRunes+1 {
+		t.Fatalf("gone (>1h) worker task not slimmed to <=%d+1 runes: got=%+v", endedWorkerOldTaskMaxRunes, got)
+	}
+	if got := byName["wk-gone"]; !strings.HasSuffix(got.LastReport, "…") || utf8.RuneCountInString(got.LastReport) > endedWorkerLastReportMaxRunes+1 || !got.LastReportClipped {
+		t.Fatalf("gone worker last_report not slimmed to <=%d+1 runes with clipped flag: runes=%d clipped=%v", endedWorkerLastReportMaxRunes, utf8.RuneCountInString(got.LastReport), got.LastReportClipped)
+	}
+	if got := byName["wk-stopped"]; got == nil || got.Task != shortStoppedTask || got.LastReport != shortStoppedReport || got.LastReportClipped {
 		t.Fatalf("short stopped worker must stay intact without ellipsis: got=%+v", got)
+	}
+	if byName["wk-expired-ended"] != nil {
+		t.Fatalf("worker ended >12h ago must be omitted from /api/super: got=%+v", byName["wk-expired-ended"])
+	}
+	if byName["wk-legacy-expired"] != nil {
+		t.Fatalf("legacy ended worker created >12h ago without EndedAt must be omitted from /api/super: got=%+v", byName["wk-legacy-expired"])
 	}
 
 	// 2) Underlying store remains 100% lossless (no in-place mutation)
@@ -148,7 +188,7 @@ func TestSuperStateSlimsEndedWorkersPreservesActiveAndShow(t *testing.T) {
 	}
 	sup.mu.Unlock()
 
-	// 3) GET /api/super/show/{worker} stays 100% lossless
+	// 3) GET /api/super/show/{worker} and GET /api/super/worker/{name} stay 100% lossless
 	showRec := call(http.MethodGet, "/api/super/show/wk-ended", nil)
 	if showRec.Code != http.StatusOK {
 		t.Fatalf("GET /api/super/show/wk-ended status=%d body=%s", showRec.Code, showRec.Body.String())
@@ -156,13 +196,24 @@ func TestSuperStateSlimsEndedWorkersPreservesActiveAndShow(t *testing.T) {
 	if !strings.Contains(showRec.Body.String(), longEndedTask) || !strings.Contains(showRec.Body.String(), longEndedReport) {
 		t.Fatalf("GET /api/super/show must remain 100%% lossless for task and last_report")
 	}
+	detailRec := call(http.MethodGet, "/api/super/worker/wk-ended", nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/super/worker/wk-ended status=%d body=%s", detailRec.Code, detailRec.Body.String())
+	}
+	var detail struct {
+		Worker *Worker `json:"worker"`
+	}
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("unmarshal /api/super/worker/wk-ended: %v", err)
+	}
+	if detail.Worker == nil || detail.Worker.Task != longEndedTask || detail.Worker.LastReport != longEndedReport || detail.Worker.LastReportClipped {
+		t.Fatalf("GET /api/super/worker/wk-ended must remain 100%% lossless: got=%+v", detail.Worker)
+	}
 }
 
 func TestWebV0295PerfDockMemoryAndAnchors(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -180,8 +231,59 @@ const readmeZh = fs.readFileSync("README.zh-CN.md", "utf8");
 assert.ok(!/\.thread\s*>\s*\*\s*\+\s*\*\s*\{/.test(cssSrc), "universal adjacent-sibling .thread > * + * rule must be replaced by flex gap to prevent full-subtree recalc");
 assert.ok(cssSrc.includes("--thread-gap: 28px") && cssSrc.includes("gap: var(--thread-gap)"), ".thread must use flex gap via --thread-gap");
 assert.ok(cssSrc.includes(".viewer.chatbg") && cssSrc.includes("will-change: scroll-position"), "chat scroller must be promoted with will-change: scroll-position");
-assert.ok(!/\.msg-acts\s*\{[^}]*transition:\s*opacity/.test(cssSrc), ".msg-acts must not animate opacity transition during scroll hover");
-assert.ok(cssSrc.includes(".crew.is-overflow") && cssSrc.includes(".td-workers.is-overflow"), "ScrollTimeline strip-fade mask must be gated behind .is-overflow");
+// Desktop .msg-acts transition gate: pure opacity/visibility only, strictly scoped inside
+// @media (hover: hover) and (prefers-reduced-motion: no-preference), zero resting will-change/translate3d,
+// and frozen by .viewer.chatbg.is-scrolling { transition: none !important; }.
+{
+  const stripCss = cssSrc.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [];
+  (function walk(str, media) {
+    let i = 0;
+    while (i < str.length) {
+      while (i < str.length && /\s/.test(str[i])) i++;
+      if (i >= str.length) break;
+      const brace = str.indexOf("{", i);
+      const semi = str.indexOf(";", i);
+      if (str[i] === "@" && semi >= 0 && (brace < 0 || semi < brace)) { i = semi + 1; continue; }
+      if (brace < 0) break;
+      const head = str.slice(i, brace).trim().replace(/\s+/g, " ");
+      let depth = 1, j = brace + 1;
+      while (j < str.length && depth > 0) { if (str[j] === "{") depth++; else if (str[j] === "}") depth--; j++; }
+      const inner = str.slice(brace + 1, j - 1);
+      if (head.startsWith("@media ")) walk(inner, media ? media + " & " + head : head);
+      else if (head.startsWith("@supports ")) walk(inner, media);
+      else if (!head.startsWith("@")) rules.push({ media, sel: head, body: inner.trim().replace(/\s+/g, " ") });
+      i = j;
+    }
+  })(stripCss, "");
+  const splitTop = (val) => {
+    const out = []; let cur = "", p = 0;
+    for (const ch of val) { if (ch === "(") p++; else if (ch === ")") p--; if (ch === "," && p === 0) { out.push(cur.trim()); cur = ""; } else cur += ch; }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  };
+  let desktopFadeRules = 0;
+  for (const r of rules) {
+    const isMsgActsBar = r.sel.split(",").some((s) => /\.msg-acts(?::[a-z-]+(?:\([^)]*\))?)*\s*$/.test(s.trim()));
+    if (!isMsgActsBar || !/\btransition\s*:/.test(r.body)) continue;
+    if (r.sel.includes(".is-scrolling")) continue;
+    if (r.media.includes("hover: none")) continue;
+    assert.ok(
+      r.media.includes("hover: hover") && r.media.includes("prefers-reduced-motion: no-preference"),
+      "desktop .msg-acts transition must only live inside @media (hover: hover) and (prefers-reduced-motion: no-preference): " + r.media + " :: " + r.sel,
+    );
+    assert.ok(!/\bwill-change\s*:|translate3d\s*\(/i.test(r.body), "desktop .msg-acts transition rule must not introduce will-change or translate3d: " + r.body);
+    const props = splitTop(r.body.match(/\btransition\s*:\s*([^;]+)/)[1]).map((part) => part.split(/\s+/)[0]);
+    assert.ok(props.length > 0 && props.every((p) => p === "opacity" || p === "visibility"), "desktop .msg-acts transition must allow only pure opacity/visibility, got " + props.join(", "));
+    desktopFadeRules++;
+  }
+  assert.ok(desktopFadeRules >= 2, "expected desktop resting + hover/focus .msg-acts fade rules");
+  assert.ok(
+    cssSrc.includes("#v-collie .viewer.chatbg.is-scrolling :is(.msg-acts, .msg-acts > *, .re, .re-tail) { transition: none !important; }"),
+    ".viewer.chatbg.is-scrolling must freeze .msg-acts transitions with transition: none !important",
+  );
+}
+assert.ok(!cssSrc.includes(".crew.is-overflow") && cssSrc.includes(".td-workers.is-overflow"), "ScrollTimeline strip-fade mask must remain gated behind .td-workers.is-overflow (deprecated .crew removed)");
 assert.ok(cssSrc.includes("html.is-bg .dot::after") && cssSrc.includes("html.is-idle .dot::after"), "idle/background animation power-saving gates must exist");
 assert.ok(!cssSrc.includes("is-scroll-paused") && !appSrc.includes("is-scroll-paused"), "main-chat scroll must NOT freeze sidebar/crew working spinners (#t13213)");
 assert.ok(!/\.dot\.idle\s*\{[^}]*animation:/.test(cssSrc), ".dot.idle must be calm static with zero infinite animation");
@@ -265,6 +367,8 @@ function makeEl(id = "") {
     showModal() { el.open = true; }, close() { el.open = false; },
     getBoundingClientRect() { return { top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -647,9 +751,7 @@ assert.ok(intHtml.includes("peer-int-card") && intHtml.includes('data-peer-open=
   console.log("OK: all v0.2.95+v0.3.1 perf, notebook/threads split, memory-bucket, reply-dedup, filepane-anchor, auto-sub, smart-scroll, parked-view & image-stick checks passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("v0.2.95 UI checks failed: %v\n%s", err, string(out))
 	}

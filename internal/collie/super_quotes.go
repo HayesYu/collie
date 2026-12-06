@@ -332,7 +332,8 @@ func (sp *Super) resolveReplyQuoteLocked(reID, tp string) (*Quote, string, strin
 		return nil, "", ""
 	}
 	if sp.findEntryLocked(id) != nil {
-		return sp.quoteLocked(id), raw, ""
+		q, warn := sp.derefReplyQuoteLocked(id, raw)
+		return q, raw, warn
 	}
 	t := sp.findTriggerLocked(id)
 	if t == nil {
@@ -347,11 +348,179 @@ func (sp *Super) resolveReplyQuoteLocked(reID, tp string) (*Quote, string, strin
 	if strings.HasPrefix(t.Source, "peer:") && sp.peerTriggerConflictsWithTopicLocked(t, tp) {
 		return nil, "", "--re " + raw + " belongs to peer thread " + t.Thread + " which conflicts with existing --topic " + strconvQuote(tp) + "; the reply went out without it"
 	}
-	q := sp.quoteLocked(id)
-	if q == nil {
+	q, warn := sp.derefReplyQuoteLocked(id, raw)
+	if q == nil && warn == "" {
 		return nil, "", "--re " + raw + " is not an event or message I know; the reply went out without it"
 	}
-	return q, raw, ""
+	return q, raw, warn
+}
+
+// workerTriggerSemanticallyHidden reports whether a worker trigger's text is
+// one of the chatter/error/exit notices whose main-chat timeline row is
+// intentionally hidden, regardless of whether it carries an entry link.
+func workerTriggerSemanticallyHidden(t *Trigger, name string) bool {
+	if t == nil || t.Source != "worker" || name == "" {
+		return false
+	}
+	raw := strings.TrimSpace(t.Text)
+	if raw == "" {
+		return false
+	}
+	if _, isReport := cutPrefixFold(raw, "report from "+name+":"); isReport {
+		return false
+	}
+	if strings.HasPrefix(raw, "worker "+name+" failed to start:") {
+		return false
+	}
+	prefixes := []string{
+		"worker " + name + " finished a turn.",
+		"worker " + name + " stopped on an error from its agent",
+		"worker " + name + " stopped on a hard quota-exhausted 429",
+		"worker " + name + " stopped on a region-restricted API error",
+		"worker " + name + " stopped on an underlying CLI auth gate",
+		"worker " + name + " exited",
+		"worker " + name + " is back",
+		"worker " + name + " is BLOCKED on a dialog",
+		"worker " + name + " failed:",
+		"worker " + name + " did not appear to start after delivering its prompt",
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(raw, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// hiddenWorkerEventNameLocked reports the worker name when id names a worker
+// event row that the main chat timeline intentionally hides (worker chatter,
+// sleep/exit/error notices), whether given as an entry ID or as a worker
+// trigger anchored on such a row. Visible rows (reports, spawns, start
+// failures, blocked dialogs) return "".
+func (sp *Super) hiddenWorkerEventNameLocked(id string) string {
+	id = strings.TrimPrefix(strings.TrimSpace(id), "#")
+	if id == "" {
+		return ""
+	}
+	hiddenEventName := func(e *Entry) string {
+		if e == nil || e.Role != "event" || isVisibleTimelineEvent(e) {
+			return ""
+		}
+		ref := strings.TrimSpace(e.Ref)
+		if ref == "" || ref == routerName || strings.HasPrefix(ref, "h:") ||
+			strings.HasPrefix(ref, "peer:") || strings.HasPrefix(ref, "peer-req:") {
+			return ""
+		}
+		return ref
+	}
+	if e := sp.findEntryLocked(id); e != nil {
+		return hiddenEventName(e)
+	}
+	t := sp.findTriggerLocked(id)
+	if t == nil || t.Source != "worker" {
+		return ""
+	}
+	name := strings.TrimSpace(t.Ref)
+	if name == "" {
+		name = strings.TrimSpace(t.From)
+	}
+	if name == "" {
+		return ""
+	}
+	if t.Entry != "" {
+		if hiddenEventName(sp.findEntryLocked(t.Entry)) != "" {
+			return name
+		}
+		return ""
+	}
+	// Pure chatter/error/exit triggers are identified by their semantics. Do not
+	// rely on workerTriggerEntryLocked here: when the worker also has a visible
+	// spawn row, it returns that row and would hide the fact that this trigger
+	// actually stands for an invisible timeline event.
+	if workerTriggerSemanticallyHidden(t, name) {
+		return name
+	}
+	// Other legacy triggers carry no entry link: treat them as hidden only when
+	// no visible timeline row anchors them AND the worker does have an invisible
+	// event row to dereference from. A bare trigger with no event rows at all
+	// (e.g. a synthetic unit-test report) keeps its own worker quote.
+	if eid, _ := sp.workerTriggerEntryLocked(t, name); eid == "" {
+		for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+			e := sp.st.Entries[i]
+			if e == nil || e.Role != "event" || e.Ref != name || isVisibleTimelineEvent(e) {
+				continue
+			}
+			if t.Thread == "" || e.Thread == "" || e.Thread == t.Thread {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// humanOriginQuoteLocked walks a worker's OriginEntry back to the human
+// message that spawned it (through intermediate Collie quotes or a parent
+// worker's report). Workers without a human origin (timers, routines,
+// webhook/system turns) yield nil.
+func (sp *Super) humanOriginQuoteLocked(name string) *Quote {
+	w := sp.st.Workers[strings.TrimSpace(name)]
+	if w == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	id := strings.TrimSpace(w.OriginEntry)
+	for depth := 0; id != "" && depth < 6 && !seen[id]; depth++ {
+		seen[id] = true
+		e := sp.findEntryLocked(id)
+		if e == nil {
+			return nil
+		}
+		switch e.Role {
+		case "user":
+			return sp.quoteLocked(e.ID)
+		case "collie":
+			// A pick decision card carries the human's actual choice, so prefer
+			// "你选择了" even when the card also quotes an earlier message; only
+			// fall back to walking e.Re when there is no pick.
+			if e.Pick != nil && (e.Pick.State == "picked" || e.Pick.State == "custom") && e.Pick.Text != "" {
+				return &Quote{Entry: e.ID, Who: "你选择了", Text: "「" + e.Pick.Text + "」"}
+			}
+			if e.Re != nil && strings.TrimSpace(e.Re.Entry) != "" {
+				id = strings.TrimSpace(e.Re.Entry)
+				continue
+			}
+			return nil
+		case "event":
+			ref := strings.TrimSpace(e.Ref)
+			if ref != "" && ref != routerName && !strings.HasPrefix(ref, "h:") &&
+				!strings.HasPrefix(ref, "peer:") && !strings.HasPrefix(ref, "peer-req:") {
+				if pw := sp.st.Workers[ref]; pw != nil && strings.TrimSpace(pw.OriginEntry) != "" {
+					id = strings.TrimSpace(pw.OriginEntry)
+					continue
+				}
+			}
+			return nil
+		}
+		return nil
+	}
+	return nil
+}
+
+// derefReplyQuoteLocked resolves a reply's --re. When it points at a hidden
+// worker event row, the quote is rewritten to the human message that originated
+// that worker so the UI can anchor the reply under a visible bubble; a worker
+// with no human origin (timer/routine/webhook) yields no quote at all instead of
+// a reference to an invisible event.
+func (sp *Super) derefReplyQuoteLocked(id, raw string) (*Quote, string) {
+	q := sp.quoteLocked(id)
+	name := sp.hiddenWorkerEventNameLocked(id)
+	if name == "" {
+		return q, ""
+	}
+	if hq := sp.humanOriginQuoteLocked(name); hq != nil {
+		return hq, ""
+	}
+	return nil, "--re " + raw + " points at a hidden worker event with no human original message; the reply went out without a quote"
 }
 
 // quoteLocked finds what a reply's --re points at: an event Collie was given
@@ -428,6 +597,10 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		return &Quote{Who: "你", Text: humanText(t.Text)}
 	case "timer":
 		return &Quote{Who: "定时", Text: t.Text}
+	case "system":
+		if _, rKinds := timerRunTargetsForTrigger(t); len(rKinds) > 0 {
+			return &Quote{Who: "定时", Text: routineQuoteLabel(t.Ref)}
+		}
 	case "webhook:feishu":
 		if strings.HasPrefix(strings.TrimSpace(t.Text), feishuGroupFeedbackTag) {
 			who := "群反馈"

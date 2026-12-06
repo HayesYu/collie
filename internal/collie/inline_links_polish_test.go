@@ -1,17 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebInlineLinksMinimalistPolish(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -206,9 +202,7 @@ assert.ok(validUrls.includes('href="https://example.com/files/com.collie.node.pl
 
 console.log("ALL_INLINE_LINKS_POLISH_TESTS_PASSED");
 `
-	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("inline links polish test failed: %v\n%s", err, string(out))
 	}

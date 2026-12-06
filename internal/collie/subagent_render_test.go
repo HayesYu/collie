@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -320,9 +319,7 @@ func TestToolSummaryAndSubagentTranscriptParsing(t *testing.T) {
 }
 
 func TestWebSubagentAndToolRenderingContracts(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -408,9 +405,7 @@ assert.ok(legacySendHtml.includes("52fca17c-2887-4564-9d29-d4a20d7c9049"), "send
 const simpleHtml = renderToolItem({ kind: "tool", name: "Bash", input: "go test ./...", output: "ok" }, 4, new Set());
 assert.ok(simpleHtml.includes("<pre>ok</pre>") && !simpleHtml.includes("tool-detail"), "simple tool stays compact without redundant detail panel");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("web subagent/tool render contracts failed: %v\n%s", err, out)
 	}
 }

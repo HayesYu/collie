@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,10 +8,7 @@ import (
 
 func TestWebIPadSidebarOverlayAndKeyboardIsolation(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -239,6 +235,8 @@ function makeEl(id = "", tagName = "DIV") {
     append() {}, appendChild(c) { return c; }, removeChild(c) { return c; },
     getBoundingClientRect() { return { top: 0, left: 0, right: 300, bottom: 700, width: 300, height: 700 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -994,8 +992,7 @@ assert.equal(compEl.style.transform, "", "collapse cleanup clears #super-compose
 
 console.log("OK: all iPad sidebar overlay & keyboard isolation tests passed");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("iPad sidebar overlay & keyboard test failed: %v\n%s", err, string(out))
 	}

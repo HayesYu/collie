@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -156,12 +155,14 @@ func TestAskSilencedStateSuperAndStreamChatSSE(t *testing.T) {
 			CreatedAt: curNow.Add(-2 * time.Second),
 		}
 		sp := &Super{
-			dir:                        dir,
-			st:                         st,
-			subs:                       map[chan struct{}]bool{},
-			nowFn:                      getNow,
-			bypassBlockedGraceOverride: 28 * time.Second,
-			workerBlockedAt:            map[string]time.Time{"wk-codex": curNow},
+			dir:   dir,
+			st:    st,
+			subs:  map[chan struct{}]bool{},
+			nowFn: getNow,
+			workerRuntime: workerRuntime{
+				bypassBlockedGraceOverride: 28 * time.Second,
+				workerBlockedAt:            map[string]time.Time{"wk-codex": curNow},
+			},
 		}
 		srv := &Server{herdr: h, home: dir, sup: sp}
 		sp.s = srv
@@ -340,10 +341,12 @@ func TestAskSilencedStateSuperAndStreamChatSSE(t *testing.T) {
 			CreatedAt: now,
 		}
 		sp := &Super{
-			dir:             dir,
-			st:              st,
-			subs:            map[chan struct{}]bool{},
-			workerBlockedAt: map[string]time.Time{"wk-confirm": now},
+			dir:  dir,
+			st:   st,
+			subs: map[chan struct{}]bool{},
+			workerRuntime: workerRuntime{
+				workerBlockedAt: map[string]time.Time{"wk-confirm": now},
+			},
 		}
 		srv := &Server{herdr: h, home: dir, sup: sp}
 		sp.s = srv
@@ -378,9 +381,7 @@ func TestAskSilencedStateSuperAndStreamChatSSE(t *testing.T) {
 
 func TestAskSilencedFrontendDisplayAndBlockedClearRegression(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not available")
-	}
+	requireNode(t)
 
 	script := `
 const fs = require("fs");
@@ -652,7 +653,7 @@ async function runSuite(label, appSrc) {
     "  setView: (v, cur) => { view = v; current = cur || null; }," +
     "  setActiveWorker: (key, name, paneId) => { activeWorkerKey = key; wdWorkerName = name; wdPaneId = paneId; wdWasLive = !!paneId; }," +
     "  resolveEffectiveWorkerStatus, effectiveAgentStatus, workerStatus, workerBusy, hasActiveWork," +
-    "  workerStateFingerprint, itemSpec, herdStateOf, patchCrewStrip, renderHead, drawLive," +
+    "  workerStateFingerprint, itemSpec, herdStateOf, renderHead, drawLive," +
     "  syncWorkerDrawerMeta, renderWdPeekNote, drawWdLive, resolveThreadLiveContext," +
     "  blockedAskPendingItems, unifiedPendingCount, syncSuperAskFromLive, toast, notifyTransitions," +
     "  getSuperAsks: () => pqAsksMap()," +
@@ -661,7 +662,6 @@ async function runSuite(label, appSrc) {
   vm.runInContext(patched, ctx);
   const T = sandbox.__T;
   const toastsEl = getEl("#toasts");
-  const crewEl = getEl("#crew");
   const wdStatusEl = getEl("#wd-status");
   const wdPeekNoteEl = getEl("#wd-peek-note");
   const wdLiveEl = getEl("#wd-live");
@@ -700,11 +700,6 @@ async function runSuite(label, appSrc) {
   assert.equal(specSilenced.html.includes("等你确认"), false, label + ": sidebar item must NOT show 等你确认 during silence");
   assert.equal(specSilenced.html.includes("dot working"), true, label + ": sidebar item uses neutral working dot during silence");
 
-  T.patchCrewStrip(crewEl, [silencedWorkerBlocked]);
-  assert.equal(crewEl.innerHTML.includes("is-blocked"), false, label + ": crew pill must NOT have is-blocked during silence");
-  assert.equal(crewEl.innerHTML.includes("等你确认"), false, label + ": crew pill must NOT show 等你确认 during silence");
-  assert.equal(crewEl.innerHTML.includes("dot working"), true, label + ": crew pill renders neutral working dot during silence");
-
   // Worker drawer & pane header during silence
   T.setView("collie", null);
   T.setActiveWorker("w:wk-codex", "wk-codex", "w2:p1");
@@ -740,10 +735,6 @@ async function runSuite(label, appSrc) {
   const specEsc = T.itemSpec(escalatedAgent);
   assert.equal(specEsc.html.includes("is-blocked"), true, label + ": escalated sidebar item shows is-blocked");
   assert.equal(specEsc.html.includes("等你确认"), true, label + ": escalated sidebar item shows 等你确认");
-
-  T.patchCrewStrip(crewEl, [escalatedWorker]);
-  assert.equal(crewEl.innerHTML.includes("is-blocked"), true, label + ": escalated crew pill shows is-blocked");
-  assert.equal(crewEl.innerHTML.includes("等你确认"), true, label + ": escalated crew pill tooltip shows 等你确认");
 
   T.setView("collie", null);
   T.setActiveWorker("w:wk-codex", "wk-codex", "w2:p1");
@@ -798,10 +789,6 @@ async function runSuite(label, appSrc) {
   assert.equal(specWait.html.includes("dot waiting"), true, label + ": sidebar renders grey waiting dot");
   assert.equal(specWait.html.includes("is-blocked"), false, label + ": waiting sidebar row is never is-blocked");
 
-  T.patchCrewStrip(crewEl, [waitWorker]);
-  assert.equal(crewEl.innerHTML.includes("dot waiting"), true, label + ": crew pill renders grey waiting dot");
-  assert.equal(crewEl.innerHTML.includes("is-blocked"), false, label + ": waiting crew pill is never is-blocked");
-
   T.setView("collie", null);
   T.setActiveWorker("w:wk-wait", "wk-wait", "w3:p1");
   T.drawWdLive({ status: "waiting" });
@@ -821,9 +808,7 @@ async function runSuite(label, appSrc) {
 })().catch((err) => { console.error(err); process.exit(1); });
 `
 
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("ask silenced display & live SSE JS test failed: %v\n%s", err, string(out))
 	}

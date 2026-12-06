@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,11 +117,13 @@ func TestBatch3BypassBlockedSilenceWindowAndEscalation(t *testing.T) {
 	h := newHerdr("", "hub", dir)
 	srv := &Server{herdr: h, home: dir}
 	sp := &Super{
-		s:                          srv,
-		dir:                        dir,
-		st:                         defaultState(dir),
-		subs:                       map[chan struct{}]bool{},
-		bypassBlockedGraceOverride: 120 * time.Millisecond,
+		s:    srv,
+		dir:  dir,
+		st:   defaultState(dir),
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			bypassBlockedGraceOverride: 120 * time.Millisecond,
+		},
 	}
 	srv.sup = sp
 
@@ -217,9 +218,7 @@ func TestBatch3HubOfflineMachineClearErrorAndCode(t *testing.T) {
 
 func TestWebBatch3AllSevenPolishContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -336,6 +335,8 @@ function makeEl(id = "", tag = "DIV") {
     contains(n) { return n === el || el.children.includes(n); },
   };
   el.classList = makeClassList(el);
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 function getEl(sel) {
@@ -643,9 +644,7 @@ assert.ok(appSrc.includes("fallbackToHubOnOffline: true"), "main composer & inli
   process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeTest(t, filepath.Join("..", ".."), script); err != nil {
 		t.Fatalf("Batch 3 JS contracts failed: %v\n%s", err, out)
 	}
 }

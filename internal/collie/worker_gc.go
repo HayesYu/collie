@@ -30,8 +30,8 @@ const (
 type workerGCState struct {
 	startedAt, lastSweep time.Time
 	running              bool
-	closing              map[string]bool      // worker name -> close in flight
-	closingPane          map[string]string    // paneID -> worker name
+	closing              map[string]*Worker   // worker name -> worker generation being closed
+	closingPane          map[string]*Worker   // paneID -> worker generation being closed
 	activity             map[string]time.Time // worker name -> last interaction
 	backoff              map[string]time.Time // worker name -> retry-after
 	recentlyClosed       map[string]time.Time // paneID -> closedAt
@@ -41,11 +41,14 @@ type workerGCState struct {
 }
 
 type gcReconcile struct {
-	name  string
-	alive bool
+	name      string
+	worker    *Worker
+	createdAt time.Time
+	alive     bool
 }
 
 type workerGCCandidate struct {
+	worker                                                    *Worker
 	name, paneID, workspaceID, machine, session, rule, reason string
 	fault                                                     bool
 	lastAct, createdAt                                        time.Time
@@ -155,7 +158,9 @@ func (sp *Super) touchPaneActivity(paneOrName string) {
 	}
 }
 
-func (sp *Super) isWorkerGCClosingLocked(name string) bool { return name != "" && sp.gc.closing[name] }
+func (sp *Super) isWorkerGCClosingLocked(w *Worker) bool {
+	return w != nil && w.Name != "" && sp.gc.closing[w.Name] == w
+}
 
 func (sp *Super) recordRecentlyClosedPaneLocked(paneID string, now time.Time) {
 	if paneID == "" {
@@ -187,7 +192,7 @@ func (sp *Super) isPaneGCProtected(paneID string, now time.Time) bool {
 	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	return sp.gc.closingPane[paneID] != "" || sp.isRecentlyClosedPaneLocked(paneID, now)
+	return sp.gc.closingPane[paneID] != nil || sp.isRecentlyClosedPaneLocked(paneID, now)
 }
 
 func (sp *Super) workerSubscribersLocked(name string) []string {
@@ -272,7 +277,7 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 
 	for _, n := range slices.Sorted(maps.Keys(sp.st.Workers)) {
 		w := sp.st.Workers[n]
-		if !isManagedWorker(w) || w.Hibernating || sp.gc.closing[w.Name] {
+		if !isManagedWorker(w) || w.Hibernating || sp.gc.closing[w.Name] != nil {
 			continue
 		}
 		m := workerMachineID(w)
@@ -296,7 +301,7 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 			}
 			if now.Sub(ref) >= defaultWorkerGCFaultIdle {
 				tierFault = append(tierFault, workerGCCandidate{
-					name: w.Name, paneID: w.PaneID, workspaceID: w.WorkspaceID, machine: m,
+					worker: w, name: w.Name, paneID: w.PaneID, workspaceID: w.WorkspaceID, machine: m,
 					rule: "fault", reason: "未能正常启动", fault: true, lastAct: ref, createdAt: w.CreatedAt,
 				})
 				if !w.Ended {
@@ -318,7 +323,7 @@ func (sp *Super) selectWorkerGCCandidatesLocked(live map[string]liveAgent, answe
 			continue
 		}
 		cand := workerGCCandidate{
-			name: w.Name, paneID: w.PaneID, workspaceID: w.WorkspaceID, machine: m,
+			worker: w, name: w.Name, paneID: w.PaneID, workspaceID: w.WorkspaceID, machine: m,
 			session: sess, lastAct: lastAct, createdAt: w.CreatedAt,
 		}
 		if idleDur >= idleLimit {
@@ -399,8 +404,8 @@ func (sp *Super) reverifyCandidateLocked(cand workerGCCandidate, now time.Time) 
 	if !ok {
 		return nil, false
 	}
-	w := sp.st.Workers[cand.name]
-	if !isManagedWorker(w) || w.Hibernating || w.PaneID != cand.paneID || w.WorkspaceID != cand.workspaceID || w.PaneID == "" || w.WorkspaceID == "" || sp.workerVetoedLocked(w.Name, now) {
+	w, ok := sp.workerMatchesGenerationLocked(cand.name, cand.worker, cand.createdAt)
+	if !ok || !isManagedWorker(w) || w.Hibernating || w.Stopped || w.PaneID != cand.paneID || w.WorkspaceID != cand.workspaceID || w.PaneID == "" || w.WorkspaceID == "" || sp.workerVetoedLocked(w.Name, now) {
 		return nil, false
 	}
 	if cand.fault {
@@ -419,15 +424,18 @@ func (sp *Super) reverifyCandidateLocked(cand workerGCCandidate, now time.Time) 
 	return w, true
 }
 
-func (sp *Super) abortWorkerHibernation(name string, revert bool, now time.Time) {
+func (sp *Super) abortWorkerHibernation(name string, old *Worker, createdAt time.Time, revert bool, now time.Time) {
 	sp.mu.Lock()
+	cur, ok := sp.workerMatchesGenerationLocked(name, old, createdAt)
+	if !ok || cur.Stopped {
+		sp.mu.Unlock()
+		return
+	}
 	changed := false
-	if revert {
-		if cur := sp.st.Workers[name]; cur != nil && cur.Hibernating {
-			cur.Hibernating = false
-			sp.changed()
-			changed = true
-		}
+	if revert && cur.Hibernating {
+		cur.Hibernating = false
+		sp.changedLocked()
+		changed = true
 	}
 	if sp.gc.backoff == nil {
 		sp.gc.backoff = map[string]time.Time{}
@@ -441,31 +449,34 @@ func (sp *Super) abortWorkerHibernation(name string, revert bool, now time.Time)
 }
 
 func (sp *Super) hibernateWorker(ctx context.Context, cand workerGCCandidate, now time.Time) bool {
-	if sp == nil || sp.s == nil || sp.s.herdr == nil || cand.name == "" {
+	if sp == nil || sp.s == nil || sp.s.herdr == nil || cand.name == "" || cand.worker == nil {
 		return false
 	}
 	sp.mu.Lock()
-	if sp.gc.closing[cand.name] {
+	if sp.gc.closing[cand.name] != nil {
+		sp.mu.Unlock()
+		return false
+	}
+	w, ok := sp.reverifyCandidateLocked(cand, now)
+	if !ok {
 		sp.mu.Unlock()
 		return false
 	}
 	if sp.gc.closing == nil {
-		sp.gc.closing, sp.gc.closingPane = map[string]bool{}, map[string]string{}
+		sp.gc.closing, sp.gc.closingPane = map[string]*Worker{}, map[string]*Worker{}
 	}
-	sp.gc.closing[cand.name], sp.gc.closingPane[cand.paneID] = true, cand.name
-	_, ok := sp.reverifyCandidateLocked(cand, now)
+	sp.gc.closing[cand.name], sp.gc.closingPane[cand.paneID] = w, w
 	sp.mu.Unlock()
 	defer func() {
 		sp.mu.Lock()
-		delete(sp.gc.closing, cand.name)
-		if sp.gc.closingPane[cand.paneID] == cand.name {
+		if sp.gc.closing[cand.name] == cand.worker {
+			delete(sp.gc.closing, cand.name)
+		}
+		if sp.gc.closingPane[cand.paneID] == cand.worker {
 			delete(sp.gc.closingPane, cand.paneID)
 		}
 		sp.mu.Unlock()
 	}()
-	if !ok {
-		return false
-	}
 	if rr, err := sp.s.herdr.Read(ctx, cand.paneID, "recent", "text", 20); err != nil {
 		if !(cand.fault && isHerdrNotFoundErr(err)) {
 			log.Printf("worker gc: screen read failed for %s (%s): %v", cand.name, cand.paneID, err)
@@ -476,7 +487,7 @@ func (sp *Super) hibernateWorker(ctx context.Context, cand workerGCCandidate, no
 	}
 	panes, err := sp.s.herdr.PanesOnMachine(ctx, cand.machine)
 	if err != nil {
-		sp.abortWorkerHibernation(cand.name, false, now)
+		sp.abortWorkerHibernation(cand.name, cand.worker, cand.createdAt, false, now)
 		return false
 	}
 	wsCount := 0
@@ -490,8 +501,7 @@ func (sp *Super) hibernateWorker(ctx context.Context, cand workerGCCandidate, no
 		}
 	}
 	if cand.fault && target == nil {
-		sp.finalizeHibernatedWorker(cand.name, cand.reason, true, now)
-		return true
+		return sp.finalizeHibernatedWorker(cand.name, cand.worker, cand.createdAt, cand.reason, true, now)
 	}
 	if wsCount != 1 || target == nil || (cand.fault && target.AgentStatus == "working") || (!cand.fault && target.AgentStatus != "idle" && target.AgentStatus != "done") {
 		return false
@@ -499,27 +509,65 @@ func (sp *Super) hibernateWorker(ctx context.Context, cand workerGCCandidate, no
 
 	// Phase 1: re-verify & persist Hibernating=true BEFORE closing workspace.
 	sp.mu.Lock()
-	w, ok := sp.reverifyCandidateLocked(cand, now)
+	w, ok = sp.reverifyCandidateLocked(cand, now)
 	if !ok {
 		sp.mu.Unlock()
 		return false
 	}
 	w.Hibernating = true
-	sp.changed()
+	sp.changedLocked()
 	hasDB := sp.db != nil
 	sp.mu.Unlock()
 	if hasDB {
 		sp.flush()
 	}
 
+	// Re-check generation after flush and BEFORE closing workspace so a worker
+	// stopped/respawned during flush is never touched.
+	sp.mu.Lock()
+	cur, sameGen := sp.workerMatchesGenerationLocked(cand.name, cand.worker, cand.createdAt)
+	stillClosing := sameGen && cur.Hibernating && !cur.Stopped && (cand.fault || !cur.Ended)
+	sp.mu.Unlock()
+	if !stillClosing {
+		return false
+	}
+
 	// Phase 2: close herdr workspace (never deletes worktree or transcript).
 	if closeErr := sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": cand.workspaceID}, nil); closeErr != nil && !isHerdrNotFoundErr(closeErr) {
 		var he *HerdrError
-		sp.abortWorkerHibernation(cand.name, errors.As(closeErr, &he), now)
+		sp.abortWorkerHibernation(cand.name, cand.worker, cand.createdAt, errors.As(closeErr, &he), now)
 		return false
 	}
-	sp.finalizeHibernatedWorker(cand.name, cand.reason, cand.fault, now)
-	return true
+	return sp.finalizeHibernatedWorker(cand.name, cand.worker, cand.createdAt, cand.reason, cand.fault, now)
+}
+
+func (sp *Super) hasActiveWorkerWithSession(kind, session, machine string) bool {
+	session = strings.TrimSpace(session)
+	if sp == nil || session == "" {
+		return false
+	}
+	canon := kinds[kind]
+	if canon == "" {
+		canon = kind
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st == nil {
+		return false
+	}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Ended || w.Stopped || strings.TrimSpace(w.Session) != session {
+			continue
+		}
+		wkCanon := kinds[w.Kind]
+		if wkCanon == "" {
+			wkCanon = w.Kind
+		}
+		if wkCanon == canon && workerMachineID(w) == machine {
+			return true
+		}
+	}
+	return false
 }
 
 func (sp *Super) archiveWorkerSession(wk *Worker, subs []string, reason string, now time.Time) {
@@ -545,8 +593,14 @@ func (sp *Super) archiveWorkerSession(wk *Worker, subs []string, reason string, 
 		Thread: wk.Thread, CreatedBy: wk.CreatedBy, Subscribers: subs,
 		Reason: reason, Session: wk.Session, Ended: now,
 	})
+	if sp.hasActiveWorkerWithSession(wk.Kind, wk.Session, machine) {
+		return
+	}
 	if machine == "" {
 		sp.s.excludeSession(kind, wk.Session)
+		if txKind := sp.s.resolveTranscriptKind(wk.Kind); txKind != "" && txKind != kind {
+			sp.s.excludeSession(txKind, wk.Session)
+		}
 	} else if key := sessionExcludeKey(kind, wk.Session); key != "" {
 		go sp.s.syncRemotePaneContext(context.Background(), machine, nodePaneContext{
 			ExcludeSessions: []string{key},
@@ -554,35 +608,74 @@ func (sp *Super) archiveWorkerSession(wk *Worker, subs []string, reason string, 
 	}
 }
 
-func (sp *Super) finalizeHibernatedWorker(name, reason string, fault bool, now time.Time) {
-	sp.mu.Lock()
-	w := sp.st.Workers[name]
+func (sp *Super) workerLastActiveLocked(w *Worker) time.Time {
 	if w == nil {
+		return time.Time{}
+	}
+	lastAct := w.CreatedAt
+	for _, ts := range []time.Time{
+		w.ReportAt,
+		sp.gc.activity[w.Name],
+		sp.workerTurnAt[w.Name],
+		sp.workerPromptAt[w.Name],
+		sp.lastScreen[w.Name].since,
+	} {
+		if ts.After(lastAct) {
+			lastAct = ts
+		}
+	}
+	if w.IdleSince != nil && w.IdleSince.After(lastAct) {
+		lastAct = *w.IdleSince
+	}
+	return lastAct
+}
+
+func (sp *Super) finalizeHibernatedWorker(name string, old *Worker, createdAt time.Time, reason string, fault bool, now time.Time) bool {
+	sp.mu.Lock()
+	w, ok := sp.workerMatchesGenerationLocked(name, old, createdAt)
+	if !ok || w.Stopped {
 		sp.mu.Unlock()
-		return
+		return false
 	}
 	wkCopy, subs := *w, sp.workerSubscribersLocked(name)
+	lastAct := sp.workerLastActiveLocked(w)
 	sp.recordRecentlyClosedPaneLocked(w.PaneID, now)
 	sp.mu.Unlock()
-	sp.forgetWorkerTranscripts(name)
 
-	archived := !fault && strings.TrimSpace(wkCopy.Session) != ""
-	if archived {
-		sp.archiveWorkerSession(&wkCopy, subs, "hibernated", now)
+	if !fault && sp.s != nil && sp.isLocalMachine(wkCopy.Machine) && (wkCopy.Session != "" || wkCopy.PaneID != "") {
+		if mtime, ok := sp.s.workerTranscriptModTime(wkCopy.Kind, wkCopy.Session, wkCopy.PaneID, "", wkCopy.Cwd); ok && mtime.After(lastAct) {
+			lastAct = mtime
+		}
 	}
 
 	sp.mu.Lock()
-	w = sp.st.Workers[name]
-	if w == nil {
+	w, ok = sp.workerMatchesGenerationLocked(name, old, createdAt)
+	if !ok || w.Stopped {
 		sp.mu.Unlock()
-		return
+		return false
 	}
 	sp.cancelWorkerRetryLocked(name)
-	w.Ended, w.Hibernating, w.StartupFailed, w.IdleSince = true, false, false, nil
+	if latest := sp.workerLastActiveLocked(w); latest.After(lastAct) {
+		lastAct = latest
+	}
+	if w.Machine == "" && w.PaneID != "" {
+		if m := machineOf(w.PaneID); m != "" {
+			w.Machine = m
+		}
+	}
+	w.markEnded(now)
+	w.Hibernating, w.StartupFailed = false, false
+	if !lastAct.IsZero() {
+		t := lastAct
+		w.IdleSince = &t
+	}
+	w.PaneID, w.WorkspaceID = "", ""
 	if fault {
-		w.Status, w.PaneID, w.WorkspaceID = "failed", "", ""
-	} else {
+		w.Status = "failed"
+	} else if !w.ReportAt.IsZero() {
 		w.Status = "done"
+	} else {
+		w.Status = "idle"
 	}
 	for _, th := range sp.st.Threads {
 		if th != nil {
@@ -591,23 +684,31 @@ func (sp *Super) finalizeHibernatedWorker(name, reason string, fault bool, now t
 	}
 	// Keep auto-hibernation silent in the main chat timeline (#t27395): mark state dirty
 	// and wake SSE so sidebar/drawer reflect the ended resumable worker without chatter.
-	sp.changed()
+	sp.changedLocked()
 	hasDB := sp.db != nil
+	sp.forgetWorkerTranscripts(name)
 	sp.mu.Unlock()
+
+	archived := !fault && strings.TrimSpace(wkCopy.Session) != ""
+	if archived {
+		sp.archiveWorkerSession(&wkCopy, subs, "hibernated", now)
+	}
 	log.Printf("worker gc: hibernated %s (reason=%q, archived=%v, fault=%v)", name, reason, archived, fault)
 	if hasDB {
 		sp.flush()
 	}
+	return true
 }
 
-func (sp *Super) reconcileHibernatingWorker(ctx context.Context, name string, alive bool, now time.Time) {
+func (sp *Super) reconcileHibernatingWorker(ctx context.Context, r gcReconcile, now time.Time) {
 	sp.mu.Lock()
-	w := sp.st.Workers[name]
-	if w == nil || !w.Hibernating || sp.gc.closing[name] {
+	w, ok := sp.workerMatchesGenerationLocked(r.name, r.worker, r.createdAt)
+	if !ok || !w.Hibernating || w.Stopped || sp.isWorkerGCClosingLocked(w) {
 		sp.mu.Unlock()
 		return
 	}
 	fault, paneID, machine := isStartupEmptyShell(w), w.PaneID, workerMachineID(w)
+	alive := r.alive
 	sp.mu.Unlock()
 
 	if !alive && fault && paneID != "" && sp.s != nil && sp.s.herdr != nil {
@@ -621,8 +722,8 @@ func (sp *Super) reconcileHibernatingWorker(ctx context.Context, name string, al
 		}
 	}
 	if !alive {
-		sp.finalizeHibernatedWorker(name, "", fault, now)
+		sp.finalizeHibernatedWorker(r.name, r.worker, r.createdAt, "", fault, now)
 		return
 	}
-	sp.abortWorkerHibernation(name, true, now)
+	sp.abortWorkerHibernation(r.name, r.worker, r.createdAt, true, now)
 }

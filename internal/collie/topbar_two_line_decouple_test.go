@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,9 +13,7 @@ import (
 // transitions, and the existing Popover & keyboard accessibility flow stays intact.
 func TestTopbarTwoLineDecoupleContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -63,8 +60,15 @@ for (const [name, html] of [["web/index.html", webHTML], ["docs/demo/index.html"
   assert.ok(!topSlice.includes('nudge-txt') && !btn.includes('plan-b-nudge'), name + ": legacy hard-pill .plan-b-nudge/.nudge-txt must be removed");
   assert.ok(!topSlice.includes('id="collie-head-model"'), name + ": model must not live in Row 1");
 
+  assert.ok(subSlice.includes('id="collie-head-eng"'), name + ": Row 2 missing #collie-head-eng icon slot");
   assert.ok(subSlice.includes('id="collie-head-model"'), name + ": Row 2 missing #collie-head-model");
+  assert.ok(subSlice.includes('id="collie-head-effort"'), name + ": Row 2 missing #collie-head-effort slot");
   assert.ok(subSlice.includes('class="hdr-chev"'), name + ": Row 2 missing .hdr-chev");
+  assert.ok(
+    subSlice.indexOf('id="collie-head-eng"') < subSlice.indexOf('id="collie-head-model"')
+    && subSlice.indexOf('id="collie-head-model"') < subSlice.indexOf('id="collie-head-effort"'),
+    name + ": Row 2 must order engine icon -> model name -> effort",
+  );
   assert.ok(!subSlice.includes('id="collie-head-human"') && !subSlice.includes('id="collie-head-dot"'), name + ": state elements must not live in Row 2");
 }
 
@@ -90,6 +94,18 @@ for (const [name, css] of [["web/app.css", webCSS], ["docs/demo/app.css", demoCS
     /\.chp-sub\s*\{[^}]*min-height:\s*15px;/,
     name + ": .chp-sub must lock min-height to keep Row 2 vertically steady",
   );
+  assert.match(
+    css,
+    /\.chp-eng\s*\{[^}]*width:\s*12px;[^}]*height:\s*12px;[^}]*flex:\s*none;/,
+    name + ": .chp-eng must lock 12px faint icon box",
+  );
+  assert.match(
+    css,
+    /\.chp-effort\s*\{[^}]*white-space:\s*nowrap;/,
+    name + ": .chp-effort must stay inline without wrapping or pill box",
+  );
+  const effRule = css.match(/\.chp-effort\s*\{([^}]*)\}/);
+  assert.ok(effRule && !effRule[1].includes("border") && !effRule[1].includes("background"), name + ": .chp-effort must stay frameless without pill chrome");
   assert.ok(css.includes("#collie-head-human:empty"), name + ": empty idle state must collapse cleanly");
   assert.ok(css.includes("#collie-head-btn .dot.sm.warn"), name + ": header warn dot must have amber styling");
   assert.ok(!css.includes("#collie-head-model::before"), name + ": Row 2 model must not prepend middot separator");
@@ -156,6 +172,8 @@ function makeEl(id = "", tagName = "DIV") {
     matches(sel) { return sel === ":popover-open" ? el._popoverOpen : false; },
     getBoundingClientRect() { return { top: 9, bottom: 51, left: 8, right: 192, width: 184, height: 42 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 function okJSON(data) {
@@ -200,6 +218,8 @@ function makeHarness(bundlePath) {
     addEventListener() {}, removeEventListener() {},
   };
   const winListeners = new Map();
+  const modelFetchUrls = [];
+  let customModelCatalog = null;
   const ctx = {
     console, Math, Date, JSON, Set, Map, RegExp, Error, Promise, URL, URLSearchParams, Object, Array, Number, String, Boolean,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, queueMicrotask,
@@ -237,6 +257,11 @@ function makeHarness(bundlePath) {
     fetch: async (url) => {
       const u = String(url);
       if (u.startsWith("/api/models?")) {
+        modelFetchUrls.push(u);
+        const kind = new URL(u, "http://127.0.0.1").searchParams.get("kind") || "";
+        if (customModelCatalog && customModelCatalog[kind]) {
+          return okJSON(customModelCatalog[kind]);
+        }
         return okJSON({
           kind: "agy",
           default: "gemini-4-pro-medium",
@@ -259,14 +284,14 @@ function makeHarness(bundlePath) {
   const marker = "  boot();\n})();";
   const instrumented = src.replace(
     marker,
-    "  globalThis.__test = { renderCollieHead, renderCollieHeadPop, chpHeadState, chpHeadModelText, setSup: (s) => { sup = normSup(s); }, setModels: (k, info) => { modelInfoResolved[k + '@'] = info; } };\n})();",
+    "  globalThis.__test = { renderCollieHead, renderCollieHeadPop, chpHeadState, chpHeadModelText, chpPendingTargetName, onbHumanModelId, engineGlyph, setSup: (s) => { sup = normSup(s); }, setModels: (k, info) => { modelInfoResolved[k + '@'] = info; }, clearModels: () => { for (const k of Object.keys(modelInfoResolved)) delete modelInfoResolved[k]; for (const k of Object.keys(modelInfo)) delete modelInfo[k]; chpWarmCatalogKeys.clear(); }, setSettings: (s) => { chpSyncSettingsBase(s, sup.router); }, setPlugin: (p) => { pluginById.set(p.id, p); } };\n})();",
   );
   vm.runInNewContext(instrumented, ctx, { filename: bundlePath });
-  return { T: ctx.__test, I: ctx.CollieI18n, getEl };
+  return { T: ctx.__test, I: ctx.CollieI18n, getEl, modelFetchUrls, setCustomCatalog: (m) => { customModelCatalog = m; } };
 }
 
 for (const bundlePath of ["web/app.js", "docs/demo/app.js"]) {
-  const { T, I, getEl } = makeHarness(bundlePath);
+  const { T, I, getEl, modelFetchUrls, setCustomCatalog } = makeHarness(bundlePath);
   T.setModels("agy", {
     default: "gemini-4-pro-medium",
     models: [
@@ -377,13 +402,92 @@ for (const bundlePath of ["web/app.js", "docs/demo/app.js"]) {
   T.renderCollieHead();
   assert.equal(getEl("#collie-head-human").textContent, "Thinking…", bundlePath + ": EN working text");
   assert.equal(getEl("#collie-head-model").textContent, "Default model", bundlePath + ": EN model stays locked");
+
+  // 4) Cold-start prefix & date-stamp stripping, cross-kind catalog warmup (deduplicated), 12px engine icon, and explicit effort
+  I.setLang("zh");
+  assert.equal(T.onbHumanModelId("gateway:42:model-omega-261118"), "Model Omega", bundlePath + ": strips generic qualified prefix and trailing 6-digit date stamp");
+  assert.equal(T.onbHumanModelId("provider/org-tier:12:model-alpha-high"), "Model Alpha (High)", bundlePath + ": strips slash + qualified prefix and formats effort");
+
+  T.clearModels();
+  modelFetchUrls.length = 0;
+  setCustomCatalog({
+    "claude-custom": {
+      kind: "claude-custom",
+      default: "gateway:42:model-omega-261118",
+      models: [{ id: "gateway:42:model-omega-261118", label: "Model Omega 261118" }],
+      efforts: ["low", "medium", "high", "xhigh"],
+    },
+    claude: {
+      kind: "claude",
+      default: "claude-sonnet-4-6",
+      models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }],
+      efforts: ["low", "medium", "high"],
+    },
+  });
+  T.setPlugin({ id: "claude-custom", label: "Custom Claude", icon: "spark" });
+  T.setSup({
+    router: { alive: true, kind: "claude", model: "gateway:42:model-omega-261118", effort: "high", status: "idle", context: 22 },
+    workers: [],
+  });
+  T.setSettings({ router_kind: "claude-custom", router_model: "gateway:42:model-omega-261118", router_effort: "high" });
+  T.renderCollieHead();
+
+  // Immediately on cold start (before catalog fetch resolves): never exposes "gateway:42:" or date stamp, shows icon + effort inline
+  assert.ok(!getEl("#collie-head-model").textContent.includes("gateway") && !getEl("#collie-head-model").textContent.includes(":42:"), bundlePath + ": cold start must never expose qualified prefix: " + getEl("#collie-head-model").textContent);
+  assert.equal(getEl("#collie-head-model").textContent, "Model Omega", bundlePath + ": cold fallback renders clean short model name");
+  assert.equal(getEl("#collie-head-model").title, "gateway:42:model-omega-261118", bundlePath + ": hover title preserves exact raw model ID");
+  assert.equal(getEl("#collie-head-eng").hidden, false, bundlePath + ": engine icon visible on Row 2");
+  assert.equal(getEl("#collie-head-eng").innerHTML, T.engineGlyph("claude-custom"), bundlePath + ": engine icon uses plugin glyph mapping");
+  assert.equal(getEl("#collie-head-effort").hidden, false, bundlePath + ": explicit effort visible inline");
+  assert.equal(getEl("#collie-head-effort").textContent, "· 高", bundlePath + ": explicit high effort uses localized zh label · 高");
+
+  // Medium effort renders localized · 中 in zh and · Medium in en (never bare lowercase · medium)
+  T.setSup({
+    router: { alive: true, kind: "claude", model: "gateway:42:model-omega-261118", effort: "medium", status: "idle", context: 22 },
+    workers: [],
+  });
+  T.setSettings({ router_kind: "claude-custom", router_model: "gateway:42:model-omega-261118", router_effort: "medium" });
+  T.renderCollieHead();
+  assert.equal(getEl("#collie-head-effort").hidden, false, bundlePath + ": medium effort visible inline");
+  assert.equal(getEl("#collie-head-effort").textContent, "· 中", bundlePath + ": medium effort uses localized zh label · 中");
+  I.setLang("en");
+  T.renderCollieHead();
+  assert.equal(getEl("#collie-head-effort").textContent, "· Medium", bundlePath + ": medium effort uses localized en label · Medium");
+  I.setLang("zh");
+  T.setSup({
+    router: { alive: true, kind: "claude", model: "gateway:42:model-omega-261118", effort: "high", status: "idle", context: 22 },
+    workers: [],
+  });
+  T.setSettings({ router_kind: "claude-custom", router_model: "gateway:42:model-omega-261118", router_effort: "high" });
+  T.renderCollieHead();
+
+  // Re-rendering before/after warmup must not loop /api/models fetches for the same kind+rawId
+  const warmCount1 = modelFetchUrls.length;
+  assert.ok(warmCount1 >= 1, bundlePath + ": cold miss triggers background modelsFor warmup");
+  T.renderCollieHead();
+  assert.equal(modelFetchUrls.length, warmCount1, bundlePath + ": repeated renderCollieHead deduplicates warmup");
+
+  // Pending target name shares the same cross-kind resolver and prefix stripping
+  T.setSettings({ router_kind: "claude-custom", router_model: "org-tier:42:model-beta-261201", router_effort: "xhigh" });
+  T.setSup({
+    router: { alive: true, kind: "claude", model: "gateway:42:model-omega-261118", effort: "high", pending: true, status: "working", context: 22 },
+    workers: [],
+  });
+  T.renderCollieHead();
+  assert.ok(getEl("#collie-head-model").textContent.includes("Model Beta") && !getEl("#collie-head-model").textContent.includes("org-tier") && !getEl("#collie-head-model").textContent.includes("261201"), bundlePath + ": pending target name strips qualified prefix and date stamp");
+  assert.equal(getEl("#collie-head-effort").hidden, true, bundlePath + ": pending switch hides effort suffix");
+
+  // Built-in engine icon + hidden effort when unset or already embedded in label
+  T.setSettings({ router_kind: "codex", router_model: "gpt-5.4", router_effort: "" });
+  T.setSup({ router: { alive: true, kind: "codex", model: "gpt-5.4", effort: "", status: "idle", context: 15 }, workers: [] });
+  T.renderCollieHead();
+  assert.equal(getEl("#collie-head-eng").innerHTML, T.engineGlyph("codex"), bundlePath + ": built-in codex icon rendered");
+  assert.equal(getEl("#collie-head-effort").hidden, true, bundlePath + ": empty effort hides #collie-head-effort");
 }
 
 console.log("topbar two-line decouple contracts ok (HTML/CSS/JS across web + docs/demo)");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("topbar two-line decouple contract test failed: %v\n%s", err, string(out))
 	}

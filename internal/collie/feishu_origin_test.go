@@ -73,7 +73,7 @@ func spawnSyntheticWorker(sp *Super, name, thread, by, explicitOrigin, resume st
 		Session:     resume,
 	}
 	sp.st.Workers[name] = w
-	sp.changed()
+	sp.changedLocked()
 	return w
 }
 

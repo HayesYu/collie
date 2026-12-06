@@ -487,11 +487,7 @@ func (o *feishuOnboarder) notifyChanged() {
 		o.mgr.notifyChanged()
 		return
 	}
-	if o.sp != nil {
-		o.sp.mu.Lock()
-		o.sp.changed()
-		o.sp.mu.Unlock()
-	}
+	o.sp.markChanged()
 }
 
 // Status returns the current sanitized onboard session snapshot.
@@ -614,8 +610,8 @@ func (o *feishuOnboarder) ownerName() string {
 	if o.ownerNameOverride != nil {
 		return sanitizeFeishuOwnerName(*o.ownerNameOverride)
 	}
-	if o.sp != nil && o.sp.feishu != nil {
-		return o.sp.feishu.ownerDisplayName()
+	if name, ok := o.sp.feishuOwnerDisplayName(); ok {
+		return name
 	}
 	return sanitizeFeishuOwnerName(lark.cachedWho())
 }

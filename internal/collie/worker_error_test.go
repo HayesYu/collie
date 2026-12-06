@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -25,11 +24,18 @@ type workerErrMockPane struct {
 	session string
 }
 
+type workerErrSentKey struct {
+	paneID string
+	key    string
+}
+
 type workerErrMockHerdr struct {
 	mu       sync.Mutex
 	panes    []workerErrMockPane
 	prompts  []struct{ target, text string }
 	onPrompt func(target, text string)
+	closedWS []string
+	sentKeys []workerErrSentKey
 }
 
 func (m *workerErrMockHerdr) conn() *herdrConn {
@@ -147,6 +153,29 @@ func (m *workerErrMockHerdr) handle(method string, params map[string]any) (any, 
 			cb(target, text)
 		}
 		return map[string]any{"ok": true}, nil
+	case "pane.send_keys":
+		pid, _ := params["pane_id"].(string)
+		switch keys := params["keys"].(type) {
+		case []any:
+			for _, k := range keys {
+				if s, ok := k.(string); ok {
+					m.sentKeys = append(m.sentKeys, workerErrSentKey{paneID: pid, key: s})
+				}
+			}
+		case []string:
+			for _, k := range keys {
+				m.sentKeys = append(m.sentKeys, workerErrSentKey{paneID: pid, key: k})
+			}
+		case string:
+			m.sentKeys = append(m.sentKeys, workerErrSentKey{paneID: pid, key: keys})
+		}
+		m.mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	case "workspace.close":
+		ws, _ := params["workspace_id"].(string)
+		m.closedWS = append(m.closedWS, ws)
+		m.mu.Unlock()
+		return map[string]any{"ok": true}, nil
 	default:
 		m.mu.Unlock()
 		return map[string]any{"ok": true}, nil
@@ -181,6 +210,18 @@ func (m *workerErrMockHerdr) lastPrompt() (string, string) {
 	return p.target, p.text
 }
 
+func (m *workerErrMockHerdr) closedWorkspaces() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.closedWS...)
+}
+
+func (m *workerErrMockHerdr) sentKeyLog() []workerErrSentKey {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]workerErrSentKey(nil), m.sentKeys...)
+}
+
 func newWorkerErrTestEnv(t *testing.T, panes []workerErrMockPane) (*Server, *Super, *workerErrMockHerdr) {
 	t.Helper()
 	home := t.TempDir()
@@ -197,19 +238,26 @@ func newWorkerErrTestEnv(t *testing.T, panes []workerErrMockPane) (*Server, *Sup
 	st.Settings.WorkerIdleGCMinutes = -1
 	st.Settings.StallMinutes = 0
 	sp := &Super{
-		s:                      s,
-		db:                     db,
-		dir:                    home,
-		st:                     st,
-		subs:                   map[chan struct{}]bool{},
-		routerLaunching:        true, // keep router triggers queued without spawning a real router binary
-		routerDebounceDisabled: true, // unit tests in this fixture drive synchronous tick() steps directly
-		lastScreen:             map[string]screenMark{},
-		transcripts:            map[string]*transcript{},
-		noAgent:                map[string]time.Time{},
-		sayDedup:               map[string]sayReceipt{},
-		workerRetryWaits:       []time.Duration{25 * time.Millisecond, 40 * time.Millisecond},
-		workerFastSettleDelay:  20 * time.Millisecond,
+		s:    s,
+		db:   db,
+		dir:  home,
+		st:   st,
+		subs: map[chan struct{}]bool{},
+		routerRuntime: routerRuntime{
+			routerLaunching: true, // keep router triggers queued without spawning a real router binary
+		},
+		deliveryQueue: deliveryQueue{
+			routerDebounceDisabled: true, // unit tests in this fixture drive synchronous tick() steps directly
+			sayDedup:               map[string]sayReceipt{},
+		},
+		workerRuntime: workerRuntime{
+			lastScreen:                map[string]screenMark{},
+			transcripts:               map[string]*transcript{},
+			noAgent:                   map[string]time.Time{},
+			workerRetryWaits:          []time.Duration{25 * time.Millisecond, 40 * time.Millisecond},
+			workerRateLimitRetryWaits: []time.Duration{30 * time.Millisecond, 45 * time.Millisecond, 60 * time.Millisecond},
+			workerFastSettleDelay:     20 * time.Millisecond,
+		},
 	}
 	s.sup = sp
 	t.Cleanup(func() {
@@ -654,24 +702,36 @@ func TestWorkerNormalReportRemainsDone(t *testing.T) {
 	}
 
 	// Worker calls `collie report` cleanly, then settles to "done" even though
-	// its screen discusses 502/429 test output.
+	// its screen discusses 502/429 test output inside a tool block before its
+	// closing reply.
 	if err := sp.Report("wk-ok", "Fixed 502 and 429 retry handling; all tests passed."); err != nil {
 		t.Fatalf("Report: %v", err)
 	}
-	mock.setPane("wk-ok", "done", "PASS TestWorker502\nAPI Error: 502 mock\n❯ ")
+	mock.setPane("wk-ok", "done", strings.Join([]string{
+		"⏺ Bash(go test ./...)",
+		"  ⎿ PASS TestWorker502",
+		"    API Error: 502 mock",
+		"● Fixed 502 and 429 retry handling; all tests passed.",
+		"❯ ",
+	}, "\n"))
 	sp.tick(ctx)
 
 	sp.mu.Lock()
 	w := sp.st.Workers["wk-ok"]
-	if w.Status != "done" || w.LastError != "" || w.RetryCount != 0 {
-		t.Fatalf("reported worker = (status=%q retry=%d last_error=%q), want done/0/empty", w.Status, w.RetryCount, w.LastError)
-	}
+	wStatus, wRetry, wErr := w.Status, w.RetryCount, w.LastError
+	var errEntries []*Entry
 	for _, e := range sp.st.Entries {
 		if e.Tone == "error" {
-			t.Fatalf("unexpected error entry after normal report: %+v", e)
+			errEntries = append(errEntries, e)
 		}
 	}
 	sp.mu.Unlock()
+	if wStatus != "done" || wErr != "" || wRetry != 0 {
+		t.Fatalf("reported worker = (status=%q retry=%d last_error=%q), want done/0/empty", wStatus, wRetry, wErr)
+	}
+	if len(errEntries) > 0 {
+		t.Fatalf("unexpected error entry after normal report: %+v", errEntries)
+	}
 
 	if mock.promptCount() != 0 {
 		t.Fatalf("reported worker triggered %d retries, want 0", mock.promptCount())
@@ -1063,11 +1123,413 @@ func TestWorkerRegionRestricted400SingleShortRetryAndFallback(t *testing.T) {
 	})
 }
 
+func TestWorkerRateLimit429LongBackoffAndExhaustion(t *testing.T) {
+	t.Parallel()
+
+	if len(workerRateLimitRetryWait) != 3 ||
+		workerRateLimitRetryWait[0] != 30*time.Second ||
+		workerRateLimitRetryWait[1] != 60*time.Second ||
+		workerRateLimitRetryWait[2] != 120*time.Second {
+		t.Fatalf("workerRateLimitRetryWait = %v, want [30s 60s 120s]", workerRateLimitRetryWait)
+	}
+
+	// 1. Classification matrix: 429 / RPM rate-limit variants (including exceeded retry limit)
+	//    route into long rate-limit backoff; 5xx exceeded retry limit stays normal retryable;
+	//    non-429/5xx or quota-exhausted variants remain non-retryable.
+	classCases := []struct {
+		name      string
+		msg       string
+		retryable bool
+		rateLimit bool
+	}{
+		{"codex exceeded retry limit 429", "exceeded retry limit, last status: 429 Too Many Requests", true, true},
+		{"codex exceeded retry limit bare 429", "exceeded retry limit, last status: 429", true, true},
+		{"exceeded retry limit RateLimitExceeded", "exceeded retry limit: RateLimitExceeded", true, true},
+		{"exceeded retry limit EndpointRPMExceeded", "exceeded retry limit: EndpointRPMExceeded", true, true},
+		{"standalone EndpointRPMExceeded", "EndpointRPMExceeded: requests per minute limit exceeded", true, true},
+		{"standalone RateLimitExceeded", "RateLimitExceeded: too many requests in current window", true, true},
+		{"stream 429", "stream error: unexpected status 429 Too Many Requests", true, true},
+		{"exceeded retry limit 503", "exceeded retry limit, last status: 503 Service Unavailable", true, false},
+		{"exceeded retry limit 502", "exceeded retry limit, last status: 502 Bad Gateway", true, false},
+		{"exceeded retry limit 400", "exceeded retry limit, last status: 400 Bad Request", false, false},
+		{"exceeded retry limit 401", "exceeded retry limit, last status: 401 Unauthorized", false, false},
+		{"exceeded retry limit 403", "exceeded retry limit, last status: 403 Forbidden", false, false},
+		{"exceeded retry limit 404", "exceeded retry limit, last status: 404 Not Found", false, false},
+		{"exceeded retry limit 422", "exceeded retry limit, last status: 422 Unprocessable Entity", false, false},
+		{"bare exceeded retry limit", "exceeded retry limit", false, false},
+		{"429 insufficient_quota stays permanent", "exceeded retry limit, last status: 429 insufficient_quota", false, false},
+		{"429 usage limit stays permanent", "API Error: 429 You've hit your usage limit · resets 5am", false, false},
+	}
+	for _, tc := range classCases {
+		t.Run("classify/"+tc.name, func(t *testing.T) {
+			if got := workerSummaryError(tc.msg); got == "" {
+				t.Fatalf("workerSummaryError(%q) = empty, want match", tc.msg)
+			}
+			cls := classifyWorkerAPIError(tc.msg)
+			if cls.Retryable != tc.retryable || cls.RateLimit != tc.rateLimit {
+				t.Fatalf("classifyWorkerAPIError(%q) = %+v, want retryable=%v rateLimit=%v", tc.msg, cls, tc.retryable, tc.rateLimit)
+			}
+		})
+	}
+
+	// 2. End-to-end recovery on retry #2 preserving context via workerRetryPrompt.
+	t.Run("recovers on 429 exceeded retry limit backoff", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-429-ok", paneID: "w12:p1", wsID: "w12", kind: "codex", status: "working", cwd: "/tmp", screen: "Working..."},
+		})
+		sp.st.Workers["wk-429-ok"] = &Worker{
+			Name: "wk-429-ok", Kind: "codex", Cwd: "/tmp", Task: "refactor parser",
+			Thread: mainThread, PaneID: "w12:p1", WorkspaceID: "w12",
+			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+		}
+
+		// Turn 1 hits Codex 429 retry limit -> schedules retry #1/3.
+		mock.setPane("wk-429-ok", "done", "• Checking code\n■ exceeded retry limit, last status: 429 Too Many Requests\n› ")
+		sp.tick(ctx)
+		sp.mu.Lock()
+		w := sp.st.Workers["wk-429-ok"]
+		if w.Status != "retrying" || w.RetryCount != 1 || !strings.Contains(w.LastError, "429") || len(sp.st.Triggers) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("after 1st 429: status=%q retry=%d last_error=%q triggers=%d", w.Status, w.RetryCount, w.LastError, len(sp.st.Triggers))
+		}
+		sp.mu.Unlock()
+
+		waitUntil(t, 2*time.Second, "429 retry #1 prompt", func() bool { return mock.promptCount() == 1 })
+		_, prompt1 := mock.lastPrompt()
+		if !strings.Contains(prompt1, workerRetryMark) {
+			t.Fatalf("retry #1 prompt missing retry anchor: %q", prompt1)
+		}
+
+		// Retry #1 hits EndpointRPMExceeded -> schedules retry #2/3.
+		mock.setPane("wk-429-ok", "working", "› "+workerRetryPrompt+"\nThinking...")
+		sp.tick(ctx)
+		mock.setPane("wk-429-ok", "done", "› "+workerRetryPrompt+"\n■ exceeded retry limit: EndpointRPMExceeded\n› ")
+		sp.tick(ctx)
+		sp.mu.Lock()
+		if w.Status != "retrying" || w.RetryCount != 2 || len(sp.st.Triggers) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("after 2nd 429: status=%q retry=%d triggers=%d", w.Status, w.RetryCount, len(sp.st.Triggers))
+		}
+		sp.mu.Unlock()
+
+		// Retry #2 succeeds cleanly.
+		waitUntil(t, 2*time.Second, "429 retry #2 prompt", func() bool { return mock.promptCount() == 2 })
+		mock.setPane("wk-429-ok", "working", "› "+workerRetryPrompt+"\nFinishing...")
+		sp.tick(ctx)
+		mock.setPane("wk-429-ok", "done", "› "+workerRetryPrompt+"\n• Refactor complete and all tests pass.\n› ")
+		sp.tick(ctx)
+
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if w.Status != "done" || w.RetryCount != 0 || w.LastError != "" {
+			t.Fatalf("after 429 recovery: status=%q retry=%d last_error=%q, want done/0/empty", w.Status, w.RetryCount, w.LastError)
+		}
+		if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "finished a turn") {
+			t.Fatalf("expected 1 normal turn-finished trigger, got %+v", sp.st.Triggers)
+		}
+	})
+
+	// 3. End-to-end exhaustion after 3 rate-limit retries -> terminal error + router handoff trigger.
+	t.Run("exhausts 3 rate-limit retries then notifies router", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-429-fail", paneID: "w13:p1", wsID: "w13", kind: "codex", status: "working", cwd: "/tmp", screen: "Working..."},
+		})
+		sp.st.Workers["wk-429-fail"] = &Worker{
+			Name: "wk-429-fail", Kind: "codex", Cwd: "/tmp", Task: "audit repo",
+			Thread: mainThread, PaneID: "w13:p1", WorkspaceID: "w13",
+			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+		}
+
+		errBanner := "■ exceeded retry limit, last status: 429 Too Many Requests"
+		mock.setPane("wk-429-fail", "done", errBanner+"\n› ")
+		sp.tick(ctx)
+		for attempt := 1; attempt <= 3; attempt++ {
+			want := attempt
+			waitUntil(t, 2*time.Second, "429 retry prompt", func() bool { return mock.promptCount() == want })
+			mock.setPane("wk-429-fail", "working", "› "+workerRetryPrompt+"\n...")
+			sp.tick(ctx)
+			mock.setPane("wk-429-fail", "done", "› "+workerRetryPrompt+"\n"+errBanner+"\n› ")
+			sp.tick(ctx)
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		if got := mock.promptCount(); got != 3 {
+			t.Fatalf("expected exactly 3 rate-limit retries, got %d", got)
+		}
+		sp.mu.Lock()
+		w := sp.st.Workers["wk-429-fail"]
+		st, rc, le := w.Status, w.RetryCount, w.LastError
+		trigs := append([]*Trigger(nil), sp.st.Triggers...)
+		sp.mu.Unlock()
+		if st != "error" || rc != 3 || !strings.Contains(le, "429") {
+			t.Fatalf("after 429 exhaustion: status=%q retry=%d last_error=%q, want error/3/429", st, rc, le)
+		}
+		if len(trigs) != 1 || !strings.Contains(trigs[0].Text, "after 3 automatic retries") || !strings.Contains(trigs[0].Text, "429") {
+			t.Fatalf("expected router handoff trigger after 3 retries, got %+v", trigs)
+		}
+	})
+
+	// 4. Orphaned retrying worker restored across hub restart honors 3-step rate-limit schedule.
+	t.Run("orphaned retrying at attempt 3 resumes rate-limit backoff", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+			{name: "wk-429-orphan", paneID: "w14:p1", wsID: "w14", kind: "codex", status: "idle", cwd: "/tmp", screen: "■ exceeded retry limit, last status: 429 Too Many Requests\n› "},
+		})
+		sp.st.Workers["wk-429-orphan"] = &Worker{
+			Name: "wk-429-orphan", Kind: "codex", Cwd: "/tmp", Task: "resume task",
+			Thread: mainThread, PaneID: "w14:p1", WorkspaceID: "w14",
+			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute),
+			Status: "retrying", RetryCount: 3, LastError: "exceeded retry limit, last status: 429 Too Many Requests",
+		}
+		sp.tick(ctx)
+		waitUntil(t, 2*time.Second, "orphaned 429 retry #3 prompt", func() bool { return mock.promptCount() == 1 })
+		sp.mu.Lock()
+		st, rc := sp.st.Workers["wk-429-orphan"].Status, sp.st.Workers["wk-429-orphan"].RetryCount
+		sp.mu.Unlock()
+		if st != "retrying" || rc != 3 {
+			t.Fatalf("orphaned 429 worker = (%q, %d), want retrying/3", st, rc)
+		}
+	})
+}
+
+func TestWorkerHardQuota429Classification(t *testing.T) {
+	t.Parallel()
+
+	// Hard quota exhaustion: providers (e.g. quota-limited gateways) wrap the
+	// exhausted-quota message in an HTTP 429. Retrying is guaranteed to fail,
+	// so classification must stay terminal instead of entering backoff.
+	hardCases := []string{
+		"API Error: 429 已达到 模型套餐 用量上限",
+		"⚠ insufficient_quota",
+		"⚠ quota exceeded",
+		"⚠ usage limit",
+		"⚠ Individual quota reached",
+		"用量已达上限",
+		"配额已满",
+		"用量已用尽",
+	}
+	for _, msg := range hardCases {
+		if !isQuotaExhaustedError(msg) {
+			t.Errorf("isQuotaExhaustedError(%q) = false, want true", msg)
+		}
+		if cls := classifyWorkerAPIError(msg); cls.Retryable || cls.RateLimit {
+			t.Errorf("classifyWorkerAPIError(%q) = %+v, want terminal non-retryable", msg, cls)
+		}
+	}
+
+	// Transient RPM/TPM bursts keep the existing long-backoff retry path.
+	transientCases := []struct {
+		msg           string
+		wantRateLimit bool
+	}{
+		{"API Error: 429 Too Many Requests", true},
+		{"Rate limit exceeded, try again in 30s", true},
+		{"429 requests per minute, try again in 5s", false},
+	}
+	for _, tc := range transientCases {
+		if isQuotaExhaustedError(tc.msg) {
+			t.Errorf("isQuotaExhaustedError(%q) = true, want false for a transient rate burst", tc.msg)
+		}
+		cls := classifyWorkerAPIError(tc.msg)
+		if !cls.Retryable || cls.RateLimit != tc.wantRateLimit {
+			t.Errorf("classifyWorkerAPIError(%q) = %+v, want retryable=true rateLimit=%v", tc.msg, cls, tc.wantRateLimit)
+		}
+	}
+
+	// Prose that merely approaches, negates, or asks about the limit must not
+	// be read as exhaustion.
+	nearMisses := []string{
+		"⚠ 用量已接近上限",
+		"未达到用量上限",
+		"没有超过用量上限",
+		"已接近用量上限",
+		"查询 模型套餐 用量上限",
+		"查看当前用量上限",
+	}
+	for _, nearMiss := range nearMisses {
+		if isQuotaExhaustedError(nearMiss) {
+			t.Fatalf("isQuotaExhaustedError(%q) = true, want false", nearMiss)
+		}
+		if hardQuotaLineMatches(nearMiss) {
+			t.Fatalf("hardQuotaLineMatches(%q) = true, want false", nearMiss)
+		}
+	}
+	// Affirmative phrasing still classifies as exhaustion.
+	for _, hard := range []string{"已达到 模型套餐 用量上限", "用量已达上限", "用量上限已达到", "已超出用量上限"} {
+		if !isQuotaExhaustedError(hard) {
+			t.Fatalf("isQuotaExhaustedError(%q) = false, want true", hard)
+		}
+	}
+
+	// Reset hints survive into the router-facing trigger.
+	trigger := formatWorkerHardQuotaTrigger("wk-q", "claude", "API Error: 429 quota exceeded, resets in 4h 12m")
+	for _, want := range []string{"hard quota-exhausted", "(resets 4h 12m)", "another available engine", "kind=claude"} {
+		if !strings.Contains(trigger, want) {
+			t.Fatalf("formatWorkerHardQuotaTrigger missing %q:\n%s", want, trigger)
+		}
+	}
+}
+
+func TestDetectWorkerHardQuotaScreen(t *testing.T) {
+	t.Parallel()
+
+	positive := []struct {
+		name     string
+		screen   string
+		wantLine string
+	}{
+		{
+			name:     "model plan zh while retrying",
+			screen:   "⎿ API Error: 429 已达到 模型套餐 用量上限\nRetrying… attempt 2/10",
+			wantLine: "API Error: 429 已达到 模型套餐 用量上限",
+		},
+		{
+			name:     "insufficient_quota json while retrying",
+			screen:   "■ API Error: 429 {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota\"}}\nRetrying after a temporary model interruption… (attempt 3/10)",
+			wantLine: "API Error: 429 {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota\"}}",
+		},
+		{
+			name:     "zh request failed quota while retrying",
+			screen:   "请求失败: 配额已用完\n正在重试 (attempt 2 of 10)",
+			wantLine: "请求失败: 配额已用完",
+		},
+	}
+	for _, tc := range positive {
+		msg, ok := detectWorkerHardQuotaScreen(tc.screen, "")
+		if !ok || msg != tc.wantLine {
+			t.Errorf("%s: detectWorkerHardQuotaScreen() = (%q, %v), want (%q, true)", tc.name, msg, ok, tc.wantLine)
+		}
+	}
+
+	negative := []struct {
+		name   string
+		screen string
+		task   string
+	}{
+		{
+			name:   "quota banner without an in-progress retry loop",
+			screen: "⎿ API Error: 429 已达到 模型套餐 用量上限",
+		},
+		{
+			name:   "transient rpm burst in the same window",
+			screen: "API Error: 429 usage limit\n429 requests per minute, try again in 5s\nRetrying… attempt 2/10",
+		},
+		{
+			name:   "prose about an approaching limit",
+			screen: "We are approaching the usage limit for this plan\nRetrying… attempt 2/10",
+		},
+		{
+			name:   "near-miss zh limit prose",
+			screen: "API Error: 429 用量已接近上限\nRetrying… attempt 2/10",
+		},
+		{
+			name:   "negated zh limit prose",
+			screen: "API Error: 429 未达到用量上限\nRetrying… attempt 2/10",
+		},
+		{
+			name: "code diff mentioning retry and usage limit does not kill a live worker",
+			screen: "diff --git a/internal/collie/worker_error.go b/internal/collie/worker_error.go\n" +
+				"- // retry: usage limit handling\n" +
+				"+ if retry && usageLimit {\n" +
+				"+ \treturn \"usage limit reached\"\n" +
+				"+ }\n" +
+				"Retrying… attempt 2/10",
+		},
+		{
+			name: "detector source snippet mentioning retry and usage limit",
+			screen: "internal/collie/worker_error.go:199: workerCLIRetryLoopRe = regexp.MustCompile(`(?i)(?:\\bretry(?:ing)?\\b|usage limit)`)\n" +
+				"Retrying… attempt 2/10",
+		},
+		{
+			name: "worker task brief echoed with usage limit wording",
+			screen: "❯ Investigate why the CLI reports usage limit and add a retry banner test under internal/collie.\n" +
+				"Retrying… attempt 2/10",
+			task: "Investigate why the CLI reports usage limit and add a retry banner test under internal/collie.",
+		},
+	}
+	for _, tc := range negative {
+		if msg, ok := detectWorkerHardQuotaScreen(tc.screen, tc.task); ok {
+			t.Errorf("%s: detectWorkerHardQuotaScreen() = (%q, true), want no detection", tc.name, msg)
+		}
+	}
+}
+
+func TestWatchdogAbortsHardQuota429(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const screen = "⎿ API Error: 429 已达到 模型套餐 用量上限\nRetrying… attempt 2/10"
+
+	_, sp, mock := newWorkerErrTestEnv(t, []workerErrMockPane{
+		{name: "wk-quota", paneID: "w1:p1", wsID: "w1", kind: "claude", status: "working", cwd: "/tmp", screen: screen},
+	})
+	sp.st.Workers["wk-quota"] = &Worker{
+		Name: "wk-quota", Kind: "claude", Cwd: "/tmp", Task: "fix the importer",
+		Thread: mainThread, PaneID: "w1:p1", WorkspaceID: "w1",
+		CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
+	}
+	live := map[string]liveAgent{
+		"wk-quota": {Name: "wk-quota", Pane: "w1:p1", Kind: "claude", Status: "working"},
+	}
+
+	// First pass only arms the re-scan confirmation window; nothing is aborted.
+	t0 := time.Now()
+	sp.watchdogAt(ctx, live, false, false, t0)
+	sp.mu.Lock()
+	w := sp.st.Workers["wk-quota"]
+	status, ended, lastErr := w.Status, w.Ended, w.LastError
+	sp.mu.Unlock()
+	if status != "working" || ended || lastErr != "" {
+		t.Fatalf("first watchdog pass must only arm confirmation, got status=%q ended=%v err=%q", status, ended, lastErr)
+	}
+
+	// Second pass past the 2.5s window aborts the futile CLI retry loop.
+	sp.watchdogAt(ctx, live, false, false, t0.Add(3*time.Second))
+
+	sp.mu.Lock()
+	status, ended, lastErr, note := w.Status, w.Ended, w.LastError, w.Note
+	trigs := append([]*Trigger(nil), sp.st.Triggers...)
+	sp.mu.Unlock()
+
+	if !ended || status != "error" {
+		t.Fatalf("worker after hard-quota abort = status=%q ended=%v, want error/true", status, ended)
+	}
+	for _, want := range []string{"额度已耗尽", "模型套餐 用量上限"} {
+		if !strings.Contains(lastErr, want) {
+			t.Fatalf("LastError = %q, want it to carry %q", lastErr, want)
+		}
+	}
+	if note != lastErr {
+		t.Fatalf("Note = %q, want it to mirror LastError %q", note, lastErr)
+	}
+	if len(trigs) != 1 {
+		t.Fatalf("triggers = %d, want exactly 1 router hand-off trigger", len(trigs))
+	}
+	trig := trigs[0]
+	if trig.Source != "worker" || trig.From != "wk-quota" || trig.Ref != "wk-quota" {
+		t.Fatalf("trigger source/from/ref = %q/%q/%q, want worker/wk-quota/wk-quota", trig.Source, trig.From, trig.Ref)
+	}
+	for _, want := range []string{"hard quota-exhausted", "another available engine", "kind=claude", "模型套餐 用量上限"} {
+		if !strings.Contains(trig.Text, want) {
+			t.Fatalf("trigger text missing %q:\n%s", want, trig.Text)
+		}
+	}
+	// The pane is interrupted and torn down so the CLI's retries stop at once.
+	if got := mock.sentKeyLog(); len(got) != 1 || got[0].paneID != "w1:p1" || got[0].key != "esc" {
+		t.Fatalf("sent keys = %+v, want exactly one esc to w1:p1", got)
+	}
+	if got := mock.closedWorkspaces(); len(got) != 1 || got[0] != "w1" {
+		t.Fatalf("closed workspaces = %v, want exactly [w1]", got)
+	}
+}
+
 func TestWorkerErrorFrontendContract(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	for _, pair := range [][2]string{
 		{"web/app.js", "docs/demo/app.js"},
@@ -1106,11 +1568,13 @@ for (const lang of ["zh", "en"]) {
     assert.equal(I.t("st.error"), "出错");
     assert.equal(I.t("st.retrying"), "重试中");
     assert.equal(I.t("st.done"), "已完成");
+    assert.equal(I.t("side.errInterruptedSub"), "已中断，点开查看");
     assert.equal(I.t("worker.errorToast", { title: "w1" }), "w1 已出错");
   } else {
     assert.equal(I.t("st.error"), "Error");
     assert.equal(I.t("st.retrying"), "Retrying");
     assert.equal(I.t("st.done"), "Done");
+    assert.equal(I.t("side.errInterruptedSub"), "Interrupted · click to view");
     assert.equal(I.t("worker.errorToast", { title: "w1" }), "w1 errored");
     assert.equal(
       I.localizeEventText("wk-1 出错了（已自动重试 2 次）：API Error: 502 Bad Gateway", "en"),
@@ -1119,21 +1583,35 @@ for (const lang of ["zh", "en"]) {
   }
 }
 
-// 2. CSS distinct visual rules for error / retrying vs done (including forced-colors fallback)
+// 2. CSS distinct visual rules: calm auto-retrying in sidebar, prominent terminal error in 工作中 (calmed in 散养的), amber retrying inside drawer
 for (const token of [
   ".dot.error {",
   ".dot.retrying {",
   ".status.error {",
   ".status.retrying {",
   ".sr-dot.error {",
-  ".item.is-error {",
+  ".item.is-error { background: var(--danger-soft); }",
+  ".side.is-plan-a .item.is-error {",
+  ".side.is-plan-a #recent-list .item.is-error {",
   ".item .name .item-st-badge.is-error {",
-  ".chip.is-error {",
+  ".wd-err-banner.is-retrying {",
+  ".wd-err-banner.is-error {",
   ".td-worker.is-error {",
   'a.worker-link[data-worker-status="error"]',
 ]) {
   assert.ok(cssSrc.includes(token), "web/app.css missing " + token);
   assert.ok(demoCssSrc.includes(token), "docs/demo/app.css out of sync for " + token);
+}
+for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
+  assert.ok(!/\.item\.is-retrying\s*\{/.test(css), name + " must not style .item.is-retrying with amber wash");
+  assert.ok(!/\.item \.name \.item-st-badge\.is-retrying\s*\{/.test(css), name + " must not style .item-st-badge.is-retrying");
+  assert.ok(!/\.sr-agent\.is-retrying\s*\{/.test(css), name + " must not style .sr-agent.is-retrying with amber wash");
+  const errRowRule = css.match(/\.side\.is-plan-a \.item\.is-error\s*\{([^}]*)\}/);
+  assert.ok(errRowRule && errRowRule[1].includes("var(--danger-soft)"), name + " active .item.is-error must highlight terminal failures");
+  const errBadgeRule = css.match(/\.item \.name \.item-st-badge\.is-error\s*\{([^}]*)\}/);
+  assert.ok(errBadgeRule && errBadgeRule[1].includes("var(--danger)"), name + " .item-st-badge.is-error must use danger accent");
+  const retiredErrRule = css.match(/\.side\.is-plan-a #recent-list \.item\.is-error\s*\{([^}]*)\}/);
+  assert.ok(retiredErrRule && retiredErrRule[1].includes("background: transparent"), name + " retired #recent-list .item.is-error must stay neutral");
 }
 
 // 3. Frontend status precedence: never let raw "done"/"idle" agent status hide worker "error"/"retrying"
@@ -1192,9 +1670,7 @@ for (const [name, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCs
   assert.ok(rpDot && rpDot[1].includes("width: 6px; height: 6px;") && rpDot[1].includes("box-shadow: none;"), name + " .router-pending-bar .dot.blocked must be 6px with no heavy halo");
 }
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("frontend contract failed: %v\n%s", err, string(out))
 	}

@@ -2,7 +2,6 @@ package collie
 
 import (
 	"encoding/json"
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -188,10 +187,7 @@ func TestSuperSayInPlacePersistenceAndHybridThread(t *testing.T) {
 
 func TestUnreadReplyUXStateMachineAndPlanABJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 
 	jsTest := `
@@ -276,6 +272,8 @@ function makeEl(id = "") {
     requestSubmit() { el.dispatch("submit"); },
     getBoundingClientRect() { return { top: 0, bottom: el.clientHeight || 600, left: 0, right: 800, width: 800, height: el.clientHeight || 600 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -726,8 +724,7 @@ const mkEntry = (num, role, text, extra = {}) => ({
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("unread-reply-ux JS tests failed: %v\n%s", err, string(out))
 	}

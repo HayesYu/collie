@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -180,12 +179,14 @@ func TestClaudeSecurityNotesAnswerTrustAutoEnter(t *testing.T) {
 	st := defaultState(home)
 	st.Settings.AskPermissions = true
 	sp := &Super{
-		s:         s,
-		db:        db,
-		dir:       home,
-		st:        st,
-		subs:      map[chan struct{}]bool{},
-		lastTrust: map[string]time.Time{},
+		s:    s,
+		db:   db,
+		dir:  home,
+		st:   st,
+		subs: map[chan struct{}]bool{},
+		workerRuntime: workerRuntime{
+			lastTrust: map[string]time.Time{},
+		},
 	}
 
 	// 1. Router (via trustOwnDir) auto-presses Enter even when AskPermissions == true,
@@ -226,9 +227,7 @@ func TestClaudeSecurityNotesAnswerTrustAutoEnter(t *testing.T) {
 
 func TestReadDialogFiltersBlockArtLogoJS(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not available")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	script := `
 const fs = require("fs");
@@ -282,9 +281,7 @@ for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", d
 }
 console.log("READ_DIALOG_BLOCK_ART_OK");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("readDialog JS test failed: %v\n%s", err, string(out))
 	}
@@ -303,16 +300,18 @@ func TestCodexRateLimitAndContextWindowErrors(t *testing.T) {
 	retry429Line := `■ exceeded retry limit, last status: 429 Too Many Requests`
 	retry429Wrapped := "■ exceeded retry limit, last status:\n429 Too Many Requests\n\n› Ask Codex to do anything\n\n  gpt-5.4 · 80% left · ~/repo\n"
 
-	// 1. Direct detection + non-retryable classification (including wrapped variants).
+	// 1. Direct detection + classification (context window is permanent; 429 retry limit is rate-limit retryable).
 	for _, tc := range []struct {
-		name   string
-		screen string
-		want   string
+		name          string
+		screen        string
+		want          string
+		wantRetryable bool
+		wantRateLimit bool
 	}{
-		{"context window unwrapped", ctxWindowLine + "\n\n› Ask Codex to do anything\n", "exceeds the context window"},
-		{"context window wrapped", ctxWindowWrapped, "exceeds the context window"},
-		{"429 exceeded retry limit unwrapped", retry429Line + "\n\n› Ask Codex to do anything\n", "429 Too Many Requests"},
-		{"429 exceeded retry limit wrapped", retry429Wrapped, "429 Too Many Requests"},
+		{"context window unwrapped", ctxWindowLine + "\n\n› Ask Codex to do anything\n", "exceeds the context window", false, false},
+		{"context window wrapped", ctxWindowWrapped, "exceeds the context window", false, false},
+		{"429 exceeded retry limit unwrapped", retry429Line + "\n\n› Ask Codex to do anything\n", "429 Too Many Requests", true, true},
+		{"429 exceeded retry limit wrapped", retry429Wrapped, "429 Too Many Requests", true, true},
 	} {
 		t.Run("detect/"+tc.name, func(t *testing.T) {
 			msg := agentStopLine(tc.screen, "")
@@ -320,8 +319,8 @@ func TestCodexRateLimitAndContextWindowErrors(t *testing.T) {
 				t.Fatalf("agentStopLine() = %q, want substring %q", msg, tc.want)
 			}
 			cls := classifyWorkerAPIError(msg)
-			if cls.Message == "" || cls.Retryable {
-				t.Fatalf("classifyWorkerAPIError(%q) = %+v, want non-retryable error", msg, cls)
+			if cls.Message == "" || cls.Retryable != tc.wantRetryable || cls.RateLimit != tc.wantRateLimit {
+				t.Fatalf("classifyWorkerAPIError(%q) = %+v, want retryable=%v rateLimit=%v", msg, cls, tc.wantRetryable, tc.wantRateLimit)
 			}
 		})
 	}
@@ -348,10 +347,11 @@ func TestCodexRateLimitAndContextWindowErrors(t *testing.T) {
 		initStatus string
 		screen     string
 		wantSubstr string
+		wantStatus string
 	}{
-		{"working->done context window", "working", "• Checking tables\n" + ctxWindowLine + "\n\n› Ask Codex to do anything\n  gpt-5.4 · 5% left · ~/repo\n", "exceeds the context window"},
-		{"working->done 429 retry limit", "working", "• Running check\n" + retry429Line + "\n\n› Ask Codex to do anything\n  gpt-5.4 · 80% left · ~/repo\n", "429 Too Many Requests"},
-		{"idle->done fast 429 retry limit", "idle", retry429Line + "\n\n› Ask Codex to do anything\n", "429 Too Many Requests"},
+		{"working->done context window", "working", "• Checking tables\n" + ctxWindowLine + "\n\n› Ask Codex to do anything\n  gpt-5.4 · 5% left · ~/repo\n", "exceeds the context window", "error"},
+		{"working->done 429 retry limit", "working", "• Running check\n" + retry429Line + "\n\n› Ask Codex to do anything\n  gpt-5.4 · 80% left · ~/repo\n", "429 Too Many Requests", "retrying"},
+		{"idle->done fast 429 retry limit", "idle", retry429Line + "\n\n› Ask Codex to do anything\n", "429 Too Many Requests", "retrying"},
 	} {
 		t.Run("e2e/"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -370,21 +370,25 @@ func TestCodexRateLimitAndContextWindowErrors(t *testing.T) {
 
 			sp.mu.Lock()
 			w := sp.st.Workers["wk-codex-err"]
-			if w.Status != "error" || !strings.Contains(w.LastError, tc.wantSubstr) {
-				t.Fatalf("worker state = (status=%q last_error=%q), want error containing %q", w.Status, w.LastError, tc.wantSubstr)
+			if w.Status != tc.wantStatus || !strings.Contains(w.LastError, tc.wantSubstr) {
+				t.Fatalf("worker state = (status=%q last_error=%q), want %q containing %q", w.Status, w.LastError, tc.wantStatus, tc.wantSubstr)
 			}
-			if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "stopped on an error") || !strings.Contains(sp.st.Triggers[0].Text, tc.wantSubstr) {
-				t.Fatalf("expected router error trigger containing %q, got %+v", tc.wantSubstr, sp.st.Triggers)
+			if tc.wantStatus == "error" {
+				if len(sp.st.Triggers) != 1 || !strings.Contains(sp.st.Triggers[0].Text, "stopped on an error") || !strings.Contains(sp.st.Triggers[0].Text, tc.wantSubstr) {
+					t.Fatalf("expected router error trigger containing %q, got %+v", tc.wantSubstr, sp.st.Triggers)
+				}
+			} else if len(sp.st.Triggers) != 0 {
+				t.Fatalf("retrying 429 must not wake router before backoff retries exhaust, got %+v", sp.st.Triggers)
 			}
 			sp.mu.Unlock()
 
 			st := s.state(ctx)
-			if len(st.Agents) != 1 || st.Agents[0].Status != "error" || !strings.Contains(st.Agents[0].LastError, tc.wantSubstr) {
-				t.Fatalf("/api/state = %+v, want error containing %q", st.Agents, tc.wantSubstr)
+			if len(st.Agents) != 1 || st.Agents[0].Status != tc.wantStatus || !strings.Contains(st.Agents[0].LastError, tc.wantSubstr) {
+				t.Fatalf("/api/state = %+v, want %q containing %q", st.Agents, tc.wantStatus, tc.wantSubstr)
 			}
 			sv := s.superState(ctx)
-			if len(sv.Workers) != 1 || sv.Workers[0].Status != "error" || !strings.Contains(sv.Workers[0].LastError, tc.wantSubstr) {
-				t.Fatalf("/api/super = %+v, want error containing %q", sv.Workers, tc.wantSubstr)
+			if len(sv.Workers) != 1 || sv.Workers[0].Status != tc.wantStatus || !strings.Contains(sv.Workers[0].LastError, tc.wantSubstr) {
+				t.Fatalf("/api/super = %+v, want %q containing %q", sv.Workers, tc.wantStatus, tc.wantSubstr)
 			}
 		})
 	}
@@ -566,9 +570,7 @@ func TestClaudeBackgroundShellKeepsWorkingStatus(t *testing.T) {
 
 func TestIPadMainChatUpwardScrollNoFlickerJS(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not available")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	script := `
 const fs = require("fs");
@@ -1036,9 +1038,7 @@ for (const [label, appSrc] of [["web/app.js", webAppSrc], ["docs/demo/app.js", d
 console.log("IPAD_MAIN_CHAT_UPWARD_SCROLL_OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, script)
 	if err != nil {
 		t.Fatalf("iPad main chat upward scroll test failed: %v\n%s", err, string(out))
 	}

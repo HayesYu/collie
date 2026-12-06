@@ -566,7 +566,7 @@ func TestFeishuGroupThreadFollowUpRestartRecoveryLRUFallbackAndAppIsolation(t *t
 	}
 	sp1.mu.Lock()
 	sp1.st.Entries = append(sp1.st.Entries, legacyReplyEntry)
-	sp1.changed()
+	sp1.changedLocked()
 	sp1.mu.Unlock()
 	if err := saveIntegrationMessage(sp1.db, IntegrationMessage{
 		EntryID:    legacyReplyEntry.ID,

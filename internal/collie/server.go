@@ -155,20 +155,10 @@ func (s *Server) startedAt(pane string) (time.Time, bool) {
 	s.startMu.Unlock()
 	// Survive hub restarts: fall back to the durable worker CreatedAt recorded
 	// in Super when the in-memory started map was cleared.
-	if machine == "" && s.sup != nil {
-		s.sup.mu.Lock()
-		for _, w := range s.sup.st.Workers {
-			if w == nil || w.Ended || w.Machine != "" || w.PaneID == "" || w.CreatedAt.IsZero() {
-				continue
-			}
-			wLocal, _ := split(w.PaneID)
-			if w.PaneID == pane || wLocal == local {
-				t := w.CreatedAt
-				s.sup.mu.Unlock()
-				return t, true
-			}
+	if machine == "" {
+		if t, ok := s.sup.localWorkerCreatedAt(pane, local); ok {
+			return t, true
 		}
-		s.sup.mu.Unlock()
 	}
 	return time.Time{}, false
 }
@@ -296,45 +286,6 @@ func (s *Server) knownLaunchedPane(pane string, now time.Time) (string, string, 
 	return "", "", false
 }
 
-type activeWorkerPaneInfo struct {
-	Name   string
-	Kind   string
-	Status string
-}
-
-func (sp *Super) activeWorkersByPane() map[string]activeWorkerPaneInfo {
-	if sp == nil {
-		return nil
-	}
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if sp.st == nil || len(sp.st.Workers) == 0 {
-		return nil
-	}
-	out := make(map[string]activeWorkerPaneInfo, len(sp.st.Workers))
-	for _, w := range sp.st.Workers {
-		if w == nil || w.Ended || w.PaneID == "" {
-			continue
-		}
-		k := strings.TrimSpace(w.Kind)
-		if k == "" || strings.EqualFold(k, "shell") {
-			continue
-		}
-		st := strings.TrimSpace(w.Status)
-		if st == "" || st == "shell" {
-			st = "starting"
-		}
-		info := activeWorkerPaneInfo{Name: w.Name, Kind: k, Status: st}
-		out[w.PaneID] = info
-		if w.Machine == "" {
-			if local, _ := split(w.PaneID); local != "" && local != w.PaneID {
-				out[local] = info
-			}
-		}
-	}
-	return out
-}
-
 // knownAgentPane reports whether pane belongs to an active managed worker or a
 // freshly launched agent pane (even before herdr detects the CLI process).
 func (s *Server) knownAgentPane(pane string) (kind, status string, known bool) {
@@ -342,30 +293,8 @@ func (s *Server) knownAgentPane(pane string) (kind, status string, known bool) {
 		return "", "", false
 	}
 	local, machine := split(pane)
-	if s.sup != nil {
-		s.sup.mu.Lock()
-		if s.sup.st != nil {
-			for _, w := range s.sup.st.Workers {
-				if w == nil || w.Ended || w.PaneID == "" {
-					continue
-				}
-				wLocal, _ := split(w.PaneID)
-				if w.PaneID != pane && !(machine == "" && w.Machine == "" && wLocal == local) {
-					continue
-				}
-				k := strings.TrimSpace(w.Kind)
-				if k == "" || strings.EqualFold(k, "shell") {
-					continue
-				}
-				st := strings.TrimSpace(w.Status)
-				if st == "" || st == "shell" {
-					st = "starting"
-				}
-				s.sup.mu.Unlock()
-				return k, st, true
-			}
-		}
-		s.sup.mu.Unlock()
+	if k, st, ok := s.sup.knownWorkerPane(pane, local, machine); ok {
+		return k, st, true
 	}
 	return s.knownLaunchedPane(pane, time.Now())
 }
@@ -407,11 +336,35 @@ var kinds = map[string]string{
 	windowsCodexKind: windowsCodexKind,
 }
 
+// resolveTranscriptKind maps an engine/worker kind to the canonical transcript
+// parser kind ("claude", "codex", "agy", windowsCodexKind, or a bridge/ACP
+// kind). Built-in aliases normalize directly; standalone TUI plugins declaring
+// a native detect_as ("claude", "codex", "agy") resolve to that native
+// transcript parser so findTranscript, collie show, liveness checks, and
+// history views share one source of truth without acquiring Super.mu.
+func (s *Server) resolveTranscriptKind(kind string) string {
+	kind = canonicalSessionKind(normalizeRouterLiveKind(kind))
+	if kind == "" {
+		return ""
+	}
+	if kind == "claude" || kind == "codex" || kind == "agy" || kind == windowsCodexKind {
+		return kind
+	}
+	if s != nil {
+		if p := s.localStandalonePlugin(kind); p != nil && p.Protocol == "tui" {
+			if detectAs := canonicalSessionKind(p.DetectAs); detectAs == "claude" || detectAs == "codex" || detectAs == "agy" {
+				return detectAs
+			}
+		}
+	}
+	return kind
+}
+
 var nameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /", s.static())
+	mux.Handle("GET /", s.rootHandler(s.static()))
 	mux.HandleFunc("GET /custom.css", s.customCSS)
 	for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 		mux.Handle(m+" /api/", s.auth(http.NotFoundHandler()))
@@ -596,7 +549,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setTokenCookie(w, r, tok)
-	writeJSON(w, 200, map[string]any{"ok": true})
+	resp := map[string]any{"ok": true}
+	if redir := s.resolveDefaultWebPluginRedirect(r.Context()); redir != "" {
+		resp["redirect"] = redir
+	}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
@@ -634,6 +591,7 @@ type AgentView struct {
 	Kind           string        `json:"kind"`
 	Status         string        `json:"status"`
 	LastError      string        `json:"last_error,omitempty"`
+	RetryCount     int           `json:"retry_count,omitempty"`
 	Cwd            string        `json:"cwd"`
 	Title          string        `json:"title"`
 	Topic          string        `json:"topic,omitempty"`   // the session's own title
@@ -642,8 +600,10 @@ type AgentView struct {
 	AskSilenced    bool          `json:"ask_silenced,omitempty"`
 	Machine        string        `json:"machine"`
 	CreatedAt      *time.Time    `json:"created_at,omitempty"`
-	Run            *[2]string    `json:"run,omitempty"`  // model, effort Collie started it with
-	Todo           *TodoProgress `json:"todo,omitempty"` // latest structured todo progress while working
+	Model          string        `json:"model,omitempty"`  // launch model ("" = agent default)
+	Effort         string        `json:"effort,omitempty"` // launch thinking effort ("" = none/default)
+	Run            *[2]string    `json:"run,omitempty"`    // model, effort Collie started it with
+	Todo           *TodoProgress `json:"todo,omitempty"`   // latest structured todo progress while working
 }
 
 type PaneState struct {
@@ -669,15 +629,23 @@ func (s *Server) state(ctx context.Context) PaneState {
 }
 
 func (s *Server) stateFromSnapshot(ctx context.Context, snap herdrSnapshot) PaneState {
-	lastRead := ""
-	if s.sup != nil {
-		lastRead = s.sup.LastReadEntryID()
-	}
+	return s.stateFromSnapshotWithPrune(ctx, snap, true)
+}
+
+func (s *Server) stateFromSnapshotWithPrune(ctx context.Context, snap herdrSnapshot, prune bool) PaneState {
 	machines := s.herdr.Machines()
 	if snap.wsErr != nil {
+		lastRead := ""
+		if s.sup != nil {
+			lastRead = s.sup.LastReadEntryID()
+		}
 		return PaneState{Error: snap.wsErr.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, LastReadEntryID: lastRead}
 	}
 	if snap.panesErr != nil {
+		lastRead := ""
+		if s.sup != nil {
+			lastRead = s.sup.LastReadEntryID()
+		}
 		return PaneState{Error: snap.panesErr.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, LastReadEntryID: lastRead}
 	}
 	ws, panes, agents := snap.ws, snap.panes, snap.agents
@@ -693,21 +661,18 @@ func (s *Server) stateFromSnapshot(ctx context.Context, snap herdrSnapshot) Pane
 		names[a.PaneID] = deref(a.Name)
 	}
 
-	st := PaneState{OK: true, Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, LastReadEntryID: lastRead}
-	var workerLabelByPane, workerLabelByName map[string]string
-	var workerCreatedByPane, workerCreatedByName map[string]time.Time
-	var workerErrByPane, workerErrByName map[string]workerStatusOverlay
-	var silencedByPane, silencedByName map[string]bool
-	var activeWorkerByPane map[string]activeWorkerPaneInfo
+	var wsnap workerStateSnap
 	pollNow := time.Now()
 	if s.sup != nil {
 		pollNow = s.sup.now()
-		workerLabelByPane, workerLabelByName = s.sup.workerLabels()
-		workerCreatedByPane, workerCreatedByName = s.sup.workerCreatedAt()
-		workerErrByPane, workerErrByName = s.sup.workerStatusOverrides()
-		silencedByPane, silencedByName = s.sup.workerBlockedSilencedSet(pollNow)
-		activeWorkerByPane = s.sup.activeWorkersByPane()
+		wsnap = s.sup.workerStateSnapshot(pollNow)
 	}
+	st := PaneState{OK: true, Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, LastReadEntryID: wsnap.lastReadEntryID}
+	workerLabelByPane, workerLabelByName := wsnap.labelByPane, wsnap.labelByName
+	workerCreatedByPane, workerCreatedByName := wsnap.createdByPane, wsnap.createdByName
+	workerErrByPane, workerErrByName := wsnap.errByPane, wsnap.errByName
+	silencedByPane, silencedByName := wsnap.silencedByPane, wsnap.silencedByName
+	activeWorkerByPane, activeWorkerByName := wsnap.activeByPane, wsnap.activeByName
 	topics := map[string]map[string]paneSession{"": s.titlesFor("", ctx)}
 	for _, m := range machines {
 		if !m.Local && m.Online {
@@ -743,14 +708,36 @@ func (s *Server) stateFromSnapshot(ctx context.Context, snap herdrSnapshot) Pane
 		if v.IsAgent {
 			ps := topics[v.Machine][local]
 			v.Topic, v.Session = ps.Title, ps.Session
-			if r, ok := s.herdr.Run(p.ID); ok {
-				v.Run = r // started from here
-			} else {
-				v.Run = ps.Run // started by that machine's own node
+			if r, ok := s.herdr.Run(p.ID); ok && r != nil {
+				cp := *r
+				v.Run = &cp // started from here
+			} else if ps.Run != nil {
+				cp := *ps.Run
+				v.Run = &cp // started by that machine's own node
 			}
 		}
 		if v.Name == "" {
 			v.Name = v.WorkspaceLabel
+		}
+		if v.IsAgent && v.Name != routerName {
+			if aw, ok := activeWorkerByPane[p.ID]; ok || func() bool { aw, ok = activeWorkerByName[v.Name]; return ok }() {
+				if v.Run == nil && aw.Run != nil {
+					cp := *aw.Run
+					v.Run = &cp
+				} else if v.Run != nil {
+					if strings.TrimSpace(v.Run[0]) == "" && aw.Model != "" {
+						v.Run[0] = aw.Model
+					}
+					if cleanEffortForView(v.Run[1]) == "" && aw.Effort != "" {
+						v.Run[1] = aw.Effort
+					}
+				}
+			}
+		}
+		if v.Run != nil {
+			v.Model = strings.TrimSpace(v.Run[0])
+			v.Effort = cleanEffortForView(v.Run[1])
+			v.Run[0], v.Run[1] = v.Model, v.Effort
 		}
 		if v.IsAgent && v.Name != routerName {
 			if lbl := workerLabelByPane[p.ID]; lbl != "" {
@@ -777,11 +764,13 @@ func (s *Server) stateFromSnapshot(ctx context.Context, snap herdrSnapshot) Pane
 		if v.IsAgent && s.waiting(p.ID, v.Status) {
 			v.Status = "waiting"
 		}
-		if v.IsAgent && v.Name != routerName && (v.Status == "idle" || v.Status == "done" || v.Status == "unknown") {
-			if ov, ok := workerErrByPane[p.ID]; ok {
-				v.Status, v.LastError = ov.Status, ov.LastError
-			} else if ov, ok := workerErrByName[v.Name]; ok {
-				v.Status, v.LastError = ov.Status, ov.LastError
+		if v.IsAgent && v.Name != routerName && (v.Status == "idle" || v.Status == "done" || v.Status == "unknown" || v.Status == "working") {
+			ov, ok := workerErrByPane[p.ID]
+			if !ok {
+				ov, ok = workerErrByName[v.Name]
+			}
+			if ok && (v.Status != "working" || ov.OverrideWorking) {
+				v.Status, v.LastError, v.RetryCount = ov.Status, ov.LastError, ov.RetryCount
 			}
 		}
 		if v.IsAgent && v.Name != routerName && v.Status == "blocked" {
@@ -810,21 +799,23 @@ func (s *Server) stateFromSnapshot(ctx context.Context, snap herdrSnapshot) Pane
 			return list[i].PaneID < list[j].PaneID
 		}
 	}
-	alive := map[string]bool{}
-	for _, p := range panes { // shells too: an agent may not show as one yet
-		alive[p.ID] = true
-	}
-	online := map[string]bool{"": s.herdr.MachineHerdrOK("")}
-	for _, m := range machines {
-		if m.Local {
-			online[m.ID] = s.herdr.MachineHerdrOK("")
-		} else {
-			online[m.ID] = m.Online && s.herdr.MachineHerdrOK(m.ID)
+	if prune {
+		alive := map[string]bool{}
+		for _, p := range panes { // shells too: an agent may not show as one yet
+			alive[p.ID] = true
 		}
+		online := map[string]bool{"": s.herdr.MachineHerdrOK("")}
+		for _, m := range machines {
+			if m.Local {
+				online[m.ID] = s.herdr.MachineHerdrOK("")
+			} else {
+				online[m.ID] = m.Online && s.herdr.MachineHerdrOK(m.ID)
+			}
+		}
+		listed := func(m string) bool { return online[m] }
+		s.herdr.pruneRuns(alive, listed)
+		s.pruneFirstSeen(alive, listed)
 	}
-	listed := func(m string) bool { return online[m] }
-	s.herdr.pruneRuns(alive, listed)
-	s.pruneFirstSeen(alive, listed)
 	agentLess := less(st.Agents)
 	sort.SliceStable(st.Agents, func(i, j int) bool {
 		ti, tj := st.Agents[i].CreatedAt, st.Agents[j].CreatedAt
@@ -1078,8 +1069,16 @@ func (s *Server) promptAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	target := r.PathValue("target")
 	if err := s.herdr.Prompt(r.Context(), target, body.Text); err != nil {
-		fail(w, err)
-		return
+		var he *HerdrError
+		if s.sup != nil && errors.As(err, &he) && (isAgentBlockedWorkingErr(he) || he.Code == "agent_not_ready") {
+			if pane, stale := s.sup.workerStalePane(target); stale && pane != "" {
+				err = s.herdr.PromptPaneDirect(r.Context(), pane, body.Text)
+			}
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	if s.sup != nil {
 		s.sup.touchPaneActivity(target)
@@ -1261,6 +1260,27 @@ func (s *Server) preparePaneLaunch(ctx context.Context, machine, kind, paneID, n
 	return explicitSess
 }
 
+type workspaceCreatedCtxKey struct{}
+
+// withWorkspaceCreatedCallback attaches a hook invoked immediately after
+// CreateWorkspace returns a pane and workspace ID, before readiness polling
+// begins, so callers can persist IDs and react to concurrent stops right away.
+func withWorkspaceCreatedCallback(ctx context.Context, fn func(paneID, wsID string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, workspaceCreatedCtxKey{}, fn)
+}
+
+func notifyWorkspaceCreated(ctx context.Context, paneID, wsID string) {
+	if ctx == nil || (paneID == "" && wsID == "") {
+		return
+	}
+	if fn, ok := ctx.Value(workspaceCreatedCtxKey{}).(func(paneID, wsID string)); ok && fn != nil {
+		fn(paneID, wsID)
+	}
+}
+
 // startAgent creates a workspace in cwd and starts a herdr agent in its pane.
 // An "agent_not_ready" error means the agent is up but sitting on a dialog.
 func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string) (paneID, wsID string, err error) {
@@ -1313,6 +1333,13 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
 	if err != nil {
 		return "", "", false, err
+	}
+	if name != "" && paneID != "" {
+		s.herdr.Remember(paneID, name)
+	}
+	notifyWorkspaceCreated(ctx, paneID, wsID)
+	if ctx.Err() != nil {
+		return paneID, wsID, false, ctx.Err()
 	}
 	explicitSess := s.preparePaneLaunch(ctx, machine, herdrKind, paneID, name, cwd, initialPrompt, launchArgs)
 	// A brand-new shell needs a moment to reach its prompt; retry until herdr
@@ -1406,7 +1433,11 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 				}
 				closeCancel()
 			}
+			if paneID != "" && paneID != rPane {
+				s.herdr.ForgetPane(paneID)
+			}
 			s.herdr.Remember(rPane, name)
+			notifyWorkspaceCreated(ctx, rPane, rWS)
 			return rPane, rWS, true, nil
 		} else if retryStart {
 			delay := s.nameTakenDelay
@@ -1456,8 +1487,8 @@ func (s *Server) collieBinFor(machine string) string {
 		}
 		return "collie"
 	}
-	if s.sup != nil && s.sup.bin != "" {
-		return s.sup.bin
+	if bin := s.sup.executableBin(); bin != "" {
+		return bin
 	}
 	bin, _ := os.Executable()
 	if r, err := filepath.EvalSymlinks(bin); err == nil {
@@ -1493,6 +1524,13 @@ func (s *Server) startCustomCommandAgentWithPrompt(ctx context.Context, machine,
 	if err != nil {
 		return "", "", err
 	}
+	if name != "" && paneID != "" {
+		s.herdr.Remember(paneID, name)
+	}
+	notifyWorkspaceCreated(ctx, paneID, wsID)
+	if ctx.Err() != nil {
+		return paneID, wsID, ctx.Err()
+	}
 	explicitSess := s.preparePaneLaunch(ctx, machine, trustKind, paneID, name, cwd, initialPrompt, args)
 	s.markCustomCommandPane(paneID)
 
@@ -1507,7 +1545,11 @@ func (s *Server) startCustomCommandAgentWithPrompt(ctx context.Context, machine,
 	cmdLine := buildCustomCommandLine(ov, herdrKind, args, targetHome)
 
 	// Wait briefly for the shell PTY to initialize, then submit the launch command.
-	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return paneID, wsID, ctx.Err()
+	case <-time.After(150 * time.Millisecond):
+	}
 	sendErr := s.herdr.Call(ctx, "pane.send_input", map[string]any{
 		"pane_id": paneID,
 		"text":    cmdLine,
@@ -1610,6 +1652,13 @@ func (s *Server) startBridgeAgent(ctx context.Context, machine, kind, name, cwd,
 	if err != nil {
 		return "", "", err
 	}
+	if name != "" && paneID != "" {
+		s.herdr.Remember(paneID, name)
+	}
+	notifyWorkspaceCreated(ctx, paneID, wsID)
+	if ctx.Err() != nil {
+		return paneID, wsID, ctx.Err()
+	}
 	s.preparePaneLaunch(ctx, machine, kind, paneID, name, cwd, "", args)
 	cmdArgs := []string{s.collieBinFor(machine), "_bridge", kind, "--name", name}
 	if machine == "" {
@@ -1627,7 +1676,11 @@ func (s *Server) startBridgeAgent(ctx context.Context, machine, kind, name, cwd,
 	cmdLine := strings.Join(quoted, " ")
 
 	// Wait briefly for the shell PTY to initialize, then launch the bridge.
-	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return paneID, wsID, ctx.Err()
+	case <-time.After(150 * time.Millisecond):
+	}
 	sendErr := s.herdr.Call(ctx, "pane.send_input", map[string]any{
 		"pane_id": paneID,
 		"text":    cmdLine,

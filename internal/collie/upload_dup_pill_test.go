@@ -2,7 +2,6 @@ package collie
 
 import (
 	"encoding/json"
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -15,10 +14,7 @@ import (
 // and optimistic-send behaviors.
 func TestInPlaceOptionReplyWithAttachmentNoDupPillOrPathLeak(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 
 	jsTest := `
@@ -65,6 +61,8 @@ function makeEl(id = "") {
     append() {}, appendChild(c) { return c; }, remove() {}, after() {},
     getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, right: 800, width: 800, height: 600 }),
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -269,9 +267,7 @@ assert.equal(countMatches(html, /class="reply-receipt\b/g), 1, "optimistic: 1 .r
 assert.equal(countMatches(html, /class="inplace-receipt\b/g), 0, "optimistic: 0 duplicate .inplace-receipt");
 assert.ok(html.includes('<span class="rr-val">这是为啥</span>') && !html.includes("/home/example/"), "optimistic title clean");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, ".")
-	cmd.Dir = root
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, root, jsTest, ".")
 	if err != nil {
 		t.Fatalf("node in-place attachment receipt test failed: %v\n%s", err, string(out))
 	}

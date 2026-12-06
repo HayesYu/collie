@@ -1,0 +1,1370 @@
+  // ───────────────────────────── Super-Chat Render Sub-Renderers (hoisted functions, zero TDZ)
+  function syncSuperWorkingRow(wk, st, r, allEntries, opts, ctx) {
+    const rawBusyInfo = resolveSuperBusy(r, allEntries, opts || {});
+    const busyInfo = (ctx.drawerSideBySide || anchorWin) ? null : rawBusyInfo;
+    const busy = busyInfo?.text || null;
+    const busyChanged = (busy || "") !== ctx.prevBusy;
+    if (busyChanged) ctx.ensureLiveAnchor();
+    st.hidden = !!busy;
+    let keepWkLeaving = false;
+    if (busy) {
+      if (superSilentAckLeaveTimer) { clearTimeout(superSilentAckLeaveTimer); superSilentAckLeaveTimer = 0; }
+      cancelSuperSilentAckCollapse(wk);
+      const isSilentAckFlash = busyInfo.phase === "silent-ack";
+      if (wk.className !== busyInfo.cls) wk.className = busyInfo.cls;
+      if (wk.getAttribute?.("role") !== "status") {
+        wk.setAttribute?.("role", "status");
+        wk.setAttribute?.("aria-live", "polite");
+        wk.setAttribute?.("aria-atomic", "true");
+      }
+      const syncSilentAckPaw = (wrapEl) => {
+        if (!wrapEl) return;
+        const curPaw = wrapEl.querySelector?.(".ack-paw");
+        if (isSilentAckFlash) {
+          if (!curPaw) {
+            const pawNode = parseSuperNode(ICON_SILENT_PAW);
+            const textNode = wrapEl.querySelector?.(".wk-t");
+            if (pawNode) {
+              if (textNode && textNode.parentNode === wrapEl) wrapEl.insertBefore(pawNode, textNode);
+              else wrapEl.insertBefore(pawNode, wrapEl.firstElementChild || null);
+            }
+          }
+        } else if (curPaw && curPaw.parentNode === wrapEl) {
+          wrapEl.removeChild(curPaw);
+        }
+      };
+      const effectivePrev = wk._swapTargetText || ctx.prevBusy;
+      const curTextEl = ctx.wasWorking ? wk.querySelector?.(".wk-t") : null;
+      if (curTextEl) {
+        const swapTarget = curTextEl.parentElement?.classList?.contains?.("wk-wrap") ? curTextEl.parentElement : curTextEl;
+        syncSilentAckPaw(swapTarget);
+      }
+      if (busy !== effectivePrev) {
+        if (curTextEl) {
+          const swapTarget = curTextEl.parentElement?.classList?.contains?.("wk-wrap") ? curTextEl.parentElement : curTextEl;
+          if (wk._swapRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(wk._swapRAF); wk._swapRAF = 0; }
+          if (wk._swapTimer) { clearTimeout(wk._swapTimer); wk._swapTimer = 0; }
+          if (wk._swapOutTimer) { clearTimeout(wk._swapOutTimer); wk._swapOutTimer = 0; }
+          wk._swapTargetText = "";
+          if (opts?.wkRotate && !opts?.immediate && view === "collie" && !document.hidden && !prefersReducedMotion()) {
+            wk._swapTargetText = busy;
+            swapTarget.classList?.remove("is-swap");
+            swapTarget.classList?.add("is-swap-out");
+            wk._swapOutTimer = setTimeout(() => {
+              wk._swapOutTimer = 0;
+              const nextText = wk._swapTargetText;
+              wk._swapTargetText = "";
+              if (!nextText || wk.hidden) {
+                swapTarget.classList?.remove("is-swap-out");
+                return;
+              }
+              curTextEl.textContent = nextText;
+              swapTarget.classList?.remove("is-swap-out");
+            }, SUPER_WK_FADE_MS);
+          } else {
+            swapTarget.classList?.remove("is-swap-out");
+            curTextEl.textContent = busy;
+            const inEnterDelay = !!(wk._enterDelayUntil && performance.now() < wk._enterDelayUntil);
+            if (!inEnterDelay && view === "collie" && !document.hidden && !prefersReducedMotion()) {
+              swapTarget.classList?.remove("is-swap");
+              const armSwap = () => {
+                wk._swapRAF = 0;
+                swapTarget.classList?.add("is-swap");
+                wk._swapTimer = setTimeout(() => {
+                  wk._swapTimer = 0;
+                  swapTarget.classList?.remove("is-swap");
+                }, 280);
+              };
+              if (typeof requestAnimationFrame === "function") {
+                wk._swapRAF = requestAnimationFrame(armSwap);
+              } else {
+                armSwap();
+              }
+            }
+          }
+        } else {
+          wk._swapTargetText = "";
+          wk.innerHTML = `<span class="avatar">${collieAvatarImgHTML()}</span><span class="wk-wrap">${isSilentAckFlash ? ICON_SILENT_PAW : ""}<span class="wk-t">${esc(busy)}</span></span>`;
+        }
+      }
+      if (!ctx.wasWorking) {
+        if (view === "collie" && !document.hidden && !prefersReducedMotion()) {
+          const enterDelay = busyInfo.enterDelay || "";
+          wk._enterDelayUntil = enterDelay === "pick" ? performance.now() + 140 : 0;
+          if (wk.dataset) {
+            wk.dataset.entering = "1";
+            if (enterDelay) wk.dataset.enterDelay = enterDelay;
+            else delete wk.dataset.enterDelay;
+          }
+          if (wk._enterTimer) clearTimeout(wk._enterTimer);
+          wk._enterTimer = setTimeout(() => {
+            wk._enterTimer = 0;
+            wk._enterDelayUntil = 0;
+            if (wk.dataset) {
+              delete wk.dataset.entering;
+              delete wk.dataset.enterDelay;
+            }
+          }, enterDelay === "pick" ? 680 : 540);
+        } else {
+          wk._enterDelayUntil = 0;
+          if (wk.dataset) {
+            delete wk.dataset.entering;
+            delete wk.dataset.enterDelay;
+          }
+        }
+      }
+      if (busyInfo.rotating) scheduleSuperWorkingRotate();
+      else stopSuperWorkingRotate();
+    } else {
+      stopSuperWorkingRotate();
+      if (wk._enterTimer) { clearTimeout(wk._enterTimer); wk._enterTimer = 0; }
+      wk._enterDelayUntil = 0;
+      if (wk._swapTimer) { clearTimeout(wk._swapTimer); wk._swapTimer = 0; }
+      if (wk._swapOutTimer) { clearTimeout(wk._swapOutTimer); wk._swapOutTimer = 0; }
+      if (wk._swapRAF && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(wk._swapRAF); wk._swapRAF = 0; }
+      wk._swapTargetText = "";
+      if (wk.dataset) {
+        delete wk.dataset.entering;
+        delete wk.dataset.enterDelay;
+      }
+      wk.querySelector?.(".wk-wrap.is-swap")?.classList?.remove("is-swap");
+      wk.querySelector?.(".wk-wrap.is-swap-out")?.classList?.remove("is-swap-out");
+      if (superSilentAckCollapsing) {
+        // A smooth row collapse is already running: keep the row mounted until it lands.
+        keepWkLeaving = true;
+      } else if (opts?.silentAckDone && ctx.wasSilentAck && view === "collie" && !document.hidden && !prefersReducedMotion()) {
+        keepWkLeaving = true;
+        wk.classList?.add("is-ack-leaving");
+        if (superSilentAckLeaveTimer) clearTimeout(superSilentAckLeaveTimer);
+        superSilentAckLeaveTimer = setTimeout(() => {
+          superSilentAckLeaveTimer = 0;
+          // Collapse the row box smoothly instead of hard-hiding it: a single-frame
+          // hidden=true drops the whole row height (and shifts the pinned transcript).
+          superSilentAckCollapsing = true;
+          wk.style?.setProperty?.("--ack-collapse-h", Math.max(0, Number(wk.offsetHeight) || 0) + "px");
+          wk.classList?.add("is-ack-collapsing");
+          void wk.offsetHeight; // flush the starting height so the transition has a from-value
+          wk.classList?.add("is-ack-collapsed");
+          if (superSilentAckCollapseTimer) clearTimeout(superSilentAckCollapseTimer);
+          superSilentAckCollapseTimer = setTimeout(() => {
+            superSilentAckCollapseTimer = 0;
+            superSilentAckCollapsing = false;
+            wk.classList?.remove("is-ack-leaving", "is-ack-flash", "is-ack-collapsing", "is-ack-collapsed");
+            wk.style?.removeProperty?.("--ack-collapse-h");
+            wk.querySelector?.(".ack-paw")?.remove?.();
+            wk.hidden = true;
+          }, SUPER_SILENT_ACK_COLLAPSE_MS + 20);
+        }, SUPER_SILENT_ACK_LEAVE_MS);
+      } else {
+        if (superSilentAckLeaveTimer) { clearTimeout(superSilentAckLeaveTimer); superSilentAckLeaveTimer = 0; }
+        wk.classList?.remove("is-ack-leaving", "is-ack-flash");
+      }
+    }
+    const willShowWk = !!busy || keepWkLeaving;
+    if (wk.hidden && willShowWk && typeof ctx.onBeforeWorkingShow === "function") {
+      ctx.onBeforeWorkingShow();
+    }
+    wk.hidden = !willShowWk;
+    return { busy, busyChanged };
+  }
+
+  function syncSuperChrome(r, allEntries, wk, opts, ctx) {
+    setText($("#router-kind"), KIND_LABEL[r.kind] || r.kind || "");
+    const st = $("#router-status");
+    const stCls = "status " + collieDot(r.status);
+    if (st.className !== stCls) st.className = stCls;
+    const stText = r.replied
+      ? tx("collie.st.wrapping", "在收尾")
+      : (r.turn_kind === "background" && (r.status === "working" || r.status === "waiting" || r.status === "starting")
+        ? tx("collie.head.background", "后台处理中")
+        : collieStatus(r.status));
+    setHTML(st, `<span class="dot ${esc(collieDot(r.status))}"></span>${esc(stText)}`);
+    const { busy, busyChanged } = syncSuperWorkingRow(wk, st, r, allEntries, opts, ctx);
+    setText($("#router-queue"), sup.paused ? tx("collie.paused", "已暂停投递") : routerQueued() ? tx("collie.queued", "{n} 条排队中", { n: routerQueued() }) : "");
+    const cx = $("#router-ctx");
+    setText(cx, r.handover ? tx("collie.handover", "正在交接记忆…") : r.alive && r.context ? tx("collie.ctx", "上下文 {pct}%", { pct: r.context }) : "");
+    cx.classList.toggle("warn", !!r.handover || (!!r.alive && Number(r.context) >= 75));
+    const cxTitle = r.rotate_at > 0 ? tx("collie.ctxTitleAuto", "用到 {pct}% 时，Collie 会把要记住的事写进 memory/，然后换一个新会话", { pct: r.rotate_at }) : tx("collie.ctxTitleOff", "自动换会话已关闭（自动化 → 设置）");
+    if (cx.title !== cxTitle) cx.title = cxTitle;
+    renderRouterModel(r);
+    renderCollieHead(r);
+    const topBarChanged = renderRouterPendingBars(ctx.ensureLiveAnchor);
+    if (topBarChanged) syncCollieTopHeight();
+    const pauseLabel = sup.paused ? tx("collie.menuResume", "恢复投递") : tx("collie.menuPause", "暂停投递");
+    $$('[data-act="pause"]').forEach((b) => setText(b, pauseLabel));
+    if (view === "collie" && !cachePreAuth) renderTarget();
+    return { busy, busyChanged, topBarChanged };
+  }
+
+  function syncSuperUnreadAndThreads(allEntries, knownEntries, isEmptyChat, { shouldApplyUnreadAnchor, atBottom }) {
+    let curThreadInfo = { threads: new Map(), allThreads: new Map(), msgToRoot: new Map(), allMsgToRoot: new Map() };
+    let knownThreadInfo = curThreadInfo;
+    if (!isEmptyChat) {
+      const unreadNow = computeUnreadInfo(liveChatEntries(), readCursorId);
+      const curN = entryIdNum(readCursorId), markN = entryIdNum(sessionUnreadMarkerId);
+      const markerStale = !sessionUnreadMarkerId || (curN > 0 && markN <= curN);
+      if (shouldApplyUnreadAnchor) {
+        sessionUnreadMarkerId = unreadNow.firstUnreadId;
+      } else if (unreadNow.firstUnreadId && markN > 0 && entryIdNum(unreadNow.firstUnreadId) < markN) {
+        sessionUnreadMarkerId = unreadNow.firstUnreadId;
+      } else if (markerStale && (!atBottom || isMainOverlayBlocked() || !!skippedUnreadReturn) && unreadNow.firstUnreadId) {
+        sessionUnreadMarkerId = unreadNow.firstUnreadId;
+      }
+      curThreadInfo = computeReplyThreads(allEntries);
+      knownThreadInfo = knownEntries === allEntries ? curThreadInfo : computeReplyThreads(knownEntries);
+      if (activeThreadRoot && !knownThreadInfo.allThreads.has(activeThreadRoot) && activeThreadAnchor) {
+        const migrated = knownThreadInfo.allMsgToRoot.get(activeThreadAnchor);
+        if (migrated && knownThreadInfo.allThreads.has(migrated)) {
+          if (tdDraftRoot === activeThreadRoot) tdDraftRoot = migrated;
+          activeThreadRoot = migrated;
+        }
+      }
+    }
+    return { curThreadInfo, knownThreadInfo };
+  }
+
+  function computeSuperBodyKey({ isEmptyChat, allEntries, msgCtx, curDayStamp, pendList, pinList, onbActiveNow, routerAuthErr, routerRegionErr }) {
+    return [
+      curLang(),
+      isEmptyChat ? "E" : "L",
+      entriesFingerprint(allEntries),
+      msgCtx.sig,
+      sessionUnreadMarkerId || "",
+      olderShowRow ? 1 : 0,
+      anchorWin ? 1 : 0,
+      newerShowRow ? 1 : 0,
+      curDayStamp,
+      sup.hasPending ? 1 : 0,
+      pendList.map((p) => `${p.id}:${pendingKindOf(p)}`).join(","),
+      pinList.map((p) => p.id).join(","),
+      dismissedLocal.size ? [...dismissedLocal].join(",") : "",
+      pickedReplyOpts.size ? [...pickedReplyOpts.entries()].map(([k, v]) => `${k}:${v.sending ? 1 : 0}:${v.state || "picked"}:${v.inPlace ? 1 : 0}:${v.text}`).join(",") : "",
+      openInlineDecisionId || "",
+      replyTo?.mode === "supplement" ? (replyTo.entry || "") : "",
+      inlineDraftDotsFingerprint(),
+      clapLocalFingerprint(),
+      downvoteLocalFingerprint(),
+      superThreadWorkerFingerprint(),
+      superAsksGen,
+      onbActiveNow ? onbBodyPart() : "onb-off",
+      routerAuthErr ? `${routerAuthErr.code}:${routerAuthErr.reason || ""}:${routerAuthErr.kind || ""}:${routerAuthErr.login_cmd || ""}:${routerAuthErr.at || ""}` : "",
+      routerRegionErr ? `${routerRegionErr.code}:${routerRegionErr.kind || ""}:${routerRegionErr.at || ""}` : "",
+      shouldShowMobileNudge() ? 1 : 0,
+      morningNudge.status || "",
+    ].join("|");
+  }
+
+  function indexSuperInPlaceReceipts(allEntries) {
+    const map = new Map();
+    for (let ii = 0; ii < allEntries.length; ii++) {
+      const x = allEntries[ii];
+      if (x && x.role === "user" && x.in_place && x.re?.entry) {
+        let arr = map.get(x.re.entry);
+        if (!arr) { arr = []; map.set(x.re.entry, arr); }
+        arr.push(x);
+      }
+    }
+    return map;
+  }
+
+  function renderSuperInPlaceReceipts(e, eKey, inPlaceByTarget, threadInfo) {
+    const list = e?.id ? inPlaceByTarget.get(e.id) : null;
+    if (!list || !list.length) return "";
+    let shown = list;
+    if (e.role === "collie" && Array.isArray(e.options) && e.options.length > 0) {
+      const localPick = pickedReplyOpts.get(e.id);
+      const pickText = (localPick?.inPlace ? localPick.text : e.pick?.in_place ? e.pick.text : "").trim();
+      const pickNorm = receiptSummaryText(pickText);
+      let skipped = false;
+      shown = list.filter((r) => {
+        if (!skipped && pickNorm && receiptSummaryText(r.text) === pickNorm) {
+          skipped = true;
+          return false;
+        }
+        return true;
+      });
+    }
+    if (!shown.length) return "";
+    const rootId = threadInfo.allMsgToRoot.get(eKey) || e.id;
+    return `<div class="inplace-receipts">${shown.map((r) => {
+      const rk = entryKey(r);
+      const full = threadEntryPlainText(r).trim() || plainLine(r.text || "");
+      const sum = plainLine(full);
+      const atStr = r.at ? hhmm(r.at) : "";
+      const rMs = r.id ? (sup.msg_states?.[r.id] || null) : null;
+      const rState = rMs?.state || "";
+      const rReason = rMs?.reason || "";
+      const rProcCls = rState === "processing"
+        ? (rReason === "retrying" ? " is-processing is-retrying" : " is-processing")
+        : rState === "queued" ? " is-queued" : "";
+      const rStateAttr = (rState === "processing" || rState === "queued")
+        ? ` data-msg-state="${esc(rState)}"${rReason ? ` data-msg-reason="${esc(rReason)}"` : ""}`
+        : "";
+      return `<button type="button" class="inplace-receipt${r.pending ? " is-sending" : ""}${rProcCls}"${rStateAttr} data-open-thread="${esc(rootId)}" data-focus-msg="${esc(rk)}" title="${esc(full)}">${ICON_RECEIPT_PAW}<span class="ir-val">${esc(sum)}</span>${atStr ? `<span class="ir-time">· ${esc(atStr)}</span>` : ""}</button>`;
+    }).join("")}</div>`;
+  }
+
+  function findWorkerEventBeforeEntry(allEntries, worker, idx) {
+    if (!worker) return "";
+    for (let j = idx - 1; j >= 0; j--) {
+      const p = allEntries[j];
+      if (p.role !== "event" || p.ref !== worker || !p.id) continue;
+      if (isHiddenSuperEntry(p)) continue;
+      return p.id;
+    }
+    return "";
+  }
+
+  function buildSuperQuoteInfo(q, k, idx, tr, trTh, allEntries, threadInfo, knownThreadInfo) {
+    const targetId = q.entry || (q.worker ? findWorkerEventBeforeEntry(allEntries, q.worker, idx) : "");
+    const isWorkerQuote = !!(q.worker || threadInfo.workerReportOf?.has(k) || knownThreadInfo.workerReportOf?.has(k)
+      || (targetId && (threadInfo.byId.get(targetId)?.role === "event" || knownThreadInfo.byId.get(targetId)?.role === "event")));
+    const openRoot = !isWorkerQuote && trTh && trTh.totalCount >= 2 ? tr : "";
+    const topicTitle = openRoot ? (trTh.title || "").trim() : "";
+    const totalCount = openRoot ? trTh.totalCount : 0;
+    const hasExplicitTopic = !!(openRoot && trTh.topic);
+    return {
+      q,
+      targetId,
+      isWorkerQuote,
+      openRoot,
+      topicTitle,
+      totalCount,
+      hasExplicitTopic,
+      fullTitle: openRoot ? (trTh.fullTitle || "") : "",
+      sig: `${targetId}|${openRoot}|${topicTitle}|${totalCount}|${hasExplicitTopic ? 1 : 0}|${q.who || ""}|${q.worker || ""}|${q.text || ""}`,
+    };
+  }
+
+  function analyzeSuperQuote(e, idx, afterTimeSep, st) {
+    const {
+      allEntries, threadInfo, knownThreadInfo, entryById, renderedVisibleKeys,
+      prev, prevCollieInfo, lastUser, sinceUser, lastEvent, lastEventId, lastCollie, sinceCollie, lastTalkRoot,
+    } = st;
+    const k = entryKey(e);
+    const tr = k ? (threadInfo.allMsgToRoot.get(k) || "") : "";
+    const trTh = tr ? threadInfo.allThreads.get(tr) : null;
+    const knownTr = k && knownThreadInfo !== threadInfo ? (knownThreadInfo.allMsgToRoot.get(k) || "") : "";
+    const knownTh = knownTr ? knownThreadInfo.allThreads.get(knownTr) : null;
+    const useKnown = !!(knownTh && knownTh.totalCount > (trTh?.totalCount || 0));
+    const effectiveTr = useKnown ? knownTr : tr;
+    const effectiveTh = useKnown ? knownTh : trTh;
+    const quoteEntrySig = `${e.role || ""}|${e.at || ""}|${e.re?.entry || ""}|${e.re?.worker || ""}|${e.re?.who || ""}|${e.re?.text || ""}|${e.topic || ""}`;
+    const retainSticky = () => {
+      const sticky = k ? stickyRenderedQuotes.get(k) : null;
+      if (!sticky || sticky.entrySig !== quoteEntrySig || !sticky.qi) return null;
+      const prevQi = sticky.qi;
+      if (!prevQi.isWorkerQuote && effectiveTh && effectiveTh.totalCount >= 2) {
+        const nextQi = buildSuperQuoteInfo(prevQi.q, k, idx, effectiveTr, effectiveTh, allEntries, threadInfo, knownThreadInfo);
+        recordStickyQuote(k, quoteEntrySig, nextQi);
+        return nextQi;
+      }
+      return prevQi;
+    };
+    let q = e.re;
+    if (!q) {
+      const synTh = (trTh && trTh.topic && trTh.totalCount >= 2) ? trTh
+        : (knownTh && knownTh.topic && knownTh.totalCount >= 2) ? knownTh : null;
+      const synTr = synTh === knownTh ? knownTr : tr;
+      if (!synTh) return retainSticky();
+      const allowSep = afterTimeSep && e.role !== "user";
+      if (!allowSep && (lastTalkRoot === tr || (synTr && lastTalkRoot === synTr))) return retainSticky();
+      let pos = synTh.list.indexOf(e);
+      if (pos < 0 && k) pos = synTh.list.findIndex((x) => entryKey(x) === k);
+      const prevInTh = pos > 0 ? synTh.list[pos - 1] : (pos === 0 && synTh.missingRoot ? synTh.missingRoot : null);
+      if (!prevInTh) return retainSticky();
+      const prevKey = prevInTh.missing ? (prevInTh.id || "") : entryKey(prevInTh);
+      const prevVisible = !!(prevKey && renderedVisibleKeys.has(prevKey));
+      if (!allowSep && prevVisible && ((prevKey === lastUser && !sinceUser) || (prevKey === lastCollie && !sinceCollie))) return retainSticky();
+      q = prevInTh.missing
+        ? { entry: prevInTh.id || "", who: prevInTh.who || tx("collie.historyMsg", "历史消息"), text: String(prevInTh.text || "") }
+        : {
+            entry: prevInTh.id || prevKey,
+            who: threadWhoLabel(prevInTh),
+            text: threadEntryPlainText(prevInTh) || String(prevInTh.text || ""),
+          };
+    } else {
+      const qEnt = q.entry ? (entryById.get(q.entry) || threadInfo.byId.get(q.entry) || knownThreadInfo.byId.get(q.entry)) : null;
+      // Suppress redundant raw worker-report top quote bars now that worker reports are hidden from main chat.
+      if (e.role === "collie" && qEnt && workerReportEvent(qEnt)) return null;
+      const targetVisible = !!(q.entry && renderedVisibleKeys.has(q.entry));
+      const workerTargetVisible = !!(!q.entry && q.worker && q.worker === lastEvent && lastEventId && renderedVisibleKeys.has(lastEventId));
+      if (targetVisible && e.role === "user" && q.entry && ((q.entry === lastCollie && !sinceCollie) || (q.entry === lastUser && !sinceUser))) return retainSticky();
+      if (!afterTimeSep) {
+        if (targetVisible && q.entry && q.entry === lastUser && !sinceUser) return retainSticky();
+        if (targetVisible && e.role === "collie" && q.entry && q.entry === lastUser && prev === "collie" && prevCollieInfo?.re?.entry === q.entry) return retainSticky();
+        if (targetVisible && q.entry && q.entry === lastCollie && !sinceCollie) return retainSticky();
+        if (targetVisible && q.entry && q.entry === lastEventId) return retainSticky();
+        if (workerTargetVisible) return retainSticky();
+      }
+    }
+    const qi = buildSuperQuoteInfo(q, k, idx, effectiveTr || tr, effectiveTh || trTh, allEntries, threadInfo, knownThreadInfo);
+    if (k) recordStickyQuote(k, quoteEntrySig, qi);
+    return qi;
+  }
+
+  function renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo) {
+    if (!qi) return "";
+    const { q, targetId, openRoot, topicTitle, totalCount, hasExplicitTopic, fullTitle } = qi;
+    const eKey = entryKey(e);
+    const snip = plainLine(q.text || "");
+    if (openRoot) {
+      const title = topicTitle || (q.who || "").trim();
+      const redundant = !!(title && snip && (
+        isThreadPreviewRedundant(snip, title, fullTitle) ||
+        (!hasExplicitTopic && normalizeThreadCompareText(snip).startsWith(normalizeThreadCompareText(title)))
+      ));
+      const showBoth = !!(title && snip && !redundant);
+      const body = showBoth
+        ? `<span class="re-topic">${esc(title)}</span><span class="re-snip">${esc(snip)}</span>`
+        : `<span class="re-topic">${esc(snip || title)}</span>`;
+      const tail = totalCount >= 2 ? `<span class="re-tail" aria-hidden="true">${totalCount}${ICON_RE_CHEV}</span>` : "";
+      const tip = showBoth ? `${title} · ${snip}` : (q.text || title);
+      const gotoAttr = targetId ? ` data-goto="${esc(targetId)}"` : "";
+      return `<button type="button" class="re" data-open-thread="${esc(openRoot)}" data-focus-msg="${esc(eKey)}"${gotoAttr} aria-expanded="false" title="${esc(tip)}">${body}${tail}</button>`;
+    }
+    const who = (q.who || "").trim();
+    const body = who && snip
+      ? `<span class="re-who">${esc(who)}</span><span class="re-snip">${esc(snip)}</span>`
+      : `<span class="${who ? "re-who" : "re-snip"}">${esc(who || snip)}</span>`;
+    if (targetId) {
+      const targetEnt = entryById.get(targetId) || threadInfo.byId.get(targetId) || knownThreadInfo.byId.get(targetId);
+      if (targetEnt && isHiddenSuperEntry(targetEnt)) {
+        const wName = q.worker || (targetEnt.ref && targetEnt.ref !== ROUTER && !isPeerEventRef(targetEnt.ref) ? targetEnt.ref : "");
+        if (wName) {
+          return `<a class="re" href="#/w/${encodeURIComponent(wName)}" data-open-worker="${esc(wName)}" title="${esc(q.text || who)}">${body}</a>`;
+        }
+      }
+      return `<a class="re" href="#" data-goto="${esc(targetId)}" title="${esc(q.text || who)}">${body}</a>`;
+    }
+    if (q.worker) {
+      return `<a class="re" href="#/w/${encodeURIComponent(q.worker)}" data-open-worker="${esc(q.worker)}" data-goto-worker="${esc(q.worker)}" data-before="${esc(e.id || "")}" title="${esc(q.text || who)}">${body}</a>`;
+    }
+    return `<div class="re" title="${esc(q.text || who)}">${body}</div>`;
+  }
+
+  function buildSuperUserItem(e, eKey, at, eRoot, qi, st) {
+    const qSig = qi ? qi.sig : "";
+    const srcSig = `${e.source_label || ""}\x1f${e.source_url || ""}\x1f${e.source_handoff ? 1 : 0}`;
+    const inPlaceHtml = renderSuperInPlaceReceipts(e, eKey, st.inPlaceByTarget, st.threadInfo);
+    const vidVerSig = VIDEO_EXT.test(e.text || "") ? `|vf:${failedMediaVideosVer}` : "";
+    const isPinned = !!(e.id && st.pinIds.has(e.id));
+    const ms = resolveEntryMicroState(e, st.msgCtx);
+    const msSig = msgStateSlotSig(ms);
+    const isSilentAck = ms?.kind === "silent_ack";
+    const isMsgState = !!ms && ms.kind !== "silent_ack";
+    const replyJump = !ms && e.id && st.crossFloorReplies ? (st.crossFloorReplies.get(e.id) || null) : null;
+    const rjSig = replyJumpSig(replyJump);
+    const msgSig = `u:${curLang()}:${srcSig}|${inPlaceHtml}${vidVerSig}|${e.text || ""}`;
+    const sig = `u|${e.id || ""}|${at}|${isPinned ? 1 : 0}|ms:${msSig}|rj:${rjSig}|${eRoot}|${st.curDayStamp}|q:${qSig}|${msgSig}`;
+    const renderQuote = () => renderSuperQuoteHtml(qi, e, st.entryById, st.threadInfo, st.knownThreadInfo);
+    const renderFoot = () => mineActs(e, at, isPinned, eRoot);
+    return {
+      key: eKey,
+      role: "user",
+      sig,
+      msgSig,
+      quoteSig: qSig,
+      hasQuote: !!qi,
+      renderQuote,
+      canPromoteInPlace: true,
+      entryId: e.id || "",
+      pinned: isPinned,
+      silentAck: isSilentAck,
+      msgState: ms,
+      replyJump,
+      rootId: eRoot,
+      at,
+      renderFoot,
+      render: () => {
+        const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+        const srcBadgeHtml = renderSourceBadgeHtml(e);
+        const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
+        const parts = parseUserParts(e.text);
+        const quoteHtml = renderQuote();
+        const mediaHtml = renderUserAttachments(parts);
+        const idTitleAttrs = `data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}`;
+        const quoteCls = quoteHtml ? " has-quote" : "";
+        const pinCls = isPinned ? " is-pinned" : "";
+        const ackCls = isSilentAck ? " has-silent-ack" : "";
+        const msCls = isMsgState ? " has-msg-state" : "";
+        const cornerPawHtml = ms ? renderUserLeftPawSlotHtml(ms, { entering: isSilentAck && isSilentAckEntering(e.id || "") }) : "";
+        const belowBarHtml = ms ? renderUserBelowStateBarHtml(ms) : "";
+        const replyJumpHtml = replyJump ? renderUserReplyJumpHtml(replyJump) : "";
+        if (mediaHtml && !parts.hasBubbleContent) {
+          return `<div class="mine is-media-only${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}<div class="mine-bubble-row"><div class="msg user is-media-only" ${idTitleAttrs}>${mediaHtml}</div>${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+        }
+        return `<div class="mine${mediaHtml ? " has-media" : ""}${quoteCls}${pinCls}${ackCls}${msCls}"${rootAttr}>${pinBadge}${srcBadgeHtml}${quoteHtml}${mediaHtml}<div class="mine-bubble-row">${renderUserMsgBubbleHtml(parts, idTitleAttrs, e.id || eKey)}${cornerPawHtml}</div>${belowBarHtml}${replyJumpHtml}${inPlaceHtml}${renderFoot()}</div>`;
+      },
+    };
+  }
+
+  function buildSuperCollieItem(e, ei, eKey, at, eRoot, cont, hasDecisionCard, qi, st) {
+    const { entryById, allEntries, actionPendIds, pinIds, inPlaceByTarget, threadInfo, knownThreadInfo, curDayStamp, msgCtx } = st;
+    const qSig = qi ? qi.sig : "";
+    const srcSig = `${e.source_label || ""}\x1f${e.source_url || ""}\x1f${e.source_handoff ? 1 : 0}`;
+    const copyOpenTarget = resolveCopyOpenTarget(e, entryById);
+    const copyOpenUrl = copyOpenTarget ? copyOpenTarget.url : "";
+    const copyOpenHandoff = !!(copyOpenTarget && copyOpenTarget.handoff);
+    const copyOpenUsed = !!(copyOpenTarget && isCopyOpenUsed(e.id));
+    const hasCoCheck = !!(copyOpenTarget && isPureCheckEntry(e));
+    const actsCopyOpenTarget = hasCoCheck ? null : copyOpenTarget;
+    const optsArg = hasCoCheck ? { copyOpenTarget, msgCtx } : { msgCtx };
+    const optsSig = hasDecisionCard ? replyOptsSig(e, ei, allEntries, actionPendIds, optsArg) : "";
+    const renderOpts = () => (hasDecisionCard ? replyOptsMarkup(e, ei, allEntries, actionPendIds, optsArg) : "");
+    const inPlaceHtml = renderSuperInPlaceReceipts(e, eKey, inPlaceByTarget, threadInfo);
+    const artifactsSig = entryArtifactsSig(e);
+    const claps = effectiveClaps(e.id, e);
+    const downvoted = effectiveDownvoted(e.id, e);
+    const dvNote = downvoted && isDownvoteNoteActive(e.id);
+    const isPinned = !!(e.id && pinIds.has(e.id));
+    const msgSig = `c|${curLang()}|${e.id || ""}|${at}|${srcSig}|${artifactsSig}|${e.text || ""}`;
+    const sig = `${msgSig}|q:${qSig}|${curDayStamp}|${cont ? 1 : 0}|${optsSig}|${inPlaceHtml}|p:${isPinned ? 1 : 0}|${eRoot}|cl:${claps}|dv:${downvoted ? 1 : 0}:${dvNote ? 1 : 0}|co:${copyOpenUrl}:${copyOpenHandoff ? 1 : 0}:${copyOpenUsed ? 1 : 0}:${hasCoCheck ? 1 : 0}|av:${identityProfile.rev}:${peerAvatarVersion}`;
+    const renderQuote = () => renderSuperQuoteHtml(qi, e, entryById, threadInfo, knownThreadInfo);
+    const renderFoot = () => msgActs(e, at, isPinned, eRoot, claps, actsCopyOpenTarget, downvoted, dvNote);
+    return {
+      key: eKey,
+      role: "collie",
+      sig,
+      msgSig,
+      quoteSig: qSig,
+      renderQuote,
+      optsSig,
+      renderOpts,
+      inPlaceHtml,
+      canPromoteCollieInPlace: true,
+      entryId: e.id || "",
+      at,
+      cont,
+      hasQuote: !!qi,
+      pinned: isPinned,
+      claps,
+      downvoted,
+      dvNote,
+      copyOpenTarget,
+      copyOpenUrl,
+      copyOpenHandoff,
+      copyOpenUsed,
+      hasCoCheck,
+      rootId: eRoot,
+      renderFoot,
+      render: () => {
+        const pinBadge = isPinned ? `<div class="pin-ind">${ICON_PIN}<span>${esc(tx("collie.pinned", "已钉住"))}</span></div>` : "";
+        const srcBadgeHtml = renderSourceBadgeHtml(e);
+        const rootAttr = eRoot ? ` data-thread-root="${esc(eRoot)}"` : "";
+        const quoteHtml = renderQuote();
+        const artifactsHtml = renderEntryArtifacts(e, "");
+        const optsHtml = renderOpts();
+        const bodyText = e.tone === "quota-switch" && curLang() === "en" ? locEv(e.text) : e.text;
+        return `<div class="say${cont ? " cont" : ""}${quoteHtml ? " has-quote" : ""}${isPinned ? " is-pinned" : ""}${claps > 0 ? " has-claps" : ""}${downvoted ? " has-downvote" : ""}${copyOpenTarget ? " has-copy-open" : ""}${hasCoCheck ? " has-co-check" : ""}"${rootAttr}><span class="avatar">${cont ? "" : collieRowAvatarHTML(e)}</span><div class="msg assistant${e.tone === "quota-switch" ? " is-quota-switch" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${pinBadge}${srcBadgeHtml}${quoteHtml}${renderCollieBody(bodyText, e.files, e.tone === "peer-note")}${artifactsHtml}${optsHtml}${inPlaceHtml}${renderFoot()}</div></div>`;
+      },
+    };
+  }
+
+  function buildSuperEventItem(e, eKey, at, workerByNameMap) {
+    const hid = e.ref?.startsWith("h:") ? e.ref.slice(2)
+      : (!e.ref && (e.text?.includes("换了一个新会话") || (e.text?.includes("睡一会儿") && e.text?.includes("做梦"))) ? routerHist(e.at)?.id : "");
+    const isPeerReq = typeof e.ref === "string" && e.ref.startsWith("peer-req:");
+    const isPeerEv = isPeerRef(e.ref);
+    const peerEvInfo = !isPeerReq ? parsePeerRef(e.ref) : null;
+    const isPeerChatEv = !!peerEvInfo;
+    const isWorkerCandidate = !hid && !isPeerReq && !isPeerEv && !!e.ref && e.ref !== ROUTER && !String(e.ref).includes(":") && !String(e.ref).includes("/");
+    const isWorkerReportEv = isWorkerCandidate && (String(e.text || "").includes(" 回报：") || String(e.text || "").includes(" reported:"));
+    const past = isWorkerCandidate ? workerHist(e.ref, e.at) : null;
+    const pane = isWorkerCandidate && !past ? paneOf(e.ref) : null;
+    const fallbackPast = isWorkerCandidate && !past && !pane ? (getHistIndex().byName.get(e.ref)?.[0]?.h || null) : null;
+    const resolvedPast = past || fallbackPast;
+    const knownWorker = isWorkerCandidate ? (workerByNameMap.get(e.ref) || null) : null;
+    const canOpenWorker = !!(isWorkerCandidate && (pane || resolvedPast || knownWorker || isWorkerReportEv || e.tone === "spawn"));
+    const hTitle = e.text?.includes("做梦") ? tx("collie.evDreamHist", "翻看做梦前的对话") : tx("collie.evHandoverHist", "翻看交接前的对话");
+    const evHref = hid ? `#/h/${encodeURIComponent(hid)}`
+      : resolvedPast ? `#/h/${encodeURIComponent(resolvedPast.id)}`
+      : (!isPeerReq && !isPeerChatEv && pane) ? `#/p/${encodeURIComponent(pane)}`
+      : canOpenWorker ? `#/w/${encodeURIComponent(e.ref)}` : "";
+    const evTitle = hid ? hTitle
+      : (resolvedPast || canOpenWorker) ? tx("collie.evFullRecord", "看它的完整记录")
+      : isPeerReq ? tx("collie.evPeerReq", "点击打开狗友审批")
+      : isPeerChatEv ? tx("collie.evPeerHistory", "查看与该狗友的往来记录") : "";
+    const evTagName = evHref ? "a" : (isPeerReq || isPeerChatEv) ? "button" : "div";
+    const tag = evTagName === "a" ? `a href="${evHref}"${evTitle ? ` title="${esc(evTitle)}"` : ""}`
+      : evTagName === "button" ? `button type="button"${evTitle ? ` title="${esc(evTitle)}"` : ""}` : "div";
+    const whenStr = hhmm(at || e.at);
+
+    if (e.tone === "spawn") {
+      const w = knownWorker;
+      const wSt = w ? workerStatus(w) : "";
+      const busyW = w && workerBusy(w);
+      const stuck = w && !w.ended && wSt === "blocked";
+      const erroredW = w && !w.ended && wSt === "error";
+      const retryingW = w && !w.ended && wSt === "retrying";
+      const endedErr = !!(w && w.ended && (w.status === "error" || w.status === "failed"));
+      const spawnAgeMs = e.at ? (Date.now() - (+new Date(e.at) || 0)) : Infinity;
+      const justSpawned = Number.isFinite(spawnAgeMs) && spawnAgeMs >= -5000 && spawnAgeMs < 15000;
+      const liveStarting = !!(
+        (!w && justSpawned && !past) ||
+        (w && !w.ended && (wSt === "unknown" || wSt === "shell" || wSt === "" || (justSpawned && wSt !== "done" && wSt !== "gone")))
+      );
+      const dState = retryingW ? "retrying" : busyW ? "running" : stuck ? "blocked" : (erroredW || endedErr) ? "error" : liveStarting ? "running" : "done";
+      const dlIndHtml = (dState === "running" || dState === "retrying")
+        ? `<span class="dl-spin${dState === "retrying" ? " is-attn" : ""}" aria-hidden="true"></span>`
+        : `<span class="dl-dot${dState === "blocked" ? " is-attn" : dState === "error" ? " is-danger" : " is-done"}" aria-hidden="true"></span>`;
+      const dlStateText = dState === "running" ? tx("dispatch.running", "进行中")
+        : dState === "retrying" ? tx("dispatch.retrying", "重试中")
+        : dState === "blocked" ? tx("dispatch.blocked", "等你确认")
+        : dState === "error" ? tx("dispatch.error", "出错")
+        : tx("dispatch.done", "已完成");
+      const dlStateCls = dState === "running" ? " is-running"
+        : (dState === "blocked" || dState === "retrying") ? " is-attn"
+        : dState === "error" ? " is-danger"
+        : "";
+      const liveA = pane ? find(pane) : null;
+      const rawLbl = (w?.label || "").trim()
+        || (past?.label || "").trim()
+        || (liveA ? agentLabelOf(liveA) : "")
+        || (e.ref || "").trim();
+      let dlLabel = rawLbl;
+      if (!dlLabel) {
+        const mSp = /^(?:派出|续上)\s+([^\s（(：:]+)/.exec(String(e.text || "").trim());
+        dlLabel = mSp ? mSp[1] : locEv(e.text);
+      }
+      const intentTip = w?.task ? extractCleanIntent(w.task, dlLabel) : "";
+      const dispBadge = renderEngineModelBadge({
+        kind: w?.kind || liveA?.kind || past?.kind || "",
+        run: resolveWorkerRunTuple(liveA, w, past),
+        machine: liveA?.machine ?? w?.machine ?? past?.machine ?? "",
+      });
+      const tipParts = [
+        e.ref && dlLabel !== e.ref ? `${dlLabel} (${e.ref})` : dlLabel,
+        dispBadge.tip || (w?.kind ? engineDisplayName(w.kind) : ""),
+        intentTip,
+        whenStr,
+      ].filter(Boolean);
+      const dlTitle = tipParts.join(" · ") || evTitle;
+      const cls = `event is-dispatch state-${dState}`;
+      const msgSig = `sp|${curLang()}|${e.id || ""}|${e.ref || ""}|${evTagName}|${dlLabel}`;
+      const sig = `${msgSig}|${evHref}|${dlTitle}|${dState}|${dlStateText}`;
+      const dlTag = evTagName === "a" ? `a href="${evHref}"${dlTitle ? ` title="${esc(dlTitle)}"` : ""}`
+        : evTagName === "button" ? `button type="button"${dlTitle ? ` title="${esc(dlTitle)}"` : ""}`
+        : `div${dlTitle ? ` title="${esc(dlTitle)}"` : ""}`;
+      return {
+        key: eKey,
+        sig,
+        msgSig,
+        canPromoteEventInPlace: true,
+        isDispatch: true,
+        tagName: evTagName,
+        href: evHref,
+        title: dlTitle,
+        cls,
+        dlIndHtml,
+        dlLabel,
+        dlStateText,
+        dlStateCls,
+        render: () => {
+          const idAttr = e.id ? ` data-id="${esc(e.id)}"` : "";
+          const refAttr = e.ref ? ` data-ref="${esc(e.ref)}"` : "";
+          const chev = evHref ? `<svg class="dl-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.75L10.25 8 6 12.25"/></svg>` : "";
+          return `<${dlTag} class="${cls}"${idAttr}${refAttr}><span class="dl-spine" aria-hidden="true">${dlIndHtml}</span><span class="dl-inline"><span class="dl-label">${esc(dlLabel)}</span><span class="dl-sep" aria-hidden="true">·</span><span class="dl-state${dlStateCls}">${esc(dlStateText)}</span>${chev}</span></${evTagName}>`;
+        },
+      };
+    }
+
+    const tone = e.tone === "blocked" ? "blocked" : e.tone === "done" ? "done" : e.tone === "error" ? "error" : "unknown";
+    const wstate = "";
+    const hasEvChev = (evTagName === "a" && (canOpenWorker || isWorkerReportEv)) || isPeerChatEv;
+    const cls = `event${e.tone === "error" ? " error" : ""}${isPeerReq ? " is-peer-req" : ""}${isPeerChatEv ? " is-peer-chat" : ""}${isWorkerReportEv ? " is-report" : ""}${hasEvChev ? " has-chev" : ""}`;
+    const evDisplayText = locEv(e.text);
+    const msgSig = `ev|${curLang()}|${e.id || ""}|${e.ref || ""}|${e.tone || ""}|${evTagName}|${whenStr}|${evDisplayText}`;
+    const sig = `${msgSig}|${evHref}|${evTitle}|${tone}|${wstate}|${hasEvChev ? 1 : 0}`;
+    return {
+      key: eKey,
+      sig,
+      msgSig,
+      canPromoteEventInPlace: true,
+      tagName: evTagName,
+      href: evHref,
+      title: evTitle,
+      cls,
+      tone,
+      wstate,
+      hasEvChev,
+      render: () => {
+        const idAttr = e.id ? ` data-id="${esc(e.id)}"` : "";
+        const refAttr = e.ref ? ` data-ref="${esc(e.ref)}"` : "";
+        return `<${tag} class="${cls}"${idAttr}${refAttr}><span class="dot ${tone}"></span><span class="when">${whenStr}</span><span class="ev-text">${esc(evDisplayText)}</span>${wstate ? `<span class="wstate">${esc(wstate)}</span>` : ""}${hasEvChev ? `<span class="ev-chev" aria-hidden="true">›</span>` : ""}</${evTagName}>`;
+      },
+    };
+  }
+
+  function appendSuperTailItems(items, { r, allEntries, onbActiveNow, isEmptyChat, routerAuthErr, routerRegionErr }) {
+    if (!anchorWin && !onbActiveNow && !isEmptyChat && shouldShowMobileNudge()) {
+      let userTurns = 0, collieReplies = 0, lastRole = "";
+      for (let i = 0; i < allEntries.length; i++) {
+        const e = allEntries[i];
+        if (!e || isHiddenSuperEntry(e)) continue;
+        if (e.role === "user") { userTurns++; lastRole = "user"; }
+        else if (e.role === "collie") { collieReplies++; lastRole = "collie"; }
+      }
+      const routerChatBusy = ((sup.router?.status === "working" || sup.router?.status === "starting") && !sup.router?.replied) || (!!sup.router?.queued_chat && !sup.paused);
+      if (!sup.earlier && userTurns === 1 && collieReplies >= 1 && lastRole === "collie" && !routerChatBusy) {
+        const mnHtml = renderMobileNudgeHtml("turn1");
+        if (mnHtml) {
+          items.push({ key: "__mobile_nudge__", sig: `mn1|${curLang()}`, render: () => mnHtml });
+        }
+      }
+    }
+    if (!anchorWin) {
+      const morningItem = renderMorningNudgeItem();
+      if (morningItem) items.push(morningItem);
+      if (routerAuthErr) {
+        const authSig = `ra|${curLang()}|${routerAuthErr.code}|${routerAuthErr.reason || ""}|${routerAuthErr.kind || ""}|${routerAuthErr.login_cmd || ""}`;
+        items.push({ key: "__router_auth__", sig: authSig, render: () => renderRouterAuthNotice(r) });
+      } else if (routerRegionErr) {
+        const regionSig = `rr|${curLang()}|${routerRegionErr.code}|${routerRegionErr.kind || ""}`;
+        items.push({ key: "__router_region__", sig: regionSig, render: () => renderRouterRegionNotice(r) });
+      }
+    } else if (newerShowRow) {
+      items.push({ key: "__newer__", sig: "newer|" + curLang(), render: () => earlierRowHTML("loading") });
+    }
+  }
+
+  function buildSuperThreadItems(ctx) {
+    const { r, allEntries, knownEntries, onbActiveNow, isEmptyChat, curThreadInfo, knownThreadInfo, pendList, pinList, curDayStamp, msgCtx, routerAuthErr, routerRegionErr } = ctx;
+    const items = [];
+    if (olderShowRow) {
+      items.push({ key: "__earlier__", sig: "earlier|" + curLang(), render: () => earlierRowHTML("loading") });
+    }
+    if (isEmptyChat) stickyRenderedQuotes.clear();
+    if (onbActiveNow || isEmptyChat) {
+      if (onbActiveNow) {
+        items.push({
+          key: "__onboarding__",
+          sig: onbItemSig(),
+          render: renderOnboardingItem,
+        });
+      } else if (isEmptyChat) {
+        items.push({
+          key: "__hello__",
+          sig: "hello|" + curLang() + "|av:" + identityProfile.rev + "|mn:" + (shouldShowMobileNudge() ? 1 : 0),
+          render: () => `<div class="hello">${collieAvatarImgHTML()}
+          <h3>${esc(tx("collie.welcomeTitle", "一个入口，管一群 agent"))}</h3>
+          <p>${esc(tx("collie.welcomeDesc", "把事情告诉 Collie。它会理解上下文、拆好活，交给 Claude、Codex、Antigravity 或 Cursor 在你的机器上并行去做，只在需要你决定或验收时出声。"))}</p>
+          <div class="ideas">${ONB_IDEAS.map((idea, i) => `<button data-idea="${esc(tx(`collie.idea${i + 1}Text`, idea.promptZh))}">${esc(tx(`collie.idea${i + 1}Label`, idea.labelZh))}</button>`).join("")}</div>${renderMobileNudgeHtml("onb")}</div>`,
+        });
+      }
+    } else {
+      const entryById = new Map();
+      for (let i = 0; i < allEntries.length; i++) {
+        if (allEntries[i]?.id) entryById.set(allEntries[i].id, allEntries[i]);
+      }
+      const st = {
+        allEntries,
+        threadInfo: curThreadInfo,
+        knownThreadInfo,
+        entryById,
+        inPlaceByTarget: indexSuperInPlaceReceipts(allEntries),
+        crossFloorReplies: computeCrossFloorReplyMap(allEntries, knownEntries || allEntries),
+        actionPendIds: new Set(pendList.map((p) => p.id)),
+        pinIds: new Set(pinList.map((p) => p.id)),
+        renderedVisibleKeys: new Set(),
+        curDayStamp,
+        msgCtx,
+        prev: "",
+        prevCollieInfo: null,
+        lastUser: "",
+        sinceUser: 0,
+        lastEvent: "",
+        lastEventId: "",
+        lastCollie: "",
+        sinceCollie: 0,
+        lastTalkRoot: "",
+      };
+      const workerByNameMap = getWorkerLookup().byName;
+      const seenDayKeys = new Set();
+      let lastAt = 0;
+      let unreadSepBefore = false;
+      let sepSinceTalk = false;
+
+      for (let ei = 0; ei < allEntries.length; ei++) {
+        const e = allEntries[ei];
+        if (isHiddenSuperEntry(e)) continue;
+        const eKey = entryKey(e) || ("__idx:" + ei);
+        if (sessionUnreadMarkerId && e.id === sessionUnreadMarkerId) {
+          const uId = e.id;
+          items.push({
+            key: "__unread__",
+            sig: `unread:${curLang()}:${uId}`,
+            render: () => `<div class="unread-sep" id="unread-sep" data-first-unread="${esc(uId)}" role="separator" aria-label="${esc(tx("collie.unreadSep", "以下为未读消息"))}"><span>${esc(tx("collie.unreadSep", "以下为未读消息"))}</span></div>`,
+          });
+          unreadSepBefore = true;
+        }
+        const at = +new Date(e.at) || 0;
+        const talk = e.role === "user" || e.role === "collie";
+        const curDayKey = at ? localDayKey(at) : "";
+        const newDay = !!(at && lastAt && curDayKey !== localDayKey(lastAt));
+        if (newDay) {
+          const dLabel = daySepLabel(at);
+          const dKey = seenDayKeys.has(curDayKey) ? `__day:${curDayKey}:${eKey}` : `__day:${curDayKey}`;
+          seenDayKeys.add(curDayKey);
+          items.push({
+            key: dKey,
+            sig: `day:${curLang()}:${dLabel}`,
+            render: () => `<div class="day-sep" data-day="${esc(curDayKey)}" role="separator" aria-label="${esc(dLabel)}"><span>${esc(dLabel)}</span></div>`,
+          });
+          st.prev = "";
+          st.prevCollieInfo = null;
+          sepSinceTalk = true;
+        } else if (at && talk && (!lastAt || at - lastAt > 10 * 60e3)) {
+          const hadLastAt = !!lastAt;
+          const tLabel = sepTime(at);
+          items.push({
+            key: "__tsep:" + eKey,
+            sig: `tsep:${tLabel}`,
+            render: () => `<div class="time-sep">${esc(tLabel)}</div>`,
+          });
+          st.prev = "";
+          st.prevCollieInfo = null;
+          if (hadLastAt) sepSinceTalk = true;
+        }
+        if (at) lastAt = at;
+        const eRoot = eKey ? (curThreadInfo.allMsgToRoot.get(eKey) || "") : "";
+        const eThreadRoot = eKey ? (curThreadInfo.msgToRoot.get(eKey) || "") : "";
+        const qi = talk ? analyzeSuperQuote(e, ei, sepSinceTalk, st) : null;
+        const hasDecisionCard = e.role === "collie" && ((Array.isArray(e.options) && e.options.length > 0) || !!e.check);
+        const hasSourceBadge = !!cleanSourceBadgeLabel(e.source_label);
+        const curSenderKey = e.role === "collie" ? collieSenderKey(e) : "";
+        const curCollieInfo = e.role === "collie" ? {
+          role: "collie", key: eKey, at, re: e.re || null, senderKey: curSenderKey,
+          hasDecisionCard, hasSourceBadge, quoteVisible: !!qi, threadRoot: eThreadRoot,
+        } : null;
+        const prevCollieInfo = st.prevCollieInfo;
+        const boundary = e.role === "collie"
+          ? collieGroupBoundary(prevCollieInfo, curCollieInfo)
+          : { join: false, reason: "not-collie" };
+        const cont = !unreadSepBefore && e.role === "collie" && st.prev === "collie" && boundary.join;
+        unreadSepBefore = false;
+        st.prev = e.role;
+        st.prevCollieInfo = e.role === "collie"
+          ? { role: "collie", key: eKey, at, re: e.re || null, senderKey: curSenderKey, hasDecisionCard, threadRoot: eThreadRoot }
+          : null;
+
+        if (e.role === "user") {
+          items.push(buildSuperUserItem(e, eKey, at, eRoot, qi, st));
+          st.renderedVisibleKeys.add(eKey);
+          if (e.id) st.renderedVisibleKeys.add(e.id);
+          st.lastUser = eKey; st.sinceUser = 0; st.lastEvent = ""; st.lastEventId = ""; st.sinceCollie++; st.lastTalkRoot = eRoot; sepSinceTalk = false;
+        } else if (e.role === "collie") {
+          items.push(buildSuperCollieItem(e, ei, eKey, at, eRoot, cont, hasDecisionCard, qi, st));
+          st.renderedVisibleKeys.add(eKey);
+          if (e.id) st.renderedVisibleKeys.add(e.id);
+          st.sinceUser++; st.lastEvent = ""; st.lastEventId = ""; st.lastCollie = eKey; st.sinceCollie = 0; st.lastTalkRoot = eRoot; sepSinceTalk = false;
+        } else {
+          st.renderedVisibleKeys.add(eKey);
+          if (e.id) st.renderedVisibleKeys.add(e.id);
+          st.lastEvent = e.ref || "";
+          st.lastEventId = e.id || "";
+          items.push(buildSuperEventItem(e, eKey, at, workerByNameMap));
+        }
+      }
+    }
+    appendSuperTailItems(items, { r, allEntries, onbActiveNow, isEmptyChat, routerAuthErr, routerRegionErr });
+    return items;
+  }
+
+  function applySuperThreadDomPatch(box, scroller, items, ctx) {
+    let domMutated = false;
+    let domLayoutChanged = false;
+    let patchFullRebuild = true;
+    let patchAdded = 0;
+    let newTailCollieEl = null;
+    let pendingOptFlips = null;
+    const savedInlineFocus = captureInlineInputFocus(box);
+    if (canPatchSuperDom(box)) {
+      const collieEl = $("#v-collie");
+      const collieVisible = view === "collie" && !document.hidden && !collieEl?.classList?.contains("is-parked");
+      const allowEnterAnim = !ctx.force && !ctx.wantUnreadAnchor && !ctx.restore && !olderBusy && !ctx.suppressAutoBottom && !ctx.opts?.noEnterAnim
+        && !ctx.shouldApplyUnreadAnchor && !ctx.drawerFreezeMain && collieVisible && ctx.atBottom
+        && !(collieInitialAnchor?.mode === "unread")
+        && !(collieInitialAnchor?.mode === "unread-auto" && !collieInitialAnchor.atBottom);
+      const earlierPrepend = !ctx.force && !!ctx.opts?.earlierPrepend && collieVisible && !ctx.drawerFreezeMain;
+      const allowOptFlip = collieVisible && !ctx.drawerFreezeMain && !prefersReducedMotion();
+      const res = patchSuperThread(box, items, { onBeforeLayoutMutate: ctx.ensureLiveAnchor, allowEnterAnim, earlierPrepend, allowOptFlip, scroller });
+      domMutated = res.mutated;
+      domLayoutChanged = res.layoutChanged;
+      patchFullRebuild = !!res.fullRebuild;
+      patchAdded = res.added || 0;
+      if (res.tailCollieEl) newTailCollieEl = res.tailCollieEl;
+      if (res.optCollapseFlips?.length) pendingOptFlips = res.optCollapseFlips;
+      if (domMutated) superDomGen++;
+    } else {
+      const html = items.map((it) => it.render()).join("");
+      if (html !== superSig || ctx.force) {
+        ctx.ensureLiveAnchor();
+        superSig = html;
+        superDomGen++;
+        box.innerHTML = html;
+        domMutated = true;
+        domLayoutChanged = true;
+      }
+    }
+    if (domMutated && savedInlineFocus) {
+      restoreInlineInputFocus(box, savedInlineFocus);
+    }
+    const needScrollWork = ctx.busyChanged || ctx.topBarChanged || ctx.shouldApplyUnreadAnchor || ctx.holdRestore || ctx.forceBottom;
+    if (domMutated) {
+      if (!patchFullRebuild && box._collieNodes instanceof Map) {
+        const changedNodes = [];
+        for (const el of box._collieNodes.values()) {
+          if (!el || el.nodeType !== 1 || el.isConnected === false) continue;
+          if (!el._collieRichHydrated || el._collieRichHydratedSig !== el._collieSig) {
+            el._collieRichHydrated = true;
+            el._collieRichHydratedSig = el._collieSig;
+            changedNodes.push(el);
+          }
+        }
+        hydrateRichNodes(box, changedNodes);
+      } else {
+        hydrateRichContent(box);
+        if (box._collieNodes instanceof Map) {
+          for (const el of box._collieNodes.values()) {
+            if (!el || el.nodeType !== 1 || el.isConnected === false) continue;
+            el._collieRichHydrated = true;
+            el._collieRichHydratedSig = el._collieSig;
+          }
+        }
+      }
+      renderPendingBar({ skipJump: true, entries: ctx.knownEntries, threadInfo: ctx.knownThreadInfo });
+      syncActiveFileMarks(box, ctx.openFilePathNow);
+      syncActiveThreadMarks(ctx.knownThreadInfo, { skipMenu: true });
+      if (flashEntry.until > Date.now() && flashEntry.id) {
+        const fid = CSS.escape(flashEntry.id);
+        const fEl = box.querySelector(`.msg[data-id="${fid}"], .event[data-id="${fid}"]`);
+        if (fEl && !fEl.classList.contains("flash")) fEl.classList.add("flash");
+        if (fEl && flashEntry.sourceId && flashEntry.sourceId !== flashEntry.id && typeof fEl.querySelector === "function") {
+          const sub = fEl.querySelector(`.inplace-receipt[data-focus-msg="${CSS.escape(flashEntry.sourceId)}"]`)
+            || fEl.querySelector(".reply-receipt");
+          if (sub && !sub.classList.contains("flash")) sub.classList.add("flash");
+        }
+      }
+      if (activeThreadRoot) syncThreadDrawer();
+      if (!domLayoutChanged && !needScrollWork) {
+        updateSuperJump();
+        return { newTailCollieEl, pendingOptFlips, patchFullRebuild, added: patchAdded, earlyReturn: true };
+      }
+    } else {
+      renderPendingBar({ skipJump: true, entries: ctx.knownEntries, threadInfo: ctx.knownThreadInfo });
+      syncActiveFileMarks(box, ctx.openFilePathNow);
+      syncActiveThreadMarks(ctx.knownThreadInfo, { skipMenu: true });
+      if (activeThreadRoot) syncThreadDrawer();
+      if (!needScrollWork) {
+        updateSuperJump();
+        return { newTailCollieEl, pendingOptFlips, patchFullRebuild, added: patchAdded, earlyReturn: true };
+      }
+    }
+    return { newTailCollieEl, pendingOptFlips, patchFullRebuild, added: patchAdded, earlyReturn: false };
+  }
+
+  function applySuperUnreadAnchorScroll(scroller, box, allEntries, forceBottom) {
+    if (scroller.clientHeight <= 0) {
+      updateSuperJump();
+      return;
+    }
+    clearScrollReadTimer();
+    const hasEntries = chatEntries().length > 0;
+    if (hasEntries) unreadAnchorApplied = true;
+    const sepEl = sessionUnreadMarkerId ? $("#unread-sep", box) : null;
+    const firstEl = sessionUnreadMarkerId ? findUnreadRowEl(box, sessionUnreadMarkerId) : null;
+    if (isMainOverlayBlocked() && !forceBottom && (sessionUnreadMarkerId || computeUnreadInfo(allEntries, readCursorId).count > 0)) {
+      pendingUnreadAnchorOnVisible = true;
+      if (sepEl && firstEl) placeUnreadAnchor(scroller, sepEl);
+      updateSuperJump();
+      return;
+    }
+    pendingUnreadAnchorOnVisible = false;
+    if (sepEl && firstEl) {
+      const placed = placeUnreadAnchor(scroller, sepEl);
+      if (placed.fitsAtBottom) {
+        beginInitialAnchor("unread-auto", { atBottom: true });
+        ScrollController.cancelPendingRAFs();
+        if (!ScrollController.scheduleSuperRAF(() => {
+          if (view !== "collie" || !ScrollController.initialAnchor) return;
+          applyInitialAnchor();
+        })) {
+          captureViewScroll("collie", null, navCur);
+          if (!hasPendingUnreadImages(box, sepEl)) maybeScheduleReadAtBottom({ deferCursor: true });
+        }
+      } else {
+        beginInitialAnchor("unread", { atBottom: false });
+        if (pendingReadDeferCursor || readSyncTimer) cancelPendingChatRead();
+        ScrollController.setRestore({
+          unreadSep: true,
+          anchorId: sessionUnreadMarkerId,
+          anchorOffset: UNREAD_TOP_PAD,
+          atBottom: false,
+          scrollTop: placed.wantTop,
+          until: performance.now() + INITIAL_ANCHOR_MS,
+        });
+        ScrollController.cancelPendingRAFs();
+        if (!ScrollController.scheduleRestoreRAF(() => {
+          if (view !== "collie" || !ScrollController.restore?.unreadSep) return;
+          applyInitialAnchor();
+        })) {
+          captureViewScroll("collie", null, navCur);
+        }
+      }
+      updateSuperJump();
+      return;
+    }
+    ScrollController.clearRestore();
+    ScrollController.setBottomStick(true);
+    beginInitialAnchor("bottom");
+    ScrollController.snapToBottom(scroller);
+    syncCollieContentAnchor(scroller, null);
+    const set = scroller.scrollTop;
+    if (!ScrollController.scheduleSuperRAF(() => {
+      if (ScrollController.initialAnchor?.mode === "bottom" || scroller.scrollTop === set) {
+        ScrollController.snapToBottom(scroller);
+      }
+      captureViewScroll("collie", null, navCur);
+      updateSuperJump();
+      maybeScheduleReadAtBottom();
+      if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
+    })) {
+      captureViewScroll("collie", null, navCur);
+      maybeScheduleReadAtBottom();
+    }
+    updateSuperJump();
+  }
+
+  function applySuperHoldRestoreScroll(scroller, holdRestore, opts) {
+    clearScrollReadTimer();
+    ScrollController.cancelPendingRAFs();
+    if (opts?.once) {
+      ScrollController.clearRestore();
+      applyCollieAnchor(scroller, holdRestore);
+      syncCollieContentAnchor(scroller, holdRestore);
+      updateSuperJump();
+      return;
+    }
+    ScrollController.setRestore(holdRestore, 340);
+    if (holdRestore.unreadSep && ScrollController.isUnreadInitialAnchor()) {
+      applyInitialAnchor();
+      return;
+    }
+    applyCollieAnchor(scroller, holdRestore);
+    syncCollieContentAnchor(scroller, holdRestore);
+    updateSuperJump();
+    ScrollController.scheduleRestoreRAF(() => {
+      const curRestore = ScrollController.restore;
+      if (view !== "collie" || !curRestore) return;
+      applyCollieAnchor(scroller, curRestore);
+      syncCollieContentAnchor(scroller, curRestore);
+      captureViewScroll("collie", null, navCur);
+      updateSuperJump();
+    });
+  }
+
+  function applySuperBottomOrRevealScroll(scroller, allEntries, forceBottom, newTailCollieEl) {
+    if (isMainOverlayBlocked() && !forceBottom && (sessionUnreadMarkerId || computeUnreadInfo(allEntries, readCursorId).count > 0)) {
+      pendingUnreadAnchorOnVisible = true;
+      ScrollController.cancelInitialAnchor();
+      ScrollController.cancelSuperRAF();
+      updateSuperJump();
+      return;
+    }
+    if (forceBottom) {
+      ScrollController.cancelRevealScroll();
+      pendingUnreadAnchorOnVisible = false;
+      clearScrollReadTimer();
+    }
+    if (!forceBottom && !document.hidden && newTailCollieEl && scroller.clientHeight > 0
+      && typeof newTailCollieEl.getBoundingClientRect === "function"
+      && typeof scroller.getBoundingClientRect === "function") {
+      const ch = scroller.clientHeight;
+      const sh = scroller.scrollHeight;
+      const curTop = scroller.scrollTop;
+      const sr = scroller.getBoundingClientRect();
+      const er = newTailCollieEl.getBoundingClientRect();
+      const topPad = 20;
+      const maxTop = Math.max(0, sh - ch);
+      const msgTop = curTop + (er.top - sr.top);
+      const wantTop = Math.max(0, Math.min(maxTop, Math.round(msgTop - topPad)));
+      const spanToBottom = sh - msgTop;
+      const overflowsViewport = er.height > 0 && msgTop >= curTop - 4 && (
+        er.height > ch - topPad - 16 ||
+        (maxTop - wantTop > 24 && spanToBottom > ch - topPad + 16)
+      );
+      if (overflowsViewport && maxTop > wantTop + 16) {
+        ScrollController.cancelRevealScroll();
+        ScrollController.cancelInitialAnchor();
+        ScrollController.releaseBottomStick({ clearRestore: true, cancelRAF: true });
+        const seq = ScrollController.nextRevealSeq();
+        ScrollController.revealActive = true;
+        const finishSmartScroll = () => {
+          if (seq !== ScrollController.revealSeq) return;
+          ScrollController.revealActive = false;
+          if (view === "collie") {
+            captureViewScroll("collie", null, navCur);
+            updateSuperJump();
+            syncCollieResizeBaseline();
+          }
+        };
+        if (prefersReducedMotion()) {
+          ScrollController.markProgrammatic(180);
+          if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: wantTop, behavior: "auto" });
+          else scroller.scrollTop = wantTop;
+          ScrollController.setProgExpect(wantTop, false);
+          finishSmartScroll();
+        } else {
+          ScrollController.markProgrammatic(380);
+          ScrollController.setProgExpect(wantTop, false);
+          smartScrollCollie(scroller, wantTop, {
+            isCanceled: () => seq !== ScrollController.revealSeq || view !== "collie",
+            markMs: 360,
+          }).then(finishSmartScroll);
+        }
+        updateSuperJump();
+        return;
+      }
+    }
+    ScrollController.cancelRevealScroll();
+    cancelOlderRecheckRAF();
+    olderCommitChainLatch = false;
+    ScrollController.setBottomStick(true);
+    ScrollController.clearRestore();
+    updateSuperJump({ dist: 0 });
+    ScrollController.snapToBottom(scroller);
+    syncCollieContentAnchor(scroller, null);
+    const set = scroller.scrollTop;
+    if (!ScrollController.scheduleSuperRAF(() => {
+      superScrollRAF = 0;
+      const sh = scroller.scrollHeight;
+      const dist = sh - scroller.scrollTop - scroller.clientHeight;
+      let finalDist = dist;
+      if (dist > 1 && ScrollController.stickBottom && (ScrollController.initialAnchor?.mode === "bottom" || ScrollController.isForceBottomActive() || scroller.scrollTop === set)) {
+        ScrollController.snapToBottom(scroller);
+        finalDist = 0;
+      }
+      captureViewScroll("collie", null, navCur);
+      updateSuperJump({ dist: finalDist });
+      maybeScheduleReadAtBottom();
+      if (_hasAnyTopicCursorUnread) syncTopicReadFromMainViewport({ allowDwellArm: true });
+      if (!anchorWin && older.length && isCollieNearBottom(scroller) && (older.length + (sup.entries?.length || 0) > OLDER_TRIM_THRESHOLD)) {
+        scheduleOlderTrimAtBottom(scroller, 600);
+      }
+    })) {
+      maybeScheduleReadAtBottom();
+      if (!anchorWin && older.length && isCollieNearBottom(scroller) && (older.length + (sup.entries?.length || 0) > OLDER_TRIM_THRESHOLD)) {
+        scheduleOlderTrimAtBottom(scroller, 600);
+      }
+    }
+  }
+
+  function reconcileSuperScroll(scroller, box, ctx) {
+    if (ctx.shouldApplyUnreadAnchor) {
+      applySuperUnreadAnchorScroll(scroller, box, ctx.allEntries, ctx.forceBottom);
+      return;
+    }
+    if (!ctx.forceBottom && !ctx.holdRestore && !ctx.activeJumping && !olderBusy
+      && ScrollController.isUnreadInitialAnchor()
+      && performance.now() <= ScrollController.initialAnchor.until) {
+      applyInitialAnchor();
+      return;
+    }
+    if (ctx.holdRestore && !ctx.holdRestore.atBottom) {
+      applySuperHoldRestoreScroll(scroller, ctx.holdRestore, ctx.opts);
+      return;
+    }
+    if ((ctx.atBottom && !ctx.suppressAutoBottom) || ctx.forceBottom) {
+      applySuperBottomOrRevealScroll(scroller, ctx.allEntries, ctx.forceBottom, ctx.newTailCollieEl);
+      return;
+    }
+    ScrollController.releaseBottomStick({ cancelRAF: true });
+    if (activeJump?.phase === "settling") {
+      activeJump.scheduleRecheck?.();
+    } else if (!ctx.activeJumping && ctx.liveAnchor) {
+      const anchorSnap = ctx.topBarChanged
+        ? { ...ctx.liveAnchor, pinScreen: true, scrollTop: ctx.prevScrollTop }
+        : { ...ctx.liveAnchor, scrollTop: ctx.prevScrollTop };
+      applyCollieAnchor(scroller, anchorSnap);
+      if (ctx.topBarChanged) syncCollieResizeBaseline();
+      else syncCollieContentAnchor(scroller, anchorSnap);
+    } else if (!ctx.activeJumping) {
+      syncCollieContentAnchor(scroller);
+    }
+    updateSuperJump();
+  }
+
+  function renderSuper(opts) {
+    const force = opts === true || !!opts?.force;
+    const forceBottom = !!opts?.scrollBottom;
+    if (forceBottom && anchorWin) exitAnchorWindowToTail();
+    const wantUnreadAnchor = !!opts?.unreadAnchor;
+    const restore = opts?.restore || null;
+    const box = $("#super-thread"), wk = $("#super-working");
+    const scroller = box.parentElement;
+    const drawerSideBySide = isDesktopThreadSideBySide();
+    const activeInlineMain = (() => {
+      const f = getActiveInlineFocus();
+      return f && !f.inDrawer ? f : null;
+    })();
+    const drawerFreezeMain = !forceBottom && (drawerSideBySide || (!restore && !!activeInlineMain));
+    const holdRestore = !forceBottom && (restore || ScrollController.layoutLock?.snap || ScrollController.activeRestore());
+    const initialBottomLock = !forceBottom && !holdRestore && !activeThreadRoot && !anchorWin
+      && ScrollController.isBottomInitialAnchor();
+    const stickBottomLock = !forceBottom && !holdRestore && !activeThreadRoot && !anchorWin
+      && ScrollController.isForceBottomActive();
+    const needDistRead = !forceBottom && !drawerFreezeMain && !anchorWin && !holdRestore && !initialBottomLock && !stickBottomLock;
+    const distBefore = needDistRead ? (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) : 0;
+    const atBottom = forceBottom ? true : (drawerFreezeMain || anchorWin) ? false : holdRestore ? !!holdRestore.atBottom : (initialBottomLock || stickBottomLock || distBefore <= AT_BOTTOM_PX);
+    if (forceBottom) {
+      ScrollController.armBottomStick({ forceMs: 4000 });
+    } else if (drawerFreezeMain || anchorWin) {
+      ScrollController.clearForceBottom();
+    } else if (holdRestore && !holdRestore.atBottom) {
+      ScrollController.releaseBottomStick();
+    }
+    const activeJumping = !!activeJump;
+    const flashHighlighting = flashEntry.until > Date.now();
+    const suppressAutoBottom = activeJumping || flashHighlighting;
+    const shouldApplyUnreadAnchor = (wantUnreadAnchor || !unreadAnchorApplied) && !forceBottom && !holdRestore && !activeThreadRoot && !activeJumping && !anchorWin && view === "collie";
+    const needLiveAnchor = (!atBottom || flashHighlighting) && !forceBottom && !holdRestore && !activeJumping && !shouldApplyUnreadAnchor && !ScrollController.isUnreadInitialAnchor();
+    let liveAnchor = null;
+    let liveAnchorCaptured = false;
+    const ensureLiveAnchor = () => {
+      if (!needLiveAnchor || liveAnchorCaptured) return liveAnchor;
+      liveAnchorCaptured = true;
+      liveAnchor = (activeInlineMain?.entryId ? captureEntryAnchor(scroller, activeInlineMain.entryId, { pinScreen: true }) : null)
+        || captureCollieAnchor(scroller);
+      return liveAnchor;
+    };
+    const prevScrollTop = needLiveAnchor ? scroller.scrollTop : 0;
+    const wasWorking = !wk.hidden && !wk.classList?.contains?.("is-ack-leaving");
+    const wasSilentAck = !wk.hidden && !!wk.classList?.contains?.("is-ack-flash");
+    const prevBusy = wasWorking ? wk.textContent : "";
+    const r = sup.router || {};
+    const allEntries = chatEntries();
+    reconcileStaleReplyTo(allEntries);
+    for (const e of allEntries) {
+      if (e.id && e.pick && pickedReplyOpts.has(e.id) && !pickedReplyOpts.get(e.id)?.sending) {
+        pickedReplyOpts.delete(e.id);
+      }
+    }
+
+    const wasWkHidden = !!wk.hidden;
+    const collieEl = $("#v-collie");
+    const collieVisible = view === "collie" && !document.hidden && !collieEl?.classList?.contains("is-parked");
+    const canWkEnterFlip = wasWkHidden && !force && !wantUnreadAnchor && !shouldApplyUnreadAnchor
+      && !holdRestore && !suppressAutoBottom && !drawerFreezeMain && !anchorWin && !olderBusy
+      && !opts?.noEnterAnim && collieVisible && !prefersReducedMotion()
+      && !(collieInitialAnchor?.mode === "unread")
+      && !(collieInitialAnchor?.mode === "unread-auto" && !collieInitialAnchor.atBottom)
+      && (forceBottom ? isCollieNearBottom(scroller) : atBottom);
+    let wkEnterSnap = null;
+    const onBeforeWorkingShow = canWkEnterFlip
+      ? () => { wkEnterSnap = captureWorkingEnterFlip(box, scroller, wk); }
+      : null;
+
+    const { busy, busyChanged, topBarChanged } = syncSuperChrome(r, allEntries, wk, opts, {
+      drawerSideBySide, wasWorking, wasSilentAck, prevBusy, ensureLiveAnchor, onBeforeWorkingShow,
+    });
+    const wkMountedNow = wasWkHidden && !wk.hidden;
+    const isEmptyChat = !allEntries.length && !sup.entries.length && !pendingSays.length;
+    const knownEntries = allKnownEntries();
+    const onbHistoryFreeNow = onbHistoryFree(allEntries);
+    const onbActiveNow = view === "collie" && !cachePreAuth && onbActive(onbHistoryFreeNow);
+    if (onbActiveNow && onb.loadState === "") loadOnboarding();
+    applyOnbComposer(onbActiveNow ? onbPhase() : "inactive");
+    const pendList = activePending();
+    const pinList = activePinned();
+    ensureSuperAsksFresh();
+    const { curThreadInfo, knownThreadInfo } = syncSuperUnreadAndThreads(allEntries, knownEntries, isEmptyChat, {
+      shouldApplyUnreadAnchor, atBottom,
+    });
+
+    const curDayStamp = dayBounds();
+    unreadSepDirty = false;
+    const openFilePathNow = !$("#file-view")?.hidden ? (fvCur?.reqPath || "") : "";
+    const routerAuthErr = !onbActiveNow ? routerAuthNoticeError(r) : null;
+    const routerRegionErr = !onbActiveNow && !routerAuthErr ? routerRegionNoticeError(r) : null;
+    const mainAtBottomForMsg = !anchorWin && (forceBottom || (scroller ? isCollieNearBottom(scroller) : true));
+    lastMsgNearBottom = mainAtBottomForMsg;
+    const retryingInBanner = !!(busy && isSuperWorkingRetrying(r) && !drawerSideBySide && !anchorWin);
+    const msgCtx = computeMsgStateContext(allEntries, {
+      inDrawer: false,
+      atBottom: mainAtBottomForMsg,
+      retryingInBanner,
+    });
+    const nextBodyKey = computeSuperBodyKey({
+      isEmptyChat, allEntries, msgCtx, curDayStamp, pendList, pinList, onbActiveNow, routerAuthErr, routerRegionErr,
+    });
+
+    lastSuperFastSig = computeSuperFastSig(allEntries);
+    if (view === "collie" && !cachePreAuth) {
+      const nbSig = [
+        sup.entries.length,
+        sup.entries[sup.entries.length - 1]?.id || "",
+        workerStateFingerprint(),
+        pendList.map((p) => p.id).join(","),
+      ].join("|");
+      scheduleNotebookRefresh(nbSig);
+    }
+
+    const progSeqBefore = programmaticScrollSeq;
+    const prevInRenderSuper = _inRenderSuper;
+    _inRenderSuper = true;
+    let newTailCollieEl = null;
+    let pendingOptFlips = null;
+    let wkEnterSkipped = false;
+    try {
+      if (!force && nextBodyKey === superBodyKey && (!canPatchSuperDom(box) || box.firstElementChild)) {
+        renderPendingBar({ skipJump: true, entries: knownEntries, threadInfo: knownThreadInfo });
+        syncActiveFileMarks(box, openFilePathNow);
+        if (!busyChanged && !topBarChanged && !shouldApplyUnreadAnchor && !holdRestore && !forceBottom) {
+          syncActiveThreadMarks(knownThreadInfo, { skipMenu: true });
+          if (activeThreadRoot) syncThreadDrawer();
+          updateSuperJump();
+          return;
+        }
+        syncActiveThreadMarks(knownThreadInfo, { skipMenu: true });
+        if (activeThreadRoot) syncThreadDrawer();
+      } else {
+        const items = buildSuperThreadItems({
+          r, allEntries, knownEntries, onbActiveNow, isEmptyChat, curThreadInfo, knownThreadInfo,
+          pendList, pinList, curDayStamp, msgCtx, routerAuthErr, routerRegionErr,
+        });
+        superBodyKey = nextBodyKey;
+        _lastRenderedSuperEntries = allEntries.slice();
+        const patched = applySuperThreadDomPatch(box, scroller, items, {
+          opts, force, wantUnreadAnchor, restore, suppressAutoBottom, shouldApplyUnreadAnchor,
+          drawerFreezeMain, atBottom, ensureLiveAnchor, busyChanged, topBarChanged,
+          holdRestore, forceBottom, knownEntries, knownThreadInfo, openFilePathNow,
+        });
+        newTailCollieEl = patched.newTailCollieEl;
+        pendingOptFlips = patched.pendingOptFlips;
+        if (patched.patchFullRebuild || patched.added > 0) wkEnterSkipped = true;
+        if (patched.earlyReturn) return;
+      }
+      reconcileSuperScroll(scroller, box, {
+        opts, allEntries, forceBottom, holdRestore, atBottom, suppressAutoBottom,
+        shouldApplyUnreadAnchor, activeJumping, topBarChanged,
+        liveAnchor, prevScrollTop, newTailCollieEl,
+      });
+    } finally {
+      if (pendingOptFlips && pendingOptFlips.length) {
+        playOptCollapseFlips(box, scroller, pendingOptFlips, { wk, wkMountedNow });
+      } else if (wkEnterSnap && wkMountedNow && !wkEnterSkipped && !topBarChanged) {
+        playWorkingEnterFlip(box, scroller, wk, wkEnterSnap);
+      }
+      _inRenderSuper = prevInRenderSuper;
+      if (!isEmptyChat) {
+        syncTopicReadFromMainViewport({ threadInfo: knownThreadInfo, entries: knownEntries, allowDwellArm: true, skipRender: true });
+      } else {
+        ensureTopicReadSeeded(knownEntries);
+      }
+      renderCollieThreadsMenu(knownThreadInfo, knownEntries);
+      if (programmaticScrollSeq !== progSeqBefore) {
+        markProgrammaticScroll();
+      }
+    }
+  }

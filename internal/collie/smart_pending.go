@@ -385,7 +385,7 @@ func (sp *Super) resolvePendingChainForUserReplyLocked(userEntry *Entry, thread 
 		for _, id := range closed {
 			sp.pruneEntryCacheIfUnusedLocked(id)
 		}
-		sp.changed()
+		sp.changedLocked()
 	}
 	return closed
 }
@@ -427,7 +427,7 @@ func (sp *Super) resolveQuotedPendingLocked(target *Entry, thread, text string, 
 	sp.untrackPendingLocked(target.ID)
 	sp.persistEntryMutationLocked(target)
 	sp.dropNotifyBufLocked(map[string]bool{target.ID: true})
-	sp.changed()
+	sp.changedLocked()
 	return true
 }
 
@@ -511,7 +511,7 @@ func (sp *Super) recedeAdjacentOptionLocked(thread string, beforeIdx int, userEn
 	sp.untrackPendingLocked(prev.ID)
 	sp.persistEntryMutationLocked(prev)
 	sp.dropNotifyBufLocked(map[string]bool{prev.ID: true})
-	sp.changed()
+	sp.changedLocked()
 	return prev.ID
 }
 
@@ -650,7 +650,7 @@ func (sp *Super) recedeTopicProgressedOptionsLocked(collieReply *Entry, now time
 	}
 	if len(receded) > 0 {
 		sp.dropNotifyBufLocked(recededSet)
-		sp.changed()
+		sp.changedLocked()
 	}
 	return receded
 }
@@ -719,7 +719,7 @@ func (sp *Super) DismissAll(thread string, ids []string) []string {
 	}
 	if len(dismissed) > 0 {
 		sp.dropNotifyBufLocked(dismissedSet)
-		sp.changed()
+		sp.changedLocked()
 	}
 	hasDB := sp.db != nil
 	mgr := sp.integrations
@@ -860,7 +860,7 @@ func (sp *Super) ApplyRecommended(thread string, ids []string) ([]AppliedRecomme
 	}
 	if len(applied) > 0 {
 		sp.dropNotifyBufLocked(dropSet)
-		sp.changed()
+		sp.changedLocked()
 	}
 	hasDB := sp.db != nil
 	mgr := sp.integrations

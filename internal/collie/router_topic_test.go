@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -537,10 +536,7 @@ func TestSpawnTopicPersistenceBackbindAndResume(t *testing.T) {
 
 func TestRouterTopicWebUIContractsJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -1137,8 +1133,7 @@ assert.equal(loadedSnap?.sup?.workers?.[0]?.origin_entry, "e1", "cache.js preser
 
 console.log("OK");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("router topic web UI contract test failed: %v\n%s", err, string(out))
 	}

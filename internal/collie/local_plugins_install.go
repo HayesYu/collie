@@ -1,0 +1,1106 @@
+package collie
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// ---------------------------------------------------------------- Install preview & confirm (2-step)
+
+func validateSourceURLOrPath(raw, home string) (sourceType string, normalized string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", &localPluginBadRequestError{"source path or Git URL is required"}
+	}
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return "", "", &localPluginBadRequestError{"source contains forbidden control characters"}
+	}
+	if strings.HasPrefix(s, "-") {
+		return "", "", &localPluginBadRequestError{"source cannot start with '-'"}
+	}
+	low := strings.ToLower(s)
+	for _, bad := range []string{"http://", "file://", "ext::", "ftp://", "git://"} {
+		if strings.HasPrefix(low, bad) {
+			return "", "", &localPluginBadRequestError{fmt.Sprintf("unsupported or insecure source protocol (%s); only local paths, https://, ssh://, or git@ are allowed", bad)}
+		}
+	}
+	if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "ssh://") {
+		if strings.ContainsAny(s, " \t") {
+			return "", "", &localPluginBadRequestError{"Git URL cannot contain whitespace"}
+		}
+		u, uerr := url.Parse(s)
+		if uerr != nil || u.Host == "" {
+			return "", "", &localPluginBadRequestError{"invalid Git URL"}
+		}
+		if strings.HasPrefix(low, "https://") {
+			return "git_https", s, nil
+		}
+		return "git_ssh", s, nil
+	}
+	if localPluginGitAtRe.MatchString(s) {
+		return "git_ssh", s, nil
+	}
+	if strings.Contains(s, "://") {
+		return "", "", &localPluginBadRequestError{"unsupported URL scheme; only local paths, https://, ssh://, or git@ are allowed"}
+	}
+	// Local path: must be absolute or ~/...
+	if s == "~" || strings.HasPrefix(s, "~/") {
+		if home == "" {
+			return "", "", &localPluginBadRequestError{"cannot expand '~': home directory unavailable"}
+		}
+		s = expandIn(home, s)
+	} else if !filepath.IsAbs(s) {
+		return "", "", &localPluginBadRequestError{"local plugin source must be an absolute path or start with ~/"}
+	}
+	clean := filepath.Clean(s)
+	fi, serr := os.Stat(clean)
+	if serr != nil {
+		return "", "", &localPluginBadRequestError{"source path does not exist: " + serr.Error()}
+	}
+	if !fi.IsDir() {
+		return "", "", &localPluginBadRequestError{"local plugin source must be a directory"}
+	}
+	return "local", clean, nil
+}
+
+func validateGitRef(ref string) error {
+	if ref == "" {
+		return nil
+	}
+	if strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || !localPluginRefRe.MatchString(ref) {
+		return &localPluginBadRequestError{fmt.Sprintf("invalid git ref %q", ref)}
+	}
+	return nil
+}
+
+func inferPluginSourceType(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(low, "https://"):
+		return "git_https"
+	case strings.HasPrefix(low, "ssh://"), localPluginGitAtRe.MatchString(s):
+		return "git_ssh"
+	default:
+		return "local"
+	}
+}
+
+func sanitizePluginRepoURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\x00\r\n \t") {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "ssh://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return ""
+		}
+		if u.User != nil {
+			if strings.HasPrefix(low, "https://") {
+				u.User = nil
+			} else if _, hasPass := u.User.Password(); hasPass {
+				u.User = url.User(u.User.Username())
+			}
+		}
+		return u.String()
+	}
+	if localPluginGitAtRe.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
+func (m *LocalPluginManager) displaySource(source, sourceType string) string {
+	s := strings.TrimSpace(source)
+	if s == "" {
+		return ""
+	}
+	if sourceType == "" {
+		sourceType = inferPluginSourceType(s)
+	}
+	if sourceType == "local" {
+		return m.displayPath(s)
+	}
+	if clean := sanitizePluginRepoURL(s); clean != "" {
+		return clean
+	}
+	return redactPluginText(m.secrets, s)
+}
+
+func inferHomeForPluginDir(it *discoveredLocalPlugin) string {
+	if it == nil || strings.TrimSpace(it.dir) == "" {
+		return ""
+	}
+	// it.dir is <collieDir>/plugins/<id>
+	collieDir := filepath.Dir(filepath.Dir(filepath.Clean(it.dir)))
+	return inferHomeForCollieDir(collieDir)
+}
+
+func resolvePluginUpdateSource(it *discoveredLocalPlugin) (source, ref, skipReason string, ok bool) {
+	return resolvePluginUpdateSourceInHome(it, inferHomeForPluginDir(it))
+}
+
+func (m *LocalPluginManager) resolvePluginUpdateSource(it *discoveredLocalPlugin) (source, ref, skipReason string, ok bool) {
+	home := ""
+	if m != nil {
+		home = m.home
+	}
+	if home == "" {
+		home = inferHomeForPluginDir(it)
+	}
+	return resolvePluginUpdateSourceInHome(it, home)
+}
+
+func resolvePluginUpdateSourceInHome(it *discoveredLocalPlugin, home string) (source, ref, skipReason string, ok bool) {
+	if it == nil {
+		return "", "", "plugin not found", false
+	}
+	if it.readOnly {
+		return "", "", fmt.Sprintf("read-only legacy projection (%s)", it.legacySource), false
+	}
+	src := strings.TrimSpace(it.meta.Source)
+	repoFallback := sanitizePluginRepoURL(it.meta.RepoURL)
+	if !it.meta.Managed || (src == "" && repoFallback == "") {
+		if it.isSymlink {
+			return "", "", "local symlink without recorded installation source (manage manually)", false
+		}
+		return "", "", "no installation source recorded (local/manual plugin; reinstall via `collie plugin add <source>` to track updates)", false
+	}
+	ref = strings.TrimSpace(it.meta.Ref)
+	if ref == "HEAD" {
+		ref = ""
+	}
+	if src == "" && repoFallback != "" {
+		return repoFallback, ref, "", true
+	}
+	srcType := strings.TrimSpace(it.meta.SourceType)
+	if srcType == "" {
+		srcType = inferPluginSourceType(src)
+	}
+	// When a plugin was installed from a local directory (such as a temporary
+	// clone) that no longer exists on disk, transparently fall back to its
+	// persistent remote RepoURL (paired with Meta.Subpath during staging).
+	if srcType == "local" && repoFallback != "" {
+		localPath := src
+		if localPath == "~" || strings.HasPrefix(localPath, "~/") {
+			if home != "" {
+				localPath = expandIn(home, localPath)
+			}
+		}
+		if fi, err := os.Stat(filepath.Clean(localPath)); err != nil || !fi.IsDir() {
+			return repoFallback, ref, "", true
+		}
+	}
+	return src, ref, "", true
+}
+
+func pluginHasUpdate(it *discoveredLocalPlugin, mf *LocalPluginPreviewManifest, latestCommit string, diff *LocalPluginUpdateDiff) bool {
+	if it == nil || mf == nil {
+		return false
+	}
+	if mf.Version != it.manifest.Version {
+		return true
+	}
+	if latestCommit != "" && it.meta.Commit != "" && latestCommit != it.meta.Commit {
+		return true
+	}
+	if mf.ManifestSHA256 != "" && it.meta.ManifestSHA256 != "" && mf.ManifestSHA256 != it.meta.ManifestSHA256 {
+		return true
+	}
+	return diff != nil && diff.HasChanges
+}
+
+func (m *LocalPluginManager) pruneExpiredPreviewsLocked(now time.Time) {
+	for tok, pv := range m.previews {
+		if now.Sub(pv.createdAt) > localPluginPreviewTTL {
+			if pv.tempDir != "" {
+				_ = os.RemoveAll(pv.tempDir)
+			}
+			delete(m.previews, tok)
+		}
+	}
+	for tok, bpv := range m.batchPreviews {
+		if now.Sub(bpv.createdAt) > localPluginPreviewTTL {
+			bpv.cleanupTempDirs()
+			delete(m.batchPreviews, tok)
+		}
+	}
+}
+
+func (m *LocalPluginManager) collectPreviewCommands(mf *LocalPluginManifest) map[string][]string {
+	status, start, stop, restart, logs := m.effectiveCommands(mf)
+	cmds := map[string][]string{}
+	if len(mf.InstallCmd) > 0 {
+		cmds["install_cmd"] = slices.Clone(mf.InstallCmd)
+	}
+	if len(mf.UpdateCmd) > 0 {
+		cmds["update_cmd"] = slices.Clone(mf.UpdateCmd)
+	}
+	if len(mf.UninstallCmd) > 0 {
+		cmds["uninstall_cmd"] = slices.Clone(mf.UninstallCmd)
+	}
+	if len(status) > 0 {
+		cmds["status_cmd"] = slices.Clone(status)
+	}
+	if len(start) > 0 {
+		cmds["start_cmd"] = slices.Clone(start)
+	}
+	if len(stop) > 0 {
+		cmds["stop_cmd"] = slices.Clone(stop)
+	}
+	if len(restart) > 0 {
+		cmds["restart_cmd"] = slices.Clone(restart)
+	}
+	if logs != nil && logs.Type == "cmd" && len(logs.Cmd) > 0 {
+		cmds["logs_cmd"] = slices.Clone(logs.Cmd)
+	}
+	if len(mf.DoctorCmd) > 0 {
+		cmds["doctor_cmd"] = slices.Clone(mf.DoctorCmd)
+	}
+	return cmds
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func randomHexToken(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (m *LocalPluginManager) stageSourceReadOnly(ctx context.Context, source, ref string) (stagedSourceResult, error) {
+	sourceType, norm, err := validateSourceURLOrPath(source, m.home)
+	if err != nil {
+		return stagedSourceResult{}, err
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "HEAD" {
+		ref = ""
+	}
+	if err := validateGitRef(ref); err != nil {
+		return stagedSourceResult{}, err
+	}
+
+	runGit := m.runGitFn
+	if runGit == nil {
+		runGit = pluginRunGitReadOnlyFn
+	}
+
+	if sourceType == "local" {
+		res := stagedSourceResult{
+			source:      norm,
+			sourceType:  sourceType,
+			resolvedDir: norm,
+			commit:      "local directory",
+		}
+		if inside, gerr := runGit(ctx, norm, "rev-parse", "--is-inside-work-tree"); gerr == nil && strings.TrimSpace(inside) == "true" {
+			if out, cerr := runGit(ctx, norm, "rev-parse", "--short", "HEAD"); cerr == nil && strings.TrimSpace(out) != "" {
+				res.commit = strings.TrimSpace(out)
+			}
+			if out, cerr := runGit(ctx, norm, "rev-parse", "--abbrev-ref", "HEAD"); cerr == nil {
+				if branch := strings.TrimSpace(out); branch != "" && branch != "HEAD" {
+					res.resolvedRef = branch
+				}
+			}
+			if out, cerr := runGit(ctx, norm, "remote", "get-url", "origin"); cerr == nil {
+				res.repoURL = sanitizePluginRepoURL(out)
+			}
+			if out, cerr := runGit(ctx, norm, "rev-parse", "--show-prefix"); cerr == nil {
+				pref := strings.Trim(strings.TrimSpace(out), "/")
+				if pref != "" && pref != "." && !filepath.IsAbs(pref) && !hasPathTraversalSegment(pref) {
+					res.repoSubpath = filepath.ToSlash(filepath.Clean(pref))
+				}
+			}
+		}
+		return res, nil
+	}
+
+	// Git URL: shallow clone into isolated temp dir with strict protocol restrictions.
+	tmp, err := os.MkdirTemp("", "collie-plugin-preview-*")
+	if err != nil {
+		return stagedSourceResult{}, err
+	}
+	cloneDir := filepath.Join(tmp, "repo")
+	args := []string{"clone", "--depth=1", "--single-branch", "--no-recurse-submodules"}
+	if ref != "" {
+		args = append(args, "--branch", ref)
+	}
+	args = append(args, "--", norm, cloneDir)
+	if _, err := runGit(ctx, tmp, args...); err != nil {
+		_ = os.RemoveAll(tmp)
+		return stagedSourceResult{}, fmt.Errorf("git clone failed: %s", redactPluginText(m.secrets, err.Error()))
+	}
+	commit, _ := runGit(ctx, cloneDir, "rev-parse", "--short", "HEAD")
+	commit = strings.TrimSpace(commit)
+	resolvedRef := ref
+	if resolvedRef == "" {
+		if b, berr := runGit(ctx, cloneDir, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil {
+			if branch := strings.TrimSpace(b); branch != "" && branch != "HEAD" {
+				resolvedRef = branch
+			}
+		}
+	}
+	return stagedSourceResult{
+		source:      norm,
+		sourceType:  sourceType,
+		repoURL:     sanitizePluginRepoURL(norm),
+		resolvedDir: cloneDir,
+		tempDir:     tmp,
+		resolvedRef: resolvedRef,
+		commit:      commit,
+	}, nil
+}
+
+func runGitReadOnly(ctx context.Context, cwd string, args ...string) (string, error) {
+	tctx, cancel := context.WithTimeout(ctx, localPluginInstallTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, "git", args...)
+	cmd.Dir = cwd
+	configureCLIProcGroup(cmd)
+	cmd.Env = mergePluginEnv(sanitizePluginBaseEnv(os.Environ()), map[string]string{
+		"GIT_PROTOCOL_FROM_USER": "0",
+		"GIT_ALLOW_PROTOCOL":     "https:ssh",
+		"GIT_TERMINAL_PROMPT":    "0",
+		"GIT_CONFIG_NOSYSTEM":    "1",
+	})
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &outBuf, max: 64 * 1024}
+	cmd.Stderr = &limitedWriter{w: &errBuf, max: 32 * 1024}
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", errors.New(msg)
+	}
+	return outBuf.String(), nil
+}
+
+func (m *LocalPluginManager) scanStagedManifests(rootDir string) ([]*stagedPreviewItem, error) {
+	var manifestPaths []struct {
+		rel  string
+		full string
+	}
+	packFile := filepath.Join(rootDir, "collie-plugins.json")
+	if raw, err := os.ReadFile(packFile); err == nil {
+		if len(raw) > localPluginMaxManifestBytes {
+			return nil, &localPluginBadRequestError{"collie-plugins.json is too large"}
+		}
+		var pack localPluginPackManifest
+		if err := json.Unmarshal(raw, &pack); err != nil {
+			return nil, &localPluginBadRequestError{"parse collie-plugins.json: " + err.Error()}
+		}
+		if len(pack.Plugins) == 0 {
+			return nil, &localPluginBadRequestError{"collie-plugins.json lists no plugins"}
+		}
+		if len(pack.Plugins) > localPluginMaxPackCount {
+			return nil, &localPluginBadRequestError{fmt.Sprintf("too many plugins in pack (max %d)", localPluginMaxPackCount)}
+		}
+		for _, rel := range pack.Plugins {
+			rel = strings.TrimSpace(rel)
+			if rel == "" || filepath.IsAbs(rel) || hasPathTraversalSegment(rel) {
+				return nil, &localPluginBadRequestError{fmt.Sprintf("invalid plugin path %q in collie-plugins.json", rel)}
+			}
+			full := filepath.Clean(filepath.Join(rootDir, rel))
+			if !isWithinDir(full, rootDir) {
+				return nil, &localPluginBadRequestError{fmt.Sprintf("plugin path %q escapes repository root", rel)}
+			}
+			manifestPaths = append(manifestPaths, struct{ rel, full string }{rel: rel, full: full})
+		}
+	} else {
+		single := filepath.Join(rootDir, "plugin.json")
+		if _, serr := os.Stat(single); serr != nil {
+			return nil, &localPluginBadRequestError{"source directory contains neither plugin.json nor collie-plugins.json"}
+		}
+		manifestPaths = append(manifestPaths, struct{ rel, full string }{rel: "plugin.json", full: single})
+	}
+
+	var items []*stagedPreviewItem
+	seen := map[string]bool{}
+	for _, entry := range manifestPaths {
+		mf, _, err := loadLocalPluginManifestFile(entry.full, "")
+		if err != nil {
+			return nil, &localPluginBadRequestError{fmt.Sprintf("%s: %v", entry.rel, err)}
+		}
+		if seen[mf.ID] {
+			return nil, &localPluginBadRequestError{fmt.Sprintf("duplicate plugin id %q in source", mf.ID)}
+		}
+		seen[mf.ID] = true
+		hash, err := fileSHA256Hex(entry.full)
+		if err != nil {
+			return nil, err
+		}
+		subpath := filepath.Dir(entry.rel)
+		if subpath == "." {
+			subpath = ""
+		}
+		items = append(items, &stagedPreviewItem{
+			id:             mf.ID,
+			srcDir:         filepath.Dir(entry.full),
+			subpath:        subpath,
+			manifestPath:   entry.full,
+			manifestSHA256: hash,
+			manifest:       mf,
+		})
+	}
+	return items, nil
+}
+
+func (m *LocalPluginManager) loadStagedSubpathManifest(rootDir, subpath, expectedID string) (*stagedPreviewItem, error) {
+	sub := strings.TrimSpace(subpath)
+	if sub == "" || filepath.IsAbs(sub) || hasPathTraversalSegment(sub) {
+		return nil, &localPluginBadRequestError{fmt.Sprintf("invalid plugin subpath %q", subpath)}
+	}
+	full := filepath.Clean(filepath.Join(rootDir, sub, "plugin.json"))
+	if !isWithinDir(full, rootDir) {
+		return nil, &localPluginBadRequestError{fmt.Sprintf("plugin subpath %q escapes repository root", subpath)}
+	}
+	mf, _, err := loadLocalPluginManifestFile(full, expectedID)
+	if err != nil {
+		return nil, err
+	}
+	hash, err := fileSHA256Hex(full)
+	if err != nil {
+		return nil, err
+	}
+	return &stagedPreviewItem{
+		id:             mf.ID,
+		srcDir:         filepath.Dir(full),
+		subpath:        filepath.ToSlash(filepath.Clean(sub)),
+		manifestPath:   full,
+		manifestSHA256: hash,
+		manifest:       mf,
+	}, nil
+}
+
+func (m *LocalPluginManager) buildPreviewManifest(st *stagedPreviewItem, existing *discoveredLocalPlugin) LocalPluginPreviewManifest {
+	already := existing != nil
+	exVer := ""
+	var diff *LocalPluginUpdateDiff
+	if already {
+		exVer = existing.manifest.Version
+		diff = m.computePluginManifestDiff(&existing.manifest, &st.manifest)
+	}
+	compat := evaluatePluginCompat(&st.manifest, m.home, true)
+	return LocalPluginPreviewManifest{
+		SchemaVersion:    st.manifest.SchemaVersion,
+		ID:               st.id,
+		Name:             st.manifest.Name,
+		Subtitle:         st.manifest.Subtitle,
+		Description:      st.manifest.Description,
+		Kind:             st.manifest.Kind,
+		Version:          st.manifest.Version,
+		MinCollieVersion: st.manifest.MinCollieVersion,
+		Icon:             orStr(st.manifest.Icon, defaultIconForKind(st.manifest.Kind)),
+		Author:           st.manifest.Author,
+		License:          st.manifest.License,
+		Repository:       st.manifest.Repository,
+		WebURL:           st.manifest.WebURL,
+		Requires:         st.manifest.Requires,
+		Permissions:      st.manifest.Permissions,
+		Compat:           &compat,
+		Diff:             diff,
+		TargetDir:        m.displayPath(filepath.Join(m.pluginsRoot(), st.id)),
+		AlreadyInstalled: already,
+		ExistingVersion:  exVer,
+		ManifestSHA256:   st.manifestSHA256,
+		Commands:         m.collectPreviewCommands(&st.manifest),
+		ConfigSchema:     st.manifest.ConfigSchema,
+	}
+}
+
+// PreviewInstall performs Step 1 read-only inspection without executing any scripts.
+func (m *LocalPluginManager) PreviewInstall(ctx context.Context, source, ref string) (LocalPluginPreviewResponse, error) {
+	return m.createPreview(ctx, source, ref, "", "")
+}
+
+func (m *LocalPluginManager) findStagedItemForPlugin(rootDir, pluginID, subpathHint string, scanned []*stagedPreviewItem) *stagedPreviewItem {
+	for _, st := range scanned {
+		if st != nil && st.id == pluginID {
+			return st
+		}
+	}
+	if sub := strings.TrimSpace(subpathHint); sub != "" {
+		if subItem, err := m.loadStagedSubpathManifest(rootDir, sub, pluginID); err == nil {
+			return subItem
+		}
+	}
+	// Fallback for historical installs from subdirectories of a remote repo
+	// without collie-plugins.json or recorded subpath.
+	if pluginID != "" && validateLocalPluginID(pluginID) == nil {
+		for _, cand := range []string{pluginID, filepath.Join("plugins", pluginID)} {
+			if subItem, err := m.loadStagedSubpathManifest(rootDir, cand, pluginID); err == nil {
+				return subItem
+			}
+		}
+	}
+	return nil
+}
+
+func joinRepoSubpath(prefix, sub string) string {
+	p := strings.Trim(strings.TrimSpace(prefix), "/")
+	s := strings.Trim(strings.TrimSpace(sub), "/")
+	switch {
+	case p == "" && s == "":
+		return ""
+	case p == "":
+		return filepath.ToSlash(filepath.Clean(s))
+	case s == "":
+		return filepath.ToSlash(filepath.Clean(p))
+	default:
+		return filepath.ToSlash(filepath.Clean(filepath.Join(p, s)))
+	}
+}
+
+func (m *LocalPluginManager) createPreview(ctx context.Context, source, ref, forPlugin, subpathHint string) (LocalPluginPreviewResponse, error) {
+	stagedSrc, err := m.stageSourceReadOnly(ctx, source, ref)
+	if err != nil {
+		return LocalPluginPreviewResponse{}, err
+	}
+	staged, scanErr := m.scanStagedManifests(stagedSrc.resolvedDir)
+	if scanErr != nil {
+		if forPlugin != "" {
+			if subItem := m.findStagedItemForPlugin(stagedSrc.resolvedDir, forPlugin, subpathHint, nil); subItem != nil {
+				staged = []*stagedPreviewItem{subItem}
+				scanErr = nil
+			}
+		}
+		if scanErr != nil {
+			if stagedSrc.tempDir != "" {
+				_ = os.RemoveAll(stagedSrc.tempDir)
+			}
+			return LocalPluginPreviewResponse{}, scanErr
+		}
+	} else if forPlugin != "" {
+		foundTarget := false
+		for _, st := range staged {
+			if st.id == forPlugin {
+				foundTarget = true
+				break
+			}
+		}
+		if !foundTarget {
+			if subItem := m.findStagedItemForPlugin(stagedSrc.resolvedDir, forPlugin, subpathHint, nil); subItem != nil {
+				staged = append(staged, subItem)
+			}
+		}
+	}
+	if stagedSrc.repoSubpath != "" {
+		for _, st := range staged {
+			st.subpath = joinRepoSubpath(stagedSrc.repoSubpath, st.subpath)
+		}
+	}
+
+	// Build existing plugin lookup for UI/CLI "will upgrade" hints & security diffing.
+	existingByID := map[string]*discoveredLocalPlugin{}
+	existingItems, _ := m.discover()
+	for _, ex := range existingItems {
+		if !ex.readOnly {
+			existingByID[ex.id] = ex
+		}
+	}
+
+	tok, err := randomHexToken(24)
+	if err != nil {
+		if stagedSrc.tempDir != "" {
+			_ = os.RemoveAll(stagedSrc.tempDir)
+		}
+		return LocalPluginPreviewResponse{}, err
+	}
+
+	pv := &pendingPluginPreview{
+		token:      tok,
+		source:     stagedSrc.source,
+		sourceType: stagedSrc.sourceType,
+		repoURL:    stagedSrc.repoURL,
+		ref:        stagedSrc.resolvedRef,
+		commit:     stagedSrc.commit,
+		tempDir:    stagedSrc.tempDir,
+		createdAt:  time.Now(),
+		forPlugin:  forPlugin,
+		items:      map[string]*stagedPreviewItem{},
+	}
+
+	respPlugins := make([]LocalPluginPreviewManifest, 0, len(staged))
+	for _, st := range staged {
+		if forPlugin != "" && st.id != forPlugin {
+			continue
+		}
+		pv.items[st.id] = st
+		respPlugins = append(respPlugins, m.buildPreviewManifest(st, existingByID[st.id]))
+	}
+	if len(respPlugins) == 0 {
+		if stagedSrc.tempDir != "" {
+			_ = os.RemoveAll(stagedSrc.tempDir)
+		}
+		return LocalPluginPreviewResponse{}, &localPluginNotFoundError{fmt.Sprintf("plugin %q not found in source", forPlugin)}
+	}
+
+	m.mu.Lock()
+	m.pruneExpiredPreviewsLocked(time.Now())
+	m.previews[tok] = pv
+	m.mu.Unlock()
+
+	return LocalPluginPreviewResponse{
+		PreviewToken: tok,
+		SourceType:   stagedSrc.sourceType,
+		ResolvedRef:  stagedSrc.resolvedRef,
+		Commit:       stagedSrc.commit,
+		Plugins:      respPlugins,
+	}, nil
+}
+
+func (m *LocalPluginManager) takePreview(token string) (*pendingPluginPreview, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, &localPluginBadRequestError{"preview_token is required"}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredPreviewsLocked(time.Now())
+	pv, ok := m.previews[token]
+	if !ok {
+		return nil, &localPluginBadRequestError{"preview_token is invalid or expired; please preview again"}
+	}
+	delete(m.previews, token)
+	return pv, nil
+}
+
+func (m *LocalPluginManager) takeBatchPreview(token string) (*pendingBatchUpdatePreview, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, &localPluginBadRequestError{"preview_token is required"}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredPreviewsLocked(time.Now())
+	bpv, ok := m.batchPreviews[token]
+	if !ok {
+		return nil, &localPluginBadRequestError{"preview_token is invalid or expired; please preview again"}
+	}
+	delete(m.batchPreviews, token)
+	return bpv, nil
+}
+
+func copyPluginDirSafely(srcRoot, dstRoot string) error {
+	srcEval, err := filepath.EvalSymlinks(srcRoot)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dstRoot, 0o700); err != nil {
+		return err
+	}
+	return filepath.WalkDir(srcEval, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcEval, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		base := filepath.Base(path)
+		if base == ".git" || base == ".meta.json" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		dst := filepath.Join(dstRoot, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			// Disallow symlinks that escape the staged plugin directory.
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil || !isWithinDir(resolved, srcEval) {
+				return fmt.Errorf("refusing symlink %q escaping plugin root", rel)
+			}
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(target, dst)
+		}
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		perm := info.Mode().Perm() &^ 0o022 // strip group/world write bits for safety
+		if perm&0o400 == 0 {
+			perm |= 0o600
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return os.Chmod(dst, perm)
+	})
+}
+
+func (m *LocalPluginManager) installStagedItem(ctx context.Context, pv *pendingPluginPreview, st *stagedPreviewItem, isUpdate, allowRestart bool) (LocalPluginView, string, bool, error) {
+	// Re-verify manifest digest matches preview to prevent TOCTOU tampering.
+	curHash, err := fileSHA256Hex(st.manifestPath)
+	if err != nil {
+		return LocalPluginView{}, "", false, fmt.Errorf("read staged manifest: %w", err)
+	}
+	if curHash != st.manifestSHA256 {
+		return LocalPluginView{}, "", false, &localPluginConflictError{"manifest changed since preview; please re-run preview"}
+	}
+
+	lk := m.lockFor(st.id)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if err := os.MkdirAll(m.pluginsRoot(), 0o700); err != nil {
+		return LocalPluginView{}, "", false, err
+	}
+	targetDir := filepath.Join(m.pluginsRoot(), st.id)
+
+	// Preserve existing config.json (or restore from uninstall backup if absent).
+	var preservedConfig []byte
+	existingCfgPath := filepath.Join(targetDir, "config.json")
+	if b, err := os.ReadFile(existingCfgPath); err == nil {
+		preservedConfig = b
+	} else {
+		backupPath := filepath.Join(m.configBackupsRoot(), st.id+".config.json")
+		if b, err := os.ReadFile(backupPath); err == nil {
+			preservedConfig = b
+		}
+	}
+
+	// Preserve existing installed_at & disabled flags if upgrading.
+	oldMeta := readLocalPluginMeta(targetDir)
+
+	// Inspect currently running state before swap so running plugins can be smoothly restarted.
+	var existingBefore *discoveredLocalPlugin
+	if isUpdate && allowRestart && !oldMeta.Disabled {
+		if lfi, lerr := os.Lstat(targetDir); lerr == nil && lfi.Mode()&os.ModeSymlink == 0 && lfi.IsDir() {
+			mfPath := filepath.Join(targetDir, "plugin.json")
+			if exMF, permErr, mfErr := loadLocalPluginManifestFile(mfPath, st.id); mfErr == nil && permErr == "" {
+				existingBefore = &discoveredLocalPlugin{
+					id:           st.id,
+					dir:          targetDir,
+					resolvedDir:  targetDir,
+					manifestPath: mfPath,
+					manifest:     exMF,
+					meta:         oldMeta,
+				}
+			}
+		}
+	}
+	var wasRunning bool
+	var stoppedBeforeSwap bool
+	var oldStartCmd []string
+	if existingBefore != nil {
+		oldStatusCmd, oStart, oldStopCmd, _, _ := m.effectiveCommands(&existingBefore.manifest)
+		oldStartCmd = oStart
+		_, newStartCmd, newStopCmd, newRestartCmd, _ := m.effectiveCommands(&st.manifest)
+		canRestart := len(newRestartCmd) > 0 || (len(newStopCmd) > 0 && len(newStartCmd) > 0) || (len(oldStopCmd) > 0 && len(newStartCmd) > 0)
+		if len(oldStatusCmd) > 0 && canRestart {
+			preProbe := m.runProbe(ctx, existingBefore)
+			if preProbe.state == "connected" {
+				wasRunning = true
+				// When the new manifest relies on stop+start (no restart_cmd), stop the
+				// running instance before swapping targetDir so PID/state files inside
+				// PLUGIN_DIR remain visible to stop_cmd.
+				if len(newRestartCmd) == 0 && len(oldStopCmd) > 0 && len(newStartCmd) > 0 {
+					_, stderr, _, serr := m.runPluginCmd(ctx, existingBefore, oldStopCmd, localPluginActionTimeout, nil)
+					if serr != nil {
+						errTxt := firstRedactedLine(m.secrets, stderr, 200)
+						if errTxt == "" {
+							errTxt = redactPluginText(m.secrets, serr.Error())
+						}
+						return LocalPluginView{}, "", false, fmt.Errorf("stop running plugin before update failed: %s", errTxt)
+					}
+					stoppedBeforeSwap = true
+				}
+			}
+		}
+	}
+
+	// Stage copy into sibling temp dir then atomically swap in.
+	stageDir, err := os.MkdirTemp(m.pluginsRoot(), ".stage-"+st.id+"-*")
+	if err != nil {
+		if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {
+			_, _, _, _ = m.runPluginCmd(ctx, existingBefore, oldStartCmd, localPluginActionTimeout, nil)
+		}
+		return LocalPluginView{}, "", false, err
+	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+	if err := copyPluginDirSafely(st.srcDir, stageDir); err != nil {
+		if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {
+			_, _, _, _ = m.runPluginCmd(ctx, existingBefore, oldStartCmd, localPluginActionTimeout, nil)
+		}
+		return LocalPluginView{}, "", false, fmt.Errorf("stage plugin files: %w", err)
+	}
+	if preservedConfig != nil {
+		if err := writeFileAtomic0600(filepath.Join(stageDir, "config.json"), preservedConfig); err != nil {
+			if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {
+				_, _, _, _ = m.runPluginCmd(ctx, existingBefore, oldStartCmd, localPluginActionTimeout, nil)
+			}
+			return LocalPluginView{}, "", false, fmt.Errorf("preserve config.json: %w", err)
+		}
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	installedAt := oldMeta.InstalledAt
+	if installedAt == "" {
+		installedAt = nowStr
+	}
+	repoURL := pv.repoURL
+	if repoURL == "" {
+		repoURL = sanitizePluginRepoURL(pv.source)
+	}
+	newMeta := LocalPluginMeta{
+		Managed:        true,
+		Source:         pv.source,
+		SourceType:     pv.sourceType,
+		RepoURL:        repoURL,
+		Ref:            pv.ref,
+		Commit:         pv.commit,
+		Subpath:        st.subpath,
+		ManifestSHA256: st.manifestSHA256,
+		InstalledAt:    installedAt,
+		UpdatedAt:      nowStr,
+		Disabled:       oldMeta.Disabled,
+		AutoStart:      oldMeta.AutoStart,
+	}
+	if err := writeLocalPluginMeta(stageDir, newMeta); err != nil {
+		if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {
+			_, _, _, _ = m.runPluginCmd(ctx, existingBefore, oldStartCmd, localPluginActionTimeout, nil)
+		}
+		return LocalPluginView{}, "", false, fmt.Errorf("write .meta.json: %w", err)
+	}
+
+	// Atomic swap (with backup rollback if final rename fails).
+	var oldSwap string
+	if lfi, err := os.Lstat(targetDir); err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(targetDir); err != nil {
+				return LocalPluginView{}, "", false, err
+			}
+		} else {
+			oldSwap = filepath.Join(m.pluginsRoot(), fmt.Sprintf(".old-%s-%d", st.id, time.Now().UnixNano()))
+			if err := os.Rename(targetDir, oldSwap); err != nil {
+				if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {
+					_, _, _, _ = m.runPluginCmd(ctx, existingBefore, oldStartCmd, localPluginActionTimeout, nil)
+				}
+				return LocalPluginView{}, "", false, err
+			}
+		}
+	}
+	if err := os.Rename(stageDir, targetDir); err != nil {
+		if oldSwap != "" {
+			_ = os.Rename(oldSwap, targetDir)
+			if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {
+				_, _, _, _ = m.runPluginCmd(ctx, existingBefore, oldStartCmd, localPluginActionTimeout, nil)
+			}
+		}
+		return LocalPluginView{}, "", false, err
+	}
+	cleanupStage = false
+	rollbackSwap := func() {
+		if oldSwap == "" {
+			return
+		}
+		failedTmp := filepath.Join(m.pluginsRoot(), fmt.Sprintf(".failed-%s-%d", st.id, time.Now().UnixNano()))
+		if rerr := os.Rename(targetDir, failedTmp); rerr == nil {
+			if backErr := os.Rename(oldSwap, targetDir); backErr == nil {
+				_ = os.RemoveAll(failedTmp)
+				oldSwap = ""
+			} else {
+				_ = os.Rename(failedTmp, targetDir)
+			}
+		}
+		if stoppedBeforeSwap && len(oldStartCmd) > 0 && existingBefore != nil {
+			_, _, _, _ = m.runPluginCmd(ctx, existingBefore, oldStartCmd, localPluginActionTimeout, nil)
+		}
+		m.invalidateCache(st.id)
+	}
+
+	// Run optional install_cmd / update_cmd lifecycle hook after landing files.
+	it, err := m.findByID(st.id)
+	if err != nil {
+		rollbackSwap()
+		if oldSwap != "" {
+			_ = os.RemoveAll(oldSwap)
+		}
+		return LocalPluginView{}, "", false, err
+	}
+	var outLines []string
+	hookCmd := it.manifest.InstallCmd
+	if isUpdate && len(it.manifest.UpdateCmd) > 0 {
+		hookCmd = it.manifest.UpdateCmd
+	}
+	if len(hookCmd) > 0 {
+		stdout, stderr, _, rerr := m.runPluginCmd(ctx, it, hookCmd, localPluginInstallTimeout, nil)
+		if s := firstRedactedLine(m.secrets, stdout, 200); s != "" {
+			outLines = append(outLines, s)
+		}
+		if rerr != nil {
+			errTxt := firstRedactedLine(m.secrets, stderr, 200)
+			if errTxt == "" {
+				errTxt = redactPluginText(m.secrets, rerr.Error())
+			}
+			rollbackSwap()
+			if oldSwap != "" {
+				_ = os.RemoveAll(oldSwap)
+			}
+			return LocalPluginView{}, redactPluginText(m.secrets, strings.Join(outLines, "\n")), false, fmt.Errorf("lifecycle hook failed: %s", errTxt)
+		}
+	}
+	if oldSwap != "" {
+		_ = os.RemoveAll(oldSwap)
+		oldSwap = ""
+	}
+
+	// Smoothly restart plugins that were running prior to the update.
+	restarted := false
+	if isUpdate && allowRestart && wasRunning && !it.meta.Disabled {
+		_, newStartCmd, newStopCmd, newRestartCmd, _ := m.effectiveCommands(&it.manifest)
+		runRestartStep := func(argv []string) error {
+			stdout, stderr, _, rerr := m.runPluginCmd(ctx, it, argv, localPluginActionTimeout, nil)
+			if s := firstRedactedLine(m.secrets, stdout, 200); s != "" {
+				outLines = append(outLines, s)
+			}
+			if rerr != nil {
+				errTxt := firstRedactedLine(m.secrets, stderr, 200)
+				if errTxt == "" {
+					errTxt = redactPluginText(m.secrets, rerr.Error())
+				}
+				return errors.New(errTxt)
+			}
+			return nil
+		}
+		var restartErr error
+		didRestart := false
+		switch {
+		case stoppedBeforeSwap && len(newStartCmd) > 0:
+			didRestart = true
+			restartErr = runRestartStep(newStartCmd)
+		case len(newRestartCmd) > 0:
+			didRestart = true
+			restartErr = runRestartStep(newRestartCmd)
+		case len(newStopCmd) > 0 && len(newStartCmd) > 0:
+			didRestart = true
+			if err := runRestartStep(newStopCmd); err != nil {
+				restartErr = err
+			} else {
+				restartErr = runRestartStep(newStartCmd)
+			}
+		}
+		if restartErr != nil {
+			m.syncProviderRegistration(it)
+			m.invalidateCache(it.id)
+			m.markPluginUpToDate(it, pv.commit)
+			probe := m.probeOne(ctx, it, true)
+			view := m.buildView(it, probe)
+			m.refreshSummaryAsync(ctx)
+			return view, redactPluginText(m.secrets, strings.Join(outLines, "\n")), false, fmt.Errorf("updated to v%s, but restart failed: %s", it.manifest.Version, restartErr.Error())
+		}
+		restarted = didRestart
+	}
+
+	m.syncProviderRegistration(it)
+	m.invalidateCache(it.id)
+	m.markPluginUpToDate(it, pv.commit)
+	probe := m.probeOne(ctx, it, true)
+	view := m.buildView(it, probe)
+	m.refreshSummaryAsync(ctx)
+	return view, redactPluginText(m.secrets, strings.Join(outLines, "\n")), restarted, nil
+}
+
+// ConfirmInstall executes Step 2 after explicit human review and confirmation.
+func (m *LocalPluginManager) ConfirmInstall(ctx context.Context, req LocalPluginInstallRequest) ([]LocalPluginView, string, error) {
+	pv, err := m.takePreview(req.PreviewToken)
+	if err != nil {
+		return nil, "", err
+	}
+	if pv.tempDir != "" {
+		defer os.RemoveAll(pv.tempDir)
+	}
+	if pv.forPlugin != "" {
+		return nil, "", &localPluginBadRequestError{"preview_token belongs to an update flow, not install"}
+	}
+
+	selected := req.SelectedIDs
+	if len(selected) == 0 {
+		for id := range pv.items {
+			selected = append(selected, id)
+		}
+		sort.Strings(selected)
+	}
+
+	var installed []LocalPluginView
+	var outputs []string
+	for _, rawID := range selected {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		st := pv.items[id]
+		if st == nil {
+			return installed, strings.Join(outputs, "\n"), &localPluginBadRequestError{fmt.Sprintf("selected plugin %q was not part of this preview", rawID)}
+		}
+		v, out, _, err := m.installStagedItem(ctx, pv, st, false, false)
+		if err != nil {
+			return installed, strings.Join(outputs, "\n"), err
+		}
+		installed = append(installed, v)
+		if out != "" {
+			outputs = append(outputs, out)
+		}
+	}
+	return installed, strings.Join(outputs, "\n"), nil
+}

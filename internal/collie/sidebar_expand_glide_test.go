@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -17,9 +16,7 @@ import (
 //     never touches #notes-pane or regresses collapse glide.
 func TestSidebarExpandPlanAGlide(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -34,9 +31,9 @@ const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
 for (const [name, src] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
   assert.ok(!src.includes(".app.is-side-opening { --side-w: 54px; }"), name + ": expand must settle final --side-w on Frame 0 instead of pinning 54px");
   assert.ok(src.includes(".app.is-side-opening > .main { overflow: visible; }"), name + ": expand must keep .main overflow visible for negative translate3d glide");
-  assert.ok(src.includes("#crew { display: none !important; }"), name + ": duplicate top #crew strip is permanently hidden");
   assert.ok(src.includes(".app.side-collapsed.is-side-closing,\n  .app.is-side-closing { --side-w: var(--side-anim-w, 300px); }"), name + ": collapse keeps staged --side-w");
 }
+assert.ok(!cssSrc.includes("#crew"), "web/app.css: duplicate top #crew strip CSS removed");
 assert.ok(demoAppSrc.includes("const planAExpand ="), "docs/demo/app.js synced with Plan A expand logic");
 
 // ─── 2. Runtime VM tests across viewports & layouts ───
@@ -85,6 +82,8 @@ function makeEl(id = "", tagName = "DIV") {
     focus() {}, blur() {}, click() {}, scrollIntoView() {}, showModal() {}, close() {},
     getBoundingClientRect() { return { top: 0, bottom: el.clientHeight, left: 0, right: el.offsetWidth, width: el.offsetWidth, height: el.clientHeight }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 
@@ -303,9 +302,7 @@ assert.equal(appEl.classList.contains("is-side-opening"), false);
 
 console.log("OK: Plan A desktop sidebar expand glide contracts passed");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("Plan A sidebar expand glide test failed: %v\n%s", err, string(out))
 	}

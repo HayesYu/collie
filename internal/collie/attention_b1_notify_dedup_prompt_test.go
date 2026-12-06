@@ -2,7 +2,6 @@ package collie
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -58,10 +57,7 @@ func TestAttentionB1RouterPromptContract(t *testing.T) {
 
 func TestAttentionB1NotifyTriageAndReportDedupJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -272,6 +268,8 @@ const i18nSrc = fs.readFileSync(path.join(root, "web", "i18n.js"), "utf8");
       set textContent(v) { this._text = String(v || ""); },
     };
     el.classList = makeClassList(el);
+    for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
     return el;
   }
 
@@ -455,8 +453,7 @@ const i18nSrc = fs.readFileSync(path.join(root, "web", "i18n.js"), "utf8");
 }
 `
 
-	cmd := exec.Command(nodeBin, "-e", script, repoRoot)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, script, repoRoot)
 	if err != nil {
 		t.Fatalf("attention B1 JS test failed: %v\n%s", err, string(out))
 	}

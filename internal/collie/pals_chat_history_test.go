@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -333,9 +332,7 @@ func TestPeerMessagesAPIPaginationAndEntryAnchor(t *testing.T) {
 // main-chat pal gray-bar direct jump, bilingual i18n, and docs/demo sync.
 func TestWebPalsChatHistoryAndGrayBarJumpContracts(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -525,6 +522,8 @@ function makeEl(id = "") {
     showModal() { el.open = true; }, close() { el.open = false; el.dispatch("close"); },
     getBoundingClientRect() { return el._rect || { top: 100, bottom: 580, left: 20, right: 480, width: 460, height: 480 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 const bySel = new Map();
@@ -785,9 +784,7 @@ const T = ctx.__test;
   console.log("OK: all pals topic timeline & gray-bar jump contracts passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("pals chat history web contracts failed: %v\n%s", err, string(out))
 	}

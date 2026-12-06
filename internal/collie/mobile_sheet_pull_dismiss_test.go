@@ -1,16 +1,13 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestWebMobileSheetPullFromTopDismiss(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	script := `
 const fs = require("fs");
 const vm = require("vm");
@@ -214,6 +211,8 @@ function makeEl(id = "", tagName = "DIV") {
     getAnimations() { return []; },
     getBoundingClientRect() { if (trackLayoutReads) layoutReadLog.push("rect@" + id); return { top: 0, left: 0, right: 390, bottom: 776, width: 390, height: 776 }; },
   };
+  for (const _k of ["parentNode", "parentElement"]) Object.defineProperty(el, _k, Object.prototype.hasOwnProperty.call(el, _k) ? { enumerable: false } : { value: null, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(el, Symbol.for("nodejs.util.inspect.custom"), { value: () => "<DomNode " + (el.tagName || "") + (el.id ? "#" + el.id : "") + ">", enumerable: false, configurable: true });
   return el;
 }
 function curTagMatch(el) { return (el.tagName || "DIV").toLowerCase(); }
@@ -602,7 +601,7 @@ T.syncNotebookVisibility({ immediate: true });
 const histBeforeThreadMd = histIdx;
 T.showFilePane({ returnTo: { kind: "thread", entryId: "e1", anchorId: "e2", scrollTop: 60 } });
 flushRAF(); flushRAF(); advanceTimers(400); flushRAF();
-assert.equal(getEl("#fv-return-label").textContent, "话题");
+assert.equal(getEl("#fv-return-label").textContent, "话题起点");
 fvBody.scrollTop = 0;
 nowMs += 200;
 fvBody.dispatch("touchstart", touchEv(fvBody, [[195, 200]]));
@@ -1009,9 +1008,7 @@ assert.equal(qPop.classList.contains("is-drag-dismissed"), true, "quota sheet ma
 
 console.log("ALL_MOBILE_SHEET_PULL_FROM_TOP_TESTS_OK");
 `
-	cmd := exec.Command("node", "-e", script)
-	cmd.Dir = filepath.Join("..", "..")
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
 	if err != nil {
 		t.Fatalf("mobile sheet pull-from-top regression test failed: %v\n%s", err, out)
 	}

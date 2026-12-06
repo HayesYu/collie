@@ -3,7 +3,6 @@ package collie
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -122,10 +121,7 @@ func TestMemoryTitleAndPreviewExtraction(t *testing.T) {
 
 func TestWebMemoryCardHeaderAndPaperFlowJS(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	for _, prefix := range []string{"web", filepath.Join("docs", "demo")} {
 		cssBytes, err := readWebBundleFile(filepath.Join(root, prefix, "app.css"))
@@ -341,8 +337,7 @@ assert.ok(T.stripLeadingMemHeading("# See [Spec](https://example.com)\nBody\n").
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", script, root)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runNodeScript(t, script, root); err != nil {
 		t.Fatalf("memory card header JS contract failed: %v\n%s", err, string(out))
 	}
 }

@@ -274,11 +274,13 @@ func TestZeroHookCodexSessionBackfillAndHandover(t *testing.T) {
 		started: map[string]time.Time{"w1:p1": now.Add(-1 * time.Second)},
 	}
 	sp := &Super{
-		s:              s,
-		dir:            codexHome,
-		st:             &State{Settings: Settings{RotatePct: 60}, Workers: map[string]*Worker{}, Threads: map[string]*Thread{}},
-		subs:           map[chan struct{}]bool{},
-		routerLaunchAt: time.Now(), // recent launch so checkHandover computes usage without prompting
+		s:    s,
+		dir:  codexHome,
+		st:   &State{Settings: Settings{RotatePct: 60}, Workers: map[string]*Worker{}, Threads: map[string]*Thread{}},
+		subs: map[chan struct{}]bool{},
+		routerRuntime: routerRuntime{
+			routerLaunchAt: time.Now(), // recent launch so checkHandover computes usage without prompting
+		},
 	}
 
 	// 1) titles.go localSessions backfills Codex session without hook.

@@ -1,0 +1,599 @@
+package collie
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ---------------------------------------------------------------- streaming
+
+const (
+	streamChatSlowInterval   = 700 * time.Millisecond
+	streamChatFastInterval   = 36 * time.Millisecond
+	streamChatWriteKeepalive = 1500 * time.Millisecond
+)
+
+func isStreamChatFastStatus(status string) bool {
+	return status == "working" || status == "starting"
+}
+
+func isStreamChatFast(status string, tr *transcript, lastWrite, now time.Time) bool {
+	if tr == nil {
+		return false
+	}
+	if isStreamChatFastStatus(status) {
+		return true
+	}
+	return !lastWrite.IsZero() && now.Sub(lastWrite) < streamChatWriteKeepalive
+}
+
+var (
+	startupShellPromptRe = regexp.MustCompile(`^(?:[\w.-]+@[\w.-]+[:\s][^\n]*?[$%#❯›>]|\[[^\]]+\][$%#]|[$%#❯›>])\s*(.*)$`)
+	startupLaunchFlagsRe = regexp.MustCompile(`(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--ask-for-approval|--sandbox\b|model_reasoning_effort=|--allowedTools|--disallowedTools|--permission-mode|--append-system-prompt|--output-format|--input-format|--session-id|--resume\b|--auto-approve|--approve\b|\bcollie\s+_bridge\b)`)
+	startupCLIBinRe      = regexp.MustCompile(`^(?:(?:env|exec|nohup|cd\s+\S+\s*&&)\s+)*(?:[A-Z_][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:/[\w./-]+/)?(?:claude|codex|gemini|agy|antigravity|cursor-agent|cursor|doubao|pi|omp|oh-my-pi|collie)\b`)
+	startupLaunchContRe  = regexp.MustCompile(`^(?:--?[\w-]+|['"\x60,/]|Bash\(|Read\b|Edit\b|Write\b|Grep\b|Glob\b)`)
+	startupTrustPromptRe = regexp.MustCompile(`(?i)(?:do you trust (?:the (?:files|contents) (?:in|of) )?this (?:folder|directory|workspace|project)|trust this (?:folder|directory|workspace|project)|yes,\s*(?:i\s+)?trust\s+this\s+folder|hooks\s+need\s+review|continue\s+without\s+trusting|quick safety check|do you want to (?:proceed|continue|allow|trust)|press enter to (?:continue|confirm)|enter to confirm|信任此文件夹|是否信任|确认继续|按回车继续)`)
+	startupShellErrRe    = regexp.MustCompile(`(?i)(?:\b(?:command not found|no such file or directory|permission denied|exec format error|cannot execute|segmentation fault|cannot find module)\b|\bexited with code [1-9]\d*\b|^panic:|^traceback \(most recent call last\)|^(?:syntax|reference|type)error\s*:)`)
+	startupBannerLineRe  = regexp.MustCompile(`(?i)^(?:claude code|>?_?\s*openai codex|gemini cli|antigravity|cursor agent|welcome to |loading\b|initializing\b|booting\b|starting\b|connecting\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s|\?\s*for shortcuts|shift\+tab)`)
+	startupArtLineRe     = regexp.MustCompile(`^[\s█▀▄▌▐░▒▓╔╗╚╝═║╭╮╰╯─━│┃┌┐└┘├┤┬┴┼·•~]+$`)
+	startupZeroErrRe     = regexp.MustCompile(`(?i)\b0\s+errors?\b`)
+)
+
+func isStartupLaunchCmdLine(ln string) bool {
+	if startupLaunchFlagsRe.MatchString(ln) {
+		return true
+	}
+	body := ln
+	if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 {
+		body = strings.TrimSpace(m[1])
+	}
+	return body != "" && startupCLIBinRe.MatchString(body)
+}
+
+// classifyStartupLog inspects raw terminal output captured before a worker's
+// structured transcript appears. It filters out shell prompts and CLI launch
+// command lines (e.g. --dangerously-skip-permissions --allowedTools ...) so
+// startup flags never trigger false alerts or leak as body text, and returns:
+//   - bootOnly: true when only shell prompts, CLI launch commands, ASCII art,
+//     or boot banners/spinners are present;
+//   - alert: "prompt" | "auth" | "error" when an interactive trust/confirm
+//     dialog, login/auth wall, or explicit startup error is detected.
+func classifyStartupLog(raw string) (bootOnly bool, alert string) {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	rawLines := strings.Split(norm, "\n")
+	var kept []string
+	inLaunch := false
+	var openQuote byte
+	updateQuote := func(s string) {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if openQuote == 0 {
+				if c == '\'' || c == '"' {
+					openQuote = c
+				}
+			} else if c == openQuote && (i == 0 || s[i-1] != '\\') {
+				openQuote = 0
+			}
+		}
+	}
+	for _, rl := range rawLines {
+		ln := strings.TrimSpace(rl)
+		if ln == "" {
+			inLaunch = false
+			openQuote = 0
+			continue
+		}
+		if isStartupLaunchCmdLine(ln) {
+			openQuote = 0
+			updateQuote(ln)
+			inLaunch = openQuote != 0 || strings.HasSuffix(ln, `\`) || strings.HasSuffix(ln, ",") || strings.HasSuffix(ln, "=") ||
+				strings.Contains(ln, "--allowedTools") || strings.Contains(ln, "--append-system-prompt")
+			continue
+		}
+		if inLaunch && !startupShellErrRe.MatchString(ln) && !startupTrustPromptRe.MatchString(ln) &&
+			(openQuote != 0 || startupLaunchContRe.MatchString(ln) || startupLaunchFlagsRe.MatchString(ln)) {
+			updateQuote(ln)
+			if openQuote == 0 && !strings.HasSuffix(ln, `\`) && !strings.HasSuffix(ln, ",") && !strings.HasSuffix(ln, "=") {
+				inLaunch = false
+			}
+			continue
+		}
+		inLaunch = false
+		openQuote = 0
+		if startupArtLineRe.MatchString(ln) {
+			continue
+		}
+		kept = append(kept, rl)
+	}
+	if len(kept) == 0 {
+		return true, ""
+	}
+	body := strings.Join(kept, "\n")
+	if _, ok := detectCLIAuthWall(body); ok {
+		return false, "auth"
+	}
+	if screenAsks(body) || startupTrustPromptRe.MatchString(body) {
+		return false, "prompt"
+	}
+	bootOnly = true
+	for _, rl := range kept {
+		ln := strings.TrimSpace(rl)
+		lead := trimWorkerErrorLine(ln)
+		if startupShellErrRe.MatchString(ln) ||
+			(lead != "" && workerSummaryLeadRe.MatchString(lead)) ||
+			(hasExplicitErrorPrefix(ln) && !startupZeroErrRe.MatchString(ln)) {
+			return false, "error"
+		}
+		if m := startupShellPromptRe.FindStringSubmatch(ln); len(m) > 1 && strings.TrimSpace(m[1]) == "" {
+			continue
+		}
+		if bareShellLineRe.MatchString(ln) || startupBannerLineRe.MatchString(ln) || strings.ContainsAny(ln, "\ue0b0\ue0b2\ue0b4\ue0b6") {
+			continue
+		}
+		bootOnly = false
+	}
+	return bootOnly, ""
+}
+
+// streamChat wraps an agent terminal as a conversation: structured messages
+// from the agent's own transcript, plus a live card with what the terminal is
+// showing right now (progress, or the question it is blocked on).
+func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sse, ok := newSSE(w)
+	if !ok {
+		return
+	}
+	cache := map[string]*transcript{}
+	var (
+		tr                    *transcript
+		lastLive, lastLog     string
+		lastAgentLogSig       string
+		lastMeta              string
+		lastKind              string
+		lastTranscriptWriteAt time.Time
+		kind, status          = "", "shell"
+		beat                  = time.Now()
+		nextPoll              time.Time
+		ms                    msgSync
+		timer                 *time.Timer
+	)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	send := func(ev string, v any) bool {
+		b, _ := json.Marshal(v)
+		beat = time.Now()
+		return sse.send(ev, b) == nil
+	}
+	flushTranscript := func() bool {
+		if tr == nil {
+			return true
+		}
+		isInitial := lastLog == ""
+		if isInitial {
+			tr.openTail()
+			ms = msgSync{}
+		}
+		updated := tr.update()
+		if updated && !isInitial {
+			lastTranscriptWriteAt = time.Now()
+		}
+		if updated || isInitial {
+			lastLog = "-"
+			if p := ms.patch(tr); p != nil && !send("patch", p) {
+				return false
+			}
+		}
+		return true
+	}
+	for {
+		now := time.Now()
+		fullPoll := nextPoll.IsZero() || !now.Before(nextPoll)
+		if !fullPoll && isStreamChatFast(status, tr, lastTranscriptWriteAt, now) {
+			if !flushTranscript() {
+				return
+			}
+		} else {
+			// Flush transcript updates BEFORE periodic herdr RPCs (agent.get / pane.read)
+			// so slow RPC round-trips never block streaming text delivery.
+			if tr != nil && lastLog != "" {
+				if !flushTranscript() {
+					return
+				}
+			}
+			prevStatus := status
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			var info struct {
+				Agent agentDetail `json:"agent"`
+			}
+			err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info)
+			kind, status = "", "shell"
+			agentName := ""
+			if err == nil && info.Agent.Agent != nil {
+				kind, status = *info.Agent.Agent, info.Agent.Status
+				agentName = deref(info.Agent.Name)
+				lastKind = kind
+				// herdr says "idle" while a startup dialog is up (Codex's hooks
+				// review, a folder trust); the header already shows it as needing
+				// you, and the card with its choices belongs here too.
+				if status == "idle" && s.herdr.idleButAsking(ctx, id) {
+					status = "blocked"
+				}
+				if s.sup != nil && (status == "idle" || status == "done" || status == "unknown" || status == "working") {
+					if ov, ok := s.sup.workerStatusOverrideForPane(id); ok && (status != "working" || ov.OverrideWorking) {
+						status = ov.Status
+					}
+				}
+			} else if err == nil {
+				if knownKind, knownStatus, ok := s.knownAgentPane(id); ok {
+					kind, status = knownKind, knownStatus
+					lastKind = kind
+					if status == "idle" && s.herdr.idleButAsking(ctx, id) {
+						status = "blocked"
+					}
+				}
+			} else if err != nil {
+				if _, e := s.herdr.Read(ctx, id, "visible", "text", 1); e != nil {
+					cancel()
+					send("gone", map[string]any{"error": e.Error()})
+					return
+				}
+				// Transient agent.get RPC failure while the pane is still alive:
+				// keep the previously detected agent kind or known worker kind
+				// instead of falsely downgrading meta to status:"shell".
+				if lastKind != "" {
+					kind, status = lastKind, "working"
+				} else if knownKind, knownStatus, ok := s.knownAgentPane(id); ok {
+					kind, status = knownKind, knownStatus
+					lastKind = kind
+				}
+			}
+			if isStreamChatFastStatus(prevStatus) && !isStreamChatFastStatus(status) && tr != nil {
+				lastTranscriptWriteAt = time.Now()
+			}
+
+			if err == nil && info.Agent.Agent != nil && kind != "" {
+				if next := s.transcriptFor(id, id, info.Agent, cache); next != tr && next != nil {
+					hadPrev := tr != nil
+					tr, lastLog, lastAgentLogSig = next, "", ""
+					lastTranscriptWriteAt = time.Time{}
+					if hadPrev && !send("reset", map[string]any{}) {
+						cancel()
+						return
+					}
+				}
+			}
+			meta := kind + "|" + status + "|" + boolStr(tr != nil)
+			if meta != lastMeta {
+				lastMeta = meta
+				if !send("meta", map[string]any{"kind": kind, "status": status, "structured": tr != nil}) {
+					cancel()
+					return
+				}
+			}
+			if tr != nil {
+				if !flushTranscript() {
+					cancel()
+					return
+				}
+			} else if kind != "" {
+				// Known agent/worker without a structured transcript yet: classify
+				// startup alerts server-side and emit structured status only — never
+				// stream raw terminal text into the chat conversation feed.
+				if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil {
+					bootOnly, alert := classifyStartupLog(res.Text)
+					sig := boolStr(bootOnly) + "|" + alert
+					if sig != lastAgentLogSig {
+						lastAgentLogSig = sig
+						payload := map[string]any{"text": ""}
+						if bootOnly {
+							payload["boot_only"] = true
+						}
+						if alert != "" {
+							payload["alert"] = alert
+						}
+						if !send("log", payload) {
+							cancel()
+							return
+						}
+					}
+				}
+			} else if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
+				// Plain shell pane: keep raw terminal log fallback unchanged.
+				lastLog = res.Text
+				bootOnly, alert := classifyStartupLog(res.Text)
+				payload := map[string]any{"text": res.Text}
+				if bootOnly {
+					payload["boot_only"] = true
+				}
+				if alert != "" {
+					payload["alert"] = alert
+				}
+				if !send("log", payload) {
+					cancel()
+					return
+				}
+			}
+
+			// Live card: progress while working, the question while blocked.
+			live := map[string]any{"status": status}
+			if status == "blocked" {
+				pollNow := time.Now()
+				if s.sup != nil {
+					pollNow = s.sup.now()
+				}
+				if s.sup != nil && s.sup.isPaneAskSilenced(id, agentName, pollNow) {
+					live["ask_silenced"] = true
+					live["asking"] = false
+				} else if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
+					if screenAsks(res.Text) {
+						live["asking"] = true
+						live["approval"] = parseApproval(res.Text)
+					} else {
+						live["asking"] = false
+					}
+				}
+			} else if status == "working" {
+				if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
+					live["tail"], live["meta"] = activityLine(res.Text)
+				}
+			}
+			cancel()
+			if b, _ := json.Marshal(live); string(b) != lastLive {
+				lastLive = string(b)
+				if sse.send("live", b) != nil {
+					return
+				}
+				beat = time.Now()
+			}
+			nextPoll = time.Now().Add(streamChatSlowInterval)
+		}
+
+		if time.Since(beat) > 15*time.Second {
+			sse.comment()
+			beat = time.Now()
+		}
+		wait := time.Until(nextPoll)
+		if isStreamChatFast(status, tr, lastTranscriptWriteAt, time.Now()) && wait > streamChatFastInterval+5*time.Millisecond {
+			wait = streamChatFastInterval
+		}
+		if wait <= 0 {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+				continue
+			}
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func boolStr(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+// lastMessage returns the agent's latest reply (or its screen), for the hub's
+// worker summaries. When since_ms or after_turn is supplied, only assistant
+// messages produced after that baseline are returned (and old terminal screen
+// lines are never substituted for missing new output).
+func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var base workerTurnBaseline
+	if rawSince := strings.TrimSpace(r.URL.Query().Get("since_ms")); rawSince != "" {
+		if ms, err := strconv.ParseInt(rawSince, 10, 64); err == nil && ms > 0 {
+			base.deliveredAt = time.UnixMilli(ms)
+		}
+	}
+	if afterTurn := strings.TrimSpace(r.URL.Query().Get("after_turn")); afterTurn != "" {
+		base.lastTurnID = afterTurn
+	}
+	if rawLastAt := strings.TrimSpace(r.URL.Query().Get("after_ms")); rawLastAt != "" {
+		if ms, err := strconv.ParseInt(rawLastAt, 10, 64); err == nil && ms > 0 {
+			base.lastAssistantAt = ms
+		}
+	}
+	if rawActAt := strings.TrimSpace(r.URL.Query().Get("after_activity_ms")); rawActAt != "" {
+		if ms, err := strconv.ParseInt(rawActAt, 10, 64); err == nil && ms > 0 {
+			base.lastActivityAt = ms
+		}
+	}
+	if rawCnt := strings.TrimSpace(r.URL.Query().Get("after_count")); rawCnt != "" {
+		if n, err := strconv.Atoi(rawCnt); err == nil && n > 0 {
+			base.msgCount = n
+		}
+	}
+	if rawRawCnt := strings.TrimSpace(r.URL.Query().Get("after_raw_assistant")); rawRawCnt != "" {
+		if n, err := strconv.Atoi(rawRawCnt); err == nil && n > 0 {
+			base.rawAssistantCount = n
+		}
+	}
+
+	var info struct {
+		Agent agentDetail `json:"agent"`
+	}
+	if s.herdr.Call(r.Context(), "agent.get", map[string]any{"target": id}, &info) == nil {
+		if info.Agent.Agent == nil || strings.TrimSpace(*info.Agent.Agent) == "" {
+			if hintKind := strings.TrimSpace(r.URL.Query().Get("kind")); hintKind != "" {
+				info.Agent.Agent = &hintKind
+			}
+		}
+		if info.Agent.Session == nil {
+			if hint := strings.TrimSpace(r.URL.Query().Get("session")); hint != "" && !strings.ContainsAny(hint, "/*?[") {
+				info.Agent.Session = &struct {
+					Kind  string `json:"kind"`
+					Value string `json:"value"`
+				}{Kind: "id", Value: hint}
+			}
+		}
+		if tr := s.transcriptFor("last:"+id, id, info.Agent, map[string]*transcript{}); tr != nil {
+			tr.update()
+			msgs := tr.view()
+			if text, turnID, startedAt, ok := selectAssistantAfterBaseline(msgs, base); ok {
+				writeJSON(w, 200, map[string]any{
+					"text":                text,
+					"turn_id":             turnID,
+					"started_at":          startedAt,
+					"has_transcript":      true,
+					"msg_count":           len(msgs),
+					"user_count":          tr.userCount,
+					"raw_assistant_count": tr.rawAssistantCount,
+				})
+				return
+			}
+			if base.active() {
+				act := selectTurnActivityAfterBaseline(msgs, tr, base)
+				writeJSON(w, 200, map[string]any{
+					"text":                "",
+					"stale":               true,
+					"has_transcript":      true,
+					"has_activity":        act.hasActivity,
+					"has_user_turn":       act.hasUserTurn,
+					"thought_count":       act.thoughts,
+					"tool_count":          act.tools,
+					"ask_count":           act.asks,
+					"raw_assistant":       act.rawAssistant,
+					"last_tool":           act.lastTool,
+					"activity_at":         act.latestAt,
+					"activity_turn_id":    act.latestTurnID,
+					"msg_count":           act.msgCount,
+					"user_count":          act.userCount,
+					"raw_assistant_count": act.rawAssistantCount,
+				})
+				return
+			}
+		}
+	}
+	if base.active() {
+		writeJSON(w, 200, map[string]any{"text": "", "stale": true})
+		return
+	}
+	if res, err := s.herdr.Read(r.Context(), id, "detection", "text", 0); err == nil {
+		writeJSON(w, 200, map[string]any{"text": tailLines(res.Text, 14)})
+		return
+	}
+	writeJSON(w, 404, map[string]any{"error": "pane not found"})
+}
+
+// paneAsk: the dialog a pane is showing, if any, so it can be answered from
+// Collie's conversation without opening the pane.
+func (s *Server) paneAsk(w http.ResponseWriter, r *http.Request) {
+	res, err := s.herdr.Read(r.Context(), r.PathValue("id"), "detection", "text", 0)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !screenAsks(res.Text) {
+		writeJSON(w, 200, map[string]any{"asking": false})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"asking": true, "approval": parseApproval(res.Text)})
+}
+
+// askOf turns a question to the human into an ask item: Claude's
+// AskUserQuestion, or the Claude app's end-of-turn box (its wrap_up tool,
+// whose buttons just send their label back as the human's reply).
+func askOf(name string, raw json.RawMessage) *Message {
+	switch {
+	case name == "AskUserQuestion":
+		var in struct {
+			Questions []struct {
+				Question string `json:"question"`
+				Header   string `json:"header"`
+				Options  []struct {
+					Label string `json:"label"`
+				} `json:"options"`
+			} `json:"questions"`
+		}
+		if json.Unmarshal(raw, &in) != nil || len(in.Questions) == 0 {
+			return nil
+		}
+		m := &Message{Kind: "ask", Name: name}
+		var qs []string
+		for _, q := range in.Questions {
+			qs = append(qs, q.Question)
+		}
+		m.Text = strings.Join(qs, "\n")
+		if len(in.Questions) == 1 {
+			for _, o := range in.Questions[0].Options {
+				m.Options = append(m.Options, o.Label)
+			}
+		}
+		return m
+	case strings.HasSuffix(name, "__wrap_up"):
+		var in struct {
+			Recap   string `json:"recap"`
+			Ask     string `json:"ask"`
+			Actions []struct {
+				Label  string `json:"label"`
+				Action string `json:"action"`
+			} `json:"actions"`
+		}
+		if json.Unmarshal(raw, &in) != nil || (in.Ask == "" && in.Recap == "") {
+			return nil
+		}
+		if in.Ask == "" {
+			return &Message{Kind: "ask", Name: "recap", Input: in.Recap} // where the turn left things
+		}
+		m := &Message{Kind: "ask", Name: "wrap_up", Text: in.Ask, Input: in.Recap}
+		for _, a := range in.Actions {
+			if a.Action == "" && a.Label != "" {
+				m.Options = append(m.Options, a.Label)
+			}
+		}
+		return m
+	}
+	return nil
+}
+
+// promptText reads a queued prompt: a string, or blocks of text and images.
+func promptText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Type   string      `json:"type"`
+		Text   string      `json:"text"`
+		Source imageSource `json:"source"`
+	}
+	json.Unmarshal(raw, &blocks)
+	var out []string
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			if bt := unwrapPastedContent(b.Text); !noise(bt) {
+				out = append(out, bt)
+			}
+		case "image":
+			out = append(out, imageToken(b.Source))
+		}
+	}
+	return strings.Join(out, "\n")
+}

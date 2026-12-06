@@ -203,26 +203,26 @@ func (h *Herdr) idleButAsking(ctx context.Context, pane string) bool {
 	return h.probeScreenStatus(ctx, pane).asks
 }
 
-// fixStatus rewrites agent_status "idle" to "blocked" where the screen asks,
-// and keeps Claude panes in "working" while a background shell is still
-// running in the bottom footer so they are neither mislabeled "done" nor GC'd.
+// fixStatus rewrites agent_status "idle", "unknown", or "starting" to "blocked"
+// where the screen asks (so startup polling exits early on dialogs), and keeps
+// Claude panes in "working" while a background shell is still running in the
+// bottom footer so they are neither mislabeled "done" nor GC'd.
 func (h *Herdr) fixStatus(ctx context.Context, item map[string]any) bool {
 	pane, _ := item["pane_id"].(string)
 	st, _ := item["agent_status"].(string)
 	kind, _ := item["agent"].(string)
-	if pane == "" || kind == "" || (st != "idle" && st != "done") {
-		return false
-	}
+	checkAsks := st == "idle" || st == "unknown" || st == "starting"
 	isClaude := isClaudeAgentKind(kind)
-	if st == "done" && !isClaude {
+	checkBg := isClaude && (st == "idle" || st == "done")
+	if pane == "" || kind == "" || (!checkAsks && !checkBg) {
 		return false
 	}
 	probe := h.probeScreenStatus(ctx, pane)
-	if st == "idle" && probe.asks {
+	if checkAsks && probe.asks {
 		item["agent_status"] = "blocked"
 		return true
 	}
-	if isClaude && probe.bgShell {
+	if checkBg && probe.bgShell {
 		item["agent_status"] = "working"
 		return true
 	}

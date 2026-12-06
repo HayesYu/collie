@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,10 +18,7 @@ import (
 //     rendered entries cache via findChatEntryById instead of silently failing.
 func TestQuoteClickSelectionAndInPlacePatchRegression(t *testing.T) {
 	t.Parallel()
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
+	requireNode(t)
 	root := filepath.Join("..", "..")
 	jsTest := `
 const fs = require("fs");
@@ -677,8 +673,7 @@ assert.equal(T.findChatEntryById("e1"), null, "P2c: resetCachedHydration must cl
 
 console.log("OK: quote click P0 + P2 regression checks passed");
 `
-	cmd := exec.Command(nodeBin, "-e", jsTest, root)
-	out, err := cmd.CombinedOutput()
+	out, err := runNodeScript(t, jsTest, root)
 	if err != nil {
 		t.Fatalf("quote click regression test failed: %v\n%s", err, string(out))
 	}

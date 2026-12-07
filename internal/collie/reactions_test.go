@@ -47,11 +47,18 @@ func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.
 			t.Fatal(err)
 		}
 	}
+	// Seed a legacy persisted "noted" reaction row to verify lossless read-side degradation to "ack".
+	legacyNotedJSON := `{"id":"e6","role":"user","thread":"chat:main","text":"历史已记下消息","at":"` + now.Add(-5*time.Minute).Format(time.RFC3339) + `","silent_ack":true,"reactions":[{"kind":"noted","by":"collie","note":"旧数据备注"}]}`
+	if _, err := legacy.Exec(`INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?)`,
+		"e6", 6, now.Add(-5*time.Minute).Unix(), mainThread, legacyNotedJSON); err != nil {
+		t.Fatal(err)
+	}
 	if err := legacy.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// 2) Reopen through openDB: lossless load of legacy rows with zero reactions and preserved SilentAck.
+	// 2) Reopen through openDB: lossless load of legacy rows with zero reactions,
+	//    preserved SilentAck, and graceful legacy "noted" -> "ack" degradation.
 	db, err := openDB(dbPath)
 	if err != nil {
 		t.Fatalf("openDB after legacy schema: %v", err)
@@ -62,11 +69,19 @@ func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Entries) != 5 {
-		t.Fatalf("loaded %d entries, want 5", len(st.Entries))
+	if len(st.Entries) != 6 {
+		t.Fatalf("loaded %d entries, want 6", len(st.Entries))
 	}
 	if !st.Entries[1].SilentAck || len(st.Entries[1].Reactions) != 0 {
 		t.Fatalf("legacy e2 = (silent_ack=%v, reactions=%+v), want (true, empty)", st.Entries[1].SilentAck, st.Entries[1].Reactions)
+	}
+	if !st.Entries[5].SilentAck || len(st.Entries[5].Reactions) != 1 ||
+		st.Entries[5].Reactions[0].Kind != ReactionAck || st.Entries[5].Reactions[0].By != ReactionByCollie ||
+		st.Entries[5].Reactions[0].Note != "旧数据备注" {
+		t.Fatalf("legacy noted e6 = (silent_ack=%v, reactions=%+v), want (true, [ack/collie/旧数据备注])", st.Entries[5].SilentAck, st.Entries[5].Reactions)
+	}
+	if loadedE6 := loadEntryByID(db, "e6"); loadedE6 == nil || len(loadedE6.Reactions) != 1 || loadedE6.Reactions[0].Kind != ReactionAck {
+		t.Fatalf("loadEntryByID(e6) legacy noted degradation failed: %+v", loadedE6)
 	}
 
 	herdr := newHerdr(filepath.Join(dir, "missing-herdr.sock"), "devbox", dir)
@@ -119,6 +134,8 @@ func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.
 		{"entry_id": "e0", "kind": "watching"},
 		{"entry_id": "e1", "kind": "👍"},
 		{"entry_id": "e1", "kind": "🔥"},
+		{"entry_id": "e1", "kind": "noted"},
+		{"entry_id": "e1", "kind": "forwarded"},
 		{"entry_id": "e1", "kind": "unknown"},
 		{"entry_id": "e1", "kind": "watching", "by": "bot"},
 		{"entry_id": "e3", "kind": "watching"}, // role=event
@@ -229,27 +246,27 @@ func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.
 	}
 	_ = drainSSE()
 
-	// 6) Switch (watching -> noted -> approved) & Toggle (same kind removes; empty adds; different kind switches).
+	// 6) Switch (watching -> approved -> ack) & Toggle (same kind removes; empty adds; different kind switches).
 	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
 		"entry_id": "e1",
-		"kind":     "noted",
-		"note":     "已转达给 Worker",
+		"kind":     "approved",
+		"note":     "方案通过",
 	})
 	out = decodeResp(rec)
-	if !out.Changed || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionNoted {
-		t.Fatalf("switch watching->noted failed: %+v", out)
+	if !out.Changed || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionApproved {
+		t.Fatalf("switch watching->approved failed: %+v", out)
 	}
 	_ = drainSSE()
 
 	// Toggle same kind -> removes reaction.
 	rec = call("POST", "/api/chat/react", "test-tok", map[string]any{
 		"entry_id": "e1",
-		"kind":     "noted",
+		"kind":     "approved",
 		"toggle":   true,
 	})
 	out = decodeResp(rec)
 	if !out.Changed || len(out.Reactions) != 0 {
-		t.Fatalf("toggle off noted failed: %+v", out)
+		t.Fatalf("toggle off approved failed: %+v", out)
 	}
 	_ = drainSSE()
 
@@ -257,7 +274,7 @@ func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.
 	rec = call("POST", "/api/chat/react", "test-tok", map[string]any{
 		"entry_id": "e1",
 		"kind":     "sparkle", // alias -> approved
-		"note":     "拍板收到",
+		"note":     "通过",
 		"toggle":   true,
 	})
 	out = decodeResp(rec)
@@ -315,27 +332,27 @@ func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.
 	}
 
 	// 7) Coexistence with SilentAck on e2 (which started with SilentAck=true, Reactions=nil):
-	//    7a) Setting explicit "noted" keeps SilentAck=true so AskReply still works.
+	//    7a) Setting explicit "watching" keeps SilentAck=true so AskReply still works.
 	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
 		"entry_id": "e2",
-		"kind":     "noted",
-		"note":     "已记下 · 明早 09:45 提醒",
+		"kind":     "watching",
+		"note":     "在盯 · 明早 09:45 提醒",
 	})
 	out = decodeResp(rec)
-	if !out.Changed || !out.SilentAck || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionNoted {
-		t.Fatalf("e2 silent_ack + explicit noted failed: %+v", out)
+	if !out.Changed || !out.SilentAck || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionWatching {
+		t.Fatalf("e2 silent_ack + explicit watching failed: %+v", out)
 	}
 	_ = drainSSE()
 
-	//    7b) Removing only "noted" keeps SilentAck=true (falls back to default paw).
+	//    7b) Removing only "watching" keeps SilentAck=true (falls back to default paw).
 	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
 		"entry_id": "e2",
-		"kind":     "noted",
+		"kind":     "watching",
 		"off":      true,
 	})
 	out = decodeResp(rec)
 	if !out.Changed || !out.SilentAck || len(out.Reactions) != 0 {
-		t.Fatalf("removing noted on silent_ack entry should keep silent_ack=true: %+v", out)
+		t.Fatalf("removing watching on silent_ack entry should keep silent_ack=true: %+v", out)
 	}
 	_ = drainSSE()
 
@@ -348,6 +365,18 @@ func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.
 	out = decodeResp(rec)
 	if !out.Changed || out.SilentAck || len(out.Reactions) != 0 {
 		t.Fatalf("toggling implicit ack off must clear silent_ack: %+v", out)
+	}
+	_ = drainSSE()
+
+	//    7c2) Toggling off degraded legacy "noted" (now "ack") on e6 removes both reaction and silent_ack.
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e6",
+		"kind":     "ack",
+		"toggle":   true,
+	})
+	out = decodeResp(rec)
+	if !out.Changed || out.SilentAck || len(out.Reactions) != 0 {
+		t.Fatalf("toggling off degraded legacy noted->ack on e6 failed: %+v", out)
 	}
 	_ = drainSSE()
 
@@ -453,6 +482,7 @@ func TestParseReactCLI(t *testing.T) {
 		{},
 		{"watching"},
 		{"--re", "e45"},
+		{"--re", "e45", "noted"},
 		{"--re", "e45", "👍"},
 		{"--re", "e45", "watching", "--by", "invalid"},
 	} {
@@ -494,7 +524,7 @@ func TestReactEntryRaceFreeWithSuperStateMarshal(t *testing.T) {
 	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
 	srv.sup = sp
 
-	kindsList := []string{ReactionWatching, ReactionAck, ReactionNoted, ReactionApproved}
+	kindsList := []string{ReactionAck, ReactionWatching, ReactionApproved}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -542,30 +572,31 @@ const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
 const demoI18nSrc = fs.readFileSync("docs/demo/i18n.js", "utf8");
 const demoCacheSrc = fs.readFileSync("docs/demo/cache.js", "utf8");
 
-// ─── 1. Static SVG, Zero-Emoji, GPU-Opacity-Only & docs/demo Parity Contracts ───
+// ─── 1. Static SVG, Zero-Emoji, 3-Kind Contract, GPU-Opacity-Only & docs/demo Parity ───
 assert.equal(i18nSrc, demoI18nSrc, "docs/demo/i18n.js must stay byte-identical to web/i18n.js");
 assert.equal(cacheSrc, demoCacheSrc, "docs/demo/cache.js must stay byte-identical to web/cache.js");
 assert.ok(demoCssSrc.startsWith(cssSrc), "docs/demo/app.css must stay strictly synced with web/app.css");
+assert.equal(i18nSrc.includes('"collie.react.noted'), false, "i18n must not expose removed collie.react.noted* keys");
 
 for (const [label, js] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
   const m = js.match(/const REACTION_SVG = \{([\s\S]*?)\n  \};/);
   assert.ok(m, label + " must define REACTION_SVG");
   const body = m[1];
-  for (const k of ["watching:", "ack: ICON_SILENT_PAW", "noted:", "approved:"]) {
+  for (const k of ["ack: ICON_SILENT_PAW", "watching:", "approved:"]) {
     assert.ok(body.includes(k), label + " REACTION_SVG missing " + k);
   }
+  assert.equal(body.includes("noted:"), false, label + " REACTION_SVG must strictly expose 3 kinds (no noted)");
   // Strictly zero OS native emoji characters inside REACTION_SVG.
   assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(body), false, label + " REACTION_SVG must contain zero OS emojis");
-  // Scheme B 14px simplification: watching uses 1 ear-brow path + 2 eye circles (no crowded inner ear folds),
-  // approved uses 2 clean paths (wagging tail + 2-stroke sparkle cross, no clogged closed star loop).
+  // 14px optical clarity contracts:
+  // - watching: crisp 1-path open alert Border Collie ears + 2 filled eye dots (stroke-width >= 1.6)
+  // - approved: crisp 1-path hand-drawn checkmark (stroke-width >= 1.8)
   const watchM = body.match(/watching:\s*\x60([^\x60]+)\x60/);
-  assert.ok(watchM && (watchM[1].match(/<path\b/g) || []).length === 1 && (watchM[1].match(/<circle\b/g) || []).length === 2, label + " watching SVG must be simplified 1-path ears + 2 eye dots");
-  assert.ok(watchM[1].includes('stroke="currentColor"'), label + " watching SVG must adapt via currentColor");
+  assert.ok(watchM && (watchM[1].match(/<path\b/g) || []).length === 1 && (watchM[1].match(/<circle\b/g) || []).length === 2, label + " watching SVG must be crisp 1-path erect ears + 2 eye dots");
+  assert.ok(watchM[1].includes('stroke="currentColor"') && watchM[1].includes('stroke-width="1.65"'), label + " watching SVG must adapt via currentColor with crisp 1.65 stroke");
   const appM = body.match(/approved:\s*\x60([^\x60]+)\x60/);
-  assert.ok(appM && (appM[1].match(/<path\b/g) || []).length === 2, label + " approved SVG must be simplified 2-path tail + sparkle");
-  assert.ok(appM[1].includes('stroke="currentColor"'), label + " approved SVG must adapt via currentColor");
-  const notedM = body.match(/noted:\s*\x60([^\x60]+)\x60/);
-  assert.ok(notedM && (notedM[1].match(/<path\b/g) || []).length === 2 && notedM[1].includes('stroke="currentColor"'), label + " noted SVG must be 2-stroke currentColor checkmark-arrow");
+  assert.ok(appM && (appM[1].match(/<path\b/g) || []).length === 1 && (appM[1].match(/<circle\b/g) || []).length === 0, label + " approved SVG must be crisp 1-path hand-drawn checkmark");
+  assert.ok(appM[1].includes('stroke="currentColor"') && appM[1].includes('stroke-width="1.85"'), label + " approved SVG must adapt via currentColor with bold 1.85 stroke");
 }
 
 for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
@@ -584,7 +615,7 @@ for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoC
 
   assert.ok(css.includes("-webkit-appearance: none;") && css.includes("-webkit-tap-highlight-color: transparent;"), label + " must apply WebKit/Safari first-class button reset");
   assert.ok(css.includes(".silent-ack-slot.is-corner-paw.has-multi-reaction:not([data-closing])) > .msg-acts {\n  padding-right: 54px;"), label + " multi-reaction slot must yield 54px right padding for .msg-acts");
-  assert.ok(css.includes(".silent-ack .react-svg { stroke: CanvasText; opacity: 1; }"), label + " forced-colors must keep .react-svg visible in CanvasText");
+  assert.ok(css.includes(".silent-ack .react-svg { color: CanvasText; stroke: CanvasText; opacity: 1; }"), label + " forced-colors must keep .react-svg stroke and fill dots visible in CanvasText");
 }
 
 // ─── 2. Behavioral Node VM Regression Suite ───
@@ -992,7 +1023,7 @@ function createEnv() {
   assert.ok(slot.querySelector(".ack-ask-btn"), "retains 让它回一句 action");
 }
 
-// Case 2: Explicit reaction without silent_ack + live in-place switch (watching -> noted -> approved -> cleared) + EN i18n + Escape dismiss.
+// Case 2: Explicit reaction without silent_ack + live in-place switch (watching -> approved -> cleared) + EN i18n + Escape dismiss.
 {
   const E = createEnv();
   E.T.setView("collie");
@@ -1032,12 +1063,12 @@ function createEnv() {
   assert.equal(mine0.querySelector(".msg.user"), bubble0, ".msg.user preserved in-place");
   const slotApproved = mine0.querySelector(".silent-ack-slot.is-corner-paw.has-reaction");
   assert.equal(slotApproved.getAttribute("data-reaction"), "approved");
-  assert.equal(slotApproved.querySelector(".ack-reveal-txt").textContent, "赞同 · 拍板收到");
+  assert.equal(slotApproved.querySelector(".ack-reveal-txt").textContent, "通过 · 赞");
 
   // Switch to EN -> default semantic copy updates cleanly.
   E.ctx.CollieI18n.setLang("en");
   E.T.renderSuper({ force: true });
-  assert.equal(box.querySelector(".mine .ack-reveal-txt").textContent, "Approved · Locked in");
+  assert.equal(box.querySelector(".mine .ack-reveal-txt").textContent, "Approved");
   E.ctx.CollieI18n.setLang("zh");
   E.T.renderSuper({ force: true });
   const mineZh = box.querySelector(".mine");
@@ -1061,11 +1092,11 @@ function createEnv() {
   E.T.applyLiveSuper({ router: { alive: true, status: "working", turn_kind: "chat" }, entries: [e1], workers: [], pending: [], pinned: [] });
   E.advance(200);
 
-  // Collie stamps "noted" and settles silently (silent_ack: true + reactions: [noted])!
+  // Collie stamps "watching" and settles silently (silent_ack: true + reactions: [watching])!
   const e1Both = {
     ...e1,
     silent_ack: true,
-    reactions: [{ kind: "noted", by: "collie", note: "已记下 · 明早 09:45 提醒" }],
+    reactions: [{ kind: "watching", by: "collie", note: "在盯 · 明早 09:45 提醒" }],
   };
   E.T.applyLiveSuper({
     router: { alive: true, status: "idle", silent_ack: { seq: 1, entries: ["e1"], at: "2026-12-07T10:00:05Z" } },
@@ -1076,18 +1107,32 @@ function createEnv() {
   // Bottom-left #super-working flash uses matching monochrome reaction SVG & note!
   assert.equal(wk.hidden, false, "#super-working shows brief reaction flash");
   assert.ok(wk.querySelector(".wk-wrap .react-svg"), "#super-working renders matching reaction SVG");
-  assert.equal(wk.querySelector(".wk-t").textContent, "已记下 · 明早 09:45 提醒");
+  assert.equal(wk.querySelector(".wk-t").textContent, "在盯 · 明早 09:45 提醒");
 
   // User bubble bottom-right slot MUST have strictly ONE stamp (no second silent_ack paw!) AND keep 让它回一句.
   const slot = box.querySelector(".mine .silent-ack-slot.is-corner-paw");
   assert.ok(slot && slot.classList.contains("has-reaction") && slot.classList.contains("has-ask-reply"));
   assert.equal(slot.getAttribute("data-msg-state"), "silent_ack");
-  assert.equal(slot.getAttribute("data-reaction"), "noted");
-  assert.equal(slot.querySelectorAll("button.silent-ack").length, 1, "coexisting silent_ack + noted MUST NOT render two badges");
-  assert.equal(slot.querySelector("svg.ack-paw"), null, "explicit noted replaces implicit paw with zero overlap");
-  assert.ok(slot.querySelector("svg.react-svg"), "explicit noted SVG rendered");
-  assert.equal(slot.querySelector(".ack-reveal-txt").textContent, "已记下 · 明早 09:45 提醒");
+  assert.equal(slot.getAttribute("data-reaction"), "watching");
+  assert.equal(slot.querySelectorAll("button.silent-ack").length, 1, "coexisting silent_ack + watching MUST NOT render two badges");
+  assert.equal(slot.querySelector("svg.ack-paw"), null, "explicit watching replaces implicit paw with zero overlap");
+  assert.ok(slot.querySelector("svg.react-svg"), "explicit watching SVG rendered");
+  assert.equal(slot.querySelector(".ack-reveal-txt").textContent, "在盯 · 明早 09:45 提醒");
   assert.ok(slot.querySelector(".ack-ask-btn"), "coexisting silent_ack preserves 让它回一句 escape hatch");
+
+  // Legacy "noted" data renders gracefully degraded onto unified single "ack" paw!
+  const e1LegacyNoted = {
+    ...e1,
+    silent_ack: true,
+    reactions: [{ kind: "noted", by: "collie", note: "已记下 · 旧数据" }],
+  };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [e1LegacyNoted], workers: [], pending: [], pinned: [] });
+  const slotLegacy = box.querySelector(".mine .silent-ack-slot.is-corner-paw");
+  assert.equal(slotLegacy.getAttribute("data-reaction"), "ack", "legacy noted degrades to ack on render");
+  assert.equal(slotLegacy.querySelectorAll("button.silent-ack").length, 1, "legacy noted + silent_ack renders strictly ONE paw");
+  assert.equal(slotLegacy.querySelectorAll("svg.ack-paw").length, 1, "legacy noted degrades onto monochrome paw SVG");
+  assert.equal(slotLegacy.querySelector(".ack-reveal-txt").textContent, "已记下 · 旧数据");
+  assert.ok(slotLegacy.querySelector(".ack-ask-btn"));
 
   // Also test silent_ack: true + explicit ack: STILL strictly ONE paw!
   const e1AckBoth = {
@@ -1103,7 +1148,7 @@ function createEnv() {
   assert.ok(slotAck.querySelector(".ack-ask-btn"));
 }
 
-// Case 4: Cache compaction preserves valid reactions and drops invalid/emoji entries.
+// Case 4: Cache compaction preserves valid reactions, degrades legacy "noted" -> "ack", and drops invalid/emoji entries.
 {
   const E = createEnv();
   const compact = E.ctx.__collieCache.compactPayload({
@@ -1112,8 +1157,8 @@ function createEnv() {
       id: "e1", role: "user", text: "hi", silent_ack: true, at: "2026-12-07T10:00:00Z",
       reactions: [
         { kind: "👍", by: "collie" },
-        { kind: "watching", by: "collie", note: "排查中", at: "2026-12-07T10:00:02Z" },
-        { kind: "noted", by: "collie", note: "dup actor ignored" },
+        { kind: "noted", by: "collie", note: "旧记下", at: "2026-12-07T10:00:02Z" },
+        { kind: "watching", by: "collie", note: "dup actor ignored" },
         { kind: "approved", by: "you" },
       ],
     }],
@@ -1122,8 +1167,8 @@ function createEnv() {
   const saved = compact.sup.entries[0];
   assert.equal(saved.silent_ack, true);
   assert.equal(saved.reactions.length, 2, "cache keeps deduplicated valid reactions");
-  assert.equal(saved.reactions[0].kind, "watching");
-  assert.equal(saved.reactions[0].note, "排查中");
+  assert.equal(saved.reactions[0].kind, "ack", "cache degrades legacy noted to ack");
+  assert.equal(saved.reactions[0].note, "旧记下");
   assert.equal(saved.reactions[1].kind, "approved");
   assert.equal(saved.reactions[1].by, "you");
 }

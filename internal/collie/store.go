@@ -213,7 +213,7 @@ type RouterSwitchOption struct {
 // EntryReaction represents one lightweight monochrome hand-drawn reaction
 // stamped on a chat entry without adding a reply floor or unread noise.
 type EntryReaction struct {
-	Kind string    `json:"kind"`           // watching | ack | noted | approved
+	Kind string    `json:"kind"`           // ack | watching | approved
 	By   string    `json:"by,omitempty"`   // collie (default) | you
 	Note string    `json:"note,omitempty"` // optional brief semantic hover note (<= 80 runes)
 	At   time.Time `json:"at,omitempty"`

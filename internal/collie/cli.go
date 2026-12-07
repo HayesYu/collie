@@ -291,6 +291,8 @@ func cliReply(args []string) error {
 	return err
 }
 
+const reactUsageLine = "usage: collie react [--re ID] <ack|watching|approved> [note] [--note \"...\"] [--by collie|you] [--toggle] [--off]"
+
 func parseReact(args []string) (map[string]any, error) {
 	fs := flag.NewFlagSet("react", flag.ContinueOnError)
 	re := fs.String("re", "", "target message or trigger ID (e.g. t123 or e45)")
@@ -298,6 +300,10 @@ func parseReact(args []string) (map[string]any, error) {
 	by := fs.String("by", "", "reaction actor: collie (default) | you")
 	toggle := fs.Bool("toggle", false, "toggle reaction on/off (or switch to a new kind)")
 	off := fs.Bool("off", false, "remove the reaction")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), reactUsageLine)
+		fs.PrintDefaults()
+	}
 	reordered := reorderKnownFlagsFirst(args,
 		map[string]bool{"re": true, "note": true, "by": true},
 		map[string]bool{"toggle": true, "off": true, "h": true, "help": true},

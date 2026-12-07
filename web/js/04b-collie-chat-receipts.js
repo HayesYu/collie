@@ -398,21 +398,20 @@
   const ICON_SILENT_PAW = `<svg class="ack-paw" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
   const ICON_MSG_PAW = `<svg class="ms-paw" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
   const ICON_MSG_PAW_BREATH = `<svg class="ms-paw is-breathing" viewBox="0 0 24 24" aria-hidden="true">${PAW_SVG_INNER}</svg>`;
-  // Scheme B Border Collie hand-drawn monochrome line-art SVGs (14px simplified
-  // erect ears & sparkle, pure currentColor, zero OS native emoji).
-  // "ack" unifies directly onto Collie's signature monochrome paw (ICON_SILENT_PAW).
+  // Three orthogonal monochrome hand-drawn reactions (14px optical clarity, pure
+  // currentColor, zero OS native emoji). "ack" unifies directly onto Collie's
+  // signature monochrome paw (ICON_SILENT_PAW).
   const REACTION_SVG = {
-    watching: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 10.9 2.15 6.25C2.7 4.2 3.85 3.2 5.05 2.95l1.2 6.05c1.1-.45 2.4-.45 3.5 0l1.2-6.05c1.2.25 2.35 1.25 2.9 3.3L12.6 10.9"/><circle cx="6.2" cy="12" r=".95" fill="currentColor" stroke="none"/><circle cx="9.8" cy="12" r=".95" fill="currentColor" stroke="none"/></svg>`,
     ack: ICON_SILENT_PAW,
-    noted: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.35 8.85 5.4 11.9 12.75 4.35"/><path d="M9.4 4.35h3.35V7.7"/></svg>`,
-    approved: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.75 13.15c.6-2.95 2.25-5.05 5.1-6.45.8-.4 1.3-.95 1.6-1.7"/><path d="M11.6 2.15v3.7M9.75 4h3.7"/></svg>`,
+    watching: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 10.1C1.9 7.1 2.2 4.4 3.2 2.3c1.3 1.1 2.2 2.6 2.9 4.3a5.4 5.4 0 0 1 3.8 0c.7-1.7 1.6-3.2 2.9-4.3 1 2.1 1.3 4.8 1 7.8"/><circle cx="5.6" cy="11.7" r="1.25" fill="currentColor" stroke="none"/><circle cx="10.4" cy="11.7" r="1.25" fill="currentColor" stroke="none"/></svg>`,
+    approved: `<svg class="react-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8.6q1.9 1.65 3.65 3.65Q9.6 7.35 13.6 3.6"/></svg>`,
   };
   function normalizeReactionKind(raw) {
     const k = String(raw || "").trim().toLowerCase();
+    // Gracefully degrade legacy persisted "noted" rows onto "ack".
+    if (k === "ack" || k === "noted" || k === "paw" || k === "ok" || k === "got_it" || k === "got-it" || k === "received" || k === "on_it" || k === "on-it") return "ack";
     if (k === "watching" || k === "eyes" || k === "look" || k === "looking" || k === "listening") return "watching";
-    if (k === "ack" || k === "paw" || k === "ok" || k === "got_it" || k === "got-it" || k === "received" || k === "on_it" || k === "on-it") return "ack";
-    if (k === "noted" || k === "done" || k === "check" || k === "check_mark" || k === "forwarded" || k === "relayed") return "noted";
-    if (k === "approved" || k === "nod" || k === "spark" || k === "sparkle" || k === "agree" || k === "lgtm") return "approved";
+    if (k === "approved" || k === "nod" || k === "spark" || k === "sparkle" || k === "agree" || k === "lgtm" || k === "like" || k === "check" || k === "check_mark") return "approved";
     return "";
   }
   function normalizeEntryReactions(entry) {
@@ -449,23 +448,20 @@
   }
   function reactionShortLabel(kind) {
     const k = normalizeReactionKind(kind);
-    if (k === "watching") return tx("collie.react.watching", "在看");
-    if (k === "noted") return tx("collie.react.noted", "已转达");
-    if (k === "approved") return tx("collie.react.approved", "拍板收到");
+    if (k === "watching") return tx("collie.react.watching", "在盯");
+    if (k === "approved") return tx("collie.react.approved", "通过");
     return tx("collie.react.ack", "收到");
   }
   function reactionDefaultLabel(kind) {
     const k = normalizeReactionKind(kind);
-    if (k === "watching") return tx("collie.react.watchingDefault", "在看 · 排查中");
-    if (k === "noted") return tx("collie.react.notedDefault", "已记下 · 已转达");
-    if (k === "approved") return tx("collie.react.approvedDefault", "赞同 · 拍板收到");
-    return tx("collie.react.ackDefault", "收到 · 已接手");
+    if (k === "watching") return tx("collie.react.watchingDefault", "在盯 · 推进中");
+    if (k === "approved") return tx("collie.react.approvedDefault", "通过 · 赞");
+    return tx("collie.react.ackDefault", "收到 · 已记下");
   }
   function reactionAriaBase(kind) {
     const k = normalizeReactionKind(kind);
-    if (k === "watching") return tx("collie.react.watchingAria", "Collie 正在看这条消息");
-    if (k === "noted") return tx("collie.react.notedAria", "Collie 已记下并转达");
-    if (k === "approved") return tx("collie.react.approvedAria", "Collie 表示赞同");
+    if (k === "watching") return tx("collie.react.watchingAria", "Collie 正在盯进这条消息");
+    if (k === "approved") return tx("collie.react.approvedAria", "Collie 表示通过");
     return tx("collie.react.ackAria", "Collie 已收到");
   }
   function reactionDisplayCopy(r) {

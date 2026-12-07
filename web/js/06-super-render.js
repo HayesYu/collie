@@ -156,7 +156,7 @@
             superSilentAckCollapsing = false;
             wk.classList?.remove("is-ack-leaving", "is-ack-flash", "is-ack-collapsing", "is-ack-collapsed");
             wk.style?.removeProperty?.("--ack-collapse-h");
-            wk.querySelector?.(".ack-paw")?.remove?.();
+            wk.querySelector?.(".ack-paw, .react-svg")?.remove?.();
             wk.hidden = true;
           }, SUPER_SILENT_ACK_COLLAPSE_MS + 20);
         }, SUPER_SILENT_ACK_LEAVE_MS);

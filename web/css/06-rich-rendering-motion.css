@@ -1132,7 +1132,7 @@ html.is-idle .inplace-receipt .rr-ico {
   .msg-state.is-missed { color: Highlight; }
   .msg-state .ms-paw,
   .silent-ack .ack-paw { fill: CanvasText; opacity: 1; }
-  .silent-ack .react-svg { stroke: CanvasText; opacity: 1; }
+  .silent-ack .react-svg { color: CanvasText; stroke: CanvasText; opacity: 1; }
   .silent-ack-slot:is(.is-corner-paw, .is-td-inline) .mine-ack-pop {
     background: Canvas;
     color: CanvasText;

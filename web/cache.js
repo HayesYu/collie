@@ -229,12 +229,13 @@
     if (e.downvoted) out.downvoted = true;
     if (e.silent_ack) out.silent_ack = true;
     if (Array.isArray(e.reactions) && e.reactions.length) {
-      const validKinds = { watching: true, ack: true, noted: true, approved: true };
+      const validKinds = { ack: true, watching: true, approved: true };
       const bySeen = new Set();
       const reacts = [];
       for (const r of e.reactions) {
         if (!r || typeof r !== "object") continue;
-        const kind = typeof r.kind === "string" ? r.kind.trim().toLowerCase() : "";
+        const rawKind = typeof r.kind === "string" ? r.kind.trim().toLowerCase() : "";
+        const kind = rawKind === "noted" ? "ack" : rawKind;
         if (!validKinds[kind]) continue;
         const by = typeof r.by === "string" && r.by.trim().toLowerCase() === "you" ? "you" : "collie";
         if (bySeen.has(by)) continue;

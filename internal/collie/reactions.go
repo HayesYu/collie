@@ -8,19 +8,19 @@ import (
 )
 
 const (
-	ReactionWatching = "watching"
 	ReactionAck      = "ack"
-	ReactionNoted    = "noted"
+	ReactionWatching = "watching"
 	ReactionApproved = "approved"
 
 	ReactionByCollie = "collie"
 	ReactionByYou    = "you"
 
+	legacyReactionNoted  = "noted"
 	maxReactionNoteRunes = 80
 )
 
 var (
-	errInvalidReactionKind = errors.New("invalid reaction kind (supported: watching | ack | noted | approved)")
+	errInvalidReactionKind = errors.New("invalid reaction kind (supported: ack | watching | approved)")
 	errInvalidReactionBy   = errors.New("invalid reaction actor (supported: collie | you)")
 	errNotReactable        = errors.New("只能给主对话中的消息贴轻表态")
 )
@@ -28,17 +28,27 @@ var (
 func normalizeReactionKind(raw string) (string, bool) {
 	k := strings.ToLower(strings.TrimSpace(raw))
 	switch k {
-	case ReactionWatching, "eyes", "look", "looking", "listening":
-		return ReactionWatching, true
 	case ReactionAck, "paw", "ok", "got_it", "got-it", "received", "on_it", "on-it":
 		return ReactionAck, true
-	case ReactionNoted, "done", "check", "check_mark", "forwarded", "relayed":
-		return ReactionNoted, true
-	case ReactionApproved, "nod", "spark", "sparkle", "agree", "lgtm":
+	case ReactionWatching, "eyes", "look", "looking", "listening":
+		return ReactionWatching, true
+	case ReactionApproved, "nod", "spark", "sparkle", "agree", "lgtm", "like", "check", "check_mark":
 		return ReactionApproved, true
 	default:
 		return "", false
 	}
+}
+
+// normalizeStoredReactionKind validates persisted reaction rows and gracefully
+// degrades legacy "noted" records onto "ack" without accepting "noted" on new writes.
+func normalizeStoredReactionKind(raw string) (string, bool) {
+	if kind, ok := normalizeReactionKind(raw); ok {
+		return kind, true
+	}
+	if strings.ToLower(strings.TrimSpace(raw)) == legacyReactionNoted {
+		return ReactionAck, true
+	}
+	return "", false
 }
 
 func normalizeReactionBy(raw string) (string, bool) {
@@ -87,7 +97,7 @@ func normalizeEntryReactions(in []EntryReaction) []EntryReaction {
 	var out []EntryReaction
 	idxByActor := make(map[string]int, 2)
 	for _, r := range in {
-		kind, ok := normalizeReactionKind(r.Kind)
+		kind, ok := normalizeStoredReactionKind(r.Kind)
 		if !ok {
 			continue
 		}
@@ -129,7 +139,7 @@ func cloneEntryReactions(in []EntryReaction) []EntryReaction {
 // ReactEntryOpts configures a lightweight monochrome reaction update on a chat entry.
 type ReactEntryOpts struct {
 	Target string // entry ID ("e42") or trigger ID ("t123" / "#t123")
-	Kind   string // watching | ack | noted | approved (empty allowed when Remove=true)
+	Kind   string // ack | watching | approved (empty allowed when Remove=true)
 	Note   string // optional short semantic hover note (<= 80 runes)
 	By     string // "collie" (default) | "you"
 	Toggle bool   // if true: same (by, kind) removes it; different kind switches to it

@@ -51,6 +51,17 @@ func Main(v string) {
 	serve()
 }
 
+const serveUsageHeader = "usage: collie [serve] [flags]                 run the hub\n" +
+	"       collie node --hub <addr> --code <c>    join this computer to a hub\n" +
+	"       collie update [--check|--all|--force]  check or update collie (alias: upgrade)\n" +
+	"       collie service sync-env [--service auto|hub|node|all] [--dry-run] [--no-restart]  sync terminal proxy env into the background service\n" +
+	"       collie pair [--computer]               new pairing code\n" +
+	"       collie peer ls|config|enable|disable|invite|pair|approve|reject|ping|send|revoke …  peer hub inbox\n" +
+	"       collie plugin ls|info|add|start|stop|restart|enable|disable|logs|update|remove|doctor|validate …  local plugins\n" +
+	"       collie memory export|import …          export or import router memory (.zip)\n" +
+	"       collie search [--scope all|chat|worker|topic|memory|file] [--limit 10] [--thread ID] [--json] <query>  search history\n" +
+	"       collie reply|say|spawn|send|report|subscribe|stop|show|list|search|timer|hook|feishu|forge|peer|plugin …\n\n"
+
 func serve() {
 	home, _ := os.UserHomeDir()
 	dir := collieDir()
@@ -60,7 +71,7 @@ func serve() {
 	publicURL := flag.String("url", os.Getenv("COLLIE_URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
 	name := flag.String("name", os.Getenv("COLLIE_NAME"), "how this hub computer is shown (default: hostname)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: collie [serve] [flags]                 run the hub\n       collie node --hub <addr> --code <c>    join this computer to a hub\n       collie update [--check|--all|--force]  check or update collie (alias: upgrade)\n       collie service sync-env [--service auto|hub|node|all] [--dry-run] [--no-restart]  sync terminal proxy env into the background service\n       collie pair [--computer]               new pairing code\n       collie peer ls|config|enable|disable|invite|pair|approve|reject|ping|send|revoke …  peer hub inbox\n       collie plugin ls|info|add|start|stop|restart|enable|disable|logs|update|remove|doctor|validate …  local plugins\n       collie memory export|import …          export or import router memory (.zip)\n       collie reply|say|spawn|send|report|subscribe|stop|show|list|timer|hook|feishu|forge|peer|plugin …\n\n")
+		fmt.Fprint(os.Stderr, serveUsageHeader)
 		flag.PrintDefaults()
 	}
 	flag.Parse()

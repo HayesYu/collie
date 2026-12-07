@@ -689,6 +689,9 @@ func hydrateEntryRow(data string, colClaps, colDownvoted int, colSourceLabel, co
 	if v.Topic != "" {
 		v.Topic = cleanTopic(v.Topic)
 	}
+	if len(v.Reactions) > 0 {
+		v.Reactions = normalizeEntryReactions(v.Reactions)
+	}
 	return v, true
 }
 
@@ -773,6 +776,7 @@ func upsertEntryClapsPinned(db *sql.DB, e *Entry, pinned map[string]bool) error 
 	sm := cleanSourceMeta(SourceMeta{Label: cp.SourceLabel, URL: cp.SourceURL, Handoff: cp.SourceHandoff})
 	cp.SourceLabel, cp.SourceURL, cp.SourceHandoff = sm.Label, sm.URL, sm.Handoff
 	cp.Topic = cleanTopic(cp.Topic)
+	cp.Reactions = normalizeEntryReactions(cp.Reactions)
 	b, err := json.Marshal(&cp)
 	if err != nil {
 		return err
@@ -1512,6 +1516,7 @@ func saveStateCachedWithSearchDelta(db *sql.DB, st *State, deletedTimers []strin
 		sm := cleanSourceMeta(SourceMeta{Label: cp.SourceLabel, URL: cp.SourceURL, Handoff: cp.SourceHandoff})
 		cp.SourceLabel, cp.SourceURL, cp.SourceHandoff = sm.Label, sm.URL, sm.Handoff
 		cp.Topic = cleanTopic(cp.Topic)
+		cp.Reactions = normalizeEntryReactions(cp.Reactions)
 		raw := js(&cp)
 		if cache != nil && cache.entries[e.ID] == raw {
 			continue

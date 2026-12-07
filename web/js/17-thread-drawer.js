@@ -1186,7 +1186,9 @@
       const curBar = contentEl.querySelector?.(":scope > .mine-state-bar");
       patchUserBelowStateBarInPlace(contentEl, curBar, item.msgState, null);
       el.classList?.toggle?.("has-silent-ack", item.msgState?.kind === "silent_ack");
-      el.classList?.toggle?.("has-msg-state", !!item.msgState && item.msgState.kind !== "silent_ack");
+      const tdHasReact = !!(item.msgState && (item.msgState.kind === "reaction" || (item.msgState.kind === "silent_ack" && Array.isArray(item.msgState.reactions) && item.msgState.reactions.some((r) => !r.implicitSilentAck))));
+      el.classList?.toggle?.("has-reaction", tdHasReact);
+      el.classList?.toggle?.("has-msg-state", !!item.msgState && item.msgState.kind !== "silent_ack" && item.msgState.kind !== "reaction");
     }
     el._tdKey = item.key;
     el._tdSig = item.sig;
@@ -1620,14 +1622,15 @@
             const srcBadgeHtml = renderSourceBadgeHtml(m, "td-src-badge");
             const attachedWorkersHtml = m.role === "collie" ? renderAttachedWorkersHtml(attachedWorkers) : "";
             const optsHtml = m.role === "collie" ? renderOpts() : "";
-            const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: tdUserMs.kind === "silent_ack" && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
+            const tdUserPawHtml = tdUserMs ? renderUserLeftPawSlotHtml(tdUserMs, { entering: (tdUserMs.kind === "silent_ack" || tdUserMs.kind === "reaction") && isSilentAckEntering(m.id || ""), variant: "drawer" }) : "";
             const tdUserBarHtml = tdUserMs ? renderUserBelowStateBarHtml(tdUserMs) : "";
             const tdAckCls = tdUserMs?.kind === "silent_ack" ? " has-silent-ack" : "";
-            const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" ? " has-msg-state" : "";
+            const tdReactCls = tdUserMs && (tdUserMs.kind === "reaction" || (tdUserMs.kind === "silent_ack" && Array.isArray(tdUserMs.reactions) && tdUserMs.reactions.some((r) => !r.implicitSilentAck))) ? " has-reaction" : "";
+            const tdMsCls = tdUserMs && tdUserMs.kind !== "silent_ack" && tdUserMs.kind !== "reaction" ? " has-msg-state" : "";
             const bodyHtml = m.role === "user"
               ? `<div class="td-text td-user-text">${rootQuoteHtml}${userText(m.text)}</div>`
               : `<div class="td-text msg assistant">${rootQuoteHtml}${renderCollieBody(m.text, m.files, m.tone === "peer-note")}${artifactsHtml}${attachedWorkersHtml}${optsHtml}</div>`;
-            return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
+            return `<article class="td-node${isBranch ? " is-branch" : ""}${tdAckCls}${tdReactCls}${tdMsCls}" data-td-id="${esc(k)}" data-entry-id="${esc(m.id || "")}">
           ${branchBreakHtml}
           <div class="td-rail">${avHtml}</div>
           <div class="td-content">

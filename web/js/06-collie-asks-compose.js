@@ -637,12 +637,13 @@
     }
   });
   function collapseOpenSilentAcks(exceptBtn = null) {
+    const keepSlot = exceptBtn?.closest?.(".silent-ack-slot") || null;
     for (const openAck of document.querySelectorAll?.("button.silent-ack.is-revealed") || []) {
       if (openAck === exceptBtn) continue;
       openAck.classList.remove("is-revealed");
       openAck.setAttribute?.("aria-expanded", "false");
       const slot = openAck.closest?.(".silent-ack-slot");
-      if (slot) {
+      if (slot && slot !== keepSlot) {
         slot.classList.remove("is-revealed");
         const askBtn = slot.querySelector?.(".ack-ask-btn");
         if (askBtn) askBtn.setAttribute?.("tabindex", "-1");
@@ -807,7 +808,7 @@
     }
   });
   document.addEventListener("pointerover", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
     if (!slot) return;
     slot.classList?.remove?.("is-dismissed-hover");
     alignMineAckPop(slot);
@@ -819,7 +820,7 @@
     slot.classList?.remove?.("is-dismissed-hover");
   });
   document.addEventListener("focusin", (ev) => {
-    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-td-inline.has-ask-reply");
+    const slot = ev.target?.closest?.(".silent-ack-slot.is-corner-paw.has-ask-reply, .silent-ack-slot.is-corner-paw.has-reaction, .silent-ack-slot.is-td-inline.has-ask-reply, .silent-ack-slot.is-td-inline.has-reaction");
     if (slot) alignMineAckPop(slot);
   });
   document.addEventListener("keydown", (ev) => {

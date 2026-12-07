@@ -19,7 +19,7 @@ import (
 // `collie reply|spawn|send|report|show|list|timer|feishu|forge|…` talk to the local server.
 
 var cliCommands = map[string]func([]string) error{
-	"reply": cliReply, "spawn": cliSpawn, "send": cliSend, "report": cliReport,
+	"reply": cliReply, "react": cliReact, "spawn": cliSpawn, "send": cliSend, "report": cliReport,
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "memory": cliMemory,
 	"feishu": cliFeishu, "forge": cliForge, "peer": cliPeer, "plugin": cliPlugin,
@@ -284,6 +284,93 @@ func cliReply(args []string) error {
 		fmt.Println("warning:", warn)
 	}
 	b, err := cliCall("POST", "/api/super/reply", body)
+	if err == nil {
+		printResult(b)
+	}
+	return err
+}
+
+func parseReact(args []string) (map[string]any, error) {
+	fs := flag.NewFlagSet("react", flag.ContinueOnError)
+	re := fs.String("re", "", "target message or trigger ID (e.g. t123 or e45)")
+	note := fs.String("note", "", "optional short hover note (<= 80 chars)")
+	by := fs.String("by", "", "reaction actor: collie (default) | you")
+	toggle := fs.Bool("toggle", false, "toggle reaction on/off (or switch to a new kind)")
+	off := fs.Bool("off", false, "remove the reaction")
+	reordered := reorderKnownFlagsFirst(args,
+		map[string]bool{"re": true, "note": true, "by": true},
+		map[string]bool{"toggle": true, "off": true, "h": true, "help": true},
+	)
+	if err := fs.Parse(reordered); err != nil {
+		return nil, err
+	}
+	pos := fs.Args()
+	target := strings.TrimSpace(*re)
+	kind := ""
+	noteVal := strings.TrimSpace(*note)
+
+	if target == "" && len(pos) > 0 {
+		cand := strings.TrimPrefix(strings.TrimSpace(pos[0]), "#")
+		if isValidEntryID(cand) || (strings.HasPrefix(cand, "t") && idNum(cand) > 0) {
+			target = pos[0]
+			pos = pos[1:]
+		}
+	}
+	if target == "" {
+		return nil, fmt.Errorf("target entry or trigger ID is required (pass --re ID or positional ID)")
+	}
+	if len(pos) > 0 {
+		kind = strings.TrimSpace(pos[0])
+		pos = pos[1:]
+	}
+	if noteVal == "" && len(pos) > 0 {
+		noteVal = strings.TrimSpace(strings.Join(pos, " "))
+	}
+	if !*off {
+		canon, ok := normalizeReactionKind(kind)
+		if !ok {
+			return nil, errInvalidReactionKind
+		}
+		kind = canon
+	} else if kind != "" {
+		canon, ok := normalizeReactionKind(kind)
+		if !ok {
+			return nil, errInvalidReactionKind
+		}
+		kind = canon
+	}
+	actor, okBy := normalizeReactionBy(*by)
+	if !okBy {
+		return nil, errInvalidReactionBy
+	}
+	body := map[string]any{
+		"re": target,
+		"by": actor,
+	}
+	if kind != "" {
+		body["kind"] = kind
+	}
+	if noteVal != "" {
+		body["note"] = cleanReactionNote(noteVal)
+	}
+	if *toggle {
+		body["toggle"] = true
+	}
+	if *off {
+		body["off"] = true
+	}
+	return body, nil
+}
+
+func cliReact(args []string) error {
+	body, err := parseReact(args)
+	if err == flag.ErrHelp {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	b, err := cliCall("POST", "/api/super/react", body)
 	if err == nil {
 		printResult(b)
 	}
@@ -1645,7 +1732,7 @@ Progressive L2/L3 loading: keep ` + "`notes/<topic>.md`" + ` a quick-reference c
 - ` + "`send WORKER \"text\"`" + ` | ` + "`answer WORKER CHOICE`" + ` | ` + "`stop WORKER`" + ` (` + "`spawn --resume WORKER [--label L] \"next\"`" + `) | ` + "`subscribe WORKER THREAD`" + ` (` + "`chat:main`" + ` stays yours) | ` + "`show ID`" + ` (prefer over ` + "`list`" + `: machines/workers/threads/timers).
 - ` + "`{{BIN}} timer add [--to WORKER] [--thread T] \"<spec>\" \"text\"`" + ` (` + "`timer ls|rm ID`" + `).
 - Live screen (local & remote): ` + "`show --screen WORKER --source visible --lines 80`" + ` / ` + "`recent-unwrapped`" + ` (idle).
-- Other CLIs (` + "`<cmd> --help`" + `): ` + "`feishu reply`" + `, ` + "`forge comment`" + `, ` + "`peer`" + ` (Collie's Pals), ` + "`pair`" + `, ` + "`update --check`" + `, ` + "`memory`" + `, ` + "`hook`" + `.
+- Other CLIs (` + "`<cmd> --help`" + `): ` + "`react`" + `, ` + "`feishu reply`" + `, ` + "`forge comment`" + `, ` + "`peer`" + ` (Collie's Pals), ` + "`pair`" + `, ` + "`update --check`" + `, ` + "`memory`" + `, ` + "`hook`" + `.
 
 ## Events
 - ` + "`candidate`" + ` webhooks: act only if in ` + "`memory/instructions.md`" + ` or asked; else silent.

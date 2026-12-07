@@ -210,6 +210,15 @@ type RouterSwitchOption struct {
 	Effort string `json:"effort,omitempty"`
 }
 
+// EntryReaction represents one lightweight monochrome hand-drawn reaction
+// stamped on a chat entry without adding a reply floor or unread noise.
+type EntryReaction struct {
+	Kind string    `json:"kind"`           // watching | ack | noted | approved
+	By   string    `json:"by,omitempty"`   // collie (default) | you
+	Note string    `json:"note,omitempty"` // optional brief semantic hover note (<= 80 runes)
+	At   time.Time `json:"at,omitempty"`
+}
+
 // Entry is one line of the human-facing super-agent conversation.
 type Entry struct {
 	ID     string    `json:"id"`
@@ -258,6 +267,10 @@ type Entry struct {
 	// SilentAck marks a human message or resolved option receipt that Collie
 	// processed and chose to absorb silently without sending a visible reply.
 	SilentAck bool `json:"silent_ack,omitempty"`
+	// Reactions holds lightweight hand-drawn monochrome reactions stamped on this
+	// entry. Collie's SilentAck unifies onto the default "ack" paw reaction in
+	// the bottom-edge slot so explicit reactions and silent ack never collide.
+	Reactions []EntryReaction `json:"reactions,omitempty"`
 	// Optional external origin badge shown on messages pushed by external
 	// sidecars, plugins, bridges, or webhooks (e.g. "Bridge · #ops").
 	SourceLabel string `json:"source_label,omitempty"`

@@ -1,0 +1,1159 @@
+package collie
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+func TestEntryReactionsPersistenceDedupSwitchAndSilentAckCoexistence(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "herd.db")
+
+	// 1) Simulate a legacy SQLite DB created BEFORE Entry.Reactions existed,
+	//    including a persisted silent_ack=true user message.
+	legacy, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`
+		CREATE TABLE entries (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
+		CREATE INDEX entries_thread ON entries(thread, n);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	seedEntries := []*Entry{
+		{ID: "e1", Role: "user", Thread: mainThread, Text: "顺手查下定时任务有没有漏同步", At: now.Add(-10 * time.Minute)},
+		{ID: "e2", Role: "user", Thread: mainThread, Text: "明早十点设计评审会记一下", SilentAck: true, At: now.Add(-9 * time.Minute)},
+		{ID: "e3", Role: "event", Thread: mainThread, Tone: "done", Text: "worker 完成", At: now.Add(-8 * time.Minute)},
+		{ID: "e4", Role: "collie", Thread: mainThread, Text: "已同步完成。", At: now.Add(-7 * time.Minute)},
+		{ID: "e5", Role: "user", Thread: mainThread, Text: "方案够克制，拍板就按这个走", At: now.Add(-6 * time.Minute)},
+	}
+	for _, e := range seedEntries {
+		b, _ := json.Marshal(e)
+		if _, err := legacy.Exec(`INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?)`,
+			e.ID, idNum(e.ID), e.At.Unix(), e.Thread, string(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Reopen through openDB: lossless load of legacy rows with zero reactions and preserved SilentAck.
+	db, err := openDB(dbPath)
+	if err != nil {
+		t.Fatalf("openDB after legacy schema: %v", err)
+	}
+	defer db.Close()
+
+	st, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Entries) != 5 {
+		t.Fatalf("loaded %d entries, want 5", len(st.Entries))
+	}
+	if !st.Entries[1].SilentAck || len(st.Entries[1].Reactions) != 0 {
+		t.Fatalf("legacy e2 = (silent_ack=%v, reactions=%+v), want (true, empty)", st.Entries[1].SilentAck, st.Entries[1].Reactions)
+	}
+
+	herdr := newHerdr(filepath.Join(dir, "missing-herdr.sock"), "devbox", dir)
+	herdr.local.conn.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("offline") }
+	srv := &Server{
+		herdr: herdr,
+		token: "test-tok",
+		home:  dir,
+		web:   fstest.MapFS{},
+		auths: newAuth(db, "test-tok"),
+	}
+	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+	// Add a trigger referencing e1 so `--re #t1` / `t1` resolution is exercised end-to-end.
+	sp.mu.Lock()
+	trigE1 := sp.ingestLocked("chat", mainThread, "you", seedEntries[0].Text, "", "", "e1")
+	trigE1.Status = "delivered"
+	sp.mu.Unlock()
+
+	handler := srv.Routes()
+	call := func(method, path, tok string, body any) *httptest.ResponseRecorder {
+		var rd *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		} else {
+			rd = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 3) Auth & validation guards (reject unauth, emojis, unknown kinds, events, missing IDs).
+	for _, ep := range []string{"/api/super/react", "/api/chat/react"} {
+		if rec := call("POST", ep, "", map[string]any{"entry_id": "e1", "kind": "watching"}); rec.Code != 401 {
+			t.Fatalf("unauth POST %s = %d, want 401", ep, rec.Code)
+		}
+	}
+	for _, bad := range []map[string]any{
+		{},
+		{"entry_id": "", "kind": "watching"},
+		{"entry_id": "e0", "kind": "watching"},
+		{"entry_id": "e1", "kind": "👍"},
+		{"entry_id": "e1", "kind": "🔥"},
+		{"entry_id": "e1", "kind": "unknown"},
+		{"entry_id": "e1", "kind": "watching", "by": "bot"},
+		{"entry_id": "e3", "kind": "watching"}, // role=event
+	} {
+		if rec := call("POST", "/api/super/react", "test-tok", bad); rec.Code != 400 {
+			t.Fatalf("POST /api/super/react %v = %d (%s), want 400", bad, rec.Code, rec.Body.String())
+		}
+	}
+	for _, missing := range []map[string]any{
+		{"entry_id": "e999", "kind": "watching"},
+		{"re": "#t999", "kind": "watching"},
+	} {
+		if rec := call("POST", "/api/super/react", "test-tok", missing); rec.Code != 404 {
+			t.Fatalf("missing POST /api/super/react %v = %d (%s), want 404", missing, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Dreaming guard blocks Collie reactions (409) but allows human reactions.
+	sp.mu.Lock()
+	sp.dream = &dreamRun{}
+	sp.mu.Unlock()
+	if rec := call("POST", "/api/super/react", "test-tok", map[string]any{"entry_id": "e1", "kind": "watching"}); rec.Code != 409 {
+		t.Fatalf("dreaming collie react = %d, want 409", rec.Code)
+	}
+	sp.mu.Lock()
+	sp.dream = nil
+	sp.mu.Unlock()
+
+	type reactResp struct {
+		OK        bool            `json:"ok"`
+		EntryID   string          `json:"entry_id"`
+		Reactions []EntryReaction `json:"reactions"`
+		SilentAck bool            `json:"silent_ack"`
+		Changed   bool            `json:"changed"`
+	}
+	decodeResp := func(rec *httptest.ResponseRecorder) reactResp {
+		t.Helper()
+		var out reactResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode reactResp: %v (body=%s)", err, rec.Body.String())
+		}
+		return out
+	}
+
+	ch, unsub := sp.subscribe()
+	defer unsub()
+	drainSSE := func() bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// 4) Trigger --re resolution, persistence, SSE wakeup, zero new floor/trigger.
+	trigCountBefore := len(st.Triggers)
+	entryCountBefore := len(st.Entries)
+	genBefore := sp.sseGeneration()
+	rec := call("POST", "/api/super/react", "test-tok", map[string]any{
+		"re":   "#" + trigE1.ID,
+		"kind": "eyes", // alias -> watching
+		"note": "正在排查\n已转给 Worker",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("react via trigger = %d: %s", rec.Code, rec.Body.String())
+	}
+	out := decodeResp(rec)
+	if !out.OK || out.EntryID != "e1" || !out.Changed || len(out.Reactions) != 1 ||
+		out.Reactions[0].Kind != ReactionWatching || out.Reactions[0].By != ReactionByCollie ||
+		out.Reactions[0].Note != "正在排查 已转给 Worker" {
+		t.Fatalf("unexpected react via trigger resp: %+v", out)
+	}
+	if !drainSSE() || sp.sseGeneration() <= genBefore {
+		t.Fatalf("ReactEntry must wake SSE and bump sseGen")
+	}
+	if len(sp.st.Triggers) != trigCountBefore || len(sp.st.Entries) != entryCountBefore {
+		t.Fatalf("ReactEntry must create zero triggers and zero new entries")
+	}
+
+	// 5) Dedup: identical reaction + note is a no-op with changed=false and zero SSE wake.
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e1",
+		"kind":     "watching",
+		"note":     "正在排查 已转给 Worker",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("dedup react = %d: %s", rec.Code, rec.Body.String())
+	}
+	out = decodeResp(rec)
+	if !out.OK || out.Changed || len(out.Reactions) != 1 {
+		t.Fatalf("duplicate reaction should be a no-op, got %+v", out)
+	}
+	if drainSSE() {
+		t.Fatalf("duplicate reaction must not spuriously wake SSE")
+	}
+
+	// Updating note on same kind mutates in place (still len=1, changed=true).
+	longNote := strings.Repeat("查", maxReactionNoteRunes+15)
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e1",
+		"kind":     "watching",
+		"note":     longNote,
+	})
+	out = decodeResp(rec)
+	if !out.Changed || len(out.Reactions) != 1 || len([]rune(out.Reactions[0].Note)) != maxReactionNoteRunes {
+		t.Fatalf("note update + rune clipping failed: %+v", out)
+	}
+	_ = drainSSE()
+
+	// 6) Switch (watching -> noted -> approved) & Toggle (same kind removes; empty adds; different kind switches).
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e1",
+		"kind":     "noted",
+		"note":     "已转达给 Worker",
+	})
+	out = decodeResp(rec)
+	if !out.Changed || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionNoted {
+		t.Fatalf("switch watching->noted failed: %+v", out)
+	}
+	_ = drainSSE()
+
+	// Toggle same kind -> removes reaction.
+	rec = call("POST", "/api/chat/react", "test-tok", map[string]any{
+		"entry_id": "e1",
+		"kind":     "noted",
+		"toggle":   true,
+	})
+	out = decodeResp(rec)
+	if !out.Changed || len(out.Reactions) != 0 {
+		t.Fatalf("toggle off noted failed: %+v", out)
+	}
+	_ = drainSSE()
+
+	// Toggle on empty -> adds approved; toggle different kind -> switches to watching.
+	rec = call("POST", "/api/chat/react", "test-tok", map[string]any{
+		"entry_id": "e1",
+		"kind":     "sparkle", // alias -> approved
+		"note":     "拍板收到",
+		"toggle":   true,
+	})
+	out = decodeResp(rec)
+	if !out.Changed || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionApproved {
+		t.Fatalf("toggle on approved failed: %+v", out)
+	}
+	_ = drainSSE()
+
+	rec = call("POST", "/api/chat/react", "test-tok", map[string]any{
+		"entry_id": "e1",
+		"kind":     "watching",
+		"note":     "继续盯进展",
+		"toggle":   true,
+	})
+	out = decodeResp(rec)
+	if !out.Changed || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionWatching {
+		t.Fatalf("toggle switch approved->watching failed: %+v", out)
+	}
+	_ = drainSSE()
+
+	// Multi-actor coexistence: "you" + "collie" sorted deterministically (collie first, you second).
+	rec = call("POST", "/api/chat/react", "test-tok", map[string]any{
+		"entry_id": "e1",
+		"kind":     "approved",
+		"by":       "you",
+	})
+	out = decodeResp(rec)
+	if !out.Changed || len(out.Reactions) != 2 || out.Reactions[0].By != ReactionByCollie || out.Reactions[1].By != ReactionByYou {
+		t.Fatalf("multi-actor coexistence failed: %+v", out)
+	}
+	_ = drainSSE()
+
+	// Verify persistence across loadEntryByID, full loadState reload, and /api/super/earlier!
+	loadedE1 := loadEntryByID(db, "e1")
+	if loadedE1 == nil || len(loadedE1.Reactions) != 2 || loadedE1.Reactions[0].Kind != ReactionWatching || loadedE1.Reactions[1].Kind != ReactionApproved {
+		t.Fatalf("loadEntryByID(e1) reactions = %+v, want [watching/collie, approved/you]", loadedE1)
+	}
+	reloadedState, err := loadState(db, dir)
+	if err != nil {
+		t.Fatalf("loadState after react: %v", err)
+	}
+	var reloadedE1 *Entry
+	for _, e := range reloadedState.Entries {
+		if e != nil && e.ID == "e1" {
+			reloadedE1 = e
+			break
+		}
+	}
+	if reloadedE1 == nil || len(reloadedE1.Reactions) != 2 || reloadedE1.Reactions[0].Note != "继续盯进展" {
+		t.Fatalf("reloadedState e1 reactions = %+v", reloadedE1)
+	}
+	earlRec := call("GET", "/api/super/earlier?before=e4&limit=10", "test-tok", nil)
+	if earlRec.Code != 200 || !strings.Contains(earlRec.Body.String(), `"kind":"watching"`) {
+		t.Fatalf("GET /api/super/earlier did not include persisted reaction: %d %s", earlRec.Code, earlRec.Body.String())
+	}
+
+	// 7) Coexistence with SilentAck on e2 (which started with SilentAck=true, Reactions=nil):
+	//    7a) Setting explicit "noted" keeps SilentAck=true so AskReply still works.
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e2",
+		"kind":     "noted",
+		"note":     "已记下 · 明早 09:45 提醒",
+	})
+	out = decodeResp(rec)
+	if !out.Changed || !out.SilentAck || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionNoted {
+		t.Fatalf("e2 silent_ack + explicit noted failed: %+v", out)
+	}
+	_ = drainSSE()
+
+	//    7b) Removing only "noted" keeps SilentAck=true (falls back to default paw).
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e2",
+		"kind":     "noted",
+		"off":      true,
+	})
+	out = decodeResp(rec)
+	if !out.Changed || !out.SilentAck || len(out.Reactions) != 0 {
+		t.Fatalf("removing noted on silent_ack entry should keep silent_ack=true: %+v", out)
+	}
+	_ = drainSSE()
+
+	//    7c) Toggling implicit default "ack" paw OFF on a silent_ack-only entry clears SilentAck=false (no ghost paw).
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e2",
+		"kind":     "ack",
+		"toggle":   true,
+	})
+	out = decodeResp(rec)
+	if !out.Changed || out.SilentAck || len(out.Reactions) != 0 {
+		t.Fatalf("toggling implicit ack off must clear silent_ack: %+v", out)
+	}
+	_ = drainSSE()
+
+	//    7d) Restore silent_ack + explicit watching on e2, then verify AskReplyEntry clears SilentAck while keeping explicit reaction.
+	sp.mu.Lock()
+	for _, e := range sp.st.Entries {
+		if e != nil && e.ID == "e2" {
+			e.SilentAck = true
+		}
+	}
+	sp.mu.Unlock()
+	rec = call("POST", "/api/super/react", "test-tok", map[string]any{
+		"entry_id": "e2",
+		"kind":     "watching",
+		"note":     "核对日程中",
+	})
+	out = decodeResp(rec)
+	if !out.SilentAck || len(out.Reactions) != 1 || out.Reactions[0].Kind != ReactionWatching {
+		t.Fatalf("re-stamp e2 failed: %+v", out)
+	}
+	if _, _, _, err := sp.AskReplyEntry("e2"); err != nil {
+		t.Fatalf("AskReplyEntry on silent_ack+reaction entry failed: %v", err)
+	}
+	sp.mu.Lock()
+	e2AfterAsk := sp.findEntryLocked("e2")
+	sp.mu.Unlock()
+	if e2AfterAsk.SilentAck || len(e2AfterAsk.Reactions) != 1 || e2AfterAsk.Reactions[0].Kind != ReactionWatching {
+		t.Fatalf("after AskReplyEntry, e2 = (silent_ack=%v, reactions=%+v), want (false, [watching])", e2AfterAsk.SilentAck, e2AfterAsk.Reactions)
+	}
+
+	// 8) Router silent settle preserves explicit reaction stamped during the turn AND marks SilentAck=true.
+	srv2, sp2, _, _ := newRouterAckTestEnv(t, "claude", "idle", "❯ \n", true)
+	base := time.Now().Add(-10 * time.Second)
+	sp2.mu.Lock()
+	eTurn := sp2.addEntryLocked("user", mainThread, "方案定了，直接推进", "", "")
+	eTurn.At = base
+	tTurn := sp2.ingestLocked("chat", mainThread, "you", eTurn.Text, "", "", eTurn.ID)
+	tTurn.At = base
+	tTurn.Status = "delivered"
+	sp2.routerAskedAt = base.Add(2 * time.Second)
+	sp2.routerAskedChat = true
+	sp2.routerTurnTriggers = []string{tTurn.ID}
+	sp2.routerTurnDeliverAfter = map[string]int64{tTurn.ID: idNum(eTurn.ID)}
+	sp2.routerPendingAck = nil
+	sp2.mu.Unlock()
+
+	if _, err := sp2.ReactEntry(ReactEntryOpts{Target: tTurn.ID, Kind: ReactionApproved, Note: "拍板收到 · 按此收尾"}); err != nil {
+		t.Fatalf("ReactEntry during turn: %v", err)
+	}
+	sp2.routerSettled(context.Background(), "r1:p1")
+	liveIdle := map[string]liveAgent{
+		routerName: {Name: routerName, Pane: "r1:p1", Kind: "claude", Status: "idle"},
+	}
+	v2 := srv2.superStateWithLive(liveIdle)
+	if v2.Router.SilentAck == nil || len(v2.Router.SilentAck.Entries) != 1 || v2.Router.SilentAck.Entries[0] != eTurn.ID {
+		t.Fatalf("Router.SilentAck after reacted silent turn = %+v, want [%s]", v2.Router.SilentAck, eTurn.ID)
+	}
+	sp2.mu.Lock()
+	curTurnEntry := sp2.findEntryLocked(eTurn.ID)
+	sp2.mu.Unlock()
+	if !curTurnEntry.SilentAck || len(curTurnEntry.Reactions) != 1 || curTurnEntry.Reactions[0].Kind != ReactionApproved {
+		t.Fatalf("settled entry = (silent_ack=%v, reactions=%+v), want (true, [approved])", curTurnEntry.SilentAck, curTurnEntry.Reactions)
+	}
+
+	// Explicit --re reply clears SilentAck while preserving explicit reaction.
+	sp2.ReplyWithTopic(mainThread, "收尾完成了，预发包已就绪。", eTurn.ID, nil, false, nil, SourceMeta{}, false, "")
+	sp2.mu.Lock()
+	afterReplyEntry := sp2.findEntryLocked(eTurn.ID)
+	sp2.mu.Unlock()
+	if afterReplyEntry.SilentAck || len(afterReplyEntry.Reactions) != 1 || afterReplyEntry.Reactions[0].Kind != ReactionApproved {
+		t.Fatalf("after explicit reply = (silent_ack=%v, reactions=%+v), want (false, [approved])", afterReplyEntry.SilentAck, afterReplyEntry.Reactions)
+	}
+}
+
+func TestParseReactCLI(t *testing.T) {
+	t.Parallel()
+
+	body, err := parseReact([]string{"--re", "t12", "watching", "正在排查", "·", "已转给", "Worker"})
+	if err != nil {
+		t.Fatalf("parseReact --re: %v", err)
+	}
+	if body["re"] != "t12" || body["kind"] != ReactionWatching || body["note"] != "正在排查 · 已转给 Worker" || body["by"] != ReactionByCollie {
+		t.Fatalf("unexpected parseReact body: %+v", body)
+	}
+
+	body, err = parseReact([]string{"e45", "paw", "--note", "已接手", "--toggle"})
+	if err != nil {
+		t.Fatalf("parseReact positional + alias: %v", err)
+	}
+	if body["re"] != "e45" || body["kind"] != ReactionAck || body["note"] != "已接手" || body["toggle"] != true {
+		t.Fatalf("unexpected parseReact positional body: %+v", body)
+	}
+
+	body, err = parseReact([]string{"--re", "e45", "--off"})
+	if err != nil {
+		t.Fatalf("parseReact --off: %v", err)
+	}
+	if body["re"] != "e45" || body["off"] != true || body["kind"] != nil {
+		t.Fatalf("unexpected parseReact --off body: %+v", body)
+	}
+
+	for _, bad := range [][]string{
+		{},
+		{"watching"},
+		{"--re", "e45"},
+		{"--re", "e45", "👍"},
+		{"--re", "e45", "watching", "--by", "invalid"},
+	} {
+		if _, err := parseReact(bad); err == nil {
+			t.Fatalf("parseReact(%v) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestReactEntryRaceFreeWithSuperStateMarshal(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Entries = append(st.Entries, &Entry{
+		ID:     "e1",
+		Role:   "user",
+		Thread: mainThread,
+		Text:   "并发轻表态压力测试",
+		At:     time.Now().UTC(),
+	})
+	herdr := newHerdr(filepath.Join(dir, "missing-herdr.sock"), "devbox", dir)
+	herdr.local.conn.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("offline") }
+	srv := &Server{
+		herdr: herdr,
+		token: "tok",
+		home:  dir,
+		web:   fstest.MapFS{},
+		auths: newAuth(db, "tok"),
+	}
+	sp := &Super{s: srv, db: db, dir: dir, st: st, subs: map[chan struct{}]bool{}}
+	srv.sup = sp
+
+	kindsList := []string{ReactionWatching, ReactionAck, ReactionNoted, ReactionApproved}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			k := kindsList[i%len(kindsList)]
+			_, _ = sp.ReactEntry(ReactEntryOpts{
+				Target: "e1",
+				Kind:   k,
+				Note:   "note-" + k,
+				Toggle: i%5 == 0,
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		live := map[string]liveAgent{}
+		for i := 0; i < 60; i++ {
+			v := srv.superStateWithLive(live)
+			if _, err := json.Marshal(&v); err != nil {
+				t.Errorf("marshal superView: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestWebUnifiedReactionSlotAndSchemeBSVGs(t *testing.T) {
+	t.Parallel()
+	requireNode(t)
+
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert/strict");
+
+const bundle = require("./scripts/web-bundle.cjs");
+const appSrc = bundle.readWebAppJS();
+const cssSrc = bundle.readWebAppCSS();
+const i18nSrc = fs.readFileSync("web/i18n.js", "utf8");
+const cacheSrc = fs.readFileSync("web/cache.js", "utf8");
+const demoAppSrc = fs.readFileSync("docs/demo/app.js", "utf8");
+const demoCssSrc = fs.readFileSync("docs/demo/app.css", "utf8");
+const demoI18nSrc = fs.readFileSync("docs/demo/i18n.js", "utf8");
+const demoCacheSrc = fs.readFileSync("docs/demo/cache.js", "utf8");
+
+// ─── 1. Static SVG, Zero-Emoji, GPU-Opacity-Only & docs/demo Parity Contracts ───
+assert.equal(i18nSrc, demoI18nSrc, "docs/demo/i18n.js must stay byte-identical to web/i18n.js");
+assert.equal(cacheSrc, demoCacheSrc, "docs/demo/cache.js must stay byte-identical to web/cache.js");
+assert.ok(demoCssSrc.startsWith(cssSrc), "docs/demo/app.css must stay strictly synced with web/app.css");
+
+for (const [label, js] of [["web/app.js", appSrc], ["docs/demo/app.js", demoAppSrc]]) {
+  const m = js.match(/const REACTION_SVG = \{([\s\S]*?)\n  \};/);
+  assert.ok(m, label + " must define REACTION_SVG");
+  const body = m[1];
+  for (const k of ["watching:", "ack: ICON_SILENT_PAW", "noted:", "approved:"]) {
+    assert.ok(body.includes(k), label + " REACTION_SVG missing " + k);
+  }
+  // Strictly zero OS native emoji characters inside REACTION_SVG.
+  assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(body), false, label + " REACTION_SVG must contain zero OS emojis");
+  // Scheme B 14px simplification: watching uses 1 ear-brow path + 2 eye circles (no crowded inner ear folds),
+  // approved uses 2 clean paths (wagging tail + 2-stroke sparkle cross, no clogged closed star loop).
+  const watchM = body.match(/watching:\s*\x60([^\x60]+)\x60/);
+  assert.ok(watchM && (watchM[1].match(/<path\b/g) || []).length === 1 && (watchM[1].match(/<circle\b/g) || []).length === 2, label + " watching SVG must be simplified 1-path ears + 2 eye dots");
+  assert.ok(watchM[1].includes('stroke="currentColor"'), label + " watching SVG must adapt via currentColor");
+  const appM = body.match(/approved:\s*\x60([^\x60]+)\x60/);
+  assert.ok(appM && (appM[1].match(/<path\b/g) || []).length === 2, label + " approved SVG must be simplified 2-path tail + sparkle");
+  assert.ok(appM[1].includes('stroke="currentColor"'), label + " approved SVG must adapt via currentColor");
+  const notedM = body.match(/noted:\s*\x60([^\x60]+)\x60/);
+  assert.ok(notedM && (notedM[1].match(/<path\b/g) || []).length === 2 && notedM[1].includes('stroke="currentColor"'), label + " noted SVG must be 2-stroke currentColor checkmark-arrow");
+}
+
+for (const [label, css] of [["web/app.css", cssSrc], ["docs/demo/app.css", demoCssSrc]]) {
+  assert.ok(css.includes("--thread-gap: 28px;"), label + " must keep thread spacing locked at 28px");
+  const reactSlotIdx = css.indexOf(".silent-ack-slot.is-corner-paw.has-reaction {");
+  assert.ok(reactSlotIdx >= 0, label + " must define .silent-ack-slot.is-corner-paw.has-reaction");
+  const reactSlotBlk = css.slice(reactSlotIdx, css.indexOf("}", reactSlotIdx) + 1);
+  assert.ok(reactSlotBlk.includes("top: calc(100% + 7px);") && reactSlotBlk.includes("height: 14px;"), label + " 14px reaction slot must align to exact 14px centerline");
+  assert.ok(!reactSlotBlk.includes("border:") && !reactSlotBlk.includes("background:") && !reactSlotBlk.includes("box-shadow:"), label + " reaction stamp must remain frameless bare stamp");
+  assert.ok(!reactSlotBlk.includes("transform") && !reactSlotBlk.includes("translateY"), label + " reaction slot must use zero transform/vertical slide");
+
+  const svgIdx = css.indexOf(".silent-ack-slot:is(.is-corner-paw, .is-td-inline) .silent-ack .react-svg {");
+  assert.ok(svgIdx >= 0, label + " must define .react-svg size/stroke rule");
+  const svgBlk = css.slice(svgIdx, css.indexOf("}", svgIdx) + 1);
+  assert.ok(svgBlk.includes("width: 14px;") && svgBlk.includes("height: 14px;") && svgBlk.includes("stroke: currentColor;") && !svgBlk.includes("transform"), label + " .react-svg must be 14px monochrome currentColor with zero transform");
+
+  assert.ok(css.includes("-webkit-appearance: none;") && css.includes("-webkit-tap-highlight-color: transparent;"), label + " must apply WebKit/Safari first-class button reset");
+  assert.ok(css.includes(".silent-ack-slot.is-corner-paw.has-multi-reaction:not([data-closing])) > .msg-acts {\n  padding-right: 54px;"), label + " multi-reaction slot must yield 54px right padding for .msg-acts");
+  assert.ok(css.includes(".silent-ack .react-svg { stroke: CanvasText; opacity: 1; }"), label + " forced-colors must keep .react-svg visible in CanvasText");
+}
+
+// ─── 2. Behavioral Node VM Regression Suite ───
+function createEnv() {
+  let fakeNow = 30000;
+  let timerSeq = 1;
+  const timers = new Map();
+  const docListeners = new Map();
+
+  function decodeAttr(s) {
+    return String(s || "").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  }
+  function makeClassList(el) {
+    const set = new Set();
+    const sync = () => { el._className = [...set].join(" "); };
+    return {
+      _setFromString(s) { set.clear(); for (const c of String(s || "").trim().split(/\s+/)) if (c) set.add(c); sync(); },
+      add: (...cs) => { for (const c of cs) if (c) set.add(c); sync(); },
+      remove: (...cs) => { for (const c of cs) if (c) set.delete(c); sync(); },
+      toggle: (c, f) => { const on = f === undefined ? !set.has(c) : !!f; if (on) set.add(c); else set.delete(c); sync(); return on; },
+      contains: (c) => set.has(c),
+      [Symbol.iterator]: () => set.values(),
+      toString: () => [...set].join(" "),
+    };
+  }
+  function parseHtmlInto(parent, html) {
+    parent.children = [];
+    parent._textOnly = "";
+    const src = String(html || "");
+    const tokRe = /(<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[^>"']|"[^"]*"|'[^']*')*\/?>)|([^<]+)/g;
+    const stack = [parent];
+    let m;
+    while ((m = tokRe.exec(src))) {
+      if (m[2] !== undefined) {
+        const cur = stack[stack.length - 1];
+        if (cur && cur.children.length === 0) cur._textOnly = (cur._textOnly || "") + m[2];
+        continue;
+      }
+      const full = m[1];
+      const hm = full.match(/^<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)(\/?)>$/);
+      if (!hm) continue;
+      const isClose = hm[1] === "/";
+      const tag = hm[2].toUpperCase();
+      const attrStr = hm[3] || "";
+      const isSelfClose = hm[4] === "/" || tag === "IMG" || tag === "INPUT" || tag === "BR" || tag === "HR" || tag === "PATH" || tag === "ELLIPSE" || tag === "CIRCLE";
+      if (isClose) {
+        if (stack.length > 1) stack.pop();
+        continue;
+      }
+      const node = makeEl("", tag);
+      const attrRe = /([a-zA-Z0-9:-]+)(?:="([^"]*)")?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr))) {
+        node.setAttribute(am[1], am[2] !== undefined ? decodeAttr(am[2]) : "");
+      }
+      stack[stack.length - 1].appendChild(node);
+      if (!isSelfClose) stack.push(node);
+    }
+  }
+  function matchesSimple(node, sel) {
+    if (!node || !sel) return false;
+    for (const rawPart of sel.split(",")) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      if (part.includes(">")) {
+        const parts = part.split(">").map((s) => s.trim()).filter(Boolean);
+        if (parts.length === 2) {
+          if (matchesSimple(node, parts[1]) && node.parentElement && matchesSimple(node.parentElement, parts[0])) return true;
+          continue;
+        }
+      }
+      if (part.includes(" ")) {
+        const tokens = part.split(/\s+/).filter(Boolean);
+        if (!matchesSimple(node, tokens[tokens.length - 1])) continue;
+        let cur = node.parentElement, ti = tokens.length - 2;
+        while (cur && ti >= 0) { if (matchesSimple(cur, tokens[ti])) ti--; cur = cur.parentElement; }
+        if (ti < 0) return true;
+        continue;
+      }
+      let ok = true, rest = part.replace(/:hover\b/g, "");
+      const attrs = [];
+      rest = rest.replace(/\[([^\]]+)\]/g, (_, inner) => { attrs.push(inner); return ""; });
+      const idM = rest.match(/#([a-zA-Z0-9_-]+)/);
+      if (idM) { if (node.id !== idM[1]) ok = false; rest = rest.replace(idM[0], ""); }
+      const clss = rest.match(/\.[a-zA-Z0-9_-]+/g) || [];
+      for (const cm of clss) { if (!node.classList?.contains(cm.slice(1))) ok = false; rest = rest.replace(cm, ""); }
+      if (rest && rest !== "*" && node.tagName !== rest.toUpperCase()) ok = false;
+      for (const am of attrs) {
+        const eq = am.indexOf("=");
+        if (eq >= 0) {
+          const k = am.slice(0, eq).trim();
+          const v = am.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+          if (node.getAttribute(k) !== v) ok = false;
+        } else if (!node.hasAttribute(am.trim())) ok = false;
+      }
+      if (ok) return true;
+    }
+    return false;
+  }
+  function walk(root, pred) {
+    for (const ch of root.children || []) {
+      if (pred(ch)) return ch;
+      const hit = walk(ch, pred);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  function collect(root, pred, out = []) {
+    for (const ch of root.children || []) {
+      if (pred(ch)) out.push(ch);
+      collect(ch, pred, out);
+    }
+    return out;
+  }
+  function makeEl(id = "", tagName = "DIV") {
+    const attrs = new Map(), styles = new Map();
+    const el = {
+      id, tagName, nodeType: 1, _className: "", _textOnly: "",
+      value: "", hidden: false, disabled: false, checked: false, open: false, inert: false, tabIndex: 0,
+      title: "", href: "",
+      dataset: {}, children: [], parentElement: null, parentNode: null,
+      scrollTop: 0, clientHeight: 760, scrollWidth: 600, clientWidth: 600, offsetWidth: 600,
+      style: {
+        transform: "", opacity: "", transition: "", overflowAnchor: "", willChange: "", width: "", height: "",
+        setProperty(k, v) { styles.set(k, String(v)); },
+        getPropertyValue(k) { return styles.get(k) || ""; },
+        removeProperty(k) { styles.delete(k); },
+      },
+      get childNodes() { return el.children; },
+      get offsetHeight() { return 40; },
+      get scrollHeight() { return Math.max(el.clientHeight, (el.children.length || 1) * 80); },
+      get isConnected() { return true; },
+      get firstElementChild() { return el.children[0] || null; },
+      get firstChild() { return el.children[0] || null; },
+      get lastElementChild() { return el.children[el.children.length - 1] || null; },
+      get nextElementSibling() {
+        const p = el.parentElement;
+        if (!p) return null;
+        const idx = p.children.indexOf(el);
+        return idx >= 0 ? (p.children[idx + 1] || null) : null;
+      },
+      get className() { return el._className; },
+      set className(v) { el.classList._setFromString(v); },
+      get textContent() {
+        if (el.children.length) return el.children.map((c) => c.textContent).join("");
+        return el._textOnly || "";
+      },
+      set textContent(v) { el.children = []; el._textOnly = String(v ?? ""); },
+      get innerHTML() {
+        if (el.children.length) return el.children.map((c) => c.outerHTML).join("");
+        return el._textOnly || "";
+      },
+      set innerHTML(v) { parseHtmlInto(el, v); },
+      get outerHTML() {
+        const escA = (s) => String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        const tag = el.tagName.toLowerCase();
+        const parts = [];
+        if (el.id) parts.push('id="' + escA(el.id) + '"');
+        if (el._className) parts.push('class="' + escA(el._className) + '"');
+        for (const [k, v] of attrs.entries()) {
+          if (k === "id" || k === "class") continue;
+          parts.push(k + '="' + escA(v) + '"');
+        }
+        return (parts.length ? "<" + tag + " " + parts.join(" ") + ">" : "<" + tag + ">") + el.innerHTML + "</" + tag + ">";
+      },
+      get content() {
+        if (el.tagName === "TEMPLATE") return { children: el.children, childNodes: el.children, get firstElementChild() { return el.children[0] || null; } };
+        return el._metaContent || "";
+      },
+      set content(v) { el._metaContent = String(v ?? ""); },
+      setAttribute(k, v) {
+        const val = String(v ?? "");
+        attrs.set(k, val);
+        if (k === "id") el.id = val;
+        else if (k === "class") el.classList._setFromString(val);
+        else if (k === "title") el.title = val;
+        else if (k === "hidden") el.hidden = true;
+        else if (k === "disabled") el.disabled = true;
+        else if (k.startsWith("data-")) {
+          const prop = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          el.dataset[prop] = val;
+        }
+      },
+      getAttribute(k) {
+        if (k === "class") return el._className;
+        if (k === "title") return el.title || attrs.get("title") || null;
+        if (k.startsWith("data-")) {
+          const prop = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          if (prop in el.dataset) return String(el.dataset[prop]);
+        }
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      hasAttribute(k) { return k === "hidden" ? !!el.hidden : (k === "disabled" ? !!el.disabled : attrs.has(k)); },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === "hidden") el.hidden = false;
+        if (k === "disabled") el.disabled = false;
+        if (k.startsWith("data-")) {
+          const prop = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          delete el.dataset[prop];
+        }
+      },
+      appendChild(ch) {
+        if (!ch) return ch;
+        if (ch.tagName === "FRAGMENT") {
+          for (const sub of [...ch.children]) el.appendChild(sub);
+          return ch;
+        }
+        if (ch.parentElement) ch.parentElement.removeChild(ch);
+        ch.parentElement = el; ch.parentNode = el; el.children.push(ch); return ch;
+      },
+      insertBefore(ch, ref) {
+        if (!ch) return ch;
+        if (ch.tagName === "FRAGMENT") {
+          for (const sub of [...ch.children]) el.insertBefore(sub, ref);
+          return ch;
+        }
+        if (ch.parentElement) ch.parentElement.removeChild(ch);
+        const idx = ref ? el.children.indexOf(ref) : -1;
+        ch.parentElement = el; ch.parentNode = el;
+        if (idx >= 0) el.children.splice(idx, 0, ch);
+        else el.children.push(ch);
+        return ch;
+      },
+      replaceChild(ch, old) {
+        const idx = el.children.indexOf(old);
+        if (idx < 0) return el.appendChild(ch);
+        if (ch.parentElement) ch.parentElement.removeChild(ch);
+        old.parentElement = null; old.parentNode = null;
+        ch.parentElement = el; ch.parentNode = el;
+        el.children[idx] = ch;
+        return old;
+      },
+      replaceChildren(...ns) {
+        for (const c of el.children) { c.parentElement = null; c.parentNode = null; }
+        el.children = [];
+        for (const n of ns) if (n && typeof n === "object") el.appendChild(n);
+      },
+      removeChild(ch) {
+        const idx = el.children.indexOf(ch);
+        if (idx >= 0) { el.children.splice(idx, 1); ch.parentElement = null; ch.parentNode = null; }
+        return ch;
+      },
+      remove() { if (el.parentElement) el.parentElement.removeChild(el); },
+      append(...ns) { for (const n of ns) if (n && typeof n === "object") el.appendChild(n); },
+      prepend(...ns) { for (let i = ns.length - 1; i >= 0; i--) if (ns[i] && typeof ns[i] === "object") el.insertBefore(ns[i], el.children[0] || null); },
+      after() {},
+      before() {},
+      contains(other) { let cur = other; while (cur) { if (cur === el) return true; cur = cur.parentElement; } return false; },
+      querySelector(sel) {
+        if (sel.startsWith(":scope >")) {
+          const sub = sel.slice(":scope >".length).trim();
+          return el.children.find((ch) => matchesSimple(ch, sub)) || null;
+        }
+        return walk(el, (n) => matchesSimple(n, sel));
+      },
+      querySelectorAll(sel) {
+        if (sel.startsWith(":scope >")) {
+          const sub = sel.slice(":scope >".length).trim();
+          return el.children.filter((ch) => matchesSimple(ch, sub));
+        }
+        return collect(el, (n) => matchesSimple(n, sel));
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) { if (matchesSimple(cur, sel)) return cur; cur = cur.parentElement; }
+        return null;
+      },
+      matches(sel) { return matchesSimple(el, sel); },
+      addEventListener() {}, removeEventListener() {}, focus() {}, blur() {},
+      getBoundingClientRect: () => ({ left: 100, right: 560, top: 100, bottom: 140, width: 460, height: 40 }),
+      getAnimations: () => [],
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const els = new Map();
+  const getEl = (sel) => {
+    if (!els.has(sel)) {
+      const id = sel.startsWith("#") ? sel.slice(1) : sel;
+      const tag = sel.includes("input") ? "TEXTAREA" : "DIV";
+      els.set(sel, makeEl(id, tag));
+    }
+    return els.get(sel);
+  };
+  const body = makeEl("body", "BODY");
+  const htmlEl = makeEl("html", "HTML");
+  htmlEl.appendChild(body);
+  const vCollie = getEl("#v-collie");
+  const scroller = makeEl("super-scroller", "DIV");
+  const superThread = getEl("#super-thread");
+  const superWorking = getEl("#super-working");
+  superWorking.hidden = true;
+  scroller.appendChild(superThread);
+  scroller.appendChild(superWorking);
+  vCollie.appendChild(scroller);
+  body.appendChild(vCollie);
+
+  const threadDrawer = getEl("#thread-drawer");
+  const tdBody = getEl("#td-body");
+  const tdList = getEl("#td-list");
+  tdBody.appendChild(tdList);
+  threadDrawer.appendChild(tdBody);
+  body.appendChild(threadDrawer);
+
+  const noop = () => {};
+  const ctx = {
+    console, Math, Date, JSON, Object, Array, String, Number, Boolean, RegExp, Map, Set, WeakMap, WeakSet, Promise, Error, Symbol,
+    parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+    setTimeout: (fn, ms = 0) => { const id = timerSeq++; timers.set(id, { fn, due: fakeNow + Math.max(0, Number(ms) || 0) }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+    setInterval: () => 0, clearInterval: noop,
+    requestAnimationFrame: (fn) => { fn(fakeNow); return 1; },
+    cancelAnimationFrame: noop,
+    queueMicrotask: (fn) => fn(),
+    performance: { now: () => fakeNow },
+    innerWidth: 1280, innerHeight: 860, devicePixelRatio: 2,
+    visualViewport: { height: 860, width: 1280, offsetTop: 0, scale: 1, addEventListener: noop, removeEventListener: noop },
+    navigator: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", platform: "MacIntel", language: "zh-CN", languages: ["zh-CN"], clipboard: { writeText: async () => {} } },
+    location: { hash: "#/collie", origin: "http://127.0.0.1:7788", pathname: "/", search: "", protocol: "http:", host: "127.0.0.1:7788" },
+    history: { state: {}, replaceState: noop, pushState: noop },
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    matchMedia: () => ({ matches: false, addEventListener: noop }),
+    CSS: { escape: (s) => String(s), supports: () => true },
+    URL, URLSearchParams,
+    Event: class { constructor(t) { this.type = t; } },
+    HTMLElement: { prototype: {} }, HTMLDialogElement: { prototype: {} },
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+    EventSource: class { addEventListener() {} close() {} },
+    getComputedStyle: () => ({ opacity: "1", getPropertyValue: () => "" }),
+    fetch: async () => ({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true }), text: async () => "{}" }),
+    addEventListener: noop, removeEventListener: noop, dispatchEvent: noop,
+    document: {
+      documentElement: htmlEl,
+      head: makeEl("head", "HEAD"),
+      body,
+      activeElement: null, hidden: false, visibilityState: "visible",
+      querySelector: (sel) => (sel === "dialog[open]" ? null : getEl(sel)),
+      querySelectorAll: (sel) => collect(body, (n) => matchesSimple(n, sel)),
+      getElementById: (id) => getEl("#" + id),
+      createElement: (tag) => makeEl("", String(tag || "DIV").toUpperCase()),
+      createDocumentFragment: () => makeEl("frag", "FRAGMENT"),
+      addEventListener: (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      removeEventListener: noop,
+    },
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInNewContext(i18nSrc, ctx, { filename: "web/i18n.js" });
+  vm.runInNewContext(cacheSrc, ctx, { filename: "web/cache.js" });
+  const marker = "  boot();\n})();";
+  const expose = [
+    "  globalThis.__rx = {",
+    "    applyLiveSuper, renderSuper, openThreadDrawer, syncThreadDrawer,",
+    "    setView: (v) => { view = v; },",
+    "  };",
+    "})();",
+  ].join("\n");
+  vm.runInNewContext(appSrc.replace(marker, expose), ctx, { filename: "web/app.js" });
+
+  const advance = (ms) => {
+    const target = fakeNow + ms;
+    while (true) {
+      let nextId = null, nextItem = null;
+      for (const [id, item] of timers.entries()) {
+        if (item.due <= target && (!nextItem || item.due < nextItem.due)) { nextId = id; nextItem = item; }
+      }
+      if (!nextItem) break;
+      fakeNow = nextItem.due;
+      timers.delete(nextId);
+      nextItem.fn();
+    }
+    fakeNow = target;
+  };
+  const emitDoc = (type, ev) => {
+    for (const fn of docListeners.get(type) || []) fn(ev);
+  };
+  const clickEl = (target) => emitDoc("click", { target, preventDefault() {}, stopPropagation() {} });
+  const keydown = (key) => emitDoc("keydown", { key, isComposing: false, keyCode: 0, preventDefault() {}, stopPropagation() {} });
+  return { T: ctx.__rx, ctx, getEl, advance, clickEl, keydown };
+}
+
+// Case 1: Pure silent_ack renders unified slot with data-reaction="ack" & single paw + ask-reply.
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const box = E.getEl("#super-thread");
+  const e1 = { id: "e1", role: "user", text: "好的不用回", silent_ack: true, at: "2026-12-07T10:00:00Z" };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [e1], workers: [], pending: [], pinned: [] });
+  const slot = box.querySelector(".mine .mine-bubble-row .silent-ack-slot.is-corner-paw");
+  assert.ok(slot, "pure silent_ack uses unified corner paw slot");
+  assert.equal(slot.getAttribute("data-msg-state"), "silent_ack");
+  assert.equal(slot.getAttribute("data-reaction"), "ack");
+  assert.equal(slot.querySelectorAll("button.silent-ack").length, 1, "exactly one stamp button");
+  assert.ok(slot.querySelector("svg.ack-paw"), "uses monochrome paw SVG");
+  assert.equal(slot.querySelector(".ack-reveal-txt").textContent, "已记下");
+  assert.ok(slot.querySelector(".ack-ask-btn"), "retains 让它回一句 action");
+}
+
+// Case 2: Explicit reaction without silent_ack + live in-place switch (watching -> noted -> approved -> cleared) + EN i18n + Escape dismiss.
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const box = E.getEl("#super-thread");
+  const e1 = {
+    id: "e1", role: "user", text: "顺手查下定时任务",
+    reactions: [{ kind: "watching", by: "collie", note: "正在排查 · 已转给 Worker" }],
+    at: "2026-12-07T10:00:00Z",
+  };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [e1], workers: [], pending: [], pinned: [] });
+  const mine0 = box.querySelector(".mine");
+  const bubble0 = mine0.querySelector(".msg.user");
+  const slot0 = mine0.querySelector(".silent-ack-slot.is-corner-paw.has-reaction");
+  assert.ok(slot0, "explicit reaction mounts inside unified .silent-ack-slot.is-corner-paw.has-reaction");
+  assert.equal(slot0.getAttribute("data-msg-state"), "reaction");
+  assert.equal(slot0.getAttribute("data-reaction"), "watching");
+  assert.equal(slot0.querySelectorAll("button.silent-ack").length, 1);
+  assert.ok(slot0.querySelector("svg.react-svg"), "renders hand-drawn monochrome SVG");
+  assert.equal(slot0.querySelector("svg.ack-paw"), null, "no duplicate paw SVG");
+  assert.equal(slot0.querySelector(".ack-reveal-txt").textContent, "正在排查 · 已转给 Worker");
+  assert.equal(slot0.querySelector(".ack-ask-btn"), null, "no ask-reply button when silent_ack is false");
+
+  // Tap reveals popover, Escape dismisses cleanly.
+  const stampBtn = slot0.querySelector("button.silent-ack");
+  E.clickEl(stampBtn);
+  assert.equal(stampBtn.classList.contains("is-revealed"), true);
+  assert.equal(slot0.classList.contains("is-revealed"), true);
+  assert.equal(stampBtn.getAttribute("aria-expanded"), "true");
+  E.keydown("Escape");
+  assert.equal(stampBtn.classList.contains("is-revealed"), false, "Escape dismisses revealed reaction popover");
+  assert.equal(stampBtn.getAttribute("aria-expanded"), "false");
+
+  // Live switch watching -> approved preserves exact .mine and .msg.user DOM nodes in-place!
+  const e1Approved = { ...e1, reactions: [{ kind: "approved", by: "collie" }] };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [e1Approved], workers: [], pending: [], pinned: [] });
+  assert.equal(box.querySelector(".mine"), mine0, ".mine preserved in-place across reaction switch");
+  assert.equal(mine0.querySelector(".msg.user"), bubble0, ".msg.user preserved in-place");
+  const slotApproved = mine0.querySelector(".silent-ack-slot.is-corner-paw.has-reaction");
+  assert.equal(slotApproved.getAttribute("data-reaction"), "approved");
+  assert.equal(slotApproved.querySelector(".ack-reveal-txt").textContent, "赞同 · 拍板收到");
+
+  // Switch to EN -> default semantic copy updates cleanly.
+  E.ctx.CollieI18n.setLang("en");
+  E.T.renderSuper({ force: true });
+  assert.equal(box.querySelector(".mine .ack-reveal-txt").textContent, "Approved · Locked in");
+  E.ctx.CollieI18n.setLang("zh");
+  E.T.renderSuper({ force: true });
+  const mineZh = box.querySelector(".mine");
+
+  // Clear reaction -> slot fades/removes cleanly without tearing down .mine.
+  const e1Cleared = { ...e1, reactions: [] };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [e1Cleared], workers: [], pending: [], pinned: [] });
+  assert.equal(box.querySelector(".mine"), mineZh, ".mine preserved when reaction cleared");
+  assert.equal(mineZh.querySelector(".silent-ack-slot"), null, "corner slot removed when reaction cleared");
+}
+
+// Case 3: Coexistence (silent_ack: true + explicit reaction) MUST unify into ONE single stamp (zero dual-badge overlap) + #super-working flash sync.
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const box = E.getEl("#super-thread");
+  const wk = E.getEl("#super-working");
+
+  const e1 = { id: "e1", role: "user", text: "记一下明早评审会", at: "2026-12-07T10:00:00Z" };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [e1], workers: [], pending: [], pinned: [] });
+  E.T.applyLiveSuper({ router: { alive: true, status: "working", turn_kind: "chat" }, entries: [e1], workers: [], pending: [], pinned: [] });
+  E.advance(200);
+
+  // Collie stamps "noted" and settles silently (silent_ack: true + reactions: [noted])!
+  const e1Both = {
+    ...e1,
+    silent_ack: true,
+    reactions: [{ kind: "noted", by: "collie", note: "已记下 · 明早 09:45 提醒" }],
+  };
+  E.T.applyLiveSuper({
+    router: { alive: true, status: "idle", silent_ack: { seq: 1, entries: ["e1"], at: "2026-12-07T10:00:05Z" } },
+    entries: [e1Both],
+    workers: [], pending: [], pinned: [],
+  });
+
+  // Bottom-left #super-working flash uses matching monochrome reaction SVG & note!
+  assert.equal(wk.hidden, false, "#super-working shows brief reaction flash");
+  assert.ok(wk.querySelector(".wk-wrap .react-svg"), "#super-working renders matching reaction SVG");
+  assert.equal(wk.querySelector(".wk-t").textContent, "已记下 · 明早 09:45 提醒");
+
+  // User bubble bottom-right slot MUST have strictly ONE stamp (no second silent_ack paw!) AND keep 让它回一句.
+  const slot = box.querySelector(".mine .silent-ack-slot.is-corner-paw");
+  assert.ok(slot && slot.classList.contains("has-reaction") && slot.classList.contains("has-ask-reply"));
+  assert.equal(slot.getAttribute("data-msg-state"), "silent_ack");
+  assert.equal(slot.getAttribute("data-reaction"), "noted");
+  assert.equal(slot.querySelectorAll("button.silent-ack").length, 1, "coexisting silent_ack + noted MUST NOT render two badges");
+  assert.equal(slot.querySelector("svg.ack-paw"), null, "explicit noted replaces implicit paw with zero overlap");
+  assert.ok(slot.querySelector("svg.react-svg"), "explicit noted SVG rendered");
+  assert.equal(slot.querySelector(".ack-reveal-txt").textContent, "已记下 · 明早 09:45 提醒");
+  assert.ok(slot.querySelector(".ack-ask-btn"), "coexisting silent_ack preserves 让它回一句 escape hatch");
+
+  // Also test silent_ack: true + explicit ack: STILL strictly ONE paw!
+  const e1AckBoth = {
+    ...e1,
+    silent_ack: true,
+    reactions: [{ kind: "ack", by: "collie", note: "收到 · 已接手推进" }],
+  };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [e1AckBoth], workers: [], pending: [], pinned: [] });
+  const slotAck = box.querySelector(".mine .silent-ack-slot.is-corner-paw");
+  assert.equal(slotAck.querySelectorAll("button.silent-ack").length, 1, "silent_ack + explicit ack MUST NOT render two paws");
+  assert.equal(slotAck.querySelectorAll("svg.ack-paw").length, 1, "single unified paw SVG");
+  assert.equal(slotAck.querySelector(".ack-reveal-txt").textContent, "收到 · 已接手推进");
+  assert.ok(slotAck.querySelector(".ack-ask-btn"));
+}
+
+// Case 4: Cache compaction preserves valid reactions and drops invalid/emoji entries.
+{
+  const E = createEnv();
+  const compact = E.ctx.__collieCache.compactPayload({
+    router: { alive: true, status: "idle" },
+    entries: [{
+      id: "e1", role: "user", text: "hi", silent_ack: true, at: "2026-12-07T10:00:00Z",
+      reactions: [
+        { kind: "👍", by: "collie" },
+        { kind: "watching", by: "collie", note: "排查中", at: "2026-12-07T10:00:02Z" },
+        { kind: "noted", by: "collie", note: "dup actor ignored" },
+        { kind: "approved", by: "you" },
+      ],
+    }],
+    workers: [], pending: [], pinned: [],
+  }, { ok: true, machines: [], agents: [], shells: [] });
+  const saved = compact.sup.entries[0];
+  assert.equal(saved.silent_ack, true);
+  assert.equal(saved.reactions.length, 2, "cache keeps deduplicated valid reactions");
+  assert.equal(saved.reactions[0].kind, "watching");
+  assert.equal(saved.reactions[0].note, "排查中");
+  assert.equal(saved.reactions[1].kind, "approved");
+  assert.equal(saved.reactions[1].by, "you");
+}
+
+// Case 5: Topic drawer (.td-node) renders unified .is-td-inline.has-reaction slot and patches in-place.
+{
+  const E = createEnv();
+  E.T.setView("collie");
+  const u1 = {
+    id: "e1", role: "user", text: "整理一下需求", topic: "轻表态",
+    silent_ack: true,
+    reactions: [{ kind: "watching", by: "collie", note: "正在排查" }],
+    at: "2026-12-07T10:00:00Z",
+  };
+  const c1 = { id: "e2", role: "collie", text: "补充进展", topic: "轻表态", re: { entry: "e1", who: "你", text: "整理一下需求" }, at: "2026-12-07T10:01:00Z" };
+  E.T.applyLiveSuper({ router: { alive: true, status: "idle" }, entries: [u1, c1], workers: [], pending: [], pinned: [] });
+  E.T.openThreadDrawer("e1");
+  const tdList = E.getEl("#td-list");
+  const tdSlot = tdList.querySelector(".td-node[data-entry-id='e1'] .td-node-top .silent-ack-slot.is-td-inline.has-reaction");
+  assert.ok(tdSlot, "topic drawer renders unified .is-td-inline.has-reaction slot");
+  assert.equal(tdSlot.getAttribute("data-reaction"), "watching");
+  assert.equal(tdSlot.querySelectorAll("button.silent-ack").length, 1, "topic drawer renders single unified stamp");
+  assert.equal(tdSlot.querySelector(".ack-reveal-txt").textContent, "正在排查");
+}
+
+console.log("ALL_REACTION_VM_TESTS_OK");
+`
+	out, err := runNodeTest(t, filepath.Join("..", ".."), script)
+	if err != nil {
+		t.Fatalf("unified reaction VM test failed: %v\n%s", err, string(out))
+	}
+	t.Log(string(out))
+}
